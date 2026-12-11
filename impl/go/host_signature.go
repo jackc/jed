@@ -457,6 +457,17 @@ type genericBinding struct {
 	unknown []bool
 }
 
+// bindingStoreArgs is the most arguments a bindingStore holds.
+const bindingStoreArgs = 4
+
+// bindingStore backs a genericBinding's per-position slices for a call of at most bindingStoreArgs
+// arguments in one allocation, where four would be made apart.
+type bindingStore struct {
+	target       [bindingStoreArgs]resolvedType
+	casts        [bindingStoreArgs]*hostCastEntry
+	set, unknown [bindingStoreArgs]bool
+}
+
 // callArg is one call argument as the binding reads it.
 type callArg struct {
 	src     argSource
@@ -476,14 +487,40 @@ func (a callArg) numericLiteral() bool {
 // a typed argument must fill its slot exactly.
 func bindGeneric(reg *hostRegistry, fn *hostFuncEntry, args []callArg, retry bool) (genericBinding, bool) {
 	n := len(args)
-	b := genericBinding{target: make([]resolvedType, n), set: make([]bool, n), casts: make([]*hostCastEntry, n), unknown: make([]bool, n)}
+	var b genericBinding
+	if n <= bindingStoreArgs {
+		// The positions are bound over the stack first, so a candidate they reject allocates
+		// nothing; an admitted one's are copied into one allocation.
+		var tb [bindingStoreArgs]resolvedType
+		var cb [bindingStoreArgs]*hostCastEntry
+		var sb, ub [bindingStoreArgs]bool
+		p := genericBinding{target: tb[:n], set: sb[:n], casts: cb[:n], unknown: ub[:n]}
+		if !p.bindPositions(reg, fn, args, retry) {
+			return genericBinding{}, false
+		}
+		st := &bindingStore{target: tb, casts: cb, set: sb, unknown: ub}
+		b = genericBinding{score: p.score, exact: p.exact, target: st.target[:n:n], set: st.set[:n:n], casts: st.casts[:n:n], unknown: st.unknown[:n:n]}
+	} else {
+		b = genericBinding{target: make([]resolvedType, n), set: make([]bool, n), casts: make([]*hostCastEntry, n), unknown: make([]bool, n)}
+		if !b.bindPositions(reg, fn, args, retry) {
+			return genericBinding{}, false
+		}
+	}
+	if !b.bindFamily1(fn.slots, args) || !b.bindFamily2(reg, fn.slots, args, retry) {
+		return genericBinding{}, false
+	}
+	return b, true
+}
+
+// bindPositions is bindGeneric's binding of the concrete and family slots, position by position,
+// into b's slices: false when an argument does not fit its slot.
+func (b *genericBinding) bindPositions(reg *hostRegistry, fn *hostFuncEntry, args []callArg, retry bool) bool {
 	for i, a := range args {
 		sl := fn.slots[i]
 		// A bare string literal is text to an "any" slot, as to jed's own concat (functions.md §9.1):
 		// unknown only in the literal retry.
 		b.unknown[i] = a.src.kind == argUnknown || (a.literal && (retry || (sl.polymorphic() && sl.kind != slotAny)))
 	}
-	// Concrete and family slots, position by position.
 	for i, a := range args {
 		sl := fn.slots[i]
 		if sl.kind == slotAny && !b.unknown[i] {
@@ -496,13 +533,13 @@ func bindGeneric(reg *hostRegistry, fn *hostFuncEntry, args []callArg, retry boo
 		}
 		if b.unknown[i] {
 			if a.literal && !literalFits(sl) {
-				return genericBinding{}, false
+				return false
 			}
 			continue
 		}
 		cost, target, cast, exact, ok := slotConversion(reg, sl, a)
 		if !ok || (retry && cost != 0) {
-			return genericBinding{}, false
+			return false
 		}
 		b.score += cost
 		b.target[i], b.set[i], b.casts[i] = target, true, cast
@@ -510,10 +547,7 @@ func bindGeneric(reg *hostRegistry, fn *hostFuncEntry, args []callArg, retry boo
 			b.exact++
 		}
 	}
-	if !b.bindFamily1(fn.slots, args) || !b.bindFamily2(reg, fn.slots, args, retry) {
-		return genericBinding{}, false
-	}
-	return b, true
+	return true
 }
 
 // literalFits reports whether a bare string literal may be read as a value of a non-polymorphic slot

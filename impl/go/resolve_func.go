@@ -3327,10 +3327,10 @@ type genericCall struct {
 }
 
 // callArgs is the call's arguments as a generic binding reads them.
-func callArgs(fc *funcCallExpr, srcs []argSource, tys []resolvedType) []callArg {
-	out := make([]callArg, len(tys))
+func callArgs(fc *funcCallExpr, srcs []argSource, tys []resolvedType, buf []callArg) []callArg {
+	out := buf[:0]
 	for i := range tys {
-		out[i] = callArg{src: srcs[i], ty: tys[i], literal: isBareStringLiteral(fc.Args[i])}
+		out = append(out, callArg{src: srcs[i], ty: tys[i], literal: isBareStringLiteral(fc.Args[i])})
 	}
 	return out
 }
@@ -3371,10 +3371,12 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 		unknown[i] = literals[i] || tys[i].kind == rtNull
 	}
 	var cargs []callArg
+	var cargBuf [8]callArg
 	var idBuf, exactBuf [4]int
 	ids, exact := idBuf[:0], exactBuf[:0]
-	var gens []genericBinding
-	var genIDs []int
+	var genBuf [4]genericBinding
+	var genIDBuf [4]int
+	gens, genIDs := genBuf[:0], genIDBuf[:0]
 	for _, id := range cands {
 		if fn := genericOf(genOf, id); fn != nil {
 			if cargs == nil {
@@ -3383,7 +3385,7 @@ func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf,
 				for i, a := range fc.Args {
 					srcs = append(srcs, argSourceOf(a, tys[i]))
 				}
-				cargs = callArgs(fc, srcs, tys)
+				cargs = callArgs(fc, srcs, tys, cargBuf[:0])
 			}
 			b, ok := bindGeneric(reg, fn, cargs, true)
 			if !ok {
@@ -3521,7 +3523,7 @@ func mostExact(ids []int, exact []int) []int {
 	for _, n := range exact {
 		best = max(best, n)
 	}
-	var kept []int
+	kept := ids[:0]
 	for k, n := range exact {
 		if n == best {
 			kept = append(kept, ids[k])
@@ -3739,11 +3741,25 @@ func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSour
 	return c, true
 }
 
-// positions allocates c's per-position conversions over n arguments, once.
+// positions allocates c's per-position conversions over n arguments, once (in one allocation for at
+// most bindingStoreArgs arguments).
 func (c *coercedCandidate) positions(n int) {
-	if c.targets == nil {
-		c.targets, c.hasTarget, c.casts = make([]scalarType, n), make([]bool, n), make([]*hostCastEntry, n)
+	if c.targets != nil {
+		return
 	}
+	if n <= bindingStoreArgs {
+		st := new(coercionStore)
+		c.targets, c.hasTarget, c.casts = st.targets[:n:n], st.hasTarget[:n:n], st.casts[:n:n]
+		return
+	}
+	c.targets, c.hasTarget, c.casts = make([]scalarType, n), make([]bool, n), make([]*hostCastEntry, n)
+}
+
+// coercionStore backs a coercedCandidate's per-position conversions in one allocation.
+type coercionStore struct {
+	casts     [bindingStoreArgs]*hostCastEntry
+	targets   [bindingStoreArgs]scalarType
+	hasTarget [bindingStoreArgs]bool
 }
 
 // resolveCoercedCallWith is the argument-coercion pass (arg-coercion.md §4), reached when no built-in
@@ -3784,10 +3800,11 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 	cands := candBuf[:0]
 	reg := hostRegistryOf(s)
 	var cargs []callArg
+	var cargBuf [8]callArg
 	for _, id := range hostIDs {
 		if fn := genericOf(genOf, id); fn != nil {
 			if cargs == nil {
-				cargs = callArgs(fc, srcs, tys)
+				cargs = callArgs(fc, srcs, tys, cargBuf[:0])
 			}
 			if b, ok := bindGeneric(reg, fn, cargs, false); ok {
 				cands = append(cands, coercedCandidate{host: id, score: b.score, gen: &b})

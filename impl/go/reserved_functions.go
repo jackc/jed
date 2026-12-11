@@ -399,7 +399,13 @@ func sigMatchesExactly(sig hostSigType, t resolvedType) bool {
 func reservedCoercions(c coercedCandidate, tys []resolvedType) coercedCandidate {
 	b := c.gen
 	n := len(b.target)
-	out := coercedCandidate{host: c.host, score: c.score, targets: make([]scalarType, n), hasTarget: make([]bool, n), casts: b.casts}
+	out := coercedCandidate{host: c.host, score: c.score}
+	if n <= bindingStoreArgs {
+		out.positions(n)
+	} else {
+		out.targets, out.hasTarget = make([]scalarType, n), make([]bool, n)
+	}
+	out.casts = b.casts
 	for i := 0; i < n; i++ {
 		if b.casts[i] != nil || b.unknown[i] || !b.set[i] || resolvedTypeEqual(b.target[i], tys[i]) {
 			continue
