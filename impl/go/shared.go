@@ -576,8 +576,7 @@ func (st *storage) fileHost() fileHost {
 
 // storageBudget is the max_storage_bytes state of one domain (memory.md §8.1–§8.3, §8.7): the
 // limit, plus what the last successful commit wrote, so a commit that would exceed the limit can first
-// compact the committed snapshot (its catalog root and written pages — the latter cover a GiST R-tree,
-// which reachablePages cannot see).
+// compact the committed snapshot (its catalog root and written pages).
 type storageBudget struct {
 	// limit is the limit in bytes when positive — over pageCount × pageSize in memory, over live pages ×
 	// pageSize for a file; zero or negative is unlimited.
@@ -966,7 +965,7 @@ func (st *storage) commitFile(snap *snapshot, write incrementalWrite, live liveC
 		}
 	}
 	if incr != nil {
-		st.incrAfter(snap.txid, write, plan, listed, held, pending)
+		st.incrAfter(snap.txid, plan, listed, held, pending)
 	}
 	st.pageCount, st.freePages, st.freeChain = plan.pageCount, plan.free, plan.chain
 	if st.serviceClient && plan.chain == nil {
@@ -1087,7 +1086,7 @@ func (st *storage) admitFile(write incrementalWrite, budget *budgetCtx) (liveCou
 	var live liveCount
 	var err error
 	if st.incrActive() {
-		live, st.incr.tree, err = st.live.afterIDs(write, budget.prev, st.paging, st.incr.known)
+		live, st.incr.tree, err = st.live.afterIDs(write, budget.prev, st.paging)
 	} else {
 		live, err = st.live.after(write, budget.prev, st.paging)
 	}
@@ -1119,7 +1118,7 @@ func (st *storage) forceCompact(prev *snapshot) (bool, error) {
 	if st.budget.lastCatRoot.page == 0 {
 		return false, nil // no commit yet: nothing has been orphaned
 	}
-	reached, err := prev.reachablePages(st.paging, st.budget.lastCatRoot)
+	reached, err := prev.reachablePages(st.paging, nil)
 	if err != nil {
 		return false, err
 	}
@@ -1477,18 +1476,16 @@ func (c *sharedCore) deregisterPin(gen, v uint64) {
 //   - periodic: it walks (O(pages)) only once the pages off the free list pass ~2× the live count at the
 //     last compaction (reclaimDue), so the walk is amortized O(height)/commit.
 //
-// Runs under the writer gate (caller holds st.mu). written is the pages THIS commit wrote — unioned into
-// the live set so a live GiST R-tree (rewritten wholesale each commit, invisible to reachablePages) is
-// never freed. canReclaim is the caller's watermark decision — true iff no live reader/cursor pins a
-// version older than this commit.
-func (st *storage) maybeCompact(snap *snapshot, catRoot pageRef, written []uint32, canReclaim bool) error {
+// Runs under the writer gate (caller holds st.mu). canReclaim is the caller's watermark
+// decision — true iff no live reader/cursor pins a version older than this commit.
+func (st *storage) maybeCompact(snap *snapshot, written []uint32, canReclaim bool) error {
 	if !st.reclaimWithinSession || !canReclaim {
 		return nil
 	}
 	if !reclaimDue(st.pageCount, len(st.freePages), st.liveAtCompaction) {
 		return nil
 	}
-	reached, err := snap.reachablePages(st.paging, catRoot)
+	reached, err := snap.reachablePages(st.paging, nil)
 	if err != nil {
 		return err
 	}
@@ -1618,7 +1615,7 @@ func (st *storage) adoptStagedLocked(snap *snapshot, staged stagedCommit, canRec
 	st.budget.record(staged)
 	st.stagedTxid = snap.txid
 	st.freePages, st.freeChain = staged.freeRemaining, nil
-	return st.maybeCompact(snap, staged.root, staged.written, canReclaim)
+	return st.maybeCompact(snap, staged.written, canReclaim)
 }
 
 // adoptAttachments adopts the in-memory attachment commits commitTx staged, after main persisted and

@@ -3,7 +3,7 @@ use super::*;
 use crate::catalog::{IndexDef, IndexKind, Table};
 use crate::format::{Cap, PageRef};
 use crate::paging::SharedPaging;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The tree visible at the start of a statement. A writer's edits are private
 /// until its new canonical tree replaces this entry at statement end.
@@ -21,6 +21,83 @@ pub(crate) struct DiskGist {
     paging: Arc<SharedPaging>,
     page_count: u32,
     ops: Vec<GistOpclass>,
+}
+
+/// All GiST roots of the pending version. A missing root clears any
+/// candidate references when the last entry of an index is removed.
+pub(crate) type GistRoots = Vec<(String, Option<Arc<DiskGist>>)>;
+
+/// Captured only by restoring a committed index for editing. Clones and
+/// savepoints share the immutable lookup tables, never the pages themselves.
+pub(crate) struct GistHints {
+    source: Arc<DiskGist>,
+    leaves: HashMap<Vec<u8>, PageRef>,
+    interiors: HashMap<u32, PageRef>,
+}
+
+/// The commit's reuse decision is separate from the snapshot's immutable hints.
+pub(crate) struct Reuse<'a> {
+    hints: &'a GistHints,
+    kept: &'a mut HashSet<u32>,
+}
+
+impl GistHints {
+    pub(crate) fn for_commit<'a>(
+        &'a self,
+        destination: &Arc<SharedPaging>,
+        kept: &'a mut HashSet<u32>,
+    ) -> Option<Reuse<'a>> {
+        self.source
+            .on_pager(destination)
+            .then_some(Reuse { hints: self, kept })
+    }
+}
+
+impl Reuse<'_> {
+    pub(super) fn leaf(
+        &mut self,
+        key: &[u8],
+        count: usize,
+        payload: &[u8],
+    ) -> Result<Option<PageRef>> {
+        let candidate = self.hints.leaves.get(key).copied();
+        self.compare(candidate, PAGE_GIST_LEAF, count, payload)
+    }
+
+    pub(super) fn interior(
+        &mut self,
+        first_child: u32,
+        count: usize,
+        payload: &[u8],
+    ) -> Result<Option<PageRef>> {
+        let candidate = self.hints.interiors.get(&first_child).copied();
+        self.compare(candidate, PAGE_GIST_INTERIOR, count, payload)
+    }
+
+    /// Equal count plus identical encoded entries (including every child
+    /// tag) excludes all differences except padding and the old page header.
+    fn compare(
+        &mut self,
+        candidate: Option<PageRef>,
+        kind: u8,
+        count: usize,
+        payload: &[u8],
+    ) -> Result<Option<PageRef>> {
+        let Some(page) = candidate else {
+            return Ok(None);
+        };
+        let raw = crate::format::integrity_read_page(&self.hints.source.paging, page)?;
+        if raw.page_type != kind
+            || raw.item_count as usize != count
+            || !raw.content.starts_with(payload)
+        {
+            return Ok(None);
+        }
+        if !self.kept.insert(page.page) {
+            return Err(corrupt("GiST page reused twice"));
+        }
+        Ok(Some(page))
+    }
 }
 
 /// Never interpret stored host bounds with a different class or version.
@@ -154,6 +231,16 @@ impl DiskGist {
         })
     }
 
+    pub(crate) fn on_pager(&self, paging: &Arc<SharedPaging>) -> bool {
+        Arc::ptr_eq(&self.paging, paging)
+    }
+
+    pub(crate) fn usable(&self) -> bool {
+        self.ops
+            .iter()
+            .all(|op| !matches!(op,GistOpclass::Host(g) if !g.usable()))
+    }
+
     fn read(
         &self,
         page: PageRef,
@@ -190,35 +277,63 @@ impl DiskGist {
         depth: usize,
         parent: Option<&DecodedBound>,
         seen: &mut HashSet<u32>,
+        kept: Option<&HashSet<u32>>,
         f: &mut F,
     ) -> Result<PageRef>
     where
         F: FnMut(PageRef, Vec<GistItem>) -> Result<PageRef>,
     {
+        if kept.is_some_and(|k| k.contains(&page.page)) {
+            return Ok(page);
+        }
         let mut items = self.read(page, depth, parent, seen)?;
         for i in &mut items {
             if let GistTarget::Child(child) = &mut i.target {
-                *child = self.walk(*child, depth + 1, Some(&i.bound), seen, f)?;
+                *child = self.walk(*child, depth + 1, Some(&i.bound), seen, kept, f)?;
             }
         }
         f(page, items)
     }
 
-    pub(crate) fn pages(&self, seen: &mut HashSet<u32>, mut visit: impl FnMut(u32)) -> Result<()> {
-        self.walk(self.root, 1, None, seen, &mut |page, _| {
+    pub(crate) fn pages(
+        &self,
+        seen: &mut HashSet<u32>,
+        kept: Option<&HashSet<u32>>,
+        mut visit: impl FnMut(u32),
+    ) -> Result<()> {
+        self.walk(self.root, 1, None, seen, kept, &mut |page, _| {
             visit(page.page);
             Ok(page)
         })?;
         Ok(())
     }
 
-    pub(crate) fn leaf_keys(&self, mut put: impl FnMut(Vec<u8>) -> Result<()>) -> Result<()> {
+    /// Restore private keys and collect reuse candidates during the same walk.
+    pub(crate) fn restore(
+        self: &Arc<Self>,
+        mut put: impl FnMut(Vec<u8>) -> Result<()>,
+    ) -> Result<Arc<GistHints>> {
+        let mut hints = GistHints {
+            source: self.clone(),
+            leaves: HashMap::new(),
+            interiors: HashMap::new(),
+        };
         self.walk(
             self.root,
             1,
             None,
             &mut HashSet::new(),
+            None,
             &mut |page, items| {
+                // Every node is nonempty. A storage key occurs at only one leaf,
+                // and each child belongs to exactly one parent in this index.
+                let duplicate = match &items[0].target {
+                    GistTarget::Leaf(key) => hints.leaves.insert(key.clone(), page),
+                    GistTarget::Child(child) => hints.interiors.insert(child.page, page),
+                };
+                if duplicate.is_some() {
+                    return Err(corrupt("duplicate first entry in GiST tree"));
+                }
                 for item in items {
                     if let GistTarget::Leaf(key) = item.target {
                         let mut entry = item.raw;
@@ -229,7 +344,7 @@ impl DiskGist {
                 Ok(page)
             },
         )?;
-        Ok(())
+        Ok(Arc::new(hints))
     }
 
     /// Copy without rebuilding the tree. Rebind every child address and tag
@@ -239,33 +354,40 @@ impl DiskGist {
         A: FnMut() -> u32,
         E: FnMut(GistPage) -> Result<crate::crypto::Tag>,
     {
-        self.walk(self.root, 1, None, &mut HashSet::new(), &mut |_, items| {
-            let mut payload = Vec::new();
-            let item_count = items.len() as u32;
-            let mut page_type = PAGE_GIST_LEAF;
-            for item in items {
-                payload.extend_from_slice(&(item.raw.len() as u16).to_be_bytes());
-                payload.extend_from_slice(&item.raw);
-                match item.target {
-                    GistTarget::Leaf(key) => {
-                        payload.extend_from_slice(&(key.len() as u16).to_be_bytes());
-                        payload.extend_from_slice(&key);
-                    }
-                    GistTarget::Child(child) => {
-                        page_type = PAGE_GIST_INTERIOR;
-                        child.push(&mut payload, cap);
+        self.walk(
+            self.root,
+            1,
+            None,
+            &mut HashSet::new(),
+            None,
+            &mut |_, items| {
+                let mut payload = Vec::new();
+                let item_count = items.len() as u32;
+                let mut page_type = PAGE_GIST_LEAF;
+                for item in items {
+                    payload.extend_from_slice(&(item.raw.len() as u16).to_be_bytes());
+                    payload.extend_from_slice(&item.raw);
+                    match item.target {
+                        GistTarget::Leaf(key) => {
+                            payload.extend_from_slice(&(key.len() as u16).to_be_bytes());
+                            payload.extend_from_slice(&key);
+                        }
+                        GistTarget::Child(child) => {
+                            page_type = PAGE_GIST_INTERIOR;
+                            child.push(&mut payload, cap);
+                        }
                     }
                 }
-            }
-            let page = alloc();
-            let tag = emit(GistPage {
-                page_no: page,
-                page_type,
-                item_count,
-                payload,
-            })?;
-            Ok(PageRef { page, tag })
-        })
+                let page = alloc();
+                let tag = emit(GistPage {
+                    page_no: page,
+                    page_type,
+                    item_count,
+                    payload,
+                })?;
+                Ok(PageRef { page, tag })
+            },
+        )
     }
 }
 

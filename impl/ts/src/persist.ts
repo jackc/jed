@@ -67,17 +67,14 @@ import {
 } from "./format.ts";
 
 // StorageBudget is the max_storage_bytes state of one storage domain (memory.md §8.1–§8.3, §8.7): the
-// limit, plus what the last successful in-memory commit wrote, so a commit that would exceed the limit
-// can first compact the committed snapshot (its catalog root and written pages — the latter cover a
-// GiST R-tree, which reachablePages cannot see).
+// limit, plus the last successful in-memory commit's catalog root, so a commit that would
+// exceed the limit can first compact the committed snapshot.
 export type StorageBudget = {
   // Positive: the limit in bytes over pageCount × pageSize for an in-memory domain (§8.2), over
   // live pages × pageSize for a durable one (§8.7). Zero or negative: unlimited.
   limit: bigint;
   // The catalog root the last commit wrote; 0 before the first commit (nothing to reclaim yet).
   lastCatRoot: number;
-  // The pages the last commit wrote.
-  lastWritten: number[];
 };
 
 // BudgetCtx is the budget context of one domain's commit (memory.md §8.3, §8.7): its name (for the 54P06
@@ -140,10 +137,9 @@ function* admitFileSteps(
   );
 }
 
-// recordBudget remembers a successful in-memory commit's catalog root and written pages.
+// recordBudget remembers a successful in-memory commit's catalog root.
 function recordBudget(db: Engine, staged: StagedCommit): void {
   db.storageBudget.lastCatRoot = staged.rootPage;
-  db.storageBudget.lastWritten = staged.written.slice();
 }
 
 // StagedCommit is an in-memory commit whose pages are written into its block store but whose page
@@ -161,8 +157,6 @@ export interface StagedCommit {
   rootTag: Uint8Array;
   pageCount: number;
   freeRemaining: number[];
-  // written is the pages the commit wrote (unioned into the compaction's live set; the budget record).
-  written: number[];
 }
 
 // stagedFromWrite summarizes a written incremental plan as a StagedCommit.
@@ -173,7 +167,6 @@ function stagedFromWrite(name: string, write: IncrementalWrite): StagedCommit {
     rootTag: write.rootTag,
     pageCount: write.pageCount,
     freeRemaining: write.freeRemaining,
-    written: write.pages.map((pg) => pg.index),
   };
 }
 
@@ -235,13 +228,12 @@ function admitRepair(db: Engine, write: IncrementalWrite, budget: BudgetCtx): In
 }
 
 // forceCompact is the forced compaction of memory.md §8.3: rebuild the free list from the committed
-// snapshot prev (the last commit's catalog root and written pages), ignoring the periodic trigger.
+// snapshot prev (the last commit's catalog root), ignoring the periodic trigger.
 // Returns whether it freed any page the free list did not already hold.
 function forceCompact(db: Engine, prev: Snapshot): boolean {
   const budget = db.storageBudget;
   if (budget.lastCatRoot === 0 || db.paging === null) return false; // no commit yet: nothing orphaned
   const reached = reachablePages(prev, db.paging, budget.lastCatRoot);
-  for (const p of budget.lastWritten) reached.add(p);
   const free: number[] = [];
   for (let p = ROOT_PAGE; p < db.pageCount; p++) if (!reached.has(p)) free.push(p);
   if (free.length <= db.freePages.length) return false;
@@ -738,11 +730,7 @@ function* commitFileSteps(
     const plan: FreeListPlan = yield* planFreeListSteps(
       snap,
       paging,
-      write.rootPage,
-      write.rootTag,
-      write.pages,
-      write.freeRemaining,
-      write.pageCount,
+      write,
       db.liveAtCompaction,
       db.freeGenTxid,
       db.pageSize,
@@ -810,7 +798,7 @@ function* commitFileSteps(
     const capReached = relaxed && paging.batchCapReached();
     db.lastCommitMeta = meta;
     db.lastCommitWritten = [...write.pages, ...plan.pages, ...manifest.pages].map((pg) => pg.index);
-    if (incr !== null) incrAfter(db, snap.txid, write, plan, listed, held, pending);
+    if (incr !== null) incrAfter(db, snap.txid, plan, listed, held, pending);
     db.pageCount = plan.newPageCount;
     db.freePages = plan.persisted;
     db.freeChain = plan.pages.map((pg) => pg.index);
@@ -889,21 +877,16 @@ export function* commitDurableAttachmentSteps(
 //     from the committed root, which an older reader may still observe, so it waits for the pins to drain;
 //   - periodic: it walks (O(pages)) only once the pages off the free list pass ~2× the live count at
 //     the last compaction (reclaimDue), so the walk is amortized O(height)/commit.
-// written is the pages THIS commit wrote — unioned into the live set so a live GiST R-tree (rewritten
-// wholesale each commit, invisible to reachablePages) is never freed. canReclaim is the caller's
-// watermark decision.
 export function maybeCompact(
   db: Engine,
   snap: Snapshot,
   catRoot: number,
-  written: number[],
   canReclaim: boolean,
   catTag?: Uint8Array,
 ): void {
   if (!db.reclaimWithinSession || !canReclaim || db.paging === null) return;
   if (!reclaimDue(db.pageCount, db.freePages.length, db.liveAtCompaction)) return;
   const reached = reachablePages(snap, db.paging, catRoot, catTag);
-  for (const p of written) reached.add(p);
   const free: number[] = [];
   for (let p = ROOT_PAGE; p < db.pageCount; p++) {
     if (!reached.has(p)) free.push(p);
@@ -996,7 +979,7 @@ export function adoptStaged(
   db.pageCount = staged.pageCount;
   recordBudget(db, staged);
   db.freePages = staged.freeRemaining;
-  maybeCompact(db, snap, staged.rootPage, staged.written, canReclaim, staged.rootTag);
+  maybeCompact(db, snap, staged.rootPage, canReclaim, staged.rootTag);
 }
 
 // repairKeyBlockSteps finishes a credential change a crash interrupted (spec/design/encryption.md §5;

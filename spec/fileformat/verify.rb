@@ -3826,6 +3826,9 @@ MALFORMED_FIXTURES = [
     malformed: :gist_empty, reject: true },
   { file: "malformed_gist_overfull.jed", page_size: 256, tables: [GIST_PROBE_TABLE],
     malformed: :gist_overfull, reject: true },
+  { file: "malformed_gist_shared_root.jed", page_size: 512,
+    tables: [GIST_RANGE_TABLE.merge(indexes: %w[t_g1 t_g2].map { |name| { name: name, cols: [1], kind: "gist" } })],
+    malformed: :gist_shared_root, reject: true },
   { file: "malformed_decimal_group.jed", page_size: 256, tables: [DECIMAL_TABLE],
     malformed: :decimal_group, reject: true },
   { file: "malformed_time_value.jed", page_size: 256, tables: [MALFORMED_TIME_TABLE],
@@ -5208,8 +5211,10 @@ def catalog_entry_records(types, sequences, collations, tables, root_data, index
   end
   tables.each_with_index do |t, ti|
     recs << [cat_key(CAT_TABLE, t[:name]), strip_entry_name(table_entry_bytes(t, nil, nil, nil))]
+    roots = index_roots[ti]
+    roots = [roots.first, roots.first] if forge == :gist_shared_root
     recs << [cat_key(CAT_STATE, t[:name]),
-             table_state_body(root_data[ti], t[:row_count] || t[:rows].length, index_roots[ti])]
+             table_state_body(root_data[ti], t[:row_count] || t[:rows].length, roots)]
     statistics_entries(t).each { |e| recs << statistics_record(e) }
   end
   views.each { |v| recs << [cat_key(CAT_VIEW, v[:name]), strip_entry_name(view_entry_bytes(v))] }
@@ -6171,11 +6176,13 @@ end
 
 # Walk a persisted GiST R-tree (page types 5/6), returning its leaf keys (bound ‖ skey) — the
 # inverse of serialize_gist_index for the round-trip read.
-def read_gist_keys(image, ps, root_page)
+def read_gist_keys(image, ps, root_page, seen)
   keys = []
   walk = lambda do |idx|
     return if idx.zero?
 
+    raise "repeated GiST page" unless seen.add?(idx)
+    yield idx if block_given?
     pg = read_page(image, ps, idx)
     raise "invalid GiST node fanout" unless pg[:item_count].between?(1, GIST_FANOUT)
 
@@ -7661,7 +7668,10 @@ def malformed_fixture_image(fx)
   ps = fx[:page_size]
   # drop_types: the catalog keeps the table but has no composite-type entries (v56: a catalog tree
   # built without them, where the chain's page was patched).
-  image = build_image(fx[:types] || [], [], fx[:tables], ps, forge: fx[:malformed] == :drop_types ? :drop_types : nil)
+  # gist_shared_root: two indexes claim the first tree. An incremental write
+  # cannot retain that root on behalf of both indexes.
+  forge = fx[:malformed] if %i[drop_types gist_shared_root].include?(fx[:malformed])
+  image = build_image(fx[:types] || [], [], fx[:tables], ps, forge: forge)
   # A catalog the reference decoder itself rejects has no roots to read back (the forgery is the
   # table model).
   roots = %i[catalog drop_types].include?(fx[:malformed]) ? {} : table_root_pages(image, ps)
@@ -7766,7 +7776,7 @@ def malformed_fixture_image(fx)
       image.getbyte(i * ps) == PAGE_OVERFLOW && page_u32(image, ps, i, 8) != 0
     end
     set_page_u32(image, ps, first, 8, first)
-  when :none, :catalog, :drop_types
+  when :none, :catalog, :drop_types, :gist_shared_root
     nil
   else
     raise "unknown malformed mutation #{fx[:malformed]}"
@@ -9769,11 +9779,11 @@ def decode_statistics_entry(buf, pos, tables, statistics, expected)
   pos
 end
 
-def decode_image(image)
+def decode_image(image, &gist_page)
   ps = image.byteslice(8, 4).unpack1("N")
   meta = select_meta(image, ps)
   unlock_image(image, ps, meta) if meta[:suite] == 1
-  decode_unlocked(image, ps, meta)
+  decode_unlocked(image, ps, meta, &gist_page)
 ensure
   $enc = nil
 end
@@ -9796,13 +9806,14 @@ def decode_unlocked(image, ps, meta)
   views = cat[:views]
   statistics = cat[:statistics]
   functions = cat[:functions]
+  gist_seen = Set.new
   cat[:tables].each do |entry|
     rows = read_tree_rows(image, ps, entry[:root_data_page], leaf_columns(entry[:columns], entry[:pk]))
     raise "persisted row_count does not match decoded rows" unless entry[:row_count] == rows.length
 
     indexes = entry[:indexes].map do |ix|
       raw = if ix[:kind] == "gist"
-              read_gist_keys(image, ps, ix[:root_page]).sort
+              read_gist_keys(image, ps, ix[:root_page], gist_seen) { |id| yield ix[:name], id if block_given? }.sort
             else
               read_tree_keys(image, ps, ix[:root_page])
             end
@@ -9833,10 +9844,11 @@ def check_images(paths)
   failed = false
   paths.each do |path|
     image = File.binread(path)
-    decoded = decode_image(image)
+    gist = Hash.new { |h, name| h[name] = [] }
+    decoded = decode_image(image) { |name, page| gist[name] << page }
     meta = decoded[:meta]
     puts JSON.generate({ file: path, version: meta[:txid], live: meta[:live], pages: meta[:page_count],
-                         free: decoded[:free_pages].size })
+                         free: decoded[:free_pages].size, gist: gist })
   rescue StandardError => e
     failed = true
     puts JSON.generate({ file: path, error: e.message })

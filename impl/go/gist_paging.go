@@ -22,6 +22,11 @@ func (s *gistDiskSource) node(ref pageRef, depth int) *gistNode {
 }
 
 func newDiskGistTree(paging *sharedPaging, ops []gistOpclass, root pageRef, pageCount uint32) *gistTree {
+	if root.page == 0 {
+		tree := newGistTree()
+		tree.ops = ops
+		return tree
+	}
 	source := &gistDiskSource{paging: paging, ops: ops, pageCount: pageCount}
 	return &gistTree{root: source.node(root, 1), ops: ops, len: -1}
 }
@@ -103,18 +108,18 @@ func (p *gistProbe) load(n *gistNode) (*gistNode, error) {
 	return n.loadOnce(p.seen)
 }
 
-func (n *gistNode) walk(seen, skip map[uint32]bool, page func(uint32), leaf func(gistLeafEntry) error) error {
-	if d := n.disk; d != nil {
-		if skip[d.ref.page] {
-			return nil
-		}
-		if page != nil {
-			page(d.ref.page)
-		}
+func (n *gistNode) walk(seen, skip map[uint32]bool, page func(pageRef, *gistNode) error, leaf func(gistLeafEntry) error) error {
+	if d := n.disk; d != nil && skip[d.ref.page] {
+		return nil
 	}
 	node, err := n.loadOnce(seen)
 	if err != nil {
 		return err
+	}
+	if d := n.disk; d != nil && page != nil {
+		if err := page(d.ref, node); err != nil {
+			return err
+		}
 	}
 	if leaf != nil {
 		for _, e := range node.entries {
@@ -131,8 +136,30 @@ func (n *gistNode) walk(seen, skip map[uint32]bool, page func(uint32), leaf func
 	return nil
 }
 
-func (d *gistDiskNode) walkPages(skip map[uint32]bool, visit func(uint32)) error {
-	return (&gistNode{disk: d}).walk(map[uint32]bool{}, skip, visit, nil)
+// gistReuse holds only lookup hints from the committed tree. A first entry
+// identifies a candidate even when splits have moved a subtree to a new slot.
+// The writer still compares the full page before retaining a reference.
+type gistReuse struct {
+	source    *gistDiskSource
+	leaves    map[string]pageRef
+	interiors map[uint32]pageRef
+}
+
+func (r *gistReuse) remember(ref pageRef, n *gistNode) error {
+	var duplicate bool
+	if n.leaf {
+		key := string(n.entries[0].skey)
+		_, duplicate = r.leaves[key]
+		r.leaves[key] = ref
+	} else {
+		key := n.children[0].node.disk.ref.page
+		_, duplicate = r.interiors[key]
+		r.interiors[key] = ref
+	}
+	if duplicate {
+		return newError(DataCorrupted, "duplicate first entry in GiST tree")
+	}
+	return nil
 }
 
 // Canonical, set-ordered indexes use the flat leaf store during mutations.
@@ -144,7 +171,11 @@ func (s *tableStore) restoreCanonicalGistStore() error {
 	}
 	tree := s.gist
 	fresh := newTableStore(s.cap, nil)
-	if err := tree.root.walk(map[uint32]bool{}, nil, nil, func(e gistLeafEntry) error {
+	var reuse *gistReuse
+	if d := tree.root.disk; d != nil {
+		reuse = &gistReuse{source: d.source, leaves: map[string]pageRef{}, interiors: map[uint32]pageRef{}}
+	}
+	if err := tree.root.walk(map[uint32]bool{}, nil, reuse.remember, func(e gistLeafEntry) error {
 		ok, err := fresh.Insert(gistLeafKey(tree.ops, e.bound, e.skey), nil)
 		if err == nil && !ok {
 			return newError(DataCorrupted, "duplicate GiST leaf key")
@@ -153,7 +184,7 @@ func (s *tableStore) restoreCanonicalGistStore() error {
 	}); err != nil {
 		return err
 	}
-	s.rows, s.gist = fresh.rows, nil
+	s.rows, s.gist, s.gistReuse = fresh.rows, nil, reuse
 	return nil
 }
 
@@ -164,16 +195,27 @@ func (s *snapshot) publishGistRoots(roots map[string]*gistTree) {
 		store := s.indexStores[name]
 		store.rows = pMap{}
 		store.gist = tree
+		store.gistReuse = nil // including a deletion that emptied the tree
 		if gistOpsUsable(tree.ops) {
 			s.gistTrees[name] = tree
 		}
 	}
 }
 
-func (lc liveCount) walkLoadedGist(visit func(uint32)) error {
+// walkDiskGist visits pages of committed indexes, or the roots prepared by
+// the current write for a pre-publication reachability check. When retiring
+// pages from the previous snapshot, skip each retained subtree wholesale.
+func (s *snapshot) walkDiskGist(pending map[string]*gistTree, skip map[uint32]bool, visit func(uint32)) error {
 	seen := map[uint32]bool{}
-	for _, root := range lc.diskGist {
-		if err := (&gistNode{disk: root}).walk(seen, nil, visit, nil); err != nil {
+	for name, store := range s.indexStores {
+		tree := store.gist
+		if pending != nil {
+			tree = pending[name]
+		}
+		if tree == nil || tree.root.disk == nil {
+			continue
+		}
+		if err := tree.root.walk(seen, skip, func(ref pageRef, _ *gistNode) error { visit(ref.page); return nil }, nil); err != nil {
 			return err
 		}
 	}

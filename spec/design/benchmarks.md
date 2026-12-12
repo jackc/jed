@@ -23,23 +23,43 @@ canonical record for the `bench/` subsystem.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with
-2,000 distinct integer keys and an empty recovery manifest. Every timed open starts
-from a fresh local copy with locking and fsync disabled and the OS cache warm. Timings
-exclude setup, copying, closing and process startup. Three warmups precede eleven
-samples. The driver checks the point result on every iteration and compares hashes
-of the files across cores. Raw samples and medians go to `bench/results/gist-<stamp>`
-or `JED_GIST_RESULTS`. To compare older cores, copy the workers and workload into that
-checkout, set `JED_GIST_ROOT` to its path, and run the same task. Compare the two
-result directories with `mise run bench:diff <after> <before>`.
+2,000 distinct integer keys and an empty recovery manifest. Each iteration starts
+from a fresh local copy with locking and fsync disabled and the OS cache warm.
+The worker times open, open through the first point lookup, an insert into a
+different table, reopen after that commit, and an indexed update of the highest
+key. Setup, copying, closing, process startup and a final reopen to verify both
+writes are outside the samples. Three warmups precede eleven samples.
 
-On a Core Ultra 9 285K, the demand-paging change measured the following median
-milliseconds against `1772650c8`. The second measurement includes open.
+The driver checks query results on every iteration, compares final file hashes
+across cores and reads both commit manifest counts. Raw samples and medians go
+to `bench/results/gist-<stamp>` or `JED_GIST_RESULTS`. To compare older cores,
+copy the workers and workload into that checkout, set `JED_GIST_ROOT` to its
+path and run the same task. Compare result directories with
+`mise run bench:diff <after> <before>`.
 
-| Core | Open before | Open after | Open + point probe before | Open + point probe after |
-| --- | ---: | ---: | ---: | ---: |
-| Go | 14.135 | 0.261 | 14.325 | 0.455 |
-| Rust | 12.279 | 0.215 | 12.369 | 0.476 |
-| TypeScript | 22.766 | 0.468 | 23.461 | 1.124 |
+Median milliseconds on a Core Ultra 9 285K, measured sequentially with the same
+workload at `1772650c8`, with demand paging alone and with page reuse added.
+
+| Core | Version | Open | Open + probe | Unrelated commit | Reopen | Indexed edit |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Go | Baseline | 11.865 | 12.004 | 28.766 | 20.478 | 22.177 |
+| Go | Paging | 0.156 | 0.301 | 23.990 | 4.470 | 30.978 |
+| Go | Paging + reuse | 0.227 | 0.443 | 0.493 | 0.155 | 19.971 |
+| Rust | Baseline | 11.934 | 12.029 | 21.212 | 18.580 | 18.179 |
+| Rust | Paging | 0.095 | 0.236 | 27.363 | 7.121 | 33.704 |
+| Rust | Paging + reuse | 0.093 | 0.221 | 0.229 | 0.080 | 19.530 |
+| TypeScript | Baseline | 19.573 | 20.070 | 33.753 | 25.349 | 30.720 |
+| TypeScript | Paging | 0.314 | 0.729 | 29.386 | 6.463 | 55.585 |
+| TypeScript | Paging + reuse | 0.320 | 0.762 | 0.634 | 0.279 | 36.272 |
+
+In every core, each commit had 1,988 manifest entries at baseline and with paging
+alone. Reuse reduced those counts to 2 for the unrelated insert and 13 for the
+indexed update. These are totals for the whole commit, including the catalog.
+Recovery still validates the latest manifest. The first edit after open restores
+the leaf store and rebuilds the canonical tree. The baseline did part of this work
+at open. The isolated edit took 7.4% longer than baseline in Rust and 18.1% longer
+in TypeScript. It took 9.9% less time in Go. Reuse improved the edit over paging
+alone by 35–42% across the three cores.
 
 **Page-sized AEAD experiment (2026-10-17).** `mise run bench:aead` measures AES-256-GCM and
 ChaCha20-Poly1305 at 4/8/16/64 KiB in isolated benchmark packages across RustCrypto, Go,

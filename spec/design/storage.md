@@ -257,9 +257,9 @@ sits so the options stay open (CLAUDE.md §9).
 - **Live page count** — ✅ **landed (v34).** Meta offset 56 records the exact number of pages
   reachable from the catalog root, so the file-backed `max_storage_bytes` limit
   ([memory.md](memory.md) §8.7) never walks the file at open. Each commit derives the new count from
-  the previous one: it adds every page it writes, and subtracts the previous catalog chain and GiST
-  forest (both rewritten whole; from v56 the catalog is a tree and only the GiST forest is) and the
-  previous B-tree pages outside the subtrees the two snapshots share, with each orphaned leaf's overflow pages counted from its external pointers' lengths —
+  the previous one. Add every live page the commit writes and subtract the previous B-tree
+  (including the v56 catalog) and GiST pages outside the subtrees the two snapshots share.
+  Count each orphaned leaf's overflow pages from its external pointers' lengths,
   except the chains a rewritten record kept ([large-values.md](large-values.md) §15).
 - **The catalog as a B+tree** — **`format_version` 56: landed in all three cores, the Ruby
   reference and the goldens (2026-11-28)**

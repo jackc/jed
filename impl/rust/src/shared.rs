@@ -757,7 +757,7 @@ impl Storage {
         for (index, _) in &write.pages {
             self.paging.invalidate(*index);
         }
-        snap.publish_gist_roots(&self.paging, write.gist_roots, write.page_count);
+        snap.publish_gist_roots(write.gist_roots);
         snap.cat_grew = false; // the commit is planned and written; the fact was its plan's
         snap.demote_clean_leaves();
         Ok(StagedCommit {
@@ -781,7 +781,7 @@ impl Storage {
         self.adopted_txid = Some(snap.txid);
         self.budget.record(&staged);
         self.free_pages = staged.free_remaining;
-        self.maybe_compact(snap, staged.root, &staged.written, can_reclaim)
+        self.maybe_compact(snap, &staged.written, can_reclaim)
     }
 
     /// Plan an in-memory commit's page allocation under the domain's `max_storage_bytes` limit
@@ -858,12 +858,7 @@ impl Storage {
         ctx: &BudgetCtx<'_>,
     ) -> Result<(crate::format::LiveCount, Vec<u32>)> {
         let (live, tree) = if self.incr_on() {
-            self.live.after_ids(
-                write,
-                ctx.prev,
-                &self.paging,
-                self.incr.as_ref().is_some_and(|incr| incr.known),
-            )?
+            self.live.after_ids(write, ctx.prev, &self.paging)?
         } else {
             (self.live.after(write, ctx.prev, &self.paging)?, Vec::new())
         };
@@ -893,8 +888,7 @@ impl Storage {
         if self.budget.last_cat_root.page == 0 {
             return Ok(false); // no commit yet: nothing has been orphaned
         }
-        let mut reached =
-            crate::format::reachable_pages(prev, &self.paging, self.budget.last_cat_root)?;
+        let mut reached = crate::format::reachable_pages(prev, &self.paging, None)?;
         reached.extend(self.budget.last_written.iter().copied());
         let free: Vec<u32> = (self.paging.cap().first_body()..self.page_count)
             .filter(|p| !reached.contains(p))
@@ -1386,10 +1380,7 @@ impl Storage {
         let plan = match crate::format::plan_free_list(
             snap,
             &self.paging,
-            write.root,
-            &write.pages,
-            &write.free_remaining,
-            write.page_count,
+            &write,
             self.live_at_compaction,
             self.free_gen_txid,
             ps,
@@ -1406,7 +1397,6 @@ impl Storage {
             &pending,
             allowed,
             incr.as_ref().map(|(plan, _)| plan),
-            write.remap.as_deref(),
         ) {
             Ok(plan) => plan,
             Err(e) => {
@@ -1495,7 +1485,7 @@ impl Storage {
         self.free_gen_txid = plan.generation;
         self.live = live;
         if is_incr && self.incr.as_ref().is_some_and(|incr| incr.unknown_before) {
-            // A commit after a foreign one could not orphan that commit's wholesale pages: they stay
+            // A commit after a foreign one could not orphan that commit's manifest-overflow pages: they stay
             // unlisted until a rebuild.
             let leaked = self.incr_leaked().max(0);
             self.incr
@@ -1517,7 +1507,7 @@ impl Storage {
         if cap_reached {
             self.start_cap_flush();
         }
-        snap.publish_gist_roots(&self.paging, write.gist_roots, plan.page_count);
+        snap.publish_gist_roots(write.gist_roots);
         Ok(cap_reached)
     }
 
@@ -1613,7 +1603,7 @@ impl Storage {
             written: write.pages.iter().map(|(index, _)| *index).collect(),
             free_remaining: write.free_remaining,
         };
-        snap.publish_gist_roots(&self.paging, write.gist_roots, write.page_count);
+        snap.publish_gist_roots(write.gist_roots);
         self.adopt_staged(snap, staged, can_reclaim)
     }
 
@@ -1624,12 +1614,10 @@ impl Storage {
     /// A no-op for a non-reclaim domain; deferred while an older version is pinned (`can_reclaim` false);
     /// periodic — walks (O(pages)) only once the pages off the free list pass ~2× the live count at
     /// the last compaction ([`reclaim_due`](crate::format::reclaim_due)), so the walk is amortized
-    /// O(height)/commit. `written` is the pages **this commit wrote** — unioned into the live set so a
-    /// live GiST R-tree (rewritten wholesale each commit, invisible to `reachable_pages`) is never freed.
+    /// O(height)/commit. Full reachability includes retained GiST subtrees.
     pub(crate) fn maybe_compact(
         &mut self,
         snap: &Snapshot,
-        cat_root: crate::format::PageRef,
         written: &[u32],
         can_reclaim: bool,
     ) -> Result<()> {
@@ -1643,7 +1631,7 @@ impl Storage {
         ) {
             return Ok(());
         }
-        let mut reached = crate::format::reachable_pages(snap, &self.paging, cat_root)?;
+        let mut reached = crate::format::reachable_pages(snap, &self.paging, None)?;
         reached.extend(written.iter().copied());
         self.free_pages = (self.paging.cap().first_body()..self.page_count)
             .filter(|p| !reached.contains(p))
@@ -2278,7 +2266,7 @@ impl Shared {
         )?;
         st.page_count = delta.page_count;
         // The client's commit was not planned here: its listed pages keep their generations, and
-        // the new state's wholesale pages are unknown (incremental-reclaim.md §3.5).
+        // the new state's manifest-overflow pages are unknown (incremental-reclaim.md §3.5).
         if let Some(incr) = st.incr.as_mut() {
             incr.foreign(&free, manifest_pages);
         }

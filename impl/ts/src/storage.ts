@@ -14,7 +14,15 @@ import type { Unfetched, Value } from "./value.ts";
 import { type Cap, NO_TAG } from "./cap.ts";
 import type { ColType } from "./catalog.ts";
 import { engineError } from "./errors.ts";
-import { type DiskGist, walkDiskGistSteps } from "./gist.ts";
+import {
+  buildGistFromLeafKeys,
+  type DiskGist,
+  type GistHints,
+  type GistOpclass,
+  type GistTree,
+  restoreGistKeysSteps,
+  sameGistOps,
+} from "./gist.ts";
 import {
   decodedLeafCopy,
   decodedRows,
@@ -108,6 +116,8 @@ export class TableStore {
   // A committed GiST tree owns the keys in place of the flat writer map.
   // A clone shares the descriptor until its first actual edit.
   diskGist: DiskGist | null = null;
+  gistHints: GistHints | null = null;
+  private writerGist: { ops: GistOpclass[]; tree: GistTree } | null = null;
   // nextRowid is the next synthetic rowid for a table with no primary key. Monotonic —
   // never reused, so a DELETE-then-INSERT cannot collide with a freed key. Unused for
   // tables with a primary key. Reconstructed on load (spec/fileformat).
@@ -178,6 +188,8 @@ export class TableStore {
       this.shape.keyLen,
     );
     store.diskGist = this.diskGist;
+    store.gistHints = this.gistHints;
+    store.writerGist = this.writerGist;
     store.staged = this.staged;
     store.stagedKeys = this.stagedKeys.clone();
     store.net = this.net;
@@ -335,7 +347,20 @@ export class TableStore {
     return recordFootprint(this.colTypes, key, row, this.cap, this.compressMemo());
   }
 
+  // Staging may run before the statement publishes its tree. Reuse only
+  // an immutable build owned by this leaf store for these same opclasses.
+  *canonicalGistSteps(ops: GistOpclass[]): Steps<GistTree> {
+    const cached = this.writerGist;
+    if (cached && sameGistOps(cached.ops, ops)) return cached.tree;
+    const keys = (yield* this.entriesInKeyOrderSteps()).map((e) => e.key);
+    const tree = buildGistFromLeafKeys(ops, keys);
+    this.writerGist = { ops, tree };
+    return tree;
+  }
+
   installDiskGist(tree: DiskGist): void {
+    this.writerGist = null;
+    this.gistHints = null;
     this.diskGist = tree;
     this.rows = new PMap();
   }
@@ -344,10 +369,8 @@ export class TableStore {
   // keys untouched and retain the old root if validation or I/O fails.
   private *restoreGistSteps(tree: DiskGist): Steps<void> {
     const flat = new TableStore(this.cap, []);
-    yield* walkDiskGistSteps(tree, {
-      leaf: (key) => {
-        if (!flat.insert(key, [])) throw engineError("data_corrupted", "duplicate GiST leaf key");
-      },
+    this.gistHints = yield* restoreGistKeysSteps(tree, (key) => {
+      if (!flat.insert(key, [])) throw engineError("data_corrupted", "duplicate GiST leaf key");
     });
     this.rows = flat.rows;
     this.diskGist = null;
@@ -366,6 +389,7 @@ export class TableStore {
     if ((yield* this.rows.getSteps(key, src)) !== undefined) return false;
     const [weight, stored] = this.weight(key, row);
     yield* this.rows.putSteps(key, row, weight, this.cap, this.writeShape(), src);
+    this.writerGist = null;
     this.stage(key, stored);
     return true;
   }
@@ -397,6 +421,7 @@ export class TableStore {
   *replaceSteps(key: Uint8Array, row: Row): Steps<void> {
     const [weight, stored] = this.weight(key, row);
     yield* this.rows.putSteps(key, row, weight, this.cap, this.writeShape(), this.leafSrc());
+    this.writerGist = null;
     this.stage(key, stored);
   }
 
@@ -409,7 +434,10 @@ export class TableStore {
   *removeSteps(key: Uint8Array): Steps<boolean> {
     if (this.diskGist !== null) yield* this.restoreGistSteps(this.diskGist);
     const removed = yield* this.rows.deleteSteps(key, this.cap, this.writeShape(), this.leafSrc());
-    if (removed) this.unstage(key);
+    if (removed) {
+      this.writerGist = null;
+      this.unstage(key);
+    }
     return removed;
   }
 

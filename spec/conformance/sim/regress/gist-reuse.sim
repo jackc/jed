@@ -1,0 +1,62 @@
+# Inspect the physical trees in successive generations. A non-key update
+# preserves both indexes. An edit at the high end changes only one path in
+# one tree (six pages replaced out of 89). The other tree must stay intact,
+# even after earlier pages retire.
+# format: simulation
+# profile: encryption
+# encrypted: 1
+# seed: 4
+# page_size: 1024
+# cache_bytes: 4096
+# clock: 1700000000000000
+# gist_reuse: spans_g all 83 all all all
+# gist_reuse: rooms_g all all 83 all all
+open w1 write
+on w1 CREATE TABLE bookings (id i32 PRIMARY KEY, span i32range, room i32, note i32)
+on w1 INSERT INTO bookings SELECT i, i32range(i,i+4), i, 0 FROM generate_series(1,96) s(i)
+on w1 CREATE INDEX spans_g ON bookings USING gist(span)
+on w1 CREATE INDEX rooms_g ON bookings USING gist(room)
+commit w1
+crash process
+open w2 write
+on w2 UPDATE bookings SET note=1 WHERE id=96
+commit w2
+crash process
+open w3 write
+on w3 UPDATE bookings SET span=i32range(100,104) WHERE id=96
+on w3 SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM bookings WHERE span && i32range(101,102)) <> (SELECT count(CASE WHEN span && i32range(101,102) THEN 1 END) FROM bookings)
+commit w3
+crash process
+open w4 write
+on w4 UPDATE bookings SET room=102 WHERE id=96
+commit w4
+crash process
+open w5 write
+on w5 CREATE TABLE other (id i32 PRIMARY KEY)
+on w5 INSERT INTO other VALUES (1)
+commit w5
+crash process
+# Restoring the old leaf set in the second statement must reuse every
+# original page even though the first statement built a different tree.
+open w6 write
+on w6 UPDATE bookings SET room=110 WHERE id=96
+on w6 SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM bookings WHERE room=110) <> (SELECT count(CASE WHEN room=110 THEN 1 END) FROM bookings)
+on w6 UPDATE bookings SET room=102 WHERE id=96
+on w6 SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM bookings WHERE room=102) <> (SELECT count(CASE WHEN room=102 THEN 1 END) FROM bookings)
+commit w6
+crash process
+open r1 read
+on r1 SELECT id FROM bookings WHERE room=102
+on r1 SELECT id FROM bookings WHERE span && i32range(101,102)
+close r1
+check
+rekey 2
+check
+open w7 write
+on w7 DELETE FROM bookings
+commit w7
+open w8 write
+on w8 INSERT INTO bookings SELECT i, i32range(i,i+4), i, 0 FROM generate_series(1,96) s(i)
+commit w8
+reopen
+check

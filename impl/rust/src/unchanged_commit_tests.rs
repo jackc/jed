@@ -8,6 +8,7 @@ struct Counts {
     store: MemoryBlockStore,
     page_size: usize,
     gist_reads: usize,
+    gist_writes: usize,
     writes: usize,
     syncs: usize,
     grows: usize,
@@ -24,6 +25,9 @@ impl BlockStore for CountingStore {
     }
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
         let mut c = self.0.lock().unwrap();
+        if bytes.len() == c.page_size && gist_page(bytes) {
+            c.gist_writes += 1;
+        }
         c.writes += 1;
         c.store.write_at(offset, bytes)
     }
@@ -56,6 +60,7 @@ fn counting_db(bytes: Vec<u8>) -> (Database, Arc<Mutex<Counts>>) {
     let count = Arc::new(Mutex::new(Counts {
         page_size: u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize,
         gist_reads: 0,
+        gist_writes: 0,
         store: MemoryBlockStore::new(bytes),
         writes: 0,
         syncs: 0,
@@ -72,8 +77,7 @@ fn counting_db(bytes: Vec<u8>) -> (Database, Arc<Mutex<Counts>>) {
     (Database::from_engine(engine), count)
 }
 
-#[test]
-fn gist_page_reads_follow_the_probe() {
+fn gist_counting_db() -> (Database, Arc<Mutex<Counts>>, usize) {
     // Serialize from scratch, so no recovery manifest includes index pages.
     let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut s = db.session(SessionOptions::default());
@@ -88,6 +92,12 @@ fn gist_page_reads_follow_the_probe() {
     let size = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let pages = bytes.chunks_exact(size).filter(|p| gist_page(p)).count();
     let (disk, count) = counting_db(bytes);
+    (disk, count, pages)
+}
+
+#[test]
+fn gist_page_reads_follow_the_probe() {
+    let (disk, count, pages) = gist_counting_db();
     assert_eq!(count.lock().unwrap().gist_reads, 0);
     let mut s = disk.session(SessionOptions::default());
     let Outcome::Query { rows, .. } = s
@@ -102,6 +112,103 @@ fn gist_page_reads_follow_the_probe() {
         reads > 0 && reads < pages / 2,
         "read {reads} of {pages} GiST pages"
     );
+}
+
+#[test]
+fn gist_serialization_tracks_private_edits_during_staging() {
+    let (db, _, _) = gist_counting_db();
+    let mut snap = (*db.0.roots.read().unwrap().committed).clone();
+    // Restore the committed leaves and build the next statement's tree.
+    assert!(!snap.index_store_mut("t_v").remove(&[]).unwrap());
+    snap.rebuild_gist_trees().unwrap();
+    let store = snap.index_store("t_v");
+    let ops = [crate::gist::GistOpclass::Scalar];
+    let tree = store.canonical_gist(&ops).unwrap();
+    assert!(Arc::ptr_eq(&tree, store.resident_gist.as_ref().unwrap()));
+    let key = store.iter_entries().unwrap()[0].0.clone();
+    let before = snap.to_image(4096, 1).unwrap();
+
+    // During staging the read view still has the original leaf. Serialization
+    // must see the writer's deletion before the next statement refresh.
+    let mut writer = snap.clone();
+    assert!(writer.index_store_mut("t_v").remove(&key).unwrap());
+    let staged = writer.to_image(4096, 1).unwrap();
+    assert_ne!(staged, before);
+    writer.rebuild_gist_trees().unwrap();
+    assert_eq!(writer.to_image(4096, 1).unwrap(), staged);
+    writer
+        .index_store_mut("t_v")
+        .insert(key, Vec::new())
+        .unwrap();
+    assert_eq!(writer.to_image(4096, 1).unwrap(), before);
+    assert!(Arc::ptr_eq(
+        &tree,
+        &snap.index_store("t_v").canonical_gist(&ops).unwrap()
+    ));
+}
+
+#[test]
+fn gist_commits_reuse_root_and_untouched_subtrees() {
+    let (db, count, pages) = gist_counting_db();
+    // Exercise planning and the orphan walk before any optional full
+    // verification (which other tests turn on globally).
+    {
+        let prev = db.0.roots.read().unwrap().committed.clone();
+        let mut next = (*prev).clone();
+        let storage = db.0.storage.lock().unwrap();
+        let write = next
+            .incremental_image(
+                storage.page_size,
+                storage.page_count,
+                &[],
+                true,
+                Some(&storage.paging),
+            )
+            .unwrap();
+        let (live, _) = storage
+            .live
+            .after_ids(&write, &prev, &storage.paging)
+            .unwrap();
+        assert_eq!(live, storage.live);
+        assert_eq!(count.lock().unwrap().gist_reads, 0);
+    }
+    let mut s = db.session(SessionOptions::default());
+    s.execute("CREATE TABLE other (id i32 PRIMARY KEY)", &[])
+        .unwrap();
+    assert_eq!(count.lock().unwrap().gist_writes, 0);
+
+    // A changed last leaf and its ancestors require new pages. A page's
+    // first key alone cannot prove its remaining entries stayed the same.
+    s.execute("UPDATE t SET v=241 WHERE id=240", &[]).unwrap();
+    let written = count.lock().unwrap().gist_writes;
+    assert!(
+        written > 1 && written < pages / 2,
+        "rewrote {written} of {pages} GiST pages"
+    );
+    let (reopened, _) = counting_db(image(&count));
+    let mut reader = reopened.session(SessionOptions::default());
+    for (v, id) in [(187, 187), (241, 240)] {
+        let Outcome::Query { rows, .. } = reader
+            .query_outcome(&format!("SELECT id FROM t WHERE v={v}"), &[])
+            .unwrap()
+        else {
+            panic!("expected rows")
+        };
+        assert_eq!(rows, vec![vec![crate::Value::Int(id)]]);
+    }
+    // REINDEX starts fresh even when its result has the same bytes.
+    s.execute("REINDEX INDEX t_v", &[]).unwrap();
+    assert_eq!(count.lock().unwrap().gist_writes - written, pages);
+    // No private candidate from a committed deletion may survive into
+    // a later rebuild of the same key set.
+    s.execute("DELETE FROM t", &[]).unwrap();
+    let before = count.lock().unwrap().gist_writes;
+    s.execute(
+        "INSERT INTO t SELECT i,i FROM generate_series(1,240) i",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(count.lock().unwrap().gist_writes - before, pages);
 }
 
 #[test]

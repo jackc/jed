@@ -557,55 +557,88 @@ type gistPage struct {
 // writes pages out (host compaction's image stream) never holds the index's pages at once. alloc
 // hands out the next page number. Returns the root page, or emit's first error.
 func serializeGistTree(t *gistTree, ops []gistOpclass, alloc func() uint32, emit func(gistPage) error) (uint32, error) {
-	root, err := serializeGistTreeTagged(t, ops, 0, alloc, func(p gistPage) (pageTag, error) { return noTag, emit(p) })
+	w := gistPageWriter{ops: ops, alloc: alloc, emit: func(p gistPage) (pageTag, error) { return noTag, emit(p) }}
+	root, err := w.serialize(t.root)
 	return root.page, err
 }
 
-// serializeGistTreeTagged is serializeGistTree where emit returns the tag of the page it stored, which
-// an interior entry carries after its child page when tagLen is 16 (an encrypted file —
-// spec/fileformat/encrypted.md §2). Returns the root page and its tag.
-func serializeGistTreeTagged(t *gistTree, ops []gistOpclass, tagLen int, alloc func() uint32, emit func(gistPage) (pageTag, error)) (pageRef, error) {
-	return gistSerializeNode(t.root, ops, tagLen, alloc, emit, map[uint32]bool{})
+// An encrypted interior entry carries the tag returned for the child, whether
+// it was freshly sealed or retained (spec/fileformat/encrypted.md §2).
+type gistPageWriter struct {
+	ops    []gistOpclass
+	tagLen int
+	alloc  func() uint32
+	emit   func(gistPage) (pageTag, error)
+	seen   map[uint32]bool // full-image copy of a disk tree
+	reuse  *gistReuse      // incremental write of a privately rebuilt tree
+	kept   map[uint32]bool
 }
 
-func gistSerializeNode(ref *gistNode, ops []gistOpclass, tagLen int, alloc func() uint32, emit func(gistPage) (pageTag, error), seen map[uint32]bool) (pageRef, error) {
-	node, err := ref.loadOnce(seen)
+func (w *gistPageWriter) serialize(ref *gistNode) (pageRef, error) {
+	if ref.disk != nil && w.seen == nil {
+		w.seen = make(map[uint32]bool)
+	}
+	node, err := ref.loadOnce(w.seen)
 	if err != nil {
 		return pageRef{}, err
 	}
+	var payload []byte
+	var candidate pageRef
 	if node.leaf {
-		var payload []byte
 		for i := range node.entries {
-			b := encodeBoundTuple(ops, node.entries[i].bound)
+			b := encodeBoundTuple(w.ops, node.entries[i].bound)
 			payload = appendU16(payload, uint16(len(b)))
 			payload = append(payload, b...)
 			payload = appendU16(payload, uint16(len(node.entries[i].skey)))
 			payload = append(payload, node.entries[i].skey...)
 		}
-		pageNo := alloc()
-		tag, err := emit(gistPage{pageNo: pageNo, pageType: pageGistLeaf, itemCount: uint32(len(node.entries)), payload: payload})
-		return pageRef{page: pageNo, tag: tag}, err
+		if w.reuse != nil {
+			candidate = w.reuse.leaves[string(node.entries[0].skey)]
+		}
+		return w.write(candidate, gistPage{pageType: pageGistLeaf, itemCount: uint32(len(node.entries)), payload: payload})
 	}
-	// Children first (post-order), in the node's canonical entry order.
-	childPages := make([]pageRef, len(node.children))
-	for i := range node.children {
-		pg, err := gistSerializeNode(node.children[i].node, ops, tagLen, alloc, emit, seen)
+	// Decide each child first, in canonical entry order. The resulting
+	// references, including their tags, take part in the parent's comparison.
+	for i, c := range node.children {
+		child, err := w.serialize(c.node)
 		if err != nil {
 			return pageRef{}, err
 		}
-		childPages[i] = pg
-	}
-	var payload []byte
-	for i := range node.children {
-		b := encodeBoundTuple(ops, node.children[i].bound)
+		if i == 0 && w.reuse != nil {
+			candidate = w.reuse.interiors[child.page]
+		}
+		b := encodeBoundTuple(w.ops, c.bound)
 		payload = appendU16(payload, uint16(len(b)))
 		payload = append(payload, b...)
-		payload = appendU32(payload, childPages[i].page)
-		payload = append(payload, childPages[i].tag[:tagLen]...)
+		payload = appendU32(payload, child.page)
+		payload = append(payload, child.tag[:w.tagLen]...)
 	}
-	pageNo := alloc()
-	tag, err := emit(gistPage{pageNo: pageNo, pageType: pageGistInterior, itemCount: uint32(len(node.children)), payload: payload})
-	return pageRef{page: pageNo, tag: tag}, err
+	return w.write(candidate, gistPage{pageType: pageGistInterior, itemCount: uint32(len(node.children)), payload: payload})
+}
+
+func (w *gistPageWriter) write(candidate pageRef, p gistPage) (pageRef, error) {
+	if candidate.page != 0 {
+		if w.kept[candidate.page] {
+			return pageRef{}, newError(DataCorrupted, "GiST page retained twice")
+		}
+		block, err := w.reuse.source.paging.readBody(candidate)
+		if err != nil {
+			return pageRef{}, err
+		}
+		old, err := parsePage(block)
+		if err != nil {
+			return pageRef{}, err
+		}
+		// Each of the itemCount entries is self-delimiting. Any remaining
+		// bytes in the old payload are unused page padding.
+		if old.pageType == p.pageType && old.itemCount == p.itemCount && bytes.HasPrefix(old.payload, p.payload) {
+			w.kept[candidate.page] = true
+			return candidate, nil
+		}
+	}
+	p.pageNo = w.alloc()
+	tag, err := w.emit(p)
+	return pageRef{page: p.pageNo, tag: tag}, err
 }
 
 // ---- the leaf-key codec + canonical-order build (the executor/serializer API) -----------------

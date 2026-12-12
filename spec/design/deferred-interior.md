@@ -451,8 +451,9 @@ entry, which is an independent lookup, not a chain.
 **Scope.** Interior pages of a table B+tree and of a B-tree or GIN index (`page_type 3`) only.
 Not catalog pages: a tree root that moves rewrites the catalog chain, as today, and a chain whose
 bytes are unchanged is not rewritten (which is why a non-indexed single-row update writes no catalog
-page, §8.2). (From v56 the catalog is a tree and its interiors are in scope, §10.) Not GiST pages: an R-tree is rewritten whole by every commit that touches it
-([incremental-reclaim.md](incremental-reclaim.md) §3). Not leaves — a leaf has no child pointers.
+page, §8.2). From v56 the catalog is a tree and its interiors are in scope (§10).
+GiST pages retain exact child references and tags ([gist.md §4.1](gist.md)) and never
+use deferred pointers. Leaves have no child pointers.
 
 ### 9.2 Bytes
 

@@ -13,9 +13,9 @@ import (
 // cannot accidentally count as an index traversal.
 type gistCountingStore struct {
 	blockStore
-	pageSize     uint32
-	index        map[uint32]bool
-	reads, pages int
+	pageSize             uint32
+	index                map[uint32]bool
+	reads, writes, pages int
 }
 
 func (s *gistCountingStore) readAt(off int64, length int) ([]byte, error) {
@@ -23,6 +23,13 @@ func (s *gistCountingStore) readAt(off int64, length int) ([]byte, error) {
 		s.reads++
 	}
 	return s.blockStore.readAt(off, length)
+}
+
+func (s *gistCountingStore) writeAt(off int64, block []byte) error {
+	if len(block) == int(s.pageSize) && (block[0] == pageGistLeaf || block[0] == pageGistInterior) {
+		s.writes++
+	}
+	return s.blockStore.writeAt(off, block)
 }
 
 func openCountingGistImage(t *testing.T, img []byte, pageSize uint32, env *Environment) (*engine, *gistCountingStore) {

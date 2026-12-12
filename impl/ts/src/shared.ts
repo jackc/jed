@@ -2120,7 +2120,6 @@ function* adoptRewrittenSteps(st: Engine, paging: SharedPaging): Steps<Snapshot>
   st.incr = loaded.incr;
   st.live = loaded.live;
   st.storageBudget.lastCatRoot = 0;
-  st.storageBudget.lastWritten = [];
   st.dirSynced = true; // compaction's own directory barrier made the new entry durable
   return loaded.committed;
 }

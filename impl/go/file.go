@@ -401,7 +401,7 @@ func (db *engine) persist(snap *snapshot) error {
 	var live liveCount
 	if st.incrActive() { // incr_reclaim.go
 		st.incrMerge(snap.txid) // a bare engine reuses ungated (oldest_live == committed)
-		live, st.incr.tree, err = db.live.afterIDs(write, db.committed, db.paging, st.incr.known)
+		live, st.incr.tree, err = db.live.afterIDs(write, db.committed, db.paging)
 	} else {
 		live, err = db.live.after(write, db.committed, db.paging)
 	}

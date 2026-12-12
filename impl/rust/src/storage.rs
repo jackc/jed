@@ -145,6 +145,11 @@ pub struct TableStore {
     rows: PMap,
     /// An unmodified GiST index owns a disk root instead of a flat key store.
     pub(crate) disk_gist: Option<Arc<crate::gist::disk::DiskGist>>,
+    /// Canonical tree for these private leaf keys. The statement-visible
+    /// tree may still describe an older set while a writer stages pages.
+    pub(crate) resident_gist: Option<Arc<crate::gist::GistTree>>,
+    /// Only a private writer restoring a disk tree can acquire reuse candidates.
+    pub(crate) gist_hints: Option<Arc<crate::gist::disk::GistHints>>,
     /// Next synthetic rowid for a table with no primary key. Monotonic — never
     /// reused, so a DELETE-then-INSERT cannot collide with a freed key. Unused for
     /// tables that have a primary key. Reconstructed on load (spec/fileformat).
@@ -216,6 +221,8 @@ impl TableStore {
         TableStore {
             rows: PMap::new(),
             disk_gist: None,
+            resident_gist: None,
+            gist_hints: None,
             next_rowid: 0,
             cap,
             col_types: shape.col_types.clone(),
@@ -245,6 +252,8 @@ impl TableStore {
         TableStore {
             rows: PMap::new(),
             disk_gist: None,
+            resident_gist: None,
+            gist_hints: None,
             next_rowid: self.next_rowid,
             cap: self.cap,
             col_types: self.col_types.clone(),
@@ -298,13 +307,32 @@ impl TableStore {
             .then(|| crate::compress_memo::lend_to_tree(self.memo.upgrade()))
     }
 
+    /// Use the statement-end build for serialization. Staging may arrive
+    /// earlier and must build from the current keys instead.
+    pub(crate) fn canonical_gist(
+        &self,
+        ops: &[crate::gist::GistOpclass],
+    ) -> Result<Arc<crate::gist::GistTree>> {
+        if let Some(tree) = &self.resident_gist
+            && tree.ops == ops
+        {
+            return Ok(tree.clone());
+        }
+        let entries = self.iter_entries()?;
+        Ok(Arc::new(crate::gist::build_from_leaf_keys(
+            ops,
+            entries.iter().map(|(k, _)| k.as_slice()),
+        )?))
+    }
+
     /// Materialize canonical maintenance keys only in the writer's private copy.
     /// Loading committed entries must neither stage writes nor expose a partial
     /// rebuild after a bad page. A snapshot still uses the original disk tree.
-    fn restore_gist_keys(&mut self) -> Result<()> {
+    fn prepare_gist_edit(&mut self) -> Result<()> {
+        self.resident_gist = None;
         if let Some(tree) = &self.disk_gist {
             let mut fresh = Self::new(self.cap, Vec::new());
-            tree.leaf_keys(|key| fresh.put_unstaged(key, Vec::new()))?;
+            self.gist_hints = Some(tree.restore(|key| fresh.put_unstaged(key, Vec::new()))?);
             self.rows = fresh.rows;
             self.disk_gist = None;
         }
@@ -313,14 +341,16 @@ impl TableStore {
 
     pub(crate) fn publish_gist(&mut self, tree: Arc<crate::gist::disk::DiskGist>) {
         self.rows = PMap::new();
+        self.resident_gist = None;
         self.disk_gist = Some(tree);
+        self.gist_hints = None;
     }
 
     /// Insert a row under its encoded key. Returns `Ok(false)` if the key already exists
     /// (primary-key uniqueness); the caller decides how to surface that. May fault the target leaf
     /// through the buffer pool (an I/O error then propagates).
     pub fn insert(&mut self, key: Vec<u8>, row: Row) -> Result<bool> {
-        self.restore_gist_keys()?;
+        self.prepare_gist_edit()?;
         let (w, stored) = self.weight(&key, &row); // full `&self` borrow — before the leaf source
         // The tree takes the key; staging names it only while staged keys are recorded.
         let staged_key = if self.net { key.clone() } else { Vec::new() };
@@ -449,6 +479,7 @@ impl TableStore {
     /// key order and the rowid counter are untouched. The caller only replaces keys it
     /// just found, so the overwrite always lands on a present key. May fault the target leaf.
     pub fn replace(&mut self, key: &[u8], row: Row) -> Result<()> {
+        self.resident_gist = None;
         let (w, stored) = self.weight(key, &row);
         self.stage(key, stored)?;
         let src = make_src(&self.paging, &self.shape);
@@ -463,7 +494,7 @@ impl TableStore {
     /// Remove the row at `key` (DELETE). Returns whether a row was present. May fault leaves the
     /// delete descends into / rebalances against.
     pub fn remove(&mut self, key: &[u8]) -> Result<bool> {
-        self.restore_gist_keys()?;
+        self.prepare_gist_edit()?;
         let src = make_src(&self.paging, &self.shape);
         let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
         let _memo = self.lend_memo();
@@ -477,6 +508,7 @@ impl TableStore {
     /// Put `row` at `key` without staging it: an edit of the catalog tree, which a commit makes
     /// while it plans and which is no transaction's pending write (format.rs `catalog_tree`).
     pub(crate) fn put_unstaged(&mut self, key: Vec<u8>, row: Row) -> Result<()> {
+        self.resident_gist = None;
         let (w, _) = self.weight(&key, &row);
         let src = make_src(&self.paging, &self.shape);
         let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
@@ -487,6 +519,7 @@ impl TableStore {
 
     /// Delete `key` without touching the staged bytes ([`put_unstaged`](Self::put_unstaged)).
     pub(crate) fn delete_unstaged(&mut self, key: &[u8]) -> Result<()> {
+        self.resident_gist = None;
         let src = make_src(&self.paging, &self.shape);
         let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
         let _memo = self.lend_memo();
@@ -1150,6 +1183,7 @@ impl TableStore {
     /// Install a disk-loaded B+tree skeleton as this store's contents (format.rs `read_skeleton`).
     /// Tables pass the exact v28 catalog row count; index stores pass `None`.
     pub(crate) fn set_skeleton(&mut self, root: Option<Arc<Node>>, count: Option<i64>) {
+        self.resident_gist = None;
         self.rows = PMap::from_skeleton(root, count);
     }
 

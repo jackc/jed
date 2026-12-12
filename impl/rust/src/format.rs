@@ -2386,7 +2386,7 @@ impl Snapshot {
                         next_index += 1;
                         p
                     };
-                    serialize_gist_index(self, table, idx, cap, &mut alloc, &mut |p| {
+                    serialize_gist_index(self, table, idx, cap, None, &mut alloc, &mut |p| {
                         if p.payload.len() > cap.c {
                             return Err(corrupt("GiST node overflows its page"));
                         }
@@ -2589,7 +2589,7 @@ pub(crate) struct IncrementalWrite {
     /// persisting the free-list never grows the file), and reclaims this commit's fresh orphans into
     /// the persisted list too (shared.rs / file.rs — spec/fileformat/format.md *Reclamation*).
     pub(crate) free_remaining: Vec<u32>,
-    /// The committed B-tree pages the new snapshot still references at the boundary of its dirty
+    /// The committed B-tree and GiST pages the new snapshot still references at the boundary of its dirty
     /// region: every clean node or `OnDisk` leaf a dirty node points at, and every clean tree root.
     /// Their subtrees are shared with the previous snapshot, so the live-page delta skips them
     /// ([`LiveCount::after`], spec/design/memory.md §8.7).
@@ -2598,10 +2598,9 @@ pub(crate) struct IncrementalWrite {
     /// chain is shared with the previous snapshot, so the live-page delta does not count it as
     /// orphaned with the leaf that held it before.
     pub(crate) shared_chains: HashSet<u32>,
-    /// How many of `pages` are GiST R-tree pages, which are rewritten whole every commit.
-    pub(crate) gist_pages: u32,
-    /// New authenticated roots to publish after the pages have been written.
-    pub(crate) gist_roots: Vec<(String, PageRef, Vec<crate::gist::GistOpclass>)>,
+    /// The future roots for full reachability while planning, published
+    /// into the snapshot only after the commit succeeds.
+    pub(crate) gist_roots: crate::gist::disk::GistRoots,
     /// The commit adds a catalog entry or lengthens one: the catalog clause of the storage limit's
     /// repair exemption (memory.md §8.3).
     pub(crate) cat_grew: bool,
@@ -2641,7 +2640,6 @@ impl LiveCount {
             paging.cap(),
         )?;
         let live = i64::from(self.live) + write.pages.len() as i64 + i64::from(write.retained)
-            - orphaned_gist_pages(prev, |_| {})? as i64
             - orphaned as i64;
         let live = u32::try_from(live).map_err(|_| corrupt("live page count out of range"))?;
         Ok(LiveCount { live })
@@ -2654,38 +2652,19 @@ impl LiveCount {
         write: &IncrementalWrite,
         prev: &Snapshot,
         paging: &SharedPaging,
-        list_gist: bool,
     ) -> Result<(LiveCount, Vec<u32>)> {
-        let mut ids = orphaned_tree_page_ids(
+        let ids = orphaned_tree_page_ids(
             prev,
             &write.kept,
             &write.shared_chains,
             paging,
             paging.cap(),
         )?;
-        let mut orphans = ids.len() as i64;
-        // A foreign commit leaves the owner without a known wholesale
-        // inventory. Count these pages but leave them unlisted.
-        orphans += orphaned_gist_pages(prev, |page| {
-            if list_gist {
-                ids.push(page);
-            }
-        })? as i64;
-        let live =
-            i64::from(self.live) + write.pages.len() as i64 + i64::from(write.retained) - orphans;
+        let live = i64::from(self.live) + write.pages.len() as i64 + i64::from(write.retained)
+            - ids.len() as i64;
         let live = u32::try_from(live).map_err(|_| corrupt("live page count out of range"))?;
         Ok((LiveCount { live }, ids))
     }
-}
-
-fn orphaned_gist_pages(prev: &Snapshot, mut visit: impl FnMut(u32)) -> Result<usize> {
-    let mut seen = HashSet::new();
-    for st in prev.index_stores_iter() {
-        if let Some(tree) = &st.disk_gist {
-            tree.pages(&mut seen, &mut visit)?;
-        }
-    }
-    Ok(seen.len())
 }
 
 /// [`orphaned_tree_pages`] listing the pages instead of counting them (incremental-reclaim.md §2). An
@@ -2705,7 +2684,11 @@ pub(crate) fn orphaned_tree_page_ids(
             orphaned_node_ids(root, kept, shared, paging, shape, cap, &mut out)?;
         }
     }
+    let mut seen_gist = HashSet::new();
     for st in prev.index_stores_iter() {
+        if let Some(tree) = &st.disk_gist {
+            tree.pages(&mut seen_gist, Some(kept), |page| out.push(page))?;
+        }
         if let Some(root) = st.tree_root() {
             orphaned_node_ids(root, kept, shared, paging, None, cap, &mut out)?;
         }
@@ -2777,14 +2760,14 @@ fn orphaned_leaf_ids(
     })
 }
 
-/// The B-tree pages of `prev` (table data trees and B-tree/GIN index trees) that the new snapshot no
+/// The pages of `prev` (table data trees and B-tree/GIN/GiST index trees) that the new snapshot no
 /// longer references, plus the overflow pages their leaves own (spec/design/memory.md §8.7). A
 /// subtree whose root page is in `kept` is shared and skipped whole: a persisted node is immutable,
 /// so everything under it is shared too. An orphaned leaf orphans every chain it points at except the
 /// ones a rewritten record kept (`shared`, large-values.md §15) — a chain is referenced by exactly one
 /// record of a snapshot, so a kept chain's only old referrer is in an orphaned leaf — and each chain's
-/// page count follows from its external pointer's stored length. The walk reads only orphaned leaves
-/// of tables with spillable columns.
+/// page count follows from its external pointer's stored length. The walk reads orphaned GiST nodes and
+/// orphaned leaves of tables with spillable columns.
 pub(crate) fn orphaned_tree_pages(
     prev: &Snapshot,
     kept: &HashSet<u32>,
@@ -2799,9 +2782,11 @@ pub(crate) fn orphaned_tree_pages(
             count += orphaned_node_pages(root, kept, shared, paging, shape, cap)?;
         }
     }
-    // A GiST leaf-key store is never serialized (its nodes keep page 0); its R-tree pages are
-    // enumerated separately by orphaned_gist_pages.
+    let mut seen_gist = HashSet::new();
     for st in prev.index_stores_iter() {
+        if let Some(tree) = &st.disk_gist {
+            tree.pages(&mut seen_gist, Some(kept), |_| count += 1)?;
+        }
         if let Some(root) = st.tree_root() {
             count += orphaned_node_pages(root, kept, shared, paging, None, cap)?;
         }
@@ -2914,7 +2899,7 @@ pub static VERIFY_LIVE_PAGES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Recount `live` by reachability and compare it with the incremental count ([`VERIFY_LIVE_PAGES`]). Runs after the commit's body pages are written, so the
-/// walk reads the new catalog; the GiST pages it cannot see are this commit's whole GiST write.
+/// walk reads the new catalog and traces both retained and newly written GiST nodes.
 pub(crate) fn verify_live_count(
     snap: &Snapshot,
     paging: &SharedPaging,
@@ -2924,8 +2909,7 @@ pub(crate) fn verify_live_count(
     if !VERIFY_LIVE_PAGES.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let reached = reachable_pages(snap, paging, write.root)?.len() as u64;
-    let walked = reached + u64::from(write.gist_pages);
+    let walked = reachable_pages(snap, paging, Some(write))?.len() as u64;
     assert_eq!(
         walked,
         u64::from(live.live),
@@ -2997,7 +2981,7 @@ impl Snapshot {
         start_page: u32,
         free: &[u32],
         reuse: bool,
-        paging: Option<&SharedPaging>,
+        paging: Option<&Arc<SharedPaging>>,
     ) -> Result<IncrementalWrite> {
         self.incremental_image_allowed(page_size, start_page, free, reuse, None, paging)
     }
@@ -3005,8 +2989,8 @@ impl Snapshot {
     /// [`incremental_image`](Self::incremental_image) with reuse restricted to `allowed` (`None`:
     /// every free page — validated-cow.md §4 rule 3).
     /// Deferral (deferred-interior.md §9.4): the root of every tree a commit serializes, in
-    /// serialization order -- each table's data tree, then its non-GiST index trees (GiST rewrites
-    /// its R-tree whole and keeps no B-tree pages).
+    /// serialization order -- each table's data tree, then its non-GiST index trees (GiST uses
+    /// its own page types and keeps no B-tree pages).
     pub(crate) fn each_committed_tree(&self, f: &mut dyn FnMut(&Arc<Node>)) {
         let mut tables = self.catalog_and_stores();
         tables.sort_by(|a, b| a.0.cmp(b.0));
@@ -3032,7 +3016,7 @@ impl Snapshot {
         free: &[u32],
         reuse: bool,
         allowed: Option<&HashSet<u32>>,
-        paging: Option<&SharedPaging>,
+        paging: Option<&Arc<SharedPaging>>,
     ) -> Result<IncrementalWrite> {
         self.incremental_image_deferred(
             page_size,
@@ -3057,10 +3041,12 @@ impl Snapshot {
         free: &[u32],
         reuse: bool,
         allowed: Option<&HashSet<u32>>,
-        paging: Option<&SharedPaging>,
+        paging: Option<&Arc<SharedPaging>>,
         mut d: Option<&mut remap::DeferCtx>,
         cat: CatPlan,
     ) -> Result<IncrementalWrite> {
+        let target = paging;
+        let paging = target.map(Arc::as_ref);
         let ps = page_size as usize;
         let seal = Sealer::of(ps, paging).stamped(self.txid); // self.txid is the txid this commit publishes
         let cap = seal.cap;
@@ -3087,7 +3073,6 @@ impl Snapshot {
         let mut pages: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut kept: HashSet<u32> = HashSet::new();
         let mut shared: HashSet<u32> = HashSet::new();
-        let mut gist_pages = 0u32;
         let mut gist_roots = Vec::new();
         let mut root_data_page = vec![PageRef::NONE; tables.len()];
         let mut index_roots: Vec<Vec<PageRef>> = vec![Vec::new(); tables.len()];
@@ -3115,16 +3100,29 @@ impl Snapshot {
             // `col_types`).
             for idx in &table.indexes {
                 let r = if idx.kind == IndexKind::Gist {
-                    // GiST rewrites its WHOLE R-tree every commit (gist.md §4.1(b)): fresh pages from
-                    // the allocator (free-list first), the old tree's pages reclaimed on the next open.
+                    let store = self.index_store(&idx.name);
+                    if let Some(tree) = &store.disk_gist
+                        && target.is_some_and(|p| tree.on_pager(p))
+                    {
+                        // Immutable subtree: the root alone protects every child.
+                        if !kept.insert(tree.root.page) {
+                            return Err(corrupt("GiST page retained twice"));
+                        }
+                        index_roots[ti].push(tree.root);
+                        gist_roots.push((idx.name.clone(), Some(tree.clone())));
+                        continue;
+                    }
+                    let reuse = store
+                        .gist_hints
+                        .as_ref()
+                        .and_then(|hints| hints.for_commit(target?, &mut kept));
                     let mut a = || alloc.take();
-                    serialize_gist_index(self, table, idx, cap, &mut a, &mut |p| {
+                    serialize_gist_index(self, table, idx, cap, reuse, &mut a, &mut |p| {
                         // A tree rebuilt from valid leaf keys always fits; an oversized node means
                         // the loaded keys were corrupt.
                         if p.payload.len() > cap.c {
                             return Err(corrupt("GiST node overflows its page"));
                         }
-                        gist_pages += 1;
                         let (bytes, tag) = seal.page(
                             p.page_no,
                             p.page_type,
@@ -3154,8 +3152,19 @@ impl Snapshot {
                         None => PageRef::NONE,
                     }
                 };
-                if idx.kind == IndexKind::Gist && r.page != 0 {
-                    gist_roots.push((idx.name.clone(), r, crate::gist::disk::gist_ops(table, idx)));
+                if idx.kind == IndexKind::Gist
+                    && let Some(paging) = target
+                {
+                    let tree = (r.page != 0).then(|| {
+                        crate::gist::disk::DiskGist::new(
+                            paging.clone(),
+                            r,
+                            alloc.next,
+                            crate::gist::disk::gist_ops(table, idx),
+                            self.index_store(&idx.name).stored_bytes(),
+                        )
+                    });
+                    gist_roots.push((idx.name.clone(), tree));
                 }
                 index_roots[ti].push(r);
             }
@@ -3227,7 +3236,6 @@ impl Snapshot {
             },
             kept,
             shared_chains: shared,
-            gist_pages,
             gist_roots,
             cat_grew,
             retained,
@@ -3980,7 +3988,7 @@ impl Engine {
                         );
                         // Only an explicit backup/simulation walk inventories pages.
                         if let Some(hook) = at.gist {
-                            tree.pages(&mut seen_gist, hook)?;
+                            tree.pages(&mut seen_gist, None, hook)?;
                         }
                         istore.publish_gist(tree);
                     } else {
@@ -4275,20 +4283,15 @@ pub(crate) fn collect_leaf_overflow_with(
     }
 }
 
-/// Collect every page reachable from the committed snapshot whose catalog root is `_cat_root`: every
+/// Collect every page reachable from the committed or pending snapshot, including every
 /// node of the catalog tree and of each table/index B+tree, and (for spillable columns) the live
-/// overflow chains. The basis of within-session compaction (shared.rs `maybe_compact`): node page
-/// ids come from the in-memory tree walk (no pager reads), and only spillable-leaf overflow is read
-/// through the pager. It does **not** cover a **GiST** index's on-disk R-tree pages (the resident
-/// GiST store holds only the leaf-key set, no on-disk page ids) nor the current persisted free-list
-/// pages — both are handled by the caller unioning **the pages this commit just wrote** into the
-/// reached set (a GiST index rewrites its whole R-tree every commit — gist.md §4.1(b) — so all live
-/// GiST pages are in that write set, as are the free-list pages), so a within-session rebuild never
-/// frees a live GiST or free-list page.
+/// overflow chains. During an in-commit walk the new GiST roots belong to
+/// the pending write. Later walks take their roots from the published stores.
+/// A full walk always follows every GiST pointer, including shared subtrees.
 pub(crate) fn reachable_pages(
     snap: &Snapshot,
     paging: &SharedPaging,
-    _cat_root: PageRef,
+    pending: Option<&IncrementalWrite>,
 ) -> Result<HashSet<u32>> {
     let mut reached: HashSet<u32> = HashSet::new();
     // The catalog tree is one of the snapshot's stores, so the walk below covers its nodes and its
@@ -4313,7 +4316,24 @@ pub(crate) fn reachable_pages(
         }
     }
     // Secondary/unique index trees (empty-payload, never spillable).
+    let mut seen = HashSet::new();
+    if let Some(write) = pending {
+        for (_, root) in &write.gist_roots {
+            if let Some(tree) = root {
+                tree.pages(&mut seen, None, |page| {
+                    reached.insert(page);
+                })?;
+            }
+        }
+    }
     for st in snap.index_stores_iter() {
+        if pending.is_none()
+            && let Some(tree) = &st.disk_gist
+        {
+            tree.pages(&mut seen, None, |page| {
+                reached.insert(page);
+            })?;
+        }
         if let Some(root) = st.tree_root() {
             collect_tree_pages(root, &mut reached);
         }
@@ -4329,9 +4349,8 @@ pub(crate) fn reachable_pages(
 ///
 /// - **Compact** (periodic — the pages off the free list have grown past ~2× the live count at the
 ///   last compaction, [`reclaim_due`], and no reader pins an older version): the persisted list is the full reachable-complement
-///   `[2, page_count) − reached`, reclaiming every dead page. `written` (the pages this commit wrote)
-///   is unioned into the live set so a wholesale-rewritten GiST R-tree is never freed; the catalog +
-///   new overflow are covered by reading the just-written pages back (`reachable_pages`). The
+///   `[2, page_count) − reached`, reclaiming every dead page. The catalog, overflow and GiST
+///   pages are covered by reading the just-written pages back (`reachable_pages`). The
 ///   O(live) walk is amortized to O(height)/commit by the ~2× trigger.
 /// - **Carry** (otherwise): the persisted list is `free_remaining` (the pages already free minus what
 ///   this commit consumed) — this commit's orphans wait for the next compaction (the file stays
@@ -4368,10 +4387,7 @@ pub(crate) struct FreeListPolicy {
 pub(crate) fn plan_free_list(
     snap: &Snapshot,
     paging: &SharedPaging,
-    cat_root: PageRef,
-    written: &[(u32, Vec<u8>)],
-    free_remaining: &[u32],
-    page_count: u32,
+    write: &IncrementalWrite,
     live_at_compaction: u32,
     gen_txid: u64,
     ps: usize,
@@ -4380,8 +4396,12 @@ pub(crate) fn plan_free_list(
     pending: &[(u32, u64)],
     allowed: Option<&HashSet<u32>>,
     incr: Option<&crate::incr_reclaim::IncrPlan>,
-    remap: Option<&RemapState>,
 ) -> Result<CommitPlan> {
+    let cat_root = write.root;
+    let written = &write.pages;
+    let free_remaining = write.free_remaining.as_slice();
+    let page_count = write.page_count;
+    let remap = write.remap.as_deref();
     // `live_at_compaction == 0` marks a store whose reclaimable set is unknown, so a commit that may
     // reclaim reconstructs it immediately even for a small file. Ordinary stores retain the amortized
     // periodic trigger; an incremental commit (incremental-reclaim.md §3.5) uses the leak trigger
@@ -4393,7 +4413,7 @@ pub(crate) fn plan_free_list(
     let compact = policy.reclaim && (live_at_compaction == 0 || due);
     let (mut persist_list, new_live, new_gen) = if compact {
         RECLAIM_WALKS.with(|w| w.set(w.get() + 1));
-        let mut reached = reachable_pages(snap, paging, cat_root)?;
+        let mut reached = reachable_pages(snap, paging, Some(write))?;
         for (index, _) in written {
             reached.insert(*index);
         }
@@ -4765,6 +4785,7 @@ fn serialize_gist_index<A, E>(
     table: &Table,
     idx: &IndexDef,
     cap: Cap,
+    reuse: Option<crate::gist::disk::Reuse<'_>>,
     alloc: &mut A,
     emit: &mut E,
 ) -> Result<PageRef>
@@ -4777,13 +4798,11 @@ where
         return tree.copy_to(cap, alloc, emit);
     }
     let ops = crate::gist::disk::gist_ops(table, idx);
-    let keys: Vec<Vec<u8>> = istore.iter_entries()?.into_iter().map(|(k, _)| k).collect();
-    if keys.is_empty() {
+    let tree = istore.canonical_gist(&ops)?;
+    if tree.is_empty() {
         return Ok(PageRef::NONE);
     }
-    let tree = crate::gist::build_from_leaf_keys(&ops, keys.iter().map(|k| k.as_slice()))?;
-    drop(keys); // the tree holds every entry now; free the key copies before encoding pages
-    let (page, tag) = crate::gist::serialize_tree_to(&tree, &ops, cap.tag, alloc, emit)?;
+    let (page, tag) = crate::gist::serialize_tree_to(&tree, &ops, cap.tag, reuse, alloc, emit)?;
     Ok(PageRef { page, tag })
 }
 

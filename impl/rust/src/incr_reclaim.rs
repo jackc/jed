@@ -27,8 +27,8 @@ use crate::format::CommitPlan;
 /// until the leak-triggered rebuild.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IncrState {
-    /// Whether the manifest chain and prior wholesale inventory are known.
-    /// A page client's commit leaves these unknown.
+    /// Whether the manifest chain is known.
+    /// A page client's commit leaves this unknown.
     pub(crate) known: bool,
     pub(crate) manifest: Vec<u32>,
     /// How many manifest-overflow pages the committed meta names (known or not).
@@ -209,7 +209,7 @@ impl IncrState {
     }
 
     /// Record a commit this storage did not plan (a page client's, applied by its owner): the listed
-    /// pages that survive keep their generations; the wholesale pages of the new state are unknown.
+    /// pages that survive keep their generations; the manifest-overflow pages of the new state are unknown.
     pub(crate) fn foreign(&mut self, free: &[u32], manifest_pages: u32) {
         let listed: HashSet<u32> = free.iter().copied().collect();
         let mut gens = Vec::new();

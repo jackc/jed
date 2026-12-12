@@ -1744,30 +1744,23 @@ impl Snapshot {
 
     /// Install the roots only after the new pages have been written. Pinned
     /// readers keep their own stores and old, authenticated root references.
-    pub(crate) fn publish_gist_roots(
-        &mut self,
-        paging: &std::sync::Arc<crate::paging::SharedPaging>,
-        roots: Vec<(
-            String,
-            crate::format::PageRef,
-            Vec<crate::gist::GistOpclass>,
-        )>,
-        page_count: u32,
-    ) {
-        for (name, root, ops) in roots {
-            let usable = ops
-                .iter()
-                .all(|op| !matches!(op, crate::gist::GistOpclass::Host(g) if !g.usable()));
-            let store = self.index_store_mut(&name);
-            let tree = crate::gist::disk::DiskGist::new(
-                paging.clone(),
-                root,
-                page_count,
-                ops,
-                store.stored_bytes(),
-            );
-            store.publish_gist(tree.clone());
-            if usable {
+    pub(crate) fn publish_gist_roots(&mut self, roots: crate::gist::disk::GistRoots) {
+        for (name, tree) in roots {
+            let Some(tree) = tree else {
+                // An empty tree cannot keep pre-delete page hints alive.
+                self.index_store_mut(&name).gist_hints = None;
+                continue;
+            };
+            if self
+                .index_store(&name)
+                .disk_gist
+                .as_ref()
+                .is_some_and(|old| std::sync::Arc::ptr_eq(old, &tree))
+            {
+                continue;
+            }
+            self.index_store_mut(&name).publish_gist(tree.clone());
+            if tree.usable() {
                 std::sync::Arc::make_mut(&mut self.gist_trees)
                     .insert(name, crate::gist::disk::GistIndex::Paged(tree));
             }
@@ -1880,7 +1873,6 @@ impl Snapshot {
             }
         }
         let live: std::collections::HashSet<&str> = specs.iter().map(|(k, _)| k.as_str()).collect();
-        // Disjoint field borrows: hold the mutable `gist_trees` while reading `self.index_stores`.
         let gist_trees = std::sync::Arc::make_mut(&mut self.gist_trees);
         gist_trees.retain(|k, _| live.contains(k.as_str()));
         for (name_key, ops) in &specs {
@@ -1895,14 +1887,26 @@ impl Snapshot {
                 );
                 continue;
             }
-            let keys: Vec<Vec<u8>> = match self.index_stores.get(name_key) {
-                Some(store) => store.iter_entries()?.into_iter().map(|(k, _)| k).collect(),
-                None => Vec::new(),
+            let tree = match self.index_stores.get(name_key) {
+                Some(store) => {
+                    let tree = store.canonical_gist(ops)?;
+                    if !store
+                        .resident_gist
+                        .as_ref()
+                        .is_some_and(|old| std::sync::Arc::ptr_eq(old, &tree))
+                    {
+                        std::sync::Arc::make_mut(&mut self.index_stores)
+                            .get_mut(name_key)
+                            .unwrap()
+                            .resident_gist = Some(tree.clone());
+                    }
+                    tree
+                }
+                None => std::sync::Arc::new(crate::gist::GistTree::new()),
             };
-            let tree = crate::gist::build_from_leaf_keys(ops, keys.iter().map(|k| k.as_slice()))?;
             gist_trees.insert(
                 name_key.clone(),
-                crate::gist::disk::GistIndex::Resident(std::sync::Arc::new(tree)),
+                crate::gist::disk::GistIndex::Resident(tree),
             );
         }
         Ok(())

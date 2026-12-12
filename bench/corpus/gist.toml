@@ -8,4 +8,7 @@ setup = [
   "CREATE TABLE notes (id i32 PRIMARY KEY)"
 ]
 probe = "SELECT id FROM points WHERE v = 1000"
-answer = "1000"
+unrelated = "INSERT INTO notes VALUES (7)"
+edit = "UPDATE points SET v = 2001 WHERE id = 2000"
+check = "SELECT id FROM notes WHERE id = 7 AND (SELECT id FROM points WHERE v = 2001) = 2000"
+answer = "1000,7"

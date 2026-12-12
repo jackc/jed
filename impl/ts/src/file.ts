@@ -237,7 +237,7 @@ function writeFullImage(
   // The image is of an empty database: every body page is live (the catalog tree's one leaf;
   // spec/design/memory.md §8.7).
   const first = capFirstBody(capOf(db.pageSize, codec !== null));
-  db.live = { live: db.pageCount - first, gist: 0 };
+  db.live = { live: db.pageCount - first };
   db.incr = freshImageIncr();
   return bytes.subarray(0, db.pageSize);
 }

@@ -898,7 +898,7 @@ not checked. A changed domain's commit takes `W` pages:
 - for each such leaf, one fresh overflow chain of `⌈stored_len / C⌉` pages per
   out-of-line value it stores fresh. A kept chain takes nothing (format.md *Large
   values*);
-- every GiST R-tree of the domain, whole, changed or not ([gist.md](gist.md) §4.1);
+- the GiST pages newly allocated after comparing the canonical tree with its committed predecessor ([gist.md](gist.md) §4.1). An unchanged subtree takes no pages;
 - the catalog tree's nodes the commit built by copy-on-write (format v56,
   [catalog-tree.md](catalog-tree.md) §3.3): the path of every entry it puts or
   deletes, both halves and any new root of a split, as format.md *Catalog* packs the
@@ -920,9 +920,8 @@ version of the last rebuild (creation before any rebuild). Otherwise
 orphans: its free list changes only when a rebuild replaces it.
 
 **Rebuilds.** A rebuild sets `F = page_count − 2 − R` and `L = R`, where `R` counts
-the body pages the version holds: the pages reachable from its catalog root (the
-catalog tree's nodes, every other tree node, every live overflow chain) plus the pages its commit
-wrote, which adds the GiST trees. It leaves `page_count` alone and sets the
+the body pages reachable from its catalog root, including all GiST trees,
+other tree nodes and live overflow chains. Shared subtrees count once. It leaves `page_count` alone and sets the
 generation to that version. Two rebuilds exist:
 
 - **Periodic.** After a commit adopts its plan, and only when no live reader pins an
@@ -959,8 +958,8 @@ holds, tried in this order:
 2. **It fits after a forced compaction.** Periodic compaction can leave a domain
    at its limit with dead pages not yet on the free list. So the commit runs one
    forced compaction of the **committed** snapshot — the same reachability walk,
-   from the last commit's catalog root plus the pages it wrote (which cover a GiST
-   R-tree), without the periodic trigger — and, when that freed anything new,
+   from the last commit's catalog root including retained GiST pages, without
+   the periodic trigger — and, when that freed anything new,
    discards the plan's page assignment and re-plans against the larger free list.
    Compacting the committed version is safe when **no live reader pins an older
    version**: a reader *at* that version keeps every page the walk keeps. If an
@@ -1124,22 +1123,15 @@ exact current version.
 **The per-commit delta.** A commit computes its count before writing anything:
 
 ```
-live(after) = live(before) + written − catalog(before) − gist(before) − orphaned
+live(after) = live(before) + written − orphaned
 ```
 
 Each term is exact:
 
-- **`written`**: every page the incremental image writes — dirty tree nodes, the
-  overflow chains each dirty leaf writes fresh, the whole GiST forest, the catalog
-  chain — is reachable from the new root. Free-list and manifest pages are planned
-  separately and are not counted.
-- **`catalog`, `gist`**: the catalog chain and every GiST R-tree are rewritten whole
-  by every commit ([gist.md](gist.md) §4.1), so the previous ones are orphaned
-  whole. A previous GiST tree's pages can be counted at commit by walking the
-  previous root. **From format v56** the catalog is a B+tree: `catalog(before)` leaves the formula, the catalog
-  tree's dirty nodes are in `written` and the nodes they replace in `orphaned`, like
-  any tree's, and nothing is remembered or counted at open for it.
-- **`orphaned`**: the previous snapshot's B-tree pages that the new one no longer
+- **`written`** covers all new tree pages, including the catalog and GiST
+  pages, and overflow chains written fresh. Free-list and manifest pages
+  are planned separately and are outside this count.
+- **`orphaned`** covers every B-tree or GiST page that the new snapshot no longer
   references, plus the overflow pages their leaves own. While serializing, the
   commit records `kept`: every clean node and `OnDisk` leaf the dirty region points
   at, and every clean tree root. A persisted node is immutable, so a page in `kept`
@@ -1152,7 +1144,7 @@ Each term is exact:
   leaf. Each external pointer's stored length gives its chain's page count,
   `⌈len / C⌉`. So the leaf page alone is enough, with no chain walk.
 
-The walk's cost is proportional to the dirty region. It reads only orphaned leaves
+The walk stops at every retained GiST subtree. For B-trees it reads only orphaned leaves
 of tables with variable-width columns, which the writer usually just faulted; a
 `DROP TABLE` or a full rewrite of such a table reads that table's leaves once. A
 count that would go negative means the stored count is wrong: `XX001`.

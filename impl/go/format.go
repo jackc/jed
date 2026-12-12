@@ -967,7 +967,7 @@ func (s *snapshot) writeImage(pageSize uint32, txid uint64, codec *pageCodec, si
 				// §4.1). Serialize the canonical tree, allocating from the same counter.
 				// Each node page streams to the sink as it is encoded, so the image never holds an
 				// index's pages at once (host compaction's bounded memory, api.md §2.6).
-				root, err := serializeGistIndex(s, s.tables[k], idx, pcap, func() uint32 { p := nextIndex; nextIndex++; return p },
+				root, err := serializeGistIndex(s, s.tables[k], idx, pcap, nil, nil, func() uint32 { p := nextIndex; nextIndex++; return p },
 					func(p gistPage) (pageTag, error) {
 						return body.page(p.pageNo, p.pageType, p.itemCount, pageRef{}, p.payload)
 					})
@@ -1064,7 +1064,7 @@ func (b *pageSink) page(index uint32, pageType byte, itemCount uint32, next page
 // incremental commit); emit receives each node page, in post-order, once its bytes are final.
 // Returns the root (with its tag in an encrypted file); an empty index emits no page and returns root
 // 0. emit returns the tag of the page it stored, which an interior entry binds (encrypted.md §2).
-func serializeGistIndex(s *snapshot, table *catTable, idx indexDef, pcap pageCap, alloc func() uint32, emit func(gistPage) (pageTag, error)) (pageRef, error) {
+func serializeGistIndex(s *snapshot, table *catTable, idx indexDef, pcap pageCap, paging *sharedPaging, kept map[uint32]bool, alloc func() uint32, emit func(gistPage) (pageTag, error)) (pageRef, error) {
 	// One opclass per indexed column (gist.md §7): single for a GX1/GX2 index, one per WITH column
 	// for an EXCLUDE backing index. A GiST index is always plain-column (columnOrdinals non-nil).
 	ops := idx.gistOps(table.Columns)
@@ -1072,14 +1072,31 @@ func serializeGistIndex(s *snapshot, table *catTable, idx indexDef, pcap pageCap
 	if err != nil || tree.isEmpty() {
 		return pageRef{}, err
 	}
+	w := gistPageWriter{ops: ops, tagLen: pcap.tag, alloc: alloc}
+	// Only an incremental commit to this tree's own pager can retain pages.
+	// Full images have no destination pager and staging for a rekey has a
+	// distinct one, even if its page numbers overlap the source's.
+	if paging != nil {
+		if d := tree.root.disk; d != nil && d.source.paging == paging {
+			if kept[d.ref.page] {
+				return pageRef{}, newError(DataCorrupted, "GiST page retained twice")
+			}
+			kept[d.ref.page] = true
+			return d.ref, nil
+		}
+		if r := s.indexStores[idx.Name].gistReuse; r != nil && r.source.paging == paging && sameGistOps(r.source.ops, ops) {
+			w.reuse, w.kept = r, kept
+		}
+	}
 	// Leaf keys are rebuilt from the stored index, so a corrupt key length can grow a node past its
 	// page, which makePage would otherwise truncate: checked before each page is emitted.
-	return serializeGistTreeTagged(tree, ops, pcap.tag, alloc, func(p gistPage) (pageTag, error) {
+	w.emit = func(p gistPage) (pageTag, error) {
 		if len(p.payload) > pcap.c {
 			return noTag, newError(DataCorrupted, "GiST node overflows its page")
 		}
 		return emit(p)
-	})
+	}
+	return w.serialize(tree.root)
 }
 
 // serializeNode serializes one node and its subtree post-order, emitting each page to body, and returns
@@ -1176,7 +1193,7 @@ type incrementalWrite struct {
 	// path draws its persisted page_type 7 free-list pages from these (never the high-water) and
 	// reclaims this commit's fresh orphans into the persisted list too (serializeFreeList / planFreeList).
 	freeRemaining []uint32
-	// kept is the committed B-tree pages the new snapshot still references at the boundary of its dirty
+	// kept is the committed tree pages the new snapshot still references at the boundary of its dirty
 	// region: every clean node or OnDisk leaf a dirty node points at, and every clean tree root. Their
 	// subtrees are shared with the previous snapshot, so the live-page delta skips them
 	// (liveCount.after, spec/design/memory.md §8.7).
@@ -1185,8 +1202,8 @@ type incrementalWrite struct {
 	// §15): the chain is shared with the previous snapshot, so the live-page delta does not count it as
 	// orphaned with the leaf that held it before.
 	sharedChains map[uint32]bool
-	// gistPages is how many of pages are GiST R-tree pages, which are rewritten whole every commit.
-	gistPages uint32
+	// gistRoots contains all resulting GiST roots, including retained and
+	// empty indexes. Publication installs them only if the commit succeeds.
 	gistRoots map[string]*gistTree
 	// catGrew says the commit adds a catalog entry or lengthens one: the catalog clause of the storage
 	// limit's repair exemption (memory.md §8.3).
@@ -1202,8 +1219,6 @@ type incrementalWrite struct {
 	// incremental reclamation filters them out (incr_reclaim.go). Recording them in kept instead is
 	// wrong: that would also skip the subtree, hiding those leaves and chains from the live-page delta.
 	retainedIDs []uint32
-	// gistIDs is the GiST R-tree pages written, which the next commit orphans whole (incr_reclaim.go).
-	gistIDs []uint32
 }
 
 // pageAlloc hands out page indices for an incremental commit: the free-list first (lowest index, the
@@ -1292,9 +1307,7 @@ func (s *snapshot) incrementalImageDeferred(pageSize, startPage uint32, free []u
 	var pages []dirtyPage
 	kept := make(map[uint32]bool)
 	shared := make(map[uint32]bool)
-	var gistPages uint32
 	var gistRoots map[string]*gistTree
-	var gistIDs []uint32
 	rootDataPage := make([]pageRef, len(keys))
 	indexRoots := make([][]pageRef, len(keys))
 	var indexColTypes []colType
@@ -1312,11 +1325,7 @@ func (s *snapshot) incrementalImageDeferred(pageSize, startPage uint32, free []u
 		for _, idx := range s.tables[k].Indexes {
 			var r pageRef
 			if idx.Kind == indexGist {
-				// GiST rewrites its WHOLE R-tree every commit (gist.md §4.1(b)): fresh pages from the
-				// allocator (free-list first), the old tree's pages reclaimed on the next open.
-				root, err := serializeGistIndex(s, s.tables[k], idx, pcap, alloc.take, func(p gistPage) (pageTag, error) {
-					gistPages++
-					gistIDs = append(gistIDs, p.pageNo)
+				root, err := serializeGistIndex(s, s.tables[k], idx, pcap, paging, kept, alloc.take, func(p gistPage) (pageTag, error) {
 					bytes, tag, err := seal.page(p.pageNo, p.pageType, 0, p.itemCount, pageRef{}, p.payload)
 					if err != nil {
 						return noTag, err
@@ -1328,12 +1337,10 @@ func (s *snapshot) incrementalImageDeferred(pageSize, startPage uint32, free []u
 					return incrementalWrite{}, err
 				}
 				r = root
-				if root.page != 0 {
-					if gistRoots == nil {
-						gistRoots = make(map[string]*gistTree)
-					}
-					gistRoots[idx.Name] = newDiskGistTree(paging, idx.gistOps(s.tables[k].Columns), root, alloc.next)
+				if gistRoots == nil {
+					gistRoots = make(map[string]*gistTree)
 				}
+				gistRoots[idx.Name] = newDiskGistTree(paging, idx.gistOps(s.tables[k].Columns), root, alloc.next)
 			} else if root := s.indexStores[idx.Name].treeRoot(); root != nil {
 				rp, err := serializeDirty(root, indexColTypes, 0, nil, seal, alloc, &pages, kept, shared, paging, d)
 				if err != nil {
@@ -1403,8 +1410,6 @@ func (s *snapshot) incrementalImageDeferred(pageSize, startPage uint32, free []u
 		freeRemaining: append(alloc.skipped, alloc.free[alloc.cursor:]...),
 		kept:          kept,
 		sharedChains:  shared,
-		gistPages:     gistPages,
-		gistIDs:       gistIDs,
 		gistRoots:     gistRoots,
 		catGrew:       s.catGrew,
 	}
@@ -2023,11 +2028,10 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 				ops := idx.gistOps(table.Columns)
 				tree := newDiskGistTree(paging, ops, indexRoots[k], mt.pageCount)
 				istore.gist = tree
-				live.diskGist = append(live.diskGist, tree.root.disk)
 				// Backup and storage simulation explicitly enumerate physical pages.
 				// Opening an ordinary query handle only retains its authenticated root.
 				if at.gist != nil {
-					if err := tree.root.disk.walkPages(nil, at.gist); err != nil {
+					if err := tree.root.walk(map[uint32]bool{}, nil, func(ref pageRef, _ *gistNode) error { at.gist(ref.page); return nil }, nil); err != nil {
 						return nil, err
 					}
 				}
@@ -2134,8 +2138,7 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 	}
 	db.live = live
 	if incrOn() && at.meta == nil {
-		// The committed state's wholesale pages, which the next commit
-		// orphans. The loaded GiST roots in live are enumerated at that first commit.
+		// The next commit retires this manifest in full.
 		in := &incrState{known: true, manifestCount: mt.manifestPages}
 		id := mt.manifestHead
 		for i := uint32(0); i < mt.manifestPages; i++ {
@@ -2276,16 +2279,11 @@ func collectLeafOverflowWith(read func(pageRef) ([]byte, error), pcap pageCap, p
 	}
 }
 
-// reachablePages collects every page reachable from the committed snapshot whose catalog head is
-// catRoot: every node of the catalog tree and of each table/index B+tree, and (for spillable columns)
-// the live overflow chains. It is the basis of within-session compaction (storage.maybeCompact /
-// planFreeList): node page ids come from the in-memory tree walk (no pager reads), and only
-// spillable-leaf overflow is read through the pager. It does NOT cover a GiST index's on-disk R-tree
-// pages (the resident GiST store holds only the leaf-key set, no on-disk page ids) nor the current
-// persisted free-list pages — both are handled by the caller unioning the pages this commit just wrote
-// into the reached set (a GiST index rewrites its whole R-tree every commit — gist.md §4.1(b) — so all
-// live GiST pages are in that write set), so a rebuild never frees a live GiST or free-list page.
-func (s *snapshot) reachablePages(paging *sharedPaging, catRoot pageRef) (map[uint32]bool, error) {
+// reachablePages collects the catalog, table, index and overflow pages of
+// a snapshot for reclamation and live-count verification. Before publication
+// the new GiST roots are still in the commit plan. Afterwards the stores
+// carry them directly. Both walks include every retained subtree.
+func (s *snapshot) reachablePages(paging *sharedPaging, pending map[string]*gistTree) (map[uint32]bool, error) {
 	pcap := paging.cap()
 	reached := make(map[uint32]bool)
 	// The catalog tree is one of s.stores, so the walk below covers its nodes and its entries'
@@ -2307,50 +2305,43 @@ func (s *snapshot) reachablePages(paging *sharedPaging, catRoot pageRef) (map[ui
 	for _, ist := range s.indexStores {
 		collectTreePages(ist.treeRoot(), reached)
 	}
+	if err := s.walkDiskGist(pending, nil, func(id uint32) { reached[id] = true }); err != nil {
+		return nil, err
+	}
 	return reached, nil
 }
 
 // liveCount is the live-page accounting of one committed file state (spec/design/memory.md §8.7): live
 // is the number of pages reachable from the catalog root — every B-tree node (the catalog tree's
 // among them) and GiST node, and every live overflow page; never the meta slots, free-list pages, or
-// manifest pages. gist is the part of live that every commit rewrites whole, so the next commit
-// orphans it all. live is persisted at meta offset 56 (v34); gist covers writes since open, with loaded roots counted on the first commit.
+// manifest pages. It is persisted at meta offset 56 (v34).
 type liveCount struct {
 	live uint32
-	gist uint32
-	// diskGist holds the roots opened from the catalog. Only the first
-	// subsequent file write needs their page count and reclamation inventory.
-	diskGist []*gistDiskNode
 }
 
 // after is the accounting once write replaces prev (the committed snapshot this count describes):
-// every written page is reachable from the new root, and the orphans are prev's whole GiST forest and
-// each B-tree node outside the shared subtrees (the catalog tree's among them) together with its
-// leaf's overflow pages. A count that would go negative means the persisted count was wrong: XX001.
+// every written page is reachable from the new root, and orphans are the previous tree nodes outside
+// the shared subtrees together with any retired overflow pages. A negative count means XX001.
 func (lc liveCount) after(write incrementalWrite, prev *snapshot, paging *sharedPaging) (liveCount, error) {
 	orphaned, err := orphanedTreePages(prev, write.kept, write.sharedChains, paging, paging.cap())
 	if err != nil {
 		return liveCount{}, err
 	}
-	var diskPages uint64
-	if err := lc.walkLoadedGist(func(uint32) { diskPages++ }); err != nil {
-		return liveCount{}, err
-	}
-	live := int64(lc.live) + int64(len(write.pages)) + int64(write.retained) - int64(lc.gist) - int64(diskPages) - int64(orphaned)
+	live := int64(lc.live) + int64(len(write.pages)) + int64(write.retained) - int64(orphaned)
 	if live < 0 || live > math.MaxUint32 {
 		return liveCount{}, newError(DataCorrupted, "live page count out of range")
 	}
-	return liveCount{live: uint32(live), gist: write.gistPages}, nil
+	return liveCount{live: uint32(live)}, nil
 }
 
-// orphanedTreePages counts the B-tree pages of prev (table data trees and B-tree/GIN index trees) that
+// orphanedTreePages counts the tree pages of prev (table data trees and all index trees) that
 // the new snapshot no longer references, plus the overflow pages their leaves own (spec/design/memory.md
 // §8.7). A subtree whose root page is in kept is shared and skipped whole: a persisted node is
 // immutable, so everything under it is shared too. An orphaned leaf orphans every chain it points at
 // except the ones a rewritten record kept (shared, large-values.md §15) — a chain is referenced by
 // exactly one record of a snapshot, so a kept chain's only old referrer is in an orphaned leaf — and
 // each chain's page count follows from its external pointer's stored length. The walk reads only
-// orphaned leaves of tables with spillable columns.
+// orphaned GiST nodes and orphaned leaves of tables with spillable columns.
 func orphanedTreePages(prev *snapshot, kept, shared map[uint32]bool, paging *sharedPaging, capacity pageCap) (uint64, error) {
 	var count uint64
 	for _, st := range prev.stores {
@@ -2368,8 +2359,9 @@ func orphanedTreePages(prev *snapshot, kept, shared map[uint32]bool, paging *sha
 			count += st.symRef().pages(capacity)
 		}
 	}
-	// A GiST leaf-key store is never serialized (its nodes keep page 0); its R-tree pages are counted
-	// wholesale through liveCount.gist.
+	if err := prev.walkDiskGist(nil, kept, func(uint32) { count++ }); err != nil {
+		return 0, err
+	}
 	for _, ist := range prev.indexStores {
 		n, err := orphanedNodePages(ist.treeRoot(), kept, shared, paging, nil, capacity)
 		if err != nil {
@@ -2474,17 +2466,16 @@ var verifyLivePages atomic.Bool
 func setVerifyLivePages(on bool) { verifyLivePages.Store(on) }
 
 // verifyLiveCount recounts live by reachability and compares it with the incremental count
-// (verifyLivePages). Runs after the commit's body pages are written, so the walk reads the new catalog;
-// the GiST pages it cannot see are this commit's whole GiST write.
+// (verifyLivePages). Runs after the commit's body pages are written, before publication.
 func verifyLiveCount(snap *snapshot, paging *sharedPaging, write incrementalWrite, live liveCount) error {
 	if !verifyLivePages.Load() {
 		return nil
 	}
-	reached, err := snap.reachablePages(paging, write.root)
+	reached, err := snap.reachablePages(paging, write.gistRoots)
 	if err != nil {
 		return err
 	}
-	if walked := uint64(len(reached)) + uint64(write.gistPages); walked != uint64(live.live) {
+	if walked := uint64(len(reached)); walked != uint64(live.live) {
 		panic(fmt.Sprintf("incremental live page count %d diverged from the reachability walk %d", live.live, walked))
 	}
 	return nil
@@ -2725,7 +2716,8 @@ func reclaimDue(pageCount uint32, free int, liveAtCompaction uint32) bool {
 // orphans and remain protected even when they are unreachable from the new root.
 // pending is a relaxed batch's pending set (validated-cow.md §4): manifest dependencies the rebuilt
 // list must exclude, though they are not live.
-func freeListCandidates(snap *snapshot, paging *sharedPaging, catRoot pageRef, written []dirtyPage, freeRemaining []uint32, pageCount, liveAtCompaction uint32, genTxid uint64, canReclaim bool, pending []manifestEntry, remap *remapState, incr *incrPlan) ([]uint32, uint32, uint64, bool, error) {
+func freeListCandidates(snap *snapshot, paging *sharedPaging, write incrementalWrite, liveAtCompaction uint32, genTxid uint64, canReclaim bool, pending []manifestEntry, incr *incrPlan) ([]uint32, uint32, uint64, bool, error) {
+	pageCount, freeRemaining, remap := write.pageCount, write.freeRemaining, write.remap
 	// liveAtCompaction==0 is the shared-file handoff sentinel: reconstruct on the first proven-alone
 	// commit even when the file is still below the ordinary amortization threshold.
 	due := reclaimDue(pageCount, len(freeRemaining), liveAtCompaction)
@@ -2741,11 +2733,11 @@ func freeListCandidates(snap *snapshot, paging *sharedPaging, catRoot pageRef, w
 	newGen := genTxid
 	if compact {
 		reclaimWalks.Add(1)
-		reached, err := snap.reachablePages(paging, catRoot)
+		reached, err := snap.reachablePages(paging, write.gistRoots)
 		if err != nil {
 			return nil, 0, 0, false, err
 		}
-		for _, w := range written {
+		for _, w := range write.pages {
 			reached[w.index] = true
 		}
 		newLive = uint32(len(reached))

@@ -28,11 +28,10 @@ export type FreeGen = { txid: bigint; pages: number[] };
 // rebuilt at open from what the load reads anyway, and its loss (a role change, a foreign commit) only
 // leaks pages until the leak-triggered rebuild.
 export type IncrState = {
-  // known is whether gist and manifest name the committed state's GiST R-tree pages and
-  // manifest-overflow pages (the catalog is a tree, found by the orphan walk). A page client's commit
-  // leaves them unknown (the owner did not plan it); the next owner commit then leaks them.
+  // known is whether manifest names the committed state's manifest-overflow pages.
+  // They are unknown after a page client's commit. The orphan walk still
+  // finds replaced catalog, data and index pages, including GiST.
   known: boolean;
-  gist: number[];
   manifest: number[];
   // manifestCount is how many manifest-overflow pages the committed meta names (known or not).
   manifestCount: number;
@@ -45,7 +44,7 @@ export type IncrState = {
   // them.
   tolerated: number;
   unknownBefore: boolean;
-  // tree is the B-tree / overflow orphans of the commit being planned (admitFile computes them with
+  // tree is the tree and overflow orphans of the commit being planned (admitFile computes them with
   // the live-page delta).
   tree: number[];
 };
@@ -57,7 +56,6 @@ export type IncrPlan = { listed: number[]; due: boolean };
 export function newIncrState(): IncrState {
   return {
     known: false,
-    gist: [],
     manifest: [],
     manifestCount: 0,
     gens: [],
@@ -68,8 +66,7 @@ export function newIncrState(): IncrState {
   };
 }
 
-// freshImageIncr is the state of a just-created file: its image holds no GiST or manifest-overflow
-// page.
+// A just-created file has no manifest-overflow pages.
 export function freshImageIncr(): IncrState {
   const inc = newIncrState();
   inc.known = true;
@@ -151,8 +148,7 @@ export function incrDue(db: Engine): boolean {
 
 // incrOrphans is what the commit being planned orphans, split into the pages its free list may list now
 // and those written inside the pending batch, which are held (pending is the batch's pending set). A
-// commit planned with nothing pending also lists the held pages. Every TS commit rewrites the catalog
-// chain (there is no kept-chain prototype), so a known catalog chain is always orphaned.
+// commit planned with nothing pending also lists the held pages.
 export function incrOrphans(
   db: Engine,
   pending: ManifestEntry[],
@@ -160,9 +156,7 @@ export function incrOrphans(
 ): { listable: number[]; held: number[] } {
   const inc = db.incr!;
   let all = inc.tree.slice();
-  if (inc.known) {
-    all.push(...inc.gist, ...inc.manifest);
-  }
+  if (inc.known) all.push(...inc.manifest);
   all.push(...db.freeChain);
   if (pending.length === 0) all.push(...inc.held);
   // Deferral (deferred-interior.md §9.5): a retained interior is still live at the page the previous
@@ -194,7 +188,6 @@ export function incrOrphans(
 export function incrAfter(
   db: Engine,
   txid: bigint,
-  write: IncrementalWrite,
   plan: FreeListPlan,
   listed: number[],
   held: number[],
@@ -214,7 +207,6 @@ export function incrAfter(
     inc.held = pending.length === 0 ? [] : mergeSorted(inc.held, held);
   }
   if (plan.newPageCount < db.pageCount) inc.gens = trimGens(inc.gens, plan.newPageCount);
-  inc.gist = write.gistIds;
   inc.manifest = plan.manifestIds.slice();
   inc.manifestCount = inc.manifest.length;
   inc.known = true;
@@ -222,7 +214,7 @@ export function incrAfter(
 }
 
 // incrForeign records a commit this storage did not plan (a page client's, adopted by its owner): the
-// listed pages that survive keep their generations; the wholesale pages of the new state are unknown.
+// listed pages that survive keep their generations; the new manifest pages are unknown.
 export function incrForeign(db: Engine, free: number[], manifestPages: number): void {
   const inc = db.incr;
   if (inc === null) return;
@@ -234,7 +226,6 @@ export function incrForeign(db: Engine, free: number[], manifestPages: number): 
   }
   inc.gens = gens;
   inc.known = false;
-  inc.gist = [];
   inc.manifest = [];
   inc.manifestCount = manifestPages;
   inc.tree = [];

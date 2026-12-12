@@ -521,13 +521,13 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // result is identical to the full scan (spec/design/gin.md §6).
   "query.gin_scan",
   // GiST-bounded scan — `range_col && const` / `range_col @> const` over a GiST-indexed range column
-  // descends the resident R-tree to candidate rows; the predicate stays the residual filter (same
+  // descends the R-tree to candidate rows; the predicate stays the residual filter (same
   // rows as the full scan, lower cost — spec/design/gist.md §5).
   "query.gist_scan",
   // GiST range bounds through a catalog commutator (builtin-registration.md §3.3 item 6).
   "query.gist_commuted",
   // GiST scalar `=` bounded scan (spec/design/gist.md §6): a `scalar_col = const` against a
-  // GiST-indexed fixed-width scalar column descends the resident R-tree to candidate rows; the
+  // GiST-indexed fixed-width scalar column descends the R-tree to candidate rows; the
   // `=` predicate stays the residual filter. The fallback bound — a PK/B-tree column wins.
   "query.gist_scalar_scan",
   // GIN-bounded `c = ANY(col)` membership — the single-term @> reduction over a GIN-indexed

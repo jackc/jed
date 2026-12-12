@@ -1229,8 +1229,7 @@ pub(crate) enum CatalogCheck {
 }
 
 /// Compare the stored catalog entries (in key order) with the encoding of `snap`'s catalog. The
-/// snapshot does not keep a GiST R-tree's page (the tree is rewritten whole every commit, gist.md
-/// §4.1), so its root is taken from the stored state entry, its only record.
+/// GiST roots come from the stored state entries for an independent physical walk.
 pub(crate) fn integrity_catalog(
     snap: &Snapshot,
     cap: Cap,

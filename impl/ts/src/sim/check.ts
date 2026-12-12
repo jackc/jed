@@ -28,6 +28,7 @@ import {
   parsePage,
   unlockPagerSteps,
 } from "../format.ts";
+import { walkDiskGistSteps } from "../gist.ts";
 import { integrityCheckSteps, type IntegrityReport } from "../integrity.ts";
 import { MemoryBlockStore } from "../memoryblockstore.ts";
 import { Pager } from "../pager.ts";
@@ -182,6 +183,7 @@ export function checkLive(db: Database): void {
   for (const [name, ist] of snap.indexStores) {
     const nodes = new Set<number>();
     collectTreePages(ist.treeRoot(), nodes);
+    if (ist.diskGist) runSync(walkDiskGistSteps(ist.diskGist, {}, nodes));
     for (const pg of nodes) check(`index ${name}'s tree`, pg);
   }
 }

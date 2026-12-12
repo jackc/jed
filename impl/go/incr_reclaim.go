@@ -43,11 +43,9 @@ var reclaimWalks atomic.Uint64
 // rebuilt at open from what the load reads anyway, and its loss (a role change, a foreign commit)
 // only leaks pages until the leak-triggered rebuild.
 type incrState struct {
-	// known is whether gist and manifest name the committed state's GiST R-tree pages and
-	// manifest-overflow pages (the catalog is a tree, found by the orphan walk). A page client's commit leaves them unknown (the owner
-	// did not plan it); the next owner commit then leaks them.
+	// known is whether manifest names the committed state's manifest-overflow
+	// pages. A page client's commit leaves them unknown to the owner.
 	known    bool
-	gist     []uint32
 	manifest []uint32
 	// manifestCount is how many manifest-overflow pages the committed meta names (known or not).
 	manifestCount uint32
@@ -60,7 +58,7 @@ type incrState struct {
 	// one-entry list; a page client's commit leaks its orphans); incrCheck's strict mode allows them.
 	tolerated     int
 	unknownBefore bool
-	// tree is the B-tree / overflow orphans of the commit being planned (admitFile computes them with
+	// tree is the tree and overflow orphans of the commit being planned (admitFile computes them with
 	// the live-page delta).
 	tree []uint32
 }
@@ -160,7 +158,6 @@ func (st *storage) incrOrphans(write incrementalWrite, pending []manifestEntry) 
 		keySet[p] = true
 	}
 	if in.known {
-		all = append(all, in.gist...)
 		all = append(all, in.manifest...)
 	}
 	if st.freeChain != nil {
@@ -204,7 +201,7 @@ func (st *storage) incrOrphans(write incrementalWrite, pending []manifestEntry) 
 }
 
 // incrAfter records a published incremental commit.
-func (st *storage) incrAfter(txid uint64, write incrementalWrite, plan validatedCommitPlan, listed, held []uint32, pending []manifestEntry) {
+func (st *storage) incrAfter(txid uint64, plan validatedCommitPlan, listed, held []uint32, pending []manifestEntry) {
 	in := st.incr
 	in.unknownBefore = !in.known
 	if plan.rebuilt {
@@ -235,7 +232,6 @@ func (st *storage) incrAfter(txid uint64, write incrementalWrite, plan validated
 	if plan.pageCount < st.pageCount {
 		in.gens = trimGens(in.gens, plan.pageCount)
 	}
-	in.gist = write.gistIDs
 	in.manifest = in.manifest[:0:0]
 	for _, pg := range plan.manifest {
 		in.manifest = append(in.manifest, pg.index)
@@ -246,7 +242,7 @@ func (st *storage) incrAfter(txid uint64, write incrementalWrite, plan validated
 }
 
 // incrForeign records a commit this storage did not plan (a page client's, applied by its owner): the
-// listed pages that survive keep their generations; the wholesale pages of the new state are unknown.
+// listed pages that survive keep their generations; the new manifest pages are unknown.
 func (st *storage) incrForeign(free []uint32, manifestPages uint32) {
 	if st.incr == nil {
 		return
@@ -270,7 +266,7 @@ func (st *storage) incrForeign(free []uint32, manifestPages uint32) {
 	}
 	in.gens = gens
 	in.known = false
-	in.gist, in.manifest = nil, nil
+	in.manifest = nil
 	in.manifestCount = manifestPages
 	in.tree = nil
 }
@@ -317,29 +313,18 @@ func mergeSortedU32(a, b []uint32) []uint32 {
 	return append(out, b[j:]...)
 }
 
-// afterIDs also lists the orphaned tree and overflow pages. As before,
-// a foreign commit's wholesale pages count toward the delta but stay
-// off the incremental free list until its next rebuild.
-func (lc liveCount) afterIDs(write incrementalWrite, prev *snapshot, paging *sharedPaging, known bool) (liveCount, []uint32, error) {
+// afterIDs also lists the orphaned tree and overflow pages, including those
+// reached through a foreign commit's previous roots.
+func (lc liveCount) afterIDs(write incrementalWrite, prev *snapshot, paging *sharedPaging) (liveCount, []uint32, error) {
 	ids, err := orphanedTreePageIDs(prev, write.kept, write.sharedChains, paging, paging.cap())
 	if err != nil {
 		return liveCount{}, nil, err
 	}
-	var unlisted int64
-	if err := lc.walkLoadedGist(func(id uint32) {
-		if known {
-			ids = append(ids, id)
-		} else {
-			unlisted++
-		}
-	}); err != nil {
-		return liveCount{}, nil, err
-	}
-	live := int64(lc.live) + int64(len(write.pages)) + int64(write.retained) - int64(lc.gist) - int64(len(ids)) - unlisted
+	live := int64(lc.live) + int64(len(write.pages)) + int64(write.retained) - int64(len(ids))
 	if live < 0 || live > 1<<32-1 {
 		return liveCount{}, nil, newError(DataCorrupted, "live page count out of range")
 	}
-	return liveCount{live: uint32(live), gist: write.gistPages}, ids, nil
+	return liveCount{live: uint32(live)}, ids, nil
 }
 
 // orphanedTreePageIDs is orphanedTreePages listing the pages instead of counting them. An orphaned
@@ -355,6 +340,9 @@ func orphanedTreePageIDs(prev *snapshot, kept, shared map[uint32]bool, paging *s
 		if out, err = orphanedNodeIDs(st.treeRoot(), kept, shared, paging, colTypes, capacity, out); err != nil {
 			return nil, err
 		}
+	}
+	if err := prev.walkDiskGist(nil, kept, func(id uint32) { out = append(out, id) }); err != nil {
+		return nil, err
 	}
 	for _, ist := range prev.indexStores {
 		if out, err = orphanedNodeIDs(ist.treeRoot(), kept, shared, paging, nil, capacity, out); err != nil {
@@ -449,7 +437,7 @@ func orphanedLeafIDs(pageIdx pageRef, shared map[uint32]bool, paging *sharedPagi
 // new root: no listed page is reachable or written by the commit, and, when the storage knows the
 // state it orphaned from, no dead page is left unlisted except the held ones.
 func (st *storage) incrCheck(snap *snapshot, write incrementalWrite, plan validatedCommitPlan) {
-	reached, err := snap.reachablePages(st.paging, write.root)
+	reached, err := snap.reachablePages(st.paging, write.gistRoots)
 	if err != nil {
 		return // an injected read fault: the check cannot run
 	}

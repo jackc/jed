@@ -348,9 +348,8 @@ func visitRetired(n *pnode, kept, parents, out map[uint32]bool) {
 	}
 }
 
-// eachCommittedTree calls f with the root of every tree a commit serializes, in serialization order:
-// each table's data tree, then its non-GiST index trees (GiST rewrites its R-tree whole and keeps no
-// B-tree pages).
+// eachCommittedTree calls f with the root of every B-tree in serialization order:
+// each table's data tree, then its non-GiST index trees. GiST references never use remaps.
 func (s *snapshot) eachCommittedTree(f func(*pnode)) {
 	keys := make([]string, 0, len(s.tables))
 	for k := range s.tables {

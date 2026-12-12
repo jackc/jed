@@ -1,0 +1,45 @@
+# Committed GiST pages count toward the in-memory high-water once (memory.md §8.2).
+# A 120-page limit fits an 89-page index plus replacement paths. It cannot fit
+# a second full copy, even after reclaiming the old catalog and table pages.
+# skip: disk the file budget counts live pages instead of the high-water mark
+# requires: txn.explicit, query.select, query.where_eq, ddl.create_table, ddl.primary_key, ddl.gist_scalar_index, query.gist_scalar_scan, dml.insert, dml.update, types.i32, resource.storage_memory
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE rooms (id i32 PRIMARY KEY, room i32, note i32)
+
+statement ok
+INSERT INTO rooms SELECT i, i, 0 FROM generate_series(1,96) AS s(i)
+
+statement ok
+CREATE INDEX rooms_g ON rooms USING gist(room)
+
+statement ok
+COMMIT
+
+# max_storage_bytes: 983040
+statement ok
+UPDATE rooms SET note=1 WHERE id=96
+
+statement ok
+UPDATE rooms SET room=102 WHERE id=96
+
+query I nosort
+SELECT note FROM rooms WHERE room=102
+----
+1
+
+# A separate index has no predecessor, even for an identical definition.
+statement error 54P06
+CREATE INDEX second_g ON rooms USING gist(room)
+
+# Failed publication leaves the original root usable for the next edit.
+statement ok
+UPDATE rooms SET room=103 WHERE id=96
+
+query I nosort
+SELECT id FROM rooms WHERE room=103
+----
+96

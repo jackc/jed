@@ -557,7 +557,8 @@ above all **range overlap and containment**. It is also what backs an
 
 Opening a database loads each GiST root reference. Queries read the pages they visit.
 If a page is damaged, a query can report `XX001` when it first reaches that page.
-Use an integrity check to examine the entire index.
+Use an integrity check to examine the entire index. An unrelated commit keeps the index in place.
+When indexed entries change, jed rebuilds the tree in canonical order and reuses unchanged pages.
 
 <LiveSql seed={gistSeed} query={gistQuery} rows={6} />
 

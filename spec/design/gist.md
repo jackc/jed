@@ -110,27 +110,14 @@ TS.
   mutation sequence** (the corpus / a program issues the same statements in the same order), and
   each tree operation is a pure function of `(current tree, the entry)`, so all three cores walk
   through the identical sequence of trees and serialize identical bytes — the same argument the
-  ordered B-tree and GIN already make ([gin.md §8](gin.md)). The from-scratch build
-  (`CREATE INDEX` on a populated table) inserts rows in **storage-key order**, fixing the build
-  shape (GIN's sort-before-insert precedent).
+  ordered B-tree and GIN already make ([gin.md §8](gin.md)).
 
-**What jed deliberately does *not* guarantee: insertion-order independence (content-determinism).**
-The ordered B-tree and GIN achieve the *stronger* property that the tree is a pure function of the
-key *set* regardless of insert order — because their entries are sorted 1-D keys. A GiST entry is a
-bounding box with **no total order that captures spatial proximity**, so an R-tree is inherently
-order-sensitive; jed does not fight this. It **pins the order** (build = storage-key order;
-incremental = the real mutation order) rather than chasing a canonical rebuild. The cost, stated
-honestly: a golden fixture is specific to its construction sequence, and inserting the same rows in
-a different order yields a *different* (still valid, still byte-identical-cross-core, still
-correct) tree. This is acceptable and documented; the determinism that the agent loop and §8
-depend on — a fixed `(statement sequence) → bytes` function — is fully preserved.
-
-**GX1 in fact clears the stronger bar.** GX1 builds a changed tree from the index
-store's leaf *set* in **canonical** order (`range_total_cmp`, ties by storage key — §4.1), not in
-mutation order, so its tree is a pure function of the row *set* — **content-deterministic**, like the
-ordered B-tree and GIN (insertion order cannot change the bytes). Operation-determinism above is the
-design *floor* (what a future incremental-COW GiST mutating the tree in place would still satisfy);
-GX1 exceeds it. Either way the bytes are cross-core identical.
+**Logical shape and page numbers.** The canonical build (§4.1) inserts entries in
+bound order with ties broken by storage key. This makes the logical tree a function
+of the set of entries. Physical addresses and authentication tags can depend on
+prior commits because an incremental write retains matching pages. Given the same
+initial file, configuration and sequence of operations, all cores make the same
+allocation decisions. A compact image allocates the full tree in post-order.
 
 **This is a structural divergence from PostgreSQL, not a behavioral one.** *Which rows match* a
 query, and *which writes a constraint rejects*, are identical to PG (behavior tracks PG, §1). Only
@@ -202,14 +189,14 @@ re-sorts the node, recomputes the chosen child's union, and splits any node that
 `GIST_FANOUT` entries at the median (the first ⌈n/2⌉ stay, the rest move to a new right sibling).
 After each insert a node's entries are in bound total order, leaf ties broken by storage key and
 interior ties by the **smallest storage key in the child's subtree**. This fixes the tree's shape,
-so it fixes the bytes of its pages and the `page_read` / `gist_descent` a GiST scan charges. The
+so it fixes the bounds, entries and `page_read` / `gist_descent` a GiST scan charges. The
 fan-out and the build are pins whose value is arbitrary: a larger fan-out or a bulk-loading build
 would serve as well, but a change to either moves the file's bytes and so follows the format-change
 rule.
 
 **Serialization order (page allocation).** The tree serializes in a canonical **post-order** walk —
-each node's children in entry order before the node itself, the root last — so page numbers are a
-deterministic function of the tree, identical cross-core.
+each node's children in entry order before the node itself, the root last. Only nodes
+that need new pages consume allocations during an incremental commit.
 
 **Demand-paged GiST.** Opening a database or adopting a new snapshot records each
 nonempty GiST root, its pager and its operator classes. The catalog still validates
@@ -233,25 +220,52 @@ The logical visits and candidate order stay independent of residency (§9).
 The first edit of a committed tree restores its canonical flat leaf store in the
 private writer. Restoring committed keys stages no writes. A mutating statement
 rebuilds the affected tree in canonical order so later statements see the new
-bounds. Previous snapshots and savepoints retain their own roots. This still
-costs O(rows) on an edited index. Full-image copies traverse the tree in post-order
+bounds. Serialization can use that private tree directly while the leaf set
+remains unchanged. Any further edit invalidates that copy. Previous snapshots
+and savepoints retain their own roots. An edit still processes the entire index.
+Full-image copies traverse the tree in post-order
 and remap references and authentication tags for the destination without calling
 unavailable host routines.
 
-A commit currently rewrites every GiST tree. The previous page inventory for
-reclamation is collected at commit when needed, never by an ordinary open.
+**Page reuse on incremental commits.** An unmodified disk tree on the destination
+pager keeps its root and authentication tag. This takes no node reads or writes
+during ordinary serialization and retirement. The writer can keep individual
+pages when a statement edits a previously committed index, too. Only the private
+store restored for that edit carries the original tree's page references. They
+remain immutable through statement rebuilds and savepoints. A fresh index or
+a full image (including rekey, compaction and compacted backup) starts without
+reuse candidates.
+
+The canonical post-order traversal decides each child before its parent. Within
+the original tree, a leaf's first storage key identifies at most one candidate,
+and an interior's first child page number identifies at most one parent. These
+identities allow an unchanged page to move to a different slot after a split.
+They are only lookup hints. Keep the original page and tag **only** when its
+kind, count and complete encoded entries match, including every child pointer
+and tag. An edited node takes a fresh allocation in post-order. The writer can
+collect candidate references while restoring the private leaf store, without
+retaining old page images. This preserves the canonical split rules, logical
+scan cost and on-disk encoding. Editing still entails a canonical rebuild.
+
+A retained page roots a subtree shared between generations of the same index.
+Two indexes in a single generation cannot retain the same root. Detecting such
+an alias while planning a commit fails it with `XX001` before publication.
+Reclamation walks only replaced or dropped paths of the previous snapshot,
+stopping at each retained reference.
+Neither retained pages nor their descendants enter the free list or the set
+of pages written by this commit. Full reachability checks count them once.
+Snapshots publish their resulting roots only after the commit succeeds.
+The normal generation watermark, fallback meta and relaxed batch rules apply.
 
 ### 4.2 GiST on a temporary table ✅ LANDED
 
-A GiST index on a session-local temporary table ([temp-tables.md](temp-tables.md)) — `CREATE INDEX …
-USING gist`, or the backing index of an `EXCLUDE` constraint (either method) — is the same index: its
-leaf store is an ordinary temp index store (staged and spilled with the rest of the temp domain,
-temp-tables.md §6), and its resident R-tree lives on the session's **temp** snapshot beside it.
-The resolved table owns both the tree and the store (temp-tables.md §8), so the planner gather (§5) and the
-exclusion probe (§7) descend it unchanged. The tree is rebuilt canonically after every statement that
-wrote the temp domain (the `main_dirty` rule of §4.1, with `temp_dirty`), and once more at commit when
-an `ON COMMIT DELETE ROWS` truncation emptied the store (temp-tables.md §5.1), so the committed temp
-snapshot never carries a tree over rows it no longer has. A rolled-back transaction or savepoint
+A GiST index on a session-local temporary table ([temp-tables.md](temp-tables.md)),
+including one backing an `EXCLUDE` constraint, uses the same tree and probe rules.
+The session's **temp** snapshot owns the index. Its committed pages use the temp
+pager and follow the temp domain's spill policy (temp-tables.md §6). Editing the
+index restores a private leaf store and rebuilds the changed tree as in §4.1.
+An `ON COMMIT DELETE ROWS` truncation empties the index before publishing the temp
+snapshot (temp-tables.md §5.1). A rolled-back transaction or savepoint
 restores the temp snapshot, tree included. Nothing persists: a temp domain writes no main-file pages,
 so no format change. Corpus: `ddl/exclusion_temp.test` (oracle-checked), `ddl/exclusion_temp_txn.test`
 (transaction boundaries, checked by hand), `ddl/exclusion_temp_jed.test` (the btree_gist booking
@@ -435,7 +449,7 @@ ordered-index key form, so it must never be probed as a B-tree).
 For an INNER/CROSS/LEFT join's right base relation, range_ops `&&`/`@>` and fixed-width scalar `=`
 may take the opclass query from a **bare column of an earlier sibling relation**. The value is
 evaluated once for the current combined left row; the engine forms the same range/scalar query,
-descends the resident tree, sorts candidate storage keys, fetches them in that order, and reapplies
+descends the tree, sorts candidate storage keys, fetches them in that order, and reapplies
 the complete ON and WHERE predicates. NULL, empty-overlap, empty-containment fallback, and scalar
 encoding behave exactly as for a constant query **per outer row**. A LEFT join NULL-extends a miss or
 empty bound. The always-recheck posture covers lossy candidates unchanged.
@@ -507,9 +521,9 @@ on every candidate ([host-types.md §7.2](host-types.md); format v87,
   `gist_entries` builds the row's tuple leaf key (skipping a row with any NULL excluded column); a
   read uses the backing index only under the multi-column rule of §5.2 (every key column
   constrained). The probe builds the per-column `(query, strategy)`
-  conjunction and descends the resident tree (whose leaf recheck IS the full conjunction, so a hit
+  conjunction and descends the tree (whose leaf recheck IS the full conjunction, so a hit
   is a genuine conflict); the in-batch new-row-vs-new-row case is a direct pairwise conjunction
-  (the resident tree holds only stored rows). Both the empty-range exemption and the NULL rule
+  (the tree holds only stored rows). Both the empty-range exemption and the NULL rule
   short-circuit the probe (return "exempt"), which also sidesteps the empty-range overlap-descend
   trap (§5).
 - **`INSERT … ON CONFLICT`** treats exclusion constraints as PostgreSQL does
@@ -717,10 +731,9 @@ Each is its own vertical slice with a NoREC/oracle obligation ([conformance.md �
   bare earlier-sibling form has landed (§6.1); broader operands need their own evaluation-order and
   soundness contract.
 - **Quality / perf refinements** — a better (still deterministic) split than median-linear;
-  bulk-load packing for `CREATE INDEX`; node-level skip during descent. GX1's resident tree is
-  rebuilt **canonically and whole** at each mutating statement (§4.1) — content-deterministic and
-  simple, but O(rows) per mutation; **incremental copy-on-write GiST maintenance** is the perf
-  follow-on (the COW table B-tree's precedent).
+  bulk-load packing for `CREATE INDEX`. An indexed edit still rebuilds the canonical tree
+  (§4.1) even when it writes only a few pages. Updating just the affected paths in the
+  writer is a possible follow-on.
 
 ## 12. Slice delivery
 
@@ -729,7 +742,7 @@ the [ranges.md §10](ranges.md) follow-on) before any constraint exists.
 
 **GX0 + GX1 + GX2 + GX3 have LANDED** across all three cores (Rust/Go/TS) + the Ruby golden reference,
 byte-identical (`rust == go == ts == ruby`). GX1's implementation realizes §3/§4.1 concretely: the GiST
-index's **in-memory** form is the flat leaf-key store (the GIN `term ‖ skey` precedent, so all
+index's **private writer** form is the flat leaf-key store (the GIN `term ‖ skey` precedent, so all
 insert/update/delete maintenance is reused), with a **resident R-tree** rebuilt **canonically**
 (`build_from_leaf_keys`, content-deterministic) at each mutating statement; the planner gather descends
 the resident or demand-paged tree (`page_read` per node + `gist_descent` per interior). The **on-disk**

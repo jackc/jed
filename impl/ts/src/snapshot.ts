@@ -30,7 +30,7 @@ import {
   gistIndexOps,
   indexEntryKeysColumns,
 } from "./executor.ts";
-import { buildGistFromLeafKeys, gistOpsUsable } from "./gist.ts";
+import { gistOpsUsable, newGistTree } from "./gist.ts";
 import { versionSkew } from "./collation.ts";
 import type { Environment } from "./environment.ts";
 import type { HostFunctions } from "./extension.ts";
@@ -362,7 +362,11 @@ export class Snapshot {
   // Publish only after the pages are stored. A plan that is retried or
   // discarded never points its stores at uncommitted page numbers.
   publishGist(roots: Map<string, DiskGist>): void {
+    this.gistRoots.clear();
+    // Even an index emptied by this commit must forget the retired candidates.
+    for (const store of this.indexStores.values()) store.gistHints = null;
     for (const [name, tree] of roots) {
+      this.gistRoots.set(name, tree.root);
       this.indexStore(name).installDiskGist(tree);
       if (gistOpsUsable(tree.ops)) this.gistTrees.set(name, tree);
       else this.gistTrees.delete(name);
@@ -397,8 +401,8 @@ export class Snapshot {
         this.gistTrees.set(sp.nameKey, store.diskGist);
         continue;
       }
-      const keys = store ? (yield* store.entriesInKeyOrderSteps()).map((e) => e.key) : [];
-      this.gistTrees.set(sp.nameKey, buildGistFromLeafKeys(sp.ops, keys));
+      const tree = store ? yield* store.canonicalGistSteps(sp.ops) : newGistTree();
+      this.gistTrees.set(sp.nameKey, tree);
     }
   }
 

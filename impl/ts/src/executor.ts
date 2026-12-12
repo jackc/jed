@@ -3123,13 +3123,13 @@ export class Engine {
     this.freeGenTxid = 0n;
     this.freeChain = [];
     this.incr = null;
-    this.live = { live: 0, gist: 0 };
+    this.live = { live: 0 };
     this.lastCommitMeta = null;
     this.lastCommitWritten = [];
     this.tempStorage = null;
     this.spilled = false;
     this.openStreams = 0;
-    this.storageBudget = { limit: 0n, lastCatRoot: 0, lastWritten: [] };
+    this.storageBudget = { limit: 0n, lastCatRoot: 0 };
     this.relaxed = false;
     this.floorFree = null;
     this.floorFreeTxid = -1n;
@@ -30757,7 +30757,7 @@ export class Engine {
     e.freeGenTxid = 0n;
     e.freeChain = [];
     e.incr = null;
-    e.live = { live: 0, gist: 0 };
+    e.live = { live: 0 };
     e.tempStorage = null;
     e.spilled = false;
     e.openStreams = 0;

@@ -1413,7 +1413,7 @@ skeleton, a demand-paged interior read, the integrity check, the free-list rebui
 backup's walk.
 
 **Scope.** Interior pages of the catalog tree (v56), of a table B+tree and of a B-tree or GIN index
-only: not GiST pages (an R-tree is rewritten whole by every commit that touches it), not leaves. A
+only. GiST pages and leaves never use deferred pointers. A
 tree root that moves is recorded by a put of its table's state entry (*Table state entry*). The list
 is in the meta, so resolving the catalog tree's own interiors needs nothing from the catalog.
 
@@ -3254,7 +3254,7 @@ periodic rebuild. The list's bytes are unchanged; what a commit puts on it is th
   every page reachable from `N−1`'s meta that `N`'s meta does not reach: the B-tree nodes outside the
   subtrees `N` shares with `N−1` and the overflow chains of the orphaned leaves (the same walk that
   maintains `live_pages`, now listing ids; a chain is followed page by page; the catalog tree is one
-  of these B-trees, v56), its GiST R-tree pages (rewritten whole every commit), its free-list chain pages, and its
+  of these B-trees, v56), its GiST pages outside retained subtrees, its free-list chain pages, and its
   manifest-overflow pages (validated-cow.md §2). **Commit `N` lists its orphan set in its own
   persisted free list — merged in ascending order with the entries it did not consume — and does not
   reuse any of it.** Every orphan is reachable from `N`'s fallback meta (`N−1`), so it joins the
@@ -3263,8 +3263,11 @@ periodic rebuild. The list's bytes are unchanged; what a commit puts on it is th
   `synchronous = off`, to the batch rule (validated-cow.md §4, which also defines the **held** pages:
   orphans written inside the pending batch, listed by the first commit planned with nothing
   pending). Because the orphans are persisted with the commit that created them, a close or a crash
-  leaks none of them. The writer gets GiST orphan ids
-  from the previous snapshot when needed. It retains the manifest chain ids from
+  leaks none of them. For GiST, reuse the root of an untouched tree. For an edited tree,
+  reuse a node with identical encoded entries in the same index on the same pager, including
+  child references and authentication tags. Allocate only the remaining nodes in post-order
+  ([gist.md §4.1](../design/gist.md)). Full-image writers allocate every node.
+  The writer gets GiST orphan ids by walking replaced paths in the previous snapshot. It retains the manifest chain ids from
   the last commit or reads them at open. See
   [incremental-reclaim.md](../design/incremental-reclaim.md).
 

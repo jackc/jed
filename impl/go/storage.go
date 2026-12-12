@@ -21,6 +21,9 @@ type tableStore struct {
 	// gist is the canonical tree of the current GiST leaf set, shared immutably on clone.
 	// A change clears it for a statement-end rebuild.
 	gist *gistTree
+	// gistReuse identifies pages of this index's previous committed tree.
+	// Immutable across writer clones and statement-end rebuilds.
+	gistReuse *gistReuse
 	// nextRowid is the next synthetic rowid for a table with no primary key.
 	// Monotonic — never reused, so a DELETE-then-INSERT cannot collide with a freed
 	// key. Unused for tables with a primary key. Reconstructed on load
@@ -92,7 +95,7 @@ func (s *tableStore) clone() *tableStore {
 	if !s.stagedKeys.IsEmpty() {
 		stagedKeys = s.stagedKeys.clone()
 	}
-	return &tableStore{rows: s.rows.clone(), gist: s.gist, nextRowid: s.nextRowid, cap: s.cap, colTypes: s.colTypes, shape: s.shape, paging: s.paging, staged: s.staged, stagedKeys: stagedKeys, net: s.net, symTrained: s.symTrained, symChain: s.symChain, symChainLen: s.symChainLen}
+	return &tableStore{rows: s.rows.clone(), gist: s.gist, gistReuse: s.gistReuse, nextRowid: s.nextRowid, cap: s.cap, colTypes: s.colTypes, shape: s.shape, paging: s.paging, staged: s.staged, stagedKeys: stagedKeys, net: s.net, symTrained: s.symTrained, symChain: s.symChain, symChainLen: s.symChainLen}
 }
 
 func (s *tableStore) freezeMutationGeneration() { s.rows.freezeMutationGeneration() }

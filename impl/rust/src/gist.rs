@@ -80,7 +80,7 @@ pub enum GistStrategy {
 /// `Scalar` is the `=` opclass over a fixed-width keyable scalar column (whose bound is opaque key
 /// bytes the executor produces, so the variant carries no type — the tree never encodes a value,
 /// only compares bytes). A multi-column index threads one opclass per column.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GistOpclass {
     /// `range_ops` — the component bound is the range value codec over this range's element.
     Range(crate::range::RangeElem),
@@ -256,6 +256,8 @@ enum GistNode {
 /// An operation-deterministic GiST R-tree over one or more columns (each a range or scalar opclass).
 #[derive(Clone, Debug)]
 pub struct GistTree {
+    /// The opclasses under which this canonical tree was built.
+    pub(crate) ops: Vec<GistOpclass>,
     root: GistNode,
     len: usize,
 }
@@ -270,6 +272,7 @@ impl GistTree {
     /// An empty tree (an empty leaf root).
     pub fn new() -> Self {
         GistTree {
+            ops: Vec::new(),
             root: GistNode::Leaf(Vec::new()),
             len: 0,
         }
@@ -618,7 +621,7 @@ where
     A: FnMut() -> u32,
 {
     let mut pages = Vec::new();
-    let (root, _) = serialize_tree_to(tree, ops, 0, alloc, &mut |p| {
+    let (root, _) = serialize_tree_to(tree, ops, 0, None, alloc, &mut |p| {
         pages.push(p);
         Ok(crate::crypto::NO_TAG)
     })
@@ -631,10 +634,11 @@ where
 /// index's pages at once. `emit` returns the tag of the page it stored, which an interior entry
 /// carries after its child page when `tag_len` is 16 (an encrypted file — spec/fileformat/encrypted.md
 /// §2). Returns the root page and its tag, or `emit`'s first error.
-pub fn serialize_tree_to<A, E>(
+pub(crate) fn serialize_tree_to<A, E>(
     tree: &GistTree,
     ops: &[GistOpclass],
     tag_len: usize,
+    mut reuse: Option<disk::Reuse<'_>>,
     alloc: &mut A,
     emit: &mut E,
 ) -> Result<(u32, crate::crypto::Tag)>
@@ -642,13 +646,14 @@ where
     A: FnMut() -> u32,
     E: FnMut(GistPage) -> Result<crate::crypto::Tag>,
 {
-    serialize_node(&tree.root, ops, tag_len, alloc, emit)
+    serialize_node(&tree.root, ops, tag_len, &mut reuse, alloc, emit)
 }
 
 fn serialize_node<A, E>(
     node: &GistNode,
     ops: &[GistOpclass],
     tag_len: usize,
+    reuse: &mut Option<disk::Reuse<'_>>,
     alloc: &mut A,
     emit: &mut E,
 ) -> Result<(u32, crate::crypto::Tag)>
@@ -666,6 +671,11 @@ where
                 payload.extend_from_slice(&(e.skey.len() as u16).to_be_bytes());
                 payload.extend_from_slice(&e.skey);
             }
+            if let Some(reuse) = reuse
+                && let Some(page) = reuse.leaf(&entries[0].skey, entries.len(), &payload)?
+            {
+                return Ok((page.page, page.tag));
+            }
             let page_no = alloc();
             let tag = emit(GistPage {
                 page_no,
@@ -679,7 +689,7 @@ where
             // Children first (post-order), in the node's canonical entry order.
             let mut child_pages = Vec::with_capacity(children.len());
             for c in children {
-                child_pages.push(serialize_node(&c.node, ops, tag_len, alloc, emit)?);
+                child_pages.push(serialize_node(&c.node, ops, tag_len, reuse, alloc, emit)?);
             }
             let mut payload = Vec::new();
             for (c, (cp, tag)) in children.iter().zip(child_pages.iter()) {
@@ -688,6 +698,11 @@ where
                 payload.extend_from_slice(&b);
                 payload.extend_from_slice(&cp.to_be_bytes());
                 payload.extend_from_slice(&tag[..tag_len]);
+            }
+            if let Some(reuse) = reuse
+                && let Some(page) = reuse.interior(child_pages[0].0, children.len(), &payload)?
+            {
+                return Ok((page.page, page.tag));
             }
             let page_no = alloc();
             let tag = emit(GistPage {
@@ -711,7 +726,11 @@ where
 {
     let root = load_node(ops, root_page, fetch)?;
     let len = count_rows(&root);
-    Ok(GistTree { root, len })
+    Ok(GistTree {
+        ops: ops.to_vec(),
+        root,
+        len,
+    })
 }
 
 fn count_rows(node: &GistNode) -> usize {
@@ -819,6 +838,7 @@ where
     }
     entries.sort_by(|a, b| bound_total_cmp(&a.0, &b.0).then_with(|| a.1.cmp(&b.1)));
     let mut tree = GistTree::new();
+    tree.ops = ops.to_vec();
     for (bound, skey) in entries {
         tree.insert(ops, bound, skey);
     }

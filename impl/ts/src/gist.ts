@@ -23,7 +23,7 @@
 
 import type { ColType } from "./catalog.ts";
 import { engineError } from "./errors.ts";
-import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
+import { COOPERATE, runSync, shouldCooperate, type Steps } from "./execution.ts";
 import { capFirstBody } from "./cap.ts";
 import type { Meter } from "./cost.ts";
 import { MEMORY_ENTRY } from "./costs.ts";
@@ -76,6 +76,19 @@ export function gistRangeOpclass(elem: ColType): GistOpclass {
 // gistOpsUsable reports whether every host opclass of a GiST index has its routines.
 export function gistOpsUsable(ops: readonly GistOpclass[]): boolean {
   return ops.every((op) => op.host === undefined || op.host.usable());
+}
+
+// rangeElemCol interns the element descriptors. Host entries and range
+// element types can therefore both be compared by identity.
+export function sameGistOps(a: GistOpclass[], b: GistOpclass[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((op, i) => {
+      const other = b[i]!;
+      if ("elem" in op) return "elem" in other && op.elem === other.elem;
+      return op.scalar === other.scalar && op.host === other.host;
+    })
+  );
 }
 
 type RangeVal = Value & { kind: "range" };
@@ -492,68 +505,113 @@ export function serializeGistTree(
   alloc: () => number,
 ): { pages: GistPage[]; root: number } {
   const pages: GistPage[] = [];
-  const root = serializeGistTreeTo(tree, ops, alloc, (p) => {
-    pages.push(p);
-    return NO_GIST_TAG;
-  });
+  const root = runSync(
+    serializeGistTreeSteps(
+      tree,
+      ops,
+      alloc,
+      (p) => {
+        pages.push(p);
+        return NO_GIST_TAG;
+      },
+      0,
+    ),
+  );
   return { pages, root: root.page };
 }
 
 const NO_GIST_TAG = new Uint8Array(16);
 
-// serializeGistTreeTo is serializeGistTree handing each page to emit as soon as it is encoded (the same
-// pages, in the same order), so a caller that writes pages out — host compaction's image stream — never
-// holds the index's pages at once. emit returns the tag of the page it stored, which an interior entry
-// carries after its child page when tagLen is 16 (an encrypted file — spec/fileformat/encrypted.md §2).
-// Returns the root page and its tag.
-export function serializeGistTreeTo(
+// Only a private writer restoring a previously committed tree collects
+// these hints. Clones and savepoints share the immutable maps. No page
+// image is retained and no candidate is trusted without a fresh read.
+export type GistHints = {
+  paging: SharedPaging;
+  leaves: ReadonlyMap<string, TreeRef>;
+  interiors: ReadonlyMap<number, TreeRef>;
+};
+
+export function* restoreGistKeysSteps(
+  tree: DiskGist,
+  leaf: (key: Uint8Array) => void,
+): Steps<GistHints> {
+  const leaves = new Map<string, TreeRef>();
+  const interiors = new Map<number, TreeRef>();
+  yield* walkDiskGistSteps(tree, {
+    leaf,
+    hint: (ref, first) => {
+      if (first.skey !== null) {
+        const key = first.skey.join(",");
+        if (leaves.has(key))
+          throw engineError("data_corrupted", "duplicate first entry in GiST tree");
+        leaves.set(key, ref);
+      } else {
+        const key = first.child!.page;
+        if (interiors.has(key))
+          throw engineError("data_corrupted", "duplicate first entry in GiST tree");
+        interiors.set(key, ref);
+      }
+    },
+  });
+  return { paging: tree.paging, leaves, interiors };
+}
+
+// Assign pages post-order. A child's final location and tag are part of
+// its parent's bytes. Reuse is local to the committed source index and
+// only available on incremental passes writing to that very pager.
+export function* serializeGistTreeSteps(
   tree: GistTree,
   ops: GistOpclass[],
   alloc: () => number,
   emit: (page: GistPage) => Uint8Array,
-  tagLen = 0,
-): { page: number; tag: Uint8Array } {
-  return serializeNode(tree.root, ops, emit, alloc, tagLen);
-}
-
-function serializeNode(
-  node: GistNode,
-  ops: GistOpclass[],
-  emit: (page: GistPage) => Uint8Array,
-  alloc: () => number,
   tagLen: number,
-): { page: number; tag: Uint8Array } {
-  if (node.leaf) {
+  reuse?: { hints: GistHints; kept: Set<number> },
+): Steps<TreeRef> {
+  function* serialize(node: GistNode): Steps<TreeRef> {
+    if (shouldCooperate()) yield COOPERATE;
     const parts: Uint8Array[] = [];
-    for (const e of node.entries) {
-      const b = encodeBoundTuple(ops, e.bound);
-      parts.push(be16(b.length), b, be16(e.skey.length), e.skey);
+    let candidate: TreeRef | undefined;
+    if (node.leaf) {
+      if (reuse && node.entries.length > 0)
+        candidate = reuse.hints.leaves.get(node.entries[0]!.skey.join(","));
+      for (const e of node.entries) {
+        const b = encodeBoundTuple(ops, e.bound);
+        parts.push(be16(b.length), b, be16(e.skey.length), e.skey);
+      }
+    } else {
+      for (const c of node.children) {
+        const child = yield* serialize(c.node);
+        if (parts.length === 0) candidate = reuse?.hints.interiors.get(child.page);
+        const b = encodeBoundTuple(ops, c.bound);
+        parts.push(be16(b.length), b, be32(child.page));
+        if (tagLen !== 0) parts.push(child.tag.subarray(0, tagLen));
+      }
+    }
+    const pageType = node.leaf ? PAGE_GIST_LEAF : PAGE_GIST_INTERIOR;
+    const itemCount = node.leaf ? node.entries.length : node.children.length;
+    const payload = joinBytes(parts);
+    if (reuse && candidate) {
+      const old = parsePage(
+        yield* reuse.hints.paging.readBodyPageSteps(candidate.page, candidate.tag),
+      );
+      // Counts and self-delimiting fields make the equal prefix the
+      // complete used payload. Ignore the page stamp, CRC and padding.
+      if (
+        old.pageType === pageType &&
+        old.itemCount === itemCount &&
+        cmpBytes(old.payload.subarray(0, payload.length), payload) === 0
+      ) {
+        if (reuse.kept.has(candidate.page))
+          throw engineError("data_corrupted", "GiST page retained twice");
+        reuse.kept.add(candidate.page);
+        return candidate;
+      }
     }
     const pageNo = alloc();
-    const tag = emit({
-      pageNo,
-      pageType: PAGE_GIST_LEAF,
-      itemCount: node.entries.length,
-      payload: joinBytes(parts),
-    });
+    const tag = emit({ pageNo, pageType, itemCount, payload });
     return { page: pageNo, tag };
   }
-  // Children first (post-order), in the node's canonical entry order.
-  const childPages = node.children.map((c) => serializeNode(c.node, ops, emit, alloc, tagLen));
-  const parts: Uint8Array[] = [];
-  for (let i = 0; i < node.children.length; i++) {
-    const b = encodeBoundTuple(ops, node.children[i]!.bound);
-    parts.push(be16(b.length), b, be32(childPages[i]!.page));
-    if (tagLen !== 0) parts.push(childPages[i]!.tag.subarray(0, tagLen));
-  }
-  const pageNo = alloc();
-  const tag = emit({
-    pageNo,
-    pageType: PAGE_GIST_INTERIOR,
-    itemCount: node.children.length,
-    payload: joinBytes(parts),
-  });
-  return { page: pageNo, tag };
+  return yield* serialize(tree.root);
 }
 
 // ---- the leaf-key codec + canonical-order build (the executor/serializer API) -----------------
@@ -747,6 +805,8 @@ type GistWalk = {
     keys: Uint8Array[];
   };
   page?: (page: number) => void;
+  kept?: ReadonlySet<number>;
+  hint?: (ref: TreeRef, first: GistItem) => void;
   leaf?: (key: Uint8Array) => void;
   prefetch?: boolean;
   copy?: {
@@ -768,6 +828,7 @@ export function* walkDiskGistSteps(
   const { copy, probe } = walk;
   const cap = paging.cap();
   function* visit(ref: TreeRef, depth: number, parent: GistBound[] | null): Steps<TreeRef> {
+    if (walk.kept?.has(ref.page)) return ref;
     if (shouldCooperate()) yield COOPERATE;
     probe?.visit();
     const { page, tag } = ref;
@@ -786,6 +847,7 @@ export function* walkDiskGistSteps(
     if (parent !== null && !validGistCover(parent, node.items))
       throw engineError("data_corrupted", "GiST child outside parent bound");
     walk.page?.(page);
+    walk.hint?.(ref, node.items[0]!);
     if (probe && !node.leaf) probe.counts.interior++;
     const parts: Uint8Array[] = [];
     for (const it of node.items) {

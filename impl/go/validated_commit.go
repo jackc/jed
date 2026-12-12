@@ -531,7 +531,7 @@ type validatedCommitPlan struct {
 // free pages (format.md *Trailing truncation*): only an owner's (or an alone process's) own commit that
 // plans against a durable floor — nothing pending — sets it, never a page client's planned delta.
 func planValidatedCommit(snap *snapshot, paging *sharedPaging, write incrementalWrite, pageSize, liveAtCompaction uint32, generation uint64, canReclaim, canReuse, truncate bool, livePages uint32, pending []manifestEntry, allowed map[uint32]bool, incr *incrPlan) (validatedCommitPlan, error) {
-	candidates, live, gen, rebuilt, err := freeListCandidates(snap, paging, write.root, write.pages, write.freeRemaining, write.pageCount, liveAtCompaction, generation, canReclaim, pending, write.remap, incr)
+	candidates, live, gen, rebuilt, err := freeListCandidates(snap, paging, write, liveAtCompaction, generation, canReclaim, pending, incr)
 	if err != nil {
 		return validatedCommitPlan{}, err
 	}

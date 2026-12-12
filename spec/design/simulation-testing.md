@@ -428,8 +428,8 @@ The **image checker** opens a copy of the disk the way a new process would, so m
 manifest validation (validated-cow.md §1) run first, and then walks the selected generation:
 
 - the image holds the version the runner expects;
-- the live page count at meta offset 56 equals the pages reachable from the catalog root (the GiST
-  R-tree pages the load reads included), and every reachable page lies in `[2, page_count)` (`[4, …)`
+- the live page count at meta offset 56 equals the pages reachable from the catalog root
+  (including every GiST page found by the independent walk), and every reachable page lies in `[2, page_count)` (`[4, …)`
   in an encrypted file);
 - the free list has no duplicates and is disjoint from the reachable set and from the selected
   generation's manifest dependencies;
@@ -634,6 +634,13 @@ Writer reads of a single-column range or `band64` GiST index can compare the fil
 with the count obtained by evaluating its predicate for each row. The driver fails a run if
 a successful `gist_count_mismatch` query returns a row. A regression also probes a pinned
 reader across committed edits and restores both compacted and page-identical backups.
+
+In an image-checked regression, `# gist_reuse: index_name all 83 ...` compares
+the named tree across consecutive process-crash images of main. The independent
+decoder enumerates reachable GiST page numbers. Each pair must be one commit apart.
+`all` requires all page numbers to match, and an integer specifies the exact
+number of shared pages. Shared pages must be byte-identical, including their original
+stamps. The 96-row regression changes one six-page path in an 89-page tree.
 
 Other commits are just as uncertain, and the model merges them the same way:
 

@@ -167,12 +167,11 @@ import {
   sortedUnique,
 } from "./executor.ts";
 import {
-  buildGistFromLeafKeys,
   type DiskGist,
   type GistOpclass,
   type GistPage,
   walkDiskGistSteps,
-  serializeGistTreeTo,
+  serializeGistTreeSteps,
 } from "./gist.ts";
 import { lz4CompressScratch, lz4Decompress } from "./lz4.ts";
 import {
@@ -6612,7 +6611,8 @@ export function writeImage(
   return pageCount;
 }
 
-// Stream clean nodes in canonical post-order with fresh child pointers.
+// Incremental commits can keep clean roots on their original pager.
+// Full copies stream clean nodes in post-order with fresh child pointers.
 // Edited indexes still use the canonical build over their leaf-key set.
 // A synchronous image writer has already prefetched an async source.
 function* serializeGistIndexSteps(
@@ -6621,6 +6621,7 @@ function* serializeGistIndexSteps(
   seal: Sealer,
   alloc: () => number,
   sink: PageSinkFn,
+  reuse?: { paging: SharedPaging; kept: Set<number> },
 ): Steps<TreeRef> {
   const emit = (p: GistPage) => {
     if (p.payload.length > seal.cap.c)
@@ -6630,13 +6631,28 @@ function* serializeGistIndexSteps(
     return tag;
   };
   if (istore.diskGist !== null) {
+    if (reuse && istore.diskGist.paging === reuse.paging) {
+      const root = istore.diskGist.root;
+      if (reuse.kept.has(root.page))
+        throw engineError("data_corrupted", "GiST page retained twice");
+      reuse.kept.add(root.page);
+      return root;
+    }
     return yield* walkDiskGistSteps(istore.diskGist, {
       copy: { tagLen: seal.cap.tag, alloc, emit },
     });
   }
-  const keys = istore.entriesInKeyOrder().map((e) => e.key);
-  if (keys.length === 0) return NO_TREE;
-  return serializeGistTreeTo(buildGistFromLeafKeys(ops, keys), ops, alloc, emit, seal.cap.tag);
+  const tree = yield* istore.canonicalGistSteps(ops);
+  if (tree.len === 0) return NO_TREE;
+  const hints = istore.gistHints;
+  return yield* serializeGistTreeSteps(
+    tree,
+    ops,
+    alloc,
+    emit,
+    seal.cap.tag,
+    reuse && hints?.paging === reuse.paging ? { hints, kept: reuse.kept } : undefined,
+  );
 }
 
 // serializeNode serializes one node and its subtree post-order, emitting each page to sink, and
@@ -6723,7 +6739,7 @@ export type IncrementalWrite = {
   // its persisted page_type 7 free-list pages from these (never the high-water) and reclaims this commit's
   // fresh orphans into the persisted list too (serializeFreeList / planFreeList — v25).
   freeRemaining: number[];
-  // kept is the committed B-tree pages the new snapshot still references at the boundary of its dirty
+  // kept is the committed B-tree or GiST pages still referenced at the boundary of the dirty
   // region: every clean node or OnDisk leaf a dirty node points at, and every clean tree root. Their
   // subtrees are shared with the previous snapshot, so the live-page delta skips them (liveAfter,
   // spec/design/memory.md §8.7).
@@ -6732,11 +6748,7 @@ export type IncrementalWrite = {
   // §15): the chain is shared with the previous snapshot, so the live-page delta does not count it as
   // orphaned with the leaf that held it before.
   sharedChains: Set<number>;
-  // gistPages is how many of pages are GiST R-tree pages, which are rewritten whole every commit.
-  gistPages: number;
-  // gistIds is the GiST R-tree pages written, which the next commit orphans whole
-  // (incremental-reclaim.md §3.1).
-  gistIds: number[];
+  // The complete set of published GiST roots, including unmodified ones.
   diskGist: Map<string, DiskGist>;
   // catGrew says the commit adds a catalog entry or lengthens one: the catalog clause of the storage
   // limit's repair exemption (memory.md §8.3).
@@ -6752,22 +6764,25 @@ export type IncrementalWrite = {
 // LiveCount is the live-page accounting of one committed file state (spec/design/memory.md §8.7):
 // live is the number of pages reachable from the catalog root — every B-tree node (the catalog tree's
 // among them) and GiST node, and every live overflow page; never the meta slots, free-list pages, or
-// manifest pages. live is persisted at meta offset 56 (v34). The first commit
-// counts loaded GiST roots when retiring them. Later commits know the count.
-export type LiveCount = { live: number; gist: number; diskGist?: DiskGist[] };
+// manifest pages. live is persisted at meta offset 56 (v34).
+export type LiveCount = { live: number };
 
-function* loadedGistPagesSteps(count: LiveCount, ids?: number[]): Steps<number> {
-  if (count.diskGist === undefined) return 0;
+// Walk only replaced or dropped GiST paths of the previous snapshot.
+// A retained page shares its entire subtree with the incoming snapshot.
+function* orphanedGistPagesSteps(prev: Snapshot, kept: Set<number>, ids?: number[]): Steps<number> {
   const seen = new Set<number>();
-  for (const tree of count.diskGist)
-    yield* walkDiskGistSteps(tree, { page: (pg) => ids?.push(pg) }, seen);
+  for (const ist of prev.indexStores.values()) {
+    const tree = ist.diskGist;
+    if (tree !== null && !kept.has(tree.root.page))
+      yield* walkDiskGistSteps(tree, { kept, page: (pg) => ids?.push(pg) }, seen);
+  }
   return seen.size;
 }
 
 // liveAfter is the accounting after write replaces prev (the committed snapshot count describes):
-// every written page is reachable from the new root, and the orphans are prev's whole GiST forest and
-// each B-tree node outside the shared subtrees (the catalog tree's among them) together with its
-// leaf's overflow pages. A count that would go negative (or past u32) means the persisted count was wrong:
+// every written page is reachable from the new root, and the orphans are prev's B-tree and GiST
+// nodes outside the shared subtrees, including catalog nodes, plus retired
+// overflow pages. A count that would go negative (or past u32) means the persisted count was wrong:
 // XX001.
 export function liveAfter(
   count: LiveCount,
@@ -6797,16 +6812,15 @@ export function* liveAfterSteps(
     count.live +
     write.pages.length +
     write.retained -
-    count.gist -
     orphaned -
-    (yield* loadedGistPagesSteps(count));
+    (yield* orphanedGistPagesSteps(prev, write.kept));
   if (live < 0 || live > 0xffff_ffff) {
     throw engineError("data_corrupted", "live page count out of range");
   }
-  return { live, gist: write.gistPages };
+  return { live };
 }
 
-// liveAfterIdsSteps is liveAfterSteps that also returns the orphaned B-tree and overflow page ids, which
+// liveAfterIdsSteps is liveAfterSteps that also returns the orphaned tree and overflow page ids, which
 // an incremental commit lists in its free list (incremental-reclaim.md §3.1, incr_reclaim.ts).
 export function* liveAfterIdsSteps(
   count: LiveCount,
@@ -6816,12 +6830,12 @@ export function* liveAfterIdsSteps(
 ): Steps<{ live: LiveCount; ids: number[] }> {
   const ids: number[] = [];
   yield* orphanedTreePageIdsSteps(prev, write.kept, write.sharedChains, paging, paging.cap(), ids);
-  yield* loadedGistPagesSteps(count, ids);
-  const live = count.live + write.pages.length + write.retained - count.gist - ids.length;
+  yield* orphanedGistPagesSteps(prev, write.kept, ids);
+  const live = count.live + write.pages.length + write.retained - ids.length;
   if (live < 0 || live > 0xffff_ffff) {
     throw engineError("data_corrupted", "live page count out of range");
   }
-  return { live: { live, gist: write.gistPages }, ids };
+  return { live: { live }, ids };
 }
 
 // orphanedTreePageIdsSteps is orphanedTreePages listing the pages into out instead of counting them.
@@ -6926,8 +6940,7 @@ function* orphanedTreePagesSteps(
     const spill = anySpillable(colTypes) ? colTypes : null;
     count += yield* orphanedNodePagesSteps(st.treeRoot(), kept, shared, paging, spill, cap);
   }
-  // A GiST leaf-key store is never serialized (its nodes keep page 0); its R-tree pages are counted
-  // wholesale through LiveCount.gist.
+  // GiST stores have no B-tree pages. Their disk roots are walked separately.
   for (const ist of prev.indexStores.values()) {
     count += yield* orphanedNodePagesSteps(ist.treeRoot(), kept, shared, paging, null, cap);
   }
@@ -7001,7 +7014,7 @@ export const verifyLivePages = { enabled: false };
 
 // verifyLiveCount recounts live by reachability and compares it with the incremental count
 // (verifyLivePages). Runs after the commit's body pages are written, so the walk reads the new
-// catalog; the GiST pages it cannot see are this commit's whole GiST write.
+// catalog. Use the planned GiST roots because the snapshot still holds the previous roots.
 export function* verifyLiveCountSteps(
   snap: Snapshot,
   paging: SharedPaging,
@@ -7009,9 +7022,13 @@ export function* verifyLiveCountSteps(
   live: LiveCount,
 ): Steps<void> {
   if (!verifyLivePages.enabled) return;
-  const walked =
-    (yield* reachablePagesSteps(snap, paging, write.rootPage, write.rootTag)).size +
-    write.gistPages;
+  const walked = (yield* reachablePagesSteps(
+    snap,
+    paging,
+    write.rootPage,
+    write.rootTag,
+    write.diskGist,
+  )).size;
   if (walked !== live.live) {
     throw new Error(
       `incremental live page count ${live.live} diverged from the reachability walk ${walked}`,
@@ -7113,8 +7130,8 @@ export function incrementalImage(
   );
 }
 
-// incrementalPassSteps is one serialization pass. The tables' and indexes' part is synchronous; the
-// catalog tree's edit reads the catalog leaves it touches, which an asynchronous storage stack awaits.
+// A pass awaits catalog leaf reads and GiST candidate verification when
+// the storage stack is asynchronous.
 function* incrementalPassSteps(
   snap: Snapshot,
   pageSize: number,
@@ -7273,8 +7290,6 @@ function* serializeIncrementalSteps(
 
   const kept = new Set<number>();
   const shared = new Set<number>();
-  let gistPages = 0;
-  const gistIds: number[] = [];
   const diskGist = new Map<string, DiskGist>();
   const rootDataPage: TreeRef[] = new Array(keys.length).fill(NO_TREE);
   const indexRoots: TreeRef[][] = keys.map(() => []);
@@ -7312,15 +7327,11 @@ function* serializeIncrementalSteps(
           ops,
           seal,
           () => alloc.take(),
-          (index, bytes) => {
-            gistPages++;
-            gistIds.push(index);
-            pages.push({ index, bytes });
-          },
+          (index, bytes) => pages.push({ index, bytes }),
+          paging !== null ? { paging, kept } : undefined,
         );
         if (paging !== null && ir.page !== 0)
           diskGist.set(idx.name, { root: ir, ops, paging, pageCount: alloc.next });
-        snap.gistRoots.set(idx.name, ir);
       } else {
         const iroot = snap.indexStore(idx.name).treeRoot();
         if (iroot !== null) {
@@ -7394,8 +7405,6 @@ function* serializeIncrementalSteps(
     freeRemaining: alloc.remaining(),
     kept,
     sharedChains: shared,
-    gistPages,
-    gistIds,
     diskGist,
     catGrew: snap.catGrew,
     retained: pass?.retained ?? 0,
@@ -7785,15 +7794,9 @@ function* collectLeafOverflowSteps(
   throw engineError("data_corrupted", "expected a B-tree node page");
 }
 
-// reachablePages collects every page reachable from the committed snapshot whose catalog head is
-// catRoot: the catalog chain, every table/index B+tree node, and (for spillable columns) the live
-// overflow chains. It is the basis of within-session compaction (persist.ts maybeCompact / planFreeList):
-// node page ids come from the in-memory tree walk (no pager reads), and only the catalog chain and
-// spillable-leaf overflow are read through the pager. It does NOT cover a GiST index's on-disk R-tree
-// pages (the entire tree is written in this commit) nor the current
-// persisted free-list pages — both are handled by the caller unioning the pages this commit just wrote
-// into the reached set (a GiST index rewrites its whole R-tree every commit — gist.md §4.1(b) — so all
-// live GiST pages are in that write set), so a rebuild never frees a live GiST or free-list page.
+// reachablePages collects every live catalog, tree and overflow page.
+// Read GiST roots from the plan during a file commit, from the committed
+// stores during a post-commit or forced in-memory compaction.
 export function reachablePages(
   snap: Snapshot,
   paging: SharedPaging,
@@ -7810,6 +7813,7 @@ export function* reachablePagesSteps(
   paging: SharedPaging,
   _catRoot: number,
   _catTag: Uint8Array = NO_TAG,
+  plannedGist?: ReadonlyMap<string, DiskGist>,
 ): Steps<Set<number>> {
   const reached = new Set<number>();
   const tagLen = paging.cap().tag;
@@ -7836,7 +7840,10 @@ export function* reachablePagesSteps(
   // Secondary/unique index trees (empty-payload, never spillable).
   for (const ist of snap.indexStores.values()) {
     collectTreePages(ist.treeRoot(), reached);
+    if (!plannedGist && ist.diskGist !== null) yield* walkDiskGistSteps(ist.diskGist, {}, reached);
   }
+  if (plannedGist)
+    for (const tree of plannedGist.values()) yield* walkDiskGistSteps(tree, {}, reached);
   return reached;
 }
 
@@ -8135,9 +8142,8 @@ export function trailingRun(safe: number[], high: number): { below: number[]; st
 // the tree + catalog are written to the pager, before the meta), so the list it persists includes THIS
 // commit's fresh orphans — without that, a short open→commit→close session would leak them forever (open
 // no longer reconstructs the free-list, v25). COMPACT (periodic — high-water past ~2× the last live
-// count, and no reader pins an older version): the persisted list is [2, pageCount) − reached (written
-// unioned in so a wholesale-rewritten GiST R-tree is never freed); CARRY (otherwise): the persisted list
-// is freeRemaining. Either way the chain pages come from freeRemaining. Returns the chain pages, head,
+// count, and no reader pins an older version): the persisted list is [2, pageCount) − reached.
+// CARRY (otherwise): the persisted list is freeRemaining. Either way the chain pages come from freeRemaining. Returns the chain pages, head,
 // the new free-list, the new high-water, and the live count to remember (unchanged when not compacting).
 // incr is an incremental commit's plan (incremental-reclaim.md §3.2, incr_reclaim.ts): its orphans join
 // the persisted list but never the safe pages this commit may draw from, and its leak trigger replaces
@@ -8145,11 +8151,7 @@ export function trailingRun(safe: number[], high: number): { below: number[]; st
 export function* planFreeListSteps(
   snap: Snapshot,
   paging: SharedPaging,
-  catRoot: number,
-  catTag: Uint8Array,
-  written: { index: number; bytes: Uint8Array }[],
-  freeRemaining: number[],
-  pageCount: number,
+  write: IncrementalWrite,
   liveAtCompaction: number,
   genTxid: bigint,
   ps: number,
@@ -8160,6 +8162,7 @@ export function* planFreeListSteps(
   truncate = false,
   incr: IncrPlan | null = null,
 ): Steps<FreeListPlan> {
+  const { freeRemaining, pageCount } = write;
   // liveAtCompaction=0 is the shared-mode orphan sentinel: a co-resident commit deliberately
   // persisted no reusable free list, so the first proven-alone commit must reconstruct regardless
   // of the ordinary periodic threshold.
@@ -8172,8 +8175,13 @@ export function* planFreeListSteps(
   let newGen = genTxid;
   if (compact) {
     reclaimWalks.count++;
-    const reached = yield* reachablePagesSteps(snap, paging, catRoot, catTag);
-    for (const w of written) reached.add(w.index);
+    const reached = yield* reachablePagesSteps(
+      snap,
+      paging,
+      write.rootPage,
+      write.rootTag,
+      write.diskGist,
+    );
     newLive = reached.size;
     // A relaxed batch's pending pages are manifest dependencies the rebuilt list must exclude, though
     // they are not live (validated-cow.md §4 rule 4).
@@ -8236,7 +8244,10 @@ export function* planFreeListSteps(
     const required = Math.ceil(
       Math.max(
         0,
-        pending.length + written.length + s.pages.length - manifestInlineCapacity(ps, encrypted),
+        pending.length +
+          write.pages.length +
+          s.pages.length -
+          manifestInlineCapacity(ps, encrypted),
       ) / manifestOverflowCapacity(ps),
     );
     if (required > manifestCount) {
@@ -8432,7 +8443,7 @@ function* loadAtMetaSteps(
   // v25: the free-list is read from the persisted chain (below), not reconstructed by a reachability
   // walk — so the catalog + skeleton load no longer tracks a reached set. The live-page count comes
   // from the meta (v34). Opening retains only the GiST root references.
-  const live: LiveCount = { live: mt.livePages, gist: 0 };
+  const live: LiveCount = { live: mt.livePages };
   // typesChecked records that every composite type registered so far has passed
   // validateCompositeTypes. A table resolves its column types as it is registered, so the types it
   // reaches must be known-present and acyclic first (composite.md §3).
@@ -8628,8 +8639,6 @@ function* loadAtMetaSteps(
           pageCount: mt.pageCount,
         };
         istore.installDiskGist(tree);
-        live.diskGist ??= [];
-        live.diskGist.push(tree);
         // Physical backups and page-replay simulation request a complete inventory.
         if (at.gist !== undefined) yield* walkDiskGistSteps(tree, { page: at.gist });
         snap.indexStores.set(idx.name, istore);

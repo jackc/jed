@@ -2,21 +2,39 @@
 import { writeFileSync } from "node:fs";
 import { createMemoryDatabase, openDatabase, render } from "../../../impl/ts/src/tooling.ts";
 
-const [path, rounds, probe, ...setup] = process.argv.slice(2);
+const [path, rounds, probe, unrelated, edit, verify, ...setup] = process.argv.slice(2);
 const seed = createMemoryDatabase();
 for (const sql of setup) seed.execute(sql);
 const image = seed.serialize("main");
 seed.close();
+const open = () => openDatabase(path, { skipFsync: true, locking: "none" });
+const now = process.hrtime.bigint;
 for (let i = 0; i < Number(rounds); i++) {
   writeFileSync(path, image);
-  const start = process.hrtime.bigint();
-  const db = openDatabase(path, { skipFsync: true, locking: "none" });
-  const opened = process.hrtime.bigint() - start;
-  const rows = db.query(probe);
-  const result = [];
-  for (const row of rows) result.push(render(row[0]));
-  const elapsed = process.hrtime.bigint() - start;
-  rows.close();
+  let start = now();
+  let db = open();
+  const opened = now() - start;
+  const result: string[] = [];
+  const read = (sql: string) => {
+    const rows = db.query(sql);
+    for (const row of rows) result.push(render(row[0]));
+    rows.close();
+  };
+  read(probe);
+  const elapsed = now() - start;
+  start = now();
+  db.execute(unrelated);
+  const write = now() - start;
   db.close();
-  console.log(opened.toString(), elapsed.toString(), result.join(","));
+  start = now();
+  db = open();
+  const reopen = now() - start;
+  start = now();
+  db.execute(edit);
+  const update = now() - start;
+  db.close();
+  db = open();
+  read(verify);
+  db.close();
+  console.log([opened, elapsed, write, reopen, update, result.join(",")].join(" "));
 }

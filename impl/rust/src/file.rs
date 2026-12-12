@@ -576,7 +576,7 @@ impl Engine {
         // A bare single-handle engine has no cross-session reader registry (oldest_live == committed), so
         // reuse is always safe (transactions.md §8): the shared-core path is the one that gates reuse.
         let write =
-            snap.incremental_image(self.page_size, self.page_count, &free, true, Some(&*paging))?;
+            snap.incremental_image(self.page_size, self.page_count, &free, true, Some(&paging))?;
         // A bare engine plans a commit once, so the fact is spent (`Snapshot::cat_grew`).
         snap.cat_grew = false;
         // The live-page count this commit publishes (spec/design/memory.md §8.7): `self.committed`
@@ -590,9 +590,7 @@ impl Engine {
         let live = match self.incr.as_mut().filter(|_| incr_on) {
             Some(incr) => {
                 incr.merge(snap.txid, &mut self.free_gen_txid);
-                let (live, tree) =
-                    self.live
-                        .after_ids(&write, &self.committed, &paging, incr.known)?;
+                let (live, tree) = self.live.after_ids(&write, &self.committed, &paging)?;
                 incr.tree = tree;
                 live
             }
@@ -647,10 +645,7 @@ impl Engine {
         let plan = crate::format::plan_free_list(
             snap,
             &paging,
-            write.root,
-            &write.pages,
-            &write.free_remaining,
-            write.page_count,
+            &write,
             self.live_at_compaction,
             self.free_gen_txid,
             ps,
@@ -663,7 +658,6 @@ impl Engine {
             &[],
             None,
             incr_plan.as_ref(),
-            write.remap.as_deref(),
         )?;
         crate::format::verify_live_count(snap, &paging, &write, live)?;
         {
@@ -701,7 +695,7 @@ impl Engine {
                 self.page_count,
             );
         }
-        snap.publish_gist_roots(&paging, write.gist_roots, plan.page_count);
+        snap.publish_gist_roots(write.gist_roots);
         self.page_count = plan.page_count;
         self.free_pages = plan.persisted;
         self.free_chain = plan.chain;
@@ -713,7 +707,7 @@ impl Engine {
             .as_mut()
             .filter(|incr| incr_on && incr.unknown_before)
         {
-            // A commit after a foreign one could not orphan that commit's wholesale pages: they stay
+            // A commit after a foreign one could not orphan that commit's manifest-overflow pages: they stay
             // unlisted until a rebuild.
             incr.tolerated = incr
                 .leaked(

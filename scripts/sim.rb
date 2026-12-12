@@ -182,9 +182,13 @@ module Sim
   # images across cores, so one core's images suffice.
   def check_images(paths, core, out)
     expected = {}
+    reuse = {}
     paths.each do |path|
       name = File.basename(path, ".sim")
       text = transcript(out, name, core) or next
+      checks = File.readlines(path).filter_map { |l| l[/\A# gist_reuse: (.+)/, 1]&.split }
+      crashes = []
+      reuse[name] = [checks, crashes] unless checks.empty?
       text.each_line do |line|
         j = JSON.parse(line)
         if j["op"] == "backup" && j["version"]
@@ -196,6 +200,7 @@ module Sim
         next unless j["op"] == "crash"
 
         img = File.join(out, "#{name}.#{core}.step#{j['i']}.img")
+        crashes << img unless checks.empty?
         expected[img] = j if File.exist?(img)
         # Each recovered file attachment's image too (S4), named by its database.
         (j["dbs"] || {}).each do |db, state|
@@ -204,9 +209,11 @@ module Sim
         end
       end
     end
-    return [] if expected.empty?
+    return [] if expected.empty? && reuse.empty?
 
     failures = []
+    # Only retain decoded page lists across batches for explicit reuse checks.
+    decoded = reuse.values.flat_map(&:last).to_h { |path| [path, nil] }
     expected.keys.each_slice(200) do |batch|
       stdout, _err, _st = Open3.capture3("ruby", File.join(REPO, "spec/fileformat/verify.rb"), "--check-image", *batch)
       stdout.each_line do |line|
@@ -217,6 +224,7 @@ module Sim
           failures << "#{label}: the independent checker rejects the image #{core} recovered: #{r['error']}"
           next
         end
+        decoded[r["file"]] = r if decoded.key?(r["file"])
         got = [r["version"], r["live"], r["pages"], r["free"]]
         have = [want["recovered"], want["live"], want["pages"], want["free"]]
         next if got == have
@@ -225,8 +233,38 @@ module Sim
                     "#{core} recovered #{have.join('/')}"
       end
     end
+    reuse.each do |name, (checks, crashes)|
+      checks.each do |index, *modes|
+        unless crashes.length == modes.length + 1 && crashes.all? { |f| decoded[f] }
+          failures << "#{name}: missing crash images for GiST #{index}"
+          next
+        end
+        crashes.each_cons(2).with_index do |(a, b), i|
+          old, cur = decoded.values_at(a, b)
+          before, after = [old, cur].map { |r| r.fetch("gist").fetch(index, []) }
+          shared = before & after
+          valid = case modes[i]
+                  when "all" then !before.empty? && before == after
+                  when /\A\d+\z/ then shared.size == modes[i].to_i && !before.empty? && !after.empty?
+                  end
+          unless valid && cur["version"] == old["version"] + 1 && same_pages?(a, b, shared)
+            failures << "#{name}: #{index} at version #{cur['version']} expected #{modes[i]} pages reused, " \
+                        "got #{shared.size} shared (#{before.size} before, #{after.size} after)"
+          end
+        end
+      end
+    end
     puts "sim: the independent checker decoded #{expected.size} crash and backup image(s)"
     failures
+  end
+
+  def same_pages?(a, b, pages)
+    File.open(a, "rb") do |left|
+      File.open(b, "rb") do |right|
+        size = left.pread(4, 8).unpack1("N")
+        pages.all? { |p| left.pread(size, p * size) == right.pread(size, p * size) }
+      end
+    end
   end
 
   def stamp_dir(kind)

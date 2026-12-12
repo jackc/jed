@@ -10,8 +10,8 @@ the three cores adopted it together.
 
 **Format v56** ([catalog-tree.md](catalog-tree.md)) makes the catalog
 a B+tree. The catalog chain this document subtracts and carries (§2, §3.1 item 2) is then gone: the
-catalog tree's orphaned nodes are found by the same walk as any tree's, and the writer carries page
-ids for the GiST and manifest pages only.
+catalog tree's orphaned nodes are found by the same walk as any tree's, and the writer carries manifest page ids. An incremental commit
+can retain unchanged GiST subtrees ([gist.md §4.1](gist.md)).
 
 ## 1. The problem
 
@@ -33,11 +33,11 @@ The walk's cost is per rebuild; the constant only trades file size against how o
 ## 2. What already exists
 
 Every file commit already enumerates its orphans, to keep the exact live-page count at meta offset 56
-([memory.md](memory.md) §8.7): `liveCount.after` subtracts the previous catalog chain, the previous
-GiST forest, and `orphanedTreePages` — each B-tree node of the previous snapshot outside the subtrees
+([memory.md](memory.md) §8.7): `liveCount.after` subtracts the previous catalog chain (through v55)
+and `orphanedTreePages` — each B-tree or GiST node of the previous snapshot outside the subtrees
 the new snapshot shares (`incrementalWrite.kept`), plus the overflow pages of each orphaned leaf's
-external values except the chains a rewritten record kept (`sharedChains`). The walk reads only the
-orphaned leaves of tables with spillable columns. It counts overflow chains from their stored length;
+external values except the chains a rewritten record kept (`sharedChains`). The walk descends
+replaced GiST paths and reads orphaned B-tree leaves of tables with spillable columns. It counts overflow chains from their stored length;
 listing them needs their page ids, which means reading each chain page's header
 ([large-values.md](large-values.md) §14 `chainPages`): one page read per orphaned overflow page,
 bounded by the bytes the commit's deletes and rewrites released.
@@ -55,7 +55,7 @@ Commit `N`'s **orphan set** is every page reachable from `N−1`'s meta that `N`
 2. `N−1`'s catalog chain, unless `N` kept it byte-identical (only Go's deferred-interior prototype
    does, and it turns this rule off). From v56 there is no chain: the catalog tree's orphaned nodes
    and overflow chains are part of item 1;
-3. `N−1`'s GiST R-tree pages (rewritten whole by every commit, gist.md §4.1);
+3. `N−1`'s GiST R-tree pages outside subtrees shared with `N` (gist.md §4.1);
 4. `N−1`'s free-list chain pages;
 5. `N−1`'s manifest-overflow pages ([validated-cow.md](validated-cow.md) §2).
 
@@ -144,7 +144,7 @@ With the rule, an owner's commit leaves no dead page unlisted. Some remain possi
   §13.2).
 - **Page-client commits.** A client plans against its owner's free list and does not list its
   orphans (rebuilds are owner-only, page-service.md §6), and the owner's next commit does not know
-  the client commit's catalog, GiST and manifest pages. Letting the client list its orphans needs the
+  the client commit's manifest chain. Letting the client list its orphans needs the
   owner to verify them, which is the reachability work rebuilds avoid; not prototyped.
 - **Files written under today's rule** (or by another core) carry their unlisted orphans.
 
