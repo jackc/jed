@@ -46,9 +46,24 @@ SELECT g, sum(id::f64 + (SELECT 0::f64)) FROM lane_expr GROUP BY g
 1
 9
 
-# Mixed-float membership values have no point-list bookkeeping and are
-# discard-safe. Exact-type membership points must retain the eager path.
+# A mixed-width float membership list carries the same point bookkeeping as
+# an exact-type list, even for NOT IN and a cast operand. Both now take the
+# eager path and exceed the former 256-byte lane budget (memory.md §5.4).
 # max_query_memory_bytes: 256
+statement error 54P05
+SELECT g, sum(id::f64) FROM lane_expr WHERE id::f32 NOT IN (SELECT 0::f64) GROUP BY g
+
+# max_query_memory_bytes: 256
+statement error 54P05
+SELECT g, sum(id::f64) FROM lane_expr WHERE id::f64 NOT IN (SELECT 0::f64) GROUP BY g
+
+# Six input rows (6 × 96), one retained subquery row (64) and the two
+# group states (192) peak at 832 bytes for either direction of promotion.
+# max_query_memory_bytes: 831
+statement error 54P05
+SELECT g, sum(id::f64) FROM lane_expr WHERE id::f32 NOT IN (SELECT 0::f64) GROUP BY g
+
+# max_query_memory_bytes: 832
 query IR rowsort
 SELECT g, sum(id::f64) FROM lane_expr WHERE id::f32 NOT IN (SELECT 0::f64) GROUP BY g
 ----
@@ -57,6 +72,15 @@ SELECT g, sum(id::f64) FROM lane_expr WHERE id::f32 NOT IN (SELECT 0::f64) GROUP
 1
 9
 
-# max_query_memory_bytes: 256
+# max_query_memory_bytes: 831
 statement error 54P05
-SELECT g, sum(id::f64) FROM lane_expr WHERE id::f64 NOT IN (SELECT 0::f64) GROUP BY g
+SELECT g, sum(id::f64) FROM lane_expr WHERE id::f64 NOT IN (SELECT 0::f32) GROUP BY g
+
+# max_query_memory_bytes: 832
+query IR rowsort
+SELECT g, sum(id::f64) FROM lane_expr WHERE id::f64 NOT IN (SELECT 0::f32) GROUP BY g
+----
+0
+12
+1
+9

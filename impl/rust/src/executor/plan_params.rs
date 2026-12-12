@@ -404,6 +404,11 @@ pub(crate) fn part_params_active() -> bool {
     STMT_PARAMS.with(|s| !s.borrow().is_empty())
 }
 
+/// A typing pass discards its write plans. Reserve inline expansions for the real plans.
+pub(crate) fn part_typing() -> bool {
+    STMT_PARAMS.with(|s| matches!(s.borrow().last(), Some(StmtParams::Typing { .. })))
+}
+
 /// Finalizes and binds the parameters a statement resolved into `ptypes` — or, for a part of a WITH
 /// with data-modifying parts, defers to the statement-wide state ([`take_part_params`]).
 pub(crate) fn bind_part_params(

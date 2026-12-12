@@ -1791,6 +1791,8 @@ pub(crate) enum RExpr {
         /// For a point-capable `In` / `= ANY` membership subquery: the cell the fold fills with its
         /// value list, shared with any interval-set bound planned over it (cost.md §3 "OR / IN-list").
         points: Option<std::sync::Arc<FoldedPoints>>,
+        /// A reference to a local CTE of an enclosing nested WITH (cte.md §7).
+        reads_nested_cte: bool,
         /// Nothing in the body leaves an effect a discarded lane attempt cannot take back (no
         /// volatile built-in, host function or precompiled regex): `ParamTypes::attempt_unsafe`.
         attempt_safe: bool,
@@ -1839,8 +1841,8 @@ pub(crate) enum RExpr {
         /// (cost.md §3 "OR / IN-list").
         elem_exact: bool,
         /// The element type is not the scalar type of `lhs`, but every element value either
-        /// converts exactly to it or provably equals none of its values — an integer of another
-        /// width, or an integer against a decimal in either direction — so a value-readable array
+        /// converts exactly to it or provably equals none of its values — an integer or float of
+        /// another width, or an integer against a decimal in either direction — so a readable array
         /// still yields points in `lhs`'s key space after conversion ([`point_value`]; cost.md §3
         /// "OR / IN-list").
         ///

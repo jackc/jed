@@ -49,7 +49,6 @@ import {
   rtName,
   scalarPairCastable,
   pointPromotable,
-  arrayPointPromotable,
   undefinedColumn,
   valueToRExpr,
 } from "./executor.ts";
@@ -806,7 +805,12 @@ export function planSubquery(
   try {
     // The subquery inherits the enclosing scope's CTE bindings directly (cte.md §2) — visible at
     // any nesting depth without counting as a correlation level.
+    // Only count the nested bindings visible on entry. Planning bumps their counters even
+    // for references in deeper bodies, but a shadowing definition has its own counter.
+    const nestedRefs = () => scope.ctes.reduce((n, b) => (b.nested ? n + b.refs : n), 0);
+    const before = nestedRefs();
     const plan = scope.catalog.planQuery(inner, scope, scope.ctes, params);
+    if (nestedRefs() !== before) plan.readsNestedCTE = true;
     params.lastSubqueryAttemptSafe = !params.attemptUnsafe;
     return plan;
   } finally {
@@ -6116,7 +6120,7 @@ export function resolveQuantified(
   const lc = ctxOf(rl.type);
   const ec = ctxOf(elem);
   const elemExact = (lc !== null && ec !== null && lc === ec) || sameHostType(rl.type, elem);
-  const elemPromoted = !elemExact && lc !== null && ec !== null && arrayPointPromotable(lc, ec);
+  const elemPromoted = !elemExact && lc !== null && ec !== null && pointPromotable(lc, ec);
   return {
     node: {
       kind: "quantified",

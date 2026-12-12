@@ -662,14 +662,20 @@ test('the select page runs the SEARCH / CYCLE demo live', async ({ page }) => {
 
 test('the select page runs the nested WITH demo live', async ({ page }) => {
   await page.goto('./docs/sql/select/');
-  // The nested-WITH demo (spec/design/cte.md §7): a derived table whose body
-  // is `WITH cheap AS (… min(price) per category …) SELECT … WHERE cheapest <= 10` — office (1.50)
-  // and kitchen (9.99).
+  // The kitchen minimum exceeds the store minimum by 8.49.
   const panel = livePanel(page, 'nestedWith');
   await expect(panel.getByTestId('result-rows')).toContainText('office');
   await expect(panel.getByTestId('result-rows')).toContainText('kitchen');
   await expect(panel.getByTestId('result-rows')).toContainText('1.50');
   await expect(panel.getByTestId('result-rows')).toContainText('9.99');
+  await expect(panel.getByTestId('result-rows')).toContainText('8.49');
+});
+
+test('the mixed-width float subquery matches only the exact size', async ({ page }) => {
+  await page.goto('./docs/sql/select/');
+  const rows = livePanel(page, 'floatPick').getByTestId('result-rows');
+  await expect(rows).toContainText('Bottle');
+  await expect(rows).not.toContainText('Sample');
 });
 
 test('the select page runs the LATERAL top-N-per-group demo live', async ({ page }) => {
@@ -1210,6 +1216,14 @@ test('the explain page shows the deterministic hash-join operator', async ({ pag
   await expect(panel.getByTestId('result-rows')).toContainText('inner; keys=1; on:conjuncts=1');
 });
 
+test('the explain page costs a LEFT join driven by a series', async ({ page }) => {
+  await page.goto('./docs/sql/explain/');
+  const rows = livePanel(page, 'leftHash').getByTestId('result-rows');
+  await expect(rows).toContainText('Hash Join');
+  await expect(rows).toContainText('left; keys=1');
+  await expect(rows).toContainText('SRF generate_series');
+});
+
 test('the explain page shows a bounded N-way physical join tree', async ({ page }) => {
   await page.goto('./docs/sql/explain/');
   const panel = livePanel(page, 'nwayJoin');
@@ -1232,6 +1246,7 @@ test('the explain page folds constant expressions', async ({ page }) => {
   // select-list item (planner.md §3.7).
   const panel = livePanel(page, 'constantFolding');
   await expect(panel.getByTestId('result-rows')).toContainText('PK bound: id = 3');
+  await expect(panel.getByTestId('result-rows')).toContainText("'01:00:00'");
   await expect(panel.getByTestId('result-rows')).toContainText('100]');
 });
 

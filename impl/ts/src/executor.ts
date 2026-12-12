@@ -1222,7 +1222,7 @@ import {
   conjunctCount,
   addDmlCteRefs,
   cteBindingsByName,
-  CteRefTally,
+  cteInlineCandidates,
   countTrue,
   cteDetail,
   explainActualCosts,
@@ -2832,7 +2832,8 @@ export type FkDependent = {
   droppedName: string; // canonical name of the dropped table the FK references — for the RESTRICT detail
 };
 
-type EstimateCteContext = { bindings: CteBinding[]; modes: CteMode[]; bodies: EstimatedPlan[] };
+// Earlier bindings lack final modes during selection. Their rows live on PlanRel.
+type EstimateCteContext = { base: number; modes: CteMode[]; bodies: EstimatedPlan[] };
 
 // Internal selection predicate exported only from this implementation module so the per-core
 // invariant test can pin the fast-path boundary without adding anything to the public lib.ts API.
@@ -6613,15 +6614,22 @@ export class Engine {
       const body = this.estimateQueryPlan(rel.derived, ctx);
       return parentEstimatedPlan(body.root, body);
     }
-    if (rel.cte !== undefined && ctx !== null && rel.cte < ctx.bodies.length) {
-      const body = ctx.bodies[rel.cte]!;
-      if (ctx.modes[rel.cte] === "materialize") {
+    if (
+      rel.cte !== undefined &&
+      ctx !== null &&
+      rel.cte >= ctx.base &&
+      rel.cte - ctx.base < ctx.bodies.length
+    ) {
+      const slot = rel.cte - ctx.base;
+      const body = ctx.bodies[slot]!;
+      if (ctx.modes[slot] === "materialize") {
         const estimate = emptyPlanEstimate(body.root.rows);
         addPlanUnit(estimate, UNIT_CTE_SCAN_ROW, body.root.rows);
         return leafEstimatedPlan(estimate);
       }
       return leafEstimatedPlan(clonePlanEstimate(body.root));
     }
+    if (rel.cte !== undefined) return leafEstimatedPlan(emptyPlanEstimate(rel.cteRows ?? 0n));
     if (rel.srf !== undefined && rel.srf.kind === "host") {
       // A set-returning host call (host_srf.ts): its declared ROWS, each row one generated_row and
       // the function's declared cost (counted as operator_eval, as a host call's cost is), its
@@ -6694,6 +6702,70 @@ export class Engine {
     return leafEstimatedPlan(estimate);
   }
 
+  // Only a single base input can prove uniqueness. A joined prefix may
+  // repeat a key, and every member of a composite PK must be covered.
+  private capHashMatches(
+    sp: SelectPlan,
+    n: number,
+    hash: HashJoinPlan,
+    outer: PlanEstimate,
+    inner: PlanEstimate,
+    rows: bigint,
+    logical: bigint,
+  ): [bigint, bigint] {
+    const covers = (position: number, build: boolean) => {
+      const rel = sp.rels[physicalRelOrdinal(sp, position)]!;
+      if (rel.srf !== undefined || rel.derived !== undefined || rel.cte !== undefined) return false;
+      const scope = this.estimatePlanRelScope(rel);
+      if (scope === null) return false;
+      const pk = pkIndices(scope.table);
+      return pk.length > 0 && pk.every((column) =>
+        hash.keys.some((key) => (build ? key.right : key.left) === rel.offset + column),
+      );
+    };
+    if (covers(n - 1, true)) {
+      if (rows > outer.rows) rows = outer.rows;
+      if (logical > outer.logicalRows) logical = outer.logicalRows;
+    }
+    if (n === 2 && covers(0, false)) {
+      if (rows > inner.rows) rows = inner.rows;
+      if (logical > inner.logicalRows) logical = inner.logicalRows;
+    }
+    return [rows, logical];
+  }
+
+  private addHashJoinUnits(
+    root: PlanEstimate,
+    sp: SelectPlan,
+    hash: HashJoinPlan,
+    buildRows: bigint,
+    outerCalls: bigint,
+    matches: bigint,
+  ): void {
+    let buildBytes = 0n;
+    let probeBytes = 0n;
+    let framedBytes = 0n;
+    for (const key of hash.keys) {
+      const buildWidth = this.estimateHashWidth(sp, key.right, key.type);
+      const probeWidth = this.estimateHashWidth(sp, key.left, key.type);
+      buildBytes = saturatingEstimateAdd(buildBytes, buildWidth);
+      probeBytes = saturatingEstimateAdd(probeBytes, probeWidth);
+      framedBytes = saturatingEstimateAdd(
+        framedBytes,
+        saturatingEstimateAdd(4n, buildWidth < probeWidth ? buildWidth : probeWidth),
+      );
+    }
+    addPlanUnit(root, UNIT_HASH_BUILD, saturatingEstimateMultiply(buildRows, buildBytes));
+    addPlanUnit(
+      root,
+      UNIT_HASH_PROBE,
+      saturatingEstimateAdd(
+        saturatingEstimateMultiply(outerCalls, probeBytes),
+        saturatingEstimateMultiply(matches, framedBytes),
+      ),
+    );
+  }
+
   private estimateJoinTree(
     sp: SelectPlan,
     n: number,
@@ -6705,7 +6777,7 @@ export class Engine {
     ) {
       return this.estimateNWayJoinTree(sp, n, ctx);
     }
-    if (n === 2 && sp.phys.relationOrder.length === 2) {
+    if (n === 2 && (sp.phys.relationOrder.length === 2 || sp.phys.hashJoin !== null)) {
       return this.estimateTwoRelationJoin(sp, ctx);
     }
     if (n === 1) return this.estimateRelation(sp, 0, ctx);
@@ -6753,32 +6825,7 @@ export class Engine {
     const root = addPlanEstimates(left.root, right.root);
     root.rows = rows;
     root.logicalRows = logicalRows;
-    let invocations = physicalPairs;
-    if (n === 2 && sp.phys.hashJoin !== null) {
-      let buildBytes = 0n;
-      let probeBytes = 0n;
-      let framedBytes = 0n;
-      for (const key of sp.phys.hashJoin.keys) {
-        const buildWidth = this.estimateHashWidth(sp, key.right, key.type);
-        const probeWidth = this.estimateHashWidth(sp, key.left, key.type);
-        buildBytes = saturatingEstimateAdd(buildBytes, buildWidth);
-        probeBytes = saturatingEstimateAdd(probeBytes, probeWidth);
-        framedBytes = saturatingEstimateAdd(
-          framedBytes,
-          saturatingEstimateAdd(4n, buildWidth < probeWidth ? buildWidth : probeWidth),
-        );
-      }
-      addPlanUnit(root, UNIT_HASH_BUILD, saturatingEstimateMultiply(right.root.rows, buildBytes));
-      addPlanUnit(
-        root,
-        UNIT_HASH_PROBE,
-        saturatingEstimateAdd(
-          saturatingEstimateMultiply(left.root.rows, probeBytes),
-          saturatingEstimateMultiply(rows, framedBytes),
-        ),
-      );
-      invocations = rows;
-    }
+    const invocations = physicalPairs;
     addPlanUnit(
       root,
       UNIT_OPERATOR_EVAL,
@@ -6820,6 +6867,18 @@ export class Engine {
         fullLogicalRows = estimateSelectivity(selectivity, fullLogicalRows);
       }
     }
+    if (step.hashJoin !== null) {
+      [fullRows, fullLogicalRows] = this.capHashMatches(
+        sp,
+        n,
+        step.hashJoin,
+        outer.root,
+        innerPerCall.root,
+        fullRows,
+        fullLogicalRows,
+      );
+    }
+    const matches = fullRows;
     const stepKind = step.onIndices.reduce<JoinKind>(
       (kind, onIndex) => {
         const candidate = sp.joins[onIndex]!.kind;
@@ -6879,33 +6938,16 @@ export class Engine {
     root.logicalRows = fullLogicalRows;
     let invocations = visitedPairs;
     if (step.hashJoin !== null) {
-      let buildBytes = 0n;
-      let probeBytes = 0n;
-      let framedBytes = 0n;
-      for (const key of step.hashJoin.keys) {
-        const buildWidth = this.estimateHashWidth(sp, key.right, key.type);
-        const probeWidth = this.estimateHashWidth(sp, key.left, key.type);
-        buildBytes = saturatingEstimateAdd(buildBytes, buildWidth);
-        probeBytes = saturatingEstimateAdd(probeBytes, probeWidth);
-        framedBytes = saturatingEstimateAdd(
-          framedBytes,
-          saturatingEstimateAdd(4n, buildWidth < probeWidth ? buildWidth : probeWidth),
-        );
-      }
-      addPlanUnit(
+      // LEFT adds unmatched rows, while a streaming INNER prefix can stop early.
+      invocations = matches < deliveredRows ? matches : deliveredRows;
+      this.addHashJoinUnits(
         root,
-        UNIT_HASH_BUILD,
-        saturatingEstimateMultiply(innerPerCall.root.rows, buildBytes),
+        sp,
+        step.hashJoin,
+        innerPerCall.root.rows,
+        outerCalls,
+        invocations,
       );
-      addPlanUnit(
-        root,
-        UNIT_HASH_PROBE,
-        saturatingEstimateAdd(
-          saturatingEstimateMultiply(outerCalls, probeBytes),
-          saturatingEstimateMultiply(deliveredRows, framedBytes),
-        ),
-      );
-      invocations = deliveredRows;
     }
     let onNodes = 0n;
     for (const onIndex of step.onIndices) {
@@ -6952,6 +6994,22 @@ export class Engine {
       fullLogicalRows = estimateSelectivity(selectivity, fullLogicalRows);
     }
 
+    if (sp.phys.hashJoin !== null) {
+      [fullRows, fullLogicalRows] = this.capHashMatches(
+        sp,
+        2,
+        sp.phys.hashJoin,
+        outer.root,
+        innerPerCall.root,
+        fullRows,
+        fullLogicalRows,
+      );
+    }
+    const matches = fullRows;
+    if (sp.joins[0]!.kind === "left") {
+      if (fullRows < outer.root.rows) fullRows = outer.root.rows;
+      if (fullLogicalRows < outer.root.logicalRows) fullLogicalRows = outer.root.logicalRows;
+    }
     let outerCalls = outer.root.rows;
     let deliveredRows = fullRows;
     if (sp.phys.joinPkOrdered && sp.limit !== null) {
@@ -6991,33 +7049,16 @@ export class Engine {
     root.logicalRows = fullLogicalRows;
     let invocations = visitedPairs;
     if (sp.phys.hashJoin !== null) {
-      let buildBytes = 0n;
-      let probeBytes = 0n;
-      let framedBytes = 0n;
-      for (const key of sp.phys.hashJoin.keys) {
-        const buildWidth = this.estimateHashWidth(sp, key.right, key.type);
-        const probeWidth = this.estimateHashWidth(sp, key.left, key.type);
-        buildBytes = saturatingEstimateAdd(buildBytes, buildWidth);
-        probeBytes = saturatingEstimateAdd(probeBytes, probeWidth);
-        framedBytes = saturatingEstimateAdd(
-          framedBytes,
-          saturatingEstimateAdd(4n, buildWidth < probeWidth ? buildWidth : probeWidth),
-        );
-      }
-      addPlanUnit(
+      // LEFT adds unmatched rows, while a streaming INNER prefix can stop early.
+      invocations = matches < deliveredRows ? matches : deliveredRows;
+      this.addHashJoinUnits(
         root,
-        UNIT_HASH_BUILD,
-        saturatingEstimateMultiply(innerPerCall.root.rows, buildBytes),
+        sp,
+        sp.phys.hashJoin,
+        innerPerCall.root.rows,
+        outerCalls,
+        invocations,
       );
-      addPlanUnit(
-        root,
-        UNIT_HASH_PROBE,
-        saturatingEstimateAdd(
-          saturatingEstimateMultiply(outerCalls, probeBytes),
-          saturatingEstimateMultiply(deliveredRows, framedBytes),
-        ),
-      );
-      invocations = deliveredRows;
     }
     addPlanUnit(
       root,
@@ -7329,26 +7370,17 @@ export class Engine {
   }
 
   private estimateWithPlan(plan: WithPlan, inherited: EstimateCteContext | null): EstimatedPlan {
-    let inheritedBindings: CteBinding[] = [];
-    let inheritedModes: CteMode[] = [];
-    let inheritedBodies: EstimatedPlan[] = [];
-    if (inherited !== null) {
-      if (plan.inheritedCount < 0 || plan.inheritedCount > inherited.bindings.length) {
-        throw new Error("invalid inherited CTE estimate prefix");
-      }
-      inheritedBindings = inherited.bindings.slice(0, plan.inheritedCount);
-      inheritedModes = inherited.modes.slice(0, plan.inheritedCount);
-      inheritedBodies = inherited.bodies.slice(0, plan.inheritedCount);
-    } else if (plan.inheritedCount !== 0) {
-      throw new Error("missing inherited CTE estimate context");
+    const base = Math.min(inherited?.base ?? plan.inheritedCount, plan.inheritedCount);
+    const localBase = plan.inheritedCount - base;
+    if (localBase > (inherited?.bodies.length ?? 0)) {
+      throw new Error("invalid inherited CTE estimate prefix");
     }
-    const localBase = inheritedBindings.length;
     const ctx: EstimateCteContext = {
-      bindings: [...inheritedBindings, ...plan.bindings],
-      modes: [...inheritedModes, ...plan.modes],
-      bodies: [...inheritedBodies],
+      base,
+      modes: [...(inherited?.modes.slice(0, localBase) ?? []), ...plan.modes],
+      bodies: inherited?.bodies.slice(0, localBase) ?? [],
     };
-    while (ctx.bodies.length < ctx.bindings.length) {
+    while (ctx.bodies.length < localBase + plan.bindings.length) {
       ctx.bodies.push(leafEstimatedPlan(emptyPlanEstimate()));
     }
     const definitionNodes: PlanEstimate[] = [];
@@ -7574,7 +7606,7 @@ export class Engine {
 
   private estimateExplainWithDml(wq: WithQuery): PlanEstimate[] {
     const wp = this.planExplainWithDml(wq);
-    const ctx: EstimateCteContext = { bindings: wp.bindings, modes: wp.modes, bodies: [] };
+    const ctx: EstimateCteContext = { base: 0, modes: wp.modes, bodies: [] };
     const definitionNodes: PlanEstimate[] = [];
     let contribution = emptyPlanEstimate();
     for (let i = 0; i < wp.bindings.length; i++) {
@@ -7597,7 +7629,7 @@ export class Engine {
         contribution = addPlanEstimates(contribution, body.root);
       }
       definitionNodes.push(cteEstimate);
-      if (!binding.expanded) definitionNodes.push(...body.nodes);
+      if (!binding.atReference) definitionNodes.push(...body.nodes);
     }
     const primary =
       wp.primary !== null
@@ -7962,9 +7994,9 @@ export class Engine {
     for (let i = 0; i < plan.bindings.length; i++) {
       const binding = plan.bindings[i]!;
       r.emit(depth + 1, "CTE " + binding.name, cteDetail(binding, plan.modes[i]!));
-      // A body planned at its reference renders there (planner.md §3.4).
+      // A write's reference may be planned later in this traversal (planner.md §3.4).
       if (binding.source.kind === "query") {
-        if (!binding.expanded) this.renderQueryPlan(r, binding.source.plan, depth + 2);
+        if (!binding.atReference) this.renderQueryPlan(r, binding.source.plan, depth + 2);
       } else this.renderExplain(r, binding.source.dm.stmt, depth + 2, plan.bindings.slice(0, i));
     }
     if (plan.primary !== null) this.renderQueryPlan(r, plan.primary, depth + 1);
@@ -23930,10 +23962,9 @@ export class Engine {
     parent: Scope | null,
     ptypes: ParamTypes,
     primary: CteBody,
+    nested = false,
   ): CteBinding[] {
     const bindings: CteBinding[] = [];
-    // The static reference counts behind the inline-candidate decision, one walk per part.
-    const refs = new CteRefTally(ctes, primary);
     // Duplicate names are rejected in list order, before anything is planned, so a name indexes at
     // most one binding.
     const seen = new Set<string>();
@@ -23950,6 +23981,7 @@ export class Engine {
     // cycle between CTEs is mutual recursion, 0A000 (recursive-cte.md §3). The bindings keep that
     // order, which is also their materialization order.
     const order = recursive ? recursiveCteOrder(ctes) : ctes.map((_, i) => i);
+    const candidates = cteInlineCandidates(ctes, order, primary);
     for (const ci of order) {
       const cte = ctes[ci]!;
       const lname = cte.name;
@@ -23993,6 +24025,8 @@ export class Engine {
           name: lname,
           table,
           source: { kind: "query", plan: anchorPlan },
+          selectionRows: 0n, // the recursive edge has no population estimate
+          nested,
           recursive: null,
           hint: cte.materialized,
           refs: 0,
@@ -24029,15 +24063,16 @@ export class Engine {
           searchCycle: sc,
           convert,
         };
+        delete bindings[bi]!.selectionRows; // subsequent consumers see the seed
         continue;
       }
       if (bodyQuery !== null) {
         const visible = [...inherited, ...bindings];
-        // Named exactly once, by a query part, and not MATERIALIZED: a candidate to be inlined at
+        // Named exactly once and not MATERIALIZED: a candidate to be inlined at
         // its reference (planner.md §3.4). Its definition then expands no reference of its own; an
         // uncorrelated candidate keeps that definition, a correlated one is planned again with
         // expansion on (it stays an ordinary CTE).
-        const candidate = refs.candidate(ci);
+        const candidate = candidates[ci]!;
         let plan = candidate
           ? this.withoutCteExpansion(() => this.planQuery(bodyQuery, parent, visible, ptypes))
           : this.planQuery(bodyQuery, parent, visible, ptypes);
@@ -24050,6 +24085,7 @@ export class Engine {
           name: lname,
           table,
           source: { kind: "query", plan },
+          nested,
           recursive: null,
           hint: cte.materialized,
           refs: 0,
@@ -24061,12 +24097,12 @@ export class Engine {
       } else {
         // A data-modifying CTE (writable-cte.md): resolve its RETURNING schema for the synthetic
         // relation + capture the statement to run later.
-        const { table, dm } = this.planDmCte(
-          lname,
-          cte.body,
-          [...inherited, ...bindings],
-          cte.columns,
-          ptypes,
+        // The write owns expansion. Its RETURNING schema is metadata only.
+        const visible = [...inherited, ...bindings];
+        const { table, dm } = this.planAgain(visible, () =>
+          this.withoutCteExpansion(() =>
+            this.planDmCte(lname, cte.body, visible, cte.columns, ptypes),
+          ),
         );
         bindings.push({
           name: lname,
@@ -24642,6 +24678,9 @@ export class Engine {
     bindings: CteBinding[],
     ptypes: ParamTypes,
   ): Steps<void> {
+    // Typing discards the write plans. Reserve any inline expansion for the real plan.
+    const expansionOff = this.cteExpansionOff;
+    this.cteExpansionOff = true;
     const prev = this.stmtParams;
     this.stmtParams = { typing: ptypes, bound: [] };
     try {
@@ -24673,6 +24712,7 @@ export class Engine {
       yield* typePart.call(this, body, topLevelCteCtx(modes, bindings, buffers));
     } finally {
       this.stmtParams = prev;
+      this.cteExpansionOff = expansionOff;
     }
   }
 
@@ -27039,7 +27079,15 @@ export class Engine {
         );
       }
     }
-    const bindings = this.planCteBindings(we.ctes, we.recursive, ctes, parent, ptypes, we.body);
+    const bindings = this.planCteBindings(
+      we.ctes,
+      we.recursive,
+      ctes,
+      parent,
+      ptypes,
+      we.body,
+      true,
+    );
     const body = this.planQuery(we.body, parent, [...ctes, ...bindings], ptypes);
     return {
       kind: "with",
@@ -27734,8 +27782,7 @@ export class Engine {
         let joinLateral = false;
         //   A query body is first planned as a SHAPE (planner.md §3.2): stage 2 needs only its output
         // columns and pushability, and the body is planned for real once stage 2 knows what it pushes
-        // into it. A correlated LATERAL body takes no pushdown, so it is planned for real right away,
-        // against the same prefix scope.
+        // into it. A correlated LATERAL body uses the same prefix scope on both passes.
         const viewItem = viewItems[i];
         // A view reference inside a shape whose view was already planned during this expansion is a
         // row-less VALUES stand-in with the view's output columns: a shape is read only for its own
@@ -27796,19 +27843,10 @@ export class Engine {
                 )
               : this.planValues(tref.values!, lateralParentScope, ctes, ptypes),
           );
-        } else if (
-          shapeBodies &&
-          lateralEligible &&
-          tref.subquery !== undefined &&
-          queryPlanReferencesOuter(plan, 0)
-        ) {
-          plan = this.planAgain(ctes, () =>
-            this.planQuery(tref.subquery!, bodyParent, ctes, ptypes),
-          );
         }
         lateral =
           joinLateral || (lateralEligible && !detached && queryPlanReferencesOuter(plan, 0));
-        shaped[i] = shapeBodies && tref.subquery !== undefined && !lateral;
+        shaped[i] = shapeBodies && tref.subquery !== undefined;
         const label = tref.alias === null ? "" : tref.alias;
         // A view keeps its stored column names as its whole-row field names, under a column alias
         // list on the reference too.
@@ -28093,7 +28131,7 @@ export class Engine {
     pushed: RExpr[],
     from: SelectFrom,
   ): SelectPlan {
-    const { srfPlans, derivedPlans, lateralFlags, shaping, shaped, cteBodies } = from;
+    const { srfPlans, derivedPlans, lateralFlags, shaping } = from;
     const { scope, joinPreds } = this.planSelectJoins(sel, ctes, ptypes, from);
 
     const { groupKeys, groupKeyExprs, groupExprs, resolvedSets } = this.planSelectGroupBy(
@@ -28374,6 +28412,14 @@ export class Engine {
       derived: derivedPlans[i],
       lateral: lateralFlags[i],
     }));
+    for (const rel of planRels) {
+      if (shaping || rel.cte === undefined || rel.derived !== undefined) continue;
+      const binding = ctes[rel.cte]!;
+      if (binding.source.kind === "query") {
+        binding.selectionRows ??= this.estimateQueryPlan(binding.source.plan, null).root.rows;
+        rel.cteRows = binding.selectionRows;
+      }
+    }
     const plan: SelectPlan = {
       kind: "select",
       rels: planRels,
@@ -28431,17 +28477,7 @@ export class Engine {
     rewriteWhere(plan);
     // A shape is read for its outputs and pushability only, then discarded (planner.md §3.2).
     if (shaping) return plan;
-    this.planDerivedBodies(
-      plan,
-      from.tableRefs,
-      from.isolated,
-      shaped,
-      cteBodies,
-      from.parent,
-      from.lateralParentScope,
-      ctes,
-      ptypes,
-    );
+    this.planDerivedBodies(plan, from, ctes, ptypes);
     //
     // ——— Stage 3: physical/access-path selection (spec/design/planner.md §4) ———
     // Query names are bound. Resolve index expressions and partial predicates against the
@@ -29110,12 +29146,13 @@ export class Engine {
     prefix.lateralRefused = refused;
     prefix.sharesParentLevel = sharesParentLevel;
     const fence = Scope.lateralFence(parent, prefix, this, ctes);
-    this.withUnseenFrame(unseen(fence), () =>
+    const shape = this.withUnseenFrame(unseen(fence), () =>
       this.planBodyFirst(true, () => this.planQuery(body, fence, ctes, ptypes)),
     );
     const hit = prefix.lateralHit;
     setHit(hit);
     if (hit) {
+      if (shapeBodies || this.planShape) return shape;
       return this.withUnseenFrame(unseen(fence), () =>
         this.planAgain(ctes, () => this.planQuery(body, fence, ctes, ptypes)),
       );
@@ -29129,15 +29166,18 @@ export class Engine {
 
   private planDerivedBodies(
     plan: SelectPlan,
-    tableRefs: TableRef[],
-    isolated: (ViewSite | null)[],
-    shaped: boolean[],
-    cteBodies: (number | null)[],
-    parent: Scope | null,
-    lateralParent: Scope | null,
+    from: SelectFrom,
     ctes: CteBinding[],
     ptypes: ParamTypes,
   ): void {
+    const {
+      tableRefs,
+      isolated,
+      shaped,
+      cteBodies,
+      parent,
+      lateralParentScope: lateralParent,
+    } = from;
     const pd = plan.pushdown;
     const pushes = pd?.bodyPushes ?? [];
     if (pd !== null) pd.bodyPushes = null;
@@ -29168,6 +29208,27 @@ export class Engine {
       plan.rels[i]!.derived = this.planAgain(ctes, () => {
         if (site !== null) return this.inViewBody(site, () => replan(null, []));
         if (ci !== null) return replan(null, ctes.slice(0, ci));
+        if (plan.rels[i]!.lateral === true) {
+          // A parenthesized join sees earlier relations only through its lateral fence (§15).
+          const prefix = new Scope(from.rels.slice(0, i), this, lateralParent, true, ctes);
+          prefix.subRels = subRelsWithin(from.subRels, 0, i - 1);
+          prefix.sharesParentLevel = parent !== null && parent.lateralView !== null;
+          // Undo later NULL extension for whole-row references, up to the last RIGHT/FULL
+          // join inside the prefix itself.
+          for (let j = i - 1; j >= 0; j--) {
+            const kind = plan.joins[j - 1]?.kind;
+            const nullable = kind === "left" || kind === "full";
+            const rel = prefix.rels[j]!;
+            if ((rel.nullable === true) !== nullable) prefix.rels[j] = { ...rel, nullable };
+            if (kind === "right" || kind === "full") break;
+          }
+          return replan(
+            tableRefs[i]!.lateral === true
+              ? prefix
+              : Scope.lateralFence(parent, prefix, this, ctes),
+            ctes,
+          );
+        }
         // A LATERAL body planned like any derived body (it correlates to no sibling) keeps the scope
         // it was first planned against: inside a fenced parenthesized join, the lateral view (§15).
         if (tableRefs[i]!.lateral === true) return replan(lateralParent, ctes);
@@ -36563,7 +36624,7 @@ export class Engine {
     }
   }
 
-  // foldUncorrelatedInBindingsSteps folds every query CTE body of a statement-level WITH (and each
+  // foldUncorrelatedInBindingsSteps folds every query CTE body of a WITH (and each
   // recursive term) as a deferred body (foldUncorrelatedDeferredSteps).
   private *foldUncorrelatedInBindingsSteps(bindings: CteBinding[], bound: Value[]): Steps<void> {
     const ignored = { value: 0n };
@@ -36682,11 +36743,9 @@ export class Engine {
       return;
     }
     if (plan.kind === "with") {
-      // A nested WITH body is not folded here against only the enclosing ctes — its inner subqueries
-      // reference a child context (inherited prefix + local bindings) assembled only when the node
-      // runs, so they are left to the evaluator, like a derived table body (cte.md §7). The
-      // whole nested-WITH subquery is itself folded by the caller if uncorrelated (executed once via
-      // execWithPlan).
+      // Defer key sources until the node's block opens in its own CTE context (cte.md §7).
+      yield* this.foldUncorrelatedInBindingsSteps(plan.bindings, bound);
+      yield* this.foldUncorrelatedDeferredSteps(plan.body, bound, ctes, cost);
       return;
     }
     yield* this.foldUncorrelatedInPlanAtSteps(plan.lhs, bound, ctes, cost, frame + 1);
@@ -36848,7 +36907,8 @@ export class Engine {
         } finally {
           if (this.explainActualProfile != null) this.explainActualFoldSuppress--;
         }
-        if (queryPlanReferencesOuter(e.plan, 0)) return e; // correlated — re-run per outer row
+        // The enclosing row or a nested CTE may change on each run.
+        if (e.plan.readsNestedCTE || queryPlanReferencesOuter(e.plan, 0)) return e;
         // Uncorrelated: move it into a shared slot that runs on first use (grammar.md §26).
         const slot: InitPlanSlot = {
           plan: e.plan,
@@ -41500,7 +41560,7 @@ function specsHaveSubquery(specs: IntervalSpec[]): boolean {
 
 // isSubqueryPointSource reports whether e is an uncorrelated membership subquery whose value list is
 // a key's point source once folded (cost.md §3 "OR / IN-list"): `key IN (SELECT …)` or `key =
-// ANY(SELECT …)` with a single column of the key's type (or a promoted integer/decimal one), on the
+// ANY(SELECT …)` with a single column of the key's type (or a point-promotable one), on the
 // bare key column, or the folded IN list a mutation plans over. An IN compares by byte identity, so
 // a collated key is left alone.
 function isSubqueryPointSource(e: RExpr, keyIdx: number, colColl: string | null): boolean {
@@ -41612,21 +41672,15 @@ function isArrayPointSource(
 // pointPromotable reports whether `key = ANY(elem[])` over a key of type key and elements of a
 // different type elem still reads as key points (cost.md §3 "OR / IN-list"): every element value
 // either converts exactly to the key's type or equals no key value. That holds for integers of
-// different widths and for an integer against a decimal in either direction.
+// different widths, integers against decimals, and floats of different widths. A membership
+// subquery uses the same rule as an array (memory.md §5.4).
 export function pointPromotable(key: ScalarType, elem: ScalarType): boolean {
+  if (isFloat(key) && isFloat(elem)) return key !== elem;
   return (
     (isInteger(key) || isDecimal(key)) &&
     (isInteger(elem) || isDecimal(elem)) &&
     !(isDecimal(key) && isDecimal(elem))
   );
-}
-
-// arrayPointPromotable is pointPromotable for the array form `key = ANY(elem[])` only: it adds the
-// float pair (an f32[] against an f64 key, or an f64[] against an f32 key), whose every element
-// widens or narrows exactly to the key's type or equals no key value. A membership subquery keeps
-// the integer/decimal rule (memory.md §5.4 *Folded membership lists*).
-export function arrayPointPromotable(key: ScalarType, elem: ScalarType): boolean {
-  return pointPromotable(key, elem) || (isFloat(key) && isFloat(elem) && key !== elem);
 }
 
 // pointValue converts an element value of a `key = ANY(array)` to the key's type (cost.md §3 "OR /
@@ -49655,8 +49709,8 @@ export type RExpr =
       // "OR / IN-list"). Absent (false) for the folded quantified-subquery form.
       elemExact?: boolean;
       // The element type is not the scalar type of `lhs`, but every element value either converts
-      // exactly to it or provably equals none of its values — an integer of another width, or an
-      // integer against a decimal in either direction — so a value-readable array still yields
+      // exactly to it or provably equals none of its values — an integer or float of another
+      // width, or an integer against a decimal in either direction — so a readable array yields
       // points in `lhs`'s key space after conversion (pointValue; cost.md §3 "OR / IN-list").
       elemPromoted?: boolean;
     }
@@ -50114,6 +50168,8 @@ export type PlanRel = {
   colCount: number;
   srf?: SrfPlan;
   cte?: number;
+  // Reference population for selection before the enclosing WITH fixes its modes.
+  cteRows?: bigint;
   derived?: QueryPlan;
   lateral?: boolean;
 };
@@ -51910,7 +51966,10 @@ export function withBindingPlans(plan: WithPlan): QueryPlan[] {
 // QueryPlan is a resolved query expression: a SELECT plan, a set-op plan, a VALUES-body relation, or
 // a nested WITH plan (mirrors QueryExpr's bodies). A VALUES plan is only ever produced as a
 // derived-table body.
-export type QueryPlan = SelectPlan | SetOpPlan | ValuesPlan | WithPlan;
+export type QueryPlan = (SelectPlan | SetOpPlan | ValuesPlan | WithPlan) & {
+  // On a subquery operand, a reference to a local CTE of an enclosing nested WITH.
+  readsNestedCTE?: boolean;
+};
 
 // queryPlanColumnDerivs returns the plan's per-output-column collation derivations
 // (spec/design/collation.md §1 "Derived relations" / "Set operations") — the basis for a derived
@@ -52049,7 +52108,10 @@ export type RecursiveTerm = {
   convert: (SetopConvert | null)[] | null;
 };
 export type CteBinding = {
+  // Compute the population at most once while selecting plans for references.
+  selectionRows?: bigint;
   name: string;
+  nested?: boolean; // declared by a nested WITH, whose rows can change on each execution
   table: Table;
   source: CteSource;
   recursive: RecursiveTerm | null;

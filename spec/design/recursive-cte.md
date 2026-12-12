@@ -192,13 +192,15 @@ then `ORDER BY` / `LIMIT`), each term is **walked once with a context**, Postgre
   `INTERSECT ALL` walks both in the *within INTERSECT* context; `EXCEPT` walks its left operand *ok*
   and its right *within EXCEPT*; `EXCEPT ALL` both *within EXCEPT*. In any other context the
   operands inherit it.
-- A SELECT is walked in PostgreSQL's order: the select list, the `FROM` items left to right (each
-  join's right operand, then its `ON`), `WHERE`, `GROUP BY`, `HAVING`. A `FROM` item on the
+- A SELECT walks `DISTINCT ON` keys, the select list, the `FROM` items left to right (each
+  join's right operand, then its `ON`), `WHERE`, `GROUP BY`, `HAVING`, named windows and
+  `ORDER BY` keys. A `FROM` item on the
   nullable side of an outer join (a `LEFT` join's right, everything left of a `RIGHT` join, both
   sides of a `FULL` one) is walked *within an outer join* when the SELECT's context is *ok*. A
   derived table, and a nested `WITH`'s bodies and main query, are walked in their item's context.
 - An expression reaches the CTE only through a sublink, and a reference there is *within a
-  subquery* whatever the context — in the non-recursive term too.
+  subquery* whatever the context — in the non-recursive term too. This includes `JSON_TABLE`
+  inputs, aggregate filters and sort keys, and window expressions.
 
 The first offending reference in that order is the one reported. Then, as PostgreSQL's parse
 analysis does, an **aggregate** in the query level that reads the reference *directly* is `42P19`;

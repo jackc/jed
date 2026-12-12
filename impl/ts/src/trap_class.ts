@@ -16,7 +16,7 @@ import {
 } from "./executor.ts";
 import { NON_TRAPPING_CASTS } from "./operators.ts";
 import { builtinTier } from "./reserved_tier.ts";
-import { compileRegex, compileSimilar } from "./regex.ts";
+import { compileRegex, compileSimilar, similarToEscape } from "./regex.ts";
 import type { ScalarType } from "./types.ts";
 import { isInteger } from "./types.ts";
 
@@ -110,7 +110,10 @@ function nodeTrapClass(e: RExpr): TrapClass {
       // one may trap.
       return e.trap ?? "may";
     case "scalarFunc":
+      if (e.func === "substr" && substringLengthProven(e.args)) return "none";
       return FUNCTION_TRAPS.get(e.func) ?? "may";
+    case "regexFunc":
+      return e.func === "like" && regexLikeProven(e) ? "none" : "may";
     case "casing":
       return FUNCTION_TRAPS.get(e.upper ? "upper" : "lower") ?? "may";
     case "arith":
@@ -136,6 +139,47 @@ function integerDivisorProven(d: RExpr): boolean {
   return v !== null && v.kind === "constInt" && v.value !== 0n && v.value !== -1n;
 }
 
+// Both the text and bytea windows trap only on a negative length.
+function substringLengthProven(args: RExpr[]): boolean {
+  if (args.length === 2) return true;
+  const n = estimatorValue(args[2]!);
+  return n?.kind === "constNull" || (n?.kind === "constInt" && n.value >= 0n);
+}
+
+// regexp_like is strict. Its only accepted flag is i (including repeats), and
+// the case-insensitive proof needs a program compiled under the actual Environment.
+function regexLikeProven(e: RExpr & { kind: "regexFunc" }): boolean {
+  const p = e.args[1]!;
+  let insensitive = false;
+  if (e.args.length === 3) {
+    const f = estimatorValue(e.args[2]!);
+    if (f === null) return false;
+    if (f.kind === "constNull" || estimatorIsNull(p)) return true;
+    if (f.kind !== "constText") return false;
+    for (const c of f.value) if (c !== "i") return false;
+    insensitive = f.value !== "";
+  }
+  return regexPatternProven(e.program !== null, p, insensitive, false);
+}
+
+// SIMILAR TO with a bound pattern or ESCAPE retains its translation call.
+// Only literal operands qualify. Check both the translation and the dot-all
+// program without replacing either operation in the execution tree.
+function similarTranslationProven(args: RExpr[]): boolean {
+  const p = estimatorValue(args[0]!);
+  const escapeArg = args.length === 2 ? estimatorValue(args[1]!) : undefined;
+  if (p === null || escapeArg === null) return false;
+  if (p.kind === "constNull" || escapeArg?.kind === "constNull") return true;
+  if (p.kind !== "constText" || (escapeArg !== undefined && escapeArg.kind !== "constText"))
+    return false;
+  try {
+    compileSimilar(similarToEscape(p.value, escapeArg?.value));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // regexPatternProven is the plan-time regex pattern proof (planner.md §3.5): a match traps only when
 // its pattern fails to compile (2201B, 54001). A constant pattern was compiled at resolve
 // (precompiled); a case-sensitive parameter pattern is compiled from its value read through the
@@ -148,7 +192,9 @@ export function regexPatternProven(
   insensitive: boolean,
   similar: boolean,
 ): boolean {
-  if (precompiled) return true;
+  if (precompiled) return p.kind === "constText";
+  if (similar && p.kind === "scalarFunc" && p.func === "similar_to_escape")
+    return similarTranslationProven(p.args);
   if (!estimatorLiteral(p)) return false;
   if (estimatorIsNull(p)) return true;
   if (insensitive) return false;
@@ -172,6 +218,7 @@ function valueChildren(e: RExpr): RExpr[] {
     case "arith":
       return [e.lhs, e.rhs];
     case "scalarFunc":
+    case "regexFunc":
     case "hostFunc":
       return e.args;
     case "casing":
@@ -205,6 +252,10 @@ export function conjunctLossy(e: RExpr): boolean {
     case "not":
     case "isNull":
       return conjunctLossy(e.operand);
+    case "regexFunc":
+      // A proven regexp_like preserves equality. Check the operands without
+      // compiling its pattern a second time for this test.
+      return e.args.some(conjunctLossy);
     case "cast":
     case "compositeCast":
     case "scalarFunc":

@@ -340,6 +340,14 @@ function foldSizeOk(e: RExpr, v: Value): boolean {
 // foldOperandsConstant reports whether every operand of an admitted node is a constant in the fold
 // value domain.
 function foldOperandsConstant(e: RExpr): boolean {
+  // Comparing or subtracting two resolved instants reads only their UTC microseconds.
+  // Keep every other use of timestamptz outside the fold domain (planner.md §3.7).
+  if (
+    (e.kind === "compare" || e.kind === "distinct" || (e.kind === "arith" && e.op === "sub")) &&
+    e.lhs.kind === "constTimestamptz" &&
+    e.rhs.kind === "constTimestamptz"
+  )
+    return true;
   switch (e.kind) {
     case "cast":
       // Text → timestamp / interval parses the clock-relative specials (date.md §6).

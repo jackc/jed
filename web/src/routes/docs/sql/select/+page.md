@@ -38,6 +38,12 @@ ORDER BY price DESC;`;
 )
 SELECT name, price FROM kitchen ORDER BY price DESC;`;
 
+	const dmlKey = `WITH prices AS (SELECT id, price FROM product)
+UPDATE product
+SET price = (SELECT price FROM prices WHERE id = 3)
+WHERE id = 4
+RETURNING name, price;`;
+
 	const recursive = `WITH RECURSIVE series(n) AS (
   SELECT 1
   UNION ALL
@@ -59,12 +65,14 @@ SELECT node, is_cycle, path FROM walk ORDER BY ord;`;
 	const nestedWith = `WITH prices AS (
   SELECT category, price FROM product
 )
-SELECT category, cheapest
+SELECT category, cheapest, above_min
 FROM (
   WITH cheap AS (
     SELECT category, min(price) AS cheapest FROM prices GROUP BY category
   )
-  SELECT category, cheapest FROM cheap WHERE cheapest <= 10
+  SELECT category, cheapest,
+         cheapest - (SELECT min(price) FROM prices) AS above_min
+  FROM cheap
 ) AS s
 ORDER BY category;`;
 
@@ -123,6 +131,13 @@ CROSS JOIN LATERAL (
 ) AS top
 ORDER BY c.category;`;
 
+	const lateralKey = `SELECT c.category, p.name
+FROM (SELECT DISTINCT category FROM product) AS c
+LEFT JOIN LATERAL (
+  SELECT id, name FROM product WHERE category = c.category
+) AS p ON p.id = 3
+ORDER BY c.category;`;
+
 	const conditional = `SELECT name,
        CASE WHEN price > 5 THEN 'premium' ELSE 'basic' END AS tier,
        coalesce(nickname, name) AS display,
@@ -156,6 +171,15 @@ ORDER BY c.name;`;
 FROM product
 WHERE price > ANY(SELECT price FROM product WHERE category = 'office')
 ORDER BY price;`;
+
+	const floatPickSeed = `CREATE TABLE sizes (liters real PRIMARY KEY, label text);
+INSERT INTO sizes VALUES (0.1, 'Sample'), (0.5, 'Bottle');
+CREATE TABLE requested (liters double precision);
+INSERT INTO requested VALUES (0.1), (0.5);`;
+
+	const floatPick = `SELECT label FROM sizes
+WHERE liters IN (SELECT liters FROM requested)
+ORDER BY label;`;
 
 	const rowSubquery = `SELECT name, category, price
 FROM product
@@ -399,6 +423,12 @@ inlined CTE is planned where it is used, so the main query's `WHERE` conditions 
 its body — `WITH c AS (SELECT * FROM t) SELECT * FROM c WHERE id = 5` looks up `id = 5` by key (see
 [EXPLAIN](../explain/)). Add an optional column-rename list (`WITH t (a, b) AS (…)`).
 
+The same rule applies to a single use in a write's source query or subquery. This update
+sets the mug's price to the price of coffee. It can look up product 3 directly in the
+`prices` CTE. A `MATERIALIZED` CTE still computes its full result.
+
+<LiveSql demo="dmlKey" {seed} query={dmlKey} rows={1} />
+
 ### Data-modifying CTEs
 
 A CTE's body — and the statement a `WITH` prefixes — may be an `INSERT`, `UPDATE`, or `DELETE`. Its
@@ -462,6 +492,10 @@ nested CTEs (including `WITH RECURSIVE`) get the full machinery above:
 
 <LiveSql demo="nestedWith" {seed} query={nestedWith} rows={2} />
 
+Here `above_min` compares each category's cheapest price with the lowest price in the store.
+The subquery that finds the store minimum reads only the outer `prices` CTE, so jed runs it
+once and shares the result across categories.
+
 A nested `WITH` establishes a **child** scope: its CTEs are visible only inside that parenthesized
 query, and it inherits CTEs visible in the enclosing statement. An inner CTE with the same name
 shadows the outer one after it is declared; its own non-recursive body still sees the outer binding
@@ -472,6 +506,7 @@ Inside a subquery, a nested CTE's body may reference columns of an *enclosing* q
 correlated subquery: `SELECT o.id, (WITH c AS (SELECT o.x AS v) SELECT v FROM c) FROM o` returns each
 row's `x`. It still cannot see the `FROM` of the query its `WITH` belongs to. The subquery then runs
 once per outer row, and a materialized CTE is recomputed for each of those runs.
+Subqueries that read a local CTE also run again each time they are evaluated.
 
 ## Derived tables (`FROM (SELECT …) AS t`)
 
@@ -555,6 +590,13 @@ LATERAL … ON …` (a `LEFT JOIN` keeps a left row even when the lateral side p
 through a **comma**: `FROM t, LATERAL (…)` is the same as `t CROSS JOIN LATERAL (…)`. A
 sub-`SELECT` or `VALUES` body is lateral only with the keyword; a **table function** (`generate_series`,
 `unnest`) is *implicitly* lateral, so `… CROSS JOIN unnest(t.tags)` correlates with or without it.
+
+When a condition reads only a lateral subquery's own columns, jed can apply it inside that
+subquery for each left row. Here the `ON` condition allows a key lookup on product 3 in each
+category. Office still appears with a null product name because this is a left join. A
+`LIMIT` inside the subquery keeps the condition outside, so the limit applies first.
+
+<LiveSql demo="lateralKey" {seed} query={lateralKey} rows={2} />
 
 On the right side of a `RIGHT` or `FULL` join, a lateral item may not reference that join's left side
 (`42P10`, as in PostgreSQL) — those rows must be kept whole, not re-evaluated per left row. It may
@@ -719,9 +761,17 @@ subquery's single column, with the same three-valued fold (and no row-count limi
 
 <LiveSql demo="quantifiedSubquery" {seed} query={quantifiedSubquery} rows={4} />
 
+For `IN` and `= ANY` over a key, jed can use individual index lookups even when the
+key and the subquery use different float widths. Only exact matches count. Both `real`
+and `double precision` represent `0.5` exactly, but they store different approximations
+of `0.1`. The following query returns only the bottle.
+
+<LiveSql demo="floatPick" seed={floatPickSeed} query={floatPick} rows={3} />
+
 An **uncorrelated** subquery, one that references nothing from the outer query, runs at most once
-per statement: the first time a row's evaluation needs its value, as in PostgreSQL. A subquery no
-row reaches never runs, so it raises no error and adds no cost. That covers one behind a `CASE`
+per statement. A membership subquery that can supply lookup keys runs when its query block opens.
+Other independent subqueries run on first use. A skipped one raises no error and adds no cost.
+That covers one behind a `CASE`
 branch no row takes, one skipped by `AND`, `OR` or `COALESCE`, and one over an empty table. A
 **correlated** subquery runs again for each outer row that reaches it.
 

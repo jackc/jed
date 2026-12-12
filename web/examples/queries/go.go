@@ -48,6 +48,17 @@ func main() {
 	}
 	fmt.Printf("balance = %d\n", balance)
 
+	// A LEFT JOIN keeps requests for unknown IDs. Count those with no match.
+	const unmatched = `SELECT count(*) AS missing
+FROM (VALUES ($1::i32), ($2::i32)) AS requested(id)
+LEFT JOIN account AS a ON a.id = requested.id
+WHERE a.id IS NULL`
+	var missing int64
+	if err := db.QueryRow(ctx, unmatched, 1, 2).Scan(&missing); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("missing accounts = %d\n", missing)
+
 	// Collect one ordered column as an array and read its SQL text form.
 	const positive = "SELECT ARRAY(SELECT id FROM account WHERE balance > 0 ORDER BY id)::text AS ids"
 	var ids string

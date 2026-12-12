@@ -486,12 +486,6 @@ ctes=2
 1
 CTE q
 inlined
-2
-Filter
-conjuncts=1
-3
-Scan t
-PK bound: id = 1; touched=2
 1
 CTE i
 materialized
@@ -501,6 +495,12 @@ Insert wd
 3
 CTE Scan q
 -
+4
+Filter
+conjuncts=1
+5
+Scan t
+PK bound: id = 1; touched=2
 1
 CTE Scan i
 -

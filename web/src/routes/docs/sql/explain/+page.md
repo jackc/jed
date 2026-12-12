@@ -62,15 +62,26 @@ WHERE store = 3 AND sku = ANY(ARRAY[7, 42, 99]);`;
 FROM city c JOIN trip t ON c.id = t.city_id;`;
 	const hashJoin = `EXPLAIN SELECT c.name, t.id
 FROM city c JOIN trip t ON c.zone = t.city_id;`;
+	const leftHashSeed = `CREATE TABLE fare (id integer PRIMARY KEY, cents integer);
+INSERT INTO fare SELECT g, g * 3 FROM generate_series(1, 3000) AS g;`;
+	const leftHash = `EXPLAIN SELECT count(*), count(f.cents)
+FROM generate_series(1, 7500) AS trip(id)
+LEFT JOIN fare f ON f.id = trip.id;`;
 	const nwayJoin = `EXPLAIN SELECT c.name, t.id, r.name
 FROM city c
 JOIN trip t ON c.id = t.city_id
 JOIN region r ON r.id = c.region;`;
 	const pushdown = `EXPLAIN SELECT c.name, t.id
 FROM city c JOIN trip t ON c.zone = t.city_id
-WHERE c.zone < 8 AND t.id > 2;`;
+WHERE regexp_like(substr(c.name, 1, 1), '^[lp]$', 'i')
+  AND t.id > 2;`;
 	const contradiction = `EXPLAIN SELECT name FROM city WHERE zone > 5 AND zone < 3;`;
-	const constantFolding = `EXPLAIN (VERBOSE) SELECT name, 2 * 50 FROM city WHERE id = 1 + 2 AND 1 = 1;`;
+	const constantFolding = `EXPLAIN (VERBOSE)
+SELECT name,
+       timestamptz '2024-03-10 03:30:00-04' -
+       timestamptz '2024-03-10 01:30:00-05' AS elapsed,
+       2 * 50
+FROM city WHERE id = 1 + 2 AND 1 = 1;`;
 	const derivedPushdown = `EXPLAIN SELECT v.name
 FROM (SELECT id, name, region FROM city) v
 WHERE v.id = 3;`;
@@ -268,6 +279,16 @@ in-memory; grace-hash spill is a later storage slice.
 
 <LiveSql demo="hashJoin" seed={seed} query={hashJoin} rows={8} />
 
+For a `LEFT JOIN`, jed keeps the written order and compares repeated index probes with
+reading the right side once. The same choice applies when a derived table, `VALUES`, a
+set-returning function, a CTE or a set operation drives the join. When the hash keys
+cover the entire primary key, each probe can find at most one row.
+
+Here 7,500 trip IDs probe 3,000 fares. The hash join keeps all 7,500 trips, including
+the 4,500 with no fare. Try lowering the end of the series to 10 to see the index probes.
+
+<LiveSql demo="leftHash" seed={leftHashSeed} query={leftHash} rows={8} />
+
 ## Bounded N-way join ordering
 
 For three or more base relations, each left-deep step carries its selected access method and join
@@ -294,6 +315,12 @@ anything else that can fail stays where you wrote it. EXPLAIN shows it on the `S
 both sides (it disappears when nothing is left). Conditions on the NULL-extended side of an outer join
 stay above the join, where they see the NULL-extended rows.
 
+Here the planner can check the length passed to `substr`, the `regexp_like` flags and the
+pattern before reading any rows. The city scan keeps names starting with L or P. Try a negative
+length or the unsupported global flag `g` and the condition stays above the join. For
+`SIMILAR TO … ESCAPE`, jed checks both the escape and the translated pattern. Bound patterns and
+escapes can qualify too. Case-insensitive regexes need a pattern and flags known at resolution.
+
 <LiveSql demo="pushdown" seed={seed} query={pushdown} rows={8} />
 
 If the `WHERE`'s literals rule out every row — `zone > 5 AND zone < 3`, `x = 1 AND x = 2`,
@@ -315,8 +342,13 @@ stops at a constant one. The folded value costs nothing per row, and it counts a
 everything above: `id = 1 + 2` and `COALESCE(NULL, id) = 3` bound the primary key, and a `1 = 1`
 beside another condition drops out of the filter. `VERBOSE` shows the folded expressions. An
 expression that would fail (`1 / 0`) is left as written, so it still fails only if a row reaches it.
-Parameters, columns, functions that can fail or that read the session (`now()`, `repeat`, …), regular
-expressions, and `timestamptz`, JSON, range, and composite values are not folded.
+Parameters, columns, session-dependent functions such as `now()`, calls that reserve scalar memory
+such as `repeat`, regular expressions, JSON, range, and composite values stay unfolded.
+
+jed can also compare or subtract two constant `timestamptz` instants. In the example below the
+clocks show two hours of difference, but the UTC offsets differ by an hour. Look for `01:00:00`
+in the output list. Shifting an instant by a calendar day still runs at execution because the
+session time zone can affect the result.
 
 <LiveSql demo="constantFolding" seed={seed} query={constantFolding} rows={4} />
 

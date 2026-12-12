@@ -367,9 +367,16 @@ fn resolve_comparison(
     let (rl, lt, rr, rt) = match (lhs, rhs) {
         (Expr::Row(items, _), Expr::ScalarSubquery(q, _)) => outline(|| {
             let (rl, lt) = resolve(scope, lhs, None, agg, params)?;
-            let (plan, rt) = plan_row_subquery(scope, q, items.len(), agg, params)?;
+            let (
+                PlannedSubquery {
+                    plan,
+                    reads_nested_cte,
+                },
+                rt,
+            ) = plan_row_subquery(scope, q, items.len(), agg, params)?;
             let rr = RExpr::Subquery {
                 plan: Box::new(plan),
+                reads_nested_cte,
                 kind: SubqueryKind::Scalar,
                 lhs: None,
                 negated: false,
@@ -1513,7 +1520,7 @@ pub(crate) fn resolve_quantified(
         None
     };
     let (elem_exact, elem_promoted) = match (ctx_of(&lt), ctx_of(&elem)) {
-        (Some(l), Some(e)) => (l == e, l != e && array_point_promotable(l, e)),
+        (Some(l), Some(e)) => (l == e, l != e && point_promotable(l, e)),
         // Two values of one host type compare by body, so each element is a key point of the other.
         _ => (same_host_type(&lt, &elem), false),
     };

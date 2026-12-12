@@ -480,6 +480,26 @@ gen = "int_uniform"
 min = 1
 max = 1000
 
+[[bench]]
+name = "subquery_in_float_pk"
+description = "Eight double precision picks against a real primary key over 10k rows"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(v) FROM float_keys WHERE k IN (SELECT k FROM float_picks)"
+warmup = 4
+iterations = 64
+seed = 6331
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS float_keys",
+  "DROP TABLE IF EXISTS float_picks",
+  "CREATE TABLE float_keys (k real PRIMARY KEY, v bigint)",
+  "INSERT INTO float_keys SELECT g::real, g * 3 FROM generate_series(1, 10000) AS g",
+  "CREATE TABLE float_picks (k double precision)",
+  "INSERT INTO float_picks SELECT (g * 997)::double precision FROM generate_series(1, 8) AS g"
+]
+
 # An ANY under an AND leaf of a same-key OR (query.any_array_point_lookup): before the slice the OR did
 # not reduce and jed full-scanned; the leaf's range now clips the array's points.
 [[bench]]
@@ -1133,6 +1153,46 @@ setup_sql = [
   "INSERT INTO dp_ref_orders SELECT g, g % 1000 FROM generate_series(1, 100000) AS g"
 ]
 
+# Both offsets denote fixed instants. Evaluate their order and difference once for the scan.
+[[bench]]
+name = "constant_folding_instants"
+description = "Fold an instant comparison and elapsed time in a 10k-row scan"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM fold_instants WHERE timestamptz '2025-01-01 01:00:00+01' < timestamptz '2025-01-01 01:00:00+00' AND timestamptz '2025-01-01 01:00:00+00' - timestamptz '2025-01-01 01:00:00+01' = span"
+warmup = 3
+iterations = 60
+seed = 4373
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS fold_instants",
+  "CREATE TABLE fold_instants (id integer PRIMARY KEY, span interval)",
+  "INSERT INTO fold_instants SELECT g, CASE WHEN g % 2 = 0 THEN interval '1 hour' ELSE interval '2 hours' END FROM generate_series(1, 10000) AS g"
+]
+
+# The integer expression in ON keeps a nested loop. The two left predicates each keep
+# 5% of that input, so the prover reduces its pair count from 25,600 to 1,280.
+[[bench]]
+name = "safe_conjunct_text_join"
+description = "Prove a bounded substring and a regexp_like flag before the join"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM sc_text l JOIN sc_keys r ON l.k + 0 = r.k WHERE regexp_like(l.s, '^ab', '') AND substr(l.s, 2, 1) = 'b'"
+warmup = 3
+iterations = 60
+seed = 4374
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS sc_text",
+  "DROP TABLE IF EXISTS sc_keys",
+  "CREATE TABLE sc_text (id integer PRIMARY KEY, k integer, s text)",
+  "CREATE TABLE sc_keys (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO sc_text SELECT g, g % 32, CASE WHEN g % 20 = 0 THEN 'abc' ELSE 'xyz' END FROM generate_series(1, 800) AS g",
+  "INSERT INTO sc_keys SELECT g, g % 32 FROM generate_series(1, 32) AS g"
+]
+
 # The broader safe-conjunct gate (query.safe_conjunct_gate): a classified function (`length`) and a
 # proven LIKE now run inside each scan. Each 4,000-row input keeps 2% of its rows; the expression ON
 # key keeps nested loop, so the pushed form runs ON over 80 × 80 pairs. Before the gate admitted
@@ -1337,6 +1397,45 @@ setup_sql = [
   "DROP TABLE IF EXISTS cp_ref_orders",
   "CREATE TABLE cp_ref_orders (id bigint PRIMARY KEY, v bigint)",
   "INSERT INTO cp_ref_orders SELECT g, g % 1000 FROM generate_series(1, 100000) AS g"
+]
+
+# A single-reference CTE planned at a DML source can seek its PK before matching the target row.
+[[bench]]
+name = "dml_cte_pushdown_pk"
+description = "UPDATE using a scalar subquery over a 10k-row CTE with a primary-key predicate"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS (SELECT id, v FROM dp_src), u AS (UPDATE dp_target SET v = (SELECT v FROM c WHERE c.id = 5001) RETURNING v) SELECT v FROM u"
+warmup = 3
+iterations = 40
+seed = 4807
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS dp_target",
+  "DROP TABLE IF EXISTS dp_src",
+  "CREATE TABLE dp_target (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO dp_target VALUES (1, 0)",
+  "CREATE TABLE dp_src (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO dp_src SELECT g, g % 1000 FROM generate_series(1, 10000) AS g"
+]
+
+# Replanning the correlated body preserves the left row and bounds each invocation by its PK.
+[[bench]]
+name = "lateral_pushdown_pk"
+description = "Two left rows drive a correlated LATERAL body with a primary-key predicate on its output"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT g.n, d.v FROM (VALUES (1), (2)) AS g(n) CROSS JOIN LATERAL (SELECT id, v FROM lp_src WHERE v >= g.n) AS d WHERE d.id = 5002 ORDER BY g.n"
+warmup = 3
+iterations = 40
+seed = 4808
+expect_rows_per_iter = 2
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS lp_src",
+  "CREATE TABLE lp_src (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO lp_src SELECT g, g % 1000 FROM generate_series(1, 10000) AS g"
 ]
 
 # Stage-2 ON pushdown (query.on_pushdown) and its results-identical ON-resident reference. The pushed
@@ -4790,6 +4889,23 @@ setup_sql = [
   "INSERT INTO float_pk_ref SELECT CAST(g AS double precision), g * 3 FROM generate_series(1, 100000) AS g"
 ]
 
+[[bench]]
+name = "nested_with_scalar_subquery"
+description = "Nested WITH body reuses one independent scalar aggregate across 256 rows"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT max(d.v) FROM (WITH c AS MATERIALIZED (SELECT id FROM nested_rows) SELECT id + (SELECT max(v) FROM nested_rows) AS v FROM c) AS d"
+warmup = 3
+iterations = 32
+seed = 6332
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nested_rows",
+  "CREATE TABLE nested_rows (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO nested_rows SELECT g, g * 3 FROM generate_series(1, 256) AS g"
+]
+
 # An uncorrelated `IN (SELECT …)` inside a derived-table body (cost.md §3 "Subqueries"): it runs once
 # when the body is set up, so the body's PK interval set probes the 50 picked keys of 100k rows. The
 # fallback hides the key in arithmetic, so the body scans every row and tests membership per row.
@@ -4878,6 +4994,46 @@ setup_sql = [
   "INSERT INTO tiny_join_outer SELECT g, g % 20 + 1 FROM generate_series(1, 5000) AS g",
   "CREATE TABLE tiny_join_inner (id bigint PRIMARY KEY, v bigint)",
   "INSERT INTO tiny_join_inner SELECT g, g * 3 FROM generate_series(1, 20) AS g"
+]
+
+[[bench]]
+name = "join_costed_left_pk"
+description = "7,500 left rows into a multi-leaf primary key with 1,500 unmatched rows"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(i.v) FROM left_pk_outer o LEFT JOIN left_pk_inner i ON i.id = o.k"
+warmup = 3
+iterations = 16
+seed = 4411
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS left_pk_outer",
+  "DROP TABLE IF EXISTS left_pk_inner",
+  "CREATE TABLE left_pk_outer (id bigint PRIMARY KEY, k bigint)",
+  "INSERT INTO left_pk_outer SELECT g, g % 3750 + 1 FROM generate_series(1, 7500) AS g",
+  "CREATE TABLE left_pk_inner (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO left_pk_inner SELECT g, g * 3 FROM generate_series(1, 3000) AS g"
+]
+
+[[bench]]
+name = "join_hash_unique_pk"
+description = "50,000 rows into a 3,000-row primary key without statistics"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(i.v) FROM unique_join_outer o JOIN unique_join_inner i ON i.id = o.k"
+warmup = 2
+iterations = 8
+seed = 4412
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS unique_join_outer",
+  "DROP TABLE IF EXISTS unique_join_inner",
+  "CREATE TABLE unique_join_outer (id bigint PRIMARY KEY, k bigint)",
+  "INSERT INTO unique_join_outer SELECT g, g % 3000 + 1 FROM generate_series(1, 50000) AS g",
+  "CREATE TABLE unique_join_inner (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO unique_join_inner SELECT g, g * 3 FROM generate_series(1, 3000) AS g"
 ]
 
 # The safe-conjunct gate's value proofs (planner.md §3.5): an integer `%` by a literal divisor

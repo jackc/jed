@@ -1396,6 +1396,8 @@ class RecursionWalk {
   }
 
   private select(s: Select, ctx: RecursionContext, shadowed: readonly string[]): void {
+    const visit = this.visitor(shadowed);
+    if (cteRefsOrderKeys(s.distinctOn, visit) > 0) throw this.referenceError("sublink");
     if (s.items.kind === "list") {
       for (const it of s.items.items) this.expr(it.expr, shadowed);
     }
@@ -1434,6 +1436,10 @@ class RecursionWalk {
       for (const e of exprs) this.expr(e, shadowed);
     }
     if (s.having !== null) this.expr(s.having, shadowed);
+    for (const [, w] of s.windows) {
+      if (cteRefsWindow(w, visit) > 0) throw this.referenceError("sublink");
+    }
+    if (cteRefsOrderKeys(s.orderBy, visit) > 0) throw this.referenceError("sublink");
   }
 
   private tableRef(
@@ -1452,15 +1458,10 @@ class RecursionWalk {
         (owner.having !== null && exprHasAggregate(owner.having, this.hosts));
       return;
     }
-    // A derived table is walked in the item's own context; a table function's or VALUES list's
-    // expressions can reach the CTE only through a sublink.
-    if (tref.subquery !== undefined) this.query(tref.subquery, ctx, shadowed);
-    if (tref.args !== null && tref.args !== undefined) {
-      for (const a of tref.args) this.expr(a, shadowed);
-    }
-    if (tref.values !== undefined) {
-      for (const row of tref.values) for (const e of row) this.expr(e, shadowed);
-    }
+    // A derived table shares the item's context. Every other source reaches the CTE
+    // only through a sublink in an input expression.
+    if (tref.subquery !== undefined) return this.query(tref.subquery, ctx, shadowed);
+    if (cteRefsTableref(tref, this.visitor(shadowed)) > 0) throw this.referenceError("sublink");
   }
 
   // expr: an expression reaches the CTE only through a sublink, whose query is independent — any
@@ -1527,16 +1528,17 @@ export function cteModes(bindings: CteBinding[]): CteMode[] {
     // A body planned at its reference is inlined there (planner.md §3.4), even if the static count
     // missed a reference the planner then resolved.
     if (b.expanded) return "inline";
-    if (b.hint === true) return "materialize";
-    if (b.hint === false) return "inline";
-    return b.refs >= 2 ? "materialize" : "inline";
+    if (!(b.hint ?? b.refs >= 2)) return "inline";
+    // A write planned after this decision must keep the filter on the buffer scan.
+    b.atReference = false;
+    return "materialize";
   });
 }
 
 // CteRefVisitor is what the cteRefs* walkers do at each plain relation reference they reach: it
 // receives the referenced name and returns that reference's contribution to the walk's count. Two
 // visitors exist — matchCteName counts one name (the countSelfRefs* / countCteRefsDml wrappers), and
-// CteRefCounts tallies every name in one pass (the CteRefTally the WITH planner uses so a list of n
+// CteRefCounts tallies every name in one pass (the tally the WITH planner uses so a list of n
 // CTEs is counted in O(total size), not O(n × size) — one walk per body, not one per (body, name)).
 type CteRefVisitor = (name: string) => number;
 
@@ -1553,7 +1555,7 @@ function shadowCteName(visit: CteRefVisitor, name: string): CteRefVisitor {
 }
 
 // CteRefCounts tallies every plain relation reference a walk reaches, by name (the multi-name
-// visitor behind CteRefTally).
+// visitor behind cteInlineCandidates).
 type CteRefCounts = Map<string, number>;
 
 function tallyInto(counts: CteRefCounts): CteRefVisitor {
@@ -1575,56 +1577,21 @@ export function countCteRefsDml(body: CteBody, name: string): number {
   return cteRefsDml(body, matchCteName(name));
 }
 
-// CteRefTally is the static reference count of every CTE in one WITH list, computed in one walk per
-// part (planner.md §3.4). The candidate question — for the CTE at ci, how often do the LATER bodies
-// and the primary name it — answered with a per-name walk over the remaining list is O(n²) in the
-// number of CTEs (20 000 CTEs took a minute of unmetered planning). The tally walks each body once,
-// keeping its per-name counts, and answers in cursor order: before CTE ci is asked, the counts of
-// bodies 0..ci are subtracted from the running totals, which then hold exactly the later bodies' and
-// the primary's references — the same figures as the per-name walks, in O(total size). A
-// data-modifying part's references count apart, because such a part is planned only when it runs,
-// so a CTE it names is never inlined at its reference.
-export class CteRefTally {
-  private readonly query: CteRefCounts = new Map(); // by query parts after the cursor + a query primary
-  private readonly dml: CteRefCounts = new Map(); // by data-modifying parts after the cursor + a data-modifying primary
-  private readonly bodies: CteRefCounts[] = []; // per CTE body, its references by name
-  private next = 0; // the first body not yet subtracted
-  private readonly ctes: Cte[];
-
-  // Walks every CTE body and the primary (the query that owns the list) once.
-  constructor(ctes: Cte[], primary: CteBody) {
-    this.ctes = ctes;
-    for (const cte of ctes) {
-      const counts: CteRefCounts = new Map();
-      cteRefsDml(cte.body, tallyInto(counts));
-      this.bodies.push(counts);
-      this.add(counts, cteBodyIsDataModifying(cte.body), 1);
-    }
-    const counts: CteRefCounts = new Map();
-    cteRefsDml(primary, tallyInto(counts));
-    this.add(counts, cteBodyIsDataModifying(primary), 1);
+// Count the primary, then walk the bindings in reverse planning order (dependency order for WITH
+// RECURSIVE, including forward references). Before counting a body, the tally holds exactly the
+// references in the primary and later bodies (planner.md §3.4). One walk per part keeps this linear.
+export function cteInlineCandidates(ctes: Cte[], order: number[], primary: CteBody): boolean[] {
+  const counts: CteRefCounts = new Map();
+  const visit = tallyInto(counts);
+  cteRefsDml(primary, visit);
+  const candidates = new Array<boolean>(ctes.length);
+  for (let pos = order.length - 1; pos >= 0; pos--) {
+    const i = order[pos]!;
+    const cte = ctes[i]!;
+    candidates[i] = counts.get(cte.name) === 1 && cte.materialized !== true;
+    cteRefsDml(cte.body, visit);
   }
-
-  private add(counts: CteRefCounts, isDml: boolean, sign: number): void {
-    const into = isDml ? this.dml : this.query;
-    for (const [name, n] of counts) into.set(name, (into.get(name) ?? 0) + sign * n);
-  }
-
-  // candidate reports whether the CTE at ci may be inlined at its reference (planner.md §3.4): not
-  // MATERIALIZED, and named exactly once by the later CTE bodies and the primary, by a query part.
-  // The WITH planner asks in list order, so the cursor only ever moves forward.
-  candidate(ci: number): boolean {
-    for (; this.next <= ci; this.next++) {
-      const cte = this.ctes[this.next]!;
-      this.add(this.bodies[this.next]!, cteBodyIsDataModifying(cte.body), -1);
-    }
-    const cte = this.ctes[ci]!;
-    return (
-      (this.query.get(cte.name) ?? 0) === 1 &&
-      (this.dml.get(cte.name) ?? 0) === 0 &&
-      cte.materialized !== true
-    );
-  }
+  return candidates;
 }
 
 // addDmlCteRefs adds the references one NON-planned data-modifying part (a data-modifying CTE body,
@@ -1710,14 +1677,14 @@ function cteRefsReturning(returning: ReturningClause | null, visit: CteRefVisito
 function cteRefsQuery(qe: QueryExpr, visit: CteRefVisitor): number {
   if (qe.kind === "select") return cteRefsSelect(qe, visit);
   if (qe.kind === "withExpr") {
-    // A nested WITH inherits this binding until an inner same-named CTE is declared. That inner
-    // binding shadows it for later bodies and the main query, but its own non-recursive body still
-    // sees the inherited binding (cte.md §7).
+    // A nested WITH shadows inherited names for later bodies and its main query.
+    // A RECURSIVE list shadows them throughout, including forward references.
     let n = 0;
     let inner = visit;
+    if (qe.recursive) for (const cte of qe.ctes) inner = shadowCteName(inner, cte.name);
     for (const cte of qe.ctes) {
       n += cteRefsDml(cte.body, inner);
-      inner = shadowCteName(inner, cte.name);
+      if (!qe.recursive) inner = shadowCteName(inner, cte.name);
     }
     n += cteRefsQuery(qe.body, inner);
     return n;
@@ -1731,6 +1698,25 @@ function cteRefsSelect(s: Select, visit: CteRefVisitor): number {
   let n = 0;
   for (const tref of fromRelations(s)) n += cteRefsTableref(tref, visit);
   for (const e of selectExprs(s)) n += cteRefsExpr(e, visit);
+  n += cteRefsOrderKeys(s.distinctOn, visit) + cteRefsOrderKeys(s.orderBy, visit);
+  for (const [, w] of s.windows) n += cteRefsWindow(w, visit);
+  return n;
+}
+
+function cteRefsOrderKeys(
+  keys: readonly OrderKey[] | null | undefined,
+  visit: CteRefVisitor,
+): number {
+  let n = 0;
+  for (const k of keys ?? []) if (k.expr !== null) n += cteRefsExpr(k.expr, visit);
+  return n;
+}
+
+function cteRefsWindow(w: WindowDef, visit: CteRefVisitor): number {
+  let n = 0;
+  for (const e of w.partition) n += cteRefsExpr(e, visit);
+  for (const k of w.order) n += cteRefsExpr(k.expr, visit);
+  for (const e of frameOffsets(w)) n += cteRefsExpr(e, visit);
   return n;
 }
 
@@ -1741,6 +1727,10 @@ function cteRefsTableref(tref: TableRef, visit: CteRefVisitor): number {
   if (isPlainRelation(tref)) return visit(tref.name);
   let n = 0;
   if (tref.subquery !== undefined) n += cteRefsQuery(tref.subquery, visit);
+  if (tref.jsonTable !== undefined) {
+    n += cteRefsExpr(tref.jsonTable.ctx, visit) + cteRefsExpr(tref.jsonTable.path, visit);
+    for (const p of tref.jsonTable.passing) n += cteRefsExpr(p.expr, visit);
+  }
   if (tref.args !== null && tref.args !== undefined) {
     for (const a of tref.args) n += cteRefsExpr(a, visit);
   }
@@ -1799,8 +1789,13 @@ function cteRefsExpr(e: Expr, visit: CteRefVisitor): number {
     case "greatestLeast":
     case "nullIf":
       return e.args.reduce((a, x) => a + cteRefsExpr(x, visit), 0);
-    case "funcCall":
-      return e.args.reduce((a, x) => a + cteRefsExpr(x, visit), 0);
+    case "funcCall": {
+      let n = e.args.reduce((a, x) => a + cteRefsExpr(x, visit), 0);
+      if (e.filter != null) n += cteRefsExpr(e.filter, visit);
+      n += cteRefsOrderKeys(e.withinGroup, visit) + cteRefsOrderKeys(e.aggOrder, visit);
+      if (e.over != null) n += cteRefsWindow(e.over, visit);
+      return n;
+    }
     case "row":
       return e.fields.reduce((a, x) => a + cteRefsExpr(x, visit), 0);
     case "array":
@@ -1822,10 +1817,11 @@ function cteRefsExpr(e: Expr, visit: CteRefVisitor): number {
   }
 }
 
-// isPlainRelation reports whether a FROM relation is a plain table NAME — not a derived-table
-// subquery, a table function, or a VALUES body. Only a plain relation can resolve to a CTE.
+// Only an unqualified table name can resolve to a CTE.
 export function isPlainRelation(tref: TableRef): boolean {
   return (
+    tref.db === undefined &&
+    tref.jsonTable === undefined &&
     (tref.args === null || tref.args === undefined) &&
     tref.subquery === undefined &&
     tref.values === undefined
@@ -1841,9 +1837,8 @@ export function fromRelations(s: Select): TableRef[] {
   return rels;
 }
 
-// selectExprs returns every top-level expression of a SELECT that can hold a sublink (select items,
-// WHERE, GROUP BY, HAVING, join ON conditions). ORDER BY keys are bare/qualified column references
-// (never expressions), so they carry no sublink.
+// selectExprs collects items, WHERE, GROUP BY, HAVING and JOIN conditions. The reference
+// walker handles DISTINCT ON, ORDER BY and named windows separately.
 export function selectExprs(s: Select): Expr[] {
   const v: Expr[] = [];
   if (s.items.kind === "list") for (const it of s.items.items) v.push(it.expr);

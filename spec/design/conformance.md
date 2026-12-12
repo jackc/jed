@@ -641,6 +641,10 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   the pushdown), defeated by `pk + 0 = K`; **correlated** — a correlated subquery whose inner pk
   equals an outer column (`inr.id = o.k`) bounds the inner re-scan to a per-outer-row seek
   (through EXISTS / scalar / IN, including a NULL outer key), defeated by `inr.id + 0 = o.k`;
+  **body_fold** — inside a nested `WITH`, an independent scalar subquery alongside a reference to
+  a changing local CTE must agree with the independent result supplied as a literal and the
+  changing value read directly. **any_array** — mixed-width float `IN` and `= ANY` subqueries
+  probe a primary key in each direction, compared with full scans using `key + 0`;
   **join_inl_topn** — an outer-PK-ordered join LIMIT combines with a PK/secondary-index sibling
   bound, defeated by wrapping both the inner key and outer order key in `+ 0`; both spellings must
   produce the same total-order window;
@@ -720,7 +724,10 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   limit and offset, checking which primary key survives each tie in memory and on disk.
   **hash_join** — same-type bare-column equality selects deterministic hash build/probe while
   wrapping the left key in `+ 0` retains nested loop; INNER/LEFT, duplicates, NULLs, and multiple
-  equality keys must return the same total-ordered rows;
+  equality keys must return the same total-ordered rows. For a derived driver with repeated
+  keys and misses, INNER and LEFT joins into a multi-leaf PK must match counts and maxima
+  computed directly over the driver with CASE. Expression and partial indexes on the
+  nullable input must also preserve the driver's exact miss count.
   **index** — a secondary-index equality (`v = K` on an indexed column) fetches via the index
   tree + per-row point lookups ([indexes.md §5](indexes.md)), defeated by `v + 0 = K`, checked
   across UPDATE/DELETE maintenance and a NULL indexed value (3VL through the index); **or_in** — an

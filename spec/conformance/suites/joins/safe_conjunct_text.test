@@ -1,0 +1,103 @@
+# Text predicate proofs on the right side of a join (planner.md §3.5).
+# The proof reads a binding only for this execution. Invalid arguments still
+# raise when a joined row reaches them.
+# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.qualified_column, query.join_inner, query.where_pushdown, query.safe_conjunct_gate, query.order_by, query.derived_table, query.derived_pushdown, expr.similar_to, expr.regex_match, func.regexp_like, types.i32, types.text, types.bytea, null.three_valued, resource.cost_metering
+
+statement ok
+CREATE TABLE tags (id i32 PRIMARY KEY, s text, payload bytea)
+
+statement ok
+CREATE TABLE refs (id i32 PRIMARY KEY, tag i32)
+
+statement ok
+INSERT INTO tags VALUES (1, 'a#x', '\x0123'), (2, 'a_x', '\x2200'), (3, 'ABX', NULL), (4, NULL, '\x0155'), (5, 'a_%', '\x')
+
+statement ok
+INSERT INTO refs VALUES (1, 2), (2, 1), (3, 2), (4, 3), (5, 4), (6, 5)
+
+# Precompiled case-insensitive pattern and valid flags.
+query I nosort
+SELECT r.id FROM refs r JOIN tags t ON r.tag = t.id WHERE regexp_like(t.s, '^A.X', 'i') ORDER BY r.id
+----
+1
+2
+3
+4
+
+# params: '^a_', ''
+query I nosort
+SELECT r.id FROM refs r JOIN tags t ON r.tag = t.id WHERE regexp_like(t.s, $1, $2) ORDER BY r.id
+----
+1
+3
+6
+
+# params: 'a#_%', '#'
+query I nosort
+SELECT r.id FROM refs r JOIN tags t ON r.tag = t.id WHERE t.s SIMILAR TO $1 ESCAPE $2 ORDER BY r.id
+----
+1
+3
+6
+
+# params: '#'
+query I nosort
+SELECT d.id FROM (SELECT id, s FROM tags) d WHERE d.s NOT SIMILAR TO 'a#_%' ESCAPE $1 ORDER BY d.id
+----
+1
+3
+
+# params: 2
+query I nosort
+SELECT r.id FROM refs r JOIN tags t ON r.tag = t.id WHERE substr(t.s, 1, $1) = 'a_' ORDER BY r.id
+----
+1
+3
+6
+
+query I nosort
+SELECT r.id FROM refs r JOIN tags t ON r.tag = t.id WHERE substring(t.s, 1, 0) = '' ORDER BY r.id
+----
+1
+2
+3
+4
+6
+
+query I nosort
+SELECT r.id FROM refs r JOIN tags t ON r.tag = t.id WHERE substr(t.s, 3) = 'x' ORDER BY r.id
+----
+1
+2
+3
+
+query I nosort
+SELECT r.id FROM refs r JOIN tags t ON r.tag = t.id WHERE substr(t.payload, 1, 1) = '\x01' ORDER BY r.id
+----
+2
+5
+
+# params: NULL
+query I nosort
+SELECT r.id FROM refs r JOIN tags t ON r.tag = t.id WHERE substr(t.s, 1, $1) = 'a_' ORDER BY r.id
+----
+
+# params: -1
+statement error 22011
+SELECT r.id FROM refs r JOIN tags t ON r.tag = t.id WHERE substr(t.s, 1, $1) = 'a_'
+
+# params: '^a_', 'g'
+statement error 22023
+SELECT r.id FROM refs r JOIN tags t ON r.tag = t.id WHERE regexp_like(t.s, $1, $2)
+
+# params: '(', ''
+statement error 2201B
+SELECT r.id FROM refs r JOIN tags t ON r.tag = t.id WHERE regexp_like(t.s, $1, $2)
+
+# params: 'a#_%', '##'
+statement error 22025
+SELECT r.id FROM refs r JOIN tags t ON r.tag = t.id WHERE t.s SIMILAR TO $1 ESCAPE $2
+
+# params: '(', '#'
+statement error 2201B
+SELECT r.id FROM refs r JOIN tags t ON r.tag = t.id WHERE t.s SIMILAR TO $1 ESCAPE $2

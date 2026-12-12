@@ -85,7 +85,8 @@
 #              all agree.
 #   body_fold — a key-bound IN / = ANY (SELECT …) inside a derived-table, view, CTE, or LATERAL body
 #              runs when the body is set up, so the body probes its values; `id + 0` full-scans. A
-#              scalar subquery in a body runs once (cost.md §3 "Subqueries").
+#              scalar subquery in a body runs once, including inside a nested WITH beside a
+#              reference to a changing local CTE (cost.md §3 "Subqueries").
 #   pk_point_descent — PK point descents are priced (one index_fetch each, cost.md §3), so a large
 #              table probes its PK (points, IN / = ANY sets, a composite tuple set, index-nested-loop
 #              and correlated probes) while a tiny one full-scans the same predicates; every form,
@@ -113,7 +114,8 @@
 #              full-sorts. Mixed directions, NULLs, ties, expression keys, and LIMIT 0 are covered.
 #   hash_join — same-type bare-column equality selects the deterministic hash operator; wrapping the
 #              left key in `+ 0` defeats it and retains nested loop. INNER, LEFT, duplicates, NULLs,
-#              and multiple keys must produce the same total-ordered rows.
+#              and multiple keys must produce the same total-ordered rows. A separate PK join
+#              with a fixed driver compares aggregate hits with the driver alone.
 #   index_order — `ORDER BY v LIMIT k` over a secondary-indexed non-PK column walks the index tree
 #              (a top-N, cost.md §3 "secondary-index order"); `ORDER BY v` with no LIMIT keeps the
 #              eager sort. Over a total order (distinct `v`, NULLS LAST) the index top-N windows and
@@ -190,7 +192,8 @@
 #   derived_pushdown — conjuncts over a derived table's bare output columns move INTO its body (and
 #              on to the body's own scans), or onto a CTE reference / SRF in a join (planner.md §3.2);
 #              `col + 0` keeps them outside. Bodies with LIMIT, DISTINCT, an own WHERE, a join, and a
-#              NULL-extended derived table must match by-construction rows.
+#              NULL-extended derived table must match by-construction rows. A correlated LATERAL body
+#              and an INSERT source reading a single-use CTE also match their residual forms.
 #   distinct_on_pushdown — conjuncts over a DISTINCT ON body's bare ON-key outputs move into the body
 #              (planner.md §3.2); an `OFFSET 0` fence keeps them outside. Each must match the
 #              by-construction dedup-then-filter answer, as must a conjunct over a non-key column,
@@ -591,6 +594,10 @@ TOPK_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row q
 HASH_JOIN_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                    query.join_inner query.join_left query.qualified_column query.order_by
                    query.order_by_keys query.hash_join expr.arithmetic types.i32
+                   dml.insert_select query.set_returning query.derived_table query.aggregates
+                   query.index_nested_loop query.comparison_order expr.case
+                   ddl.secondary_index ddl.index_expr ddl.index_partial query.is_null
+                   query.logical_connectives query.where_eq expr.coalesce
                    null.three_valued].freeze
 AGG_ORDER_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                    query.order_by query.order_by_keys query.group_by query.derived_table
@@ -824,7 +831,8 @@ DERIVED_PUSHDOWN_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert
                           query.order_by_keys query.qualified_column query.join_inner query.join_left
                           query.limit query.distinct query.cte query.set_returning query.is_null
                           query.is_distinct_from query.where_pushdown query.derived_pushdown
-                          query.derived_table expr.arithmetic expr.between expr.comparison_value
+                          query.derived_table query.lateral query.cross_join dml.with_clause
+                          dml.insert_select expr.arithmetic expr.between expr.comparison_value
                           null.three_valued types.i32].freeze
 GROUPED_SETOP_PUSHDOWN_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row
                                 query.select query.where_eq query.comparison_order
@@ -846,7 +854,8 @@ CTE_WINDOW_PUSHDOWN_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.ins
 BODY_FOLD_REQ = %w[ddl.create_table ddl.primary_key ddl.view dml.insert dml.insert_multi_row query.select
                    query.where_eq query.comparison_order query.order_by query.point_lookup
                    query.or_in_point_lookup query.interval_set query.subquery_scalar query.subquery_in
-                   query.subquery_quantified query.aggregates query.cte query.derived_table query.lateral
+                   query.subquery_quantified query.aggregates query.cte query.cte_nested query.subquery_correlated
+                   query.derived_table query.lateral
                    query.cross_join expr.arithmetic types.i32].freeze
 VALUES_SLOT_PARAMS_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert
                             dml.insert_multi_row maintenance.analyze harness.params query.select
@@ -878,7 +887,7 @@ CONSTANT_FOLDING_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert
                           query.constant_folding harness.params expr.arithmetic expr.case expr.coalesce func.abs
                           expr.comparison_value null.three_valued types.i32 dml.update dml.returning
                           query.group_by query.aggregates query.order_by_keys query.order_by_expr types.text expr.like
-                          types.date types.timestamp types.interval cast.scalar_text].freeze
+                          types.date types.timestamp types.timestamptz types.interval cast.scalar_text].freeze
 
 CONTRADICTION_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                        query.where_eq query.comparison_order query.logical_connectives query.order_by
@@ -2446,6 +2455,14 @@ def gen_any_array(seed)
   q(out, "I", "SELECT w FROM tf32 WHERE id = ANY('{#{f_elems}}'::f64[]) ORDER BY id", f_exp)
   q(out, "I", "SELECT w FROM tf32 WHERE id + 0 = ANY('{#{f_elems}}'::f64[]) ORDER BY id", f_exp)
 
+  out << "# mixed-width membership subqueries use the same point conversion as arrays"
+  stmt(out, "CREATE TABLE fp (lo f32, hi f64)")
+  stmt(out, "INSERT INTO fp VALUES #{f_elems.split(',').map { |x| "(#{x}, #{x})" }.join(', ')}, (NULL, NULL)")
+  ["id", "id + 0"].each do |key|
+    q(out, "I", "SELECT w FROM tf WHERE #{key} IN (SELECT lo FROM fp) ORDER BY id", f_exp)
+    q(out, "I", "SELECT w FROM tf32 WHERE #{key} = ANY (SELECT hi FROM fp) ORDER BY id", f_exp)
+  end
+
   cut = pick.sort[1]
   pair.call("a range clip", "id", "ARRAY[#{pick.join(', ')}]", by_id.call(pick.select { |id| id > cut }), " AND KEY > #{cut}")
   pair.call("an ANY under an AND leaf of an OR", "id", "ARRAY[#{pick.join(', ')}]",
@@ -2530,6 +2547,12 @@ def gen_body_fold(seed)
     rows.flat_map { |id, _w| [id.to_s, mx.to_s] })
   q(out, "II", "SELECT d.id, d.m FROM (SELECT id, #{mx} AS m FROM t) AS d ORDER BY d.id",
     rows.flat_map { |id, _w| [id.to_s, mx.to_s] })
+
+  # Only the independent operand can fold. The local CTE changes with the outer row.
+  exp = rows.flat_map { |id, _w| [id.to_s, (id + mx).to_s] }
+  q(out, "II", "SELECT t.id, (WITH c AS (SELECT t.id AS n) SELECT (SELECT n FROM c) + " \
+               "(SELECT max(k) FROM pick)) FROM t ORDER BY t.id", exp)
+  q(out, "II", "SELECT id, id + #{mx} FROM t ORDER BY id", exp)
   out.join("\n") + "\n"
 end
 
@@ -2963,6 +2986,23 @@ def gen_hash_join(seed)
   out << "# multiple equality keys versus one wrapped key"
   q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k AND a.x = b.x ORDER BY a.id, b.id", flat.call(multi))
   q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON a.k + 0 = b.k AND a.x = b.x ORDER BY a.id, b.id", flat.call(multi))
+
+  # Multi-leaf PK, repeated probes and misses. The reference counts matches
+  # directly from the driver's keys without performing a join.
+  span = rng.rand(3200..4000)
+  driver = "(SELECT g % #{span} + 1 AS k FROM generate_series(1, #{span * 2}) AS g) d"
+  stmt(out, "CREATE TABLE keyset (id i32 PRIMARY KEY, v i32)")
+  stmt(out, "INSERT INTO keyset SELECT g, g * 3 FROM generate_series(1, 3000) AS g")
+  expected = [(span * 2).to_s, "6000", "9000"]
+  q(out, "III", "SELECT count(*), count(i.v), max(i.v) FROM #{driver} LEFT JOIN keyset i ON i.id = d.k", expected)
+  q(out, "III", "SELECT count(*), count(CASE WHEN k <= 3000 THEN k END), max(CASE WHEN k <= 3000 THEN k * 3 END) FROM #{driver}", expected)
+  q(out, "II", "SELECT count(*), max(i.v) FROM #{driver} JOIN keyset i ON i.id = d.k", expected.drop(1))
+
+  # A nullable index probe must not manufacture misses by discarding real matches.
+  stmt(out, "CREATE INDEX zero_key ON keyset ((coalesce(v, 0)))")
+  stmt(out, "CREATE INDEX partial_key ON keyset (v) WHERE id IS NULL")
+  q(out, "I", "SELECT count(*) FROM #{driver} LEFT JOIN keyset i ON i.id = d.k WHERE coalesce(i.v, 0) = 0", [(2 * (span - 3000)).to_s])
+  q(out, "I", "SELECT count(*) FROM #{driver} LEFT JOIN keyset i ON i.id = d.k AND i.v = 3 WHERE i.id IS NULL", [(2 * span - 2).to_s])
 
   out.join("\n") + "\n"
 end
@@ -6872,6 +6912,13 @@ def gen_constant_folding(seed)
     out << "# evaluated per row (every literal bound)"
     out << "# params: '#{ts}', '#{k} days'"
     q(out, "I", "SELECT id FROM t WHERE $1::timestamp + $2::interval > $1::timestamp + x * interval '1 day' ORDER BY id", exp.reject { |id| rows.find { |r| r[0].to_s == id }[1] == k })
+
+    # The same wall clock at two offsets. Both the ordering and the difference use UTC.
+    early = "'#{ts}+0#{k}'"
+    late = "'#{ts}+00'"
+    pair.call(out, "SELECT timestamptz #{early} < timestamptz #{late}, timestamptz #{late} - timestamptz #{early} FROM t WHERE id = #{rows.first[0]}",
+              "SELECT $1::timestamptz < $2::timestamptz, $2::timestamptz - $1::timestamptz FROM t WHERE id = #{rows.first[0]}",
+              [early, late], "BT", ["true", format("%02d:00:00", k)])
   end
 
   # INSERT … VALUES, UPDATE … SET and RETURNING: the constant spelling inserts / assigns / returns
@@ -7261,6 +7308,25 @@ def gen_derived_pushdown(seed)
   pair.call(out, "II", lambda { |m|
     "SELECT g.g, u.id FROM generate_series(1, 8) AS g JOIN u ON g.g = u.id WHERE #{[pg_sql, pg_scan][m]} ORDER BY g.g, u.id"
   }, exp)
+
+  # Keep the correlation in the body. Only the test of its local output can move below the join.
+  pv_sql, pv, pv_scan = pick.call("d.v")
+  exp = u.flat_map { |id, _| t.select { |_, k, v| k == id && pv.call(v) == true }.map { |tid, _, _| [id, tid] } }
+  out << "# a LATERAL body bound to the preceding relation"
+  pair.call(out, "II", lambda { |m|
+    "SELECT u.id, d.id FROM u CROSS JOIN LATERAL (SELECT id, v FROM t WHERE k = u.id) d " \
+      "WHERE #{[pv_sql, pv_scan][m]} ORDER BY u.id, d.id"
+  }, exp)
+
+  # Compare both writes against independently computed source rows, including the empty case.
+  pv_sql, pv, pv_scan = pick.call("c.v")
+  exp = t.select { |_, _, v| pv.call(v) == true }.map { |id, _, _| [id] }
+  [pv_sql, pv_scan].each_with_index do |predicate, i|
+    out << "# a CTE in an INSERT source, #{i.zero? ? 'pushed' : 'residual'} spelling"
+    stmt(out, "CREATE TABLE dst#{i} (id i32 PRIMARY KEY)")
+    stmt(out, "WITH c AS (SELECT id, v FROM t) INSERT INTO dst#{i} SELECT id FROM c WHERE #{predicate}")
+    q(out, "I", "SELECT id FROM dst#{i} ORDER BY id", flat.call(exp))
+  end
 
   out.join("\n") + "\n"
 end
@@ -7777,7 +7843,8 @@ SAFE_CONJUNCT_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_mu
                        query.join_right query.join_full query.distinct query.aggregates
                        query.group_by query.union query.derived_table query.is_null
                        query.where_pushdown query.derived_pushdown query.safe_conjunct_gate expr.like
-                       expr.ilike expr.text_concat expr.arithmetic func.casing cast.explicit
+                       expr.ilike expr.text_concat expr.arithmetic expr.similar_to func.regexp_like
+                       harness.params func.casing cast.explicit
                        cast.scalar_text null.three_valued types.i32 types.i64 types.text
                        types.decimal types.f32 types.f64].freeze
 
@@ -7829,6 +7896,18 @@ def gen_safe_conjunct_pushdown(seed)
 
   # Join shapes: a function / LIKE conjunct per side, pushed only where the side is preserved.
   matched = a.flat_map { |ar| b.select { |br| br[1] == ar[1] }.map { |br| [ar, br] } }
+  # Evaluate the same predicate before and after the join. The concatenation
+  # prevents the reference spelling from moving into a scan.
+  exp = matched.select { |ar, _| ar[2]&.downcase&.start_with?("ab") }.map { |ar, br| [ar.first, br.first] }
+  pair.call(out, "II", lambda { |m|
+    s = m.zero? ? "a.s" : "(a.s || '')"
+    "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE regexp_like(substr(#{s}, 1, 2), '^ab$', 'i') ORDER BY a.id, b.id"
+  }, flat.call(exp))
+  exp = matched.select { |ar, _| ar[2]&.start_with?("a") }.map { |ar, br| [ar.first, br.first] }
+  ["a.s", "(a.s || '')"].each do |s|
+    out << "# params: 'a%', '#'"
+    q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE #{s} SIMILAR TO $1 ESCAPE $2 ORDER BY a.id, b.id", flat.call(exp))
+  end
   left = a.flat_map { |ar| (m = b.select { |br| br[1] == ar[1] }).empty? ? [[ar, nil]] : m.map { |br| [ar, br] } }
   right_only = b.reject { |br| a.any? { |ar| ar[1] == br[1] } }.map { |br| [nil, br] }
   left_only = a.reject { |ar| b.any? { |br| br[1] == ar[1] } }.map { |ar| [ar, nil] }

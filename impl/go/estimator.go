@@ -2121,9 +2121,10 @@ func (db *engine) ginStructuralPages(gb *ginBoundPlan, selectivity selectivityEx
 // --- P5 whole-plan propagation ---------------------------------------------------------------
 
 type estimateCTECtx struct {
-	bindings []*cteBinding
-	modes    []cteMode
-	bodies   []estimatedPlan
+	// Earlier bindings lack final modes during selection. Their rows live on planRel.
+	base   int
+	modes  []cteMode
+	bodies []estimatedPlan
 }
 
 func sumExprNodes(exprs []*rExpr) int64 {
@@ -2728,14 +2729,17 @@ func (db *engine) estimateRelationProduced(sp *selectPlan, index int, ctx *estim
 	case rel.derived != nil:
 		body := db.estimateQueryPlan(*rel.derived, ctx)
 		return parentEstimatedPlan(body.root, body)
-	case rel.cte != nil && ctx != nil && *rel.cte >= 0 && *rel.cte < len(ctx.bodies):
-		body := ctx.bodies[*rel.cte]
-		if *rel.cte < len(ctx.modes) && ctx.modes[*rel.cte] == cteMaterialize {
+	case rel.cte != nil && ctx != nil && *rel.cte >= ctx.base && *rel.cte-ctx.base < len(ctx.bodies):
+		slot := *rel.cte - ctx.base
+		body := ctx.bodies[slot]
+		if slot < len(ctx.modes) && ctx.modes[slot] == cteMaterialize {
 			e := planEstimate{rows: body.root.rows, logicalRows: body.root.rows}
 			addPlanUnit(&e, estimatorUnitCteScanRow, body.root.rows)
 			return leafEstimatedPlan(e)
 		}
 		return leafEstimatedPlan(body.root)
+	case rel.cte != nil:
+		return leafEstimatedPlan(planEstimate{rows: rel.cteRows, logicalRows: rel.cteRows})
 	case rel.srf != nil && rel.srf.kind == srfHost:
 		// A set-returning host call (host_srf.go): its declared ROWS, each row one generated_row and
 		// the function's declared cost (counted as operator_eval, as a host call's cost is), its
@@ -2840,11 +2844,57 @@ func (db *engine) joinEstimatedRows(sp *selectPlan, kind joinKind, on *rExpr, ph
 	return physicalRows, logicalRows
 }
 
+// A complete primary key admits at most one match per opposite row. Only
+// the first step can prove this for the probe side: a joined prefix may repeat keys.
+func (db *engine) capHashMatches(sp *selectPlan, n int, hash *hashJoinPlan, outer, inner planEstimate, rows, logical int64) (int64, int64) {
+	covers := func(position int, build bool) bool {
+		rel := sp.rels[physicalRelOrdinal(sp, position)]
+		if rel.srf != nil || rel.derived != nil || rel.cte != nil {
+			return false
+		}
+		scope, ok := db.planRelScope(rel)
+		if !ok || len(scope.table.PKIndices()) == 0 {
+			return false
+		}
+		for _, column := range scope.table.PKIndices() {
+			if !slices.ContainsFunc(hash.keys, func(key hashJoinKey) bool {
+				if build {
+					return key.right == rel.offset+column
+				}
+				return key.left == rel.offset+column
+			}) {
+				return false
+			}
+		}
+		return true
+	}
+	if covers(n-1, true) {
+		rows, logical = min64(rows, outer.rows), min64(logical, outer.logicalRows)
+	}
+	if n == 2 && covers(0, false) {
+		rows, logical = min64(rows, inner.rows), min64(logical, inner.logicalRows)
+	}
+	return rows, logical
+}
+
+func (db *engine) addHashJoinUnits(root *planEstimate, sp *selectPlan, hash *hashJoinPlan, buildRows, outerCalls, matches int64) {
+	buildBytes, probeBytes, framedBytes := int64(0), int64(0), int64(0)
+	for _, key := range hash.keys {
+		buildWidth := db.estimateHashWidth(sp, key.right, key.ty)
+		probeWidth := db.estimateHashWidth(sp, key.left, key.ty)
+		buildBytes = satEstimateAdd(buildBytes, buildWidth)
+		probeBytes = satEstimateAdd(probeBytes, probeWidth)
+		framedBytes = satEstimateAdd(framedBytes, satEstimateAdd(4, min64(buildWidth, probeWidth)))
+	}
+	addPlanUnit(root, estimatorUnitHashBuild, satEstimateMul(buildRows, buildBytes))
+	addPlanUnit(root, estimatorUnitHashProbe, satEstimateAdd(satEstimateMul(outerCalls, probeBytes), satEstimateMul(matches, framedBytes)))
+}
+
 func (db *engine) estimateJoinTree(sp *selectPlan, n int, ctx *estimateCTECtx) estimatedPlan {
 	if len(sp.phys.relationOrder) == len(sp.rels) && len(sp.phys.joinSteps)+1 == len(sp.rels) {
 		return db.estimateNWayJoinTree(sp, n, ctx)
 	}
-	if n == 2 && len(sp.phys.relationOrder) == 2 {
+	if n == 2 && (len(sp.phys.relationOrder) == 2 || sp.phys.hashJoin != nil) {
 		return db.estimateTwoRelationJoin(sp, ctx)
 	}
 	if n == 1 {
@@ -2875,21 +2925,6 @@ func (db *engine) estimateJoinTree(sp *selectPlan, n int, ctx *estimateCTECtx) e
 	root := addPlanEstimates(left.root, right.root)
 	root.rows, root.logicalRows = rows, logicalRows
 	invocations := physicalPairs
-	if n == 2 && sp.phys.hashJoin != nil {
-		// Key evaluation charges each encoded part. Exact-bucket verification compares the framed
-		// composite key (u32 length + part), so it includes four bytes per key.
-		buildBytes, probeBytes, framedBytes := int64(0), int64(0), int64(0)
-		for _, key := range sp.phys.hashJoin.keys {
-			buildWidth := db.estimateHashWidth(sp, key.right, key.ty)
-			probeWidth := db.estimateHashWidth(sp, key.left, key.ty)
-			buildBytes = satEstimateAdd(buildBytes, buildWidth)
-			probeBytes = satEstimateAdd(probeBytes, probeWidth)
-			framedBytes = satEstimateAdd(framedBytes, satEstimateAdd(4, min64(buildWidth, probeWidth)))
-		}
-		addPlanUnit(&root, estimatorUnitHashBuild, satEstimateMul(right.root.rows, buildBytes))
-		addPlanUnit(&root, estimatorUnitHashProbe, satEstimateAdd(satEstimateMul(left.root.rows, probeBytes), satEstimateMul(rows, framedBytes)))
-		invocations = rows
-	}
 	addPlanUnit(&root, estimatorUnitOperatorEval, satEstimateMul(estimatorOperatorNodes(on), invocations))
 	db.addExpressionSubqueries(&root, on, invocations, ctx)
 	return parentEstimatedPlan(root, left, right)
@@ -2918,6 +2953,10 @@ func (db *engine) estimateNWayJoinTree(sp *selectPlan, n int, ctx *estimateCTECt
 			fullLogicalRows = estimateSelectivity(selectivity, fullLogicalRows)
 		}
 	}
+	if step.hashJoin != nil {
+		fullRows, fullLogicalRows = db.capHashMatches(sp, n, step.hashJoin, outer.root, innerPerCall.root, fullRows, fullLogicalRows)
+	}
+	matches := fullRows
 	stepKind := joinCross
 	if len(step.onIndices) > 0 {
 		stepKind = joinInner
@@ -2982,17 +3021,9 @@ func (db *engine) estimateNWayJoinTree(sp *selectPlan, n int, ctx *estimateCTECt
 	root.rows, root.logicalRows = deliveredRows, fullLogicalRows
 	invocations := visitedPairs
 	if step.hashJoin != nil {
-		buildBytes, probeBytes, framedBytes := int64(0), int64(0), int64(0)
-		for _, key := range step.hashJoin.keys {
-			buildWidth := db.estimateHashWidth(sp, key.right, key.ty)
-			probeWidth := db.estimateHashWidth(sp, key.left, key.ty)
-			buildBytes = satEstimateAdd(buildBytes, buildWidth)
-			probeBytes = satEstimateAdd(probeBytes, probeWidth)
-			framedBytes = satEstimateAdd(framedBytes, satEstimateAdd(4, min64(buildWidth, probeWidth)))
-		}
-		addPlanUnit(&root, estimatorUnitHashBuild, satEstimateMul(innerPerCall.root.rows, buildBytes))
-		addPlanUnit(&root, estimatorUnitHashProbe, satEstimateAdd(satEstimateMul(outerCalls, probeBytes), satEstimateMul(deliveredRows, framedBytes)))
-		invocations = deliveredRows
+		// LEFT adds unmatched rows, while a streaming INNER prefix can stop early.
+		invocations = min64(matches, deliveredRows)
+		db.addHashJoinUnits(&root, sp, step.hashJoin, innerPerCall.root.rows, outerCalls, invocations)
 	}
 	onNodes := int64(0)
 	for _, onIndex := range step.onIndices {
@@ -3021,10 +3052,18 @@ func (db *engine) estimateTwoRelationJoin(sp *selectPlan, ctx *estimateCTECtx) e
 	join := sp.joins[0]
 	on := sp.joinOn(0)
 	fullRows, fullLogicalRows := db.joinEstimatedRows(
-		sp, join.kind, on, fullPairs, fullLogicalPairs,
+		sp, joinInner, on, fullPairs, fullLogicalPairs,
 		outer.root.rows, innerPerCall.root.rows, boundByOuter,
 	)
 
+	if sp.phys.hashJoin != nil {
+		fullRows, fullLogicalRows = db.capHashMatches(sp, 2, sp.phys.hashJoin, outer.root, innerPerCall.root, fullRows, fullLogicalRows)
+	}
+	matches := fullRows
+	if join.kind == joinLeft {
+		fullRows = max64(fullRows, outer.root.rows)
+		fullLogicalRows = max64(fullLogicalRows, outer.root.logicalRows)
+	}
 	outerCalls := outer.root.rows
 	deliveredRows := fullRows
 	if sp.phys.joinPkOrdered && sp.limit != nil {
@@ -3067,19 +3106,9 @@ func (db *engine) estimateTwoRelationJoin(sp *selectPlan, ctx *estimateCTECtx) e
 	root.rows, root.logicalRows = deliveredRows, fullLogicalRows
 	invocations := visitedPairs
 	if sp.phys.hashJoin != nil {
-		buildBytes, probeBytes, framedBytes := int64(0), int64(0), int64(0)
-		for _, key := range sp.phys.hashJoin.keys {
-			buildWidth := db.estimateHashWidth(sp, key.right, key.ty)
-			probeWidth := db.estimateHashWidth(sp, key.left, key.ty)
-			buildBytes = satEstimateAdd(buildBytes, buildWidth)
-			probeBytes = satEstimateAdd(probeBytes, probeWidth)
-			framedBytes = satEstimateAdd(framedBytes, satEstimateAdd(4, min64(buildWidth, probeWidth)))
-		}
-		addPlanUnit(&root, estimatorUnitHashBuild, satEstimateMul(innerPerCall.root.rows, buildBytes))
-		addPlanUnit(&root, estimatorUnitHashProbe, satEstimateAdd(
-			satEstimateMul(outerCalls, probeBytes), satEstimateMul(deliveredRows, framedBytes),
-		))
-		invocations = deliveredRows
+		// LEFT adds unmatched rows, while a streaming INNER prefix can stop early.
+		invocations = min64(matches, deliveredRows)
+		db.addHashJoinUnits(&root, sp, sp.phys.hashJoin, innerPerCall.root.rows, outerCalls, invocations)
 	}
 	addPlanUnit(&root, estimatorUnitOperatorEval, satEstimateMul(estimatorOperatorNodes(on), invocations))
 	db.addExpressionSubqueries(&root, on, invocations, ctx)
@@ -3378,19 +3407,17 @@ func (db *engine) estimateSetOpPlan(sop *setOpPlan, ctx *estimateCTECtx) estimat
 }
 
 func (db *engine) estimateWithPlan(wp *withPlan, inherited *estimateCTECtx) estimatedPlan {
-	ctx := &estimateCTECtx{}
+	ctx := &estimateCTECtx{base: wp.inheritedLen}
 	if inherited != nil {
-		if wp.inheritedLen < 0 || wp.inheritedLen > len(inherited.bindings) {
+		ctx.base = min(inherited.base, wp.inheritedLen)
+		count := wp.inheritedLen - ctx.base
+		if count > len(inherited.bodies) {
 			panic("invalid inherited CTE estimate prefix")
 		}
-		ctx.bindings = append(ctx.bindings, inherited.bindings[:wp.inheritedLen]...)
-		ctx.modes = append(ctx.modes, inherited.modes[:wp.inheritedLen]...)
-		ctx.bodies = append(ctx.bodies, inherited.bodies[:wp.inheritedLen]...)
-	} else if wp.inheritedLen != 0 {
-		panic("missing inherited CTE estimate context")
+		ctx.modes = append(ctx.modes, inherited.modes[:count]...)
+		ctx.bodies = append(ctx.bodies, inherited.bodies[:count]...)
 	}
-	localBase := len(ctx.bindings)
-	ctx.bindings = append(ctx.bindings, wp.bindings...)
+	localBase := len(ctx.bodies)
 	ctx.modes = append(ctx.modes, wp.modes...)
 	ctx.bodies = append(ctx.bodies, make([]estimatedPlan, len(wp.bindings))...)
 	definitionNodes := make([]planEstimate, 0)
@@ -3630,7 +3657,7 @@ func (db *engine) estimateExplainWithDml(wq *withQuery) ([]planEstimate, error) 
 	if err != nil {
 		return nil, err
 	}
-	ctx := &estimateCTECtx{bindings: wp.bindings, modes: wp.modes, bodies: make([]estimatedPlan, len(wp.bindings))}
+	ctx := &estimateCTECtx{modes: wp.modes, bodies: make([]estimatedPlan, len(wp.bindings))}
 	definitionNodes := make([]planEstimate, 0)
 	var contribution planEstimate
 	for i, binding := range wp.bindings {
@@ -3652,7 +3679,7 @@ func (db *engine) estimateExplainWithDml(wq *withQuery) ([]planEstimate, error) 
 			contribution = addPlanEstimates(contribution, body.root)
 		}
 		definitionNodes = append(definitionNodes, cteEstimate)
-		if !binding.expanded {
+		if !binding.atReference {
 			definitionNodes = append(definitionNodes, body.nodes...)
 		}
 	}

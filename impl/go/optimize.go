@@ -263,6 +263,26 @@ func (plan *selectPlan) joinMayTrap() bool {
 func inventoryJoinScanCandidates(plan *selectPlan, rel scopeRel, db *engine) []scanCandidate {
 	candidates := inventoryScanCandidates(plan.accessPredicate(), rel, db)
 	return slices.DeleteFunc(candidates, func(c scanCandidate) bool {
+		// A WHERE that admits a NULL-extended row cannot justify hiding a
+		// real match. Keep partial-index proofs separate from ON (indexes.md §9.3).
+		if rel.nullable && plan.filter != nil && c.identity.indexName != "" {
+			for _, idx := range rel.table.Indexes {
+				if idx.Name != c.identity.indexName {
+					continue
+				}
+				if idx.Keys[0].Expr != nil {
+					return true
+				}
+				if idx.Predicate != nil {
+					ri := slices.IndexFunc(plan.rels, func(r planRel) bool { return r.offset == rel.offset && r.colCount > 0 })
+					on, _ := plan.pushedFilter(ri)
+					if on != nil && !db.partialIndexImplied(on, rel.table, rel.offset, idx) {
+						return true
+					}
+				}
+				break
+			}
+		}
 		return c.bound != nil && c.bound.gist != nil &&
 			slices.ContainsFunc(c.bound.gist.comps, func(comp gistComp) bool { return comp.host != nil }) &&
 			plan.joinMayTrap()
@@ -459,25 +479,31 @@ func compareScanIdentity(a, b scanCandidateIdentity) int {
 	return bytes.Compare([]byte(a.indexName), []byte(b.indexName))
 }
 
-// ruleCostedTwoRelationJoin is P7's exhaustive two-base INNER/CROSS search. Resolved logical slots
-// stay in source order; relationOrder controls only physical drive/build order.
+// A LEFT edge or a non-base driver fixes the orientation, but its staged probe still
+// competes with building the inner once. Only two base INNER/CROSS inputs may swap.
 func (db *engine) ruleCostedTwoRelationJoin(plan *selectPlan, rels []scopeRel) {
-	if len(rels) != 2 || len(plan.rels) != 2 || len(plan.joins) != 1 ||
-		(plan.joins[0].kind != joinInner && plan.joins[0].kind != joinCross) {
+	if len(rels) != 2 || len(plan.rels) != 2 || len(plan.joins) != 1 {
 		return
 	}
-	for i := range plan.rels {
-		if plan.rels[i].lateral || plan.rels[i].srf != nil || plan.rels[i].cte != nil || plan.rels[i].derived != nil {
-			return
+	base := func(r planRel) bool {
+		return !r.lateral && r.srf == nil && r.cte == nil && r.derived == nil
+	}
+	orders := [][2]int{{0, 1}}
+	if base(plan.rels[0]) && base(plan.rels[1]) && (plan.joins[0].kind == joinInner || plan.joins[0].kind == joinCross) {
+		orders = append(orders, [2]int{1, 0})
+	} else if plan.phys.relINLBounds[1] == nil || plan.rels[0].lateral {
+		return
+	}
+	var ordinary [2][]scanCandidate
+	for i, rel := range plan.rels {
+		if base(rel) {
+			ordinary[i] = inventoryJoinScanCandidates(plan, rels[i], db)
+		} else {
+			ordinary[i] = []scanCandidate{scanCandidateForBound(nil, nil)}
 		}
 	}
-
-	ordinary := [2][]scanCandidate{
-		inventoryJoinScanCandidates(plan, rels[0], db),
-		inventoryJoinScanCandidates(plan, rels[1], db),
-	}
 	var candidates []twoRelationCandidate
-	for _, order := range [][2]int{{0, 1}, {1, 0}} {
+	for _, order := range orders {
 		outer, inner := order[0], order[1]
 		hash := buildHashJoinPlan(plan, rels, outer, inner)
 		for _, oc := range ordinary[outer] {
@@ -527,7 +553,11 @@ func (db *engine) ruleCostedTwoRelationJoin(plan *selectPlan, rels []scopeRel) {
 	for i, candidate := range candidates {
 		trial := *plan
 		trial.phys = plan.phys
-		trial.phys.relationOrder = []int{candidate.order[0], candidate.order[1]}
+		// An explicit two-input permutation selects the INNER-only executor.
+		// Fixed joins keep the authored executor, including LEFT null extension.
+		if len(orders) == 2 {
+			trial.phys.relationOrder = candidate.order[:]
+		}
 		trial.phys.relBounds = make([]*scanBound, 2)
 		trial.phys.relINLBounds = make([]*scanBound, 2)
 		trial.phys.relBounds[candidate.order[0]] = candidate.outerBound
@@ -544,7 +574,9 @@ func (db *engine) ruleCostedTwoRelationJoin(plan *selectPlan, rels []scopeRel) {
 		}
 	}
 	selected := candidates[winner]
-	plan.phys.relationOrder = []int{selected.order[0], selected.order[1]}
+	if len(orders) == 2 {
+		plan.phys.relationOrder = selected.order[:]
+	}
 	plan.phys.relBounds = make([]*scanBound, 2)
 	plan.phys.relINLBounds = make([]*scanBound, 2)
 	plan.phys.relBounds[selected.order[0]] = selected.outerBound
@@ -970,6 +1002,28 @@ func (db *engine) appendFixedJoinRelation(plan *selectPlan, rels []scopeRel, pre
 	}
 	state.satisfiesQueryOrder = false
 	db.refreshJoinSearchState(plan, rels, &state)
+	if access.inl {
+		// Preserve the original probe, including partial-index proofs using both ON
+		// and WHERE. Every alternative appends the same relation and authored edge.
+		hasHash := buildHashJoinPlanForOns(plan, rels, prefix.order, ordinal, []int{ordinal - 1}, true) != nil
+		for _, scan := range inventoryJoinScanCandidates(plan, rels[ordinal], db) {
+			for _, algorithm := range []joinAlgorithm{joinAlgorithmHash, joinAlgorithmNested} {
+				if algorithm == joinAlgorithmHash && !hasHash {
+					continue
+				}
+				candidate := cloneJoinSearchState(*prefix)
+				candidate.order = append(candidate.order, ordinal)
+				candidate.access = append(candidate.access, joinSearchAccess{identity: scan.identity, bound: scan.bound})
+				candidate.steps = append(candidate.steps, joinSearchStep{algorithm: algorithm, onIndices: []int{ordinal - 1}})
+				candidate.satisfiesQueryOrder = false
+				db.refreshJoinSearchState(plan, rels, &candidate)
+				if candidate.estimate.cost() < state.estimate.cost() ||
+					candidate.estimate.cost() == state.estimate.cost() && compareJoinSearchState(candidate, state) < 0 {
+					state = candidate
+				}
+			}
+		}
+	}
 	return state
 }
 
@@ -986,7 +1040,7 @@ func (db *engine) ruleCostedNWayJoin(plan *selectPlan, rels []scopeRel) {
 			break
 		}
 	}
-	if !hasIsland {
+	if !hasIsland && !slices.ContainsFunc(plan.phys.relINLBounds, func(b *scanBound) bool { return b != nil }) {
 		return
 	}
 	legacy := make([]joinSearchAccess, n)

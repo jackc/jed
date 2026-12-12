@@ -594,16 +594,13 @@ point-set/range intersection).
   `$N`, or outer column). A promoted `ARRAY[…]` is a source only once it folds to an array constant at
   plan time ([planner.md](planner.md) §3.7; `ARRAY[1::i32, 3::i32]` against an `i64` key does). An uncorrelated
   membership subquery is a source too — `key IN (SELECT …)` or `key = ANY(SELECT …)` whose single
-  column is of the key's type or a promoted integer/decimal one (an `IN`, which compares by byte
-  identity, only on a key with no collation; the float pair is an array-only promotion, so
-  `f64key IN (SELECT f32col)` does not bound — memory.md §5.4 *Folded membership lists* keys its lane
-  rule to the integer/decimal pairs): the fold runs it once before the scan opens, and its
-  value list is the array. One inside a derived-table, view, `LATERAL`, or statement-level CTE body
-  runs when the body's block is set up, before the body's scan opens, so that body's set reads its
-  values too (§ "Subqueries — Key-bound sources"); one inside a nested `WITH` node is not folded (§
-  "Subqueries — Where an uncorrelated subquery is not folded", a pin marked artifact), so it has no
-  values when the scan opens and its disjunct widens to every key; NOT IN and
-  a correlated subquery do not bound. A mutation plans over its already-folded `IN` list. At
+  column is of the key's type or one of the promoted types above, including the other float
+  width (an `IN`, which compares by byte identity, only on a key with no collation). The fold
+  runs it once before the scan opens, and its value list is the array. One inside a derived-table,
+  view, `LATERAL`, CTE or nested `WITH` body runs when the body's block is set up, before the
+  body's scan opens (§ "Subqueries — Key-bound sources"). A subquery reading a local CTE of
+  an enclosing nested `WITH` has no values when the scan opens, so its disjunct widens to every
+  key. NOT IN and a correlated subquery do not bound. A mutation plans over its already-folded `IN` list. At
   execution, the disjunct contributes **one point per element**, over all of a multidimensional array's elements in
   storage order; a NULL element, an element no key can equal, and a NULL or empty array contribute
   none. A promoted element is first converted to the key's type: an integer of another width is the
@@ -1555,7 +1552,10 @@ is pinned here because, with no reference implementation, the count is a cross-c
   left-deep AND of that relation's pushed conjuncts (each join's ON conjuncts in join order, then the
   WHERE's), cost-ordered as planner.md §3.0 states; a row it rejects reaches no ON, hash, residual, or row-account work. A
   **body-pushed** conjunct moved into a derived table's body is charged by the body's plan exactly as
-  if it had been written in the body's WHERE. Each join charges only its **residual ON** — the
+  if it had been written in the body's WHERE. A correlated LATERAL body incurs that work per
+  left row. A single-use query CTE expanded in a write's source or subquery likewise charges
+  the pushed body plan at its reference ([planner.md §3.4](planner.md)).
+  Each join charges only its **residual ON** — the
   left-deep AND of its remaining conjuncts, or the original ON when none moved, or nothing when all
   moved — over its candidate pairs. The WHERE **residual** — the left-deep AND of every unmoved
   conjunct in the WHERE's order, or the original WHERE when none moved — is charged per **surviving
@@ -1613,7 +1613,10 @@ richer residual. **Cost decision:** a costed hash candidate's residual ON charge
 `operator_eval` (and size-scaled units) on exact-key candidates only, as for the leaf gate; queries
 whose ON the wider gate newly admits may now select the hash form when the estimate prefers it
 (`aggregates/blocking_spill.test` 484 → 369).
-RIGHT/FULL and wider outer-join barrier steps also retain their fixed operator. Keys admit the
+RIGHT/FULL retain their fixed operator. A LEFT step or a join driven by a CTE, derived table or
+SRF with a legal index probe now compares that probe with nested loop and eligible hash in
+authored order, including fixed steps of a wider join. The winner pays its own existing units,
+so a hash build can replace repeated multi-leaf point descents. Keys admit the
 existing key-encodable scalars plus scalar-element arrays/ranges; composite and
 json/jsonb/jsonpath keys retain nested loop. Equality keys are selected in authored predicate and
 source-conjunct order, never map order.
@@ -2025,22 +2028,17 @@ reads a run `IN` / `= ANY` source as its value list. Every other uncorrelated su
 when the access path is chosen, so the estimate treats it as an unknown value, as a `SELECT`'s
 does (planned before any subquery runs).
 
-**Where an uncorrelated subquery is not folded. Pin (artifact).** In these positions an uncorrelated
-subquery runs each time its node is evaluated, charging one `operator_eval` plus its full cost each
-time, exactly as a correlated one does (the second formula, with every `cost(s | r)` equal):
+**Where an uncorrelated subquery is not folded. Pin.** A subquery that reads a local CTE of an
+enclosing nested `WITH` ([cte.md §7](cte.md)) runs each time its node is evaluated, charging one
+`operator_eval` plus its full cost each time, exactly as a correlated one does. The CTE's rows
+may change each time the `WITH` runs. This check covers references anywhere in the subquery,
+including deeper subqueries, derived tables and CTE definitions. It uses the resolved binding,
+so a shadowing CTE declared inside the subquery itself does not count.
 
-- anywhere inside a nested `WITH` node (cte.md §7 — any `WITH` but the statement's own leading one):
-  its CTE bodies and its body, including a derived table or view reference inside them. Such a
-  subquery runs with that body, once for each body row that reaches it, each time the body runs. An
-  uncorrelated `IN` / `= ANY` subquery there still serves as a key source for the body's scan, but
-  has no values when the scan opens, so its disjunct widens to every key (§ "Bounded scan / OR /
-  IN-list").
-
-A subquery there may read one of the node's CTEs, whose rows change with each run of the node when a
-CTE body is correlated (cte.md §7); folding it once would freeze the first run's rows. The less
-accidental behavior folds every globally uncorrelated subquery that reads none of a nested node's
-CTEs, which needs a per-subquery CTE-dependency test. `subquery/fold_bodies.test` pins both the
-folded bodies and this position.
+Check each subquery separately. An independent one inside the same expression, the nested
+`WITH` body or any of its CTE bodies folds once for the statement. It can read a statement-level
+CTE. Its key-bound sources run at block setup, and every other folded subquery runs on first use
+(`subquery/fold_bodies.test`).
 
 A **row-valued** subquery (grammar.md §26 "Row-valued subqueries" — a row constructor on the left)
 costs exactly as its single-column form: packaging each body row into an anonymous composite is

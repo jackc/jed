@@ -146,7 +146,15 @@ func nodeTrapClass(e *rExpr) trapClass {
 		// A composite cast records trapNone only for host → text (resolve.go castToText); every
 		// other one keeps the zero trapMay.
 		return e.trap
+	case reRegexFunc:
+		if e.rxFunc == rxLike && regexLikeProven(e) {
+			return trapNone
+		}
+		return trapMay
 	case reScalarFunc, reCasing:
+		if e.kind == reScalarFunc && e.sfunc == sfSubstr && substringLengthProven(e.sargs) {
+			return trapNone
+		}
 		return functionTrapClass(e)
 	case reArith:
 		// Integer / and % trap only on a zero divisor (22012) and on MIN / -1 (22003): a plan-time
@@ -235,6 +243,77 @@ func integerDivisorProven(d *rExpr) bool {
 	return v != nil && v.kind == reConstInt && v.cInt != 0 && v.cInt != -1
 }
 
+// Both the text and bytea windows trap only on a negative length.
+func substringLengthProven(args []*rExpr) bool {
+	if len(args) == 2 {
+		return true
+	}
+	n := estimatorValue(args[2])
+	return n != nil && (n.kind == reConstNull || n.kind == reConstInt && n.cInt >= 0)
+}
+
+// regexp_like is strict. Its only accepted flag is i (including repeats), and
+// the case-insensitive proof needs a program compiled under the actual Environment.
+func regexLikeProven(e *rExpr) bool {
+	p := e.sargs[1]
+	insensitive := false
+	if len(e.sargs) == 3 {
+		f := estimatorValue(e.sargs[2])
+		if f == nil {
+			return false
+		}
+		if f.kind == reConstNull || estimatorIsNull(p) {
+			return true
+		}
+		if f.kind != reConstText {
+			return false
+		}
+		for _, c := range f.cText {
+			if c != 'i' {
+				return false
+			}
+		}
+		insensitive = f.cText != ""
+	}
+	return regexPatternProven(e.rxProgram != nil, p, insensitive, false)
+}
+
+// SIMILAR TO with a bound pattern or ESCAPE retains its translation call.
+// Only literal operands qualify. Check both the translation and the dot-all
+// program without replacing either operation in the execution tree.
+func similarTranslationProven(args []*rExpr) bool {
+	p := estimatorValue(args[0])
+	if p == nil {
+		return false
+	}
+	var escape *string
+	if len(args) == 2 {
+		e := estimatorValue(args[1])
+		if e == nil {
+			return false
+		}
+		if e.kind == reConstNull {
+			return true
+		}
+		if e.kind != reConstText {
+			return false
+		}
+		escape = &e.cText
+	}
+	if p.kind == reConstNull {
+		return true
+	}
+	if p.kind != reConstText {
+		return false
+	}
+	translated, err := similarToEscape(p.cText, escape)
+	if err != nil {
+		return false
+	}
+	_, err = compileSimilar(translated)
+	return err == nil
+}
+
 // regexPatternProven is the plan-time regex pattern proof (planner.md §3.5): a match traps only
 // when its pattern fails to compile (2201B, 54001). A constant pattern was compiled at resolve
 // (precompiled); a case-sensitive parameter pattern is compiled from its value read through the
@@ -243,7 +322,10 @@ func integerDivisorProven(d *rExpr) bool {
 // compile).
 func regexPatternProven(precompiled bool, p *rExpr, insensitive, similar bool) bool {
 	if precompiled {
-		return true
+		return p.kind == reConstText
+	}
+	if similar && p.kind == reScalarFunc && p.sfunc == sfSimilarToEscape {
+		return similarTranslationProven(p.sargs)
 	}
 	if !estimatorLiteral(p) {
 		return false

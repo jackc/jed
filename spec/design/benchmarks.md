@@ -8,7 +8,9 @@ throughput** benchmarks (the `concurrent_read` kind, §8.1). Rule-based access-p
 scratch workloads including `composite_pk_lookup`, `interval_set_pk`, `any_array_pk` (`key =
 ANY(array)` point sets) with `any_array_pk_promoted` (a correlated `integer[]` against a `bigint` key),
 `any_array_pk_param` / `composite_pk_any_param` (a bound `bigint[]` parameter), `any_or_leaf_pk`,
-`subquery_in_pk`, `inl_any_array`, `inl_tuple_set`, `index_tuple_text`,
+`subquery_in_pk`, `subquery_in_float_pk` (double precision picks against a real key),
+`nested_with_scalar_subquery` (one independent aggregate inside a nested `WITH` body),
+`inl_any_array`, `inl_tuple_set`, `index_tuple_text`,
 `composite_pk_any` (composite-PK tuple sets), `index_tuple_any` (multi-column index tuple sets), and `bounded_index_limit`; P6b adds `order_only_index_limit` and `gist_range_select` while reusing
 `gin_contains` and `interval_set_pk` for its cross-method matrix. `join_inl_topn` covers the
 combined join rule, while P7 adds the reversed-source-order
@@ -2401,6 +2403,33 @@ contains 247–248 vs 246–248 µs, text 204–222 vs 223–228 µs). Every ans
 cores, builds and rounds.
 
 ### Cost as a plan input follow-ons
+
+#### Join selection, subqueries and predicate proofs
+
+These eight scratch benchmarks ran sequentially against `75c6c26fe` and the planner changes
+on the same host. Each column gives mean time per operation in milliseconds, before → after.
+Both harnesses used the same warmups and iteration counts in both runs. `mise run bench:diff`
+matched the workload fingerprints and all 16 result checksums. This is one local sample.
+
+| Workload | Go (ms) | TypeScript (ms) |
+|---|---:|---:|
+| `join_costed_left_pk` | 6.62 → 4.52 | 26.39 → 21.18 |
+| `join_hash_unique_pk` | 48.97 → 29.06 | 169.67 → 145.31 |
+| `subquery_in_float_pk` | 1.24 → 0.050 | 3.25 → 0.375 |
+| `nested_with_scalar_subquery` | 2.17 → 0.254 | 4.00 → 0.473 |
+| `dml_cte_pushdown_pk` | 3.65 → 2.20 | 5.89 → 3.33 |
+| `lateral_pushdown_pk` | 5.08 → 0.021 | 11.16 → 0.273 |
+| `safe_conjunct_text_join` | 2.91 → 0.515 | 7.39 → 1.42 |
+| `constant_folding_instants` | 2.01 → 1.54 | 4.52 → 2.36 |
+
+`join_hash_unique_pk` probes 3,000 primary keys from 50,000 rows without ANALYZE. The
+primary key caps the estimate at 50,000 matches. EXPLAIN ANALYZE measured 1,950,028 units
+for the old index nested loop and 1,227,031 for the selected hash join, exactly its estimate.
+`join_costed_left_pk` preserves 1,500 unmatched probes out of 7,500. Its estimate of
+207,009 exceeds the metered 187,509 by the 1,500 predicted hits that did not materialize,
+at 12 framed key bytes and one ON check each.
+
+#### Point lookups and one-leaf descents
 
 Four lanes cover the follow-on slices (cost.md §3, estimator.md §8.1).
 `any_array_f32_on_f64_pk` probes eight widened points of a 100k-row `double precision` key through

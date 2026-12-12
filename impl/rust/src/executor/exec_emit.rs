@@ -1724,7 +1724,7 @@ impl Engine {
         r
     }
 
-    /// Fold every query CTE body of a statement-level `WITH` (and each recursive term) as a deferred
+    /// Fold every query CTE body of a `WITH` (and each recursive term) as a deferred
     /// body (`fold_uncorrelated_deferred`).
     pub(crate) fn fold_uncorrelated_in_bindings(
         &self,
@@ -1840,12 +1840,11 @@ impl Engine {
                 }
                 Ok(())
             }
-            // A nested `WITH` body is not folded here against only the enclosing `ctes` — its inner
-            // subqueries reference a child context (inherited prefix + local bindings) assembled
-            // only when the node runs, so they are left to the evaluator, like a derived table body
-            // (spec/design/cte.md §7). The whole nested-WITH subquery is itself folded by the caller
-            // if it is uncorrelated (executed once via `exec_with_plan`).
-            QueryPlan::With(_) => Ok(()),
+            // Defer key sources until the node's block opens in its own CTE context (cte.md §7).
+            QueryPlan::With(wp) => {
+                self.fold_uncorrelated_in_bindings(&mut wp.bindings, bound)?;
+                self.fold_uncorrelated_deferred(&mut wp.body, bound, ctes, cost)
+            }
         }
     }
 
@@ -1978,7 +1977,13 @@ impl Engine {
             // Bottom-up: fold within this subquery's own sub-plan (and its IN lhs) first, so a
             // globally-uncorrelated subquery nested inside it is already a constant before we run
             // it. Then leave it untouched if it is correlated (re-run per outer row at eval).
-            if let RExpr::Subquery { plan, lhs, .. } = e {
+            if let RExpr::Subquery {
+                plan,
+                lhs,
+                reads_nested_cte,
+                ..
+            } = e
+            {
                 if let Some(l) = lhs {
                     self.fold_uncorrelated_in_rexpr(l, bound, ctes, cost)?;
                 }
@@ -1990,7 +1995,8 @@ impl Engine {
                     profile.unsuppress_folded();
                 }
                 fold_result?;
-                if query_plan_references_outer(plan, 0) {
+                // The enclosing row or a nested CTE may change on each run.
+                if *reads_nested_cte || query_plan_references_outer(plan, 0) {
                     return Ok(());
                 }
             }
@@ -2006,6 +2012,7 @@ impl Engine {
                 points,
                 attempt_safe,
                 elem_cast,
+                ..
             } = taken
             else {
                 unreachable!("guarded by matches! above")

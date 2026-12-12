@@ -119,7 +119,9 @@ cross-core contract: a cast charges one `operator_eval` and shows in `EXPLAIN (V
 mixed-width comparison bounds a key like a same-width one, its source converted to the key's width
 exactly (an `f64` that is no `f32` equals no `f32` key; cost.md "Mixed-width floats"), and an `f64`
 constant that is exactly an `f32` beside an `f32` operand is narrowed to that `f32` at resolve (the
-same comparison). Pinned by `types/float_mixed_width.test`.
+same comparison). A single-column `IN (SELECT …)` or `= ANY (SELECT …)` point set uses the same
+exact conversions as an array of the other width. Pinned by `types/float_mixed_width.test` and
+`query/subquery_point_set.test`.
 
 **Everything below applies to each width** (the total order §3, the trap model §3, the kernel
 §5, the exact-sum aggregates §7, the functions §8, rendering §9), differing only by width:

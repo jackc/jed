@@ -4062,7 +4062,7 @@ fn specs_have_subquery(specs: &[IntervalSpec]) -> bool {
 
 /// An uncorrelated membership subquery whose value list is a key's point source once folded (cost.md
 /// §3 "OR / IN-list"): `key IN (SELECT …)` or `key = ANY(SELECT …)` with a single column of the key's
-/// type (or a promoted integer/decimal one), on the bare key column, or the folded `IN` list a
+/// type (or a point-promotable one), on the bare key column, or the folded `IN` list a
 /// mutation plans over. An IN compares by byte identity, so a collated key is left alone.
 fn subquery_point_source(
     e: &RExpr,
@@ -4206,20 +4206,16 @@ fn array_point_source(
 
 /// Whether `key = ANY(elem[])` over a key of type `key` and elements of a different type `elem`
 /// still reads as key points (cost.md §3 "OR / IN-list"): every element value either converts
-/// exactly to the key's type or equals no key value. That holds for integers of different widths
-/// and for an integer against a decimal in either direction.
+/// exactly to the key's type or equals no key value. That holds for integers of different widths,
+/// integers against decimals, and floats of different widths. A membership subquery uses the
+/// same rule as an array (memory.md §5.4).
 pub(crate) fn point_promotable(key: ScalarType, elem: ScalarType) -> bool {
+    if key.is_float() && elem.is_float() {
+        return key != elem;
+    }
     (key.is_integer() || key.is_decimal())
         && (elem.is_integer() || elem.is_decimal())
         && !(key.is_decimal() && elem.is_decimal())
-}
-
-/// [`point_promotable`] for the array form `key = ANY(elem[])` only: it adds the float pair (an
-/// `f32[]` against an `f64` key, or an `f64[]` against an `f32` key), whose every element widens or
-/// narrows exactly to the key's type or equals no key value. A membership subquery keeps the
-/// integer/decimal rule (memory.md §5.4 *Folded membership lists*).
-pub(crate) fn array_point_promotable(key: ScalarType, elem: ScalarType) -> bool {
-    point_promotable(key, elem) || (key.is_float() && elem.is_float() && key != elem)
 }
 
 /// Convert an element value of a `key = ANY(array)` to the key's type (cost.md §3 "OR / IN-list").

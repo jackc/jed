@@ -2101,7 +2101,20 @@ func planSubquery(s *scope, inner queryExpr, ag *aggCtx, params *paramTypes) (qu
 	params.attemptUnsafe = false
 	// A subquery inherits the enclosing scope's CTE bindings directly (cte.md §2): a CTE is
 	// visible inside a nested subquery without counting as a correlation level.
+	// Only count the nested bindings visible on entry. Planning bumps their counters even
+	// for references in deeper bodies, but a shadowing definition has its own counter.
+	nestedRefs := func() int {
+		total := 0
+		for _, cte := range s.ctes {
+			if cte.nested {
+				total += cte.refs
+			}
+		}
+		return total
+	}
+	before := nestedRefs()
 	plan, err := s.catalog.planQuery(inner, s, s.ctes, params)
+	plan.readsNestedCTE = nestedRefs() != before
 	params.lastSubqueryAttemptSafe = !params.attemptUnsafe
 	params.attemptUnsafe = params.attemptUnsafe || outerUnsafe
 	return plan, err

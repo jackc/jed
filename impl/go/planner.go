@@ -162,8 +162,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			joinLateral := false
 			//   A query body is first planned as a SHAPE (planner.md §3.2): stage 2 needs only its output
 			// columns and pushability, and the body is planned for real once stage 2 knows what it pushes
-			// into it. A correlated LATERAL body takes no pushdown, so it is planned for real right away,
-			// against the same prefix scope.
+			// into it. A correlated LATERAL body uses the same prefix scope on both passes.
 			var plan queryPlan
 			standIn, isStandIn := queryPlan{}, false
 			if isolated[i] != nil && shaping {
@@ -195,7 +194,8 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				// The relations to the join's left, for a hint (error-fields.md §11.8).
 				err := db.withUnseenFrame(buildUnseenFrame(tableRefs, sel.Joins, rels, subRels, i, fence), func() error {
 					return db.planBodyFirst(true, func() error {
-						_, perr := db.planQuery(*tref.Subquery, fence, ctes, ptypes)
+						p, perr := db.planQuery(*tref.Subquery, fence, ctes, ptypes)
+						plan = p
 						return perr
 					})
 				})
@@ -203,26 +203,23 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 					return nil, err
 				}
 				joinLateral = prefix.lateralHit
-				againParent := parent
-				if joinLateral {
-					againParent = fence
-				}
-				err = db.withUnseenFrame(buildUnseenFrame(tableRefs, sel.Joins, rels, subRels, i, againParent), func() error {
-					return db.planAgain(ctes, func() error {
-						if joinLateral {
-							p, perr := db.planQuery(*tref.Subquery, fence, ctes, ptypes)
-							plan = p
-							return perr
-						}
-						return db.planBodyFirst(shapeBodies, func() error {
-							p, perr := db.planQuery(*tref.Subquery, parent, ctes, ptypes)
-							plan = p
-							return perr
+				if !joinLateral || !shapeBodies && !shaping {
+					againParent := parent
+					if joinLateral {
+						againParent = fence
+					}
+					err = db.withUnseenFrame(buildUnseenFrame(tableRefs, sel.Joins, rels, subRels, i, againParent), func() error {
+						return db.planAgain(ctes, func() error {
+							return db.planBodyFirst(shapeBodies, func() error {
+								p, perr := db.planQuery(*tref.Subquery, againParent, ctes, ptypes)
+								plan = p
+								return perr
+							})
 						})
 					})
-				})
-				if err != nil {
-					return nil, err
+					if err != nil {
+						return nil, err
+					}
 				}
 			} else if tref.Subquery != nil {
 				err := db.withUnseenFrame(bodyFrame(), func() error {
@@ -243,15 +240,6 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 							plan = p
 							return perr
 						})
-					})
-					if err != nil {
-						return nil, err
-					}
-				} else if shapeBodies && lateralEligible && queryPlanReferencesOuter(&plan, 0) {
-					err := db.planAgain(ctes, func() error {
-						p, perr := db.planQuery(*tref.Subquery, bodyParent, ctes, ptypes)
-						plan = p
-						return perr
 					})
 					if err != nil {
 						return nil, err
@@ -279,7 +267,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				}
 			}
 			lateralFlags[i] = joinLateral || (lateralEligible && !detached && queryPlanReferencesOuter(&plan, 0))
-			shaped[i] = shapeBodies && tref.Subquery != nil && !lateralFlags[i]
+			shaped[i] = shapeBodies && tref.Subquery != nil
 			label := ""
 			if tref.Alias != nil {
 				label = *tref.Alias
@@ -1482,6 +1470,15 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	planRels := make([]planRel, len(s.rels))
 	for i, rel := range s.rels {
 		planRels[i] = planRel{tableName: rel.table.Name, db: rel.db, offset: rel.offset, colCount: len(rel.table.Columns), srf: srfPlans[i], cte: rel.cte, derived: derivedPlans[i], lateral: lateralFlags[i]}
+		if !shaping && rel.cte != nil && derivedPlans[i] == nil {
+			if b := ctes[*rel.cte]; !b.isDml() {
+				if b.selectionRows == nil {
+					rows := db.estimateQueryPlan(b.plan, nil).root.rows
+					b.selectionRows = &rows
+				}
+				planRels[i].cteRows = *b.selectionRows
+			}
+		}
 	}
 	planLimit, planOffset, err := db.resolveRowCounts(sel.Limit, sel.Offset, ptypes)
 	if err != nil {
@@ -1509,7 +1506,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	if shaping {
 		return plan, nil
 	}
-	if err := db.planDerivedBodies(plan, tableRefs, isolated, shaped, cteBodies, parent, lateralParentScope, ctes, ptypes); err != nil {
+	if err := db.planDerivedBodies(plan, tableRefs, isolated, shaped, cteBodies, s, lateralParentScope, ctes, ptypes); err != nil {
 		return nil, err
 	}
 	//
@@ -1578,11 +1575,19 @@ func (db *engine) withoutCteExpansion(f func() error) error {
 // WHERE, so its own rewrite and access-path selection see them; any other body is planned as written.
 // A CTE reference that plans its CTE's body (cteBodies, planner.md §3.4) plans it from the CTE's
 // syntax against the earlier bindings and no parent scope.
-func (db *engine) planDerivedBodies(plan *selectPlan, tableRefs []tableRef, isolated []*viewSite, shaped []bool, cteBodies []int, parent, lateralParent *scope, ctes []*cteBinding, ptypes *paramTypes) error {
+func (db *engine) planDerivedBodies(plan *selectPlan, tableRefs []tableRef, isolated []*viewSite, shaped []bool, cteBodies []int, outer, lateralParent *scope, ctes []*cteBinding, ptypes *paramTypes) error {
+	parent := outer.parent
 	var pushes [][]*rExpr
 	if plan.pushdown != nil {
 		pushes = plan.pushdown.bodyPushes
 		plan.pushdown.bodyPushes = nil
+	}
+	// A later RIGHT/FULL join can change whole-row resolution in an earlier prefix.
+	lastRight := -1
+	for k, j := range plan.joins {
+		if j.kind == joinRight || j.kind == joinFull {
+			lastRight = k
+		}
 	}
 	for i := range shaped {
 		if !shaped[i] {
@@ -1616,6 +1621,30 @@ func (db *engine) planDerivedBodies(plan *selectPlan, tableRefs []tableRef, isol
 			if ci := cteBodies[i]; ci >= 0 {
 				// An inlined CTE's body is planned against the bindings before it (planner.md §3.4).
 				body, rerr = replan(nil, ctes[:ci:ci])
+				return rerr
+			}
+			if plan.rels[i].lateral {
+				// Recreate the prefix used for the shape. A parenthesized join sees these
+				// siblings through its lateral fence only (grammar.md §15).
+				prefix := &scope{rels: outer.rels[:i], parent: lateralParent, catalog: db, allowSubquery: true, ctes: ctes, subRels: subRelsWithin(outer.subRels, 0, i-1), sharesParentLevel: parent != nil && parent.lateralView != nil}
+				if i <= lastRight {
+					// Undo later NULL extension up to the last RIGHT/FULL in the prefix.
+					prefix.rels = slices.Clone(prefix.rels)
+					for j := i - 1; j >= 0; j-- {
+						kind := joinCross
+						if j > 0 {
+							kind = plan.joins[j-1].kind
+						}
+						prefix.rels[j].nullable = kind == joinLeft || kind == joinFull
+						if kind == joinRight || kind == joinFull {
+							break
+						}
+					}
+				}
+				if !tableRefs[i].Lateral {
+					prefix = lateralFence(parent, prefix, db, ctes)
+				}
+				body, rerr = replan(prefix, ctes)
 				return rerr
 			}
 			if tableRefs[i].Lateral {

@@ -169,8 +169,7 @@ impl Engine {
                         // references (PostgreSQL). A VALUES body resolves its values the same way.
                         //   A query body is first planned as a SHAPE (planner.md §3.2): stage 2 needs only
                         // its output columns and pushability, and the body is planned for real once stage 2
-                        // knows what it pushes into it. A correlated LATERAL body takes no pushdown, so it is
-                        // planned for real right away, against the same prefix scope.
+                        // knows what it pushes into it. Both passes keep a LATERAL body's prefix scope.
                         let stand_in = match &view_items[i] {
                             Some((_, view_name, site)) if shaping => {
                                 self.view_site_base(*site)?;
@@ -224,12 +223,6 @@ impl Engine {
                                                         ptypes,
                                                     )
                                                 })
-                                            })?
-                                        } else if shape_bodies
-                                            && query_plan_references_outer(&shape, 0)
-                                        {
-                                            self.plan_again(ctes, || {
-                                                self.plan_query(body, Some(&prefix), ctes, ptypes)
                                             })?
                                         } else {
                                             shape
@@ -288,18 +281,22 @@ impl Engine {
                                         body_parent,
                                     ))
                                 };
-                                self.with_unseen_frame(unseen(Some(&fence)), || {
+                                let shape = self.with_unseen_frame(unseen(Some(&fence)), || {
                                     self.plan_body_first(true, || {
                                         self.plan_query(body, Some(&fence), ctes, ptypes)
                                     })
                                 })?;
                                 Ok(if prefix.lateral_hit.get() {
                                     join_lateral = true;
-                                    self.with_unseen_frame(unseen(Some(&fence)), || {
-                                        self.plan_again(ctes, || {
-                                            self.plan_query(body, Some(&fence), ctes, ptypes)
-                                        })
-                                    })?
+                                    if shape_bodies || shaping {
+                                        shape
+                                    } else {
+                                        self.with_unseen_frame(unseen(Some(&fence)), || {
+                                            self.plan_again(ctes, || {
+                                                self.plan_query(body, Some(&fence), ctes, ptypes)
+                                            })
+                                        })?
+                                    }
                                 } else {
                                     self.with_unseen_frame(unseen(parent), || {
                                         self.plan_again(ctes, || {
@@ -348,7 +345,7 @@ impl Engine {
                                 || (lateral_eligible
                                     && !detached
                                     && query_plan_references_outer(&plan, 0));
-                            shaped[i] = shape_bodies && tref.subquery.is_some() && !lateral;
+                            shaped[i] = shape_bodies && tref.subquery.is_some();
                             lateral_flags.push(lateral);
                             let label = tref.alias.clone().unwrap_or_default().to_string();
                             // A view keeps its stored column names as its whole-row field names,
@@ -640,6 +637,7 @@ impl Engine {
                                 if ctes[ci].at_reference
                                     && !shaping
                                     && !self.cte_expansion_off.get()
+                                    && !plan_params::part_typing()
                                     && !ctes[ci].expanded.get()
                                 {
                                     ctes[ci].expanded.set(true);
@@ -2141,6 +2139,19 @@ impl Engine {
                         col_count: r.table.columns.len(),
                         srf: srf_plans[i].take(),
                         cte: r.cte,
+                        cte_rows: match r.cte {
+                            Some(ci) if !shaping && derived_plans[i].is_none() => {
+                                match &ctes[ci].source {
+                                    CteSource::Query(body) => {
+                                        *ctes[ci].selection_rows.get_or_init(|| {
+                                            self.estimate_query_plan(body, None).root.rows
+                                        })
+                                    }
+                                    CteSource::Dml(_) => 0,
+                                }
+                            }
+                            _ => 0,
+                        },
                         derived: derived_plans[i].take().map(Box::new),
                         lateral: lateral_flags[i],
                     })
@@ -2197,6 +2208,9 @@ impl Engine {
                     &isolated,
                     &shaped,
                     &cte_bodies,
+                    &finalized,
+                    &synthetic,
+                    &group_subs,
                     parent,
                     lateral_parent,
                     ctes,
@@ -2284,8 +2298,11 @@ impl Engine {
         isolated: &[Option<ViewSite>],
         shaped: &[bool],
         cte_bodies: &[Option<usize>],
-        parent: Option<&Scope<'a>>,
-        lateral_parent: Option<&Scope<'a>>,
+        finalized: &'a [FinalRel<'a>],
+        synthetic: &'a [Box<Table>],
+        group_subs: &'a [GroupSubRel],
+        parent: Option<&'a Scope<'a>>,
+        lateral_parent: Option<&'a Scope<'a>>,
         ctes: &'a [&'a CteBinding],
         ptypes: &mut ParamTypes,
     ) -> Result<()> {
@@ -2315,7 +2332,7 @@ impl Engine {
                 .expect("a shaped relation has a planned body");
             // The pushed conjuncts were resolved against the body's output types (planner.md §3.6).
             let want = shape.column_types().to_vec();
-            let replan = |parent: Option<&Scope<'a>>, ctes: &'a [&'a CteBinding], ptypes| {
+            let replan = |parent: Option<&Scope<'_>>, ctes: &[&CteBinding], ptypes| {
                 if pushed.is_empty() {
                     self.plan_query(body_expr, parent, ctes, ptypes)
                 } else {
@@ -2331,6 +2348,38 @@ impl Engine {
                     self.in_view_body(site, || replan(None, &[], ptypes))
                 } else if let Some(ci) = cte_bodies[i] {
                     replan(None, &ctes[..ci], ptypes)
+                } else if plan.rels[i].lateral {
+                    // Only earlier relations and their inner labels belong to this prefix.
+                    // A parenthesized join sees them through its lateral fence (grammar.md §15).
+                    let mut prefix = build_prefix_scope(
+                        &finalized[..i],
+                        synthetic,
+                        &group_subs[..group_subs.partition_point(|sr| sr.rel < i)],
+                        lateral_parent,
+                        self,
+                        ctes,
+                        false,
+                        parent.is_some_and(|p| p.lateral_view.is_some()),
+                    );
+                    // Undo any later NULL extension for whole-row references, up to
+                    // the last RIGHT/FULL join inside the prefix itself.
+                    for (j, rel) in prefix.rels.iter_mut().enumerate().rev() {
+                        let kind = if j == 0 {
+                            JoinKind::Cross
+                        } else {
+                            plan.joins[j - 1].kind
+                        };
+                        rel.nullable = matches!(kind, JoinKind::Left | JoinKind::Full);
+                        if matches!(kind, JoinKind::Right | JoinKind::Full) {
+                            break;
+                        }
+                    }
+                    if from_items[i].lateral {
+                        replan(Some(&prefix), ctes, ptypes)
+                    } else {
+                        let fence = Scope::lateral_fence(parent, &prefix, self, ctes);
+                        replan(Some(&fence), ctes, ptypes)
+                    }
                 } else if from_items[i].lateral {
                     // A LATERAL body planned like any derived body (it correlates to no sibling)
                     // keeps the scope it was first planned against: inside a fenced parenthesized

@@ -114,8 +114,8 @@ CTE is planned and type-checked (its errors still surface) but **not executed**.
 The deterministic cost formula for both paths is specified in [cost.md](cost.md) §3 (the
 `cte_scan_row` unit for materialized buffer scans; inlined bodies charge their intrinsic cost).
 
-**Planned at its reference.** A single-reference inlined CTE whose one reference is in a query part
-(not a data-modifying one) and whose body is uncorrelated is planned **at that reference**, like a
+**Planned at its reference.** A single-reference inlined CTE with an uncorrelated body, including
+one read from a data-modifying part, is planned **at that reference**, like a
 derived table, so the referencing query's predicates can be pushed into its body ([planner.md](
 planner.md) §3.4). The decision is made from the static count when the `WITH` is planned; such a CTE is
 always inlined. Its rows are unchanged — it was inlined either way — and its cost changes only by the
@@ -202,7 +202,9 @@ Consequently, an enclosing CTE is visible in every inner CTE body and in the inn
 an inner CTE of the same name is declared. That inner declaration shadows the inherited binding for
 later inner CTEs and the main query, but not for its **own** non-recursive body: because a binding is
 not in scope for itself (§2), the body still resolves the inherited binding (or a base table if none
-exists). This matches PostgreSQL. The nested list otherwise retains the full §2/§3 machinery
+exists). In a nested `WITH RECURSIVE`, all names in that list shadow inherited names from
+the start, including forward references ([recursive-cte.md §3](recursive-cte.md)). This
+matches PostgreSQL. The nested list otherwise retains the full §2/§3 machinery
 (duplicate name `42712` within that list, self/forward reference `42P01`, the column-rename list,
 `[NOT] MATERIALIZED`, and `WITH RECURSIVE`). The child bindings remain invisible outside the nested
 query.
@@ -239,6 +241,11 @@ and its body always runs in that frame — including an inlined body reached fro
 deeper (inside a subquery of the node's body, or a later CTE body), so its outer references still name
 the node's enclosing levels. Recursive bodies (anchor and recursive term) may correlate the same way.
 No new cost unit: the cost is the ordinary per-outer-row sum of the node's runs (cost.md §3).
+
+An uncorrelated subquery inside a nested `WITH` can still read different rows on successive
+runs if it references a local CTE. Such a subquery runs on every evaluation. A subquery
+independent of all enclosing nested bindings and outer rows runs once on first use across
+the statement, including inside a CTE definition ([cost.md §3, Subqueries](cost.md)).
 
 **Data-modifying CTEs stay top-level only.** A nested `WITH` whose CTE body is an
 `INSERT`/`UPDATE`/`DELETE` is rejected `0A000` (`is only supported at the top level`) — this

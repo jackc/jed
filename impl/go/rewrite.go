@@ -117,7 +117,7 @@ func rewriteWhere(plan *selectPlan) {
 	// into a body-pushable derived body when every referenced output is a bare body column, else
 	// a scan pushdown when the SELECT has another relation to join, else nothing.
 	target := func(c *rExpr, ri int) (pushedConjunct, bool) {
-		if plan.rels[ri].lateral || !pushdownSafe(c) {
+		if !pushdownSafe(c) {
 			return pushedConjunct{}, false
 		}
 		// A conjunct that may separate equal values moves only into a body that matches no rows
@@ -127,7 +127,8 @@ func rewriteWhere(plan *selectPlan) {
 				return pushedConjunct{expr: moved, ri: ri, body: true}, true
 			}
 		}
-		if len(plan.rels) < 2 {
+		// A dependent join reruns the body for each left row. It has no separate scan filter.
+		if plan.rels[ri].lateral || len(plan.rels) < 2 {
 			return pushedConjunct{}, false
 		}
 		return pushedConjunct{expr: c, ri: ri}, true
@@ -239,10 +240,10 @@ func markJoinNullable(nullable []bool, kind joinKind, k int) {
 }
 
 // bodyPushable returns a derived relation's body when conjuncts may move into it (planner.md §3.2):
-// a non-lateral body that is a body-pushable SELECT or a set operation of them. nil otherwise (any
+// a body-pushable SELECT or a set operation of them. nil otherwise (any
 // other relation, or a VALUES / nested WITH body).
 func bodyPushable(rel planRel) *queryPlan {
-	if rel.derived == nil || rel.lateral || !queryBodyPushable(rel.derived) {
+	if rel.derived == nil || !queryBodyPushable(rel.derived) {
 		return nil
 	}
 	return rel.derived
@@ -528,7 +529,7 @@ func pushdownSafe(e *rExpr) bool {
 	case reLike:
 		return nonTrapping(e.lhs) && likePatternProven(e.rhs)
 	case reRegex:
-		return nonTrapping(e.lhs) && nonTrapping(e.rhs) &&
+		return nonTrapping(e.lhs) &&
 			regexPatternProven(e.rxProgram != nil, e.rhs, e.insensitive, e.rxSimilar)
 	default:
 		return nonTrapping(e)

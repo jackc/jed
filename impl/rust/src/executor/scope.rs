@@ -336,6 +336,10 @@ impl<'a> Scope<'a> {
 /// the reference was never expanded. `expanded` records that the reference was: a binding is
 /// expanded at most once per statement, and an expanded binding is always inlined.
 pub(crate) struct CteBinding {
+    /// Compute the population at most once while selecting plans for references.
+    pub(crate) selection_rows: std::cell::OnceCell<i64>,
+    /// Declared by a nested WITH, whose rows can change on each execution.
+    pub(crate) nested: bool,
     pub(crate) name: String,
     pub(crate) table: Box<Table>,
     pub(crate) source: CteSource,
@@ -362,7 +366,7 @@ pub(crate) enum CtePrimary<'q> {
 /// What the `cte_refs_*` walkers do at each plain relation reference they reach: it receives the
 /// referenced name and returns that reference's contribution to the walk's count. Two visitors
 /// exist — the single-name counter behind [`count_self_refs_query`] / [`count_cte_refs_dml`], and
-/// the per-name tally behind [`CteRefTally`], which the WITH planner uses so a list of n CTEs is
+/// the per-name tally behind [`cte_inline_candidates`], which the WITH planner uses so a list of n CTEs is
 /// counted in O(total size), not O(n × size) — one walk per body, not one per (body, name). The
 /// `shadowed` slice carries the names a nested WITH's inner CTEs shadow for its later bodies and its
 /// main query (cte.md §7): a reference to such a name there is not a reference to the outer CTE.
@@ -383,103 +387,41 @@ pub(crate) fn count_cte_refs_dml(body: &CteBody, name: &str) -> usize {
 /// Every plain relation reference a walk reaches, tallied by name.
 pub(crate) type CteRefCounts = HashMap<String, usize>;
 
-pub(crate) fn tally_cte_refs(body: &CteBody) -> CteRefCounts {
-    let mut counts = CteRefCounts::new();
-    cte_refs_dml(body, &[], &mut |r| {
+fn tally_into(counts: &mut CteRefCounts) -> impl FnMut(&str) -> usize + '_ {
+    move |r| {
         *counts.entry(r.to_string()).or_insert(0) += 1;
         0
-    });
-    counts
+    }
 }
 
-/// The static reference count of every CTE in one `WITH` list, computed in one walk per part
-/// (planner.md §3.4). The candidate question — for the CTE at `ci`, how often do the LATER bodies
-/// and the primary name it — answered with a per-name walk over the remaining list is O(n²) in the
-/// number of CTEs (20 000 CTEs took a minute of unmetered planning). The tally walks each body once,
-/// keeping its per-name counts, and answers in cursor order: before CTE `ci` is asked, the counts of
-/// bodies `0..=ci` are subtracted from the running totals, which then hold exactly the later bodies'
-/// and the primary's references — the same figures as the per-name walks, in O(total size). A
-/// data-modifying part's references count apart, because such a part is planned only when it runs,
-/// so a CTE it names is never inlined at its reference.
-pub(crate) struct CteRefTally {
-    /// References by query parts after the cursor + a query primary.
-    pub(crate) query: CteRefCounts,
-    /// References by data-modifying parts after the cursor + a data-modifying primary.
-    pub(crate) dml: CteRefCounts,
-    /// Per CTE body, its references by name.
-    pub(crate) bodies: Vec<CteRefCounts>,
-    /// The first body not yet subtracted.
-    pub(crate) next: usize,
-}
-
-impl CteRefTally {
-    /// Walks every CTE body and the primary (the query that owns the list) once.
-    pub(crate) fn new(ctes: &[Cte], primary: CtePrimary<'_>) -> CteRefTally {
-        let mut t = CteRefTally {
-            query: CteRefCounts::new(),
-            dml: CteRefCounts::new(),
-            bodies: Vec::with_capacity(ctes.len()),
-            next: 0,
-        };
-        for cte in ctes {
-            let counts = tally_cte_refs(&cte.body);
-            t.add(&counts, cte.body.is_data_modifying(), false);
-            t.bodies.push(counts);
-        }
-        let (counts, is_dml) = match primary {
-            CtePrimary::Body(b) => (tally_cte_refs(b), b.is_data_modifying()),
-            CtePrimary::Query(q) => {
-                let mut counts = CteRefCounts::new();
-                cte_refs_query(q, &[], &mut |r| {
-                    *counts.entry(r.to_string()).or_insert(0) += 1;
-                    0
-                });
-                (counts, false)
-            }
-        };
-        t.add(&counts, is_dml, false);
-        t
+/// Count the primary, then walk the bindings in reverse planning order (dependency order for WITH
+/// RECURSIVE, including forward references). Before counting a body, the tally holds exactly the
+/// references in the primary and later bodies (planner.md §3.4). One walk per part keeps this linear.
+pub(crate) fn cte_inline_candidates(
+    ctes: &[Cte],
+    order: &[usize],
+    primary: CtePrimary<'_>,
+) -> Vec<bool> {
+    let mut counts = CteRefCounts::new();
+    match primary {
+        CtePrimary::Body(b) => cte_refs_dml(b, &[], &mut tally_into(&mut counts)),
+        CtePrimary::Query(q) => cte_refs_query(q, &[], &mut tally_into(&mut counts)),
+    };
+    let mut candidates = vec![false; ctes.len()];
+    for &i in order.iter().rev() {
+        let cte = &ctes[i];
+        candidates[i] = counts.get(cte.name.as_str()) == Some(&1) && cte.materialized != Some(true);
+        cte_refs_dml(&cte.body, &[], &mut tally_into(&mut counts));
     }
-
-    /// Fold `counts` into (or, `subtract`, out of) the running totals.
-    pub(crate) fn add(&mut self, counts: &CteRefCounts, is_dml: bool, subtract: bool) {
-        let into = if is_dml {
-            &mut self.dml
-        } else {
-            &mut self.query
-        };
-        for (name, n) in counts {
-            let slot = into.entry(name.clone()).or_insert(0);
-            if subtract {
-                *slot -= n;
-            } else {
-                *slot += n;
-            }
-        }
-    }
-
-    /// Whether the CTE at `ci` may be inlined at its reference (planner.md §3.4): not
-    /// `MATERIALIZED`, and named exactly once by the later CTE bodies and the primary, by a query
-    /// part. The WITH planner asks in list order, so the cursor only ever moves forward.
-    pub(crate) fn candidate(&mut self, ctes: &[Cte], ci: usize) -> bool {
-        while self.next <= ci {
-            let counts = std::mem::take(&mut self.bodies[self.next]);
-            self.add(&counts, ctes[self.next].body.is_data_modifying(), true);
-            self.bodies[self.next] = counts;
-            self.next += 1;
-        }
-        let name = ctes[ci].name.as_str();
-        self.query.get(name).copied().unwrap_or(0) == 1
-            && self.dml.get(name).copied().unwrap_or(0) == 0
-            && ctes[ci].materialized != Some(true)
-    }
+    candidates
 }
 
 /// Add the references one NON-planned data-modifying part (a data-modifying CTE body, or a
 /// data-modifying primary) contributes to each binding it names (writable-cte.md §3), in one walk
 /// of the part (the WITH planner rejects a duplicate name, so a name has at most one binding).
 pub(crate) fn add_dml_cte_refs(bindings: &[CteBinding], body: &CteBody) {
-    let counts = tally_cte_refs(body);
+    let mut counts = CteRefCounts::new();
+    cte_refs_dml(body, &[], &mut tally_into(&mut counts));
     if counts.is_empty() {
         return;
     }

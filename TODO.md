@@ -167,23 +167,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] **Rust cached typed programs** — [proposal](spec/design/rust-expression-specialization.md).
   - [ ] **TS CSP-compatible specialization** — [proposal](spec/design/ts-expression-specialization.md).
 - [x] **Cost as a plan input.** → [estimator.md](spec/design/estimator.md), [statistics.md](spec/design/statistics.md), [explain.md](spec/design/explain.md)
-  - [ ] _follow-on:_ `f64key IN (SELECT f32col)` (and the reverse) still full-scans: a membership
-    subquery's point set keeps the same-width lane rule ([memory.md §5.4](spec/design/memory.md));
-    the `= ANY(array)` float pair is landed. _(size: S)_
-  - [ ] _follow-on:_ fold an uncorrelated subquery inside a nested `WITH` node's body once; it still
-    runs per evaluation of the node (cost.md "Where an uncorrelated subquery is not folded"). Needs a
-    per-subquery test that it reads none of the node's own CTEs. _(size: S)_
   - [ ] _follow-on:_ statistics quality — pattern selectivity, multi-column correlation, configurable
     targets, MCV-aware join skew, automatic analyze, facts for composite/array/json, GIN term
     statistics for `<@`, an element-count histogram for array `=`, and histogram interpolation for
     floats and `interval` ([statistics.md §6.2](spec/design/statistics.md)).
-  - [ ] _follow-on:_ broader physical search — costed outer/barrier shapes, bushy trees, adaptive
+  - [ ] _follow-on:_ broader physical search — reordering across outer joins, bushy trees, adaptive
     re-planning; each needs a bounded deterministic contract.
-  - [ ] _follow-on:_ cost the joins that still take an index nested loop unconditionally — a
-    derived table, `VALUES`, set-returning function, CTE or set operation as the outer side, and a
-    `LEFT JOIN` onto a PK. Since PK point descents into a multi-leaf inner charge `index_fetch`, each
-    probe of such an inner costs 32 more than a hash join or plain nested loop might. Compare them
-    with hash join / nested loop like a base-table join. _(size: M)_
   - [ ] _follow-on:_ price the binary search of a one-leaf PK descent. Such a descent charges no
     `index_fetch` (cost.md §3), so an index-nested-loop probe of a one-leaf inner meters 2 units
     (page + row) and beats a hash join on the estimate, yet the hash join measured 1.6× faster on
@@ -198,10 +187,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     estimate cannot flip it — the set already estimates fewer rows; the set loses on fetches. Needs
     a structural rows-per-prefix estimate for a composite key without statistics, or a dominance
     rule that does not hurt a large array (each tuple point is its own descent). _(size: M)_
-  - [ ] _follow-on:_ the hash join's estimate runs about 3× its metered charge (50,000 outer rows
-    into a 1,000-row PK inner: 4.2M estimated, 1.26M metered), so into a 3,000-row (multi-leaf) PK
-    inner the planner keeps the index nested loop (1.95M actual). Tighten the hash join's
-    build/probe estimate against its metered charge. _(size: S)_
 - [ ] **Parallel execution within a query** — scans, joins, aggregation and sorts across threads over
   the pinned snapshot, with results, cost and errors identical to serial execution
   ([determinism.md](spec/design/determinism.md)). Needs a thread-count options knob and a
@@ -211,18 +196,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     reference would plan its own copy of the body with its own pushed conjuncts, so planning work
     grows with references × body size; needs a specified planning-work bound (and a cost decision
     for the re-planned copies) before any core implements it. _(size: M)_
-  - [ ] _follow-on:_ push into a CTE referenced from a data-modifying part (`WITH c AS (SELECT …)
-    UPDATE t … FROM c WHERE c.k = 1`). A data-modifying part is planned only when it runs, after
-    the `WITH` has fixed each CTE's mode from the static reference count, so such a reference
-    disqualifies inlining (planner.md §3.4); the DML planners' FROM / USING references would have to
-    expand the body themselves, in all three cores. _(size: M)_
-  - [ ] _follow-on:_ push through a lateral relation (a conjunct on a `LATERAL (SELECT …)` output into
-    its body). The body must be re-planned against the prefix scope of the relations before it
-    (`plan_derived_bodies` / `planDerivedBodies` rebuild over `finalized[..i]`), in all three
-    planners. _(size: M)_
-  - [ ] _follow-on:_ more safe-conjunct proofs ([planner.md §3.5](spec/design/planner.md)): a regex
-    flag string or `SIMILAR TO … ESCAPE` pattern proven at plan time, and the remaining trapping
-    built-ins whose trap is value-provable (`substr` with a literal non-negative length, say).
 - [x] **Plan-time constant folding.** → [planner.md §3.7](spec/design/planner.md)
   - [ ] _decide (maintainer):_ fold the remaining immutable functions and regex matches. Folding runs
     under its own 10,000-unit meter, outside the statement's cost ceiling and scalar allowance, so a
@@ -241,8 +214,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     admitted (they are function-call or operator nodes the fold does not take) and range ops over
     `timestamptz` read the input zone; json needs an output-size bound like function calls.
     _(size: M)_
-  - [ ] _follow-on:_ fold a timestamptz subtree whose evaluation reads no zone (a comparison of two
-    instants, `tstz - tstz`); today every timestamptz value is outside the fold domain. _(size: S)_
   - [ ] _follow-on:_ CSE (each evaluation of a repeated subexpression charges today; a cost decision
     and a cross-core rule for which repeats are shared). _(size: L)_
   - [ ] _follow-on:_ elide a pushed recheck an access bound already guarantees (`id = 5` stays a

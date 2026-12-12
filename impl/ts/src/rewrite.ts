@@ -156,7 +156,7 @@ export function rewriteWhere(plan: SelectPlan): void {
   // into a body-pushable derived body when every referenced output is a bare body column, else
   // a scan pushdown when the SELECT has another relation to join, else nothing.
   const target = (c: RExpr, ri: number): PushedConjunct | null => {
-    if (plan.rels[ri]!.lateral === true || !pushdownSafe(c)) return null;
+    if (!pushdownSafe(c)) return null;
     const body = bodies[ri];
     // A conjunct that may separate equal values moves only into a body that matches no rows
     // (planner.md §3.2).
@@ -164,7 +164,8 @@ export function rewriteWhere(plan: SelectPlan): void {
       const moved = bodyConjunct(c, plan.rels[ri]!.offset, body);
       if (moved !== null) return { expr: moved, ri, body: true, on: false };
     }
-    if (plan.rels.length < 2) return null;
+    // A dependent join reruns the body for each left row. It has no separate scan filter.
+    if (plan.rels[ri]!.lateral === true || plan.rels.length < 2) return null;
     return { expr: c, ri, body: false, on: false };
   };
 
@@ -321,10 +322,10 @@ function markJoinNullable(nullable: boolean[], kind: JoinKind, k: number): void 
 }
 
 // bodyPushable returns a derived relation's body when conjuncts may move into it (planner.md §3.2):
-// a non-lateral body that is a body-pushable SELECT or a set operation of them. null otherwise (any
+// a body-pushable SELECT or a set operation of them. null otherwise (any
 // other relation, or a VALUES / nested WITH body).
 function bodyPushable(rel: PlanRel): QueryPlan | null {
-  if (rel.derived === undefined || rel.lateral === true || !queryBodyPushable(rel.derived)) {
+  if (rel.derived === undefined || !queryBodyPushable(rel.derived)) {
     return null;
   }
   return rel.derived;
@@ -448,6 +449,7 @@ function pushedChildren(e: RExpr): RExpr[] {
     case "compositeCast":
       return [e.operand];
     case "scalarFunc":
+    case "regexFunc":
     case "hostFunc":
       return e.args;
     case "casing":
@@ -477,6 +479,8 @@ function mapPushedColumns(e: RExpr, column: (col: RExpr & { kind: "column" }) =>
       return { ...e, lhs: map(e.lhs), rhs: map(e.rhs) };
     case "regex":
       return { ...e, lhs: map(e.lhs), rhs: map(e.rhs), compileCharged: false };
+    case "regexFunc":
+      return { ...e, args: e.args.map(map), compileCharged: false };
     case "not":
       return { kind: "not", operand: map(e.operand) };
     case "isNull":
@@ -612,7 +616,6 @@ export function pushdownSafe(e: RExpr): boolean {
     case "regex":
       return (
         nonTrapping(e.lhs) &&
-        nonTrapping(e.rhs) &&
         regexPatternProven(e.program !== null, e.rhs, e.insensitive, e.similar)
       );
     default:

@@ -145,7 +145,9 @@ cross-core cost and effect contract (CLAUDE.md §10) requires it:
 2. **Query CTEs** keep their [cte.md](cte.md) evaluation rule (inline a single-reference one,
    materialize a multi-reference / `MATERIALIZED` one), but every read they do is against the pin
    (§2) — so a query CTE cannot see a data-modifying CTE's table writes either. An **inlined** query
-   CTE runs in place when the primary executes; a **materialized** one runs in list order, after the
+   CTE runs in place when its consumer executes. An eligible single reference in a write's source
+   query or expression subquery takes the same predicate pushdown as a query primary
+   ([planner.md §3.4](planner.md)). A **materialized** one runs in list order, after the
    data-modifying CTEs in front of it have already run (the buffers a later body sees are complete).
 3. **The primary statement runs last**, against the same pin, and produces the statement's result
    (§4).

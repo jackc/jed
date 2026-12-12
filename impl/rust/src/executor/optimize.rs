@@ -42,6 +42,31 @@ fn inventory_join_scan_candidates<'a>(
 ) -> Vec<ScanCandidate<'a>> {
     let mut candidates = inventory_scan_candidates(plan.filter.access(), rel, catalog);
     candidates.retain(|c| {
+        // A WHERE that admits a NULL-extended row cannot justify hiding a
+        // real match. Keep partial-index proofs separate from ON (indexes.md §9.3).
+        if rel.nullable
+            && plan.filter.get().is_some()
+            && !c.identity.index_name.is_empty()
+            && let Some(idx) = rel
+                .table
+                .indexes
+                .iter()
+                .find(|idx| idx.name == c.identity.index_name)
+        {
+            if matches!(idx.keys.first(), Some(IndexKey::Expr(_))) {
+                return false;
+            }
+            if idx.predicate.is_some()
+                && let Some(ri) = plan
+                    .rels
+                    .iter()
+                    .position(|r| r.offset == rel.offset && r.col_count > 0)
+                && let Some(on) = plan.pushed_filter(ri)
+                && !partial_index_implied(on, rel.table, rel.offset, idx, catalog)
+            {
+                return false;
+            }
+        }
         let Some(ScanBound::Gist(g)) = &c.bound else {
             return true;
         };
@@ -245,15 +270,17 @@ impl Engine {
 
     /// P7's exhaustive two-base INNER/CROSS selector.
     fn rule_costed_two_relation_join(&self, plan: &mut SelectPlan, scope: &Scope<'_>) {
-        if scope.rels.len() != 2
-            || plan.rels.len() != 2
-            || plan.joins.len() != 1
-            || !matches!(plan.joins[0].kind, JoinKind::Inner | JoinKind::Cross)
-            || plan
+        if scope.rels.len() != 2 || plan.rels.len() != 2 || plan.joins.len() != 1 {
+            return;
+        }
+        // A LEFT edge or a non-base driver fixes the orientation, but a staged
+        // sibling probe still competes with building the inner once.
+        let reversible = matches!(plan.joins[0].kind, JoinKind::Inner | JoinKind::Cross)
+            && plan
                 .rels
                 .iter()
-                .any(|r| r.lateral || r.srf.is_some() || r.cte.is_some() || r.derived.is_some())
-        {
+                .all(|r| !r.lateral && r.srf.is_none() && r.cte.is_none() && r.derived.is_none());
+        if !reversible && (plan.phys.rel_inl_bounds[1].is_none() || plan.rels[0].lateral) {
             return;
         }
 
@@ -272,7 +299,10 @@ impl Engine {
             inventory_join_scan_candidates(plan, &scope.rels[1], scope.catalog),
         ];
         let mut candidates = Vec::new();
-        for order in [[0, 1], [1, 0]] {
+        for order in [[0, 1], [1, 0]]
+            .into_iter()
+            .take(if reversible { 2 } else { 1 })
+        {
             let [outer, inner] = order;
             let has_hash = self.hash_join_plan_for(plan, scope, outer, inner).is_some();
             let outer_access = std::mem::take(&mut ordinary[outer]);
@@ -352,7 +382,11 @@ impl Engine {
                     .find(|c| c.identity == candidate.outer_identity)
                     .expect("outer candidate identity is reproducible");
             candidate.outer_bound = outer_candidate.bound.take();
-            plan.phys.relation_order = candidate.order.to_vec();
+            // A two-input permutation selects the INNER-only executor. Fixed
+            // joins keep the authored executor, including LEFT null extension.
+            if reversible {
+                plan.phys.relation_order = candidate.order.to_vec();
+            }
             plan.phys.rel_bounds = vec![None, None];
             plan.phys.rel_inl_bounds = vec![None, None];
             plan.phys.rel_bounds[outer] = candidate.outer_bound.take();
@@ -377,7 +411,9 @@ impl Engine {
         }
         if let Some((_, mut selected)) = winner {
             let [outer, inner] = selected.order;
-            plan.phys.relation_order = selected.order.to_vec();
+            if reversible {
+                plan.phys.relation_order = selected.order.to_vec();
+            }
             plan.phys.rel_bounds = vec![None, None];
             plan.phys.rel_inl_bounds = vec![None, None];
             plan.phys.rel_bounds[outer] = selected.outer_bound.take();
@@ -400,6 +436,7 @@ impl Engine {
         if !segments
             .iter()
             .any(|segment| matches!(segment, JoinSearchSegment::Island(_)))
+            && plan.phys.rel_inl_bounds.iter().all(Option::is_none)
         {
             return;
         }
@@ -608,6 +645,36 @@ impl Engine {
         ordinal: usize,
         access: JoinSearchAccess,
     ) -> JoinSearchState {
+        let mut alternatives = Vec::new();
+        if let Some(prefix) = &state
+            && matches!(access, JoinSearchAccess::Inl { .. })
+        {
+            // Keep the staged probe with its joint ON/WHERE proof. The other
+            // candidates share the prefix and the authored edge, even for LEFT.
+            let on_indices = vec![ordinal - 1];
+            let has_hash = self
+                .hash_join_plan_for_ons(plan, scope, &prefix.order, ordinal, &on_indices)
+                .is_some();
+            for (identity, _) in memo.scan(plan, scope, ordinal).iter() {
+                for algorithm in [JoinSearchAlgorithm::Hash, JoinSearchAlgorithm::Nested] {
+                    if algorithm == JoinSearchAlgorithm::Hash && !has_hash {
+                        continue;
+                    }
+                    let mut candidate = prefix.clone();
+                    candidate.order.push(ordinal);
+                    candidate
+                        .access
+                        .push(JoinSearchAccess::Ordinary(identity.clone()));
+                    candidate.steps.push(JoinSearchStep {
+                        algorithm,
+                        on_indices: on_indices.clone(),
+                    });
+                    candidate.satisfies_query_order = false;
+                    self.refresh_nway_state(plan, scope, memo, &mut candidate);
+                    alternatives.push(candidate);
+                }
+            }
+        }
         let mut next = if let Some(mut state) = state {
             state.order.push(ordinal);
             state.access.push(access.clone());
@@ -631,7 +698,19 @@ impl Engine {
         };
         next.satisfies_query_order = false;
         self.refresh_nway_state(plan, scope, memo, &mut next);
-        next
+        alternatives.into_iter().fold(next, |winner, candidate| {
+            if candidate
+                .estimate
+                .cost()
+                .cmp(&winner.estimate.cost())
+                .then_with(|| compare_nway_state(&candidate, &winner))
+                .is_lt()
+            {
+                candidate
+            } else {
+                winner
+            }
+        })
     }
 
     fn expand_nway_state(

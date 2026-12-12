@@ -380,7 +380,7 @@ impl Engine {
         wq: &WithQuery,
         ptypes: &mut ParamTypes,
     ) -> Result<(Vec<CteBinding>, Vec<CteMode>, Option<QueryPlan>)> {
-        let bindings = self.plan_cte_bindings(
+        let mut bindings = self.plan_cte_bindings(
             &wq.ctes,
             wq.recursive,
             &[],
@@ -403,7 +403,7 @@ impl Engine {
         if wq.body.is_data_modifying() {
             add_dml_cte_refs(&bindings, &wq.body);
         }
-        let modes = cte_modes(&bindings);
+        let modes = cte_modes(&mut bindings);
         Ok((bindings, modes, primary))
     }
 
@@ -423,8 +423,8 @@ impl Engine {
                 cte_detail(binding, modes[i]),
             );
             match &binding.source {
-                // A body planned at its reference renders there (planner.md §3.4).
-                CteSource::Query(_) if binding.expanded.get() => {}
+                // A write's reference may be planned later in this traversal (planner.md §3.4).
+                CteSource::Query(_) if binding.at_reference => {}
                 CteSource::Query(plan) => self.render_query_plan(r, plan, depth + 2)?,
                 CteSource::Dml(dm) => match &dm.stmt {
                     DmStmt::Insert(insert) => {

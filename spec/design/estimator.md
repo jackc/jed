@@ -439,6 +439,11 @@ the plan contract; the chosen plan still returns identical rows.
 - CROSS JOIN: `sat_mul(left_rows, right_rows)`.
 - INNER equality join without NDV facts: equality selectivity over the saturated product; multiple
   equality keys apply left to right. Other ON predicates use their structural fractions.
+- A hash key covering every member of a base table's nonempty primary key proves at most
+  one match per opposite row. Cap the estimated matches and logical matches by that opposite
+  population before applying outer preservation. Apply both caps when both inputs qualify.
+  Only a single base input can supply this proof, since a joined prefix may duplicate a key.
+  A prefix of a composite key proves nothing. Key order and repeated key columns do not matter.
 - LEFT/RIGHT outer join: at least the preserved side's rows. FULL JOIN: at least the larger input.
   Until cost-based outer reordering exists these are EXPLAIN estimates, never reorder permission.
 - Aggregate without GROUP BY: exactly one row, including empty input.
@@ -584,7 +589,9 @@ Join candidates count their different repetition shapes explicitly:
   units, fetched rows, and residual/ON invocations by outer rows, in outer-row order; and
 - a hash join scans each input once, charges `hash_build` for build rows/bytes and `hash_probe` for
   probe rows/bytes, then reapplies and charges the full ON expression for estimated
-  bucket-verification candidates.
+  bucket-verification candidates. Use §7.2's capped match estimate before adding unmatched LEFT
+  rows. A null-extended row costs a probe but requires no matched entry check. For an ordered
+  prefix, scale the matches by the same visited outer fraction as the delivered rows.
 
 For an eligible ordered join top-N, let `T = OFFSET + LIMIT`, let `J` be the estimated post-ON,
 post-residual-WHERE rows before the window (pushed filters already shaped the inputs, §8.3), and let `L` be the rows in the physical left subtree presented
@@ -803,17 +810,24 @@ UPDATE and DELETE use §9.3.
 
 ### 9.2 Two-relation selector
 
-This rule applies when a SELECT has exactly two non-lateral base relations joined by one INNER or
-CROSS edge. An SRF, CTE, derived table, outer join, or correlated/dependency-bearing input is a barrier and
-keeps the complete fixed FROM-order policy. Attachments remain eligible base relations, but their
-existing access-path inventory may contain only the full path.
+For two non-lateral base relations joined by INNER or CROSS, compare both orientations.
+For a staged index nested loop with a LEFT edge or a non-base driver, compare algorithms in
+authored order only. The driver may be an SRF, a CTE, or a derived query including VALUES and
+set operations. It has one ordinary path, its planned producer. A CTE reference uses the body
+row estimate during selection before materialization modes are fixed. Compute it at most
+once per binding. An unresolved enclosing binding contributes only its rows. Local nested
+bindings with known modes include their production and scan work. EXPLAIN accounts for
+the final modes. A recursive self-reference and a DML body have no population estimate,
+while later references to a recursive binding use the seed. Other barriers retain the staged policy. Attachments remain
+eligible base relations, but their existing inventory may contain only the full path.
 
-The physical plan stores `relation_order = [outer_source_ordinal, inner_source_ordinal]`; resolved
+The reversible search stores `relation_order = [outer_source_ordinal, inner_source_ordinal]`.
+Fixed joins retain the authored-order executor and LEFT null extension. Resolved
 column slots and every expression remain in logical source order. Execution places each local base
 row into its original global slot interval before evaluating ON, WHERE, ORDER BY, or projection, so
 reordering changes neither name resolution nor row shape.
 
-For each of the two source-ordinal orientations, inventory in §9 order:
+For each legal source-ordinal orientation, inventory in §9 order:
 
 1. every legal ordinary access candidate for the outer relation;
 2. every legal ordinary access candidate for the inner relation;
@@ -935,6 +949,12 @@ a fence, the fixed left prefix and the relation introduced by the fence remain i
 following run of two or more base relations introduced by INNER/CROSS edges is a new reorderable
 island appended to that fixed prefix. This is deliberately narrower than treating an outer-join
 subtree as an atomic input that may move through a higher INNER join.
+
+At a fixed step that has a staged index nested loop, compare that exact probe (including
+its joint ON and WHERE proof) with ordinary accesses using nested loop and any legal hash
+join. Keep the prefix, appended relation and authored edge fixed. Choose the lowest cumulative
+prefix cost with §9's structural tie order before continuing the search. This adds no subsets
+and applies even when there is no movable island.
 
 Each authored `ON` expression remains one intact eager expression tree. Its dependency set is the
 union of:

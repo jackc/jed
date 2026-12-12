@@ -304,7 +304,7 @@ pub(crate) fn rewrite_where(plan: &mut SelectPlan) {
     // body-pushable derived body when every referenced output is a bare body column, else a scan
     // pushdown when the SELECT has another relation to join, else nothing.
     let target = |c: &RExpr, ri: usize| -> Option<(RExpr, bool)> {
-        if plan.rels[ri].lateral || !pushdown_safe(c) {
+        if !pushdown_safe(c) {
             return None;
         }
         // A conjunct that may separate equal values moves only into a body that matches no rows
@@ -315,7 +315,8 @@ pub(crate) fn rewrite_where(plan: &mut SelectPlan) {
         {
             return Some((moved, true));
         }
-        if plan.rels.len() < 2 {
+        // A dependent join reruns the body for each left row. It has no separate scan filter.
+        if plan.rels[ri].lateral || plan.rels.len() < 2 {
             return None;
         }
         Some((clone_pushdown_safe(c), false))
@@ -437,13 +438,10 @@ fn mark_join_nullable(nullable: &mut [bool], kind: JoinKind, k: usize) {
     }
 }
 
-/// A derived relation's body when conjuncts may move into it (planner.md §3.2): a non-lateral body
+/// A derived relation's body when conjuncts may move into it (planner.md §3.2): a body
 /// that is a body-pushable SELECT or a set operation of them. `None` otherwise (any other relation,
 /// or a VALUES / nested WITH body).
 fn body_pushable(rel: &PlanRel) -> Option<&QueryPlan> {
-    if rel.lateral {
-        return None;
-    }
     let body = rel.derived.as_deref()?;
     query_body_pushable(body).then_some(body)
 }
@@ -700,7 +698,6 @@ pub(crate) fn pushdown_safe(e: &RExpr) -> bool {
             ..
         } => {
             non_trapping(lhs)
-                && non_trapping(rhs)
                 && regex_pattern_proven(program.is_some(), rhs, *insensitive, *similar)
         }
         _ => non_trapping(e),
@@ -805,6 +802,22 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             insensitive: *insensitive,
             similar: *similar,
             program: program.clone(),
+            compile_charged: std::cell::Cell::new(false),
+        },
+        RExpr::RegexFunc {
+            func,
+            args,
+            program,
+            similar,
+            ..
+        } => RExpr::RegexFunc {
+            func: *func,
+            args: args
+                .iter()
+                .map(|a| map_pushdown_safe(a, column))
+                .collect::<Option<Vec<_>>>()?,
+            program: program.clone(),
+            similar: similar.clone(),
             compile_charged: std::cell::Cell::new(false),
         },
         RExpr::Arith {

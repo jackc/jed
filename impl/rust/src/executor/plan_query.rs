@@ -108,8 +108,7 @@ impl Engine {
         primary: CtePrimary<'_>,
     ) -> Result<Vec<CteBinding>> {
         let mut bindings: Vec<CteBinding> = Vec::new();
-        // The static reference counts behind the inline-candidate decision, one walk per part.
-        let mut refs = CteRefTally::new(ctes, primary);
+        let nested = matches!(primary, CtePrimary::Query(_));
         // Duplicate names are rejected in list order, before anything is planned, so a name indexes
         // at most one binding.
         let mut seen: HashSet<&str> = HashSet::with_capacity(ctes.len());
@@ -129,6 +128,7 @@ impl Engine {
         } else {
             (0..ctes.len()).collect()
         };
+        let candidates = cte_inline_candidates(ctes, &order, primary);
         for ci in order {
             let cte = &ctes[ci];
             let lname = cte.name.to_string();
@@ -197,7 +197,9 @@ impl Engine {
                         };
                         let added = sc.as_ref().map_or(0, |sc| sc.names.len());
                         bindings.push(CteBinding {
+                            selection_rows: std::cell::OnceCell::from(0), // recursive edge
                             name: lname,
+                            nested,
                             table,
                             source: CteSource::Query(anchor_plan),
                             recursive: None,
@@ -246,18 +248,19 @@ impl Engine {
                         search_cycle: sc,
                         convert,
                     });
+                    bindings[i].selection_rows.take(); // subsequent consumers see the seed
                     Ok(())
                 })?,
                 CteShape::NonRecursive => match &cte.body {
                     CteBody::Query(q) => outline(|| -> Result<()> {
                         let visible: Vec<&CteBinding> =
                             inherited.iter().copied().chain(bindings.iter()).collect();
-                        // Named exactly once, by a query part, and not MATERIALIZED: a candidate
+                        // Named exactly once and not MATERIALIZED: a candidate
                         // to be inlined at its reference (planner.md §3.4). Its definition then
                         // expands no reference of its own; an uncorrelated candidate keeps that
                         // definition, a correlated one is planned again with expansion on (it
                         // stays an ordinary CTE).
-                        let candidate = refs.candidate(ctes, ci);
+                        let candidate = candidates[ci];
                         let mut plan = if candidate {
                             self.without_cte_expansion(|| {
                                 self.plan_query(q, parent, &visible, ptypes)
@@ -276,7 +279,9 @@ impl Engine {
                         outline(|| -> Result<()> {
                             let table = cte_synthetic_table(&lname, &plan, cte.columns.as_deref())?;
                             bindings.push(CteBinding {
+                                selection_rows: std::cell::OnceCell::new(),
                                 name: lname,
+                                nested,
                                 table,
                                 source: CteSource::Query(plan),
                                 recursive: None,
@@ -296,15 +301,22 @@ impl Engine {
                         // synthetic relation + capture the statement to run later.
                         let visible: Vec<&CteBinding> =
                             inherited.iter().copied().chain(bindings.iter()).collect();
-                        let (table, dm) = self.plan_dm_cte(
-                            &lname,
-                            dm_body,
-                            &visible,
-                            cte.columns.as_deref(),
-                            ptypes,
-                        )?;
+                        // The write owns expansion. Its RETURNING schema is metadata only.
+                        let (table, dm) = self.plan_again(&visible, || {
+                            self.without_cte_expansion(|| {
+                                self.plan_dm_cte(
+                                    &lname,
+                                    dm_body,
+                                    &visible,
+                                    cte.columns.as_deref(),
+                                    ptypes,
+                                )
+                            })
+                        })?;
                         bindings.push(CteBinding {
+                            selection_rows: std::cell::OnceCell::new(),
                             name: lname,
+                            nested,
                             table,
                             source: CteSource::Dml(dm),
                             recursive: None,
@@ -522,7 +534,7 @@ impl Engine {
             (bindings, plan) = plan_all(&mut ParamTypes::default())?;
         }
         self.fold_uncorrelated_in_bindings(&mut bindings, &bound)?;
-        let modes = cte_modes(&bindings);
+        let modes = cte_modes(&mut bindings);
         let (buffers, total_cost) =
             self.materialize_ctes(&bindings, &modes, &bound, CteCtx::empty(), &[])?;
         // (5) Fold + execute the main body against the full CTE context.
@@ -869,7 +881,7 @@ impl Engine {
         if body.is_data_modifying() {
             add_dml_cte_refs(&bindings, &body);
         }
-        let modes = cte_modes(&bindings);
+        let modes = cte_modes(&mut bindings);
         // (2c) Type the parameters of every data-modifying part into the statement's collection:
         //      each part resolves as it will run and stops at its bind point (`plan_params`
         //      statement-wide state), so a `$N` is typed, and unifies, statement-wide (api.md §5)
@@ -1143,7 +1155,7 @@ impl Engine {
                 ),
             ));
         }
-        let bindings = self.plan_cte_bindings(
+        let mut bindings = self.plan_cte_bindings(
             &we.ctes,
             we.recursive,
             ctes,
@@ -1153,7 +1165,7 @@ impl Engine {
         )?;
         let visible: Vec<&CteBinding> = ctes.iter().copied().chain(bindings.iter()).collect();
         let body = self.plan_query(&we.body, parent, &visible, ptypes)?;
-        let modes = cte_modes(&bindings);
+        let modes = cte_modes(&mut bindings);
         Ok(WithPlan {
             bindings,
             modes,

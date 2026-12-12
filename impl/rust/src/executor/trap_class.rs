@@ -141,6 +141,17 @@ fn node_trap_class(e: &RExpr) -> TrapClass {
         RExpr::Cast { trap, .. }
         | RExpr::CompositeCast { trap, .. }
         | RExpr::HostFunc { trap, .. } => *trap,
+        RExpr::RegexFunc {
+            func: RegexFunc::Like,
+            args,
+            program,
+            ..
+        } if regex_like_proven(args, program.is_some()) => TrapClass::None,
+        RExpr::ScalarFunc {
+            func: ScalarFunc::Substr,
+            args,
+            ..
+        } if substring_length_proven(args) => TrapClass::None,
         RExpr::ScalarFunc { .. } | RExpr::Casing { .. } => function_trap_class(e),
         // Integer `/` and `%` trap only on a zero divisor (22012) and on `MIN / -1` (22003): a
         // plan-time divisor outside {0, −1} (or NULL, which yields NULL) proves neither can happen.
@@ -219,6 +230,62 @@ fn integer_divisor_proven(d: &RExpr) -> bool {
         .is_some_and(|v| matches!(v.as_ref(), RExpr::ConstInt(n) if *n != 0 && *n != -1))
 }
 
+/// Both the text and bytea windows trap only on a negative length.
+fn substring_length_proven(args: &[RExpr]) -> bool {
+    args.len() == 2
+        || estimator_value(&args[2]).is_some_and(|v| match v.as_ref() {
+            RExpr::ConstNull => true,
+            RExpr::ConstInt(n) => *n >= 0,
+            _ => false,
+        })
+}
+
+/// regexp_like is strict. Its only accepted flag is i (including repeats), and
+/// the case-insensitive proof needs a program compiled under the actual Environment.
+fn regex_like_proven(args: &[RExpr], precompiled: bool) -> bool {
+    let p = &args[1];
+    let mut insensitive = false;
+    if let Some(flags) = args.get(2) {
+        let Some(f) = estimator_value(flags) else {
+            return false;
+        };
+        if matches!(f.as_ref(), RExpr::ConstNull) || estimator_is_null(p) {
+            return true;
+        }
+        let RExpr::ConstText(s) = f.as_ref() else {
+            return false;
+        };
+        if !s.bytes().all(|c| c == b'i') {
+            return false;
+        }
+        insensitive = !s.is_empty();
+    }
+    regex_pattern_proven(precompiled, p, insensitive, false)
+}
+
+/// SIMILAR TO with a bound pattern or ESCAPE retains its translation call.
+/// Only literal operands qualify. Check both the translation and the dot-all
+/// program without replacing either operation in the execution tree.
+fn similar_translation_proven(args: &[RExpr]) -> bool {
+    let Some(p) = estimator_value(&args[0]) else {
+        return false;
+    };
+    let escape = args.get(1).and_then(estimator_value);
+    let e = match escape.as_deref() {
+        None if args.len() == 1 => None,
+        Some(RExpr::ConstNull) => return true,
+        Some(RExpr::ConstText(s)) => Some(s.as_str()),
+        _ => return false,
+    };
+    match p.as_ref() {
+        RExpr::ConstNull => true,
+        RExpr::ConstText(s) => crate::regex::similar_to_escape(s, e)
+            .and_then(|translated| crate::regex::compile_similar(&translated))
+            .is_ok(),
+        _ => false,
+    }
+}
+
 /// The plan-time regex pattern proof (planner.md §3.5): a match traps only when its pattern fails
 /// to compile (2201B, 54001). A constant pattern was compiled at resolve (`precompiled`); a
 /// case-sensitive parameter pattern is compiled from its value read through the custom-plan frame;
@@ -231,7 +298,16 @@ pub(crate) fn regex_pattern_proven(
     similar: bool,
 ) -> bool {
     if precompiled {
-        return true;
+        return matches!(p, RExpr::ConstText(_));
+    }
+    if similar
+        && let RExpr::ScalarFunc {
+            func: ScalarFunc::SimilarToEscape,
+            args,
+            ..
+        } = p
+    {
+        return similar_translation_proven(args);
     }
     if !estimator_literal(p) {
         return false;

@@ -78,8 +78,6 @@ func (db *engine) executeWith(wq *withQuery, params []Value) (outcome, error) {
 // reference expansion off, so a chain of such CTEs plans each body a bounded number of times.
 func (db *engine) planCteBindings(ctes []cte, recursive bool, inherited []*cteBinding, parent *scope, ptypes *paramTypes, primary ctePrimary) ([]*cteBinding, error) {
 	bindings := make([]*cteBinding, 0, len(ctes))
-	// The static reference counts behind the inline-candidate decision, one walk per part.
-	refs := newCteRefTally(ctes, primary)
 	// Duplicate names are rejected in list order, before anything is planned, so a name indexes at
 	// most one binding.
 	seen := make(map[string]struct{}, len(ctes))
@@ -104,6 +102,7 @@ func (db *engine) planCteBindings(ctes []cte, recursive bool, inherited []*cteBi
 		}
 		order = o
 	}
+	candidates := cteInlineCandidates(ctes, order, primary)
 	for _, i := range order {
 		cte := &ctes[i]
 		lname := cte.Name
@@ -178,6 +177,8 @@ func (db *engine) planCteBindings(ctes []cte, recursive bool, inherited []*cteBi
 			}
 			bindings = append(bindings, &cteBinding{
 				name: lname, table: table, plan: anchorPlan, hint: cte.Materialized, starHidden: added,
+				selectionRows: new(int64), // the recursive edge has no population estimate
+				nested:        primary.query != nil,
 			})
 			bi := len(bindings) - 1
 			visible = append(append([]*cteBinding{}, inherited...), bindings...)
@@ -197,16 +198,17 @@ func (db *engine) planCteBindings(ctes []cte, recursive bool, inherited []*cteBi
 				return nil, err
 			}
 			bindings[bi].recursive = &recursiveTerm{plan: rhsPlan, unionAll: unionAll, searchCycle: sc, convert: convert}
+			bindings[bi].selectionRows = nil // subsequent consumers see the seed
 			continue
 		}
 
 		if q := cte.Body.AsQuery(); q != nil {
 			visible := append(append([]*cteBinding{}, inherited...), bindings...)
-			// Named exactly once, by a query part, and not MATERIALIZED: a candidate to be inlined at
+			// Named exactly once and not MATERIALIZED: a candidate to be inlined at
 			// its reference (planner.md §3.4). Its definition then expands no reference of its own; an
 			// uncorrelated candidate keeps that definition, a correlated one is planned again with
 			// expansion on (it stays an ordinary CTE).
-			candidate := refs.candidate(ctes, i)
+			candidate := candidates[i]
 			var plan queryPlan
 			planDefinition := func() error {
 				p, perr := db.planQuery(*q, parent, visible, ptypes)
@@ -234,6 +236,7 @@ func (db *engine) planCteBindings(ctes []cte, recursive bool, inherited []*cteBi
 			}
 			binding := &cteBinding{
 				name: lname, table: table, plan: plan, hint: cte.Materialized, atReference: atReference,
+				nested: primary.query != nil,
 			}
 			if atReference {
 				binding.bodyAst = q
@@ -247,7 +250,17 @@ func (db *engine) planCteBindings(ctes []cte, recursive bool, inherited []*cteBi
 		// A data-modifying CTE (writable-cte.md): resolve its RETURNING schema for the synthetic
 		// relation + capture the statement to run later.
 		visible := append(append([]*cteBinding{}, inherited...), bindings...)
-		table, dm, err := db.planDmCte(lname, &cte.Body, visible, cte.Columns, ptypes)
+		// RETURNING resolution is metadata only. The write's references are counted
+		// statically, and its actual plan owns any inline expansion.
+		var table *catTable
+		var dm *dmCte
+		err := db.planAgain(visible, func() error {
+			return db.withoutCteExpansion(func() error {
+				var err error
+				table, dm, err = db.planDmCte(lname, &cte.Body, visible, cte.Columns, ptypes)
+				return err
+			})
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -925,6 +938,10 @@ func (db *engine) runWithDml(wq *withQuery, params []Value) (outcome, error) {
 // statement for EXPLAIN). Each resolves against the bindings before it, merges its parameter
 // types into ptypes and stops before executing.
 func (db *engine) typeDmlParts(body *cteBody, modes []cteMode, bindings []*cteBinding, ptypes *paramTypes) error {
+	// Typing discards the write plans. Reserve any inline expansion for the real plan.
+	expansionOff := db.cteExpansionOff
+	db.cteExpansionOff = true
+	defer func() { db.cteExpansionOff = expansionOff }()
 	prev := db.stmtParams
 	db.stmtParams = &stmtParams{typing: ptypes}
 	defer func() { db.stmtParams = prev }()
@@ -1214,6 +1231,10 @@ func (w *recursionWalk) query(qe queryExpr, ctx recursionContext, shadowed []str
 }
 
 func (w *recursionWalk) selectStmt(s *selectStmt, ctx recursionContext, shadowed []string) error {
+	visit := w.visitor(shadowed)
+	if cteRefsOrderKeys(s.DistinctOn, visit) > 0 {
+		return w.referenceError(recursionSublink)
+	}
 	if !s.Items.All {
 		for i := range s.Items.Items {
 			if err := w.expr(s.Items.Items[i].Expr, shadowed); err != nil {
@@ -1275,6 +1296,14 @@ func (w *recursionWalk) selectStmt(s *selectStmt, ctx recursionContext, shadowed
 			return err
 		}
 	}
+	for i := range s.Windows {
+		if cteRefsWindow(&s.Windows[i].Def, visit) > 0 {
+			return w.referenceError(recursionSublink)
+		}
+	}
+	if cteRefsOrderKeys(s.OrderBy, visit) > 0 {
+		return w.referenceError(recursionSublink)
+	}
 	return nil
 }
 
@@ -1293,24 +1322,13 @@ func (w *recursionWalk) tableRef(tref *tableRef, ctx recursionContext, shadowed 
 		w.aggregateLevel = itemsHaveAggregate(owner.Items, w.hosts) || (owner.Having != nil && exprHasAggregate(*owner.Having, w.hosts))
 		return nil
 	}
-	// A derived table is walked in the item's own context; a table function's or VALUES list's
-	// expressions can reach the CTE only through a sublink.
+	// A derived table shares the item's context. Every other source reaches the CTE
+	// only through a sublink in an input expression.
 	if tref.Subquery != nil {
-		if err := w.query(*tref.Subquery, ctx, shadowed); err != nil {
-			return err
-		}
+		return w.query(*tref.Subquery, ctx, shadowed)
 	}
-	for _, a := range tref.Args {
-		if err := w.expr(*a, shadowed); err != nil {
-			return err
-		}
-	}
-	for _, row := range tref.Values {
-		for _, e := range row {
-			if err := w.expr(*e, shadowed); err != nil {
-				return err
-			}
-		}
+	if cteRefsTableref(tref, w.visitor(shadowed)) > 0 {
+		return w.referenceError(recursionSublink)
 	}
 	return nil
 }
@@ -1374,7 +1392,7 @@ func recursiveCteOrder(ctes []cte) ([]int, error) {
 // cteRefVisitor is what the cteRefs* walkers do at each plain relation reference they reach: it
 // receives the referenced name and returns that reference's contribution to the walk's count. Two
 // visitors exist — matchCteName counts one name (the countSelfRefs* / countCteRefsDml wrappers), and
-// cteRefCounts tallies every name in one pass (the cteRefTally the WITH planner uses so a list of n
+// cteRefCounts tallies every name in one pass (the tally the WITH planner uses so a list of n
 // CTEs is counted in O(total size), not O(n × size) — one walk per body, not one per (body, name)).
 type cteRefVisitor func(name string) int
 
@@ -1401,7 +1419,7 @@ func (v cteRefVisitor) shadow(name string) cteRefVisitor {
 }
 
 // cteRefCounts tallies every plain relation reference a walk reaches, by name (the multi-name
-// visitor behind cteRefTally).
+// visitor behind cteInlineCandidates).
 type cteRefCounts map[string]int
 
 func (c cteRefCounts) visit(name string) int {
@@ -1421,65 +1439,25 @@ func countCteRefsDml(body *cteBody, name string) int {
 	return cteRefsDml(body, matchCteName(name))
 }
 
-// cteRefTally is the static reference count of every CTE in one WITH list, computed in one walk per
-// part (planner.md §3.4). cteReferenceCandidate asks, for the CTE at ci, how often the LATER bodies
-// and the primary name it; answering that with a per-name walk over the remaining list is O(n²) in
-// the number of CTEs (20 000 CTEs took a minute of unmetered planning). The tally walks each body
-// once, keeping its per-name counts, and answers in cursor order: before CTE ci is asked, the counts
-// of bodies 0..ci are subtracted from the running totals, which then hold exactly the later bodies'
-// and the primary's references — the same figures as the per-name walks, in O(total size).
-type cteRefTally struct {
-	query  cteRefCounts   // references by query parts after the cursor + a query primary
-	dml    cteRefCounts   // references by data-modifying parts after the cursor + a data-modifying primary
-	bodies []cteRefCounts // per CTE body, its references by name
-	next   int            // the first body not yet subtracted
-}
-
-// newCteRefTally walks every CTE body and the primary once.
-func newCteRefTally(ctes []cte, primary ctePrimary) *cteRefTally {
-	t := &cteRefTally{query: cteRefCounts{}, dml: cteRefCounts{}, bodies: make([]cteRefCounts, len(ctes))}
-	for i := range ctes {
-		counts := cteRefCounts{}
-		cteRefsDml(&ctes[i].Body, counts.visit)
-		t.bodies[i] = counts
-		t.add(counts, ctes[i].Body.IsDataModifying(), 1)
-	}
+// cteInlineCandidates counts the primary, then walks the bindings in reverse planning order
+// (dependency order for WITH RECURSIVE, including forward references). Before counting a body,
+// the tally holds exactly the references in the primary and later bodies (planner.md §3.4).
+// One walk per part keeps this linear even for a long WITH list.
+func cteInlineCandidates(ctes []cte, order []int, primary ctePrimary) []bool {
 	counts := cteRefCounts{}
-	isDml := false
 	if primary.body != nil {
 		cteRefsDml(primary.body, counts.visit)
-		isDml = primary.body.IsDataModifying()
 	} else {
 		cteRefsQuery(*primary.query, counts.visit)
 	}
-	t.add(counts, isDml, 1)
-	return t
-}
-
-// add folds counts into the running totals (sign +1) or out of them (sign -1): a data-modifying
-// part's references count apart, because such a part is planned only when it runs, so a CTE it names
-// is never inlined at its reference (planner.md §3.4).
-func (t *cteRefTally) add(counts cteRefCounts, isDml bool, sign int) {
-	into := t.query
-	if isDml {
-		into = t.dml
+	candidates := make([]bool, len(ctes))
+	for pos := len(order) - 1; pos >= 0; pos-- {
+		i := order[pos]
+		c := &ctes[i]
+		candidates[i] = counts[c.Name] == 1 && (c.Materialized == nil || !*c.Materialized)
+		cteRefsDml(&c.Body, counts.visit)
 	}
-	for name, n := range counts {
-		into[name] += sign * n
-	}
-}
-
-// candidate reports whether the CTE at ci may be inlined at its reference (planner.md §3.4): not
-// MATERIALIZED, and named exactly once by the later CTE bodies and the primary, by a query part. The
-// WITH planner asks in list order, so the cursor only ever moves forward.
-func (t *cteRefTally) candidate(ctes []cte, ci int) bool {
-	for t.next <= ci {
-		t.add(t.bodies[t.next], ctes[t.next].Body.IsDataModifying(), -1)
-		t.next++
-	}
-	name := ctes[ci].Name
-	materialized := ctes[ci].Materialized != nil && *ctes[ci].Materialized
-	return t.query[name] == 1 && t.dml[name] == 0 && !materialized
+	return candidates
 }
 
 // addDmlCteRefs adds the references one NON-planned data-modifying part (a data-modifying CTE body,
@@ -1513,14 +1491,20 @@ func cteRefsQuery(qe queryExpr, visit cteRefVisitor) int {
 	if qe.SetOp != nil {
 		return cteRefsQuery(qe.SetOp.Lhs, visit) + cteRefsQuery(qe.SetOp.Rhs, visit)
 	}
-	// A nested WITH inherits this binding until an inner same-named CTE is declared. That inner
-	// binding shadows the outer one for later bodies and the main query, but its own non-recursive
-	// body still sees the outer binding (cte.md §7).
+	// A nested WITH shadows inherited names for later bodies and its main query.
+	// A RECURSIVE list shadows them throughout, including forward references.
 	n := 0
 	inner := visit
+	if qe.With.Recursive {
+		for i := range qe.With.Ctes {
+			inner = inner.shadow(qe.With.Ctes[i].Name)
+		}
+	}
 	for i := range qe.With.Ctes {
 		n += cteRefsDml(&qe.With.Ctes[i].Body, inner)
-		inner = inner.shadow(qe.With.Ctes[i].Name)
+		if !qe.With.Recursive {
+			inner = inner.shadow(qe.With.Ctes[i].Name)
+		}
 	}
 	n += cteRefsQuery(*qe.With.Body, inner)
 	return n
@@ -1536,6 +1520,38 @@ func cteRefsSelect(s *selectStmt, visit cteRefVisitor) int {
 	for _, e := range selectExprs(s) {
 		n += cteRefsExpr(e, visit)
 	}
+	n += cteRefsOrderKeys(s.DistinctOn, visit) + cteRefsOrderKeys(s.OrderBy, visit)
+	for i := range s.Windows {
+		n += cteRefsWindow(&s.Windows[i].Def, visit)
+	}
+	return n
+}
+
+func cteRefsOrderKeys(keys []orderKey, visit cteRefVisitor) int {
+	n := 0
+	for _, k := range keys {
+		if k.Expr != nil {
+			n += cteRefsExpr(*k.Expr, visit)
+		}
+	}
+	return n
+}
+
+func cteRefsWindow(w *windowDef, visit cteRefVisitor) int {
+	n := 0
+	for _, e := range w.Partition {
+		n += cteRefsExpr(e, visit)
+	}
+	for _, k := range w.Order {
+		n += cteRefsExpr(k.Expr, visit)
+	}
+	if f := w.Frame; f != nil {
+		for _, b := range []*frameBound{&f.Start, &f.End} {
+			if b.Kind == framePreceding || b.Kind == frameFollowing {
+				n += cteRefsExpr(b.Offset, visit)
+			}
+		}
+	}
 	return n
 }
 
@@ -1549,6 +1565,12 @@ func cteRefsTableref(tref *tableRef, visit cteRefVisitor) int {
 	n := 0
 	if tref.Subquery != nil {
 		n += cteRefsQuery(*tref.Subquery, visit)
+	}
+	if jt := tref.JsonTable; jt != nil {
+		n += cteRefsExpr(*jt.Ctx, visit) + cteRefsExpr(*jt.Path, visit)
+		for _, p := range jt.Passing {
+			n += cteRefsExpr(p.Expr, visit)
+		}
 	}
 	for _, a := range tref.Args {
 		n += cteRefsExpr(*a, visit)
@@ -1655,6 +1677,13 @@ func cteRefsExpr(e exprNode, visit cteRefVisitor) int {
 		for _, a := range e.FuncCall.Args {
 			n += cteRefsExpr(*a, visit)
 		}
+		if e.FuncCall.Filter != nil {
+			n += cteRefsExpr(*e.FuncCall.Filter, visit)
+		}
+		n += cteRefsOrderKeys(e.FuncCall.WithinGroup, visit) + cteRefsOrderKeys(e.FuncCall.AggOrder, visit)
+		if e.FuncCall.Over != nil {
+			n += cteRefsWindow(e.FuncCall.Over, visit)
+		}
 		return n
 	case exprFieldAccess, exprFieldStar:
 		return cteRefsExpr(*e.Base, visit)
@@ -1719,6 +1748,10 @@ func cteModes(bindings []*cteBinding) []cteMode {
 			modes[i] = cteMaterialize
 		default:
 			modes[i] = cteInline
+		}
+		// A write planned after this decision must keep the filter on the buffer scan.
+		if modes[i] == cteMaterialize {
+			b.atReference = false
 		}
 	}
 	return modes
@@ -1815,10 +1848,9 @@ func cteRefsReturning(returning *returningClause, visit cteRefVisitor) int {
 	return n
 }
 
-// isPlainRelation reports whether a FROM relation is a plain table NAME — not a derived-table
-// subquery, a table function, or a VALUES body. Only a plain relation can resolve to a CTE.
+// Only an unqualified table name can resolve to a CTE.
 func isPlainRelation(tref *tableRef) bool {
-	return !tref.IsFunc && tref.Subquery == nil && tref.Values == nil
+	return tref.DB == nil && !tref.IsFunc && tref.Subquery == nil && tref.Values == nil && tref.JsonTable == nil
 }
 
 // fromRelations returns the FROM relations of a SELECT in left-deep order: From (if present) then
@@ -1834,9 +1866,8 @@ func fromRelations(s *selectStmt) []*tableRef {
 	return rels
 }
 
-// selectExprs returns every top-level expression of a SELECT that can hold a sublink (select items,
-// WHERE, GROUP BY, HAVING, join ON conditions). ORDER BY keys are bare/qualified column references
-// (never expressions), so they carry no sublink.
+// selectExprs collects items, WHERE, GROUP BY, HAVING and JOIN conditions. The reference
+// walker handles DISTINCT ON, ORDER BY and named windows separately.
 func selectExprs(s *selectStmt) []exprNode {
 	var v []exprNode
 	for _, it := range s.Items.Items {

@@ -449,6 +449,23 @@ const FOLD_MAX_CALL_BYTES: i64 = 1024;
 /// Whether every operand of an admitted node is a constant in the fold value domain.
 fn fold_operands_constant(e: &RExpr) -> bool {
     match e {
+        // Comparing or subtracting two resolved instants reads only their UTC microseconds.
+        // Keep every other use of timestamptz outside the fold domain (planner.md §3.7).
+        RExpr::Arith {
+            op: ArithOp::Sub,
+            lhs,
+            rhs,
+            ..
+        }
+        | RExpr::Compare { lhs, rhs, .. }
+        | RExpr::Distinct { lhs, rhs, .. }
+            if matches!(
+                (&**lhs, &**rhs),
+                (RExpr::ConstTimestamptz(_), RExpr::ConstTimestamptz(_))
+            ) =>
+        {
+            true
+        }
         // Text → date / timestamp / interval parses the clock-relative specials (date.md §6).
         RExpr::Cast {
             inner,

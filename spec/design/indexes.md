@@ -765,6 +765,14 @@ rows: `CREATE INDEX t_live ON t (k) WHERE deleted_at IS NULL` serves `WHERE dele
 
 ### 9.3 The other ordered-index paths
 
+On a NULL-extended input, an ordinary scan must not turn a real match removed by WHERE
+into a surviving unmatched row. With a WHERE, exclude leading expression keys such as
+`coalesce(v, 0)`, which can accept the NULL-extended row. A bound starting with a strict
+comparison on a bare column rejects that row when the comparison comes from WHERE.
+When pushed ON conjuncts can also supply the bound, a partial index additionally needs
+its predicate implied by those ON conjuncts alone. Combining `ON i.v = 3` with
+`WHERE i.id IS NULL` cannot justify a scan of an index holding only NULL IDs.
+
 - **OR / IN interval sets** ([cost.md §3](cost.md)) use a partial index when the WHERE implies its
   predicate; the set's disjunction is a WHERE conjunct of strict comparisons on the relation's own
   key, so it rejects a NULL-extended row.

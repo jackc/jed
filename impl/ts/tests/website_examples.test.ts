@@ -43,6 +43,7 @@ const cases: Record<string, Example> = {
       "Insert account",
       "inserted 1 row",
       "balance = 100",
+      "missing accounts = 1",
       "positive balances: {1}",
       "1: Ada",
     ],

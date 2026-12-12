@@ -1428,8 +1428,8 @@ type rExpr struct {
 	// (cost.md §3 "OR / IN-list").
 	elemExact bool
 	// reQuantified: the element type is not the scalar type of `lhs` but every element value either
-	// converts exactly to it or provably equals none of its values — an integer of another width, or
-	// an integer against a decimal in either direction — so a value-readable array still yields
+	// converts exactly to it or provably equals none of its values — an integer or float of another
+	// width, or an integer against a decimal in either direction — so a value-readable array yields
 	// points in `lhs`'s key space after conversion (pointValue; cost.md §3 "OR / IN-list").
 	elemPromoted bool
 	// reQuantified: the folded form of a ROW-VALUED quantified subquery (grammar.md §26) — each
@@ -1596,6 +1596,8 @@ type queryPlan struct {
 	setop  *setOpPlan
 	values *valuesPlan
 	with   *withPlan
+	// On a subquery operand, a reference to a local CTE of an enclosing nested WITH.
+	readsNestedCTE bool
 }
 
 // withPlan is a planned nested `WITH … query_expr` (spec/design/cte.md §7): the nested CTE bindings
@@ -1738,8 +1740,10 @@ const (
 // expanded. expanded records that the reference was: a binding is expanded at most once per
 // statement, and an expanded binding is always inlined.
 type cteBinding struct {
-	name  string
-	table *catTable
+	// Compute the population at most once while selecting plans for references.
+	selectionRows *int64
+	name          string
+	table         *catTable
 	// source is what this binding evaluates to (cte.md, writable-cte.md): a planned query body, or
 	// a data-modifying statement (dm non-nil). Exactly one of plan/dm is meaningful (selected by dm).
 	// A data-modifying CTE is always materialized (writable-cte.md §3), so the inline-execution path
@@ -1749,6 +1753,7 @@ type cteBinding struct {
 	recursive *recursiveTerm
 	hint      *bool
 	refs      int
+	nested    bool // declared by a nested WITH, whose rows can change on each execution
 	// atReference, bodyAst, and expanded are the inlined-at-reference state described above.
 	atReference bool
 	bodyAst     *queryExpr
@@ -1867,6 +1872,8 @@ type planRel struct {
 	// tableName is then the CTE name (never looked up in the store) and the executor delivers its
 	// rows from the per-statement cteCtx (a materialized buffer, or the inlined body run in place).
 	cte *int
+	// Estimated rows for physical selection before the enclosing WITH fixes its modes.
+	cteRows int64
 	// derived is non-nil when this relation is a DERIVED TABLE — `FROM (SELECT …) [AS] t`
 	// (spec/design/grammar.md §42): a parenthesized subquery used as a relation, mechanically an
 	// anonymous always-inlined single-reference CTE. tableName is the alias (never looked up in the

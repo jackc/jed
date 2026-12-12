@@ -6,6 +6,8 @@ use crate::estimator::{EstimatedPlan, PlanEstimate, estimate_rows, sat_add, sat_
 use crate::estimator_constants::*;
 
 pub(crate) struct EstimateCteCtx {
+    // Earlier bindings lack final modes during selection. Their rows live on PlanRel.
+    base: usize,
     modes: Vec<CteMode>,
     bodies: Vec<EstimatedPlan>,
 }
@@ -717,14 +719,18 @@ impl Engine {
             return EstimatedPlan::parent(body.root.clone(), &[&body]);
         }
         if let (Some(cte), Some(ctx)) = (rel.cte, ctx)
-            && let Some(body) = ctx.bodies.get(cte)
+            && let Some(slot) = cte.checked_sub(ctx.base)
+            && let Some(body) = ctx.bodies.get(slot)
         {
-            if ctx.modes.get(cte) == Some(&CteMode::Materialize) {
+            if ctx.modes.get(slot) == Some(&CteMode::Materialize) {
                 let mut estimate = PlanEstimate::empty(body.root.rows);
                 estimate.add_unit(UNIT_CTE_SCAN_ROW, body.root.rows);
                 return EstimatedPlan::leaf(estimate);
             }
             return EstimatedPlan::leaf(body.root.clone());
+        }
+        if rel.cte.is_some() {
+            return EstimatedPlan::leaf(PlanEstimate::empty(rel.cte_rows));
         }
         if let Some(srf) = &rel.srf
             && let Some(host) = &srf.host
@@ -842,6 +848,77 @@ impl Engine {
         (rows, logical_rows)
     }
 
+    /// Only a single base input can prove uniqueness. A joined prefix may
+    /// repeat a key, and every member of a composite PK must be covered.
+    fn cap_hash_matches(
+        &self,
+        sp: &SelectPlan,
+        n: usize,
+        hash: &HashJoinPlan,
+        outer: &PlanEstimate,
+        inner: &PlanEstimate,
+        mut rows: i64,
+        mut logical: i64,
+    ) -> (i64, i64) {
+        let covers = |position, build| {
+            let rel = &sp.rels[super::optimize::physical_rel_ordinal(sp, position)];
+            if rel.srf.is_some() || rel.derived.is_some() || rel.cte.is_some() {
+                return false;
+            }
+            let Some(scope) = self.estimate_plan_rel_scope(rel) else {
+                return false;
+            };
+            let pk = scope.table.pk_indices();
+            !pk.is_empty()
+                && pk.iter().all(|column| {
+                    hash.keys.iter().any(|key| {
+                        let slot = if build { key.right } else { key.left };
+                        slot == rel.offset + column
+                    })
+                })
+        };
+        if covers(n - 1, true) {
+            rows = rows.min(outer.rows);
+            logical = logical.min(outer.logical_rows);
+        }
+        if n == 2 && covers(0, false) {
+            rows = rows.min(inner.rows);
+            logical = logical.min(inner.logical_rows);
+        }
+        (rows, logical)
+    }
+
+    fn add_hash_join_units(
+        &self,
+        root: &mut PlanEstimate,
+        sp: &SelectPlan,
+        hash: &HashJoinPlan,
+        build_rows: i64,
+        outer_calls: i64,
+        matches: i64,
+    ) {
+        let (build_bytes, probe_bytes, framed_bytes) =
+            hash.keys
+                .iter()
+                .fold((0, 0, 0), |(build, probe, framed), key| {
+                    let build_width = self.estimate_hash_width(sp, key.right, &key.ty);
+                    let probe_width = self.estimate_hash_width(sp, key.left, &key.ty);
+                    (
+                        sat_add(build, build_width),
+                        sat_add(probe, probe_width),
+                        sat_add(framed, sat_add(4, build_width.min(probe_width))),
+                    )
+                });
+        root.add_unit(UNIT_HASH_BUILD, sat_mul(build_rows, build_bytes));
+        root.add_unit(
+            UNIT_HASH_PROBE,
+            sat_add(
+                sat_mul(outer_calls, probe_bytes),
+                sat_mul(matches, framed_bytes),
+            ),
+        );
+    }
+
     fn estimate_join_tree(
         &self,
         sp: &SelectPlan,
@@ -853,7 +930,7 @@ impl Engine {
         {
             return self.estimate_nway_join_tree(sp, n, ctx);
         }
-        if n == 2 && sp.phys.relation_order.len() == 2 {
+        if n == 2 && (sp.phys.relation_order.len() == 2 || sp.phys.hash_join.is_some()) {
             return self.estimate_two_relation_join(sp, ctx);
         }
         if n == 1 {
@@ -897,32 +974,7 @@ impl Engine {
         let mut root = left.root.add(&right.root);
         root.rows = rows;
         root.logical_rows = logical_rows;
-        let mut invocations = physical_pairs;
-        if n == 2
-            && let Some(hash) = &sp.phys.hash_join
-        {
-            let (build_bytes, probe_bytes, framed_bytes) =
-                hash.keys
-                    .iter()
-                    .fold((0, 0, 0), |(build, probe, framed), key| {
-                        let build_width = self.estimate_hash_width(sp, key.right, &key.ty);
-                        let probe_width = self.estimate_hash_width(sp, key.left, &key.ty);
-                        (
-                            sat_add(build, build_width),
-                            sat_add(probe, probe_width),
-                            sat_add(framed, sat_add(4, build_width.min(probe_width))),
-                        )
-                    });
-            root.add_unit(UNIT_HASH_BUILD, sat_mul(right.root.rows, build_bytes));
-            root.add_unit(
-                UNIT_HASH_PROBE,
-                sat_add(
-                    sat_mul(left.root.rows, probe_bytes),
-                    sat_mul(rows, framed_bytes),
-                ),
-            );
-            invocations = rows;
-        }
+        let invocations = physical_pairs;
         self.add_join_on_units(&mut root, on.as_ref(), invocations, ctx);
         EstimatedPlan::parent(root, &[&left, &right])
     }
@@ -976,6 +1028,18 @@ impl Engine {
                 full_logical_rows = estimate_rows(&selectivity, full_logical_rows);
             }
         }
+        if let Some(hash) = &step.hash_join {
+            (full_rows, full_logical_rows) = self.cap_hash_matches(
+                sp,
+                n,
+                hash,
+                &outer.root,
+                &inner_per_call.root,
+                full_rows,
+                full_logical_rows,
+            );
+        }
+        let matches = full_rows;
         let step_kind = step.on_indices.iter().fold(
             if step.on_indices.is_empty() {
                 JoinKind::Cross
@@ -1036,30 +1100,16 @@ impl Engine {
         root.logical_rows = full_logical_rows;
         let mut invocations = visited_pairs;
         if let Some(hash) = &step.hash_join {
-            let (build_bytes, probe_bytes, framed_bytes) =
-                hash.keys
-                    .iter()
-                    .fold((0, 0, 0), |(build, probe, framed), key| {
-                        let build_width = self.estimate_hash_width(sp, key.right, &key.ty);
-                        let probe_width = self.estimate_hash_width(sp, key.left, &key.ty);
-                        (
-                            sat_add(build, build_width),
-                            sat_add(probe, probe_width),
-                            sat_add(framed, sat_add(4, build_width.min(probe_width))),
-                        )
-                    });
-            root.add_unit(
-                UNIT_HASH_BUILD,
-                sat_mul(inner_per_call.root.rows, build_bytes),
+            // LEFT adds unmatched rows, while a streaming INNER prefix can stop early.
+            invocations = matches.min(delivered_rows);
+            self.add_hash_join_units(
+                &mut root,
+                sp,
+                hash,
+                inner_per_call.root.rows,
+                outer_calls,
+                invocations,
             );
-            root.add_unit(
-                UNIT_HASH_PROBE,
-                sat_add(
-                    sat_mul(outer_calls, probe_bytes),
-                    sat_mul(delivered_rows, framed_bytes),
-                ),
-            );
-            invocations = delivered_rows;
         }
         let on_nodes = step.on_indices.iter().fold(0, |total, on_index| {
             sat_add(
@@ -1132,9 +1182,9 @@ impl Engine {
         let full_logical_pairs = sat_mul(outer.root.logical_rows, inner_per_call.root.logical_rows);
         let join = &sp.joins[0];
         let on = sp.join_on(0);
-        let (full_rows, full_logical_rows) = self.estimate_join_rows(
+        let (mut full_rows, mut full_logical_rows) = self.estimate_join_rows(
             sp,
-            join.kind,
+            JoinKind::Inner,
             on.as_ref(),
             full_pairs,
             full_logical_pairs,
@@ -1143,6 +1193,22 @@ impl Engine {
             bound_by_outer,
         );
 
+        if let Some(hash) = &sp.phys.hash_join {
+            (full_rows, full_logical_rows) = self.cap_hash_matches(
+                sp,
+                2,
+                hash,
+                &outer.root,
+                &inner_per_call.root,
+                full_rows,
+                full_logical_rows,
+            );
+        }
+        let matches = full_rows;
+        if join.kind == JoinKind::Left {
+            full_rows = full_rows.max(outer.root.rows);
+            full_logical_rows = full_logical_rows.max(outer.root.logical_rows);
+        }
         let mut outer_calls = outer.root.rows;
         let mut delivered_rows = full_rows;
         if sp.phys.join_pk_ordered
@@ -1182,30 +1248,16 @@ impl Engine {
         root.logical_rows = full_logical_rows;
         let mut invocations = visited_pairs;
         if let Some(hash) = &sp.phys.hash_join {
-            let (build_bytes, probe_bytes, framed_bytes) =
-                hash.keys
-                    .iter()
-                    .fold((0, 0, 0), |(build, probe, framed), key| {
-                        let build_width = self.estimate_hash_width(sp, key.right, &key.ty);
-                        let probe_width = self.estimate_hash_width(sp, key.left, &key.ty);
-                        (
-                            sat_add(build, build_width),
-                            sat_add(probe, probe_width),
-                            sat_add(framed, sat_add(4, build_width.min(probe_width))),
-                        )
-                    });
-            root.add_unit(
-                UNIT_HASH_BUILD,
-                sat_mul(inner_per_call.root.rows, build_bytes),
+            // LEFT adds unmatched rows, while a streaming INNER prefix can stop early.
+            invocations = matches.min(delivered_rows);
+            self.add_hash_join_units(
+                &mut root,
+                sp,
+                hash,
+                inner_per_call.root.rows,
+                outer_calls,
+                invocations,
             );
-            root.add_unit(
-                UNIT_HASH_PROBE,
-                sat_add(
-                    sat_mul(outer_calls, probe_bytes),
-                    sat_mul(delivered_rows, framed_bytes),
-                ),
-            );
-            invocations = delivered_rows;
         }
         self.add_join_on_units(&mut root, on.as_ref(), invocations, ctx);
         EstimatedPlan::parent(root, &[&outer, &inner])
@@ -1572,25 +1624,23 @@ impl Engine {
     ) -> EstimatedPlan {
         let mut ctx = match inherited {
             Some(inherited) => {
+                let base = inherited.base.min(plan.inherited_len);
+                let count = plan.inherited_len - base;
                 assert!(
-                    plan.inherited_len <= inherited.bodies.len(),
+                    count <= inherited.bodies.len(),
                     "invalid inherited CTE estimate prefix"
                 );
                 EstimateCteCtx {
-                    modes: inherited.modes[..plan.inherited_len].to_vec(),
-                    bodies: inherited.bodies[..plan.inherited_len].to_vec(),
+                    base,
+                    modes: inherited.modes[..count].to_vec(),
+                    bodies: inherited.bodies[..count].to_vec(),
                 }
             }
-            None => {
-                assert_eq!(
-                    plan.inherited_len, 0,
-                    "missing inherited CTE estimate context"
-                );
-                EstimateCteCtx {
-                    modes: Vec::new(),
-                    bodies: Vec::new(),
-                }
-            }
+            None => EstimateCteCtx {
+                base: plan.inherited_len,
+                modes: Vec::new(),
+                bodies: Vec::new(),
+            },
         };
         ctx.modes.extend_from_slice(&plan.modes);
         ctx.bodies.reserve(plan.bindings.len());
@@ -1901,6 +1951,7 @@ impl Engine {
         let (bindings, modes, primary_plan) =
             self.plan_explain_with_dml(wq, &mut ParamTypes::default())?;
         let mut ctx = EstimateCteCtx {
+            base: 0,
             modes: modes.clone(),
             bodies: Vec::with_capacity(bindings.len()),
         };
@@ -1931,7 +1982,7 @@ impl Engine {
                 contribution = contribution.add(&body.root);
             }
             definition_nodes.push(cte_estimate);
-            if !binding.expanded.get() {
+            if !binding.at_reference {
                 definition_nodes.extend(body.nodes.iter().cloned());
             }
             ctx.bodies.push(body);

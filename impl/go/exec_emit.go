@@ -1779,7 +1779,7 @@ func (db *engine) foldUncorrelatedDeferred(plan *queryPlan, bound []Value, ctes 
 	return err
 }
 
-// foldUncorrelatedInBindings folds every query CTE body of a statement-level WITH (and each
+// foldUncorrelatedInBindings folds every query CTE body of a WITH (and each
 // recursive term) as a deferred body (foldUncorrelatedDeferred).
 func (db *engine) foldUncorrelatedInBindings(bindings []*cteBinding, bound []Value) error {
 	var ignored int64
@@ -1858,12 +1858,11 @@ func (db *engine) foldUncorrelatedInPlanAt(plan *queryPlan, bound []Value, ctes 
 		return nil
 	}
 	if plan.with != nil {
-		// A nested WITH body is not folded here against only the enclosing ctes — its inner
-		// subqueries reference a child context (inherited prefix + local bindings) assembled only
-		// when the node runs, so they are left to the evaluator, like a derived table body (cte.md
-		// §7). The whole nested-WITH subquery is itself folded by the caller if uncorrelated
-		// (executed once via execWithPlan).
-		return nil
+		// Defer key sources until the node's block opens in its own CTE context (cte.md §7).
+		if err := db.foldUncorrelatedInBindings(plan.with.bindings, bound); err != nil {
+			return err
+		}
+		return db.foldUncorrelatedDeferred(&plan.with.body, bound, ctes, cost)
 	}
 	if err := db.foldUncorrelatedInPlanAt(&plan.setop.lhs, bound, ctes, cost, frame+1); err != nil {
 		return err
@@ -2031,8 +2030,8 @@ func (db *engine) foldUncorrelatedInRExpr(e *rExpr, bound []Value, ctes cteCtx, 
 		if err != nil {
 			return err
 		}
-		if queryPlanReferencesOuter(e.subPlan, 0) {
-			return nil // correlated — re-executed per outer row at eval
+		if e.subPlan.readsNestedCTE || queryPlanReferencesOuter(e.subPlan, 0) {
+			return nil // the enclosing row or a nested CTE may change on each run
 		}
 		// Uncorrelated: it becomes an reInitPlan whose shared slot runs it on first use (grammar.md
 		// §26). Mutated in place, so a bound planned over this node reads the slot when its scan starts.

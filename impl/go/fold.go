@@ -268,6 +268,12 @@ func foldSizeOK(e *rExpr, v Value) bool {
 // foldOperandsConstant reports whether every operand of an admitted node is a constant in the
 // fold value domain.
 func foldOperandsConstant(e *rExpr) bool {
+	// Comparing or subtracting two resolved instants reads only their UTC microseconds.
+	// Keep every other use of timestamptz outside the fold domain (planner.md §3.7).
+	if (e.kind == reCompare || e.kind == reDistinct || e.kind == reArith && e.op == opSub) &&
+		e.lhs.kind == reConstTimestamptz && e.rhs.kind == reConstTimestamptz {
+		return true
+	}
 	// Text → date / timestamp / interval parses the clock-relative specials (date.md §6).
 	if e.kind == reCast && (e.operand.kind == reConstText || e.operand.kind == reConstBpchar) &&
 		(e.result.IsInterval() || (e.castElem != nil && e.castElem.Host == timestampHostType)) {

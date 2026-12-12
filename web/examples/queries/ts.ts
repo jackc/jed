@@ -14,6 +14,14 @@ try {
   const row = await db.get('SELECT balance FROM account WHERE id = $1', 1);
   console.log(`balance = ${row?.balance}`);
 
+  // A LEFT JOIN keeps requests for unknown IDs. Count those with no match.
+  const unmatched = `SELECT count(*) AS missing
+FROM (VALUES ($1::i32), ($2::i32)) AS requested(id)
+LEFT JOIN account AS a ON a.id = requested.id
+WHERE a.id IS NULL`;
+  const counts = await db.get(unmatched, 1, 2);
+  console.log(`missing accounts = ${counts?.missing}`);
+
   // Collect one ordered column as an array and read its SQL text form.
   const ids = await db.get(
     'SELECT ARRAY(SELECT id FROM account WHERE balance > 0 ORDER BY id)::text AS ids'

@@ -238,8 +238,8 @@ With no contradiction, each top-level WHERE conjunct, in its §3.0 order, is **p
 
 - it references at least one column, and every column it references belongs to relation `i` (an
   outer reference makes it unsafe, below);
-- relation `i` is not **lateral** (a correlated LATERAL relation is re-produced per left row; a
-  conjunct on it stays in the residual);
+- a **correlated LATERAL** relation accepts only the body form below. A conjunct over a
+  table function, a `VALUES` body or a non-pushable output of a lateral relation stays outside;
 - no outer join NULL-extends relation `i`: for the left-deep FROM, `joins[k]` LEFT marks
   `rels[k+1]`, RIGHT marks every `rels[0..k]`, FULL marks both;
 - the conjunct is **pushdown-safe** (§3.5): a tree of AND/OR/NOT over comparisons (`= <> < <= > >=`,
@@ -363,8 +363,12 @@ has a WHERE, an ON, or pushed conjuncts of its own (the only SELECTs that can pu
    a view already planned during the same outermost view expansion is therefore replaced by a
    row-less relation with that view's output columns.
 2. After stage 2, every shaped body is planned for real from its syntax, with whatever stage 2
-   pushed into it (possibly nothing). A correlated LATERAL body takes no pushdown, so it is planned
-   for real as soon as its shape shows the correlation.
+   pushed into it (possibly nothing). Rebuild a correlated LATERAL body's scope from the exact
+   prefix of relations before it, with their flat offsets and visible inner join labels, chained to
+   the same enclosing scope. Whole-row references see only NULL extension by joins within the
+   prefix. A later RIGHT or FULL join cannot affect them. A parenthesized join keeps its lateral fence
+   ([grammar.md §15](grammar.md)). The pushed conjunct reads only the lateral body's own outputs.
+   The body's original references to earlier relations keep their outer levels and slots.
 
 A SELECT with no WHERE, ON, or pushed conjunct plans each body once, for real. Every body is
 therefore planned for real exactly once per real planning of its enclosing SELECT, and shapes are
@@ -423,13 +427,15 @@ EXPLAIN renders a scan-pushed filter on its relation's node (`Scan`, `Subquery`,
 `Aggregate` and below a `Window`; once under each SELECT of a set operation), and the residual as the
 Filter node ([explain.md](explain.md) §5).
 
-**Not pushed into a body.** A materialized CTE (§3.4) is scan-pushed only: its body runs once for every
-reference. Pushdown through a lateral relation remains a follow-on.
+**Frequency.** A materialized CTE (§3.4) accepts only scan pushdown because references share
+its buffer. A correlated LATERAL body stays a dependent join. It runs its new plan once per
+left row, charging the body form above on each invocation. There is no separate scan filter
+on a correlated relation.
 
 ### 3.3 ON pushdown (`query.on_pushdown`)
 
 Each join `joins[k]` with an ON flattens the ON's top-level AND-chain. A conjunct that is
-pushdown-safe and references exactly one relation `i`, which is not lateral, is pushed toward `i`
+pushdown-safe and references exactly one relation `i` is pushed toward `i`
 when the join kind allows it:
 
 - **INNER**: `i` is either input — `rels[k+1]`, or any `rels[0..k]`;
@@ -445,7 +451,8 @@ relation before its own outer join would manufacture NULL-extended rows that the
 which pushdown does not change.
 
 A pushed ON conjunct takes the same body or scan form as a WHERE conjunct (§3.2); unlike the WHERE,
-ON pushdown always has at least two relations, so the scan form is always available. A relation's
+ON pushdown always has at least two relations, so the scan form is available for any uncorrelated
+relation. On a correlated LATERAL relation, only the body form applies. A relation's
 pushed filter, and a derived body's appended conjuncts, collect the pushed conjuncts — each join's
 ON conjuncts in join order, then the WHERE's — before the §3.0 re-sort. Each join's remaining ON conjuncts
 form its **residual ON**, the left-deep AND in the ON's order; when none remains the join has no ON predicate at
@@ -473,11 +480,14 @@ is planned.
 **Inlined at its reference.** A CTE is **inlined at its reference** when all of these hold:
 
 - it is a query CTE (not data-modifying), not recursive, and not marked `MATERIALIZED`;
-- its **static reference count** is exactly 1 and that reference is in a **query part** of the `WITH`
-  statement: the count is taken over the later CTE bodies of its `WITH` list and the query that owns
-  the list, by the same syntactic count the writable-CTE orchestrator uses ([cte.md](cte.md) §3,
-  `count_cte_refs_dml`, which follows nested-`WITH` shadowing); a reference inside a data-modifying
-  part (a data-modifying CTE body or primary, planned only when it runs) disqualifies it;
+- its **static reference count** across later CTE bodies and the primary is exactly 1. Later
+  means later in **binding order**, which for `WITH RECURSIVE` is dependency order
+  ([recursive-cte.md §3](recursive-cte.md)). A forward reference therefore counts. The
+  writable-CTE count ([writable-cte.md §3](writable-cte.md)) follows nested-`WITH` shadowing
+  and includes references in query and data-modifying parts alike. Count subqueries throughout
+  each part, including `DISTINCT ON` and sort keys, aggregate `FILTER`, `WITHIN GROUP` and
+  aggregate sort keys, inline and named window definitions, and `JSON_TABLE` inputs. A
+  database-qualified relation names a catalog table and never contributes to a CTE's count;
 - its definition (below) does not reference an enclosing query level — a correlated nested-`WITH` body
   stays an ordinary CTE.
 
@@ -508,6 +518,17 @@ the expanded body and a materialized buffer disagree. Together these bound the p
 definition is planned once (twice for a correlated candidate) and each body is expanded at most once,
 so a chain of `d` such CTEs plans in `O(d)`.
 
+**Data-modifying parts.** A single reference from the source query of an `INSERT`, a `MERGE`
+`USING` query or a subquery of a write uses this same rule. This includes an `UPDATE` assignment
+and a `DELETE` predicate. A direct `UPDATE … FROM` or `DELETE … USING` remains outside the
+grammar ([grammar.md §15](grammar.md)). Static counts fix the modes before the writes execute.
+Once a mode is fixed to materialize, no subsequent write plan can expand that binding: any
+predicate moved into an expanded body would be lost when execution reads the shared buffer.
+Resolving the `RETURNING` schema and typing parameters must leave the expansion available for
+the write's real plan. The source is planned once per write, against the earlier bindings and
+the same pre-statement read pin. A data-modifying CTE itself always runs to completion and
+materializes its `RETURNING` rows.
+
 **Execution.** An expanded reference runs its own body in place, exactly as an inlined CTE's body runs
 at its reference today (in the declaring `WITH` node's frame, charging its intrinsic cost, its rows
 re-measured under the reference's touched mask); its scan-pushed filter, if any, runs over those rows
@@ -527,7 +548,7 @@ unraised, as for a derived table.
 `Subquery` node, and EXPLAIN ANALYZE attributes the body's actual work there. The `CTE` definition
 node under the `WITH` node then renders no body (it would never run); its estimate is still the
 definition's rows with zero cost, as for any inlined CTE. A CTE that is not expanded — materialized,
-unreferenced, or referenced only from a data-modifying part — keeps its body under the `WITH` node
+or unreferenced — keeps its body under the `WITH` node
 ([explain.md](explain.md) §5).
 
 ### 3.5 The safe-conjunct gate (`query.safe_conjunct_gate`)
@@ -539,7 +560,7 @@ have yielded where it was written. The gate is decided per node over the resolve
 - a **predicate** node is AND / OR / NOT over predicates; a comparison (`= <> < <= > >=`) between two
   non-trapping value expressions, unless it is an ordering comparison (`< <= > >=`) under a non-`C`
   collation (its sort-key kernel can fail on unloaded collation data); IS [NOT] NULL or IS [NOT]
-  DISTINCT FROM over non-trapping value expressions; a proven LIKE (below); or a non-trapping value
+  DISTINCT FROM over non-trapping value expressions; a proven LIKE or regular expression (below); or a non-trapping value
   expression itself (a bare boolean column, a boolean function such as `starts_with`, a cast to
   `boolean`);
 - a **non-trapping value expression** is a bare column, a literal, a parameter, or one of these over
@@ -562,7 +583,12 @@ have yielded where it was written. The gate is decided per node over the resolve
     call node from the function's declarations;
   - an **integer `/` or `%`** (both operands, and so the result, of an integer type) whose divisor is
     a **plan-time literal** (below) that is NULL or an integer outside {0, −1}: integer division and
-    modulus trap only on a zero divisor (`22012`) and on `MIN / −1` (`22003`).
+    modulus trap only on a zero divisor (`22012`) and on `MIN / −1` (`22003`);
+  - `substr` (also `substring`) on text or bytea with an omitted length, or a **plan-time
+    literal** length that is NULL or a non-negative integer. Only a negative length can raise
+    `22011`. The window never exceeds the input ([cost.md](cost.md) §8.1);
+  - a proven `regexp_like` call (below). The `substr` and `regexp_like` proofs preserve equality
+    and still require every argument to be non-trapping.
 
 Everything else stays in place: `+ - *` and unary minus (overflow), a decimal or float `/` or `%`,
 an integer one by a column or by 0 or −1, every trapping cast or function, `CASE` / `COALESCE` /
@@ -583,9 +609,10 @@ never reaches the error. ILIKE folds both sides 1:1 by code point and no charact
 the unfolded pattern decides. `LIKE … ESCAPE e` desugars to `like_escape(p, e)`, which traps, so it is
 never admitted.
 
-**Plan-time pattern proofs (regular expressions).** `s ~ p`, `~*`, `!~`, `!~*`, and `SIMILAR TO`
-trap only when the pattern fails to compile (`2201B` malformed, `54001` too large, regex.md §7); the
-match itself is a total Pike-VM run, bounded only by the cost meter. The gate admits one when `s` is a
+**Plan-time pattern proofs (regular expressions).** Once a pattern is available, `s ~ p`, `~*`,
+`!~`, `!~*`, and `SIMILAR TO` trap only when it fails to compile (`2201B` malformed, `54001` too
+large, regex.md §7). The match itself is a total Pike-VM run, bounded only by the cost meter.
+The gate admits one when `s` is a
 non-trapping value expression and either the pattern was a constant compiled at resolve (regex.md
 §5 — a malformed constant fails the statement there), or it is a plan-time literal whose value is
 NULL (no match runs) or text that compiles — for a case-sensitive match. A `~*` / `!~*` **parameter**
@@ -594,6 +621,19 @@ patterns compile (`[Z-a]` is valid, `[z-a]` is not). A `SIMILAR TO` pattern is p
 dot-all compile mode (regex.md §8f.2). The proof compiles
 the pattern once at plan time (unmetered, bounded by `MAX_REGEX_PROGRAM`); execution compiles it
 exactly as before, so no cost changes but the conjunct's placement.
+
+For `SIMILAR TO p [ESCAPE e]`, a parameter can leave `similar_to_escape(p [, e])` in
+the pattern slot. Require every argument to be a plan-time literal. NULL makes the strict
+translation NULL. Otherwise, run the ordinary translation (including its escape and separator
+checks) and dot-all compilation as the proof. A failure at either step keeps the predicate in
+place. The executable tree keeps the translation and per-row compile. Its operands are constant
+under [cost.md](cost.md) §8.1, so the translation cannot reserve scalar bytes.
+
+`regexp_like(s, p [, flags])` uses the same proof for `p`. The optional flags must be a plan-time
+literal. A NULL flag or pattern makes the strict result NULL. Otherwise only the empty string or
+a string of `i` flags is valid. The latter requires a program precompiled at resolve, just as for
+`~*`. A global flag or an unknown flag leaves the call where written. The proof never executes a
+match and does not cover functions that amplify their input or validate further arguments.
 
 A plan-time literal is a literal or a **parameter**, read through the custom-plan frame exactly as
 contradiction detection reads it (§3.1, [estimator.md](estimator.md) §6.1): in the probe frame,
@@ -614,7 +654,8 @@ LIKE or regular expression, or a proven integer `/` / `%`, now move where they u
 residual, so their costs change as §3.2 describes (usually down, not monotone).
 
 **NoREC relation:** `safe_conjunct_pushdown` in `scripts/norec_gen.rb` compares each pushed
-spelling — the classified functions and casts, LIKE/ILIKE, literal regexes, `left`/`right`/`to_hex`,
+spelling — the classified functions and casts, LIKE/ILIKE, literal regexes, `regexp_like`,
+`SIMILAR TO … ESCAPE`, `substr`, `left`/`right`/`to_hex`,
 integer `/` and `%` by a literal, and a hash join's gate-safe residual ON — with the same predicate
 over `col || ''` / `col + 0`, which never moves. The estimator counts their nodes exactly as it counts a residual's
 ([estimator.md](estimator.md) §8.3).
@@ -696,10 +737,13 @@ kinds** and every operand is a **constant of the fold domain**:
 - the fold domain: NULL, the integer types, decimal, f32/f64, boolean, text, bytea, uuid, date,
   timestamp (without time zone), interval, a value of a registered, available host type, and a
   one-level array whose elements are all of those.
-  The session-free datetime types are in the domain; `timestamptz` is not, since nearly every
-  operation over it reads the session time zone, and neither is a value of a host type naming the
-  `timestamptz_io` codec, whose render reads the zone as `timestamptz`'s does (its output is
-  STABLE, [builtin-registration.md](builtin-registration.md) §7 step 6c item 6c). A cast admitted for folding moves between domain
+  There is one operand exception for `timestamptz`. Two already resolved instant constants can
+  be compared (including `IS [NOT] DISTINCT FROM`) or subtracted. These operations compare or
+  subtract UTC microseconds without consulting a zone. A failed difference stays in place, and
+  the resolver's input-zone and cache rules for the original literals still apply. Other uses of
+  `timestamptz` and host values using the `timestamptz_io` codec stay outside the fold domain.
+  Rendering either reads the zone (STABLE, [builtin-registration.md](builtin-registration.md) §7
+  step 6c item 6c). A cast admitted for folding moves between domain
   types only, and never from text to date, timestamp, or interval: those parse the clock-relative
   specials (`'now'`, `'today'`, …, [date.md](date.md) §6), so they read the transaction clock.
 
@@ -760,7 +804,7 @@ kin: its `regex_compile` / `regex_step` work and program limit are what a statem
 bounds, [regex.md](regex.md) §6), the JSON, range, and array operators other than the constructor
 (an array `||`, `@>`, `<@`, `&&`, a subscript), array casts, a cast from text to a datetime type,
 the grammar forms that are not calls (`EXTRACT`, `NULLIF`, `AT TIME ZONE`), and any value of type
-timestamptz, json, jsonb, jsonpath, range, or composite (so a JSON, range or time-zone function
+timestamptz (except the instant pair above), json, jsonb, jsonpath, range, or composite (so a JSON, range or time-zone function
 never folds: an argument or its result is outside the domain). These exclusions keep the pass free
 of session state (the time zone, input zone, loaded zone data, and the scalar allowance), clock,
 entropy, sequences, and every host code that is not declared `immutable`, and they keep folded
@@ -797,7 +841,8 @@ setting; [interval.md](interval.md) §4).
   and `masklen('10.0.0.0/8'::cidr)` reach the operator as constants
   (`types/host_fold_jed.test`). Date, timestamp, and interval
   subtrees fold the same way (`SELECT INTERVAL '1 month 1 day' * 0.75` costs 1,
-  `expr/interval_scale_cascade.test`); a timestamptz one still charges, `timezone` units included. The same holds in every clause: a folded assignment,
+  `expr/interval_scale_cascade.test`). The same holds for two constant instants compared or
+  subtracted. A calendar shift of an instant still charges, `timezone` units included. The same holds in every clause: a folded assignment,
   VALUES slot, RETURNING item, CHECK, DEFAULT, or sort / grouping / window key charges nothing for
   its folded part on each row it is evaluated on (`INSERT INTO c VALUES (2, 10 + 1)` costs what
   `VALUES (2, 11)` costs, 0; `dml/insert_values_expr.test`, `query/constant_folding.test`). A `WHERE` that folds to `FALSE` or `NULL` is a
@@ -814,7 +859,7 @@ setting; [interval.md](interval.md) §4).
   built-in calls (`length`, `strpos`, `sign`, `lower`, `left`, `md5`) and LIKE over constants,
   immutable calls that may trap (`abs`, `gcd`, `chr`, `ascii`) and a raising `chr(-1)` behind an
   unsatisfiable conjunct (left unfolded, never reached),
-  date / timestamp / interval arithmetic and renders,
+  date / timestamp / interval arithmetic and renders, comparisons and differences of instants,
   with the same trees
   whose every literal is bound as a parameter.
 
@@ -841,7 +886,7 @@ then takes the unoptimized path (full scan, eager sort), which is always correct
 | 3 | **hash join** | exactly two non-lateral inputs; INNER/LEFT ON contains one or more same-type, key-encodable bare-column equalities across the inputs; no inner INL; every remaining ON conjunct is an `=` or `<>` between leaves (columns or literals). This staged choice is not costed, so it keeps the leaf gate; the costed hash candidates of rules 6 and §5.3 admit any conjunct the safe-conjunct gate (§3.5) admits. The gate reads the complete authored ON (§3), so a conjunct §3.2 moved into a derived body still counts (`LEFT JOIN (SELECT …) d ON a.k = d.k AND d.w > 4` stays a nested loop) | `hashJoin` | cost.md §3 "hash JOIN" (`hash_build`/`hash_probe`; ON only for bucket candidates) |
 | 4 | **ORDER BY via PK scan order** | single base relation, non-aggregate, column-only keys: the ORDER BY is a one-direction PK prefix (ASC) or the full PK (DESC ⇒ reverse scan), collation-matching the stored key | `pkOrdered`, `pkReverse` | cost.md §3 "ORDER BY satisfied by primary-key order" (sort elided; with LIMIT, a top-N) |
 | 5 | **single-relation pipeline choice / ORDER BY via secondary-index order** | one base relation: compose every access candidate with its natural PK/index order (an ordered index's declared ASC/DESC + NULL placement, indexes.md §11), add every eligible order-only B-tree walk when LIMIT is present, and minimize cumulative scheduled cost through LIMIT/OFFSET; exact index-order shape/type gates remain | `relBounds[0]`, `pkOrdered`, `pkReverse`, `indexOrder` | estimator.md §9.1; cost.md §3 "ORDER BY satisfied by secondary-index order" |
-| 6 | **bounded costed join search** | maximal hard-fenced base INNER/CROSS islands: exhaustive Pareto-frontier left-deep DP through 8 movable relations, deterministic cheapest-next above it; ordinary access, physically-dependent INL, and ON-equijoin hash (residual ON through the §3.5 gate) are chosen per step | `relationOrder`, `joinSteps`, `relBounds`, `relINLBounds` | estimator.md §9.2/§10; cost.md §3 "JOIN" |
+| 6 | **bounded costed join search** | base INNER/CROSS islands use left-deep DP through 8 movable relations and deterministic cheapest-next above it. A fixed step with an INL also compares ordinary nested loop and eligible hash (§3.5) in authored order | `relationOrder`, `joinSteps`, `relBounds`, `relINLBounds` | estimator.md §9.2/§10, cost.md §3 "JOIN" |
 | 7 | **join sort-elision** | a selected fence-free left-deep INNER/CROSS tree, a LIMIT, forward driver-PK ORDER BY with no key beyond that PK, no eager non-PK bound on the driver; the materialized left subtree feeds a streaming final join step | `joinPkOrdered` | estimator.md §10.4; cost.md §3 "JOIN" (the join top-N) |
 | 8 | **blocking ORDER BY top-k** | rules 4–7 did not elide the sort; plain SELECT (no DISTINCT or DISTINCT ON, aggregate/group, or window), ORDER BY + constant LIMIT; checked `K = OFFSET + LIMIT` (`LIMIT 0` ⇒ K=0) | `topK` | cost.md §3 "blocking ORDER BY top-k" (full scan/evaluation and cost retained; sort work reduced) |
 | 9 | **GiST nearest** | From rule 8, a positive window with a matching host ordering operator, no access bound and a safe residual ([gist.md §6.2](gist.md)) replaces blocking top-k with a best-first GiST scan. |
@@ -1015,8 +1060,9 @@ ordinal sequences, then each physical relation's access identity, then join algo
 
 Join-PK ordering is recalculated per candidate against the selected physical outer. Its deterministic
 row-count-only prefix estimate discounts only skipped probe/ON/INL work; ordinary base scans and hash
-build remain complete. Outer joins, LATERAL, CTE/SRF/derived inputs, and other hard fences keep their
-staged authored-order behavior; wider eligible base INNER/CROSS islands use §5.4.
+build remain complete. When a LEFT join or a CTE/SRF/derived driver admits an INL, compare the
+same algorithms in authored order only. VALUES and set operations are derived drivers. These
+shapes retain the blocking sort. Other fences keep their staged choices.
 
 ### 5.4 N-way SELECT policy
 
@@ -1029,7 +1075,10 @@ physical permutation never changes expression slots.
 
 Outer joins, LATERAL/correlation, SRFs, CTEs, and derived inputs are hard fences. The physical order
 may change only inside maximal all-base INNER/CROSS islands and never moves an input or compound
-subtree across a fence. DP retains the Pareto frontier required by access-dependent physical row
+subtree across a fence. At a fixed step with a sibling probe, price that probe alongside
+ordinary nested loop and legal hash alternatives for the same prefix and authored ON. Keep
+the cheapest step before appending the next input ([estimator.md §10.1](estimator.md)).
+DP retains the Pareto frontier required by access-dependent physical row
 counts through eight movable relations; larger islands use the one-state deterministic
 cheapest-next fallback. The final selected tree alone feeds ORDER BY/LIMIT recomputation, with only
 its final join step eligible for N-way streaming top-N.

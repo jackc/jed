@@ -5675,6 +5675,11 @@ pub(crate) fn resolve_field_of(
     }
 }
 
+pub(crate) struct PlannedSubquery {
+    pub(crate) plan: QueryPlan,
+    pub(crate) reads_nested_cte: bool,
+}
+
 /// Plan a subquery operand against the scope chain (spec/design/grammar.md §26). Rejects a
 /// non-SELECT context (UPDATE/DELETE/INSERT — `allow_subquery=false`) with 0A000. A `$N` inside
 /// the subquery is allowed: the shared `params` table is threaded into the inner plan, so a
@@ -5694,9 +5699,9 @@ pub(crate) fn plan_row_subquery(
     arity: usize,
     agg: &AggCtx,
     params: &mut ParamTypes,
-) -> Result<(QueryPlan, ResolvedType)> {
-    let plan = plan_subquery(scope, inner, agg, params)?;
-    let n = plan.column_types().len();
+) -> Result<(PlannedSubquery, ResolvedType)> {
+    let sub = plan_subquery(scope, inner, agg, params)?;
+    let n = sub.plan.column_types().len();
     if n != arity {
         let which = if n < arity { "few" } else { "many" };
         return Err(EngineError::new(
@@ -5704,14 +5709,15 @@ pub(crate) fn plan_row_subquery(
             format!("subquery has too {which} columns"),
         ));
     }
-    let fields = plan
+    let fields = sub
+        .plan
         .column_types()
         .iter()
         .enumerate()
         .map(|(i, ty)| (format!("f{}", i + 1), ty.clone()))
         .collect();
     let ty = ResolvedType::Composite(Box::new(CompositeRType { name: None, fields }));
-    Ok((plan, ty))
+    Ok((sub, ty))
 }
 
 /// Plan the body of an `IN` / `ANY` / `ALL` subquery, returning the plan, the element type each body
@@ -5744,20 +5750,20 @@ fn plan_membership_subquery(
     inner: &QueryExpr,
     agg: &AggCtx,
     params: &mut ParamTypes,
-) -> Result<(QueryPlan, ResolvedType, bool)> {
+) -> Result<(PlannedSubquery, ResolvedType, bool)> {
     if let Expr::Row(items, _) = lhs {
         let (plan, ty) = plan_row_subquery(scope, inner, items.len(), agg, params)?;
         return Ok((plan, ty, true));
     }
-    let plan = plan_subquery(scope, inner, agg, params)?;
-    if plan.column_types().len() != 1 {
+    let sub = plan_subquery(scope, inner, agg, params)?;
+    if sub.plan.column_types().len() != 1 {
         return Err(EngineError::new(
             SqlState::SyntaxError,
             "subquery has too many columns",
         ));
     }
-    let elem = plan.column_types()[0].clone();
-    Ok((plan, elem, false))
+    let elem = sub.plan.column_types()[0].clone();
+    Ok((sub, elem, false))
 }
 
 pub(crate) fn plan_subquery(
@@ -5765,7 +5771,7 @@ pub(crate) fn plan_subquery(
     inner: &QueryExpr,
     agg: &AggCtx,
     params: &mut ParamTypes,
-) -> Result<QueryPlan> {
+) -> Result<PlannedSubquery> {
     if !scope.allow_subquery {
         return Err(EngineError::new(
             SqlState::FeatureNotSupported,
@@ -5781,13 +5787,27 @@ pub(crate) fn plan_subquery(
     // collecting context plans the subquery over the group row, any other over the input row.
     let saved = scope.grouped_keys.replace(grouped_keys_of(agg));
     let outer_unsafe = std::mem::take(&mut params.attempt_unsafe);
+    // Only count the nested bindings visible on entry. Planning bumps their counters even
+    // for references in deeper bodies, but a shadowing definition has its own counter.
+    let nested_refs = || {
+        scope
+            .ctes
+            .iter()
+            .filter(|b| b.nested)
+            .map(|b| b.refs.get())
+            .sum::<usize>()
+    };
+    let before = nested_refs();
     let plan = scope
         .catalog
         .plan_query(inner, Some(scope), scope.ctes, params);
     scope.grouped_keys.replace(saved);
     params.last_subquery_attempt_safe = !params.attempt_unsafe;
     params.attempt_unsafe |= outer_unsafe;
-    plan
+    Ok(PlannedSubquery {
+        plan: plan?,
+        reads_nested_cte: nested_refs() != before,
+    })
 }
 
 /// The grouping keys a collecting context evaluates over (the group-row slot order), or `None` for a
@@ -7576,7 +7596,10 @@ fn resolve_node(
         // pass folds an uncorrelated one to a constant; a correlated one (an OuterColumn in its
         // plan) is re-executed per outer row by the evaluator.
         Expr::ScalarSubquery(inner, _) | Expr::ArraySubquery(inner, _) => outline(|| {
-            let plan = plan_subquery(scope, inner, agg, params)?;
+            let PlannedSubquery {
+                plan,
+                reads_nested_cte,
+            } = plan_subquery(scope, inner, agg, params)?;
             if plan.column_types().len() != 1 {
                 return Err(EngineError::new(
                     SqlState::SyntaxError,
@@ -7606,6 +7629,7 @@ fn resolve_node(
             Ok((
                 RExpr::Subquery {
                     plan: Box::new(plan),
+                    reads_nested_cte,
                     kind,
                     lhs: None,
                     negated: false,
@@ -7620,10 +7644,14 @@ fn resolve_node(
         Expr::Exists(inner, _) => outline(|| {
             // EXISTS ignores the select list entirely; the result is boolean, never NULL. A NOT
             // EXISTS parses as the unary `NOT` wrapping this, so `negated` here is always false.
-            let plan = plan_subquery(scope, inner, agg, params)?;
+            let PlannedSubquery {
+                plan,
+                reads_nested_cte,
+            } = plan_subquery(scope, inner, agg, params)?;
             Ok((
                 RExpr::Subquery {
                     plan: Box::new(plan),
+                    reads_nested_cte,
                     kind: SubqueryKind::Exists,
                     lhs: None,
                     negated: false,
@@ -7646,8 +7674,14 @@ fn resolve_node(
             // pair must be comparable (42804), exactly like a literal IN. A row-constructor LHS
             // makes it ROW-VALUED: N body columns, each row one anonymous composite element.
             let (rlhs, lt) = resolve(scope, lhs, None, agg, params)?;
-            let (plan, elem, row_valued) =
-                plan_membership_subquery(scope, lhs, query, agg, params)?;
+            let (
+                PlannedSubquery {
+                    plan,
+                    reads_nested_cte,
+                },
+                elem,
+                row_valued,
+            ) = plan_membership_subquery(scope, lhs, query, agg, params)?;
             // Different host types are reconciled by an implicit cast, as for `=` (host-types.md
             // §5.2).
             let (rlhs, lt, elem, cast) = if row_valued {
@@ -7670,6 +7704,7 @@ fn resolve_node(
             Ok((
                 RExpr::Subquery {
                     plan: Box::new(plan),
+                    reads_nested_cte,
                     kind: SubqueryKind::In,
                     lhs: Some(Box::new(rlhs)),
                     negated: *negated,
@@ -8284,8 +8319,14 @@ fn resolve_node(
             // operator-not-found (42883) the way the array quantifier does (§11.3), not the plain
             // 42804. No 21000 cardinality limit (any row count is a list).
             let (rlhs, lt) = resolve(scope, lhs, None, agg, params)?;
-            let (plan, elem, row_valued) =
-                plan_membership_subquery(scope, lhs, query, agg, params)?;
+            let (
+                PlannedSubquery {
+                    plan,
+                    reads_nested_cte,
+                },
+                elem,
+                row_valued,
+            ) = plan_membership_subquery(scope, lhs, query, agg, params)?;
             // Different host types are reconciled by an implicit cast, as for `=` (host-types.md
             // §5.2).
             let (rlhs, lt, elem, cast) = if row_valued {
@@ -8325,6 +8366,7 @@ fn resolve_node(
             Ok((
                 RExpr::Subquery {
                     plan: Box::new(plan),
+                    reads_nested_cte,
                     kind: SubqueryKind::Quantified {
                         op: cop,
                         all: *all,

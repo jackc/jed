@@ -381,8 +381,9 @@ contract, because it decides what a statement reserves:
   `[NOT] IN (SELECT …)` whose list "is also a key's point source". That holds exactly
   when the subquery yields one column, the left operand is not a row, and the resolved
   types of the left operand and of that column are both scalars that are either the
-  same type or both in the integer and decimal family without both being `decimal`
-  (`int4` against `int8`, `int8` against `decimal`). The same type means the same base
+  same type, the two float widths (`f32` against `f64` in either direction), or both in
+  the integer and decimal family without both being `decimal` (`int4` against `int8`,
+  `int8` against `decimal`). The same type means the same base
   scalar type: a `text` side's collation and a `decimal` side's precision and scale do
   not count, while an integer's width does (`int4` against `int8` qualifies as the
   integer-family case, not as the same type). It depends on those two types

@@ -39,6 +39,7 @@ import {
   orderSatisfiedByIndex,
   orderSatisfiedByIndexes,
   orderSatisfiedByPK,
+  partialIndexImplied,
   physicalRelOrdinal,
   relationColumnRange,
   rexprIsConstant,
@@ -49,7 +50,7 @@ import {
 import { JOIN_DP_LIMIT } from "./estimator_constants.ts";
 import { BYTEA_HOST, layoutGistScalar, layoutInClass, sigEqual } from "./host_type.ts";
 import { hasEquality } from "./layout.ts";
-import { accessPredicate, pushdownSafe, whereContradiction } from "./rewrite.ts";
+import { accessPredicate, pushedFilter, pushdownSafe, whereContradiction } from "./rewrite.ts";
 import type { Snapshot } from "./snapshot.ts";
 import { isAttachmentScope } from "./session.ts";
 import { nonTrapping } from "./trap_class.ts";
@@ -306,10 +307,25 @@ function inventoryJoinScanCandidates(
   eng: Engine,
 ): ScanCandidate[] {
   return inventoryScanCandidates(accessPredicate(plan), rel, snap, eng).filter(
-    ({ bound }) =>
-      bound?.kind !== "gist" ||
-      !bound.gist.comps.some((c) => c.strategy === "host") ||
-      hostGistWhereSafe(plan),
+    ({ bound, identity }) => {
+      // A WHERE that admits a NULL-extended row cannot justify hiding a
+      // real match. Keep partial-index proofs separate from ON (indexes.md §9.3).
+      if (rel.nullable && plan.filter !== null && identity.indexName !== "") {
+        const idx = rel.table.indexes.find((i) => i.name === identity.indexName);
+        if (idx?.keys[0]?.kind === "expr") return false;
+        if (idx?.predicate !== undefined) {
+          const ri = plan.rels.findIndex((r) => r.offset === rel.offset && r.colCount > 0);
+          const on = pushedFilter(plan, ri).glob;
+          if (on !== null && !partialIndexImplied(on, rel.table, rel.offset, idx, eng))
+            return false;
+        }
+      }
+      return (
+        bound?.kind !== "gist" ||
+        !bound.gist.comps.some((c) => c.strategy === "host") ||
+        hostGistWhereSafe(plan)
+      );
+    },
   );
 }
 
@@ -508,28 +524,24 @@ function ruleCostedTwoRelationJoin(
   snap: Snapshot,
   eng: Engine,
 ): void {
-  if (
-    rels.length !== 2 ||
-    plan.rels.length !== 2 ||
-    plan.joins.length !== 1 ||
-    (plan.joins[0]!.kind !== "inner" && plan.joins[0]!.kind !== "cross") ||
-    plan.rels.some(
+  if (rels.length !== 2 || plan.rels.length !== 2 || plan.joins.length !== 1) return;
+  // A staged sibling probe can compete with a one-time build even where
+  // LEFT or a non-base driver fixes the physical orientation.
+  const reversible =
+    (plan.joins[0]!.kind === "inner" || plan.joins[0]!.kind === "cross") &&
+    plan.rels.every(
       (rel) =>
-        rel.lateral || rel.srf !== undefined || rel.cte !== undefined || rel.derived !== undefined,
-    )
-  ) {
-    return;
-  }
-
+        !rel.lateral && rel.srf === undefined && rel.cte === undefined && rel.derived === undefined,
+    );
+  if (!reversible && (plan.phys.relINLBounds[1] === null || plan.rels[0]!.lateral)) return;
   const ordinary = [
     inventoryJoinScanCandidates(plan, rels[0]!, snap, eng),
     inventoryJoinScanCandidates(plan, rels[1]!, snap, eng),
   ];
   const candidates: TwoRelationCandidate[] = [];
-  for (const order of [
-    [0, 1],
-    [1, 0],
-  ] as [number, number][]) {
+  const orders: [number, number][] = [[0, 1]];
+  if (reversible) orders.push([1, 0]);
+  for (const order of orders) {
     const [outer, inner] = order;
     const hashJoin = buildHashJoinPlan(plan, rels, outer, inner);
     for (const outerAccess of ordinary[outer]!) {
@@ -602,7 +614,9 @@ function ruleCostedTwoRelationJoin(
       ...plan,
       phys: {
         ...plan.phys,
-        relationOrder: [...candidate.order],
+        // A two-input permutation selects the INNER-only executor. Fixed
+        // joins keep the authored executor, including LEFT null extension.
+        relationOrder: reversible ? [...candidate.order] : [],
         relBounds,
         relINLBounds,
         hashJoin: candidate.hashJoin,
@@ -622,7 +636,7 @@ function ruleCostedTwoRelationJoin(
   }
   if (winner === null) return;
   const [outer, inner] = winner.order;
-  plan.phys.relationOrder = [...winner.order];
+  plan.phys.relationOrder = reversible ? [...winner.order] : [];
   plan.phys.relBounds = [null, null];
   plan.phys.relINLBounds = [null, null];
   plan.phys.relBounds[outer] = winner.outerBound;
@@ -1072,6 +1086,7 @@ function appendFixedJoinRelation(
   ordinal: number,
   bound: ScanBound | null,
   inlBound: ScanBound | null,
+  snap: Snapshot,
   eng: Engine,
 ): JoinSearchState {
   const accessBound = inlBound ?? bound;
@@ -1103,7 +1118,37 @@ function appendFixedJoinRelation(
   }
   next.satisfiesQueryOrder = false;
   refreshJoinSearchState(plan, rels, next, eng);
-  return next;
+  if (inlBound === null || state === null) return next;
+  // Keep the probe with its joint ON/WHERE proof. All alternatives append
+  // the same edge, preserving the authored join kind and predicate.
+  let winner = next;
+  const onIndices = [ordinal - 1];
+  const hasHash =
+    buildHashJoinPlanForOns(plan, rels, state.order, ordinal, onIndices, true) !== null;
+  for (const scan of inventoryJoinScanCandidates(plan, rels[ordinal]!, snap, eng)) {
+    for (const algorithm of ["hash", "nested"] as const) {
+      if (!hasHash && algorithm === "hash") continue;
+      const candidate = cloneJoinSearchState(state);
+      candidate.order.push(ordinal);
+      candidate.access.push({
+        identity: scan.identity,
+        bound: scan.bound,
+        inl: false,
+        onIndex: -1,
+      });
+      candidate.steps.push({ algorithm, onIndices });
+      candidate.satisfiesQueryOrder = false;
+      refreshJoinSearchState(plan, rels, candidate, eng);
+      if (
+        candidate.estimate.cost < winner.estimate.cost ||
+        (candidate.estimate.cost === winner.estimate.cost &&
+          compareJoinSearchState(candidate, winner) < 0)
+      ) {
+        winner = candidate;
+      }
+    }
+  }
+  return winner;
 }
 
 type JoinSearchSegment =
@@ -1146,7 +1191,11 @@ function ruleCostedNWayJoin(plan: SelectPlan, rels: ScopeRel[], snap: Snapshot, 
   const n = plan.rels.length;
   if (n < 3 || rels.length !== n || plan.joins.length + 1 !== n) return;
   const segments = joinSearchSegments(plan);
-  if (!segments.some((segment) => segment.kind === "island")) return;
+  if (
+    !segments.some((segment) => segment.kind === "island") &&
+    plan.phys.relINLBounds.every((b) => b === null)
+  )
+    return;
   const legacyBounds = [...plan.phys.relBounds];
   const legacyINLBounds = [...plan.phys.relINLBounds];
   let state: JoinSearchState | null = null;
@@ -1162,6 +1211,7 @@ function ruleCostedNWayJoin(plan: SelectPlan, rels: ScopeRel[], snap: Snapshot, 
         segment.ordinal,
         legacyBounds[segment.ordinal] ?? null,
         legacyINLBounds[segment.ordinal] ?? null,
+        snap,
         eng,
       );
     }

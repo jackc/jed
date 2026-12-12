@@ -24,6 +24,8 @@ every language. Rust and Go use familiar embedded-SQL interfaces; TypeScript kee
 The example opens `app.jed` with an empty `account (id i32 PRIMARY KEY, name text, balance i64)`
 table. It passes the same three arguments to [`EXPLAIN`](../../sql/explain/) and the `INSERT`.
 The first plan row's `node` is `Insert account`. Only the second call inserts Ada's row.
+The [left join](../../sql/explain/) checks two requested IDs against the primary key.
+ID 1 matches Ada. ID 2 has no match, so the query counts one missing account.
 The [array subquery](../../sql/select/#arrays-from-a-subquery) collects account IDs with a
 positive balance in order. Casting the result to `text` gives the string `{1}`.
 Use the **language selector** in the top bar to switch between the three examples.

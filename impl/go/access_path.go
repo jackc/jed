@@ -1293,7 +1293,7 @@ func specsHaveSubquery(specs []intervalSpec) bool {
 
 // isSubqueryPointSource reports whether e is an uncorrelated membership subquery whose value list is
 // a key's point source once folded (cost.md §3 "OR / IN-list"): `key IN (SELECT …)` or `key =
-// ANY(SELECT …)` with a single column of the key's type (or a promoted integer/decimal one), on the
+// ANY(SELECT …)` with a single column of the key's type (or a point-promotable one), on the
 // bare key column, or the folded `IN` list a mutation plans over. Its values are read after the fold
 // replaces the node in place; an IN compares by byte identity, so a collated key is left alone.
 func isSubqueryPointSource(e *rExpr, keyIdx int, colColl string) bool {
@@ -1349,18 +1349,14 @@ func isArrayPointSource(e *rExpr, keyType scalarType, exact bool, siblings colum
 // pointPromotable reports whether `key = ANY(elem[])` over a key of type key and elements of a
 // different type elem still reads as key points (cost.md §3 "OR / IN-list"): every element value
 // either converts exactly to the key's type or equals no key value. That holds for integers of
-// different widths and for an integer against a decimal in either direction.
+// different widths, integers against decimals, and floats of different widths. A membership
+// subquery uses the same rule as an array (memory.md §5.4).
 func pointPromotable(key, elem scalarType) bool {
+	if key.IsFloat() && elem.IsFloat() {
+		return key != elem
+	}
 	return (key.IsInteger() || key.IsDecimal()) && (elem.IsInteger() || elem.IsDecimal()) &&
 		!(key.IsDecimal() && elem.IsDecimal())
-}
-
-// arrayPointPromotable is pointPromotable for the array form `key = ANY(elem[])` only: it adds the
-// float pair (an f32[] against an f64 key, or an f64[] against an f32 key), whose every element
-// widens or narrows exactly to the key's type or equals no key value. A membership subquery keeps
-// the integer/decimal rule (memory.md §5.4 *Folded membership lists*).
-func arrayPointPromotable(key, elem scalarType) bool {
-	return pointPromotable(key, elem) || (key.IsFloat() && elem.IsFloat() && key != elem)
 }
 
 // pointValue converts an element value of a `key = ANY(array)` to the key's type (cost.md §3 "OR /

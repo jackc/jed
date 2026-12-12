@@ -504,8 +504,8 @@ func (db *engine) renderExplainWithDml(r *explainRender, wq *withQuery, depth in
 			if err := db.renderExplainWithBindings(r, &stmt, depth+2, plan.bindings[:i]); err != nil {
 				return err
 			}
-		} else if !binding.expanded {
-			// A body planned at its reference renders there instead (planner.md §3.4).
+		} else if !binding.atReference {
+			// A write's reference may be planned later in this traversal (planner.md §3.4).
 			if err := db.renderQueryPlan(r, binding.plan, depth+2); err != nil {
 				return err
 			}

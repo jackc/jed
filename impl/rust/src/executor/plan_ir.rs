@@ -142,6 +142,8 @@ pub(crate) struct PlanRel {
     /// CTE name (never looked up in the store) and the executor delivers its rows from the
     /// per-statement `CteCtx` (a materialized buffer, or the inlined body run in place).
     pub(crate) cte: Option<usize>,
+    /// Reference population for selection before the enclosing WITH fixes its modes.
+    pub(crate) cte_rows: i64,
     /// When `Some(plan)`, this relation is a DERIVED TABLE — `FROM (SELECT …) AS t`
     /// (spec/design/grammar.md §42): a parenthesized subquery used as a relation, mechanically an
     /// anonymous always-inlined single-reference CTE. `table_name` is the alias (never looked up in

@@ -233,6 +233,12 @@ impl RecursionWalk<'_> {
     }
 
     fn select(&mut self, s: &Select, ctx: RecursionContext, shadowed: &[&str]) -> Result<()> {
+        if cte_refs_order_keys(&s.distinct_on, shadowed, &mut |r| {
+            usize::from(r == self.name)
+        }) > 0
+        {
+            return Err(self.reference_error(RecursionContext::Sublink));
+        }
         if let SelectItems::Items(items) = &s.items {
             for it in items {
                 self.expr(&it.expr, shadowed)?;
@@ -279,6 +285,14 @@ impl RecursionWalk<'_> {
         if let Some(h) = &s.having {
             self.expr(h, shadowed)?;
         }
+        for (_, w) in &s.windows {
+            if cte_refs_window(w, shadowed, &mut |r| usize::from(r == self.name)) > 0 {
+                return Err(self.reference_error(RecursionContext::Sublink));
+            }
+        }
+        if cte_refs_order_keys(&s.order_by, shadowed, &mut |r| usize::from(r == self.name)) > 0 {
+            return Err(self.reference_error(RecursionContext::Sublink));
+        }
         Ok(())
     }
 
@@ -307,18 +321,13 @@ impl RecursionWalk<'_> {
                     .is_some_and(|h| expr_has_aggregate(h, self.hosts));
             return Ok(());
         }
-        // A derived table is walked in the item's own context; a table function's or VALUES list's
-        // expressions can reach the CTE only through a sublink.
+        // A derived table shares the item's context. Every other source reaches the CTE
+        // only through a sublink in an input expression.
         if let Some(sub) = &tref.subquery {
-            self.query(sub, ctx, shadowed)?;
+            return self.query(sub, ctx, shadowed);
         }
-        for a in tref.args.iter().flatten() {
-            self.expr(a, shadowed)?;
-        }
-        for row in tref.values.iter().flatten() {
-            for e in row {
-                self.expr(e, shadowed)?;
-            }
+        if cte_refs_tableref(tref, shadowed, &mut |r| usize::from(r == self.name)) > 0 {
+            return Err(self.reference_error(RecursionContext::Sublink));
         }
         Ok(())
     }
@@ -530,14 +539,18 @@ pub(crate) fn cte_refs_query(
             cte_refs_query(&so.lhs, shadowed, visit) + cte_refs_query(&so.rhs, shadowed, visit)
         }
         QueryExpr::With(we) => {
-            // A nested WITH inherits this binding until an inner same-named CTE is declared. That
-            // inner binding shadows it for later bodies and the main query, but its own
-            // non-recursive body still sees the inherited binding (cte.md §7).
+            // A nested WITH shadows inherited names for later bodies and its main query.
+            // A RECURSIVE list shadows them throughout, including forward references.
             let mut n = 0;
             let mut inner: Vec<&str> = shadowed.to_vec();
+            if we.recursive {
+                inner.extend(we.ctes.iter().map(|c| c.name.as_str()));
+            }
             for cte in &we.ctes {
                 n += cte_refs_dml(&cte.body, &inner, visit);
-                inner.push(cte.name.as_str());
+                if !we.recursive {
+                    inner.push(cte.name.as_str());
+                }
             }
             n += cte_refs_query(&we.body, &inner, visit);
             n
@@ -553,6 +566,34 @@ pub(crate) fn cte_refs_select(s: &Select, shadowed: &[&str], visit: &mut CteRefV
     }
     for e in select_exprs(s) {
         n += cte_refs_expr(e, shadowed, visit);
+    }
+    n += cte_refs_order_keys(&s.distinct_on, shadowed, visit);
+    n += cte_refs_order_keys(&s.order_by, shadowed, visit);
+    for (_, w) in &s.windows {
+        n += cte_refs_window(w, shadowed, visit);
+    }
+    n
+}
+
+fn cte_refs_order_keys(keys: &[OrderKey], shadowed: &[&str], visit: &mut CteRefVisitor) -> usize {
+    keys.iter()
+        .filter_map(|k| k.expr.as_ref())
+        .map(|e| cte_refs_expr(e, shadowed, visit))
+        .sum()
+}
+
+fn cte_refs_window(w: &WindowDef, shadowed: &[&str], visit: &mut CteRefVisitor) -> usize {
+    let mut n = 0;
+    for e in &w.partition {
+        n += cte_refs_expr(e, shadowed, visit);
+    }
+    for k in &w.order {
+        n += cte_refs_expr(&k.expr, shadowed, visit);
+    }
+    if let Some(f) = &w.frame {
+        for e in frame_offsets(f) {
+            n += cte_refs_expr(e, shadowed, visit);
+        }
     }
     n
 }
@@ -573,6 +614,12 @@ pub(crate) fn cte_refs_tableref(
     let mut n = 0;
     if let Some(sub) = &tref.subquery {
         n += cte_refs_query(sub, shadowed, visit);
+    }
+    if let Some(jt) = &tref.json_table {
+        n += cte_refs_expr(&jt.ctx, shadowed, visit) + cte_refs_expr(&jt.path, shadowed, visit);
+        for p in &jt.passing {
+            n += cte_refs_expr(&p.expr, shadowed, visit);
+        }
     }
     if let Some(args) = &tref.args {
         for a in args {
@@ -657,7 +704,29 @@ pub(crate) fn cte_refs_expr(e: &Expr, shadowed: &[&str], visit: &mut CteRefVisit
         Expr::GreatestLeast { args, .. } | Expr::NullIf { args, .. } => {
             args.iter().map(&mut sub).sum()
         }
-        Expr::FuncCall { args, .. } => args.iter().map(&mut sub).sum(),
+        Expr::FuncCall {
+            args,
+            filter,
+            within_group,
+            agg_order,
+            over,
+            ..
+        } => {
+            let mut n = args.iter().map(&mut sub).sum::<usize>();
+            if let Some(f) = filter {
+                n += sub(f);
+            }
+            if let Some(keys) = within_group {
+                n += cte_refs_order_keys(keys, shadowed, visit);
+            }
+            if let Some(keys) = agg_order {
+                n += cte_refs_order_keys(keys, shadowed, visit);
+            }
+            if let Some(w) = over {
+                n += cte_refs_window(w, shadowed, visit);
+            }
+            n
+        }
     }
 }
 
@@ -672,9 +741,9 @@ pub(crate) fn with_has_dml(wq: &WithQuery) -> bool {
 /// Each CTE binding's evaluation mode (spec/design/cte.md §3, writable-cte.md §3): a RECURSIVE or
 /// data-modifying CTE is ALWAYS materialized; otherwise a `MATERIALIZED` hint or ≥2 references →
 /// Materialize, else Inline.
-pub(crate) fn cte_modes(bindings: &[CteBinding]) -> Vec<CteMode> {
+pub(crate) fn cte_modes(bindings: &mut [CteBinding]) -> Vec<CteMode> {
     bindings
-        .iter()
+        .iter_mut()
         .map(|b| {
             if b.recursive.is_some() || matches!(b.source, CteSource::Dml(_)) {
                 return CteMode::Materialize;
@@ -684,12 +753,12 @@ pub(crate) fn cte_modes(bindings: &[CteBinding]) -> Vec<CteMode> {
             if b.expanded.get() {
                 return CteMode::Inline;
             }
-            match b.hint {
-                Some(true) => CteMode::Materialize,
-                Some(false) => CteMode::Inline,
-                None if b.refs.get() >= 2 => CteMode::Materialize,
-                None => CteMode::Inline,
+            if !b.hint.unwrap_or(b.refs.get() >= 2) {
+                return CteMode::Inline;
             }
+            // A write planned after this decision must keep the filter on the buffer scan.
+            b.at_reference = false;
+            CteMode::Materialize
         })
         .collect()
 }
@@ -819,10 +888,13 @@ pub(crate) fn cte_refs_returning(
     }
 }
 
-/// A FROM relation that is a plain table NAME — not a derived-table subquery, a table function, or
-/// a VALUES body. Only a plain relation can resolve to a CTE.
+/// Only an unqualified table name can resolve to a CTE.
 pub(crate) fn is_plain_relation(tref: &TableRef) -> bool {
-    tref.subquery.is_none() && tref.args.is_none() && tref.values.is_none()
+    tref.db.is_none()
+        && tref.subquery.is_none()
+        && tref.args.is_none()
+        && tref.values.is_none()
+        && tref.json_table.is_none()
 }
 
 /// The FROM relations of a SELECT in left-deep order: `from` (if present) then each join's table.
@@ -830,9 +902,8 @@ pub(crate) fn from_relations(s: &Select) -> impl Iterator<Item = &TableRef> {
     s.from.iter().chain(s.joins.iter().map(|j| &j.table))
 }
 
-/// Every top-level expression of a SELECT that can hold a sublink (select items, WHERE, GROUP BY,
-/// HAVING, join ON conditions) — for the sublink self-reference walk. ORDER BY keys are bare /
-/// qualified column references (never expressions — `OrderKey`), so they carry no sublink.
+/// Collect items, WHERE, GROUP BY, HAVING and JOIN conditions. The reference walker handles
+/// DISTINCT ON, ORDER BY and named windows separately.
 pub(crate) fn select_exprs(s: &Select) -> Vec<&Expr> {
     let mut v: Vec<&Expr> = Vec::new();
     if let SelectItems::Items(items) = &s.items {

@@ -24,6 +24,15 @@ fn main() -> jed::Result<()> {
         db.query_row("SELECT balance FROM account WHERE id = $1", (1,), |row| row.get(0))?;
     println!("balance = {balance:?}");
 
+    // A LEFT JOIN keeps requests for unknown IDs. Count those with no match.
+    let unmatched = "SELECT count(*) AS missing
+FROM (VALUES ($1::i32), ($2::i32)) AS requested(id)
+LEFT JOIN account AS a ON a.id = requested.id
+WHERE a.id IS NULL";
+    if let Some(missing) = db.query_row(unmatched, (1, 2), |row| row.get::<i64>(0))? {
+        println!("missing accounts = {missing}");
+    }
+
     // Collect one ordered column as an array and read its SQL text form.
     let positive = "SELECT ARRAY(SELECT id FROM account WHERE balance > 0 ORDER BY id)::text AS ids";
     if let Some(ids) = db.query_row(positive, (), |row| row.get::<String>(0))? {

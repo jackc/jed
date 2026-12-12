@@ -189,7 +189,7 @@ EXPLAIN SELECT i.id, d.id FROM p7_ix i LEFT JOIN p7_drv d ON i.id = d.ixid
 Hash Join
 left; keys=1; on:conjuncts=1
 20
-317
+146
 1
 Scan p7_ix
 Full scan; touched=1

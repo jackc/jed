@@ -398,7 +398,7 @@ SELECT id, CAST(date '2024-02-28' + 1 AS text) FROM ev WHERE id = 1
 2024-02-29
 
 # A text → date cast is not folded: its input grammar admits the clock-relative 'today' (date.md
-# §6). A timestamptz value is outside the fold domain (its arithmetic reads the session zone).
+# §6). Shifting an instant by a calendar day reads the session zone and stays unfolded.
 # cost: 16
 query I nosort
 SELECT id FROM ev WHERE d < CAST('2024-01-10' AS date) AND ts < CAST(timestamptz '2025-01-01 00:00:00+00' - interval '1 day' AS timestamp) ORDER BY id
