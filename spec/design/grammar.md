@@ -4294,6 +4294,9 @@ offered `0A000`, a kernel that is not an aggregate kernel or arguments its contr
 kernel's (no clause declares it). Any other attribute beside `KERNEL` (`SFUNC`, `STYPE`,
 `FINALFUNC`, `FINALFUNC_EXTRA`, `INITCOND`, `COMBINEFUNC`, the moving ones, `HYPOTHETICAL`) is
 `42P13` (*aggregate sfunc must not be specified with kernel*), as is an ordered-set argument list.
+An engine aggregate over built-in types can be the first definition in a database with no
+preloaded host routines (corpus `ddl/create_aggregate_first_kernel_jed.test`).
+
 `DROP AGGREGATE` names one as `name(direct ORDER BY aggregated)`, `name(ORDER BY every argument)`
 or `name(every argument)`, as PostgreSQL does. `CREATE OR REPLACE AGGREGATE`, the old syntax
 (`CREATE AGGREGATE name (BASETYPE = …)`) and `VARIADIC` arguments are `0A000`. `DROP AGGREGATE`

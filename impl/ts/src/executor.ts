@@ -15880,9 +15880,10 @@ export class Engine {
     const subject = `aggregate ${d.name}`;
     const k = engineAggregateKernel(subject, kernel);
     checkEngineAggregateArgs(subject, k, slots, d.args);
-    const reg = this.hostRegistry();
+    // The first definition can name an engine kernel in an environment with no host routines.
+    const reg = this.hostRegistry() ?? this.session.environment.definitionBase();
     checkAggregateUnique(snap, reg, d, args);
-    if (reg === null || bindKernelAggregate(snap, reg, d) === null) {
+    if (bindKernelAggregate(snap, reg, d) === null) {
       throw new Error("BUG: a kernel aggregate meeting its kernel's contract does not bind");
     }
     this.working().putAggregate(d);
