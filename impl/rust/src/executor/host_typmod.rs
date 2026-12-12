@@ -9,7 +9,7 @@
 //! true, the [`RExpr::HostTypmod`] node). Comparison, unification and matching ignore it.
 
 use super::*;
-use crate::host_type::{HostTypeEntry, HostTypmodApplyFn};
+use crate::host_type::{HostTypeEntry, HostTypmodApplyFn, HostTypmodReader};
 pub(crate) use crate::host_type::{host_typmod_name, host_typmod_of};
 
 /// `ty` with its host type (or an array's host element) carrying typmod `tm`. A `None` `tm`, or a
@@ -53,8 +53,19 @@ pub(crate) fn host_typmod_in(e: &HostTypeEntry, tm: &Option<TypeMod>) -> Result<
     if let Some(h) = tm.host_typmod {
         return Ok(Some(h));
     }
-    let mods: Vec<i64> = tm.precision.into_iter().chain(tm.scale).collect();
-    let v = (fns.input)(&mods)?;
+    let v = match &fns.input {
+        HostTypmodReader::Integer(input) => {
+            if tm.identifiers.is_some() {
+                return Err(EngineError::new(
+                    SqlState::SyntaxError,
+                    "expected an integer type modifier",
+                ));
+            }
+            let mods: Vec<i64> = tm.precision.into_iter().chain(tm.scale).collect();
+            input(&mods)?
+        }
+        HostTypmodReader::Text(input) => input(&tm.modifier_text(false))?,
+    };
     if v < 0 {
         return Err(EngineError::new(
             SqlState::InvalidParameterValue,

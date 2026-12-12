@@ -38,22 +38,18 @@ export function configure(builder: EnvironmentBuilder): void {
       }
     }
   });
-  // octets(2) keeps the first two bytes after bytea_io decodes the text.
+  // octets(pair) keeps two bytes, octets(quad) keeps four.
   builder.registerType({
     name: 'octets',
     componentId: 'example.com/tag',
     codec: 'bytea_io',
     typmod: {
-      in(mods: bigint[]) {
-        if (mods.length !== 1 || mods[0]! < 1n || mods[0]! > 255n) {
-          throw new EngineError(
-            'invalid_parameter_value',
-            'expected a byte count between 1 and 255'
-          );
-        }
-        return Number(mods[0]);
+      textIn(mods: string[]) {
+        if (mods.length === 1 && mods[0] === 'pair') return 2;
+        if (mods.length === 1 && mods[0] === 'quad') return 4;
+        throw new EngineError('invalid_parameter_value', 'expected pair or quad');
       },
-      out: (n: number) => '(' + n + ')',
+      out: (n: number) => (n === 2 ? '(pair)' : '(quad)'),
       apply: (body: Uint8Array, n: number) => body.slice(0, n)
     }
   });

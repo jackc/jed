@@ -807,6 +807,7 @@ var supportedCapabilities = []string{
 	"ddl.create_aggregate_keeps_inputs",
 	"host.comparison_casts",
 	"host.typmods",
+	"host.text_typmods",
 	// Host typmod-aware and session-reading inputs (builtin-registration.md §7 step 6c item 6c).
 	"host.typmod_input",
 	"host.session_input",

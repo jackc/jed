@@ -748,6 +748,11 @@ func TestHostTypeTypmod(t *testing.T) {
 		{jed.NewHostType("m", "test/m", in, out).WithTypmod(nil, tmOut, apply), "required together"},
 		{jed.NewHostType("m", "test/m", in, out).WithTypmod(tmIn, nil, apply), "required together"},
 		{jed.NewHostType("m", "test/m", in, out).WithTypmod(tmIn, tmOut, nil), "required together"},
+		{jed.NewHostType("m", "test/m", in, out).WithTextTypmod(nil, tmOut, apply), "required together"},
+		{jed.NewHostIntType("m", "test/m", jed.HostInt32, iin, iout).WithTextTypmod(func([]string) (int32, error) { return 1, nil }, tmOut, apply), "WithIntTypmod"},
+		{jed.NewHostIntType("m", "test/m", jed.HostInt32, iin, iout).
+			WithIntTypmod(tmIn, tmOut, intApply).
+			WithTextTypmod(func([]string) (int32, error) { return 1, nil }, tmOut, apply), "WithIntTypmod"},
 	} {
 		err := jed.NewEnvironmentBuilder().RegisterType(c.ty)
 		var ee *jed.EngineError
@@ -759,6 +764,9 @@ func TestHostTypeTypmod(t *testing.T) {
 	for _, ty := range []*jed.HostType{
 		jed.NewHostIntType("m", "test/m", jed.HostInt16, iin, iout).WithIntTypmod(tmIn, tmOut, intApply),
 		jed.NewHostBytesType("m", "test/m", 4, in, out).WithTypmod(tmIn, tmOut, apply),
+		jed.NewHostType("m", "test/m", in, out).
+			WithIntTypmod(tmIn, tmOut, intApply).
+			WithTextTypmod(func([]string) (int32, error) { return 1, nil }, tmOut, apply),
 	} {
 		if err := jed.NewEnvironmentBuilder().RegisterType(ty); err != nil {
 			t.Errorf("register: %v", err)

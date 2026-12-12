@@ -1993,14 +1993,11 @@ func parseIntervalTypmod(input string, tm *temporalTypmod) (Interval, error) {
 }
 
 // render is a parsed type modifier as SQL text after its type name, in persisted-token spacing:
-// `(p)`, `(p, s)`, ` day to second (3)`.
+// `(p)`, `(p, s)`, `(point, 4326)`, ` day to second (3)`.
 func (tm *typeMod) render() string {
 	prec := ""
-	switch {
-	case tm.Precision != nil && tm.Scale != nil:
-		prec = fmt.Sprintf("(%d, %d)", *tm.Precision, *tm.Scale)
-	case tm.Precision != nil:
-		prec = fmt.Sprintf("(%d)", *tm.Precision)
+	if mods := tm.modifierText(true); len(mods) > 0 {
+		prec = "(" + strings.Join(mods, ", ") + ")"
 	}
 	q, ok := intervalQualifierByCode(tm.IntervalFields)
 	switch {

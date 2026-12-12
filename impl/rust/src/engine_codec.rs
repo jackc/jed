@@ -210,7 +210,9 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
             c.width_of_typmod = Some(crate::host_type::decimal_width_of_typmod);
             // numeric(p,s) as a host type naming decimal_io takes it (§7 step 6c item 6d).
             c.host_typmod = Some(crate::host_type::HostTypmod {
-                input: Arc::new(decimal_host_typmod_in),
+                input: crate::host_type::HostTypmodReader::Integer(Arc::new(
+                    decimal_host_typmod_in,
+                )),
                 output: Arc::new(decimal_host_typmod_out),
                 apply: crate::host_type::HostTypmodApplyFn::Class(
                     crate::host_class_lanes::ClassLane::Decimal,
@@ -229,7 +231,7 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
                 Arc::new(precision_typmod_apply)
             };
             c.host_typmod = Some(crate::host_type::HostTypmod {
-                input: Arc::new(precision_typmod_in),
+                input: crate::host_type::HostTypmodReader::Integer(Arc::new(precision_typmod_in)),
                 output: Arc::new(|tm: i32| format!("({tm})")),
                 apply: crate::host_type::HostTypmodApplyFn::Int(apply),
             });
@@ -241,7 +243,7 @@ fn bind_codec(row: &'static EngineCodecRow) -> EngineCodec {
             c.packing = Some(INTERVAL_TYPMOD);
             c.decl_typmod = Some(decl_precision_typmod);
             c.host_typmod = Some(crate::host_type::HostTypmod {
-                input: Arc::new(precision_typmod_in),
+                input: crate::host_type::HostTypmodReader::Integer(Arc::new(precision_typmod_in)),
                 output: Arc::new(|tm: i32| format!("({tm})")),
                 apply: crate::host_type::HostTypmodApplyFn::Class(
                     crate::host_class_lanes::ClassLane::Interval,
@@ -315,8 +317,7 @@ pub(crate) fn decimal_host_typmod_in(mods: &[i64]) -> Result<i32> {
     let tm = crate::ast::TypeMod {
         precision: mods.first().copied(),
         scale: mods.get(1).copied(),
-        interval_fields: 0,
-        host_typmod: None,
+        ..Default::default()
     };
     let d = crate::executor::validate_decimal_typmod(&tm)?;
     Ok((DECIMAL_TYPMOD.pack)((Some(d), None, None)))
@@ -544,8 +545,7 @@ fn precision_typmod_in(mods: &[i64]) -> Result<i32> {
     let tm = crate::ast::TypeMod {
         precision: mods.first().copied(),
         scale: mods.get(1).copied(),
-        interval_fields: 0,
-        host_typmod: None,
+        ..Default::default()
     };
     let t = crate::executor::validate_temporal_typmod(&tm)?;
     Ok(i32::from(

@@ -198,6 +198,16 @@ pub type HostTypeKey = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
 /// is. Must be a pure function of the modifiers.
 pub type HostTypmodIn = Arc<dyn Fn(&[i64]) -> Result<i32> + Send + Sync>;
 
+/// [`HostTypmodIn`] for modifiers accepting identifiers. Integers use canonical decimal text,
+/// bare identifiers are folded and quoted identifiers keep their case.
+pub type HostTextTypmodIn = Arc<dyn Fn(&[String]) -> Result<i32> + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) enum HostTypmodReader {
+    Integer(HostTypmodIn),
+    Text(HostTextTypmodIn),
+}
+
 /// A host type's `typmod_out`: a typmod → the text that follows the type's name (`(3)`). Must be a
 /// pure function of the typmod; it cannot fail.
 pub type HostTypmodOut = Arc<dyn Fn(i32) -> String + Send + Sync>;
@@ -284,7 +294,7 @@ pub(crate) enum HostSessionRead {
 /// A registered type modifier's three functions (host-types.md §2.5).
 #[derive(Clone)]
 pub(crate) struct HostTypmod {
-    pub(crate) input: HostTypmodIn,
+    pub(crate) input: HostTypmodReader,
     pub(crate) output: HostTypmodOut,
     pub(crate) apply: HostTypmodApplyFn,
 }
@@ -697,7 +707,23 @@ impl HostType {
         apply: impl Fn(&[u8], i32, bool) -> Result<Vec<u8>> + Send + Sync + 'static,
     ) -> Self {
         self.typmod = Some(HostTypmod {
-            input: Arc::new(input),
+            input: HostTypmodReader::Integer(Arc::new(input)),
+            output: Arc::new(output),
+            apply: HostTypmodApplyFn::Bytes(Arc::new(apply)),
+        });
+        self
+    }
+
+    /// Like [`HostType::with_typmod`], with one or two identifier or integer modifiers.
+    /// The reader sees the arguments as text ([`HostTextTypmodIn`]).
+    pub fn with_text_typmod(
+        mut self,
+        input: impl Fn(&[String]) -> Result<i32> + Send + Sync + 'static,
+        output: impl Fn(i32) -> String + Send + Sync + 'static,
+        apply: impl Fn(&[u8], i32, bool) -> Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        self.typmod = Some(HostTypmod {
+            input: HostTypmodReader::Text(Arc::new(input)),
             output: Arc::new(output),
             apply: HostTypmodApplyFn::Bytes(Arc::new(apply)),
         });
@@ -713,7 +739,7 @@ impl HostType {
         apply: impl Fn(i64, i32, bool) -> Result<i64> + Send + Sync + 'static,
     ) -> Self {
         self.typmod = Some(HostTypmod {
-            input: Arc::new(input),
+            input: HostTypmodReader::Integer(Arc::new(input)),
             output: Arc::new(output),
             apply: HostTypmodApplyFn::Int(Arc::new(apply)),
         });

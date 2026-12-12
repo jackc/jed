@@ -909,12 +909,14 @@ const (
 // range validation (1..=1000, 0..=p; else 22023) is at resolve. An interval type name may instead
 // carry a field qualifier (`interval DAY TO SECOND(3)` — spec/design/interval.md §6.1):
 // IntervalFields is its datetime_units.toml code and Precision the optional `SECOND(p)`. Only an
-// interval has no precision, so Precision is non-nil for every other type modifier.
+// interval qualifier or a host identifier can occupy the precision position without an integer.
 type typeMod struct {
 	// Signed: a numeric typmod may carry a leading '-' (grammar.md §14); a negative value on any
-	// other type is refused at resolve (42601).
+	// other built-in type is refused at resolve (42601).
 	Precision *int64
 	Scale     *int64
+	// Identifiers holds a host modifier's identifier wherever the corresponding integer is nil.
+	Identifiers [2]string
 	// IntervalFields is the interval field qualifier's code (1..=13), or 0 for none.
 	IntervalFields uint8
 	// HostTypmod is a host type's typmod already read (host-types.md §2.5): the modifier a resolved

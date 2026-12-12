@@ -330,7 +330,7 @@ match (the cast's coercion cost included), and a tie goes to the built-in operat
 A type may take a **type modifier**, as `varchar(12)` does: `tag(12)`. It registers three functions
 together:
 
-- **`typmod_in`** turns the modifiers written after the name (one or two integers) into a
+- **`typmod_in`** turns the modifiers written after the name (by default, one or two integers) into a
   non-negative 32-bit typmod, or rejects them. A `jed` error is raised as is; any other error is
   `22023`.
 - **`typmod_out`** turns a typmod back into the text after the name, `(12)`. jed uses it wherever it
@@ -344,6 +344,12 @@ together:
 
 `apply` takes and returns the value in its class's form: the bytes, or the integer for an integer
 class. Registering the other form for the class, or a typmod on a preloaded type, is `22023`.
+
+A bytes-based type can also accept identifiers, as in `shape(Point,-12)`. Use
+`WithTextTypmod` in Go, `with_text_typmod` in Rust or `typmod.textIn` in place of
+`typmod.in` in TypeScript. The reader receives one or two strings. For example,
+`Point` becomes `point`, `"Point"` keeps its case and `0012` becomes `12`. Integer arguments must fit in a signed 64-bit value. The reader
+still returns one non-negative 32-bit integer. Use the same output and apply callbacks.
 
 A modifier may follow the name wherever a type is written: a column, a composite field, a domain's
 base type, an array element (`tag(12)[]`), `CAST`, `::` and a typed literal. `typmod_apply` runs

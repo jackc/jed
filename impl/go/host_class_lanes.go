@@ -168,8 +168,7 @@ type HostJSONBTypmodApply func(v JSONNode, typmod int32, explicit bool) (JSONNod
 // WithFloatTypmod is [HostType.WithTypmod] for a float-class type, whose apply takes and returns the
 // value. RegisterType rejects it on another class (SQLSTATE 22023).
 func (t *HostType) WithFloatTypmod(in HostTypmodIn, out HostTypmodOut, apply HostFloatTypmodApply) *HostType {
-	t.typmodIn, t.typmodOut, t.classLane = in, out, "float"
-	t.classTypmodApply = nil
+	t.setTypmod("float", integerTypmodReader(in), out)
 	if apply != nil {
 		f32 := t.class == layoutFloat32
 		t.classTypmodApply = func(c Value, tm int32, explicit bool) (Value, error) {
@@ -186,8 +185,7 @@ func (t *HostType) WithFloatTypmod(in HostTypmodIn, out HostTypmodOut, apply Hos
 // WithDecimalTypmod is [HostType.WithTypmod] for a decimal-class type. RegisterType rejects it on
 // another class (SQLSTATE 22023).
 func (t *HostType) WithDecimalTypmod(in HostTypmodIn, out HostTypmodOut, apply HostDecimalTypmodApply) *HostType {
-	t.typmodIn, t.typmodOut, t.classLane = in, out, "decimal"
-	t.classTypmodApply = nil
+	t.setTypmod("decimal", integerTypmodReader(in), out)
 	if apply != nil {
 		t.classTypmodApply = func(c Value, tm int32, explicit bool) (Value, error) {
 			d, err := apply(*c.decimal(), tm, explicit)
@@ -203,8 +201,7 @@ func (t *HostType) WithDecimalTypmod(in HostTypmodIn, out HostTypmodOut, apply H
 // WithIntervalTypmod is [HostType.WithTypmod] for an interval-class type. RegisterType rejects it on
 // another class (SQLSTATE 22023).
 func (t *HostType) WithIntervalTypmod(in HostTypmodIn, out HostTypmodOut, apply HostIntervalTypmodApply) *HostType {
-	t.typmodIn, t.typmodOut, t.classLane = in, out, "interval"
-	t.classTypmodApply = nil
+	t.setTypmod("interval", integerTypmodReader(in), out)
 	if apply != nil {
 		t.classTypmodApply = func(c Value, tm int32, explicit bool) (Value, error) {
 			iv, err := apply(c.interval(), tm, explicit)
@@ -220,8 +217,7 @@ func (t *HostType) WithIntervalTypmod(in HostTypmodIn, out HostTypmodOut, apply 
 // WithJSONBTypmod is [HostType.WithTypmod] for a jsonb-class type. RegisterType rejects it on
 // another class (SQLSTATE 22023).
 func (t *HostType) WithJSONBTypmod(in HostTypmodIn, out HostTypmodOut, apply HostJSONBTypmodApply) *HostType {
-	t.typmodIn, t.typmodOut, t.classLane = in, out, "jsonb"
-	t.classTypmodApply = nil
+	t.setTypmod("jsonb", integerTypmodReader(in), out)
 	if apply != nil {
 		t.classTypmodApply = func(c Value, tm int32, explicit bool) (Value, error) {
 			n, err := apply(*c.jsonb(), tm, explicit)

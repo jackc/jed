@@ -108,8 +108,8 @@ type HostType struct {
 	category  byte
 	preferred bool
 	// typmodIn, typmodOut and typmodApply (or intTypmodApply for an integer class) are the type's
-	// type modifier (WithTypmod / WithIntTypmod, host-types.md §2.5); nil when it takes none.
-	typmodIn       HostTypmodIn
+	// type modifier (WithTypmod / WithTextTypmod / WithIntTypmod, host-types.md §2.5); nil when it takes none.
+	typmodIn       func(*typeMod) (int32, error)
 	typmodOut      HostTypmodOut
 	typmodApply    HostTypmodApply
 	intTypmodApply HostIntTypmodApply
@@ -224,6 +224,11 @@ func (t *HostType) WithClassRule(rule HostClassRule) *HostType { t.classRule = r
 // is raised as is; any other error as SQLSTATE 22023. It must be a pure function of mods.
 type HostTypmodIn func(mods []int64) (int32, error)
 
+// HostTextTypmodIn receives a bytes-class type's one or two identifier or integer modifiers.
+// Unquoted identifiers are folded and integers are formatted in decimal. Its result and error
+// contract are those of [HostTypmodIn].
+type HostTextTypmodIn func(mods []string) (int32, error)
+
 // HostTypmodOut renders a typmod as the text that follows the type's name (`(3)`). It must be a
 // pure function of typmod.
 type HostTypmodOut func(typmod int32) string
@@ -236,19 +241,39 @@ type HostTypmodApply func(body []byte, typmod int32, explicit bool) ([]byte, err
 // HostIntTypmodApply is [HostTypmodApply] for an integer-class type: it takes and returns the value.
 type HostIntTypmodApply func(v int64, typmod int32, explicit bool) (int64, error)
 
+// setTypmod replaces the whole declaration. An earlier apply routine from
+// another lane cannot satisfy or mask this registration.
+func (t *HostType) setTypmod(lane string, in func(*typeMod) (int32, error), out HostTypmodOut) {
+	t.classLane, t.typmodIn, t.typmodOut = lane, in, out
+	t.typmodApply, t.intTypmodApply, t.classTypmodApply = nil, nil, nil
+}
+
 // WithTypmod gives a bytes-class type (varbytes or bytes(n)) a type modifier, as varchar(n) has one
 // (spec/design/host-types.md §2.5): in reads the modifiers written after the name, out renders a
 // typmod after the name, and apply coerces a value to a typmod wherever one is declared or cast to.
 // RegisterType rejects it on an integer class (SQLSTATE 22023; use WithIntTypmod).
 func (t *HostType) WithTypmod(in HostTypmodIn, out HostTypmodOut, apply HostTypmodApply) *HostType {
-	t.typmodIn, t.typmodOut, t.typmodApply = in, out, apply
+	t.setTypmod("bytes", integerTypmodReader(in), out)
+	t.typmodApply = apply
+	return t
+}
+
+// WithTextTypmod is [HostType.WithTypmod] with support for identifier arguments,
+// as in shape(Point,4326). The stored modifier remains a nonnegative int32.
+func (t *HostType) WithTextTypmod(in HostTextTypmodIn, out HostTypmodOut, apply HostTypmodApply) *HostType {
+	t.setTypmod("bytes", nil, out)
+	t.typmodApply = apply
+	if in != nil {
+		t.typmodIn = func(tm *typeMod) (int32, error) { return in(tm.modifierText(false)) }
+	}
 	return t
 }
 
 // WithIntTypmod is [HostType.WithTypmod] for an integer-class type, whose apply takes and returns the
 // value. RegisterType rejects it on a bytes class (SQLSTATE 22023).
 func (t *HostType) WithIntTypmod(in HostTypmodIn, out HostTypmodOut, apply HostIntTypmodApply) *HostType {
-	t.typmodIn, t.typmodOut, t.intTypmodApply = in, out, apply
+	t.setTypmod("int", integerTypmodReader(in), out)
+	t.intTypmodApply = apply
 	return t
 }
 
@@ -641,7 +666,7 @@ type hostTypeEntry struct {
 	preferred bool
 	// typmodIn, typmodOut, typmodApply and intTypmodApply are a registered type's type modifier
 	// (host-types.md §2.5); nil when it takes none (and on a placeholder).
-	typmodIn       HostTypmodIn
+	typmodIn       func(*typeMod) (int32, error)
 	typmodOut      HostTypmodOut
 	typmodApply    HostTypmodApply
 	intTypmodApply HostIntTypmodApply
@@ -871,7 +896,7 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 		// typmod input, and decimal_io's slot width by typmod, decPack).
 		// A codec without a modifier leaves the host's own modifier in place.
 		if c.hostTypmodIn != nil {
-			e.typmodIn, e.typmodOut, e.intTypmodApply = c.hostTypmodIn, c.hostTypmodOut, c.hostIntTypmodApply
+			e.typmodIn, e.typmodOut, e.intTypmodApply = integerTypmodReader(c.hostTypmodIn), c.hostTypmodOut, c.hostIntTypmodApply
 			e.classTypmodApply, e.classTypmodInput = c.hostClassTypmodApply, c.hostClassTypmodInput
 		}
 		if c.row.sessionInput {
@@ -2665,20 +2690,13 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 	}
 	if t.typmodIn != nil || t.typmodOut != nil || t.typmodApply != nil || t.intTypmodApply != nil || t.classTypmodApply != nil {
 		lane := classLaneOf(t.class)
-		registered := t.classLane
-		switch {
-		case t.intTypmodApply != nil:
-			registered = "int"
-		case t.typmodApply != nil:
-			registered = "bytes"
-		}
 		switch {
 		case t.class == layoutBool:
 			// A bool type takes no typmod (layout-classes.md §13.7 7d item 2).
 			return newError(InvalidParameterValue, "host type "+t.name+": a bool class takes no type modifier")
 		case t.typmodIn == nil || t.typmodOut == nil || (t.typmodApply == nil && t.intTypmodApply == nil && t.classTypmodApply == nil):
 			return newError(InvalidParameterValue, "host type "+t.name+": typmod_in, typmod_out and typmod_apply are required together")
-		case registered != lane:
+		case t.classLane != lane:
 			return newError(InvalidParameterValue, fmt.Sprintf("host type %s: %s takes its typmod with %s", t.name, lanePhrase(lane), laneTypmodForm(lane)))
 		}
 	}

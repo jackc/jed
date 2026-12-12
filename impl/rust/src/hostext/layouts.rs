@@ -1175,6 +1175,27 @@ fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             rawbytes_apply,
         ),
     );
+    // A text reader over the same codec exercises folding, quoting and integer rendering.
+    types.push(
+        HostType::new_codec("shape", COMPONENT_ID, "bytea_io").with_text_typmod(
+            |mods| {
+                if mods == ["point", "-12"]
+                    || mods == ["point", "-9223372036854775808"]
+                    || mods == ["123"]
+                    || mods == ["1", "Case"]
+                {
+                    Ok(2)
+                } else {
+                    Err(EngineError::new(
+                        SqlState::InvalidParameterValue,
+                        "invalid type modifier for type shape",
+                    ))
+                }
+            },
+            |_| "(point,-12)".to_string(),
+            rawbytes_apply,
+        ),
+    );
     // isots and isotstz name the codecs with a typmod and a session input (builtin-registration.md
     // §7 step 6c item 6c): isots is an int64 type whose input, output and precision typmod are
     // timestamp's (timestamp_io), isotstz one whose are timestamptz's (timestamptz_io): its input

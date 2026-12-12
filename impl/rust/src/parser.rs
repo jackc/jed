@@ -2120,11 +2120,6 @@ impl Parser {
         })
     }
 
-    /// Parse an optional parenthesized type modifier `"(" integer ("," integer)? ")"` that
-    /// follows a type name (the first parameterized type, decimal — spec/grammar/grammar.ebnf
-    /// `type_name`). The shape is accepted for any type name; whether a typmod is *meaningful*
-    /// (decimal only) and in range (1..=1000, 0..=p) is decided at resolve. Empty parens or a
-    /// non-integer inside is a 42601 syntax error.
     /// Consume a trailing array type suffix `[]` (spec/design/array.md §1) after a type name (and
     /// its optional typmod). Returns whether the type is an array. Multiple `[][]` collapse to one
     /// array level — multidimensionality is a value property, not array-of-array (§2), so the type
@@ -2141,36 +2136,19 @@ impl Parser {
     }
 
     /// Whether a `type(p[, s]) '…'` typed literal starts at the cursor: a type-naming word, `(`,
-    /// one or two integers, `)`, then a string (grammar.md §36). A reserved word is excluded, as
+    /// one or two modifiers, `)`, then a string (grammar.md §36). A reserved word is excluded, as
     /// for `type '…'`.
     fn at_typmod_literal(&self) -> bool {
         let tok = |i: usize| self.tokens.get(self.pos + i);
-        if !is_ident(self.peek()) || is_reserved_word(self.peek()) {
-            return false;
-        }
-        // An argument is an integer, optionally negated (`numeric(3, -2) '…'`).
-        let int_at = |i: usize| -> Option<usize> {
-            match tok(i) {
-                Some(Token::Int(_)) => Some(i + 1),
-                Some(Token::Minus) if matches!(tok(i + 1), Some(Token::Int(_))) => Some(i + 2),
-                _ => None,
-            }
-        };
-        if !matches!(tok(1), Some(Token::LParen)) {
-            return false;
-        }
-        let Some(mut i) = int_at(2) else {
+        let (Token::Word(name) | Token::QuotedIdent(name)) = self.peek() else {
             return false;
         };
-        if matches!(tok(i), Some(Token::Comma)) {
-            let Some(next) = int_at(i + 1) else {
-                return false;
-            };
-            i = next;
-        }
-        if !matches!(tok(i), Some(Token::RParen)) {
+        if is_reserved_word(self.peek()) {
             return false;
         }
+        let Some((i, identifier)) = modifier_list(&self.tokens[self.pos..]) else {
+            return false;
+        };
         // `TIMESTAMP(p) WITH|WITHOUT TIME ZONE '…'` / `TIME(p) …` (grammar.md §36).
         let word = |k: usize, w: &str| matches!(tok(k), Some(Token::Word(x)) if x == w);
         if matches!(self.peek(), Token::Word(w) if w == "timestamp" || w == "time")
@@ -2178,30 +2156,33 @@ impl Parser {
             && word(i + 2, "time")
             && word(i + 3, "zone")
         {
-            return matches!(tok(i + 4), Some(Token::Str(_)));
+            return !identifier && matches!(tok(i + 4), Some(Token::Str(_)));
         }
+        // Keep ordinary f(column) calls off the type lookup path.
         matches!(tok(i + 1), Some(Token::Str(_)))
+            && (!identifier || accepts_typmod_identifiers(name))
     }
 
-    fn parse_type_mod(&mut self) -> Result<Option<TypeMod>> {
+    fn parse_type_mod(&mut self, name: &str) -> Result<Option<TypeMod>> {
         if !matches!(self.peek(), Token::LParen) {
             return Ok(None);
         }
         self.bump(); // '('
-        let precision = self.expect_signed_typmod_int()?;
-        let scale = if matches!(self.peek(), Token::Comma) {
+        let mut tm = TypeMod::default();
+        for (i, slot) in [&mut tm.precision, &mut tm.scale].into_iter().enumerate() {
+            if is_ident(self.peek()) && accepts_typmod_identifiers(name) {
+                let ids = tm.identifiers.get_or_insert_with(Default::default);
+                ids[i] = Some(self.expect_identifier()?);
+            } else {
+                *slot = Some(self.expect_signed_typmod_int(name)?);
+            }
+            if i != 0 || !matches!(self.peek(), Token::Comma) {
+                break;
+            }
             self.bump();
-            Some(self.expect_signed_typmod_int()?)
-        } else {
-            None
-        };
+        }
         self.expect(&Token::RParen)?;
-        Ok(Some(TypeMod {
-            precision: Some(precision),
-            scale,
-            interval_fields: 0,
-            host_typmod: None,
-        }))
+        Ok(Some(tm))
     }
 
     /// The type modifier after `base_type`: for `interval`, a field qualifier
@@ -2214,14 +2195,16 @@ impl Parser {
         // `char` / `character` without a length is `char(1)` in every type position (bpchar.md §1).
         if base_type == CHAR_KW {
             *base_type = "bpchar".to_string();
-            return Ok(Some(self.parse_type_mod()?.unwrap_or(CHAR_DEFAULT_MOD)));
+            return Ok(Some(
+                self.parse_type_mod(base_type)?.unwrap_or(CHAR_DEFAULT_MOD),
+            ));
         }
         if base_type == "interval"
             && let Some(tm) = self.parse_interval_qualifier()?
         {
             return Ok(Some(tm));
         }
-        let tm = self.parse_type_mod()?;
+        let tm = self.parse_type_mod(base_type)?;
         if tm.is_some()
             && (base_type == "timestamp" || base_type == "time")
             && let Some(with) = self.consume_time_zone_suffix()
@@ -2295,7 +2278,7 @@ impl Parser {
             precision,
             scale: None,
             interval_fields: q.code,
-            host_typmod: None,
+            ..Default::default()
         }))
     }
 
@@ -2309,14 +2292,29 @@ impl Parser {
     }
 
     /// A parenthesized type modifier's argument: an integer with an optional leading `-`, folded
-    /// into the constant as PostgreSQL's `doNegate` does (`numeric(3, -2)` — grammar.md §14). Only
-    /// a `numeric` typmod admits the negative value; resolve refuses it elsewhere (42601).
-    fn expect_signed_typmod_int(&mut self) -> Result<i64> {
-        if matches!(self.peek(), Token::Minus) {
+    /// into the constant as PostgreSQL's `doNegate` does (`numeric(3, -2)` — grammar.md §14).
+    fn expect_signed_typmod_int(&mut self, name: &str) -> Result<i64> {
+        let neg = matches!(self.peek(), Token::Minus);
+        if neg {
             self.bump();
-            return Ok(-self.expect_typmod_int()?);
         }
-        self.expect_typmod_int()
+        // Host readers receive the exact signed integer. The lexer admits 2^63 for i64::MIN.
+        // Built-ins keep their own range checks after expect_typmod_int clamps that magnitude.
+        if matches!(self.peek(), Token::Int(m) if *m > i64::MAX as u64)
+            && !crate::host_type::builtin_type_name(name)
+        {
+            self.bump();
+            return if neg {
+                Ok(i64::MIN)
+            } else {
+                Err(EngineError::new(
+                    SqlState::NumericValueOutOfRange,
+                    "value out of range: type modifier exceeds the maximum signed 64-bit value",
+                ))
+            };
+        }
+        let n = self.expect_typmod_int()?;
+        Ok(if neg { -n } else { n })
     }
 
     /// `DROP TABLE [IF EXISTS] <name> [, …] [CASCADE | RESTRICT]`. Removes the named
@@ -7812,8 +7810,7 @@ impl Parser {
         // PostgreSQL's `ConstInterval '(' Iconst ')' Sconst` and `func_name '(' func_arg_list ')'
         // Sconst`: `INTERVAL(2) '1.2345'`, `NUMERIC(5,2) '1.239'`, `TIMESTAMP(1) '…'`,
         // `VARCHAR(2) 'abc'`. It is `CAST('…' AS type(p[, s]))` over a string-literal operand.
-        // Recognized by the lookahead word `(` integer [`,` integer] `)` string, so `f(1)` followed
-        // by anything else stays a function call.
+        // The trailing string distinguishes a typed literal from a function call.
         if self.at_typmod_literal() {
             return outline(|| {
                 let type_pos = self.here();
@@ -7824,7 +7821,7 @@ impl Parser {
                     type_name = "bpchar".to_string();
                 }
                 reject_timetz(&type_name)?;
-                let type_mod = self.parse_type_mod()?;
+                let type_mod = self.parse_type_mod(&type_name)?;
                 // `TIMESTAMP(3) WITH TIME ZONE '…'` / `TIME(3) WITHOUT TIME ZONE '…'` (grammar.md
                 // §36): the zone suffix renames the type to its two-word alias.
                 if (type_name == "timestamp" || type_name == "time")
@@ -8104,7 +8101,7 @@ impl Parser {
                     _ => ("localtime", "time"),
                 };
                 self.bump(); // keyword
-                let type_mod = self.parse_type_mod()?;
+                let type_mod = self.parse_type_mod(type_name)?;
                 Ok(Expr::Cast {
                     inner: Box::new(clock_call(func, here)),
                     type_name: type_name.to_string(),
@@ -8946,6 +8943,29 @@ pub fn render_tokens(tokens: &[Token]) -> String {
     parts.join(" ")
 }
 
+/// Look ahead for a type name followed by one or two modifier arguments. Return the
+/// closing parenthesis index and whether an argument is an identifier.
+fn modifier_list(tokens: &[Token]) -> Option<(usize, bool)> {
+    if !matches!(tokens.get(1), Some(Token::LParen)) || !is_ident(tokens.first()?) {
+        return None;
+    }
+    let mut identifier = false;
+    let mut arg_end = |i: usize| match tokens.get(i)? {
+        Token::Int(_) => Some(i + 1),
+        Token::Minus if matches!(tokens.get(i + 1), Some(Token::Int(_))) => Some(i + 2),
+        t if is_ident(t) => {
+            identifier = true;
+            Some(i + 1)
+        }
+        _ => None,
+    };
+    let mut i = arg_end(2)?;
+    if matches!(tokens.get(i), Some(Token::Comma)) {
+        i = arg_end(i + 1)?;
+    }
+    matches!(tokens.get(i), Some(Token::RParen)).then_some((i, identifier))
+}
+
 /// Rewrite references to one table column in persisted expression text, then reparse the result.
 /// Stored expressions have no source positions, so this walks the canonical token stream: bare
 /// identifiers and `table.column` names are columns; function/type/named-argument identifiers and
@@ -8957,7 +8977,23 @@ pub(crate) fn rewrite_column_identifier(
     new: &str,
 ) -> Result<(String, Expr)> {
     let mut tokens = lex(text)?;
+    let mut skip_until = 0;
     for i in 0..tokens.len() {
+        if i < skip_until {
+            continue;
+        }
+        // A name in a cast's type modifier or a typed literal is data. An ordinary
+        // f(column) may look identical up to the closing parenthesis.
+        if let Some((end, true)) = modifier_list(&tokens[i..]) {
+            let prev = i.checked_sub(1).and_then(|j| tokens.get(j));
+            if matches!(prev, Some(Token::DoubleColon))
+                || matches!(prev, Some(Token::Word(w)) if w == "as")
+                || matches!(tokens.get(i + end + 1), Some(Token::Str(_)))
+            {
+                skip_until = i + end + 1;
+                continue;
+            }
+        }
         if !token_names(&tokens[i], old) {
             continue;
         }
@@ -9138,6 +9174,11 @@ fn render_token(t: &Token) -> String {
         Token::Op(s) => s.clone(),
         Token::Eof => String::new(),
     }
+}
+
+/// Built-in names keep their integer-only syntax. Host opt-in is checked at resolve.
+fn accepts_typmod_identifiers(name: &str) -> bool {
+    !crate::host_type::builtin_type_name(name)
 }
 
 /// Whether a token can be an identifier: a bare word or a quoted identifier (grammar.md §3).
@@ -9656,6 +9697,7 @@ const CHAR_DEFAULT_MOD: TypeMod = TypeMod {
     precision: Some(1),
     scale: None,
     interval_fields: 0,
+    identifiers: None,
     host_typmod: None,
 };
 

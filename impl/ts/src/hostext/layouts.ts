@@ -161,6 +161,27 @@ function boundedTypmodIn(mods: bigint[]): number {
   return oneModifier(mods, 1n, 1000n, "length for type bounded must be between 1 and 1000");
 }
 
+function rawbytesApply(body: Uint8Array, n: number, explicit: boolean): Uint8Array {
+  if (body.length <= n) return body;
+  if (!explicit) {
+    throw new EngineError("string_data_right_truncation", `value too long for type rawbytes(${n})`);
+  }
+  return body.slice(0, n);
+}
+
+function shapeTypmodIn(mods: string[]): number {
+  if (
+    (mods.length === 2 &&
+      mods[0] === "point" &&
+      (mods[1] === "-12" || mods[1] === "-9223372036854775808")) ||
+    (mods.length === 1 && mods[0] === "123") ||
+    (mods.length === 2 && mods[0] === "1" && mods[1] === "Case")
+  ) {
+    return 2;
+  }
+  throw new EngineError("invalid_parameter_value", "invalid type modifier for type shape");
+}
+
 function step64TypmodIn(mods: bigint[]): number {
   return oneModifier(mods, 1n, 1000000n, "step for type step64 must be between 1 and 1000000");
 }
@@ -1432,17 +1453,14 @@ function register(b: EnvironmentBuilder): void {
       in: (mods) =>
         oneModifier(mods, 1n, 1000n, "length for type rawbytes must be between 1 and 1000"),
       out: parenTypmodOut,
-      apply(body: Uint8Array, n: number, explicit: boolean): Uint8Array {
-        if (body.length <= n) return body;
-        if (!explicit) {
-          throw new EngineError(
-            "string_data_right_truncation",
-            `value too long for type rawbytes(${n})`,
-          );
-        }
-        return body.slice(0, n);
-      },
+      apply: rawbytesApply,
     },
+  });
+  b.registerType({
+    name: "shape",
+    componentId: LAYOUTS_COMPONENT_ID,
+    codec: "bytea_io",
+    typmod: { textIn: shapeTypmodIn, out: () => "(point,-12)", apply: rawbytesApply },
   });
   // twin16 casts implicitly to two built-in integer types, i32 and i64, at one cost (below).
   b.registerType({

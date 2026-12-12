@@ -468,8 +468,8 @@ types alike: D9's one algorithm ([builtin-registration.md](builtin-registration.
 A type may take PostgreSQL's **type modifier** (typmod) — `bounded(3)`, as `varchar(3)` — by
 registering three functions together ([layout-classes.md §13.5](layout-classes.md)):
 
-- **`typmod_in`** — the modifiers → a typmod: a non-negative `i32`, or an error. The modifiers are
-  the integer constants written in parentheses after the name — one or two, as the grammar's
+- **`typmod_in`** — the modifiers → a typmod: a non-negative `i32`, or an error. By default,
+  these are the integer constants written in parentheses after the name — one or two, as the grammar's
   `type_name` takes for every type (a third is `42601`) — passed as `i64`s, a sign included. It is
   the host's to reject a count or value it does not take (as PostgreSQL's `varchar(-1)` is the
   type's own `22023`); its jed error is raised as is, any other error (a Go `error` that is not a
@@ -490,6 +490,24 @@ registering three functions together ([layout-classes.md §13.5](layout-classes.
 | bytes classes | `.WithTypmod(in, out, apply)`, apply `func(body []byte, typmod int32, explicit bool) ([]byte, error)` | `.with_typmod(in, out, apply)`, apply `Fn(&[u8], i32, bool) -> Result<Vec<u8>>` | `typmod?: { in, out, apply }`, apply `(body: Uint8Array, typmod: number, explicit: boolean) => Uint8Array` |
 | integer classes | `.WithIntTypmod(in, out, apply)`, apply `func(v int64, typmod int32, explicit bool) (int64, error)` | `.with_int_typmod(in, out, apply)`, apply `Fn(i64, i32, bool) -> Result<i64>` | the same `typmod` field, apply `(v: bigint, typmod: number, explicit: boolean) => bigint` |
 | `typmod_in` / `typmod_out` | `func(mods []int64) (int32, error)` / `func(typmod int32) string` | `Fn(&[i64]) -> Result<i32>` / `Fn(i32) -> String` | `(mods: bigint[]) => number` (throw to fail) / `(typmod: number) => string` |
+
+**Identifier modifiers** (`host.text_typmods`). A bytes-class type can opt into a text
+reader in place of the integer reader. Go uses `WithTextTypmod(in, out, apply)` with
+`in func([]string) (int32, error)`, Rust uses `with_text_typmod` with
+`Fn(&[String]) -> Result<i32>`, and TypeScript uses `typmod.textIn(mods: string[]): number`
+in place of `typmod.in`. The output and apply routines, class rules and stored non-negative
+`i32` are unchanged. A codec without a modifier can supply the type's I/O as above.
+
+In a declaration, cast or typed literal, each of the one or two arguments may then be a
+bare identifier (folded as usual), a quoted identifier (case preserved), or an integer
+with optional minus (canonical decimal text). A host modifier integer must fit a
+signed 64-bit value. The token magnitude 2⁶³ is valid with a minus, and raises
+`22003` without one before the host reader runs. String literals, expressions and a third
+argument fail with `42601`. The host validates the sequence, including the meaning of each
+name. Preserve identifier quoting when rendering parsed SQL for later resolution.
+A modifier identifier is never a column reference, including during a column rename. Built-ins
+and integer readers still reject identifier arguments with `42601`. A type without a modifier
+raises `0A000` and an unknown type raises `42704` at resolution.
 
 **Class rule** ([layout-classes.md §13.7](layout-classes.md) 7i, `format_version` 73). A type with
 a typmod may also register a pure function from a typmod to a layout class. A use declared with a
@@ -1379,6 +1397,7 @@ among them is `42725`; `inet` registers likewise under `jed.example/inet`.
 | `wide16`, `wide32`, `wide64` | `int16`, `int32`, `int64` | as the `ord` types |
 | `twin16` | `int16` | as the `ord` types |
 | `isodate` | `int32` | `date`'s, through the `date_io` type codec (§2) |
+| `shape` | `varbytes` | Test of text modifiers over `bytea_io`. The sequences `["point","-12"]`, `["point","-9223372036854775808"]`, `["123"]` and `["1","Case"]` map to 2 (otherwise `22023`). Render as `(point,-12)` and apply the same byte limit as `rawbytes(2)`. |
 | `rawbytes` | `varbytes` | `bytea_io` (§2), with an optional host byte limit `(n)`, 1 … 1000. Explicit casts truncate the decoded body. Oversize stores raise `22001`. |
 | `hex3`, `hex8`, `hex16` | `bytes(3)`, `bytes(8)`, `bytes(16)` | exactly `2n` hex digits, either case; output in lowercase |
 | `flag` | `bool` | exactly `yes` (true) or `no` (false); output the same |

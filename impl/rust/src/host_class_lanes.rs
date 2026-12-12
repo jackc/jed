@@ -222,7 +222,7 @@ impl HostType {
         apply: ClassTypmodApply,
     ) -> Self {
         self.typmod = Some(HostTypmod {
-            input: Arc::new(input),
+            input: crate::host_type::HostTypmodReader::Integer(Arc::new(input)),
             output: Arc::new(output),
             apply: HostTypmodApplyFn::Class(lane, apply),
         });

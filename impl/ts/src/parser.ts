@@ -93,6 +93,7 @@ import type { OnCommitAction } from "./catalog.ts";
 import { EngineError, engineError } from "./errors.ts";
 import { intervalQualifierByName } from "./interval.ts";
 import { lex, lexWithPositions, operatorSpelling, operatorToken } from "./lexer.ts";
+import { builtinTypeName } from "./host_type.ts";
 import { RESERVED_KEYWORDS } from "./pg_keywords_gen.ts";
 import type { Token, TokenKind } from "./token.ts";
 
@@ -522,6 +523,8 @@ function unloggedNotSupported(): EngineError {
 class Parser {
   private tokens: Token[];
   private pos: number;
+  // Populated only for RENAME COLUMN, so a modifier's name never becomes a column reference.
+  modifierNames?: Set<number>;
   // Current expression/query nesting depth (see MAX_EXPR_DEPTH). Incremented once per AST level
   // descended (deepen), restored on the way back up; left stale on the error path because a depth
   // error aborts the whole parse.
@@ -2158,10 +2161,6 @@ class Parser {
     };
   }
 
-  // parseTypeMod parses an optional parenthesized type modifier `"(" integer ("," integer)? ")"`
-  // after a type name (the first parameterized type, decimal — spec/grammar/grammar.ebnf
-  // type_name). The shape is accepted for any type name; whether a typmod is meaningful (decimal
-  // only) and in range is decided at resolve. Empty parens or a non-integer inside is 42601.
   // consumeArrayBrackets consumes a trailing array type suffix `[]` (spec/design/array.md §1) after
   // a type name (and its optional typmod). Returns whether the type is an array. Multiple `[][]`
   // collapse to one array level — multidimensionality is a value property (§2). Only the empty
@@ -2176,17 +2175,36 @@ class Parser {
     return isArray;
   }
 
-  private parseTypeMod(): TypeMod | null {
+  // One or two integers or host modifier identifiers (host-types.md §2.5).
+  private parseTypeMod(typeName: string): TypeMod | null {
     if (this.peek().kind !== "lparen") return null;
-    this.advance(); // "("
-    const precision = this.expectSignedTypmodInt();
-    let scale: bigint | null = null;
+    this.advance();
+    const tm: TypeMod = { precision: null, scale: null, intervalFields: 0 };
+    const builtin = builtinTypeName(typeName);
+    const argument = (i: 0 | 1): bigint | null => {
+      if (builtin || !isIdentKind(this.peek().kind)) {
+        const n = this.expectSignedTypmodInt();
+        // The lexer accepts a magnitude of 2^63 so -2^63 is representable.
+        if (!builtin && n > I64_MAX) {
+          throw engineError(
+            "numeric_value_out_of_range",
+            "value out of range: type modifier exceeds the maximum signed 64-bit value",
+          );
+        }
+        return n;
+      }
+      tm.identifiers ??= [null, null];
+      this.modifierNames?.add(this.pos);
+      tm.identifiers[i] = this.expectIdentifier();
+      return null;
+    };
+    tm.precision = argument(0);
     if (this.peek().kind === "comma") {
       this.advance();
-      scale = this.expectSignedTypmodInt();
+      tm.scale = argument(1);
     }
     this.expect("rparen");
-    return { precision, scale, intervalFields: 0 };
+    return tm;
   }
 
   // parseTypeModFor parses the type modifier after baseType: for `interval`, a field qualifier
@@ -2199,13 +2217,13 @@ class Parser {
   private parseTypeModFor(baseType: string): { baseType: string; typeMod: TypeMod | null } {
     // `char` / `character` without a length is `char(1)` in every type position (bpchar.md §1).
     if (baseType === CHAR_KW) {
-      return { baseType: "bpchar", typeMod: this.parseTypeMod() ?? CHAR_DEFAULT_MOD };
+      return { baseType: "bpchar", typeMod: this.parseTypeMod("bpchar") ?? CHAR_DEFAULT_MOD };
     }
     if (baseType === "interval") {
       const tm = this.parseIntervalQualifier();
       if (tm !== null) return { baseType, typeMod: tm };
     }
-    const typeMod = this.parseTypeMod();
+    const typeMod = this.parseTypeMod(baseType);
     if (typeMod !== null && (baseType === "timestamp" || baseType === "time")) {
       const withZone = this.consumeTimeZoneSuffix();
       if (withZone !== null) return { baseType: datetimeAlias(baseType, withZone), typeMod };
@@ -2274,8 +2292,7 @@ class Parser {
 
   // expectSignedTypmodInt is a parenthesized type modifier's argument: an integer with an optional
   // leading `-`, folded into the constant as PostgreSQL's doNegate does (`numeric(3, -2)` —
-  // grammar.md §14). Only a numeric typmod admits the negative value; resolve refuses it elsewhere
-  // (42601).
+  // grammar.md §14). A host reader may also accept a negative value.
   private expectSignedTypmodInt(): bigint {
     if (this.peek().kind === "minus") {
       this.advance();
@@ -7449,7 +7466,7 @@ class Parser {
             ? ["localtimestamp", "timestamp"]
             : ["localtime", "time"];
       this.advance(); // keyword
-      const typeMod = this.parseTypeMod();
+      const typeMod = this.parseTypeMod(typeName);
       return {
         kind: "cast",
         inner: clockCall(func, loc),
@@ -7597,20 +7614,27 @@ class Parser {
   }
 
   // atTypmodLiteral reports whether a `type(p[, s]) '…'` typed literal starts at the cursor: a
-  // type-naming word, `(`, one or two integers, `)`, then a string (grammar.md §36). A reserved word
+  // type-naming word, `(`, one or two modifiers, `)`, then a string (grammar.md §36). A reserved word
   // is excluded, as for `type '…'`.
   private atTypmodLiteral(): boolean {
     if (!isIdentKind(this.peek().kind) || isReservedWord(this.peek())) return false;
     const kw = this.peekKeyword();
     const kind = (i: number) => this.tokens[this.pos + i]?.kind;
-    // An argument is an integer, optionally negated (`numeric(3, -2) '…'`): the index past it.
-    const intAt = (i: number): number =>
-      kind(i) === "int" ? i + 1 : kind(i) === "minus" && kind(i + 1) === "int" ? i + 2 : -1;
+    // Defer the type-name check until a trailing string distinguishes this from f(column).
+    let hasIdentifier = false;
+    const argAt = (i: number): number => {
+      if (isIdentKind(kind(i))) {
+        hasIdentifier = true;
+        return i + 1;
+      }
+      if (kind(i) === "int") return i + 1;
+      return kind(i) === "minus" && kind(i + 1) === "int" ? i + 2 : -1;
+    };
     if (kind(1) !== "lparen") return false;
-    let i = intAt(2);
+    let i = argAt(2);
     if (i < 0) return false;
     if (kind(i) === "comma") {
-      i = intAt(i + 1);
+      i = argAt(i + 1);
       if (i < 0) return false;
     }
     if (kind(i) !== "rparen") return false;
@@ -7625,9 +7649,10 @@ class Parser {
       word(i + 2, "time") &&
       word(i + 3, "zone")
     ) {
-      return kind(i + 4) === "str";
+      return !hasIdentifier && kind(i + 4) === "str";
     }
-    return kind(i + 1) === "str";
+    if (kind(i + 1) !== "str") return false;
+    return !hasIdentifier || !builtinTypeName(identName(this.peek())!);
   }
 
   // parseTypmodLiteral parses a `type(p[, s]) '…'` typed literal (a parsePrimary arm) into
@@ -7639,7 +7664,7 @@ class Parser {
     // `char(3) 'x'` — the bare keyword spells bpchar (bpchar.md §1).
     if (isChar) typeName = "bpchar";
     rejectTimetz(typeName);
-    const typeMod = this.parseTypeMod();
+    const typeMod = this.parseTypeMod(typeName);
     // `TIMESTAMP(3) WITH TIME ZONE '…'` / `TIME(3) WITHOUT TIME ZONE '…'` (grammar.md §36): the zone
     // suffix renames the type to its two-word alias.
     if (typeName === "timestamp" || typeName === "time") {
@@ -8829,9 +8854,13 @@ export function rewriteColumnIdentifier(
   newName: string,
 ): { text: string; expr: Expr } {
   const tokens = lex(text);
+  // The parser distinguishes a host modifier from an ordinary function argument.
+  const p = new Parser(tokens);
+  p.modifierNames = new Set();
+  p.parseExpr();
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]!;
-    if (!tokenNames(t, oldName)) continue;
+    if (!tokenNames(t, oldName) || p.modifierNames.has(i)) continue;
     const prev = tokens[i - 1];
     const prev2 = tokens[i - 2];
     const next = tokens[i + 1];

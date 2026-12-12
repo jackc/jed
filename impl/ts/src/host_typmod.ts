@@ -7,7 +7,7 @@
 // explicit cast or typed literal naming it (explicit true, the hostTypmod node). Comparison,
 // unification and matching ignore it.
 
-import type { BinaryOp, TypeMod } from "./ast.ts";
+import { type BinaryOp, type TypeMod, modifierText } from "./ast.ts";
 import { encodeInt, encodeTerminated } from "./encoding.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS } from "./costs.ts";
@@ -47,12 +47,17 @@ export function hostTypmodIn(e: HostTypeEntry, tm: TypeMod | null): number | nul
     );
   }
   if (tm.hostTypmod !== undefined) return tm.hostTypmod;
-  const mods: bigint[] = [];
-  if (tm.precision !== null) mods.push(tm.precision);
-  if (tm.scale !== null) mods.push(tm.scale);
+  const reader = e.hostModifier!;
   let v: number;
   try {
-    v = e.typmodIn!(mods);
+    if (reader.textIn !== undefined) v = reader.textIn(modifierText(tm, false));
+    else {
+      if (tm.identifiers) throw engineError("syntax_error", "expected an integer type modifier");
+      const mods: bigint[] = [];
+      if (tm.precision !== null) mods.push(tm.precision);
+      if (tm.scale !== null) mods.push(tm.scale);
+      v = reader.in(mods);
+    }
   } catch (err) {
     if (err instanceof EngineError) throw err;
     throw invalidTypmod(e);

@@ -100,6 +100,9 @@ const maxIdentifierLength = 63
 type parser struct {
 	tokens []token
 	pos    int
+	// During a RENAME COLUMN rewrite, mark identifier modifiers by token index.
+	// They can share a spelling with a column but never name one.
+	modifierNames map[int]bool
 	// depth is the current expression/query nesting depth (see maxExprDepth). Incremented once
 	// per AST level descended (deepen), restored on the way back up; left stale on the error path
 	// because a depth error aborts the whole parse.
@@ -2363,10 +2366,6 @@ func (p *parser) parseColumnDef(tableName string, checks *[]checkDef, uniques *[
 	}
 }
 
-// parseTypeMod parses an optional parenthesized type modifier "(" integer ("," integer)? ")"
-// after a type name (the first parameterized type, decimal — spec/grammar/grammar.ebnf
-// type_name). The shape is accepted for any type name; whether a typmod is meaningful (decimal
-// only) and in range is decided at resolve. Empty parens or a non-integer inside is 42601.
 // consumeArrayBrackets consumes a trailing array type suffix `[]` (spec/design/array.md §1) after a
 // type name (and its optional typmod). Returns whether the type is an array. Multiple `[][]`
 // collapse to one array level — multidimensionality is a value property, not array-of-array (§2).
@@ -2383,28 +2382,41 @@ func (p *parser) consumeArrayBrackets() (bool, error) {
 	return isArray, nil
 }
 
-func (p *parser) parseTypeMod() (*typeMod, error) {
+// typeModArg reads one integer or identifier into its corresponding representation.
+func (p *parser) typeModArg(name string) (*int64, string, error) {
+	if isIdentKind(p.peek().Kind) && !builtinTypeName(name) {
+		if p.modifierNames != nil {
+			p.modifierNames[p.pos] = true
+		}
+		return nil, p.advance().Word, nil
+	}
+	n, err := p.expectSignedTypmodInt(name)
+	return &n, "", err
+}
+
+// parseTypeMod reads one or two modifiers. A host type may also take identifiers (§2.5).
+func (p *parser) parseTypeMod(name string) (*typeMod, error) {
 	if p.peek().Kind != tokLParen {
 		return nil, nil
 	}
 	p.advance() // '('
-	precision, err := p.expectSignedTypmodInt()
+	var tm typeMod
+	var err error
+	tm.Precision, tm.Identifiers[0], err = p.typeModArg(name)
 	if err != nil {
 		return nil, err
 	}
-	var scale *int64
 	if p.peek().Kind == tokComma {
 		p.advance()
-		s, err := p.expectSignedTypmodInt()
+		tm.Scale, tm.Identifiers[1], err = p.typeModArg(name)
 		if err != nil {
 			return nil, err
 		}
-		scale = &s
 	}
 	if err := p.expect(tokRParen); err != nil {
 		return nil, err
 	}
-	return &typeMod{Precision: &precision, Scale: scale}, nil
+	return &tm, nil
 }
 
 // parseTypeModFor parses the type modifier after baseType: for `interval`, a field qualifier
@@ -2417,7 +2429,7 @@ func (p *parser) parseTypeModFor(baseType *string) (*typeMod, error) {
 	// `char` / `character` without a length is `char(1)` in every type position (bpchar.md §1).
 	if *baseType == charKW {
 		*baseType = "bpchar"
-		tm, err := p.parseTypeMod()
+		tm, err := p.parseTypeMod(*baseType)
 		if err != nil {
 			return nil, err
 		}
@@ -2436,7 +2448,7 @@ func (p *parser) parseTypeModFor(baseType *string) (*typeMod, error) {
 			return tm, nil
 		}
 	}
-	tm, err := p.parseTypeMod()
+	tm, err := p.parseTypeMod(*baseType)
 	if err != nil {
 		return nil, err
 	}
@@ -2600,15 +2612,27 @@ func (p *parser) expectTypmodInt() (int64, error) {
 
 // expectSignedTypmodInt is a parenthesized type modifier's argument: an integer with an optional
 // leading '-', folded into the constant as PostgreSQL's doNegate does (`numeric(3, -2)` —
-// grammar.md §14). Only a numeric typmod admits the negative value; resolve refuses it elsewhere
-// (42601).
-func (p *parser) expectSignedTypmodInt() (int64, error) {
-	if p.peek().Kind == tokMinus {
+// grammar.md §14). Numeric and host types admit negative modifiers. Other built-ins reject them
+// at resolve (42601).
+func (p *parser) expectSignedTypmodInt(name string) (int64, error) {
+	negative := p.peek().Kind == tokMinus
+	if negative {
 		p.advance()
-		v, err := p.expectTypmodInt()
-		return -v, err
 	}
-	return p.expectTypmodInt()
+	// Hosts receive the full signed integer. At the boundary, built-ins
+	// keep their own precision and scale validation via expectTypmodInt.
+	if t := p.peek(); t.Kind == tokInt && t.Int > math.MaxInt64 && !builtinTypeName(name) {
+		p.advance()
+		if v, ok := foldInt(t.Int, negative); ok {
+			return v, nil
+		}
+		return 0, newError(NumericValueOutOfRange, "value out of range: type modifier exceeds the maximum signed 64-bit value")
+	}
+	v, err := p.expectTypmodInt()
+	if negative {
+		v = -v
+	}
+	return v, err
 }
 
 // parseDropTable parses `DROP TABLE [IF EXISTS] <name> [, …] [CASCADE | RESTRICT]`.
@@ -8475,7 +8499,7 @@ func (p *parser) parsePrimary() (exprNode, error) {
 	// PostgreSQL's `ConstInterval '(' Iconst ')' Sconst` and `func_name '(' func_arg_list ')' Sconst`:
 	// `INTERVAL(2) '1.2345'`, `NUMERIC(5,2) '1.239'`, `TIMESTAMP(1) '…'`, `VARCHAR(2) 'abc'`. It is
 	// CAST('…' AS type(p[, s])) over a string-literal operand. Recognized by the lookahead word `(`
-	// integer [`,` integer] `)` string, so `f(1)` followed by anything else stays a function call.
+	// one or two modifiers, `)`, string. A host type may take identifier modifiers.
 	if n := p.typmodLiteralLookahead(); n > 0 {
 		typePos := p.here()
 		isChar := p.peekCharKeyword() == 1
@@ -8487,7 +8511,7 @@ func (p *parser) parsePrimary() (exprNode, error) {
 		if err := rejectTimetz(name); err != nil {
 			return exprNode{}, err
 		}
-		tm, err := p.parseTypeMod()
+		tm, err := p.parseTypeMod(name)
 		if err != nil {
 			return exprNode{}, err
 		}
@@ -8793,7 +8817,7 @@ func (p *parser) parsePrimary() (exprNode, error) {
 			fn, typeName = "localtimestamp", "timestamp"
 		}
 		p.advance() // keyword
-		tm, err := p.parseTypeMod()
+		tm, err := p.parseTypeMod(typeName)
 		if err != nil {
 			return exprNode{}, err
 		}
@@ -9457,20 +9481,22 @@ func (p *parser) peekKeywordAt(offset int) string {
 	return ""
 }
 
-// peekKindAt returns the token kind offset tokens ahead of the cursor, or TokEof past the end.
-// Used by the EXISTS / scalar-subquery lookahead (grammar.md §26).
 // typmodLiteralLookahead reports the token count of a `type(p[, s]) '…'` typed literal starting at
-// the cursor (a type-naming word, `(`, one or two integers, `)`, a string), or 0 if there is none
+// the cursor (a type-naming word, `(`, one or two modifiers, `)`, a string), or 0 if there is none
 // (grammar.md §36). A reserved word is excluded, as for `type '…'`.
 func (p *parser) typmodLiteralLookahead() int {
 	t0 := p.peek()
 	if !isIdentKind(t0.Kind) || isReservedWord(t0) {
 		return 0
 	}
-	// An argument is an integer, optionally negated (`numeric(3, -2) '…'`): the offset past it, or 0.
-	intAt := func(i int) int {
+	// An argument is an integer, optionally negated, or a host modifier identifier.
+	hasIdentifier := false
+	argAt := func(i int) int {
 		switch {
 		case p.peekKindAt(i) == tokInt:
+			return i + 1
+		case isIdentKind(p.peekKindAt(i)):
+			hasIdentifier = true
 			return i + 1
 		case p.peekKindAt(i) == tokMinus && p.peekKindAt(i+1) == tokInt:
 			return i + 2
@@ -9480,12 +9506,12 @@ func (p *parser) typmodLiteralLookahead() int {
 	if p.peekKindAt(1) != tokLParen {
 		return 0
 	}
-	i := intAt(2)
+	i := argAt(2)
 	if i == 0 {
 		return 0
 	}
 	if p.peekKindAt(i) == tokComma {
-		if i = intAt(i + 1); i == 0 {
+		if i = argAt(i + 1); i == 0 {
 			return 0
 		}
 	}
@@ -9496,7 +9522,7 @@ func (p *parser) typmodLiteralLookahead() int {
 	if kw := p.peekKeyword(); kw == "timestamp" || kw == "time" {
 		if w := p.peekKeywordAt(i + 1); (w == "with" || w == "without") &&
 			p.peekKeywordAt(i+2) == "time" && p.peekKeywordAt(i+3) == "zone" {
-			if p.peekKindAt(i+4) != tokStr {
+			if hasIdentifier || p.peekKindAt(i+4) != tokStr {
 				return 0
 			}
 			return i + 5
@@ -9505,9 +9531,15 @@ func (p *parser) typmodLiteralLookahead() int {
 	if p.peekKindAt(i+1) != tokStr {
 		return 0
 	}
+	// Ordinary f(column) calls are common. Only look up a potential host type once the
+	// trailing string has distinguished a typed literal from a function call.
+	if hasIdentifier && builtinTypeName(t0.Word) {
+		return 0
+	}
 	return i + 2
 }
 
+// peekKindAt returns the token kind offset tokens ahead of the cursor, or tokEof past the end.
 func (p *parser) peekKindAt(offset int) tokenKind {
 	if p.pos+offset < len(p.tokens) {
 		return p.tokens[p.pos+offset].Kind
@@ -9776,8 +9808,15 @@ func rewriteColumnIdentifier(text, table, old, next string) (string, exprNode, e
 	if err != nil {
 		return "", exprNode{}, err
 	}
+	// A modifier such as shape(point, -12) looks like a function call. Use
+	// the parser's distinction to rewrite only actual column arguments.
+	p := newParser(tokens)
+	p.modifierNames = make(map[int]bool)
+	if _, err := p.parseExpr(); err != nil {
+		return "", exprNode{}, err
+	}
 	for i := range tokens {
-		if !tokenNames(tokens[i], old) {
+		if !tokenNames(tokens[i], old) || p.modifierNames[i] {
 			continue
 		}
 		var prev, prev2, after token

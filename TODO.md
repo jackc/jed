@@ -761,6 +761,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       all three cores). Go `bytea_functions` +2.3% pinned, not profiled.
     - [x] 7h `decimal` (its stored width by typmod as the entry's rule, §14 item 11) and `interval`
       (§13.7; type-level only, no observable change; all three cores).
+    - [x] Host identifier modifiers and modifiers over engine codecs ([host-types.md §2.5](spec/design/host-types.md)).
     - [x] 7i the typmod-to-class rule open to host types (§14 item 11; format v73; all three cores).
       Go bench: `uuid_pk_lookup`/`bool_point_lookup` +6–9% in the harness, not reproduced in-package.
     - [x] 7j `json`, `jsonb` and `jsonpath` (§13.7; type-level only, no observable change; all

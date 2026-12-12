@@ -4728,7 +4728,7 @@ impl Engine {
                                     name: table.columns[ci].name.clone(),
                                     type_name: type_name.clone(),
                                     type_pos: SrcPos::NONE,
-                                    type_mod,
+                                    type_mod: type_mod.clone(),
                                     primary_key: false,
                                     not_null: false,
                                     default: None,
@@ -4791,7 +4791,7 @@ impl Engine {
                             let cast = Expr::Cast {
                                 inner: Box::new(source),
                                 type_name: type_name.clone(),
-                                type_mod,
+                                type_mod: type_mod.clone(),
                                 pos: SrcPos::NONE,
                                 cast_pos: SrcPos::NONE,
                                 type_pos: SrcPos::NONE,
@@ -4900,7 +4900,7 @@ impl Engine {
                                 let default_cast = Expr::Cast {
                                     inner: Box::new(default.expr),
                                     type_name: type_name.clone(),
-                                    type_mod,
+                                    type_mod: type_mod.clone(),
                                     pos: SrcPos::NONE,
                                     cast_pos: SrcPos::NONE,
                                     type_pos: SrcPos::NONE,

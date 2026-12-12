@@ -12,6 +12,7 @@ import type { Decimal } from "./decimal.ts";
 import type { FkKeyedTarget } from "./executor.ts";
 import type { OnCommitAction } from "./catalog.ts";
 import { intervalQualifier } from "./interval.ts";
+import { quoteIdentifier } from "./parser.ts";
 
 export type Literal =
   | { kind: "null" }
@@ -29,20 +30,33 @@ export type Literal =
 // range validation (1..=1000, 0..=p; else 22023) is at resolve. An `interval` type name may instead
 // carry a field qualifier (`interval DAY TO SECOND(3)` — spec/design/interval.md §6.1):
 // intervalFields is its datetime_units.toml code (0 for none) and precision the optional
-// `SECOND(p)`. Only an interval has no precision, so precision is non-null for every other type
-// modifier. hostTypmod is a host type's typmod already read (host-types.md §2.5): the modifier a
+// `SECOND(p)`. A host modifier may instead have an identifier in place of either integer.
+// hostTypmod is a host type's typmod already read (host-types.md §2.5): the modifier a
 // resolved type spells back as (typeTarget, a composite field, a domain's base) when typmod_in cannot
 // be run backwards. Never set by the parser.
 export type TypeMod = {
   precision: bigint | null;
   scale: bigint | null;
   intervalFields: number;
+  identifiers?: [string | null, string | null];
   hostTypmod?: number;
 };
+
+// modifierText spells the arguments for a host reader or for persisted SQL.
+export function modifierText(tm: TypeMod, quoteNames: boolean): string[] {
+  const out: string[] = [];
+  for (const [i, n] of [tm.precision, tm.scale].entries()) {
+    const name = tm.identifiers?.[i];
+    if (n !== null) out.push(n.toString());
+    else if (name != null) out.push(quoteNames ? quoteIdentifier(name) : name);
+  }
+  return out;
+}
 
 // renderTypeMod renders a type modifier as SQL text after its type name, in persisted-token
 // spacing: `(p)`, `(p, s)`, ` day to second (3)`.
 export function renderTypeMod(tm: TypeMod): string {
+  if (tm.identifiers) return `(${modifierText(tm, true).join(", ")})`;
   let prec = "";
   if (tm.precision !== null) {
     prec = tm.scale !== null ? `(${tm.precision}, ${tm.scale})` : `(${tm.precision})`;

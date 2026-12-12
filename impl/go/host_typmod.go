@@ -1,6 +1,9 @@
 package jed
 
-import "fmt"
+import (
+	"fmt"
+	"strconv"
+)
 
 // Host type modifiers (spec/design/host-types.md §2.5, layout-classes.md §13.5). A type registered
 // WithTypmod / WithIntTypmod takes PostgreSQL's typmod: `bounded(3)` runs typmod_in over the written
@@ -9,6 +12,42 @@ import "fmt"
 // value to it where PostgreSQL applies a length coercion: a store into a column, field, domain base
 // or array element declared with it (explicit false), and an explicit cast or typed literal naming
 // it (explicit true, the reHostTypmod node). Comparison, unification and matching ignore it.
+
+// modifierText spells the parsed arguments for a host callback or for persisted SQL text.
+func (tm *typeMod) modifierText(quoteNames bool) []string {
+	var out []string
+	for i, n := range [2]*int64{tm.Precision, tm.Scale} {
+		if n != nil {
+			out = append(out, strconv.FormatInt(*n, 10))
+		} else if s := tm.Identifiers[i]; s != "" {
+			if quoteNames {
+				s = quoteIdentifier(s)
+			}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// integerTypmodReader preserves the integer-only grammar of existing host type modifiers.
+func integerTypmodReader(in HostTypmodIn) func(*typeMod) (int32, error) {
+	if in == nil {
+		return nil
+	}
+	return func(tm *typeMod) (int32, error) {
+		if tm.Identifiers != [2]string{} {
+			return 0, newError(SyntaxError, "expected an integer type modifier")
+		}
+		var mods []int64
+		if tm.Precision != nil {
+			mods = append(mods, *tm.Precision)
+		}
+		if tm.Scale != nil {
+			mods = append(mods, *tm.Scale)
+		}
+		return in(mods)
+	}
+}
 
 // hostTypmodOf is the host typmod a catalog type carries: a host type's, or an array's host
 // element's; nil for none.
@@ -65,14 +104,7 @@ func hostTypmodIn(e *hostTypeEntry, tm *typeMod) (*int32, error) {
 		v := *tm.HostTypmod
 		return &v, nil
 	}
-	var mods []int64
-	if tm.Precision != nil {
-		mods = append(mods, *tm.Precision)
-	}
-	if tm.Scale != nil {
-		mods = append(mods, *tm.Scale)
-	}
-	v, err := e.typmodIn(mods)
+	v, err := e.typmodIn(tm)
 	if err != nil {
 		if ee, ok := err.(*EngineError); ok {
 			return nil, ee

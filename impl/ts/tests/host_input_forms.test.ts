@@ -44,6 +44,7 @@ test("input forms: registration errors and accepted forms", () => {
   const iout = (v: bigint): string => v.toString();
   const apply = (b: Uint8Array): Uint8Array => b;
   const intApply = (v: bigint): bigint => v;
+  const textIn = (mods: string[]): number => mods.length;
   const tin = (s: string): Uint8Array => enc.encode(s);
   const itin = (s: string): bigint => BigInt(s);
   const sin = (_c: HostContext, s: string): Uint8Array => enc.encode(s);
@@ -109,6 +110,19 @@ test("input forms: registration errors and accepted forms", () => {
       "brings its own type modifier",
     ],
     [
+      { name, componentId, codec: "bytea_io", typmod: { ...typmod, apply, textIn } },
+      "typmod_in, typmod_out and typmod_apply are required together",
+    ],
+    [
+      {
+        name,
+        componentId,
+        codec: "int64_io",
+        typmod: { textIn, out: typmod.out, apply: intApply },
+      },
+      "a text type modifier needs a bytes class",
+    ],
+    [
       { name, componentId, codec: "bool_io", typmod: { ...typmod, apply } },
       "a bool class takes no type modifier",
     ],
@@ -136,6 +150,7 @@ test("input forms: registration errors and accepted forms", () => {
   // Each form registers on its own class; a session input stands in for the input.
   const ok: (HostTypeSpec | HostCodecTypeSpec)[] = [
     { name, componentId, input, output, typmod: { ...typmod, apply, input: tin } },
+    { name, componentId, input, output, typmod: { textIn, out: typmod.out, apply, input: tin } },
     {
       name,
       componentId,

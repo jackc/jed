@@ -46,15 +46,25 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// octets(2) keeps the first two bytes after bytea_io decodes the text.
-	octets := jed.NewHostCodecType("octets", "example.com/tag", "bytea_io").WithTypmod(
-		func(mods []int64) (int32, error) {
-			if len(mods) != 1 || mods[0] < 1 || mods[0] > 255 {
-				return 0, errors.New("expected a byte count between 1 and 255")
+	// octets(pair) keeps two bytes, octets(quad) keeps four.
+	octets := jed.NewHostCodecType("octets", "example.com/tag", "bytea_io").WithTextTypmod(
+		func(mods []string) (int32, error) {
+			if len(mods) == 1 {
+				switch mods[0] {
+				case "pair":
+					return 2, nil
+				case "quad":
+					return 4, nil
+				}
 			}
-			return int32(mods[0]), nil
+			return 0, errors.New("expected pair or quad")
 		},
-		func(n int32) string { return fmt.Sprintf("(%d)", n) },
+		func(n int32) string {
+			if n == 2 {
+				return "(pair)"
+			}
+			return "(quad)"
+		},
 		func(b []byte, n int32, _ bool) ([]byte, error) { return b[:min(len(b), int(n))], nil },
 	)
 	if err := builder.RegisterType(octets); err != nil {

@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -86,6 +87,9 @@ var (
 	isodate  = jed.NewHostCodecType("isodate", ComponentID, "date_io")
 	rawbytes = jed.NewHostCodecType("rawbytes", ComponentID, "bytea_io").
 			WithTypmod(rawbytesTypmodIn, parenTypmodOut, rawbytesApply)
+	// shape reads a mixture of identifier and integer modifiers as text.
+	shape = jed.NewHostCodecType("shape", ComponentID, "bytea_io").
+		WithTextTypmod(shapeTypmodIn, func(int32) string { return "(point,-12)" }, rawbytesApply)
 	// isots and isotstz name the codecs with a typmod and a session input (builtin-registration.md
 	// §7 step 6c item 6c): isots is an int64 type whose input, output and precision typmod are
 	// timestamp's (timestamp_io), isotstz one whose are timestamptz's (timestamptz_io): its input reads
@@ -336,6 +340,14 @@ func boundedTypmodIn(mods []int64) (int32, error) {
 
 func rawbytesTypmodIn(mods []int64) (int32, error) {
 	return oneModifier(mods, 1, 1000, "length for type rawbytes must be between 1 and 1000")
+}
+
+func shapeTypmodIn(mods []string) (int32, error) {
+	if slices.Equal(mods, []string{"point", "-12"}) || slices.Equal(mods, []string{"point", "-9223372036854775808"}) ||
+		slices.Equal(mods, []string{"123"}) || slices.Equal(mods, []string{"1", "Case"}) {
+		return 2, nil
+	}
+	return 0, errors.New("invalid shape modifiers")
 }
 
 func step64TypmodIn(mods []int64) (int32, error) {
@@ -984,7 +996,7 @@ func componentOf(name string, args []string) string {
 func Register(b *jed.EnvironmentBuilder) error { return b.Component(ComponentID, register) }
 
 func register(b *jed.EnvironmentBuilder) error {
-	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, wide16, wide32, wide64, isodate, rawbytes, twin16, isots, isotstz, ticks, zstamp, celsius, kelvin, money2, lapse, doc, tod} {
+	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, wide16, wide32, wide64, isodate, rawbytes, shape, twin16, isots, isotstz, ticks, zstamp, celsius, kelvin, money2, lapse, doc, tod} {
 		if err := b.RegisterType(t); err != nil {
 			return err
 		}

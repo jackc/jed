@@ -1040,14 +1040,15 @@ pub enum GeneratedKind {
 /// raw lexed magnitudes; range validation (1..=1000, 0..=p; else 22023) is at resolve. An
 /// `interval` type name may instead carry a field qualifier (`interval DAY TO SECOND(3)` —
 /// spec/design/interval.md §6.1): `interval_fields` is its datetime_units.toml code and
-/// `precision` the optional `SECOND(p)`. Only an interval has no precision, so `precision` is
-/// `Some` for every other type modifier.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// `precision` the optional `SECOND(p)`. A host modifier may contain identifiers.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct TypeMod {
     /// Signed: a `numeric` typmod may carry a leading `-` (grammar.md §14); a negative value on any
     /// other type is refused at resolve (42601).
     pub precision: Option<i64>,
     pub scale: Option<i64>,
+    /// Host identifiers in place of the corresponding integer (host-types.md §2.5).
+    pub identifiers: Option<Box<[Option<String>; 2]>>,
     /// The interval field qualifier's code (1..=13), or 0 for none.
     pub interval_fields: u8,
     /// A host type's typmod already read (spec/design/host-types.md §2.5): the modifier a resolved
@@ -1057,13 +1058,30 @@ pub struct TypeMod {
 }
 
 impl TypeMod {
+    /// A host modifier's arguments in SQL order. Only stored SQL quotes identifiers.
+    pub(crate) fn modifier_text(&self, quote: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, value) in [self.precision, self.scale].into_iter().enumerate() {
+            if let Some(n) = value {
+                out.push(n.to_string());
+            } else if let Some(name) = self.identifiers.as_ref().and_then(|ids| ids[i].as_ref()) {
+                out.push(if quote {
+                    crate::parser::quote_identifier(name)
+                } else {
+                    name.clone()
+                });
+            }
+        }
+        out
+    }
+
     /// The modifier as SQL text after its type name, in persisted-token spacing: `(p)`,
     /// `(p, s)`, ` day to second (3)`.
     pub fn render(&self) -> String {
-        let prec = match (self.precision, self.scale) {
-            (Some(p), Some(s)) => format!("({p}, {s})"),
-            (Some(p), None) => format!("({p})"),
-            (None, _) => String::new(),
+        let prec = if self.precision.is_none() && self.identifiers.is_none() {
+            String::new()
+        } else {
+            format!("({})", self.modifier_text(true).join(", "))
         };
         match crate::interval::qualifier(self.interval_fields) {
             Some(q) if prec.is_empty() => format!(" {}", q.name),

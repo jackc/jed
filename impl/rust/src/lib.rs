@@ -177,8 +177,8 @@ pub use host_type::{
     HostGistConsistent, HostGistLeafKey, HostGistOpclass, HostGistOperator, HostGistUnion,
     HostIntClass, HostIntInput, HostIntOutput, HostIntSessionInput, HostIntSessionTypmodInput,
     HostIntTypmodApply, HostIntTypmodInput, HostOperator, HostSessionInput, HostSessionTypmodInput,
-    HostType, HostTypeHandle, HostTypeInput, HostTypeKey, HostTypeOutput, HostTypmodApply,
-    HostTypmodIn, HostTypmodInput, HostTypmodOut, HostValue, Selectivity,
+    HostTextTypmodIn, HostType, HostTypeHandle, HostTypeInput, HostTypeKey, HostTypeOutput,
+    HostTypmodApply, HostTypmodIn, HostTypmodInput, HostTypmodOut, HostValue, Selectivity,
 };
 // The integrity check (spec/design/integrity-check.md): `Database::integrity_check`'s options and report.
 pub use integrity::{
@@ -1112,6 +1112,7 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "ddl.create_aggregate_keeps_inputs",
     "host.comparison_casts",
     "host.typmods",
+    "host.text_typmods",
     // Host typmod-aware and session-reading inputs (builtin-registration.md §7 step 6c item 6c).
     "host.typmod_input",
     "host.session_input",

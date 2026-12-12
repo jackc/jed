@@ -359,14 +359,12 @@ grow ([types.md](types.md)) without touching the grammar, and a misspelled type 
 clean structured error instead of a parse failure. The accepted names are listed as an
 informative comment beside the `type_name` rule.
 
-With `decimal` the rule gains an **optional parenthesized type modifier** —
-`type_name ::= identifier ("(" integer ("," integer)? ")")?` — the engine's **first
-parameterized type**. The grammar accepts the typmod *shape* for any type name (it is one
-production), but the **semantics** are owned by resolution: a typmod is meaningful only for
-`decimal`/`numeric` (precision, optional scale; §14), `varchar(n)` ([types.md](types.md) §15),
-and `timestamp(p)` / `timestamptz(p)` ([timestamp.md](timestamp.md) §8), and a typmod on a type
-that takes none — `i32(5)` — is rejected at resolve. Empty parens (`numeric()`) and a non-integer
-inside are `42601`. The one type whose modifier is not parenthesized is `interval`: after it the
+An optional parenthesized **type modifier** follows a type name. Built-in types take
+one or two integer arguments, for example `numeric(p,s)` (§14), `varchar(n)`
+([types.md](types.md) §15) or `timestamp(p)` ([timestamp.md](timestamp.md) §8).
+A host type may opt into identifier arguments too ([host-types.md §2.5](host-types.md)).
+An empty list or a third argument raises `42601`. Resolution rejects modifiers on types
+that take none, such as `i32(5)`. The one type whose modifier is not parenthesized is `interval`: after it the
 parser reads PostgreSQL's `opt_interval` — one of the thirteen field qualifiers (`YEAR`,
 `DAY TO SECOND`, …, shared data in [datetime_units.toml](../types/datetime_units.toml)), with an
 optional `(p)` after a trailing `SECOND` — or a bare `(p)`, never both; an invalid `TO` pairing is
@@ -1021,7 +1019,7 @@ representation makes unavoidable.
 `CAST` target. `p` is the total significant digits (`1 ≤ p ≤ 1000`) and `s` the power of ten
 the value rounds to (`−1000 ≤ s ≤ 1000`, independent of `p` — PostgreSQL 15+); either may be
 written with a leading `-` (`numeric(3, -2)`, PostgreSQL folding `-` into the constant), which is
-the only signed typmod — `varchar(-1)`, `timestamp(-1)` and `interval(-1)` stay `42601`, as in
+the only signed built-in typmod — `varchar(-1)`, `timestamp(-1)` and `interval(-1)` stay `42601`, as in
 PostgreSQL, whose dedicated productions for those types take an unsigned `Iconst` (`timestamptz(-1)`
 too, a narrowing of PostgreSQL's `22023`). A `+` sign is `42601` (PostgreSQL: "type modifiers must
 be simple constants or identifiers"). An out-of-range typmod — `numeric(0)`, `numeric(-1)`,
@@ -3108,7 +3106,10 @@ Sconst` and `func_name '(' func_arg_list ')' Sconst`, and it **is** `CAST('…' 
 the parsers desugar it to that `Cast` node, so the modifier is validated exactly as a cast target's
 (`22023` out of range, `42601` for a second interval modifier, `0A000` on a type that takes none)
 and an interval precision above 6 is reduced to 6. It is recognized by the lookahead name `(`
-integer [`,` integer] `)` string; anything else after `name(` is a function call, so `abs(-3)` is
+modifier [`,` modifier] `)` string. A modifier is an optionally negated integer. A non-built-in
+type name also allows a bare or quoted identifier here and in declarations and casts.
+Only opted-in host types accept these names at resolution ([host-types.md §2.5](host-types.md)).
+Without the trailing string the parser still recognizes function calls, so `abs(-3)` is
 unaffected and `abs(1) 'x'` is `42704` (no type `abs`), as in PostgreSQL. No interval qualifier
 follows the precision form: `INTERVAL(2) '1' DAY` is `42601`, as in PostgreSQL. Pinned by
 suites/types/typmod_typed_literal.test (oracle-checked).

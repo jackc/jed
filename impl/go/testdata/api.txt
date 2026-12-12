@@ -641,6 +641,7 @@ method (*HostType) WithKey(HostTypeKey) *HostType
 method (*HostType) WithSessionInput(HostSessionInput) *HostType
 method (*HostType) WithSessionTypmodInput(HostSessionTypmodInput) *HostType
 method (*HostType) WithStoredRange(func(v int64) bool) *HostType
+method (*HostType) WithTextTypmod(HostTextTypmodIn, HostTypmodOut, HostTypmodApply) *HostType
 method (*HostType) WithTypmod(HostTypmodIn, HostTypmodOut, HostTypmodApply) *HostType
 method (*HostType) WithTypmodInput(HostTypmodInput) *HostType
 method (*HostType) WithVersion(uint32) *HostType
@@ -876,6 +877,7 @@ type HostRowsFunc func(*HostContext) ([]Value, bool, error)
 type HostSessionInput func(*HostContext, string) ([]byte, error)
 type HostSessionTypmodInput func(*HostContext, string, int32) ([]byte, error)
 type HostSetKernel func(*HostContext, []Value) (HostRows, error)
+type HostTextTypmodIn func([]string) (int32, error)
 type HostType struct
 type HostTypeInput func(string) ([]byte, error)
 type HostTypeKey func([]byte) []byte

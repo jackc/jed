@@ -2006,35 +2006,7 @@ pub(crate) fn resolve_row_to_composite(
 /// (with its `numeric(p,s)`, `varchar(n)`, or timestamp/interval modifier), a composite's name, an array's `T[]`, a
 /// range's name.
 fn field_cast_target(f: &CompositeField) -> (String, Option<TypeMod>) {
-    let type_mod = match (f.decimal, f.varchar_len, f.temporal) {
-        (Some(t), _, _) if t.precision > 0 => Some(TypeMod {
-            precision: Some(i64::from(t.precision)),
-            scale: Some(i64::from(t.scale)),
-            interval_fields: 0,
-            host_typmod: None,
-        }),
-        (_, Some(n), _) => Some(TypeMod {
-            precision: Some(i64::from(n)),
-            scale: None,
-            interval_fields: 0,
-            host_typmod: None,
-        }),
-        (_, _, Some(t)) => Some(TypeMod {
-            precision: t.precision.map(i64::from),
-            scale: None,
-            interval_fields: t.fields,
-            host_typmod: None,
-        }),
-        // A host typmod is spelled back as read: typmod_in cannot be run backwards
-        // (host-types.md §2.5).
-        _ => host_typmod_of(&f.ty).map(|h| TypeMod {
-            precision: None,
-            scale: None,
-            interval_fields: 0,
-            host_typmod: Some(h),
-        }),
-    };
-    (f.ty.canonical_name(), type_mod)
+    type_target(&f.ty, f.decimal, f.varchar_len, f.temporal)
 }
 
 /// [`resolve_container_assign`] over a bare container type and the name its errors cite — shared by

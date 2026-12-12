@@ -92,6 +92,13 @@ export type HostBoolOutput = (v: boolean) => string;
 // EngineError is raised as is; anything else is SQLSTATE 22023. It must be a pure function of mods.
 export type HostTypmodIn = (mods: bigint[]) => number;
 
+// A bytes-class type can read identifiers as well as integers. Integers arrive in decimal form.
+export type HostTextTypmodIn = (mods: string[]) => number;
+
+type HostTypmodReader =
+  | { in: HostTypmodIn; textIn?: never }
+  | { textIn: HostTextTypmodIn; in?: never };
+
 // HostTypmodOut renders a typmod as the text that follows the type's name (`(3)`). It must be a pure
 // function of typmod.
 export type HostTypmodOut = (typmod: number) => string;
@@ -177,8 +184,9 @@ export type HostJsonbTypmodApply = (v: JsonNode, typmod: number, explicit: boole
 export type HostClassOf = (typmod: number) => string;
 
 // HostTypmodSpec is a type's type modifier (host-types.md §2.5): `in` reads the modifiers written
-// after the name, `out` renders a typmod after the name, and `apply` coerces a value to a typmod
-// wherever one is declared or cast to — over the body for a bytes class, over the bigint for an
+// after the name (`textIn` instead for a bytes type accepting identifiers), `out` renders a typmod
+// after the name, and `apply` coerces a value to a typmod wherever one is declared or cast to —
+// over the body for a bytes class, over the bigint for an
 // integer class. All three are required together. `classOf`, optional, is the type's class rule
 // (§2.5, format v73): a use declared with a typmod — a column, composite field, array element or
 // domain base written `t(3)` — stores, keys and indexes its values in classOf(3)'s class, while its
@@ -192,14 +200,13 @@ export type HostClassOf = (typmod: number) => string;
 // input followed by `apply`; a value that is not text still takes `apply`. `sessionInput` is the same
 // input reading the session through its context, as the registration's sessionInput does; it makes
 // the type's input STABLE. Not both (22023).
-export interface HostTypmodSpec<A, I = never, S = never> {
-  in: HostTypmodIn;
+export type HostTypmodSpec<A, I = never, S = never> = {
   out: HostTypmodOut;
   apply: A;
   classOf?: HostClassOf;
   input?: I;
   sessionInput?: S;
-}
+} & (HostTypmodApply extends A ? HostTypmodReader : { in: HostTypmodIn; textIn?: never });
 
 // HostTypeSpec is the registration a host passes to EnvironmentBuilder.registerType
 // (host-types.md §2). `version` defaults to 0; bump it when a change to the body format or its byte
@@ -796,9 +803,8 @@ export class HostTypeEntry {
   // registration sets them; a preloaded type takes its scalars.toml pair.
   readonly category: string;
   readonly preferred: boolean;
-  // The type's type modifier (host-types.md §2.5): typmodIn, typmodOut and, by class, typmodApply or
-  // intTypmodApply; null when it takes none (and on a placeholder).
-  readonly typmodIn: HostTypmodIn | null;
+  // The type's modifier (host-types.md §2.5), including its integer or text reader.
+  readonly hostModifier: HostEntryTypmod | null;
   readonly typmodOut: HostTypmodOut | null;
   readonly typmodApply: HostTypmodApply | null;
   readonly intTypmodApply: HostIntTypmodApply | null;
@@ -917,7 +923,7 @@ export class HostTypeEntry {
     this.comparable = layout.kind !== HOST_KIND_NOT_COMPARABLE;
     this.category = category;
     this.preferred = preferred;
-    this.typmodIn = typmod?.in ?? null;
+    this.hostModifier = typmod;
     this.typmodOut = typmod?.out ?? null;
     this.typmodApply = typmod?.apply ?? null;
     this.intTypmodApply = typmod?.intApply ?? null;
@@ -931,20 +937,7 @@ export class HostTypeEntry {
 
   // hasTypmod reports a type that registers a type modifier (host-types.md §2.5).
   hasTypmod(): boolean {
-    return this.typmodIn !== null;
-  }
-
-  // entryTypmod is the registration's type modifier as the constructor takes it, or null.
-  entryTypmod(): HostEntryTypmod | null {
-    if (this.typmodIn === null || this.typmodOut === null) return null;
-    return {
-      in: this.typmodIn,
-      out: this.typmodOut,
-      apply: this.typmodApply,
-      intApply: this.intTypmodApply,
-      classOf: this.classRule,
-      classApply: this.classTypmodApply,
-    };
+    return this.hostModifier !== null;
   }
 
   // useClass is the layout (class code and bytes width) a use of the type declared with typmod tm
@@ -1188,7 +1181,7 @@ export class HostTypeEntry {
       this.key,
       this.category,
       this.preferred,
-      this.entryTypmod(),
+      this.hostModifier,
       this.boolInput === null || this.boolOutput === null
         ? null
         : { input: this.boolInput, output: this.boolOutput },
@@ -1366,8 +1359,7 @@ export type HostBoolIO = { input: HostBoolInput; output: HostBoolOutput };
 
 // HostEntryTypmod is a registered type's type modifier as an entry holds it: one of apply (a bytes
 // class) and intApply (an integer class).
-export type HostEntryTypmod = {
-  in: HostTypmodIn;
+export type HostEntryTypmod = HostTypmodReader & {
   out: HostTypmodOut;
   apply: HostTypmodApply | null;
   intApply: HostIntTypmodApply | null;
@@ -3138,7 +3130,7 @@ function addHostType(
       `host type ${t.name}: a class rule must be a function`,
     );
   }
-  if (classOf !== null && tm!.in === undefined) {
+  if (classOf !== null && tm!.in === undefined && tm!.textIn === undefined) {
     // A class rule maps a typmod to a class (layout-classes.md §13.7 7i item 1): a typmod spec of
     // only classOf registers no type modifier.
     throw engineError(
@@ -3442,7 +3434,9 @@ function checkInputForms(
   const tm = spec.typmod as HostTypmodSpec<unknown, unknown, unknown> | undefined | null;
   if (tm === undefined || tm === null || bool) return;
   if (tm.input === undefined && tm.sessionInput === undefined) return;
-  if (tm.in === undefined) bad("a typmod input needs a type modifier");
+  if (tm.in === undefined && tm.textIn === undefined) {
+    bad("a typmod input needs a type modifier");
+  }
   if (tm.input !== undefined && tm.sessionInput !== undefined) {
     bad("a typmod input and a session typmod input cannot be combined");
   }
@@ -3490,7 +3484,7 @@ function registrationForms(
   };
 }
 
-// registrationTypmod reads a registration's `typmod` (host-types.md §2.5): absent, or `in`, `out` and
+// registrationTypmod reads a registration's `typmod` (host-types.md §2.5): a reader, `out` and
 // `apply` all functions (22023 otherwise) — apply over the body for a bytes class, over the bigint for
 // an integer class.
 function registrationTypmod(
@@ -3501,7 +3495,8 @@ function registrationTypmod(
 ): HostEntryTypmod | null {
   if (tm === undefined || tm === null) return null;
   if (
-    typeof tm.in !== "function" ||
+    (tm.textIn === undefined ? typeof tm.in !== "function" : typeof tm.textIn !== "function") ||
+    (tm.textIn !== undefined && tm.in !== undefined) ||
     typeof tm.out !== "function" ||
     typeof tm.apply !== "function"
   ) {
@@ -3510,6 +3505,13 @@ function registrationTypmod(
       `host type ${name}: typmod_in, typmod_out and typmod_apply are required together`,
     );
   }
+  if (tm.textIn !== undefined && cls !== "varbytes" && cls !== "bytes") {
+    throw engineError(
+      "invalid_parameter_value",
+      `host type ${name}: a text type modifier needs a bytes class`,
+    );
+  }
+  const reader: HostTypmodReader = tm.textIn === undefined ? { in: tm.in } : { textIn: tm.textIn };
   const classOf = tm.classOf ?? null;
   if (CARRIED_CLASSES.has(cls)) {
     if (classOf !== null) {
@@ -3531,11 +3533,11 @@ function registrationTypmod(
       }
       return r;
     };
-    return { in: tm.in, out: tm.out, apply: null, intApply: null, classOf: null, classApply };
+    return { ...reader, out: tm.out, apply: null, intApply: null, classOf: null, classApply };
   }
   return isInt
-    ? { in: tm.in, out: tm.out, apply: null, intApply: tm.apply as HostIntTypmodApply, classOf }
-    : { in: tm.in, out: tm.out, apply: tm.apply as HostTypmodApply, intApply: null, classOf };
+    ? { ...reader, out: tm.out, apply: null, intApply: tm.apply as HostIntTypmodApply, classOf }
+    : { ...reader, out: tm.out, apply: tm.apply as HostTypmodApply, intApply: null, classOf };
 }
 
 // validCategory reports a registration's category is one printable ASCII character, 0x20–0x7E
