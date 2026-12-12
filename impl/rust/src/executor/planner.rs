@@ -138,8 +138,8 @@ impl Engine {
         let shares_parent_level = parent.is_some_and(|p| p.lateral_view.is_some());
         for (i, tref) in from_items.iter().enumerate() {
             outline(|| -> Result<()> {
-                // A renamed base table's catalog column names (its whole-row field names).
-                let mut base_row_names: Option<Vec<String>> = None;
+                // The catalog names of a renamed base table or view.
+                let mut row_names = None;
                 let is_derived = tref.subquery.is_some() || tref.values.is_some();
                 // A FROM item is lateral-ELIGIBLE when it can see earlier siblings: a derived table /
                 // VALUES body explicitly marked `LATERAL`, or ANY table function (implicitly lateral —
@@ -354,9 +354,9 @@ impl Engine {
                             // A view keeps its stored column names as its whole-row field names,
                             // under a column alias list on the reference too.
                             if let Some((_, view_name, _)) = &view_items[i] {
-                                base_row_names = self
+                                row_names = self
                                     .relation_view(written_items[i].db.as_deref(), view_name)
-                                    .map(|v| v.columns.clone());
+                                    .map(|v| RowNames::View(&v.columns));
                             }
                             let mut table =
                                 cte_synthetic_table(&label, &plan, tref.column_aliases.as_deref())?;
@@ -599,16 +599,7 @@ impl Engine {
                                 }
                             };
                             self.trace_table_item(tref, table)?;
-                            src = match &tref.column_aliases {
-                                Some(list) => {
-                                    base_row_names = Some(
-                                        table.columns.iter().map(|c| c.name.clone()).collect(),
-                                    );
-                                    synthetic.push(renamed_base_table(table, tref, list)?);
-                                    RelSrc::BaseRenamed(synthetic.len() - 1)
-                                }
-                                None => RelSrc::Base(table),
-                            };
+                            src = RelSrc::Base(table);
                         }
                         Ok(src)
                     })?;
@@ -706,20 +697,7 @@ impl Engine {
                                         .with_position(tref.pos.src.0)
                                     })?;
                                     self.trace_table_item(tref, table)?;
-                                    match &tref.column_aliases {
-                                        Some(list) => {
-                                            base_row_names = Some(
-                                                table
-                                                    .columns
-                                                    .iter()
-                                                    .map(|c| c.name.clone())
-                                                    .collect(),
-                                            );
-                                            synthetic.push(renamed_base_table(table, tref, list)?);
-                                            RelSrc::BaseRenamed(synthetic.len() - 1)
-                                        }
-                                        None => RelSrc::Base(table),
-                                    }
+                                    RelSrc::Base(table)
                                 }
                             },
                         };
@@ -731,6 +709,16 @@ impl Engine {
                     // The right side of a RIGHT/FULL join is never correlated to its left: a reference there
                     // was refused at resolution (`42P10`), and one outside this FROM detached the item.
                     debug_assert!(!(right_side && lateral_flags[i]));
+                    // Both qualified and unqualified base tables expose the alias list to the
+                    // query and retain the catalog definition for stored expressions.
+                    let src = match (src, &tref.column_aliases) {
+                        (RelSrc::Base(table), Some(list)) => {
+                            row_names = Some(RowNames::Base(table));
+                            synthetic.push(renamed_base_table(table, tref, list)?);
+                            RelSrc::BaseRenamed(synthetic.len() - 1)
+                        }
+                        _ => src,
+                    };
                     // The relation's label (alias, else the table/function name; empty for an unaliased derived
                     // table, which has no qualifier and never collides). A duplicate explicit label is 42712.
                     let table: &Table = match src {
@@ -771,9 +759,6 @@ impl Engine {
                             ));
                         }
                     }
-                    // A base table or view keeps its catalog names as its whole-row field names
-                    // under a column alias list (grammar.md §15 "Whole-row references").
-                    let row_names = base_row_names.take();
                     finalized.push(FinalRel {
                         label,
                         offset,
@@ -821,7 +806,7 @@ impl Engine {
                     db: fr.db.clone(),
                     layer: None,
                     nullable: fr.nullable,
-                    row_names: fr.row_names.clone(),
+                    row_names: fr.row_names,
                     join_hidden: fr.join_hidden.clone(),
                 })
                 .collect();
@@ -1118,7 +1103,7 @@ impl Engine {
             }
             star.append(&mut seg_star);
 
-            let scope = Scope {
+            let mut scope = Scope {
                 rels,
                 parent,
                 catalog: self,
@@ -2208,6 +2193,11 @@ impl Engine {
                 )?;
                 //
                 // ——— Stage 3: physical/access-path selection (spec/design/planner.md §4) ———
+                // Query references are now flat slots. Resolve index keys and predicates
+                // against each table's catalog columns, keeping the relation's own offset.
+                for rel in &mut scope.rels {
+                    rel.table = rel.catalog_table();
+                }
                 self.optimize_select(&mut plan, &scope);
                 Ok(plan)
             })

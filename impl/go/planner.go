@@ -115,11 +115,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	for i, tref := range tableRefs {
 		var t *catTable
 		var cteIdx *int
-		// base is whether this relation is a catalog base table (possibly under a column alias list);
-		// a traced view body records the columns resolved against it (views.md §6).
-		base := false
-		// rowNames are a renamed base table's catalog column names, or a view's own column names (its
-		// whole-row field names — grammar.md §15 "Whole-row references"); nil = the exposed names.
+		var base *catTable
 		var rowNames []string
 		isDerived := tref.Subquery != nil || tref.Values != nil
 		// A FROM item is lateral-ELIGIBLE when it can see earlier siblings: a derived table / VALUES
@@ -434,15 +430,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				if err := db.traceTableItem(&tref, tbl); err != nil {
 					return nil, err
 				}
-				base = true
-				if tref.ColumnAliases != nil {
-					rowNames = catalogColumnNames(tbl)
-					var rerr error
-					if tbl, rerr = renamedBaseTable(tbl, &tref, tref.ColumnAliases); rerr != nil {
-						return nil, rerr
-					}
-				}
-				t = tbl
+				base = tbl
 			}
 		} else {
 			// A plain FROM name (not an SRF call) may resolve to a CTE, which SHADOWS a catalog
@@ -490,12 +478,6 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				idx := ci
 				cteIdx = &idx
 				t = ctes[ci].table
-				if tref.ColumnAliases != nil {
-					var rerr error
-					if t, rerr = renamedBaseTable(t, &tref, tref.ColumnAliases); rerr != nil {
-						return nil, rerr
-					}
-				}
 			} else if kind, ok := catalogRelKind(tref.Name); ok {
 				// A built-in catalog relation (introspection.md §5), checked AFTER a CTE (a CTE
 				// shadows it — PG-matching) and BEFORE the user catalog. Unqualified = the implicit
@@ -517,17 +499,16 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				if err := db.traceTableItem(&tref, tbl); err != nil {
 					return nil, err
 				}
-				base = true
-				// A column alias list relabels the table's columns (grammar.md §15): a copy read
-				// from the table's own store.
-				if tref.ColumnAliases != nil {
-					rowNames = catalogColumnNames(tbl)
-					var rerr error
-					if tbl, rerr = renamedBaseTable(tbl, &tref, tref.ColumnAliases); rerr != nil {
-						return nil, rerr
-					}
-				}
-				t = tbl
+				base = tbl
+			}
+		}
+		if base != nil {
+			t = base
+		}
+		if (base != nil || cteIdx != nil) && tref.ColumnAliases != nil {
+			var err error
+			if t, err = renamedBaseTable(t, &tref, tref.ColumnAliases); err != nil {
+				return nil, err
 			}
 		}
 		// The right side of a RIGHT/FULL join is never correlated to its left: a reference there was
@@ -1533,6 +1514,11 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	}
 	//
 	// ——— Stage 3: physical/access-path selection (spec/design/planner.md §4) ———
+	// Query references are now bound to flat slots. Resolve stored keys and predicates
+	// under catalog names at the same offsets (indexes.md §5).
+	for i := range s.rels {
+		s.rels[i].table = s.rels[i].catalogTable()
+	}
 	db.optimizeSelect(plan, s.rels)
 	return plan, nil
 }
@@ -2028,8 +2014,8 @@ func relCatalogName(r *scopeRel) string {
 	switch {
 	case r.view != "":
 		return r.view
-	case r.base:
-		return r.table.Name
+	case r.base != nil:
+		return r.base.Name
 	}
 	return ""
 }
@@ -2249,15 +2235,6 @@ func orderJSONError(key orderKey, appendedOn bool, typeName string) error {
 	}
 	return newError(UndefinedFunction, "could not identify an ordering operator for type "+typeName).
 		hinted(hintNoOrderingOperator).withPosition(int32(key.location()))
-}
-
-// catalogColumnNames is a table's column names, in order.
-func catalogColumnNames(t *catTable) []string {
-	names := make([]string, len(t.Columns))
-	for i, c := range t.Columns {
-		names[i] = c.Name
-	}
-	return names
 }
 
 // wholeRowOrderKeys is the ORDER BY keys with each whole-row reference key rewritten as an

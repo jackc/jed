@@ -508,6 +508,7 @@ INDEX_CONTAINER_TAIL_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_ind
                               expr.arithmetic expr.comparison_value types.i32 types.array types.range
                               null.three_valued].freeze
 PARTIAL_INDEX_REQ = %w[maintenance.analyze ddl.create_table ddl.primary_key ddl.secondary_index ddl.index_partial
+                       query.table_alias query.table_column_alias
                        dml.insert dml.insert_multi_row dml.delete query.select query.where_eq
                        query.comparison_order query.logical_connectives query.order_by
                        query.order_by_keys query.limit query.qualified_column query.join_inner
@@ -1407,6 +1408,7 @@ end
 # expansion. Each is paired with the written-out expression defeated by `+ 0` (no index match) and an
 # explicit NULL-extension CASE; both MUST return the rows computed by construction.
 VIRTUAL_REQ = (INDEX_EXPR_REQ + %w[ddl.generated_column_virtual query.join_left query.group_by
+                                   query.table_alias query.table_column_alias
                                    expr.coalesce]).uniq.freeze
 
 def gen_virtual_column(seed)
@@ -1448,6 +1450,8 @@ def gen_virtual_column(seed)
   end
   out << "# LEFT JOIN: the NULL-extended side reads NULL for both virtual columns"
   q(out, "III", "SELECT o.k, t.b, t.c FROM o LEFT JOIN t ON t.id = o.k ORDER BY o.k", joined)
+  out << "# swapping the exposed input names and hiding the guard column preserves both expansions"
+  q(out, "III", "SELECT o.k, x.b, x.c FROM o LEFT JOIN t AS x(pk,w,v) ON x.pk = o.k ORDER BY o.k", joined)
   out << "# the written-out expressions with an explicit NULL-extension test — MUST match"
   q(out, "III", "SELECT o.k, t.v * 3, CASE WHEN t.id IS NULL THEN NULL ELSE coalesce(t.v, 7) + t.w END " \
                 "FROM o LEFT JOIN t ON t.id = o.k ORDER BY o.k", joined)
@@ -2082,6 +2086,10 @@ def gen_partial_index(seed)
            "SELECT id, w FROM t WHERE amt > #{k1} ORDER BY id",
            "SELECT id, w FROM t WHERE amt + 0 > #{k1} ORDER BY id",
            sel.call(->(r) { r[2] && r[2] > k1 }))
+  two.call("aliased amt names w, so the predicate cannot imply the partial index on amt", "II",
+           "SELECT id, amt FROM t AS x(id,st,w,amt) WHERE amt > #{k1} ORDER BY id",
+           "SELECT id, w FROM t WHERE w + 0 > #{k1} ORDER BY id",
+           sel.call(->(r) { r[3] > k1 }))
   pts = [rng.rand(1..20), rng.rand(1..20)].uniq
   two.call("amt IN (#{pts.join(', ')}) implies amt > 0", "II",
            "SELECT id, w FROM t WHERE amt IN (#{pts.join(', ')}) ORDER BY id",

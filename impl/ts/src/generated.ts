@@ -355,9 +355,10 @@ export function resolveVirtualColumn(
 ): { node: RExpr; type: ResolvedType } {
   const anc = scope.ancestor(level);
   const rel = relAt(anc, idx);
-  const col = rel.table.columns[idx - rel.offset]!;
+  const table = rel.catalogTable ?? rel.table;
+  const col = table.columns[idx - rel.offset]!;
   const ge = col.generated!;
-  if (ge.unparsed) throw unparsableGeneratedError(rel.table.name, col.name);
+  if (ge.unparsed) throw unparsableGeneratedError(table.name, col.name);
   const colRT = resolvedTypeOfCol(col.type, scope.catalog);
   // The grouping rule (§5.4): a GROUP BY key naming the column reads its slot; otherwise the column
   // is groupable only through its table's primary key.
@@ -371,9 +372,9 @@ export function resolveVirtualColumn(
       }
     }
     const pkGrouped =
-      rel.table.pk.length > 0 &&
+      table.pk.length > 0 &&
       rel.cte === undefined &&
-      rel.table.pk.every((o) => ag.groupKeys.includes(rel.offset + o));
+      table.pk.every((o) => ag.groupKeys.includes(rel.offset + o));
     if (!pkGrouped) throw groupingErrorColumn(name);
     sub = {
       collecting: true,
@@ -387,8 +388,8 @@ export function resolveVirtualColumn(
   const body = new Scope(
     [
       {
-        label: rel.table.name,
-        table: rel.table,
+        label: table.name,
+        table,
         offset: rel.offset,
         ...(rel.db !== undefined ? { db: rel.db } : {}),
       },
@@ -407,7 +408,7 @@ export function resolveVirtualColumn(
   };
   let guard: Expr | null = null;
   if (rel.nullable === true && !nullPropagating(ge.expr)) {
-    const c = rel.table.columns.find((c) => c.notNull && !isVirtual(c));
+    const c = table.columns.find((c) => c.notNull && !isVirtual(c));
     if (c === undefined) throw virtualNullExtensionError(col.name);
     guard = { kind: "column", name: c.name };
   }

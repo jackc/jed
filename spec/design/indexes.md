@@ -32,8 +32,8 @@ relation untouched. It applies identically to every index kind ([grammar.md §30
 The optional **`WHERE predicate`** makes the index **partial** (§9): only rows for which the
 predicate evaluates to **TRUE** are indexed (and, for a `UNIQUE` partial index, only those rows
 are constrained). The predicate is a filter context ([cost.md](cost.md) §3): its top-level `AND`
-chain stops at the first conjunct that is not TRUE. A partial index is **B-tree only** this slice; a `WHERE` clause on a
-`USING gin` / `USING gist` index is `0A000`.
+chain stops at the first conjunct that is not TRUE. B-tree and GiST indexes can be partial
+(§9). A `WHERE` clause on a `USING gin` index is `0A000`.
 
 Each **key element** is one of three forms, matching PostgreSQL's `index_elem` (oracle-probed):
 
@@ -276,6 +276,13 @@ deliberate divergence of its page-sized B-tree records.
 
 (This is one arm of the planner's access-path precedence — the pass structure and full
 rule inventory are in [planner.md](planner.md) §4/§5.)
+
+**Column alias lists** ([grammar.md §15](grammar.md)) affect how query expressions bind.
+Resolve stored index expressions and partial predicates against the base table's catalog
+column names, even when the query swaps two names. Compare the resulting column positions
+at the offset of this relation instance. For example, given `t(a, b)` and `FROM t AS x(b, a)`,
+an index on `lower(a)` matches `lower(x.b)`. A partial index with `WHERE a = 1` requires
+the query to imply `x.b = 1`. This applies equally to scan bounds, join probes and ordering.
 
 The existing per-relation pushdown seam ([cost.md §3](cost.md) "bounded scan") gains a
 second bound kind. Candidate detection remains the following complete structural inventory:

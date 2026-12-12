@@ -27537,7 +27537,7 @@ export class Engine {
       // Whether the relation is a catalog BASE table (possibly under a column alias list): a view
       // body's planning trace records the columns resolved against it (views.md §6).
       let base = false;
-      // A renamed base table's or view's own column names (its whole-row field names).
+      // A renamed view's own column names (its whole-row field names).
       let rowNames: string[] | undefined;
       const isDerived = tref.subquery !== undefined || tref.values !== undefined;
       // A FROM item is lateral-ELIGIBLE when it can see earlier siblings: a derived table / VALUES
@@ -27783,11 +27783,7 @@ export class Engine {
             ).withPosition(tref.loc);
           }
           this.traceTableItem(tref, tbl);
-          if (tref.columnAliases !== undefined) rowNames = tbl.columns.map((c) => c.name);
-          t =
-            tref.columnAliases !== undefined
-              ? renamedBaseTable(tbl, tref, tref.columnAliases)
-              : tbl;
+          t = tbl;
           base = true;
         }
       } else {
@@ -27853,14 +27849,15 @@ export class Engine {
               ).withPosition(tref.loc);
             }
             this.traceTableItem(tref, tbl);
-            if (tref.columnAliases !== undefined) rowNames = tbl.columns.map((c) => c.name);
-            t =
-              tref.columnAliases !== undefined
-                ? renamedBaseTable(tbl, tref, tref.columnAliases)
-                : tbl;
+            t = tbl;
             base = true;
           }
         }
+      }
+      let catalogTable: Table | undefined;
+      if (base && tref.columnAliases !== undefined) {
+        catalogTable = t;
+        t = renamedBaseTable(t, tref, tref.columnAliases);
       }
       // The right side of a RIGHT/FULL join is never correlated to its left: a reference there was
       // refused at resolution (42P10), and one outside this FROM detached the item.
@@ -27897,9 +27894,8 @@ export class Engine {
         cte: cteIdx,
         db: tref.db,
         base,
+        catalogTable,
         view: viewItems[i]?.viewName,
-        // A base table or view keeps its catalog names as its whole-row field names under a column
-        // alias list (grammar.md §15 "Whole-row references").
         rowNames,
         joinInner: derived?.kind === "select" ? derived.joinInner : undefined,
       });
@@ -28294,6 +28290,12 @@ export class Engine {
     );
     //
     // ——— Stage 3: physical/access-path selection (spec/design/planner.md §4) ———
+    // Query names are bound. Resolve index expressions and partial predicates against the
+    // catalog names, retaining each relation's own column offset (indexes.md §5).
+    for (let i = 0; i < scope.rels.length; i++) {
+      const rel = scope.rels[i]!;
+      if (rel.catalogTable !== undefined) scope.rels[i] = { ...rel, table: rel.catalogTable };
+    }
     optimizeSelect(plan, scope.rels, this.readSnap(), this);
     return plan;
   }
@@ -58740,6 +58742,9 @@ export type ScopeRel = {
   // grammar.md §15). A view body's planning trace records the columns resolved against such a
   // relation as dependencies (spec/design/views.md §6); every other relation kind records none.
   base?: boolean;
+  // A base table under a column alias list retains its original definition for stored
+  // expressions and whole-row field names. table carries the query-visible names.
+  catalogTable?: Table;
   // view is the view this relation is a reference to (spec/design/views.md §4), else undefined. A
   // traced view body records the columns resolved against it, so re-validation after CREATE OR
   // REPLACE VIEW can tell whether a dependent binds a column the replacement appended (§8).
@@ -58753,9 +58758,7 @@ export type ScopeRel = {
   // (spec/design/grammar.md §15 "Whole-row references"). A whole-row reference to a NULL-extendable
   // relation is NULL on a NULL-extended row, read off one of its NOT NULL columns.
   nullable?: boolean;
-  // rowNames is the field names of this relation's whole-row value when they differ from the columns
-  // it exposes: a base table or view under a column alias list keeps its catalog names, as in
-  // PostgreSQL (its row type is the table's). Undefined = the exposed column names.
+  // A view under a column alias list retains its catalog names as whole-row field names.
   rowNames?: string[];
   // joinInner marks an ALIASED parenthesized join (spec/design/error-fields.md §11.8): the inner
   // relations its alias hides. A hint's walk skips the join itself and visits these in its place.

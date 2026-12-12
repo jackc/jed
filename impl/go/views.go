@@ -143,8 +143,8 @@ func (db *engine) traceRelColumn(rel *scopeRel, ordinal int) {
 	if db.viewTrace == nil {
 		return
 	}
-	if rel.base {
-		db.traceColumn(rel.table.Name, ordinal)
+	if rel.base != nil {
+		db.traceColumn(rel.base.Name, ordinal)
 	} else if rel.view != "" {
 		db.viewTrace.viewColumns[traceColumn{table: rel.view, ordinal: ordinal}] = true
 	}

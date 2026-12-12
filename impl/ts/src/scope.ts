@@ -663,7 +663,7 @@ export class Scope {
   // resolveWholeRow resolves a bare name that labels a FROM relation as a WHOLE-ROW reference to it
   // (spec/design/grammar.md §15 "Whole-row references", PostgreSQL's makeWholeRowVar): a scalar
   // function's row is its one column; any other relation's is a record of the columns `rel.*` would
-  // expand to, named by ScopeRel.rowNames (else the exposed names). Searched THIS scope, then outward
+  // expand to, with catalog field names for tables and views. Searched THIS scope, then outward
   // (nearest wins); null when no relation has the label. A relation an outer join may NULL-extend
   // reads its NULL-extended rows off a NOT NULL column; one with no such column is 0A000. A
   // RETURNING pseudo-relation and a write-through-view target have no whole-row value here.
@@ -684,7 +684,13 @@ export class Scope {
       const shown = r.table.columns.length - starHiddenCount(r, this.ctes);
       const slots: number[] = [];
       for (let k = r.offset; k < r.offset + shown; k++) slots.push(k);
-      return wholeRowRecord(name, r.table, slots, r.rowNames ?? null, r.nullable === true);
+      return wholeRowRecord(
+        name,
+        r.catalogTable ?? r.table,
+        slots,
+        r.rowNames ?? null,
+        r.nullable === true,
+      );
     }
     // An unaliased parenthesized join keeps its inner relations' labels visible. Whether an inner
     // relation was NULL-extended inside the join is not recorded, so it is presumed so.

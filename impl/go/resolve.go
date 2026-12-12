@@ -55,10 +55,9 @@ type scopeRel struct {
 	// binding's synthetic relation and exec delivers its rows from the cteCtx. nil for a base
 	// table / SRF / pseudo-relation.
 	cte *int
-	// base is whether this relation is a catalog BASE TABLE (possibly under a column alias list —
-	// grammar.md §15). A view body's planning trace records the columns resolved against such a
-	// relation as dependencies (spec/design/views.md §6); every other relation kind records none.
-	base bool
+	// base is the original catalog table for a base relation. A FROM column alias list
+	// relabels table for the query, but stored definitions still bind against base.
+	base *catTable
 	// view is the view this relation is a reference to (spec/design/views.md §4), else "". A traced
 	// view body records the columns resolved against it, so re-validation after CREATE OR REPLACE
 	// VIEW can tell whether a dependent binds a column the replacement appended (§8).
@@ -72,15 +71,20 @@ type scopeRel struct {
 	// (spec/design/grammar.md §15 "Whole-row references"). A whole-row reference to a NULL-extendable
 	// relation is NULL on a NULL-extended row, read off one of its NOT NULL columns.
 	nullable bool
-	// rowNames are the field names of this relation's whole-row value when they differ from the
-	// columns it exposes: a base table or view under a column alias list keeps its catalog names, as
-	// in PostgreSQL (its row type is the table's). Nil = the exposed column names.
+	// rowNames retains a view's whole-row field names under a column alias list.
 	rowNames []string
 	// aliasedJoin marks an aliased parenthesized join (`(t JOIN u ON …) j`), a join the hint walk
 	// skips as a candidate; joinInner are its inner relations, which it visits in the join's place as
 	// hidden ones (spec/design/error-fields.md §11.8). Hint-only: never read by resolution.
 	aliasedJoin bool
 	joinInner   []unseenRel
+}
+
+func (r *scopeRel) catalogTable() *catTable {
+	if r.base != nil {
+		return r.base
+	}
+	return r.table
 }
 
 // resolved is how a column reference resolved against the scope CHAIN (spec/design/grammar.md
@@ -334,9 +338,9 @@ func returningScope(catalog *engine, t *catTable, baseIsOld bool, returning *ret
 // name. The catalog name is recorded (base / view) so a reference by the hidden table or view name
 // gets the table-alias hint (error-fields.md §11.2).
 func targetRel(t *catTable, vw *viewWrite, alias *string) scopeRel {
-	rel := scopeRel{label: t.Name, table: t, offset: 0, base: true}
+	rel := scopeRel{label: t.Name, table: t, offset: 0, base: t}
 	if vw != nil {
-		rel.label, rel.view, rel.base, rel.layer = vw.view, vw.view, false, vw.top
+		rel.label, rel.view, rel.base, rel.layer = vw.view, vw.view, nil, vw.top
 	}
 	if alias != nil {
 		rel.label = *alias
@@ -552,7 +556,7 @@ func (w wholeRow) outer() wholeRow {
 // resolveWholeRow resolves a bare name that labels a FROM relation as a WHOLE-ROW reference to it
 // (spec/design/grammar.md §15 "Whole-row references", PostgreSQL's makeWholeRowVar): a scalar
 // function's row is its one column; any other relation's is a record of the columns `rel.*` would
-// expand to, named by scopeRel.rowNames (else the exposed names). Searched THIS scope, then outward
+// expand to, using catalog names for base tables and views. Searched THIS scope, then outward
 // (nearest wins). A relation an outer join may NULL-extend reads its NULL-extended rows off a NOT
 // NULL column; one with no such column is 0A000. A RETURNING pseudo-relation and a
 // write-through-view target have no whole-row value here. ok is false when no relation has the label.
@@ -582,7 +586,7 @@ func (s *scope) resolveWholeRow(name string) (wholeRow, bool, error) {
 		for c := range shown {
 			slots[c] = r.offset + c
 		}
-		w, err := wholeRowRecord(name, r.table, slots, r.rowNames, r.nullable)
+		w, err := wholeRowRecord(name, r.catalogTable(), slots, r.rowNames, r.nullable)
 		return w, true, err
 	}
 	// An unaliased parenthesized join keeps its inner relations' labels visible. Whether an inner

@@ -670,13 +670,14 @@ pub(crate) fn resolve_virtual_column(
 ) -> Result<(RExpr, ResolvedType)> {
     let anc = scope.ancestor(level);
     let rel = rel_at(anc, idx);
-    let col = &rel.table.columns[idx - rel.offset];
+    let table = rel.catalog_table();
+    let col = &table.columns[idx - rel.offset];
     let ge = col
         .generated
         .as_ref()
         .expect("resolve_virtual_column on a generated column");
     if ge.unparsed {
-        return Err(unparsable_generated_error(&rel.table.name, &col.name));
+        return Err(unparsable_generated_error(&table.name, &col.name));
     }
     let col_rt = resolved_type_of_col(&col.ty, scope.catalog);
     // The grouping rule (§5.4): a GROUP BY key naming the column reads its slot; otherwise the
@@ -701,10 +702,9 @@ pub(crate) fn resolve_virtual_column(
                 return Ok((RExpr::Column(p), ty.clone()));
             }
         }
-        let pk_grouped = !rel.table.pk.is_empty()
+        let pk_grouped = !table.pk.is_empty()
             && rel.cte.is_none()
-            && rel
-                .table
+            && table
                 .pk
                 .iter()
                 .all(|&o| group_keys.contains(&(rel.offset + o)));
@@ -725,8 +725,8 @@ pub(crate) fn resolve_virtual_column(
     body.ctes = anc.ctes;
     body.grouped_keys = std::cell::RefCell::new(anc.grouped_keys.borrow().clone());
     body.rels.push(ScopeRel {
-        label: rel.table.name.clone(),
-        table: rel.table,
+        label: table.name.clone(),
+        table,
         offset: rel.offset,
         qualifier_only: false,
         view: None,
@@ -751,12 +751,7 @@ pub(crate) fn resolve_virtual_column(
         }
     };
     let guard = if rel.nullable && !null_propagating(&ge.expr) {
-        match rel
-            .table
-            .columns
-            .iter()
-            .find(|c| c.not_null && !is_virtual(c))
-        {
+        match table.columns.iter().find(|c| c.not_null && !is_virtual(c)) {
             Some(c) => Some(Expr::Column(c.name.clone(), SrcPos::NONE)),
             None => return Err(virtual_null_extension_error(&col.name)),
         }

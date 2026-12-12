@@ -591,10 +591,11 @@ func groupKeyNames(s *scope, e exprNode) int {
 func resolveVirtualColumn(s *scope, ag *aggCtx, level, idx int, name string) (*rExpr, resolvedType, error) {
 	anc := s.ancestor(level)
 	rel := relAt(anc, idx)
-	col := &rel.table.Columns[idx-rel.offset]
+	table := rel.catalogTable()
+	col := &table.Columns[idx-rel.offset]
 	ge := col.Generated
 	if ge.Unparsed {
-		return nil, resolvedType{}, unparsableGeneratedError(rel.table.Name, col.Name)
+		return nil, resolvedType{}, unparsableGeneratedError(table.Name, col.Name)
 	}
 	snap := s.catalog.readSnap()
 	colRT := resolvedTypeOfCol(col.Type, snap)
@@ -607,8 +608,8 @@ func resolveVirtualColumn(s *scope, ag *aggCtx, level, idx int, name string) (*r
 				return &rExpr{kind: reColumn, index: p}, gk.ty, nil
 			}
 		}
-		pkGrouped := len(rel.table.PK) > 0 && rel.cte == nil
-		for _, o := range rel.table.PK {
+		pkGrouped := len(table.PK) > 0 && rel.cte == nil
+		for _, o := range table.PK {
 			if !slices.Contains(ag.groupKeys, rel.offset+o) {
 				pkGrouped = false
 			}
@@ -626,14 +627,14 @@ func resolveVirtualColumn(s *scope, ag *aggCtx, level, idx int, name string) (*r
 		ctes:          anc.ctes,
 		grouped:       anc.grouped,
 		groupKeys:     anc.groupKeys,
-		rels:          []scopeRel{{label: rel.table.Name, table: rel.table, offset: rel.offset, db: rel.db}},
+		rels:          []scopeRel{{label: table.Name, table: table, offset: rel.offset, db: rel.db}},
 	}
 	tm := columnTypmod(col)
 	ct := resolveColType(col.Type, snap.types, snap.enums)
 	var guard *exprNode
 	if rel.nullable && !nullPropagating(&ge.Expr) {
-		for i := range rel.table.Columns {
-			c := &rel.table.Columns[i]
+		for i := range table.Columns {
+			c := &table.Columns[i]
 			if c.NotNull && !isVirtual(c) {
 				guard = &exprNode{Kind: exprColumn, Column: c.Name}
 				break

@@ -3,7 +3,7 @@
 # predicate the WHERE implies (but does not restate) renders the ordinary `Index bound`. The
 # estimates apply the predicate's structural selectivity to the partial index's scan rows
 # (estimator.md §7). jed-only output. Format: ../../../design/conformance.md.
-# requires: maintenance.analyze, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, dml.insert, dml.insert_select, dml.delete, query.select, query.where_eq, query.comparison_order, query.order_by, query.limit, query.set_returning, query.explain, dml.explain, query.order_by_index_scan, query.index_partial, query.index_partial_implication, query.index_partial_full_scan, types.i32, types.text, null.three_valued
+# requires: maintenance.analyze, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, dml.insert, dml.insert_select, dml.delete, query.select, query.where_eq, query.comparison_order, query.order_by, query.limit, query.set_returning, query.explain, dml.explain, query.order_by_index_scan, query.index_partial, query.index_partial_implication, query.index_partial_full_scan, types.i32, types.text, null.three_valued, query.table_alias, query.table_column_alias, query.qualified_column
 
 statement ok
 CREATE TABLE ex (id i32 PRIMARY KEY, k i32, gone i32)
@@ -16,6 +16,21 @@ CREATE INDEX ex_live ON ex (k) WHERE gone IS NULL
 
 query ITTII nosort
 EXPLAIN SELECT id FROM ex WHERE gone IS NULL
+----
+0
+Filter
+conjuncts=1
+1
+37
+1
+Scan ex
+Index scan: using ex_live; touched=2
+1
+35
+
+# The renamed third column still implies the partial predicate.
+query ITTII nosort
+EXPLAIN SELECT x.id FROM ex AS x(id, gone, k) WHERE x.k IS NULL
 ----
 0
 Filter

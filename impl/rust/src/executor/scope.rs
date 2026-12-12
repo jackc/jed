@@ -19,6 +19,14 @@ use super::*;
 // may fold on it (spec/design/grammar.md §15).
 // ============================================================================
 
+/// A column alias list changes the names visible to a query. Keep the original table
+/// for resolving its stored expressions as well as for naming whole-row fields.
+#[derive(Clone, Copy)]
+pub(crate) enum RowNames<'a> {
+    Base(&'a Table),
+    View(&'a [String]),
+}
+
 /// One relation in a FROM scope: its label (alias, else table name — exact for
 /// byte-exact matching), the table, and the flat offset of its first column in the
 /// joined row. A `qualifier_only` relation is visible ONLY to qualified references — the
@@ -59,14 +67,22 @@ pub(crate) struct ScopeRel<'a> {
     /// The field names of this relation's whole-row value when they differ from the columns it
     /// exposes: a base table or view under a column alias list keeps its catalog names, as in
     /// PostgreSQL (its row type is the table's). `None` = the exposed column names.
-    pub(crate) row_names: Option<Vec<String>>,
+    pub(crate) row_names: Option<RowNames<'a>>,
     /// `Some` when this relation is an ALIASED parenthesized join: the inner relations its alias
     /// hides, which a hint still walks in its place (spec/design/error-fields.md §11.8). `None` for
     /// every other relation.
     pub(crate) join_hidden: Option<Vec<UnseenRel>>,
 }
 
-impl ScopeRel<'_> {
+impl<'a> ScopeRel<'a> {
+    /// Resolve catalog expressions in the original column namespace (grammar.md §15).
+    pub(crate) fn catalog_table(&self) -> &'a Table {
+        match self.row_names {
+            Some(RowNames::Base(table)) => table,
+            _ => self.table,
+        }
+    }
+
     /// Whether this relation targets a HOST-ATTACHED database (attached-databases.md §3) rather than
     /// the implicit `main`/`temp` scope. Index/PK/GiST/GIN bound pushdown is gated OFF for an attachment
     /// relation this slice — the bounded-scan exec path resolves index stores through the UNSCOPED
@@ -162,7 +178,7 @@ pub(crate) struct FinalRel<'a> {
     /// Set once a later outer join NULL-extends this relation (`ScopeRel::nullable`).
     pub(crate) nullable: bool,
     /// The whole-row field names when they differ from the exposed columns (`ScopeRel::row_names`).
-    pub(crate) row_names: Option<Vec<String>>,
+    pub(crate) row_names: Option<RowNames<'a>>,
     /// The inner relations an aliased parenthesized join hides (`ScopeRel::join_hidden`).
     pub(crate) join_hidden: Option<Vec<UnseenRel>>,
 }
@@ -216,7 +232,7 @@ pub(crate) fn build_prefix_scope<'s>(
                 db: fr.db.clone(),
                 layer: None,
                 nullable: fr.nullable,
-                row_names: fr.row_names.clone(),
+                row_names: fr.row_names,
                 join_hidden: fr.join_hidden.clone(),
             })
             .collect(),
@@ -1204,8 +1220,17 @@ impl<'a> Scope<'a> {
             }
             let shown = r.table.columns.len() - star_hidden_count(r, self.ctes);
             let slots: Vec<usize> = (r.offset..r.offset + shown).collect();
-            let names = r.row_names.as_deref();
-            return Some(whole_row_record(name, r.table, &slots, names, r.nullable));
+            let names = match r.row_names {
+                Some(RowNames::View(names)) => Some(names),
+                _ => None,
+            };
+            return Some(whole_row_record(
+                name,
+                r.catalog_table(),
+                &slots,
+                names,
+                r.nullable,
+            ));
         }
         // An unaliased parenthesized join keeps its inner relations' labels visible. Whether an
         // inner relation was NULL-extended inside the join is not recorded, so it is presumed so.

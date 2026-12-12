@@ -3,7 +3,7 @@
 # UPDATE/DELETE, for the backing index of a partial EXCLUDE, and as an index-nested-loop inner.
 # Cross-core-checked, not oracle-checked: EXPLAIN output and the scalar `=` opclass (jed's in-core
 # btree_gist, gist.md §10) are jed's own. Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_scalar_index, ddl.gist_partial_index, ddl.exclusion_constraint, ddl.exclusion_partial, query.gist_scan, query.gist_scalar_scan, query.gist_index_nested_loop, query.join_inner, query.explain, dml.explain, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.where_eq, query.logical_connectives, types.i32, types.range, types.boolean, func.range_constructors, func.range_operators
+# requires: ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_scalar_index, ddl.gist_partial_index, ddl.exclusion_constraint, ddl.exclusion_partial, query.gist_scan, query.gist_scalar_scan, query.gist_index_nested_loop, query.join_inner, query.explain, dml.explain, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.where_eq, query.logical_connectives, types.i32, types.range, types.boolean, func.range_constructors, func.range_operators, query.table_alias, query.table_column_alias, query.qualified_column
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, r int4range, room i32, live boolean)
@@ -47,6 +47,21 @@ Full scan; touched=2
 
 query ITTII nosort
 EXPLAIN SELECT id FROM t WHERE room = 3
+----
+0
+Filter
+conjuncts=1
+1
+38
+1
+Scan t
+GiST bound: using t_room_pos; touched=2
+1
+36
+
+# The alias live now denotes room. Its equality still implies the stored room > 0.
+query ITTII nosort
+EXPLAIN SELECT x.id FROM t AS x(id, r, live, room) WHERE x.live = 3
 ----
 0
 Filter
