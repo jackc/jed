@@ -234,6 +234,7 @@ public sealed partial class Database
             var ownerRole = state.Role; var recovered = committer.Current;
             pager = new(new FileRoleStore(pager.Store, () => CheckRole(ownerRole)), recovered.Meta.PageSize, state.Options.CacheBytes, ownedCodec);
             committer = new(pager, recovered);
+            current = current with { Catalog = GistTree.Rebind(current.Catalog, pager, recovered.Meta.PageCount) };
         }
         // Opening only adopts a readable generation. A pending rename and an
         // adopted incremental generation become durable at the first new write.

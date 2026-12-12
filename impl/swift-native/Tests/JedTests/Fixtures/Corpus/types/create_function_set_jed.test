@@ -1,0 +1,255 @@
+# CREATE FUNCTION … RETURNS SETOF type | RETURNS TABLE (…) [ROWS n] LANGUAGE internal over a host's
+# set-returning kernels (spec/design/builtin-registration.md §3.4 item 1, D12; grammar.md §62): the
+# `layouts` test extension's set kernels (host-types.md §11.1) — series(i64, i64) SETOF i64 COST 2
+# ROWS 10, pairs(i64) TABLE(n i64, label text) and rows_of(i64) SETOF record — bound by a definition
+# and called in FROM as a host set function is. A definition's output is its kernel's: a scalar
+# kernel never binds a set definition nor the reverse, a TABLE's columns are the kernel's names and
+# types, and a restated ROWS must be the kernel's (22023). The ROWS checks and the 42P13s follow
+# PostgreSQL 18 (checked by hand against the jed_oracle cluster, 2026-12-09, with SQL-language
+# functions: the same SQLSTATEs). Disk mode reopens before every record, so every call below reads
+# its definition back from the file. jed-only (the kernels are the extension's).
+# requires: host.set_returning, ddl.create_function, ddl.create_table, ddl.view, dml.insert, query.select, query.select_no_from, query.order_by, query.explain, types.i32, types.i64, types.text, types.boolean, types.composite, resource.cost_metering
+# load-extension: layouts
+
+statement ok
+CREATE FUNCTION nums(a i64, b i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.example/layouts.series'
+
+statement ok
+CREATE FUNCTION labelled(i64) RETURNS TABLE(n i64, label text) LANGUAGE internal AS 'jed.example/layouts.pairs'
+
+statement ok
+CREATE FUNCTION recs(i64) RETURNS SETOF record LANGUAGE internal AS 'jed.example/layouts.rows_of' IMMUTABLE STRICT ROWS 1000
+
+query I nosort
+SELECT * FROM nums(2, 4)
+----
+2
+3
+4
+
+query IT nosort
+SELECT n, label FROM labelled(2) ORDER BY n
+----
+1
+#1
+2
+#2
+
+query IT nosort
+SELECT * FROM recs(1) AS r(x i64, y text)
+----
+10
+r1c1
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, n i64)
+
+statement ok
+INSERT INTO t VALUES (1, 1), (2, 2)
+
+query IIT nosort
+SELECT t.id, l.n, l.label FROM t, labelled(t.n) AS l ORDER BY t.id, l.n
+----
+1
+1
+#1
+2
+1
+#1
+2
+2
+#2
+
+# The estimate is the kernel's ROWS (series: 10; pairs: the default 1000); each row charges
+# generated_row, the kernel's cost and the row's step.
+query ITTII nosort
+EXPLAIN SELECT * FROM nums(1, 100)
+----
+0
+SRF nums
+-
+10
+40
+
+# cost: 12
+query I nosort
+SELECT * FROM nums(1, 3)
+----
+1
+2
+3
+
+# ---- the kernel's output is the definition's ---------------------------------------------------------
+
+# A scalar kernel never binds a set definition, nor a set kernel a scalar one (22023).
+statement error 22023
+CREATE FUNCTION bad(i64, i64) RETURNS SETOF i64 LANGUAGE internal AS 'int64_add'
+
+statement error 22023
+CREATE FUNCTION bad(i64, i64) RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.series'
+
+# Another element type, other column names or types, or record for a typed set (22023).
+statement error 22023
+CREATE FUNCTION bad(i64, i64) RETURNS SETOF text LANGUAGE internal AS 'jed.example/layouts.series'
+
+statement error 22023
+CREATE FUNCTION bad(i64) RETURNS TABLE(m i64, label text) LANGUAGE internal AS 'jed.example/layouts.pairs'
+
+statement error 22023
+CREATE FUNCTION bad(i64) RETURNS TABLE(n i32, label text) LANGUAGE internal AS 'jed.example/layouts.pairs'
+
+statement error 22023
+CREATE FUNCTION bad(i64) RETURNS TABLE(n i64) LANGUAGE internal AS 'jed.example/layouts.pairs'
+
+statement error 22023
+CREATE FUNCTION bad(i64) RETURNS SETOF record LANGUAGE internal AS 'jed.example/layouts.pairs'
+
+statement error 22023
+CREATE FUNCTION bad(i64) RETURNS TABLE(x i64) LANGUAGE internal AS 'jed.example/layouts.rows_of'
+
+# ---- ROWS --------------------------------------------------------------------------------------------
+
+# A restated ROWS is the kernel's; another is 22023.
+statement ok
+CREATE FUNCTION nums10(i64, i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.example/layouts.series' ROWS 10
+
+statement error 22023
+CREATE FUNCTION bad(i64, i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.example/layouts.series' ROWS 7
+
+# ROWS below 1, and ROWS on a function that returns no set, are 22023 (PostgreSQL: "ROWS must be
+# positive", "ROWS is not applicable when function does not return a set").
+statement error 22023
+CREATE FUNCTION bad(i64, i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.example/layouts.series' ROWS 0
+
+statement error 22023
+CREATE FUNCTION bad(i64, i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.example/layouts.series' ROWS -1
+
+statement error 22023
+CREATE FUNCTION bad(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add' ROWS 10
+
+# ROWS takes an integer, as COST does (PostgreSQL accepts 2.5: a ledgered divergence).
+statement error 42601
+CREATE FUNCTION bad(i64, i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.example/layouts.series' ROWS 2.5
+
+statement error 42601
+CREATE FUNCTION bad(i64, i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.example/layouts.series' ROWS 10 ROWS 10
+
+# ---- RETURNS TABLE and SETOF forms -------------------------------------------------------------------
+
+# A TABLE column named twice is 42P13 (PostgreSQL: parameter name "n" used more than once).
+statement error 42P13
+CREATE FUNCTION bad(i64) RETURNS TABLE(n i64, n text) LANGUAGE internal AS 'jed.example/layouts.pairs'
+
+# A TABLE column of an unknown type is 42704.
+statement error 42704
+CREATE FUNCTION bad(i64) RETURNS TABLE(n nope, label text) LANGUAGE internal AS 'jed.example/layouts.pairs'
+
+# A set of a composite type, which PostgreSQL expands into its fields, is 0A000: its columns are
+# declared with RETURNS TABLE.
+statement ok
+CREATE TYPE pr AS (n i64, label text)
+
+statement error 0A000
+CREATE FUNCTION bad(i64) RETURNS SETOF pr LANGUAGE internal AS 'jed.example/layouts.pairs'
+
+# OUT parameters stay 0A000 (RETURNS TABLE declares the columns).
+statement error 0A000
+CREATE FUNCTION bad(i64, OUT n i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.example/layouts.pairs'
+
+# ---- OR REPLACE --------------------------------------------------------------------------------------
+
+# OR REPLACE keeps the result: a set stays a set of the same row type (PostgreSQL: 42P13 "cannot
+# change return type of existing function").
+statement error 42P13
+CREATE OR REPLACE FUNCTION nums(a i64, b i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement error 42P13
+CREATE OR REPLACE FUNCTION labelled(i64) RETURNS TABLE(m i64, label text) LANGUAGE internal AS 'jed.example/layouts.pairs'
+
+statement ok
+CREATE OR REPLACE FUNCTION labelled(i64) RETURNS TABLE(n i64, label text) LANGUAGE internal AS 'jed.example/layouts.pairs' IMMUTABLE
+
+# ---- one kind per name -------------------------------------------------------------------------------
+
+# A set definition beside a scalar definition, a built-in scalar or a preloaded scalar function of its
+# name, or the reverse, is 42723 (D10).
+statement error 42723
+CREATE FUNCTION nums(i32) RETURNS i64 LANGUAGE internal AS 'int64_abs'
+
+statement error 42723
+CREATE FUNCTION lower(i64, i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.example/layouts.series'
+
+statement error 42723
+CREATE FUNCTION series(i32) RETURNS i64 LANGUAGE internal AS 'int64_abs'
+
+statement error 42723
+CREATE FUNCTION generate_series(i32) RETURNS i64 LANGUAGE internal AS 'int64_abs'
+
+# A set definition may share a set function's name.
+statement ok
+CREATE FUNCTION series(i64) RETURNS TABLE(n i64, label text) LANGUAGE internal AS 'jed.example/layouts.pairs'
+
+query IT nosort
+SELECT * FROM series(1)
+----
+1
+#1
+
+# ALTER FUNCTION … RENAME TO keeps the rule: a set definition takes no scalar function's name.
+statement error 42723
+ALTER FUNCTION nums(i64, i64) RENAME TO lower
+
+statement error 42723
+ALTER FUNCTION recs RENAME TO ord_or_zero
+
+# A set definition is never called in a scalar position.
+statement error 42883
+SELECT nums(1, 2)
+
+# ---- introspection -----------------------------------------------------------------------------------
+
+query TTTT nosort
+SELECT name, arguments, result, definition FROM jed_functions WHERE name IN ('labelled', 'nums', 'recs') ORDER BY name
+----
+labelled
+i64
+TABLE(n i64, label text)
+CREATE FUNCTION labelled(i64) RETURNS TABLE(n i64, label text) LANGUAGE internal AS 'jed.example/layouts.pairs'
+nums
+a i64, b i64
+SETOF i64
+CREATE FUNCTION nums(a i64, b i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.example/layouts.series'
+recs
+i64
+SETOF record
+CREATE FUNCTION recs(i64) RETURNS SETOF record LANGUAGE internal AS 'jed.example/layouts.rows_of'
+
+# A view reading a set definition depends on it: DROP FUNCTION is 2BP01, CASCADE drops the view.
+statement ok
+CREATE VIEW vl AS SELECT label FROM labelled(2)
+
+query T nosort
+SELECT * FROM vl
+----
+#1
+#2
+
+statement error 2BP01
+DROP FUNCTION labelled
+
+statement ok
+DROP FUNCTION labelled CASCADE
+
+statement error 42P01
+SELECT * FROM vl
+
+statement error 42883
+SELECT * FROM labelled(1)
+
+statement ok
+DROP FUNCTION nums(i64, i64)
+
+query I nosort
+SELECT count(*) FROM jed_functions WHERE name = 'nums'
+----
+0

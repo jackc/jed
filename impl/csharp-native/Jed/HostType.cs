@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 namespace Jed;
 
 /// <summary>A layout class a host type may claim (host-types.md §2.1; layout_classes.toml codes).</summary>
-public enum HostClassKind : byte { Varbytes = 0, Bool = 1, Int16 = 2, Int32 = 3, Int64 = 4, Bytes = 7 }
+public enum HostClassKind : byte { Varbytes = 0, Bool = 1, Int16 = 2, Int32 = 3, Int64 = 4, Float32 = 5, Float64 = 6, Bytes = 7, Interval = 8, Decimal = 9, Jsonb = 10 }
 
 /// <summary>A layout class with its width (bytes(n) only).</summary>
 public readonly record struct HostClass(HostClassKind Kind, int Width = 0)
@@ -14,11 +14,16 @@ public readonly record struct HostClass(HostClassKind Kind, int Width = 0)
     public static HostClass Int16 => new(HostClassKind.Int16);
     public static HostClass Int32 => new(HostClassKind.Int32);
     public static HostClass Int64 => new(HostClassKind.Int64);
+    public static HostClass Float32 => new(HostClassKind.Float32);
+    public static HostClass Float64 => new(HostClassKind.Float64);
+    public static HostClass Decimal => new(HostClassKind.Decimal);
+    public static HostClass Jsonb => new(HostClassKind.Jsonb);
+    public static HostClass Interval => new(HostClassKind.Interval);
     public static HostClass Bytes(int width) => new(HostClassKind.Bytes, width);
     internal bool IsInteger => Kind is HostClassKind.Int16 or HostClassKind.Int32 or HostClassKind.Int64;
     internal bool IsBytes => Kind is HostClassKind.Varbytes or HostClassKind.Bytes;
     /// <summary>The class has a constant key width (the scalar = GiST opclass, fixed keys).</summary>
-    internal bool FixedKey => Kind is not HostClassKind.Varbytes;
+    internal bool FixedKey => Kind is not (HostClassKind.Varbytes or HostClassKind.Decimal or HostClassKind.Jsonb);
     internal SqlKind Carrier => Kind switch
     {
         HostClassKind.Varbytes => SqlKind.Bytea,
@@ -26,6 +31,11 @@ public readonly record struct HostClass(HostClassKind Kind, int Width = 0)
         HostClassKind.Int16 => SqlKind.I16,
         HostClassKind.Int32 => SqlKind.I32,
         HostClassKind.Int64 => SqlKind.I64,
+        HostClassKind.Float32 => SqlKind.F32,
+        HostClassKind.Float64 => SqlKind.F64,
+        HostClassKind.Decimal => SqlKind.Decimal,
+        HostClassKind.Interval => SqlKind.Interval,
+        HostClassKind.Jsonb => SqlKind.Jsonb,
         _ => SqlKind.Uuid
     };
     internal (long Min, long Max) Range => Kind switch
@@ -41,9 +51,12 @@ public readonly record struct HostClass(HostClassKind Kind, int Width = 0)
         HostClassKind.Int16 => "int16",
         HostClassKind.Int32 => "int32",
         HostClassKind.Int64 => "int64",
-        _ => $"bytes({Width})"
+        HostClassKind.Bytes => $"bytes({Width})",
+        _ => Kind.ToString().ToLowerInvariant()
     };
 }
+
+public sealed record EngineCodec(string Name, SqlType Type, HostClass Class, string Modifier, bool SessionInput);
 
 public enum HostCastContext { Explicit, Assignment, Implicit }
 
@@ -70,6 +83,12 @@ public sealed class HostType
     public string ComponentId { get; }
     public uint Version { get; private set; }
     public HostClass Class { get; }
+    internal EngineCodec? Codec { get; private init; }
+    internal Func<string, double>? FloatInput { get; private init; }
+    internal Func<double, string>? FloatOutput { get; private init; }
+    internal Func<long, bool>? StoredRange { get; private set; }
+    internal bool NumericStorage => Codec?.Modifier == "decimal" || (RecordedFlags & 0x80) != 0;
+    public static IReadOnlyList<EngineCodec> EngineCodecs => Array.AsReadOnly(CodecCatalog.Host);
     internal HostBytesInput? BytesInput { get; private init; }
     internal HostBytesOutput? BytesOutput { get; private init; }
     internal HostIntInput? IntInput { get; private init; }
@@ -80,6 +99,8 @@ public sealed class HostType
     internal HostRegistry? Registry { get; set; }
     // host-types.md §7: the type's default GiST operator class, set at registration.
     internal HostGistOpclass? GistOpclass { get; set; }
+    internal Dictionary<string, HostGistOpclass> NamedGist { get; } = new(StringComparer.Ordinal);
+    internal HostGistOpclass? SelectGist(string? name) => name is null || GistOpclass?.Name == name ? GistOpclass : NamedGist.GetValueOrDefault(name);
     internal char Category { get; private set; } = 'U';
     internal bool IsPreferred { get; private set; }
     internal HostTypeKey? CustomKey { get; private set; }
@@ -112,6 +133,28 @@ public sealed class HostType
     public static HostType Boolean(string name, string componentId, HostBoolInput input, HostBoolOutput output)
         => new(name, componentId, HostClass.Bool) { BoolInput = input ?? throw new ArgumentNullException(nameof(input)), BoolOutput = output ?? throw new ArgumentNullException(nameof(output)) };
 
+    public static HostType FromCodec(string name, string componentId, string codec)
+    {
+        var descriptor = CodecCatalog.Host.FirstOrDefault(item => item.Name == codec)
+            ?? throw new SqlException(SqlStates.InvalidParameterValue, $"unknown host codec {codec}");
+        var type = new HostType(name, componentId, descriptor.Class) { Codec = descriptor };
+        if (descriptor.Type == SqlType.Time) type.WithStoredRange(x => x is >= 0 and <= TimeOfDay.Day);
+        return type;
+    }
+
+    public static HostType Floating(string name, string componentId, HostClass hostClass, Func<string, double> input, Func<double, string> output)
+    {
+        if (hostClass.Kind is not (HostClassKind.Float32 or HostClassKind.Float64))
+            throw new SqlException(SqlStates.InvalidParameterValue, $"host type {name} needs a floating-point class");
+        return new(name, componentId, hostClass) { FloatInput = input, FloatOutput = output };
+    }
+
+    public HostType WithStoredRange(Func<long, bool> contains)
+    {
+        if (!Class.IsInteger) throw new SqlException(SqlStates.InvalidParameterValue, "a stored range requires an integer class");
+        StoredRange = contains ?? throw new ArgumentNullException(nameof(contains));
+        return this;
+    }
     public HostType WithVersion(uint version) { Version = version; return this; }
     public HostType WithCategory(char category) { Category = category; CategoryInvalid = category is < (char)0x20 or > (char)0x7E; return this; }
     public HostType Preferred() { IsPreferred = true; return this; }
@@ -131,7 +174,8 @@ public sealed class HostType
     }
     public HostType WithClassRule(HostClassRule rule) { ClassRule = rule ?? throw new ArgumentNullException(nameof(rule)); return this; }
 
-    internal bool HasTypmod => TypmodIn is not null;
+    internal bool HasCodecModifier => Codec is { Modifier: not "none" };
+    internal bool HasTypmod => HasCodecModifier || TypmodIn is not null;
 
     // host-types.md §9: a type directory entry this handle cannot use. The placeholder keeps the
     // file's recorded identity (written back unchanged) and names the reason in its XX002.
@@ -176,6 +220,8 @@ public sealed class HostType
     public SqlValue Value(byte[] body) => HostValues.FromBody(this, body ?? throw new ArgumentNullException(nameof(body)));
     /// <summary>A value of an integer-class type.</summary>
     public SqlValue IntValue(long value) => HostValues.FromInteger(this, value);
+    public SqlValue FloatValue(double value) => Class.Kind is HostClassKind.Float32 or HostClassKind.Float64
+        ? SqlValue.Float(value, HostCarrier.Type(Class)).Retag(Type) : SqlValue.HostMisbuilt(Type, new("float"));
     /// <summary>A value of a bool-class type.</summary>
     public SqlValue BoolValue(bool value) => HostValues.FromBoolean(this, value);
 
@@ -186,11 +232,19 @@ public sealed class HostType
     internal static readonly Regex ValidName = new("^[a-z_][a-z0-9_]*$", RegexOptions.CultureInvariant);
 }
 
+public delegate bool HostGistBoundTest(ReadOnlySpan<byte> bound);
+public delegate HostGistBoundTest? HostGistPrepare(int position, IReadOnlyList<SqlValue> probes);
+public sealed record HostGistPredicate(string Name, SqlType[] Arguments, int[] IndexedArguments, HostGistPrepare Prepare);
+
 /// <summary>A host GiST operator class (host-types.md §7).</summary>
 public sealed class HostGistOpclass
 {
     public required string Name { get; init; }
+    public string? ComponentId { get; init; }
+    public uint Version { get; init; }
     public required IReadOnlyList<(string Symbol, SqlType Right)> Operators { get; init; }
+    public IReadOnlyList<HostGistPredicate> PredicateBounds { get; init; } = [];
+    public bool CanonicalUnion { get; init; }
     public Func<byte[], byte[]>? LeafKey { get; init; }
     public required Func<byte[], byte[], byte[]> Union { get; init; }
     public required Func<byte[], string, SqlValue, bool> Consistent { get; init; }
@@ -207,4 +261,6 @@ public sealed class HostGistOpclass
 }
 
 internal sealed record HostCast(SqlType Source, SqlType Target, HostFunction Function, HostCastContext Context);
-internal sealed record HostOperator(string Symbol, HostFunction Function, SqlType Left, SqlType Right);
+public enum HostSelectivity { Opaque, Matching, Equality, Inequality }
+internal sealed record HostOperator(string Symbol, HostFunction Function, SqlType Left, SqlType Right,
+    string? Commutator = null, HostSelectivity Selectivity = HostSelectivity.Opaque);

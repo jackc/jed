@@ -16,13 +16,26 @@ internal static class GistTests
                     var persisted = index.Gist ?? throw new InvalidDataException("GiST was not loaded");
                     var types = index.Keys.Select(key => table.Columns[key.Column].Type).ToArray();
                     var loaded = new List<StorageRecord>();
-                    await foreach (var entry in persisted.Leaves.ScanAsync()) loaded.Add(entry);
+                    var seen = new HashSet<uint>();
+                    async ValueTask<GistNode> ReadTree(GistNode node, int depth)
+                    {
+                        var page = await persisted.ReadAsync(node, seen, depth, default);
+                        var entries = page.Entries.ToArray();
+                        for (var i = 0; i < entries.Length; i++)
+                        {
+                            var entry = entries[i];
+                            if (entry.Child is { } child) entries[i] = entry with { Child = await ReadTree(child, depth + 1) };
+                            else loaded.Add(new(GistTree.LeafKey(entry.Bound, entry.Key), []));
+                        }
+                        return page with { Entries = entries };
+                    }
+                    var rootNode = persisted.Root is null ? null : await ReadTree(persisted.Root, 0);
                     // Recreate the canonical leaf set in reverse order and rebuild.
                     // This proves content determinism against the shared persisted tree.
                     var leaves = (await persisted.Leaves.ClearAsync()).CommittedResidentCopy();
                     foreach (var entry in loaded.AsEnumerable().Reverse()) leaves = await leaves.UpsertAsync(entry);
                     var rebuilt = await GistTree.BuildAsync(leaves, types, CancellationToken.None);
-                    EqualNodes(persisted.Root, rebuilt.Root, name);
+                    EqualNodes(rootNode, rebuilt.Root, name);
                     Corpus.Equal(0L, persisted.Leaves.PendingBytes, name + " loaded leaves are committed");
                     var primary = database.Tree(table, null, pin.Snapshot);
                     var session = database.CreateSession();

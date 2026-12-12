@@ -1,4 +1,4 @@
-// Generated data from 6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f.
+// Generated data from 75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8.
 // Regenerate only with mise run java-native:codegen.
 package org.jed;
 
@@ -18,20 +18,20 @@ public final class CastCatalog {
         new Fact("decimal", "i16", "explicit", true, false),
         new Fact("decimal", "i32", "explicit", true, false),
         new Fact("decimal", "i64", "explicit", true, false),
-        new Fact("i16", "f64", "explicit", false, true),
-        new Fact("i32", "f64", "explicit", false, true),
-        new Fact("i64", "f64", "explicit", false, true),
-        new Fact("decimal", "f64", "explicit", true, false),
+        new Fact("i16", "f64", "implicit", false, true),
+        new Fact("i32", "f64", "implicit", false, true),
+        new Fact("i64", "f64", "implicit", false, true),
+        new Fact("decimal", "f64", "implicit", true, false),
         new Fact("f64", "i16", "explicit", true, false),
         new Fact("f64", "i32", "explicit", true, false),
         new Fact("f64", "i64", "explicit", true, false),
         new Fact("f64", "decimal", "explicit", true, false),
         new Fact("f32", "f64", "implicit", false, true),
-        new Fact("f64", "f32", "explicit", true, false),
-        new Fact("i16", "f32", "explicit", false, true),
-        new Fact("i32", "f32", "explicit", false, true),
-        new Fact("i64", "f32", "explicit", false, true),
-        new Fact("decimal", "f32", "explicit", true, false),
+        new Fact("f64", "f32", "assignment", true, false),
+        new Fact("i16", "f32", "implicit", false, true),
+        new Fact("i32", "f32", "implicit", false, true),
+        new Fact("i64", "f32", "implicit", false, true),
+        new Fact("decimal", "f32", "implicit", true, false),
         new Fact("f32", "i16", "explicit", true, false),
         new Fact("f32", "i32", "explicit", true, false),
         new Fact("f32", "i64", "explicit", true, false),

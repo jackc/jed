@@ -20,7 +20,7 @@ final class Corpus {
         "requires", "cost", "types", "names", "max_cost", "lifetime_max_cost", "params", "fixture", "skip", "format",
         "load-collation", "load-timezone", "load-extension", "upgrade-collations", "timezone", "attach", "max_scalar_bytes",
         "max_query_memory_bytes", "max_sql_length", "max_storage_bytes", "max_temp_storage_bytes",
-        "default_privileges", "grant", "revoke", "allow_ddl", "allow_temp_ddl", "work_mem", "set", "seed", "clock", "clock_advance");
+        "default_privileges", "grant", "revoke", "allow_ddl", "allow_temp_ddl", "allow_host_kernels", "work_mem", "set", "seed", "clock", "clock_advance");
     private static String resultType(SqlType type) {
         return switch (type.kind()) {
             case DECIMAL -> "decimal"; case TEXT -> "text"; case TIMESTAMP -> "timestamp"; case TIMESTAMPTZ -> "timestamptz"; case INTERVAL -> "interval"; case TIME -> "time"; case BPCHAR -> "bpchar";
@@ -28,7 +28,7 @@ final class Corpus {
             default -> type.toString();
         };
     }
-    private static final Set<String> SUPPORTED = Set.of("max_sql_length", "set", "default_privileges", "grant", "revoke", "allow_ddl", "allow_temp_ddl", "cost", "types", "names", "params", "max_cost", "lifetime_max_cost", "max_scalar_bytes", "max_query_memory_bytes", "work_mem", "timezone", "clock", "clock_advance", "seed", "upgrade-collations", "max_storage_bytes", "max_temp_storage_bytes");
+    private static final Set<String> SUPPORTED = Set.of("max_sql_length", "set", "default_privileges", "grant", "revoke", "allow_ddl", "allow_temp_ddl", "allow_host_kernels", "cost", "types", "names", "params", "max_cost", "lifetime_max_cost", "max_scalar_bytes", "max_query_memory_bytes", "work_mem", "timezone", "clock", "clock_advance", "seed", "upgrade-collations", "max_storage_bytes", "max_temp_storage_bytes");
     static final class Inputs {
         EncryptedCorpusOracle oracle;
         final Environment defaults = Environment.empty();
@@ -256,6 +256,7 @@ final class Corpus {
         session.clearPrivilegeOverrides();
         session.setDefaultPrivileges(privileges(record.directives().getOrDefault("default_privileges", "ALL")));
         session.setAllowDdl(!record.directives().getOrDefault("allow_ddl", "on").equals("off"));
+        session.setAllowHostKernels(!record.directives().getOrDefault("allow_host_kernels", "on").equals("off"));
         session.setAllowTempDdl(record.directives().containsKey("allow_temp_ddl") ? !record.directives().get("allow_temp_ddl").equals("off") : null);
         for (String operation : List.of("grant", "revoke")) if (record.directives().containsKey(operation)) {
             for (String specification : record.directives().get(operation).split("\n")) {

@@ -1,0 +1,4 @@
+# The role *- lexes as two operators. A nonempty role must name exactly one.
+# requires: harness.fixture_open, harness.fixture_open_error
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_binding_symbol.jed error XX001

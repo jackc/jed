@@ -1,5 +1,43 @@
 # Swift experiment progress
 
+## Partial v91 refresh (2026-12-12)
+
+The target moved from v75 to `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`.
+[Verification](VERIFICATION.md) records the current scope and outstanding failures.
+
+- Read and preserve the four SQL definition catalog groups, type-directory flags,
+  stored signature slots and roles, expression-key descriptors and host opclass
+  dependencies. Preserve unparseable GiST expressions through unrelated commits.
+- Add host float, decimal, interval and jsonb lanes, including key encoding, storage,
+  spill and memory accounting. Validate generated-column and domain dependencies.
+- Support general operator tokens, host prefix operators and predicate overloads,
+  functional GiST keys and selected host exclusion checks. Route concrete integer
+  arithmetic, float absolute value and selected text kernels through the Swift
+  evaluator, validating registration against generated kernel facts.
+- Apply exact conversion to mixed-width floating key probes, account for eager row
+  field conversions and use the specified IEEE double sequence for interval scaling.
+- Rebind available concrete SQL scalar kernels and their operators from a reopened
+  catalog. A session and the integrity checker each use a private binding environment.
+  The stored signature keeps its SQL origin, declared spellings and roles.
+- Open GiST roots lazily and read the stored bounds on a probe. Keep an untouched
+  root through unrelated commits and account for its retained pages in reclamation.
+  The first edit still materializes the leaf set and rebuilds the tree.
+- Apply assignment length rules to character columns retyped without USING,
+  including array elements. Retained defaults receive the new length check at
+  insertion. Share parameter inference between writable CTEs and their EXPLAIN
+  plans, including SET assignments that constrain WHERE expressions.
+- Check stored jsonpath syntax and depth once on decode. Keep the original text
+  and let evaluation compile it with the session's casing and cost meter.
+- Fold immutable text and bytea concatenations within the function output bound.
+  Accept the optional size annotations in array declarations and casts, including
+  the standard ARRAY suffix, while deriving shape from each value.
+- Use the catalog's window argument shapes to check arity before requiring OVER.
+  Resolve scalar OVER calls and ordinary WITHIN GROUP calls with their combined
+  argument lists before reporting an invalid modifier.
+
+SQL routine creation, family and polymorphic signatures, set, aggregate and
+window coverage remain incomplete.
+
 ## Authorized v75 refresh (2026-12-08)
 
 Target: `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f` (master through `756a8a587`, flat `ARRAY[…]`

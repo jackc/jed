@@ -31,7 +31,7 @@ final class GistEstimate {
             long rows = table.rows().size(); SqlParser.Expr keyColumns = null;
             for (Engine.IndexKey key : index.keys()) {
                 rows = PlanEstimate.scale(rows, key.type().kind() == SqlType.Kind.RANGE || GistTree.opclass(key.type()) != null ? EstimatorFacts.MATCHING : EstimatorFacts.EQUALITY);
-                keyColumns = FilterRules.and(keyColumns, new SqlParser.ColumnSlot(key.column()));
+                keyColumns = FilterRules.and(keyColumns, GistAccess.normalizedKey(table, key));
             }
             rows = IndexAccess.partialRows(index, keyColumns, names, alias, table, rows, new StatisticsEstimate(table, names, alias, constants, meter));
             long nodes = facts.nodeCount();

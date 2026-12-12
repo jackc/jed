@@ -1,0 +1,4 @@
+# The second argument of a SQL function dependency uses a type reference in place of a spelling.
+# requires: harness.fixture_open, harness.fixture_open_error
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_binding_signature.jed error XX001

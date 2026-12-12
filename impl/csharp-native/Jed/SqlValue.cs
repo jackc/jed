@@ -111,6 +111,8 @@ public readonly partial struct SqlValue
     public static SqlValue Bytes(ReadOnlySpan<byte> value) => new(SqlType.Bytea, true, payload: value.ToArray());
     internal static SqlValue OwnedBytes(byte[] value, SqlType? type = null) => new(type ?? SqlType.Bytea, true, payload: value);
     // host-types.md §3: a host value of an integer or bool class keeps its lane value inline.
+    // The host codec and its class carrier share the same value representation.
+    internal SqlValue Retag(SqlType target) => new(target, !IsNull, integer, payload: payload);
     internal static SqlValue HostInline(SqlType type, long value) => new(type, true, value);
     // A value built in another class's form than its type's (a kernel's result, checked at entry).
     internal static SqlValue HostMisbuilt(SqlType type, HostMisbuiltForm form) => new(type, true, payload: form);

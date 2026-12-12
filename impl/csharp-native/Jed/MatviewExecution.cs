@@ -97,7 +97,7 @@ internal static partial class StatementExecution
         foreach (var index in table.Indexes ?? [])
         {
             var oldIndex = await database.IndexTree(index, pending, pending.Before).ClearAsync(token).ConfigureAwait(false);
-            pending.RetiredPages.UnionWith(oldIndex.RetiredPages); if (index.Gist is { } gist) pending.RetiredPages.UnionWith(gist.Pages);
+            pending.RetiredPages.UnionWith(oldIndex.RetiredPages); if (index.Gist is { } gist) pending.RetiredPages.UnionWith(await gist.PagesAsync(token).ConfigureAwait(false));
             var reset = index with { Root = 0, RootTag = default, Shape = null, Gist = null };
             pending.IndexTrees[index.Name] = database.IndexTree(reset, null, pending.Before);
             indexes.Add(reset);

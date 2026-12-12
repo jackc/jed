@@ -1,0 +1,165 @@
+# `f(*)` on host functions and database definitions (spec/design/aggregates.md §5, extensibility.md
+# §4.2): the rule star_argument.test pins for the built-ins, which registered functions follow
+# unchanged. `*` stands for "no argument": an aggregate or window function of no arguments takes it,
+# and on any other name the call is f() — 42883 when no zero-argument form exists, 42809 when one
+# that is not an aggregate does. The same in FROM. jed-only (the functions are the layouts
+# extension's and LANGUAGE internal definitions); PostgreSQL 18 gives the same SQLSTATEs for the
+# same shapes over SQL-language functions (checked by hand against the jed_oracle cluster,
+# 2026-12-10).
+# requires: host.types, host.typed_kernels, host.aggregates, host.window_functions, host.set_returning, ddl.create_function, ddl.create_aggregate, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.order_by, query.aggregates, query.window, types.i32, types.i64, types.text
+# load-extension: layouts
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, x i64)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20)
+
+# --- host functions ------------------------------------------------------------------------------
+
+# A host aggregate of no arguments is called name(*).
+# types: i64
+query I nosort
+SELECT count_rows(*) FROM t
+----
+2
+
+# A host window function of no arguments takes * as no argument.
+# types: i32, i64
+query II nosort
+SELECT id, win_row_number(*) OVER (ORDER BY id) FROM t ORDER BY id
+----
+1
+1
+2
+2
+
+# A host aggregate with arguments has no zero-argument form.
+statement error 42883
+SELECT win_sum(*) FROM t
+
+# Nor does a host window function with arguments.
+statement error 42883
+SELECT win_lag(*) OVER (ORDER BY id) FROM t
+
+# A host window function of no arguments still needs OVER.
+statement error 42809
+SELECT win_row_number(*) FROM t
+
+# A host scalar function with arguments: 42883; of no arguments (random_i64()): 42809.
+statement error 42883
+SELECT shout(*)
+
+statement error 42809
+SELECT random_i64(*)
+
+statement error 42809
+SELECT random_i64(*) OVER () FROM t
+
+# A host set-returning function in FROM: 42883 (none takes no argument), with or without a
+# column-definition list.
+statement error 42883
+SELECT * FROM series(*)
+
+statement error 42883
+SELECT * FROM pairs(*)
+
+statement error 42883
+SELECT * FROM rows_of(*) AS r(a i64)
+
+# A host scalar function of no arguments in FROM: 42809.
+statement error 42809
+SELECT * FROM random_i64(*)
+
+# --- database definitions ------------------------------------------------------------------------
+
+statement ok
+CREATE FUNCTION my_rn() RETURNS i64 WINDOW LANGUAGE internal AS 'jed.example/layouts.row_number'
+
+statement ok
+CREATE FUNCTION my_sum(i64) RETURNS i64 WINDOW LANGUAGE internal AS 'jed.example/layouts.frame_sum'
+
+statement ok
+CREATE FUNCTION my_add(a i64, b i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement ok
+CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
+
+statement ok
+CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement ok
+CREATE AGGREGATE flips(*) (SFUNC = neg8, STYPE = i64, INITCOND = '1')
+
+statement ok
+CREATE AGGREGATE total8(i64) (SFUNC = add8, STYPE = i64)
+
+# A window definition of no arguments takes * as no argument; one with arguments has no
+# zero-argument form; without OVER it is 42809, in FROM too.
+# types: i32, i64
+query II nosort
+SELECT id, my_rn(*) OVER (ORDER BY id) FROM t ORDER BY id
+----
+1
+1
+2
+2
+
+statement error 42883
+SELECT my_sum(*) OVER () FROM t
+
+statement error 42809
+SELECT my_rn(*) FROM t
+
+statement error 42809
+SELECT * FROM my_rn(*)
+
+# A scalar definition with arguments: 42883, in the select list and in FROM.
+statement error 42883
+SELECT my_add(*)
+
+statement error 42883
+SELECT * FROM my_add(*)
+
+# An aggregate of no arguments is called name(*); one with arguments has no zero-argument form.
+# types: i64
+query I nosort
+SELECT flips(*) FROM t
+----
+1
+
+statement error 42883
+SELECT total8(*) FROM t
+
+statement error 42883
+SELECT total8(*) OVER () FROM t
+
+# --- a column-definition list is only for a function returning record (PostgreSQL's 42601) --------
+
+statement ok
+CREATE FUNCTION nums(a i64, b i64) RETURNS SETOF i64 LANGUAGE internal AS 'jed.example/layouts.series'
+
+statement ok
+CREATE FUNCTION labelled(i64) RETURNS TABLE(n i64, label text) LANGUAGE internal AS 'jed.example/layouts.pairs'
+
+statement ok
+CREATE FUNCTION recs(i64) RETURNS SETOF record LANGUAGE internal AS 'jed.example/layouts.rows_of'
+
+statement error 42601
+SELECT * FROM pairs(2) AS p(n i64, label text)
+
+statement error 42601
+SELECT * FROM nums(1, 2) AS n(v i64)
+
+statement error 42601
+SELECT * FROM labelled(2) AS l(n i64, label text)
+
+statement error 42601
+SELECT * FROM recs(2)
+
+# types: i64, text
+query IT nosort
+SELECT * FROM recs(1) AS r(x i64, y text)
+----
+10
+r1c1

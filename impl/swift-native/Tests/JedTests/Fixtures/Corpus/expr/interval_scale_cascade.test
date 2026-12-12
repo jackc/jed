@@ -3,8 +3,7 @@
 # into days and the fractional days into the time, with PG's two TSROUND quantizations (the
 # fractional-month days to 1e-6 day, the seconds remainder to 1 µs, half to even like C rint) and a
 # seconds remainder of 24 h or more moving its whole days up into the days field. jed computes the
-# cascade in exact rational arithmetic (PG: double), so it agrees with PG except where PG's double
-# lands on the other side of a quantum boundary (interval.md §5); the records here avoid those ties.
+# cascade as PG does, in IEEE double (interval.md §5), so it agrees with PG on every value.
 # Oracle-checked against postgres:18. Each record is a constant expression, which folds at plan time
 # (planner.md §3.7), so it costs only its produced row.
 #

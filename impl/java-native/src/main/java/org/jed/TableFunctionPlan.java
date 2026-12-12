@@ -14,6 +14,7 @@ final class TableFunctionPlan implements RelationPlan {
     private final boolean record;
     private final boolean json, each, keys, path;
     private final boolean regex;
+    private final ScalarPlan.Expression scalar;
     private RegexFunctions.Invocation regexInvocation;
     private List<JsonNode> pathItems;
     private String jsonSource;
@@ -27,9 +28,24 @@ final class TableFunctionPlan implements RelationPlan {
         planningMeter = environment.meter(); callMetadata = syntax.call(); function = syntax.call().name();
         regex = function.equals("regexp_matches") || function.equals("regexp_split_to_table");
         path = function.equals("jsonb_path_query") || function.equals("jsonb_path_query_tz");
-        if (function.equals("unnest") && syntax.call().args().size() != 1 && !syntax.definitions().isEmpty()) throw new SqlException("42601", "column definition list requires one unnest argument");
+        if (!syntax.definitions().isEmpty() && (!function.equals("unnest") || syntax.call().args().size() != 1))
+            throw new SqlException("42601", "column definition list requires a record result");
         var fact = SetReturningCatalog.FACTS.stream().filter(row -> (row.name().equals(function) || path && row.name().equals("jsonb_path_query")) && (path || regex || row.arity() == syntax.call().args().size())).findFirst()
-            .orElseThrow(() -> new SqlException("42883", "table function does not exist: " + function));
+            .orElse(null);
+        if (fact == null) {
+            if (SetReturningCatalog.FACTS.stream().anyMatch(row -> row.name().equals(function)))
+                throw new SqlException("42883", "table function argument count does not match");
+            if (AggregatePlan.aggregateName(function)) throw new SqlException("42803", "aggregate function is not allowed in FROM");
+            scalar = environment.resolver().resolve(callMetadata, null);
+            type = scalar.type();
+            json = each = keys = record = false;
+            if (syntax.columns().size() > 1) throw new SqlException("42P10", "too many table-function column aliases");
+            String label = syntax.alias() == null ? function : syntax.alias();
+            String column = syntax.columns().isEmpty() ? label : syntax.columns().getFirst();
+            bindings = List.of(new ScalarPlan.Binding(List.of(label), column, type, false, true, scalar.collation().asColumn()));
+            return;
+        }
+        scalar = null;
         if (!path && !regex && syntax.call().args().stream().anyMatch(arg -> arg instanceof SqlParser.NamedArgument)) throw new SqlException("42883", "table function does not declare argument names");
         json = function.startsWith("json") && !path;
         each = json && function.contains("_each"); keys = json && function.endsWith("_object_keys");
@@ -88,7 +104,7 @@ final class TableFunctionPlan implements RelationPlan {
         } else bindings = List.of(new ScalarPlan.Binding(List.of(label), column, type, false, true, function.equals("unnest") ? arguments.getFirst().collation().asColumn() : CollationDerivation.NONE));
     }
     @Override public PlanNode explain(boolean verbose) {
-        long count = EstimatorFacts.DEFAULT_SRF_ROWS;
+        long count = scalar == null ? EstimatorFacts.DEFAULT_SRF_ROWS : 1;
         if (function.equals("generate_series")) {
             Long first, last, stride;
             if (type.kind() == SqlType.Kind.DECIMAL) {
@@ -109,7 +125,7 @@ final class TableFunctionPlan implements RelationPlan {
                 else { long difference = stride > 0 ? last - first : first - last; long quotient = Long.divideUnsigned(difference, stride > 0 ? stride : -stride); count = quotient < 0 ? Long.MAX_VALUE : PlanEstimate.add(quotient, 1); }
             }
         }
-        long work = regex || path || json ? 1 : 0;
+        long work = regex || path || json || scalar != null ? 1 : 0;
         for (SqlParser.Expr argument : callMetadata.args()) work = PlanEstimate.add(work, PlanEstimate.operations(argument));
         return new PlanNode("SRF " + function, "", count, PlanEstimate.add(work, PlanEstimate.mul(count, Costs.GENERATED_ROW)), List.of(), "buffered");
     }
@@ -174,6 +190,13 @@ final class TableFunctionPlan implements RelationPlan {
         try { return nextMeasured(meter); } finally { metrics.total(before, meter); }
     }
     private Row nextMeasured(CostMeter meter) {
+        if (scalar != null) {
+            if (finished) return null;
+            finished = true;
+            SqlValue value = scalar.run(meter);
+            meter.charge(Costs.GENERATED_ROW); meter.guard();
+            return new Row(names(), List.of(value));
+        }
         if (!initialized) initialize(meter);
         if (finished) return null;
         if (json) return nextJson(meter);

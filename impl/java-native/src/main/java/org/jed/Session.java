@@ -19,6 +19,7 @@ public final class Session implements AutoCloseable {
     public void grant(String object, Privilege... operations) { enter(); try { privileges.change(object, false, operations); } finally { releaseSetup(); } }
     public void revoke(String object, Privilege... operations) { enter(); try { privileges.change(object, true, operations); } finally { releaseSetup(); } }
     public void clearPrivilegeOverrides() { enter(); try { privileges.clear(); } finally { releaseSetup(); } }
+    public void setAllowHostKernels(boolean value) { enter(); try { privileges.allowHostKernels = value; } finally { releaseSetup(); } }
     public void setAllowDdl(boolean value) { enter(); try { privileges.allowDdl = value; } finally { releaseSetup(); } }
     public void setAllowTempDdl(Boolean value) { enter(); try { privileges.allowTempDdl = value; } finally { releaseSetup(); } }
     Privileges privileges() { return privileges; }

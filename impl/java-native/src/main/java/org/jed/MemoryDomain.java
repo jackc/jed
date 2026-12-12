@@ -100,14 +100,14 @@ final class MemoryDomain implements AutoCloseable {
             for (var index : table.indexes()) {
                 pointer = plan.roots.get(index.name());
                 if (index.kind() == 2) {
-                    var loaded = GistTree.open(pager, pointer, newHigh, index.keys().stream().map(Engine.IndexKey::type).toList());
+                    var loaded = GistTree.open(pager, pointer, newHigh, index.keys());
                     indexes.add(new Engine.Index(index.name(), index.keys(), index.unique(), index.constraint(), index.predicate(),
                         2, loaded.entries(), index.timezoneDependencies(), loaded.tree(), index.hostDependencies()));
                 } else indexes.add(index.changed(PersistentTree.openIndex(pager, pointer.page(), newHigh, List.of(), TableLeafCodec.index(), pointer.tag())));
             }
             tables.put(table.name(), table.changed(rows, table.nextRowId()).withIndexes(indexes).withStatistics(table.statistics()));
         }
-        var after = new Engine.Snapshot(tables, next.types(), next.views(), next.sequences(), txid, next.collations()).withTempActions(next.tempActions());
+        var after = new Engine.Snapshot(tables, next.types(), next.views(), next.sequences(), txid, next.collations()).withRoutines(next.routines()).withTempActions(next.tempActions());
         var catalog = PersistentTree.open(pager, plan.catalog.root(), plan.entries.size(), newHigh, List.of(), CatalogTree.codec(pager, newHigh), plan.catalog.rootTag());
         return new Staged(snapshot, after, plan, catalog);
     }
@@ -159,7 +159,7 @@ final class MemoryDomain implements AutoCloseable {
             roots.put(table.name(), new PagePointer(prepared.root(), prepared.rootTag()));
             for (var index : CatalogCodec.orderedIndexes(table)) {
                 if (index.kind() == 2) {
-                    var gist = GistTree.build(index.keys().stream().map(Engine.IndexKey::type).toList(), index.entries(), index.gist());
+                    var gist = index.gist() == null ? GistTree.build(index.keys(), index.entries(), null) : index.gist();
                     var tree = gist.prepare(allocator, txid, pager.layout(), PageCodec.PLAINTEXT);
                     allocator = tree.allocator(); writes.addAll(tree.writes()); roots.put(index.name(), tree.root());
                 } else {

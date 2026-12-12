@@ -203,6 +203,10 @@ module JedNative
     def default_privileges=(value)
       configure_session_setting(:default_privileges, value)
     end
+    def allow_host_kernels = @engine.allow_host_kernels
+    def allow_host_kernels=(value)
+      configure_session_setting(:allow_host_kernels, value)
+    end
     def allow_ddl = @engine.allow_ddl
     def allow_ddl=(value)
       configure_session_setting(:allow_ddl, value)
@@ -325,7 +329,7 @@ module JedNative
 
   def self.file_database(path, create, options)
     require_relative 'jed_native/persistence'
-    engine_options = options.select { |key, _| %i[environment max_cost max_scalar_bytes max_sql_length lifetime_max_cost allow_ddl allow_temp_ddl default_privileges max_query_memory_bytes work_mem max_temp_storage_bytes scratch_encryption].include?(key) }
+    engine_options = options.select { |key, _| %i[environment max_cost max_scalar_bytes max_sql_length lifetime_max_cost allow_ddl allow_temp_ddl allow_host_kernels default_privileges max_query_memory_bytes work_mem max_temp_storage_bytes scratch_encryption].include?(key) }
     storage_options = options.reject { |key, _| engine_options.key?(key) }
     db = Database.new(**engine_options)
     db.engine.attach_storage(path: path, create: create, **storage_options)
@@ -388,3 +392,11 @@ JedNative::Engine.prepend(JedNative::DomainTypes)
 require_relative 'jed_native/host_registration'
 require_relative 'jed_native/host_engine'
 require_relative 'jed_native/hostext'
+require_relative 'jed_native/function_definitions'
+JedNative::Engine.prepend(JedNative::FunctionDefinitions)
+require_relative 'jed_native/operator_definitions'
+JedNative::Engine.prepend(JedNative::OperatorDefinitions)
+require_relative 'jed_native/aggregate_definitions'
+JedNative::Engine.prepend(JedNative::AggregateDefinitions)
+JedNative::ParameterBindings.prepend(JedNative::KernelAggregateBindings)
+JedNative::Engine.prepend(JedNative::StarArguments)

@@ -1,5 +1,114 @@
 # C# experiment — verification history
 
+## Partial refresh on 2026-12-12
+
+The current target is `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8` (format **v91**).
+Source SHA-256 for the default Release JIT build on Linux x86-64 with .NET SDK 11.0.100
+is `3edf3080dff87147afa128d286c2f6afffa5e313507463f94482fe8aeee15c55`.
+`csharp-native:inventory` counted 1,055 SQL files, 35 process scenarios and 33 saved
+simulation regressions. `csharp-native:codegen --check` verified all 15 catalogs.
+
+| Focused SQL run | Selected files | Passing files | Records in passing files | Failed files | Declared mode exclusions |
+|---|---:|---:|---:|---:|---:|
+| Memory | 132 | 106 | 3,781 | 26 | 0 |
+| Reopened plain file | 39 | 37 | 1,164 | 0 | 2 |
+| Reopened encrypted file | 39 | 37 | 1,164 | 0 | 2 |
+
+The memory run included all 22 files changed since `f4763153c`. Fourteen passed
+(489 records). The eight failures were `ddl/domain_output`, `introspection/domain_output`,
+`json/domain_record`, `query/distinct_on_explain`, `query/distinct_on_streaming`,
+`subquery/array`, `types/domain_record_jed` and `types/host_aggregate_overloads_jed`.
+The other 18 failures involve SQL definitions, host aggregates, host windows and
+GiST nearest-neighbor queries. The last full memory run is recorded under `690fcb62e`.
+
+The `csharp-native:conformance --match` patterns below select the memory run and
+the reopened runs respectively.
+
+```text
+{*domain*,*aggregate*,*host_context*,*host_gist*,*json_table*,*array*,*character_input*,*jsonpath*,*record*,*composite*,*gin_container*,*window*,*array_bounds*,*enum*,*star_argument*,*domain_cast*,*scalar_from*,ordered_set,domain_cast,domain_output,decimal_cost,star_argument,jed_types,domain_record,json_table_columns,jsonpath_column,distinct_on_explain,distinct_on_streaming,gin_container_elements_explain,scalar_from,array,array_bounds,composite,domain_record_jed,enum,host_aggregate_jed,host_aggregate_overloads_jed,record_comparison}.test
+{jsonpath_column,scalar_from,array_bounds,record_comparison,enum,jed_types,json_table_columns,domain_cast,star_argument,host_aggregate_jed,character_input,statistics_time,explain_dml_params,*host_gist_predicate*,*host_component_order*,*host_gist_join*,*gist_edit*,*gist_exclu*,gist_expression*,*inet_exclu*,*named_gist*,*class_lanes*,*host_context*,host_operator_facts*,host_inet_gist*,*gin_container_elements*,*row_valued*,*implicit_cast_index*}.test
+```
+
+`csharp-native:encoding --prepare-only` refreshed eight fixture inputs and
+`csharp-native:test --no-build` passed. It includes malformed, non-UTF-8 and over-depth
+stored jsonpath checks, byte preservation, 146 exact plaintext catalog round trips and
+164 plaintext recovery cases. `csharp-native:process --no-build` passed 34 of 35 C#
+actor scenarios. Step 2 of `persisted_bindings.process.toml` failed on `CREATE FUNCTION`
+with `42601`. Full SQL runs, encrypted transcript comparison, simulation
+sweeps, NativeAOT, Runtime Async variants and benchmarks were not rerun at this pin.
+
+## Interim verification on 2026-12-12
+
+The previous target was `f4763153c999cbf232d3f099ed47c95278fa9274` (format **v91**).
+The default Release JIT on Linux x86-64, SDK 11.0.100, built source SHA-256
+`7add9f5de49b8e2f89163221c862066b19d69e3ba41be6c11bf259269f97b7cc`.
+`csharp-native:codegen --check` verified all 15 catalogs. `csharp-native:inventory`
+counted 1,046 SQL files, 35 process scenarios and 33 saved simulation regressions.
+
+| Focused SQL run | Selected files | Passing files | Records in passing files | Failed files | Declared mode exclusions |
+|---|---:|---:|---:|---:|---:|
+| Memory | 71 | 68 | 2,257 | 3 | 0 |
+| Reopened plain file | 28 | 26 | 766 | 0 | 2 |
+| Reopened encrypted file | 28 | 26 | 766 | 0 | 2 |
+
+The memory selection used `csharp-native:conformance --match` with this pattern.
+
+```text
+{view_overloads_jed,explain_dml_params,statistics_time,character_input,*bpchar*,*varchar*,*composite*,*alter*,*default*,*typmod*,*explain*param*}.test
+```
+
+The four new files are included. `types/character_input`, `params/explain_dml_params`
+and `query/statistics_time` passed. `ddl/view_overloads_jed` still fails on
+`CREATE AGGREGATE`. The other two failures are `types/host_text_typmod_jed` and
+`types/host_typmod_input_jed`. Reopened runs added the three passing new files to
+the previous revision's reopened selection below. The full SQL run below predates
+this repin and the character length changes.
+
+`csharp-native:encoding --prepare-only` refreshed eight pinned test inputs.
+`csharp-native:test --no-build` then passed, including 146 exact catalog round trips
+and 164 plaintext recovery fixtures. `csharp-native:process --no-build` passed 34 of
+35 C# actor scenarios. `persisted_bindings.process.toml` again failed on the initial
+`CREATE FUNCTION` with `42601`.
+
+## Earlier v91 verification on 2026-12-12
+
+Target `690fcb62e06ab32b0347fc5676ea62e0fdcd48f7` uses **format v91**.
+All checks used Linux x86-64 and the default Release JIT build with .NET SDK 11.0.100.
+The SQL and host runs used source SHA-256
+`43b00267262d34b586ba41676fd4dc08db818ac2b2e5be6c2ee28eb11f213fa3`.
+Updating the process runner's scenario count changed the source digest to
+`75436a05232eb86cad7298db1d5837392905e04903c50836e5c93a58434f1c3d`.
+The rebuilt engine and actor DLLs matched the captured SQL build byte for byte.
+
+| SQL run | Selected files | Passing files | Records in passing files | Failed files | Declared mode exclusions |
+|---|---:|---:|---:|---:|---:|
+| Memory, all | 1,042 | 989 | 28,956 | 50 | 3 |
+| Reopened plain file, focused | 25 | 23 | 708 | 0 | 2 |
+| Reopened encrypted file, focused | 25 | 23 | 708 | 0 | 2 |
+
+The 50 failures comprised 21 DDL files, one expression file, five query files,
+four resource files and 19 type files. They cover SQL definitions and bindings,
+host registrations and modifiers, GiST nearest-neighbor planning, host GIN, planner
+estimates and aggregate, ordered-set, set-returning and window functions.
+Of the 922 v75 paths, 919 passed, two declared a memory mode exclusion and
+`types/host_builtin_cast_jed.test` had been removed from the shared corpus.
+
+The reopened runs used the same `csharp-native:conformance --match` pattern in both modes.
+
+```text
+{*host_gist_predicate*,*host_component_order*,*host_gist_join*,*gist_edit*,*gist_exclu*,gist_expression*,*inet_exclu*,*named_gist*,*class_lanes*,*host_context*,host_operator_facts*,host_inet_gist*,*gin_container_elements*,*row_valued*,*implicit_cast_index*}.test
+```
+
+- `csharp-native:codegen --check` verified 15 catalogs. `csharp-native:inventory` counted
+  1,042 SQL files, 35 process scenarios and 33 saved simulation regressions.
+- `csharp-native:test` passed. It covered recovery for 164 plaintext fixtures, exact catalog
+  entry round trips for 146 fixtures, the four GiST index goldens, encrypted recovery,
+  rekey and rename-failure recovery, host component scopes and the remaining host checks.
+- `csharp-native:process` passed 34 of 35 scenarios with C# actors. In
+  `persisted_bindings.process.toml`, step 2 requires `CREATE FUNCTION` and fails with `42601`.
+- Full reopened-file runs, independent transcript comparison, other process pairings,
+  simulation sweeps, NativeAOT, Runtime Async variants and benchmarks were not rerun.
+
 ## Sync to master — 2026-12-08
 
 Semantic baseline: `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, format **v75**. Source SHA-256

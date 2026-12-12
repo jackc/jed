@@ -2,47 +2,49 @@
 /// Walking resolved nodes preserves the selected overload and adopted literals.
 internal enum StoredExpressionDependencies {
     static func hosts(_ expressions: [ResolvedExpression], environment: Environment,
-                      immutable: Bool = false) throws -> [CatalogHostDependency] {
-        var result: [CatalogHostDependency] = [], seen: Set<UInt64> = []
-        try walk(expressions, queryBodies: true) { expression in
-            guard case .call(let call) = expression.node, let id = call.hostID, seen.insert(id).inserted else { return }
+                      immutable: Bool = false, operators: [HostOperator] = []) throws -> [CatalogHostDependency] {
+        var result: [UInt64: CatalogHostDependency] = [:]
+        func add(_ id: UInt64, _ role: SQLText) throws {
             guard id < environment.functions.count else { throw JedError("XX002", "stored host function is unavailable") }
             let host = environment.functions[Int(id)]
             guard let component = host.componentID else { throw JedError("42P17", "persisted expression requires host function component identity") }
             guard !immutable || host.volatility == .immutable else { throw JedError("42P17", "functions in index expressions must be marked IMMUTABLE") }
-            result.append(CatalogHostDependency(name: host.name, arguments: host.argumentTypes.map(CatalogType.init(signature:)),
-                                                result: CatalogType(signature: host.resultType),
-                                                component: component, version: host.semanticVersion ?? 0))
+            if var existing = result[id] {
+                if !existing.roles.contains(role) { existing.roles.append(role); existing.roles.sort(); result[id] = existing }
+                return
+            }
+            result[id] = CatalogHostDependency(name: host.name, arguments: host.storedArguments,
+                                                result: host.storedResult, component: component,
+                                                version: host.semanticVersion ?? 0, sqlDefined: host.sqlDefinition != nil,
+                                                roles: [role])
         }
-        return result.sorted(by: precedes)
+        try walk(expressions, queryBodies: true) { expression in
+            guard case .call(let call) = expression.node, let id = call.hostID else { return }
+            try add(id, SQLText(call.hostOperator ? call.name : call.hostCast ? "::" : ""))
+        }
+        for op in operators { try add(op.function, SQLText(op.symbol)) }
+        return result.values.sorted(by: CatalogCodec.hostOrder)
     }
     /// With expressions, verify calls only after ordinary resolution: an absent
     /// function must retain resolution's 42883, while changed registrations are
     /// XX002. Without expressions, inspect persisted metadata for host reporting.
     static func validateHosts(_ stored: [CatalogHostDependency], expressions: [ResolvedExpression]? = nil,
-                              environment: Environment) throws {
+                              environment: Environment, operators: [HostOperator] = []) throws {
         func mismatch() -> JedError { JedError("XX002", "stored expression host function dependency does not match the environment") }
         if let expressions {
             let actual: [CatalogHostDependency]
-            do { actual = try hosts(expressions, environment: environment) }
+            do { actual = try hosts(expressions, environment: environment, operators: operators) }
             catch { throw mismatch() }
-            for dependency in actual {
-                guard stored.contains(where: {
-                    $0.name == dependency.name && $0.arguments == dependency.arguments
-                        && $0.result == dependency.result && $0.component == dependency.component
-                        && $0.version == dependency.version
-                }) else { throw mismatch() }
-            }
+            guard stored == actual else { throw mismatch() }
             return
         }
         for dependency in stored {
-            guard let host = environment.functions.first(where: { $0.name == dependency.name && $0.argumentTypes.map(CatalogType.init(signature:)) == dependency.arguments }),
-                  CatalogType(signature: host.resultType) == dependency.result, host.componentID == dependency.component,
+            guard let host = environment.functions.first(where: {
+                $0.name == dependency.name && ($0.sqlDefinition != nil) == dependency.sqlDefined &&
+                    $0.storedArguments == dependency.arguments
+            }), host.storedResult == dependency.result, host.componentID == dependency.component,
                   (host.semanticVersion ?? 0) == dependency.version else { throw mismatch() }
         }
-    }
-    private static func precedes(_ a: CatalogHostDependency, _ b: CatalogHostDependency) -> Bool {
-        a.name != b.name ? a.name < b.name : a.arguments.map(\.typeName).lexicographicallyPrecedes(b.arguments.map(\.typeName))
     }
     static func walk(_ expressions: [ResolvedExpression], queryBodies: Bool = false, visit: (ResolvedExpression) throws -> Void) rethrows {
         var work = Array(expressions.reversed())

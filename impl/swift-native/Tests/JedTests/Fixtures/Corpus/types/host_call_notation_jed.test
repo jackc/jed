@@ -1,0 +1,234 @@
+# Host functions with PostgreSQL's call notation (spec/design/builtin-registration.md §3.1 items 4–5;
+# extensibility.md §4.2.7), through the `layouts` test extension's call-notation functions
+# (host-types.md §11.1): greet(name text, greeting text DEFAULT 'hello', punct text DEFAULT '!'),
+# span_days(weeks i32 DEFAULT 0, days i32 DEFAULT 0) → i64 (make_interval's shape), dflt(i64) beside
+# dflt(i64, i64 DEFAULT 10), total(VARIADIC i64[]) → i64, joined(sep text, VARIADIC items anyarray) →
+# text, first_of(VARIADIC anycompatiblearray) → anycompatible, and one_or_many(i64) beside
+# one_or_many(VARIADIC i64[]); and the generic functions of host_signature_jed.test with a container
+# slot, arr_total(i64[]) and span_len(int8range), taking a bare literal. Named and mixed notation,
+# defaults and VARIADIC follow PostgreSQL's FuncnameGetCandidates, as jed's own named and variadic
+# built-ins do (make_interval, num_nulls, concat). jed-only (the extension has no PostgreSQL
+# counterpart); cross-core-checked.
+# requires: host.types, host.generic_signatures, host.call_notation, ddl.create_table, dml.insert, query.select, query.select_no_from, types.i16, types.i32, types.i64, types.text, types.decimal, types.array, types.range, resource.cost_metering
+# load-extension: layouts
+
+statement ok
+CREATE TABLE n (id i32 PRIMARY KEY, a i16, b i32, c i64)
+
+statement ok
+INSERT INTO n VALUES (1, 3, 4, 5)
+
+# ---- defaults: trailing positional arguments may be omitted -------------------------------------------
+
+# types: text, text, text
+query TTT nosort
+SELECT greet('ann'), greet('ann', 'hi'), greet('ann', 'hi', '?')
+----
+hello, ann!
+hi, ann!
+hi, ann?
+
+# The required parameter cannot be omitted, and no parameter takes a fourth argument.
+statement error 42883
+SELECT greet()
+
+statement error 42883
+SELECT greet('a', 'b', 'c', 'd')
+
+# A default is a constant of its parameter's type: span_days() is 0 weeks and 0 days.
+# types: i64, i64, i64
+query III nosort
+SELECT span_days(), span_days(2), span_days(2, 3)
+----
+0
+14
+17
+
+# ---- named and mixed notation ---------------------------------------------------------------------------
+
+# Named arguments in any order, the omitted ones taking their defaults; positional ones first.
+# types: text, text, text
+query TTT nosort
+SELECT greet(name => 'bo'), greet(punct => '.', name => 'bo'), greet('bo', punct => '...')
+----
+hello, bo!
+hello, bo.
+hello, bo...
+
+# A named argument converts to its parameter's type as a positional one does: an i16 into an i32
+# slot, a numeric constant adapting.
+# types: i64, i64, i64
+query III nosort
+SELECT span_days(days => 3), span_days(days => a, weeks => b), span_days(days => 1, weeks => 1) FROM n
+----
+3
+31
+8
+
+# A name the function does not have (jed's named-notation message, as make_interval's).
+statement error 42883
+SELECT greet(name => 'x', mood => 'y')
+
+# A parameter given positionally and by name, or a required one left out: no candidate.
+statement error 42883
+SELECT greet('x', name => 'y')
+
+statement error 42883
+SELECT greet(greeting => 'yo')
+
+# A name used twice, or a positional argument after a named one: PostgreSQL's 42601.
+statement error 42601
+SELECT greet(name => 'x', name => 'y')
+
+statement error 42601
+SELECT greet(name => 'x', 'y')
+
+# dflt has no parameter names: named notation reaches none of its functions.
+statement error 42883
+SELECT dflt(a => 1)
+
+# ---- two functions taking a call alike are ambiguous -----------------------------------------------------
+
+# dflt(i64) and dflt(i64, i64 DEFAULT 10) both take dflt(1): PostgreSQL's ambiguity, 42725.
+statement error 42725
+SELECT dflt(1)
+
+statement error 42725
+SELECT dflt(c) FROM n
+
+# Two arguments reach only the second.
+# types: text
+query T nosort
+SELECT dflt(1, 2)
+----
+two 2
+
+# ---- VARIADIC: a spread of trailing arguments, or an array with the keyword ----------------------------
+
+# The trailing arguments are collected into an i64[]; an i16 and an i32 widen into it.
+# types: i64, i64, i64
+query III nosort
+SELECT total(1), total(1, 2, 3), total(a, b, c) FROM n
+----
+1
+6
+12
+
+# The VARIADIC keyword passes an array as it is; a NULL array reaches the strict function as NULL.
+# types: i64, i64, i64
+query III nosort
+SELECT total(VARIADIC ARRAY[4, 5]), total(VARIADIC NULL::i64[]), total(VARIADIC '{}'::i64[])
+----
+9
+NULL
+0
+
+# A NULL among the spread arguments is an element; the array itself is not NULL.
+# types: i64
+query I nosort
+SELECT total(1, NULL, 2)
+----
+3
+
+# A spread needs one argument at least, and the VARIADIC keyword an array.
+statement error 42883
+SELECT total()
+
+statement error 42883
+SELECT total(VARIADIC 5)
+
+statement error 42883
+SELECT total('x'::text)
+
+# A VARIADIC anyarray parameter binds its spread arguments as anyelement: one type for all.
+# types: text, text, text
+query TTT nosort
+SELECT joined('-', 1, 2, 3), joined(', ', 'a'::text, 'b'), joined('+', VARIADIC ARRAY[7, 8])
+----
+1-2-3
+a, b
+7+8
+
+statement error 42883
+SELECT joined('-', 1, 'x'::text)
+
+# Every spread argument unknown leaves the element type undetermined, as for any anyelement slot.
+statement error 42804
+SELECT joined('-', 'a', 'b')
+
+# Named notation does not reach a variadic function (PostgreSQL's rule without the VARIADIC
+# keyword), even by its parameters' names.
+statement error 42883
+SELECT joined(sep => '-', items => 1)
+
+# A VARIADIC anycompatiblearray parameter collects its arguments at their common type.
+# types: decimal, i64, text
+query DIT nosort
+SELECT first_of(1, 2.5), first_of(c, b, a), first_of('x', 'y') FROM n
+----
+1
+5
+x
+
+# A function taking the arguments as declared masks a variadic one's spread of the same types, so an
+# i32 argument, which both take by one widening, is not ambiguous.
+# types: text, text, text, text
+query TTTT nosort
+SELECT one_or_many(1), one_or_many(b), one_or_many(1, 2), one_or_many(VARIADIC ARRAY[1]) FROM n
+----
+one
+one
+many 2
+many 1
+
+# The VARIADIC keyword reaches only a variadic function.
+statement error 42883
+SELECT dflt(VARIADIC ARRAY[1])
+
+# ---- a bare literal adapts into an array or range slot ---------------------------------------------------
+
+# '{1,2,3}' is read as an i64[] and '[1,5)' as an int8range by the type's input, as PostgreSQL coerces
+# an unknown literal to its slot's type; '{4,5}' with the VARIADIC keyword likewise.
+# types: i64, i64, i64
+query III nosort
+SELECT arr_total('{1,2,3}'), span_len('[1,5)'), total(VARIADIC '{4,5}')
+----
+6
+4
+9
+
+# Malformed input is the type's input error.
+statement error 22P02
+SELECT arr_total('{1,2')
+
+statement error 22P02
+SELECT arr_total('{a}')
+
+# ---- cost --------------------------------------------------------------------------------------------
+
+# A spread costs what the same call with VARIADIC ARRAY[…] costs: the collecting constructor's
+# operator_eval beside the call's, its conversions (an i16 or i32 to the i64 element) charging nothing.
+# cost: 117
+query I nosort
+SELECT total(a, b, c) FROM n
+----
+12
+
+# cost: 117
+query I nosort
+SELECT total(VARIADIC ARRAY[a, b, c]) FROM n
+----
+12
+
+# A default is a constant argument, charged as one written out is; named notation charges nothing.
+# cost: 5
+query T nosort
+SELECT greet(punct => '?', name => CAST(c AS text)) FROM n
+----
+hello, 5?
+
+# cost: 5
+query T nosort
+SELECT greet(CAST(c AS text), 'hello', '?') FROM n
+----
+hello, 5?

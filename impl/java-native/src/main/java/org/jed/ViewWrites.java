@@ -54,10 +54,15 @@ final class ViewWrites {
     }
     private ViewWrites(Engine.Snapshot snapshot, QueryEnvironment environment) { this.snapshot = snapshot; this.environment = environment; }
     static Expanded expand(SqlParser.Statement statement, Engine.Snapshot snapshot, QueryEnvironment environment) {
+        Expanded expanded = expandWritten(statement, snapshot, environment);
+        return new Expanded(ConstantFolding.mutation(expanded.statement(), environment), expanded.checks());
+    }
+    // Authorization sees default expressions before folding can erase their calls.
+    static Expanded expandWritten(SqlParser.Statement statement, Engine.Snapshot snapshot, QueryEnvironment environment) {
         ViewWrites rewrite = new ViewWrites(snapshot, environment);
         for (int depth = 0; depth <= 256; depth++) {
-            SqlParser.Name target = target(statement); if (target == null) return new Expanded(ConstantFolding.mutation(statement, environment), List.copyOf(rewrite.checks));
-            Engine.View view = DomainRouting.readDomain(snapshot, target).views().get(Engine.name(target)); if (view == null) return new Expanded(ConstantFolding.mutation(statement, environment), List.copyOf(rewrite.checks));
+            SqlParser.Name target = target(statement); if (target == null) return new Expanded(statement, List.copyOf(rewrite.checks));
+            Engine.View view = DomainRouting.readDomain(snapshot, target).views().get(Engine.name(target)); if (view == null) return new Expanded(statement, List.copyOf(rewrite.checks));
             // A materialized view refuses writes, and is not an updatable base for a view (materialized-views.md §6).
             if (view.materialized()) throw depth == 0 ? new SqlException("42809", "cannot change materialized view \"" + view.name() + "\"") : new SqlException("55000", "view is not automatically updatable");
             statement = rewrite.level(statement, view);

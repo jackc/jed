@@ -238,7 +238,8 @@ internal static partial class Evaluate
         if (left.Type == SqlType.Jsonb) return JsonOps.Compare(left.AsJsonb(), right.AsJsonb());
         if (left.Type.Kind == SqlKind.Enum) return left.AsEnum().Key.AsSpan().SequenceCompareTo(right.AsEnum().Key);
         if (left.Type.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range) return OpenValue.Compare(left, right);
-        if (left.Type.IsFloat() && right.Type.IsFloat()) return FloatValue.Compare(left.AsFloat(), right.AsFloat());
+        if ((left.Type.IsFloat() || right.Type.IsFloat()) && left.Type.IsNumeric() && right.Type.IsNumeric())
+            return FloatValue.Compare(Resolve.Cast(left, SqlType.F64).AsFloat(), Resolve.Cast(right, SqlType.F64).AsFloat());
         if (left.Type == SqlType.Decimal || right.Type == SqlType.Decimal)
         {
             var aDecimal = Resolve.Cast(left, SqlType.Decimal).AsDecimal();

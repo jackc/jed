@@ -184,7 +184,7 @@ SELECT date_part('julian', INTERVAL '3 days')
 
 # --- date_part: PG's float8 formula --------------------------------------------
 
-# cost: 2
+# cost: 1
 query R nosort
 SELECT date_part('julian', TIMESTAMP '2000-01-01 13:00:00')
 ----

@@ -63,7 +63,7 @@ internal static class StoredValues
         18 => SqlType.Json, 19 => SqlType.Jsonb, 20 => SqlType.Jsonpath, 23 => SqlType.Bpchar, 24 => SqlType.Time,
         _ => throw StorageFormat.Corrupt("invalid scalar type code")
     };
-    internal static int Width(TypeSpec spec) => spec.Type.IsHost ? HostCarrier.Width(HostCarrier.UseClass(spec)) : spec.Type.Kind == SqlKind.Decimal && spec.Precision is > 0 and <= 38
+    internal static int Width(TypeSpec spec) => spec.Type.IsHost ? HostCarrier.UseClass(spec) is { Kind: HostClassKind.Bytes } bytes ? bytes.Width : Width(HostCarrier.StorageSpec(spec)) : spec.Type.Kind == SqlKind.Decimal && spec.Precision is > 0 and <= 38
         ? spec.Precision <= 4 ? 2 : spec.Precision <= 9 ? 4 : spec.Precision <= 18 ? 8 : 16 : ScalarWidth(spec.Type);
     internal static int ScalarWidth(SqlType type) => type.Host is { } host ? HostCarrier.Width(host.Class) : type.Kind switch
     {
@@ -144,7 +144,7 @@ internal static class StoredValues
             case SqlKind.Text: return SqlValue.Text(reader.String());
             case SqlKind.Bpchar: return SqlValue.Bpchar(reader.String());
             case SqlKind.Json: return SqlValue.StoredJson(reader.String());
-            case SqlKind.Jsonpath: return SqlValue.Jsonpath(SqlJsonPath.Parse(reader.String()));
+            case SqlKind.Jsonpath: return SqlValue.Jsonpath(SqlJsonPath.FromStorage(reader.Bytes(reader.U16())));
             case SqlKind.Jsonb: return SqlValue.Jsonb(JsonCodec.Read(ref reader));
             case SqlKind.Bytea: return SqlValue.OwnedBytes(reader.Bytes(reader.U16()).ToArray());
             case SqlKind.Uuid: return SqlValue.OwnedBytes(reader.Bytes(16).ToArray(), SqlType.Uuid);
@@ -175,7 +175,7 @@ internal static class StoredValues
             var useClass = HostCarrier.UseClass(spec);
             var carrier = HostCarrier.Of(value, useClass);
             if (useClass.Kind == HostClassKind.Bytes) return carrier.ByteSpan.ToArray();
-            return Leaf(carrier, new TypeSpec(carrier.Type));
+            return Leaf(carrier, HostCarrier.StorageSpec(spec));
         }
         if (spec.Type == SqlType.Decimal && Width(spec) > 0)
         {
@@ -203,11 +203,11 @@ internal static class StoredValues
         {
             var useClass = HostCarrier.UseClass(spec);
             if (useClass.Kind == HostClassKind.Bytes) return SqlValue.OwnedBytes(bytes.ToArray(), spec.Type);
-            return HostCarrier.Back(host, FromLeafBytes(bytes, new TypeSpec(HostCarrier.Type(useClass))));
+            return HostCarrier.Back(host, FromLeafBytes(bytes, HostCarrier.StorageSpec(spec)));
         }
         if (spec.Type == SqlType.Decimal && Width(spec) > 0)
             return SqlValue.Decimal(bytes.Length == 16 ? ExactDecimal.FromUnscaled(KeyEncoding.ReadInteger128(bytes), spec.Scale!.Value) : ExactDecimal.FromUnscaled(KeyEncoding.ReadInteger(bytes), spec.Scale!.Value));
-        if (spec.Type == SqlType.Jsonpath && bytes.Length > 0 && bytes[0] == 5) return SqlValue.Jsonpath(SqlJsonPath.Parse(WireReader.Utf8(bytes[1..])));
+        if (spec.Type == SqlType.Jsonpath && bytes.Length > 0 && bytes[0] == 5) return SqlValue.Jsonpath(SqlJsonPath.FromStorage(bytes[1..]));
         if (spec.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json && bytes.Length > 0 && bytes[0] == 5)
             return spec.Type == SqlType.Bytea ? SqlValue.OwnedBytes(bytes[1..].ToArray()) : spec.Type == SqlType.Json ? SqlValue.StoredJson(WireReader.Utf8(bytes[1..])) : spec.Type == SqlType.Bpchar ? SqlValue.Bpchar(WireReader.Utf8(bytes[1..])) : SqlValue.Text(WireReader.Utf8(bytes[1..]));
         var reader = new WireReader(bytes);

@@ -27,7 +27,7 @@ module JedNative
       '<<' => 40, '>>' => 40, '<<=' => 40, '>>=' => 40, '&<' => 40, '&>' => 40, '-|-' => 40,
       '->' => 40, '->>' => 40, '#>' => 40, '#>>' => 40,
       '?' => 40, '?|' => 40, '?&' => 40, '#-' => 40, '@?' => 40, '@@' => 40,
-      '+' => 50, '-' => 50, '*' => 60, '/' => 60, '%' => 60
+      '+' => 50, '-' => 50, '*' => 60, '/' => 60, '%' => 60, '^' => 62
     }.freeze
     # PostgreSQL's reserved keywords (spec/grammar/pg_keywords.toml, category
     # `reserved`): one never heads a typed string literal (grammar.md §36).
@@ -710,6 +710,7 @@ module JedNative
           else
             op = current.kind == :word || current.kind == :symbol ? current.value : nil
             precedence = PRECEDENCE[op]
+            precedence ||= 40 if generic_operator?
             break unless precedence && precedence >= minimum
             syntax('comparison operators cannot be chained') if precedence == 30 && compared
             compared = precedence == 30 if precedence <= 30
@@ -799,15 +800,31 @@ module JedNative
       end
     end
 
+    def generic_operator?
+      current.kind == :symbol && Lexer::OPERATOR_BYTES[current.value.getbyte(0)] &&
+        !%w[+ - * / % ^ = <> < > <= >= =>].include?(current.value)
+    end
+
+    def integer_literal(value)
+      return literal(value.to_s, 'decimal', true).merge(integer_magnitude: true) unless value.bit_length < 64
+      literal(value, value.bit_length < 32 ? 'i32' : 'i64', true)
+    end
+
     def prefix
+      if generic_operator?
+        return { kind: :unary, op: advance.value, expr: expression(41) }
+      end
       if (at?('-') || at?('+') || at?('not')) && !at?('.', 1)
         op = advance.value
         value = expression(op == 'not' ? 25 : 70)
         if op == '-' && value[:kind] == :literal && %w[i32 i64 decimal].include?(value[:type])
-          number = value[:type] == 'decimal' ? "-#{value[:value]}" : -value[:value]
-          type = value[:type] == 'decimal' ? 'decimal' : 'i64'
-          # The sign is its own token in the canonical text (format.md "Check-expression text").
-          return literal(number, type, true).merge(sign_token: true)
+          if value[:type] == 'decimal' && !value[:integer_magnitude]
+            text = value[:value]
+            folded = literal(text.start_with?('-') ? text[1..] : "-#{text}", 'decimal', true)
+          else
+            folded = integer_literal(-value[:value].to_i)
+          end
+          return folded.merge(sign_token: true)
         end
         return op == '+' ? value : { kind: :unary, op: op, expr: value }
       end
@@ -846,7 +863,7 @@ module JedNative
       case current.kind
       when :integer
         value = advance.value
-        return literal(value, 'i64', true)
+        return integer_literal(value)
       when :decimal then return literal(advance.value, 'decimal', true)
       when :string then return literal(advance.value, 'text', true)
       when :param then return { kind: :param, index: advance.value }
@@ -1070,6 +1087,9 @@ module JedNative
           syntax('positional argument follows named argument') if !arg_name && names.any?
           syntax('duplicate named argument') if arg_name && names.include?(arg_name)
           arg = accept('*') ? { kind: :star } : expression
+          if arg[:kind] == :star && (!args.empty? || arg_name || variadic || !at?(')'))
+            syntax('star must be the only function argument')
+          end
           args << arg
           names << arg_name
           if !quoted && args.length == 1 && name == 'substring' && accept('similar')
@@ -1211,14 +1231,22 @@ module JedNative
       modifier = (modifier || {}).merge(interval_modifier) if name == 'interval' && interval_field?
       reject_timetz(name, quoted)
       name = TYPE_ALIASES.fetch(name, name)
-      dimensions = 0
-      while accept('[')
-        advance if current.kind == :integer
-        expect(']')
-        dimensions += 1
+      if accept('array')
+        array_bound(required: true) if accept('[')
+        name += '[]'
+      elsif at?('[')
+        array_bound(required: false) while accept('[')
+        name += '[]'
       end
-      name += '[]' if dimensions.positive?
       [name, modifier]
+    end
+
+    def array_bound(required:)
+      if required || !at?(']')
+        syntax('invalid array bound') unless current.kind == :integer && current.value.between?(0, 2_147_483_647)
+        advance
+      end
+      expect(']')
     end
 
     # time with time zone is not a jed type (time.md): every spelling is 0A000.
@@ -1264,6 +1292,9 @@ module JedNative
         expect('replace')
         replace = true
       end
+      return create_aggregate_statement(replace) if accept('aggregate')
+      return create_operator_statement if !replace && accept('operator')
+      return create_function_statement(replace) if accept('function')
       temporary = accept('temp') || accept('temporary')
       if accept('unlogged')
         unsupported('materialized views cannot be unlogged') if at?('materialized')
@@ -1690,6 +1721,9 @@ module JedNative
 
     def drop_statement
       expect('drop')
+      return drop_aggregate_statement if accept('aggregate')
+      return drop_operator_statement if accept('operator')
+      return drop_function_statement if accept('function')
       object = identifier
       if object == 'materialized'
         expect('view')
@@ -1709,6 +1743,8 @@ module JedNative
 
     def alter_statement
       expect('alter')
+      unsupported('ALTER OPERATOR') if at?('operator')
+      return alter_function_statement if accept('function')
       object = identifier
       if object == 'materialized'
         expect('view')

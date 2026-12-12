@@ -47,7 +47,7 @@ SELECT '[1:0]={}'::i32[]
 
 # --- subscript arithmetic at the extremes ---
 
-# cost: 6
+# cost: 1
 query TIIIT nosort
 SELECT array_dims('[2147483645:2147483646]={1,2}'::i32[]), array_lower('[2147483645:2147483646]={1,2}'::i32[], 1), array_upper('[2147483645:2147483646]={1,2}'::i32[], 1), array_position('[2147483645:2147483646]={1,2}'::i32[], 2), array_positions('[2147483645:2147483646]={1,2}'::i32[], 2)
 ----
@@ -70,7 +70,7 @@ SELECT ('[2147483645:2147483646]={1,2}'::i32[])[2147483646], ('[-2147483648:-214
 statement error 54000
 SELECT array_append('[2147483645:2147483646]={1,2}'::i32[], 3)
 
-# cost: 2
+# cost: 1
 query T nosort
 SELECT array_append('[2147483645:2147483645]={1}'::i32[], 3)
 ----
@@ -95,7 +95,7 @@ statement error 22003
 SELECT 0 || '[-2147483648:-2147483648]={1}'::i32[]
 
 # The lower bound is preserved (PG readjusts it back to the input's).
-# cost: 2
+# cost: 1
 query T nosort
 SELECT array_prepend(0, '[-2147483647:-2147483647]={1}'::i32[])
 ----
@@ -103,7 +103,7 @@ SELECT array_prepend(0, '[-2147483647:-2147483647]={1}'::i32[])
 
 # As in PG, no bounds check runs after that readjustment, so a prepend may reach an upper bound of
 # exactly 2147483647 — and an append to the result is then 22003.
-# cost: 2
+# cost: 1
 query T nosort
 SELECT array_prepend(0, '[2147483645:2147483646]={1,2}'::i32[])
 ----

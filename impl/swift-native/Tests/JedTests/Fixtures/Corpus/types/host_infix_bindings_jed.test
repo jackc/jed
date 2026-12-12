@@ -1,0 +1,68 @@
+# The three spellings share a single host function. Each must survive
+# catalog round trips with the overload selected by the nested call.
+# requires: host.types, host.operators, host.infix_predicates, host.persisted_deps, ddl.create_function, ddl.create_table, ddl.primary_key, ddl.generated_column, ddl.check, ddl.secondary_index, ddl.index_partial, ddl.unique, ddl.reindex, dml.insert, dml.insert_column_list, dml.update, query.select, query.order_by, expr.regex_match, expr.generic_operator, types.i32, types.i64, types.boolean
+# load-extension: layouts
+
+statement ok
+CREATE FUNCTION band_key(i64) RETURNS i64 LANGUAGE internal AS 'int64_abs'
+
+statement ok
+CREATE TABLE bins (
+  id i32 PRIMARY KEY, v band64, n i32,
+  hit boolean GENERATED ALWAYS AS
+    (band_has(v, band_key(n)) AND v ~ band_key(n) AND v ~~ band_key(n)) STORED,
+  CHECK (v ~ band_key(n) OR v ~~ 2)
+)
+
+statement ok
+CREATE UNIQUE INDEX one_hit ON bins (n)
+  WHERE v ~ band_key(n) AND v ~~ band_key(n)
+
+statement ok
+INSERT INTO bins (id, v, n) VALUES (1, '#12', 1)
+
+statement ok
+CREATE FUNCTION band_key(i32) RETURNS i32 LANGUAGE internal AS 'int32_neg'
+
+# The old check still accepts band 1. The partial index must reject the
+# second band 1 key. Band 2 passes the check outside the index.
+statement error 23505
+INSERT INTO bins (id, v, n) VALUES (2, '#15', 1)
+
+statement ok
+INSERT INTO bins (id, v, n) VALUES (2, '#26', 1)
+
+statement error 23514
+INSERT INTO bins (id, v, n) VALUES (3, '#-1', 1)
+
+statement ok
+UPDATE bins SET v = '#17' WHERE id = 1
+
+query IBBB nosort
+SELECT id, hit, v ~ band_key(n), v ~~ band_key(n) FROM bins ORDER BY id
+----
+1
+true
+false
+false
+2
+false
+false
+false
+
+statement ok
+REINDEX INDEX one_hit
+
+statement error 23505
+INSERT INTO bins (id, v, n) VALUES (3, '#10', 1)
+
+statement ok
+DROP INDEX one_hit
+
+# A newly created predicate uses the new overload and sees no band -1 rows.
+statement ok
+CREATE UNIQUE INDEX new_hit ON bins (n)
+  WHERE v ~ band_key(n) AND v ~~ band_key(n)
+
+statement ok
+INSERT INTO bins (id, v, n) VALUES (3, '#10', 1)

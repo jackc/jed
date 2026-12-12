@@ -1,0 +1,38 @@
+# The two band64 classes encode different bounds for the same value.
+# Their dependencies surround a native key in pair_g. Editing v changes
+# that tree and the exclusion index, leaving every page of h_g untouched.
+# format: simulation
+# profile: mixed
+# seed: 61
+# page_size: 1024
+# cache_bytes: 2048
+# clock: 1700000000000000
+# gist_reuse: h_g all
+open w1 write
+on w1 CREATE TABLE bands (id i32 PRIMARY KEY, h band64, v band64, n i32)
+on w1 INSERT INTO bands SELECT i, band64(i::i64), band64(i::i64), i%4 FROM generate_series(1,96) s(i)
+on w1 CREATE INDEX h_g ON bands USING gist (h band_eq_ops)
+on w1 CREATE INDEX pair_g ON bands USING gist (v band_eq_ops, n, v band_ops)
+on w1 ALTER TABLE bands ADD CONSTRAINT pair_excl EXCLUDE USING gist (id WITH =, v band_eq_ops WITH =)
+commit w1
+crash process
+open w2 write
+on w2 UPDATE bands SET v='#16' WHERE id=48
+on w2 SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM bands WHERE v='#16'::band64 AND n=0) <> (SELECT count(CASE WHEN v='#16'::band64 AND n=0 THEN 1 END) FROM bands)
+commit w2
+crash process
+check
+open w3 write
+on w3 DELETE FROM bands WHERE h='#16'::band64
+on w3 INSERT INTO bands VALUES (100,'#16','#16',0)
+on w3 REINDEX TABLE bands
+commit w3
+reopen
+check
+backup compacted
+restore 1
+check
+open r1 read
+on r1 SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM bands WHERE h='#16'::band64) <> (SELECT count(CASE WHEN h='#16'::band64 THEN 1 END) FROM bands)
+on r1 SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM bands WHERE v='#16'::band64 AND n=0) <> (SELECT count(CASE WHEN v='#16'::band64 AND n=0 THEN 1 END) FROM bands)
+close r1

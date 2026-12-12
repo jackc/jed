@@ -197,7 +197,8 @@ final class KeyIntervals {
         SqlValue value;
         try {
             ScalarPlan.Expression resolved = TableScan.constant(resolver, syntax, type);
-            if (resolved == null || resolved.type().kind() != type.kind() && !(resolved.type().isInteger() && type.isInteger())) return null;
+            if (resolved == null || resolved.type().kind() != type.kind()
+                    && !(resolved.type().isInteger() && type.isInteger()) && !(type.isFloat() && resolved.type().isNumeric())) return null;
             if (!operator.equals("=") && !CollationDerivation.merge(CollationDerivation.implicit(collation), resolved.collation()).require().equals(collation)) return null;
             value = resolved.run(meter);
         } catch (SqlException failure) {

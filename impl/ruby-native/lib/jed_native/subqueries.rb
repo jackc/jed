@@ -141,7 +141,7 @@ module JedNative
              else metadata[:columns].first[:type]
              end
       type = 'text' if type == 'unknown'
-      type += '[]' if kind == :array_query
+      type += '[]' if kind == :array_query && !type.end_with?('[]')
       if metadata[:correlated] || nested_with_subquery?
         Expression.new(kind: :query_value, type: type, value: query,
                        extra: { scope: columns, query_kind: kind, row_value: !!row_fields, negated: node[:negated] })
@@ -193,7 +193,13 @@ module JedNative
     def query_expression_value(kind, relation, type, row_value, negated)
       case kind
       when :exists then negated ? relation.rows.empty? : !relation.rows.empty?
-      when :array_query then ArrayValue.new(relation.rows.map(&:first), element_type: type[0...-2])
+      when :array_query
+        values = relation.rows.map(&:first)
+        if relation.columns.first[:type].end_with?('[]')
+          raise Error.new('22004', 'cannot accumulate null arrays') if values.any?(&:nil?)
+          raise Error.new('2202E', 'cannot accumulate empty arrays') if values.any?(&:empty?)
+        end
+        ArrayValue.new(values, element_type: type[0...-2])
       else
         raise Error.new('21000', 'scalar subquery returned multiple rows') if relation.rows.length > 1
         row_value ? relation.rows.first : relation.rows.first&.first

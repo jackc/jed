@@ -86,21 +86,38 @@ internal sealed partial class Lexer
             return new(TokenKind.Word, TextEncoding.FoldName(sql[start..position]));
         }
         if (c is '\'' or '"') return Quoted(c, false);
-        if (position + 2 < sql.Length && sql.Substring(position, 3) is "-|-" or "->>" or "#>>" or "!~*" or "<<=" or ">>=")
-        { var triple = sql.Substring(position, 3); position += 3; return new(TokenKind.Symbol, triple); }
-        if (position + 1 < sql.Length)
+        if (c == ':' && At(1) == ':') { position += 2; return new(TokenKind.Symbol, "::"); }
+        if (OperatorCharacter(c))
         {
-            var pair = sql.Substring(position, 2);
-            if (pair is "::" or "<=" or ">=" or "<>" or "!=" or "||" or "=>" or "<<" or ">>" or "!~" or "~*" or "@>" or "<@" or "&&" or "&<" or "&>" or "->" or "#>" or "#-" or "?|" or "?&" or "@?" or "@@")
+            // PostgreSQL's operator run, including the trailing sign rule (grammar.md §4).
+            var nonStandard = false;
+            while (OperatorCharacter(At()))
             {
-                position += 2;
-                return new(TokenKind.Symbol, pair);
+                if (At() == '/' && At(1) == '*' || At() == '-' && At(1) == '-') break;
+                nonStandard |= NonStandardOperator.Contains(At());
+                position++;
             }
+            if (!nonStandard)
+                while (position > start + 1 && sql[position - 1] is '+' or '-') position--;
+            if (position - start > 63) throw Errors.Syntax("operator too long");
+            var op = sql[start..position];
+            return new(TokenKind.Symbol, op == "!=" ? "<>" : op);
         }
         position++;
         if ("+-*/%=<>()[],;.^&|#~:?".Contains(c)) return new(TokenKind.Symbol, c.ToString());
         throw Errors.Syntax($"unexpected character: {c}");
     }
+
+    private const string NonStandardOperator = "~!@#^&|`?%";
+    private static bool OperatorCharacter(char c) => (NonStandardOperator + "+-*/<>=").Contains(c);
+    internal static bool OperatorSymbol(string op) =>
+        op.Length is > 0 and <= 63 && op.All(OperatorCharacter) && !op.Contains("--", StringComparison.Ordinal) &&
+        !op.Contains("/*", StringComparison.Ordinal) && op != "=>" &&
+        (op.Length == 1 || op[^1] is not ('+' or '-') || op.Any(c => NonStandardOperator.Contains(c)));
+    internal static bool PrefixOperator(string op) =>
+        op is not ("+" or "-" or "*" or "/" or "%" or "^" or "=" or "<>" or "!=" or "<" or ">" or "<=" or ">=") && OperatorSymbol(op);
+    internal static bool GenericOperator(string op) => op == "^" || PrefixOperator(op) &&
+        op is not ("~" or "~*" or "!~" or "!~*") && !FunctionCatalog.OverloadableOperators.Contains(op);
 
     private Token Quoted(char c, bool escaped, bool validateName = true)
     {

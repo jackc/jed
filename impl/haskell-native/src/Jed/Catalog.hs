@@ -49,6 +49,8 @@ import Data.Int (Int64)
 import qualified Data.Map.Strict as M
 import Jed.Ast (Expr (..), Name, Statement)
 import Jed.Expr
+import Jed.Gist (GTree)
+import Jed.Error (Result)
 import Jed.Storage.Tree
 import Jed.Types
 import Jed.Value
@@ -87,6 +89,8 @@ data Index = Index
   , ixKind :: Int -- ^ 0 btree, 1 gin, 2 gist
   , ixTree :: Tree
   , ixExclude :: [String] -- ^ an exclusion constraint's per-key operators (gist.md §7); [] otherwise
+  , ixGistTree :: Maybe GTree -- ^ populated after a bulk build or the first fill
+  , ixGistImage :: Maybe (Int, (B.ByteString -> Result Bool) -> Result ()) -- ^ root and lazy traversal of a fixture tree
   , ixKeyExprs :: [Maybe Expression] -- ^ planning only: each expression key resolved over the table's columns (resolveIndexPredicates); [] in the catalog
   }
 

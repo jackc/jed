@@ -230,7 +230,7 @@ internal static class GroupExecution
     {
         if (aggregate.Host is { } host)
         {
-            (fold.HostState, fold.HostStarted) = HostAggregateExecution.Add(host, fold.HostState, fold.HostStarted, [value, .. extra ?? []], meter);
+            (fold.HostState, fold.HostStarted) = HostAggregateExecution.Add(host, fold.HostState, fold.HostStarted, host.Arguments.Count == 0 ? [] : [value, .. extra ?? []], meter);
             return;
         }
         if (fold.Moments is { } moments) { moments.Add(aggregate, value, extra ?? [], meter); return; }
@@ -353,6 +353,7 @@ internal static class GroupExecution
     private static byte[] IdentityBytes(SqlValue value)
     {
         if (value.IsNull) return [1];
+        if (value.Type.Host?.Class.Kind == HostClassKind.Jsonb) value = HostCarrier.Of(value);
         if (value.Type == SqlType.Jsonb) return new byte[] { 0 }.Concat(JsonOps.IdentityBytes(value.AsJsonb())).ToArray();
         if (value.Type.Kind is not (SqlKind.Array or SqlKind.Composite)) return KeyEncoding.Encode(value, nullable: true);
         var writer = new WireWriter(); writer.Byte(0);

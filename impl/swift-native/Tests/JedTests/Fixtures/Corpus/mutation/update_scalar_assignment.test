@@ -1,9 +1,10 @@
 # Scalar UPDATE storage-assignability regression. One identity assignment covers every currently
 # storable scalar family, preventing an UPDATE-only checker from drifting away from INSERT ...
-# SELECT/default storage semantics. The float tower additionally permits f32 → f64 widening and
-# rejects implicit f64 → f32 narrowing (explicit CAST only).
+# SELECT/default storage semantics. The float tower additionally permits f32 → f64 widening and,
+# as PostgreSQL's assignment cast, f64 → f32 narrowing (nearest binary32; 22003 out of range —
+# float.md §6, builtin-registration.md §8 item 16).
 # Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.update, query.select, query.where_eq, types.i16, types.i32, types.i64, types.text, types.boolean, types.boolean_storable, types.decimal, types.bytea, types.uuid, types.timestamp, types.timestamptz, types.interval, types.f32, types.f64, types.date, types.json, types.jsonb
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.update, dml.insert_column_list, dml.insert_select, dml.insert_values_expr, dml.insert_on_conflict, ddl.column_default_expr, ddl.generated_column, query.order_by, query.select, query.where_eq, types.i16, types.i32, types.i64, types.text, types.boolean, types.boolean_storable, types.decimal, types.bytea, types.uuid, types.timestamp, types.timestamptz, types.interval, types.f32, types.f64, types.date, types.json, types.jsonb
 
 statement ok
 CREATE TABLE scalar_assignment (
@@ -72,8 +73,8 @@ SELECT r, d FROM scalar_assignment WHERE id = 1
 1.25
 1.25
 
-# f64 → f32 remains lossy/explicit-only, even when this particular value is representable.
-statement error 42804
+# f64 → f32 is PostgreSQL's assignment cast: the value rounds to the nearest binary32.
+statement ok
 UPDATE scalar_assignment SET r = d WHERE id = 1
 
 query RR nosort
@@ -81,3 +82,94 @@ SELECT r, d FROM scalar_assignment WHERE id = 1
 ----
 1.25
 1.25
+
+# An f32 column times a numeric literal is f64 (float48mul); the store narrows it back.
+statement ok
+UPDATE scalar_assignment SET r = r * 0.1 WHERE id = 1
+
+query RR nosort
+SELECT r, d FROM scalar_assignment WHERE id = 1
+----
+0.125
+1.25
+
+statement ok
+UPDATE scalar_assignment SET r = r * 0.5 WHERE id = 1
+
+query RR nosort
+SELECT r, d FROM scalar_assignment WHERE id = 1
+----
+0.0625
+1.25
+
+# INSERT ... VALUES of an f64 expression and INSERT ... SELECT of an f64 column narrow the same way.
+statement ok
+INSERT INTO scalar_assignment (id, r, d) VALUES (2, 2.5::float8 * 3, 0.1)
+
+statement ok
+INSERT INTO scalar_assignment (id, r, d) SELECT 3, d, d FROM scalar_assignment WHERE id = 2
+
+query IRR nosort
+SELECT id, r, d FROM scalar_assignment WHERE id >= 2 ORDER BY id
+----
+2
+7.5
+0.1
+3
+0.1
+0.1
+
+# A value beyond the binary32 range is 22003 (overflow), as is a non-zero value that rounds to 0
+# (underflow); neither stores.
+statement error 22003
+UPDATE scalar_assignment SET r = d * 1e300 WHERE id = 1
+
+statement error 22003
+INSERT INTO scalar_assignment (id, r) VALUES (4, 1e300::float8)
+
+statement error 22003
+UPDATE scalar_assignment SET r = 1e-300::float8 WHERE id = 1
+
+query IRR nosort
+SELECT id, r, d FROM scalar_assignment ORDER BY id
+----
+1
+0.0625
+1.25
+2
+7.5
+0.1
+3
+0.1
+0.1
+
+# The same assignment cast in the other storage contexts: ON CONFLICT DO UPDATE, a column DEFAULT
+# and a stored generated column.
+statement ok
+INSERT INTO scalar_assignment (id, r, d) VALUES (1, 0, 4.5) ON CONFLICT (id) DO UPDATE SET r = excluded.d * 0.1
+
+query R nosort
+SELECT r FROM scalar_assignment WHERE id = 1
+----
+0.45
+
+statement ok
+CREATE TABLE narrow_contexts (
+  id i32 PRIMARY KEY,
+  d f64,
+  dflt f32 DEFAULT 1.5::float8 * 0.1,
+  gen f32 GENERATED ALWAYS AS (d * 0.1) STORED
+)
+
+statement ok
+INSERT INTO narrow_contexts (id, d) VALUES (1, 2.5)
+
+query RRR nosort
+SELECT d, dflt, gen FROM narrow_contexts
+----
+2.5
+0.15
+0.25
+
+statement error 22003
+INSERT INTO narrow_contexts (id, d) VALUES (2, 1e300)

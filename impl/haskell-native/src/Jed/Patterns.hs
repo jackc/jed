@@ -12,7 +12,7 @@ module Jed.Patterns
   , foldText
   ) where
 
-import Control.Exception (throwIO)
+import Control.Exception (catch, throwIO)
 import Control.Monad (forM, forM_, unless, when)
 import Data.Array
 import Data.IORef
@@ -30,7 +30,8 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Payload (payload)
 import Jed.Regex
-import Jed.Resolve (resolve, stripBpchar)
+import Jed.Resolve (coerceArg, hostRegistry, resolve, stripBpchar)
+import Jed.Host (implicitCastReaches)
 import Jed.Types
 import Jed.Utf8 (utf8Length)
 import Jed.Value
@@ -160,6 +161,12 @@ patSlot mode ci xform e = case exFolded e of
     pure (PatSlot (Just (p, flag)) e)
   _ -> pure (PatSlot Nothing e)
 
+-- Function patterns that failed to compile are retried only when a
+-- non-NULL row actually reaches the call (regex.md §5).
+functionSlot :: Bool -> Expression -> IO PatSlot
+functionSlot ci e = patSlot defaultMode ci Right e `catch` \err ->
+  if errCode err == "2201B" then pure (PatSlot Nothing e) else throwIO err
+
 -- | The program for this evaluation (Nothing for a NULL pattern).
 slotProgram :: Meter -> Mode -> Bool -> (String -> Either SqlError String) -> PatSlot -> IO (Maybe Program)
 slotProgram m mode ci xform ps = case psConst ps of
@@ -200,6 +207,7 @@ patternBinary r op a b
       x <- case tKind (exType x0) of
         KBpchar -> pure x0 {exType = tText, exRun = \m -> (\v -> v {vType = tText}) <$> exRun x0 m}
         KText -> pure x0
+        _ | implicitCastReaches (hostRegistry r) (exType x0) tText -> coerceArg r x0 tText
         _ -> resolve r a (Just tText)
       -- a SIMILAR pattern of constant text translates (and precompiles) at resolve (regex.md §8f.2)
       y <- case unwrap b of
@@ -207,9 +215,11 @@ patternBinary r op a b
           let lits = [t | arg <- fArgs f, Lit LString t <- [unwrap arg]]
           translated <- throwR (similarEscape (head lits) (case drop 1 lits of (e : _) -> Just e; [] -> Nothing))
           pure (constExpr (vText translated))
-        _ -> resolve r b (Just tText)
+        _ -> do
+          y0 <- resolve r b (Just tText)
+          if implicitCastReaches (hostRegistry r) (exType y0) tText then coerceArg r y0 tText else pure y0
       unless (tKind (exType x) == KText && tKind (exType y) == KText) $
-        throwIO (typeMismatch ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
+        throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
       let negated = take 4 op == "not " || take 1 op == "!"
           node = (\e -> e {exNode = NCall op [x, y], exConstant = exConstant x && exConstant y})
       if op `elem` ["like", "not like", "ilike", "not ilike"]
@@ -371,7 +381,7 @@ patternCall r f = case fName f of
       then
         if length args' == 2
           then do
-            slot <- patSlot defaultMode False Right (args' !! 1)
+            slot <- functionSlot False (args' !! 1)
             pure . Just $ call tText args' $ \m [sv, _] -> do
               mp <- slotProgram m defaultMode False Right slot
               case mp of
@@ -433,8 +443,8 @@ patternCall r f = case fName f of
       (e : _) -> pure (fmap textOf (exFolded e))
     patSlotFor flagsConst e = do
       let e' = if isNothing flagsConst then e {exFolded = Nothing} else e
-      plain <- patSlot defaultMode False Right e'
-      folded <- patSlot defaultMode True Right e'
+      plain <- functionSlot False e'
+      folded <- functionSlot True e'
       pure (\ci -> if ci then folded else plain)
     -- (string, pattern [, flags]) functions
     regexFn minA maxA rt allowG k = do
@@ -577,8 +587,8 @@ regexSrf name args = do
   unless (length args `elem` [2, 3] && all ((== KText) . tKind . exType) args) $ throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
   let constFl = all (\e -> exConstant e || isJust (exFolded e)) (drop 2 args)
       pe = if constFl then args !! 1 else (args !! 1) {exFolded = Nothing}
-  plain <- patSlot defaultMode False Right pe
-  folded <- patSlot defaultMode True Right pe
+  plain <- functionSlot False pe
+  folded <- functionSlot True pe
   let rt = if name == "regexp_matches" then tArray tText else tText
       gen m vals emit = do
         operation m

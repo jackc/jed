@@ -37,6 +37,6 @@ final class PendingMemory {
             tables.put(table.name(), tableChanged ? new Engine.Table(table.name(), table.columns(), table.primaryKey(), table.unique(), rows, table.nextRowId(), table.checks(), indexes, table.foreignKeys(), table.exclusions(), table.statistics()) : table);
             changed |= tableChanged;
         }
-        return changed ? new Engine.Snapshot(tables, snapshot.types(), snapshot.views(), snapshot.sequences(), snapshot.version(), snapshot.collations(), snapshot.domains(), snapshot.tempActions()) : snapshot;
+        return changed ? new Engine.Snapshot(tables, snapshot.types(), snapshot.views(), snapshot.sequences(), snapshot.version(), snapshot.collations(), snapshot.domains(), snapshot.tempActions(), snapshot.routines()) : snapshot;
     }
 }

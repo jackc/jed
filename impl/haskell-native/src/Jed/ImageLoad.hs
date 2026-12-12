@@ -20,6 +20,7 @@ import Jed.Encoding (corrupt, decodeValue, fixedWidth, runReader)
 import Jed.Engine
 import Jed.Env
 import Jed.Error
+import Jed.Host (hostTypeNamed)
 import Jed.FileImage
 import Jed.Storage.Cell (Cell (..), Row (..))
 import Jed.Storage.Leaf (Entry (..), decodeLeaf, indexCodec, leafKeys, tableCodec)
@@ -57,6 +58,16 @@ openImage env bytes = do
         Just (tn, o) -> any (\t -> ctbName t == tn && o < length (ctbColumns t) && ccFlags (ctbColumns t !! o) .&. 0x10 /= 0) tables
         Nothing -> False
   forM_ [s | s <- seqs, not (identityOwned s)] $ \s -> run ("CREATE SEQUENCE " ++ qi (csName s))
+  -- Never interpret a stored lane through an unrelated registration.
+  let checkClass td = case td of
+        THost n cls component version _ -> case hostTypeNamed (envHost env) n >>= hostInfo of
+          Just h | hiComponent h == component && hiVersion h == version &&
+                   lookup cls [(1, HcBool), (2, HcInt16), (3, HcInt32), (4, HcInt64)] == Just (hiClass h) -> pure ()
+          _ -> throwIO (sqlError "XX002" ("unavailable host codec " ++ n))
+        TArray e -> checkClass e
+        _ -> pure ()
+  forM_ tables $ \t -> mapM_ (checkClass . ccType) (ctbColumns t)
+  forM_ types $ \(_, fs) -> mapM_ (\(_, td, _) -> checkClass td) fs
   -- tables (keys, columns, checks); indexes and foreign keys follow the rows
   forM_ tables $ \t -> run (createTableSql t)
   -- the rows, as stored
@@ -92,7 +103,7 @@ openImage env bytes = do
   writeCommitted db snapV {snViews = foldl (\m v -> M.insert (cvwName v) (viewRecord v) m) (snViews snapV) views}
   -- the persisted sequence state and constant defaults
   snap0 <- readIORef' db
-  snap1 <- foldM (patchTable) snap0 tables
+  snap1 <- foldM (patchTable im) snap0 tables
   let snap2 = foldl patchSeq snap1 seqs
       -- a referenced collation pinned to another Unicode version than the loaded one leaves every
       -- table keyed by it version-skewed: read-only, its collated keys never seeked (collation.md §12)
@@ -116,7 +127,7 @@ openImage env bytes = do
     patchSeq snap s = case M.lookup (csName s) (snSequences snap) of
       Just q -> snap {snSequences = M.insert (csName s) q {seqIncrement = csIncrement s, seqMin = csMin s, seqMax = csMax s, seqStart = csStart s, seqCache = csCache s, seqLast = csLast s, seqCycle = csFlags s .&. 1 /= 0, seqCalled = csFlags s .&. 2 /= 0} (snSequences snap)}
       Nothing -> snap
-    patchTable snap t = case lookupTable snap (ctbName t) of
+    patchTable image snap t = case lookupTable snap (ctbName t) of
       Nothing -> pure snap
       Just tb -> do
         cols <- forM (zip (tblColumns tb) (ctbColumns t)) $ \(col, cc) -> case (ccDefaultValue cc, ccDefaultExpr cc) of
@@ -128,7 +139,11 @@ openImage env bytes = do
           _ -> pure col
         let unparsedChecks' = [Check (chName c) (chText c) (Unparsed ("check constraint \"" ++ chName c ++ "\" of table \"" ++ ctbName t ++ "\"")) | c <- ctbChecks t, not (parses (chText c))]
             checks = sortOn chkName (tblChecks tb ++ unparsedChecks')
-        pure (putTable tb {tblColumns = cols, tblChecks = checks} snap)
+            roots = [(ciName ix, ciRoot ix) | ix <- ctbIndexes t, ciKind ix == 2, ciRoot ix /= 0]
+            attach ix = case lookup (ixName ix) roots of
+              Just root -> ix {ixGistImage = Just (root, checkGistPages image root)}
+              Nothing -> ix
+        pure (putTable tb {tblColumns = cols, tblChecks = checks, tblIndexes = map attach (tblIndexes tb)} snap)
 
 -- | The Unicode version of the bundled collations (spec/collation/17.0.0).
 loadedUnicodeVersion :: String
@@ -154,7 +169,7 @@ addUnparsedIndex db t ix excls = do
         (ex : _) -> [if op == 0 then "&&" else "=" | (_, op) <- exElems ex]
         [] -> []
       index = Index (ciName ix) (map key (zip (ciKeys ix) (ciKeyOptions ix ++ repeat 0))) (ciFlags ix .&. 1 /= 0) (ciFlags ix .&. 0x20 /= 0 || not (null excls))
-        (fmap (\p -> (p, expr p)) (ciPredicate ix)) (ciKind ix) (emptyTree 8192 indexCodec) ops []
+        (fmap (\p -> (p, expr p)) (ciPredicate ix)) (ciKind ix) (emptyTree 8192 indexCodec) ops Nothing Nothing []
   writeCommitted db (putTable tb {tblIndexes = sortOn ixName (tblIndexes tb ++ [index])} snap)
 
 readIORef' :: Database -> IO Snapshot
@@ -190,6 +205,9 @@ qi n = "\"" ++ concatMap (\c -> if c == '"' then "\"\"" else [c]) n ++ "\""
 typeSql :: TypeDesc -> String
 typeSql td = case td of
   TComposite n -> qi n
+  THost n _ _ _ _ -> qi n
+  TEnum n -> qi n
+  TDomain n -> qi n
   TArray e -> typeSql e ++ "[]"
   TRange c -> fromMaybe "int4range" (lookup c [(2, "int4range"), (3, "int8range"), (6, "numrange"), (9, "tsrange"), (10, "tstzrange"), (16, "daterange")])
   TScalar code p s v tp _ -> case code of

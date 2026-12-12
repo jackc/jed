@@ -1,4 +1,4 @@
-// Generated data from 6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f.
+// Generated data from 75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8.
 // Regenerate only with mise run java-native:codegen.
 package org.jed;
 
@@ -21,7 +21,8 @@ public final class SetReturningCatalog {
         new Fact("jsonb_each_text", 1, java.util.List.of("jsonb"), "text", "value", "out_param"),
         new Fact("json_each", 1, java.util.List.of("json"), "json", "value", "out_param"),
         new Fact("json_each_text", 1, java.util.List.of("json"), "text", "value", "out_param"),
-        new Fact("jsonb_path_query", 2, java.util.List.of("jsonb", "jsonpath"), "jsonb", "jsonb_path_query", "function"),
+        new Fact("jsonb_path_query", 4, java.util.List.of("jsonb", "jsonpath", "jsonb", "boolean"), "jsonb", "jsonb_path_query", "function"),
+        new Fact("jsonb_path_query_tz", 4, java.util.List.of("jsonb", "jsonpath", "jsonb", "boolean"), "jsonb", "jsonb_path_query_tz", "function"),
         new Fact("regexp_matches", 2, java.util.List.of("text", "text"), "text[]", "regexp_matches", "function"),
         new Fact("regexp_matches", 3, java.util.List.of("text", "text", "text"), "text[]", "regexp_matches", "function"),
         new Fact("regexp_split_to_table", 2, java.util.List.of("text", "text"), "text", "regexp_split_to_table", "function"),

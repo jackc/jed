@@ -5,7 +5,7 @@
 # NULL if any is NULL, else TRUE; empty → TRUE). A NULL array operand → NULL. The right operand must be an
 # array (a non-array side is 42809); an incomparable element type is 42883; a bare untyped NULL is 42P18;
 # the subquery quantifier form op ANY(SELECT …) is a deferred 0A000. PostgreSQL-oracle-verified (postgres:18).
-# requires: query.constant_folding, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.where_eq, types.array, types.array_multidim, types.i32, types.text, func.array_quantified, resource.cost_metering
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.where_eq, types.array, types.array_multidim, types.i32, types.text, types.date, types.uuid, func.array_quantified, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, x i32, xs i32[])
@@ -146,6 +146,21 @@ query B nosort
 SELECT 1 = ALL('{}'::i32[])
 ----
 true
+
+# --- a string literal adopts the array's element type ----------------------------------------
+# A bare string literal against a date[] or uuid[] array is read by the element type's input, as
+# PostgreSQL coerces an unknown operand to the other side's element type.
+query BB nosort
+SELECT '2024-01-01' = ANY(ARRAY['2024-01-01'::date, '2024-02-01'::date]), '2024-03-01' = ANY('{2024-01-01,2024-02-01}'::date[])
+----
+true
+false
+
+query BB nosort
+SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' = ANY(ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid]), 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12' = ALL('{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'::uuid[])
+----
+true
+false
 
 # --- errors (only the PG-matching ones; the divergent cases are unit-test-only) ------------
 # A non-array right side is 42809 (op ANY/ALL (array) requires array on right side) — PG's code.

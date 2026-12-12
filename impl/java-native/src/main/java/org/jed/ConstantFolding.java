@@ -22,14 +22,17 @@ final class ConstantFolding {
     private static final Set<String> LIKE = Set.of("like", "not like", "ilike", "not ilike");
     /** The output-size bound on a folded function call (planner.md §3.7), in payload bytes. */
     static final long MAX_CALL_BYTES = 1024;
-    /** Built-in names the catalog classifies traps = false in every row (functions.md §15). */
-    private static final Set<String> NON_TRAPPING;
-    static {
-        java.util.Map<String, Boolean> names = new java.util.HashMap<>();
-        for (FunctionCatalog.Fact fact : FunctionCatalog.FACTS) names.merge(fact.name(), !fact.traps(), Boolean::logicalAnd);
-        java.util.Set<String> admitted = new java.util.HashSet<>();
-        names.forEach((name, safe) -> { if (safe) admitted.add(name); });
-        NON_TRAPPING = Set.copyOf(admitted);
+    // Volatility governs folding. An immutable call that raises stays in the executable tree.
+    private static boolean immutable(SqlParser.Call call) {
+        String name = call.name();
+        if (name.startsWith("regexp_") || name.equals("similar_to_escape") || name.equals("timezone") || name.equals("extract")) return false;
+        if (Set.of("width_bucket", "date_trunc", "gcd", "lcm", "div", "num_nulls", "num_nonnulls").contains(name)) return true;
+        for (FunctionCatalog.Fact fact : FunctionCatalog.FACTS) {
+            if (fact.name().equals(name) && fact.volatility().equals("immutable")
+                    && fact.families().stream().noneMatch(type -> type.equals("jsonpath"))
+                    && call.args().size() <= fact.arity() && call.args().size() >= fact.arity() - fact.defaults().size()) return true;
+        }
+        return false;
     }
 
     private final QueryEnvironment environment;
@@ -443,20 +446,19 @@ final class ConstantFolding {
         if (expression instanceof SqlParser.Call call && plainCall(call) && environment.resolver().hostFunctions().stream().anyMatch(f -> f.name().equals(call.name()))) return true;
         if (expression instanceof SqlParser.Binary binary && HostOperators.registered(binary.op(), environment.resolver())) return true;
         return switch (expression) {
-            case SqlParser.Unary unary -> UNARY.contains(unary.op());
-            case SqlParser.Binary binary -> BINARY.contains(binary.op()) || LIKE.contains(binary.op());
+            case SqlParser.Unary unary -> UNARY.contains(unary.op()) || SqlParser.prefixOperator(unary.op());
+            case SqlParser.Binary binary -> BINARY.contains(binary.op()) || LIKE.contains(binary.op()) || binary.op().equals("||");
             case SqlParser.Cast ignored -> true;
             case SqlParser.Between ignored -> true;
             case SqlParser.Conditional ignored -> true;
             case SqlParser.Extrema extrema -> !extrema.kind().equals("nullif");
             case SqlParser.ArrayConstructor array -> array.query() == null;
-            case SqlParser.Call call -> coalesce(call) || plainCall(call) && NON_TRAPPING.contains(call.name());
+            case SqlParser.Call call -> coalesce(call) || plainCall(call) && immutable(call);
             default -> false;
         };
     }
     private static boolean plainCall(SqlParser.Call call) {
-        return !call.distinct() && !call.star() && call.order().isEmpty() && call.filter() == null && !call.withinGroup()
-            && call.args().stream().noneMatch(argument -> argument instanceof SqlParser.NamedArgument);
+        return !call.distinct() && !call.star() && call.order().isEmpty() && call.filter() == null && !call.withinGroup();
     }
     private static boolean coalesce(SqlParser.Call call) {
         return call.name().equals("coalesce") && !call.distinct() && !call.star() && call.order().isEmpty() && call.filter() == null && !call.withinGroup();
@@ -486,6 +488,8 @@ final class ConstantFolding {
 
     /** A literal, or a constant already folded into the domain; COLLATE is a property of its operand. */
     private static boolean constant(SqlParser.Expr expression) {
+        if (expression instanceof SqlParser.NamedArgument named) return constant(named.value());
+        if (expression instanceof SqlParser.Unary unary && unary.op().equals("variadic")) return constant(unary.value());
         if (expression instanceof SqlParser.Collate collate) return constant(collate.value());
         if (expression instanceof SqlParser.StoredValue stored) return domain(stored.value());
         return expression instanceof SqlParser.Literal literal && switch (literal.kind()) {
@@ -510,19 +514,22 @@ final class ConstantFolding {
                     || cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING && clockWord(literal.text()))) return null;
             }
             ScalarPlan.Expression resolved = base.unmetered(() -> environment.resolver().resolve(expression, null));
+            if (expression instanceof SqlParser.Binary binary && binary.op().equals("||") && resolved.type().kind() == SqlType.Kind.ARRAY) return null;
             if (resolved.eval() instanceof HostFunctions.Call host && host.function.volatility() != HostFunction.Volatility.IMMUTABLE) return null;
             // Every operand must be a constant in the fold value domain (a json or jsonpath one is not).
             if (resolved.eval() instanceof HostFunctions.Call host && host.arguments.stream().anyMatch(a -> !(a.type().kind() == SqlType.Kind.ARRAY ? scalar(a.type().element()) : scalar(a.type())))) return null;
             if (resolved.eval() instanceof HostCasts.CastEval cast && cast.cast().function().volatility() != HostFunction.Volatility.IMMUTABLE) return null;
-            // Array casts never fold: to an array type, or from one.
-            if (expression instanceof SqlParser.Cast cast && (resolved.type().kind() == SqlType.Kind.ARRAY
-                || cast.value() instanceof SqlParser.StoredValue operand && operand.value().type().kind() == SqlType.Kind.ARRAY)) return null;
+            // Reading an untyped array literal or NULL constructs a constant. Array conversions stay executable.
+            if (expression instanceof SqlParser.Cast cast && !nullCast
+                && !(cast.value() instanceof SqlParser.StoredValue value && value.value().type().equals(resolved.type()))
+                && (resolved.type().kind() == SqlType.Kind.ARRAY && !ScalarPlan.bareString(cast.value())
+                    || cast.value() instanceof SqlParser.StoredValue operand && operand.value().type().kind() == SqlType.Kind.ARRAY)) return null;
             if (!resolved.collation().equals(CollationDerivation.NONE)) return null;
             if (!nullCast && !(resolved.type().kind() == SqlType.Kind.ARRAY ? scalar(resolved.type().element()) : scalar(resolved.type()))) return null;
             CostMeter meter = CostMeter.folding(base, LIMIT);
             SqlValue value = resolved.run(meter);
-            if (meter.ceilingReached() || !domain(value)) return null;
-            if (expression instanceof SqlParser.Call && MemoryAccount.payload(value) > MAX_CALL_BYTES) return null;
+            if (meter.ceilingReached() || meter.scalarReserved() || !domain(value)) return null;
+            if ((expression instanceof SqlParser.Call || expression instanceof SqlParser.Binary b && b.op().equals("||")) && MemoryAccount.payload(value) > MAX_CALL_BYTES) return null;
             return new SqlParser.StoredValue(value, expression);
         } catch (RuntimeException | StackOverflowError failure) {
             return null;
@@ -536,7 +543,7 @@ final class ConstantFolding {
         try {
             CostMeter meter = CostMeter.folding(base, LIMIT);
             SqlValue value = resolved.run(meter);
-            if (!meter.ceilingReached() && domain(value) && resolved.collation().equals(CollationDerivation.NONE)) return ScalarPlan.constant(value);
+            if (!meter.ceilingReached() && !meter.scalarReserved() && domain(value) && resolved.collation().equals(CollationDerivation.NONE)) return ScalarPlan.constant(value);
         } catch (RuntimeException | StackOverflowError failure) { }
         return resolved;
     }
@@ -570,7 +577,8 @@ final class ConstantFolding {
     }
     private static boolean scalar(SqlType type) {
         return switch (type.kind()) {
-            case I16, I32, I64, DECIMAL, F32, F64, BOOLEAN, TEXT, BYTEA, UUID, DATE, TIMESTAMP, INTERVAL, UNKNOWN, HOST -> true;
+            case I16, I32, I64, DECIMAL, F32, F64, BOOLEAN, TEXT, BYTEA, UUID, DATE, TIMESTAMP, INTERVAL, UNKNOWN -> true;
+            case HOST -> !IndexDependencies.containsZone(type);
             default -> false;
         };
     }

@@ -22,6 +22,7 @@ record CollationDerivation(String name, int strength, boolean conflict, boolean 
     static CollationDerivation derive(SqlParser.Expr syntax, SqlType type, ScalarPlan.Resolver resolver, CollationDerivation current) {
         if (!collatable(type)) return NONE;
         if (syntax instanceof SqlParser.Name || syntax instanceof SqlParser.ColumnSlot || syntax instanceof SqlParser.Collate || syntax instanceof SqlParser.StoredExpression || syntax instanceof SqlParser.Subquery) return current;
+        if (syntax instanceof SqlParser.ArrayConstructor array && array.query() != null) return current;
         if (resolver.persistedCollations() && !(syntax instanceof SqlParser.Binary binary && binary.op().equals("||"))) return NONE;
         List<SqlParser.Expr> children;
         if (syntax instanceof SqlParser.Conditional conditional) { var values = new java.util.ArrayList<>(conditional.results()); if (conditional.otherwise() != null) values.add(conditional.otherwise()); children = values; }
@@ -33,6 +34,16 @@ record CollationDerivation(String name, int strength, boolean conflict, boolean 
             CollationDerivation input = resolver.resolve(child instanceof SqlParser.NamedArgument named ? named.value() : child, null).collation();
             if (input.inheritedMissing() && !(syntax instanceof SqlParser.Cast && type.kind() == SqlType.Kind.TEXT && type.maxLength() < 0)) continue;
             result = merge(result, input);
+        }
+        // An explicit COLLATE wins. Otherwise a domain supplies only its declared
+        // or inherited collation, never the database default (collation.md §1).
+        if (syntax instanceof SqlParser.Cast cast && result.strength() != 2 && resolver.environment() != null) {
+            SqlType declared = resolver.declaredType(cast.target());
+            if (declared.kind() == SqlType.Kind.ARRAY && declared.domain() == null) declared = declared.element();
+            if (declared.domain() != null) {
+                for (DomainDefinition domain : DomainChecks.chain(declared.domain(), resolver.environment()))
+                    if (domain.collation() != null) return implicit(domain.collation());
+            }
         }
         return result;
     }

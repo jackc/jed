@@ -1,0 +1,216 @@
+# Host functions in stored generated columns and domain checks (spec/design/builtin-registration.md
+# §7 step 7a; generated-columns.md §2.3, domain.md §1; extensibility.md §7.1), through the `layouts`
+# test extension, every function of which is immutable with a component identity: a stored
+# generation expression may call a host function, operator or cast — computed on INSERT, recomputed
+# when UPDATE assigns a column it reads, on ADD COLUMN and on SET EXPRESSION, and indexable — and a
+# domain CHECK may call one, applied by every write and cast as a built-in check is. A virtual
+# generation expression keeps PostgreSQL's 0A000 for a user-defined function. A non-immutable host
+# function stays out of a stored generation expression (42P17). A domain DEFAULT may call one. The
+# persisted dependency list and a file reopened under another registry are byte- and host-level
+# behavior pinned by the fileformat golden hostfunc_generated_table.jed and the per-core unit tests.
+# jed-only (the extension has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, host.operators, host.engine_kernels, host.persisted_deps, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.generated_column, ddl.generated_column_virtual, ddl.alter_table, dml.insert, dml.insert_column_list, dml.update, dml.delete, query.select, query.order_by, query.where_eq, query.select_no_from, types.domain, cast.explicit, cast.operator, expr.text_concat, types.i64, types.text
+# load-extension: layouts
+
+statement ok
+CREATE TABLE t (id i64 PRIMARY KEY, a i64, s text,
+  g i64 GENERATED ALWAYS AS (i64_plus(a, 1)) STORED,
+  o ord64 GENERATED ALWAYS AS (a::ord64 + 2) STORED,
+  v i64 GENERATED ALWAYS AS (CAST(a::ord64 + 2 AS i64) * 10) STORED,
+  u text GENERATED ALWAYS AS (shout(s)) STORED)
+
+statement ok
+INSERT INTO t (id, a, s) VALUES (1, 5, 'ab'), (2, NULL, 'Cd'), (3, -7, NULL)
+
+query IITITT nosort
+SELECT id, g, o, v, u, s FROM t ORDER BY id
+----
+1
+6
+#7
+70
+AB
+ab
+2
+NULL
+NULL
+NULL
+CD
+Cd
+3
+-6
+#-5
+-50
+NULL
+NULL
+
+# An UPDATE assigning a column the expression reads recomputes it; one assigning neither keeps it.
+statement ok
+UPDATE t SET a = 10 WHERE id = 1
+
+statement ok
+UPDATE t SET s = 'xy' WHERE id = 3
+
+query IITIT nosort
+SELECT id, g, o, v, u FROM t ORDER BY id
+----
+1
+11
+#12
+120
+AB
+2
+NULL
+NULL
+NULL
+CD
+3
+-6
+#-5
+-50
+XY
+
+# A generated column cannot be written.
+statement error 428C9
+INSERT INTO t (id, a, g) VALUES (4, 1, 2)
+
+# ADD COLUMN computes every existing row.
+statement ok
+ALTER TABLE t ADD COLUMN w text GENERATED ALWAYS AS (glue(clip(s), '!')) STORED
+
+query IT nosort
+SELECT id, w FROM t ORDER BY id
+----
+1
+ab!
+2
+Cd!
+3
+xy!
+
+# SET EXPRESSION recomputes every row.
+statement ok
+ALTER TABLE t ALTER COLUMN g SET EXPRESSION AS (i64_plus(a, 100))
+
+query II nosort
+SELECT id, g FROM t ORDER BY id
+----
+1
+110
+2
+NULL
+3
+93
+
+# A kernel operator over two host-typed columns.
+statement ok
+CREATE TABLE kg (id i64 PRIMARY KEY, a ord64, b ord64, c ord64 GENERATED ALWAYS AS (a + b) STORED)
+
+statement ok
+INSERT INTO kg (id, a, b) VALUES (1, '#4', '#-1')
+
+query T nosort
+SELECT c FROM kg
+----
+#3
+
+# An index on a generated column calling a host function.
+statement ok
+CREATE INDEX t_g_idx ON t (g)
+
+query I nosort
+SELECT id FROM t WHERE g = 93
+----
+3
+
+# A virtual column refuses a host function as PostgreSQL refuses an extension's.
+statement error 0A000
+CREATE TABLE x (a i64, g i64 GENERATED ALWAYS AS (i64_plus(a, 1)) VIRTUAL)
+
+statement error 0A000
+ALTER TABLE t ADD COLUMN z ord64 GENERATED ALWAYS AS (a::ord64) VIRTUAL
+
+# A stable or volatile host function stays out of a stored generation expression.
+statement error 42P17
+CREATE TABLE x (a i64, g i64 GENERATED ALWAYS AS (i64_plus(a, random_i64())) STORED)
+
+# ---- domain checks ---------------------------------------------------------------------------------
+
+statement ok
+CREATE DOMAIN loud AS text CONSTRAINT loud_check CHECK (shout(VALUE) = VALUE)
+
+statement ok
+CREATE DOMAIN pos AS ord64 CHECK (ord_value(VALUE) > 0)
+
+statement ok
+CREATE TABLE d (id i64 PRIMARY KEY, l loud, p pos)
+
+statement ok
+INSERT INTO d VALUES (1, 'ABC', '#3'), (2, NULL, NULL)
+
+statement error 23514
+INSERT INTO d VALUES (3, 'abc', '#3')
+
+statement error 23514
+INSERT INTO d VALUES (3, 'ABC', '#0')
+
+statement error 23514
+UPDATE d SET l = 'Q' || 'r' WHERE id = 1
+
+statement error 23514
+SELECT 'x'::loud
+
+query T nosort
+SELECT CAST('XY' AS loud)
+----
+XY
+
+query T nosort
+SELECT CAST(i64_plus(2, 3) AS ord64)::pos
+----
+#5
+
+# A check added NOT VALID skips the existing rows; VALIDATE checks them.
+statement ok
+INSERT INTO d VALUES (4, 'MIX', '#2')
+
+statement ok
+ALTER DOMAIN pos ADD CONSTRAINT pos_small CHECK (ord_value(VALUE) < 3) NOT VALID
+
+statement error 23514
+INSERT INTO d VALUES (5, NULL, '#3')
+
+statement error 23514
+ALTER DOMAIN pos VALIDATE CONSTRAINT pos_small
+
+statement ok
+DELETE FROM d WHERE id = 1
+
+statement ok
+ALTER DOMAIN pos VALIDATE CONSTRAINT pos_small
+
+# A check added to a domain in use checks every row now.
+statement error 23514
+ALTER DOMAIN loud ADD CONSTRAINT loud_short CHECK (clip(VALUE) = 'X')
+
+statement ok
+ALTER DOMAIN loud ADD CONSTRAINT loud_short CHECK (length(clip(VALUE)) < 4)
+
+statement error 23514
+INSERT INTO d VALUES (6, 'LONG', NULL)
+
+# A domain DEFAULT may call a host function.
+statement ok
+CREATE DOMAIN seven AS i64 DEFAULT i64_plus(3, 4)
+
+statement ok
+CREATE TABLE e (id i64 PRIMARY KEY, n seven)
+
+statement ok
+INSERT INTO e (id) VALUES (1)
+
+query II nosort
+SELECT id, n FROM e
+----
+1
+7

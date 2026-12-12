@@ -31,7 +31,7 @@ module JedNative
               break
             end
             args[index] = { kind: :literal, type: families[index] == 'float' ? 'f64' : 'i64', value: families[index] == 'float' ? defaults[default].to_f : defaults[default].to_i }
-          elsif families[index] == 'float' && args[index][:kind] == :literal && args[index][:untyped] && %w[i64 decimal].include?(args[index][:type])
+          elsif families[index] == 'float' && args[index][:kind] == :literal && args[index][:untyped] && %w[i32 i64 decimal].include?(args[index][:type])
             args[index] = { kind: :literal, type: 'f64', value: args[index][:value].to_f }
           end
         end
@@ -43,13 +43,13 @@ module JedNative
   end
   module NamedArguments
     def compile(node, columns)
-      node = ArgumentResolution.reorder(node) if node[:kind] == :call
+      node = ArgumentResolution.reorder(expand_function_arguments(node)) if node[:kind] == :call
       super(node, columns)
     end
   end
   Engine.prepend(NamedArguments)
   module NamedBindingArguments
-    def function(node, scope, wanted) = super(ArgumentResolution.reorder(node), scope, wanted)
+    def function(node, scope, wanted) = super(ArgumentResolution.reorder(@engine.expand_function_arguments(node)), scope, wanted)
   end
   ParameterBindings.prepend(NamedBindingArguments)
 end

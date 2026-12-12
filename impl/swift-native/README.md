@@ -1,14 +1,14 @@
 # Native Swift experiment
 
-The explicitly requested 2026-12-08 refresh targets the supported jed surface at
-`6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, including format **v75**, **922 SQL files**,
-**144 database fixtures**, **26 saved simulation regressions**, 22 generated profiles and
-34 process scenarios. It remains a pinned, opt-in experiment. See
-[VERIFICATION.md](VERIFICATION.md) for the refresh's actual Linux checks and remaining
-platform limits, and [PROGRESS.md](PROGRESS.md) for implementation history.
+The 2026-12-12 refresh pins the experiment to
+`75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`, including format **v91**, **1,055 SQL files**,
+**171 database fixtures**, **33 saved simulation regressions**, 22 generated profiles and
+35 process scenarios. The Swift implementation covers part of this target. See
+[VERIFICATION.md](VERIFICATION.md) for the Linux checks and outstanding gaps, and
+[PROGRESS.md](PROGRESS.md) for implementation history.
 
 [BENCHMARKS.md](BENCHMARKS.md) preserves the older actors' measurements. Those
-v50 results are historical and do not establish performance for this v75 refresh.
+v50 results are historical and do not establish performance for this refresh.
 The [experiment design](../../spec/design/swift-native-experiment.md) and scope/host
 matrices record the acceptance boundaries.
 

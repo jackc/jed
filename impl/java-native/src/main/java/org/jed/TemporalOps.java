@@ -6,16 +6,17 @@ final class TemporalOps {
     static ScalarPlan.Expression resolve(String op, ScalarPlan.Expression left, ScalarPlan.Expression right) {
         SqlType.Kind a = left.type().kind(), b = right.type().kind();
         SqlType result = null;
-        if ((op.equals("*") || op.equals("/")) && a == SqlType.Kind.INTERVAL && (right.type().isInteger() || b == SqlType.Kind.DECIMAL)
-            || op.equals("*") && b == SqlType.Kind.INTERVAL && (left.type().isInteger() || a == SqlType.Kind.DECIMAL)) {
+        if ((op.equals("*") || op.equals("/")) && a == SqlType.Kind.INTERVAL && right.type().isNumeric()
+                || op.equals("*") && b == SqlType.Kind.INTERVAL && left.type().isNumeric()) {
+            var first = a == SqlType.Kind.INTERVAL ? left : ScalarPlan.widenFloat(left);
+            var second = b == SqlType.Kind.INTERVAL ? right : ScalarPlan.widenFloat(right);
             return new ScalarPlan.Expression(SqlType.INTERVAL, meter -> {
-                meter.operation(); SqlValue x = left.run(meter);
-                if (x.isNull()) return SqlValue.nullValue(SqlType.INTERVAL);
-                SqlValue y = right.run(meter);
-                if (y.isNull()) return SqlValue.nullValue(SqlType.INTERVAL);
-                SqlValue number = a == SqlType.Kind.INTERVAL ? y : x;
-                Decimal factor = number.type().isInteger() ? Decimal.of(number.asInteger()) : number.asDecimal();
-                return SqlValue.ofInterval(IntervalScale.apply((a == SqlType.Kind.INTERVAL ? x : y).asInterval(), factor, op.equals("/")));
+                meter.operation();
+                SqlValue x = first.run(meter), y = second.run(meter);
+                if (x.isNull() || y.isNull()) return SqlValue.nullValue(SqlType.INTERVAL);
+                var span = a == SqlType.Kind.INTERVAL ? x : y;
+                var factor = a == SqlType.Kind.INTERVAL ? y : x;
+                return SqlValue.ofInterval(IntervalScale.apply(span.asInterval(), factor.asFloat(), op.equals("/")));
             });
         }
         ScalarPlan.Expression time = time(op, left, right);
@@ -69,7 +70,7 @@ final class TemporalOps {
         else if ((op.equals("+") || op.equals("-")) && a == SqlType.Kind.TIME && b == SqlType.Kind.INTERVAL) result = SqlType.TIME;
         else if (op.equals("+") && a == SqlType.Kind.INTERVAL && b == SqlType.Kind.TIME) result = SqlType.TIME;
         else if (op.equals("+") && (a == SqlType.Kind.DATE && b == SqlType.Kind.TIME || a == SqlType.Kind.TIME && b == SqlType.Kind.DATE)) result = SqlType.TIMESTAMP;
-        else throw SqlException.typeMismatch("operator does not exist for time operands");
+        else throw new SqlException("42883", "operator does not exist for time operands");
         return new ScalarPlan.Expression(result, meter -> {
             meter.operation();
             SqlValue x = left.run(meter);

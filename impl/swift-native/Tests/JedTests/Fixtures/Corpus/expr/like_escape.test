@@ -14,10 +14,9 @@ statement ok
 INSERT INTO t VALUES (1, '50%'), (2, '50x'), (3, 'a_b'), (4, 'a\b'), (5, NULL)
 
 # `#` is the escape, so `#%` is a literal percent sign. Cost: 5 rows scanned, and each row
-# evaluates the LIKE node and its like_escape pattern operand (one operator_eval each, the pattern
-# and escape being constant charges no output bytes) — the NULL row too, since the pattern is
-# evaluated before the NULL check.
-# cost: 17
+# evaluates the LIKE node (one operator_eval) — the NULL row too; the like_escape pattern operand,
+# an immutable call over constants, folds at plan time (planner.md §3.7).
+# cost: 12
 query I nosort
 SELECT id FROM t WHERE s LIKE '50#%' ESCAPE '#' ORDER BY id
 ----

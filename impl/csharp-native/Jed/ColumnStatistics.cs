@@ -127,6 +127,7 @@ internal sealed class ColumnStatistics(CatalogTable table, int column, Meter met
     internal static long BodyWidth(SqlValue value)
     {
         if (value.IsNull) return 0;
+        if (value.Type.IsHost && !value.Type.Host!.Class.IsBytes) value = HostCarrier.Of(value);
         switch (value.Type.Kind)
         {
             case SqlKind.Text: return 2L + TextEncoding.Utf8.GetByteCount(value.AsText());

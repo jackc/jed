@@ -484,16 +484,16 @@ CREATE OR REPLACE VIEW vtm AS SELECT d::varchar AS d, n FROM tm
 statement error 42P16
 CREATE OR REPLACE VIEW vtm AS SELECT d, n::i64 AS n FROM tm
 
-# a projected bare integer literal is i64 (types.md §6), so it cannot replace an i32 column
-# (PostgreSQL types it int4 and accepts)
+# a projected bare integer literal is i32 (types.md §6), so it may replace an i32 column; a wider
+# one (2^31) is i64 and may not
 statement ok
 CREATE VIEW vlit AS SELECT k FROM tm
 
-statement error 42P16
+statement ok
 CREATE OR REPLACE VIEW vlit AS SELECT 0 AS k FROM tm
 
-statement ok
-CREATE OR REPLACE VIEW vlit AS SELECT 0::i32 AS k FROM tm
+statement error 42P16
+CREATE OR REPLACE VIEW vlit AS SELECT 2147483648 AS k FROM tm
 
 statement ok
 DROP VIEW vlit

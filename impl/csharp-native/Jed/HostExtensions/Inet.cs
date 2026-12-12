@@ -62,14 +62,17 @@ public static class Inet
             .RegisterCast("cidr", "text", "text", HostCastContext.Explicit);
         foreach (var (l, r) in new[] { ("inet", "inet"), ("cidr", "inet"), ("inet", "cidr"), ("cidr", "cidr") })
             foreach (var (symbol, name, _) in networkOps)
-                builder.RegisterOperator(symbol, name, l, r);
+                builder.RegisterOperator(symbol, name, l, r, commutator: symbol switch
+                {
+                    "<<" => ">>", ">>" => "<<", "<<=" => ">>=", ">>=" => "<<=", _ => symbol
+                });
         builder.RegisterOperator("+", "inetpl", "inet", "i64").RegisterOperator("+", "int8pl_inet", "i64", "inet")
             .RegisterOperator("-", "inetmi_int8", "inet", "i64").RegisterOperator("-", "inetmi", "inet", "inet");
         var operators = new[] { i, c }.SelectMany(right => networkOps.Select(op => (op.Symbol, right))).ToArray();
         foreach (var type in new[] { "inet", "cidr" })
             builder.RegisterGistOpclass(type, new HostGistOpclass
             {
-                Name = "inet_ops", Operators = operators, LeafKey = InetCodec.LeafKey, Union = InetCodec.Union,
+                Name = "inet_ops", CanonicalUnion = true, Operators = operators, LeafKey = InetCodec.LeafKey, Union = InetCodec.Union,
                 Consistent = (bound, _, query) => InetCodec.Consistent(bound, query.HostBody!),
             });
         return builder;

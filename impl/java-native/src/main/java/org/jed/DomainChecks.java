@@ -92,6 +92,7 @@ final class DomainChecks {
         environment.domainDepth(1);
         try {
             ScalarPlan.Resolver resolver = environment.child(null).resolver(List.of(value(definition, environment)), frame);
+            HostDependencies.verify(check.expression(), resolver, false);
             return resolver.resolve(check.expression(), SqlType.BOOLEAN);
         } finally { environment.domainDepth(-1); }
     }

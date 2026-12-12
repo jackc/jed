@@ -1,0 +1,110 @@
+# Index bounds across the implicit integer/decimal → float casts (spec/design/float.md §6,
+# builtin-registration.md §8 item 19). An integer or decimal constant compared with an indexed float
+# column is cast to f64 and folds to a float constant, so it bounds the float index exactly as a
+# float constant does (PostgreSQL's float8 = int4 with the cast on the constant). An integer column
+# compared with a float has the cast on the column, so no integer index applies (PostgreSQL's plan
+# too). The bound is the converted value, so no matching row is dropped: the results equal the
+# unindexed table u's. The plans are in float_implicit_cast_index_explain.test.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.order_by, query.index_range, query.set_returning, maintenance.analyze, expr.in_list, expr.between, types.i32, types.i64, types.decimal, types.f32, types.f64, types.array, cast.operator
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, i i32, f f64, r f32)
+
+statement ok
+INSERT INTO t SELECT g, g % 50, (g % 50) + 0.5, (g % 50) + 0.25 FROM generate_series(1, 600) AS g
+
+statement ok
+INSERT INTO t VALUES (1001, 7, 7, 7), (1002, 9007199, 9007199254740992, 16777216)
+
+statement ok
+CREATE TABLE u (id i32 PRIMARY KEY, i i32, f f64, r f32)
+
+statement ok
+INSERT INTO u SELECT id, i, f, r FROM t
+
+statement ok
+CREATE INDEX t_i ON t (i)
+
+statement ok
+CREATE INDEX t_f ON t (f)
+
+statement ok
+CREATE INDEX t_r ON t (r)
+
+statement ok
+ANALYZE t
+
+# --- an integer or decimal constant bounds a float index -----------------------------------------
+query I nosort
+SELECT id FROM t WHERE f = CAST(7 AS i32) ORDER BY id
+----
+1001
+
+query I nosort
+SELECT id FROM u WHERE f = CAST(7 AS i32) ORDER BY id
+----
+1001
+
+query I nosort
+SELECT count(*) FROM t WHERE f > CAST(48 AS i64)
+----
+25
+
+query I nosort
+SELECT count(*) FROM u WHERE f > CAST(48 AS i64)
+----
+25
+
+query I nosort
+SELECT id FROM t WHERE f = 9007199254740993::i64 ORDER BY id
+----
+1002
+
+query I nosort
+SELECT id FROM u WHERE f = 9007199254740993::i64 ORDER BY id
+----
+1002
+
+query I nosort
+SELECT count(*) FROM t WHERE f = 5.5::decimal
+----
+12
+
+query I nosort
+SELECT id FROM t WHERE r = 16777217::i32 ORDER BY id
+----
+
+query I nosort
+SELECT id FROM u WHERE r = 16777217::i32 ORDER BY id
+----
+
+query I nosort
+SELECT id FROM t WHERE f IN (CAST(7 AS i32), CAST(8 AS i64)) ORDER BY id
+----
+1001
+
+query I nosort
+SELECT id FROM t WHERE f = ANY(ARRAY[7, 8]) ORDER BY id
+----
+1001
+
+query I nosort
+SELECT count(*) FROM t WHERE f BETWEEN CAST(1 AS i32) AND CAST(3 AS i32)
+----
+24
+
+query I nosort
+SELECT count(*) FROM u WHERE f BETWEEN CAST(1 AS i32) AND CAST(3 AS i32)
+----
+24
+
+# --- an integer column beside a float: the cast is on the column ---------------------------------
+query I nosort
+SELECT count(*) FROM t WHERE i = CAST(7.0 AS f64)
+----
+13
+
+query I nosort
+SELECT count(*) FROM t WHERE i = CAST(7.5 AS f64)
+----
+0

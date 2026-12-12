@@ -31,7 +31,7 @@ module JedNative
           next unless constant.kind == :literal && constant.extra&.dig(:untyped) && !constant.value.nil?
           next if other.kind == :literal && other.extra&.dig(:untyped) || %w[unknown null].include?(other.type)
           unless literal_adapts?(constant, other.type)
-            raise Error.new('42804', 'literal is incompatible with comparison type')
+            raise Error.new('42883', 'literal is incompatible with comparison type')
           end
         end
       end
@@ -72,8 +72,8 @@ module JedNative
     def validate_comparison(left, right)
       if left.type.end_with?('[]') && right.type.end_with?('[]')
         a, b = left.type.delete_suffix('[]'), right.type.delete_suffix('[]')
-        unless a == b || Types::INTEGER_BITS.key?(a) && Types::INTEGER_BITS.key?(b)
-          raise Error.new('42804', 'arrays have different element types')
+        unless a == b
+          raise Error.new('42883', 'arrays have different element types')
         end
       end
       super

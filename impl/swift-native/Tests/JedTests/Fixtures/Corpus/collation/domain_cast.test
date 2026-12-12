@@ -1,0 +1,90 @@
+# CoerceToDomain carries a declared or inherited domain collation with implicit strength.
+# A cast to a domain without a declared collation passes through the operand's derivation.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, types.domain, types.text, types.i32, query.select, query.order_by, query.order_by_expr, cast.explicit, cast.operator, expr.collate, ddl.collate_column, types.array, cast.array
+
+# load-collation: unicode = collation/17.0.0/root.allkeys
+
+statement ok
+CREATE DOMAIN word AS text COLLATE "unicode"
+
+statement ok
+CREATE DOMAIN nested_word AS word
+
+statement ok
+CREATE DOMAIN plain AS text
+
+statement ok
+CREATE DOMAIN binary_word AS text COLLATE "C"
+
+statement ok
+CREATE TABLE words (id i32 PRIMARY KEY, s text COLLATE "C", u text COLLATE "unicode")
+
+statement ok
+INSERT INTO words VALUES (1, 'b', 'b'), (2, 'A', 'A'), (3, 'a', 'a'), (4, 'B', 'B')
+
+query T nosort
+SELECT s FROM words ORDER BY s::word
+----
+a
+A
+b
+B
+
+query T nosort
+SELECT s FROM words ORDER BY CAST(s AS nested_word)
+----
+a
+A
+b
+B
+
+query T nosort
+SELECT u FROM words ORDER BY u::binary_word
+----
+A
+B
+a
+b
+
+query T nosort
+SELECT s FROM words ORDER BY s::word COLLATE "C"
+----
+A
+B
+a
+b
+
+query T nosort
+SELECT u FROM words ORDER BY u::plain
+----
+a
+A
+b
+B
+
+query T nosort
+SELECT s FROM words ORDER BY (s COLLATE "C")::word
+----
+A
+B
+a
+b
+
+statement ok
+CREATE DOMAIN word_list AS text[] COLLATE "unicode"
+
+query T nosort
+SELECT s FROM words ORDER BY ARRAY[s]::word_list
+----
+a
+A
+b
+B
+
+query T nosort
+SELECT s FROM words ORDER BY ARRAY[s]::word[]
+----
+a
+A
+b
+B

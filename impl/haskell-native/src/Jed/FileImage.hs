@@ -1,4 +1,4 @@
--- | Reading an on-disk database image (spec/fileformat/format.md, format_version 75): meta-slot
+-- | Reading an on-disk database image (spec/fileformat/format.md, format_version 91): meta-slot
 -- selection with commit-manifest and remap-list validation (design/validated-cow.md), the catalog
 -- tree (design/catalog-tree.md), and the B+tree walk. Every structural failure is XX001. The engine materializes the
 -- decoded catalog itself ('Jed.Engine.openImage').
@@ -19,13 +19,14 @@ module Jed.FileImage
   , readImage
   , treeLeaves
   , overflowBytes
+  , checkGistPages
   , pageAt
   ) where
 
 import Control.Monad (forM, forM_, unless, when)
 import Data.Bits (shiftL, (.&.), (.|.))
 import qualified Data.ByteString as B
-import Data.List (sortOn)
+import Data.List (intercalate, sortOn)
 import qualified Data.Map.Strict as M
 import Data.Maybe (isJust)
 import qualified Data.Set as S
@@ -33,6 +34,7 @@ import Data.Word (Word32)
 import Jed.Crc32
 import Jed.Encoding (corrupt)
 import Jed.Error
+import Jed.Lexer (operatorSymbol)
 import Jed.Storage.Cell (Cell (..), Row (..), cellValue)
 import Jed.Storage.Leaf (Entry (..), LeafCodec (..), decodeLeaf)
 import Jed.Types (tBytea)
@@ -66,6 +68,7 @@ data Image = Image
 -- of an element descriptor, or a range of a scalar element code.
 data TypeDesc
   = TScalar Int Int Int Int Int Int -- ^ code, precision, scale, varchar max, ts precision (or interval fields), interval precision
+  | THost String Int String Int Bool
   | TComposite String
   | TArray TypeDesc
   | TRange Int
@@ -134,6 +137,7 @@ data CatEntry
   | ESeq CatSeq
   | ECollation CatCollation
   | EView CatView
+  | EDefinition Int String B.ByteString
 
 -- Bytes ------------------------------------------------------------------------------------------
 
@@ -182,7 +186,7 @@ metaSlot bytes ps slot = do
   when (B.length bytes < (slot + 1) * ps) $ bad "short meta"
   let m = slice (slot * ps) ps bytes
   unless (B.take 4 m == B.pack [0x4A, 0x45, 0x44, 0x42]) $ bad "bad magic"
-  unless (u16At m 4 == 75) $ bad "unsupported format version"
+  unless (u16At m 4 == 91) $ bad "unsupported format version"
   unless (u16At m 6 == 0) $ bad "reserved meta field"
   unless (u32At m 8 == ps) $ bad "page size mismatch"
   unless (crc32Update (crc32 (B.take 32 m)) (B.drop 36 m) == fromIntegral (u32At m 32)) $ bad "meta checksum mismatch"
@@ -363,7 +367,7 @@ splitKey k = case B.uncons k of
   Nothing -> bad "empty catalog key"
   Just (g0, rest) -> do
     let g = fromIntegral g0 :: Int
-    when (g > 10) $ bad "catalog key group"
+    when (g > 14) $ bad "catalog key group"
     if g == 0
       then do
         unless (B.null rest) $ bad "database entry key"
@@ -442,7 +446,102 @@ catalog im = do
     when (kind == 0 && item /= 0) $ bad "statistics summary item ordinal"
     whole (statsP kind) b
   views <- forM [(n, b) | (7, n, _, b) <- keyed] $ \(n, b) -> whole (viewP n) b
-  Right (map (uncurry EType) types ++ map ESeq seqs ++ map ECollation colls ++ map ETable tables ++ map EView views)
+  definitions <- forM [(g, n, b) | (g, n, _, b) <- keyed, g >= 11] $ \(g, n, b) -> do
+    whole (definitionP g n) b
+    pure (EDefinition g n b)
+  Right (definitions ++ map (uncurry EType) types ++ map ESeq seqs ++ map ECollation colls ++ map ETable tables ++ map EView views)
+
+-- SQL definition groups have self-describing signatures. Keep their bytes even
+-- when this environment lacks a kernel to execute the definition.
+definitionP :: Int -> String -> P ()
+definitionP group key = do
+  name <- required
+  let signature args = name ++ "(" ++ intercalate "," args ++ ")"
+  actual <- case group of
+    11 -> do
+      n <- p16
+      args <- forM [1 .. n] $ \_ -> do
+        f <- p8
+        when (f > 7) $ pFail "parameter flags"
+        when (f .&. 2 /= 0) (() <$ required)
+        ty <- required
+        when (f .&. 4 /= 0) (() <$ required)
+        pure ty
+      result <- pStr
+      ret <- p8
+      when (ret > 3 || null result /= (ret == 2)) $ pFail "function result"
+      when (ret == 2) $ do
+        count <- p16
+        when (count == 0) $ pFail "empty table result"
+        forM_ [1 .. count] (const (required >> required))
+      _ <- required
+      _ <- p32
+      pure (signature args)
+    12 -> do
+      l <- pStr
+      r <- required
+      _ <- required
+      _ <- pStr
+      _ <- pStr
+      tag <- p8
+      when (tag > 2 || not (operatorSymbol name)) $ pFail "operator definition"
+      pure (signature [l, r])
+    13 -> do
+      n <- p16
+      args <- forM [1 .. n] (const required)
+      step <- pStr
+      st <- pStr
+      final <- pStr
+      f <- p8
+      let has bit = f .&. bit /= 0
+      if has 128 then do
+        unless (f == 128 && all null [step, st, final]) $ pFail "kernel aggregate flags"
+        () <$ required
+      else do
+        when (null step || null st || (has 4 && not (has 2)) || (has 32 && not (has 16)) ||
+              (has 2 && has 16)) $ pFail "aggregate flags"
+        when (has 1) (() <$ pStr32)
+        when (has 2) (() <$ (required >> required >> required >> pStr))
+        when (has 4) (() <$ pStr32)
+        when (has 8) (() <$ required)
+        when (has 16) $ do
+          direct <- p16
+          when (direct >= n) $ pFail "ordered-set aggregate argument count"
+      pure (signature args)
+    _ -> do
+      target <- required
+      _ <- required
+      tag <- p8
+      when (tag > 2) $ pFail "cast context"
+      pure (name ++ "," ++ target)
+  unless (actual == key) $ pFail "definition key mismatch"
+  where
+    required = do
+      str <- pStr
+      when (null str) $ pFail "empty definition field"
+      pure str
+
+-- | Follow only a probe's selected children. A bad sibling must not make
+-- opening the image or reading an independent branch fail (gist.md §5).
+checkGistPages :: Image -> Int -> (B.ByteString -> Result Bool) -> Result ()
+checkGistPages im root descend = walk S.empty [root]
+  where
+    walk _ [] = Right ()
+    walk seen (i : pending) = do
+      when (i == 0 || S.member i seen) $ bad "invalid or shared GiST page"
+      pg <- pageAt im i
+      let n = u32At pg 4
+          kind = B.index pg 0
+      when (n < 1 || n > 4 || kind `notElem` [5, 6]) $ bad "GiST page kind or fanout"
+      let entries = forM [1 .. n] $ \_ -> do
+            bound <- p16 >>= pBytes
+            child <- if kind == 5 then Nothing <$ (p16 >>= pBytes) else Just <$> p32
+            pure (bound, child)
+      (items, _) <- runP entries pg 16
+      children <- forM items $ \(bound, child) -> do
+        visit <- descend bound
+        pure [c | visit, Just c <- [child]]
+      walk (S.insert i seen) (concat children ++ pending)
 
 -- | A table state entry's body (format.md "Table state entry"): the data root, the row count, and
 -- one root per index of the definition, in its index order.
@@ -496,19 +595,20 @@ collationP name = do
 
 -- | The type directory (group 10, format.md "Type directory entry", v74): each entry's name and
 -- layout class, in key order, so a reference's index is its rank.
-type Dir = [(String, Int)]
+data DirEntry = DirEntry {dirName :: String, dirClass :: Int, dirOwnGist :: Bool, dirComponent :: String, dirVersion :: Int}
+type Dir = [DirEntry]
 
-directoryP :: String -> P (String, Int)
+directoryP :: String -> P DirEntry
 directoryP name = do
   comp <- pStr
-  _ <- p32
+  version <- p32
   cls <- p8
   when (cls > 10) $ pFail "unknown layout class"
   when (cls == 7) $ do
     w <- p8
     when (w == 0) $ pFail "bytes(0) class"
   fl <- p8
-  when (fl .&. 0x80 /= 0) $ pFail "type directory flags"
+  when (fl .&. 0x80 /= 0 && (cls /= 9 || null comp)) $ pFail "type directory flags"
   let kind = fl .&. 0x1F
   unless (kind `elem` [0, 0x07, 0x18]) $ pFail "type directory kind"
   when (kind /= 0 && cls /= 0) $ pFail "custom kind on a fixed class"
@@ -520,7 +620,7 @@ directoryP name = do
       c <- p8
       when (c == 7) (() <$ p8)
   when (null comp && lookup name preloadedCodes == Nothing) $ pFail ("unknown preloaded type " ++ name)
-  pure (name, cls)
+  pure (DirEntry name cls (fl .&. 0x40 /= 0) comp version)
 
 -- | The pre-v74 stable code this core's descriptors use for a preloaded type's directory name.
 preloadedCodes :: [(String, Int)]
@@ -550,7 +650,7 @@ typeRef dir code = case code of
     ix <- p16
     tm <- pI32
     when (ix >= length dir || tm /= -1) $ pFail "range element type"
-    case lookup (fst (dir !! ix)) preloadedCodes of
+    case lookup (dirName (dir !! ix)) preloadedCodes of
       Just c | c `elem` [2, 3, 6, 9, 10, 16] -> pure (TRange c)
       _ -> pFail "range element type"
   _ -> pFail "unknown type code"
@@ -562,10 +662,13 @@ scalarRef dir = do
   tm <- pI32
   when (ix >= length dir) $ pFail "type index past the directory"
   when (tm < -1) $ pFail "typmod below -1"
-  let name = fst (dir !! ix)
+  let name = dirName (dir !! ix)
       none = tm == -1
   case lookup name preloadedCodes of
-    Nothing -> pFail ("host type " ++ name ++ " is not available")
+    Nothing -> do
+      let entry = dir !! ix
+      unless (none && dirClass entry `elem` [1, 2, 3, 4]) $ pFail "unsupported host column layout"
+      pure (THost name (dirClass entry) (dirComponent entry) (dirVersion entry) (dirOwnGist entry))
     Just c -> case c of
       6
         | none -> pure (TScalar 6 0 0 0 0 0)
@@ -616,6 +719,10 @@ tableP dir name = do
     when (fl .&. 0x40 /= 0 && not (collatableDesc td)) $ pFail "collation on a non-text column"
     dv <- if fl .&. 4 /= 0 then Just <$> valueBytes td else pure Nothing
     de <- if fl .&. 8 /= 0 then Just <$> pStr else pure Nothing
+    when (fl .&. 0x80 /= 0) $ do
+      gf <- p8
+      when (gf > 1 || (gf == 1 && fl .&. 1 /= 0)) $ pFail "generated flags"
+      when (gf == 1) hostDeps
     coll <- if fl .&. 0x40 /= 0 then Just <$> pStr else pure Nothing
     pure (CatColumn cname td fl dv de coll)
   npk <- p16
@@ -640,9 +747,23 @@ tableP dir name = do
         when (k >= ncol) $ pFail "index key ordinal"
         pure (Right k)
     fl <- p8
-    when (fl .&. 0xC0 /= 0) $ pFail "index flags"
+    when (fl .&. 0x80 /= 0) $ pFail "index flags"
     kind <- p8
-    when (kind > 2) $ pFail "index kind"
+    when (kind > 2 || (kind == 2 && fl .&. 1 /= 0)) $ pFail "index kind"
+    classes <- forM keys $ \key -> case key of
+      Right ordinal -> case ccType (cols !! ordinal) of
+        THost ty _ _ _ own | kind == 1 || (kind == 2 && own) -> pure [ty]
+        _ -> pure []
+      Left _ -> do
+        when (kind == 1) $ pFail "expression in a GIN key"
+        if kind /= 2 then pure [] else do
+          code <- p8
+          unless (code == 26 || code == 17) $ pFail "GiST expression descriptor"
+          if code == 17 then [] <$ typeRef dir code else do
+            entry <- signatureEntry
+            when (not (dirOwnGist entry) && dirClass entry `elem` [0, 9, 10]) $
+              pFail "unsupported GiST expression type"
+            pure [dirName entry | dirOwnGist entry]
     pr <- if fl .&. 2 /= 0 then Just <$> pStr else pure Nothing
     when (fl .&. 4 /= 0) hostDeps
     when (fl .&. 8 /= 0) $ do
@@ -650,6 +771,19 @@ tableP dir name = do
       nz <- p16
       forM_ [1 .. nz] $ \_ -> pStr >> pStr >> p32
     opts <- if fl .&. 16 /= 0 then forM [1 .. nk] (const p8) else pure []
+    -- Consume host opclass dependencies in key order, including expression results.
+    let expected = concat classes
+    when ((fl .&. 64 /= 0) /= not (null expected)) $ pFail "opclass flags"
+    unless (null expected) $ do
+      count <- p16
+      when (count /= length expected) $ pFail "opclass count"
+      forM_ expected $ \ty -> do
+        code <- p8
+        actual <- signatureType
+        op <- pStr
+        component <- pStr
+        _ <- p32
+        when (code /= 26 || actual /= ty || null op || null component) $ pFail "opclass binding"
     pure (CatIndex n keys fl kind 0 pr opts)
   nfk <- p16
   fks <- forM [1 .. nfk] $ \_ -> do
@@ -680,20 +814,37 @@ tableP dir name = do
   pure (CatTable name cols pk checks ixs fks exs 0 0)
   where
     complementBits bs = 0xFF - sum [2 ^ b | b <- bs :: [Int]]
+    signatureType = dirName <$> signatureEntry
+    signatureEntry = do
+      ix <- p16
+      tm <- pI32
+      when (ix >= length dir || tm /= -1) $ pFail "invalid signature type"
+      pure (dir !! ix)
     hostDeps = do
       n <- p16
       when (n == 0) $ pFail "empty host dependency list"
-      forM_ [1 .. n] $ \_ -> do
-        _ <- pStr
+      deps <- forM [1 .. n] $ \_ -> do
+        fn <- pStr
         na <- p16
-        forM_ [0 .. na] $ \_ -> do
+        refs <- forM [0 .. na] $ \_ -> do
           c <- p8
-          unless (c == 26) $ pFail "host dependency type"
-          _ <- p16
-          tm <- pI32
-          unless (tm == -1) $ pFail "host dependency typmod"
+          t <- case c of
+            26 -> signatureType
+            27 -> pStr
+            _ -> pFail "host dependency type"
+          when (null t) $ pFail "empty slot"
+          pure (c, t)
         _ <- pStr
-        p32
+        _ <- p32
+        origin <- p8
+        when (origin > 1 || (origin == 1 && any ((/= 27) . fst) refs)) $ pFail "invalid dependency origin"
+        nr <- p16
+        roles <- forM [1 .. nr] (const pStr)
+        let valid role = null role || role == "::" || operatorSymbol role
+        unless (nr > 0 && all valid roles && ordered roles) $ pFail "invalid dependency roles"
+        pure (fn, map snd (take na refs), origin)
+      unless (ordered deps) $ pFail "unordered dependencies"
+    ordered xs = and (zipWith (<) xs (drop 1 xs))
 
 collatableDesc :: TypeDesc -> Bool
 collatableDesc td = case td of

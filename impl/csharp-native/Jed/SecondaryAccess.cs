@@ -25,7 +25,11 @@ internal sealed record SecondaryAccess(CatalogIndex Index, StorageTree Tree, Tab
             if (bound is null && context.SingleRelation && partial is not null && keys.All(key => Steppable(key.Type))) bound = (new TableScan(), null, 0);
             if (bound is null) continue;
             var tree = context.Database.IndexTree(index, context.Pending, context.Snapshot);
-            var count = bound.Value.Scan.Empty ? 0 : Estimate.Rows(table, context.Catalog, bound.Value.Predicate);
+            // A mixed-width float comparison estimates the key at its declared width.
+            // The runtime probe still returns no keys for a non-representable equality.
+            var estimateEmpty = bound.Value.Scan.Empty && !(bound.Value.Predicate is { Op: "=", Args.Length: 2 } eq &&
+                eq.Args.All(arg => arg.Type.IsFloat()) && eq.Args[0].Type != eq.Args[1].Type);
+            var count = estimateEmpty ? 0 : Estimate.Rows(table, context.Catalog, bound.Value.Predicate);
             var accessPredicate = PartialPredicate(bound.Value.Predicate, partial);
             if (partial is not null && !bound.Value.Scan.Empty) count = Estimate.Rows(table, context.Catalog, accessPredicate);
             if (index.Unique && bound.Value.Equalities == keys.Length) count = Math.Min(count, 1);

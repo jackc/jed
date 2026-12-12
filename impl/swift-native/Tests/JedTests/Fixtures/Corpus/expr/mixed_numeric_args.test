@@ -1,9 +1,10 @@
 # Mixed numeric arguments to the two-argument math functions power / pow / log(b, x) / atan2. A
 # pair that matches no row is resolved by the argument-coercion pass (spec/design/arg-coercion.md):
 # an integer facing a decimal takes the decimal overload (PostgreSQL's implicit int → numeric), and
-# an integer or decimal LITERAL facing a float adapts to that float (PostgreSQL's numeric constant →
-# float8). A VALUE never becomes a float (float.md §6). width_bucket's float form adapts its literal
-# bounds the same way, in its own resolver. PostgreSQL-oracle-checked.
+# an integer or decimal facing a float takes the float overload — a LITERAL adapts to that float
+# (PostgreSQL's numeric constant → float8), a VALUE takes its implicit cast to f64 (float.md §6).
+# width_bucket's float form converts its bounds the same way, in its own resolver.
+# PostgreSQL-oracle-checked.
 # requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.select_no_from, query.where_eq, types.i32, types.i64, types.decimal, types.f32, types.f64, expr.numeric_transcendental, func.mixed_numeric_args, func.arg_coercion
 
 statement ok
@@ -105,9 +106,13 @@ SELECT width_bucket(5, 0.0::f64, 10.0, 5)
 ----
 3
 
-# --- still unresolved: a float VALUE never meets an integer or decimal value -------------------
-statement error 42883
+# --- a float value beside an integer or decimal value: the integer or decimal is cast to f64 ------
+query R nosort
 SELECT power(f, i) FROM mn WHERE id = 1
+----
+8
 
-statement error 42883
+query I nosort
 SELECT width_bucket(f, i, 10, 5) FROM mn WHERE id = 1
+----
+0

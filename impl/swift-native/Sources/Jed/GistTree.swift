@@ -83,9 +83,10 @@ internal struct GistTree: Sendable {
     static let maximumDepth = 256
     let opclasses: [GistOpclass]
     let root: GistNode?
+    var source: GistPageSource?
     var count: Int { root?.recordCount ?? 0 }
     var nodeCount: Int { root?.nodeCount ?? 0 }
-    var isEmpty: Bool { root == nil }
+    var isEmpty: Bool { root == nil && source == nil }
 
     static func entryLess(_ a: GistEntry, _ b: GistEntry, ops: [GistOpclass]) throws -> Bool {
         let order = try GistTuple.compare(a.bound, b.bound, ops: ops)
@@ -182,7 +183,6 @@ internal struct GistTree: Sendable {
         // The resident empty root has no durable page, but searching it is one
         // logical visit in the frozen cost contract. Empty-overlap and NULL
         // probes are eliminated by the caller before this descent.
-        guard let root else { return GistSearchResult(storageKeys: [], nodesVisited: 1, interiorsVisited: 0, requiresFullScan: false) }
         var keys: [[UInt8]] = [], nodes = 0, interiors = 0
         func matches(_ bound: [GistBound], leaf: Bool) throws -> Bool {
             for index in opclasses.indices where !unconstrained[index] {
@@ -190,6 +190,8 @@ internal struct GistTree: Sendable {
             }
             return true
         }
+        if let source { return try source.search(ops: opclasses, meter: meter, matches: matches) }
+        guard let root else { return GistSearchResult(storageKeys: [], nodesVisited: 1, interiorsVisited: 0, requiresFullScan: false) }
         func visit(_ node: GistNode) throws {
             try meter?.pollStep()
             nodes += 1

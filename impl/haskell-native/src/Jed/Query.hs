@@ -1255,7 +1255,7 @@ resolveAssignment' r syntax target = do
 -- assignment or implicit cast; any other pair is 42804.
 hostAssignment :: Resolver -> Expression -> SqlType -> IO (Maybe Expression)
 hostAssignment r src target
-  | not (hostish target || hostish st) && not registered = pure Nothing
+  | not (hostish target || hostish st) = pure Nothing
   | tKind st == KUnknown = pure Nothing
   | withoutModifiers st == withoutModifiers target = pure Nothing
   | Just c <- hostCastBetween (hostRegistry r) (base st) (base target), hcContext c /= CcExplicit, tKind st /= KArray = Just <$> hostCall r (hcFunc c) [src]
@@ -1276,25 +1276,17 @@ hostAssignment r src target
     st = exType src
     base t = if tKind t == KArray then fromMaybe tUnknown (tElement t) else t
     hostish t = isHost (base t)
-    -- a cast a host registered between two built-in types (host-types.md §5.2)
-    registered = withoutModifiers (base st) /= withoutModifiers (base target) && maybe False ((/= CcExplicit) . hcContext) (hostCastBetween (hostRegistry r) (base st) (base target))
 
 plainAssignment :: Resolver -> Expression -> SqlType -> IO Expression
 plainAssignment _ src target = do
   let st = exType src
   when (isComposite target && tKind st == KRecord) $ throwIO (sqlError "42846" "cannot cast type record")
-  when ((tKind target == KArray && tKind st == KArray || tKind target == KRange && tKind st == KRange) && withoutModifiers st /= withoutModifiers target && st /= target) $
-    throwIO (typeMismatch ("column is of type " ++ typeName target ++ " but expression is of type " ++ typeName st))
-  unless
-    ( tKind st == KUnknown
-        || withoutModifiers st == withoutModifiers target
-        || (isInteger st && isInteger target)
-        || (isInteger st && tKind target == KDecimal)
-        || (tKind st == KF32 && tKind target == KF64)
-        || (tKind st == KJsonb && tKind target == KJson)
-        || (tKind st `elem` [KText, KBpchar] && tKind target `elem` [KText, KBpchar])
-        || tKind st == tKind target
-    )
+  let accepts a b
+        | tKind a == KUnknown || withoutModifiers a == withoutModifiers b = True
+        | tKind a == KArray && tKind b == KArray, Just x <- tElement a, Just y <- tElement b = accepts x y
+        | isComposite a || isComposite b || tKind a `elem` [KEnum, KRange] = False
+        | otherwise = any (\(f, t, mode, _, _) -> f == kindId (tKind a) && t == kindId (tKind b) && mode /= "explicit") castFacts
+  unless (accepts st target)
     $ throwIO (typeMismatch ("column is of type " ++ typeName target ++ " but expression is of type " ++ typeName st))
   pure
     (mkExpr target $ \m -> do
@@ -1308,28 +1300,6 @@ isRowOrLit e = case e of
   Lit _ _ -> True
   Param _ -> True
   _ -> False
-
--- | The assignment coercion of one value: a length-limited text type raises 22001 unless the
--- excess is spaces (a bpchar pads), and an array's element typmod applies to each element
--- (array.md §13).
-assignValue :: SqlType -> Value -> IO Value
-assignValue target v0 = do
-  -- bpchar → text strips its padding (bpchar.md §6)
-  let v = if tKind (vType v0) == KBpchar && tKind target == KText && not (isNull v0) then vText (cmpText v0) else v0
-  case vDatum v of
-    DText s | tKind target == KBpchar -> Value target . DText <$> throwR (assignBpchar (tMaxLength target) s)
-    DText s | tKind target == KText && tMaxLength target >= 0 && length s > tMaxLength target -> do
-      let (keep, rest) = splitAt (tMaxLength target) s
-      unless (all (== ' ') rest) $ throwIO (sqlError "22001" ("value too long for type character varying(" ++ show (tMaxLength target) ++ ")"))
-      pure (Value target (DText keep))
-    DArray a
-      | tKind target == KArray
-      , Just et <- tElement target
-      , tKind et `elem` [KText, KBpchar]
-      , tMaxLength et >= 0 -> do
-          es <- mapM (\e -> if isNull e then pure (nullOf et) else assignValue et e) (arrElems a)
-          pure (Value target (DArray a {arrElems = es}))
-    _ -> castValue Nothing v target
 
 -- Relations --------------------------------------------------------------------------------------
 
@@ -1992,6 +1962,7 @@ flattenFrom (f : fs) = do
 -- sibling column (an implicitly LATERAL call).
 planSrf :: Resolver -> FuncCall -> Maybe Name -> [Name] -> [ColumnDef] -> IO (Rel, Bool)
 planSrf r fc alias cols defs = do
+  when (fStar fc) $ () <$ resolve r (Call fc) Nothing
   let fname = fName fc
       recordFn = fname `elem` ["json_to_record", "jsonb_to_record", "json_to_recordset", "jsonb_to_recordset"]
       populateFn = fname `elem` ["json_populate_record", "jsonb_populate_record", "json_populate_recordset", "jsonb_populate_recordset"]
@@ -3936,7 +3907,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
       throwIO (sqlError "42803" "aggregate function calls cannot contain window function calls")
     _ -> pure ()
   specs <- forM aggList $ \case
-    Call f | fWithinGroup f || fName f `elem` osaNames -> do
+    Call f | (fWithinGroup f && fName f `elem` hypotheticalNames) || fName f `elem` osaNames -> do
       -- an ordered-set / hypothetical-set aggregate (aggregates.md §13, §17–§19): the WITHIN
       -- GROUP keys are the per-row operand, buffered and sorted; the direct arguments resolve in
       -- the grouped context, once per group
@@ -3970,7 +3941,10 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         _ | name `elem` ["rank", "dense_rank"] -> pure tI64
         _ -> pure tF64
       pure (AggSpec name Nothing False filt t Nothing keys)
-    Call f -> do
+    Call original -> do
+      let f = if fWithinGroup original
+                then original {fArgs = fArgs original ++ map oExpr (fOrder original), fOrder = [], fWithinGroup = False, fStar = False}
+                else original
       forM_ (fArgs f) $ \a -> unless (null (collectAggregatesWith (hostAggs ctx) a)) $ throwIO (sqlError "42803" "aggregate function calls cannot be nested")
       (arg, extra) <-
         if fStar f
@@ -3979,6 +3953,9 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
             pure (Nothing, Nothing)
           else case fArgs f of
             [a] | fName f /= "string_agg" && not (isObjectAgg (fName f)) && fName f `notElem` statTwo -> do
+              let untyped = isNullLit a || case unwrap a of Param _ -> True; _ -> False
+              when (untyped && fName f `elem` (["sum", "avg", "array_agg"] ++ statOne ++ bitAggs)) $
+                throwIO (sqlError "42725" ("function " ++ fName f ++ "(unknown) is not unique"))
               -- an unknown argument of a host aggregate's name takes its one slot type (§4.2.3)
               let hostSlots = [head (haArgs h) | h <- hrAggs (envHost (mEnv (qcMeter ctx))), haName h == fName f, length (haArgs h) == 1]
               e <- case hostSlots of
@@ -4001,8 +3978,11 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                 throwIO (undefinedFunction ("function string_agg(" ++ typeName (exType e) ++ ", " ++ typeName (exType de) ++ ") does not exist"))
               pure (Just e, Just de)
             [y, x] | fName f `elem` statTwo -> do
-              ye <- resolve r y Nothing >>= textIfUnknown r y
-              xe <- resolve r x Nothing >>= textIfUnknown r x
+              let doubleArg a = do
+                    e <- resolve r a (Just tF64)
+                    if isNumeric (exType e) && tKind (exType e) /= KF64 then widenFloat r e else pure e
+              ye <- doubleArg y
+              xe <- doubleArg x
               let numericT t = isInteger t || isFloat t || tKind t == KDecimal
               unless (numericT (exType ye) && numericT (exType xe)) $ throwIO (undefinedFunction ("function " ++ fName f ++ "(" ++ typeName (exType ye) ++ ", " ++ typeName (exType xe) ++ ") does not exist"))
               pure (Just ye, Just xe)
@@ -4010,13 +3990,14 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
               ke <- resolve r k Nothing >>= textIfUnknown r k
               ve <- resolve r v Nothing >>= textIfUnknown r v
               pure (Just ke, Just ve)
-            [] | fName f == "count" -> throwIO (undefinedFunction "function count() does not exist")
+            [] | fName f == "count" -> throwIO (sqlError "42809" "count must be called with *")
             _ -> throwIO (undefinedFunction ("function " ++ fName f ++ " does not exist"))
       filt <- forM (fFilter f) $ \fe -> do
         e <- resolve r fe (Just tBool)
         when (exType e /= tBool) $ throwIO (typeMismatch "argument of FILTER must be type boolean")
         pure e
       (specName, t) <- maybe (pure (fName f, tI64)) (\a -> resolveAggType (qcMeter ctx) (fName f) (exType a)) arg
+      when (fWithinGroup original) $ throwIO (sqlError "42809" (fName f ++ " is not an ordered-set aggregate"))
       -- DISTINCT compares the argument values, so its type needs an equality operator
       when (fDistinct f) $ forM_ arg $ \a -> either throwIO pure (requireComparable (exType a))
       when (fDistinct f) $ forM_ (fOrder f) $ \o ->
@@ -4502,12 +4483,17 @@ planValuesRel ctx rows = do
   exprs0 <- forM rows $ \row -> forM row $ \e -> case e of
     Default -> throwIO (syntaxError "DEFAULT is not allowed in this context")
     _ -> resolve r e Nothing
-  -- bare string literals take the type the other rows choose when it adapts (types.md §5)
+  -- A bare parameter's supplied value is not evidence for the column type.
+  -- Infer from the other rows before binding it. Host registrations do not
+  -- provide this hint (builtin-registration.md §3.6 item 5).
   types0 <- forM [0 .. width - 1] $ \c -> do
-    let others = [exType (es !! c) | (row, es) <- zip rows exprs0, not (isBareString (row !! c))]
-        hasLit = any (\row -> isBareString (row !! c)) rows
+    let cells = [(row !! c, exType (es !! c)) | (row, es) <- zip rows exprs0]
+        others = [t | (syn, t) <- cells, not (isBareString syn || isParamSyntax syn)]
+        hasLit = any (isBareString . fst) cells
     case foldl (\acc t -> acc >>= \x -> common x t) (Right tUnknown) others of
-      Right h | hasLit && literalAdapts h -> pure h
+      Right h | tKind h /= KUnknown
+              , not (isHost h && any (isParamSyntax . fst) cells)
+              , not hasLit || literalAdapts h -> pure h
       _ -> either throwIO pure (foldl (\acc row -> acc >>= \t -> common t (exType (row !! c))) (Right tUnknown) exprs0)
   -- a column keeps the typmod every row has, else none (create-table-as.md §2)
   let modOf t = (tPrecision t, tScale t, tMaxLength t)
@@ -4515,7 +4501,7 @@ planValuesRel ctx rows = do
       stripMod t = t {tPrecision = -1, tScale = -1, tMaxLength = -1}
       types = [if tKind t == KUnknown then tText else if agreed c t then t else stripMod t | (c, t) <- zip [0 ..] types0]
   exprs <- forM (zip rows exprs0) $ \(row, es) -> forM (zip3 [0 ..] row es) $ \(c, syn, e) ->
-    if isNullLit syn || (isAdaptable syn && exType e /= types !! c)
+    if isNullLit syn || (isParamSyntax syn && not (isHost (types !! c))) || (isAdaptable syn && exType e /= types !! c)
       then resolve r syn (Just (types !! c))
       else pure e
   -- a VALUES relation materializes every row (each row's expressions and row_produced), then
@@ -4784,8 +4770,11 @@ resolveWindow sel r call = case call of
     when (fWithinGroup f || name `elem` osaNames) $
       throwIO (featureNotSupported (name ++ " is not supported as a window function"))
     let hostNames = maybe [] (hostAggNames . envHost . mEnv) (rMeter r)
-    unless (name `elem` windowFunctions || name `elem` aggregateNames || name `elem` hostNames) $
-      throwIO (sqlError "42P20" ("OVER specified, but " ++ name ++ " is not a window function nor an aggregate function"))
+    when (name `elem` windowFunctions && not (windowArity name (length (fArgs f)))) $
+      throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+    unless (name `elem` windowFunctions || name `elem` aggregateNames || name `elem` hostNames) $ do
+      _ <- resolve r (Call f) Nothing
+      throwIO (sqlError "42809" ("OVER specified, but " ++ name ++ " is not a window function nor an aggregate function"))
     -- a window key may not reference an enclosing query's column (deferred, 0A000)
     outerBefore <- readIORef (rOuterReference r)
     writeIORef (rOuterReference r) False
@@ -4847,7 +4836,7 @@ resolveWindow sel r call = case call of
       if name `elem` aggregateNames || name `elem` hostNames
         then do
           (arg, extra) <- case (fStar f, args) of
-            (True, _) -> pure (Nothing, Nothing)
+            (True, _) | name == "count" -> pure (Nothing, Nothing)
             (_, [a]) -> pure (Just a, Nothing)
             (_, [a, d]) -> pure (Just a, Just d)
             _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))

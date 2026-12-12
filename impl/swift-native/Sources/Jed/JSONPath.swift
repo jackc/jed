@@ -37,6 +37,15 @@ internal struct JSONPathProgram {
     let strict: Bool
     let text: SQLText
 
+    /// Stored text is parsed once for structural validity. Preserve its bytes
+    /// and leave compilation under the session's casing table to evaluation.
+    static func storedText(_ text: SQLText) throws -> SQLText {
+        var parser = JSONPathParser(text: text, meter: nil, regexCompiler: JSONPathFunctions.regex)
+        do { _ = try parser.parse() }
+        catch { throw JedError.corruption("invalid stored jsonpath value") }
+        return text
+    }
+
     static func compile(_ text: SQLText, meter: CostMeter? = nil,
                         regexCompiler: JSONPathRegexCompiler? = nil) throws -> JSONPathProgram {
         meter?.charge(Int64(text.utf8.count)); try meter?.checkpoint()

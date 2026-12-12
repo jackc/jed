@@ -186,8 +186,8 @@ statement error 22P02
 SELECT id FROM t WHERE id = 'not-a-uuid'
 
 # --- type errors: uuid is its own family -------------------------------------------------
-# uuid vs a non-uuid operand is NOT comparable: 42804 (like text = int)
-statement error 42804
+# uuid vs a non-uuid operand is NOT comparable: no operator, 42883 (like text = int)
+statement error 42883
 SELECT id FROM t WHERE id = 1
 
 # an integer literal into a uuid column is a type error: 42804

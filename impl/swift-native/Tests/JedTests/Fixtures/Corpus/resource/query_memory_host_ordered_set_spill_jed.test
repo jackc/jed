@@ -1,0 +1,36 @@
+# A host ordered-set aggregate's WITHIN GROUP sort spills (extensibility.md §4.2.11, memory.md
+# §6.6): on a file-backed database the grouped aggregation takes the bounded-spill lane, spooling each
+# group's rows and sorting them through the external sorter, as an in-aggregate ORDER BY does, so a
+# one-byte budget still completes over groups far larger than it. The in-memory pass is skipped: an
+# in-memory database never spills (query_memory_host_ordered_set_jed.test pins its peaks). A
+# jed-specific resource contract over the layouts extension, not oracle-checked.
+# skip: memory — an in-memory database has no scratch target, so its structures never spill
+# requires: host.types, host.aggregates, host.aggregate_extras, host.ordered_set_aggregates, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.aggregates, query.group_by, query.order_by, types.i32, types.i64, types.f64, types.text, resource.query_memory
+# load-extension: layouts
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, x i64, pad text)
+
+statement ok
+INSERT INTO t SELECT n, n % 3, (n * 37) % 1000, repeat('p', 40 + n % 13) FROM generate_series(1, 900) n
+
+# max_query_memory_bytes: 1
+query IIIII nosort
+SELECT g, sorted_first() WITHIN GROUP (ORDER BY x), sorted_first() WITHIN GROUP (ORDER BY x DESC), pct_disc(0.5) WITHIN GROUP (ORDER BY x), length(sorted_first() WITHIN GROUP (ORDER BY pad DESC))
+FROM t GROUP BY g ORDER BY g
+----
+0
+78
+999
+537
+52
+1
+4
+925
+463
+52
+2
+41
+962
+500
+52

@@ -2,7 +2,7 @@
 # the CREATE TABLE surface and its admission errors, and the ALTER TABLE forms (ADD COLUMN backfill,
 # DROP EXPRESSION, SET/DROP DEFAULT, RENAME / ALTER TYPE / DROP of a referenced column). Write
 # behavior is dml/generated_column.test. PostgreSQL-oracle-checked.
-# requires: ddl.generated_column, ddl.create_table, ddl.alter_table, ddl.check, ddl.not_null, ddl.primary_key, ddl.unique, ddl.foreign_key, ddl.foreign_key, dml.insert, dml.insert_column_list, dml.update, query.select, query.order_by, types.i32, types.i64, types.text, types.decimal, types.varchar_length
+# requires: ddl.generated_column, ddl.create_table, ddl.alter_table, ddl.check, ddl.not_null, ddl.primary_key, ddl.unique, ddl.foreign_key, ddl.foreign_key, dml.insert, dml.insert_column_list, dml.update, query.select, query.order_by, types.i32, types.i64, types.text, types.decimal, types.varchar_length, types.jsonb
 
 # --- the basic shape: computed on INSERT ----------------------------------------------------------
 
@@ -75,6 +75,10 @@ CREATE TABLE e (a int, b int GENERATED ALWAYS AS (row_number() OVER ()) STORED)
 # a set-returning function is 0A000
 statement error 0A000
 CREATE TABLE e (a int, b int GENERATED ALWAYS AS (generate_series(1, a)) STORED)
+
+# so is one resolved by hand (catalog.toml hand_resolved_set_returning)
+statement error 0A000
+CREATE TABLE e (a jsonb, b jsonb GENERATED ALWAYS AS (jsonb_path_query_tz(a, '$')) STORED)
 
 # an unknown column is 42703
 statement error 42703

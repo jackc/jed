@@ -92,6 +92,8 @@ internal struct GinOpclass: Sendable {
             default: throw JedError("0A000", "GIN array element type is not supported")
             }
             self.elementType = elementType
+        case .host(let host) where host.layoutClass == .jsonb:
+            throw JedError("0A000", "GIN jsonb_ops over a host class is unsupported")
         default: throw JedError("42704", "type \(type.type.name) has no default GIN operator class")
         }
     }

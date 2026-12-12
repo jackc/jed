@@ -6,8 +6,9 @@ OpenSSL extension, and page CRC32 uses stdlib Zlib, both explicitly approved uti
 dependencies; all database algorithms remain Ruby. The existing `impl/ruby` package
 remains the Rust binding.
 
-**This frozen experiment is not a supported core.** It implements the SQL, storage
-and host surface of its recorded source revision. The [experiment report](REPORT.md)
+**This frozen experiment is not a supported core.** The
+[December 12 refresh](PARITY_UPDATE_2026-12-12.md) targets `75c6c26fe` and format
+v91 with partial SQL and host coverage. The [experiment report](REPORT.md)
 records conformance, interoperability, resource limits and benchmark measurements.
 The [final benchmark summary](FINAL_BENCHMARKS.md) records the experiment's endpoint.
 Raw evidence and run-specific drivers remain on the [original archive branch](../../bench/ruby-native/ARCHIVE.md);

@@ -4,6 +4,8 @@ module Jed.Lexer
   ( Token (..)
   , Kind (..)
   , scan
+  , operatorSymbol
+  , isGenericOp
   , isSym
   , isWord
   ) where
@@ -64,11 +66,30 @@ isLetter c = isAsciiLower c || isAsciiUpper c || c == '_'
 identChar :: Char -> Bool
 identChar c = isLetter c || isDigit c || c == '$' || ord c >= 128
 
-symbols :: [String]
-symbols =
-  [ "<<=", ">>=", "-|-", "->>", "#>>", "!~*", "::", "<=", ">=", "<>", "!=", "||", "=>", "<<", ">>", "!~", "~*"
-  , "@>", "<@", "&&", "&<", "&>", "->", "#>", "#-", "?|", "?&", "@?", "@@"
-  ]
+-- grammar.md §4: the parser gives ranked symbols their own precedence.
+operatorChar :: Char -> Bool
+operatorChar c = c `elem` ("~!@#^&|`?+-*/%<>=" :: String)
+
+isGenericOp :: Token -> Bool
+isGenericOp (Token TSym op@(c : _) _) =
+  operatorChar c && op `notElem` ["+", "-", "*", "/", "%", "^", "=", "<>", "<", ">", "<=", ">=", "=>"]
+isGenericOp _ = False
+
+-- Stop at comments. Remember the last position that would survive stripping
+-- trailing signs, so a long run needs no allocation or repeated rescans.
+operatorSymbol :: String -> Bool
+operatorSymbol s = s /= "=>" && not (null s) && length s <= 63 && operatorLength s == length s
+
+operatorLength :: String -> Int
+operatorLength = go 0 0 False
+  where
+    go _ end _ ('-' : '-' : _) = end
+    go _ end _ ('/' : '*' : _) = end
+    go n end keep (c : rest) | operatorChar c =
+      let keep' = keep || c `elem` ("~!@#^&|`?%" :: String)
+          end' = if n == 0 || keep' || (c /= '+' && c /= '-') then n + 1 else end
+       in end' `seq` go (n + 1) end' keep' rest
+    go _ end _ _ = end
 
 next :: Int -> String -> Result (Token, Int, String)
 next pos s = case s of
@@ -93,12 +114,14 @@ next pos s = case s of
          in do
               nm <- checkName w
               Right (Token TWord (map foldAscii nm) pos, pos + length w, rest)
-  _ -> case [sym | sym <- symbols, take (length sym) s == sym] of
-    (sym : _) -> Right (Token TSym (if sym == "!=" then "<>" else sym) pos, pos + length sym, drop (length sym) s)
-    [] -> case s of
-      (c : rest) | c `elem` ("+-*/%=<>()[],;.^&|#~:?!@" :: String) ->
-        if c == '!' then Left (syntaxError "syntax error at or near \"!\"") else Right (Token TSym [c] pos, pos + 1, rest)
-      _ -> Left (syntaxError ("syntax error at or near position " ++ show (pos + 1)))
+  (':' : ':' : rest) -> Right (Token TSym "::" pos, pos + 2, rest)
+  (c : _) | operatorChar c ->
+    let n = operatorLength s
+        sym = take n s
+     in if n > 63 then Left (syntaxError "operator too long")
+          else Right (Token TSym (if sym == "!=" then "<>" else sym) pos, pos + n, drop n s)
+  (c : rest) | c `elem` ("()[],;.:" :: String) -> Right (Token TSym [c] pos, pos + 1, rest)
+  _ -> Left (syntaxError ("syntax error at or near position " ++ show (pos + 1)))
 
 foldAscii :: Char -> Char
 foldAscii c = if isAsciiUpper c then toLower c else c
@@ -159,6 +182,11 @@ breakOn delim = go []
           [] -> Nothing
           (c : r) -> go (c : acc) r
 
+magnitude :: String -> Kind
+magnitude ds
+  | length ds > 19 || (length ds == 19 && ds > "9223372036854775808") = TDecimal
+  | otherwise = TInteger
+
 number :: Int -> String -> Result (Token, Int, String)
 number pos s = case s of
   ('0' : p : r) | p `elem` ("xXoObB" :: String) -> do
@@ -170,7 +198,7 @@ number pos s = case s of
       (c : _) | identChar c -> Left (syntaxError (radixName radix))
       _ -> do
         let v = foldl (\a c -> a * toInteger radix + toInteger (digitToInt c)) 0 ds
-        Right (Token TInteger (show v) pos, pos + 2 + lead + consumedLen r1 rest, rest)
+        Right (Token (magnitude (show v)) (show v) pos, pos + 2 + lead + consumedLen r1 rest, rest)
   _ -> do
     (intDs, r1) <- if take 1 s == "." then Right ("", s) else digitsRun 10 True s
     (fracPart, r2) <- case r1 of
@@ -196,7 +224,7 @@ number pos s = case s of
       _ -> pure ()
     let n = length s - length r3
     case (fracPart, expPart) of
-      (Nothing, Nothing) -> Right (Token TInteger (stripZeros intDs) pos, pos + n, r3)
+      (Nothing, Nothing) -> let ds = stripZeros intDs in Right (Token (magnitude ds) ds pos, pos + n, r3)
       _ ->
         let txt = intDs ++ maybe "" ('.' :) fracPart ++ maybe "" ('e' :) expPart
          in Right (Token TDecimal txt pos, pos + n, r3)

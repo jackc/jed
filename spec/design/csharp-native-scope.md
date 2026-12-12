@@ -1,5 +1,34 @@
 # C# experiment scope and acceptance
 
+## Partial refresh on 2026-12-12
+
+The target is `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8` (format v91, 1,055 SQL files).
+The [verification record](../../impl/csharp-native/VERIFICATION.md) tracks measured coverage.
+
+- [Format](../fileformat/format.md) support includes catalog groups 11–14, expression keys,
+  host component identities, stored dependency roles, extended class codes and decimal typmods.
+  A definition can survive catalog rewriting even when execution cannot bind it.
+- [GiST](gist.md) reads committed pages on demand. Updates preserve slot order on ties,
+  meter visits and scratch, and reuse unchanged pages. Bulk construction still stages the
+  tree. Host predicate probes and index nested loops include exact rechecks. Host distance
+  ordering still needs the nearest-neighbor scan, planner and cost model.
+- [Host types](host-types.md) now include engine codecs, integer and named GiST classes,
+  stored range checks, prefix operators, component scopes and call context. The `tiers`
+  extension exercises component order. The `layouts` extension covers a subset of the new
+  registrations. SQL definition DDL and binding, kernel registration, generic signatures,
+  graded host casts, host GIN, ordered-set, window and set-returning functions remain open.
+- Expression work covers numeric literal widths, implicit float conversions, interval scaling,
+  operator lexing, immutable call folding, and regular expression error timing.
+  [ALTER](alter.md) and [composite input](composite.md) apply assignment length checks to
+  character values and array elements. Scalar functions in FROM yield one row, including
+  for NULL results. Array bounds are parsed as annotations. Record comparisons check
+  corresponding field types before GIN planning. Stored [jsonpath](jsonpath.md) bodies
+  preserve the original text after a structural syntax and nesting check.
+- The latest SQL gaps include domain output declarations, domain record fields, ordered
+  DISTINCT ON limit planning and ARRAY subqueries. The full conformance gate remains open.
+
+The following sections record previous revisions.
+
 ## Sync to master (2026-12-08)
 
 Target: `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, **format v75**. The pinned corpus is

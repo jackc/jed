@@ -21,7 +21,7 @@ internal static class VariadicResolve
         }
         if (arrayForm && args[^1].Type.Kind != SqlKind.Array) throw Errors.Type("VARIADIC requires an array");
         var type = name is "num_nulls" or "num_nonnulls" ? SqlType.I32 : SqlType.Text;
-        var fact = FunctionCatalog.Facts.Single(function => function.Name == name);
+        var fact = FunctionCatalog.Facts.Single(function => function.Name == name && function.Variadic);
         result = new("call", type, default, args, name, Function: fact, ArrayArguments: arrayForm); return true;
     }
 }

@@ -1,0 +1,111 @@
+# Opt-in text modifiers for a host type using bytea_io (host-types.md §2.5).
+# requires: host.types, host.typmods, host.text_typmods, host.type_codecs, ddl.create_table, ddl.alter_table, ddl.check, ddl.primary_key, ddl.column_default, ddl.view, dml.insert, query.select, query.select_no_from, query.order_by, query.where_eq, types.i32, types.text, types.array, introspect.columns, expr.array_subscript, cast.explicit, cast.string_literal
+# load-extension: layouts
+
+# Fold unquoted names, keep quoted case and normalize integers in either slot.
+query TTT nosort
+SELECT shape(PoInT,-012) 'abcd', '1234'::shape(00123), CAST('Case' AS shape(1,"Case"))
+----
+\x6162
+\x3132
+\x4361
+
+# Preserve the signed endpoint and reject the positive magnitude before calling the reader.
+query T nosort
+SELECT 'abc'::shape(Point,-9223372036854775808)
+----
+\x6162
+
+statement error 22003
+SELECT 'abc'::shape(Point,9223372036854775808)
+
+statement error 22003
+SELECT 'abc'::bounded(9223372036854775808)
+
+statement ok
+CREATE TABLE shapes (id i32 PRIMARY KEY, a shape(Point,-12), b shape(1,"Case")[], c shape(123) DEFAULT shape(1,"Case") 'abcd')
+
+statement ok
+INSERT INTO shapes (id,a,b) VALUES (1,'xy','{cd,ef}')
+
+statement error 22001
+INSERT INTO shapes (id,a) VALUES (2,'xyz')
+
+statement error 22001
+INSERT INTO shapes (id,b) VALUES (2,'{xyz}')
+
+query T nosort
+SELECT type FROM jed_columns WHERE table_name = 'shapes' ORDER BY ordinal
+----
+i32
+shape(point,-12)
+shape(point,-12)[]
+shape(point,-12)
+
+statement ok
+CREATE VIEW typed AS SELECT a, b[2] AS part, c, 'abc'::shape(1,"Case") AS cut FROM shapes
+
+query TTTT nosort
+SELECT * FROM typed
+----
+\x7879
+\x6566
+\x6162
+\x6162
+
+statement error 22023
+SELECT shape("Point",-12) 'abc'
+
+statement error 22023
+SELECT 'abc'::shape(1,Case)
+
+statement error 22023
+SELECT 'abc'::shape("point,-12")
+
+statement error 42601
+SELECT 'abc'::shape('point',-12)
+
+statement error 42601
+SELECT 'abc'::shape(point,-12,3)
+
+statement error 42601
+SELECT 'abc'::shape(point())
+
+statement error 42601
+SELECT 'abc'::shape(1+1)
+
+statement error 42601
+SELECT 'abc'::bounded(point)
+
+statement error 42601
+SELECT rawbytes(point) 'abc'
+
+statement error 42601
+SELECT 'abc'::varchar(point)
+
+statement error 0A000
+SELECT 'abc'::opaque(point)
+
+statement error 42704
+SELECT 'abc'::unknown_host(point)
+
+# Renaming a column updates ordinary references but leaves type arguments untouched.
+statement ok
+CREATE TABLE renamed (point shape, CHECK (point = 'a'::shape(point,-12) AND point = shape(point,-12) 'a' AND point = CAST('a' AS shape(point,-12))))
+
+statement ok
+ALTER TABLE renamed RENAME COLUMN point TO val
+
+statement ok
+INSERT INTO renamed VALUES ('a')
+
+statement error 23514
+INSERT INTO renamed VALUES ('b')
+
+query T nosort
+SELECT val FROM renamed
+----
+\x61
+
+statement error 42601
+SELECT 'abc'::record(point)

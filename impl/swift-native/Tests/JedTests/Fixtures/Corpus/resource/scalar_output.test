@@ -58,7 +58,7 @@ SELECT array_cat(a, a) FROM t
 {1,2,1,2}
 
 # A NULL result charges nothing (array_cat of two NULLs is NULL).
-# cost: 4
+# cost: 3
 query T nosort
 SELECT array_cat(NULL::i32[], NULL::i32[]) FROM t
 ----
@@ -95,7 +95,7 @@ SELECT b || b FROM tb
 \x61626162
 
 # Constant operands are free.
-# cost: 2
+# cost: 1
 query T nosort
 SELECT bytea '\x6162' || bytea '\x6162'
 ----
@@ -143,7 +143,7 @@ SELECT s || s FROM t
 bananabanana
 
 # Constant operands are free.
-# cost: 2
+# cost: 1
 query T nosort
 SELECT 'ab' || 'cd'
 ----
@@ -180,7 +180,7 @@ SELECT overlay(s PLACING 'XY' FROM 2) FROM t
 bXYana
 
 # Constant operands are free.
-# cost: 2
+# cost: 1
 query T nosort
 SELECT overlay('banana' PLACING 'XY' FROM 2)
 ----

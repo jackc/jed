@@ -9,15 +9,16 @@ require_relative "paged_rows"
 require_relative "stored_value"
 require_relative "crypto"
 require_relative "type_directory"
+require_relative "jsonpath"
 
 module JedNative
-  # Experimental v56 codec. Adapted from the independently handwritten Ruby
+  # Experimental v91 codec. Adapted from the independently handwritten Ruby
   # format verifier; the verifier remains separate and is never loaded here.
   # Instances hold their own composite catalog and decode reachability state.
   class FileFormat
     include PersistentTrees
     MAGIC = "JEDB".b
-    VERSION = 75
+    VERSION = 91
     PAGE_HEADER = 16 # v7: the 12-byte v6 header (page_type/item_count/next_page) + a 4-byte per-page crc32 at offset 12
     ROOT_PAGE = 2  # the catalog root of a *fresh empty* db; relocatable thereafter (meta.root_page)
     TXID = 1
@@ -53,6 +54,7 @@ module JedNative
     # types its references name; while one is decoded, @read_dir holds its group-10 entries in index
     # order. A reference to a preloaded type is scalar_ref; `m` carries the member's typmod fields.
     def scalar_ref(type, m = {})
+      type = type.storage_type if type.is_a?(HostSignatureName)
       host = type.is_a?(HostStandIn) ? type.host : (m.is_a?(Hash) && m[:host])
       return host_ref(host) if host
       id = TypeDirectory::PRELOADED.fetch(type) { raise "no preloaded type #{type}" }
@@ -101,7 +103,10 @@ module JedNative
 
       slot[:used] = true
       slot[:typmods] << typmod if typmod >= 0
-      return [HostStandIn.from_slot(slot, typmod), TypeDirectory::NO_TYPMOD, slot, pos] unless slot[:preloaded] || slot[:component].empty?
+      unless slot[:preloaded] || slot[:component].empty?
+        tm = slot[:flags].anybits?(0x80) ? TypeDirectory.unpack_typmod('decimal', typmod) : TypeDirectory::NO_TYPMOD
+        return [HostStandIn.from_slot(slot, typmod), tm, slot, pos]
+      end
       if slot[:preloaded]
         return [slot[:name], TypeDirectory.unpack_typmod(slot[:name], typmod), slot, pos]
       end
@@ -884,6 +889,46 @@ module JedNative
       end
     end
 
+    def index_key_type(columns, col)
+      col.is_a?(Hash) ? col.fetch(:type) : columns.fetch(col).fetch(:type)
+    end
+
+    def index_opclass_deps(table, index)
+      return index[:opclass_deps] if index[:opclass_deps]
+      return [] unless index[:kind] == "gist"
+      index[:cols].filter_map do |col|
+        type = index_key_type(table[:columns], col)
+        host = host_gist_column_type(type)
+        next unless host && host != :missing
+        { type: host.name, name: host.gist.name, component: host.component_id, version: host.version }
+      end
+    end
+
+    def read_opclass_deps(buf, pos, columns, cols, kind, present)
+      raise "operator class bindings on a B-tree" if present && kind.zero?
+      return [[], pos] if kind.zero?
+      keys = cols.filter_map do |col|
+        type = index_key_type(columns, col)
+        next unless type.is_a?(HostStandIn) && !type.end_with?("[]")
+        next unless kind == 1 || (kind == 2 && type.host[:ident][:flags].anybits?(TypeDirectory::HOST_FLAG_GIST))
+        type.host[:name]
+      end
+      raise "missing operator class bindings" unless present || keys.empty?
+      return [[], pos] unless present
+      raw, pos = take(buf, pos, 2)
+      count = raw.unpack1("n")
+      raise "invalid operator class count" if count.zero? || count != keys.size
+      deps = keys.map do |key|
+        type, slot, pos = read_plain_type_ref(buf, pos, "operator class")
+        name, pos = take_str(buf, pos)
+        component, pos = take_str(buf, pos)
+        raw, pos = take(buf, pos, 4)
+        raise "invalid operator class" if name.empty? || component.empty? || slot[:name] != key || slot[:preloaded]
+        { type: HostSignatureName.new(type), name: name, component: component, version: raw.unpack1("N") }
+      end
+      [deps, pos]
+    end
+
     def table_entry_bytes(table, root_data_page, index_roots, row_count)
       out = +"".b
       out << length16(table[:name]) << table[:name].b
@@ -909,6 +954,7 @@ module JedNative
           out << length16(c[:type]) << c[:type].b
           text = gtext || c[:default_expr]
           out << length16(text) << text.b if text
+          write_generated_deps(out, c) if gtext
           next
         end
         # An array column (v10): type_code 15, flags, then the element-type descriptor
@@ -927,6 +973,7 @@ module JedNative
           out << [aflags].pack("C")
           push_array_element_type(out, elem, c)
           out << length16(gtext) << gtext.b if gtext
+          write_generated_deps(out, c) if gtext
           out << length16(c[:collation]) << c[:collation].b if c[:collation]
           next
         end
@@ -940,6 +987,7 @@ module JedNative
           out << [(c[:not_null] ? 0b10 : 0) | (gtext ? 0b1000_1000 : 0) | (gtext && c[:virtual] ? 0b1 : 0)].pack("C")
           out << scalar_ref(relem)
           out << length16(gtext) << gtext.b if gtext
+          write_generated_deps(out, c) if gtext
           next
         end
         ref = scalar_ref(c[:type], c)
@@ -979,6 +1027,7 @@ module JedNative
         elsif has_default_expr
           text = gtext || c[:default_expr]
           out << length16(text) << text.b
+          write_generated_deps(out, c) if gtext
         end
         # The effective collation name (v17, flags bit6) — last in the per-column entry (collation.md §5).
         out << length16(c[:collation]) << c[:collation].b if c[:collation]
@@ -1025,12 +1074,23 @@ module JedNative
         timezone_deps = ix[:timezone_deps]
         has_timezone_deps = timezone_deps && (timezone_deps[:dynamic] || !timezone_deps[:zones].empty?)
         orders = index_orders(ix)
+        opclass_deps = index_opclass_deps(table, ix)
         has_key_options = orders.any? { |o| o != [false, false] }
         out << [(ix[:unique] ? 1 : 0) | (ix[:predicate] ? 2 : 0) | (host_deps.empty? ? 0 : 4) | (has_timezone_deps ? 8 : 0) |
-                (has_key_options ? 16 : 0) | (ix[:unique] && ix[:constraint] ? 32 : 0)].pack("C")
+                (has_key_options ? 16 : 0) | (ix[:unique] && ix[:constraint] ? 32 : 0) | (opclass_deps.empty? ? 0 : 64)].pack("C")
 
         # v13: index_kind byte (0 = btree, 1 = GIN); v20: 2 = GiST (gist.md §8).
         out << [{ "gin" => 1, "gist" => 2 }.fetch(ix[:kind], 0)].pack("C")
+        if ix[:kind] == "gist"
+          ix[:cols].grep(Hash).each do |key|
+            type = key.fetch(:type)
+            if (elem = range_elem(type))
+              out << 17 << scalar_ref(elem)
+            else
+              out << scalar_ref(type)
+            end
+          end
+        end
         # v56: a table definition entry carries no roots (they live in its table state entry). The
         # engine's internal round trip (`index_roots` given) still carries them here.
         out << pointer(index_roots[k]) if index_roots
@@ -1049,6 +1109,13 @@ module JedNative
         end
         # v46: one key-option byte per element (bit0 desc, bit1 nulls_first) — only when bit4 is set.
         orders.each { |desc, nf| out << [(desc ? 1 : 0) | (nf ? 2 : 0)].pack("C") } if has_key_options
+        unless opclass_deps.empty?
+          out << u16(opclass_deps.size)
+          opclass_deps.each do |dep|
+            out << scalar_ref(dep[:type]) << length16(dep[:name]) << dep[:name].b
+            out << length16(dep[:component]) << dep[:component].b << u32(dep[:version])
+          end
+        end
       end
       # Foreign keys (v11): count, then per FK the name, the local-column ordinals (into THIS table,
       # list order), the referenced table name, the referenced-column ordinals (into the PARENT
@@ -1076,8 +1143,13 @@ module JedNative
         out << length16(ex[:name]) << ex[:name].b
         out << length16(ex[:index]) << ex[:index].b
         out << u16(ex[:elements].size)
-        ex[:elements].each do |col, op|
-          out << u16(col) << [{ "&&" => 0, "=" => 1 }.fetch(op)].pack("C")
+        ex[:elements].each do |col, op, host_type|
+          out << u16(col)
+          if host_type
+            out << 2 << length16(op) << op.b << scalar_ref(host_type)
+          else
+            out << { "&&" => 0, "=" => 1 }.fetch(op)
+          end
         end
       end
       return out if root_data_page.nil? # v56: a table definition entry carries no state
@@ -1150,8 +1222,9 @@ module JedNative
     # parallel arrays (`root_data[i]`, `index_roots[i]`).
     # The type directory (v74, group 10) is the set of scalar types the entries reference, so the entries
     # are encoded twice: once collecting the directory, once writing each reference's index into it.
-    def catalog_records(types, sequences, collations, tables, root_data, index_roots, views)
+    def catalog_records(types, sequences, collations, tables, root_data, index_roots, views, definitions = [])
       recs, dir = two_pass_directory { catalog_entry_records(types, sequences, collations, tables, root_data, index_roots, views) }
+      recs += definitions.map { |d| [cat_key(d[:group], d[:key]), d[:body]] }
       recs += dir.map { |name, body| [cat_key(CAT_TYPEDIR, name), body] }
       recs.sort_by!(&:first)
       recs.each_cons(2) { |a, b| raise "duplicate catalog key #{a[0].unpack1('H*')}" if a[0] == b[0] }
@@ -1782,7 +1855,7 @@ module JedNative
     # backing index one per WITH column.
     def gist_opclasses_for(table, ix)
       ix[:cols].map do |ci|
-        ct = table[:columns][ci][:type]
+        ct = index_key_type(table[:columns], ci)
         if (elem = range_elem(ct))
           { kind: :range, elem: elem }
         else
@@ -1804,7 +1877,11 @@ module JedNative
     # A row's TUPLE leaf bound: one component per indexed column (callers skip a row with any NULL indexed
     # column — gist.md §4.1/§7). For a single-column index this is a one-element tuple.
     def gist_leaf_bound(ops, row, cols)
-      ops.each_with_index.map { |op, k| gist_comp_leaf(op, row[cols[k]]) }
+      cols.each_with_index.map do |key, k|
+        value = key.is_a?(Hash) ? key.fetch(:evaluate).call(row) : row[key]
+        return nil if value.nil?
+        gist_comp_leaf(ops[k], value)
+      end
     end
 
     # Convex hull under the subtype's canonical key order. Infinite bounds and
@@ -1940,6 +2017,82 @@ module JedNative
       [gist_node_union(ops, right), right]
     end
 
+    # Path edits copy the selected node and preserve unmodified children,
+    # including their page references. Unlike a bulk build, interior ties
+    # keep their relative order (gist.md §4.1).
+    def gist_edited_children(ops, children)
+      children.each_with_index.sort_by { |(bound, _), i| [gist_sortkey(ops, bound), i] }.map(&:first)
+    end
+
+    def gist_insert_path(ops, original, bound, key, &visit)
+      visit.call(original) do
+        if original[:leaf]
+          entries = original[:entries].dup
+          raise Error.new('XX001', 'duplicate GiST entry') if entries.any? { |_, k| k == key }
+          entries << [bound, key]
+          gist_sort_leaf!(ops, entries)
+          node = { leaf: true, entries: entries }
+        else
+          children = original[:children].dup
+          slot = gist_choose_child(ops, children, bound)
+          child, sibling = gist_insert_path(ops, children[slot][1], bound, key, &visit)
+          children[slot] = [gist_node_union(ops, child), child]
+          children << sibling if sibling
+          node = { leaf: false, children: gist_edited_children(ops, children) }
+        end
+        [node, gist_split_if_overflow(ops, node)]
+      end
+    end
+
+    def gist_insert(ops, root, bound, key, &visit)
+      root ||= { leaf: true, entries: [] }
+      node, sibling = gist_insert_path(ops, root, bound, key, &visit)
+      return node unless sibling
+      children = [[gist_node_union(ops, node), node], sibling]
+      { leaf: false, children: gist_edited_children(ops, children) }
+    end
+
+    def gist_remove_path(ops, original, bound, key, &visit)
+      visit.call(original) do
+        if original[:leaf]
+          encoded = gist_encode_bound(ops, bound)
+          slot = original[:entries].index { |b, k| k == key && gist_encode_bound(ops, b) == encoded }
+          next original unless slot
+          entries = original[:entries].dup
+          entries.delete_at(slot)
+          next entries.empty? ? nil : { leaf: true, entries: entries }
+        end
+        updated = original
+        original[:children].each_with_index do |(cover, child), i|
+          # Opaque host covers have no general containment operation.
+          next unless ops.each_with_index.all? do |op, k|
+            op[:kind] == :host || gist_comp_union(op, cover[k], bound[k]) == cover[k]
+          end
+          replacement = gist_remove_path(ops, child, bound, key, &visit)
+          next if child.equal?(replacement)
+          children = original[:children].dup
+          if replacement
+            children[i] = [gist_node_union(ops, replacement), replacement]
+          else
+            children.delete_at(i)
+          end
+          updated = children.empty? ? nil : { leaf: false, children: gist_edited_children(ops, children) }
+          break
+        end
+        updated
+      end
+    end
+
+    def gist_remove(ops, root, bound, key, &visit)
+      node = root && gist_remove_path(ops, root, bound, key, &visit)
+      raise Error.new('XX001', 'missing GiST entry') if node.equal?(root)
+      while node && !node[:leaf] && node[:children].size == 1
+        node = node[:children].first[1]
+        visit.call(node) { nil }
+      end
+      node
+    end
+
     # Build the canonical R-tree from leaf entries [[bound, skey], ...].
     def gist_build(ops, entries)
       root = { leaf: true, entries: [] }
@@ -1993,9 +2146,9 @@ module JedNative
       ops = gist_opclasses_for(table, ix)
       entries = []
       table_entries(table).each do |storage_key, row|
-        next if ix[:cols].any? { |ci| row[ci].nil? } || !index_admits?(ix, row)
-
-        entries << [gist_leaf_bound(ops, row, ix[:cols]), storage_key]
+        next unless index_admits?(ix, row)
+        bound = gist_leaf_bound(ops, row, ix[:cols])
+        entries << [bound, storage_key] if bound
       end
       return [0, next_index] if entries.empty?
 
@@ -2015,6 +2168,7 @@ module JedNative
 
         raise "GiST page reached twice" unless seen.add?(idx)
         pg = read_page(image, ps, idx)
+        raise "invalid GiST fanout" unless pg[:item_count].between?(1, GIST_FANOUT)
         case pg[:type]
         when PAGE_GIST_LEAF
           pos = 0
@@ -3035,7 +3189,7 @@ module JedNative
     # A from-scratch image (format.md "Allocation & incremental commit"): the special case where
     # every node is dirty — data B-trees post-order (per table, name order) from page 2, then the
     # catalog tree built from its entries (v56), then both meta slots at txid 1.
-    def build_pages(types, sequences, tables, page_size, collations = [], start_page: nil, views: [], txid: TXID)
+    def build_pages(types, sequences, tables, page_size, collations = [], start_page: nil, views: [], definitions: [], txid: TXID)
       @stamp_txid = txid
       raise ArgumentError, "invalid page size" unless valid_page_size?(page_size)
       raise Error.new("0A000", "an encrypted database needs a page size of at least 1024") if @crypto && page_size < Crypto::MIN_PAGE_SIZE
@@ -3093,7 +3247,7 @@ module JedNative
       # built by putting every entry in ascending key order into an empty tree and serialized, and
       # sealed, post-order like any tree.
       records = catalog_records(sorted_types, sorted_seqs, sorted_colls, sorted, root_data, index_roots,
-                                views.sort_by { |v| v[:name] })
+                                views.sort_by { |v| v[:name] }, definitions)
       cat_root, page_count = serialize_tree(build_catalog_tree(records, cap), next_index, cap, data_pages)
 
       image = PageBuffer.new(ps, page_count)
@@ -3110,44 +3264,80 @@ module JedNative
 
     # The bytes a fixture should contain (applying any torn-slot corruption).
 
+    def write_generated_deps(out, column)
+      deps = column[:generated_deps] || []
+      out << (deps.empty? ? 0 : 1)
+      write_host_deps(out, deps) unless deps.empty?
+    end
+
+    def read_generated_deps(buf, pos, flags)
+      return [{}, pos] unless flags.anybits?(0x80)
+      raw, pos = take(buf, pos, 1)
+      return [{}, pos] if raw.getbyte(0).zero?
+      raise "invalid generated column dependencies" if raw.getbyte(0) != 1 || flags.anybits?(1)
+      deps, pos = read_host_deps(buf, pos)
+      [{ generated_deps: deps }, pos]
+    end
+
     def write_host_deps(out, deps)
       out << u16(deps.size)
       deps.each do |dep|
         out << length16(dep[:name]) << dep[:name].b
         out << u16(dep[:arg_types].size)
-        dep[:arg_types].each { |t| out << scalar_ref(t) }
-        out << scalar_ref(dep[:result])
+        origin = dep.fetch(:origin, 0)
+        (dep[:arg_types] + [dep[:result]]).each do |type|
+          if origin == 1 || type.start_with?("family:", "same_as_input") || type.end_with?("[]") ||
+             range_elem(type) || %w[promoted anyelement anyarray anycompatible anycompatiblearray anyrange anyenum].include?(type)
+            out << 27 << length16(type) << type.b
+          else
+            out << scalar_ref(type)
+          end
+        end
         out << length16(dep[:component_id]) << dep[:component_id].b
-        out << u32(dep[:semantic_version])
+        roles = dep.fetch(:roles, [""])
+        out << u32(dep[:semantic_version]) << origin << u16(roles.size)
+        roles.each { |role| out << length16(role) << role.b }
       end
     end
 
     def read_host_deps(buf, pos)
-      deps = []
       dc, pos = take(buf, pos, 2)
-      raise "a host-function dependency flag with an empty dependency list" if dc.unpack1("n").zero?
+      raise "empty dependency list" if dc.unpack1("n").zero?
       prev = nil
-      dc.unpack1("n").times do
-        dnl, pos = take(buf, pos, 2)
-        dname, pos = take(buf, pos, dnl.unpack1("n"))
+      deps = Array.new(dc.unpack1("n")) do
+        name, pos = take_str(buf, pos)
         ac, pos = take(buf, pos, 2)
-        arg_types = []
-        ac.unpack1("n").times do
-          t, _slot, pos = read_plain_type_ref(buf, pos, "a host-function dependency")
-          arg_types << t
+        all_spelled = true
+        types = Array.new(ac.unpack1("n") + 1) do
+          if buf.getbyte(pos) == 27
+            t, pos = take_str(buf, pos + 1)
+            raise "invalid signature spelling" if t.empty?
+          else
+            all_spelled = false
+            t, _slot, pos = read_plain_type_ref(buf, pos, "a function dependency")
+          end
+          t
         end
-        # The list sorts by name, then the argument types' names one by one, a prefix first (v74).
-        order = [dname.b, arg_types.map(&:b)]
-        raise "host-function dependencies are not in (name, argument types) order" if prev && (prev <=> order) == 1
-
+        result = types.pop
+        cid, pos = take_str(buf, pos)
+        raw, pos = take(buf, pos, 7)
+        version, origin, count = raw.unpack("NCn")
+        raise "invalid binding origin or signature" unless origin.zero? || (origin == 1 && all_spelled)
+        order = [name.b, types.map { |t| t.is_a?(HostStandIn) ? t.host[:name].b : t.b }, origin]
+        raise "unordered or duplicate function dependency" if prev && (prev <=> order) >= 0
         prev = order
-        result, _slot, pos = read_plain_type_ref(buf, pos, "a host-function dependency")
-        cidl, pos = take(buf, pos, 2)
-        cid, pos = take(buf, pos, cidl.unpack1("n"))
-        svb, pos = take(buf, pos, 4)
-        deps << { name: dname.force_encoding("UTF-8"), arg_types: arg_types,
-                  result: result, component_id: cid.force_encoding("UTF-8"),
-                  semantic_version: svb.unpack1("N") }
+        raise "missing binding roles" if count.zero?
+        roles = []
+        count.times do
+          role, pos = take_str(buf, pos)
+          raise "invalid binding role" unless role.empty? || role == "::" || Lexer.operator_symbol?(role)
+          raise "unordered or duplicate binding role" if roles.any? && roles.last.b >= role.b
+          roles << role
+        end
+        dep = { name: name, arg_types: types, result: result, component_id: cid, semantic_version: version }
+        dep[:origin] = origin unless origin.zero?
+        dep[:roles] = roles unless roles == [""]
+        dep
       end
       [deps, pos]
     end
@@ -3163,7 +3353,8 @@ module JedNative
     def take_str(buf, pos)
       nl, pos = take(buf, pos, 2)
       s, pos = take(buf, pos, nl.unpack1("n"))
-      [s.force_encoding("UTF-8"), pos]
+      raise "invalid catalog UTF-8" unless s.force_encoding("UTF-8").valid_encoding?
+      [s, pos]
     end
 
     def read_meta(image, ps, slot, manifest: true, validate_body: true)
@@ -3437,12 +3628,13 @@ module JedNative
           dname, pos = take_str(buf, pos)
           text = nil
           text, pos = take_str(buf, pos) if (f & 0b1000) != 0
+          generated_attrs, pos = read_generated_deps(buf, pos, f)
           dcoll = nil
           dcoll, pos = take_str(buf, pos) if (f & 0b100_0000) != 0
           columns << { name: cname, type: dname, pk: false, not_null: (f & 0b10) != 0,
                        precision: nil, scale: nil, varchar_len: nil, default: :none,
                        default_expr: text, identity: nil, collation: dcoll, temporal: nil,
-                       generated: (f & 0b1000_0000) != 0, domain: dname }
+                       generated: (f & 0b1000_0000) != 0, domain: dname }.merge(generated_attrs)
           next
         end
         # A composite column (v9, type_code 14): flags, then the type NAME in the typmod slot
@@ -3462,10 +3654,11 @@ module JedNative
             de, pos = take(buf, pos, del.unpack1("n"))
             cdefault_expr = de.force_encoding("UTF-8")
           end
+          generated_attrs, pos = read_generated_deps(buf, pos, cf)
           columns << { name: cname, type: tname, pk: false, not_null: (cf & 0b10) != 0,
                        precision: nil, scale: nil, varchar_len: nil, default: :none,
                        default_expr: cdefault_expr, identity: nil, collation: nil, temporal: nil,
-                       generated: (cf & 0b1000_0000) != 0 }
+                       generated: (cf & 0b1000_0000) != 0 }.merge(generated_attrs)
           next
         end
         # An array column (v10, type_code 15): flags, then the element-type descriptor
@@ -3488,6 +3681,7 @@ module JedNative
           end
           agenerated = nil
           agenerated, pos = take_str(buf, pos) if (af & 0b1000_0000) != 0
+          generated_attrs, pos = read_generated_deps(buf, pos, af)
           # bit6 has_collation (v36): a text[] column's collation name follows the element descriptor.
           collation = nil
           if (af & 0b100_0000) != 0
@@ -3500,7 +3694,7 @@ module JedNative
           columns << { name: cname, type: HostStandIn.array_of(elem_type), pk: false, not_null: (af & 0b10) != 0,
                        precision: etm[:precision], scale: etm[:scale], varchar_len: etm[:varchar_len], default: :none,
                        default_expr: agenerated, identity: nil, collation: collation, temporal: etm[:temporal],
-                       generated: !agenerated.nil? }.merge((af & 0b1) != 0 ? { virtual: true } : {}).merge(elem_domain ? { domain: "#{elem_type}[]" } : {})
+                       generated: !agenerated.nil? }.merge(generated_attrs).merge((af & 0b1) != 0 ? { virtual: true } : {}).merge(elem_domain ? { domain: "#{elem_type}[]" } : {})
           next
         end
         # A range column (v15, type_code 17): flags, then the element-type descriptor — one scalar code
@@ -3518,10 +3712,11 @@ module JedNative
           rname, pos = read_range_elem(buf, pos)
           rgenerated = nil
           rgenerated, pos = take_str(buf, pos) if (rf & 0b1000_0000) != 0
+          generated_attrs, pos = read_generated_deps(buf, pos, rf)
           columns << { name: cname, type: rname, pk: false, not_null: (rf & 0b10) != 0,
                        precision: nil, scale: nil, varchar_len: nil, default: :none,
                        default_expr: rgenerated, identity: nil, collation: nil, temporal: nil,
-                       generated: !rgenerated.nil? }.merge((rf & 0b1) != 0 ? { virtual: true } : {})
+                       generated: !rgenerated.nil? }.merge(generated_attrs).merge((rf & 0b1) != 0 ? { virtual: true } : {})
           next
         end
         raise "column type code #{tc.getbyte(0)} is retired or unknown" unless tc.getbyte(0) == TYPE_REF_SCALAR
@@ -3555,6 +3750,7 @@ module JedNative
           de, pos = take(buf, pos, el.unpack1("n"))
           default_expr = de.force_encoding("UTF-8")
         end
+        generated_attrs, pos = read_generated_deps(buf, pos, f)
         # The effective collation name (v17, flags bit6) — last in the per-column entry (collation.md §5).
         collation = nil
         if (f & 0b100_0000) != 0
@@ -3565,7 +3761,7 @@ module JedNative
         columns << { name: cname, type: type, pk: false, not_null: (f & 0b10) != 0,
                      precision: precision, scale: scale, varchar_len: varchar_len, default: default,
                      default_expr: default_expr, identity: identity, collation: collation,
-                     temporal: tm, generated: (f & 0b1000_0000) != 0 }.merge((f & 0b1) != 0 ? { virtual: true } : {})
+                     temporal: tm, generated: (f & 0b1000_0000) != 0 }.merge(generated_attrs).merge((f & 0b1) != 0 ? { virtual: true } : {})
       end
       # The primary key (v5): member ordinals in KEY order; pk membership marks the columns.
       pk = []
@@ -3609,16 +3805,32 @@ module JedNative
         end
         fb, pos = take(buf, pos, 1)
         # bit0 unique (v6), bit1 has_predicate (v27), bit2 has_host_deps (v31 — extensibility.md §8.1).
-        raise "reserved index flag set" if (fb.getbyte(0) & ~0b11_1111) != 0
+        raise "reserved index flag set" if (fb.getbyte(0) & ~0b111_1111) != 0
         # bit5 is_constraint (v50): only a unique index backs a UNIQUE constraint (constraints.md §5.5).
         raise "a constraint index must be unique" if (fb.getbyte(0) & 0b10_0000) != 0 && (fb.getbyte(0) & 1).zero?
         kb, pos = take(buf, pos, 1) # v13: index_kind byte (0 = btree, 1 = GIN); v20: 2 = GiST
         raise "reserved index kind (only 0=btree, 1=gin, 2=gist defined — v20)" if kb.getbyte(0) > 2
+        kind = kb.getbyte(0)
+        raise "unique GiST" if kind == 2 && fb.getbyte(0).anybits?(1)
+        expressions = cols.grep(Hash)
+        raise "GIN expression" if kind == 1 && expressions.any?
+        if kind == 2
+          expressions.each do |key|
+            if buf.getbyte(pos) == 17
+              key[:type], pos = read_range_elem(buf, pos + 1)
+            else
+              key[:type], slot, pos = read_plain_type_ref(buf, pos, "GiST expression")
+              valid = slot[:preloaded] ? SecondaryIndexes::GIST_SCALAR_TYPES.include?(key[:type]) :
+                (slot[:gist] || slot[:cls] != TypeDirectory::CLASS_VARBYTES)
+              raise "unsupported GiST expression type" unless valid
+            end
+          end
+        end
         has_predicate = (fb.getbyte(0) & 0b10) != 0
         # v45: a GiST index may be partial (the backing index of EXCLUDE … WHERE, gist.md §7.1).
         raise "a gin index cannot be partial (v27)" if has_predicate && kb.getbyte(0) == 1
         has_host_deps = (fb.getbyte(0) & 0b100) != 0
-        raise "a non-btree index cannot have host-function dependencies (v31)" if has_host_deps && kb.getbyte(0) != 0 && !(kb.getbyte(0) == 2 && has_predicate)
+        raise "GIN host dependencies" if has_host_deps && kind == 1
         index_root = nil
         if state # v56: a definition entry carries no roots
           rb, pos = take(buf, pos, 4)
@@ -3635,7 +3847,7 @@ module JedNative
         host_deps, pos = read_host_deps(buf, pos) if has_host_deps
         timezone_deps = nil
         if (fb.getbyte(0) & 8) != 0
-          raise "a non-btree index cannot have timezone dependencies" if kb.getbyte(0) != 0 && !(kb.getbyte(0) == 2 && has_predicate)
+          raise "a non-btree index cannot have timezone dependencies" if kind != 0 && !(kind == 2 && (has_predicate || expressions.any?))
           db, pos = take(buf, pos, 1)
           dc, pos = take(buf, pos, 2)
           dynamic, count = db.getbyte(0), dc.unpack1("n")
@@ -3664,9 +3876,11 @@ module JedNative
           end
           raise "index key options are all default" if orders.all? { |o| o == :asc }
         end
+        opclass_deps, pos = read_opclass_deps(buf, pos, columns, cols, kind, fb.getbyte(0).anybits?(64))
         indexes << { name: iname, cols: cols, unique: (fb.getbyte(0) & 1) != 0, constraint: (fb.getbyte(0) & 0b10_0000) != 0, orders: orders,
                      kind: { 1 => "gin", 2 => "gist" }.fetch(kb.getbyte(0), "btree"),
                      root_page: index_root, predicate: predicate, host_deps: host_deps, timezone_deps: timezone_deps }
+        indexes.last[:opclass_deps] = opclass_deps unless opclass_deps.empty?
       end
       # Foreign keys (v11): name + local ordinals + referenced table + referenced ordinals + the
       # actions byte, in name order. An FK owns no B-tree (no root page).
@@ -3706,10 +3920,31 @@ module JedNative
         elc.unpack1("n").times do
           ob, pos = take(buf, pos, 2)
           opb, pos = take(buf, pos, 1)
-          raise "unsupported exclusion operator code (only 0=&&, 1== — v21)" if opb.getbyte(0) > 1
-          elements << [ob.unpack1("n"), { 0 => "&&", 1 => "=" }.fetch(opb.getbyte(0))]
+          col = ob.unpack1("n")
+          if opb.getbyte(0) == 2
+            symbol, pos = take_str(buf, pos)
+            type, slot, pos = read_plain_type_ref(buf, pos, "host exclusion")
+            column_type = columns.fetch(col)[:type]
+            unless !symbol.empty? && slot[:gist] && column_type.is_a?(HostStandIn) && column_type.host[:name] == slot[:name]
+              raise "invalid host exclusion"
+            end
+            elements << [col, symbol, type]
+          else
+            elements << [col, { 0 => "&&", 1 => "=" }.fetch(opb.getbyte(0))]
+          end
+        end
+        backing = indexes.find { |ix| ix[:name] == iname }
+        raise "invalid exclusion index" unless backing && backing[:cols] == elements.map(&:first) && !backing[:unique]
+        unless backing[:kind] == "gist" || (backing[:kind] == "btree" && elements.all? { |_, op, host| op == "=" && !host })
+          raise "invalid exclusion operator for index"
         end
         exclusions << { name: ename, index: iname, elements: elements }
+      end
+      indexes.each do |ix|
+        next unless ix[:kind] == "gist" && !ix[:host_deps].empty? && !ix[:predicate] && ix[:cols].grep(Hash).empty?
+        unless exclusions.any? { |ex| ex[:index] == ix[:name] && ex[:elements].any? { |e| e[2] } }
+          raise "unexpected GiST host dependencies"
+        end
       end
       root = nil
       row_count = nil
@@ -3764,11 +3999,20 @@ module JedNative
       value
     end
 
+    def decode_stored_path(bytes)
+      text = decode_utf8(bytes)
+      JsonPathParser.new(text).parse_input
+      text
+    rescue Error
+      raise Error.new('XX001', 'invalid stored jsonpath')
+    end
+
     def value_from_payload(type, payload)
       case type
       when "text", "bpchar" then decode_utf8(payload)
       when "bytea" then payload.dup.force_encoding("ASCII-8BIT")
-      when "json", "jsonpath" then decode_utf8(payload)
+      when "json" then decode_utf8(payload)
+      when "jsonpath" then decode_stored_path(payload)
       when "jsonb" then decode_jsonb_body(payload, 0).first
       when "decimal" then decode_decimal_body(payload, 0).first
       else decode_value(type, "\x00".b + payload, 0).first
@@ -3882,7 +4126,7 @@ module JedNative
       when "json", "jsonpath"
         len, pos = take(buf, pos, 2) # verbatim text, length-prefixed like text (spec/design/json.md §4)
         sb, pos = take(buf, pos, len.unpack1("n"))
-        [decode_utf8(sb), pos]
+        [value_from_payload(type, sb), pos]
       when "jsonb"
         decode_jsonb_body(buf, pos) # the self-delimiting tagged-node tree (§2)
       when "interval"
@@ -4343,7 +4587,7 @@ module JedNative
         return nil if len.zero?
 
         body = region[:body]
-        if STRING_TYPES.include?(type) && body.getbyte(lo) == 0
+        if STRING_TYPES.include?(type) && type != "jsonpath" && body.getbyte(lo) == 0
           # Inline strings have no recursive type work. Keep their value extent
           # check local: a corrupt length must never read the following slot.
           raise "unexpected end of page data" if len < 3
@@ -4598,7 +4842,7 @@ module JedNative
           rows = PagedRows.new(pool, entry[:root_data_page], entry[:columns], entry[:row_count])
           entry[:indexes].each do |index|
             if index[:kind] == 'gist'
-              operations = index[:cols].all? { |column| column.is_a?(Integer) } ? gist_opclasses_for(entry, index) : nil
+              operations = gist_opclasses_for(entry, index)
               index[:gist_profile] = read_gist_tree(image, ps, index[:root_page], operations)
             else
               index_rows = PagedRows.new(pool, index[:root_page], [], nil)
@@ -4637,7 +4881,7 @@ module JedNative
       raise "live page count #{meta[:live]} does not match #{reached.size} reachable pages" unless paged || meta[:live] == reached.size
       raise "a free-list page is reachable" unless (free_pages & reached.to_a).empty?
       { types: types, sequences: sequences, collations: collations, tables: tables,
-        statistics: statistics, views: views, meta: meta, free_pages: free_pages,
+        statistics: statistics, views: views, definitions: decoded[:definitions], meta: meta, free_pages: free_pages,
         catalog_tree: catalog[:tree], catalog_entries: catalog[:entries].to_h,
         live_pages: paged ? DeferredLivePages.new(reached, tables) : reached.to_a }
     end
@@ -4666,7 +4910,7 @@ module JedNative
     # undoing the text-terminated-escape encoding; a malformed key is corruption.
     def split_catalog_key(key)
       group = key.getbyte(0) or raise "empty catalog key"
-      raise "unknown catalog group #{group}" if group > CAT_TYPEDIR
+      raise "unknown catalog group #{group}" if group > CAT_CAST
 
       if group == CAT_DATABASE
         raise "the database entry's key is longer than its group byte" unless key.bytesize == 1
@@ -4719,6 +4963,7 @@ module JedNative
       collations = []
       tables = []
       views = []
+      definitions = []
       statistics = []
       expected = {}
       states = {}
@@ -4782,6 +5027,8 @@ module JedNative
           types << dt
         when CAT_TYPEDIR
           nil # read first
+        when CAT_FUNCTION..CAT_CAST
+          definitions << decode_definition(group, name, body)
         else
           raise "catalog group #{group} is not supported by this reader"
         end
@@ -4795,6 +5042,7 @@ module JedNative
         raise "table definitions and table state entries do not pair"
       end
 
+      gist_roots = Set.new
       tables.each do |t|
         st = states.fetch(t[:name].b)
         (root, row_count), pos = read_state_head(st, 0)
@@ -4802,6 +5050,9 @@ module JedNative
           rb, pos = take(st, pos, 4)
           ix[:root_page] = rb.unpack1("N")
           pos = read_pointer_tag(st, pos, ix[:root_page])
+          if ix[:kind] == "gist" && !ix[:root_page].zero? && !gist_roots.add?(ix[:root_page])
+            raise "GiST indexes share a root"
+          end
         end
         raise "a table state entry has the wrong length" unless pos == st.bytesize
 
@@ -4820,7 +5071,7 @@ module JedNative
         whole.call("statistics", buf, pos)
       end
       { types: types, sequences: sequences, collations: collations, tables: tables,
-        statistics: statistics, expected: expected, views: views }
+        statistics: statistics, expected: expected, views: views, definitions: definitions }
     end
 
     # Materialized views (v63, materialized-views.md §5): each pairs with a table definition of its name
@@ -4927,3 +5178,4 @@ end
 
 require_relative "checksum_kernels"
 require_relative "user_type_codec"
+require_relative "definition_codec"

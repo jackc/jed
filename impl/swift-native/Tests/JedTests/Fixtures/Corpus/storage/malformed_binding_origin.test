@@ -1,0 +1,4 @@
+# The persisted check names an unknown function origin.
+# requires: harness.fixture_open, harness.fixture_open_error
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_binding_origin.jed error XX001

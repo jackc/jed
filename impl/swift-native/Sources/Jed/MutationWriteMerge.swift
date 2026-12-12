@@ -57,7 +57,7 @@ extension MutationExecutor {
         if !changes.isEmpty {
             for ordinal in indexes.indices {
                 let index = indexes[ordinal]
-                guard var target = snapshot.indexes[index.index.name] else { throw JedError.corruption("missing writable CTE index") }
+                guard var target = try snapshot.editableIndex(index.index.name) else { throw JedError.corruption("missing writable CTE index") }
                 try index.apply(entries[ordinal], to: &target, twoPass: indexTwoPass ?? twoPass,
                     netStaging: settings.options.maxQueryMemoryBytes > 0)
                 snapshot.setIndexStore(index.index.name, target); try index.rebuild(target, snapshot: &snapshot)

@@ -83,6 +83,10 @@ internal static partial class Estimate
             "!~" or "!~*" => count - Fraction(count, "match"),
             "regex" => predicate.Text.StartsWith('!') ? count - Fraction(count, "match") : Fraction(count, "match"),
             "not" => count - Rows(count, predicate.Args[0]),
+            "host" when predicate.OperatorFacts is { } facts => Fraction(count, facts.Selectivity switch
+            {
+                HostSelectivity.Matching => "match", HostSelectivity.Equality => "equality", HostSelectivity.Inequality => "inequality", _ => "opaque"
+            }),
             "column" when predicate.Type == SqlType.Boolean => Fraction(count, "boolean"),
             _ => Fraction(count, "opaque")
         };

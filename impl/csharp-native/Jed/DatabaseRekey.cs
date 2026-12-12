@@ -59,13 +59,14 @@ public sealed partial class Database
         foreach (var table in snapshot.Catalog.Tables.OrderBy(item => item.Name, Utf8NameComparer.Instance))
         {
             var root = await Tree(table, null, snapshot).RebuildImageAsync(output, ScratchHost!, fileState!.Options.ScratchEntropy,
-                fileState.Options.CacheBytes, null, token).ConfigureAwait(false);
+                fileState.Options.CacheBytes, token).ConfigureAwait(false);
             var indexes = new List<CatalogIndex>();
             foreach (var index in (table.Indexes ?? []).OrderBy(item => item.Name, Utf8NameComparer.Instance))
             {
-                var types = index.Kind == 2 ? index.Keys.Select(key => table.Columns[key.Column].Type).ToArray() : null;
-                var copied = await IndexTree(index, null, snapshot).RebuildImageAsync(output, ScratchHost!, fileState.Options.ScratchEntropy,
-                    fileState.Options.CacheBytes, types, token).ConfigureAwait(false);
+                var copied = index.Kind == 2
+                    ? await (await GistAsync(table, index, null, snapshot, token).ConfigureAwait(false)).SerializeImageAsync(output, token).ConfigureAwait(false)
+                    : await IndexTree(index, null, snapshot).RebuildImageAsync(output, ScratchHost!, fileState.Options.ScratchEntropy,
+                        fileState.Options.CacheBytes, token).ConfigureAwait(false);
                 indexes.Add(index with { Root = copied.Page, RootTag = copied.Tag, Shape = null, Gist = null });
             }
             tables.Add(table with { Root = root.Page, RootTag = root.Tag, Shape = null, Indexes = indexes.ToArray() });
@@ -106,7 +107,7 @@ public sealed partial class Database
                     {
                         state.LocalStore = reopened;
                         pager = new(new FileRoleStore(reopened, () => CheckRole(role)), original.Meta.PageSize, state.Options.CacheBytes, previousCodec);
-                        committer = new(pager, original); current = new(snapshot.Catalog, original.Meta) { Encrypted = original.Encrypted }; restored = true;
+                        committer = new(pager, original); current = new(GistTree.Rebind(snapshot.Catalog, pager, original.Meta.PageCount), original.Meta) { Encrypted = original.Encrypted }; restored = true;
                     }
                     throw;
                 }
@@ -125,7 +126,7 @@ public sealed partial class Database
                     ownedCodec = replacement; state.Options = state.Options with { Credential = null }; state.LocalStore = store;
                     pager = new(new FileRoleStore(store, () => CheckRole(role)), opened.Recovered.Meta.PageSize, state.Options.CacheBytes, replacement);
                     committer = new(pager, opened.Recovered); committer.Adopt(opened.Recovered, stabilized: true);
-                    current = new(opened.Catalog, opened.Recovered.Meta) { Encrypted = opened.Recovered.Encrypted }; keyBlock = opened.KeyBlock;
+                    current = new(GistTree.Rebind(opened.Catalog, pager, opened.Recovered.Meta.PageCount), opened.Recovered.Meta) { Encrypted = opened.Recovered.Encrypted }; keyBlock = opened.KeyBlock;
                     state.CatalogDirty = false; retiredAt.Clear(); state.Ledger.PublishReplacement(meta);
                 }
                 previousCodec?.Dispose();

@@ -247,7 +247,7 @@ SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY v) FROM osa
 statement error 22003
 SELECT percentile_disc(-0.5) WITHIN GROUP (ORDER BY v) FROM osa
 
-# WITHIN GROUP on an ordinary aggregate is 42883 (PG models it as a missing sum(...) overload).
+# Lookup includes the order key. No two-argument sum exists.
 statement error 42883
 SELECT sum(v) WITHIN GROUP (ORDER BY v) FROM osa
 

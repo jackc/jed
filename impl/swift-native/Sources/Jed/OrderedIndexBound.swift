@@ -60,7 +60,7 @@ internal struct OrderedIndexBound {
                 guard (comparison.collation?.description ?? "C") == keyCollation || expressionEquality else { continue }
                 let compatible = value.type == nil || value.type?.type == type.type || {
                     guard case .scalar(let a) = value.type?.type, case .scalar(let b) = type.type else { return false }
-                    return a.integerWidth != nil && b.integerWidth != nil || BaseScanPlan.promotedOuter(value, key: type)
+                    return a.integerWidth != nil && b.integerWidth != nil || IntervalPlan.floatPair(a, b) || BaseScanPlan.promotedOuter(value, key: type)
                 }()
                 if compatible { found.append(Term(operation: op, source: value, predicate: predicate)) }
             }

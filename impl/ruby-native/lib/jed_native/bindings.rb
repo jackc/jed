@@ -472,6 +472,7 @@ module JedNative
       when :unary
         op = node[:op].to_s
         arg = expression(node[:expr] || node[:operand], scope, op == 'not' ? 'boolean' : op.start_with?('is ') ? nil : wanted)
+        raise Error.new('42725', 'operator is not unique') if @final && op == '-' && !known?(arg)
         op == 'not' || op.start_with?('is ') ? 'boolean' : arg
       when :call, :function, :srf then function(node, scope, wanted)
       when :json_value, :json_query, :json_exists
@@ -517,7 +518,7 @@ module JedNative
         columns = statement(node[:query], scope)
         return 'boolean' if node[:kind] == :exists
         type = columns.first&.dig(:type) || UNKNOWN
-        node[:kind] == :array_query ? type + '[]' : type
+        node[:kind] == :array_query && !type.end_with?('[]') ? type + '[]' : type
       when :rollup, :cube, :grouping_sets
         node[:sets].flatten(1).each { |item| expression(item, scope) }
         UNKNOWN
@@ -585,6 +586,13 @@ module JedNative
         expression(left, scope, anchor) if left[:kind] == :param
         expression(right, scope, anchor) if right[:kind] == :param
         return anchor
+      end
+      # A bare parameter next to NULL has no numeric anchor. Wait for the
+      # other occurrences to constrain it before reporting ambiguity.
+      if %w[+ - * / %].include?(op) && !known?(lt) && !known?(rt) &&
+         [left, right].any? { |arg| arg[:kind] == :param } && [left, right].any? { |arg| arg[:kind] == :literal }
+        raise Error.new('42725', 'operator is not unique') if @final
+        return UNKNOWN
       end
       if left[:kind] == :param && right[:kind] == :param && [lt, rt].all? { |type| !known?(type) || Types::INTEGER_BITS.key?(type) }
         # Two bare integer parameters provide no local column context. A
@@ -660,6 +668,9 @@ module JedNative
         args.each_with_index do |arg, index|
           slot = dedicated[[index, dedicated.length - 1].min]
           types[index] = expression(arg, scope, slot) if arg[:kind] == :param && !known?(types[index])
+          if JsonPathFunctions.function?(name) && arg[:kind] == :literal && arg[:untyped] && arg[:value].is_a?(String)
+            types[index] = slot
+          end
         end
       end
       # These JSON image functions contextually type an untyped pretty flag.

@@ -174,6 +174,7 @@ extension SQLParser {
             if word() == "materialized" { throw error("0A000", "materialized views cannot be unlogged") }
             throw error("0A000", "UNLOGGED tables are not supported")
         }
+        if word() == "operator" { throw error("0A000", "CREATE OPERATOR is not supported") }
         if replace || recursive { throw syntax("expected keyword 'view'") }
         try expect("table")
         let skip = try ifNotExists(); let name = try qualifiedName()
@@ -238,6 +239,7 @@ extension SQLParser {
                 let columnStart = cursor
                 let column = try identifier()
                 let value = expressionNode(.column(qualifier: nil, name: column), from: columnStart)
+                let opclass = word() == "with" ? nil : try identifier()
                 try expect("with")
                 let op: String
                 switch advance().kind {
@@ -245,7 +247,7 @@ extension SQLParser {
                 case .word(let spelling, _): op = spelling.description
                 default: throw syntax("expected an exclusion operator")
                 }
-                elements.append(SQLExcludeElement(expression: value, op: op))
+                elements.append(SQLExcludeElement(expression: value, op: op, opclass: opclass))
             } while eatSymbol(",")
             try expectSymbol(")")
             var predicate: SQLExpression?

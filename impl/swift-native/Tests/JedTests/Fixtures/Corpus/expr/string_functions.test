@@ -876,8 +876,8 @@ SELECT decode('', 'hex'), decode(' ' || chr(9) || chr(10) || chr(13), 'hex'), de
 \x
 \xaabbccddeeff
 
-# Each row still evaluates the scalar and preserves its deterministic charge.
-# cost: 9
+# The call over constants folds at plan time (planner.md §3.7): each row charges only its production.
+# cost: 6
 query T
 SELECT decode('0001feff', 'hex') FROM generate_series(1, 3)
 ----

@@ -163,5 +163,5 @@ SELECT 'a' LIKE 'a\' FROM one
 false
 
 # A non-text operand (an integer subject) is a type error.
-statement error 42804
+statement error 42883
 SELECT 5 LIKE '5' FROM one

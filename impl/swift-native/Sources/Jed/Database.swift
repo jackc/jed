@@ -217,7 +217,8 @@ public final class Session {
     private var scoped = false
     internal init(database: Database, options: SessionOptions, readOnly: Bool) throws {
         self.database = database
-        settings = SessionSettings(environment: database.environment, options: options)
+        let environment = database.environment.binding(database.core.routingSnapshot.catalog)
+        settings = SessionSettings(environment: environment, options: options)
         settings.scratchFileHost = database.scratchFileHost
         readPin = try readOnly ? database.domains.read(main: database) : nil
         temporary = try TemporaryDomain(database: database, bufferBytes: options.temporaryBufferBytes)

@@ -13,6 +13,7 @@ module Jed.Resolve
   , coerceArg
   , childResolver
   , resolve
+  , windowArity
   , resolveArg
   , paramFixedType
   , inParamClause
@@ -41,6 +42,7 @@ module Jed.Resolve
   , exprCorrelated
   , literalAdapts
   , isBareString
+  , isParamSyntax
   , stripBpchar
   ) where
 
@@ -64,6 +66,7 @@ import Jed.Gen.ArgCoercion (argCoercions)
 import Jed.Compare
 import Jed.Decimal
 import Jed.Error
+import Jed.Lexer (operatorSymbol)
 import Jed.Expr
 import Jed.Functions (scalarCall, normalizeNamed, callOrigins)
 import Jed.Gen.Costs
@@ -249,8 +252,7 @@ constantSyntax = \case
   Conditional i arms o -> maybe True constantSyntax i && all (constantSyntax . fst) arms && all (constantSyntax . snd) arms && constantSyntax o
   _ -> False
 
--- | Integer literal text (radix forms allowed) → value; magnitude above 2^63 is 42601, a bare
--- 2^63 is 22003.
+-- | Integer tokens include the unsigned magnitude of the minimum i64 (types.md §6).
 parseIntegerLiteral :: String -> Result Integer
 parseIntegerLiteral text =
   let neg = take 1 text == "-"
@@ -267,9 +269,7 @@ parseIntegerLiteral text =
           if v > 2 ^ (63 :: Int)
             then Left (syntaxError "integer literal magnitude exceeds 2^63")
             else
-              if not neg && v == 2 ^ (63 :: Int)
-                then Left (overflow "integer out of range")
-                else Right (if neg then negate v else v)
+              Right (if neg then negate v else v)
 
 isIntegral :: SqlType -> Bool
 isIntegral = isInteger
@@ -477,7 +477,8 @@ literal r k text context = case k of
       Just t | isInteger t -> constExpr <$> throwR (valueOfInteger t n)
       Just t | tKind t == KDecimal -> pure (constExpr (vDec (decFromInteger n)))
       Just t | isFloat t -> constExpr <$> throwR (valueOfFloat t (if tKind t == KF32 then realToFrac (fromRational (toRational n) :: Float) else fromRational (toRational n)))
-      _ -> constExpr <$> throwR (valueOfInteger tI64 n)
+      _ | n == 9223372036854775808 -> pure (constExpr (vDec (decFromInteger n)))
+        | otherwise -> constExpr <$> throwR (valueOfInteger (if n >= -2147483648 && n <= 2147483647 then tI32 else tI64) n)
   LDecimal -> do
     d <- throwR (decParse text)
     case context of
@@ -604,7 +605,9 @@ parameter' r i context typed
         Just t | isNull v0 && tKind (vType v0) == KUnknown -> pure (nullOf t)
         -- a text-form array parameter binds as the array its context expects
         Just t | tKind t == KArray && tKind (vType v0) `elem` [KText, KUnknown] && not (isNull v0) -> castValue Nothing v0 t
-        -- a value of another family for a text parameter is a binding error (api.md §5)
+        -- A text value cannot bind an integer slot, or vice versa (api.md §5).
+        Just t | isInteger t && tKind (vType v0) == KText && not (isNull v0) ->
+          throwIO (typeMismatch ("parameter $" ++ show i ++ " of type text does not match type " ++ typeName t))
         Just t | tKind t == KText && tKind (vType v0) `notElem` [KText, KUnknown] && not (isNull v0) ->
           throwIO (typeMismatch ("parameter $" ++ show i ++ " of type " ++ typeName (vType v0) ++ " does not match type text"))
         -- a container parameter binds the matching host value or its text form (api.md §5)
@@ -912,7 +915,6 @@ castTo' r value target =
       let needsCtx = case value of ArrayCtor vs Nothing -> tKind target == KArray && arrayNeedsContext vs; _ -> False
           inputContext
             | isInteger target || isNullLit value || needsCtx || (isParamSyntax value && tKind target `elem` [KText, KBytea, KArray, KRange, KComposite]) = Just target
-            | tKind target == KBool && isIntegerLit value = Just tI32
             | otherwise = Nothing
       operand <- resolve r value inputContext
       if hasHostTypmod target then hostTypmodCast r value operand target else castFrom r value operand target
@@ -951,12 +953,11 @@ castFrom r value operand target =
               let enumish t = tKind t == KEnum || maybe False enumish (tElement t)
               when ((tKind from == KRecord && tKind target == KComposite) || (not (castAllowed from target) && (isComposite from || isComposite target || enumish from || enumish target))) $
                 throwIO (sqlError "42846" ("cannot cast type " ++ typeName from ++ " to " ++ typeName target))
-              -- from a preloaded byte-class type to a number is a deferred cast, as from any host type
-              -- (layout-classes.md §13.1)
-              when (not (castAllowed from target) && tKind from `elem` [KUuid, KBytea] && (isNumeric target || isFloat target)) $
-                throwIO (featureNotSupported ("casting from " ++ typeName from ++ " is not supported yet"))
-              unless (castAllowed from target) $
-                throwIO (sqlError (if tKind target == KJsonpath then "42846" else "42804") ("cannot cast type " ++ typeName from ++ " to " ++ typeName target))
+              unless (castAllowed from target) $ do
+                let deferred = (tKind from == KBytea && isInteger target)
+                            || (isInteger from && tKind target == KBytea)
+                            || (tKind from == KJsonb && (isNumeric target || tKind target == KBool))
+                throwIO (sqlError (if deferred then "0A000" else "42846") ("cannot cast type " ++ typeName from ++ " to " ++ typeName target))
               case value of
                 Lit LString t -> do
                   parsed <- literalValue (rMeter r) t target
@@ -1054,6 +1055,7 @@ isJsonPredicate r spec v = do
 
 unary' :: Resolver -> String -> Expr -> IO Expression
 unary' r op v = do
+  when (op == "-" && unknownOperand v) $ throwIO (sqlError "42725" "operator is not unique")
   fam <- hkUnary (rHooks r) r op v
   case fam of
     Just e -> pure e
@@ -1064,41 +1066,54 @@ unary' r op v = do
         _ -> pure ()
       operand <- resolve r v (if op == "not" then Just tBool else Nothing)
       when (op == "not" && exType operand /= tBool) $ throwIO (typeMismatch "argument of NOT must be type boolean")
-      if op == "+" || op == "-"
-        then
-          if op == "-" && tKind (exType operand) == KInterval
-            then hkNegInterval (rHooks r) operand
+      let reg = hostRegistry r
+          builtInMinus = op == "-" && (isNumeric (exType operand) || tKind (exType operand) == KInterval)
+          known = if unknownOperand v then Nothing else Just operand
+          fits = [(cost, fn, slot) | (symbol, fn) <- hrPrefixes reg, symbol == op, [slot] <- [hfArgs fn],
+                                   Just cost <- [slotCost reg Nothing known slot]]
+          best = minimum [cost | (cost, _, _) <- fits]
+      case [(fn, slot) | (cost, fn, slot) <- fits, not builtInMinus, cost == best] of
+        [(fn, slot)] -> do
+          arg <- maybe (resolve r v (Just slot)) (\e -> coerceArg r e slot) known
+          e <- hostCall r fn [arg]
+          pure (if isJust (exFolded e) then e else e {exSpell = Just ("(" ++ op ++ " " ++ spell arg ++ ")")})
+        _ : _ -> throwIO (sqlError "42725" ("operator is not unique: " ++ op))
+        [] -> do
+          if op == "+" || op == "-"
+            then
+              if op == "-" && tKind (exType operand) == KInterval
+                then hkNegInterval (rHooks r) operand
+                else do
+                  unless (isNumeric (exType operand)) $ throwIO (undefinedFunction ("operator does not exist: " ++ op ++ " " ++ typeName (exType operand)))
+                  let t = exType operand
+                      e = mkExpr t $ \m -> do
+                        operation m
+                        x <- exRun operand m
+                        if isNull x || op == "+"
+                          then pure x
+                          else case vDatum x of
+                            DInt n -> if n == minBound then throwIO (overflow (typeName t ++ " out of range")) else throwR (valueOfInteger t (negate (toInteger n)))
+                            DFloat f -> pure (Value t (DFloat (negate f)))
+                            DDec d -> pure (Value t (DDec (decNegate d)))
+                            _ -> pure x
+                  foldWith r e {exNode = if op == "-" then NAdmitted "neg" [operand] else NLeaf}
             else do
-              unless (isNumeric (exType operand)) $ throwIO (undefinedFunction ("operator does not exist: " ++ op ++ " " ++ typeName (exType operand)))
-              let t = exType operand
-                  e = mkExpr t $ \m -> do
+              let e = mkExpr tBool $ \m -> do
                     operation m
                     x <- exRun operand m
-                    if isNull x || op == "+"
-                      then pure x
-                      else case vDatum x of
-                        DInt n -> if n == minBound then throwIO (overflow (typeName t ++ " out of range")) else throwR (valueOfInteger t (negate (toInteger n)))
-                        DFloat f -> pure (Value t (DFloat (negate f)))
-                        DDec d -> pure (Value t (DDec (decNegate d)))
-                        _ -> pure x
-              foldWith r e {exNode = if op == "-" then NAdmitted "neg" [operand] else NLeaf}
-        else do
-          let e = mkExpr tBool $ \m -> do
-                operation m
-                x <- exRun operand m
-                pure $ case op of
-                  "not" -> if isNull x then x else vBool (not (boolOf x))
-                  _
-                    | op `elem` ["is null", "is unknown"] -> vBool (if isComposite (vType x) then allNull x else isNull x)
-                    | op `elem` ["is not null", "is not unknown"] -> vBool (if isComposite (vType x) then allPresent x else not (isNull x))
-                    | op == "is true" -> vBool (not (isNull x) && boolOf x)
-                    | op == "is false" -> vBool (not (isNull x) && not (boolOf x))
-                    | op == "is not true" -> vBool (isNull x || not (boolOf x))
-                    | op == "is not false" -> vBool (isNull x || boolOf x)
-                    | otherwise -> nullOf tBool
-          when (op `notElem` ["not", "is null", "is unknown", "is not null", "is not unknown", "is true", "is false", "is not true", "is not false"]) $
-            throwIO (if op == "variadic" then undefinedFunction "function does not exist for a VARIADIC argument" else featureNotSupported ("unary operator " ++ op ++ " is not implemented"))
-          foldWith r e {exNode = NAdmitted (if op == "not" then "not" else if "null" `isSuffix` op then (if "not" `isPrefixOf` drop 3 op then "isnotnull" else "isnull") else "isbool") [operand]}
+                    pure $ case op of
+                      "not" -> if isNull x then x else vBool (not (boolOf x))
+                      _
+                        | op `elem` ["is null", "is unknown"] -> vBool (if isComposite (vType x) then allNull x else isNull x)
+                        | op `elem` ["is not null", "is not unknown"] -> vBool (if isComposite (vType x) then allPresent x else not (isNull x))
+                        | op == "is true" -> vBool (not (isNull x) && boolOf x)
+                        | op == "is false" -> vBool (not (isNull x) && not (boolOf x))
+                        | op == "is not true" -> vBool (isNull x || not (boolOf x))
+                        | op == "is not false" -> vBool (isNull x || boolOf x)
+                        | otherwise -> nullOf tBool
+              when (op `notElem` ["not", "is null", "is unknown", "is not null", "is not unknown", "is true", "is false", "is not true", "is not false"]) $
+                throwIO (if op == "variadic" then undefinedFunction "function does not exist for a VARIADIC argument" else undefinedFunction ("operator does not exist: " ++ op ++ " " ++ typeName (exType operand)))
+              foldWith r e {exNode = NAdmitted (if op == "not" then "not" else if "null" `isSuffix` op then (if "not" `isPrefixOf` drop 3 op then "isnotnull" else "isnull") else "isbool") [operand]}
   where
     isSuffix a b = reverse a `isPrefixOf` reverse b
     allNull x = isNull x || all isNull (rowOf x)
@@ -1239,13 +1254,14 @@ binaryWritten r op a b filterCtx
 hostOperator :: Resolver -> String -> Expr -> Expr -> IO (Maybe Expression)
 hostOperator r op a b = do
   let reg = hostRegistry r
-      cands = hostOpsFor reg op
       unknownArg x = isBareString x || isNullLit x || case unwrap x of
         Param _ -> True
         _ -> False
   ta <- if unknownArg a then pure Nothing else Just <$> resolve r a Nothing
   tb <- if unknownArg b then pure Nothing else Just <$> resolve r b Nothing
-  let ambiguous = throwIO (sqlError "42725" ("operator is not unique: " ++ maybe "unknown" (typeName . exType) ta ++ " " ++ op ++ " " ++ maybe "unknown" (typeName . exType) tb))
+  let predicate = op `elem` ["~", "~~"]
+      cands = if predicate && not (any (maybe False (isHost . exType)) [ta, tb]) then [] else hostOpsFor reg op
+      ambiguous = throwIO (sqlError "42725" ("operator is not unique: " ++ maybe "unknown" (typeName . exType) ta ++ " " ++ op ++ " " ++ maybe "unknown" (typeName . exType) tb))
       same t = [c | c <- cands, withoutModifiers (hoLeft c) == withoutModifiers t, withoutModifiers (hoRight c) == withoutModifiers t]
       fits = [(ca + cb, c) | c <- cands, Just ca <- [slotCost reg Nothing ta (hoLeft c)], Just cb <- [slotCost reg Nothing tb (hoRight c)], not ((isNothing ta || isNothing tb) && ca + cb > 0)]
       builtinSymbols = ["+", "-", "*", "/", "%", "^", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"]
@@ -1267,14 +1283,37 @@ hostOperator r op a b = do
       x <- maybe (resolve r a (Just (hoLeft c))) (\e -> coerceArg r e (hoLeft c)) ta
       y <- maybe (resolve r b (Just (hoRight c))) (\e -> coerceArg r e (hoRight c)) tb
       e <- hostCall r (hoFunc c) [x, y]
-      -- a host operator prints as its symbol over its operands (explain.md VERBOSE)
-      pure (Just (if isJust (exFolded e) then e else e {exSpell = Just (spellCall op [x, y])}))
+      -- A host operator keeps its infix spelling in EXPLAIN.
+      pure (Just (if isJust (exFolded e) then e else e {exSpell = Just (spellBinary op x y)}))
     _ -> ambiguous
   where
     narrowOps ps cs = let fs = narrowByCategory ps [(hoFunc c) {hfArgs = [hoLeft c, hoRight c]} | c <- cs] in [c | c <- cs, any (\f -> hfArgs f == [hoLeft c, hoRight c]) fs]
 
+unknownOperand :: Expr -> Bool
+unknownOperand e = isNullLit e || isBareString e || case unwrap e of
+  Param _ -> True
+  _ -> False
+
+-- An integer constant has its own width under an operator. A numeric
+-- constant beside a float reaches the float8 operator (types.md §6).
+operatorContext :: Expr -> SqlType -> Maybe SqlType
+operatorContext syn sibling
+  | isIntegerLit syn && isInteger sibling = Nothing
+  | isNumericLit syn && isFloat sibling = Just tF64
+  | otherwise = Just sibling
+
 binaryBuiltin :: Resolver -> String -> Expr -> Expr -> Bool -> IO Expression
 binaryBuiltin r op a b filterCtx = do
+  -- Reject an unbound symbol before coercing an unknown string to its neighbour.
+  when (operatorSymbol op && op `notElem`
+      ["=", "<>", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "^", "||", "@>", "<@", "&&",
+       "<<", ">>", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@",
+       "~", "~*", "!~", "!~*", "~~", "~~*", "!~~", "!~~*", "<->"]) $ do
+    _ <- resolve r a Nothing
+    _ <- resolve r b Nothing
+    throwIO (undefinedFunction ("operator does not exist: " ++ op))
+  when (op `elem` ["+", "-", "*", "/", "%"] && unknownOperand a && unknownOperand b) $
+    throwIO (sqlError "42725" "operator is not unique")
   rowCmp <- case (a, b) of
     (RowCtor _, Subquery _) | op `elem` ["=", "<>", "!=", "<", ">", "<=", ">="] -> Just <$> hkRowComparison (rHooks r) r op a b
     _ -> pure Nothing
@@ -1332,7 +1371,7 @@ binaryBuiltin r op a b filterCtx = do
             -- an integer parameter adopts the other side's integer type (a value outside it is 22003)
             let numericT t = isInteger t || tKind t == KDecimal
                 textInput t = tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KRange, KEnum]
-                adopt p other self target = isParam p && not (isParam other) && ((isInteger (exType self) && isInteger target) || (numericT (exType self) && isFloat target) || (tKind (exType self) == KText && textInput target) || tKind target `elem` [KArray, KComposite, KRange])
+                adopt p other self target = isParam p && not (isParam other) && (isInteger target || (numericT (exType self) && isFloat target) || (tKind (exType self) == KText && textInput target) || tKind target `elem` [KText, KArray, KComposite, KRange])
                 -- an anonymous record does not type a parameter (api.md §5)
                 untypable p other = isParam p && tKind (exType other) == KRecord
             when (untypable a y || untypable b x) $ throwIO (sqlError "42P18" "could not determine data type of parameter")
@@ -1353,7 +1392,7 @@ binaryBuiltin r op a b filterCtx = do
                       -- `||` declares text beside a non-container operand: a parameter there is text
                       | op == "||" && isParam a && tKind (exType y) `notElem` [KArray, KJsonb, KJson, KBytea, KRange, KComposite] = tText
                       | otherwise = exType y
-                x <- resolve r a (Just ctx)
+                x <- resolve r a (operatorContext a ctx)
                 pure (x, y)
               else do
                 x <- resolve r a Nothing
@@ -1368,7 +1407,7 @@ binaryBuiltin r op a b filterCtx = do
                       | op == "-" && tKind (exType x) == KJsonb && isAdaptable b = if isIntegerLit b then Nothing else Just tText
                       | isNullLit b || isAdaptable b = Just (exType x)
                       | otherwise = Nothing
-                y <- resolve r b ctx
+                y <- resolve r b (ctx >>= operatorContext b)
                 pure (x, y)
       -- an untyped (NULL-bound) parameter adopts the other operand's type
       (x1, y1) <- case () of
@@ -1376,13 +1415,14 @@ binaryBuiltin r op a b filterCtx = do
           | isParam a && tKind (exType x0) == KUnknown && tKind (exType y0) `notElem` [KUnknown, KRecord] -> (\x -> (x, y0)) <$> resolve r a (Just (exType y0))
           | isParam b && tKind (exType y0) == KUnknown && tKind (exType x0) `notElem` [KUnknown, KRecord] -> (,) x0 <$> resolve r b (Just (exType x0))
           | otherwise -> pure (x0, y0)
-      (x, y) <-
-        if isFloat (exType x1) && isFloat (exType y1) && exType x1 /= exType y1
-          then do
-            x' <- if tKind (exType x1) == KF32 then widenFloat r x1 else pure x1
-            y' <- if tKind (exType y1) == KF32 then widenFloat r y1 else pure y1
-            pure (x', y')
-          else pure (x1, y1)
+      when (op == "+" && ((isNullLit a && tKind (exType y1) `elem` [KDate, KTime])
+                       || (isNullLit b && tKind (exType x1) `elem` [KDate, KTime]))) $
+        throwIO (sqlError "42725" "operator is not unique")
+      (x, y) <- if op `elem` ["*", "/"] && tKind (exType x1) == KInterval && isNumeric (exType y1)
+        then (,) x1 <$> asDouble r y1
+        else if op == "*" && tKind (exType y1) == KInterval && isNumeric (exType x1)
+          then (\x -> (x, y1)) <$> asDouble r x1
+          else floatOperands r x1 y1
       -- `||` over a bpchar operand is text concatenation of the stripped value (bpchar.md §7)
       (x, y) <- pure (if op == "||" then (stripBpchar x, stripBpchar y) else (x, y))
       jsonE <- if op `elem` ["-", "||"] && any (\t -> tKind t `elem` [KJson, KJsonb]) [exType x, exType y] then hkJsonOp (rHooks r) op x y else pure Nothing
@@ -1425,7 +1465,7 @@ binaryBuiltin r op a b filterCtx = do
               pure (fmap (\e -> if tKind (exType e) == KArray then e {exType = withoutModifiers (exType e), exRun = \m -> (\v -> if tKind (vType v) == KArray then v {vType = withoutModifiers (vType v)} else v) <$> exRun e m} else e) arr)
                 >>= maybe (concatOp x y) pure
                 -- the concatenation is one call node over its operands (a GIN operand reads through it)
-                >>= \e -> pure (case (exFolded e, exNode e) of (Nothing, NLeaf) -> e {exNode = NCall "||" [x, y]}; _ -> e)
+                >>= \e -> foldWith r (case (exFolded e, exNode e) of (Nothing, NLeaf) -> e {exNode = NCall "||" [x, y]}; _ -> e)
             else do
               t <- hkTemporal (rHooks r) op x y
               case t of
@@ -1436,7 +1476,7 @@ binaryBuiltin r op a b filterCtx = do
     isStrLit e = case unwrap e of
       Lit LString _ -> True
       _ -> False
-    temporalStringContext s sibling = op == "+" && tKind sibling `elem` [KTimestamp, KTimestamptz, KTime] && case s of Lit LString _ -> True; _ -> False
+    temporalStringContext s sibling = op == "+" && ((tKind sibling `elem` [KTimestamp, KTimestamptz] && unknownOperand s) || (tKind sibling == KTime && isStrLit s))
     comparison x1 y1 = do
       (x, y) <- hostReconcile r x1 y1
       throwR (compatible (exType x) (exType y))
@@ -1519,12 +1559,12 @@ binaryBuiltin r op a b filterCtx = do
     arithmetic x y = do
       -- time is a strict island: no implicit time → interval (time.md §9)
       when (any ((== KTime) . tKind) [exType x, exType y]) $
-        throwIO (typeMismatch ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
+        throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
       when (any (\t -> tKind t `elem` [KDate, KTimestamp, KTimestamptz, KInterval]) [exType x, exType y]) $
         throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
-      -- arithmetic over a boolean operand is a type error (42804)
+      -- A missing operator is 42883, including on boolean operands.
       when (any ((== KBool) . tKind) [exType x, exType y]) $
-        throwIO (typeMismatch ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
+        throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
       unless (isNumeric (exType x) && isNumeric (exType y)) $
         throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
       rt <- throwR (numericType (exType x) (exType y))
@@ -1571,6 +1611,20 @@ compareM :: Meter -> Value -> Value -> IO Ordering
 compareM m a b = do
   when (incomparable (vType a)) $ throwIO (undefinedFunction ("could not identify a comparison function for type " ++ typeName (vType a)))
   compareValuesM m a b
+
+-- Per-pair float operators widen internally. Only an operand crossing
+-- from another numeric family needs a metered cast (float.md §2, §6).
+floatOperands :: Resolver -> Expression -> Expression -> IO (Expression, Expression)
+floatOperands r x y
+  | isFloat tx && isNumeric ty && not (isFloat ty) = (,) x <$> asDouble r y
+  | isFloat ty && isNumeric tx && not (isFloat tx) = (\a -> (a, y)) <$> asDouble r x
+  | otherwise = pure (x, y)
+  where
+    tx = exType x
+    ty = exType y
+
+asDouble :: Resolver -> Expression -> IO Expression
+asDouble r expr = if tKind (exType expr) == KF64 then pure expr else widenFloat r expr
 
 widenFloat :: Resolver -> Expression -> IO Expression
 widenFloat r src =
@@ -1659,7 +1713,9 @@ common a b
       KTimestamptz -> tTimestamptz
       KInterval -> tInterval
       _ -> a
-  | not (isNumeric a && isNumeric b) || isFloat a /= isFloat b = Left (typeMismatch ("types " ++ typeName a ++ " and " ++ typeName b ++ " cannot be matched"))
+  | isFloat a && isNumeric b && not (isFloat b) = Right a
+  | isFloat b && isNumeric a && not (isFloat a) = Right b
+  | not (isNumeric a && isNumeric b) = Left (typeMismatch ("types " ++ typeName a ++ " and " ++ typeName b ++ " cannot be matched"))
   | otherwise = numericType a b
   where
     elemOf t = fromMaybe tUnknown (tElement t)
@@ -1698,22 +1754,22 @@ compatible a b
   | tKind a == KUnknown || tKind b == KUnknown = Right ()
   -- an enum compares with its own type only (enum.md §6)
   | tKind a == KEnum || tKind b == KEnum = if a == b then Right () else Left (undefinedFunction ("operator does not exist: " ++ typeName a ++ " = " ++ typeName b))
-  | tKind a == KRange || tKind b == KRange = if a == b then Right () else Left (typeMismatch "different range types")
+  | tKind a == KRange || tKind b == KRange = if a == b then Right () else Left (undefinedFunction "different range types")
   | isComposite a || isComposite b =
       if isComposite a && isComposite b && length (tFields a) == length (tFields b)
         then mapM_ (\(x, y) -> compatible (fieldType x) (fieldType y)) (zip (tFields a) (tFields b))
-        else Left (typeMismatch ("cannot compare " ++ typeName a ++ " and " ++ typeName b))
+        else Left (undefinedFunction ("cannot compare " ++ typeName a ++ " and " ++ typeName b))
   | tKind a == KArray && tKind b == KArray && maybe False incomparable (tElement a) =
       Left (undefinedFunction ("could not identify an equality operator for type " ++ typeName a))
   | tKind a == KArray && tKind b == KArray =
       let ea = fromMaybe tUnknown (tElement a)
           eb = fromMaybe tUnknown (tElement b)
-       in if ea == eb || (isInteger ea && isInteger eb) || withoutModifiers ea == withoutModifiers eb then Right () else Left (typeMismatch "incompatible array element types")
+       in if withoutModifiers ea == withoutModifiers eb then Right () else Left (undefinedFunction "incompatible array element types")
   | tKind a == tKind b = Right ()
   -- bpchar × text compares as text, the bpchar side stripped (bpchar.md §5)
   | tKind a `elem` [KText, KBpchar] && tKind b `elem` [KText, KBpchar] = Right ()
   | (isInteger a && isInteger b) || ((isInteger a || tKind a == KDecimal) && (isInteger b || tKind b == KDecimal)) || (isFloat a && isFloat b) = Right ()
-  | otherwise = Left (typeMismatch ("operator does not exist: " ++ typeName a ++ " = " ++ typeName b))
+  | otherwise = Left (undefinedFunction ("operator does not exist: " ++ typeName a ++ " = " ++ typeName b))
 
 requireComparable :: SqlType -> Result ()
 requireComparable t
@@ -1726,16 +1782,17 @@ requireComparable t
 
 nullIf :: Resolver -> [Expr] -> IO Expression
 nullIf r [first, second] = do
-  (x, y) <-
+  (x0, y0) <-
     if isNullLit first || isAdaptable first
       then do
         y <- resolve r second Nothing
-        x <- resolve r first (Just (if tKind (exType y) == KUnknown then tText else exType y))
+        x <- resolve r first (operatorContext first (if tKind (exType y) == KUnknown then tText else exType y))
         pure (x, y)
       else do
         x <- resolve r first Nothing
-        y <- resolve r second (if isNullLit second || isAdaptable second then Just (exType x) else Nothing)
+        y <- resolve r second (if isNullLit second || isAdaptable second then operatorContext second (exType x) else Nothing)
         pure (x, y)
+  (x, y) <- floatOperands r x0 y0
   throwR (compatible (exType x) (exType y))
   throwR (requireComparable (exType x))
   throwR (requireComparable (exType y))
@@ -1970,7 +2027,20 @@ retype t x
 
 -- Calls ------------------------------------------------------------------------------------------
 
+windowArity :: Name -> Int -> Bool
+windowArity name n
+  | name `elem` ["ntile", "first_value", "last_value"] = n == 1
+  | name == "nth_value" = n == 2
+  | name `elem` ["lag", "lead"] = n >= 1 && n <= 3
+  | otherwise = n == 0
+
 callExpr :: Resolver -> FuncCall -> IO Expression
+-- aggregates.md §5: look up the undecorated call first. WITHIN GROUP
+-- contributes its ordered arguments, while * contributes none.
+callExpr r f | fStar f || fWithinGroup f = do
+  let args = fArgs f ++ [oExpr key | fWithinGroup f, key <- fOrder f]
+  _ <- callExpr r f {fArgs = args, fStar = False, fWithinGroup = False, fOrder = [], fFilter = Nothing}
+  throwIO (sqlError "42809" (fName f ++ " is not an aggregate function"))
 callExpr r f = do
   let hostCands = hostFuncsNamed (hostRegistry r) (fName f)
   hosted <- if null hostCands || fStar f || fDistinct f || not (null (fOrder f)) || isJust (fFilter f) then pure Nothing else hostFunction r (fName f) hostCands (fArgs f)
@@ -2086,7 +2156,7 @@ narrowByCategory positions cands0 = foldl step cands0 positions
       KComposite -> 'C'
       KEnum -> 'E'
       _ -> 'U'
-    builtinPreferred t = tKind t `elem` [KText, KF64, KTimestamptz, KInterval, KBool]
+    builtinPreferred t = tKind t `elem` [KText, KTimestamptz, KInterval, KBool]
 
 -- | Convert an argument to its slot: unchanged when it already is, a registered implicit cast's call,
 -- or a built-in integer widening.
@@ -2140,7 +2210,7 @@ callBuiltin' r f = do
               loop (a : rest) t acc
                 | isBareString a || textParam r a = loop rest t (Nothing : acc)
                 | otherwise = do
-                    -- an integer literal is no-context here, i64 (types.md §6, grammar.md §51)
+                    -- an integer literal takes its own width here (types.md §6, grammar.md §51)
                     e <- resolve r a (if isIntLiteral a then Nothing else t)
                     t' <- if isNullLit a then pure t else Just <$> maybe (pure (exType e)) (\x -> throwR (common x (exType e))) t
                     loop rest t' (Just e : acc)
@@ -2180,7 +2250,9 @@ callBuiltin' r f = do
                     go args
              foldWith r e {exNode = NAdmitted "coalesce" args}
       | fName f `elem` ["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value"] ->
-          throwIO (sqlError "42809" ("window function " ++ fName f ++ " requires an OVER clause"))
+          if windowArity (fName f) (length (fArgs f)) || fName f `elem` ["rank", "dense_rank", "percent_rank", "cume_dist"]
+            then throwIO (sqlError "42809" ("window function " ++ fName f ++ " requires an OVER clause"))
+            else throwIO (undefinedFunction ("function " ++ fName f ++ " does not exist"))
       | fName f `elem` ["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg", "array_agg"] || fName f `elem` hostAggNames (hostRegistry r) ->
           throwIO (sqlError "42803" ("aggregate function " ++ fName f ++ "() is not allowed in this context"))
       | fDistinct f || fStar f || not (null (fOrder f)) || isJust (fFilter f) ->
@@ -2243,20 +2315,24 @@ inFoldDomain v = case vDatum v of
   DArray a -> all (\e -> tKind (vType e) /= KArray && inFoldDomain e) (arrElems a)
   _ -> False
 
--- | Built-in functions every overload of which the catalog classifies `traps = false` and
--- immutable (functions.md §15): their calls over constants fold (planner.md §3.7).
-nonTrappingCalls :: [String]
-nonTrappingCalls =
-  [ n
-  | n <- MS.keys byName
-  , let fs = byName MS.! n
-  , all (\f -> not (ffTraps f) && ffVolatility f == "immutable") fs
-  ]
-  where
-    byName = MS.fromListWith (++) [(ffName f, [f]) | f <- functionFacts]
+-- planner.md §3.7. The matcher may choose an immutable overload of a
+-- stable name. A trapping call is tried under the private meter, while a
+-- regular expression always uses the statement's meter.
+immutableCall :: String -> [Expression] -> Bool
+immutableCall n args
+  | "regexp_" `isPrefixOf` n || n `elem` ["similar_to_escape", "extract", "timezone", "nullif"] = False
+  | n `elem` ["like", "not like", "ilike", "not ilike", "div", "gcd", "lcm", "width_bucket", "num_nulls", "num_nonnulls"] = True
+  | n == "||" = all ((`elem` [KText, KBytea]) . tKind . exType) args
+  | n == "date_trunc" = all ((/= KTimestamptz) . tKind . exType) args
+  | otherwise =
+      let fs = MS.findWithDefault [] n immutableRows
+          matching = filter ((== length args) . ffArity) fs
+          candidates = if null matching then fs else matching
+       in not (null candidates) && all ((== "immutable") . ffVolatility) candidates
 
--- | Fold an admitted node whose operands are fold-domain constants, then drop a constant AND/OR
--- operand that cannot change the value. A failing evaluation leaves the node as written.
+immutableRows :: MS.Map String [FunctionFact]
+immutableRows = MS.fromListWith (++) [(ffName f, [f]) | f <- functionFacts]
+
 -- | The environment's host registry (host-types.md).
 hostRegistry :: Resolver -> HostRegistry
 hostRegistry r = maybe emptyRegistry (envHost . mEnv) (rMeter r)
@@ -2301,8 +2377,7 @@ hostCastExpr r value operand target
         v <- exRun operand m
         if isNull v then pure (nullOf target) else case vDatum v of
           _ -> castValue (Just m) (Value tText (DText (hostOutput v))) target)) {exNode = NAdmitted "cast" [operand]}
-  | isHost target || tKind target == KBool = throwIO (sqlError "42804" ("cannot cast " ++ typeName from ++ " to " ++ typeName target))
-  | otherwise = throwIO (featureNotSupported ("casting from " ++ typeName from ++ " is not supported yet"))
+  | otherwise = throwIO (sqlError "42846" ("cannot cast type " ++ typeName from ++ " to " ++ typeName target))
   where
     from = exType operand
     isStr v = case v of
@@ -2326,7 +2401,7 @@ foldExpression env e = do
     NConst -> pure x
     NColumn _ -> pure x
     NParam _ _ -> pure x
-    NCall n args | n `elem` ["like", "not like", "ilike", "not ilike"] || n `elem` nonTrappingCalls -> attempt x args True
+    NCall n args | immutableCall n args -> attempt x args True
     -- an immutable host call over constants folds: host code under the purity rule (host-types.md §10)
     NCall n args | "host:" `isPrefixOf` n -> attempt x args True
     NCall _ _ -> pure x
@@ -2364,9 +2439,10 @@ foldExpression env e = do
             sc <- newSessionCost
             fm <- newMeter sc 10000 0 0 utcZone env mempty
             res <- try (exRun x fm) :: IO (Either SqlError Value)
+            reserved <- readIORef (mScalarUsed fm)
             case res of
               -- a function call's output is bounded at 1024 payload bytes (planner.md §3.7)
-              Right v | resultOk v, not call || payload v <= 1024 -> pure (Just ((constExpr v) {exType = exType x, exColl = exColl x}))
+              Right v | reserved == 0, resultOk v, not call || payload v <= 1024 -> pure (Just ((constExpr v) {exType = exType x, exColl = exColl x}))
               _ -> pure Nothing
           else pure Nothing
       case folded of

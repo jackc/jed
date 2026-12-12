@@ -9,6 +9,7 @@ module Jed.Encoding
   , encodeBody
   , decodeValue
   , decodeBody
+  , decodeStoredPath
   , fixedWidth
   , valueWidth
   , terminated
@@ -44,6 +45,7 @@ import Jed.Compare (rangeCreate)
 import Jed.Decimal
 import Jed.Error
 import Jed.JsonTypes
+import Jed.JsonPath (parseStoredPath)
 import Jed.Types
 import Jed.Utf8 (decode, encode, utf8Length, valid)
 import Jed.Value
@@ -367,6 +369,13 @@ decodeValue t = do
 liftR :: Result a -> Reader a
 liftR = either failR pure
 
+decodeStoredPath :: SqlType -> B.ByteString -> Result Value
+decodeStoredPath t bs
+  | not (valid bs) = Left (corrupt "invalid UTF-8 in stored jsonpath")
+  | otherwise = case parseStoredPath (decode bs) of
+      Left _ -> Left (corrupt "invalid stored jsonpath")
+      Right path -> Right (Value t (DJsonpath path))
+
 decodeBody :: SqlType -> Reader Value
 decodeBody t = case tKind t of
   -- a host body by its class (host-types.md §8)
@@ -377,7 +386,10 @@ decodeBody t = case tKind t of
       b <- rU8
       when (b > 1) (failR (corrupt "invalid boolean"))
       pure (Value t (DBool (b /= 0)))
-    c -> Value t . DInt . fromInteger <$> rSigned (hostClassWidth c)
+    c -> do
+      n <- rSigned (hostClassWidth c)
+      when (maybe False (\h -> not (hiStoredInteger h n)) (hostInfo t)) (failR (corrupt "invalid host lane"))
+      pure (Value t (DInt (fromInteger n)))
   k | k `elem` [KI16, KI32, KI64] -> do
     n <- rSigned (fixedWidth t)
     pure (Value t (DInt (fromInteger n)))
@@ -416,6 +428,7 @@ decodeBody t = case tKind t of
   KJson -> do
     bs <- rU16 >>= rRaw
     pure (Value t (DJson (decode bs)))
+  KJsonpath -> rU16 >>= rRaw >>= either failR pure . decodeStoredPath t
   KJsonb -> Value t . DJsonb <$> decodeJsonbBody 0
   KDecimal -> do
     flags <- rU8

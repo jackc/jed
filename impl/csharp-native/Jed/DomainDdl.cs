@@ -34,10 +34,10 @@ internal static partial class StatementExecution
                 if (Taken(name)) throw new SqlException(SqlStates.DuplicateObject, $"constraint \"{name}\" for domain \"{create.Name}\" already exists");
                 notNull = name; continue;
             }
-            ValidateDomainCheck(catalog, baseSpec.Type, constraint.Check!, meter);
+            var pins = ValidateDomainCheck(catalog, baseSpec.Type, constraint.Check!, meter);
             var checkName = constraint.Name ?? GeneratedName(create.Name, "", "check", Taken);
             if (Taken(checkName)) throw new SqlException(SqlStates.DuplicateObject, $"constraint \"{checkName}\" for domain \"{create.Name}\" already exists");
-            checks.Add(new(checkName, constraint.CheckText!, false));
+            checks.Add(new(checkName, constraint.CheckText!, false, pins));
         }
         var domain = new CatalogDomain(create.Name, baseSpec, notNull, defaultText, collation, checks.OrderBy(check => check.Name, Utf8NameComparer.Instance).ToArray());
         pending.Catalog = (catalog with { Domains = (catalog.Domains ?? []).Append(domain).ToArray() }).BindTypes();
@@ -46,16 +46,13 @@ internal static partial class StatementExecution
     private static void ValidateDomainDefault(Catalog catalog, TypeSpec baseSpec, Expression value, string? text, Meter meter)
     {
         _ = WithDefault(new CatalogColumn("value", baseSpec with { Domain = null, Plan = null }), value, text ?? "", meter, catalog);
-        if (value.Op is not ("null" or "integer" or "decimal" or "text" or "boolean") && HostCasts.ContainsHostCall(Resolve.Expr(Resolve.BindTypes(value, catalog, meter.Temporal), baseSpec.Type)))
-            throw Errors.Unsupported("host function in a domain default");
     }
-    private static void ValidateDomainCheck(Catalog catalog, SqlType type, Expression check, Meter meter)
+    private static CatalogHostDependency[]? ValidateDomainCheck(Catalog catalog, SqlType type, Expression check, Meter meter)
     {
         ValidateStoredExpression(check);
         var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(check, catalog, meter.Temporal), [DomainPlan.ValueColumn(type)]));
         if (resolved.Type != SqlType.Boolean && resolved.Type != SqlType.Unknown) throw Errors.Type("argument of CHECK must be type boolean");
-        // domain.md §7: a domain check may call no host function.
-        if (HostCasts.ContainsHostCall(resolved)) throw Errors.Unsupported("host function in a domain check");
+        return HostDependencies.Collect([resolved], immutable: false);
     }
     private static CatalogDomain AlterTargetDomain(Catalog catalog, string name)
     {
@@ -147,11 +144,11 @@ internal static partial class StatementExecution
             {
                 var check = alter.Added!;
                 var baseType = catalog.DomainSpec(domain.Name)!.Type;
-                ValidateDomainCheck(catalog, baseType, check.Check!, meter);
+                var pins = ValidateDomainCheck(catalog, baseType, check.Check!, meter);
                 var name = check.Name ?? GeneratedName(domain.Name, "", "check", Taken);
                 if (Taken(name)) throw new SqlException(SqlStates.DuplicateObject, $"constraint \"{name}\" for domain \"{domain.Name}\" already exists");
                 if (!check.NotValid) await ScanCheck(database, pending, domain, baseType, check.CheckText!, meter, token).ConfigureAwait(false);
-                updated = domain with { Checks = domain.Checks.Append(new(name, check.CheckText!, check.NotValid)).OrderBy(item => item.Name, Utf8NameComparer.Instance).ToArray() };
+                updated = domain with { Checks = domain.Checks.Append(new(name, check.CheckText!, check.NotValid, pins)).OrderBy(item => item.Name, Utf8NameComparer.Instance).ToArray() };
                 break;
             }
             case "validate":

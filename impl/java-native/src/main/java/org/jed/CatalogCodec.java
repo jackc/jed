@@ -30,6 +30,7 @@ final class CatalogCodec {
         CatalogTree.Loaded catalog = CatalogTree.open(pager, meta);
         Map<String, byte[]> states = new TreeMap<>();
         List<byte[]> stream = new ArrayList<>();
+        List<Map.Entry<byte[],byte[]>> routines = new ArrayList<>();
         boolean database = false;
         List<Map.Entry<String, byte[]>> directoryEntries = new ArrayList<>();
         Map<String, SqlType> enums = new TreeMap<>(); Map<String, byte[]> domainBodies = new TreeMap<>();
@@ -37,6 +38,7 @@ final class CatalogCodec {
             CatalogTree.Split key = CatalogTree.split(stored.getKey()); byte[] body = stored.getValue();
             Encoding.Sink entry = new Encoding.Sink(false);
             switch (key.group()) {
+                case RoutineCatalog.FUNCTION, RoutineCatalog.OPERATOR, RoutineCatalog.AGGREGATE, RoutineCatalog.CAST -> { routines.add(stored); continue; }
                 case CatalogTree.DATABASE -> { if (body.length != 0) throw corrupt("the catalog's database entry has a body"); database = true; continue; }
                 case CatalogTree.STATE -> { states.put(text(key.name()), body); continue; }
                 // v74: the type directory sorts last but resolves first; every type reference indexes it.
@@ -107,6 +109,11 @@ final class CatalogCodec {
                             && ((flags & 52) != 0 || (flags & 8) != 0 && !generated)) throw corrupt("invalid array or range column flags");
                         if ((flags & 64) != 0 && !CollationDerivation.collatable(type)) throw corrupt("collation on non-text column");
                         SqlParser.StoredExpression generation = generated ? storedExpression(text(in.sized()), "generation expression of column \"" + colName + "\" of table \"" + name + "\"") : null;
+                        if (generated) {
+                            int generationFlags = in.u8();
+                            if (generationFlags > 1 || virtual && generationFlags != 0) throw corrupt("invalid generation flags");
+                            if (generationFlags != 0) generation = generation.withDependencies(readHostDependencies(in, directory));
+                        }
                         SqlParser.Expr value = generated ? null : (flags & 8) != 0 ? storedExpression(text(in.sized()), "default of column \"" + colName + "\" of table \"" + name + "\"")
                             : (flags & 4) == 0 ? null : new SqlParser.StoredValue(Encoding.read(in, type));
                         String collation = (flags & 64) == 0 ? "C" : name(in);
@@ -156,12 +163,25 @@ final class CatalogCodec {
                         if (previousExclusion != null && Arrays.compareUnsigned(previousExclusion, encoded) >= 0) throw corrupt("unordered exclusions"); previousExclusion = encoded;
                         List<Integer> ordinalsForExclusion = new ArrayList<>(); List<String> operators = new ArrayList<>();
                         for (int c = in.u16(); c > 0; c--) { int ordinal = in.u16(), operator = in.u8();
-                            if (ordinal >= columns.size() || operator > 1) throw corrupt("invalid exclusion element"); ordinalsForExclusion.add(ordinal); operators.add(operator == 0 ? "&&" : "="); }
+                            if (ordinal >= columns.size() || operator > 2) throw corrupt("invalid exclusion element");
+                            ordinalsForExclusion.add(ordinal);
+                            if (operator == 2) {
+                                String symbol = name(in);
+                                SqlType type = columns.get(ordinal).type();
+                                if (!GistTree.hostBounds(type) || !directory.signature(in).equals(HostCasts.base(type))) throw corrupt("invalid host exclusion type");
+                                operators.add(symbol);
+                            } else operators.add(operator == 0 ? "&&" : "=");
+                        }
                         Engine.Index backing = indexes.stream().filter(index -> index.name().equals(indexName)).findFirst().orElse(null);
                         if (ordinalsForExclusion.isEmpty() || !exclusionName.equals(indexName) || backing == null || backing.unique() || backing.kind() == 1
                             || !backing.keys().stream().map(Engine.IndexKey::column).toList().equals(ordinalsForExclusion)
                             || backing.kind() == 0 && operators.stream().anyMatch(operator -> !operator.equals("="))) throw corrupt("invalid exclusion backing index");
                         exclusions.add(new Engine.Exclusion(exclusionName, indexName, ordinalsForExclusion, operators));
+                    }
+                    for (var index : indexes) {
+                        if (index.kind() == 2 && index.predicate() == null && index.keys().stream().noneMatch(key -> key.expression() != null)
+                                && !index.hostDependencies().isEmpty() && exclusions.stream().noneMatch(e -> e.index().equals(index.name())))
+                            throw corrupt("unattached GiST host dependencies");
                     }
                     in.end();
                     if (root == 0) for (byte value : rootTag) if (value != 0) throw corrupt("nonzero empty table tag");
@@ -187,6 +207,12 @@ final class CatalogCodec {
         directory.finish();
         statistics.finish(tables);
         Engine.Snapshot snapshot = new Engine.Snapshot(tables, types == null ? resolveDefinitions(rawTypes, enums, rawDomains) : types, views, sequences, meta.txid(), collations);
+        List<RoutineCatalog.Definition> definitions = new ArrayList<>();
+        for (var stored : routines) {
+            var key = CatalogTree.split(stored.getKey());
+            definitions.add(RoutineCatalog.read(key.group(), text(key.name()), stored.getValue(), snapshot.types()));
+        }
+        snapshot = snapshot.withRoutines(definitions);
         for (Engine.Sequence sequence : sequences.values()) {
             if (tables.containsKey(sequence.name()) || views.containsKey(sequence.name())) throw corrupt("duplicate relation name");
             if (sequence.owner() != null) {
@@ -222,13 +248,33 @@ final class CatalogCodec {
                 keys.add(new Engine.IndexKey(ordinal, expression, type, false, false, ordinal >= 0 ? columns.get(ordinal).collation() : IndexCollations.derive(expression, bindings)));
             }
             int flags = in.u8(), kind = in.u8();
-            if ((flags & 192) != 0 || (flags & 32) != 0 && (flags & 1) == 0 || kind > 2 || kind != 0 && (flags & 17) != 0) throw corrupt("invalid index flags or kind");
-            // An unavailable host type's GiST index is kept as recorded (host-types.md §9).
-            if (kind == 2) for (var key : keys) { if (key.column() < 0) throw corrupt("GiST expression key"); if (key.type().kind() == SqlType.Kind.HOST && key.type().hostType().unavailable != null) continue; try { GistIndex.validateType(key.type()); } catch (SqlException failure) { throw corrupt("invalid GiST key type"); } }
+            if ((flags & 128) != 0 || (flags & 64) != 0 && kind == 0 || (flags & 32) != 0 && (flags & 1) == 0 || kind > 2 || kind != 0 && (flags & 17) != 0) throw corrupt("invalid index flags or kind");
+            if (kind == 2) {
+                if (keyCount > 32) throw corrupt("too many GiST keys");
+                // v90 stores the bound codec before the predicate, so reopening never needs to run SQL.
+                for (int k = 0; k < keyCount; k++) {
+                    var key = keys.get(k);
+                    SqlType keyType = key.type();
+                    if (key.expression() != null) {
+                        int code = in.u8();
+                        if (code != TypeDirectory.SCALAR && code != 17) throw corrupt("invalid GiST expression type descriptor");
+                        keyType = type(in, code, directory);
+                        if (code == TypeDirectory.SCALAR && TypeDirectory.typmod(keyType) != -1) throw corrupt("modified GiST expression type");
+                        keys.set(k, new Engine.IndexKey(-1, key.expression(), keyType, false, false));
+                    }
+                    if (keyType.kind() == SqlType.Kind.HOST && keyType.hostType().unavailable != null) continue;
+                    try { GistIndex.validateType(keyType); } catch (SqlException failure) { throw corrupt("invalid GiST key type"); }
+                }
+            }
             if (kind == 1) {
                 if (keyCount > 32) throw corrupt("too many GIN keys");
                 for (var key : keys) {
                     if (key.column() < 0) throw corrupt("GIN expression key");
+                    if (key.type().isHost()) {
+                        var layout = key.type().hostStorageClass();
+                        if (!layout.bytesLane() && !layout.integer() && !layout.isBool()) throw corrupt("invalid host GIN key class");
+                        continue;
+                    }
                     if (key.type().kind() == SqlType.Kind.ARRAY && key.type().element().kind() == SqlType.Kind.HOST && key.type().element().hostType().unavailable != null) continue;
                     try { GinIndex.validateType(key.type()); } catch (SqlException failure) { throw corrupt("invalid GIN key type"); }
                 }
@@ -238,13 +284,16 @@ final class CatalogCodec {
             if (root == 0) for (byte value : tag) if (value != 0) throw corrupt("nonzero empty index tag");
             SqlParser.StoredExpression predicate = (flags & 2) == 0 ? null : storedExpression(text(in.sized()), "index \"" + indexName + "\" of table \"" + table + "\"");
             List<HostDependencies.Dependency> hostDependencies = (flags & 4) == 0 ? List.of() : readHostDependencies(in, directory);
-            if (kind != 0 && !hostDependencies.isEmpty()) throw corrupt("host dependencies on non-B-tree index");
+            if ((flags & (kind == 2 ? 8 : 12)) != 0 && predicate == null && keys.stream().noneMatch(key -> key.expression() != null))
+                throw corrupt("dependencies on index without stored expressions");
             // An expression key may name a user type (ROW(...)::t, a cast to an enum or domain): resolve it against the loaded types.
             QueryEnvironment typeScope = new QueryEnvironment(null, new SqlValue[0]); typeScope.namedTypes(types);
-            ScalarPlan.Resolver schemaResolver = new ScalarPlan.Resolver(new SqlValue[0], bindings, new ScalarPlan.Frame(), typeScope, null).persisted().schemaFunctions(hostDependencies.stream().map(HostDependencies.Dependency::schemaFunction).toList());
+            ScalarPlan.Resolver schemaResolver = new ScalarPlan.Resolver(new SqlValue[0], bindings, new ScalarPlan.Frame(), typeScope, null).persisted();
+            schemaResolver.schemaFunctions(hostDependencies.stream().map(dep -> dep.schemaFunction(schemaResolver))
+                .filter(java.util.Objects::nonNull).toList());
             for (int k = 0; k < keys.size(); k++) {
                 var key = keys.get(k);
-                if (key.expression() == null) continue;
+                if (kind == 2 || key.expression() == null) continue;
                 SqlType keyType = SqlType.UNKNOWN;
                 // An expression over a host cast the opening environment lacks is unusable, not corrupt (host-types.md §9).
                 if (StoredDefinitions.parsed(key.expression())) try { keyType = schemaResolver.resolve(key.expression(), null).type(); } catch (SqlException failure) { if (hostDependencies.isEmpty()) throw failure; }
@@ -252,7 +301,6 @@ final class CatalogCodec {
             }
             IndexDependencies.TimeZones zones = IndexDependencies.TimeZones.none();
             if ((flags & 8) != 0) {
-                if (kind != 0) throw corrupt("timezone dependencies on non-B-tree index");
                 int dynamic = in.u8(), zoneCount = in.u16();
                 if (dynamic > 1 || dynamic == 0 && zoneCount == 0) throw corrupt("invalid timezone dependency list");
                 List<IndexDependencies.ZonePin> pins = new ArrayList<>(); byte[] lastName = null;
@@ -269,8 +317,19 @@ final class CatalogCodec {
                     var old = keys.get(k); keys.set(k, new Engine.IndexKey(old.column(), old.expression(), old.type(), (option & 1) != 0, (option & 2) != 0, old.collation())); }
                 if (any == 0) throw corrupt("noncanonical empty index options");
             }
+            if (kind == 1 || kind == 2) {
+                int expected = (int)keys.stream().filter(key -> kind == 1 ? key.type().isHost() : GistTree.hostBounds(key.type())).count();
+                if (((flags & 64) != 0) != (expected > 0) || expected > 0 && in.u16() != expected) throw corrupt("invalid GiST operator class count");
+                for (int k = 0; k < keys.size(); k++) {
+                    var key = keys.get(k);
+                    if (!(kind == 1 ? key.type().isHost() : GistTree.hostBounds(key.type()))) continue;
+                    if (!directory.signature(in).equals(HostCasts.base(key.type()))) throw corrupt("invalid GiST operator class type");
+                    var opclass = new GistIndex.Binding(name(in), name(in), in.unsigned(4));
+                    keys.set(k, new Engine.IndexKey(key.column(), key.expression(), key.type(), false, false, key.collation(), opclass));
+                }
+            }
             if (kind == 2) {
-                var loaded = GistTree.open(pager, new org.jed.storage.PagePointer(root, tag), meta.pageCount(), keys.stream().map(Engine.IndexKey::type).toList());
+                var loaded = GistTree.open(pager, new org.jed.storage.PagePointer(root, tag), meta.pageCount(), keys);
                 indexes.add(new Engine.Index(indexName, keys, false, false, predicate, kind, loaded.entries(), zones, loaded.tree(), hostDependencies));
             } else {
                 var tree = PersistentTree.openIndex(pager, root, meta.pageCount(), meta.remaps(), TableLeafCodec.index(), tag);
@@ -422,17 +481,29 @@ final class CatalogCodec {
         TypeDirectory.Writer directory = new TypeDirectory.Writer();
         for (SqlType type : snapshot.types().values()) {
             for (SqlType.Field field : type.fields()) directory.collect(field.declaredType());
-            if (type.kind() == SqlType.Kind.DOMAIN) directory.collect(type.definition().base());
+            if (type.kind() == SqlType.Kind.DOMAIN) {
+                directory.collect(type.definition().base());
+                for (var check : type.definition().checks()) collect(directory, check.expression().dependencies());
+            }
         }
         for (Engine.Table table : snapshot.tables().values()) {
-            for (Engine.Column column : table.columns()) directory.collect(column.declaredType());
+            for (Engine.Column column : table.columns()) {
+                directory.collect(column.declaredType());
+                if (column.isGenerated()) collect(directory, column.generated().dependencies());
+            }
             for (Engine.Check check : table.checks()) collect(directory, check.hostDependencies());
-            for (Engine.Index index : table.indexes()) collect(directory, index.hostDependencies());
+            for (Engine.Index index : table.indexes()) {
+                collect(directory, index.hostDependencies());
+                if (index.kind() == 2) for (var key : index.keys()) if (key.expression() != null) directory.collect(key.type());
+            }
         }
         return directory.build();
     }
     private static void collect(TypeDirectory.Writer directory, List<HostDependencies.Dependency> dependencies) {
-        for (var dependency : dependencies) { for (SqlType argument : dependency.arguments()) directory.collect(argument); directory.collect(dependency.result()); }
+        for (var dependency : dependencies) {
+            for (SqlType argument : dependency.arguments()) if (argument != SqlType.UNKNOWN) directory.collect(argument);
+            if (dependency.result() != SqlType.UNKNOWN) directory.collect(dependency.result());
+        }
     }
     /** One composite type's entry against a directory of exactly its fields' scalar types. */
     static byte[] definition(SqlType type) {
@@ -550,7 +621,13 @@ final class CatalogCodec {
         if (domain.defaultValue() != null) out.sized(SqlText.encode(domain.defaultValue().text()));
         if (domain.collation() != null) out.sized(SqlText.encode(domain.collation()));
         out.u16(domain.checks().size());
-        for (DomainDefinition.Check check : domain.checks()) { out.sized(SqlText.encode(check.name())); out.u8(check.notValid() ? 1 : 0); out.sized(SqlText.encode(check.expression().text())); }
+        for (DomainDefinition.Check check : domain.checks()) {
+            var deps = check.expression().dependencies();
+            out.sized(SqlText.encode(check.name()));
+            out.u8((check.notValid() ? 1 : 0) | (deps.isEmpty() ? 0 : 2));
+            out.sized(SqlText.encode(check.expression().text()));
+            if (!deps.isEmpty()) writeHostDependencies(out, deps, directory);
+        }
         return out.bytes();
     }
     private static DomainDefinition readDomain(String name, byte[] body, TypeDirectory.Loaded directory) {
@@ -566,8 +643,10 @@ final class CatalogCodec {
             String checkName = name(in); byte[] encoded = SqlText.encode(checkName);
             if (previous != null && Arrays.compareUnsigned(previous, encoded) >= 0 || checkName.equals(notNull)) throw corrupt("unordered or duplicate domain checks");
             previous = encoded;
-            int checkFlags = in.u8(); if ((checkFlags & ~1) != 0) throw corrupt("invalid domain check flags");
-            checks.add(new DomainDefinition.Check(checkName, checkFlags != 0, storedExpression(text(in.sized()), "check constraint \"" + checkName + "\" of domain \"" + name + "\"")));
+            int checkFlags = in.u8(); if ((checkFlags & ~3) != 0) throw corrupt("invalid domain check flags");
+            var expression = storedExpression(text(in.sized()), "check constraint \"" + checkName + "\" of domain \"" + name + "\"");
+            if ((checkFlags & 2) != 0) expression = expression.withDependencies(readHostDependencies(in, directory));
+            checks.add(new DomainDefinition.Check(checkName, (checkFlags & 1) != 0, expression));
         }
         in.end();
         return new DomainDefinition(name, base, notNull, defaultValue, collation, checks);
@@ -598,6 +677,11 @@ final class CatalogCodec {
             }
             if (expression != null) out.sized(SqlText.encode(expression.text()));
             else if (value != null) Encoding.write(out, value);
+            if (column.isGenerated()) {
+                var deps = column.generated().dependencies();
+                out.u8(deps.isEmpty() ? 0 : 1);
+                if (!deps.isEmpty()) writeHostDependencies(out, deps, directory);
+            }
             if (!column.collation().equals("C")) out.sized(SqlText.encode(column.collation()));
         }
         out.u16(table.primaryKey().length);
@@ -612,7 +696,12 @@ final class CatalogCodec {
             out.sized(SqlText.encode(index.name())); out.u16(index.keys().size());
             for (Engine.IndexKey key : index.keys()) { out.u16(key.column() < 0 ? 65535 : key.column()); if (key.column() < 0) out.sized(SqlText.encode(key.expression().text())); }
             boolean options = index.keys().stream().anyMatch(key -> key.descending() || key.nullsFirst());
-            out.u8((index.unique() ? 1 : 0) | (index.predicate() == null ? 0 : 2) | (index.hostDependencies().isEmpty() ? 0 : 4) | (index.timezoneDependencies().present() ? 8 : 0) | (options ? 16 : 0) | (index.constraint() ? 32 : 0)); out.u8(index.kind());
+            int opclasses = (int)index.keys().stream().filter(key -> key.opclass() != null).count();
+            out.u8((index.unique() ? 1 : 0) | (index.predicate() == null ? 0 : 2) | (index.hostDependencies().isEmpty() ? 0 : 4) | (index.timezoneDependencies().present() ? 8 : 0) | (options ? 16 : 0) | (index.constraint() ? 32 : 0) | (opclasses > 0 ? 64 : 0)); out.u8(index.kind());
+            if (index.kind() == 2) for (var key : index.keys()) if (key.expression() != null) {
+                if (key.type().kind() == SqlType.Kind.RANGE) directory.reference(out, key.type());
+                else directory.signature(out, key.type());
+            }
             if (index.predicate() != null) out.sized(SqlText.encode(index.predicate().text()));
             if (!index.hostDependencies().isEmpty()) writeHostDependencies(out, index.hostDependencies(), directory);
             if (index.timezoneDependencies().present()) {
@@ -620,6 +709,15 @@ final class CatalogCodec {
                 for (var pin : index.timezoneDependencies().pins()) { out.sized(SqlText.encode(pin.name())); out.sized(SqlText.encode(pin.version())); out.unsigned(Integer.toUnsignedLong(pin.crc()), 4); }
             }
             if (options) for (Engine.IndexKey key : index.keys()) out.u8((key.descending() ? 1 : 0) | (key.nullsFirst() ? 2 : 0));
+            if (opclasses > 0) {
+                out.u16(opclasses);
+                for (var key : index.keys()) if (key.opclass() != null) {
+                    directory.signature(out, key.type());
+                    out.sized(SqlText.encode(key.opclass().name()));
+                    out.sized(SqlText.encode(key.opclass().component()));
+                    out.unsigned(key.opclass().version(), 4);
+                }
+            }
         }
         out.u16(table.foreignKeys().size());
         for (Engine.ForeignKey key : table.foreignKeys()) {
@@ -630,7 +728,14 @@ final class CatalogCodec {
         out.u16(table.exclusions().size());
         for (Engine.Exclusion exclusion : table.exclusions()) {
             out.sized(SqlText.encode(exclusion.name())); out.sized(SqlText.encode(exclusion.index())); out.u16(exclusion.columns().size());
-            for (int i = 0; i < exclusion.columns().size(); i++) { out.u16(exclusion.columns().get(i)); out.u8(exclusion.operators().get(i).equals("&&") ? 0 : 1); }
+            var backing = table.indexes().stream().filter(index -> index.name().equals(exclusion.index())).findFirst().orElseThrow();
+            for (int i = 0; i < exclusion.columns().size(); i++) {
+                out.u16(exclusion.columns().get(i));
+                var key = backing.keys().get(i);
+                var operator = exclusion.operators().get(i);
+                if (key.opclass() == null) out.u8(operator.equals("&&") ? 0 : 1);
+                else { out.u8(2); out.sized(SqlText.encode(operator)); directory.signature(out, key.type()); }
+            }
         }
         return out.bytes();
     }
@@ -668,15 +773,32 @@ final class CatalogCodec {
         if (literal.kind() == Lexer.Kind.INTEGER || literal.kind() == Lexer.Kind.DECIMAL) return SqlCasts.cast(SqlValue.ofText(literal.text()), target);
         throw unsupported("catalog literal default");
     }
-    /** v74: every argument and the result is a code-26 reference with typmod −1; the list orders by argument type names. */
+    /** Code 26 names a concrete scalar. Code 27 preserves a generic slot or SQL type spelling. */
     private static List<HostDependencies.Dependency> readHostDependencies(Encoding.Reader in, TypeDirectory.Loaded directory) {
         int count = in.u16(); if (count == 0) throw corrupt("empty host dependency list");
         List<HostDependencies.Dependency> dependencies = new ArrayList<>(); HostDependencies.Dependency previous = null;
         for (int i = 0; i < count; i++) {
             String name = name(in); int argc = in.u16(); List<SqlType> arguments = new ArrayList<>();
-            for (int a = 0; a < argc; a++) arguments.add(directory.signature(in));
-            SqlType result = directory.signature(in); String component = name(in); long version = in.unsigned(4);
-            var dependency = new HostDependencies.Dependency(name, arguments, result, component, version);
+            List<String> spellings = new ArrayList<>();
+            for (int a = 0; a <= argc; a++) {
+                int code = in.u8();
+                if (code == TypeDirectory.SCALAR) { arguments.add(directory.signatureBody(in)); spellings.add(""); }
+                else if (code == 27) { arguments.add(SqlType.UNKNOWN); spellings.add(name(in)); }
+                else throw corrupt("invalid dependency type code");
+            }
+            SqlType result = arguments.removeLast(); String component = name(in); long version = in.unsigned(4);
+            int origin = in.u8();
+            if (origin > 1 || origin == 1 && spellings.stream().anyMatch(String::isEmpty)) throw corrupt("invalid routine binding origin");
+            int roleCount = in.u16();
+            if (roleCount == 0) throw corrupt("empty binding roles");
+            List<String> roles = new ArrayList<>();
+            for (int r = 0; r < roleCount; r++) {
+                String role = text(in.sized());
+                if (!role.isEmpty() && !role.equals("::") && !Lexer.operatorSymbol(role)) throw corrupt("invalid binding role");
+                if (!roles.isEmpty() && SqlText.compare(roles.getLast(), role) >= 0) throw corrupt("unordered binding roles");
+                roles.add(role);
+            }
+            var dependency = new HostDependencies.Dependency(name, arguments, result, component, version, roles, origin, spellings);
             if (previous != null && HostDependencies.compare(previous, dependency) >= 0) throw corrupt("unordered host dependencies");
             dependencies.add(dependency); previous = dependency;
         }
@@ -686,8 +808,14 @@ final class CatalogCodec {
         out.u16(dependencies.size());
         for (var dependency : dependencies) {
             out.sized(SqlText.encode(dependency.name())); out.u16(dependency.arguments().size());
-            for (SqlType argument : dependency.arguments()) directory.signature(out, argument);
-            directory.signature(out, dependency.result()); out.sized(SqlText.encode(dependency.componentId())); out.unsigned(dependency.semanticVersion(), 4);
+            for (int i = 0; i < dependency.spellings().size(); i++) {
+                String spelling = dependency.spellings().get(i);
+                if (spelling.isEmpty()) directory.signature(out, i < dependency.arguments().size() ? dependency.arguments().get(i) : dependency.result());
+                else { out.u8(27); out.sized(SqlText.encode(spelling)); }
+            }
+            out.sized(SqlText.encode(dependency.componentId())); out.unsigned(dependency.semanticVersion(), 4);
+            out.u8(dependency.origin()); out.u16(dependency.roles().size());
+            for (String role : dependency.roles()) out.sized(SqlText.encode(role));
         }
     }
     private static String name(Encoding.Reader in) {

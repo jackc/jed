@@ -1,0 +1,136 @@
+# An exact SQL overload can displace a host function or a built-in that
+# previously needed the label-to-text cast. Watch for disappearing calls.
+# requires: host.types, host.typed_kernels, host.persisted_deps, ddl.create_cast, ddl.create_function, ddl.check, cast.explicit, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, ddl.index_expr, ddl.reindex, dml.insert, query.select, query.where_eq, func.casing, types.i32, types.text, types.array
+# load-extension: layouts
+
+statement ok
+CREATE TABLE words (id i32 PRIMARY KEY, v label)
+
+statement ok
+INSERT INTO words VALUES (1, 'X')
+
+statement ok
+CREATE UNIQUE INDEX words_twice ON words (twice(v))
+
+statement ok
+CREATE UNIQUE INDEX words_lower ON words (lower(v))
+
+query TT nosort
+SELECT twice(v), lower(v) FROM words
+----
+XX
+x
+
+statement ok
+CREATE FUNCTION twice(label) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
+
+query I nosort
+SELECT id FROM words WHERE twice(v) = 'label@jed.example/layouts'
+----
+1
+
+statement ok
+INSERT INTO words VALUES (2, 'Y')
+
+statement ok
+REINDEX INDEX words_twice
+
+statement error 23505
+INSERT INTO words VALUES (3, 'X')
+
+statement ok
+DROP INDEX words_twice
+
+statement ok
+CREATE FUNCTION lower(label) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
+
+query I rowsort
+SELECT id FROM words WHERE lower(v) = 'label@jed.example/layouts'
+----
+1
+2
+
+statement ok
+INSERT INTO words VALUES (3, 'Z')
+
+statement ok
+REINDEX INDEX words_lower
+
+statement error 23505
+INSERT INTO words VALUES (4, 'x')
+
+# Changing array argument expansion also changes which calls match.
+statement ok
+CREATE FUNCTION prefix_words(p text, xs text[]) RETURNS text LANGUAGE internal AS 'jed.example/layouts.prefix_all'
+
+statement ok
+CREATE INDEX joined_words ON words (prefix_words('>', ARRAY[v::text]))
+
+statement error 2BP01
+CREATE OR REPLACE FUNCTION prefix_words(p text, VARIADIC xs text[]) RETURNS text LANGUAGE internal AS 'jed.example/layouts.prefix_all'
+
+# An I/O cast must keep its original behavior even when a function the
+# index already uses by name later becomes a registered cast.
+statement ok
+CREATE FUNCTION hex_name(hex8) RETURNS text LANGUAGE internal AS 'jed.example/layouts.describe'
+
+statement ok
+CREATE TABLE h (id i32 PRIMARY KEY, v hex8)
+
+statement ok
+CREATE UNIQUE INDEX both_forms ON h ((v::text), hex_name(v))
+
+statement ok
+INSERT INTO h VALUES (1,'00000000000000ff')
+
+statement ok
+CREATE CAST (hex8 AS text) WITH FUNCTION hex_name(hex8)
+
+query B nosort
+SELECT v::text = hex_name(v) FROM h
+----
+true
+
+statement error 23505
+INSERT INTO h VALUES (2,'00000000000000ff')
+
+statement ok
+INSERT INTO h VALUES (2,'0000000000000001')
+
+statement ok
+REINDEX INDEX both_forms
+
+statement error 23505
+INSERT INTO h VALUES (3,'0000000000000001')
+
+# A new check selects both roles and prevents removing the cast.
+statement ok
+CREATE TABLE typed (v hex8 CHECK (v::text = hex_name(v)))
+
+statement ok
+INSERT INTO typed VALUES ('00000000000000ff')
+
+statement error 2BP01
+DROP CAST (hex8 AS text)
+
+statement ok
+DROP TABLE typed
+
+# An element-wise cast needs the same dependency, with no named call.
+statement ok
+CREATE TABLE via_array (v hex8 CHECK (ARRAY[v]::text[] = ARRAY['hex8@jed.example/layouts']))
+
+statement ok
+INSERT INTO via_array VALUES ('00000000000000ff')
+
+statement error 2BP01
+DROP CAST (hex8 AS text)
+
+statement ok
+DROP TABLE via_array
+
+statement ok
+DROP CAST (hex8 AS text)
+
+statement error 23505
+INSERT INTO h VALUES (3,'00000000000000ff')

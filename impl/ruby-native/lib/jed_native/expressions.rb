@@ -73,9 +73,30 @@ module JedNative
 
     def contextual_binary(op, left, right)
       return if %w[-> ->> #> #>> ? ?| ?& ||].include?(op)
+      if %w[+ - * / %].include?(op)
+        unknown = ->(expr) { %w[unknown null].include?(expr.type) ||
+                               expr.kind == :literal && expr.type == 'text' && expr.extra&.dig(:untyped) }
+        raise Error.new('42725', 'operator is not unique') if unknown.call(left) && unknown.call(right)
+        [[left, right], [right, left]].each do |arg, sibling|
+          next unless arg.kind == :literal && %w[unknown null].include?(arg.type)
+          raise Error.new('42725', 'operator is not unique') if op == '+' && %w[time date].include?(sibling.type)
+          arg.type = if op == '+' && %w[timestamp timestamptz].include?(sibling.type)
+            'interval'
+          elsif %w[* /].include?(op) && sibling.type == 'interval'
+            'f64'
+          else
+            sibling.type
+          end
+        end
+      end
       comparison = %w[= <> != < <= > >= is\ distinct\ from is\ not\ distinct\ from].include?(op)
       [[left, right], [right, left]].each do |constant, other|
         next unless constant.kind == :param && !constant.extra&.dig(:explicit_cast) || constant.kind == :literal && constant.extra&.dig(:untyped)
+        if constant.kind == :literal
+          # Pair operators choose a result width without narrowing literals.
+          next if Types::INTEGER_BITS.key?(constant.type) && Types::INTEGER_BITS.key?(other.type)
+          next if %w[f32 f64].include?(other.type) && %w[i16 i32 i64 decimal].include?(constant.type)
+        end
         next if %i[literal param].include?(other.kind)
         numeric = %w[i16 i32 i64 f32 f64 decimal]
         next unless comparison || numeric.include?(constant.type) && numeric.include?(other.type)
@@ -120,6 +141,13 @@ module JedNative
       return 'date' if left == 'date' && Types::INTEGER_BITS.key?(right)
       return 'interval' if %w[timestamp timestamptz].include?(left) && %w[timestamp timestamptz].include?(right) && op == '-'
       return left == 'date' ? 'timestamp' : left if %w[date timestamp timestamptz].include?(left) && right == 'interval'
+      if %w[+ - * / %].include?(op)
+        if [left, right].all? { |t| %w[i16 i32 i64 decimal f32 f64].include?(t) }
+          return 'f64' if [left, right].any? { |t| %w[f32 f64].include?(t) } && left != right
+        elsif !Types::RANGES.key?(left) && !%w[unknown null].include?(left) && !%w[unknown null].include?(right)
+          raise Error.new('42883', "operator does not exist: #{left} #{op} #{right}")
+        end
+      end
       common_type(left, right)
     end
 

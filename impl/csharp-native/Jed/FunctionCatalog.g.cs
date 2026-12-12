@@ -1,11 +1,12 @@
-// Generated data from 6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f.
+// Generated data from 75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8.
 // Regenerate only with mise run csharp-native:codegen.
 namespace Jed;
 
 internal static class FunctionCatalog
 {
-    internal static readonly string[] OverloadableOperators = ["+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "<<=", ">>=", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"];
-    internal static readonly string[] HandResolved = ["array_to_json", "cume_dist", "date_trunc", "dense_rank", "div", "gcd", "generate_series", "generate_subscripts", "grouping", "json_array_elements", "json_array_elements_text", "json_each", "json_each_text", "json_object", "json_object_keys", "json_populate_recordset", "json_scalar", "json_to_recordset", "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_each", "jsonb_each_text", "jsonb_insert", "jsonb_object", "jsonb_object_keys", "jsonb_path_exists", "jsonb_path_exists_tz", "jsonb_path_match", "jsonb_path_match_tz", "jsonb_path_query", "jsonb_path_query_array", "jsonb_path_query_array_tz", "jsonb_path_query_first", "jsonb_path_query_first_tz", "jsonb_populate_recordset", "jsonb_set", "jsonb_set_lax", "jsonb_to_recordset", "lcm", "merge_action", "mod", "mode", "percent_rank", "percentile_cont", "percentile_disc", "rank", "regexp_matches", "regexp_split_to_table", "row_to_json", "string_to_table", "timezone", "to_json", "to_jsonb", "unnest", "width_bucket"];
+    internal static readonly string[] OverloadableOperators = ["+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"];
+    internal static readonly string[] HostPredicates = ["~", "~~"];
+    internal static readonly string[] HandResolved = ["array_to_json", "cume_dist", "date_trunc", "dense_rank", "div", "gcd", "generate_series", "generate_subscripts", "grouping", "json_array_elements", "json_array_elements_text", "json_each", "json_each_text", "json_object", "json_object_keys", "json_populate_record", "json_populate_recordset", "json_scalar", "json_to_record", "json_to_recordset", "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_each", "jsonb_each_text", "jsonb_insert", "jsonb_object", "jsonb_object_keys", "jsonb_path_exists", "jsonb_path_exists_tz", "jsonb_path_match", "jsonb_path_match_tz", "jsonb_path_query", "jsonb_path_query_array", "jsonb_path_query_array_tz", "jsonb_path_query_first", "jsonb_path_query_first_tz", "jsonb_path_query_tz", "jsonb_populate_record", "jsonb_populate_recordset", "jsonb_set", "jsonb_set_lax", "jsonb_to_record", "jsonb_to_recordset", "lcm", "merge_action", "mod", "mode", "percent_rank", "percentile_cont", "percentile_disc", "rank", "regexp_matches", "regexp_split_to_table", "row_to_json", "string_to_table", "timezone", "to_json", "to_jsonb", "unnest", "width_bucket"];
     internal static readonly FunctionFact[] Facts =
     [
         new("abs", ["integer"], "promoted", "propagates", 1, false, [], [], "immutable"),
@@ -59,6 +60,7 @@ internal static class FunctionCatalog
         new("sign", ["decimal"], "decimal", "propagates", 1, false, [], [], "immutable"),
         new("sign", ["float"], "f64", "propagates", 1, false, [], [], "immutable"),
         new("factorial", ["integer"], "decimal", "propagates", 1, false, [], [], "immutable"),
+        new("div", ["decimal", "decimal"], "decimal", "propagates", 1, false, [], [], "immutable"),
         new("scale", ["decimal"], "i32", "propagates", 1, false, [], [], "immutable"),
         new("min_scale", ["decimal"], "i32", "propagates", 1, false, [], [], "immutable"),
         new("trim_scale", ["decimal"], "decimal", "propagates", 1, false, [], [], "immutable"),
@@ -126,16 +128,16 @@ internal static class FunctionCatalog
         new("array_position", ["anycompatiblearray", "anycompatible"], "i32", "none", 1, false, [], [], "immutable"),
         new("array_position", ["anycompatiblearray", "anycompatible", "integer"], "i32", "none", 1, false, [], [], "immutable"),
         new("array_positions", ["anycompatiblearray", "anycompatible"], "i32[]", "none", 1, false, [], [], "immutable"),
-        new("array_to_string", ["anyarray", "text"], "text", "none", 1, false, [], [], "immutable"),
-        new("array_to_string", ["anyarray", "text", "text"], "text", "none", 1, false, [], [], "immutable"),
+        new("array_to_string", ["anyarray", "text"], "text", "none", 1, false, [], [], "stable"),
+        new("array_to_string", ["anyarray", "text", "text"], "text", "none", 1, false, [], [], "stable"),
         new("string_to_array", ["text", "text"], "text[]", "none", 1, false, [], [], "immutable"),
         new("string_to_array", ["text", "text", "text"], "text[]", "none", 1, false, [], [], "immutable"),
         new("lower", ["anyrange"], "anyelement", "propagates", 1, false, [], [], "immutable"),
         new("upper", ["anyrange"], "anyelement", "propagates", 1, false, [], [], "immutable"),
         new("enum_first", ["anyenum"], "anyenum", "none", 1, false, [], [], "stable"),
         new("enum_last", ["anyenum"], "anyenum", "none", 1, false, [], [], "stable"),
-        new("enum_range", ["anyenum"], "anyenumarray", "none", 1, false, [], [], "stable"),
-        new("enum_range", ["anyenum", "anyenum"], "anyenumarray", "none", 1, false, [], [], "stable"),
+        new("enum_range", ["anyenum"], "anyarray", "none", 1, false, [], [], "stable"),
+        new("enum_range", ["anyenum", "anyenum"], "anyarray", "none", 1, false, [], [], "stable"),
         new("lower", ["text"], "text", "propagates", 1, false, [], [], "immutable"),
         new("upper", ["text"], "text", "propagates", 1, false, [], [], "immutable"),
         new("length", ["text"], "i32", "propagates", 1, false, [], [], "immutable"),
@@ -213,6 +215,7 @@ internal static class FunctionCatalog
         new("concat", ["any"], "text", "none", 1, true, [], [], "stable"),
         new("concat_ws", ["text", "any"], "text", "none", 1, true, [], [], "stable"),
         new("format", ["text", "any"], "text", "none", 1, true, [], [], "stable"),
+        new("format", ["text"], "text", "none", 1, false, [], [], "stable"),
         new("regexp_replace", ["text", "text", "text"], "text", "propagates", 1, false, [], [], "immutable"),
         new("regexp_replace", ["text", "text", "text", "text"], "text", "propagates", 1, false, [], [], "immutable"),
         new("regexp_match", ["text", "text"], "text[]", "propagates", 1, false, [], [], "immutable"),
@@ -252,6 +255,10 @@ internal static class FunctionCatalog
         new("tstzrange", ["timestamptz", "timestamptz", "text"], "tstzrange", "none", 1, false, [], [], "immutable"),
         new("daterange", ["date", "date"], "daterange", "none", 1, false, [], [], "immutable"),
         new("daterange", ["date", "date", "text"], "daterange", "none", 1, false, [], [], "immutable"),
+        new("int4range", ["integer", "integer"], "i32range", "none", 1, false, [], [], "immutable"),
+        new("int4range", ["integer", "integer", "text"], "i32range", "none", 1, false, [], [], "immutable"),
+        new("int8range", ["integer", "integer"], "i64range", "none", 1, false, [], [], "immutable"),
+        new("int8range", ["integer", "integer", "text"], "i64range", "none", 1, false, [], [], "immutable"),
         new("range_merge", ["anyrange", "anyrange"], "anyrange", "propagates", 1, false, [], [], "immutable"),
         new("jsonb_typeof", ["jsonb"], "text", "propagates", 1, false, [], [], "immutable"),
         new("json_typeof", ["json"], "text", "propagates", 1, false, [], [], "immutable"),
@@ -269,5 +276,20 @@ internal static class FunctionCatalog
         new("json_build_array", ["any"], "json", "none", 1, true, [], [], "immutable"),
         new("jsonb_build_object", ["any"], "jsonb", "none", 1, true, [], [], "immutable"),
         new("json_build_object", ["any"], "json", "none", 1, true, [], [], "immutable"),
+        new("jsonb_set", ["jsonb", "text[]", "jsonb", "boolean"], "jsonb", "propagates", 1, false, ["jsonb_in", "path", "replacement", "create_if_missing"], ["true"], "immutable"),
+        new("jsonb_set_lax", ["jsonb", "text[]", "jsonb", "boolean", "text"], "jsonb", "none", 1, false, ["jsonb_in", "path", "replacement", "create_if_missing", "null_value_treatment"], ["true", "'use_json_null'"], "immutable"),
+        new("jsonb_insert", ["jsonb", "text[]", "jsonb", "boolean"], "jsonb", "propagates", 1, false, ["jsonb_in", "path", "replacement", "insert_after"], ["false"], "immutable"),
+        new("json_object", ["text[]"], "json", "propagates", 1, false, [], [], "immutable"),
+        new("json_object", ["text[]", "text[]"], "json", "propagates", 1, false, [], [], "immutable"),
+        new("jsonb_object", ["text[]"], "jsonb", "propagates", 1, false, [], [], "immutable"),
+        new("jsonb_object", ["text[]", "text[]"], "jsonb", "propagates", 1, false, [], [], "immutable"),
+        new("jsonb_path_exists", ["jsonb", "jsonpath", "jsonb", "boolean"], "boolean", "propagates", 1, false, ["target", "path", "vars", "silent"], ["'{}'", "false"], "immutable"),
+        new("jsonb_path_exists_tz", ["jsonb", "jsonpath", "jsonb", "boolean"], "boolean", "propagates", 1, false, ["target", "path", "vars", "silent"], ["'{}'", "false"], "stable"),
+        new("jsonb_path_match", ["jsonb", "jsonpath", "jsonb", "boolean"], "boolean", "propagates", 1, false, ["target", "path", "vars", "silent"], ["'{}'", "false"], "immutable"),
+        new("jsonb_path_match_tz", ["jsonb", "jsonpath", "jsonb", "boolean"], "boolean", "propagates", 1, false, ["target", "path", "vars", "silent"], ["'{}'", "false"], "stable"),
+        new("jsonb_path_query_array", ["jsonb", "jsonpath", "jsonb", "boolean"], "jsonb", "propagates", 1, false, ["target", "path", "vars", "silent"], ["'{}'", "false"], "immutable"),
+        new("jsonb_path_query_array_tz", ["jsonb", "jsonpath", "jsonb", "boolean"], "jsonb", "propagates", 1, false, ["target", "path", "vars", "silent"], ["'{}'", "false"], "stable"),
+        new("jsonb_path_query_first", ["jsonb", "jsonpath", "jsonb", "boolean"], "jsonb", "propagates", 1, false, ["target", "path", "vars", "silent"], ["'{}'", "false"], "immutable"),
+        new("jsonb_path_query_first_tz", ["jsonb", "jsonpath", "jsonb", "boolean"], "jsonb", "propagates", 1, false, ["target", "path", "vars", "silent"], ["'{}'", "false"], "stable"),
     ];
 }

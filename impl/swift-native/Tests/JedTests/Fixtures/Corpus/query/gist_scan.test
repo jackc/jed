@@ -1,6 +1,6 @@
 # GiST-bounded scans — a GiST index narrows a SELECT / UPDATE / DELETE over a range column by the
 # && (overlaps) and @> (contains) operators (spec/design/gist.md §5). With a GiST index present,
-# the planner DESCENDS the index's resident R-tree to candidate rows and re-applies the original
+# the planner DESCENDS the index's R-tree to candidate rows and re-applies the original
 # predicate as the residual WHERE filter, so the RESULT is identical to the full-scan answer — this
 # file pins that the index is transparent (correct rows, including across INSERT/UPDATE/DELETE
 # maintenance, and the degenerate empty-query cases). The PostgreSQL oracle agrees (the rows do not

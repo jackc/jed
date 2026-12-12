@@ -50,12 +50,7 @@ internal enum DomainRebuilder {
         for table in source.catalog.tables {
             for index in table.indexes where index.kind == 2 {
                 let rowTypes = try target.tableTypes(table)
-                let ops = try index.keys.map { key -> GistOpclass in
-                    guard case .column(let ordinal) = key, rowTypes.indices.contains(ordinal) else {
-                        throw JedError.corruption("invalid GiST rebuild column")
-                    }
-                    return try GistOpclass(type: rowTypes[ordinal])
-                }
+                let ops = try index.gistOpclasses(rowTypes)
                 guard let store = target.indexes[index.name] else { throw JedError.corruption("missing GiST rebuild store") }
                 var cursor = store.cursor(), keys: [[UInt8]] = []
                 while let record = try cursor.next() { keys.append(record.key) }

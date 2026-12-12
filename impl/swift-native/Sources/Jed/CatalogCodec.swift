@@ -2,6 +2,7 @@ internal enum CatalogEntry: Sendable {
     case composite(CatalogComposite), sequence(CatalogSequence), collation(CatalogCollation)
     case table(CatalogTable), statistic(CatalogStatisticEntry), view(CatalogView)
     case enumType(CatalogEnum), domain(CatalogDomainType)
+    case definition(CatalogDefinition)
 }
 
 internal struct CatalogStatisticEntry: Sendable {
@@ -64,6 +65,9 @@ internal enum CatalogCodec {
                 guard typmod >= -1 else { throw JedError.corruption("a typmod below -1") }
                 if typmod >= 0, case .host(let host) = resolved {
                     // A use stores in its typmod's class (layout-classes.md §13.7 7i).
+                    if host.decimalIO, HostTypeReference.decimalModifier(typmod) == nil {
+                        throw JedError.corruption("invalid decimal host typmod")
+                    }
                     use.hostTypmod = typmod
                     return .host(host.forUse(typmod: typmod))
                 }
@@ -112,7 +116,10 @@ internal enum CatalogCodec {
         w.u8(flags)
         if !field { try typeRest(column.type, column.type.type, dir, &w) }
         if !field {
-            if let generated = column.generated { try short(generated.text, &w) }
+            if let generated = column.generated {
+                try short(generated.text, &w); w.u8(generated.hosts.isEmpty ? 0 : 1)
+                if !generated.hosts.isEmpty { try hosts(generated.hosts, dir, &w) }
+            }
             else {
                 switch column.defaultValue {
                 case .constant(let value): w.append(try ValueCodec.encode(value, type: column.type.resolve([:])))
@@ -166,32 +173,39 @@ internal enum CatalogCodec {
             column.defaultValue = .constant(present == 1 ? .null : try ValueCodec.readBody(&r, type: type.resolve([:])))
         } else if flags & 8 != 0 {
             let text = CatalogExpression(try short(&r))
-            if generated { column.generated = text; column.generatedVirtual = flags & 1 != 0 } else { column.defaultValue = .expression(text) }
+            if generated {
+                let dependencies = try r.u8()
+                column.generatedVirtual = flags & 1 != 0
+                guard dependencies == 0 || (dependencies == 1 && !column.generatedVirtual) else {
+                    throw JedError.corruption("invalid generated column flags")
+                }
+                column.generated = text
+                if dependencies == 1 { column.generated?.hosts = try hosts(&r, dir) }
+            } else { column.defaultValue = .expression(text) }
         }
         if flags & 64 != 0 { column.type.collation = try short(&r) }
         return column
     }
-    /// v74 order: by name, then the argument types' names one by one, a
-    /// list before every list it is a prefix of.
     static func hostOrder(_ a: CatalogHostDependency, _ b: CatalogHostDependency) -> Bool {
         if a.name != b.name { return a.name < b.name }
-        let left = a.arguments.map { Array($0.typeName.utf8) }, right = b.arguments.map { Array($0.typeName.utf8) }
-        return left.lexicographicallyPrecedes(right) { $0.lexicographicallyPrecedes($1) }
+        let left = a.arguments.map(\.name), right = b.arguments.map(\.name)
+        if left == right { return !a.sqlDefined && b.sqlDefined }
+        return left.lexicographicallyPrecedes(right)
     }
     private static func hosts(_ values: [CatalogHostDependency], _ dir: TypeDirectory, _ w: inout ByteWriter) throws {
         try count(values.count, &w)
         for value in values.sorted(by: hostOrder) {
             try short(value.name, &w); try count(value.arguments.count, &w)
-            func signature(_ type: CatalogType) throws {
-                switch type {
-                case .scalar(let scalar): w.u16(try dir.rank(scalar))
-                case .host(let host): w.u16(try dir.rank(host))
-                default: throw JedError.corruption("invalid host dependency type")
+            for slot in value.arguments + [value.result] {
+                switch slot {
+                case .concrete(let type):
+                    w.u8(26); try typeRest(CatalogTypeUse(type), type, dir, &w)
+                case .spelling(let name): w.u8(27); try short(name, &w)
                 }
             }
-            for argument in value.arguments { w.u8(26); try signature(argument); w.i32(-1) }
-            w.u8(26); try signature(value.result); w.i32(-1)
             try short(value.component, &w); w.u32(value.version)
+            w.u8(value.sqlDefined ? 1 : 0); try count(value.roles.count, &w)
+            for role in value.roles { try short(role, &w) }
         }
     }
     private static func signatureType(_ dir: TypeDirectory, _ r: inout ByteReader) throws -> CatalogType {
@@ -206,11 +220,34 @@ internal enum CatalogCodec {
         guard count > 0 else { throw JedError.corruption("empty host dependency list") }
         for _ in 0..<count {
             let name = try short(&r), arity = Int(try r.u16())
-            var arguments: [CatalogType] = []
-            for _ in 0..<arity { arguments.append(try signatureType(dir, &r)) }
-            let result = try signatureType(dir, &r), component = try short(&r), version = try r.u32()
-            guard !name.utf8.isEmpty, !component.utf8.isEmpty else { throw JedError.corruption("empty host dependency identity") }
-            let value = CatalogHostDependency(name: name, arguments: arguments, result: result, component: component, version: version)
+            var slots: [CatalogSignatureSlot] = [], concrete = false
+            for _ in 0...arity {
+                switch try r.u8() {
+                case 26:
+                    let type = try dir.type(at: r.u16())
+                    guard try r.i32() == -1 else { throw JedError.corruption("typmod in function signature") }
+                    slots.append(.concrete(type)); concrete = true
+                case 27:
+                    let spelling = try short(&r)
+                    guard !spelling.utf8.isEmpty else { throw JedError.corruption("empty function slot") }
+                    slots.append(.spelling(spelling))
+                default: throw JedError.corruption("invalid function signature")
+                }
+            }
+            let result = slots.removeLast(), component = try short(&r), version = try r.u32()
+            let origin = try r.u8(), roles = Int(try r.u16())
+            guard !name.utf8.isEmpty, !component.utf8.isEmpty, roles > 0,
+                  origin == 0 || (origin == 1 && !concrete) else { throw JedError.corruption("invalid function dependency") }
+            var value = CatalogHostDependency(name: name, arguments: slots, result: result, component: component,
+                                              version: version, sqlDefined: origin == 1)
+            for _ in 0..<roles {
+                let role = try short(&r)
+                guard value.roles.last.map({ $0 < role }) ?? true,
+                      role.utf8.isEmpty || role.description == "::" || SQLLexer.isOperator(role.description) else {
+                    throw JedError.corruption("invalid function binding role")
+                }
+                value.roles.append(role)
+            }
             if let previous = output.last {
                 guard hostOrder(previous, value) else { throw JedError.corruption("host dependencies are not uniquely ordered") }
             }
@@ -234,6 +271,7 @@ internal enum CatalogCodec {
     static func encode(_ entry: CatalogEntry, encrypted: Bool, definition: Bool = false, directory: TypeDirectory) throws -> [UInt8] {
         var w = ByteWriter()
         switch entry {
+        case .definition(let value): return value.body
         case .composite(let value):
             w.u8(1); try short(value.name, &w); try count(value.fields.count, &w)
             for field in value.fields { try column(field, field: true, directory, &w) }
@@ -266,7 +304,10 @@ internal enum CatalogCodec {
                 let options = item.keyOptions.contains { $0 != 0 }
                 let flags: UInt8 = (item.unique ? 1 : 0) | (item.predicate == nil ? 0 : 2) |
                     (item.hosts.isEmpty ? 0 : 4) | (zoneFlag ? 8 : 0) | (options ? 16 : 0) | (item.isConstraint ? 32 : 0)
-                w.u8(flags); w.u8(item.kind)
+                w.u8(flags | (item.opclasses.isEmpty ? 0 : 64)); w.u8(item.kind)
+                for type in item.expressionTypes {
+                    w.u8(type.code); try typeRest(CatalogTypeUse(type), type, directory, &w)
+                }
                 if !definition { try reference(item.root, encrypted, &w) }
                 if let predicate = item.predicate { try short(predicate.text, &w) }
                 if !item.hosts.isEmpty { try hosts(item.hosts, directory, &w) }
@@ -278,6 +319,13 @@ internal enum CatalogCodec {
                     guard item.keyOptions.count == item.keys.count else { throw JedError.corruption("index key-option count mismatch") }
                     w.append(item.keyOptions)
                 }
+                if !item.opclasses.isEmpty {
+                    try count(item.opclasses.count, &w)
+                    for dep in item.opclasses {
+                        w.u8(26); w.u16(try directory.rank(dep.type)); w.i32(-1)
+                        try short(dep.name, &w); try short(dep.component, &w); w.u32(dep.version)
+                    }
+                }
             }
             try count(value.foreignKeys.count, &w)
             for item in value.foreignKeys {
@@ -288,7 +336,12 @@ internal enum CatalogCodec {
             try count(value.exclusions.count, &w)
             for item in value.exclusions {
                 try short(item.name, &w); try short(item.index, &w); try count(item.elements.count, &w)
-                for element in item.elements { try count(element.column, &w); w.u8(element.strategy) }
+                for element in item.elements {
+                    try count(element.column, &w); w.u8(element.strategy)
+                    if let symbol = element.symbol, let type = element.operand {
+                        try short(symbol, &w); w.u8(26); w.u16(try directory.rank(type)); w.i32(-1)
+                    }
+                }
             }
             if !definition { try reference(value.root, encrypted, &w); w.i64(value.rowCount) }
         case .statistic(let value): try writeStatistic(value, &w)
@@ -307,7 +360,10 @@ internal enum CatalogCodec {
             if let collation = value.base.collation { try short(collation, &w) }
             try count(value.checks.count, &w)
             for check in value.checks.sorted(by: { $0.name < $1.name }) {
-                try short(check.name, &w); w.u8(check.notValid ? 1 : 0); try short(check.expression.text, &w)
+                try short(check.name, &w)
+                w.u8((check.notValid ? 1 : 0) | (check.expression.hosts.isEmpty ? 0 : 2))
+                try short(check.expression.text, &w)
+                if !check.expression.hosts.isEmpty { try hosts(check.expression.hosts, directory, &w) }
             }
         case .view(let value):
             w.u8(5); try short(value.name, &w); try count(value.columns.count, &w)
@@ -380,9 +436,11 @@ internal enum CatalogCodec {
             let checks = Int(try r.u16())
             for _ in 0..<checks {
                 let checkName = try short(&r), checkFlags = try r.u8()
-                guard checkFlags & ~1 == 0, domain.checks.last.map({ $0.name < checkName }) ?? true,
+                guard checkFlags & ~3 == 0, domain.checks.last.map({ $0.name < checkName }) ?? true,
                       checkName != domain.notNull else { throw JedError.corruption("invalid domain check") }
-                domain.checks.append(.init(name: checkName, expression: CatalogExpression(try short(&r)), notValid: checkFlags == 1))
+                var expression = CatalogExpression(try short(&r))
+                if checkFlags & 2 != 0 { expression.hosts = try hosts(&r, directory) }
+                domain.checks.append(.init(name: checkName, expression: expression, notValid: checkFlags & 1 != 0))
             }
             return .domain(domain)
         case 5:
@@ -445,12 +503,26 @@ internal enum CatalogCodec {
             }
             let flags = try r.u8(), kind = try r.u8()
             let root = definition ? PageReference(0, tag: encrypted ? [UInt8](repeating: 0, count: 16) : []) : try reference(&r, encrypted)
-            guard flags & 192 == 0, kind <= 2, kind == 0 || flags & 29 == 0,
-                  kind != 1 || flags & 2 == 0, flags & 32 == 0 || flags & 1 != 0 else {
+            guard flags & 128 == 0, kind <= 2, kind != 0 || flags & 64 == 0, kind == 0 || flags & 17 == 0,
+                  kind != 1 || flags & 15 == 0, flags & 32 == 0 || flags & 1 != 0 else {
                 throw JedError.corruption("invalid index flags or kind")
             }
             var index = CatalogIndex(name: name, keys: elements, unique: flags & 1 != 0,
                 isConstraint: flags & 32 != 0, kind: kind, root: root)
+            for case .expression in elements where kind != 0 {
+                guard kind == 2 else { throw JedError.corruption("GIN expression key") }
+                let code = try r.u8()
+                guard code == 26 || code == 17 else { throw JedError.corruption("invalid GiST expression type") }
+                var descriptor = CatalogTypeUse(.scalar(.bytea))
+                let type = try typeRest(code, &descriptor, directory, &r)
+                descriptor.type = type
+                guard descriptor.hostTypmod == nil, descriptor.packedTypmod == -1 else {
+                    throw JedError.corruption("typmod on GiST expression")
+                }
+                do { _ = try GistOpclass(type: descriptor.resolve([:])) }
+                catch { throw JedError.corruption("unsupported GiST expression result type") }
+                index.expressionTypes.append(type)
+            }
             if flags & 2 != 0 { index.predicate = CatalogExpression(try short(&r)) }
             if flags & 4 != 0 { index.hosts = try hosts(&r, directory) }
             if flags & 8 != 0 {
@@ -468,6 +540,18 @@ internal enum CatalogCodec {
                 index.keyOptions = Array(try r.take(keys))
                 guard index.keyOptions.allSatisfy({ $0 <= 3 }), index.keyOptions.contains(where: { $0 != 0 }) else {
                     throw JedError.corruption("invalid index key options")
+                }
+            }
+            if flags & 64 != 0 {
+                let count = Int(try r.u16())
+                guard count > 0 && count <= keys else { throw JedError.corruption("invalid operator class count") }
+                for _ in 0..<count {
+                    guard case .host(let host) = try signatureType(directory, &r), kind != 2 || host.gist != nil else {
+                        throw JedError.corruption("invalid operator class type")
+                    }
+                    let name = try short(&r), component = try short(&r), version = try r.u32()
+                    guard !name.utf8.isEmpty, !component.utf8.isEmpty else { throw JedError.corruption("empty operator class identity") }
+                    index.opclasses.append(.init(type: host, name: name, component: component, version: version))
                 }
             }
             table.indexes.append(index)
@@ -489,8 +573,17 @@ internal enum CatalogCodec {
             var keys: [CatalogExclusion.Element] = []
             for _ in 0..<elements {
                 let column = Int(try r.u16()), strategy = try r.u8()
-                guard column < count, strategy <= 1 else { throw JedError.corruption("invalid exclusion element") }
-                keys.append(.init(column: column, strategy: strategy))
+                guard column < count, strategy <= 2 else { throw JedError.corruption("invalid exclusion element") }
+                var element = CatalogExclusion.Element(column: column, strategy: strategy)
+                if strategy == 2 {
+                    let symbol = try short(&r)
+                    guard !symbol.utf8.isEmpty, case .host(let host) = try signatureType(directory, &r),
+                          host.gist != nil, columns[column].type.type == .host(host) else {
+                        throw JedError.corruption("invalid exclusion operator")
+                    }
+                    element.symbol = symbol; element.operand = host
+                }
+                keys.append(element)
             }
             table.exclusions.append(CatalogExclusion(name: name, index: index, elements: keys))
         }

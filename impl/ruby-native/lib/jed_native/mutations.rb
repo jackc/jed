@@ -476,7 +476,7 @@ module JedNative
           next if other.any?(&:nil?)
           matches = key.each_index.all? do |position|
             op = arbiter[:elements][position][:op] || '='
-            Types.binary(op, key[position], other[position], type: 'boolean') == true
+            exclusion_match?(op, key[position], other[position])
           end
           return index if matches
         end

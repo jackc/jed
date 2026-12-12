@@ -12,16 +12,24 @@ internal enum AlterColumnType {
             }
         }
         let column = SQLExpression(kind: .column(qualifier: nil, name: old.name), span: syntax.span, position: syntax.span.position)
-        let conversion = SQLExpression(kind: .cast(using ?? column, syntax), span: syntax.span, position: syntax.span.position)
+        // Without USING the base conversion is explicit, but the character
+        // length is a separate assignment, including each array element.
+        let assignLength = using == nil && target.textLimit != nil && target.domain == nil
+        var baseSyntax = syntax
+        if assignLength { baseSyntax.modifiers = [] }
+        let conversion = SQLExpression(kind: .cast(using ?? column, baseSyntax), span: syntax.span, position: syntax.span.position)
         let resolver = try CatalogDDL.resolver(snapshot: snapshot, settings: settings, context: context, table: table)
-        let expression = try resolver.resolve(conversion)
+        var expression = try resolver.resolve(conversion)
+        if assignLength {
+            expression = ResolvedExpression(type: target, node: .cast(expression, target, .assignment), position: syntax.span.position)
+        }
         var replacement = old; replacement.type = try CatalogSQL.typeUse(target)
         switch old.defaultValue {
         case .none: break
         case .constant(let value):
             // Resolve through a typed column, preserving the ordinary explicit
             // cast charge even though the saved default value is a constant.
-            var cast = try resolver.resolve(SQLExpression(kind: .cast(column, syntax), span: syntax.span, position: syntax.span.position))
+            var cast = try resolver.resolve(SQLExpression(kind: .cast(column, baseSyntax), span: syntax.span, position: syntax.span.position))
             // A domain target converts the constant to its erased base; the
             // domain's constraints apply when the default is applied (domain.md §4).
             if case .domainCheck(let inner, _) = cast.node { cast = inner }
@@ -42,8 +50,16 @@ internal enum AlterColumnType {
         case .expression(let stored):
             guard let parsed = stored.parsed else { throw JedError("XX003", "stored default expression cannot be parsed") }
             let empty = try CatalogDDL.resolver(snapshot: snapshot, settings: settings, context: context)
-            _ = try empty.resolve(SQLExpression(kind: .cast(parsed, syntax), span: syntax.span, position: syntax.span.position))
-            let typeText = try CatalogSQL.render(Array(source.utf8[syntax.span.byteStart..<syntax.span.byteEnd]))
+            _ = try empty.resolve(SQLExpression(kind: .cast(parsed, baseSyntax), span: syntax.span, position: syntax.span.position))
+            let typeText: SQLText
+            if assignLength {
+                // An old default is converted to the base type now. The
+                // column's storage check applies its length when inserted.
+                let base = try TypeRules.resolve(baseSyntax, composites: snapshot.types)
+                typeText = try SQLText(base.type.name)
+            } else {
+                typeText = try CatalogSQL.render(Array(source.utf8[syntax.span.byteStart..<syntax.span.byteEnd]))
+            }
             replacement.defaultValue = .expression(CatalogExpression(SQLText(validatedUTF8:
                 Array("cast ( ".utf8) + stored.text.utf8 + Array(" as ".utf8) + typeText.utf8 + Array(" )".utf8))))
         }

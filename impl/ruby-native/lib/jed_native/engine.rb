@@ -112,6 +112,9 @@ module JedNative
       when :delete then delete(stmt)
       when :merge then merge(stmt)
       when :truncate then truncate(stmt)
+      when :create_aggregate, :drop_aggregate then change_aggregate(stmt)
+      when :create_operator, :drop_operator then change_operator(stmt)
+      when :create_function, :alter_function, :drop_function then change_function(stmt)
       when :create_index then create_index(stmt)
       when :drop_index then drop_index(stmt)
       when :create_view then create_view(stmt)
@@ -441,7 +444,7 @@ module JedNative
           end
           keys.each_with_index do |left, i|
             keys.take(i).each do |right|
-              conflict = elements.each_index.all? { |j| Types.binary(elements[j][1], left[j], right[j], type: 'boolean') == true }
+              conflict = elements.each_index.all? { |j| exclusion_match?(elements[j][1], left[j], right[j]) }
               raise Error.new('23P01', 'exclusion constraint violation') if conflict
             end
           end
@@ -1021,9 +1024,11 @@ module JedNative
         charge(rel.rows.length) unless source[:native_inline_group]
       when :function, :call, :srf
         call = source[:expr] || source[:call] || source
-        compiled = (call[:args] || []).map { |a| compile(a, []) }
-        args = compiled.map { |expression| evaluate(expression, []) }
         name = call[:name]
+        if %w[generate_series unnest].include?(name)
+          compiled = (call[:args] || []).map { |a| compile(a, []) }
+          args = compiled.map { |expression| evaluate(expression, []) }
+        end
         case name
         when 'generate_series'
           types = compiled.map(&:type)
@@ -1051,6 +1056,7 @@ module JedNative
           rel = Relation.new(columns: [{ name: name, type: numeric ? 'decimal' : 'i64' }], rows: rows)
           query_memory_attach(rel, memory_owner) if @query_memory
         when 'unnest'
+          raise Error.new('42883', 'unnest requires an array') if args.empty?
           values = args.first
           items = values.respond_to?(:elements) ? values.elements : Array(values)
           memory_owner = query_memory_owner if @query_memory
@@ -1062,7 +1068,19 @@ module JedNative
           end
           rel = Relation.new(columns: [{ name: name, type: Types.infer(items.find { |v| !v.nil? }) }], rows: rows)
           query_memory_attach(rel, memory_owner) if @query_memory
-        else raise Error.new('0A000', "table function #{name} is not implemented")
+        else
+          raise Error.new('42809', 'window function in FROM') if WindowExecution::WINDOW_ARITIES.key?(name)
+          raise Error.new('42803', 'aggregate in FROM') if Functions.aggregate?(name)
+          expression = compile(call, [])
+          raise Error.new('42P10', 'too many column aliases') if (source[:columns] || source[:column_aliases] || []).length > 1
+          value = evaluate(expression, [])
+          charge
+          rel = Relation.new(columns: [{ name: name, type: expression.type }], rows: [[value]])
+          if @query_memory
+            memory_owner = query_memory_owner
+            query_memory_add_row(memory_owner, [value])
+            query_memory_attach(rel, memory_owner)
+          end
         end
       else raise Error.new('0A000', "FROM #{source[:kind]} is not implemented")
       end
@@ -1581,6 +1599,12 @@ module JedNative
       when :unary
         arg = compile(node[:expr] || node[:operand], columns)
         op = node[:op].to_s.downcase
+        unless op.start_with?('is ') || %w[not - +].include?(op)
+          raise Error.new('42883', "operator does not exist: #{op} #{arg.type}")
+        end
+        if op == '-' && (%w[unknown null].include?(arg.type) || arg.type == 'text' && arg.extra&.dig(:untyped))
+          raise Error.new('42725', 'operator is not unique')
+        end
         type = op.start_with?('is ') || op == 'not' ? 'boolean' : arg.type
         # A bare string never becomes boolean (types.md §5).
         raise Error.new('42804', 'argument of NOT must be type boolean') if op == 'not' && !%w[boolean unknown null].include?(Types.normalize(arg.type))
@@ -1588,6 +1612,9 @@ module JedNative
       when :binary
         left, right = compile(node[:left], columns), compile(node[:right], columns)
         op = node[:op].to_s.downcase
+        unless Parser::PRECEDENCE.key?(op) && op != '^' || %w[like ilike not\ like not\ ilike is\ distinct\ from is\ not\ distinct\ from].include?(op)
+          raise Error.new('42883', "operator does not exist: #{left.type} #{op} #{right.type}")
+        end
         contextual_binary(op, left, right) if respond_to?(:contextual_binary)
         comparison = %w[= <> != < <= > >= and or like ilike not\ like not\ ilike ~ ~* !~ !~* is\ distinct\ from is\ not\ distinct\ from @> <@ && ? ?| ?&].include?(op)
         type = respond_to?(:binary_type) ? binary_type(op, left.type, right.type) : (comparison ? 'boolean' : common_type(left.type, right.type))

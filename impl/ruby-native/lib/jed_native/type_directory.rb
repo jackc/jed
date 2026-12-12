@@ -26,7 +26,7 @@ module JedNative
     CLASS_DECIMAL = 9
     CLASS_JSONB = 10
     CLASS_CODES = (0..10).to_a.freeze
-    HOST_CLASSES = [CLASS_VARBYTES, CLASS_BOOL, CLASS_INT16, CLASS_INT32, CLASS_INT64, CLASS_BYTES].freeze
+    HOST_CLASSES = CLASS_CODES
     HOST_INT_CLASSES = { CLASS_INT16 => "i16", CLASS_INT32 => "i32", CLASS_INT64 => "i64" }.freeze
     HOST_KIND_CUSTOM_KEY = 0x07
     HOST_KIND_NOT_COMPARABLE = 0x18
@@ -189,7 +189,7 @@ module JedNative
       end
       fb, pos = take.call(pos, 1)
       flags = fb.getbyte(0)
-      raise "type #{name}: reserved flag bit 7" if flags.anybits?(0x80)
+      raise "type #{name}: invalid decimal typmod flag" if flags.anybits?(0x80) && (cls != CLASS_DECIMAL || component.empty?)
 
       pairs = {}
       if flags.anybits?(TYPE_DIR_FLAG_PAIRS)
@@ -244,7 +244,6 @@ module JedNative
       raise "host type #{name}: class #{cls} is not one a host may claim" unless HOST_CLASSES.include?(cls)
       raise "host type #{name}: kind #{kind}" unless kind.zero? ||
                                                     ([HOST_KIND_CUSTOM_KEY, HOST_KIND_NOT_COMPARABLE].include?(kind) && cls == CLASS_VARBYTES)
-      raise "host type #{name}: a GiST opclass on an integer or bool class" if gist && (HOST_INT_CLASSES.key?(cls) || cls == CLASS_BOOL)
       raise "host type #{name}: class-rule pairs on a custom-key, non-comparable or GiST type" if !pairs.empty? && (kind != 0 || gist)
 
       slot.merge(preloaded: false, gist: gist, kind: kind)

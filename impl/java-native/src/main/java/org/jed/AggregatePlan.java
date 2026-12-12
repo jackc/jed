@@ -354,6 +354,20 @@ final class AggregatePlan implements QueryPlan {
                 int index = groupingResults.size(); groupingResults.add(positions); return new SqlParser.Name(List.of("$grouping" + index));
             }
             if (call.withinGroup() || OrderedSet.NAMES.contains(call.name())) {
+                if (!OrderedSet.NAMES.contains(call.name())) {
+                    // WITHIN GROUP appends order keys to the direct arguments for
+                    // overload lookup. Only a matching ordinary call is 42809.
+                    var combined = new ArrayList<>(call.args());
+                    for (var orderKey : call.order()) combined.add(orderKey.expression());
+                    var plain = new SqlParser.Call(call.name(), combined);
+                    if (aggregateName(call.name())) {
+                        try { resolve(plain, input); }
+                        catch (SqlException failure) {
+                            if (!failure.sqlState().equals("42883") || HostFunctions.resolve(plain, input) == null) throw failure;
+                        }
+                    } else input.resolve(plain, null);
+                    throw new SqlException("42809", call.name() + " is not an ordered-set aggregate");
+                }
                 OrderedSet.validate(call);
                 if (call.args().stream().anyMatch(AggregatePlan::contains) || contains(call.filter()) || call.args().stream().anyMatch(WindowSyntax::contains)) throw new SqlException("42803", "nested ordered-set aggregate");
                 List<ScalarPlan.Binding> bindings = new ArrayList<>(); for (int i = 0; i < grouping.size(); i++) bindings.add(groupBinding(i));
@@ -395,6 +409,8 @@ final class AggregatePlan implements QueryPlan {
     private static Fold resolve(SqlParser.Call call, ScalarPlan.Resolver input, List<HostAggregate> hosts) {
         if (call.args().stream().anyMatch(WindowSyntax::contains) || WindowSyntax.contains(call.filter())) throw new SqlException("42803", "aggregate cannot contain a window function");
         if (call.args().stream().anyMatch(AggregatePlan::contains) || contains(call.filter())) throw new SqlException("42803", "nested aggregate");
+        if (hosts == null && call.name().equals("count") && !call.star() && call.args().isEmpty())
+            throw new SqlException("42809", "count must be called with *");
         if (hosts == null && (call.star() && !call.name().equals("count") || !call.star() && call.args().size() != (objectFold(call.name()) || call.name().equals("string_agg") || AggregateStatistics.binary(call.name()) ? 2 : 1))) throw new SqlException("42883", "aggregate argument count");
         long[] usage = input.referenceUsage();
         HostAggregates.Resolved host = hosts == null ? null : HostAggregates.resolve(call, input, hosts);
@@ -403,8 +419,9 @@ final class AggregatePlan implements QueryPlan {
         else if (AggregateStatistics.binary(call.name())) {
             ScalarPlan.Expression y = input.resolve(call.args().get(0), SqlType.F64), x = input.resolve(call.args().get(1), SqlType.F64);
             if (!y.type().isNumeric() || !x.type().isNumeric()) throw new SqlException("42883", "statistical aggregate requires numeric arguments");
+            ScalarPlan.Expression first = ScalarPlan.widenFloat(y), second = ScalarPlan.widenFloat(x);
             SqlType tuple = SqlType.record(List.of(new SqlType.Field("y", SqlType.F64), new SqlType.Field("x", SqlType.F64)));
-            operand = new ScalarPlan.Expression(tuple, meter -> { meter.operation(); return SqlValue.ofComposite(tuple, List.of(SqlCasts.cast(y.run(meter), SqlType.F64), SqlCasts.cast(x.run(meter), SqlType.F64))); }, y.constant() && x.constant());
+            operand = new ScalarPlan.Expression(tuple, meter -> { meter.operation(); return SqlValue.ofComposite(tuple, List.of(first.run(meter), second.run(meter))); }, y.constant() && x.constant());
         } else if (call.name().equals("string_agg")) {
             ScalarPlan.Expression value = input.resolve(call.args().get(0), null);
             SqlType family = value.type() == SqlType.BYTEA ? SqlType.BYTEA : SqlType.TEXT;
@@ -418,7 +435,14 @@ final class AggregatePlan implements QueryPlan {
             if (call.distinct() && (key.type() == SqlType.JSON || value.type() == SqlType.JSON)) throw new SqlException("42883", "json has no equality operator");
             SqlType tuple = SqlType.record(List.of(new SqlType.Field("key", key.type()), new SqlType.Field("value", value.type())));
             operand = new ScalarPlan.Expression(tuple, meter -> { meter.operation(); return SqlValue.ofComposite(tuple, List.of(key.run(meter), value.run(meter))); }, key.constant() && value.constant());
-        } else operand = call.star() ? null : input.resolve(call.args().getFirst(), null);
+        } else if (call.star()) operand = null;
+        else {
+            var arg = call.args().getFirst();
+            if (List.of("sum", "avg", "bit_and", "bit_or", "bit_xor", "variance", "var_pop", "var_samp", "stddev", "stddev_pop", "stddev_samp").contains(call.name())
+                    && (arg instanceof SqlParser.Parameter || arg instanceof SqlParser.Literal lit && lit.text().equals("null") && lit.kind() == Lexer.Kind.WORD))
+                throw new SqlException("42725", "function is not unique: " + call.name() + "(unknown)");
+            operand = input.resolve(arg, List.of("bool_and", "bool_or", "every").contains(call.name()) ? SqlType.BOOLEAN : null);
+        }
         ScalarPlan.Expression filter = booleanExpression(input, call.filter());
         List<ScalarPlan.Expression> orderKeys = new ArrayList<>();
         for (SqlParser.Order key : call.order()) {

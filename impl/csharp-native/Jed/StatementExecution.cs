@@ -150,7 +150,7 @@ internal static partial class StatementExecution
                 foreach (var index in table.Indexes ?? [])
                 {
                     var oldIndex = await database.IndexTree(index, pending, pending.Before).ClearAsync(cancellationToken).ConfigureAwait(false);
-                    pending.RetiredPages.UnionWith(oldIndex.RetiredPages); if (index.Gist is { } gist) pending.RetiredPages.UnionWith(gist.Pages); pending.IndexTrees.Remove(index.Name);
+                    pending.RetiredPages.UnionWith(oldIndex.RetiredPages); if (index.Gist is { } gist) pending.RetiredPages.UnionWith(await gist.PagesAsync(cancellationToken).ConfigureAwait(false)); pending.IndexTrees.Remove(index.Name);
                 }
                 var tree = database.Tree(table, pending, pending.Before);
                 var cleared = await tree.ClearAsync(cancellationToken).ConfigureAwait(false);

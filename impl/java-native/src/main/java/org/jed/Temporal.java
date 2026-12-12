@@ -167,6 +167,7 @@ final class Temporal {
         return new Fields(astronomical, month, day, hour, minute, second, micros, offset, hasOffset);
     }
     static String renderValue(SqlValue value, TimeZoneData.Zone zone) {
+        if (value.type().isHost() && value.type().hostType().codec() == SqlType.TIMESTAMPTZ) return renderValue(value.codecValue(), zone);
         if (!value.isNull() && value.type().kind() == SqlType.Kind.RANGE) return value.asRange().render(zone);
         if (!value.isNull() && value.type().isComposite()) return CompositeValues.render(value, zone);
         if (!value.isNull() && value.type().kind() == SqlType.Kind.ARRAY) return value.asArray().render(zone);

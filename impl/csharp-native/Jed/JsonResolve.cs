@@ -33,7 +33,7 @@ internal static class JsonResolve
         var type = SqlType.Boolean; var valid = false;
         if (op is "->" or "->>" or "#>" or "#>>")
         {
-            valid = left.Type.Kind is SqlKind.Json or SqlKind.Jsonb && (op[0] == '#' ? right.Type == SqlType.Array(SqlType.Text) : right.Type == SqlType.Text || right.Type.IsInteger());
+            valid = !left.Type.IsHost && left.Type.Kind is SqlKind.Json or SqlKind.Jsonb && (op[0] == '#' ? right.Type == SqlType.Array(SqlType.Text) : right.Type == SqlType.Text || right.Type.IsInteger());
             type = op.EndsWith(">>", StringComparison.Ordinal) ? SqlType.Text : left.Type;
         }
         else if (op is "@>" or "<@" or "||") { valid = left.Type == SqlType.Jsonb && right.Type == SqlType.Jsonb; if (op == "||") type = SqlType.Jsonb; }

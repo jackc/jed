@@ -47,7 +47,7 @@ internal enum DomainTypeDDL {
                                                               snapshot: snapshot, settings: settings, context: context)
         }
         var sawNull = false, notNull: SQLText??
-        var checks: [(SQLText?, SQLExpression)] = []
+        var checks: [(SQLText?, SQLExpression, [CatalogHostDependency])] = []
         for constraint in definition.constraints {
             switch constraint.kind {
             case .null:
@@ -58,8 +58,8 @@ internal enum DomainTypeDDL {
                 if notNull != nil { throw JedError("42P17", "redundant NOT NULL constraint definition") }
                 notNull = .some(constraint.name)
             case .check(let expression):
-                try validateCheck(expression, erased: erased, snapshot: snapshot, settings: settings, context: context)
-                checks.append((constraint.name, expression))
+                let hosts = try validateCheck(expression, erased: erased, snapshot: snapshot, settings: settings, context: context)
+                checks.append((constraint.name, expression, hosts))
             }
         }
         let explicit = Set(checks.compactMap(\.0))
@@ -68,14 +68,16 @@ internal enum DomainTypeDDL {
             else { domain.notNull = CatalogSQL.objectName(name, label: "not_null", taken: explicit) }
         }
         var taken = Set(domain.notNull.map { [$0] } ?? [])
-        for (constraintName, expression) in checks {
+        for (constraintName, expression, hosts) in checks {
             let chosen: SQLText
             if let constraintName {
                 guard !taken.contains(constraintName) else { throw duplicate(constraintName, name) }
                 chosen = constraintName
             } else { chosen = CatalogSQL.objectName(name, label: "check", taken: taken.union(explicit)) }
             taken.insert(chosen)
-            domain.checks.append(.init(name: chosen, expression: try CatalogSQL.expression(expression, source: source)))
+            var stored = try CatalogSQL.expression(expression, source: source)
+            stored.hosts = hosts
+            domain.checks.append(.init(name: chosen, expression: stored))
         }
         domain.checks.sort { $0.name < $1.name }
         var image = snapshot.catalog
@@ -92,28 +94,21 @@ internal enum DomainTypeDDL {
     }
 
     static func validateCheck(_ expression: SQLExpression, erased: TypeDescriptor, snapshot: DomainSnapshot,
-                              settings: SessionSettings, context: ExpressionContext) throws {
+                              settings: SessionSettings, context: ExpressionContext) throws -> [CatalogHostDependency] {
         try CatalogExpressionPolicy.validate(expression, isDefault: false)
         let resolver = try checkResolver(erased, snapshot: snapshot, settings: settings, context: context)
         let resolved = try resolver.resolve(expression, expected: TypeDescriptor(.scalar(.boolean)))
         guard resolved.type == nil || resolved.type?.type == .scalar(.boolean) else {
             throw JedError("42804", "argument of CHECK must be type boolean").at(expression.expressionLocation)
         }
-        if !(try StoredExpressionDependencies.hosts([resolved], environment: settings.environment)).isEmpty {
-            throw JedError("0A000", "a host function in a domain check is not supported")
-        }
+        return try StoredExpressionDependencies.hosts([resolved], environment: settings.environment)
     }
 
     static func defaultExpression(_ expression: SQLExpression, erased: TypeDescriptor, source: SQLText, snapshot: DomainSnapshot,
                                   settings: SessionSettings, context: ExpressionContext) throws -> CatalogExpression {
         let resolver = try CatalogDDL.resolver(snapshot: snapshot, settings: settings, context: context)
         var type = erased; type.domain = nil
-        let resolved = try CatalogDDL.defaultValue(expression, target: type, source: source, resolver: resolver, context: context)
-        _ = resolved
-        let checked = try AssignmentValues.resolve(expression, to: type, resolver: resolver, assignmentPosition: 0)
-        if !(try StoredExpressionDependencies.hosts([checked], environment: settings.environment)).isEmpty {
-            throw JedError("0A000", "a host function in a domain default is not supported")
-        }
+        _ = try CatalogDDL.defaultValue(expression, target: type, source: source, resolver: resolver, context: context)
         return try CatalogSQL.expression(expression, source: source)
     }
 
@@ -159,9 +154,11 @@ internal enum DomainTypeDDL {
                 var taken = Set(domain.checks.map(\.name)); if let notNull = domain.notNull { taken.insert(notNull) }
                 if let explicit = constraint.name, taken.contains(explicit) { throw duplicate(explicit, name) }
                 var checkType = resolved.erased; checkType.domain = nil
-                try validateCheck(expression, erased: checkType, snapshot: snapshot, settings: settings, context: context)
+                let hosts = try validateCheck(expression, erased: checkType, snapshot: snapshot, settings: settings, context: context)
                 let chosen = constraint.name ?? CatalogSQL.objectName(name, label: "check", taken: taken)
-                let check = DomainType.Check(name: chosen, expression: try CatalogSQL.expression(expression, source: source), notValid: constraint.notValid)
+                var stored = try CatalogSQL.expression(expression, source: source)
+                stored.hosts = hosts
+                let check = DomainType.Check(name: chosen, expression: stored, notValid: constraint.notValid)
                 if !constraint.notValid {
                     try refuseContainers(name, snapshot: snapshot, settings: settings)
                     try scanCheck(name, check: check, snapshot: snapshot, settings: settings, context: context)

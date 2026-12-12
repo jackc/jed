@@ -4,6 +4,7 @@ internal static class HostFunctionTests
 {
     internal static async Task Run()
     {
+        await ComponentScopes();
         var calls = 0;
         var builder = DatabaseEnvironment.Builder()
             .RegisterFunction(new("twice", [SqlType.I64], SqlType.I64, values => { calls++; return SqlValue.Integer(values[0].AsInteger() * 2); })
@@ -68,6 +69,34 @@ internal static class HostFunctionTests
         }
         await HostBatchTests.Run();
         Console.WriteLine("PASS host functions: strict scalar dispatch, declared cost, checked results, overloads and stored dependency pins");
+    }
+    private static async Task ComponentScopes()
+    {
+        var builder = DatabaseEnvironment.Builder();
+        static void Reject(string state, Action action)
+        {
+            try { action(); throw new InvalidDataException("expected component registration error " + state); }
+            catch (SqlException error) when (error.SqlState == state) { }
+        }
+        Reject("22023", () => builder.Component("", _ => { }));
+        builder.Component("late", _ => { });
+        builder.Component("early", outer =>
+        {
+            var stamp = HostType.FromCodec("stamp", "clock", "timestamp_io");
+            outer.RegisterType(stamp);
+            outer.Component("late", inner => inner.RegisterFunction(new("choice", [SqlType.Text], SqlType.Text, _ => SqlValue.Text("late"))
+                { Strict = false }));
+            outer.RegisterFunction(new("stamp_text", [stamp.Type], SqlType.Text, _ => SqlValue.Text("stamp")));
+            outer.RegisterCast("stamp", "text", "stamp_text", HostCastContext.Explicit);
+        });
+        var copy = builder.Build().ToBuilder();
+        Reject("42501", () => copy.Component("late", scope => scope.RegisterCast("stamp", "text", "stamp_text", HostCastContext.Explicit)));
+        Reject("42501", () => copy.RegisterCast("stamp", "text", "stamp_text", HostCastContext.Explicit));
+        copy.Component("early", scope => scope.RegisterFunction(new("choice", [SqlType.I64], SqlType.Text, _ => SqlValue.Text("early"))
+            { Strict = false }));
+        await using var database = await Database.CreateInMemoryAsync(environment: copy.Build());
+        await using var session = database.CreateSession();
+        Corpus.Equal("early", (await session.QueryFirstOrDefaultAsync("SELECT choice(NULL)"))![0].AsText(), "type places component, ToBuilder preserves it");
     }
     private static async Task Error(string state, Func<Task<long?>> action)
     {

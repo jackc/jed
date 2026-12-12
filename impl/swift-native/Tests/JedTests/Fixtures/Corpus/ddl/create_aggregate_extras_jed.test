@@ -1,0 +1,212 @@
+# CREATE AGGREGATE extras (spec/design/builtin-registration.md §3.4 item 3; grammar.md §63): an
+# aggregate over * (name(*), called as count(*) is), a non-strict transition (it sees NULL arguments
+# and starts from a NULL state, PostgreSQL's fold), the moving-aggregate implementation (MSFUNC,
+# MINVFUNC, MSTYPE, MFINALFUNC, MINITCOND) a window frame whose start can advance uses, and
+# COMBINEFUNC, checked and recorded but never called (jed combines no partial states). Disk mode
+# reopens before every record. jed-only: the functions are jed's kernels; the query blocks marked
+# "oracle-checkable" give PostgreSQL 18's rows for the same definitions with add8, sub8 and neg8 as
+# LANGUAGE internal STRICT 'int8pl', 'int8mi' and 'int8um' over int8, and nn_sum as LANGUAGE sql
+# 'select coalesce($1, 0) + coalesce($2, 0)' (checked by hand against the jed_oracle cluster,
+# 2026-12-09: each block's rows and each error's SQLSTATE match).
+# requires: ddl.create_aggregate, ddl.create_aggregate_extras, ddl.create_function, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.group_by, query.aggregates, query.window, query.window_aggregate, query.window_frame, host.typed_kernels, types.i32, types.i64, types.text
+# load-extension: layouts
+
+statement ok
+CREATE FUNCTION add8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement ok
+CREATE FUNCTION sub8(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_sub'
+
+statement ok
+CREATE FUNCTION neg8(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
+
+statement ok
+CREATE FUNCTION nn_sum(i64, i64) RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.nn_sum'
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, x i64)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 1), (2, 1, NULL), (3, 1, 3), (4, 2, NULL), (5, 3, 4)
+
+# ---- name(*) -------------------------------------------------------------------------------------------
+
+statement ok
+CREATE AGGREGATE flips(*) (SFUNC = neg8, STYPE = i64, INITCOND = '1')
+
+# oracle-checkable.
+# types: i32, i64
+query II nosort
+SELECT g, flips(*) FROM t GROUP BY g ORDER BY g
+----
+1
+-1
+2
+-1
+3
+-1
+
+# oracle-checkable.
+# types: i64
+query I nosort
+SELECT flips(*) FROM t WHERE false
+----
+1
+
+# oracle-checkable.
+# types: i32, i64
+query II nosort
+SELECT id, flips(*) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+1
+-1
+2
+1
+3
+1
+4
+1
+5
+1
+
+# name() is 42809; a strict transition over * needs an initial state (42P13).
+statement error 42809
+SELECT flips() FROM t
+
+statement error 42P13
+CREATE AGGREGATE bad(*) (SFUNC = neg8, STYPE = i64)
+
+# ---- a non-strict transition ---------------------------------------------------------------------------
+
+statement ok
+CREATE AGGREGATE nsum(i64) (SFUNC = nn_sum, STYPE = i64)
+
+# oracle-checkable. The state starts NULL and the step sees every row; over no rows the state stays
+# NULL; DISTINCT folds one NULL.
+# types: i32, i64
+query II nosort
+SELECT g, nsum(x) FROM t GROUP BY g ORDER BY g
+----
+1
+4
+2
+0
+3
+4
+
+# oracle-checkable.
+# types: i64, i64
+query II nosort
+SELECT (SELECT nsum(x) FROM t WHERE false), nsum(DISTINCT x) FROM t
+----
+NULL
+8
+
+# ---- the moving-aggregate implementation ------------------------------------------------------------------
+
+statement ok
+CREATE AGGREGATE msum(i64) (SFUNC = add8, STYPE = i64, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64, MFINALFUNC = neg8)
+
+# oracle-checkable. A frame whose start advances folds the moving implementation (its final negates);
+# one starting UNBOUNDED PRECEDING, and a plain call, the plain one.
+# types: i32, i64, i64
+query III nosort
+SELECT id, msum(x) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),
+       msum(x) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t ORDER BY id
+----
+1
+-1
+1
+2
+-1
+1
+3
+-3
+4
+4
+-3
+4
+5
+-4
+8
+
+# oracle-checkable.
+# types: i64
+query I nosort
+SELECT msum(x) FROM t
+----
+8
+
+# PostgreSQL's attribute checks (42P13): the moving attributes need MSTYPE, and MSTYPE needs MSFUNC and
+# MINVFUNC; the forward and inverse transitions agree on strictness; the inverse exists (42883).
+statement error 42P13
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, MFINALFUNC = neg8)
+
+statement error 42P13
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, MSFUNC = add8)
+
+statement error 42P13
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, MINITCOND = '0')
+
+statement error 42P13
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, MSTYPE = i64, MSFUNC = add8)
+
+statement error 42P13
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, MSTYPE = i64, MSFUNC = add8, MINVFUNC = nn_sum)
+
+statement error 42883
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, MSTYPE = i64, MSFUNC = add8, MINVFUNC = nosuch)
+
+statement error 22P02
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, MSTYPE = i64, MSFUNC = add8, MINVFUNC = sub8, MINITCOND = 'x')
+
+# ---- COMBINEFUNC ----------------------------------------------------------------------------------------
+
+statement ok
+CREATE AGGREGATE csum(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8)
+
+# oracle-checkable.
+# types: i64
+query I nosort
+SELECT csum(x) FROM t
+----
+8
+
+# The combine function takes (STYPE, STYPE): 42883 otherwise.
+statement error 42883
+CREATE AGGREGATE bad(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = neg8)
+
+# ---- introspection and dependencies ---------------------------------------------------------------------
+
+# types: text, text, text
+query TTT nosort
+SELECT name, arguments, definition FROM jed_aggregates WHERE name IN ('csum', 'flips', 'msum', 'nsum') ORDER BY name
+----
+csum
+i64
+CREATE AGGREGATE csum(i64) (SFUNC = add8, STYPE = i64, COMBINEFUNC = add8)
+flips
+*
+CREATE AGGREGATE flips(*) (SFUNC = neg8, STYPE = i64, INITCOND = '1')
+msum
+i64
+CREATE AGGREGATE msum(i64) (SFUNC = add8, STYPE = i64, MSFUNC = add8, MINVFUNC = sub8, MSTYPE = i64, MFINALFUNC = neg8)
+nsum
+i64
+CREATE AGGREGATE nsum(i64) (SFUNC = nn_sum, STYPE = i64)
+
+# msum uses sub8 as its inverse (2BP01; CASCADE drops it); DROP AGGREGATE names * for flips.
+statement error 2BP01
+DROP FUNCTION sub8
+
+statement ok
+DROP FUNCTION sub8 CASCADE
+
+statement error 42883
+SELECT msum(x) FROM t
+
+statement ok
+DROP AGGREGATE flips(*)
+
+statement error 42883
+SELECT flips(*) FROM t

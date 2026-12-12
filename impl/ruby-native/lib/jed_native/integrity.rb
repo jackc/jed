@@ -389,7 +389,8 @@ module JedNative
     # An index whose entries this environment cannot derive (host-types.md §9): a GiST index over a
     # host type without its opclass, or a key over a custom-key host type whose key code is absent.
     def host_index_underivable?(t, ix)
-      if ix[:kind] == 'gist' && ix[:cols].all? { |c| c.is_a?(Integer) }
+      return true if ix[:kind] == 'gin' && ix[:opclass_deps]&.any?
+      if ix[:kind] == 'gist'
         return true if @codec.gist_opclasses_for(t, ix).any? { |op| op[:kind] == :host && op[:opclass].nil? }
       end
       ix[:cols].any? do |c|
@@ -409,8 +410,8 @@ module JedNative
       index = engine_index(table, ix[:name])
       return 'unparsable_definition' if index && index[:unparsed]
       return 'missing_host_function' unless (ix[:host_deps] || []).empty? || (index && @engine.send(:host_index_usable?, index))
-      return 'missing_loaded_data' if ix[:timezone_deps]
       return 'missing_host_type' if host_index_underivable?(t, ix)
+      return 'missing_loaded_data' if ix[:timezone_deps]
 
       exported = nil
       if expressions
@@ -487,10 +488,9 @@ module JedNative
         terms.sort.map { |term| [term, key] }
       when 'gist'
         return [] unless @codec.index_admits?(ix, row)
-        return [] if ix[:cols].any? { |ci| row[ci].nil? }
-
         ops = @codec.gist_opclasses_for(t, ix)
-        [[@codec.gist_encode_bound(ops, @codec.gist_leaf_bound(ops, row, ix[:cols])).b, key]]
+        bound = @codec.gist_leaf_bound(ops, row, ix[:cols])
+        bound ? [[@codec.gist_encode_bound(ops, bound).b, key]] : []
       else
         return [] unless @codec.index_admits?(ix, row)
 
@@ -694,14 +694,14 @@ module JedNative
         end
         takes_part = begin
           (definition[:where].nil? || definition[:where].call(row)) &&
-            ex[:elements].each_with_index.none? { |(_, op), i| values[i].nil? || (op == '&&' && values[i].empty) }
+            ex[:elements].each_with_index.none? { |(_, op), i| values[i].nil? || (op == '&&' && values[i].is_a?(RangeValue) && values[i].empty) }
         rescue Error
           false
         end
         next unless takes_part
 
         conflict = seen.any? do |other|
-          ex[:elements].each_with_index.all? { |(_, op), i| op == '&&' ? values[i].overlaps?(other[i]) : Types.compare(values[i], other[i]).zero? }
+          ex[:elements].each_with_index.all? { |(_, op), i| @catalog_engine.send(:exclusion_match?, op, values[i], other[i]) }
         end
         add('exclusion_violation', object: ex[:name], key: key, detail: 'the row conflicts with a row of lesser storage key') if conflict
         seen << values

@@ -3,6 +3,7 @@
 # Only shared mechanical metadata is generated; every Ruby kernel is handwritten.
 require_relative '../../../scripts/lib/bundle_setup'
 require 'toml-rb'
+require_relative '../../../spec/functions/arg_coercions'
 root = File.expand_path('../../..', __dir__)
 catalog = TomlRB.load_file(File.join(root, 'spec/functions/catalog.toml'))
 functions = catalog.fetch('operator').select { |entry| entry['kind'] == 'function' }.group_by { |entry| entry.fetch('name') }
@@ -34,10 +35,23 @@ casts = TomlRB.load_file(File.join(root, 'spec/types/casts.toml')).fetch('cast')
 safe_casts = casts.select { |entry| entry['traps'] == false }.map { |entry| entry.values_at('from', 'to') }
 lossy_casts = casts.select { |entry| entry['preserves_equality'] == false }.map { |entry| entry.values_at('from', 'to') }
 scalars = TomlRB.load_file(File.join(root, 'spec/types/scalars.toml')).fetch('type')
+kernels = TomlRB.load_file(File.join(root, 'spec/functions/kernels.toml')).fetch('kernel')
+kernel_slots = scalars.select { |s| %w[integer float decimal boolean interval].include?(s['family']) }
+                      .to_h { |s| [s.fetch('id'), s.fetch('class')] }
 opclasses = scalars.filter_map { |entry| [entry.fetch('id'), entry['btree_opclass']] if entry['btree_opclass'] }.to_h
-coercions = TomlRB.load_file(File.join(root, 'spec/types/compare.toml')).fetch('arg_coercion')
+coercions = ArgCoercions.rows(File.join(root, 'spec'))
 coercions = coercions.to_h { |entry| [entry.values_at('from', 'to'), entry.fetch('cost')] }
-lines.concat(["    }.freeze", "    # Implicit argument-coercion costs (compare.toml [[arg_coercion]], arg-coercion.md §3).", "    ARG_COERCIONS = #{coercions.inspect}.freeze", "    SAFE_CASTS = #{safe_casts.inspect}.freeze", "    # Casts whose equal sources can give unequal results (casts.toml preserves_equality = false).", "    EQUALITY_LOSSY_CASTS = #{lossy_casts.inspect}.freeze", "    CAST_MODES = #{casts.to_h { |entry| [entry.values_at('from', 'to'), entry.fetch('mode')] }.inspect}.freeze", "    BTREE_OPCLASSES = #{opclasses.inspect}.freeze", "  end", "end", ""])
+lines.concat(["    }.freeze", "    KERNEL_CLASSES = #{kernel_slots.inspect}.freeze", "    KERNELS = {"])
+kernels.each do |kernel|
+  facts = kernel.slice('args', 'result', 'volatility', 'strict', 'traps', 'cost')
+  if kernel['aggregate']
+    facts['aggregate'] = true
+    facts['builtin'] = kernel.dig('builtin', 0, 'name')
+  end
+  lines << "      #{kernel.fetch('name').inspect} => #{facts.inspect},"
+end
+lines.concat(["    }.freeze", "    OVERLOADABLE_OPERATORS = #{catalog.fetch('overloadable_operators').inspect}.freeze",
+              "    HOST_PREDICATE_OPERATORS = #{catalog.fetch('host_predicate_operators').inspect}.freeze", "    # Implicit and literal argument-coercion costs (arg-coercion.md §3).", "    ARG_COERCIONS = #{coercions.inspect}.freeze", "    SAFE_CASTS = #{safe_casts.inspect}.freeze", "    # Casts whose equal sources can give unequal results (casts.toml preserves_equality = false).", "    EQUALITY_LOSSY_CASTS = #{lossy_casts.inspect}.freeze", "    CAST_MODES = #{casts.to_h { |entry| [entry.values_at('from', 'to'), entry.fetch('mode')] }.inspect}.freeze", "    BTREE_OPCLASSES = #{opclasses.inspect}.freeze", "  end", "end", ""])
 File.write(File.join(root, 'impl/ruby-native/lib/jed_native/function_catalog.rb'), lines.join("\n"))
 formatting = TomlRB.load_file(File.join(root, 'spec/types/formatting.toml'))
 lines = ["# frozen_string_literal: true", "# Generated from spec/types/formatting.toml; processors are handwritten.", "module JedNative", "  module FormattingTables"]

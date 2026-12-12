@@ -1,0 +1,104 @@
+# Component order (spec/design/builtin-registration.md D1, §8 item 10; host-types.md §11.2): the tiers
+# extension registers the component jed.example/tiers-early, then jed.example/tiers-late, overloading
+# the same names. Candidates of both are scored together and the cheapest wins; a cost tie between the
+# components goes to the earlier, where a tie within one component is 42725 (the layouts extension's
+# rung, types/host_cast_grading_jed.test); a call with unknown-typed arguments is decided by the
+# earliest component with a candidate, 42725 included. In PostgreSQL's one schema the later text
+# overloads would take tier_pick(NULL) (the string category is preferred) and tier_tie(i16, i16) would
+# be ambiguous. A bare string literal is text first (functions.md §9.1), so it is an exact match of a
+# later f(text), as beside a built-in f(integer). The registration API (validation, nesting, cast
+# ownership by component) is per-core host-API tests. jed-only (the extension has no PostgreSQL
+# counterpart); cross-core-checked.
+# requires: host.types, host.operators, host.component_order, query.select_no_from, types.i16, types.i32, types.i64, types.text, harness.params
+# load-extension: tiers
+
+# ---- unknown arguments: the earliest component with a candidate decides -----------------------------
+
+# tier_pick(i64) is early's, tier_pick(text) late's: NULL and an untyped parameter go to early.
+# types: text
+query T nosort
+SELECT tier_pick(NULL)
+----
+early i64
+
+# params: 5
+# types: text
+query T nosort
+SELECT tier_pick($1)
+----
+early i64
+
+# A bare string literal is text first: the exact match of late's tier_pick(text). An explicit text
+# argument matches it exactly too.
+# types: text, text
+query TT nosort
+SELECT tier_pick('5'), tier_pick(5::text)
+----
+late text
+late text
+
+# An integer reaches only early's overload.
+# types: text
+query T nosort
+SELECT tier_pick(5)
+----
+early i64
+
+# Early's two candidates tie for NULL: 42725, though late's text overload would be preferred among all
+# three.
+statement error 42725
+SELECT tier_amb(NULL)
+
+# A typed argument is scored across both: i16 reaches i32 at 1 and i64 at 2.
+# types: text, text
+query TT nosort
+SELECT tier_amb(1::i16), tier_amb('x')
+----
+early i32
+late text
+
+# ---- scoring across components -----------------------------------------------------------------------
+
+# An exact match in the later component beats a coerced one in the earlier, and so does a strictly
+# cheaper coercion (i16 → i32 at 1 against i16 → i64 at 2); an exact match in the earlier wins.
+# types: text, text, text
+query TTT nosort
+SELECT tier_exact(1::i32), tier_exact(1::i16), tier_exact(1::i64)
+----
+late i32
+late i32
+early i64
+
+# (i16, i16) costs 1 + 2 against both tier_tie(i32, i64) and tier_tie(i64, i32): the tie goes to the
+# earlier component.
+# types: text
+query T nosort
+SELECT tier_tie(1::i16, 1::i16)
+----
+early i32,i64
+
+# Each side's exact signature is still its own.
+# types: text, text
+query TT nosort
+SELECT tier_tie(1::i32, 1::i64), tier_tie(1::i64, 1::i32)
+----
+early i32,i64
+late i64,i32
+
+# ---- operators: ranked by the component that registered the operator ---------------------------------
+
+# types: text, text, text
+query TTT nosort
+SELECT 1::i16 <~> 1::i16, 1::i32 <~> 1::i64, 1::i64 <~> 1::i32
+----
+early i32,i64
+early i32,i64
+late i64,i32
+
+# Two unknown operands: the earliest component decides.
+# params: 1, 2
+# types: text
+query T nosort
+SELECT $1 <~> $2
+----
+early i32,i64

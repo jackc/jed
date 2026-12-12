@@ -23,6 +23,8 @@ internal static class TextConcat
             throw Missing();
         }
         left = Jed.Resolve.BpcharToText(left); right = Jed.Resolve.BpcharToText(right);
+        if (left.Type != SqlType.Text && right.Type != SqlType.Text)
+        { left = Jed.Resolve.TextSlot(left); right = Jed.Resolve.TextSlot(right); }
         static bool TypedText(Expression syntax, Resolved value) => syntax.Op is not ("text" or "null" or "parameter") && value.Type == SqlType.Text;
         var special = left.Type == SqlType.Jsonb || right.Type == SqlType.Jsonb ? SqlType.Jsonb : left.Type == SqlType.Bytea || right.Type == SqlType.Bytea ? SqlType.Bytea : SqlType.Unknown;
         if (special != SqlType.Unknown && !TypedText(leftSyntax, left) && !TypedText(rightSyntax, right))

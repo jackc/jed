@@ -2,7 +2,7 @@
 
 module JedNative
   # The engine's `time` rules (spec/design/time.md): a string literal adapts to the sibling of a time
-  # operand (an interval for +, a time for −), the arithmetic result types (§6, everything else 42804),
+  # operand (an interval for +, a time for −), the arithmetic result types (§6, everything else 42883),
   # the session-zone timestamptz → time cast (§7) and time(p) rounding (§4).
   module TimeEngine
     def contextual_binary(op, left, right)
@@ -26,7 +26,7 @@ module JedNative
         return 'time' if op == '+' && left == 'interval' && right == 'time'
         return 'timestamp' if op == '+' && [left, right].sort == %w[date time]
 
-        raise Error.new('42804', "operator does not exist: #{left} #{op} #{right}")
+        raise Error.new('42883', "operator does not exist: #{left} #{op} #{right}")
       end
       super
     end

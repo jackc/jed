@@ -229,9 +229,12 @@ quantArray r op lhs quant arrE = do
   -- `x op ANY ($N)` types $N as the array of x's type (api.md §5)
   arr0 <- case arrE of
     Param _ | tKind (exType x0) `notElem` [KUnknown, KRecord] -> resolve r arrE (Just (tArray (exType x0)))
-    -- an ARRAY[…] of bare literals beside a string-native operand takes its type (types.md §5)
+    -- A bare ARRAY[...] takes the comparison's element hint for both parameters
+    -- and adaptable string literals (array-functions.md §11.3).
     ArrayCtor es Nothing
-      | not (null es) && all (\e -> isBareString e || isNullLiteral e) es && any isBareString es && literalAdapts (exType x0) && tKind (exType x0) /= KArray ->
+      | tKind (exType x0) `notElem` [KArray, KUnknown, KRecord]
+      , all (\e -> (isParamSyntax e && not (isHost (exType x0))) || isNullLiteral e || (isBareString e && literalAdapts (exType x0))) es
+      , any (\e -> isParamSyntax e || isBareString e) es ->
           resolve r arrE (Just (tArray (exType x0)))
     _ -> resolve r arrE Nothing
   arr1 <-
@@ -247,15 +250,16 @@ quantArray r op lhs quant arrE = do
       xt1 = exType x1
       xy = implicitCastReaches reg xt1 et0
       yx = implicitCastReaches reg et0 xt1
-  (x, arr) <-
-    if (isHost xt1 || isHost et0) && xy && not yx
-      then (\x' -> (x', arr1)) <$> coerceArg r x1 et0
-      else
-        if (isHost xt1 || isHost et0) && yx && not xy
-          then
-            let at = tArray xt1
-             in pure (x1, (mkExpr at (\m -> exRun arr1 m >>= \v -> castUnify m v at)) {exNode = NCall "array_cast" [arr1]})
-          else pure (x1, arr1)
+      hostPair = isHost xt1 || isHost et0
+      asArray t = let at = tArray t
+                   in (mkExpr at (\m -> exRun arr1 m >>= \v -> castUnify m v at)) {exNode = NCall "array_cast" [arr1]}
+      reconcile
+        | hostPair && xy && not yx = (\x' -> (x', arr1)) <$> coerceArg r x1 et0
+        | hostPair && yx && not xy = pure (x1, asArray xt1)
+        | isFloat xt1 && isNumeric et0 && not (isFloat et0) = pure (x1, asArray tF64)
+        | isFloat et0 && isNumeric xt1 && not (isFloat xt1) = (\x' -> (x', arr1)) <$> coerceArg r x1 tF64
+        | otherwise = pure (x1, arr1)
+  (x, arr) <- reconcile
   let et = fromMaybe tUnknown (tElement (exType arr))
   case compatible (exType x) et of
     Left _ -> throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName et))
@@ -735,6 +739,8 @@ widthBucketArray r opE arrE = do
   let missing = undefinedFunction ("function width_bucket(" ++ typeName (exType x) ++ ", " ++ typeName (exType arr) ++ ") does not exist")
   unless (tKind (exType arr) == KArray && tKind (exType x) /= KArray) $ throwIO missing
   let et = fromMaybe tUnknown (tElement (exType arr))
+  x <- if isFloat et && isNumeric (exType x) && not (isFloat (exType x))
+       then coerceArg r x tF64 else pure x
   either (const (throwIO missing)) pure (compatible (exType x) et)
   either (const (throwIO missing)) pure (requireComparable et)
   when (incomparable et) $ throwIO missing

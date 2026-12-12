@@ -158,7 +158,7 @@ module JedNative
       keys.each_with_index do |left, position|
         keys.each_with_index do |right, ordinal|
           break if ordinal >= position
-          if elements.each_index.all? { |index| Types.binary(elements[index][1], left[index], right[index], type: 'boolean') == true }
+          if elements.each_index.all? { |index| exclusion_match?(elements[index][1], left[index], right[index]) }
             raise Error.new('23P01', 'exclusion constraint violation')
           end
         end

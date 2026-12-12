@@ -1,0 +1,167 @@
+# A strict immutable overload with two eligible positions. band_ops admits
+# an extra unit on each side to force rechecks. Its radius argument must be f64.
+# requires: host.types, host.gist_opclass, host.int_gist_opclass, host.named_gist_opclass, host.gist_predicates, host.engine_kernels, ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_index_expr, ddl.index_expr, ddl.gist_multicolumn_index, ddl.gist_scalar_index, ddl.gist_partial_index, query.gist_scan, query.select, query.explain, query.set_returning, query.order_by, query.aggregates, query.where_eq, query.logical_connectives, dml.insert, dml.insert_select, dml.update, dml.delete, cast.explicit, cast.string_literal, types.i32, types.i64, types.f32, types.f64, types.boolean, expr.arithmetic, error.division_by_zero, harness.params
+# load-extension: layouts
+
+statement ok
+CREATE TABLE readings (id i32 PRIMARY KEY, v band64, k i32, live boolean)
+
+statement ok
+INSERT INTO readings SELECT i, band64(i), i%2, i>10 FROM generate_series(1,600) s(i)
+
+statement ok
+INSERT INTO readings VALUES (601,NULL,1,true)
+
+query I nosort
+SELECT id FROM readings WHERE band_near(v,'#20'::band64,1::f32) ORDER BY id
+----
+19
+20
+21
+
+# Incompatible class on the same column is skipped.
+statement ok
+CREATE INDEX just_eq ON readings USING gist (v band_eq_ops)
+
+statement ok
+CREATE INDEX by_band ON readings USING gist (v band_ops)
+
+query ITTII nosort
+EXPLAIN SELECT id FROM readings WHERE band_near(v,'#20'::band64,1::f32)
+----
+0
+Filter
+conjuncts=1
+7
+254
+1
+Scan readings
+GiST bound: using by_band; touched=2
+7
+240
+
+query I nosort
+SELECT id FROM readings WHERE band_near(v,'#20'::band64,1::f32) ORDER BY id
+----
+19
+20
+21
+
+# params: '#20', 1
+query I nosort
+SELECT id FROM readings WHERE band_near($1::band64,v,$2::f32) ORDER BY id
+----
+19
+20
+21
+
+query I nosort
+SELECT count(*) FROM readings WHERE band_near(v,'#20'::band64,NULL::f64)
+----
+0
+
+query I nosort
+SELECT count(*) FROM readings WHERE band_near(v,NULL::band64,1::f64)
+----
+0
+
+# No positive bound underneath NOT or OR, or when the radius depends on this row.
+query I nosort
+SELECT count(*) FROM readings WHERE NOT band_near(v,'#20'::band64,1::f64)
+----
+597
+
+query I nosort
+SELECT count(*) FROM readings WHERE band_near(v,'#20'::band64,1::f64) OR v IS NULL
+----
+4
+
+query I nosort
+SELECT id FROM readings WHERE band_near(v,'#20'::band64,k::f64) ORDER BY id
+----
+19
+20
+21
+
+# A potentially trapping neighbor rules out the probe in either order.
+query ITTII nosort
+EXPLAIN SELECT id FROM readings WHERE 1/(id-601)=0 AND band_near(v,'#20'::band64,1::f64)
+----
+0
+Filter
+conjuncts=2
+2
+3609
+1
+Scan readings
+Full scan; touched=2
+601
+602
+
+statement error 22012
+SELECT id FROM readings WHERE band_near(v,'#20'::band64,1::f64) AND 1/(id-20)=0
+
+statement ok
+CREATE INDEX grouped ON readings USING gist (band64(id), k) WHERE live
+
+query ITTII nosort
+EXPLAIN SELECT id FROM readings WHERE live AND band_near('#20'::band64,band64(id),2::f64) AND k=0
+----
+0
+Filter
+conjuncts=3
+1
+42
+1
+Scan readings
+GiST bound: using grouped; touched=3
+1
+36
+
+query I nosort
+SELECT id FROM readings WHERE live AND band_near('#20'::band64,band64(id),2::f64) AND k=0 ORDER BY id
+----
+18
+20
+22
+
+# A registered engine kernel retains its function identity after lowering.
+query ITTII nosort
+EXPLAIN SELECT id FROM readings WHERE band_lt(v,'#3'::band64)
+----
+0
+Filter
+conjuncts=1
+7
+254
+1
+Scan readings
+GiST bound: using by_band; touched=2
+7
+240
+
+query I nosort
+SELECT id FROM readings WHERE band_lt(v,'#3'::band64) ORDER BY id
+----
+1
+2
+
+# Only position zero is registered. Reversing an asymmetric predicate must not use that strategy.
+query I nosort
+SELECT id FROM readings WHERE band_lt('#598'::band64,v) ORDER BY id
+----
+599
+600
+
+# False positives must never be written.
+statement ok
+UPDATE readings SET v = '#800' WHERE band_near(v,'#20'::band64,1::f64)
+
+statement ok
+DELETE FROM readings WHERE band_near('#800'::band64,v,0::f64)
+
+query I nosort
+SELECT id FROM readings WHERE band_near(v,'#20'::band64,2::f64) ORDER BY id
+----
+18
+22

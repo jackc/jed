@@ -10,18 +10,12 @@ require "tmpdir"
 # remain the frozen shared driver's; no SQL or storage implementation lives here.
 module SwiftSimulationSweep
   SOURCES = {
-    "scripts/sim_gen.rb" => "7912b619e7ac65f683702d032efac0db3b590aa6b5961a8d5e010ab5da058b92",
-    "scripts/sim.rb" => "ab9c2497c194b0d5a0dcaacc442d94ff08ac08ba207c52aab2732a9b1ed0f7fc",
-    "spec/fileformat/verify.rb" => "6d9d1045f82c8b3d1e34489cab738c0caa04015d4ef77a21ebc5ed3a19506eba",
+    "scripts/sim_gen.rb" => "53347c3e7d305e122226d9dccd4dfac32067530b5c38e93956737505d87f0d0a",
+    "scripts/sim.rb" => "660a84d2fb211863cfc0a7c14b4e243c27e26a4db297bbfcdb160bddd6cd124c",
+    "spec/fileformat/verify.rb" => "dc0cab49bef271583fd91c7279da4aa242911c6d6f4cad86d921d7a821d91a0a",
     "spec/fileformat/lz4.rb" => "c4eb2a3fd9fe6d455d83351deb6512f8277661f1b6c3e287125e65417663e609",
     "spec/fileformat/xaes.rb" => "aeebcb1541f0c3312006852ec0928ce2aef0fa50fce328bc0b8bbde24b7d1882",
     "spec/fileformat/expr.rb" => "ec1403a32543a02c3195d3e87c9244017eda9717b339ffd41c8be8471a8015b1"
-  }.freeze
-  # Shared sources pinned past the spec BASELINE. verify.rb takes the
-  # --check-image fix (spilled containers, host-column statistics, GIN
-  # term-eligible columns) that the generated sweep needs; nothing else moves.
-  SOURCE_REVISIONS = {
-    "spec/fileformat/verify.rb" => "76a4aa37e5605f61c3e84dd98541f539768969f8"
   }.freeze
   PROFILE_ROOT = File.join(SwiftNativeTasks::PACKAGE, "Tests/JedTests/Fixtures/Simulation/profiles")
   REGRESS_ROOT = File.join(SwiftNativeTasks::PACKAGE, "Tests/JedTests/Fixtures/Simulation/regress")
@@ -29,7 +23,7 @@ module SwiftSimulationSweep
 
   def verified_shared_tools
     SOURCES.each do |path, expected|
-      blob, error, status = Open3.capture3("git", "show", "#{SOURCE_REVISIONS.fetch(path, SwiftSpecGenerator::BASELINE)}:#{path}", chdir: SwiftNativeTasks::ROOT)
+      blob, error, status = Open3.capture3("git", "show", "#{SwiftSpecGenerator::BASELINE}:#{path}", chdir: SwiftNativeTasks::ROOT)
       abort "missing frozen simulation source #{path}: #{error}" unless status.success?
       abort "frozen source hash mismatch: #{path}" unless Digest::SHA256.hexdigest(blob) == expected
       live = File.join(SwiftNativeTasks::ROOT, path)
@@ -127,7 +121,7 @@ module SwiftSimulationSweep
     FileUtils.mkdir_p(output)
     abort "output directory must be empty" unless Dir.empty?(output)
     paths = if ENV["usage_regress"] == "true"
-      Dir[File.join(REGRESS_ROOT, "*.sim")].sort.tap { abort "frozen regression inventory is not 26" unless _1.length == 26 }
+      Dir[File.join(REGRESS_ROOT, "*.sim")].sort.tap { abort "frozen regression inventory is not 33" unless _1.length == 33 }
     else
       directory = File.join(output, "traces"); FileUtils.mkdir_p(directory)
       profiles.product(seeds).map do |profile, seed|

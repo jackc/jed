@@ -319,7 +319,7 @@ module NativeCompiledPlanTests
       # interpreted roots. A failed key must not execute a projection callback.
       sort = 'SELECT id + 1, compiled_probe(99) FROM compiled_t ORDER BY id + 1, 10 / v LIMIT 1'
       result = compare(database, sort, calls: calls)
-      assert(result[0] == :error && result[2] == '22012' && result.last.empty?, 'sort-key failure reached a projection callback')
+      assert(result[0] == :error && result[2] == '22012' && result.last.empty?, "sort-key failure reached a projection callback: #{result.inspect}")
       sort = 'SELECT id + 1, compiled_probe(id) FROM compiled_t ORDER BY id + 1, upper(label) LIMIT 2'
       compare(database, sort, calls: calls)
       compare(database, 'SELECT id + 1, compiled_probe(id) FROM compiled_t WHERE id > 1 ORDER BY id LIMIT 1', calls: calls)

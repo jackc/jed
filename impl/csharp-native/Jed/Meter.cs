@@ -76,7 +76,15 @@ internal sealed class Meter(Session session, long limit, CancellationToken cance
             meter.Charge(0);
         }
     }
+    private Dictionary<CatalogIndex, bool>? gistBulk;
+    internal bool BulkBuild(CatalogIndex index, bool empty)
+    {
+        gistBulk ??= new(ReferenceEqualityComparer.Instance);
+        if (gistBulk.TryGetValue(index, out var bulk)) return bulk;
+        return gistBulk[index] = empty;
+    }
     private long scalarBytes;
+    internal bool ReservedScalar => scalarBytes != 0;
     private readonly long scalarLimit = options?.MaxScalarBytes is > 0 ? options.MaxScalarBytes : 64L * 1024 * 1024;
     private int suppressed;
     internal CostScope SuppressCost() { suppressed++; return new(this); }

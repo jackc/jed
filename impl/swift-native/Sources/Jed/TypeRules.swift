@@ -195,10 +195,7 @@ internal enum TypeRules {
         case (.scalar(.jsonb), .scalar(.jsonb)): return
         case (.scalar(let a), .scalar(let b)) where scalarComparison(a, b) != nil: return
         case (.array(let a), .array(let b)):
-            let integers: Bool
-            if case .scalar(let a) = a, case .scalar(let b) = b { integers = a.integerWidth != nil && b.integerWidth != nil }
-            else { integers = false }
-            guard a == b || integers else { throw JedError("42804", "cannot compare arrays of different element types") }
+            guard a == b else { throw JedError("42883", "cannot compare arrays of different element types") }
             try comparable(a, b); return
         case (.range(let a), .range(let b)) where a == b: return
         default: throw JedError("42804", "cannot compare \(left.name) and \(right.name)")
@@ -214,6 +211,7 @@ internal enum TypeRules {
             switch scalarComparison(a, b) {
             case "promote": return .scalar(rank(a) >= rank(b) ? a : b)
             case "promote-to-decimal": return .scalar(.decimal)
+            case "promote-to-float": return .scalar(family(a) == "float" ? a : b)
             case "promote-to-text": return .scalar(.text)
             default: break
             }
@@ -261,6 +259,7 @@ internal enum TypeRules {
             switch scalarComparison(x, y) {
             case "promote": return .scalar(rank(x) >= rank(y) ? x : y)
             case "promote-to-decimal": return .scalar(.decimal)
+            case "promote-to-float": return .scalar(family(x) == "float" ? x : y)
             default: break
             }
         default: break
@@ -288,11 +287,6 @@ internal enum TypeRules {
     static func admitsCast(from: SQLType, to: SQLType, mode: CastMode) -> Bool {
         if from == to { return true }
         switch (from, to) {
-        // J3's semantic cast table (json.md §6.1) is in addition to the
-        // scalar catalog rows; jsonb -> json alone admits assignment.
-        case (.scalar(.jsonb), .scalar(.json)): return mode.rawValue >= CastMode.assignment.rawValue
-        case (.scalar(.json), .scalar(.jsonb)), (.scalar(.text), .scalar(.json)), (.scalar(.text), .scalar(.jsonb)):
-            return mode == .explicit
         case (.scalar(let a), .scalar(let b)):
             return rows(GeneratedSpec.casts, "cast").contains { row in
                 guard row["from"] == .text(a.name), row["to"] == .text(b.name), case .text(let spelling) = row["mode"] else { return false }
@@ -300,10 +294,7 @@ internal enum TypeRules {
                 return mode.rawValue >= required
             }
         case (.array(.scalar(let a)), .array(.scalar(let b))):
-            if [.json, .jsonb, .jsonpath].contains(a) || [.json, .jsonb, .jsonpath].contains(b) { return false }
-            // bpchar[] <-> text[] casts as its element does (bpchar.md §6).
-            if [a, b].contains(.bpchar) && [a, b].allSatisfy({ $0 == .bpchar || $0 == .text }) { return admitsCast(from: .scalar(a), to: .scalar(b), mode: mode) }
-            return mode == .explicit && admitsCast(from: .scalar(a), to: .scalar(b), mode: mode)
+            return admitsCast(from: .scalar(a), to: .scalar(b), mode: mode)
         case (.scalar(.text), .array), (.array, .scalar(.text)), (.scalar(.text), .composite), (.composite, .scalar(.text)), (.record, .scalar(.text)):
             return mode == .explicit
         case (.scalar(.text), .enumType), (.enumType, .scalar(.text)), (.array(.scalar(.text)), .array(.enumType)), (.array(.enumType), .array(.scalar(.text))):
@@ -311,12 +302,23 @@ internal enum TypeRules {
         default: return false
         }
     }
+    /// Value rows come from the implicit cast registry, literal rows
+    /// from compare.toml (arg-coercion.md §3).
+    private static let coercionCosts: [String: [String: Int]] = {
+        var table: [String: [String: Int]] = [:]
+        let values = rows(GeneratedSpec.casts, "cast").filter { $0["mode"] == .text("implicit") }
+        for row in values + rows(GeneratedSpec.comparison, "arg_coercion") {
+            if case .text(let from) = row["from"], case .text(let to) = row["to"],
+               case .integer(let cost) = row["coercion_cost"] ?? row["cost"] {
+                table[from, default: [:]][to] = Int(cost)
+            }
+        }
+        return table
+    }()
     static func argumentCoercion(from source: ScalarType, to target: ScalarType, literal: String? = nil) -> Int? {
         if source == target { return 0 }
-        return rows(GeneratedSpec.comparison, "arg_coercion").compactMap { row -> Int? in
-            guard (row["from"] == .text(source.name) || literal.map({ row["from"] == .text($0) }) == true),
-                  row["to"] == .text(target.name), case .integer(let cost) = row["cost"] else { return nil }
-            return Int(cost)
-        }.min()
+        let value = coercionCosts[source.name]?[target.name]
+        let adapted = literal.flatMap { coercionCosts[$0]?[target.name] }
+        return [value, adapted].compactMap { $0 }.min()
     }
 }

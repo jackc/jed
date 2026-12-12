@@ -21,7 +21,7 @@ final class OrderedSet {
     }
     static void validate(SqlParser.Call call) {
         if (!call.withinGroup() && Set.of("rank", "dense_rank", "percent_rank", "cume_dist").contains(call.name())) throw new SqlException("42809", "window function requires OVER");
-        if (!call.withinGroup() || !NAMES.contains(call.name()) || call.star()) throw overload();
+        if (!call.withinGroup() || !NAMES.contains(call.name())) throw overload();
         if (call.distinct()) throw new SqlException("42601", "DISTINCT is not allowed with WITHIN GROUP");
         boolean hypothetical = !call.name().equals("mode") && !call.name().startsWith("percentile_");
         if (hypothetical ? call.args().size() != call.order().size() : call.order().size() != 1 || call.args().size() != (call.name().equals("mode") ? 0 : 1)) throw overload();

@@ -1,0 +1,32 @@
+# Each visited GiST node reserves ENTRY + sizeof(u32) = 36 bytes until
+# descent finishes. A miss outside every interior cover reads only the root.
+# The budget and errors are jed-specific. As in query_memory_gist_reopen, skip oracle import.
+# requires: query.select, query.gist_scan, ddl.create_table, ddl.primary_key, ddl.gist_index, dml.insert, types.i32, types.range, func.range_constructors, func.range_operators, resource.query_memory
+
+statement ok
+CREATE TABLE spans (id i32 PRIMARY KEY, r int4range)
+
+statement ok
+INSERT INTO spans SELECT i, int4range(i,i+1) FROM generate_series(1,100) AS s(i)
+
+statement ok
+CREATE INDEX spans_r ON spans USING gist(r)
+
+# max_query_memory_bytes: 35
+statement error 54P05
+SELECT id FROM spans WHERE r && int4range(101,102)
+
+# max_query_memory_bytes: 36
+query I nosort
+SELECT id FROM spans WHERE r && int4range(101,102)
+----
+
+# A hit needs another node in the same descent.
+# max_query_memory_bytes: 36
+statement error 54P05
+SELECT id FROM spans WHERE r && int4range(40,41)
+
+query I nosort
+SELECT id FROM spans WHERE r && int4range(40,41)
+----
+40

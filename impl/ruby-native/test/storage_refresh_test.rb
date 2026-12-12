@@ -77,7 +77,12 @@ module RubyStorageRefreshTest
         session = db.session(max_query_memory_bytes: 1)
         session.execute("DELETE FROM #{name} WHERE id = 99")
         error('54P05') { session.execute("INSERT INTO #{name} VALUES (2, '[10,20)')") }
-        session.max_query_memory_bytes = 4096
+        # Editing the committed leaf adds one 8176-byte payload frame and
+        # its 36-byte visit record (memory.md §7, gist.md §4.1).
+        session.max_query_memory_bytes = 8211
+        error('54P05') { session.execute("INSERT INTO #{name} VALUES (2, '[10,20)')") }
+        # Leave room for the staged row alongside the frame.
+        session.max_query_memory_bytes = 16_384
         session.execute("INSERT INTO #{name} VALUES (2, '[10,20)')")
         session.max_query_memory_bytes = 1
         session.execute("DELETE FROM #{name} WHERE id = 99")

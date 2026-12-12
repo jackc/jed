@@ -16,6 +16,7 @@ public static class Layouts
     public static DatabaseEnvironmentBuilder Register(DatabaseEnvironmentBuilder builder)
     {
         ArgumentNullException.ThrowIfNull(builder);
+        var band = HostType.Integer("band64", ComponentId, HostClass.Int64, OrdInput, OrdOutput);
         var ord16 = HostType.Integer("ord16", ComponentId, HostClass.Int16, OrdInput, OrdOutput);
         var ord32 = HostType.Integer("ord32", ComponentId, HostClass.Int32, OrdInput, OrdOutput);
         var ord64 = HostType.Integer("ord64", ComponentId, HostClass.Int64, OrdInput, OrdOutput);
@@ -31,19 +32,31 @@ public static class Layouts
         var tag = HostType.Varbytes("tag", ComponentId, TagInput, TextOutput).WithTypmod(TagTypmodIn, ParenTypmodOut, TagApply).WithClassRule(n => HostClass.Bytes(n));
         var scaled = HostType.Integer("scaled", ComponentId, HostClass.Int64, OrdInput, OrdOutput).WithIntTypmod(ScaledTypmodIn, ParenTypmodOut, ScaledApply)
             .WithClassRule(p => p <= 4 ? HostClass.Int16 : p <= 9 ? HostClass.Int32 : HostClass.Int64);
-        var all = new[] { ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled };
+        var celsius = HostType.Floating("celsius", ComponentId, HostClass.Float64,
+            text => FloatValue.Parse(text.EndsWith('C') ? text[..^1] : text, false), number => SqlValue.Float(number).ToString() + "C");
+        HostType Codec(string name, string codec) => HostType.FromCodec(name, ComponentId, codec);
+        var rawbytes = Codec("rawbytes", "bytea_io").WithTypmod(
+            args => args.Count == 1 && args[0] is >= 1 and <= 1000 ? (int)args[0] : throw new SqlException(SqlStates.InvalidParameterValue, "invalid byte limit for type rawbytes"),
+            ParenTypmodOut, (body, n, explicitCast) => body.Length <= n ? body : explicitCast ? body[..n] :
+                throw new SqlException(SqlStates.StringDataRightTruncation, "value too long for type rawbytes"));
+        var all = new[] { celsius, rawbytes, Codec("isodate", "date_io"), Codec("isots", "timestamp_io"), Codec("isotstz", "timestamptz_io"),
+            Codec("kelvin", "float32_io"), Codec("money2", "decimal_io"), Codec("lapse", "interval_io"), Codec("doc", "jsonb_io"), Codec("tod", "time_io"),
+            band, ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled };
         foreach (var type in all) builder.RegisterType(type);
         SqlType T(string name) => all.FirstOrDefault(t => t.Name == name)?.Type
             ?? ScalarCatalog.Facts.First(f => f.Aliases.Contains(name, StringComparer.Ordinal)).Type;
         static string Component(string name, string[] args) => $"{ComponentId}/{name}({string.Join(",", args)})";
-        void Function(string name, string[] args, string result, Func<IReadOnlyList<SqlValue>, SqlValue> kernel)
+        void Function(string name, string[] args, string result, Func<IReadOnlyList<SqlValue>, SqlValue> kernel,
+            bool strict = true, FunctionVolatility volatility = FunctionVolatility.Immutable, bool traps = true,
+            bool preservesEquality = false, bool growth = false)
             => builder.RegisterFunction(new HostFunction(name, args.Select(T), T(result), a => kernel(a))
-            { Volatility = FunctionVolatility.Immutable, CrossCoreDeterministic = true, ComponentId = Component(name, args) });
+            { Volatility = volatility, Strict = strict, Traps = traps, PreservesEquality = preservesEquality, ChargesGrowth = growth,
+                CrossCoreDeterministic = true, ComponentId = Component(name, args) });
 
         foreach (var type in new[] { ord16, ord32, ord64 })
         {
             Function(type.Name, ["i64"], type.Name, a => type.IntValue(a[0].AsInteger()));
-            Function("ord_value", [type.Name], "i64", a => SqlValue.Integer(a[0].HostInteger!.Value));
+            Function("ord_value", [type.Name], "i64", a => SqlValue.Integer(a[0].HostInteger!.Value), traps: false, preservesEquality: true);
         }
         Function("ord_add", ["ord64", "i64"], "ord64", a =>
         {
@@ -61,11 +74,139 @@ public static class Layouts
         Function("step64", ["i64"], "step64", a => step64.IntValue(a[0].AsInteger()));
         Function("step_value", ["step64"], "i64", a => SqlValue.Integer(a[0].HostInteger!.Value));
         Function("flag", ["bool"], "flag", a => flag.BoolValue(a[0].AsBoolean()));
-        Function("flag_value", ["flag"], "bool", a => SqlValue.Boolean(a[0].HostBoolean!.Value));
+        Function("flag_value", ["flag"], "bool", a => SqlValue.Boolean(a[0].HostBoolean!.Value), traps: false);
         Function("flag_from_int", ["i64"], "flag", a => SqlValue.HostInt("flag", a[0].AsInteger()));
         Function("ord_from_bool", ["bool"], "ord64", a => SqlValue.HostBool("ord64", a[0].AsBoolean()));
-        Function("bool_to_decimal", ["bool"], "decimal", a => SqlValue.Decimal(ExactDecimal.Parse(a[0].AsBoolean() ? "1" : "0")));
-        Function("i16_to_bool", ["i16"], "bool", a => SqlValue.Boolean(a[0].AsInteger() != 0));
+        Function("lower", ["icase"], "icase", a => icase.Value(IcaseKey(a[0].HostBody!)));
+        Function("twice", ["text"], "text", a => SqlValue.Text(a[0].AsText() + a[0].AsText()));
+        Function("ord_distance", ["ord64", "ord64"], "i64", a =>
+        {
+            var distance = Int128.Abs((Int128)a[0].HostInteger!.Value - a[1].HostInteger!.Value);
+            return distance > long.MaxValue ? throw new SqlException(SqlStates.NumericValueOutOfRange, "ord_distance out of range") : SqlValue.Integer((long)distance);
+        });
+        Function("hex_not", ["hex8"], "hex8", a => hex8.Value(a[0].HostBody!.Select(b => unchecked((byte)~b)).ToArray()));
+        Function("flag_isnt", ["flag"], "bool", a => SqlValue.Boolean(!a[0].HostBoolean!.Value));
+        Function("flag_is", ["flag"], "bool", a => SqlValue.Boolean(a[0].HostBoolean!.Value));
+        void Context(string name, string[] arguments, FunctionVolatility volatility, HostContextKernel kernel)
+            => builder.RegisterFunction(new HostFunction(name, arguments.Select(T), SqlType.I64, kernel)
+            { Volatility = volatility, CrossCoreDeterministic = true, ComponentId = Component(name, arguments) });
+        Context("ctx_burn", ["i64"], FunctionVolatility.Immutable, (context, args) =>
+        {
+            for (long i = 0; i < args[0].AsInteger(); i++) context.Charge(1);
+            return args[0];
+        });
+        Context("ctx_reserve", ["i64"], FunctionVolatility.Immutable, (context, args) =>
+        { context.ReserveScalar(args[0].AsInteger()); return args[0]; });
+        Context("random_i64", [], FunctionVolatility.Volatile, (context, _) =>
+            SqlValue.Integer(System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(context.RandomBytes(8))));
+        static SqlValue Zone(HostCallContext context, IReadOnlyList<SqlValue> args) =>
+            SqlValue.Integer(context.TimeZoneOffset(args[0].AsTimestamp()));
+        Context("zone_offset", ["timestamptz"], FunctionVolatility.Stable, Zone);
+        Context("zone_offset_immutable", ["timestamptz"], FunctionVolatility.Immutable, Zone);
+        builder.RegisterFunction(new HostFunction("sized_len", [SqlType.Text], SqlType.I64, args => SqlValue.Integer(args[0].TextBytes))
+        { Volatility = FunctionVolatility.Immutable, SizeCost = 1, CrossCoreDeterministic = true, ComponentId = Component("sized_len", ["text"]) });
+        builder.RegisterFunction(new HostFunction("ord_heavy", [ord64.Type], SqlType.I64, args => SqlValue.Integer(Number(args[0])))
+        { Volatility = FunctionVolatility.Immutable, Cost = 25, CrossCoreDeterministic = true, ComponentId = Component("ord_heavy", ["ord64"]) });
+        Function("ord_near", ["ord64", "ord64"], "bool", a =>
+            SqlValue.Boolean(Int128.Abs((Int128)Number(a[0]) - Number(a[1])) <= 1), traps: false);
+        builder.RegisterOperator("##", "ord_near", "ord64", "ord64", commutator: "##", selectivity: HostSelectivity.Matching);
+        static long Number(SqlValue value) => value.HostInteger ?? value.AsInteger();
+        static long Checked(Int128 result) => result < long.MinValue || result > long.MaxValue
+            ? throw new SqlException(SqlStates.NumericValueOutOfRange, "bigint out of range") : (long)result;
+        static long Quotient(long x, long y, bool remainder)
+        {
+            if (y == 0) throw new SqlException(SqlStates.DivisionByZero, "division by zero");
+            return remainder ? (long)((Int128)x % y) : Checked((Int128)x / y);
+        }
+        foreach (var name in new[] { "ord_plus", "ord_plus_restated", "ord_sum" })
+            Function(name, ["ord64", "ord64"], "ord64", a => ord64.IntValue(Checked((Int128)Number(a[0]) + Number(a[1]))));
+        Function("ord_minus", ["ord64", "ord64"], "ord64", a => ord64.IntValue(Checked((Int128)Number(a[0]) - Number(a[1]))));
+        Function("ord_quot", ["ord64", "ord64"], "ord64", a => ord64.IntValue(Quotient(Number(a[0]), Number(a[1]), false)));
+        Function("mod", ["ord64", "ord64"], "ord64", a => ord64.IntValue(Quotient(Number(a[0]), Number(a[1]), true)));
+        foreach (var name in new[] { "ord_neg", "ord_negate" })
+            Function(name, ["ord64"], "ord64", a => ord64.IntValue(Checked(-(Int128)Number(a[0]))));
+        Function("ord_magnitude", ["ord64"], "ord64", a => ord64.IntValue(Checked(Int128.Abs(Number(a[0])))));
+        Function("ord16_plus", ["ord16", "ord16"], "ord16", a => ord16.IntValue(Number(a[0]) + Number(a[1])));
+        Function("i64_plus", ["i64", "i64"], "i64", a => SqlValue.Integer(Checked((Int128)Number(a[0]) + Number(a[1]))));
+        Function("ord_from_sum", ["i64", "i64"], "ord64", a => ord64.IntValue(Checked((Int128)Number(a[0]) + Number(a[1]))));
+        Function("ord_or_zero", ["ord64"], "ord64", a => a[0].IsNull ? ord64.IntValue(0) : a[0], strict: false);
+        Function("glue", ["text", "text"], "text", a => SqlValue.Text(a[0].AsText() + a[1].AsText()), growth: true);
+        Function("clip", ["text"], "text", a => SqlValue.Text(a[0].AsText().Trim(' ')));
+        Function("shout", ["text"], "text", a => SqlValue.Text(UnicodeData.Fold(a[0].AsText(), true, ConstantFold.Unicode.Value)));
+        foreach (var type in new[] { "f32", "f64" })
+            Function("magnitude", [type], type, a => SqlValue.Float(Math.Abs(a[0].AsFloat()), a[0].Type));
+
+        static long Band(long n) => n / 10 - (n % 10 < 0 ? 1 : 0);
+        static double Distance(SqlValue a, SqlValue b) => Math.Abs((double)Number(a) - Number(b));
+        Function("band64", ["i64"], "band64", a => band.IntValue(Number(a[0])));
+        Function("band_has", ["band64", "i64"], "bool", a => SqlValue.Boolean(Band(Number(a[0])) == Number(a[1])));
+        Function("band_or_null", ["band64", "i64"], "bool", a => SqlValue.Boolean(
+            a[0].IsNull || a[1].IsNull || Band(Number(a[0])) == Number(a[1])), strict: false);
+        Function("band_volatile", ["i64", "band64"], "bool", a => SqlValue.Boolean(Number(a[0]) == Band(Number(a[1]))), volatility: FunctionVolatility.Volatile);
+        Function("band_near", ["band64", "band64", "f64"], "bool", a => SqlValue.Boolean(Distance(a[0], a[1]) <= a[2].AsFloat()), traps: false);
+        Function("band_lt", ["band64", "band64"], "bool", a => SqlValue.Boolean(Number(a[0]) < Number(a[1])), traps: false);
+        Function("band_distance", ["band64", "band64"], "f64", a => SqlValue.Float(Distance(a[0], a[1])));
+        Function("band_nullable_distance", ["band64", "band64"], "f64", a =>
+            Number(a[0]) == 0 || Number(a[1]) == 0 ? SqlValue.Null(SqlType.F64) : SqlValue.Float(Distance(a[0], a[1])));
+        builder.RegisterCast("i64", "band64", "band64", HostCastContext.Assignment)
+            .RegisterOperator("~=", "band_has", "band64", "i64").RegisterOperator("~", "band_has", "band64", "i64")
+            .RegisterOperator("~~", "band_has", "band64", "i64").RegisterOperator("~#", "band_or_null", "band64", "i64")
+            .RegisterOperator("~%", "band_volatile", "i64", "band64")
+            .RegisterOperator("<^>", "band_distance", "band64", "band64").RegisterOperator("<#>", "band_nullable_distance", "band64", "band64")
+            .RegisterGistOpclass("band64", new HostGistOpclass
+            {
+                Name = "band_ops", CanonicalUnion = true,
+                PredicateBounds =
+                [
+                    new("band_near", [band.Type, band.Type, SqlType.F64], [0, 1], (_, probes) =>
+                    {
+                        double point = Number(probes[0]); var radius = probes[1].AsFloat() + 1;
+                        return bytes =>
+                        {
+                            if (bytes.Length != 16) throw StorageFormat.Corrupt("invalid band bound");
+                            return (double)KeyEncoding.ReadInteger(bytes[..8]) - point <= radius &&
+                                point - KeyEncoding.ReadInteger(bytes[8..]) <= radius;
+                        };
+                    }),
+                    new("band_lt", [band.Type, band.Type], [0], (_, probes) =>
+                    {
+                        var point = Number(probes[0]);
+                        return bytes => bytes.Length == 16 ? KeyEncoding.ReadInteger(bytes[..8]) < point
+                            : throw StorageFormat.Corrupt("invalid band bound");
+                    })
+                ],
+                Operators = [("~=", SqlType.I64), ("~", SqlType.I64), ("~~", SqlType.I64), ("~#", SqlType.I64), ("=", band.Type)],
+                LeafKey = body => [..body, ..body],
+                Union = (a, b) =>
+                {
+                    if (a.Length != 16 || b.Length != 16) throw StorageFormat.Corrupt("invalid band bound");
+                    var lower = a.AsSpan(0, 8).SequenceCompareTo(b.AsSpan(0, 8)) <= 0 ? a : b;
+                    var upper = a.AsSpan(8).SequenceCompareTo(b.AsSpan(8)) >= 0 ? a : b;
+                    return [..lower[..8], ..upper[8..]];
+                },
+                Consistent = (bound, op, q) =>
+                {
+                    if (bound.Length != 16) throw StorageFormat.Corrupt("invalid band bound");
+                    var lo = KeyEncoding.ReadInteger(bound.AsSpan(0, 8)); var hi = KeyEncoding.ReadInteger(bound.AsSpan(8));
+                    return op == "=" ? lo <= Number(q) && Number(q) <= hi : Band(lo) <= Number(q) && Number(q) <= Band(hi);
+                },
+            });
+        builder.RegisterGistOpclass("band64", new HostGistOpclass
+        {
+            Name = "band_eq_ops", Operators = [("=", band.Type)],
+            LeafKey = body => [1, ..body], Union = (_, _) => [0],
+            Consistent = (bound, _, query) => bound.Length switch
+            {
+                1 when bound[0] == 0 => true,
+                9 when bound[0] == 1 => KeyEncoding.ReadInteger(bound.AsSpan(1)) == Number(query),
+                _ => throw StorageFormat.Corrupt("invalid band equality bound")
+            }
+        }, isDefault: false);
+        builder.RegisterOperator("<->", "ord_distance", "ord64", "ord64").RegisterOperator("^", "ord_distance", "ord64", "ord64")
+            .RegisterOperator("+", "ord_plus", "ord64", "ord64").RegisterOperator("-", "ord_minus", "ord64", "ord64")
+            .RegisterOperator("/", "ord_quot", "ord64", "ord64").RegisterOperator("+", "ord16_plus", "ord16", "ord16")
+            .RegisterPrefixOperator("-", "ord_neg", "ord64").RegisterPrefixOperator("~", "hex_not", "hex8")
+            .RegisterPrefixOperator("~", "flag_isnt", "flag").RegisterPrefixOperator("!!", "flag_is", "flag");
         Function("json_size", ["json"], "i64", a => SqlValue.Integer(Encoding.UTF8.GetByteCount(a[0].AsJsonText())));
         Function("jsonb_count", ["jsonb"], "i64", a =>
         {
@@ -81,9 +222,7 @@ public static class Layouts
             .RegisterCast("i64", "step64", "step64", HostCastContext.Assignment)
             .RegisterCast("step64", "i64", "step_value", HostCastContext.Explicit)
             .RegisterCast("bool", "flag", "flag", HostCastContext.Assignment)
-            .RegisterCast("flag", "bool", "flag_value", HostCastContext.Explicit)
-            .RegisterCast("bool", "decimal", "bool_to_decimal", HostCastContext.Explicit)
-            .RegisterCast("i16", "bool", "i16_to_bool", HostCastContext.Assignment);
+            .RegisterCast("flag", "bool", "flag_value", HostCastContext.Explicit);
 
         void Lane(string name, string[] args, string result, HostLaneKernel kernel)
             => builder.RegisterFunction(HostFunction.Lanes(name, args.Select(T), T(result), kernel,
@@ -146,6 +285,7 @@ public static class Layouts
             { ComponentId = Component(name, args), Initial = initial, Final = final, OrderDependent = orderDependent };
         HostAggregate LaneAggregate(string name, string[] args, string state, string result, HostAggregateLaneStep step, SqlValue? initial = null)
             => HostAggregate.Lanes(name, args.Select(T), T(state), T(result), step, Component(name, args), initial);
+        builder.RegisterAggregate(Row("count_rows", [], "i64", "i64", (state, _) => SqlValue.Integer(state.AsInteger() + 1), SqlValue.Integer(0)));
         builder.RegisterAggregate(Row("ord_sum", ["ord64"], "ord64", "ord64", OrdStep));
         builder.RegisterAggregate(Row("sum", ["ord32"], "ord64", "ord64", OrdStep, ord64.IntValue(0)));
         builder.RegisterAggregate(LaneAggregate("lane_sumsq", ["i64"], "i64", "i64", (state, a) =>

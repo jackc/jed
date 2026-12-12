@@ -192,7 +192,7 @@ final class ScalarPlan implements QueryPlan {
         if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE) throw new NumberFormatException("ordinal outside i32");
         return (int) value;
     }
-    private static boolean numericLiteral(SqlParser.Expr expr) { return expr instanceof SqlParser.Literal literal && (literal.kind() == Lexer.Kind.INTEGER || literal.kind() == Lexer.Kind.DECIMAL); }
+    static boolean numericLiteral(SqlParser.Expr expr) { return expr instanceof SqlParser.Literal literal && (literal.kind() == Lexer.Kind.INTEGER || literal.kind() == Lexer.Kind.DECIMAL); }
     private static boolean adaptableLiteral(SqlParser.Expr expr) { return expr instanceof SqlParser.Parameter || expr instanceof SqlParser.Literal literal && (literal.kind() == Lexer.Kind.STRING || literal.kind() == Lexer.Kind.INTEGER || literal.kind() == Lexer.Kind.DECIMAL); }
     static long integer(String text) {
         boolean negative = text.startsWith("-");
@@ -240,6 +240,8 @@ final class ScalarPlan implements QueryPlan {
         private List<HostFunction> schemaFunctions;
         Resolver schemaFunctions(List<HostFunction> functions) { schemaFunctions = List.copyOf(functions); return this; }
         List<HostFunction> hostFunctions() { return schemaFunctions != null ? schemaFunctions : meter() == null ? List.of() : meter().environment().functions(); }
+        List<HostDependencies.Dependency> routinePins;
+        Resolver pinned(List<HostDependencies.Dependency> pins) { routinePins = pins; return this; }
         Resolver persisted() { persistedCollations = true; return this; }
         boolean persistedCollations() { return persistedCollations; }
         CostMeter meter() { return environment == null ? null : environment.meter(); }
@@ -334,11 +336,30 @@ final class ScalarPlan implements QueryPlan {
                 if (--resolving == 0) { resolved.clear(); constants.clear(); }
             }
         }
+        // A compiled kernel uses the existing evaluator over the bound expressions.
+        // The private resolver has no SQL or host registrations that can shadow it.
+        private List<Expression> kernelInputs;
+        Expression kernel(KernelCatalog.Fact fact, List<Expression> inputs, SqlType result) {
+            Resolver inner = new Resolver(new SqlValue[0]);
+            inner.kernelInputs = inputs;
+            List<SqlParser.Expr> slots = new ArrayList<>();
+            for (int i = 0; i < inputs.size(); i++) slots.add(new SqlParser.ColumnSlot(i));
+            for (var op : OperatorCatalog.FACTS) {
+                if (!op.name().equals(fact.builtin()) || op.arity() != slots.size() || op.symbol().isEmpty()) continue;
+                return slots.size() == 1 ? inner.unary(new SqlParser.Unary(op.symbol(), slots.getFirst()))
+                    : inner.binaryWritten(new SqlParser.Binary(op.symbol(), slots.getFirst(), slots.getLast()), false);
+            }
+            if (fact.builtin().isEmpty()) {
+                Expression input = inputs.getFirst();
+                return new Expression(result, meter -> { meter.operation(); return SqlCasts.cast(input.run(meter), result, meter); }, input.constant());
+            }
+            return inner.normalizedCall(new SqlParser.Call(fact.builtin(), slots));
+        }
         private Expression resolveInner(SqlParser.Expr syntax, SqlType context) {
             if (syntax instanceof SqlParser.Extrema extrema) return extrema(extrema);
             if (syntax instanceof SqlParser.JsonSql json) return JsonSqlFunctions.resolve(json, this);
             if (syntax instanceof SqlParser.Window) throw new SqlException("42P20", "window function is not allowed here");
-            if (syntax instanceof SqlParser.ColumnSlot slot) return columnAt(slot.index());
+            if (syntax instanceof SqlParser.ColumnSlot slot) return kernelInputs == null ? columnAt(slot.index()) : kernelInputs.get(slot.index());
             if (syntax instanceof SqlParser.Collate collate) {
                 Expression value = resolve(collate.value(), context == null && unknown(collate.value()) ? SqlType.TEXT : context);
                 if (!CollationDerivation.collatable(value.type())) throw SqlException.typeMismatch("COLLATE requires text or text array");
@@ -365,16 +386,21 @@ final class ScalarPlan implements QueryPlan {
             if (syntax instanceof SqlParser.Literal literal) {
                 return switch (literal.kind()) {
                     case INTEGER -> {
-                        long value = integer(literal.text());
-                        if (context != null && context.isInteger()) yield constant(SqlValue.ofInteger(context, value));
+                        long value;
+                        try { value = integer(literal.text()); }
+                        catch (SqlException overflow) {
+                            var decimal = SqlValue.ofDecimal(Decimal.parse(literal.text()));
+                            yield constant(context != null && context.isFloat() ? SqlCasts.cast(decimal, context) : decimal);
+                        }
+                        if (context == SqlType.I64) yield constant(SqlValue.ofInteger(context, value));
                         if (context != null && context.kind() == SqlType.Kind.DECIMAL) yield constant(SqlValue.ofDecimal(Decimal.of(value)));
                         if (context != null && context.isFloat()) yield constant(SqlValue.ofFloat(context, context == SqlType.F32 ? (double)(float)value : (double)value));
-                        yield constant(SqlValue.ofInteger(value));
+                        yield constant(SqlValue.ofInteger((int)value == value ? SqlType.I32 : SqlType.I64, value));
                     }
                     case DECIMAL -> constant(context != null && context.isFloat()
                         ? SqlCasts.cast(SqlValue.ofDecimal(Decimal.parse(literal.text())), context)
                         : SqlValue.ofDecimal(Decimal.parse(literal.text())));
-                    case STRING -> context != null && context.kind() == SqlType.Kind.HOST ? constant(HostTypes.input(literal.text(), context.hostBase(), false))
+                    case STRING -> context != null && context.kind() == SqlType.Kind.HOST ? constant(HostTypes.input(literal.text(), context.hostBase(), false, meter()))
                         : context == SqlType.DATE && Temporal.clockDate(literal.text()) ? Temporal.dateLiteral(literal.text())
                         : context != null && context.kind() == SqlType.Kind.BPCHAR ? constant(SqlValue.ofBpcharStored(SqlType.BPCHAR, literal.text())) : constant(context != null && switch (context.kind()) {
                         case BYTEA, UUID, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, JSONPATH, ARRAY, RANGE, COMPOSITE, ENUM -> true;
@@ -398,7 +424,7 @@ final class ScalarPlan implements QueryPlan {
                 if (context != null && context.isInteger() && value.type().isInteger()) value = value.isNull() ? SqlValue.nullValue(context) : SqlValue.ofInteger(context, value.asInteger());
                 if (context != null && context.kind() == SqlType.Kind.INTERVAL && value.type().kind() == SqlType.Kind.TEXT) value = SqlCasts.cast(value, context);
                 if (context != null && context.kind() == SqlType.Kind.ENUM && (value.type().kind() == SqlType.Kind.TEXT || value.isNull() && value.type() == SqlType.UNKNOWN)) value = SqlCasts.cast(value, context);
-                if (context != null && context.kind() == SqlType.Kind.HOST && (value.type().kind() == SqlType.Kind.TEXT || value.isNull() && value.type() == SqlType.UNKNOWN)) value = value.isNull() ? SqlValue.nullValue(context.hostBase()) : HostTypes.input(value.asText(), context.hostBase(), false);
+                if (context != null && context.kind() == SqlType.Kind.HOST && (value.type().kind() == SqlType.Kind.TEXT || value.isNull() && value.type() == SqlType.UNKNOWN)) value = value.isNull() ? SqlValue.nullValue(context.hostBase()) : HostTypes.input(value.asText(), context.hostBase(), false, meter());
                 return constant(value);
             }
             if (syntax instanceof SqlParser.Cast cast) {
@@ -446,7 +472,7 @@ final class ScalarPlan implements QueryPlan {
                     if (!call.args().isEmpty()) throw new SqlException("42883", "merge_action() takes no arguments");
                     return environment.mergeAction;
                 }
-                if (WindowCatalog.FACTS.stream().anyMatch(fact -> fact.name().equals(call.name()))) throw new SqlException("42809", "window function requires OVER");
+                if (WindowPlan.lookup(call) != null) throw new SqlException("42809", "window function requires OVER");
                 return call(call);
             }
             if (syntax instanceof SqlParser.Conditional conditional) return conditional(conditional, context);
@@ -672,12 +698,12 @@ final class ScalarPlan implements QueryPlan {
                     default -> false; })) {
                 Expression parameter = resolve(cast.value(), target);
                 if (parameter.type.equals(target)) return parameter;
-                if (!SqlCasts.allowed(parameter.type, target)) throw new SqlException(target == SqlType.JSONPATH ? "42846" : "42804", "cannot cast " + parameter.type + " to " + target);
+                if (!SqlCasts.allowed(parameter.type, target)) throw new SqlException("42846", "cannot cast " + parameter.type + " to " + target);
                 SqlValue source = arguments[bound.index() - 1];
                 return constant(source.isNull() ? SqlValue.nullValue(target) : SqlCasts.cast(source, target));
             }
-            SqlType inputContext = target.isInteger() || unknown(cast.value()) || target.kind() == SqlType.Kind.ARRAY && cast.value() instanceof SqlParser.ArrayConstructor array && ArrayExpressions.needsContext(array) ? target
-                : target == SqlType.BOOLEAN && integerLiteral(cast.value()) ? SqlType.I32 : null;
+            SqlType inputContext = unknown(cast.value()) || target.kind() == SqlType.Kind.ARRAY && cast.value() instanceof SqlParser.ArrayConstructor array && ArrayExpressions.needsContext(array) ? target
+                : null;
             Expression operand = resolve(cast.value(), inputContext);
             Expression registered = HostCasts.explicit(operand, target, this);
             if (registered != null) return registered;
@@ -690,9 +716,7 @@ final class ScalarPlan implements QueryPlan {
             }
             if ((target.kind() == SqlType.Kind.RANGE || target.kind() == SqlType.Kind.ARRAY) && operand.type.equals(target)) return operand;
             if (operand.type.kind() == SqlType.Kind.RECORD && target.kind() == SqlType.Kind.COMPOSITE || !SqlCasts.allowed(operand.type, target) && (operand.type.isComposite() || target.isComposite())) throw CompositeValues.cannotCast();
-            // bytea and uuid are preloaded host types: casting from one to a number is 0A000 (layout-classes.md §13.1).
-            if (!SqlCasts.allowed(operand.type, target) && (operand.type.kind() == SqlType.Kind.UUID || operand.type.kind() == SqlType.Kind.BYTEA) && target.isNumeric()) throw new SqlException("0A000", "casting from " + operand.type + " is not supported yet");
-            if (!SqlCasts.allowed(operand.type, target)) throw new SqlException(SqlCasts.coercionError(operand.type, target) ? "42846" : "42804", "cannot cast " + operand.type + " to " + target);
+            if (!SqlCasts.allowed(operand.type, target)) throw SqlCasts.missing(operand.type, target);
             if (cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) {
                 SqlValue parsed = SqlCasts.literal(literal.text(), target, environment == null ? null : environment.meter());
                 if (target.isComposite()) return new Expression(target, meter -> { meter.operation(); return parsed; }, true);
@@ -761,7 +785,13 @@ final class ScalarPlan implements QueryPlan {
         private Expression unary(SqlParser.Unary syntax) {
             Expression jsonPredicate = JsonPredicates.resolve(syntax, this); if (jsonPredicate != null) return jsonPredicate;
             String op = syntax.op();
+            if ((op.equals("-") || op.equals("+")) && unknownOperand(syntax.value())) throw new SqlException("42725", "operator is not unique: " + op + " unknown");
             Expression operand = resolve(syntax.value(), op.equals("not") ? SqlType.BOOLEAN : null);
+            if (SqlParser.prefixOperator(op) || op.equals("-") && operand.type.kind() == SqlType.Kind.HOST) {
+                Expression host = HostOperators.prefix(syntax, operand, this);
+                if (host != null) return host;
+                throw new SqlException("42883", "operator does not exist: " + op + " " + operand.type);
+            }
             if (op.equals("not") && operand.type != SqlType.BOOLEAN) throw new SqlException("42804", "NOT requires boolean");
             if (op.equals("+") || op.equals("-")) {
                 if (op.equals("-") && operand.type.kind() == SqlType.Kind.INTERVAL) return TemporalOps.negateInterval(operand);
@@ -821,6 +851,23 @@ final class ScalarPlan implements QueryPlan {
                 });
                 return filterWritten(syntax, expressions.iterator());
             }
+            if ((syntax.op().equals("~") || syntax.op().equals("~~")) && HostOperators.registered(syntax.op(), this)) {
+                if (!HostFunctions.unknownArgument(syntax.left())) {
+                    Expression host = HostOperators.resolve(syntax, this);
+                    if (host != null) return host;
+                }
+                return binaryWritten(syntax, filterContext);
+            }
+            if (SqlParser.genericOperator(syntax.op())) {
+                if (HostOperators.registered(syntax.op(), this)) {
+                    Expression host = HostOperators.resolve(syntax, this);
+                    if (host != null) return host;
+                } else {
+                    resolve(syntax.left(), null);
+                    resolve(syntax.right(), null);
+                }
+                throw new SqlException("42883", "operator does not exist: " + syntax.op());
+            }
             if (!HostOperators.registered(syntax.op(), this)) return binaryWritten(syntax, filterContext);
             // Two unknown operands weigh every operator of the symbol (host-types.md §6.2): the host
             // slots' category against the built-in ones', so only || (category S) or a host-only symbol resolves.
@@ -863,6 +910,8 @@ final class ScalarPlan implements QueryPlan {
             String op = syntax.op();
             if (environment != null && syntax.left() instanceof SqlParser.RowConstructor && syntax.right() instanceof SqlParser.Subquery
                     && List.of("=", "<>", "!=", "<", ">", "<=", ">=").contains(op)) return environment.rowComparison(syntax, this);
+            if (List.of("+", "-", "*", "/", "%").contains(op) && unknownOperand(syntax.left()) && unknownOperand(syntax.right()))
+                throw new SqlException("42725", "operator is not unique: unknown " + op + " unknown");
             Expression textConcat = TextConcat.resolve(syntax, this); if (textConcat != null) return textConcat;
             Expression regex = RegexFunctions.binary(syntax, this); if (regex != null) return regex;
             Expression like = LikePatterns.binary(syntax, this); if (like != null) return like;
@@ -893,20 +942,25 @@ final class ScalarPlan implements QueryPlan {
                 if (unknown(syntax.left()) || syntax.left() instanceof SqlParser.Parameter && (b.type.kind() == SqlType.Kind.ENUM || b.type.kind() == SqlType.Kind.HOST)) a = resolve(syntax.left(), b.type);
                 if (unknown(syntax.right()) || syntax.right() instanceof SqlParser.Parameter && (a.type.kind() == SqlType.Kind.ENUM || a.type.kind() == SqlType.Kind.HOST)) b = resolve(syntax.right(), a.type);
             } else if (unknown(syntax.left()) || adaptableLiteral(syntax.left()) && !adaptableLiteral(syntax.right()) && !unknown(syntax.right())) {
-                b = resolve(syntax.right(), null); a = resolve(syntax.left(), temporalStringContext(op, syntax.left(), b.type) ? SqlType.INTERVAL : unknown(syntax.left()) && b.type.kind() == SqlType.Kind.INTERVAL && op.equals("*") ? SqlType.DECIMAL : b.type);
+                b = resolve(syntax.right(), null); a = resolve(syntax.left(), operatorContext(op, syntax.left(), b.type, true));
             } else {
                 a = resolve(syntax.left(), null);
-                b = resolve(syntax.right(), temporalStringContext(op, syntax.right(), a.type) ? SqlType.INTERVAL : unknown(syntax.right()) && a.type.kind() == SqlType.Kind.INTERVAL && (op.equals("*") || op.equals("/")) ? SqlType.DECIMAL : unknown(syntax.right()) || adaptableLiteral(syntax.right()) ? a.type : null);
+                if (a.type.isHost() && a.type.hostType().codec() == SqlType.JSONB && !compare && !HostOperators.registered(op, this))
+                    throw new SqlException("42883", "operator does not exist: " + op);
+                b = resolve(syntax.right(), operatorContext(op, syntax.right(), a.type, false));
             }
             if (a.type.kind() == SqlType.Kind.BPCHAR && b.type.kind() == SqlType.Kind.TEXT) a = stripped(a);
             else if (b.type.kind() == SqlType.Kind.BPCHAR && a.type.kind() == SqlType.Kind.TEXT) b = stripped(b);
-            if (a.type.isComposite() && b.type.isComposite()) {
-                a = resolve(CompositeExpressions.comparisonNulls(syntax.left(), b.type), null);
-                b = resolve(CompositeExpressions.comparisonNulls(syntax.right(), a.type), null);
+            if (compare && a.type.isComposite() && b.type.isComposite()) {
+                boolean direct = syntax.left() instanceof SqlParser.RowConstructor && syntax.right() instanceof SqlParser.RowConstructor;
+                SqlParser.Expr lhs = CompositeExpressions.comparisonRow(syntax.left(), a.type, b.type, direct);
+                SqlParser.Expr rhs = CompositeExpressions.comparisonRow(syntax.right(), b.type, a.type, direct);
+                a = resolve(CompositeExpressions.comparisonNulls(lhs, b.type), null);
+                b = resolve(CompositeExpressions.comparisonNulls(rhs, a.type), null);
             }
-            if (a.type.isFloat() && b.type.isFloat() && a.type != b.type) {
-                if (a.type == SqlType.F32) a = widenFloat(a);
-                if (b.type == SqlType.F32) b = widenFloat(b);
+            if (a.type.isNumeric() && b.type.isNumeric() && (a.type.isFloat() || b.type.isFloat()) && a.type != b.type) {
+                if (!a.type.isFloat()) a = widenFloat(a);
+                if (!b.type.isFloat()) b = widenFloat(b);
             }
             if (compare && (a.type.containsHost() || b.type.containsHost())) { Expression[] pair = HostCasts.reconcile(a, b, this); a = pair[0]; b = pair[1]; }
             Expression left = a, right = b;
@@ -946,8 +1000,8 @@ final class ScalarPlan implements QueryPlan {
             Expression temporal = TemporalOps.resolve(op, left, right);
             if (temporal != null) return temporal;
             if (List.of(SqlType.Kind.DATE, SqlType.Kind.TIME, SqlType.Kind.TIMESTAMP, SqlType.Kind.TIMESTAMPTZ, SqlType.Kind.INTERVAL).contains(left.type.kind())
-                || List.of(SqlType.Kind.DATE, SqlType.Kind.TIME, SqlType.Kind.TIMESTAMP, SqlType.Kind.TIMESTAMPTZ, SqlType.Kind.INTERVAL).contains(right.type.kind())) throw SqlException.typeMismatch("unsupported temporal operands");
-            if (!left.type.isNumeric() || !right.type.isNumeric()) throw SqlException.typeMismatch("arithmetic requires numeric operands");
+                || List.of(SqlType.Kind.DATE, SqlType.Kind.TIME, SqlType.Kind.TIMESTAMP, SqlType.Kind.TIMESTAMPTZ, SqlType.Kind.INTERVAL).contains(right.type.kind())) throw new SqlException("42883", "unsupported temporal operands");
+            if (!left.type.isNumeric() || !right.type.isNumeric()) throw new SqlException("42883", "arithmetic requires numeric operands");
             SqlType result = numeric(left.type, right.type);
             return new Expression(result, meter -> {
                 meter.operation(); SqlValue x = left.run(meter), y = right.run(meter);
@@ -965,9 +1019,19 @@ final class ScalarPlan implements QueryPlan {
             });
         }
 
-        private static boolean temporalStringContext(String op, SqlParser.Expr syntax, SqlType sibling) {
-            return op.equals("+") && (sibling.kind() == SqlType.Kind.TIMESTAMP || sibling.kind() == SqlType.Kind.TIMESTAMPTZ || sibling.kind() == SqlType.Kind.TIME)
-                && syntax instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING;
+        private static boolean unknownOperand(SqlParser.Expr syntax) {
+            return unknown(syntax) || syntax instanceof SqlParser.Parameter || HostFunctions.unknownArgument(syntax);
+        }
+        private static SqlType operatorContext(String op, SqlParser.Expr syntax, SqlType sibling, boolean left) {
+            if (!adaptableLiteral(syntax) && !unknown(syntax)) return null;
+            if (sibling.isFloat() && numericLiteral(syntax)) return SqlType.F64;
+            if (unknownOperand(syntax) && op.equals("+")) {
+                if (sibling.kind() == SqlType.Kind.TIME && HostFunctions.unknownArgument(syntax) || sibling.kind() == SqlType.Kind.TIMESTAMP || sibling.kind() == SqlType.Kind.TIMESTAMPTZ) return SqlType.INTERVAL;
+                if ((sibling.kind() == SqlType.Kind.DATE || sibling.kind() == SqlType.Kind.TIME) && unknown(syntax))
+                    throw new SqlException("42725", "operator is not unique: " + sibling + " + unknown");
+            }
+            if (unknown(syntax) && sibling.kind() == SqlType.Kind.INTERVAL && (op.equals("*") || !left && op.equals("/"))) return SqlType.F64;
+            return sibling;
         }
 
         private Expression nullIf(SqlParser.Extrema syntax) {
@@ -976,6 +1040,9 @@ final class ScalarPlan implements QueryPlan {
             if (unknown(first) || adaptableLiteral(first)) { b = resolve(second, null); a = resolve(first, b.type == SqlType.UNKNOWN ? SqlType.TEXT : b.type); }
             else { a = resolve(first, null); b = resolve(second, unknown(second) || adaptableLiteral(second) ? a.type : null); }
             if (a.type.containsHost() || b.type.containsHost()) { Expression[] pair = HostCasts.reconcile(a, b, this); a = pair[0]; b = pair[1]; }
+            if (a.type.isNumeric() && b.type.isNumeric() && a.type.isFloat() != b.type.isFloat()) {
+                a = widenFloat(a); b = widenFloat(b);
+            }
             compatible(a.type, b.type); requireComparable(a.type); requireComparable(b.type);
             CollationDerivation.comparison(a.collation(), b.collation()).require();
             SqlType result = a.type.isInteger() && b.type.kind() == SqlType.Kind.DECIMAL ? SqlType.DECIMAL : a.type;
@@ -1051,7 +1118,7 @@ final class ScalarPlan implements QueryPlan {
                 Expression condition = resolve(syntax.conditions().get(i), input == null ? SqlType.BOOLEAN : input.type);
                 if (input == null && condition.type != SqlType.BOOLEAN) throw new SqlException("42804", "CASE WHEN requires boolean");
                 if (input != null) CollationDerivation.comparison(input.collation(), condition.collation()).require();
-                if (input != null && input.type == SqlType.F64 && condition.type == SqlType.F32) condition = widenFloat(condition);
+                if (input != null && input.type.isFloat() && condition.type.isNumeric() && !condition.type.isFloat()) condition = widenFloat(condition);
                 conditions.add(condition);
                 // A bare string takes no part in choosing the type (types.md §5); it is read below.
                 if (bareString(syntax.results().get(i))) { results.add(null); continue; }
@@ -1103,7 +1170,13 @@ final class ScalarPlan implements QueryPlan {
                     // A simple CASE desugars each branch to operand = value: the operand runs once per tested branch (cost.md).
                     SqlValue subject = input == null ? null : input.run(meter);
                     SqlValue condition = conditions1.get(i).run(meter);
-                    if (input != null) { meter.operation(); if (input.type == SqlType.F32 && conditions1.get(i).type == SqlType.F64) meter.operation(); }
+                    if (input != null) {
+                        meter.operation();
+                        if (input.type.isNumeric() && !input.type.isFloat() && condition.type().isFloat()) {
+                            if (!input.constant()) meter.operation();
+                            subject = SqlCasts.cast(subject, SqlType.F64);
+                        }
+                    }
                     boolean matches = input == null ? !condition.isNull() && condition.asBoolean() : !condition.isNull() && !subject.isNull() && compare(subject, condition, meter) == 0;
                     if (matches) return SqlCasts.unified(results1.get(i).run(meter), type, meter);
                 }
@@ -1111,8 +1184,23 @@ final class ScalarPlan implements QueryPlan {
             });
         }
 
+        void checkScalarStar(SqlParser.Call call) {
+            if (!call.star()) return;
+            String name = call.name();
+            boolean zero = FunctionCatalog.FACTS.stream().anyMatch(f -> f.name().equals(name) && f.arity() == f.defaults().size())
+                || hostFunctions().stream().anyMatch(f -> f.name().equals(name) && f.arguments().isEmpty())
+                || WindowCatalog.FACTS.stream().anyMatch(f -> f.name().equals(name) && f.arguments().equals("none"))
+                || List.of("json_build_array", "jsonb_build_array", "json_build_object", "jsonb_build_object").contains(name);
+            if (!zero) throw new SqlException("42883", "function " + name + "() does not exist");
+            throw new SqlException("42809", name + " is not an aggregate function");
+        }
         private Expression call(SqlParser.Call syntax) {
+            if (syntax.star() && AggregatePlan.aggregateName(syntax.name()))
+                throw new SqlException("42803", "aggregate is not allowed in this context");
+            checkScalarStar(syntax);
             Expression host = HostFunctions.resolve(syntax, this); if (host != null) { HostFunctions.Call node = (HostFunctions.Call)host.eval(); node.frame = frame; hostCalls.computeIfAbsent(syntax, ignored -> new ArrayList<>()).add(node); return host; }
+            Expression sql = SqlFunctions.resolve(syntax, this);
+            if (sql != null) return sql;
             Expression setting = SessionVariables.resolve(syntax, this); if (setting != null) return setting;
             Expression builder = TextBuilders.resolve(syntax, this); if (builder != null) return builder;
             Expression enumCall = EnumDdl.call(syntax, this); if (enumCall != null) return enumCall;
@@ -1245,6 +1333,7 @@ final class ScalarPlan implements QueryPlan {
         if (a.equals(b)) return a;
         SqlType host = HostCasts.common(a, b); if (host != null) return host;
         if (a.kind() == SqlType.Kind.RANGE || b.kind() == SqlType.Kind.RANGE) throw SqlException.typeMismatch("different range types");
+        if (a.kind() == SqlType.Kind.ENUM || b.kind() == SqlType.Kind.ENUM) throw SqlException.typeMismatch("incompatible enum types");
         if (a.isComposite() || b.isComposite()) return CompositeExpressions.common(a, b);
         if (a.kind() == SqlType.Kind.ARRAY && b.kind() == SqlType.Kind.ARRAY) {
             // Arrays of anonymous records keep the record rule; any other two arrays unify by their
@@ -1263,7 +1352,8 @@ final class ScalarPlan implements QueryPlan {
         };
         // bpchar and text cast implicitly both ways: the first input's type wins (bpchar.md §5).
         if (a.isString() && b.isString()) return a.kind() == SqlType.Kind.BPCHAR ? SqlType.BPCHAR : SqlType.TEXT;
-        if (!(a.isNumeric() && b.isNumeric()) || a.isFloat() != b.isFloat()) throw SqlException.typeMismatch("types must be compatible");
+        if (!(a.isNumeric() && b.isNumeric())) throw SqlException.typeMismatch("types must be compatible");
+        if (a.isFloat() != b.isFloat()) return a.isFloat() ? a : b;
         return numeric(a, b);
     }
     /**
@@ -1281,20 +1371,21 @@ final class ScalarPlan implements QueryPlan {
     static void compatible(SqlType a, SqlType b) {
         if (a == SqlType.JSON || b == SqlType.JSON || a == SqlType.JSONPATH || b == SqlType.JSONPATH) throw new SqlException("42883", "type has no comparison operator");
         if (a == SqlType.UNKNOWN || b == SqlType.UNKNOWN) return;
-        if (a.kind() == SqlType.Kind.RANGE || b.kind() == SqlType.Kind.RANGE) { if (!a.equals(b)) throw SqlException.typeMismatch("different range types"); return; }
-        if (a.isComposite() || b.isComposite()) { CompositeExpressions.compatible(a, b); return; }
+        if (a.kind() == SqlType.Kind.RANGE || b.kind() == SqlType.Kind.RANGE) { if (!a.equals(b)) throw new SqlException("42883", "different range types"); return; }
+        if (a.isComposite() != b.isComposite()) throw new SqlException("42883", "cannot compare " + a + " and " + b);
+        if (a.isComposite()) { CompositeExpressions.compatible(a, b); return; }
         if (a.kind() == SqlType.Kind.ENUM || b.kind() == SqlType.Kind.ENUM) { if (!a.equals(b)) throw new SqlException("42883", "operator does not exist: " + a + " = " + b); return; }
         if (!HostTypes.comparable(a) || !HostTypes.comparable(b)) throw new SqlException("42883", "operator does not exist: " + a + " = " + b);
-        if (a.kind() == SqlType.Kind.HOST || b.kind() == SqlType.Kind.HOST) { if (a.kind() != b.kind() || !a.hostType().equals(b.hostType())) throw SqlException.typeMismatch("cannot compare a " + (a.kind() == SqlType.Kind.HOST ? a : b).hostBase() + " value with a non-" + (a.kind() == SqlType.Kind.HOST ? a : b).hostBase() + " value"); return; }
+        if (a.kind() == SqlType.Kind.HOST || b.kind() == SqlType.Kind.HOST) { if (a.kind() != b.kind() || !a.hostType().equals(b.hostType())) throw new SqlException("42883", "cannot compare a " + (a.kind() == SqlType.Kind.HOST ? a : b).hostBase() + " value with a non-" + (a.kind() == SqlType.Kind.HOST ? a : b).hostBase() + " value"); return; }
         if (a.kind() == SqlType.Kind.ARRAY && b.kind() == SqlType.Kind.ARRAY) {
             if ((a.element().kind() == SqlType.Kind.ENUM || b.element().kind() == SqlType.Kind.ENUM) && !a.element().withoutModifiers().equals(b.element().withoutModifiers())) throw new SqlException("42883", "operator does not exist: " + a + " = " + b);
             if (!HostTypes.comparable(a.element()) || !HostTypes.comparable(b.element())) throw new SqlException("42883", "operator does not exist: " + a + " = " + b);
-            if (!a.element().withoutModifiers().equals(b.element().withoutModifiers()) && !(a.element().isInteger() && b.element().isInteger())) throw SqlException.typeMismatch("incompatible array element types");
+            if (!a.element().withoutModifiers().equals(b.element().withoutModifiers())) throw new SqlException("42883", "incompatible array element types");
             return;
         }
         if (a.kind() == b.kind() || a.isString() && b.isString()) return;
-        if (a.isInteger() && b.isInteger() || (a.isInteger() || a.kind() == SqlType.Kind.DECIMAL) && (b.isInteger() || b.kind() == SqlType.Kind.DECIMAL) || a.isFloat() && b.isFloat()) return;
-        throw SqlException.typeMismatch("cannot compare " + a + " and " + b);
+        if (a.isNumeric() && b.isNumeric()) return;
+        throw new SqlException("42883", "cannot compare " + a + " and " + b);
     }
     private static SqlType numeric(SqlType a, SqlType b) {
         if (a.isInteger() && b.isInteger()) return a == SqlType.I64 || b == SqlType.I64 ? SqlType.I64 : a == SqlType.I32 || b == SqlType.I32 ? SqlType.I32 : SqlType.I16;
@@ -1355,7 +1446,8 @@ final class ScalarPlan implements QueryPlan {
         if (type.isComposite()) for (SqlType.Field field : type.fields()) requireComparable(field.type());
     }
     static Expression widenFloat(Expression source) {
-        if (source.folded()) return ConstantFolding.coerced(source, SqlType.F64);
+        if (source.type() == SqlType.F64) return source;
+        if (source.folded() || source.constant() && ConstantFolding.foldable(source)) return ConstantFolding.coerced(source, SqlType.F64);
         return new Expression(SqlType.F64, meter -> { meter.operation(); return SqlCasts.cast(source.run(meter), SqlType.F64); }, source.constant());
     }
     static int compare(SqlValue a, SqlValue b, CostMeter meter) {
@@ -1365,6 +1457,10 @@ final class ScalarPlan implements QueryPlan {
         if (a.type().isComposite()) return CompositeValues.compare(a, b, meter);
         if (a.type().kind() == SqlType.Kind.ARRAY) return a.asArray().compare(b.asArray(), meter);
         if (a.type().isInteger() && b.type().isInteger()) return Long.compare(a.asInteger(), b.asInteger());
+        if (a.type().isNumeric() && b.type().isNumeric() && a.type().isFloat() != b.type().isFloat()) {
+            if (!a.type().isFloat()) a = SqlCasts.cast(a, SqlType.F64);
+            if (!b.type().isFloat()) b = SqlCasts.cast(b, SqlType.F64);
+        }
         if (a.type().kind() == SqlType.Kind.DECIMAL || b.type().kind() == SqlType.Kind.DECIMAL) {
             Decimal x = decimal(a), y = decimal(b); if (meter != null) decimalWork("compare", x, y, meter); return x.compareTo(y);
         }

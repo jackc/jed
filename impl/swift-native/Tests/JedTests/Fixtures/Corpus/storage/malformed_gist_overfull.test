@@ -1,0 +1,46 @@
+# The first leaf contains five well-framed entries with a valid checksum.
+# Opening and a probe confined to a different branch must leave it unread.
+# requires: harness.fixture_open, ddl.create_table, ddl.primary_key, dml.insert, dml.delete, query.where_eq, query.select, query.gist_scan, types.i32, types.range, func.range_constructors, func.range_operators
+# Unrelated commits must not validate or rewrite the untouched malformed tree.
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_gist_overfull.jed
+
+query I nosort
+SELECT id FROM t WHERE r && int4range(150,160)
+----
+4
+
+statement error XX001
+SELECT id FROM t WHERE r && int4range(4,6)
+
+query I nosort
+SELECT id FROM t WHERE r && int4range(150,160)
+----
+4
+
+statement ok
+CREATE TABLE notes (id i32 PRIMARY KEY)
+
+statement ok
+INSERT INTO notes VALUES (1)
+
+statement error XX001
+SELECT id FROM t WHERE r && int4range(4,6)
+
+# A write to this very index can also skip the damaged branch. Node
+# retirement must stop at the clean child reference in the replacement root.
+statement ok
+DELETE FROM t WHERE id=4
+
+query I nosort
+SELECT id FROM t WHERE r && int4range(150,160)
+----
+
+statement error XX001
+DELETE FROM t WHERE id=1
+
+# A failed traversal must leave the row untouched.
+query I nosort
+SELECT id FROM t WHERE id=1
+----
+1

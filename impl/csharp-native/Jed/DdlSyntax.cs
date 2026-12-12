@@ -16,7 +16,7 @@ internal sealed record AlterEnumSyntax(string Name, string Label, bool IfNotExis
 
 internal sealed record ConstraintSyntax(string Kind, string? Name, string[] Columns, Expression? Expression = null,
     string? Text = null, string? Parent = null, string[]? ParentColumns = null, byte OnDelete = 0, byte OnUpdate = 0, bool MatchFull = false, ExclusionSyntax? Exclusion = null);
-internal sealed record ExclusionSyntax(string Method, Expression[] Elements, string[] Operators, Expression? Predicate, string? PredicateText);
+internal sealed record ExclusionSyntax(string Method, Expression[] Elements, string[] Operators, string?[] Opclasses, Expression? Predicate, string? PredicateText);
 internal sealed record IndexKeySyntax(Expression Expression, string Text, byte Options, bool Ordered = false)
 {
     // host-types.md §7.3: an optional operator-class name after the key.
@@ -218,16 +218,16 @@ internal sealed partial class Parser
         if (Eat("exclude"))
         {
             var method = Eat("using") ? Name() : "btree";
-            Expect("("); var elements = new List<Expression>(); var operators = new List<string>();
+            Expect("("); var elements = new List<Expression>(); var operators = new List<string>(); var opclasses = new List<string?>();
             do
             {
-                elements.Add(Expr()); Expect("with");
+                elements.Add(Expr()); opclasses.Add(Is("with") ? null : Name()); Expect("with");
                 if (token.Kind != TokenKind.Symbol) throw Errors.Syntax("expected exclusion operator");
                 operators.Add(Take().Text);
             } while (Eat(","));
             Expect(")"); Expression? predicate = null; string? text = null;
             if (Eat("where")) { Expect("("); (predicate, text) = CapturedExpression(); Expect(")"); }
-            return new("exclude", name, elements.Select(element => element.Text).ToArray(), Exclusion: new(method, elements.ToArray(), operators.ToArray(), predicate, text));
+            return new("exclude", name, elements.Select(element => element.Text).ToArray(), Exclusion: new(method, elements.ToArray(), operators.ToArray(), opclasses.ToArray(), predicate, text));
         }
         if (Eat("check"))
         {

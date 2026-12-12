@@ -105,7 +105,7 @@ module JedNative
   # and the file pager are shared. Readers retain their old roots until unpin.
   module SharedDatabase
     CATALOGS = %i[@tables @views @types @sequences @enums @domains].freeze
-    STORAGE = %i[@storage @persisted_snapshot @storage_limits @native_page_size @storage_collations @default_collation].freeze
+    STORAGE = %i[@stored_definitions @storage @persisted_snapshot @storage_limits @native_page_size @storage_collations @default_collation].freeze
 
     def initialize(**options)
       @session_defaults = options.dup
@@ -489,7 +489,7 @@ module JedNative
       return false unless node.is_a?(Hash)
       kind = node[:kind]
       return false if kind == :explain && !node[:analyze]
-      return true if %i[insert update delete merge truncate create_table drop_table alter_table create_view alter_view drop_view create_matview refresh_matview drop_matview alter_matview create_type drop_type alter_type create_enum create_domain alter_domain drop_domain create_index drop_index reindex analyze create_sequence drop_sequence alter_sequence].include?(kind)
+      return true if %i[insert update delete merge truncate create_table drop_table alter_table create_view alter_view drop_view create_matview refresh_matview drop_matview alter_matview create_type drop_type alter_type create_enum create_domain alter_domain drop_domain create_function alter_function drop_function create_operator drop_operator create_aggregate drop_aggregate create_index drop_index reindex analyze create_sequence drop_sequence alter_sequence].include?(kind)
       return true if kind == :call && %w[nextval setval].include?(node[:name])
       node.any? do |_, value|
         value.is_a?(Hash) ? statement_writes?(value) : value.is_a?(Array) && value.any? { |child| child.is_a?(Hash) && statement_writes?(child) }

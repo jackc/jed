@@ -6,6 +6,7 @@ require "bundler/setup"
 require "toml-rb"
 require "json"
 require_relative "../../impl/haskell-native/tools/tasks"
+require_relative "../../spec/functions/arg_coercions"
 
 spec = File.join(HaskellNativeTasks::ROOT, "spec")
 out_dir = File.join(HaskellNativeTasks::CORE, "src/Jed/Gen")
@@ -73,8 +74,8 @@ body += "\n-- | (code, name, least field)\nintervalQualifiers :: [(Int, String, 
   units.fetch("interval_qualifier").map { |f| "(#{f.fetch('code')}, #{q.call(f.fetch('name'))}, #{q.call(f.fetch('least'))})" }.join("\n  , ") + "\n  ]\n"
 outputs["DatetimeUnits.hs"] = body
 
-coercions = TomlRB.load_file(File.join(spec, "types/compare.toml")).fetch("arg_coercion")
-body = header.call("ArgCoercion", "spec/types/compare.toml arg_coercion")
+coercions = ArgCoercions.rows(spec)
+body = header.call("ArgCoercion", "spec/functions/arg_coercions.rb")
 body += "-- | (from type id or literal origin, to type id, cost)\nargCoercions :: [(String, String, Int)]\nargCoercions =\n  [ " +
   coercions.map { |c| "(#{q.call(c.fetch('from'))}, #{q.call(c.fetch('to'))}, #{c.fetch('cost')})" }.join("\n  , ") + "\n  ]\n"
 outputs["ArgCoercion.hs"] = body

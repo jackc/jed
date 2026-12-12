@@ -151,7 +151,10 @@ internal static partial class StatementExecution
             if (index.Kind == 1) { await AddGin(database, pending, table, index, record, values, meter, token).ConfigureAwait(false); continue; }
             if (IndexRecord(table, index, record, values, meter, pending.Catalog) is not { } entry) continue;
             var tree = database.IndexTree(index, pending, pending.Before);
-            pending.IndexTrees[index.Name] = await AddIndexRecord(tree, index, entry, token, uniqueValidated).ConfigureAwait(false);
+            var updated = await AddIndexRecord(tree, index, entry, token, uniqueValidated).ConfigureAwait(false);
+            if (index.Kind == 2 && !meter.BulkBuild(index, GistTree.IsEmpty(tree)))
+                await GistTree.EditAsync(tree, updated, table, index, entry.Record.Key, true, meter, token).ConfigureAwait(false);
+            pending.IndexTrees[index.Name] = updated;
         }
     }
     private static async ValueTask RemoveIndexes(Database database, PendingDatabase pending, CatalogTable table, StorageRecord record, Meter meter, CancellationToken token, SqlValue[]? replacementValues = null, byte[]? replacementKey = null)
@@ -163,7 +166,11 @@ internal static partial class StatementExecution
             if (index.Kind == 1) { await RemoveGin(database, pending, table, index, record, values, meter, token, replacementValues, replacementKey).ConfigureAwait(false); continue; }
             if (IndexRecord(table, index, record, values, meter, pending.Catalog) is not { } entry) continue;
             var tree = database.IndexTree(index, pending, pending.Before);
-            pending.IndexTrees[index.Name] = await tree.DeleteAsync(entry.Record.Key, token).ConfigureAwait(false);
+            var updated = await tree.DeleteAsync(entry.Record.Key, token).ConfigureAwait(false);
+            if (index.Kind == 2 && ReferenceEquals(tree, updated)) updated = tree.ForkGistStaging();
+            if (index.Kind == 2 && !meter.BulkBuild(index, GistTree.IsEmpty(tree)))
+                await GistTree.EditAsync(tree, updated, table, index, entry.Record.Key, false, meter, token).ConfigureAwait(false);
+            pending.IndexTrees[index.Name] = updated;
         }
     }
     private static async ValueTask BuildIndex(Database database, PendingDatabase pending, CatalogTable table, CatalogIndex index, Meter meter, CancellationToken token, bool chargeScan = true)
@@ -242,14 +249,13 @@ internal static partial class StatementExecution
         Put(pending, table with { Indexes = (table.Indexes ?? []).Append(index).OrderBy(i => i.Name, Utf8NameComparer.Instance).ToArray() });
         return new([], []);
     }
-    // host-types.md §7.3: an opclass name is accepted only when it names the key's default opclass —
-    // a host type's registered GiST opclass; any other is 42704 (a missing column is 42703 later).
+    // GiST checks a named class against the resolved key, including expressions.
     private static void CheckOpclass(IndexKeySyntax key, CatalogTable table, string method, Catalog catalog)
     {
         if (key.Opclass is not { } opclass) return;
         var column = key.Expression.Op == "name" ? Array.FindIndex(table.Columns, item => item.Name == key.Expression.Text) : -1;
         if (key.Expression.Op == "name" && column < 0) return;
-        if (method == "gist" && column >= 0 && table.Columns[column].Type.Type.Host is { } host && catalog.BoundEnvironment?.Gist(host)?.Name == opclass) return;
+        if (method == "gist") return;
         throw new SqlException(SqlStates.UndefinedObject, $"operator class \"{opclass}\" does not exist for access method \"{method}\"");
     }
     private static async ValueTask<StatementResult> DropIndex(Database database, PendingDatabase pending, DropIndexSyntax drop, CancellationToken token, bool constraint = false)
@@ -273,7 +279,7 @@ internal static partial class StatementExecution
             Put(pending, child with { ForeignKeys = (child.ForeignKeys ?? []).Except(lost).ToArray() });
         }
         var cleared = await database.IndexTree(index, pending, pending.Before).ClearAsync(token).ConfigureAwait(false);
-        pending.RetiredPages.UnionWith(cleared.RetiredPages); if (index.Gist is { } gist) pending.RetiredPages.UnionWith(gist.Pages); pending.IndexTrees.Remove(index.Name);
+        pending.RetiredPages.UnionWith(cleared.RetiredPages); if (index.Gist is { } gist) pending.RetiredPages.UnionWith(await gist.PagesAsync(token).ConfigureAwait(false)); pending.IndexTrees.Remove(index.Name);
         Put(pending, Table(pending.Catalog, table.Name) with { Indexes = remaining });
         return new([], []);
     }

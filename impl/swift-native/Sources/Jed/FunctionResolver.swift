@@ -1,6 +1,6 @@
 /// A host signature is an injected fact. Registration, privilege checks, and the
 /// callback's lifetime remain the owning database/session's responsibility.
-internal struct HostFunctionSignature {
+internal struct HostFunctionSignature: Sendable {
     let id: UInt64
     let name: SQLText
     let arguments: [SQLType]
@@ -23,6 +23,7 @@ internal struct ResolvedFunction {
     var variadicArray = false
     /// A host operator's call renders as `(l SYMBOL r)` (host-types.md §6).
     var hostOperator = false
+    var hostCast = false
     var regex: ResolvedRegexFunction?
     var name: String { metadata.name }
     var nullBehavior: String { FunctionResolver.text(metadata.metadata, "null") ?? "propagates" }
@@ -269,7 +270,7 @@ internal enum FunctionResolver {
         for argument in arguments.prefix(count) {
             if let type = argument.type?.type {
                 guard case .scalar(let scalar) = type, scalar.integerWidth != nil || scalar == .decimal || hasFloat && (scalar == .f32 || scalar == .f64) else { throw JedError("42883", "function does not exist: \(name)") }
-                if hasFloat && scalar != .f32 && scalar != .f64 { throw JedError(name == "mod" ? "42804" : "42883", "numeric argument types cannot be matched") }
+                if hasFloat && name == "mod" && scalar != .f32 && scalar != .f64 { throw JedError("42804", "numeric argument types cannot be matched") }
             }
             do { common = try TypeRules.common(common, argument.type?.type) }
             catch { throw JedError(name == "mod" ? "42804" : "42883", "numeric argument types cannot be matched") }
@@ -281,7 +282,7 @@ internal enum FunctionResolver {
             if arguments[index].type == nil { arguments[index] = try resolve(syntax[index], target) }
             else if arguments[index].type?.type != target.type {
                 let original = arguments[index]
-                let cast = name == "mod" && original.type?.type == .scalar(.f32) && target.type == .scalar(.f64)
+                let cast = (name == "mod" || name == "width_bucket") && target.type == .scalar(.f64)
                 arguments[index] = ResolvedExpression(type: target, node: cast ? .cast(original, target, .implicitCast) : .convert(original, target), position: original.position)
             }
         }

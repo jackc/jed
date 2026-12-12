@@ -220,8 +220,15 @@ final class StatisticsEstimate {
         SqlValue value = known(syntax, fact.definition.type());
         if (value == null) return (syntax instanceof SqlParser.Parameter || syntax instanceof SqlParser.Name && fact(syntax) == null) && op.equals("=") ? average(fact) : null;
         if (value.isNull()) return 0L;
+        // An implicit float cast on the column makes its original histogram inapplicable.
+        if (value.type().isFloat() && fact.definition.type().isNumeric() && !fact.definition.type().isFloat()) return null;
         SqlValue converted = exact(value, fact.definition.type());
-        if (converted == null) return op.equals("=") ? 0L : op.equals("<>") || op.equals("!=") ? fact.nonnull() : null;
+        if (converted == null) {
+            if (fact.definition.type().isFloat()) return null;
+            if (op.equals("=")) return 0L;
+            if (op.equals("<>") || op.equals("!=")) return fact.nonnull();
+            return null;
+        }
         if (op.equals("=")) return equality(fact, converted);
         if (op.equals("<>") || op.equals("!=")) return fact.nonnull() - equality(fact, converted);
         boolean inclusive = op.equals("<=") || op.equals(">"); long less = cdf(fact, converted, inclusive);
@@ -278,13 +285,13 @@ final class StatisticsEstimate {
     }
     /** statistics.md §6.2: the types with a numeric distance interpolate within a histogram bucket. */
     private static boolean interpolating(SqlType type) {
-        // An integer-class host type interpolates as its built-in does; bytes(n) is step-only (format.md v68).
-        if (type.kind() == SqlType.Kind.HOST) return type.hostStorageClass().integer();
-        return switch (type.kind()) { case I16, I32, I64, DATE, TIMESTAMP, TIMESTAMPTZ, TIME, DECIMAL -> true; default -> false; };
+        return switch (HostTypes.layoutKind(type)) { case I16, I32, I64, DATE, TIMESTAMP, TIMESTAMPTZ, TIME, DECIMAL -> true; default -> false; };
     }
     /** floor(S × (v − lo) / (hi − lo)) for lo < v < hi, exactly (a 128-bit product; decimals exactly). */
     private static long within(SqlValue lo, SqlValue v, SqlValue hi, long scaleS) {
         java.math.BigInteger d, w;
+        if (v.type().isHost() && v.type().hostType().codec() != null)
+            return within(lo.codecValue(), v.codecValue(), hi.codecValue(), scaleS);
         if (v.type().kind() == SqlType.Kind.DECIMAL) {
             Decimal low = lo.asDecimal(), value = v.asDecimal(), high = hi.asDecimal();
             int common = Math.max(low.scale(), Math.max(value.scale(), high.scale()));

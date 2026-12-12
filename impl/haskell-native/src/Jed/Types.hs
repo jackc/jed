@@ -122,6 +122,7 @@ data HostInfo = HostInfo
   , hiKey :: Maybe (B.ByteString -> B.ByteString)
   , hiImplicitTo :: [(String, B.ByteString -> B.ByteString)] -- ^ host types a registered implicit cast reaches, with its body conversion (host-types.md §5.3)
   , hiGist :: Maybe GistRoutines -- ^ the type's GiST operator class (host-types.md §7)
+  , hiStoredInteger :: Integer -> Bool -- ^ the registered I/O codec may restrict the lane
   , hiTypmod :: Maybe HostTypmod -- ^ the type's modifier functions (host-types.md §2.5)
   }
 
@@ -157,6 +158,7 @@ data GistRoutines = GistRoutines
   , grOperators :: [(String, String)] -- ^ (operator function name, symbol)
   , grLeafKey :: B.ByteString -> B.ByteString
   , grUnion :: B.ByteString -> B.ByteString -> B.ByteString
+  , grCanonicalUnion :: Bool
   , grConsistent :: B.ByteString -> String -> B.ByteString -> Bool
   }
 

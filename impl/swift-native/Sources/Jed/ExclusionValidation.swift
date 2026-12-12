@@ -22,12 +22,12 @@ internal struct ExclusionValidation {
         self.table = table; self.definition = definition
         self.settings = context.errorDetail?.settings ?? settings
         plan = try StoredIndexPlan.resolve(table: table, index: index, snapshot: snapshot, settings: settings, context: context)
-        strategies = definition.elements.map { $0.strategy == 0 ? .overlaps : .equal }
+        strategies = definition.elements.map(\.gistStrategy)
     }
     /// Over an already-resolved backing plan (the integrity check's).
     init(table: CatalogTable, definition: CatalogExclusion, plan: StoredIndexPlan, settings: SessionSettings) {
         self.table = table; self.definition = definition; self.plan = plan; self.settings = settings
-        strategies = definition.elements.map { $0.strategy == 0 ? .overlaps : .equal }
+        strategies = definition.elements.map(\.gistStrategy)
     }
     func member(_ value: @escaping (Int) throws -> SQLValue) throws -> Member? {
         var row = plan.ordered.context; row.column = value
@@ -52,13 +52,29 @@ internal struct ExclusionValidation {
         guard let ops = plan.opclasses else { return a.prefix == b.prefix }
         for ordinal in ops.indices {
             if try !ops[ordinal].matches(a.bounds[ordinal], query: b.queries[ordinal], strategy: strategies[ordinal], leaf: true) { return false }
+            if case .host = strategies[ordinal] {
+                if let op = try definition.elements[ordinal].hostOperator(settings.environment) {
+                    let result = try settings.environment.functions[Int(op.function)].evaluate([a.values[ordinal], b.values[ordinal]])
+                    guard case .boolean(true) = result else { return false }
+                } else if try ValueComparison.total(a.values[ordinal], b.values[ordinal], type: ops[ordinal].type) != 0 { return false }
+            }
         }
         return true
     }
     func existing(_ probe: Probe, snapshot: DomainSnapshot, vacated: Set<[UInt8]>) throws -> [UInt8]? {
         if plan.opclasses != nil {
             guard let tree = snapshot.gistTrees[definition.index] else { throw JedError.corruption("missing exclusion GiST tree") }
-            return try tree.search(queries: probe.queries, strategies: strategies).storageKeys.first { !vacated.contains($0) }
+            let keys = try tree.search(queries: probe.queries, strategies: strategies).storageKeys
+            let recheck = definition.elements.contains { $0.strategy == 2 }
+            for key in keys where !vacated.contains(key) {
+                if !recheck { return key }
+                guard let store = snapshot.tables[table.name], let record = try store.get(key) else {
+                    throw JedError.corruption("exclusion index points to a missing row")
+                }
+                let row = ScanRecord(record, types: store.tree.types, pager: store.tree.pool?.pager)
+                if let other = try member({ try row.value($0) })?.probe, try conflicts(other, probe) { return key }
+            }
+            return nil
         }
         guard let store = snapshot.indexes[definition.index] else { throw JedError.corruption("missing exclusion index store") }
         var cursor = store.cursor(lower: TreeBound(probe.prefix),

@@ -648,7 +648,7 @@ final class FileDatabase implements AutoCloseable {
             for (Engine.Index index : table.indexes()) {
                 var pointer = plan.roots.get(index.name());
                 if (index.kind() == 2) {
-                    var loaded = GistTree.open(plannedPager, pointer, plannedMeta.pageCount(), index.keys().stream().map(Engine.IndexKey::type).toList());
+                    var loaded = GistTree.open(pager, pointer, plannedMeta.pageCount(), index.keys());
                     indexes.add(new Engine.Index(index.name(), index.keys(), index.unique(), index.constraint(), index.predicate(), 2, loaded.entries(), index.timezoneDependencies(), loaded.tree(), index.hostDependencies()));
                 } else indexes.add(index.changed(PersistentTree.openIndex(plannedPager, pointer.page(), plannedMeta.pageCount(), plannedMeta.remaps(), TableLeafCodec.index(), pointer.tag()).publishedOn(pager)));
             }
@@ -663,7 +663,7 @@ final class FileDatabase implements AutoCloseable {
         batchAfter(wasPending);
         committer.residentFree(publication.freeHead == 0 && remote == null ? publication.remaining : Set.of());
         nextRetiredAt.keySet().removeIf(id -> id >= published.meta().pageCount());
-        snapshot = new Engine.Snapshot(tables, next.types(), next.views(), next.sequences(), txid, next.collations()); retiredAt = nextRetiredAt; held = nextHeld; foreignWholesale = false;
+        snapshot = new Engine.Snapshot(tables, next.types(), next.views(), next.sequences(), txid, next.collations()).withRoutines(next.routines()); retiredAt = nextRetiredAt; held = nextHeld; foreignWholesale = false;
         catalogTree = publishedCatalog; catalogEntries = catalog.entries();
         if (serviceWindows != null) serviceWindows.published(published.meta().encoded(), publication.writes.stream().mapToLong(ManifestEncoder.Write::page).toArray());
         if (rebuild) reclamationKnown = true;
@@ -683,7 +683,7 @@ final class FileDatabase implements AutoCloseable {
                 new TableLeafCodec(table.types(), table.primaryKey(), planned, meta.pageCount()), root.tag()).physicalPages());
             for (Engine.Index index : table.indexes()) {
                 var pointer = plan.roots.get(index.name());
-                if (index.kind() == 2) reachable.addAll(GistTree.open(planned, pointer, meta.pageCount(), index.keys().stream().map(Engine.IndexKey::type).toList()).tree().physicalPages());
+                if (index.kind() == 2) reachable.addAll(GistTree.open(planned, pointer, meta.pageCount(), index.keys()).tree().physicalPages());
                 else reachable.addAll(PersistentTree.openIndex(planned, pointer.page(), meta.pageCount(), meta.remaps(), TableLeafCodec.index(), pointer.tag()).physicalPages());
             }
         }
@@ -757,6 +757,11 @@ final class FileDatabase implements AutoCloseable {
         List<ManifestEncoder.Write> writes = new ArrayList<>();
         List<PlaintextRecovery.Remap> remaps = committer.current().meta().remaps();
         Set<Long> retired = new HashSet<>(); Map<String, PagePointer> roots = new HashMap<>();
+        Set<Long> gistRoots = new HashSet<>();
+        for (var table : snapshot.tables().values()) for (var index : table.indexes()) {
+            if (index.kind() == 2 && index.rootPointer().page() != 0 && !gistRoots.add(index.rootPointer().page()))
+                throw new CorruptStorageException("catalog GiST indexes share a root");
+        }
         List<PersistentTree> retainedTrees = new ArrayList<>();
         for (Engine.Table table : next.tables().values()) { retainedTrees.add(table.rows()); for (Engine.Index index : table.indexes()) retainedTrees.add(index.entries()); }
         for (Engine.Table old : snapshot.tables().values()) {
@@ -770,7 +775,7 @@ final class FileDatabase implements AutoCloseable {
             allocator = tree.allocator(); writes.addAll(tree.writes()); remaps = tree.remaps(); retired.addAll(tree.retiredPages()); kept.addAll(tree.keptPages()); roots.put(table.name(), new PagePointer(tree.root(), tree.rootTag()));
             for (Engine.Index index : CatalogCodec.orderedIndexes(table)) {
                 if (index.kind() == 2) {
-                    GistTree gist = index.gist() == null ? GistTree.build(index.keys().stream().map(Engine.IndexKey::type).toList(), index.entries(), null) : index.gist();
+                    GistTree gist = index.gist() == null ? GistTree.build(index.keys(), index.entries(), null) : index.gist();
                     var prepared = gist.prepare(allocator, txid, layout(), encoder);
                     allocator = prepared.allocator(); writes.addAll(prepared.writes()); retired.addAll(prepared.retired()); roots.put(index.name(), prepared.root()); continue;
                 }

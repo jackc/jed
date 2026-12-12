@@ -16,7 +16,7 @@ final class CollationMaintenance {
         snapshot = snapshot.useCollation(collation);
         var references = new TreeMap<String, Engine.CollationReference>();
         for (Engine.CollationReference reference : snapshot.collations().values()) references.put(reference.name(), new Engine.CollationReference(reference.name(), reference.unicodeVersion(), reference.cldrVersion(), reference.description(), reference.name().equals(name)));
-        return new Change(new Engine.Snapshot(snapshot.tables(), snapshot.types(), snapshot.views(), snapshot.sequences(), snapshot.version(), references), 0);
+        return new Change(new Engine.Snapshot(snapshot.tables(), snapshot.types(), snapshot.views(), snapshot.sequences(), snapshot.version(), references).withRoutines(snapshot.routines()), 0);
     }
     static Change upgrade(Engine.Snapshot snapshot, Database database, Session session, CostMeter meter) throws IOException {
         var references = new TreeMap<>(snapshot.collations()); int upgraded = 0;
@@ -56,6 +56,6 @@ final class CollationMaintenance {
                 if (changed || retained.size() != original.statistics().size()) next = next.put(table.withIndexes(indexes).withStatistics(retained));
             }
         }
-        return new Change(new Engine.Snapshot(next.tables(), next.types(), next.views(), next.sequences(), next.version(), references), upgraded);
+        return new Change(new Engine.Snapshot(next.tables(), next.types(), next.views(), next.sequences(), next.version(), references).withRoutines(next.routines()), upgraded);
     }
 }

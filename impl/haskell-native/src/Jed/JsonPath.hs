@@ -3,6 +3,7 @@
 -- and the canonical render (`jsonpath_out`, with jed's always-parenthesized operator-with-accessors).
 module Jed.JsonPath
   ( compileJsonPath
+  , parseStoredPath
   , renderPath
   , renderJsonPathString
   , regexModeFor
@@ -335,14 +336,20 @@ methodNames = ["type", "size", "double", "ceiling", "floor", "abs", "keyvalue", 
 
 compileJsonPath :: String -> Result JsonPath
 compileJsonPath src = do
+  jp <- parseStoredPath src
+  -- the canonical text must itself be compilable within the nesting limit (§8)
+  let canon = renderPath jp
+  _ <- parseStoredPath canon
+  pure jp {jpCanonical = canon}
+
+-- A stored value retains its original spelling, even when the renderer
+-- would choose another equivalent form.
+parseStoredPath :: String -> Result JsonPath
+parseStoredPath src = do
   toks <- lexPath src
   when (toks == [TEnd]) $ Left (sqlError "22P02" "invalid input syntax for type jsonpath")
   (jp, _) <- runPP top (toks, 0, (False, False))
-  let canon = renderPath jp
-  -- the canonical text must itself be compilable within the nesting limit (§8)
-  ctoks <- lexPath canon
-  _ <- runPP top (ctoks, 0, (False, False))
-  pure jp {jpCanonical = canon}
+  pure jp {jpCanonical = src}
   where
     top = do
       t <- peekT

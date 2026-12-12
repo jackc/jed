@@ -7,11 +7,8 @@ module JedNative
         return datetime_binary(op, right, left)
       end
       if left.is_a?(IntervalValue) && %w[* /].include?(op)
-        factor = Decimal.parse(right).to_r
-        raise Error.new('22012', 'division by zero') if op == '/' && factor.zero?
-        factor = 1 / factor if op == '/'
-        return left * factor
-      elsif right.is_a?(IntervalValue) && op == '*' && (left.is_a?(Integer) || left.is_a?(Decimal))
+        return left.scale(right.to_f, op == '/')
+      elsif right.is_a?(IntervalValue) && op == '*' && (left.is_a?(Integer) || left.is_a?(Decimal) || left.is_a?(Float))
         return datetime_binary(op, right, left)
       end
       if left.is_a?(DateValue) && right.is_a?(DateValue) && op == '-'
@@ -74,7 +71,7 @@ module JedNative
     end
 
     def binary_type(operator, left, right)
-      numeric = %w[i16 i32 i64 decimal unknown null]
+      numeric = %w[i16 i32 i64 decimal f32 f64 unknown null]
       return 'interval' if %w[+ -].include?(operator) && [left, right].include?('interval') && [left, right].any? { |type| %w[unknown null].include?(type) }
       if %w[+ - * / %].include?(operator) && ([left, right] & %w[date timestamp timestamptz interval]).any?
         return 'date' if operator == '+' && left == 'date' && Types::INTEGER_BITS.key?(right) || operator == '+' && right == 'date' && Types::INTEGER_BITS.key?(left)
@@ -87,7 +84,7 @@ module JedNative
         return right == 'date' ? 'timestamp' : right if operator == '+' && left == 'interval' && %w[date timestamp timestamptz].include?(right)
         return 'interval' if %w[* /].include?(operator) && left == 'interval' && numeric.include?(right)
         return 'interval' if operator == '*' && right == 'interval' && numeric.include?(left)
-        raise Error.new('42804', 'incompatible date/time arithmetic operands')
+        raise Error.new('42883', 'incompatible date/time arithmetic operands')
       end
       super
     end

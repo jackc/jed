@@ -1,0 +1,99 @@
+# SQL definitions bind named kernels. A redefinition can keep the same
+# function signature while changing all stored keys.
+# requires: ddl.create_function, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, ddl.index_expr, ddl.reindex, dml.insert, dml.insert_select, query.set_returning, query.select, query.where_eq, types.i32, types.i64
+
+statement ok
+CREATE FUNCTION key_of(i64) RETURNS i64 LANGUAGE internal AS 'int64_abs'
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, v i64)
+
+statement ok
+INSERT INTO t VALUES (1, 5)
+
+statement ok
+INSERT INTO t SELECT g, g FROM generate_series(100, 199) g
+
+statement ok
+CREATE UNIQUE INDEX uq ON t (key_of(v))
+
+statement ok
+CREATE OR REPLACE FUNCTION key_of(i64) RETURNS i64 LANGUAGE internal AS 'int64_neg'
+
+query I nosort
+SELECT id FROM t WHERE key_of(v) = -5
+----
+1
+
+statement error XX002
+INSERT INTO t VALUES (2, 5)
+
+statement ok
+REINDEX INDEX uq
+
+statement error 23505
+INSERT INTO t VALUES (2, 5)
+
+# A new default would change the expansion of incr(v) even with the
+# original signature, kernel and version.
+statement ok
+CREATE FUNCTION incr(a i64, b i64 DEFAULT 1) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement ok
+CREATE UNIQUE INDEX incr_idx ON t (incr(v))
+
+statement error 2BP01
+CREATE OR REPLACE FUNCTION incr(a i64, b i64 DEFAULT 2) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+query I nosort
+SELECT incr(v) FROM t WHERE id = 1
+----
+6
+
+statement ok
+DROP INDEX incr_idx
+
+statement ok
+CREATE OR REPLACE FUNCTION incr(a i64, b i64 DEFAULT 2) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+query I nosort
+SELECT incr(v) FROM t WHERE id = 1
+----
+7
+
+# Both overloads already appear in one index. Giving the second overload
+# a default would redirect the first key from f(i64) to f(i32, i32).
+statement ok
+CREATE FUNCTION f(i64) RETURNS i64 LANGUAGE internal AS 'int64_abs'
+
+statement ok
+CREATE FUNCTION f(i32, i32) RETURNS i32 LANGUAGE internal AS 'int32_add'
+
+statement ok
+CREATE TABLE pair (id i32 PRIMARY KEY, v i32)
+
+statement ok
+CREATE UNIQUE INDEX pair_f ON pair (f(v), f(v, v))
+
+statement ok
+INSERT INTO pair VALUES (1, 4)
+
+statement error 2BP01
+CREATE OR REPLACE FUNCTION f(i32, i32 DEFAULT 1) RETURNS i32 LANGUAGE internal AS 'int32_add'
+
+statement error 2BP01
+CREATE OR REPLACE FUNCTION f(x i32, y i32) RETURNS i32 LANGUAGE internal AS 'int32_add'
+
+statement error 23505
+INSERT INTO pair VALUES (2, 4)
+
+statement ok
+DROP INDEX pair_f
+
+statement ok
+CREATE OR REPLACE FUNCTION f(i32, i32 DEFAULT 1) RETURNS i32 LANGUAGE internal AS 'int32_add'
+
+query I nosort
+SELECT f(v) FROM pair
+----
+5

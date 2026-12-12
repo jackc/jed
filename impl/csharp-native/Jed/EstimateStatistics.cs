@@ -213,6 +213,8 @@ internal static partial class Estimate
         if (Column(left, table, catalog) is not { } column || !ColumnStatistics.DistributionEligible(column.Type)) return null;
         if (right.ParameterUnbound) return new(column.Slot, op, SqlValue.Null(column.Type), true, column.Statistics, expression.Collation);
         if (!GinQuery.Value(right, out var value)) return null;
+        if (value.Type.IsFloat() && column.Type.IsFloat() && value.Type != column.Type &&
+            AccessConstant.Point(value, column.Type, out var point) && point is null) return null;
         try { value = Resolve.Cast(value, column.Type); } catch (SqlException) { return null; }
         return new(column.Slot, op, value, false, column.Statistics, expression.Collation);
     }
@@ -293,6 +295,10 @@ internal static partial class Estimate
     {
         const long scale = StatisticsLimits.InterpolationScale;
         if (low.IsNull || value.IsNull || high.IsNull) return null;
+        if (value.Type.Host is not null)
+        {
+            low = HostCarrier.Of(low); value = HostCarrier.Of(value); high = HostCarrier.Of(high);
+        }
         if (value.Type.Kind == SqlKind.Decimal)
         {
             try

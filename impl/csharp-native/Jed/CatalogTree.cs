@@ -35,7 +35,7 @@ internal static class CatalogTree
     // Returns the group, the exact name and the suffix; every malformed key is XX001.
     internal static (byte Group, string Name, byte[] Suffix) ParseKey(ReadOnlySpan<byte> key)
     {
-        if (key.IsEmpty || key[0] > 10) throw StorageFormat.Corrupt("invalid catalog key group");
+        if (key.IsEmpty || key[0] > 14) throw StorageFormat.Corrupt("invalid catalog key group");
         var group = key[0];
         if (group == 0)
         {
@@ -96,7 +96,7 @@ internal static class CatalogTree
     {
         if (entries.Length == 0 || !entries[0].Key.AsSpan().SequenceEqual(DatabaseKey)) throw StorageFormat.Corrupt("missing catalog database entry");
         if (entries[0].Body.Length != 0) throw StorageFormat.Corrupt("nonempty catalog database entry");
-        // format.md v74: the type directory (group 10, last in key order) resolves first.
+        // format.md v74: the type directory (group 10) resolves first.
         var directory = TypeDirectory.Read(entries.Skip(1).Where(entry => entry.Key[0] == 10)
             .Select(entry => (ParseKey(entry.Key).Name, entry.Body)), hosts ?? HostRegistry.Current.Value);
         // host-types.md §9: a verdict the references decide binds a placeholder; read once more with it.
@@ -109,6 +109,16 @@ internal static class CatalogTree
     private static CatalogBuilder Parse(CatalogEntry[] entries, StorageMeta meta, bool encrypted, TypeDirectory directory)
     {
         var builder = new CatalogBuilder();
+        // Operator-class dependencies refer to the erased scalar of a domain.
+        // Group 9 follows table definitions on disk, so read it first.
+        var domains = new Dictionary<string, TypeSpec>(StringComparer.Ordinal);
+        foreach (var entry in entries.Skip(1).Where(entry => entry.Key[0] == 9))
+        {
+            var name = ParseKey(entry.Key).Name;
+            var reader = new WireReader(entry.Body);
+            CatalogObjectCodec.Read(9, name, ref reader, builder, directory);
+            domains.Add(name, builder.Domains[^1].Base);
+        }
         var definitions = new List<CatalogTable>(); var states = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         for (var i = 1; i < entries.Length; i++)
         {
@@ -117,8 +127,9 @@ internal static class CatalogTree
             switch (group)
             {
                 case 0: throw StorageFormat.Corrupt("duplicate catalog database entry");
-                case 10: continue;
-                case 4: definitions.Add(CatalogTableCodec.Read(name, ref reader, directory)); break;
+                case 9 or 10: continue;
+                case 11 or 12 or 13 or 14: builder.Definitions.Add(CatalogDefinition.Read(group, name, ref reader)); break;
+                case 4: definitions.Add(CatalogTableCodec.Read(name, ref reader, directory, domains)); break;
                 case 5: states.Add(name, entries[i].Body); break;
                 case 6:
                     builder.Statistics.Add(CatalogObjectCodec.ReadStatistic(name, (suffix[0] << 8) | suffix[1], suffix[2], (suffix[3] << 8) | suffix[4], ref reader));

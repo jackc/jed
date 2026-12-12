@@ -9,14 +9,14 @@ require "tmpdir"
 
 # Opt-in public-host interchange. No engine or default task imports this file.
 module SwiftInterchange
-  BASELINE = "6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f"
+  BASELINE = "75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8"
   FIXTURES = File.join(SwiftNativeTasks::PACKAGE, "Tests/JedTests/Fixtures")
   TOOLS = File.join(SwiftNativeTasks::PACKAGE, "Tools/Interop")
   PEERS = %w[rust go ts].freeze
   KEY = "4a" * 32
   PASS = "Jed interchange test passphrase — 2026".unpack1("H*")
   CHECKERS = {
-    "verify.rb" => "6d9d1045f82c8b3d1e34489cab738c0caa04015d4ef77a21ebc5ed3a19506eba",
+    "verify.rb" => "dc0cab49bef271583fd91c7279da4aa242911c6d6f4cad86d921d7a821d91a0a",
     "lz4.rb" => "c4eb2a3fd9fe6d455d83351deb6512f8277661f1b6c3e287125e65417663e609",
     "xaes.rb" => "aeebcb1541f0c3312006852ec0928ce2aef0fa50fce328bc0b8bbde24b7d1882",
     "expr.rb" => "ec1403a32543a02c3195d3e87c9244017eda9717b339ffd41c8be8471a8015b1"
@@ -31,8 +31,19 @@ module SwiftInterchange
     "jed_views" => %w[name definition columns check_option security_barrier security_invoker]
   }.freeze
   OPEN_ERRORS = %w[cow_invalid_free_list malformed_fk_type malformed_missing_type malformed_interior_cycle malformed_generated_flags
-                   malformed_virtual_flags malformed_decimal_scale].freeze
+                   malformed_virtual_flags malformed_decimal_scale malformed_binding_duplicate malformed_binding_empty
+                   malformed_binding_order malformed_binding_origin malformed_binding_signature malformed_binding_symbol
+                   malformed_gist_expression_type
+                   malformed_gist_expression_gin
+                   malformed_gist_expression_kind
+                   malformed_gist_expression_missing_class
+                   malformed_gist_expression_unique
+                   malformed_gist_expression_wrong_class].freeze
   LAZY = {
+    "malformed_gist_empty" => ["SELECT id::text FROM t WHERE id=1", [["1"]], "SELECT id FROM t WHERE r && int4range(4,6)"],
+    "malformed_gist_overfull" => ["SELECT id::text FROM t WHERE r && int4range(150,160)", [["4"]], "SELECT id FROM t WHERE r && int4range(4,6)"],
+    "malformed_gist_shared_root" => ["SELECT id::text FROM t WHERE id=1", [["1"]], "CREATE TABLE notes (id i32 PRIMARY KEY)"],
+    "malformed_host_time_value" => ["SELECT v::text FROM t WHERE id=1", [["00:00:00"]], "SELECT v FROM t WHERE id=2"],
     "malformed_leaf_directory" => ["SELECT v::text FROM t WHERE id=1", [["10"]], "SELECT id,v FROM t ORDER BY id"],
     "malformed_wrong_tree_leaf" => ["SELECT id::text,a::text,b::text,c::text FROM u ORDER BY id", [["1","x","y","true"],["2","z",nil,"false"]], "SELECT id,v FROM t ORDER BY id"],
     "malformed_decimal_group" => ["SELECT count(*)::text FROM t", [["5"]], "SELECT d FROM t WHERE id=2"],
@@ -60,7 +71,7 @@ module SwiftInterchange
     snapshot = JSON.parse(File.read(File.join(FIXTURES, "SpecSnapshot.json")))
     raise "unexpected frozen baseline" unless snapshot.fetch("baseline") == BASELINE
     hashes = snapshot.fetch("source_hashes").select { |path, _| path.start_with?("spec/fileformat/fixtures/") && path.end_with?(".jed") }
-    raise "frozen fixture inventory must contain 144 images" unless hashes.length == 144
+    raise "frozen fixture inventory must contain 171 images" unless hashes.length == 171
     entries = hashes.sort.map do |path, hash|
       name = File.basename(path, ".jed")
       file = File.join(FIXTURES, File.basename(path))
@@ -617,7 +628,7 @@ module SwiftInterchange
     end
     entries = inventory
     wanted = wanted_phases(entries, PEERS)
-    raise "coverage inventory changed" unless wanted.length == 3387
+    raise "coverage inventory changed to #{wanted.length}" unless wanted.length == 3843
     key = wanted.first
     records = {}; record(records, key, checked: true)
     begin
@@ -630,7 +641,7 @@ module SwiftInterchange
     record(records, ["outside", "go", "swift-first", "extra"])
     raise "extra coverage not reported" unless coverage(wanted, records).any? { _1.start_with?("unexpected") }
     checker_paths
-    puts "interchange adapter: 144 pinned applicability entries, #{wanted.length} required phases; framing/coverage guards PASS"
+    puts "interchange adapter: 171 pinned applicability entries, #{wanted.length} required phases; framing/coverage guards PASS"
     0
   end
 
@@ -701,7 +712,7 @@ module SwiftInterchange
     end
     failures.concat(coverage(wanted, records))
     report = {baseline: BASELINE, fixtures: entries.length, peers: peers, generated: generated,
-      complete_matrix: entries.length == 144 && peers.to_set == PEERS.to_set && generated && !filter,
+      complete_matrix: entries.length == 171 && peers.to_set == PEERS.to_set && generated && !filter,
       expected_phases: wanted.length, completed_phases: records.length, completed_cases: completed,
       records: records.values, failures: failures, source_identity: identity}
     report[:accepted] = report[:complete_matrix] && failures.empty?

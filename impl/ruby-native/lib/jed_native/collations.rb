@@ -139,7 +139,7 @@ module JedNative
       end
       expression = super
       if expression.kind == :binary && expression.value.include?('like') && !expression.args.all? { |arg| %w[text bpchar null unknown].include?(arg.type) }
-        raise Error.new('42804', 'LIKE operands must be text')
+        raise Error.new('42883', 'LIKE operands must be text')
       end
       if expression.kind == :column
         column = columns[expression.value]

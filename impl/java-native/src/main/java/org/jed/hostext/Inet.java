@@ -76,7 +76,8 @@ public final class Inet {
         for (String[] c : casts) b.registerCast(c[0], c[1], c[2], c[3]);
         String[][] pairs = {{"inet", "inet"}, {"cidr", "inet"}, {"inet", "cidr"}, {"cidr", "cidr"}};
         for (String[] p : pairs) {
-            for (String[] o : NETWORK_OPS) b.registerOperator(o[0], o[1], p[0], p[1]);
+            for (String[] o : NETWORK_OPS) b.registerOperator(o[0], o[1], p[0], p[1],
+                switch (o[0]) { case "<<" -> ">>"; case "<<=" -> ">>="; case ">>" -> "<<"; case ">>=" -> "<<="; default -> o[0]; });
         }
         String[][] arith = {
             {"+", "inetpl", "inet", "i64"},
@@ -90,7 +91,7 @@ public final class Inet {
             for (String right : new String[] {"inet", "cidr"}) {
                 for (String[] o : NETWORK_OPS) ops.add(new HostGistOpclass.Operator(o[0], right));
             }
-            b.registerGistOpclass(t, new HostGistOpclass("inet_ops", ops, Inet::leafKey, Inet::union, Inet::consistent));
+            b.registerGistOpclass(t, new HostGistOpclass("inet_ops", ops, Inet::leafKey, Inet::union, Inet::consistent, true));
         }
     }
 

@@ -41,6 +41,12 @@ extension IntervalPlan {
     /// drops the bound, otherwise the (possibly moved) value and operation.
     enum UseProbe { case none, skip, probe(SQLValue, String) }
     static func useProbe(_ value: SQLValue, operation: String, type: TypeDescriptor) -> UseProbe {
+        if case .scalar(let lane) = type.type, TypeRules.family(lane) == "float", !value.isNull {
+            // The other width may bound this key only when it has the
+            // identical value. A nonexact range stays as a residual.
+            guard let exact = pointValue(value, type: type) else { return operation == "=" ? .none : .skip }
+            return .probe(exact, operation)
+        }
         guard case .host(let use) = type.type, case .host(let host) = value else { return .probe(value, operation) }
         switch (use.layoutClass, host.payload) {
         case (.bytes(let width), .bytes(let body)) where body.count != width:

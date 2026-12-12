@@ -5,7 +5,7 @@ import java.nio.file.Path;
 import java.util.List;
 import org.jed.storage.*;
 
-/** Whole-GiST replacement preserves old pins and exact live-page accounting. */
+/** GiST path replacement preserves old pins and exact live-page accounting. */
 public final class GistStorageTest {
     public static void main(String[] args) throws Exception {
         for (boolean encrypted : new boolean[]{false,true}) run(encrypted);
@@ -23,15 +23,16 @@ public final class GistStorageTest {
                 var state=file.commit(file.snapshot().put(table));var old=state;file.pin(old);
                 for(int i=0;i<12;i++) {
                     table=state.tables().get("t");index=table.indexes().getFirst();
-                    index=index.changed(index.entries().remove(entry(i,i)).put(entry(i,100+i),new byte[0]));
+                    var gist = index.gist().edit(entry(i,i), false, null, 0).edit(entry(i,100+i), true, null, 0);
+                    index = new Engine.Index(index.name(), index.keys(), false, false, null, 2, index.entries(), index.timezoneDependencies(), gist);
                     table=table.changed(table.rows().put(key(i),Encoding.row(List.of(integer(i),integer(100+i)))),0).withIndexes(List.of(index));
                     state=file.commit(state.put(table));checkLive(file,state);
                 }
-                check(old.tables().get("t").indexes().getFirst().entries().getEntry(entry(0,0))!=null,"old GiST index changed");file.unpin(old);
+                check(contains(old.tables().get("t").indexes().getFirst(),0,0),"old GiST index changed");file.unpin(old);
             }
             try(FileDatabase file=FileDatabase.openExclusive(path,1024,credential,Environment.empty())) {
                 var state=file.snapshot();var table=state.tables().get("t");var index=table.indexes().getFirst();
-                check(index.entries().getEntry(entry(0,100))!=null,"GiST update lost on reopen");checkLive(file,state);
+                check(contains(index,0,100),"GiST update lost on reopen");checkLive(file,state);
                 state=file.commit(state.put(table.withIndexes(List.of())));checkLive(file,state);
                 state=file.commit(state.drop("t"));checkLive(file,state);
             }
@@ -48,8 +49,13 @@ public final class GistStorageTest {
         count++;
         check(count==meta.livePages(),"GiST exact live-page count");
     }
+    private static boolean contains(Engine.Index index, int id, int value) {
+        var hits = new java.util.ArrayList<byte[]>();
+        index.gist().search(List.of(integer(value)), List.of("="), null, hits::add);
+        return hits.size() == 1 && java.util.Arrays.equals(hits.getFirst(), key(id));
+    }
     private static SqlValue integer(int value){return SqlValue.ofInteger(SqlType.I32,value);}
     private static byte[] key(int value){return Encoding.key(integer(value));}
-    private static byte[] entry(int id,int value){return GistTree.leafKey(List.of(integer(value)),key(id));}
+    private static byte[] entry(int id,int value){return GistTree.leafKey(List.of(new Engine.IndexKey(0,null,SqlType.I32,false,false)),List.of(integer(value)),key(id));}
     private static void check(boolean value,String message){if(!value)throw new AssertionError(message);}
 }

@@ -1,5 +1,136 @@
 # Swift experiment verification
 
+## Partial v91 refresh (2026-12-12)
+
+The current target is `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`, with input fingerprint
+`96d5fa0c4273a0a67407b8e2b5f1194a7014dc4f6f8fd2eea8a7ea6b171caf80`.
+The pinned inventory now contains 1,055 SQL files, 171 database images,
+33 saved simulation regressions, 22 profiles and 35 process scenarios.
+On Linux x86-64 with Swift 6.4.2 the opt-in `swift-native:codegen --check` and
+`swift-native:interop --check-adapter` checks passed.
+All 1,055 copied SQL files and 171 database images match the canonical inputs
+byte for byte. The copied `query/float_implicit_cast_index_explain.test` retains
+the source's final blank line, which Git flags during whitespace checks.
+
+The focused automatic run passed all 26 selected files in 1,473 records with
+2,037 result cells, 50 cost checks, one name check and 14 type assertions.
+The selection covered all 12 `json/jsonpath*.test` files plus
+`cast/text_to_jsonpath`, `resource/json_depth_limit`, `json/json_table_columns`,
+`query/constant_folding`, `query/fold_immutable_calls_jed`, `expr/text_concat`,
+`expr/bytea_functions`, `expr/array_concat_search`, `types/bytea`, `types/array`,
+`types/array_typmod`, `types/array_multidim`, `types/array_slice` and `types/array_bounds`.
+The 27 passing XCTest cases included this corpus run, the parser, spec data
+and value codec suites, and the private spill codec test. Stored jsonpath
+checks include malformed, invalid UTF-8 and over-depth data, the exact nesting
+limit and byte preservation. A separate disk run of `json/jsonpath_column`,
+`types/array_bounds` and `cast/text_to_jsonpath` passed all 82 records.
+
+A second focused automatic run passed all 22 `window/` files,
+`aggregates/ordered_set` and `expr/star_argument`. Those 24 files covered
+424 records, 1,991 result cells, 50 cost checks, 149 name checks and five
+type assertions. The overload lookups in `expr/star_argument` now pass all
+84 records. The layouts extension still lacks the binary scalar `ord_sum`
+required by `types/host_aggregate_jed`.
+
+The 22 SQL files added or changed from `f4763153c` through `75c6c26fe` also ran
+in automatic mode. Eight files passed. There were **107 failures** in 649
+records across the selection, zero blocked files and zero aborted files.
+The failures by file are listed below. These runs overlap and do not establish
+full corpus coverage. The larger API and integrity checks below remain tied to
+their previous pins.
+
+| Suite | Failures |
+|---|---:|
+| `collation/domain_cast` | 5 |
+| `introspection/jed_types` | 3 |
+| `json/domain_record` | 15 |
+| `query/distinct_on_explain` | 2 |
+| `query/distinct_on_streaming` | 4 |
+| `query/gin_container_elements_explain` | 1 |
+| `query/scalar_from` | 10 |
+| `subquery/array` | 14 |
+| `types/composite` | 1 |
+| `types/domain_record_jed` | 4 |
+| `types/enum` | 4 |
+| `types/host_aggregate_jed` | 1 |
+| `types/host_aggregate_overloads_jed` | 33 |
+| `types/record_comparison` | 10 |
+
+### Previous v91 pin f4763153c (2026-12-12)
+
+The following checks used `f4763153c999cbf232d3f099ed47c95278fa9274`, with
+1,046 SQL files and input fingerprint
+`48209825499b0d62c7d7eb96da56ee5d3fcc3aaa98364b81ff6436207e0caf5a`.
+
+Three of the four new SQL suites pass in automatic mode.
+`params/explain_dml_params.test`, `query/statistics_time.test` and
+`types/character_input.test` cover 58 records. The fourth,
+`ddl/view_overloads_jed.test`, has 43 failures in 52 records. It depends on
+SQL function, operator and aggregate creation and drop semantics that Swift
+does not yet implement.
+
+The broader automatic run includes the 43 base files listed below, the entire
+14-file `params/` directory, the new character and time suites and nine
+related regression files. Those are `ddl/alter_column_type_index_gate.test`, `ddl/alter_table_type_oracle.test`, `ddl/alter_table_type_primary_key.test`, `dml/text_storage_assign.test`, `introspection/alter_type_default_text.test`, `introspection/bpchar_columns.test`, `types/bpchar.test`, `types/bpchar_containers.test`, `types/varchar.test`.
+All 68 selected files passed in 1,876 records with 3,242 cells, 138 cost checks,
+89 type assertions, 12 host actions and zero blocked files. The other 978 files
+were outside that run. All 70 selected API tests and the integrity, catalog,
+backup and storage checks described below passed again at this pin. The disk and
+memory SQL results below remain historical. Outstanding access method, routine
+DDL, EXPLAIN and registry limitations described below remain open.
+
+### Previous v91 pin (2026-12-12)
+
+These results apply to `690fcb62e06ab32b0347fc5676ea62e0fdcd48f7`. Linux x86-64 debug
+checks used Swift 6.4.2. The generated input fingerprint is
+`3ad50c0ce71a18f84294e1b27a52911b8e7e5fee953d38250e98c9674233557b`.
+The snapshot contains 1,042 SQL files, 171 database images, 33 saved simulation
+regressions, 22 profiles, and 35 process scenarios. Historical v75 results below
+apply only to the older revision.
+
+| Opt-in check | Result |
+|---|---|
+| `swift-native:codegen --check` | Passed against the pinned Git blobs. |
+| `swift-native:interop --check-adapter` | Passed the framing and coverage checks for 171 entries and 3,843 required phases. The cross-core execution matrix remains unverified. |
+| `swift-native:test` in automatic SQL mode | All 68 selected files passed. They covered 2,257 records, 4,054 result cells, 175 cost assertions, 49 type assertions and 12 host actions, with zero files blocked. The other 974 files are outside this result. |
+| Disk reopen | All 103 records passed in `resource/query_memory_gist_reopen.test`, `ddl/gist_expression.test`, `query/host_inet_exclude.test` and `types/host_gist_exclude_jed.test`. |
+| Selected API tests | 70 passed with temporary local sockets available for the page service. The test suites covered backup, catalog, GiST, host types, lexer, metadata, parser, generated spec facts, storage domain, stored dependencies and value codecs. |
+| Catalog, backup and storage | All 120 ordinary images (the fixture set excluding `cow_*` and `malformed_*`) rebuilt their catalog pages byte-for-byte, opened and committed independent roots, and passed backup body checks. |
+| Saved regression traces | All 33 parsed. Execution and generated simulation sweeps remain unverified. |
+| `IntegrityBoundaryTests` | Passed all 171 public golden images, including 19 expected open rejections, and all 76 runs of the 37-image finding contract. A separate SQL binding test opens `operator_table.jed`, evaluates stored operators, inserts a valid row and verifies overflow in a CHECK. |
+
+The automatic run used `swift-native:test --sql-files` with the base 43 and 25 added
+paths below, relative to `spec/conformance/suites/` with a `.test` suffix.
+Memory mode passed all 1,084 records of the 43 base files.
+Disk mode passed 1,070 base records across all 29
+eligible files after 14 corpus-declared exclusions.
+
+| Set | Directory | File stems |
+|---|---|---|
+| Base | `cast` | `missing_cast`, `time_casts` |
+| Base | `ddl` | `generated_column`, `gist_expression` |
+| Base | `expr` | `interval_arithmetic`, `interval_scale`, `interval_scale_boundaries`, `interval_scale_cascade`, `interval_scale_float`, `operator_lexing`, `regexp_constant_pattern_timing`, `star_argument`, `unknown_operator_operand` |
+| Base | `query` | `float_implicit_cast_index`, `fold_immutable_calls_jed`, `host_inet_exclude` |
+| Base | `storage` | `malformed_binding_duplicate`, `malformed_binding_empty`, `malformed_binding_order`, `malformed_binding_origin`, `malformed_binding_signature`, `malformed_binding_symbol`, `malformed_gist_expression_gin`, `malformed_gist_expression_kind`, `malformed_gist_expression_missing_class`, `malformed_gist_expression_type`, `malformed_gist_expression_unique`, `malformed_gist_expression_wrong_class`, `malformed_host_time_value_jed`, `unparsable_gist_expression` |
+| Base | `types` | `float_implicit_cast`, `float_implicit_cast_overflow`, `float_mixed_width`, `host_class_lanes_jed`, `host_engine_kernels_jed`, `host_generic_operator_jed`, `host_gist_exclude_jed`, `host_inet`, `host_infix_predicates_jed`, `host_int_gist_opclass_jed`, `host_persisted_deps_jed`, `host_prefix_operator_jed`, `literals` |
+| Added | `dml` | `generated_column` |
+| Added | `expr` | `float_arithmetic` |
+| Added | `storage` | `malformed_gist_empty`, `malformed_gist_shared_root` |
+| Added | `types` | `domain`, `float_key`, `float_literal_adaptation`, `float_string_literal`, `host_aggregate_jed`, `host_attached_jed`, `host_bool_jed`, `host_class_rule`, `host_conventions_jed`, `host_env_aggregates_jed`, `host_fold_jed`, `host_inet_compare`, `host_inet_cost_jed`, `host_inet_jed`, `host_inet_keys_jed`, `host_json_args_jed`, `host_keys_jed`, `host_lane_jed`, `host_layouts_jed`, `host_typmod_jed`, `host_unify_jed` |
+
+The lazy GiST changes cover opening, branch probes and unrelated writes. In
+`storage/malformed_gist_overfull.test` two of ten records still fail. A DELETE
+touches an unrelated damaged leaf while rebuilding the index and leaves the
+original row present. The separate integrity scan correctly reports the damage.
+
+Exploratory runs also exposed failures in `query/float_implicit_cast_index_explain.test`
+(the estimated scan of a nonrepresentable probe), `types/host_infix_bindings_jed.test`
+(SQL-defined operators) and `expr/star_argument_jed.test` (extension aggregates,
+windows, set functions and SQL definitions). The broader registry, GiST page
+editing, GIN host classes, plan selection and charges still need work.
+The full SQL matrix, process and concurrency runs, stress tests, release builds,
+Apple targets and benchmarks were not verified for v91.
+
 ## Authorized v75 refresh (2026-12-08)
 
 The refresh targets supported-core revision `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f` (master

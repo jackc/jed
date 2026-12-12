@@ -53,6 +53,9 @@ internal enum SpillRowCodec {
                 case .host(let value):
                     writer.u8(21); writer.u32(HostSpillTable.shared.index(value.type))
                     switch value.payload {
+                    case .scalar(let v):
+                        guard let carrier = value.type.carrierType else { throw JedError("58030", "invalid scratch host type") }
+                        writer.u8(3); bytes(try ValueCodec.encodeBody(v, type: carrier), &writer)
                     case .bytes(let body): writer.u8(0); bytes(body, &writer)
                     case .integer(let v): writer.u8(1); writer.i64(v)
                     case .boolean(let v): writer.u8(2); writer.u8(v ? 1 : 0)
@@ -167,7 +170,7 @@ internal enum SpillRowCodec {
             }
             return .container(Frame(kind: .range(flags), count: (flags & 2 == 0 ? 0 : 1) + (flags & 4 == 0 ? 0 : 1)))
         case 16: return .value(.json(try text(&reader)))
-        case 17: return .value(.jsonpath(try text(&reader)))
+        case 17: return .value(.jsonpath(try JSONPathProgram.storedText(text(&reader))))
         case 18: return .value(.enumValue(SQLEnumValue(label: try text(&reader), sortKey: try bytes(&reader))))
         case 21:
             guard let type = HostSpillTable.shared.reference(try reader.u32()) else { throw JedError("58030", "invalid scratch host type") }
@@ -175,6 +178,9 @@ internal enum SpillRowCodec {
             case 0: return .value(.host(SQLHostValue(type: type, payload: .bytes(try bytes(&reader)))))
             case 1: return .value(.host(SQLHostValue(type: type, payload: .integer(try reader.i64()))))
             case 2: return .value(.host(SQLHostValue(type: type, payload: .boolean(try bool(&reader)))))
+            case 3:
+                guard let carrier = type.carrierType else { throw JedError("58030", "invalid scratch host type") }
+                return .value(try type.wrap(carrier: ValueCodec.decodeBody(bytes(&reader), type: carrier)))
             default: throw JedError("58030", "invalid scratch host value")
             }
         case 32: return .value(.jsonb(.null))

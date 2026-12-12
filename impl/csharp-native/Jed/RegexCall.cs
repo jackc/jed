@@ -20,8 +20,8 @@ internal static class RegexResolve
     }
     internal static Resolved Binary(Expression expression)
     {
-        var args = expression.Args.Select((arg, index) => index == 0 ? Resolve.PaddedText(Resolve.Expr(arg, SqlType.Text)) : Resolve.BpcharToText(Resolve.Expr(arg, SqlType.Text))).ToArray();
-        if (args.Any(arg => arg.Type != SqlType.Text)) throw Errors.Type("regular expression operands require text");
+        var args = expression.Args.Select((arg, index) => index == 0 ? Resolve.PaddedText(Resolve.Expr(arg, SqlType.Text)) : Resolve.BpcharToText(Resolve.Expr(arg, SqlType.Text))).Select(Resolve.TextSlot).ToArray();
+        if (args.Any(arg => arg.Type != SqlType.Text)) throw new SqlException(SqlStates.UndefinedFunction, "regular expression operands require text");
         var flags = expression.Op.EndsWith('*') ? "i" : "";
         return new("regex", SqlType.Boolean, default, args, expression.Op, Regex: Descriptor(expression.Op, args, -1, flags, expression.Context?.Unicode));
     }
@@ -35,7 +35,12 @@ internal static class RegexResolve
         {
             ValidateFlags(name, flags);
             // regex.md §5: only a constant literal precompiles; a bound parameter compiles per row.
-            if (args[1].Op == "constant" && args[1].ParameterIndex == 0 && !args[1].Constant.IsNull) program = RegexProgram.Compile(args[1].Constant.AsText(), flags, unicode);
+            if (args[1].Op == "constant" && args[1].ParameterIndex == 0 && !args[1].Constant.IsNull)
+            {
+                try { program = RegexProgram.Compile(args[1].Constant.AsText(), flags, unicode); }
+                catch (SqlException) when (name.StartsWith("regexp_", StringComparison.Ordinal) || name == "substring")
+                { /* A malformed function pattern raises at the first strict invocation (regex.md §5). */ }
+            }
         }
         return new(name, flagsIndex, flags, program);
     }

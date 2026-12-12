@@ -122,8 +122,8 @@ UPDATE g SET id = id WHERE tags @> ARRAY[(SELECT max(n) FROM g WHERE id <= 10)]
 statement ok
 UPDATE g SET id = id WHERE (SELECT max(n) FROM g WHERE id <= 10) = ANY(tags)
 
-# DELETE takes the same path.
-# cost: 91
+# DELETE takes the same scan path (91) and removes one GiST entry (22).
+# cost: 113
 statement ok
 DELETE FROM g WHERE n = (SELECT max(n) FROM g WHERE id <= 10)
 

@@ -5,10 +5,11 @@ module JedNative
   # even an empty scan checks every authored/catalog expression it would apply.
   module Capabilities
     TABLE_PRIVILEGES = %i[select insert update delete].freeze
-    attr_accessor :allow_ddl, :allow_temp_ddl
+    attr_accessor :allow_ddl, :allow_temp_ddl, :allow_host_kernels
     attr_reader :default_privileges
 
-    def initialize(allow_ddl: true, allow_temp_ddl: nil, default_privileges: TABLE_PRIVILEGES, **options)
+    def initialize(allow_host_kernels: true, allow_ddl: true, allow_temp_ddl: nil, default_privileges: TABLE_PRIVILEGES, **options)
+      @allow_host_kernels = allow_host_kernels
       @allow_ddl, @allow_temp_ddl = allow_ddl, allow_temp_ddl
       self.default_privileges = default_privileges
       @privilege_grants, @privilege_revokes = {}, {}

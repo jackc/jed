@@ -26,7 +26,8 @@ public enum JedInetExtension {
         }
         for (left, right) in [("inet", "inet"), ("cidr", "inet"), ("inet", "cidr"), ("cidr", "cidr")] {
             for (symbol, function) in networkOperators {
-                try builder.registerOperator(symbol: symbol, function: function, left: left, right: right)
+                try builder.registerOperator(symbol: symbol, function: function, left: left, right: right,
+                                             commutator: left == right && symbol == "&&" ? symbol : nil)
             }
         }
         for (symbol, function, left, right) in [("+", "inetpl", "inet", "i64"), ("+", "int8pl_inet", "i64", "inet"),

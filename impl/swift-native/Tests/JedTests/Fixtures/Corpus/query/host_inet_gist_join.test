@@ -1,0 +1,63 @@
+# GiST operator probes from an earlier relation (gist.md §6.1). The first
+# query relies on the declared commutator of <<= to search the network key.
+# requires: host.types, host.operators, host.gist_opclass, host.operator_facts, ddl.create_table, ddl.primary_key, ddl.gist_index, query.gist_index_nested_loop, query.host_gist_index_nested_loop, query.join_left, query.join_inner, query.cross_join, query.qualified_column, query.select, query.order_by, query.where_eq, dml.insert, dml.insert_multi_row, types.i32
+# load-extension: inet
+
+statement ok
+CREATE TABLE sites (id i32 PRIMARY KEY, addr inet)
+
+statement ok
+INSERT INTO sites VALUES (1,'10.2.3.4'),(2,'10.3.4.5'),(3,'2001:db8::2'),(4,'192.0.2.1'),(5,NULL)
+
+statement ok
+CREATE TABLE routes (id i32 PRIMARY KEY, net inet)
+
+statement ok
+INSERT INTO routes VALUES (11,'10.0.0.0/8'),(12,'10.2.0.0/16'),(13,'2001:db8::/32'),(14,'10.2.3.4'),(15,NULL)
+
+statement ok
+CREATE INDEX route_net ON routes USING gist (net inet_ops)
+
+query II nosort
+SELECT s.id, r.id FROM sites s LEFT JOIN routes r ON s.addr <<= r.net ORDER BY s.id,r.id
+----
+1
+11
+1
+12
+1
+14
+2
+11
+3
+13
+4
+NULL
+5
+NULL
+
+query II nosort
+SELECT s.id, r.id FROM sites s JOIN routes r ON r.net >> s.addr ORDER BY s.id,r.id
+----
+1
+11
+1
+12
+2
+11
+3
+13
+
+query II nosort
+SELECT s.id, r.id FROM sites s CROSS JOIN routes r WHERE s.addr && r.net ORDER BY s.id,r.id
+----
+1
+11
+1
+12
+1
+14
+2
+11
+3
+13

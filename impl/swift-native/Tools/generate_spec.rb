@@ -14,7 +14,7 @@ require "fileutils"
 
 module SwiftSpecGenerator
   ROOT = File.expand_path("../../..", __dir__)
-  BASELINE = "6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f"
+  BASELINE = "75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8"
   INPUTS = %w[
     spec/integrity/findings.toml
     spec/types/scalars.toml
@@ -23,6 +23,7 @@ module SwiftSpecGenerator
     spec/types/layout_classes.toml
     spec/types/casts.toml
     spec/functions/catalog.toml
+    spec/functions/kernels.toml
     spec/functions/coercion_snapshot.toml
     spec/errors/registry.toml
     spec/cost/schedule.toml
@@ -80,8 +81,8 @@ module SwiftSpecGenerator
   )
   abort "cannot list frozen conformance corpus: #{corpus_error}" unless corpus_status.success?
   CORPUS_INPUTS = corpus_listing.lines.map(&:strip).select { |path| path.end_with?(".test") }.sort.freeze
-  abort "frozen corpus inventory changed" unless CORPUS_INPUTS.length == 922 &&
-    CORPUS_INPUTS.count { |path| path.include?("/concurrency/") } == 7
+  abort "frozen corpus inventory changed" unless CORPUS_INPUTS.length == 1055 &&
+    CORPUS_INPUTS.count { |path| path.include?("/concurrency/") } == 8
 
   process_listing, process_error, process_status = Open3.capture3(
     "git", "ls-tree", "-r", "--name-only", BASELINE,
@@ -89,7 +90,7 @@ module SwiftSpecGenerator
   )
   abort "cannot list frozen process corpus: #{process_error}" unless process_status.success?
   PROCESS_INPUTS = process_listing.lines.map(&:strip).select { |path| path.end_with?(".process.toml") }.sort.freeze
-  abort "frozen process inventory changed" unless PROCESS_INPUTS.length == 34
+  abort "frozen process inventory changed" unless PROCESS_INPUTS.length == 35
 
   simulation_listing, simulation_error, simulation_status = Open3.capture3(
     "git", "ls-tree", "-r", "--name-only", BASELINE,
@@ -97,7 +98,7 @@ module SwiftSpecGenerator
   )
   abort "cannot list frozen simulation inputs: #{simulation_error}" unless simulation_status.success?
   SIMULATION_INPUTS = simulation_listing.lines.map(&:strip).select { |path| path.end_with?(".sim", ".toml") }.sort.freeze
-  abort "frozen simulation inventory changed" unless SIMULATION_INPUTS.count { |path| path.end_with?(".sim") } == 26 &&
+  abort "frozen simulation inventory changed" unless SIMULATION_INPUTS.count { |path| path.end_with?(".sim") } == 33 &&
     SIMULATION_INPUTS.count { |path| path.end_with?(".toml") } == 22
 
   integrity_listing, integrity_error, integrity_status = Open3.capture3(
@@ -207,6 +208,19 @@ module SwiftSpecGenerator
           let metadata: [String: SpecDataValue]
       }
 
+      struct KernelSlot: Sendable {
+          let classes: [String]
+          let types: [String]
+      }
+
+      struct KernelSpecFact: Sendable {
+          let name: String
+          let arguments: [KernelSlot]
+          let result: KernelSlot
+          let traps: Bool
+          let preservesEquality: Bool
+      }
+
       struct RangeSpecFact: Equatable, Sendable {
           let id: String
           let element: String
@@ -251,6 +265,20 @@ module SwiftSpecGenerator
     end
     text << "    static let functions: [FunctionSpecFact] = [#{groups.each_index.map { |i| "functionGroup#{i}" }.join(', ')}].flatMap { $0 }\n"
     text << "    static let overloadableOperators: [String] = #{strings(catalog.fetch('overloadable_operators'))}\n"
+    text << "    static let hostPredicateOperators: [String] = #{strings(catalog.fetch('host_predicate_operators'))}\n"
+    # Concrete scalar kernels whose operator cost and null behavior the Swift
+    # scalar binder supports. Evaluation remains hand-written.
+    kernels = documents.fetch("spec/functions/kernels.toml").fetch("kernel").select do |row|
+      row["cost"] == "operator_eval" && row["strict"] && row["volatility"] == "immutable" &&
+        row["args"].is_a?(Array) && row["result"].is_a?(Hash) &&
+        [*row["args"], row["result"]].all? { |slot| slot["classes"] || slot["types"] }
+    end
+    slot = lambda do |fact|
+      ".init(classes: #{strings(fact.fetch('classes', []))}, types: #{strings(fact.fetch('types', []))})"
+    end
+    text << array("scalarKernels", "KernelSpecFact", kernels) do |row|
+      ".init(name: #{swift_string(row.fetch('name'))}, arguments: [#{row.fetch('args').map(&slot).join(', ')}], result: #{slot.call(row.fetch('result'))}, traps: #{row.fetch('traps')}, preservesEquality: #{row.fetch('preserves_equality')})"
+    end
     text << array("ranges", "RangeSpecFact", ranges) do |row|
       ".init(id: #{swift_string(row.fetch('id'))}, element: #{swift_string(row.fetch('element'))}, aliases: #{strings(row.fetch('aliases'))}, discrete: #{row.fetch('discrete')})"
     end

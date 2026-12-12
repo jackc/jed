@@ -1,0 +1,199 @@
+# Host registrations for infix ~ and ~~ (extensibility.md §4.2.2, D8).
+# The layouts extension exposes band_has(band64,i64) under both symbols.
+# SQL CREATE OPERATOR still rejects these infix definitions.
+# requires: host.types, host.operators, host.infix_predicates, host.prefix_operators, host.int_gist_opclass, ddl.create_operator, ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.view, ddl.check, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, query.select, query.select_no_from, query.set_returning, query.where_eq, query.order_by, query.explain, query.aggregates, expr.generic_operator, expr.regex_match, expr.regex_imatch, expr.like, expr.ilike, expr.similar_to, expr.arithmetic, expr.case, cast.explicit, cast.string_literal, types.i32, types.i64, types.text, types.boolean, harness.params
+# load-extension: layouts
+
+# Infix and prefix uses of the same symbol remain independent.
+# types: boolean, boolean, boolean, boolean
+query BBBB nosort
+SELECT '#14'::band64 ~ 1::i64, '#14'::band64 ~~ 1, '#14'::band64 ~ 2, ~ 'yes'::flag
+----
+true
+true
+false
+false
+
+query BBBB nosort
+SELECT '#-1'::band64 ~ (0-1), NULL::band64 ~~ 1, '#8'::band64 ~ NULL::i64, NULL::band64 ~ 1
+----
+true
+NULL
+NULL
+NULL
+
+# A host operand without an applicable overload can still convert to text.
+query BBB nosort
+SELECT 'abc'::label ~ '^a', 'abc' ~ 'c$'::label, 'abc'::label !~ 'x'
+----
+true
+true
+true
+
+query BBBBBBB nosort
+SELECT 'abc' ~ 'b', 'abc' ~* 'B', 'abc' !~ 'b', 'abc' !~* 'B', 'abc' SIMILAR TO 'a%', 'abc' LIKE 'a%', 'abc' ILIKE 'A%'
+----
+true
+true
+false
+false
+true
+true
+true
+
+statement error 2201B
+SELECT 'x' ~ '['
+
+# Two unknowns stay unknown to a symbolic host predicate.
+statement error 42883
+SELECT '#14' ~~ '1'
+
+statement error 42883
+SELECT '#14' ~~ 1
+
+statement error 42883
+SELECT '#14' ~ 1
+
+statement error 42883
+SELECT '#14'::band64 !~ 1
+
+statement error 42883
+SELECT '#14'::band64 ~* 1
+
+statement error 42883
+SELECT '#14'::band64 !~* 1
+
+statement error 42883
+SELECT '#14'::band64 LIKE '1'::text
+
+statement error 42883
+SELECT '#14'::band64 SIMILAR TO '1'::text
+
+statement error 0A000
+CREATE OPERATOR ~ (FUNCTION = band_has, LEFTARG = band64, RIGHTARG = i64)
+
+statement error 0A000
+CREATE OPERATOR ~~ (FUNCTION = band_has, LEFTARG = band64, RIGHTARG = i64)
+
+# Each outer operand probe must keep the inner overload and resolve
+# only the selected path on later visits. Repeating both grows exponentially.
+query B nosort
+SELECT CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN CASE WHEN '#18'::band64 ~ 1 THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a' THEN 'a' ELSE 'b' END ~ 'a'
+----
+true
+
+# Reopen and re-resolve persisted SQL under the same host registrations.
+statement ok
+CREATE TABLE checked (id i32 PRIMARY KEY, v band64, CHECK (v ~ 1))
+
+statement ok
+INSERT INTO checked VALUES (1,'#12')
+
+statement error 23514
+INSERT INTO checked VALUES (2,'#20')
+
+# Probing an inner operator must not discard or duplicate its aggregate.
+query BB nosort
+SELECT ('#18'::band64 ~ count(*))::text ~ '^t', '#18'::band64 ~~ count(*) FROM checked
+----
+true
+true
+
+statement ok
+CREATE VIEW by_band AS SELECT id, v ~ 1 AS a, v ~~ 2 AS b FROM checked
+
+query IBB nosort
+SELECT id,a,b FROM by_band
+----
+1
+true
+false
+
+# Each operator can supply an ordinary GiST search strategy. Compare
+# with the underlying function, which has no predicate bound.
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY, v band64)
+
+statement ok
+INSERT INTO b VALUES (1, '#5'), (2, '#12'), (3, '#-3'), (4, '#19'), (5, '#25'), (6, NULL), (7, '#-10'), (8, '#10')
+
+statement ok
+INSERT INTO b SELECT g, band64(g * 7) FROM generate_series(100, 400) AS s(g)
+
+statement ok
+CREATE INDEX b_v ON b USING gist (v band_ops)
+
+query ITTII nosort
+EXPLAIN SELECT id FROM b WHERE v ~ 1
+----
+0
+Filter
+conjuncts=1
+4
+146
+1
+Scan b
+GiST bound: using b_v; touched=2
+4
+138
+
+query I nosort
+SELECT id FROM b WHERE v ~ 1 ORDER BY id
+----
+2
+4
+8
+
+query ITTII nosort
+EXPLAIN SELECT id FROM b WHERE v ~~ 1
+----
+0
+Filter
+conjuncts=1
+4
+146
+1
+Scan b
+GiST bound: using b_v; touched=2
+4
+138
+
+query I nosort
+SELECT id FROM b WHERE v ~~ 1 ORDER BY id
+----
+2
+4
+8
+
+query I nosort
+SELECT id FROM b WHERE band_has(v,1) ORDER BY id
+----
+2
+4
+8
+
+statement ok
+UPDATE b SET v = '#-2' WHERE id = 4
+
+# params: -1
+query I nosort
+SELECT id FROM b WHERE v ~ $1::i64 ORDER BY id
+----
+3
+4
+7
+
+# params: 1
+query I nosort
+SELECT id FROM b WHERE v ~ $1::i64 ORDER BY id
+----
+2
+8
+
+# params: -1
+query I nosort
+SELECT id FROM b WHERE v ~~ $1::i64 ORDER BY id
+----
+3
+4
+7

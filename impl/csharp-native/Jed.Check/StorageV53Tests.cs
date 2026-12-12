@@ -65,12 +65,12 @@ internal static class StorageV53Tests
                     await DatabaseFileTests.Exec(session, "CREATE TABLE marker (id i64 PRIMARY KEY)");
                     await using var changed = await database.PinAsync();
                     var newIndex = changed.Snapshot.Catalog.Tables.Single(table => table.Name == "ranges").Indexes!.Single();
-                    Corpus.Equal(false, oldIndex.Root == newIndex.Root, "unrelated commit rewrites the complete GiST tree");
-                    foreach (var page in newIndex.Gist!.Pages)
+                    Corpus.Equal(oldIndex.Root, newIndex.Root, "unrelated commit retains the GiST root");
+                    foreach (var page in await newIndex.Gist!.PagesAsync(default))
                     {
                         var bytes = await changed.Snapshot.Pager!.ReadPageAsync(page);
-                        Corpus.Equal(unchecked((ushort)changed.Snapshot.Meta.TransactionId), StorageFormat.ParsePage(bytes.Span).Stamp,
-                            "unchanged GiST pages carry the current commit stamp");
+                        Corpus.Equal(unchecked((ushort)old.Snapshot.Meta.TransactionId), StorageFormat.ParsePage(bytes.Span).Stamp,
+                            "retained GiST pages preserve the previous stamp");
                     }
                 }
                 await using var reopened = await Database.OpenFileAsync(path);

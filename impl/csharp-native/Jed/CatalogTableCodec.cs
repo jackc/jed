@@ -4,8 +4,15 @@ internal static class CatalogTableCodec
 {
     // v56: a table definition body (format.md *Table definition entry*). Its
     // name comes from the entry key; roots and the row count are state.
-    internal static CatalogTable Read(string name, ref WireReader reader, TypeDirectory directory)
+    internal static CatalogTable Read(string name, ref WireReader reader, TypeDirectory directory, IReadOnlyDictionary<string, TypeSpec> domains)
     {
+        SqlType KeyType(TypeSpec spec)
+        {
+            for (var depth = 0; spec.Domain is { Element: false } use; depth++)
+                if (depth > 128 || !domains.TryGetValue(use.Name, out spec!))
+                    throw StorageFormat.Corrupt("missing or cyclic domain in index key");
+            return spec.Type;
+        }
         var columnCount = reader.U16();
         var columns = new CatalogColumn[columnCount]; var names = new HashSet<string>(StringComparer.Ordinal);
         for (var i = 0; i < columns.Length; i++)
@@ -27,9 +34,13 @@ internal static class CatalogTableCodec
                 throw StorageFormat.Corrupt("invalid column flags for its type");
             SqlValue? defaultValue = (flags & 4) != 0 ? StoredValues.Decode(ref reader, spec.Type) : (SqlValue?)null;
             var defaultExpression = (flags & 8) != 0 ? reader.String() : null;
+            var generationFlags = generated ? reader.Byte() : 0;
+            if (generationFlags > 1 || generationFlags != 0 && (flags & 1) != 0)
+                throw StorageFormat.Corrupt("invalid generated dependencies");
+            var generationPins = generationFlags == 0 ? null : HostDependencies(ref reader, directory);
             var collation = (flags & 64) != 0 ? Name(ref reader) : null;
             columns[i] = new(columnName, spec, (flags & 2) != 0, defaultValue, generated ? null : defaultExpression,
-                (flags & 16) != 0, (flags & 32) != 0, collation, intervalFields) { Generated = generated ? defaultExpression : null, Virtual = (flags & 1) != 0 };
+                (flags & 16) != 0, (flags & 32) != 0, collation, intervalFields) { Generated = generated ? defaultExpression : null, GeneratedDependencies = generationPins, Virtual = (flags & 1) != 0 };
         }
         var primaryKey = Ordinals(ref reader, columns.Length, allowEmpty: true, distinct: true);
         var checks = new CatalogCheck[reader.U16()];
@@ -52,8 +63,25 @@ internal static class CatalogTableCodec
                 else throw StorageFormat.Corrupt("index column out of bounds");
             }
             var flags = reader.Byte(); var kind = reader.Byte();
-            if ((flags & 192) != 0 || kind > 2 || (kind != 0 && ((flags & 61) != 0 || keys.Any(key => key.Expression is not null))) ||
-                ((flags & 32) != 0 && (flags & 1) == 0) || (kind == 1 && (flags & 2) != 0)) throw StorageFormat.Corrupt("invalid index metadata");
+            if ((flags & 128) != 0 || kind > 2 || kind == 0 && (flags & 64) != 0 ||
+                kind == 1 && ((flags & 63) != 0 || keys.Any(key => key.Expression is not null)) ||
+                kind == 2 && (flags & 49) != 0 || (flags & 32) != 0 && (flags & 1) == 0)
+                throw StorageFormat.Corrupt("invalid index metadata");
+            if (kind == 2)
+            {
+                for (var k = 0; k < keys.Length; k++)
+                {
+                    if (keys[k].Expression is null) continue;
+                    var code = reader.Byte();
+                    if (code is not (17 or TypeDirectory.ScalarCode)) throw StorageFormat.Corrupt("invalid GiST expression type");
+                    var descriptor = directory.ReadRest(ref reader, code, out var interval);
+                    if (TypeDirectory.Typmod(descriptor.Type, descriptor, interval) != -1)
+                        throw StorageFormat.Corrupt("GiST expression with modifier");
+                    try { GistBounds.ValidateType(descriptor.Type); }
+                    catch (SqlException) { throw StorageFormat.Corrupt("unsupported GiST expression result"); }
+                    keys[k] = keys[k] with { GistExpressionType = descriptor };
+                }
+            }
             var predicate = (flags & 2) != 0 ? reader.String() : null;
             var hosts = (flags & 4) != 0 ? HostDependencies(ref reader, directory) : null;
             CatalogTimezoneDependency[]? zones = null; var dynamic = false;
@@ -80,6 +108,21 @@ internal static class CatalogTableCodec
                 }
                 if (!nonzero) throw StorageFormat.Corrupt("redundant default index options");
             }
+            var dependencies = (flags & 64) == 0 ? 0 : reader.U16();
+            if (dependencies > keys.Length || (flags & 64) != 0 && dependencies == 0)
+                throw StorageFormat.Corrupt("invalid operator class count");
+            if (kind is 1 or 2)
+            {
+                for (var k = 0; k < keys.Length; k++)
+                {
+                    var type = keys[k].GistExpressionType?.Type ?? KeyType(columns[keys[k].Column].Type);
+                    if (kind == 2 ? type.Host?.GistOpclass is null : !type.IsHost) continue;
+                    if (dependencies-- <= 0 || ReadReference(ref reader, directory) != type)
+                        throw StorageFormat.Corrupt("invalid operator class dependency");
+                    keys[k] = keys[k] with { Opclass = new(type, Name(ref reader), Name(ref reader), reader.U32()) };
+                }
+                if (dependencies != 0) throw StorageFormat.Corrupt("unused operator class dependency");
+            }
             indexes[i] = new(indexName, keys, kind, 0, (flags & 1) != 0, (flags & 32) != 0, predicate, hosts, zones, dynamic);
         }
         var foreignKeys = new CatalogForeignKey[reader.U16()];
@@ -97,16 +140,23 @@ internal static class CatalogTableCodec
         {
             var exclusionName = Name(ref reader); var indexName = Name(ref reader); var count = reader.U16();
             if (count == 0) throw StorageFormat.Corrupt("exclusion has no elements");
-            var elements = new int[count]; var operators = new byte[count];
+            var elements = new int[count]; var operators = new byte[count]; var symbols = new string?[count];
             for (var e = 0; e < count; e++)
             {
                 elements[e] = reader.U16(); operators[e] = reader.Byte();
-                if (elements[e] >= columnCount || operators[e] > 1) throw StorageFormat.Corrupt("invalid exclusion element");
+                if (elements[e] >= columnCount || operators[e] > 2) throw StorageFormat.Corrupt("invalid exclusion element");
+                if (operators[e] == 2)
+                {
+                    symbols[e] = Name(ref reader);
+                    var type = ReadReference(ref reader, directory);
+                    if (type.Host?.GistOpclass is null || KeyType(columns[elements[e]].Type) != type)
+                        throw StorageFormat.Corrupt("invalid exclusion host operator");
+                }
             }
             var backing = indexes.FirstOrDefault(index => index.Name == indexName);
-            if (backing is null || backing.Unique || backing.Kind == 1 || backing.Kind == 0 && operators.Any(op => op != 1))
+            if (backing is null || backing.Unique || backing.Kind == 1 || backing.Keys.Any(key => key.Expression is not null) || backing.Kind == 0 && operators.Any(op => op != 1))
                 throw StorageFormat.Corrupt("invalid exclusion backing index");
-            exclusions[i] = new(exclusionName, indexName, elements, operators);
+            exclusions[i] = new(exclusionName, indexName, elements, operators, symbols);
         }
         reader.Finish();
         return new(name, columns, primaryKey, 0, 0, checks, indexes, foreignKeys, exclusions);
@@ -158,6 +208,11 @@ internal static class CatalogTableCodec
             directory.Write(writer, column.Type, column.IntervalFields, (byte)flags);
             if (column.Default is { } value) writer.Bytes(StoredValues.Encode(value));
             if ((column.DefaultExpression ?? column.Generated) is { } expression) writer.String(expression);
+            if (column.Generated is not null)
+            {
+                writer.Byte((byte)(column.GeneratedDependencies is null ? 0 : 1));
+                if (column.GeneratedDependencies is { } hosts) HostDependencies(writer, hosts, directory);
+            }
             if (column.Collation is { } collation) writer.String(collation);
         }
         Ordinals(writer, table.PrimaryKey);
@@ -176,9 +231,13 @@ internal static class CatalogTableCodec
                 if (key.Expression is { } expression) { writer.U16(ushort.MaxValue); writer.String(expression); }
                 else Count(writer, key.Column);
             }
-            var flags = (index.Unique ? 1 : 0) | (index.Predicate is not null ? 2 : 0) | ((index.HostDependencies?.Length ?? 0) > 0 ? 4 : 0) |
+            var opclasses = index.Keys.Select(key => key.Opclass).OfType<CatalogOpclass>().ToArray();
+            var flags = (opclasses.Length == 0 ? 0 : 64) | (index.Unique ? 1 : 0) | (index.Predicate is not null ? 2 : 0) | ((index.HostDependencies?.Length ?? 0) > 0 ? 4 : 0) |
                 (index.TimezoneDependencies is not null ? 8 : 0) | (index.Keys.Any(key => key.Options != 0) ? 16 : 0) | (index.IsConstraint ? 32 : 0);
             writer.Byte((byte)flags); writer.Byte(index.Kind);
+            if (index.Kind == 2)
+                foreach (var key in index.Keys)
+                    if (key.GistExpressionType is { } descriptor) directory.Write(writer, descriptor, 0);
             if (index.Predicate is { } predicate) writer.String(predicate);
             if ((flags & 4) != 0) HostDependencies(writer, index.HostDependencies!, directory);
             if (index.TimezoneDependencies is { } zones)
@@ -188,6 +247,15 @@ internal static class CatalogTableCodec
                 { writer.String(zone.Name); writer.String(zone.Version); writer.U32(zone.Checksum); }
             }
             if ((flags & 16) != 0) foreach (var key in index.Keys) writer.Byte(key.Options);
+            if (opclasses.Length != 0)
+            {
+                Count(writer, opclasses.Length);
+                foreach (var opclass in opclasses)
+                {
+                    directory.WriteScalar(writer, opclass.Type, -1);
+                    writer.String(opclass.Name); writer.String(opclass.Component); writer.U32(opclass.Version);
+                }
+            }
         }
         var foreignKeys = (table.ForeignKeys ?? []).OrderBy(key => key.Name, Utf8NameComparer.Instance).ToArray(); Count(writer, foreignKeys.Length);
         foreach (var foreign in foreignKeys)
@@ -199,7 +267,15 @@ internal static class CatalogTableCodec
         foreach (var exclusion in exclusions)
         {
             writer.String(exclusion.Name); writer.String(exclusion.Index); Count(writer, exclusion.Columns.Length);
-            for (var i = 0; i < exclusion.Columns.Length; i++) { Count(writer, exclusion.Columns[i]); writer.Byte(exclusion.Operators[i]); }
+            for (var i = 0; i < exclusion.Columns.Length; i++)
+            {
+                Count(writer, exclusion.Columns[i]); writer.Byte(exclusion.Operators[i]);
+                if (exclusion.Operators[i] == 2)
+                {
+                    writer.String(exclusion.Symbols![i]!);
+                    directory.WriteScalar(writer, table.Columns[exclusion.Columns[i]].Type.Type, -1);
+                }
+            }
         }
         return writer.ToArray();
     }
@@ -210,37 +286,67 @@ internal static class CatalogTableCodec
         writer.Bytes(tag);
     }
 
-    // v74: a dependency's argument and result are type references, code 26 with typmod -1.
-    private static CatalogHostDependency[] HostDependencies(ref WireReader reader, TypeDirectory directory)
+    private static SqlType ReadReference(ref WireReader reader, TypeDirectory directory)
+    {
+        if (reader.Byte() != TypeDirectory.ScalarCode) throw StorageFormat.Corrupt("invalid dependency type");
+        var (type, typmod) = directory.ReadScalar(ref reader);
+        if (typmod != -1) throw StorageFormat.Corrupt("typmod in dependency type");
+        return type;
+    }
+
+    // v91. A role records how a particular signature entered the expression.
+    internal static CatalogHostDependency[] HostDependencies(ref WireReader reader, TypeDirectory directory)
     {
         var entries = new CatalogHostDependency[reader.U16()];
         if (entries.Length == 0) throw StorageFormat.Corrupt("empty host dependency list");
-        SqlType Signature(ref WireReader input)
-        {
-            if (input.Byte() != TypeDirectory.ScalarCode) throw StorageFormat.Corrupt("invalid host dependency type");
-            var (type, typmod) = directory.ReadScalar(ref input);
-            if (typmod != -1) throw StorageFormat.Corrupt("typmod in a host dependency signature");
-            return type;
-        }
         for (var i = 0; i < entries.Length; i++)
         {
             var name = Name(ref reader); var arguments = new SqlType[reader.U16()];
-            for (var a = 0; a < arguments.Length; a++) arguments[a] = Signature(ref reader);
-            var result = Signature(ref reader);
-            var component = Name(ref reader); var version = reader.U32();
-            entries[i] = new(name, arguments, result, component, version);
+            var spellings = new string?[arguments.Length + 1];
+            SqlType Signature(ref WireReader input, int position)
+            {
+                var code = input.Byte();
+                if (code == 27) { spellings[position] = Name(ref input); return SqlType.Unknown; }
+                if (code != TypeDirectory.ScalarCode) throw StorageFormat.Corrupt("invalid host dependency type");
+                var (type, typmod) = directory.ReadScalar(ref input);
+                if (typmod != -1) throw StorageFormat.Corrupt("typmod in dependency type");
+                return type;
+            }
+            for (var a = 0; a < arguments.Length; a++) arguments[a] = Signature(ref reader, a);
+            var result = Signature(ref reader, arguments.Length);
+            var component = Name(ref reader); var version = reader.U32(); var origin = reader.Byte();
+            if (origin > 1 || origin == 1 && spellings.Any(slot => slot is null)) throw StorageFormat.Corrupt("invalid binding origin or signature");
+            var roles = new string[reader.U16()];
+            if (roles.Length == 0) throw StorageFormat.Corrupt("empty binding role list");
+            for (var r = 0; r < roles.Length; r++)
+            {
+                var role = reader.String();
+                if (role is not ("" or "::") && !Lexer.OperatorSymbol(role) ||
+                    r > 0 && Utf8NameComparer.Instance.Compare(roles[r - 1], role) >= 0)
+                    throw StorageFormat.Corrupt("invalid binding role");
+                roles[r] = role;
+            }
+            entries[i] = new(name, arguments, result, component, version)
+                { SqlDefinition = origin == 1, Roles = roles, Spellings = spellings.Any(slot => slot is not null) ? spellings : null };
             if (i > 0 && Jed.HostDependencies.Order.Instance.Compare(entries[i - 1], entries[i]) >= 0) throw StorageFormat.Corrupt("unordered host dependencies");
         }
         return entries;
     }
-    private static void HostDependencies(WireWriter writer, CatalogHostDependency[] entries, TypeDirectory directory)
+    internal static void HostDependencies(WireWriter writer, CatalogHostDependency[] entries, TypeDirectory directory)
     {
         Count(writer, entries.Length);
         foreach (var dependency in entries.OrderBy(entry => entry, Jed.HostDependencies.Order.Instance))
         {
             writer.String(dependency.Name); Count(writer, dependency.Arguments.Length);
-            foreach (var argument in dependency.Arguments) directory.WriteScalar(writer, argument, -1);
-            directory.WriteScalar(writer, dependency.Result, -1); writer.String(dependency.Component); writer.U32(dependency.Version);
+            var position = 0;
+            foreach (var type in dependency.Arguments.Append(dependency.Result))
+            {
+                if (dependency.Spellings?[position++] is { } spelling) { writer.Byte(27); writer.String(spelling); }
+                else directory.WriteScalar(writer, type, -1);
+            }
+            writer.String(dependency.Component); writer.U32(dependency.Version);
+            writer.Byte((byte)(dependency.SqlDefinition ? 1 : 0)); Count(writer, dependency.Roles.Length);
+            foreach (var role in dependency.Roles) writer.String(role);
         }
     }
     private static int[] Ordinals(ref WireReader reader, int columns, bool allowEmpty, bool distinct)

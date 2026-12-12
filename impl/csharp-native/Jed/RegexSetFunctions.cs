@@ -7,7 +7,7 @@ internal static class RegexSetFunctions
     internal static Resolved Resolve(Expression expression)
     {
         if (expression.Args.Length is not (2 or 3)) throw new SqlException(SqlStates.UndefinedFunction, "invalid regex set function arguments");
-        var args = expression.Args.Select(argument => Jed.Resolve.Expr(argument, SqlType.Text)).ToArray();
+        var args = expression.Args.Select(argument => Jed.Resolve.TextSlot(Jed.Resolve.Expr(argument, SqlType.Text))).ToArray();
         if (args.Any(argument => argument.Type != SqlType.Text)) throw new SqlException(SqlStates.UndefinedFunction, "regex set function requires text");
         var type = expression.Text == "regexp_matches" ? SqlType.Array(SqlType.Text) : SqlType.Text;
         var function = new FunctionFact(expression.Text, [], type.Name(), "propagates", 1, false, [], []);

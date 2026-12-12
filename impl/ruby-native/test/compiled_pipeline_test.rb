@@ -332,7 +332,7 @@ module NativeCompiledPipelineTests
     writer.execute('CREATE TABLE pipeline_t(id i16 PRIMARY KEY, v i16, flag boolean)')
     writer.execute('INSERT INTO pipeline_t VALUES(1,7,TRUE)')
     fresh = reader.query_prepared(statement, 1)
-    assert(fresh.rows == [[2, 8]] && fresh.column_types == %w[i16 i16], 'fused plan retained replaced schema')
+    assert(fresh.rows == [[2, 8]] && fresh.column_types == %w[i16 i32], "fused plan retained replaced schema: #{fresh.column_types.inspect}")
     assert(old.rows.first == [2, 31] && old.column_types == %w[i64 i64], 'fused cursor lost old schema')
     reader.close
     writer.close

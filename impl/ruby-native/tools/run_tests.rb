@@ -8,6 +8,12 @@ require_relative 'bounded_process'
 # must not change another test's semantics or resource allowance.
 failures = []
 paths = Dir[File.expand_path('../test/*_test.rb', __dir__)].sort
+if ENV['JED_NATIVE_TEST_FILES']
+  selected = ENV.fetch('JED_NATIVE_TEST_FILES').split(',')
+  paths.select! { |path| selected.include?(File.basename(path)) }
+  missing = selected - paths.map { |path| File.basename(path) }
+  abort "unknown Ruby test files: #{missing.join(', ')}" if paths.empty? || missing.any?
+end
 paths.each do |path|
   result = JedNativeTools::BoundedProcess.run([RbConfig.ruby, path],
     timeout: ENV.fetch('JED_NATIVE_TIMEOUT', '180'),

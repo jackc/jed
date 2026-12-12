@@ -12,10 +12,16 @@ internal sealed partial class StorageTree
     internal StorageTree WithPendingTracking(bool enabled)
     {
         if (trackPending == enabled) return this;
-        return new(pager, schema, root, pageCount, retired) { pendingSizes = enabled ? pendingSizes : null, trackPending = enabled, PendingBytes = PendingBytes };
+        return GistTree.CopyAttachment(this, new(pager, schema, root, pageCount, retired)
+            { pendingSizes = enabled ? pendingSizes : null, trackPending = enabled, PendingBytes = PendingBytes });
     }
+    // The GiST tree stores keys in its own nodes. This small staging tree carries
+    // newly written keys for pending-memory accounting and initial bulk builds.
+    internal StorageTree ForkGistStaging() => new(pager, schema, root, pageCount, retired)
+        { trackPending = trackPending, pendingSizes = pendingSizes, PendingBytes = PendingBytes };
     internal StorageTree CommittedResidentCopy() => new(pager, schema, root, pageCount, []);
-    internal StorageTree ForgetPendingKeys() => new(pager, schema, root, pageCount, retired) { trackPending = trackPending, PendingBytes = PendingBytes };
+    internal StorageTree ForgetPendingKeys() => GistTree.CopyAttachment(this, new(pager, schema, root, pageCount, retired)
+        { trackPending = trackPending, PendingBytes = PendingBytes });
     private StorageTree Written(StorageTree result, StorageRecord record)
     {
         long bytes = record.Key.Length;

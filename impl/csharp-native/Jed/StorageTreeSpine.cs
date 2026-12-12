@@ -51,7 +51,7 @@ internal sealed partial class StorageTree
             for (var i = 0; i < indexes.Length; i++)
             {
                 var index = indexes[i];
-                if (index.Kind == 2) indexes[i] = index with { Gist = await GistTree.LoadAsync(pager, table, index, meta, token).ConfigureAwait(false) };
+                if (index.Kind == 2) indexes[i] = index with { Gist = GistTree.Open(pager, table, index, meta.PageCount) };
                 else if (index.Kind is 0 or 1)
                     indexes[i] = index with { Shape = await new StorageTree(pager, new([]), index.Root, meta.PageCount, index.RootTag).ValidateSpineAsync(token, meta.Remap).ConfigureAwait(false) };
             }

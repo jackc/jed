@@ -11,7 +11,13 @@ import java.util.HashMap;
 
 /** Syntax only: no value evaluation or host-dependent coercion during parsing. */
 final class SqlParser {
-    sealed interface Statement permits Analyze, Merge, Reindex, CreateSequence, AlterSequence, DropSequence, Select, Values, CreateTable, DropTable, CreateView, DropView, CreateType, DropType, CreateEnum, AlterType, Insert, Update, Delete, Transaction, CreateIndex, DropIndex, AlterTable, Explain, SetOperation, QueryTail, With, RefreshMatview, CreateDomain, AlterDomain, DropDomain {}
+    sealed interface Statement permits CreateFunction, DropFunction, RenameFunction, Analyze, Merge, Reindex, CreateSequence, AlterSequence, DropSequence, Select, Values, CreateTable, DropTable, CreateView, DropView, CreateType, DropType, CreateEnum, AlterType, Insert, Update, Delete, Transaction, CreateIndex, DropIndex, AlterTable, Explain, SetOperation, QueryTail, With, RefreshMatview, CreateDomain, AlterDomain, DropDomain {}
+    record FunctionParameter(String name, TypeName type, StoredExpression defaultValue, boolean variadic) {}
+    record FunctionTarget(String name, List<FunctionParameter> parameters) {}
+    record CreateFunction(String name, List<FunctionParameter> parameters, TypeName result, int form, String kernel, boolean replace,
+                          String volatility, Boolean strict, Boolean leakproof, boolean cost) implements Statement {}
+    record DropFunction(List<FunctionTarget> targets, boolean ifExists, boolean cascade) implements Statement {}
+    record RenameFunction(FunctionTarget target, String name) implements Statement {}
     record Analyze(Name table, List<String> columns) implements Statement { Analyze { columns = List.copyOf(columns); } }
     sealed interface Expr permits Extrema, JsonSql, Window, ColumnSlot, Literal, Name, Parameter, Unary, Binary, Cast, Call, Conditional, Star, Default, StoredValue, StoredExpression, UnparsedExpression, Subquery, Exists, In, Between, Quantified, ArrayConstructor, RowConstructor, Access, Field, Collate, NamedArgument, Assigned {}
     /** A virtual generated column's coerced expansion (generated-columns.md §5.2): {@code value} assigned to {@code type}. Never parsed. */
@@ -40,7 +46,10 @@ final class SqlParser {
     record UnparsedExpression(String text, String detail) implements Expr {
         UnparsedExpression(String text) { this(text, "stored expression"); }
     }
-    record StoredExpression(String text, Expr expression, int position) implements Expr {
+    record StoredExpression(String text, Expr expression, int position, List<HostDependencies.Dependency> dependencies) implements Expr {
+        StoredExpression { dependencies = List.copyOf(dependencies); }
+        StoredExpression(String text, Expr expression, int position) { this(text, expression, position, List.of()); }
+        StoredExpression withDependencies(List<HostDependencies.Dependency> deps) { return new StoredExpression(text, expression, position, deps); }
         StoredExpression(String text, Expr expression) { this(text, expression, -1); }
     }
     record ColumnSlot(int index) implements Expr {}
@@ -132,7 +141,7 @@ final class SqlParser {
     record Values(List<List<Expr>> rows, List<Order> order, Expr limit, Expr offset) implements Statement {
         Values { rows = rows.stream().map(List::copyOf).toList(); order = List.copyOf(order); }
     }
-    record ExcludeElement(Expr expression, String operator) {}
+    record ExcludeElement(Expr expression, String opclass, String operator) {}
     record Constraint(String kind, String name, List<String> columns, Expr expression,
                       Name reference, List<String> referenceColumns, String onDelete, String onUpdate, boolean matchFull, String method, List<ExcludeElement> excludeElements) {
         Constraint(String kind, String name, List<String> columns, Expr expression, Name reference, List<String> referenceColumns, String onDelete, String onUpdate, boolean matchFull) { this(kind, name, columns, expression, reference, referenceColumns, onDelete, onUpdate, matchFull, null, List.of()); }
@@ -665,7 +674,9 @@ final class SqlParser {
             if (take("(")) {
                 if (table.parts().size() != 1) throw syntax("table-function name must be unqualified");
                 List<Expr> args = new ArrayList<>();
-                if (!take(")")) {
+                boolean star = take("*");
+                if (star) expect(")");
+                else if (!take(")")) {
                     do {
                         if (is("*") || is("distinct") || is("all")) throw syntax("invalid table-function argument");
                         if ((peek().kind() == Lexer.Kind.WORD || peek().kind() == Lexer.Kind.NAME) && ahead(1, "=>")) {
@@ -692,7 +703,7 @@ final class SqlParser {
                     }
                     expect(")");
                 }
-                return new TableFunction(new Call(table.parts().getFirst(), args), alias, columns, definitions, lateral);
+                return new TableFunction(new Call(table.parts().getFirst(), args, false, star, List.of(), null), alias, columns, definitions, lateral);
             }
             if (lateral) throw syntax("LATERAL requires a query or table function");
             String alias = sourceAlias();
@@ -757,7 +768,8 @@ final class SqlParser {
         boolean recursive = take("recursive");
         if (take("view")) return createView(temporary, replace, recursive);
         if (recursive) throw syntax("expected VIEW after RECURSIVE");
-        if (replace) throw syntax("expected VIEW after OR REPLACE");
+        if (!temporary && take("function")) return createFunction(replace);
+        if (replace) throw syntax("expected VIEW or FUNCTION after OR REPLACE");
         if (take("table")) return createTable(temporary);
         if (temporary) throw syntax("expected TABLE after TEMP");
         if (take("sequence")) { boolean exists = ifNotExists(); Name name = name(); return new CreateSequence(name, exists, sequenceOptions(false)); }
@@ -786,6 +798,80 @@ final class SqlParser {
         String definition = SqlTokens.render(tokens.subList(start, at)); boolean withData = true;
         if (take("with")) { withData = !take("no"); expect("data"); }
         return new CreateView(name, false, false, ifNotExists, columns, query, definition, 0, List.of(), true, withData);
+    }
+    private List<FunctionParameter> functionParameters() {
+        expect("(");
+        List<FunctionParameter> parameters = new ArrayList<>();
+        if (!take(")")) {
+            do {
+                if (take("out") || take("inout")) throw new SqlException("0A000", "output parameters are not supported");
+                take("in");
+                boolean variadic = take("variadic");
+                int start = at;
+                TypeName type = typeName();
+                String name = null;
+                if (!is(")") && !is(",") && !is("default") && !is("=")) {
+                    at = start;
+                    name = identifier();
+                    type = typeName();
+                }
+                StoredExpression value = take("default") || take("=") ? storedExpression() : null;
+                parameters.add(new FunctionParameter(name, type, value, variadic));
+            } while (take(","));
+            expect(")");
+        }
+        return List.copyOf(parameters);
+    }
+    private Statement createFunction(boolean replace) {
+        String name = identifier();
+        List<FunctionParameter> parameters = functionParameters();
+        String kernel = null, volatility = null;
+        Boolean strict = null, leakproof = null;
+        boolean language = false, cost = false;
+        TypeName result = null;
+        int form = 0;
+        if (is("returns") && !ahead(1, "null")) {
+            at++;
+            if (take("setof")) form = 1;
+            if (is("table")) throw new SqlException("0A000", "table functions are not supported");
+            result = typeName();
+        }
+        while (true) {
+            if (take("language")) {
+                if (language || !take("internal")) throw syntax("expected LANGUAGE internal");
+                language = true;
+            } else if (take("as")) {
+                if (kernel != null) throw syntax("duplicate function body");
+                kernel = stringLiteral();
+            } else if (is("immutable") || is("stable") || is("volatile")) {
+                if (volatility != null) throw syntax("duplicate function volatility");
+                volatility = identifier();
+            } else if (is("returns") || is("strict") || is("called")) {
+                if (strict != null) throw syntax("duplicate null-input option");
+                strict = !take("called");
+                if (!take("strict")) {
+                    if (strict) { expect("returns"); expect("null"); }
+                    expect("on"); expect("null"); expect("input");
+                }
+            } else if (is("not") || is("leakproof")) {
+                if (leakproof != null) throw syntax("duplicate leakproof option");
+                leakproof = !take("not"); expect("leakproof");
+            } else if (take("cost")) {
+                if (cost) throw syntax("duplicate function cost");
+                typeNumber(); cost = true;
+            } else if (take("window")) {
+                if (form != 0) throw syntax("invalid WINDOW option");
+                form = 3;
+            } else if (take("security")) throw new SqlException("0A000", "function security options are not supported");
+            else if (is("return")) throw syntax("SQL function bodies are not supported");
+            else break;
+        }
+        if (!language || kernel == null || result == null) throw new SqlException("42P13", "function requires result, language and body");
+        return new CreateFunction(name, parameters, result, form, kernel, replace, volatility, strict, leakproof, cost);
+    }
+    private FunctionTarget functionTarget() {
+        String name = identifier();
+        return new FunctionTarget(name, is("(") ? functionParameters() : null);
     }
     private CreateDomain createDomain() {
         Name name = name(); take("as"); TypeName base = typeName();
@@ -992,9 +1078,12 @@ final class SqlParser {
             if (column != null) throw syntax("EXCLUDE must be a table constraint");
             String method = take("using") ? identifier() : "btree";
             List<ExcludeElement> elements = new ArrayList<>(); expect("(");
-            do { Expr expression = storedExpression(); expect("with"); String operator = peek().text(); at++;
-                if (!List.of("&&", "=", "<>", "<", ">", "<=", ">=", "@>", "<@", "<<", ">>", "&<", "&>", "-|-").contains(operator)) throw syntax("expected exclusion operator");
-                elements.add(new ExcludeElement(expression, operator));
+            do {
+                Expr expression = storedExpression();
+                String opclass = is("with") ? null : identifier();
+                expect("with"); String operator = peek().text(); at++;
+                if (!Lexer.operatorSymbol(operator)) throw syntax("expected exclusion operator");
+                elements.add(new ExcludeElement(expression, opclass, operator));
             } while (take(",")); expect(")");
             Expr predicate = null; if (take("where")) { expect("("); predicate = storedExpression(); expect(")"); }
             return new Constraint("exclude", name, List.of(), predicate, null, List.of(), null, null, false, method, elements);
@@ -1036,6 +1125,14 @@ final class SqlParser {
         expect("default"); return "set_default";
     }
     private Statement drop() {
+        if (take("function")) {
+            boolean exists = ifExists();
+            List<FunctionTarget> targets = new ArrayList<>();
+            do { targets.add(functionTarget()); } while (take(","));
+            boolean cascade = take("cascade");
+            if (!cascade) take("restrict");
+            return new DropFunction(List.copyOf(targets), exists, cascade);
+        }
         if (take("domain")) {
             boolean exists = ifExists(); List<Name> names = new ArrayList<>();
             do { names.add(name()); } while (take(","));
@@ -1211,6 +1308,12 @@ final class SqlParser {
     }
     private String stringLiteral() { if (peek().kind() != Lexer.Kind.STRING) throw syntax("expected a string literal"); return tokens.get(at++).text(); }
     private Statement alter() {
+        if (take("function")) {
+            FunctionTarget target = functionTarget();
+            if (is("set")) throw new SqlException("0A000", "function schema changes are not supported");
+            expect("rename"); expect("to");
+            return new RenameFunction(target, identifier());
+        }
         if (take("domain")) return alterDomain();
         if (take("type")) {
             Name name = name();
@@ -1444,6 +1547,10 @@ final class SqlParser {
             return new Unary(op, operand);
         }
         if (take("not")) return new Unary("not", expression(30));
+        if (token.kind() == Lexer.Kind.SYMBOL && prefixOperator(token.text())) {
+            at++;
+            return new Unary(token.text(), expression(PRECEDENCE.get("||") + 1));
+        }
         if (take("cast")) {
             expect("("); Expr value = expression(0); expect("as"); TypeName type = typeName(); expect(")");
             return new Cast(value, type);
@@ -1586,7 +1693,7 @@ final class SqlParser {
                 }
                 boolean withinGroup = take("within");
                 if (withinGroup) {
-                    if (distinct || star || !order.isEmpty()) throw syntax("invalid WITHIN GROUP aggregate syntax");
+                    if (distinct || !order.isEmpty()) throw syntax("invalid WITHIN GROUP aggregate syntax");
                     expect("group"); expect("("); expect("order"); expect("by");
                     do {
                         Expr key = expression(0); boolean descending = take("desc"); if (!descending) take("asc");
@@ -1651,7 +1758,7 @@ final class SqlParser {
             tokens.set(index, new Lexer.Token(Lexer.Kind.NAME, newName, old.start()));
         }
         String text = SqlTokens.render(tokens.subList(1, tokens.size() - 1));
-        return new StoredExpression(text, new SqlParser("SELECT " + text).parse().items().getFirst().expression());
+        return new StoredExpression(text, new SqlParser("SELECT " + text).parse().items().getFirst().expression()).withDependencies(stored.dependencies());
     }
 
     private ArrayConstructor array() {
@@ -1705,8 +1812,17 @@ final class SqlParser {
         TypeName result = new TypeName(name, precision, scale, 0, 0, modifiers);
         if (name.equals("interval")) result = intervalQualifier(result);
         int dimensions = 0;
-        while (take("[")) { if (!is("]")) typeNumber(); expect("]"); dimensions++; }
+        if (take("array")) {
+            dimensions = 1;
+            if (take("[")) { arrayBound(); expect("]"); }
+        } else while (take("[")) { if (!is("]")) arrayBound(); expect("]"); dimensions++; }
         return new TypeName(name, result.precision(), result.scale(), dimensions, result.intervalFields(), result.modifiers());
+    }
+    // A declared length is documentation only (array.md §1).
+    private void arrayBound() {
+        if (peek().kind() != Lexer.Kind.INTEGER) throw syntax("expected unsigned array size");
+        try { Integer.parseInt(tokens.get(at++).text()); }
+        catch (NumberFormatException e) { throw syntax("array size out of range"); }
     }
     private JsonTable jsonTable() {
         expect("json_table"); expect("("); Expr context = expression(0); expect(","); String path = jsonPathLiteral();
@@ -1834,14 +1950,23 @@ final class SqlParser {
         for (OperatorCatalog.Fact fact : OperatorCatalog.FACTS) {
             if (fact.arity() == 2) values.put(fact.symbol().isEmpty() ? fact.name() : fact.symbol(), fact.precedence());
         }
-        for (String name : List.of("->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@", "<<=", ">>=")) values.put(name, values.get("||"));
+        for (String name : List.of("->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@")) values.put(name, values.get("||"));
         int compare = values.get("=");
         for (String name : List.of("!=", "is", "in", "between", "similar", "!~", "!~*")) values.put(name, compare);
         return Map.copyOf(values);
     }
     private static int precedence(Lexer.Token token) {
         if (token.kind() != Lexer.Kind.WORD && token.kind() != Lexer.Kind.SYMBOL) return -1;
-        return PRECEDENCE.getOrDefault(token.text(), -1);
+        Integer rank = PRECEDENCE.get(token.text());
+        if (rank != null) return rank;
+        if (token.kind() != Lexer.Kind.SYMBOL || !Lexer.operatorSymbol(token.text())) return -1;
+        return token.is("^") ? 53 : PRECEDENCE.get("||");
+    }
+    static boolean genericOperator(String op) {
+        return !PRECEDENCE.containsKey(op) && Lexer.operatorSymbol(op);
+    }
+    static boolean prefixOperator(String op) {
+        return Lexer.operatorSymbol(op) && !isComparison(op) && !List.of("+", "-", "*", "/", "%", "^").contains(op);
     }
 
     private StoredExpression storedExpression() {
@@ -1892,6 +2017,8 @@ final class SqlParser {
                 case Join x -> new Object[] {x.left, x.right, x.on}; case Derived x -> new Object[] {x.query};
                 case TableFunction x -> new Object[] {x.call}; case Grouped x -> new Object[] {x.source};
                 case Constraint x -> new Object[] {x.expression}; case Column x -> new Object[] {x.constraints};
+                case CreateFunction x -> new Object[] {x.parameters};
+                case FunctionParameter x -> new Object[] {x.defaultValue};
                 case CreateSequence x -> new Object[0];
                 case AlterSequence x -> new Object[0];
                 case DropSequence x -> new Object[0];

@@ -3,8 +3,7 @@
 Authorized 2026-11-14. This charter records the maintainer's approval of all
 seven recommendations in the Java readiness investigation, including local
 toolchain/dependency setup, parallel implementation and independent review.
-The frozen experiment is **complete and remains experimental**. All 42 correctness
-gates pass on source
+The original experiment completed all 42 correctness gates on source
 `419675aa4fa4b2afeaa9a645d6ebc3e68e38579e77858bb1816e12dd2848c5fc`.
 Matched measurements cover 24 workloads, five actors and three process repeats,
 plus separate Java memory probes. Shared-host load and bounded warmup limit the
@@ -48,14 +47,66 @@ Benchmarks were not rerun. The experiment stays frozen and opt-in.
 A follow-up refresh to `6788ec9b6` (two commits) ported 756a8a587: flat `ARRAY[…]` elements unify by COALESCE's rule, and an f32 element or COALESCE argument beside an f64 pays the ordinary widening cast. All three SQL inventories and all 14
 acceptance gates pass again at that pin.
 
+**Partial refresh, 2026-12-12.** The first v91 pass targeted master
+`690fcb62e06ab32b0347fc5676ea62e0fdcd48f7`, format v91. It regenerates the shared
+catalogs and carries the new format through the catalog tree, type directory,
+dependency records, index keys and fixed-width decimal slots. The stable host
+checks reproduce all 111 shared images. GiST reads pages on demand, meters
+descent, copies edited paths, preserves clean references and writes full images
+for rekey. Expression keys, named GiST classes, host exclusion operators and GIN
+registrations have targeted corpus coverage. The refresh also covers operator
+tokenization, integer literal typing, numeric coercions, interval scaling,
+constant folding and stored-expression checks.
+
+Java reads and preserves catalog groups 11–14. It supports transactional
+`CREATE [OR REPLACE] FUNCTION`, rename and drop for a subset of
+[`LANGUAGE internal` functions](builtin-registration.md). Calls bind
+concrete signatures to built-in scalar kernels using generated kernel facts,
+including named arguments, defaults and domain checks. The catalog retains
+the selected overload through writes and REINDEX. Planning and ON CONFLICT
+inference reject an expression index when a new overload changes the binding.
+
+**Incremental refresh, 2026-12-12.** An intermediate Java 25 target was master
+`f4763153c999cbf232d3f099ed47c95278fa9274`, still format v91. Character length
+checks follow [ALTER without USING](alter.md) and [record input](composite.md)
+for scalars and arrays. [View dependencies](views.md) use the current scalar
+overload on DROP FUNCTION. The combined view overload suite remains blocked
+on SQL aggregate and operator definitions.
+
+**Current target, 2026-12-12.** Java 25 targets master
+`75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`, format v91. Stored
+[JSONPath](jsonpath.md) bodies are checked for syntax and depth at decode,
+with the original bytes preserved and evaluation charged separately. This
+pass covers scalar FROM calls, ARRAY subqueries and size annotations, record
+comparisons, enum labels in row comparisons, domain cast collations and the
+user-defined kinds in `jed_types`. Window functions check arity before
+requiring OVER, and WITHIN GROUP includes order keys during overload
+resolution. Of 22 changed SQL files, 14 passed in
+both memory and plain file mode. Outstanding differences include domain
+outputs and record declarations, ordered DISTINCT ON limits and sharing a
+name between host scalar and aggregate functions at disjoint arities.
+The complete 1,055-file inventory has not been rerun.
+
+The SQL and host surface remains incomplete. Java lacks SQL-defined aggregate,
+operator and cast DDL and execution. Function definitions still lack host
+kernel adapters, polymorphic and variadic signatures, set and window results,
+and some coercion, overload and dependency cases. The Java resolver limits
+nested defaults to 32 levels and 4,096 expansions per statement meter.
+Its host API still lacks parts of the newer polymorphic,
+kernel, aggregate, ordered-set, window, set-returning, context and typmod
+registrations. Planner gaps include host predicate and nearest-neighbor GiST
+paths, operator facts and host join estimates. Some host coercion,
+error and cost cases still differ. The integrity check remains absent.
+See [the dated verification results](../../impl/java-native/VERIFICATION.md)
+for the SQL inventory and untested modes. The earlier acceptance and timing
+results apply only to their recorded revisions.
+
 ## Baseline and lifecycle
 
-`impl/java-native` is an independent handwritten Java engine targeting the
-supported-core specification at `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, format
-v75 (originally `3e5962f9affc06c768df1688765162a65a893848`, format v53, refreshed
-2026-12-01 and 2026-12-08). The language-neutral specification and corpus are canonical; existing
-cores provide implementation patterns, not authority. The target is full
-implemented baseline parity, not a scalar or in-memory subset.
+`impl/java-native` is an independent handwritten Java engine. Its current
+specification target is the v91 revision above. The last full stable acceptance
+was at `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, format v75. The language-neutral
+specification and corpus are canonical. Full baseline parity remains the goal.
 
 Only explicit `java-native:*` mise tasks install, build, generate, verify or
 benchmark Java. Default setup, tests and CI do not depend on Java. The scope is

@@ -10,8 +10,10 @@ internal sealed record Resolved(string Op, SqlType Type, SqlValue Constant, Reso
     internal bool HostCast { get; init; }
     // extensibility.md §4.2.2: the symbol a "host" call was resolved from, when it is an operator.
     internal string? HostOperator { get; init; }
+    internal HostOperator? OperatorFacts { get; init; }
     // host-types.md §2.5: the typmod of a host-typed column reference or typmod cast.
     internal int? HostTypmod { get; init; }
+    internal bool ArrayOperator { get; init; }
     internal bool NeedsAsync { get; init; } = Op is "column" or "outer" or "correlated" or "in_correlated" or "quantified_correlated" or "in_init" or "quantified_init" || Args.Any(argument => argument.NeedsAsync);
 }
 internal sealed record Projection(Resolved Expression, string Name);
@@ -49,7 +51,7 @@ internal static partial class Resolve
     private static Resolved Node(string op, SqlType type, params Resolved[] args) => new(op, type, default, args);
     private static bool BareLeaves(Expression expression) => expression.Op is not ("array" or "row") ||
         expression.Args.All(arg => arg.Op is "integer" or "decimal" or "text" or "null" or "parameter" || arg.Op is "array" or "row" && BareLeaves(arg));
-    private static bool Adaptable(Expression expression) => expression.Op is "integer" or "decimal" or "text" or "null" or "array" or "row" or "parameter";
+    internal static bool Adaptable(Expression expression) => expression.Op is "integer" or "decimal" or "text" or "null" or "array" or "row" or "parameter";
 
     internal static SelectPlan Select(SelectSyntax syntax, BoundColumn[]? columns = null)
     {
@@ -180,6 +182,15 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             CaptureOuter(binding);
             return expression with { Op = "bound", Binding = binding };
         }
+        // Missing generic operators are diagnosed after their own operands
+        // bind, before binding the next operand of a lower-precedence operator.
+        if (expression.Op == "prefix" || Lexer.GenericOperator(expression.Op))
+        {
+            var bound = expression with { Args = expression.Args.Select(arg => Bind(arg, columns)).ToArray() };
+            if (expression.Context?.Environment?.Hosts.Operators.Any(op => op.Symbol == (expression.Op == "prefix" ? expression.Text : expression.Op)) != true)
+                _ = Expr(bound);
+            return bound;
+        }
         return expression with { Args = expression.Args.Select(arg => Bind(arg, columns)).ToArray(), Predicate = expression.Predicate is null ? null : Bind(expression.Predicate, columns), AggregateOrder = expression.AggregateOrder?.Select(order => order with { Expression = Bind(order.Expression, columns) }).ToArray() };
     }
     private static void CaptureOuter(Resolved expression)
@@ -224,7 +235,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             case "parameter": return expression.Parameter?.Resolve(hint) ?? throw new SqlException(SqlStates.UndefinedParameter, "unbound parameter");
             case "at_time_zone":
             {
-                var source = Expr(expression.Args[0]); var zone = Expr(expression.Args[1], SqlType.Text);
+                var source = Expr(expression.Args[0]); var zone = TextSlot(Expr(expression.Args[1], SqlType.Text));
                 if (source.Type.Kind is not (SqlKind.Timestamp or SqlKind.Timestamptz) || zone.Type != SqlType.Text) throw new SqlException(SqlStates.UndefinedFunction, "AT TIME ZONE requires timestamp and text");
                 return new("at_time_zone", source.Type == SqlType.Timestamp ? SqlType.Timestamptz : SqlType.Timestamp, default, [source, zone]);
             }
@@ -243,7 +254,9 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             case "in_subquery":
             {
                 var input = Expr(expression.Args[0]); var values = Expr(expression.Args[1]);
-                _ = Common(input.Type, values.Type);
+                try { _ = Common(input.Type, values.Type); }
+                catch (SqlException e) when (e.SqlState == SqlStates.DatatypeMismatch)
+                { throw new SqlException(SqlStates.UndefinedFunction, "membership operands are not comparable"); }
                 var collation = CollationRules.Require(CollationRules.Merge(new[] { input, values }));
                 return new(values.Subquery!.IsCorrelated ? "in_correlated" : "in_init", SqlType.Boolean, default, [input], Text: expression.Text, Subquery: values.Subquery, Collation: collation);
             }
@@ -257,8 +270,9 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             case "integer":
                 if (hint.IsFloat()) return Constant(SqlValue.Float(FloatValue.Parse(expression.Text, hint == SqlType.F32), hint));
                 if (!long.TryParse(expression.Text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var integer))
-                    throw Errors.Overflow();
-                return Constant(hint == SqlType.Decimal ? SqlValue.Decimal(ExactDecimal.FromInt64(integer)) : SqlValue.Integer(integer, hint.IsInteger() ? hint : SqlType.I64));
+                    return Constant(SqlValue.Decimal(ExactDecimal.Parse(expression.Text)));
+                return Constant(hint == SqlType.Decimal ? SqlValue.Decimal(ExactDecimal.FromInt64(integer)) :
+                    SqlValue.Integer(integer, hint.IsInteger() ? hint : integer is >= int.MinValue and <= int.MaxValue ? SqlType.I32 : SqlType.I64));
             case "decimal": return Constant(hint.IsFloat() ? SqlValue.Float(FloatValue.Parse(expression.Text, hint == SqlType.F32), hint) : SqlValue.Decimal(ExactDecimal.Parse(expression.Text)));
             case "boolean": return Constant(SqlValue.Boolean(expression.Text == "true"));
             case "text":
@@ -275,6 +289,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             }
             case "call": case "call_distinct":
                 if (AggregateResolve.IsAggregate(expression)) throw new SqlException(SqlStates.GroupingError, "aggregate outside grouping context");
+                if (expression.Args is [{ Op: "star" }]) FunctionResolve.RejectStar(expression);
                 if (expression.Op == "call_distinct" || expression.Predicate is not null || expression.AggregateOrder is { Length: > 0 }) throw new SqlException(SqlStates.WrongObjectType, "scalar function cannot have aggregate decorations");
                 return FunctionResolve.Call(expression);
             case "case":
@@ -293,9 +308,12 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 args[^1] = unified[^1];
                 return Node("case", unified[0].Type, args);
             }
-            case "||": return TextConcat.Resolve(expression);
+            case "prefix":
+                return HostOperatorResolve.Prefix(expression, expression.Text, OperatorUnknown(expression.Args[0]) ? null : Expr(expression.Args[0]));
+            case "||": return HostOperatorResolve.TryResolve(expression, TextConcat.Resolve) ?? TextConcat.Resolve(expression);
             case "similar": return SimilarFunctions.Resolve(expression);
-            case "~": case "~*": case "!~": case "!~*": return RegexResolve.Binary(expression);
+            case "~": case "~*": case "!~": case "!~*":
+                return HostOperatorResolve.TryResolve(expression, RegexResolve.Binary) ?? RegexResolve.Binary(expression);
             case "in":
             {
                 // bpchar.md §5: a bpchar x reads each text element as bpchar.
@@ -318,8 +336,11 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             }
             case "neg": case "pos":
             {
+                if (OperatorUnknown(expression.Args[0]))
+                    throw new SqlException(SqlStates.AmbiguousFunction, $"operator is not unique: {(expression.Op == "neg" ? "-" : "+")} unknown");
                 var inner = Expr(expression.Args[0], hint);
-                if (!inner.Type.IsNumeric() && inner.Type != SqlType.Interval && inner.Type != SqlType.Unknown) throw Errors.Type("unary arithmetic requires numeric input");
+                if (expression.Op == "neg" && inner.Type.IsHost) return HostOperatorResolve.Prefix(expression, "-", inner);
+                if (!inner.Type.IsNumeric() && inner.Type != SqlType.Interval && inner.Type != SqlType.Unknown) throw new SqlException(SqlStates.UndefinedFunction, "unary arithmetic requires numeric input");
                 return expression.Op == "pos" ? inner : Node("neg", inner.Type, inner);
             }
             case "not":
@@ -339,29 +360,47 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             }
             default:
             {
-                if (HostOperatorResolve.TryResolve(expression, () => BuiltinBinary(expression)) is { } hostOperator) return hostOperator;
+                if (HostOperatorResolve.TryResolve(expression, BuiltinBinary) is { } hostOperator) return hostOperator;
                 return BuiltinBinary(expression);
             }
         }
     }
+    private static bool OperatorUnknown(Expression value) => value.Op is "null" or "text" || value.Op == "parameter" && (value.Parameter?.Type ?? SqlType.Unknown) == SqlType.Unknown;
+    internal static Resolved FloatOperand(Resolved value) => value.Type == SqlType.F64 ? value
+        : value.Type == SqlType.F32 ? Node("float_widen", SqlType.F64, value)
+        : new Resolved("cast", SqlType.F64, default, [value], Target: new(SqlType.F64));
     private static Resolved BuiltinBinary(Expression expression)
     {
             {
+                if (expression.Args.Length != 2) throw new SqlException(SqlStates.UndefinedFunction, "invalid operator arguments");
+                if (expression.Op is "+" or "-" or "*" or "/" or "%" && expression.Args.All(OperatorUnknown))
+                    throw new SqlException(SqlStates.AmbiguousFunction, $"operator is not unique: unknown {expression.Op} unknown");
                 Resolved left, right;
                 try { (left, right) = Pair(expression.Args[0], expression.Args[1], expression.Op); }
                 catch (SqlException error) when (error.SqlState == SqlStates.CannotCoerce && expression.Op is "=" or "<>" or "<" or "<=" or ">" or ">=" or "distinct" or "not_distinct" && expression.Args.Any(argument => argument.Op == "row"))
                 { throw Errors.Type("incompatible row comparison fields"); }
                 if (expression.Op is "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" or "distinct" or "not_distinct" && (NotComparable(left.Type) || NotComparable(right.Type)))
                     throw new SqlException(SqlStates.UndefinedFunction, $"operator does not exist: {left.Type.Name()} {expression.Op} {right.Type.Name()}");
+                if (expression.Op == "+" && (expression.Args[0].Op is "null" or "parameter" && right.Type.Kind is SqlKind.Date or SqlKind.Time ||
+                        expression.Args[1].Op is "null" or "parameter" && left.Type.Kind is SqlKind.Date or SqlKind.Time))
+                    throw new SqlException(SqlStates.AmbiguousFunction, "operator is not unique");
                 if (JsonResolve.TryBinary(expression, left, right, out var jsonOperator)) return jsonOperator;
                 if (OpenOperators.TryResolve(expression, left, right, out var openOperator)) return openOperator;
                 if (expression.Op is "*" or "/" && left.Type == SqlType.Interval && expression.Args[1].Op == "null") right = Constant(SqlValue.Null(SqlType.I64));
                 if (expression.Op == "*" && right.Type == SqlType.Interval && expression.Args[0].Op == "null") left = Constant(SqlValue.Null(SqlType.I64));
                 var arithmetic = expression.Op is "+" or "-" or "*" or "/" or "%" or "^";
                 var temporalType = TemporalExpression.Result(expression.Op, left.Type, right.Type);
-                if (temporalType is not null) return Node(expression.Op, temporalType, left, right);
+                if (temporalType is not null)
+                {
+                    if (expression.Op is "*" or "/")
+                    {
+                        if (left.Type != SqlType.Interval) left = FloatOperand(left);
+                        if (right.Type != SqlType.Interval) right = FloatOperand(right);
+                    }
+                    return Node(expression.Op, temporalType, left, right);
+                }
                 if (expression.Op is "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" or "distinct" or "not_distinct" && left.Type.Kind == SqlKind.Array && right.Type.Kind == SqlKind.Array &&
-                    left.Type.Element != right.Type.Element && !(left.Type.Element!.IsInteger() && right.Type.Element!.IsInteger())) throw Errors.Type("incompatible array comparison types");
+                    left.Type.Element != right.Type.Element) throw new SqlException(SqlStates.UndefinedFunction, "incompatible array comparison types");
                 if (left.Type != right.Type && (left.Type.Kind == SqlKind.Enum && right.Type != SqlType.Unknown || right.Type.Kind == SqlKind.Enum && left.Type != SqlType.Unknown))
                     throw new SqlException(SqlStates.UndefinedFunction, $"operator does not exist: {left.Type.Name()} {expression.Op} {right.Type.Name()}");
                 // bpchar.md §5: bpchar against text compares as text, the bpchar side stripped;
@@ -371,9 +410,15 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 if (expression.Op is "like" or "ilike")
                 {
                     if (left.Type == SqlType.Bpchar) left = PaddedText(left);
-                    right = BpcharToText(right);
+                    left = TextSlot(left); right = TextSlot(BpcharToText(right));
                 }
-                var common = Common(left.Type, right.Type);
+                SqlType common;
+                try { common = Common(left.Type, right.Type); }
+                catch (SqlException e) when (e.SqlState == SqlStates.DatatypeMismatch)
+                {
+                    var symbol = expression.Op switch { "like" => "~~", "ilike" => "~~*", "distinct" or "not_distinct" => "=", _ => expression.Op };
+                    throw new SqlException(SqlStates.UndefinedFunction, $"operator does not exist: {left.Type.Name()} {symbol} {right.Type.Name()}");
+                }
                 // host-types.md §5.2: a comparison reconciles a host operand through its implicit cast.
                 if ((left.Type.IsHost || right.Type.IsHost) && common.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range))
                 { left = HostCasts.Reconcile(left, common); right = HostCasts.Reconcile(right, common); }
@@ -382,14 +427,15 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                     if (left.Type != common) left = Node("promote", common, left);
                     if (right.Type != common) right = Node("promote", common, right);
                 }
-                if (common == SqlType.F64)
+                if (common == SqlType.F64 && !(left.Type.IsFloat() && right.Type.IsFloat()))
                 {
-                    if (left.Type == SqlType.F32) left = Node("float_widen", common, left);
-                    if (right.Type == SqlType.F32) right = Node("float_widen", common, right);
+                    if (!left.Type.IsFloat()) left = FloatOperand(left);
+                    if (!right.Type.IsFloat()) right = FloatOperand(right);
                 }
                 if (arithmetic && !common.IsNumeric() && common != SqlType.Unknown)
-                    throw Errors.Type("arithmetic requires numeric operands");
-                if (expression.Op is "||" or "like" or "ilike" && common.Kind is not (SqlKind.Text or SqlKind.Bytea or SqlKind.Unknown)) throw Errors.Type("text operands required");
+                    throw new SqlException(SqlStates.UndefinedFunction, $"operator does not exist: {left.Type.Name()} {expression.Op} {right.Type.Name()}");
+                if (expression.Op is "||" or "like" or "ilike" && (common.IsHost || common.Kind is not (SqlKind.Text or SqlKind.Bytea or SqlKind.Unknown)))
+                    throw new SqlException(SqlStates.UndefinedFunction, "text operands required");
                 return Node(expression.Op, arithmetic || expression.Op == "||" ? common : SqlType.Boolean, left, right);
             }
     }
@@ -427,6 +473,8 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             }
             if (source.Op is "row" or "array")
             {
+                if (source.Op == "array" && target.Kind != SqlKind.Array && target != SqlType.Text)
+                    throw new SqlException(SqlStates.CannotCoerce, $"cannot cast array to type {target.Name()}");
                 if (source.Op == "array" && source.Args.Length != 0 && target.Kind == SqlKind.Array)
                 {
                     var inferred = Expr(source);
@@ -435,7 +483,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 var constructed = source.Op == "array" && source.Args.Length != 0 && target.Kind == SqlKind.Array && target.Element == SqlType.Text ? Expr(source) : CollationRules.Derive(OpenExpression.Resolve(source, target, explicitCast: true));
                 return new("cast", target, default, [constructed], Target: targetSpec);
             }
-            var inner = Expr(source, source.Op == "parameter" ? target : target == SqlType.Boolean ? SqlType.I32 : target.IsFloat() && source.Op is "integer" or "decimal" ? target : SqlType.Unknown);
+            var inner = Expr(source, source.Op == "parameter" ? target : target.IsFloat() && source.Op is "integer" or "decimal" ? target : SqlType.Unknown);
             // host-types.md §2.5: a cast to the typmod its operand already has is no cast.
             if (inner.Type == target && targetSpec.Typmod is { } sameTypmod && inner.HostTypmod == sameTypmod) return inner;
             if (target.Kind is SqlKind.Range or SqlKind.Array && inner.Type == target) return HasModifier(targetSpec) ? new("cast", target, default, [inner], Target: targetSpec) : inner;
@@ -444,26 +492,24 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             // host-types.md §5.2: a registered cast replaces the I/O cast of its pair.
             if (inner.Type != target && HostRegistryOf(expression).Cast(inner.Type, target) is { } hostCast)
                 return HostCasts.Node(hostCast, inner, targetSpec);
-            // host-types.md §5.1 (layout-classes.md §13.1): casting from a host type — bytea and uuid
-            // among them — with no cast is 0A000; to a host type, or to boolean, 42804.
-            if ((inner.Type.IsHost || target.IsHost || inner.Type.Kind is SqlKind.Bytea or SqlKind.Uuid && target.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Enum)) && !CanCast(inner.Type, target))
-                throw target.IsHost || target == SqlType.Boolean ? new SqlException(SqlStates.DatatypeMismatch, $"cannot cast {inner.Type.Name()} to {target.Name()}")
-                    : new SqlException(SqlStates.FeatureNotSupported, $"casting from {inner.Type.Name()} is not supported yet");
-            // host-types.md §5.2: an array cast between scalar elements with no element cast is the element's 42804.
-            if (!CanCast(inner.Type, target) && inner.Type.Kind == SqlKind.Array && target.Kind == SqlKind.Array && ScalarElement(inner.Type.Element!) && ScalarElement(target.Element!))
-                throw new SqlException(SqlStates.DatatypeMismatch, $"cannot cast {inner.Type.Name()} to {target.Name()}");
-            if (!CanCast(inner.Type, target)) throw new SqlException(
-                inner.Type.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath or SqlKind.Enum || target.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath or SqlKind.Enum
-                    ? SqlStates.CannotCoerce : SqlStates.DatatypeMismatch, $"cannot cast {inner.Type.Name()} to {target.Name()}");
+            if (!CanCast(inner.Type, target))
+            {
+                if (inner.Type == SqlType.Bytea && target.IsInteger() || target == SqlType.Bytea && inner.Type.IsInteger() ||
+                    inner.Type == SqlType.Jsonb && (target == SqlType.Boolean || target.IsNumeric()) ||
+                    inner.Type == SqlType.Text && target.Kind == SqlKind.Range)
+                    throw Errors.Unsupported($"casting from {inner.Type.Name()} to {target.Name()} is not supported yet");
+                throw new SqlException(SqlStates.CannotCoerce, $"cannot cast type {inner.Type.Name()} to {target.Name()}");
+            }
             // Text identity is folded; numeric casts remain runtime nodes even
             // for constants, preserving overflow timing and exact costs.
             if (target == SqlType.Text && inner.Type == SqlType.Text && targetSpec.Length is null) return inner;
             return new("cast", target, default, [inner], Target: targetSpec);
         }
-    private static bool ScalarElement(SqlType type) => type.Kind is SqlKind.Boolean or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Decimal or SqlKind.F32 or SqlKind.F64;
     internal static bool ReadsStringLiteral(SqlType type) => type.IsHost || type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Interval or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Array or SqlKind.Range or SqlKind.Enum;
 
     // bpchar.md §5, §11: the implicit bpchar → text cast (strips trailing spaces), one cast node.
+    internal static Resolved TextSlot(Resolved value) => HostRegistry.Find(value.Type, SqlType.Text, HostCastContext.Implicit) is { } cast
+        ? HostCasts.Node(cast, value) : value;
     internal static Resolved BpcharToText(Resolved value) => value.Type == SqlType.Bpchar ? CollationRules.Derive(new Resolved("cast", SqlType.Text, default, [value], Target: new(SqlType.Text))) : value;
     // A bpchar read as text with its padding kept (LIKE / regex subject): one cast charge.
     internal static Resolved PaddedText(Resolved value) => value.Type == SqlType.Bpchar ? CollationRules.Derive(new Resolved("bpchar_padded", SqlType.Text, default, [value])) : value;
@@ -483,17 +529,55 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
     internal static (Resolved, Resolved) Pair(Expression left, Expression right, string? operation = null)
     {
         var comparison = operation is "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" or "distinct" or "not_distinct";
-        static bool IntegerLiteral(Expression value) => value.Op == "integer" || value.Op is "neg" or "pos" && IntegerLiteral(value.Args[0]);
+        // Types §6. An integer expression never narrows to a smaller operand.
+        SqlType Hint(Expression value, SqlType target)
+        {
+            if (value.Op == "row" && comparison && target.Kind == SqlKind.Composite && target.Identity == "record")
+                return SqlType.Unknown;
+            if (value.Op == "array" && value.Args.Any(item => item.Op is "integer" or "decimal") && (comparison || operation is "@>" or "<@" or "&&"))
+                return SqlType.Unknown;
+            if (value.Op is "integer" or "decimal" && target.IsFloat()) return SqlType.F64;
+            if (value.Op != "integer") return target;
+            if (target == SqlType.Decimal && comparison || target.IsInteger() && target != SqlType.I64) return SqlType.Unknown;
+            return target;
+        }
         if (left.Op == "row" && right.Op == "row")
         {
             if (left.Args.Length != right.Args.Length) throw Errors.Type("row comparison widths differ");
-            var pairs = left.Args.Select((argument, index) => Pair(argument, right.Args[index], operation)).ToArray();
+            var pairs = left.Args.Select((argument, index) =>
+            {
+                var other = right.Args[index];
+                if (comparison && argument.Op == "row" && other.Op == "row")
+                {
+                    var a = Expr(argument); var b = Expr(other);
+                    OpenOperators.CheckRecord(argument, a.Type, b.Type);
+                    OpenOperators.CheckRecord(other, b.Type, a.Type);
+                    return (a, b);
+                }
+                var pair = Pair(argument, other, operation);
+                if (comparison && pair.Item1.Type != pair.Item2.Type &&
+                    (pair.Item1.Type.Kind == SqlKind.Enum || pair.Item2.Type.Kind == SqlKind.Enum))
+                    throw new SqlException(SqlStates.UndefinedFunction, "incompatible enum comparison");
+                return pair;
+            }).ToArray();
             Resolved Row(IEnumerable<Resolved> fields)
             {
                 var values = fields.ToArray();
                 return new("row", SqlType.Record(values.Select((value, index) => new SqlField($"f{index + 1}", value.Type))), default, values);
             }
             return (Row(pairs.Select(pair => pair.Item1)), Row(pairs.Select(pair => pair.Item2)));
+        }
+        if (comparison && (left.Op == "row" || right.Op == "row"))
+        {
+            var syntax = left.Op == "row" ? left : right;
+            var counterpart = Expr(left.Op == "row" ? right : left);
+            if (counterpart.Type.Kind == SqlKind.Composite && counterpart.Type.Identity != "record")
+            {
+                var row = Expr(syntax);
+                OpenOperators.CheckRecord(syntax, row.Type, counterpart.Type);
+                var matched = row with { Type = counterpart.Type };
+                return left.Op == "row" ? (matched, counterpart) : (counterpart, matched);
+            }
         }
         if (operation is "@>" or "<@" or "&&" && left.Op == "array" && right.Op == "array") return (Expr(left), Expr(right));
         // array-functions.md §10.2 (pin): the element hint comes from the left operand whenever it is an array.
@@ -511,11 +595,11 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         {
             var resolvedRight = Expr(right);
             var target = JsonResolve.OperandHint(operation, resolvedRight.Type, true) ?? (operation == "+" && left.Op is "text" or "null" && resolvedRight.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time ? SqlType.Interval : resolvedRight.Type);
-            return (Expr(left, comparison && target == SqlType.Decimal && IntegerLiteral(left) ? SqlType.Unknown : target), resolvedRight);
+            return (Expr(left, Hint(left, target)), resolvedRight);
         }
         var resolvedLeft = Expr(left);
         var rightTarget = JsonResolve.OperandHint(operation, resolvedLeft.Type, false) ?? (operation == "+" && right.Op is "text" or "null" && resolvedLeft.Type.Kind is SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time ? SqlType.Interval : resolvedLeft.Type);
-        return (resolvedLeft, Expr(right, comparison && rightTarget == SqlType.Decimal && IntegerLiteral(right) ? SqlType.Unknown : rightTarget));
+        return (resolvedLeft, Expr(right, Hint(right, rightTarget)));
     }
     internal static SqlType Common(SqlType left, SqlType right)
     {
@@ -534,7 +618,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         if (left.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range || right.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range) return OpenValue.Common(left, right);
         if (left.IsInteger() && right.IsInteger()) return SqlTypes.Fact(left).Rank >= SqlTypes.Fact(right).Rank ? left : right;
         if (left == SqlType.Decimal && right.IsInteger() || right == SqlType.Decimal && left.IsInteger()) return SqlType.Decimal;
-        if (left.IsFloat() && right.IsFloat()) return SqlType.F64;
+        if (left.IsFloat() && right.IsNumeric() || right.IsFloat() && left.IsNumeric()) return SqlType.F64;
         throw Errors.Type($"incompatible operands: {left.Name()} and {right.Name()}");
     }
     // host-types.md §5.3: at a unification site, two host-involved scalar types of one category
@@ -549,6 +633,8 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             catch (SqlException error) when (error.SqlState is SqlStates.DatatypeMismatch or SqlStates.CannotCoerce)
             { throw new SqlException(SqlStates.CannotCoerce, $"could not convert type {right.Name()} to {left.Name()}"); }
         }
+        if (left == SqlType.F32 && right.IsNumeric() && !right.IsFloat() || right == SqlType.F32 && left.IsNumeric() && !left.IsFloat())
+            return SqlType.F32;
         try { return Common(left, right); }
         catch (SqlException error) when (error.SqlState == SqlStates.DatatypeMismatch && (left.IsHost || right.IsHost) &&
             left.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Unknown) && right.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Unknown) &&
@@ -572,8 +658,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             (cache.Any(value => value is not null && value.Type != SqlType.Unknown && value.Type.Kind != SqlKind.Array) || commonSite && expressions.Any(expression => expression.Op is "integer" or "decimal")))
             throw Errors.Type("array beside a non-array at a common-type site");
         foreach (var value in cache) if (value is not null) common = UnifyCommon(common, value.Type);
-        // grammar.md §23/§25: at a common-type site a bare integer literal keeps its natural width
-        // (i64) and a decimal literal is decimal; beside a float they adapt.
+        // At a common-type site an integer literal contributes its natural width.
         if (commonSite && (common == SqlType.Unknown || common.IsInteger() || common == SqlType.Decimal))
             foreach (var expression in expressions)
                 if (NumericLiteral(expression) is { } natural) common = UnifyCommon(common, natural);
@@ -604,13 +689,13 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
     {
         static SqlType Leaf(SqlType type) => type.Kind == SqlKind.Array ? Leaf(type.Element!) : type;
         var from = Leaf(value.Type); var to = Leaf(common);
-        var changes = from.IsInteger() && to == SqlType.Decimal || from == SqlType.F32 && to == SqlType.F64 ||
+        var changes = from.IsInteger() && to == SqlType.Decimal || from.IsNumeric() && to.IsFloat() && from != to ||
             from.Kind is SqlKind.Text or SqlKind.Bpchar && to.Kind is SqlKind.Text or SqlKind.Bpchar && from.Kind != to.Kind;
         return changes ? new Resolved("host_array_cast", common, default, [value]) : Node("promote", common, value);
     }
     private static SqlType? NumericLiteral(Expression expression) => expression.Op switch
     {
-        "integer" => SqlType.I64, "decimal" => SqlType.Decimal,
+        "integer" => Expr(expression).Type, "decimal" => SqlType.Decimal,
         "neg" or "pos" when expression.Args.Length == 1 => NumericLiteral(expression.Args[0]),
         _ => null
     };

@@ -12,16 +12,19 @@ import java.util.Map;
 final class HostRegistry {
     enum CastContext { EXPLICIT, ASSIGNMENT, IMPLICIT }
     record Cast(SqlType source, SqlType target, HostFunction function, CastContext context) { }
-    record Operator(String symbol, HostFunction function, SqlType left, SqlType right) { }
+    record Operator(String symbol, HostFunction function, SqlType left, SqlType right, String commutator) {
+        Operator(String symbol, HostFunction function, SqlType left, SqlType right) { this(symbol, function, left, right, null); }
+    }
 
     final Map<String, HostType> types = new LinkedHashMap<>();
     final List<Cast> casts = new ArrayList<>();
     final List<Operator> operators = new ArrayList<>();
+    final List<Operator> prefixes = new ArrayList<>();
 
     final List<HostAggregate> aggregates = new ArrayList<>();
 
     HostRegistry copy() {
-        HostRegistry r = new HostRegistry(); r.types.putAll(types); r.casts.addAll(casts); r.operators.addAll(operators); r.aggregates.addAll(aggregates); return r;
+        HostRegistry r = new HostRegistry(); r.types.putAll(types); r.casts.addAll(casts); r.operators.addAll(operators); r.prefixes.addAll(prefixes); r.aggregates.addAll(aggregates); return r;
     }
 
     void registerAggregate(List<HostFunction> functions, HostAggregate aggregate) {
@@ -76,12 +79,24 @@ final class HostRegistry {
         for (CastCatalog.Fact f : CastCatalog.FACTS) if (f.from().equals(s) && f.to().equals(t)) return true;
         return false;
     }
-    static final java.util.Set<String> LEXED = java.util.Set.of("+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "<<=", ">>=",
-        "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@", "=", "<>", "!=", "<", ">", "<=", ">=", "~", "~*", "!~", "!~*", "^", "|/", "||/", "@");
+    void registerPrefixOperator(List<HostFunction> functions, String symbol, String functionName, String rightName) {
+        if (!Lexer.operatorSymbol(symbol)) throw new SqlException("42601", "invalid operator " + symbol);
+        if (!symbol.equals("-") && !SqlParser.prefixOperator(symbol)) throw new SqlException("0A000", "invalid prefix operator " + symbol);
+        SqlType right = named(rightName);
+        HostFunction function = null;
+        for (HostFunction f : functions) if (f.name().equals(functionName) && f.arguments().equals(List.of(right))) function = f;
+        if (function == null) throw new SqlException("42883", "function " + functionName + "(" + right + ") does not exist");
+        if (symbol.equals("-") && (right.isNumeric() || right.kind() == SqlType.Kind.INTERVAL))
+            throw new SqlException("42723", "a built-in prefix operator already accepts " + right);
+        for (Operator o : prefixes) if (o.symbol().equals(symbol) && o.right().equals(right))
+            throw new SqlException("42723", "prefix operator already exists for " + right);
+        prefixes.add(new Operator(symbol, function, null, right));
+    }
 
-    void registerOperator(List<HostFunction> functions, String symbol, String functionName, String leftName, String rightName) {
-        if (!LEXED.contains(symbol)) throw new SqlException("42601", "operator " + symbol + " is not a lexed symbol");
-        if (!FunctionCatalog.OVERLOADABLE_OPERATORS.contains(symbol)) throw new SqlException("0A000", "operator " + symbol + " is not overloadable");
+    void registerOperator(List<HostFunction> functions, String symbol, String functionName, String leftName, String rightName, String commutator) {
+        if (commutator != null && !Lexer.operatorSymbol(commutator)) throw new SqlException("42601", "invalid commutator");
+        if (!Lexer.operatorSymbol(symbol)) throw new SqlException("42601", "operator " + symbol + " is not a lexed symbol");
+        if (!SqlParser.genericOperator(symbol) && !List.of("~", "~~").contains(symbol) && !FunctionCatalog.OVERLOADABLE_OPERATORS.contains(symbol)) throw new SqlException("0A000", "operator " + symbol + " is not overloadable");
         SqlType left = named(leftName), right = named(rightName);
         HostFunction function = null;
         for (HostFunction f : functions) if (f.name().equals(functionName) && f.arguments().equals(List.of(left, right))) function = f;
@@ -89,23 +104,37 @@ final class HostRegistry {
         for (Operator o : operators) if (o.symbol().equals(symbol) && o.left().equals(left) && o.right().equals(right)) throw new SqlException("42723", "operator " + symbol + " already exists for " + left + ", " + right);
         if (left.kind() != SqlType.Kind.HOST && right.kind() != SqlType.Kind.HOST && HostOperators.builtinAccepts(symbol, left, right))
             throw new SqlException("42723", "a built-in operator " + symbol + " already accepts " + left + ", " + right);
-        operators.add(new Operator(symbol, function, left, right));
+        operators.add(new Operator(symbol, function, left, right, commutator));
+    }
+
+    void registerGinOpclass(String typeName, HostGinOpclass opclass) {
+        HostType type = types.get(typeName);
+        if (type == null) throw new SqlException("42704", "unknown GIN type: " + typeName);
+        if (type.gin != null) throw new SqlException("42710", "duplicate GIN operator class");
+        if (!type.hostClass().bytesLane() && !type.hostClass().integer() && !type.hostClass().isBool())
+            throw new SqlException("0A000", "unsupported GIN key class");
+        for (var candidate : opclass.operators()) {
+            SqlType right = named(candidate.right());
+            if (operators.stream().noneMatch(op -> op.symbol().equals(candidate.symbol()) && op.left().equals(type.type()) && op.right().equals(right)))
+                throw new SqlException("42883", "unknown GIN operator: " + candidate.symbol());
+        }
+        type.gin = opclass;
     }
 
     void registerGistOpclass(String typeName, HostGistOpclass opclass) {
         HostType type = types.get(typeName);
         if (type == null) throw new SqlException("42704", "type \"" + typeName + "\" does not exist");
-        if (type.gist != null) throw new SqlException("42710", "type " + typeName + " already has a GiST operator class");
+        if (type.gistClasses.containsKey(opclass.name())) throw new SqlException("42710", "duplicate GiST operator class: " + opclass.name());
         if (opclass.name() == null || opclass.name().isEmpty()) throw new SqlException("42602", "an empty operator class name");
         if (opclass.union() == null || opclass.consistent() == null) throw new SqlException("22023", "a GiST operator class needs union and consistent");
-        if (!type.hostClass().bytesLane()) throw new SqlException("0A000", "a GiST operator class on an integer- or bool-class host type is not supported");
         if (type.hasClassRule()) throw new SqlException("22023", "host type " + typeName + ": a type with a class rule takes no GiST operator class");
         for (HostGistOpclass.Operator o : opclass.operators()) {
             SqlType right = named(o.right());
-            boolean found = false;
+            boolean found = o.symbol().equals("=") && right.equals(type.type()) && HostTypes.comparable(right);
             for (Operator op : operators) if (op.symbol().equals(o.symbol()) && op.left().equals(type.type()) && op.right().equals(right)) found = true;
             if (!found) throw new SqlException("42883", "operator " + o.symbol() + "(" + typeName + ", " + o.right() + ") does not exist");
         }
-        type.gist = opclass;
+        type.gistClasses.put(opclass.name(), opclass);
+        if (type.gist == null) type.gist = opclass;
     }
 }

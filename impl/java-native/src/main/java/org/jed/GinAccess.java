@@ -40,7 +40,7 @@ final class GinAccess {
     }
     private static Bound find(Engine.Table table,List<String>names,String alias,SqlParser.Expr predicate,ScalarPlan.Resolver constants,CostMeter meter,Integer onlyColumn,boolean disjunction,boolean knownOnly) {
         List<SqlParser.Expr>conjuncts=FilterRules.terms(predicate);
-        for(Engine.Index index:table.indexes().stream().filter(value->value.kind()==1 && StoredDefinitions.parsed(value)).sorted((a,b)->SqlText.compare(a.name(),b.name())).toList()) {
+        for(Engine.Index index:table.indexes().stream().filter(value->value.kind()==1 && GinIndex.current(value) && StoredDefinitions.parsed(value)).sorted((a,b)->SqlText.compare(a.name(),b.name())).toList()) {
             if(onlyColumn==null && index.predicate()!=null && FilterRules.terms(index.predicate().expression()).stream().anyMatch(required->conjuncts.stream().noneMatch(required::equals)))continue;
             if(onlyColumn==null && index.keys().size()>1) {
                 // Every key column, in key order, with an accelerable conjunct: one is the ordinary bound, two or
@@ -56,6 +56,13 @@ final class GinAccess {
                 var key=index.keys().get(k);String name=names.get(key.column());
                 for(var conjunct:conjuncts) {
                     boolean unknown=knownOnly && !GinEstimate.knownOperand(conjunct,names,alias);
+                    if (key.type().isHost()) {
+                        if (conjunct instanceof SqlParser.Binary op) {
+                            Bound host = hostBound(index, k, name, alias, op, constants, meter, unknown);
+                            if (host != null) return host;
+                        }
+                        continue;
+                    }
                     String strategy=null;SqlParser.Expr operand=null;
                     if(conjunct instanceof SqlParser.Quantified quantified && quantified.operator().equals("=") && quantified.quantifier().equals("any") && quantified.query()==null && column(quantified.array(),name,alias) && key.type().kind()==SqlType.Kind.ARRAY){strategy="member";operand=quantified.subject();}
                     if(conjunct instanceof SqlParser.Binary binary) {
@@ -125,7 +132,7 @@ final class GinAccess {
                 }
             }
         }
-        if(disjunction)for(Engine.Index index:table.indexes().stream().filter(value->value.kind()==1 && StoredDefinitions.parsed(value)).sorted((a,b)->SqlText.compare(a.name(),b.name())).toList()) {
+        if(disjunction)for(Engine.Index index:table.indexes().stream().filter(value->value.kind()==1 && GinIndex.current(value) && StoredDefinitions.parsed(value)).sorted((a,b)->SqlText.compare(a.name(),b.name())).toList()) {
             if(index.predicate()!=null && FilterRules.terms(index.predicate().expression()).stream().anyMatch(required->conjuncts.stream().noneMatch(required::equals)))continue;
             for(int k=0;k<index.keys().size();k++)for(var conjunct:conjuncts) {
                 if(knownOnly && !GinEstimate.knownOperand(conjunct,names,alias))continue;
@@ -139,6 +146,47 @@ final class GinAccess {
             }
         }
         return null;
+    }
+    private static Bound hostBound(Engine.Index index, int k, String name, String alias, SqlParser.Binary op,
+                                   ScalarPlan.Resolver constants, CostMeter meter, boolean unknown) {
+        SqlType type = index.keys().get(k).type();
+        boolean direct = column(op.left(), name, alias);
+        if (!direct && !column(op.right(), name, alias)) return null;
+        var registry = HostCasts.registry(constants);
+        if (registry == null || !HostOperators.registered(op.op(), constants)) return null;
+        ScalarPlan.Expression expression;
+        try { expression = constants.resolve(op, null); }
+        catch (SqlException error) { if (List.of("42703", "42P01", "42883", "42804").contains(error.sqlState())) return null; throw error; }
+        if (!(expression.eval() instanceof HostFunctions.Call call) || !call.function.strict()
+                || call.function.volatility() == HostFunction.Volatility.VOLATILE
+                || call.arguments.get(direct ? 0 : 1).eval() instanceof HostCasts.CastEval) return null;
+        HostGinOpclass gin = type.hostType().gin;
+        var args = call.function.arguments();
+        if (args.size() != 2 || !args.get(direct ? 0 : 1).equals(HostCasts.base(type))) return null;
+        String symbol = op.op();
+        if (!direct) {
+            symbol = null;
+            for (var operator : registry.operators) if (operator.function() == call.function && operator.symbol().equals(op.op())) symbol = operator.commutator();
+            if (symbol == null) return null;
+        }
+        SqlType right = args.get(direct ? 1 : 0);
+        if (!gin.operators().contains(new HostGinOpclass.Operator(symbol, TypeDirectory.name(right)))) return null;
+        var operand = constants.resolve(direct ? op.right() : op.left(), right);
+        if (!operand.constant()) return null;
+        if (unknown) return new Bound(index, List.of(), false).withPredicate(op);
+        SqlValue query = meter.unmetered(() -> operand.run(meter));
+        if (query.isNull()) return new Bound(index, List.of(), false).withPredicate(op);
+        if (!query.type().equals(right)) query = SqlCasts.cast(query, right, meter);
+        try {
+            var extracted = gin.extractQuery().query(symbol, query);
+            var terms = GinIndex.hostTerms(extracted.terms());
+            boolean any = extracted.mode() == HostGinOpclass.Mode.ANY;
+            if (extracted.mode() == HostGinOpclass.Mode.EVERYTHING || !any && terms.isEmpty())
+                return new Bound(index, List.of(), false, List.of(), true).withPredicate(op);
+            if (index.keys().size() > 1) terms = terms.stream().map(term -> GinIndex.prefix(true, k, false, term)).toList();
+            return new Bound(index, terms, any).withPredicate(op);
+        } catch (SqlException error) { throw error; }
+        catch (RuntimeException error) { throw new SqlException("38000", "host GIN query extraction failed"); }
     }
     /**
      * A combined multi-column bound (gin.md §4.4): a provably-empty column empties it, a full-scan fallback column
@@ -167,7 +215,7 @@ final class GinAccess {
      */
     static Bound multi(Engine.Table table,List<String>names,String alias,SqlParser.Expr predicate,ScalarPlan.Resolver constants,CostMeter meter,boolean knownOnly) {
         List<SqlParser.Expr>conjuncts=FilterRules.terms(predicate);
-        List<Engine.Index>indexes=table.indexes().stream().filter(value->value.kind()==1 && StoredDefinitions.parsed(value))
+        List<Engine.Index>indexes=table.indexes().stream().filter(value->value.kind()==1 && GinIndex.current(value) && StoredDefinitions.parsed(value))
             .filter(index->index.predicate()==null || FilterRules.terms(index.predicate().expression()).stream().allMatch(required->conjuncts.stream().anyMatch(required::equals)))
             .sorted((a,b)->SqlText.compare(a.name(),b.name())).toList();
         if(indexes.isEmpty())return null;

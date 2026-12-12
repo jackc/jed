@@ -339,7 +339,7 @@ internal enum MutationExecutor {
                     let target = relation.types[destinations[ordinal]], projected = sourcePlan!.projections[ordinal]
                     if AssignmentValues.admits(projected.type?.type, to: target.type) { continue }
                     if case .scalar(let type) = target.type, stringLiterals.contains(ordinal),
-                       [.uuid, .bytea, .date, .timestamp, .timestamptz, .interval, .time, .json, .jsonb].contains(type) {
+                       [.uuid, .bytea, .date, .timestamp, .timestamptz, .interval, .time].contains(type) {
                         inputLiterals.insert(ordinal); continue
                     }
                     // A host type reads a bare string by its input, as a preloaded one does.
@@ -557,7 +557,7 @@ internal enum MutationExecutor {
             if !prepared.isEmpty {
                 for ordinal in indexes.indices {
                     let name = indexes[ordinal].index.name
-                    guard var indexStore = snapshot.indexes[name] else { throw JedError.corruption("missing index store") }
+                    guard var indexStore = try snapshot.editableIndex(name) else { throw JedError.corruption("missing index store") }
                     let batched = indexes[ordinal].ginOpclasses == nil
                     if batched { indexStore.beginBatch() }
                     for candidate in prepared {
@@ -630,8 +630,6 @@ internal enum MutationExecutor {
         try CatalogEnvironment.checkWritable(relation.table, image: read.catalog, environment: settings.environment,
             borrowedTypes: read.borrowedTypes, rowTypes: relation.types)
         let resolver = resolver(relation, snapshot: read, settings: inputSettings, context: baseContext, columns: true)
-        let predicate = try syntax.map { PredicateOrdering.order(ConstantFolding.fold(try resolver.resolve($0, expected: TypeDescriptor(.scalar(.boolean))), unicode: resolver.unicode)) }
-        guard predicate?.type == nil || predicate?.type?.type == .scalar(.boolean) else { throw JedError("42804", "WHERE requires a boolean expression").at(syntax?.expressionLocation ?? 0) }
         var changes: [(Int, ResolvedExpression)] = [], assigned: Set<Int> = []
         if let target, !deleting {
             for column in target.plan.foreign.columns {
@@ -670,6 +668,11 @@ internal enum MutationExecutor {
             } else { expression = try defaultExpression(column, relation: relation, resolver: resolver) }
             changes.append((column, expression))
         }
+        // A SET target can determine the type of a parameter used by
+        // an overloaded function in WHERE. Use the same shared inference
+        // state in ordinary writes, writable CTEs and EXPLAIN.
+        let predicate = try syntax.map { PredicateOrdering.order(ConstantFolding.fold(try resolver.resolve($0, expected: TypeDescriptor(.scalar(.boolean))), unicode: resolver.unicode)) }
+        guard predicate?.type == nil || predicate?.type?.type == .scalar(.boolean) else { throw JedError("42804", "WHERE requires a boolean expression").at(syntax?.expressionLocation ?? 0) }
         var touched = relation.physicalColumns(resolver.referencedColumns)
         if let target { touched.formUnion(target.plan.foreign.columns) }
         let readsColumns = !resolver.referencedColumns.isEmpty
@@ -895,7 +898,7 @@ internal enum MutationExecutor {
             if !staged.isEmpty {
                 for ordinal in indexes.indices {
                     let name = indexes[ordinal].index.name
-                    guard var indexStore = snapshot.indexes[name] else { throw JedError.corruption("missing index store") }
+                    guard var indexStore = try snapshot.editableIndex(name) else { throw JedError.corruption("missing index store") }
                     try indexes[ordinal].apply(indexChanges[ordinal], to: &indexStore, twoPass: twoPass,
                         netStaging: settings.options.maxQueryMemoryBytes > 0)
                     snapshot.setIndexStore(name, indexStore)

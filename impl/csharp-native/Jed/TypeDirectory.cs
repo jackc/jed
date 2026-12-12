@@ -42,11 +42,24 @@ internal sealed class TypeDirectory
         var directory = new TypeDirectory();
         foreach (var table in catalog.Tables) foreach (var column in table.Columns) directory.Collect(column.Type, column.IntervalFields);
         foreach (var composite in catalog.Types ?? []) foreach (var field in composite.Fields) directory.Collect(field.Type, field.IntervalFields);
-        foreach (var domain in catalog.Domains ?? []) directory.Collect(domain.Base, domain.Base.IntervalFields);
+        foreach (var domain in catalog.Domains ?? [])
+        {
+            directory.Collect(domain.Base, domain.Base.IntervalFields);
+            foreach (var check in domain.Checks) directory.CollectDependencies(check.HostDependencies);
+        }
         foreach (var table in catalog.Tables)
         {
             foreach (var check in table.Checks ?? []) directory.CollectDependencies(check.HostDependencies);
-            foreach (var index in table.Indexes ?? []) directory.CollectDependencies(index.HostDependencies);
+            foreach (var column in table.Columns) directory.CollectDependencies(column.GeneratedDependencies);
+            foreach (var index in table.Indexes ?? [])
+            {
+                directory.CollectDependencies(index.HostDependencies);
+                foreach (var key in index.Keys)
+                {
+                    if (key.GistExpressionType is { } descriptor) directory.Collect(descriptor, 0);
+                    if (key.Opclass is { } opclass) directory.Add(opclass.Type, -1);
+                }
+            }
         }
         directory.Freeze();
         return directory;
@@ -54,7 +67,7 @@ internal sealed class TypeDirectory
     private void CollectDependencies(CatalogHostDependency[]? dependencies)
     {
         foreach (var dependency in dependencies ?? [])
-            foreach (var type in dependency.Arguments.Append(dependency.Result)) Add(type, -1);
+            foreach (var type in dependency.Arguments.Append(dependency.Result)) if (type != SqlType.Unknown) Add(type, -1);
     }
     private void Collect(TypeSpec spec, byte intervalFields)
     {
@@ -173,7 +186,7 @@ internal sealed class TypeDirectory
             writer.Byte((byte)host.Class.Kind); if (host.Class.Kind == HostClassKind.Bytes) writer.Byte((byte)host.Class.Width);
             var kind = host.CustomKey is not null ? 0x07 : host.IsNotComparable ? 0x18 : 0;
             var gist = host.GistOpclass is not null || host.Gist is not null ? 0x40 : 0;
-            writer.Byte((byte)(kind | gist | (entry.Pairs.Count != 0 ? 0x20 : 0)));
+            writer.Byte((byte)(kind | gist | (host.NumericStorage ? 0x80 : 0) | (entry.Pairs.Count != 0 ? 0x20 : 0)));
             if (entry.Pairs.Count != 0)
             {
                 writer.U16((ushort)entry.Pairs.Count);
@@ -219,8 +232,8 @@ internal sealed class TypeDirectory
             byte width = 0;
             if (classCode == 7) { width = reader.Byte(); if (width == 0) throw StorageFormat.Corrupt("zero bytes class width"); }
             var flags = reader.Byte(); var kind = flags & 0x1F;
-            if ((flags & 0x80) != 0 || kind is not (0 or 0x07 or 0x18) || kind != 0 && classCode != 0 ||
-                (flags & 0x40) != 0 && classCode is 1 or 2 or 3 or 4 || (flags & 0x20) != 0 && (kind != 0 || (flags & 0x40) != 0))
+            if ((flags & 0x80) != 0 && (classCode != 9 || component.Length == 0) || kind is not (0 or 0x07 or 0x18) || kind != 0 && classCode != 0 ||
+                (flags & 0x40) != 0 && classCode is not (0 or 1 or 2 or 3 or 4 or 7) || (flags & 0x20) != 0 && (kind != 0 || (flags & 0x40) != 0))
                 throw StorageFormat.Corrupt("invalid type directory flags");
             var pairs = new List<(int Typmod, HostClass Class)>();
             if ((flags & 0x20) != 0)
@@ -240,7 +253,7 @@ internal sealed class TypeDirectory
             var entry = new Resolved(name, SqlType.Unknown, pairs.Select(pair => pair.Typmod).ToArray())
             {
                 Component = component, Version = version, ClassCode = classCode, Flags = (byte)flags,
-                Class = classCode is 0 or 1 or 2 or 3 or 4 or 7 ? new HostClass((HostClassKind)classCode, width) : default,
+                Class = new HostClass((HostClassKind)classCode, width),
                 Pairs = pairs.ToDictionary(pair => pair.Typmod, pair => pair.Class),
             };
             var gist = (flags & 0x40) != 0;
@@ -263,7 +276,7 @@ internal sealed class TypeDirectory
             }
             else
             {
-                if (!HostType.ValidName.IsMatch(name) || name.Length > 63 || PreloadOf(name) is not null || classCode is 5 or 6 or 8 or 9 or 10)
+                if (!HostType.ValidName.IsMatch(name) || name.Length > 63 || PreloadOf(name) is not null)
                     throw StorageFormat.Corrupt("invalid host type directory entry");
                 var host = hosts?.Find(name);
                 var registeredKind = host is null ? -1 : host.CustomKey is not null ? 0x07 : host.IsNotComparable ? 0x18 : 0;
@@ -274,6 +287,7 @@ internal sealed class TypeDirectory
                     reason = $"the database was written with component \"{component}\" version {version}, but component \"{host.ComponentId}\" version {host.Version} is registered";
                 else if ((byte)host.Class.Kind != classCode || classCode == 7 && host.Class.Width != width || registeredKind != kind || registeredGist != gist)
                     reason = $"the database was written with layout {HostType.LayoutName(classCode, width, gist, kind)}, but layout {HostType.LayoutName((byte)host.Class.Kind, host.Class.Width, registeredGist, registeredKind)} is registered";
+                else if (host.NumericStorage != ((flags & 0x80) != 0)) reason = "decimal storage modifier mismatch";
                 else foreach (var (typmod, pairClass) in pairs)
                     if (UseMismatch(host, typmod, pairClass) is { } mismatch) { reason = mismatch; break; }
                 type = reason is null ? host!.Type : entry.Placeholder(reason);
@@ -290,6 +304,9 @@ internal sealed class TypeDirectory
         var index = reader.U16(); var typmod = unchecked((int)reader.U32());
         if (index >= read.Count || typmod < -1) throw StorageFormat.Corrupt("invalid type reference");
         used.Add(index);
+        if (typmod >= 0 && (read[index].Flags & 128) != 0 &&
+            ((typmod >> 16) is < 1 or > 1000 || unchecked((short)typmod) is < -1000 or > 1000))
+            throw StorageFormat.Corrupt("invalid decimal class modifier");
         if (typmod >= 0) { if (!usedTypmods.TryGetValue(index, out var set)) usedTypmods.Add(index, set = []); set.Add(typmod); }
         return (read[index].Type, typmod);
     }
@@ -302,6 +319,8 @@ internal sealed class TypeDirectory
         {
             // host-types.md §9: a typmod on a type registered without one makes the entry unavailable
             // (decided once every reference is read); an unavailable type keeps its recorded typmod.
+            if (host.NumericStorage && (typmod >> 16 is < 1 or > 1000 || unchecked((short)typmod) is < -1000 or > 1000))
+                throw StorageFormat.Corrupt("invalid host decimal typmod");
 
             return new(scalar) { Typmod = typmod };
         }

@@ -68,7 +68,7 @@ module NativeHostFunctionTests
       error('42883') { core.execute('select narrow(3000000000)') }
       assert(core.execute('select band(s) from c').rows == [['i64']], 'tower widening beats decimal')
       assert(core.execute('select flt(2)').rows == [[2.0]] && seen == [2.0], 'numeric constant enters a host f64 slot')
-      error('42883') { core.execute('select flt(i) from c') }
+      assert(core.execute('select flt(i) from c').rows == [[3.0]] && seen.last.is_a?(Float), 'typed integer converts into a host f64 slot')
       assert(core.execute('select dec(i) from c').rows == [['Decimal']], 'host decimal slot receives a converted integer')
       assert(core.execute('select sqrt(s) from c').rows == [['host']], 'cheaper host coercion beats built-in decimal')
       assert(core.execute('select sqrt(i) from c').rows == [['host']], 'exact host signature')

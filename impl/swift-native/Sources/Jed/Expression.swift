@@ -441,8 +441,10 @@ internal struct ExpressionContext {
             guard case .binary(_, _, _, let operandType) = expression.node else {
                 throw JedError("XX000", "invalid expression evaluator dispatch")
             }
-            try comparisonWork(op, a, b, type: operandType)
-            return try ValueComparison.sql(op, a, b, type: operandType, collatedKey: collatedKey)
+            let lhs = try ValueComparison.promoteRow(a, from: left.type?.type, against: right.type?.type)
+            let rhs = try ValueComparison.promoteRow(b, from: right.type?.type, against: left.type?.type)
+            try comparisonWork(op, lhs, rhs, type: operandType)
+            return try ValueComparison.sql(op, lhs, rhs, type: operandType, collatedKey: collatedKey)
         }
         if a.isNull || b.isNull { return .null }
         guard case .binary(_, _, _, let operandType) = expression.node else {
@@ -458,7 +460,7 @@ internal struct ExpressionContext {
 
     /// The integer arm of `arithmetic`, dispatched by operator code. Integer
     /// operands of an integer-typed operator reach no earlier arm there.
-    private static func integerArithmetic(_ code: Int, _ x: Int64, _ y: Int64, width: ScalarType) throws -> SQLValue {
+    static func integerArithmetic(_ code: Int, _ x: Int64, _ y: Int64, width: ScalarType) throws -> SQLValue {
         let value: Int64
         switch code {
         case 9, 10, 11:
@@ -483,7 +485,9 @@ internal struct ExpressionContext {
         switch expression.node {
         case .isNull(let source, let negated): return .boolean(ValueComparison.isNull(try evaluate(source), negated: negated))
         case .distinct(let left, let right, let type, let negated):
-            let a = try evaluate(left), b = try evaluate(right)
+            let lhs = try evaluate(left), rhs = try evaluate(right)
+            let a = try ValueComparison.promoteRow(lhs, from: left.type?.type, against: right.type?.type)
+            let b = try ValueComparison.promoteRow(rhs, from: right.type?.type, against: left.type?.type)
             let equal: Bool
             if a.isNull || b.isNull { equal = a.isNull && b.isNull }
             else {
@@ -657,15 +661,12 @@ internal struct ExpressionContext {
         }
     }
 
-    private func arithmetic(_ op: String, _ a: SQLValue, _ b: SQLValue, type: TypeDescriptor, constant: Bool = false) throws -> SQLValue {
-        func decimal(_ value: SQLValue) throws -> SQLDecimal {
-            switch value { case .integer(let n): return SQLDecimal(n); case .decimal(let n): return n; default: throw JedError("42804", "not an exact numeric operand") }
-        }
+    func arithmetic(_ op: String, _ a: SQLValue, _ b: SQLValue, type: TypeDescriptor, constant: Bool = false) throws -> SQLValue {
         if case .interval(let interval) = a, op == "*" || op == "/" {
-            return .interval(try TemporalFunctions.scale(interval, factor: decimal(b), divide: op == "/"))
+            return .interval(try TemporalFunctions.scale(interval, factor: FloatFunctions.number(b), divide: op == "/"))
         }
         if case .interval(let interval) = b, op == "*" {
-            return .interval(try TemporalFunctions.scale(interval, factor: decimal(a)))
+            return .interval(try TemporalFunctions.scale(interval, factor: FloatFunctions.number(a)))
         }
         switch (a, b) {
         case (.interval(let left), .interval(let right)) where op == "+" || op == "-":

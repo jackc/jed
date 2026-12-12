@@ -8,13 +8,13 @@
 # requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, types.i32, types.date, func.make_date, func.named_arguments, resource.cost_metering
 
 # --- positional, named, mixed ------------------------------------------------
-# cost: 2
+# cost: 1
 query T nosort
 SELECT make_date(2024, 1, 15)
 ----
 2024-01-15
 
-# cost: 2
+# cost: 1
 query T nosort
 SELECT make_date(year => 2024, month => 2, day => 29)
 ----

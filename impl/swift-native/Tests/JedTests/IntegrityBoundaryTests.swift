@@ -74,13 +74,18 @@ final class IntegrityBoundaryTests: XCTestCase {
         let root = try XCTUnwrap(Bundle.module.url(forResource: "Fixtures", withExtension: nil))
         let images = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "jed" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        XCTAssertEqual(images.count, 144)
+        XCTAssertEqual(images.count, 171)
         let skips: [String: [IntegritySkip]] = [
             "collation_skew_corrupt.jed": [.init(object: "t_name_idx", reason: "missing_loaded_data")],
+            "host_gin_table.jed": [.init(object: "t_s", reason: "missing_host_type")],
+            "hostfunc_generated_table.jed": [.init(object: "t.b", reason: "missing_host_function")],
+            "hostfunc_generic_index_table.jed": [.init(object: "t_gen_idx", reason: "missing_host_function"),
+                .init(object: "t_mix_idx", reason: "missing_host_function")],
             "hostfunc_index_table.jed": [.init(object: "t_geo_idx", reason: "missing_host_function")],
             "hostfunc_check_table.jed": [.init(object: "t_a_check1", reason: "missing_host_function")],
             // Opened without the layouts extension: icase's custom key is unknown (host-types.md §2.3).
             "host_layouts_table.jed": [.init(object: "s_v", reason: "missing_host_type")],
+            "unparsable_gist_expression.jed": [.init(object: "addr_g", reason: "unparsable_definition")],
             "unparsable_definitions.jed": [.init(object: "e_r_excl", reason: "unparsable_definition"),
                 .init(object: "p_future_idx", reason: "unparsable_definition"), .init(object: "x_future_idx", reason: "unparsable_definition"),
                 .init(object: "c_v_check", reason: "unparsable_definition"), .init(object: "e_r_excl", reason: "unparsable_definition")]
@@ -93,12 +98,19 @@ final class IntegrityBoundaryTests: XCTestCase {
             do {
                 let credential = try name.hasPrefix("encrypted_") ? Credential.hostKey(Array(repeating: 0x4a, count: 32)) : nil
                 // host_inet_table is checked under the inet extension.
-                database = try Database.open(path.path, options: OpenOptions(environment: name == "host_inet_table.jed" ? inetEnvironment : environment, cacheBytes: 1024,
+                database = try Database.open(path.path, options: OpenOptions(environment: ["host_inet_table.jed", "host_exclude_table.jed", "unparsable_gist_expression.jed"].contains(name) ? inetEnvironment : environment, cacheBytes: 1024,
                     credential: credential, readOnly: true, locking: .exclusive))
             } catch {
                 XCTAssertEqual((error as? JedError)?.code, "XX001", name)
                 XCTAssertTrue(["cow_invalid_free_list.jed", "malformed_fk_type.jed", "malformed_missing_type.jed", "malformed_interior_cycle.jed", "malformed_generated_flags.jed",
-                    "malformed_decimal_scale.jed", "malformed_virtual_flags.jed"].contains(name), "unexpected open refusal \(name): \(error)")
+                    "malformed_binding_duplicate.jed", "malformed_binding_empty.jed", "malformed_binding_order.jed",
+                    "malformed_binding_origin.jed", "malformed_binding_signature.jed", "malformed_binding_symbol.jed",
+                    "malformed_gist_expression_gin.jed",
+                    "malformed_gist_expression_kind.jed",
+                    "malformed_gist_expression_missing_class.jed",
+                    "malformed_gist_expression_unique.jed",
+                    "malformed_gist_expression_wrong_class.jed",
+                    "malformed_gist_expression_type.jed", "malformed_decimal_scale.jed", "malformed_virtual_flags.jed"].contains(name), "unexpected open refusal \(name): \(error)")
                 rejected += 1; continue
             }
             defer { try? database.close() }
@@ -114,7 +126,7 @@ final class IntegrityBoundaryTests: XCTestCase {
             }
             checked += 1
         }
-        XCTAssertEqual(checked, 137); XCTAssertEqual(rejected, 7)
+        XCTAssertEqual(checked, 152); XCTAssertEqual(rejected, 19)
     }
     func testKeyBlockAlteredAtRestUnderTheOwner() throws {
         let path = try directory().appendingPathComponent("k.jed").path

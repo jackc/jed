@@ -171,7 +171,12 @@ internal enum DomainCommitPlanner {
                 }
                 if index.kind == 2 {
                     guard let value = snapshot.gistTrees[index.name], Int64(value.count) == store.count else { throw JedError.corruption("GiST leaf store disagrees with canonical tree") }
-                    table.indexes[ordinal].root = try value.root.map { try gist($0, ops: value.opclasses) } ?? zero
+                    if let source = value.source {
+                        table.indexes[ordinal].root = source.root
+                        gistPages.append(contentsOf: try source.references())
+                    } else {
+                        table.indexes[ordinal].root = try value.root.map { try gist($0, ops: value.opclasses) } ?? zero
+                    }
                 } else {
                     guard store.tree.pool === snapshot.pool else { throw JedError.corruption("index store belongs to another storage domain") }
                     table.indexes[ordinal].root = try store.tree.root.map { try visitTree($0, source: store.tree) } ?? zero
@@ -217,6 +222,11 @@ internal enum DomainCommitPlanner {
             for ordinal in table.indexes.indices {
                 let name = table.indexes[ordinal].name
                 if table.indexes[ordinal].kind == 2 {
+                    if let source = snapshot.gistTrees[name]?.source {
+                        table.indexes[ordinal].root = source.root
+                        gistPages.append(contentsOf: try source.references())
+                        continue
+                    }
                     let result = try snapshot.gistTrees[name]!.serialize(allocator: &allocation, codec: codec, entropy: entropy)
                     pages.append(contentsOf: result.pages); gistPages.append(contentsOf: result.pages.map(\.index))
                     table.indexes[ordinal].root = result.root
@@ -246,7 +256,7 @@ internal enum DomainCommitPlanner {
         let orphaned = try PageReachability.orphaned(previous.snapshot, kept: layout.kept,
             keptChains: layout.keptChains, pageCount: pageCount)
         let before = UInt64(previous.livePages) + UInt64(layout.written.count)
-        let removed = UInt64(previous.gistPages.count) + orphaned - UInt64(layout.deferral.retained.count + layout.catalogRetained.count)
+        let removed = UInt64(Set(previous.gistPages).subtracting(layout.gistPages).count) + orphaned - UInt64(layout.deferral.retained.count + layout.catalogRetained.count)
         guard removed <= before, before - removed <= UInt32.max else { throw JedError.corruption("live page count out of range") }
         return UInt32(before - removed)
     }

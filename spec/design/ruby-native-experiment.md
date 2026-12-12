@@ -66,6 +66,12 @@ passes in memory, disk and encrypted modes under both host APIs, with the runner
 default 1 GiB worker cap. It preserves experimental status and the historical
 benchmark evidence.
 
+The [December 12 refresh](../../impl/ruby-native/PARITY_UPDATE_2026-12-12.md)
+targets `75c6c26fe` and format v91. It adds persisted SQL definitions, selected
+kernel bindings, host type and planner changes, and updated fixture checks. The
+report distinguishes the passing selections from the outstanding SQL and storage
+gaps. The experiment remains frozen and the previous measurements are historical.
+
 The cleaned integration history retains the implementation, opt-in tooling and
 readable reports. Generated evidence and run-specific drivers remain on the
 [original experiment branch](../../bench/ruby-native/ARCHIVE.md); both Ruby result

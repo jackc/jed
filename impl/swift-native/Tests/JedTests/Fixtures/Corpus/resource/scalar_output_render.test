@@ -28,7 +28,7 @@ YWI=
 ab
 
 # Constant operands are free.
-# cost: 2
+# cost: 1
 query T nosort
 SELECT encode('\x6162'::bytea, 'hex')
 ----

@@ -41,6 +41,25 @@ final class HostTypeBoundaryTests: XCTestCase {
         fails("42883") { try builder.registerCast(source: "thing", target: "text", function: "missing", context: .explicit) }
     }
 
+    func testEngineKernelChecksTheContractAtRegistration() throws {
+        var builder = Environment.builder()
+        try builder.register(HostFunction(name: "plus", argumentTypes: ["i16", "i64"], resultType: "i64",
+                                          engineKernel: "int64_add"))
+        for (arguments, result, kernel) in [
+            (["i64"], "i64", "int64_add"), (["i32", "i64"], "i32", "int64_add"),
+            (["timestamp", "i64"], "i64", "int64_add"), (["i32"], "text", "text_lower"),
+            (["text"], "text", "unknown_kernel"),
+        ] {
+            fails("22023") {
+                try builder.register(HostFunction(name: "invalid", argumentTypes: arguments, resultType: result,
+                                                  engineKernel: kernel))
+            }
+        }
+        var changed = HostFunction(name: "different", argumentTypes: ["text"], resultType: "text", engineKernel: "text_upper")
+        changed.volatility = .volatile
+        fails("22023") { try builder.register(changed) }
+    }
+
     func testReopenWithoutTheTypeIsPerObject() throws {
         let file = try path()
         let created = try Database.create(options: CreateOptions(environment: try inet(), path: file))

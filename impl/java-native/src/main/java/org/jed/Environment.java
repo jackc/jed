@@ -36,11 +36,15 @@ public final class Environment {
             HostRegistry.CastContext c = switch (context) { case "explicit" -> HostRegistry.CastContext.EXPLICIT; case "assignment" -> HostRegistry.CastContext.ASSIGNMENT; case "implicit" -> HostRegistry.CastContext.IMPLICIT; default -> throw new SqlException("22023", "invalid cast context " + context); };
             hosts.registerCast(functions, source, target, function, c); return this;
         }
-        /** Binds an overloadable binary symbol to a registered two-argument host function (§6). */
-        public Builder registerOperator(String symbol, String function, String left, String right) { hosts.registerOperator(functions, symbol, function, left, right); return this; }
-        /** Registers the default GiST operator class of a host type (§7). */
+        /** Binds a prefix symbol to a one-argument function (§6). */
+        public Builder registerPrefixOperator(String symbol, String function, String right) { hosts.registerPrefixOperator(functions, symbol, function, right); return this; }
+        public Builder registerOperator(String symbol, String function, String left, String right) { return registerOperator(symbol, function, left, right, null); }
+        public Builder registerOperator(String symbol, String function, String left, String right, String commutator) {
+            hosts.registerOperator(functions, symbol, function, left, right, commutator); return this; }
         /** Registers a host aggregate (extensibility.md §4.2.3). */
         public Builder registerAggregate(HostAggregate aggregate) { hosts.registerAggregate(functions, java.util.Objects.requireNonNull(aggregate)); return this; }
+        public Builder registerGinOpclass(String type, HostGinOpclass opclass) { hosts.registerGinOpclass(type, java.util.Objects.requireNonNull(opclass)); return this; }
+        /** Registers a GiST operator class of a host type. The first class is its default (§7). */
         public Builder registerGistOpclass(String type, HostGistOpclass opclass) { hosts.registerGistOpclass(type, java.util.Objects.requireNonNull(opclass)); return this; }
         private final List<TimeZoneData> timeZones = new ArrayList<>();
         private final List<UnicodeData> unicode = new ArrayList<>();

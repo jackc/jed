@@ -4,10 +4,26 @@ internal static class HostFunctionExecution
 {
     internal static SqlValue Call(Resolved expression, SqlValue[] arguments, Meter meter, SqlValue[]? row)
     {
-        if (arguments.Any(value => value.IsNull)) return SqlValue.Null(expression.Type);
         var function = expression.HostFunction!;
-        return CheckResult(function, meter.HostBatches.TryGet(expression, row, out var prefetched)
-            ? prefetched : InvokeSingle(function, arguments));
+        if (function.Strict && arguments.Any(value => value.IsNull)) return SqlValue.Null(expression.Type);
+        if (function.SizeCost != 0)
+        {
+            long bytes = 0;
+            foreach (var value in arguments) if (!value.IsNull) bytes = Estimate.Add(bytes, OpenValue.PayloadBytes(value));
+            meter.Charge(Estimate.Multiply(function.SizeCost, bytes));
+            meter.Guard();
+        }
+        SqlValue raw;
+        if (function.ContextKernel is { } kernel)
+        {
+            try { raw = kernel(new(meter, function.Volatility), arguments); }
+            catch (Exception error) when (error is not (SqlException or OperationCanceledException)) { throw NormalizeError(error); }
+        }
+        else raw = meter.HostBatches.TryGet(expression, row, out var prefetched)
+            ? prefetched : InvokeSingle(function, arguments);
+        var result = CheckResult(function, raw);
+        if (function.ChargesGrowth) Evaluate.Growth(expression.Args, result, meter);
+        return result;
     }
     internal static SqlValue InvokeSingle(HostFunction function, IReadOnlyList<SqlValue> arguments)
     {

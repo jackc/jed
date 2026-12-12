@@ -32,6 +32,7 @@ import qualified Data.Map.Strict as M
 import Jed.Ast (Name)
 import Jed.Catalog
 import Jed.Error
+import Jed.Encoding (corrupt)
 import Jed.Gist (buildGist, decodeGistLeaf, gistNodeCount, gistOpFor)
 import Jed.Storage.Cell
 import Jed.Storage.Leaf (Entry (..))
@@ -178,7 +179,7 @@ gistPages :: Index -> Int
 gistPages ix =
   let ops = [gistOpFor (ikType k) | k <- ixKeys ix]
       leaves = [lf | e <- treeEntries (ixTree ix), Right lf <- [decodeGistLeaf ops (eKey e)]]
-   in if null leaves then 0 else gistNodeCount (buildGist ops leaves)
+   in if tCount (ixTree ix) == 0 then 0 else gistNodeCount (maybe (buildGist ops leaves) id (ixGistTree ix))
 
 -- | The trees of a domain in commit order: tables by name, each data tree then its ordered and GIN
 -- index trees (a GiST index is counted whole, apart).
@@ -420,6 +421,9 @@ commitPages ref old new = do
     x <- domainDirty d old new
     pure [d | x]
   unless (null dirty) $ do
+    -- Retaining or retiring the same image root twice would free a live page.
+    let roots = [root | t <- M.elems (snTables old), ix <- tblIndexes t, Just (root, _) <- [ixGistImage ix]]
+    when (S.size (S.fromList roots) /= length roots) $ throwIO (corrupt "shared GiST root")
     (model1, plans) <- foldM (planOne old new) (model0, []) dirty
     writeIORef ref model1
     case [p | Left p <- plans] of

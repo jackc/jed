@@ -36,7 +36,9 @@ internal final class ResolvedRegexFunction {
         if let pattern = literal(1), let ignoreCase {
             // Validate flag spelling during execution, after numeric arguments;
             // only the literal i bit is needed to prepare the immutable NFA.
-            let program = try RegexProgram.compile(pattern: pattern, options: RegexOptions(ignoreCase: ignoreCase), fold: { unicode.simpleLower($0) })
+            // Failed preparation defers the error to the first non-NULL
+            // evaluation, exactly as for a non-constant pattern (regex.md §5).
+            let program = try? RegexProgram.compile(pattern: pattern, options: RegexOptions(ignoreCase: ignoreCase), fold: { unicode.simpleLower($0) })
             return ResolvedRegexFunction(program: program)
         }
         return ResolvedRegexFunction()

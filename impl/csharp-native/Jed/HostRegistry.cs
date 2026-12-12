@@ -59,7 +59,9 @@ internal static class HostRegistration
             throw new SqlException(SqlStates.InvalidParameterValue, $"host type {type.Name}: a custom key or not comparable needs the varbytes class, and not both");
         if (type.TypmodFormMismatch)
             throw new SqlException(SqlStates.InvalidParameterValue, $"host type {type.Name}: the typmod apply form does not match its class");
-        if (type.HasTypmod && (type.TypmodOut is null || type.TypmodApply is null && type.IntTypmodApply is null))
+        if (type.HasCodecModifier && type.TypmodIn is not null)
+            throw new SqlException(SqlStates.InvalidParameterValue, $"host type {type.Name} already has a codec modifier");
+        if (type.TypmodIn is not null && (type.TypmodOut is null || type.TypmodApply is null && type.IntTypmodApply is null))
             throw new SqlException(SqlStates.InvalidParameterValue, $"host type {type.Name}: a typmod needs in, out and apply");
         if (type.ClassRule is not null)
         {
@@ -83,39 +85,27 @@ internal static class HostRegistration
         if (source == target) throw new SqlException(SqlStates.InvalidObjectDefinition, $"source and target types of a cast are the same: {source.Name()}");
         var function = functions.FirstOrDefault(f => f.Name == functionName && f.Arguments.Count == 1 && f.Arguments[0] == source && f.Result == target)
             ?? throw new SqlException(SqlStates.UndefinedFunction, $"function {functionName}({source.Name()}) returning {target.Name()} does not exist");
-        var builtinPair = !source.IsHost && !target.IsHost;
-        if (casts.Any(cast => cast.Source == source && cast.Target == target)
-            || builtinPair && (CastCatalog.Pairs.Any(pair => pair.Item1 == source && pair.Item2 == target) || BuiltinCastExists(source, target)))
+        if (!source.IsHost && !target.IsHost)
+            throw new SqlException(SqlStates.InsufficientPrivilege, "a cast must own its source or target type");
+        if (casts.Any(cast => cast.Source == source && cast.Target == target))
             throw new SqlException(SqlStates.DuplicateObject, $"cast from type {source.Name()} to type {target.Name()} already exists");
-        if (builtinPair && context == HostCastContext.Implicit)
-            throw Errors.Unsupported("an implicit cast between two built-in types is not supported");
         return new(source, target, function, context);
     }
-
-    // A pair jed already casts (casts.toml rows are CastCatalog.Pairs; the I/O casts to and from
-    // text are rows there too).
-    private static bool BuiltinCastExists(SqlType source, SqlType target) => false;
 
     internal static HostOperator Operator(string symbol, string functionName, SqlType left, SqlType right,
         IReadOnlyList<HostFunction> functions, IReadOnlyCollection<HostOperator> operators, Func<string, SqlType, SqlType, bool> builtinAccepts)
     {
-        if (!Lexes(symbol)) throw Errors.Syntax($"syntax error at or near \"{symbol}\"");
-        if (!FunctionCatalog.OverloadableOperators.Contains(symbol, StringComparer.Ordinal))
+        if (!Lexer.OperatorSymbol(symbol)) throw Errors.Syntax($"syntax error at or near \"{symbol}\"");
+        if (!FunctionCatalog.OverloadableOperators.Contains(symbol, StringComparer.Ordinal) && !Lexer.GenericOperator(symbol) && !FunctionCatalog.HostPredicates.Contains(symbol))
             throw Errors.Unsupported($"operator {symbol} cannot be overloaded");
         var function = functions.FirstOrDefault(f => f.Name == functionName && f.Arguments.Count == 2 && f.Arguments[0] == left && f.Arguments[1] == right)
             ?? throw new SqlException(SqlStates.UndefinedFunction, $"function {functionName}({left.Name()}, {right.Name()}) does not exist");
         if (operators.Any(op => op.Symbol == symbol && op.Left == left && op.Right == right))
             throw new SqlException("42723", $"operator {symbol}({left.Name()}, {right.Name()}) already exists");
+        if (FunctionCatalog.HostPredicates.Contains(symbol) && (!(left.IsHost || right.IsHost) || function.Result != SqlType.Boolean))
+            throw Errors.Unsupported("predicate requires a host operand and boolean result");
         if (builtinAccepts(symbol, left, right))
             throw new SqlException("42723", $"operator {symbol}({left.Name()}, {right.Name()}) already exists");
         return new(symbol, function, left, right);
     }
-
-    private static readonly string[] LexedOperators =
-    [
-        "+", "-", "*", "/", "%", "^", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "<<=", ">>=",
-        "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@", "=", "<>", "!=", "<", ">", "<=", ">=",
-        "~", "~*", "!~", "!~*", "~~", "!~~", "~~*", "!~~*",
-    ];
-    private static bool Lexes(string symbol) => LexedOperators.Contains(symbol, StringComparer.Ordinal);
 }

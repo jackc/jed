@@ -1,5 +1,11 @@
 # C# experiment host and tool gates
 
+## Partial refresh on 2026-12-12
+
+For the v91 target at `75c6c26fe`, use the [scope](csharp-native-scope.md) and
+[verification results](../../impl/csharp-native/VERIFICATION.md). The v56 matrix below
+records historical evidence.
+
 ## Sync gates (2026-12-01)
 
 Current target: `637bd3e7a701fcc4f571cc24b39ac6198af14d36`, format v56, Linux

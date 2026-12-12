@@ -69,7 +69,7 @@ internal static class SimulationStorageChecks
             {
                 if (index.Kind == 2)
                 {
-                    if (index.Gist is { } gist) foreach (var page in gist.Pages) Page(page);
+                    if (index.Gist is { } gist) foreach (var page in await gist.PagesAsync(default)) Page(page);
                     else Require(index.Root == 0, "committed GiST has no live tree");
                     continue;
                 }

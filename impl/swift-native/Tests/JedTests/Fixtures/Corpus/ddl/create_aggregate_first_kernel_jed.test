@@ -1,0 +1,30 @@
+# An engine aggregate can be the first routine in a fresh environment (grammar.md §63).
+# No host extension is loaded. The disk walk reopens between each definition and its use.
+# KERNEL is jed-specific. The row queries also run with PostgreSQL string_agg and count.
+# requires: ddl.create_aggregate, ddl.create_aggregate_kernel, ddl.create_table, dml.insert, dml.insert_multi_row, query.select, query.aggregates, query.aggregate_order_by, types.i32, types.text
+
+statement ok
+CREATE AGGREGATE gather_words(text, text) (KERNEL = 'text_string_agg')
+
+statement ok
+CREATE TABLE words (id i32, word text)
+
+statement ok
+INSERT INTO words VALUES (3, 'second'), (2, NULL), (1, 'first')
+
+query T nosort
+SELECT gather_words(word, ', ' ORDER BY id) FROM words
+----
+first, second
+
+statement ok
+DROP AGGREGATE gather_words(text, text)
+
+# The registry is empty again. A zero-argument aggregate needs no host types either.
+statement ok
+CREATE AGGREGATE tally(*) (KERNEL = 'star_count')
+
+query I nosort
+SELECT tally(*) FROM words
+----
+3

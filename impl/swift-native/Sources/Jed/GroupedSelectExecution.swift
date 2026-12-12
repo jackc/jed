@@ -530,7 +530,7 @@ internal enum ValueEqualityKey {
         case .null: writer.u8(0)
         case .boolean(let value): writer.u8(1); writer.u8(value ? 1 : 0)
         case .integer(let value): writer.u8(2); writer.u64(UInt64(bitPattern: value))
-        case .decimal(let value): writer.u8(3); bytes(try value.keyBytes(), to: &writer)
+        case .decimal(let value): writer.u8(3); bytes(value.keyBytes(), to: &writer)
         case .f32(let raw):
             writer.u8(4); let value = Float(bitPattern: raw)
             writer.u32(value == 0 ? 0 : ValueCodec.canonicalFloat32(raw))
@@ -570,6 +570,7 @@ internal enum ValueEqualityKey {
             }
             writer.u8(21)
             switch value.payload {
+            case .scalar(let v): try append(v, to: &writer)
             case .bytes: bytes(value.orderBytes!, to: &writer)
             case .integer(let v): writer.u64(UInt64(bitPattern: v))
             case .boolean(let v): writer.u8(v ? 1 : 0)
@@ -581,7 +582,7 @@ internal enum ValueEqualityKey {
         switch value {
         case .null: writer.u8(0)
         case .boolean(let value): writer.u8(1); writer.u8(value ? 1 : 0)
-        case .number(let value): writer.u8(2); bytes(try value.keyBytes(), to: &writer)
+        case .number(let value): writer.u8(2); bytes(value.keyBytes(), to: &writer)
         case .string(let value): writer.u8(3); bytes(value.utf8, to: &writer)
         case .array(let values):
             writer.u8(4); writer.u64(UInt64(values.count)); for value in values { try json(value, to: &writer) }

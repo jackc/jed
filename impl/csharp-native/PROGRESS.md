@@ -1,5 +1,25 @@
 # C# experiment progress
 
+## Partial refresh on 2026-12-12
+
+The experiment targets master `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`, format v91.
+The previous pin was `6788ec9b6`. The catalog generator consumes implicit cast costs,
+host predicate symbols and the engine codec descriptors from the shared spec.
+
+The storage work covers the current catalog encoding, on-demand GiST reads, immutable
+path edits, retained pages, and rekey with preserved slot order. The SQL work includes
+numeric literal typing, implicit float conversion, interval scaling, generic and prefix
+operators, host codecs, dependency pins and expanded constant folding. The host builder
+tracks component order and ownership across nested scopes and environment copies.
+Host GiST opclasses support named classes, predicate bounds, join probes and exclusion
+rechecks. The refresh adds character length checks during `ALTER COLUMN TYPE`
+without `USING`, when applying retained defaults and when reading composite text,
+including array fields. The latest update validates stored jsonpath text without changing
+its bytes. It adds scalar calls in FROM, array bounds syntax, domain cast collation,
+record comparison checks and enum and domain entries in `jed_types`.
+The [scope](../../spec/design/csharp-native-scope.md) and
+[verification record](VERIFICATION.md) describe the remaining gaps and checks.
+
 ## Sync to master — 2026-12-08
 
 This sync targets `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, **format v75** (922 pinned SQL files,

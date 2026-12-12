@@ -5,6 +5,7 @@ try
     if (args is ["performance-ready"]) { await PerformanceDiagnostics.Ready(); return 0; }
     if (args is ["performance", var performanceInput]) { await PerformanceDiagnostics.Run(performanceInput); return 0; }
     if (args is ["stress", var stressInput, var stressStorage]) { await StressRunner.Run(stressInput, stressStorage); return 0; }
+    if (args is ["catalogs", var catalogRoot]) { await StorageTests.Catalogs(Path.Combine(catalogRoot, "spec/fileformat/fixtures")); return 0; }
     if (args is ["native-api"]) { await NativeApiTests.Run(); return 0; }
     if (args is ["host-functions"]) { await HostFunctionTests.Run(); return 0; }
     if (args is ["change-notifications"]) { await ChangeNotificationTests.Run(); return 0; }

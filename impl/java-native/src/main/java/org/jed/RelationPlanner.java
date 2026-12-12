@@ -41,6 +41,10 @@ final class RelationPlanner {
         if (syntax instanceof SqlParser.JsonTable table) return new JsonTablePlan(table, environment.lateralPrefix() == null ? environment : environment.child(environment.lateralPrefix()));
         if (syntax instanceof SqlParser.TableFunction function) {
             QueryEnvironment scope = environment.lateralPrefix() == null ? environment : environment.child(environment.lateralPrefix());
+            if (function.call().star()) {
+                if (AggregatePlan.aggregateName(function.call().name())) throw new SqlException("42803", "aggregate in FROM");
+                scope.resolver().checkScalarStar(function.call());
+            }
             RelationPlan source = JsonRecordPlan.recognized(function.call().name()) ? new JsonRecordPlan(function, scope) : new TableFunctionPlan(function, scope);
             return new FilteredRelation(source, scope);
         }

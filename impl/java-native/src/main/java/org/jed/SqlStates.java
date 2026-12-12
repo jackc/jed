@@ -1,4 +1,4 @@
-// Generated data from 6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f.
+// Generated data from 75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8.
 // Regenerate only with mise run java-native:codegen.
 package org.jed;
 
@@ -64,6 +64,7 @@ public final class SqlStates {
     public static final String STALE_KEY = "28P04";
     public static final String INVALID_SAVEPOINT_SPECIFICATION = "3B001";
     public static final String EXTERNAL_ROUTINE_EXCEPTION = "38000";
+    public static final String READING_SQL_DATA_NOT_PERMITTED = "38004";
     public static final String SYNTAX_ERROR = "42601";
     public static final String INVALID_NAME = "42602";
     public static final String UNDEFINED_TABLE = "42P01";
@@ -87,6 +88,7 @@ public final class SqlStates {
     public static final String INVALID_RECURSION = "42P19";
     public static final String UNDEFINED_PARAMETER = "42P02";
     public static final String INVALID_OBJECT_DEFINITION = "42P17";
+    public static final String INVALID_FUNCTION_DEFINITION = "42P13";
     public static final String INVALID_COLUMN_DEFINITION = "42611";
     public static final String WINDOWING_ERROR = "42P20";
     public static final String COLLATION_MISMATCH = "42P21";

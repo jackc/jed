@@ -1,0 +1,303 @@
+package org.jed;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.stream.Stream;
+import static org.jed.RoutineCatalog.*;
+
+/** Main-database scalar LANGUAGE internal definitions (builtin-registration.md D12a). */
+final class SqlFunctions {
+    private SqlFunctions() {}
+    static Stream<Function> definitions(Engine.Snapshot snapshot) {
+        return snapshot.routines().stream().filter(Function.class::isInstance).map(Function.class::cast);
+    }
+    static Stream<List<SqlValue>> rows(Engine.Snapshot snapshot) {
+        return definitions(snapshot).sorted(Comparator.comparing(Function::key, SqlText::compare)).map(fn -> {
+            String args = String.join(", ", fn.parameters().stream().map(p -> (p.variadic() ? "VARIADIC " : "")
+                + (p.name() == null ? "" : TextQuotes.identifier(p.name()) + " ") + p.type()
+                + (p.defaultText() == null ? "" : " DEFAULT " + p.defaultText())).toList());
+            String result = switch (fn.returns()) {
+                case 1 -> "SETOF " + fn.result();
+                case 2 -> "TABLE(" + String.join(", ", fn.fields().stream().map(f -> TextQuotes.identifier(f.name()) + " " + f.type()).toList()) + ")";
+                default -> fn.result();
+            };
+            String sql = "CREATE FUNCTION " + TextQuotes.identifier(fn.name()) + "(" + args + ") RETURNS " + result
+                + " LANGUAGE internal" + (fn.returns() == 3 ? " WINDOW" : "") + " AS " + TextQuotes.literal(fn.kernel());
+            return List.of(SqlValue.ofText(fn.name()), SqlValue.ofText(args), SqlValue.ofText(result), SqlValue.ofText(fn.kernel()), SqlValue.ofText(sql));
+        });
+    }
+    private static SqlException unavailable(String name) { return new SqlException("XX002", "unavailable kernel: " + name); }
+    private static SqlException missing(String name) { return new SqlException("42883", "function does not exist: " + name); }
+    private static SqlException invalid(String message) { return new SqlException("42P13", message); }
+    private static SqlException duplicate(String key) { return new SqlException("42723", "function already exists: " + key); }
+    private static SqlException dependent(String key) { return new SqlException("2BP01", "dependent objects use " + key); }
+    private static KernelCatalog.Fact kernel(String name) {
+        for (var fact : KernelCatalog.FACTS) if (fact.name().equals(name)) return fact;
+        return null;
+    }
+    static SqlType type(String spelling, ScalarPlan.Resolver resolver) {
+        boolean array = spelling.endsWith("[]");
+        return resolver.declaredType(new SqlParser.TypeName(array ? spelling.substring(0, spelling.length()-2) : spelling, -1, -1, array ? 1 : 0));
+    }
+    private static boolean meets(KernelCatalog.Slot slot, SqlType use) {
+        SqlType type = use.erased().withoutModifiers();
+        if (!slot.layout()) return slot.names().contains(type.toString());
+        if (!TypeDirectory.scalar(type) || type.kind() == SqlType.Kind.ENUM) return false;
+        if (type.isHost()) throw new SqlException("0A000", "host layout kernel adapters are not available");
+        return slot.names().contains(TypeDirectory.preloaded(TypeDirectory.name(type)).layoutClass());
+    }
+    private static void checkContract(Function fn, KernelCatalog.Fact kernel, ScalarPlan.Resolver resolver) {
+        if (!kernel.available()) throw new SqlException("0A000", "unavailable for registration: " + fn.kernel());
+        if (!kernel.kind().equals("scalar") || fn.returns() != 0 || fn.parameters().size() != kernel.args().size()
+            || !meets(kernel.result(), type(fn.result(), resolver))) throw new SqlException("22023", "kernel signature mismatch");
+        for (int i = 0; i < fn.parameters().size(); i++) {
+            if (!meets(kernel.args().get(i), type(fn.parameters().get(i).type(), resolver)))
+                throw new SqlException("22023", "kernel parameter type mismatch");
+        }
+    }
+    private static boolean names(Object syntax, String name) {
+        if (syntax == null) return false;
+        if (syntax instanceof List<?> list) return list.stream().anyMatch(child -> names(child, name));
+        if (syntax instanceof SqlParser.Call call && call.name().equals(name)) return true;
+        for (Object child : SqlParser.depthChildren(syntax)) if (names(child, name)) return true;
+        return false;
+    }
+    private static boolean bound(List<HostDependencies.Dependency> deps, Function fn) {
+        for (var dep : deps) if (dep.origin() == 1 && dep.name().equals(fn.name())
+            && dep.spellings().subList(0, dep.arguments().size()).equals(fn.parameters().stream().map(Parameter::type).toList())) return true;
+        return false;
+    }
+    private static boolean stored(Engine.Snapshot snapshot, Function fn) {
+        for (var table : snapshot.tables().values()) {
+            for (var index : table.indexes()) if (bound(index.hostDependencies(), fn)) return true;
+            for (var check : table.checks()) if (bound(check.hostDependencies(), fn)) return true;
+            for (var column : table.columns()) if (names(column.defaultValue(), fn.name())
+                || column.generated() != null && bound(column.generated().dependencies(), fn)) return true;
+        }
+        return false;
+    }
+    static Engine.Snapshot create(SqlParser.CreateFunction command, Engine.Snapshot snapshot, QueryEnvironment environment) {
+        if (AggregatePlan.aggregateName(command.name()) || WindowCatalog.FACTS.stream().anyMatch(f -> f.name().equals(command.name())))
+            throw duplicate(command.name());
+        var resolver = environment.resolver();
+        var params = new ArrayList<Parameter>();
+        for (var p : command.parameters()) {
+            SqlType declared = resolver.declaredType(p.type());
+            params.add(new Parameter(p.name(), declared.declared(), p.defaultValue() == null ? null : p.defaultValue().text(), p.variadic()));
+        }
+        String result = resolver.declaredType(command.result()).declared();
+        Function fn = new Function(command.name(), params, result, command.form(), List.of(), command.kernel(), 0);
+        Function old = definitions(snapshot).filter(f -> f.key().equals(fn.key())).findFirst().orElse(null);
+        if (old != null) {
+            if (!command.replace()) throw duplicate(fn.key());
+            if (!old.result().equals(result) || old.returns() != fn.returns()) throw invalid("cannot change function result");
+            for (int i = 0; i < params.size(); i++) {
+                var previous = old.parameters().get(i);
+                if (previous.name() != null && !previous.name().equals(params.get(i).name())
+                    || previous.defaultText() != null && params.get(i).defaultText() == null) throw invalid("cannot change parameter name or remove default");
+            }
+            if (!params.equals(old.parameters()) && stored(snapshot, old)) throw dependent(fn.key());
+        }
+        boolean defaults = false;
+        Set<String> names = new HashSet<>();
+        for (var p : params) {
+            if (p.name() != null && !names.add(p.name())) throw invalid("duplicate parameter name");
+            if (p.variadic()) throw new SqlException("0A000", "variadic SQL definitions are not supported");
+            if (p.defaultText() != null) defaults = true;
+            else if (defaults) throw invalid("non-default parameter follows a default");
+        }
+        var fact = kernel(fn.kernel());
+        if (fact == null) throw missing(fn.kernel());
+        checkContract(fn, fact, resolver);
+        if (command.volatility() != null && !command.volatility().equals(fact.volatility())
+            || command.strict() != null && command.strict() != fact.strict()
+            || command.leakproof() != null && command.leakproof() == fact.traps() || command.cost())
+            throw new SqlException("22023", "function facts differ from kernel");
+        for (var p : command.parameters()) if (p.defaultValue() != null) {
+            DefaultExpression.validate(p.defaultValue());
+            Engine.assignment(resolver, p.defaultValue().expression(), resolver.declaredType(p.type()));
+        }
+        var definitions = new ArrayList<>(snapshot.routines());
+        definitions.remove(old);
+        definitions.add(fn);
+        return snapshot.withRoutines(definitions);
+    }
+    private static Function target(SqlParser.FunctionTarget target, Engine.Snapshot snapshot, QueryEnvironment environment, boolean ifExists) {
+        String key = target.parameters() == null ? null : signature(target.name(),
+            target.parameters().stream().map(p -> environment.resolver().declaredType(p.type()).declared()).toList());
+        var candidates = definitions(snapshot).filter(f -> f.name().equals(target.name()) && (key == null || f.key().equals(key))).toList();
+        if (candidates.size() > 1) throw new SqlException("42725", "ambiguous function: " + target.name());
+        if (!candidates.isEmpty()) return candidates.getFirst();
+        if (ifExists) return null;
+        throw missing(target.name());
+    }
+    private static SqlParser.Expr defaultValue(Parameter parameter) {
+        var expression = new SqlParser("SELECT " + parameter.defaultText()).parse().items().getFirst().expression();
+        DefaultExpression.validate(expression);
+        return expression;
+    }
+    private static boolean mentions(Function user, String name) {
+        for (var param : user.parameters()) if (param.defaultText() != null && names(defaultValue(param), name)) return true;
+        return false;
+    }
+    static Engine.Snapshot dropTypes(List<String> types, Engine.Snapshot snapshot, boolean cascade, Engine engine) {
+        var signatures = new HashSet<>(types);
+        for (var type : types) signatures.add(type + "[]");
+        var users = definitions(snapshot).filter(fn -> signatures.contains(fn.result())
+            || fn.parameters().stream().anyMatch(p -> signatures.contains(p.type()))
+            || fn.fields().stream().anyMatch(f -> signatures.contains(f.type()))).toList();
+        if (!users.isEmpty() && !cascade) throw dependent(users.getFirst().key());
+        return remove(users, snapshot, cascade, engine, null);
+    }
+    static Engine.Snapshot drop(SqlParser.DropFunction command, Engine.Snapshot snapshot, QueryEnvironment environment, Engine engine) {
+        var targets = new ArrayList<Function>();
+        for (var ref : command.targets()) {
+            var fn = target(ref, snapshot, environment, command.ifExists());
+            if (fn != null && !targets.contains(fn)) targets.add(fn);
+        }
+        return remove(targets, snapshot, command.cascade(), engine, environment);
+    }
+    private static boolean viewDefaultUses(Function fn, Engine.View view) {
+        for (var column : view.columns()) if (column.defaultText() != null
+                && names(CatalogCodec.storedExpression(column.defaultText(), "view default"), fn.name())) return true;
+        return false;
+    }
+    private static boolean viewUses(Function fn, Engine.View view, QueryEnvironment environment) {
+        if (viewDefaultUses(fn, view)) return true;
+        if (!names(view.query(), fn.name())) return false;
+        if (environment == null) return true;
+        QueryEnvironment trace = environment.viewScope(view.name()).shape();
+        trace.selectedFunctions = new HashSet<>();
+        try (QueryPlan plan = trace.plan(view.query())) {
+            return trace.selectedFunctions.contains(fn.key());
+        } catch (SqlException cannotResolve) {
+            return true; // A broken view retains the conservative name dependency.
+        }
+    }
+    private static Engine.Snapshot remove(List<Function> targets, Engine.Snapshot snapshot, boolean cascade, Engine engine,
+                                          QueryEnvironment environment) {
+        if (targets.isEmpty()) return snapshot;
+        var dropping = new ArrayList<>(targets);
+        var views = new ArrayList<String>();
+        for (int i = 0; i < dropping.size(); i++) {
+            var fn = dropping.get(i);
+            if (stored(snapshot, fn)) {
+                if (cascade) throw new SqlException("0A000", "cannot cascade into stored expressions");
+                throw dependent(fn.key());
+            }
+            for (var user : definitions(snapshot).toList()) if (!dropping.contains(user) && mentions(user, fn.name())) {
+                if (!cascade) throw dependent(fn.key());
+                dropping.add(user);
+            }
+            for (var view : snapshot.views().values()) if (viewUses(fn, view, environment)) {
+                if (!cascade) throw dependent(fn.key());
+                if (!views.contains(view.name())) views.add(view.name());
+            }
+        }
+        if (!views.isEmpty()) snapshot = engine.dropViews(views, snapshot);
+        var definitions = new ArrayList<>(snapshot.routines());
+        definitions.removeAll(dropping);
+        return snapshot.withRoutines(definitions);
+    }
+    static Engine.Snapshot rename(SqlParser.RenameFunction command, Engine.Snapshot snapshot, QueryEnvironment environment) {
+        var old = target(command.target(), snapshot, environment, false);
+        var fn = new Function(command.name(), old.parameters(), old.result(), old.returns(), old.fields(), old.kernel(), old.version());
+        if (definitions(snapshot).anyMatch(f -> f.key().equals(fn.key()))) throw duplicate(fn.key());
+        if (stored(snapshot, old) || definitions(snapshot).anyMatch(user -> mentions(user, old.name()))
+                || snapshot.views().values().stream().anyMatch(v -> viewDefaultUses(old, v) || names(v.query(), old.name())))
+            throw new SqlException("0A000", "cannot rename a function with stored uses");
+        var definitions = new ArrayList<>(snapshot.routines());
+        definitions.set(definitions.indexOf(old), fn);
+        return snapshot.withRoutines(definitions);
+    }
+    record Call(Function definition, KernelCatalog.Fact kernel, ScalarPlan.Expression body) implements ScalarPlan.Eval {
+        public SqlValue run(CostMeter meter) { return body.run(meter); }
+        HostDependencies.Dependency dependency(String role) {
+            var spelling = new ArrayList<>(definition.parameters().stream().map(Parameter::type).toList());
+            spelling.add(definition.result());
+            return new HostDependencies.Dependency(definition.name(), Collections.nCopies(definition.parameters().size(), SqlType.UNKNOWN),
+                SqlType.UNKNOWN, definition.kernel(), definition.version(), List.of(role), 1, spelling);
+        }
+    }
+    static boolean current(HostDependencies.Dependency dep, CostMeter meter) {
+        return meter != null && meter.routines.stream().anyMatch(definition -> definition instanceof Function fn
+            && bound(List.of(dep), fn) && fn.result().equals(dep.spellings().getLast()) && fn.kernel().equals(dep.componentId())
+            && fn.version() == dep.semanticVersion() && fn.version() == 0 && kernel(fn.kernel()) != null);
+    }
+    private record Candidate(Function fn, List<SqlParser.Expr> args, int score) {}
+    private static Candidate match(Function fn, SqlParser.Call call, ScalarPlan.Resolver resolver) {
+        if (fn.parameters().size() < call.args().size()) return null;
+        var args = new ArrayList<SqlParser.Expr>(Collections.nCopies(fn.parameters().size(), null));
+        int score = 0;
+        for (int i = 0; i < call.args().size(); i++) {
+            int index = i;
+            SqlParser.Expr arg = call.args().get(i);
+            if (arg instanceof SqlParser.NamedArgument named) {
+                index = 0;
+                while (index < args.size() && !named.name().equals(fn.parameters().get(index).name())) index++;
+                if (index == args.size()) return null;
+                arg = named.value();
+            }
+            if (args.set(index, arg) != null) return null;
+            if (HostFunctions.unknownSlot(arg)) continue;
+            var target = type(fn.parameters().get(index).type(), resolver).erased();
+            int cost = HostFunctions.conversion(resolver.resolve(arg, null).type(), target, HostFunctions.origin(arg), HostCasts.registry(resolver));
+            if (cost == Integer.MAX_VALUE) return null;
+            score += cost;
+        }
+        for (int i = 0; i < args.size(); i++) if (args.get(i) == null && fn.parameters().get(i).defaultText() == null) return null;
+        return new Candidate(fn, args, score);
+    }
+    static ScalarPlan.Expression resolve(SqlParser.Call syntax, ScalarPlan.Resolver resolver) {
+        var env = resolver.environment();
+        if (env == null || env.readRoot == null || env.readRoot.routines().isEmpty()) return null;
+        Candidate best = null;
+        boolean tie = false;
+        for (var definition : env.readRoot.routines()) {
+            if (!(definition instanceof Function fn) || fn.returns() != 0 || !fn.name().equals(syntax.name())) continue;
+            if (resolver.routinePins != null && !bound(resolver.routinePins, fn)) continue;
+            Candidate candidate = match(fn, syntax, resolver);
+            if (candidate == null) continue;
+            if (best == null || candidate.score() < best.score()) { best = candidate; tie = false; }
+            else if (candidate.score() == best.score()) tie = true;
+        }
+        if (best == null) return null;
+        if (resolver.routinePins == null && syntax.args().stream().noneMatch(SqlParser.NamedArgument.class::isInstance)
+                && FunctionCatalog.FACTS.stream().anyMatch(f -> f.name().equals(syntax.name()) && f.arity() == syntax.args().size())) {
+            var actual = syntax.args().stream().map(a -> resolver.resolve(a, null)).toList();
+            if (HostFunctions.builtinScore(syntax, actual) <= best.score()) return null;
+        }
+        if (tie) throw new SqlException("42725", "ambiguous function: " + syntax.name());
+        if (syntax.distinct() || syntax.filter() != null || !syntax.order().isEmpty() || syntax.withinGroup())
+            throw new SqlException("42809", "aggregate decoration on scalar function");
+        Function fn = best.fn();
+        if (env.selectedFunctions != null) env.selectedFunctions.add(fn.key());
+        SqlType result = type(fn.result(), resolver).erased();
+        var kernel = kernel(fn.kernel());
+        if (kernel == null || fn.version() != 0 || !kernel.available())
+            return new ScalarPlan.Expression(result, meter -> { throw unavailable(fn.kernel()); });
+        checkContract(fn, kernel, resolver);
+        List<ScalarPlan.Expression> inputs = new ArrayList<>();
+        for (int i = 0; i < fn.parameters().size(); i++) {
+            Parameter parameter = fn.parameters().get(i);
+            SqlParser.Expr arg = best.args().get(i);
+            SqlType target = type(parameter.type(), resolver);
+            if (arg == null) {
+                if (env.meter().routineDepth >= 32 || ++env.meter().expandedDefaults > 4096) throw new SqlException("54001", "function defaults nested too deeply");
+                env.meter().routineDepth++;
+                try {
+                    var value = defaultValue(parameter);
+                    env.meter().privileges().checkDefault(value, env);
+                    inputs.add(Engine.assignment(env.resolver(), value, target));
+                } finally { env.meter().routineDepth--; }
+            } else inputs.add(Engine.assignment(resolver, arg, target));
+        }
+        ScalarPlan.Expression body = resolver.kernel(kernel, inputs, result);
+        if (!body.type().equals(result)) throw new SqlException("0A000", "kernel result layout is not supported");
+        return new ScalarPlan.Expression(result, new Call(fn, kernel, body), body.constant(), body.collation());
+    }
+}

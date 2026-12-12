@@ -9,7 +9,9 @@ internal static class OpenOperators
         if (expression.Op == "||" && (left.Type.Kind == SqlKind.Array || right.Type.Kind == SqlKind.Array))
         {
             var name = left.Type.Kind == SqlKind.Array && right.Type.Kind == SqlKind.Array || left.Type.Kind == SqlKind.Array && right.Type == SqlType.Unknown || right.Type.Kind == SqlKind.Array && left.Type == SqlType.Unknown ? "array_cat" : left.Type.Kind == SqlKind.Array ? "array_append" : "array_prepend";
-            return OpenResolve.TryCall(expression with { Op = "call", Text = name, Args = [new("bound", "", [], Binding: left), new("bound", "", [], Binding: right)] }, out result);
+            var matched = OpenResolve.TryCall(expression with { Op = "call", Text = name, Args = [new("bound", "", [], Binding: left), new("bound", "", [], Binding: right)] }, out result);
+            if (matched) result = result with { ArrayOperator = true };
+            return matched;
         }
         if (left.Type.Kind == SqlKind.Range || right.Type.Kind == SqlKind.Range)
         {
@@ -39,7 +41,7 @@ internal static class OpenOperators
     }
     internal static Resolved Quantified(Expression expression)
     {
-        static bool BareElements(Expression value) => value.Op == "array" && value.Args.Length != 0 && value.Args.All(element => element.Op is "text" or "null" || BareElements(element)) && value.Args.Any(element => element.Op != "null");
+        static bool BareElements(Expression value) => value.Op == "array" && value.Args.Length != 0 && value.Args.All(element => element.Op is "text" or "null" or "parameter" || BareElements(element)) && value.Args.Any(element => element.Op != "null");
         var hint = expression.Args[1].Parameter is not null || expression.Args[1].Op == "text" ? Resolve.Expr(expression.Args[0]).Type : SqlType.Unknown;
         // types.md §5: the bare string elements of an ARRAY[…] beside a string-read type take that type.
         if (hint == SqlType.Unknown && BareElements(expression.Args[1]) && Resolve.Expr(expression.Args[0]).Type is var left && Resolve.AdaptsBareLiteral(left)) hint = left;
@@ -49,12 +51,20 @@ internal static class OpenOperators
         if (hint == SqlType.Unknown && ParameterElements(expression.Args[1])) hint = Resolve.Expr(expression.Args[0]).Type;
         var array = Resolve.Expr(expression.Args[1], hint == SqlType.Unknown ? SqlType.Unknown : SqlType.Array(hint));
         if (array.Type.Kind != SqlKind.Array) throw new SqlException("42809", "ANY/ALL requires an array");
-        var operand = Resolve.Expr(expression.Args[0], array.Type.Element);
+        var standalone = expression.Args[0].Op is "integer" or "decimal" or "row";
+        var operand = Resolve.Expr(expression.Args[0], standalone ? SqlType.Unknown : array.Type.Element);
+        if (operand.Type.Kind == SqlKind.Composite && array.Type.Element is { Kind: SqlKind.Composite } record)
+        {
+            CheckRecord(expression.Args[0], operand.Type, record);
+            // Give an exact row the named element identity for GIN term encoding.
+            if (operand.Op == "row" && record.Identity != "record") operand = operand with { Type = record };
+        }
+        if (array.Type.Element!.Kind is SqlKind.Json or SqlKind.Jsonpath)
+            throw new SqlException(SqlStates.UndefinedFunction, "quantified operands are not comparable");
         SqlType common;
         // gin.md §4.6: an anonymous record against a composite element compares field by field.
         if (operand.Type.Kind == SqlKind.Composite && operand.Type.Identity == "record" && array.Type.Element is { Kind: SqlKind.Composite } element &&
-            element.Identity != "record" && element.Fields.Count == operand.Type.Fields.Count &&
-            operand.Type.Fields.Select((field, index) => (field.Type, element.Fields[index].Type)).All(pair => Comparable(pair.Item1, pair.Item2)))
+            element.Identity != "record")
             return new("quantified", SqlType.Boolean, default, [operand, array], expression.Text);
         try { common = Resolve.Common(operand.Type, array.Type.Element!); }
         catch (SqlException error) when (error.SqlState == SqlStates.DatatypeMismatch) { throw new SqlException(SqlStates.UndefinedFunction, "quantified operands are not comparable"); }
@@ -66,10 +76,14 @@ internal static class OpenOperators
         }
         return new("quantified", SqlType.Boolean, default, [operand, array], expression.Text);
     }
-    private static bool Comparable(SqlType left, SqlType right)
+    // composite.md §5: record comparison compares exact field types. An
+    // uncast literal in a record constructor has no independently declared type.
+    internal static void CheckRecord(Expression syntax, SqlType left, SqlType right)
     {
-        try { _ = Resolve.Common(left, right); return true; }
-        catch (SqlException) { return false; }
+        if (left.Fields.Count != right.Fields.Count ||
+            !left.Fields.Select(field => field.Type).SequenceEqual(right.Fields.Select(field => field.Type)) ||
+            syntax.Op == "row" && syntax.Args.Any(arg => arg.Op is "text" or "null"))
+            throw Errors.Type("cannot compare dissimilar column types");
     }
     internal static SqlValue QuantifiedValue(string text, SqlValue left, SqlValue right, Meter meter, CollationDerivation? collation = null)
     {

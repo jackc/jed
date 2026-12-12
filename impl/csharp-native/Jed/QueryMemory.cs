@@ -20,6 +20,7 @@ internal static class MemorySize
     internal static long ValueBytes(SqlValue value)
     {
         if (value.IsNull || value.IsDeferred) return MemorySchedule.Value;
+        if (value.Type.IsHost) value = HostCarrier.Of(value);
         var bytes = MemorySchedule.Value;
         switch (value.Type.Kind)
         {

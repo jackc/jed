@@ -26,8 +26,10 @@ internal struct GistOpclass: Sendable {
             // A class type takes the scalar `=` opclass of its class (host-types.md §4).
             switch reference.useClass(typmod: type.hostTypmod) {
             case .int16: scalarWidth = 2
-            case .int32: scalarWidth = 4
-            case .int64: scalarWidth = 8
+            case .int32, .float32: scalarWidth = 4
+            case .int64, .float64: scalarWidth = 8
+            case .interval: scalarWidth = 16
+            case .decimal, .jsonb: throw JedError("0A000", "GiST operator class is not supported for this layout")
             case .bool: scalarWidth = 1
             case .bytes(let n): scalarWidth = n
             case .varbytes: throw JedError("42704", "type \(reference.name) has no default GiST operator class")
@@ -51,7 +53,10 @@ internal struct GistOpclass: Sendable {
     func leafBound(_ value: SQLValue) throws -> GistBound? {
         if value.isNull { return nil }
         if let host {
-            guard case .host(let hosted) = value, case .bytes(let body) = hosted.payload else { throw JedError("42804", "GiST host value has wrong type") }
+            guard case .host(let hosted) = value else { throw JedError("42804", "GiST host value has wrong type") }
+            let body: [UInt8]
+            if case .bytes(let raw) = hosted.payload { body = raw }
+            else { body = try KeyEncoding.encode(value, type: type) }
             let key = host.leafKey?(body) ?? body
             guard key.count <= Self.maximumHostBound else {
                 throw JedError("54000", "index row size \(key.count) exceeds maximum \(Self.maximumHostBound) for index")

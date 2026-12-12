@@ -16,7 +16,7 @@ public extension Database {
             let checker = IntegrityChecker(database: name.description, snapshot: pin.snapshot,
                 generation: generation, pager: storage.pager, environment: target.environment,
                 options: options, cancellation: cancellation, checkRole: { try pin.checkRole() })
-            return try checker.run()
+            return try HostScope.with(checker.environment) { try checker.run() }
         }
         throw JedError("55006", "database changed too often while capturing integrity snapshot")
     }
@@ -49,7 +49,7 @@ internal final class IntegrityChecker {
          pager: Pager, environment: Environment, options: IntegrityCheckOptions,
          cancellation: CancellationToken?, checkRole: @escaping () throws -> Void) {
         self.database = database; self.snapshot = snapshot; self.generation = generation
-        self.pager = pager; self.environment = environment; self.options = options
+        self.pager = pager; self.environment = environment.binding(snapshot.catalog); self.options = options
         self.cancellation = cancellation; self.checkRole = checkRole
         reached = [UInt8](repeating: 0, count: (Int(generation.selected.meta.pageCount) + 7) / 8)
         protected = generation.selected.protectedPages

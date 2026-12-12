@@ -12,7 +12,20 @@ import org.jed.storage.PersistentTree;
 /** GIN operator-class terms and bounded build/maintenance above ordinary key-only trees. */
 final class GinIndex {
     private GinIndex() {}
+    static GistIndex.Binding binding(SqlType type) {
+        if (!type.isHost() || type.hostType().gin == null) return null;
+        var host = type.hostType();
+        return new GistIndex.Binding(host.gin.name(), host.componentId(), host.version());
+    }
+    static boolean current(Engine.Index index) {
+        return index.keys().stream().allMatch(key -> java.util.Objects.equals(binding(key.type()), key.opclass()));
+    }
     static void validateType(SqlType type) {
+        if (type.isHost()) {
+            type.hostType().requireAvailable();
+            if (type.hostType().gin != null) return;
+            if (type.hostType().codec() == SqlType.JSONB) throw new SqlException("0A000", "no GIN class for host JSONB");
+        }
         if(type.kind()==SqlType.Kind.JSONB)return;
         if(type.kind()!=SqlType.Kind.ARRAY)throw new SqlException("42704","type has no GIN operator class: "+type);
         SqlType element=type.element();
@@ -44,10 +57,10 @@ final class GinIndex {
             if(!(expression instanceof SqlParser.Name name))throw new SqlException("0A000","GIN expression key is not supported");
             if(name.parts().size()!=1)throw new SqlException("42601","qualified index column");
             int column=table.column(name.parts().getLast());SqlType type=table.columns().get(column).type();validateType(type);
-            String opclass=type.kind()==SqlType.Kind.JSONB?"jsonb_ops":"array_ops";
+            String opclass=type.isHost()?type.hostType().gin.name():type.kind()==SqlType.Kind.JSONB?"jsonb_ops":"array_ops";
             if(key.opclass()!=null && !key.opclass().equals(opclass))throw new SqlException("42704","unknown GIN operator class: "+key.opclass());
             if(key.explicitDirection() || key.nullsFirst()!=null)throw new SqlException("0A000","GIN does not support key ordering options");
-            keys.add(new Engine.IndexKey(column,null,type,false,false));
+            keys.add(new Engine.IndexKey(column,null,type,false,false,"C",binding(type)));
             String part=table.columns().get(column).name(),candidate=part;for(int suffix=1;parts.contains(candidate);suffix++)candidate=part+suffix;parts.add(candidate);
         }
         if(syntax.unique())throw new SqlException("0A000","GIN does not support unique indexes");
@@ -64,9 +77,20 @@ final class GinIndex {
         if(syntax.name() != null && name.startsWith("jed_"))throw new SqlException("42939","reserved index name");
         return new Engine.Index(name,keys,false,false,predicate,1,PersistentTree.empty(database.pageSize(),TableLeafCodec.index(),database.pageCodec()));
     }
+    static List<byte[]> hostTerms(List<byte[]> raw) {
+        var terms = new TreeSet<byte[]>(Arrays::compareUnsigned);
+        for (byte[] term : raw) terms.add(escaped(cut(term)));
+        return List.copyOf(terms);
+    }
     static List<byte[]> terms(SqlValue value) {
         TreeSet<byte[]>terms=new TreeSet<>(Arrays::compareUnsigned);
         if(value.isNull())return List.of();
+        if (value.type().isHost()) {
+            byte[] body = value.type().hostStorageClass().bytesLane() ? value.hostBody() : Encoding.key(value);
+            try { return hostTerms(value.type().hostType().gin.extractValue().terms(body)); }
+            catch (SqlException error) { throw error; }
+            catch (RuntimeException error) { throw new SqlException("38000", "host GIN value extraction failed"); }
+        }
         if(value.type().kind()==SqlType.Kind.JSONB)json(value.asJsonb(),true,terms);
         else for(SqlValue element:value.asArray().elements())if(!element.isNull())terms.add(elementTerm(element));
         return List.copyOf(terms);
@@ -77,7 +101,7 @@ final class GinIndex {
     static List<byte[]> postings(Engine.Index index,List<SqlValue>row) {
         List<byte[]>result=new ArrayList<>();boolean tagged=index.keys().size()>1;
         for(int i=0;i<index.keys().size();i++) {
-            SqlValue value=row.get(index.keys().get(i).column());boolean array=index.keys().get(i).type().kind()!=SqlType.Kind.JSONB;
+            SqlValue value=row.get(index.keys().get(i).column());boolean array=index.keys().get(i).type().kind()==SqlType.Kind.ARRAY;
             if(array && !value.isNull() && value.asArray().elements().isEmpty()){result.add(emptyItem(tagged,i));continue;}
             for(byte[]term:terms(value))result.add(prefix(tagged,i,array,term));
         }

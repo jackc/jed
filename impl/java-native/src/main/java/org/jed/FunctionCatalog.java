@@ -1,4 +1,4 @@
-// Generated data from 6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f.
+// Generated data from 75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8.
 // Regenerate only with mise run java-native:codegen.
 package org.jed;
 
@@ -57,6 +57,7 @@ public final class FunctionCatalog {
         new Fact("sign", 1, java.util.List.of("decimal"), "decimal", java.util.List.of(), java.util.List.of(), false, "immutable", true),
         new Fact("sign", 1, java.util.List.of("float"), "f64", java.util.List.of(), java.util.List.of(), false, "immutable", true),
         new Fact("factorial", 1, java.util.List.of("integer"), "decimal", java.util.List.of(), java.util.List.of(), true, "immutable", false),
+        new Fact("div", 2, java.util.List.of("decimal", "decimal"), "decimal", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("scale", 1, java.util.List.of("decimal"), "i32", java.util.List.of(), java.util.List.of(), false, "immutable", false),
         new Fact("min_scale", 1, java.util.List.of("decimal"), "i32", java.util.List.of(), java.util.List.of(), false, "immutable", true),
         new Fact("trim_scale", 1, java.util.List.of("decimal"), "decimal", java.util.List.of(), java.util.List.of(), false, "immutable", true),
@@ -124,16 +125,16 @@ public final class FunctionCatalog {
         new Fact("array_position", 2, java.util.List.of("anycompatiblearray", "anycompatible"), "i32", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("array_position", 3, java.util.List.of("anycompatiblearray", "anycompatible", "integer"), "i32", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("array_positions", 2, java.util.List.of("anycompatiblearray", "anycompatible"), "i32[]", java.util.List.of(), java.util.List.of(), true, "immutable", false),
-        new Fact("array_to_string", 2, java.util.List.of("anyarray", "text"), "text", java.util.List.of(), java.util.List.of(), true, "immutable", false),
-        new Fact("array_to_string", 3, java.util.List.of("anyarray", "text", "text"), "text", java.util.List.of(), java.util.List.of(), true, "immutable", false),
+        new Fact("array_to_string", 2, java.util.List.of("anyarray", "text"), "text", java.util.List.of(), java.util.List.of(), true, "stable", false),
+        new Fact("array_to_string", 3, java.util.List.of("anyarray", "text", "text"), "text", java.util.List.of(), java.util.List.of(), true, "stable", false),
         new Fact("string_to_array", 2, java.util.List.of("text", "text"), "text[]", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("string_to_array", 3, java.util.List.of("text", "text", "text"), "text[]", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("lower", 1, java.util.List.of("anyrange"), "anyelement", java.util.List.of(), java.util.List.of(), false, "immutable", true),
         new Fact("upper", 1, java.util.List.of("anyrange"), "anyelement", java.util.List.of(), java.util.List.of(), false, "immutable", true),
         new Fact("enum_first", 1, java.util.List.of("anyenum"), "anyenum", java.util.List.of(), java.util.List.of(), true, "stable", false),
         new Fact("enum_last", 1, java.util.List.of("anyenum"), "anyenum", java.util.List.of(), java.util.List.of(), true, "stable", false),
-        new Fact("enum_range", 1, java.util.List.of("anyenum"), "anyenumarray", java.util.List.of(), java.util.List.of(), true, "stable", false),
-        new Fact("enum_range", 2, java.util.List.of("anyenum", "anyenum"), "anyenumarray", java.util.List.of(), java.util.List.of(), true, "stable", false),
+        new Fact("enum_range", 1, java.util.List.of("anyenum"), "anyarray", java.util.List.of(), java.util.List.of(), true, "stable", false),
+        new Fact("enum_range", 2, java.util.List.of("anyenum", "anyenum"), "anyarray", java.util.List.of(), java.util.List.of(), true, "stable", false),
         new Fact("lower", 1, java.util.List.of("text"), "text", java.util.List.of(), java.util.List.of(), false, "immutable", true),
         new Fact("upper", 1, java.util.List.of("text"), "text", java.util.List.of(), java.util.List.of(), false, "immutable", true),
         new Fact("length", 1, java.util.List.of("text"), "i32", java.util.List.of(), java.util.List.of(), false, "immutable", true),
@@ -211,6 +212,7 @@ public final class FunctionCatalog {
         new Fact("concat", 1, java.util.List.of("any"), "text", java.util.List.of(), java.util.List.of(), true, "stable", false),
         new Fact("concat_ws", 2, java.util.List.of("text", "any"), "text", java.util.List.of(), java.util.List.of(), true, "stable", false),
         new Fact("format", 2, java.util.List.of("text", "any"), "text", java.util.List.of(), java.util.List.of(), true, "stable", false),
+        new Fact("format", 1, java.util.List.of("text"), "text", java.util.List.of(), java.util.List.of(), true, "stable", false),
         new Fact("regexp_replace", 3, java.util.List.of("text", "text", "text"), "text", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("regexp_replace", 4, java.util.List.of("text", "text", "text", "text"), "text", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("regexp_match", 2, java.util.List.of("text", "text"), "text[]", java.util.List.of(), java.util.List.of(), true, "immutable", false),
@@ -250,6 +252,10 @@ public final class FunctionCatalog {
         new Fact("tstzrange", 3, java.util.List.of("timestamptz", "timestamptz", "text"), "tstzrange", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("daterange", 2, java.util.List.of("date", "date"), "daterange", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("daterange", 3, java.util.List.of("date", "date", "text"), "daterange", java.util.List.of(), java.util.List.of(), true, "immutable", false),
+        new Fact("int4range", 2, java.util.List.of("integer", "integer"), "i32range", java.util.List.of(), java.util.List.of(), true, "immutable", false),
+        new Fact("int4range", 3, java.util.List.of("integer", "integer", "text"), "i32range", java.util.List.of(), java.util.List.of(), true, "immutable", false),
+        new Fact("int8range", 2, java.util.List.of("integer", "integer"), "i64range", java.util.List.of(), java.util.List.of(), true, "immutable", false),
+        new Fact("int8range", 3, java.util.List.of("integer", "integer", "text"), "i64range", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("range_merge", 2, java.util.List.of("anyrange", "anyrange"), "anyrange", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("jsonb_typeof", 1, java.util.List.of("jsonb"), "text", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("json_typeof", 1, java.util.List.of("json"), "text", java.util.List.of(), java.util.List.of(), true, "immutable", false),
@@ -266,8 +272,23 @@ public final class FunctionCatalog {
         new Fact("jsonb_build_array", 1, java.util.List.of("any"), "jsonb", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("json_build_array", 1, java.util.List.of("any"), "json", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("jsonb_build_object", 1, java.util.List.of("any"), "jsonb", java.util.List.of(), java.util.List.of(), true, "immutable", false),
-        new Fact("json_build_object", 1, java.util.List.of("any"), "json", java.util.List.of(), java.util.List.of(), true, "immutable", false)
+        new Fact("json_build_object", 1, java.util.List.of("any"), "json", java.util.List.of(), java.util.List.of(), true, "immutable", false),
+        new Fact("jsonb_set", 4, java.util.List.of("jsonb", "text[]", "jsonb", "boolean"), "jsonb", java.util.List.of("jsonb_in", "path", "replacement", "create_if_missing"), java.util.List.of("true"), true, "immutable", false),
+        new Fact("jsonb_set_lax", 5, java.util.List.of("jsonb", "text[]", "jsonb", "boolean", "text"), "jsonb", java.util.List.of("jsonb_in", "path", "replacement", "create_if_missing", "null_value_treatment"), java.util.List.of("true", "'use_json_null'"), true, "immutable", false),
+        new Fact("jsonb_insert", 4, java.util.List.of("jsonb", "text[]", "jsonb", "boolean"), "jsonb", java.util.List.of("jsonb_in", "path", "replacement", "insert_after"), java.util.List.of("false"), true, "immutable", false),
+        new Fact("json_object", 1, java.util.List.of("text[]"), "json", java.util.List.of(), java.util.List.of(), true, "immutable", false),
+        new Fact("json_object", 2, java.util.List.of("text[]", "text[]"), "json", java.util.List.of(), java.util.List.of(), true, "immutable", false),
+        new Fact("jsonb_object", 1, java.util.List.of("text[]"), "jsonb", java.util.List.of(), java.util.List.of(), true, "immutable", false),
+        new Fact("jsonb_object", 2, java.util.List.of("text[]", "text[]"), "jsonb", java.util.List.of(), java.util.List.of(), true, "immutable", false),
+        new Fact("jsonb_path_exists", 4, java.util.List.of("jsonb", "jsonpath", "jsonb", "boolean"), "boolean", java.util.List.of("target", "path", "vars", "silent"), java.util.List.of("'{}'", "false"), true, "immutable", false),
+        new Fact("jsonb_path_exists_tz", 4, java.util.List.of("jsonb", "jsonpath", "jsonb", "boolean"), "boolean", java.util.List.of("target", "path", "vars", "silent"), java.util.List.of("'{}'", "false"), true, "stable", false),
+        new Fact("jsonb_path_match", 4, java.util.List.of("jsonb", "jsonpath", "jsonb", "boolean"), "boolean", java.util.List.of("target", "path", "vars", "silent"), java.util.List.of("'{}'", "false"), true, "immutable", false),
+        new Fact("jsonb_path_match_tz", 4, java.util.List.of("jsonb", "jsonpath", "jsonb", "boolean"), "boolean", java.util.List.of("target", "path", "vars", "silent"), java.util.List.of("'{}'", "false"), true, "stable", false),
+        new Fact("jsonb_path_query_array", 4, java.util.List.of("jsonb", "jsonpath", "jsonb", "boolean"), "jsonb", java.util.List.of("target", "path", "vars", "silent"), java.util.List.of("'{}'", "false"), true, "immutable", false),
+        new Fact("jsonb_path_query_array_tz", 4, java.util.List.of("jsonb", "jsonpath", "jsonb", "boolean"), "jsonb", java.util.List.of("target", "path", "vars", "silent"), java.util.List.of("'{}'", "false"), true, "stable", false),
+        new Fact("jsonb_path_query_first", 4, java.util.List.of("jsonb", "jsonpath", "jsonb", "boolean"), "jsonb", java.util.List.of("target", "path", "vars", "silent"), java.util.List.of("'{}'", "false"), true, "immutable", false),
+        new Fact("jsonb_path_query_first_tz", 4, java.util.List.of("jsonb", "jsonpath", "jsonb", "boolean"), "jsonb", java.util.List.of("target", "path", "vars", "silent"), java.util.List.of("'{}'", "false"), true, "stable", false)
     );
     /** The binary operator symbols a host may overload (extensibility.md §4.2.2). */
-    public static final java.util.Set<String> OVERLOADABLE_OPERATORS = java.util.Set.of("+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "<<=", ">>=", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@");
+    public static final java.util.Set<String> OVERLOADABLE_OPERATORS = java.util.Set.of("+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@");
 }

@@ -621,7 +621,7 @@ module JedNative
         { name: domain[:name], base: base, domain: true, not_null: domain[:not_null],
           default: domain[:default] && catalog_expression(domain[:default]),
           collation: domain[:explicit_collation],
-          checks: domain[:checks].sort_by { |check| check[:name].b }.map { |check| [check[:name], catalog_expression(check[:expr]), !!check[:not_valid]] },
+          checks: domain[:checks].sort_by { |check| check[:name].b }.map { |check| [check[:name], catalog_expression(check[:expr]), !!check[:not_valid], check[:host_deps]] },
           precision: typmod[:precision], scale: typmod[:scale], varchar_len: typmod[:varchar_len], temporal: typmod[:temporal] }
       end
     end
@@ -634,7 +634,7 @@ module JedNative
         [entry[:name], { name: entry[:name], base: entry[:base], base_mod: modifier, explicit_collation: entry[:collation],
                          not_null: entry[:not_null],
                          default: entry[:default] && parse_stored_expression(entry[:default], "default of #{detail}"),
-                         checks: entry[:checks].map { |check_name, text, not_valid| { name: check_name, expr: parse_stored_expression(text, "check constraint #{check_name.inspect} of #{detail}"), not_valid: not_valid } } }]
+                         checks: entry[:checks].map { |check_name, text, not_valid, deps| { name: check_name, host_deps: deps, expr: parse_stored_expression(text, "check constraint #{check_name.inspect} of #{detail}"), not_valid: not_valid } } }]
       end
       resolve = lambda do |name, seen|
         record = records[name]

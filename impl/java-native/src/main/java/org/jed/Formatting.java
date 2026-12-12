@@ -52,8 +52,9 @@ final class Formatting {
         String name = call.name();
         if (!List.of("to_char", "to_date", "to_timestamp", "to_number").contains(name)) return null;
         if (call.args().size() == 1 && name.equals("to_timestamp")) {
-            ScalarPlan.Expression input = resolver.resolve(call.args().getFirst(), null);
-            if (!input.type().isFloat() && input.type() != SqlType.UNKNOWN) throw new SqlException("42883", "to_timestamp epoch requires f64");
+            ScalarPlan.Expression argument = resolver.resolve(call.args().getFirst(), null);
+            if (!argument.type().isNumeric() && argument.type() != SqlType.UNKNOWN) throw new SqlException("42883", "to_timestamp epoch requires f64");
+            ScalarPlan.Expression input = argument.type() == SqlType.UNKNOWN ? argument : ScalarPlan.widenFloat(argument);
             return new ScalarPlan.Expression(SqlType.TIMESTAMPTZ, meter -> {
                 meter.operation(); SqlValue value = input.run(meter); if (value.isNull()) return SqlValue.nullValue(SqlType.TIMESTAMPTZ);
                 double seconds = value.asFloat(); if (Double.isNaN(seconds)) throw Temporal.overflow();

@@ -1,5 +1,128 @@
 # Java experiment verification
 
+## Incremental refresh to master 75c6c26fe (2026-12-12)
+
+The current pin is `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`, format v91,
+with 1,055 SQL files. Stable Java 25 source digest
+`b14875e13c07c0b0a86234934ce7edf4f3c270cf00aaafd959612dc5f30188b9`
+was used for these checks. `mise run java-native:codegen --check` verified
+all 19 generated catalogs. `mise run java-native:check` passed, including
+111 byte-exact images, 83 catalog and tree checks and 315 encrypted body
+pages across six images. Decoder tests cover malformed JSONPath text,
+invalid UTF-8, the 256-level nesting boundary and byte preservation.
+
+`mise run java-native:conformance --files …` covered the 22 added or
+modified files since `f4763153c` in memory and with `--disk`. The same 14
+files passed in each mode, with 471 records in passing files, including
+all 84 records of `expr/star_argument`. The eight
+failures in both modes are listed by first failing record.
+
+| File | First observed difference |
+| --- | --- |
+| `ddl/domain_output` | A copied column loses its domain check |
+| `introspection/domain_output` | A saved domain reports its base type |
+| `json/domain_record` | Domain columns in JSON record definitions raise 0A000 |
+| `query/distinct_on_explain`, `query/distinct_on_streaming` | Ordered LIMIT estimates differ |
+| `types/domain_record_jed` | SETOF record is unavailable |
+| `types/host_aggregate_jed` | The missing binary `ord_sum` scalar leaves WITHIN GROUP at 42883 instead of 42809 |
+| `types/host_aggregate_overloads_jed` | A scalar overload in DEFAULT is treated as an aggregate |
+
+All 12 `json/jsonpath*.test` files and `resource/json_depth_limit` passed
+in both modes (936 records per mode, overlapping the changed files at
+`json/jsonpath_column`). The memory regression run included these 13 files,
+24 files for subqueries, arrays, records, generators and parameters,
+and 28 window and ordered-set files. All 65 passed (2,171 records).
+This pass did not rerun the entire corpus, encrypted SQL, additional JDK
+variants, simulations, process tests or benchmarks. Past inventories and
+their known gaps remain tied to their recorded revisions.
+
+## Incremental refresh to master f4763153c (2026-12-12)
+
+This pass targeted `f4763153c999cbf232d3f099ed47c95278fa9274`, format
+v91. The stable Java 25 source digest is
+`6d768873738198a057c4b990d77a1048c9b311612d1d34f0b7d0f8e9addb275d`.
+`mise run java-native:codegen --check` verified all 19 generated catalogs.
+`mise run java-native:check` passed, including 111 byte-exact shared images,
+83 catalog and tree checks, and 315 exact encrypted body pages across six images.
+
+`mise run java-native:conformance --files …` ran all four additions since
+`690fcb62e` in memory and again with `--disk`. The same three files passed
+in each mode (58 records).
+
+| File | Records | Result in both modes |
+| --- | ---: | --- |
+| `params/explain_dml_params` | 18 | Passed |
+| `query/statistics_time` | 5 | Passed |
+| `types/character_input` | 35 | Passed |
+| `ddl/view_overloads_jed` | — | Failed at `CREATE AGGREGATE tsum(i32)` with 42601 |
+
+A separate diagnostic using the setup and scalar sections of the view file
+(lines 1–12, 56–96 and 143–183) passed all 25 records in each mode. It
+exercises late binding, built-in precedence, defaults and materialized views.
+The complete file remains a failure because aggregate and operator DDL are missing.
+
+The regression selection covered character types, composite inputs, arrays,
+ALTER COLUMN TYPE, scalar function DDL and persisted overloads. All 19 files
+passed in memory (735 records). All 17 applicable files passed on disk
+(700 records), with two transaction-based exclusions.
+
+A separate memory rerun of the 64 failures from the `3d4506fdc` inventory
+again passed nine files (312 records) and failed 55. Including the additional
+view suite, these runs identified 56 failing files at `f4763153c`. This was
+a targeted refresh. No complete inventory, other JDK variants, mixed-process
+tests, simulations or benchmarks were run at this pin. Results below apply
+to the earlier revisions and sources indicated.
+
+## Partial refresh to master 690fcb62e (2026-12-12)
+
+This pass used `690fcb62e06ab32b0347fc5676ea62e0fdcd48f7`, format v91.
+The stable Java 25 actor has source digest
+`48852faab0287942ef0b08635d8c2d0a7dcd9623b183f32059a917b48681cc5d`.
+`mise run java-native:codegen --check` verified all 19 catalogs, including kernel contracts.
+`mise run java-native:check` passed, including 83 catalog and tree checks,
+111 exact shared images, 315 exact encrypted body pages across six images,
+the encrypted rekey fixture and the plaintext/encrypted GiST reader-pin
+and live-page checks.
+
+The targeted `mise run java-native:conformance --files …` runs on this actor used the following selections.
+
+- **28 of 28 files, 529 records** in memory or using the specified input image.
+  These exercised date literals, timestamp and inet codecs, mixed float widths
+  and coercion, composite key sets and EXPLAIN, GiST edit paths and resource
+  limits, and every `malformed_gist_*`
+  and `unparsable_gist_expression` case. All six files added after the inventory
+  pin below passed. The valid unparseable GiST key also round-trips byte for
+  byte in the image check.
+- **28 of 28 applicable files, 810 records** with `--disk`. This selection covered
+  the float cases, host codecs and layouts, generic and prefix operators, GIN
+  and GiST opclasses, exclusions, expression indexes, operator safety and GiST
+  edits and descent budgets. The shared per-record reopen rule excludes the
+  GiST savepoint file in this mode.
+- **5 of 5 files, 179 records** in memory and **4 of 4 applicable files,
+  160 records** with `--disk` for `ddl/create_function_jed`,
+  `ddl/create_function_tx_jed`, `ddl/binding_definition_jed`,
+  `ddl/binding_inference_jed` and `types/host_infix_bindings_jed`. The transaction
+  suite requires a session across records, so the shared disk directive
+  excludes it.
+- **55 files failed** in a rerun of the 64 files that failed the inventory
+  below. The five function files above, the date-clock file and three float
+  files now pass (312 records). The unresolved files comprise 18 DDL, one
+  expression, eight query, four resource and 24 type files. They exercise
+  SQL-defined routines or extended host registration and planning. These
+  selections overlap and cannot be added to obtain a full current-pin count.
+
+The complete SQL inventory used `mise run java-native:conformance --all` on the
+preceding v91 pin `3d4506fdc704e8ab5df4a87487d79e984a01e4d9`. The stable source
+digest was `3db1902d80dcb5ef72eaeab4ad6ffff704d193ec27bd7beaf3bf368771320eba`.
+Of 1,036 files, 969 passed (28,446 records), 64 failed, and three were
+inapplicable under shared mode directives. This inventory preceded the last
+float and date fixes, scalar function work and the six new GiST suites.
+
+The refresh leaves SQL and host gaps described in [the charter](../../spec/design/java-native-experiment.md).
+No full plain-file or encrypted inventory, mixed-process matrix, stress,
+simulation, preview-JDK or benchmark run was performed for this refresh.
+Earlier acceptance results below refer to their original sources.
+
 ## Follow-up refresh to master 6788ec9b6 (2026-12-08)
 
 The core is pinned to `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, format v75. Stable variant (Temurin 25.0.5+8), 922 SQL files:

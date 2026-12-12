@@ -1,0 +1,37 @@
+# A host aggregate's declared KeepsInputs (extensibility.md §4.2.3, memory.md §6.3): each row the
+# aggregate adds reserves its argument's value_bytes until the group is finalized, as array_agg's
+# retained inputs do. Each budget is the exact peak; the record below it at budget - 1 fails 54P05.
+# A jed-specific resource contract over the layouts extension, not oracle-checked.
+# skip: disk — blocking operators take the bounded-spill lane on file-backed databases
+# requires: host.types, host.aggregates, host.aggregate_extras, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.aggregates, func.array_agg, types.i32, types.i64, types.text, types.array, resource.query_memory
+# load-extension: layouts
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, x i64, s text)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 1, 'a'), (2, 1, NULL, NULL), (3, 1, 3, 'b'), (4, 2, NULL, NULL), (5, 3, 4, 'c'), (6, 3, NULL, 'a')
+
+# collect keeps its inputs, so its peak is array_agg's over the same rows (1232); win_sum, which
+# keeps nothing, peaks at 1024.
+# max_query_memory_bytes: 1232
+query T nosort
+SELECT collect(id) FROM t
+----
+{1,2,3,4,5,6}
+
+# max_query_memory_bytes: 1231
+statement error 54P05
+SELECT collect(id) FROM t
+
+# max_query_memory_bytes: 1232
+query T nosort
+SELECT array_agg(id) FROM t
+----
+{1,2,3,4,5,6}
+
+# max_query_memory_bytes: 1024
+query T nosort
+SELECT win_sum(id::i64) FROM t
+----
+21

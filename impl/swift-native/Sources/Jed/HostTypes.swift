@@ -14,6 +14,7 @@ public enum HostLayoutClass: Sendable, Equatable, CustomStringConvertible {
     case bytes(Int)
     case int16, int32, int64
     case bool
+    case float32, float64, interval, decimal, jsonb
 
     public var description: String {
         switch self {
@@ -23,6 +24,11 @@ public enum HostLayoutClass: Sendable, Equatable, CustomStringConvertible {
         case .int32: "int32"
         case .int64: "int64"
         case .bool: "bool"
+        case .float32: "float32"
+        case .float64: "float64"
+        case .interval: "interval"
+        case .decimal: "decimal"
+        case .jsonb: "jsonb"
         }
     }
     /// The class's code in spec/types/layout_classes.toml and its bytes width.
@@ -34,6 +40,7 @@ public enum HostLayoutClass: Sendable, Equatable, CustomStringConvertible {
         case .int32: LayoutClass.code("int32")!
         case .int64: LayoutClass.code("int64")!
         case .bool: LayoutClass.code("bool")!
+        case .float32, .float64, .interval, .decimal, .jsonb: LayoutClass.code(description)!
         }
     }
     var width: UInt8? { if case .bytes(let n) = self { return UInt8(clamping: n) }; return nil }
@@ -46,6 +53,11 @@ public enum HostLayoutClass: Sendable, Equatable, CustomStringConvertible {
         case "int32": return .int32
         case "int64": return .int64
         case "bool": return .bool
+        case "float32": return .float32
+        case "float64": return .float64
+        case "interval": return .interval
+        case "decimal": return .decimal
+        case "jsonb": return .jsonb
         default: return nil
         }
     }
@@ -59,6 +71,11 @@ public enum HostLayoutClass: Sendable, Equatable, CustomStringConvertible {
         case .int32: .i32
         case .int64: .i64
         case .bool: .boolean
+        case .float32: .f32
+        case .float64: .f64
+        case .interval: .interval
+        case .decimal: .decimal
+        case .jsonb: .jsonb
         case .bytes(16): .uuid
         case .bytes: nil
         }
@@ -68,6 +85,7 @@ public enum HostLayoutClass: Sendable, Equatable, CustomStringConvertible {
         case .varbytes, .bytes: .bytes
         case .int16, .int32, .int64: .integer
         case .bool: .boolean
+        case .float32, .float64, .interval, .decimal, .jsonb: .scalar
         }
     }
     var integerRange: ClosedRange<Int64>? {
@@ -80,11 +98,11 @@ public enum HostLayoutClass: Sendable, Equatable, CustomStringConvertible {
     }
     /// A constant key width: the classes whose use takes the scalar `=` GiST
     /// opclass (host-types.md §4).
-    var fixedKeyWidth: Bool { if case .varbytes = self { return false }; return true }
+    var fixedKeyWidth: Bool { ![.varbytes, .decimal, .jsonb].contains(self) }
 }
 
 /// The value form a class hands host code (layout-classes.md §6).
-public enum HostValueForm: Sendable, Equatable { case bytes, integer, boolean }
+public enum HostValueForm: Sendable, Equatable { case bytes, integer, boolean, scalar }
 
 /// A host type's equality, order and key (host-types.md §2.3).
 public enum HostTypeKind: Sendable {
@@ -98,6 +116,7 @@ public struct HostTypmod: Sendable {
     public enum Apply: Sendable {
         case bytes(@Sendable ([UInt8], Int32, Bool) throws -> [UInt8])
         case integer(@Sendable (Int64, Int32, Bool) throws -> Int64)
+        case scalar(@Sendable (SQLValue, Int32, Bool) throws -> SQLValue)
     }
     public let input: @Sendable ([Int64]) throws -> Int32
     public let output: @Sendable (Int32) -> String
@@ -136,11 +155,13 @@ public struct HostType: Sendable {
         case bytes(@Sendable (String) throws -> [UInt8])
         case integer(@Sendable (String) throws -> Int64)
         case boolean(@Sendable (String) throws -> Bool)
+        case scalar(@Sendable (String) throws -> SQLValue)
     }
     public enum Output: Sendable {
         case bytes(@Sendable ([UInt8]) -> String)
         case integer(@Sendable (Int64) -> String)
         case boolean(@Sendable (Bool) -> String)
+        case scalar(@Sendable (SQLValue) -> String)
     }
     public let name: String
     public let componentID: String
@@ -153,6 +174,8 @@ public struct HostType: Sendable {
     public var category: Character = "U"
     public var preferred = false
     public var typmod: HostTypmod?
+    var timeIO = false
+    var decimalIO = false
 
     /// A `varbytes` type.
     public init(name: String, componentID: String, input: @escaping @Sendable (String) throws -> [UInt8],
@@ -175,6 +198,12 @@ public struct HostType: Sendable {
     public static func boolean(name: String, componentID: String, input: @escaping @Sendable (String) throws -> Bool,
                                output: @escaping @Sendable (Bool) -> String) -> HostType {
         HostType(name: name, componentID: componentID, layoutClass: .bool, input: .boolean(input), output: .boolean(output))
+    }
+    /// A float, interval, decimal or jsonb class uses the same value as its built-in carrier.
+    public static func scalar(name: String, componentID: String, layoutClass: HostLayoutClass,
+                              input: @escaping @Sendable (String) throws -> SQLValue,
+                              output: @escaping @Sendable (SQLValue) -> String) -> HostType {
+        HostType(name: name, componentID: componentID, layoutClass: layoutClass, input: .scalar(input), output: .scalar(output))
     }
     private init(name: String, componentID: String, layoutClass: HostLayoutClass, input: Input, output: Output) {
         self.name = name; self.componentID = componentID; self.layoutClass = layoutClass; self.input = input; self.output = output
@@ -207,6 +236,9 @@ public final class HostTypeReference: @unchecked Sendable, Hashable, CustomStrin
     internal let category: UInt8
     internal let preferred: Bool
     internal let typmod: HostTypmod?
+    internal let timeIO: Bool
+    private let hasDecimalIO: Bool
+    var decimalIO: Bool { recordedEntry.map { $0.flags & 0x80 != 0 } ?? hasDecimalIO }
     /// Why a reference resolved from a file is unavailable (host-types.md §9).
     internal let unavailableReason: String?
     /// Set during registration only (an opclass is registered after the type).
@@ -221,12 +253,13 @@ public final class HostTypeReference: @unchecked Sendable, Hashable, CustomStrin
         componentID = SQLText(validatedUTF8: Array(type.componentID.utf8)); version = type.version
         layoutClass = type.layoutClass; registeredClass = type.layoutClass; input = type.input; output = type.output; kind = type.kind
         category = type.category.asciiValue ?? 85; preferred = type.preferred; typmod = type.typmod
-        unavailableReason = nil
+        unavailableReason = nil; timeIO = type.timeIO; hasDecimalIO = type.decimalIO
     }
     init(placeholder name: String, layoutClass: HostLayoutClass = .varbytes, unavailable: String? = nil, ownGist: Bool = false) {
         self.name = name; sqlName = SQLText(validatedUTF8: Array(name.utf8)); registered = false
         componentID = SQLText(validatedUTF8: []); version = 0; self.layoutClass = layoutClass; registeredClass = layoutClass; input = nil; output = nil
         kind = .classOrder; category = 85; preferred = false; typmod = nil; unavailableReason = unavailable
+        timeIO = false; hasDecimalIO = false
         // An unavailable type keeps its GiST bound codec through an opclass with
         // no routines (host-types.md §9); nothing writes or probes through it.
         if ownGist { gist = HostGistOpclass(name: "", operators: [], union: { left, _ in left }, consistent: { _, _, _ in true }) }
@@ -235,7 +268,7 @@ public final class HostTypeReference: @unchecked Sendable, Hashable, CustomStrin
         name = other.name; sqlName = other.sqlName; registered = other.registered; componentID = other.componentID
         version = other.version; layoutClass = other.layoutClass; registeredClass = other.registeredClass; input = other.input; output = other.output
         kind = other.kind; category = other.category; preferred = other.preferred; typmod = other.typmod; gist = other.gist
-        unavailableReason = other.unavailableReason
+        unavailableReason = other.unavailableReason; timeIO = other.timeIO; hasDecimalIO = other.hasDecimalIO
         recordedEntry = other.recordedEntry; recordedPairs = other.recordedPairs
     }
 
@@ -259,6 +292,7 @@ public final class HostTypeReference: @unchecked Sendable, Hashable, CustomStrin
         case .notComparable: flags = 0x18
         }
         if gist != nil { flags |= 0x40 }
+        if decimalIO { flags |= 0x80 }
         return flags
     }
     /// The class of a use with this typmod (host-types.md §2.5, §8).
@@ -277,10 +311,11 @@ public final class HostTypeReference: @unchecked Sendable, Hashable, CustomStrin
 
 /// A host value: its type and its lane value (host-types.md §3).
 public struct SQLHostValue: Sendable {
-    public enum Payload: Sendable, Equatable {
+    public enum Payload: Sendable {
         case bytes([UInt8])
         case integer(Int64)
         case boolean(Bool)
+        indirect case scalar(SQLValue)
     }
     public let type: HostTypeReference
     public let payload: Payload
@@ -296,6 +331,7 @@ public struct SQLHostValue: Sendable {
         case (.bytes(let output)?, .bytes(let body)): output(body)
         case (.integer(let output)?, .integer(let value)): output(value)
         case (.boolean(let output)?, .boolean(let value)): output(value)
+        case (.scalar(let output)?, .scalar(let value)): output(value)
         default: ""
         }
     }
@@ -335,6 +371,7 @@ internal struct HostOperator: Sendable {
     let function: UInt64
     let left: TypeDescriptor
     let right: TypeDescriptor
+    var commutator: String?
 }
 
 /// The environment's host registry: types by name, casts, operators.
@@ -344,6 +381,7 @@ internal struct HostRegistry: Sendable {
     var order: [SQLText] = []
     var casts: [HostCast] = []
     var operators: [HostOperator] = []
+    var prefixOperators: [String: [HostFunctionSignature]] = [:]
 
     func type(_ name: SQLText) -> HostTypeReference? { types[name] }
     func type(named name: String) -> HostTypeReference? { types[SQLText(validatedUTF8: Array(name.utf8))] }
@@ -372,7 +410,7 @@ internal struct HostRegistry: Sendable {
             throw JedError("22023", "host type \(type.name): a bytes class must be 1 to 255 bytes wide, not \(width)")
         }
         switch (type.layoutClass.lane, type.input, type.output) {
-        case (.bytes, .bytes, .bytes), (.integer, .integer, .integer), (.boolean, .boolean, .boolean): break
+        case (.bytes, .bytes, .bytes), (.integer, .integer, .integer), (.boolean, .boolean, .boolean), (.scalar, .scalar, .scalar): break
         default: throw JedError("22023", "host type \(type.name): input and output do not match its class")
         }
         guard let ascii = type.category.asciiValue, (0x20...0x7E).contains(ascii) else {
@@ -388,7 +426,7 @@ internal struct HostRegistry: Sendable {
         if let typmod = type.typmod {
             if type.layoutClass == .bool { throw JedError("22023", "host type \(type.name): a bool class takes no type modifier") }
             switch (typmod.apply, type.layoutClass.lane) {
-            case (.bytes, .bytes), (.integer, .integer): break
+            case (.bytes, .bytes), (.integer, .integer), (.scalar, .scalar): break
             default: throw JedError("22023", "host type \(type.name): the typmod apply form does not match its class")
             }
             if typmod.classRule != nil {
@@ -406,14 +444,11 @@ internal struct HostRegistry: Sendable {
         guard let reference = type(named: typeName) else { throw JedError("42704", "type does not exist: \(typeName)") }
         guard reference.gist == nil else { throw JedError("42710", "type \(typeName) already has a GiST operator class") }
         guard !opclass.name.isEmpty else { throw JedError("42602", "a GiST operator class needs a name") }
-        switch reference.layoutClass {
-        case .varbytes, .bytes: break
-        default: throw JedError("0A000", "a GiST operator class on an integer or bool host type is not supported")
-        }
         if reference.typmod?.classRule != nil {
             throw JedError("22023", "host type \(typeName): a type with a class rule takes no GiST operator class")
         }
         for op in opclass.operators {
+            if op.symbol == "=", op.right == typeName, reference.comparable { continue }
             guard let right = resolveSlot(op.right), operatorExists(op.symbol, TypeDescriptor(.host(reference)), right) else {
                 throw JedError("42883", "operator does not exist: \(typeName) \(op.symbol) \(op.right)")
             }
@@ -456,6 +491,7 @@ extension SQLHostValue {
         case .bytes(let body): .bytea(body)
         case .integer(let value): .integer(value)
         case .boolean(let value): .boolean(value)
+        case .scalar(let value): value
         }
     }
     /// The body a varbytes key or comparison reads: the custom key when the
@@ -470,6 +506,9 @@ extension SQLHostValue {
             throw JedError("42883", "could not identify a comparison function for type \(type.name)")
         }
         switch (payload, other.payload) {
+        case (.scalar(let a), .scalar(let b)):
+            guard let carrier = type.carrierType else { throw JedError("42804", "host class has no carrier") }
+            return try ValueComparison.total(a, b, type: carrier)
         case (.bytes, .bytes):
             let a = orderBytes!, b = other.orderBytes!
             return a == b ? 0 : a.lexicographicallyPrecedes(b) ? -1 : 1
@@ -481,6 +520,9 @@ extension SQLHostValue {
 }
 
 extension HostTypeReference {
+    static func decimalModifier(_ packed: Int32) -> DecimalTypmod? {
+        try? DecimalTypmod(precision: Int(packed >> 16), scale: Int(Int16(truncatingIfNeeded: packed)))
+    }
     var descriptor: TypeDescriptor { TypeDescriptor(.host(self)) }
     /// The built-in scalar whose byte rules a use of this class follows, for
     /// the classes that have one.
@@ -509,6 +551,7 @@ extension HostTypeReference {
             case .bytes(let input)?: payload = .bytes(try input(text.description))
             case .integer(let input)?: payload = .integer(try input(text.description))
             case .boolean(let input)?: payload = .boolean(try input(text.description))
+            case .scalar(let input)?: payload = .scalar(try input(text.description))
             case nil: throw JedError("XX002", "type \"\(name)\" is not available")
             }
             return try admit(SQLHostValue(type: self, payload: payload))
@@ -529,9 +572,10 @@ extension HostTypeReference {
             guard layoutClass.integerRange!.contains(v) else {
                 throw JedError("22003", "value out of range for type \(name)").withDataType(name)
             }
-        case (.bool, .boolean): break
+        case (.bool, .boolean), (.float32, .scalar(.f32)), (.float64, .scalar(.f64)),
+             (.interval, .scalar(.interval)), (.decimal, .scalar(.decimal)), (.jsonb, .scalar(.jsonb)): break
         default:
-            let form = switch layoutClass.lane { case .bytes: "bytes"; case .integer: "an integer"; case .boolean: "a boolean" }
+            let form = switch layoutClass.lane { case .bytes: "bytes"; case .integer: "an integer"; case .boolean: "a boolean"; case .scalar: "a \(layoutClass) value" }
             throw JedError("22000", "a value of host type \(name) must be built from \(form)")
         }
         return .host(SQLHostValue(type: self, payload: value.payload))
@@ -544,6 +588,7 @@ extension HostTypeReference {
         switch (modifier.apply, value.payload) {
         case (.bytes(let apply), .bytes(let body)): payload = .bytes(try apply(body, typmod, explicit))
         case (.integer(let apply), .integer(let v)): payload = .integer(try apply(v, typmod, explicit))
+        case (.scalar(let apply), .scalar(let v)): payload = .scalar(try apply(v, typmod, explicit))
         default: return .host(value)
         }
         guard case .host(let checked) = try admit(SQLHostValue(type: self, payload: payload), as: useClass(typmod: typmod)) else { return .host(value) }
@@ -554,7 +599,10 @@ extension HostTypeReference {
         case .null: return .null
         case .bytea(let body): return .host(SQLHostValue(type: self, payload: .bytes(body)))
         case .uuid(let uuid): return .host(SQLHostValue(type: self, payload: .bytes(uuid.bytes)))
-        case .integer(let v): return .host(SQLHostValue(type: self, payload: .integer(v)))
+        case .integer(let v):
+            if timeIO { _ = try ValueCodec.time(v) }
+            return .host(SQLHostValue(type: self, payload: .integer(v)))
+        case .f32, .f64, .interval, .decimal, .jsonb: return .host(SQLHostValue(type: self, payload: .scalar(value)))
         case .boolean(let v): return .host(SQLHostValue(type: self, payload: .boolean(v)))
         default: throw JedError.corruption("invalid stored host value")
         }

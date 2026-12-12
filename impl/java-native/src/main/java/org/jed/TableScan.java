@@ -430,7 +430,7 @@ final class TableScan implements AutoCloseable {
     }
     static boolean keyCompatible(SqlType source, SqlType target) {
         if (source.kind() == SqlType.Kind.HOST || target.kind() == SqlType.Kind.HOST) return source.kind() == target.kind() && source.hostType().equals(target.hostType());
-        return source.kind() == target.kind() || (source.isInteger() || source.kind() == SqlType.Kind.DECIMAL) && (target.isInteger() || target.kind() == SqlType.Kind.DECIMAL);
+        return source.kind() == target.kind() || target.isFloat() && source.isNumeric() || (source.isInteger() || source.kind() == SqlType.Kind.DECIMAL) && (target.isInteger() || target.kind() == SqlType.Kind.DECIMAL);
     }
     /**
      * layout-classes.md §13.7 7i item 6: a range bound from another use of a host type, moved to the
@@ -468,6 +468,7 @@ final class TableScan implements AutoCloseable {
             return value.relabelHost(target);
         }
         if (!keyCompatible(value.type(), target)) return null;
+        if (target.isFloat() && !value.type().isFloat()) value = SqlCasts.cast(value, SqlType.F64);
         try {
             SqlValue converted = SqlCasts.cast(value, target);
             return ScalarPlan.compare(value, converted, null) == 0 ? converted : null;

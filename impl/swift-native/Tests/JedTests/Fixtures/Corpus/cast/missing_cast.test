@@ -1,0 +1,139 @@
+# A cast between two types that have no cast is 42846 cannot_coerce ("cannot cast type S to T"), as in
+# PostgreSQL, wherever the pair is refused: a built-in pair, a json type, a uuid, an array, a range
+# (builtin-registration.md §7 step 6c item 6, 6a; types.md §5). A cast PostgreSQL has and jed has not
+# built yet (jsonb → boolean or a number, bytea ⇄ an integer, runtime text → a range) is 0A000
+# instead; those succeed in PostgreSQL, so they live in the per-core unit tests, not here.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.select_no_from, cast.explicit, cast.operator, cast.bool_int, types.i16, types.i32, types.i64, types.boolean_storable, types.decimal, types.f64, types.date, types.time, types.timestamp, types.interval, types.uuid, types.json, types.jsonb, types.jsonpath, types.array, types.range
+
+statement ok
+CREATE TABLE t (id int PRIMARY KEY, s smallint, b bigint, f boolean, d date, iv interval, u uuid, j json, jb jsonb)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 1, true, '2024-01-15', '1 day', '00000000-0000-0000-0000-000000000001', '{}', '{}')
+
+# --- boolean has casts to and from integer (int4) only.
+statement error 42846
+SELECT CAST(f AS smallint) FROM t
+
+statement error 42846
+SELECT f::bigint FROM t
+
+statement error 42846
+SELECT f::numeric FROM t
+
+statement error 42846
+SELECT s::boolean FROM t
+
+statement error 42846
+SELECT CAST(b AS boolean) FROM t
+
+statement error 42846
+SELECT 1.5::float8::boolean
+
+statement error 42846
+SELECT CAST(1.5::numeric AS boolean)
+
+# an integer literal beyond int4 is int8, which has no cast to boolean
+statement error 42846
+SELECT 5000000000::boolean
+
+# --- the datetime types cast to text and each other only
+statement error 42846
+SELECT d::int FROM t
+
+statement error 42846
+SELECT iv::bigint FROM t
+
+statement error 42846
+SELECT TIME '10:00'::int
+
+statement error 42846
+SELECT TIMESTAMP '2024-01-15 10:00'::bigint
+
+statement error 42846
+SELECT 1::date
+
+statement error 42846
+SELECT 1::timestamp
+
+statement error 42846
+SELECT b::interval FROM t
+
+# --- uuid, json, jsonb and jsonpath
+statement error 42846
+SELECT 1::uuid
+
+statement error 42846
+SELECT u::int FROM t
+
+statement error 42846
+SELECT j::int FROM t
+
+statement error 42846
+SELECT j::boolean FROM t
+
+statement error 42846
+SELECT 1::json
+
+statement error 42846
+SELECT b::jsonb FROM t
+
+statement error 42846
+SELECT 1::jsonpath
+
+statement error 42846
+SELECT jb::date FROM t
+
+statement error 42846
+SELECT '$.a'::jsonpath::int
+
+# --- arrays: a scalar to an array, an array to a scalar, and an element pair with no cast
+statement error 42846
+SELECT 1::int[]
+
+statement error 42846
+SELECT ARRAY[1]::int
+
+statement error 42846
+SELECT ARRAY[1]::uuid[]
+
+statement error 42846
+SELECT ARRAY[d]::int[] FROM t
+
+statement error 42846
+SELECT ARRAY[true]::bigint[]
+
+# --- ranges: a range to a range of another subtype, a scalar to a range, a range to a scalar
+statement error 42846
+SELECT int4range(1, 3)::int8range
+
+statement error 42846
+SELECT b::int8range FROM t
+
+statement error 42846
+SELECT int4range(1, 3)::int
+
+# --- the same pairs spelled other ways
+statement error 42846
+SELECT CAST(true AS smallint)
+
+statement error 42846
+SELECT CAST(5000000000 AS boolean)
+
+statement error 42846
+SELECT CAST(1 + 1 AS timestamp)
+
+statement error 42846
+SELECT 1::timestamptz
+
+statement error 42846
+SELECT DATE '2024-01-01'::interval
+
+statement error 42846
+SELECT (1.5)::json
+
+statement error 42846
+SELECT true::jsonb
+
+statement error 42846
+SELECT (ARRAY[1, 2, 3]::int[])::timestamp[]

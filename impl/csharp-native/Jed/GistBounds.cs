@@ -17,7 +17,8 @@ internal sealed record GistBounds(GistComponent[] Components)
         {
             if (host.GistOpclass is not null) return;
             var hostClass = use is null ? host.Class : HostCarrier.UseClass(use);
-            if (hostClass.Kind == HostClassKind.Varbytes) throw new SqlException(SqlStates.UndefinedObject, $"no GiST operator class for {type.Name()}");
+            if (hostClass.Kind == HostClassKind.Decimal) throw Errors.Unsupported("variable-width GiST key");
+            if (!hostClass.FixedKey) throw new SqlException(SqlStates.UndefinedObject, $"no GiST operator class for {type.Name()}");
             return;
         }
         // gist.md §6 with the layout-classes §3 widening: the floats and interval take the scalar `=` opclass.
@@ -30,12 +31,12 @@ internal sealed record GistBounds(GistComponent[] Components)
     {
         if (values.Any(value => value.IsNull)) return null;
         return new(values.Select((value, i) => value.Type.Kind == SqlKind.Range ? new GistComponent(value, [], [])
-            : value.Type.Host?.GistOpclass is { } opclass ? HostLeaf(value, opclass) : Scalar(Carrier(value, uses[i]))).ToArray());
+            : uses[i].Gist is { } opclass ? HostLeaf(value, opclass) : Scalar(Carrier(value, uses[i]))).ToArray());
     }
     // host-types.md §7.1: a host leaf bound is leaf_key(body); one past 1024 bytes is 54000.
     private static GistComponent HostLeaf(SqlValue value, HostGistOpclass opclass)
     {
-        var bound = opclass.Leaf(value.ByteSpan.ToArray());
+        var bound = opclass.Leaf(value.Type.Host!.Class.IsBytes ? value.ByteSpan.ToArray() : KeyEncoding.Encode(HostCarrier.Of(value)));
         if (bound.Length > 1024) throw new SqlException(SqlStates.ProgramLimitExceeded, $"index row size {bound.Length} exceeds maximum 1024 for index");
         return new(null, [], []) { Host = bound, Opclass = opclass };
     }
@@ -63,7 +64,7 @@ internal sealed record GistBounds(GistComponent[] Components)
         for (var i = 0; i < types.Length; i++)
         {
             if (types[i].Type.Kind == SqlKind.Range) components[i] = new(OpenCodec.Read(ref reader, types[i].Type, 0), [], []);
-            else if (types[i].Type.Host?.GistOpclass is { } opclass) components[i] = new(null, [], []) { Host = reader.Bytes(reader.U16()).ToArray(), Opclass = opclass };
+            else if (types[i].Gist is { } opclass) components[i] = new(null, [], []) { Host = reader.Bytes(reader.U16()).ToArray(), Opclass = opclass };
             else
             {
                 var lower = reader.Bytes(reader.U16()).ToArray(); var upper = reader.Bytes(reader.U16()).ToArray();
@@ -86,6 +87,27 @@ internal sealed record GistBounds(GistComponent[] Components)
         }
         return new(result);
     }
+    // Delete searches for an exact key. Native bounds may rule a subtree out
+    // before an opclass is invoked. Opaque non-canonical unions cannot prune it.
+    internal bool Covers(GistBounds other)
+    {
+        for (var i = 0; i < Components.Length; i++)
+        {
+            var cover = Components[i]; var leaf = other.Components[i];
+            if (cover.Range is { } range)
+            {
+                if (!leaf.Range!.Value.AsRange().IsEmpty && !OpenFunctions.Predicate("@>", range, leaf.Range.Value).AsBoolean()) return false;
+            }
+            else if (cover.Host is null && (Compare(cover.Lower, leaf.Lower) > 0 || Compare(cover.Upper, leaf.Upper) < 0)) return false;
+        }
+        for (var i = 0; i < Components.Length; i++)
+        {
+            var cover = Components[i];
+            if (cover.Host is { Length: > 0 } bytes && cover.Opclass is { CanonicalUnion: true } ops &&
+                !ops.Union(bytes, other.Components[i].Host!).AsSpan().SequenceEqual(bytes)) return false;
+        }
+        return true;
+    }
     internal int CompareTo(GistBounds other)
     {
         for (var i = 0; i < Components.Length; i++)
@@ -98,7 +120,7 @@ internal sealed record GistBounds(GistComponent[] Components)
         return 0;
     }
     // Strategies: 0 overlap, 1 equality, 2 contains (range or element), 3 any (unconstrained).
-    internal bool Matches(SqlValue[] queries, byte[] strategies, bool leaf, string?[]? symbols = null)
+    internal bool Matches(SqlValue[] queries, byte[] strategies, bool leaf, string?[]? symbols = null, HostGistBoundTest?[]? tests = null)
     {
         for (var i = 0; i < Components.Length; i++)
         {
@@ -108,7 +130,12 @@ internal sealed record GistBounds(GistComponent[] Components)
             var bound = Components[i];
             // host-types.md §7: strategy 4, the host opclass's consistent at every level.
             if (bound.Host is { } hostBound)
-            { if (!bound.Opclass!.Consistent(hostBound, symbols![i]!, query)) return false; continue; }
+            {
+                // A legacy empty interior bound covers its entire child.
+                if (!leaf && hostBound.Length == 0) continue;
+                if (strategies[i] == 5 ? tests?[i]?.Invoke(hostBound) == false : !bound.Opclass!.Consistent(hostBound, symbols![i]!, query)) return false;
+                continue;
+            }
             if (bound.Range is { } range)
             {
                 if (strategies[i] == 1 && leaf)

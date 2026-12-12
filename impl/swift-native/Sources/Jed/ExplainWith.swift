@@ -27,6 +27,9 @@ internal final class ExplainWithPlan {
             var scoped = settings; scoped.domains = domains; scoped.targetDomain = owner
             let read = try domains.snapshot(owner)
             var current = context
+            // The WITH plan already unified the whole statement. A single
+            // body may mention only $2, while the primary write supplies $1.
+            current.parameterInference = plan.inference
             current.writeScope = StatementWriteScope(readSnapshot: read, cteBindings: visible,
                                                     foreignKeys: ForeignKeyActions.State(deferUntilStatementEnd: true))
             guard let result = try MutationExecutor.prepare(statement, snapshot: read, settings: scoped, context: current) else {

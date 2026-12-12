@@ -1,0 +1,63 @@
+# skip: disk — the per-record reopen loses temp tables and open transactions.
+# Budget failure in phase two must leave a recoverable savepoint.
+# requires: ddl.create_table, ddl.primary_key, ddl.temp_table, ddl.gist_scalar_index, query.gist_scalar_scan, dml.insert, dml.insert_multi_row, dml.update, query.select, query.where_eq, query.order_by, types.i32, txn.explicit, txn.savepoint, resource.cost_metering, resource.cost_limit, resource.query_memory
+
+statement ok
+CREATE TEMP TABLE t (id i32 PRIMARY KEY, v i32)
+
+statement ok
+CREATE INDEX t_g ON t USING gist(v)
+
+statement ok
+INSERT INTO t VALUES (1,1),(2,2),(3,3),(4,4),(5,5)
+
+# Temp stores use plain pages. One byte below 2 * (8176 + 36).
+# max_query_memory_bytes: 16423
+statement error 54P05
+INSERT INTO t VALUES (6,6)
+
+statement ok
+BEGIN
+
+# cost: 3
+statement ok
+INSERT INTO t VALUES (6,6)
+
+statement ok
+SAVEPOINT keep
+
+# max_cost: 6
+statement error 54P01
+INSERT INTO t VALUES (7,7),(8,8)
+
+statement ok
+ROLLBACK TO SAVEPOINT keep
+
+# max_query_memory_bytes: 10000
+statement error 54P05
+UPDATE t SET v=0 WHERE id=6
+
+statement ok
+ROLLBACK TO SAVEPOINT keep
+
+query I nosort
+SELECT id FROM t WHERE v=6
+----
+6
+
+# cost: 9
+statement ok
+UPDATE t SET v=0 WHERE id=6
+
+statement ok
+COMMIT
+
+query I nosort
+SELECT v FROM t ORDER BY id
+----
+1
+2
+3
+4
+5
+0

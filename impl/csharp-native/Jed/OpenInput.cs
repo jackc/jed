@@ -125,10 +125,15 @@ internal static class OpenInput
         for (var i = 0; i < values.Length; i++)
         {
             var field = type.Fields[i];
-            values[i] = tokens[i].Text.Length == 0 && !tokens[i].Quoted ? SqlValue.Null(field.Type) : field.Type == SqlType.Interval ? SqlValue.Interval(IntervalInput.Parse(tokens[i].Text, field.IntervalFields, field.Precision)) : Parse(tokens[i].Text, field.Type, depth, context);
+            values[i] = tokens[i].Text.Length == 0 && !tokens[i].Quoted ? SqlValue.Null(field.Type)
+                : field.Type == SqlType.Interval ? SqlValue.Interval(IntervalInput.Parse(tokens[i].Text, field.IntervalFields, field.Precision))
+                : field.Type.Kind == SqlKind.Array && field.Spec.Length is not null
+                    ? SqlValue.Array(new ArrayParser(tokens[i].Text, field.Type.Element!, depth, context, field.Spec).Parse())
+                : Parse(tokens[i].Text, field.Type, depth, context);
             if (values[i].IsNull && field.NotNull) throw new SqlException(SqlStates.NotNullViolation, "null composite field");
             if (!values[i].IsNull)
             {
+                if (field.Type.Kind != SqlKind.Array) Resolve.CheckVarchar(values[i], field.Spec);
                 values[i] = field.Type == SqlType.Interval ? SqlValue.Interval(IntervalInput.Adjust(values[i].AsInterval(), field.IntervalFields, field.Precision))
                     : Resolve.ApplyModifier(values[i], field.Spec);
             }
@@ -140,7 +145,7 @@ internal static class OpenInput
         var parser = new ArrayParser(text, element, depth, context);
         return parser.Parse();
     }
-    private sealed class ArrayParser(string text, SqlType element, int compositeDepth, TemporalContext? context)
+    private sealed class ArrayParser(string text, SqlType element, int compositeDepth, TemporalContext? context, TypeSpec? field = null)
     {
         private int position;
         private readonly List<SqlValue> values = [];
@@ -202,7 +207,10 @@ internal static class OpenInput
                 else
                 {
                     var token = ReadToken();
-                    values.Add(!token.Quoted && token.Text.Equals("NULL", StringComparison.OrdinalIgnoreCase) ? SqlValue.Null(element) : OpenInput.Parse(token.Text, element, compositeDepth, context));
+                    var value = !token.Quoted && token.Text.Equals("NULL", StringComparison.OrdinalIgnoreCase) ? SqlValue.Null(element) : OpenInput.Parse(token.Text, element, compositeDepth, context);
+                    // A bad field length precedes any later malformed array element.
+                    if (field is not null) Resolve.CheckVarchar(value, field);
+                    values.Add(value);
                 }
                 length++; Space();
                 if (position == text.Length) throw Invalid();

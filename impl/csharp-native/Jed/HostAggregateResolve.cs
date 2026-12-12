@@ -8,6 +8,13 @@ internal static class HostAggregateResolve
 
     internal static Call? Resolve(Expression expression)
     {
+        if (expression.Args.Length == 0 || expression.Args is [{ Op: "star" }])
+        {
+            var zero = expression.Context?.Environment?.Aggregates.FirstOrDefault(item => item.Name == expression.Text && item.Arguments.Count == 0);
+            if (zero is null) return null;
+            if (expression.Args.Length == 0) throw new SqlException(SqlStates.WrongObjectType, "zero-argument aggregate must use star");
+            return new(zero, []);
+        }
         var candidates = expression.Context?.Environment?.Aggregates.Where(aggregate => aggregate.Name == expression.Text && aggregate.Arguments.Count == expression.Args.Length).ToArray() ?? [];
         if (candidates.Length == 0 || expression.Args.Any(argument => argument.Op is "star" or "named" or "variadic")) return null;
         static bool IsUnknown(Expression argument) => argument.Op is "text" or "null" or "parameter";
@@ -33,8 +40,7 @@ internal static class HostAggregateResolve
             if (AggregateResolve.IsBuiltinPlainAggregate(expression.Text)) return null;
             throw new SqlException(SqlStates.UndefinedFunction, $"function {expression.Text} does not exist");
         }
-        var best = scored.Min(item => item.Score);
-        var winners = scored.Where(item => item.Score == best).Select(item => item.Aggregate).ToList();
+        var winners = expression.Context!.Environment!.Components.Winners(scored, raw.Any(value => value is null));
         for (var position = 0; position < raw.Length && winners.Count > 1; position++)
         {
             if (raw[position] is not null) continue;

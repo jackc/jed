@@ -26,7 +26,15 @@ module JedNative
     def initialize(source)
       @tokens, @index, @depth, @filter_depth, @subscript_depth = JsonPathLexer.new(source).tokens, 0, 0, 0, 0
     end
-    def parse(canonical: false)
+    def parse
+      root, strict = parse_input
+      source = (strict ? 'strict ' : '') + render(root, top: true)
+      JsonPathParser.new(source).parse_input
+      JsonPathValue.new(root, strict, source)
+    end
+
+    # Stored text needs a syntax and depth check without rewriting the bytes.
+    def parse_input
       raise Error.new('22P02', 'invalid input syntax for type jsonpath') if at?(:eof)
       strict = false
       if keyword?('strict') || keyword?('lax')
@@ -35,9 +43,7 @@ module JedNative
       end
       root = expression
       error unless at?(:eof)
-      source = (strict ? 'strict ' : '') + render(root, top: true)
-      JsonPathParser.new(source).parse(canonical: true) unless canonical
-      JsonPathValue.new(root, strict, source)
+      [root, strict]
     end
     private
     def deepen

@@ -81,8 +81,12 @@ module JedNative
         values = text == '()' && fields.empty? ? [] : Types.split_container(text[1...-1])
         raise Error.new('22P02', 'record field count differs') unless fields.length == values.length
         values = fields.each_with_index.map do |field, index|
-          parsed = cast_value(values[index], field[:type])
-          assign(parsed, field)
+          if values[index] && field[:type_mod] && %w[text[] bpchar[]].include?(field[:type])
+            element = field.merge(type: field[:type].delete_suffix('[]'), nullable: true)
+            Types.parse_array(values[index], element[:type]) { |token| assign(cast_value(token, element[:type]), element) }
+          else
+            assign(cast_value(values[index], field[:type]), field)
+          end
         end
         return CompositeValue.new(values, type_name: type, field_names: fields.map { |field| field[:name] })
       end
@@ -115,7 +119,7 @@ module JedNative
       [[left, right], [right, left]].each do |record, named|
         next unless @types[named.type]
         if record.kind == :row
-          validate_composite_assignment(record, named.type)
+          validate_record_fields(record, @types[named.type].map { |field| field[:type] })
           record.type = named.type
         elsif record.kind == :literal && record.extra&.dig(:untyped) && !record.value.nil? && !record.value.is_a?(String) && !@types[record.type]
           raise Error.new('42804', 'composite and scalar are not comparable')
@@ -125,6 +129,24 @@ module JedNative
     end
 
     private
+
+    # Record comparison keeps exact field identities. Assignment to a
+    # composite and a direct pair of ROW constructors have different rules.
+    def record_field_types(record)
+      record.args.map do |child|
+        if child.kind == :literal && child.extra&.dig(:untyped) && child.value.is_a?(String)
+          'unknown'
+        elsif child.kind == :row
+          record_field_types(child)
+        else
+          child.type
+        end
+      end
+    end
+
+    def validate_record_fields(record, expected)
+      raise Error.new('42804', 'cannot compare dissimilar column types') unless record_field_types(record) == expected
+    end
 
     def composite_depth(type)
       type = Types.normalize(type).delete_suffix('[]')

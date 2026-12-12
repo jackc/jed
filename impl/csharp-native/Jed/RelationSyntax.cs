@@ -105,7 +105,13 @@ nesting--;
                 else
                 {
                 var args = new List<Expression>();
-                if (!Eat(")"))
+                if (Eat("*"))
+                {
+                    Expect(")");
+                    if (name == "count") throw new SqlException(SqlStates.GroupingError, "aggregate is not allowed in FROM");
+                    FunctionResolve.RejectStar(Node("call", name));
+                }
+                else if (!Eat(")"))
                 {
                     do
                     {

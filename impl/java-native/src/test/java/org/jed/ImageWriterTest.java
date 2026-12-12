@@ -30,6 +30,8 @@ public final class ImageWriterTest {
     private static void image(Path fixtures, String name, byte[] expected) throws Exception {
         // The goldens' writers register the example extensions (a host GiST union needs its opclass).
         Environment.Builder extensions = Environment.builder(); org.jed.hostext.Inet.register(extensions); org.jed.hostext.Layouts.register(extensions);
+        // operator_table declares a cast over this host type (spec/fileformat/verify.rb).
+        extensions.registerType(HostType.integer("cents", "jed.test/cents", HostType.HostClass.int64(), Long::parseLong, Long::toString));
         Environment prior = TypeDirectory.OPENING.get(); TypeDirectory.OPENING.set(extensions.build());
         try {
             try (var original = FileBlockStore.open(fixtures.resolve(name + ".jed"), false)) {

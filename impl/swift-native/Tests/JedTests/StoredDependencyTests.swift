@@ -28,7 +28,17 @@ final class StoredDependencyTests: XCTestCase {
                 XCTAssertEqual(($0 as? JedError)?.code, "XX002")
             }
         }
-        try StoredExpressionDependencies.validateHosts(dependencies, expressions: [], environment: environment)
+        // v91 compares all roles before constant folding. Losing a named
+        // call or replacing it with an operator use changes the binding.
+        XCTAssertEqual(dependencies.first?.roles, [try SQLText("")])
+        XCTAssertThrowsError(try StoredExpressionDependencies.validateHosts(dependencies, expressions: [], environment: environment)) {
+            XCTAssertEqual(($0 as? JedError)?.code, "XX002")
+        }
+        var changed = dependencies
+        changed[0].roles = [try SQLText("+")]
+        XCTAssertThrowsError(try StoredExpressionDependencies.validateHosts(changed, expressions: [value], environment: environment)) {
+            XCTAssertEqual(($0 as? JedError)?.code, "XX002")
+        }
         XCTAssertThrowsError(try StoredExpressionDependencies.validateHosts([], expressions: [value], environment: environment)) {
             XCTAssertEqual(($0 as? JedError)?.code, "XX002")
         }
@@ -41,6 +51,25 @@ final class StoredDependencyTests: XCTestCase {
             XCTAssertEqual(($0 as? JedError)?.code, "42P17")
         }
     }
+    func testSQLDefinedBindingsRemainLocalToTheOpenCatalog() throws {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "operator_table", withExtension: "jed", subdirectory: "Fixtures"))
+        let environment = Environment.builder().build()
+        let database = try Database.deserialize(Array(Data(contentsOf: url)), options: .init(environment: environment))
+        defer { try? database.close() }
+        let row = try database.query("SELECT add8(n, n), n ### n, !! n FROM t").collect()[0]
+        guard case .integer(4) = row[0], case .integer(4) = row[1], case .integer(-2) = row[2] else {
+            return XCTFail("reopened SQL functions and operators must call their stored kernels")
+        }
+        try database.execute("INSERT INTO t VALUES (2, 11)")
+        XCTAssertThrowsError(try database.execute("INSERT INTO t VALUES (3, 9223372036854775807)")) {
+            XCTAssertEqual(($0 as? JedError)?.code, "22003")
+        }
+        let report = try database.integrityCheck(options: .init(level: .full, constraints: true))
+        XCTAssertTrue(report.ok)
+        XCTAssertTrue(report.skipped.isEmpty)
+        XCTAssertTrue(environment.functions.isEmpty)
+    }
+
     func testFoldedContainerInputsRetainSessionDependency() throws {
         let environment = Environment.builder().build()
         let relative = try expression("'{\"2024-01-01 00:00:00\"}'::timestamptz[]", environment: environment)

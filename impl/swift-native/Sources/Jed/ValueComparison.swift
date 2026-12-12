@@ -7,13 +7,48 @@ internal enum ValueComparison {
         switch value { case .f32(let bits): Double(Float(bitPattern: bits)); case .f64(let bits): Double(bitPattern: bits); default: nil }
     }
 
+    /// Row comparisons convert every paired exact/float field before
+    /// comparison. An earlier mismatch or a NULL peer must not mask an
+    /// out-of-range decimal in a later field (float.md §6).
+    static func promoteRow(_ value: SQLValue, from type: SQLType?, against peer: SQLType?) throws -> SQLValue {
+        guard case .composite(let fields) = value, let types = type.flatMap(TypeRules.fields),
+              let peers = peer.flatMap(TypeRules.fields), fields.count == types.count,
+              peers.count == types.count else { return value }
+        var result = fields
+        for i in fields.indices {
+            let source = types[i].descriptor.type, other = peers[i].descriptor.type
+            if case .composite = fields[i] {
+                result[i] = try promoteRow(fields[i], from: source, against: other)
+            } else if case .scalar(let a) = source, case .scalar(let b) = other,
+                      TypeRules.scalarComparison(a, b) == "promote-to-float", TypeRules.family(b) == "float" {
+                switch fields[i] {
+                case .integer(let n): result[i] = .f64(Double(n).bitPattern)
+                case .decimal(let n): result[i] = try FloatText.fromDecimal(n, type: .f64)
+                default: break
+                }
+            }
+        }
+        return .composite(result)
+    }
+
     /// Total order for sort/group/key/internal bounds. SQL row operators use
     /// the distinct three-valued entry point below. NULL sorts last recursively.
     static func total(_ left: SQLValue, _ right: SQLValue, type: TypeDescriptor,
                       collatedKey: KeyEncoding.CollatedKey? = nil, equality: Bool = false) throws -> Int {
         if left.isNull { return right.isNull ? 0 : 1 }
         if right.isNull { return -1 }
-        if let a = float(left), let b = float(right) {
+        // ROW comparisons can reach a mixed scalar pair without a
+        // conversion node. Compare an exact numeric with a float as f64.
+        func floatOperand(_ value: SQLValue, other: SQLValue) throws -> Double? {
+            if let number = float(value) { return number }
+            guard float(other) != nil else { return nil }
+            switch value {
+            case .integer(let number): return Double(number)
+            case .decimal(let number): return try float(FloatText.fromDecimal(number, type: .f64))
+            default: return nil
+            }
+        }
+        if let a = try floatOperand(left, other: right), let b = try floatOperand(right, other: left) {
             if a.isNaN { return b.isNaN ? 0 : 1 }
             if b.isNaN { return -1 }
             return order(a, b)

@@ -8,11 +8,16 @@ import java.util.Set;
 final class RegexFunctions {
     private RegexFunctions() {}
     static final Set<String> NAMES = Set.of("regexp_like", "regexp_count", "regexp_instr", "regexp_substr", "regexp_match", "regexp_replace", "regexp_split_to_array", "regexp_matches", "regexp_split_to_table");
+    private static ScalarPlan.Expression text(SqlParser.Expr syntax, ScalarPlan.Resolver resolver) {
+        var expression = resolver.resolve(syntax, SqlType.TEXT);
+        var cast = HostCasts.find(HostCasts.registry(resolver), expression.type(), SqlType.TEXT, HostRegistry.CastContext.IMPLICIT);
+        return cast == null ? expression : HostCasts.call(expression, cast, SqlType.TEXT, false);
+    }
     static ScalarPlan.Expression binary(SqlParser.Binary syntax, ScalarPlan.Resolver resolver) {
         ScalarPlan.Expression similar = SimilarFunctions.binary(syntax,resolver); if (similar != null) return similar;
         if (!Set.of("~", "~*", "!~", "!~*").contains(syntax.op())) return null;
-        var left = ScalarPlan.paddedText(resolver.resolve(syntax.left(),SqlType.TEXT)); var right = ScalarPlan.stripped(resolver.resolve(syntax.right(),SqlType.TEXT));
-        if (left.type().kind() != SqlType.Kind.TEXT || right.type().kind() != SqlType.Kind.TEXT) throw new SqlException("42804","regular expression operands must be text");
+        var left = ScalarPlan.paddedText(text(syntax.left(),resolver)); var right = ScalarPlan.stripped(text(syntax.right(),resolver));
+        if (left.type().kind() != SqlType.Kind.TEXT || right.type().kind() != SqlType.Kind.TEXT) throw new SqlException("42883","regular expression operands must be text");
         String flags = syntax.op().endsWith("*") ? "i" : ""; ProgramSite site = new ProgramSite(syntax, literal(syntax.right()),flags,right.constant() && parameterFree(syntax.right()),false);
         return new ScalarPlan.Expression(SqlType.BOOLEAN,meter -> { meter.operation(); SqlValue a = left.run(meter), b = right.run(meter); if (a.isNull() || b.isNull()) return SqlValue.nullValue(SqlType.BOOLEAN); RegexProgram program = site.program(b.asText(),flags,meter); boolean found = program.search(a.asText(),0,meter) != null; return SqlValue.ofBoolean(found != syntax.op().startsWith("!")); },left.constant() && right.constant());
     }
@@ -33,7 +38,7 @@ final class RegexFunctions {
         for (int i = 0; i < count; i++) { boolean text = i < 2 || i == flagIndex || name.equals("regexp_replace"); var expression = ScalarPlan.stripped(resolver.resolve(call.args().get(i),text ? SqlType.TEXT : SqlType.I32)); if (text ? expression.type().kind() != SqlType.Kind.TEXT : !expression.type().isInteger()) throw missing(); arguments.add(expression); }
         String flags = flagIndex < 0 || flagIndex >= count ? "" : literal(call.args().get(flagIndex));
         boolean fixed = arguments.get(1).constant() && parameterFree(call.args().get(1)) && (flagIndex < 0 || flagIndex >= count || arguments.get(flagIndex).constant());
-        ProgramSite site = new ProgramSite(call, literal(call.args().get(1)),flags,fixed,false);
+        ProgramSite site = new ProgramSite(call, null,flags,fixed,false);
         SqlType type = switch (name) { case "regexp_like" -> SqlType.BOOLEAN; case "regexp_count", "regexp_instr" -> SqlType.I32; case "regexp_match", "regexp_matches", "regexp_split_to_array" -> SqlType.array(SqlType.TEXT); default -> SqlType.TEXT; };
         return new Invocation(name,List.copyOf(arguments),flagIndex,site,type,arguments.stream().allMatch(ScalarPlan.Expression::constant));
     }

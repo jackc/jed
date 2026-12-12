@@ -1,5 +1,14 @@
 # Native C# core experiment
 
+## Partial refresh on 2026-12-12
+
+The opt-in C# experiment targets master `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`,
+**format v91**. The [scope](csharp-native-scope.md) distinguishes implemented
+behavior from remaining work. [Verification](../../impl/csharp-native/VERIFICATION.md)
+records this revision's checks. Earlier results apply only to the revisions named below.
+
+## Previous revisions
+
 **Sync to master, 2026-12-08.** The maintainer asked that every experimental core be
 brought up to master `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, **format v75**.
 `baseline.json` pins that revision, the catalogs were regenerated from it, and every

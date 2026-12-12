@@ -324,7 +324,11 @@ module JedNative
         raise Error.new('42809', 'FILTER is only valid for aggregate functions')
       end
       if node[:within_group]
-        raise Error.new('42883', "#{name} is not an ordered-set aggregate") unless (ORDERED + HYPOTHETICAL).include?(name)
+        unless (ORDERED + HYPOTHETICAL).include?(name)
+          lookup = node[:args] + node[:within_group].map { |order| order[:expr] }
+          compile(node.except(:within_group, :filter, :over).merge(args: lookup), columns)
+          raise Error.new('42809', "#{name} is not an ordered-set aggregate")
+        end
         raise Error.new('42601', 'WITHIN GROUP cannot be combined with DISTINCT or argument ORDER BY') if node[:distinct] || (node[:order_by] && !node[:order_by].empty?)
         raise Error.new('0A000', 'ordered-set window aggregates are not supported') if node[:over]
         return compile_ordered_aggregate(node, columns)
@@ -333,6 +337,11 @@ module JedNative
       return super unless is_aggregate && !HYPOTHETICAL.include?(name)
       args = node[:args] || []
       raise Error.new('42803', 'aggregate FILTER cannot contain aggregate functions') if local_aggregate?(node[:filter])
+      if args.length == 1 && (%w[sum avg bit_and bit_or bit_xor array_agg] + MOMENTS).include?(name) &&
+         (args.first[:kind] == :param || args.first[:kind] == :literal && args.first[:value].nil?)
+        raise Error.new('42725', "function #{name}(unknown) is not unique")
+      end
+      raise Error.new('42809', 'count must be called with *') if args.empty? && name == 'count'
       wanted = PAIRS.include?(name) || name == 'string_agg' || name.include?('object_agg') ? 2 : 1
       raise Error.new('42883', "incorrect arguments for #{name}") unless args.length == wanted
       if args.any? { |arg| arg[:kind] == :star } && name != 'count'
@@ -369,7 +378,10 @@ module JedNative
       end
       raise Error.new('42883', 'DISTINCT input has no equality operator') if node[:distinct] && types.any? { |type| %w[json jsonpath].include?(type) }
       expression.type = %w[f32 f64].include?(types.first) ? 'f64' : 'decimal' if MOMENTS.include?(name)
-      expression.type = name == 'regr_count' ? 'i64' : 'f64' if PAIRS.include?(name)
+      if PAIRS.include?(name)
+        expression.type = name == 'regr_count' ? 'i64' : 'f64'
+        expression.args = expression.args.map { |arg| float_argument(arg, 'f64') }
+      end
       if name.start_with?('jsonb_')
         expression.type = 'jsonb'
       elsif name.start_with?('json_')
@@ -472,18 +484,7 @@ module JedNative
       when 'bit_and' then nonnull.empty? ? nil : nonnull.reduce { |a, b| a & b }
       when 'bit_or' then nonnull.empty? ? nil : nonnull.reduce { |a, b| a | b }
       when 'bit_xor' then nonnull.empty? ? nil : nonnull.reduce { |a, b| a ^ b }
-      when 'array_agg'
-        return nil if values.empty?
-        if expression.args.first.type.end_with?('[]')
-          raise Error.new('22004', 'cannot accumulate null arrays') if values.any?(&:nil?)
-          raise Error.new('2202E', 'cannot accumulate empty arrays') if values.any?(&:empty?)
-          shape = values.first.dimensions
-          bounds = values.first.lower_bounds
-          raise Error.new('2202E', 'cannot accumulate arrays of differing dimensions') unless values.all? { |value| value.dimensions == shape && value.lower_bounds == bounds }
-          ArrayValue.new(values, element_type: expression.args.first.type.delete_suffix('[]'))
-        else
-          cast_value(values, expression.type)
-        end
+      when 'array_agg' then aggregate_array_value(expression, values)
       when 'string_agg'
         output = nil
         rows.each do |value, delimiter|
@@ -499,6 +500,19 @@ module JedNative
       when /\Ajsonb?_object_agg/ then aggregate_json_object(name, rows, expression)
       else raise Error.new('0A000', "aggregate #{name} is not implemented")
       end
+    end
+
+    def aggregate_array_value(expression, values)
+      return nil if values.empty?
+      input = expression.args.first.type
+      return cast_value(values, expression.type) unless input.end_with?('[]')
+
+      raise Error.new('22004', 'cannot accumulate null arrays') if values.any?(&:nil?)
+      raise Error.new('2202E', 'cannot accumulate empty arrays') if values.any?(&:empty?)
+      shape = values.first.dimensions
+      bounds = values.first.lower_bounds
+      raise Error.new('2202E', 'cannot accumulate arrays of differing dimensions') unless values.all? { |value| value.dimensions == shape && value.lower_bounds == bounds }
+      ArrayValue.new(values, element_type: input.delete_suffix('[]'))
     end
 
     def aggregate_inputs(expression, group)
@@ -824,4 +838,44 @@ module JedNative
   end
 
   Engine.prepend(AggregateExecution)
+
+  # Resolve f(*) as a zero-argument call before the function-specific
+  # resolvers inspect modifiers or compile arguments (aggregates.md §5).
+  module StarArguments
+    def compile(node, columns)
+      return super unless node.is_a?(Hash) && node[:kind] == :call && node[:args]&.first&.dig(:kind) == :star
+      name = node[:name]
+      if node[:within_group] || WindowExecution::WINDOW_ARITIES.key?(name)
+        result = super(node.merge(args: []), columns)
+        # Spill and window execution match repeated compilations by the
+        # original call's identity, independent of argument normalization.
+        key = node[:within_group] ? :aggregate_cache_id : :window_id
+        result.extra = result.extra.merge(key => node.object_id)
+        return result
+      end
+      validate_star_argument(name)
+      super
+    end
+
+    def source_relation(source)
+      if source[:kind] == :function && (call = source[:expr]) && call[:args]&.first&.dig(:kind) == :star
+        validate_star_argument(call[:name])
+        raise Error.new('42803', 'aggregate in FROM')
+      end
+      super
+    end
+
+    def validate_star_argument(name)
+      if (arity = WindowExecution::WINDOW_ARITIES[name]) && arity.cover?(0)
+        raise Error.new('42809', "window function #{name} requires OVER")
+      end
+      return if name == 'count' || host_registry.aggregates.fetch(name, []).any? { |agg| agg.args.empty? }
+      signatures = FunctionCatalog::SIGNATURES.fetch(name, [])
+      zero = signatures.any? { |args, _, _, _, defaults| args.length == defaults } ||
+             name.match?(/\Ajsonb?_build_(array|object)\z/) ||
+             host_functions_named(name).any? { |fn| fn.args.empty? }
+      raise Error.new('42809', "#{name}(*) requires an aggregate function") if zero
+      raise Error.new('42883', "function #{name}() does not exist")
+    end
+  end
 end

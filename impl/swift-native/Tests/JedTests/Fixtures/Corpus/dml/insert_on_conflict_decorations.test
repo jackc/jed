@@ -8,7 +8,7 @@
 # under that named collation exactly as jed does (an un-annotated PostgreSQL column uses its
 # "default" collation instead — upsert.md §9).
 # Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.unique, dml.insert, dml.insert_multi_row, dml.insert_on_conflict, dml.insert_on_conflict_decorations, dml.returning, dml.insert_column_list, query.select, query.order_by, query.aggregates, types.i16, types.i32, types.i64, types.text, types.varchar_length, types.boolean, types.decimal, types.bytea, types.uuid, types.timestamp, types.timestamptz, types.date, types.interval, types.f32, types.f64, types.array, types.range, types.composite, ddl.collate_column, expr.collate, ddl.view, dml.view_write, dml.view_on_conflict
+# requires: ddl.create_table, ddl.primary_key, ddl.unique, dml.insert, dml.insert_multi_row, dml.insert_on_conflict, dml.insert_on_conflict_decorations, dml.returning, dml.insert_column_list, query.select, query.order_by, query.aggregates, types.i16, types.i32, types.i64, types.text, types.varchar_length, types.boolean, types.decimal, types.bytea, types.uuid, types.json, types.jsonb, types.jsonpath, types.jsonpath_storable, types.timestamp, types.timestamptz, types.date, types.interval, types.f32, types.f64, types.array, types.range, types.composite, ddl.collate_column, expr.collate, ddl.view, dml.view_write, dml.view_on_conflict
 
 # load-collation: unicode = collation/17.0.0/root.allkeys
 
@@ -136,6 +136,25 @@ INSERT INTO dc VALUES (2, 'a', 2) ON CONFLICT (name COLLATE "nope" nope_ops) DO 
 # A non-B-tree class is not a B-tree class.
 statement error 42704
 INSERT INTO dc VALUES (2, 'a', 2) ON CONFLICT (name jsonb_path_ops) DO NOTHING
+
+# json and jsonpath have no B-tree class; jsonb's (jsonb_ops) is a class of another type here.
+statement error 42704
+INSERT INTO dc VALUES (2, 'a', 2) ON CONFLICT (name json_ops) DO NOTHING
+
+statement error 42704
+INSERT INTO dc VALUES (2, 'a', 2) ON CONFLICT (name jsonpath_ops) DO NOTHING
+
+statement error 42P10
+INSERT INTO dc VALUES (2, 'a', 2) ON CONFLICT (name jsonb_ops) DO NOTHING
+
+statement ok
+CREATE TABLE dcj (id i32 PRIMARY KEY, j json, p jsonpath)
+
+statement error 42704
+INSERT INTO dcj VALUES (1, '{}', '$') ON CONFLICT (j json_ops) DO NOTHING
+
+statement error 42704
+INSERT INTO dcj VALUES (1, '{}', '$') ON CONFLICT (p jsonpath_ops) DO NOTHING
 
 # An element's unknown class is found before a later element's unknown column.
 statement error 42704

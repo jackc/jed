@@ -280,9 +280,11 @@ SELECT LEAST('$.a'::jsonpath, '$.b'::jsonpath) FROM one
 statement error 42804
 SELECT GREATEST(a, s) FROM t
 
-# The float island: a float never implicitly mixes with an integer/decimal — 42804.
-statement error 42804
+# A float beside an integer or decimal is the float (the implicit cast, float.md §6).
+query R nosort
 SELECT GREATEST(CAST(1.5 AS float8), 2) FROM one
+----
+2
 
 # Arrays whose element types do not unify — 42846, the text[] argument not convertible to i64[]
 # (types.md §4; not a silent element-wise mis-compare).

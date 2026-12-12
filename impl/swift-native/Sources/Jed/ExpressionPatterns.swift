@@ -93,21 +93,25 @@ internal final class PatternExecution {
 
 extension ExpressionResolver {
     func patternExpression(_ operation: String, _ source: SQLExpression, _ syntax: SQLExpression,
-                           escape: SQLExpression? = nil, negated: Bool = false, position: Int) throws -> ResolvedExpression {
+                           escape: SQLExpression? = nil, negated: Bool = false, position: Int,
+                           operands: (Operand, Operand)? = nil) throws -> ResolvedExpression {
         let text = TypeDescriptor(.scalar(.text)), boolean = TypeDescriptor(.scalar(.boolean))
-        func operand(_ syntax: SQLExpression, code: String = "42804", subject: Bool = false) throws -> ResolvedExpression {
-            let value = try resolve(syntax, expected: text)
+        func operand(_ syntax: SQLExpression, cache: Operand? = nil, code: String = "42883", subject: Bool = false) throws -> ResolvedExpression {
+            let value = try cache?.resolve(expected: text) ?? resolve(syntax, expected: text)
             if value.type?.type == .scalar(.bpchar) {
                 // A bpchar subject matches its padded value through a charged
                 // identity cast; any other bpchar operand is stripped (bpchar.md §7, §11).
                 let target = subject ? TypeDescriptor(.scalar(.bpchar)) : text
                 return ResolvedExpression(type: target, node: .cast(value, target, .implicitCast), position: value.position, location: value.location)
             }
+            if let source = value.type, let cast = HostScope.registry?.implicitCast(from: source.type, to: text.type) {
+                return HostCoercion.castCall(value, cast)
+            }
             guard value.type == nil || value.type?.type == text.type else { throw JedError(code, "pattern operands must be text").hinted(code == "42883" ? ErrorHints.function : ErrorHints.operatorBinary) }
             return value
         }
-        let subject = try operand(source, subject: true)
-        var pattern = try operand(syntax)
+        let subject = try operand(source, cache: operands?.0, subject: true)
+        var pattern = try operand(syntax, cache: operands?.1)
         let like = operation == "like" || operation == "ilike", similar = operation == "similar"
         if similar || escape != nil {
             var arguments = [pattern]

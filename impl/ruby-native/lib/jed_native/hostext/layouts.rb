@@ -124,6 +124,22 @@ module JedNative
           add.call(name, ["i64"], name, ->(a) { JedNative::HostValue.int(name, int_arg(a)) })
           add.call("ord_value", [name], "i64", ->(a) { host_int(a) })
         end
+        add.call("ord_near", %w[ord64 ord64], "boolean", ->(a, b) { (host_int(a) - host_int(b)).abs <= 1 })
+        add.call("ord_distance", %w[ord64 ord64], "i64", lambda do |a, b|
+          distance = (host_int(a) - host_int(b)).abs
+          raise JedNative::Error.new("22003", "ord_distance out of range") if distance > I64_MAX
+          distance
+        end)
+        add.call("ord_plus", %w[ord64 ord64], "ord64", ->(a, b) { HostValue.int("ord64", ord_sum(host_int(a), host_int(b))) })
+        add.call("ord_minus", %w[ord64 ord64], "ord64", ->(a, b) { HostValue.int("ord64", ord_sum(host_int(a), -host_int(b))) })
+        add.call("ord_quot", %w[ord64 ord64], "ord64", ->(a, b) { HostValue.int("ord64", Types.binary("/", host_int(a), host_int(b), type: "i64")) })
+        add.call("ord16_plus", %w[ord16 ord16], "ord16", ->(a, b) { HostValue.int("ord16", ord_sum(host_int(a), host_int(b))) })
+        add.call("ord_neg", ["ord64"], "ord64", ->(a) { JedNative::HostValue.int("ord64", ord_sum(0, -host_int(a))) })
+        add.call("flag_is", ["flag"], "bool", ->(a) { host_bool(a) })
+        add.call("flag_isnt", ["flag"], "bool", ->(a) { !host_bool(a) })
+        add.call("hex_not", ["hex8"], "hex8", ->(a) { JedNative::HostValue.new("hex8", host_body(a).bytes.map { |b| b ^ 255 }.pack("C*")) })
+        add.call("band64", ["i64"], "band64", ->(a) { JedNative::HostValue.int("band64", int_arg(a)) })
+        add.call("band_has", %w[band64 i64], "bool", ->(v, q) { host_int(v).div(10) == int_arg(q) })
         add.call("ord_add", %w[ord64 i64], "ord64", lambda do |a, b|
           JedNative::HostValue.int("ord64", ord_sum(host_int(a), int_arg(b)))
         end)
@@ -139,8 +155,6 @@ module JedNative
         # flag_from_int and ord_from_bool build their result in another class's form (the engine's 22000).
         add.call("flag_from_int", ["i64"], "flag", ->(a) { JedNative::HostValue.int("flag", int_arg(a)) })
         add.call("ord_from_bool", ["bool"], "ord64", ->(a) { JedNative::HostValue.bool("ord64", bool_arg(a)) })
-        add.call("bool_to_decimal", ["bool"], "decimal", ->(a) { JedNative::Decimal.parse(bool_arg(a) ? 1 : 0) })
-        add.call("i16_to_bool", ["i16"], "bool", ->(a) { int_arg(a) != 0 })
         add.call("json_size", ["json"], "i64", ->(a) { a.to_s.bytesize })
         add.call("jsonb_count", ["jsonb"], "i64", lambda do |a|
           value = a.respond_to?(:value) ? a.value : a
@@ -237,8 +251,56 @@ module JedNative
         specs.map { |spec| JedNative::HostAggregate.new(**spec, component_id: component_of(spec[:name], spec[:args])) }
       end
 
+      # These kernels are bound by the SQL signature. A declaration can
+      # refer to a database type whose shape is not known at registration.
+      def bind_kernel(definition, resolved, signature)
+        name = definition[:kernel]
+        args = resolved[:args]
+        slot = signature.first
+        cost = 1
+        volatility = 'immutable'
+        result = 'text'
+        kernel = case name.delete_prefix("#{COMPONENT_ID}.")
+                 when "label_of"
+                   ->(v) { "label:#{v}" } if slot && slot[:enum] == %w[sad ok happy] && args.size == 1
+                 when "pair_text"
+                   fields = slot && slot[:fields]
+                   if fields.is_a?(Array) && fields.map { |f| f.values_at(:name, :type) } == [%w[x i32], %w[y text]] && args.size == 1
+                     ->(v) { v.to_s }
+                   end
+                 when "twice"
+                   result = 'i64'
+                   ->(v) { v * 2 } if args == ['i32'] && slot[:domain]
+                 when "int_sum"
+                   result = 'i64'
+                   ->(a, b) { ord_sum(a, b) } if args.size == 2 && args.all? { |type| Types::INTEGER_BITS.key?(type) }
+                 when "echo"
+                   volatility = 'stable'
+                   cost = 3
+                   ->(v) { v } if args == ['text']
+                 end
+        unless kernel && resolved[:result] == result && definition[:returns].zero? && definition[:params].none? { |p| p[:variadic] }
+          raise Error.new('22023', "signature does not match kernel #{name}")
+        end
+        facts = { 'cost' => cost, 'volatility' => volatility, 'strict' => true, 'traps' => false }
+        definition.fetch(:options, {}).each do |key, value|
+          raise Error.new('22023', "option #{key} does not match kernel") unless value == facts[key]
+        end
+        raise Error.new('XX002', 'kernel version changed') unless definition[:version].zero?
+        InternalFunction.new(definition[:name], definition: definition, args: args, returns: result, component_id: name,
+                             volatility: volatility.to_sym, cost: cost, cross_core: true, &kernel)
+      end
+
       def register(env)
-        [%w[ord16 int16], %w[ord32 int32], %w[ord64 int64]].each do |name, cls|
+        kernels = %w[label_of pair_text twice int_sum echo].to_h { |name| ["#{COMPONENT_ID}.#{name}", method(:bind_kernel)] }
+        env = env.with(host: env.host.with(kernels: env.host.kernels.merge(kernels)))
+        env = env.register_type(JedNative::HostType.new(
+          "tod", COMPONENT_ID, layout: "int64", stored_range: 0..TimeValue::DAY,
+          input: ->(text) { TimeValue.parse(text).micros }, output: ->(v) { TimeValue.new(v).to_s },
+          typmod: { in: ->(m) { one_modifier(m, 0, 6, "time precision must be between 0 and 6") },
+                    out: ->(t) { paren_typmod_out(t) }, apply: ->(v, precision, _) { TimeValue.round(v, precision) } }
+        ))
+        [%w[ord16 int16], %w[ord32 int32], %w[ord64 int64], %w[band64 int64]].each do |name, cls|
           env = env.register_type(JedNative::HostType.new(name, COMPONENT_ID, layout: cls,
                                                           input: ->(t) { ord_input(t) }, output: ->(v) { ord_output(v) }))
         end
@@ -284,16 +346,28 @@ module JedNative
           env = env.register_function(name: f.name, args: f.args, returns: f.result, kernel: f.kernel,
                                       volatility: :immutable, cross_core: true, component_id: component_of(f.name, f.args))
         end
+        env = env.register_function(name: "ord_heavy", args: ["ord64"], returns: "i64", kernel: ->(a) { host_int(a) },
+                                    cost: 25, volatility: :immutable, cross_core: true, component_id: component_of("ord_heavy", ["ord64"]))
+        env = env.register_operator("##", "ord_near", "ord64", "ord64", commutator: "##", restrict: :match)
         env = env.register_cast("i64", "ord64", "ord64", :assignment)
         env = env.register_cast("ord64", "i64", "ord_value", :explicit)
         env = env.register_cast("label", "text", "label_text", :implicit)
         env = env.register_operator("+", "ord_add", "ord64", "i64")
+        %w[<-> ^].each { |symbol| env = env.register_operator(symbol, "ord_distance", "ord64", "ord64") }
+        env = env.register_operator("+", "ord_plus", "ord64", "ord64")
+        env = env.register_operator("-", "ord_minus", "ord64", "ord64")
+        env = env.register_operator("/", "ord_quot", "ord64", "ord64")
+        env = env.register_operator("+", "ord16_plus", "ord16", "ord16")
+        env = env.register_prefix_operator("-", "ord_neg", "ord64")
+        env = env.register_prefix_operator("~", "hex_not", "hex8")
+        env = env.register_prefix_operator("~", "flag_isnt", "flag")
+        env = env.register_prefix_operator("!!", "flag_is", "flag")
+        env = env.register_cast("i64", "band64", "band64", :assignment)
+        %w[~= ~ ~~].each { |symbol| env = env.register_operator(symbol, "band_has", "band64", "i64") }
         env = env.register_cast("i64", "step64", "step64", :assignment)
         env = env.register_cast("step64", "i64", "step_value", :explicit)
         env = env.register_cast("bool", "flag", "flag", :assignment)
         env = env.register_cast("flag", "bool", "flag_value", :explicit)
-        env = env.register_cast("bool", "decimal", "bool_to_decimal", :explicit)
-        env = env.register_cast("i16", "bool", "i16_to_bool", :assignment)
         lane_functions.each do |f|
           env = env.register_function(name: f.name, args: f.args, returns: f.result, lane_kernel: f.kernel,
                                       volatility: :immutable, cross_core: true, component_id: component_of(f.name, f.args))

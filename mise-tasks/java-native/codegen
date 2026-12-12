@@ -112,6 +112,34 @@ outputs["FunctionCatalog.java"] = header + <<~JAVA
       public static final java.util.Set<String> OVERLOADABLE_OPERATORS = java.util.Set.of(#{TomlRB.load_file(File.join(spec, "functions/catalog.toml")).fetch("overloadable_operators").map { quote.call(_1) }.join(", ")});
   }
 JAVA
+# Kernel identities and contracts are shared data. Scalar binding and evaluation
+# are implemented by SqlFunctions using the ordinary expression resolver.
+slot = lambda do |value|
+  if value.key?("classes")
+    "new Slot(true, #{array.call(value.fetch('classes'))})"
+  else
+    "new Slot(false, #{array.call(value.fetch('types', Array(value['polymorphic'])))})"
+  end
+end
+kernels = TomlRB.load_file(File.join(spec, "functions/kernels.toml")).fetch("kernel")
+kernel_facts = kernels.map do |entry|
+  arguments = entry.fetch("args").map { slot.call(_1) }.join(", ")
+  result = entry.key?("result") ? slot.call(entry.fetch("result")) : "null"
+  kind = %w[aggregate window set_returning].find { entry[_1] } || "scalar"
+  builtin = entry.fetch("builtin").first&.fetch("name") || ""
+  "        new Fact(#{quote.call(entry.fetch('name'))}, #{quote.call(builtin)}, #{quote.call(kind)}, #{entry.fetch('host', true)}, #{quote.call(entry.fetch('volatility'))}, #{entry.fetch('strict')}, #{entry.fetch('traps')}, java.util.List.of(#{arguments}), #{result})"
+end
+outputs["KernelCatalog.java"] = header + <<~JAVA
+  final class KernelCatalog {
+      private KernelCatalog() {}
+      record Slot(boolean layout, java.util.List<String> names) {}
+      record Fact(String name, String builtin, String kind, boolean available, String volatility, boolean strict,
+                  boolean traps, java.util.List<Slot> args, Slot result) {}
+      static final java.util.List<Fact> FACTS = java.util.List.of(
+  #{kernel_facts.join(",\n")}
+      );
+  }
+JAVA
 srfs = TomlRB.load_file(File.join(spec, "functions/catalog.toml")).fetch("set_returning")
 facts = srfs.map do |entry|
   "        new Fact(#{quote.call(entry.fetch('name'))}, #{entry.fetch('arity')}, #{array.call(entry.fetch('arg_families'))}, #{quote.call(entry.fetch('result'))}, #{quote.call(entry.fetch('column', ''))}, #{quote.call(entry.fetch('column_source', ''))})"
@@ -138,7 +166,8 @@ outputs["WindowCatalog.java"] = header + <<~JAVA
       );
   }
 JAVA
-coercions = TomlRB.load_file(File.join(spec, "types/compare.toml")).fetch("arg_coercion")
+require File.join(spec, "functions/arg_coercions")
+coercions = ArgCoercions.rows(spec)
 facts = coercions.map do |entry|
   "        new Fact(#{quote.call(entry.fetch('from'))}, #{quote.call(entry.fetch('to'))}, #{entry.fetch('cost')})"
 end

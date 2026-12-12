@@ -1,19 +1,19 @@
 {
-  "baseline": "6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f",
-  "scope": "144 frozen spec/fileformat/fixtures images; excludes separate 37 integrity finding images",
+  "baseline": "75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8",
+  "scope": "171 frozen spec/fileformat/fixtures images; excludes separate 37 integrity finding images",
   "classes": {
-    "ordinary_writable": 98,
+    "ordinary_writable": 109,
     "skewed_collation": 1,
     "writable_recovery": 22,
-    "expected_open_error": 7,
+    "expected_open_error": 19,
     "encrypted_writable": 7,
-    "lazy_corruption": 8,
+    "lazy_corruption": 12,
     "unparsable_definitions": 1
   },
   "fixtures": [
     {
       "file": "array_composite_table.jed",
-      "sha256": "261ba72787f5fbbaf46dd374cb94c8f395612db4cf7acc42ad1cc5c12a5a0e98",
+      "sha256": "1b9408ff2975ec0e9bc6d9d3da6e3e3826271ba2ac8211c3cd13eb2cc3f7fde7",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -27,7 +27,7 @@
     },
     {
       "file": "array_pk_table.jed",
-      "sha256": "c1c0fe0c357e0cdca67283371d583fd798b835f2a06d5b1db9409541508a2fcd",
+      "sha256": "71dd8786df9e14a5615653e4573677751cbe6226a722c5a043e3f90401b2529c",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -41,7 +41,7 @@
     },
     {
       "file": "array_table.jed",
-      "sha256": "dde220f287ef431de0f7c82fea43880de2c2758bfe7c1bfc2059f69586419ced",
+      "sha256": "b6de5f1482c4455d4082483160d3c07b728ca2dda91db8bc29c5a4aae5da314c",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -55,7 +55,7 @@
     },
     {
       "file": "array_typmod_table.jed",
-      "sha256": "24aa953abc7149064322dcddd99083cb0026d36c186ccface85f363cbcc86630",
+      "sha256": "ffb585f18169342aecf8896ba47755e910935e41b01a1ce007da0d308b39e62e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -71,7 +71,7 @@
     },
     {
       "file": "bool_bits_table.jed",
-      "sha256": "afcef259262c5b7ca76c8ae32dbabee32002b3d4c3621821d7dfc2d17f11a1ce",
+      "sha256": "8c9fc663799879eebba48d223057f7970013c0fe5726f047c3999257bef2e77f",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -91,7 +91,7 @@
     },
     {
       "file": "bool_pk_table.jed",
-      "sha256": "2ff083b9714a2b01f60414c02504f77c4fb2d73954efc51094427a1918413723",
+      "sha256": "07891aea40a3173788a712c99dcb34135faf06c021cf139011cbda9af183879f",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -105,7 +105,7 @@
     },
     {
       "file": "bool_table.jed",
-      "sha256": "044f3d9795a005be73876c522593d244eff61e06b3b5cb133478dd54a5f2eed9",
+      "sha256": "51a93f7cc72ca8dc618e9eb977b5b422b105a0d9cd4344370bcb166530473943",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -119,7 +119,7 @@
     },
     {
       "file": "bpchar_table.jed",
-      "sha256": "fe171ab647ed2ad2f6e8ab25ba25b983d6f6ff1e61c53149613ff10dffe1dee9",
+      "sha256": "0e98a7949b52708b9b5e4e0545f168deebc00b690e9bdb68254c476d9033f9e7",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -135,7 +135,7 @@
     },
     {
       "file": "bytea_pk_table.jed",
-      "sha256": "d3003fe2260ac51840f7276e54f63a0dfd4497bd899cc88e87f893cd6fcdf5d1",
+      "sha256": "7767400c2349eb1cfcf7b8f7c7fc2aa529ae623b9bb01e7256f319910d55e536",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -149,7 +149,7 @@
     },
     {
       "file": "bytea_table.jed",
-      "sha256": "5f0bbeadc13adecbc5324e35aea99abd2354591d4c644c39ed6e92ac5b7dc362",
+      "sha256": "90a6f201df0b90cf4e6791132b9a61195a430ccf956bb96e92629b78a343bdb7",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -163,7 +163,7 @@
     },
     {
       "file": "check_table.jed",
-      "sha256": "d062f2c38fcfbb4f8072798caf90b2ebd3c5e67ae39020d7bf313a62d3c1fef7",
+      "sha256": "6b554c6353aa574442a61e98239d8619df77741d613262c14af7d9e7efb82309",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -177,7 +177,7 @@
     },
     {
       "file": "collation_array_table.jed",
-      "sha256": "578e3fb209eb410d00afdc1222c2631c37afdaa86c007c5fddaed75919a0295c",
+      "sha256": "eead37c6e70b5c99ad3593470e844622f14b2933f4e8d19acc2e1f4ebf10fbb7",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -193,7 +193,7 @@
     },
     {
       "file": "collation_pk_table.jed",
-      "sha256": "bf0bd57569049d05cb53bd0e8b4af4a5a14eb58b3b3144af7403bc28b92780a4",
+      "sha256": "3e7769085a89573502df7c066ff91187988e6e787a20df2f717b661e424b7b1d",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -209,7 +209,7 @@
     },
     {
       "file": "collation_skew_corrupt.jed",
-      "sha256": "1df091ca23402726c0a47d0b3de4b68d98776c521da97142aec76e726fb16092",
+      "sha256": "8a72c88d9ead24e745bcc34dd1089fbc6a35845f5f96879825054c782e204d13",
       "class": "skewed_collation",
       "open": "success",
       "sidecar_mutation": true,
@@ -263,7 +263,7 @@
     },
     {
       "file": "collation_skew_twin.jed",
-      "sha256": "460897f18b5823a38b126a39179e727bdc5b3d12510b22d4c8107fb7ed6adeb1",
+      "sha256": "a37ff1bc1e35d0aa430623a45f0d66b26cdd8e69bb43a6cfe718b2de8b95abd3",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -279,7 +279,7 @@
     },
     {
       "file": "collation_table.jed",
-      "sha256": "542957fad635723f9773b3e9e9987cadaa9af187d39ffcd5cea0b743271197a0",
+      "sha256": "7cb63d30179e7bea18274ddcaf6637c963d4bdbfc30cba3cf6e68c8aa1c31aa5",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -303,11 +303,11 @@
       "sources": [
         "spec/fileformat/format.md"
       ],
-      "sha256": "ab7f9039e80fcf55314816c74aa9dbc9b208c590ef8a9c4dc9241d99d6dbb0e4"
+      "sha256": "b115fdadd31677fab2c84f2d1370e585272ee750cffbb26ce1ce0f868cb6139a"
     },
     {
       "file": "composite_array_field_table.jed",
-      "sha256": "0cd23eb8b7254aef1b3a57f03c44b236f84f50e006c49c010e36fa24506507c1",
+      "sha256": "656aa946fff0018a5a70f674791eba643774e5c26f8159ad7f12e38309481fa2",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -321,7 +321,7 @@
     },
     {
       "file": "composite_key_table.jed",
-      "sha256": "220e950a68f9836f583b9b97ae1063bea764076f95877f0229b7da255cc64199",
+      "sha256": "de3fc97bd3cf416bba77fdc8b2f234fddb97dc4cb0c2e2bb1ba027fabf0712be",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -335,7 +335,7 @@
     },
     {
       "file": "composite_pk_table.jed",
-      "sha256": "cea2f38ca63b8952c7d9feb86ae5d5e7adee40e0968594495b687db206a524f9",
+      "sha256": "02d91c42ffe9fa580ca9725866ea91798cb48d849464c24f644690ed343ca7df",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -349,7 +349,7 @@
     },
     {
       "file": "composite_range_field_table.jed",
-      "sha256": "b3b81fe1c6003addd8dfcd185a5570b57528caeff3ec601bb3b1208bca30142f",
+      "sha256": "eb6fe54059a95a304d78b50dc6ad218e916acacf4d7c0b0bd95e1fbb31794f0b",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -363,7 +363,7 @@
     },
     {
       "file": "composite_type_table.jed",
-      "sha256": "df8768e055d36a26acf7ff2d9071389452903ec87040afdb005027a8ff71c64d",
+      "sha256": "0917b0547d76962b871a689012d81b0eb47a01e11f1c48a565675fe72f68dff2",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -377,7 +377,7 @@
     },
     {
       "file": "compressed_table.jed",
-      "sha256": "f10e6b471a99ad7d9f20c46e00e92ed3ddbd50cfe6630ce00b6f700ea1f28b25",
+      "sha256": "1be86242d918f7ae771ee5a9f16b2a119415382fb428349217fb37991005d566",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -391,7 +391,7 @@
     },
     {
       "file": "cow_bad_padding.jed",
-      "sha256": "947b16f747116ae2cd752ae1f128b1e9c36810fcec3c18bb908ab8120fdbaa35",
+      "sha256": "5b7110c50fd5e3ac5bd36aa4dd64bd4d0561e75a75f52506fd17197902d8053e",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -437,7 +437,7 @@
     },
     {
       "file": "cow_deferred_fold.jed",
-      "sha256": "f84920a1796a7f47fefd3087f3951152bafcb0af580f460faf64f7b48345b09e",
+      "sha256": "9de42341c75d3a87ce59d7cf6dde1f30e328aa3c8de3f30b101e9c9cd8114504",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -818,7 +818,7 @@
     },
     {
       "file": "cow_deferred_overwrite.jed",
-      "sha256": "d22b3dbb262830eb8f59324d53592bd04c1f3ebdc6a53d0589c08064a23d6fa8",
+      "sha256": "a8289e72355ea96fcf21034acb01ff3ef27b5c5e9bffb5381f95e7acc0480e65",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -1199,7 +1199,7 @@
     },
     {
       "file": "cow_deferred_retained.jed",
-      "sha256": "566b13acad4edcdf8a9972528d85396ef5974cb0729381e50aa80a2514217003",
+      "sha256": "f7f3673054c0ac70ad43d415948cf574580422f686050bae2f8d553aa810e378",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -1580,7 +1580,7 @@
     },
     {
       "file": "cow_deferred_retire.jed",
-      "sha256": "8f4e6e2f0e062940cad68c056f9dc1bc08aba20b05a5b8017be54ab203e12d88",
+      "sha256": "6e77a68bbdb44170fb794cd5bc26ccd5b97df8da78e1a854f98bfe86a8aaa48f",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -1961,7 +1961,7 @@
     },
     {
       "file": "cow_duplicate_entry.jed",
-      "sha256": "b32a970e207b15a709c09c60f6c95087310a216791c4658e8cac464756a21ff8",
+      "sha256": "613c1509067c474acb23ef7524e73913ec4ae9c9ab8240ad839ccfd6ba85bbdf",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2007,7 +2007,7 @@
     },
     {
       "file": "cow_empty_tail.jed",
-      "sha256": "a2b5d738fddb017657e7ba8476d968fccf5ab5e747c99ad5e180233ead600251",
+      "sha256": "6bcaf1e975d2d9b36e39e5e1b229f08d56ed3b08926c08b1395d5d7b54dd6f69",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2053,7 +2053,7 @@
     },
     {
       "file": "cow_free_head_manifest.jed",
-      "sha256": "9343837c1e13ddf72cc3a84d17d1aee6bcb8d9501b071bb5fdbb97533bbc1dba",
+      "sha256": "d49e41bc20a0a4189ef0d327a0275cdb4ca545ed2f364dfa59c61f920da3ccea",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2099,7 +2099,7 @@
     },
     {
       "file": "cow_inline.jed",
-      "sha256": "1eabe2b654ef9cfc0c45e1e7d790013d4aaa0b065904300f96e263a2148c9b18",
+      "sha256": "b358ab65b845535a20a15f7b17bc1d19115053d5b0cd6b41945ec4c6f58d5b06",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2145,7 +2145,7 @@
     },
     {
       "file": "cow_invalid_free_list.jed",
-      "sha256": "49c50f9e0e8968639958db840471f94fc1c0e567e1725c442a0715149225fd3b",
+      "sha256": "8b30024f64f454c34454457b1358b9664215da1b65ecb4c206776cf0b4c74901",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
@@ -2159,7 +2159,7 @@
     },
     {
       "file": "cow_manifest_cycle.jed",
-      "sha256": "0323a51913e1c7439192f93d3941fca474baa771ca3bbb35ff73e79764c91dd2",
+      "sha256": "38793f1886632a1fec74808ce82e2303bbba37068c19889bbb7dd89964f5e32a",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2205,7 +2205,7 @@
     },
     {
       "file": "cow_missing_root.jed",
-      "sha256": "44fdbd0625d52875b3194f5208394d00483245e4ac914b0723a62051ee6d1b95",
+      "sha256": "ba9151fbcb83ae0c66d6d528db1163697a728c40ce3702ab7469168959cdb192",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2251,7 +2251,7 @@
     },
     {
       "file": "cow_out_of_bounds.jed",
-      "sha256": "c14315b8f3f47d6bf04182cd54c92fd6f92459cd5ec679caa728b13d3d2e450f",
+      "sha256": "1771f002f683222a385c51e868bca88889316bdc037372a500a6cb57a8af5a96",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2297,7 +2297,7 @@
     },
     {
       "file": "cow_overflow.jed",
-      "sha256": "041eb89e5c59caa88c8bd861165705aa64bb69c5a027135dabd6f75aa46ff1be",
+      "sha256": "7e71ac634cd18fd37fde35095847d35ba349538321753332d34a7cccc4929ddc",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2343,7 +2343,7 @@
     },
     {
       "file": "cow_root_manifest.jed",
-      "sha256": "b8900fefa8bac5620e00ee1b7c1165b102bf550c577bae9e435025d6e19872cc",
+      "sha256": "4b92ee1e573035f6f6c8072f66040e1458cbd6805ffa6ab41447e84b02358803",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2389,7 +2389,7 @@
     },
     {
       "file": "cow_stale_body.jed",
-      "sha256": "457309cde7e8aef058080dfe7e2e832acf5c0b4ef07b2a46bd81ac226c21d775",
+      "sha256": "c7bd3bcbb395f3969ee606e3a6d4f4f58ecae2a2f0c3ca4301319a80ceab151f",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2435,7 +2435,7 @@
     },
     {
       "file": "cow_stale_orphan.jed",
-      "sha256": "c6fd1a30925948e2d61393dfaf1c7db94cd00457a7df2014445761426537eed5",
+      "sha256": "05117617ec4bc7582c447d720761d799127f323a49afda11743d9c4ea66d4e24",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2481,7 +2481,7 @@
     },
     {
       "file": "cow_torn_body.jed",
-      "sha256": "8e12e8f37089355eb066c564efcb5b249052d62cdd1e27c05bc78308bcc10fc0",
+      "sha256": "08f30270505e4083e4efa1150700bc5928f110416422cc213c3fd28846f60069",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2527,7 +2527,7 @@
     },
     {
       "file": "cow_torn_manifest.jed",
-      "sha256": "f0083cdaed9679c9960a542bd9a852e83394c1ae592f9def2bff4f2d4a4f1f62",
+      "sha256": "9c53048c571b98fbd846bb9b4f37c8287430a7dfc1a8136b4cff47c0776074b6",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2573,7 +2573,7 @@
     },
     {
       "file": "cow_torn_meta.jed",
-      "sha256": "f17208874778756484ebf95b8a5a068af22a227096c0032164aa747bee62a6cb",
+      "sha256": "621d62c39bdbfb0db5feb270cb1d4a7f6f71dc53f5cfec33d0b1fb1215848e2b",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2619,7 +2619,7 @@
     },
     {
       "file": "cow_wrong_manifest_txid.jed",
-      "sha256": "2e3d6bc71253a3f84b5cfbc65ac1b0b46c5a048d088aacc3d3dc5c16a7a000fe",
+      "sha256": "70486d642baf3bdf7f4403ba5ce5784ad6c9e4948dc4b9da6c30bdd986c759bc",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2665,7 +2665,7 @@
     },
     {
       "file": "date_table.jed",
-      "sha256": "473fb1c1515fb3b230a3b976def5024cc4f1059e7a6ca3399c53101cacedae40",
+      "sha256": "44a9d8f651dd2575dc29ac96da2c9159bed3715306b229b732527caa0abb4576",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2687,11 +2687,11 @@
       "sources": [
         "spec/fileformat/format.md"
       ],
-      "sha256": "48d795ce91c12f9b6c186edce5ded81a92b82968dbdb3b2c7731565929e97f90"
+      "sha256": "abc2d2a6bf5e19db85227913f79fae079c95b6b60ed707ddc7a9a30f945de0fb"
     },
     {
       "file": "decimal_pk_table.jed",
-      "sha256": "70f3f5e4732a8ce96fc080edafbe2d215e3ade4046f40218226ff5d06852e72f",
+      "sha256": "3b43e0ee2d37428d431ea7c721c878f2968a1042c3fc3e85cbb6d58602abf475",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2705,7 +2705,7 @@
     },
     {
       "file": "decimal_table.jed",
-      "sha256": "20d77ce6da7900b76654ecdfac11fa6f198f357de31e916babea403b7a407699",
+      "sha256": "4c8093cdb66f38ba4f276cdfa4827a437f6d86e2236d311b460b1fb71654a7c4",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2719,7 +2719,7 @@
     },
     {
       "file": "decimal_wide_table.jed",
-      "sha256": "2cead12580e48145ab8129985ea8799643574842d297de15ad51eefb050e9d07",
+      "sha256": "bb214981a037228f5d3f282f5b7de71d8b239176e3df0201af9a48387bdc8abe",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2735,7 +2735,7 @@
     },
     {
       "file": "default_expr_table.jed",
-      "sha256": "bf33474483c94ccef50f3ef60435cacf05bbcaec425a839b2bd90621d8607651",
+      "sha256": "f93f0add1c6f06a7893bafe00e0eb288e4b07283bc6f400ae2868b993371c67d",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2749,7 +2749,7 @@
     },
     {
       "file": "default_table.jed",
-      "sha256": "b1daaa4360300447ffdb2bfb0e807fcd3da8626f4393da3c6f9bf52b9a9827d3",
+      "sha256": "ef8b7729eb09d5456b64ea019c1375c1e81190989e89f4879d9687796a09c4b1",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2763,7 +2763,7 @@
     },
     {
       "file": "domain_table.jed",
-      "sha256": "a983f5f1af8e8ff56540adddd1ce16b56042a54b75d10de58b32928177fe5229",
+      "sha256": "5dbeede64ac0add64c13dc3d9ee5e40cefd5250b9d4a8ee9aa10f03b088e14ec",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2779,7 +2779,7 @@
     },
     {
       "file": "empty_db.jed",
-      "sha256": "86ecb703ca4af11ff36ecc1cec8ffd570110fa00e2f15c75063a8eba67d3ed88",
+      "sha256": "4c298db447e4d7d92fde9154d3ec9789f264b1fc1ff9dc3b0dace7b45b28d32c",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2793,7 +2793,7 @@
     },
     {
       "file": "encrypted_catalog.jed",
-      "sha256": "31d68e798c81ba762bd0c2ef14a1232648d75b1f7b356d6bee2adadafaaaf818",
+      "sha256": "f6992d0e2fa6c993e15168ac2ffa9173b5c624c757a93a6a818b393868aaa3ee",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2817,7 +2817,7 @@
     },
     {
       "file": "encrypted_cow_deferred_retained.jed",
-      "sha256": "e789c819a3213456c3f71bc1f1fd5790a629693523196560daa242b441dd0e8e",
+      "sha256": "b32d04e9d12b7d24d473531570d016fc5c28d72a6d52d826657f5a4fe2f70761",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2836,7 +2836,7 @@
     },
     {
       "file": "encrypted_empty_db.jed",
-      "sha256": "4926ac1cebd4e3196b33bf9372987c5b13eeed707dfecdda1e70aebbae8974d5",
+      "sha256": "a19126f625ed8dd77b8b29a94a5f6f72461812c85ddc8b9bcef7e7a74ba002ae",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2860,7 +2860,7 @@
     },
     {
       "file": "encrypted_index_table.jed",
-      "sha256": "0050bb35d6387bc527438337aeec68abbe9925e8616c1444cb87e2949990b264",
+      "sha256": "13de1a4625c426d738b8a86adbca3b62475ccf6b987c88dbe587a0fe9c90c27b",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2884,7 +2884,7 @@
     },
     {
       "file": "encrypted_overflow_table.jed",
-      "sha256": "bae01d95fa3a4088074215962c1f824cde8ab673d55352c7553e40da9174010a",
+      "sha256": "f71d6a52fbc750d0c34475bbf1fe6f19a428dcc46ac52e50f826b758ce0225e9",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2908,7 +2908,7 @@
     },
     {
       "file": "encrypted_pk_table.jed",
-      "sha256": "07194d8b24c42ad230287731f5c7871775d422f8504701859810e19ca9404a7b",
+      "sha256": "304517e7374c6c03a08e08ddc9d59bee61ae8b382357b420536b61c7f35d331d",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2932,7 +2932,7 @@
     },
     {
       "file": "encrypted_rekey_index_table.jed",
-      "sha256": "105cff155838a52060b8e56b550133341533c7dc1e6036709221b49f4f124185",
+      "sha256": "0dc4f5a48907bb8f890050c0ff734910f101619bbc65976256a881eaf26055fd",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2956,7 +2956,7 @@
     },
     {
       "file": "enum_table.jed",
-      "sha256": "05e6de3eafbed3fdf82dec4f7aea6cf650350fd208742ad3fbe3f81480e97fce",
+      "sha256": "1e4631a73a8f92417d245fc084e263123743fe5b50c73967da67d29b9abceac8",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2972,7 +2972,7 @@
     },
     {
       "file": "exclude_followon_table.jed",
-      "sha256": "b19c9b91665a6842b4bf4c3ca510f85c492bea5e47c006e6e2667ae13edbc780",
+      "sha256": "c2db952816b94fbc05d09320cc264e25e51d32c823c51b43ff4a56e8452473db",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2986,7 +2986,7 @@
     },
     {
       "file": "expr_index_table.jed",
-      "sha256": "cc8f75a995f7f084e0c95c79d1b568c71c67cee00e8387816fb683ccc0c979b0",
+      "sha256": "727b9b224703e2de9429775a422c845c8bbc14a6e58d9f2113cf3d0c989bb2ad",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3000,7 +3000,7 @@
     },
     {
       "file": "fk_table.jed",
-      "sha256": "af075c0e0ee0b9aa5901f0062fce94052ade3452db33994a141443b73e3e66b9",
+      "sha256": "f386924168f909fe5a236f53d1e205141f553fddfbc42cf6281ea8adc4bca2a7",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3014,7 +3014,7 @@
     },
     {
       "file": "float32_pk_table.jed",
-      "sha256": "9bce4ee285d409cee17f1ebd9051c652b61590a10946e6eb3e2816717431df8b",
+      "sha256": "db1d1ea32d2d172b2b7e29f73634535d5d00d63dc3920a11d30814bca497a11e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3028,7 +3028,7 @@
     },
     {
       "file": "float32_table.jed",
-      "sha256": "cfc2120541d07e981b2c40c4d687c8e12ae8f141efcb8c9201945f0e91ce0c49",
+      "sha256": "9bc549d76bd8500db02c2f230e4d5950386b4228329509fae898554c210ef6b6",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3042,7 +3042,7 @@
     },
     {
       "file": "float64_pk_table.jed",
-      "sha256": "a102ccf3524c05b46bf0ede522f26c19bdba8a4fd510ab5d114183593ec809f0",
+      "sha256": "c53fa79e8af38ac9b29ae24342041c2eb6bf97169d8218adc3f5410f2d9fea86",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3056,7 +3056,7 @@
     },
     {
       "file": "float64_table.jed",
-      "sha256": "924824df0e943b40001d0f7af245852df50c8ba044fdd7c83182233b40568c06",
+      "sha256": "776290e155f2eddca571958c1d18211a78518cb75bcc1084bf0f5fffb64c63bf",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3069,8 +3069,20 @@
       ]
     },
     {
+      "file": "function_table.jed",
+      "sha256": "5dad3b4d0de73cc6272cbbb4ae7cb1219a2325168c1999cfb802dae089d044f5",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb"
+      ]
+    },
+    {
       "file": "generated_table.jed",
-      "sha256": "bbef8172d9fb621809182656a1ab4ca1a575e1bf4ee6b97928e456837f0e0730",
+      "sha256": "636b0628fbaba8bcb46344fe748480aa9f425920e36e66acf5fade907e55cbe7",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3083,7 +3095,7 @@
     },
     {
       "file": "generated_virtual_table.jed",
-      "sha256": "ac7cd71e93055f6db3c3f7d4eb480f4ab400ac92e0eda403925b73b08c402053",
+      "sha256": "9f5df40690503ca06e040d4d8c42f38f4f4313e48fae5a2c8324a247d4523c20",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3100,7 +3112,7 @@
     },
     {
       "file": "gin_array_table.jed",
-      "sha256": "546f94ce8711d1bf3151cac3993e193c1118a06715f8eb779e028b7ecffb1eac",
+      "sha256": "2606a9c37e565b1f06a62a185a1de8b1a53eb9220268307c135cd6d2dbd9b947",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3114,7 +3126,7 @@
     },
     {
       "file": "gin_decimal_bytea_table.jed",
-      "sha256": "29ef13c166cf8f09182e59c45180565d8ada032963a1273173fc2bb3f6e61fea",
+      "sha256": "6ef29e9f366cdd21bb641c6bd5ef1b1904e4fe108c5a9bd524bf988e4c09bdb8",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3128,7 +3140,7 @@
     },
     {
       "file": "gin_float_table.jed",
-      "sha256": "d2945ef5dc8e11f0bade6dc522a694d0124d2375afaced7064c1aa837bb2b07e",
+      "sha256": "06d33545333bdb045e00991f4d1b18ef90a76cecef421fb9d2f8d0d2922a64d2",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3142,7 +3154,7 @@
     },
     {
       "file": "gin_interval_table.jed",
-      "sha256": "20e1c8e982d7cc31dd1dc978f45f6070e502b43866b7ca3e7c108bfe22e3f40d",
+      "sha256": "43f9a79056af76099b6201b953f88c40e3c4bf09599d9cd0f0bfb7a48fcd4ae4",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3156,7 +3168,7 @@
     },
     {
       "file": "gin_jsonb_table.jed",
-      "sha256": "87ac16d67e7618905a22d4df35849e2b527e26488e7bc5c2d2d94c7e10b6d6b9",
+      "sha256": "14a1e2efc9947f3851d37a6f826b3fdab1f1fd32429ff1e967b620100c6ac008",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3170,7 +3182,7 @@
     },
     {
       "file": "gin_multi_table.jed",
-      "sha256": "e9be7044c71c28708bfb0b38eb047d0b86f53b2e4ee5e44230020b92395ea81b",
+      "sha256": "cec11319d4dbacc1ac362340ac24d9ea1bba5f9611921d52ebb3179feb697af7",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3184,7 +3196,7 @@
     },
     {
       "file": "gin_text_table.jed",
-      "sha256": "8a68724876ab701d3e656aab4fc1754559e722f66245b5ca9ebeee52b81225ba",
+      "sha256": "d61864b2e56a6620d8bc75fc507e808332bf98dfc38427e2ff265b315c94db96",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3198,7 +3210,7 @@
     },
     {
       "file": "gin_uuid_table.jed",
-      "sha256": "317905a5dce1bbdc3663bd285b10c1c720e26b3a0b043fd9e864d851daece989",
+      "sha256": "af9236a413dc8ea27093e57edb568031124c038a5c4252ab55ea451af42ff97b",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3212,7 +3224,7 @@
     },
     {
       "file": "gist_exclude_table.jed",
-      "sha256": "34d758d1fc7c296e1e96065681273959e5f1cfa08b86c00de8b87d02d188a2ba",
+      "sha256": "b50b1c3c1911812b5a4bf0d56eaf6d998ed14409ab1a8257376c9535588697f8",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3225,8 +3237,20 @@
       ]
     },
     {
+      "file": "gist_expression_table.jed",
+      "sha256": "21c304a6b67a77ac46be6e28e3ff0adfa583da29320d8a5606366a80f7f9162a",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb"
+      ]
+    },
+    {
       "file": "gist_followon_table.jed",
-      "sha256": "482f404a9066fcddf47e47f891b6ceb838c9acf1e05701ca9b298171dc78e76a",
+      "sha256": "dbeb203873e0cb434da2929dbf62f39bdf75822ca40cc86cead726ce6d4e38c9",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3242,7 +3266,7 @@
     },
     {
       "file": "gist_range_table.jed",
-      "sha256": "8ab20d728bd1bedf14404d3558dc7658122c2d8ab4f16d05d01a779f1615ec60",
+      "sha256": "61349b7d58f62a8085ed0df4713a8e08f56b14e061f666d25b7bfcc4c668efa2",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3256,7 +3280,7 @@
     },
     {
       "file": "gist_scalar_table.jed",
-      "sha256": "fa8369cbaf646480e8ed498a6053d2951f821af42a6a585c2c47d61191a9f7a0",
+      "sha256": "4bf8d747e2d47b0a025e1aea32014115e75d114ff34c79cca6c83835bbc23844",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3270,7 +3294,7 @@
     },
     {
       "file": "host_bool_table.jed",
-      "sha256": "99ebe7c207781152b5c3fea71064c97c43ed89c6bc4c825de1145767febed036",
+      "sha256": "6188de3f3cfda7af5e2160236bfac5119adbefe077668f4ac0d9971e39140fda",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3288,8 +3312,22 @@
       ]
     },
     {
+      "file": "host_class_lanes_table.jed",
+      "sha256": "a5b0dcba8e921540a0e53047892c332d602a82c2702ce33c2ae1473a0e88f7ea",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [
+        "layouts"
+      ],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb"
+      ]
+    },
+    {
       "file": "host_class_rule_table.jed",
-      "sha256": "dbf0e6082b6680f136d96e2c53a332008a81e1768cd85170d6bc94b97257792d",
+      "sha256": "356a1c296315802467e815ace8cf1b5eea0e106faf8975b1db267243fde9353e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3307,8 +3345,36 @@
       ]
     },
     {
+      "file": "host_exclude_table.jed",
+      "sha256": "8409b69b634ed806a61f8e7e1a3dc5d20db06c5fc6a09cf13ce72f6e64f460a3",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [
+        "inet"
+      ],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb"
+      ]
+    },
+    {
+      "file": "host_gin_table.jed",
+      "sha256": "66be657745a9d07eb5aa344caf1fd8dc9fa196008b830cf52c876fe7826ef119",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [
+        "layouts"
+      ],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb"
+      ]
+    },
+    {
       "file": "host_inet_table.jed",
-      "sha256": "aa4e90c0c6640e122e8d1f10641ab2356f8721de1b44d2d2aa7a717f8c0aabd6",
+      "sha256": "6a315552d0eb34258d396828477984788365fb30fd69eeadb11b67e0aca847d2",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3328,7 +3394,7 @@
     },
     {
       "file": "host_layouts_table.jed",
-      "sha256": "d8fd651c95524cfac92c68eb9748e257549e7d51542e1c532edd06cc094786a4",
+      "sha256": "2f52c6aa91f5af9f008c3ce2374a446b5d6d85bdc21a2aee72632472e902b216",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3347,7 +3413,7 @@
     },
     {
       "file": "hostfunc_check_table.jed",
-      "sha256": "82901c8d3a83608d2368cca3440699d608dee03b36d9406a20b8e22f1d968550",
+      "sha256": "4922054684051044e2390375cc4733f930bd8101435f1e40ec58c42c4143e906",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3362,8 +3428,36 @@
       ]
     },
     {
+      "file": "hostfunc_generated_table.jed",
+      "sha256": "5cf5a775e022ce10743651360249930f5061fed4309079a2cee57504605601f9",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [
+        "host functions"
+      ],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb"
+      ]
+    },
+    {
+      "file": "hostfunc_generic_index_table.jed",
+      "sha256": "631d3166a216b7f449017c29ccd937777a5565a0d7c14be292ab86312a03cdcc",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [
+        "host functions"
+      ],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb"
+      ]
+    },
+    {
       "file": "hostfunc_index_table.jed",
-      "sha256": "7d906d980603041e2c54ef9796dbfb9d657a437e41c3b431d5095f3eed6fe20f",
+      "sha256": "69632f31f317ad4680156d888be0935387f5a5ff565de0fde3837006ac638146",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3379,7 +3473,7 @@
     },
     {
       "file": "identity_table.jed",
-      "sha256": "84b7a14b475ea038b57abcd8a88edf9acea2cd77c209c2fae8c19bc45a4f5e91",
+      "sha256": "ef48e328cb7837bab11bc247926c671b05cd67bb01d6cc7a5cecc49b01accf2d",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3393,7 +3487,7 @@
     },
     {
       "file": "index_table.jed",
-      "sha256": "63ee4d9ba8e8af15e08ea0319c4e406efde6dbcebd756bec29a8d5fea16b0cb5",
+      "sha256": "29418d63bfd4de59e009a618eba7f9c9b6cf94e256d500eb7650635a6023ba26",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3407,7 +3501,7 @@
     },
     {
       "file": "interval_pk_table.jed",
-      "sha256": "4f995bc4825c2deec49b2add7629a42b1a1fdcdadef670ec15bc471749aa6fb2",
+      "sha256": "25af4ecd42b92eb8b7950c547ba671da1d6a2a8997d6fcf157809809aad4a0d5",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3421,7 +3515,7 @@
     },
     {
       "file": "interval_table.jed",
-      "sha256": "e72f045a9015821e0747b8440d79477d6aa854381b2c1275590bd848256ae4fa",
+      "sha256": "960ba37626072f64b0d3f247553467159530359370f22d71c7b17d6d8cdfad82",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3435,7 +3529,7 @@
     },
     {
       "file": "json_table.jed",
-      "sha256": "ef512a8a3bfd4dcdaa51165fe0f04d97bedc310ed2289ae1638f320ed5657901",
+      "sha256": "01121777ade5aabfe8e71e0b1ab5ab4874c5b256123251348911db0c790440c7",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3449,7 +3543,7 @@
     },
     {
       "file": "jsonb_table.jed",
-      "sha256": "83b0173c175eed270cfa508254dcbf39a9c605f8b7c03c0211f92e33f478d82f",
+      "sha256": "2aa9438b5d899e891deb1d16c7fb4087fecd7d0db731d92ee451e47882ff464e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3463,7 +3557,7 @@
     },
     {
       "file": "jsonpath_table.jed",
-      "sha256": "a60c466c41d2cd44b067b23ca80bdeb61b8fd5b800e713ebe70989b10915138d",
+      "sha256": "e28caeb48045e176e3003af7fd6577cb190baa00a53b8ff6aa985e2a3e37e78b",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3478,8 +3572,86 @@
       ]
     },
     {
+      "file": "malformed_binding_duplicate.jed",
+      "sha256": "1872b798b9ce712d32774a05788e972c64299dcd87498ad9de3e2621256a4038",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_binding_duplicate.test"
+      ]
+    },
+    {
+      "file": "malformed_binding_empty.jed",
+      "sha256": "ef740bb5e01ff34b3be2442404d3e44ccfdfff15c058f89ae21d5a78b3a1a16a",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_binding_empty.test"
+      ]
+    },
+    {
+      "file": "malformed_binding_order.jed",
+      "sha256": "c9f0049ddce69b32a8aec53f0588d13ddea08e63b9a4da8c4a23d8f58470152e",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_binding_order.test"
+      ]
+    },
+    {
+      "file": "malformed_binding_origin.jed",
+      "sha256": "54288666089761f40c50c757bc993e0d5e5451e19ef529269ccdea125a70780a",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_binding_origin.test"
+      ]
+    },
+    {
+      "file": "malformed_binding_signature.jed",
+      "sha256": "5f85db6b08ba7c267b8548c93160a02e634a215feaa9989b82bca007d890b001",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_binding_signature.test"
+      ]
+    },
+    {
+      "file": "malformed_binding_symbol.jed",
+      "sha256": "68147e5079e6a5e273a1cbff7d72a63030a4d366fdfeec308bd36fc2543267e5",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_binding_symbol.test"
+      ]
+    },
+    {
       "file": "malformed_bool_bits.jed",
-      "sha256": "a36ffe2063fed847c71bff13188452d328ced51ab7b7290244eb93c717728675",
+      "sha256": "7de0358b9ff5fbef26d66e85ec302517dc033a4e29aa706c253df45659bb128a",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3522,7 +3694,7 @@
     },
     {
       "file": "malformed_decimal_group.jed",
-      "sha256": "9f5a352386fa519797478ecb3fe931fd3c8d73bc35f96c7e73cc2c317a9229bd",
+      "sha256": "55f80dd74631fd8fd4ac96046189c2c0b9508a3f1cea073e1071fd01ccc25556",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3549,7 +3721,7 @@
     },
     {
       "file": "malformed_decimal_scale.jed",
-      "sha256": "b83042758fb9c64d10c57c2e0cd2b680c7c8096c41914b0487bcda07bbfc0167",
+      "sha256": "4a8ac6f9cd09b60e11be59ab5b8ece4026bce7e53c75af2e49b0f5e68ea7784b",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
@@ -3562,7 +3734,7 @@
     },
     {
       "file": "malformed_fk_type.jed",
-      "sha256": "b5680c145a01d2a6aee4d2ad1cf5e3076aa5faf8448adff073c18cf06524eaf3",
+      "sha256": "5865ef3a2241b72fe50b81d208077f1370e238048c95d9a0a6414b4d6eef5ce4",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
@@ -3576,7 +3748,7 @@
     },
     {
       "file": "malformed_generated_flags.jed",
-      "sha256": "2f38da2c010949edc3deb6849f7ed479d755da516172cabef5eb0a8ce15facbc",
+      "sha256": "1516141e0c98d3dd94d21b68d34305a9d886ebda0042b3071b90a0e979982746",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
@@ -3588,8 +3760,196 @@
       ]
     },
     {
+      "file": "malformed_gist_empty.jed",
+      "sha256": "3d5d46187f28e1975982cf5405805bca90f745d59ab70471c65dc271ec4a4f05",
+      "class": "lazy_corruption",
+      "open": "success",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Run the ordered probes on an untouched copy. Successful open alone is insufficient; final operation must produce XX001.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_gist_empty.test"
+      ],
+      "probes": [
+        {
+          "sql": "SELECT id::text FROM t WHERE id=1",
+          "rows": [
+            [
+              "1"
+            ]
+          ]
+        },
+        {
+          "sql": "SELECT id FROM t WHERE r && int4range(4,6)",
+          "error": "XX001"
+        }
+      ]
+    },
+    {
+      "file": "malformed_gist_expression_gin.jed",
+      "sha256": "1a868589e4488eb22709c908e6971c6b7c466ce5c9da4ca58e0102545fd18567",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_gist_expression_gin.test"
+      ]
+    },
+    {
+      "file": "malformed_gist_expression_kind.jed",
+      "sha256": "f231427563beaa0a7510342c7804493b6a2aeffca60022c7bc5a8c1e3948ff50",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_gist_expression_kind.test"
+      ]
+    },
+    {
+      "file": "malformed_gist_expression_missing_class.jed",
+      "sha256": "a8f5ec0d940cd4c8b76680b5dd91383ac479535ee046c7277560638b0ccf4326",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_gist_expression_missing_class.test"
+      ]
+    },
+    {
+      "file": "malformed_gist_expression_type.jed",
+      "sha256": "5d7c00b0bd3a8eec0a45451427c34bbf7627b1263bd24f23063cb29a0b36de69",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_gist_expression_type.test"
+      ]
+    },
+    {
+      "file": "malformed_gist_expression_unique.jed",
+      "sha256": "e3a90c30d2fd022712298c52e10f04c5baf1bc4fb80a564281c0eb23215389fe",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_gist_expression_unique.test"
+      ]
+    },
+    {
+      "file": "malformed_gist_expression_wrong_class.jed",
+      "sha256": "9a3ccacb7379a723ea7b35e488b8ad8932b36a613419035227f15f0717f42969",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_gist_expression_wrong_class.test"
+      ]
+    },
+    {
+      "file": "malformed_gist_overfull.jed",
+      "sha256": "64d17f78ae20e0d159a976df089b765b54ac948ac8e5bb44f40c8a391099b7a4",
+      "class": "lazy_corruption",
+      "open": "success",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Run the ordered probes on an untouched copy. Successful open alone is insufficient; final operation must produce XX001.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_gist_overfull.test"
+      ],
+      "probes": [
+        {
+          "sql": "SELECT id::text FROM t WHERE r && int4range(150,160)",
+          "rows": [
+            [
+              "4"
+            ]
+          ]
+        },
+        {
+          "sql": "SELECT id FROM t WHERE r && int4range(4,6)",
+          "error": "XX001"
+        }
+      ]
+    },
+    {
+      "file": "malformed_gist_shared_root.jed",
+      "sha256": "5aada98c2d80086102171be6da4773e9dc59c9465599754fe184c77cbb001803",
+      "class": "lazy_corruption",
+      "open": "success",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Run the ordered probes on an untouched copy. Successful open alone is insufficient; final operation must produce XX001.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_gist_shared_root.test"
+      ],
+      "probes": [
+        {
+          "sql": "SELECT id::text FROM t WHERE id=1",
+          "rows": [
+            [
+              "1"
+            ]
+          ]
+        },
+        {
+          "sql": "CREATE TABLE notes (id i32 PRIMARY KEY)",
+          "error": "XX001"
+        }
+      ]
+    },
+    {
+      "file": "malformed_host_time_value.jed",
+      "sha256": "05609823afa9e740a698dc41c73b6bae11437a62ec000a57b2e304559d38d325",
+      "class": "lazy_corruption",
+      "open": "success",
+      "sidecar_mutation": false,
+      "environment": [
+        "layouts"
+      ],
+      "verification": "Run the ordered probes on an untouched copy. Successful open alone is insufficient; final operation must produce XX001.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_host_time_value_jed.test"
+      ],
+      "probes": [
+        {
+          "sql": "SELECT v::text FROM t WHERE id=1",
+          "rows": [
+            [
+              "00:00:00"
+            ]
+          ]
+        },
+        {
+          "sql": "SELECT v FROM t WHERE id=2",
+          "error": "XX001"
+        }
+      ]
+    },
+    {
       "file": "malformed_interior_cycle.jed",
-      "sha256": "10211480299f5c426fc12324487166739cab9cf12f8e5ccff8a731c887aa7e61",
+      "sha256": "a8f518e596b180d7434a06c5c2fc6c1ff9021ed3f35db141234a8d455ac07a68",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
@@ -3603,7 +3963,7 @@
     },
     {
       "file": "malformed_leaf_directory.jed",
-      "sha256": "12909347a4f1156def1cd05d37aeccfe1f31b9be43fb6f3d47d4f7a65f70e05e",
+      "sha256": "c4a352360d5e2e9111b13ac157fe47a8b1cc48a172805c476f712a565bd5ea4f",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3630,7 +3990,7 @@
     },
     {
       "file": "malformed_missing_type.jed",
-      "sha256": "5c1ac4362cd8bfd806c4bbf1c1483880f6b383297bb62747dc8a160b2b0837df",
+      "sha256": "d6a5d01a21d0da3c1417b9f9580f4b78a321a29c5bb1e1b843bf0f7d03b9982a",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
@@ -3644,7 +4004,7 @@
     },
     {
       "file": "malformed_overflow_cycle.jed",
-      "sha256": "cb7ccea109de53fcc716d699dd5cb725d0ab70ad1a1729a2ad701141fbd8f24a",
+      "sha256": "f28b3882c2132d5d260145b65dc92cf42d9c68927d1ac9f839d226200fba7b84",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3677,7 +4037,7 @@
     },
     {
       "file": "malformed_row_count.jed",
-      "sha256": "4ffb3f0c86c3459007463d2f270218492e2785cb59687d6878b181c3fa583674",
+      "sha256": "02d71595e67e913d80efe9bbd062d69a0a442c30256f23a5b58c756aa3b5a617",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3704,7 +4064,7 @@
     },
     {
       "file": "malformed_time_value.jed",
-      "sha256": "000b198758e99e38afbd62b2ac6b03096af6debe0c1ddc6c7b26d6ce9cd5c422",
+      "sha256": "83781c568785075d63089cb48a0c42ee6138e63be2c0fe47b11de0d2ce236097",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3739,7 +4099,7 @@
     },
     {
       "file": "malformed_virtual_flags.jed",
-      "sha256": "fbc76d132882c1d2ab2e64b063469bfabe51d45a3ea883e7f59f1d269210f52a",
+      "sha256": "dfa987a3efa98a70a2ef11af38cf61bfea0f5ee24274f6a8aeafdd986fe90a5f",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
@@ -3752,7 +4112,7 @@
     },
     {
       "file": "malformed_wide_slot_region.jed",
-      "sha256": "cefd70da54974fc4f7d4e04d38c262e718126a73a491127a61a3e0bb957e78da",
+      "sha256": "9c45c6692a0fb2a79210008634b1d60d10d8a131d87d609b49fcd88905b8cf60",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3779,7 +4139,7 @@
     },
     {
       "file": "malformed_wrong_tree_leaf.jed",
-      "sha256": "8a7d6b2a7210fcf25f0de965c4da6be6b49d22a45ec42b31c44bb6c268e94fae",
+      "sha256": "460f248760782a453e686020f68bb761424628c93f6c976aa60594a6d9b9b3cd",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3815,12 +4175,12 @@
     },
     {
       "file": "matview_table.jed",
-      "sha256": "8158f067c2af455ea5696390ba8712fba56c4c0b5519fc6973e6a07bdd29a228",
+      "sha256": "71106889d56b75f0469c8ccab3e504109cfff4e5a77b77ae9f1ca00d848edf47",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [],
-      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit. Materialized views are not rows of jed_tables/jed_views (materialized-views.md \u00a710), so their stored rows and jed_matviews are outside the catalog snapshot.",
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit. Materialized views are not rows of jed_tables/jed_views (materialized-views.md §10), so their stored rows and jed_matviews are outside the catalog snapshot.",
       "sources": [
         "spec/fileformat/verify.rb:3560",
         "impl/go/fileformat_golden_test.go:1477",
@@ -3832,7 +4192,7 @@
     },
     {
       "file": "max_sep_table.jed",
-      "sha256": "461a155e9b77f2c7f6407f3adc3048a6ab4f8622a9995d5e139c34a72dbcf446",
+      "sha256": "77ad6e1ac90d96c2d98e8dfce8c845444137484aefbd4a146ed46eeae996b5fe",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3854,11 +4214,11 @@
       "sources": [
         "spec/fileformat/format.md"
       ],
-      "sha256": "e9db0893506e0771114523ac1d370e27162c9540eb69e6b9757e0d7565559c85"
+      "sha256": "12a136cfe8d31f670f12c857070a5ae6f075cb447e64810a3c4f7d56dd300373"
     },
     {
       "file": "nested_composite_table.jed",
-      "sha256": "e4aec896cf790281cfb433bbbed60c3c086a3b49f47bfc0ea2390c2f590cb92c",
+      "sha256": "e23ff0f3680a325990c097a371d12513b50fabb503e131825327f407f44993ed",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3872,7 +4232,7 @@
     },
     {
       "file": "nopk_table.jed",
-      "sha256": "fbf6e2e76a9424989db240c334e07b09c57a763eea79418c8f6d9f32155f9174",
+      "sha256": "3d525ee1deff8605dfc20274fa22fe96b1e59edc37e14e7d3dc306ed0f2cdf6b",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3886,7 +4246,7 @@
     },
     {
       "file": "one_table_empty.jed",
-      "sha256": "6e112bf5530023202ce0f14f914d2ac8410059841c7c3c75c28af9eeea68c783",
+      "sha256": "6e66f12a97c92836655b6f10b156aeb898da784089d099260db4d7188cfc8e1b",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3899,8 +4259,20 @@
       ]
     },
     {
+      "file": "operator_table.jed",
+      "sha256": "a6400808c02f3c0610d359cbf9a98f6c516614dade756b7baeb15f21222ca473",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb"
+      ]
+    },
+    {
       "file": "ordered_index_table.jed",
-      "sha256": "b453220fe330a1843c4bd4ff010c1e25226d7909c6617287e6ca1584caeb08cd",
+      "sha256": "ac0745b43fac020db2898a7a5bd6057d99f8d63fa2fcdddaaeeed72783492ab0",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3914,7 +4286,7 @@
     },
     {
       "file": "overflow_table.jed",
-      "sha256": "4f6d38b576586b20ff01513c319dc17bd447b1c96bf7692d3eae4fab3509204b",
+      "sha256": "73303c77f8f289a621bca1de6104d68cda38ace89438ad5e9e750430b5f4230a",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3928,7 +4300,7 @@
     },
     {
       "file": "partial_index_table.jed",
-      "sha256": "3219ece9cd29c94645764d92d1da56d912898e65698c28dd05720cb31b77d7c2",
+      "sha256": "27b9e55a95b579f356e4785cbb4a9b3629a167f993494ce7ec732b913c92be1f",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3942,7 +4314,7 @@
     },
     {
       "file": "pk_table.jed",
-      "sha256": "db2b390cefc8fa7f8c524ab7a1c617b074a40d864b3bf80b8d0cf3177ad70c55",
+      "sha256": "948081d0c6a8560ee6d68d691b8c9d47f5f6409899d6afbbb1dfe42ae617f714",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3956,7 +4328,7 @@
     },
     {
       "file": "range_pk_table.jed",
-      "sha256": "33c9e24b7ee19699804f27041b14fde96160d60146a570d5dceb7ba994486d9f",
+      "sha256": "9589e52fad0efbd503038600d39ed2f37c51225d3e805f36985334cc1ef87a51",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3970,7 +4342,7 @@
     },
     {
       "file": "range_table.jed",
-      "sha256": "1ecbf037df60c69180090a4595b02491addebd9b2bee15c9f1328074a750d46c",
+      "sha256": "539cac9500367a8fe3f8e9935d695eb34d6bab1692235cdd19c999f4cac188f0",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3984,7 +4356,7 @@
     },
     {
       "file": "row_count_table.jed",
-      "sha256": "b064f2f82588c093300061ab5856a0eadbc2888cf65d1631d5431873215f82e7",
+      "sha256": "bbbfeb15b37d5e21caebcd4a81edf48cad2d0609b854d48d4c00fe73b9ac2953",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3998,7 +4370,7 @@
     },
     {
       "file": "sequence_table.jed",
-      "sha256": "b1cfbda19a7bb01e3afc750cf79756b0758d9f2780b461ab2b14a7d7030e9b22",
+      "sha256": "2e71695a15b21d4887a3de7e95c01fdfd401b33c0cbebb5a727121d526320f5c",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4012,7 +4384,7 @@
     },
     {
       "file": "serial_table.jed",
-      "sha256": "91fbfab475488ac02b664c3b185dd3636f8228d3ee7f7c2d946aaf837f08375e",
+      "sha256": "7736be8d5c081fb91bda5eca844cee2d3675b5bc08270bccfbc4af7fc435ac72",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4025,6 +4397,18 @@
       ]
     },
     {
+      "file": "set_function_table.jed",
+      "sha256": "08261f4ec6aff650484069242498d4edfe8e8a1b76e32ab6fd821fd259d29dbd",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb"
+      ]
+    },
+    {
       "file": "statistics_decimal_table.jed",
       "class": "ordinary_writable",
       "open": "success",
@@ -4034,11 +4418,11 @@
       "sources": [
         "spec/fileformat/format.md"
       ],
-      "sha256": "68244a0f07d2dc4250584ed74bb88552ea265bdc2dec6fcacdce43f66135a180"
+      "sha256": "a474c325d49e8166e1315236ee250d180ce332cb87a8a5a287732fed0eb316e6"
     },
     {
       "file": "statistics_table.jed",
-      "sha256": "b9cb079dd6a23fbd7c3fca28380dff6e2daf0a9526eae17bd4331c05ec599f85",
+      "sha256": "a417d8414ed7c82db199c4f66d6d5da8b8228654b4acf9c605e5fd451eaafd3e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4052,7 +4436,7 @@
     },
     {
       "file": "statistics_terms_table.jed",
-      "sha256": "1b92952a3ea726120e3d070a8a84e44ff880c76fe88c505a0cc088182c3c78b4",
+      "sha256": "68d59b8b1031b018a00197548b5c5429abff40d8033924c9877d9612837ae90b",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4066,7 +4450,7 @@
     },
     {
       "file": "tall_tree.jed",
-      "sha256": "ca79558d2bd494a9c530a6197c6fdd3e9ebd6a8673f4e98ff2ec0b8dad9582cb",
+      "sha256": "b7bc2bda318ac9ec9c7cb65f1f823892d92edd8cbbe9c371ff29354df3ea0e61",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4080,7 +4464,7 @@
     },
     {
       "file": "temporal_typmod_table.jed",
-      "sha256": "b547a7d6589cdd2ab3d1dad643b9c5adb10fdd5e250a1f23e312445713b4191e",
+      "sha256": "d0c0f0c68e603cb42422afe93967e8c7c3ae8e230fdb60388a00ca4c63092a08",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4094,7 +4478,7 @@
     },
     {
       "file": "text_pk_table.jed",
-      "sha256": "124388a32554f977fe17a57a93fa52bb1f6046dccdf68b3f90671d61770cfb6c",
+      "sha256": "44277e6deb1a4ba7246362a71ef9ac597792c9b914b3e18f2e8b23ee9702432e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4108,7 +4492,7 @@
     },
     {
       "file": "text_table.jed",
-      "sha256": "b31814e2d7aef4c23b2530d689c0f3b3e2a370ff04c49e1bdbfb570707f2e291",
+      "sha256": "896554258e0c8721f124c28892b463d5730e1d37897a1617df27200b9a626999",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4122,7 +4506,7 @@
     },
     {
       "file": "time_table.jed",
-      "sha256": "011f7ed150c8cb7685ce64009b073bc2ca1bcd55161e86f60cf66b0d5f377330",
+      "sha256": "8e1351847bd51adc5ee6cd1329e88948497e8017193a6d0e01ef8e6597b04c1c",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4138,7 +4522,7 @@
     },
     {
       "file": "timestamp_table.jed",
-      "sha256": "051a9d095aa3b4e178c2464c46ead3d5326988b30a5596bedf5e70be246da029",
+      "sha256": "45eb15f440b8d1c18077e75ead3d8db721f169f110a02542884190e1ed6b7952",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4152,7 +4536,7 @@
     },
     {
       "file": "timestamptz_table.jed",
-      "sha256": "2b2c443ce9da9d54ba472346776053991b915077ee0b7cb4e72c97e09817878d",
+      "sha256": "5514ac4c3685191dc93f3956a3a1d030d7eb9ba0b664b8971316085048fce7f9",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4166,7 +4550,7 @@
     },
     {
       "file": "timezone_index_table.jed",
-      "sha256": "cf0b1fc53d6b4db8c895ad6aa620f2a5cc4a955a67d135acfd4eb5ab44681a51",
+      "sha256": "f9c6cfe4f8506302549f316bafb62e6af26f843d02003a3012ae3bf0e26940bf",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4182,7 +4566,7 @@
     },
     {
       "file": "torn_meta_slot0.jed",
-      "sha256": "c0e3c9639672f7e47ab7e5fb38a15edb9e18f2912de159a54f693117ef48e90a",
+      "sha256": "3ee131bb3a22e48ca12bb34169592ab66d5838987e8f1c8aa3d9f56ef9deb2c8",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -4284,7 +4668,7 @@
     },
     {
       "file": "torn_meta_slot1.jed",
-      "sha256": "c075e65988cc459ea6d39c93c270a7af8f56c900d202e89cd501cf56900cfda1",
+      "sha256": "e6c5e962cc38f93bf3ec348e35cc994df8f0ebc0adb720d6b820260b04315896",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -4386,7 +4770,7 @@
     },
     {
       "file": "type_directory_table.jed",
-      "sha256": "75428a4d385274a2e77d62b30de9575b6c912410643fb0f4baaeb4b6be77ef53",
+      "sha256": "3098475b2a94d77dbf9b1a93d07ac2a8a62b481c871ba0f139ab4b16cfefa0bd",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4405,7 +4789,7 @@
     },
     {
       "file": "unique_table.jed",
-      "sha256": "bd18815d5259bfaf4126af18216f508edb547153a4a171a55fd22af85d43ac0c",
+      "sha256": "729afbeef3a5206ef20d30bb5b8f6e0e13ba9e10cd592940f2dbb211284cbe06",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4419,7 +4803,7 @@
     },
     {
       "file": "unparsable_definitions.jed",
-      "sha256": "c37f8fb52a2ff370c8ad8723fa67daa0049077b3584528854d2dc2476e9d11ff",
+      "sha256": "d01d73f8ed6f849a918624daa015479f98592f703c5f57a2e309a9ce2b6eeae4",
       "class": "unparsable_definitions",
       "open": "success",
       "sidecar_mutation": true,
@@ -4525,8 +4909,23 @@
       }
     },
     {
+      "file": "unparsable_gist_expression.jed",
+      "sha256": "25ee8f4be9ea56af31deddf24e4977bb99298a0edd9a797b771a49913a5ae4cc",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [
+        "inet"
+      ],
+      "verification": "Preserve opaque expression text, inet type, inet_ops and leaf pages on unrelated catalog writes.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/unparsable_gist_expression.test"
+      ]
+    },
+    {
       "file": "uuid_table.jed",
-      "sha256": "25a3d4ea3646335be104954a9d3dab12ccb237341d546e521a823e634aff81ba",
+      "sha256": "8c511adf45124577ab980396a69d7bc38f9d7b67a21baa84c29e835cbf16f5ba",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4540,7 +4939,7 @@
     },
     {
       "file": "varchar_table.jed",
-      "sha256": "efbeb25c62ea54a6c30f4397fb0d4f837404d9eff39b6c9538de52a97959f6ac",
+      "sha256": "b26389314136967fd1be1a2a553b6c5db4f3cb42ffd92051e37e3434d78fa20f",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4554,7 +4953,7 @@
     },
     {
       "file": "view_options_table.jed",
-      "sha256": "b7923fa90b61fc85505f4cc6ec4e4150a2c97e395caf56fd67db9f556707bfe1",
+      "sha256": "d7cd0c3dda94b8d396217837cf535ecce586a0c3a2c9855c3580cc97c5d16232",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4568,7 +4967,7 @@
     },
     {
       "file": "view_table.jed",
-      "sha256": "b0a879d6adef79c156c8fc8ff9986a2987578bc64941231b6c68f8c9a8623ad7",
+      "sha256": "0fc373e2bd9ee12d5805bb27c83b8145d45358e3031b371efc10723a6b33b6af",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4578,6 +4977,18 @@
         "spec/fileformat/verify.rb:3560",
         "impl/go/fileformat_golden_test.go:1477",
         "impl/ts/tests/integrity.test.ts:156"
+      ]
+    },
+    {
+      "file": "window_function_table.jed",
+      "sha256": "ee0324ee547a61383a681658514dd0438ed386d3e61d89c8274ee1510597a79f",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb"
       ]
     }
   ]

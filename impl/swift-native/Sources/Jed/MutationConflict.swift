@@ -299,7 +299,7 @@ extension MutationExecutor {
             if !changes.isEmpty {
                 for ordinal in indexes.indices {
                     let name = indexes[ordinal].index.name
-                    guard var indexStore = snapshot.indexes[name] else { throw JedError.corruption("missing index store") }
+                    guard var indexStore = try snapshot.editableIndex(name) else { throw JedError.corruption("missing index store") }
                     try indexes[ordinal].apply(indexChanges[ordinal], to: &indexStore, twoPass: rekeyed,
                         netStaging: settings.options.maxQueryMemoryBytes > 0)
                     snapshot.setIndexStore(name, indexStore); try indexes[ordinal].rebuild(indexStore, snapshot: &snapshot)

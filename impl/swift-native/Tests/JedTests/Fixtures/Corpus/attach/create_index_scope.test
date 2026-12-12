@@ -1,0 +1,20 @@
+# skip: disk — attachments belong to the open handle.
+# A private table with the same name must not redirect the DDL capability check.
+# attach: aux
+# requires: ddl.create_table, ddl.temp_table, ddl.secondary_index, attach.in_memory, harness.attach, query.qualified_table, session.allow_temp_ddl, types.i32
+
+statement ok
+CREATE TABLE aux.t (v i32)
+
+statement ok
+CREATE TEMP TABLE t (v i32)
+
+# allow_ddl: off
+# allow_temp_ddl: on
+statement error 42501
+CREATE INDEX denied ON aux.t (v)
+
+# allow_ddl: on
+# allow_temp_ddl: off
+statement ok
+CREATE INDEX allowed ON aux.t (v)

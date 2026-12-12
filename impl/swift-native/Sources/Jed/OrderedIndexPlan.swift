@@ -29,7 +29,7 @@ internal struct OrderedIndexPlan {
                     collation: ExpressionCollation.collatable(columns[index].type.type) ? .implicit(columns[index].type.collation ?? SQLText(validatedUTF8: [67])) : nil)
             case .expression(let definition):
                 guard let syntax = definition.parsed else { throw JedError("XX003", "stored index expression cannot be parsed") }
-                return ConstantFolding.fold(try resolver.resolve(syntax), unicode: resolver.unicode)
+                return try resolver.resolve(syntax)
             }
         }
         let types = try keys.map { key -> TypeDescriptor in
@@ -42,14 +42,16 @@ internal struct OrderedIndexPlan {
         }
         let predicate = try index.predicate.map { definition in
             guard let syntax = definition.parsed else { throw JedError("XX003", "stored index predicate cannot be parsed") }
-            return ConstantFolding.fold(try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean))), unicode: resolver.unicode)
+            return try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean)))
         }
-        try StoredExpressionDependencies.validateHosts(index.hosts, expressions: keys + (predicate.map { [$0] } ?? []), environment: settings.environment)
+        try StoredExpressionDependencies.validateHosts(index.hosts, expressions: keys + (predicate.map { [$0] } ?? []), environment: settings.environment,
+            operators: table.exclusionOperators(index.name, environment: settings.environment))
         let meter = CostMeter(resources: context.meter.resources, cancellation: context.meter.cancellation)
         var unmetered = ExpressionContext(meter: meter, timezone: context.scalar.timezone)
         unmetered.scalar = context.scalar; unmetered.scalar.meter = meter
         unmetered.collatedKey = context.collatedKey; unmetered.functions = context.functions
-        return OrderedIndexPlan(index: index, keys: keys, types: types, predicate: predicate,
+        return OrderedIndexPlan(index: index, keys: keys.map { ConstantFolding.fold($0, unicode: resolver.unicode) },
+                                types: types, predicate: ConstantFolding.fold(predicate, unicode: resolver.unicode),
                                 touched: resolver.referencedColumns.sorted(), context: unmetered)
     }
     func prefix(_ value: @escaping (Int) throws -> SQLValue) throws -> Prefix? {

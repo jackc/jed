@@ -15,12 +15,13 @@ final class IndexDependencies {
     }
     private static SqlException dependent() { return new SqlException("42P17", "index expression depends on session or mutable state"); }
     static void validateLiteral(String text, SqlType target) {
-        if (target.kind() == SqlType.Kind.TIMESTAMPTZ && !Temporal.explicitTimestamp(text)) throw dependent();
+        if ((target.kind() == SqlType.Kind.TIMESTAMPTZ || target.isHost() && containsZone(target)) && !Temporal.explicitTimestamp(text)) throw dependent();
         if (target.kind() == SqlType.Kind.DATE && List.of("today", "tomorrow", "yesterday", "now").contains(TimeZoneData.fold(text.strip()))) throw dependent();
     }
     static boolean containsZone(SqlType type) {
         return switch (type.kind()) {
             case TIMESTAMPTZ -> true;
+            case HOST -> type.hostType().codec() == SqlType.TIMESTAMPTZ;
             case ARRAY, RANGE -> containsZone(type.element());
             case COMPOSITE, RECORD -> type.fields().stream().anyMatch(field -> containsZone(field.type()));
             default -> false;
@@ -47,9 +48,12 @@ final class IndexDependencies {
         for (ZonePin pin : dependencies.pins()) if (!loaded.contains(pin)) return false;
         return true;
     }
-    static void require(Engine.Index index, Environment environment) {
+    static void require(Engine.Index index, CostMeter meter) {
+        Environment environment = meter.environment();
         StoredDefinitions.require(index);
-        HostDependencies.require(index.hostDependencies(), environment);
+        if (index.kind() == 1 && !GinIndex.current(index)) throw new SqlException("XX002", "persisted GIN operator class differs: " + index.name());
+        if (index.kind() == 2 && !GistIndex.current(index)) throw new SqlException("XX002", "persisted GiST operator class differs: " + index.name());
+        HostDependencies.require(index.hostDependencies(), meter);
         if (!matches(index.timezoneDependencies(), environment)) throw new SqlException("XX002", "timezone data differs from persisted index: " + index.name());
     }
     private static final class Collector {
@@ -92,8 +96,6 @@ final class IndexDependencies {
             if (expression instanceof SqlParser.Cast cast) cast(cast);
             else if (expression instanceof SqlParser.Call call) call(call);
             else if (expression instanceof SqlParser.Binary binary) {
-                if (type(binary.left()) == SqlType.DATE && binary.right() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) validateLiteral(literal.text(), SqlType.DATE);
-                if (type(binary.right()) == SqlType.DATE && binary.left() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) validateLiteral(literal.text(), SqlType.DATE);
                 binary(binary);
             }
             else if (expression instanceof SqlParser.JsonSql json && json.kind().equals("json_scalar") && containsZone(type(json.context()))) throw dependent();
@@ -116,6 +118,11 @@ final class IndexDependencies {
         }
         void binary(SqlParser.Binary binary) {
             SqlType left = type(binary.left()), right = type(binary.right());
+            boolean comparison = List.of("=", "<>", "!=", "<", "<=", ">", ">=", "is distinct from", "is not distinct from").contains(binary.op());
+            if ((comparison || left == SqlType.DATE) && binary.right() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING)
+                validateLiteral(literal.text(), left);
+            if ((comparison || right == SqlType.DATE) && binary.left() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING)
+                validateLiteral(literal.text(), right);
             if (binary.op().equals("||") && (left.kind() == SqlType.Kind.TEXT || right.kind() == SqlType.Kind.TEXT) && (containsZone(left) || containsZone(right))) throw dependent();
             if (binary.op().equals("+") || binary.op().equals("-")) {
                 SqlParser.Expr interval = left.kind() == SqlType.Kind.TIMESTAMPTZ && right.kind() == SqlType.Kind.INTERVAL ? binary.right()

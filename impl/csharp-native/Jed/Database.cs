@@ -337,6 +337,11 @@ public sealed partial class Database : IAsyncDisposable
                     if (index.Kind != 2) pending.IndexTrees[index.Name] = IndexTree(index, pending, pending.Before).FoldRemap(beforeStorage.Meta.Remap);
             }
         }
+        // Distinct indexes cannot share a root within a snapshot. Retiring
+        // either index would otherwise free a page still reachable by the other.
+        var roots = new HashSet<uint>();
+        foreach (var index in pending.Before.Catalog.Tables.SelectMany(table => table.Indexes ?? []))
+            if (index.Kind == 2 && index.Root != 0 && !roots.Add(index.Root)) throw StorageFormat.Corrupt("shared GiST root");
         long delta = -pending.RetiredPages.Count;
         foreach (var page in pending.RetiredPages) allocation.Reclaim(page);
         var tables = new List<CatalogTable>();
@@ -355,15 +360,21 @@ public sealed partial class Database : IAsyncDisposable
                 pending.IndexTrees.TryGetValue(index.Name, out var indexTree);
                 if (index.Kind == 2)
                 {
-                    // GiST's canonical allocator contract rewrites the whole
-                    // R-tree on every commit, including an unchanged index.
-                    var gist = indexTree is null && index.Gist is { } existing ? existing :
-                        await GistTree.BuildAsync(indexTree ?? IndexTree(index, pending, pending.Before),
-                            index.Keys.Select(key => table.Columns[key.Column].Type).ToArray(), cancellationToken).ConfigureAwait(false);
-                    var oldPages = index.Gist?.Pages ?? [];
-                    foreach (var page in oldPages) if (!pending.RetiredPages.Contains(page)) { allocation.ReclaimWholesale(page); delta--; }
-                    var serialized = gist.Serialize(allocation); delta += serialized.Pages.Length;
-                    indexes.Add(index with { Root = serialized.Root.Page, RootTag = serialized.Root.Tag, Gist = gist with { Leaves = gist.Leaves.CommittedResidentCopy(), Pages = serialized.Pages }, Domain = null });
+                    if (indexTree is null)
+                    {
+                        indexes.Add(index with { Domain = null });
+                        continue;
+                    }
+                    var gist = await GistTree.BuildAsync(indexTree, index.Keys.Select(key => key.GistType(table)).ToArray(), cancellationToken).ConfigureAwait(false);
+                    var (reference, written, retained) = gist.Serialize(allocation);
+                    if (index.Gist is { } previous && !pending.RetiredPages.Contains(index.Root))
+                        foreach (var page in await previous.PagesAsync(cancellationToken, retained).ConfigureAwait(false))
+                        {
+                            allocation.ReclaimWholesale(page); delta--;
+                        }
+                    delta += written;
+                    var next = index with { Root = reference.Page, RootTag = reference.Tag, Domain = null };
+                    indexes.Add(next with { Gist = GistTree.Open(pager, table, next, allocation.PageCount) });
                     continue;
                 }
                 if (indexTree is not null)

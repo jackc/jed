@@ -10,8 +10,8 @@ internal struct GistOpen: Sendable {
 }
 
 internal extension GistTree {
-    /// The baseline GiST contract eagerly reads its complete, bounded-fanout
-    /// tree. This deliberate access-method narrowing is not a pager cache rule.
+    /// Full materialization for the resident edit path and image export.
+    /// Ordinary probes use GistPageSource, retaining the stored shape.
     static func open(root: PageReference, pageCount: UInt32, opclasses: [GistOpclass],
                      codec: any PageCodec, read: (PageReference) throws -> [UInt8]) throws -> GistOpen {
         try GistTuple.validateCount(opclasses.count, opclasses)
@@ -39,7 +39,7 @@ internal extension GistTree {
                 throw JedError.corruption("invalid GiST page header or checksum")
             }
             let leaf = bytes[0] == 5, count = Int(try PageEnvelope.readU32(bytes, at: 4))
-            guard count <= codec.capacity / (leaf ? 4 : 6 + tagLength) else {
+            guard count > 0, count <= fanout, count <= codec.capacity / (leaf ? 4 : 6 + tagLength) else {
                 throw JedError.corruption("GiST item count overruns page")
             }
             var reader = ByteReader(bytes[16...]), children: [PageReference] = [], bounds: [[UInt8]] = []
@@ -89,6 +89,9 @@ internal extension GistTree {
 
     func writeImage(allocator: inout PageAllocator, codec: any PageCodec,
                     entropy: KeyEntropy? = nil, sink: (StoredPage) throws -> Void) throws -> PageReference {
+        if let source {
+            return try source.materialized(ops: opclasses).writeImage(allocator: &allocator, codec: codec, entropy: entropy, sink: sink)
+        }
         guard let root else { return PageSealer.nullReference(codec) }
         var working = allocator
         func appendBound(_ bound: [GistBound], to writer: inout ByteWriter) throws {

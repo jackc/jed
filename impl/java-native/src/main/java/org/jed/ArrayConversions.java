@@ -79,7 +79,7 @@ final class ArrayConversions {
         if (right.type() == SqlType.UNKNOWN || call.args().get(1) instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) right = resolver.resolve(call.args().get(1), SqlType.array(left.type()));
         if (right.type().kind() != SqlType.Kind.ARRAY || left.type().kind() == SqlType.Kind.ARRAY) throw missing();
         left = resolver.resolve(call.args().get(0), right.type().element());
-        try { ScalarPlan.compatible(left.type(), right.type().element()); } catch (SqlException failure) { throw missing(); }
+        if (right.type().element() == SqlType.F64 && left.type().isNumeric()) left = ScalarPlan.widenFloat(left);
         if (left.type() != SqlType.UNKNOWN) right = resolver.resolve(call.args().get(1), SqlType.array(left.type()));
         try { ScalarPlan.compatible(left.type(), right.type().element()); } catch (SqlException failure) { throw missing(); }
         String collationName = CollationDerivation.comparison(left.collation(), right.collation()).require();

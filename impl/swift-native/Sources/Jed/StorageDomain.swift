@@ -88,7 +88,7 @@ internal final class StorageDomain: Sendable {
         try validateCatalog(catalog)
         let types = try catalog.resolvedTypes(catalogID: catalogID)
         var tables: [SQLText: TableStore] = [:], indexes: [SQLText: TableStore] = [:], gistTrees: [SQLText: GistTree] = [:]
-        var gistPages: [UInt32] = [], relationNames = Set(catalog.tables.map(\.name) + catalog.sequences.map(\.name) + catalog.views.map(\.name))
+        var relationNames = Set(catalog.tables.map(\.name) + catalog.sequences.map(\.name) + catalog.views.map(\.name))
         for table in catalog.tables.sorted(by: { $0.name < $1.name }) {
             guard table.rowCount >= 0, UInt64(table.rowCount) <= UInt64(meta.pageCount) * UInt64(pager.codec.capacity) else {
                 throw JedError.corruption("table row count exceeds the file")
@@ -108,17 +108,19 @@ internal final class StorageDomain: Sendable {
             for index in table.indexes.sorted(by: { $0.name < $1.name }) {
                 guard relationNames.insert(index.name).inserted else { throw JedError.corruption("duplicate index relation name") }
                 if index.kind == 2 {
-                    let ops = try index.keys.map { key -> GistOpclass in
-                        guard case .column(let ordinal) = key, rowTypes.indices.contains(ordinal) else {
-                            throw JedError.corruption("invalid GiST key column")
+                    let ops = try index.gistOpclasses(rowTypes)
+                    try GistTuple.validateCount(ops.count, ops)
+                    var tree = GistTree(opclasses: ops, root: nil)
+                    if index.root.index != 0 {
+                        guard index.root.index >= pager.codec.firstBodyPage, index.root.index < meta.pageCount else {
+                            throw JedError.corruption("invalid GiST root")
                         }
-                        return try GistOpclass(type: rowTypes[ordinal])
+                        tree.source = GistPageSource(root: index.root, pageCount: meta.pageCount, pager: pager)
+                    } else if index.root.tag.contains(where: { $0 != 0 }) {
+                        throw JedError.corruption("nonzero empty GiST root tag")
                     }
-                    let opened = try GistTree.open(root: index.root, pageCount: meta.pageCount, opclasses: ops, codec: pager.codec, read: pager.readBody)
-                    var leafKeys = BPlusTree(codec: pager.codec, types: [])
-                    for key in try opened.tree.leafKeys() { _ = try leafKeys.insert(PackedRecord(key: key, cells: [])) }
-                    indexes[index.name] = TableStore(tree: leafKeys); gistTrees[index.name] = opened.tree
-                    gistPages.append(contentsOf: opened.pages)
+                    indexes[index.name] = TableStore(tree: BPlusTree(codec: pager.codec, types: []))
+                    gistTrees[index.name] = tree
                 } else {
                     indexes[index.name] = TableStore(tree: try BPlusTree.open(root: index.root,
                         pageCount: meta.pageCount, types: [], pool: pool))
@@ -131,7 +133,7 @@ internal final class StorageDomain: Sendable {
         let free = try pager.allocationSnapshot(reuseAllowed: true)
         let freeChain = try FreeList.load(meta: meta, protected: pager.selected.protectedPages, read: pager.readBody).chain
         let tolerated = max(0, IncrementalReclaim.leaked(meta: meta, free: free.persistedFree.count, chain: freeChain.count, held: 0))
-        return DomainStorageState(snapshot: snapshot, catalogPages: [], gistPages: gistPages,
+        return DomainStorageState(snapshot: snapshot, catalogPages: [], gistPages: [],
             livePages: meta.livePages, liveAtCompaction: meta.pageCount - UInt32(free.persistedFree.count),
             freeGeneration: meta.txid, lastWritten: [], repairCatalogPages: 0,
             reclaim: IncrementalReclaim(tolerated: tolerated), freeChain: freeChain)
@@ -247,10 +249,20 @@ internal final class StorageDomain: Sendable {
     }
 
     private func context(_ working: DomainSnapshot, policy: DomainCommitPolicy, synchronous: Bool = true) throws -> (DomainStorageState, PagerAllocationState, DomainBodyLayout, UInt32)? {
-        let previous = state.withLock { $0 }
+        var previous = state.withLock { $0 }
         guard working.identity === previous.snapshot.identity, working.txid == previous.snapshot.txid,
               previous.snapshot.txid < UInt64.max else { throw JedError("55006", "working snapshot belongs to an obsolete generation") }
         guard working.hasChanges(comparedTo: previous.snapshot) else { return nil }
+        if previous.gistPages.isEmpty {
+            var seen: Set<UInt32> = []
+            for name in previous.snapshot.gistTrees.keys.sorted() {
+                guard let source = previous.snapshot.gistTrees[name]?.source else { continue }
+                for page in try source.references() {
+                    guard seen.insert(page).inserted else { throw JedError.corruption("shared GiST page") }
+                    previous.gistPages.append(page)
+                }
+            }
+        }
         guard !readOnly else { throw JedError("25006", "database is read only") }
         let reuse = policy.oldestPinnedVersion >= previous.freeGeneration
         var free = try pager.allocationSnapshot(reuseAllowed: reuse)
@@ -343,7 +355,7 @@ internal final class StorageDomain: Sendable {
                 keptChains: body.keptChains, pageCount: free.highWater)
             listed.subtract(layout.deferral.retained); listed.subtract(layout.catalogRetained)
             if previous.reclaim.known {
-                listed.formUnion(previous.gistPages)
+                listed.formUnion(Set(previous.gistPages).subtracting(body.gistPages))
                 listed.formUnion(pager.selected.chain)
             }
             listed.formUnion(previous.freeChain)

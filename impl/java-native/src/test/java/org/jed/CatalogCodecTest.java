@@ -8,7 +8,7 @@ import org.jed.storage.*;
 public final class CatalogCodecTest {
     public static void main(String[] args) throws Exception {
         Path fixtures = Path.of(args.length == 0 ? "spec/fileformat/fixtures" : args[0]);
-        List<String> names = List.of("unparsable_definitions", "generated_virtual_table", "matview_table", "statistics_table", "statistics_terms_table", "statistics_decimal_table", "hostfunc_index_table", "hostfunc_check_table", "gist_exclude_table", "exclude_followon_table", "gist_range_table", "gist_scalar_table", "fk_table", "collation_table", "collation_pk_table", "collation_array_table", "timezone_index_table", "gin_array_table", "gin_float_table", "gin_uuid_table", "gin_text_table", "gin_interval_table", "gin_decimal_bytea_table", "gin_jsonb_table", "gin_multi_table", "index_table", "unique_table", "expr_index_table", "partial_index_table", "ordered_index_table", "identity_table", "sequence_table", "serial_table", "view_table", "view_options_table", "check_table", "default_table", "default_expr_table", "pk_table", "nopk_table", "one_table_empty", "bool_table", "bool_pk_table",
+        List<String> names = List.of("gist_expression_table", "hostfunc_generated_table", "hostfunc_generic_index_table", "function_table", "set_function_table", "window_function_table", "unparsable_definitions", "generated_virtual_table", "matview_table", "statistics_table", "statistics_terms_table", "statistics_decimal_table", "hostfunc_index_table", "hostfunc_check_table", "gist_exclude_table", "exclude_followon_table", "gist_range_table", "gist_scalar_table", "fk_table", "collation_table", "collation_pk_table", "collation_array_table", "timezone_index_table", "gin_array_table", "gin_float_table", "gin_uuid_table", "gin_text_table", "gin_interval_table", "gin_decimal_bytea_table", "gin_jsonb_table", "gin_multi_table", "index_table", "unique_table", "expr_index_table", "partial_index_table", "ordered_index_table", "identity_table", "sequence_table", "serial_table", "view_table", "view_options_table", "check_table", "default_table", "default_expr_table", "pk_table", "nopk_table", "one_table_empty", "bool_table", "bool_pk_table",
             "text_table", "text_pk_table", "bytea_table", "bytea_pk_table", "decimal_table", "decimal_pk_table", "decimal_fixed_table",
             "float32_table", "float32_pk_table", "float64_table", "float64_pk_table", "composite_pk_table", "varchar_table", "uuid_table", "date_table", "timestamp_table", "timestamptz_table", "interval_table", "interval_pk_table", "array_table", "array_pk_table",
             "composite_type_table", "composite_key_table", "array_composite_table", "composite_array_field_table", "nested_composite_table", "temporal_typmod_table", "json_table", "jsonb_table", "jsonpath_table", "compact_leaf_table", "range_table", "range_pk_table", "composite_range_field_table");
@@ -36,7 +36,11 @@ public final class CatalogCodecTest {
                         for (Engine.Index index : table.indexes()) {
                             if (index.kind() == 1) checkGin(table, index);
                             if (index.kind() == 2) {
-                                var rebuilt = GistTree.build(index.keys().stream().map(Engine.IndexKey::type).toList(), index.entries(), null);
+                                var leafKeys = new java.util.ArrayList<byte[]>();
+                                index.gist().forEachLeaf(leafKeys::add);
+                                var leaves = index.entries();
+                                for (var leaf : leafKeys) leaves = leaves.put(leaf, new byte[0]);
+                                var rebuilt = GistTree.build(index.keys(), leaves, null);
                                 var plan = rebuilt.prepare(new PageAllocator(selected.meta().pageCount(), index.physicalPages().stream().mapToLong(Long::longValue).sorted().toArray()), selected.meta().txid(), pager.layout(), pager.codec());
                                 check(plan.root().equals(index.rootPointer()), name + " canonical GiST root differs");
                                 for (var write : plan.writes()) check(java.util.Arrays.equals(write.bytes(), pager.readRaw(write.page())), name + " GiST node bytes differ");
@@ -91,6 +95,12 @@ public final class CatalogCodecTest {
                 try (var pager = new Pager(store, 256, 256, false)) {
                     try {
                         var snapshot = CatalogCodec.read(pager, PlaintextRecovery.parseMeta(encoded));
+                        if ("XX002".equals(c.state())) {
+                            // v83 admits unavailable preloaded classes and rejects access to their values.
+                            SqlType fieldType = snapshot.types().get("a").fields().getFirst().type();
+                            check(fieldType.kind() == SqlType.Kind.HOST, "expected an unavailable placeholder");
+                            fieldType.hostType().requireAvailable();
+                        }
                         check(c.state() == null, c.name() + ": accepted");
                         check(snapshot.types().get("a").fields().getFirst().type().equals(SqlType.I32), c.name() + ": field type");
                         check(java.util.Arrays.equals(CatalogTree.entries(snapshot, java.util.Map.of(), 0).get(CatalogTree.key(1, "a")), c.body()), c.name() + ": re-encoded body");

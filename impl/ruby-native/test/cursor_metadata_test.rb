@@ -25,10 +25,10 @@ module NativeCursorMetadataTests
       session = database.session
       session.execute_script('CREATE TABLE a(id i32, x i32); CREATE TABLE b(id i32, y i32); INSERT INTO a VALUES(1,10); INSERT INTO b VALUES(1,20)')
       cases = [
-        ['SELECT * FROM (SELECT 1 AS k, 5 AS id) JOIN (SELECT 1 AS id) USING(id)', %w[id k], %w[i64 i64]],
-        ['SELECT o.w, id, a.id, b.id FROM (SELECT 1 AS w) o JOIN (a LEFT JOIN b USING(id)) ON true', %w[w id id id], %w[i64 i32 i32 i32]],
+        ['SELECT * FROM (SELECT 1 AS k, 5 AS id) JOIN (SELECT 1 AS id) USING(id)', %w[id k], %w[i32 i32]],
+        ['SELECT o.w, id, a.id, b.id FROM (SELECT 1 AS w) o JOIN (a LEFT JOIN b USING(id)) ON true', %w[w id id id], %w[i32 i32 i32 i32]],
         ['SELECT g.* FROM (a RIGHT JOIN b USING(id)) AS g WHERE false', %w[id x y], %w[i32 i32 i32]],
-        ['SELECT o.w, g.* FROM (SELECT 1 AS w) o, (a JOIN b USING(id)) AS g(key, ax, by)', %w[w key ax by], %w[i64 i32 i32 i32]],
+        ['SELECT o.w, g.* FROM (SELECT 1 AS w) o, (a JOIN b USING(id)) AS g(key, ax, by)', %w[w key ax by], %w[i32 i32 i32 i32]],
         ["SELECT '{\"a\":1}'::jsonb - 'a' AS removed, array_to_json(ARRAY[1], 'false') AS image", %w[removed image], %w[jsonb json]]
       ]
       cases.each do |sql, names, types|

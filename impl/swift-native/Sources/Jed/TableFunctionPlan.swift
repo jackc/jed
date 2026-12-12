@@ -38,6 +38,10 @@ internal final class TableFunctionPlan {
     private static func resolveFunction(_ input: SQLFrom, syntax: SQLExpression, resolver: ExpressionResolver) throws -> TableFunctionPlan {
         guard case .call(let call) = syntax.kind else { throw JedError("42883", "FROM function does not exist") }
         let name = call.name.description
+        if call.star {
+            if name == "count" { throw JedError("42803", "aggregate functions are not allowed in FROM") }
+            _ = try resolver.resolve(syntax)
+        }
         guard !call.star, !call.distinct, call.orderBy.isEmpty, call.withinGroup.isEmpty,
               call.filter == nil, call.over == nil, call.overName == nil,
               call.arguments.allSatisfy({ !$0.variadic }) else { throw JedError("42883", "invalid table function arguments") }

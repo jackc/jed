@@ -7,6 +7,21 @@ internal sealed record WindowStage(int InputWidth, WindowPlan[] Plans);
 internal static class WindowResolve
 {
     private static readonly HashSet<string> Names = new(["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value"], StringComparer.Ordinal);
+    private static bool ValidArity(string name, int count) => name switch
+    {
+        "ntile" or "first_value" or "last_value" => count == 1,
+        "nth_value" => count == 2,
+        "lag" or "lead" => count is >= 1 and <= 3,
+        _ => count == 0
+    };
+    internal static void RequireOver(Expression expression)
+    {
+        if (expression.Op != "call" || !Names.Contains(expression.Text)) return;
+        var count = expression.Args.Count(arg => arg.Op != "star");
+        if (!ValidArity(expression.Text, count) && !AggregateOrdered.Hypothetical(expression.Text))
+            throw new SqlException(SqlStates.UndefinedFunction, "wrong window argument count");
+        throw new SqlException(SqlStates.WrongObjectType, "window function requires OVER");
+    }
     internal static bool Contains(Expression expression) => expression.Window is not null || expression.Args.Any(Contains);
     internal static SelectSyntax Expand(SelectSyntax syntax, BoundColumn[] columns)
     {
@@ -40,7 +55,7 @@ internal static class WindowResolve
 
         Expression ExpandExpression(Expression expression)
         {
-            if (expression.Window is null && expression.Op == "call" && Names.Contains(expression.Text)) throw new SqlException(SqlStates.WrongObjectType, "window function requires OVER");
+            if (expression.Window is null) RequireOver(expression);
             if (expression.Window is { } window)
             {
                 if (expression.Op == "ordered_aggregate") throw Errors.Unsupported("ordered-set aggregate window");
@@ -74,10 +89,13 @@ internal static class WindowResolve
         Expression Rewrite(Expression expression)
         {
             if (expression.Window is not { } window) return expression with { Args = expression.Args.Select(Rewrite).ToArray() };
+            if (expression.Args is [{ Op: "star" }] && !Names.Contains(expression.Text) &&
+                !AggregateResolve.IsAggregate(expression with { Window = null })) FunctionResolve.RejectStar(expression);
             var sourceExpression = Resolve.Bind(expression, columns);
             foreach (var prior in rewritten) if (SyntaxIdentity.Same(sourceExpression, prior.Source)) return prior.Result;
             if (expression.AggregateOrder is { Length: > 0 }) throw Errors.Unsupported("aggregate ORDER BY in window function");
             if (expression.Op == "call_distinct") throw Errors.Unsupported("DISTINCT window aggregate");
+            if (expression.Args.Any(arg => arg.Op is "named" or "variadic")) throw new SqlException(SqlStates.UndefinedFunction, "invalid window arguments");
             var args = expression.Args.Where(arg => arg.Op != "star").Select(arg => Resolve.Expr(Resolve.Bind(arg, columns))).ToArray();
             var partition = window.Partition.Select(key => Resolve.Expr(key)).ToArray();
             var order = window.Order.Select(key => new SortPlan(Resolve.Expr(key.Expression), key.Descending, key.NullsFirst ?? key.Descending)).ToArray();
@@ -88,15 +106,7 @@ internal static class WindowResolve
             SqlType type; AggregatePlan? aggregate = null;
             if (Names.Contains(expression.Text))
             {
-                var count = args.Length;
-                var valid = expression.Text switch
-                {
-                    "ntile" or "first_value" or "last_value" => count == 1,
-                    "nth_value" => count == 2,
-                    "lag" or "lead" => count is >= 1 and <= 3,
-                    _ => count == 0
-                };
-                if (!valid) throw new SqlException(SqlStates.UndefinedFunction, "wrong window argument count");
+                if (!ValidArity(expression.Text, args.Length)) throw new SqlException(SqlStates.UndefinedFunction, "wrong window argument count");
                 type = expression.Text switch
                 {
                     "percent_rank" or "cume_dist" => SqlType.F64,
@@ -116,7 +126,11 @@ internal static class WindowResolve
             else
             {
                 var call = Resolve.Bind(expression with { Window = null }, columns);
-                if (!AggregateResolve.IsAggregate(call)) throw new SqlException(SqlStates.UndefinedFunction, "function is not a window function");
+                if (!AggregateResolve.IsAggregate(call))
+                {
+                    _ = Resolve.Expr(call);
+                    throw new SqlException(SqlStates.WrongObjectType, "function is not a window function");
+                }
                 var prepared = AggregateResolve.Prepare(new([new(call, null)], null, null, 0), columns);
                 aggregate = prepared.Plan!.Aggregates[0]; type = aggregate.Type;
             }

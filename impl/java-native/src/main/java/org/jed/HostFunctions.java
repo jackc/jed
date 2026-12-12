@@ -59,7 +59,7 @@ final class HostFunctions {
             var columns = new ArrayList<List<SqlValue>>(arguments.size());
             var values = new ArrayList<SqlValue>(arguments.size()); boolean anyNull = false;
             for (int i = 0; i < arguments.size(); i++) { SqlValue value = arguments.get(i).run(meter); anyNull |= value.isNull(); values.add(value); }
-            if (anyNull) return SqlValue.nullValue(function.result());
+            if (anyNull && function.strict()) return SqlValue.nullValue(function.result());
             for (int i = 0; i < arguments.size(); i++) columns.add(List.of(SqlCasts.cast(values.get(i), function.arguments().get(i), meter)));
             Batch result = invoke(function, List.copyOf(columns), 1);
             if (result.error() != null && result.values().isEmpty()) throw result.error();
@@ -89,7 +89,7 @@ final class HostFunctions {
         }
         return value.relabel(type);
     }
-    private static int builtinScore(SqlParser.Call syntax, List<ScalarPlan.Expression> arguments) {
+    static int builtinScore(SqlParser.Call syntax, List<ScalarPlan.Expression> arguments) {
         int best = Integer.MAX_VALUE;
         for (FunctionCatalog.Fact fact : FunctionCatalog.FACTS) {
             if (!fact.name().equals(syntax.name()) || fact.arity() != arguments.size()) continue;

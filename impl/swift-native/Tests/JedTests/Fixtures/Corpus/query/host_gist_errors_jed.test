@@ -1,0 +1,61 @@
+# A host GiST probe must not hide an error by skipping a row whose key is
+# NULL or outside the probe. Compare the same queries before and after indexing.
+# requires: host.types, host.operators, host.int_gist_opclass, ddl.create_table, ddl.primary_key, ddl.gist_index, query.gist_scan, query.select, query.logical_connectives, query.join_inner, query.set_returning, dml.insert, dml.insert_select, dml.update, dml.delete, cast.explicit, types.i32, types.i64, types.text, types.boolean, query.explain, types.range, func.range_constructors, func.range_operators
+# load-extension: layouts
+
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY, v band64, t text)
+
+statement ok
+INSERT INTO b VALUES (1, NULL, 'bad')
+
+statement ok
+INSERT INTO b SELECT g, band64(g * 7), 'bad' FROM generate_series(100, 400) AS s(g)
+
+statement ok
+CREATE TABLE p (id i32 PRIMARY KEY)
+
+statement ok
+INSERT INTO p VALUES (1)
+
+statement error 22P02
+SELECT id FROM b WHERE t::boolean AND v ~= 1
+
+statement error 22012
+SELECT b.id FROM p JOIN b ON 1 / (b.id - p.id) > 0 WHERE b.v ~= 1
+
+statement ok
+CREATE INDEX b_v ON b USING gist(v)
+
+statement error 22P02
+SELECT id FROM b WHERE t::boolean AND v ~= 1
+
+# The same gate applies to the type's own equality.
+statement error 22P02
+SELECT id FROM b WHERE t::boolean AND v = '#12'::band64
+
+statement error 22P02
+UPDATE b SET t = 'changed' WHERE t::boolean AND v ~= 1
+
+statement error 22P02
+DELETE FROM b WHERE t::boolean AND v ~= 1
+
+# An ON expression is evaluated before the WHERE that would prune its input.
+statement error 22012
+SELECT b.id FROM p JOIN b ON 1 / (b.id - p.id) > 0 WHERE b.v ~= 1
+
+# A range constructor with reversed bounds can trap. Checking it for safety
+# must neither report an error at plan time nor authorize the host probe.
+query T nosort
+EXPLAIN SELECT id FROM b WHERE int4range(5, 2) && int4range(1, 2) AND v ~= 1
+----
+0
+Filter
+conjuncts=2
+34
+1847
+1
+Scan b
+Full scan; touched=2
+302
+303

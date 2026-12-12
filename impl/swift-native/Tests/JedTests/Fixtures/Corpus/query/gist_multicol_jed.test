@@ -33,7 +33,9 @@ GiST bound: using booking_rd; touched=3
 1
 36
 
-# cost: 61
+# The second INSERT edits the existing tree. The new empty range changes
+# a covering path without repacking the initial 120 entries.
+# cost: 65
 query I nosort
 SELECT id FROM booking WHERE room = 3 AND during && int4range(20,60) ORDER BY id
 ----

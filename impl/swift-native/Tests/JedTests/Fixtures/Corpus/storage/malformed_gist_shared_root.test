@@ -1,0 +1,18 @@
+# The catalog names the same nonempty GiST root for two different indexes.
+# Retaining that page twice would let a subsequent DROP free a live tree.
+# requires: harness.fixture_open, query.select, query.where_eq, ddl.create_table, ddl.primary_key, types.i32
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_gist_shared_root.jed
+
+query I nosort
+SELECT id FROM t WHERE id = 1
+----
+1
+
+statement error XX001
+CREATE TABLE notes (id i32 PRIMARY KEY)
+
+query I nosort
+SELECT id FROM t WHERE id = 1
+----
+1

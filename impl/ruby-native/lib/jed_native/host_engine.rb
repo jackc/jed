@@ -25,7 +25,7 @@ module JedNative
       when String
         return host.parse(value) unless value.is_a?(Bytea) || value.is_a?(UUID)
       end
-      raise Error.new('42804', "cannot cast #{Types.infer(value)} to #{host.name}")
+      raise Error.new('42846', "cannot cast #{Types.infer(value)} to #{host.name}")
     end
   end
   Types.singleton_class.prepend(HostTypeCasts)
@@ -80,7 +80,7 @@ module JedNative
         end
       end
       if !registry.types.empty? && type.is_a?(String) && (registered = registry.type(type.sub(/\(.*\)\z/, '')))
-        return registered.value(HostStandIn.lane_from_storage(HostStandIn.for_type(registered), value, registered.form))
+        return registered.stored_value(HostStandIn.lane_from_storage(HostStandIn.for_type(registered), value, registered.form))
       end
       super
     end
@@ -90,7 +90,7 @@ module JedNative
       registered = HostRegistry.current.type(host[:name])
       form = HostType.form_of(host[:ident][:cls])
       lane = HostStandIn.lane_from_storage(stand_in, raw, form)
-      registered && HostStorageValues.same_identity?(registered, host) ? registered.value(lane) : HostValue.new(host[:name], lane, form: form)
+      registered && HostStorageValues.same_identity?(registered, host) ? registered.stored_value(lane) : HostValue.new(host[:name], lane, form: form)
     end
 
     def self.same_identity?(registered, host)
@@ -153,14 +153,14 @@ module JedNative
       return nil if name.end_with?('[]')
       registered = registry.types.empty? ? nil : registry.type(name)
       return registered if registered&.gist
-      return :missing if type.is_a?(HostStandIn) && type.host[:cls] == TypeDirectory::CLASS_VARBYTES && registered.nil?
+      return :missing if type.is_a?(HostStandIn) && type.host[:ident][:flags].anybits?(TypeDirectory::HOST_FLAG_GIST) && registered.nil?
       nil
     end
 
     def gist_opclasses_for(table, ix)
       ops = super
       ix[:cols].each_with_index do |ci, k|
-        host = host_gist_column_type(table[:columns][ci][:type])
+        host = host_gist_column_type(index_key_type(table[:columns], ci))
         ops[k] = { kind: :host, opclass: host == :missing ? nil : host.gist } if host
       end
       ops
@@ -247,7 +247,7 @@ module JedNative
     # A host-function dependency names its host types by their engine names.
     def read_host_deps(buf, pos)
       deps, pos = super
-      name = ->(type) { type.is_a?(HostStandIn) ? (type.end_with?('[]') ? "#{type.host[:name]}[]" : type.host[:name]) : type }
+      name = ->(type) { type.is_a?(HostStandIn) ? HostSignatureName.new(type) : type }
       [deps.map { |dep| dep.merge(arg_types: dep[:arg_types].map(&name), result: name.call(dep[:result])) }, pos]
     end
 
@@ -472,7 +472,9 @@ module JedNative
       if UNIFYING_KINDS.include?(node[:kind]) && (rebuilt = compile_unifying(node, columns))
         return super(rebuilt, columns)
       end
-      host_uuid_cast_gate(node, columns) if node[:kind] == :cast
+      if node[:kind] == :cast && node[:type_mod] && Types.normalize(node[:type]).delete_suffix('[]') == 'uuid'
+        raise Error.new('0A000', 'a type modifier is not supported for type uuid')
+      end
       registry = host_registry
       return super if registry.empty?
       case node[:kind]
@@ -492,9 +494,23 @@ module JedNative
           return resolved if resolved
         end
         return host_builtin_slot_call(node, columns) { |call| super(call, columns) }
+      when :unary
+        op = node[:op].to_s
+        candidates = registry.prefix_operators_for(op)
+        return super if candidates.empty?
+        arg = compile(node[:expr], columns)
+        if op == '-' && (!host_involved?(arg.type) && (BUILTIN_CATEGORIES.dig(arg.type, 0) == 'N' || arg.type == 'interval' ||
+                                                       %i[null string].include?(host_argument_kind(arg))))
+          return super(node.merge(expr: { kind: :resolved_expression, expression: arg }), columns)
+        end
+        function = select_host_candidate(op, candidates, [arg], [host_argument_kind(arg)])
+        raise Error.new('42883', "operator does not exist: #{op} #{arg.type}") unless function
+        return Expression.new(kind: :host_call, type: function.result, value: function,
+                              args: adopt_host_slots([arg], function.args), extra: { operator: op })
       when :binary
         op = node[:op].to_s.downcase
-        return super unless HostTypeRegistration::OVERLOADABLE_OPERATORS.include?(op) || COMPARISON_OPERATORS.include?(op)
+        return super unless HostTypeRegistration::OVERLOADABLE_OPERATORS.include?(op) ||
+                            COMPARISON_OPERATORS.include?(op) || !registry.operators_for(op).empty?
         left, right = compile(node[:left], columns), compile(node[:right], columns)
         resolved = compile_host_operator(op, left, right)
         return resolved if resolved.is_a?(Expression)
@@ -566,36 +582,22 @@ module JedNative
       registry.cast(source, target)
     end
 
-    # A cast with a host type on either side, or a registered cast between built-in types: an
+    # A cast with a host type on either side: an
     # Expression, or a node for the built-in resolution (its operand passed compiled when it holds a
     # subquery, which must not run twice).
     def compile_host_cast(node, columns)
       target_name, target_array = host_cast_types(node[:type])
       target_host = host_type(target_name)
       operand = compile(node[:expr], columns)
-      fallback = host_subquery_node?(node[:expr]) ? node.merge(expr: { kind: :resolved_expression, expression: operand }) : node
+      fallback = node[:expr][:kind] == :cast || host_subquery_node?(node[:expr]) ? node.merge(expr: { kind: :resolved_expression, expression: operand }) : node
       source_name, source_array = host_cast_types(operand.type)
       source_host = host_type(source_name)
       if !target_host && !source_host
-        cast = registered_cast(source_name, target_name)
-        unless cast && source_array == target_array
-          # A pair of core scalars with no cast in jed's catalog stays 42804 (host-types.md §5.2).
-          if source_array == target_array && source_name != target_name && CATALOG_CAST_SCALARS.include?(source_name) &&
-             CATALOG_CAST_SCALARS.include?(target_name) && !builtin_cast?(source_name, target_name)
-            raise Error.new('42804', "cannot cast type #{operand.type} to #{Types.normalize(node[:type])}")
-          end
-          return fallback
-        end
-        return fallback if builtin_cast?(source_name, target_name)
-        target = target_array ? "#{target_name}[]" : target_name
-        converted = host_cast_expression(cast, operand, target, target_array, node)
-        return converted unless node[:type_mod]
-        # A modified target: the cast function, then the target's typmod step (§5.2).
-        return Expression.new(kind: :cast, type: Types.normalize(node[:type]), args: [converted], extra: node)
+        return fallback
       end
       if target_host && node[:type_mod]
         typmod = host_resolve_typmod(target_host, node[:type_mod])
-        inner = compile_host_cast(node.merge(type_mod: nil), columns)
+        inner = compile_host_cast(node.merge(type_mod: nil, expr: { kind: :resolved_expression, expression: operand }), columns)
         inner = compile(inner, columns) unless inner.is_a?(Expression)
         return inner if host_expression_typmod(inner, columns) == typmod
         return Expression.new(kind: :host_typmod, type: inner.type, value: target_host, args: [inner],
@@ -620,45 +622,13 @@ module JedNative
       end
       if target_host
         unless STRING_TYPES.include?(source_name) || %w[unknown null].include?(operand.type)
-          raise Error.new('42804', "cannot cast #{operand.type} to #{target}")
+          raise Error.new('42846', "cannot cast #{operand.type} to #{target}")
         end
         return Expression.new(kind: :cast, type: target, args: [operand], extra: node)
       end
       return Expression.new(kind: :cast, type: Types.normalize(node[:type]), args: [operand], extra: node) if text_target
-      raise Error.new('42804', "cannot cast type #{operand.type} to #{target}") if target_name == 'boolean'
-      raise Error.new('0A000', "casting from #{source_name} is not supported yet")
+      raise Error.new('42846', "cannot cast type #{operand.type} to #{target}")
     end
-
-    def builtin_cast?(source, target) = FunctionCatalog::CAST_MODES.key?([source, target])
-
-    # uuid is the preloaded type of the bytes(16) class and casts as a host type does
-    # (layout-classes.md §13.1): a typmod is 0A000, a cast to it from a type with no cast 42804, from
-    # it to boolean 42804 and to another built-in 0A000.
-    UUID_CAST_PEERS = %w[uuid text bpchar varchar bytea unknown null].freeze
-
-    def host_uuid_cast_gate(node, columns)
-      target = Types.normalize(node[:type]).to_s
-      target_name = target.sub(/(\[\])+\z/, '')
-      raise Error.new('0A000', 'a type modifier is not supported for type uuid') if target_name == 'uuid' && node[:type_mod]
-      expr = node[:expr]
-      return unless expr.is_a?(Hash)
-      literal_source = expr[:kind] == :literal && expr[:untyped] && expr[:value].is_a?(String)
-      return if literal_source || expr[:kind] == :null || expr[:kind] == :param
-      # Only operands that compile cheaply and without side effects are typed here.
-      return unless %i[column literal array].include?(expr[:kind]) && !host_subquery?(expr)
-      return unless target_name == 'uuid' || expr[:kind] == :column
-      source = compile(expr, columns).type.to_s
-      source_name = source.sub(/(\[\])+\z/, '')
-      return if source_name == target_name || (registered = !host_registry.empty? && registered_cast(source_name, target_name))
-      if target_name == 'uuid' && !UUID_CAST_PEERS.include?(source_name) && !host_type?(source_name)
-        raise Error.new('42804', "cannot cast type #{source} to #{target}")
-      end
-      if source_name == 'uuid' && !UUID_CAST_PEERS.include?(target_name) && !host_type?(target_name) && source.end_with?('[]') == target.end_with?('[]')
-        raise Error.new(target_name == 'boolean' ? '42804' : '0A000', "cannot cast type #{source} to #{target}")
-      end
-    end
-
-    CATALOG_CAST_SCALARS = %w[boolean i16 i32 i64 f32 f64 decimal].freeze
 
     def host_cast_expression(cast, operand, target, array, node)
       Expression.new(kind: :host_cast, type: target, value: cast.function, args: [operand],
@@ -921,7 +891,8 @@ module JedNative
       case expression.kind
       when :host_call
         if expression.extra.is_a?(Hash) && (op = expression.extra[:operator])
-          return "#{op}(#{expression.args.map { |argument| plan_expression(argument) }.join(', ')})"
+          args = expression.args.map { |argument| plan_expression(argument) }
+          return args.size == 1 ? "(#{op} #{args.first})" : "(#{args.join(" #{op} ")})"
         end
       when :host_typmod
         inner = expression.args[0]
@@ -978,15 +949,14 @@ module JedNative
       return 0 if type == slot
       case kind
       when :null then return 0
-      when :string then return 0 if host_type?(slot) || BUILTIN_CATEGORIES.key?(slot) && slot != 'boolean' || slot.end_with?('[]')
+      when :string then return 0 if enum_type(slot) || host_type?(slot) || BUILTIN_CATEGORIES.key?(slot) && slot != 'boolean' || slot.end_with?('[]')
       when :integer
-        return 0 if %w[i16 i32].include?(slot) && expression.value.between?(*Types::INTEGER_BOUNDS.fetch(slot).then { |l, h| [l, h - 1] })
-        return 1 if %w[decimal f32 f64].include?(slot)
+        return ArgCoercion.cheapest([:integer_literal, expression.value]) { |to| to == slot }&.first if Types::INTEGER_BITS.key?(slot)
       end
-      return 1 if FunctionCatalog::CAST_MODES[[type, slot]] == 'implicit'
-      return 1 if Types::INTEGER_BITS.key?(type) && Types::INTEGER_BITS.key?(slot) && Types::INTEGER_BITS[type] <= Types::INTEGER_BITS[slot]
+      cost = FunctionCatalog::ARG_COERCIONS[[type, slot]]
+      return cost if cost
       cast = registered_cast(type, slot)
-      return 10 if cast && cast.context == :implicit
+      return cast.cost if cast && cast.context == :implicit
       nil
     end
 
@@ -1072,13 +1042,22 @@ module JedNative
       Expression.new(kind: :host_call, type: function.result, value: function, args: arguments)
     end
 
+    # EXCLUDE and its integrity check compare stored values with the same
+    # registered overlap operator and strict NULL rule as a SQL predicate.
+    def exclusion_match?(op, left, right)
+      return false if left.nil? || right.nil?
+      return Types.binary(op, left, right, type: 'boolean') == true unless op == '&&' && left.is_a?(HostValue)
+      args = [left, right].map { |v| Expression.new(kind: :literal, type: v.type_name, value: v) }
+      evaluate(compile_host_operator(op, *args), []) == true
+    end
+
     # A binary operator over a host type, or one the built-in operators reject.
     def compile_host_operator(op, left, right)
       left_host, right_host = host_involved?(left.type.to_s), host_involved?(right.type.to_s)
       return compile_host_comparison(op, left, right) if COMPARISON_OPERATORS.include?(op)
       operators = host_registry.operators_for(op)
       unless left_host || right_host
-        return nil if operators.empty?
+        return nil if operators.empty? || HostTypeRegistration::PREDICATE_OPERATORS.include?(op)
         unknown = [left, right].all? { |operand| %i[null string].include?(host_argument_kind(operand)) }
         return :builtin_first unless unknown
       end
@@ -1102,7 +1081,8 @@ module JedNative
       end
       arguments = adopt_host_slots([left, right], [operator.left, operator.right])
       Expression.new(kind: :host_call, type: operator.function.result, value: operator.function, args: arguments,
-                     extra: { operator: op, operator_left: operator.left, operator_right: operator.right })
+                     extra: { operator: op, operator_left: operator.left, operator_right: operator.right,
+                              commutator: operator.commutator, restrict: operator.restrict })
     end
 
     # The opclass of a GiST key column of a host type registered with one (host-types.md §7).
@@ -1114,13 +1094,19 @@ module JedNative
     def gist_equality_class?(type) = super && host_gist_opclass_of(type).nil?
 
     # A host GiST bound (host-types.md §7.2): `col SYMBOL q`, resolved to a host operator the opclass
-    # lists with `col` its uncast left operand and `q` a constant or parameter. The commuted form is a
-    # follow-on.
+    # lists with `col` its uncast left operand and `q` a constant or parameter.
+    # The other direction requires a registered commutator on the swapped types.
     def host_gist_term(term, key, opclass)
-      return nil unless term.kind == :host_call && (symbol = term.extra[:operator])
+      return nil unless term.kind == :host_call && (symbol = term.extra&.dig(:operator))
       left, right = term.args
-      return nil unless left && right && same_key_expression?(key, left) && scan_constant?(right)
-      return nil unless opclass.operators.any? { |entry_symbol, right_type| entry_symbol == symbol && right_type == term.extra[:operator_right] }
+      return nil unless left && right
+      if same_key_expression?(key, right) && scan_constant?(left)
+        symbol = term.extra[:commutator]
+        return nil unless symbol && host_registry.operators_for(symbol).any? { |op| op.left == right.type && op.right == left.type }
+        left, right = right, left
+      end
+      return nil unless same_key_expression?(key, left) && scan_constant?(right)
+      return nil unless opclass.operators.include?([symbol, right.type])
       [symbol, right]
     end
 
@@ -1201,7 +1187,7 @@ module JedNative
         right = host_cast_expression(to_left, right, lt, false, nil)
       else
         name = left_host ? lt : rt
-        raise Error.new('42804', "cannot compare a #{name} value with a non-#{name} value")
+        raise Error.new('42883', "cannot compare a #{name} value with a non-#{name} value")
       end
       [left, right]
     end
@@ -1658,7 +1644,7 @@ module JedNative
             wrap_host_cast_in_place(right, backward, lt)
           else
             name = host_type?(lt) ? lt : rt
-            raise Error.new('42804', "cannot compare a #{name} value with a non-#{name} value")
+            raise Error.new('42883', "cannot compare a #{name} value with a non-#{name} value")
           end
           return
         end
@@ -1953,13 +1939,27 @@ module JedNative
       return Types.normalize(node[:type]) if node[:kind] == :cast && node[:adopted_literal]
       return super if @engine.host_registry.empty?
       case node[:kind]
+      when :unary
+        op = node[:op].to_s
+        candidates = @engine.host_registry.prefix_operators_for(op)
+        return super if candidates.empty?
+        if host_param?(node[:expr]) && candidates.size == 1 && op != '-'
+          constrain(node[:expr], candidates.first.args.first)
+          return candidates.first.result
+        end
+        operand = binding_operand(node[:expr], scope)
+        return super if op == '-' && !@engine.host_involved?(operand.type)
+        function = @engine.select_host_candidate(op, candidates, [operand], [@engine.host_argument_kind(operand)])
+        return function.result if function
+        super
       when :binary
         op = node[:op].to_s.downcase
         comparison = HostEngine::COMPARISON_OPERATORS.include?(op)
-        overloadable = HostTypeRegistration::OVERLOADABLE_OPERATORS.include?(op)
+        overloadable = HostTypeRegistration::OVERLOADABLE_OPERATORS.include?(op) || !@engine.host_registry.operators_for(op).empty?
         return super unless comparison || overloadable
         left, right = binding_operand(node[:left], scope), binding_operand(node[:right], scope)
         host = @engine.host_involved?(left.type) || @engine.host_involved?(right.type)
+        return super if !host && HostTypeRegistration::PREDICATE_OPERATORS.include?(op)
         if host && comparison
           # A parameter compared with a host operand takes the operand's type.
           constrain(node[:left], right.type) if host_param?(node[:left]) && @engine.host_involved?(right.type)
@@ -2015,6 +2015,7 @@ module JedNative
           end
         end
         return super unless @engine.host_function_name?(node[:name])
+        node = @engine.expand_function_arguments(node) { |arg| binding_operand(arg, scope) }
         args = node[:args] || []
         return super if args.any? { |arg| arg[:kind] == :star || arg[:kind] == :param }
         operands = args.map { |arg| binding_operand(arg, scope) }

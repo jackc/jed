@@ -102,6 +102,17 @@ public final class SqlValue {
         if (type.kind() != SqlType.Kind.HOST || !type.hostType().hostClass().isBool()) throw SqlException.typeMismatch("expected a bool host value, got " + type);
         return bits != 0;
     }
+    /** Preserve the built-in lane while retaining the host type's distinct SQL identity. */
+    static SqlValue fromCodec(SqlType type, SqlValue value) {
+        if (type.kind() != SqlType.Kind.HOST || type.hostType().codec() == null || type.hostType().codec().kind() != value.type().kind())
+            throw SqlException.typeMismatch("wrong codec for " + type);
+        return new SqlValue(type, value.isNull, value.bits, value.payload);
+    }
+    public SqlValue codecValue() {
+        if (type.kind() != SqlType.Kind.HOST || type.hostType().codec() == null)
+            throw SqlException.typeMismatch("expected a host type with a codec");
+        return new SqlValue(type.hostType().codec(), isNull, bits, payload);
+    }
     /** The host type's name, or null for a value of another type. */
     public String hostTypeName() { return type.kind() == SqlType.Kind.HOST ? type.hostType().name() : null; }
     /** The same host value under another use of its type (another typmod). */

@@ -39,15 +39,29 @@ final class Upsert implements AutoCloseable {
         private final Engine.Exclusion exclusion;
         private final Indexes.Evaluator evaluator;
         private Indexes.Key proposed;
+        private Engine.Table candidates = table;
         ExclusionArbiter(Engine.Exclusion exclusion) {
             this.exclusion = exclusion; index = table.indexes().stream().filter(i -> i.name().equals(exclusion.index())).findFirst().orElseThrow();
             evaluator = new Indexes.Evaluator(index, table, environment);
         }
         boolean conflict(List<SqlValue> row, byte[] key) throws IOException {
             proposed = evaluator.key(row, key, meter);
-            return proposed != null && Exclusions.participates(exclusion, row) && Exclusions.hasConflict(index, proposed.entry(), key);
+            if (proposed == null || !Exclusions.participates(exclusion, row)) return false;
+            if (index.keys().stream().anyMatch(column -> column.opclass() != null))
+                return Exclusions.hostConflict(candidates, index, exclusion, row, null);
+            return Exclusions.hasConflict(index, proposed.entry(), key);
         }
-        void record() throws IOException { if (proposed != null) index = index.changed(index.entries().put(new PersistentTree.Entry(proposed.entry(), new byte[0]))); }
+        void record(List<SqlValue> row, byte[] key) throws IOException {
+            if (proposed == null) return;
+            if (index.keys().stream().anyMatch(column -> column.opclass() != null)) {
+                var entry = Encoding.entry(key, row, null, null, database.pageLayout(), null, table.primaryKey());
+                candidates = candidates.changed(candidates.rows().put(entry), candidates.nextRowId());
+            }
+            var entries = index.entries().put(new PersistentTree.Entry(proposed.entry(), new byte[0]));
+            if (index.gist() == null || index.gist().empty()) index = index.changed(entries);
+            else index = new Engine.Index(index.name(), index.keys(), false, index.constraint(), index.predicate(), 2, entries,
+                index.timezoneDependencies(), index.gist().edit(proposed.entry(), true, null, entries.layout().capacity()), index.hostDependencies());
+        }
     }
 
     private final class Arbiter {
@@ -195,7 +209,7 @@ final class Upsert implements AutoCloseable {
                 }
                 matches &= found;
             }
-            if (!matches) continue;
+            if (!matches || !HostDependencies.inferred(index, table, environment)) continue;
             if (index.predicate() != null && !PredicateImplication.implies(syntax.predicate(), index.predicate(), table, command.alias(), environment)) continue;
             arbiters.add(new Arbiter(index));
         }
@@ -287,7 +301,7 @@ final class Upsert implements AutoCloseable {
         indexes.add(old, oldKey, values, newKey);
         references.record(old, values);
         for (Arbiter arbiter : arbiters) arbiter.record(values);
-        for (ExclusionArbiter exclusion : exclusions) exclusion.record();
+        for (ExclusionArbiter exclusion : exclusions) exclusion.record(values, newKey);
         if (returning != null) returning.add(old, values);
         affectedRows++; changed = true;
     }

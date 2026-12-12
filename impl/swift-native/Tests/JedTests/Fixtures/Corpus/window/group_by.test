@@ -168,3 +168,11 @@ SELECT g, sum(x) FROM we GROUP BY g HAVING rank() OVER (ORDER BY g) = 1
 # window result — the window stage runs after aggregation).
 statement error 42803
 SELECT g, sum(rank() OVER ()) FROM we GROUP BY g
+
+# A window function nested in a window aggregate's argument is a windowing error (PostgreSQL's
+# "window function calls cannot be nested"), a window aggregate's argument included.
+statement error 42P20
+SELECT sum(row_number() OVER ()) OVER () FROM we
+
+statement error 42P20
+SELECT sum(sum(x) OVER ()) OVER () FROM we

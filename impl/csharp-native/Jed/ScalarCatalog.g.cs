@@ -1,4 +1,4 @@
-// Generated data from 6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f.
+// Generated data from 75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8.
 // Regenerate only with mise run csharp-native:codegen.
 namespace Jed;
 
@@ -17,10 +17,10 @@ internal static class ScalarCatalog
         new(SqlType.Bytea, "bytea", "bytea", 0L, 0L, 0, ["bytea"], 'U', false),
         new(SqlType.Uuid, "uuid", "uuid", 0L, 0L, 0, ["uuid"], 'U', false),
         new(SqlType.Timestamp, "timestamp", "timestamp", 0L, 0L, 0, ["timestamp", "timestamp without time zone"], 'D', false),
-        new(SqlType.Timestamptz, "timestamptz", "timestamptz", 0L, 0L, 0, ["timestamptz", "timestamp with time zone"], 'D', true),
+        new(SqlType.Timestamptz, "timestamptz", "timestamptz", 0L, 0L, 0, ["timestamptz", "timestamp with time zone"], 'D', false),
         new(SqlType.Interval, "interval", "interval", 0L, 0L, 0, ["interval"], 'T', true),
         new(SqlType.F32, "f32", "float", 0L, 0L, 1, ["f32", "real", "float4"], 'N', false),
-        new(SqlType.F64, "f64", "float", 0L, 0L, 2, ["f64", "double precision", "float", "float8"], 'N', true),
+        new(SqlType.F64, "f64", "float", 0L, 0L, 2, ["f64", "double precision", "float", "float8"], 'N', false),
         new(SqlType.Date, "date", "date", 0L, 0L, 0, ["date"], 'D', false),
         new(SqlType.Time, "time", "time", 0L, 0L, 0, ["time", "time without time zone"], 'D', false),
         new(SqlType.Json, "json", "json", 0L, 0L, 0, ["json"], 'U', false),

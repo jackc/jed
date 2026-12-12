@@ -66,6 +66,27 @@ final class CompositeExpressions {
         }
         return new SqlParser.RowConstructor(values);
     }
+    /** Only two direct row constructors use scalar comparisons. Nested rows and
+     * records against a named composite or array element require matching fields. */
+    static SqlParser.Expr comparisonRow(SqlParser.Expr syntax, SqlType actual, SqlType other, boolean direct) {
+        if (actual.fields().size() != other.fields().size()) throw SqlException.typeMismatch("incompatible record types");
+        SqlParser.RowConstructor row = syntax instanceof SqlParser.RowConstructor r ? r : null;
+        var values = new ArrayList<SqlParser.Expr>();
+        for (int i = 0; i < actual.fields().size(); i++) {
+            SqlType left = actual.fields().get(i).type(), right = other.fields().get(i).type();
+            SqlParser.Expr value = row == null ? null : row.values().get(i);
+            if (left.isComposite() && right.isComposite()) {
+                value = comparisonRow(value, left, right, false);
+            } else if (!direct) {
+                if (ScalarPlan.bareString(value) || !left.withoutModifiers().equals(right.withoutModifiers()))
+                    throw SqlException.typeMismatch("cannot compare dissimilar column types");
+            } else if (ScalarPlan.bareString(value) && right.kind() == SqlType.Kind.ENUM) {
+                value = new SqlParser.StoredValue(SqlCasts.literal(((SqlParser.Literal)value).text(), right));
+            }
+            if (row != null) values.add(value);
+        }
+        return row == null ? syntax : new SqlParser.RowConstructor(values);
+    }
     static void compatible(SqlType a, SqlType b) {
         if (!a.isComposite() || !b.isComposite() || a.fields().size() != b.fields().size()) throw SqlException.typeMismatch("incompatible record types");
         if (a.kind() == SqlType.Kind.COMPOSITE && b.kind() == SqlType.Kind.COMPOSITE && !a.name().equals(b.name())) throw SqlException.typeMismatch("different named composite types");
@@ -73,7 +94,7 @@ final class CompositeExpressions {
             SqlType x = a.fields().get(i).type(), y = b.fields().get(i).type();
             // A non-comparable host field makes the record non-comparable (host-types.md §2.3).
             if (!HostTypes.comparable(x) || !HostTypes.comparable(y)) throw new SqlException("42883", "could not identify an equality operator for type " + (HostTypes.comparable(x) ? y : x));
-            try { ScalarPlan.compatible(x, y); } catch (SqlException failure) { throw SqlException.typeMismatch("incompatible record fields"); }
+            ScalarPlan.compatible(x, y);
         }
     }
     static SqlType common(SqlType a, SqlType b) {

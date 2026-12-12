@@ -135,7 +135,7 @@ final class GinEstimate {
         List<Long> counts = new ArrayList<>(); long total = 0, nonnull = n; boolean statistics = true;
         for (byte[] encoded : bound.terms()) {
             boolean tagged = bound.index().keys().size() > 1; int key = tagged ? encoded[0] & 255 : 0;
-            int skip = (tagged ? 1 : 0) + (bound.index().keys().get(key).type().kind() == SqlType.Kind.JSONB ? 0 : 1);
+            int skip = (tagged ? 1 : 0) + (bound.index().keys().get(key).type().kind() == SqlType.Kind.ARRAY ? 1 : 0);
             byte[] term = Arrays.copyOfRange(encoded, skip, encoded.length);
             ColumnStatistics fact = table.statistics().get(bound.index().keys().get(key).column());
             if (fact == null || fact.terms() == null || fact.analyzedRows() == 0) { statistics = false; break; }

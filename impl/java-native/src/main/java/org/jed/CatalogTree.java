@@ -42,7 +42,7 @@ final class CatalogTree {
     static Split split(byte[] key) {
         if (key.length == 0) throw corrupt("empty catalog key");
         int group = key[0] & 255;
-        if (group > DIRECTORY) throw corrupt("unknown catalog entry group");
+        if (group > RoutineCatalog.CAST) throw corrupt("unknown catalog entry group");
         if (group == DATABASE) {
             if (key.length != 1) throw corrupt("the catalog's database entry has a key longer than its group");
             return new Split(group, new byte[0], new byte[0]);
@@ -95,6 +95,11 @@ final class CatalogTree {
         for (Engine.View view : CatalogCodec.orderedViews(snapshot)) named(out, VIEW, CatalogCodec.view(view), 1);
         for (SqlType type : CatalogCodec.orderedTypes(snapshot, SqlType.Kind.ENUM)) out.put(key(ENUM, type.name()), CatalogCodec.enumDefinition(type));
         for (SqlType type : CatalogCodec.orderedTypes(snapshot, SqlType.Kind.DOMAIN)) out.put(key(DOMAIN, type.name()), CatalogCodec.domainDefinition(type.definition(), directory));
+        for (var definition : snapshot.routines()) {
+            Encoding.Sink body = new Encoding.Sink(false);
+            definition.encode(body);
+            out.put(key(definition.group(), definition.key()), body.bytes());
+        }
         return out;
     }
     private static void named(TreeMap<byte[], byte[]> out, int group, byte[] entry, int skip) {

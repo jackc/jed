@@ -8,13 +8,7 @@ internal enum AssignmentValues {
             if hosts.cast(from: source, to: target, admitting: .assignment) != nil { return true }
             if case .array(let a) = source, case .array(let b) = target, hosts.cast(from: a, to: b, admitting: .assignment) != nil { return true }
         }
-        switch (source, target) {
-        case (.scalar(let a), .scalar(let b)):
-            return a.integerWidth != nil && (b.integerWidth != nil || b == .decimal)
-                || a == .f32 && b == .f64 || a == .jsonb && b == .json
-                || a == .text && b == .bpchar || a == .bpchar && b == .text
-        default: return false
-        }
+        return TypeRules.admitsCast(from: source, to: target, mode: .assignment)
     }
 
     /// An assigned value folds like any other expression (planner.md §3.7).

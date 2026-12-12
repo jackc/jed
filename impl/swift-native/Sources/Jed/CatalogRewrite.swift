@@ -25,7 +25,9 @@ internal enum CatalogRewrite {
             bytes += expression.text.utf8[cursor..<span.byteStart]; bytes += replacement; cursor = span.byteEnd
         }
         bytes += expression.text.utf8[cursor...]
-        return CatalogExpression(try CatalogSQL.render(bytes))
+        var rewritten = CatalogExpression(try CatalogSQL.render(bytes))
+        rewritten.hosts = expression.hosts
+        return rewritten
     }
     static func tableExpressions(_ table: inout CatalogTable, column: (old: SQLText, new: SQLText)? = nil,
                                  renamedTable: SQLText? = nil) throws {

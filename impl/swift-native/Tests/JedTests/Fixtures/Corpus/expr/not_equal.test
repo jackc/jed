@@ -125,19 +125,23 @@ SELECT id FROM t WHERE (a = 5) <> (b = 5) ORDER BY id
 ----
 2
 
-# Same operand contract as `=`: a cross-family pair (i32 vs text) has no comparison — 42804.
-statement error 42804
+# Same operand contract as `=`: a cross-family pair (i32 vs text) has no comparison — 42883.
+statement error 42883
 SELECT id FROM t WHERE a <> 'x'
 
-# And an untyped literal that overflows the column's type traps 22003 at resolve, before any
-# row is scanned — the same literal range check `=` performs.
-statement error 22003
-SELECT id FROM w WHERE s <> 100000
+# And an integer literal wider than the column's type is an i32 operand (int2 <> int4), never an
+# overflow: every row differs from it.
+query I nosort
+SELECT id FROM w WHERE s <> 100000 ORDER BY id
+----
+1
+2
 
 # Non-associative, like the other comparisons: chaining is a syntax error.
 statement error 42601
 SELECT id FROM t WHERE a <> b <> b
 
-# A lone `!` (not followed by `=`) is not part of the surface — a lex error.
-statement error 42601
+# A lone `!` (not followed by `=`) is a generic operator (grammar.md §4), and no `!` operator
+# exists — 42883, as in PostgreSQL.
+statement error 42883
 SELECT id FROM t WHERE a ! b

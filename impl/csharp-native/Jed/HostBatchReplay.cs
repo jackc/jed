@@ -38,7 +38,7 @@ internal sealed class HostBatchReplay(Meter meter)
         var calls = new HashSet<Resolved>(ReferenceEqualityComparer.Instance);
         void Visit(Resolved expression)
         {
-            if (expression.HostFunction is { Batched: true, Volatility: not FunctionVolatility.Volatile } && expression.Args.Length != 0 &&
+            if (expression.HostFunction is { Batched: true, SizeCost: 0, Volatility: not FunctionVolatility.Volatile } && expression.Args.Length != 0 &&
                 expression.Args.All(argument => argument.Op is "column" or "constant")) calls.Add(expression);
             if (expression.Op is "cast" or "promote" or "collate" or "neg" or "not" or "is_null" or "is_not_null" or
                 "+" or "-" or "*" or "/" or "%" or "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=")
@@ -110,7 +110,7 @@ internal sealed class HostBatchReplay(Meter meter)
             // Its empty marker has no readable columns to speculate over.
             if (argument.Op == "column" && (uint)argument.Slot >= row.Length) return false;
             var value = argument.Op == "constant" ? argument.Constant : row[argument.Slot];
-            if (value.IsDeferred || value.IsNull) return false;
+            if (value.IsDeferred || value.IsNull && call.HostFunction!.Strict) return false;
             arguments[i] = value;
         }
         return true;

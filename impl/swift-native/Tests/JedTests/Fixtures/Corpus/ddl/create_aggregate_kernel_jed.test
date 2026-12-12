@@ -1,0 +1,460 @@
+# CREATE AGGREGATE name(args) (KERNEL = 'kernel') (spec/design/builtin-registration.md §8 item 12
+# (a), §7 step 6c item 3; grammar.md §63; extensibility.md §4.2.5): a database's aggregate that one of
+# jed's aggregate kernels computes whole, the SQL spelling of NewEngineKernelAggregate, checked as it
+# is (with its codes). The result is the kernel's — a fixed type, or the one its polymorphic slot
+# binds per call — and a call runs the engine's accumulator, as the built-in aggregate the kernel
+# implements does: each query below is paired with the built-in spelling, and the two return the
+# same rows at the same cost, grouped, as a window aggregate, with DISTINCT, FILTER and ORDER BY.
+# KERNEL is the whole aggregate: every other attribute beside it, and an ordered-set argument list,
+# is 42P13. Disk mode reopens before every record (format v82: the aggregate entry's kernel form).
+# jed-only: KERNEL is a jed extension (PostgreSQL's CREATE AGGREGATE always names SFUNC and STYPE).
+# requires: ddl.create_aggregate, ddl.create_aggregate_kernel, ddl.create_function, ddl.create_table, types.domain, ddl.view, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.group_by, query.aggregates, query.aggregate_distinct, query.aggregate_filter, query.aggregate_order_by, query.window, query.window_aggregate, host.types, host.engine_aggregates, resource.cost_metering, types.i32, types.i64, types.text
+# load-extension: layouts
+
+statement ok
+CREATE AGGREGATE tsum(i32) (KERNEL = 'int32_sum')
+
+statement ok
+CREATE AGGREGATE tsum(i64) (KERNEL = 'int64_sum')
+
+# An int64-class host type folds as its carrier, as sum(i64) does: the result is the kernel's decimal.
+statement ok
+CREATE AGGREGATE tsum(ord64) (KERNEL = 'int64_sum')
+
+statement ok
+CREATE AGGREGATE tspread(ord64) (KERNEL = 'integer_var_pop')
+
+# The * signature names a kernel over no argument; "any" the pseudo-type any_count's slot names.
+statement ok
+CREATE AGGREGATE tcount(*) (KERNEL = 'star_count')
+
+statement ok
+CREATE AGGREGATE tcount("any") (KERNEL = 'any_count')
+
+# Polymorphic kernels: the result is decided per call (any_min's anyelement, any_array_agg's
+# anyarray). The kernel's name may be written as a word, and attribute names in any case.
+statement ok
+CREATE AGGREGATE tmin(anyelement) (KERNEL = 'any_min')
+
+statement ok
+CREATE AGGREGATE tgather(anyelement) (kernel = any_array_agg)
+
+statement ok
+CREATE AGGREGATE tglue(text, text) (KERNEL = 'text_string_agg')
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, x i32, y i64, o ord64, s text)
+
+statement ok
+INSERT INTO t VALUES
+  (1, 1, 10, 7, '#7', 'b'),
+  (2, 1, 2147483647, 9223372036854775807, '#9223372036854775807', 'a'),
+  (3, 2, NULL, NULL, NULL, NULL),
+  (4, 2, -3, -3, '#-3', 'c'),
+  (5, 2, -3, -3, '#-3', 'a')
+
+# ---- grouped: the accumulator's result, NULL handling and the overflow-free sums -----------------
+
+# cost: 46
+query IITTIIT nosort
+SELECT g, tsum(x), tsum(y), tsum(o), tcount(*), tcount(s), tmin(s) FROM t GROUP BY g ORDER BY g
+----
+1
+2147483657
+9223372036854775814
+9223372036854775814
+2
+2
+a
+2
+-6
+-6
+-6
+3
+2
+a
+
+# cost: 46
+query IITTIIT nosort
+SELECT g, sum(x), sum(y), sum(y), count(*), count(s), min(s) FROM t GROUP BY g ORDER BY g
+----
+1
+2147483657
+9223372036854775814
+9223372036854775814
+2
+2
+a
+2
+-6
+-6
+-6
+3
+2
+a
+
+query T nosort
+SELECT tspread(o) FROM t
+----
+15950735949418990470233998704936747025
+
+query T nosort
+SELECT var_pop(y) FROM t
+----
+15950735949418990470233998704936747025
+
+# Over no rows: the built-in's empty results.
+query TIT nosort
+SELECT tsum(x), tcount(*), tgather(x) FROM t WHERE g > 9
+----
+NULL
+0
+NULL
+
+query TIT nosort
+SELECT sum(x), count(*), array_agg(x) FROM t WHERE g > 9
+----
+NULL
+0
+NULL
+
+# ---- DISTINCT, FILTER and ORDER BY, and the polymorphic results ------------------------------------
+
+query TTTT nosort
+SELECT tgather(x ORDER BY id DESC), tgather(DISTINCT g ORDER BY g), tglue(s, ',' ORDER BY s DESC), tmin(o)
+FROM t
+----
+{-3,-3,NULL,2147483647,10}
+{1,2}
+c,b,a,a
+#-3
+
+query TTTI nosort
+SELECT array_agg(x ORDER BY id DESC), array_agg(DISTINCT g ORDER BY g), string_agg(s, ',' ORDER BY s DESC), min(y)
+FROM t
+----
+{-3,-3,NULL,2147483647,10}
+{1,2}
+c,b,a,a
+-3
+
+query IIT nosort
+SELECT tcount(DISTINCT x), tcount(*) FILTER (WHERE g = 2), tsum(x) FILTER (WHERE id > 1) FROM t
+----
+3
+3
+2147483641
+
+query IIT nosort
+SELECT count(DISTINCT x), count(*) FILTER (WHERE g = 2), sum(x) FILTER (WHERE id > 1) FROM t
+----
+3
+3
+2147483641
+
+# ---- window: the same kernels as window aggregates ------------------------------------------------
+
+# cost: 51
+query ITIIT nosort
+SELECT id, tsum(x) OVER (ORDER BY id), tcount(*) OVER (PARTITION BY g), tmin(x) OVER (PARTITION BY g), tgather(s) OVER (PARTITION BY g ORDER BY id) FROM t ORDER BY id
+----
+1
+10
+2
+10
+{b}
+2
+2147483657
+2
+10
+{b,a}
+3
+2147483657
+3
+-3
+{NULL}
+4
+2147483654
+3
+-3
+{NULL,c}
+5
+2147483651
+3
+-3
+{NULL,c,a}
+
+# cost: 51
+query ITIIT nosort
+SELECT id, sum(x) OVER (ORDER BY id), count(*) OVER (PARTITION BY g), min(x) OVER (PARTITION BY g), array_agg(s) OVER (PARTITION BY g ORDER BY id) FROM t ORDER BY id
+----
+1
+10
+2
+10
+{b}
+2
+2147483657
+2
+10
+{b,a}
+3
+2147483657
+3
+-3
+{NULL}
+4
+2147483654
+3
+-3
+{NULL,c}
+5
+2147483651
+3
+-3
+{NULL,c,a}
+
+# ---- the built-in's errors: min over a type with no order is 42883 ----------------------------------
+
+statement error 42883
+SELECT tmin(j) FROM (SELECT '{}'::json AS j) s
+
+statement error 42883
+SELECT min(j) FROM (SELECT '{}'::json AS j) s
+
+# ---- introspection ----------------------------------------------------------------------------------
+
+# A kernel aggregate has no transition function or state type; its kernel is listed as a function
+# definition's is, and its definition recreates it.
+query TTTTT nosort
+SELECT name, arguments, coalesce(transition_function, '-'), coalesce(state_type, '-'), coalesce(kernel, '-') FROM jed_aggregates ORDER BY name, arguments
+----
+tcount
+*
+-
+-
+star_count
+tcount
+any
+-
+-
+any_count
+tgather
+anyelement
+-
+-
+any_array_agg
+tglue
+text, text
+-
+-
+text_string_agg
+tmin
+anyelement
+-
+-
+any_min
+tspread
+ord64
+-
+-
+integer_var_pop
+tsum
+i32
+-
+-
+int32_sum
+tsum
+i64
+-
+-
+int64_sum
+tsum
+ord64
+-
+-
+int64_sum
+
+query T nosort
+SELECT definition FROM jed_aggregates WHERE name IN ('tcount', 'tsum') ORDER BY arguments
+----
+CREATE AGGREGATE tcount(*) (KERNEL = 'star_count')
+CREATE AGGREGATE tcount(any) (KERNEL = 'any_count')
+CREATE AGGREGATE tsum(i32) (KERNEL = 'int32_sum')
+CREATE AGGREGATE tsum(i64) (KERNEL = 'int64_sum')
+CREATE AGGREGATE tsum(ord64) (KERNEL = 'int64_sum')
+
+# ---- errors: the kernel, as NewEngineKernelAggregate checks it ------------------------------------
+
+# An unknown kernel: 42883.
+statement error 42883
+CREATE AGGREGATE a(i32) (KERNEL = 'int32_summ')
+
+# A hand-resolved aggregate's kernel is not offered to a registration: 0A000.
+statement error 0A000
+CREATE AGGREGATE a(anyelement) (KERNEL = 'any_mode')
+
+# A scalar kernel is not an aggregate kernel: 22023.
+statement error 22023
+CREATE AGGREGATE a(i64, i64) (KERNEL = 'int64_add')
+
+# The contract: the arity, and each argument a type the kernel's slot admits or exactly the
+# pseudo-type its polymorphic slot names (22023).
+statement error 22023
+CREATE AGGREGATE a(i32, i32) (KERNEL = 'int32_sum')
+
+statement error 22023
+CREATE AGGREGATE a(*) (KERNEL = 'any_count')
+
+statement error 22023
+CREATE AGGREGATE a(text) (KERNEL = 'int32_sum')
+
+statement error 22023
+CREATE AGGREGATE a(i32) (KERNEL = 'any_min')
+
+statement error 22023
+CREATE AGGREGATE a(anyelement) (KERNEL = 'int32_sum')
+
+statement error 22023
+CREATE AGGREGATE a(anyelement) (KERNEL = 'any_count')
+
+statement ok
+CREATE DOMAIN small_int AS i32
+
+statement error 22023
+CREATE AGGREGATE a(small_int) (KERNEL = 'int32_sum')
+
+# An unknown argument type: 42704.
+statement error 42704
+CREATE AGGREGATE a(no_such_type) (KERNEL = 'int32_sum')
+
+# ---- errors: KERNEL is the whole aggregate ---------------------------------------------------------
+
+statement error 42P13
+CREATE AGGREGATE a(i32) (KERNEL = 'int32_sum', SFUNC = int4pl)
+
+statement error 42P13
+CREATE AGGREGATE a(i32) (STYPE = i64, KERNEL = 'int32_sum')
+
+statement error 42P13
+CREATE AGGREGATE a(i32) (KERNEL = 'int32_sum', FINALFUNC = f)
+
+statement error 42P13
+CREATE AGGREGATE a(i32) (KERNEL = 'int32_sum', INITCOND = '0')
+
+statement error 42P13
+CREATE AGGREGATE a(i32) (KERNEL = 'int32_sum', COMBINEFUNC = f)
+
+statement error 42P13
+CREATE AGGREGATE a(i32) (KERNEL = 'int32_sum', MSFUNC = f, MINVFUNC = g, MSTYPE = i64)
+
+statement error 42P13
+CREATE AGGREGATE a(i32) (KERNEL = 'int32_sum', FINALFUNC_EXTRA)
+
+statement error 42P13
+CREATE AGGREGATE a(i32 ORDER BY i32) (KERNEL = 'int32_sum', HYPOTHETICAL)
+
+statement error 42P13
+CREATE AGGREGATE a(ORDER BY i32) (KERNEL = 'int32_sum')
+
+# The attribute without its value, and name() (CREATE writes name(*)): 42601.
+statement error 42601
+CREATE AGGREGATE a(i32) (KERNEL)
+
+statement error 42601
+CREATE AGGREGATE a() (KERNEL = 'star_count')
+
+# A parameter the API does not have (PostgreSQL's options jed does not build): 0A000.
+statement error 0A000
+CREATE AGGREGATE a(i32) (KERNEL = 'int32_sum', PARALLEL = safe)
+
+# ---- errors: the name -----------------------------------------------------------------------------
+
+# One aggregate per name and argument types, one kind per name: 42723.
+statement error 42723
+CREATE AGGREGATE tsum(i32) (KERNEL = 'int32_sum')
+
+statement error 42723
+CREATE AGGREGATE tcount("any") (KERNEL = 'any_count')
+
+statement error 42723
+CREATE AGGREGATE abs(i32) (KERNEL = 'int32_sum')
+
+statement error 42723
+CREATE FUNCTION tsum(i32) RETURNS i64 LANGUAGE internal AS 'int32_abs'
+
+# OR REPLACE is not built for any CREATE AGGREGATE: 0A000.
+statement error 0A000
+CREATE OR REPLACE AGGREGATE tsum(i32) (KERNEL = 'int32_sum')
+
+# ---- DROP AGGREGATE and dependencies --------------------------------------------------------------
+
+statement ok
+CREATE VIEW v AS SELECT g, tsum(y) AS s, tgather(s ORDER BY s) AS ss FROM t GROUP BY g
+
+query TTT nosort
+SELECT g, s, ss FROM v ORDER BY g
+----
+1
+9223372036854775814
+{a,b}
+2
+-6
+{a,c,NULL}
+
+# A view uses it: 2BP01; CASCADE drops the view.
+statement error 2BP01
+DROP AGGREGATE tsum(i64)
+
+statement error 2BP01
+DROP AGGREGATE tgather(anyelement)
+
+statement ok
+DROP AGGREGATE tsum(i64) CASCADE
+
+statement error 42P01
+SELECT * FROM v
+
+statement error 42883
+SELECT tsum(y) FROM t
+
+# The other overloads stay.
+query IT nosort
+SELECT tsum(x), tsum(o) FROM t
+----
+2147483651
+9223372036854775808
+
+statement ok
+DROP AGGREGATE tcount(*), tcount("any")
+
+statement error 42883
+SELECT tcount(*) FROM t
+
+statement error 42883
+DROP AGGREGATE tcount(*)
+
+statement ok
+DROP AGGREGATE IF EXISTS tcount(*), tgather(anyelement)
+
+statement error 42883
+SELECT tgather(x) FROM t
+
+# The same definition again after a drop.
+statement ok
+CREATE AGGREGATE tcount(*) (KERNEL = 'star_count')
+
+query I nosort
+SELECT tcount(*) FROM t
+----
+5
+
+query T nosort
+SELECT name || '(' || arguments || ')' FROM jed_aggregates ORDER BY name, arguments
+----
+tcount(*)
+tglue(text, text)
+tmin(anyelement)
+tspread(ord64)
+tsum(i32)
+tsum(ord64)

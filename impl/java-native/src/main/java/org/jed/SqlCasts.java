@@ -13,6 +13,7 @@ public final class SqlCasts {
         if (target.kind() == SqlType.Kind.RANGE) return SqlValue.ofRange(target, RangeInput.parse(text, target.element(), meter));
         if (target.kind() == SqlType.Kind.COMPOSITE) return CompositeValues.parse(text, target, meter);
         if (target.kind() == SqlType.Kind.ARRAY) return SqlValue.ofArray(target, ArrayInput.parse(text, target.element(), meter));
+        if (target.isHost()) return HostTypes.input(text, target, true, meter);
         if (target.kind() == SqlType.Kind.INTERVAL) return SqlValue.ofInterval(target, IntervalInput.parse(text, target.intervalFields()));
         if (target.kind() == SqlType.Kind.TIMESTAMPTZ && meter != null) return SqlValue.ofTimestamp(target, Temporal.parseTimestamp(text, true, meter.zone(), null));
         return cast(SqlValue.ofText(text), target);
@@ -29,12 +30,12 @@ public final class SqlCasts {
         SqlType from = source.type();
         if (target.kind() == SqlType.Kind.RANGE && !from.equals(target) && from != SqlType.UNKNOWN) throw new SqlException("0A000", "runtime range casts are not supported");
         if (from.containsHost() || target.containsHost()) { SqlValue converted = HostCasts.convert(source, target, meter); if (converted != null) return converted; }
-        if (!allowed(from, target)) throw SqlException.typeMismatch("cannot cast " + from + " to " + target);
+        if (!allowed(from, target)) throw missing(from, target);
         if (source.isNull()) return SqlValue.nullValue(target);
         if (target.kind() == SqlType.Kind.HOST || from.kind() == SqlType.Kind.HOST) {
             // A string read into a modified host use runs its typmod_apply: one operator_eval (host-types.md §2.5).
             if (target.kind() == SqlType.Kind.HOST && target.hostTypmod() >= 0 && from.kind() != SqlType.Kind.HOST && meter != null) { meter.charge(Costs.OPERATOR_EVAL); meter.guard(); }
-            return hostCast(source, target, true);
+            return hostCast(source, target, true, meter);
         }
         if (target == SqlType.JSONPATH) {
             if (from == SqlType.JSONPATH) return source;
@@ -159,19 +160,26 @@ public final class SqlCasts {
     }
 
     /** An I/O cast to or from a host type (host-types.md §5.1), or between two uses of one. */
-    static SqlValue hostCast(SqlValue source, SqlType target, boolean explicit) {
+    static SqlValue hostCast(SqlValue source, SqlType target, boolean explicit, CostMeter meter) {
         SqlType from = source.type();
         if (source.isNull()) return SqlValue.nullValue(target);
         if (target.kind() == SqlType.Kind.HOST) {
             if (from.kind() == SqlType.Kind.HOST) return HostTypes.coerce(source, target, explicit);
-            return HostTypes.input(from.kind() == SqlType.Kind.BPCHAR ? Bpchar.strip(source.asText()) : source.asText(), target, explicit);
+            return HostTypes.input(from.kind() == SqlType.Kind.BPCHAR ? Bpchar.strip(source.asText()) : source.asText(), target, explicit, meter);
         }
+        if (from.hostType().codec() == SqlType.TIMESTAMPTZ) return cast(source.codecValue(), target, meter);
         String text = HostTypes.output(source);
         if (target.kind() == SqlType.Kind.BPCHAR) return SqlValue.ofBpcharStored(target, Bpchar.explicit(text, target.maxLength()));
         if (target.maxLength() >= 0 && SqlText.length(text) > target.maxLength()) text = text.substring(0, text.offsetByCodePoints(0, target.maxLength()));
         return SqlValue.ofText(target, text);
     }
 
+    /** A varchar(n) assignment: 22001 unless every excess code point is a space. */
+    private static void varcharAssignment(String text, SqlType target) {
+        if (SqlText.length(text) <= target.maxLength()) return;
+        int cut = text.offsetByCodePoints(0, target.maxLength());
+        for (int i = cut; i < text.length(); i++) if (text.charAt(i) != ' ') throw new SqlException("22001", "value too long for " + target);
+    }
     /** An assignment cast: a char(n) target (also as a composite field or array element) pads or traps 22001 (bpchar.md §3). */
     static SqlValue assign(SqlValue source, SqlType target, CostMeter meter) {
         if (source.isNull()) return cast(source, target, meter);
@@ -190,7 +198,7 @@ public final class SqlCasts {
         if (target.kind() == SqlType.Kind.HOST && (source.type().kind() == SqlType.Kind.HOST || source.type().isString())) {
             // A store's typmod_apply call charges one operator_eval (host-types.md §2.5).
             if (target.hostTypmod() >= 0 && meter != null) { meter.charge(Costs.OPERATOR_EVAL); meter.guard(); }
-            return hostCast(source, target, false);
+            return hostCast(source, target, false, meter);
         }
         if (target.kind() == SqlType.Kind.ARRAY && source.type().kind() == SqlType.Kind.ARRAY && target.element().kind() == SqlType.Kind.HOST && target.element().hostTypmod() >= 0) {
             SqlArray array = source.asArray();
@@ -198,6 +206,11 @@ public final class SqlCasts {
             for (SqlValue element : array.elements()) elements.add(assign(element, target.element(), meter));
             return SqlValue.ofArray(target, new SqlArray(array.dims(), array.lowerBounds(), elements));
         }
+        if (target.kind() == SqlType.Kind.TEXT && target.maxLength() >= 0 && source.type().isString())
+            varcharAssignment(source.asText(), target);
+        if (target.kind() == SqlType.Kind.ARRAY && source.type().kind() == SqlType.Kind.ARRAY
+                && target.element().kind() == SqlType.Kind.TEXT && target.element().maxLength() >= 0 && source.type().element().isString())
+            for (var element : source.asArray().elements()) if (!element.isNull()) varcharAssignment(element.asText(), target.element());
         if (target.kind() == SqlType.Kind.BPCHAR && source.type().isString())
             return SqlValue.ofBpcharStored(target, Bpchar.assign(source.asText(), target.maxLength(), target));
         if (target.isComposite() && source.type().isComposite() && hasBpchar(target)) {
@@ -218,6 +231,13 @@ public final class SqlCasts {
         if (type.kind() == SqlType.Kind.ARRAY) return hasBpchar(type.element());
         if (type.isComposite()) return type.fields().stream().anyMatch(field -> hasBpchar(field.type()));
         return false;
+    }
+
+    static SqlException missing(SqlType from, SqlType to) {
+        if (from.kind() == SqlType.Kind.ARRAY && to.kind() == SqlType.Kind.ARRAY) return missing(from.element(), to.element());
+        boolean unsupported = from == SqlType.JSONB && (to.isNumeric() || to == SqlType.BOOLEAN)
+            || from == SqlType.BYTEA && to.isInteger() || from.isInteger() && to == SqlType.BYTEA;
+        return new SqlException(unsupported ? "0A000" : "42846", "cannot cast type " + from + " to " + to);
     }
 
     public static boolean allowed(SqlType from, SqlType to) {

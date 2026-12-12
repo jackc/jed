@@ -204,7 +204,7 @@ module JedNative
         # a bpchar subject keeps its padding (bpcharregexeq); a bpchar pattern is stripped (bpchar.md §7)
         args[0] = Expression.new(kind: :cast, type: 'bpchar', args: [args[0]]) if args[0].type == 'bpchar'
         args[1] = Expression.new(kind: :cast, type: 'text', args: [args[1]]) if args[1].type == 'bpchar'
-        raise Error.new('42804', 'regular expression operands must be text') unless args.all? { |arg| %w[text bpchar unknown null].include?(arg.type) }
+        raise Error.new('42883', 'regular expression operands must be text') unless args.all? { |arg| %w[text bpchar unknown null].include?(arg.type) }
         if similar && args[1].kind == :call && args[1].args.all? { |arg| arg.kind == :literal && arg.value.is_a?(String) }
           # A constant pattern and escape translate now, so a translation
           # error surfaces at resolve and the pattern precompiles.
@@ -255,7 +255,12 @@ module JedNative
       pattern = expression.args[1]
       options = name == 'substring_regex' ? nil : expression.args[RegexFunctions::FLAGS_INDEX.fetch(name, 2)]
       if pattern&.kind == :literal && pattern.value && (!options || options.kind == :literal && options.value)
-        program = (@regex_programs ||= {}.compare_by_identity)[node] ||= RegexFunctions.compile(name, pattern.value, options&.value || '')
+        begin
+          program = (@regex_programs ||= {}.compare_by_identity)[node] ||= RegexFunctions.compile(name, pattern.value, options&.value || '')
+        rescue Error => error
+          # A strict call may never run. Recompile a bad pattern at first use.
+          raise unless error.sqlstate == '2201B'
+        end
       end
       expression.kind = :regex_function
       expression.value = name

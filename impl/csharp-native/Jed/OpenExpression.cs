@@ -2,8 +2,7 @@ namespace Jed;
 
 internal static class OpenExpression
 {
-    // array.md §1: flat ARRAY[…] elements unify by COALESCE's rule, where a float never meets an integer
-    // or decimal literal; two record elements whose fields do not unify are a 42804 element mismatch.
+    // Flat array elements unify by the common-type rule. Incompatible record elements are a 42804 mismatch.
     private static Resolved[] FlatUnify(Expression[] args, bool nested)
     {
         try { return Jed.Resolve.Unify(args, adaptFloatLiterals: nested, commonSite: true); }
@@ -33,9 +32,7 @@ internal static class OpenExpression
                 {
                     if (explicitCast)
                     {
-                        if (!Jed.Resolve.CanCast(values[i].Type, target)) throw target.IsHost || values[i].Type.IsHost || target.Kind is SqlKind.Uuid or SqlKind.Bytea
-                            ? new SqlException(SqlStates.DatatypeMismatch, $"cannot cast {values[i].Type.Name()} to {target.Name()}")
-                            : new SqlException(SqlStates.CannotCoerce, "array element cast is not supported");
+                        if (!Jed.Resolve.CanCast(values[i].Type, target)) throw new SqlException(SqlStates.CannotCoerce, $"cannot cast type {values[i].Type.Name()} to {target.Name()}");
                     }
                     else _ = Jed.Resolve.Common(values[i].Type, target);
                     values[i] = new("promote", target, default, [values[i]]);

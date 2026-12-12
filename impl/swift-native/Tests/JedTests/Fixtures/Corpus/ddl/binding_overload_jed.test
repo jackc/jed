@@ -1,0 +1,76 @@
+# The built-in still wins an exact tie. DROP FUNCTION can only remove a
+# catalog definition. An exact i32 overload can displace a *coerced* decimal
+# call even if the stored expression had no external dependencies at all.
+# requires: ddl.create_function, ddl.create_operator, ddl.create_table, ddl.alter_table, ddl.check, ddl.generated_column, ddl.generated_column_virtual, ddl.primary_key, ddl.secondary_index, ddl.unique, ddl.index_expr, ddl.reindex, dml.insert, dml.insert_column_list, query.select, query.where_eq, query.select_no_from, expr.numeric_transcendental, func.arg_coercion, cast.explicit, types.decimal, types.i32, types.i64, types.text
+
+statement error 42883
+DROP FUNCTION sqrt(decimal)
+
+statement error 2BP01
+DROP OPERATOR + (i32, i32)
+
+statement ok
+CREATE OR REPLACE FUNCTION sqrt(decimal) RETURNS decimal LANGUAGE internal AS 'decimal_abs'
+
+query B nosort
+SELECT sqrt(4::decimal) = 2
+----
+true
+
+statement ok
+DROP FUNCTION sqrt(decimal)
+
+statement ok
+CREATE TABLE numbers (
+  id i32 PRIMARY KEY, v i32, other i32,
+  g decimal GENERATED ALWAYS AS (sqrt(v)) STORED,
+  projected decimal GENERATED ALWAYS AS (sqrt(v)) VIRTUAL,
+  CHECK (sqrt(v) > 0)
+)
+
+statement ok
+INSERT INTO numbers (id, v) VALUES (1, 4)
+
+statement ok
+CREATE UNIQUE INDEX sq ON numbers ((sqrt(v)::text))
+
+query B nosort
+SELECT sqrt(v) = 2 FROM numbers
+----
+true
+
+statement ok
+CREATE FUNCTION sqrt(i32) RETURNS i32 LANGUAGE internal AS 'int32_neg'
+
+query BB nosort
+SELECT sqrt(v) = -4, sqrt(v::decimal) = 2 FROM numbers
+----
+true
+true
+
+statement error 23505
+INSERT INTO numbers (id, v) VALUES (2, 4)
+
+# Revalidating an unrelated check or rewriting a stored result type
+# preserves the input call. The virtual expression was built-in only.
+statement ok
+ALTER TABLE numbers ALTER COLUMN other TYPE i64
+
+statement ok
+ALTER TABLE numbers ALTER COLUMN g TYPE decimal(12,2)
+
+statement ok
+INSERT INTO numbers (id, v) VALUES (3, 9)
+
+query BBB nosort
+SELECT sqrt(v) = -9, g = 3, projected = 3 FROM numbers WHERE id = 3
+----
+true
+true
+true
+
+statement ok
+REINDEX INDEX sq
+
+statement error 23505
+INSERT INTO numbers (id, v) VALUES (2, 4)

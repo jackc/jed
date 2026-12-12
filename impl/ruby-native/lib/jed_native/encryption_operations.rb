@@ -96,14 +96,18 @@ module JedNative
 
     private
 
-    # The committed snapshot with every value materialized and every physical tree dropped, so the
-    # from-scratch writer rebuilds each tree at the target capacity.
+    # The ordered trees are rebuilt at the new capacity. GiST preserves
+    # the edit history encoded by its existing shape (gist.md §4.1).
     def rebuilt_snapshot
       tables = @snapshot.fetch(:tables, []).map do |table|
         entries = @codec.table_entries(table).map do |key, row|
           [key, row.map { |value| value.is_a?(StoredValue) ? value.resolve : value }]
         end
-        indexes = table.fetch(:indexes, []).map { |index| index.reject { |key, _| %i[physical_tree physical_gist tree_profile gist_profile].include?(key) } }
+        indexes = table.fetch(:indexes, []).map do |index|
+          next index.except(:physical_tree, :tree_profile) unless index[:kind] == 'gist'
+          tree = index[:physical_gist] || index.dig(:gist_profile, :tree)
+          tree ? index.merge(physical_gist: tree) : index
+        end
         table.reject { |key, _| %i[physical_tree tree_profile].include?(key) }
              .merge(rows: entries.map(&:last), storage_keys: entries.map(&:first), indexes: indexes,
                     row_count: entries.length)
@@ -117,7 +121,7 @@ module JedNative
       writer.set_types(state.fetch(:types, []))
       image = begin
         writer.build_pages(state[:types] || [], state[:sequences] || [], state[:tables], @page_size,
-                           state[:collations] || [], views: state[:views] || [], txid: @meta[:txid] + 1)
+                           state[:collations] || [], definitions: state.fetch(:definitions, []), views: state[:views] || [], txid: @meta[:txid] + 1)
       rescue NotImplementedError => error
         raise Error.new('0A000', error.message)
       rescue Error

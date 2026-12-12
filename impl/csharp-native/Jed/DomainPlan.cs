@@ -10,6 +10,8 @@ internal sealed class DomainPlan
     [ThreadStatic] private static int nesting;
 
     private string? name;
+    private CollationDerivation? declared;
+    internal CollationDerivation? DeclaredCollation => declared ?? element?.DeclaredCollation;
     private bool notNull;
     private DomainPlan? structure;
     private (string Name, Resolved? Check)[] checks = [];
@@ -43,13 +45,20 @@ internal sealed class DomainPlan
             var plan = new DomainPlan
             {
                 name = direct.Name,
+                declared = levels[0].Collation is { } collation ? new(collation,
+                    Table: collation == "C" ? null : context?.Unicode?.Resolve(collation)) : null,
                 notNull = levels.Any(level => level.NotNullName is not null),
                 structure = For(type, innermost.Base.Domain, catalog, context, walk + 1)
             };
             var compiled = new List<(string, Resolved?)>();
             for (var i = levels.Count - 1; i >= 0; i--)
                 foreach (var check in levels[i].Checks.OrderBy(check => check.Name, Utf8NameComparer.Instance))
-                    compiled.Add((check.Name, Compile(check.Expression, type, catalog, context)));
+                {
+                    HostDependencies.Verify(check.HostDependencies, context?.Environment ?? catalog.BoundEnvironment);
+                    var expression = Compile(check.Expression, type, catalog, context);
+                    if (expression is not null) HostDependencies.VerifyResolved(check.HostDependencies, expression);
+                    compiled.Add((check.Name, expression));
+                }
             plan.checks = compiled.ToArray();
             return plan;
         }

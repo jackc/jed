@@ -1,11 +1,14 @@
 # Native Java experiment
 
-An independent, handwritten Java core targeting the supported-core specification
-at `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, format v75 (refreshed 2026-12-01 and 2026-12-08
-from `3e5962f9a`, format v53; see [PROGRESS.md](PROGRESS.md)). The stable SQL
-inventories and all 14 acceptance gates pass at that revision on one source. It remains opt-in;
-promotion and production packaging require separate
-decisions. No normal test, benchmark, setup or CI task depends on Java.
+This independent, handwritten Java core targets the specification at
+`75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`, format v91. The refresh is partial.
+The Java 25 host checks cover 111 exact shared images. SQL-defined routines,
+some host registration features and host-specific planner behavior remain
+incomplete. See [current verification](VERIFICATION.md) for counts and limits.
+The last full stable acceptance was at `6788ec9b6`, format v75.
+
+Java remains experimental and opt-in. No normal test, benchmark, setup or CI
+task depends on Java.
 
 The stable target is Java 25 without preview features. Two comparison variants
 use pinned OpenJDK 28 EA24: unchanged ordinary classes, and explicit value-class

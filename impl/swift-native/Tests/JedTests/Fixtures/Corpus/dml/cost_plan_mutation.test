@@ -253,8 +253,9 @@ GiST bound: using g_span; touched=2
 36
 
 # g_span gathers the three overlapping spans (ids 1, 2, 5), each point-fetched (3 index_fetch of 32);
-# the residual keeps ids 1 and 5.
-# cost: 116
+# the residual keeps ids 1 and 5. Add seven to the 116 scan units for the two
+# GiST removals (two root visits, two descent charges and three leaf visits).
+# cost: 123
 statement ok
 DELETE FROM g WHERE tags @> ARRAY[1] AND span && i32range(3, 4)
 

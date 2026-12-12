@@ -32,7 +32,7 @@ internal struct BaseScanPlan {
                 let input = query.plan.columns[0].type?.type
                 let numeric: Bool
                 if case .scalar(let a) = type.type, case .scalar(let b) = input {
-                    numeric = (a.integerWidth != nil || a == .decimal) && (b.integerWidth != nil || b == .decimal)
+                    numeric = IntervalPlan.floatPair(a, b) || (a.integerWidth != nil || a == .decimal) && (b.integerWidth != nil || b == .decimal)
                 } else { numeric = false }
                 if (input == nil || input == type.type || numeric),
                    (query.type?.collation?.description ?? "C") == (type.collation?.description ?? "C"),
@@ -56,7 +56,7 @@ internal struct BaseScanPlan {
                (comparison.collation?.description ?? "C") != (types[index].collation?.description ?? "C") { return }
             let compatible = source.type == nil || source.type?.type == types[index].type || {
                 if case .scalar(let a) = source.type?.type, case .scalar(let b) = types[index].type {
-                    return a.integerWidth != nil && b.integerWidth != nil || Self.promotedOuter(source, key: types[index])
+                    return a.integerWidth != nil && b.integerWidth != nil || IntervalPlan.floatPair(a, b) || Self.promotedOuter(source, key: types[index])
                 }
                 return false
             }()
@@ -108,8 +108,8 @@ internal struct BaseScanPlan {
                 guard target.admits(number) else { continue }; value = .integer(number)
             } else if types[column].type == .scalar(.decimal), case .integer(let number) = input { value = .decimal(SQLDecimal(number)) }
             else { value = input }
-            guard case .probe = IntervalPlan.useProbe(value, operation: "=", type: types[column]) else { continue }
-            let key = try KeyEncoding.encode(value, type: types[column], collatedKey: context.collatedKey)
+            guard case .probe(let probe, _) = IntervalPlan.useProbe(value, operation: "=", type: types[column]) else { continue }
+            let key = try KeyEncoding.encode(probe, type: types[column], collatedKey: context.collatedKey)
             if let lower = clip.lower, key.lexicographicallyPrecedes(lower.key) || key == lower.key && !lower.inclusive { continue }
             if let upper = clip.upper, upper.key.lexicographicallyPrecedes(key) || key == upper.key && !upper.inclusive { continue }
             points.insert(key)

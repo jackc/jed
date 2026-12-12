@@ -78,7 +78,7 @@ final class NumericPairs {
         for (int i = 0; i < 3; i++) {
             SqlType type = arguments.get(i).type();
             if (origins.get(i).equals("unknown")) continue;
-            if (floating && !type.isFloat() && !origins.get(i).equals("integer_literal") && !origins.get(i).equals("decimal_literal")) throw missing("width_bucket");
+            if (floating && type.isNumeric()) arguments.set(i, ScalarPlan.widenFloat(arguments.get(i)));
             if (!type.isFloat() && !type.isInteger() && type.kind() != SqlType.Kind.DECIMAL) throw missing("width_bucket");
         }
         if (!arguments.get(3).type().isInteger() && !origins.get(3).equals("unknown")) throw missing("width_bucket");

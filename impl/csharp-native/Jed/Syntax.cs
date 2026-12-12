@@ -246,8 +246,17 @@ internal sealed partial class Parser
             {
                 var operand = Expr(op == "not" ? 30 : 70);
                 nesting--;
-                left = Node(op == "-" ? "neg" : op == "+" ? "pos" : "not", "", operand);
+                left = op == "-" && operand.Op is "integer" or "decimal"
+                    ? Node(operand.Op, operand.Text.StartsWith('-') ? operand.Text[1..] : "-" + operand.Text)
+                    : Node(op == "-" ? "neg" : op == "+" ? "pos" : "not", "", operand);
             }
+        }
+        else if (token.Kind == TokenKind.Symbol && Lexer.PrefixOperator(token.Text))
+        {
+            var symbol = Take().Text;
+            nesting++; Depth(nesting);
+            left = Node("prefix", symbol, Expr(46));
+            nesting--;
         }
         else if (Eat("exists"))
         {
@@ -341,6 +350,7 @@ internal sealed partial class Parser
                 }
                 nesting--;
                 if (name is "coalesce" or "greatest" or "least" && (args.Count == 0 || distinctArgument || aggregateOrder is not null || args.Any(argument => argument.Op is "named" or "variadic") || Is("over") || Is("filter") || Is("within"))) throw Errors.Syntax("invalid conditional expression syntax");
+                if (args.Count > 1 && args.Any(argument => argument.Op == "star")) throw Errors.Syntax("star must be the only argument");
                 if (distinctArgument && (args.Count == 0 || args.Any(a => a.Op == "star"))) throw Errors.Syntax("DISTINCT requires an expression");
                 left = Node(name == "row" ? "row" : distinctArgument ? "call_distinct" : "call", name, args.ToArray()) with { AggregateOrder = aggregateOrder };
                 if (Eat("within")) { if (distinctArgument || aggregateOrder is not null) throw Errors.Syntax("invalid ordered-set aggregate decoration"); Expect("group"); Expect("("); Expect("order"); Expect("by"); left = left with { Op = "ordered_aggregate", AggregateOrder = OrderItems() }; Expect(")"); }
@@ -453,8 +463,9 @@ internal sealed partial class Parser
             {
                 "or" => 10, "and" => 20,
                 "~" or "~*" or "!~" or "!~*" => 40,
-                "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" or "@>" or "<@" or "&&" or "-|-" or "<<" or ">>" or "<<=" or ">>=" or "&<" or "&>" or "?" or "?|" or "?&" or "@?" or "@@" => 40,
+                "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" or "@>" or "<@" or "&&" or "-|-" or "<<" or ">>" or "&<" or "&>" or "?" or "?|" or "?&" or "@?" or "@@" => 40,
                 "->" or "->>" or "#>" or "#>>" or "#-" => 45,
+                _ when Lexer.GenericOperator(token.Text) && token.Text != "^" => 45,
                 "||" => 45, "+" or "-" => 50, "*" or "/" or "%" => 60, "^" => 65,
                 _ => -1
             } : -1;
@@ -581,7 +592,21 @@ internal sealed partial class Parser
         if (!quoted && TimeName(name)) name = ZoneSuffix(name);
         if (!quoted && (name == "timetz" || name.StartsWith("timetz(", StringComparison.Ordinal))) throw TimeZoneUnsupported();
         if (name.StartsWith("interval", StringComparison.Ordinal)) name = IntervalQualifier(name);
-        while (Eat("[")) { if (token.Kind == TokenKind.Integer) Take(); Expect("]"); if (!name.EndsWith("[]", StringComparison.Ordinal)) name += "[]"; }
+        // array.md §1: bounds are syntactic. ARRAY admits a single explicit
+        // size, while bracket notation permits repeated, omitted dimensions.
+        var arrayKeyword = Eat("array");
+        var array = arrayKeyword;
+        while (Eat("["))
+        {
+            if (arrayKeyword || !Is("]"))
+            {
+                if (token.Kind != TokenKind.Integer || !int.TryParse(Take().Text, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out _)) throw Errors.Syntax("invalid array bound");
+            }
+            Expect("]"); array = true;
+            if (arrayKeyword) break;
+        }
+        if (array) name += "[]";
         return name;
     }
 }

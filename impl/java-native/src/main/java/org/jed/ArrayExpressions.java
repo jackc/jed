@@ -11,7 +11,10 @@ final class ArrayExpressions {
         return syntax.values().stream().allMatch(value -> value instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null") || value instanceof SqlParser.ArrayConstructor array && needsContext(array));
     }
     static ScalarPlan.Expression constructor(SqlParser.ArrayConstructor syntax, SqlType context, ScalarPlan.Resolver resolver) {
-        if (syntax.query() != null) throw new SqlException("0A000", "array subquery is not connected yet");
+        if (syntax.query() != null) {
+            if (resolver.environment() == null) throw new SqlException("0A000", "array subquery requires a query scope");
+            return resolver.environment().subquery(syntax, syntax.query(), false, resolver);
+        }
         SqlType hint = context != null && context.kind() == SqlType.Kind.ARRAY ? context.element() : null;
         SqlType element = null;
         List<ScalarPlan.Expression> args = new ArrayList<>(); Boolean nested = null; SqlException pending = null;
@@ -95,7 +98,7 @@ final class ArrayExpressions {
         }
         HostRegistry.Cast elementCast = hostArrayCast(syntax, subject, resolver);
         if (elementCast != null) return quantifiedHost(syntax, subject, HostCasts.arrayCast(resolver.resolve(syntax.array(), null), elementCast, SqlType.array(subject.type())), resolver);
-        try { array = resolver.resolve(syntax.array(), subject.type() == SqlType.UNKNOWN ? null : SqlType.array(subject.type())); }
+        try { array = resolver.resolve(syntax.array(), subject.type() == SqlType.UNKNOWN || subject.type().kind() == SqlType.Kind.RECORD ? null : SqlType.array(subject.type())); }
         catch (SqlException failure) { if (failure.sqlState().equals("42804")) throw new SqlException("42883", "quantified comparison element types are incompatible"); throw failure; }
         if (syntax.array() instanceof SqlParser.Parameter && subject.type() != SqlType.UNKNOWN && (array.type() == SqlType.UNKNOWN || array.type() == SqlType.TEXT)) {
             ScalarPlan.Expression original = array; SqlType target = SqlType.array(subject.type());
@@ -105,8 +108,12 @@ final class ArrayExpressions {
         if (array.type().kind() != SqlType.Kind.ARRAY) throw new SqlException("42809", "quantified comparison requires array operand");
         // An anonymous record against composite elements is compared field by field, never converted (gin.md §4.6).
         boolean record = subject.type().kind() == SqlType.Kind.RECORD && array.type().element().isComposite();
-        if (!record) subject = resolver.resolve(syntax.subject(), array.type().element());
-        try { if (subject.type() != SqlType.UNKNOWN && !(syntax.array() instanceof SqlParser.Parameter)) array = resolver.resolve(syntax.array(), SqlType.array(subject.type())); }
+        if (record) CompositeExpressions.comparisonRow(syntax.subject(), subject.type(), array.type().element(), false);
+        if (!record) {
+            SqlType element = array.type().element();
+            subject = resolver.resolve(syntax.subject(), element.isFloat() && ScalarPlan.numericLiteral(syntax.subject()) ? SqlType.F64 : element);
+        }
+        try { if (!record && subject.type() != SqlType.UNKNOWN && !(syntax.array() instanceof SqlParser.Parameter)) array = resolver.resolve(syntax.array(), SqlType.array(subject.type())); }
         catch (SqlException failure) { if (failure.sqlState().equals("42804")) throw new SqlException("42883", "quantified comparison element types are incompatible"); throw failure; }
         return quantifiedHost(syntax, subject, array, resolver);
     }

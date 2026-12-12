@@ -91,10 +91,10 @@ internal static partial class StatementExecution
                         throw new SqlException(SqlStates.ObjectNotInPrerequisiteState, $"column \"{column.Name}\" of relation \"{table.Name}\" is not a generated column");
                     if (column.Virtual && (table.Checks ?? []).Length != 0)
                         throw new SqlException(SqlStates.FeatureNotSupported, "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints");
-                    ValidateGeneration(pending.Catalog, table, ordinal, action.Expression!, meter);
+                    var pins = ValidateGeneration(pending.Catalog, table, ordinal, action.Expression!, meter);
                     if (!column.Virtual && pending.Catalog.Tables.Any(child => (child.ForeignKeys ?? []).Any(foreign => foreign.Parent == table.Name && foreign.ParentColumns.Contains(ordinal))))
                         throw Errors.Unsupported("SET EXPRESSION on a stored column a foreign key references");
-                    columns[ordinal] = column with { Generated = action.Text! }; table = table with { Columns = columns };
+                    columns[ordinal] = column with { Generated = action.Text!, GeneratedDependencies = pins }; table = table with { Columns = columns };
                     if (column.Virtual) { validate |= column.NotNull; break; }
                     var generation = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(action.Expression!, pending.Catalog, meter.Temporal), Columns(table)), column.Type.Type);
                     rowSteps.Add(new("set", ordinal, Added: columns[ordinal], Expression: generation));
@@ -107,7 +107,7 @@ internal static partial class StatementExecution
                         throw new SqlException(SqlStates.ObjectNotInPrerequisiteState, $"column \"{columns[ordinal].Name}\" of relation \"{table.Name}\" is not a generated column");
                     }
                     if (columns[ordinal].Virtual) throw new SqlException(SqlStates.FeatureNotSupported, "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns");
-                    columns[ordinal] = columns[ordinal] with { Generated = null }; table = table with { Columns = columns }; break;
+                    columns[ordinal] = columns[ordinal] with { Generated = null, GeneratedDependencies = null }; table = table with { Columns = columns }; break;
                 case "default": if (columns[ordinal].Identity) throw Errors.Syntax("identity column default is owned"); columns[ordinal] = WithDefault(columns[ordinal], action.Expression, action.Text, meter, pending.Catalog); table = table with { Columns = columns }; break;
                 case "drop_default": if (columns[ordinal].Identity) throw Errors.Syntax("identity column default is owned"); columns[ordinal] = columns[ordinal] with { Default = null, DefaultExpression = null }; table = table with { Columns = columns }; break;
                 case "nullable":
@@ -162,7 +162,7 @@ internal static partial class StatementExecution
                         // generated-columns.md §4.1: backfill each existing row; a column added
                         // earlier in this statement is not readable this slice.
                         var widened = table with { Columns = [.. columns, column] };
-                        ValidateGeneration(pending.Catalog, widened, columns.Length, generatedSyntax, meter);
+                        column = column with { GeneratedDependencies = ValidateGeneration(pending.Catalog, widened, columns.Length, generatedSyntax, meter) };
                         // §6.1: a virtual column's slot is NULL; a stored one is computed per row.
                         if (!column.Virtual) generation = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(generatedSyntax, pending.Catalog, meter.Temporal), Columns(widened)), column.Type.Type);
                     }
@@ -245,7 +245,14 @@ internal static partial class StatementExecution
                     }
                     var expression = action.Expression is null ? null : Resolve.Expr(Resolve.Bind(Resolve.BindTypes(action.Expression, pending.Catalog, meter.Temporal), Columns(table)));
                     expression ??= new("column", columns[ordinal].Type.Type, default, [], Slot: ordinal);
-                    rowSteps.Add(new("type", ordinal, Type: type, Expression: new Resolved("cast", type.Type, default, [expression], Target: type)));
+                    // alter.md §3.3: use the explicit base conversion, then check length
+                    // by assignment unless the author supplied USING.
+                    var checkLength = action.Expression is null && type.Length is not null;
+                    var conversion = checkLength ? type with { Length = null } : type;
+                    if (!checkLength || expression.Type != type.Type)
+                        expression = new("cast", type.Type, default, [expression], Target: conversion);
+                    if (checkLength) expression = new("assign_coerce", type.Type, default, [expression], Target: type);
+                    rowSteps.Add(new("type", ordinal, Type: type, Expression: expression));
                     var changedColumn = columns[ordinal] with { Type = type, IntervalFields = type.IntervalFields };
                     if (!CollationRules.Collatable(type.Type)) changedColumn = changedColumn with { Collation = null, CollationData = null, CollationSkew = false };
                     else if (!CollationRules.Collatable(columns[ordinal].Type.Type)) changedColumn = ColumnCollation(pending, changedColumn, null, meter);
@@ -258,12 +265,13 @@ internal static partial class StatementExecution
                             ? converted.ToString() : "'" + converted.ToString().Replace("'", "''", StringComparison.Ordinal) + "'";
                         changedColumn = changedColumn with { Default = null, DefaultExpression = literal };
                     }
-                    else if (changedColumn.Default is { } constant2) changedColumn = changedColumn with { Default = Evaluate.Expr(new("cast", type.Type, default, [new Resolved("constant", constant2.Type, constant2, [])], Target: type), meter) };
+                    else if (changedColumn.Default is { } constant2) changedColumn = changedColumn with { Default = Evaluate.Expr(new("cast", type.Type, default, [new Resolved("constant", constant2.Type, constant2, [])], Target: conversion), meter) };
                     if (changedColumn.DefaultExpression is { } defaultText)
                     {
                         _ = StoredExpression(defaultText);
                         // alter.md §2.4: the converted default is stored canonically.
-                        var (castExpression, castText) = Parser.CanonicalExpression("CAST ( " + defaultText + " AS " + action.Name + " )");
+                        var defaultType = checkLength ? type.Type.Name() : action.Name;
+                        var (castExpression, castText) = Parser.CanonicalExpression("CAST ( " + defaultText + " AS " + defaultType + " )");
                         changedColumn = WithDefault(changedColumn, castExpression, castText, meter, pending.Catalog);
                     }
                     columns[ordinal] = changedColumn; table = table with { Columns = columns };
@@ -384,6 +392,47 @@ internal static partial class StatementExecution
             }
         if (rowSteps.Any(step => step.Operation == "type"))
         {
+            table = table with { Indexes = (table.Indexes ?? []).Select(index =>
+            {
+                var dependencies = new List<Resolved>();
+                var keys = index.Keys.ToArray();
+                for (var k = 0; k < keys.Length; k++)
+                {
+                    if (keys[k].Expression is not { } sql)
+                    {
+                        if (index.Kind == 2)
+                        {
+                            var type = table.Columns[keys[k].Column].Type.Type;
+                            var priorClass = keys[k].Opclass;
+                            var required = priorClass is not null && priorClass != CatalogOpclass.Resolve(priorClass.Type) ? priorClass.Name : null;
+                            var selected = CatalogOpclass.Resolve(type, required);
+                            if (required is not null && selected is null)
+                                throw new SqlException(SqlStates.UndefinedObject, "operator class unavailable for altered column");
+                            keys[k] = keys[k] with { Opclass = selected };
+                        }
+                        continue;
+                    }
+                    var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(sql), pending.Catalog, meter.Temporal), Columns(table)));
+                    ValidateIndexDependencies(resolved);
+                    if (index.Kind == 2)
+                    {
+                        if (keys[k].GistExpressionType is { } prior && prior.Type != resolved.Type)
+                            throw Errors.Unsupported("ALTER would change the type of a GiST expression key");
+                        GistBounds.ValidateType(resolved.Type);
+                        keys[k] = keys[k] with { GistExpressionType = new(resolved.Type), Opclass = CatalogOpclass.Resolve(resolved.Type, keys[k].Opclass?.Name) };
+                    }
+                    else Keyable(resolved.Type);
+                    dependencies.Add(resolved);
+                }
+                if (index.Predicate is { } predicate)
+                {
+                    var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(predicate), pending.Catalog, meter.Temporal), Columns(table)));
+                    if (!resolved.Type.IsBooleanContext()) throw Errors.Type("index predicate requires boolean");
+                    dependencies.Add(resolved);
+                }
+                dependencies.AddRange(ExclusionDependencies(table, index with { Keys = keys }));
+                return PinIndexDependencies(index with { Keys = keys }, dependencies, meter);
+            }).ToArray() };
             table = table with { Checks = (table.Checks ?? []).Select(check => check with { HostDependencies = HostDependencies.Collect(
                 [Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(check.Expression), pending.Catalog, meter.Temporal), Columns(table)))], immutable: false) }).ToArray() };
             finalTables = finalTables.Select(candidate => candidate.Name == table.Name ? table : candidate).ToArray();
@@ -469,7 +518,7 @@ internal static partial class StatementExecution
             if (rebuildExistingIndexes || removedIndexNames.Contains(index.Name) || !renamedIndexes.ContainsKey(index.Name) && !(table.Indexes ?? []).Any(current => current.Name == index.Name))
             {
                 var cleared = await database.IndexTree(index, pending, pending.Before).ClearAsync(token).ConfigureAwait(false);
-                pending.RetiredPages.UnionWith(cleared.RetiredPages); if (index.Gist is { } gist) pending.RetiredPages.UnionWith(gist.Pages); pending.IndexTrees.Remove(index.Name);
+                pending.RetiredPages.UnionWith(cleared.RetiredPages); if (index.Gist is { } gist) pending.RetiredPages.UnionWith(await gist.PagesAsync(token).ConfigureAwait(false)); pending.IndexTrees.Remove(index.Name);
             }
         foreach (var index in table.Indexes ?? [])
             if (rebuildExistingIndexes || removedIndexNames.Contains(index.Name) || !renamedIndexes.ContainsValue(index.Name) && !(original.Indexes ?? []).Any(prior => prior.Name == index.Name))

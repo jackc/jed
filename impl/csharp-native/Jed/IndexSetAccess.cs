@@ -88,7 +88,7 @@ internal sealed record IndexSetAccess(CatalogIndex Index, StorageTree Tree, Tabl
             return Arm(term);
         }
         if (term.Args.Length == 0 || !Resolve.Equivalent(term.Args[0], key)) return null;
-        if (term.Op == "quantified" && term.Args[1] is { Op: "array" } literalArray && literalArray.Type.Element != key.Type && !(key.Type.IsInteger() && literalArray.Args.All(AccessConstant.IntegerLiteralOrNull))) return null;
+        if (term.Op == "quantified" && term.Args[1] is { Op: "array" } literalArray && literalArray.Type.Element != key.Type && !(key.Type.IsFloat() && literalArray.Type.Element!.IsNumeric()) && !(key.Type.IsInteger() && literalArray.Args.All(AccessConstant.IntegerLiteralOrNull))) return null;
         IEnumerable<Resolved>? values = null;
         if (term.Op == "in_list" && term.Text != "not" && term.Args.Skip(1).All(value => value.Op == "constant")) values = term.Args.Skip(1);
         else if (term.Op == "quantified" && term.Text == "= any")
@@ -109,7 +109,7 @@ internal sealed record IndexSetAccess(CatalogIndex Index, StorageTree Tree, Tabl
             if (value.Constant.IsNull) continue;
             if (value.Type != key.Type)
             {
-                if (!AccessConstant.Point(value.Constant, key.Type, out var point, term.Op == "quantified")) return null;
+                if (!AccessConstant.Point(value.Constant, key.Type, out var point)) return null;
                 if (point is null) continue;
                 value = new("constant", key.Type, point.Value, []);
             }

@@ -1,0 +1,110 @@
+# Stored expressions bind to the catalog columns even when a FROM item swaps their names
+# (indexes.md §5, generated-columns.md §5). The two source columns run in opposite directions.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, ddl.index_partial, ddl.gist_index, ddl.gist_partial_index, ddl.generated_column_virtual, dml.insert, dml.insert_column_list, dml.insert_select, query.select, query.table_alias, query.table_column_alias, query.qualified_column, query.set_returning, query.where_eq, query.logical_connectives, query.order_by, query.limit, query.join_inner, query.join_left, query.index_expr, query.index_partial, query.index_nested_loop, query.gist_scan, query.gist_index_nested_loop, query.subquery_scalar, query.subquery_correlated, query.cross_join, query.lateral, query.derived_table, expr.arithmetic, expr.coalesce, func.casing, func.range_constructors, func.range_operators, cast.operator, types.i32, types.text, types.range
+
+statement ok
+CREATE TABLE names (id i32 PRIMARY KEY, v text, alt text)
+
+statement ok
+INSERT INTO names SELECT i, i::text, (201-i)::text FROM generate_series(1,200) s(i)
+
+query I nosort
+SELECT id FROM names AS x(id,alt,v) WHERE lower(x.v) = '1'
+----
+200
+
+statement ok
+CREATE INDEX by_name ON names (lower(v))
+
+# x.v is the unindexed third column. The index contains '1' for row 1.
+query I nosort
+SELECT id FROM names AS x(id,alt,v) WHERE lower(x.v) = '1'
+----
+200
+
+# Each instance in the self-join has its own labels and offset.
+query II nosort
+SELECT n.id, x.id FROM names n JOIN names AS x(id,alt,v) ON lower(x.v) = n.v WHERE n.id = 1
+----
+1
+200
+
+query II nosort
+SELECT n.id, x.id FROM names n JOIN names AS x(id,alt,v) ON lower(x.alt) = n.v WHERE n.id = 1
+----
+1
+1
+
+statement ok
+CREATE TABLE items (id i32 PRIMARY KEY, v i32, alt i32, r int4range, g i32 GENERATED ALWAYS AS (coalesce(v,0)) VIRTUAL)
+
+statement ok
+INSERT INTO items(id,v,alt,r) SELECT i, i, 201-i, int4range(i,i+1) FROM generate_series(1,200) s(i)
+
+query I nosort
+SELECT id FROM items AS x(id,alt,v) WHERE x.alt = 200 AND x.v = 1
+----
+200
+
+# Only row 1 belongs to these partial indexes. The query implies the predicate on
+# the exposed v, which is the catalog column alt.
+statement ok
+CREATE INDEX partial_b ON items (alt) WHERE v = 1
+
+query I nosort
+SELECT id FROM items AS x(id,alt,v) WHERE x.alt = 200 AND x.v = 1
+----
+200
+
+query I nosort
+SELECT id FROM items AS x(id,alt,v) WHERE x.v = 1 ORDER BY x.v, id LIMIT 1
+----
+200
+
+query II nosort
+SELECT n.id, x.id FROM names n LEFT JOIN items AS x(id,alt,v) ON x.v = n.id AND x.v = 1 WHERE n.id = 1
+----
+1
+200
+
+statement ok
+DROP INDEX partial_b
+
+statement ok
+CREATE INDEX partial_g ON items USING gist (r) WHERE v = 1
+
+query I nosort
+SELECT id FROM items AS x(id,alt,v) WHERE x.r && int4range(200,201) AND x.v = 1
+----
+200
+
+query II nosort
+SELECT n.id, x.id FROM items n LEFT JOIN items AS x(id,alt,v) ON x.r && n.r AND x.v = 1 WHERE n.id = 200
+----
+200
+200
+
+statement ok
+DROP INDEX partial_g
+
+# The virtual column still reads the second slot, including from an outer scope.
+query III nosort
+SELECT x.v, x.g, (SELECT x.g) FROM items AS x(k,alt,v) WHERE x.k = 200
+----
+1
+200
+200
+
+query I nosort
+SELECT y.val FROM items AS x(k,alt,v) CROSS JOIN LATERAL (SELECT x.g AS val) y WHERE x.k = 200
+----
+200
+
+# The NULL-extension guard uses the catalog primary key even when its name is hidden.
+query II nosort
+SELECT n.id, x.g FROM names n LEFT JOIN items AS x(k,alt,v) ON x.k = n.id + 199 ORDER BY n.id LIMIT 2
+----
+1
+200
+2
+NULL

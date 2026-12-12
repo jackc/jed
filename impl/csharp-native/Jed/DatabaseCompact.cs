@@ -128,7 +128,7 @@ public sealed partial class Database
                     {
                         state.LocalStore = reopened;
                         pager = new(new FileRoleStore(reopened, () => CheckRole(role)), original.Meta.PageSize, state.Options.CacheBytes, ownedCodec);
-                        committer = new(pager, original); current = new(snapshot.Catalog, original.Meta) { Encrypted = original.Encrypted };
+                        committer = new(pager, original); current = new(GistTree.Rebind(snapshot.Catalog, pager, original.Meta.PageCount), original.Meta) { Encrypted = original.Encrypted };
                         restored = true;
                     }
                     throw;
@@ -150,7 +150,7 @@ public sealed partial class Database
                     state.LocalStore = store;
                     pager = new(new FileRoleStore(store, () => CheckRole(role)), opened.Recovered.Meta.PageSize, state.Options.CacheBytes, ownedCodec);
                     committer = new(pager, opened.Recovered); committer.Adopt(opened.Recovered, stabilized: true);
-                    current = new(opened.Catalog, opened.Recovered.Meta) { Encrypted = opened.Recovered.Encrypted }; keyBlock = opened.KeyBlock;
+                    current = new(GistTree.Rebind(opened.Catalog, pager, opened.Recovered.Meta.PageCount), opened.Recovered.Meta) { Encrypted = opened.Recovered.Encrypted }; keyBlock = opened.KeyBlock;
                     state.CatalogDirty = false; retiredAt.Clear(); state.Ledger.PublishReplacement(meta);
                 }
             }

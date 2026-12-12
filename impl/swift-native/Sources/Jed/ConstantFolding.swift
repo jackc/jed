@@ -102,8 +102,10 @@ internal enum ConstantFolding {
     /// The output-size bound on a folded function call (planner.md §3.7).
     static let maximumCallBytes: Int64 = 1024
     private static func sizeAdmitted(_ expression: ResolvedExpression, _ value: SQLValue) -> Bool {
-        if case .call = expression.node { return MemorySizes.payload(value) <= maximumCallBytes }
-        return true
+        switch expression.node {
+        case .call, .binary("||", _, _, _): return MemorySizes.payload(value) <= maximumCallBytes
+        default: return true
+        }
     }
 
     /// CASE and COALESCE arm pruning (planner.md §3.7). A decimal node is
@@ -155,6 +157,9 @@ internal enum ConstantFolding {
             if let type = source.type?.type, case .scalar = type { return true }
             return source.type == nil
         case .unary(let op, _): return op == "-" || op == "+" || op == "not"
+        // The Swift tree represents scalar concatenation as a binary node.
+        // The immutable text and bytea kernels follow the function-call bound.
+        case .binary("||", _, _, let type): return type.type == .scalar(.text) || type.type == .scalar(.bytea)
         case .binary(let op, _, _, _):
             return ["+", "-", "*", "/", "%", "=", "<>", "<", "<=", ">", ">=", "and", "or"].contains(op)
         case .isNull, .distinct, .conditional, .coalesce, .extreme, .array: return true
@@ -164,10 +169,9 @@ internal enum ConstantFolding {
             if function.hostID != nil {
                 return HostScope.environment != nil && function.metadata.metadata["volatility"] == .text("immutable")
             }
-            // A built-in the catalog classifies traps = false (functions.md §15).
-            guard function.hostID == nil, function.regex == nil,
-                  !["||", "text_concat", "bytea_concat"].contains(function.name) else { return false }
-            return function.metadata.metadata["traps"] == .boolean(false)
+            // A failed immutable call stays in the plan. The movement
+            // classification (traps) is independent of folding (§3.7).
+            return function.metadata.metadata["volatility"] == .text("immutable")
         default: return false
         }
     }
@@ -227,7 +231,8 @@ internal enum ConstantFolding {
             context.scalar.hostCall = context.functions.hostCall
         }
         context.collatedKey = { try unicode.key($0, collation: $1) }
-        return try? context.evaluate(expression)
+        guard let value = try? context.evaluate(expression), context.meter.resources.scalarUsed == 0 else { return nil }
+        return value
     }
 
     /// TRUE AND x, x AND TRUE -> x; FALSE AND x -> FALSE; FALSE OR x,

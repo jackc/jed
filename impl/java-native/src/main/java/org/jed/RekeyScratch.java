@@ -47,11 +47,13 @@ final class RekeyScratch implements AutoCloseable {
                     PersistentTree.Entry entry;
                     while ((entry = cursor.next()) != null) { tree = tree.put(entry); tree = save(tree, null, null); }
                 }
-                indexes.add(index.changed(tree));
+                // A rekey changes physical pointers and tags only, retaining GiST shape and opaque bounds.
+                indexes.add(index.kind() == 2 ? new Engine.Index(index.name(), index.keys(), false, false, index.predicate(), 2,
+                    tree, index.timezoneDependencies(), index.gist(), index.hostDependencies()) : index.changed(tree));
             }
             tables.put(table.name(), table.changed(rows, table.nextRowId()).withIndexes(indexes).withStatistics(table.statistics()));
         }
-        return new Engine.Snapshot(tables, source.types(), source.views(), source.sequences(), source.version(), source.collations());
+        return new Engine.Snapshot(tables, source.types(), source.views(), source.sequences(), source.version(), source.collations()).withRoutines(source.routines());
     }
 
     private PersistentTree save(PersistentTree tree, List<SqlType> types, int[] key) throws IOException {

@@ -97,7 +97,7 @@ internal struct SystemRelationPlan {
                 }
                 guard plan.columns.count == view.columns.count else { throw JedError("XX003", "stored view output changed") }
                 for (index, column) in view.columns.enumerated() {
-                    var type = plan.columns[index].type ?? TypeDescriptor(.scalar(.text))
+                    let type = plan.columns[index].type ?? TypeDescriptor(.scalar(.text))
                     try row([.text(view.name), .text(column.name), .integer(Int64(index + 1)), Self.text(Self.typeText(type)),
                         .boolean(false), .null, optional(column.defaultText), .null, .null, .null])
                 }
@@ -131,7 +131,7 @@ internal struct SystemRelationPlan {
                     let predicate = table.indexes.first { $0.name == exclusion.index }?.predicate?.text
                     try row([.text(exclusion.name), .text(table.name), Self.text("exclude"),
                         try names(exclusion.elements.map { table.columns[$0.column].name }), optional(predicate), .null, .null,
-                        try array(exclusion.elements.map { Self.text($0.strategy == 0 ? "&&" : "=") }), .null])
+                        try array(exclusion.elements.map { Self.text($0.symbol?.description ?? ($0.strategy == 0 ? "&&" : "=")) }), .null])
                 }
             }
         case .statistics:

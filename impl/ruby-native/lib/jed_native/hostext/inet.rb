@@ -69,7 +69,8 @@ module JedNative
         end
         [%w[inet inet], %w[cidr inet], %w[inet cidr], %w[cidr cidr]].each do |left, right|
           NETWORK_OPS.each do |symbol, fn|
-            env = env.register_operator(symbol, fn, left, right)
+            reverse = { "<<" => ">>", ">>" => "<<", "<<=" => ">>=", ">>=" => "<<=", "&&" => "&&" }
+            env = env.register_operator(symbol, fn, left, right, commutator: reverse.fetch(symbol))
           end
         end
         [

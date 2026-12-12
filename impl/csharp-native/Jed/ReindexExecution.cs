@@ -64,8 +64,9 @@ internal static partial class StatementExecution
             var old = database.IndexTree(index, pending, pending.Before);
             var cleared = await old.ClearAsync(token).ConfigureAwait(false);
             pending.RetiredPages.UnionWith(cleared.RetiredPages);
-            if (index.Gist is { } gist) pending.RetiredPages.UnionWith(gist.Pages);
+            if (index.Gist is { } gist) pending.RetiredPages.UnionWith(await gist.PagesAsync(token).ConfigureAwait(false));
             pending.IndexTrees.Remove(index.Name);
+            dependencies.AddRange(ExclusionDependencies(table, index));
             var replacement = PinIndexDependencies(index, dependencies, meter);
             await BuildIndex(database, pending, table, replacement, meter, token).ConfigureAwait(false);
             rebuilt[index.Name] = replacement;

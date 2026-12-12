@@ -256,7 +256,8 @@ statement error 23503
 INSERT INTO cv VALUES ('abcd')
 
 # --- pairs jed rejects (constraints.md §6.7): PostgreSQL accepts each, through an implicit cast to
-# float or its cross-type datetime equality; jed's comparison matrix has no such equality.
+# float or its cross-type datetime equality; jed pairs only an exact equality its comparison matrix
+# defines, and an integer or decimal meets a float only through a many-to-one cast.
 
 statement error 42804
 CREATE TABLE cx1 (v i32 REFERENCES pf8)

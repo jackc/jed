@@ -128,6 +128,17 @@ public struct HostFunction: Sendable {
     public var componentID: SQLText?
     public var semanticVersion: UInt32?
     public let kernel: Kernel?
+    public private(set) var engineKernel: String?
+    internal private(set) var boundKernel: ScalarKernel?
+    /// Present only when the implementation came from this catalog. SQL
+    /// signatures use declared spelling, even for concrete builtin types.
+    internal var sqlDefinition: CatalogDefinition?
+    internal var storedArguments: [CatalogSignatureSlot] {
+        sqlDefinition?.arguments.map(CatalogSignatureSlot.spelling) ?? argumentTypes.map(CatalogSignatureSlot.init)
+    }
+    internal var storedResult: CatalogSignatureSlot {
+        sqlDefinition?.result.map(CatalogSignatureSlot.spelling) ?? CatalogSignatureSlot(resultType)
+    }
     public private(set) var batchKernel: BatchKernel?
     public let laneKernel: LaneKernel?
     public init(name: SQLText, arguments: [ScalarType], result: ScalarType, cost: Int64 = 1,
@@ -150,6 +161,14 @@ public struct HostFunction: Sendable {
         self.componentID = componentID.map { SQLText(validatedUTF8: Array($0.utf8)) }
         self.semanticVersion = semanticVersion; self.kernel = kernel; self.batchKernel = batchKernel; self.laneKernel = laneKernel
     }
+    /// Bind a named built-in scalar implementation against its generated contract.
+    public init(name: String, argumentTypes: [String], resultType: String, engineKernel: String,
+                componentID: String? = nil, semanticVersion: UInt32? = nil) {
+        self.init(name: name, argumentTypes: argumentTypes, resultType: resultType,
+                  cost: GeneratedSpec.costs.first(where: { $0.id == "operator_eval" })!.weight,
+                  volatility: .immutable, crossCore: true, componentID: componentID, semanticVersion: semanticVersion)
+        self.engineKernel = engineKernel
+    }
     internal mutating func resolveNames(_ hosts: HostRegistry) throws {
         guard let argumentNames, let resultName else { return }
         func slot(_ name: String) throws -> SQLType {
@@ -158,6 +177,7 @@ public struct HostFunction: Sendable {
         }
         argumentTypes = try argumentNames.map(slot); resultType = try slot(resultName)
         self.argumentNames = nil; self.resultName = nil
+        if let engineKernel { boundKernel = try ScalarKernel(engineKernel, function: self) }
         if let laneKernel { batchKernel = try Self.laneBatch(laneKernel, name: name, arguments: argumentTypes, result: resultType) }
     }
 
@@ -284,7 +304,8 @@ public struct EnvironmentBuilder {
     public mutating func register(_ function: HostFunction) throws {
         var function = function
         try function.resolveNames(hosts)
-        guard function.cost >= 0, (function.kernel == nil) != (function.batchKernel == nil) else {
+        let implementations = [function.kernel != nil, function.batchKernel != nil, function.boundKernel != nil]
+        guard function.cost >= 0, implementations.filter({ $0 }).count == 1 else {
             throw JedError("22023", "host function requires a nonnegative cost and exactly one kernel")
         }
         guard !hosts.aggregates.contains(where: { $0.name == function.name.description }) else {
@@ -305,10 +326,30 @@ public struct EnvironmentBuilder {
         try hosts.registerCast(source: source.lowercased(), target: target.lowercased(), function: function, context: context, functions: functions)
     }
     /// Binds a binary symbol to a registered two-argument function (host-types.md §6).
-    public mutating func registerOperator(symbol: String, function: String, left: String, right: String) throws {
-        try hosts.registerOperator(symbol: symbol, function: function, left: left.lowercased(), right: right.lowercased(), functions: functions)
+    public mutating func registerOperator(symbol: String, function: String, left: String, right: String, commutator: String? = nil) throws {
+        try hosts.registerOperator(symbol: symbol, function: function, left: left.lowercased(), right: right.lowercased(), functions: functions, commutator: commutator)
     }
-    /// Registers a type's default GiST operator class (host-types.md §7).
+    /// A prefix symbol has a separate overload set from its infix form.
+    public mutating func registerPrefixOperator(symbol: String, function: String, operand: String) throws {
+        guard SQLLexer.isOperator(symbol), symbol != "=>" else { throw JedError("42601", "invalid operator symbol") }
+        guard symbol == "-" || SQLLexer.isPrefixToken(symbol) else { throw JedError("0A000", "invalid prefix operator") }
+        guard let slot = hosts.resolveSlot(operand) else { throw JedError("42704", "unknown operand type") }
+        if symbol == "-", case .scalar(let type) = slot.type,
+           type.integerWidth != nil || [.f32, .f64, .decimal, .interval].contains(type) {
+            throw JedError("42723", "built-in negation already exists")
+        }
+        let name = try SQLText(function)
+        guard let i = functions.firstIndex(where: { $0.name == name && $0.argumentTypes == [slot.type] }) else {
+            throw JedError("42883", "prefix function does not exist")
+        }
+        guard hosts.prefixOperators[symbol]?.contains(where: { $0.arguments == [slot.type] }) != true else {
+            throw JedError("42723", "duplicate prefix operator")
+        }
+        let host = functions[i]
+        let signature = HostFunctionSignature(id: UInt64(i), name: try SQLText(symbol), arguments: [slot.type],
+            result: host.resultType, cost: host.cost, volatility: host.volatility.rawValue)
+        hosts.prefixOperators[symbol, default: []].append(signature)
+    }
     /// A host aggregate (extensibility.md §4.2.3).
     public mutating func registerAggregate(_ aggregate: HostAggregate) throws {
         var aggregate = aggregate

@@ -11,6 +11,8 @@ import Data.Word (Word8)
 import Data.Char (isDigit, isHexDigit, digitToInt, intToDigit)
 import Jed.Decimal (decFromInteger)
 import Jed.Host
+import Jed.Error (SqlError (..))
+import Jed.Temporal (dayMicros, parseTime, renderTime)
 import Jed.JsonTypes (Json (..))
 import Jed.JsonPath (renderPath)
 import qualified Jed.Utf8 as U
@@ -21,7 +23,7 @@ component :: String
 component = "jed.example/layouts"
 
 info :: HostClass -> (String -> Either (String, String) HostLane) -> (HostLane -> String) -> HostInfo
-info cls input output = HostInfo cls 'U' False 0 component 0 input output Nothing [] Nothing Nothing
+info cls input output = HostInfo cls 'U' False 0 component 0 input output Nothing [] Nothing (const True) Nothing
 
 -- Text forms ---------------------------------------------------------------------------------------
 
@@ -88,10 +90,21 @@ icaseKey = B.map (\w -> if w >= 65 && w <= 90 then w + 32 else w)
 
 -- Types --------------------------------------------------------------------------------------------
 
-tOrd16, tOrd32, tOrd64, tHex3, tHex8, tHex16, tFlag, tLabel, tIcase, tOpaque :: SqlType
+tTod :: SqlType
+tTod = tHostType "tod" ((info HcInt64 input output) {hiStoredInteger = valid})
+  where
+    valid u = u >= 0 && u <= toInteger dayMicros
+    input s = case parseTime s of
+      Left e -> Left (errCode e, errMessage e)
+      Right u -> Right (LInt (toInteger u))
+    output (LInt u) = renderTime (fromInteger u)
+    output _ = ""
+
+tOrd16, tOrd32, tOrd64, tBand64, tHex3, tHex8, tHex16, tFlag, tLabel, tIcase, tOpaque :: SqlType
 tOrd16 = tHostType "ord16" (info HcInt16 (ordIn "ord16") ordOut)
 tOrd32 = tHostType "ord32" (info HcInt32 (ordIn "ord32") ordOut)
 tOrd64 = tHostType "ord64" (info HcInt64 (ordIn "ord64") ordOut)
+tBand64 = tHostType "band64" (info HcInt64 (ordIn "band64") ordOut)
 tHex3 = tHostType "hex3" (info (HcBytes 3) (hexIn "hex3" 3) hexOut)
 tHex8 = tHostType "hex8" (info (HcBytes 8) (hexIn "hex8" 8) hexOut)
 tHex16 = tHostType "hex16" (info (HcBytes 16) (hexIn "hex16" 16) hexOut)
@@ -219,6 +232,23 @@ functions =
   , fn "ord_value" [tOrd16] tI64 (one (\v -> Right (Value tI64 (DInt (fromInteger (intOfV v))))))
   , fn "ord_value" [tOrd32] tI64 (one (\v -> Right (Value tI64 (DInt (fromInteger (intOfV v))))))
   , fn "ord_value" [tOrd64] tI64 (one (\v -> Right (Value tI64 (DInt (fromInteger (intOfV v))))))
+  , fn "band64" [tI64] tBand64 (one (\v -> Right (asInt tBand64 (intOfV v))))
+  , fn "band_has" [tBand64, tI64] tBool (two (\v q -> Right (Value tBool (DBool (intOfV v `div` 10 == intOfV q)))))
+  , fn "ord_distance" [tOrd64, tOrd64] tI64 (two (\a b -> intResult tI64 "ord_distance" (abs (intOfV a - intOfV b))))
+  , fn "ord_plus" [tOrd64, tOrd64] tOrd64 (two (\a b -> intResult tOrd64 "ord64" (intOfV a + intOfV b)))
+  , fn "ord_minus" [tOrd64, tOrd64] tOrd64 (two (\a b -> intResult tOrd64 "ord64" (intOfV a - intOfV b)))
+  , fn "ord_quot" [tOrd64, tOrd64] tOrd64 (two (\a b -> if intOfV b == 0 then Left ("22012", "division by zero")
+        else intResult tOrd64 "ord64" (intOfV a `quot` intOfV b)))
+  , fn "ord16_plus" [tOrd16, tOrd16] tOrd16 (two (\a b -> narrow tOrd16 (intOfV a + intOfV b)))
+  , fn "ord_negate" [tOrd64] tOrd64 (one (\a -> intResult tOrd64 "ord64" (negate (intOfV a))))
+  , fn "ord_magnitude" [tOrd64] tOrd64 (one (\a -> intResult tOrd64 "ord64" (abs (intOfV a))))
+  , fn "ord_from_sum" [tI64, tI64] tOrd64 (two (\a b -> intResult tOrd64 "ord64" (intOfV a + intOfV b)))
+  , fn "i64_plus" [tI64, tI64] tI64 (two (\a b -> intResult tI64 "i64" (intOfV a + intOfV b)))
+  , fn "ord_plus_restated" [tOrd64, tOrd64] tOrd64 (two (\a b -> intResult tOrd64 "ord64" (intOfV a + intOfV b)))
+  , fn "ord_neg" [tOrd64] tOrd64 (one (\a -> intResult tOrd64 "ord64" (negate (intOfV a))))
+  , fn "hex_not" [tHex8] tHex8 (one (\v -> Right (Value tHex8 (DBytes (B.map (xor 255) (bytesOfV v))))))
+  , fn "flag_is" [tFlag] tBool (one (\v -> Right (Value tBool (DBool (boolOfV v)))))
+  , fn "flag_isnt" [tFlag] tBool (one (\v -> Right (Value tBool (DBool (not (boolOfV v))))))
   , fn "ord_add" [tOrd64, tI64] tOrd64 (two (\a b -> intResult tOrd64 "ord64" (intOfV a + intOfV b)))
   , fn "hex3" [tBytea] tHex3 (one (\v -> Right (Value tHex3 (DBytes (bytesOfV v)))))
   , fn "hex8" [tBytea] tHex8 (one (\v -> Right (Value tHex8 (DBytes (bytesOfV v)))))
@@ -231,8 +261,6 @@ functions =
   , -- an integer-class value of flag: the engine's 22000 (host-types.md §2.1)
     fn "flag_from_int" [tI64] tFlag (one (\v -> Right (Value tFlag (DInt (fromInteger (intOfV v))))))
   , fn "ord_from_bool" [tBool] tOrd64 (one (\v -> Right (Value tOrd64 (DBool (boolOfV v)))))
-  , fn "bool_to_decimal" [tBool] tDecimal (one (\v -> Right (vDec (decimalOfInt (if boolOfV v then 1 else 0)))))
-  , fn "i16_to_bool" [tI16] tBool (one (\v -> Right (Value tBool (DBool (intOfV v /= 0)))))
   , fn "json_size" [tJson] tI64 (one (\v -> Right (vI64 (case vDatum v of DJson t -> U.utf8Length t; _ -> 0))))
   , fn "jsonb_count" [tJsonb] tI64 (one (\v -> Right (vI64 (case vDatum v of DJsonb (JObject ms) -> length ms; DJsonb (JArray xs) -> length xs; _ -> 0))))
   , fn "path_size" [tJsonpath] tI64 (one (\v -> Right (vI64 (case vDatum v of DJsonpath p -> U.utf8Length (renderPath p); _ -> 0))))
@@ -256,11 +284,10 @@ functions =
 casts :: [HostCast]
 casts =
   [ HostCast tI64 tOrd64 (pick "ord64" [tI64]) CcAssignment
+  , HostCast tI64 tBand64 (pick "band64" [tI64]) CcAssignment
   , HostCast tOrd64 tI64 (pick "ord_value" [tOrd64]) CcExplicit
   , HostCast tBool tFlag (pick "flag" [tBool]) CcAssignment
   , HostCast tFlag tBool (pick "flag_value" [tFlag]) CcExplicit
-  , HostCast tBool tDecimal (pick "bool_to_decimal" [tBool]) CcExplicit
-  , HostCast tI16 tBool (pick "i16_to_bool" [tI16]) CcAssignment
   , HostCast tLabel tText (pick "label_text" [tLabel]) CcImplicit
   , HostCast tI64 tStep64 (pick "step64" [tI64]) CcAssignment
   , HostCast tStep64 tI64 (pick "step_value" [tStep64]) CcExplicit
@@ -268,6 +295,11 @@ casts =
 
 operators :: [HostOp]
 operators = [HostOp "+" tOrd64 tI64 (pick "ord_add" [tOrd64, tI64])]
+  ++ [HostOp sym tOrd64 tOrd64 (pick name [tOrd64, tOrd64]) |
+      (sym, name) <- [("+", "ord_plus"), ("-", "ord_minus"), ("/", "ord_quot")]]
+  ++ [HostOp "+" tOrd16 tOrd16 (pick "ord16_plus" [tOrd16, tOrd16])]
+  ++ [HostOp sym tOrd64 tOrd64 (pick "ord_distance" [tOrd64, tOrd64]) | sym <- ["<->", "^"]]
+  ++ [HostOp sym tBand64 tI64 (pick "band_has" [tBand64, tI64]) | sym <- ["~=", "~", "~~"]]
 
 pick :: String -> [SqlType] -> HostFunc
 pick n as = head [f | f <- functions, hfName f == n, hfArgs f == as]
@@ -295,10 +327,12 @@ aggregates =
 layoutsRegistry :: HostRegistry
 layoutsRegistry =
   HostRegistry
-    { hrTypes = [tOrd16, tOrd32, tOrd64, tHex3, tHex8, tHex16, tFlag, tIcase, tOpaque, tLabel, tBounded, tStep64, tTag, tScaled]
+    { hrTypes = [tTod, tOrd16, tOrd32, tOrd64, tBand64, tHex3, tHex8, tHex16, tFlag, tIcase, tOpaque, tLabel, tBounded, tStep64, tTag, tScaled]
     , hrFuncs = functions
     , hrCasts = casts
     , hrOps = operators
+    , hrPrefixes = [("-", pick "ord_neg" [tOrd64]), ("~", pick "hex_not" [tHex8]),
+                    ("~", pick "flag_isnt" [tFlag]), ("!!", pick "flag_is" [tFlag])]
     , hrGist = []
     , hrAggs = aggregates
     }

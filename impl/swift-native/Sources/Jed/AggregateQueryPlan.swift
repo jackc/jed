@@ -237,7 +237,7 @@ internal struct AggregateQueryPlan {
                 let name = call.name.description, hypothetical = AggregateOrderedSet.hypothetical.contains(call.name.description)
                 guard hypothetical || AggregateOrderedSet.ordered.contains(name) else { throw JedError("42883", "aggregate does not exist: \(name)") }
                 guard !call.distinct else { throw JedError("42601", "DISTINCT is not allowed with ordered-set aggregates") }
-                guard !call.star, call.orderBy.isEmpty,
+                guard !call.star || name == "mode", call.orderBy.isEmpty,
                       hypothetical ? !call.arguments.isEmpty && call.arguments.count == call.withinGroup.count : call.withinGroup.count == 1 else {
                     throw JedError("42883", "aggregate does not exist: \(name)")
                 }
@@ -292,7 +292,7 @@ internal struct AggregateQueryPlan {
                 let result = ResolvedExpression(type: plan.resultType, node: .column(slot), position: position, collation: derivation)
                 resolvedCalls[occurrence] = result; return result
             }
-            if call.star && call.name.description != "count" { throw JedError("42601", "* is only valid in COUNT") }
+            if call.star && call.name.description != "count" { throw JedError("42883", "aggregate takes an argument") }
             let collector = resolver.resolveAggregate
             let rewrite = resolver.rewriteResolved
             let windowCollector = resolver.resolveWindow

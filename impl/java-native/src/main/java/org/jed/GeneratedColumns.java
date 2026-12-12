@@ -9,7 +9,7 @@ final class GeneratedColumns {
     private static final Set<String> SET_RETURNING = Set.of("generate_series", "generate_subscripts", "unnest", "regexp_matches",
         "regexp_split_to_table", "string_to_table", "json_array_elements", "json_array_elements_text", "jsonb_array_elements",
         "jsonb_array_elements_text", "json_each", "json_each_text", "jsonb_each", "jsonb_each_text", "json_object_keys",
-        "jsonb_object_keys", "jsonb_path_query", "json_populate_recordset", "jsonb_populate_recordset", "json_to_recordset", "jsonb_to_recordset");
+        "jsonb_object_keys", "jsonb_path_query", "jsonb_path_query_tz", "json_populate_recordset", "jsonb_populate_recordset", "json_to_recordset", "jsonb_to_recordset");
 
     private final ScalarPlan.Frame frame = new ScalarPlan.Frame();
     private final ScalarPlan.Expression[] expressions;
@@ -25,6 +25,8 @@ final class GeneratedColumns {
             if (!column.isGenerated() || column.isVirtual() || need != null && !need[c]) continue;
             StoredDefinitions.require(column.generated(), "generation expression of column \"" + column.name() + "\" of table \"" + table.name() + "\"");
             if (resolver == null) resolver = environment.resolver(table.rawBindings(null), frame);
+            resolver.pinned(column.generated().dependencies());
+            HostDependencies.verify(column.generated(), resolver, true);
             expressions[c] = Engine.assignment(resolver, column.generated(), column.declaredType());
             found = true;
         }
@@ -84,7 +86,7 @@ final class GeneratedColumns {
     }
 
     /** Admission of column {@code ordinal}'s generation expression against {@code table} (§2). */
-    static void admit(Engine.Table table, int ordinal, QueryEnvironment environment) {
+    static Engine.Column admit(Engine.Table table, int ordinal, QueryEnvironment environment) {
         Engine.Column column = table.columns().get(ordinal);
         SqlParser.StoredExpression expression = column.generated();
         structure(expression.expression());
@@ -99,13 +101,14 @@ final class GeneratedColumns {
             if (failure.sqlState().equals("42P17")) throw new SqlException("42P17", "generation expression is not immutable");
             throw failure;
         }
+        var deps = HostDependencies.collect(expression, resolver, true);
         if (column.isVirtual()) {
-            if (!HostDependencies.collect(expression, resolver, true).isEmpty()) throw new SqlException("0A000", "generation expression uses user-defined function");
+            if (!deps.isEmpty()) throw new SqlException("0A000", "generation expression uses user-defined function");
             if (usesUserType(expression.expression(), table, environment)) throw new SqlException("0A000", "generation expression uses user-defined type");
         }
-        if (!HostDependencies.collect(expression, resolver, true).isEmpty()) throw new SqlException("0A000", "a host function in a column generation expression is not supported yet");
         if (zones.present()) throw new SqlException("0A000", "a time zone dependency in a column generation expression is not supported yet");
         Engine.assignment(environment.resolver(table.rawBindings(null), new ScalarPlan.Frame()), expression, column.declaredType());
+        return column.withGenerated(expression.withDependencies(deps));
     }
 
     /** A user-defined type for §2.1 / §2.3 step 5: a composite (an enum or domain once the core has them), or an array of one. */

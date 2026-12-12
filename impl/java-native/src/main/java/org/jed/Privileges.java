@@ -13,6 +13,7 @@ final class Privileges {
     private Set<Privilege> defaults = EnumSet.of(Privilege.SELECT, Privilege.INSERT, Privilege.UPDATE, Privilege.DELETE);
     private final Map<String, Set<Privilege>> grants = new HashMap<>(), revokes = new HashMap<>();
     boolean allowDdl = true;
+    boolean allowHostKernels = true;
     Boolean allowTempDdl;
     void defaults(Set<Privilege> value) { if (value.contains(Privilege.EXECUTE)) throw new SqlException("22023", "default privileges are table privileges"); defaults = Set.copyOf(value); }
     Set<Privilege> defaults() { return defaults; }
@@ -25,7 +26,12 @@ final class Privileges {
                 || operation != Privilege.EXECUTE && !defaults.contains(operation) && !grants.getOrDefault(object, Set.of()).contains(operation))
             throw new SqlException("42501", "permission denied for " + (operation == Privilege.EXECUTE ? "function " : "table ") + object);
     }
+    void checkDefault(SqlParser.Expr value, QueryEnvironment environment) {
+        if (!revokes.isEmpty()) new Preflight(environment.readRoot, environment).walk(value, Set.of(), false);
+    }
     void check(SqlParser.Statement statement, Engine.Snapshot snapshot, QueryEnvironment environment) {
+        if (statement instanceof SqlParser.CreateFunction create && !allowHostKernels && create.kernel().contains("."))
+            throw new SqlException("42501", "host kernels are not permitted");
         if (defaults.size() == 4 && revokes.isEmpty() && allowDdl && !Boolean.FALSE.equals(allowTempDdl)) return;
         new Preflight(snapshot, environment).walk(statement, Set.of(), true);
     }
@@ -108,14 +114,13 @@ final class Privileges {
             } else if (node instanceof SqlParser.DropIndex drop) { for (SqlParser.Name name : drop.names()) ddl(temp(name)); }
             else if (node instanceof SqlParser.AlterSequence alter) ddl(temp(alter.name()));
             else if (node instanceof SqlParser.DropSequence drop) { for (SqlParser.Name name : drop.names()) ddl(temp(name)); }
+            else if (node instanceof SqlParser.CreateFunction || node instanceof SqlParser.DropFunction || node instanceof SqlParser.RenameFunction) ddl(false);
             else if (node instanceof SqlParser.CreateType || node instanceof SqlParser.DropType || node instanceof SqlParser.CreateSequence || node instanceof SqlParser.CreateEnum || node instanceof SqlParser.AlterType
                 || node instanceof SqlParser.CreateDomain || node instanceof SqlParser.AlterDomain || node instanceof SqlParser.DropDomain) ddl(false);
             for (Object child : SqlParser.depthChildren(node)) walk(child, ctes, tables);
         }
         void catalog(SqlParser.Statement statement, Set<String> ctes) {
-            DomainRouting.Route route = DomainRouting.route(statement, snapshot);
-            Engine.Snapshot local = snapshot.domain(route.domain());
-            ViewWrites.Expanded expanded = ViewWrites.expand(statement, snapshot, environment); statement = expanded.statement();
+            ViewWrites.Expanded expanded = ViewWrites.expandWritten(statement, snapshot, environment); statement = expanded.statement();
             for (Object child : SqlParser.depthChildren(statement)) walk(child, ctes, true);
             SqlParser.Name target = statement instanceof SqlParser.Insert i ? i.table() : statement instanceof SqlParser.Update u ? u.table() : ((SqlParser.Merge)statement).table();
             Engine.Table table = DomainRouting.readDomain(snapshot, target).tables().get(Engine.name(target)); if (table == null) return;

@@ -1,7 +1,12 @@
 # Native C# experiment
 
 An independent, handwritten C# engine experiment targeting **.NET 11** and Linux
-x86-64. The 2026-12-01 sync implements supported-core revision
+x86-64. The opt-in experiment now targets master
+`75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8` (format **v91**). This refresh is partial.
+See [scope](../../spec/design/csharp-native-scope.md), [progress](PROGRESS.md)
+and [verification](VERIFICATION.md) for implemented features, test results and known gaps.
+
+The historical 2026-12-01 sync implements supported-core revision
 `637bd3e7a701fcc4f571cc24b39ac6198af14d36`, including the `index_fetch` cost unit, histogram
 interpolation, the every-clause subquery fold, **format v56** (the
 catalog tree), v55 stored generated columns, v54 kind-6 leaf regions and
@@ -16,13 +21,13 @@ The refresh adds generation stamps, retained-page remaps and incremental
 reclamation. Packed leaf updates, direct fixed-width scans, reusable prepared
 plans, resident expression evaluation and finite numeric aggregate folds reduce
 encoding, copying and per-row overhead. Logical memory, cost, cancellation and
-snapshot ownership contracts still govern these paths. The current inventory is
+snapshot ownership contracts still govern these paths. The 2026-11-13 inventory was
 764 pinned SQL files plus two distinct supplemental regressions. See
 [progress](PROGRESS.md) and the [verification record](VERIFICATION.md) for the final
 source identity: all 766 files across applicable storage modes, 12 inventories,
 496 process cases, 16,000 threaded checks and 85 recovery traces pass.
 [Repeated measurements](BENCHMARKS.md) compare the refreshed core and original
-NativeAOT actor with the current Go baseline.
+NativeAOT actor with that revision's Go baseline.
 
 The following completion figures describe the **historical frozen experiment**
 at `b1a6affca7725e0b07a4f734eddb1c569ef76bcf`.

@@ -41,10 +41,10 @@ final class DomainDdl {
                 if (!taken.add(notNull)) throw duplicate(notNull, name);
                 continue;
             }
-            validateCheck(constraint.check(), definition, environment);
+            var admitted = validateCheck(constraint.check(), definition, environment);
             String checkName = constraint.name() != null ? constraint.name() : freeName(name, taken);
             if (!taken.add(checkName)) throw duplicate(checkName, name);
-            checks.add(new DomainDefinition.Check(checkName, false, constraint.check()));
+            checks.add(new DomainDefinition.Check(checkName, false, admitted));
         }
         return snapshot.putType(SqlType.domainDefinition(new DomainDefinition(name, base, notNull, defaultValue, collation, checks)));
     }
@@ -63,7 +63,6 @@ final class DomainDdl {
         ScalarPlan.Expression value;
         if (literal != null && literal.kind() == Lexer.Kind.STRING) value = resolver.resolve(new SqlParser.Cast(literal, typeName(target)), null);
         else value = Engine.assignment(resolver, expression, target);
-        if (!HostDependencies.collect(expression, resolver, false).isEmpty()) throw new SqlException("0A000", "host functions are not supported in a domain default");
         if (value.constant()) value.run(environment.meter());
     }
     private static SqlParser.TypeName typeName(SqlType type) {
@@ -71,12 +70,12 @@ final class DomainDdl {
     }
 
     /** A domain check is validated as a table CHECK over the one-column {@code value} scope (domain.md §1). */
-    private static void validateCheck(SqlParser.StoredExpression expression, DomainDefinition definition, QueryEnvironment environment) {
+    private static SqlParser.StoredExpression validateCheck(SqlParser.StoredExpression expression, DomainDefinition definition, QueryEnvironment environment) {
         DefaultExpression.validateCheck(expression);
         ScalarPlan.Resolver resolver = environment.child(null).resolver(List.of(DomainChecks.value(definition, environment)), new ScalarPlan.Frame());
         ScalarPlan.Expression resolved = resolver.resolve(expression, SqlType.BOOLEAN);
         if (resolved.type() != SqlType.BOOLEAN) throw SqlException.typeMismatch("argument of CHECK must be type boolean");
-        if (!HostDependencies.collect(expression, resolver, false).isEmpty()) throw new SqlException("0A000", "host functions are not supported in a domain check");
+        return expression.withDependencies(HostDependencies.collect(expression, resolver, false));
     }
 
     static Engine.Snapshot alter(SqlParser.AlterDomain command, Engine.Snapshot snapshot, QueryEnvironment environment) {
@@ -99,9 +98,9 @@ final class DomainDdl {
                 }
                 Set<String> taken = names(d);
                 if (constraint.name() != null && taken.contains(constraint.name())) throw duplicate(constraint.name(), name);
-                validateCheck(constraint.check(), d, environment);
+                var admitted = validateCheck(constraint.check(), d, environment);
                 String checkName = constraint.name() != null ? constraint.name() : freeName(name, taken);
-                DomainDefinition.Check check = new DomainDefinition.Check(checkName, constraint.notValid(), constraint.check());
+                DomainDefinition.Check check = new DomainDefinition.Check(checkName, constraint.notValid(), admitted);
                 if (!constraint.notValid()) { refuseContainers(snapshot, name); scanCheck(snapshot, d, check, environment); }
                 List<DomainDefinition.Check> checks = new ArrayList<>(d.checks()); checks.add(check);
                 return put(snapshot, with(d, d.notNullName(), d.defaultValue(), checks));
@@ -259,7 +258,7 @@ final class DomainDdl {
         }
         Map<String, Engine.Table> tables = new TreeMap<>();
         for (var entry : snapshot.tables().entrySet()) tables.put(entry.getKey(), renameColumns(entry.getValue(), from, to));
-        Engine.Snapshot next = new Engine.Snapshot(tables, types, snapshot.views(), snapshot.sequences(), snapshot.version(), snapshot.collations(), Map.of(), snapshot.tempActions());
+        Engine.Snapshot next = new Engine.Snapshot(tables, types, snapshot.views(), snapshot.sequences(), snapshot.version(), snapshot.collations(), Map.of(), snapshot.tempActions(), snapshot.routines());
         next = next.putType(types.get(to));
         if (!snapshot.domains().isEmpty()) next = next.withDomains(snapshot.domains());
         return next;
@@ -293,6 +292,7 @@ final class DomainDdl {
             if (domainOnly && type.kind() != SqlType.Kind.DOMAIN) throw new SqlException("42809", "\"" + n + "\" is not a domain");
             if (!names.contains(n)) names.add(n);
         }
+        snapshot = SqlFunctions.dropTypes(names, snapshot, cascade, engine);
         Set<String> dropping = new HashSet<>(names);
         for (String name : names) {
             boolean used = false;

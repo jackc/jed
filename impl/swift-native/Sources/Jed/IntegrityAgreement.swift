@@ -38,6 +38,7 @@ internal extension IntegrityChecker {
             var type = types[column].type
             if case .array(let element) = type { type = element }
             guard case .host(let host) = type, !host.registered, let entry = host.recordedEntry else { continue }
+            if index.kind == 1, case .host = types[column].type { return true }
             if index.kind == 2 ? entry.flags & 0x40 != 0 : entry.flags & 0x1F == 0x07 { return true }
         }
         return false

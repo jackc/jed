@@ -31,6 +31,7 @@ internal enum KeyEncoding {
             throw JedError("0A000", "type has no persisted ordered-key encoding")
         case .scalar, .enumType: return
         case .host(let type):
+            guard type.layoutClass != .jsonb else { throw JedError("0A000", "jsonb has no persisted ordered-key encoding") }
             guard type.comparable else { throw JedError("0A000", "type \(type.name) has no ordered-key encoding") }
         case .range(let element): _ = try ValueCodec.rangeElement(element)
         case .array(let element):

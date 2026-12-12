@@ -5,11 +5,12 @@ module JedNative
     SERIAL_TYPES = { 'serial' => 'i32', 'serial4' => 'i32', 'bigserial' => 'i64',
                      'serial8' => 'i64', 'smallserial' => 'i16', 'serial2' => 'i16' }.freeze
 
-    def snapshot = super + [(@sequence_session || {}).dup, @sequence_last]
+    def snapshot = super + [(@sequence_session || {}).dup, @sequence_last, @stored_definitions]
 
     def restore(state)
       super(state.take(4))
       @sequence_session, @sequence_last = state[4]&.dup || {}, state[5]
+      @stored_definitions = state[6]
     end
 
     def dispatch(stmt)

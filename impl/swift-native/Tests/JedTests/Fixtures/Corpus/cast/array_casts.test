@@ -6,8 +6,8 @@
 # literal forms ('{…}'::T[] / the scalar typed literal) fold at resolve.
 #
 # OUT of this corpus (cannot live in the PG-clean oracle, covered by per-core cast_array_runtime):
-# the jed-only element casts (uuid⇄bytea, succeeding where PG errors), the forbidden scalar element
-# pair (42804 where PG reports 42846), a composite-element array cast (0A000), array → text being
+# the jed-only element casts (uuid⇄bytea, succeeding where PG errors), a composite-element array
+# cast (0A000; an element pair with no cast is cast/missing_cast.test's 42846), array → text being
 # EXPLICIT-only (the assignment-cast rejection 42804), and runtime text → f32/f64 element casts
 # (the float renderer is in the determinism-exception ledger).
 # Format + the `requires` gate: ../../../design/conformance.md.

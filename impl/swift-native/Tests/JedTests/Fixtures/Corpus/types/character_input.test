@@ -1,0 +1,142 @@
+# Character lengths on ALTER without USING and record_in (alter.md §3.3, composite.md §8,
+# array.md §13, bpchar.md §3). An explicit cast on a value or ROW still permits truncation.
+# requires: ddl.create_table, ddl.alter_table, ddl.column_default, ddl.column_default_expr, dml.insert, dml.insert_default_values, dml.insert_multi_row, query.select, query.select_no_from, query.order_by, query.where_eq, cast.explicit, cast.string_literal, cast.array, cast.composite, types.i32, types.text, types.varchar_length, types.bpchar, types.array, types.array_typmod, types.array_multidim, types.composite, types.composite_array_field, types.array_composite, expr.text_concat, resource.cost_metering
+
+statement ok
+CREATE TABLE labels (id i32, v text, c text, vs text[], cs text[])
+
+statement ok
+INSERT INTO labels VALUES (1, 'éa  ', 'x', '[0:1]={NULL,"éa "}', '{x,NULL}'), (2, 'abc', 'abc', '{x,NULL,abc}', '{x,NULL,abc}')
+
+statement error 22001
+ALTER TABLE labels ALTER COLUMN v TYPE varchar(2)
+
+statement error 22001
+ALTER TABLE labels ALTER COLUMN c TYPE char(2)
+
+statement error 22001
+ALTER TABLE labels ALTER COLUMN vs TYPE varchar(2)[]
+
+statement error 22001
+ALTER TABLE labels ALTER COLUMN cs TYPE char(2)[]
+
+# The earlier row and the offending row both survive a failed rewrite.
+query ITTTT nosort
+SELECT id, v || '!', c || '!', vs, cs FROM labels ORDER BY id
+----
+1
+éa  !
+x!
+[0:1]={NULL,"éa "}
+{x,NULL}
+2
+abc!
+abc!
+{x,NULL,abc}
+{x,NULL,abc}
+
+statement ok
+ALTER TABLE labels ALTER v TYPE varchar(2) USING v::varchar(2), ALTER c TYPE char(2) USING c::char(2), ALTER vs TYPE varchar(2)[] USING vs::varchar(2)[], ALTER cs TYPE char(2)[] USING cs::char(2)[]
+
+query ITTTT nosort
+SELECT id, v, c, vs, cs FROM labels WHERE id = 2
+----
+2
+ab
+ab
+{x,NULL,ab}
+{"x ",NULL,ab}
+
+statement error 22001
+ALTER TABLE labels ALTER c TYPE char
+
+statement error 22001
+ALTER TABLE labels ALTER vs TYPE varchar(1)[]
+
+statement ok
+CREATE TABLE fitting (v text, c text, vs text[], cs text[])
+
+statement ok
+INSERT INTO fitting VALUES ('éa  ', 'x', '[0:1]={NULL,"éa "}', '{x,"xy  ",NULL}')
+
+# One page and one row read, two base conversions and four length checks.
+# cost: 8
+statement ok
+ALTER TABLE fitting ALTER v TYPE varchar(2), ALTER c TYPE char(2), ALTER vs TYPE varchar(2)[], ALTER cs TYPE char(2)[]
+
+query TITT nosort
+SELECT v, octet_length(c), vs, cs FROM fitting
+----
+éa
+2
+[0:1]={NULL,éa}
+{"x ",xy,NULL}
+
+# Old defaults are checked when used.
+statement ok
+CREATE TABLE defaults_v (v text DEFAULT 'abc')
+
+statement ok
+ALTER TABLE defaults_v ALTER v TYPE varchar(2)
+
+statement error 22001
+INSERT INTO defaults_v DEFAULT VALUES
+
+statement ok
+CREATE TABLE defaults_c (c text DEFAULT 'a' || 'b')
+
+statement ok
+ALTER TABLE defaults_c ALTER c TYPE char(1)
+
+statement error 22001
+INSERT INTO defaults_c DEFAULT VALUES
+
+statement ok
+CREATE TYPE label_fields AS (v varchar(2), c char(2), vs varchar(2)[], cs char(2)[])
+
+statement error 22001
+SELECT '(abc,,,)'::label_fields
+
+statement error 22001
+SELECT label_fields '(,abc,,)'
+
+statement error 22001
+SELECT '(,,"{ok,NULL,abc}",)'::label_fields
+
+statement error 22001
+SELECT '(,,,"{abc}")'::label_fields
+
+# The first bad element wins over a later malformed token.
+statement error 22001
+SELECT '(,,"{abc,}",)'::label_fields
+
+query T nosort
+SELECT '(éa  ,x,"{éa,NULL}","{x,xy}")'::label_fields
+----
+(éa,"x ","{éa,NULL}","{""x "",xy}")
+
+query T nosort
+SELECT ROW('abc','abc','{abc}','{abc}')::label_fields
+----
+(ab,ab,{ab},{ab})
+
+# Runtime text and an array of records also go through record_in.
+statement ok
+CREATE TABLE record_text (id i32, s text)
+
+statement ok
+INSERT INTO record_text VALUES (1, '(abc,,,)'), (2, '(,,,{abc})'), (3, '(x,,,{xy})')
+
+statement error 22001
+SELECT s::label_fields FROM record_text WHERE id = 1
+
+statement error 22001
+SELECT s::label_fields FROM record_text WHERE id = 2
+
+query T nosort
+SELECT s::label_fields FROM record_text WHERE id = 3
+----
+(x,,,{xy})
+
+statement error 22001
+SELECT '{"(,abc,,)"}'::label_fields[]

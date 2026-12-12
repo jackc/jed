@@ -5,6 +5,7 @@ internal static class StorageTests
 {
     internal static async Task Run(string root)
     {
+        StoredPaths();
         Corpus.Equal(0xCBF43926u, StorageFormat.Crc32("123456789"u8), "CRC32 vector");
         Corpus.Equal(0x6C40DF5F0B497347UL, StorageFormat.Crc64("123456789"u8), "CRC64 vector");
         Corpus.Equal(StorageFormat.Crc32("123456789"u8), StorageFormat.Crc32("456789"u8, StorageFormat.Crc32("123"u8)), "streamed CRC32");
@@ -68,6 +69,26 @@ internal static class StorageTests
         Console.WriteLine($"PASS storage: positioned async memory/file devices, durable growth, checksums, byte-exact headers, recovery for {count} shared plaintext fixtures, bounded cache, COW manifests, allocation, poisoning and recovery stabilization");
     }
 
+    private static void StoredPaths()
+    {
+        static void Invalid(Func<SqlValue> read)
+        {
+            try { _ = read(); throw new InvalidDataException("invalid jsonpath accepted"); }
+            catch (SqlException error) when (error.SqlState == SqlStates.DataCorrupted) { }
+        }
+        var spec = new TypeSpec(SqlType.Jsonpath);
+        foreach (var body in new[] { "$[", "$" + string.Concat(Enumerable.Repeat(" + 1", 257)) })
+        {
+            var inline = new WireWriter(); inline.Byte(0); inline.String(body);
+            var scratch = new WireWriter(); scratch.Byte(1); scratch.U32((uint)body.Length); scratch.Bytes(TextEncoding.Utf8.GetBytes(body));
+            Invalid(() => StoredValues.FromLeafBytes(inline.ToArray(), spec));
+            Invalid(() => StoredValues.FromLeafBytes([5, .. TextEncoding.Utf8.GetBytes(body)], spec));
+            Invalid(() => { var reader = new WireReader(scratch.ToArray()); return ScratchValues.Read(ref reader, SqlType.Jsonpath); });
+        }
+        Invalid(() => StoredValues.FromLeafBytes([5, 255], spec));
+        Corpus.Equal("lax $.x", StoredValues.FromLeafBytes([5, .. "lax $.x"u8], spec).AsJsonpath().Text, "preserve stored jsonpath bytes");
+    }
+
     private static async Task IndexStorage()
     {
         await using var database = await Database.CreateInMemoryAsync(256);
@@ -99,7 +120,7 @@ internal static class StorageTests
         Console.WriteLine("PASS index storage: exact nullable/text/suffix keys, end-state swaps, live-page accounting and retained COW roots");
     }
 
-    private static async Task Catalogs(string fixtureRoot)
+    internal static async Task Catalogs(string fixtureRoot)
     {
         var count = 0;
         // host-types.md §9: the host-type goldens resolve their directories against the example
@@ -113,7 +134,7 @@ internal static class StorageTests
             if (name.StartsWith("encrypted_", StringComparison.Ordinal) || name == "cow_invalid_free_list.jed") continue;
             await using var device = new FileBlockStore(fixture, FileMode.Open, readOnly: true);
             var before = await StorageRecovery.OpenAsync(device); var pager = new StoragePager(device, before.Meta.PageSize);
-            if (name is "malformed_missing_type.jed" or "malformed_fk_type.jed" or "malformed_generated_flags.jed" or "malformed_virtual_flags.jed" or "malformed_decimal_scale.jed")
+            if (name.StartsWith("malformed_binding_", StringComparison.Ordinal) || name.StartsWith("malformed_gist_expression_", StringComparison.Ordinal) || name is "malformed_missing_type.jed" or "malformed_fk_type.jed" or "malformed_generated_flags.jed" or "malformed_virtual_flags.jed" or "malformed_decimal_scale.jed")
             { await Corrupt(async () => { _ = await Catalog.ReadAsync(pager, before.Meta); }); continue; }
             Catalog catalog;
             try { catalog = await Catalog.ReadAsync(pager, before.Meta, hosts: hosts); }
@@ -126,7 +147,7 @@ internal static class StorageTests
                     Convert.ToHexString(encoded[i].Key) + ":" + Convert.ToHexString(encoded[i].Body), $"catalog canonical entry {name} {i}");
             count++;
         }
-        Console.WriteLine($"PASS catalogs: {count} shared plaintext fixtures decode/re-encode exact entry bytes, every v56 catalog group, key and table state");
+        Console.WriteLine($"PASS catalogs: {count} shared plaintext fixtures decode/re-encode exact entry bytes, every v91 catalog group, key and table state");
     }
 
     private static async Task Device(IBlockStore store)

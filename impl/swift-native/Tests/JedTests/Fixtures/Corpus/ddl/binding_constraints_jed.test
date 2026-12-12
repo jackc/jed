@@ -1,0 +1,82 @@
+# The exact cidr overload makes v ### v true. No dependent constraint or
+# stored generation expression may silently switch to the new operator.
+# requires: host.types, host.operators, host.persisted_deps, ddl.create_operator, ddl.create_table, ddl.check, ddl.generated_column, ddl.alter_table, ddl.primary_key, dml.insert, dml.insert_column_list, dml.update, query.select, query.select_no_from, expr.generic_operator, cast.explicit, types.domain, types.i32, types.boolean
+# load-extension: inet
+
+statement ok
+CREATE OPERATOR ### (FUNCTION = network_sub, LEFTARG = inet, RIGHTARG = inet)
+
+statement ok
+CREATE TABLE checked (id i32 PRIMARY KEY, v cidr,
+  CONSTRAINT valid CHECK ((v ### v) OR (network_sub(v::inet, v::inet) AND network_subeq(v, v))))
+
+statement ok
+CREATE DOMAIN net AS cidr CONSTRAINT valid CHECK ((VALUE ### VALUE) OR (network_sub(VALUE::inet, VALUE::inet) AND network_subeq(VALUE, VALUE)))
+
+statement ok
+CREATE TABLE flags (id i32 PRIMARY KEY, v cidr,
+  g boolean GENERATED ALWAYS AS ((v ### v) OR (network_sub(v::inet, v::inet) AND network_subeq(v, v))) STORED)
+
+statement error 23514
+INSERT INTO checked VALUES (1, '10.0.0.0/8')
+
+statement error 23514
+SELECT '10.0.0.0/8'::net
+
+statement ok
+INSERT INTO flags (id, v) VALUES (1, '10.0.0.0/8')
+
+statement ok
+CREATE OPERATOR ### (FUNCTION = network_subeq, LEFTARG = cidr, RIGHTARG = cidr)
+
+statement error 23514
+INSERT INTO checked VALUES (1, '10.0.0.0/8')
+
+statement error 23514
+SELECT '10.0.0.0/8'::net
+
+statement ok
+UPDATE flags SET v = '192.168.0.0/16'
+
+# Only the original operator is needed, even though both functions are used.
+statement error 2BP01
+DROP OPERATOR ### (inet, inet)
+
+statement ok
+DROP OPERATOR ### (cidr, cidr)
+
+statement ok
+CREATE OPERATOR ### (FUNCTION = network_subeq, LEFTARG = cidr, RIGHTARG = cidr)
+
+# Existing stored values still read. Replacing each definition opts it in.
+query BB nosort
+SELECT g, v ### v FROM flags
+----
+false
+true
+
+statement ok
+ALTER TABLE checked DROP CONSTRAINT valid,
+  ADD CONSTRAINT valid CHECK (v ### v)
+
+statement ok
+INSERT INTO checked VALUES (1, '10.0.0.0/8')
+
+statement ok
+ALTER DOMAIN net DROP CONSTRAINT valid
+
+statement ok
+ALTER DOMAIN net ADD CONSTRAINT valid CHECK (VALUE ### VALUE)
+
+query T nosort
+SELECT '10.0.0.0/8'::net
+----
+10.0.0.0/8
+
+statement ok
+ALTER TABLE flags ALTER COLUMN g SET EXPRESSION AS (v ### v)
+
+query B nosort
+SELECT g FROM flags
+----
+true

@@ -5,7 +5,7 @@ internal sealed record CatalogComposite(string Name, CatalogField[] Fields);
 // domain.md §7: a domain entry (catalog group 9). Base is the erased base spec with
 // its own domain use (Direct for a domain over a domain, Element for one over d[]).
 internal sealed record CatalogDomain(string Name, TypeSpec Base, string? NotNullName, string? Default, string? Collation, CatalogDomainCheck[] Checks);
-internal sealed record CatalogDomainCheck(string Name, string Expression, bool NotValid);
+internal sealed record CatalogDomainCheck(string Name, string Expression, bool NotValid, CatalogHostDependency[]? HostDependencies = null);
 internal sealed record CatalogSequence(string Name, long Increment, long Minimum, long Maximum, long Start, long Cache,
     long LastValue, bool Cycle = false, bool IsCalled = false, string? OwnerTable = null, int OwnerColumn = 0);
 internal sealed record CatalogCollation(string Name, string UnicodeVersion, string CldrVersion, string Description, bool IsDefault = false);
@@ -33,6 +33,7 @@ internal sealed class CatalogBuilder
     internal readonly List<CatalogView> Views = [];
     internal readonly List<EnumDefinition> Enums = [];
     internal readonly List<CatalogDomain> Domains = [];
+    internal readonly List<CatalogDefinition> Definitions = [];
 }
 
 // v56 catalog entries are (key, body) records of the catalog tree. A body is
@@ -132,8 +133,9 @@ internal static class CatalogObjectCodec
                 var checks = new CatalogDomainCheck[reader.U16()];
                 for (var i = 0; i < checks.Length; i++)
                 {
-                    var checkName = reader.String(); var checkFlags = reader.Byte(); if ((checkFlags & ~1) != 0) throw StorageFormat.Corrupt("invalid domain check flags");
-                    checks[i] = new(checkName, reader.String(), (checkFlags & 1) != 0);
+                    var checkName = reader.String(); var checkFlags = reader.Byte(); if ((checkFlags & ~3) != 0) throw StorageFormat.Corrupt("invalid domain check flags");
+                    checks[i] = new(checkName, reader.String(), (checkFlags & 1) != 0,
+                        (checkFlags & 2) == 0 ? null : CatalogTableCodec.HostDependencies(ref reader, directory));
                     if (i > 0 && Utf8NameComparer.Instance.Compare(checks[i - 1].Name, checkName) >= 0) throw StorageFormat.Corrupt("domain checks out of order");
                     if (checkName == notNull) throw StorageFormat.Corrupt("domain constraint name collision");
                 }
@@ -148,6 +150,7 @@ internal static class CatalogObjectCodec
     {
         var entries = new List<CatalogEntry> { new(CatalogTree.DatabaseKey, []) };
         var directory = TypeDirectory.Build(catalog);
+        foreach (var definition in catalog.Definitions) entries.Add(definition.Entry());
         foreach (var entry in directory.Entries) entries.Add(new(CatalogTree.Key(10, entry.Name), TypeDirectory.Body(entry)));
         foreach (var composite in catalog.Types ?? [])
         {
@@ -217,7 +220,12 @@ internal static class CatalogObjectCodec
             if (domain.Collation is { } collation) writer.String(collation);
             CatalogTableCodec.Count(writer, domain.Checks.Length);
             foreach (var check in domain.Checks.OrderBy(check => check.Name, Utf8NameComparer.Instance))
-            { writer.String(check.Name); writer.Byte(check.NotValid ? (byte)1 : (byte)0); writer.String(check.Expression); }
+            {
+                writer.String(check.Name);
+                writer.Byte((byte)((check.NotValid ? 1 : 0) | (check.HostDependencies is null ? 0 : 2)));
+                writer.String(check.Expression);
+                if (check.HostDependencies is { } hosts) CatalogTableCodec.HostDependencies(writer, hosts, directory);
+            }
             entries.Add(new(CatalogTree.Key(9, domain.Name), writer.ToArray()));
         }
         // Keys are unique per group (names are unique), so key order is total.
@@ -281,11 +289,11 @@ internal static class CatalogObjectCodec
     {
         var value = reader.U64(); if (value > long.MaxValue) throw StorageFormat.Corrupt("negative statistic count"); return (long)value;
     }
-    private static string LongString(ref WireReader reader)
+    internal static string LongString(ref WireReader reader)
     {
         var length = reader.U32(); if (length > int.MaxValue) throw StorageFormat.Corrupt("catalog string too large"); return WireReader.Utf8(reader.Bytes((int)length));
     }
-    private static void LongString(WireWriter writer, string value)
+    internal static void LongString(WireWriter writer, string value)
     {
         var bytes = TextEncoding.Utf8.GetBytes(value); writer.U32((uint)bytes.Length); writer.Bytes(bytes);
     }

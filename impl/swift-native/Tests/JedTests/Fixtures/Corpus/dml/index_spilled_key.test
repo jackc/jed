@@ -166,12 +166,12 @@ statement ok
 CREATE INDEX big_arrays_a ON big_arrays USING gin (a)
 
 query I nosort
-SELECT id FROM big_arrays WHERE a @> ARRAY[12345]
+SELECT id FROM big_arrays WHERE a @> ARRAY[12345]::i64[]
 ----
 1
 
 query I nosort
-SELECT id FROM big_arrays WHERE a @> ARRAY[7]
+SELECT id FROM big_arrays WHERE a @> ARRAY[7]::i64[]
 ----
 2
 
@@ -182,11 +182,11 @@ statement ok
 INSERT INTO big_arrays VALUES (1, ARRAY[9])
 
 query I nosort
-SELECT count(*) FROM big_arrays WHERE a @> ARRAY[12345]
+SELECT count(*) FROM big_arrays WHERE a @> ARRAY[12345]::i64[]
 ----
 0
 
 query I nosort
-SELECT id FROM big_arrays WHERE a @> ARRAY[9]
+SELECT id FROM big_arrays WHERE a @> ARRAY[9]::i64[]
 ----
 1

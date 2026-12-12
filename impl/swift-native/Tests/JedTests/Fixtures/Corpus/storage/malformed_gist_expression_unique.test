@@ -1,0 +1,4 @@
+# GiST cannot enforce UNIQUE even when the tree is empty.
+# requires: harness.fixture_open, harness.fixture_open_error
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_gist_expression_unique.jed error XX001

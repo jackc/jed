@@ -1,0 +1,49 @@
+# The host result type occurs only in the functional index. The expression
+# text is unknown to this binary, but the index and its pages are well formed.
+# requires: harness.fixture_open, storage.unparsable_definitions, host.gist_opclass, ddl.gist_index_expr, ddl.reindex, ddl.create_table, introspect.indexes, query.select, query.order_by, dml.insert, dml.update, dml.delete, types.i32, types.text
+# skip: disk prebuilt image must remain the initial state
+# load-extension: inet
+# fixture: fileformat/fixtures/unparsable_gist_expression.jed
+
+# An unrelated catalog commit preserves the key and its stored text.
+statement ok
+CREATE TABLE other (v i32)
+
+query TT nosort
+SELECT name, columns::text FROM jed_indexes WHERE table_name = 't'
+----
+addr_g
+{"addr is future syntax"}
+
+statement error XX003
+INSERT INTO t VALUES (3, '192.0.2.3')
+
+statement error XX003
+UPDATE t SET addr = '192.0.2.4'
+
+statement error XX003
+DELETE FROM t
+
+statement error XX003
+REINDEX INDEX addr_g
+
+query IT nosort
+SELECT id, addr FROM t ORDER BY id
+----
+1
+10.0.0.1
+2
+192.0.2.1
+
+statement ok
+DROP INDEX addr_g
+
+statement ok
+INSERT INTO t VALUES (3, '192.0.2.3')
+
+query I nosort
+SELECT id FROM t ORDER BY id
+----
+1
+2
+3

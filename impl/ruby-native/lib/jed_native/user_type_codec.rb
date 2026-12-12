@@ -185,6 +185,7 @@ module JedNative
         text = gtext || c[:default_expr]
         out << length16(text) << text.b if text
       end
+      write_generated_deps(out, c) if gtext
       out << length16(c[:collation]) << c[:collation].b if c[:collation]
       out
     end
@@ -215,8 +216,10 @@ module JedNative
       out << length16(d[:collation]) << d[:collation].b if d[:collation]
       checks = (d[:checks] || []).sort_by { |check| check[0].b }
       out << u16(checks.size)
-      checks.each do |cname, text, not_valid|
-        out << length16(cname) << cname.b << [not_valid ? 1 : 0].pack("C") << length16(text) << text.b
+      checks.each do |cname, text, not_valid, deps|
+        flags = (not_valid ? 1 : 0) | (deps && !deps.empty? ? 2 : 0)
+        out << length16(cname) << cname.b << [flags].pack("C") << length16(text) << text.b
+        write_host_deps(out, deps) if flags.anybits?(2)
       end
       out
     end
@@ -259,13 +262,18 @@ module JedNative
       nb.unpack1("n").times do
         cname, pos = take_str(buf, pos)
         cf, pos = take(buf, pos, 1)
-        raise "reserved domain check flag set" if (cf.getbyte(0) & ~1) != 0
+        raise "reserved domain check flag set" if (cf.getbyte(0) & ~3) != 0
 
         text, pos = take_str(buf, pos)
         raise "domain check names are not strictly ascending" if checks.any? && checks.last[0].b >= cname.b
         raise "a domain check has the NOT NULL constraint's name" if cname == not_null
 
-        checks << [cname, text, cf.getbyte(0) == 1]
+        check = [cname, text, cf.getbyte(0).anybits?(1)]
+        if cf.getbyte(0).anybits?(2)
+          deps, pos = read_host_deps(buf, pos)
+          check << deps
+        end
+        checks << check
       end
       [{ name: name.dup.force_encoding("UTF-8"), base: base, domain: true, not_null: not_null, default: default,
          collation: collation, checks: checks, precision: precision, scale: scale,

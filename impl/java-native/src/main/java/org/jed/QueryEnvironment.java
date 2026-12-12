@@ -21,6 +21,7 @@ final class QueryEnvironment implements AutoCloseable {
         final boolean exists;
         final SqlType type;
         final boolean membership;
+        boolean array;
         final CollationDerivation collation;
         boolean keyBound;
         boolean attemptSafe = true;
@@ -39,7 +40,11 @@ final class QueryEnvironment implements AutoCloseable {
             QueryPlan source = plan;
             if (estimate == null) try { estimate = source.explain(false).cost(); } catch (SqlException unsupported) { /* no estimate */ }
             evaluating = true;
-            try { collected = meter.metered(() -> collect(source, meter)); if (!membership) value = consume(collected, exists, type); rows = collected; collected = null; done = true; ran.add(this); }
+            try {
+                collected = meter.metered(() -> collect(source, meter));
+                if (!membership) value = array ? consumeArray(collected, type, source.types().getFirst()) : consume(collected, exists, type);
+                rows = collected; collected = null; done = true; ran.add(this);
+            }
             finally { evaluating = false; if (collected != null) collected.close(); source.close(); plan = null; }
         }
         void reset() { if (rows != null) rows.close(); rows = null; value = null; done = false; }
@@ -80,6 +85,9 @@ final class QueryEnvironment implements AutoCloseable {
     // RETURNING resolves with the statement, but its folds execute after mutation inputs.
     QueryEnvironment deferred() { QueryEnvironment child = fork(); child.initializers = new Initializers(); return child; }
     private void register(SqlParser.Expr syntax, Init init) { shared.bySyntax.put(syntax, init); shared.ordered.add(init); initializers.ordered.add(init); }
+    // A view is late-bound. Trace the current overload only while planning
+    // its own body. A nested view creates a fresh viewScope (views.md §6.3).
+    java.util.Set<String> selectedFunctions;
     private java.util.Map<String, Engine.ViewDependency> viewDependencies;
     private IdentityHashMap<SqlParser.Expr, String> viewStars;
     private java.util.Map<String, java.util.Set<Integer>> viewColumnReferences;
@@ -196,7 +204,7 @@ final class QueryEnvironment implements AutoCloseable {
     QueryEnvironment fork() { QueryEnvironment fork = child(outer); fork.correlationParent = this; return fork; }
     void markCorrelated() { correlated = true; if (correlationParent != null) correlationParent.markCorrelated(); }
     QueryEnvironment child(ScalarPlan.Resolver scope) {
-        QueryEnvironment child = new QueryEnvironment(planner, args, scope, shared); child.initializers = initializers; child.relations.putAll(relations); child.viewDependencies = viewDependencies; child.viewStars = viewStars; child.viewColumnReferences = viewColumnReferences; child.viewStack = viewStack; child.shapeOnly = shapeOnly; child.runtimeBody = runtimeBody; child.estimateOnly = estimateOnly; child.readRoot = readRoot; return child;
+        QueryEnvironment child = new QueryEnvironment(planner, args, scope, shared); child.initializers = initializers; child.relations.putAll(relations); child.selectedFunctions = selectedFunctions; child.viewDependencies = viewDependencies; child.viewStars = viewStars; child.viewColumnReferences = viewColumnReferences; child.viewStack = viewStack; child.shapeOnly = shapeOnly; child.runtimeBody = runtimeBody; child.estimateOnly = estimateOnly; child.readRoot = readRoot; return child;
     }
     private ScalarPlan.Resolver lateralPrefix, lateralBase;
     ScalarPlan.Resolver lateralPrefix() { return lateralPrefix; }
@@ -241,10 +249,13 @@ final class QueryEnvironment implements AutoCloseable {
         QueryEnvironment child = child(scope);
         QueryPlan plan = packed(planner.resolve(statement, child), rowWidth);
         if (!exists && plan.types().size() != 1) { plan.close(); throw new SqlException("42601", "scalar subquery must have one column"); }
-        SqlType type = exists ? SqlType.BOOLEAN : plan.types().getFirst();
+        boolean array = syntax instanceof SqlParser.ArrayConstructor;
+        SqlType element = exists ? SqlType.BOOLEAN : plan.types().getFirst();
+        SqlType type = array && element.kind() != SqlType.Kind.ARRAY ? SqlType.array(element == SqlType.UNKNOWN ? SqlType.TEXT : element) : element;
         CollationDerivation collation = exists ? CollationDerivation.NONE : plan.collations().getFirst().asColumn();
         if (!estimateOnly && !runtimeBody && !child.correlated) {
             Init init = new Init(plan, () -> packed(planner.resolve(statement, child(scope)), rowWidth), shared.ran, exists, type, false);
+            init.array = array;
             init.attemptSafe = attemptSafe(statement);
             register(syntax, init);
             return new ScalarPlan.Expression(type, meter -> { init.evaluate(meter); return init.value; }, true, collation);
@@ -252,8 +263,8 @@ final class QueryEnvironment implements AutoCloseable {
         if (shared.explainProbe || shared.estimateCapture) { shared.dynamicEstimates.put(syntax, plan.explain(false).cost()); if (!child.correlated) shared.dynamicOnce.put(syntax, Boolean.TRUE); }
         plan.close();
         return new ScalarPlan.Expression(type, meter -> {
-            try (QueryPlan execution = packed(planner.resolve(statement, child(scope)), rowWidth)) {
-                SqlValue result = consume(execution, exists, type, meter);
+            try (QueryPlan execution = packed(planner.resolve(statement, child(scope)), rowWidth); RowSpool rows = collect(execution, meter)) {
+                SqlValue result = array ? consumeArray(rows, type, element) : consume(rows, exists, type);
                 meter.charge(Costs.OPERATOR_EVAL);
                 return result;
             }
@@ -488,8 +499,37 @@ final class QueryEnvironment implements AutoCloseable {
             public void close() { plan.close(); }
         };
     }
-    private static SqlValue consume(QueryPlan plan, boolean exists, SqlType type, CostMeter meter) {
-        try (RowSpool rows = collect(plan, meter)) { return consume(rows, exists, type); }
+    /** ARRAY(query) uses the ordinary subquery spool and first-use policy (grammar.md §26). */
+    private static SqlValue consumeArray(RowSpool rows, SqlType type, SqlType input) {
+        if (rows.size() == 0) return SqlValue.ofArray(type, SqlArray.empty());
+        List<SqlValue> values = new ArrayList<>();
+        SqlArray first = null;
+        try (RowSpool.Cursor cursor = rows.cursor()) {
+            List<SqlValue> row;
+            while ((row = cursor.next()) != null) {
+                SqlValue item = row.getFirst();
+                if (input.kind() != SqlType.Kind.ARRAY) {
+                    values.add(item.isNull() ? SqlValue.nullValue(type.element()) : item);
+                    continue;
+                }
+                if (item.isNull()) throw new SqlException("22004", "cannot accumulate null arrays");
+                SqlArray part = item.asArray();
+                if (part.dimensions() == 0) throw new SqlException("2202E", "cannot accumulate empty arrays");
+                if (first == null) {
+                    if (part.dimensions() >= 6) throw new SqlException("54000", "too many array dimensions");
+                    first = part;
+                } else if (!java.util.Arrays.equals(first.dims(), part.dims()) || !java.util.Arrays.equals(first.lowerBounds(), part.lowerBounds())) {
+                    throw new SqlException("2202E", "cannot accumulate arrays of different dimensionality");
+                }
+                values.addAll(part.elements());
+            }
+        }
+        if (first == null) return SqlValue.ofArray(type, SqlArray.vector(values));
+        int[] dims = new int[first.dimensions() + 1], lower = new int[dims.length];
+        dims[0] = Math.toIntExact(rows.size()); lower[0] = 1;
+        System.arraycopy(first.dims(), 0, dims, 1, first.dimensions());
+        System.arraycopy(first.lowerBounds(), 0, lower, 1, first.dimensions());
+        return SqlValue.ofArray(type, new SqlArray(dims, lower, values));
     }
     private static SqlValue consume(RowSpool rows, boolean exists, SqlType type) {
         if (exists) return SqlValue.ofBoolean(rows.size() != 0);

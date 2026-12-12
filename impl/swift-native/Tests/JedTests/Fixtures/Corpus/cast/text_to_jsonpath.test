@@ -7,8 +7,9 @@
 # against PostgreSQL 18.
 # requires: query.constant_folding, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, cast.explicit, cast.scalar_text, expr.text_concat, types.text, types.jsonb, types.jsonpath, func.jsonb_path, expr.jsonpath_filter, resource.cost_metering
 
-# 1 concat + 1 cast + 4 bytes compiled = 6.
-# cost: 6
+# The concat of constants folds to '$.a' (planner.md §3.7); the cast does not (jsonpath is outside
+# the fold domain): 1 cast + 4 bytes compiled = 5.
+# cost: 5
 query T nosort
 SELECT ('$' || '.a')::jsonpath
 ----
@@ -20,7 +21,7 @@ SELECT '$.a'::text::jsonpath
 ----
 $."a"
 
-# cost: 16
+# cost: 15
 query T nosort
 SELECT CAST('strict $' || '.a[*]' AS jsonpath)
 ----
@@ -33,7 +34,7 @@ SELECT '$.a'::jsonpath::text::jsonpath
 ----
 $."a"
 
-# cost: 7
+# cost: 6
 query T nosort
 SELECT ('$' || '.a')::jsonpath::text
 ----
@@ -46,14 +47,14 @@ SELECT (NULL::text)::jsonpath
 ----
 NULL
 
-# cost: 14
+# cost: 13
 query T nosort
 SELECT ('$' || ' ? (@ > 1)')::jsonpath
 ----
 $?(@ > 1)
 
 # The compiled path drives the path functions like a literal.
-# cost: 24
+# cost: 23
 query B nosort
 SELECT jsonb_path_exists('{"a": [1, 2]}', ('$' || '.a[1]')::jsonpath)
 ----

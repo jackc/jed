@@ -35,10 +35,16 @@ module JedNative
         raise Error.new('42P18', 'array type is indeterminate') if right.type == 'unknown'
         raise Error.new('42809', 'ANY/ALL requires an array operand') unless right.type.end_with?('[]')
         element = Expression.new(kind: :element, type: right.type.delete_suffix('[]'))
+        if left.kind == :row && right.kind == :array && element.type == 'record'
+          right.args.each do |record|
+            validate_record_fields(left, record_field_types(record)) if record.kind == :row
+          end
+        end
         begin
           contextual_binary(node[:op], left, element)
           validate_comparison(left, element)
         rescue Error => error
+          raise if error.sqlstate == '42804' && left.kind == :row && @types[element.type]
           raise Error.new('42883', error.message)
         end
         return Expression.new(kind: :quantified, type: 'boolean', args: [left, right], extra: node)

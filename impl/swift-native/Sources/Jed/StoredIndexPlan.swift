@@ -37,10 +37,7 @@ internal struct StoredIndexPlan {
         let ops: [GistOpclass]?
         let rowTypes = try snapshot.tableTypes(table)
         if index.kind == 2 {
-            ops = try index.keys.map { key in
-                guard case .column(let column) = key else { throw JedError.corruption("GiST expression key") }
-                return try GistOpclass(type: rowTypes[column])
-            }
+            ops = try index.gistOpclasses(rowTypes)
         } else { ops = nil }
         var ordinary = index; ordinary.kind = 0
         let gin: [GinOpclass]?

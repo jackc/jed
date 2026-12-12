@@ -10,7 +10,8 @@ internal sealed record GroupPlan(Resolved[] Keys, AggregatePlan[] Aggregates, Re
 internal static class AggregateResolve
 {
     internal static bool IsAggregate(Expression expression) => expression.Window is null && (expression.Op == "ordered_aggregate" || expression.Op is "call" or "call_distinct" &&
-        (IsBuiltinPlainAggregate(expression.Text) || expression.Context?.Environment?.Aggregates.Any(aggregate => aggregate.Name == expression.Text) == true));
+        (IsBuiltinPlainAggregate(expression.Text) || expression.Context?.Environment?.Aggregates.Any(aggregate => aggregate.Name == expression.Text &&
+            aggregate.Arguments.Count == (expression.Args is [{ Op: "star" }] ? 0 : expression.Args.Length)) == true));
     internal static bool IsBuiltinPlainAggregate(string name) => AggregateMoments.Single(name) || AggregateMoments.Pair(name) || AggregateJson.IsJson(name)
         || name is "count" or "sum" or "avg" or "min" or "max" or "bool_and" or "bool_or" or "every" or "array_agg" or "string_agg" or "bit_and" or "bit_or" or "bit_xor";
     private static bool Contains(Expression expression) => IsAggregate(expression) || expression.Op == "call" && expression.Text == "grouping" || expression.Args.Any(Contains) || expression.Window is { } window && (window.Partition.Any(Contains) || window.Order.Any(key => Contains(key.Expression)));
@@ -100,7 +101,25 @@ internal static class AggregateResolve
                 {
                     var orderedName = expression.Text; var hypothetical = AggregateOrdered.Hypothetical(orderedName);
                     var orders = expression.AggregateOrder ?? [];
-                    if (!AggregateOrdered.Known(orderedName) || orders.Length == 0 ||
+                    if (!AggregateOrdered.Known(orderedName))
+                    {
+                        // WITHIN GROUP lookup combines the direct arguments and order keys.
+                        // Missing signatures keep 42883. A matching plain call is 42809.
+                        var directArgs = expression.Args.Where(arg => arg.Op != "star");
+                        var plain = expression with { Op = "call", AggregateOrder = null,
+                            Args = directArgs.Concat(orders.Select(order => order.Expression)).ToArray() };
+                        if (IsAggregate(plain)) _ = Rewrite(plain);
+                        else _ = Resolve.Expr(plain);
+                        throw new SqlException(SqlStates.WrongObjectType, "WITHIN GROUP requires an ordered-set aggregate");
+                    }
+                    if (expression.Args is [{ Op: "star" }])
+                    {
+                        if (orderedName != "mode") throw new SqlException(SqlStates.UndefinedFunction, "ordered aggregate requires arguments");
+                        expression = expression with { Args = [] };
+                    }
+                    if (expression.Context?.Environment?.Aggregates.Any(a => a.Name == orderedName && a.Arguments.Count == expression.Args.Length + orders.Length) == true)
+                        throw new SqlException(SqlStates.WrongObjectType, "WITHIN GROUP requires an ordered-set aggregate");
+                    if (orders.Length == 0 ||
                         (hypothetical ? expression.Args.Length != orders.Length : orders.Length != 1 || expression.Args.Length != (orderedName == "mode" ? 0 : 1)))
                         throw new SqlException(SqlStates.UndefinedFunction, "invalid ordered-set aggregate arguments");
                     if (expression.Args.Any(Contains) || orders.Any(key => Contains(key.Expression))) throw new SqlException(SqlStates.GroupingError, "nested aggregate");
@@ -141,7 +160,8 @@ internal static class AggregateResolve
                 // extensibility.md §4.2.3: a host aggregate, after the built-in aggregates are tried.
                 if (HostAggregateResolve.Resolve(expression) is { } hostCall)
                 {
-                    if (expression.Args.Any(WindowResolve.Contains) || (expression.AggregateOrder ?? []).Any(key => WindowResolve.Contains(key.Expression))) throw new SqlException(SqlStates.GroupingError, "window inside aggregate");
+                    if (expression.Args.Any(WindowResolve.Contains)) throw new SqlException(SqlStates.GroupingError, "window inside aggregate");
+                    if ((expression.AggregateOrder ?? []).Any(key => WindowResolve.Contains(key.Expression))) throw new SqlException(SqlStates.GroupingError, "window inside aggregate order");
                     var hostOrder = (expression.AggregateOrder ?? []).Select(key => new SortPlan(Resolve.Expr(key.Expression), key.Descending, key.NullsFirst ?? key.Descending)).ToArray();
                     foreach (var key in hostOrder) { Resolve.RequireOrderable(key.Expression.Type); CollationRules.Require(key.Expression, true); }
                     if (expression.Op == "call_distinct") foreach (var arg in hostCall.Arguments) Resolve.RequireOrderable(arg.Type);
@@ -150,17 +170,24 @@ internal static class AggregateResolve
                     var hostFilter = expression.Predicate is null ? null : Resolve.Expr(expression.Predicate);
                     if (hostFilter is not null && !hostFilter.Type.IsBooleanContext()) throw Errors.Type("aggregate FILTER requires boolean");
                     var hostSlot = keys.Length + groupingCalls.Count + aggregates.Count;
-                    aggregates.Add(new AggregatePlan(expression.Text, hostCall.Arguments[0], hostCall.Aggregate.Result, expression.Op == "call_distinct", hostFilter, hostCall.Arguments[1..], hostOrder) { Host = hostCall.Aggregate });
+                    aggregates.Add(new AggregatePlan(expression.Text, hostCall.Arguments.FirstOrDefault(), hostCall.Aggregate.Result,
+                        expression.Op == "call_distinct", hostFilter, hostCall.Arguments.Skip(1).ToArray(), hostOrder) { Host = hostCall.Aggregate });
                     return new("bound", expression.Text, [], Binding: new("column", hostCall.Aggregate.Result, default, [], Slot: hostSlot));
                 }
+                if (!IsBuiltinPlainAggregate(expression.Text)) throw new SqlException(SqlStates.UndefinedFunction, "invalid aggregate arguments");
+                if (expression.Args.Length == 0 && expression.Text == "count") throw new SqlException(SqlStates.WrongObjectType, "count must be called with *");
                 if (expression.Args.Length != (expression.Text == "string_agg" || AggregateMoments.Pair(expression.Text) || AggregateJson.Object(expression.Text) ? 2 : 1)) throw new SqlException(SqlStates.UndefinedFunction, "aggregate requires one argument");
-                if (expression.Args.Any(WindowResolve.Contains) || (expression.AggregateOrder ?? []).Any(key => WindowResolve.Contains(key.Expression))) throw new SqlException(SqlStates.GroupingError, "window inside aggregate");
-                var argument = expression.Args[0].Op == "star" ? null : Resolve.Expr(expression.Args[0]);
+                if (expression.Args.Any(WindowResolve.Contains)) throw new SqlException(SqlStates.GroupingError, "window inside aggregate");
+                if ((expression.AggregateOrder ?? []).Any(key => WindowResolve.Contains(key.Expression))) throw new SqlException(SqlStates.GroupingError, "window inside aggregate order");
+                var hint = expression.Text is "bool_and" or "bool_or" or "every" ? SqlType.Boolean : SqlType.Unknown;
+                var argument = expression.Args[0].Op == "star" ? null : Resolve.Expr(expression.Args[0], hint);
                 var name = expression.Text;
                 if (argument is null && (expression.AggregateOrder is { Length: > 0 } || expression.Op == "call_distinct")) throw Errors.Syntax("star aggregate cannot use DISTINCT or ORDER BY");
                 if (argument is null && name != "count") throw new SqlException(SqlStates.UndefinedFunction, "star requires count");
-                if (name == "string_agg" && argument is not null) argument = Resolve.BpcharToText(argument);
+                if (name == "string_agg" && argument is not null) argument = Resolve.TextSlot(Resolve.BpcharToText(argument));
                 var type = argument?.Type ?? SqlType.Unknown;
+                if (type == SqlType.Unknown && (name is "sum" or "avg" or "bit_and" or "bit_or" or "bit_xor" || AggregateMoments.Single(name)))
+                    throw new SqlException(SqlStates.AmbiguousFunction, $"function {name} is not unique");
                 if (name is "min" or "max" || expression.Op == "call_distinct") Resolve.RequireOrderable(type);
                 if (name is "sum" or "avg" && !type.IsNumeric()) throw new SqlException(SqlStates.UndefinedFunction, "numeric aggregate argument required");
                 if (name is "bool_and" or "bool_or" or "every" && type != SqlType.Boolean) throw new SqlException(SqlStates.UndefinedFunction, "boolean aggregate argument required");
@@ -173,11 +200,18 @@ internal static class AggregateResolve
                     argument = Resolve.Adapt(expression.Args[0], argument!, type);
                 }
                 if (name == "string_agg" && type.Kind is not (SqlKind.Text or SqlKind.Bytea)) throw new SqlException(SqlStates.UndefinedFunction, "string_agg requires text or bytea");
-                var extra = expression.Args.Skip(1).Select(arg => name == "string_agg" ? Resolve.BpcharToText(Resolve.Expr(arg, type)) : Resolve.Expr(arg)).ToArray();
+                var extra = expression.Args.Skip(1).Select(arg => name == "string_agg" ? Resolve.TextSlot(Resolve.BpcharToText(Resolve.Expr(arg, type))) : Resolve.Expr(arg)).ToArray();
                 if ((AggregateMoments.Single(name) || AggregateMoments.Pair(name)) && (!type.IsNumeric() || extra.Any(arg => !arg.Type.IsNumeric())))
                     throw new SqlException(SqlStates.UndefinedFunction, "statistical aggregate requires numeric arguments");
+                if (AggregateMoments.Pair(name))
+                {
+                    argument = Resolve.FloatOperand(argument!);
+                    extra[0] = Resolve.FloatOperand(extra[0]);
+                }
                 if (name == "string_agg" && (type.Kind is not (SqlKind.Text or SqlKind.Bytea) || extra[0].Type != type)) throw new SqlException(SqlStates.UndefinedFunction, "string_agg requires matching text or bytea inputs");
                 var inputOrder = (expression.AggregateOrder ?? []).Select(key => new SortPlan(Resolve.Expr(key.Expression), key.Descending, key.NullsFirst ?? key.Descending)).ToArray();
+                if (name == "string_agg" && expression.Op == "call_distinct")
+                    inputOrder = inputOrder.Select(key => key with { Expression = Resolve.TextSlot(key.Expression) }).ToArray();
                 foreach (var key in inputOrder) { Resolve.RequireOrderable(key.Expression.Type); CollationRules.Require(key.Expression, true); }
                 if (expression.Op == "call_distinct" && inputOrder.Any(key => argument is null || !Resolve.Equivalent(key.Expression, argument) && !extra.Any(arg => Resolve.Equivalent(arg, key.Expression))))
                     throw new SqlException(SqlStates.InvalidColumnReference, "DISTINCT aggregate order key must be an argument");
@@ -210,6 +244,8 @@ internal static class AggregateResolve
                 var slot = keys.Length + groupingCalls.Count + aggregates.Count;
 
                 var collation = CollationRules.Collatable(result) ? argument?.Collation : null;
+                if (type == SqlType.Unknown && (name is "sum" or "avg" or "bit_and" or "bit_or" or "bit_xor" || AggregateMoments.Single(name)))
+                    throw new SqlException(SqlStates.AmbiguousFunction, $"function {name} is not unique");
                 if (name is "min" or "max" || expression.Op == "call_distinct") CollationRules.Require(collation, expression.Op == "call_distinct");
                 aggregates.Add(new(name, argument, result, expression.Op == "call_distinct", filter, extra, inputOrder, Collation: collation));
                 return new("bound", name, [], Binding: new("column", result, default, [], Slot: slot, Collation: collation));

@@ -236,43 +236,25 @@ internal enum TemporalFunctions {
         return try interval(Int128(sign * (year * 12 + month)), Int128(sign * day), Int128(sign * (((hour * 60 + minute) * 60 + second) * 1_000_000 + micros)))
     }
 
-    /// The factor's input width is capped by interval.md. Rational intermediates
-    /// use our own limbs so a large common numerator cannot cause false overflow.
-    static func scale(_ value: SQLInterval, factor: SQLDecimal, divide: Bool = false) throws -> SQLInterval {
-        if divide && factor.isZero { throw JedError("22012", "division by zero") }
-        // The shared cascade corpus admits a zero interval independently of
-        // the factor's magnitude; no rational intermediate is needed here.
-        if value.months == 0 && value.days == 0 && value.microseconds == 0 { return value }
-        let reduced = factor.rescaledUncapped(to: DecimalFunctions.minimumScale(factor), round: false)
-        guard max(1, reduced.precision - reduced.scale) <= 18, reduced.scale <= 18 else {
-            throw JedError("22008", "interval factor has too many digits")
-        }
-        let coefficient = SQLDecimal(negative: reduced.negative, magnitude: reduced.magnitude, scale: 0)
-        let denominator = SQLDecimal(negative: false, magnitude: BigMagnitude(1).shiftedDecimal(reduced.scale), scale: 0)
-        let numerator = divide ? (reduced.negative ? denominator.negated() : denominator) : coefficient
-        let divisor = divide ? coefficient.absolute() : denominator
-        func quotientRemainder(_ value: SQLDecimal) throws -> (SQLDecimal, SQLDecimal) {
-            let q = try value.divided(divisor, scale: 0, round: false)
-            return (q, value.addingUncapped(q.multiplyingUncapped(divisor).negated()))
-        }
-        func rounded(_ value: SQLDecimal) throws -> SQLDecimal {
-            let (q, r) = try quotientRemainder(value)
-            let order = r.absolute().multiplyingUncapped(SQLDecimal(2)).compare(to: divisor)
-            return order > 0 || order == 0 && (q.limbs.first ?? 0) % 2 != 0 ? q.addingUncapped(SQLDecimal(value.negative ? -1 : 1)) : q
-        }
-        let (months, fractionMonths) = try quotientRemainder(SQLDecimal(Int64(value.months)).multiplyingUncapped(numerator))
-        let monthDays = try rounded(fractionMonths.multiplyingUncapped(SQLDecimal(30_000_000)))
-        let monthDaysInteger = try monthDays.divided(SQLDecimal(1_000_000), scale: 0, round: false)
-        let monthDaysFraction = monthDays.addingUncapped(monthDaysInteger.multiplyingUncapped(SQLDecimal(-1_000_000)))
-        var (days, fractionDays) = try quotientRemainder(SQLDecimal(Int64(value.days)).multiplyingUncapped(numerator))
-        var secondsRemainder = try rounded(fractionDays.multiplyingUncapped(SQLDecimal(Temporal.microsPerDay))
-            .addingUncapped(monthDaysFraction.multiplyingUncapped(SQLDecimal(86_400)).multiplyingUncapped(divisor)))
-        let wholeDays = try secondsRemainder.divided(SQLDecimal(Temporal.microsPerDay), scale: 0, round: false)
-        days = days.addingUncapped(wholeDays).addingUncapped(monthDaysInteger)
-        secondsRemainder = secondsRemainder.addingUncapped(wholeDays.multiplyingUncapped(SQLDecimal(-Temporal.microsPerDay)))
-        let micros = try rounded(SQLDecimal(value.microseconds).multiplyingUncapped(numerator).addingUncapped(secondsRemainder.multiplyingUncapped(divisor)))
-        guard let m = Int128(months.description), let d = Int128(days.description), let u = Int128(micros.description) else { throw Temporal.overflow("interval") }
-        return try interval(m, d, u)
+    /// interval.md §5. Each multiply or divide is rounded separately. Both
+    /// cascade remainders use the PostgreSQL TSROUND quantization.
+    static func scale(_ value: SQLInterval, factor: Double, divide: Bool = false) throws -> SQLInterval {
+        if divide && factor == 0 { throw JedError("22012", "division by zero") }
+        func scaled(_ x: Double) -> Double { divide ? x / factor : x * factor }
+        func quantize(_ x: Double) -> Double { (x * 1e6).rounded(.toNearestOrEven) / 1e6 }
+        let months = scaled(Double(value.months)), days = scaled(Double(value.days))
+        guard let m = Int32(exactly: months.rounded(.towardZero)),
+              let d = Int32(exactly: days.rounded(.towardZero)) else { throw Temporal.overflow("interval") }
+        let extraDays = quantize((months - Double(m)) * 30)
+        let wholeDays = extraDays.rounded(.towardZero)
+        var seconds = quantize((days - Double(d) + (extraDays - wholeDays)) * 86_400)
+        let carry = (seconds / 86_400).rounded(.towardZero)
+        seconds -= carry * 86_400
+        let micros = (scaled(Double(value.microseconds)) + seconds * 1e6).rounded(.toNearestOrEven)
+        guard let u = Int64(exactly: micros),
+              let totalDays = Int32(exactly: Double(d) + carry + wholeDays),
+              m != Int32.min || totalDays != Int32.min || u != Int64.min else { throw Temporal.overflow("interval") }
+        return SQLInterval(months: m, days: totalDays, microseconds: u)
     }
 
     static func isoWeek(_ days: Int64) -> (week: Int64, year: Int64) {

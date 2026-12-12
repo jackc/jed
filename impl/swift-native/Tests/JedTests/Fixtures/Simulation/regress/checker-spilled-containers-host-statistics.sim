@@ -1,0 +1,22 @@
+# Images every core writes that spec/fileformat/verify.rb --check-image rejected: an array, composite
+# or range value stored out of line ("a non-spillable type was stored external" — format.md *Column
+# classes* makes them spillable), ANALYZE facts on a host column (decoded before the host type was
+# erased to its class's type), and term facts on a bpchar[], host-element, enum[], keyable-composite[]
+# or jsonb[] column ("statistics term eligibility mismatch" — gin.md §1, statistics.md §4.5). The
+# cores were right; the checker was narrower than the spec. Found by the swift-native sim sweep.
+# format: simulation
+# profile: ddl-churn
+# seed: 3
+# page_size: 256
+# clock: 1700000000000000
+open w1 write
+on w1 CREATE TYPE mood AS ENUM ('lo', 'mid', 'hi')
+on w1 CREATE TYPE pair AS (a i32, b text)
+on w1 CREATE TABLE t1 (id i64 PRIMARY KEY, c1 bytea[], c2 pair, c3 numrange)
+on w1 INSERT INTO t1 (id, c1, c2, c3) SELECT g, ARRAY[decode(md5(g::text) || md5((g + 1)::text) || md5((g + 2)::text) || md5((g + 3)::text) || md5((g + 4)::text) || md5((g + 5)::text), 'hex')], ROW(g, md5(g::text) || md5((g + 7)::text) || md5((g + 8)::text) || md5((g + 9)::text) || md5((g + 10)::text) || md5((g + 11)::text))::pair, numrange(0, ('1' || repeat('7', 300))::decimal) FROM generate_series(1, 6) g
+on w1 CREATE TABLE t2 (id i64 PRIMARY KEY, c1 flag, c2 bpchar[], c3 tag(2)[], c4 mood[], c5 pair[], c6 jsonb[])
+on w1 INSERT INTO t2 (id, c1, c2, c3, c4, c5, c6) SELECT g, (g % 3 = 0), ARRAY[substr(md5(g::text), 1, 2)]::bpchar[], ARRAY[substr(md5(g::text), 1, 2), 'a']::tag(2)[], ARRAY['lo', 'hi']::mood[], ARRAY[ROW(g % 2, 'x')::pair], ARRAY[jsonb_build_object('k', g % 2)] FROM generate_series(1, 12) g
+on w1 ANALYZE t2
+commit w1
+crash process
+check

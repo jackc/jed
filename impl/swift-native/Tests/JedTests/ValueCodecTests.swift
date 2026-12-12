@@ -3,6 +3,31 @@ import XCTest
 @testable import Jed
 
 final class ValueCodecTests: XCTestCase {
+    func testStoredJSONPathValidation() throws {
+        let type = TypeDescriptor(.scalar(.jsonpath))
+        let arrayType = TypeDescriptor(.array(type.type))
+        let limit = "$" + String(repeating: " + 1", count: 256)
+        for source in ["lax $.a", limit] {
+            let raw = Array(source.utf8)
+            let value = try ValueCodec.decodeRawBody(raw, type: type)
+            XCTAssertEqual(try ValueCodec.encodeRawBody(value, type: type), raw)
+        }
+        code("XX001") { _ = try ValueCodec.decodeRawBody([0xff], type: type) }
+        for source in ["$[", limit + " + 1"] {
+            let text = try SQLText(source)
+            let bytes = try ValueCodec.encode(.jsonpath(text), type: type)
+            let nested = try ValueCodec.encode(.array(SQLArray(elements: [.jsonpath(text)])), type: arrayType)
+            XCTAssertThrowsError(try ValueCodec.decodeRawBody(text.utf8, type: type)) {
+                XCTAssertEqual(($0 as? JedError)?.code, "XX001")
+                XCTAssertEqual(($0 as? JedError)?.message, "invalid stored jsonpath value")
+            }
+            code("XX001") { _ = try ValueCodec.decode(bytes, type: type) }
+            code("XX001") { _ = try ValueCodec.decode(nested, type: arrayType) }
+            let scratch = try SpillRowCodec.encode([.jsonpath(text)])
+            code("58030") { _ = try SpillRowCodec.decode(scratch) }
+        }
+    }
+
     private func documents() throws -> [String: [String: Any]] {
         let url = try XCTUnwrap(Bundle.module.url(forResource: "SpecSnapshot", withExtension: "json", subdirectory: "Fixtures"))
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])

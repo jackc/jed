@@ -161,6 +161,9 @@ internal struct IntervalPlan {
     static func reversed(_ operation: String) -> String {
         ["<": ">", "<=": ">=", ">": "<", ">=": "<="][operation] ?? operation
     }
+    static func floatPair(_ left: ScalarType, _ right: ScalarType) -> Bool {
+        TypeRules.family(left) == "float" && TypeRules.family(right) == "float"
+    }
     static func comparison(_ expression: ResolvedExpression, column: Int, type: TypeDescriptor) -> Term? {
         guard case .binary(let operation, let lhs, let rhs, let comparison) = expression.node,
               ["=", "<", "<=", ">", ">="].contains(operation),
@@ -172,7 +175,7 @@ internal struct IntervalPlan {
         let compatible: Bool
         if value.type == nil || value.type?.type == type.type { compatible = true }
         else if case .scalar(let a) = value.type?.type, case .scalar(let b) = type.type {
-            compatible = a.integerWidth != nil && b.integerWidth != nil
+            compatible = a.integerWidth != nil && b.integerWidth != nil || floatPair(a, b)
         } else { compatible = false }
         guard compatible else { return nil }
         return Term(operation: op, source: value, expression: expression)
@@ -180,7 +183,8 @@ internal struct IntervalPlan {
     private static func array(_ expression: ResolvedExpression, column: Int, type: TypeDescriptor) -> ArraySource? {
         func promoted(_ input: SQLType?) -> Bool {
             guard case .scalar(let target) = type.type, case .scalar(let source) = input else { return false }
-            return (target.integerWidth != nil || target == .decimal) && (source.integerWidth != nil || source == .decimal)
+            return floatPair(target, source) ||
+                (target.integerWidth != nil || target == .decimal) && (source.integerWidth != nil || source == .decimal)
         }
         if case .subquery(let query) = expression.node, !query.correlated, query.rowArity == nil,
            case .membership("=", false, false, let membership, let operand) = query.kind,
@@ -195,12 +199,7 @@ internal struct IntervalPlan {
               Self.column(operand) == column,
               (comparison.collation?.description ?? "C") == (type.collation?.description ?? "C"),
               case .array(let input) = value.type?.type else { return nil }
-        // The float pair is an array-only promotion (cost.md §3 "OR / IN-list").
-        var floats = false
-        if case .scalar(let key) = type.type, case .scalar(let element) = input {
-            floats = (key == .f32 && element == .f64) || (key == .f64 && element == .f32)
-        }
-        guard input == type.type || promoted(input) || floats else { return nil }
+        guard input == type.type || promoted(input) else { return nil }
         if source(value) { return .value(value) }
         if input == type.type, case .array(let elements, false) = value.node, elements.allSatisfy(source) { return .elements(elements) }
         return nil

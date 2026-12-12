@@ -281,7 +281,7 @@ internal struct PlanCardinality {
     /// The column types with the numeric distance §6.2 interpolates over.
     private static func interpolates(_ type: TypeDescriptor) -> Bool {
         // An integer class interpolates as its built-in (host-types.md §4).
-        if case .host(let host) = type.type { return host.registeredClass.integerRange != nil }
+        if case .host(let host) = type.type { return host.registeredClass.integerRange != nil || host.registeredClass == .decimal }
         guard case .scalar(let scalar) = type.type else { return false }
         return [.i16, .i32, .i64, .date, .timestamp, .timestamptz, .time, .decimal].contains(scalar)
     }
@@ -290,6 +290,10 @@ internal struct PlanCardinality {
     /// microseconds, whose ±infinity sentinels are their extreme values) and an
     /// exact floor division for decimal. Nil when the values are not one family.
     private static func bucketOffset(_ lo: SQLValue, _ v: SQLValue, _ hi: SQLValue, scale: Int64) -> Int64? {
+        if case .host(let lower) = lo, case .host(let probe) = v, case .host(let upper) = hi,
+           lower.type.layoutClass == .decimal {
+            return bucketOffset(lower.carrier, probe.carrier, upper.carrier, scale: scale)
+        }
         func decimal(_ value: SQLValue) -> SQLDecimal? {
             switch value {
             case .decimal(let number): number

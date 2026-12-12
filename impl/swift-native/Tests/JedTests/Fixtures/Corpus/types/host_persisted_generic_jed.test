@@ -1,0 +1,313 @@
+# Generic host functions in persisted expressions (spec/design/builtin-registration.md §7 step 7b;
+# extensibility.md §4.2.6, §7.1, §8.1): a host function with a family, polymorphic or container
+# signature backs an index key, a partial index's predicate, a UNIQUE index, a table CHECK, a stored
+# generated column and a domain check, under the same rules a concrete one does (immutable for an
+# index and a generated column, a component identity everywhere). Each call keeps binding its types
+# per row from the stored text; the persisted dependency names the function's slots by spelling, so
+# it is pinned by the fileformat golden hostfunc_generic_index_table.jed and a file reopened under
+# another registry by the per-core unit tests. Through the `layouts` test extension's generic
+# functions (types/host_signature_jed.test): fam_double(family:integer) → same_as_input beside the
+# exact fam_double(i32) → text, fam_max(family:integer, family:integer) → promoted, same(anyelement),
+# first_elem(anyarray) → anyelement, pick(anycompatible, anycompatible), range_lo(anyrange) →
+# anyelement, enum_text(anyenum) → text, arr_total(i64[]) → i64 and words(text) → text[]. A virtual
+# generation expression keeps PostgreSQL's 0A000. jed-only (the extension has no PostgreSQL
+# counterpart); cross-core-checked.
+# requires: host.types, host.generic_signatures, host.persisted_deps, host.persisted_generic_deps, ddl.create_table, ddl.primary_key, ddl.check, ddl.secondary_index, ddl.index_expr, ddl.index_partial, ddl.unique, ddl.generated_column, ddl.generated_column_virtual, ddl.alter_table, types.enum, types.domain, dml.insert, dml.update, dml.delete, query.select, query.where_eq, query.order_by, query.aggregates, query.select_no_from, cast.explicit, types.i16, types.i32, types.i64, types.text, types.array, types.range
+# load-extension: layouts
+
+statement ok
+CREATE TABLE n (id i32 PRIMARY KEY, a i16, b i32, c i64, xs i64[], r int8range)
+
+statement ok
+INSERT INTO n VALUES (1, 3, 4, 5, ARRAY[7, 8], int8range(2, 9)), (2, -2, 6, -7, ARRAY[1], int8range(10, 12)),
+  (3, 30, -1, 11, '{}'::i64[], NULL)
+
+# ---- index keys ---------------------------------------------------------------------------------------
+
+# A family slot with a same_as_input result: the key is the call's own width.
+statement ok
+CREATE INDEX n_fam_c ON n (fam_double(c))
+
+# types: i32
+query I nosort
+SELECT id FROM n WHERE fam_double(c) = 10
+----
+1
+
+# An i16 argument binds the family slot at i16, an i32 one the exact overload (a concrete dependency).
+statement ok
+CREATE INDEX n_fam_a ON n (fam_double(a))
+
+statement ok
+CREATE INDEX n_fam_b ON n (fam_double(b))
+
+# types: i32, i16, text
+query IIT nosort
+SELECT id, fam_double(a), fam_double(b) FROM n ORDER BY id
+----
+1
+6
+exact 4
+2
+-4
+exact 6
+3
+60
+exact -1
+
+# A write computes every key: 2 × 20000 is out of i16's range, before anything is stored.
+statement error 22003
+INSERT INTO n VALUES (4, 20000, 0, 0, NULL, NULL)
+
+# types: i64
+query I nosort
+SELECT count(*) FROM n
+----
+3
+
+# A polymorphic slot and result, a container slot, and a promoted result over two family slots.
+statement ok
+CREATE INDEX n_first ON n (first_elem(xs))
+
+statement ok
+CREATE INDEX n_total ON n (arr_total(xs))
+
+statement ok
+CREATE INDEX n_lo ON n (range_lo(r))
+
+statement ok
+CREATE INDEX n_max ON n (fam_max(a, c))
+
+# types: i32
+query I nosort
+SELECT id FROM n WHERE first_elem(xs) = 7
+----
+1
+
+# types: i32
+query I nosort
+SELECT id FROM n WHERE arr_total(xs) = 15
+----
+1
+
+# types: i32
+query I nosort
+SELECT id FROM n WHERE range_lo(r) = 10
+----
+2
+
+# types: i32, i64
+query II nosort
+SELECT id, fam_max(a, c) FROM n ORDER BY id
+----
+1
+5
+2
+-2
+3
+30
+
+# UPDATE maintains every key.
+statement ok
+UPDATE n SET c = 20, xs = ARRAY[9] WHERE id = 2
+
+# types: i32
+query I nosort
+SELECT id FROM n WHERE fam_double(c) = 40
+----
+2
+
+# types: i32
+query I nosort
+SELECT id FROM n WHERE first_elem(xs) = 9
+----
+2
+
+# ---- a partial index and a UNIQUE index ----------------------------------------------------------------
+
+statement ok
+CREATE INDEX n_part ON n (id) WHERE fam_max(a, b) > 5
+
+# types: i32
+query I nosort
+SELECT id FROM n WHERE fam_max(a, b) > 5 ORDER BY id
+----
+2
+3
+
+statement ok
+CREATE UNIQUE INDEX n_uniq ON n (pick(b, c))
+
+statement error 23505
+INSERT INTO n VALUES (5, 0, 4, 0, NULL, NULL)
+
+statement ok
+INSERT INTO n VALUES (5, 0, 40, 0, NULL, NULL)
+
+# ---- CHECK constraints ---------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE chk (id i32 PRIMARY KEY, x i64 CHECK (fam_double(x) > 0), s text CHECK (same(s) <> 'no'),
+  ws text CHECK (words(ws) <> ARRAY['x']))
+
+statement ok
+INSERT INTO chk VALUES (1, 4, 'yes', 'a b')
+
+statement error 23514
+INSERT INTO chk VALUES (2, -4, 'yes', 'a')
+
+statement error 23514
+INSERT INTO chk VALUES (2, 4, 'no', 'a')
+
+statement error 23514
+INSERT INTO chk VALUES (2, 4, 'yes', ' x ')
+
+statement error 23514
+UPDATE chk SET x = 0 WHERE id = 1
+
+# ADD CONSTRAINT checks the existing rows.
+statement error 23514
+ALTER TABLE chk ADD CONSTRAINT chk_small CHECK (fam_max(x, 0) < 3)
+
+statement ok
+ALTER TABLE chk ADD CONSTRAINT chk_small CHECK (fam_max(x, 0) < 5)
+
+statement error 23514
+INSERT INTO chk VALUES (3, 5, 'yes', 'a')
+
+# ---- stored generated columns ------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE g (id i32 PRIMARY KEY, a i16, xs i64[],
+  d i16 GENERATED ALWAYS AS (fam_double(a)) STORED,
+  f i64 GENERATED ALWAYS AS (first_elem(xs)) STORED,
+  t i64 GENERATED ALWAYS AS (arr_total(xs)) STORED)
+
+statement ok
+INSERT INTO g (id, a, xs) VALUES (1, 4, ARRAY[3, 5]), (2, NULL, NULL)
+
+# types: i32, i16, i64, i64
+query IIII nosort
+SELECT id, d, f, t FROM g ORDER BY id
+----
+1
+8
+3
+8
+2
+NULL
+NULL
+NULL
+
+# An UPDATE recomputes; out of the column's width is 22003.
+statement ok
+UPDATE g SET a = 7, xs = ARRAY[10] WHERE id = 2
+
+statement error 22003
+UPDATE g SET a = 20000 WHERE id = 1
+
+# types: i32, i16, i64, i64
+query IIII nosort
+SELECT id, d, f, t FROM g ORDER BY id
+----
+1
+8
+3
+8
+2
+14
+10
+10
+
+# ADD COLUMN computes every row; SET EXPRESSION recomputes them.
+statement ok
+ALTER TABLE g ADD COLUMN p i64 GENERATED ALWAYS AS (pick(a, id)) STORED
+
+statement ok
+ALTER TABLE g ALTER COLUMN d SET EXPRESSION AS (same(a))
+
+# types: i32, i16, i64
+query III nosort
+SELECT id, d, p FROM g ORDER BY id
+----
+1
+4
+4
+2
+7
+7
+
+# An index over a generated column of a generic function.
+statement ok
+CREATE INDEX g_f ON g (f)
+
+# types: i32
+query I nosort
+SELECT id FROM g WHERE f = 10
+----
+2
+
+# A virtual column refuses a host function as PostgreSQL refuses an extension's.
+statement error 0A000
+CREATE TABLE v (a i64, d i64 GENERATED ALWAYS AS (fam_double(a)) VIRTUAL)
+
+# ---- domain checks -------------------------------------------------------------------------------------
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE DOMAIN nonneg AS i64 CHECK (fam_max(VALUE, 0) = VALUE)
+
+statement ok
+CREATE DOMAIN cheerful AS mood CHECK (enum_text(VALUE) <> 'sad')
+
+statement ok
+CREATE TABLE dm (id i32 PRIMARY KEY, n nonneg, m cheerful)
+
+statement ok
+INSERT INTO dm VALUES (1, 3, 'ok'), (2, NULL, NULL)
+
+statement error 23514
+INSERT INTO dm VALUES (3, -1, 'ok')
+
+statement error 23514
+INSERT INTO dm VALUES (3, 1, 'sad')
+
+statement error 23514
+SELECT CAST(-5 AS nonneg)
+
+# types: i64
+query I nosort
+SELECT CAST(5 AS nonneg)
+----
+5
+
+# A check added NOT VALID skips the existing rows; VALIDATE checks them.
+statement ok
+ALTER DOMAIN nonneg ADD CONSTRAINT nonneg_small CHECK (fam_double(VALUE) < 4) NOT VALID
+
+statement error 23514
+INSERT INTO dm VALUES (4, 2, 'ok')
+
+statement error 23514
+ALTER DOMAIN nonneg VALIDATE CONSTRAINT nonneg_small
+
+statement ok
+UPDATE dm SET n = 1 WHERE id = 1
+
+statement ok
+ALTER DOMAIN nonneg VALIDATE CONSTRAINT nonneg_small
+
+# ---- reads and deletes ---------------------------------------------------------------------------------
+
+statement ok
+DELETE FROM n WHERE fam_double(c) = 10
+
+# types: i32
+query I nosort
+SELECT id FROM n ORDER BY id
+----
+2
+3
+5

@@ -166,7 +166,7 @@ cellValue c = case cValue c of
       KJson -> Right (Value (cType c) (DJson (decode content)))
       KBytea -> Right (Value (cType c) (DBytes content))
       KHost | varbytesHost (cType c) -> Right (Value (cType c) (DBytes content))
-      KJsonpath -> Left (featureNotSupported "stored jsonpath decode requires the jsonpath compiler")
+      KJsonpath -> decodeStoredPath (cType c) content
       _ -> runReader (decodeBody (cType c) <* rEnd) content
 
 rowValues :: Row -> Result [Value]

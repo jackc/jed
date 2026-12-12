@@ -4,7 +4,7 @@
 # under the new type and fails the same way (42704 "has no default operator class"). A rejected ALTER
 # changes nothing: the index still serves its queries afterwards.
 # Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.gin_index, ddl.gist_index, ddl.alter_table, query.gin_jsonb_ops, dml.insert, query.select, query.order_by, expr.arithmetic, types.i32, types.text, types.json, types.jsonb, types.i64, types.array, types.range, query.gin_container_elements, func.jsonb_contains, func.array_containment, cast.operator
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, ddl.gin_index, ddl.gist_index, ddl.alter_table, query.gin_jsonb_ops, dml.insert, query.select, query.order_by, expr.arithmetic, expr.coalesce, types.i32, types.text, types.json, types.jsonb, types.i64, types.array, types.range, query.gin_container_elements, func.jsonb_contains, func.array_containment, cast.operator
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, a i32[], d jsonb, r int4range, n i32)
@@ -78,3 +78,25 @@ CREATE INDEX t_n ON t (n)
 # type as 0A000, as at CREATE INDEX
 statement error 0A000
 ALTER TABLE t ALTER COLUMN n TYPE json USING NULL
+
+# The expression still resolves but its result would no longer be key-encodable.
+# Both an empty index and one with entries must reject the type change.
+statement ok
+CREATE TABLE exprs (id i32 PRIMARY KEY, v text)
+
+statement ok
+CREATE INDEX exprs_key ON exprs ((coalesce(v, NULL)))
+
+statement error 0A000
+ALTER TABLE exprs ALTER COLUMN v TYPE json USING NULL
+
+statement ok
+INSERT INTO exprs VALUES (1, 'retained')
+
+statement error 0A000
+ALTER TABLE exprs ALTER COLUMN v TYPE json USING NULL
+
+query T nosort
+SELECT v FROM exprs
+----
+retained

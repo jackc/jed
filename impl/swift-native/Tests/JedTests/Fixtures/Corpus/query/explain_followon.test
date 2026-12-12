@@ -38,8 +38,8 @@ streaming
 
 # The verbose printer covers resolved control-flow and function nodes, not only binary predicates.
 # It prints the plan's expressions after plan-time constant folding (planner.md §3.7): `1 = 2` is
-# FALSE, so its arm is pruned, while the function call, which folding does not evaluate, stays as
-# written. A CASE whose first remaining condition is TRUE is just that arm's result.
+# FALSE, so its arm is pruned, while repeat(…), an amplifier whose evaluation reserves scalar bytes
+# and so is never folded, stays as written. A CASE whose first remaining condition is TRUE is just that arm's result.
 query ITT nosort
 EXPLAIN (VERBOSE, COSTS FALSE) SELECT CASE WHEN v > 1 THEN repeat('a', 2) WHEN 1 = 2 THEN 'c' ELSE 'b' END FROM t
 ----
@@ -55,13 +55,24 @@ Result
 output=[repeat('a', 2)]
 
 # bytea || prints as the binary operator; the SUBSTRING special form prints as its desugared call,
-# under the kernel name substring shares with substr.
+# under the kernel name substring shares with substr. Over constants, each is an immutable call that
+# folds to its value (planner.md §3.7); over a column read, each prints as its call.
 query ITT nosort
 EXPLAIN (VERBOSE, COSTS FALSE) SELECT bytea '\x01' || bytea '\x02', substring(bytea '\x0102' FROM 2), get_byte(bytea '\x01', 0)
 ----
 0
 Result
-output=[('\\x01' || '\\x02'), substr('\\x0102', 2), get_byte('\\x01', 0)]
+output=['\\x0102', '\\x02', 1]
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT b || b, substring(b FROM 2), get_byte(b, 0) FROM (SELECT v, decode('0102', 'hex') AS b FROM t) s
+----
+0
+Subquery s
+output=[(#1 || #1), substr(#1, 2), get_byte(#1, 0)]
+1
+Scan t
+Full scan; touched=1; output=[#1, '\\x0102']
 
 # the digest functions print under their SQL names (over a bytea column read, since a digest of a
 # constant folds to its value)
@@ -73,7 +84,7 @@ Subquery s
 output=[md5(cast(#0 as text)), md5(#1), sha224(#1), sha256(#1), sha384(#1), sha512(#1)]
 1
 Scan t
-Full scan; touched=1; output=[#1, decode('01', 'hex')]
+Full scan; touched=1; output=[#1, '\\x01']
 
 # width_bucket's array-threshold variant prints as its call. Its constant ARRAY[…] folds at plan
 # time (planner.md §3.7), so the thresholds print as an array literal.
@@ -93,22 +104,33 @@ Scan t
 Full scan; touched=1; output=[nullif(#1, 0), nullif(#1, 1.5)]
 
 # text || prints as the binary operator too, with a non-text operand under its text cast. (The cast
-# reads a column: a cast of a literal would fold to a text literal at plan time — planner.md §3.7.)
+# reads a column: a cast of a literal would fold to a text literal at plan time, and `'a' || 'b'`
+# folds to 'ab' — planner.md §3.7.)
 query ITT nosort
 EXPLAIN (VERBOSE, COSTS FALSE) SELECT 'a' || 'b', 'a' || v FROM t
 ----
 0
 Scan t
-Full scan; touched=1; output=[('a' || 'b'), ('a' || cast(#1 as text))]
+Full scan; touched=1; output=['ab', ('a' || cast(#1 as text))]
 
 # The POSITION and OVERLAY special forms print as their desugared calls; position shares strpos's
-# kernel name.
+# kernel name. Over constants they fold to their values; over column reads they print as calls.
 query ITT nosort
 EXPLAIN (VERBOSE, COSTS FALSE) SELECT position(bytea '\x02' IN decode('0102', 'hex')), overlay('abc' PLACING 'X' FROM 2), set_bit(bytea '\x01', 0, 0)
 ----
 0
 Result
-output=[strpos(decode('0102', 'hex'), '\\x02'), overlay('abc', 'X', 2), set_bit('\\x01', 0, 0)]
+output=[2, 'aXc', '\\x00']
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT position(b IN b), overlay(v::text PLACING 'X' FROM 2), set_bit(b, 0, 0) FROM (SELECT v, decode('0102', 'hex') AS b FROM t) s
+----
+0
+Subquery s
+output=[strpos(#1, #1), overlay(cast(#0 as text), 'X', 2), set_bit(#1, 0, 0)]
+1
+Scan t
+Full scan; touched=1; output=[#1, '\\x0102']
 
 statement error 42601
 EXPLAIN (COSTS, COSTS FALSE) SELECT 1

@@ -35,7 +35,8 @@ final class IndexAccess {
         var tableFacts = table.rows().structuralFacts(); long n = table.rows().size();
         long best = PlanEstimate.add(tableFacts.nodeCount(), PlanEstimate.mul(n, 1 + PlanEstimate.operations(predicate, constants, meter))); Selection selected = null;
         for (Engine.Index index : preferred == null ? table.indexes() : List.of(preferred)) {
-            if (!StoredDefinitions.parsed(index) || index.kind() != 0 || !CollationCompatibility.index(index, meter) || (!IndexDependencies.matches(index.timezoneDependencies(), meter.environment()) || !HostDependencies.matches(index.hostDependencies(), meter.environment()))) continue;
+            if (!StoredDefinitions.parsed(index) || index.kind() != 0 || !CollationCompatibility.index(index, meter) || (!IndexDependencies.matches(index.timezoneDependencies(), meter.environment()) || !HostDependencies.matches(index.hostDependencies(), meter))
+                || !HostDependencies.inferred(index, table, constants.queryEnvironment())) continue;
             if (index.predicate() != null) {
                 if (!PredicateImplication.normalized(normalize(predicate, names, alias), normalize(index.predicate(), table.columns().stream().map(Engine.Column::name).toList(), table.name()), constants, meter)) continue;
             }
@@ -142,7 +143,8 @@ final class IndexAccess {
         List<SqlParser.Expr> terms = new ArrayList<>(); conjuncts(selection.predicate(), terms);
         Bound chosen = null;
         for (Engine.Index index : List.of(selection.index())) {
-            if (!StoredDefinitions.parsed(index) || index.kind() != 0 || !CollationCompatibility.index(index, meter) || (!IndexDependencies.matches(index.timezoneDependencies(), meter.environment()) || !HostDependencies.matches(index.hostDependencies(), meter.environment()))) continue;
+            if (!StoredDefinitions.parsed(index) || index.kind() != 0 || !CollationCompatibility.index(index, meter) || (!IndexDependencies.matches(index.timezoneDependencies(), meter.environment()) || !HostDependencies.matches(index.hostDependencies(), meter))
+                || !HostDependencies.inferred(index, table, constants.queryEnvironment())) continue;
             if (index.predicate() != null) {
                 if (!PredicateImplication.normalized(normalize(predicate, names, alias), normalize(index.predicate(), table.columns().stream().map(Engine.Column::name).toList(), table.name()), constants, meter)) continue;
             }

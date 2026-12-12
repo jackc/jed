@@ -1,0 +1,46 @@
+# A host cover has no containment contract by default. In particular,
+# band_eq_ops.union(leaf, leaf) differs from the leaf. The old key must
+# still be found after shrinking the right child to a single entry.
+# requires: host.types, host.gist_opclass, host.named_gist_opclass, host.int_gist_opclass, ddl.create_table, ddl.primary_key, ddl.gist_index, dml.insert, dml.insert_multi_row, dml.delete, query.select, query.where_eq, query.order_by, query.point_lookup, types.i32, resource.cost_metering, resource.cost_limit, resource.query_memory
+# load-extension: layouts
+
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY, v band64)
+
+statement ok
+INSERT INTO b VALUES (1,'#1'),(2,'#2'),(3,'#3'),(4,'#4'),(5,'#5')
+
+statement ok
+CREATE INDEX b_g ON b USING gist(v band_eq_ops)
+
+# PK lookup 3, root 2, both leaves 2. The left payload is released before
+# visiting the right child, but all three visited entries are still held.
+# max_cost: 7
+statement error 54P01
+DELETE FROM b WHERE id=5
+
+# Peak 2 * C + 3 * 36 = 16460 bytes (16380 when encrypted).
+# max_query_memory_bytes: 16379
+statement error 54P05
+DELETE FROM b WHERE id=5
+
+# max_query_memory_bytes: 16460
+# cost: 7
+statement ok
+DELETE FROM b WHERE id=5
+
+# Slot order puts the 0x00 union before the surviving 0x01-prefixed leaf.
+# Search both children, then promote the previously visited left child.
+# cost: 8
+statement ok
+DELETE FROM b WHERE id=4
+
+# cost: 4
+statement ok
+DELETE FROM b WHERE id=3
+
+query I nosort
+SELECT id FROM b ORDER BY id
+----
+1
+2

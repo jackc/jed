@@ -23,11 +23,11 @@ SELECT id FROM t WHERE a AND b
 
 # boolean × boolean is comparable now, but a boolean compared with a non-boolean (here an
 # integer) is a type error
-statement error 42804
+statement error 42883
 SELECT id FROM t WHERE (a = b) = 1
 
 # arithmetic requires integer operands — adding to a boolean is a type error
-statement error 42804
+statement error 42883
 SELECT (a = b) + 1 FROM t WHERE id = 1
 
 # boolean ⇄ i32 casts have since landed (the boolean cast slice — types.md §9, cast/bool_int.test):

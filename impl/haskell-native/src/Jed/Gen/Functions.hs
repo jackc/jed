@@ -67,6 +67,7 @@ functionFacts =
   , FunctionFact "sign" 1 ["decimal"] "decimal" [] [] False "immutable" True
   , FunctionFact "sign" 1 ["float"] "f64" [] [] False "immutable" True
   , FunctionFact "factorial" 1 ["integer"] "decimal" [] [] True "immutable" False
+  , FunctionFact "div" 2 ["decimal", "decimal"] "decimal" [] [] True "immutable" False
   , FunctionFact "scale" 1 ["decimal"] "i32" [] [] False "immutable" False
   , FunctionFact "min_scale" 1 ["decimal"] "i32" [] [] False "immutable" True
   , FunctionFact "trim_scale" 1 ["decimal"] "decimal" [] [] False "immutable" True
@@ -134,16 +135,16 @@ functionFacts =
   , FunctionFact "array_position" 2 ["anycompatiblearray", "anycompatible"] "i32" [] [] True "immutable" False
   , FunctionFact "array_position" 3 ["anycompatiblearray", "anycompatible", "integer"] "i32" [] [] True "immutable" False
   , FunctionFact "array_positions" 2 ["anycompatiblearray", "anycompatible"] "i32[]" [] [] True "immutable" False
-  , FunctionFact "array_to_string" 2 ["anyarray", "text"] "text" [] [] True "immutable" False
-  , FunctionFact "array_to_string" 3 ["anyarray", "text", "text"] "text" [] [] True "immutable" False
+  , FunctionFact "array_to_string" 2 ["anyarray", "text"] "text" [] [] True "stable" False
+  , FunctionFact "array_to_string" 3 ["anyarray", "text", "text"] "text" [] [] True "stable" False
   , FunctionFact "string_to_array" 2 ["text", "text"] "text[]" [] [] True "immutable" False
   , FunctionFact "string_to_array" 3 ["text", "text", "text"] "text[]" [] [] True "immutable" False
   , FunctionFact "lower" 1 ["anyrange"] "anyelement" [] [] False "immutable" True
   , FunctionFact "upper" 1 ["anyrange"] "anyelement" [] [] False "immutable" True
   , FunctionFact "enum_first" 1 ["anyenum"] "anyenum" [] [] True "stable" False
   , FunctionFact "enum_last" 1 ["anyenum"] "anyenum" [] [] True "stable" False
-  , FunctionFact "enum_range" 1 ["anyenum"] "anyenumarray" [] [] True "stable" False
-  , FunctionFact "enum_range" 2 ["anyenum", "anyenum"] "anyenumarray" [] [] True "stable" False
+  , FunctionFact "enum_range" 1 ["anyenum"] "anyarray" [] [] True "stable" False
+  , FunctionFact "enum_range" 2 ["anyenum", "anyenum"] "anyarray" [] [] True "stable" False
   , FunctionFact "lower" 1 ["text"] "text" [] [] False "immutable" True
   , FunctionFact "upper" 1 ["text"] "text" [] [] False "immutable" True
   , FunctionFact "length" 1 ["text"] "i32" [] [] False "immutable" True
@@ -221,6 +222,7 @@ functionFacts =
   , FunctionFact "concat" 1 ["any"] "text" [] [] True "stable" False
   , FunctionFact "concat_ws" 2 ["text", "any"] "text" [] [] True "stable" False
   , FunctionFact "format" 2 ["text", "any"] "text" [] [] True "stable" False
+  , FunctionFact "format" 1 ["text"] "text" [] [] True "stable" False
   , FunctionFact "regexp_replace" 3 ["text", "text", "text"] "text" [] [] True "immutable" False
   , FunctionFact "regexp_replace" 4 ["text", "text", "text", "text"] "text" [] [] True "immutable" False
   , FunctionFact "regexp_match" 2 ["text", "text"] "text[]" [] [] True "immutable" False
@@ -260,6 +262,10 @@ functionFacts =
   , FunctionFact "tstzrange" 3 ["timestamptz", "timestamptz", "text"] "tstzrange" [] [] True "immutable" False
   , FunctionFact "daterange" 2 ["date", "date"] "daterange" [] [] True "immutable" False
   , FunctionFact "daterange" 3 ["date", "date", "text"] "daterange" [] [] True "immutable" False
+  , FunctionFact "int4range" 2 ["integer", "integer"] "i32range" [] [] True "immutable" False
+  , FunctionFact "int4range" 3 ["integer", "integer", "text"] "i32range" [] [] True "immutable" False
+  , FunctionFact "int8range" 2 ["integer", "integer"] "i64range" [] [] True "immutable" False
+  , FunctionFact "int8range" 3 ["integer", "integer", "text"] "i64range" [] [] True "immutable" False
   , FunctionFact "range_merge" 2 ["anyrange", "anyrange"] "anyrange" [] [] True "immutable" False
   , FunctionFact "jsonb_typeof" 1 ["jsonb"] "text" [] [] True "immutable" False
   , FunctionFact "json_typeof" 1 ["json"] "text" [] [] True "immutable" False
@@ -277,6 +283,21 @@ functionFacts =
   , FunctionFact "json_build_array" 1 ["any"] "json" [] [] True "immutable" False
   , FunctionFact "jsonb_build_object" 1 ["any"] "jsonb" [] [] True "immutable" False
   , FunctionFact "json_build_object" 1 ["any"] "json" [] [] True "immutable" False
+  , FunctionFact "jsonb_set" 4 ["jsonb", "text[]", "jsonb", "boolean"] "jsonb" ["jsonb_in", "path", "replacement", "create_if_missing"] ["true"] True "immutable" False
+  , FunctionFact "jsonb_set_lax" 5 ["jsonb", "text[]", "jsonb", "boolean", "text"] "jsonb" ["jsonb_in", "path", "replacement", "create_if_missing", "null_value_treatment"] ["true", "'use_json_null'"] True "immutable" False
+  , FunctionFact "jsonb_insert" 4 ["jsonb", "text[]", "jsonb", "boolean"] "jsonb" ["jsonb_in", "path", "replacement", "insert_after"] ["false"] True "immutable" False
+  , FunctionFact "json_object" 1 ["text[]"] "json" [] [] True "immutable" False
+  , FunctionFact "json_object" 2 ["text[]", "text[]"] "json" [] [] True "immutable" False
+  , FunctionFact "jsonb_object" 1 ["text[]"] "jsonb" [] [] True "immutable" False
+  , FunctionFact "jsonb_object" 2 ["text[]", "text[]"] "jsonb" [] [] True "immutable" False
+  , FunctionFact "jsonb_path_exists" 4 ["jsonb", "jsonpath", "jsonb", "boolean"] "boolean" ["target", "path", "vars", "silent"] ["'{}'", "false"] True "immutable" False
+  , FunctionFact "jsonb_path_exists_tz" 4 ["jsonb", "jsonpath", "jsonb", "boolean"] "boolean" ["target", "path", "vars", "silent"] ["'{}'", "false"] True "stable" False
+  , FunctionFact "jsonb_path_match" 4 ["jsonb", "jsonpath", "jsonb", "boolean"] "boolean" ["target", "path", "vars", "silent"] ["'{}'", "false"] True "immutable" False
+  , FunctionFact "jsonb_path_match_tz" 4 ["jsonb", "jsonpath", "jsonb", "boolean"] "boolean" ["target", "path", "vars", "silent"] ["'{}'", "false"] True "stable" False
+  , FunctionFact "jsonb_path_query_array" 4 ["jsonb", "jsonpath", "jsonb", "boolean"] "jsonb" ["target", "path", "vars", "silent"] ["'{}'", "false"] True "immutable" False
+  , FunctionFact "jsonb_path_query_array_tz" 4 ["jsonb", "jsonpath", "jsonb", "boolean"] "jsonb" ["target", "path", "vars", "silent"] ["'{}'", "false"] True "stable" False
+  , FunctionFact "jsonb_path_query_first" 4 ["jsonb", "jsonpath", "jsonb", "boolean"] "jsonb" ["target", "path", "vars", "silent"] ["'{}'", "false"] True "immutable" False
+  , FunctionFact "jsonb_path_query_first_tz" 4 ["jsonb", "jsonpath", "jsonb", "boolean"] "jsonb" ["target", "path", "vars", "silent"] ["'{}'", "false"] True "stable" False
   ]
 
 -- | (name, arity, arg families, result)

@@ -66,12 +66,22 @@ internal struct SQLLexer {
     private let bytes: [UInt8]
     private static let maximumIdentifierBytes = 63
     private static let maximumParameter = 65_535
-    private static let multiSymbols: [[UInt8]] = [
-        "<<=", ">>=", "->>", "#>>", "!~*", "-|-", "<=", ">=", "<>", "!=", "||", "::", "=>",
-        "<@", "<<", ">>", "!~", "~*", "@>", "@?", "@@", "#>", "#-", "?|", "?&",
-        "&&", "&<", "&>", "->",
-    ].map { Array($0.utf8) }
-    private static let singleSymbols: Set<UInt8> = Set(",()[]*+-/%:=<>~?.".utf8)
+    private static let singleSymbols = Set(",()[]:.".utf8)
+    private static let operatorBytes = Set("~!@#^&|`?+-*/%<>=".utf8)
+    private static let retainsSign = Set("~!@#^&|`?%".utf8)
+
+    /// The shared lexer also validates persisted v91 roles. Do not accept
+    /// a comment, several tokens or a spelling that would be normalized.
+    static func isOperator(_ symbol: String) -> Bool {
+        guard !symbol.isEmpty, symbol != "=>", symbol.utf8.count <= 63, symbol.utf8.allSatisfy(operatorBytes.contains),
+              let tokens = try? SQLLexer(symbol).tokenize(), tokens.count == 2,
+              case .symbol(let parsed) = tokens[0].kind else { return false }
+        return parsed == symbol
+    }
+    static func isPrefixToken(_ symbol: String) -> Bool {
+        guard let first = symbol.utf8.first, operatorBytes.contains(first) else { return false }
+        return !["+", "-", "*", "/", "%", "^", "=", "<>", ">", "<", ">=", "<=", "=>"].contains(symbol)
+    }
 
     init(_ sql: String) throws { try self.init(utf8: Array(sql.utf8)) }
     init(utf8: [UInt8]) throws {
@@ -173,10 +183,30 @@ internal struct SQLLexer {
                 append(.word(SQLText(validatedUTF8: Array(bytes[start..<cursor])).asciiLowercased, quoted: false), from: start)
                 continue
             }
-            if let symbol = Self.multiSymbols.first(where: { bytes[start...].starts(with: $0) }) {
-                cursor += symbol.count
-                let name = String(decoding: symbol, as: UTF8.self)
+            if first == 58 && at(cursor + 1) == 58 {
+                cursor += 2; append(.symbol("::"), from: start); continue
+            }
+            if Self.operatorBytes.contains(first) {
+                // PostgreSQL's longest run, cut before an embedded comment.
+                // Emit stripped trailing signs now to keep long runs linear.
+                var keep = false
+                while cursor < bytes.count, Self.operatorBytes.contains(bytes[cursor]) {
+                    let b = bytes[cursor]
+                    if (b == 45 && at(cursor + 1) == 45) || (b == 47 && at(cursor + 1) == 42) { break }
+                    keep = keep || Self.retainsSign.contains(b)
+                    cursor += 1
+                }
+                let end = cursor
+                if !keep {
+                    while cursor > start + 1 && (bytes[cursor - 1] == 43 || bytes[cursor - 1] == 45) { cursor -= 1 }
+                }
+                guard cursor - start <= 63 else { throw syntax("operator too long", at: start) }
+                let name = text(start, cursor)
                 append(.symbol(name == "!=" ? "<>" : name), from: start)
+                while cursor < end {
+                    cursor += 1
+                    append(.symbol(text(cursor - 1, cursor)), from: cursor - 1)
+                }
                 continue
             }
             if Self.singleSymbols.contains(first) {
@@ -268,13 +298,10 @@ internal struct SQLLexer {
         }
         let integerEnd = SQLLexicalBoundary.isDigit(at(start)) ? digitRunEnd(start, base: 10) : start
         var end = integerEnd
-        var decimal = false
         if at(end) == 46 {
             if at(end + 1) == 46 {
-                try validateMagnitude(start, digitsStart: start, end: end, base: 10)
                 return end
             }
-            decimal = true
             end += 1
             if SQLLexicalBoundary.isDigit(at(end)) { end = digitRunEnd(end, base: 10) }
         }
@@ -283,13 +310,11 @@ internal struct SQLLexer {
             let signed = at(digitStart) == 43 || at(digitStart) == 45
             if signed { digitStart += 1 }
             if SQLLexicalBoundary.isDigit(at(digitStart)) {
-                decimal = true
-                end = digitRunEnd(digitStart, base: 10)
+                    end = digitRunEnd(digitStart, base: 10)
             } else if signed { throw junk(digitStart) }
         }
         let junkEnd = gluedWordEnd(end)
         if junkEnd > end { throw junk(junkEnd) }
-        if !decimal { try validateMagnitude(start, digitsStart: start, end: end, base: 10) }
         return end
     }
 

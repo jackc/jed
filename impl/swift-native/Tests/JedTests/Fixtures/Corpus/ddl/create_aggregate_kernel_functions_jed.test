@@ -1,0 +1,128 @@
+# CREATE AGGREGATE over functions naming engine kernels of every class (spec/design/builtin-
+# registration.md D12 item 7, §3.5 item 3; grammar.md §63): a transition or final function defined
+# LANGUAGE internal over an interval, boolean, float or decimal kernel runs the kernel's built-in node
+# per row, as a call of it in SQL does, at the same cost. Disk mode reopens before every record.
+# jed-only: the functions are jed's kernels (interval_add for PostgreSQL's interval_pl, boolean_eq for
+# booleq, float_mul for float8mul, decimal_add for numeric_add, and the _neg / boolean_not kernels for
+# interval_um, float8um, numeric_uminus and boolnot); the same definitions over PostgreSQL's names
+# return the same rows.
+# requires: ddl.create_aggregate, ddl.create_function, ddl.create_table, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.group_by, query.aggregates, resource.cost_metering, types.i32, types.interval, types.boolean, types.f64, types.decimal
+
+statement ok
+CREATE FUNCTION iadd(interval, interval) RETURNS interval LANGUAGE internal AS 'interval_add'
+
+statement ok
+CREATE FUNCTION ineg(interval) RETURNS interval LANGUAGE internal AS 'interval_neg'
+
+statement ok
+CREATE FUNCTION beq(boolean, boolean) RETURNS boolean LANGUAGE internal AS 'boolean_eq'
+
+statement ok
+CREATE FUNCTION bnot(boolean) RETURNS boolean LANGUAGE internal AS 'boolean_not'
+
+statement ok
+CREATE FUNCTION fmul(f64, f64) RETURNS f64 LANGUAGE internal AS 'float_mul'
+
+statement ok
+CREATE FUNCTION fneg(f64) RETURNS f64 LANGUAGE internal AS 'float_neg'
+
+statement ok
+CREATE FUNCTION dadd(decimal, decimal) RETURNS decimal LANGUAGE internal AS 'decimal_add'
+
+statement ok
+CREATE FUNCTION dneg(decimal) RETURNS decimal LANGUAGE internal AS 'decimal_neg'
+
+# Each kernel as SFUNC, and with a FINALFUNC of its class.
+statement ok
+CREATE AGGREGATE agi(interval) (SFUNC = iadd, STYPE = interval)
+
+statement ok
+CREATE AGGREGATE agin(interval) (SFUNC = iadd, STYPE = interval, FINALFUNC = ineg)
+
+statement ok
+CREATE AGGREGATE agb(boolean) (SFUNC = beq, STYPE = boolean)
+
+statement ok
+CREATE AGGREGATE agbn(boolean) (SFUNC = beq, STYPE = boolean, FINALFUNC = bnot)
+
+statement ok
+CREATE AGGREGATE agf(f64) (SFUNC = fmul, STYPE = f64)
+
+statement ok
+CREATE AGGREGATE agfn(f64) (SFUNC = fmul, STYPE = f64, FINALFUNC = fneg)
+
+statement ok
+CREATE AGGREGATE agd(decimal) (SFUNC = dadd, STYPE = decimal)
+
+statement ok
+CREATE AGGREGATE agdn(decimal) (SFUNC = dadd, STYPE = decimal, FINALFUNC = dneg, INITCOND = '10')
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, iv interval, b boolean, f f64, d decimal)
+
+statement ok
+INSERT INTO t VALUES
+  (1, 1, '1 day', true, 1.5, 1.25),
+  (2, 1, '2 hours', true, 2, 2.5),
+  (3, 1, NULL, NULL, NULL, NULL),
+  (4, 1, '3 mons', false, -4, 0.25),
+  (5, 2, '-1 day', NULL, 0.5, NULL)
+
+# The interval kernels: the field-wise sum, and its negation.
+# cost: 24
+# types: i32, interval, interval
+query ITT nosort
+SELECT g, agi(iv), agin(iv) FROM t GROUP BY g ORDER BY g
+----
+1
+3 mons 1 day 02:00:00
+-3 mons -1 days -02:00:00
+2
+-1 days
+1 day
+
+# The boolean kernels: a strict transition skips the NULL row; a group of NULLs never starts.
+# types: i32, boolean, boolean
+query ITT nosort
+SELECT g, agb(b), agbn(b) FROM t GROUP BY g ORDER BY g
+----
+1
+false
+true
+2
+NULL
+NULL
+
+# The float kernels: the product at f64, and its negation.
+# types: i32, f64, f64
+query IRR nosort
+SELECT g, agf(f), agfn(f) FROM t GROUP BY g ORDER BY g
+----
+1
+-12
+12
+2
+0.5
+-0.5
+
+# The decimal kernels: the exact sum, from the first argument and from INITCOND.
+# types: i32, decimal, decimal
+query IDD nosort
+SELECT g, agd(d), agdn(d) FROM t GROUP BY g ORDER BY g
+----
+1
+4.00
+-14.00
+2
+NULL
+-10
+
+# Over every row at once, each aggregate charges what its kernel's node does per row.
+# cost: 37
+query TTTT nosort
+SELECT agi(iv), agb(b), agf(f), agd(d) FROM t
+----
+3 mons 02:00:00
+false
+-6
+4.00

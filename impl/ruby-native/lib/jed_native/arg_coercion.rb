@@ -4,9 +4,9 @@ module JedNative
   # The implicit argument-coercion pass (spec/design/arg-coercion.md §4). It runs only for a
   # generic-path call that matches no built-in row (and no host signature) as written: every
   # built-in row and host function of the call's name and arity is scored by the summed cost of
-  # its conversions from compare.toml's [[arg_coercion]] table, and the minimum wins. A built-in
+  # its conversions from the shared coercion table, and the minimum wins. A built-in
   # wins a tie with a host function; tied built-ins fall to the functions.md §9.1 unknown-position
-  # rule; anything still tied is 42725. Coercion charges nothing.
+  # rule; anything still tied is 42725. A conversion to float uses a charged cast.
   module ArgCoercion
     ADOPTED = { 'integer' => 'i64', 'float' => 'f64' }.freeze
     # Resolver-routed functions keep their own hand-written typing (arg-coercion.md §8).
@@ -35,11 +35,11 @@ module JedNative
     end
 
     # One argument's source: [:unknown], [:integer_literal, value], [:decimal_literal], or
-    # [:typed, base_type]. A bare numeric constant keeps its default type (i64, decimal) as well.
+    # [:typed, base_type]. A bare numeric constant keeps its own type (i32, i64, decimal) as well.
     def source(kind, untyped, type, value)
       return [:unknown] if %w[null unknown].include?(type)
       if kind == :literal && untyped
-        return [:integer_literal, value] if type == 'i64' && value.is_a?(Integer)
+        return [:integer_literal, value] if Types::INTEGER_BITS.key?(type) && value.is_a?(Integer)
         return [:decimal_literal] if type == 'decimal'
       end
       [:typed, Types.base(type)]
@@ -47,7 +47,7 @@ module JedNative
 
     def own_type(source)
       case source[0]
-      when :integer_literal then 'i64'
+      when :integer_literal then source[1].bit_length < 32 ? 'i32' : 'i64'
       when :decimal_literal then 'decimal'
       when :typed then source[1]
       end
@@ -166,6 +166,7 @@ module JedNative
         next argument unless target
         type, mode = target
         if mode == :value
+          next float_argument(argument, type) if %w[f32 f64].include?(type)
           # bpchar → text strips the padding through a cast node (bpchar.md §7)
           next Expression.new(kind: :cast, type: 'text', args: [argument]) if type == 'text' && Types.base(argument.type) == 'bpchar'
           next argument unless type == 'decimal' && Types::INTEGER_BITS.key?(Types.base(argument.type))

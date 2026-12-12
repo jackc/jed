@@ -64,7 +64,7 @@ internal static class IntegerInput
         {
             if (token[i] == '_') continue;
             var digit = (uint)DigitValue(token[i], radix);
-            if (magnitude > (limit - digit) / (uint)radix) throw Errors.Syntax("integer literal magnitude exceeds 2^63");
+            if (magnitude > (limit - digit) / (uint)radix) return ExactDecimal.Parse(token).ToString();
             magnitude = magnitude * (uint)radix + digit;
         }
         return magnitude.ToString(CultureInfo.InvariantCulture);
@@ -81,7 +81,7 @@ internal static class IntegerInput
         {
             var end = DigitRunEnd(sql, start + 2, radix);
             if (end == start + 2 || IdentifierStart(At(end)) || Digit(At(end))) throw Errors.Syntax("invalid radix integer literal");
-            return new(NormalizeLiteral(sql[start..end]), false, end);
+            return Whole(sql[start..end], end);
         }
 
         var position = Digit(At(start)) ? DigitRunEnd(sql, start, 10) : start;
@@ -103,7 +103,15 @@ internal static class IntegerInput
         }
         if (IdentifierStart(At(position))) throw Errors.Syntax("trailing junk after numeric literal");
         var written = sql[start..position];
-        return new(isDecimal ? written.Replace("_", "", StringComparison.Ordinal) : NormalizeLiteral(written), isDecimal, position);
+        return isDecimal ? new(written.Replace("_", "", StringComparison.Ordinal), true, position) : Whole(written, position);
+    }
+
+    private static NumericLiteral Whole(string token, int end)
+    {
+        var normalized = NormalizeLiteral(token);
+        const string limit = "9223372036854775808";
+        var wide = normalized.Length > limit.Length || normalized.Length == limit.Length && string.CompareOrdinal(normalized, limit) > 0;
+        return new(normalized, wide, end);
     }
 
     private static int DigitRunEnd(string text, int position, int radix)

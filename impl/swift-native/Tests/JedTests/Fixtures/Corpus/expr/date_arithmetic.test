@@ -146,10 +146,10 @@ SELECT d - d2 FROM t WHERE id = 3
 statement error 22008
 SELECT DATE '300000-01-01' + INTERVAL '1 day'
 
-# date × a scalar is a 42804 (there is no date × integer operator; PG reports 42883)
-statement error 42804
+# date × a scalar has no operator (42883)
+statement error 42883
 SELECT d * 2 FROM t WHERE id = 1
 
-# there is no `integer − date` operator — a 42804 (PG reports 42883)
-statement error 42804
+# there is no `integer − date` operator (42883)
+statement error 42883
 SELECT n - d FROM t WHERE id = 1

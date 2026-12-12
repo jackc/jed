@@ -142,3 +142,36 @@ query I nosort
 SELECT i64 % neg1 FROM divmin WHERE id = 1
 ----
 0
+
+# --- Mixed integer widths: each type pair is its own operator (PostgreSQL's int24pl, int28mul, …)
+# with the wider type's result, so a pair overflows at the wider type's boundary — i16 + i32 does not
+# overflow at 32767 — while i16 + i16 still traps at i16's. An integer literal is i32 when it fits
+# (types.md §6), so `i16 + 1` is i32 arithmetic.
+query I nosort
+SELECT i16 - CAST(1 AS i32) FROM divmin WHERE id = 1
+----
+-32769
+
+query I nosort
+SELECT CAST(32767 AS i16) + 1
+----
+32768
+
+statement error 22003
+SELECT CAST(32767 AS i16) + CAST(1 AS i16)
+
+query I nosort
+SELECT CAST(32767 AS i16) * CAST(2 AS i64)
+----
+65534
+
+# --- An arithmetic operator over only untyped operands (string literals or NULL) matches several
+# operators and none is best: 42725, as in PostgreSQL (error-fields.md §11.7).
+statement error 42725
+SELECT NULL + NULL
+
+statement error 42725
+SELECT '1' * '2'
+
+statement error 42725
+SELECT -NULL

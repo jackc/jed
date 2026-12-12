@@ -5,51 +5,51 @@
 # PostgreSQL within the transcendental `R` tolerance. The boundary 2^-1022 itself is normal.
 # requires: query.constant_folding, query.select, query.select_no_from, cast.operator, types.f64, resource.cost_metering
 
-# cost: 2
+# cost: 1
 query R nosort
 SELECT ln(1e-320::float8)
 ----
 -736.8272408909739
 
-# cost: 2
+# cost: 1
 query R nosort
 SELECT log10(1e-320::float8)
 ----
 -320.000004834948
 
 # the smallest subnormal, 2^-1074
-# cost: 2
+# cost: 1
 query R nosort
 SELECT ln(5e-324::float8)
 ----
 -744.4400719213812
 
-# cost: 2
+# cost: 1
 query R nosort
 SELECT log10(5e-324::float8)
 ----
 -323.3062153431158
 
-# cost: 2
+# cost: 1
 query R nosort
 SELECT ln(1e-310::float8)
 ----
 -713.8013788281542
 
-# cost: 2
+# cost: 1
 query R nosort
 SELECT log10(1e-310::float8)
 ----
 -310
 
 # the smallest NORMAL value, 2^-1022: unchanged by the guard
-# cost: 2
+# cost: 1
 query R nosort
 SELECT ln(2.2250738585072014e-308::float8)
 ----
 -708.3964185322641
 
-# cost: 2
+# cost: 1
 query R nosort
 SELECT log10(2.2250738585072014e-308::float8)
 ----

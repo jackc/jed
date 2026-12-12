@@ -61,6 +61,30 @@ final class HostOperators {
         }
         return new ScalarPlan.Expression(selected.function().result(), new HostFunctions.Call(selected.function(), operands));
     }
+    static ScalarPlan.Expression prefix(SqlParser.Unary syntax, ScalarPlan.Expression operand, ScalarPlan.Resolver resolver) {
+        HostRegistry registry = HostCasts.registry(resolver);
+        if (registry == null) return null;
+        var arg = syntax.value();
+        boolean unknown = HostFunctions.unknownArgument(arg) || arg instanceof SqlParser.Parameter || isNull(arg);
+        int best = Integer.MAX_VALUE;
+        List<HostRegistry.Operator> tied = new ArrayList<>();
+        for (var candidate : registry.prefixes) if (candidate.symbol().equals(syntax.op())) {
+            int cost = unknown ? 0 : HostFunctions.conversion(operand.type(), candidate.right(), HostFunctions.origin(arg), registry);
+            if (cost == Integer.MAX_VALUE) continue;
+            if (cost < best) { best = cost; tied.clear(); }
+            if (cost == best) tied.add(candidate);
+        }
+        if (tied.isEmpty()) return null;
+        if (tied.size() > 1) tied = HostFunctions.narrow(tied, new boolean[]{unknown}, (o, i) -> o.right());
+        if (tied.size() != 1) throw new SqlException("42725", "operator is not unique: " + syntax.op());
+        var selected = tied.getFirst();
+        if (unknown) operand = resolver.resolve(arg, selected.right());
+        else if (!HostCasts.base(operand.type()).equals(HostCasts.base(selected.right()))) {
+            var cast = HostCasts.find(registry, operand.type(), selected.right(), HostRegistry.CastContext.IMPLICIT);
+            if (cast != null) operand = HostCasts.call(operand, cast, selected.right(), false);
+        }
+        return new ScalarPlan.Expression(selected.function().result(), new HostFunctions.Call(selected.function(), List.of(operand)));
+    }
     private static boolean isNull(SqlParser.Expr expr) {
         return expr instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null");
     }

@@ -2,6 +2,7 @@ package org.jed;
 
 final class CostMeter {
     private final Session session;
+    Privileges privileges() { return session.privileges(); }
     private final Cancellation cancellation;
     private final long limit;
     private final boolean detached;
@@ -22,6 +23,8 @@ final class CostMeter {
     void collations(java.util.Map<String, Engine.CollationReference> references) { collations = references; }
     java.util.Map<String, Engine.CollationReference> collations() { return collations; }
     Environment environment() { return environment; }
+    java.util.List<RoutineCatalog.Definition> routines = java.util.List.of();
+    int routineDepth, expandedDefaults;
     <T> T unmetered(java.util.function.Supplier<T> operation) {
         unmetered++; try { return operation.get(); } finally { unmetered--; }
     }
@@ -69,7 +72,7 @@ final class CostMeter {
         if (memory.used() != saved.memory()) throw new IllegalStateException("discarded lane retained query memory");
         accrued = saved.cost(); session.restoreCost(saved.lifetime()); ceilingHit = saved.ceiling(); scalarUsed = saved.scalar();
     }
-    CostMeter fork() { CostMeter child = new CostMeter(session, cancellation, session.maxCost(), false, transactionClock); child.statementTime = statementTime; child.collations(collations); child.pendingBytes(pendingBytes); return child; }
+    CostMeter fork() { CostMeter child = new CostMeter(session, cancellation, session.maxCost(), false, transactionClock); child.routines = routines; child.statementTime = statementTime; child.collations(collations); child.pendingBytes(pendingBytes); return child; }
     TimeZoneData.Zone zone() { return zone; }
     TimeZoneData.Zone zone(String name) { return environment.zone(name); }
     TimeZoneData.Zone constructorZone(String name) { return environment.zone(name, true); }
@@ -137,6 +140,7 @@ final class CostMeter {
         charge(saturatingMultiply(bytes, Costs.SCALAR_BYTE)); guard();
         scalarReserve(bytes);
     }
+    boolean scalarReserved() { return scalarUsed != 0; }
     void scalarReserve(long bytes) {
         if (bytes < 0) throw new IllegalArgumentException("negative scalar reservation");
         if (bytes > scalarLimit - scalarUsed) throw new SqlException("54P04", "scalar memory limit reached");

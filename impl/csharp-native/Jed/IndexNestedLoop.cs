@@ -8,10 +8,17 @@ internal sealed record IndexNestedLoop(BaseRelationAccess Source, Resolved[] Bou
 {
     internal AccessPlan? PinnedAccess { get; set; }
     internal Resolved? GenericPredicate() => PredicatePlan.Combine(Bounds.Select(Generic).Concat(Source.Filter is null ? [] : [Source.Filter]));
-    private Resolved Generic(Resolved expression) => expression.Op == "column"
-        ? expression.Slot >= OuterWidth ? expression with { Slot = expression.Slot - OuterWidth }
-            : new("constant", expression.Type, SqlValue.Null(expression.Type), [], Collation: expression.Collation, ParameterUnbound: true, BoundSource: true)
-        : expression with { Args = expression.Args.Select(Generic).ToArray() };
+    private Resolved Generic(Resolved expression)
+    {
+        Resolved Placeholder() => new("constant", expression.Type, SqlValue.Null(expression.Type), [],
+            Collation: expression.Collation, ParameterUnbound: true, BoundSource: true);
+        if (expression.Op == "column")
+            return expression.Slot >= OuterWidth ? expression with { Slot = expression.Slot - OuterWidth } : Placeholder();
+        var arguments = expression.Args.Select(Generic).ToArray();
+        // A promoted outer column still supplies a bound at probe time.
+        return expression.Op is "promote" or "float_widen" && arguments is [{ ParameterUnbound: true, BoundSource: true }]
+            ? Placeholder() : expression with { Args = arguments };
+    }
     internal long EstimateRows(long outerRows, Resolved? predicate, Meter meter)
     {
         var access = PinnedAccess ?? AccessPlan.Select(Source.Table, Source.Tree, GenericPredicate(), Source.Storage, meter);
@@ -25,6 +32,48 @@ internal sealed record IndexNestedLoop(BaseRelationAccess Source, Resolved[] Bou
         var terms = new List<Resolved>(); var sibling = false;
         foreach (var term in PredicatePlan.Conjuncts(predicate))
         {
+            if (term.Op is "host" or "=" && term.Args.Any(arg => arg.Type.Host?.GistOpclass is not null) &&
+                PredicatePlan.Conjuncts(predicate).All(other => ReferenceEquals(other, term) || PredicatePlan.Safe(other)))
+            {
+                var generic = new IndexNestedLoop(source, [], outerWidth).Generic(term);
+                foreach (var index in source.Table.Indexes ?? [])
+                {
+                    if (index.Kind != 2 || index.Keys.Length != 1 || !StatementExecution.IndexDependenciesUsable(index, source.Storage.Catalog) ||
+                        index.Keys[0].GistType(source.Table).Gist is not { } opclass) continue;
+                    var key = StatementExecution.ResolveIndexKeys(source.Table, index, source.Storage.Catalog)[0];
+                    var found = false;
+                    for (var i = 0; i < generic.Args.Length; i++)
+                    {
+                        if (!Resolve.Equivalent(generic.Args[i], key)) continue;
+                        var probes = term.Args.Where((_, position) => position != i).ToArray();
+                        if (!probes.Any(arg => SiblingOperand(arg, outerWidth)) ||
+                            probes.Any(arg => !SiblingOperand(arg, outerWidth) && !Evaluate.Constant(arg))) continue;
+                        if (term.Op == "=") found = opclass.Accelerates("=", probes[0].Type);
+                        else if (term.HostFunction is { Strict: true, Volatility: not FunctionVolatility.Volatile } function)
+                        {
+                            if (term.HostOperator is null)
+                                found = opclass.PredicateBounds.Any(p => function.Signature(p.Name, p.Arguments) && p.IndexedArguments.Contains(i));
+                            else if ((i == 0 ? term.HostOperator : term.OperatorFacts?.Commutator) is { } symbol)
+                                found = opclass.Accelerates(symbol, probes[0].Type);
+                        }
+                        if (found) break;
+                    }
+                    if (found) { terms.Add(term); sibling = true; break; }
+                }
+                if (terms.Contains(term)) continue;
+            }
+            if (term.Op == "open_predicate" && term.Args.Length == 2)
+            {
+                var generic = new IndexNestedLoop(source, [], outerWidth).Generic(term);
+                foreach (var side in new[] { 0, 1 })
+                {
+                    if (!SiblingOperand(term.Args[1 - side], outerWidth) || PredicatePlan.Slots(term.Args[side]).Any(slot => slot < outerWidth)) continue;
+                    var found = (source.Table.Indexes ?? []).Any(index => index.Kind == 2 && index.Keys.Length == 1 &&
+                        index.Keys[0].Expression is not null && StatementExecution.IndexDependenciesUsable(index, source.Storage.Catalog) &&
+                        Resolve.Equivalent(StatementExecution.ResolveIndexKeys(source.Table, index, source.Storage.Catalog)[0], generic.Args[side]));
+                    if (found) { terms.Add(term); sibling = true; break; }
+                }
+            }
             if (term.Op is not ("=" or "<" or "<=" or ">" or ">=" or "open_predicate") || term.Args.Length != 2) continue;
             if (term.Op == "open_predicate" && term.Text is not ("&&" or "@>" or "<@")) continue;
             var a = term.Args[0]; var b = term.Args[1];
@@ -33,7 +82,7 @@ internal sealed record IndexNestedLoop(BaseRelationAccess Source, Resolved[] Bou
             if (b.Op != "constant" && (b.Op != "column" || b.Slot >= outerWidth)) continue;
             var column = source.Table.Columns[a.Slot - outerWidth];
             if (!TableAccess.Compatible(term, column)) continue;
-            if (a.Type != b.Type && !AccessConstant.NumericFamilies(a.Type, b.Type) && !(term.Op == "open_predicate" && a.Type.Kind == SqlKind.Range && a.Type.Element == b.Type)) continue;
+            if (a.Type != b.Type && !(a.Type.IsFloat() && b.Type.IsFloat()) && !AccessConstant.NumericFamilies(a.Type, b.Type) && !(term.Op == "open_predicate" && a.Type.Kind == SqlKind.Range && a.Type.Element == b.Type)) continue;
             terms.Add(term);
             sibling |= b.Op == "column" && (source.Table.PrimaryKey.Length != 0 && a.Slot - outerWidth == source.Table.PrimaryKey[0] || (source.Table.Indexes ?? []).Any(index => StatementExecution.IndexDependenciesUsable(index, source.Storage.Catalog) && index.Kind is 0 or 2 && index.Keys.Length != 0 && index.Keys[0].Expression is null && index.Keys[0].Column == a.Slot - outerWidth));
         }
@@ -66,6 +115,13 @@ internal sealed record IndexNestedLoop(BaseRelationAccess Source, Resolved[] Bou
             if (!terms.Contains(term)) terms.Add(term);
             sibling |= PredicatePlan.Slots(term).Any(slot => slot < outerWidth);
         }
+        // A bare inner boolean conjunct rejects a null-extended LEFT row. Keep it
+        // in the access predicate so it can prove a partial GiST index, leaving
+        // the original ON and WHERE expressions in place for rechecks.
+        if (sibling && terms.Any(PredicatePlan.HostGistTerm) && PredicatePlan.Safe(predicate))
+            foreach (var term in PredicatePlan.Conjuncts(predicate))
+                if (term.Op == "column" && term.Type == SqlType.Boolean && term.Slot >= outerWidth)
+                    terms.Add(term);
         return sibling ? new(source, terms.ToArray(), outerWidth) : null;
     }
 

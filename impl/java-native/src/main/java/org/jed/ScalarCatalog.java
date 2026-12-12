@@ -1,4 +1,4 @@
-// Generated data from 6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f.
+// Generated data from 75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8.
 // Regenerate only with mise run java-native:codegen.
 package org.jed;
 
@@ -16,10 +16,10 @@ public final class ScalarCatalog {
         new Fact("bytea", "bytea", 0L, 0L, 0, java.util.List.of("bytea"), "bytea_ops", "U", false),
         new Fact("uuid", "uuid", 0L, 0L, 0, java.util.List.of("uuid"), "uuid_ops", "U", false),
         new Fact("timestamp", "timestamp", 0L, 0L, 0, java.util.List.of("timestamp", "timestamp without time zone"), "timestamp_ops", "D", false),
-        new Fact("timestamptz", "timestamptz", 0L, 0L, 0, java.util.List.of("timestamptz", "timestamp with time zone"), "timestamptz_ops", "D", true),
+        new Fact("timestamptz", "timestamptz", 0L, 0L, 0, java.util.List.of("timestamptz", "timestamp with time zone"), "timestamptz_ops", "D", false),
         new Fact("interval", "interval", 0L, 0L, 0, java.util.List.of("interval"), "interval_ops", "T", true),
         new Fact("f32", "float", 0L, 0L, 1, java.util.List.of("f32", "real", "float4"), "float4_ops", "N", false),
-        new Fact("f64", "float", 0L, 0L, 2, java.util.List.of("f64", "double precision", "float", "float8"), "float8_ops", "N", true),
+        new Fact("f64", "float", 0L, 0L, 2, java.util.List.of("f64", "double precision", "float", "float8"), "float8_ops", "N", false),
         new Fact("date", "date", 0L, 0L, 0, java.util.List.of("date"), "date_ops", "D", false),
         new Fact("time", "time", 0L, 0L, 0, java.util.List.of("time", "time without time zone"), "time_ops", "D", false),
         new Fact("json", "json", 0L, 0L, 0, java.util.List.of("json"), "", "U", false),

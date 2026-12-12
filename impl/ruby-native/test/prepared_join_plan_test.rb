@@ -154,8 +154,8 @@ module NativePreparedJoinPlanTests
     database.execute('CREATE TABLE jp_width_key(id i16 PRIMARY KEY)')
     database.execute('INSERT INTO jp_width_key VALUES(-1),(1),(100)')
     cases = [
-      ['SELECT a.narrow + $1, $1 + 1 FROM jp_a a JOIN jp_b b ON b.id=a.k WHERE a.id=$1', %w[i16 i64], [[1, [[2, 2]]], [2, [[4, 3]]], [nil, []]]],
-      ['SELECT $1 + 1, a.narrow + $1 FROM jp_a a JOIN jp_b b ON b.id=a.k WHERE a.id=$1', %w[i64 i16], [[1, [[2, 2]]], [2, [[3, 4]]]]],
+      ['SELECT a.narrow + $1, $1 + 1 FROM jp_a a JOIN jp_b b ON b.id=a.k WHERE a.id=$1', %w[i16 i32], [[1, [[2, 2]]], [2, [[4, 3]]], [nil, []]]],
+      ['SELECT $1 + 1, a.narrow + $1 FROM jp_a a JOIN jp_b b ON b.id=a.k WHERE a.id=$1', %w[i32 i16], [[1, [[2, 2]]], [2, [[3, 4]]]]],
       ['SELECT a.id, $1+$2 FROM jp_a a JOIN jp_b b ON b.id=a.k WHERE a.narrow=$1 AND $1=$2', %w[i32 i64], [[[1, 1], [[1, 2]]], [[40000, 40000], []], [[nil, nil], []]]],
       ['SELECT a.id FROM jp_a a JOIN jp_b b ON b.id=a.k WHERE a.narrow=$1 OR a.id=$1', %w[i32], [[1, [[1]]], [40000, []], [-40000, []], [1, [[1]]]]],
       ['SELECT id FROM jp_width_key WHERE id=$1 AND $1<100000', %w[i16], [[1, [[1]]], [40000, []], [-40000, []], [nil, []]]],
@@ -176,7 +176,7 @@ module NativePreparedJoinPlanTests
               # Metadata is available before first pull and must describe each
               # local occurrence, even when one binding serves wider contexts.
               cursor = enabled.query_prepared(statements.first, *params)
-              assert(cursor.column_types == types && cursor.cost.zero?, 'unified integer binding changed lazy metadata')
+              assert(cursor.column_types == types && cursor.cost.zero?, "unified integer binding changed lazy metadata: #{sql} #{cursor.column_types.inspect}")
               cursor.close
             end
             answer = compare_current(enabled, disabled, statements, sql, params, api)

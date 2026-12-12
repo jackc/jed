@@ -100,8 +100,14 @@ module RubyIntegrityTest
           credential = name.start_with?('encrypted_') ? JedNative::Credential.key("\x4A".b * 32) : nil
           # host_inet_table checks under the inet extension; host_layouts_table opens without the
           # layouts extension, so icase's custom key is unknown (host-types.md §2.3).
-          golden_env = name == 'host_inet_table.jed' ? JedNative::HostExt.load('inet', environment) : environment
-          expected_skips = name == 'host_layouts_table.jed' ? [{ 'object' => 's_v', 'reason' => 'missing_host_type' }] : []
+          golden_env = %w[host_inet_table.jed host_exclude_table.jed].include?(name) ? JedNative::HostExt.load('inet', environment) : environment
+          expected_skips = case name
+                           when 'host_layouts_table.jed' then [%w[s_v missing_host_type]]
+                           when 'host_gin_table.jed' then [%w[t_s missing_host_type]]
+                           when 'hostfunc_generic_index_table.jed' then [%w[t_gen_idx missing_host_function], %w[t_mix_idx missing_host_function]]
+                           when 'unparsable_gist_expression.jed' then [%w[addr_g unparsable_definition]]
+                           else []
+                           end.map { |object, reason| { 'object' => object, 'reason' => reason } }
           with_copy(path, dir, environment: golden_env, credential: credential) do |database|
             %i[quick full].each do |level|
               report = database.integrity_check(level: level, max_findings: 0)

@@ -21,7 +21,7 @@ INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)
 # Columns are named column1, column2, …; each row is produced once by the VALUES relation and once
 # by the wrapping query's scan.
 # names: column1, column2
-# types: i64, text
+# types: i32, text
 # cost: 4
 query IT nosort
 VALUES (1, 'a'), (2, 'b')
@@ -87,7 +87,7 @@ VALUES (1), (2.5) ORDER BY 1
 1
 2.5
 
-# types: i64, text
+# types: i32, text
 query IT nosort
 VALUES (NULL, NULL), (1, NULL)
 ----

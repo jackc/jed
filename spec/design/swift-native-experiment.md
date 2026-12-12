@@ -1,12 +1,33 @@
 # Native Swift core experiment
 
-Approved 2026-11-05; explicitly refreshed 2026-12-08 to supported-core revision
-`6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`. The pinned inventory contains 922 SQL
-files, 144 database fixtures, 26 saved simulation regressions, 22 generated profiles and
-34 process scenarios at format v75. [VERIFICATION.md](../../impl/swift-native/VERIFICATION.md)
-records current Linux evidence and its limits. Older implementation checkpoints and
-[BENCHMARKS.md](../../impl/swift-native/BENCHMARKS.md) retain their original actors;
-the refresh does not claim their measured performance.
+Approved 2026-11-05. The explicitly authorized 2026-12-12 refresh targets
+`75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8` (format v91). Its snapshot contains
+1,055 SQL files, 171 database fixtures, 33 saved simulation regressions, 22 generated
+profiles and 35 process scenarios. [Verification](../../impl/swift-native/VERIFICATION.md)
+distinguishes the target inventory from the results so far. Historical
+[benchmarks](../../impl/swift-native/BENCHMARKS.md) retain their original actors.
+
+Swift reads the new catalog groups for SQL definitions and preserves those entries on
+unrelated writes. The v91 bindings retain the function origin, spelling slots and ordered
+roles. Generated columns, domain checks and index expressions carry dependencies.
+Host classes now include float32, float64, interval, decimal and jsonb. The decimal
+codec flag and typmod determine fixed-width decimal slots. The lexer recognizes general
+operator tokens, and host registration supports prefix operators and infix predicates.
+The concrete scalar binder checks signatures against [kernel facts](../functions/kernels.toml).
+It supports integer arithmetic, float absolute value and selected text operations.
+The current snapshot covers character-length assignment in [ALTER](alter.md) and
+shared parameter inference for writable [EXPLAIN](explain.md) plans.
+Stored [jsonpath](jsonpath.md) text receives a structural parse before use.
+Swift also accepts [array size annotations](array.md) and applies the
+[constant folding](planner.md) call limit to text and bytea concatenations.
+For [window functions](window.md), Swift checks arity before requiring OVER.
+Ordinary [WITHIN GROUP](aggregates.md) lookup includes the ordering inputs.
+Mixed-width probes and interval scaling follow [cost.md](cost.md) and [interval.md](interval.md).
+Reopened catalogs bind supported concrete SQL scalar definitions and operators in
+a private environment for SQL and integrity checks. GiST probes visit matching
+stored branches and unrelated commits retain the original root. Index edits still
+use the resident rebuild path. Routine DDL and the wider SQL routine surface,
+access methods and cost accounting remain incomplete.
 
 The 2026-12-08 refresh implements format v57–v75 (enum types, domains, array typmods,
 `bpchar`, wide decimal slots, virtual generated columns, materialized views, the GIN and GiST

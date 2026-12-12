@@ -1,0 +1,84 @@
+# A scalar call in FROM yields one row, even for a NULL result (functions.md §10, grammar.md §35).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.select_no_from, query.scalar_from, query.set_returning, query.table_alias, query.qualified_column, query.cross_join, query.lateral, query.order_by, query.aggregates, query.window, func.unnest, func.casing, func.json_builders, types.i32, types.f64, types.text, types.jsonb, cast.operator, resource.cost_metering
+
+# cost: 3
+# names: lower
+# types: text
+query T nosort
+SELECT * FROM lower('ABC')
+----
+abc
+
+# Aliasing the relation renames the column unless the alias also supplies a column name.
+# names: x, x
+query TT nosort
+SELECT x, x.x FROM lower('ABC') AS x
+----
+abc
+abc
+
+# names: x, v
+query TT nosort
+SELECT x, x.v FROM upper(NULL::text) AS x(v)
+----
+NULL
+NULL
+
+# names: pi
+# types: f64
+query R nosort
+SELECT * FROM pi()
+----
+3.141592653589793
+
+# types: jsonb
+query T nosort
+SELECT j FROM jsonb_build_object() AS j
+----
+{}
+
+# A function reading an earlier table is implicitly lateral.
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, s text)
+
+statement ok
+INSERT INTO t VALUES (1, 'A'), (2, 'B'), (3, NULL)
+
+# names: id, v, label
+query ITT nosort
+SELECT id, v, label FROM t
+CROSS JOIN lower(t.s) AS x(v) CROSS JOIN LATERAL upper(x.v) AS label ORDER BY id
+----
+1
+a
+A
+2
+b
+B
+3
+NULL
+NULL
+
+statement error 42883
+SELECT * FROM unnest()
+
+statement error 42883
+SELECT * FROM lower()
+
+statement error 42601
+SELECT * FROM lower('a',)
+
+statement error 42883
+SELECT * FROM no_such_function()
+
+statement error 42803
+SELECT * FROM sum(1)
+
+statement error 42809
+SELECT * FROM row_number()
+
+statement error 42601
+SELECT * FROM lower('x') AS t(k text)
+
+statement error 42P10
+SELECT * FROM lower('x') AS t(k, j)

@@ -1,10 +1,7 @@
 -- | The GiST access method's opclass seam and resident R-tree (spec/design/gist.md).
 --
--- An index stores one flat leaf entry per row, @bound tuple ‖ storage key@ (the GIN precedent, so
--- insert/update/delete maintenance is the ordinary index edit). A gather rebuilds the resident
--- R-tree canonically from that leaf set (§3/§4.1: sorted by the bound total order, ties by storage
--- key, then inserted with the deterministic least-merged-bytes penalty and median split), so the
--- tree — and the page_read / gist_descent it charges — is a pure function of the row set.
+-- The first fill builds from sorted leaves. Later statements retain the tree and copy the
+-- paths they change. The flat leaf keys remain the index's pending-write identities.
 module Jed.Gist
   ( GBound (..)
   , GStrategy (..)
@@ -15,26 +12,36 @@ module Jed.Gist
   , decodeGistLeaf
   , GTree
   , buildGist
+  , insertGist
+  , removeGist
+  , coversGist
   , searchGist
   , encodeTuple
   , tupleUnion
+  , descendComp
   , leafMatches
   , gistFanout
   , gistNodeCount
   ) where
 
+import Control.Exception (bracket_, finally, throwIO)
+import Control.Monad (when)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as BL
+import Data.Functor.Identity (runIdentity)
+import Data.IORef
+import Data.Int (Int64)
 import Data.List (sortBy)
 import Jed.Compare (rangeCompare, rangeContains, rangeOverlaps, rangeUnion)
 import Jed.Encoding
 import Jed.Error
+import Jed.Gen.Costs
+import Jed.Meter
 import Jed.Types
 import Jed.Value
 
--- | The pinned fan-out: the (N+1)-th entry of a node triggers a median split. (Not stated in
--- gist.md; the existing cores' value — FINDINGS.md.)
+-- | The (N+1)-th entry of a node triggers a median split (gist.md §4.1).
 gistFanout :: Int
 gistFanout = 4
 
@@ -141,17 +148,27 @@ chooseChild :: [GOp] -> [([GBound], GNode)] -> [GBound] -> Int
 chooseChild ops cs b =
   snd (foldl1 (\x y -> if fst y < fst x then y else x) [(encodeTuple ops (tupleUnion u b), i) | (i, (u, _)) <- zip [0 ..] cs])
 
--- | Insert into a node; Just the new right sibling when it split.
-insertNode :: [GOp] -> GNode -> [GBound] -> B.ByteString -> (GNode, Maybe ([GBound], GNode))
-insertNode ops node b skey = case node of
-  GLeaf es -> splitIf (GLeaf (sortLeaf (es ++ [(b, skey)])))
-  GInner cs ->
-    let i = chooseChild ops cs b
-        (child', sib) = insertNode ops (snd (cs !! i)) b skey
-        cs1 = [if j == i then (nodeUnion child', child') else c | (j, c) <- zip [0 ..] cs]
-        cs2 = sortChildren (cs1 ++ maybe [] pure sib)
-     in splitIf (GInner cs2)
+type Child = ([GBound], GNode)
+type Split = (GNode, Maybe Child)
+
+-- Only the bulk build uses subtree minima. An edit keeps the old slot order on ties.
+sortSlots :: [Child] -> [Child]
+sortSlots = sortBy (\(a, _) (b, _) -> tupleCmp a b)
+
+insertTree :: Monad m => (GNode -> m Split -> m Split) -> ([Child] -> [Child]) -> [GOp] -> GTree -> ([GBound], B.ByteString) -> m GTree
+insertTree visit order ops (GTree root) (b, skey) = do
+  (left, sibling) <- descend root
+  pure $ case sibling of
+    Nothing -> GTree left
+    Just right -> GTree (GInner (order [(nodeUnion left, left), right]))
   where
+    descend node = visit node $ case node of
+      GLeaf es -> pure $! splitIf (GLeaf (sortLeaf (es ++ [(b, skey)])))
+      GInner cs -> do
+        let i = chooseChild ops cs b
+        (child', sib) <- descend (snd (cs !! i))
+        let cs1 = [if j == i then (nodeUnion child', child') else c | (j, c) <- zip [0 ..] cs]
+        pure $! splitIf (GInner (order (cs1 ++ maybe [] pure sib)))
     splitIf n = case n of
       GLeaf es | length es > gistFanout ->
         let mid = (length es + 1) `div` 2
@@ -163,14 +180,79 @@ insertNode ops node b skey = case node of
          in (GInner (take mid cs), Just (nodeUnion right, right))
       _ -> (n, Nothing)
 
-insertTree :: [GOp] -> GTree -> ([GBound], B.ByteString) -> GTree
-insertTree ops (GTree root) (b, skey) = case insertNode ops root b skey of
-  (n, Nothing) -> GTree n
-  (left, Just sib) -> GTree (GInner (sortChildren [(nodeUnion left, left), sib]))
-
 -- | The canonical build: leaves sorted by (bound total order, storage key), inserted in turn.
 buildGist :: [GOp] -> [([GBound], B.ByteString)] -> GTree
-buildGist ops entries = foldl (insertTree ops) (GTree (GLeaf [])) (sortLeaf entries)
+buildGist ops entries = foldl' add (GTree (GLeaf [])) (sortLeaf entries)
+  where
+    add tree e = runIdentity (insertTree (const id) sortChildren ops tree e)
+
+-- Each active frame holds one payload. Visited identities survive until the
+-- end of the search, even for a branch that did not contain the key.
+data Visits = Visits Meter Int64 (IORef Int64)
+
+withVisits :: Meter -> Int -> (Visits -> IO a) -> IO a
+withVisits m capacity action = do
+  held <- newIORef 0
+  action (Visits m (fromIntegral capacity) held)
+    `finally` (readIORef held >>= releaseBytes m "GiST visited")
+
+visitNode :: Visits -> GNode -> IO a -> IO a
+visitNode (Visits m cap held) node action = do
+  chargeN m costPageRead
+  bracket_ (admitBytes m "GiST frame" cap) (releaseBytes m "GiST frame" cap) $ do
+    admitBytes m "GiST visited" (memoryEntry + 4)
+    modifyIORef' held (+ (memoryEntry + 4))
+    case node of
+      GInner _ -> chargeN m costGistDescent
+      GLeaf _ -> pure ()
+    action
+
+insertGist :: Meter -> Int -> [GOp] -> GTree -> ([GBound], B.ByteString) -> IO GTree
+insertGist m cap ops tree e@(bounds, key) = withVisits m cap $ \visits -> do
+  let visit node action = visitNode visits node $ do
+        case node of
+          GLeaf es -> when (any (\(bs, k) -> k == key && tupleCmp bounds bs == EQ) es) $
+            throwIO (corrupt "duplicate GiST entry")
+          GInner _ -> pure ()
+        action
+  insertTree visit sortSlots ops tree e
+
+-- Native bounds can rule out a branch before any host union is called.
+coversGist :: [GOp] -> [GBound] -> [GBound] -> Bool
+coversGist ops parent old = all native triples && all host triples
+  where
+    triples = zip3 ops parent old
+    native (OpHost _, _, _) = True
+    native (_, p, b) = compCmp (compUnion p b) p == EQ
+    host (OpHost g, GHost _ p, GHost _ b) = not (grCanonicalUnion g) || B.null p || grUnion g p b == p
+    host _ = True
+
+removeGist :: Meter -> Int -> [GOp] -> GTree -> ([GBound], B.ByteString) -> IO GTree
+removeGist m cap ops (GTree root) (bounds, key) = do
+  result <- withVisits m cap (\v -> descend v root)
+  case result of
+    Nothing -> throwIO (corrupt "missing GiST entry")
+    Just edited -> withVisits m cap (\v -> GTree <$> collapse v edited)
+  where
+    descend v node = visitNode v node $ case node of
+      GLeaf es -> case break (\(bs, k) -> k == key && tupleCmp bounds bs == EQ) es of
+        (_, []) -> pure Nothing
+        (before, _ : after) -> pure (Just (GLeaf (before ++ after)))
+      GInner cs -> search v [] cs
+    search _ _ [] = pure Nothing
+    search v before (child@(cover, n) : rest) = do
+      hit <- if coversGist ops cover bounds then descend v n else pure Nothing
+      case hit of
+        Nothing -> search v (child : before) rest
+        Just edited -> do
+          let keep = case edited of
+                GLeaf [] -> []
+                GInner [] -> []
+                _ -> [(nodeUnion edited, edited)]
+          pure (Just (GInner (sortSlots (reverse before ++ keep ++ rest))))
+    collapse v (GInner [(_, child)]) = visitNode v child (pure ()) >> collapse v child
+    collapse _ (GInner []) = pure (GLeaf [])
+    collapse _ n = pure n
 
 descendComp :: GBound -> GQuery -> GStrategy -> Bool
 descendComp u q s = case (u, q, s) of

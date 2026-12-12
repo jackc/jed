@@ -27,7 +27,7 @@ module Jed.Access
   , GinArm (..)
   ) where
 
-import Control.Exception (SomeException, try)
+import Control.Exception (SomeException, throwIO, try)
 import Control.Monad (foldM, forM)
 import System.IO.Unsafe (unsafePerformIO)
 import Jed.Env (emptyEnvironment)
@@ -43,7 +43,7 @@ import Jed.Catalog
 import Jed.Compare (compareValues)
 import Jed.Casts (throwR)
 import Jed.Decimal (Decimal (..), decFromInteger, decToIntegerExact)
-import Jed.Encoding (collateKey, encodeKey, encodeOrderedSlot, fixedWidth)
+import Jed.Encoding (corrupt, collateKey, encodeKey, encodeOrderedSlot, fixedWidth)
 import Jed.Estimate
 import Jed.Ast (Expr (..), LitKind (..), Name)
 import Jed.Expr hiding (cName)
@@ -660,25 +660,29 @@ inventory off t ixPreds single sibling wh = case wh of
           , partialImplied cs p
           , let keys = ixKeys ix
           , not (null keys)
-          , all ((>= 0) . ikColumn) keys
           , let sib = if length keys > 1 then const False else sibling
-          , Just comps <- [mapM (\k -> let ct = colType (tblColumns t !! ikColumn k) in fmap (\(strat, q) -> (strat, ct, q)) (gistBound sib (off + ikColumn k) ct cs)) keys]
+                component (i, k) = do
+                  key <- if ikColumn k >= 0
+                    then Just (colRef (off + ikColumn k))
+                    else case drop i (ixKeyExprs ix) of
+                      (Just e : _) -> Just (structEq e)
+                      _ -> Nothing
+                  (strat, q) <- gistBound sib key (ikType k) cs
+                  pure (strat, ikType k, q)
+          , Just comps <- [mapM component (zip [0 ..] keys)]
           ]
      in sortCandidates (pk ++ btree ++ partialScans ++ gist ++ gin ++ ginMulti ++ pkSet ++ pkTuple ++ ixSets) ++ [fullCandidate {cOffset = off}]
 
 -- | The first AND-chain conjunct a GiST index on the column accelerates (gist.md §5/§6): range_ops
 -- `col && Q` (either side) or `col @> Q` (the column the container, Q a range); the scalar `=`
 -- opclass `col = Q`. Q is constant (or a bare earlier sibling column, §6.1).
-gistBound :: (Int -> Bool) -> Int -> SqlType -> [Expression] -> Maybe (GStrategy, Expression)
-gistBound sibling col ct cs = firstJust (map one (concatMap andLeaves cs))
+gistBound :: (Int -> Bool) -> KeyRef -> SqlType -> [Expression] -> Maybe (GStrategy, Expression)
+gistBound sibling isCol ct cs = firstJust (map one (concatMap andLeaves cs))
   where
     andLeaves e = case exNode e of
       NAnd l r -> andLeaves l ++ andLeaves r
       NChain xs -> concatMap andLeaves xs
       _ -> [e]
-    isCol x = case exNode x of
-      NColumn i -> i == col && isNothing (exFolded x)
-      _ -> False
     operand q = rowIndependent q || (case exNode q of NColumn i -> sibling i && isNothing (exFolded q); _ -> False)
     isRangeQ q = tKind (exType q) == KRange
     one e
@@ -686,6 +690,7 @@ gistBound sibling col ct cs = firstJust (map one (concatMap andLeaves cs))
           NCall "&&" [x, q] | isCol x && operand q && isRangeQ q -> Just (GOverlaps, q)
           NCall "&&" [q, x] | isCol x && operand q && isRangeQ q -> Just (GOverlaps, q)
           NCall "@>" [x, q] | isCol x && operand q && isRangeQ q -> Just (GContains, q)
+          NCall "<@" [q, x] | isCol x && operand q && isRangeQ q -> Just (GContains, q)
           _ -> Nothing
       -- a host opclass: `col SYMBOL q` resolved to one of its operators, col uncast (host-types.md §7.2)
       | Just g <- hostInfo ct >>= hiGist = case exNode e of
@@ -1850,7 +1855,14 @@ gistGather m _ ix comps = do
       let ops = [gistOpFor (ikType k) | k <- ixKeys ix]
           leaves = [lf | e <- treeEntries (ixTree ix), Right lf <- [decodeGistLeaf ops (eKey e)]]
           gqs = [either (const QAll) id q | q <- qs]
-          (keys, nodes, interior) = searchGist (buildGist ops leaves) gqs [strat | (strat, _, _) <- comps]
+          (keys, nodes, interior) = searchGist (fromMaybe (buildGist ops leaves) (ixGistTree ix)) gqs [strat | (strat, _, _) <- comps]
+      case ixGistImage ix of
+        Nothing -> pure ()
+        Just (_, walk) -> either throwIO pure $ walk $ \raw -> do
+          (bounds, rest) <- decodeGistLeaf ops raw
+          if B.null rest
+            then pure (and (zipWith3 descendComp bounds gqs [s | (s, _, _) <- comps]))
+            else Left (corrupt "trailing GiST bound bytes")
       chargeN m (fromIntegral nodes * costPageRead)
       chargeN m (fromIntegral interior * costGistDescent)
       guard m

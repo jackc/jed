@@ -44,12 +44,9 @@ final class HostCasts {
         }
         SqlType f = from.kind() == SqlType.Kind.ARRAY && target.kind() == SqlType.Kind.ARRAY ? from.element() : from;
         SqlType t = from.kind() == SqlType.Kind.ARRAY && target.kind() == SqlType.Kind.ARRAY ? target.element() : target;
-        // A cast from a host type to a numeric target is the 0A000 the built-in bytea and uuid answer;
-        // any other target answers its own 42804 (layout-classes.md §13.1).
-        if (f.kind() == SqlType.Kind.HOST && !t.isString() && !(t.kind() == SqlType.Kind.HOST && t.hostType().equals(f.hostType())))
-            throw t.isNumeric() ? new SqlException("0A000", "casting from " + f.hostBase() + " is not supported yet") : SqlException.typeMismatch("cannot cast " + f.hostBase() + " to " + t);
-        if (t.kind() == SqlType.Kind.HOST && !f.isString() && !(f.kind() == SqlType.Kind.HOST && f.hostType().equals(t.hostType())))
-            throw SqlException.typeMismatch("cannot cast " + f + " to " + t.hostBase());
+        if (f.kind() == SqlType.Kind.HOST && !t.isString() && !(t.kind() == SqlType.Kind.HOST && t.hostType().equals(f.hostType()))
+                || t.kind() == SqlType.Kind.HOST && !f.isString() && !(f.kind() == SqlType.Kind.HOST && f.hostType().equals(t.hostType())))
+            throw SqlCasts.missing(f, t);
         return null;
     }
 

@@ -507,6 +507,7 @@ explain runInner ctx base inner analyze verbose costs lane = do
               let r = if null (erNames res) then aff else fromIntegral (length (erRows res))
                   node = fmap (attachDml (isCtas inner) dp src) node0
               pure (node, r, snap1)
+        unless (null (qcArgs ctx)) $ paramCheck mi True (length (qcArgs ctx))
         c <- meterCost mi
         body <- maybe (pure []) (flattenActual 1) node
         let body' = case body of
@@ -518,6 +519,9 @@ explain runInner ctx base inner analyze verbose costs lane = do
         pure (if isNothing node then [] else (0, top, c) : body', snap1)
       else do
         node <- explainNode ctx inner
+        -- A generic EXPLAIN has no values. A bound one checks the entire statement
+        -- after planning all parts, including expressions absent from its plan tree.
+        unless (null (qcArgs ctx)) $ paramCheck (qcMeter ctx) True (length (qcArgs ctx))
         rows <- maybe (pure []) (flattenActual 0) node
         pure (rows, base)
   let m = qcMeter ctx
@@ -562,7 +566,7 @@ attachDml ctas dp src n
 
 writableWith :: Statement -> Bool
 writableWith = \case
-  SWith _ ctes _ -> any (dmlBody . cteBody) ctes
+  SWith _ ctes primary -> dmlBody primary || any (dmlBody . cteBody) ctes
   _ -> False
 
 -- | Pre-order rows with each node's inclusive actual cost: its own probe plus its children's.
@@ -803,7 +807,7 @@ createTable ctx snap st = do
                       let ixName' = fromMaybe (autoName (putTable t snap) name (map (colName . (cols' !!)) ords) "key") (conName c)
                       when (relationTaken (putTable t snap) ixName') $ throwIO (sqlError "42P07" ("relation \"" ++ ixName' ++ "\" already exists"))
                       let keys = [IndexKey o Nothing (types !! o) False False "C" | o <- ords]
-                          ix = Index ixName' keys True True Nothing 0 (emptyTree pageSizeDefault indexCodec) [] []
+                          ix = Index ixName' keys True True Nothing 0 (emptyTree pageSizeDefault indexCodec) [] Nothing Nothing []
                       pure t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix]), tblUnique = tblUnique t ++ [ords]}
           )
           tbl0
@@ -1138,7 +1142,8 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
           (Just b, Just a') | take n (plTypes b) == take n (plTypes a') && length (plTypes a') >= n -> []
           _ -> [viewName v]
     step scanned (snap, tname) a = do
-      let validationScan tv = do
+      let rewriteTable = rewriteWith validationScan
+          validationScan tv = do
             done <- readIORef scanned
             writeIORef scanned True
             if done then forM (treeEntries (tblRows tv)) (tableRowValues tv) else scanAll tv
@@ -1255,7 +1260,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
               ords <- mapM (colIdx t) (conColumns c)
               let ixn = fromMaybe (autoName snap tname (map (colName . (cols !!)) ords) "key") (conName c)
               when (relationTaken snap ixn) $ throwIO (sqlError "42P07" ("relation \"" ++ ixn ++ "\" already exists"))
-              let ix0 = Index ixn [IndexKey o Nothing (colType (cols !! o)) False False "C" | o <- ords] True True Nothing 0 (emptyTree pageSizeDefault indexCodec) [] []
+              let ix0 = Index ixn [IndexKey o Nothing (colType (cols !! o)) False False "C" | o <- ords] True True Nothing 0 (emptyTree pageSizeDefault indexCodec) [] Nothing Nothing []
               done <- readIORef scanned
               writeIORef scanned True
               ix <- buildIndexWith (not done) ctx t ix0
@@ -1383,7 +1388,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
                     pure tb'
                   _ -> do
                     let ixn = fromMaybe (autoName snapSeq tname [cdName d] "key") (conName c)
-                        ix0 = Index ixn [IndexKey ci Nothing (colType nc) False False "C"] True True Nothing 0 (emptyTree pageSizeDefault indexCodec) [] []
+                        ix0 = Index ixn [IndexKey ci Nothing (colType nc) False False "C"] True True Nothing 0 (emptyTree pageSizeDefault indexCodec) [] Nothing Nothing []
                     ix <- buildIndex ctx tb ix0
                     pure (stageBuiltIndex (qcMeter ctx) ix tb {tblIndexes = sortOn (encode . ixName) (tblIndexes tb ++ [ix]), tblUnique = tblUnique tb ++ [[ci]]})) t' consU
               t3 <- foldM (\tb c -> do
@@ -1498,15 +1503,25 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
               pure (\vs -> setFrame frame vs >> exRun x m >>= \v -> castValue (Just m) v newT >>= applyTypmods (Just m) False newT)
             Nothing -> do
               unless (castAllowed (colType (cols !! i)) newT) $ throwIO (sqlError "42804" ("column \"" ++ n ++ "\" cannot be cast automatically to type " ++ typeName newT))
-              -- without USING a host typmod applies explicitly (host-types.md §2.5)
-              pure (\vs -> castValue (Just m) (vs !! i) newT >>= applyTypmods (Just m) True newT)
+              if characterLimit newT
+                then do
+                  let base = withoutModifiers newT
+                      convertBase = withoutModifiers (colType (cols !! i)) /= base
+                  pure $ \vs -> do
+                    when convertBase (operation m)
+                    v <- castValue (Just m) (vs !! i) base
+                    operation m
+                    assignValue newT v
+                else pure (\vs -> castValue (Just m) (vs !! i) newT >>= applyTypmods (Just m) True newT)
           -- a default that does not take the new type as it is becomes `cast ( old as type )` (alter.md §2.4)
           newDefault <- case colDefault (cols !! i) of
             Just (DefExpr txt e) | colIdentity (cols !! i) == 0 -> do
               rd <- plainResolver ctx
               dt <- (Just . exType <$> unmetered m (resolve rd e Nothing)) `catch` \(_ :: SqlError) -> pure Nothing
-              let tn = fromMaybe (plainType "text") (aaType a)
-              pure $ if dt == Just newT || isNothing dt
+              let declared = fromMaybe (plainType "text") (aaType a)
+                  checked = isNothing (aaExpr a) && characterLimit newT
+                  tn = if checked then declared {tnName = "text", tnPrecision = -1, tnMods = []} else declared
+              pure $ if dt == Just newT || isNothing dt || (checked && fmap withoutModifiers dt == Just (withoutModifiers newT))
                 then colDefault (cols !! i)
                 else Just (DefExpr ("cast ( " ++ txt ++ " as " ++ typeNameText tn ++ " )") (Cast e tn))
             other -> pure other
@@ -1610,8 +1625,8 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
         pure t {tblChecks = sortOn (encode . chkName) (tblChecks t ++ [Check n txt e])}
       _ -> pure t
     -- rebuild the table's rows under a new column list and key, then every index
-    rewriteTable t cols' pk' f = do
-      rows <- scanAll t
+    rewriteWith scan t cols' pk' f = do
+      rows <- scan t
       let types = map colType cols'
           t0 = t {tblColumns = cols', tblPrimaryKey = pk', tblRows = emptyTree pageSizeDefault (tableCodec types pk'), tblNextRowId = if null pk' then 0 else tblNextRowId t}
       newRows <- mapM f rows
@@ -1632,7 +1647,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
       -- an index whose stored definition did not parse is kept as it is (adding a column leaves
       -- its entries valid, unparsable-definitions.md §3.4)
       let unparsed = map fst (unparsedIndexes t)
-      ixs <- forM (tblIndexes t) $ \ix -> if ixName ix `elem` unparsed then pure ix else buildIndexWith False ctx t1 ix {ixTree = emptyTree pageSizeDefault indexCodec}
+      ixs <- forM (tblIndexes t) $ \ix -> if ixName ix `elem` unparsed then pure ix else buildIndexWith False ctx t1 ix {ixTree = emptyTree pageSizeDefault indexCodec, ixGistTree = Nothing, ixGistImage = Nothing}
       pure (foldl (\x ix -> stageBuiltIndex m ix x) t1s {tblIndexes = ixs} [ix | ix <- ixs, ixName ix `notElem` unparsed])
     -- an added FK's validating scan over the existing rows (alter.md §2.6): a self-reference
     -- searches the scanned rows, charging constraint_check per candidate tuple
@@ -2282,7 +2297,9 @@ defaultExpr r c = case colDefault c of
         Nothing -> pure (constExpr (nullOf (stripDomain (colType c))))
     Nothing -> pure (constExpr (nullOf (colType c)))
   Just (DefConst v) -> do
-    v' <- castValue Nothing v (colType c)
+    v' <- if characterLimit (colType c)
+            then castValue Nothing v (withoutModifiers (colType c)) >>= assignValue (colType c)
+            else castValue Nothing v (colType c)
     if hasHostTypmod (colType c)
       then pure (mkExpr (colType c) (\m -> applyTypmods (Just m) False (colType c) v'))
       else pure (constExpr v')
@@ -2399,10 +2416,11 @@ insertSource ctx t st viewDefs = do
 insertWith :: QCtx -> Snapshot -> TScope -> Table -> Statement -> (([Value] -> IO ()) -> IO ()) -> IO (ExecResult, Snapshot)
 insertWith ctx snap sc t st candidates = do
   let m = qcMeter ctx
-  ret <- newReturning ctx sc (insAlias st) (insReturning st) False
   check <- newChecks ctx sc
   fns <- indexKeyFns ctx t
-  case insConflict st of
+  conflict <- forM (insConflict st) $ \cf -> newUpsert ctx sc t st cf fns check
+  ret <- newReturning ctx sc (insAlias st) (insReturning st) False
+  case conflict of
     Nothing -> do
       rowsRef <- newIORef []
       candidates (\vals -> modifyIORef' rowsRef (vals :))
@@ -2413,13 +2431,13 @@ insertWith ctx snap sc t st candidates = do
           exclusionCheck ctx tb' [(vals, key)]
           retAdd (qcMeter ctx) ret Nothing (Just vals)
           pure tb') t rows
-      let snap' = if null rows then snap else putTable t' snap
+      filled <- mapM finishIndexGist (tblIndexes t')
+      let snap' = if null rows then snap else putTable t' {tblIndexes = filled} snap
       syncWrites m snap'
       fkCheck ctx snap' (\s -> childCheck s t' allColumns rows)
       out <- retFinish m ret
       pure (out, snap')
-    Just cf -> do
-      up <- newUpsert ctx sc t st cf fns check
+    Just up -> do
       candidates (upsertAccept ctx up ret)
       t' <- upsertFinish ctx up
       insK <- reverse <$> readIORef (upInserts up)
@@ -2758,12 +2776,14 @@ upsertFinish ctx up = do
                                     x1 <- maybe (Right x) (entryDel ix x) o
                                     maybe (Right x1) (entryPut ix x1) n) tr upd
         if paired && not (ixUnique ix)
-          then either throwIO (\tr -> pure ix {ixTree = tr}) (putAll (ixTree ix) add >>= pairedOn)
+          then do
+            tr <- either throwIO pure (putAll (ixTree ix) add >>= pairedOn)
+            editIndexGist m True ix (add ++ upd) tr
           else do
             removed <- either throwIO pure (foldM (\x (IxChange o _) -> maybe (Right x) (entryDel ix x) o) (ixTree ix) upd)
             v1 <- foldM (\ix' (IxChange _ n) -> maybe (pure ix') (indexPut ix') n) ix {ixTree = removed} add
             v2 <- foldM (\ix' (IxChange _ n) -> maybe (pure ix') (indexPut ix') n) v1 upd
-            if paired then either throwIO (\tr -> pure ix {ixTree = tr}) (putAll (ixTree ix) add >>= pairedOn) else pure v2
+            if paired then either throwIO (\tr -> pure ix {ixTree = tr}) (putAll (ixTree ix) add >>= pairedOn) else editIndexGist m False ix (add ++ upd) (ixTree v2)
       pure (stageWrites m t [ok | (_, ok, _) <- updates] puts (zipWith (++) adds upds) t {tblRows = phys, tblNextRowId = rowId, tblIndexes = ixs})
 
 identityAlways :: Column -> SqlError
@@ -2825,7 +2845,10 @@ insertRowK ctx fns t vals = do
   ixsE <- forM (zip fns (tblIndexes t)) $ \(fn, ix) -> do
     es <- fn vals key
     ix' <- foldM indexPut ix es
-    pure (ix', es)
+    edited <- case ixGistTree ix of
+      Nothing -> pure ix'
+      Just _ -> editIndexGist m True ix [IxChange Nothing (Just e) | e <- es] (ixTree ix')
+    pure (edited, es)
   row <- planRow (Just m) pageSizeDefault key vals Nothing Nothing (tblPrimaryKey t)
   tree' <- either throwIO pure (treePut (tblRows t) (Entry key row))
   let t' = t {tblRows = tree', tblIndexes = map fst ixsE, tblNextRowId = if null (tblPrimaryKey t) then tblNextRowId t + 1 else tblNextRowId t}
@@ -2874,16 +2897,24 @@ indexKeyFn :: QCtx -> Table -> Index -> IO IxKeyFn
 indexKeyFn ctx t ix
   | ixKind ix == 2 = do
       let ops = [gistOpFor (ikType k) | k <- ixKeys ix]
-      admits <- case ixPredicate ix of
-        Nothing -> pure (\_ -> pure True)
-        Just (_, pe) -> do
-          frame <- newFrame
-          r <- newResolver [] (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just m)
-          p <- writtenPredicate r pe
-          pure (\vals -> unmetered m (setFrame frame vals >> exRun p m >>= \v -> pure (not (isNull v) && boolOf v)))
-      pure $ \vals storage -> do
-            let vs = [vals !! ikColumn k | k <- ixKeys ix]
-            ok <- admits vals
+      frame <- newFrame
+      resolver <- newResolver [] (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just m)
+      pred' <- forM (ixPredicate ix) (writtenPredicate resolver . snd)
+      keys <- forM (ixKeys ix) $ \k -> forM (ikExpr k) $ \(_, expr) -> do
+        resolved <- resolve resolver expr Nothing
+        when (exType resolved /= ikType k) $ throwIO (featureNotSupported "GiST expression result type changed")
+        pure resolved
+      pure $ \vals storage -> unmetered m $ do
+            setFrame frame vals
+            ok <- case pred' of
+              Nothing -> pure True
+              Just p -> exRun p m >>= \v -> pure (not (isNull v) && boolOf v)
+            -- A NULL component omits the entry. Later keys can trap.
+            let components [] = pure []
+                components ((k, expr) : rest) = do
+                  v <- maybe (pure (vals !! ikColumn k)) (\e -> exRun e m) expr
+                  if isNull v then pure [v] else (v :) <$> components rest
+            vs <- if ok then components (zip (ixKeys ix) keys) else pure []
             if any isNull vs || not ok
               then pure []
               else do
@@ -2968,7 +2999,7 @@ indexBuild ix0 entries
   | ixKind ix0 == 1 = do
       tr <- either throwIO pure (ginBuild (ixTree ix0) [B.splitAt (B.length (ieKey e) - ieSkey e) (ieKey e) | e <- entries])
       pure ix0 {ixTree = tr}
-  | otherwise = foldM indexPut ix0 (sortOn ieKey entries)
+  | otherwise = foldM indexPut ix0 (sortOn ieKey entries) >>= finishIndexGist
 
 indexInsert :: IxKeyFn -> Index -> [Value] -> B.ByteString -> IO Index
 indexInsert fn ix vals storage = fn vals storage >>= foldM indexPut ix
@@ -3018,7 +3049,6 @@ createIndex ctx snap st = do
               ginOpclass (exType e)
             else if gist
             then do
-              when (col < 0) $ throwIO (featureNotSupported "an expression key on a gist index is not supported yet")
               gistOpclass (exType e)
               when (ikdDesc kd || ikdExplicitDirection kd) $ throwIO (featureNotSupported "access method \"gist\" does not support ASC/DESC options")
               when (isJust (ikdNullsFirst kd)) $ throwIO (featureNotSupported "access method \"gist\" does not support NULLS FIRST/LAST options")
@@ -3053,7 +3083,7 @@ createIndex ctx snap st = do
   if relationTaken snap name
     then if ciIfNotExists st then pure snap else throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
     else do
-      let ix0 = Index name keys (ciUnique st) False predicate (if gin then 1 else if gist then 2 else 0) (emptyTree pageSizeDefault indexCodec) [] []
+      let ix0 = Index name keys (ciUnique st) False predicate (if gin then 1 else if gist then 2 else 0) (emptyTree pageSizeDefault indexCodec) [] Nothing Nothing []
       fn <- indexKeyFn ctx t ix0
       chargeN m (fromIntegral (scanPageCount (tblRows t)) * costPageRead)
       guard m
@@ -3289,7 +3319,7 @@ applyOnCommit snap = do
         let rowsGone = treeSize (tblRows t) > 0
          in t
               { tblRows = (tblRows t) {tRoot = Nothing, tCount = 0}
-              , tblIndexes = [ix {ixTree = (ixTree ix) {tRoot = Nothing, tCount = 0}} | ix <- tblIndexes t]
+              , tblIndexes = [ix {ixTree = (ixTree ix) {tRoot = Nothing, tCount = 0}, ixGistTree = Nothing, ixGistImage = Nothing} | ix <- tblIndexes t]
               , tblStats = if rowsGone then M.map (\f -> f {csStale = True}) (tblStats t) else tblStats t
               }
       snapT = snap {snTables = M.map (\t -> if tblName t `elem` deleteSet then truncate' t else t) (snTables snap)}
@@ -3577,10 +3607,8 @@ dropIndexes snap0 names ifExists cascade = foldM one snap0 names
 -- the visitor for each accepted row (cost.md §3).
 data Target = Target {tgFrame :: Frame, tgResolver :: Resolver, tgPred :: Maybe Expression, tgContradiction :: Bool}
 
-targetPlan :: QCtx -> TScope -> Maybe Name -> Maybe Expr -> IO Target
-targetPlan ctx sc alias wh = do
-  frame <- newFrame
-  r <- scopedResolver ctx sc frame alias
+targetPlan :: QCtx -> TScope -> Frame -> Resolver -> Maybe Expr -> IO Target
+targetPlan ctx sc frame r wh = do
   viewWhere <- tsFilters sc frame
   pred0 <- forM wh $ \w -> do
     old <- readIORef (rFold r)
@@ -3640,22 +3668,61 @@ stageIndexChanges fns old new = forM fns $ \fn -> do
       (x : _) -> Just x
       [] -> Nothing
 
+-- | The statement's first fill packs the flat entries together. Subsequent
+-- writes keep the R-tree shape, including inside the same transaction.
+finishIndexGist :: Index -> IO Index
+finishIndexGist ix
+  | ixKind ix /= 2 || isJust (ixGistTree ix) || tCount (ixTree ix) == 0 = pure ix
+  | otherwise = do
+      let ops = map (gistOpFor . ikType) (ixKeys ix)
+      leaves <- either throwIO pure (mapM (decodeGistLeaf ops . eKey) (treeEntries (ixTree ix)))
+      pure ix {ixGistTree = Just (buildGist ops leaves)}
+
+editIndexGist :: Meter -> Bool -> Index -> [IxChange] -> Tree -> IO Index
+editIndexGist m paired ix changes flat = case ixGistTree ix of
+  Nothing -> finishIndexGist ix {ixTree = flat}
+  Just start -> do
+    let ops = map (gistOpFor . ikType) (ixKeys ix)
+        cap = tCapacity (ixTree ix)
+        apply op tree entry = do
+          leaf <- either throwIO pure (decodeGistLeaf ops (ieKey entry))
+          op m cap ops tree leaf
+        remove tree (IxChange old _) = maybe (pure tree) (apply removeGist tree) old
+        add tree (IxChange _ new) = maybe (pure tree) (apply insertGist tree) new
+        move tree change = remove tree change >>= (\next -> add next change)
+    edited <- if paired
+      then foldM move start changes
+      else foldM remove start changes >>= (\next -> foldM add next changes)
+    pure ix {ixTree = flat, ixGistTree = if tCount flat == 0 then Nothing else Just edited}
+
 -- | Apply staged edits in the statement's canonical order (Java IndexMutation.apply): paired
 -- non-unique updates edit in row order; otherwise every removal precedes every insertion, which
 -- validates uniqueness as an end-state rule; a paired unique index keeps the paired physical order.
-applyIndexChanges :: Bool -> Table -> [[IxChange]] -> IO Table
-applyIndexChanges paired t perIndex = do
+applyIndexChanges :: Meter -> Bool -> Table -> [[IxChange]] -> IO Table
+applyIndexChanges m paired t perIndex = do
   ixs <- forM (zip (tblIndexes t) perIndex) $ \(ix, changes) -> do
+    -- A removal must visit the original leaf before staging any edits.
+    -- Containment is component-wise, including multi-column bounds.
+    forM_ (ixGistImage ix) $ \(_, walk) -> do
+      let ops = map (gistOpFor . ikType) (ixKeys ix)
+      forM_ [e | IxChange (Just e) _ <- changes] $ \entry -> either throwIO pure $ do
+        (old, _) <- decodeGistLeaf ops (ieKey entry)
+        walk $ \raw -> do
+          (bounds, rest) <- decodeGistLeaf ops raw
+          unless (B.null rest) $ Left (corrupt "trailing GiST bound bytes")
+          pure (coversGist ops bounds old)
     let tree0 = ixTree ix
         pairedTree = foldM (\tr (IxChange o n) -> do
                                 tr1 <- maybe (Right tr) (entryDel ix tr) o
                                 maybe (Right tr1) (entryPut ix tr1) n) tree0 changes
     if paired && not (ixUnique ix)
-      then either throwIO (\tr -> pure ix {ixTree = tr}) pairedTree
+      then do
+        tr <- either throwIO pure pairedTree
+        editIndexGist m True ix changes tr
       else do
         removed <- either throwIO pure (foldM (\tr (IxChange o _) -> maybe (Right tr) (entryDel ix tr) o) tree0 changes)
         validated <- foldM (\ix' (IxChange _ n) -> maybe (pure ix') (indexPut ix') n) ix {ixTree = removed} changes
-        if paired then either throwIO (\tr -> pure ix {ixTree = tr}) pairedTree else pure validated
+        if paired then either throwIO (\tr -> pure ix {ixTree = tr}) pairedTree else editIndexGist m False ix changes (ixTree validated)
   pure t {tblIndexes = ixs}
 
 delete :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
@@ -3681,7 +3748,9 @@ planDelete ctx snap st = do
   mv <- prepareViewWrite ctx {qcSnapshot = snap} (delTable st) WDelete Nothing []
   sc <- maybe (tableScope <$> tableOf snap (delTable st)) (pure . viewTScope) mv
   unless (null (delUsing st)) $ throwIO (featureNotSupported "DELETE USING is not implemented yet")
-  tg <- targetPlan ctx sc (delAlias st) (delWhere st)
+  frame <- newFrame
+  r <- scopedResolver ctx sc frame (delAlias st)
+  tg <- targetPlan ctx sc frame r (delWhere st)
   ret <- newReturning ctx sc (delAlias st) (delReturning st) True
   pure (sc, tg, ret)
 
@@ -3710,7 +3779,7 @@ deleteCore ctx run snap t source ret = do
     else do
       tree <- readIORef treeRef
       let perIx = perIndex (length (tblIndexes t)) changes
-      t0' <- applyIndexChanges False t {tblRows = tree} perIx
+      t0' <- applyIndexChanges (qcMeter ctx) False t {tblRows = tree} perIx
       deleted <- reverse <$> readIORef deletedRef
       keys <- reverse <$> readIORef deletedKeysRef
       let t' = stageWrites (qcMeter ctx) t keys [] perIx t0'
@@ -3748,8 +3817,9 @@ planUpdate ctx snap st0 = do
   let t = tsTable sc
   unless (null (updFrom st)) $ throwIO (featureNotSupported "UPDATE FROM is not implemented yet")
   let cols = tblColumns t
-  tg <- targetPlan ctx sc (updAlias st) (updWhere st)
-  let r = tgResolver tg
+  -- SET can fix the types of parameters used by overloaded calls in WHERE.
+  frame <- newFrame
+  r <- scopedResolver ctx sc frame (updAlias st)
   targets <- forM (updAssignments st) $ \(n, e) -> case tableColumnIndex t n of
     Just i -> pure (i, e)
     Nothing -> throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ displayName (tblName t) ++ "\" does not exist"))
@@ -3763,6 +3833,7 @@ planUpdate ctx snap st0 = do
     (,) i <$> (if isDefault then defaultExpr r c else resolveAssignmentFolded r e (colType c))
   -- SET generated = DEFAULT changes nothing on its own (§3.2)
   let assignsKept = [(i, x) | (i, x) <- assigns, isNothing (colGenerated (cols !! i))]
+  tg <- targetPlan ctx sc frame r (updWhere st)
   ret <- newReturning ctx sc (updAlias st) (updReturning st) False
   pure (sc, st, tg, assignsKept, ret)
 
@@ -3807,10 +3878,17 @@ dmlExplain ctx st = case st of
   SInsert {} -> do
     let (listed, setTargets) = insertTargets st
     t <- maybe (tableOf snap (insTable st)) (pure . vtTable) =<< prepareViewWrite ctx (insTable st) WInsert listed setTargets
+    -- Resolve the source, conflict action and RETURNING together. Shape-only
+    -- planning stops before evaluating candidates, defaults or RETURNING.
+    probes <- newDmlProbes
+    let bound = any (not . isUnboundParam) (qcArgs ctx)
+    when bound $ do
+      _ <- returningShape (insert ctx {qcShapeOnly = True, qcProbes = Just probes} snap st) snap
+      pure ()
     source <- case insQuery st of
       Just q -> do
-        p <- planStatement ctx q
-        maybe (throwIO (featureNotSupported "EXPLAIN of this plan shape is not implemented yet")) pure (plExplain p)
+        node <- if bound then readIORef (dpSource probes) else plExplain <$> planStatement ctx q
+        maybe (throwIO (featureNotSupported "EXPLAIN of this plan shape is not implemented yet")) pure node
       Nothing -> do
         let k = if insDefaults st then 1 else length (insRows st)
         pure (leafNode "Values" ("rows=" ++ show k) (Est (fromIntegral k) (fromIntegral k) noUnits))
@@ -3876,7 +3954,7 @@ updateCore ctx run snap t source assigned0 compute check ret = do
     else do
       phys <- readIORef physRef
       let perIx = perIndex (length (tblIndexes t)) changes
-      t0' <- applyIndexChanges (not pkAssigned) t {tblRows = phys} perIx
+      t0' <- applyIndexChanges (qcMeter ctx) (not pkAssigned) t {tblRows = phys} perIx
       oldKeys <- reverse <$> readIORef oldKeysRef
       let t' = stageWrites m t oldKeys [repl M.! k | k <- order] perIx t0'
       syncWrites m (putTable t' snap)
@@ -3907,7 +3985,7 @@ reindex ctx snap target name conc = case target of
     case owners of
       ((t, _) : _) | Just [q, _] <- name, tblTemp t /= (q == "temp") -> throwIO (undefinedTable ("relation \"" ++ q ++ "." ++ n ++ "\" does not exist"))
       ((t, ix) : _) -> do
-        ix' <- buildIndex ctx t ix {ixTree = emptyTree pageSizeDefault indexCodec}
+        ix' <- buildIndex ctx t ix {ixTree = emptyTree pageSizeDefault indexCodec, ixGistTree = Nothing, ixGistImage = Nothing}
         pure (putTable (stageBuiltIndex (qcMeter ctx) ix' t {tblIndexes = [if ixName i == n then ix' else i | i <- tblIndexes t]}) snap)
       []
         | relationTaken snap n || n `elem` catalogNames -> throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not an index"))
@@ -3924,7 +4002,7 @@ reindex ctx snap target name conc = case target of
     checkDb = forM_ name $ \qn -> unless (last qn == "main") $
       throwIO (sqlError "0A000" ("can only reindex the currently open database"))
     rebuildTable sn t = do
-      ixs <- forM (tblIndexes t) $ \ix -> buildIndex ctx t ix {ixTree = emptyTree pageSizeDefault indexCodec}
+      ixs <- forM (tblIndexes t) $ \ix -> buildIndex ctx t ix {ixTree = emptyTree pageSizeDefault indexCodec, ixGistTree = Nothing, ixGistImage = Nothing}
       pure (putTable (foldl (\x ix -> stageBuiltIndex (qcMeter ctx) ix x) t {tblIndexes = ixs} ixs) sn)
 
 -- EXCLUDE (gist.md §7) ---------------------------------------------------------------------------
@@ -3973,7 +4051,7 @@ exclusionIndex ctx snap t c = do
   when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("constraint name \"" ++ name ++ "\" is reserved"))
   when (relationTaken snap name) $ throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
   let keys = [IndexKey col Nothing (colType (tblColumns t !! col)) False False "C" | (col, _) <- elems]
-  pure (Index name keys False True predicate (if method == "gist" then 2 else 0) (emptyTree pageSizeDefault indexCodec) (map snd elems) [])
+  pure (Index name keys False True predicate (if method == "gist" then 2 else 0) (emptyTree pageSizeDefault indexCodec) (map snd elems) Nothing Nothing [])
 
 -- | The end-state exclusion probe (gist.md §7): each placed row against every other participating
 -- row of the final index. A row with a NULL excluded column or outside the predicate is exempt.
@@ -3985,7 +4063,7 @@ exclusionCheck ctx t placed = forM_ [ix | ix <- tblIndexes t, not (null (ixExclu
     then do
       let ops = [gistOpFor (ikType k) | k <- ixKeys ix]
           leaves = [lf | e <- treeEntries (ixTree ix), Right lf <- [decodeGistLeaf ops (eKey e)]]
-          tree = buildGist ops leaves
+          tree = fromMaybe (buildGist ops leaves) (ixGistTree ix)
           strats = [if op == "&&" then GOverlaps else GEqual | op <- ixExclude ix]
       forM_ placed $ \(vals, key) -> do
         es <- fn vals key
@@ -4021,7 +4099,7 @@ exclusionConflict ctx t ix vals earlier = do
             Left _ -> pure False
             Right (bounds, _) -> do
               let leaves = [lf | x <- treeEntries (ixTree ix), Right lf <- [decodeGistLeaf ops (eKey x)]]
-                  (hits, _, _) = searchGist (buildGist ops leaves) (queryOf bounds) strats
+                  (hits, _, _) = searchGist (fromMaybe (buildGist ops leaves) (ixGistTree ix)) (queryOf bounds) strats
               others <- mapM entryOf earlier
               let pairwise = or [leafMatches ob (queryOf bounds) strats | Just oe <- others, Right (ob, _) <- [decodeGistLeaf ops (ieKey oe)]]
               pure (not (null hits) || pairwise)
@@ -4477,7 +4555,7 @@ mergeExec ctx m t sc clauses ret check probe fullScan sourceScan source fBoth fS
         cs <- stageIndexChanges fns (Just (old, ok)) (Just (vals, key))
         pure (tr', rid, cs : chs, (vals, key) : pl)) (tree0, tblNextRowId t, [], []) acts
   let perIxM = perIndex (length (tblIndexes t)) (reverse changesRev)
-  t0' <- applyIndexChanges False t {tblRows = treeF, tblNextRowId = rowIdF} perIxM
+  t0' <- applyIndexChanges (qcMeter ctx) False t {tblRows = treeF, tblNextRowId = rowIdF} perIxM
   let t' = stageWrites m t vacated [e | (_, key) <- reverse placedRev, Just e <- [treeGet treeF key]] perIxM t0'
   syncWrites m (putTable t' snap)
   -- a view's check option: every inserted and updated row (views.md §15.8)
@@ -4960,7 +5038,7 @@ fillMatview ctx snap name = do
       t0 = t
         { tblRows = (tblRows t) {tRoot = Nothing, tCount = 0}
         , tblNextRowId = 0
-        , tblIndexes = [ix {ixTree = (ixTree ix) {tRoot = Nothing, tCount = 0}} | ix <- tblIndexes t]
+        , tblIndexes = [ix {ixTree = (ixTree ix) {tRoot = Nothing, tCount = 0}, ixGistTree = Nothing, ixGistImage = Nothing} | ix <- tblIndexes t]
         , tblStats = if rowsGone then M.map (\f -> f {csStale = True}) (tblStats t) else tblStats t
         }
       -- the internal INSERT is the one writer of the table half: it runs with the view entry aside
@@ -5002,7 +5080,7 @@ refreshMatview ctx snap qn conc withData = do
           t0 = t
             { tblRows = (tblRows t) {tRoot = Nothing, tCount = 0}
             , tblNextRowId = 0
-            , tblIndexes = [ix {ixTree = (ixTree ix) {tRoot = Nothing, tCount = 0}} | ix <- tblIndexes t]
+            , tblIndexes = [ix {ixTree = (ixTree ix) {tRoot = Nothing, tCount = 0}, ixGistTree = Nothing, ixGistImage = Nothing} | ix <- tblIndexes t]
             , tblStats = if rowsGone then M.map (\f -> f {csStale = True}) (tblStats t) else tblStats t
             }
       pure (putTable t0 snap) {snViews = M.insert name v {viewPopulated = False} (snViews snap)}

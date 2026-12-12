@@ -308,7 +308,7 @@ SELECT d FROM t UNION SELECT 'garbage' WHERE false
 # The non-recursive term fixes each column's type; a bare literal of the recursive term is read as
 # it, as the same column of a UNION of the two terms would be (recursive-cte.md §2), read once when
 # the statement is resolved.
-# types: mood, i64
+# types: mood, i32
 query TI nosort
 WITH RECURSIVE c(x, n) AS (SELECT 'ok'::mood, 1 UNION ALL SELECT 'sad', n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
 ----
@@ -329,7 +329,7 @@ sad
 sad
 3
 
-# types: date, i64
+# types: date, i32
 query TI nosort
 WITH RECURSIVE c(x, n) AS (SELECT '2020-01-01'::date, 1 UNION ALL SELECT '2020-02-02', n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
 ----
@@ -350,7 +350,7 @@ WITH RECURSIVE c(x, n) AS (SELECT '2020-01-01'::date, 1 UNION SELECT '2020-02-02
 2020-02-02
 3
 
-# types: i32[], i64
+# types: i32[], i32
 query TI nosort
 WITH RECURSIVE c(x, n) AS (SELECT '{1}'::int4[], 1 UNION ALL SELECT '{2}', n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
 ----
@@ -412,7 +412,7 @@ WITH RECURSIVE c(x, n) AS (SELECT '[1,3)'::int4range, 1 UNION SELECT '[2,5)', n 
 3
 
 # Several columns, each read as its own anchor type; a column of the anchor's rows is read as usual.
-# types: date, mood, i32[], i64
+# types: date, mood, i32[], i32
 query TTTI nosort
 WITH RECURSIVE c(d, m, a, n) AS (SELECT d, m, a, 1 FROM t WHERE id = 1 UNION ALL SELECT '2020-02-02', 'happy', a, n + 1 FROM c WHERE n < 3) SELECT d, m, a, n FROM c
 ----
@@ -449,7 +449,7 @@ statement error 22007
 WITH RECURSIVE c(x, n) AS (SELECT 'garbage', 1 UNION ALL SELECT '2020-01-01'::date, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
 
 # A text anchor keeps text: the recursive term's literal is text too.
-# types: text, i64
+# types: text, i32
 query TI nosort
 WITH RECURSIVE c(x, n) AS (SELECT 'a', 1 UNION ALL SELECT x || 'b', n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
 ----

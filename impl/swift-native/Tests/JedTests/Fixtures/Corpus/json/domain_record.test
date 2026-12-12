@@ -1,0 +1,129 @@
+# Scalar domains at record assignment sites (spec/design/domain.md §4, json-table.md §§2–3).
+# requires: ddl.create_table_as, ddl.view, dml.insert, query.select, query.select_star, query.order_by, types.domain, types.composite, types.i32, types.boolean, types.decimal, types.json, types.jsonb, types.jsonpath, types.array, types.record_column, cast.explicit, cast.operator, cast.composite, func.coldeflist, func.json_record, func.json_populate, func.json_table, func.unnest_record, func.unnest
+
+statement ok
+CREATE DOMAIN qty AS i32 DEFAULT 3 NOT NULL CHECK (VALUE > 0)
+
+statement ok
+CREATE DOMAIN price AS numeric(4,1) CHECK (VALUE > 0)
+
+statement ok
+CREATE DOMAIN yes AS boolean CHECK (VALUE)
+
+statement ok
+CREATE TYPE item AS (n qty, p price)
+
+query ID nosort
+SELECT * FROM json_to_record('{"n":-1,"n":2,"p":1.26}') AS t(n qty, p price)
+----
+2
+1.3
+
+statement error 23514
+SELECT * FROM jsonb_to_record('{"n":2,"p":0.01}') AS (n qty, p price)
+
+statement error 23502
+SELECT * FROM json_to_record('{}') AS t(n qty)
+
+statement error 23502
+SELECT * FROM jsonb_to_record('{"n":null}') AS t(n qty)
+
+statement error 23514
+SELECT * FROM json_to_recordset('[{"n":1},{"n":0}]') AS t(n qty)
+
+query I nosort
+SELECT * FROM jsonb_to_recordset('[{"n":2},{"n":1}]') AS t(n qty) ORDER BY n
+----
+1
+2
+
+query ID nosort
+SELECT * FROM json_populate_record(ROW(1, 2.1)::item, '{"p":3.17}') AS t(a, b)
+----
+1
+3.2
+
+statement error 23502
+SELECT * FROM jsonb_populate_record(NULL::item, '{}')
+
+statement error 23502
+SELECT * FROM json_populate_record(ROW(1, 2.1)::item, '{"n":null}')
+
+statement error 23514
+SELECT * FROM jsonb_populate_recordset(NULL::item, '[{"n":2},{"n":-1}]')
+
+query ID nosort
+SELECT * FROM json_populate_recordset(NULL::item, '[{"n":2},{"n":1,"p":1.24}]') ORDER BY n
+----
+1
+1.2
+2
+NULL
+
+query IDB nosort
+SELECT * FROM JSON_TABLE('{"n":2,"p":1.26}', '$' COLUMNS(n qty, p price, found yes EXISTS PATH '$.n')) AS jt
+----
+2
+1.3
+true
+
+statement error 23514
+SELECT * FROM JSON_TABLE('{"n":0}', '$' COLUMNS(n qty ERROR ON ERROR)) AS jt
+
+statement error 42804
+SELECT * FROM JSON_TABLE('{}', '$' COLUMNS(n qty)) AS jt
+
+statement error 42804
+SELECT * FROM JSON_TABLE('{"n":0}', '$' COLUMNS(n qty)) AS jt
+
+statement error 23502
+SELECT * FROM JSON_TABLE('{"n":null}', '$' COLUMNS(n qty ERROR ON ERROR)) AS jt
+
+query I nosort
+SELECT * FROM JSON_TABLE('{"n":0}', '$' COLUMNS(n qty DEFAULT 7 ON ERROR)) AS jt
+----
+7
+
+statement error 42804
+SELECT * FROM JSON_TABLE('{}', '$' COLUMNS(n qty DEFAULT 0 ON EMPTY)) AS jt
+
+statement error 23514
+SELECT * FROM JSON_TABLE('{}', '$' COLUMNS(found yes EXISTS PATH '$.n' ERROR ON ERROR)) AS jt
+
+query I nosort
+SELECT * FROM JSON_TABLE('{}', '$' COLUMNS(n qty DEFAULT 5 ON EMPTY)) AS jt
+----
+5
+
+query I nosort
+SELECT * FROM JSON_TABLE('{}', '$' COLUMNS(NESTED PATH '$.xs[*]' COLUMNS(n qty))) AS jt
+----
+NULL
+
+query I nosort
+SELECT * FROM unnest(ARRAY[ROW(1::qty)]) AS u(n qty)
+----
+1
+
+# jed matches the base type and checks the domain. PostgreSQL rejects the shape (42804).
+statement error 23514
+SELECT * FROM unnest(ARRAY[ROW(0)]) AS u(n qty)
+
+# The declared output is visible through a view and a stored table.
+statement ok
+CREATE VIEW items AS SELECT * FROM jsonb_to_record('{"n":1}') AS t(n qty)
+
+statement ok
+CREATE TABLE copied AS SELECT * FROM items
+
+statement error 23514
+INSERT INTO copied VALUES (0)
+
+statement ok
+CREATE DOMAIN view_domain AS i32
+
+statement ok
+CREATE VIEW uses_domain AS SELECT * FROM JSON_TABLE('{}', '$' COLUMNS(n view_domain)) AS jt
+
+statement error 2BP01
+DROP DOMAIN view_domain

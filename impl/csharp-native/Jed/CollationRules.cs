@@ -60,7 +60,9 @@ internal static class CollationRules
         var comparison = expression.Text == "width_bucket_array" && expression.Op == "call" || expression.Op is "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" or "distinct" or "not_distinct" or "nullif" or "in" or "quantified" or "open_predicate";
         if (!Collatable(expression.Type) && !comparison) return expression;
         CollationDerivation? derivation;
-        if (expression.Op == "cast" && expression.Target?.Length is null || expression.Op is "promote" or "subscript") derivation = expression.Args[0].Collation;
+        if (expression.Op == "domain" && expression.Target?.Plan?.DeclaredCollation is { } declared)
+            derivation = expression.Args[0].Collation is { Explicit: true } operand ? operand : declared;
+        else if (expression.Op == "cast" && expression.Target?.Length is null || expression.Op is "promote" or "subscript") derivation = expression.Args[0].Collation;
         else if (expression.Op == "case") derivation = Merge(expression.Args.Where((_, index) => index % 2 != 0 || index == expression.Args.Length - 1));
         else derivation = Merge(expression.Args);
         if (comparison) Require(derivation);

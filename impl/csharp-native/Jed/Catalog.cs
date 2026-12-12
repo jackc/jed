@@ -11,15 +11,37 @@ internal sealed record CatalogColumn(string Name, TypeSpec Type, bool NotNull = 
     // generated-columns.md §6: a stored generated column's canonical expression text.
     // It is not a default; no default-applying path reads it.
     internal string? Generated { get; init; }
+    internal CatalogHostDependency[]? GeneratedDependencies { get; init; }
     // §5: a virtual generated column (format v62 flag bit 0); its slot is always NULL.
     internal bool Virtual { get; init; }
 }
-internal sealed record CatalogHostDependency(string Name, SqlType[] Arguments, SqlType Result, string Component, uint Version);
+internal sealed record CatalogHostDependency(string Name, SqlType[] Arguments, SqlType Result, string Component, uint Version)
+{
+    internal bool SqlDefinition { get; init; }
+    internal string[] Roles { get; init; } = [""];
+    // A spelling in place of a type reference (v85 or v91), result last.
+    internal string?[]? Spellings { get; init; }
+    internal string ArgumentName(int index) => Spellings?[index] ?? TypeDirectory.NameOf(Arguments[index]);
+}
+internal sealed record CatalogOpclass(SqlType Type, string Name, string Component, uint Version)
+{
+    internal static CatalogOpclass? Resolve(SqlType type, string? name = null) => type.Host is { } host && host.SelectGist(name) is { Usable: true } op
+        ? new(type, op.Name, op.ComponentId ?? host.ComponentId, op.Version) : null;
+}
 internal sealed record CatalogCheck(string Name, string Expression, CatalogHostDependency[]? HostDependencies = null);
 internal sealed record CatalogIndexKey(int Column, string? Expression = null, byte Options = 0)
 {
     internal Collation? CollationData { get; init; }
     internal bool CollationSkew { get; init; }
+    internal TypeSpec? GistExpressionType { get; init; }
+    internal TypeSpec GistType(CatalogTable table)
+    {
+        var spec = GistExpressionType ?? table.Columns[Column].Type;
+        if (Opclass is null) return spec;
+        var selected = CatalogOpclass.Resolve(spec.Type, Opclass.Name) == Opclass ? spec.Type.Host?.SelectGist(Opclass.Name) : HostGistOpclass.Missing;
+        return spec with { SelectedGist = selected };
+    }
+    internal CatalogOpclass? Opclass { get; init; }
 }
 internal sealed record CatalogTimezoneDependency(string Name, string Version, uint Checksum);
 internal sealed record CatalogIndex(string Name, CatalogIndexKey[] Keys, byte Kind = 0, uint Root = 0,
@@ -34,7 +56,7 @@ internal sealed record CatalogIndex(string Name, CatalogIndexKey[] Keys, byte Ki
 }
 internal sealed record CatalogForeignKey(string Name, int[] Columns, string Parent, int[] ParentColumns,
     byte OnDelete = 0, byte OnUpdate = 0, bool MatchFull = false);
-internal sealed record CatalogExclusion(string Name, string Index, int[] Columns, byte[] Operators);
+internal sealed record CatalogExclusion(string Name, string Index, int[] Columns, byte[] Operators, string?[]? Symbols = null);
 internal sealed record CatalogTable(string Name, CatalogColumn[] Columns, int[] PrimaryKey,
     uint Root = 0, long RowCount = 0, CatalogCheck[]? Checks = null, CatalogIndex[]? Indexes = null,
     CatalogForeignKey[]? ForeignKeys = null, CatalogExclusion[]? Exclusions = null)
@@ -118,6 +140,7 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
     internal EnumDefinition? FindEnum(string name) => (Enums ?? []).FirstOrDefault(item => item.Name == name) ?? TypeParent?.FindEnum(name);
     internal bool HasTypeName(string name) => (Types ?? []).Any(type => type.Name == name) || (Enums ?? []).Any(item => item.Name == name) || (Domains ?? []).Any(item => item.Name == name);
     // domain.md: domains (catalog group 9).
+    internal CatalogDefinition[] Definitions { get; init; } = [];
     internal CatalogDomain[]? Domains { get; init; }
     internal bool AnyDomains => Domains is { Length: > 0 } || TypeParent?.AnyDomains == true;
     internal CatalogDomain? FindDomain(string name) => (Domains ?? []).FirstOrDefault(item => item.Name == name) ?? TypeParent?.FindDomain(name);
@@ -210,7 +233,7 @@ internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]
         var builder = CatalogTree.Parse(entries, meta, pager.Encrypted, hosts);
         var catalog = new Catalog(builder.Tables.ToArray(), builder.Types.ToArray(),
             builder.Sequences.ToArray(), builder.Collations.ToArray(), builder.Statistics.ToArray(), builder.Views.ToArray())
-        { TreeShape = shape, TreeEntries = entries, Enums = builder.Enums.ToArray(), Domains = builder.Domains.Count == 0 ? null : builder.Domains.ToArray() };
+        { TreeShape = shape, TreeEntries = entries, Definitions = builder.Definitions.ToArray(), Enums = builder.Enums.ToArray(), Domains = builder.Domains.Count == 0 ? null : builder.Domains.ToArray() };
         Catalog bound;
         try { bound = catalog.BindTypes(); }
         catch (SqlException error) when (error.SqlState == SqlStates.ProgramLimitExceeded) { throw StorageFormat.Corrupt("composite nesting exceeds format limit"); }

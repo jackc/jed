@@ -1,0 +1,109 @@
+# A decimal beyond the f64 range meeting a float raises 22003 wherever the implicit cast to f64
+# converts it (spec/design/float.md §6), as PostgreSQL's numeric → float8 does: a row or record
+# field compared with a float field, a row compared with a row subquery, IN and quantified
+# membership, set operations, VALUES rows and ARRAY unification. Each field pair of an integer or
+# decimal and a float converts the integer or decimal side before the comparison, NULL fields and
+# all. A row compared with an ARRAY of rows compares as records, which PostgreSQL rejects for such a
+# pair (42804). PostgreSQL-oracle-checked.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.select_no_from, query.union, query.subquery_in, query.subquery_quantified, query.subquery_scalar, query.values, query.is_distinct_from, expr.in_list, types.i32, types.decimal, types.f32, types.f64, types.array, types.composite, cast.operator
+
+statement ok
+CREATE TABLE w (id i32 PRIMARY KEY, d numeric, f f64)
+
+statement ok
+INSERT INTO w VALUES (1, 1e400, 1), (2, 2.5, 2.5), (3, 1e-400, 0), (4, NULL, 3)
+
+# --- row and record field comparisons ------------------------------------------------------------
+
+statement error 22003
+SELECT ROW(1e400::numeric, 1) = ROW(1::f64, 1)
+
+statement error 22003
+SELECT (1e400::numeric, 1) < (1::f64, 1)
+
+statement error 22003
+SELECT ROW(1e-400::numeric, 1) = ROW(0::f64, 1)
+
+statement error 22003
+SELECT ROW(1e400::numeric) = ROW(NULL::f64)
+
+statement error 22003
+SELECT ROW(1e400::numeric, 1) IS DISTINCT FROM ROW(1::f64, 1)
+
+statement error 22003
+SELECT ROW(1e400::numeric, 1) IN (ROW(1::f64, 1), ROW(2::f64, 2))
+
+statement error 22003
+SELECT id FROM w WHERE ROW(d, id) = ROW(f, id)
+
+statement error 22003
+SELECT id FROM w WHERE (f, id) < (d, id)
+
+query I nosort
+SELECT id FROM w WHERE id IN (2, 4) AND ROW(d, id) = ROW(f, id) ORDER BY id
+----
+2
+
+query IB nosort
+SELECT id, (d, 1) IS NOT DISTINCT FROM (f, 1) FROM w WHERE id IN (2, 4) ORDER BY id
+----
+2
+true
+4
+false
+
+# PostgreSQL expands a row `=` into an AND of field comparisons and stops at a false one, so there
+# the 1e400 field is never cast and this is false; jed converts every paired field before comparing
+# (float.md §6, a ledgered divergence).
+statement error 22003
+SELECT ROW(3, 1e400::numeric) = ROW(2::f64, 1::f64)
+
+# --- a row compared with a row subquery, and row membership ---------------------------------------
+
+statement error 22003
+SELECT ROW(1::f64, 1) = (SELECT 1e400::numeric, 1)
+
+statement error 22003
+SELECT ROW(1::f64, 1) = (SELECT 1e-400::numeric, 1)
+
+statement error 22003
+SELECT ROW(1e400::numeric, 1) = ANY (SELECT 1::f64, 1)
+
+statement error 22003
+SELECT ROW(1e400::numeric, 1) <> ALL (SELECT 1::f64, 1)
+
+statement error 22003
+SELECT ROW(1::f64, 1) IN (SELECT d, 1 FROM w)
+
+query B nosort
+SELECT ROW(2.5::f64, 1) IN (SELECT d, 1 FROM w WHERE id = 2)
+----
+true
+
+# --- scalar membership, set operations, VALUES and ARRAY ------------------------------------------
+
+statement error 22003
+SELECT 1::f64 IN (SELECT 1e400::numeric)
+
+statement error 22003
+SELECT 1::f64 = ANY (SELECT 1e400::numeric)
+
+statement error 22003
+SELECT 1e400::numeric UNION ALL SELECT 1::f64
+
+statement error 22003
+SELECT 1::f32 UNION SELECT 1e39::numeric
+
+statement error 22003
+SELECT f FROM w UNION ALL SELECT d FROM w
+
+statement error 22003
+VALUES (1e400::numeric), (1::f64)
+
+statement error 22003
+SELECT ARRAY[1e400::numeric, 1::f64]
+
+# --- a row against an ARRAY of rows compares as records: no field cast, 42804 ---------------------
+
+statement error 42804
+SELECT ROW(2.5::numeric, 1) = ANY (ARRAY[ROW(2.5::f64, 1)])

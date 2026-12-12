@@ -20,7 +20,8 @@ final class HostTypes {
         if (c.isVarbytes()) return SqlType.Kind.BYTEA;
         if (c.isBool()) return SqlType.Kind.BOOLEAN;
         if (c.integer()) return c.width() == 2 ? SqlType.Kind.I16 : c.width() == 4 ? SqlType.Kind.I32 : SqlType.Kind.I64;
-        if (c.width() == 16) return SqlType.Kind.UUID;
+        if (c.isBytes() && c.width() == 16) return SqlType.Kind.UUID;
+        if (type.hostType().codec() != null) return type.hostType().codec().kind();
         return SqlType.Kind.HOST;
     }
     /** A host use of class bytes(n): fixed width n. */
@@ -44,8 +45,11 @@ final class HostTypes {
 
     /** The text-input cast text → H(use), with the typmod applied as {@code explicit} says. */
     static SqlValue input(String text, SqlType use, boolean explicit) {
+        return input(text, use, explicit, null);
+    }
+    static SqlValue input(String text, SqlType use, boolean explicit, CostMeter meter) {
         HostType host = use.hostType();
-        SqlValue value = host.input(text, use.hostBase());
+        SqlValue value = host.input(text, use.hostBase(), meter);
         return host.applyTypmod(value, use, explicit);
     }
     static String output(SqlValue value) { return value.type().hostType().output(value); }
@@ -67,6 +71,7 @@ final class HostTypes {
     static int compare(SqlValue a, SqlValue b, CostMeter meter) {
         HostType host = a.type().hostType();
         if (host.comparison() == HostType.Comparison.NONE) throw new SqlException("42883", "could not identify a comparison operator for type " + host.name());
+        if (host.codec() != null) return ScalarPlan.compare(a.codecValue(), b.codecValue(), meter);
         HostType.HostClass c = host.hostClass();
         if (c.integer()) return Long.compare(a.hostInt(), b.hostInt());
         if (c.isBool()) return Boolean.compare(a.hostBool(), b.hostBool());
@@ -79,11 +84,17 @@ final class HostTypes {
     // ---- bytes ----------------------------------------------------------------------------------
 
     /** The fixed body width of a host use's class; 0 for varbytes. */
-    static int fixedWidth(SqlType use) { return use.hostStorageClass().fixedWidth(); }
+    static int fixedWidth(SqlType use) {
+        return use.hostType().decimalTypmod() ? Encoding.fixedWidth(decimalType(use)) : use.hostStorageClass().fixedWidth();
+    }
+    static SqlType decimalType(SqlType type) {
+        return type.kind() == SqlType.Kind.HOST ? TypeDirectory.unpack("decimal", type.hostType().decimalTypmod() ? type.hostTypmod() : -1) : type;
+    }
 
     /** The key image of a host value in a use's class (host-types.md §8): unframed fixed bytes, or the bytea framing. */
     static void key(Encoding.Sink out, SqlValue value, SqlType use) {
         HostType host = value.type().hostType();
+        if (host.codec() != null) { out.raw(Encoding.key(value.codecValue())); return; }
         HostType.HostClass c = use.hostStorageClass();
         if (c.integer()) out.signed(value.hostInt(), c.width());
         else if (c.isBool()) out.u8(value.hostBool() ? 1 : 0);
@@ -92,6 +103,7 @@ final class HostTypes {
     }
     /** The value-codec body in a use's class. */
     static void body(Encoding.Sink out, SqlValue value, SqlType use) {
+        if (use.hostType().codec() != null) { Encoding.body(out, value.codecValue()); return; }
         HostType.HostClass c = use.hostStorageClass();
         if (c.integer()) out.signed(value.hostInt(), c.width());
         else if (c.isBool()) out.u8(value.hostBool() ? 1 : 0);
@@ -101,6 +113,7 @@ final class HostTypes {
     static SqlValue readBody(Encoding.Reader in, SqlType use) {
         HostType host = use.hostType();
         HostType.HostClass c = use.hostStorageClass();
+        if (host.codec() != null) return SqlValue.fromCodec(use, Encoding.readBody(in, host.codec()));
         if (c.integer()) return SqlValue.ofHostIntUnchecked(use, in.signed(c.width()));
         if (c.isBool()) { int v = in.u8(); if (v > 1) throw Encoding.corrupt("invalid bool body"); return SqlValue.ofHostBool(use, v != 0); }
         if (c.isBytes()) return SqlValue.ofHostBytes(use, in.raw(c.width()));
@@ -108,6 +121,7 @@ final class HostTypes {
     }
     /** The query-memory payload of a host value: its class's. */
     static long payload(SqlValue value) {
+        if (value.type().hostType().codec() != null) return MemoryAccount.payload(value.codecValue());
         HostType.HostClass c = value.type().hostType().hostClass();
         return c.isVarbytes() ? value.hostBodyUnsafe().length : 0;
     }

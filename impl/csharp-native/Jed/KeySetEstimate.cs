@@ -86,7 +86,7 @@ internal static class AccessConstant
         expression.Op is "promote" or "cast" && Try(expression.Args[0], out var value) && value.IsNull;
     internal static bool NumericFamilies(SqlType left, SqlType right) =>
         (left.IsInteger() || left == SqlType.Decimal) && (right.IsInteger() || right == SqlType.Decimal);
-    internal static bool Compatible(Resolved value, SqlType key) => value.Type == key || value.Type.IsInteger() && key.IsInteger() || value.BoundSource && NumericFamilies(value.Type, key);
+    internal static bool Compatible(Resolved value, SqlType key) => value.Type == key || value.Type.IsFloat() && key.IsFloat() || value.Type.IsInteger() && key.IsInteger() || value.BoundSource && NumericFamilies(value.Type, key);
     // host-types.md §13 (layout-classes.md §13.7 7i item 6): whether a use's class holds a probe
     // value; an equality the use cannot hold matches nothing.
     internal static bool Fits(SqlValue value, TypeSpec spec) => HostProbe(value, spec, "=") is not { Empty: true };
@@ -119,14 +119,20 @@ internal static class AccessConstant
         }
         return null;
     }
-    internal static bool Point(SqlValue value, SqlType type, out SqlValue? point, bool floatPair = false)
+    internal static bool Point(SqlValue value, SqlType type, out SqlValue? point)
     {
         point = null;
         if (value.IsNull) return true;
         // cost.md §3 "OR / IN-list": an array source also promotes the float pair —
         // f32 widens exactly to an f64 key; f64 narrows to an f32 key only when exact.
-        if (floatPair && value.Type == SqlType.F32 && type == SqlType.F64) { point = SqlValue.Float(value.AsFloat(), SqlType.F64); return true; }
-        if (floatPair && value.Type == SqlType.F64 && type == SqlType.F32)
+        if (type.IsFloat() && !value.Type.IsFloat() && value.Type.IsNumeric())
+        {
+            try { value = Resolve.Cast(value, SqlType.F64); }
+            catch (SqlException) { return false; }
+            if (type == SqlType.F64) { point = value; return true; }
+        }
+        if (value.Type == SqlType.F32 && type == SqlType.F64) { point = SqlValue.Float(value.AsFloat(), SqlType.F64); return true; }
+        if (value.Type == SqlType.F64 && type == SqlType.F32)
         {
             var wide = value.AsFloat(); var narrow = (float)wide;
             if (double.IsNaN(wide) || narrow == wide) point = SqlValue.Float(double.IsNaN(wide) ? double.NaN : narrow, SqlType.F32);

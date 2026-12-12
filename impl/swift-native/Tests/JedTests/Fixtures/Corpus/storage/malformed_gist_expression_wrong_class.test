@@ -1,0 +1,4 @@
+# An inet result cannot use a cidr dependency, even when both name inet_ops.
+# requires: harness.fixture_open, harness.fixture_open_error
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_gist_expression_wrong_class.jed error XX001

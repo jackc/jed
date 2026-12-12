@@ -1,0 +1,335 @@
+# Parameterized single-key GiST probes (gist.md §6.1). The lossy band_near
+# strategy widens f32 to f64, then rechecks each hit with the exact predicate.
+# requires: host.types, host.operators, host.operator_facts, host.gist_opclass, host.int_gist_opclass, host.named_gist_opclass, host.gist_predicates, host.engine_kernels, ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_partial_index, ddl.gist_index_expr, ddl.index_expr, query.gist_scan, query.gist_index_nested_loop, query.host_gist_index_nested_loop, query.join_left, query.join_inner, query.cross_join, query.qualified_column, query.table_column_alias, query.select, query.explain, query.set_returning, query.order_by, query.aggregates, query.where_eq, query.logical_connectives, dml.insert, dml.insert_multi_row, dml.insert_select, cast.explicit, cast.string_literal, types.i32, types.i64, types.f32, types.f64, types.boolean, types.text, expr.arithmetic, expr.coalesce, error.division_by_zero, harness.params
+# load-extension: layouts
+# load-extension: inet
+
+statement ok
+CREATE TABLE samples (id i32 PRIMARY KEY, v band64)
+
+statement ok
+INSERT INTO samples SELECT i,band64(i) FROM generate_series(1,600) s(i)
+
+statement ok
+INSERT INTO samples VALUES (601,NULL)
+
+statement ok
+CREATE TABLE probes (id i32 PRIMARY KEY, q band64, r f32, b i64)
+
+statement ok
+INSERT INTO probes VALUES (1,'#20',1,2),(2,'#600',0,60),(3,NULL,1,NULL),(4,'#30',NULL,30),(5,'#601',0,100)
+
+# Without the index, then with the index. A false positive must not suppress a LEFT miss.
+query II nosort
+SELECT p.id,s.id FROM probes p LEFT JOIN samples s ON band_near(s.v,p.q,p.r) ORDER BY p.id,s.id
+----
+1
+19
+1
+20
+1
+21
+2
+600
+3
+NULL
+4
+NULL
+5
+NULL
+
+statement ok
+CREATE INDEX band_idx ON samples USING gist (v band_ops)
+
+query ITTII nosort
+EXPLAIN SELECT p.id,s.id FROM probes p LEFT JOIN samples s ON band_near(s.v,p.q,p.r)
+----
+0
+Nested Loop
+left; on:conjuncts=1
+35
+1276
+1
+Scan probes
+Full scan; touched=3
+5
+6
+1
+Scan samples
+Index-nested-loop GiST bound: using band_idx; touched=2
+35
+1200
+
+query II nosort
+SELECT p.id,s.id FROM probes p LEFT JOIN samples s ON band_near(s.v,p.q,p.r) ORDER BY p.id,s.id
+----
+1
+19
+1
+20
+1
+21
+2
+600
+3
+NULL
+4
+NULL
+5
+NULL
+
+# Reverse the indexed argument, including aliases for the indexed key.
+query II nosort
+SELECT p.id,s.n FROM probes p JOIN samples s(n,x) ON band_near(p.q,s.x,p.r) ORDER BY p.id,s.n
+----
+1
+19
+1
+20
+1
+21
+2
+600
+
+# params: 0
+query II nosort
+SELECT p.id,s.id FROM probes p CROSS JOIN samples s WHERE band_near(s.v,p.q,$1::f32) ORDER BY p.id,s.id
+----
+1
+20
+2
+600
+4
+30
+
+# Skip the first constant probe to find the sibling. Both remain residuals.
+query II nosort
+SELECT p.id,s.id FROM probes p JOIN samples s ON band_near(s.v,'#20'::band64,0::f64) AND band_near(s.v,p.q,p.r) ORDER BY p.id,s.id
+----
+1
+20
+
+# Values supplied by two siblings, with a separate ON and WHERE on the same class.
+statement ok
+CREATE TABLE radii (id i32 PRIMARY KEY, r f32)
+
+statement ok
+INSERT INTO radii VALUES (1,0),(2,1)
+
+query III nosort
+SELECT p.id,t.id,s.id FROM probes p CROSS JOIN radii t JOIN samples s ON band_near(s.v,p.q,t.r) WHERE band_near(s.v,p.q,p.r) ORDER BY p.id,t.id,s.id
+----
+1
+1
+20
+1
+2
+19
+1
+2
+20
+1
+2
+21
+2
+1
+600
+2
+2
+600
+
+# A host operator with an i64 query, distinct from the indexed type.
+query ITTII nosort
+EXPLAIN SELECT p.id,s.id FROM probes p LEFT JOIN samples s ON s.v ~= p.b
+----
+0
+Nested Loop
+left; on:conjuncts=1
+35
+1276
+1
+Scan probes
+Full scan; touched=2
+5
+6
+1
+Scan samples
+Index-nested-loop GiST bound: using band_idx; touched=2
+35
+1200
+
+query I nosort
+SELECT count(*) FROM probes p JOIN samples s ON s.v ~= p.b
+----
+21
+
+# A lowered comparison registered as a predicate can probe position zero.
+query I nosort
+SELECT count(*) FROM probes p JOIN samples s ON band_lt(s.v,p.q)
+----
+1247
+
+# A non-strict operator can match NULL probes or omitted NULL keys.
+query I nosort
+SELECT count(*) FROM probes p JOIN samples s ON s.v ~# p.b
+----
+626
+
+# A trapping ON must still run before an otherwise indexable WHERE.
+statement error 22012
+SELECT count(*) FROM probes p JOIN samples s ON 1/(s.id-p.id)>0 WHERE band_near(s.v,p.q,p.r)
+
+# Functional key with an explicitly selected equality-only class.
+statement ok
+CREATE INDEX calc_eq ON samples USING gist (band64(id) band_eq_ops)
+
+query ITTII nosort
+EXPLAIN SELECT p.id,s.id FROM probes p LEFT JOIN samples s ON p.q = band64(s.id)
+----
+0
+Nested Loop
+left; on:conjuncts=1
+35
+1311
+1
+Scan probes
+Full scan; touched=2
+5
+6
+1
+Scan samples
+Index-nested-loop GiST bound: using calc_eq; touched=1
+35
+1200
+
+query II nosort
+SELECT p.id,s.id FROM probes p LEFT JOIN samples s ON p.q = band64(s.id) ORDER BY p.id
+----
+1
+20
+2
+600
+3
+NULL
+4
+30
+5
+601
+
+# Here a WHERE probe would invent a NULL row for a nonempty inner relation.
+statement ok
+CREATE TABLE origin (q band64)
+
+statement ok
+INSERT INTO origin VALUES ('#0')
+
+statement ok
+CREATE INDEX with_default ON samples USING gist (band64(coalesce(id,0)))
+
+query I nosort
+SELECT count(*) FROM origin p LEFT JOIN samples s ON true WHERE band_near(band64(coalesce(s.id,0)),p.q,0::f64)
+----
+0
+
+query I nosort
+SELECT count(*) FROM origin p LEFT JOIN samples s ON false WHERE band_near(band64(coalesce(s.id,0)),p.q,0::f64)
+----
+1
+
+# A real host commutator supplies the listed strategy of an indexed right operand.
+statement ok
+CREATE TABLE networks (id i32 PRIMARY KEY, net inet)
+
+statement ok
+INSERT INTO networks SELECT i, ('10.'||(i%256)::text||'.0.0/16')::inet FROM generate_series(1,600) s(i)
+
+statement ok
+CREATE INDEX nets ON networks USING gist (net inet_ops)
+
+statement ok
+CREATE TABLE destinations (addr inet)
+
+statement ok
+INSERT INTO destinations VALUES ('10.2.3.4'),('192.0.2.1'),(NULL)
+
+query ITTII nosort
+EXPLAIN SELECT d.addr,n.id FROM destinations d LEFT JOIN networks n ON d.addr <<= n.net
+----
+0
+Nested Loop
+left; on:conjuncts=1
+18
+658
+1
+Scan destinations
+Full scan; touched=1
+3
+4
+1
+Scan networks
+Index-nested-loop GiST bound: using nets; touched=2
+18
+618
+
+query I nosort
+SELECT n.id FROM destinations d JOIN networks n ON d.addr <<= n.net ORDER BY n.id
+----
+2
+258
+514
+
+# Reordering the first two tables must preserve the fixed LEFT probe.
+# WHERE supplies the partial-index proof for the safe ON expression.
+statement ok
+CREATE TABLE readings (id i32 PRIMARY KEY, v band64, live boolean)
+
+statement ok
+INSERT INTO readings SELECT i,band64(i),i>10 FROM generate_series(1,600) s(i)
+
+statement ok
+CREATE INDEX live_idx ON readings USING gist(v) WHERE live
+
+statement ok
+CREATE TABLE targets (id i32 PRIMARY KEY,q band64)
+
+statement ok
+INSERT INTO targets VALUES (1,'#20'),(2,'#10')
+
+query ITTII nosort
+EXPLAIN SELECT r.id FROM targets p CROSS JOIN targets t LEFT JOIN readings r ON band_near(r.v,p.q,1::f64) WHERE r.live
+----
+0
+Filter
+conjuncts=1
+6
+440
+1
+Nested Loop
+left; on:conjuncts=1
+12
+434
+2
+Nested Loop
+cross
+4
+6
+3
+Scan targets
+Full scan; touched=1
+2
+3
+3
+Scan targets
+Full scan
+2
+3
+2
+Scan readings
+Index-nested-loop GiST bound: using live_idx; touched=3
+12
+416
+
+query I nosort
+SELECT count(*) FROM targets p CROSS JOIN targets t LEFT JOIN readings r ON band_near(r.v,p.q,1::f64) WHERE r.live
+----
+8

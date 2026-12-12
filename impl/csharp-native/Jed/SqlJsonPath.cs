@@ -5,8 +5,22 @@ public sealed class SqlJsonPath
 {
     public bool Strict { get; }
     public string Text { get; }
-    internal PathExpr Root { get; }
-    private SqlJsonPath(bool strict, PathExpr root) { Strict = strict; Root = root; Text = (strict ? "strict " : "") + root.Render(top: true); }
+    private readonly PathExpr? parsedRoot;
+    internal PathExpr Root => parsedRoot ?? new JsonPathParser(Text).Parse().Root;
+    private SqlJsonPath(bool strict, PathExpr root) { Strict = strict; parsedRoot = root; Text = (strict ? "strict " : "") + root.Render(top: true); }
+    private SqlJsonPath(bool strict, string stored) { Strict = strict; Text = stored; }
+
+    // jsonpath.md §1: this is a structural check only. Keep the original text
+    // for round trips and discard the program until the path is evaluated.
+    internal static SqlJsonPath FromStorage(ReadOnlySpan<byte> bytes)
+    {
+        string text;
+        try { text = TextEncoding.Utf8.GetString(bytes); }
+        catch (System.Text.DecoderFallbackException) { throw StorageFormat.Corrupt("non-UTF-8 jsonpath value"); }
+        try { return new(new JsonPathParser(text).Parse().Strict, text); }
+        catch (SqlException) { throw StorageFormat.Corrupt("invalid stored jsonpath value"); }
+    }
+
     public static SqlJsonPath Parse(string input)
     {
         var parsed = new JsonPathParser(input).Parse(); var path = new SqlJsonPath(parsed.Strict, parsed.Root);

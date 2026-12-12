@@ -81,12 +81,13 @@ data HostRegistry = HostRegistry
   , hrFuncs :: [HostFunc]
   , hrCasts :: [HostCast]
   , hrOps :: [HostOp]
+  , hrPrefixes :: [(String, HostFunc)]
   , hrGist :: [HostGist]
   , hrAggs :: [HostAgg]
   }
 
 emptyRegistry :: HostRegistry
-emptyRegistry = HostRegistry [] [] [] [] [] []
+emptyRegistry = HostRegistry [] [] [] [] [] [] []
 
 -- | The names a call is an aggregate by (extensibility.md §4.2.3: detection is syntactic).
 hostAggNames :: HostRegistry -> [String]

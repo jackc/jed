@@ -109,6 +109,22 @@ final class WindowPlan implements RelationPlan {
             return new SqlParser.ColumnSlot(position);
         });
     }
+    /** Lookup precedes the requirement for an OVER clause (window.md). */
+    static WindowCatalog.Fact lookup(SqlParser.Call call) {
+        for (WindowCatalog.Fact fact : WindowCatalog.FACTS) {
+            if (!fact.name().equals(call.name())) continue;
+            int count = call.args().size();
+            boolean valid = switch (fact.arguments()) {
+                case "none" -> count == 0;
+                case "one" -> count == 1;
+                case "value_n" -> count == 2;
+                default -> count >= 1 && count <= 3;
+            };
+            if (!valid) throw new SqlException("42883", "window function argument count does not match");
+            return fact;
+        }
+        return null;
+    }
     private Spec resolve(SqlParser.Window syntax) {
         SqlParser.Call call = syntax.function(); SqlParser.WindowSpec definition = syntax.spec();
         if (call.args().stream().anyMatch(WindowSyntax::contains) || WindowSyntax.contains(call.filter())) throw new SqlException("42P20", "window calls cannot be nested");
@@ -119,10 +135,12 @@ final class WindowPlan implements RelationPlan {
         var arguments = new ArrayList<ScalarPlan.Expression>(); AggregatePlan.Fold fold = null; SqlType type;
         if (AggregatePlan.aggregateName(call.name()) && !List.of("rank", "dense_rank", "percent_rank", "cume_dist").contains(call.name())) { fold = AggregatePlan.resolve(call, resolver); type = fold.type(); }
         else {
-            WindowCatalog.Fact fact = WindowCatalog.FACTS.stream().filter(f -> f.name().equals(call.name())).findFirst().orElseThrow(() -> new SqlException("42809", "OVER requires a window or aggregate function"));
+            WindowCatalog.Fact fact = lookup(call);
+            if (fact == null) {
+                resolver.resolve(call, null);
+                throw new SqlException("42809", "OVER requires a window or aggregate function");
+            }
             int count = call.args().size();
-            boolean valid = switch (fact.arguments()) { case "none" -> count == 0; case "one" -> count == 1; case "value_n" -> count == 2; default -> count >= 1 && count <= 3; };
-            if (!valid || call.star()) throw new SqlException("42883", "window function argument count does not match");
             if (call.filter() != null) throw new SqlException("0A000", "FILTER requires an aggregate function");
             for (int i = 0; i < count; i++) {
                 SqlType context = call.name().equals("ntile") || i == 1 ? SqlType.I64 : i == 2 ? arguments.getFirst().type() : null;

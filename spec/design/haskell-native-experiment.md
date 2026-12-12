@@ -9,7 +9,7 @@ evaluation is the one property no current core has.
 
 ## Baseline and lifecycle
 
-- **Target:** the supported-core specification at `b0b51810c`, format v55 — full implemented
+- **Original target:** the supported-core specification at `b0b51810c`, format v55 — full implemented
   baseline parity (SQL, types, built-ins, errors, costs, plans, storage, encryption, page
   service), not a subset.
 - **Opt-in:** only explicit `haskell-native:*` mise tasks install, build or run Haskell. Default
@@ -20,6 +20,74 @@ evaluation is the one property no current core has.
 - **Built in sequence**, one slice at a time — expressions, execution, storage, encryption and
   page service — then an independent review. Evaluator findings settle before storage builds on
   them.
+
+### Partial refresh to 75c6c26fe, 2026-12-12
+
+The requested refresh targets `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`
+(format v91, 1,055 SQL files). Haskell remains an opt-in experiment. The engine runs in memory
+and can read shared fixtures. It still lacks a durable v91 writer.
+
+The fixture reader validates the new catalog groups for functions, operators,
+aggregates and casts, type references, binding roles and operator class metadata.
+Reading a definition does not install its implementation. The page checks cover
+shared roots and the GiST paths visited by a statement. Planning matches expression
+keys structurally, checks their result type and handles NULL probe values.
+The resident GiST tree retains its shape after the first fill. Later inserts
+and removals copy changed paths and charge visited nodes, descents, active
+frames and visited identities. Native bounds and host classes with canonical
+union can rule out branches during removal. Root collapse charges each
+promoted node. The fixture loader still reconstructs the resident search tree
+from entries, so an image's incremental history may give different scan costs.
+
+The generated catalogs now consume the shared argument coercion rows. The resolver
+uses the cast facts for assignments and handles more mixed numeric widths. Character
+input checks length at the point of conversion, including inside arrays and composites.
+Other changes cover operator tokens, host integer bounds and time I/O, statistics,
+metering and parameter inference in VALUES, quantified arrays and EXPLAIN of writes.
+
+The last three commits on the target branch added or modified 22 SQL files.
+Haskell now accepts size annotations and SQL-standard array declarations,
+checks star arguments and window arity, and validates stored JSON path syntax,
+UTF-8 and nesting depth in both inline and external values. Malformed stored
+paths raise XX001. The experiment also recognizes commuted range containment
+in GiST probes and reconciles numeric and floating-point quantified operands.
+
+At `75c6c26fe`, `mise run haskell-native:conformance --match` ran all 22 files
+changed since `f4763153c`. The new option accepts a glob relative to
+`spec/conformance/suites`. Five files passed completely, with 535/649 records
+passing overall. The five were `aggregates/ordered_set`, `expr/decimal_cost`,
+`expr/star_argument`, `json/jsonpath_column` and `types/array_bounds`. Remaining
+failures include scalar FROM, array subqueries, record comparisons, domain
+metadata and enforcement, host aggregates and ordered DISTINCT ON plans.
+All 813 records in a separate 39-file selection passed. This covered
+`window/`, `params/`, `aggregates/ordered_set`, `resource/gist_edit_jed` and
+`query/host_inet_gist_edit`.
+
+The following earlier checks at `f4763153c` used `--suite` for directories
+and `--file` for individual files. The rows overlap.
+
+| Selection | Records passed | Details |
+| --- | ---: | --- |
+| `storage/` | 371/371 | All 52 files |
+| `dml/` | 1,952/1,952 | All 45 files |
+| `query/` | 3,911/4,093 | 144 of 160 files, with most remaining failures in host extensions |
+| `params/` | 444/444 | All 14 files |
+| `cte/` | 336/336 | All 15 files |
+| `setops/` | 318/318 | All 9 files |
+| `resource/gist_edit_jed` | 21/21 | Cost and memory limits, rollback and root collapse |
+| `query/host_inet_gist_edit` | 8/8 | IPv4 and IPv6 bounds |
+| `dml/cost_plan_mutation` | 30/30 | Includes removal through overlapping covers |
+| `params/explain_dml_params` | 18/18 | Includes WITH and assignment context |
+| `types/character_input` | 35/35 | Length and error precedence |
+| `query/statistics_time` | 5/5 | Time statistics |
+| `query/gist_expression_jed` | 47/57 | Missing host operator class support for `band64` |
+| `ddl/view_overloads_jed` | 9/52 | SQL-defined aggregates, functions and operators remain incomplete |
+
+`mise run haskell-native:codegen --check` passed. The earlier `--all` run at
+`690fcb62e` passed 920 of 1,031 applicable files (11 inapplicable), or 28,527
+of 30,464 records. That run predates the last fixes and 13 new suites. There
+are also outstanding host extension, query plan, cost and memory differences.
+No full v91 parity or new benchmark result is claimed.
 
 ### Host types and layout classes, 2026-12-09 (third pass)
 

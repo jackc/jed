@@ -4,10 +4,10 @@ extension SQLParser {
         return try binaryChain(level: 0)
     }
     /// The ladder is explicit: OR, AND, NOT/comparison, generic operators,
-    /// additive, multiplicative, AT TIME ZONE, unary, postfix, primary.
+    /// additive, multiplicative, power, AT TIME ZONE, unary, postfix, primary.
     func binaryChain(level: Int) throws -> SQLExpression {
         if level == 2 { return try notExpression() }
-        if level == 7 { return try unaryExpression() }
+        if level == 8 { return try unaryExpression() }
         let start = cursor
         let base = depth; defer { depth = base }
         return try finishBinaryChain(binaryChain(level: level + 1), level: level, start: start)
@@ -21,12 +21,13 @@ extension SQLParser {
             case 1: if word() == "and" { op = "and" }
             case 3:
                 if case .symbol(let s) = peek().kind,
-                   ["||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@", "<<=", ">>="].contains(s) { op = s }
+                   SQLLexer.isPrefixToken(s), !["~", "~*", "!~", "!~*"].contains(s) { op = s }
             case 4:
                 if case .symbol(let s) = peek().kind, ["+", "-"].contains(s) { op = s }
             case 5:
                 if case .symbol(let s) = peek().kind, ["*", "/", "%"].contains(s) { op = s }
-            case 6: if word() == "at" && word(1) == "time" && word(2) == "zone" { op = "at time zone" }
+            case 6: if symbol("^") { op = "^" }
+            case 7: if word() == "at" && word(1) == "time" && word(2) == "zone" { op = "at time zone" }
             default: preconditionFailure("precedence ladder")
             }
             guard let op else { return left }
@@ -113,6 +114,10 @@ extension SQLParser {
         return expressionNode(.binary(op, left, right), from: start, at: position)
     }
     func unaryExpression() throws -> SQLExpression {
+        if case .symbol(let op) = peek().kind, SQLLexer.isPrefixToken(op) {
+            let start = cursor; advance(); try deepen(); defer { depth -= 1 }
+            return expressionNode(.unary(op, try binaryChain(level: 4)), from: start)
+        }
         if eatSymbol("-") {
             let start = cursor - 1
             if case .number(let raw) = peek().kind, !symbol("::", 1) {

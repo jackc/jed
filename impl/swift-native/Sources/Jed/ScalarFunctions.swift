@@ -30,6 +30,10 @@ internal enum ScalarFunctions {
         }
         if function.nullBehavior == "propagates" && values.contains(where: \.isNull) { return .null }
         if let id = function.hostID {
+            if id < environment.hostFunctions.count, let kernel = environment.hostFunctions[Int(id)].boundKernel {
+                return try kernel.evaluate(values, context: context, environment: environment,
+                                           constant: function.constantArguments.allSatisfy { $0 })
+            }
             guard let call = environment.hostCall else { throw JedError("55000", "host function is unavailable") }
             try context.meter.poll()
             return try call(id, values)

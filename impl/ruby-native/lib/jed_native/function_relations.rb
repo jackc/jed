@@ -23,6 +23,10 @@ module JedNative
     private
 
     def relation(source, outer)
+      if source[:kind] == :function && (call = source[:expr]) && call[:args]&.first&.dig(:kind) == :star
+        @engine.validate_star_argument(call[:name])
+        raise Error.new('42803', 'aggregate in FROM')
+      end
       FunctionRelationColumns.decorate(source, super)
     end
 

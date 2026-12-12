@@ -1,5 +1,6 @@
 package org.jed.hostext;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -9,6 +10,8 @@ import org.jed.Decimal;
 import org.jed.Environment;
 import org.jed.HostAggregate;
 import org.jed.HostFunction;
+import org.jed.HostGistOpclass;
+import org.jed.HostGinOpclass;
 import org.jed.HostLane;
 import org.jed.HostType;
 import org.jed.JsonNode;
@@ -31,12 +34,13 @@ public final class Layouts {
 
     // Fresh per registration: a HostType is mutable until registered and must not be shared across
     // environments.
-    private final HostType ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled;
+    private final HostType ord16, ord32, ord64, band64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled;
 
     private Layouts() {
         ord16 = HostType.integer("ord16", COMPONENT_ID, HostType.HostClass.int16(), Layouts::ordInput, Layouts::ordOutput);
         ord32 = HostType.integer("ord32", COMPONENT_ID, HostType.HostClass.int32(), Layouts::ordInput, Layouts::ordOutput);
         ord64 = HostType.integer("ord64", COMPONENT_ID, HostType.HostClass.int64(), Layouts::ordInput, Layouts::ordOutput);
+        band64 = HostType.integer("band64", COMPONENT_ID, HostType.HostClass.int64(), Layouts::ordInput, Layouts::ordOutput);
         hex3 = HostType.bytes("hex3", COMPONENT_ID, 3, hexInput(3), Layouts::hexOutput);
         hex8 = HostType.bytes("hex8", COMPONENT_ID, 8, hexInput(8), Layouts::hexOutput);
         hex16 = HostType.bytes("hex16", COMPONENT_ID, 16, hexInput(16), Layouts::hexOutput);
@@ -255,6 +259,7 @@ public final class Layouts {
             case "ord16" -> ord16.type();
             case "ord32" -> ord32.type();
             case "ord64" -> ord64.type();
+            case "band64" -> band64.type();
             case "hex3" -> hex3.type();
             case "hex8" -> hex8.type();
             case "hex16" -> hex16.type();
@@ -299,6 +304,17 @@ public final class Layouts {
             fs.add(new Function(name, a("i64"), name, args -> t.intValue(args.get(0).asInteger())));
             fs.add(new Function("ord_value", a(name), "i64", args -> i64(args.get(0).hostInt())));
         }
+        fs.add(new Function("band64", a("i64"), "band64", args -> band64.intValue(args.getFirst().asInteger())));
+        fs.add(new Function("band_has", a("band64", "i64"), "bool", args -> SqlValue.ofBoolean(Math.floorDiv(args.getFirst().hostInt(), 10) == args.getLast().asInteger())));
+        fs.add(new Function("band_or_null", a("band64", "i64"), "bool", args -> SqlValue.ofBoolean(args.getFirst().isNull() || args.getLast().isNull() || Math.floorDiv(args.getFirst().hostInt(), 10) == args.getLast().asInteger())));
+        fs.add(new Function("band_volatile", a("i64", "band64"), "bool", args -> SqlValue.ofBoolean(Math.floorDiv(args.getLast().hostInt(), 10) == args.getFirst().asInteger())));
+        fs.add(new Function("band_near", a("band64", "band64", "f64"), "bool", args -> SqlValue.ofBoolean(Math.abs((double)args.getFirst().hostInt() - (double)args.get(1).hostInt()) <= args.getLast().asFloat())));
+        fs.add(new Function("band_lt", a("band64", "band64"), "bool", args -> SqlValue.ofBoolean(args.getFirst().hostInt() < args.getLast().hostInt())));
+        fs.add(new Function("band_distance", a("band64", "band64"), "f64", args -> SqlValue.ofFloat(SqlType.F64, Math.abs((double)args.getFirst().hostInt() - (double)args.getLast().hostInt()))));
+        fs.add(new Function("band_nullable_distance", a("band64", "band64"), "f64", args -> {
+            long x = args.getFirst().hostInt(), y = args.getLast().hostInt();
+            return x == 0 || y == 0 ? SqlValue.nullValue(SqlType.F64) : SqlValue.ofFloat(SqlType.F64, Math.abs((double)x - (double)y));
+        }));
         fs.add(new Function("ord_add", a("ord64", "i64"), "ord64", args -> {
             long x = args.get(0).hostInt();
             long y = args.get(1).asInteger();
@@ -308,6 +324,25 @@ public final class Layouts {
             }
             return ord64.intValue(s);
         }));
+        fs.add(new Function("ord_distance", a("ord64", "ord64"), "i64", args -> {
+            try { return i64(Math.absExact(Math.subtractExact(args.get(0).hostInt(), args.get(1).hostInt()))); }
+            catch (ArithmeticException overflow) { throw new SqlException("22003", "ord_distance out of range"); }
+        }));
+        fs.add(new Function("ord_neg", a("ord64"), "ord64", args -> {
+            try { return ord64.intValue(Math.negateExact(args.getFirst().hostInt())); }
+            catch (ArithmeticException overflow) { throw new SqlException("22003", "ord64 out of range"); }
+        }));
+        fs.add(new Function("ord_minus", a("ord64", "ord64"), "ord64", args -> {
+            try { return ord64.intValue(Math.subtractExact(args.get(0).hostInt(), args.get(1).hostInt())); }
+            catch (ArithmeticException overflow) { throw new SqlException("22003", "ord64 out of range"); }
+        }));
+        fs.add(new Function("hex_not", a("hex8"), "hex8", args -> {
+            byte[] bytes = args.getFirst().hostBody().clone();
+            for (int i = 0; i < bytes.length; i++) bytes[i] = (byte) ~bytes[i];
+            return hex8.value(bytes);
+        }));
+        fs.add(new Function("flag_is", a("flag"), "bool", args -> SqlValue.ofBoolean(args.getFirst().hostBool())));
+        fs.add(new Function("flag_isnt", a("flag"), "bool", args -> SqlValue.ofBoolean(!args.getFirst().hostBool())));
         HostType[] hexes = {hex3, hex8, hex16};
         for (HostType t : hexes) {
             String name = t.name();
@@ -503,13 +538,61 @@ public final class Layouts {
         new Layouts().registerOn(builder);
     }
 
+    private static List<byte[]> words(byte[] body) {
+        return Arrays.stream(textOutput(body).split(",")).filter(word -> !word.isEmpty()).map(Layouts::textInput).toList();
+    }
+    private static boolean wordMatch(List<SqlValue> args, boolean all) {
+        var left = new java.util.TreeSet<byte[]>(Arrays::compareUnsigned);
+        left.addAll(words(args.getFirst().hostBody()));
+        var right = words(args.getLast().hostBody());
+        return all ? left.containsAll(right) : right.stream().anyMatch(left::contains);
+    }
+    private static void registerWordset(Environment.Builder b) {
+        var words = HostType.of("wordset", COMPONENT_ID, Layouts::textInput, Layouts::textOutput);
+        b.registerType(words);
+        var operators = new ArrayList<HostGinOpclass.Operator>();
+        for (String symbol : List.of("@>", "&&", "&#", "&%")) {
+            String function = switch (symbol) {
+                case "@>" -> "wordset_contains";
+                case "&&" -> "wordset_overlap";
+                case "&#" -> "wordset_or_null";
+                default -> "wordset_volatile";
+            };
+            b.registerFunction(HostFunction.scalar(function, List.of(words.type(), words.type()), SqlType.BOOLEAN, args ->
+                    SqlValue.ofBoolean(args.getFirst().isNull() || args.getLast().isNull() || wordMatch(args, symbol.equals("@>"))))
+                .strict(!symbol.equals("&#")).volatility(symbol.equals("&%") ? HostFunction.Volatility.VOLATILE : HostFunction.Volatility.IMMUTABLE)
+                .component(componentOf(function, a("wordset", "wordset")), 0).crossCore(true));
+            b.registerOperator(symbol, function, "wordset", "wordset", symbol.equals("@>") ? null : symbol);
+            operators.add(new HostGinOpclass.Operator(symbol, "wordset"));
+        }
+        b.registerGinOpclass("wordset", new HostGinOpclass("wordset_ops", operators, Layouts::words,
+            (symbol, query) -> new HostGinOpclass.Query(words(query.hostBody()), symbol.equals("@>") ? HostGinOpclass.Mode.ALL : HostGinOpclass.Mode.ANY)));
+    }
     private void registerOn(Environment.Builder b) {
-        for (HostType t : new HostType[] {ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled}) {
+        for (HostType t : new HostType[] {ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, band64}) {
             b.registerType(t);
         }
+        registerWordset(b);
+        b.registerType(HostType.codec("isodate", COMPONENT_ID, SqlType.DATE));
+        b.registerType(HostType.codec("isots", COMPONENT_ID, SqlType.TIMESTAMP));
+        b.registerType(HostType.codec("isotstz", COMPONENT_ID, SqlType.TIMESTAMPTZ));
+        b.registerType(HostType.codec("rawbytes", COMPONENT_ID, SqlType.BYTEA)
+            .withTypmod(Layouts::boundedTypmodIn, Layouts::parenTypmodOut, (body, n, explicit) -> {
+                if (body.length <= n) return body;
+                if (!explicit) throw new SqlException("22001", "value too long for type rawbytes");
+                return Arrays.copyOf(body, n);
+            }));
+        b.registerType(HostType.codec("tod", COMPONENT_ID, SqlType.TIME));
+        b.registerType(HostType.codec("celsius", COMPONENT_ID, SqlType.F64,
+            text -> text.endsWith("C") ? text.substring(0, text.length()-1) : text, text -> text + "C"));
+        b.registerType(HostType.codec("kelvin", COMPONENT_ID, SqlType.F32));
+        b.registerType(HostType.codec("money2", COMPONENT_ID, SqlType.DECIMAL));
+        b.registerType(HostType.codec("doc", COMPONENT_ID, SqlType.JSONB));
+        b.registerType(HostType.codec("lapse", COMPONENT_ID, SqlType.INTERVAL));
         for (Function f : functions()) {
             b.registerFunction(HostFunction.scalar(f.name, typesOf(f.args), typeOf(f.result), f.kernel)
-                .volatility(HostFunction.Volatility.IMMUTABLE)
+                .strict(!f.name.equals("band_or_null"))
+                .volatility(f.name.equals("band_volatile") ? HostFunction.Volatility.VOLATILE : HostFunction.Volatility.IMMUTABLE)
                 .crossCore(true)
                 .component(componentOf(f.name, f.args), 0));
         }
@@ -517,6 +600,13 @@ public final class Layouts {
         b.registerCast("ord64", "i64", "ord_value", "explicit");
         b.registerCast("label", "text", "label_text", "implicit");
         b.registerOperator("+", "ord_add", "ord64", "i64");
+        b.registerOperator("<->", "ord_distance", "ord64", "ord64");
+        b.registerOperator("^", "ord_distance", "ord64", "ord64");
+        b.registerOperator("-", "ord_minus", "ord64", "ord64");
+        b.registerPrefixOperator("-", "ord_neg", "ord64");
+        b.registerPrefixOperator("~", "hex_not", "hex8");
+        b.registerPrefixOperator("~", "flag_isnt", "flag");
+        b.registerPrefixOperator("!!", "flag_is", "flag");
         b.registerCast("i64", "step64", "step64", "assignment");
         b.registerCast("step64", "i64", "step_value", "explicit");
         b.registerCast("bool", "flag", "flag", "assignment");
@@ -530,5 +620,30 @@ public final class Layouts {
                 .component(componentOf(f.name, f.args), 0));
         }
         for (HostAggregate agg : aggregates()) b.registerAggregate(agg);
+        b.registerCast("i64", "band64", "band64", "assignment");
+        for (String symbol : List.of("~=", "~", "~~")) b.registerOperator(symbol, "band_has", "band64", "i64");
+        b.registerOperator("~#", "band_or_null", "band64", "i64");
+        b.registerOperator("~%", "band_volatile", "i64", "band64");
+        b.registerOperator("<^>", "band_distance", "band64", "band64");
+        b.registerOperator("<#>", "band_nullable_distance", "band64", "band64");
+        var equality = new HostGistOpclass.Operator("=", "band64");
+        var strategies = new ArrayList<HostGistOpclass.Operator>();
+        strategies.add(equality);
+        for (String symbol : List.of("~=", "~", "~~", "~#")) strategies.add(new HostGistOpclass.Operator(symbol, "i64"));
+        b.registerGistOpclass("band64", new HostGistOpclass("band_ops", strategies,
+            key -> ByteBuffer.allocate(16).put(key).put(key).array(),
+            (left, right) -> ByteBuffer.allocate(16)
+                .put(Arrays.compareUnsigned(left, 0, 8, right, 0, 8) <= 0 ? left : right, 0, 8)
+                .put(Arrays.compareUnsigned(left, 8, 16, right, 8, 16) >= 0 ? left : right, 8, 8).array(),
+            (bound, symbol, value) -> {
+                var bytes = ByteBuffer.wrap(bound);
+                long lo = bytes.getLong() ^ Long.MIN_VALUE, hi = bytes.getLong() ^ Long.MIN_VALUE;
+                if (symbol.equals("=")) return lo <= value.hostInt() && value.hostInt() <= hi;
+                return Math.floorDiv(lo, 10) <= value.asInteger() && value.asInteger() <= Math.floorDiv(hi, 10);
+            }, true));
+        b.registerGistOpclass("band64", new HostGistOpclass("band_eq_ops", List.of(equality),
+            key -> ByteBuffer.allocate(9).put((byte)1).put(key).array(),
+            (left, right) -> new byte[]{0},
+            (bound, symbol, value) -> bound[0] == 0 || (ByteBuffer.wrap(bound).getLong(1) ^ Long.MIN_VALUE) == value.hostInt()));
     }
 }

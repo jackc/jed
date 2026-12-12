@@ -36,6 +36,10 @@ internal static class PredicatePlan
         foreach (var arg in expression.Args) { var count = Nodes(arg); local = local > long.MaxValue - count ? long.MaxValue : local + count; }
         return local;
     }
+    // A WHERE probe must never skip a row whose ON condition could raise.
+    internal static bool HostGistTerm(Resolved expression) =>
+        expression.Args.Any(arg => arg.Type.Host?.GistOpclass is not null || HostGistTerm(arg));
+
     internal static bool Safe(Resolved expression)
     {
         if (expression.Op is "<" or "<=" or ">" or ">=" && expression.Collation?.Table is not null) return false;
@@ -69,6 +73,8 @@ internal static class PredicatePlan
     private static bool Value(Resolved expression)
     {
         if (expression.Op is "column" or "constant") return true;
+        if (expression.HostFunction is { } functionHost)
+            return functionHost.Volatility == FunctionVolatility.Immutable && !functionHost.Traps && expression.Args.All(Value);
         // An integer / or % traps only on a zero divisor and MIN / -1: a plan-time divisor
         // that is NULL or outside {0, -1} proves neither.
         if (expression.Op is "/" or "%" && expression.Type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 && expression.Args.Length == 2 &&
@@ -79,7 +85,7 @@ internal static class PredicatePlan
         return expression.Function is { } function && PlannerFacts.SafeFunctions.Contains(function.Name, StringComparer.Ordinal) && expression.Args.All(Value);
     }
     internal static bool PreservesEquality(Resolved expression) =>
-        !(expression.Op is "cast" or "promote" && PlannerFacts.NonEqualityCasts.Contains((expression.Args[0].Type, expression.Type))) && expression.Args.All(PreservesEquality);
+        expression.HostFunction?.PreservesEquality != false && !(expression.Op is "cast" or "promote" && PlannerFacts.NonEqualityCasts.Contains((expression.Args[0].Type, expression.Type))) && expression.Args.All(PreservesEquality);
     internal static HashSet<int> Slots(Resolved expression)
     {
         var slots = new HashSet<int>();

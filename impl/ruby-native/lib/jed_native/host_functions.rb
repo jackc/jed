@@ -105,9 +105,21 @@ module JedNative
   module HostFunctionBindings
     def function(node, scope, wanted)
       return super unless @engine.host_function_name?(node[:name])
+      node = @engine.expand_function_arguments(node) { |arg| binding_operand(arg, scope) }
       types = (node[:args] || []).map { |arg| expression(arg, scope) }
       return super if @engine.builtin_function_signature?(node[:name], types)
-      entry = @engine.resolve_host_function(node[:name], types)
+      begin
+        entry = @engine.resolve_host_function(node[:name], types)
+      rescue Error => error
+        raise unless error.sqlstate == '42883' && ArgCoercion.eligible?(node)
+        sources = node[:args].each_with_index.map do |arg, i|
+          ArgCoercion.source(arg[:kind], arg[:untyped], types[i], arg[:value])
+        end
+        candidate = ArgCoercion.select(node[:name], sources, types, @engine.host_functions_named(node[:name]))
+        raise unless candidate
+        return super if candidate.entry
+        entry = candidate.host
+      end
       (node[:args] || []).each_with_index do |arg, index|
         expression(arg, scope, entry.args[index]) if arg[:kind] == :param
       end
@@ -206,14 +218,23 @@ module JedNative
       if value.equal?(HostBatches::MISSING_OUTCOME)
         if expression.args.length == 1
           argument = evaluate(expression.args[0], row, group)
+          if function.is_a?(InternalFunction) && domain_type(function.definition[:args].first)
+            domain_check_direct(argument, function.definition[:args].first)
+          end
           return nil if argument.nil?
           value = function.call_one(argument)
         else
           values = expression.args.map { |argument| evaluate(argument, row, group) }
+          if function.is_a?(InternalFunction)
+            function.definition[:args].each_with_index do |t, i|
+              domain_check_direct(values[i], t) if domain_type(t)
+            end
+          end
           return nil if values.any?(&:nil?)
           value = function.call(values)
         end
       end
+      # LANGUAGE internal checks domain parameters only (builtin-registration.md D12).
       return nil if value.nil?
       type = function.result
       if (bounds = function.result_bounds)
@@ -280,37 +301,73 @@ module JedNative
         item = stack.pop
         case item
         when Expression
-          if item.kind == :host_call
+          if %i[host_call host_cast].include?(item.kind)
             function = item.value
             raise Error.new('42P17', 'CHECK host functions must declare a component identity') if check && !function.component_id
-            result << function.dependency
+            role = item.kind == :host_cast ? '::' : item.extra&.dig(:operator).to_s
+            result << function.dependency.merge(roles: [role])
           end
           stack << item.args << item.extra
         when Array then item.each { |child| stack << child }
         when Hash then item.each_value { |child| stack << child }
         end
       end
-      result.uniq.sort_by { |dependency| [dependency[:name].b, dependency[:arg_types].map(&:b)] }
+      merge_host_dependencies(result)
+    end
+
+    def merge_host_dependencies(dependencies)
+      grouped = dependencies.group_by { |dep| dep.except(:roles) }
+      grouped.map do |dep, occurrences|
+        roles = occurrences.flat_map { |item| item.fetch(:roles, ['']) }.uniq.sort_by(&:b)
+        roles == [''] ? dep : dep.merge(roles: roles)
+      end.sort_by { |dep| [dep[:name].b, dep[:arg_types].map(&:b), dep.fetch(:origin, 0)] }
     end
     def index_host_dependencies(index, scope)
       roots = (index[:elements] || []).map { |element| element[:expr] } + [index[:where]].compact
-      roots.flat_map do |node|
+      dependencies = roots.flat_map do |node|
         expression = compile(node, scope)
         validate_index_dependencies(expression)
         host_dependencies(expression)
-      end.uniq.sort_by { |dependency| [dependency[:name].b, dependency[:arg_types].map(&:b)] }
+      end
+      merge_host_dependencies(dependencies)
     end
     def verify_host_dependencies(dependencies, object)
       (dependencies || []).each do |dependency|
         types = dependency[:arg_types]
-        function = resolve_host_function(dependency[:name], types)
-        unless function.dependency == dependency
+        if dependency[:origin] == 1
+          function = internal_functions.fetch(dependency[:name], []).find { |fn| fn.definition[:args] == types }
+          raise Error.new('XX002', 'SQL function binding is unavailable') unless function
+        else
+          function = resolve_host_function(dependency[:name], types)
+        end
+        bound = dependency.fetch(:roles, ['']).all? do |role|
+          if role.empty?
+            true
+          elsif role == '::'
+            host_registry.cast(types.first, function.result)&.function == function
+          elsif types.size == 1
+            host_registry.prefix_operators_for(role).include?(function)
+          else
+            host_registry.operators_for(role).any? { |op| op.function == function }
+          end
+        end
+        unless bound && function.dependency == dependency.except(:roles)
           raise Error.new('XX002', "#{object} host function #{dependency[:name]} component/version changed; rebuild required")
         end
       end
     end
-    def host_index_usable?(index)
+    def verify_index_bindings(index)
       verify_host_dependencies(index[:host_deps] || index.dig(:storage_index, :host_deps), "index #{index[:name]}")
+      (index[:opclass_deps] || []).each do |dep|
+        type = host_registry.type(dep[:type])
+        unless index[:method] == 'gist' && type&.gist&.name == dep[:name] && type.component_id == dep[:component] && type.version == dep[:version]
+          raise Error.new('XX002', "index #{index[:name]} operator class is unavailable")
+        end
+      end
+    end
+
+    def host_index_usable?(index)
+      verify_index_bindings(index)
       true
     rescue Error => error
       raise unless %w[42883 XX002].include?(error.sqlstate)
@@ -361,6 +418,11 @@ module JedNative
         selected = table[:constraints]
       end
       scope = table_columns(table)
+      table[:columns].each do |column|
+        next unless column[:generated] && !column[:virtual] && !column[:generated_deps]
+        deps = host_dependencies(compile(column[:generated], scope), check: true)
+        column[:generated_deps] = deps unless deps.empty?
+      end
       selected.each do |constraint|
         next unless constraint[:kind] == :check
         dependencies = host_dependencies(compile(constraint[:expr], scope), check: true)
@@ -384,17 +446,20 @@ module JedNative
           raise Error.new('XX002', 'CHECK resolved host dependency changed')
         end
       end
-      table[:indexes].each { |index| verify_host_dependencies(index[:host_deps], "index #{index[:name]}") }
+      table[:indexes].each { |index| verify_index_bindings(index) }
       super
     end
     def dispatch(statement)
       if %i[insert update delete merge].include?(statement[:kind]) && (stored = @tables[statement[:table]])
         if statement[:kind] != :delete
+          stored[:columns].each do |column|
+            verify_host_dependencies(column[:generated_deps], "column #{column[:name]}") if column[:generated_deps]
+          end
           stored[:constraints].sort_by { |constraint| constraint[:name].to_s.b }.each do |constraint|
             verify_host_dependencies(constraint[:host_deps], "check #{constraint[:name]}") if constraint[:kind] == :check
           end
         end
-        stored[:indexes].each { |index| verify_host_dependencies(index[:host_deps], "index #{index[:name]}") }
+        stored[:indexes].each { |index| verify_index_bindings(index) }
       end
       super
     end

@@ -34,7 +34,7 @@ internal static class ConstantFold
         if (expression.Op == "json_sql") return JsonDefaults(expression);
         if (!Admitted(expression)) return expression;
         if (expression.Args.All(Operand) && !ClockCast(expression) && Evaluate(expression) is { } value
-            && (expression.Function is null && expression.Op != "host" || OpenValue.PayloadBytes(value) <= MaxCallBytes))
+            && (expression.Function is null && expression.Op is not ("host" or "||") || OpenValue.PayloadBytes(value) <= MaxCallBytes))
             return new Resolved("constant", expression.Type, value, [], Collation: expression.Collation);
         return PruneArms(Connective(expression));
     }
@@ -86,6 +86,7 @@ internal static class ConstantFold
             if (foldSession is null || !ReferenceEquals(foldUnicode, unicode)) { foldSession = new Session(new SessionOptions { UnicodeData = unicode }); foldUnicode = unicode; }
             var meter = new Meter(foldSession, CostLimit, CancellationToken.None);
             var value = Jed.Evaluate.Expr(expression, meter);
+            if (meter.ReservedScalar) return null;
             if (value.IsNull) return SqlValue.Null(expression.Type);
             return InDomain(value) ? value : (SqlValue?)null;
         }
@@ -130,14 +131,19 @@ internal static class ConstantFold
     {
         // An array cast (from or to a container) is never folded.
         "cast" or "promote" => expression.Type.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range) &&
-            expression.Args[0].Type.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range),
+            expression.Args[0].Type.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range) &&
+            expression.Type.Host?.Codec?.SessionInput != true && expression.Args[0].Type.Host?.Codec?.SessionInput != true,
         "float_widen" or "neg" or "not" or "and" or "or" or "is_null" or "is_not_null" or "distinct" or "not_distinct" or
             "case" or "coalesce" or "greatest" or "least" or "array" or "like" or "ilike" or "not_like" or "not_ilike" => true,
         "+" or "-" or "*" or "/" or "%" => Scalar(expression.Type) && expression.Type.Kind is not (SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea) && expression.Args.All(arg => Scalar(arg.Type)),
         "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" => true,
         // planner.md §3.7: host code declared immutable (a call, an operator, a registered cast).
         "host" => expression.HostFunction is { Volatility: FunctionVolatility.Immutable },
-        _ => expression.Function is { } function && expression.HostFunction is null && PlannerFacts.SafeFunctions.Contains(function.Name, StringComparer.Ordinal)
+        "||" => expression.Type == SqlType.Text || expression.Type == SqlType.Bytea,
+        "call" when expression.Text == "date_trunc" => expression.Type != SqlType.Timestamptz,
+        "call" when expression.Text is "div" or "gcd" or "lcm" or "width_bucket" => true,
+        _ when expression.ArrayOperator || expression.Regex is not null || expression.Similar is not null => false,
+        _ => expression.Function is { Volatility: "immutable" } && expression.HostFunction is null
     };
 
     // A constant operand: a literal of the fold domain, seen through an explicit COLLATE.
@@ -146,7 +152,7 @@ internal static class ConstantFold
     private static bool Literal(Resolved expression) => expression.Op == "constant" && expression.ParameterIndex == 0 &&
         !expression.ParameterUnbound && !expression.BoundSource && !expression.SessionDependent && (expression.Constant.IsNull || InDomain(expression.Constant));
 
-    private static bool Scalar(SqlType type) => type.Kind is SqlKind.Unknown or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Boolean or
+    private static bool Scalar(SqlType type) => type.Host is { } host ? host.Unavailable is null && host.Codec?.SessionInput != true : type.Kind is SqlKind.Unknown or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Boolean or
         SqlKind.Text or SqlKind.Decimal or SqlKind.Bytea or SqlKind.Uuid or SqlKind.F32 or SqlKind.F64 or
         SqlKind.Date or SqlKind.Timestamp or SqlKind.Interval;
 

@@ -96,7 +96,7 @@ module JedNative
         tables: (state[:tables] || []).to_h { |table| [table[:name], table.reject { |key, _| %i[rows storage_keys statistics].include?(key) }] },
         # A sequence's counter is not its definition (change-notifications.md §2.1).
         sequences: (state[:sequences] || []).to_h { |sequence| [sequence[:name], sequence.reject { |key, _| %i[last_value is_called].include?(key) }] },
-        types: state[:types], views: state[:views], collations: state[:collations]
+        types: state[:types], definitions: state.fetch(:definitions, []), views: state[:views], collations: state[:collations]
       }
     end
 
@@ -104,7 +104,7 @@ module JedNative
       state = export_storage
       codec = statistics_codec
       codec.build_image(state[:types], state[:sequences], state[:tables],
-                        storage_page_size, state[:collations], views: state[:views])
+                        storage_page_size, state[:collations], definitions: state.fetch(:definitions, []), views: state[:views])
     end
 
     def close
@@ -125,6 +125,7 @@ module JedNative
             is_called: sequence[:called], owned_by: sequence[:owned_by] }
         end,
         collations: export_collations,
+        definitions: @stored_definitions || [],
         views: @views.reject { |_, view| view[:temporary] || view[:database] }.map { |name, view| export_view(name, view) }
       }
     end
@@ -253,6 +254,7 @@ module JedNative
         result[:default] = :none
         result[:default_expr] = catalog_expression(column[:generated])
         result[:generated] = true
+        result[:generated_deps] = column[:generated_deps] if column[:generated_deps]
         # v62: bit0 generated_virtual (generated-columns.md §9).
         result[:virtual] = true if column[:virtual]
       end
@@ -299,7 +301,7 @@ module JedNative
           unless indexes.any? { |index| index[:name] == name }
             indexes << export_index(table, { name: name, method: constraint[:method] || 'gist', elements: elements, where: constraint[:where] })
           end
-          exclusions << { name: name, index: name, elements: elements.map { |element| [column_ordinal(table, element[:expr][:name]), element[:op]] } }
+          exclusions << { name: name, index: name, elements: elements.map { |element| [column_ordinal(table, element[:expr][:name]), element[:op], element[:host_type]].compact } }
         end
       end
       rows = if table[:rows].is_a?(PagedRows)
@@ -367,6 +369,7 @@ module JedNative
       end
       result = { name: index[:name], cols: cols, unique: !!index[:unique], kind: index[:method] || 'btree', orders: orders }
       result[:host_deps] = index[:host_deps] if index[:host_deps]
+      result[:opclass_deps] = index[:opclass_deps] if index[:opclass_deps]
       if index[:where]
         reject_stateful_index(index[:where])
         predicate = compile_source_order_filter(index[:where], scope)
@@ -448,7 +451,7 @@ module JedNative
           backing = indexes.find { |index| index[:name] == exclusion[:index] }
           raise Error.new('XX001', 'exclusion constraint has no backing index') unless backing
           constraints << { kind: :exclude, name: exclusion[:name], method: backing[:method], where: backing[:where],
-                           elements: exclusion[:elements].map { |ordinal, operator| { expr: { kind: :column, name: columns[ordinal][:name] }, op: operator } } }
+                           elements: exclusion[:elements].map { |ordinal, operator, host_type| { expr: { kind: :column, name: columns[ordinal][:name] }, op: operator, host_type: host_type } } }
         end
         indexes.each do |index|
           next unless index[:unique] && index[:storage_index][:constraint] && !index[:where] && index[:elements].all? { |element| element[:expr][:kind] == :column }
@@ -476,6 +479,7 @@ module JedNative
       @sequences = state[:sequences].to_h do |sequence|
         [sequence[:name], sequence.merge(value: sequence[:last_value], called: sequence[:is_called])]
       end
+      @stored_definitions = state.fetch(:definitions, [])
       @views = state[:views].to_h do |view|
         query = parse_stored_query(view[:definition], "view #{view[:name].inspect}")
         dependencies = view[:deps].select { |dependency| dependency[:kind] < 2 }.to_h { |dependency| [dependency[:name], dependency[:columns]] }
@@ -524,6 +528,7 @@ module JedNative
       result = { name: column[:name], type: column[:type], nullable: !column[:not_null], primary_key: !!column[:pk],
                  type_mod: modifier, default: default, identity: column[:identity], collation: column[:collation], checks: [] }
       result[:generated] = generated if generated
+      result[:generated_deps] = column[:generated_deps] if column[:generated_deps]
       result[:virtual] = true if generated && column[:virtual]
       result
     end
@@ -539,7 +544,7 @@ module JedNative
       predicate = index[:predicate] ? parse_stored_expression(index[:predicate], "index #{index[:name].inspect} of table #{table[:name].inspect}") : nil
       unparsed = opaque_definition?(predicate) || elements.any? { |element| opaque_definition?(element[:expr]) }
       { kind: :create_index, name: index[:name], table: table[:name], method: index[:kind], unique: index[:unique], storage_index: index, unparsed: unparsed,
-        host_deps: index[:host_deps],
+        host_deps: index[:host_deps], opclass_deps: index[:opclass_deps],
         storage_gist_profile: index[:gist_profile],
         elements: elements, columns: elements.map { |element| element[:expr][:name] }, storage_tree_profile: index[:tree_profile],
         where: predicate }

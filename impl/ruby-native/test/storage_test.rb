@@ -12,7 +12,12 @@ module RubyStorageTest
   REJECTED = %w[cow_invalid_free_list.jed malformed_bool_bits.jed malformed_decimal_group.jed malformed_fk_type.jed
                 malformed_generated_flags.jed malformed_interior_cycle.jed malformed_leaf_directory.jed malformed_missing_type.jed
                 malformed_overflow_cycle.jed malformed_row_count.jed malformed_wrong_tree_leaf.jed malformed_decimal_scale.jed malformed_time_value.jed
-                malformed_virtual_flags.jed malformed_wide_slot_region.jed].freeze
+                malformed_virtual_flags.jed malformed_wide_slot_region.jed malformed_binding_duplicate.jed
+                malformed_binding_empty.jed malformed_binding_order.jed malformed_binding_origin.jed malformed_binding_signature.jed
+                malformed_binding_symbol.jed malformed_gist_empty.jed malformed_gist_expression_type.jed malformed_gist_overfull.jed
+                malformed_gist_shared_root.jed malformed_gist_expression_gin.jed malformed_gist_expression_kind.jed
+                malformed_gist_expression_missing_class.jed malformed_gist_expression_unique.jed
+                malformed_gist_expression_wrong_class.jed].freeze
 
   def self.assert(value, message = 'assertion failed')
     raise message unless value
@@ -41,18 +46,34 @@ module RubyStorageTest
 
   def self.golden_decode
     accepted = 0
+    failures = []
     Dir[File.join(FIXTURES, '*.jed')].sort.each do |path|
       name = File.basename(path)
       begin
         image = File.binread(path)
         golden_codec(name, image).decode_image(image)
-        raise "accepted corrupt #{name}" if REJECTED.include?(name)
-        accepted += 1
       rescue StandardError => exception
-        raise "#{name}: #{exception.message}" unless REJECTED.include?(name)
+        failures << "#{name}: #{exception.message}" unless REJECTED.include?(name)
+        next
+      end
+      failures << "accepted corrupt #{name}" if REJECTED.include?(name)
+      accepted += 1
+    end
+    raise failures.join("\n") unless failures.empty?
+    assert(accepted == 141, "expected 141 readable fixtures, got #{accepted}")
+  end
+
+  def self.stored_jsonpath
+    codec = JedNative::FileFormat.new
+    inline = ->(s) { codec.decode_value('jsonpath', [0, s.bytesize].pack('Cn') + s.b, 0).first }
+    payload = ->(s) { codec.value_from_payload('jsonpath', s.b) }
+    [inline, payload].each do |decode|
+      valid = 'lax $.key'
+      assert(decode.call(valid) == valid)
+      ["\xff".b, '$[', '(' * 257 + '$' + ')' * 257].each do |bad|
+        error('XX001') { decode.call(bad) }
       end
     end
-    assert(accepted == 129, "expected 129 readable fixtures, got #{accepted}")
   end
 
   def self.golden_encode
@@ -61,12 +82,14 @@ module RubyStorageTest
       name = File.basename(path)
       # A partial or expression index needs an evaluator, and a custom-key host index the host's key
       # code over engine values: those goldens are checked by replaying their SQL instead.
+      # Rebuilding these access methods additionally requires the SQL or extension evaluator.
+      next if %w[gist_expression_table.jed hostfunc_generic_index_table.jed host_exclude_table.jed host_gin_table.jed].include?(name)
       next if name.match?(/collation|expr_index|partial_index|timezone_index|hostfunc_index|exclude_followon|gist_followon|host_inet|host_layouts|rekey/)
 
       golden_encode_one(name, path)
       count += 1
     end
-    assert(count == 85, "expected 85 byte comparisons, got #{count}")
+    assert(count == 91, "expected 91 byte comparisons, got #{count}")
   end
 
   def self.golden_encode_one(name, path)
@@ -90,7 +113,7 @@ module RubyStorageTest
     end
     page_size = expected.byteslice(8, 4).unpack1('N')
     actual = codec.build_image(state[:types], state[:sequences], state[:tables], page_size,
-                               state[:collations], views: state[:views])
+                               state[:collations], definitions: state.fetch(:definitions, []), views: state[:views])
     assert(expected == actual, "encoded bytes differ from #{File.basename(path)}")
   end
 
@@ -341,12 +364,12 @@ module RubyStorageTest
   end
 
   def self.run
-    tests = %i[golden_decode golden_encode durable_recovery locking storage_limit_and_serialization io_failure sql_reopen unique_ownership_reopen view_query_reopen view_catalog_reopen exclusion_reopen statistics_reopen temporal_containers_reopen collation_upgrade incremental_reclamation]
+    tests = %i[golden_decode golden_encode stored_jsonpath durable_recovery locking storage_limit_and_serialization io_failure sql_reopen unique_ownership_reopen view_query_reopen view_catalog_reopen exclusion_reopen statistics_reopen temporal_containers_reopen collation_upgrade incremental_reclamation]
     tests.each do |name|
       public_send(name)
       puts "ruby-native storage: #{name} passed"
     end
-    puts "ruby-native storage: #{tests.length} tests passed (129 shared images, 85 byte-exact encodes)"
+    puts "ruby-native storage: #{tests.length} tests passed (141 shared images, 91 byte-exact encodes)"
   end
 
   def self.temporal_containers_reopen

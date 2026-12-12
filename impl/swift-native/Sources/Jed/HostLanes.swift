@@ -64,6 +64,9 @@ internal enum HostLaneForm: Equatable {
             case .int64: self = .int64
             case .bytes(let n): self = .fixed(n)
             case .varbytes: self = .variable
+            case .float32: self = .float32
+            case .float64: self = .float64
+            case .decimal, .jsonb, .interval: return nil
             }
         case .scalar(let scalar):
             switch scalar {
@@ -92,6 +95,10 @@ internal enum HostLaneForm: Equatable {
             }
             throw JedError("22000", "lane argument is not an integer")
         }
+        func carrier(_ value: SQLValue) -> SQLValue {
+            if case .host(let host) = value { return host.carrier }
+            return value
+        }
         func body(_ value: SQLValue) throws -> [UInt8] {
             switch value {
             case .text(let t), .bpchar(let t), .json(let t), .jsonpath(let t): return t.utf8
@@ -115,8 +122,8 @@ internal enum HostLaneForm: Equatable {
         case .int16: return .int16(try values.map { Int16(truncatingIfNeeded: try integer($0)) })
         case .int32: return .int32(try values.map { Int32(truncatingIfNeeded: try integer($0)) })
         case .int64: return .int64(try values.map(integer))
-        case .float32: return .float32(try values.map { guard case .f32(let bits) = $0 else { throw JedError("22000", "lane argument is not f32") }; return Float(bitPattern: bits) })
-        case .float64: return .float64(try values.map { guard case .f64(let bits) = $0 else { throw JedError("22000", "lane argument is not f64") }; return Double(bitPattern: bits) })
+        case .float32: return .float32(try values.map { guard case .f32(let bits) = carrier($0) else { throw JedError("22000", "lane argument is not f32") }; return Float(bitPattern: bits) })
+        case .float64: return .float64(try values.map { guard case .f64(let bits) = carrier($0) else { throw JedError("22000", "lane argument is not f64") }; return Double(bitPattern: bits) })
         case .fixed(let stride):
             var bytes: [UInt8] = []; bytes.reserveCapacity(stride * values.count)
             for value in values { bytes += try body(value) }
@@ -179,8 +186,10 @@ internal enum HostLaneForm: Equatable {
         case .int16: return try integer(Int64(out.int16[row]))
         case .int32: return try integer(Int64(out.int32[row]))
         case .int64: return try integer(out.int64[row])
-        case .float32: return .f32(out.float32[row].bitPattern)
-        case .float64: return .f64(out.float64[row].bitPattern)
+        case .float32, .float64:
+            let value: SQLValue = self == .float32 ? .f32(out.float32[row].bitPattern) : .f64(out.float64[row].bitPattern)
+            if case .host(let reference) = type { return try reference.wrap(carrier: value) }
+            return value
         case .fixed(let stride): return try bytes(Array(out.bytes[(row * stride) ..< ((row + 1) * stride)]))
         case .variable: return try bytes(out.variable[row])
         }

@@ -47,18 +47,14 @@ extension HostRegistry {
         guard let index = functions.firstIndex(where: {
             $0.name == text && $0.argumentTypes == [sourceType.type] && $0.resultType == targetType.type
         }) else { throw JedError("42883", "function \(name)(\(source)) returning \(target) does not exist") }
-        let builtIn: Bool
         if case .scalar(let s) = sourceType.type, case .scalar(let t) = targetType.type {
-            builtIn = true
-            if TypeRules.hasBuiltinCast(from: s, to: t) || cast(from: sourceType.type, to: targetType.type) != nil {
+            if TypeRules.hasBuiltinCast(from: s, to: t) {
                 throw JedError("42710", "cast from type \(source) to type \(target) already exists")
             }
-        } else { builtIn = false }
+            throw JedError("42501", "the cast owner must own the source or target type")
+        }
         guard cast(from: sourceType.type, to: targetType.type) == nil else {
             throw JedError("42710", "cast from type \(source) to type \(target) already exists")
-        }
-        if builtIn && context == .implicit {
-            throw JedError("0A000", "an implicit cast between two built-in types is not supported")
         }
         let function = functions[index]
         casts.append(HostCast(source: sourceType, target: targetType, function: UInt64(index), context: context,
@@ -66,9 +62,11 @@ extension HostRegistry {
     }
 
     mutating func registerOperator(symbol: String, function name: String, left: String, right: String,
-                                   functions: [HostFunction]) throws {
-        guard HostRegistry.overloadable.contains(symbol) else {
-            throw JedError("42883", "operator \(symbol) cannot be overloaded by a host")
+                                   functions: [HostFunction], commutator: String? = nil) throws {
+        guard SQLLexer.isOperator(symbol), symbol != "=>" else { throw JedError("42601", "invalid operator symbol") }
+        let predicate = GeneratedSpec.hostPredicateOperators.contains(symbol)
+        guard predicate || Self.overloadable.contains(symbol) || Self.genericOperator(symbol) else {
+            throw JedError("0A000", "operator \(symbol) cannot be overloaded by a host")
         }
         guard let leftType = resolveSlot(left) else { throw JedError("42704", "type does not exist: \(left)") }
         guard let rightType = resolveSlot(right) else { throw JedError("42704", "type does not exist: \(right)") }
@@ -76,10 +74,28 @@ extension HostRegistry {
         guard let index = functions.firstIndex(where: { $0.name == text && $0.argumentTypes == [leftType.type, rightType.type] }) else {
             throw JedError("42883", "function \(name)(\(left), \(right)) does not exist")
         }
-        guard !operators.contains(where: { $0.symbol == symbol && $0.left.type == leftType.type && $0.right.type == rightType.type }) else {
-            throw JedError("42710", "operator \(symbol)(\(left), \(right)) already exists")
+        if predicate {
+            guard TypeRules.hostInvolved(leftType.type) || TypeRules.hostInvolved(rightType.type) else {
+                throw JedError("0A000", "a host predicate needs a host-defined operand")
+            }
+            guard functions[index].resultType == .scalar(.boolean) else {
+                throw JedError("42P13", "a host predicate must return boolean")
+            }
         }
-        operators.append(HostOperator(symbol: symbol, function: UInt64(index), left: leftType, right: rightType))
+        guard !operators.contains(where: { $0.symbol == symbol && $0.left.type == leftType.type && $0.right.type == rightType.type }) else {
+            throw JedError("42723", "operator \(symbol)(\(left), \(right)) already exists")
+        }
+        if let commutator, commutator != symbol || leftType.type != rightType.type {
+            guard operators.contains(where: { $0.symbol == commutator && $0.left.type == rightType.type && $0.right.type == leftType.type }) else {
+                throw JedError("42883", "commutator does not exist")
+            }
+        }
+        operators.append(HostOperator(symbol: symbol, function: UInt64(index), left: leftType, right: rightType, commutator: commutator))
+    }
+
+    static func genericOperator(_ symbol: String) -> Bool {
+        symbol == "^" || (SQLLexer.isPrefixToken(symbol) && SQLLexer.isOperator(symbol)
+            && !["~", "!~", "~*", "!~*", "~~"].contains(symbol))
     }
 
     static let overloadable: Set<String> = {
@@ -196,7 +212,7 @@ internal enum HostCoercion {
             "volatility": .text(cast.volatility)])
         let function = ResolvedFunction(metadata: fact, arguments: [argument], resultType: cast.target,
                                         evaluationOrder: [0], constantArguments: [FunctionResolver.isConstant(argument)],
-                                        hostID: cast.function, hostCallIdentity: HostCallIdentity())
+                                        hostID: cast.function, hostCallIdentity: HostCallIdentity(), hostCast: true)
         return ResolvedExpression(type: cast.target, node: .call(function), position: argument.position)
     }
 }
@@ -208,27 +224,29 @@ extension ExpressionResolver {
     /// runs first and its operator-mismatch error stands when none matches.
     func hostBinary(_ op: String, _ left: SQLExpression, _ right: SQLExpression, position: Int,
                     builtin: (Operand, Operand) throws -> ResolvedExpression) throws -> ResolvedExpression? {
-        guard let registry = HostScope.registry, HostRegistry.overloadable.contains(op),
+        guard let registry = HostScope.registry,
               !registry.operators(op).isEmpty else { return nil }
+        let lhs = Operand(left, resolver: self), rhs = Operand(right, resolver: self)
         var hostOperand = false
-        for syntax in [left, right] where !adaptable(syntax) {
-            if case .host = try resolve(syntax).type?.type { hostOperand = true }
+        for operand in [lhs, rhs] where !adaptable(operand.syntax) {
+            if case .host = try operand.resolve().type?.type { hostOperand = true }
         }
+        if GeneratedSpec.hostPredicateOperators.contains(op) && !hostOperand { return try builtin(lhs, rhs) }
         var builtinError: Error?
         if !hostOperand {
-            do { return try builtin(Operand(left, resolver: self), Operand(right, resolver: self)) }
+            do { return try builtin(lhs, rhs) }
             catch let error as JedError where ["42883", "42804", "42725"].contains(error.code) { builtinError = error }
         }
-        if let resolved = try hostOperator(op, left, right, registry: registry, position: position) { return resolved }
+        if let resolved = try hostOperator(op, lhs, rhs, registry: registry, position: position) { return resolved }
         if let builtinError { throw builtinError }
-        return try builtin(Operand(left, resolver: self), Operand(right, resolver: self))
+        return try builtin(lhs, rhs)
     }
 
-    private func hostOperator(_ op: String, _ left: SQLExpression, _ right: SQLExpression,
+    private func hostOperator(_ op: String, _ lhs: Operand, _ rhs: Operand,
                               registry: HostRegistry, position: Int) throws -> ResolvedExpression? {
-        let operators = registry.operators(op), syntax = [left, right]
+        let operators = registry.operators(op), syntax = [lhs.syntax, rhs.syntax]
         let unknown = syntax.map { HostCoercion.unknown($0, target: .scalar(.text)) }
-        var args = try syntax.map { try resolve($0) }
+        var args = try [lhs.resolve(), rhs.resolve()]
         func typeOf(_ i: Int) -> SQLType? { unknown[i] ? nil : args[i].type?.type }
         func call(_ entry: HostOperator) throws -> ResolvedExpression {
             for i in 0..<2 {

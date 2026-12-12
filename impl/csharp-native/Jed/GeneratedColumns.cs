@@ -22,7 +22,7 @@ internal static partial class StatementExecution
         new(SqlStates.GeneratedAlways, $"column \"{column}\" can only be updated to DEFAULT");
 
     // §2: admission of a generation expression for table.Columns[ordinal].
-    private static void ValidateGeneration(Catalog catalog, CatalogTable table, int ordinal, Expression syntax, Meter meter, IReadOnlySet<string>? addedNow = null)
+    private static CatalogHostDependency[]? ValidateGeneration(Catalog catalog, CatalogTable table, int ordinal, Expression syntax, Meter meter, IReadOnlySet<string>? addedNow = null)
     {
         foreach (var node in ExpressionNodes(syntax))
         {
@@ -53,7 +53,6 @@ internal static partial class StatementExecution
         { throw new SqlException(SqlStates.InvalidObjectDefinition, "generation expression is not immutable"); }
         void Narrowings(Resolved node)
         {
-            if (node.HostFunction is not null) throw Errors.Unsupported("host function in a generation expression");
             Resolved? zone = node.Op == "at_time_zone" ? node.Args[1] : node.Op == "call" && node.Text == "date_trunc" && node.Args.Length == 3 ? node.Args[2] :
                 node.Op == "call" && node.Text == "make_timestamptz" && node.Args.Length == 7 ? node.Args[6] : null;
             if (zone is not null)
@@ -88,6 +87,7 @@ internal static partial class StatementExecution
         Narrowings(resolved);
         if (resolved.Type != SqlType.Unknown && !CanAssignGeneration(resolved.Type, column.Type.Type))
             throw new SqlException(SqlStates.DatatypeMismatch, $"column \"{column.Name}\" is of type {column.Type.Type.Name()} but default expression is of type {resolved.Type.Name()}");
+        return HostDependencies.Collect([resolved], immutable: true);
     }
 
     private static bool CanAssignGeneration(SqlType source, SqlType target)

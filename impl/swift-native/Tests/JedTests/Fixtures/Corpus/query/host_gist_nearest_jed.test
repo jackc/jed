@@ -1,0 +1,199 @@
+# KNN over the layouts host type (gist.md §6.2). Compare operator ordering
+# with the underlying function, which always uses a blocking sort. The host
+# class and cost contract have no PostgreSQL counterpart.
+# requires: query.gist_nearest, host.types, host.operators, host.gist_opclass, host.named_gist_opclass, host.int_gist_opclass, ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_index_expr, ddl.index_expr, ddl.gist_partial_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.qualified_column, query.where_eq, query.comparison_order, query.set_returning, query.order_by, query.order_by_expr, query.order_by_keys, query.order_by_topk, query.distinct_on, query.order_by_correlated, query.subquery_scalar, query.subquery_correlated, query.limit, query.limit_param, query.offset, cast.explicit, cast.string_literal, types.i32, types.i64, types.f64, resource.cost_metering, harness.params, expr.arithmetic, error.division_by_zero
+# load-extension: layouts
+
+statement ok
+CREATE TABLE sites (id i32 PRIMARY KEY, v band64)
+
+statement ok
+INSERT INTO sites VALUES (9,'#9'),(2,'#5'),(10,NULL),(1,'#7'),(3,'#0'),(5,'#5'),(4,NULL),(6,'#8'),(8,'#2'),(7,'#3')
+
+statement ok
+CREATE INDEX sites_v ON sites USING gist(v)
+
+# The lower-valued key is encountered first for some ties. Stop only
+# after every possible winner at the cutoff has been considered.
+query I nosort
+SELECT id FROM sites ORDER BY v <^> '#6'::band64 LIMIT 1
+----
+1
+
+query I nosort
+SELECT id FROM sites ORDER BY v <^> '#6'::band64, id LIMIT 4 OFFSET 1
+----
+2
+5
+6
+7
+
+query I nosort
+SELECT id FROM sites ORDER BY band_distance(v,'#6'::band64), id LIMIT 4 OFFSET 1
+----
+2
+5
+6
+7
+
+# Commuting changes how the bound is prepared but keeps the exact expression.
+query I nosort
+SELECT id FROM sites WHERE id <> 1 ORDER BY '#6'::band64 <^> v,id LIMIT 3
+----
+2
+5
+6
+
+# Numeric values end at offset 7. The exact NULL at id=3 and the omitted
+# keys at ids 4 and 10 must be merged in PK order.
+query I nosort
+SELECT id FROM sites ORDER BY v <#> '#6'::band64, id LIMIT 5 OFFSET 6
+----
+8
+3
+4
+10
+
+query I nosort
+SELECT id FROM sites ORDER BY v <#> '#0'::band64, id LIMIT 3 OFFSET 1
+----
+2
+3
+4
+
+query I nosort
+SELECT id FROM sites ORDER BY v <^> '#6'::band64, id LIMIT 3 OFFSET 9
+----
+10
+
+# params: '#6', 2, 1
+query I nosort
+SELECT id FROM sites ORDER BY v <^> $1::band64,id LIMIT $2 OFFSET $3
+----
+2
+5
+
+# params: '#3', 2, 1
+query I nosort
+SELECT id FROM sites ORDER BY v <^> $1::band64,id LIMIT $2 OFFSET $3
+----
+8
+2
+
+# params: NULL, 2, 1
+query I nosort
+SELECT id FROM sites ORDER BY v <^> $1::band64,id LIMIT $2 OFFSET $3
+----
+2
+3
+
+statement ok
+CREATE TABLE probes (k i32 PRIMARY KEY, q band64)
+
+statement ok
+INSERT INTO probes VALUES (1,'#9'),(2,'#5'),(3,NULL)
+
+query II nosort
+SELECT p.k,(SELECT s.id FROM sites s ORDER BY s.v <^> p.q,s.id LIMIT 1) FROM probes p ORDER BY p.k
+----
+1
+9
+2
+2
+3
+1
+
+# An unsafe residual may trap outside the window.
+statement error 22012
+SELECT id FROM sites WHERE 10/(id-8)>0 ORDER BY v <^> '#9'::band64 LIMIT 1
+
+# Nonqualifying order shapes retain their ordinary sort and NULL placement.
+query I nosort
+SELECT id FROM sites ORDER BY v <^> '#6'::band64 DESC NULLS LAST, id LIMIT 2
+----
+3
+8
+
+query I nosort
+SELECT id FROM sites ORDER BY v <^> '#6'::band64 NULLS FIRST,id LIMIT 2
+----
+4
+10
+
+query I nosort
+SELECT id FROM sites ORDER BY v <^> '#6'::band64,id DESC LIMIT 2
+----
+5
+2
+
+query I nosort
+SELECT id FROM sites ORDER BY v <^> '#6'::band64 LIMIT 0
+----
+
+# DISTINCT ON applies the window after deduplication.
+query I nosort
+SELECT DISTINCT ON (v <^> '#6'::band64) id FROM sites ORDER BY v <^> '#6'::band64,id LIMIT 3
+----
+1
+6
+7
+
+statement ok
+UPDATE sites SET v='#6' WHERE id=9
+
+statement ok
+DELETE FROM sites WHERE id=1
+
+query I nosort
+SELECT id FROM sites ORDER BY v <^> '#6'::band64,id LIMIT 3
+----
+9
+2
+5
+
+# Neither a partial index nor a different key can silently exclude winners.
+statement ok
+CREATE TABLE steps (id i32 PRIMARY KEY, n i32)
+
+statement ok
+INSERT INTO steps SELECT i, i FROM generate_series(1,200) s(i)
+
+statement ok
+CREATE INDEX steps_part ON steps USING gist(band64(n)) WHERE id > 100
+
+# cost: 604
+query I nosort
+SELECT id FROM steps ORDER BY band64(n) <^> '#9'::band64,id LIMIT 3
+----
+9
+8
+10
+
+statement ok
+CREATE INDEX steps_all ON steps USING gist(band64(n) band_ops)
+
+# cost: 156
+query I nosort
+SELECT id FROM steps ORDER BY band64(n) <^> '#9'::band64,id LIMIT 3
+----
+9
+8
+10
+
+# A named class with no usable lower bounds must search all entries.
+statement ok
+CREATE TABLE more (id i32 PRIMARY KEY, v band64)
+
+statement ok
+INSERT INTO more SELECT i, band64(201-i) FROM generate_series(1,200) s(i)
+
+statement ok
+CREATE INDEX more_v ON more USING gist(v band_eq_ops)
+
+# cost: 7516
+query I nosort
+SELECT id FROM more ORDER BY v <^> '#9'::band64,id LIMIT 3
+----
+192
+191
+193

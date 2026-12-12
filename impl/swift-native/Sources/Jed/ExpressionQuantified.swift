@@ -35,6 +35,10 @@ extension ExpressionResolver {
         guard case .array(let element) = array.type?.type else { throw JedError("42809", "ANY/ALL requires an array") }
         if adaptable(operand) {
             switch element {
+            case .scalar(.f32) where FunctionResolver.numericLiteral(operand) != nil:
+                // The decimal literal uses the f64 comparison candidate,
+                // even beside a float32 array (float.md §4).
+                value = try lhs.resolve(expected: TypeDescriptor(.scalar(.f64)))
             case .scalar, .enumType: value = try lhs.resolve(expected: TypeDescriptor(element))
             default: break
             }
@@ -44,13 +48,31 @@ extension ExpressionResolver {
         // A row compared with a composite element compares field by field as
         // the element's type, as the binary comparison does (gin.md §4.6).
         let compared: SQLType
-        if let left = value.type?.type, TypeRules.fields(left) != nil, TypeRules.fields(element) != nil { compared = element }
+        if let left = value.type?.type, let fields = TypeRules.fields(left), let peers = TypeRules.fields(element) {
+            // Record comparison against an array element requires matching
+            // field types. It does not perform ROW's exact-to-float casts.
+            for (field, peer) in zip(fields, peers) {
+                if case .scalar(let a) = field.descriptor.type, case .scalar(let b) = peer.descriptor.type,
+                   TypeRules.scalarComparison(a, b) == "promote-to-float" {
+                    throw JedError("42804", "cannot compare dissimilar record fields")
+                }
+            }
+            compared = element
+        }
         else { compared = try TypeRules.common(value.type?.type, element) ?? element }
         if case .array = compared {} else if element != compared, TypeRules.hostInvolved(element),
             HostScope.registry?.implicitCast(from: element, to: compared) != nil {
             // An implicit cast from the host element converts the array element-wise.
             let target = TypeDescriptor(.array(compared))
             array = ResolvedExpression(type: target, node: .convert(array, target), position: array.position, location: array.location)
+        }
+        if case .scalar(let source) = value.type?.type, case .scalar(let target) = element,
+           TypeRules.scalarComparison(source, target) == "promote-to-float" {
+            value = try promote(value, to: TypeDescriptor(compared), floatCast: false)
+            if element != compared {
+                let target = TypeDescriptor(.array(compared))
+                array = ResolvedExpression(type: target, node: .cast(array, target, .implicitCast), position: array.position, location: array.location)
+            }
         }
         if case .host = compared {
             // A reconciling implicit cast converts the side it reaches (host-types.md §5.2).

@@ -1,0 +1,290 @@
+# Declared planner facts on host code (spec/design/builtin-registration.md §3.3 item 1, D2;
+# planner.md §3.2, §3.5). The layouts extension declares ord_value traps = false and
+# preserves_equality = true (it reads the integer an ord carries), and flag_value traps = false
+# only (an under-claim: it reads a flag's boolean); step_value, as total, declares neither. A
+# conjunct over a declared function — or over the registered cast it backs, ord64 → i64 — moves as
+# a conjunct over a traps = false built-in does: into one relation's scan, into a derived table's
+# body, and, when it preserves equality, into a grouped or DISTINCT body. A conjunct over an
+# undeclared function stays where it was written. Cross-core-checked, not oracle-checked (the
+# layouts types have no PostgreSQL counterpart; EXPLAIN and cost are jed's own).
+# requires: host.types, host.planner_facts, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.qualified_column, query.join_inner, query.where_pushdown, query.derived_table, query.derived_pushdown, query.safe_conjunct_gate, query.distinct, query.group_by, query.aggregates, query.order_by, query.explain, cast.explicit, types.i32, types.i64, resource.cost_metering
+# load-extension: layouts
+
+statement ok
+CREATE TABLE a (id i32 PRIMARY KEY, o ord64, s step64, f flag)
+
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY, aid i32, w i32)
+
+statement ok
+INSERT INTO a VALUES (1, '#1', '#1', 'yes'), (2, '#2', '#2', 'no'), (3, '#3', '#3', 'yes'), (4, '#2', '#2', 'yes'), (5, NULL, NULL, NULL)
+
+statement ok
+INSERT INTO b VALUES (10, 1, 100), (11, 2, 200), (12, 3, 300), (13, 4, 400), (14, 5, 500)
+
+# ---- a WHERE conjunct moves onto its relation's scan ----------------------------------------------
+
+# ord_value is declared unable to trap: its conjunct runs as a's rows are read.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE ord_value(a.o) > 1
+----
+0
+Nested Loop
+inner; on=(#0 = #5); output=[#0, #6]
+1
+33
+1
+Scan a
+Full scan; touched=2; filter=(ord_value(#1) > 1)
+2
+16
+1
+Scan b
+Full scan; touched=2
+5
+6
+
+# step_value declares nothing, so it may trap: its conjunct stays in the residual Filter, evaluated
+# only on joined rows.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE step_value(a.s) > 1
+----
+0
+Filter
+filter=(step_value(#2) > 1); output=[#0, #6]
+5
+36
+1
+Nested Loop
+inner; on=(#0 = #5)
+5
+21
+2
+Scan b
+Full scan; touched=2
+5
+6
+2
+Scan a
+Index-nested-loop PK bound: id = join; touched=2
+5
+10
+
+# The registered cast ord64 → i64 is a call of ord_value, so it carries ord_value's declaration;
+# step64 → i64 (step_value) does not.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.o::i64 > 1 AND a.s::i64 > 1
+----
+0
+Filter
+filter=(step_value(#2) > 1); output=[#0, #6]
+1
+35
+1
+Nested Loop
+inner; on=(#0 = #5)
+1
+32
+2
+Scan a
+Full scan; touched=3; filter=(ord_value(#1) > 1)
+2
+16
+2
+Scan b
+Full scan; touched=2
+5
+6
+
+# Moving changes only where the conjunct runs and what it costs, never the rows.
+# cost: 40
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE ord_value(a.o) > 1 ORDER BY a.id
+----
+2
+200
+3
+300
+4
+400
+
+# cost: 34
+query II nosort
+SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE step_value(a.s) > 1 ORDER BY a.id
+----
+2
+200
+3
+300
+4
+400
+
+# A bare boolean call declared unable to trap moves too.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE flag_value(a.f)
+----
+0
+Nested Loop
+inner; on=(#0 = #5); output=[#0, #6]
+1
+28
+1
+Scan a
+Full scan; touched=2; filter=flag_value(#3)
+2
+11
+1
+Scan b
+Full scan; touched=2
+5
+6
+
+# ---- into a derived table's body ----------------------------------------------------------------
+
+# A plain body matches no rows by value: both declared functions move into it.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT * FROM (SELECT f FROM a) d WHERE flag_value(d.f)
+----
+0
+Subquery d
+output=[#0]
+2
+15
+1
+Filter
+filter=flag_value(#3); output=[#3]
+2
+13
+2
+Scan a
+Full scan; touched=1
+5
+6
+
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT * FROM (SELECT o FROM a) d WHERE ord_value(d.o) > 1
+----
+0
+Subquery d
+output=[#0]
+2
+20
+1
+Filter
+filter=(ord_value(#1) > 1); output=[#1]
+2
+18
+2
+Scan a
+Full scan; touched=1
+5
+6
+
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT * FROM (SELECT s FROM a) d WHERE step_value(d.s) > 1
+----
+0
+Filter
+filter=(step_value(#0) > 1); output=[#0]
+2
+23
+1
+Subquery d
+-
+5
+11
+2
+Scan a
+Full scan; touched=1; output=[#2]
+5
+11
+
+# A DISTINCT or grouped body matches rows by value: only a conjunct whose functions and casts
+# preserve equality moves into it. ord_value (and the ord64 → i64 cast) declares it; flag_value
+# does not, so its conjunct filters the deduplicated rows.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT * FROM (SELECT DISTINCT o FROM a) d WHERE d.o::i64 > 1
+----
+0
+Subquery d
+output=[#0]
+2
+20
+1
+Distinct
+output=[#1]
+2
+18
+2
+Filter
+filter=(ord_value(#1) > 1)
+2
+16
+3
+Scan a
+Full scan; touched=1
+5
+6
+
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT * FROM (SELECT DISTINCT f FROM a) d WHERE flag_value(d.f)
+----
+0
+Filter
+filter=flag_value(#0); output=[#0]
+2
+18
+1
+Subquery d
+-
+5
+11
+2
+Distinct
+output=[#3]
+5
+11
+3
+Scan a
+Full scan; touched=1
+5
+6
+
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT * FROM (SELECT o, count(*) AS n FROM a GROUP BY o) g WHERE ord_value(g.o) > 1
+----
+0
+Subquery g
+output=[#0, #1]
+2
+22
+1
+Aggregate
+groups=1 aggs=1; output=[#0, #1]
+2
+20
+2
+Filter
+filter=(ord_value(#1) > 1)
+2
+16
+3
+Scan a
+Full scan; touched=1
+5
+6
+
+# cost: 23
+query TI nosort
+SELECT * FROM (SELECT o, count(*) AS n FROM a GROUP BY o) g WHERE ord_value(g.o) > 1 ORDER BY g.o
+----
+#2
+2
+#3
+1
+
+# cost: 13
+query T nosort
+SELECT * FROM (SELECT DISTINCT f FROM a) d WHERE flag_value(d.f)
+----
+yes

@@ -83,8 +83,11 @@ internal enum ExplainExpression {
             case .quantified(let op, let all, let a, let b, _):
                 pieces = [.node(a), .text(" \(op) \(all ? "all" : "any")("), .node(b), .text(")")]
             case .call(let call) where call.hostID != nil:
-                // A host call (operator included) renders as its label's call (extensibility.md §5.1).
-                pieces = list(call.arguments, start: call.name + "(", end: ")")
+                if call.hostOperator, call.arguments.count == 2 {
+                    pieces = binary(call.name, call.arguments[0], call.arguments[1])
+                } else if call.hostOperator, let argument = call.arguments.first {
+                    pieces = [.text("(" + call.name + " "), .node(argument), .text(")")]
+                } else { pieces = list(call.arguments, start: call.name + "(", end: ")") }
             case .call(let call):
                 if call.arguments.count == 2, case .array = call.arguments[0].type?.type,
                    let name = ["@>": "contains", "<@": "contained_by", "&&": "overlaps"][call.name] {

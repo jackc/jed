@@ -74,12 +74,6 @@ final class ExplainExpression {
         }
         if (expression instanceof SqlParser.Binary binary) {
             String left = print(binary.left()), right = print(binary.right());
-            if (HostOperators.registered(binary.op(), resolver)) {
-                // A host operator is a call of its function; the plan prints it by its symbol.
-                ScalarPlan.Expression resolved = null;
-                try { resolved = meter.unmetered(() -> resolver.resolve(binary, null)); } catch (SqlException ignored) { }
-                if (resolved != null && resolved.eval() instanceof HostFunctions.Call) return binary.op() + "(" + left + ", " + right + ")";
-            }
             if (binary.op().equals("||")) {
                 SqlType a = resolver.resolve(binary.left(), null).type(), b = resolver.resolve(binary.right(), null).type();
                 if (a.kind() == SqlType.Kind.TEXT && b.kind() != SqlType.Kind.TEXT) right = "cast(" + right + " as text)";
@@ -96,7 +90,7 @@ final class ExplainExpression {
         if (expression instanceof SqlParser.Unary unary) {
             if (unary.op().equals("+")) return print(unary.value());
             if (unary.op().equals("not") && unary.value() instanceof SqlParser.Exists) return "not exists(<subquery>)";
-            if (unary.op().equals("-")) return "(-" + print(unary.value()) + ")";
+            if (unary.op().equals("-") && !(resolver.resolve(unary, null).eval() instanceof HostFunctions.Call)) return "(-" + print(unary.value()) + ")";
             return unary.op().startsWith("is ") ? "(" + print(unary.value()) + " " + unary.op() + ")" : "(" + unary.op() + " " + print(unary.value()) + ")";
         }
         if (expression instanceof SqlParser.Subquery) return "scalar(<subquery>)";

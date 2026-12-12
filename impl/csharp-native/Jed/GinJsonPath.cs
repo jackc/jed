@@ -8,9 +8,10 @@ internal static class GinJsonPath
     private sealed record WalkResult(PathState State, GinQueryNode? Filters, bool Complete);
     internal static GinQueryNode? Extract(SqlJsonPath path, bool predicate)
     {
-        if (predicate != path.Root.Predicate) return null;
+        var root = path.Root;
+        if (predicate != root.Predicate) return null;
         var state = new PathState([], "root");
-        return predicate ? Predicate(path.Root, state, path.Strict, false) : Walk(path.Root, state, path.Strict).Filters;
+        return predicate ? Predicate(root, state, path.Strict, false) : Walk(root, state, path.Strict).Filters;
     }
     private static GinQueryNode? Combine(bool all, GinQueryNode? left, GinQueryNode? right)
     {

@@ -168,10 +168,9 @@ SELECT ROW(1, NULL) < ROW(1, 2), ROW(1, NULL) < ROW(2, 9)
 NULL
 true
 
-# A composite column compares against another composite in WHERE (element-wise). The corpus uses
-# the record_in literal `'(Oak,10)'::loc` (PG-compatible): a bare `ROW('Oak', 10)` types its string
-# literal as PG `unknown`, which PG refuses to compare — the `ROW(…)` comparison form (jed types the
-# literal as text and accepts it) is covered in the unit tests.
+# A composite column compares against another composite in WHERE (element-wise).
+# A row constructor needs `ROW('Oak'::text, 10)` here. A bare label is unknown
+# against the named composite's text field (record_comparison.test).
 statement ok
 CREATE TYPE loc AS (city text, zip i32)
 
@@ -244,8 +243,8 @@ SELECT at, count(*) FROM dups GROUP BY at ORDER BY at
 (Oak,10)
 2
 
-# A composite compared with a non-composite is 42804; different row sizes is 42804.
-statement error 42804
+# A composite compared with a non-composite has no operator (42883); different row sizes is 42804.
+statement error 42883
 SELECT at = 1 FROM places
 
 statement error 42804

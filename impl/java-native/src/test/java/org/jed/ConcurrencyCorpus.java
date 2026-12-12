@@ -36,6 +36,7 @@ final class ConcurrencyCorpus {
                         if (words[2].equals("write blocks")) {
                             if (writer == null || blocked != null) throw new AssertionError("blocks requires one held writer"); blocked = words[1]; if (threaded) { Worker queued = new Worker(database, false, true); sessions.put(blocked, queued); if (queued.open.isDone()) throw new AssertionError("writer did not block"); }
                         } else if (words[2].equals("read")) { Worker reader = new Worker(database, true, threaded); reader.await(); sessions.put(words[1], reader); }
+                        else if (words[2].equals("autocommit")) { Worker session = new Worker(database, false, threaded, true); session.await(); sessions.put(words[1], session); }
                         else if (words[2].equals("write")) {
                             if (writer != null) throw new AssertionError("unannotated blocked writer");
                             Worker session = new Worker(database, false, threaded); session.await(); sessions.put(words[1], session); writer = words[1];
@@ -78,9 +79,10 @@ final class ConcurrencyCorpus {
         private final java.util.concurrent.ExecutorService executor;
         private Session session;
         final java.util.concurrent.CompletableFuture<Void> open = new java.util.concurrent.CompletableFuture<>();
-        Worker(Database database, boolean read, boolean threaded) {
+        Worker(Database database, boolean read, boolean threaded) { this(database, read, threaded, false); }
+        Worker(Database database, boolean read, boolean threaded, boolean autoCommit) {
             executor = threaded ? java.util.concurrent.Executors.newSingleThreadExecutor(Thread.ofPlatform().daemon().name("jed-scheduled-session").factory()) : null;
-            Runnable create = () -> { try { session = read ? database.read() : database.session(); if (!read) execute(session, "BEGIN"); open.complete(null); } catch (Throwable failure) { open.completeExceptionally(failure); } };
+            Runnable create = () -> { try { session = read ? database.read() : database.session(); if (!read && !autoCommit) execute(session, "BEGIN"); open.complete(null); } catch (Throwable failure) { open.completeExceptionally(failure); } };
             if (executor == null) create.run(); else executor.execute(create);
         }
         void await() throws Exception { result(open); }

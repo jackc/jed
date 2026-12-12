@@ -102,7 +102,15 @@ final class ParameterBindings {
             return outputs;
         }
         if (syntax instanceof SqlParser.Values values) {
-            List<ScalarPlan.Binding> result = List.of(); for (var row : values.rows()) result = items(row.stream().map(value -> new SqlParser.Item(value, null)).toList(), outer, targets);
+            List<ScalarPlan.Binding> result = List.of();
+            for (var row : values.rows()) result = items(row.stream().map(value -> new SqlParser.Item(value, null)).toList(), outer, targets);
+            if (targets.isEmpty()) {
+                for (int i = 0; i < result.size(); i++) {
+                    List<SqlParser.Expr> inputs = new ArrayList<>();
+                    for (var row : values.rows()) if (i < row.size()) inputs.add(row.get(i));
+                    if (inputs.stream().anyMatch(arg -> arg instanceof SqlParser.Parameter)) unified(inputs, outer, null);
+                }
+            }
             expr(values.limit(), outer, SqlType.I64); expr(values.offset(), outer, SqlType.I64); return result;
         }
         if (syntax instanceof SqlParser.Insert insert) {
@@ -135,7 +143,6 @@ final class ParameterBindings {
         if (syntax instanceof SqlParser.Join join) { var left = from(join.left(), outer); var scope = concat(left, from(join.right(), concat(left, outer))); expr(join.on(), concat(scope, outer), SqlType.BOOLEAN); return scope; }
         if (syntax instanceof SqlParser.TableFunction function) {
             SqlType result = expr(function.call(), outer, null); String name = function.alias() == null ? function.call().name() : function.alias();
-            if (function.call().name().equals("generate_series")) result = SqlType.I64;
             if (function.call().name().equals("unnest") && result.kind() == SqlType.Kind.ARRAY) result = result.element();
             return List.of(new ScalarPlan.Binding(List.of(name), function.columns().isEmpty() ? name : function.columns().getFirst(), result));
         }
@@ -183,10 +190,12 @@ final class ParameterBindings {
         }
         if (expression instanceof SqlParser.ColumnSlot slot) return scope.get(slot.index()).type();
         if (expression instanceof SqlParser.StoredValue value) return value.value().type();
-        if (expression instanceof SqlParser.Literal literal) return switch (literal.kind()) { case INTEGER -> SqlType.I64; case DECIMAL -> SqlType.DECIMAL; case STRING -> hint == null ? SqlType.TEXT : hint; default -> literal.text().equals("null") ? SqlType.UNKNOWN : SqlType.BOOLEAN; };
+        if (expression instanceof SqlParser.Literal literal) return switch (literal.kind()) { case INTEGER -> environment.resolver().resolve(literal, null).type(); case DECIMAL -> SqlType.DECIMAL; case STRING -> hint == null ? SqlType.TEXT : hint; default -> literal.text().equals("null") ? SqlType.UNKNOWN : SqlType.BOOLEAN; };
         if (expression instanceof SqlParser.Cast cast) { SqlType target = type(cast.target()); expr(cast.value(), scope, target); return target; }
         if (expression instanceof SqlParser.Collate collate) return expr(collate.value(), scope, hint);
         if (expression instanceof SqlParser.Unary unary) {
+            if (unary.op().equals("-") && unary.value() instanceof SqlParser.Parameter param && expr(param, scope, null) == SqlType.UNKNOWN)
+                throw new SqlException("42725", "operator is not unique: - unknown");
             if (unary.op().equals("not")) { expr(unary.value(), scope, SqlType.BOOLEAN); return SqlType.BOOLEAN; }
             if (unary.op().contains("null") || unary.op().contains("true") || unary.op().contains("false") || unary.op().contains("unknown")) { expr(unary.value(), scope, null); return SqlType.BOOLEAN; }
             return expr(unary.value(), scope, hint);
@@ -256,6 +265,10 @@ final class ParameterBindings {
                 for (SqlParser.Expr argument : call.args()) expr(argument, scope, input);
                 return input;
             }
+            if (call.args().size() == 1 && call.args().getFirst() instanceof SqlParser.Parameter param
+                    && List.of("sum", "avg", "variance", "stddev", "bit_or", "bit_and", "bit_xor").contains(call.name())
+                    && expr(param, scope, null) == SqlType.UNKNOWN) throw new SqlException("42725", "function is not unique: " + call.name() + "(unknown)");
+            if (!call.args().isEmpty() && List.of("concat_ws", "format").contains(call.name())) expr(call.args().getFirst(), scope, SqlType.TEXT);
             if (List.of("coalesce", "nullif").contains(call.name())) return unified(call.args(), scope, hint);
             List<SqlType> arguments = new ArrayList<>(); for (var arg : call.args()) arguments.add(expr(arg instanceof SqlParser.NamedArgument named ? named.value() : arg, scope, null));
             List<ScalarPlan.Expression> probes = arguments.stream().map(type -> ScalarPlan.constant(SqlValue.nullValue(type))).toList();

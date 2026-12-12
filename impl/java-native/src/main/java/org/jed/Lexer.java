@@ -125,14 +125,33 @@ final class Lexer {
             }
             return new Token(Kind.WORD, folded.toString(), start);
         }
-        for (String symbol : new String[]{"<<=", ">>=", "-|-", "->>", "#>>", "!~*", "::", "<=", ">=", "<>", "!=", "||", "=>", "<<", ">>", "!~", "~*", "@>", "<@", "&&", "&<", "&>", "->", "#>", "#-", "?|", "?&", "@?", "@@"}) {
-            if (sql.startsWith(symbol, at)) { at += symbol.length(); return new Token(Kind.SYMBOL, symbol, start); }
+        if (operatorChar(c)) {
+            // grammar.md §4. A comment terminates the run, even in the middle of it.
+            boolean special = false;
+            while (operatorChar(peek(0))) {
+                if (peek(0) == '-' && peek(1) == '-' || peek(0) == '/' && peek(1) == '*') break;
+                special |= "~!@#^&|`?%".indexOf(peek(0)) >= 0;
+                at++;
+            }
+            if (!special) while (at > start + 1 && "+-".indexOf(sql.charAt(at - 1)) >= 0) at--;
+            if (at - start > 63) throw syntax("operator too long");
+            String symbol = sql.substring(start, at);
+            return new Token(Kind.SYMBOL, symbol.equals("!=") ? "<>" : symbol, start);
         }
-        if ("+-*/%=<>()[],;.^&|#~:?".indexOf(c) >= 0) {
+        if (sql.startsWith("::", at)) { at += 2; return new Token(Kind.SYMBOL, "::", start); }
+        if ("()[],;.:".indexOf(c) >= 0) {
             at++;
             return new Token(Kind.SYMBOL, Character.toString(c), start);
         }
         throw syntax("unexpected character at " + (start + 1));
+    }
+
+    static boolean operatorChar(int c) { return "~!@#^&|`?+-*/%<>=".indexOf(c) >= 0; }
+
+    static boolean operatorSymbol(String symbol) {
+        if (symbol.isEmpty() || symbol.length() > 63 || !symbol.chars().allMatch(Lexer::operatorChar)
+                || symbol.contains("--") || symbol.contains("/*") || symbol.equals("=>")) return false;
+        return new Lexer(symbol).next().text().equals(symbol);
     }
 
     private Token number() {

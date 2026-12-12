@@ -61,11 +61,12 @@ internal enum GeneratedColumns {
                 throw JedError("0A000", "generation expression uses user-defined type").detailed(userTypeDetail)
             }
         }
-        guard facts.hosts.isEmpty else { throw JedError("0A000", "a host function in a column generation expression is not supported yet") }
         guard facts.zones.isEmpty, !facts.dynamicZones else {
             throw JedError("0A000", "timezone-dependent column generation expressions are not supported")
         }
-        return try CatalogSQL.expression(syntax, source: source)
+        var stored = try CatalogSQL.expression(syntax, source: source)
+        stored.hosts = facts.hosts
+        return stored
     }
 
     static let userTypeDetail = "Virtual generated columns that make use of user-defined types are not yet supported."
@@ -139,6 +140,9 @@ internal enum GeneratedColumns {
             }
             resolver.referencedColumns = []
             let expression = try AssignmentValues.resolve(syntax, to: relation.types[column], resolver: resolver)
+            if let environment = HostScope.environment {
+                try StoredExpressionDependencies.validateHosts(generated.hosts, expressions: [expression], environment: environment)
+            }
             output.append(Plan(column: column, expression: expression, references: resolver.referencedColumns))
         }
         return output

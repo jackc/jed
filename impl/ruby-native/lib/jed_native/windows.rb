@@ -22,15 +22,17 @@ module JedNative
       if Functions.aggregate?(name) && !node[:over] && !(node[:args] || []).all? { |arg| window_nodes(arg).empty? }
         raise Error.new('42803', 'aggregate arguments cannot contain window functions')
       end
-      if WINDOW_ARITIES.key?(name) && !node[:over]
+      if WINDOW_ARITIES.key?(name) && !node[:within_group] && !WINDOW_ARITIES[name].cover?((node[:args] || []).length) &&
+         (node[:over] || !AggregateExecution::HYPOTHETICAL.include?(name))
+        raise Error.new('42883', "incorrect argument count for #{name}")
+      end
+      if WINDOW_ARITIES.key?(name) && !node[:over] && !node[:within_group]
         raise Error.new('42809', "window function #{name} requires OVER")
       end
       return super unless node[:over]
       unless WINDOW_ARITIES.key?(name) || Functions.aggregate?(name)
+        compile(node.except(:over), columns)
         raise Error.new('42809', "#{name} is not a window function or aggregate")
-      end
-      if WINDOW_ARITIES[name] && !WINDOW_ARITIES[name].cover?((node[:args] || []).length)
-        raise Error.new('42883', "incorrect argument count for #{name}")
       end
       raise Error.new('0A000', 'DISTINCT window aggregates are not supported') if node[:distinct]
       raise Error.new('0A000', 'ordered window aggregate arguments are not supported') if node[:order_by] && !node[:order_by].empty?
@@ -387,7 +389,7 @@ module JedNative
         aggregate_expr = Expression.new(kind: :call, type: expression.type, value: name, args: synthetic_args,
                                        extra: expression.extra.merge(over: nil, filter_expr: nil))
       end
-      incremental = aggregate_expr && %w[count sum avg min max bool_and bool_or every].include?(name) &&
+      incremental = aggregate_expr && %w[count sum avg min max bool_and bool_or every array_agg].include?(name) &&
                     !expression.extra[:filter_expr] && (!frame[:exclude] || frame[:exclude] == :no_others)
       previous_indices = nil
       previous_result = nil
@@ -446,8 +448,12 @@ module JedNative
                       [previous_high, low].max.upto(high - 1) do |position|
                         window_accumulate(accumulator, values_at.call(position)[0], name, expression.type)
                       end
+                      if name == 'array_agg' && (reset || high != previous_high)
+                        # Peers share a snapshot. Later rows may extend the running frame.
+                        previous_result = aggregate_array_value(expression, accumulator[:value].to_a.dup)
+                      end
                       previous_low, previous_high = low, high
-                      window_accumulator_value(accumulator, name, expression.type)
+                      name == 'array_agg' ? previous_result : window_accumulator_value(accumulator, name, expression.type)
                     else
                       # The default frame (a running aggregate, or the whole
                       # partition with no ORDER BY) is one pass: a row whose frame
@@ -482,6 +488,10 @@ module JedNative
 
     def window_accumulate(state, value, name, type)
       charge
+      if name == 'array_agg'
+        (state[:value] ||= []) << value
+        return
+      end
       return if value.nil?
       state[:count] += 1
       case name

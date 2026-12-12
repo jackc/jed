@@ -1,0 +1,113 @@
+# When a regexp function's malformed CONSTANT pattern raises (spec/design/regex.md §5,
+# builtin-registration.md §7 step 6b). PostgreSQL compiles a regexp_* function's pattern at the
+# function's first call, so the 2201B surfaces only where execution reaches the call: a call no row
+# reaches, a call over a NULL argument (the functions are STRICT) and a CHECK that is never
+# evaluated raise nothing, and the first row that reaches the call raises. jed follows: a constant
+# pattern that does not compile is left to the per-row compile. (An all-constant call PostgreSQL
+# folds and raises at plan time; jed folds no raise, builtin-registration.md D7, so it is not
+# recorded here.) Verified against PostgreSQL 18.
+# Format + `requires`: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, ddl.check, dml.insert, query.select, query.lateral, query.set_returning, expr.case, func.regexp_replace, func.regexp_match, func.regexp_like, func.regexp_count, func.regexp_substr, func.regexp_instr, func.regexp_split_to_array, func.regexp_matches, func.regexp_split_to_table, func.substring_regex, types.i32, types.text, types.boolean, types.array, null.three_valued
+
+statement ok
+CREATE TABLE none (id i32 PRIMARY KEY, s text)
+
+statement ok
+CREATE TABLE one (id i32 PRIMARY KEY, s text)
+
+statement ok
+INSERT INTO one VALUES (1, 'abc')
+
+# ---------------------------------------------------------------------------
+# No row reaches the call: no error, no rows.
+# ---------------------------------------------------------------------------
+
+query T nosort
+SELECT regexp_replace(s, '(', 'x') FROM none
+----
+
+query T nosort
+SELECT regexp_match(s, '[') FROM none
+----
+
+query B nosort
+SELECT regexp_like(s, 'a{2,1}') FROM none
+----
+
+query I nosort
+SELECT regexp_count(s, '(') FROM none
+----
+
+query T nosort
+SELECT regexp_substr(s, '(') FROM none
+----
+
+query I nosort
+SELECT regexp_instr(s, '(') FROM none
+----
+
+query T nosort
+SELECT regexp_split_to_array(s, '(') FROM none
+----
+
+query T nosort
+SELECT substring(s FROM '(') FROM none
+----
+
+query T nosort
+SELECT regexp_replace(s, '(', 'x') FROM one WHERE id = 2
+----
+
+query T nosort
+SELECT m FROM none, LATERAL regexp_matches(none.s, '(') AS m
+----
+
+query T nosort
+SELECT p FROM none, LATERAL regexp_split_to_table(none.s, '(') AS p
+----
+
+# A CASE branch no row takes.
+query T nosort
+SELECT CASE WHEN id > 5 THEN regexp_replace(s, '(', 'x') ELSE 'skipped' END FROM one
+----
+skipped
+
+# ---------------------------------------------------------------------------
+# A NULL argument: the STRICT call is NULL, the pattern never compiled.
+# ---------------------------------------------------------------------------
+
+query T nosort
+SELECT regexp_replace(NULL::text, '(', 'x') FROM one
+----
+NULL
+
+query B nosort
+SELECT regexp_like(NULL::text, '[') FROM one
+----
+NULL
+
+# ---------------------------------------------------------------------------
+# A CHECK over a malformed pattern is accepted; a row it evaluates raises.
+# ---------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE checked (id i32 PRIMARY KEY, s text CHECK (regexp_like(s, '(')))
+
+statement ok
+INSERT INTO checked VALUES (1, NULL)
+
+statement error 2201B
+INSERT INTO checked VALUES (2, 'abc')
+
+# ---------------------------------------------------------------------------
+# The first row that reaches the call raises.
+# ---------------------------------------------------------------------------
+
+statement error 2201B
+SELECT regexp_replace(s, '(', 'x') FROM one
+
+statement error 2201B
+SELECT substring(s FROM '(') FROM one
+
+statement error 2201B
+SELECT m FROM one, LATERAL regexp_matches(one.s, '(') AS m

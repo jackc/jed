@@ -1,0 +1,385 @@
+# Host set-returning functions (spec/design/builtin-registration.md §3.4 item 1; extensibility.md
+# §4.2.9): a kernel that streams rows, called in FROM (implicitly LATERAL) as a built-in SRF is.
+# Through the `layouts` test extension's set functions (host-types.md §11.1): series(i64, i64)
+# SETOF i64 COST 2, pairs(i64) TABLE(n i64, label text) ROWS 5, squares(i32) TABLE(sq i64),
+# rows_of(i64) SETOF record, nullable_series(i64) SETOF text (non-strict), repeat_elem(anyelement,
+# i64) SETOF anyelement, split_on(text, text) SETOF text (a prepare hook) and bad_rows(i64) SETOF i32
+# (rows that break the declared result). Each row charges generated_row plus the declared cost; the
+# estimate is the declared ROWS (1000 by default). jed-only (the extension has no PostgreSQL
+# counterpart); cross-core-checked.
+# requires: host.set_returning, host.types, host.kernel_context, host.typed_kernels, ddl.create_table, ddl.view, dml.insert, query.select, query.select_no_from, query.where_eq, query.order_by, query.limit, query.join_inner, query.lateral, query.aggregates, query.explain, types.i32, types.i64, types.text, types.boolean, resource.cost_metering
+# load-extension: layouts
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, n i64)
+
+statement ok
+INSERT INTO t VALUES (1, 2), (2, 0), (3, 3)
+
+# ---- the output forms --------------------------------------------------------------------------------
+
+# SETOF t: one column named by the function, or by the alias.
+query I nosort
+SELECT * FROM series(1, 4)
+----
+1
+2
+3
+4
+
+query I nosort
+SELECT s FROM series(3, 4) AS s
+----
+3
+4
+
+query I nosort
+SELECT x FROM series(3, 4) AS s(x)
+----
+3
+4
+
+# start > stop: no rows.
+query I nosort
+SELECT * FROM series(5, 4)
+----
+
+# TABLE(n i64, label text): the named columns; an alias list renames a prefix of them.
+query IT nosort
+SELECT * FROM pairs(3)
+----
+1
+#1
+2
+#2
+3
+#3
+
+query IT nosort
+SELECT p.n, p.label FROM pairs(2) AS p
+----
+1
+#1
+2
+#2
+
+query IT nosort
+SELECT a, label FROM pairs(1) AS p(a)
+----
+1
+#1
+
+# More names than columns is 42P10, as for a built-in SRF.
+statement error 42P10
+SELECT * FROM pairs(1) AS p(a, b, c)
+
+# A one-column TABLE keeps its column's name under a table alias (PostgreSQL).
+query I nosort
+SELECT sq FROM squares(3) AS q
+----
+1
+4
+9
+
+query I nosort
+SELECT v FROM squares(2) AS q(v)
+----
+1
+4
+
+# SETOF record takes its columns from the call's column definition list, read by the kernel from
+# its context (ctx.ResultType()).
+query ITB nosort
+SELECT * FROM rows_of(2) AS r(a i64, b text, c boolean)
+----
+10
+r1c1
+false
+20
+r2c1
+true
+
+# A record function without a column definition list, or a column definition list on a function
+# that is not one, is 42601 (PostgreSQL's two messages).
+statement error 42601
+SELECT * FROM rows_of(2)
+
+statement error 42601
+SELECT * FROM series(1, 2) AS s(x i64)
+
+# A polymorphic set: SETOF anyelement is the bound type.
+query T nosort
+SELECT * FROM repeat_elem('ab'::text, 2)
+----
+ab
+ab
+
+query I nosort
+SELECT r + 1 FROM repeat_elem(41, 2) AS r
+----
+42
+42
+
+# ---- NULL arguments ----------------------------------------------------------------------------------
+
+# A strict set function with a NULL argument returns no rows, without a kernel call.
+query I nosort
+SELECT * FROM series(1, NULL)
+----
+
+# A non-strict one is called with the NULL.
+query T nosort
+SELECT * FROM nullable_series(NULL)
+----
+null
+
+query T nosort
+SELECT * FROM nullable_series(2)
+----
+v1
+v2
+
+# ---- LATERAL and joins -------------------------------------------------------------------------------
+
+# A set function in FROM is implicitly LATERAL: its arguments read earlier FROM items.
+query II nosort
+SELECT t.id, s FROM t, series(1, t.n) AS s ORDER BY t.id, s
+----
+1
+1
+1
+2
+3
+1
+3
+2
+3
+3
+
+query IIT nosort
+SELECT t.id, p.n, p.label FROM t CROSS JOIN LATERAL pairs(t.n) AS p ORDER BY t.id, p.n
+----
+1
+1
+#1
+1
+2
+#2
+3
+1
+#1
+3
+2
+#2
+3
+3
+#3
+
+query II nosort
+SELECT t.id, count(*) FROM t JOIN series(1, 2) AS s ON s <= t.n GROUP BY t.id ORDER BY t.id
+----
+1
+2
+3
+2
+
+# A WHERE over the set's column.
+query IT nosort
+SELECT * FROM pairs(4) WHERE n % 2 = 0
+----
+2
+#2
+4
+#4
+
+# ---- streaming, LIMIT and OFFSET ---------------------------------------------------------------------
+
+# A lone set function streams: LIMIT stops pulling rows, so the 10^15-row series runs three steps.
+query I nosort
+SELECT * FROM series(1, 1000000000000000) LIMIT 3
+----
+1
+2
+3
+
+query I nosort
+SELECT * FROM series(1, 1000000000000000) LIMIT 2 OFFSET 5
+----
+6
+7
+
+query I nosort
+SELECT * FROM series(1, 1000000000000000) AS s WHERE s % 1000 = 0 LIMIT 2
+----
+1000
+2000
+
+# ---- the prepare hook --------------------------------------------------------------------------------
+
+query T nosort
+SELECT '[' || p || ']' FROM split_on('a,b,,c', ',') AS p
+----
+[a]
+[b]
+[]
+[c]
+
+query IT nosort
+SELECT t.id, '[' || p || ']' FROM t, split_on(repeat('x-', t.n::i32), '-') AS p ORDER BY t.id, p
+----
+1
+[]
+1
+[x]
+1
+[x]
+2
+[]
+3
+[]
+3
+[x]
+3
+[x]
+3
+[x]
+
+# A constant empty separator fails in the hook, a computed one at the call.
+statement error 22023
+SELECT * FROM split_on('a', '')
+
+statement error 22023
+SELECT * FROM t, split_on('a', repeat(',', t.id - 1)) AS p
+
+# ---- rows the declared result rejects ----------------------------------------------------------------
+
+# A row of the wrong width or of a value outside the type is the kernel's fault: 22000 and 22003.
+statement error 22000
+SELECT * FROM bad_rows(1)
+
+statement error 22003
+SELECT * FROM bad_rows(2)
+
+statement error 22000
+SELECT * FROM bad_rows(3)
+
+# A kernel's own error between rows ends the statement.
+statement error 22012
+SELECT * FROM bad_rows(4)
+
+query I nosort
+SELECT * FROM bad_rows(4) LIMIT 1
+----
+1
+
+query I nosort
+SELECT * FROM bad_rows(0)
+----
+
+# ---- a view ------------------------------------------------------------------------------------------
+
+# A view over a set function re-resolves the call when read (disk mode: after a reopen).
+statement ok
+CREATE VIEW vp AS SELECT t.id, p.label FROM t, pairs(t.n) AS p
+
+query IT nosort
+SELECT * FROM vp ORDER BY id, label
+----
+1
+#1
+1
+#2
+3
+#1
+3
+#2
+3
+#3
+
+# ---- where a set function is not called --------------------------------------------------------------
+
+# In the select list, as a built-in SRF there (42883, a ledgered divergence: functions.md §10).
+statement error 42883
+SELECT series(1, 2)
+
+# WITH ORDINALITY is 42601, as for a built-in SRF.
+statement error 42601
+SELECT * FROM series(1, 2) WITH ORDINALITY
+
+# A scalar call position never resolves a set function.
+statement error 42883
+SELECT 1 WHERE series(1, 2) = 1
+
+# ---- the estimate and the cost -----------------------------------------------------------------------
+
+# The declared ROWS is the estimate: the default 1000 for series, 5 for pairs.
+query ITTII nosort
+EXPLAIN SELECT * FROM series(1, 10)
+----
+0
+SRF series
+-
+1000
+4000
+
+query ITTII nosort
+EXPLAIN SELECT * FROM pairs(10)
+----
+0
+SRF pairs
+-
+5
+15
+
+# Under a LIMIT the streamed set's estimate is the rows the LIMIT pulls.
+query ITTII nosort
+EXPLAIN SELECT * FROM series(1, 1000000) LIMIT 3
+----
+0
+Limit
+limit=3
+3
+12
+1
+SRF series
+-
+3
+9
+
+# Each row charges generated_row and the declared cost (series: 2), and the row's step as every
+# emitted row does (a built-in generate_series row: 2).
+# cost: 16
+query I nosort
+SELECT * FROM series(1, 4)
+----
+1
+2
+3
+4
+
+# pairs: the default cost 1.
+# cost: 9
+query I nosort
+SELECT n FROM pairs(3)
+----
+1
+2
+3
+
+# A streamed LIMIT charges only the rows it pulls.
+# cost: 12
+query I nosort
+SELECT * FROM series(1, 1000000000000000) LIMIT 3
+----
+1
+2
+3
+
+# The prepare hook's 5 units, once.
+# cost: 14
+query T nosort
+SELECT * FROM split_on('a,b,c', ',')
+----
+a
+b
+c

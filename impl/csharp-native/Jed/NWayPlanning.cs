@@ -80,7 +80,10 @@ internal static class NWayPlanning
                 var leftField = leftFields[0]; var rightField = rightFields[0];
                 if (leftField.Virtual is not null || rightField.Virtual is not null)
                     throw new SqlException(SqlStates.FeatureNotSupported, $"a USING or NATURAL join on virtual generated column \"{name}\" is not supported yet");
-                var common = Resolve.Common(leftField.Type, rightField.Type);
+                SqlType common;
+                try { common = Resolve.Common(leftField.Type, rightField.Type); }
+                catch (SqlException e) when (e.SqlState == SqlStates.DatatypeMismatch)
+                { throw new SqlException(SqlStates.UndefinedFunction, "USING columns have no equality operator"); }
                 var equal = new Resolved("=", SqlType.Boolean, default, [leftField.Projection!, rightField.Projection!]);
                 authored = authored is null ? equal : new("and", SqlType.Boolean, default, [authored, equal]);
                 var projection = leftField.Type == common ? leftField.Projection! : new Resolved("promote", common, default, [leftField.Projection!]);
@@ -102,6 +105,7 @@ internal static class NWayPlanning
             }
             edges.Add(new(i + 1, authored, PredicatePlan.Combine(residual), dependencies));
         }
+        var unsafeJoin = edges.Any(edge => edge.Residual is { } on && !PredicatePlan.Safe(on));
         PreparedRelation Build(PreparedRelation[] relations, Resolved? residualWhere = null, HashSet<int>? touched = null, SelectPlan? query = null)
         {
             var orderedQuery = query is { Empty: false, Group: null, Windows: null, Distinct: false, Limit: not null, Order.Length: > 0 };
@@ -118,7 +122,7 @@ internal static class NWayPlanning
                 var extra = residualWhere is null ? [] : PredicatePlan.Conjuncts(residualWhere).Where(term =>
                 {
                     var slots = PredicatePlan.Slots(term);
-                    return slots.Count != 0 && slots.All(slot => Source(slot) == index);
+                    return !(unsafeJoin && PredicatePlan.HostGistTerm(term)) && slots.Count != 0 && slots.All(slot => Source(slot) == index);
                 }).Select(term => PredicatePlan.Shift(term, -offsets[index])).ToArray();
                 var accessPredicate = PredicatePlan.Combine(extra.Concat(source.Filter is null ? [] : [source.Filter]));
                 var unexecuted = (accessPredicate is null ? 0 : PredicatePlan.Nodes(accessPredicate)) - (source.Filter is null ? 0 : PredicatePlan.Nodes(source.Filter));
@@ -321,7 +325,7 @@ internal static class NWayPlanning
                     foreach (var term in PredicatePlan.Conjuncts(filter))
                     {
                         var sources = PredicatePlan.Slots(term).Select(Source).Distinct().ToArray();
-                        if (sources.Length == 1 && PredicatePlan.Safe(term))
+                        if (sources.Length == 1 && PredicatePlan.Safe(term) && !(unsafeJoin && PredicatePlan.HostGistTerm(term)))
                         { var index = sources[0]; next[index] = PredicatePlan.Filter(next[index], PredicatePlan.Shift(term, -offsets[index]), meter, token); }
                         else residual.Add(term);
                     }

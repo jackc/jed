@@ -108,6 +108,7 @@ internal sealed partial class StorageTree
 
     internal StorageTreeShape? SerializedShape { get; private set; }
     internal StorageRecord[]? SerializedRootRecords { get; private set; }
+    internal int PayloadCapacity => pager.PayloadCapacity;
     internal bool IsEmpty => root is null;
     // change-notifications.md §2.1: whether this tree's rows differ from the committed root's.
     internal bool ChangedFrom(uint committedRoot) => root is null ? committedRoot != 0 : root.Page != committedRoot || root.Dirty is not null;

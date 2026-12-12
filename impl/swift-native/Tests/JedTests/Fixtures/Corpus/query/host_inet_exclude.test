@@ -1,0 +1,102 @@
+# EXCLUDE with a host operator (spec/design/builtin-registration.md §7 step 7d; host-types.md §4,
+# §7): an exclusion element over a column whose host type has a GiST opclass of its own may name any
+# operator the opclass lists that is its own commutator — inet_ops' `&&` (inet and cidr networks
+# overlap) — named with its opclass, as PostgreSQL requires (jed also accepts it bare: host_gist_exclude_jed.test). The probe descends the backing index by the opclass's
+# consistent and rechecks the operator; a conflict is 23P01. An operator that is not its own
+# commutator (`<<`, whose commutator is `>>`) is 42809, PostgreSQL's code. PostgreSQL builds the same
+# constraint, so every record is oracle-checked.
+# requires: host.types, host.operators, host.gist_opclass, host.gist_exclude, ddl.create_table, ddl.primary_key, ddl.exclusion_constraint, ddl.alter_table, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.order_by, types.i32, types.text
+# load-extension: inet
+
+statement ok
+CREATE TABLE nets (id i32 PRIMARY KEY, net inet, note text, EXCLUDE USING gist (net inet_ops WITH &&))
+
+statement ok
+INSERT INTO nets VALUES (1, '10.0.0.0/16', 'a'), (2, '192.168.1.0/24', 'b'), (3, '2001:db8::/48', 'c'), (4, NULL, 'd'), (5, NULL, 'e')
+
+# 10.0.5.0/24 lies inside 10.0.0.0/16.
+statement error 23P01
+INSERT INTO nets VALUES (6, '10.0.5.0/24', 'f')
+
+# 10.0.0.0/8 contains 10.0.0.0/16.
+statement error 23P01
+INSERT INTO nets VALUES (6, '10.0.0.0/8', 'f')
+
+statement error 23P01
+INSERT INTO nets VALUES (6, '2001:db8:0:1::5', 'f')
+
+# Disjoint networks, another family, and NULL (never conflicts) are admitted.
+statement ok
+INSERT INTO nets VALUES (6, '10.1.0.0/16', 'f'), (7, '192.168.2.0/24', 'g'), (8, '2001:db9::/48', 'h'), (9, NULL, 'i')
+
+# Two new rows that overlap each other conflict.
+statement error 23P01
+INSERT INTO nets VALUES (10, '172.16.0.0/12', 'j'), (11, '172.16.4.0/24', 'k')
+
+statement ok
+INSERT INTO nets VALUES (10, '172.16.0.0/12', 'j'), (11, '172.32.0.0/12', 'k')
+
+# An UPDATE that moves a row onto another's network conflicts; one that moves it within its own does not.
+statement error 23P01
+UPDATE nets SET net = '192.168.1.128/25' WHERE id = 7
+
+statement ok
+UPDATE nets SET net = '10.0.128.0/17' WHERE id = 1
+
+statement ok
+DELETE FROM nets WHERE id = 6
+
+statement ok
+INSERT INTO nets VALUES (12, '10.1.2.0/24', 'l')
+
+query IT nosort
+SELECT id, net::text FROM nets ORDER BY id
+----
+1
+10.0.128.0/17
+2
+192.168.1.0/24
+3
+2001:db8::/48
+4
+NULL
+5
+NULL
+7
+192.168.2.0/24
+8
+2001:db9::/48
+9
+NULL
+10
+172.16.0.0/12
+11
+172.32.0.0/12
+12
+10.1.2.0/24
+
+# A cidr column, through cidr's own inet_ops, and ALTER TABLE … ADD over existing rows.
+statement ok
+CREATE TABLE blocks (id i32 PRIMARY KEY, block cidr)
+
+statement ok
+INSERT INTO blocks VALUES (1, '10.0.0.0/8'), (2, '10.1.0.0/16')
+
+statement error 23P01
+ALTER TABLE blocks ADD CONSTRAINT blocks_excl EXCLUDE USING gist (block inet_ops WITH &&)
+
+statement ok
+DELETE FROM blocks WHERE id = 2
+
+statement ok
+ALTER TABLE blocks ADD CONSTRAINT blocks_excl EXCLUDE USING gist (block inet_ops WITH &&)
+
+statement error 23P01
+INSERT INTO blocks VALUES (3, '10.200.0.0/16')
+
+statement ok
+INSERT INTO blocks VALUES (3, '11.0.0.0/8')
+
+# `<<` is not its own commutator (`>>` is).
+statement error 42809
+CREATE TABLE bad (net inet, EXCLUDE USING gist (net inet_ops WITH <<))

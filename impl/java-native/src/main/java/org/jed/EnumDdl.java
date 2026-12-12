@@ -59,7 +59,7 @@ final class EnumDdl {
         types.put(replacement.name(), replacement);
         Map<String, Engine.Table> tables = new TreeMap<>();
         for (var entry : snapshot.tables().entrySet()) tables.put(entry.getKey(), retable(entry.getValue(), replacement));
-        Engine.Snapshot next = new Engine.Snapshot(tables, types, snapshot.views(), snapshot.sequences(), snapshot.version(), snapshot.collations(), Map.of(), snapshot.tempActions());
+        Engine.Snapshot next = new Engine.Snapshot(tables, types, snapshot.views(), snapshot.sequences(), snapshot.version(), snapshot.collations(), Map.of(), snapshot.tempActions(), snapshot.routines());
         return snapshot.domains().isEmpty() ? next : next.withDomains(snapshot.domains());
     }
     /** A temporary domain's tables re-resolved against a changed enum (the enum lives in main's catalog). */
@@ -67,7 +67,7 @@ final class EnumDdl {
         boolean changed = false; Map<String, Engine.Table> tables = new TreeMap<>();
         for (var entry : snapshot.tables().entrySet()) { Engine.Table table = retable(entry.getValue(), replacement); changed |= table != entry.getValue(); tables.put(entry.getKey(), table); }
         if (!changed) return snapshot;
-        return new Engine.Snapshot(tables, snapshot.types(), snapshot.views(), snapshot.sequences(), snapshot.version(), snapshot.collations(), Map.of(), snapshot.tempActions());
+        return new Engine.Snapshot(tables, snapshot.types(), snapshot.views(), snapshot.sequences(), snapshot.version(), snapshot.collations(), Map.of(), snapshot.tempActions(), snapshot.routines());
     }
     private static Engine.Table retable(Engine.Table table, SqlType replacement) {
         List<Engine.Column> columns = new ArrayList<>(); boolean changed = false;

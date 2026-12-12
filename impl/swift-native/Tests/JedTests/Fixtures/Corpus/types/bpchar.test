@@ -5,7 +5,7 @@
 # octet_length() counts them; || strips; LIKE / regex match the padded value; the bare char /
 # character spelling is char(1) and bpchar is unbounded. Padded values are shown through
 # concat(…, '|'), which renders the value as is. All rows oracle-checked against PostgreSQL.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, query.distinct, query.group_by, query.aggregates, query.union, query.values_query, cast.explicit, cast.string_literal, cast.scalar_text, cast.runtime_text, cast.text_string_native, types.i32, types.text, types.varchar_length, types.decimal, types.boolean, types.bytea, types.uuid, types.date, types.bpchar, expr.text_concat, expr.text_build, expr.like, expr.ilike, expr.similar_to, expr.regex_match, expr.in_list, expr.coalesce, expr.case, expr.greatest_least, func.string_agg, func.variadic, harness.params
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, query.distinct, query.group_by, query.aggregates, query.union, query.values_query, query.derived_table, cast.explicit, cast.string_literal, cast.scalar_text, cast.runtime_text, cast.text_string_native, types.i32, types.text, types.varchar_length, types.decimal, types.boolean, types.bytea, types.uuid, types.date, types.bpchar, expr.text_concat, expr.text_build, expr.like, expr.ilike, expr.similar_to, expr.regex_match, expr.in_list, expr.coalesce, expr.case, expr.greatest_least, func.string_agg, func.variadic, harness.params
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, c char(3), d character, e bpchar, f character(5), g nchar(2), h national character(4))
@@ -454,3 +454,16 @@ SELECT concat(greatest('a'::char(3), 'b'), '|'), concat(least('a'::char(3), 'b')
 b|
 a  |
 true
+
+# A bpchar constant compared through a derived table: the conjunct moves into the derived body with
+# its constant.
+statement ok
+CREATE TABLE bk (id i32 PRIMARY KEY, c char(3))
+
+statement ok
+INSERT INTO bk VALUES (1, 'ab'), (2, 'xyz')
+
+query I nosort
+SELECT id FROM (SELECT * FROM bk) d WHERE c = 'ab'
+----
+1

@@ -195,35 +195,30 @@ justifyInterval (Interval mo d us) = do
         | otherwise = (d4, t1)
   mkInterval m3 d5 t2
 
--- | rint: round half to even.
-rint :: Rational -> Integer
-rint x =
-  let f = floor x :: Integer
-      frac = x - toRational f
-   in if frac > 1 % 2 then f + 1 else if frac < 1 % 2 then f else if even f then f else f + 1
-
--- | TSROUND: round to 1e-6, ties to even.
-tsround :: Rational -> Rational
-tsround x = rint (x * 1000000) % 1000000
-
--- | PostgreSQL's interval_mul / interval_div cascade, exactly (interval.md §5).
+-- | Interpolation uses the same interval product as SQL.
 intervalScale :: Interval -> Rational -> Either SqlError Interval
-intervalScale (Interval mo d us) factor = do
-  let monthsF = toRational mo * factor
-      daysF = toRational d * factor
+intervalScale iv factor = scaleInterval iv False (fromRational factor)
+
+-- Keep the two TSROUND steps and divide each field directly. Multiplying
+-- by a reciprocal gives different results at a half-microsecond (interval.md §5).
+scaleInterval :: Interval -> Bool -> Double -> Either SqlError Interval
+scaleInterval (Interval mo d us) divide factor = do
+  when (divide && factor == 0) (Left divisionByZero)
+  when (isNaN factor || (not divide && isInfinite factor)) (Left intervalRange)
+  let scale x = if divide then x / factor else x * factor
+      tsround x = fromInteger (round (x * 1000000)) / 1000000
+      monthsF = scale (fromIntegral mo)
+      daysF = scale (fromIntegral d)
       rm = truncate monthsF :: Integer
-      rd0 = truncate daysF :: Integer
-  unless (i32Fits rm && i32Fits rd0) (Left intervalRange)
-  let monthRemDays = tsround ((monthsF - toRational rm) * 30)
-      secRem0 = tsround ((daysF - toRational rd0 + monthRemDays - toRational (truncate monthRemDays :: Integer)) * 86400)
-      (rd1, secRem) =
-        if abs secRem0 >= 86400
-          then let whole = truncate (secRem0 / 86400) :: Integer in (rd0 + whole, secRem0 - toRational whole * 86400)
-          else (rd0, secRem0)
-      rd2 = rd1 + truncate monthRemDays
-      time = rint (toRational us * factor + secRem * 1000000)
-  unless (i32Fits rd1 && i32Fits rd2) (Left intervalRange)
-  mkInterval rm rd2 time
+      rd = truncate daysF :: Integer
+  when (isInfinite monthsF || isInfinite daysF || not (i32Fits rm && i32Fits rd)) (Left intervalRange)
+  let md = tsround ((monthsF - fromInteger rm) * 30)
+      whole = truncate md :: Integer
+      seconds = tsround ((daysF - fromInteger rd + md - fromInteger whole) * 86400)
+      carry = truncate (seconds / 86400) :: Integer
+      micros = scale (fromIntegral us) + (seconds - fromInteger carry * 86400) * 1000000
+  when (isInfinite micros || not (i32Fits (rd + carry))) (Left intervalRange)
+  mkInterval rm (rd + carry + whole) (round micros)
 
 negInterval :: Expression -> IO Expression
 negInterval x = pure . (\e -> e {exNode = NAdmitted "neg" [x], exConstant = exConstant x}) . mkExpr tInterval $ \m -> do
@@ -254,12 +249,9 @@ temporalOp op x y
         tsValue tTimestamp <$> throwR (tsPlus t iv)
       (KInterval, "+", KInterval) -> node tInterval $ \_ a b -> vInterval <$> throwR (ivAdd (intervalOf a) (intervalOf b) 1)
       (KInterval, "-", KInterval) -> node tInterval $ \_ a b -> vInterval <$> throwR (ivAdd (intervalOf a) (intervalOf b) (-1))
-      (KInterval, "*", _) | isNumber yt -> node tInterval $ \m a b -> scaleCharge m a (numOf b)
-      (_, "*", KInterval) | isNumber xt -> node tInterval $ \m a b -> scaleCharge m b (numOf a)
-      (KInterval, "/", _) | isNumber yt -> node tInterval $ \m a b -> do
-        let f = numOf b
-        when (f == 0) $ throwIO (sqlError "22012" "division by zero")
-        scaleCharge m a (1 / f)
+      (KInterval, "*", _) | isFloat yt -> node tInterval $ \_ a b -> scale a b
+      (_, "*", KInterval) | isFloat xt -> node tInterval $ \_ a b -> scale b a
+      (KInterval, "/", _) | isFloat yt -> node tInterval $ \_ a b -> scale a b
       (KTimestamp, "+", KInterval) -> node tTimestamp $ \_ a b -> tsValue tTimestamp <$> throwR (tsPlus (tsOf a) (intervalOf b))
       (KInterval, "+", KTimestamp) -> node tTimestamp $ \_ a b -> tsValue tTimestamp <$> throwR (tsPlus (tsOf b) (intervalOf a))
       (KTimestamp, "-", KInterval) -> node tTimestamp $ \_ a b -> do
@@ -279,7 +271,7 @@ temporalOp op x y
       (KTime, "+", KDate) -> node tTimestamp $ \_ a b -> dateTime b a
       (KTimestamp, "-", KTimestamp) -> node tInterval $ \_ a b -> vInterval <$> tsDiff (tsOf a) (tsOf b)
       (KTimestamptz, "-", KTimestamptz) -> node tInterval $ \_ a b -> vInterval <$> tsDiff (tsOf a) (tsOf b)
-      _ | op `elem` ["+", "-", "*", "/", "%"] -> throwIO (typeMismatch ("operator does not exist: " ++ typeName xt ++ " " ++ op ++ " " ++ typeName yt))
+      _ | op `elem` ["+", "-", "*", "/", "%"] -> throwIO (undefinedFunction ("operator does not exist: " ++ typeName xt ++ " " ++ op ++ " " ++ typeName yt))
       _ -> pure Nothing
   where
     xt = exType x
@@ -310,7 +302,7 @@ temporalOp op x y
             then pure maxI64
             else throwR (finiteTs (toInteger d * toInteger dayMicros))
     ivAdd (Interval a b c) (Interval p q r) s = mkInterval (toInteger a + s * toInteger p) (toInteger b + s * toInteger q) (toInteger c + s * toInteger r)
-    scaleCharge _ a f = vInterval <$> throwR (intervalScale (intervalOf a) f)
+    scale a b = vInterval <$> throwR (scaleInterval (intervalOf a) (op == "/") (floatOf b))
     tsDiff a b = do
       when (tsInfinite a || tsInfinite b) $ throwIO intervalRange
       throwR (mkInterval 0 0 (toInteger a - toInteger b) >>= justifyHours)

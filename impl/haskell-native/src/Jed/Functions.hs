@@ -737,7 +737,6 @@ widthBucket args origins = do
   let floating = any (isFloat . exType) (take 3 args)
   forM_ (zip (take 3 args) origins) $ \(e, o) -> unless (o == "unknown") $ do
     let t = exType e
-    when (floating && not (isFloat t) && o `notElem` ["integer_literal", "decimal_literal"]) $ throwIO (missing "width_bucket")
     unless (isFloat t || isInteger t || tKind t == KDecimal) $ throwIO (missing "width_bucket")
   unless (isInteger (exType (args !! 3)) || origins !! 3 == "unknown") $ throwIO (missing "width_bucket")
   pure $ mkExpr tI32 $ \m -> do

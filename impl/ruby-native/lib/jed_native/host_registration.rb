@@ -4,8 +4,9 @@ module JedNative
   # Registration of host types, casts, operators and GiST opclasses on the immutable Environment
   # (spec/design/host-types.md §2, §5.2, §6, §7). Each call returns a new Environment.
   module HostTypeRegistration
-    OVERLOADABLE_OPERATORS = %w[+ - * / % || @> <@ && << >> &< &> -|- <<= >>= -> ->> #> #>> ? ?| ?& #- @? @@].freeze
-    LEXED_OPERATORS = (OVERLOADABLE_OPERATORS + %w[= <> != < > <= >= ~ ~* !~ !~* :: ^ |/ ||/ !]).freeze
+    OVERLOADABLE_OPERATORS = FunctionCatalog::OVERLOADABLE_OPERATORS
+    PREDICATE_OPERATORS = FunctionCatalog::HOST_PREDICATE_OPERATORS
+    CLOSED_OPERATORS = %w[= <> != < > <= >= ~* !~ !~* ~~* !~~ !~~*].freeze
     BUILTIN_SCALARS = TypeDirectory::PRELOADED.keys.freeze
 
     def register_type(type)
@@ -50,40 +51,69 @@ module JedNative
       BUILTIN_SCALARS.include?(name) || @host.type?(name)
     end
 
-    def register_cast(source, target, function_name, context = :explicit)
+    def register_cast(source, target, function_name, context = :explicit, cost: nil)
       source, target = Types.normalize(source), Types.normalize(target)
       context = context.to_sym
       raise Error.new('22023', "invalid cast context #{context}") unless %i[explicit assignment implicit].include?(context)
       [source, target].each do |name|
         raise Error.new('42704', "type \"#{name}\" does not exist") unless host_type_known?(name)
       end
+      raise Error.new('42501', 'a cast must be owned by a registered type') unless @host.type?(source) || @host.type?(target)
       raise Error.new('42P17', 'source and target data types are the same') if source == target
+      if !cost.nil? && (context != :implicit || !cost.is_a?(Integer) || cost < 1)
+        raise Error.new('22023', 'expected a positive cost on an implicit cast')
+      end
       function = @functions.find { |entry| entry.name == function_name && entry.args == [source] && entry.result == target }
       raise Error.new('42883', "function #{function_name}(#{source}) returning #{target} does not exist") unless function
-      builtin = !@host.type?(source) && !@host.type?(target)
-      if @host.cast(source, target) || (builtin && (FunctionCatalog::CAST_MODES.key?([source, target]) || builtin_cast_exists?(source, target)))
-        raise Error.new('42710', "cast from type #{source} to type #{target} already exists")
-      end
-      if builtin && context == :implicit
-        raise Error.new('0A000', 'an implicit cast between two built-in types is not supported')
-      end
-      cast = HostCast.new(source: source, target: target, function: function, context: context).freeze
+      raise Error.new('42710', "cast from type #{source} to type #{target} already exists") if @host.cast(source, target)
+      cast = HostCast.new(source: source, target: target, function: function, context: context, cost: cost || 10).freeze
       with(host: @host.with(casts: @host.casts.merge([source, target] => cast)))
     end
 
-    def register_operator(symbol, function_name, left, right)
+    def register_operator(symbol, function_name, left, right, commutator: nil, negator: nil, restrict: :opaque)
       symbol = symbol.to_s
       left, right = Types.normalize(left), Types.normalize(right)
-      raise Error.new('42601', "operator #{symbol} is not a lexed symbol") unless LEXED_OPERATORS.include?(symbol)
-      raise Error.new('0A000', "operator #{symbol} cannot be overloaded") unless OVERLOADABLE_OPERATORS.include?(symbol)
+      raise Error.new('42601', "operator #{symbol} is not a lexed symbol") unless Lexer.operator_symbol?(symbol)
+      predicate = PREDICATE_OPERATORS.include?(symbol)
+      if CLOSED_OPERATORS.include?(symbol) || (predicate && !@host.type?(left) && !@host.type?(right))
+        raise Error.new('0A000', "operator #{symbol} cannot be overloaded")
+      end
       function = @functions.find { |entry| entry.name == function_name && entry.args == [left, right] }
       raise Error.new('42883', "function #{function_name}(#{left}, #{right}) does not exist") unless function
+      raise Error.new('42P13', 'host predicate must return boolean') if predicate && function.result != 'boolean'
       existing = @host.operators_for(symbol)
       if existing.any? { |op| op.left == left && op.right == right }
         raise Error.new('42723', "operator #{symbol}(#{left}, #{right}) already exists")
       end
-      operator = HostOperator.new(symbol: symbol, function: function, left: left, right: right).freeze
+      unless %i[opaque match matching].include?(restrict)
+        raise Error.new('22023', 'unknown operator selectivity class')
+      end
+      [commutator, negator].compact.each do |link|
+        raise Error.new('42601', 'invalid operator link') unless Lexer.operator_symbol?(link)
+      end
+      if negator == symbol || (function.result != 'boolean' && (negator || restrict != :opaque))
+        raise Error.new('42P13', 'invalid operator facts')
+      end
+      operator = HostOperator.new(symbol: symbol, function: function, left: left, right: right,
+                                  commutator: commutator&.dup&.freeze, negator: negator&.dup&.freeze, restrict: restrict).freeze
       with(host: @host.with(operators: @host.operators.merge(symbol => (existing + [operator]).freeze)))
+    end
+
+    def register_prefix_operator(symbol, function_name, operand)
+      symbol = symbol.to_s
+      operand = Types.normalize(operand)
+      raise Error.new('42601', "invalid operator #{symbol}") unless Lexer.operator_symbol?(symbol)
+      if symbol != '-' && (%w[+ * / % ^ = <> != < <= > >=].include?(symbol))
+        raise Error.new('0A000', "operator #{symbol} cannot be a prefix")
+      end
+      function = @functions.find { |entry| entry.name == function_name && entry.args == [operand] }
+      raise Error.new('42883', "function #{function_name}(#{operand}) does not exist") unless function
+      existing = @host.prefix_operators_for(symbol)
+      if existing.any? { |entry| entry.args == [operand] } ||
+         (symbol == '-' && (HostEngine::BUILTIN_CATEGORIES.dig(operand, 0) == 'N' || operand == 'interval'))
+        raise Error.new('42723', "operator #{symbol}(#{operand}) already exists")
+      end
+      with(host: @host.with(prefixes: @host.prefixes.merge(symbol => (existing + [function]).freeze)))
     end
 
     # A host aggregate (extensibility.md §4.2.3).
@@ -130,13 +160,6 @@ module JedNative
         end
       end
       with(host: @host.with(types: @host.types.merge(type.name => type.with_gist(opclass))))
-    end
-
-    private
-
-    def builtin_cast_exists?(source, target)
-      return true if %w[text bpchar].include?(source) || %w[text bpchar].include?(target)
-      false
     end
   end
   Environment.include(HostTypeRegistration)

@@ -249,7 +249,14 @@ module JedNative
                 # Without USING the conversion is explicit: a host typmod cuts rather than raising (host-types.md §2.5).
                 explicit, @native_retype_explicit = @native_retype_explicit, expr.nil?
                 begin
-                  t[:rows].each { |row| row[index] = assign(expr ? evaluate(expr, row) : row[index], column, expr) }
+                  checked_length = !expr && column[:type_mod] && %w[text bpchar].include?(column[:type].delete_suffix('[]'))
+                  t[:rows].each do |row|
+                    if checked_length
+                      charge if old_type != column[:type]
+                      charge
+                    end
+                    row[index] = assign(expr ? evaluate(expr, row) : row[index], column, expr)
+                  end
                 ensure
                   @native_retype_explicit = explicit
                 end
@@ -296,8 +303,14 @@ module JedNative
       node = column[:default]
       return unless node
       return if node[:kind] == :literal || node[:kind] == :unary && %w[+ -].include?(node[:op]) && node[:expr]&.dig(:kind) == :literal
-      cast = { kind: :cast, expr: node, type: action[:type], type_mod: action[:type_mod], cast_syntax: true,
-               type_text: action[:type_text] || SQLRender.type_name(action[:type], action[:type_mod]) }
+      # The retained expression must not truncate before the new column's
+      # assignment check. Only convert its base type here (alter.md §3.3).
+      checked_length = !action[:using] && column[:type_mod] && %w[text bpchar].include?(column[:type].delete_suffix('[]'))
+      type = checked_length ? column[:type] : action[:type]
+      modifier = checked_length ? nil : action[:type_mod]
+      return if checked_length && compile(node, []).type == type
+      cast = { kind: :cast, expr: node, type: type, type_mod: modifier, cast_syntax: true,
+               type_text: checked_length ? type : action[:type_text] || SQLRender.type_name(type, modifier) }
       compile(cast, [])
       column[:default] = cast
     end
@@ -314,7 +327,7 @@ module JedNative
             key = elements.map { |expression, _| evaluate(expression, row) }
             keys.each do |other|
               charge
-              conflict = elements.each_index.all? { |index| Types.binary(elements[index][1], key[index], other[index], type: 'boolean') == true }
+              conflict = elements.each_index.all? { |index| exclusion_match?(elements[index][1], key[index], other[index]) }
               raise Error.new('23P01', 'exclusion constraint violation') if conflict
             end
             keys << key

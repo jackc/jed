@@ -43,8 +43,8 @@ final class Indexes {
     }
     static boolean keyable(SqlType type) {
         return switch (type.kind()) {
-            case JSON, JSONPATH, UNKNOWN, RECORD -> false;
-            case HOST -> HostTypes.comparable(type);
+            case JSON, JSONB, JSONPATH, UNKNOWN, RECORD -> false;
+            case HOST -> type.hostType().codec() != SqlType.JSONB && HostTypes.comparable(type);
             case ARRAY, RANGE -> keyable(type.element());
             case COMPOSITE -> type.fields().stream().allMatch(field -> keyable(field.type()));
             default -> true;
@@ -54,7 +54,7 @@ final class Indexes {
         List<Engine.Index> result = new ArrayList<>();
         for (Engine.Index index : table.indexes()) {
             List<Engine.IndexKey> keys = new ArrayList<>();
-            for (Engine.IndexKey key : index.keys()) keys.add(new Engine.IndexKey(key.column(), key.expression() == null ? null : SqlParser.renameColumn(key.expression(), table.name(), oldName, newName, qualifier), key.type(), key.descending(), key.nullsFirst(), key.collation()));
+            for (Engine.IndexKey key : index.keys()) keys.add(new Engine.IndexKey(key.column(), key.expression() == null ? null : SqlParser.renameColumn(key.expression(), table.name(), oldName, newName, qualifier), key.type(), key.descending(), key.nullsFirst(), key.collation(), key.opclass()));
             result.add(new Engine.Index(index.name(), keys, index.unique(), index.constraint(), index.predicate() == null ? null : SqlParser.renameColumn(index.predicate(), table.name(), oldName, newName, qualifier), index.kind(), index.entries(), index.timezoneDependencies(), index.gist(), index.hostDependencies()));
         }
         return result;
@@ -64,7 +64,7 @@ final class Indexes {
         for (Engine.Index index : table.indexes()) {
             if (new Evaluator(index, table, environment).touched[removed]) continue;
             List<Engine.IndexKey> keys = new ArrayList<>();
-            for (Engine.IndexKey key : index.keys()) keys.add(new Engine.IndexKey(key.column() > removed ? key.column() - 1 : key.column(), key.expression(), key.type(), key.descending(), key.nullsFirst(), key.collation()));
+            for (Engine.IndexKey key : index.keys()) keys.add(new Engine.IndexKey(key.column() > removed ? key.column() - 1 : key.column(), key.expression(), key.type(), key.descending(), key.nullsFirst(), key.collation(), key.opclass()));
             result.add(new Engine.Index(index.name(), keys, index.unique(), index.constraint(), index.predicate(), index.kind(), index.entries(), index.timezoneDependencies(), index.gist(), index.hostDependencies()));
         }
         return result;
@@ -75,12 +75,22 @@ final class Indexes {
             ScalarPlan.Resolver resolver = environment.resolver(table.bindings(null), new ScalarPlan.Frame()).persisted();
             List<Engine.IndexKey> keys = new ArrayList<>();
             for (Engine.IndexKey key : index.keys()) {
+                if (key.expression() != null) validateExpression(key.expression(), resolver);
                 SqlType type = key.column() >= 0 ? table.columns().get(key.column()).type() : resolver.resolve(key.expression(), null).type();
-                if (index.kind() == 2) GistIndex.validateType(type);
+                var opclass = key.opclass();
+                if (index.kind() == 2) {
+                    GistIndex.validateType(type);
+                    if (java.util.Objects.equals(opclass, GistIndex.Binding.current(key.type()))) opclass = GistIndex.Binding.current(type);
+                    if (opclass != null && GistIndex.Binding.current(type, opclass.name()) == null)
+                        throw new SqlException("42704", "GiST operator class does not exist: " + key.opclass().name());
+                    if (key.expression() != null && !HostCasts.base(type).equals(HostCasts.base(key.type())))
+                        throw new SqlException("0A000", "cannot change GiST expression key type");
+                }
                 else if (index.kind() == 1) GinIndex.validateType(type);
                 else if (!keyable(type)) throw new SqlException("0A000", "type is not indexable: " + type);
-                keys.add(new Engine.IndexKey(key.column(), key.expression(), type, key.descending(), key.nullsFirst(), key.collation()));
+                keys.add(new Engine.IndexKey(key.column(), key.expression(), type, key.descending(), key.nullsFirst(), key.collation(), opclass));
             }
+            if (index.predicate() != null) validateExpression(index.predicate(), resolver);
             if (index.predicate() != null && resolver.resolve(index.predicate(), SqlType.BOOLEAN).type() != SqlType.BOOLEAN) throw SqlException.typeMismatch("index predicate must be boolean");
             result.add(new Engine.Index(index.name(), keys, index.unique(), index.constraint(), index.predicate(), index.kind(), index.entries(), index.timezoneDependencies(), index.gist(), index.hostDependencies()));
         }
@@ -99,7 +109,7 @@ final class Indexes {
         final boolean[] touched;
         Evaluator(Engine.Index index, Engine.Table table, QueryEnvironment environment) {
             this.index = index; this.environment = environment.meter().environment();
-            ScalarPlan.Resolver resolver = environment.resolver(table.bindings(null), frame).persisted();
+            ScalarPlan.Resolver resolver = environment.resolver(table.bindings(null), frame).persisted().pinned(index.hostDependencies());
             for (Engine.IndexKey key : index.keys()) keys.add(resolver.resolve(key.column() >= 0 ? new SqlParser.Name(List.of(table.columns().get(key.column()).name())) : key.expression(), key.type()));
             SqlParser.Expr syntax = index.predicate() == null ? null : index.predicate().expression();
             predicate = syntax == null ? null : resolver.writtenPredicate(syntax);
@@ -110,8 +120,13 @@ final class Indexes {
             return meter.unmetered(() -> {
                 if (predicate != null) { SqlValue accepted = predicate.run(meter); if (accepted.isNull() || !accepted.asBoolean()) return null; }
                 if (index.kind() == 2) {
-                    List<SqlValue> values = keys.stream().map(expression -> expression.run(meter)).toList();
-                    byte[] key = GistTree.leafKey(values, rowKey); return key == null ? null : new Key(key, null);
+                    List<SqlValue> values = new ArrayList<>(keys.size());
+                    for (var expression : keys) {
+                        SqlValue value = expression.run(meter);
+                        if (value.isNull()) return null;
+                        values.add(value);
+                    }
+                    byte[] key = GistTree.leafKey(index.keys(), values, rowKey); return key == null ? null : new Key(key, null);
                 }
                 Encoding.Sink bytes = new Encoding.Sink(); boolean nullable = false;
                 for (int i = 0; i < keys.size(); i++) {

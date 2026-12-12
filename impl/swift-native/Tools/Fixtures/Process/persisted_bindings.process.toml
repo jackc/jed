@@ -1,0 +1,76 @@
+schema_version = 1
+name = "stored-overload-handoff"
+description = "A second core adds an overload and rebuilds the first core's index. Both keep applying the original function to stored data. All pairings leave the same bytes."
+requires = ["file.page_service", "ddl.create_function", "ddl.index_expr", "ddl.generated_column", "ddl.reindex"]
+byte_identical = true
+
+[[step]]
+actor = "a"
+command = "start"
+argument = "create"
+
+[[step]]
+actor = "a"
+command = "exec"
+sql = "CREATE FUNCTION magnitude(i64) RETURNS i64 LANGUAGE internal AS 'int64_abs'"
+
+[[step]]
+actor = "a"
+command = "exec"
+sql = "CREATE TABLE t (id i64 PRIMARY KEY, v i32, g i64 GENERATED ALWAYS AS (magnitude(v)) STORED, CHECK (magnitude(v) > 0))"
+
+[[step]]
+actor = "a"
+command = "exec"
+sql = "CREATE UNIQUE INDEX t_magnitude ON t (magnitude(v))"
+
+[[step]]
+actor = "a"
+command = "exec"
+sql = "INSERT INTO t (id, v) VALUES (1, 4)"
+
+[[step]]
+actor = "b"
+command = "start"
+argument = "open"
+
+[[step]]
+actor = "b"
+command = "exec"
+sql = "CREATE FUNCTION magnitude(i32) RETURNS i32 LANGUAGE internal AS 'int32_neg'"
+
+[[step]]
+actor = "b"
+command = "exec"
+sql = "REINDEX INDEX t_magnitude"
+
+[[step]]
+actor = "b"
+command = "exec"
+sql = "INSERT INTO t (id, v) VALUES (2, 9)"
+
+[[step]]
+actor = "a"
+command = "query_i64"
+sql = "SELECT magnitude(v)::i64 FROM t ORDER BY id"
+expect = "-4,-9"
+
+[[step]]
+actor = "a"
+command = "query_i64"
+sql = "SELECT g FROM t ORDER BY id"
+expect = "4,9"
+
+[[step]]
+actor = "a"
+command = "exec"
+sql = "INSERT INTO t (id, v) VALUES (3, -9)"
+expect_error = "23505"
+
+[[step]]
+actor = "b"
+command = "close"
+
+[[step]]
+actor = "a"
+command = "close"

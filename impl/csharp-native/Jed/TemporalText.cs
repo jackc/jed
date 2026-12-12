@@ -5,6 +5,7 @@ internal static class TemporalText
     internal static SqlValue Parse(string input, SqlType type, TemporalContext context)
     {
         if (type.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range) return OpenInput.Parse(input, type, context: context);
+        if (type.Host is { } host) return HostValues.Input(host, input, context);
         if (type != SqlType.Timestamptz) return Resolve.ParseText(input, type);
         var parsed = TemporalInput.ParseTimestampInput(input);
         return SqlValue.Timestamp(parsed.Infinite ? parsed.Micros : parsed.HasOffset ? TemporalValue.FiniteTimestamp((Int128)parsed.Micros - (long)parsed.OffsetSeconds * TemporalValue.MicrosPerSecond) : context.ResolveZone().ToInstant(parsed.Micros), true);
@@ -23,8 +24,8 @@ internal static class TemporalText
         }
         // host-types.md §5.1: the I/O casts. H → text/bpchar runs the output; text → H the input.
         if (value.Type.IsHost && target.Kind is SqlKind.Text or SqlKind.Bpchar && !target.IsHost)
-            return target == SqlType.Bpchar ? SqlValue.Bpchar(value.ToString()) : SqlValue.Text(value.ToString());
-        if (target.Host is { } host && value.Type == SqlType.Text) return HostValues.Input(host, value.AsText());
+            return target == SqlType.Bpchar ? SqlValue.Bpchar(TemporalRender.CastText(value, meter)) : SqlValue.Text(TemporalRender.CastText(value, meter));
+        if (target.Host is { } host && value.Type == SqlType.Text) return host.Codec is { SessionInput: true } codec ? Cast(value, codec.Type, meter).Retag(host.Type) : HostValues.Input(host, value.AsText());
         if (target == SqlType.Bpchar) return value.Type == SqlType.Bpchar ? value : SqlValue.Bpchar(value.Type == SqlType.Text ? value.AsText() : TemporalRender.CastText(value, meter));
         if (target == SqlType.Text) return SqlValue.Text(TemporalRender.CastText(value, meter));
         if (value.Type == SqlType.Text && target == SqlType.Date) return Date(value.AsText(), meter);

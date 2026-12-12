@@ -7,10 +7,7 @@ internal struct IntegrityGistItem {
 internal extension IntegrityChecker {
     func gistOps(table: CatalogTable, index: CatalogIndex) throws -> [GistOpclass] {
         let types = try snapshot.tableTypes(table)
-        return try index.keys.map {
-            guard case .column(let ordinal) = $0, types.indices.contains(ordinal) else { throw JedError.corruption("invalid GiST column") }
-            return try GistOpclass(type: types[ordinal])
-        }
+        return try index.gistOpclasses(types)
     }
     func gistItems(_ bytes: [UInt8], ops: [GistOpclass]) throws -> [IntegrityGistItem] {
         let count = Int(try PageEnvelope.readU32(bytes, at: 4)), leaf = bytes[0] == 5

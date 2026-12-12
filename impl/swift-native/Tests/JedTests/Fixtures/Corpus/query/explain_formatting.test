@@ -1,18 +1,36 @@
 # EXPLAIN (VERBOSE) prints the data-type formatting functions under their SQL names, whichever
-# overload (spec/design/formatting.md, explain.md). jed-SPECIFIC plan text. A cast of a numeric
-# literal folds at plan time (planner.md §3.7), so `5::i64` and `1.5::f64` print as their values.
-# requires: query.constant_folding, query.select, query.select_no_from, query.explain, types.timestamp, types.timestamptz, types.interval, types.decimal, types.f64, types.i64, func.to_char, func.to_timestamp, func.to_number
+# overload (spec/design/formatting.md, explain.md). jed-SPECIFIC plan text. A call of an immutable
+# overload over constants folds at plan time (planner.md §3.7), so it prints as its value; a
+# timestamptz argument or result is outside the fold domain, and a call over a column stays a call.
+# requires: query.constant_folding, query.select, query.select_no_from, query.explain, ddl.create_table, types.timestamp, types.timestamptz, types.interval, types.decimal, types.f64, types.i64, types.text, func.to_char, func.to_timestamp, func.to_number
 
 query ITT nosort
 EXPLAIN (VERBOSE, COSTS FALSE) SELECT to_char(timestamp '2024-01-01', 'YYYY'), to_char(timestamptz '2024-01-01 00:00:00+00', 'TZ'), to_char(interval '1 day', 'DD'), to_char(5::i64, '9'), to_char(1.5, '9.9'), to_char(1.5::f64, '9.9')
 ----
 0
 Result
-output=[to_char('2024-01-01 00:00:00', 'YYYY'), to_char('2024-01-01 00:00:00+00', 'TZ'), to_char('1 day', 'DD'), to_char(5, '9'), to_char(1.5, '9.9'), to_char(1.5, '9.9')]
+output=['2024', to_char('2024-01-01 00:00:00+00', 'TZ'), '01', ' 5', ' 1.5', ' 1.5']
 
 query ITT nosort
 EXPLAIN (VERBOSE, COSTS FALSE) SELECT to_timestamp('2024', 'YYYY'), to_timestamp(0::f64), to_date('2024', 'YYYY'), to_number('12', '99')
 ----
 0
 Result
-output=[to_timestamp('2024', 'YYYY'), to_timestamp(0), to_date('2024', 'YYYY'), to_number('12', '99')]
+output=[to_timestamp('2024', 'YYYY'), to_timestamp(0), '2024-01-01', 12]
+
+statement ok
+CREATE TABLE f (ts timestamp, tz timestamptz, iv interval, n i64, d decimal, x f64, s text)
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT to_char(ts, 'YYYY'), to_char(tz, 'TZ'), to_char(iv, 'DD'), to_char(n, '9'), to_char(d, '9.9'), to_char(x, '9.9') FROM f
+----
+0
+Scan f
+Full scan; touched=6; output=[to_char(#0, 'YYYY'), to_char(#1, 'TZ'), to_char(#2, 'DD'), to_char(#3, '9'), to_char(#4, '9.9'), to_char(#5, '9.9')]
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT to_timestamp(s, 'YYYY'), to_timestamp(x), to_date(s, 'YYYY'), to_number(s, '99') FROM f
+----
+0
+Scan f
+Full scan; touched=2; output=[to_timestamp(#6, 'YYYY'), to_timestamp(#5), to_date(#6, 'YYYY'), to_number(#6, '99')]

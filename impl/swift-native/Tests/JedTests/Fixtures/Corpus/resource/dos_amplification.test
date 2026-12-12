@@ -114,12 +114,15 @@ SELECT (SELECT count(*) FROM s WHERE s.v = o.v) FROM o
 
 # === 3. Big-decimal arithmetic — one multiply can be ~10^9 limb ops, so it is size-metered ===
 
-# A bare 50-digit INTEGER literal is itself rejected at parse (42601) — the attacker cannot even
-# write a 10^50 integer to force giant arithmetic. They must route through ::decimal...
-statement error 42601
+# A bare 50-digit integer literal is a decimal constant (types.md §6), as is a ::decimal cast, so
+# giant arithmetic is reachable either way...
+# types: decimal
+query R nosort
 SELECT 99999999999999999999999999999999999999999999999999
+----
+99999999999999999999999999999999999999999999999999
 
-# ...and there the size-scaled `decimal_work` unit bounds it. A 50-digit x 50-digit multiply
+# ...and the size-scaled `decimal_work` unit bounds it. A 50-digit x 50-digit multiply
 # accrues decimal_work proportional to the operation's digit groups: W = q(50)*q(50) = 13*13 = 169,
 # charged as W-1 = 168, plus 1 (the multiply node) + 1 (the run-time cast of the bound right operand)
 # + 1 (row produced) = 171. (The left ::decimal cast folds at parse, so it adds nothing. The right

@@ -56,7 +56,7 @@ internal static class ExplainPlanning
     internal static PreparedRelation Function(PreparedRelation relation, string name, Resolved[] arguments, Meter meter)
     {
         if (meter.Explain is null) return relation;
-        var rows = PlannerFacts.SrfRows;
+        var rows = relation.EstimatedRows ?? PlannerFacts.SrfRows;
         static Resolved Promoted(Resolved argument) => argument.Op == "promote" && argument.Type == SqlType.Decimal && argument.Args[0] is { Op: "constant", ParameterUnbound: false } constant
             ? new Resolved("constant", SqlType.Decimal, constant.Constant.IsNull ? SqlValue.Null(SqlType.Decimal) : SqlValue.Decimal(ExactDecimal.FromInt64(constant.Constant.AsInteger())), []) : argument;
         if (name == "generate_series") arguments = arguments.Select(Promoted).ToArray();

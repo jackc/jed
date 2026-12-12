@@ -99,7 +99,7 @@ internal static class PointAccess
             var result = new List<byte[]>();
             foreach (var value in values)
             {
-                if (!AccessConstant.Point(value, type, out var point, arrayForm)) return null;
+                if (!AccessConstant.Point(value, type, out var point)) return null;
                 if (point is not null && AccessConstant.Fits(point.Value, table.Columns[slot].Type)) result.Add(KeyEncoding.Encode(point.Value, collation: table.Columns[slot].CollationData, use: table.Columns[slot].Type));
             }
             return result;

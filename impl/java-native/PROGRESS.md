@@ -1,5 +1,41 @@
 # Java experiment progress
 
+## 2026-12-12 — incremental refresh to master `75c6c26fe` (format v91)
+
+Regenerated all 19 catalogs. The storage decoder validates JSONPath syntax
+and depth and preserves the original bytes. Scalar calls in FROM, ARRAY
+subqueries, array size annotations, record comparisons, enum fields in row
+comparisons, domain cast collations and the additional `jed_types` kinds
+now pass their focused files. Window calls check arity before requiring
+OVER. WITHIN GROUP lookup includes the order keys in the argument list.
+Eight of 22 changed SQL files still fail in
+memory and on disk. See [verification](VERIFICATION.md) for the breakdown.
+
+## 2026-12-12 — incremental refresh to master `f4763153c` (format v91)
+
+Regenerated 19 catalogs. Character lengths now apply by assignment to
+ALTER COLUMN TYPE without USING and composite text inputs, including arrays.
+DROP FUNCTION resolves view bodies against the current scalar overloads.
+The new time statistics and bound DML EXPLAIN files passed without engine
+changes. The combined view overload suite still needs SQL-defined aggregates
+and operators. See [verification](VERIFICATION.md) for exact coverage.
+
+## 2026-12-12 — partial refresh to master `690fcb62e` (format v91)
+
+Updated the semantic pin and regenerated all 19 data catalogs. Java reads
+the added catalog groups, stored signatures, persisted expressions and host
+type layouts. GiST now follows clean child references on demand and publishes
+changes by path copying. New registrations cover prefix and infix operators,
+host codecs, named GiST classes and GIN. SQL changes include integer and
+float resolution, folding, interval scaling and expression validation.
+Scalar `LANGUAGE internal` functions can bind engine kernels with concrete
+signatures. The catalog, planner and evaluator retain the bound signature
+for expression indexes, checks and stored generated columns.
+
+The [charter](../../spec/design/java-native-experiment.md) lists outstanding
+work, including other SQL routine kinds. See [verification](VERIFICATION.md)
+for the current stable checks and the scope of earlier runs.
+
 ## 2026-12-08 — follow-up refresh to master `6788ec9b6`
 
 The pin moved to `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f` (format v75 unchanged), two commits past `c7d5df45b`. Only 756a8a587 changes

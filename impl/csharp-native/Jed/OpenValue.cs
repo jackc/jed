@@ -57,6 +57,7 @@ internal static class OpenValue
     internal static long PayloadBytes(SqlValue value)
     {
         if (value.IsNull) return 0;
+        if (value.Type.IsHost) return PayloadBytes(HostCarrier.Of(value));
         return value.Type.Kind switch
         {
             SqlKind.Text or SqlKind.Bpchar or SqlKind.Json or SqlKind.Jsonpath => value.TextBytes,

@@ -8,6 +8,8 @@ module Jed.Casts
   , castUnify
   , castPure
   , explicitBpchar
+  , assignValue
+  , characterLimit
   , assignBpchar
   , literalValue
   , castAllowed
@@ -33,6 +35,7 @@ module Jed.Casts
   ) where
 
 import Control.Exception (throwIO)
+import Control.Monad (unless)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import qualified Data.ByteString as B
 import Data.Char (chr, digitToInt, isAsciiLower, isAsciiUpper, isDigit, isHexDigit, ord, toLower)
@@ -145,7 +148,7 @@ castAllowed from to
   | isHost from || isHost to = True
   -- an enum casts to and from text (varchar) and to itself only (enum.md §2)
   | tKind from == KEnum || tKind to == KEnum = from == to || (tKind from == KText && tKind to == KEnum) || (tKind from == KEnum && tKind to == KText)
-  | tKind to == KJsonpath = tKind from == KText || tKind from == KJsonpath
+  | tKind to == KJsonpath = tKind from `elem` [KText, KBpchar, KJsonpath]
   | tKind to `elem` [KJson, KJsonb] = tKind from `elem` [KText, KJson, KJsonb] && (tKind from /= KText || tMaxLength from < 0 || True)
   | tKind to == KRange = from == to || tKind from == KText
   | tKind from == KRange = from == to
@@ -1072,7 +1075,7 @@ arrayInvalid = invalidText "malformed array literal"
 -- | array_in: bounded recursive grammar; elements convert through the element type's input.
 parseArray :: Maybe Meter -> String -> SqlType -> IO SqlArr
 parseArray meter text element = do
-  (dims, lowers, toks) <- throwR (arrayShape text)
+  (dims, lowers, toks) <- throwR (arrayShape (const (Right ())) text)
   vals <- mapM elementValue toks
   if product' dims /= length vals then throwIO arrayInvalid else pure ()
   pure (SqlArr dims lowers vals)
@@ -1083,8 +1086,8 @@ parseArray meter text element = do
     elementValue (Just tok) = literalValue meter tok element
 
 -- | Returns dims, lower bounds and element tokens (Nothing = NULL).
-arrayShape :: String -> Result ([Int], [Int], [Maybe String])
-arrayShape text = do
+arrayShape :: (String -> Result ()) -> String -> Result ([Int], [Int], [Maybe String])
+arrayShape check text = do
   (bounds, r0) <- boundsPrefix (skipWs text) []
   (dims, toks, r1) <- level 0 r0
   if not (null (skipWs r1)) then Left arrayInvalid else pure ()
@@ -1157,6 +1160,7 @@ arrayShape text = do
           else do
             if take 1 s1 == "{" then Left arrayInvalid else pure ()
             (t, r) <- token s1
+            maybe (pure ()) check t
             Right (child, [t], r)
       let acc' = acc ++ toks
           r' = skipWs rest
@@ -1220,6 +1224,46 @@ parseRange meter source element = do
           (c : y) | not quoted && c `elem` ("[]()" :: String) -> Left rangeInvalid
           (c : y) -> go (c : acc) quoted was y
 
+-- | The assignment coercion of one value: a length-limited text type raises 22001 unless the
+-- excess is spaces (a bpchar pads), and an array's element typmod applies to each element
+-- (array.md §13).
+assignValue :: SqlType -> Value -> IO Value
+assignValue target v0 = do
+  -- bpchar → text strips its padding (bpchar.md §6)
+  let v = if tKind (vType v0) == KBpchar && tKind target == KText && not (isNull v0) then vText (cmpText v0) else v0
+  case vDatum v of
+    DText s | tKind target == KBpchar -> Value target . DText <$> throwR (assignBpchar (tMaxLength target) s)
+    DText s | tKind target == KText && tMaxLength target >= 0 && length s > tMaxLength target -> do
+      let (keep, rest) = splitAt (tMaxLength target) s
+      unless (all (== ' ') rest) $ throwIO (sqlError "22001" ("value too long for type character varying(" ++ show (tMaxLength target) ++ ")"))
+      pure (Value target (DText keep))
+    DArray a
+      | tKind target == KArray
+      , Just et <- tElement target
+      , tKind et `elem` [KText, KBpchar]
+      , tMaxLength et >= 0 -> do
+          es <- mapM (\e -> if isNull e then pure (nullOf et) else assignValue et e) (arrElems a)
+          pure (Value target (DArray a {arrElems = es}))
+    _ -> castValue Nothing v target
+
+-- record_in and ALTER without USING apply the declared length after
+-- conversion to the unmodified base type (including array elements).
+characterLimit :: SqlType -> Bool
+characterLimit ty = case tElement ty of
+  Just el | tKind ty == KArray -> characterLimit el
+  _ -> tKind ty `elem` [KText, KBpchar] && tMaxLength ty >= 0
+
+fieldInput :: Maybe Meter -> String -> SqlType -> IO Value
+fieldInput meter tok ty
+  | tKind ty == KArray, Just el <- tElement ty, characterLimit el = do
+      -- Check each token before reading its delimiter or a later token.
+      let check s = () <$ assignBpchar (tMaxLength el) s
+      (dims, lowers, tokens) <- throwR (arrayShape check tok)
+      vals <- mapM (maybe (pure (nullOf el)) (\s -> assignValue el (vText s))) tokens
+      pure (Value ty (DArray (SqlArr dims lowers vals)))
+  | characterLimit ty = literalValue meter tok (withoutModifiers ty) >>= assignValue ty
+  | otherwise = literalValue meter tok ty
+
 parseComposite :: Maybe Meter -> String -> SqlType -> IO Value
 parseComposite meter source t = do
   let text = trimS source
@@ -1229,7 +1273,7 @@ parseComposite meter source t = do
     else do
       toks <- throwR (fieldsOf (init (drop 1 text)))
       if length toks /= length (tFields t) then throwIO malformed else pure ()
-      vals <- sequence [maybe (pure (nullOf (fieldType f))) (\tok -> literalValue meter tok (fieldType f)) tk | (tk, f) <- zip toks (tFields t)]
+      vals <- sequence [maybe (pure (nullOf (fieldType f))) (\tok -> fieldInput meter tok (fieldType f)) tk | (tk, f) <- zip toks (tFields t)]
       sequence_ [throwIO (sqlError "23502" "NULL composite field") | (v, f) <- zip vals (tFields t), isNull v, fieldNotNull f]
       pure (Value t (DRow vals))
   where

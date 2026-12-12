@@ -1,4 +1,4 @@
-// Generated data from 6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f.
+// Generated data from 75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8.
 // Regenerate only with mise run java-native:codegen.
 package org.jed;
 
@@ -11,13 +11,13 @@ public final class LayoutCatalog {
         new LayoutClass("int16", 2, true, true, false),
         new LayoutClass("int32", 3, true, true, false),
         new LayoutClass("int64", 4, true, true, false),
-        new LayoutClass("float32", 5, false, false, false),
-        new LayoutClass("float64", 6, false, false, false),
+        new LayoutClass("float32", 5, true, false, false),
+        new LayoutClass("float64", 6, true, false, false),
         new LayoutClass("bytes", 7, true, false, false),
-        new LayoutClass("interval", 8, false, false, false),
-        new LayoutClass("decimal", 9, false, false, false),
+        new LayoutClass("interval", 8, true, false, false),
+        new LayoutClass("decimal", 9, true, false, false),
         new LayoutClass("varbytes", 0, true, false, true),
-        new LayoutClass("jsonb", 10, false, false, false)
+        new LayoutClass("jsonb", 10, true, false, false)
     );
     public static final java.util.List<Preloaded> PRELOADED = java.util.List.of(
         new Preloaded("i16", "int16", 2, 0, 0),

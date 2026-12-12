@@ -5,6 +5,7 @@ internal static class TemporalRender
     internal static long ZoneCount(SqlValue value)
     {
         if (value.IsNull) return 0;
+        if (value.Type.Host?.Codec is { SessionInput: true } codec) return ZoneCount(value.Retag(codec.Type));
         return value.Type.Kind switch
         {
             SqlKind.Timestamptz => TemporalValue.IsInfinite(value.AsTimestamp()) ? 0 : 1,
@@ -17,6 +18,7 @@ internal static class TemporalRender
     internal static string Value(SqlValue value, TemporalContext context, bool element = false)
     {
         if (value.IsNull) return "NULL";
+        if (value.Type.Host?.Codec is { SessionInput: true } codec) return Value(value.Retag(codec.Type), context, element);
         if (value.Type.IsHost) return value.ToString();
         string Child(SqlValue field) => Value(field, context, true);
         return value.Type.Kind switch

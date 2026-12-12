@@ -28,7 +28,9 @@ internal static class ExplainExpression
             case "host_array_cast": return "array_cast(" + Arg(0) + ")";
             case "cast": case "promote": case "float_widen": return "cast(" + Arg(0) + " as " + CastTypeName(expression) + ")";
             case "join_source": return "join";
-            case "host": return (expression.HostOperator ?? expression.Text) + "(" + Args() + ")";
+            case "host": return expression.HostOperator is { } symbol
+                ? expression.Args.Length == 1 ? "(" + symbol + " " + Arg(0) + ")" : "(" + Arg(0) + " " + symbol + " " + Arg(1) + ")"
+                : expression.Text + "(" + Args() + ")";
             case "call": return (expression.Text switch { "width_bucket_array" => "width_bucket", "substring" => "substr", "position" => "strpos", _ => expression.Text }) + "(" + Args() + ")";
             case "array": return "array[" + Args() + "]";
             case "row": return "row(" + Args() + ")";
@@ -81,6 +83,9 @@ internal static class ExplainExpression
             }
             case "range_set": return "range_" + (expression.Text switch { "+" => "union", "*" => "intersect", _ => "difference" }) + "(" + Arg(0) + ", " + Arg(1) + ")";
             case "json_binary": case "json_path_binary": case "open_predicate": return Binary(expression.Text);
+            case "similar" when expression.Similar?.Pattern is not null:
+                var pattern = SimilarPattern.Translate(expression.Args[1].Constant.AsText(), expression.Args.Length == 3 ? expression.Args[2].Constant.AsText() : "\\");
+                return "(" + Arg(0) + " ~ " + Quote(pattern.Text) + ")";
             case "similar": return Binary("similar to");
             case "regex": return Binary(expression.Text);
             case "+": case "-": case "*": case "/": case "%": case "^": case "||":

@@ -40,7 +40,7 @@ internal enum CatalogTree {
     /// Splits a key into its group, name and suffix; a malformed key is XX001.
     static func split(_ key: [UInt8]) throws -> (group: UInt8, name: SQLText, suffix: [UInt8]) {
         guard let group = key.first else { throw JedError.corruption("empty catalog key") }
-        guard group <= groupTypeDirectory else { throw JedError.corruption("unknown catalog entry group") }
+        guard group <= 14 else { throw JedError.corruption("unknown catalog entry group") }
         if group == 0 {
             guard key.count == 1 else { throw JedError.corruption("the catalog's database entry has a key longer than its group") }
             return (0, SQLText(validatedUTF8: []), [])
@@ -97,6 +97,8 @@ internal enum CatalogTree {
         }
         for entry in image.entries() {
             switch entry {
+            case .definition(let value):
+                output.append(.init(key: key(value.group, value.key), body: value.body))
             case .composite(let value):
                 output.append(.init(key: key(groupComposite, value.name), body: try dropName(CatalogCodec.encode(entry, encrypted: encrypted, directory: directory), at: 1)))
             case .sequence(let value):
@@ -180,6 +182,7 @@ internal enum CatalogTree {
             case groupEnum: output.append(try decodeOne([8] + named(name) + entry.body))
             case groupDomain: output.append(try decodeOne([9] + named(name) + entry.body))
             case groupTypeDirectory: break
+            case 11...14: output.append(.definition(try CatalogDefinition(group: group, key: name, body: entry.body)))
             default: throw JedError.corruption("unknown catalog entry group")
             }
         }

@@ -2,6 +2,35 @@ namespace Jed;
 
 internal static partial class StatementExecution
 {
+    // host-types.md §7.2. The opclass only narrows the candidate set. Recheck
+    // with the exact operator and pin its function on the backing index.
+    private static HostFunction? ExclusionFunction(SqlType type, string symbol)
+    {
+        if (symbol == "=" && type.Host?.Comparable == true) return null;
+        var op = HostRegistry.For(type, type).Operators.FirstOrDefault(op => op.Symbol == symbol && op.Left == type && op.Right == type)
+            ?? throw new SqlException(SqlStates.UndefinedFunction, $"operator {symbol} does not exist for {type.Name()}");
+        if (op.Commutator != symbol || op.Function.Result != SqlType.Boolean)
+            throw new SqlException(SqlStates.WrongObjectType, "exclusion operator must be its own commutator and return boolean");
+        return op.Function;
+    }
+    private static IEnumerable<Resolved> ExclusionDependencies(CatalogTable table, CatalogIndexKey[] keys, CatalogExclusion? exclusion)
+    {
+        if (exclusion is null) yield break;
+        for (var i = 0; i < exclusion.Operators.Length; i++)
+        {
+            if (exclusion.Operators[i] != 2) continue;
+            var symbol = exclusion.Symbols![i]!;
+            var use = keys[i].GistType(table);
+            var function = ExclusionFunction(use.Type, symbol);
+            if (use.Gist?.Accelerates(symbol, use.Type) != true)
+                throw new SqlException(SqlStates.WrongObjectType, "exclusion operator is not a member of this GiST operator class");
+            if (function is not null)
+                yield return new("host", SqlType.Boolean, default, [], function.Name, HostFunction: function) { HostOperator = symbol };
+        }
+    }
+    private static IEnumerable<Resolved> ExclusionDependencies(CatalogTable table, CatalogIndex index) =>
+        ExclusionDependencies(table, index.Keys, table.Exclusions?.FirstOrDefault(e => e.Index == index.Name));
+
     private static bool ExclusionPredicate(CatalogTable table, CatalogIndex index, SqlValue[] values, Meter meter, Catalog catalog)
     {
         using var unmetered = meter.SuppressCost();
@@ -25,9 +54,21 @@ internal static partial class StatementExecution
         if (!ExclusionParticipates(table, index, exclusion, a, meter, catalog) || !ExclusionParticipates(table, index, exclusion, b, meter, catalog)) return false;
         if (index.Kind == 0) return IndexRecord(table, index, left, a, meter, catalog)!.Prefix.AsSpan()
             .SequenceEqual(IndexRecord(table, index, right, b, meter, catalog)!.Prefix);
-        var uses = exclusion.Columns.Select(column => table.Columns[column].Type).ToArray();
-        return GistBounds.FromValues(exclusion.Columns.Select(column => a[column]).ToArray(), uses)!
-            .Matches(exclusion.Columns.Select(column => GistBounds.Carrier(b[column], table.Columns[column].Type)).ToArray(), exclusion.Operators, leaf: true);
+        for (var i = 0; i < exclusion.Columns.Length; i++)
+        {
+            var column = exclusion.Columns[i]; var stored = a[column]; var written = b[column];
+            if (exclusion.Operators[i] == 0)
+            {
+                if (!OpenFunctions.Predicate("&&", stored, written).AsBoolean()) return false;
+            }
+            else if (exclusion.Operators[i] == 2 && ExclusionFunction(stored.Type, exclusion.Symbols![i]!) is { } function)
+            {
+                var result = HostFunctionExecution.CheckResult(function, HostFunctionExecution.InvokeSingle(function, [stored, written]));
+                if (result.IsNull || !result.AsBoolean()) return false;
+            }
+            else if (Evaluate.Compare(stored, written) != 0) return false;
+        }
+        return true;
     }
     private static async ValueTask<byte[]?> ExclusionConflict(Database database, PendingDatabase pending, CatalogTable table,
         CatalogExclusion exclusion, StorageRecord record, SqlValue[] values, ISet<string> ignored, Meter meter, CancellationToken token)
@@ -37,8 +78,19 @@ internal static partial class StatementExecution
         if (index.Kind == 2)
         {
             var tree = await database.GistAsync(table, index, pending, pending.Before, token).ConfigureAwait(false);
-            return tree.Probe(exclusion.Columns.Select(column => GistBounds.Carrier(values[column], table.Columns[column].Type)).ToArray(), exclusion.Operators)
-                .FirstOrDefault(key => !ignored.Contains(Convert.ToHexString(key)));
+            var queries = exclusion.Columns.Select(column => GistBounds.Carrier(values[column], table.Columns[column].Type)).ToArray();
+            var host = exclusion.Operators.Contains((byte)2);
+            foreach (var key in await tree.ProbeAsync(queries, exclusion.Operators, token, symbols: exclusion.Symbols).ConfigureAwait(false))
+            {
+                if (ignored.Contains(Convert.ToHexString(key))) continue;
+                if (!host) return key;
+                var source = database.Tree(table, pending, pending.Before);
+                var stored = await source.FindAsync(key, token).ConfigureAwait(false)
+                    ?? throw StorageFormat.Corrupt("exclusion index points to missing row");
+                var row = table.DecodeRow(await source.MaterializeRecordAsync(stored, token).ConfigureAwait(false));
+                if (ExclusionPair(table, index, exclusion, stored, row, record, values, meter, pending.Catalog)) return key;
+            }
+            return null;
         }
         var entry = IndexRecord(table, index, record, values, meter, pending.Catalog)!;
         await foreach (var existing in database.IndexTree(index, pending, pending.Before)

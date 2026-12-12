@@ -35,7 +35,7 @@ final class Reindex {
                 if (only != null && !index.name().equals(only)) { indexes.add(index); continue; }
                 StoredDefinitions.require(index);
                 CollationCompatibility.require(table, environment.meter());
-                ScalarPlan.Resolver resolver = environment.resolver(table.bindings(null), new ScalarPlan.Frame()).persisted();
+                ScalarPlan.Resolver resolver = environment.resolver(table.bindings(null), new ScalarPlan.Frame()).persisted().pinned(index.hostDependencies());
                 List<Engine.IndexKey> keys = new ArrayList<>();
                 for (Engine.IndexKey key : index.keys()) {
                     SqlParser.Expr syntax = key.column() >= 0 ? new SqlParser.Name(List.of(table.columns().get(key.column()).name())) : key.expression();
@@ -45,14 +45,17 @@ final class Reindex {
                     else if (index.kind() == 2) GistIndex.validateType(value.type());
                     else if (!Indexes.keyable(value.type())) throw new SqlException("0A000", "type is not indexable");
                     String collation = CollationDerivation.collatable(value.type()) ? IndexCollations.derive(syntax, table.bindings(null)) : "C";
-                    keys.add(new Engine.IndexKey(key.column(), key.expression(), value.type(), key.descending(), key.nullsFirst(), collation));
+                    GistIndex.Binding opclass = index.kind() == 1 ? GinIndex.binding(value.type()) : index.kind() == 2 ? GistIndex.Binding.current(value.type(), key.opclass() == null ? null : key.opclass().name()) : null;
+                    if (key.opclass() != null && (opclass == null || !opclass.name().equals(key.opclass().name())))
+                        throw new SqlException("42704", "GiST operator class does not exist: " + key.opclass().name());
+                    keys.add(new Engine.IndexKey(key.column(), key.expression(), value.type(), key.descending(), key.nullsFirst(), collation, opclass));
                 }
                 if (index.predicate() != null) {
                     Indexes.validateExpression(index.predicate(), resolver);
                     if (resolver.resolve(index.predicate(), SqlType.BOOLEAN).type() != SqlType.BOOLEAN) throw SqlException.typeMismatch("index predicate must be boolean");
                 }
-                Engine.Index admitted = new Engine.Index(index.name(), keys, index.unique(), index.constraint(), index.predicate(), index.kind(), index.entries(), IndexDependencies.forIndex(index, table, environment), index.gist(), HostDependencies.forIndex(index, table, environment));
-                if (index.kind() != 0 && admitted.timezoneDependencies().present()) throw new SqlException("42P17", "index method cannot persist timezone dependencies");
+                Engine.Index admitted = new Engine.Index(index.name(), keys, index.unique(), index.constraint(), index.predicate(), index.kind(), index.entries(), IndexDependencies.forIndex(index, table, environment), index.gist(), HostDependencies.forIndex(index, table, environment, resolver));
+                if (index.kind() == 1 && admitted.timezoneDependencies().present()) throw new SqlException("42P17", "index method cannot persist timezone dependencies");
                 indexes.add(Indexes.build(admitted, table, new SqlValue[0], environment, database, workMem)); changed = true;
             }
             if (changed) next = next.put(table.withIndexes(indexes));

@@ -4,8 +4,8 @@ internal static class TemporalExpression
 {
     internal static SqlType? Result(string op, SqlType left, SqlType right)
     {
-        if (op is "*" or "/" && left == SqlType.Interval && (right.IsInteger() || right == SqlType.Decimal)) return SqlType.Interval;
-        if (op == "*" && right == SqlType.Interval && (left.IsInteger() || left == SqlType.Decimal)) return SqlType.Interval;
+        if (op is "*" or "/" && left == SqlType.Interval && right.IsNumeric()) return SqlType.Interval;
+        if (op == "*" && right == SqlType.Interval && left.IsNumeric()) return SqlType.Interval;
         if (op is not ("+" or "-")) return null;
         // time.md §6.
         if (left == SqlType.Time && right == SqlType.Time) return op == "-" ? SqlType.Interval : null;
@@ -27,7 +27,7 @@ internal static class TemporalExpression
         {
             var value = left.Type == SqlType.Interval ? left : right;
             var factor = left.Type == SqlType.Interval ? right : left;
-            return SqlValue.Interval(IntervalMath.Scale(value.AsInterval(), factor.Type == SqlType.Decimal ? factor.AsDecimal() : ExactDecimal.FromInt64(factor.AsInteger()), op == "/", factor.Type.IsInteger()));
+            return SqlValue.Interval(IntervalMath.Scale(value.AsInterval(), factor.AsFloat(), op == "/"));
         }
         if (result == SqlType.Date)
         {

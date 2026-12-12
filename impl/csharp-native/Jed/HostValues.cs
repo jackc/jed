@@ -79,14 +79,17 @@ internal static class HostValues
     }
 
     /// <summary>The type's input (host-types.md §2): a jed error as is, any other as 22P02.</summary>
-    internal static SqlValue Input(HostType host, string text)
+    internal static SqlValue Input(HostType host, string text, TemporalContext? context = null)
     {
         try
         {
+            if (host.Codec is { } codec)
+                return (context is null ? Resolve.ParseText(text, codec.Type) : TemporalText.Parse(text, codec.Type, context)).Retag(host.Type);
             var value = host.Class.Kind switch
             {
                 HostClassKind.Varbytes or HostClassKind.Bytes => SqlValue.OwnedBytes(host.BytesInput!(text), host.Type),
                 HostClassKind.Bool => SqlValue.HostInline(host.Type, host.BoolInput!(text) ? 1 : 0),
+                HostClassKind.Float32 or HostClassKind.Float64 => host.FloatValue(host.FloatInput!(text)),
                 _ => SqlValue.HostInline(host.Type, host.IntInput!(text))
             };
             return CheckClass(host, value, host.Class);
@@ -103,10 +106,12 @@ internal static class HostValues
     {
         var host = value.Type.Host!;
         if (value.Misbuilt is not null) return "<misbuilt>";
+        if (host.Codec is { } codec) return value.Retag(codec.Type).ToString();
         return host.Class.Kind switch
         {
             HostClassKind.Varbytes or HostClassKind.Bytes => host.BytesOutput!(value.ByteSpan.ToArray()),
             HostClassKind.Bool => host.BoolOutput!(value.RawInteger != 0),
+            HostClassKind.Float32 or HostClassKind.Float64 => host.FloatOutput!(HostCarrier.Of(value).AsFloat()),
             _ => host.IntOutput!(value.RawInteger)
         };
     }
@@ -122,27 +127,30 @@ internal static class HostCarrier
         HostClassKind.Bool => SqlType.Boolean,
         HostClassKind.Int16 => SqlType.I16,
         HostClassKind.Int32 => SqlType.I32,
+        HostClassKind.Float32 => SqlType.F32,
+        HostClassKind.Float64 => SqlType.F64,
+        HostClassKind.Decimal => SqlType.Decimal,
+        HostClassKind.Interval => SqlType.Interval,
+        HostClassKind.Jsonb => SqlType.Jsonb,
         _ => SqlType.I64
     };
     internal static int Width(HostClass hostClass) => hostClass.Kind switch
     {
         HostClassKind.Varbytes => 0, HostClassKind.Bytes => hostClass.Width, HostClassKind.Bool => 1,
-        HostClassKind.Int16 => 2, HostClassKind.Int32 => 4, _ => 8
+        HostClassKind.Int16 => 2, HostClassKind.Int32 or HostClassKind.Float32 => 4,
+        HostClassKind.Decimal or HostClassKind.Jsonb => 0, HostClassKind.Interval => 16, _ => 8
     };
-    internal static SqlValue Of(SqlValue value, HostClass hostClass) => value.IsNull ? SqlValue.Null(Type(hostClass)) : hostClass.Kind switch
-    {
-        HostClassKind.Varbytes => SqlValue.OwnedBytes(value.ByteSpan.ToArray()),
-        HostClassKind.Bytes => SqlValue.OwnedBytes(value.ByteSpan.ToArray(), SqlType.Uuid),
-        HostClassKind.Bool => SqlValue.Boolean(value.RawInteger != 0),
-        _ => SqlValue.Integer(value.RawInteger, Type(hostClass))
-    };
+    internal static SqlValue Of(SqlValue value, HostClass hostClass) => value.Retag(Type(hostClass));
     internal static SqlValue Of(SqlValue value) => Of(value, value.Type.Host!.Class);
-    internal static SqlValue Back(HostType host, SqlValue carrier) => carrier.IsNull ? SqlValue.Null(host.Type) : host.Class.Kind switch
+    internal static SqlValue Back(HostType host, SqlValue carrier)
     {
-        HostClassKind.Varbytes or HostClassKind.Bytes => SqlValue.OwnedBytes(carrier.ByteSpan.ToArray(), host.Type),
-        HostClassKind.Bool => SqlValue.HostInline(host.Type, carrier.AsBoolean() ? 1 : 0),
-        _ => SqlValue.HostInline(host.Type, carrier.AsInteger())
-    };
+        if (!carrier.IsNull && host.StoredRange is { } valid && !valid(carrier.RawInteger))
+            throw StorageFormat.Corrupt($"stored value out of range for type {host.Name}");
+        return carrier.Retag(host.Type);
+    }
+    internal static TypeSpec StorageSpec(TypeSpec spec) => spec.Type.Host is { NumericStorage: true } && spec.Typmod is { } typmod
+        ? new(SqlType.Decimal, typmod >> 16, unchecked((short)typmod))
+        : new(Type(UseClass(spec)));
     /// <summary>A use's class from its spec (host-types.md §8): rule(typmod) or the registered class.</summary>
     internal static HostClass UseClass(TypeSpec spec) => HostTypmods.UseClass(spec.Type.Host!, spec.Typmod);
 }

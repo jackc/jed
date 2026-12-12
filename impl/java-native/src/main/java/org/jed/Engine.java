@@ -42,7 +42,8 @@ final class Engine {
         Check(String name, SqlParser.StoredExpression expression) { this(name, expression, List.of()); }
         Check { hostDependencies = List.copyOf(hostDependencies); }
     }
-    record IndexKey(int column, SqlParser.StoredExpression expression, SqlType type, boolean descending, boolean nullsFirst, String collation) {
+    record IndexKey(int column, SqlParser.StoredExpression expression, SqlType type, boolean descending, boolean nullsFirst, String collation, GistIndex.Binding opclass) {
+        IndexKey(int column, SqlParser.StoredExpression expression, SqlType type, boolean descending, boolean nullsFirst, String collation) { this(column, expression, type, descending, nullsFirst, collation, null); }
         IndexKey(int column, SqlParser.StoredExpression expression, SqlType type, boolean descending, boolean nullsFirst) { this(column, expression, type, descending, nullsFirst, "C"); }
     }
     record Index(String name, List<IndexKey> keys, boolean unique, boolean constraint, SqlParser.StoredExpression predicate, int kind, PersistentTree entries, IndexDependencies.TimeZones timezoneDependencies, GistTree gist, List<HostDependencies.Dependency> hostDependencies) {
@@ -52,7 +53,7 @@ final class Engine {
         Index { keys = List.copyOf(keys); hostDependencies = List.copyOf(hostDependencies); }
         Index changed(PersistentTree tree) {
             GistTree replacement = gist;
-            if (kind == 2 && tree != entries) try { replacement = GistTree.build(keys.stream().map(IndexKey::type).toList(), tree, gist); }
+            if (kind == 2 && tree != entries) try { replacement = GistTree.build(keys, tree, gist); }
             catch (IOException failure) { throw storageError(failure); }
             return new Index(name, keys, unique, constraint, predicate, kind, tree, timezoneDependencies, replacement, hostDependencies);
         }
@@ -149,11 +150,15 @@ final class Engine {
     record Sequence(String name, long increment, long minimum, long maximum, long start, long cache, long last,
                     boolean cycle, boolean called, String owner, int ownerColumn) {}
     record CollationReference(String name, String unicodeVersion, String cldrVersion, String description, boolean isDefault) {}
-    record Snapshot(Map<String, Table> tables, Map<String, SqlType> types, Map<String, View> views, Map<String, Sequence> sequences, long version, Map<String, CollationReference> collations, Map<String, Snapshot> domains, Map<String, String> tempActions) {
+    record Snapshot(Map<String, Table> tables, Map<String, SqlType> types, Map<String, View> views, Map<String, Sequence> sequences, long version, Map<String, CollationReference> collations, Map<String, Snapshot> domains, Map<String, String> tempActions, List<RoutineCatalog.Definition> routines) {
+        Snapshot(Map<String, Table> tables, Map<String, SqlType> types, Map<String, View> views, Map<String, Sequence> sequences, long version, Map<String, CollationReference> collations, Map<String, Snapshot> domains, Map<String, String> tempActions) { this(tables, types, views, sequences, version, collations, domains, tempActions, List.of()); }
+        Snapshot withRoutines(List<RoutineCatalog.Definition> value) {
+            return new Snapshot(tables, types, views, sequences, version, collations, domains, tempActions, value);
+        }
         Snapshot(Map<String, Table> tables, Map<String, SqlType> types, Map<String, View> views, Map<String, Sequence> sequences, long version, Map<String, CollationReference> collations, Map<String, Snapshot> domains) { this(tables, types, views, sequences, version, collations, domains, Map.of()); }
         Snapshot(Map<String, Table> tables, Map<String, SqlType> types, Map<String, View> views, Map<String, Sequence> sequences, long version, Map<String, CollationReference> collations) { this(tables, types, views, sequences, version, collations, Map.of()); }
         Snapshot(Map<String, Table> tables, Map<String, SqlType> types, Map<String, View> views, Map<String, Sequence> sequences, long version) { this(tables, types, views, sequences, version, Map.of()); }
-        Snapshot { tempActions = Map.copyOf(tempActions); domains = java.util.Collections.unmodifiableMap(new TreeMap<>(domains)); collations = java.util.Collections.unmodifiableMap(new TreeMap<>(collations)); tables = java.util.Collections.unmodifiableMap(new TreeMap<>(tables)); types = java.util.Collections.unmodifiableMap(new TreeMap<>(types)); views = java.util.Collections.unmodifiableMap(new TreeMap<>(views)); sequences = java.util.Collections.unmodifiableMap(new TreeMap<>(sequences)); }
+        Snapshot { routines = List.copyOf(routines); tempActions = Map.copyOf(tempActions); domains = java.util.Collections.unmodifiableMap(new TreeMap<>(domains)); collations = java.util.Collections.unmodifiableMap(new TreeMap<>(collations)); tables = java.util.Collections.unmodifiableMap(new TreeMap<>(tables)); types = java.util.Collections.unmodifiableMap(new TreeMap<>(types)); views = java.util.Collections.unmodifiableMap(new TreeMap<>(views)); sequences = java.util.Collections.unmodifiableMap(new TreeMap<>(sequences)); }
         Snapshot(Map<String, Table> tables, Map<String, SqlType> types, Map<String, View> views, long version) { this(tables, types, views, Map.of(), version); }
         Snapshot(Map<String, Table> tables, Map<String, SqlType> types, long version) { this(tables, types, Map.of(), version); }
         Snapshot(Map<String, Table> tables, long version) { this(tables, Map.of(), version); }
@@ -167,17 +172,17 @@ final class Engine {
         Snapshot withDomains(Map<String, Snapshot> values) {
             if (values.isEmpty()) return withoutDomains();
             var combined = new TreeMap<>(values); combined.put("main", withoutDomains());
-            return new Snapshot(tables, types, views, sequences, version, collations, combined, tempActions);
+            return new Snapshot(tables, types, views, sequences, version, collations, combined, tempActions, routines);
         }
         Snapshot withDomain(String name, Snapshot value) {
             value = value.withoutDomains();
             if (name.equals("main")) return domains.isEmpty() ? value : value.withDomains(domains);
             var combined = new TreeMap<>(domains); combined.put("main", withoutDomains()); combined.put(name, value);
-            return new Snapshot(tables, types, views, sequences, version, collations, combined, tempActions);
+            return new Snapshot(tables, types, views, sequences, version, collations, combined, tempActions, routines);
         }
-        private Snapshot mainChanged(Snapshot value) { value = value.withTempActions(tempActions); return domains.isEmpty() ? value : value.withDomains(domains); }
+        private Snapshot mainChanged(Snapshot value) { value = value.withRoutines(routines).withTempActions(tempActions); return domains.isEmpty() ? value : value.withDomains(domains); }
         Snapshot withTempActions(Map<String, String> actions) {
-            Snapshot value = new Snapshot(tables, types, views, sequences, version, collations, Map.of(), actions);
+            Snapshot value = new Snapshot(tables, types, views, sequences, version, collations, Map.of(), actions, routines);
             return domains.isEmpty() ? value : value.withDomains(domains);
         }
         Snapshot withTempAction(String name, String action) { var next = new TreeMap<>(tempActions); next.put(name, action); return withTempActions(next); }
@@ -259,6 +264,7 @@ final class Engine {
             environment = new QueryEnvironment((query, scope) -> read(query, snapshot, args, scope), args, meter);
             environment.readRoot = snapshot;
             environment.namedTypes(snapshot.types());
+            meter.routines = snapshot.routines();
             meter.collations(snapshot.collations());
             environment.sequences(new Sequences(snapshot, sequenceHistory));
             session.privileges().check(statement, snapshot, environment);
@@ -301,8 +307,9 @@ final class Engine {
             Snapshot snapshot = explicit ? working : database.snapshot(session);
             try (QueryEnvironment environment = new QueryEnvironment((query, scope) -> read(query, snapshot, args, scope), args, meter)) {
                 environment.readRoot = snapshot;
-            environment.namedTypes(snapshot.types());
-            meter.collations(snapshot.collations()); environment.sequences(new Sequences(snapshot, sequenceHistory));
+                environment.namedTypes(snapshot.types());
+                meter.routines = snapshot.routines();
+                meter.collations(snapshot.collations()); environment.sequences(new Sequences(snapshot, sequenceHistory));
                 result = collectResult(read(statement, snapshot, args, environment), meter);
                 Snapshot changed = environment.sequences().apply(snapshot);
                 if (explicit) working = changed; else if (changed != snapshot) database.publish(session, snapshot, TempTables.applyCommit(changed));
@@ -349,7 +356,9 @@ final class Engine {
             if (route.statement() instanceof SqlParser.DropType drop && snapshot.domains().containsKey("temp"))
                 for (SqlParser.Name type : drop.names()) if (snapshot.domain("temp").tables().values().stream().anyMatch(table -> table.columns().stream().anyMatch(column -> dependsOn(column.declaredType(), name(type))))) throw new SqlException("2BP01", "type has temporary dependent columns");
             Snapshot original = local;
-            boolean includeTempViews = route.domain().equals("main") && (statement instanceof SqlParser.DropTable || statement instanceof SqlParser.DropView || statement instanceof SqlParser.DropSequence || statement instanceof SqlParser.AlterTable || statement instanceof SqlParser.AlterSequence);
+            boolean includeTempViews = route.domain().equals("main") && (statement instanceof SqlParser.DropTable
+                || statement instanceof SqlParser.DropView || statement instanceof SqlParser.DropSequence || statement instanceof SqlParser.AlterTable
+                || statement instanceof SqlParser.AlterSequence || statement instanceof SqlParser.DropFunction || statement instanceof SqlParser.RenameFunction);
             java.util.Set<String> temporaryViews = includeTempViews ? snapshot.domain("temp").views().keySet() : java.util.Set.of();
             if (!temporaryViews.isEmpty()) {
                 var visible = new TreeMap<>(local.views()); visible.putAll(snapshot.domain("temp").views()); local = local.withViews(visible);
@@ -423,6 +432,9 @@ final class Engine {
                 changed = Reindex.run(command, snapshot, environment, storageDatabase(), session.workMem());
             }
             else if (statement instanceof SqlParser.AlterTable alter) changed = alter(alter, snapshot, args, environment);
+            else if (statement instanceof SqlParser.CreateFunction create) changed = SqlFunctions.create(create, snapshot, environment);
+            else if (statement instanceof SqlParser.DropFunction drop) changed = SqlFunctions.drop(drop, snapshot, environment, this);
+            else if (statement instanceof SqlParser.RenameFunction rename) changed = SqlFunctions.rename(rename, snapshot, environment);
             else if (statement instanceof SqlParser.CreateType create) changed = createType(create, snapshot, environment);
             else if (statement instanceof SqlParser.DropType drop) changed = DomainDdl.withTemp(ddlTemp, () -> DomainDdl.drop(drop.names(), drop.ifExists(), drop.cascade(), false, snapshot, this));
             else if (statement instanceof SqlParser.CreateEnum create) changed = EnumDdl.create(create, snapshot);
@@ -659,7 +671,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         for (Column column : columns) if (column.isVirtual()) GeneratedColumns.checkVirtualType(column.name(), column.declaredType());
         if (!addingColumn) {
             Table shape = new Table(name, columns, new int[0], List.of(), PersistentTree.empty(storageDatabase().pageSize(), new TableLeafCodec(columns.stream().map(Column::type).toList(), new int[0]), storageDatabase().pageCodec()), 0);
-            for (int c = 0; c < columns.size(); c++) if (columns.get(c).isGenerated()) GeneratedColumns.admit(shape, c, environment);
+            for (int c = 0; c < columns.size(); c++) if (columns.get(c).isGenerated()) columns.set(c, GeneratedColumns.admit(shape, c, environment));
         }
         for (SqlParser.Constraint constraint : constraints) if (constraint.kind().equals("foreign_key")) GeneratedColumns.checkForeignKey(columns, constraint.columns(), constraint.onDelete(), constraint.onUpdate());
         for (SqlParser.Constraint constraint : constraints) checkVirtualConstraint(columns, constraint);
@@ -773,8 +785,9 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             ScalarPlan.Resolver resolver = environment.resolver(table.bindings(null), frame);
             for (Check check : checks) {
                 StoredDefinitions.require(check.expression(), "check constraint \"" + check.name() + "\" of table \"" + table.name() + "\"");
+                resolver.pinned(check.hostDependencies());
                 expressions.add(resolver.resolve(ConstantFolding.stored(check.expression(), environment), SqlType.BOOLEAN));
-                HostDependencies.require(check.hostDependencies(), environment.meter().environment());
+                HostDependencies.require(check.hostDependencies(), environment.meter());
                 if (!HostDependencies.collect(check.expression(), resolver, false).equals(check.hostDependencies())) throw new SqlException("XX002", "host dependency changed for check constraint " + check.name());
             }
             virtualNotNull = new ScalarPlan.Expression[table.columns().size()];
@@ -904,7 +917,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                         throw unsupported("SET EXPRESSION on a column a foreign key references");
                     columns.set(index, old.withGenerated((SqlParser.StoredExpression) action.expression()));
                     Table shape = new Table(table.name(), columns, table.primaryKey(), table.unique(), table.rows(), table.nextRowId(), table.checks(), table.indexes(), table.foreignKeys(), table.exclusions(), table.statistics());
-                    GeneratedColumns.admit(shape, index, environment);
+                    columns.set(index, GeneratedColumns.admit(shape, index, environment));
                     if (old.isVirtual()) { table = shape; validateRows |= old.notNull(); continue; }
                     ScalarPlan.Frame generationFrame = new ScalarPlan.Frame();
                     ScalarPlan.Expression generation = assignment(environment.resolver(shape.rawBindings(null), generationFrame), columns.get(index).generated(), old.type());
@@ -975,7 +988,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     addingColumn = true;
                     try { declarationState = create(declaration, snapshot.drop(name), args, environment); } finally { addingColumn = false; }
                     Table added = declarationState.tables().get(name);
-                    snapshot = new Snapshot(snapshot.tables(), snapshot.types(), snapshot.views(), snapshot.sequences(), snapshot.version(), declarationState.collations());
+                    snapshot = new Snapshot(snapshot.tables(), snapshot.types(), snapshot.views(), snapshot.sequences(), snapshot.version(), declarationState.collations()).withRoutines(snapshot.routines());
                     for (Sequence sequence : declarationState.sequences().values()) if (!snapshot.sequences().containsKey(sequence.name())) {
                         Sequence owned = new Sequence(sequence.name(), sequence.increment(), sequence.minimum(), sequence.maximum(), sequence.start(), sequence.cache(), sequence.last(), sequence.cycle(), sequence.called(), name, columns.size());
                         snapshot = snapshot.putSequence(owned); environment.sequences().install(mutationDomain, owned);
@@ -984,7 +997,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     Table before = table;
                     if (column.isGenerated()) {
                         Table shape = new Table(table.name(), columns, table.primaryKey(), table.unique(), table.rows(), table.nextRowId());
-                        GeneratedColumns.admit(shape, columns.size() - 1, environment);
+                        columns.set(columns.size() - 1, GeneratedColumns.admit(shape, columns.size() - 1, environment));
                     }
                     addedColumns.add(column.name());
                     int[] primary = table.primaryKey();
@@ -1096,9 +1109,31 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     }
                     ScalarPlan.Frame frame = new ScalarPlan.Frame(); ScalarPlan.Resolver resolver = environment.resolver(table.bindings(null), frame);
                     SqlParser.Expr input = action.expression() == null ? new SqlParser.Name(List.of(old.name())) : action.expression();
-                    ScalarPlan.Expression conversion = old.isVirtual() ? ScalarPlan.constant(SqlValue.nullValue(type)) : resolver.resolve(new SqlParser.Cast(input, action.type()), type);
+                    SqlType element = type.kind() == SqlType.Kind.ARRAY ? type.element() : type;
+                    boolean assignLength = action.expression() == null && !type.hasDomain() && element.isString() && element.maxLength() >= 0;
+                    ScalarPlan.Expression conversion;
+                    if (old.isVirtual()) conversion = ScalarPlan.constant(SqlValue.nullValue(type));
+                    else if (assignLength) {
+                        // alter.md §3.3: convert the base first, then charge one
+                        // length check for the whole scalar or array value.
+                        var base = type.withoutModifiers();
+                        var bare = new SqlParser.TypeName(element.kind() == SqlType.Kind.BPCHAR ? "bpchar" : "text",
+                            -1, -1, action.type().dimensions());
+                        var source = old.type().withoutModifiers().equals(base) ? resolver.resolve(input, null)
+                            : resolver.resolve(new SqlParser.Cast(input, bare), base);
+                        conversion = new ScalarPlan.Expression(type, meter -> {
+                            var value = source.run(meter);
+                            meter.operation();
+                            return SqlCasts.assign(value, type, meter);
+                        });
+                    } else conversion = resolver.resolve(new SqlParser.Cast(input, action.type()), type);
                     SqlParser.Expr defaultExpression = old.defaultValue();
-                    if (defaultExpression instanceof SqlParser.StoredValue value && type.hasDomain()) {
+                    if (assignLength && defaultExpression != null) {
+                        // Keep the unbounded default until the row is inserted.
+                        if (defaultExpression instanceof SqlParser.StoredValue value && !value.value().isNull())
+                            defaultExpression = CatalogCodec.storedExpression(TextQuotes.literal(SqlCasts.cast(value.value(), SqlType.TEXT).asText()), "default");
+                        assignment(environment.resolver(), defaultExpression, type);
+                    } else if (defaultExpression instanceof SqlParser.StoredValue value && type.hasDomain()) {
                         // A domain column's default is an expression (format.md), checked when applied, not here (domain.md §4).
                         SqlValue converted = SqlCasts.cast(value.value(), type.erased());
                         String text = converted.isNull() ? "NULL" : converted.type().isNumeric() || converted.type() == SqlType.BOOLEAN ? converted.toString() : "'" + SqlCasts.cast(converted, SqlType.TEXT).asText().replace("'", "''") + "'";
@@ -2499,8 +2534,11 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             throw SqlException.typeMismatch("text literal cannot be assigned to " + target);
         ScalarPlan.Expression source = unwrapped instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING && target.isFloat()
             ? ScalarPlan.constant(SqlCasts.literal(literal.text(), target, null)) : resolver.resolve(syntax, context);
+        if (source.type().isInteger() && target.isInteger() && unwrapped instanceof SqlParser.Literal)
+            source = ScalarPlan.constant(SqlCasts.cast(source.run(null), target));
         if (target.isComposite() && source.type().kind() == SqlType.Kind.RECORD) throw CompositeValues.cannotCast();
         if (target.kind() == SqlType.Kind.ARRAY && source.type().kind() == SqlType.Kind.ARRAY && !sameElement(source.type().element(), target.element()) && !(bpcharArray && source.type().element().isString())
+                && !(target.element().isInteger() && source.type().element().isInteger() || target.element().isFloat() && source.type().element().isNumeric())
             || target.kind() == SqlType.Kind.RANGE && source.type().kind() == SqlType.Kind.RANGE && !source.type().equals(target)) throw SqlException.typeMismatch("array assignment requires the same element type");
         if ((source.type().kind() == SqlType.Kind.HOST || target.kind() == SqlType.Kind.HOST) && source.type() != SqlType.UNKNOWN && !HostCasts.base(source.type()).equals(HostCasts.base(target))) {
             // host-types.md §5.2: a host assignment needs a registered assignment (or implicit) cast, or a string source's I/O.
@@ -2508,7 +2546,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             if (!registered && !(target.kind() == SqlType.Kind.HOST && source.type().isString())) throw SqlException.typeMismatch("cannot assign " + source.type() + " to " + target);
         } else if (source.type() != SqlType.UNKNOWN && !source.type().equals(target) && !registeredAssignment(resolver, source.type(), target) && !(source.type().isInteger() && target.isInteger())
                 && !(source.type().isInteger() && target.kind() == SqlType.Kind.DECIMAL)
-                && !(source.type() == SqlType.F32 && target == SqlType.F64)
+                && !(source.type().isNumeric() && target.isFloat())
                 && !(source.type() == SqlType.JSONB && target == SqlType.JSON)
                 && !(source.type().isString() && target.isString())
                 && source.type().kind() != target.kind()) throw SqlException.typeMismatch("cannot assign " + source.type() + " to " + target);
@@ -2518,9 +2556,8 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             SqlValue value = assigned.run(meter);
             if (!value.isNull() && !bpcharArray && target.kind() == SqlType.Kind.ARRAY && value.type().kind() == SqlType.Kind.ARRAY && !value.type().equals(target)) {
                 // An array typmod coerces every element as the scalar assignment would (array.md §13).
-                if (target.element().kind() == SqlType.Kind.TEXT && target.element().maxLength() >= 0)
-                    for (SqlValue element : value.asArray().elements()) if (!element.isNull()) varcharAssignment(element.asText(), target.element());
-                if (target.element().kind() == SqlType.Kind.HOST) return SqlCasts.assign(value, target, meter);
+                if (target.element().kind() == SqlType.Kind.HOST || target.element().kind() == SqlType.Kind.TEXT && target.element().maxLength() >= 0)
+                    return SqlCasts.assign(value, target, meter);
                 return SqlCasts.cast(value, target, meter);
             }
             if (!value.isNull() && target.kind() == SqlType.Kind.TEXT && target.maxLength() >= 0) {
@@ -2548,12 +2585,6 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         if (source.equals(target)) return true;
         if (source.kind() == SqlType.Kind.HOST && target.kind() == SqlType.Kind.HOST) return source.hostType().equals(target.hostType());
         return source.kind() == target.kind() && switch (source.kind()) { case DECIMAL, TEXT, TIMESTAMP, TIMESTAMPTZ, INTERVAL -> true; default -> false; };
-    }
-    /** A varchar(n) assignment: 22001 unless every excess code point is a space. */
-    private static void varcharAssignment(String text, SqlType target) {
-        if (SqlText.length(text) <= target.maxLength()) return;
-        int cut = text.offsetByCodePoints(0, target.maxLength());
-        for (int i = cut; i < text.length(); i++) if (text.charAt(i) != ' ') throw new SqlException("22001", "value too long for " + target);
     }
     static SqlParser.Expr defaultOf(Column column) {
         if (column.defaultValue != null) return column.defaultValue;

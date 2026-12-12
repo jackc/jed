@@ -43,7 +43,7 @@ internal static class ScratchValues
             case SqlKind.Bpchar: return SqlValue.Bpchar(WireReader.Utf8(Blob(ref reader)));
             case SqlKind.Bytea: return SqlValue.Bytes(Blob(ref reader));
             case SqlKind.Json: return SqlValue.StoredJson(WireReader.Utf8(Blob(ref reader)));
-            case SqlKind.Jsonpath: return SqlValue.Jsonpath(SqlJsonPath.Parse(WireReader.Utf8(Blob(ref reader))));
+            case SqlKind.Jsonpath: return SqlValue.Jsonpath(SqlJsonPath.FromStorage(Blob(ref reader)));
             case SqlKind.Array:
                 var rank = reader.Byte(); var count = checked((int)reader.U32());
                 var dimensions = new int[rank]; var bounds = new int[rank];

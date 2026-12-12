@@ -435,7 +435,7 @@ module JedNative
           if prior && (prior[:tree_profile] || prior[:gist_profile]) && plan.remap == (@meta[:remap] || {})
             index[:tree_profile], index[:gist_profile] = prior.values_at(:tree_profile, :gist_profile)
           elsif index[:kind] == 'gist'
-            operations = index[:cols].all? { |column| column.is_a?(Integer) } ? reader.gist_opclasses_for(entry, index) : nil
+            operations = reader.gist_opclasses_for(entry, index)
             index[:gist_profile] = if gist_trees[entry[:name]].key?(index[:name])
               plan.published_gist(gist_trees[entry[:name]][index[:name]], operations)
             else
@@ -490,7 +490,7 @@ module JedNative
     def build(snapshot, start_page: FileFormat::ROOT_PAGE)
       @codec.build_pages(snapshot[:types] || [], snapshot[:sequences] || [],
                          snapshot[:tables] || [], @page_size, snapshot[:collations] || [],
-                         start_page: start_page, views: snapshot[:views] || [])
+                         start_page: start_page, definitions: snapshot.fetch(:definitions, []), views: snapshot[:views] || [])
     rescue NotImplementedError => error
       raise Error.new("0A000", error.message)
     rescue Error

@@ -124,8 +124,8 @@ class NativeCorpus
   ROOT = File.expand_path('../../..', __dir__)
   DIAGNOSTIC_BYTES = 64 * 1024
   FAILURE_DETAIL_BYTES = 4 * 1024 * 1024
-  SUPPORTED = %w[load-extension format set requires names types cost max_cost params max_scalar_bytes max_sql_length lifetime_max_cost clock clock_advance seed attach timezone load-timezone load-collation collation unicode allow_ddl allow_temp_ddl default_privileges grant revoke max_query_memory_bytes fixture upgrade-collations work_mem max_storage_bytes max_temp_storage_bytes].freeze
-  DIRECTIVES = %w[load-extension requires names types cost max_cost format fixture params clock clock_advance seed timezone collation unicode attach lifetime_max_cost max_query_memory_bytes max_scalar_bytes max_sql_length max_storage_bytes max_temp_storage_bytes work_mem allow_ddl allow_temp_ddl default_privileges grant revoke set load-collation load-timezone upgrade-collations].freeze
+  SUPPORTED = %w[load-extension format set requires names types cost max_cost params max_scalar_bytes max_sql_length lifetime_max_cost clock clock_advance seed attach timezone load-timezone load-collation collation unicode allow_ddl allow_temp_ddl allow_host_kernels default_privileges grant revoke max_query_memory_bytes fixture upgrade-collations work_mem max_storage_bytes max_temp_storage_bytes].freeze
+  DIRECTIVES = %w[load-extension requires names types cost max_cost format fixture params clock clock_advance seed timezone collation unicode attach lifetime_max_cost max_query_memory_bytes max_scalar_bytes max_sql_length max_storage_bytes max_temp_storage_bytes work_mem allow_ddl allow_temp_ddl allow_host_kernels default_privileges grant revoke set load-collation load-timezone upgrade-collations].freeze
   attr_reader :summary
 
   # The corpus's encrypted mode (spec/design/conformance.md §3; JED_CONFORMANCE_ENCRYPTED=1 or
@@ -307,7 +307,7 @@ class NativeCorpus
         db.set_max_storage_bytes(bytes, name)
         next
       end
-      if (match = /^#\s*(set|names|types|cost|max_cost|params|work_mem|max_temp_storage_bytes|max_query_memory_bytes|max_scalar_bytes|max_sql_length|lifetime_max_cost|clock|clock_advance|seed|timezone|allow_ddl|allow_temp_ddl|default_privileges|grant|revoke):\s*(.*)$/.match(line))
+      if (match = /^#\s*(set|names|types|cost|max_cost|params|work_mem|max_temp_storage_bytes|max_query_memory_bytes|max_scalar_bytes|max_sql_length|lifetime_max_cost|clock|clock_advance|seed|timezone|allow_ddl|allow_temp_ddl|allow_host_kernels|default_privileges|grant|revoke):\s*(.*)$/.match(line))
         if %w[grant revoke].include?(match[1])
           (pending[match[1]] ||= []) << match[2]
         else
@@ -357,6 +357,7 @@ class NativeCorpus
         db.max_query_memory_bytes = pending.fetch('max_query_memory_bytes', '0').to_i
         db.max_temp_storage_bytes = pending.fetch('max_temp_storage_bytes', '0').to_i
         db.work_mem = pending.fetch('work_mem', ENV.fetch('JED_NATIVE_WORK_MEM', JedNative::WorkMemory::DEFAULT_WORK_MEM.to_s)).to_i
+        db.engine.allow_host_kernels = pending.fetch('allow_host_kernels', 'on') == 'on'
         db.engine.allow_ddl = pending.fetch('allow_ddl', 'on') == 'on'
         db.engine.allow_temp_ddl = pending.key?('allow_temp_ddl') ? pending['allow_temp_ddl'] == 'on' : nil
         db.engine.default_privileges = pending.fetch('default_privileges', 'ALL')

@@ -1002,8 +1002,10 @@ source = do
           if fp
             then do
               when (length tbl /= 1) $ syntax "table-function name must be unqualified"
-              e <- take' ")"
-              args <- if e then pure [] else functionArgs False <* expect ")"
+              star <- take' "*"
+              args <- if star then expect ")" >> pure [] else do
+                e <- take' ")"
+                if e then pure [] else functionArgs False <* expect ")"
               asKw <- take' "as"
               po2 <- is "("
               alias <-
@@ -1030,7 +1032,7 @@ source = do
                     r <- loop [] [] c
                     expect ")"
                     pure r
-              pure (FFunction (FuncCall (head tbl) args False False [] Nothing False) alias cols defs lateral)
+              pure (FFunction (FuncCall (head tbl) args False star [] Nothing False) alias cols defs lateral)
             else do
               when lateral $ syntax "LATERAL requires a query or table function"
               nameEnd <- getAt
@@ -2339,11 +2341,11 @@ precedenceTable =
     [("or", 10), ("and", 20)]
       ++ [(o, 35) | o <- ["=", "<>", "!=", "<", ">", "<=", ">=", "is", "in", "between", "similar", "like", "ilike", "~", "~*", "!~", "!~*"]]
       ++ [(o, 37) | o <- ["||", "@>", "<@", "&&", "<<", ">>", "<<=", ">>=", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"]]
-      ++ [("+", 40), ("-", 40), ("*", 50), ("/", 50), ("%", 50)]
+      ++ [("+", 40), ("-", 40), ("*", 50), ("/", 50), ("%", 50), ("^", 52)]
 
 precedenceOf :: Token -> Int
 precedenceOf t
-  | tKind t == TWord || tKind t == TSym = M.findWithDefault (-1) (tText t) precedenceTable
+  | tKind t == TWord || tKind t == TSym = M.findWithDefault (if isGenericOp t then 37 else -1) (tText t) precedenceTable
   | otherwise = -1
 
 isComparison :: String -> Bool
@@ -2372,7 +2374,7 @@ exprBody minimum' stopSimilar = do
   let step p counts = do
         let kept = [(q, c) | (q, c) <- counts, q <= p]
             counts'
-              | p `elem` [10, 20, 37, 40, 50, 55, 80] = case lookup p kept of
+              | p `elem` [10, 20, 37, 40, 50, 52, 55, 80] = case lookup p kept of
                   Just c -> (p, c + 1) : [x | x@(q, _) <- kept, q /= p]
                   Nothing -> (p, 1) : kept
               | otherwise = kept
@@ -2636,6 +2638,7 @@ primaryWord t = do
                 then Lit k (if "-" `isPrefixOf` txt then drop 1 txt else '-' : txt)
                 else Lit k txt
           _ -> pure (Unary (tText t) operand)
+    | isGenericOp t -> advance >> (Unary (tText t) <$> expression 38)
     | word "not" -> advance >> (Unary "not" <$> expression 30)
     | word "cast" && p1 -> do
         _ <- advance >> advance
@@ -2827,7 +2830,7 @@ functionCall name bare = do
       order' <-
         if within
           then do
-            when (distinct || star || not (null order)) $ syntax "syntax error: invalid WITHIN GROUP aggregate syntax"
+            when (distinct || not (null order)) $ syntax "syntax error: invalid WITHIN GROUP aggregate syntax"
             expect "group"
             expect "("
             expect "order"
@@ -3001,16 +3004,26 @@ typeName = do
       else pure n1
   let ty0 = if n2 == "$char" then TypeName "bpchar" (if prec == -1 then 1 else prec) scale 0 0 mods else TypeName n2 prec scale 0 0 mods
   ty1 <- if n2 == "interval" then intervalQualifier ty0 else pure ty0
-  let dims acc = do
+  let arrayBound = do
+        tok <- peek
+        unless (tKind tok == TInteger && (read (tText tok) :: Integer) <= 2147483647) $
+          syntax "syntax error: invalid array bound"
+        () <$ advance
+      dims acc = do
         b <- take' "["
         if not b
           then pure acc
           else do
             e <- is "]"
-            unless e (() <$ typeNumber)
+            unless e arrayBound
             expect "]"
             dims (acc + 1)
-  d <- dims 0
+  standard <- take' "array"
+  d <- if standard then do
+      sized <- take' "["
+      when sized (arrayBound >> expect "]")
+      pure 1
+    else dims 0
   pure ty1 {tnDims = d}
 
 -- | The thirteen SQL interval qualifiers, in datetime_units.toml order (codes 1..13).

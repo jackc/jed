@@ -206,7 +206,7 @@ final class Encoding {
                 case INTERVAL -> SqlValue.ofInterval(type, new SqlInterval((int) in.unsigned(4), (int) in.unsigned(4), in.unsigned(8)));
                 case F32 -> SqlValue.ofFloat(type, Float.intBitsToFloat((int) in.unsigned(4)));
                 case F64 -> SqlValue.ofFloat(type, Double.longBitsToDouble(in.unsigned(8)));
-                case JSONPATH -> SqlValue.ofJsonPath(JsonPath.compile(SqlText.decode(in.sized())));
+                case JSONPATH -> SqlValue.ofJsonPath(JsonPath.stored(in.sized()));
                 case JSON -> SqlValue.ofJson(SqlText.decode(in.sized()));
                 case JSONB -> SqlValue.ofJsonb(JsonCodec.read(in, 0));
                 case RANGE -> {

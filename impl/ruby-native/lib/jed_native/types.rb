@@ -271,21 +271,27 @@ module JedNative
     def +(other) = self.class.new(@months + other.months, @days + other.days, @micros + other.micros)
     def -@ = self.class.new(-@months, -@days, -@micros)
     def -(other) = self.class.new(@months - other.months, @days - other.days, @micros - other.micros)
-    def *(factor)
-      factor = factor.is_a?(Rational) ? factor : Decimal.parse(factor).to_r
-      months = @months * factor
-      whole_months = months.to_i
-      whole_days = (@days * factor).to_i
-      month_days = ((months - whole_months) * 30 * 1_000_000).round(half: :even).to_r / 1_000_000
-      remainder = ((@days * factor - whole_days + month_days - month_days.to_i) * TimestampValue::DAY).round(half: :even)
-      whole_days += month_days.to_i
-      if remainder.abs >= TimestampValue::DAY
-        carry = Rational(remainder, TimestampValue::DAY).to_i
-        whole_days += carry
-        remainder -= carry * TimestampValue::DAY
-      end
-      micros = (@micros * factor + remainder).round(half: :even)
-      self.class.new(whole_months, whole_days, micros)
+    def *(factor) = scale(factor.to_f, false)
+
+    # PostgreSQL interval_mul / interval_div (interval.md §5). Each field
+    # divides independently. The two TSROUND operations use ties to even.
+    def scale(factor, divide)
+      raise Error.new('22012', 'division by zero') if divide && factor.zero?
+      raise Error.new('22008', 'interval out of range') if factor.nan? || !divide && factor.infinite?
+      months = divide ? @months / factor : @months * factor
+      days = divide ? @days / factor : @days * factor
+      micros = divide ? @micros / factor : @micros * factor
+      raise Error.new('22008', 'interval out of range') unless months.finite? && days.finite? && micros.finite?
+      m, d = months.to_i, days.to_i
+      IntervalParser.validate(m, d, 0)
+      month_days = ((months - m) * 30 * 1_000_000).round(half: :even) / 1_000_000.0
+      seconds = ((days - d + month_days - month_days.to_i) * 86_400 * 1_000_000).round(half: :even) / 1_000_000.0
+      carry = (seconds / 86_400).to_i
+      IntervalParser.validate(m, d + carry, 0)
+      us = (micros + (seconds - carry * 86_400) * 1_000_000).round(half: :even)
+      d += carry + month_days.to_i
+      raise Error.new('22008', 'interval out of range') if m == -(1 << 31) && d == -(1 << 31) && us == -(1 << 63)
+      self.class.new(m, d, us)
     end
     def to_s
       pieces = []
@@ -749,6 +755,8 @@ end
       end
       return 'decimal' if (left == 'decimal' && INTEGER_BITS.key?(right)) || (right == 'decimal' && INTEGER_BITS.key?(left))
       return 'f64' if %w[f32 f64].include?(left) && %w[f32 f64].include?(right)
+      return left if %w[f32 f64].include?(left) && FunctionCatalog::CAST_MODES[[right, left]] == 'implicit'
+      return right if %w[f32 f64].include?(right) && FunctionCatalog::CAST_MODES[[left, right]] == 'implicit'
       raise Error.new('42804', "types #{left} and #{right} cannot be matched")
     end
     def compare(a, b)

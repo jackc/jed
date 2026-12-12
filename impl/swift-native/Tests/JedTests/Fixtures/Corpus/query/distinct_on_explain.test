@@ -41,17 +41,17 @@ EXPLAIN SELECT DISTINCT ON (id) id, v FROM ke ORDER BY id LIMIT 1
 Limit
 limit=1
 1
-7
+3
 1
 Distinct
 on=1
-5
-6
+1
+2
 2
 Scan ke
 Full scan; touched=2; ordered: pk ordered
-5
-6
+1
+2
 
 query ITTII nosort
 EXPLAIN SELECT DISTINCT ON (g, v) g FROM ke
@@ -114,23 +114,23 @@ EXPLAIN (ANALYZE) SELECT DISTINCT ON (id) id, v FROM ke ORDER BY id LIMIT 1
 Analyze
 cost=3 rows=1
 1
-7
+3
 3
 1
 Limit
 limit=1
 1
-7
+3
 3
 2
 Distinct
 on=1
-5
-6
+1
+2
 2
 3
 Scan ke
 Full scan; touched=2; ordered: pk ordered
-5
-6
+1
+2
 2

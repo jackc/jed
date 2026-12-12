@@ -106,7 +106,7 @@ extension ExpressionResolver {
         type.domain = nil
         let column = ExpressionColumn(name: SQLText(validatedUTF8: Array("value".utf8)), qualifier: nil, type: type, index: 0)
         let child = ExpressionResolver(columns: [column], composites: composites, scalar: scalar)
-        child.hostFunctions = []; child.unicode = unicode
+        child.hostFunctions = hostFunctions; child.unicode = unicode
         child.domainPlanDepth = domainPlanDepth
         return child
     }
@@ -121,6 +121,9 @@ extension ExpressionResolver {
         let child = domainScope(domain)
         child.domainPlanDepth = domainPlanDepth + 1
         let resolved = try child.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean)))
+        if let environment = HostScope.environment {
+            try StoredExpressionDependencies.validateHosts(check.expression.hosts, expressions: [resolved], environment: environment)
+        }
         return resolved
     }
 }
@@ -137,6 +140,8 @@ internal final class DomainPlanCache: @unchecked Sendable {
         if let cached = plans[column] { return cached }
         guard DomainChecks.involved(type) else { plans[column] = .some(nil); return nil }
         let resolver = ExpressionResolver(columns: [], composites: namespace, scalar: context.scalar)
+        resolver.hostFunctions = HostScope.environment?.signatures ?? []
+        resolver.unicode = context.functions.unicode
         let plan = try resolver.domainPlan(type)
         plans[column] = .some(plan)
         return plan

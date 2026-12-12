@@ -102,6 +102,10 @@ internal struct GistScanPlan {
                       opclass.host!.operators.contains(where: { $0.symbol == function.name && $0.right == right }),
                       isSource(function.arguments[1]) else { continue }
                 return Component(column: column, opclass: opclass, operand: function.arguments[1], strategy: .host(function.name))
+            case .binary("=", let a, let b, _) where opclass.isHost:
+                guard opclass.host?.operators.contains(where: { $0.symbol == "=" && $0.right == opclass.type.type.name }) == true else { continue }
+                if isKey(a), let plan = result(b, .host("=")) { return plan }
+                if isKey(b), let plan = result(a, .host("=")) { return plan }
             case .binary("=", let a, let b, _) where !opclass.isRange && !opclass.isHost:
                 if isKey(a), let plan = result(b, .equal) { return plan }
                 if isKey(b), let plan = result(a, .equal) { return plan }

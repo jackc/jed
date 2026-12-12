@@ -122,7 +122,7 @@ internal static class CatalogRelations
                         var parent = catalog.Tables.Single(table => table.Name == foreign.Parent);
                         rows.Add([T(foreign.Name), T(table.Name), T("foreign_key"), A(foreign.Columns.Select(i => table.Columns[i].Name)), T(null), T(parent.Name), A(foreign.ParentColumns.Select(i => parent.Columns[i].Name)), A(null), T(foreign.MatchFull ? "full" : "simple")]);
                     }
-                    foreach (var exclusion in table.Exclusions ?? []) rows.Add([T(exclusion.Name), T(table.Name), T("exclude"), A(exclusion.Columns.Select(i => table.Columns[i].Name)), T(table.Indexes!.Single(index => index.Name == exclusion.Index).Predicate), T(null), A(null), A(exclusion.Operators.Select(op => op == 0 ? "&&" : "=")), T(null)]);
+                    foreach (var exclusion in table.Exclusions ?? []) rows.Add([T(exclusion.Name), T(table.Name), T("exclude"), A(exclusion.Columns.Select(i => table.Columns[i].Name)), T(table.Indexes!.Single(index => index.Name == exclusion.Index).Predicate), T(null), A(null), A(exclusion.Operators.Select((op, i) => op == 2 ? exclusion.Symbols![i]! : op == 0 ? "&&" : "=")), T(null)]);
                     foreach (var row in rows.OrderBy(row => row[0].AsText(), Utf8NameComparer.Instance)) yield return row;
                 }
                 break;
@@ -130,7 +130,12 @@ internal static class CatalogRelations
                 foreach (var sequence in (catalog.Sequences ?? []).OrderBy(sequence => sequence.Name, Utf8NameComparer.Instance))
                     yield return [T(sequence.Name), L(sequence.Start), L(sequence.Minimum), L(sequence.Maximum), L(sequence.Increment), B(sequence.Cycle), L(sequence.Cache), sequence.IsCalled ? L(sequence.LastValue) : SqlValue.Null(SqlType.I64), T(sequence.OwnerTable), T(sequence.OwnerTable is null ? null : catalog.Tables.Single(table => table.Name == sequence.OwnerTable).Columns[sequence.OwnerColumn].Name)];
                 break;
-            case "jed_types": foreach (var type in (catalog.Types ?? []).OrderBy(type => type.Name, Utf8NameComparer.Instance)) yield return [T(type.Name), T("composite")]; break;
+            case "jed_types":
+                var types = (catalog.Types ?? []).Select(type => (type.Name, Kind: "composite"))
+                    .Concat((catalog.Enums ?? []).Select(type => (type.Name, Kind: "enum")))
+                    .Concat((catalog.Domains ?? []).Select(type => (type.Name, Kind: "domain")));
+                foreach (var type in types.OrderBy(type => type.Name, Utf8NameComparer.Instance)) yield return [T(type.Name), T(type.Kind)];
+                break;
             case "jed_type_fields":
                 foreach (var type in (catalog.Types ?? []).OrderBy(type => type.Name, Utf8NameComparer.Instance))
                     for (var i = 0; i < type.Fields.Length; i++)

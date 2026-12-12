@@ -53,6 +53,9 @@ public final class HostType {
 
     private final String name, componentId;
     private final HostClass hostClass;
+    private SqlType codec;
+    private java.util.function.UnaryOperator<String> decodeText, encodeText;
+    SqlType codec() { return codec; }
     private final BytesInput bytesInput; private final BytesOutput bytesOutput;
     private final IntInput intInput; private final IntOutput intOutput;
     private final BoolInput boolInput; private final BoolOutput boolOutput;
@@ -76,13 +79,20 @@ public final class HostType {
     List<TypeDirectory.Pair> unavailablePairs;
     String unavailableReason;
     static HostClass classOf(int code, int width) {
-        for (var lc : LayoutCatalog.CLASSES) if (lc.code() == code) return new HostClass(lc.id(), lc.id().equals("bytes") ? width : switch (lc.id()) { case "int16" -> 2; case "int32" -> 4; case "int64" -> 8; case "bool" -> 1; default -> 0; });
+        for (var lc : LayoutCatalog.CLASSES) if (lc.code() == code) return new HostClass(lc.id(), lc.id().equals("bytes") ? width : switch (lc.id()) { case "int16" -> 2; case "int32", "float32" -> 4; case "int64", "float64" -> 8; case "interval" -> 16; case "bool" -> 1; default -> 0; });
         return null;
     }
     static HostType unavailable(TypeDirectory.Identity identity, List<TypeDirectory.Pair> pairs, String reason) {
-        HostClass c = null;
-        for (var lc : LayoutCatalog.CLASSES) if (lc.code() == identity.classCode()) c = new HostClass(lc.id(), lc.id().equals("bytes") ? identity.width() : switch (lc.id()) { case "int16" -> 2; case "int32" -> 4; case "int64" -> 8; case "bool" -> 1; default -> 0; });
+        HostClass c = classOf(identity.classCode(), identity.width());
         HostType t = new HostType(identity.name(), identity.component(), c, null, null, null, null, null, null);
+        t.codec = switch (c.id()) {
+            case "float32" -> SqlType.F32;
+            case "float64" -> SqlType.F64;
+            case "decimal" -> SqlType.DECIMAL;
+            case "interval" -> SqlType.INTERVAL;
+            case "jsonb" -> SqlType.JSONB;
+            default -> null;
+        };
         t.unavailable = identity; t.unavailablePairs = List.copyOf(pairs); t.unavailableReason = reason; t.registered = true;
         return t;
     }
@@ -90,6 +100,8 @@ public final class HostType {
     void requireAvailable() { if (unavailable != null) throw new SqlException("XX002", "type \"" + name + "\" is not available: " + unavailableReason); }
     // Registration state (set by the builder).
     HostGistOpclass gist;
+    HostGinOpclass gin;
+    final java.util.Map<String, HostGistOpclass> gistClasses = new java.util.HashMap<>();
     boolean registered;
     /** The registry this type was registered into: its casts reach unification and runtime conversion. */
     HostRegistry registry;
@@ -97,6 +109,25 @@ public final class HostType {
     private HostType(String name, String componentId, HostClass hostClass, BytesInput bi, BytesOutput bo, IntInput ii, IntOutput io, BoolInput bli, BoolOutput blo) {
         this.name = Objects.requireNonNull(name); this.componentId = Objects.requireNonNull(componentId); this.hostClass = hostClass;
         bytesInput = bi; bytesOutput = bo; intInput = ii; intOutput = io; boolInput = bli; boolOutput = blo;
+    }
+    /** A host type sharing an engine codec, storage class and any precision modifiers. */
+    public static HostType codec(String name, String componentId, SqlType codec) {
+        return codec(name, componentId, codec, java.util.function.UnaryOperator.identity(), java.util.function.UnaryOperator.identity());
+    }
+    public static HostType codec(String name, String componentId, SqlType codec,
+                                 java.util.function.UnaryOperator<String> decode, java.util.function.UnaryOperator<String> encode) {
+        if (!codec.equals(codec.withoutModifiers()) || !switch (codec.kind()) {
+            case F32, F64, DECIMAL, INTERVAL, JSONB, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, BYTEA -> true;
+            default -> false;
+        }) throw new SqlException("22023", "unsupported engine codec");
+        var layout = TypeDirectory.preloaded(TypeDirectory.name(codec));
+        HostType host = new HostType(name, componentId, classOf(layout.classCode(), layout.width()), null, null, null, null, null, null);
+        host.codec = codec; host.decodeText = Objects.requireNonNull(decode); host.encodeText = Objects.requireNonNull(encode);
+        return host;
+    }
+    boolean decimalTypmod() { return unavailable == null ? codec == SqlType.DECIMAL : (unavailable.flags() & TypeDirectory.FLAG_DECIMAL_TYPMOD) != 0; }
+    private boolean codecTypmod() {
+        return codec == SqlType.DECIMAL || codec == SqlType.INTERVAL || codec == SqlType.TIME || codec == SqlType.TIMESTAMP || codec == SqlType.TIMESTAMPTZ;
     }
     /** A {@code varbytes} type. */
     public static HostType of(String name, String componentId, BytesInput input, BytesOutput output) {
@@ -142,7 +173,7 @@ public final class HostType {
     public char category() { return category; }
     public boolean isPreferred() { return preferred; }
     public Comparison comparison() { return notComparable ? Comparison.NONE : key != null ? Comparison.CUSTOM_KEY : Comparison.CLASS; }
-    public boolean hasTypmod() { return typmodIn != null; }
+    public boolean hasTypmod() { return typmodIn != null || codecTypmod(); }
     public boolean hasClassRule() { return classRule != null; }
     public boolean hasGist() { return gist != null; }
     HostGistOpclass gistOpclass() { return gist; }
@@ -209,9 +240,11 @@ public final class HostType {
         return c;
     }
     /** The type's input: a value in its registered lane form, checked against the use's class. */
-    SqlValue input(String text, SqlType use) {
+    SqlValue input(String text, SqlType use, CostMeter meter) {
+        requireAvailable();
         SqlValue result;
         try {
+            if (codec != null) return SqlValue.fromCodec(use, SqlCasts.cast(SqlValue.ofText(decodeText.apply(text)), codec, meter));
             if (bytesInput != null) { byte[] b = bytesInput.parse(text); if (b == null) throw new IllegalStateException(); result = SqlValue.ofHostBytes(use, b); }
             else if (intInput != null) result = SqlValue.ofHostIntUnchecked(use, intInput.parse(text));
             else result = SqlValue.ofHostBool(use, boolInput.parse(text));
@@ -220,6 +253,8 @@ public final class HostType {
         return checkClass(result, hostClass);
     }
     String output(SqlValue value) {
+        requireAvailable();
+        if (codec != null) return encodeText.apply(value.codecValue().toString());
         if (bytesOutput != null) return bytesOutput.render(value.hostBodyUnsafe());
         if (intOutput != null) return intOutput.render(value.hostInt());
         return boolOutput.render(value.hostBool());
@@ -239,6 +274,12 @@ public final class HostType {
         return value;
     }
     int typmodIn(long[] modifiers) {
+        if (codecTypmod()) {
+            if (modifiers.length != 1 && !(codec == SqlType.DECIMAL && modifiers.length == 2)) throw new SqlException("42601", "invalid type modifiers");
+            if (codec == SqlType.DECIMAL) return TypeDirectory.typmod(SqlType.decimal((int)modifiers[0], modifiers.length == 2 ? (int)modifiers[1] : 0));
+            if (modifiers[0] < 0) throw new SqlException("42601", "negative precision");
+            return (int)Math.min(6, modifiers[0]);
+        }
         int result;
         try { result = typmodIn.apply(modifiers.clone()); }
         catch (SqlException failure) { throw failure; }
@@ -247,10 +288,16 @@ public final class HostType {
         useClass(result);
         return result;
     }
-    String typmodOut(int typmod) { return typmodOut.render(typmod); }
+    String typmodOut(int typmod) {
+        if (decimalTypmod()) return "(" + (typmod >>> 16) + "," + (short)typmod + ")";
+        if (codecTypmod() || unavailable != null) return "(" + typmod + ")";
+        return typmodOut.render(typmod);
+    }
     /** typmod_apply: the value coerced to a use's typmod, checked against the use's class. */
     SqlValue applyTypmod(SqlValue value, SqlType use, boolean explicit) {
         int typmod = use.hostTypmod();
+        if (!value.isNull() && typmod >= 0 && codecTypmod())
+            return SqlValue.fromCodec(use, SqlCasts.cast(value.codecValue(), TypeDirectory.unpack(TypeDirectory.name(codec), typmod)));
         if (value.isNull() || typmod < 0 || typmodIn == null) return value.isNull() ? SqlValue.nullValue(use) : value.relabelHost(use);
         SqlValue result;
         try {

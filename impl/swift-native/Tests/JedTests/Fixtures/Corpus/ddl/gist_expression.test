@@ -1,0 +1,76 @@
+# GiST expression keys (gist.md §5.3). A range constructed from two scalar columns,
+# including empty and unbounded ranges. Excluded rows must never evaluate a partial key.
+# requires: ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_index_expr, ddl.index_expr, ddl.gist_partial_index, ddl.reindex, ddl.alter_table, query.select, query.gist_scan, query.order_by, query.where_eq, query.logical_connectives, dml.insert, dml.insert_multi_row, dml.update, dml.delete, types.i32, types.date, types.range, types.boolean, func.range_constructors, func.range_operators
+
+statement ok
+CREATE TABLE slots (id i32 PRIMARY KEY, lo i32, hi i32, live boolean)
+
+statement ok
+INSERT INTO slots VALUES (1,1,4,true),(2,3,8,true),(3,4,4,true),(4,NULL,3,true),(5,9,1,false)
+
+statement error 22000
+CREATE INDEX slots_span ON slots USING gist (int4range(lo,hi))
+
+statement ok
+CREATE INDEX slots_span ON slots USING gist (int4range(lo,hi)) WHERE live
+
+statement error 22000
+UPDATE slots SET live = true WHERE id = 5
+
+statement error 22000
+INSERT INTO slots VALUES (6,5,1,true)
+
+query I nosort
+SELECT id FROM slots WHERE live AND int4range(lo,hi) && int4range(2,4) ORDER BY id
+----
+1
+2
+4
+
+statement ok
+UPDATE slots SET hi = 2 WHERE id = 1
+
+statement ok
+UPDATE slots SET live = false WHERE id = 2
+
+statement ok
+UPDATE slots SET lo = 0, hi = 7, live = true WHERE id = 5
+
+statement ok
+INSERT INTO slots VALUES (6,3,5,true)
+
+statement ok
+DELETE FROM slots WHERE live AND int4range(lo,hi) && int4range(-3,0)
+
+statement ok
+REINDEX INDEX slots_span
+
+query I nosort
+SELECT id FROM slots WHERE live AND int4range(3,4) <@ int4range(lo,hi) ORDER BY id
+----
+5
+6
+
+query I nosort
+SELECT id FROM slots WHERE live AND int4range(lo,hi) @> int4range(0,0) ORDER BY id
+----
+1
+3
+5
+6
+
+statement error 42703
+CREATE INDEX bad ON slots USING gist (int4range(lo,missing))
+
+statement error 42P17
+CREATE INDEX bad ON slots USING gist (daterange(current_date,current_date))
+
+statement error 0A000
+CREATE INDEX bad ON slots USING gist (int4range(lo,hi) ASC)
+
+statement ok
+ALTER TABLE slots DROP COLUMN hi
+
+# Dropping a referenced column drops the index and frees the name.
+statement ok
+CREATE INDEX slots_span ON slots USING gist (int4range(lo,lo))

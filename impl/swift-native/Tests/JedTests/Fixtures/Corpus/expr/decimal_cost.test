@@ -75,3 +75,46 @@ query D nosort
 SELECT SUM(v) FROM s
 ----
 12345.679
+
+# The coefficient crosses 2^53 and 10^16, cancels through zero, then crosses both
+# thresholds again with the opposite sign. Count the groups BEFORE each fold.
+statement ok
+CREATE TABLE wide_sum (id i32 PRIMARY KEY, amount numeric(16,2))
+
+statement ok
+INSERT INTO wide_sum VALUES (1, 80000000000000.00), (2, 80000000000000.01), (3, -0.02), (4, -80000000000000.00), (5, -80000000000000.00), (6, -80000000000000.00), (7, -80000000000000.00), (8, 0.02)
+
+# 1 page + 8 scanned + 8 folds + (3+3+4+4+3+3+3+4) decimal_work + 1 produced.
+# cost: 45
+query D nosort
+SELECT sum(amount) FROM wide_sum
+----
+-159999999999999.99
+
+query DD nosort
+SELECT sum(amount * 1.0), avg(amount) FROM wide_sum
+----
+-159999999999999.990
+-19999999999999.9988
+
+# Fixed-column pairs take the same work as ordinary arithmetic on a row. Include
+# NULLs, a product outside the safe integer range, and a later change of sign.
+statement ok
+CREATE TABLE pairs (id i32 PRIMARY KEY, a numeric(12,2), b numeric(12,2))
+
+statement ok
+INSERT INTO pairs VALUES (1, 100.00, 0.02), (2, 1000.01, -99.99), (3, NULL, 123.45), (4, 1000000.01, 1000000.02), (5, 0, -100000.01), (6, -1000000.01, 1000000.02)
+
+# cost: 104
+query DDD nosort
+SELECT sum(a * b), sum(a + b), sum(a - b) FROM pairs
+----
+-99988.9999
+1901000.07
+-1898800.05
+
+# The NULL product contributes no value to the AVG denominator.
+query D nosort
+SELECT avg(a * b) FROM pairs
+----
+-19997.799980000000

@@ -2,47 +2,28 @@ namespace Jed;
 
 internal static class IntervalMath
 {
-    // Fixed integer numerators over a positive denominator. The decimal engine's
-    // native limbs avoid a machine-integer ceiling on products of the factor.
-    internal static SqlInterval Scale(SqlInterval interval, ExactDecimal factor, bool divide = false, bool integerFactor = false)
+    // interval.md §5. Preserve PostgreSQL's order of operations, including both
+    // micro-unit roundings. Dividing by the factor is distinct from using its reciprocal.
+    internal static SqlInterval Scale(SqlInterval interval, double factor, bool divide)
     {
-        factor = factor.TrimScale();
-        if (!integerFactor && (Math.Max(0, factor.Digits - factor.Scale) > 18 || factor.Scale > 18)) throw TemporalValue.Overflow();
-        var numerator = ExactDecimal.Parse((factor.Negative ? "-" : "") + factor.CoefficientDigits());
-        var denominator = ExactDecimal.Parse("1" + new string('0', factor.Scale));
-        if (divide)
-        {
-            if (numerator.IsZero) throw new SqlException(SqlStates.DivisionByZero, "division by zero");
-            (numerator, denominator) = (denominator, numerator);
-            if (denominator.Negative) { numerator = numerator.Negate(); denominator = denominator.Negate(); }
-        }
-        static ExactDecimal Integer(long value) => ExactDecimal.FromInt64(value);
-        static ExactDecimal Quotient(ExactDecimal a, ExactDecimal b) => a.DivideAtScale(b, 0, round: false);
-        static ExactDecimal Even(ExactDecimal value, ExactDecimal denominator)
-        {
-            var whole = Quotient(value, denominator);
-            var remainder = value.Subtract(whole.Multiply(denominator));
-            var comparison = remainder.Abs().Multiply(Integer(2)).CompareTo(denominator);
-            if (comparison > 0 || comparison == 0 && !whole.Remainder(Integer(2)).IsZero)
-                whole = whole.Add(Integer(value.Negative ? -1 : 1));
-            return whole;
-        }
-        var monthProduct = Integer(interval.Months).Multiply(numerator);
-        var months = Quotient(monthProduct, denominator);
-        var monthFraction = monthProduct.Subtract(months.Multiply(denominator));
-        var microDays = Even(monthFraction.Multiply(Integer(30_000_000)), denominator);
-        var monthDays = Quotient(microDays, Integer(1_000_000));
-        var fractionMicroDays = microDays.Subtract(monthDays.Multiply(Integer(1_000_000)));
-        var dayProduct = Integer(interval.Days).Multiply(numerator);
-        var days = Quotient(dayProduct, denominator);
-        var dayFraction = dayProduct.Subtract(days.Multiply(denominator));
-        var remainder = Even(dayFraction.Multiply(Integer(TemporalValue.MicrosPerDay)).Add(fractionMicroDays.Multiply(Integer(86400)).Multiply(denominator)), denominator);
-        var wholeDays = Quotient(remainder, Integer(TemporalValue.MicrosPerDay));
-        days = days.Add(wholeDays).Add(monthDays);
-        remainder = remainder.Subtract(wholeDays.Multiply(Integer(TemporalValue.MicrosPerDay)));
-        var micros = Even(Integer(interval.Micros).Multiply(numerator).Add(remainder.Multiply(denominator)), denominator);
-        try { return SqlInterval.Create(months.ToInt64(), days.ToInt64(), micros.ToInt64()); }
-        catch (SqlException error) when (error.SqlState == SqlStates.NumericValueOutOfRange) { throw TemporalValue.Overflow(); }
+        if (divide && factor == 0) throw new SqlException(SqlStates.DivisionByZero, "division by zero");
+        if (double.IsNaN(factor) || !divide && double.IsInfinity(factor)) throw TemporalValue.Overflow();
+        double Apply(double value) => divide ? value / factor : value * factor;
+        static double Quantize(double value) => Math.Round(value * 1e6) / 1e6;
+        var months = Apply(interval.Months);
+        var days = Apply(interval.Days);
+        if (months < int.MinValue || months >= 2147483648d || days < int.MinValue || days >= 2147483648d)
+            throw TemporalValue.Overflow();
+        var monthDays = Quantize((months - (int)months) * 30);
+        var seconds = Quantize((days - (int)days + (monthDays - (int)monthDays)) * 86400);
+        var carry = (int)(seconds / 86400);
+        var totalDays = (long)days + (int)monthDays + carry;
+        seconds -= carry * 86400;
+        var micros = Math.Round(Apply(interval.Micros) + seconds * 1e6);
+        if (micros < long.MinValue || micros >= 9223372036854775808d ||
+            (int)months == int.MinValue && totalDays == int.MinValue && micros == long.MinValue)
+            throw TemporalValue.Overflow();
+        return SqlInterval.Create((int)months, totalDays, (long)micros);
     }
 
     internal static SqlInterval Age(long first, long second, long? firstWall = null, long? secondWall = null)

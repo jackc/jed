@@ -14,15 +14,29 @@ public final class JsonPath {
     private final boolean strict;
     private final Node root;
     private final String text;
-    private JsonPath(boolean strict, Node root) { this.strict = strict; this.root = root; this.text = (strict ? "strict " : "") + render(root, -1); }
+    private JsonPath(boolean strict, Node root, String text) { this.strict = strict; this.root = root; this.text = text; }
     public static JsonPath compile(String text) {
-        Parser parser = new Parser(text); JsonPath path = parser.parse();
+        Parser parser = new Parser(text);
+        Node root = parser.parse();
+        String canonical = (parser.strict ? "strict " : "") + render(root, -1);
         // Parentheses inserted by canonical rendering must obey the same nesting limit.
-        if (!path.text.equals(text)) new Parser(path.text).parse();
-        return path;
+        if (!canonical.equals(text)) new Parser(canonical).parse();
+        return new JsonPath(parser.strict, root, canonical);
+    }
+    /** Structural validation only (jsonpath.md §1). Preserve the stored text and
+     * discard the syntax tree. Evaluation compiles and charges independently. */
+    static JsonPath stored(byte[] bytes) {
+        try {
+            String text = SqlText.decode(bytes);
+            Parser parser = new Parser(text);
+            parser.parse();
+            return new JsonPath(parser.strict, null, text);
+        } catch (SqlException failure) {
+            throw Encoding.corrupt("invalid stored jsonpath value");
+        }
     }
     boolean strict() { return strict; }
-    Node root() { return root; }
+    Node root() { return root == null ? new Parser(text).parse() : root; }
     @Override public String toString() { return text; }
     @Override public boolean equals(Object other) { return other instanceof JsonPath path && text.equals(path.text); }
     @Override public int hashCode() { return text.hashCode(); }
@@ -102,12 +116,13 @@ public final class JsonPath {
     private static final class Parser {
         private final List<Token> tokens;
         private int at, depth, filters, subscripts;
+        private boolean strict;
         Parser(String source) { tokens = new Scanner(source).scan(); }
-        JsonPath parse() {
+        Node parse() {
             if (peek().kind.equals("end")) throw new SqlException("22P02", "empty jsonpath");
-            boolean strict = takeWord("strict"); if (!strict) takeWord("lax");
+            strict = takeWord("strict"); if (!strict) takeWord("lax");
             Node node = expression(0); if (!peek().kind.equals("end")) throw syntax();
-            return new JsonPath(strict, node);
+            return node;
         }
         private Node expression(int min) {
             Node left = prefix(); int chains = 0;

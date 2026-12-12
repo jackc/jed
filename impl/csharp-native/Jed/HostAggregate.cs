@@ -43,7 +43,7 @@ internal static class HostAggregateRegistration
         foreach (var type in aggregate.Arguments.Append(aggregate.State).Append(aggregate.Result))
             if (type.Host is { } host && !types.Any(t => t.Name == host.Name))
                 throw new SqlException(SqlStates.UndefinedObject, $"type \"{host.Name}\" does not exist");
-        if (aggregate.Cost < 0 || aggregate.Arguments.Count == 0)
+        if (aggregate.Cost < 0 || aggregate.Arguments.Count == 0 && aggregate.Initial is null)
             throw new SqlException(SqlStates.InvalidParameterValue, $"invalid host aggregate {aggregate.Name}");
         if (aggregate.LaneStep is not null && aggregate.Arguments.Any(type => !HostLanes.HasLane(type)))
             throw new SqlException(SqlStates.InvalidParameterValue, $"host aggregate {aggregate.Name}: an argument type has no lane form");

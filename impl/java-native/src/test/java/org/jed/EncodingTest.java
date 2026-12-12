@@ -65,7 +65,30 @@ public final class EncodingTest {
         malformed("0000000000010000", SqlType.DECIMAL); // Leading zero coefficient group.
         malformed("0000000000012710", SqlType.DECIMAL); // Group exceeds base 10^4.
         malformed("0100", SqlType.TEXT); // Trailing bytes after NULL.
+        storedJsonPaths();
         System.out.println("EncodingTest passed (" + count + " shared byte/order vectors)");
+    }
+    private static void storedJsonPaths() {
+        String boundary = "(".repeat(256) + "$" + ")".repeat(256);
+        for (String path : List.of("strict $.a", boundary)) {
+            byte[] body = Encoding.value(SqlValue.ofText(path));
+            SqlValue value = Encoding.row(body, List.of(SqlType.JSONPATH)).getFirst();
+            check(Arrays.equals(body, Encoding.value(value)), "stored path bytes changed");
+        }
+        malformed("000001ff", SqlType.JSONPATH);
+        for (String path : List.of("$[", "(" + boundary + ")", "$.datetime()")) {
+            byte[] body = Encoding.value(SqlValue.ofText(path));
+            byte[] leaf = StoredRow.Cell.plain(SqlValue.ofText(path)).leafBytes();
+            corruptPath(() -> Encoding.row(body, List.of(SqlType.JSONPATH)).getFirst());
+            corruptPath(() -> StoredRow.Cell.encoded(SqlType.JSONPATH, leaf, null, 0).value());
+        }
+    }
+    private static void corruptPath(Runnable decode) {
+        try { decode.run(); throw new AssertionError("invalid stored jsonpath accepted"); }
+        catch (SqlException expected) {
+            check(expected.sqlState().equals("XX001") && expected.getMessage().equals("invalid stored jsonpath value"),
+                "wrong stored jsonpath error: " + expected);
+        }
     }
     private static SqlType type(String name) {
         if (name.endsWith("[]")) return SqlType.array(type(name.substring(0, name.length() - 2)));

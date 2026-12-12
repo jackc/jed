@@ -11,8 +11,12 @@ final class ArrayInput {
     private final CostMeter meter;
     private final List<SqlValue> values = new ArrayList<>();
     private int at;
-    private ArrayInput(String text, SqlType element, CostMeter meter) { this.text = text; this.element = element; this.meter = meter; }
-    static SqlArray parse(String text, SqlType element, CostMeter meter) { return new ArrayInput(text, element, meter).parse(); }
+    private final boolean recordField;
+    private ArrayInput(String text, SqlType element, CostMeter meter, boolean recordField) {
+        this.text = text; this.element = element; this.meter = meter; this.recordField = recordField;
+    }
+    static SqlArray parse(String text, SqlType element, CostMeter meter) { return new ArrayInput(text, element, meter, false).parse(); }
+    static SqlArray recordField(String text, SqlType element, CostMeter meter) { return new ArrayInput(text, element, meter, true).parse(); }
     private SqlArray parse() {
         space(); List<Integer> lengths = new ArrayList<>(), lower = new ArrayList<>();
         while (take('[')) {
@@ -73,7 +77,8 @@ final class ArrayInput {
             token.setLength(keep); if (token.isEmpty()) throw invalid();
         }
         String value = token.toString();
-        return !quoted && !escaped && value.equalsIgnoreCase("NULL") ? SqlValue.nullValue(element) : SqlCasts.literal(value, element, meter);
+        if (!quoted && !escaped && value.equalsIgnoreCase("NULL")) return SqlValue.nullValue(element);
+        return recordField ? CompositeValues.field(value, element, meter) : SqlCasts.literal(value, element, meter);
     }
     private int number() {
         int start = at; if (peek('-') || peek('+')) at++;

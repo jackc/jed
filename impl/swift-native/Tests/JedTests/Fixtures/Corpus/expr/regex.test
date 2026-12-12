@@ -233,7 +233,7 @@ SELECT 'xay' ~ 'a' FROM one
 true
 
 # A non-text operand is a type error.
-statement error 42804
+statement error 42883
 SELECT 5 ~ '5' FROM one
 
 # Malformed patterns are 2201B (PostgreSQL agrees on these).

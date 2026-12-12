@@ -195,7 +195,8 @@ final class TableQueryPlan implements QueryPlan {
     private Engine.Index orderIndex(List<SqlParser.Expr> syntax) {
         for (int key : table.primaryKey()) if (table.columns().get(key).type().kind() == SqlType.Kind.DECIMAL || Encoding.fixedWidth(table.columns().get(key).type()) == 0) return null;
         return table.indexes().stream().filter(index -> {
-            if (!StoredDefinitions.parsed(index) || index.kind() != 0 || !CollationCompatibility.index(index, environment.meter()) || (!IndexDependencies.matches(index.timezoneDependencies(), environment.meter().environment()) || !HostDependencies.matches(index.hostDependencies(), environment.meter().environment()))) return false;
+            if (!StoredDefinitions.parsed(index) || index.kind() != 0 || !CollationCompatibility.index(index, environment.meter()) || (!IndexDependencies.matches(index.timezoneDependencies(), environment.meter().environment()) || !HostDependencies.matches(index.hostDependencies(), environment.meter()))
+                || !HostDependencies.inferred(index, table, environment)) return false;
             if (walkDirection(index, syntax) == 0) return false;
             if (index.predicate() != null && !PredicateImplication.implies(predicateSyntax, index.predicate(), table, sourceAlias, environment)) return false;
             return orderCost(index) != Long.MAX_VALUE;

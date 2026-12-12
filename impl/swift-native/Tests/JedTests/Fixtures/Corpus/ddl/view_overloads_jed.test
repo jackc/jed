@@ -1,0 +1,183 @@
+# The view's current SQL overloads block DROP even when another overload
+# would produce the same printed plan. SQL kernel names and KERNEL are jed's.
+# PostgreSQL equivalents use int4_sum / int8pl as transitions and int8abs,
+# int4um, int4pl and int8mi as functions. The late-binding difference is ledgered.
+# See views.md §6.3. Disk mode reopens the stored text between statements.
+# requires: ddl.create_function, ddl.create_operator, ddl.create_aggregate, ddl.create_aggregate_kernel, ddl.view, ddl.view_dependencies, ddl.view_cascade, ddl.materialized_view, ddl.create_table, dml.insert, query.select, query.select_star, query.aggregates, query.window_aggregate, query.window, expr.generic_operator, func.arg_coercion, func.abs, types.i32, types.i64
+
+statement ok
+CREATE TABLE t (x i32, y i64)
+
+statement ok
+INSERT INTO t VALUES (3, 7)
+
+statement ok
+CREATE AGGREGATE tsum(i32) (KERNEL = 'int32_sum')
+
+statement ok
+CREATE AGGREGATE tsum(i64) (KERNEL = 'int64_sum')
+
+statement ok
+CREATE VIEW narrow AS SELECT tsum(x) AS total FROM t
+
+# The other candidate was viable. Dropping it leaves the view intact.
+statement ok
+DROP AGGREGATE tsum(i64)
+
+statement ok
+CREATE AGGREGATE tsum(i64) (KERNEL = 'int64_sum')
+
+statement ok
+CREATE VIEW wider AS SELECT tsum(y) OVER () AS total FROM t
+
+statement ok
+CREATE VIEW indirect AS SELECT * FROM narrow
+
+statement error 2BP01
+DROP AGGREGATE tsum(i32)
+
+statement ok
+DROP AGGREGATE tsum(i32) CASCADE
+
+statement error 42P01
+SELECT * FROM narrow
+
+statement error 42P01
+SELECT * FROM indirect
+
+query T nosort
+SELECT total FROM wider
+----
+7
+
+statement error 2BP01
+DROP AGGREGATE tsum(i64)
+
+# The stored text resolves again. The new exact match takes over from
+# the widening call. The old signature no longer blocks DROP.
+statement ok
+CREATE FUNCTION adjust(i64) RETURNS i64 LANGUAGE internal AS 'int64_abs'
+
+statement ok
+CREATE VIEW adjusted AS SELECT adjust(x) AS value FROM t
+
+query I nosort
+SELECT value FROM adjusted
+----
+3
+
+statement error 2BP01
+DROP FUNCTION adjust(i64)
+
+statement ok
+CREATE FUNCTION adjust(i32) RETURNS i32 LANGUAGE internal AS 'int32_neg'
+
+query I nosort
+SELECT value FROM adjusted
+----
+-3
+
+statement error 2BP01
+DROP FUNCTION adjust(i32)
+
+statement ok
+DROP FUNCTION adjust(i64)
+
+query I nosort
+SELECT value FROM adjusted
+----
+-3
+
+statement ok
+DROP FUNCTION adjust(i32) CASCADE
+
+statement error 42P01
+SELECT * FROM adjusted
+
+# Both operators have the same spelling. The narrow signature has a
+# widening fallback and CASCADE must leave the wide view alone.
+statement ok
+CREATE FUNCTION combine(i32, i32) RETURNS i32 LANGUAGE internal AS 'int32_add'
+
+statement ok
+CREATE FUNCTION combine(i64, i64) RETURNS i64 LANGUAGE internal AS 'int64_sub'
+
+statement ok
+CREATE OPERATOR ### (FUNCTION = combine, LEFTARG = i32, RIGHTARG = i32)
+
+statement ok
+CREATE OPERATOR ### (FUNCTION = combine, LEFTARG = i64, RIGHTARG = i64)
+
+statement ok
+CREATE VIEW added AS SELECT x ### x AS total FROM t
+
+statement ok
+DROP OPERATOR ### (i64, i64)
+
+statement ok
+CREATE OPERATOR ### (FUNCTION = combine, LEFTARG = i64, RIGHTARG = i64)
+
+statement ok
+CREATE VIEW subtracted AS SELECT y ### y AS total FROM t
+
+statement error 2BP01
+DROP OPERATOR ### (i32, i32)
+
+statement ok
+DROP OPERATOR ### (i32, i32) CASCADE
+
+statement error 42P01
+SELECT * FROM added
+
+query I nosort
+SELECT total FROM subtracted
+----
+0
+
+statement ok
+DROP FUNCTION combine(i32, i32)
+
+statement error 2BP01
+DROP OPERATOR ### (i64, i64)
+
+# A built-in wins an exact tie. The database definition never became a dependency.
+statement ok
+CREATE FUNCTION abs(i32) RETURNS i32 LANGUAGE internal AS 'int32_neg'
+
+statement ok
+CREATE VIEW magnitudes AS SELECT abs(x) AS magnitude FROM t
+
+statement ok
+DROP FUNCTION abs(i32)
+
+query I nosort
+SELECT magnitude FROM magnitudes
+----
+3
+
+# Omitted arguments still identify the entire declared signature.
+statement ok
+CREATE FUNCTION bump(n i64, by i64 DEFAULT 1) RETURNS i64 LANGUAGE internal AS 'int64_add'
+
+statement ok
+CREATE FUNCTION bump(n i32, by i32 DEFAULT 1) RETURNS i32 LANGUAGE internal AS 'int32_add'
+
+statement ok
+CREATE MATERIALIZED VIEW bumped AS SELECT bump(y) AS next_id FROM t
+
+statement ok
+DROP FUNCTION bump(i32, i32)
+
+statement error 2BP01
+DROP FUNCTION bump(i64, i64)
+
+query I nosort
+SELECT next_id FROM bumped
+----
+8
+
+statement ok
+DROP FUNCTION bump(i64, i64) CASCADE
+
+statement error 42P01
+SELECT * FROM bumped

@@ -30,14 +30,16 @@ module NativeLexerTests
       'a-|-b || c && d' => %w[a -|- b || c && d],
       '< <= << <@ > >= >> @> @? @@' => %w[< <= << <@ > >= >> @> @? @@],
       '? ?| ?& &< &> ~ ~* :: => :' => %w[? ?| ?& &< &> ~ ~* :: => :],
-      '(),.[]+-*/%=;' => %w[( ) , . [ ] + - * / % = ;],
-      '->>> -|-' => %w[->> > -|-],
+      '(),.[]+-*/%=;' => %w[( ) , . [ ] +-*/%= ;],
+      '->>> -|-' => %w[->>> -|-],
       'SELECT f($1::i64), 0x_FF, 0o17, 0b10, .5, 1e+2' =>
         ['select', 'f', '(', 1, '::', 'i64', ')', ',', 255, ',', 15, ',', 2, ',', '.5', ',', '1e+2']
     }.each do |sql, expected|
       assert(values(sql) == expected, "wrong operator boundary: #{sql.inspect}")
     end
-    ['!', '#', '&', '|', '@', '-|', 'a!'].each { |sql| error('42601', sql) }
+    %w[! # & | @ -|].each { |symbol| assert(values(symbol) == [symbol], 'generic operator refused') }
+    assert(values('a!') == %w[a !], 'operator following an identifier')
+    error('42601', '!' * 64)
     %w[$0 $01 $65536 0x 1__0].each { |sql| error('42601', sql) }
   end
 

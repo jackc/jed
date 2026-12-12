@@ -1,0 +1,4 @@
+# The empty call role must sort before the operator symbol.
+# requires: harness.fixture_open, harness.fixture_open_error
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_binding_order.jed error XX001

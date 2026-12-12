@@ -20,7 +20,7 @@ module JedNative
     # layout: "varbytes" (default), "bool", "int16", "int32", "int64" or "bytes(n)".
     # typmod: { in:, out:, apply:, class_of: } (class_of optional, returning a layout string).
     def initialize(name, component_id, input:, output:, version: 0, layout: 'varbytes', category: 'U',
-                   preferred: false, key: nil, comparable: true, typmod: nil, gist: nil)
+                   preferred: false, key: nil, comparable: true, typmod: nil, gist: nil, stored_range: nil)
       @name = String(name).dup.freeze
       @component_id = String(component_id).dup.freeze
       @version = version
@@ -33,6 +33,12 @@ module JedNative
         @typmod_in, @typmod_out, @typmod_apply = typmod[:in], typmod[:out], typmod[:apply]
         @class_rule = typmod[:class_of]
       end
+      if stored_range && (!INT_RANGES.key?(@cls) || !stored_range.is_a?(Range) ||
+                          ![stored_range.begin, stored_range.end].all? { |n| n.is_a?(Integer) && n.between?(*INT_RANGES[@cls]) } ||
+                          stored_range.begin > stored_range.end || stored_range.exclude_end?)
+        raise Error.new('22023', 'invalid integer stored range')
+      end
+      @stored_range = stored_range&.dup&.freeze
       @gist = gist
       freeze
     end
@@ -56,7 +62,7 @@ module JedNative
     def with_gist(opclass)
       HostType.new(@name, @component_id, input: @input, output: @output, version: @version,
                    layout: HostType.layout_name(@cls, @width), category: @category, preferred: @preferred,
-                   key: @key, comparable: @comparable, gist: opclass,
+                   key: @key, comparable: @comparable, gist: opclass, stored_range: @stored_range,
                    typmod: @typmod_in && { in: @typmod_in, out: @typmod_out, apply: @typmod_apply, class_of: @class_rule })
     end
 
@@ -100,7 +106,7 @@ module JedNative
       when :int
         raise Error.new('22000', "a value of host type #{@name} must be built from an integer") unless lane.is_a?(Integer)
         lo, hi = INT_RANGES[cls]
-        raise Error.new('22003', "value out of range for type #{typmod_name || @name}") unless lane.between?(lo, hi)
+        raise Error.new('22003', "value out of range for type #{typmod_name || @name}") unless lane.between?(lo, hi) && (!@stored_range || @stored_range.cover?(lane))
       when :bool
         raise Error.new('22000', "a value of host type #{@name} must be built from a boolean") unless lane == true || lane == false
       else
@@ -124,6 +130,13 @@ module JedNative
       end
       lane = lane.b if lane.is_a?(String)
       check_lane(lane)
+      value(lane)
+    end
+
+    def stored_value(lane)
+      if @stored_range && !@stored_range.cover?(lane)
+        raise Error.new('XX001', "stored #{@name} value out of range")
+      end
       value(lane)
     end
 
@@ -264,14 +277,16 @@ module JedNative
     end
   end
 
-  HostCast = Struct.new(:source, :target, :function, :context, keyword_init: true)
-  HostOperator = Struct.new(:symbol, :function, :left, :right, keyword_init: true)
+  HostCast = Struct.new(:source, :target, :function, :context, :cost, keyword_init: true)
+  HostOperator = Struct.new(:symbol, :function, :left, :right, :commutator, :negator, :restrict, keyword_init: true)
 
   # The host part of an Environment: every registered type, cast, operator, GiST opclass and
   # aggregate. Immutable; each registration builds a new registry.
   class HostRegistry
-    attr_reader :types, :casts, :operators, :aggregates
-    def initialize(types: {}, casts: {}, operators: {}, aggregates: {})
+    attr_reader :types, :casts, :operators, :aggregates, :prefixes, :kernels
+    def initialize(types: {}, casts: {}, operators: {}, aggregates: {}, prefixes: {}, kernels: {})
+      @kernels = kernels.freeze
+      @prefixes = prefixes.freeze
       @types, @casts, @operators, @aggregates = types.freeze, casts.freeze, operators.freeze, aggregates.freeze
       @stand_ins = {}
       freeze
@@ -279,11 +294,11 @@ module JedNative
     EMPTY = new
 
     def with(**changes)
-      HostRegistry.new(types: changes.fetch(:types, @types), casts: changes.fetch(:casts, @casts),
-                       operators: changes.fetch(:operators, @operators), aggregates: changes.fetch(:aggregates, @aggregates))
+      HostRegistry.new(kernels: changes.fetch(:kernels, @kernels), types: changes.fetch(:types, @types), casts: changes.fetch(:casts, @casts),
+                       operators: changes.fetch(:operators, @operators), prefixes: changes.fetch(:prefixes, @prefixes), aggregates: changes.fetch(:aggregates, @aggregates))
     end
 
-    def empty? = @types.empty? && @casts.empty? && @operators.empty? && @aggregates.empty?
+    def empty? = @types.empty? && @casts.empty? && @operators.empty? && @prefixes.empty? && @aggregates.empty?
 
     # The stand-in of a type string (a host type, or an array of one, with an optional typmod), or nil.
     def stand_in(type, typmod = nil)
@@ -306,6 +321,7 @@ module JedNative
       host = @types[cast.function.result]
       host && result.is_a?(HostValue) ? host.value(result.lane) : result
     end
+    def prefix_operators_for(symbol) = @prefixes.fetch(symbol, [])
     def operators_for(symbol) = @operators.fetch(symbol, [])
 
     # The registry of the statement running on this thread (Types-level casts and parses need it).
@@ -330,6 +346,17 @@ module JedNative
   # integer of an integer class, boolean for bool, uuid for bytes(16), the integer of width n for
   # bytes(2/4/8), else the generic `bytes(n)`), carrying the use's descriptor in #host — every byte rule
   # follows the class; only the type reference names the host type (host-types.md §8).
+  # A dependency names the host type for resolution, while a physical
+  # rewrite also needs the original directory identity without a registry.
+  class HostSignatureName < String
+    attr_reader :storage_type
+    def initialize(type)
+      @storage_type = type
+      super(type.host[:name])
+      freeze
+    end
+  end
+
   class HostStandIn < String
     attr_reader :host
 
@@ -349,6 +376,11 @@ module JedNative
       when TypeDirectory::CLASS_INT16 then 'i16'
       when TypeDirectory::CLASS_INT32 then 'i32'
       when TypeDirectory::CLASS_INT64 then 'i64'
+      when TypeDirectory::CLASS_FLOAT32 then 'f32'
+      when TypeDirectory::CLASS_FLOAT64 then 'f64'
+      when TypeDirectory::CLASS_INTERVAL then 'interval'
+      when TypeDirectory::CLASS_DECIMAL then 'decimal'
+      when TypeDirectory::CLASS_JSONB then 'jsonb'
       else { 16 => 'uuid', 2 => 'i16', 4 => 'i32', 8 => 'i64' }.fetch(width, "bytes(#{width})")
       end
     end

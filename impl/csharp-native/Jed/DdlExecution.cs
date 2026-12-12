@@ -79,8 +79,12 @@ internal static partial class StatementExecution
     internal static void Assignable(SqlType source, SqlType target)
     {
         // host-types.md §5.2: an assignment-or-implicit registered cast stores into a host column.
-        // host-types.md §5.2: a registered assignment cast between two built-in types stores too.
-        if (source != target && source != SqlType.Unknown && !source.IsHost && !target.IsHost && HostRegistry.Find(source, target, HostCastContext.Assignment) is not null) return;
+        if (source == target || source == SqlType.Unknown) return;
+        if (source.Kind == SqlKind.Array && target.Kind == SqlKind.Array)
+        {
+            Assignable(source.Element!, target.Element!);
+            return;
+        }
         if (source != target && source != SqlType.Unknown && (source.IsHost || target.IsHost))
         {
             if (HostRegistry.Find(source, target, HostCastContext.Assignment) is not null) return;
@@ -88,7 +92,7 @@ internal static partial class StatementExecution
         }
         if (source != target && source.Kind == SqlKind.Composite && target.Kind == SqlKind.Composite)
             throw new SqlException(SqlStates.CannotCoerce, "record value cannot be assigned to this composite type");
-        if (source != target && source != SqlType.Unknown && !(source == SqlType.F32 && target == SqlType.F64) &&
+        if (source != target && source != SqlType.Unknown && !(source.IsNumeric() && target.IsFloat()) &&
             !(source == SqlType.Jsonb && target == SqlType.Json) &&
             !(source.Kind is SqlKind.Text or SqlKind.Bpchar && target.Kind is SqlKind.Text or SqlKind.Bpchar) &&
             !(source.Kind == SqlKind.Array && target.Kind == SqlKind.Array && source.Element!.Kind is SqlKind.Text or SqlKind.Bpchar && target.Element!.Kind is SqlKind.Text or SqlKind.Bpchar) &&
@@ -106,7 +110,13 @@ internal static partial class StatementExecution
         if (column.DefaultExpression is { } text) return Assign(StoredExpression(text), column.Type, [], [], meter, catalog);
         if (column.Type.Domain is { Element: false } use && column.Default is null && catalog.FindDomain(use.Name)?.Default is { } inherited)
             return Assign(StoredExpression(inherited), column.Type, [], [], meter, catalog);
-        return DomainPlan.Apply(column.Type, column.Default ?? SqlValue.Null(column.Type.Type), meter, catalog);
+        var value = column.Default ?? SqlValue.Null(column.Type.Type);
+        if (column.Type.Length is not null)
+        {
+            Resolve.CheckVarchar(value, column.Type);
+            value = Resolve.ApplyModifier(value, column.Type, explicitCast: false);
+        }
+        return DomainPlan.Apply(column.Type, value, meter, catalog);
     }
 
     private static StatementResult CreateType(PendingDatabase pending, CreateTypeSyntax create)
@@ -233,7 +243,8 @@ internal static partial class StatementExecution
         if (create.PrimaryKey.Length != 0) definitions = [new("primary", null, create.PrimaryKey), .. definitions];
         var table = new CatalogTable(create.Name, columns.ToArray(), []);
         for (var i = 0; i < create.Columns.Length; i++)
-            if (create.Columns[i].Generated is { } generation) ValidateGeneration(pending.Catalog, table, i, generation, meter);
+            if (create.Columns[i].Generated is { } generation)
+                table.Columns[i] = table.Columns[i] with { GeneratedDependencies = ValidateGeneration(pending.Catalog, table, i, generation, meter) };
         table = AddDefinitions(pending.Catalog, table, definitions, meter);
         Put(pending, table); return new([], []);
     }
@@ -316,6 +327,8 @@ internal static partial class StatementExecution
                     var exclusion = definition.Exclusion!; var dependencies = new List<Resolved>();
                     RejectVirtual(table, ordinals, "unique constraints", exclusion.Predicate);
                     if (exclusion.Method == "gist" && ordinals.Distinct().Count() != ordinals.Length) throw new SqlException(SqlStates.DuplicateColumn, "duplicate GiST exclusion column");
+                    var keys = ordinals.Select(column => new CatalogIndexKey(column)).ToArray();
+                    var symbols = new string?[ordinals.Length];
                     var operators = new byte[ordinals.Length];
                     for (var i = 0; i < ordinals.Length; i++)
                     {
@@ -327,8 +340,16 @@ internal static partial class StatementExecution
                         }
                         else
                         {
-                            // host-types.md §4: EXCLUDE over a host opclass is a follow-on.
-                            if (type.Host?.GistOpclass is not null) throw Errors.Unsupported("EXCLUDE over a host GiST operator class");
+                            var selected = CatalogOpclass.Resolve(type, exclusion.Opclasses[i]);
+                            if (selected is not null)
+                            {
+                                keys[i] = keys[i] with { Opclass = selected };
+                                symbols[i] = op;
+                                operators[i] = 2;
+                                continue;
+                            }
+                            if (exclusion.Opclasses[i] is not null)
+                                throw new SqlException(SqlStates.UndefinedObject, "GiST operator class does not exist");
                             if (op is not ("=" or "&&")) throw Errors.Unsupported("GiST exclusion operator");
                             if (op == "&&" && type.Kind != SqlKind.Range) throw new SqlException(SqlStates.UndefinedObject, "no overlap operator class for exclusion column");
                             if (op == "=" && type.Kind == SqlKind.Range) throw new SqlException(SqlStates.UndefinedObject, "no scalar equality operator class for exclusion range");
@@ -343,10 +364,12 @@ internal static partial class StatementExecution
                         if (!resolved.Type.IsBooleanContext()) throw Errors.Type("exclusion predicate must be boolean");
                         ValidateIndexDependencies(resolved); dependencies.Add(resolved);
                     }
-                    var backing = PinIndexDependencies(new(name, ordinals.Select(ordinal => new CatalogIndexKey(ordinal)).ToArray(), Kind: exclusion.Method == "gist" ? (byte)2 : (byte)0, Predicate: exclusion.PredicateText), dependencies, meter);
+                    var constraint = new CatalogExclusion(name, name, ordinals, operators, symbols);
+                    dependencies.AddRange(ExclusionDependencies(table, keys, constraint));
+                    var backing = PinIndexDependencies(new(name, keys, Kind: exclusion.Method == "gist" ? (byte)2 : (byte)0, Predicate: exclusion.PredicateText), dependencies, meter);
                     if (backing.Kind != 0 && backing.TimezoneDependencies is not null) throw Errors.Unsupported("named time-zone dependencies on GiST predicates");
                     indexes.Add(backing);
-                    exclusions.Add(new(name, name, ordinals, operators)); break;
+                    exclusions.Add(constraint); break;
                 }
                 case "foreign":
                     if (definition.Parent != table.Name && (!catalog.Tables.Any(item => item.Name == definition.Parent) && RelationExists(catalog, definition.Parent!) || (catalog.Views ?? []).Any(view => view.Name == definition.Parent && view.Materialized)))

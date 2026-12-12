@@ -5,7 +5,7 @@ public sealed partial class Database
     internal ValueTask<GistTree> GistAsync(CatalogTable table, CatalogIndex index, PendingDatabase? pending, DatabaseSnapshot snapshot, CancellationToken token)
     {
         if (index.Domain is { } domain) return domain.Database.GistAsync(table with { Domain = null }, index with { Domain = null }, domain.Pending, domain.Snapshot, token);
-        return GistTree.BuildAsync(IndexTree(index, pending, snapshot), index.Keys.Select(key => table.Columns[key.Column].Type).ToArray(), token);
+        return GistTree.BuildAsync(IndexTree(index, pending, snapshot), index.Keys.Select(key => key.GistType(table)).ToArray(), token);
     }
 }
 internal static partial class StatementExecution
@@ -14,25 +14,41 @@ internal static partial class StatementExecution
     {
         using var unmetered = meter.SuppressCost();
         if (ResolveIndexPredicate(table, index, catalog) is { } predicate && !QueryExecution.Keeps(predicate, values, meter)) return null;
-        var bound = GistBounds.FromValues(index.Keys.Select(key => values[key.Column]).ToArray(), index.Keys.Select(key => table.Columns[key.Column].Type).ToArray());
+        var row = index.Keys.Select(key => key.Expression is { } sql
+            ? Evaluate.Expr(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(sql), catalog, meter.Temporal), Columns(table))), meter, row: values)
+            : values[key.Column]).ToArray();
+        var bound = GistBounds.FromValues(row, index.Keys.Select(key => key.GistType(table)).ToArray());
         return bound is null ? null : new(new(GistTree.LeafKey(bound, record.Key), []), [], false);
     }
     private static async ValueTask<StatementResult> CreateGist(Database database, PendingDatabase pending, CatalogTable table,
         CreateIndexSyntax create, Meter meter, CancellationToken token)
     {
-        var keys = new List<CatalogIndexKey>();
+        var keys = new List<CatalogIndexKey>(); var parts = new List<string>(); var dependencies = new List<Resolved>();
         foreach (var key in create.Keys)
         {
             var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(key.Expression, pending.Catalog, meter.Temporal), Columns(table)));
-            if (resolved.Op != "column") throw Errors.Unsupported("GiST expression index");
-            GistBounds.ValidateType(resolved.Type, table.Columns[resolved.Slot].Type);
+            ValidateStoredExpression(key.Expression, immutable: true);
+            ValidateIndexDependencies(resolved);
+            GistBounds.ValidateType(resolved.Type, resolved.Op == "column" ? table.Columns[resolved.Slot].Type : null);
             if (key.Ordered || key.Options != 0) throw Errors.Unsupported("GiST ordering options");
-            keys.Add(new(resolved.Slot));
+            var opclass = CatalogOpclass.Resolve(resolved.Type, key.Opclass);
+            if (opclass is null && key.Opclass is not null)
+                throw new SqlException(SqlStates.UndefinedObject, $"operator class {key.Opclass} does not exist for access method gist");
+            if (resolved.Op == "column")
+            {
+                keys.Add(new(resolved.Slot) { Opclass = opclass });
+                parts.Add(table.Columns[resolved.Slot].Name);
+            }
+            else
+            {
+                keys.Add(new(-1, key.Text) { GistExpressionType = new(resolved.Type), Opclass = opclass });
+                parts.Add(key.Expression.Op == "call" ? key.Expression.Text : "expr");
+                dependencies.Add(resolved);
+            }
         }
         // gist.md §5.1/§5.2: no uniqueness; up to 32 key columns (54011); an optional partial predicate.
         if (create.Unique) throw new SqlException(SqlStates.FeatureNotSupported, "access method gist does not support unique indexes");
         if (keys.Count > 32) throw new SqlException(SqlStates.TooManyColumns, "cannot use more than 32 columns in an index");
-        var dependencies = new List<Resolved>();
         if (create.Predicate is { } predicate)
         {
             ValidateStoredExpression(predicate, immutable: true); var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(predicate, pending.Catalog, meter.Temporal), Columns(table)));
@@ -41,7 +57,7 @@ internal static partial class StatementExecution
         }
         if (create.Name is { } explicitName && (create.Attached ? RelationExists(pending.Catalog, explicitName) : RelationExistsAnywhere(pending.Catalog, explicitName)))
         { if (create.IfNotExists) return new([], []); throw new SqlException(SqlStates.DuplicateTable, "relation already exists"); }
-        var parts = keys.Select(key => table.Columns[key.Column].Name).ToList(); var used = new HashSet<string>(StringComparer.Ordinal);
+        var used = new HashSet<string>(StringComparer.Ordinal);
         for (var i = 0; i < parts.Count; i++)
         {
             var original = parts[i]; var suffix = 0;

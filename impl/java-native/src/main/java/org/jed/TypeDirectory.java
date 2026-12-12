@@ -28,7 +28,7 @@ final class TypeDirectory {
     /** The type reference code of a scalar type. */
     static final int SCALAR = 26;
     static final int GROUP = 10;
-    static final int FLAG_PAIRS = 0x20, FLAG_OWN_GIST = 0x40, KIND_MASK = 0x1F;
+    static final int FLAG_PAIRS = 0x20, FLAG_OWN_GIST = 0x40, FLAG_DECIMAL_TYPMOD = 0x80, KIND_MASK = 0x1F;
     static final int KIND_CLASS = 0, KIND_CUSTOM = 0x07, KIND_NONE = 0x18;
     static final long PRELOADED_VERSION = 1;
     static final int MAX_LENGTH = 10_485_760;
@@ -78,7 +78,7 @@ final class TypeDirectory {
     static Identity hostIdentity(HostType host) {
         if (host.unavailable != null) return host.unavailable;
         HostType.HostClass c = host.hostClass();
-        int flags = switch (host.comparison()) { case CLASS -> KIND_CLASS; case CUSTOM_KEY -> KIND_CUSTOM; case NONE -> KIND_NONE; } | (host.hasGist() ? FLAG_OWN_GIST : 0);
+        int flags = switch (host.comparison()) { case CLASS -> KIND_CLASS; case CUSTOM_KEY -> KIND_CUSTOM; case NONE -> KIND_NONE; } | (host.hasGist() ? FLAG_OWN_GIST : 0) | (host.decimalTypmod() ? FLAG_DECIMAL_TYPMOD : 0);
         return new Identity(host.name(), host.componentId(), host.version(), c.code(), c.isBytes() ? c.width() : 0, flags);
     }
 
@@ -264,7 +264,9 @@ final class TypeDirectory {
             int i = in.u16(); int typmod = (int) in.unsigned(4);
             if (i >= slots.size()) throw corrupt("a type reference past the type directory");
             if (typmod < -1) throw corrupt("a negative type modifier");
-            Slot slot = slots.get(i); slot.used = true; slot.typmods.add(typmod);
+            Slot slot = slots.get(i);
+            if ((slot.identity.flags() & FLAG_DECIMAL_TYPMOD) != 0) unpack("decimal", typmod);
+            slot.used = true; slot.typmods.add(typmod);
             return new Ref(slot, typmod);
         }
         /** A scalar reference (its code 26 already read): the type and typmod a column, field or element declares. */
@@ -277,6 +279,7 @@ final class TypeDirectory {
         SqlType rangeElement(Encoding.Reader in) {
             Ref ref = ref(in);
             if (ref.typmod() != -1) throw corrupt("a range element with a type modifier");
+            if (ref.slot().host != null) ref.slot().host.requireAvailable();
             SqlType element = unpack(ref.slot().identity.name(), -1);
             return switch (element.kind()) {
                 case I32, I64, DECIMAL, DATE, TIMESTAMP, TIMESTAMPTZ -> element;
@@ -286,6 +289,9 @@ final class TypeDirectory {
         /** A persisted function signature's type reference, code included: a scalar with no typmod. */
         SqlType signature(Encoding.Reader in) {
             if (in.u8() != SCALAR) throw corrupt("invalid host-dep type reference");
+            return signatureBody(in);
+        }
+        SqlType signatureBody(Encoding.Reader in) {
             Ref ref = ref(in);
             if (ref.typmod() != -1) throw corrupt("a type modifier in a function signature");
             if (ref.slot().host != null) return ref.slot().host.type();
@@ -311,8 +317,7 @@ final class TypeDirectory {
         int flags = in.u8(), kind = flags & KIND_MASK;
         if (!lowercaseIdentifier(name)) throw corrupt("type directory entry " + name + ": not a type name");
         if (!component.isEmpty() && (builtinTypeName(name) || !layout.host())) throw corrupt("type directory entry " + name + ": a host type with a built-in name or a class a host may not claim");
-        if ((flags & 0x80) != 0 || kind != KIND_CLASS && kind != KIND_CUSTOM && kind != KIND_NONE || kind != KIND_CLASS && !varbytesClass(code)
-            || (flags & FLAG_OWN_GIST) != 0 && (layout.integer() || boolClass(code))) throw corrupt("type directory entry " + name + ": invalid flags");
+        if ((flags & FLAG_DECIMAL_TYPMOD) != 0 && (component.isEmpty() || !layout.id().equals("decimal")) || kind != KIND_CLASS && kind != KIND_CUSTOM && kind != KIND_NONE || kind != KIND_CLASS && !varbytesClass(code)) throw corrupt("type directory entry " + name + ": invalid flags");
         List<Pair> pairs = new ArrayList<>();
         if ((flags & FLAG_PAIRS) != 0) {
             if (kind != KIND_CLASS || (flags & FLAG_OWN_GIST) != 0) throw corrupt("type directory entry " + name + ": class-rule pairs on a type that takes no class rule");
@@ -354,8 +359,7 @@ final class TypeDirectory {
 
     /**
      * Binds an entry to this core: a preloaded entry must match the running jed's preloaded type
-     * exactly. One whose class no host could claim and that does not match makes the open XX002; any
-     * other unmatched entry is unavailable (host-types.md §9), which this core does not model yet.
+     * exactly. Since v83 every layout class can have an unavailable placeholder (host-types.md §9).
      */
     private static void resolve(Slot slot) {
         Identity id = slot.identity;
@@ -365,8 +369,8 @@ final class TypeDirectory {
             String reason = p == null ? "it is not a type of this version of jed"
                 : id.version() != PRELOADED_VERSION ? "the database was written with version " + id.version() + ", but version " + PRELOADED_VERSION + " is preloaded"
                 : "the database was written with another layout than the preloaded one";
-            if (!layoutClass(id.classCode()).host()) throw new SqlException("XX002", "type \"" + id.name() + "\" is not available: " + reason);
-            throw unsupported("an unavailable type (" + id.name() + ": " + reason + ")");
+            slot.host = HostType.unavailable(id, slot.pairs, reason);
+            return;
         }
         Environment environment = OPENING.get();
         HostType host = environment == null ? null : environment.hostType(id.name());

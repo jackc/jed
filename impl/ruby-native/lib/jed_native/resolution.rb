@@ -38,6 +38,7 @@ module JedNative
         end
       when :cast
         arg = expression.args.first
+        validate_explicit_cast(arg, expression.type)
         # An array cast with the same element type is the identity (array.md
         # §7), including a constructor whose elements already have that type.
         return arg if (expression.type.end_with?('[]') || Types::RANGES.key?(expression.type) || expression.type == 'jsonpath') && expression.type == arg.type && !expression.extra&.dig(:type_mod)
@@ -47,7 +48,7 @@ module JedNative
         if expression.type == 'jsonpath' && arg.kind == :cast && arg.args.first.kind == :literal && arg.args.first.value.nil?
           expression.args = [arg.args.first]
         end
-        if expression.type == 'jsonpath' && !%w[text jsonpath null unknown].include?(arg.type)
+        if expression.type == 'jsonpath' && !%w[text bpchar jsonpath null unknown].include?(arg.type)
           raise Error.new('42846', 'cannot cast source type to jsonpath')
         end
         # A bare parameter cast to a scalar type takes that type (api.md §5):
@@ -87,8 +88,14 @@ module JedNative
         if COMPARISONS.include?(expression.value)
           validate_comparison(left, right)
         end
-        if FLOAT_OPERATORS.include?(expression.value) && [left.type, right.type].sort == %w[f32 f64]
-          expression.args = expression.args.map { |arg| widen_float(arg) }
+        if FLOAT_OPERATORS.include?(expression.value)
+          # Float pairs widen in the operator. Crossing into the float
+          # family and interval scaling need an explicit float8 operand.
+          if %w[* /].include?(expression.value) && [left.type, right.type].include?('interval')
+            expression.args = expression.args.map { |arg| float_argument(arg, 'f64') }
+          elsif [left.type, right.type].any? { |t| %w[f32 f64].include?(t) }
+            expression.args = expression.args.map { |arg| %w[f32 f64].include?(arg.type) ? arg : float_argument(arg, 'f64') }
+          end
         end
       when :call
         if expression.value == 'nullif'
@@ -169,8 +176,35 @@ module JedNative
       end
     end
 
-    def widen_float(expression)
-      expression.type == 'f32' ? Expression.new(kind: :cast, type: 'f64', args: [expression]) : expression
+    def float_argument(arg, target)
+      return arg unless FunctionCatalog::CAST_MODES[[arg.type, target]] == 'implicit'
+      if arg.kind == :literal && arg.extra.is_a?(Hash) && arg.extra[:untyped]
+        return Expression.new(kind: :literal, type: target, value: cast_value(arg.value, target, source_type: arg.type))
+      end
+      Expression.new(kind: :cast, type: target, args: [arg])
+    end
+
+    def widen_float(expression) = float_argument(expression, 'f64')
+
+    # Missing scalar and element casts fail while resolving, including on
+    # an empty table. The unsupported PostgreSQL pairs retain 0A000.
+    def validate_explicit_cast(arg, target)
+      source = arg.type
+      return if source == target || %w[unknown null record].include?(source) || arg.kind == :param
+      return if source == 'text' && arg.kind == :literal && arg.extra&.dig(:untyped)
+      from, to = source.delete_suffix('[]'), target.delete_suffix('[]')
+      builtins = TypeDirectory::PRELOADED
+      return unless (builtins.key?(from) || Types::RANGES.key?(from)) && (builtins.key?(to) || Types::RANGES.key?(to))
+      if target.end_with?('[]') != source.end_with?('[]')
+        return if source == 'text' || target == 'text'
+      else
+        return if from == to || FunctionCatalog::CAST_MODES.key?([from, to])
+        return if Types::RANGES.key?(from) && to == 'text'
+        deferred = from == 'bytea' && Types::INTEGER_BITS.key?(to) || to == 'bytea' && Types::INTEGER_BITS.key?(from) ||
+                   from == 'jsonb' && %w[boolean i16 i32 i64 decimal f32 f64].include?(to) || from == 'text' && Types::RANGES.key?(to)
+        raise Error.new('0A000', "cast from #{source} to #{target} is not implemented") if deferred
+      end
+      raise Error.new('42846', "cannot cast type #{source} to #{target}")
     end
 
     def validate_comparison(left, right)
@@ -183,7 +217,12 @@ module JedNative
           left.args.zip(right.args).each { |a, b| validate_comparison(a, b) }
         end
       else
-        common_type(left.type, right.type)
+        begin
+          common_type(left.type, right.type)
+        rescue Error => error
+          raise unless %w[42804 42846].include?(error.sqlstate)
+          raise Error.new('42883', "operator does not exist for #{left.type} and #{right.type}")
+        end
       end
     end
 

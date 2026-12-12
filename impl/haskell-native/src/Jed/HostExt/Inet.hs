@@ -263,12 +263,12 @@ cidrNtop a
 -- Functions ---------------------------------------------------------------------------------------
 
 inetInfo, cidrInfo :: HostInfo
-inetInfo = HostInfo HcVarbytes 'I' True 0 "jed.example/inet" 0 (fmap (LBytes . toBody) . parseAddr False) (ntop . fromBody . laneBytes) Nothing [] (Just inetGistRoutines) Nothing
-cidrInfo = HostInfo HcVarbytes 'I' False 0 "jed.example/inet" 0 (fmap (LBytes . toBody) . parseAddr True) (\l -> let a = fromBody (laneBytes l) in addrText a ++ "/" ++ show (aBits a)) Nothing [("inet", id)] (Just inetGistRoutines) Nothing -- the bodies share one form
+inetInfo = HostInfo HcVarbytes 'I' True 0 "jed.example/inet" 0 (fmap (LBytes . toBody) . parseAddr False) (ntop . fromBody . laneBytes) Nothing [] (Just inetGistRoutines) (const True) Nothing
+cidrInfo = HostInfo HcVarbytes 'I' False 0 "jed.example/inet" 0 (fmap (LBytes . toBody) . parseAddr True) (\l -> let a = fromBody (laneBytes l) in addrText a ++ "/" ++ show (aBits a)) Nothing [("inet", id)] (Just inetGistRoutines) (const True) Nothing -- the bodies share one form
 
 -- | inet_ops as the tree reads it (host-types.md §7, §11).
 inetGistRoutines :: GistRoutines
-inetGistRoutines = GistRoutines "inet_ops" [("network_" ++ nm ++ "_" ++ l ++ "_" ++ r, sym) | (sym, nm) <- [("<<", "sub"), ("<<=", "subeq"), (">>", "sup"), (">>=", "supeq"), ("&&", "overlap")], l <- ["inet", "cidr"], r <- ["inet", "cidr"]] leafKey unionBound (\b sym q -> consistent b sym (Value tInet (DBytes q)))
+inetGistRoutines = GistRoutines "inet_ops" [("network_" ++ nm ++ "_" ++ l ++ "_" ++ r, sym) | (sym, nm) <- [("<<", "sub"), ("<<=", "subeq"), (">>", "sup"), (">>=", "supeq"), ("&&", "overlap")], l <- ["inet", "cidr"], r <- ["inet", "cidr"]] leafKey unionBound True (\b sym q -> consistent b sym (Value tInet (DBytes q)))
 
 tInet, tCidr :: SqlType
 tInet = tHostType "inet" inetInfo
@@ -330,6 +330,7 @@ inetRegistry =
         , HostCast tCidr tText (pick "text" [tCidr]) CcExplicit
         ]
     , hrOps = ops
+    , hrPrefixes = []
     , hrGist = [gist "inet", gist "cidr"]
     , hrAggs = []
     }

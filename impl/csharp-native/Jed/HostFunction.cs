@@ -4,15 +4,48 @@ public enum FunctionVolatility { Immutable, Stable, Volatile }
 public delegate SqlValue HostScalarKernel(IReadOnlyList<SqlValue> arguments);
 public delegate void HostBatchKernel(IReadOnlyList<IReadOnlyList<SqlValue>> arguments, IList<SqlValue> output);
 
-/// <summary>A strict host scalar overload. Host code owns its declared semantics and cost.</summary>
+/// <summary>Services available during a host scalar call (extensibility.md §4.2.6).</summary>
+public readonly ref struct HostCallContext
+{
+    private readonly Meter meter;
+    private readonly FunctionVolatility volatility;
+    internal HostCallContext(Meter meter, FunctionVolatility volatility) { this.meter = meter; this.volatility = volatility; }
+    public void Charge(long units) { meter.Charge(units); meter.Guard(); }
+    public void ReserveScalar(long bytes) => meter.ScalarReserve(bytes);
+    public int TimeZoneOffset(long instantMicros)
+    {
+        if (volatility == FunctionVolatility.Immutable)
+            throw new SqlException(SqlStates.ReadingSqlDataNotPermitted, "immutable function cannot read the session time zone");
+        Charge(Costs.Timezone);
+        return meter.Temporal.ResolveZone().OffsetAt(instantMicros).Seconds;
+    }
+    public byte[] RandomBytes(int count)
+    {
+        if (volatility != FunctionVolatility.Volatile)
+            throw new SqlException(SqlStates.ReadingSqlDataNotPermitted, "only volatile functions can read the random source");
+        return meter.Uuid.Draw(count);
+    }
+}
+public delegate SqlValue HostContextKernel(HostCallContext context, IReadOnlyList<SqlValue> arguments);
+
+/// <summary>A host scalar overload. Host code owns its declared semantics and cost.</summary>
 public sealed class HostFunction
 {
     public string Name { get; }
     public IReadOnlyList<SqlType> Arguments { get; }
     public SqlType Result { get; }
     public FunctionVolatility Volatility { get; init; } = FunctionVolatility.Volatile;
+    public bool Strict { get; init; } = true;
+    public bool Traps { get; init; } = true;
+    public bool PreservesEquality { get; init; }
+    internal bool ChargesGrowth { get; init; }
     public bool CrossCoreDeterministic { get; init; }
     public long Cost { get; init; } = 1;
+    public long SizeCost { get; init; }
+    internal HostContextKernel? ContextKernel { get; }
+    public HostFunction(string name, IEnumerable<SqlType> arguments, SqlType result, HostContextKernel kernel)
+        : this(name, arguments, result, _ => throw new SqlException(SqlStates.ReadingSqlDataNotPermitted, "call context unavailable"))
+    { ContextKernel = kernel ?? throw new ArgumentNullException(nameof(kernel)); }
     public string? ComponentId { get; init; }
     public uint? SemanticVersion { get; init; }
     internal HostBatchKernel Kernel { get; }
@@ -48,7 +81,7 @@ public sealed class HostFunction
     }
     internal void Validate()
     {
-        if (Name.Length == 0 || Name.Contains('\0') || Cost < 0 || !Enum.IsDefined(Volatility))
+        if (Name.Length == 0 || Name.Contains('\0') || Cost < 0 || SizeCost < 0 || !Enum.IsDefined(Volatility))
             throw new SqlException(SqlStates.InvalidParameterValue, "invalid host function declaration");
         if (Arguments.Append(Result).Any(type => type.Kind is SqlKind.Unknown or SqlKind.Array or SqlKind.Range or SqlKind.Composite))
             throw new SqlException(SqlStates.InvalidParameterValue, "host functions require exact scalar types");

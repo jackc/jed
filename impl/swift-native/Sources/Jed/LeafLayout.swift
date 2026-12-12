@@ -15,7 +15,7 @@ internal struct LeafLayout: Sendable, Equatable {
                  .scalar(.timestamp), .scalar(.timestamptz), .scalar(.time), .scalar(.boolean), .scalar(.uuid):
                 result.keyOffsets[column] = offset
                 offset += ValueCodec.fixedWidth(types[column].type)!
-            case .host(let host) where host.layoutClass.fixedKeyWidth:
+            case .host(let host) where host.layoutClass.fixedKeyWidth && host.layoutClass.lane != .scalar:
                 result.keyOffsets[column] = offset
                 offset += ValueCodec.fixedWidth(types[column].type)!
             default: break
@@ -34,7 +34,15 @@ internal struct LeafLayout: Sendable, Equatable {
 }
 
 internal enum LeafValue {
+    private static func decimalCarrier(_ type: TypeDescriptor) -> TypeDescriptor? {
+        guard case .host(let host) = type.type, host.decimalIO,
+              let typmod = type.hostTypmod, let modifier = HostTypeReference.decimalModifier(typmod) else { return nil }
+        var carrier = TypeDescriptor(.scalar(.decimal))
+        carrier.decimal = modifier
+        return carrier
+    }
     static func width(_ type: TypeDescriptor) -> Int? {
+        if let carrier = decimalCarrier(type) { return width(carrier) }
         if type.type == .scalar(.decimal), let mod = type.decimal, mod.precision <= 38 {
             return mod.precision <= 4 ? 2 : mod.precision <= 9 ? 4 : mod.precision <= 18 ? 8 : 16
         }
@@ -50,7 +58,7 @@ internal enum LeafValue {
         case .scalar(.decimal): width(type).map { $0 <= 8 } ?? false
         // bytes(2/4/8) takes kinds 1 and 6 over the integer its body would
         // encode (format.md v68 notes).
-        case .host(let host): host.layoutClass.lane == .integer || [.bytes(2), .bytes(4), .bytes(8)].contains(host.layoutClass)
+        case .host(let host): host.layoutClass.lane == .integer || (host.decimalIO && width(type).map { $0 <= 8 } == true) || [.bytes(2), .bytes(4), .bytes(8)].contains(host.layoutClass)
         default: false
         }
     }
@@ -67,6 +75,7 @@ internal enum LeafValue {
         return (whole.negative && kept != "0", kept)
     }
     static func encode(_ value: SQLValue, type: TypeDescriptor) throws -> [UInt8] {
+        if let carrier = decimalCarrier(type), case .host(let host) = value { return try encode(host.carrier, type: carrier) }
         if type.type == .scalar(.decimal), let width = width(type), let mod = type.decimal {
             guard case .decimal(let value) = value else { throw JedError("42804", "expected decimal slot") }
             let (negative, digits) = unscaled(value, scale: mod.scale)
@@ -91,6 +100,9 @@ internal enum LeafValue {
         return .decimal(SQLDecimal(negative: negative && !big.isZero, magnitude: big, scale: max(scale, 0)))
     }
     static func decode(_ bytes: ArraySlice<UInt8>, type: TypeDescriptor) throws -> SQLValue {
+        if let carrier = decimalCarrier(type), case .host(let host) = type.type {
+            return try host.wrap(carrier: decode(bytes, type: carrier))
+        }
         if type.type == .scalar(.decimal), let width = width(type), let mod = type.decimal {
             if width == 16 {
                 guard bytes.count == 16 else { throw JedError.corruption("invalid decimal slot") }

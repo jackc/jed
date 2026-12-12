@@ -61,7 +61,7 @@ internal enum ValueCodec {
             do { text = try SQLText(utf8: bytes) } catch { throw JedError.corruption("invalid UTF-8 in stored text") }
             if type.type == .scalar(.text) { return .text(text) }
             if type.type == .scalar(.bpchar) { return .bpchar(text) }
-            return type.type == .scalar(.json) ? .json(text) : .jsonpath(text)
+            return type.type == .scalar(.json) ? .json(text) : .jsonpath(try JSONPathProgram.storedText(text))
         case .scalar(.bytea): return .bytea(bytes)
         case .host(let host) where host.layoutClass == .varbytes: return .host(SQLHostValue(type: host, payload: .bytes(bytes)))
         default: return try decodeBody(bytes, type: type)
@@ -83,7 +83,10 @@ internal enum ValueCodec {
         case .bool: return 1
         case .int16: return 2
         case .int32: return 4
-        case .int64: return 8
+        case .int64, .float64: return 8
+        case .float32: return 4
+        case .interval: return 16
+        case .jsonb, .decimal: return nil
         }
     }
 
@@ -101,7 +104,10 @@ internal enum ValueCodec {
             case .bool: 1
             case .int16: 2
             case .int32: 4
-            case .int64: 8
+            case .int64, .float64: 8
+            case .float32: 4
+            case .interval: 16
+            case .jsonb, .decimal: nil
             }
         default: nil
         }
@@ -243,7 +249,8 @@ internal enum ValueCodec {
                 return .boolean(byte == 1)
             case .text, .json, .jsonpath, .bpchar:
                 let count = Int(try reader.u16()); let text = try reader.text(count)
-                return scalar == .text ? .text(text) : scalar == .bpchar ? .bpchar(text) : scalar == .json ? .json(text) : .jsonpath(text)
+                if scalar == .jsonpath { return .jsonpath(try JSONPathProgram.storedText(text)) }
+                return scalar == .text ? .text(text) : scalar == .bpchar ? .bpchar(text) : .json(text)
             case .bytea: let count = Int(try reader.u16()); return .bytea(Array(try reader.take(count)))
             case .uuid: return .uuid(try SQLUUID(bytes: Array(reader.take(16))))
             case .decimal: return .decimal(try readDecimal(&reader))

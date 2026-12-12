@@ -8,7 +8,8 @@ internal static class HostFunctionResolve
             function.Name == expression.Text && function.Arguments.Count == expression.Args.Length).ToArray() ?? [];
         if (functions.Length == 0 || expression.Args.Any(argument => argument.Op is "named" or "variadic")) return builtin(expression);
         var operands = expression.Args.Select(argument => Resolve.Expr(argument)).ToArray();
-        if (operands.Any(argument => argument.Type == SqlType.Unknown) || expression.Args.Select((argument, index) => (argument, index)).Any(item => item.argument.Op == "text" && functions.Any(function => function.Arguments[item.index] != SqlType.Text && Resolve.ReadsStringLiteral(function.Arguments[item.index]))))
+        if (operands.Any(argument => argument.Type == SqlType.Unknown) ||
+            !functions.Any(function => function.Arguments.SequenceEqual(operands.Select(value => value.Type))) && expression.Args.Select((argument, index) => (argument, index)).Any(item => item.argument.Op == "text" && functions.Any(function => function.Arguments[item.index] != SqlType.Text && Resolve.ReadsStringLiteral(function.Arguments[item.index]))))
             return UnknownArguments(expression, functions, builtin);
         Resolved? native = null; SqlException? nativeError = null;
         try { native = builtin(expression); }
@@ -30,9 +31,9 @@ internal static class HostFunctionResolve
         var best = candidates.Count == 0 ? int.MaxValue : candidates.Min(candidate => candidate.Score);
         if (native is not null && nativeScore <= best) return native;
         if (best == int.MaxValue) throw nativeError ?? new SqlException(SqlStates.UndefinedFunction, "no matching host function");
-        var winners = candidates.Where(candidate => candidate.Score == best).ToArray();
-        if (winners.Length != 1) throw new SqlException(SqlStates.AmbiguousFunction, "ambiguous host function");
-        var chosen = winners[0].Function;
+        var winners = expression.Context!.Environment!.Components.Winners(candidates, unknown: false);
+        if (winners.Count != 1) throw new SqlException(SqlStates.AmbiguousFunction, "ambiguous host function");
+        var chosen = winners[0];
         for (var i = 0; i < operands.Length; i++)
         {
             var target = chosen.Arguments[i];
@@ -65,8 +66,7 @@ internal static class HostFunctionResolve
             if (score < int.MaxValue) scored.Add((function, score));
         }
         if (scored.Count == 0) throw nativeError!;
-        var best = scored.Min(item => item.Score);
-        var winners = scored.Where(item => item.Score == best).Select(item => item.Function).ToList();
+        var winners = expression.Context!.Environment!.Components.Winners(scored, unknown: true);
         for (var position = 0; position < raw.Length && winners.Count > 1; position++)
         {
             if (raw[position] is not null) continue;

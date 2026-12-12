@@ -497,7 +497,7 @@ module JedNative
       @max_cost = @lifetime_max_cost = 0
       gist = gist.map do |index|
         details = secondary_metadata(stored, index)
-        operations = codec.gist_opclasses_for(stored, cols: details[:columns])
+        operations = codec.gist_opclasses_for(stored, cols: gist_key_descriptors(details))
         [index[:name], details, operations]
       end
       stored[:rows].each_with_index do |row, ordinal|
@@ -505,11 +505,8 @@ module JedNative
         unless gist.empty?
           key = row.respond_to?(:storage_key) ? row.storage_key : query_memory_storage_key(stored, row, stored[:rowids][ordinal], codec)
           gist.each do |name, details, operations|
-            next if details[:columns].any? { |column| row[column].nil? }
-            next if details[:predicate] && evaluate(details[:predicate], row) != true
-            values = Array.new(stored[:columns].length)
-            details[:columns].each { |column| values[column] = statistics_value(stored[:columns][column][:type], row[column]) }
-            bound = codec.gist_leaf_bound(operations, values, details[:columns])
+            bound = gist_row_bound(codec, operations, details, row)
+            next unless bound
             encoded = codec.gist_encode_bound(operations, bound)
             records[[:index, name, encoded + key]] = 4 + encoded.bytesize + key.bytesize
           end

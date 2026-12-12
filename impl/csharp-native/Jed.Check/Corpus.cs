@@ -155,6 +155,7 @@ internal static partial class Corpus
             _ = name switch
             {
                 "inet" => Jed.HostExtensions.Inet.Register(builder),
+                "tiers" => Jed.HostExtensions.Tiers.Register(builder),
                 "layouts" => Jed.HostExtensions.Layouts.Register(builder),
                 _ => throw new InvalidDataException($"unknown extension {name}")
             };

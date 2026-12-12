@@ -83,10 +83,10 @@ internal struct TypeDirectory: Sendable {
             }
             let flags = try r.u8()
             let kind = flags & 0x1F
-            guard flags & 0x80 == 0, kind == 0 || kind == 0x07 || kind == 0x18,
+            guard flags & 0x80 == 0 || (!component.utf8.isEmpty && fact.id == "decimal"), kind == 0 || kind == 0x07 || kind == 0x18,
                   kind == 0 || fact.id == "varbytes" else { throw JedError.corruption("invalid type directory flags") }
-            let integer = ["int16", "int32", "int64", "bool"].contains(fact.id)
-            guard flags & 0x40 == 0 || !integer else { throw JedError.corruption("an own GiST opclass on an integer or bool class") }
+            guard flags & 0x40 == 0 || ["int16", "int32", "int64", "bool", "bytes", "varbytes"].contains(fact.id)
+            else { throw JedError.corruption("invalid host GiST layout class") }
             var entry = Entry(name: name, component: component, version: version, classCode: code, width: width, flags: flags & ~0x20)
             if flags & 0x20 != 0 {
                 guard kind == 0, flags & 0x40 == 0 else { throw JedError.corruption("type directory pairs on a non-class type") }
@@ -144,11 +144,22 @@ internal struct TypeDirectory: Sendable {
         }
         func visit(_ use: CatalogTypeUse) { visit(use.type, typmod: use.hostTypmod) }
         for composite in image.composites { for field in composite.fields { visit(field.type) } }
-        for domain in image.domains { visit(domain.base) }
+        func dependencies(_ list: [CatalogHostDependency]) {
+            for host in list {
+                for case .concrete(let type) in host.arguments + [host.result] { visit(type) }
+            }
+        }
+        for domain in image.domains {
+            visit(domain.base)
+            for check in domain.checks { dependencies(check.expression.hosts) }
+        }
         for table in image.tables {
-            for column in table.columns { visit(column.type) }
-            for check in table.checks { for host in check.hosts { host.arguments.forEach { visit($0) }; visit(host.result) } }
-            for index in table.indexes { for host in index.hosts { host.arguments.forEach { visit($0) }; visit(host.result) } }
+            for column in table.columns { visit(column.type); dependencies(column.generated?.hosts ?? []) }
+            for check in table.checks { dependencies(check.hosts) }
+            for index in table.indexes {
+                dependencies(index.hosts)
+                for type in index.expressionTypes { visit(type) }
+            }
         }
         // Pairs record the 7i class rule (format.md *Type directory entry*):
         // one per used typmod whose class is not the entry's.

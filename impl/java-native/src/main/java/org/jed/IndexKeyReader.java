@@ -31,7 +31,7 @@ final class IndexKeyReader {
         }
         void value(SqlType type, boolean collated, int depth) {
             if (depth > 256) throw invalid();
-            switch (type.kind()) {
+            switch (HostTypes.layoutKind(type)) {
                 case BOOLEAN -> { if (byteValue() > 1) throw invalid(); }
                 case I16 -> skip(2);
                 case I32, F32, DATE -> skip(4);

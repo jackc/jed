@@ -24,6 +24,7 @@ internal extension CatalogImage {
             for index in view.dependencies.indices { view.dependencies[index].columns.sort() }
             return .view(view)
         }
+        output += definitions.map(CatalogEntry.definition)
         return output
     }
 
@@ -41,6 +42,7 @@ internal extension CatalogImage {
             case .statistic(let value): rawStats.append(value)
             case .enumType(let value): image.enums.append(value)
             case .domain(let value): image.domains.append(value)
+            case .definition(let value): image.definitions.append(value)
             }
         }
         try image.validateReferences(catalogID: catalogID)
@@ -198,6 +200,33 @@ internal extension CatalogImage {
                     return Set(ordinals) == referenced
                 }
                 guard uniqueKey else { throw JedError.corruption("foreign key does not reference a unique key") }
+            }
+            for index in table.indexes where index.kind != 0 {
+                var required: [HostTypeReference] = [], descriptors = index.expressionTypes.makeIterator()
+                for key in index.keys {
+                    let resolved: TypeDescriptor
+                    switch key {
+                    case .column(let column):
+                        guard table.columns.indices.contains(column) else { throw JedError.corruption("invalid index column") }
+                        resolved = try table.columns[column].type.resolve(types)
+                    case .expression:
+                        guard index.kind == 2, let descriptor = descriptors.next() else { throw JedError.corruption("invalid index descriptor") }
+                        resolved = try CatalogTypeUse(descriptor).resolve(types)
+                    }
+                    if case .host(let host) = resolved.type, index.kind == 1 || host.gist != nil {
+                        guard host.layoutClass.lane != .scalar else { throw JedError.corruption("invalid host opclass layout") }
+                        required.append(host)
+                    } else if index.kind == 1, (try? GinOpclass(type: resolved)) == nil {
+                        throw JedError.corruption("invalid GIN key")
+                    }
+                }
+                guard descriptors.next() == nil, required == index.opclasses.map(\.type) else {
+                    throw JedError.corruption("operator class dependencies disagree with keys")
+                }
+                if !index.hosts.isEmpty, index.expressionTypes.isEmpty, index.predicate == nil,
+                   !table.exclusions.contains(where: { $0.index == index.name && $0.elements.contains { $0.strategy == 2 } }) {
+                    throw JedError.corruption("index has no expression requiring host bindings")
+                }
             }
             for exclusion in table.exclusions {
                 guard let index = table.indexes.first(where: { $0.name == exclusion.index }), !index.unique,

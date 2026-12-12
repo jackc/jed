@@ -45,10 +45,16 @@ module JedNative
       elements = statement[:elements] || []
       elements.each do |element|
         node = element[:expr]
-        raise Error.new('0A000', "#{method} expression keys are not supported") unless node[:kind] == :column
-        column = stored[:columns].find { |item| item[:name] == node[:name] }
-        raise Error.new('42703', "unknown column #{node[:name]}") unless column
-        auxiliary_type_gate(method, column[:type])
+        if node[:kind] == :column
+          column = stored[:columns].find { |item| item[:name] == node[:name] }
+          raise Error.new('42703', "unknown column #{node[:name]}") unless column
+          auxiliary_type_gate(method, column[:type])
+        else
+          raise Error.new('0A000', 'GIN expression keys are not supported') if method == 'gin'
+          scope = table_columns(stored)
+          validate_index_expression(node, scope)
+          auxiliary_type_gate(method, compile(node, scope).type)
+        end
         if element[:direction_explicit] || element[:direction] == :desc || element[:nulls]
           raise Error.new('0A000', "#{method} does not accept key ordering options")
         end
@@ -387,7 +393,7 @@ module JedNative
       positions = table[:rows].each_with_index.to_h { |row, ordinal| [row_keys.fetch(row.object_id), ordinal] }.freeze
       definitions.each do |definition|
         details = secondary_metadata(table, definition)
-        if details[:columns].any?(&:nil?)
+        if details[:kind] == 'gin' && details[:columns].any?(&:nil?)
           raise Error.new('0A000', 'GIN/GiST expression keys are not supported')
         end
         details[:types].each { |type| auxiliary_type_gate(details[:kind], type) }
@@ -464,12 +470,10 @@ module JedNative
                          runs: runs.transform_values(&:freeze).freeze)
         else
           shape = { columns: table[:columns] }
-          ops = codec.gist_opclasses_for(shape, cols: details[:columns])
+          ops = codec.gist_opclasses_for(shape, cols: gist_key_descriptors(details))
           table[:rows].each do |row|
-            next if details[:columns].any? { |column| row[column].nil? }
-            next if details[:predicate] && evaluate(details[:predicate], row) != true
-            values = row.each_with_index.map { |value, i| statistics_value(table[:columns][i][:type], value) }
-            entries << [codec.gist_leaf_bound(ops, values, details[:columns]), row_keys.fetch(row.object_id)]
+            bound = gist_row_bound(codec, ops, details, row)
+            entries << [bound, row_keys.fetch(row.object_id)] if bound
           end
           tree = entries.empty? ? nil : codec.gist_build(ops, entries)
           count, height = 0, 0
@@ -495,6 +499,20 @@ module JedNative
     ensure
       @cost, @lifetime_cost = cost, lifetime
       @max_cost, @lifetime_max_cost = maximum, lifetime_maximum
+    end
+
+    def gist_key_descriptors(details)
+      details[:columns].each_with_index.map { |column, i| column || { type: details[:types][i] } }
+    end
+
+    def gist_row_bound(codec, operations, details, row)
+      return nil if !row || (details[:predicate] && evaluate(details[:predicate], row) != true)
+      operations.each_with_index.map do |op, i|
+        col = details[:columns][i]
+        value = col ? row[col] : evaluate(details[:expressions][i], row)
+        return nil if value.nil?
+        codec.gist_comp_leaf(op, statistics_value(details[:types][i], value))
+      end
     end
 
     def secondary_metadata(table, index)

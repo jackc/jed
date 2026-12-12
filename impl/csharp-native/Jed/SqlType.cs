@@ -97,6 +97,8 @@ internal sealed record TypeSpec(SqlType Type, int? Precision = null, int? Scale 
 {
     // host-types.md §2.5: a host type's typmod (what typmod_in returned), on the type or its array element.
     internal int? Typmod { get; init; }
+    internal HostGistOpclass? SelectedGist { get; init; }
+    internal HostGistOpclass? Gist => SelectedGist ?? Type.Host?.GistOpclass;
     internal DomainUse? Domain { get; init; }
     // A cast target's compiled domain check plan (domain.md §3), bound with the catalog.
     internal DomainPlan? Plan { get; init; }
@@ -129,7 +131,7 @@ public static class SqlTypes
         new(type, h.Name, h.Name, h.Class.Range.Min, h.Class.Range.Max, 0, [], h.Category, h.IsPreferred));
 
     internal static bool IsInteger(this SqlType type) => type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 && type.Host is null;
-    internal static bool IsFloat(this SqlType type) => type.Kind is SqlKind.F32 or SqlKind.F64;
+    internal static bool IsFloat(this SqlType type) => type.Kind is SqlKind.F32 or SqlKind.F64 && !type.IsHost;
     internal static bool IsNumeric(this SqlType type) => type.IsInteger() || type.IsFloat() || type == SqlType.Decimal;
     internal static SqlType Parse(string name, Func<string, SqlType?>? namedType = null, Func<string, TypeSpec?>? domain = null) => ParseSpec(name, namedType, domain).Type;
     internal static TypeSpec ParseSpec(string name, Func<string, SqlType?>? namedType = null, Func<string, TypeSpec?>? domain = null, Func<string, HostType?>? host = null)

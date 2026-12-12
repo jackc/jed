@@ -46,11 +46,18 @@ internal enum CatalogEnvironment {
     static func checkIndex(_ index: CatalogIndex, table: CatalogTable, image: CatalogImage, environment: Environment,
                            borrowedTypes: TypeNamespace = [:], rowTypes: [TypeDescriptor]? = nil) throws {
         try IndexDependencies.validateZones(index, environment: environment)
+        for dependency in index.opclasses {
+            guard index.kind == 2, let host = environment.hosts.type(dependency.type.sqlName),
+                  let opclass = host.gist, opclass.name == dependency.name.description,
+                  host.componentID == dependency.component, host.version == dependency.version else {
+                throw JedError("XX002", "stored operator class does not match the environment")
+            }
+        }
         // Resolve only definition metadata; this never evaluates a stored row or
         // calls a host kernel. Fresh nominal IDs cannot escape this check.
         let types = try image.resolvedTypes(catalogID: 0, borrowedTypes: borrowedTypes)
         let stored = try rowTypes ?? table.columns.map { try $0.type.resolve(types) }
-        let columns = VirtualColumn.attach(try table.columns.enumerated().map {
+        let columns = VirtualColumn.attach(table.columns.enumerated().map {
             ExpressionColumn(name: $0.element.name, qualifier: table.name, type: stored[$0.offset], index: $0.offset)
         }, table: table)
         let resolver = ExpressionResolver(columns: columns, composites: types)
@@ -75,6 +82,7 @@ internal enum CatalogEnvironment {
         try StoredExpressionDependencies.walk(expressions) { expression in
             try checkCollation(expression.collation?.name, image: image, environment: environment)
         }
-        try StoredExpressionDependencies.validateHosts(index.hosts, expressions: expressions, environment: environment)
+        try StoredExpressionDependencies.validateHosts(index.hosts, expressions: expressions, environment: environment,
+            operators: table.exclusionOperators(index.name, environment: environment))
     }
 }

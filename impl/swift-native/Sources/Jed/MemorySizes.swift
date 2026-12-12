@@ -8,7 +8,9 @@ internal enum MemorySizes {
         // A host value counts as its class: a fixed-width class (an integer, bool or
         // bytes(n) body) as a fixed scalar, varbytes by body length (memory.md §3).
         case .host(let host):
-            if case .bytes(let body) = host.payload, host.type.registeredClass == .varbytes { Int64(body.count) } else { 0 }
+            if case .bytes(let body) = host.payload, host.type.registeredClass == .varbytes { Int64(body.count) }
+            else if case .scalar(let value) = host.payload { payload(value) }
+            else { 0 }
         case .bytea(let bytes): Int64(bytes.count)
         case .decimal(let decimal): Int64(decimal.canonicalDigitGroupCount) * GeneratedSpec.memoryDecimalGroup
         case .array(let array):

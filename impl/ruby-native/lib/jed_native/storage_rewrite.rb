@@ -49,7 +49,7 @@ module JedNative
                                        snapshot.fetch(:sequences, []).sort_by { |sequence| sequence[:name].b },
                                        snapshot.fetch(:collations, []).sort_by { |collation| collation[:name].b },
                                        tables, data_roots, index_roots,
-                                       snapshot.fetch(:views, []).sort_by { |view| view[:name].b })
+                                       snapshot.fetch(:views, []).sort_by { |view| view[:name].b }, snapshot.fetch(:definitions, []))
       root = write_tree(@codec.build_catalog_tree(records, @capacity))
       meta = { txid: txid, root_page: root, page_count: @next_page, live: @next_page - @codec.first_body, free_head: 0, protected: [], slot: txid & 1 }
       self.class.meta_pages(@codec, @page_size, meta).each { |page, bytes| @sink.call(page, bytes) }

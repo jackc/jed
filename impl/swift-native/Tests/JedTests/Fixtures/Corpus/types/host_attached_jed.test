@@ -40,7 +40,7 @@ scaled(4)
 
 # typmod_apply runs on a store into an attachment's column as into a main one.
 statement ok
-INSERT INTO aux.t VALUES (1, 'abc', '#17', 'xyz', '{ab,c}', 'free', '#12'), (2, NULL, 27, 'zzz', NULL, NULL, NULL)
+INSERT INTO aux.t VALUES (1, 'abc', '#17', 'xyz', '{ab,c}', 'free', '#12'), (2, NULL, 27::i64, 'zzz', NULL, NULL, NULL)
 
 statement error 22001
 INSERT INTO aux.t (id, b) VALUES (3, 'abcd')

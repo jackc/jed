@@ -80,7 +80,7 @@ module JedNative
       end
       # v56: the catalog tree is edited once every other tree is allocated, since its table state
       # entries hold their roots (format.md *Catalog*, *Commit*), then planned and written last.
-      records = @codec.catalog_records(types, sequences, collations, tables, data_roots, index_roots, views)
+      records = @codec.catalog_records(types, sequences, collations, tables, data_roots, index_roots, views, snapshot.fetch(:definitions, []))
       @catalog_entries = records.to_h
       @catalog_tree = edit_catalog(catalog, records, force_page)
       plan_catalog(catalog && catalog[:tree]) if previous
@@ -315,8 +315,9 @@ module JedNative
 
     def fresh_gist_tree(table, index, operations)
       entries = @codec.table_entries(table).filter_map do |key, row|
-        next if index[:cols].any? { |column| row[column].nil? } || !@codec.index_admits?(index, row)
-        [@codec.gist_leaf_bound(operations, row, index[:cols]), key]
+        next unless @codec.index_admits?(index, row)
+        bound = @codec.gist_leaf_bound(operations, row, index[:cols])
+        [bound, key] if bound
       end
       entries.empty? ? nil : @codec.gist_build(operations, entries)
     end

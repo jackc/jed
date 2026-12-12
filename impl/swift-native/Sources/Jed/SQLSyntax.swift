@@ -286,7 +286,7 @@ internal struct SQLReferences: Sendable {
     var onUpdate = "no action"
 }
 internal struct SQLIdentity: Sendable { var always: Bool; var options: [SQLSequenceOption] = [] }
-internal struct SQLExcludeElement: Sendable { var expression: SQLExpression; var op: String }
+internal struct SQLExcludeElement: Sendable { var expression: SQLExpression; var op: String; var opclass: SQLText? }
 internal struct SQLCreateIndex: Sendable {
     var name: SQLText?
     var table: SQLName

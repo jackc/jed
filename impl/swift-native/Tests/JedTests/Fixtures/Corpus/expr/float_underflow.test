@@ -50,7 +50,7 @@ statement error 22003
 SELECT exp(-746.0::float8)
 
 # exp(-745) is the smallest subnormal; exp(-Infinity) is a legitimate 0
-# cost: 4
+# cost: 1
 query RRR nosort
 SELECT exp(-745.0::float8), exp(-744.0::float8), exp('-Infinity'::float8)
 ----
@@ -107,7 +107,7 @@ SELECT tan('Infinity'::float8)
 statement error 22003
 SELECT cot('-Infinity'::float8)
 
-# cost: 5
+# cost: 1
 query RRRR nosort
 SELECT sin('NaN'::float8), cos('NaN'::float8), tan('NaN'::float8), cot('NaN'::float8)
 ----

@@ -21,11 +21,18 @@ public final class HostGistOpclass {
     private final LeafKey leafKey;
     private final Union union;
     private final Consistent consistent;
+    private final boolean canonicalUnion;
 
     public HostGistOpclass(String name, List<Operator> operators, LeafKey leafKey, Union union, Consistent consistent) {
+        this(name, operators, leafKey, union, consistent, false);
+    }
+    /** Canonical union permits pruning a remove when union(cover, leaf) changes the cover. */
+    public HostGistOpclass(String name, List<Operator> operators, LeafKey leafKey, Union union, Consistent consistent, boolean canonicalUnion) {
+        this.canonicalUnion = canonicalUnion;
         this.name = name; this.operators = operators == null ? List.of() : List.copyOf(operators);
         this.leafKey = leafKey; this.union = union; this.consistent = consistent;
     }
+    public boolean canonicalUnion() { return canonicalUnion; }
     public String name() { return name; }
     public List<Operator> operators() { return operators; }
     LeafKey leafKey() { return leafKey; }

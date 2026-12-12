@@ -13,14 +13,14 @@ public final class RekeyTest {
         byte[] key = new byte[32]; Arrays.fill(key, (byte) 0x4a); Credential credential = Credential.hostKey(key);
         Environment environment = Environment.builder().keyEntropy(() -> CryptoTest.seeded(1246053442)).build();
         try {
-            Path source = directory.resolve("source.jed"), encrypted = directory.resolve("encrypted.jed");
-            Files.copy(fixtures.resolve("encrypted_index_table.jed"), encrypted);
-            try (var original = FileDatabase.openExclusive(encrypted, 1024, credential, environment);
-                 var scratch = new RekeyScratch(1024, false, 1024, environment.newKeyEntropyStream());
-                 var output = FileBlockStore.createNew(source)) {
-                var rebuilt = scratch.rebuild(original.snapshot());
-                var image = ImageWriter.write(rebuilt, 1024, 154, PageCodec.PLAINTEXT, null, (page, bytes) -> output.writeAt(page * 1024, bytes));
-                output.setSize(image.pageCount() * 1024); output.sync();
+            Path source = directory.resolve("source.jed");
+            // The golden pins descending single-row edits. Rekey retains that GiST shape.
+            try (Database database = Database.createExclusive(source, 1024, 1024, environment)) {
+                database.execute("CREATE TABLE t (a i32 PRIMARY KEY, v i64, r i32range)");
+                database.execute("CREATE INDEX t_r ON t USING gist (r)");
+                database.execute("CREATE INDEX t_v ON t (v)");
+                for (int a = 150; a >= 1; a--)
+                    database.execute("INSERT INTO t VALUES (" + a + "," + (3*a) + ",i32range(" + a + "," + (a+5) + "))");
             }
             byte[] before = Files.readAllBytes(source);
             try (Database database = Database.open(source, FileOptions.builder().serve(false).cacheBytes(1024).environment(environment).build())) {

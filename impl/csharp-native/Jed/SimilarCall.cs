@@ -17,8 +17,8 @@ internal static class SimilarFunctions
     }
     internal static Resolved Resolve(Expression expression)
     {
-        var args = expression.Args.Select((argument, index) => index == 0 ? Jed.Resolve.PaddedText(Jed.Resolve.Expr(argument, SqlType.Text)) : Jed.Resolve.BpcharToText(Jed.Resolve.Expr(argument, SqlType.Text))).ToArray();
-        if (args.Any(argument => argument.Type != SqlType.Text)) throw Errors.Type("SIMILAR operands require text");
+        var args = expression.Args.Select((argument, index) => index == 0 ? Jed.Resolve.PaddedText(Jed.Resolve.Expr(argument, SqlType.Text)) : Jed.Resolve.BpcharToText(Jed.Resolve.Expr(argument, SqlType.Text))).Select(Jed.Resolve.TextSlot).ToArray();
+        if (args.Any(argument => argument.Type != SqlType.Text)) throw new SqlException(SqlStates.UndefinedFunction, "SIMILAR operands require text");
         return new("similar", SqlType.Boolean, default, args, Similar: Descriptor(args, false));
     }
     private static SimilarCall Descriptor(Resolved[] arguments, bool substring)

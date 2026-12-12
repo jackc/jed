@@ -151,6 +151,11 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
             }
             case FunctionRelation function:
             {
+                if (function.Function.Args is [{ Op: "star" }])
+                {
+                    if (AggregateResolve.IsAggregate(function.Function)) throw new SqlException(SqlStates.GroupingError, "aggregate function in FROM");
+                    FunctionResolve.RejectStar(function.Function);
+                }
                 var functionScope = preceding ?? scope;
                 var cells = new List<SubqueryCell>(); var frame = new OuterFrame([]);
                 var expressions = function.Function.Args.Select(value => Resolve.Bind(SubqueryExecution.Bind(value, frame, database, snapshot, pending, catalog, meter, cancellationToken, functionScope, cells), functionScope?.OuterColumns ?? [])).ToArray();
@@ -182,9 +187,23 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                     var output = new BoundColumn(function.Alias ?? function.Function.Text, regex.Type, Collation: regex.Collation, ScalarRelation: true);
                     return ExplainPlanning.Function(Finish(Alias([output], function.Alias ?? function.Function.Text, function.ColumnAliases), RegexSetFunctions.Rows(regex, meter, cancellationToken), cells, regex.Args, frame), function.Function.Text, [regex], meter);
                 }
-                if (function.Function.Text != "generate_series") throw new SqlException(SqlStates.UndefinedFunction, "unknown set-returning function");
+                if (function.Function.Text != "generate_series")
+                {
+                    var call = function.Function with { Args = expressions };
+                    WindowResolve.RequireOver(call);
+                    if (AggregateResolve.IsAggregate(call)) throw new SqlException(SqlStates.GroupingError, "aggregate functions are not allowed in FROM");
+                    var scalar = Resolve.Expr(call);
+                    if (definitions is not null) throw Errors.Syntax("a column definition list requires a record result");
+                    var name = function.Function.Text;
+                    var output = new BoundColumn(function.Alias ?? name, scalar.Type, Collation: scalar.Collation, ScalarRelation: true);
+                    var relation = Finish(Alias([output], function.Alias ?? name, function.ColumnAliases), ScalarRow(scalar, meter, cancellationToken), cells, [scalar], frame);
+                    return ExplainPlanning.Function(relation with { EstimatedRows = 1 }, name, [scalar], meter);
+                }
                 if (expressions.Length is not (2 or 3)) throw new SqlException(SqlStates.UndefinedFunction, "generate_series requires two or three arguments");
-                var args = expressions.All(e => e.Op == "null") ? expressions.Select(e => Resolve.Expr(e, SqlType.I64)).ToArray() : Resolve.Unify(expressions);
+                Resolved[] args;
+                try { args = expressions.All(e => e.Op == "null") ? expressions.Select(e => Resolve.Expr(e, SqlType.I64)).ToArray() : Resolve.Unify(expressions); }
+                catch (SqlException error) when (error.SqlState == SqlStates.DatatypeMismatch)
+                { throw new SqlException(SqlStates.UndefinedFunction, "generate_series has no overload for these argument types"); }
                 // functions.md §10: any decimal argument selects the numeric overload; integers promote.
                 var numeric = args.Any(a => a.Type == SqlType.Decimal);
                 if (args.Any(a => !a.Type.IsInteger() && a.Type != SqlType.Decimal)) throw new SqlException(SqlStates.UndefinedFunction, "generate_series has no overload for these argument types");
@@ -228,7 +247,10 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                     // generated-columns.md §12: a USING / NATURAL join on a virtual column is a narrowing.
                     if (left.Columns[a[0]].Virtual is not null || right.Columns[b[0]].Virtual is not null)
                         throw new SqlException(SqlStates.FeatureNotSupported, $"a USING or NATURAL join on virtual generated column \"{name}\" is not supported yet");
-                    var common = Resolve.Common(left.Columns[a[0]].Type, right.Columns[b[0]].Type);
+                    SqlType common;
+                    try { common = Resolve.Common(left.Columns[a[0]].Type, right.Columns[b[0]].Type); }
+                    catch (SqlException error) when (error.SqlState == SqlStates.DatatypeMismatch)
+                    { throw new SqlException(SqlStates.UndefinedFunction, "USING columns have no equality operator"); }
                     return (Left: a[0], Right: b[0], Type: common);
                 }).ToArray();
                 var cells = new List<SubqueryCell>(); var frame = new OuterFrame(inputColumns);
@@ -372,6 +394,8 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                         foreach (var item in PredicatePlan.Conjuncts(filter))
                         {
                             var input = InputPredicate(item);
+                            if (on is not null && !PredicatePlan.Safe(on) && PredicatePlan.HostGistTerm(input))
+                            { residual.Add(item); continue; }
                             var slots = PredicatePlan.Slots(input);
                             if (slots.Count != 0 && PredicatePlan.Safe(input) && slots.All(slot => slot < a.Columns.Length) && join.Kind is "inner" or "cross" or "left") leftFilters.Add(input);
                             else if (slots.Count != 0 && !lateral && PredicatePlan.Safe(input) && slots.All(slot => slot >= a.Columns.Length) && join.Kind is "inner" or "cross" or "right") rightFilters.Add(PredicatePlan.Shift(input, -a.Columns.Length));
@@ -450,10 +474,16 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
         }
         var subqueries = new List<SubqueryCell>();
         SelectPlan plan; PreparedRelation? preparedInput = null; BaseRelationAccess? baseInput = null; OuterFrame frame; OuterFrame[] inputDependencies = []; Func<ValueTask>? inputConstants = null;
+        // A column alias list changes source names, never storage slots or
+        // the index expressions compiled against the table's original names.
+        if (query.Relation is TableRelation { ColumnAliases: not null } aliasedTable)
+            query = query with { Table = aliasedTable.Name, TableAlias = aliasedTable.Alias };
         if (query.Table is not null && !CatalogRelations.IsCatalogName(query.Table) && !(scope?.TryGet(query.Table, out _) ?? false) && (catalog.Scope is { } domains ? domains.View(query.Table) is null : !(catalog.Views ?? []).Any(view => view.Name == StatementExecution.LocalMainName(query.Table) && !view.Materialized)))
         {
             var table = StatementExecution.ResolveTable(catalog, query.Table);
-            var columns = StatementExecution.Columns(table, query.TableAlias); frame = new(columns);
+            var columns = StatementExecution.Columns(table, query.TableAlias);
+            if (query.Relation is TableRelation { ColumnAliases: { } names }) columns = Alias(columns, query.TableAlias ?? table.Name, names);
+            frame = new(columns);
             query = SubqueryExecution.Bind(query, frame, database, snapshot, pending, catalog, meter, cancellationToken, scope, subqueries);
             plan = Resolve.Select(query, columns.Concat(scope?.OuterColumns ?? []).ToArray());
             baseInput = new(table, database.Tree(table, pending, snapshot), null, new(database, snapshot, pending, catalog, MembershipBounds: !derived || scope?.NestedWith != true));
@@ -633,6 +663,12 @@ return Build(plan);
             for (var i = 0; i < row.Length; i++) result[i] = await Evaluate.ExprAsync(row[i], meter).ConfigureAwait(false);
             meter.Checkpoint(cancellationToken); yield return result;
         }
+    }
+    private static async IAsyncEnumerable<SqlValue[]> ScalarRow(Resolved expression, Meter meter, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var value = await Evaluate.ExprAsync(expression, meter).ConfigureAwait(false);
+        meter.Checkpoint(cancellationToken); meter.Charge(Costs.GeneratedRow); meter.Guard();
+        yield return [value];
     }
     private static async IAsyncEnumerable<SqlValue[]> Series(Resolved[] args, Meter meter, [EnumeratorCancellation] CancellationToken cancellationToken)
     {

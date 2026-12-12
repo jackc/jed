@@ -4,12 +4,18 @@ internal static partial class StatementExecution
 {
     private static void ValidateTemporalDependencies(Resolved expression)
     {
+        static bool ContainsZonedHost(SqlType type) => type.Host?.Codec?.SessionInput == true ||
+            type.Element is { } element && ContainsZonedHost(element) || type.Fields.Any(field => ContainsZonedHost(field.Type));
+        if ((expression.Op == "cast" && expression.Type.Kind is SqlKind.Text or SqlKind.Bpchar ||
+             expression.Op == "call" && expression.Text is "to_json" or "to_jsonb" or "array_to_json" or "row_to_json" or "json_build_array" or "jsonb_build_array" or "json_build_object" or "jsonb_build_object")
+            && expression.Args.Any(arg => ContainsZonedHost(arg.Type)))
+            throw new SqlException(SqlStates.InvalidObjectDefinition, "index output reads the session time zone");
         if (expression.SessionDependent) throw new SqlException(SqlStates.InvalidObjectDefinition, "index literal reads the session time zone");
         if (expression.Op == "cast" && expression.Args.Length == 1)
         {
             var source = expression.Args[0].Type; var target = expression.Type;
             static bool ContainsZoned(SqlType type) => type == SqlType.Timestamptz || type.Element is { } element && ContainsZoned(element) || type.Fields.Any(field => ContainsZoned(field.Type));
-            if (source == SqlType.Text && ContainsZoned(target))
+            if (source == SqlType.Text && (ContainsZoned(target) || ContainsZonedHost(target)))
                 throw new SqlException(SqlStates.InvalidObjectDefinition, "index input reads the session time zone");
             if (source == SqlType.Timestamptz && target.Kind is SqlKind.Date or SqlKind.Timestamp || target == SqlType.Timestamptz && source.Kind is SqlKind.Date or SqlKind.Timestamp)
                 throw new SqlException(SqlStates.InvalidObjectDefinition, "index cast reads the session time zone");
@@ -98,13 +104,17 @@ internal static partial class StatementExecution
     }
     private static void VerifyIndexHostDependencies(CatalogIndex index, Catalog catalog)
     {
+        foreach (var key in index.Keys)
+            if (key.Opclass is { } pin && (index.Kind != 2 || CatalogOpclass.Resolve(pin.Type, pin.Name) != pin))
+                throw new SqlException(SqlStates.CollationVersionMismatch, "stored operator class unavailable or changed");
         if (index.HostDependencies is null && !(catalog.BoundEnvironment?.Functions.Count > 0)) return;
         HostDependencies.Verify(index.HostDependencies, catalog.BoundEnvironment);
         var table = catalog.Tables.FirstOrDefault(table => (table.Indexes ?? []).Any(candidate => candidate.Name == index.Name));
         if (table is null) return;
         var resolved = index.Keys.Where(key => key.Expression is not null).Select(key => key.Expression!)
             .Concat(index.Predicate is null ? [] : new[] { index.Predicate })
-            .Select(text => Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(text), catalog), Columns(table)))).ToArray();
+            .Select(text => Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(text), catalog), Columns(table))))
+            .Concat(ExclusionDependencies(table, index)).ToArray();
         HostDependencies.VerifyResolved(index.HostDependencies, resolved);
         foreach (var expression in resolved) ValidateIndexDependencies(expression);
     }

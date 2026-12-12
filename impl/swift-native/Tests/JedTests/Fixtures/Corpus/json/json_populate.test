@@ -67,3 +67,35 @@ First
 2
 Second
 20
+
+# The column shape comes from the composite type, so a column-definition list is 42601 — only a
+# function returning "record" takes one (PostgreSQL), with or without a relation alias.
+statement error 42601
+SELECT * FROM jsonb_populate_record(NULL::addr, '{}') AS t(a i32)
+
+statement error 42601
+SELECT * FROM json_populate_record(NULL::addr, '{}') AS t(a i32)
+
+statement error 42601
+SELECT * FROM jsonb_populate_recordset(NULL::addr, '[]') AS t(street text, zip i32)
+
+statement error 42601
+SELECT * FROM json_populate_recordset(NULL::addr, '[]') AS t(a i32)
+
+statement error 42601
+SELECT * FROM jsonb_populate_record(NULL::addr, '{}') AS (street text, zip i32)
+
+# A rename-only alias list is not a column-definition list: it renames the columns.
+query TI nosort
+SELECT x.s, x.z FROM jsonb_populate_record(NULL::addr, '{"street": "Main", "zip": 1}') AS x(s, z)
+----
+Main
+1
+
+query TI nosort
+SELECT x.s, x.z FROM json_populate_recordset(NULL::addr, '[{"street": "A", "zip": 1}, {"zip": 2}]') AS x(s, z)
+----
+A
+1
+NULL
+2

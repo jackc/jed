@@ -82,7 +82,7 @@ SELECT regr_sxy(y, x) FROM (VALUES (1e308::f64, 1.0::f64), (-1e308::f64, 2.0::f6
 
 # Integer and decimal arguments widen to f64, in any mix with each other and with floats.
 # names: regr_sxy
-# cost: 20
+# cost: 32
 query R nosort
 SELECT regr_sxy(y, x) FROM t
 ----
@@ -119,7 +119,7 @@ statement ok
 INSERT INTO big VALUES (1, 123456789012.123456789, 5), (2, -987654321098.987654321, 6.25), (3, 5, 31415926535.8979)
 
 # names: regr_sxy
-# cost: 11
+# cost: 17
 query R nosort
 SELECT regr_sxy(y, x) FROM big
 ----

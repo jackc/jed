@@ -33,7 +33,7 @@ extension CatalogDDL {
         }
         for key in definition.keys {
             let expression = unwrapped(key.expression)
-            if kind != 0, key.indexExpression { throw JedError("0A000", "an expression key on a \(method) index is not supported yet") }
+            if kind == 1, key.indexExpression { throw JedError("0A000", "an expression key on a \(method) index is not supported yet") }
             try CatalogExpressionPolicy.validate(expression, isDefault: false)
             let resolved = try resolver.resolve(expression)
             var part: SQLText
@@ -99,8 +99,31 @@ extension CatalogDDL {
         } else { name = CatalogSQL.objectName(tableName, columns: parts, label: "idx", taken: relations) }
         var index = CatalogIndex(name: name, keys: keys, unique: definition.unique, kind: kind,
                                  root: PageSealer.nullReference(snapshot.pool.codec), predicate: predicate)
+        if kind == 2 {
+            for (key, expression) in zip(keys, expressions) {
+                guard let type = expression.type else { throw JedError("42P18", "indeterminate GiST key type") }
+                if case .expression = key {
+                    switch type.type {
+                    case .range(.scalar(let element)): index.expressionTypes.append(.range(element))
+                    case .scalar, .host: index.expressionTypes.append(CatalogType(signature: type.type))
+                    default: throw JedError("42704", "unsupported GiST key type")
+                    }
+                }
+                if case .host(let host) = type.type, let opclass = host.gist {
+                    index.opclasses.append(.init(type: host, name: try SQLText(opclass.name),
+                                                  component: host.componentID, version: host.version))
+                }
+            }
+        }
         index.hosts = dependencies.hosts; index.dynamicZones = dependencies.dynamicZones; index.zones = dependencies.zones
-        if let replacing { index.isConstraint = replacing.isConstraint }
+        if let replacing {
+            index.isConstraint = replacing.isConstraint
+            let operators = try table.exclusionOperators(replacing.name, environment: settings.environment)
+            if !operators.isEmpty {
+                index.hosts = try StoredExpressionDependencies.hosts(expressions, environment: settings.environment,
+                                                                     immutable: true, operators: operators)
+            }
+        }
         if options.contains(where: { $0 != 0 }) { index.keyOptions = options }
         let plan = try StoredIndexPlan.resolve(table: table, index: index, snapshot: snapshot, settings: settings, context: context)
         try ScanCost.charge(store, touched: plan.touched, meter: context.meter)

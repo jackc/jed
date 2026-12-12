@@ -190,11 +190,20 @@ final class TableRelation implements RelationPlan {
                 if (!GistAccess.admits(table, index, names(), alias, FilterRules.and(predicate, condition), estimates, environment.meter())
                     && !(FilterRules.nullRejecting(index.predicate()) && GistAccess.admits(table, index, names(), alias, FilterRules.and(accessFilter(), condition), estimates, environment.meter()))) continue;
             }
-            Engine.IndexKey key = index.keys().getFirst(); ScalarPlan.Binding binding = bindings.get(key.column()); boolean range = key.type().kind() == SqlType.Kind.RANGE;
+            if (!GistIndex.current(index) || !IndexDependencies.matches(index.timezoneDependencies(), environment.meter().environment())
+                || !HostDependencies.matches(index.hostDependencies(), environment.meter())
+                || !HostDependencies.inferred(index, table, environment)) continue;
+            Engine.IndexKey key = index.keys().getFirst();
+            SqlParser.Expr expected = GistAccess.normalizedKey(table, key);
+            String alias = syntax.alias() == null ? table.name() : syntax.alias();
+            boolean range = key.type().kind() == SqlType.Kind.RANGE;
             for (SqlParser.Expr term : FilterRules.terms(condition)) if (term instanceof SqlParser.Binary binary) {
-                SqlParser.Expr other = namesBinding(binary.left(), binding) && (range ? List.of("&&", "@>").contains(binary.op()) : binary.op().equals("=")) ? binary.right()
-                    : namesBinding(binary.right(), binding) && (range ? List.of("&&", "<@").contains(binary.op()) : binary.op().equals("=")) ? binary.left() : null;
-                if (outer.stream().anyMatch(candidate -> namesBinding(other, candidate) && candidate.type().equals(binding.type()))) candidates.add(new Probe("GiST", index, List.of(binding.name()), term));
+                SqlParser.Expr other = IndexAccess.normalize(binary.left(), names(), alias).equals(expected) && (range ? List.of("&&", "@>").contains(binary.op()) : binary.op().equals("=")) ? binary.right()
+                    : IndexAccess.normalize(binary.right(), names(), alias).equals(expected) && (range ? List.of("&&", "<@").contains(binary.op()) : binary.op().equals("=")) ? binary.left() : null;
+                var opclass = GistTree.opclass(key);
+                if (opclass != null && !opclass.accelerates(binary.op(), TypeDirectory.name(key.type()))) continue;
+                if (outer.stream().anyMatch(candidate -> namesBinding(other, candidate) && candidate.type().equals(key.type())))
+                    candidates.add(new Probe("GiST", index, List.of(), term));
             }
         }
         for (Engine.Index index : table.indexes()) if (index.kind() == 1) for (Engine.IndexKey key : index.keys()) {
@@ -216,7 +225,7 @@ final class TableRelation implements RelationPlan {
         for (SqlParser.Expr term : FilterRules.terms(expression)) if (term instanceof SqlParser.Binary binary) {
             for (ScalarPlan.Binding local : bindings) {
                 SqlParser.Expr other = namesBinding(binary.left(), local) ? binary.right() : namesBinding(binary.right(), local) ? binary.left() : null;
-                for (ScalarPlan.Binding earlier : outer) if (namesBinding(other, earlier) && local.type().isFloat() && earlier.type().isFloat() && local.type() != earlier.type()) return false;
+                for (ScalarPlan.Binding earlier : outer) if (namesBinding(other, earlier) && local.type().isNumeric() && !local.type().isFloat() && earlier.type().isFloat()) return false;
             }
         }
         return true;

@@ -89,7 +89,7 @@ SELECT id FROM t WHERE -a = INTERVAL '-1 mon'
 statement error 22008
 SELECT INTERVAL '2000000000 days' + INTERVAL '2000000000 days'
 
-# --- a non-interval ± interval pair is a 42804 ---
+# --- a non-interval ± interval pair has no operator (42883) ---
 
-statement error 42804
+statement error 42883
 SELECT INTERVAL '1 day' + 1

@@ -181,7 +181,8 @@ module JedNative
         !type.end_with?(']') && !Types::RANGES.key?(type) && !@types.key?(type) && !source.end_with?(']')
       when :unary then FOLD_UNARY.include?(expression.value)
       when :binary
-        FOLD_ARITHMETIC.include?(expression.value) || FOLD_COMPARISONS.include?(expression.value) ||
+        expression.value == '||' && %w[text bytea].include?(expression.type) ||
+          FOLD_ARITHMETIC.include?(expression.value) || FOLD_COMPARISONS.include?(expression.value) ||
           FOLD_LIKE.include?(expression.value) || expression.value == 'and' || expression.value == 'or'
       when :case, :array then true
       when :call then FOLD_CALLS.include?(expression.value) || fold_safe_function?(expression)
@@ -189,11 +190,18 @@ module JedNative
       end
     end
 
-    # A built-in call folds when the catalog classifies its name traps = false
-    # (functions.md §15): immutable, reading only its arguments, raising nothing.
+    # planner.md §3.7. Volatility controls folding. A trapping call can
+    # still fold if evaluation succeeds without reserving scalar memory.
     def fold_safe_function?(expression)
-      FunctionCatalog::SAFE_FUNCTIONS.key?(expression.value) && !expression.extra&.dig(:over) &&
-        !(expression.extra.is_a?(Hash) && expression.extra[:filter_expr])
+      name = expression.value
+      return false if expression.extra&.dig(:over) || expression.extra&.dig(:filter_expr)
+      return false if name.start_with?('regexp_') || %w[similar_to_escape timezone extract nullif].include?(name)
+      return true if %w[div gcd lcm width_bucket num_nulls num_nonnulls].include?(name)
+      return expression.args.none? { |a| a.type == 'timestamptz' } if name == 'date_trunc'
+      rows = FunctionCatalog::VOLATILITY[name]
+      return false unless rows
+      matching = rows.select { |families, _| families.length == expression.args.length }
+      (matching.empty? ? rows : matching).all? { |_, volatility| volatility == 'immutable' }
     end
 
     def fold_operands_constant?(expression)
@@ -232,11 +240,14 @@ module JedNative
       @cursor_session = @host_batch_source_charges = nil
       @cost = 0
       @lifetime_cost = 0
+      @scalar_bytes = 0
       @max_cost = FOLD_COST_LIMIT
       @lifetime_max_cost = 0
       value = evaluate(expression, nil)
-      return nil unless fold_value?(value, expression.type)
-      return nil if expression.kind == :call && fold_safe_function?(expression) &&
+      return nil unless @scalar_bytes.zero? && fold_value?(value, expression.type)
+      call = %i[host_call host_cast].include?(expression.kind) || expression.kind == :binary && expression.value == '||' ||
+             expression.kind == :call && fold_safe_function?(expression)
+      return nil if call &&
                     LogicalMemory.payload(value, expression.type) > FOLD_MAX_CALL_BYTES
       Expression.new(kind: :literal, type: expression.type, value: value, extra: { folded: true, folded_from: expression })
     rescue StandardError

@@ -1,0 +1,60 @@
+# The built-in polymorphic functions whose binding the host generic signatures follow
+# (spec/design/extensibility.md §4.2.6, builtin-registration.md §3.1 item 2; the jed-only companion
+# is host_signature_jed.test): an anycompatible family takes its arguments' common type, its unknown
+# arguments the bound type and all unknown text; an anyelement family binds exactly, a type no slot
+# admits leaving no candidate (42883); an anyrange result is the range
+# argument's subtype; an anyenum's result its enum type. Oracle-checked against PostgreSQL.
+# requires: query.select_no_from, types.i32, types.i64, types.text, types.decimal, types.array, types.range, types.enum, func.array, func.array_compatible, func.range_accessors, func.enum_support
+
+# anycompatiblearray / anycompatible: the common type, the array's elements converted to it.
+# types: decimal[]
+query T nosort
+SELECT array_append(ARRAY[1, 2], 2.5)
+----
+{1,2,2.5}
+
+# types: decimal[]
+query T nosort
+SELECT array_cat(ARRAY[1], ARRAY[2.5])
+----
+{1,2.5}
+
+# An unknown argument takes the type the others bind.
+# types: i32[]
+query T nosort
+SELECT array_append(ARRAY[CAST(1 AS i32)], NULL)
+----
+{1,NULL}
+
+# No common type: no candidate.
+statement error 42883
+SELECT array_append(ARRAY[1], 'x'::text)
+
+# Every anycompatible argument unknown: text.
+# types: text[]
+query T nosort
+SELECT array_append(NULL, NULL)
+----
+{NULL}
+
+# anyrange → anyelement: the range's subtype.
+# types: i32, decimal
+query ID nosort
+SELECT lower(int4range(3, 9)), upper(numrange(1.5, 2))
+----
+3
+2
+
+statement error 42883
+SELECT lower(ARRAY[1])
+
+# anyenum → anyenum.
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+# types: mood, mood
+query TT nosort
+SELECT enum_first(NULL::mood), enum_last('ok'::mood)
+----
+sad
+happy

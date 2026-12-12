@@ -47,7 +47,19 @@ internal struct WindowQueryPlan {
 /// Collects window calls while the ordinary aggregate collector stays active.
 /// Placeholders avoid rebuilding expression trees when the final row grows.
 internal final class WindowQueryBuilder {
-    static let names: Set<String> = Set(GeneratedSpec.functions.filter { $0.kind == "window" }.map(\.name))
+    private static let arities: [String: ClosedRange<Int>] = {
+        var result: [String: ClosedRange<Int>] = [:]
+        for row in GeneratedSpec.functions where row.kind == "window" {
+            switch FunctionResolver.text(row.metadata, "args") {
+            case "none": result[row.name] = 0...0
+            case "one": result[row.name] = 1...1
+            case "value_n": result[row.name] = 2...2
+            case "value_offset_default": result[row.name] = 1...3
+            default: continue
+            }
+        }
+        return result
+    }()
     unowned let resolver: ExpressionResolver
     private var definitions: [(SQLText, SQLWindow)] = []
     private var calls: [ResolvedWindow] = []
@@ -71,7 +83,15 @@ internal final class WindowQueryBuilder {
     }
     static func forbidden(_ call: SQLCall, _ position: Int) throws -> ResolvedExpression? {
         if call.over != nil || call.overName != nil { throw JedError("42P20", "window functions are not allowed here").at(position) }
-        if names.contains(call.name.description), call.withinGroup.isEmpty { throw JedError("42809", "window function requires an OVER clause").at(position) }
+        if call.withinGroup.isEmpty, let arity = arities[call.name.description] {
+            if !arity.contains(call.arguments.count) {
+                if AggregateOrderedSet.hypothetical.contains(call.name.description) {
+                    throw JedError("42809", "hypothetical-set aggregate requires WITHIN GROUP").at(position)
+                }
+                throw JedError("42883", "window function does not exist: \(call.name)").at(position)
+            }
+            throw JedError("42809", "window function requires an OVER clause").at(position)
+        }
         return nil
     }
     static func aggregateForbidden(_ call: SQLCall, _ position: Int) throws -> ResolvedExpression? {
@@ -203,7 +223,7 @@ internal final class WindowQueryBuilder {
         let type: TypeDescriptor?
         switch name {
         case "row_number", "rank", "dense_rank", "percent_rank", "cume_dist":
-            guard !call.star, call.arguments.isEmpty else { throw JedError("42883", "window ranking function takes no arguments") }
+            guard call.arguments.isEmpty else { throw JedError("42883", "window ranking function takes no arguments") }
             type = TypeDescriptor(.scalar(name == "percent_rank" || name == "cume_dist" ? .f64 : .i64))
         case "ntile":
             guard !call.star, call.arguments.count == 1 else { throw JedError("42883", "NTILE takes one argument") }
@@ -227,13 +247,14 @@ internal final class WindowQueryBuilder {
                 arguments.append(fallback)
             }
         case "first_value", "last_value", "nth_value":
-            guard !call.star else { throw JedError("42601", "* is only valid in COUNT") }
+            guard !call.star else { throw JedError("42883", "window function takes an argument") }
             guard call.arguments.count == (name == "nth_value" ? 2 : 1) else { throw JedError("42883", "wrong number of window value arguments") }
             let value = try argument(0); arguments = [value]; type = value.type
             if name == "nth_value" { let count = try argument(1); try requireInteger(count); arguments.append(count) }
         default:
-            guard aggregate else { throw JedError("42883", "function is not a window function: \(name)").hinted(GeneratedSpec.functions.contains { $0.name == name } ? nil : ErrorHints.function) }
-            if call.star && name != "count" { throw JedError("42601", "* is only valid in COUNT") }
+            // A scalar overload may match. Resolve it before reporting the invalid OVER clause.
+            guard aggregate else { return nil }
+            if call.star && name != "count" { throw JedError("42883", "window function takes an argument") }
             for index in call.arguments.indices { arguments.append(try argument(index)) }
             if name == "string_agg", arguments.count == 2 {
                 func unknown(_ syntax: SQLExpression) -> Bool {

@@ -1,0 +1,34 @@
+# Domain identity on projected columns, computed values and array elements.
+# requires: introspect.columns, types.domain, types.array, types.i32, types.decimal, ddl.create_table, ddl.create_table_as, ddl.view, query.select, query.where_eq, query.order_by, query.select_star, cast.operator, expr.arithmetic
+
+statement ok
+CREATE DOMAIN amount AS decimal(4,1)
+
+statement ok
+CREATE TABLE amounts (a amount, b amount[])
+
+statement ok
+CREATE VIEW v AS SELECT amounts.*, 2::amount AS c, a + 1 AS d FROM amounts
+
+statement ok
+CREATE TABLE saved AS SELECT * FROM v WITH NO DATA
+
+query TT nosort
+SELECT table_name, type FROM jed_columns WHERE table_name IN ('saved', 'v') ORDER BY table_name, ordinal
+----
+saved
+amount
+saved
+amount[]
+saved
+amount
+saved
+decimal
+v
+amount
+v
+amount[]
+v
+amount
+v
+decimal

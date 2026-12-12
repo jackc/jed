@@ -1,0 +1,80 @@
+# A host window function's argument cache (extensibility.md §4.2.10, memory.md §6.8): each argument
+# value the kernel reads is evaluated once per row and kept until its partition is computed, charged
+# as lag's cached operand values are and released when the partition completes. Each budget is the
+# exact peak; the record below it at budget - 1 fails 54P05. A jed-specific resource contract over the
+# layouts extension, not oracle-checked.
+# skip: disk — blocking operators take the bounded-spill lane on file-backed databases
+# requires: host.window_functions, ddl.create_table, dml.insert, dml.insert_select, query.select, query.window, query.window_offset, query.set_returning, types.i32, types.i64, types.text, resource.query_memory
+# load-extension: layouts
+
+statement ok
+CREATE TABLE d (id i32 PRIMARY KEY, s text)
+
+statement ok
+INSERT INTO d SELECT x, repeat(chr(101 - x), 40) FROM generate_series(1, 4) x
+
+# lag caches its partition's operand values (query_memory_transient.test).
+# max_query_memory_bytes: 864
+query IT rowsort
+SELECT id, lag(s, 3) OVER (ORDER BY id) FROM d
+----
+1
+NULL
+2
+NULL
+3
+NULL
+4
+dddddddddddddddddddddddddddddddddddddddd
+
+# win_lag reads its offset at every row and its value at the one row the offset reaches: it holds
+# those five values, four integers and one text, where lag holds four texts.
+# max_query_memory_bytes: 776
+query IT rowsort
+SELECT id, win_lag(s, 3) OVER (ORDER BY id) FROM d
+----
+1
+NULL
+2
+NULL
+3
+NULL
+4
+dddddddddddddddddddddddddddddddddddddddd
+
+# max_query_memory_bytes: 775
+statement error 54P05
+SELECT id, win_lag(s, 3) OVER (ORDER BY id) FROM d
+
+# A function that reads no argument holds nothing beyond the row buffer.
+# max_query_memory_bytes: 544
+query II rowsort
+SELECT id, win_row_number() OVER (ORDER BY id) FROM d
+----
+1
+1
+2
+2
+3
+3
+4
+4
+
+# max_query_memory_bytes: 543
+statement error 54P05
+SELECT id, win_row_number() OVER (ORDER BY id) FROM d
+
+# Each partition's cached values are released when the partition completes: win_tail holds one
+# text per partition (beside the materialized PARTITION BY key every row carries).
+# max_query_memory_bytes: 1088
+query T rowsort
+SELECT win_tail(s) OVER (PARTITION BY id % 2) FROM d
+----
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+# max_query_memory_bytes: 1087
+statement error 54P05
+SELECT win_tail(s) OVER (PARTITION BY id % 2) FROM d

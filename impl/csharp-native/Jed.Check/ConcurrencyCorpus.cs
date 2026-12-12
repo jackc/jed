@@ -43,7 +43,7 @@ internal static class ConcurrencyCorpus
                     switch (fields[0])
                     {
                         case "open":
-                            if (fields.Length is not (3 or 4) || fields[2] is not ("read" or "write") || handles.ContainsKey(fields[1]) || blockedName == fields[1]) throw Invalid("invalid open");
+                            if (fields.Length is not (3 or 4) || fields[2] is not ("read" or "write" or "autocommit") || handles.ContainsKey(fields[1]) || blockedName == fields[1]) throw Invalid("invalid open");
                             var write = fields[2] == "write";
                             if (fields.Length == 4)
                             {
@@ -54,7 +54,7 @@ internal static class ConcurrencyCorpus
                             else
                             {
                                 if (write && handles.Values.Any(handle => handle.Write)) throw Invalid("writer open would deadlock without blocks");
-                                var session = write ? await database.OpenWriteSessionAsync(cancellationToken: cancellation.Token).ConfigureAwait(false) :
+                                var session = fields[2] == "autocommit" ? database.CreateSession() : write ? await database.OpenWriteSessionAsync(cancellationToken: cancellation.Token).ConfigureAwait(false) :
                                     await database.OpenReadSessionAsync(cancellationToken: cancellation.Token).ConfigureAwait(false);
                                 handles.Add(fields[1], new(session, write));
                             }

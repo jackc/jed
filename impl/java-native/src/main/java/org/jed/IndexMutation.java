@@ -28,12 +28,12 @@ final class IndexMutation implements AutoCloseable {
         CollationCompatibility.require(table, meter);
         try {
             for (Engine.Index index : table.indexes()) {
-                IndexDependencies.require(index, meter.environment());
+                IndexDependencies.require(index, meter);
                 if (index.kind() == 1) {
                     gin.add(new GinIndex.Changes(index, table, environment, workMem, scratch)); evaluators.add(null); changes.add(null); continue;
                 }
                 gin.add(null); evaluators.add(new Indexes.Evaluator(index, table, environment));
-                changes.add(new RowSpool(List.of(SqlType.BYTEA, SqlType.BYTEA, SqlType.BYTEA, SqlType.BYTEA), workMem, scratch, meter.memory()));
+                changes.add(new RowSpool(List.of(SqlType.BYTEA, SqlType.BYTEA, SqlType.BYTEA, SqlType.BYTEA), workMem, scratch, index.kind() == 2 ? meter.memory().physicalMetadata() : meter.memory()));
             }
         } catch (RuntimeException failure) { close(); throw failure; }
     }
@@ -61,6 +61,12 @@ final class IndexMutation implements AutoCloseable {
                 else tree = gin.get(i).insert(additions.gin.get(i).insert(gin.get(i).remove(tree)));
                 indexes.add(index.changed(tree)); continue;
             }
+            if (index.kind() == 2 && index.gist() != null && !index.gist().empty()) {
+                if (!pairedUpdates) index = editGist(index, i, true, false);
+                if (additions != null) index = additions.editGist(index, i, false, true);
+                indexes.add(editGist(index, i, pairedUpdates, true));
+                continue;
+            }
             if (pairedUpdates && !index.unique()) {
                 if (additions != null) tree = additions.insert(tree, i, false);
                 tree = applyPaired(tree, i);
@@ -76,6 +82,28 @@ final class IndexMutation implements AutoCloseable {
             indexes.add(index);
         }
         return table.withIndexes(indexes);
+    }
+    private Engine.Index editGist(Engine.Index index, int ordinal, boolean remove, boolean insert) throws IOException {
+        PersistentTree entries = index.entries();
+        GistTree gist = index.gist();
+        if (gist == null) gist = GistTree.build(index.keys(), entries, null);
+        int capacity = entries.layout().capacity();
+        try (var cursor = changes.get(ordinal).cursor()) {
+            List<SqlValue> row;
+            while ((row = cursor.next()) != null) {
+                if (remove && !row.getFirst().isNull()) {
+                    byte[] key = row.getFirst().asBytes();
+                    gist = gist.edit(key, false, meter, capacity);
+                    entries = entries.remove(key);
+                }
+                if (insert && !row.get(1).isNull()) {
+                    byte[] key = row.get(1).asBytes();
+                    gist = gist.edit(key, true, meter, capacity);
+                    entries = entries.put(key, new byte[0]);
+                }
+            }
+        }
+        return new Engine.Index(index.name(), index.keys(), false, false, index.predicate(), 2, entries, index.timezoneDependencies(), gist, index.hostDependencies());
     }
     private PersistentTree insert(PersistentTree tree, int index, boolean validate) throws IOException {
         try (var cursor = changes.get(index).cursor()) {

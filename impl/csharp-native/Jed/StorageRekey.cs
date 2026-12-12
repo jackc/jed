@@ -7,7 +7,7 @@ internal sealed partial class StorageTree
     // Reinsert in ascending encoded-key order. Settle every insertion into a
     // bounded scratch pager so the rebuild never retains the complete dirty tree.
     internal async ValueTask<StoragePageReference> RebuildImageAsync(StorageImageWriter output, ScratchHost scratch,
-        Func<int, byte[]> entropy, long cacheBytes, TypeSpec[]? gistTypes, CancellationToken token)
+        Func<int, byte[]> entropy, long cacheBytes, CancellationToken token)
     {
         await using var store = scratch.CreateSpillable(Math.Max(output.PageSize, cacheBytes));
         StoragePageCodec? codec = null;
@@ -34,8 +34,6 @@ internal sealed partial class StorageTree
             await committer.StageMemoryAsync(plan, token).ConfigureAwait(false); committer.AdoptStagedMemory(plan);
             tree = new(targetPager, schema, root.Page, plan.Meta.PageCount, root.Tag, tree.SerializedShape);
         }
-        if (gistTypes is not null)
-            return await (await GistTree.BuildAsync(tree, gistTypes, token).ConfigureAwait(false)).SerializeImageAsync(output, token).ConfigureAwait(false);
         return await tree.CopyImageAsync(output, token).ConfigureAwait(false);
     }
 }

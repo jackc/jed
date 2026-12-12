@@ -7,7 +7,7 @@
 #     occurrence of sep. A NULL sep splits into characters; an empty sep keeps the string whole; an
 #     empty string → {}; a piece equal to null_string → a NULL element. A NULL string → NULL.
 # PostgreSQL-oracle-verified (postgres:18). Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.order_by, types.array, types.array_multidim, types.i32, types.text, types.boolean, types.decimal, types.bytea, types.date, types.composite, func.array, func.array_to_string, func.string_to_array, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.order_by, types.array, types.array_multidim, types.i32, types.text, types.boolean, types.decimal, types.bytea, types.date, types.composite, func.array, func.array_to_string, func.string_to_array, resource.cost_metering, ddl.secondary_index, ddl.index_expr
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, xs text[], sep text)
@@ -182,3 +182,12 @@ SELECT array_to_string(string_to_array('1 2 3', ' '), '+')
 # a non-text argument has no overload
 statement error 42883
 SELECT string_to_array(123, ',')
+
+# array_to_string is STABLE, as in PostgreSQL (a timestamptz element renders in the session zone),
+# whatever the element type, so it cannot appear in an index expression (index-dependencies.md);
+# string_to_array is IMMUTABLE and can.
+statement error 42P17
+CREATE INDEX t_joined ON t ((array_to_string(xs, ',')))
+
+statement ok
+CREATE INDEX t_split ON t ((string_to_array(sep, ',')))

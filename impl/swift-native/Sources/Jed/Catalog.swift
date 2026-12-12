@@ -88,6 +88,7 @@ private final class CatalogExpressionCache: Sendable {
 internal struct CatalogExpression: Sendable {
     let text: SQLText
     private let cache = CatalogExpressionCache()
+    var hosts: [CatalogHostDependency] = []
     var parsed: SQLExpression? { cache.parsed(text) }
     init(_ text: SQLText) { self.text = text }
 }
@@ -149,12 +150,28 @@ extension CatalogType {
     }
 }
 
-internal struct CatalogHostDependency: Sendable {
+/// Generic registrations and SQL-defined functions name their slots by
+/// spelling. These slots do not consume a type-directory entry.
+internal enum CatalogSignatureSlot: Equatable, Sendable {
+    case concrete(CatalogType)
+    case spelling(SQLText)
+    init(_ type: SQLType) { self = .concrete(CatalogType(signature: type)) }
+    var name: SQLText {
+        switch self {
+        case .concrete(let type): SQLText(validatedUTF8: Array(type.typeName.utf8))
+        case .spelling(let name): name
+        }
+    }
+}
+
+internal struct CatalogHostDependency: Sendable, Equatable {
     var name: SQLText
-    var arguments: [CatalogType]
-    var result: CatalogType
+    var arguments: [CatalogSignatureSlot]
+    var result: CatalogSignatureSlot
     var component: SQLText
     var version: UInt32
+    var sqlDefined = false
+    var roles: [SQLText] = []
 }
 
 internal struct CatalogZoneDependency: Sendable {
@@ -185,6 +202,29 @@ internal struct CatalogIndex: Sendable {
     var dynamicZones = false
     var zones: [CatalogZoneDependency] = []
     var keyOptions: [UInt8] = []
+    /// v90 stores only expression descriptors, in key order.
+    var expressionTypes: [CatalogType] = []
+    struct OpclassDependency: Sendable {
+        var type: HostTypeReference
+        var name: SQLText
+        var component: SQLText
+        var version: UInt32
+    }
+    var opclasses: [OpclassDependency] = []
+
+    func gistOpclasses(_ rowTypes: [TypeDescriptor]) throws -> [GistOpclass] {
+        var descriptors = expressionTypes.makeIterator()
+        return try keys.map { key in
+            switch key {
+            case .column(let ordinal):
+                guard rowTypes.indices.contains(ordinal) else { throw JedError.corruption("invalid GiST column") }
+                return try GistOpclass(type: rowTypes[ordinal])
+            case .expression:
+                guard let type = descriptors.next() else { throw JedError.corruption("missing GiST expression descriptor") }
+                return try GistOpclass(type: CatalogTypeUse(type).resolve([:]))
+            }
+        }
+    }
 }
 
 internal struct CatalogForeignKey: Sendable {
@@ -198,7 +238,12 @@ internal struct CatalogForeignKey: Sendable {
 }
 
 internal struct CatalogExclusion: Sendable {
-    struct Element: Sendable { var column: Int; var strategy: UInt8 }
+    struct Element: Sendable {
+        var column: Int
+        var strategy: UInt8
+        var symbol: SQLText?
+        var operand: HostTypeReference?
+    }
     var name: SQLText
     var index: SQLText
     var elements: [Element]
@@ -373,6 +418,7 @@ internal struct CatalogImage: Sendable {
     var tables: [CatalogTable] = []
     var statistics: [CatalogStatistics] = []
     var views: [CatalogView] = []
+    var definitions: [CatalogDefinition] = []
 
     /// Resolve nominal identities without trusting file order. The catalog ID
     /// is supplied by the owning database; persisted bytes never select it.

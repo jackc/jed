@@ -259,7 +259,7 @@ final class StoredRow implements PersistentTree.Record {
                 if (type.kind() == SqlType.Kind.TEXT) return SqlValue.ofText(type, SqlText.decode(bytes));
                 if (type.kind() == SqlType.Kind.BPCHAR) return SqlValue.ofBpcharStored(type, SqlText.decode(bytes));
                 if (type.kind() == SqlType.Kind.JSON) return SqlValue.ofJson(SqlText.decode(bytes));
-                if (type.kind() == SqlType.Kind.JSONPATH) return SqlValue.ofJsonPath(JsonPath.compile(SqlText.decode(bytes)));
+                if (type.kind() == SqlType.Kind.JSONPATH) return SqlValue.ofJsonPath(JsonPath.stored(bytes));
                 if (type.kind() == SqlType.Kind.BYTEA) return SqlValue.ofBytes(bytes);
                 if (shortText(type)) return SqlValue.ofHostBytes(type, bytes);
                 Encoding.Reader input = new Encoding.Reader(bytes); SqlValue result = Encoding.readBody(input, type); input.end(); return result;

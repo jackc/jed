@@ -200,7 +200,7 @@ internal final class SQLParser {
                 if eatSymbol(",") { result.modifiers.append(try integerSpelling(signed: true)) }
                 try expectSymbol(")")
             } else if !varying { result.modifiers = ["1"] }
-            while eatSymbol("[") { try expectSymbol("]"); result.arrayDimensions += 1 }
+            result.arrayDimensions = try arraySuffix()
             result.span = span(start)
             return result
         }
@@ -223,9 +223,26 @@ internal final class SQLParser {
         if ["time", "timestamp"].contains(name.description), !result.modifiers.isEmpty, let suffix = timestampZoneSuffix() {
             result.name = SQLText(validatedUTF8: Array((name.description + " " + suffix).utf8))
         }
-        while eatSymbol("[") { try expectSymbol("]"); result.arrayDimensions += 1 }
+        result.arrayDimensions = try arraySuffix()
         result.span = span(start)
         return result
+    }
+    /// Array lengths describe the declaration only. The value carries its shape.
+    private func arraySuffix() throws -> Int {
+        let standard = eat("array")
+        var dimensions = 0
+        while eatSymbol("[") {
+            if standard || !symbol("]") {
+                let raw = try integerSpelling(signed: false)
+                guard let size = try? TypeRules.unsignedLiteral(raw), size <= UInt64(Int32.max) else {
+                    throw syntax("invalid array size")
+                }
+            }
+            try expectSymbol("]")
+            dimensions += 1
+            if standard { break }
+        }
+        return standard ? 1 : dimensions
     }
     func timestampZoneSuffix() -> String? {
         guard ["with", "without"].contains(word()), word(1) == "time", word(2) == "zone" else { return nil }

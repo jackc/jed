@@ -167,7 +167,7 @@ module JedNative
       when :array
         args = expression[:args] || []
         args.empty? ? nil : common_query_modifier(args.map { |value| query_expression_modifier(value, scope, ctes, analyzer) })
-      when :subquery then view_query_columns(expression[:query], ctes, scope).first&.dig(:type_mod)
+      when :subquery, :array_query then view_query_columns(expression[:query], ctes, scope).first&.dig(:type_mod)
       when :field
         type = analyzer.send(:expression, expression[:expr], scope)
         @types[type]&.find { |field| field[:name] == expression[:name] }&.dig(:type_mod)

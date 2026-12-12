@@ -220,8 +220,9 @@ module JedNative
           next index if index[:storage_gist_profile]
           operations = codec.gist_opclasses_for(stored, definition)
           entries = codec.table_entries(stored).filter_map do |key, row|
-            next if definition[:cols].any? { |column| row[column].nil? } || !codec.index_admits?(definition, row)
-            [codec.gist_leaf_bound(operations, row, definition[:cols]), key]
+            next unless codec.index_admits?(definition, row)
+            bound = codec.gist_leaf_bound(operations, row, definition[:cols])
+            [bound, key] if bound
           end
           tree = entries.empty? ? nil : codec.gist_build(operations, entries)
           count = height = 0

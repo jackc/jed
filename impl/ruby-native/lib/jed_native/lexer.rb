@@ -7,13 +7,19 @@ module JedNative
     Token = Struct.new(:kind, :value, :offset)
     MAX_IDENTIFIER_BYTES = 63
     MAX_INTEGER_MAGNITUDE = 1 << 63
-    OPERATORS = %w[!~* ->> #>> -|- <<= >>= <= >= <> != :: => || -> #> ?| ?& #- @> <@ && << >> &< &> @? @@ ~* !~].freeze
-    PUNCTUATION = '(),.[]+-*/%=<>:;?~'.freeze
-    # Keep the longest spelling first within each leading byte. Ordinary
-    # punctuation never needs to scan the unrelated multi-byte operators.
-    OPERATORS_BY_BYTE = OPERATORS.group_by { |operator| operator.getbyte(0) }.transform_values(&:freeze).freeze
+    OPERATOR_BYTES = '~!@#^&|`?+-*/%<>='.bytes.to_h { |b| [b, true] }.freeze
+    SIGN_KEEPERS = '~!@#^&|`?%'.bytes.freeze
+    PUNCTUATION = '(),.[]:;'.freeze
     PUNCTUATION_BY_BYTE = PUNCTUATION.each_char.to_h { |character| [character.ord, character.freeze] }.freeze
     RADIX_BASES = { '0x' => 16, '0o' => 8, '0b' => 2 }.freeze
+
+    def self.operator_symbol?(symbol)
+      symbol != "=>" && symbol.bytesize.between?(1, MAX_IDENTIFIER_BYTES) &&
+        symbol.each_byte.all? { |byte| OPERATOR_BYTES[byte] } &&
+        !symbol.include?('--') && !symbol.include?('/*') &&
+        (symbol.bytesize == 1 || !symbol.end_with?('+', '-') ||
+          symbol.each_byte.any? { |byte| SIGN_KEEPERS.include?(byte) })
+    end
 
     def initialize(sql)
       @sql = sql.to_s
@@ -62,13 +68,12 @@ module JedNative
           fail_syntax('trailing junk after parameter') if alpha?(@sql.getbyte(@offset))
           result << Token.new(:param, index, start)
         else
-          op = OPERATORS_BY_BYTE[byte]&.find do |candidate|
-            @sql.getbyte(@offset + 1) == candidate.getbyte(1) &&
-              (candidate.bytesize == 2 || @sql.getbyte(@offset + 2) == candidate.getbyte(2))
-          end
-          if op
-            @offset += op.bytesize
+          if OPERATOR_BYTES[byte]
+            op = operator
             result << Token.new(:symbol, op == '!=' ? '<>' : op, start)
+          elsif byte == 58 && @sql.getbyte(@offset + 1) == 58
+            @offset += 2
+            result << Token.new(:symbol, '::', start)
           elsif (punctuation = PUNCTUATION_BY_BYTE[byte])
             @offset += 1
             result << Token.new(:symbol, punctuation, start)
@@ -81,6 +86,24 @@ module JedNative
     end
 
     private
+
+    # grammar.md §4. A comment ends a run, and trailing signs normally
+    # belong to the next operand. Registry contents never affect tokenization.
+    def operator
+      start = @offset
+      keep = false
+      while OPERATOR_BYTES[byte = @sql.getbyte(@offset)]
+        break if byte == 45 && @sql.getbyte(@offset + 1) == 45 ||
+                 byte == 47 && @sql.getbyte(@offset + 1) == 42
+        keep ||= SIGN_KEEPERS.include?(byte)
+        @offset += 1
+      end
+      unless keep
+        @offset -= 1 while @offset > start + 1 && [43, 45].include?(@sql.getbyte(@offset - 1))
+      end
+      fail_syntax('operator too long') if @offset - start > 63
+      @sql.byteslice(start, @offset - start)
+    end
 
     def alpha?(byte)
       byte && (byte == 95 || byte.between?(65, 90) || byte.between?(97, 122))
@@ -218,7 +241,7 @@ module JedNative
         fail_syntax('invalid radix integer') if @offset == digits_start
         numeric_junk!
         value = @sql.byteslice(digits_start, @offset - digits_start).delete('_').to_i(base)
-        fail_syntax('integer literal out of range') if value > MAX_INTEGER_MAGNITUDE
+        return Token.new(:decimal, value.to_s, start) if value > MAX_INTEGER_MAGNITUDE
         return Token.new(:integer, value, start)
       end
       scan_digits(10)
@@ -240,9 +263,9 @@ module JedNative
       if decimal
         Token.new(:decimal, text, start)
       else
-        value = text.to_i
-        fail_syntax('integer literal out of range') if value > MAX_INTEGER_MAGNITUDE
-        Token.new(:integer, value, start)
+        digits = text.sub(/\A0+(?=.)/, '')
+        return Token.new(:decimal, text, start) if digits.length > 19 || digits.length == 19 && digits > MAX_INTEGER_MAGNITUDE.to_s
+        Token.new(:integer, digits.to_i, start)
       end
     end
 

@@ -55,6 +55,7 @@ module JedNative
         count += 1
         height = [height, depth].max
         raw = read_page(image, page_size, page)
+        raise Error.new('XX001', 'invalid GiST fanout') unless raw[:item_count].between?(1, FileFormat::GIST_FANOUT)
         leaf = raw[:type] == FileFormat::PAGE_GIST_LEAF
         raise Error.new('XX001', 'expected a GiST page') unless leaf || raw[:type] == FileFormat::PAGE_GIST_INTERIOR
         offset = 0

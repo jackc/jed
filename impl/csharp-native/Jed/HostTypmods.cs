@@ -5,6 +5,19 @@ internal static class HostTypmods
 {
     internal static int In(HostType host, IReadOnlyList<long> modifiers)
     {
+        if (host.HasCodecModifier)
+        {
+            var codec = host.Codec!;
+            if (codec.Modifier == "decimal")
+            {
+                if (modifiers.Count is < 1 or > 2 || modifiers[0] is < 1 or > 1000 || modifiers.Count == 2 && modifiers[1] is < -1000 or > 1000)
+                    throw new SqlException(SqlStates.InvalidParameterValue, "invalid decimal precision or scale");
+                return (int)(modifiers[0] << 16) | (modifiers.Count == 2 ? (int)modifiers[1] & 0xffff : 0);
+            }
+            if (modifiers.Count != 1) throw Errors.Syntax("expected one precision");
+            if (modifiers[0] < 0) throw new SqlException(SqlStates.InvalidParameterValue, "invalid temporal precision");
+            return (int)Math.Min(6, modifiers[0]);
+        }
         int typmod;
         try { typmod = host.TypmodIn!(modifiers); }
         catch (SqlException) { throw; }
@@ -14,7 +27,12 @@ internal static class HostTypmods
         return typmod;
     }
 
-    internal static string Out(HostType host, int typmod) => host.TypmodOut!(typmod);
+    internal static string Out(HostType host, int typmod) => host.Codec?.Modifier switch
+    {
+        "decimal" => FormattableString.Invariant($"({typmod >> 16},{unchecked((short)typmod)})"),
+        "interval" or "precision" => FormattableString.Invariant($"({typmod})"),
+        _ => host.TypmodOut!(typmod)
+    };
     internal static string Name(SqlType type, int? typmod) => type.Host is { } host && typmod is { } t && host.HasTypmod ? host.Name + Out(host, t) : type.Name();
 
     /// <summary>The class of a use (host-types.md §8): rule(typmod) at a use with a typmod, else the registered class.</summary>
@@ -34,6 +52,12 @@ internal static class HostTypmods
     {
         if (value.IsNull) return value;
         var host = value.Type.Host!;
+        if (host.HasCodecModifier)
+        {
+            var codecType = host.Codec!.Type;
+            var spec = host.NumericStorage ? new TypeSpec(codecType, typmod >> 16, unchecked((short)typmod)) : new TypeSpec(codecType, typmod);
+            return Resolve.ApplyModifier(value.Retag(codecType), spec, explicitContext).Retag(host.Type);
+        }
         SqlValue result;
         try
         {

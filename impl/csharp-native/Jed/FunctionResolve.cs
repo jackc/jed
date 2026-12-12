@@ -2,6 +2,17 @@ namespace Jed;
 
 internal static class FunctionResolve
 {
+    // aggregates.md §5. The spelling f(*) resolves f() and is legal only
+    // for a zero-argument aggregate or a ranking window call with OVER.
+    internal static void RejectStar(Expression expression)
+    {
+        if (expression.Text is "row_number" or "rank" or "dense_rank" or "percent_rank" or "cume_dist" ||
+            FunctionCatalog.Facts.Any(row => row.Name == expression.Text && row.Families.Length == row.Defaults.Length) ||
+            expression.Context?.Environment?.Functions.Any(f => f.Name == expression.Text && f.Arguments.Count == 0) == true ||
+            expression.Text is "json_build_array" or "json_build_object" or "jsonb_build_array" or "jsonb_build_object")
+            throw new SqlException(SqlStates.WrongObjectType, $"{expression.Text} is not an aggregate function");
+        throw new SqlException(SqlStates.UndefinedFunction, $"function {expression.Text}() does not exist");
+    }
     internal static Resolved Call(Expression expression) => HostFunctionResolve.Call(expression, BuiltinThroughHostCasts);
 
     // host-types.md §5.2: a host argument fills a built-in function's slot through its implicit
@@ -45,11 +56,12 @@ internal static class FunctionResolve
         if (name == "date_trunc")
         {
             if (expression.Args.Length is not (2 or 3)) throw new SqlException(SqlStates.UndefinedFunction, "invalid date_trunc arity");
-            var unit = Resolve.Expr(expression.Args[0], SqlType.Text);
+            var unit = Resolve.TextSlot(Resolve.Expr(expression.Args[0], SqlType.Text));
             var value = Resolve.Expr(expression.Args[1]);
             if (unit.Type != SqlType.Text || value.Type.Kind is not (SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval) || expression.Args.Length == 3 && value.Type != SqlType.Timestamptz)
                 throw new SqlException(SqlStates.UndefinedFunction, "invalid date_trunc operands");
-            var operands = expression.Args.Length == 2 ? new[] { unit, value } : new[] { unit, value, Resolve.Expr(expression.Args[2], SqlType.Text) };
+            var operands = expression.Args.Length == 2 ? new[] { unit, value } : new[] { unit, value, Resolve.TextSlot(Resolve.Expr(expression.Args[2], SqlType.Text)) };
+            if (operands.Length == 3 && operands[2].Type != SqlType.Text) throw new SqlException(SqlStates.UndefinedFunction, "invalid time zone argument");
             var fact = new FunctionFact(name, [], value.Type.Name(), "propagates", 1, false, [], []);
             return new("call", value.Type, default, operands, name, Function: fact);
         }
@@ -63,7 +75,12 @@ internal static class FunctionResolve
                 var (left, right) = Resolve.Pair(expression.Args[0], expression.Args[1]);
                 if (left.Type == SqlType.Unknown && right.Type == SqlType.Unknown)
                     (left, right) = (Resolve.Adapt(expression.Args[0], left, SqlType.Text), Resolve.Adapt(expression.Args[1], right, SqlType.Text));
-                var nullifCommon = Resolve.Common(left.Type, right.Type);
+                SqlType nullifCommon;
+                try { nullifCommon = Resolve.Common(left.Type, right.Type); }
+                catch (SqlException error) when (error.SqlState == SqlStates.DatatypeMismatch)
+                { throw new SqlException(SqlStates.UndefinedFunction, "no equality operator for NULLIF"); }
+                if (nullifCommon == SqlType.F64 && !(left.Type.IsFloat() && right.Type.IsFloat()))
+                { left = Resolve.FloatOperand(left); right = Resolve.FloatOperand(right); }
                 Resolve.RequireOrderable(left.Type); Resolve.RequireOrderable(right.Type);
                 // host-types.md §5.2: the implied a = b reconciles both sides; NULLIF returns a as converted.
                 if (left.Type.IsHost || right.Type.IsHost)
@@ -113,10 +130,13 @@ internal static class FunctionResolve
                     }
                     var type = Initial(args[i]).Type;
                     if (Matches(type, family)) continue;
-                    if (type.IsInteger() && family == "decimal") { score++; continue; }
+                    if (family is "decimal" or "float" && NumericCoercion(type, args[i].Op, family == "float") is var implicitType && implicitType != SqlType.Unknown)
+                    {
+                        score += ArgCoercionFacts.Rows.First(row => row.From == type.Name() && row.To == implicitType).Cost;
+                        continue;
+                    }
                     // bpchar.md §7: a bpchar argument reaches a text slot through the stripping cast.
                     if (type == SqlType.Bpchar && family == "text") { score += 3; continue; }
-                    if (args[i].Op is "integer" or "decimal" && family == "float") { score += 2; continue; }
                     valid = false; break;
                 }
                 if (valid) candidates.Add((fact, args, score));
@@ -141,11 +161,12 @@ internal static class FunctionResolve
         {
             var family = chosen.Fact.Families[Math.Min(i, chosen.Fact.Families.Length - 1)];
             var arg = chosen.Args[i];
-            var hint = FamilyType(family);
+            var hint = family == "integer" && arg.Op == "integer" ? SqlType.Unknown : FamilyType(family);
             resolved[i] = arg.Op is "null" or "text" or "parameter" or "integer" or "decimal"
                 ? Resolve.Expr(arg, hint)
                 : Resolve.Adapt(arg, Initial(arg), hint);
             if (family == "text" && resolved[i].Type == SqlType.Bpchar) resolved[i] = Resolve.BpcharToText(resolved[i]);
+            if (family == "float" && resolved[i].Type.IsNumeric() && !resolved[i].Type.IsFloat()) resolved[i] = Resolve.FloatOperand(resolved[i]);
             if (family == "decimal" && resolved[i].Type.IsInteger())
                 resolved[i] = new("promote", SqlType.Decimal, default, [resolved[i]]);
         }
@@ -212,7 +233,7 @@ internal static class FunctionResolve
                 }
                 if (operands[i].Type.IsFloat() || operands[i].Type == SqlType.Unknown) continue;
                 var target = NumericCoercion(operands[i].Type, expression.Args[i].Op, floating: true);
-                if (target != SqlType.Unknown) operands[i] = Resolve.Expr(expression.Args[i], target);
+                if (target != SqlType.Unknown) operands[i] = Resolve.FloatOperand(operands[i]);
             }
             if (floating)
                 for (var i = 0; i < 3; i++)

@@ -1,0 +1,57 @@
+# Record comparisons do not cast individual fields (composite.md §5).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.select_no_from, query.comparison_order, func.array_quantified, types.array, types.array_composite, types.composite, types.i16, types.i32, types.i64, types.text, types.decimal, types.f32, types.f64, cast.operator
+
+statement ok
+CREATE TYPE pt AS (x i32, tag text)
+
+statement ok
+CREATE TABLE p (id i32 PRIMARY KEY, pts pt[])
+
+statement ok
+INSERT INTO p VALUES (1, ARRAY[ROW(2, 'x')::pt])
+
+# A row compared to a named composite, or to an array element, compares as a record.
+query BB nosort
+SELECT ROW(2, 'x'::text) = ROW(2, 'x')::pt, ROW(2, 'x'::text) = ANY(ARRAY[ROW(2, 'x')::pt])
+----
+true
+true
+
+statement error 42804
+SELECT ROW(2.0, 'x') = ANY(pts) FROM p
+
+# The label inside a record is unknown until explicitly cast.
+statement error 42804
+SELECT ROW(2, 'x') = ANY(pts) FROM p
+
+statement error 42804
+SELECT ROW(2, 'x')::pt = ROW(2, 'x')
+
+statement error 42804
+SELECT ROW(3000000000, 'x'::text) = ANY(ARRAY[ROW(2, 'x')::pt])
+
+statement error 42804
+SELECT ROW(2::i64, 'x'::text) <> ALL(ARRAY[ROW(2, 'x')::pt])
+
+statement error 42804
+SELECT ROW(2::i16, 'x'::text) = ROW(2, 'x')::pt
+
+statement error 42804
+SELECT ROW(2, 'x')::pt < ROW(2.0, 'x'::text)
+
+statement error 42804
+SELECT ROW(2::f32) = ANY(ARRAY[ROW(2::f64)])
+
+statement error 42804
+SELECT ROW(2, 1) = ANY(ARRAY[ROW(2, 'x')::pt])
+
+# jed checks the static field lists before reading the first element.
+statement error 42804
+SELECT ROW(2::i64, 'x'::text) = ANY(ARRAY[]::pt[])
+
+# Direct comparisons between two row constructors still use scalar operators.
+query BB nosort
+SELECT ROW(2::i64, 1) = ROW(2, 1), ROW(2.0, 1) < ROW(2, 2)
+----
+true
+true

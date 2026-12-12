@@ -62,9 +62,11 @@ internal static class OpenResolve
                     {
                         try { _ = Resolve.Common(resolved[i].Type.Element!, hint); } catch (SqlException) { throw Undefined(); }
                     }
-                    resolved[i] = Resolve.Adapt(expression.Args[i], resolved[i], SqlType.Array(hint));
+                    if (family == "anyarray" || expression.Args[i].Op is "null" or "text" or "parameter")
+                        resolved[i] = Resolve.Adapt(expression.Args[i], resolved[i], SqlType.Array(hint));
                 }
-                else if (family is "anyelement" or "anycompatible") resolved[i] = Resolve.Adapt(expression.Args[i], resolved[i], hint);
+                else if (family == "anyelement" || family == "anycompatible" && expression.Args[i].Op is "null" or "text" or "parameter")
+                    resolved[i] = Resolve.Adapt(expression.Args[i], resolved[i], hint);
                 else if (family == "anyrange" && resolved[i].Type == SqlType.Unknown) resolved[i] = Resolve.Adapt(expression.Args[i], resolved[i], SqlType.Range(hint));
             }
         var element = SqlType.Unknown;
@@ -91,7 +93,7 @@ internal static class OpenResolve
             if (type == SqlType.Unknown) continue;
             if (element == SqlType.Unknown) element = type;
             else if (family is "anycompatible" or "anycompatiblearray")
-            { try { element = Resolve.Common(element, type); } catch (SqlException) { throw Undefined(); } }
+            { try { element = Resolve.UnifyCommon(element, type); } catch (SqlException) { throw Undefined(); } }
             else if (element != type) throw Undefined();
         }
         // functions.md §9.1: every polymorphic argument unknown — an anycompatible family resolves as
@@ -113,7 +115,7 @@ internal static class OpenResolve
             if (resolved[i].Type != target)
             {
                 var sourceElement = resolved[i].Type.Kind == SqlKind.Array ? resolved[i].Type.Element! : resolved[i].Type;
-                var changes = sourceElement.IsInteger() && element == SqlType.Decimal || sourceElement == SqlType.F32 && element == SqlType.F64;
+                var changes = sourceElement.IsInteger() && element == SqlType.Decimal || sourceElement.IsNumeric() && element.IsFloat();
                 resolved[i] = new(changes ? "cast" : "promote", target, default, [resolved[i]], Target: new(target));
             }
         }

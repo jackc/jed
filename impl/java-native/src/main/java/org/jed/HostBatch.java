@@ -72,7 +72,7 @@ final class HostBatch {
             try {
                 for (int a = 0; a < call.arguments.size(); a++) {
                     SqlValue value = call.arguments.get(a).run(meter);
-                    if (value.isNull()) { skip = true; break; }
+                    if (value.isNull() && call.function.strict()) { skip = true; break; }
                     values.add(SqlCasts.cast(value, call.function.arguments().get(a), null));
                 }
             } catch (Unfetched ignored) { skip = true; }

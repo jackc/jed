@@ -38,7 +38,13 @@ module JedNative
         metadata = base[:native_secondary_metadata]&.[](name) || base[:native_auxiliary_indexes]&.[](name)
         next index unless metadata
         if metadata[:kind] == 'gist'
-          updated = pending_gist_tree(base, metadata, changes, codec)
+          @cost, @lifetime_cost, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
+          begin
+            updated = pending_gist_tree(base, metadata, changes, codec)
+          ensure
+            cost, lifetime = @cost, @lifetime_cost
+            @max_cost = @lifetime_max_cost = 0
+          end
           index.merge(storage_gist_profile: updated)
         else
           updated = metadata[:physical_tree] || metadata[:tree]
@@ -109,28 +115,45 @@ module JedNative
     end
 
     def pending_gist_tree(table, metadata, changes, codec)
-      # The canonical GiST shape is rebuilt from sorted bounds. Reuse its
-      # resident bound inventory; do not fault the table's unchanged values.
-      removed = changes.filter_map { |_, _, old, _| old }.to_h { |key| [key, true] }
-      entries = []
-      visit = lambda do |node|
-        next unless node
-        if node[:leaf]
-          node[:entries].each { |entry| entries << entry unless removed[entry[1]] }
-        else
-          node[:children].each { |_, child| visit.call(child) }
-        end
-      end
-      visit.call(metadata[:tree])
       operations = metadata[:opclasses]
-      changes.each do |_, row, _, key|
-        next unless row && metadata[:columns].none? { |column| row[column].nil? }
-        next if metadata[:predicate] && evaluate(metadata[:predicate], row) != true
-        values = Array.new(table[:columns].length)
-        metadata[:columns].each { |column| values[column] = statistics_value(table[:columns][column][:type], row[column]) }
-        entries << [codec.gist_leaf_bound(operations, values, metadata[:columns]), key]
+      tree = metadata[:tree]
+      edits = changes.filter_map do |before, after, old_key, key|
+        old = gist_row_bound(codec, operations, metadata, before)
+        bound = gist_row_bound(codec, operations, metadata, after)
+        next if old_key == key && old == bound
+        [old, old_key, bound, key]
       end
-      tree = entries.empty? ? nil : codec.gist_build(operations, entries)
+      if tree.nil?
+        entries = edits.filter_map { |_, _, bound, key| [bound, key] if bound }
+        tree = codec.gist_build(operations, entries) unless entries.empty?
+      else
+        capacity = storage_capacity(table)
+        edit = lambda do |action, bound, key|
+          visited = query_memory_owner
+          tree = codec.public_send(action, operations, tree, bound, key) do |node, &work|
+            charge(CostSchedule::PAGE_READ)
+            frame = query_memory_owner
+            begin
+              if @query_memory
+                query_memory_add(frame, capacity)
+                query_memory_add(visited, MemorySchedule::ENTRY + 4)
+              end
+              charge(CostSchedule::GIST_DESCENT) unless node[:leaf]
+              work.call
+            ensure
+              query_memory_release(frame)
+            end
+          end
+        ensure
+          query_memory_release(visited)
+        end
+        rekey = edits.any? { |_, from, _, to| from && to && from != to }
+        edits.each do |old, old_key, bound, key|
+          edit.call(:gist_remove, old, old_key) if old
+          edit.call(:gist_insert, bound, key) if bound && !rekey
+        end
+        edits.each { |_, _, bound, key| edit.call(:gist_insert, bound, key) if bound } if rekey
+      end
       count = height = 0
       walk = lambda do |node, depth|
         next unless node

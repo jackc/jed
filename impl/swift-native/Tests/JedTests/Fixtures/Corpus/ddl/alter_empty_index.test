@@ -1,0 +1,56 @@
+# ALTER COLUMN TYPE must re-resolve surviving index expressions and predicates against the final
+# column types even on an empty table (alter.md §3.3). A failed ALTER leaves the old index usable.
+# requires: ddl.create_table, ddl.primary_key, ddl.alter_table, ddl.secondary_index, ddl.index_expr, ddl.index_partial, types.i32, types.text, types.timestamptz, func.casing, cast.operator, dml.insert, query.select, query.where_eq
+
+statement ok
+CREATE TABLE keyed (id i32 PRIMARY KEY, v text)
+
+statement ok
+CREATE INDEX keyed_lower ON keyed (lower(v))
+
+statement error 42883
+ALTER TABLE keyed ALTER COLUMN v TYPE i32 USING v::i32
+
+statement ok
+INSERT INTO keyed VALUES (1, 'Yes')
+
+query I nosort
+SELECT id FROM keyed WHERE lower(v) = 'yes'
+----
+1
+
+statement ok
+CREATE TABLE filtered (id i32 PRIMARY KEY, v text)
+
+statement ok
+CREATE INDEX filtered_id ON filtered (id) WHERE lower(v) = 'yes'
+
+statement error 42883
+ALTER TABLE filtered ALTER COLUMN v TYPE i32 USING v::i32
+
+statement ok
+INSERT INTO filtered VALUES (2, 'Yes')
+
+query I nosort
+SELECT id FROM filtered WHERE lower(v) = 'yes'
+----
+2
+
+# The cast still resolves, but rendering timestamptz depends on the session timezone.
+statement ok
+CREATE TABLE cast_key (id i32 PRIMARY KEY, v i32)
+
+statement ok
+CREATE INDEX cast_key_text ON cast_key ((v::text))
+
+statement error 42P17
+ALTER TABLE cast_key ALTER COLUMN v TYPE timestamptz USING NULL
+
+statement ok
+CREATE TABLE cast_filter (id i32 PRIMARY KEY, v i32)
+
+statement ok
+CREATE INDEX cast_filter_id ON cast_filter (id) WHERE v::text = '1'
+
+statement error 42P17
+ALTER TABLE cast_filter ALTER COLUMN v TYPE timestamptz USING NULL

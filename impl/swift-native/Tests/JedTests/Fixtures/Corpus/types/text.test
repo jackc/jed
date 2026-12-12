@@ -84,8 +84,8 @@ SELECT id FROM t WHERE name = 'O''Brien'
 ----
 6
 
-# text vs a non-text operand is NOT comparable: a 42804 type error (like bool = int)
-statement error 42804
+# text vs a non-text operand is NOT comparable: no operator, 42883 (like bool = int)
+statement error 42883
 SELECT id FROM t WHERE name = 1
 
 # a string literal into an integer column is a type error: 42804

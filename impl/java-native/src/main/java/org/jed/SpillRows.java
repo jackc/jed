@@ -59,7 +59,7 @@ final class SpillRows {
             SqlType type = readType(in);
             if (in.readBoolean()) { row.add(SqlValue.nullValue(type)); continue; }
             row.add(switch (type.kind()) {
-                case JSONPATH -> SqlValue.ofJsonPath(JsonPath.compile(SqlText.decode(bytes(in))));
+                case JSONPATH -> SqlValue.ofJsonPath(JsonPath.stored(bytes(in)));
                 case JSON -> SqlValue.ofJson(SqlText.decode(bytes(in)));
                 case JSONB, RANGE -> { Encoding.Reader reader = new Encoding.Reader(bytes(in)); SqlValue value = Encoding.read(reader, type); reader.end(); yield value; }
                 case COMPOSITE, RECORD -> SqlValue.ofComposite(type, read(in, type.fields().size()));

@@ -1,0 +1,160 @@
+# EXPLAIN of index bounds across the implicit integer/decimal → float casts (spec/design/float.md §6,
+# builtin-registration.md §8 item 19): an integer or decimal constant beside an indexed float column
+# folds to a float constant and bounds the float index; an integer column beside a float is cast,
+# so no integer index applies. The results are in float_implicit_cast_index.test. EXPLAIN is
+# jed-owned output (cross-core checked, not oracle-comparable).
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.index_range, query.set_returning, query.explain, maintenance.analyze, expr.in_list, expr.between, types.i32, types.i64, types.decimal, types.f32, types.f64, types.array, cast.operator
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, i i32, f f64, r f32)
+
+statement ok
+INSERT INTO t SELECT g, g % 50, (g % 50) + 0.5, (g % 50) + 0.25 FROM generate_series(1, 600) AS g
+
+statement ok
+INSERT INTO t VALUES (1001, 7, 7, 7), (1002, 9007199, 9007199254740992, 16777216)
+
+statement ok
+CREATE TABLE u (id i32 PRIMARY KEY, i i32, f f64, r f32)
+
+statement ok
+INSERT INTO u SELECT id, i, f, r FROM t
+
+statement ok
+CREATE INDEX t_i ON t (i)
+
+statement ok
+CREATE INDEX t_f ON t (f)
+
+statement ok
+CREATE INDEX t_r ON t (r)
+
+statement ok
+ANALYZE t
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE f = CAST(7 AS i32)
+----
+0
+Filter
+conjuncts=1
+1
+39
+1
+Scan t
+Index bound: using t_f; touched=2
+1
+37
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE f > CAST(48 AS i64)
+----
+0
+Filter
+conjuncts=1
+25
+927
+1
+Scan t
+Index bound: using t_f; touched=2
+25
+877
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE f = 9007199254740993::i64
+----
+0
+Filter
+conjuncts=1
+1
+39
+1
+Scan t
+Index bound: using t_f; touched=2
+1
+37
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE f = 5.5::decimal
+----
+0
+Filter
+conjuncts=1
+12
+446
+1
+Scan t
+Index bound: using t_f; touched=2
+12
+422
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE r = 16777217::i32
+----
+0
+Filter
+conjuncts=1
+4
+149
+1
+Scan t
+Index bound: using t_r; touched=2
+4
+141
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE f IN (CAST(7 AS i32), CAST(8 AS i64))
+----
+0
+Filter
+conjuncts=1
+1
+41
+1
+Scan t
+Index interval set: using t_f; intervals=2; touched=2
+1
+37
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE f = ANY(ARRAY[7, 8])
+----
+0
+Filter
+conjuncts=1
+1
+41
+1
+Scan t
+Index interval set: using t_f; intervals=1; arrays=1; touched=2
+1
+37
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE f BETWEEN CAST(1 AS i32) AND CAST(3 AS i32)
+----
+0
+Filter
+conjuncts=2
+24
+938
+1
+Scan t
+Index bound: using t_f; touched=2
+24
+842
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE i = CAST(7.0 AS f64)
+----
+0
+Filter
+conjuncts=1
+4
+1813
+1
+Scan t
+Full scan; touched=2
+602
+605
+

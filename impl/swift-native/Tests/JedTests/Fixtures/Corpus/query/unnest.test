@@ -19,7 +19,7 @@
 # --- the basic case: one column named unnest, one row per element ---------------------
 # The ARRAY[…] constructor is one operator_eval; 3 generated_row + 3 row_produced.
 # names: unnest
-# types: i64
+# types: i32
 # cost: 7
 query I rowsort
 SELECT * FROM unnest(ARRAY[10,20,30])
