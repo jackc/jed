@@ -258,6 +258,10 @@ entries as it checks its structure, so the count needs no second pass. This is P
 `heapallindexed` and SQLite's per-row index probe. It covers every index kind, not only the column
 B-tree indexes the simulation checker covers today.
 
+Resolve index expressions, domains and constraints against the same pinned catalog as the rows.
+This includes definitions committed through this handle since open. A pending schema change
+is invisible to the check.
+
 **`constraints`** (independent of `level`) re-checks declared constraints against the stored rows,
 which a valid file always satisfies. It runs as its own stage after every table's trees (§4), so a
 foreign key knows whether the table it references was readable. Per table, in this order:

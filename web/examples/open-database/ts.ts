@@ -9,6 +9,10 @@ try {
   await db.execute('CREATE TABLE person (id i32 PRIMARY KEY, name person_name NOT NULL)');
   await db.execute("INSERT INTO person VALUES (1, 'Ada'), (2, 'Grace')");
 
+  // Include the domain's CHECK in this verification of the committed rows.
+  const report = await db.integrityCheck('main', { constraints: true });
+  if (!report.ok || report.skipped.length) throw new Error('Could not verify every constraint');
+
   // Each bare operation autocommits. Delivery fetches bounded typed batches;
   // leaving the loop early closes its cursor and releases the read snapshot.
   for await (const row of await db.query('SELECT name FROM person ORDER BY id')) {

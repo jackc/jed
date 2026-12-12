@@ -57,7 +57,7 @@ import { declContainsDomain, domainReaches, type DomainPlan } from "./domain.ts"
 import { evalExprSteps } from "./eval.ts";
 import {
   encodePkKey,
-  type Engine,
+  Engine,
   type ExclusionCheck,
   type ExclusionKey,
   exclusionConflictKeySteps,
@@ -270,6 +270,7 @@ class Checker {
   private readonly cap: Cap;
   private readonly paging: SharedPaging;
   private readonly target: IntegrityTarget;
+  private readonly engine: Engine;
   private readonly level: IntegrityLevel;
   private readonly constraints: boolean;
   private readonly max: number;
@@ -296,6 +297,11 @@ class Checker {
     this.paging = paging;
     this.cap = paging.cap();
     this.tagLen = this.cap.tag;
+    // The storage handle owns the pager but may still have its opening catalog.
+    // Resolve definitions and cache domain plans only for the generation we pinned.
+    this.engine = new Engine(target.snap.environment);
+    this.engine.committed = target.snap;
+    this.engine.pageSize = paging.pageSize();
   }
 
   private add(
@@ -817,7 +823,7 @@ class Checker {
     }
     let rindex: ResolvedIndex;
     try {
-      rindex = this.target.storage.resolveIndex(table, def);
+      rindex = this.engine.resolveIndex(table, def);
     } catch (e) {
       return resolveSkip(e);
     }
@@ -842,7 +848,7 @@ class Checker {
   // The full registry includes the database's own SQL definitions and the operators that
   // reference them. A missing or stale implementation prevents a meaningful check (§3.5).
   private hostDepsMissing(deps: HostFuncDep[] | undefined): boolean {
-    return !!deps?.length && staleHostDep(this.target.storage.hostRegistry(), deps) !== null;
+    return !!deps?.length && staleHostDep(this.engine.hostRegistry(), deps) !== null;
   }
 
   // collationUnavailable reports whether a column collation is not loaded, or is loaded at a version
@@ -853,7 +859,7 @@ class Checker {
       name !== undefined &&
       name !== "" &&
       (this.target.snap.collationSkew(name) !== undefined ||
-        this.target.storage.environment.collation(name) === undefined)
+        this.engine.environment.collation(name) === undefined)
     );
   }
 
@@ -892,7 +898,7 @@ class Checker {
     const store = snap.stores.get(table)!;
     const ist = def.kind === "gist" ? null : snap.indexStore(def.name);
     const gistRoot = snap.gistRoots.get(def.name) ?? NO_TREE_REF;
-    const env = this.target.storage.indexMaintenanceEnv();
+    const env = this.engine.indexMaintenanceEnv();
     const tagLen = this.tagLen;
     const paging = this.paging;
     const fetch: PageFetch = (p, t) => paging.readBodySteps(p, t);
@@ -1411,13 +1417,13 @@ class Checker {
   private *columnPass(table: Table): Steps<void> {
     const colTypes = this.target.snap.stores.get(table.name)!.columnTypes();
     const pk = new Set(table.pk);
-    const storage = this.target.storage;
+    const engine = this.engine;
     // Each column's domain plan, built before any row is read; a plan this environment cannot build is
     // the column's skip (§3.5).
     const plans: (DomainPlan | null)[] = table.columns.map((col) => {
       if (col.generated && col.generatedVirtual === true) return null;
       try {
-        return storage.columnDomainPlan(col);
+        return engine.columnDomainPlan(col);
       } catch (e) {
         let reason = resolveSkip(e);
         // XX002 is a stale collation, or a host function a domain check of the column's type
@@ -1457,9 +1463,9 @@ class Checker {
         } else if (plans[c] !== null) {
           // Each value's checks have a write's scalar allowance and their own statement and
           // transaction clocks, as one autocommit INSERT would (entropy.md §1, §5).
-          storage.session.resetStandaloneRng();
+          engine.session.resetStandaloneRng();
           try {
-            storage.applyDomainPlan(plans[c]!, v, storage.indexMaintenanceEnv(), new Meter());
+            engine.applyDomainPlan(plans[c]!, v, engine.indexMaintenanceEnv(), new Meter());
           } catch (e) {
             if (evalFatal(e)) throw e;
             const err = e as EngineError;
@@ -1494,7 +1500,7 @@ class Checker {
     else if (this.hostDepsMissing(c.hostDeps)) reason = "missing_host_function";
     else {
       try {
-        node = this.target.storage.resolveCheck(table, c);
+        node = this.engine.resolveCheck(table, c);
       } catch (e) {
         reason = resolveSkip(e);
       }
@@ -1508,7 +1514,7 @@ class Checker {
       this.skipped.push({ object: c.name, reason });
       return;
     }
-    const env = this.target.storage.indexMaintenanceEnv();
+    const env = this.engine.indexMaintenanceEnv();
     const self = this;
     yield* this.tableRows(table, null, function* (key, row) {
       let v: Value;
@@ -1576,7 +1582,7 @@ class Checker {
     let rindex: ResolvedIndex | null = null;
     if (def.keys.some((k) => k.kind !== "column")) {
       try {
-        rindex = this.target.storage.resolveIndex(table, def);
+        rindex = this.engine.resolveIndex(table, def);
       } catch (e) {
         return resolveSkip(e);
       }
@@ -1676,10 +1682,10 @@ class Checker {
       return;
     }
     const snap = this.target.snap;
-    const storage = this.target.storage;
+    const engine = this.engine;
     let chk: ExclusionCheck;
     try {
-      chk = storage.newExclusionCheck(table, exc, def, resolved, storage.indexMaintenanceEnv());
+      chk = engine.newExclusionCheck(table, exc, def, resolved, engine.indexMaintenanceEnv());
     } catch (e) {
       // A host operator now missing or stale: the constraint cannot be checked (§7 step 7d).
       if (e instanceof EngineError && e.code() !== "57014") {
@@ -1701,7 +1707,7 @@ class Checker {
     yield* this.tableRows(table, null, function* (key, row) {
       let probe: ExclusionKey | null;
       try {
-        probe = yield* storage.exclusionKeySteps(chk, table.columns, colTypes, colls, row);
+        probe = yield* engine.exclusionKeySteps(chk, table.columns, colTypes, colls, row);
       } catch (e) {
         if (evalFatal(e)) throw e;
         return;

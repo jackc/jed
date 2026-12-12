@@ -300,7 +300,9 @@ declared `NOT NULL`), column typmods (`varchar(n)`, `decimal(p,s)`, timestamp pr
 `NOT NULL` and `CHECK` constraints, `CHECK`, `UNIQUE`, foreign keys and `EXCLUDE` constraints, which
 a file jed wrote always satisfies. On an encrypted file, the process that owns it also reports a
 key block replaced on disk while it runs (`key_block_mismatch`).
-The check reads a snapshot like any reader, so it never blocks writers, and it never writes.
+The check reads the committed schema and rows together. You can check a newly created domain
+as soon as you commit it, even while another session is changing the schema. The check never
+blocks writers and never writes.
 
 It returns a report rather than failing: a list of findings, each with a stable `kind` (such as
 `page_corrupt`, `row_count_mismatch` or `index_entry_missing`), the table or index it concerns, and

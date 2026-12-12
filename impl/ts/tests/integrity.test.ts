@@ -463,6 +463,38 @@ test("a file database checks clean across commits, beside an open writer", () =>
   }
 });
 
+test("constraint checks resolve domains in the pinned catalog after DDL", () => {
+  for (const db of [createMemoryDatabase(), createDatabase(join(scratch, "domain.jed"))]) {
+    try {
+      db.execute("CREATE DOMAIN positive AS i32 CHECK (VALUE > 0)");
+      db.execute("CREATE TABLE amounts (n positive, extras positive[])");
+      db.execute("INSERT INTO amounts VALUES (1, '{2,3}')");
+      const check = () => {
+        const report = db.integrityCheck("main", { constraints: true });
+        assert.equal(report.rows, 1);
+        assert.deepEqual(report.findings, []);
+        assert.deepEqual(report.skipped, []);
+      };
+      check();
+      const writer = db.writeSession();
+      try {
+        writer.execute("DROP TABLE amounts");
+        writer.execute("DROP DOMAIN positive");
+        check();
+        writer.commit();
+      } finally {
+        writer.close();
+      }
+      db.execute("CREATE DOMAIN positive AS text CHECK (VALUE <> '')");
+      db.execute("CREATE TABLE labels (v positive)");
+      db.execute("INSERT INTO labels VALUES ('new')");
+      check();
+    } finally {
+      db.close();
+    }
+  }
+});
+
 test("in-memory and attached databases check clean; unknown names are 42704", () => {
   const db = populated();
   try {

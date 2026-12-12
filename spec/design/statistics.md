@@ -177,7 +177,9 @@ NULL/width facts remain useful and `distinct_count` is NULL in `jed_statistics`.
 Canonical comparison-key byte equality defines sample grouping and NDV hashing. This collapses
 representations that database equality collapses (for example float signed zero/canonical NaN) and
 uses collation equality for text. MCV/histogram values persist through the ordinary typed value
-codec, but their comparison keys are regenerated and validated on load.
+codec, but their comparison keys are regenerated and validated on load. For example, `time(p)`
+groups by the stored microsecond value after precision rounding, with `24:00:00` distinct from
+`00:00:00` before and after reopen.
 
 ### 4.2 KMV NDV
 

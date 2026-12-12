@@ -462,10 +462,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     read from record text into a composite field now rounds in every core (`'("10:00:00.555",1)'::tc`
     gives `10:00:00.6`, as PostgreSQL; pinned in `types/time_precision.test`); whether
     `json_to_record` / `json_populate_record` round it too is unchecked. Every core. _(size: S)_
-  - [ ] _follow-on:_ pre-existing gaps found while retiring the members: TS
-    `integrityCheck(…, {constraints: true})` fails `42704` on any domain-typed column; ANALYZE over a
-    `time` column has no corpus record (TS and Rust each needed a key-encoder fix only a probe caught).
-    _(size: S)_
 - [x] **Host scalar functions.** → [extensibility.md §4.2](spec/design/extensibility.md)
   - [ ] _follow-on:_ batch index-driven streaming scans, streaming joins and join conditions,
     filters evaluated inside tree walks, filtered or spilled aggregate operands, remaining
