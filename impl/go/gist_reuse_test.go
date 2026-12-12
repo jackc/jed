@@ -2,6 +2,7 @@ package jed
 
 import (
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -10,7 +11,7 @@ import (
 func TestGistCommitIO(t *testing.T) {
 	s := gistScalarTableDB(t)
 	defer s.Close()
-	run(t, s, "INSERT INTO t SELECT i::i32, i::i32 FROM generate_series(100,399) AS s(i)")
+	run(t, s, "INSERT INTO t SELECT i::i32, i::i32 FROM generate_series(100,398) AS s(i)")
 	img, err := s.toImage(goldenPageSize, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -24,13 +25,15 @@ func TestGistCommitIO(t *testing.T) {
 	if root() != before || io.reads != 0 || io.writes != 0 {
 		t.Fatalf("unrelated commit: root %v -> %v, %d reads, %d writes", before, root(), io.reads, io.writes)
 	}
-	setVerifyLivePages(true)
+	// The cold writer faults a path, then checks that path for retention
+	// and retirement. A canonical rebuild would read every page here.
 	run(t, db, "INSERT INTO t VALUES (400,400)")
-	if root() == before || io.writes == 0 || io.writes >= io.pages/2 {
-		t.Fatalf("append: root %v -> %v, %d writes for a %d page index", before, root(), io.writes, io.pages)
+	if root() == before || io.reads == 0 || io.reads >= io.pages/2 || io.writes == 0 || io.writes >= io.pages/2 {
+		t.Fatalf("append: root %v -> %v, %d reads, %d writes for a %d page index", before, root(), io.reads, io.writes, io.pages)
 	}
-	// A changed row that restores the original leaf set must retain every
-	// page, including the root, across both statement-end rebuilds.
+	setVerifyLivePages(true)
+	// This last insertion filled its leaf without splitting it. Restoring
+	// the original path across two statements must also restore its root.
 	before, io.writes = root(), 0
 	run(t, db, "BEGIN")
 	run(t, db, "UPDATE t SET room = 1000 WHERE id = 400")
@@ -38,6 +41,43 @@ func TestGistCommitIO(t *testing.T) {
 	run(t, db, "COMMIT")
 	if root() != before || io.writes != 0 {
 		t.Fatalf("restored keys: root %v -> %v, %d writes", before, root(), io.writes)
+	}
+}
+
+// Each cold edit must stay local through staging, serialization and
+// retirement. Scanning the whole index would defeat this read bound even
+// if the writer retained most of the pages on disk.
+func TestGistColdEditIO(t *testing.T) {
+	s := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	defer s.Close()
+	run(t, s, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)")
+	run(t, s, "INSERT INTO t SELECT i,i FROM generate_series(1,512) s(i)")
+	run(t, s, "CREATE INDEX g ON t USING gist(v)")
+	image, err := s.toImage(goldenPageSize, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer setVerifyLivePages(verifyLivePages.Swap(false))
+	for _, sql := range []string{
+		"INSERT INTO t VALUES (0,250)",
+		"UPDATE t SET v = 513 WHERE id = 512",
+		"DELETE FROM t WHERE id = 512",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			db, io := openCountingGistImage(t, slices.Clone(image), goldenPageSize, goldenEnv())
+			defer db.Close()
+			base := db.committed.gistTreeFor("g")
+			run(t, db, "BEGIN")
+			run(t, db, sql)
+			store := db.readSnap().indexStore("g")
+			if store.treeRoot() != nil || store.gist == nil || store.gist == base || base.root.disk == nil {
+				t.Fatal("expected an edited GiST tree and an unchanged committed root")
+			}
+			run(t, db, "COMMIT")
+			if io.reads == 0 || io.reads >= io.pages/4 || io.writes == 0 || io.writes >= io.pages/4 {
+				t.Fatalf("%d reads, %d writes for a %d page index", io.reads, io.writes, io.pages)
+			}
+		})
 	}
 }
 
@@ -92,7 +132,7 @@ func TestGistRetainedSubtrees(t *testing.T) {
 				}
 			}
 			run(t, db, "DELETE FROM t")
-			if !store().gist.isEmpty() || store().gistReuse != nil {
+			if store().gist != nil {
 				t.Fatal("empty index retained retired page references")
 			}
 			run(t, db, "INSERT INTO t VALUES (1,1)")

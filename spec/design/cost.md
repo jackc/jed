@@ -854,10 +854,11 @@ accrues:
 - the residual `operator_eval` of the always-rechecked `&&`/`@>`/`=` per candidate, and `row_produced`
   per emitted row.
 
-The count is byte-identical across cores: the tree is built **canonically** from the leaf
-set (`build_from_leaf_keys` — content-deterministic, gist.md §3), so the nodes-visited and the
-`gist_descent` charge are a pure function of `(query, row set)`, independent of insertion order or
-medium (in-memory vs reopened file). With a non-blocking `LIMIT`, the R-tree descent still completes
+The count depends on the tree built by the statement history ([gist.md §4.1](gist.md)).
+All cores visit the same nodes for that history. Copying, closing and reopening the
+tree preserve visit counts. A `REINDEX` can change them by repacking the entries.
+Like B-tree index maintenance, physical path edits use the existing write schedule.
+With a non-blocking `LIMIT`, the R-tree descent still completes
 and charges all visited nodes/interiors, then storage-key-ordered candidate table point-lookups and
 residual work stop at the window. **Narrowings** (gist.md §5/§6): ordinary bounds require a constant
 query operand; join INL additionally admits a bare earlier-sibling operand;

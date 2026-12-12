@@ -1,0 +1,105 @@
+# Incremental GiST (gist.md §4.1). Equal covers, a split under an existing root,
+# edits in both directions, rekeying, dropping empty paths, and a fresh first fill.
+# In the disk walk each step must use the shape written by the preceding one.
+# requires: ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_partial_index, query.gist_scan, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.order_by, query.where_eq, query.logical_connectives, types.i32, types.range, types.boolean, func.range_constructors, func.range_operators, resource.cost_metering
+
+statement ok
+CREATE TABLE slots (id i32 PRIMARY KEY, span int4range, live boolean)
+
+statement ok
+INSERT INTO slots SELECT i, int4range(i*10,i*10+5), true FROM generate_series(1,96) s(i)
+
+# Keep probes selective as the indexed population shrinks.
+statement ok
+INSERT INTO slots SELECT i, NULL, false FROM generate_series(1001,1200) s(i)
+
+statement ok
+CREATE INDEX live_slots ON slots USING gist(span) WHERE live
+
+statement ok
+INSERT INTO slots VALUES
+  (207,'[20,25)',true),(203,'[20,25)',true),(205,'[20,25)',true),
+  (201,'[20,25)',true),(208,'[20,25)',true),(202,'[20,25)',true),
+  (206,'[20,25)',true),(204,'[20,25)',true),(209,'empty',true)
+
+query I nosort
+SELECT id FROM slots WHERE live AND span && int4range(21,22) ORDER BY id
+----
+2
+201
+202
+203
+204
+205
+206
+207
+208
+
+statement ok
+DELETE FROM slots WHERE id IN (202,205,207,209)
+
+statement ok
+UPDATE slots SET span=int4range(100-id,105-id) WHERE id IN (2,203,208)
+
+statement ok
+UPDATE slots SET live=false WHERE id=201
+
+statement ok
+UPDATE slots SET id=500-id WHERE id IN (204,206)
+
+query I nosort
+SELECT id FROM slots WHERE live AND span @> int4range(21,22) ORDER BY id
+----
+294
+296
+
+query I nosort
+SELECT id FROM slots WHERE live AND span && int4range(-109,-100) ORDER BY id
+----
+203
+208
+
+statement ok
+UPDATE slots SET span=NULL WHERE id=294
+
+statement ok
+UPDATE slots SET live=true WHERE id=201
+
+# A single deletion can visit multiple covering children to find the exact entry.
+statement ok
+DELETE FROM slots WHERE live AND span && int4range(21,22)
+
+query I nosort
+SELECT id FROM slots WHERE live AND span && int4range(21,22) ORDER BY id
+----
+
+# Leave a single live leaf. Splitting it again must produce a usable new root.
+statement ok
+DELETE FROM slots WHERE id < 1000 AND id <> 63
+
+query I nosort
+SELECT id FROM slots WHERE live AND span && int4range(632,633) ORDER BY id
+----
+63
+
+statement ok
+INSERT INTO slots VALUES (6,'[630,631)',true),(5,'[629,632)',true),(3,'[631,633)',true),(4,'[634,640)',true)
+
+query I nosort
+SELECT id FROM slots WHERE live AND span && int4range(631,633) ORDER BY id
+----
+3
+5
+63
+
+statement ok
+DELETE FROM slots WHERE live
+
+statement ok
+INSERT INTO slots VALUES (17,'empty',true),(18,'(,4)',true),(19,'[2,)',true)
+
+query I nosort
+SELECT id FROM slots WHERE live AND span @> int4range(2,3) ORDER BY id
+----
+18
+19

@@ -117,34 +117,80 @@ fn gist_page_reads_follow_the_probe() {
 #[test]
 fn gist_serialization_tracks_private_edits_during_staging() {
     let (db, _, _) = gist_counting_db();
-    let mut snap = (*db.0.roots.read().unwrap().committed).clone();
-    // Restore the committed leaves and build the next statement's tree.
-    assert!(!snap.index_store_mut("t_v").remove(&[]).unwrap());
-    snap.rebuild_gist_trees().unwrap();
-    let store = snap.index_store("t_v");
-    let ops = [crate::gist::GistOpclass::Scalar];
-    let tree = store.canonical_gist(&ops).unwrap();
-    assert!(Arc::ptr_eq(&tree, store.resident_gist.as_ref().unwrap()));
-    let key = store.iter_entries().unwrap()[0].0.clone();
+    let snap = db.0.roots.read().unwrap().committed.clone();
+    let key = gist_key(240, 240);
     let before = snap.to_image(4096, 1).unwrap();
 
-    // During staging the read view still has the original leaf. Serialization
-    // must see the writer's deletion before the next statement refresh.
-    let mut writer = snap.clone();
+    // The read view still has the original leaf. Serialization must see the
+    // writer's deletion before the next statement refresh.
+    let mut writer = (*snap).clone();
     assert!(writer.index_store_mut("t_v").remove(&key).unwrap());
     let staged = writer.to_image(4096, 1).unwrap();
     assert_ne!(staged, before);
-    writer.rebuild_gist_trees().unwrap();
+    writer.refresh_gist_trees().unwrap();
     assert_eq!(writer.to_image(4096, 1).unwrap(), staged);
-    writer
-        .index_store_mut("t_v")
-        .insert(key, Vec::new())
-        .unwrap();
+    let savepoint = writer.clone();
+    assert!(
+        writer
+            .index_store_mut("t_v")
+            .insert(key, Vec::new())
+            .unwrap()
+    );
     assert_eq!(writer.to_image(4096, 1).unwrap(), before);
-    assert!(Arc::ptr_eq(
-        &tree,
-        &snap.index_store("t_v").canonical_gist(&ops).unwrap()
-    ));
+    assert_eq!(savepoint.to_image(4096, 1).unwrap(), staged);
+    assert_eq!(snap.to_image(4096, 1).unwrap(), before);
+
+    // The reversed edit can retain every original page, including the
+    // root. A fresh serialization alone cannot prove physical reuse.
+    let root = snap.index_store("t_v").disk_gist.as_ref().unwrap().root;
+    let storage = db.0.storage.lock().unwrap();
+    let write = writer
+        .incremental_image(
+            storage.page_size,
+            storage.page_count,
+            &[],
+            true,
+            Some(&storage.paging),
+        )
+        .unwrap();
+    assert!(write.kept.contains(&root.page));
+    assert!(!write.pages.iter().any(|(_, bytes)| gist_page(bytes)));
+}
+
+fn gist_key(id: i32, value: i32) -> Vec<u8> {
+    let encode = |v: i32| (v ^ i32::MIN).to_be_bytes();
+    crate::gist::scalar_leaf_key(&encode(value), &encode(id))
+}
+
+#[test]
+fn gist_edit_and_commit_visit_only_changed_paths() {
+    let (db, count, pages) = gist_counting_db();
+    let prev = db.0.roots.read().unwrap().committed.clone();
+    let mut next = (*prev).clone();
+    let index = next.index_store_mut("t_v");
+    assert!(index.remove(&gist_key(240, 240)).unwrap());
+    assert!(index.insert(gist_key(240, 241), Vec::new()).unwrap());
+    next.refresh_gist_trees().unwrap();
+    let storage = db.0.storage.lock().unwrap();
+    let write = next
+        .incremental_image(
+            storage.page_size,
+            storage.page_count,
+            &[],
+            true,
+            Some(&storage.paging),
+        )
+        .unwrap();
+    let (live, _) = storage
+        .live
+        .after_ids(&write, &prev, &storage.paging)
+        .unwrap();
+    assert_eq!(live, storage.live);
+    let reads = count.lock().unwrap().gist_reads;
+    assert!(
+        reads > 0 && reads < pages / 3,
+        "edited through {reads} of {pages} GiST pages"
+    );
 }
 
 #[test]

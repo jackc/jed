@@ -18,12 +18,9 @@ type storedRow []Value
 // column types to weigh each record (recordSize) for the size-driven split (spec/fileformat/format.md).
 type tableStore struct {
 	rows pMap
-	// gist is the canonical tree of the current GiST leaf set, shared immutably on clone.
-	// A change clears it for a statement-end rebuild.
+	// An established GiST store owns an immutable root instead of a B-tree.
+	// New and empty indexes use rows for the initial canonical build.
 	gist *gistTree
-	// gistReuse identifies pages of this index's previous committed tree.
-	// Immutable across writer clones and statement-end rebuilds.
-	gistReuse *gistReuse
 	// nextRowid is the next synthetic rowid for a table with no primary key.
 	// Monotonic — never reused, so a DELETE-then-INSERT cannot collide with a freed
 	// key. Unused for tables with a primary key. Reconstructed on load
@@ -95,7 +92,7 @@ func (s *tableStore) clone() *tableStore {
 	if !s.stagedKeys.IsEmpty() {
 		stagedKeys = s.stagedKeys.clone()
 	}
-	return &tableStore{rows: s.rows.clone(), gist: s.gist, gistReuse: s.gistReuse, nextRowid: s.nextRowid, cap: s.cap, colTypes: s.colTypes, shape: s.shape, paging: s.paging, staged: s.staged, stagedKeys: stagedKeys, net: s.net, symTrained: s.symTrained, symChain: s.symChain, symChainLen: s.symChainLen}
+	return &tableStore{rows: s.rows.clone(), gist: s.gist, nextRowid: s.nextRowid, cap: s.cap, colTypes: s.colTypes, shape: s.shape, paging: s.paging, staged: s.staged, stagedKeys: stagedKeys, net: s.net, symTrained: s.symTrained, symChain: s.symChain, symChainLen: s.symChainLen}
 }
 
 func (s *tableStore) freezeMutationGeneration() { s.rows.freezeMutationGeneration() }
@@ -320,10 +317,8 @@ func stagedOf(entry storedRow) int64 {
 // (primary-key uniqueness); the caller decides how to surface that. May fault the target leaf through
 // the buffer pool (an I/O error then propagates).
 func (s *tableStore) Insert(key []byte, row storedRow) (bool, error) {
-	if s.gist != nil && s.gist.root.disk != nil {
-		if err := s.restoreCanonicalGistStore(); err != nil {
-			return false, err
-		}
+	if s.gist != nil {
+		return s.editGist(key, true)
 	}
 	src := s.leafSrc()
 	if _, ok, err := s.rows.Get(key, src); err != nil {
@@ -341,7 +336,6 @@ func (s *tableStore) Insert(key []byte, row storedRow) (bool, error) {
 	if err := s.maybeTrainColumns(); err != nil {
 		return false, err
 	}
-	s.gist = nil
 	return true, nil
 }
 
@@ -371,17 +365,14 @@ func (s *tableStore) Replace(key []byte, row storedRow) error {
 	if _, err := s.rows.Put(key, row, weight, s.cap, s.writeShape(), s.leafSrc()); err != nil {
 		return err
 	}
-	s.gist = nil
 	return nil
 }
 
 // Remove deletes the row at key (DELETE). Returns whether a row was present. May fault leaves the
 // delete descends into / rebalances against.
 func (s *tableStore) Remove(key []byte) (bool, error) {
-	if s.gist != nil && s.gist.root.disk != nil {
-		if err := s.restoreCanonicalGistStore(); err != nil {
-			return false, err
-		}
+	if s.gist != nil {
+		return s.editGist(key, false)
 	}
 	ok, err := s.rows.Delete(key, s.cap, s.writeShape(), s.leafSrc())
 	if err != nil || !ok {
@@ -390,7 +381,6 @@ func (s *tableStore) Remove(key []byte) (bool, error) {
 	if err := s.unstage(key); err != nil {
 		return false, err
 	}
-	s.gist = nil
 	return true, nil
 }
 
@@ -856,14 +846,20 @@ func (s *tableStore) resolveAll(row storedRow) (storedRow, error) {
 // (without faulting further leaves) the moment visit returns a false `continue` — the genuine LIMIT
 // short-circuit (spec/design/cost.md §3 "LIMIT short-circuit").
 func (s *tableStore) ScanRange(b keyBound, visit func(key []byte, row storedRow) (bool, error)) error {
-	if s.gist != nil && !s.gist.isEmpty() && s.rows.rootNode() == nil {
-		// Administrative copy/rekey requires key order. Isolate the materialized
-		// keys from the published snapshot that readers may still be using.
-		copy := s.clone()
-		if err := copy.restoreCanonicalGistStore(); err != nil {
+	if s.gist != nil {
+		// Only an explicitly ordered scan of a GiST leaf set needs to
+		// materialize keys. Mutation, rekey and compaction keep the tree.
+		sorted := newTableStore(s.cap, nil)
+		if err := s.gist.root.walk(map[uint32]bool{}, nil, nil, func(e gistLeafEntry) error {
+			ok, err := sorted.Insert(gistLeafKey(s.gist.ops, e.bound, e.skey), nil)
+			if err == nil && !ok {
+				return newError(DataCorrupted, "duplicate GiST leaf key")
+			}
+			return err
+		}); err != nil {
 			return err
 		}
-		return copy.rows.scanRange(b, nil, visit)
+		return sorted.rows.scanRange(b, nil, visit)
 	}
 	return s.rows.scanRange(b, s.leafSrc(), visit)
 }
@@ -902,9 +898,8 @@ func (s *tableStore) EntriesInKeyOrder() ([]entry, error) {
 func (s *tableStore) treeRoot() *pnode { return s.rows.rootNode() }
 
 // demoteCleanLeaves demotes this store's clean, persisted resident leaves to OnDisk references —
-// the post-commit residency flip (bplus-reshape.md B4; pMap.demoteCleanLeaves). A no-op for a
-// store whose nodes were never persisted (a GiST leaf-key store — its on-disk form is the R-tree,
-// so its pMap nodes keep page 0 — or a bare scratch engine). A store created in-session bound the
+// the post-commit residency flip (bplus-reshape.md B4; pMap.demoteCleanLeaves). A no-op for
+// scratch stores and GiST, whose disk roots are published separately. A store created in-session bound the
 // domain pager at creation (snapshot.storePaging), so it flips like a loaded one; the flipped
 // leaves fault back through the pool.
 //
@@ -1000,7 +995,3 @@ func (s *tableStore) Count() (int64, bool) {
 	}
 	return s.rows.Count()
 }
-
-// storedBytes is the total on-disk record bytes this store holds — the deterministic,
-// cross-core-identical footprint measure the temp-table budget sums (spec/design/temp-tables.md §7).
-func (s *tableStore) storedBytes() uint64 { return s.rows.residentRecordBytes() }

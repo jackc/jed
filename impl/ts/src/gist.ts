@@ -15,11 +15,8 @@
 // on-disk bytes are unchanged by this generalization (a one-element tuple encodes to exactly the
 // single component's bytes — the GX1/GX2 goldens hold).
 //
-// Determinism (gist.md §3): every operation is a pure function of its inputs, so the identical
-// mutation sequence every core replays builds the byte-identical tree. Within a node, entries are
-// ordered canonically (tupleTotalCmp, ties by storage key / subtree-min key), so a node's bytes are
-// a pure function of its entry set; pages are assigned in a canonical post-order walk. This is the
-// lockstep port of impl/rust/src/gist.rs (CLAUDE.md §2) — byte-identical by construction.
+// Fresh builds use canonical leaf order. On later edits equal covers keep slot order,
+// so path copying never needs an unchanged child's subtree to break a tie (gist.md §3).
 
 import type { ColType } from "./catalog.ts";
 import { engineError } from "./errors.ts";
@@ -115,12 +112,15 @@ export type GistQuery =
 
 type GistLeafEntry = { bound: GistBound[]; skey: Uint8Array };
 type GistChildEntry = { bound: GistBound[]; node: GistNode };
-type GistNode =
-  | { leaf: true; entries: GistLeafEntry[] }
-  | { leaf: false; children: GistChildEntry[] };
 
-// GistTree is an operation-deterministic GiST R-tree over one or more columns.
-export type GistTree = { root: GistNode; len: number };
+// A copied node keeps its original address only for the commit-time byte
+// comparison. Unchanged children are immutable references to their own pages.
+type ResidentNode = (
+  | { leaf: true; entries: GistLeafEntry[] }
+  | { leaf: false; children: GistChildEntry[] }
+) & { origin?: DiskGist };
+type GistNode = ResidentNode | DiskGist;
+export type GistTree = { root: GistNode; ops: GistOpclass[] };
 
 // A snapshot owns the root pointer (including its authentication tag), the
 // decoding context and the generation's high-water mark. No decoded child
@@ -142,8 +142,14 @@ export type GistPage = {
   payload: Uint8Array;
 };
 
-export function newGistTree(): GistTree {
-  return { root: { leaf: true, entries: [] }, len: 0 };
+export function newGistTree(ops: GistOpclass[]): GistTree {
+  return { root: { leaf: true, entries: [] }, ops };
+}
+
+export function gistEmpty(tree: ReadGist): boolean {
+  if ("paging" in tree) return false;
+  const node = tree.root;
+  return !("paging" in node) && node.leaf && node.entries.length === 0;
 }
 
 function asRange(v: Value): RangeVal {
@@ -262,7 +268,6 @@ export function gistInsert(
     sortChildren(children);
     tree.root = { leaf: false, children };
   }
-  tree.len++;
 }
 
 // gistSearch is the consistent-descent search: every storage key whose row satisfies the per-column
@@ -284,13 +289,13 @@ export function* gistSearchSteps(
     counts.nodes++;
   };
   try {
-    if ("paging" in tree) {
-      yield* walkDiskGistSteps(tree, {
-        probe: { query, strats, visit, counts, keys },
-      });
-    } else {
-      searchNode(tree.root, query, strats, keys, counts, visit);
-    }
+    yield* probeNodeSteps(
+      "paging" in tree ? tree : tree.root,
+      { query, strats, visit, counts, keys },
+      new Set(),
+      1,
+      null,
+    );
     return { keys, nodes: counts.nodes, interior: counts.interior };
   } finally {
     charge?.releaseAll();
@@ -319,6 +324,7 @@ function insertNode(
   bound: GistBound[],
   skey: Uint8Array,
 ): GistChildEntry | null {
+  if ("paging" in node) throw new Error("bulk build encountered a disk child");
   if (node.leaf) {
     node.entries.push({ bound, skey });
     sortLeaf(node.entries);
@@ -335,7 +341,7 @@ function insertNode(
 
 // splitIfOverflow splits an over-fan-out node at the median (entries already canonical) and returns
 // the new right sibling; otherwise null.
-function splitIfOverflow(node: GistNode): GistChildEntry | null {
+function splitIfOverflow(node: ResidentNode): GistChildEntry | null {
   if (node.leaf) {
     if (node.entries.length <= GIST_FANOUT) return null;
     const mid = Math.ceil(node.entries.length / 2);
@@ -351,6 +357,7 @@ function splitIfOverflow(node: GistNode): GistChildEntry | null {
 // nodeUnion is the covering union of a node's entries (the convex-hull merge — never errors). The
 // node must be non-empty (the empty tree's root leaf is never unioned).
 function nodeUnion(node: GistNode): GistBound[] {
+  if ("paging" in node) throw new Error("only changed nodes need a new union");
   if (node.leaf) {
     let u = node.entries[0]!.bound;
     for (let i = 1; i < node.entries.length; i++) u = tupleUnion(u, node.entries[i]!.bound);
@@ -364,6 +371,7 @@ function nodeUnion(node: GistNode): GistBound[] {
 // subtreeMinSkey is the smallest storage key anywhere in the subtree — a deterministic,
 // sibling-unique tiebreak for canonical interior ordering.
 function subtreeMinSkey(node: GistNode): Uint8Array {
+  if ("paging" in node) throw new Error("only a fresh build computes subtree minima");
   if (node.leaf) {
     let min = node.entries[0]!.skey;
     for (let i = 1; i < node.entries.length; i++) {
@@ -393,6 +401,109 @@ function sortChildren(children: GistChildEntry[]): void {
     const c = tupleTotalCmp(a.bound, b.bound);
     return c !== 0 ? c : cmpBytes(subtreeMinSkey(a.node), subtreeMinSkey(b.node));
   });
+}
+
+// Decode a node for editing without touching its children. Only the surviving
+// bounds, storage keys and child references stay in the writer after the fault.
+function* editNodeSteps(
+  ref: GistNode,
+  depth: number,
+  parent: GistBound[] | null,
+  seen: Set<number>,
+): Steps<ResidentNode> {
+  if (shouldCooperate()) yield COOPERATE;
+  if (!("paging" in ref)) return ref;
+  const node = yield* readGistNodeSteps(ref, ref.root, depth, parent, seen, "edit");
+  if (node.leaf) {
+    return {
+      origin: ref,
+      leaf: true,
+      entries: node.items.map(({ bound, skey }) => ({ bound, skey: skey! })),
+    };
+  }
+  return {
+    origin: ref,
+    leaf: false,
+    children: node.items.map(({ bound, child }) => ({ bound, node: { ...ref, root: child! } })),
+  };
+}
+
+// Changed slots keep their old relative order for equal bounds. A split
+// appends its new sibling before sorting, including when the root splits.
+function editInterior(children: GistChildEntry[], origin?: DiskGist): ResidentNode {
+  children.sort((a, b) => tupleTotalCmp(a.bound, b.bound));
+  return { leaf: false, children, origin };
+}
+
+// A mutation returns the new root, or null for a duplicate insert or missed
+// remove. Older statement snapshots and savepoints share every untouched node.
+export function* editGistSteps(
+  tree: ReadGist,
+  key: Uint8Array,
+  remove: boolean,
+): Steps<GistTree | null> {
+  const ops = tree.ops;
+  const entry = decodeGistLeafKey(ops, key);
+  const seen = new Set<number>();
+  function* edit(
+    ref: GistNode,
+    depth: number,
+    parent: GistBound[] | null,
+  ): Steps<ResidentNode | null> {
+    const node = yield* editNodeSteps(ref, depth, parent, seen);
+    if (node.leaf) {
+      const i = node.entries.findIndex(
+        (e) => tupleTotalCmp(e.bound, entry.bound) === 0 && cmpBytes(e.skey, entry.skey) === 0,
+      );
+      if (remove ? i < 0 : i >= 0) return null;
+      const entries = node.entries.slice();
+      if (remove) entries.splice(i, 1);
+      else {
+        entries.push(entry);
+        sortLeaf(entries);
+      }
+      return { leaf: true, entries, origin: node.origin };
+    }
+
+    // Insert follows one penalty path. Delete follows every possible path
+    // in slot order until it finds the exact leaf. A host cover alone
+    // cannot prove absence, so only the native components can prune here.
+    const first = remove ? 0 : chooseChild(node.children, ops, entry.bound);
+    const end = remove ? node.children.length : first + 1;
+    for (let i = first; i < end; i++) {
+      const child = node.children[i]!;
+      if (remove && !gistBoundContains(child.bound, entry.bound)) continue;
+      const changed = yield* edit(child.node, depth + 1, child.bound);
+      if (changed === null) continue;
+      const children = node.children.slice();
+      if ((changed.leaf ? changed.entries : changed.children).length === 0) {
+        children.splice(i, 1);
+      } else {
+        const sibling = splitIfOverflow(changed);
+        children[i] = { bound: nodeUnion(changed), node: changed };
+        if (sibling) children.push(sibling);
+      }
+      return editInterior(children, node.origin);
+    }
+    return null;
+  }
+  const root = yield* edit("paging" in tree ? tree : tree.root, 1, null);
+  if (root === null) return null;
+  const sibling = splitIfOverflow(root);
+  if (sibling)
+    return { ops, root: editInterior([{ bound: nodeUnion(root), node: root }, sibling]) };
+  if (root.leaf || root.children.length > 1) return { root, ops };
+  if (!root.children.length) return newGistTree(ops);
+
+  // Only the root collapses. Its survivor may be an untouched disk page
+  // that was already visited on an unsuccessful search path.
+  seen.clear();
+  let survivor = root.children[0]!;
+  for (let depth = 2; ; depth++) {
+    const child = yield* editNodeSteps(survivor.node, depth, survivor.bound, seen);
+    if (child.leaf || child.children.length !== 1) return { root: survivor.node, ops };
+    survivor = child.children[0]!;
+  }
 }
 
 // The conservative interior descend predicate for one column (gist.md §5/§6). For && and @>, a
@@ -455,24 +566,30 @@ function tupleLeafMatches(bound: GistBound[], query: GistQuery[], strats: GistSt
   return true;
 }
 
-function searchNode(
+// A single visit set and charge span the private path and all the disk
+// subtrees it enters. Depth and covering bounds follow the current root.
+function* probeNodeSteps(
   node: GistNode,
-  query: GistQuery[],
-  strats: GistStrategy[],
-  out: Uint8Array[],
-  counts: { nodes: number; interior: number },
-  visit: () => void,
-): void {
-  visit();
+  probe: GistProbe,
+  seen: Set<number>,
+  depth: number,
+  parent: GistBound[] | null,
+): Steps<void> {
+  if ("paging" in node) {
+    yield* walkDiskGistSteps(node, { probe }, seen, depth, parent);
+    return;
+  }
+  probe.visit();
   if (node.leaf) {
     for (const e of node.entries) {
-      if (tupleLeafMatches(e.bound, query, strats)) out.push(e.skey);
+      if (tupleLeafMatches(e.bound, probe.query, probe.strats)) probe.keys.push(e.skey);
     }
     return;
   }
-  counts.interior++;
+  probe.counts.interior++;
   for (const c of node.children) {
-    if (tupleDescend(c.bound, query, strats)) searchNode(c.node, query, strats, out, counts, visit);
+    if (tupleDescend(c.bound, probe.query, probe.strats))
+      yield* probeNodeSteps(c.node, probe, seen, depth + 1, c.bound);
   }
 }
 
@@ -522,66 +639,38 @@ export function serializeGistTree(
 
 const NO_GIST_TAG = new Uint8Array(16);
 
-// Only a private writer restoring a previously committed tree collects
-// these hints. Clones and savepoints share the immutable maps. No page
-// image is retained and no candidate is trusted without a fresh read.
-export type GistHints = {
-  paging: SharedPaging;
-  leaves: ReadonlyMap<string, TreeRef>;
-  interiors: ReadonlyMap<number, TreeRef>;
-};
-
-export function* restoreGistKeysSteps(
-  tree: DiskGist,
-  leaf: (key: Uint8Array) => void,
-): Steps<GistHints> {
-  const leaves = new Map<string, TreeRef>();
-  const interiors = new Map<number, TreeRef>();
-  yield* walkDiskGistSteps(tree, {
-    leaf,
-    hint: (ref, first) => {
-      if (first.skey !== null) {
-        const key = first.skey.join(",");
-        if (leaves.has(key))
-          throw engineError("data_corrupted", "duplicate first entry in GiST tree");
-        leaves.set(key, ref);
-      } else {
-        const key = first.child!.page;
-        if (interiors.has(key))
-          throw engineError("data_corrupted", "duplicate first entry in GiST tree");
-        interiors.set(key, ref);
-      }
-    },
-  });
-  return { paging: tree.paging, leaves, interiors };
-}
-
 // Assign pages post-order. A child's final location and tag are part of
 // its parent's bytes. Reuse is local to the committed source index and
 // only available on incremental passes writing to that very pager.
 export function* serializeGistTreeSteps(
-  tree: GistTree,
+  tree: ReadGist,
   ops: GistOpclass[],
   alloc: () => number,
   emit: (page: GistPage) => Uint8Array,
   tagLen: number,
-  reuse?: { hints: GistHints; kept: Set<number> },
+  reuse?: { paging: SharedPaging; kept: Set<number> },
 ): Steps<TreeRef> {
-  function* serialize(node: GistNode): Steps<TreeRef> {
+  const seen = new Set<number>();
+  function keep(ref: TreeRef): TreeRef {
+    if (reuse!.kept.has(ref.page)) throw engineError("data_corrupted", "GiST page retained twice");
+    reuse!.kept.add(ref.page);
+    return ref;
+  }
+  function* serialize(node: GistNode, depth: number, parent: GistBound[] | null): Steps<TreeRef> {
     if (shouldCooperate()) yield COOPERATE;
+    if ("paging" in node) {
+      if (reuse?.paging === node.paging) return keep(node.root);
+      return yield* walkDiskGistSteps(node, { copy: { tagLen, alloc, emit } }, seen, depth, parent);
+    }
     const parts: Uint8Array[] = [];
-    let candidate: TreeRef | undefined;
     if (node.leaf) {
-      if (reuse && node.entries.length > 0)
-        candidate = reuse.hints.leaves.get(node.entries[0]!.skey.join(","));
       for (const e of node.entries) {
         const b = encodeBoundTuple(ops, e.bound);
         parts.push(be16(b.length), b, be16(e.skey.length), e.skey);
       }
     } else {
       for (const c of node.children) {
-        const child = yield* serialize(c.node);
-        if (parts.length === 0) candidate = reuse?.hints.interiors.get(child.page);
+        const child = yield* serialize(c.node, depth + 1, c.bound);
         const b = encodeBoundTuple(ops, c.bound);
         parts.push(be16(b.length), b, be32(child.page));
         if (tagLen !== 0) parts.push(child.tag.subarray(0, tagLen));
@@ -590,10 +679,9 @@ export function* serializeGistTreeSteps(
     const pageType = node.leaf ? PAGE_GIST_LEAF : PAGE_GIST_INTERIOR;
     const itemCount = node.leaf ? node.entries.length : node.children.length;
     const payload = joinBytes(parts);
-    if (reuse && candidate) {
-      const old = parsePage(
-        yield* reuse.hints.paging.readBodyPageSteps(candidate.page, candidate.tag),
-      );
+    if (reuse && node.origin?.paging === reuse.paging) {
+      const candidate = node.origin.root;
+      const old = parsePage(yield* reuse.paging.readBodyPageSteps(candidate.page, candidate.tag));
       // Counts and self-delimiting fields make the equal prefix the
       // complete used payload. Ignore the page stamp, CRC and padding.
       if (
@@ -601,17 +689,14 @@ export function* serializeGistTreeSteps(
         old.itemCount === itemCount &&
         cmpBytes(old.payload.subarray(0, payload.length), payload) === 0
       ) {
-        if (reuse.kept.has(candidate.page))
-          throw engineError("data_corrupted", "GiST page retained twice");
-        reuse.kept.add(candidate.page);
-        return candidate;
+        return keep(candidate);
       }
     }
     const pageNo = alloc();
     const tag = emit({ pageNo, pageType, itemCount, payload });
     return { page: pageNo, tag };
   }
-  return yield* serialize(tree.root);
+  return yield* serialize("paging" in tree ? tree : tree.root, 1, null);
 }
 
 // ---- the leaf-key codec + canonical-order build (the executor/serializer API) -----------------
@@ -714,24 +799,22 @@ export function gistBoundContains(outer: GistBound[], inner: GistBound[]): boole
   return true;
 }
 
-// buildGistFromLeafKeys builds the persisted R-tree from the index store's leaf keys. The keys are
-// decoded and inserted in CANONICAL order (tupleTotalCmp, ties by storage key), so the tree is a pure
-// function of the leaf SET — content-deterministic, independent of the original mutation order
-// (gist.md §3); the cross-core / golden round-trip property the build relies on.
+// A fresh index (including the first fill of an empty index) is built in
+// canonical key order. Later edits preserve the existing tree's shape.
 export function buildGistFromLeafKeys(ops: GistOpclass[], keys: Uint8Array[]): GistTree {
   const entries = keys.map((k) => decodeGistLeafKey(ops, k));
   entries.sort((a, b) => {
     const c = tupleTotalCmp(a.bound, b.bound);
     return c !== 0 ? c : cmpBytes(a.skey, b.skey);
   });
-  const tree = newGistTree();
+  const tree = newGistTree(ops);
   for (const e of entries) gistInsert(tree, ops, e.bound, e.skey);
   return tree;
 }
 
 // The integrity walk and the query/maintenance paths share the node codec.
-// Slots are views into the currently held page; only a matching storage key
-// or a newly allocated leaf-store key escapes the traversal.
+// A transient walk borrows the page's bytes. Path edits detach fields so a
+// single surviving key cannot hold a whole page image in the writer.
 export type GistItem = {
   bound: GistBound[];
   raw: Uint8Array;
@@ -744,6 +827,7 @@ export function parseGistNode(
   pg: ReturnType<typeof parsePage>,
   tagLen: number,
   ops: GistOpclass[],
+  detach = false,
 ): DiskGistNode | null {
   const leaf = pg.pageType === PAGE_GIST_LEAF;
   if (!leaf && pg.pageType !== PAGE_GIST_INTERIOR) return null;
@@ -751,10 +835,15 @@ export function parseGistNode(
   const items: GistItem[] = [];
   const cur = { pos: 0 };
   const buf = pg.payload;
-  const field = () => takeBytes(buf, cur, readU16(buf, cur));
+  const field = () => {
+    const bytes = takeBytes(buf, cur, readU16(buf, cur));
+    return detach ? bytes.slice() : bytes;
+  };
   for (let i = 0; i < pg.itemCount; i++) {
     const raw = field();
     const bound = gistDecodeBound(ops, raw);
+    if (!leaf && i > 0 && tupleTotalCmp(items[i - 1]!.bound, bound) > 0)
+      throw engineError("data_corrupted", "unordered GiST interior entries");
     if (leaf) {
       const skey = field();
       const prev = items[i - 1];
@@ -796,17 +885,17 @@ export function validGistCover(parent: GistBound[], items: GistItem[]): boolean 
   return true;
 }
 
+type GistProbe = {
+  query: GistQuery[];
+  strats: GistStrategy[];
+  visit: () => void;
+  counts: { interior: number };
+  keys: Uint8Array[];
+};
 type GistWalk = {
-  probe?: {
-    query: GistQuery[];
-    strats: GistStrategy[];
-    visit: () => void;
-    counts: { interior: number };
-    keys: Uint8Array[];
-  };
+  probe?: GistProbe;
   page?: (page: number) => void;
   kept?: ReadonlySet<number>;
-  hint?: (ref: TreeRef, first: GistItem) => void;
   leaf?: (key: Uint8Array) => void;
   prefetch?: boolean;
   copy?: {
@@ -816,38 +905,52 @@ type GistWalk = {
   };
 };
 
-// Queries only visit consistent subtrees. Whole-tree consumers use the same
-// validated descent. A copy preserves the exact opaque bounds and rewrites
-// child pointers and tags post-order, retaining only the current path.
+// One validated fault for a query, mutation or maintenance walk.
+function* readGistNodeSteps(
+  tree: DiskGist,
+  ref: TreeRef,
+  depth: number,
+  parent: GistBound[] | null,
+  seen: Set<number>,
+  mode: "query" | "edit" | "maintenance" | "prefetch",
+): Steps<DiskGistNode> {
+  const { paging, ops, pageCount } = tree;
+  const { page, tag } = ref;
+  const cap = paging.cap();
+  if (depth > MAX_TREE_DEPTH || page < capFirstBody(cap) || page >= pageCount)
+    throw engineError("data_corrupted", "invalid GiST page reference or depth");
+  if (seen.has(page)) throw engineError("data_corrupted", "GiST page reached twice");
+  seen.add(page);
+  const block =
+    mode === "prefetch"
+      ? yield* paging.prefetchSteps(page, tag)
+      : mode === "query" || mode === "edit"
+        ? yield* paging.readBodySteps(page, tag)
+        : yield* paging.readBodyPageSteps(page, tag);
+  const node = parseGistNode(parsePage(block), cap.tag, ops, mode === "edit");
+  if (node === null) throw engineError("data_corrupted", "expected a GiST node page");
+  if (parent !== null && !validGistCover(parent, node.items))
+    throw engineError("data_corrupted", "GiST child outside parent bound");
+  return node;
+}
+
+// Queries only visit consistent subtrees. A full copy preserves opaque
+// bounds and rewrites child pointers and tags post-order.
 export function* walkDiskGistSteps(
   tree: DiskGist,
   walk: GistWalk,
   seen = new Set<number>(),
+  startDepth = 1,
+  startParent: GistBound[] | null = null,
 ): Steps<TreeRef> {
-  const { paging, ops, pageCount } = tree;
   const { copy, probe } = walk;
-  const cap = paging.cap();
+  const mode = walk.prefetch ? "prefetch" : probe || walk.leaf ? "query" : "maintenance";
   function* visit(ref: TreeRef, depth: number, parent: GistBound[] | null): Steps<TreeRef> {
     if (walk.kept?.has(ref.page)) return ref;
     if (shouldCooperate()) yield COOPERATE;
     probe?.visit();
-    const { page, tag } = ref;
-    if (depth > MAX_TREE_DEPTH || page < capFirstBody(cap) || page >= pageCount)
-      throw engineError("data_corrupted", "invalid GiST page reference or depth");
-    if (seen.has(page)) throw engineError("data_corrupted", "GiST page reached twice");
-    seen.add(page);
-    const block = walk.prefetch
-      ? yield* paging.prefetchSteps(page, tag)
-      : probe || walk.leaf
-        ? yield* paging.readBodySteps(page, tag)
-        : yield* paging.readBodyPageSteps(page, tag);
-    const pg = parsePage(block);
-    const node = parseGistNode(pg, cap.tag, ops);
-    if (node === null) throw engineError("data_corrupted", "expected a GiST node page");
-    if (parent !== null && !validGistCover(parent, node.items))
-      throw engineError("data_corrupted", "GiST child outside parent bound");
-    walk.page?.(page);
-    walk.hint?.(ref, node.items[0]!);
+    const node = yield* readGistNodeSteps(tree, ref, depth, parent, seen, mode);
+    walk.page?.(ref.page);
     if (probe && !node.leaf) probe.counts.interior++;
     const parts: Uint8Array[] = [];
     for (const it of node.items) {
@@ -869,13 +972,13 @@ export function* walkDiskGistSteps(
     const pageNo = copy.alloc();
     const newTag = copy.emit({
       pageNo,
-      pageType: pg.pageType,
-      itemCount: pg.itemCount,
+      pageType: node.leaf ? PAGE_GIST_LEAF : PAGE_GIST_INTERIOR,
+      itemCount: node.items.length,
       payload: joinBytes(parts),
     });
     return { page: pageNo, tag: newTag };
   }
-  return yield* visit(tree.root, 1, null);
+  return yield* visit(tree.root, startDepth, startParent);
 }
 
 function readU16(buf: Uint8Array, cur: { pos: number }): number {

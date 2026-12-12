@@ -185,6 +185,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ a `ROW(...)` constructor query operand is not constant-folded, so a composite
     GIN bound gets the structural estimate instead of term statistics (gin.md §4.6).
 - [x] **GiST and `EXCLUDE` constraints.** → [gist.md](spec/design/gist.md), [constraints.md §5](spec/design/constraints.md)
+  - [x] Incremental GiST insertion, deletion and update with immutable paths ([gist.md §4.1](spec/design/gist.md)).
   - [x] Reuse unchanged GiST roots and pages across commits ([gist.md §4.1](spec/design/gist.md)).
   - [x] Demand-paged GiST reads, including exclusion probes. See [gist.md §4.1](spec/design/gist.md).
   - [ ] _follow-on, needs a decision:_ general-expression `WITH` operands. Blocked on GiST

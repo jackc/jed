@@ -761,9 +761,9 @@ Bytes are tracked whether or not a budget is active, so a budget set in the midd
 of a transaction sees the writes already staged.
 
 Loading committed state starts with zero pending bytes. This includes opening or
-refreshing a file, attaching one, and deserializing an image. Reconstructing a
-resident GiST leaf store from committed keys is a load, not an index build or a
-transaction write: its insertion machinery must not leave a staged balance.
+refreshing a file, attaching one, and deserializing an image. Copying a GiST
+path into a writer leaves the accumulated balance unchanged. Unmodified
+entries on a copied page were already committed.
 Later mutations charge only the new record versions they stage, as in §7.1.
 
 ### 7.3 Admission
@@ -898,7 +898,8 @@ not checked. A changed domain's commit takes `W` pages:
 - for each such leaf, one fresh overflow chain of `⌈stored_len / C⌉` pages per
   out-of-line value it stores fresh. A kept chain takes nothing (format.md *Large
   values*);
-- the GiST pages newly allocated after comparing the canonical tree with its committed predecessor ([gist.md](gist.md) §4.1). An unchanged subtree takes no pages;
+- newly allocated GiST pages on edited paths ([gist.md](gist.md) §4.1).
+  An unchanged subtree takes no pages, even after a split elsewhere.
 - the catalog tree's nodes the commit built by copy-on-write (format v56,
   [catalog-tree.md](catalog-tree.md) §3.3): the path of every entry it puts or
   deletes, both halves and any new root of a split, as format.md *Catalog* packs the
@@ -1066,8 +1067,10 @@ state it accurately:
   roughly `page_count / fan-out` pages ([pager.md](pager.md) §1), and in-memory
   databases' pinned pool, which caches the committed storage of §8.1 and is
   accounted there. A committed GiST root allows reads one page at a time, with
-  temporary storage along a path and a visited set (§5). The writer can still
-  materialize an entire edited index ([gist.md §4.1](gist.md)).
+  temporary storage along a path and a visited set (§5). A writer holds private
+  copies of edited paths. The number of copied nodes depends on changes since
+  publication. A bulk build or a write touching all leaves can still materialize
+  an entire index ([gist.md §4.1](gist.md)).
 
 The handle gains one read-only **deterministic gauge**, `storage_bytes(name)`
 (Rust/Go/TS idiomatic spellings, like `resident_leaves`). It reports the measure
@@ -1184,7 +1187,7 @@ mismatch; the conformance harnesses turn this on for the whole disk pass.
 
 ### 8.8 Not covered
 
-Q4 leaves these outside every account: the interior skeleton and private GiST rebuilds of
+Q4 leaves these outside every account: the interior skeleton and private GiST nodes of
 file-backed databases as resident memory (§8.6; their pages count toward a file's
 live pages), a file's dead pages (§8.7), the catalog (proportional to schema size; DDL is
 gated by `allow_ddl`), persisted statistics (bounded by the statistics target,
@@ -1223,7 +1226,7 @@ bounded overshoot of at most one extra page per resident leaf.
   through an owner and a page client. Per-core tests cover the open option, the persisted count across a
   reopen, file attachments and their multi-root rejection, and a reachability
   recount across B-tree, GIN, GiST, overflow, drop, and compaction.
-- **Follow-ons:** paging the interior skeleton and bounding the workspace of GiST rebuilds.
+- **Follow-ons:** paging the interior skeleton and bounding the workspace of GiST bulk builds.
 
 ## 9. Rollout gates
 

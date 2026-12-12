@@ -1,7 +1,12 @@
 // SQL cannot observe physical page reads. Count them at the block-store seam
 // over an image with no manifest, so recovery doesn't contribute any reads.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { attachFile, createMemoryDatabase } from "../src/lib.ts";
+import { errCode } from "./util.ts";
 import { runSync } from "../src/execution.ts";
 import { loadEngine, loadEnginePaged, toImage, verifyLivePages } from "../src/format.ts";
 import { PAGE_GIST_INTERIOR, PAGE_GIST_LEAF, walkDiskGistSteps } from "../src/gist.ts";
@@ -81,6 +86,60 @@ test("unrelated commits retain GiST roots without reading or writing nodes", () 
   assert.deepEqual(publishedPages(engine), store.gistPages);
 });
 
+test("a selective edit faults just the touched paths and reverting it reuses the root", () => {
+  const store = new CountingStore(seed());
+  const engine = loadEnginePaged(new SharedPaging(Pager.fromStore(store), PAGE));
+  engine.persistHook = persistImpl;
+  const root = engine.committed.gistRoots.get("rooms");
+  assert.ok(root);
+  const verify = verifyLivePages.enabled;
+  verifyLivePages.enabled = false;
+  try {
+    execute(engine, "BEGIN");
+    execute(engine, "UPDATE t SET room = 301 WHERE id = 300");
+    assert.ok(store.reads > 0 && store.reads < store.gistPages.size / 4);
+    execute(engine, "UPDATE t SET room = 300 WHERE id = 300");
+    execute(engine, "COMMIT");
+    assert.ok(store.reads < store.gistPages.size / 2);
+    assert.equal(store.writes, 0);
+    assert.deepEqual(engine.committed.gistRoots.get("rooms"), root);
+  } finally {
+    verifyLivePages.enabled = verify;
+  }
+});
+
+test("a GiST built before attachment publishes edits to later statements before commit", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jed-gist-"));
+  const db = createMemoryDatabase();
+  try {
+    const path = join(dir, "rooms.jed");
+    const engine = new Engine();
+    engine.pageSize = PAGE;
+    execute(
+      engine,
+      "CREATE TABLE t (id i32 PRIMARY KEY, room i32, EXCLUDE USING gist (room WITH =))",
+    );
+    execute(engine, "INSERT INTO t SELECT i, i FROM generate_series(1, 30) i");
+    writeFileSync(path, toImage(engine.committed, PAGE, engine.committed.txid));
+    db.attach("aux", attachFile(path, { locking: "exclusive" }), false);
+    const session = db.session();
+    try {
+      session.execute("BEGIN");
+      session.execute("UPDATE aux.t SET room = 31 WHERE id = 30");
+      assert.equal(
+        errCode(() => session.execute("INSERT INTO aux.t VALUES (32, 31)")),
+        "23P01",
+      );
+      session.execute("ROLLBACK");
+    } finally {
+      session.close();
+    }
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("an edited GiST shares identical subtrees and retires only replaced pages", () => {
   const store = new CountingStore(seed());
   const engine = loadEnginePaged(new SharedPaging(Pager.fromStore(store), PAGE));
@@ -107,7 +166,6 @@ test("an edited GiST shares identical subtrees and retires only replaced pages",
 
     execute(engine, "DELETE FROM t");
     const empty = engine.committed.indexStore("rooms");
-    assert.equal(empty.gistHints, null);
     assert.equal(empty.diskGist, null);
     assert.ok(!engine.committed.gistRoots.has("rooms"));
     execute(engine, "INSERT INTO t VALUES (1, 1)");
@@ -117,18 +175,18 @@ test("an edited GiST shares identical subtrees and retires only replaced pages",
   }
 });
 
-test("staging uses the writer leaf store even before the next statement tree is published", () => {
+test("staging uses the private path edits before the next statement tree is published", () => {
   const snap = loadEngine(seed()).committed.clone();
   const store = snap.indexStore("rooms");
   const disk = store.diskGist!;
   const keys: Uint8Array[] = [];
   runSync(walkDiskGistSteps(disk, { leaf: (key) => keys.push(key) }));
   assert.ok(store.remove(keys[0]!));
-  snap.rebuildGistTrees();
+  snap.refreshGistTrees();
   const tree = snap.gistTreeFor("rooms");
-  assert.equal(runSync(store.canonicalGistSteps(disk.ops)), tree);
+  assert.equal(runSync(store.gistTreeSteps(disk.ops)), tree);
 
-  // A clone shares the build until its next edit. Its statement-visible
+  // A clone shares the root until its next edit. Its statement-visible
   // tree still lacks the reinserted key when the serializer runs.
   const next = snap.clone();
   assert.ok(next.indexStore("rooms").insert(keys[0]!, []));
@@ -138,5 +196,5 @@ test("staging uses the writer leaf store even before the next statement tree is 
   let count = 0;
   runSync(walkDiskGistSteps(copied, { leaf: () => count++ }));
   assert.equal(count, keys.length);
-  assert.equal(runSync(store.canonicalGistSteps(disk.ops)), tree);
+  assert.equal(runSync(store.gistTreeSteps(disk.ops)), tree);
 });

@@ -1401,6 +1401,8 @@ module SimGen
       chosen = [@rng.pick(targets)] if chosen.empty?
       sets = chosen.map { |name, type, role| "#{name} = #{update_expr(name, type, role)}" }.join(", ")
       on("UPDATE #{t.name} SET #{sets} WHERE #{range_predicate(t)}")
+      probe = gist_probe_sql(t)
+      read_on(@writer, probe) if probe
     end
 
     # An UPDATE that assigns only a fixed-width column of a table that also has variable-width ones:
@@ -1427,6 +1429,8 @@ module SimGen
 
       @freed = true
       on("DELETE FROM #{t.name} WHERE #{range_predicate(t)}")
+      probe = gist_probe_sql(t)
+      read_on(@writer, probe) if probe
     end
 
     def range_predicate(t)
@@ -1721,14 +1725,17 @@ module SimGen
     # snapshot, including edits made after reopening a file.
     def gist_probe_sql(table)
       candidates = table.indexes.sort.filter_map do |_, (col, _, am, where)|
-        next unless am == true && where.nil?
-        table.cols.find { |name, type, _| name == col && %w[i32range band64].include?(type) }
+        next unless am == true
+
+        column = table.cols.find { |name, type, _| name == col && %w[i32range band64].include?(type) }
+        [col, column[1], where] if column
       end
       return if candidates.empty? || !@rng.chance(500)
 
-      name, type, = @rng.pick(candidates)
+      name, type, where = @rng.pick(candidates)
       key = @rng.range(1, 500)
-      predicate = type == "i32range" ? "#{name} && i32range(#{key},#{key + 1})" : "#{name} = '#{key}'::band64"
+      predicate = type == "i32range" ? "#{name} && i32range(#{key},#{key + 1})" : "#{name} = '##{key}'::band64"
+      predicate = "#{where} AND #{predicate}" if where
       "SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM #{table.name} WHERE #{predicate}) <> " \
         "(SELECT count(CASE WHEN #{predicate} THEN 1 END) FROM #{table.name})"
     end

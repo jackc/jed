@@ -631,16 +631,21 @@ table also re-creates them (`CREATE MATERIALIZED VIEW IF NOT EXISTS`) and refres
 settles whether it is populated; only a populated materialized view of a certain table is read.
 
 Writer reads of a single-column range or `band64` GiST index can compare the filtered count
-with the count obtained by evaluating its predicate for each row. The driver fails a run if
-a successful `gist_count_mismatch` query returns a row. A regression also probes a pinned
-reader across committed edits and restores both compacted and page-identical backups.
+with the count obtained by evaluating its predicate for each row. The generator also runs
+these comparisons directly after updates and deletions, including on partial indexes, while
+the writer still has a mix of private and committed nodes. The driver fails a run if a
+`gist_count_mismatch` query returns a row or rejects its test input with `22P02`.
+Regression traces also probe pinned readers across edits, collapse roots, split them again
+and restore compacted and page-identical backups.
 
 In an image-checked regression, `# gist_reuse: index_name all 83 ...` compares
 the named tree across consecutive process-crash images of main. The independent
 decoder enumerates reachable GiST page numbers. Each pair must be one commit apart.
 `all` requires all page numbers to match, and an integer specifies the exact
 number of shared pages. Shared pages must be byte-identical, including their original
-stamps. The 96-row regression changes one six-page path in an 89-page tree.
+stamps. The 96-row regressions change one six-page path in an 89-page tree. Deleting
+the first key distinguishes path copying from sorting and rebuilding the remaining keys,
+which shifts the boundaries of every leaf.
 
 Other commits are just as uncertain, and the model merges them the same way:
 

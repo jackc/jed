@@ -197,9 +197,9 @@ fn encrypted_catalog() {
 }
 
 /// A rekey's cross-core bytes (encrypted.md §12): a plaintext file holding `encrypted_index_table`'s
-/// rows, encrypted in place, is byte-identical to the golden built at the rekey's txid — every tree
-/// rebuilt by ascending insertion at the encrypted capacity, the key block and every nonce the
-/// database's first key-entropy draws.
+/// rows, encrypted in place, is byte-identical to the golden at the rekey's txid. Rebuild the
+/// B-trees by ascending insertion at the encrypted capacity and retain the GiST shape. The
+/// key block and every nonce use the database's first key-entropy draws.
 #[test]
 fn encrypted_rekey_index_table() {
     let path = tmp("golden_rekey_index_table.jed");
@@ -223,7 +223,7 @@ fn encrypted_rekey_index_table() {
     run(&db, "CREATE TABLE t (a i32 PRIMARY KEY, v i64, r i32range)");
     run(&db, "CREATE INDEX t_r ON t USING gist (r)");
     run(&db, "CREATE INDEX t_v ON t (v)");
-    // Descending, so the plaintext trees differ from the ones the rekey rebuilds.
+    // Descending inserts distinguish the GiST tree preserved by rekey from a fresh bulk build.
     for a in (1..=150).rev() {
         run(
             &db,

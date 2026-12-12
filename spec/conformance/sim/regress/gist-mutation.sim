@@ -1,0 +1,50 @@
+# Removing the very first key replaces its six-page path. A sorted rebuild
+# shifts the subsequent leaf boundaries and loses the other 83 shared pages.
+# format: simulation
+# profile: mixed
+# page_size: 1024
+# seed: 47
+# cache_bytes: 2048
+# clock: 1700000000000000
+# gist_reuse: point_g 83
+open w1 write
+on w1 CREATE TABLE points (id i32 PRIMARY KEY, v i32, h band64, span i32range)
+on w1 INSERT INTO points SELECT i,i,band64(i::i64),i32range(i,i+7) FROM generate_series(1,96) s(i)
+on w1 CREATE INDEX point_g ON points USING gist(v)
+on w1 CREATE INDEX host_g ON points USING gist(h)
+on w1 CREATE INDEX pair_g ON points USING gist(v,span) WHERE id > 4
+commit w1
+crash process
+open w2 write
+on w2 DELETE FROM points WHERE id=1
+commit w2
+crash process
+check
+open r1 read
+on r1 SELECT id FROM points WHERE v=16
+open w3 write
+on w3 INSERT INTO points SELECT i,16,band64(16::i64),i32range(16,24) FROM generate_series(101,125) s(i)
+on w3 UPDATE points SET v=16,h=band64(16::i64),span=i32range(16,24) WHERE id IN (12,41,90)
+on w3 DELETE FROM points WHERE id IN (41,101,106,120)
+on w3 UPDATE points SET id=300-id WHERE id IN (16,110,115)
+on w3 SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM points WHERE h='#16'::band64) <> (SELECT count(CASE WHEN h='#16'::band64 THEN 1 END) FROM points)
+on w3 SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM points WHERE id > 4 AND v=16 AND span && i32range(18,20)) <> (SELECT count(CASE WHEN id > 4 AND v=16 AND span && i32range(18,20) THEN 1 END) FROM points)
+commit w3
+on r1 SELECT id FROM points WHERE v=16
+close r1
+check
+backup compacted
+open w4 write
+on w4 DELETE FROM points WHERE id<>73
+on w4 SELECT id FROM points WHERE v=73
+commit w4
+reopen
+check
+open w5 write
+on w5 INSERT INTO points SELECT i,i,band64(i::i64),i32range(i,i+7) FROM generate_series(2,16) s(i)
+on w5 SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM points WHERE v=5) <> (SELECT count(CASE WHEN v=5 THEN 1 END) FROM points)
+commit w5
+reopen
+check
+restore 1
+check

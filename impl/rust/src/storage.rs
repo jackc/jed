@@ -145,11 +145,9 @@ pub struct TableStore {
     rows: PMap,
     /// An unmodified GiST index owns a disk root instead of a flat key store.
     pub(crate) disk_gist: Option<Arc<crate::gist::disk::DiskGist>>,
-    /// Canonical tree for these private leaf keys. The statement-visible
-    /// tree may still describe an older set while a writer stages pages.
+    /// Writer's private GiST root. Only a first fill or bulk build uses
+    /// flat keys. A later edit copies just the affected branches.
     pub(crate) resident_gist: Option<Arc<crate::gist::GistTree>>,
-    /// Only a private writer restoring a disk tree can acquire reuse candidates.
-    pub(crate) gist_hints: Option<Arc<crate::gist::disk::GistHints>>,
     /// Next synthetic rowid for a table with no primary key. Monotonic — never
     /// reused, so a DELETE-then-INSERT cannot collide with a freed key. Unused for
     /// tables that have a primary key. Reconstructed on load (spec/fileformat).
@@ -222,7 +220,6 @@ impl TableStore {
             rows: PMap::new(),
             disk_gist: None,
             resident_gist: None,
-            gist_hints: None,
             next_rowid: 0,
             cap,
             col_types: shape.col_types.clone(),
@@ -253,7 +250,6 @@ impl TableStore {
             rows: PMap::new(),
             disk_gist: None,
             resident_gist: None,
-            gist_hints: None,
             next_rowid: self.next_rowid,
             cap: self.cap,
             col_types: self.col_types.clone(),
@@ -307,51 +303,69 @@ impl TableStore {
             .then(|| crate::compress_memo::lend_to_tree(self.memo.upgrade()))
     }
 
-    /// Use the statement-end build for serialization. Staging may arrive
-    /// earlier and must build from the current keys instead.
-    pub(crate) fn canonical_gist(
+    /// An existing private tree is authoritative even during staging, when
+    /// the statement-visible tree still represents the original snapshot.
+    pub(crate) fn writer_gist(
         &self,
         ops: &[crate::gist::GistOpclass],
     ) -> Result<Arc<crate::gist::GistTree>> {
-        if let Some(tree) = &self.resident_gist
-            && tree.ops == ops
-        {
+        if let Some(tree) = &self.resident_gist {
+            if tree.ops != ops {
+                return Err(crate::error::EngineError::data_corrupted(
+                    "GiST operator class changed without rebuilding the index",
+                ));
+            }
             return Ok(tree.clone());
         }
         let entries = self.iter_entries()?;
-        Ok(Arc::new(crate::gist::build_from_leaf_keys(
-            ops,
-            entries.iter().map(|(k, _)| k.as_slice()),
-        )?))
+        let tree =
+            crate::gist::build_from_leaf_keys(ops, entries.iter().map(|(k, _)| k.as_slice()))?;
+        Ok(Arc::new(tree))
     }
 
-    /// Materialize canonical maintenance keys only in the writer's private copy.
-    /// Loading committed entries must neither stage writes nor expose a partial
-    /// rebuild after a bad page. A snapshot still uses the original disk tree.
-    fn prepare_gist_edit(&mut self) -> Result<()> {
-        self.resident_gist = None;
-        if let Some(tree) = &self.disk_gist {
-            let mut fresh = Self::new(self.cap, Vec::new());
-            self.gist_hints = Some(tree.restore(|key| fresh.put_unstaged(key, Vec::new()))?);
-            self.rows = fresh.rows;
-            self.disk_gist = None;
+    /// Discard the bulk-build keys. A tree emptied during a statement stays
+    /// mutable until the statement ends, so replacements can reuse a leaf.
+    pub(crate) fn install_writer_gist(&mut self, tree: Arc<crate::gist::GistTree>) {
+        self.rows = PMap::new();
+        self.disk_gist = None;
+        self.resident_gist = (!tree.is_empty()).then_some(tree);
+    }
+
+    fn edit_gist(&mut self, key: &[u8], insert: bool) -> Result<bool> {
+        let mut tree = if let Some(disk) = &self.disk_gist {
+            crate::gist::GistTree::from_disk(disk.clone())
+        } else {
+            self.resident_gist
+                .as_deref()
+                .expect("GiST edit without a root")
+                .clone()
+        };
+        if !tree.edit(key, insert)? {
+            return Ok(false);
         }
-        Ok(())
+        self.resident_gist = Some(Arc::new(tree));
+        self.disk_gist = None;
+        Ok(true)
     }
 
     pub(crate) fn publish_gist(&mut self, tree: Arc<crate::gist::disk::DiskGist>) {
         self.rows = PMap::new();
         self.resident_gist = None;
         self.disk_gist = Some(tree);
-        self.gist_hints = None;
     }
 
     /// Insert a row under its encoded key. Returns `Ok(false)` if the key already exists
     /// (primary-key uniqueness); the caller decides how to surface that. May fault the target leaf
     /// through the buffer pool (an I/O error then propagates).
     pub fn insert(&mut self, key: Vec<u8>, row: Row) -> Result<bool> {
-        self.prepare_gist_edit()?;
-        let (w, stored) = self.weight(&key, &row); // full `&self` borrow — before the leaf source
+        let (w, stored) = self.weight(&key, &row);
+        if self.disk_gist.is_some() || self.resident_gist.is_some() {
+            let inserted = self.edit_gist(&key, true)?;
+            if inserted {
+                self.stage(&key, stored)?;
+            }
+            return Ok(inserted);
+        }
         // The tree takes the key; staging names it only while staged keys are recorded.
         let staged_key = if self.net { key.clone() } else { Vec::new() };
         let src = make_src(&self.paging, &self.shape);
@@ -494,7 +508,13 @@ impl TableStore {
     /// Remove the row at `key` (DELETE). Returns whether a row was present. May fault leaves the
     /// delete descends into / rebalances against.
     pub fn remove(&mut self, key: &[u8]) -> Result<bool> {
-        self.prepare_gist_edit()?;
+        if self.disk_gist.is_some() || self.resident_gist.is_some() {
+            let removed = self.edit_gist(key, false)?;
+            if removed {
+                self.unstage(key)?;
+            }
+            return Ok(removed);
+        }
         let src = make_src(&self.paging, &self.shape);
         let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
         let _memo = self.lend_memo();
@@ -1189,20 +1209,18 @@ impl TableStore {
 
     /// The exact nonnegative row count, or `None` for an index skeleton whose count is not persisted.
     pub fn count(&self) -> Option<i64> {
+        if self.disk_gist.is_some() || self.resident_gist.is_some() {
+            return self.is_empty().then_some(0);
+        }
         self.rows.count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
-    /// Total on-disk record bytes this store holds — the deterministic, cross-core-identical
-    /// footprint measure the temp-table budget sums (spec/design/temp-tables.md §7).
-    pub(crate) fn stored_bytes(&self) -> u64 {
-        self.disk_gist.as_ref().map_or_else(
-            || self.rows.resident_record_bytes(),
-            |tree| tree.stored_bytes,
-        )
+        self.disk_gist.is_none()
+            && self
+                .resident_gist
+                .as_ref()
+                .map_or_else(|| self.rows.is_empty(), |tree| tree.is_empty())
     }
 }
 

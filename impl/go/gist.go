@@ -20,11 +20,9 @@ package jed
 // This file is the self-contained core — the in-memory R-tree (build / penalty / median split), the
 // on-disk node codec (the §4.1 byte layout, page types 5/6), and the consistent-descent search.
 //
-// Determinism (gist.md §3): every operation is a pure function of its inputs, so the identical
-// mutation sequence every core replays builds the byte-identical tree. Within a node, entries are
-// ordered canonically (gistTupleCmp, ties by storage key / subtree-min key), so a node's bytes are a
-// pure function of its entry set; pages are assigned in a canonical post-order walk. This is the
-// lockstep port of impl/rust/src/gist.rs (CLAUDE.md §2) — byte-identical by construction.
+// Bulk builds break ties by subtree-minimum storage key. Subsequent edits
+// preserve equal-bound sibling order to avoid reading clean subtrees just
+// to break ties. Both rules are deterministic (gist.md §3).
 
 import (
 	"bytes"
@@ -283,7 +281,8 @@ type gistChildEntry struct {
 // gistNode is a leaf of row entries or an interior of child entries (each carrying its subtree's
 // covering union as its bound). Unlike the ordered B-tree, an interior holds ONE bound per child.
 type gistNode struct {
-	disk     *gistDiskNode // an immutable on-disk node; entries are decoded on descent
+	disk     *gistDiskNode // clean subtree, decoded on descent
+	origin   *gistDiskNode // previous page of a path-copied node, for reuse on commit
 	leaf     bool
 	entries  []gistLeafEntry  // when leaf
 	children []gistChildEntry // when interior
@@ -307,18 +306,6 @@ func mustUnion(a, b *RangeVal) *RangeVal {
 		panic("range_merge is total")
 	}
 	return u
-}
-
-// insert one row's (tuple bound, storage key) into the tree under ops.
-func (t *gistTree) insert(ops []gistOpclass, bound []gistBound, skey []byte) {
-	if sib := gistInsertNode(t.root, ops, bound, skey); sib != nil {
-		// The root split: grow a new interior root over the old root (left) + the sibling.
-		left := t.root
-		children := []gistChildEntry{{bound: gistNodeUnion(left), node: left}, *sib}
-		gistSortChildren(children)
-		t.root = &gistNode{leaf: false, children: children}
-	}
-	t.len++
 }
 
 // search is the consistent-descent search: every storage key whose row satisfies the per-column
@@ -347,24 +334,6 @@ func gistChooseChild(children []gistChildEntry, ops []gistOpclass, bound []gistB
 		}
 	}
 	return best
-}
-
-// gistInsertNode inserts into node, returning a new right-sibling child when the node split.
-func gistInsertNode(node *gistNode, ops []gistOpclass, bound []gistBound, skey []byte) *gistChildEntry {
-	if node.leaf {
-		node.entries = append(node.entries, gistLeafEntry{bound: bound, skey: skey})
-		gistSortLeaf(node.entries)
-	} else {
-		i := gistChooseChild(node.children, ops, bound)
-		sib := gistInsertNode(node.children[i].node, ops, bound, skey)
-		// The chosen child's union may have shrunk (after a split below) or grown; recompute it.
-		node.children[i].bound = gistNodeUnion(node.children[i].node)
-		if sib != nil {
-			node.children = append(node.children, *sib)
-		}
-		gistSortChildren(node.children)
-	}
-	return gistSplitIfOverflow(node)
 }
 
 // gistSplitIfOverflow splits an over-fan-out node at the median (entries already in canonical order)
@@ -433,20 +402,14 @@ func gistLeafCmp(a, b gistLeafEntry) int {
 	return bytes.Compare(a.skey, b.skey)
 }
 
-func gistSortLeaf(entries []gistLeafEntry) {
-	sort.SliceStable(entries, func(i, j int) bool {
-		return gistLeafCmp(entries[i], entries[j]) < 0
-	})
-}
-
-func gistSortChildren(children []gistChildEntry) {
-	// Recompute the subtree-min tiebreak inside the comparator (fan-out is tiny) so it tracks the
-	// live element under SliceStable's swaps — a precomputed by-index slice would misalign.
+func gistSortChildren(children []gistChildEntry, bulk bool) {
+	// Only a fresh bulk build breaks ties by subtree minimum. Subsequent
+	// edits preserve slot order on ties without visiting sibling pages.
 	sort.SliceStable(children, func(i, j int) bool {
 		if c := gistTupleCmp(children[i].bound, children[j].bound); c != 0 {
 			return c < 0
 		}
-		return bytes.Compare(gistSubtreeMinSkey(children[i].node), gistSubtreeMinSkey(children[j].node)) < 0
+		return bulk && bytes.Compare(gistSubtreeMinSkey(children[i].node), gistSubtreeMinSkey(children[j].node)) < 0
 	})
 }
 
@@ -570,13 +533,24 @@ type gistPageWriter struct {
 	alloc  func() uint32
 	emit   func(gistPage) (pageTag, error)
 	seen   map[uint32]bool // full-image copy of a disk tree
-	reuse  *gistReuse      // incremental write of a privately rebuilt tree
+	paging *sharedPaging   // destination pager of an incremental commit
 	kept   map[uint32]bool
 }
 
 func (w *gistPageWriter) serialize(ref *gistNode) (pageRef, error) {
-	if ref.disk != nil && w.seen == nil {
-		w.seen = make(map[uint32]bool)
+	if d := ref.disk; d != nil {
+		// An unchanged subtree shares its authenticated root directly.
+		// Full copies and rekeys instead remap every reference and tag.
+		if d.source.paging == w.paging {
+			if w.kept[d.ref.page] {
+				return pageRef{}, newError(DataCorrupted, "GiST page retained twice")
+			}
+			w.kept[d.ref.page] = true
+			return d.ref, nil
+		}
+		if w.seen == nil {
+			w.seen = make(map[uint32]bool)
+		}
 	}
 	node, err := ref.loadOnce(w.seen)
 	if err != nil {
@@ -584,6 +558,9 @@ func (w *gistPageWriter) serialize(ref *gistNode) (pageRef, error) {
 	}
 	var payload []byte
 	var candidate pageRef
+	if d := node.origin; d != nil && d.source.paging == w.paging {
+		candidate = d.ref
+	}
 	if node.leaf {
 		for i := range node.entries {
 			b := encodeBoundTuple(w.ops, node.entries[i].bound)
@@ -592,20 +569,14 @@ func (w *gistPageWriter) serialize(ref *gistNode) (pageRef, error) {
 			payload = appendU16(payload, uint16(len(node.entries[i].skey)))
 			payload = append(payload, node.entries[i].skey...)
 		}
-		if w.reuse != nil {
-			candidate = w.reuse.leaves[string(node.entries[0].skey)]
-		}
 		return w.write(candidate, gistPage{pageType: pageGistLeaf, itemCount: uint32(len(node.entries)), payload: payload})
 	}
 	// Decide each child first, in canonical entry order. The resulting
 	// references, including their tags, take part in the parent's comparison.
-	for i, c := range node.children {
+	for _, c := range node.children {
 		child, err := w.serialize(c.node)
 		if err != nil {
 			return pageRef{}, err
-		}
-		if i == 0 && w.reuse != nil {
-			candidate = w.reuse.interiors[child.page]
 		}
 		b := encodeBoundTuple(w.ops, c.bound)
 		payload = appendU16(payload, uint16(len(b)))
@@ -621,7 +592,7 @@ func (w *gistPageWriter) write(candidate pageRef, p gistPage) (pageRef, error) {
 		if w.kept[candidate.page] {
 			return pageRef{}, newError(DataCorrupted, "GiST page retained twice")
 		}
-		block, err := w.reuse.source.paging.readBody(candidate)
+		block, err := w.paging.readBody(candidate)
 		if err != nil {
 			return pageRef{}, err
 		}
@@ -674,10 +645,8 @@ func decodeGistLeafKey(ops []gistOpclass, key []byte) ([]gistBound, []byte, erro
 	return b, append([]byte(nil), key[pos:]...), nil
 }
 
-// buildGistFromStore builds the canonical R-tree from the index store's leaf keys. The keys are
-// decoded and inserted in CANONICAL order (gistTupleCmp, ties by storage key), so the tree is a pure
-// function of the leaf SET — content-deterministic, independent of the original mutation order
-// (gist.md §3); the cross-core / golden round-trip property the build relies on.
+// buildGistFromStore is the canonical initial build for a fresh or empty
+// index (gist.md §3). Later statements edit the resulting tree directly.
 func buildGistFromStore(ops []gistOpclass, store *tableStore) (*gistTree, error) {
 	var entries []gistLeafEntry
 	if store != nil {
@@ -700,7 +669,13 @@ func buildGistFromStore(ops []gistOpclass, store *tableStore) (*gistTree, error)
 	t := newGistTree()
 	t.ops = ops
 	for _, e := range entries {
-		t.insert(ops, e.bound, e.skey)
+		inserted, err := t.insert(e, nil)
+		if err != nil {
+			return nil, err
+		}
+		if !inserted {
+			return nil, newError(DataCorrupted, "duplicate GiST leaf key")
+		}
 	}
 	return t, nil
 }

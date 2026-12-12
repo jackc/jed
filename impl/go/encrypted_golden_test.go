@@ -171,9 +171,9 @@ func TestEncryptedGoldenCatalog(t *testing.T) {
 }
 
 // A rekey's cross-core bytes (encrypted.md §12): a plaintext file holding encrypted_index_table's rows,
-// encrypted in place, is byte-identical to the golden built at the rekey's txid — every tree rebuilt by
-// ascending insertion at the encrypted capacity, the key block and every nonce the database's first
-// key-entropy draws.
+// encrypted in place, is byte-identical to the golden built at the rekey's txid. B-trees use
+// ascending insertion at the encrypted capacity. The GiST tree retains the shape of the descending
+// inserts. The key block and every nonce use the database's first key-entropy draws.
 func TestEncryptedGoldenRekeyIndexTable(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "golden_rekey_index_table.jed")
@@ -189,7 +189,7 @@ func TestEncryptedGoldenRekeyIndexTable(t *testing.T) {
 	mustExec(t, db, "CREATE TABLE t (a i32 PRIMARY KEY, v i64, r i32range)")
 	mustExec(t, db, "CREATE INDEX t_r ON t USING gist (r)")
 	mustExec(t, db, "CREATE INDEX t_v ON t (v)")
-	// Descending, so the plaintext trees differ from the ones the rekey rebuilds.
+	// Descending distinguishes the preserved GiST tree from a canonical bulk build.
 	for a := 150; a >= 1; a-- {
 		mustExec(t, db, fmt.Sprintf("INSERT INTO t VALUES (%d, %d, i32range(%d, %d))", a, a*3, a, a+5))
 	}

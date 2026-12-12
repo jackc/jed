@@ -270,21 +270,23 @@ impl Engine {
         Ok(())
     }
 
-    /// Refresh the main working snapshot's resident GiST trees **iff** the current statement mutated
-    /// the main image (spec/design/gist.md §3/§4.1). Run after a statement so a subsequent read —
-    /// within the same transaction or, after publish, against the committed snapshot — descends a
-    /// fresh, canonically-rebuilt tree. Gated on `main_dirty` (set by the statement's own
-    /// `working_mut` writes): a read or a temp-only write leaves it unset, so this is a no-op and
-    /// never forces a spurious main-image persist (the temp-no-file-write invariant, temp-tables.md
-    /// §2). A temp table's GiST trees live on the session temp snapshot and are refreshed the same
-    /// way, gated on `temp_dirty` (gist.md §4.1).
-    pub(crate) fn rebuild_main_gist_trees_if_dirty(&mut self) -> Result<()> {
+    /// Each changed domain publishes its private GiST roots to the
+    /// statement read view (gist.md §4.1). Attached databases carry
+    /// independent working snapshots throughout an explicit transaction.
+    pub(crate) fn refresh_gist_trees_if_dirty(&mut self) -> Result<()> {
         if let Some(tx) = self.session.tx.as_mut() {
             if tx.main_dirty {
-                tx.working.rebuild_gist_trees()?;
+                tx.working.refresh_gist_trees()?;
             }
             if tx.temp_dirty {
-                tx.temp_working.rebuild_gist_trees()?;
+                tx.temp_working.refresh_gist_trees()?;
+            }
+            let mut names: Vec<_> = tx.attach_dirty.iter().collect();
+            names.sort();
+            for name in names {
+                if let Some(snapshot) = tx.attach_working.get_mut(name) {
+                    snapshot.refresh_gist_trees()?;
+                }
             }
         }
         Ok(())

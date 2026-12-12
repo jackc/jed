@@ -343,6 +343,36 @@ func TestAttachFileReadWritePersistsAcrossReopen(t *testing.T) {
 	}
 }
 
+// SQL cannot create a GiST index on an attachment. A file can already own
+// one, and the next statement must see the writer's private tree there too.
+func TestAttachFileGistMutation(t *testing.T) {
+	t.Parallel()
+	path := makeFileDB(t, t.TempDir(), "work.jed", 0,
+		"CREATE TABLE t (id i32 PRIMARY KEY, room i32, EXCLUDE USING gist (room WITH =))",
+		"INSERT INTO t SELECT i,i FROM generate_series(1,30) s(i)")
+	db := memDB()
+	defer db.Close()
+	if err := db.Attach(context.Background(), "work", AttachFile(path, AttachFileOptions{}), AttachOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s := mustSession(db, SessionOptions{})
+	defer s.Close()
+	attachExec(t, s, "BEGIN")
+	attachExec(t, s, "UPDATE work.t SET room = 31 WHERE id = 30")
+	if ids := firstInts(queryRows(t, s, "SELECT id FROM work.t WHERE room = 31")); !slices.Equal(ids, []int64{30}) {
+		t.Fatalf("before commit: %v", ids)
+	}
+	attachExec(t, s, "SAVEPOINT p")
+	if code := attachErrCode(t, s, "INSERT INTO work.t VALUES (32,31)"); code != "23P01" {
+		t.Fatalf("conflict with edited GiST entry: got %s, want 23P01", code)
+	}
+	attachExec(t, s, "ROLLBACK TO p")
+	attachExec(t, s, "COMMIT")
+	if ids := firstInts(queryRows(t, s, "SELECT id FROM work.t WHERE room = 31")); !slices.Equal(ids, []int64{30}) {
+		t.Fatalf("after commit: %v", ids)
+	}
+}
+
 // TestAttachFileCompositeColumnDML — DELETE/UPDATE/INSERT index maintenance on an ATTACHED file's
 // composite-column table must resolve the composite column through the ATTACHED file's own type
 // catalog (the store's cached colTypes), NOT the main database's catalog. The main handle here has no

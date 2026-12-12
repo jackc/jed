@@ -1026,9 +1026,9 @@ gist_opclass {
   the result, in the sense `consistent` uses.
 - **The tree is jed's.** The bound order is the bound's **bytes** (the scalar `=` opclass rule,
   [gist.md §4](gist.md)); `penalty` is jed's merged-bytes rule and `picksplit` its median split
-  ([gist.md §3/§4.1](gist.md)), both computed through the host `union`. So the tree's shape — and
-  its pages — is a pure function of the leaf set and the host routines, and is cross-core identical
-  when they are.
+  ([gist.md §3/§4.1](gist.md)), both computed through the host `union`. The same index edit history and host routines yield the
+  same tree across cores. When removing an exact entry, jed cannot use an opaque host
+  bound to prune a subtree. A multi-column key can still prune on its native components.
 - **The routines see bodies or key bytes.** `leaf_key`'s argument is the value's lane bytes (§2.1)
   for a `varbytes` or `bytes(n)` type, and the value's **key bytes** — its class's order-preserving
   key image, the bytes a B-tree keys it by ([encoding.md](encoding.md)): big-endian with the sign

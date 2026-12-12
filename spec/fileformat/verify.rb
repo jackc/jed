@@ -3918,6 +3918,7 @@ ENC_OVERFLOW_TABLE = {
 #   CREATE INDEX t_r ON t USING gist (r);  CREATE INDEX t_v ON t (v)
 #   INSERT INTO t VALUES (a, a * 3, i32range(a, a + 5)) for a in 1..150, ascending.
 ENC_INDEX_TABLE = {
+  gist_insert_order: :ascending,
   name: "t",
   columns: [col("a", "i32", pk: true), col("v", "i64"), col("r", "i32range")],
   indexes: [{ name: "t_r", cols: [2], kind: "gist" }, { name: "t_v", cols: [1] }],
@@ -3942,10 +3943,10 @@ FIXTURES = ([
   { file: "encrypted_index_table.jed", page_size: 1024, encrypted: true, tables: [ENC_INDEX_TABLE] },
   { file: "encrypted_catalog.jed", page_size: 1024, encrypted: true, tables: ENC_CATALOG_TABLES },
   # A plaintext file holding ENC_INDEX_TABLE's rows (create, CREATE TABLE, two CREATE INDEX, 150
-  # inserts: txid 154), encrypted by a rekey (txid 155): every tree rebuilt by ascending insertion at
-  # the encrypted capacity, and the database's first key-entropy draws the key block (encrypted.md §12).
-  { file: "encrypted_rekey_index_table.jed", page_size: 1024, encrypted: true, tables: [ENC_INDEX_TABLE],
-    txid: 155 },
+  # descending inserts, txid 154), encrypted at txid 155. The ordered trees are
+  # rebuilt in ascending order. GiST preserves the descending edit history.
+  { file: "encrypted_rekey_index_table.jed", page_size: 1024, encrypted: true,
+    tables: [ENC_INDEX_TABLE.merge(gist_insert_order: :descending)], txid: 155 },
   { file: "empty_db.jed",        page_size: 256, tables: [] },
   { file: "overflow_table.jed",  page_size: 256, tables: [OVERFLOW_TABLE] },
   { file: "compressed_table.jed", page_size: 256, tables: [COMPRESSED_TABLE] },
@@ -5891,13 +5892,10 @@ end
 
 # --- GiST R-tree (spec/design/gist.md §3/§4.1) -------------------------------
 #
-# The on-disk form of a GiST index is a persisted R-tree (page types 5/6), NOT the flat leaf-key
-# B-tree. The reference builds it exactly as the cores do: from the leaf SET in CANONICAL order —
-# range_total_cmp, here the order-preserving range-bounds KEY bytes (encode_range_key, which is
-# order-preserving for that total order by construction, encoding.md §2.11), ties by storage key —
-# inserting each via least-enlargement choose-subtree + a deterministic median split at GIST_FANOUT.
-# So the tree (and its bytes) are a pure function of the leaf set (content-deterministic), identical
-# across every core. A node is { leaf: true, entries: [[bound, skey], ...] } or
+# The persisted R-tree uses the canonical bulk order unless the fixture
+# specifies single-row edits in storage-key order (ascending or descending).
+# The latter preserve existing child slot order on equal interior bounds.
+# A node is { leaf: true, entries: [[bound, skey], ...] } or
 # { leaf: false, children: [[union_bound, child_node], ...] }; `bound`/`union_bound` are range values
 # (:empty or a {lower:,upper:,lower_inc:,upper_inc:} hash) and `skey` is a binary storage key.
 
@@ -6049,9 +6047,12 @@ def gist_sort_leaf!(ops, entries)
   entries.sort_by! { |b, s| gist_sortkey(ops, b) + [s] }
 end
 
-# Canonical child order: (bound_total_cmp(union), subtree_min_skey).
-def gist_sort_children!(ops, children)
-  children.sort_by! { |u, c| gist_sortkey(ops, u) + [gist_subtree_min_skey(c)] }
+# Spell out the original slot for edits because Ruby's sort need not be stable.
+def gist_sort_children!(ops, children, editing)
+  ordered = children.each_with_index.sort_by do |(u, child), slot|
+    gist_sortkey(ops, u) + [editing ? slot : gist_subtree_min_skey(child)]
+  end
+  children.replace(ordered.map(&:first))
 end
 
 # choose-subtree (penalty): the child whose union, MERGED with the new entry, has the
@@ -6071,16 +6072,16 @@ end
 
 # Insert (bound, skey) into `node` (mutated in place); returns nil or a new right-sibling child
 # [union_bound, node] when the node split.
-def gist_insert_node(ops, node, bound, skey)
+def gist_insert_node(ops, node, bound, skey, editing)
   if node[:leaf]
     node[:entries] << [bound, skey]
     gist_sort_leaf!(ops, node[:entries])
   else
     i = gist_choose_child(ops, node[:children], bound)
-    sib = gist_insert_node(ops, node[:children][i][1], bound, skey)
+    sib = gist_insert_node(ops, node[:children][i][1], bound, skey, editing)
     node[:children][i][0] = gist_node_union(ops, node[:children][i][1])
     node[:children] << sib if sib
-    gist_sort_children!(ops, node[:children])
+    gist_sort_children!(ops, node[:children], editing)
   end
   gist_split_if_overflow(ops, node)
 end
@@ -6096,15 +6097,21 @@ def gist_split_if_overflow(ops, node)
   [gist_node_union(ops, right), right]
 end
 
-# Build the canonical R-tree from leaf entries [[bound, skey], ...].
-def gist_build(ops, entries)
+# Bulk build or replay a series of single-entry edits (gist.md §4.1).
+def gist_build(ops, entries, order)
   root = { leaf: true, entries: [] }
-  entries.sort_by { |b, s| gist_sortkey(ops, b) + [s] }.each do |bound, skey|
-    sib = gist_insert_node(ops, root, bound, skey)
+  if order
+    entries.sort_by!(&:last)
+    entries.reverse! if order == :descending
+  else
+    gist_sort_leaf!(ops, entries)
+  end
+  entries.each do |bound, skey|
+    sib = gist_insert_node(ops, root, bound, skey, order)
     next unless sib
 
     children = [[gist_node_union(ops, root), root], sib]
-    gist_sort_children!(ops, children)
+    gist_sort_children!(ops, children, order)
     root = { leaf: false, children: children }
   end
   root
@@ -6156,7 +6163,7 @@ def serialize_gist_index(table, ix, next_index, pages)
   end
   return [0, next_index] if entries.empty?
 
-  gist_serialize(ops, gist_build(ops, entries), next_index, pages)
+  gist_serialize(ops, gist_build(ops, entries, table[:gist_insert_order]), next_index, pages)
 end
 
 # A GiST index's leaf keys (bound ‖ skey), one per fully-non-NULL indexed row, sorted bytewise — the

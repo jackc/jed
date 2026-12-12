@@ -850,7 +850,7 @@ checked without its definition.
   wrote.
 - **Not chosen:** rebuilding table trees the same way. A fixture lists a table's rows in insertion
   order, so its tree is already reproducible; the catalog's history is DDL, which no fixture lists.
-- **Precedent, found later.** A rekey already builds every table and index tree of its result by
+- **Precedent, found later.** A rekey builds each table and ordered index tree of its result by
   "inserting its records in ascending key order into an empty tree"
   ([encrypted.md](../fileformat/encrypted.md) §12). The catalog tree of a from-scratch image is
   built by the same rule, so a rekey needs no catalog rule of its own.

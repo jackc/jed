@@ -141,6 +141,8 @@ const WORKLOAD = [
   "INSERT INTO k VALUES (1000)",
   "INSERT INTO r VALUES (1000, i32range(1, 2))",
   "BEGIN",
+  "UPDATE r SET span = i32range(11, 16) WHERE id = 48",
+  "DELETE FROM r WHERE span && i32range(30, 31)",
   "DELETE FROM t WHERE id < 40",
   "UPDATE t SET b = 'b' || id WHERE id >= 120",
   "COMMIT",

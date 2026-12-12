@@ -7,13 +7,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = &args[1];
     let rounds: usize = args[2].parse()?;
     let (probe, unrelated, edit, verify) = (&args[3], &args[4], &args[5], &args[6]);
+    let (insert, delete) = (&args[7], &args[8]);
+    let second = format!("{path}.mutations");
     let seed = Database::create_memory(MemoryOptions::default())?;
-    for sql in &args[7..] {
+    for sql in &args[9..] {
         seed.execute(sql, &[])?;
     }
     let image = seed.serialize("main")?;
     seed.close()?;
-    let open = || {
+    let open = |path: &str| {
         Database::open_with_options(
             path,
             OpenOptions {
@@ -26,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for _ in 0..rounds {
         std::fs::write(path, &image)?;
         let start = Instant::now();
-        let db = open()?;
+        let db = open(path)?;
         let opened = start.elapsed();
         let mut result = Vec::new();
         for row in db.query(probe, &[])? {
@@ -38,24 +40,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let write = start.elapsed();
         db.close()?;
         let start = Instant::now();
-        let db = open()?;
+        let db = open(path)?;
         let reopen = start.elapsed();
         let start = Instant::now();
         db.execute(edit, &[])?;
         let update = start.elapsed();
         db.close()?;
-        let db = open()?;
+        let db = open(path)?;
         for row in db.query(verify, &[])? {
             result.push(row?[0].render());
         }
         db.close()?;
+        std::fs::write(&second, &image)?;
+        let mut edits = [0; 2];
+        for (duration, sql) in edits.iter_mut().zip([insert, delete]) {
+            let db = open(&second)?;
+            let start = Instant::now();
+            db.execute(sql, &[])?;
+            *duration = start.elapsed().as_nanos();
+            db.close()?;
+        }
+        let db = open(&second)?;
+        for row in db.query(probe, &[])? {
+            result.push(row?[0].render());
+        }
+        db.close()?;
         println!(
-            "{} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {}",
             opened.as_nanos(),
             elapsed.as_nanos(),
             write.as_nanos(),
             reopen.as_nanos(),
             update.as_nanos(),
+            edits[0],
+            edits[1],
             result.join(",")
         );
     }

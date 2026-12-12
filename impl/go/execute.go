@@ -230,9 +230,8 @@ func (db *engine) commitTx() (outcome, error) {
 	}
 	if changed {
 		tx.tempDirty = true
-		// A DELETE ROWS truncation empties a GiST index's leaf store; rebuild its resident tree so
-		// the committed temp snapshot descends the emptied tree (gist.md §4.2).
-		if err := tx.tempWorking.rebuildGistTrees(); err != nil {
+		// Publish empty GiST roots after a DELETE ROWS truncation (gist.md §4.2).
+		if err := tx.tempWorking.refreshGistTrees(); err != nil {
 			db.restoreSessionState(tx)
 			return outcome{}, err
 		}

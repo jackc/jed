@@ -3,10 +3,9 @@ use super::*;
 use crate::catalog::{IndexDef, IndexKind, Table};
 use crate::format::{Cap, PageRef};
 use crate::paging::SharedPaging;
-use std::collections::{HashMap, HashSet};
 
 /// The tree visible at the start of a statement. A writer's edits are private
-/// until its new canonical tree replaces this entry at statement end.
+/// until the new root replaces this entry at statement end.
 #[derive(Clone)]
 pub(crate) enum GistIndex {
     Resident(Arc<GistTree>),
@@ -16,87 +15,51 @@ pub(crate) enum GistIndex {
 /// One immutable catalog root. Child references bind the same pager and key.
 pub(crate) struct DiskGist {
     pub(crate) root: PageRef,
-    /// In-session temp budget. File opens need no per-entry accounting.
-    pub(crate) stored_bytes: u64,
-    paging: Arc<SharedPaging>,
+    pub(super) paging: Arc<SharedPaging>,
     page_count: u32,
-    ops: Vec<GistOpclass>,
+    pub(super) ops: Vec<GistOpclass>,
 }
 
 /// All GiST roots of the pending version. A missing root clears any
 /// candidate references when the last entry of an index is removed.
 pub(crate) type GistRoots = Vec<(String, Option<Arc<DiskGist>>)>;
 
-/// Captured only by restoring a committed index for editing. Clones and
-/// savepoints share the immutable lookup tables, never the pages themselves.
-pub(crate) struct GistHints {
-    source: Arc<DiskGist>,
-    leaves: HashMap<Vec<u8>, PageRef>,
-    interiors: HashMap<u32, PageRef>,
-}
-
-/// The commit's reuse decision is separate from the snapshot's immutable hints.
-pub(crate) struct Reuse<'a> {
-    hints: &'a GistHints,
-    kept: &'a mut HashSet<u32>,
-}
-
-impl GistHints {
-    pub(crate) fn for_commit<'a>(
-        &'a self,
-        destination: &Arc<SharedPaging>,
-        kept: &'a mut HashSet<u32>,
-    ) -> Option<Reuse<'a>> {
-        self.source
-            .on_pager(destination)
-            .then_some(Reuse { hints: self, kept })
-    }
-}
-
-impl Reuse<'_> {
-    pub(super) fn leaf(
-        &mut self,
-        key: &[u8],
-        count: usize,
-        payload: &[u8],
-    ) -> Result<Option<PageRef>> {
-        let candidate = self.hints.leaves.get(key).copied();
-        self.compare(candidate, PAGE_GIST_LEAF, count, payload)
-    }
-
-    pub(super) fn interior(
-        &mut self,
-        first_child: u32,
-        count: usize,
-        payload: &[u8],
-    ) -> Result<Option<PageRef>> {
-        let candidate = self.hints.interiors.get(&first_child).copied();
-        self.compare(candidate, PAGE_GIST_INTERIOR, count, payload)
-    }
-
-    /// Equal count plus identical encoded entries (including every child
-    /// tag) excludes all differences except padding and the old page header.
-    fn compare(
-        &mut self,
-        candidate: Option<PageRef>,
-        kind: u8,
-        count: usize,
-        payload: &[u8],
-    ) -> Result<Option<PageRef>> {
-        let Some(page) = candidate else {
-            return Ok(None);
-        };
-        let raw = crate::format::integrity_read_page(&self.hints.source.paging, page)?;
-        if raw.page_type != kind
-            || raw.item_count as usize != count
-            || !raw.content.starts_with(payload)
-        {
-            return Ok(None);
+/// Decode only the requested node. Interior entries keep their original
+/// references until selected by a probe, a writer or a full image copy.
+impl Link {
+    pub(super) fn load(
+        &self,
+        source: Option<&DiskGist>,
+        parent: Option<&[GistBoundKey]>,
+        depth: usize,
+        seen: &mut HashSet<u32>,
+    ) -> Result<Arc<GistNode>> {
+        if depth > crate::format::MAX_TREE_DEPTH {
+            return Err(corrupt("invalid GiST depth"));
         }
-        if !self.kept.insert(page.page) {
-            return Err(corrupt("GiST page reused twice"));
+        if let Some(node) = &self.node {
+            return Ok(node.clone());
         }
-        Ok(Some(page))
+        let source = source.ok_or_else(|| corrupt("missing GiST page source"))?;
+        let parent = parent.map(|p| DecodedBound(p.to_vec()));
+        let items = source.read(self.page, depth, parent.as_ref(), seen)?;
+        let mut entries = Vec::new();
+        let mut children = Vec::new();
+        for item in items {
+            let bound = item.bound.0;
+            match item.target {
+                GistTarget::Leaf(skey) => entries.push(LeafEntry { bound, skey }),
+                GistTarget::Child(page) => children.push(ChildEntry {
+                    bound,
+                    node: Link::paged(page),
+                }),
+            }
+        }
+        Ok(Arc::new(if children.is_empty() {
+            GistNode::Leaf(entries)
+        } else {
+            GistNode::Interior(children)
+        }))
     }
 }
 
@@ -129,13 +92,14 @@ impl GistIndex {
             query,
             strats,
             hits: Vec::new(),
+            seen: HashSet::new(),
             nodes: 0,
             interior: 0,
             budget: meter.map(|m| (m.state_charge(), m)),
         };
         match self {
-            Self::Resident(tree) => probe.resident(&tree.root)?,
-            Self::Paged(tree) => probe.paged(tree, tree.root, 1, None, &mut HashSet::new())?,
+            Self::Resident(tree) => probe.search(&tree.root, tree.source.as_deref(), 1, None)?,
+            Self::Paged(tree) => probe.search(&Link::paged(tree.root), Some(tree), 1, None)?,
         }
         Ok((probe.hits, probe.nodes, probe.interior))
     }
@@ -145,6 +109,7 @@ struct Probe<'a> {
     query: &'a [GistQuery],
     strats: &'a [GistStrategy],
     hits: Vec<Vec<u8>>,
+    seen: HashSet<u32>,
     nodes: usize,
     interior: usize,
     budget: Option<(crate::cost::StateCharge, &'a mut crate::cost::Meter)>,
@@ -161,9 +126,16 @@ impl Probe<'_> {
         Ok(())
     }
 
-    fn resident(&mut self, node: &GistNode) -> Result<()> {
+    fn search(
+        &mut self,
+        link: &Link,
+        source: Option<&DiskGist>,
+        depth: usize,
+        parent: Option<&[GistBoundKey]>,
+    ) -> Result<()> {
         self.visit()?;
-        match node {
+        let node = link.load(source, parent, depth, &mut self.seen)?;
+        match node.as_ref() {
             GistNode::Leaf(entries) => {
                 for e in entries {
                     if leaf_matches(&e.bound, self.query, self.strats) {
@@ -175,37 +147,7 @@ impl Probe<'_> {
                 self.interior += 1;
                 for c in children {
                     if descend(&c.bound, self.query, self.strats) {
-                        self.resident(&c.node)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn paged(
-        &mut self,
-        tree: &DiskGist,
-        page: PageRef,
-        depth: usize,
-        parent: Option<&DecodedBound>,
-        seen: &mut HashSet<u32>,
-    ) -> Result<()> {
-        self.visit()?;
-        let items = tree.read(page, depth, parent, seen)?;
-        if matches!(items[0].target, GistTarget::Child(_)) {
-            self.interior += 1;
-        }
-        for item in items {
-            match item.target {
-                GistTarget::Leaf(key) => {
-                    if leaf_matches(&item.bound.0, self.query, self.strats) {
-                        self.hits.push(key);
-                    }
-                }
-                GistTarget::Child(child) => {
-                    if descend(&item.bound.0, self.query, self.strats) {
-                        self.paged(tree, child, depth + 1, Some(&item.bound), seen)?;
+                        self.search(&c.node, source, depth + 1, Some(&c.bound))?;
                     }
                 }
             }
@@ -220,14 +162,12 @@ impl DiskGist {
         root: PageRef,
         page_count: u32,
         ops: Vec<GistOpclass>,
-        stored_bytes: u64,
     ) -> Arc<Self> {
         Arc::new(Self {
             paging,
             root,
             page_count,
             ops,
-            stored_bytes,
         })
     }
 
@@ -306,45 +246,6 @@ impl DiskGist {
             Ok(page)
         })?;
         Ok(())
-    }
-
-    /// Restore private keys and collect reuse candidates during the same walk.
-    pub(crate) fn restore(
-        self: &Arc<Self>,
-        mut put: impl FnMut(Vec<u8>) -> Result<()>,
-    ) -> Result<Arc<GistHints>> {
-        let mut hints = GistHints {
-            source: self.clone(),
-            leaves: HashMap::new(),
-            interiors: HashMap::new(),
-        };
-        self.walk(
-            self.root,
-            1,
-            None,
-            &mut HashSet::new(),
-            None,
-            &mut |page, items| {
-                // Every node is nonempty. A storage key occurs at only one leaf,
-                // and each child belongs to exactly one parent in this index.
-                let duplicate = match &items[0].target {
-                    GistTarget::Leaf(key) => hints.leaves.insert(key.clone(), page),
-                    GistTarget::Child(child) => hints.interiors.insert(child.page, page),
-                };
-                if duplicate.is_some() {
-                    return Err(corrupt("duplicate first entry in GiST tree"));
-                }
-                for item in items {
-                    if let GistTarget::Leaf(key) = item.target {
-                        let mut entry = item.raw;
-                        entry.extend_from_slice(&key);
-                        put(entry)?;
-                    }
-                }
-                Ok(page)
-            },
-        )?;
-        Ok(Arc::new(hints))
     }
 
     /// Copy without rebuilding the tree. Rebind every child address and tag

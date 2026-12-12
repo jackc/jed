@@ -1300,19 +1300,18 @@ impl Engine {
         // (materialized-views.md §4).
         self.check_matviews_populated(&stmt)?;
         let out = self.dispatch_stmt_body_cached(stmt, params, insert_cache, allow_insert_fill);
-        // Keep each GiST index's resident R-tree current: after a statement that mutated the main
-        // image, rebuild it from the (now-updated) leaf store so the next read descends a fresh tree
-        // (spec/design/gist.md §3/§4.1). A no-op for reads / temp-only writes (main_dirty unset).
+        // Publish each writer's root for the next statement only after
+        // the complete statement succeeds (spec/design/gist.md §4.1).
         if out.is_ok() {
-            self.rebuild_main_gist_trees_if_dirty()?;
+            self.refresh_gist_trees_if_dirty()?;
         }
         out
     }
 
     /// Route one parsed statement to its executor (the equivalent-serial `dispatchStmtBody`): the raw
-    /// dispatch WITHOUT the lifetime/privilege admission and the GiST rebuild that wrap it in
+    /// dispatch WITHOUT the lifetime/privilege admission and the GiST refresh that wrap it in
     /// [`Self::dispatch_stmt`]. Split out so `EXPLAIN ANALYZE` can execute its inner statement's body
-    /// directly — the admission + rebuild already ran on the enclosing EXPLAIN (spec/design/explain.md §3).
+    /// directly — the enclosing EXPLAIN handles both steps (spec/design/explain.md §3).
     pub(crate) fn dispatch_stmt_body(
         &mut self,
         stmt: Statement,

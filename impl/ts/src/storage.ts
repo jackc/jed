@@ -17,10 +17,10 @@ import { engineError } from "./errors.ts";
 import {
   buildGistFromLeafKeys,
   type DiskGist,
-  type GistHints,
+  editGistSteps,
+  gistEmpty,
   type GistOpclass,
-  type GistTree,
-  restoreGistKeysSteps,
+  type ReadGist,
   sameGistOps,
 } from "./gist.ts";
 import {
@@ -113,11 +113,14 @@ class PagedSource implements LeafSource {
 // TableStore holds one table's rows, keyed by encoded primary key.
 export class TableStore {
   private rows: PMap;
-  // A committed GiST tree owns the keys in place of the flat writer map.
-  // A clone shares the descriptor until its first actual edit.
-  diskGist: DiskGist | null = null;
-  gistHints: GistHints | null = null;
-  private writerGist: { ops: GistOpclass[]; tree: GistTree } | null = null;
+  // The flat map holds build input only until the first statement ends.
+  // Thereafter snapshots share immutable GiST roots, including private paths.
+  private gist: ReadGist | null = null;
+
+  get diskGist(): DiskGist | null {
+    return this.gist !== null && "paging" in this.gist ? this.gist : null;
+  }
+
   // nextRowid is the next synthetic rowid for a table with no primary key. Monotonic —
   // never reused, so a DELETE-then-INSERT cannot collide with a freed key. Unused for
   // tables with a primary key. Reconstructed on load (spec/fileformat).
@@ -187,9 +190,7 @@ export class TableStore {
       this.paging,
       this.shape.keyLen,
     );
-    store.diskGist = this.diskGist;
-    store.gistHints = this.gistHints;
-    store.writerGist = this.writerGist;
+    store.gist = this.gist;
     store.staged = this.staged;
     store.stagedKeys = this.stagedKeys.clone();
     store.net = this.net;
@@ -347,33 +348,30 @@ export class TableStore {
     return recordFootprint(this.colTypes, key, row, this.cap, this.compressMemo());
   }
 
-  // Staging may run before the statement publishes its tree. Reuse only
-  // an immutable build owned by this leaf store for these same opclasses.
-  *canonicalGistSteps(ops: GistOpclass[]): Steps<GistTree> {
-    const cached = this.writerGist;
-    if (cached && sameGistOps(cached.ops, ops)) return cached.tree;
-    const keys = (yield* this.entriesInKeyOrderSteps()).map((e) => e.key);
-    const tree = buildGistFromLeafKeys(ops, keys);
-    this.writerGist = { ops, tree };
+  // A first fill builds in canonical order. A staging pass may request
+  // its image mid-statement, but only the statement boundary can switch
+  // between bulk and path edits. A delete-then-insert stays on the same tree.
+  *gistTreeSteps(ops: GistOpclass[], finish = false): Steps<ReadGist> {
+    let tree = this.gist;
+    if (tree === null) {
+      const keys = (yield* this.entriesInKeyOrderSteps()).map((e) => e.key);
+      tree = buildGistFromLeafKeys(ops, keys);
+      if (finish && !gistEmpty(tree)) {
+        this.rows = new PMap();
+        this.gist = tree;
+      }
+    } else {
+      if (!sameGistOps(tree.ops, ops)) throw engineError("data_corrupted", "GiST opclass mismatch");
+      if (finish && gistEmpty(tree)) {
+        this.gist = null;
+      }
+    }
     return tree;
   }
 
   installDiskGist(tree: DiskGist): void {
-    this.writerGist = null;
-    this.gistHints = null;
-    this.diskGist = tree;
+    this.gist = tree;
     this.rows = new PMap();
-  }
-
-  // Reconstruct only the writer's copy. Keep staged bytes and net-staging
-  // keys untouched and retain the old root if validation or I/O fails.
-  private *restoreGistSteps(tree: DiskGist): Steps<void> {
-    const flat = new TableStore(this.cap, []);
-    this.gistHints = yield* restoreGistKeysSteps(tree, (key) => {
-      if (!flat.insert(key, [])) throw engineError("data_corrupted", "duplicate GiST leaf key");
-    });
-    this.rows = flat.rows;
-    this.diskGist = null;
   }
 
   // insert adds a row under its encoded key. Returns false if the key already exists
@@ -384,12 +382,18 @@ export class TableStore {
   }
 
   *insertSteps(key: Uint8Array, row: Row): Steps<boolean> {
-    if (this.diskGist !== null) yield* this.restoreGistSteps(this.diskGist);
+    if (this.gist !== null) {
+      const tree = yield* editGistSteps(this.gist, key, false);
+      if (tree === null) return false;
+      const [, stored] = this.weight(key, row);
+      this.stage(key, stored);
+      this.gist = tree;
+      return true;
+    }
     const src = this.leafSrc();
     if ((yield* this.rows.getSteps(key, src)) !== undefined) return false;
     const [weight, stored] = this.weight(key, row);
     yield* this.rows.putSteps(key, row, weight, this.cap, this.writeShape(), src);
-    this.writerGist = null;
     this.stage(key, stored);
     return true;
   }
@@ -421,7 +425,6 @@ export class TableStore {
   *replaceSteps(key: Uint8Array, row: Row): Steps<void> {
     const [weight, stored] = this.weight(key, row);
     yield* this.rows.putSteps(key, row, weight, this.cap, this.writeShape(), this.leafSrc());
-    this.writerGist = null;
     this.stage(key, stored);
   }
 
@@ -432,12 +435,15 @@ export class TableStore {
   }
 
   *removeSteps(key: Uint8Array): Steps<boolean> {
-    if (this.diskGist !== null) yield* this.restoreGistSteps(this.diskGist);
-    const removed = yield* this.rows.deleteSteps(key, this.cap, this.writeShape(), this.leafSrc());
-    if (removed) {
-      this.writerGist = null;
+    if (this.gist !== null) {
+      const tree = yield* editGistSteps(this.gist, key, true);
+      if (tree === null) return false;
       this.unstage(key);
+      this.gist = tree;
+      return true;
     }
+    const removed = yield* this.rows.deleteSteps(key, this.cap, this.writeShape(), this.leafSrc());
+    if (removed) this.unstage(key);
     return removed;
   }
 
@@ -1148,13 +1154,8 @@ export class TableStore {
 
   // count returns the exact nonnegative row count, or null for an index skeleton.
   count(): bigint | null {
+    if (this.gist !== null) return gistEmpty(this.gist) ? 0n : null;
     return this.rows.getCount();
-  }
-
-  // storedBytes is the total on-disk record bytes this store holds — the deterministic,
-  // cross-core-identical footprint measure the temp-table budget sums (spec/design/temp-tables.md §7).
-  storedBytes(): number {
-    return this.rows.residentRecordBytes();
   }
 }
 

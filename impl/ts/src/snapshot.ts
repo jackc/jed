@@ -60,7 +60,7 @@ import {
   storeColType,
 } from "./catalog.ts";
 import type { PrivilegeSet } from "./privileges.ts";
-import { CAT_STORE_KEY, type CatSync } from "./catalog_tree.ts";
+import type { CatSync } from "./catalog_tree.ts";
 import { markKeyColumns, tableKeyLen, type TreeRef } from "./format.ts";
 import type { ColumnStatistics } from "./statistics.ts";
 import type { PendingEvent } from "./notify.ts";
@@ -363,8 +363,6 @@ export class Snapshot {
   // discarded never points its stores at uncommitted page numbers.
   publishGist(roots: Map<string, DiskGist>): void {
     this.gistRoots.clear();
-    // Even an index emptied by this commit must forget the retired candidates.
-    for (const store of this.indexStores.values()) store.gistHints = null;
     for (const [name, tree] of roots) {
       this.gistRoots.set(name, tree.root);
       this.indexStore(name).installDiskGist(tree);
@@ -373,13 +371,13 @@ export class Snapshot {
     }
   }
 
-  // Publish unedited roots directly. A writer rebuilds an edited tree
-  // canonically from the private leaf-key set at statement end (§4.1).
-  rebuildGistTrees(): void {
-    return runSync(this.rebuildGistTreesSteps());
+  // Finish bulk builds and publish the latest path-edited trees for
+  // subsequent statements. The current statement still probes its input.
+  refreshGistTrees(): void {
+    return runSync(this.refreshGistTreesSteps());
   }
 
-  *rebuildGistTreesSteps(): Steps<void> {
+  *refreshGistTreesSteps(): Steps<void> {
     const specs: { nameKey: string; ops: GistOpclass[] }[] = [];
     for (const t of this.tables.values()) {
       for (const idx of t.indexes) {
@@ -397,11 +395,7 @@ export class Snapshot {
     for (const sp of specs) {
       if (shouldCooperate()) yield COOPERATE;
       const store = this.indexStores.get(sp.nameKey);
-      if (store?.diskGist) {
-        this.gistTrees.set(sp.nameKey, store.diskGist);
-        continue;
-      }
-      const tree = store ? yield* store.canonicalGistSteps(sp.ops) : newGistTree();
+      const tree = store ? yield* store.gistTreeSteps(sp.ops, true) : newGistTree(sp.ops);
       this.gistTrees.set(sp.nameKey, tree);
     }
   }
@@ -436,12 +430,10 @@ export class Snapshot {
     return out;
   }
 
-  // rebuildRows copies every record of every table and index store into target (from emptied), each
-  // store in ascending key order with its values fully materialized, so each rebuilt tree is the one
-  // ascending insertion builds under target's layout (encrypted.md §12). Stores go in name byte order,
-  // tables before indexes. stage runs whenever the copied versions pass stageBytes, and once at the
-  // end (after the GiST trees are rebuilt), so the caller can write the dirty pages out and keep memory
-  // bounded. A record the target layout cannot store fails here, before anything is written.
+  // rebuildRows rebuilds B-trees in ascending key order under the target layout and preserves
+  // the shape of GiST trees (encrypted.md §12). Stores go in name byte order, tables before
+  // indexes. stage runs whenever the copied versions pass stageBytes, and once at the end, so
+  // the caller can write the dirty pages out and keep memory bounded.
   rebuildRows(target: Snapshot, stageBytes: number, stage: (s: Snapshot) => void): void {
     for (const index of [false, true]) {
       const sources = index ? this.indexStores : this.stores;
@@ -464,7 +456,7 @@ export class Snapshot {
         });
       }
     }
-    target.rebuildGistTrees();
+    target.refreshGistTrees();
     stage(target);
   }
 
@@ -1328,17 +1320,6 @@ export class Snapshot {
   // is the exact index name.
   indexStore(nameKey: string): TableStore {
     return this.indexStores.get(nameKey)!;
-  }
-
-  // storageBytes is the total on-disk record bytes of every table store + index store in this snapshot
-  // — the temp budget's deterministic footprint measure (spec/design/temp-tables.md §7), summed over
-  // the session temp snapshot. Iteration order does not matter (it is a sum).
-  storageBytes(): number {
-    let total = 0;
-    // The catalog tree is a store too, and is not a table's bytes.
-    for (const [name, st] of this.stores) if (name !== CAT_STORE_KEY) total += st.storedBytes();
-    for (const st of this.indexStores.values()) total += st.storedBytes();
-    return total;
   }
 
   // putIndex registers a new (empty) secondary index on tableKey: insert its definition

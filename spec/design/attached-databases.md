@@ -361,6 +361,11 @@ Kept deliberately narrow, and each consistent with an existing jed deferral:
   index in `reports` ([indexes.md](indexes.md) §2, §10.2) (subject to the
   one-durable-writer rule, §5, and `allow_ddl`, session.md §5.3, which still governs — DDL on an
   attachment is DDL). A persisted definition inside that DDL may not name a *different* database (§7).
+- **Existing GiST indexes.** A file can already contain a GiST index or a
+  GiST-backed exclusion constraint when it is attached. A write through the
+  attachment updates its private tree at each statement boundary, so the next
+  statement checks the current exclusion keys ([gist.md §4.1](gist.md)).
+  The restrictions on creating these objects through an attachment still apply.
 - **No views in or over attachments (v1).** `CREATE VIEW reports.v`, a view body naming
   `reports.t`, and reading a view through an attachment qualifier are `0A000`. An attached file that
   already contains views keeps them intact: `ALTER TABLE reports.t …` is `0A000` while a view in

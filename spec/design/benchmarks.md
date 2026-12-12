@@ -25,13 +25,15 @@ canonical record for the `bench/` subsystem.
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with
 2,000 distinct integer keys and an empty recovery manifest. Each iteration starts
 from a fresh local copy with locking and fsync disabled and the OS cache warm.
-The worker times open, open through the first point lookup, an insert into a
-different table, reopen after that commit, and an indexed update of the highest
-key. Setup, copying, closing, process startup and a final reopen to verify both
-writes are outside the samples. Three warmups precede eleven samples.
+The first copy measures open, open through the first point lookup, an insert into
+a different table, reopen after that commit, and an indexed update of the highest
+key. On a second copy the worker inserts a duplicate of the middle key, reopens
+and deletes the original row. Each mutation includes commit. Setup, copying,
+closing, process startup and the final verification of reopened copies are
+outside the samples. Three warmups precede eleven samples.
 
-The driver checks query results on every iteration, compares final file hashes
-across cores and reads both commit manifest counts. Raw samples and medians go
+The driver checks query results on every iteration, compares both final file hashes
+across cores and reads all four commit manifest counts. Raw samples and medians go
 to `bench/results/gist-<stamp>` or `JED_GIST_RESULTS`. To compare older cores,
 copy the workers and workload into that checkout, set `JED_GIST_ROOT` to its
 path and run the same task. Compare result directories with
@@ -55,11 +57,32 @@ workload at `1772650c8`, with demand paging alone and with page reuse added.
 In every core, each commit had 1,988 manifest entries at baseline and with paging
 alone. Reuse reduced those counts to 2 for the unrelated insert and 13 for the
 indexed update. These are totals for the whole commit, including the catalog.
-Recovery still validates the latest manifest. The first edit after open restores
-the leaf store and rebuilds the canonical tree. The baseline did part of this work
+Recovery still validates the latest manifest. In those versions the first edit
+after open restored the leaf store and rebuilt the canonical tree. The baseline did part of this work
 at open. The isolated edit took 7.4% longer than baseline in Rust and 18.1% longer
 in TypeScript. It took 9.9% less time in Go. Reuse improved the edit over paging
 alone by 35–42% across the three cores.
+
+**Incremental GiST mutation.** A separate run on the same machine compared
+`9ea4e4224` (paging and reuse) with path copying. Median milliseconds per
+mutation, including commit, from the extended workload above:
+
+| Core | Update before | After | Insert before | After | Delete before | After |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Go | 15.697 | 0.224 | 27.199 | 0.460 | 23.775 | 0.443 |
+| Rust | 19.700 | 0.264 | 26.179 | 0.439 | 24.611 | 0.429 |
+| TypeScript | 35.671 | 0.772 | 44.021 | 1.169 | 39.159 | 1.187 |
+
+The update still wrote 13 manifest entries. It avoided reconstructing the
+other leaves. The middle insert fell from 1,012 entries to 14, the delete
+from 1,011 to 13. The unrelated insert still wrote two. Each version produced
+byte-identical files across cores. The table shows the final comparison.
+Earlier runs in both orders gave the same counts and reduced mutation
+times by 96–99%. Control timings varied. In the final run Go reopen rose
+from 0.099 to 0.136 ms and unrelated commits rose from 0.301 to 0.349 ms in
+Go and from 0.646 to 0.782 ms in TypeScript. These results measure point edits with
+selective scalar bounds. Overlap or an opaque host union can make a deletion
+search multiple subtrees ([gist.md §4.1](gist.md)).
 
 **Page-sized AEAD experiment (2026-10-17).** `mise run bench:aead` measures AES-256-GCM and
 ChaCha20-Poly1305 at 4/8/16/64 KiB in isolated benchmark packages across RustCrypto, Go,

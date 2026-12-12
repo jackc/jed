@@ -11,4 +11,8 @@ probe = "SELECT id FROM points WHERE v = 1000"
 unrelated = "INSERT INTO notes VALUES (7)"
 edit = "UPDATE points SET v = 2001 WHERE id = 2000"
 check = "SELECT id FROM notes WHERE id = 7 AND (SELECT id FROM points WHERE v = 2001) = 2000"
-answer = "1000,7"
+# A second copy of the compact image. Insert a duplicate value out of
+# order, reopen and remove its original row by primary key.
+insert = "INSERT INTO points VALUES (2001, 1000)"
+delete = "DELETE FROM points WHERE id = 1000"
+answer = "1000,7,2001"

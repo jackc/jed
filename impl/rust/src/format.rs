@@ -2377,8 +2377,7 @@ impl Snapshot {
             // no value columns, so they encode against an empty `col_types`.
             for idx in &table.indexes {
                 let r = if idx.kind == IndexKind::Gist {
-                    // GiST: the on-disk form is the R-tree (pages 5/6), not the flat leaf store
-                    // (gist.md §4.1). Serialize the canonical tree, allocating from the same counter.
+                    // Preserve the GiST shape, allocating from the same counter (gist.md §4.1).
                     // Each node page streams to the sink as it is encoded, so the image never holds
                     // an index's pages at once (host compaction's bounded memory, api.md §2.6).
                     let mut alloc = || {
@@ -3112,10 +3111,7 @@ impl Snapshot {
                         gist_roots.push((idx.name.clone(), Some(tree.clone())));
                         continue;
                     }
-                    let reuse = store
-                        .gist_hints
-                        .as_ref()
-                        .and_then(|hints| hints.for_commit(target?, &mut kept));
+                    let reuse = target.map(|p| (p, &mut kept));
                     let mut a = || alloc.take();
                     serialize_gist_index(self, table, idx, cap, reuse, &mut a, &mut |p| {
                         // A tree rebuilt from valid leaf keys always fits; an oversized node means
@@ -3161,7 +3157,6 @@ impl Snapshot {
                             r,
                             alloc.next,
                             crate::gist::disk::gist_ops(table, idx),
-                            self.index_store(&idx.name).stored_bytes(),
                         )
                     });
                     gist_roots.push((idx.name.clone(), tree));
@@ -3984,7 +3979,6 @@ impl Engine {
                                 snap.table_by_key(&name).expect("table just loaded"),
                                 idx,
                             ),
-                            0,
                         );
                         // Only an explicit backup/simulation walk inventories pages.
                         if let Some(hook) = at.gist {
@@ -4057,7 +4051,7 @@ impl Engine {
         // Views (v38): structural checks only — the bodies are parsed, never planned (views.md §3).
         install_views(&mut snap, loaded_views)?;
         // Register the statement-visible GiST roots without descending into them.
-        snap.rebuild_gist_trees()?;
+        snap.refresh_gist_trees()?;
         snap.adopt_catalog_tree(tree_cat);
         let mut db = Engine::new();
         db.set_environment(env.clone());
@@ -4778,14 +4772,14 @@ fn read_separators(payload: &[u8], pos: &mut usize, n: usize) -> Result<Vec<Vec<
     Ok(keys)
 }
 
-/// Stream an unchanged disk tree, or build a private writer's canonical
-/// tree from its leaf keys. Both emit children before their parent.
+/// Stream an unchanged disk tree, a writer's path copies or a first fill.
+/// Each emits children before the parent.
 fn serialize_gist_index<A, E>(
     snap: &Snapshot,
     table: &Table,
     idx: &IndexDef,
     cap: Cap,
-    reuse: Option<crate::gist::disk::Reuse<'_>>,
+    reuse: Option<(&Arc<SharedPaging>, &mut HashSet<u32>)>,
     alloc: &mut A,
     emit: &mut E,
 ) -> Result<PageRef>
@@ -4798,7 +4792,7 @@ where
         return tree.copy_to(cap, alloc, emit);
     }
     let ops = crate::gist::disk::gist_ops(table, idx);
-    let tree = istore.canonical_gist(&ops)?;
+    let tree = istore.writer_gist(&ops)?;
     if tree.is_empty() {
         return Ok(PageRef::NONE);
     }

@@ -32,8 +32,7 @@ fn check_gist_load(mode: &str) {
     .unwrap();
     let mut initial = source.session(SessionOptions::default());
     for sql in [
-        "CREATE TABLE t (id i32 PRIMARY KEY, r i32range)",
-        "CREATE INDEX t_r ON t USING gist (r)",
+        "CREATE TABLE t (id i32 PRIMARY KEY, r i32range, EXCLUDE USING gist (r WITH &&))",
         "INSERT INTO t VALUES (1, '[1,5)')",
     ] {
         initial.execute(sql, &[]).unwrap();
@@ -80,6 +79,19 @@ fn check_gist_load(mode: &str) {
     );
     assert!(rows.next().is_none());
     drop(rows);
+    // Attached SELECTs scan the table. Force a GiST probe through the
+    // exclusion constraint to check the private tree between statements.
+    s.execute("BEGIN", &[]).unwrap();
+    s.execute(
+        &format!("UPDATE {name} SET r = '[30,40)' WHERE id = 2"),
+        &[],
+    )
+    .unwrap();
+    s.execute(&format!("INSERT INTO {name} VALUES (3, '[10,20)')"), &[])
+        .unwrap();
+    let conflict = format!("INSERT INTO {name} VALUES (4, '[32,35)')");
+    assert_eq!(s.execute(&conflict, &[]).unwrap_err().code(), "23P01");
+    s.execute("ROLLBACK", &[]).unwrap();
     s.close();
     db.close().unwrap();
     std::fs::remove_file(&path).unwrap();

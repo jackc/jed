@@ -103,21 +103,23 @@ TS.
     split at the **median** (first ⌈n/2⌉ ‖ the rest); recompute each half's `union`. A deterministic
     median split — *not* PG's quadratic heuristic. Fan-out balance is a cost concern, never a
     correctness one (§9).
-  - **node entry order** on disk is `range_total_cmp` order (ties by storage-key for leaves / the
-    subtree's smallest storage key for interiors, §4.1), so a node's bytes are a pure function of its
-    entry *set*.
+  - **Node entry order** is bound order, then storage key for leaves. For equal
+    interior bounds the bulk build uses the minimum storage key in each subtree.
+    A path edit preserves prior slot order (§4.1). Computing a subtree minimum on
+    demand would require reading unchanged branches.
 - **Cross-core byte-identity then holds by construction.** Every core replays the **identical
   mutation sequence** (the corpus / a program issues the same statements in the same order), and
   each tree operation is a pure function of `(current tree, the entry)`, so all three cores walk
   through the identical sequence of trees and serialize identical bytes — the same argument the
   ordered B-tree and GIN already make ([gin.md §8](gin.md)).
 
-**Logical shape and page numbers.** The canonical build (§4.1) inserts entries in
-bound order with ties broken by storage key. This makes the logical tree a function
-of the set of entries. Physical addresses and authentication tags can depend on
-prior commits because an incremental write retains matching pages. Given the same
-initial file, configuration and sequence of operations, all cores make the same
-allocation decisions. A compact image allocates the full tree in post-order.
+**Logical shape and page numbers.** A fresh build takes the entries in canonical
+order. From then on the tree reflects the sequence of index edits. This lets a
+writer change one path without sorting every leaf again. A fixed initial file,
+configuration and statement sequence determine the same bounds, slot order,
+page allocations and probe costs in all three cores. A compact copy preserves
+the logical tree while allocating its pages in post-order. `REINDEX` starts a
+new canonical build and can change tree shape and scan cost.
 
 **This is a structural divergence from PostgreSQL, not a behavioral one.** *Which rows match* a
 query, and *which writes a constraint rejects*, are identical to PG (behavior tracks PG, §1). Only
@@ -165,8 +167,7 @@ column's catalog type.
   row). Ordered by `(range_total_cmp(bound), skey)`.
 - **Interior node (`page_type 6`)** — *N* entries, each
   `bound_len u16 ‖ bound (bound_len B) ‖ child_page u32`, where `bound = encode_range_body(elem,
-  subtree_union)`. Ordered by `range_total_cmp(bound)`, ties by the smallest storage key in the
-  child's subtree (the canonical build's order, below). Unlike a B-tree interior (N+1
+  subtree_union)`. Ordered by bound, with ties as specified below. Unlike a B-tree interior (N+1
   children separated by N keys), a GiST interior carries **N bounds for N children** — this count
   difference is exactly why GiST needs its own page types, not a reuse of `3`.
 
@@ -178,9 +179,9 @@ splits. Every GX1 element bound is fixed-width or small, so a node always fits i
 budget never binds before the fan-out; a bound that would exceed the page payload is `XX001`
 (unreachable at GX1's element set).
 
-**The canonical build (persisted pin, [spec-tiers.md](spec-tiers.md) §4).** Every tree jed builds —
-the persisted tree and a private writer's resident tree — is the one obtained by
-starting from an empty root leaf and inserting the index's leaf entries **one at a time**, in
+**The canonical build ([spec-tiers.md](spec-tiers.md) §4).** A fresh index,
+`REINDEX`, and the first fill of an index empty at statement start use a bulk
+build. Start from an empty root leaf and insert the leaf entries **one at a time**, in
 ascending (bound total order, storage key) order, where the bound total order compares a
 multi-column bound component by component (`range_total_cmp` for a range component, raw key bytes
 for a scalar `=` component, §6). Each insert descends by §3's `penalty` (the child whose union merged
@@ -188,11 +189,37 @@ with the entry has the smallest encoded bound bytes, ties to the lower slot), ap
 re-sorts the node, recomputes the chosen child's union, and splits any node that now holds more than
 `GIST_FANOUT` entries at the median (the first ⌈n/2⌉ stay, the rest move to a new right sibling).
 After each insert a node's entries are in bound total order, leaf ties broken by storage key and
-interior ties by the **smallest storage key in the child's subtree**. This fixes the tree's shape,
-so it fixes the bounds, entries and `page_read` / `gist_descent` a GiST scan charges. The
-fan-out and the build are pins whose value is arbitrary: a larger fan-out or a bulk-loading build
-would serve as well, but a change to either moves the file's bytes and so follows the format-change
-rule.
+interior ties by the **smallest storage key in the child's subtree**. This pins
+the bulk build, including the golden images.
+
+**Incremental mutation.** A statement that starts with a nonempty tree applies
+the ordinary index entry operations in their existing deterministic DML order.
+An unchanged entry generates no move. For an update without a key change, remove
+the old entry and insert the new one for each moved row. For a primary key
+change, remove all moved entries before inserting their replacements. The same
+entry operations implement partial indexes and exclusion constraints.
+
+- **Insert** descends one path by §3's penalty. Insert into the selected leaf in
+  (bound, storage key) order. Reject an exact duplicate there as in the flat
+  store. Each table storage key identifies at most one live entry per index.
+  On overflow split 3/2, keep the left child in its old slot and append its
+  right sibling before sorting. A root split starts with [left, right].
+- **Remove** searches for the exact bound and storage key depth first in slot
+  order. Skip a child if any native component cannot contain the old bound.
+  All range covers contain the empty range. A host component cannot exclude
+  a child here. Its union need not be idempotent and its search operator need
+  not recognize its own leaf keys. Stop at the first exact match. A miss
+  leaves the root untouched and reports no removal to the caller.
+- Drop an empty child. Keep nonempty children at their original depth, including
+  an interior with a single child. Collapse a one-child root repeatedly. An
+  empty tree has no page. A temporary empty state between removals and inserts
+  in the same statement continues to use path edits.
+- On return from either operation, fold each changed child's union over its
+  surviving entries in slot order. Stable-sort the parent's slots by bound,
+  preserving relative order on ties. Apply the same split rule up to the root.
+  The fan-out, minimum count, page codecs and reader invariants stay unchanged.
+  A deletion can search several paths when covers overlap. Only the successful
+  path changes.
 
 **Serialization order (page allocation).** The tree serializes in a canonical **post-order** walk —
 each node's children in entry order before the node itself, the root last. Only nodes
@@ -217,35 +244,29 @@ the index, including pruned branches, is available through
 path. Each metered descent owns a visited set ([memory.md §5](memory.md)).
 The logical visits and candidate order stay independent of residency (§9).
 
-The first edit of a committed tree restores its canonical flat leaf store in the
-private writer. Restoring committed keys stages no writes. A mutating statement
-rebuilds the affected tree in canonical order so later statements see the new
-bounds. Serialization can use that private tree directly while the leaf set
-remains unchanged. Any further edit invalidates that copy. Previous snapshots
-and savepoints retain their own roots. An edit still processes the entire index.
-Full-image copies traverse the tree in post-order
-and remap references and authentication tags for the destination without calling
+A writer copies nodes on the edited path, keeping unchanged children as
+references to the original snapshot. The private tree can contain resident
+nodes and disk references at the same time. A probe through such a tree
+uses the same depth, cover, duplicate-visit and decoding checks as a disk
+probe. A statement still reads its input snapshot for exclusion checks.
+Later statements see the completed edits. Savepoints and pinned readers
+retain their own roots. Staging during a statement uses the writer's current
+keys. Only changes to entries contribute to the pending-write account.
+
+**Page reuse on incremental commits.** A clean subtree on the destination
+pager keeps its root and authentication tag without a read or write during
+ordinary serialization and retirement. A copied node can retain its original
+reference as a comparison candidate. On a split that reference belongs to
+the left part. Newly created nodes have no predecessor.
+
+Decide each changed child before its parent in canonical post-order. Reuse
+the original page and tag only when kind, count and all encoded entries
+match, including child references and tags. This can restore an original
+root when successive edits cancel each other. Otherwise allocate the changed
+node in post-order. No index-wide directory of page candidates is needed.
+Full images, including rekey, compaction and compacted backup, traverse all
+nodes, remapping references and tags for the destination without invoking
 unavailable host routines.
-
-**Page reuse on incremental commits.** An unmodified disk tree on the destination
-pager keeps its root and authentication tag. This takes no node reads or writes
-during ordinary serialization and retirement. The writer can keep individual
-pages when a statement edits a previously committed index, too. Only the private
-store restored for that edit carries the original tree's page references. They
-remain immutable through statement rebuilds and savepoints. A fresh index or
-a full image (including rekey, compaction and compacted backup) starts without
-reuse candidates.
-
-The canonical post-order traversal decides each child before its parent. Within
-the original tree, a leaf's first storage key identifies at most one candidate,
-and an interior's first child page number identifies at most one parent. These
-identities allow an unchanged page to move to a different slot after a split.
-They are only lookup hints. Keep the original page and tag **only** when its
-kind, count and complete encoded entries match, including every child pointer
-and tag. An edited node takes a fresh allocation in post-order. The writer can
-collect candidate references while restoring the private leaf store, without
-retaining old page images. This preserves the canonical split rules, logical
-scan cost and on-disk encoding. Editing still entails a canonical rebuild.
 
 A retained page roots a subtree shared between generations of the same index.
 Two indexes in a single generation cannot retain the same root. Detecting such
@@ -263,7 +284,7 @@ A GiST index on a session-local temporary table ([temp-tables.md](temp-tables.md
 including one backing an `EXCLUDE` constraint, uses the same tree and probe rules.
 The session's **temp** snapshot owns the index. Its committed pages use the temp
 pager and follow the temp domain's spill policy (temp-tables.md §6). Editing the
-index restores a private leaf store and rebuilds the changed tree as in §4.1.
+index uses the same private path copies as in §4.1.
 An `ON COMMIT DELETE ROWS` truncation empties the index before publishing the temp
 snapshot (temp-tables.md §5.1). A rolled-back transaction or savepoint
 restores the temp snapshot, tree included. Nothing persists: a temp domain writes no main-file pages,
@@ -730,10 +751,8 @@ Each is its own vertical slice with a NoREC/oracle obligation ([conformance.md �
 - **General expression, correlated, same-relation, or later-sibling planner query operands** — the
   bare earlier-sibling form has landed (§6.1); broader operands need their own evaluation-order and
   soundness contract.
-- **Quality / perf refinements** — a better (still deterministic) split than median-linear;
-  bulk-load packing for `CREATE INDEX`. An indexed edit still rebuilds the canonical tree
-  (§4.1) even when it writes only a few pages. Updating just the affected paths in the
-  writer is a possible follow-on.
+- **Quality / perf refinements** — improved deterministic child selection,
+  packing for `CREATE INDEX`, and space recovery for sparsely populated subtrees.
 
 ## 12. Slice delivery
 
@@ -741,13 +760,10 @@ GX0 is spec-only and unblocks the rest; GX1 is independently useful (a range ove
 the [ranges.md §10](ranges.md) follow-on) before any constraint exists.
 
 **GX0 + GX1 + GX2 + GX3 have LANDED** across all three cores (Rust/Go/TS) + the Ruby golden reference,
-byte-identical (`rust == go == ts == ruby`). GX1's implementation realizes §3/§4.1 concretely: the GiST
-index's **private writer** form is the flat leaf-key store (the GIN `term ‖ skey` precedent, so all
-insert/update/delete maintenance is reused), with a **resident R-tree** rebuilt **canonically**
-(`build_from_leaf_keys`, content-deterministic) at each mutating statement; the planner gather descends
-the resident or demand-paged tree (`page_read` per node + `gist_descent` per interior). The **on-disk**
-form is the persisted R-tree (pages 5/6, `format_version` 20). The in-memory and on-disk trees are the
-*same* pure function of the row set, and the cross-core round-trip holds. **GX2** generalized the tree
+byte-identical (`rust == go == ts == ruby`). The bulk builder produces the initial tree.
+Writers path-copy subsequent changes (§4.1). A probe descends the resulting tree
+(`page_read` per node and `gist_descent` per interior) on any backing. Pages 5/6
+hold the R-tree itself (`format_version` 20). **GX2** generalized the tree
 core to an opclass seam (the only type-specific part) and added the **scalar `=` opclass** over the
 fixed-width keyables — bounds are `[min, max]` over the order-preserving key encoding, compared as raw
 bytes — reusing the entire tree machinery, maintenance, gather, persistence (no format bump), and cost

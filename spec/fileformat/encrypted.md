@@ -340,12 +340,15 @@ A **rekey** rewrites a file database under a new data key: encrypted for a new c
 encrypted file's DEK, or encrypting a plaintext file — or plaintext, decrypting an encrypted one. It is
 compaction (api.md §2.6) with three differences:
 
-1. **Every tree is rebuilt** under the target layout, since node-preserving compaction cannot carry a
+1. **Every tree is written afresh** under the target layout, since node-preserving compaction cannot carry a
    packed page across a capacity change. Each table's data tree and each B-tree or GIN index tree of
    the result is the tree that **inserting its records in ascending key order into an empty tree**
    produces at the target's `C` and pointer width, every value fully materialized (so its storage —
-   inline, compressed or in an overflow chain — is re-planned at the target capacity); a GiST tree is
-   rebuilt from its leaf keys as always. Catalog entries, row counts, rowid counters, statistics and
+   inline, compressed or in an overflow chain — is re-planned at the target capacity).
+   GiST retains its logical shape, including slot order and opaque host bounds, and
+   rewrites its child pointers and authentication tags in post-order. This preserves
+   probe costs and works even without the original host union routine.
+   Catalog entries, row counts, rowid counters, statistics and
    every other catalog object are kept. The image is then the ordinary from-scratch image of that
    snapshot at `txid + 1`, sealed as §7 says. Its catalog tree needs no rule here: every from-scratch
    image builds its catalog tree by putting the entries in ascending key order into an empty tree
@@ -355,7 +358,7 @@ compaction (api.md §2.6) with three differences:
    plaintext source, the open database's own for an encrypted one), the new 32-byte DEK, `kdf_salt`
    and `wrap_nonce` (a new key block at `generation = 1`), then the image's nonces in seal order. The
    golden `encrypted_rekey_index_table.jed` pins it: a plaintext file holding `encrypted_index_table`'s
-   rows (built in any order), rekeyed at `txid 155`.
+   rows inserted one at a time in descending primary key order, rekeyed at `txid 155`.
 3. **Failure before the rename.** A record or index key the target cannot store (an encrypted page holds
    40 bytes less and its pointers are wider, so `RECORD_MAX` and the key cap fall), or a result whose
    live pages exceed `max_storage_bytes` (`54P06`), fails before the file is replaced.

@@ -24,20 +24,22 @@
 //! planner gather, the exclusion probe) is wired separately and reuses these primitives.
 //!
 //! Determinism (gist.md §3): every operation is a pure function of its inputs, so the identical
-//! mutation sequence every core replays builds the byte-identical tree. Within a node, entries are
-//! ordered canonically (`bound_total_cmp`, ties by storage-key / subtree-min-key), so a node's
-//! bytes are a pure function of its entry set; pages are assigned in a canonical post-order walk.
+//! mutation sequence every core replays builds the byte-identical tree. A bulk build breaks
+//! interior ties by minimum storage key. Path copies retain slot order for equal bounds so
+//! an edit never has to fault untouched children to break a tie.
 
 pub(crate) mod disk;
+mod edit;
 
 use crate::error::{EngineError, Result};
-use crate::format::{DecodeMode, encode_range_body, read_range_body};
+use crate::format::{DecodeMode, PageRef, encode_range_body, read_range_body};
 use crate::host_type::HostGistEntry;
 use crate::range::{range_contains, range_overlaps, range_total_cmp, range_union};
 use crate::sqlstate::SqlState;
 use crate::types::Type;
 use crate::value::{RangeVal, Value};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Maximum entries per GiST node (gist.md §4.1). A pinned cross-core constant: inserting an
@@ -242,7 +244,7 @@ struct LeafEntry {
 #[derive(Clone, Debug)]
 struct ChildEntry {
     bound: Vec<GistBoundKey>,
-    node: Box<GistNode>,
+    node: Link,
 }
 
 /// A GiST tree node — a leaf of row entries or an interior of child entries (each carrying its
@@ -253,13 +255,48 @@ enum GistNode {
     Interior(Vec<ChildEntry>),
 }
 
-/// An operation-deterministic GiST R-tree over one or more columns (each a range or scalar opclass).
+/// An unmodified branch needs only its authenticated page pointer. A private
+/// node may remember the page it replaced for reuse if an edit is reversed.
 #[derive(Clone, Debug)]
+struct Link {
+    page: PageRef,
+    node: Option<Arc<GistNode>>,
+}
+
+impl Link {
+    fn resident(node: GistNode) -> Self {
+        Self {
+            page: PageRef::NONE,
+            node: Some(Arc::new(node)),
+        }
+    }
+
+    fn paged(page: PageRef) -> Self {
+        Self { page, node: None }
+    }
+
+    // For new or path-copied links, and standalone codec tests.
+    fn resident_node(&self) -> &GistNode {
+        self.node
+            .as_deref()
+            .expect("GiST node must already be resident")
+    }
+
+    fn built_mut(&mut self) -> &mut GistNode {
+        Arc::make_mut(
+            self.node
+                .as_mut()
+                .expect("GiST node must already be resident"),
+        )
+    }
+}
+
+/// A private R-tree over freshly built nodes or path copies of a published tree.
+#[derive(Clone)]
 pub struct GistTree {
-    /// The opclasses under which this canonical tree was built.
     pub(crate) ops: Vec<GistOpclass>,
-    root: GistNode,
-    len: usize,
+    root: Link,
+    source: Option<Arc<disk::DiskGist>>,
 }
 
 impl Default for GistTree {
@@ -273,37 +310,32 @@ impl GistTree {
     pub fn new() -> Self {
         GistTree {
             ops: Vec::new(),
-            root: GistNode::Leaf(Vec::new()),
-            len: 0,
+            root: Link::resident(GistNode::Leaf(Vec::new())),
+            source: None,
         }
     }
 
-    /// The number of indexed rows.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        matches!(self.root.node.as_deref(), Some(GistNode::Leaf(v)) if v.is_empty())
     }
 
     /// Insert one row's `(tuple bound, storage key)` into the tree under `ops`.
     fn insert(&mut self, ops: &[GistOpclass], bound: Vec<GistBoundKey>, skey: Vec<u8>) {
-        if let Some(sib) = insert_node(&mut self.root, ops, bound, skey) {
+        if let Some(sib) = insert_node(self.root.built_mut(), ops, bound, skey) {
             // The root split: grow a new interior root over the old root (left) + the sibling.
-            let left = std::mem::replace(&mut self.root, GistNode::Leaf(Vec::new()));
-            let left_bound = node_union(&left);
+            let left =
+                std::mem::replace(&mut self.root, Link::resident(GistNode::Leaf(Vec::new())));
+            let left_bound = node_union(left.resident_node());
             let mut children = vec![
                 ChildEntry {
                     bound: left_bound,
-                    node: Box::new(left),
+                    node: left,
                 },
                 sib,
             ];
             sort_children(&mut children);
-            self.root = GistNode::Interior(children);
+            self.root = Link::resident(GistNode::Interior(children));
         }
-        self.len += 1;
     }
 
     /// Consistent-descent search: every storage key whose row satisfies the per-column query under
@@ -410,9 +442,9 @@ fn insert_node(
         }
         GistNode::Interior(children) => {
             let i = choose_child(children, ops, &bound);
-            let split = insert_node(&mut children[i].node, ops, bound, skey);
+            let split = insert_node(children[i].node.built_mut(), ops, bound, skey);
             // The chosen child's union may have shrunk (after a split below) or grown; recompute it.
-            children[i].bound = node_union(&children[i].node);
+            children[i].bound = node_union(children[i].node.resident_node());
             if let Some(sib) = split {
                 children.push(sib);
             }
@@ -445,7 +477,7 @@ fn split_if_overflow(node: &mut GistNode) -> Option<ChildEntry> {
     let bound = node_union(&right);
     Some(ChildEntry {
         bound,
-        node: Box::new(right),
+        node: Link::resident(right),
     })
 }
 
@@ -476,7 +508,7 @@ fn subtree_min_skey(node: &GistNode) -> Vec<u8> {
             .expect("non-empty leaf"),
         GistNode::Interior(children) => children
             .iter()
-            .map(|c| subtree_min_skey(&c.node))
+            .map(|c| subtree_min_skey(c.node.resident_node()))
             .min()
             .expect("non-empty interior"),
     }
@@ -488,8 +520,9 @@ fn sort_leaf(entries: &mut [LeafEntry]) {
 
 fn sort_children(children: &mut [ChildEntry]) {
     children.sort_by(|a, b| {
-        bound_total_cmp(&a.bound, &b.bound)
-            .then_with(|| subtree_min_skey(&a.node).cmp(&subtree_min_skey(&b.node)))
+        bound_total_cmp(&a.bound, &b.bound).then_with(|| {
+            subtree_min_skey(a.node.resident_node()).cmp(&subtree_min_skey(b.node.resident_node()))
+        })
     });
 }
 
@@ -579,26 +612,28 @@ impl DecodedBound {
     /// Whether this bound contains `inner`, per component (integrity-check.md §3.2): range `@>`
     /// (anything contains `empty`, `empty` contains only `empty`); scalar `[min, max]` bytewise.
     pub(crate) fn contains(&self, inner: &DecodedBound) -> bool {
-        self.0.iter().zip(&inner.0).all(|(a, b)| match (a, b) {
-            (GistBoundKey::Range(a), GistBoundKey::Range(b)) => range_contains(a, b),
-            (
-                GistBoundKey::Scalar { min: a0, max: a1 },
-                GistBoundKey::Scalar { min: b0, max: b1 },
-            ) => a0 <= b0 && b1 <= a1,
-            // A host has no contains method. Check its actual union against the
-            // child page in covers(), and keep all branches during an exact-key lookup.
-            (GistBoundKey::Host(..), GistBoundKey::Host(..)) => true,
-            _ => false,
-        })
+        contains_bound(&self.0, &inner.0)
     }
+}
+
+fn contains_bound(outer: &[GistBoundKey], inner: &[GistBoundKey]) -> bool {
+    outer.iter().zip(inner).all(|(a, b)| match (a, b) {
+        (GistBoundKey::Range(a), GistBoundKey::Range(b)) => range_contains(a, b),
+        (GistBoundKey::Scalar { min: a0, max: a1 }, GistBoundKey::Scalar { min: b0, max: b1 }) => {
+            a0 <= b0 && b1 <= a1
+        }
+        // A host has no contains method. Check its actual union against the
+        // child page in covers(), and keep all branches during an exact-key lookup.
+        (GistBoundKey::Host(..), GistBoundKey::Host(..)) => true,
+        _ => false,
+    })
 }
 
 // ---- on-disk node codec (gist.md §4.1) -------------------------------------------------------
 
 /// One serialized GiST node page: its page number, type (leaf 5 / interior 6), the entry count
 /// (the page header's `item_count`), and the payload bytes that follow the standard 16-byte page
-/// header. Page allocation is post-order (children before parent, the root last) so page numbers
-/// are a deterministic function of the tree. `item_count` is load-bearing: a file page is padded to
+/// header. Allocate changed pages post-order (children before parent, the root last). `item_count` is load-bearing: a file page is padded to
 /// `page_size`, so the loader parses exactly `item_count` entries rather than to the buffer end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GistPage {
@@ -638,7 +673,7 @@ pub(crate) fn serialize_tree_to<A, E>(
     tree: &GistTree,
     ops: &[GistOpclass],
     tag_len: usize,
-    mut reuse: Option<disk::Reuse<'_>>,
+    reuse: Option<(&Arc<crate::paging::SharedPaging>, &mut HashSet<u32>)>,
     alloc: &mut A,
     emit: &mut E,
 ) -> Result<(u32, crate::crypto::Tag)>
@@ -646,73 +681,101 @@ where
     A: FnMut() -> u32,
     E: FnMut(GistPage) -> Result<crate::crypto::Tag>,
 {
-    serialize_node(&tree.root, ops, tag_len, &mut reuse, alloc, emit)
+    let source = tree.source.as_deref();
+    let kept = reuse.and_then(|(paging, kept)| source?.on_pager(paging).then_some(kept));
+    let mut writer = Writer {
+        ops,
+        source,
+        kept,
+        tag_len,
+        seen: HashSet::new(),
+    };
+    let root = writer.serialize(&tree.root, None, 1, alloc, emit)?;
+    Ok((root.page, root.tag))
 }
 
-fn serialize_node<A, E>(
-    node: &GistNode,
-    ops: &[GistOpclass],
+/// Clean subtrees cost no reads during an incremental commit. Only a
+/// copied path can name old candidate pages for byte comparisons. A full
+/// copy visits clean children as well and rewrites addresses and tags.
+struct Writer<'a> {
+    ops: &'a [GistOpclass],
+    source: Option<&'a disk::DiskGist>,
+    kept: Option<&'a mut HashSet<u32>>,
     tag_len: usize,
-    reuse: &mut Option<disk::Reuse<'_>>,
-    alloc: &mut A,
-    emit: &mut E,
-) -> Result<(u32, crate::crypto::Tag)>
-where
-    A: FnMut() -> u32,
-    E: FnMut(GistPage) -> Result<crate::crypto::Tag>,
-{
-    match node {
-        GistNode::Leaf(entries) => {
-            let mut payload = Vec::new();
-            for e in entries {
-                let b = encode_bound(ops, &e.bound);
-                payload.extend_from_slice(&(b.len() as u16).to_be_bytes());
-                payload.extend_from_slice(&b);
-                payload.extend_from_slice(&(e.skey.len() as u16).to_be_bytes());
-                payload.extend_from_slice(&e.skey);
+    seen: HashSet<u32>,
+}
+
+impl Writer<'_> {
+    fn serialize<A, E>(
+        &mut self,
+        link: &Link,
+        parent: Option<&[GistBoundKey]>,
+        depth: usize,
+        alloc: &mut A,
+        emit: &mut E,
+    ) -> Result<PageRef>
+    where
+        A: FnMut() -> u32,
+        E: FnMut(GistPage) -> Result<crate::crypto::Tag>,
+    {
+        if let Some(kept) = &mut self.kept
+            && link.node.is_none()
+        {
+            if !kept.insert(link.page.page) {
+                return Err(corrupt("GiST page retained twice"));
             }
-            if let Some(reuse) = reuse
-                && let Some(page) = reuse.leaf(&entries[0].skey, entries.len(), &payload)?
-            {
-                return Ok((page.page, page.tag));
-            }
-            let page_no = alloc();
-            let tag = emit(GistPage {
-                page_no,
-                page_type: PAGE_GIST_LEAF,
-                item_count: entries.len() as u32,
-                payload,
-            })?;
-            Ok((page_no, tag))
+            return Ok(link.page);
         }
-        GistNode::Interior(children) => {
-            // Children first (post-order), in the node's canonical entry order.
-            let mut child_pages = Vec::with_capacity(children.len());
-            for c in children {
-                child_pages.push(serialize_node(&c.node, ops, tag_len, reuse, alloc, emit)?);
+        let node = link.load(self.source, parent, depth, &mut self.seen)?;
+        let mut payload = Vec::new();
+        let (page_type, count) = match node.as_ref() {
+            GistNode::Leaf(entries) => {
+                for e in entries {
+                    let b = encode_bound(self.ops, &e.bound);
+                    payload.extend_from_slice(&(b.len() as u16).to_be_bytes());
+                    payload.extend_from_slice(&b);
+                    payload.extend_from_slice(&(e.skey.len() as u16).to_be_bytes());
+                    payload.extend_from_slice(&e.skey);
+                }
+                (PAGE_GIST_LEAF, entries.len())
             }
-            let mut payload = Vec::new();
-            for (c, (cp, tag)) in children.iter().zip(child_pages.iter()) {
-                let b = encode_bound(ops, &c.bound);
-                payload.extend_from_slice(&(b.len() as u16).to_be_bytes());
-                payload.extend_from_slice(&b);
-                payload.extend_from_slice(&cp.to_be_bytes());
-                payload.extend_from_slice(&tag[..tag_len]);
+            GistNode::Interior(children) => {
+                for c in children {
+                    let child = self.serialize(&c.node, Some(&c.bound), depth + 1, alloc, emit)?;
+                    let b = encode_bound(self.ops, &c.bound);
+                    payload.extend_from_slice(&(b.len() as u16).to_be_bytes());
+                    payload.extend_from_slice(&b);
+                    payload.extend_from_slice(&child.page.to_be_bytes());
+                    payload.extend_from_slice(&child.tag[..self.tag_len]);
+                }
+                (PAGE_GIST_INTERIOR, children.len())
             }
-            if let Some(reuse) = reuse
-                && let Some(page) = reuse.interior(child_pages[0].0, children.len(), &payload)?
+        };
+        let item_count = count as u32;
+        if let (Some(source), Some(kept)) = (self.source, &mut self.kept)
+            && link.page.page != 0
+        {
+            let raw = crate::format::integrity_read_page(&source.paging, link.page)?;
+            // Entries are self-delimiting. Once the count and bytes agree,
+            // any trailing bytes are padding. Child tags participate too.
+            if raw.page_type == page_type
+                && raw.item_count == item_count
+                && raw.content.starts_with(&payload)
             {
-                return Ok((page.page, page.tag));
+                if !kept.insert(link.page.page) {
+                    return Err(corrupt("GiST page retained twice"));
+                }
+                return Ok(link.page);
             }
-            let page_no = alloc();
-            let tag = emit(GistPage {
-                page_no,
-                page_type: PAGE_GIST_INTERIOR,
-                item_count: children.len() as u32,
-                payload,
-            })?;
-            Ok((page_no, tag))
         }
+        let page = alloc();
+        let tag = emit(GistPage {
+            page_no: page,
+            page_type,
+            item_count,
+            payload,
+        })?;
+        Ok(PageRef { page, tag })
     }
 }
 
@@ -725,19 +788,11 @@ where
     F: Fn(u32) -> Result<GistPage>,
 {
     let root = load_node(ops, root_page, fetch)?;
-    let len = count_rows(&root);
     Ok(GistTree {
         ops: ops.to_vec(),
-        root,
-        len,
+        root: Link::resident(root),
+        source: None,
     })
-}
-
-fn count_rows(node: &GistNode) -> usize {
-    match node {
-        GistNode::Leaf(entries) => entries.len(),
-        GistNode::Interior(children) => children.iter().map(|c| count_rows(&c.node)).sum(),
-    }
 }
 
 fn load_node<F>(ops: &[GistOpclass], page_no: u32, fetch: &F) -> Result<GistNode>
@@ -764,7 +819,7 @@ where
             for _ in 0..p.item_count {
                 let bound = read_framed_bound(ops, buf, &mut pos)?;
                 let child_page = rd_u32(buf, &mut pos)?;
-                let node = Box::new(load_node(ops, child_page, fetch)?);
+                let node = Link::resident(load_node(ops, child_page, fetch)?);
                 children.push(ChildEntry { bound, node });
             }
             Ok(GistNode::Interior(children))
@@ -823,11 +878,7 @@ fn decode_leaf_key(ops: &[GistOpclass], key: &[u8]) -> Result<(Vec<GistBoundKey>
     Ok((bound, key[pos..].to_vec()))
 }
 
-/// Build the persisted R-tree from the index store's leaf keys. The keys are decoded and inserted
-/// in **canonical order** (`bound_total_cmp`, ties by storage key), so the tree is a pure function
-/// of the leaf *set* — content-deterministic, independent of the original mutation order (gist.md
-/// §3; stronger than the operation-determinism the design floor requires, and what makes the
-/// commit-time rebuild and the golden round-trip reproducible).
+/// Initial build for a new index, a reindex or a first fill, in canonical leaf order.
 pub fn build_from_leaf_keys<'a, I>(ops: &[GistOpclass], keys: I) -> Result<GistTree>
 where
     I: IntoIterator<Item = &'a [u8]>,
@@ -845,15 +896,15 @@ where
     Ok(tree)
 }
 
-/// Flatten a tree back to its leaf keys (`leaf_key_multi` per row) — used on load to rebuild the
-/// index store from the persisted R-tree (the in-memory store is the leaf-key PMap; the R-tree is
-/// the on-disk form, gist.md §4.1). Order is irrelevant (the store re-sorts).
+/// Flatten a fully resident tree for standalone codec tests.
+#[cfg(test)]
 pub fn leaf_keys(tree: &GistTree, ops: &[GistOpclass]) -> Vec<Vec<u8>> {
-    let mut out = Vec::with_capacity(tree.len);
-    collect_leaf_keys(&tree.root, ops, &mut out);
+    let mut out = Vec::new();
+    collect_leaf_keys(tree.root.resident_node(), ops, &mut out);
     out
 }
 
+#[cfg(test)]
 fn collect_leaf_keys(node: &GistNode, ops: &[GistOpclass], out: &mut Vec<Vec<u8>>) {
     match node {
         GistNode::Leaf(entries) => {
@@ -865,7 +916,7 @@ fn collect_leaf_keys(node: &GistNode, ops: &[GistOpclass], out: &mut Vec<Vec<u8>
         }
         GistNode::Interior(children) => {
             for c in children {
-                collect_leaf_keys(&c.node, ops, out);
+                collect_leaf_keys(c.node.resident_node(), ops, out);
             }
         }
     }
@@ -1046,7 +1097,7 @@ mod tests {
         let rows: Vec<(i32, i32, u32)> = (0..40).map(|i| (i, i + 3, i as u32)).collect();
         let t = build(&rows);
         // It must have grown past one node.
-        assert!(matches!(t.root, GistNode::Interior(_)));
+        assert!(matches!(t.root.resident_node(), GistNode::Interior(_)));
         for &(qlo, qhi) in &[(0, 1), (5, 9), (20, 25), (37, 50), (100, 200)] {
             let q = r(qlo, qhi);
             for strat in [GistStrategy::Overlaps, GistStrategy::Contains] {
@@ -1083,7 +1134,7 @@ mod tests {
             pages, pages2,
             "serialize is not deterministic across round-trip"
         );
-        assert_eq!(loaded.len(), t.len());
+        assert_eq!(leaf_keys(&loaded, &ops), leaf_keys(&t, &ops));
         // The loaded tree answers searches identically to the original / brute force.
         for &(qlo, qhi) in &[(0, 1), (10, 14), (40, 60), (200, 300)] {
             let q = r(qlo, qhi);
@@ -1137,8 +1188,8 @@ mod tests {
 
     #[test]
     fn build_from_leaf_keys_is_order_independent_and_correct() {
-        // The persisted tree is built from the leaf SET in canonical order, so two different
-        // insertion orders of the same rows produce byte-identical trees (content-determinism).
+        // A bulk build uses the leaf set in canonical order, so two different
+        // input orders of the same rows produce byte-identical initial trees.
         let ops = i32_range_ops();
         let rows: Vec<(i32, i32, u32)> = (0..25)
             .map(|i| (i * 3 % 17, i * 3 % 17 + 4, i as u32))
@@ -1208,7 +1259,7 @@ mod tests {
         // Duplicates (same value, distinct rows) + enough rows to force interior nodes.
         let rows: Vec<(i32, u32)> = (0..40).map(|i| (i % 9, i as u32)).collect();
         let t = scalar_build(&rows);
-        assert!(matches!(t.root, GistNode::Interior(_)));
+        assert!(matches!(t.root.resident_node(), GistNode::Interior(_)));
         for q in [-3, 0, 4, 8, 9, 100] {
             assert_eq!(
                 sorted(scalar_search(&t, q)),
@@ -1322,7 +1373,7 @@ mod tests {
             .map(|i| (i % 5, i % 11, i % 11 + 3, i as u32))
             .collect();
         let t = multi_build(&rows);
-        assert!(matches!(t.root, GistNode::Interior(_)));
+        assert!(matches!(t.root.resident_node(), GistNode::Interior(_)));
         for &(qa, qlo, qhi) in &[(0, 0, 2), (2, 5, 9), (3, 8, 12), (4, 0, 50), (9, 0, 100)] {
             assert_eq!(
                 sorted(multi_search(&t, qa, qlo, qhi)),
@@ -1357,7 +1408,7 @@ mod tests {
                 multi_brute(&rows, qa, qlo, qhi)
             );
         }
-        // `leaf_keys` round-trips the leaf set (used on load to repopulate the index store).
+        // `leaf_keys` round-trips the leaf set.
         assert_eq!(leaf_keys(&loaded, &ops).len(), rows.len());
     }
 }

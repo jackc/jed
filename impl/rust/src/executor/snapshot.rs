@@ -1273,7 +1273,7 @@ impl Snapshot {
         let empty = self.stores[name].tree_root().is_none()
             && index_names
                 .iter()
-                .all(|ix| self.index_stores[ix].tree_root().is_none());
+                .all(|ix| self.index_stores[ix].is_empty());
         if empty {
             return false;
         }
@@ -1334,21 +1334,6 @@ impl Snapshot {
         std::sync::Arc::make_mut(&mut self.index_stores)
             .get_mut(name_key)
             .expect("store exists for a resolved index")
-    }
-
-    /// Total on-disk record bytes of every table store + index store in this snapshot — the temp
-    /// budget's deterministic footprint measure (spec/design/temp-tables.md §7), summed over the
-    /// session temp snapshot. Iteration order does not matter (it is a sum).
-    pub(crate) fn storage_bytes(&self) -> u64 {
-        // The catalog tree is a store too, and is not a table's bytes.
-        let tables: u64 = self
-            .stores
-            .iter()
-            .filter(|(name, _)| name.as_str() != crate::format::CAT_STORE_KEY)
-            .map(|(_, s)| s.stored_bytes())
-            .sum();
-        let indexes: u64 = self.index_stores.values().map(|s| s.stored_bytes()).sum();
-        tables + indexes
     }
 
     /// Register a new (empty) secondary index on `table_key`: insert its definition into the
@@ -1747,8 +1732,8 @@ impl Snapshot {
     pub(crate) fn publish_gist_roots(&mut self, roots: crate::gist::disk::GistRoots) {
         for (name, tree) in roots {
             let Some(tree) = tree else {
-                // An empty tree cannot keep pre-delete page hints alive.
-                self.index_store_mut(&name).gist_hints = None;
+                // An empty tree must drop its previous page candidates.
+                self.index_store_mut(&name).resident_gist = None;
                 continue;
             };
             if self
@@ -1799,9 +1784,9 @@ impl Snapshot {
         out
     }
 
-    /// Copy every record of every table and index store into `target` (from [`emptied`]), each store
-    /// in ascending key order with its values fully materialized, so each rebuilt tree is the one
-    /// ascending insertion builds under `target`'s layout (encrypted.md §12). Stores go in name byte
+    /// Copy stores into `target` (from [`emptied`]). Preserve the shape of GiST trees and rebuild
+    /// other stores by ascending key insertion with values fully materialized under the target
+    /// layout (encrypted.md §12). Stores go in name byte
     /// order, tables before indexes. `stage` runs whenever the copied versions pass `stage_bytes`, and
     /// once at the end, so the caller can write the dirty pages out and keep memory bounded. A record
     /// the target layout cannot store fails here, before anything is written.
@@ -1827,6 +1812,12 @@ impl Snapshot {
                     target.index_store_mut(name).publish_gist(tree.clone());
                     continue;
                 }
+                if let Some(tree) = &source.resident_gist {
+                    target
+                        .index_store_mut(name)
+                        .install_writer_gist(tree.clone());
+                    continue;
+                }
                 source.scan_range(&crate::pmap::KeyBound::unbounded(), &mut |key, row| {
                     let mut row = row.clone();
                     source.resolve_all(&mut row)?;
@@ -1846,13 +1837,13 @@ impl Snapshot {
                 })?;
             }
         }
-        target.rebuild_gist_trees()?;
+        target.refresh_gist_trees()?;
         stage(target)
     }
 
-    /// Retain pristine disk roots. Rebuild only the resident (new or edited)
-    /// trees in canonical leaf-set order for the next statement.
-    pub(crate) fn rebuild_gist_trees(&mut self) -> Result<()> {
+    /// Publish the writer's current root for the next statement. Only a
+    /// freshly populated store needs a canonical bulk build.
+    pub(crate) fn refresh_gist_trees(&mut self) -> Result<()> {
         // Collect (index name key, opclass) for every GiST index, dropping the borrow on
         // `self.tables` before mutating `self.gist_trees`.
         let mut specs: Vec<(String, Vec<crate::gist::GistOpclass>)> = Vec::new();
@@ -1889,16 +1880,17 @@ impl Snapshot {
             }
             let tree = match self.index_stores.get(name_key) {
                 Some(store) => {
-                    let tree = store.canonical_gist(ops)?;
-                    if !store
-                        .resident_gist
-                        .as_ref()
-                        .is_some_and(|old| std::sync::Arc::ptr_eq(old, &tree))
+                    let tree = store.writer_gist(ops)?;
+                    if tree.is_empty()
+                        || !store
+                            .resident_gist
+                            .as_ref()
+                            .is_some_and(|old| std::sync::Arc::ptr_eq(old, &tree))
                     {
                         std::sync::Arc::make_mut(&mut self.index_stores)
                             .get_mut(name_key)
                             .unwrap()
-                            .resident_gist = Some(tree.clone());
+                            .install_writer_gist(tree.clone());
                     }
                     tree
                 }

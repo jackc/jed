@@ -139,9 +139,13 @@ module Sim
     transcripts.flat_map do |core, text|
       text.each_line.filter_map do |line|
         r = JSON.parse(line)
-        next unless checks.include?(r["i"]) && r.fetch("rows", 0).positive?
+        next unless checks.include?(r["i"])
 
-        "#{File.basename(path, '.sim')} [#{core}]: indexed count disagrees with row evaluation at step #{r['i']}"
+        label = "#{File.basename(path, '.sim')} [#{core}]"
+        next "#{label}: invalid GiST probe input at step #{r['i']}" if r["error"] == "22P02"
+        next unless r.fetch("rows", 0).positive?
+
+        "#{label}: indexed count disagrees with row evaluation at step #{r['i']}"
       end
     end
   end

@@ -1343,22 +1343,6 @@ export class PMap {
     return height;
   }
 
-  // residentRecordBytes is the total on-disk record bytes stored in this tree — the sum of every
-  // leaf entry's weight (records live only in leaves, v24). The deterministic, cross-core-identical
-  // measure of a temp table's storage footprint (spec/design/temp-tables.md §7; weight is the
-  // on-disk record_size, byte-identical across cores — §8). The tree is fully resident for a temp
-  // store (temp data never pages), so this never faults; an OnDisk child contributes 0 (defensive —
-  // temp stores have none).
-  residentRecordBytes(): number {
-    const walk = (n: PNode | null): number => {
-      if (n === null) return 0;
-      let here = totalWeight(n);
-      for (const c of n.children) if (c.node !== null) here += walk(c.node);
-      return here;
-    };
-    return walk(this.root);
-  }
-
   // rangeEntries returns the (key, row) pairs whose key lies within the bound, in ascending key order
   // — a bounded in-order traversal that binary-searches each interior node's child window (the
   // children whose separator span can overlap the bound — childWindow) and each leaf's in-bound

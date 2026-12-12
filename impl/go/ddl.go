@@ -3,6 +3,7 @@ package jed
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -378,35 +379,39 @@ func (db *engine) dispatchStmtCached(stmt statement, params []Value, ic *insertS
 		return outcome{}, err
 	}
 	out, err := db.dispatchStmtBodyCached(stmt, params, ic, allowInsertFill)
-	// Keep each GiST index's resident R-tree current: after a statement that mutated the main image,
-	// rebuild it from the (now-updated) leaf store so the next read descends a fresh tree (gist.md
-	// §3/§4.1). A no-op for reads / temp-only writes (mainDirty unset).
+	// Publish the writer's edited GiST roots for the next statement and
+	// run the initial bulk build of any new indexes (gist.md §4.1).
 	if err == nil {
-		if herr := db.rebuildMainGistTreesIfDirty(); herr != nil {
+		if herr := db.refreshGistTreesIfDirty(); herr != nil {
 			return outcome{}, herr
 		}
 	}
 	return out, err
 }
 
-// rebuildMainGistTreesIfDirty refreshes the main working snapshot's resident GiST trees iff the
-// current statement mutated the main image (gist.md §3/§4.1). Gated on mainDirty (set by the
-// statement's own working() writes): a read or a temp-only write leaves it unset, so this is a no-op
-// and never forces a spurious main-image persist (the temp-no-file-write invariant). A temp table's
-// GiST trees live on the session temp snapshot and are refreshed the same way, gated on tempDirty
-// (gist.md §4.2).
-func (db *engine) rebuildMainGistTreesIfDirty() error {
+// Refresh only the domains the transaction has changed. An attached file
+// may already contain GiST indexes even though creating them there is gated.
+func (db *engine) refreshGistTreesIfDirty() error {
 	tx := db.session.tx
 	if tx == nil {
 		return nil
 	}
 	if tx.mainDirty {
-		if err := tx.working.rebuildGistTrees(); err != nil {
+		if err := tx.working.refreshGistTrees(); err != nil {
 			return err
 		}
 	}
 	if tx.tempDirty {
-		return tx.tempWorking.rebuildGistTrees()
+		if err := tx.tempWorking.refreshGistTrees(); err != nil {
+			return err
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(tx.attachDirty)) {
+		if snap := tx.attachWorking[name]; snap != nil {
+			if err := snap.refreshGistTrees(); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -5105,7 +5110,7 @@ func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 	}
 	// GiST narrowings (gist.md §1/§5.2): no uniqueness (express it as EXCLUDE … WITH =, GX3). A
 	// multi-column GiST index takes up to 32 key columns (PostgreSQL's INDEX_MAX_KEYS, 54011), each with
-	// its own opclass. A temp table's GiST index keeps its resident R-tree on the session temp snapshot
+	// its own opclass. A temp table's GiST index keeps its root on the session temp snapshot
 	// (gist.md §4.2).
 	if kind == indexGist {
 		if ci.Unique {

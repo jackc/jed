@@ -963,8 +963,8 @@ func (s *snapshot) writeImage(pageSize uint32, txid uint64, codec *pageCodec, si
 		for _, idx := range s.tables[k].Indexes {
 			var r pageRef
 			if idx.Kind == indexGist {
-				// GiST: the on-disk form is the R-tree (pages 5/6), not the flat leaf store (gist.md
-				// §4.1). Serialize the canonical tree, allocating from the same counter.
+				// Serialize the current GiST hierarchy (pages 5/6, gist.md §4.1),
+				// allocating from the same counter.
 				// Each node page streams to the sink as it is encoded, so the image never holds an
 				// index's pages at once (host compaction's bounded memory, api.md §2.6).
 				root, err := serializeGistIndex(s, s.tables[k], idx, pcap, nil, nil, func() uint32 { p := nextIndex; nextIndex++; return p },
@@ -1055,11 +1055,8 @@ func (b *pageSink) page(index uint32, pageType byte, itemCount uint32, next page
 	return tag, b.sink(index, bytes)
 }
 
-// serializeGistIndex obtains the GiST index's canonical R-tree and serializes it
-// to node pages (spec/design/gist.md §3/§4.1). The on-disk form of a GiST index is the R-tree (page
-// types 5/6), NOT the flat leaf-key B-tree the in-memory index store holds — so the index store is
-// never serialized for a GiST index; this is. The tree is canonical for its leaf set, so
-// its bytes are a pure function of the set — content-deterministic and cross-core identical (§3).
+// serializeGistIndex writes the R-tree directly (gist.md §4.1). A writer's
+// path copies can include untouched, already-persisted child references.
 // alloc hands out page numbers (a counter for the whole image, the free-list allocator for an
 // incremental commit); emit receives each node page, in post-order, once its bytes are final.
 // Returns the root (with its tag in an encrypted file); an empty index emits no page and returns root
@@ -1068,28 +1065,12 @@ func serializeGistIndex(s *snapshot, table *catTable, idx indexDef, pcap pageCap
 	// One opclass per indexed column (gist.md §7): single for a GX1/GX2 index, one per WITH column
 	// for an EXCLUDE backing index. A GiST index is always plain-column (columnOrdinals non-nil).
 	ops := idx.gistOps(table.Columns)
-	tree, err := s.canonicalGistTree(idx.Name, ops)
+	tree, err := s.currentGistTree(idx.Name, ops)
 	if err != nil || tree.isEmpty() {
 		return pageRef{}, err
 	}
-	w := gistPageWriter{ops: ops, tagLen: pcap.tag, alloc: alloc}
-	// Only an incremental commit to this tree's own pager can retain pages.
-	// Full images have no destination pager and staging for a rekey has a
-	// distinct one, even if its page numbers overlap the source's.
-	if paging != nil {
-		if d := tree.root.disk; d != nil && d.source.paging == paging {
-			if kept[d.ref.page] {
-				return pageRef{}, newError(DataCorrupted, "GiST page retained twice")
-			}
-			kept[d.ref.page] = true
-			return d.ref, nil
-		}
-		if r := s.indexStores[idx.Name].gistReuse; r != nil && r.source.paging == paging && sameGistOps(r.source.ops, ops) {
-			w.reuse, w.kept = r, kept
-		}
-	}
-	// Leaf keys are rebuilt from the stored index, so a corrupt key length can grow a node past its
-	// page, which makePage would otherwise truncate: checked before each page is emitted.
+	w := gistPageWriter{ops: ops, tagLen: pcap.tag, alloc: alloc, paging: paging, kept: kept}
+	// Check for overlong keys before makePage can truncate a node.
 	w.emit = func(p gistPage) (pageTag, error) {
 		if len(p.payload) > pcap.c {
 			return noTag, newError(DataCorrupted, "GiST node overflows its page")
@@ -2110,8 +2091,8 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 	if err := installViews(snap, loadedViews); err != nil {
 		return nil, err
 	}
-	// Publish the restored trees, canonically rebuilding any recovered from leaf keys (gist.md §4.1).
-	if err := snap.rebuildGistTrees(); err != nil {
+	// Publish the restored GiST roots without walking their pages (gist.md §4.1).
+	if err := snap.refreshGistTrees(); err != nil {
 		return nil, err
 	}
 	snap.adoptCatalogTree(treeCat)

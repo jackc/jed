@@ -4945,9 +4945,8 @@ export class Engine {
     let changed: boolean;
     try {
       changed = tx.tempWorking.applyOnCommitActions();
-      // A DELETE ROWS truncation empties a GiST index's leaf store; rebuild its resident tree so the
-      // committed temp snapshot descends the emptied tree (gist.md §4.2).
-      if (changed) yield* tx.tempWorking.rebuildGistTreesSteps();
+      // Publish the empty GiST roots after a DELETE ROWS truncation (gist.md §4.2).
+      if (changed) yield* tx.tempWorking.refreshGistTreesSteps();
     } catch (e) {
       this.restoreSessionState(tx);
       throw e;
@@ -5709,11 +5708,17 @@ export class Engine {
     // (materialized-views.md §4).
     this.checkMatviewsPopulated(stmt);
     const out = yield* this.dispatchStmtBodySteps(stmt, params, insertHolder, allowInsertFill);
-    // Rebuild private GiST trees from edited leaf sets and retain unedited
-    // disk roots for the next read. Each domain owns its own trees (§4.1–4.2).
+    // Publish path edits and first fills to later statements in this
+    // transaction. Each domain owns its own trees (§4.1–4.2).
     const tx = this.session.tx;
-    if (tx?.mainDirty) yield* tx.working.rebuildGistTreesSteps();
-    if (tx?.tempDirty) yield* tx.tempWorking.rebuildGistTreesSteps();
+    if (tx?.mainDirty) yield* tx.working.refreshGistTreesSteps();
+    if (tx?.tempDirty) yield* tx.tempWorking.refreshGistTreesSteps();
+    // A file can have a GiST index created before it was attached.
+    if (tx?.attachDirty) {
+      for (const name of [...tx.attachDirty].sort(compareTextC)) {
+        yield* tx.attachWorking!.get(name)!.refreshGistTreesSteps();
+      }
+    }
     return out;
   }
 
@@ -43068,7 +43073,7 @@ function hostGistBody(colType: Type, v: Value & { kind: "host" }): Uint8Array {
 // gistOpclassFor is the opclass for a GiST index over a column of type colType (gist.md §5/§6):
 // range_ops for a range column (its element subtype as a ColType — the codec/comparator key for the
 // R-tree bounds, §4.1), the scalar `=` opclass otherwise (a fixed-width keyable scalar, the CREATE
-// INDEX gate). Computed consistently in gistEntries, the resident-tree rebuild, and the serializer.
+// INDEX gate). Computed consistently in gistEntries, the tree builder, and the serializer.
 export function gistOpclassFor(colType: Type): GistOpclass {
   if (colType.kind === "host" && !layoutGistScalar(colType.layout)) {
     // An unavailable host type keeps its bound codec (u16 len ‖ bytes) through a placeholder opclass

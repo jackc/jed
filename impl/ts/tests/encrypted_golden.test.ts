@@ -149,7 +149,7 @@ test("encrypted_rekey_index_table", () => {
   run(db, "CREATE TABLE t (a i32 PRIMARY KEY, v i64, r i32range)");
   run(db, "CREATE INDEX t_r ON t USING gist (r)");
   run(db, "CREATE INDEX t_v ON t (v)");
-  // Descending, so the plaintext trees differ from the ones the rekey rebuilds.
+  // Rekey rebuilds B-trees in ascending order and preserves the GiST shape from descending inserts.
   for (let a = 150; a >= 1; a--) {
     run(db, `INSERT INTO t VALUES (${a}, ${a * 3}, i32range(${a}, ${a + 5}))`);
   }

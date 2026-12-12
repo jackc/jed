@@ -170,6 +170,7 @@ import {
   type DiskGist,
   type GistOpclass,
   type GistPage,
+  gistEmpty,
   walkDiskGistSteps,
   serializeGistTreeSteps,
 } from "./gist.ts";
@@ -6613,7 +6614,7 @@ export function writeImage(
 
 // Incremental commits can keep clean roots on their original pager.
 // Full copies stream clean nodes in post-order with fresh child pointers.
-// Edited indexes still use the canonical build over their leaf-key set.
+// An edited index serializes only the changed paths on an incremental commit.
 // A synchronous image writer has already prefetched an async source.
 function* serializeGistIndexSteps(
   istore: TableStore,
@@ -6630,29 +6631,9 @@ function* serializeGistIndexSteps(
     sink(p.pageNo, bytes);
     return tag;
   };
-  if (istore.diskGist !== null) {
-    if (reuse && istore.diskGist.paging === reuse.paging) {
-      const root = istore.diskGist.root;
-      if (reuse.kept.has(root.page))
-        throw engineError("data_corrupted", "GiST page retained twice");
-      reuse.kept.add(root.page);
-      return root;
-    }
-    return yield* walkDiskGistSteps(istore.diskGist, {
-      copy: { tagLen: seal.cap.tag, alloc, emit },
-    });
-  }
-  const tree = yield* istore.canonicalGistSteps(ops);
-  if (tree.len === 0) return NO_TREE;
-  const hints = istore.gistHints;
-  return yield* serializeGistTreeSteps(
-    tree,
-    ops,
-    alloc,
-    emit,
-    seal.cap.tag,
-    reuse && hints?.paging === reuse.paging ? { hints, kept: reuse.kept } : undefined,
-  );
+  const tree = yield* istore.gistTreeSteps(ops);
+  if (gistEmpty(tree)) return NO_TREE;
+  return yield* serializeGistTreeSteps(tree, ops, alloc, emit, seal.cap.tag, reuse);
 }
 
 // serializeNode serializes one node and its subtree post-order, emitting each page to sink, and
@@ -8696,7 +8677,7 @@ function* loadAtMetaSteps(
   // Views (v38): structural checks only — the bodies are parsed, never planned (views.md §3).
   installViews(snap, loadedViews);
   // Bind eligible GiST roots to the loaded snapshot without reading their pages.
-  snap.rebuildGistTrees();
+  snap.refreshGistTrees();
   adoptCatalogTree(snap, treeCat);
 
   const db = new Engine(environment);

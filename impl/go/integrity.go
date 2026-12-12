@@ -1661,10 +1661,11 @@ func parseIntegrityGist(pg page, pcap pageCap, ops []gistOpclass) ([]integrityGi
 		} else if it.child, err = readPageRef(payload, &pos, pcap); err != nil {
 			return nil, true, err
 		}
-		if leaf && ops != nil && len(items) > 0 {
+		if ops != nil && len(items) > 0 {
 			prev := items[len(items)-1]
-			if gistLeafCmp(gistLeafEntry{prev.bound, prev.skey}, gistLeafEntry{it.bound, it.skey}) >= 0 {
-				return nil, true, newError(DataCorrupted, "GiST leaf entries are not strictly ordered")
+			cmp := gistTupleCmp(prev.bound, it.bound)
+			if cmp > 0 || (leaf && cmp == 0 && bytes.Compare(prev.skey, it.skey) >= 0) {
+				return nil, true, newError(DataCorrupted, "unordered GiST page entries")
 			}
 		}
 		items = append(items, it)

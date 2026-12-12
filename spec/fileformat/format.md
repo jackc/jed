@@ -3264,10 +3264,13 @@ periodic rebuild. The list's bytes are unchanged; what a commit puts on it is th
   orphans written inside the pending batch, listed by the first commit planned with nothing
   pending). Because the orphans are persisted with the commit that created them, a close or a crash
   leaks none of them. For GiST, reuse the root of an untouched tree. For an edited tree,
-  reuse a node with identical encoded entries in the same index on the same pager, including
-  child references and authentication tags. Allocate only the remaining nodes in post-order
-  ([gist.md §4.1](../design/gist.md)). Full-image writers allocate every node.
-  The writer gets GiST orphan ids by walking replaced paths in the previous snapshot. It retains the manifest chain ids from
+  keep clean child references and compare each copied node to its original page
+  on the same pager. Equal kind, count and encoded entries, including every child
+  reference and tag, permit reuse. Allocate the remaining nodes in post-order
+  ([gist.md §4.1](../design/gist.md)). Full-image writers allocate every node
+  while preserving the tree shape. Editing changes neither the page types nor the
+  encoding of a node. The writer gets GiST orphan ids by walking replaced paths
+  in the previous snapshot. It retains the manifest chain ids from
   the last commit or reads them at open. See
   [incremental-reclaim.md](../design/incremental-reclaim.md).
 

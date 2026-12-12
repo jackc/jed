@@ -917,10 +917,9 @@ impl Engine {
             .temp_working
             .apply_on_commit_actions()
             .and_then(|changed| {
-                // A DELETE ROWS truncation empties a GiST index's leaf store; rebuild its resident
-                // tree so the committed temp snapshot descends the emptied tree (gist.md §4.1).
+                // Publish empty GiST roots after an ON COMMIT DELETE ROWS truncation.
                 if changed {
-                    tx.temp_working.rebuild_gist_trees()?;
+                    tx.temp_working.refresh_gist_trees()?;
                 }
                 Ok(changed)
             }) {

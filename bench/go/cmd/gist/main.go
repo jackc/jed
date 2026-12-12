@@ -23,10 +23,11 @@ func main() {
 	rounds, err := strconv.Atoi(os.Args[2])
 	check(err)
 	probe, unrelated, edit, verify := os.Args[3], os.Args[4], os.Args[5], os.Args[6]
+	insert, remove := os.Args[7], os.Args[8]
 	ctx := context.Background()
 	seed, err := jed.CreateMemory(jed.MemoryOptions{})
 	check(err)
-	for _, sql := range os.Args[7:] {
+	for _, sql := range os.Args[9:] {
 		_, err = seed.Exec(ctx, sql)
 		check(err)
 	}
@@ -70,7 +71,25 @@ func main() {
 		check(err)
 		read(verify)
 		check(db.Close())
+		second := path + ".mutations"
+		check(os.WriteFile(second, image, 0o600))
+		commit := func(sql string) time.Duration {
+			d, err := jed.Open(second, opts)
+			check(err)
+			start := time.Now()
+			_, err = d.Exec(ctx, sql)
+			check(err)
+			took := time.Since(start)
+			check(d.Close())
+			return took
+		}
+		added := commit(insert)
+		deleted := commit(remove)
+		db, err = jed.Open(second, opts)
+		check(err)
+		read(probe)
+		check(db.Close())
 		fmt.Println(opened.Nanoseconds(), elapsed.Nanoseconds(), write.Nanoseconds(), reopen.Nanoseconds(),
-			update.Nanoseconds(), strings.Join(result, ","))
+			update.Nanoseconds(), added.Nanoseconds(), deleted.Nanoseconds(), strings.Join(result, ","))
 	}
 }

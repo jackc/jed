@@ -2,12 +2,13 @@
 import { writeFileSync } from "node:fs";
 import { createMemoryDatabase, openDatabase, render } from "../../../impl/ts/src/tooling.ts";
 
-const [path, rounds, probe, unrelated, edit, verify, ...setup] = process.argv.slice(2);
+const [path, rounds, probe, unrelated, edit, verify, insert, remove, ...setup] =
+  process.argv.slice(2);
 const seed = createMemoryDatabase();
 for (const sql of setup) seed.execute(sql);
 const image = seed.serialize("main");
 seed.close();
-const open = () => openDatabase(path, { skipFsync: true, locking: "none" });
+const open = (source = path) => openDatabase(source, { skipFsync: true, locking: "none" });
 const now = process.hrtime.bigint;
 for (let i = 0; i < Number(rounds); i++) {
   writeFileSync(path, image);
@@ -36,5 +37,20 @@ for (let i = 0; i < Number(rounds); i++) {
   db = open();
   read(verify);
   db.close();
-  console.log([opened, elapsed, write, reopen, update, result.join(",")].join(" "));
+  const second = path + ".mutations";
+  writeFileSync(second, image);
+  const commit = (sql: string) => {
+    const d = open(second);
+    const start = now();
+    d.execute(sql);
+    const duration = now() - start;
+    d.close();
+    return duration;
+  };
+  const added = commit(insert);
+  const deleted = commit(remove);
+  db = open(second);
+  read(probe);
+  db.close();
+  console.log([opened, elapsed, write, reopen, update, added, deleted, result.join(",")].join(" "));
 }

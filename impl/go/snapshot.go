@@ -101,7 +101,7 @@ type snapshot struct {
 	defaultCollation string
 	// gistTrees is the statement-visible GiST hierarchy by exact index name. During
 	// a write, the working index store maintains the next tree privately. At the
-	// statement boundary it is published here alongside the updated leaf set.
+	// statement boundary the new root is published here.
 	// Snapshot clones share immutable nodes and disk roots.
 	gistTrees map[string]*gistTree
 	// storePaging is this snapshot's domain paging context — the pager a store created IN-SESSION
@@ -1511,22 +1511,6 @@ func (s *snapshot) hasUnpopulatedMatview() bool {
 // the exact index name.
 func (s *snapshot) indexStore(nameKey string) *tableStore { return s.indexStores[nameKey] }
 
-// storageBytes is the total on-disk record bytes of every table store + index store in this snapshot
-// — the temp budget's deterministic footprint measure (spec/design/temp-tables.md §7), summed over
-// the session temp snapshot. Iteration order does not matter (it is a sum).
-func (s *snapshot) storageBytes() uint64 {
-	var total uint64
-	for name, st := range s.stores {
-		if name != catStoreKey {
-			total += st.storedBytes()
-		}
-	}
-	for _, st := range s.indexStores {
-		total += st.storedBytes()
-	}
-	return total
-}
-
 // putIndex registers a new (empty) secondary index on tableKey: insert its definition
 // into the table's Indexes in ascending name byte order (the catalog/planner order —
 // spec/design/indexes.md §6) and create its zero-column store. The Table struct is
@@ -1839,7 +1823,7 @@ func (s *snapshot) rebuildRows(target *snapshot, stageBytes int64, stage func(*s
 		sort.Strings(names)
 		for _, name := range names {
 			source, dest := from[name], to[name]
-			if index && source.gist != nil && source.gist.root.disk != nil {
+			if index && source.gist != nil {
 				// The staging writer streams GiST nodes into its own pager.
 				// Keeping the source tree here also preserves interior bounds
 				// whose host union callback is absent during a rekey.
@@ -1866,14 +1850,15 @@ func (s *snapshot) rebuildRows(target *snapshot, stageBytes int64, stage func(*s
 			}
 		}
 	}
-	if err := target.rebuildGistTrees(); err != nil {
+	if err := target.refreshGistTrees(); err != nil {
 		return err
 	}
 	return stage(target)
 }
 
-// rebuildGistTrees refreshes the resident trees of changed indexes and drops obsolete ones.
-func (s *snapshot) rebuildGistTrees() error {
+// refreshGistTrees installs the statement's edited roots, builds any fresh
+// indexes and drops obsolete ones.
+func (s *snapshot) refreshGistTrees() error {
 	type spec struct {
 		nameKey string
 		ops     []gistOpclass
@@ -1904,23 +1889,26 @@ func (s *snapshot) rebuildGistTrees() error {
 		}
 	}
 	for _, sp := range specs {
-		tree, err := s.canonicalGistTree(sp.nameKey, sp.ops)
+		tree, err := s.currentGistTree(sp.nameKey, sp.ops)
 		if err != nil {
 			return err
 		}
 		s.gistTrees[sp.nameKey] = tree
 		if store := s.indexStores[sp.nameKey]; store != nil {
-			store.gist = tree
+			store.installGist(tree)
 		}
 	}
 	return nil
 }
 
-// canonicalGistTree returns the tree for this leaf set and opclasses. It also serves
-// serializers that encounter a fresh store during staging or an unavailable host opclass.
-func (s *snapshot) canonicalGistTree(name string, ops []gistOpclass) (*gistTree, error) {
+// currentGistTree returns the store's latest root. A fresh index may still
+// need its initial build, including during staging before statement end.
+func (s *snapshot) currentGistTree(name string, ops []gistOpclass) (*gistTree, error) {
 	store := s.indexStores[name]
-	if store != nil && store.gist != nil && sameGistOps(store.gist.ops, ops) {
+	if store != nil && store.gist != nil {
+		if !sameGistOps(store.gist.ops, ops) {
+			return nil, newError(DataCorrupted, "GiST operator class changed without rebuilding the index")
+		}
 		return store.gist, nil
 	}
 	return buildGistFromStore(ops, store)

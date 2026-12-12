@@ -136,9 +136,6 @@ func TestGistDiskVisitedPageBudget(t *testing.T) {
 	}
 	db, _ := openCountingGistImage(t, img, goldenPageSize, goldenEnv())
 	store := db.readSnap().indexStore("t_r_gist").clone()
-	if err := store.restoreCanonicalGistStore(); err != nil {
-		t.Fatal(err)
-	}
 	disk := db.readSnap().gistTreeFor("t_r_gist")
 	resident, err := buildGistFromStore(disk.ops, store)
 	if err != nil {
