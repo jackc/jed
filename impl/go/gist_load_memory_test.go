@@ -68,7 +68,8 @@ func TestGistCommittedLoadHasNoPendingWrites(t *testing.T) {
 			if !errors.As(err, &engine) || engine.Code() != "54P05" {
 				t.Fatalf("fresh write: %v", err)
 			}
-			s.SetMaxQueryMemoryBytes(4096)
+			// One active GiST leaf and one visited entry, with no inherited balance.
+			s.SetMaxQueryMemoryBytes(8176 + 36)
 			if _, err := s.Exec(ctx, "INSERT INTO "+name+" VALUES (2, '[10,20)')"); err != nil {
 				t.Fatal(err)
 			}

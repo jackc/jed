@@ -1470,12 +1470,12 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 	for k, def := range table.Indexes {
 		istore := db.writeIndexStoreScoped(m.DB, table.Name, def.Name)
 		for _, ek := range removes[k] {
-			if _, err := indexEntryRemove(istore, def.Kind, ek.key, ek.skeyLen); err != nil {
+			if _, err := indexEntryRemove(istore, def.Kind, ek.key, ek.skeyLen, meter); err != nil {
 				return outcome{}, err
 			}
 		}
 		for _, ek := range adds[k] {
-			inserted, err := indexEntryInsert(istore, def.Kind, ek.key, ek.skeyLen)
+			inserted, err := indexEntryInsert(istore, def.Kind, ek.key, ek.skeyLen, meter)
 			if err != nil {
 				return outcome{}, err
 			}

@@ -9,7 +9,7 @@ fn main() -> jed::Result<()> {
     //                       flood of cheap queries can't burn unbounded CPU. It aborts 54P02.
     let mut untrusted = db.session(SessionOptions {
         max_scalar_bytes: 8 * 1024 * 1024, // covered scalar allocations; not total heap
-        max_query_memory_bytes: 64 * 1024 * 1024, // rows held at once (54P05); not total heap
+        max_query_memory_bytes: 64 * 1024 * 1024, // rows and scratch, including GiST edit paths (54P05)
         max_cost: 10_000,
         lifetime_max_cost: 3, // tiny, for illustration
         ..SessionOptions::default()

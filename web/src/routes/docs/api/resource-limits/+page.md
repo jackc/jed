@@ -106,6 +106,13 @@ SQL opts in. Set it through session options or `set_max_query_memory_bytes(bytes
 non-positive values restore unlimited. A statement that would exceed it fails with **`54P05`**;
 exact equality is allowed.
 
+Updating a GiST index can visit several branches to find one old entry. Each
+node visited costs one unit, plus one for an interior node. The query budget
+covers the visited set (36 bytes per node) and one page payload per level of
+the active edit path. jed releases the path as it returns and the set when the
+search ends. These charges apply even if the pages are already in memory.
+Reaching a cost ceiling or exceeding the memory limit aborts the whole statement.
+
 The budget counts **logical bytes** from a fixed schedule — 32 bytes per row, per value, and per
 hash-table entry, plus the UTF-8 length of text, the length of bytea, and similar payloads — not
 the runtime's actual allocations. That makes the limit deterministic: the same query aborts at the same row on every
@@ -190,11 +197,10 @@ The budget bounds the cached pages, with two qualifications:
 - **Pages in use stay alive.** An evicted page is not freed while a query or open cursor is still
   reading it: at most one root-to-leaf path per running query, plus each open cursor's current page.
   So the cache can briefly hold a few pages over its budget with many concurrent readers.
-- **Some structures are not in the cache.** The interior pages of every table and index tree stay in
-  memory. They are a small fraction of a tree's pages, since each one routes to many leaves. The
-  index tree of a GiST index also stays in memory, and grows with the number of indexed rows. `cache_bytes` does not bound these. They are
-  part of the pages `max_storage_bytes` counts, so it bounds them indirectly on both kinds of
-  database.
+- **Some structures are outside the cache.** B-tree interior pages stay in memory.
+  File-backed GiST indexes load nodes on demand. Writers retain private copies
+  of changed paths until publication. The cache budget does not cover those
+  copies or the workspace for building a new index.
 
 An in-memory database ignores `cache_bytes`: all of its pages stay in memory, and `max_storage_bytes`
 is the limit for them.

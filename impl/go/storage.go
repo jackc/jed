@@ -317,9 +317,6 @@ func stagedOf(entry storedRow) int64 {
 // (primary-key uniqueness); the caller decides how to surface that. May fault the target leaf through
 // the buffer pool (an I/O error then propagates).
 func (s *tableStore) Insert(key []byte, row storedRow) (bool, error) {
-	if s.gist != nil {
-		return s.editGist(key, true)
-	}
 	src := s.leafSrc()
 	if _, ok, err := s.rows.Get(key, src); err != nil {
 		return false, err
@@ -371,9 +368,6 @@ func (s *tableStore) Replace(key []byte, row storedRow) error {
 // Remove deletes the row at key (DELETE). Returns whether a row was present. May fault leaves the
 // delete descends into / rebalances against.
 func (s *tableStore) Remove(key []byte) (bool, error) {
-	if s.gist != nil {
-		return s.editGist(key, false)
-	}
 	ok, err := s.rows.Delete(key, s.cap, s.writeShape(), s.leafSrc())
 	if err != nil || !ok {
 		return ok, err

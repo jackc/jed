@@ -49,7 +49,8 @@ for (const mode of ["deserialize", "attach"]) {
           () => s.execute(insert),
           (e: unknown) => e instanceof EngineError && e.code() === "54P05",
         );
-        s.setMaxQueryMemoryBytes(4096n);
+        // One active GiST leaf and one visited entry, with no inherited balance.
+        s.setMaxQueryMemoryBytes(8176n + 36n);
         s.execute(insert);
         s.setMaxQueryMemoryBytes(1n);
         s.execute(`DELETE FROM ${name} WHERE id = 99`);

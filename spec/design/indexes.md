@@ -214,7 +214,8 @@ fail* (overflow `22003`, division by zero `22012`, a domain error), and computin
 row's entry keys in phase 1 means such a failure aborts the statement **before any write**,
 so all-or-nothing atomicity is preserved exactly as for CHECK. Because an index expression
 is immutable (a deterministic function of the row, §1), a key that computed successfully in
-phase 1 recomputes identically, so phase 2's tree edits still cannot fail:
+phase 1 recomputes identically. Storage or resource failures during phase 2 (including
+[GiST edit traversal](gist.md)) still abort the statement.
 
 - **INSERT** (both forms): after a row is stored, insert its entry into every index of
   the table.
@@ -242,11 +243,9 @@ phase 1 recomputes identically, so phase 2's tree edits still cannot fail:
   sibling"), which holds such an index near 84% full instead of the two-thirds that splitting
   alone gives.
 
-Maintenance work is **unmetered** (like sort and the commit itself — cost.md §3 "What is
-NOT metered"); the *scan* side of CREATE INDEX is metered. **Expression-key evaluation is
-part of that unmetered maintenance work** — an INSERT/UPDATE/DELETE into an
-expression-indexed table accrues exactly the cost of the same statement into a
-plain-indexed one (the eval runs against an unmetered meter). The one place expression keys
+B-tree maintenance and expression-key evaluation are unmetered. An incremental
+GiST edit charges for the nodes visited, even when computing the key is free
+([gist.md §4.1](gist.md)). The one place expression inputs directly
 touch metered cost is the **CREATE INDEX build scan**: its touched-column set is the
 columns the expressions *reference* (not the fixed-width indexed columns of a plain index),
 so if a referenced value is a spilled/compressed large value the build charges its
@@ -543,7 +542,7 @@ value enters the probe exactly like a column value. Enforcement:
   duplicate traps `23505` and creates nothing.
 
 **Cost.** Uniqueness probes are **unmetered** validation work, like the primary-key
-duplicate check and the index maintenance itself ([cost.md §3](cost.md) "What is NOT
+duplicate check and B-tree maintenance ([cost.md §3](cost.md) "What is NOT
 metered") — an INSERT into a uniquely-indexed table accrues the same cost as into a
 plainly-indexed one. The `CREATE UNIQUE INDEX` build charges exactly the plain build's
 scan (§5); its verification adds nothing.

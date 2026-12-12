@@ -5995,7 +5995,7 @@ pub(crate) fn resolved_to_key_type(rt: &ResolvedType) -> Option<Type> {
 
 /// One key element's value + encoding type + collation for a row: the column value (a column key)
 /// or the evaluated expression (an expression key — unmetered, `env` for the immutable eval).
-/// Index maintenance is unmetered (cost.md §3), so a throwaway [`Meter`] absorbs the eval charge.
+/// Index key evaluation is unmetered (cost.md §3), so a throwaway [`Meter`] absorbs the eval charge.
 /// The **bare** order-preserving key bytes for one index-key slot (a column ordinal or an
 /// expression key) of `row`, or `None` when the slot value is SQL-NULL (the caller writes the §2.2
 /// tag: `0x01` NULL for an entry key, or short-circuits to `None` for a uniqueness prefix). A column
@@ -6692,12 +6692,13 @@ pub(crate) fn index_entry_insert(
     kind: IndexKind,
     entry: Vec<u8>,
     skey_len: usize,
+    meter: &mut Meter,
 ) -> Result<bool> {
     if kind == IndexKind::Gin {
         let split = entry.len() - skey_len;
         crate::gin_runs::gin_insert(istore, &entry[..split], &entry[split..])
     } else {
-        istore.insert(entry, Vec::new())
+        istore.insert_index_entry(entry, meter)
     }
 }
 
@@ -6753,12 +6754,13 @@ pub(crate) fn index_entry_remove(
     kind: IndexKind,
     entry: &[u8],
     skey_len: usize,
+    meter: &mut Meter,
 ) -> Result<bool> {
     if kind == IndexKind::Gin {
         let split = entry.len() - skey_len;
         crate::gin_runs::gin_remove(istore, &entry[..split], &entry[split..])
     } else {
-        istore.remove(entry)
+        istore.remove_index_entry(entry, meter)
     }
 }
 

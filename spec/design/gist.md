@@ -226,6 +226,31 @@ entry operations implement partial indexes and exclusion constraints.
   A deletion can search several paths when covers overlap. Only the successful
   path changes.
 
+**Edit accounting.** Unlike a fixed amount of bookkeeping per entry, finding
+one old key in overlapping or opaque subtrees can visit the whole tree. Apply
+the following schedule to every incremental entry operation above, including
+those in a temporary index, an upsert or a `MERGE`. The access path that found
+the table row is immaterial. The initial bulk build retains its own schedule.
+An unchanged entry or an index with no applicable key starts no descent.
+
+1. On entry to each node, charge `page_read` and check the statement limits.
+   Reserve one page payload (`C` for that store) for the active frame, then
+   `ENTRY + 4` for the visited set before loading the node. Charge resident
+   nodes, including private copies and a temporarily empty root leaf, exactly
+   like disk nodes.
+2. For an interior node, charge `gist_descent` and check the limits before
+   considering its children. This covers all four slots, including containment
+   and penalty checks. A skipped child, a new sibling and a new split root cost
+   no visit. A miss pays for every node examined.
+3. Release the payload on return from each node. Release the whole visited
+   set when that entry's search ends. Root collapse starts a fresh set since a
+   surviving child may already have been searched. Visit each promoted child
+   once, including the last one, releasing its payload before visiting the next.
+   Do not revisit the just-edited root.
+4. Release scratch on all exits. Failure discards the statement's private
+   changes under ordinary statement and transaction rollback rules. Neither
+   this charge nor a faulted page adds a staged index entry.
+
 **Serialization order (page allocation).** The tree serializes in a canonical **post-order** walk —
 each node's children in entry order before the node itself, the root last. Only nodes
 that need new pages consume allocations during an incremental commit.
@@ -735,12 +760,12 @@ version byte + the zero count. Golden: `gist_exclude_table.jed` (`rust == go == 
 
 ## 9. Cost
 
-A new **`gist_descent`** cost unit (per interior node visited during a consistent-descent), beside
-the existing `page_read` per node ([cost.md §3](cost.md)). The always-recheck residual
+Search and incremental edits charge `page_read` per visited node and `gist_descent`
+per visited interior ([cost.md §3](cost.md), §4.1 above). The always-recheck residual
 `operator_eval` is metered as today. `CREATE INDEX … USING gist` charges its build scan (`page_read`
 × the table node count + `storage_row_read` per row + the bounding-key `operator_eval`s); an empty
 table charges 0. `DROP INDEX` charges 0. Cost is cross-core identical (§3) and pinned by `# cost:`
-corpus directives when GX1 lands.
+corpus directives.
 
 ## 10. Divergences from PostgreSQL (documented per CLAUDE.md §1)
 

@@ -188,6 +188,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] Probe a single host GiST key from earlier relations in a join ([gist.md §6.1](spec/design/gist.md)).
   - [x] Bind host function predicates to GiST keys by overload and argument ([host-types.md §7.2.1](spec/design/host-types.md)).
   - [x] Select a named host operator class per GiST key in indexes and exclusions ([host-types.md §7.3](spec/design/host-types.md)).
+  - [x] Meter incremental GiST traversals and bound their working memory ([gist.md §4.1](spec/design/gist.md)).
   - [x] Incremental GiST insertion, deletion and update with immutable paths ([gist.md §4.1](spec/design/gist.md)).
   - [x] Reuse unchanged GiST roots and pages across commits ([gist.md §4.1](spec/design/gist.md)).
   - [x] Demand-paged GiST reads, including exclusion probes. See [gist.md §4.1](spec/design/gist.md).

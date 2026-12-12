@@ -2565,7 +2565,7 @@ func (db *engine) executeInsertValuesPlan(ins *insert, bound []Value, ctx cteCtx
 // 42804). The storage key is computed and checked for a duplicate (23505 — within this batch via
 // seenKeys AND against the store) BEFORE any row is written; only once every row validates are
 // they all inserted (phase 2), allocating a fresh monotonic rowid in row order for a no-PK table.
-// All-or-nothing: a failure leaves the store untouched and burns no rowids.
+// A failure during staging discards the private changes, including rowid allocations.
 //
 // returning is the resolved RETURNING projection (grammar.md §32), evaluated over the
 // validated rows after every check passes and BEFORE phase 2 writes — so its subqueries
@@ -2799,12 +2799,11 @@ func (db *engine) insertRows(table *catTable, store *tableStore, dbScope *string
 		}
 	}
 
-	// Phase 2 — every row validated, so each insert is guaranteed to succeed. A synthetic
+	// Phase 2 — stage the validated rows, then their index entries. A synthetic
 	// rowid is allocated here, in row order, so a failed validation pass burns none
 	// (spec/fileformat/format.md, spec/design/grammar.md §12). Append the final storage key to
 	// each phase-1 entry prefix (byte-identical to building the entry with the key directly —
-	// indexes.md §3/§4), then write the entries after the rows (an index write cannot fail, so
-	// all-or-nothing is unchanged).
+	// indexes.md §3/§4). A GiST edit can exhaust the statement budget during staging.
 	indexInserts := make([][]indexEntry, len(table.Indexes))
 	for _, pr := range prepared {
 		key := pr.key
@@ -2833,7 +2832,7 @@ func (db *engine) insertRows(table *catTable, store *tableStore, dbScope *string
 	for k, def := range table.Indexes {
 		istore := db.writeIndexStoreScoped(dbScope, table.Name, def.Name)
 		for _, ek := range indexInserts[k] {
-			inserted, err := indexEntryInsert(istore, def.Kind, ek.key, ek.skeyLen)
+			inserted, err := indexEntryInsert(istore, def.Kind, ek.key, ek.skeyLen, meter)
 			if err != nil {
 				return nil, err
 			}
@@ -3000,7 +2999,7 @@ func (db *engine) insertOne(table *catTable, store *tableStore, dbScope *string,
 	for i, def := range table.Indexes {
 		istore := db.writeIndexStoreScoped(dbScope, table.Name, def.Name)
 		for _, entry := range indexEntries[i] {
-			inserted, err := indexEntryInsert(istore, def.Kind, entry, len(key))
+			inserted, err := indexEntryInsert(istore, def.Kind, entry, len(key), meter)
 			if err != nil {
 				return nil, err
 			}
@@ -4243,14 +4242,14 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 		if rekeyed {
 			for _, mv := range indexMoves[k] {
 				for _, oldEk := range mv.removals {
-					if _, err := indexEntryRemove(istore, def.Kind, oldEk, mv.oldLen); err != nil {
+					if _, err := indexEntryRemove(istore, def.Kind, oldEk, mv.oldLen, meter); err != nil {
 						return 0, nil, err
 					}
 				}
 			}
 		}
 		for _, ek := range indexAdds[k] {
-			inserted, err := indexEntryInsert(istore, def.Kind, ek.key, ek.skeyLen)
+			inserted, err := indexEntryInsert(istore, def.Kind, ek.key, ek.skeyLen, meter)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -4261,13 +4260,13 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 		for _, mv := range indexMoves[k] {
 			if !rekeyed {
 				for _, oldEk := range mv.removals {
-					if _, err := indexEntryRemove(istore, def.Kind, oldEk, mv.oldLen); err != nil {
+					if _, err := indexEntryRemove(istore, def.Kind, oldEk, mv.oldLen, meter); err != nil {
 						return 0, nil, err
 					}
 				}
 			}
 			for _, newEk := range mv.insertions {
-				inserted, err := indexEntryInsert(istore, def.Kind, newEk, mv.newLen)
+				inserted, err := indexEntryInsert(istore, def.Kind, newEk, mv.newLen, meter)
 				if err != nil {
 					return 0, nil, err
 				}
@@ -5009,9 +5008,8 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 			}
 		}
 	}
-	// Phase 2: remove the rows, then their secondary-index entries (indexes.md §4 —
-	// unmetered write work; an index removal cannot fail). Writes land in working (writeStore), even
-	// when the scan above read the pin.
+	// Phase 2: remove the rows, then their secondary-index entries (indexes.md §4).
+	// Writes land in working (writeStore), even when the scan above read the pin.
 	for _, m := range matched {
 		if _, err := writeStore.Remove(m.key); err != nil {
 			return outcome{}, err
@@ -5020,7 +5018,7 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 	for k, def := range table.Indexes {
 		istore := db.writeIndexStoreScoped(del.DB, table.Name, def.Name)
 		for _, ek := range toRemove[k] {
-			if _, err := indexEntryRemove(istore, def.Kind, ek.key, ek.skeyLen); err != nil {
+			if _, err := indexEntryRemove(istore, def.Kind, ek.key, ek.skeyLen, meter); err != nil {
 				return outcome{}, err
 			}
 		}
@@ -5803,8 +5801,8 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 		}
 	}
 
-	// Phase 2: write the validated rows, then move the changed index entries (unmetered write
-	// work). Writes land in working (writeStore), even when the scan above read the pin. A non-PK
+	// Phase 2: write the validated rows, then move the changed index entries.
+	// Writes land in working (writeStore), even when the scan above read the pin. A non-PK
 	// UPDATE replaces each row in place (the fast path). A re-keying UPDATE vacates every OLD key
 	// first and then places each row at its NEW key — a two-pass so a chain or swap of keys among
 	// the updated rows never transiently collides (the end state is collision-free, validated
@@ -5832,14 +5830,14 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			istore := db.writeIndexStoreScoped(upd.DB, table.Name, def.Name)
 			for _, mv := range indexMoves[k] {
 				for _, oldEk := range mv.removals {
-					if _, err := indexEntryRemove(istore, def.Kind, oldEk, mv.oldLen); err != nil {
+					if _, err := indexEntryRemove(istore, def.Kind, oldEk, mv.oldLen, meter); err != nil {
 						return outcome{}, err
 					}
 				}
 			}
 			for _, mv := range indexMoves[k] {
 				for _, newEk := range mv.insertions {
-					inserted, err := indexEntryInsert(istore, def.Kind, newEk, mv.newLen)
+					inserted, err := indexEntryInsert(istore, def.Kind, newEk, mv.newLen, meter)
 					if err != nil {
 						return outcome{}, err
 					}
@@ -5860,12 +5858,12 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			istore := db.writeIndexStoreScoped(upd.DB, table.Name, def.Name)
 			for _, mv := range indexMoves[k] {
 				for _, oldEk := range mv.removals {
-					if _, err := indexEntryRemove(istore, def.Kind, oldEk, mv.oldLen); err != nil {
+					if _, err := indexEntryRemove(istore, def.Kind, oldEk, mv.oldLen, meter); err != nil {
 						return outcome{}, err
 					}
 				}
 				for _, newEk := range mv.insertions {
-					inserted, err := indexEntryInsert(istore, def.Kind, newEk, mv.newLen)
+					inserted, err := indexEntryInsert(istore, def.Kind, newEk, mv.newLen, meter)
 					if err != nil {
 						return outcome{}, err
 					}

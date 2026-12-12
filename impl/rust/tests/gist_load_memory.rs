@@ -64,7 +64,8 @@ fn check_gist_load(mode: &str) {
         .unwrap();
     let insert = format!("INSERT INTO {name} VALUES (2, '[10,20)')");
     assert_eq!(s.execute(&insert, &[]).unwrap_err().code(), "54P05");
-    s.set_max_query_memory_bytes(4096);
+    // One active GiST leaf and one visited entry, with no inherited balance.
+    s.set_max_query_memory_bytes(8176 + 36);
     s.execute(&insert, &[]).unwrap();
     s.set_max_query_memory_bytes(1);
     s.execute(&format!("DELETE FROM {name} WHERE id = 99"), &[])
@@ -81,6 +82,8 @@ fn check_gist_load(mode: &str) {
     drop(rows);
     // Attached SELECTs scan the table. Force a GiST probe through the
     // exclusion constraint to check the private tree between statements.
+    // Allow for the pending row and index entry alongside the next edit.
+    s.set_max_query_memory_bytes(16384);
     s.execute("BEGIN", &[]).unwrap();
     s.execute(
         &format!("UPDATE {name} SET r = '[30,40)' WHERE id = 2"),

@@ -1786,10 +1786,10 @@ impl Engine {
         for (k, def) in indexes.iter().enumerate() {
             let istore = self.index_store_mut_scoped(db.as_deref(), &table_name, &def.name);
             for (ek, skey_len) in &removes[k] {
-                index_entry_remove(istore, def.kind, ek, *skey_len)?;
+                index_entry_remove(istore, def.kind, ek, *skey_len, &mut meter)?;
             }
             for (ek, skey_len) in adds[k].drain(..) {
-                if !index_entry_insert(istore, def.kind, ek, skey_len)? {
+                if !index_entry_insert(istore, def.kind, ek, skey_len, &mut meter)? {
                     if def.unique {
                         return Err(EngineError::unique_violation(&relation, &def.name));
                     }

@@ -1,5 +1,7 @@
 //! Private path copies for incremental GiST edits (gist.md §4.1).
 use super::*;
+use crate::cost::{Meter, StateCharge};
+use crate::costs::{COSTS, MEMORY_ENTRY};
 
 impl GistTree {
     pub(crate) fn from_disk(tree: Arc<disk::DiskGist>) -> Self {
@@ -12,13 +14,22 @@ impl GistTree {
 
     /// Build the changed path in isolation. A failed read, missing delete
     /// or duplicate insert leaves even the writer's old path untouched.
-    pub(crate) fn edit(&mut self, key: &[u8], insert: bool) -> Result<bool> {
+    pub(crate) fn edit(
+        &mut self,
+        key: &[u8],
+        insert: bool,
+        meter: &mut Meter,
+        page_bytes: i64,
+    ) -> Result<bool> {
         let (bound, skey) = decode_leaf_key(&self.ops, key)?;
         let mut edit = Edit {
             tree: self,
             entry: LeafEntry { bound, skey },
             insert,
             seen: HashSet::new(),
+            seen_charge: meter.state_charge(),
+            meter,
+            page_bytes,
         };
         let Some((mut root, split)) = edit.visit(&self.root, None, 1)? else {
             return Ok(false);
@@ -35,11 +46,11 @@ impl GistTree {
             // Unary nodes below the root keep all leaves at the same
             // depth. Promote the only surviving root child until it has
             // siblings or is a leaf. Verify a promoted page's old cover.
-            let mut seen = HashSet::new();
-            let mut parent = None;
-            for depth in 1.. {
-                let n = root.load(self.source.as_deref(), parent.as_deref(), depth, &mut seen)?;
-                let GistNode::Interior(children) = n.as_ref() else {
+            edit.seen.clear();
+            edit.seen_charge.release_all();
+            let mut node = root.node.clone().expect("edited root is resident");
+            for depth in 2.. {
+                let GistNode::Interior(children) = node.as_ref() else {
                     break;
                 };
                 match children.as_slice() {
@@ -48,8 +59,9 @@ impl GistTree {
                         break;
                     }
                     [child] => {
-                        parent = Some(child.bound.clone());
                         root = child.node.clone();
+                        let (promoted, _frame) = edit.load(&root, Some(&child.bound), depth)?;
+                        node = promoted;
                     }
                     _ => break,
                 }
@@ -71,9 +83,33 @@ struct Edit<'a> {
     entry: LeafEntry,
     insert: bool,
     seen: HashSet<u32>,
+    seen_charge: StateCharge,
+    meter: &'a mut Meter,
+    page_bytes: i64,
 }
 
 impl Edit<'_> {
+    /// The page reservation lives through the recursive visit. The logical
+    /// visited set spans all branches of this search, even for resident links.
+    fn load(
+        &mut self,
+        at: &Link,
+        parent: Option<&[GistBoundKey]>,
+        depth: usize,
+    ) -> Result<(Arc<GistNode>, StateCharge)> {
+        self.meter.charge(COSTS.page_read);
+        self.meter.checkpoint()?;
+        let mut frame = self.meter.state_charge();
+        frame.reserve(self.meter, self.page_bytes)?;
+        self.seen_charge.reserve(self.meter, MEMORY_ENTRY + 4)?;
+        let node = at.load(self.tree.source.as_deref(), parent, depth, &mut self.seen)?;
+        if matches!(node.as_ref(), GistNode::Interior(_)) {
+            self.meter.charge(COSTS.gist_descent);
+            self.meter.checkpoint()?;
+        }
+        Ok((node, frame))
+    }
+
     /// None means unchanged. A changed node returns its replacement
     /// (possibly empty on delete) and any new right sibling.
     fn visit(
@@ -82,7 +118,7 @@ impl Edit<'_> {
         parent: Option<&[GistBoundKey]>,
         depth: usize,
     ) -> Result<Option<(Link, Option<ChildEntry>)>> {
-        let mut node = at.load(self.tree.source.as_deref(), parent, depth, &mut self.seen)?;
+        let (mut node, _frame) = self.load(at, parent, depth)?;
         match node.as_ref() {
             GistNode::Leaf(entries) => {
                 let slot = entries.binary_search_by(|e| {

@@ -8,6 +8,7 @@
 // edits one run at a time by the rules below, so the same statements produce the same records in
 // every core.
 
+import type { Meter } from "./cost.ts";
 import { engineError } from "./errors.ts";
 import { COOPERATE, shouldCooperate, runSync, type Steps } from "./execution.ts";
 import { compareBytes, type KeyBound } from "./pmap.ts";
@@ -294,28 +295,30 @@ export function* ginRemoveSteps(
 export type IndexEntry = { key: Uint8Array; skeyLen: number };
 
 // indexEntryInsert inserts one logical index entry (entry ends in a skeyLen-byte storage key). A GIN
-// entry term ‖ storage_key joins its term's posting runs (gin.md §4.5); every other entry is its own
-// record. false when the entry is already present.
+// entry joins its term's posting runs (gin.md §4.5). An established GiST tree uses a metered path
+// edit. Returns false when the entry is already present.
 export function indexEntryInsert(
   istore: TableStore,
   kind: string,
   entry: Uint8Array,
   skeyLen: number,
+  meter: Meter,
 ): boolean {
-  return runSync(indexEntryInsertSteps(istore, kind, entry, skeyLen));
+  return runSync(indexEntryInsertSteps(istore, kind, entry, skeyLen, meter));
 }
 
-export function* indexEntryInsertSteps(
+export function indexEntryInsertSteps(
   istore: TableStore,
   kind: string,
   entry: Uint8Array,
   skeyLen: number,
+  meter: Meter,
 ): Steps<boolean> {
   if (kind === "gin") {
     const split = entry.length - skeyLen;
-    return yield* ginInsertSteps(istore, entry.subarray(0, split), entry.subarray(split));
+    return ginInsertSteps(istore, entry.subarray(0, split), entry.subarray(split));
   }
-  return yield* istore.insertSteps(entry, []);
+  return istore.insertIndexEntrySteps(entry, meter);
 }
 
 // indexEntryRemove removes one logical index entry (see indexEntryInsert). false when it is absent.
@@ -324,21 +327,23 @@ export function indexEntryRemove(
   kind: string,
   entry: Uint8Array,
   skeyLen: number,
+  meter: Meter,
 ): boolean {
-  return runSync(indexEntryRemoveSteps(istore, kind, entry, skeyLen));
+  return runSync(indexEntryRemoveSteps(istore, kind, entry, skeyLen, meter));
 }
 
-export function* indexEntryRemoveSteps(
+export function indexEntryRemoveSteps(
   istore: TableStore,
   kind: string,
   entry: Uint8Array,
   skeyLen: number,
+  meter: Meter,
 ): Steps<boolean> {
   if (kind === "gin") {
     const split = entry.length - skeyLen;
-    return yield* ginRemoveSteps(istore, entry.subarray(0, split), entry.subarray(split));
+    return ginRemoveSteps(istore, entry.subarray(0, split), entry.subarray(split));
   }
-  return yield* istore.removeSteps(entry);
+  return istore.removeIndexEntrySteps(entry, meter);
 }
 
 // sortIndexEntries sorts entries by key (then storage-key length), the build order.

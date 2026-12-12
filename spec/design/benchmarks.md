@@ -51,6 +51,21 @@ join 40 outer rows against those 2,000 keys. Each probe supplies its own target 
 Median open and join in milliseconds, scan → indexed (same run conditions) was
 Go 11.403 → 2.157, Rust 16.766 → 3.269 and TypeScript 25.296 → 6.404.
 
+Use `JED_GIST_WORKLOAD=bench/corpus/gist_edit.toml` to measure the search for
+one old host key in the middle of the tree. Both update and delete select by
+primary key. Only the second copy also contains a duplicate of the old key.
+The reopened copies must show the moved key and the surviving duplicate.
+
+Median commit times in milliseconds for that workload on 2026-12-12, before
+(`9bf9843ff`) and after charging every visit. Each pair is a single run of
+eleven samples per version. Times include run-to-run noise.
+
+| Core | Update | Insert | Delete |
+| --- | ---: | ---: | ---: |
+| Go | 3.808 → 4.414 | 0.758 → 0.606 | 3.675 → 3.577 |
+| Rust | 5.094 → 5.003 | 0.437 → 0.442 | 5.003 → 4.939 |
+| TypeScript | 7.238 → 7.539 | 0.912 → 0.869 | 6.704 → 7.812 |
+
 The driver checks query results on every iteration, compares both final file hashes
 across cores and reads all four commit manifest counts. Raw samples and medians go
 to `bench/results/gist-<stamp>` or `JED_GIST_RESULTS`. To compare older cores,

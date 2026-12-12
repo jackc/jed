@@ -11,7 +11,7 @@ try {
     maxCost: 10000n,
     lifetimeMaxCost: 3n,
     maxScalarBytes: 8n * 1024n * 1024n, // covered scalar allocations; not total heap
-    maxQueryMemoryBytes: 64n * 1024n * 1024n // rows and operator state (54P05); not total heap
+    maxQueryMemoryBytes: 64n * 1024n * 1024n // rows and scratch, including GiST edit paths (54P05)
   });
   try {
     // Each statement accrues into the session's running total; read it with lifetimeCost().

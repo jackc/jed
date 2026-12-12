@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { attachFile, createMemoryDatabase } from "../src/lib.ts";
 import { errCode } from "./util.ts";
+import { Meter } from "../src/cost.ts";
 import { runSync } from "../src/execution.ts";
 import { loadEngine, loadEnginePaged, toImage, verifyLivePages } from "../src/format.ts";
 import { PAGE_GIST_INTERIOR, PAGE_GIST_LEAF, walkDiskGistSteps } from "../src/gist.ts";
@@ -181,7 +182,8 @@ test("staging uses the private path edits before the next statement tree is publ
   const disk = store.diskGist!;
   const keys: Uint8Array[] = [];
   runSync(walkDiskGistSteps(disk, { leaf: (key) => keys.push(key) }));
-  assert.ok(store.remove(keys[0]!));
+  const meter = new Meter();
+  assert.ok(runSync(store.removeIndexEntrySteps(keys[0]!, meter)));
   snap.refreshGistTrees();
   const tree = snap.gistTreeFor("rooms");
   assert.equal(runSync(store.gistTreeSteps(disk.ops)), tree);
@@ -189,7 +191,7 @@ test("staging uses the private path edits before the next statement tree is publ
   // A clone shares the root until its next edit. Its statement-visible
   // tree still lacks the reinserted key when the serializer runs.
   const next = snap.clone();
-  assert.ok(next.indexStore("rooms").insert(keys[0]!, []));
+  assert.ok(runSync(next.indexStore("rooms").insertIndexEntrySteps(keys[0]!, meter)));
   assert.equal(next.gistTreeFor("rooms"), tree);
   const image = toImage(next, PAGE, next.txid);
   const copied = loadEngine(image).committed.indexStore("rooms").diskGist!;

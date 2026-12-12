@@ -1582,7 +1582,7 @@ impl Engine {
     ) -> Result<Option<Vec<Vec<Value>>>> {
         // The canonical relation name for the 23514 message (the `table` argument is the
         // name as the statement spelled it), and the index definitions phase 2 maintains
-        // (spec/design/indexes.md §4 — unmetered write work, like the row writes). Scope-aware so an
+        // (spec/design/indexes.md §4). Scope-aware so an
         // attachment table's indexes are found (its table lives only in its own snapshot, §3).
         let (relation, indexes) = self
             .table_scoped(db_scope, table)
@@ -1793,8 +1793,8 @@ impl Engine {
         // rowid is allocated here, in row order, so a failed validation pass burns none
         // (spec/fileformat/format.md, spec/design/grammar.md §12). Each stored row's
         // secondary-index entries are computed against its final key (the rowid included)
-        // and written after the rows (indexes.md §4 — an index write cannot fail, so
-        // all-or-nothing is unchanged).
+        // and written after the rows. A GiST edit can still trip a limit and
+        // abort the statement with its private writes (gist.md §4.1).
         let store = self.store_mut_scoped(db_scope, table);
         let mut index_inserts: Vec<Vec<(Vec<u8>, usize)>> = vec![Vec::new(); indexes.len()];
         for (ri, (key, row)) in prepared.into_iter().enumerate() {
@@ -1823,7 +1823,7 @@ impl Engine {
         for (k, def) in indexes.iter().enumerate() {
             let istore = self.index_store_mut_scoped(db_scope, table, &def.name);
             for (ek, skey_len) in index_inserts[k].drain(..) {
-                if !index_entry_insert(istore, def.kind, ek, skey_len)? {
+                if !index_entry_insert(istore, def.kind, ek, skey_len, meter)? {
                     // A cross-sub-statement unique-index collision under the read pin (as above).
                     return Err(EngineError::unique_violation(&relation, &def.name));
                 }
@@ -1999,7 +1999,7 @@ impl Engine {
         for (def, entries) in indexes.iter().zip(index_entries) {
             let istore = self.index_store_mut_scoped(db_scope, table, &def.name);
             for entry in entries {
-                if !index_entry_insert(istore, def.kind, entry, skey_len)? {
+                if !index_entry_insert(istore, def.kind, entry, skey_len, meter)? {
                     return Err(EngineError::unique_violation(&relation, &def.name));
                 }
             }
@@ -2874,12 +2874,12 @@ impl Engine {
             if rekeyed {
                 for (removals, _) in &index_moves[k] {
                     for (old_ek, skey_len) in removals {
-                        index_entry_remove(istore, def.kind, old_ek, *skey_len)?;
+                        index_entry_remove(istore, def.kind, old_ek, *skey_len, meter)?;
                     }
                 }
             }
             for (ek, skey_len) in index_adds[k].drain(..) {
-                if !index_entry_insert(istore, def.kind, ek, skey_len)? {
+                if !index_entry_insert(istore, def.kind, ek, skey_len, meter)? {
                     if rekeyed {
                         return Err(EngineError::unique_violation(&relation, &def.name));
                     }
@@ -2891,11 +2891,11 @@ impl Engine {
             for (removals, insertions) in index_moves[k].drain(..) {
                 if !rekeyed {
                     for (old_ek, skey_len) in removals {
-                        index_entry_remove(istore, def.kind, &old_ek, skey_len)?;
+                        index_entry_remove(istore, def.kind, &old_ek, skey_len, meter)?;
                     }
                 }
                 for (new_ek, skey_len) in insertions {
-                    if !index_entry_insert(istore, def.kind, new_ek, skey_len)? {
+                    if !index_entry_insert(istore, def.kind, new_ek, skey_len, meter)? {
                         if rekeyed {
                             return Err(EngineError::unique_violation(&relation, &def.name));
                         }
@@ -4405,8 +4405,7 @@ impl Engine {
                 );
             }
         }
-        // Phase 2: remove the rows, then their secondary-index entries (indexes.md §4 —
-        // unmetered write work; an index removal cannot fail).
+        // Phase 2: remove the rows, then their secondary-index entries (indexes.md §4).
         let store = self.store_mut_scoped(del.db.as_deref(), &del.table);
         for (k, _) in &matched {
             store.remove(k)?;
@@ -4414,7 +4413,7 @@ impl Engine {
         for (kx, def) in indexes.iter().enumerate() {
             let istore = self.index_store_mut_scoped(del.db.as_deref(), &del.table, &def.name);
             for (ek, skey_len) in &to_remove[kx] {
-                index_entry_remove(istore, def.kind, ek, *skey_len)?;
+                index_entry_remove(istore, def.kind, ek, *skey_len, &mut meter)?;
             }
         }
         self.sync_pending_writes(&mut meter)?;
@@ -5225,8 +5224,8 @@ impl Engine {
             }
         }
 
-        // Phase 2: write the validated rows, then move the changed index entries (unmetered
-        // write work). A non-PK UPDATE replaces each row in place (the fast path). A re-keying
+        // Phase 2: write the validated rows, then move the changed index entries.
+        // A non-PK UPDATE replaces each row in place (the fast path). A re-keying
         // UPDATE vacates every OLD key first and then places each row at its NEW key — a two-pass
         // so a chain or swap of keys among the updated rows never transiently collides (the end
         // state is collision-free, validated above). The index entries move the same way (all
@@ -5267,12 +5266,18 @@ impl Engine {
                 let istore = self.index_store_mut_scoped(upd.db.as_deref(), &upd.table, &def.name);
                 for (removals, _) in &index_moves[k] {
                     for (old_ek, skey_len) in removals {
-                        index_entry_remove(istore, def.kind, old_ek, *skey_len)?;
+                        index_entry_remove(istore, def.kind, old_ek, *skey_len, &mut meter)?;
                     }
                 }
                 for (_, insertions) in &index_moves[k] {
                     for (new_ek, skey_len) in insertions {
-                        if !index_entry_insert(istore, def.kind, new_ek.clone(), *skey_len)? {
+                        if !index_entry_insert(
+                            istore,
+                            def.kind,
+                            new_ek.clone(),
+                            *skey_len,
+                            &mut meter,
+                        )? {
                             // A cross-sub-statement collision under the read pin (as above).
                             return Err(EngineError::unique_violation(&relation, &def.name));
                         }
@@ -5287,10 +5292,10 @@ impl Engine {
                 let istore = self.index_store_mut_scoped(upd.db.as_deref(), &upd.table, &def.name);
                 for (removals, insertions) in index_moves[k].drain(..) {
                     for (old_ek, skey_len) in removals {
-                        index_entry_remove(istore, def.kind, &old_ek, skey_len)?;
+                        index_entry_remove(istore, def.kind, &old_ek, skey_len, &mut meter)?;
                     }
                     for (new_ek, skey_len) in insertions {
-                        if !index_entry_insert(istore, def.kind, new_ek, skey_len)? {
+                        if !index_entry_insert(istore, def.kind, new_ek, skey_len, &mut meter)? {
                             return Err(crate::error::EngineError::data_corrupted(
                                 "index entry keys are unique (storage-key suffix)",
                             ));

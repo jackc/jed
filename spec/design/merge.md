@@ -270,11 +270,12 @@ form, the one full scan and `hash_build` before the first source row, then per s
 not-matched-by-source scan when present; every tried `WHEN` condition; each action's `SET`,
 `VALUES`, default, and `CHECK` evaluation (`operator_eval`, `decimal_work`, …); the touched large
 values' `value_chain`/`value_decompress` units; `value_compress`; and `RETURNING`. Validation probes
-and phase-2 writes are unmetered, as for every write. The **touched set** of a target row is every
+and row writes are unmetered. Incremental GiST edits add the same per-node charges as
+ordinary DML ([gist.md §4.1](gist.md)). The **touched set** of a target row is every
 target column any part of the statement reads — the join condition, every `MATCHED` and `NOT
 MATCHED BY SOURCE` condition and `SET` right-hand side, and `RETURNING` (target, `old.`, and
-`new.` references). A `max_cost` ceiling (`54P01`) is checked per probed entry, per source row, and before
-phase 2, so it trips at the same point in every core.
+`new.` references). A `max_cost` ceiling (`54P01`) is checked per probed entry, per source row, before
+phase 2 and during GiST edits, so it trips at the same point in every core.
 
 ## 10. Privileges
 

@@ -6,19 +6,21 @@ package jed
 
 import "slices"
 
-func (s *tableStore) editGist(key []byte, insert bool) (bool, error) {
+func (s *tableStore) editGist(key []byte, insert bool, meter *costMeter) (bool, error) {
 	next := *s.gist
 	bound, skey, err := decodeGistLeafKey(next.ops, key)
 	if err != nil {
 		return false, err
 	}
 	entry := gistLeafEntry{bound: bound, skey: skey}
+	work := gistEditWork{gistProbe: newGistProbe(meter), pageBytes: int64(s.cap.c)}
 	var changed bool
 	if insert {
-		changed, err = next.insert(entry, map[uint32]bool{})
+		changed, err = next.insert(entry, &work)
 	} else {
-		changed, err = next.remove(entry)
+		changed, err = next.remove(entry, &work)
 	}
+	work.charge.releaseAll()
 	if err != nil || !changed {
 		return false, err
 	}
@@ -37,6 +39,37 @@ func (s *tableStore) editGist(key []byte, insert bool) (bool, error) {
 	return true, nil
 }
 
+// The visited set lives for a descent. Each active node holds an additional
+// page payload until the caller leaves it, including for resident nodes.
+type gistEditWork struct {
+	gistProbe
+	pageBytes int64
+}
+
+func (w *gistEditWork) visit(ref *gistNode) (*gistNode, error) {
+	w.meter.Charge(costs.PageRead)
+	if err := w.meter.Checkpoint(); err != nil {
+		return nil, err
+	}
+	if err := w.meter.reserveQuery(w.pageBytes); err != nil {
+		return nil, err
+	}
+	node, err := w.load(ref)
+	if err == nil && !node.leaf {
+		w.meter.Charge(costs.GistDescent)
+		err = w.meter.Checkpoint()
+	}
+	if err != nil {
+		w.leave()
+		return nil, err
+	}
+	return node, nil
+}
+
+func (w *gistEditWork) leave() {
+	w.meter.releaseQuery(w.pageBytes)
+}
+
 // A page decoded by loadOnce already belongs to this descent. A resident
 // node can be visible to other snapshots, so copy just its slots. Children
 // and the bound and key bytes are immutable.
@@ -51,17 +84,17 @@ func (ref *gistNode) writable(node *gistNode) *gistNode {
 	return &out
 }
 
-// A nil seen set denotes the initial, exclusively owned bulk build. It can
+// A nil workspace denotes the initial, exclusively owned bulk build. It can
 // mutate nodes in place and uses the canonical subtree-minimum tiebreak.
-func (t *gistTree) insert(entry gistLeafEntry, seen map[uint32]bool) (bool, error) {
-	left, right, err := gistInsertNode(t.root, t.ops, entry, seen)
+func (t *gistTree) insert(entry gistLeafEntry, work *gistEditWork) (bool, error) {
+	left, right, err := gistInsertNode(t.root, t.ops, entry, work)
 	if err != nil || left == nil {
 		return false, err
 	}
 	t.root = left
 	if right != nil {
 		children := []gistChildEntry{{bound: gistNodeUnion(left), node: left}, *right}
-		gistSortChildren(children, seen == nil)
+		gistSortChildren(children, work == nil)
 		t.root = &gistNode{children: children}
 	}
 	if t.len >= 0 {
@@ -72,13 +105,14 @@ func (t *gistTree) insert(entry gistLeafEntry, seen map[uint32]bool) (bool, erro
 
 // Return the changed node plus any new right sibling. A duplicate entry
 // reports no change. The insertion path depends only on the child covers.
-func gistInsertNode(ref *gistNode, ops []gistOpclass, entry gistLeafEntry, seen map[uint32]bool) (*gistNode, *gistChildEntry, error) {
+func gistInsertNode(ref *gistNode, ops []gistOpclass, entry gistLeafEntry, work *gistEditWork) (*gistNode, *gistChildEntry, error) {
 	node := ref
-	if seen != nil {
-		loaded, err := ref.loadOnce(seen)
+	if work != nil {
+		loaded, err := work.visit(ref)
 		if err != nil {
 			return nil, nil, err
 		}
+		defer work.leave()
 		node = ref.writable(loaded)
 	}
 	if node.leaf {
@@ -89,7 +123,7 @@ func gistInsertNode(ref *gistNode, ops []gistOpclass, entry gistLeafEntry, seen 
 		node.entries = slices.Insert(node.entries, i, entry)
 	} else {
 		i := gistChooseChild(node.children, ops, entry.bound)
-		left, right, err := gistInsertNode(node.children[i].node, ops, entry, seen)
+		left, right, err := gistInsertNode(node.children[i].node, ops, entry, work)
 		if err != nil || left == nil {
 			return nil, nil, err
 		}
@@ -97,13 +131,13 @@ func gistInsertNode(ref *gistNode, ops []gistOpclass, entry gistLeafEntry, seen 
 		if right != nil {
 			node.children = append(node.children, *right)
 		}
-		gistSortChildren(node.children, seen == nil)
+		gistSortChildren(node.children, work == nil)
 	}
 	return node, gistSplitIfOverflow(node), nil
 }
 
-func (t *gistTree) remove(entry gistLeafEntry) (bool, error) {
-	root, err := gistRemoveNode(t.root, entry, map[uint32]bool{})
+func (t *gistTree) remove(entry gistLeafEntry, work *gistEditWork) (bool, error) {
+	root, err := gistRemoveNode(t.root, entry, work)
 	if err != nil || root == nil {
 		return false, err
 	}
@@ -117,13 +151,16 @@ func (t *gistTree) remove(entry gistLeafEntry) (bool, error) {
 		if t.len > 0 {
 			t.len--
 		}
-		seen := map[uint32]bool{}
+		// A promoted child may have been visited by the preceding search.
+		work.charge.releaseAll()
+		clear(work.seen)
 		for node := root; !node.leaf && len(node.children) == 1; {
 			root = node.children[0].node
-			node, err = root.loadOnce(seen)
+			node, err = work.visit(root)
 			if err != nil {
 				return false, err
 			}
+			work.leave()
 		}
 	}
 	t.root = root
@@ -134,11 +171,12 @@ func (t *gistTree) remove(entry gistLeafEntry) (bool, error) {
 // to drop that slot. Overlapping covers can require multiple descents, but
 // only the successful path acquires private copies. A host union is opaque,
 // so only native components can disprove containment.
-func gistRemoveNode(ref *gistNode, entry gistLeafEntry, seen map[uint32]bool) (*gistNode, error) {
-	node, err := ref.loadOnce(seen)
+func gistRemoveNode(ref *gistNode, entry gistLeafEntry, work *gistEditWork) (*gistNode, error) {
+	node, err := work.visit(ref)
 	if err != nil {
 		return nil, err
 	}
+	defer work.leave()
 	if node.leaf {
 		i, found := slices.BinarySearchFunc(node.entries, entry, gistLeafCmp)
 		if !found {
@@ -152,7 +190,7 @@ func gistRemoveNode(ref *gistNode, entry gistLeafEntry, seen map[uint32]bool) (*
 		if !nativeGistBoundsContain(c.bound, entry.bound) {
 			continue
 		}
-		child, err := gistRemoveNode(c.node, entry, seen)
+		child, err := gistRemoveNode(c.node, entry, work)
 		if err != nil {
 			return nil, err
 		}

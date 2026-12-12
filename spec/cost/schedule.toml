@@ -86,7 +86,7 @@ event  = "one canonical value/key byte inspected while ANALYZE collects a column
 [[unit]]
 id     = "page_read"
 weight = 1
-event  = "one B-tree node (page) touched while scanning a table store"
+event  = "one logical page visit during a scan or an incremental GiST edit"
 # Landed P6.3 (../design/cost.md §3 "page_read"). The store is a page-backed B-tree
 # (P6.1) whose node boundaries are a §8 byte contract — identical across cores — so the
 # node count a scan touches is deterministic and cross-core identical. A full table scan
@@ -269,20 +269,11 @@ event  = "one GIN posting-list entry visited during a GIN-bounded scan's term ga
 [[unit]]
 id     = "gist_descent"
 weight = 1
-event  = "one GiST interior node visited during a consistent-descent of a GiST-bounded scan"
-# Landed with GiST indexes (../design/gist.md §9, ../design/cost.md §3 "GiST-bounded scan").
-# A `col && const` / `col @> const` scan over a GiST-indexed range column descends the index's
-# resident R-tree, visiting only the children whose bounding key is `consistent` with the query
-# (../design/gist.md §5); this unit fires once per INTERIOR node so visited, BESIDE the `page_read`
-# charged per node touched (interior + leaf). It meters the per-node descent work `page_read`
-# (a per-node count) leaves implicit — so a low-selectivity predicate an untrusted query can drive
-# stays cost-proportional and a max_cost ceiling aborts it (54P01). The descent visits a tree that
-# is a pure function of the indexed row SET (the resident tree is rebuilt canonically from the leaf
-# set — content-deterministic, ../design/gist.md §3), so the node count, the gist_descent charge,
-# and the abort point are cross-core identical (CLAUDE.md §8/§13). DISTINCT from `storage_row_read`
-# (charged only per CANDIDATE row fetched after the descent) and from the residual `operator_eval`
-# (the always-recheck of `&&`/`@>` on each candidate, ../design/gist.md §5). Charged at the
-# identical per-interior-node point in every core.
+event  = "one GiST interior node visited during a search or incremental edit"
+# Each interior visit costs this unit in addition to page_read. An edit includes
+# the search for an old leaf, insertion and promotion during root collapse.
+# The shape follows the mutation history, independent of page residency.
+# See ../design/gist.md §§4.1 and 9 for the visit and guard order.
 
 [[unit]]
 id     = "collate"

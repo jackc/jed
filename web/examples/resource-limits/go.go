@@ -27,7 +27,7 @@ func main() {
 		MaxCost:             10000,
 		LifetimeMaxCost:     3,
 		MaxScalarBytes:      8 * 1024 * 1024,  // covered scalar allocations; not total heap
-		MaxQueryMemoryBytes: 64 * 1024 * 1024, // rows held at once (54P05); not total heap
+		MaxQueryMemoryBytes: 64 * 1024 * 1024, // rows and scratch, including GiST edit paths (54P05)
 	})
 	if err != nil {
 		log.Fatal(err)

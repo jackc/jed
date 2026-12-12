@@ -17,6 +17,7 @@ use std::sync::{Arc, Weak};
 
 use crate::catalog::ColType;
 use crate::compress_memo::CompressMemo;
+use crate::cost::Meter;
 use crate::error::Result;
 use crate::paging::SharedPaging;
 use crate::pmap::{KeyBound, LeafSource, Node, PMap};
@@ -331,7 +332,7 @@ impl TableStore {
         self.resident_gist = (!tree.is_empty()).then_some(tree);
     }
 
-    fn edit_gist(&mut self, key: &[u8], insert: bool) -> Result<bool> {
+    fn edit_gist(&mut self, key: &[u8], insert: bool, meter: &mut Meter) -> Result<bool> {
         let mut tree = if let Some(disk) = &self.disk_gist {
             crate::gist::GistTree::from_disk(disk.clone())
         } else {
@@ -340,7 +341,7 @@ impl TableStore {
                 .expect("GiST edit without a root")
                 .clone()
         };
-        if !tree.edit(key, insert)? {
+        if !tree.edit(key, insert, meter, self.cap.c as i64)? {
             return Ok(false);
         }
         self.resident_gist = Some(Arc::new(tree));
@@ -354,18 +355,37 @@ impl TableStore {
         self.disk_gist = Some(tree);
     }
 
+    /// An established GiST root takes a metered path edit. A first fill
+    /// collects flat entries for the bulk build, like an ordinary index.
+    pub(crate) fn insert_index_entry(&mut self, key: Vec<u8>, meter: &mut Meter) -> Result<bool> {
+        if self.disk_gist.is_none() && self.resident_gist.is_none() {
+            return self.insert(key, Vec::new());
+        }
+        let (_, stored) = self.weight(&key, &Vec::new());
+        let inserted = self.edit_gist(&key, true, meter)?;
+        if inserted {
+            self.stage(&key, stored)?;
+        }
+        Ok(inserted)
+    }
+
+    pub(crate) fn remove_index_entry(&mut self, key: &[u8], meter: &mut Meter) -> Result<bool> {
+        if self.disk_gist.is_none() && self.resident_gist.is_none() {
+            return self.remove(key);
+        }
+        let removed = self.edit_gist(key, false, meter)?;
+        if removed {
+            self.unstage(key)?;
+        }
+        Ok(removed)
+    }
+
     /// Insert a row under its encoded key. Returns `Ok(false)` if the key already exists
     /// (primary-key uniqueness); the caller decides how to surface that. May fault the target leaf
     /// through the buffer pool (an I/O error then propagates).
     pub fn insert(&mut self, key: Vec<u8>, row: Row) -> Result<bool> {
+        debug_assert!(self.disk_gist.is_none() && self.resident_gist.is_none());
         let (w, stored) = self.weight(&key, &row);
-        if self.disk_gist.is_some() || self.resident_gist.is_some() {
-            let inserted = self.edit_gist(&key, true)?;
-            if inserted {
-                self.stage(&key, stored)?;
-            }
-            return Ok(inserted);
-        }
         // The tree takes the key; staging names it only while staged keys are recorded.
         let staged_key = if self.net { key.clone() } else { Vec::new() };
         let src = make_src(&self.paging, &self.shape);
@@ -508,13 +528,7 @@ impl TableStore {
     /// Remove the row at `key` (DELETE). Returns whether a row was present. May fault leaves the
     /// delete descends into / rebalances against.
     pub fn remove(&mut self, key: &[u8]) -> Result<bool> {
-        if self.disk_gist.is_some() || self.resident_gist.is_some() {
-            let removed = self.edit_gist(key, false)?;
-            if removed {
-                self.unstage(key)?;
-            }
-            return Ok(removed);
-        }
+        debug_assert!(self.disk_gist.is_none() && self.resident_gist.is_none());
         let src = make_src(&self.paging, &self.shape);
         let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
         let _memo = self.lend_memo();

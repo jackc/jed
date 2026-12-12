@@ -13667,7 +13667,7 @@ export class Engine {
   // checked against the shared relation namespace (42P07), or an omitted name derives
   // PG's choice — the exact <table>_<col>..._idx with the smallest free suffix. The
   // index is then built by scanning the table once: page_read per node + storage_row_read
-  // per row (the metered build scan — cost.md §3); maintenance thereafter is unmetered.
+  // per row (the metered build scan — cost.md §3).
   private *executeCreateIndexSteps(ci: CreateIndex): Steps<Outcome> {
     // A standalone CREATE INDEX targets whichever scope owns the table — session-local temp, persistent,
     // or a host-attached database (spec/design/temp-tables.md §8, attached-databases.md §3).
@@ -19281,12 +19281,11 @@ export class Engine {
           )
         : null;
 
-    // Phase 2 — every row validated, so each insert is guaranteed to succeed. A synthetic
+    // Phase 2 — write the validated rows to the working set. A synthetic
     // rowid is allocated here, in row order, so a failed validation pass burns none
     // (spec/fileformat/format.md, grammar.md §12). Each stored row's secondary-index
     // entries are computed against its final key (the rowid included) and written after
-    // the rows (indexes.md §4 — an index write cannot fail, so all-or-nothing is
-    // unchanged).
+    // the rows (indexes.md §4). A GiST edit that exceeds a limit aborts the statement.
     const indexInserts: IndexEntry[][] = table.indexes.map(() => []);
     for (let ri = 0; ri < prepared.length; ri++) {
       if (shouldCooperate()) yield COOPERATE;
@@ -19321,7 +19320,7 @@ export class Engine {
       for (const ek of indexInserts[k]!) {
         if (shouldCooperate()) yield COOPERATE;
 
-        if (!(yield* indexEntryInsertSteps(istore, def.kind, ek.key, ek.skeyLen))) {
+        if (!(yield* indexEntryInsertSteps(istore, def.kind, ek.key, ek.skeyLen, meter))) {
           // A cross-sub-statement unique-index collision under the read pin (as above).
           throw uniqueViolation(table.name, def.name);
         }
@@ -19544,7 +19543,7 @@ export class Engine {
       for (const entry of indexEntries[i]!) {
         if (shouldCooperate()) yield COOPERATE;
 
-        if (!(yield* indexEntryInsertSteps(istore, def.kind, entry, key.length)))
+        if (!(yield* indexEntryInsertSteps(istore, def.kind, entry, key.length, meter)))
           throw uniqueViolation(table.name, def.name);
       }
     }
@@ -20966,13 +20965,13 @@ export class Engine {
           if (shouldCooperate()) yield COOPERATE;
           for (const oldEk of mv.removals) {
             if (shouldCooperate()) yield COOPERATE;
-            yield* indexEntryRemoveSteps(istore, kind, oldEk, mv.oldLen);
+            yield* indexEntryRemoveSteps(istore, kind, oldEk, mv.oldLen, meter);
           }
         }
       for (const ek of indexAdds[k]!) {
         if (shouldCooperate()) yield COOPERATE;
 
-        if (!(yield* indexEntryInsertSteps(istore, kind, ek.key, ek.skeyLen))) throw collision();
+        if (!(yield* indexEntryInsertSteps(istore, kind, ek.key, ek.skeyLen, meter))) throw collision();
       }
       for (const mv of indexMoves[k]!) {
         if (shouldCooperate()) yield COOPERATE;
@@ -20980,12 +20979,12 @@ export class Engine {
         if (!rekeyed)
           for (const oldEk of mv.removals) {
             if (shouldCooperate()) yield COOPERATE;
-            yield* indexEntryRemoveSteps(istore, kind, oldEk, mv.oldLen);
+            yield* indexEntryRemoveSteps(istore, kind, oldEk, mv.oldLen, meter);
           }
         for (const newEk of mv.insertions) {
           if (shouldCooperate()) yield COOPERATE;
 
-          if (!(yield* indexEntryInsertSteps(istore, kind, newEk, mv.newLen))) throw collision();
+          if (!(yield* indexEntryInsertSteps(istore, kind, newEk, mv.newLen, meter))) throw collision();
         }
       }
     }
@@ -21730,8 +21729,7 @@ export class Engine {
       }
       toRemove.push(acc);
     }
-    // Phase 2: remove the rows, then their secondary-index entries (indexes.md §4 —
-    // unmetered write work; an index removal cannot fail).
+    // Phase 2: remove the rows, then their secondary-index entries (indexes.md §4).
     const writeStore = this.writeStoreScoped(del.db, del.table);
     for (const m of matched) {
       if (shouldCooperate()) yield COOPERATE;
@@ -21744,7 +21742,7 @@ export class Engine {
       const istore = this.writeIndexStoreScoped(del.db, del.table, def.name);
       for (const ek of toRemove[kx]!) {
         if (shouldCooperate()) yield COOPERATE;
-        yield* indexEntryRemoveSteps(istore, def.kind, ek.key, ek.skeyLen);
+        yield* indexEntryRemoveSteps(istore, def.kind, ek.key, ek.skeyLen, meter);
       }
     }
     this.syncPendingWrites(meter);
@@ -22457,8 +22455,8 @@ export class Engine {
       }
     }
 
-    // Phase 2: write the validated rows, then move the changed index entries (unmetered write
-    // work). Writes target the working set. A non-PK UPDATE replaces each row in place (the fast
+    // Phase 2: write the validated rows, then move the changed index entries.
+    // Writes target the working set. A non-PK UPDATE replaces each row in place (the fast
     // path). A re-keying UPDATE vacates every OLD key first and then places each row at its NEW
     // key — a two-pass so a chain or swap of keys among the updated rows never transiently collides
     // (the end state is collision-free, validated above). The index entries move the same way (all
@@ -22489,7 +22487,7 @@ export class Engine {
           if (shouldCooperate()) yield COOPERATE;
           for (const oldEk of mv.removals) {
             if (shouldCooperate()) yield COOPERATE;
-            yield* indexEntryRemoveSteps(istore, kind, oldEk, mv.oldLen);
+            yield* indexEntryRemoveSteps(istore, kind, oldEk, mv.oldLen, meter);
           }
         }
         for (const mv of indexMoves[k]!) {
@@ -22497,7 +22495,7 @@ export class Engine {
           for (const newEk of mv.insertions) {
             if (shouldCooperate()) yield COOPERATE;
 
-            if (!(yield* indexEntryInsertSteps(istore, kind, newEk, mv.newLen))) {
+            if (!(yield* indexEntryInsertSteps(istore, kind, newEk, mv.newLen, meter))) {
               // A cross-sub-statement collision under the read pin (as above).
               throw uniqueViolation(table.name, table.indexes[k]!.name);
             }
@@ -22519,12 +22517,12 @@ export class Engine {
 
           for (const oldEk of mv.removals) {
             if (shouldCooperate()) yield COOPERATE;
-            yield* indexEntryRemoveSteps(istore, kind, oldEk, mv.oldLen);
+            yield* indexEntryRemoveSteps(istore, kind, oldEk, mv.oldLen, meter);
           }
           for (const newEk of mv.insertions) {
             if (shouldCooperate()) yield COOPERATE;
 
-            if (!(yield* indexEntryInsertSteps(istore, kind, newEk, mv.newLen))) {
+            if (!(yield* indexEntryInsertSteps(istore, kind, newEk, mv.newLen, meter))) {
               throw engineError(
                 "data_corrupted",
                 "index entry keys are unique (storage-key suffix)",
@@ -23686,11 +23684,11 @@ export class Engine {
         const istore = this.writeIndexStoreScoped(db, table.name, def.name);
         for (const ek of removes[k]!) {
           if (shouldCooperate()) yield COOPERATE;
-          yield* indexEntryRemoveSteps(istore, def.kind, ek.key, ek.skeyLen);
+          yield* indexEntryRemoveSteps(istore, def.kind, ek.key, ek.skeyLen, meter);
         }
         for (const ek of adds[k]!) {
           if (shouldCooperate()) yield COOPERATE;
-          if (!(yield* indexEntryInsertSteps(istore, def.kind, ek.key, ek.skeyLen))) {
+          if (!(yield* indexEntryInsertSteps(istore, def.kind, ek.key, ek.skeyLen, meter))) {
             if (def.unique) throw uniqueViolation(relation, def.name);
             throw engineError("data_corrupted", "index entry keys are unique (storage-key suffix)");
           }
@@ -43008,8 +43006,7 @@ export function resolvedToKeyType(rt: ResolvedType): Type | null {
 
 // indexKeySlot returns one key element's (value, encoding type, collation) for a row: the column
 // value (a column key) or the evaluated expression (an expression key — unmetered, env for the
-// immutable eval). Index maintenance is unmetered (cost.md §3), so a throwaway Meter absorbs the
-// eval charge.
+// immutable eval). A throwaway Meter absorbs the expression charge (cost.md §3).
 // indexSlotKey returns the BARE order-preserving key bytes for one index-key slot (a column ordinal
 // or an expression key) of row, or null when the slot value is SQL-NULL (the caller writes the §2.2
 // tag). A column key uses the store's resolved ColType (colTypes[col]), so a composite column recurses

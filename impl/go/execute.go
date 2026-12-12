@@ -27,9 +27,9 @@ func (db *engine) ExecuteStmt(stmt statement) (outcome, error) {
 //   - Inside a block (§4.2/§6): an aborted block rejects every statement but COMMIT/ROLLBACK with
 //     25P02; a write in a READ ONLY block is 25006; otherwise the statement runs against the
 //     working set in place — no per-statement durable write (the block publishes once, at COMMIT).
-//     ANY statement error aborts the block (it enters the failed state); the statement's own
-//     two-phase pass already guarantees it wrote nothing partial (§6), so the whole working set is
-//     discarded only at ROLLBACK.
+//     ANY statement error aborts the block. Even a failure during staging (for example, a
+//     GiST edit exceeding its budget) leaves private changes inaccessible until discarded by
+//     rollback or restored to a savepoint (§6).
 //   - Autocommit (§4.1): a read runs against the committed state directly; a write is its own
 //     transaction — the committed state is captured first (the stores are O(1) clones via the
 //     persistent map, pmap.go), the statement runs, and on success the change is made durable

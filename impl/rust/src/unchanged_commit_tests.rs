@@ -124,7 +124,13 @@ fn gist_serialization_tracks_private_edits_during_staging() {
     // The read view still has the original leaf. Serialization must see the
     // writer's deletion before the next statement refresh.
     let mut writer = (*snap).clone();
-    assert!(writer.index_store_mut("t_v").remove(&key).unwrap());
+    let mut meter = crate::cost::Meter::default();
+    assert!(
+        writer
+            .index_store_mut("t_v")
+            .remove_index_entry(&key, &mut meter)
+            .unwrap()
+    );
     let staged = writer.to_image(4096, 1).unwrap();
     assert_ne!(staged, before);
     writer.refresh_gist_trees().unwrap();
@@ -133,7 +139,7 @@ fn gist_serialization_tracks_private_edits_during_staging() {
     assert!(
         writer
             .index_store_mut("t_v")
-            .insert(key, Vec::new())
+            .insert_index_entry(key, &mut meter)
             .unwrap()
     );
     assert_eq!(writer.to_image(4096, 1).unwrap(), before);
@@ -168,8 +174,17 @@ fn gist_edit_and_commit_visit_only_changed_paths() {
     let prev = db.0.roots.read().unwrap().committed.clone();
     let mut next = (*prev).clone();
     let index = next.index_store_mut("t_v");
-    assert!(index.remove(&gist_key(240, 240)).unwrap());
-    assert!(index.insert(gist_key(240, 241), Vec::new()).unwrap());
+    let mut meter = crate::cost::Meter::default();
+    assert!(
+        index
+            .remove_index_entry(&gist_key(240, 240), &mut meter)
+            .unwrap()
+    );
+    assert!(
+        index
+            .insert_index_entry(gist_key(240, 241), &mut meter)
+            .unwrap()
+    );
     next.refresh_gist_trees().unwrap();
     let storage = db.0.storage.lock().unwrap();
     let write = next

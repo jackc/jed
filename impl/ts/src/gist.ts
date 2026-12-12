@@ -23,7 +23,7 @@ import { engineError } from "./errors.ts";
 import { COOPERATE, runSync, shouldCooperate, type Steps } from "./execution.ts";
 import { capFirstBody } from "./cap.ts";
 import type { Meter } from "./cost.ts";
-import { MEMORY_ENTRY } from "./costs.ts";
+import { COSTS, MEMORY_ENTRY } from "./costs.ts";
 import type { SharedPaging } from "./paging.ts";
 import {
   encodeRangeBody,
@@ -442,68 +442,98 @@ export function* editGistSteps(
   tree: ReadGist,
   key: Uint8Array,
   remove: boolean,
+  pageBytes: number,
+  meter: Meter,
 ): Steps<GistTree | null> {
   const ops = tree.ops;
   const entry = decodeGistLeafKey(ops, key);
   const seen = new Set<number>();
+  const charge = meter.stateCharge();
+
+  // Each resident or paged node needs a payload until its frame returns.
+  // The logical visited set stays live for the whole descent (gist.md §4.1).
+  function* visit(ref: GistNode, depth: number, parent: GistBound[] | null): Steps<ResidentNode> {
+    meter.charge(COSTS.pageRead);
+    meter.guard();
+    charge.reserve(meter, pageBytes);
+    charge.reserve(meter, MEMORY_ENTRY + 4);
+    const node = yield* editNodeSteps(ref, depth, parent, seen);
+    if (!node.leaf) {
+      meter.charge(COSTS.gistDescent);
+      meter.guard();
+    }
+    return node;
+  }
+
   function* edit(
     ref: GistNode,
     depth: number,
     parent: GistBound[] | null,
   ): Steps<ResidentNode | null> {
-    const node = yield* editNodeSteps(ref, depth, parent, seen);
-    if (node.leaf) {
-      const i = node.entries.findIndex(
-        (e) => tupleTotalCmp(e.bound, entry.bound) === 0 && cmpBytes(e.skey, entry.skey) === 0,
-      );
-      if (remove ? i < 0 : i >= 0) return null;
-      const entries = node.entries.slice();
-      if (remove) entries.splice(i, 1);
-      else {
-        entries.push(entry);
-        sortLeaf(entries);
+    const node = yield* visit(ref, depth, parent);
+    try {
+      if (node.leaf) {
+        const i = node.entries.findIndex(
+          (e) => tupleTotalCmp(e.bound, entry.bound) === 0 && cmpBytes(e.skey, entry.skey) === 0,
+        );
+        if (remove ? i < 0 : i >= 0) return null;
+        const entries = node.entries.slice();
+        if (remove) entries.splice(i, 1);
+        else {
+          entries.push(entry);
+          sortLeaf(entries);
+        }
+        return { leaf: true, entries, origin: node.origin };
       }
-      return { leaf: true, entries, origin: node.origin };
-    }
 
-    // Insert follows one penalty path. Delete follows every possible path
-    // in slot order until it finds the exact leaf. A host cover alone
-    // cannot prove absence, so only the native components can prune here.
-    const first = remove ? 0 : chooseChild(node.children, ops, entry.bound);
-    const end = remove ? node.children.length : first + 1;
-    for (let i = first; i < end; i++) {
-      const child = node.children[i]!;
-      if (remove && !gistBoundContains(child.bound, entry.bound)) continue;
-      const changed = yield* edit(child.node, depth + 1, child.bound);
-      if (changed === null) continue;
-      const children = node.children.slice();
-      if ((changed.leaf ? changed.entries : changed.children).length === 0) {
-        children.splice(i, 1);
-      } else {
-        const sibling = splitIfOverflow(changed);
-        children[i] = { bound: nodeUnion(changed), node: changed };
-        if (sibling) children.push(sibling);
+      // Insert follows one penalty path. Delete follows every possible path
+      // in slot order until it finds the exact leaf. A host cover alone
+      // cannot prove absence, so only the native components can prune here.
+      const first = remove ? 0 : chooseChild(node.children, ops, entry.bound);
+      const end = remove ? node.children.length : first + 1;
+      for (let i = first; i < end; i++) {
+        const child = node.children[i]!;
+        if (remove && !gistBoundContains(child.bound, entry.bound)) continue;
+        const changed = yield* edit(child.node, depth + 1, child.bound);
+        if (changed === null) continue;
+        const children = node.children.slice();
+        if ((changed.leaf ? changed.entries : changed.children).length === 0) {
+          children.splice(i, 1);
+        } else {
+          const sibling = splitIfOverflow(changed);
+          children[i] = { bound: nodeUnion(changed), node: changed };
+          if (sibling) children.push(sibling);
+        }
+        return editInterior(children, node.origin);
       }
-      return editInterior(children, node.origin);
+      return null;
+    } finally {
+      charge.release(pageBytes);
     }
-    return null;
   }
-  const root = yield* edit("paging" in tree ? tree : tree.root, 1, null);
-  if (root === null) return null;
-  const sibling = splitIfOverflow(root);
-  if (sibling)
-    return { ops, root: editInterior([{ bound: nodeUnion(root), node: root }, sibling]) };
-  if (root.leaf || root.children.length > 1) return { root, ops };
-  if (!root.children.length) return newGistTree(ops);
 
-  // Only the root collapses. Its survivor may be an untouched disk page
-  // that was already visited on an unsuccessful search path.
-  seen.clear();
-  let survivor = root.children[0]!;
-  for (let depth = 2; ; depth++) {
-    const child = yield* editNodeSteps(survivor.node, depth, survivor.bound, seen);
-    if (child.leaf || child.children.length !== 1) return { root: survivor.node, ops };
-    survivor = child.children[0]!;
+  try {
+    const root = yield* edit("paging" in tree ? tree : tree.root, 1, null);
+    if (root === null) return null;
+    const sibling = splitIfOverflow(root);
+    if (sibling)
+      return { ops, root: editInterior([{ bound: nodeUnion(root), node: root }, sibling]) };
+    if (root.leaf || root.children.length > 1) return { root, ops };
+    if (!root.children.length) return newGistTree(ops);
+
+    // Only the root collapses. Its survivor may be an untouched disk page
+    // that was already visited on an unsuccessful search path.
+    seen.clear();
+    charge.releaseAll();
+    let survivor = root.children[0]!;
+    for (let depth = 2; ; depth++) {
+      const child = yield* visit(survivor.node, depth, survivor.bound);
+      charge.release(pageBytes);
+      if (child.leaf || child.children.length !== 1) return { root: survivor.node, ops };
+      survivor = child.children[0]!;
+    }
+  } finally {
+    charge.releaseAll();
   }
 }
 

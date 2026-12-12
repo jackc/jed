@@ -266,9 +266,12 @@ type indexEntry struct {
 }
 
 // indexEntryInsert inserts one logical index entry (entry ends in a skeyLen-byte storage key). A GIN
-// entry term ‖ storage_key joins its term's posting runs (gin.md §4.5); every other entry is its own
-// record. false when the entry is already present.
-func indexEntryInsert(istore *tableStore, kind indexKind, entry []byte, skeyLen int) (bool, error) {
+// entry term ‖ storage_key joins its term's posting runs (gin.md §4.5). Established GiST trees edit
+// a metered path. A fresh GiST bulk build still uses flat records. False when already present.
+func indexEntryInsert(istore *tableStore, kind indexKind, entry []byte, skeyLen int, meter *costMeter) (bool, error) {
+	if istore.gist != nil {
+		return istore.editGist(entry, true, meter)
+	}
 	if kind == indexGin {
 		split := len(entry) - skeyLen
 		return ginInsert(istore, entry[:split], entry[split:])
@@ -277,7 +280,10 @@ func indexEntryInsert(istore *tableStore, kind indexKind, entry []byte, skeyLen 
 }
 
 // indexEntryRemove removes one logical index entry (see indexEntryInsert). false when it is absent.
-func indexEntryRemove(istore *tableStore, kind indexKind, entry []byte, skeyLen int) (bool, error) {
+func indexEntryRemove(istore *tableStore, kind indexKind, entry []byte, skeyLen int, meter *costMeter) (bool, error) {
+	if istore.gist != nil {
+		return istore.editGist(entry, false, meter)
+	}
 	if kind == indexGin {
 		split := len(entry) - skeyLen
 		return ginRemove(istore, entry[:split], entry[split:])

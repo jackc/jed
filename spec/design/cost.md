@@ -745,7 +745,7 @@ The index-bounded scan accrues, in place of the full-scan block:
 
 For UPDATE/DELETE this scan block replaces the full-scan block exactly: the bare mutation omits
 SELECT's final `row_produced`, while RETURNING adds its ordinary projection/production units;
-phase-2 row and index writes stay unmetered. Deterministic and byte-identical across cores: the
+GiST edits add the traversal below regardless of the scan bound. Deterministic and byte-identical across cores: the
 index tree shape, the entry-key encoding, and the overlap rule are all §8 contracts. With a
 non-blocking `LIMIT`, the index range is pulled in entry order: its structural index-tree page block
 is charged up front, while admitted-row point-lookups, `storage_row_read`, residual evaluation, and
@@ -827,8 +827,8 @@ additionally admits an earlier-sibling column or expression; the array operators
 `UPDATE`/`DELETE`** accrues this same scan block in place of its full-scan block when the costed
 mutation selector ([estimator.md §9.3](estimator.md)) chooses it; so a
 `DELETE … WHERE col @> Q` costs the matching `SELECT`'s scan minus the `row_produced` a bare mutation
-omits (a `RETURNING` clause restores it plus its projection units), and the phase-2 rewrite/remove +
-index maintenance are unmetered writes ("What is NOT metered" below).
+omits (a `RETURNING` clause restores it plus its projection units), plus any GiST edit traversal. Other
+index maintenance and row writes remain unmetered ("What is NOT metered" below).
 **DDL cost:** `CREATE INDEX … USING gin` charges its
 build scan — `page_read` × the table's node count + `storage_row_read` per row, plus the array
 column's overflow-chain `page_read` / `value_decompress` if its values spilled (the build's touched
@@ -857,7 +857,13 @@ accrues:
 The count depends on the tree built by the statement history ([gist.md §4.1](gist.md)).
 All cores visit the same nodes for that history. Copying, closing and reopening the
 tree preserve visit counts. A `REINDEX` can change them by repacking the entries.
-Like B-tree index maintenance, physical path edits use the existing write schedule.
+**Incremental GiST edits** charge separately for each insertion and removal on
+an established tree, including exclusion indexes. An opaque cover or overlapping
+bounds can turn a single removal into an index-wide search. Charge `page_read`
+before visiting each node and `gist_descent` on identifying each interior, with
+an immediate guard after each charge. Include promoted children during root
+collapse. See [gist.md §4.1](gist.md) for order and [memory.md §5](memory.md)
+for scratch. Building a fresh tree, splitting and serializing pages add no visits.
 With a non-blocking `LIMIT`, the R-tree descent still completes
 and charges all visited nodes/interiors, then storage-key-ordered candidate table point-lookups and
 residual work stop at the window. **Narrowings** (gist.md §5/§6): ordinary bounds require a constant
@@ -867,10 +873,8 @@ back to the full scan); the scalar `=` opclass accelerates `=` over the **fixed-
 the **fallback bound** — a `col = const` over a PK or B-tree-indexed column takes the cheaper bound, so
 the GiST `=` block fires only when a GiST index is the column's only index. A **GiST-bounded
 `UPDATE`/`DELETE`** accrues this same block in place of its full-scan block (the scan-bound precedence
-PK → ordered index → GiST → GIN; the phase-2 writes + index maintenance are unmetered). The
-in-memory tree rebuild after each mutating statement is unmetered structure maintenance on the
-(trusted) write path — the untrusted SELECT-only surface never triggers it (gist.md §4.1, CLAUDE.md
-§13). The **`EXCLUDE`-constraint conjunction probe** (gist.md §7, GX3) likewise runs on the
+PK → ordered index → GiST → GIN), plus the edit traversal above.
+The **`EXCLUDE`-constraint conjunction probe** (gist.md §7, GX3) likewise runs on the
 (trusted) write path inside the two-phase INSERT/UPDATE pass and is **unmetered** — like the
 UNIQUE/FK duplicate-and-existence probes (the descent over the backing multi-column tree, the leaf
 recheck, and the in-batch pairwise check accrue no cost), since a write is not the untrusted
@@ -2037,7 +2041,7 @@ subquery runs at most once, on first use (a key-bound source in the `WHERE` befo
 access path is chosen), and a correlated one re-runs
 per **scanned** row that reaches its node, adding `operator_eval + cost(s | r)` each time —
 identical to the `SELECT` case, since both mutations drive the same per-row evaluator. The
-phase-2 writes evaluate nothing and stay unmetered (below).
+phase-2 writes add no subquery work.
 
 An **`INSERT … VALUES` expression slot** (grammar.md §16) has no outer row, so every subquery in
 it is uncorrelated: each runs at most **once**, on its first use as the rows materialize (rows in
@@ -2151,8 +2155,8 @@ evaluation. It deliberately does **not** meter:
 - **Phase-2 row writes** in `UPDATE`/`DELETE` — the two-phase mutation's write pass does
   no eval and produces no row.
 - **Secondary-index maintenance** — computing and writing/removing index entries at
-  INSERT/UPDATE/DELETE is phase-2 write work (it evaluates nothing and cannot fail), so it
-  is unmetered like the row writes themselves. The *build* scan of `CREATE INDEX` over
+  DML time is unmetered like the row writes themselves, except for incremental
+  GiST traversal (§3). The *build* scan of `CREATE INDEX` over
   existing rows **is** metered (the index-bounded-scan subsection above), and so is the same build
   scan when `REINDEX` rebuilds an index; `DROP INDEX` charges 0.
 - **Uniqueness validation** — the primary-key duplicate check and the unique-index probes
