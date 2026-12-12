@@ -449,9 +449,7 @@ fn resolve_func_call_dispatch(
     // registry). A built-in registration with parameter names takes a call in named notation
     // ([`resolve_named_reserved_call`]); another built-in scalar row has none, so a call in named
     // notation reaches the host functions of the name alone (extensibility.md §4.2.7).
-    if reserved_of(scope).is_scalar_func(&lname)
-        || scope.catalog.host_registry().has_function(&lname)
-    {
+    if reserved_of(scope).is_scalar_func(&lname) || host_registry(scope).has_function(&lname) {
         if named_call(arg_names)
             && let Some(names) = reserved_of(scope).function_param_names(&lname)
         {
@@ -459,7 +457,7 @@ fn resolve_func_call_dispatch(
                 scope, &lname, names, args, arg_names, star, agg, params,
             );
         }
-        if named_call(arg_names) && scope.catalog.host_registry().has_function(&lname) {
+        if named_call(arg_names) && host_registry(scope).has_function(&lname) {
             return resolve_host_only_call(
                 scope, &lname, args, arg_names, star, variadic, agg, params,
             );
@@ -1181,7 +1179,7 @@ pub(crate) fn match_host_literal<'r>(
             params, tf,
         );
     }
-    let registry = scope.catalog.host_registry();
+    let registry = host_registry(scope);
     let unknown: Vec<bool> = (0..args.len())
         .map(|i| literals[i] || matches!(tys[i], ResolvedType::Null))
         .collect();
@@ -1689,7 +1687,7 @@ pub(crate) fn match_coerced<'r>(
     let srcs: Vec<ArgSource> = std::iter::zip(args, tys)
         .map(|(e, t)| arg_source(e, t))
         .collect();
-    let registry = scope.catalog.host_registry();
+    let registry = host_registry(scope);
     let mut cands: Vec<CoercedCandidate> = Vec::new();
     let mut cargs: Option<Vec<GenCallArg>> = None;
     for &id in host_ids {
@@ -3764,10 +3762,10 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         // callback's does (`RExpr::HostFunc` below): an operator infix with its symbol, a function
         // by its name.
         let args = kernel_args(e);
-        if k.op && args.len() == 2 {
+        if k.role == HostCallRole::Operator && args.len() == 2 {
             return binary(args[0], &k.label, args[1]);
         }
-        if k.op && args.len() == 1 {
+        if k.role == HostCallRole::Operator && args.len() == 1 {
             return format!("({} {})", k.label, render_rexpr(args[0]));
         }
         let args: Vec<String> = args.into_iter().map(render_rexpr).collect();

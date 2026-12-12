@@ -139,6 +139,17 @@ as for `DROP TYPE`. `DROP TYPE` and `DROP DOMAIN` of a type a function's signatu
 names. Adding a label to an enum, or an `ALTER TABLE` that changes the columns of a table, whose shape
 a function's kernel declares is `2BP01`, and renaming such a table is `0A000`.
 
+Indexes, checks and generated columns depend on the specific overload they selected.
+Adding a better match affects new SQL. You can drop an unused overload of the same name.
+Views and ordinary defaults still resolve their calls at use time.
+
+When `CREATE OR REPLACE FUNCTION` changes the kernel behind an indexed signature, reads
+skip the stale index and writes fail with `XX002` until you run `REINDEX`. Affected checks
+must be added again and stored generated columns recomputed. While one of these objects
+uses a signature, you cannot add or change a parameter default, name an unnamed
+parameter or change its `VARIADIC` marker (`2BP01`). These changes can affect which
+overload wins, even if the implementation stays the same.
+
 `RENAME TO` is refused (`0A000`) while anything stored uses the function, and is `42723` when the new
 name already has a definition with the same argument types. `SET SCHEMA` is `0A000`. Function DDL is
 transactional: a `ROLLBACK` undoes it.

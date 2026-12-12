@@ -780,7 +780,14 @@ fn agg_function_call(
             // The kernel's node over the values as column references (a node is not shared across
             // threads, so each call binds its own).
             let cols = (0..vals.len()).map(RExpr::Column).collect();
-            let node = engine_kernel_node_of(&f, id, &f.name, host_result.clone(), cols, false);
+            let node = engine_kernel_node_of(
+                &f,
+                id,
+                &f.name,
+                host_result.clone(),
+                cols,
+                HostCallRole::Named,
+            );
             let (exec, rng, _, m) = actx.agg_call_parts();
             let mut scratch = Meter::new();
             let m = match m {

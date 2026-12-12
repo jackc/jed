@@ -98,12 +98,13 @@ fn sort_host_deps(deps: &mut [HostFuncDep]) {
             (0..d.arg_types.len())
                 .map(|i| dep_arg_name(d, i))
                 .collect::<Vec<String>>(),
+            d.file,
         )
     };
     deps.sort_by_cached_key(dep_sort_key);
 }
 
-/// Invoke `visit` on every call of a host function reachable in a resolved expression, in
+/// Invoke `visit` on every registered or SQL-defined function reachable in a resolved expression, in
 /// evaluation-tree order — the shared traversal the index and CHECK dependency rules, the stored
 /// generated column's host-call narrowing and the streaming-scan gate drive
 /// (spec/design/extensibility.md §8.1). A call is a host-function node ([`RExpr::HostFunc`]: a call,
@@ -112,15 +113,6 @@ fn sort_host_deps(deps: &mut [HostFuncDep]) {
 /// function: the cast calls it on every element, so every rule that reads calls reads it
 /// (host-types.md §5.2).
 fn walk_host_calls(node: &RExpr, visit: &mut dyn FnMut(&RExpr, usize) -> Result<()>) -> Result<()> {
-    if node.file_def_call() {
-        // A database's function definition is no host dependency: a persisted use names the
-        // definition, whose own entry records its kernel (executor/funcdef.rs,
-        // builtin-registration.md D12 item 3). Its arguments still are walked.
-        for child in estimator_expression_children(node) {
-            walk_host_calls(child, visit)?;
-        }
-        return Ok(());
-    }
     if let Some(k) = node.kreg() {
         visit(node, k.func)?;
     }
@@ -141,8 +133,8 @@ fn walk_host_calls(node: &RExpr, visit: &mut dyn FnMut(&RExpr, usize) -> Result<
 /// Whether a resolved expression calls a host function anywhere, by [`walk_host_calls`].
 pub(crate) fn rexpr_calls_host(node: &RExpr) -> bool {
     let mut found = false;
-    let _ = walk_host_calls(node, &mut |_, _| {
-        found = true;
+    let _ = walk_host_calls(node, &mut |n, _| {
+        found |= !n.file_def_call();
         Ok(())
     });
     found
@@ -154,7 +146,7 @@ pub(crate) fn rexpr_calls_host(node: &RExpr) -> bool {
 pub(crate) fn rexpr_calls_host_callback(node: &RExpr) -> bool {
     let mut found = false;
     let _ = walk_host_calls(node, &mut |n, _| {
-        found |= n.kreg().is_none();
+        found |= !n.file_def_call() && n.kreg().is_none();
         Ok(())
     });
     found
@@ -169,6 +161,22 @@ fn host_call_text<'a>(node: &'a RExpr, hf: &'a crate::extension::HostFunction) -
     match node {
         RExpr::HostFunc { name, .. } => name,
         _ => &hf.name,
+    }
+}
+
+/// Record every route by which a stored expression selects a function.
+fn binding_role(node: &RExpr) -> &str {
+    if let Some(k) = node.kreg() {
+        return match k.role {
+            HostCallRole::Named => "",
+            HostCallRole::Cast => crate::catalog::CAST_ROLE,
+            HostCallRole::Operator => &k.label,
+        };
+    }
+    match node {
+        RExpr::HostFunc { op: Some(o), .. } => &o.symbol,
+        RExpr::HostFunc { cast: true, .. } | RExpr::ArrayCast { .. } => crate::catalog::CAST_ROLE,
+        _ => "",
     }
 }
 
@@ -196,43 +204,64 @@ fn collect_host_deps(
             // expression records no dependency on it.
             return Ok(());
         }
-        push_host_dep(reg, hf, name, site, out)
+        push_host_dep(reg, hf, name, binding_role(n), site, out)
     })
 }
 
-/// Append `hf`'s dependency to `out` unless one of its signature is there already: a function
+/// Add a role to a recorded binding or record it for the first time. A host function
 /// without a component identity cannot be recorded (`42P17`, naming it `name` in `site`).
 fn push_host_dep(
     reg: &crate::extension::ExtensionRegistry,
     hf: &crate::extension::HostFunction,
     name: &str,
+    role: &str,
     site: &str,
     out: &mut Vec<HostFuncDep>,
 ) -> Result<()> {
+    if let Some(dep) = out.iter_mut().find(|d| dep_sig_matches(d, hf)) {
+        if let Err(i) = dep.roles.binary_search_by(|s| s.as_str().cmp(role)) {
+            dep.roles.insert(i, role.to_string());
+        }
+        return Ok(());
+    }
+    let roles = vec![role.to_string()];
+    if let Some(d) = &hf.def {
+        // SQL definitions can have catalog types in their signatures. Use their
+        // canonical spellings for all slots, including concrete scalars.
+        out.push(HostFuncDep {
+            file: true,
+            roles,
+            name: d.name.clone(),
+            arg_types: vec![no_sig(); d.params.len()],
+            arg_spellings: d.params.iter().map(|p| p.ty.clone()).collect(),
+            result: no_sig(),
+            result_spelling: d.result.clone(),
+            component_id: d.kernel.clone(),
+            semantic_version: d.version,
+        });
+        return Ok(());
+    }
     let Some(component_id) = hf.component_id.clone() else {
         return Err(EngineError::new(
             SqlState::InvalidObjectDefinition,
             format!("host function {name} used in {site} must declare a component identity"),
         ));
     };
-    if !out.iter().any(|d| dep_sig_matches(d, hf)) {
-        // A generic function's family, polymorphic and container slots are recorded by their
-        // spellings (format v85, builtin-registration.md §7 step 7b); the call's bound types are
-        // re-resolved from the stored text, so nothing else is recorded.
-        let (arg_spellings, result_spelling) = match &hf.generic {
-            Some(g) => g.dep_spellings(),
-            None => (Vec::new(), String::new()),
-        };
-        out.push(HostFuncDep {
-            name: hf.name.clone(),
-            arg_types: hf.arg_types.iter().map(|t| reg.persisted_sig(t)).collect(),
-            arg_spellings,
-            result: reg.persisted_sig(&hf.result),
-            result_spelling,
-            component_id,
-            semantic_version: hf.semantic_version,
-        });
-    }
+    let (arg_spellings, result_spelling) = match &hf.generic {
+        Some(g) => g.dep_spellings(),
+        None => (Vec::new(), String::new()),
+    };
+    out.push(HostFuncDep {
+        file: false,
+        roles,
+        name: hf.name.clone(),
+        arg_types: hf.arg_types.iter().map(|t| reg.persisted_sig(t)).collect(),
+        arg_spellings,
+        result: reg.persisted_sig(&hf.result),
+        result_spelling,
+        component_id,
+        semantic_version: hf.semantic_version,
+    });
     Ok(())
 }
 
@@ -260,8 +289,7 @@ pub(crate) fn first_stale_host_call(
 /// depends on, the stored keys are stale, so this returns `XX002`, which the **read** path swallows
 /// (`resolve_index(...).ok()?` → the planner skips the index, a correct heap scan) and a **write**
 /// propagates (the table is read-only until a rebuild). A *missing* function is caught earlier by
-/// resolution itself (`42883`). A no-op for an index that records no host dependency (the common case,
-/// including column-only indexes without a predicate or host exclusion).
+/// resolution itself (`42883`). Plain column indexes without predicates need no expression walk.
 fn verify_index_host_deps(
     node: &RExpr,
     reg: &crate::extension::ExtensionRegistry,
@@ -500,9 +528,26 @@ fn host_dep_matches(hf: &crate::extension::HostFunction, deps: &[HostFuncDep]) -
         return true; // a kernel cast records no dependency (collect_host_deps)
     }
     deps.iter().any(|d| {
-        dep_sig_matches(d, hf)
-            && hf.component_id.as_deref() == Some(d.component_id.as_str())
-            && hf.semantic_version == d.semantic_version
+        if !dep_sig_matches(d, hf) {
+            return false;
+        }
+        if let Some(def) = &hf.def {
+            return hf.unavailable.is_none()
+                && def.result == d.result_spelling
+                && def.kernel == d.component_id
+                && def.version == d.semantic_version;
+        }
+        if hf.component_id.as_deref() != Some(d.component_id.as_str())
+            || hf.semantic_version != d.semantic_version
+        {
+            return false;
+        }
+        if let Some(g) = &hf.generic
+            && !matches!(&g.rule, GenResultRule::Fixed(s) if s.concrete_scalar())
+        {
+            return g.rule.spelling() == d.result_spelling;
+        }
+        d.result_spelling.is_empty() && d.result == hf.result
     })
 }
 
@@ -896,7 +941,14 @@ impl Engine {
                     ));
                 }
                 let expr = p.expr.clone();
-                self.admit_index_expr(table, &expr, None, &mut host_deps, &mut timezone_deps)?;
+                self.admit_index_expr(
+                    table,
+                    &expr,
+                    None,
+                    self.host_registry(),
+                    &mut host_deps,
+                    &mut timezone_deps,
+                )?;
             }
             self.exclusion_host_deps(table, &table.exclusions[xi].elements, &mut host_deps)?;
             sort_host_deps(&mut host_deps);
@@ -943,7 +995,7 @@ impl Engine {
                 ));
             };
             let hf = reg.function(o.func);
-            push_host_dep(reg, hf, &hf.name, "an exclusion constraint", out)?;
+            push_host_dep(reg, hf, &hf.name, symbol, "an exclusion constraint", out)?;
         }
         Ok(())
     }
@@ -1189,7 +1241,14 @@ impl Engine {
         host_deps: &mut Vec<HostFuncDep>,
         timezone_deps: &mut TimeZoneDeps,
     ) -> Result<IndexKeyExpr> {
-        self.admit_index_expr(table, &pred.expr, None, host_deps, timezone_deps)?;
+        self.admit_index_expr(
+            table,
+            &pred.expr,
+            None,
+            self.host_registry(),
+            host_deps,
+            timezone_deps,
+        )?;
         Ok(IndexKeyExpr {
             expr_text: pred.text.clone(),
             expr: pred.expr.clone(),
@@ -5089,14 +5148,24 @@ impl Engine {
             ColumnSource::Added => false,
         };
         self.retype_gist_definitions(&mut table, &type_changed_columns, had_host_gist)?;
-        // A new overload can change the key type, volatility or dependencies.
-        // Admit the rebuilt definitions even when there are no rows to visit.
+        // Only expressions whose inputs changed can choose a new overload.
+        let reads_retyped = |e: &Expr, columns: &[Column]| {
+            check_referenced_columns(e, columns)
+                .iter()
+                .any(|&i| type_changed_columns[i])
+        };
         if type_changed {
             for i in 0..table.indexes.len() {
                 let ix = &table.indexes[i];
-                if ix.predicate.is_some() || ix.keys.iter().any(|k| matches!(k, IndexKey::Expr(_)))
+                let affected =
+                    |e: &IndexKeyExpr| e.unparsed || reads_retyped(&e.expr, &table.columns);
+                if ix.predicate.as_ref().is_some_and(affected)
+                    || ix
+                        .keys
+                        .iter()
+                        .any(|k| matches!(k, IndexKey::Expr(e) if affected(e)))
                 {
-                    table.indexes[i] = self.readmit_index_def(&table, ix)?;
+                    table.indexes[i] = self.readmit_index_def(&table, ix, false)?;
                 }
             }
         }
@@ -5448,9 +5517,15 @@ impl Engine {
                 if table.checks[i].unparsed {
                     return Err(unparsable_check_error(&table.name, &table.checks[i].name));
                 }
+                let check = &table.checks[i];
+                let bindings = if reads_retyped(&check.expr, &table.columns) {
+                    Cow::Borrowed(self.host_registry())
+                } else {
+                    self.host_registry().for_bindings(&check.host_deps)?
+                };
                 let (node, _) = resolve(
-                    &Scope::single(self, &table),
-                    &table.checks[i].expr,
+                    &Scope::single(self, &table).with_bindings(&bindings),
+                    &check.expr,
                     None,
                     &mut AggCtx::Forbidden,
                     &mut ParamTypes::default(),
@@ -6338,12 +6413,13 @@ impl Engine {
         if table.checks.is_empty() {
             return Ok(Vec::new());
         }
-        let scope = Scope::single(self, table);
         let mut out = Vec::with_capacity(table.checks.len());
         for c in &table.checks {
             if c.unparsed {
                 return Err(unparsable_check_error(&table.name, &c.name));
             }
+            let bindings = self.host_registry().for_bindings(&c.host_deps)?;
+            let scope = Scope::single(self, table).with_bindings(&bindings);
             let (mut node, _) = resolve(&scope, &c.expr, None, &mut AggCtx::Forbidden, params)?;
             // Reopen soundness (spec/design/extensibility.md §7.1.2): every host call must still match
             // the dependency persisted with the check, else XX002 before any mutation. Verified
@@ -6381,24 +6457,24 @@ impl Engine {
         verify_index_timezone_deps(&def.timezone_deps, &self.session.env)?;
         // A GiST index's host opclasses must still be the ones that built its bounds (§7 step 7c).
         verify_opclass_deps(table, def)?;
+        let bindings = self.index_bindings(def)?;
         let mut keys = Vec::with_capacity(def.keys.len());
         for k in &def.keys {
-            keys.push(self.resolve_index_key(table, &def.name, k, params)?);
+            keys.push(self.resolve_index_key(table, &def.name, k, params, &bindings)?);
         }
         // Re-resolve a partial index's predicate against the table's current columns (indexes.md §9).
         let predicate = match &def.predicate {
             None => None,
             Some(p) => {
-                let scope = Scope::index(self, table);
+                let scope = Scope::index(self, table).with_bindings(&bindings);
                 Some(resolve_boolean_filter_unfolded(&scope, &p.expr, params)?)
             }
         };
         // Reopen soundness (extensibility.md §8.1/§11, step 4): if this index depends on host
         // functions, verify each still matches the dependency persisted with the index. A mismatch is
         // `XX002`, which the read path swallows (`resolve_index(...).ok()?` → the planner skips it and
-        // heap-scans) and a write propagates (the table is read-only until a rebuild). A no-op for the
-        // common index that records no host dependency.
-        if !def.host_deps.is_empty() {
+        // heap-scans) and a write propagates (the table is read-only until a rebuild).
+        if predicate.is_some() || keys.iter().any(|k| matches!(k, ResolvedKey::Expr(..))) {
             let reg = self.host_registry();
             for k in &keys {
                 if let ResolvedKey::Expr(rexpr, ..) = k {
@@ -6442,6 +6518,21 @@ impl Engine {
         (keys, predicate)
     }
 
+    /// A plain column index with no predicate or host exclusion resolves no calls.
+    fn index_bindings(
+        &self,
+        def: &IndexDef,
+    ) -> Result<Cow<'_, crate::extension::ExtensionRegistry>> {
+        let reg = self.host_registry();
+        if def.predicate.is_none()
+            && def.host_deps.is_empty()
+            && def.keys.iter().all(|k| matches!(k, IndexKey::Column(_)))
+        {
+            return Ok(Cow::Borrowed(reg));
+        }
+        reg.for_bindings(&def.host_deps)
+    }
+
     /// One index key element resolved for maintenance: a column keeps its ordinal; an expression
     /// resolves to an `RExpr` + its encoding `Type` + collation.
     fn resolve_index_key(
@@ -6450,11 +6541,12 @@ impl Engine {
         index: &str,
         key: &IndexKey,
         params: &mut ParamTypes,
+        bindings: &crate::extension::ExtensionRegistry,
     ) -> Result<ResolvedKey> {
         match key {
             IndexKey::Column(ord) => Ok(ResolvedKey::Column(*ord)),
             IndexKey::Expr(e) => {
-                let scope = Scope::index(self, table);
+                let scope = Scope::index(self, table).with_bindings(bindings);
                 // Unfolded: the caller verifies its host dependencies, then folds it
                 // ([`fold_index_exprs`](Self::fold_index_exprs), planner.md §3.7).
                 let (rexpr, rtype) =
@@ -6481,6 +6573,9 @@ impl Engine {
         if def.unparsed() {
             return Ok(Err(IndexDeriveSkip::Unparsable));
         }
+        let Ok(bindings) = self.index_bindings(def) else {
+            return Ok(Err(IndexDeriveSkip::HostFunction));
+        };
         let params = &mut ParamTypes::default();
         let mut host = false;
         let mut loaded = false;
@@ -6494,7 +6589,7 @@ impl Engine {
         };
         let mut keys = Vec::with_capacity(def.keys.len());
         for k in &def.keys {
-            match self.resolve_index_key(table, &def.name, k, params) {
+            match self.resolve_index_key(table, &def.name, k, params, &bindings) {
                 Ok(rk) => keys.push(rk),
                 Err(e) => note(e),
             }
@@ -6502,7 +6597,7 @@ impl Engine {
         let predicate = match &def.predicate {
             None => None,
             Some(p) => {
-                let scope = Scope::index(self, table);
+                let scope = Scope::index(self, table).with_bindings(&bindings);
                 match resolve_boolean_filter_unfolded(&scope, &p.expr, params) {
                     Ok(pred) => Some(pred),
                     Err(e) => {
@@ -6521,9 +6616,7 @@ impl Engine {
             })
             .chain(predicate.as_ref());
         for rexpr in exprs {
-            if !def.host_deps.is_empty()
-                && verify_index_host_deps(rexpr, reg, &def.host_deps).is_err()
-            {
+            if verify_index_host_deps(rexpr, reg, &def.host_deps).is_err() {
                 host = true;
             }
         }
@@ -6624,7 +6717,10 @@ impl Engine {
         if check.unparsed {
             return Ok(Err(IndexDeriveSkip::Unparsable));
         }
-        let scope = Scope::single(self, table);
+        let Ok(bindings) = self.host_registry().for_bindings(&check.host_deps) else {
+            return Ok(Err(IndexDeriveSkip::HostFunction));
+        };
+        let scope = Scope::single(self, table).with_bindings(&bindings);
         let params = &mut ParamTypes::default();
         let mut node = match resolve(&scope, &check.expr, None, &mut AggCtx::Forbidden, params) {
             Ok((node, _)) => node,
@@ -7222,6 +7318,7 @@ impl Engine {
                             table,
                             expr,
                             Some(kind),
+                            self.host_registry(),
                             &mut host_deps,
                             &mut timezone_deps,
                         )?
@@ -7501,7 +7598,7 @@ impl Engine {
                     .iter()
                     .find(|i| &i.name == name)
                     .expect("a REINDEX target index belongs to its table");
-                let def = self.readmit_index_def(table, old)?;
+                let def = self.readmit_index_def(table, old, true)?;
                 let entries = self.build_index_entries(Some(scope), table, &def, &mut meter)?;
                 rebuilt.push((scope.clone(), table_key.clone(), def, entries));
             }
@@ -7539,7 +7636,7 @@ impl Engine {
     /// its host-function and timezone dependencies re-collected from the current environment exactly
     /// as CREATE INDEX collects them (a missing function 42883, a no-longer-admissible one 42P17, an
     /// unloaded named zone 22023). Column keys, uniqueness, method, and predicate text carry over.
-    fn readmit_index_def(&self, table: &Table, old: &IndexDef) -> Result<IndexDef> {
+    fn readmit_index_def(&self, table: &Table, old: &IndexDef, reindex: bool) -> Result<IndexDef> {
         let unparsed = old
             .keys
             .iter()
@@ -7553,6 +7650,13 @@ impl Engine {
         }
         let mut host_deps: Vec<HostFuncDep> = Vec::new();
         let mut timezone_deps = TimeZoneDeps::default();
+        // REINDEX refreshes implementations, preserving the selected overloads.
+        // ALTER TYPE must instead resolve against the new operand types.
+        let bindings = if reindex {
+            self.index_bindings(old)?
+        } else {
+            Cow::Borrowed(self.host_registry())
+        };
         for k in &old.keys {
             if let IndexKey::Expr(e) = k {
                 let ty = self
@@ -7560,6 +7664,7 @@ impl Engine {
                         table,
                         &e.expr,
                         Some(old.kind),
+                        &bindings,
                         &mut host_deps,
                         &mut timezone_deps,
                     )?
@@ -7571,7 +7676,14 @@ impl Engine {
             }
         }
         if let Some(pred) = &old.predicate {
-            self.admit_index_expr(table, &pred.expr, None, &mut host_deps, &mut timezone_deps)?;
+            self.admit_index_expr(
+                table,
+                &pred.expr,
+                None,
+                &bindings,
+                &mut host_deps,
+                &mut timezone_deps,
+            )?;
         }
         // Check every key, even for an empty table or a repeated type. REINDEX
         // may refresh a component or version, never replace a missing class.
@@ -7744,13 +7856,14 @@ impl Engine {
         table: &Table,
         expr: &Expr,
         key_kind: Option<IndexKind>,
+        bindings: &crate::extension::ExtensionRegistry,
         host_deps: &mut Vec<HostFuncDep>,
         tz: &mut TimeZoneDeps,
     ) -> Result<Option<Type>> {
         // A subquery is not a deterministic function of the row — 0A000 (the resolver admits an
         // uncorrelated one, so it is rejected here, before resolution).
         reject_index_predicate_structure(expr)?;
-        let scope = Scope::index(self, table);
+        let scope = Scope::index(self, table).with_bindings(bindings);
         let mut pt = ParamTypes::for_index();
         let (node, ty) = if key_kind.is_none() {
             // Unfolded: a folded immutable host call is still a dependency (planner.md §3.7).

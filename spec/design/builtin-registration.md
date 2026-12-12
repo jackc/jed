@@ -1116,7 +1116,8 @@ weakens the first and third.
      equality operators' join strategies and D8 keeps comparisons closed.
 3. **A definition is a catalog object in the file, with PostgreSQL's dependencies.**
    - A function depends on its argument and result types and on its kernel's name and component
-     version (D5's dependency, recorded on the definition rather than on each use).
+     version. A v91 dependency also records the implementation used to compute stored data
+     ([extensibility.md §8.0](extensibility.md)).
    - An index, `CHECK`, view, generated column, operator, cast or aggregate depends on the
      functions it uses.
    - `DROP TYPE`, or an `ALTER` that breaks a kernel's declared shape, is refused while a function
@@ -1198,9 +1199,10 @@ weakens the first and third.
        domain checks each element. A **domain-typed result is not checked**, as PostgreSQL does not
        check what an `internal` or C function returns (its function-call step has no domain
        coercion; checked against PostgreSQL 18: `int4um` declared `RETURNS posint` returns `-5`).
-     - **Persisted uses.** A use is matched by the function's name across its overloads
-       (conservative): a `CHECK`, index, column default or generated column naming it makes `DROP
-       FUNCTION` `2BP01` and its `CASCADE` `0A000` (DROP TYPE's precedent, composite.md §7: a
+     - **Persisted uses.** Indexes, checks and generated expressions depend on the selected
+       signature ([extensibility.md §8.0](extensibility.md)). Views and defaults conservatively
+       match the name across overloads. A `CHECK`, index, column default or generated column
+       using the function makes `DROP FUNCTION` `2BP01` and its `CASCADE` `0A000` (DROP TYPE's precedent, composite.md §7: a
        stored expression is not dropped); a view or another definition's default makes it
        `2BP01`, and `CASCADE` drops them. `ALTER FUNCTION … RENAME TO` is `0A000` while any use
        names the function (persisted uses name it by text). A virtual generated column may not
@@ -1303,8 +1305,9 @@ weakens the first and third.
        cast between two built-in types is `0A000`. `WITHOUT FUNCTION` and `WITH INOUT` are `0A000`. A
        file cast applies wherever a registered cast of its context does (arg-coercion.md §4.2).
      - **Dependencies.** A persisted use (a `CHECK`, default or generated expression, index key
-       or predicate, domain check, function `DEFAULT` or view) is stored text re-resolved on every
-       load, so it depends on whatever it resolves through. `DROP` of an operator, aggregate or cast
+       or predicate, domain check, function `DEFAULT` or view) is stored text. On use,
+       v91 restricts scalar resolution for indexes, checks and generated expressions to the
+       overloads selected at admission ([extensibility.md §8.0](extensibility.md)). `DROP` of an operator, aggregate or cast
        re-resolves every persisted use without the dropped definitions; one whose resolution
        changes (an error, another operator, or a fallback such as the I/O cast) is a dependent:
        `2BP01`, with `CASCADE` dropping the views and `0A000` for a stored expression, as D12a's
@@ -3444,11 +3447,10 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    format bump. *Planned 2026-12-11* as the sub-steps below, in order, each alone and each a
    format version of its own, Go first, then Rust and TypeScript. §3.7 item 4 (generic host
    functions in a persisted expression, step 3a's `0A000`) joins them: it is the remaining
-   persisted-dependency format change. §3.7 item 3 needs nothing (D5). D12's definitions already
-   carry their own dependency (a kernel's name and version on the function entry), so what remains
-   is the **preloaded** tier's: by D5 a persisted use records a dependency on every registration
-   outside the reserved component — a host function, and (7c) a host opclass — and a use of one
-   that is stale is refused where its stored data would be extended, never read silently stale.
+   persisted-dependency format change in this step. §3.7 item 3 needs nothing (D5).
+   D12's definitions carry the kernel name and version. The following steps cover the
+   **preloaded** tier's dependencies. Format v91 extends this to scalar bindings across
+   tiers ([extensibility.md §8.0](extensibility.md)).
 
    **7a. Host functions in stored generated columns and domains** (§3.7 item 1; format v84).
    - **Admission.** A **stored** generated column may call a preloaded host function (directly,

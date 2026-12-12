@@ -307,7 +307,6 @@ impl Engine {
     ) -> Result<Vec<Option<RExpr>>> {
         let mut out = Vec::with_capacity(table.columns.len());
         let raw = raw_generated_table(table);
-        let scope = Scope::single(self, &raw);
         for (i, col) in table.columns.iter().enumerate() {
             let Some(ge) = &col.generated else {
                 out.push(None);
@@ -321,6 +320,8 @@ impl Engine {
             if ge.unparsed {
                 return Err(unparsable_generated_error(&table.name, &col.name));
             }
+            let bindings = self.host_registry().for_bindings(&ge.host_deps)?;
+            let scope = Scope::single(self, &raw).with_bindings(&bindings);
             let node = match &col.ty {
                 Type::Scalar(s) => {
                     resolve(&scope, &ge.expr, Some(*s), &mut AggCtx::Forbidden, params)?.0
@@ -719,7 +720,10 @@ pub(crate) fn resolve_virtual_column(
         };
     }
     // The body: the relation alone, at its own offset, under its catalog names.
-    let mut body = Scope::empty(scope.catalog);
+    // Virtual expressions only admit built-ins. An overload added later must
+    // not become callable when the column is expanded, even in a subquery.
+    let bindings = scope.catalog.host_registry().for_bindings(&ge.host_deps)?;
+    let mut body = Scope::empty(scope.catalog).with_bindings(&bindings);
     body.allow_subquery = true;
     body.parent = anc.parent;
     body.ctes = anc.ctes;
@@ -944,7 +948,8 @@ impl Engine {
         let mut t = raw_generated_table(table).into_owned();
         t.columns[ci] = target.clone();
         t.columns[ci].generated_virtual = false;
-        let scope = Scope::single(self, &t);
+        let bindings = self.host_registry().for_bindings(&ge.host_deps)?;
+        let scope = Scope::single(self, &t).with_bindings(&bindings);
         let mut pt = ParamTypes::for_index();
         let err = || {
             assignment_error(format!(
@@ -983,8 +988,8 @@ impl Engine {
             return Ok(());
         }
         // The stored values keep the implementations that computed them, so the recorded ones must
-        // still be registered (XX002 otherwise); the new type may resolve another overload, so the
-        // list is then re-recorded from this resolution (builtin-registration.md §7 step 7a).
+        // still be registered (XX002 otherwise). Re-collect after coercion to the new result type
+        // (builtin-registration.md §7 step 7a).
         if let Some(f) = stale_host_dep(self.host_registry(), &ge.host_deps) {
             return Err(stale_generated_error(&table.name, &target.name, f));
         }

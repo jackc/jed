@@ -38,6 +38,11 @@ by the application, or the database's) is `42710`. The types may be built-in or 
 these, as long as one of them is not jed's. As in PostgreSQL, a cast to or from a domain is created but
 never applied: a domain value converts as its base type does. `WITHOUT FUNCTION` and `WITH INOUT` are `0A000`.
 
+Adding a cast affects new SQL. An existing index, check or generated column keeps the
+conversion selected when it was defined. For example, if an index already converts a
+host value to text using the type's output routine, adding a cast to text leaves that
+index unchanged. Recreate the index to use the new cast.
+
 ## DROP CAST
 
 ```sql

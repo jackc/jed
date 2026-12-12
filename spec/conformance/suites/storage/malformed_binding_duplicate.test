@@ -1,0 +1,4 @@
+# The persisted function names the same operator role twice.
+# requires: harness.fixture_open, harness.fixture_open_error
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_binding_duplicate.jed error XX001

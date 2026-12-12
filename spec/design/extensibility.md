@@ -800,7 +800,7 @@ text keep the operator spelling: `EXPLAIN` renders it infix with its symbol, `(a
 built-in operator ([explain.md](explain.md)); a host operator's result of a collatable type carries
 its operands' collation, as `||`'s does ([collation.md §1](collation.md)). A `CHECK`,
 index expression, or view body is stored as its token sequence, so `a && b` is re-resolved through
-the registry on every statement. The dependency it records is the resolved function's identity, so
+the registry on every statement. For checked or indexed data, §8.0 records the selected operator and function identity, so
 rebinding the symbol to a different function is a dependency mismatch (§7.1, §11), not a silent
 change.
 
@@ -1960,6 +1960,7 @@ never noticed the swap.
   signature** reachable anywhere in the expression: `(name, arg types, result, component_id,
   semantic_version)`. It walks through casts, `CASE`, and function arguments, deduplicates, and
   sorts exactly as §8.1 does, then persists the list with the check (format below).
+  The v91 list preserves overload selection as specified in §8.0.
 - **Verification on use.** Whenever a statement resolves a table's checks **in order to evaluate
   them**, it verifies each check's resolved host calls against that check's persisted list, using
   the same comparison as the index path. A call whose current registration has a different
@@ -1995,7 +1996,8 @@ never noticed the swap.
   **every row of the end state** re-collects that check's list from its end-state resolution instead
   of verifying the old one. The two such statements are `ADD CONSTRAINT` (the rebuild above) and
   `ALTER COLUMN … TYPE`, which re-validates every surviving check and can select a different host
-  overload for the retyped column. This is sound for the same reason the rebuild is: every stored
+  overload for the retyped column. Checks on unrelated columns retain their selected
+  signatures (§8.0). This is sound for the same reason the rebuild is: every stored
   row has just been checked with the current implementation. So an `ALTER COLUMN … TYPE` over a
   stale check also re-stamps it, or fails `23514` and changes nothing. `RENAME COLUMN` only
   re-renders the text, so the list carries over unchanged.
@@ -2062,6 +2064,58 @@ There is no new error code: `42P17`, `42883`, and `XX002` are all registered.
 Host functions and host types touch indexing in two very different ways. Keep them separate: the
 first is cheap and high-value; the second is the frontier.
 
+### 8.0 Persisted scalar bindings (v91)
+
+An overload added after creation must not change a stored key, its partial predicate, a
+constraint, or a stored generated value. PostgreSQL keeps the selected functions in its
+parsed expression. jed keeps the expression text and records the *selected overloads*
+in its dependency list. This also applies to an expression that used only built-ins.
+For example, an index on `sqrt(v)` over an i32 column still calls the numeric square root
+after an extension adds `sqrt(i32)`. Fresh SQL chooses the new overload. It can use the
+old index only if its resolved expression matches. `REINDEX` rebuilds the **same**
+expression. Drop and create a new index to select the newer overload.
+
+The binding unit is an index (all its expression keys, predicate and exclusion operators),
+a table or domain check, or a stored generation expression. Before folding, collect the
+distinct scalar signatures and the roles in which they were used. Each role names an
+operator symbol, is empty for a named call, or is `::` for a registered cast (including
+implicit and array element casts). Operator arity follows from the signature. A function
+used under several symbols contributes all those roles. Adding a cast through a function
+already called by name must not displace a stored I/O conversion. Only recorded cast
+functions, built-in conversions and direct engine cast kernels enter cast resolution.
+A SQL-defined function has its own origin, declared signature and result, kernel name and
+version. For host functions retain the existing component and version rules. See
+[format.md](../fileformat/format.md) for the bytes.
+
+Reconstruct the overload candidates for the stored expression from the reserved built-ins
+and these recorded signatures in their original roles. There is no new candidate for an
+empty list. The ordinary resolver still inserts conversions, checks types and binds
+parameters, with the same registry IDs used by fresh SQL. A missing binding cannot silently
+fall through to another overload. The existing missing-function and version-mismatch
+rules apply, including heap fallback and refusal of writes for an unusable index.
+A replacement kernel for a SQL definition with the same signature changes the implementation
+and requires the same rebuild as a host version change. An explicit rebuild may refresh
+the implementation of a selected signature. A column type change that re-admits an
+expression over new input types can choose overloads for those types. Retyping only
+the generated result does not change the overloads used to compute it. Virtual columns
+admit only built-ins and keep that restriction on expansion, including correlated reads.
+
+`DROP FUNCTION` and `DROP OPERATOR` must consider the original binding, even after
+a better overload appears. An unrelated overload can be dropped. A parameter default
+expanded into a stored call uses the same binding restrictions as the call. Replacing
+the default text could silently change stored values with no kernel or version change.
+Adding a default, naming an unnamed parameter or changing a `VARIADIC` marker can
+make a different overload eligible at an existing call. For example, an index may use
+both `f(i64)` and `f(i32,i32)`. Adding a default to the second overload can redirect
+`f(v)` on an i32 column, even though the set of signatures is unchanged. Reject such
+changes with `2BP01` while a stored expression depends on the changed signature.
+The list records signatures, so this also covers calls with all arguments supplied.
+The usual definition errors, including `42P13` for removing defaults, take precedence.
+
+The host remains responsible for versioning behavioral changes including changes to its
+conversion rules. Views and ordinary defaults follow the separate late-binding contract
+in §7.1.1. No per-expression registration numbers or source offsets appear in a file.
+
 ### 8.1 Expression & partial indexes over host functions — persist *resolved dependencies* (✅ landed)
 
 > **✅ Landed (all three cores, `format_version` 31, delivery step 4).** An immutable host function
@@ -2072,8 +2126,8 @@ first is cheap and high-value; the second is the frontier.
 > re-checks each dependency against the current registry: a **read** whose candidate index no longer
 > matches silently skips it (a correct heap scan); a **write** that would maintain it is refused
 > (`XX002` on a component/version mismatch, `42883` on a missing function) — the table is read-only
-> for that index until a rebuild — `REINDEX`, which re-resolves the expression against the current
-> registry and re-records each dependency ([indexes.md](indexes.md) §10) — never a silent stale-key read. This also **closed a latent bug**: a
+> for that index until a rebuild — `REINDEX`, which keeps the selected overloads (§8.0)
+> and refreshes their implementation dependencies ([indexes.md](indexes.md) §10) — never a silent stale-key read. This also **closed a latent bug**: a
 > host function (even a `volatile` one) previously leaked into an index expression, because the
 > immutability gate was a purely syntactic walk that never saw host functions; now a non-immutable or
 > unversioned host function in an index is `42P17`. **Generic functions (format v85,

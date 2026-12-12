@@ -345,7 +345,8 @@ impl Engine {
             ));
         }
         let table = domain_value_table(d, self.read_snap().default_collation());
-        let scope = Scope::single(self, &table);
+        let bindings = self.host_registry().for_bindings(&c.host_deps)?;
+        let scope = Scope::single(self, &table).with_bindings(&bindings);
         let mut sub = ParamTypes::default();
         self.domain_plan_depth.set(depth + 1);
         let resolved = resolve(&scope, &c.expr, None, &mut AggCtx::Forbidden, &mut sub);

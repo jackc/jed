@@ -9,7 +9,9 @@ use crate::host_type::{CastContext, HostCastEntry, HostGistEntry};
 /// The statement's frozen host registry.
 pub(crate) fn host_registry<'a>(scope: &Scope<'a>) -> &'a ExtensionRegistry {
     // The database's function definitions follow the preloaded functions (executor/funcdef.rs).
-    scope.catalog.host_registry()
+    scope
+        .bindings
+        .unwrap_or_else(|| scope.catalog.host_registry())
 }
 
 /// The reserved tier of the statement's registry (builtin-registration.md §7 step 6a).
@@ -66,20 +68,27 @@ pub(crate) fn sig_col_type(registry: &ExtensionRegistry, t: &SigType) -> ColType
     }
 }
 
-/// The call node of host function `id`: a function call named `label`, or (`op`) a host operator
-/// spelled `label`. A function naming an engine kernel binds to the kernel's built-in node
+/// A registered scalar can have several uses in one stored expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostCallRole {
+    Named,
+    Operator,
+    Cast,
+}
+
+/// The call node of host function `id`. A function naming an engine kernel binds to the kernel's built-in node
 /// ([`engine_kernel_call_node`]).
 pub(crate) fn host_call_node(
     registry: &ExtensionRegistry,
     id: usize,
     label: &str,
     args: Vec<RExpr>,
-    op: bool,
+    role: HostCallRole,
 ) -> (RExpr, ResolvedType) {
     let f = registry.function(id);
     if f.ekernel.is_some() {
         // A function naming an engine kernel is the built-in node that runs the kernel.
-        return engine_kernel_call_node(registry, id, label, args, op);
+        return engine_kernel_call_node(registry, id, label, args, role);
     }
     if f.generic.is_some() {
         // A generic function matched exactly has only concrete scalar argument slots, so its rule
@@ -93,9 +102,9 @@ pub(crate) fn host_call_node(
                 .collect(),
             result: exact_generic_result(registry, f),
         };
-        return generic_host_call_node(registry, id, label, args, call);
+        return generic_host_call_node(registry, id, label, args, call, role);
     }
-    let op = if op {
+    let op = if role == HostCallRole::Operator {
         Some(host_operator_entry(registry, label, id))
     } else {
         None
@@ -110,7 +119,8 @@ pub(crate) fn host_call_node(
             volatile: f.volatility == crate::extension::Volatility::Volatile,
             cost: f.cost,
             trap: host_trap_class(f),
-            strict: f.strict,
+            strict: f.strict || role == HostCallRole::Cast,
+            cast: role == HostCallRole::Cast,
             coll: None,
             generic: None,
             call_sigs: None,
@@ -185,7 +195,7 @@ pub(crate) fn host_cast_node(registry: &ExtensionRegistry, c: &HostCastEntry, ar
         Some(k) if f.cast_kernel => k.name.to_string(),
         _ => f.name.clone(),
     };
-    let mut node = match (&c.src_rt, &c.dst_rt) {
+    match (&c.src_rt, &c.dst_rt) {
         // A database's catalog cast (CREATE CAST over a catalog type, builtin-registration.md
         // D12b): its function's call over the pair's types.
         (Some(src), Some(dst)) => {
@@ -199,15 +209,12 @@ pub(crate) fn host_cast_node(registry: &ExtensionRegistry, c: &HostCastEntry, ar
                     ctys: vec![src.clone()],
                     result: dst.clone(),
                 },
+                HostCallRole::Cast,
             )
             .0
         }
-        _ => host_call_node(registry, c.func, &name, vec![arg], false).0,
-    };
-    if let RExpr::HostFunc { strict, .. } = &mut node {
-        *strict = true;
+        _ => host_call_node(registry, c.func, &name, vec![arg], HostCallRole::Cast).0,
     }
-    node
 }
 
 /// The first host candidate whose declared types equal the argument types exactly.
@@ -472,7 +479,13 @@ fn resolve_host_operator_call(
     if let Some(id) = host_exact_match(registry, &ids, &tys) {
         note_host_call(params, registry, id);
         let rargs = coerce_domain_arg_list(scope, registry.function(id), rargs, params)?;
-        return Ok(Some(host_call_node(registry, id, sym, rargs, true)));
+        return Ok(Some(host_call_node(
+            registry,
+            id,
+            sym,
+            rargs,
+            HostCallRole::Operator,
+        )));
     }
     // PostgreSQL's operator rule: an unknown-typed operand (a bare string literal, NULL or $N) is
     // first assumed to have the other operand's type, and an exact match on that wins before any
@@ -499,7 +512,13 @@ fn resolve_host_operator_call(
             tys[i] = t;
             note_host_call(params, registry, id);
             let rargs = coerce_domain_arg_list(scope, registry.function(id), rargs, params)?;
-            return Ok(Some(host_call_node(registry, id, sym, rargs, true)));
+            return Ok(Some(host_call_node(
+                registry,
+                id,
+                sym,
+                rargs,
+                HostCallRole::Operator,
+            )));
         }
     }
     let forms = operator_forms(registry, registry.hosts.operators_for(sym));
@@ -545,7 +564,13 @@ pub(crate) fn resolve_host_prefix_operator(
     let found = if let Some(id) = host_exact_match(registry, &ids, &tys) {
         note_host_call(params, registry, id);
         let rargs = coerce_domain_arg_list(scope, registry.function(id), rargs, params)?;
-        Some(host_call_node(registry, id, sym, rargs, true))
+        Some(host_call_node(
+            registry,
+            id,
+            sym,
+            rargs,
+            HostCallRole::Operator,
+        ))
     } else {
         let forms = operator_forms(registry, registry.hosts.prefix_operators_for(sym));
         match resolve_coerced_call_with(
@@ -2524,7 +2549,7 @@ pub(crate) fn gist_host_match<'e>(
     // A registered kernel retains its function identity even when lowered to an
     // equality or AND node. Never treat that node as a native operator here.
     if let Some(k) = filter.kreg() {
-        if k.op || k.def {
+        if k.role == HostCallRole::Operator || k.def {
             return None;
         }
         return predicate(k.func, kernel_args(filter));
@@ -2837,13 +2862,15 @@ mod registration_tests {
                 .expect("register hf")
                 .build();
             let reg = env.functions();
-            let (call, _) = host_call_node(reg, 0, "hf", vec![RExpr::Param(0)], false);
+            let (call, _) =
+                host_call_node(reg, 0, "hf", vec![RExpr::Param(0)], HostCallRole::Named);
             assert_eq!(
                 rexpr_is_constant(&call),
                 want,
                 "volatility {v:?} over a parameter"
             );
-            let (col, _) = host_call_node(reg, 0, "hf", vec![RExpr::Column(0)], false);
+            let (col, _) =
+                host_call_node(reg, 0, "hf", vec![RExpr::Column(0)], HostCallRole::Named);
             assert!(
                 !rexpr_is_constant(&col),
                 "volatility {v:?} over a column: constant, want not"

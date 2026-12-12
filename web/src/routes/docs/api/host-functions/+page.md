@@ -687,8 +687,14 @@ index or `CHECK`, while the component groups an extension's registrations for re
 
 An `immutable` host function may be the key (or partial-`WHERE` predicate) of an index —
 `CREATE INDEX ON t (geo_hash(location))` — so a derived value is indexed without any extra machinery.
-Because the same SQL text re-binds to *your* code on reopen, an index like this must be able to tell
-whether the code still matches. So an index-backing function declares two more things:
+
+jed remembers the function signature and the operator symbol that selected it. Suppose an
+index calls `sqrt(n)` on an `i32` column. If you later register `sqrt(i32)`, new SQL can
+choose it while the index keeps the original built-in square root. Checks and generated
+columns also keep their original overloads. The planner uses an expression index only
+when the query matches its resolved expression.
+
+To identify the implementation on reopen, an index-backing function declares two more things.
 
 - **`component_id`** — a stable string naming the *implementation* (e.g. `"com.example/geo_hash"`),
   independent of the SQL name.
@@ -702,8 +708,8 @@ it is refused (`XX002` on a mismatch, `42883` when the function is missing) — 
 result. A non-`immutable` or unversioned host function used in an index is rejected up front with
 `42P17`. To adopt the new version, rebuild the index with
 [`REINDEX`](../../sql/indexes/#reindex) — `REINDEX INDEX geo_idx` (or
-`REINDEX TABLE`, `REINDEX DATABASE`) re-resolves the expression against your current functions,
-records their new identity, and rebuilds the keys, all or nothing.
+`REINDEX TABLE`, `REINDEX DATABASE`) refreshes the implementation and rebuilds the
+keys atomically. To switch to a newly added overload, drop and recreate the index.
 
 ## In `DEFAULT` and `CHECK`
 

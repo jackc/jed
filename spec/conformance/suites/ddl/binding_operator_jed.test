@@ -1,0 +1,69 @@
+# A cheaper overload changes ### in a partial index from strict containment to
+# inclusive containment. Both host functions and the cidr-to-inet cast already
+# appear elsewhere in each predicate. Comparing sets of signatures misses this.
+# The inet extension plus DDL exercises the switch in memory and across reopens.
+# requires: host.types, host.operators, host.persisted_deps, host.gist_opclass, host.gist_exclude, ddl.create_operator, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, ddl.index_partial, ddl.gist_index, ddl.exclusion_constraint, ddl.reindex, dml.insert, dml.insert_select, query.set_returning, expr.text_concat, query.select, query.where_eq, query.index_partial, expr.generic_operator, cast.explicit, types.i32, types.boolean
+# load-extension: inet
+
+statement ok
+CREATE OPERATOR ### (FUNCTION = network_sub, LEFTARG = inet, RIGHTARG = inet)
+
+statement ok
+CREATE TABLE networks (id i32 PRIMARY KEY, v cidr)
+
+statement ok
+INSERT INTO networks VALUES (1, '10.0.0.0/8')
+
+# Enough rows for a selective read to pick the index if it looks usable.
+statement ok
+INSERT INTO networks SELECT g, ('100.' || g::text || '.0.0/16')::cidr FROM generate_series(100, 199) g
+
+statement ok
+CREATE UNIQUE INDEX networks_uq ON networks (v)
+  WHERE (v ### v) OR (network_sub(v::inet, v::inet) AND network_subeq(v, v))
+
+statement ok
+CREATE TABLE leases (id i32 PRIMARY KEY, v cidr,
+  CONSTRAINT leases_excl EXCLUDE USING gist (v inet_ops WITH &&)
+  WHERE ((v ### v) OR (network_sub(v::inet, v::inet) AND network_subeq(v, v))))
+
+statement ok
+INSERT INTO leases VALUES (1, '10.0.0.0/8')
+
+query B nosort
+SELECT v ### v FROM networks WHERE id = 1
+----
+false
+
+statement ok
+CREATE OPERATOR ### (FUNCTION = network_subeq, LEFTARG = cidr, RIGHTARG = cidr)
+
+# The old index has no entries. Reads must find the existing row on the heap.
+query I nosort
+SELECT id FROM networks WHERE v = '10.0.0.0/8'
+  AND ((v ### v) OR (network_sub(v::inet, v::inet) AND network_subeq(v, v)))
+----
+1
+
+# Both original predicates still evaluate to false, including after REINDEX.
+statement ok
+INSERT INTO networks VALUES (2, '10.0.0.0/8')
+
+statement ok
+INSERT INTO leases VALUES (2, '10.0.0.0/8')
+
+statement ok
+REINDEX INDEX networks_uq
+
+statement ok
+REINDEX INDEX leases_excl
+
+statement ok
+INSERT INTO networks VALUES (3, '10.0.0.0/8')
+
+statement ok
+INSERT INTO leases VALUES (3, '10.0.0.0/8')
+
+# A new index uses the more specific operator and sees the duplicates.
+statement error 23505
+CREATE UNIQUE INDEX now_inclusive ON networks (v) WHERE v ### v

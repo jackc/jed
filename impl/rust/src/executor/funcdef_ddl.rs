@@ -468,6 +468,24 @@ impl Engine {
                 self.check_func_default(&entry, i, &args[i])?;
             }
         }
+        // A new call form can redirect a stored call to another overload
+        // already used in the same expression (extensibility.md §8.0).
+        if let Some(old) = snap.function_def(&d.key())
+            && old.params.iter().zip(&d.params).any(|(a, b)| {
+                a.name != b.name
+                    || a.variadic != b.variadic
+                    || a.default.as_ref().map(|d| &d.text) != b.default.as_ref().map(|d| &d.text)
+            })
+            && !self.stored_func_uses(old, false).is_empty()
+        {
+            return Err(EngineError::new(
+                SqlState::DependentObjectsStillExist,
+                format!(
+                    "cannot change call forms of function {} because stored expressions depend on it",
+                    old.display()
+                ),
+            ));
+        }
         let d = Arc::unwrap_or_clone(d);
         self.working_mut().put_function(d);
         done()
@@ -585,13 +603,13 @@ impl Engine {
         done()
     }
 
-    /// Every object using a definition named like `d`: the stored expressions (column defaults,
-    /// generation expressions, CHECKs, index keys and predicates, domain defaults and checks), the
-    /// views, and the other definitions whose DEFAULT calls it. A use names the function by name,
-    /// so with several definitions of a name each is used by every use of the name.
-    fn func_uses(&self, d: &FuncDef, dropping: &[Arc<FuncDef>]) -> Vec<FuncUse> {
+    /// Stored scalar bindings identify the definition by its exact declared
+    /// signature, including uses through operators, casts and omitted arguments.
+    /// Column and domain defaults remain late-bound and depend on the name.
+    fn stored_func_uses(&self, d: &FuncDef, include_defaults: bool) -> Vec<FuncUse> {
         let name = d.name.as_str();
-        let mut out: Vec<FuncUse> = Vec::new();
+        let uses = |deps: &[HostFuncDep]| deps.iter().any(|dep| dep_names_definition(dep, d));
+        let mut out = Vec::new();
         let stored = |desc: String| FuncUse {
             desc,
             view: None,
@@ -601,7 +619,8 @@ impl Engine {
         for snap in [self.read_snap(), self.temp_read_snap()] {
             for t in snap.tables_sorted() {
                 for c in &t.columns {
-                    if let Some(de) = &c.default_expr
+                    if include_defaults
+                        && let Some(de) = &c.default_expr
                         && expr_calls_name(&de.expr_text, &de.expr, de.unparsed, name)
                     {
                         out.push(stored(format!(
@@ -610,9 +629,7 @@ impl Engine {
                             quote_identifier(&t.name)
                         )));
                     }
-                    if let Some(de) = &c.generated
-                        && expr_calls_name(&de.expr_text, &de.expr, de.unparsed, name)
-                    {
+                    if c.generated.as_ref().is_some_and(|ge| uses(&ge.host_deps)) {
                         out.push(stored(format!(
                             "column {} of table {}",
                             c.name,
@@ -621,7 +638,7 @@ impl Engine {
                     }
                 }
                 for ck in &t.checks {
-                    if expr_calls_name(&ck.expr_text, &ck.expr, ck.unparsed, name) {
+                    if uses(&ck.host_deps) {
                         out.push(stored(format!(
                             "constraint {} on table {}",
                             ck.name,
@@ -630,33 +647,21 @@ impl Engine {
                     }
                 }
                 for ix in &t.indexes {
-                    let mut hit = false;
-                    for k in &ix.keys {
-                        if let IndexKey::Expr(ke) = k
-                            && expr_calls_name(&ke.expr_text, &ke.expr, ke.unparsed, name)
-                        {
-                            hit = true;
-                        }
-                    }
-                    if let Some(p) = &ix.predicate
-                        && expr_calls_name(&p.expr_text, &p.expr, p.unparsed, name)
-                    {
-                        hit = true;
-                    }
-                    if hit {
+                    if uses(&ix.host_deps) {
                         out.push(stored(format!("index {}", quote_identifier(&ix.name))));
                     }
                 }
             }
         }
         for dm in self.read_snap().domains_sorted() {
-            if let Some(de) = &dm.default
+            if include_defaults
+                && let Some(de) = &dm.default
                 && expr_calls_name(&de.expr_text, &de.expr, de.unparsed, name)
             {
                 out.push(stored(format!("type {}", dm.name)));
             }
             for ck in &dm.checks {
-                if expr_calls_name(&ck.expr_text, &ck.expr, ck.unparsed, name) {
+                if uses(&ck.host_deps) {
                     out.push(stored(format!(
                         "constraint {} on type {}",
                         ck.name, dm.name
@@ -664,6 +669,13 @@ impl Engine {
                 }
             }
         }
+        out
+    }
+
+    /// Collect stored uses, views, other definitions and parameter defaults.
+    fn func_uses(&self, d: &FuncDef, dropping: &[Arc<FuncDef>]) -> Vec<FuncUse> {
+        let name = d.name.as_str();
+        let mut out = self.stored_func_uses(d, true);
         for (v, _) in self.session_views() {
             let hit = match &v.body {
                 Some(body) => {

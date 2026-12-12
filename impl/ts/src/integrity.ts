@@ -70,6 +70,7 @@ import {
   type RExpr,
   sameSet,
   sortedUnique,
+  staleHostDep,
   uniqueProbeBound,
   verifyOpclassDeps,
 } from "./executor.ts";
@@ -111,7 +112,6 @@ import {
   gistSplitLeafKey,
 } from "./gist.ts";
 import { isByteaValue } from "./host_type.ts";
-import { depSigMatches } from "./host_signature.ts";
 import { applyTypmod } from "./host_typmod.ts";
 import { verifyIndexTimezoneDeps } from "./index_dependencies.ts";
 import type { IntegrityKindName, IntegritySkipReasonName } from "./integrity_kinds.ts";
@@ -857,20 +857,10 @@ class Checker {
     return false;
   }
 
-  // hostDepsMissing reports whether a pinned host-function dependency is not registered by the
-  // environment at its signature, component, and version (§3.5).
+  // The full registry includes the database's own SQL definitions and the operators that
+  // reference them. A missing or stale implementation prevents a meaningful check (§3.5).
   private hostDepsMissing(deps: HostFuncDep[] | undefined): boolean {
-    const registered = this.target.storage.environment.hostFunctions()?.entries() ?? [];
-    return (deps ?? []).some(
-      (dep) =>
-        !registered.some(
-          (hf) =>
-            hf.scalar() &&
-            depSigMatches(dep, hf) &&
-            hf.componentId === dep.componentId &&
-            hf.semanticVersion === dep.semanticVersion,
-        ),
-    );
+    return !!deps?.length && staleHostDep(this.target.storage.hostRegistry(), deps) !== null;
   }
 
   // collationUnavailable reports whether a column collation is not loaded, or is loaded at a version

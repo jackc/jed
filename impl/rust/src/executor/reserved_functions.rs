@@ -546,7 +546,7 @@ pub(crate) fn match_scalar_call(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
-    let registry = scope.catalog.host_registry();
+    let registry = host_registry(scope);
     let reserved = registry
         .reserved_tier()
         .call_forms(name, tys.len(), arg_names, variadic);

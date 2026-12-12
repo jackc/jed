@@ -118,9 +118,7 @@ pub struct DomainCheck {
     /// Stored text this binary's parser rejects (unparsable-definitions.md): applying is `XX003`.
     pub unparsed: bool,
     pub not_valid: bool,
-    /// The check's persisted host-function dependencies (builtin-registration.md §7 step 7a,
-    /// `format_version` 84; a table `CHECK`'s rule, extensibility.md §7.1.2), verified whenever the
-    /// check is compiled to be applied.
+    /// Scalar bindings verified whenever a domain check is compiled for use (§8.0).
     pub host_deps: Vec<HostFuncDep>,
 }
 
@@ -263,10 +261,8 @@ pub struct DefaultExpr {
     /// Stored text this binary's parser rejects (spec/design/unparsable-definitions.md): `expr` is a
     /// placeholder, `expr_text` is kept verbatim, and applying the default is `XX003`.
     pub unparsed: bool,
-    /// A stored generated column's persisted host-function dependencies (builtin-registration.md
-    /// §7 step 7a, `format_version` 84): the v31 list, sorted as an index's, verified whenever a
-    /// write computes the column. Always empty for a default (extensibility.md §7.1.1 records
-    /// nothing for one) and for a virtual column.
+    /// Scalar bindings verified whenever a write computes a stored column (§8.0).
+    /// Always empty for a default or a virtual column.
     pub host_deps: Vec<HostFuncDep>,
 }
 
@@ -282,11 +278,7 @@ pub struct CheckConstraint {
     /// Stored text this binary's parser rejects (spec/design/unparsable-definitions.md §3.2): `expr`
     /// is a placeholder, `expr_text` is kept verbatim, and evaluating the check is `XX003`.
     pub unparsed: bool,
-    /// The persisted **host-function** dependencies of the check expression
-    /// (spec/design/extensibility.md §7.1.2, `format_version` 35): one per distinct host signature it
-    /// calls, sorted by `(name, arg-type codes)`. Verified whenever the check is resolved for
-    /// evaluation — a mismatched registration is `XX002`. Empty for a check that calls no host
-    /// function.
+    /// Scalar bindings verified whenever this check is resolved for evaluation (§8.0).
     pub host_deps: Vec<HostFuncDep>,
 }
 
@@ -307,37 +299,34 @@ pub enum IndexKind {
     Gist = 2,
 }
 
-/// A **host-function dependency** persisted with an index whose key/predicate expression calls a
-/// host scalar function (spec/design/extensibility.md §8.1, `format_version` 31, delivery step 4).
-/// One entry per *distinct* host-function signature the index's expressions reference; it is the
-/// **resolved dependency** the file records so a reopening binary can detect that the registry now
-/// supplies a *different* implementation (a mismatch makes the index unusable — skipped for reads,
-/// refused for writes — never a silent stale-key read). Sorted by `(name, arg_types)` when stored so
-/// hash-map/registration order never leaks (CLAUDE.md §8).
+/// A cast's binding role cannot collide with an operator symbol.
+pub(crate) const CAST_ROLE: &str = "::";
+
+/// A persisted scalar binding (spec/design/extensibility.md §8.0, format v91).
+/// One entry per distinct overload, sorted by name, argument type names and origin.
+/// The signature and roles restrict resolution. The component or kernel and version
+/// let a reader detect when the implementation of the selected overload changed.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct HostFuncDep {
+    /// SQL definition (kernel identity) or a registration (component identity).
+    pub file: bool,
+    /// Empty for a named call, `::` for a cast, operator symbol otherwise. Sorted and unique.
+    pub roles: Vec<String>,
     /// The exact SQL function name — the correlation key to a re-resolved `HostFunc` node.
     pub name: String,
     /// The exact scalar argument signature — with `name`, identifies which overload this dependency
     /// pins.
     /// A host-type argument is persisted with its type's identity (host-types.md §8).
     pub arg_types: Vec<crate::host_type::SigType>,
-    /// A generic function's signature (format_version 85, builtin-registration.md §7 step 7b): per
-    /// argument, `""` where `arg_types` names the slot's type, else the slot's spelling
-    /// (`family:integer`, `anyelement`, `i64[]`) with `arg_types` the placeholder. Empty for a
-    /// concrete signature.
+    /// SQL definitions store every declared type by spelling. Host registrations
+    /// spell only generic slots, leaving concrete scalar slots empty (format v85).
     pub arg_spellings: Vec<String>,
-    /// The declared result type at CREATE INDEX (recorded for completeness / introspection).
+    /// The declared result type or its code-27 spelling.
     pub result: crate::host_type::SigType,
-    /// A generic function's result rule or container result (`promoted`, `same_as_input`,
-    /// `anyelement`, `text[]`) with `result` the placeholder; `""` when `result` names the type.
+    /// The SQL result type or a generic host result rule, empty for a concrete scalar.
     pub result_spelling: String,
-    /// The host's stable component identity (`HostFunction::component_id`) at CREATE INDEX. Required
-    /// for an index-backing function; a reopen whose registry supplies a different `component_id` for
-    /// this signature makes the index unusable.
+    /// The host component ID or SQL kernel name and its semantic version.
     pub component_id: String,
-    /// The host's semantic version at CREATE INDEX. A reopen whose registry bumped it forces a
-    /// rebuild (the index is unusable meanwhile), never a silent stale-key read.
     pub semantic_version: u32,
 }
 
@@ -474,13 +463,8 @@ pub struct IndexDef {
     /// table per statement, like an expression key ([`IndexKeyExpr`]). B-tree and GiST indexes
     /// can carry a partial predicate.
     pub predicate: Option<IndexKeyExpr>,
-    /// Persisted **host-function dependencies** (spec/design/extensibility.md §8.1, `format_version`
-    /// 31): one entry per distinct host scalar function this index's key/predicate expressions call,
-    /// each pinning the component identity + semantic version the index was built against. Empty for
-    /// the overwhelmingly common index with no host-function key (byte-identical to v30 then). On
-    /// reopen the per-statement re-resolution ([`resolve_index_with_params`](crate::executor::Engine))
-    /// compares each against the current registry; a mismatch makes the index unusable. Sorted by
-    /// `(name, arg_types)`.
+    /// Scalar bindings shared by expression keys, the predicate and any exclusion
+    /// operators. A mismatch makes the index unusable until a rebuild (§8.0).
     pub host_deps: Vec<HostFuncDep>,
     pub timezone_deps: TimeZoneDeps,
     /// A GiST index's host opclass dependencies (`format_version` 86, builtin-registration.md §7

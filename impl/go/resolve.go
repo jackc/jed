@@ -105,7 +105,9 @@ type resolved struct {
 // scope is the relations a query's FROM clause puts in scope, in FROM order, plus the enclosing
 // scope chain (for correlated references) and the catalog (so a subquery's own FROM resolves).
 type scope struct {
-	rels []scopeRel
+	// A stored expression sees only the overloads it selected at admission.
+	bindings *hostRegistry
+	rels     []scopeRel
 	// parent is the enclosing query's scope, for correlated resolution (nil at top level).
 	parent *scope
 	// catalog lets a subquery's inner FROM tables be looked up during planning.

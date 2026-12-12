@@ -37,6 +37,7 @@ func main() {
 		"CREATE TYPE order_status AS ENUM ('new', 'paid', 'shipped')",
 		"CREATE FUNCTION status_label(order_status) RETURNS text LANGUAGE internal AS 'myapp.status_label' IMMUTABLE",
 		// One of jed's own kernels, with a defaulted parameter.
+		// Choose the default before using bump in a stored expression such as an index.
 		"CREATE FUNCTION bump(n i64, by i64 DEFAULT 1) RETURNS i64 LANGUAGE internal AS 'int64_add'",
 		"CREATE TABLE orders (id i64 PRIMARY KEY, status order_status)",
 		"INSERT INTO orders VALUES (1, 'paid'), (2, 'new')",

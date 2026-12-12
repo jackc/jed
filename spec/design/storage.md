@@ -272,6 +272,10 @@ sits so the options stay open (CLAUDE.md §9).
   no others. Nothing above the storage layer changes: the catalog is still loaded whole at open and
   is not visible to SQL. The status notes above describe the chain, which is what the Rust and
   TypeScript cores still implement.
+- **Persisted bindings.** The catalog retains the selected function signatures and their
+  roles alongside stored expressions. This lets new SQL select a new overload while existing
+  indexes, checks and stored generated columns keep their original meaning. See
+  [extensibility.md §8.0](extensibility.md) and [format v91](../fileformat/format.md).
 - **Multi-process file locking** — ✅ **landed ([locking.md](locking.md),
   [page-service.md](page-service.md)).** A stable `<path>.lock/` bundle (`protocol-v2`, carrying the
   `presence` and `arrival` OS locks) elects one owner, the `presence EX` holder, which alone reads and

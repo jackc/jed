@@ -2184,7 +2184,7 @@ fn operator_table_db() -> Session {
         "CREATE AGGREGATE s4(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0', HYPOTHETICAL)",
         "CREATE AGGREGATE s5(cents) (KERNEL = 'int64_sum')",
         "CREATE CAST (cents AS i64) WITH FUNCTION cent_val(cents) AS ASSIGNMENT",
-        "CREATE TABLE t (id i32 PRIMARY KEY, n i64)",
+        "CREATE TABLE t (id i32 PRIMARY KEY, n i64, CONSTRAINT sum_ok CHECK (add8(n, n) = (n ### n)))",
         "INSERT INTO t VALUES (1, 2)",
     ] {
         run(&mut db, sql);

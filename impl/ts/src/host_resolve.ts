@@ -148,7 +148,7 @@ import { bpcharValue, textValue, type Value } from "./value.ts";
 // hostRegistryOf is the statement's frozen host registry (null when the environment registers no
 // host function or type).
 export function hostRegistryOf(scope: Scope): HostFunctions | null {
-  return scope.catalog.hostRegistry();
+  return scope.bindings ?? scope.catalog.hostRegistry();
 }
 
 // reservedTierOf is registry reg's reserved tier (builtin-registration.md §7 step 6a). A place with
@@ -220,6 +220,7 @@ export function hostCallNode(
       fn.argTypes,
       fn.argTypes.map(sigResolved),
       result,
+      op,
     );
   }
   return {
@@ -256,13 +257,14 @@ export function genericHostCallNode(
   argSigs: readonly HostSig[],
   argTypes: readonly ResolvedType[],
   result: ResolvedType,
+  op = false,
 ): { node: RExpr; type: ResolvedType } {
   const fn = reg.functionAt(id);
   if (fn.ekernel !== null) {
     // A generic function naming an engine kernel (family slots, builtin-registration.md §7 step 6c
     // item 3) is the built-in node running the kernel at the call's types.
     const sig = sigOfResolved(result) ?? NO_SIG;
-    return engineKernelNode(fn, id, label, args, argTypes, sig, false, argSigs);
+    return engineKernelNode(fn, id, label, args, argTypes, sig, op, argSigs);
   }
   return {
     node: {
@@ -272,12 +274,12 @@ export function genericHostCallNode(
       name: label,
       args,
       result: sigOfResolved(result) ?? NO_SIG,
-      op: false,
+      op,
       argTypes: argSigs,
       volatile: fn.volatility === "volatile",
       trap: hostTrapClass(fn),
       cost: fn.cost,
-      operator: null,
+      operator: op ? reg.operatorOf(label, id) : null,
       strict: fn.strict,
       coll: null,
       res: result,
@@ -411,20 +413,19 @@ export function noteHostCall(params: ParamTypes | null, reg: HostFunctions, id: 
 // hostCastNode wraps arg in the registered cast's function call, which is strict whatever the
 // function declares (HostFunctionSpec.strict).
 export function hostCastNode(reg: HostFunctions, c: HostCastEntry, arg: RExpr): RExpr {
-  if (c.dstRT !== undefined) {
-    // A database's catalog cast (builtin-registration.md D12b): its function's call over the
-    // cast's own types.
-    const fn = reg.functionAt(c.fn);
-    const n = genericHostCallNode(reg, c.fn, fn.name, [arg], fn.argTypes, [c.srcRT!], c.dstRT)
-      .node as RExpr & { kind: "hostFunc" };
-    n.strict = true;
-    return n;
-  }
-  // A cast computed directly by a kernel (castKernel) is labeled by the kernel's name.
   const fn = reg.functionAt(c.fn);
   const label = fn.castKernel ? fn.ekernel!.name : fn.name;
-  const node = hostCallNode(reg, c.fn, label, [arg], false).node;
-  if (node.kind === "hostFunc") node.strict = true;
+  // A catalog cast calls its function over the cast's own resolved types.
+  const node =
+    c.dstRT === undefined
+      ? hostCallNode(reg, c.fn, label, [arg], false).node
+      : genericHostCallNode(reg, c.fn, label, [arg], fn.argTypes, [c.srcRT!], c.dstRT).node;
+  if (node.kind === "hostFunc") {
+    node.strict = true;
+    node.viaCast = true;
+  } else {
+    kregOf(node)!.viaCast = true;
+  }
   return node;
 }
 

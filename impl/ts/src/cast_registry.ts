@@ -71,13 +71,19 @@ function buildPreloadedCasts(): Map<string, CastEntry> {
 // CastIndex is an environment's registry: the preloaded entries, then each registered cast, built once
 // when the environment is frozen.
 export class CastIndex {
-  private readonly entries: Map<string, CastEntry>;
+  private readonly entries: ReadonlyMap<string, CastEntry>;
 
   constructor(casts: readonly HostCastEntry[]) {
-    this.entries = new Map(preloadedCasts());
-    for (const c of casts) {
-      this.entries.set(castKeyOf(c.source, c.target), { context: c.context, host: c });
+    // A stored expression with no registered casts can share the preloaded index.
+    if (!casts.length) {
+      this.entries = preloadedCasts();
+      return;
     }
+    const entries = new Map(preloadedCasts());
+    for (const c of casts) {
+      entries.set(castKeyOf(c.source, c.target), { context: c.context, host: c });
+    }
+    this.entries = entries;
   }
 
   lookup(source: HostSig, target: HostSig): CastEntry | null {

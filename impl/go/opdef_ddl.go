@@ -1005,7 +1005,12 @@ func (db *engine) useResolutions() []defUse {
 				if ck.Unparsed {
 					continue
 				}
-				r, _, err := resolve(singleScope(db, t), ck.Expr, nil, &aggCtx{collecting: false}, &paramTypes{})
+				s := singleScope(db, t)
+				var r *rExpr
+				err := s.bindStored(ck.HostDeps)
+				if err == nil {
+					r, _, err = resolve(s, ck.Expr, nil, &aggCtx{collecting: false}, &paramTypes{})
+				}
 				out = append(out, defUse{desc: depConstraintDesc(ck.Name, t.Name), print: fingerprint(err, r)})
 			}
 			for i, c := range t.Columns {

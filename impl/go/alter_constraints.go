@@ -24,6 +24,16 @@ type alterColumnSource struct {
 	typeChanged bool
 }
 
+// Re-admit overloads only when an expression's input types change.
+func exprUsesRetypedColumn(e exprNode, columns []catColumn, sources []alterColumnSource) bool {
+	for _, i := range checkReferencedColumns(e, columns) {
+		if sources[i].typeChanged {
+			return true
+		}
+	}
+	return false
+}
+
 func dropAlterColumn(t *catTable, d *alterDropColumn, snap *snapshot, original *catTable, oldKey string, sources *[]alterColumnSource, pending *[]*sequenceDef, st *alterConstraintState, ownedViews func([]string) error) error {
 	ci := t.ColumnIndex(d.Name)
 	if ci < 0 {
@@ -297,7 +307,7 @@ func (db *engine) addAlterConstraint(t *catTable, def *alterConstraintDef, snap 
 		if ty.kind != rtBool && ty.kind != rtNull {
 			return positionError(typeError("argument of CHECK must be boolean"), exprLocation(d.Expr))
 		}
-		hostDeps, err := collectCheckHostDeps(node, db.session.env.hosts)
+		hostDeps, err := collectCheckHostDeps(node, db.hostRegistry())
 		if err != nil {
 			return err
 		}
@@ -653,7 +663,7 @@ func primaryKeyFkDependents(t, original *catTable, oldKey string, snap *snapshot
 
 // validateAlterConstraints scans once, checks every newly-added surviving constraint against the
 // final table definition, and returns sorted backing-index entries for publication.
-func (db *engine) validateAlterConstraints(original, t *catTable, dbScope *string, snap *snapshot, st *alterConstraintState, meter *costMeter, rewritten []entry) (map[string][]indexEntry, error) {
+func (db *engine) validateAlterConstraints(original, t *catTable, dbScope *string, snap *snapshot, st *alterConstraintState, sources []alterColumnSource, meter *costMeter, rewritten []entry) (map[string][]indexEntry, error) {
 	if len(st.added) == 0 {
 		return nil, nil
 	}
@@ -696,11 +706,17 @@ func (db *engine) validateAlterConstraints(original, t *catTable, dbScope *strin
 		if c.Unparsed {
 			return nil, unparsableCheckError(t.Name, c.Name)
 		}
-		node, _, err := resolve(singleScope(db, t), c.Expr, nil, &aggCtx{collecting: false}, &paramTypes{})
+		s := singleScope(db, t)
+		if !exprUsesRetypedColumn(c.Expr, t.Columns, sources) {
+			if err := s.bindStored(c.HostDeps); err != nil {
+				return nil, err
+			}
+		}
+		node, _, err := resolve(s, c.Expr, nil, &aggCtx{collecting: false}, &paramTypes{})
 		if err != nil {
 			return nil, err
 		}
-		if c.HostDeps, err = collectCheckHostDeps(node, db.session.env.hosts); err != nil {
+		if c.HostDeps, err = collectCheckHostDeps(node, db.hostRegistry()); err != nil {
 			return nil, err
 		}
 		checks = append(checks, namedCheck{name: c.Name, node: node})

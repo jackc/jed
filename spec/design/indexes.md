@@ -810,22 +810,22 @@ table refuse writes (`XX002`) until it is rebuilt with the current environment.
 
 ### 10.1 What a rebuild is
 
-Rebuilding an index is **exactly** dropping it and creating it again with the same definition — the
-same name, key elements and their ordering options (§11), uniqueness, method, and predicate — in one all-or-nothing statement, with
-three properties a DROP/CREATE pair does not give for free:
+A rebuild keeps the name, key elements and their ordering options (§11), uniqueness,
+method, predicate and selected overloads. It runs as one all-or-nothing statement.
 
 - **Position and links are kept.** The index keeps its place in the table's catalog order (ascending
   name, §6, so a re-created index lands there too) and every link that names it: the `UNIQUE`
   constraint it *is* (constraints.md §5), the `EXCLUDE` constraint it backs (gist.md §7), and any
   foreign key whose referenced columns it covers. `DROP INDEX` of an `EXCLUDE`-backing index is
   `2BP01`; `REINDEX` of it is legal.
-- **Dependencies are re-admitted against the current environment.** Every key expression and the
-  predicate are resolved again and admitted exactly as `CREATE INDEX` admits them (§2), and the
-  host-function and timezone dependency lists are **collected afresh** rather than verified: the
-  rebuilt index records the current component identity and semantic version of each host function
-  and pins the currently loaded zone data. So the codes are `CREATE INDEX`'s: a host function no
-  longer registered is `42883`, one no longer `IMMUTABLE` or without a component identity `42P17`, an
-  explicitly named zone that is not loaded `22023`. An index whose stored key or predicate text this
+- **Rebuild the selected expression.** Every key expression and the predicate pass the
+  `CREATE INDEX` gates (§2) with their original overloads ([extensibility.md §8.0](extensibility.md)).
+  Even an explicit rebuild cannot substitute another overload for a missing signature.
+  Drop and create the index to switch. The rebuilt index records the current component
+  identity and semantic version of each host function and pins the loaded zone data.
+  A missing name is `42883`, a name with no matching signature is `XX002`, and a function
+  that lost its `IMMUTABLE` declaration or component identity is `42P17`. An explicitly
+  named zone that is not loaded is `22023`. An index whose stored key or predicate text this
   binary cannot parse is **`XX003`** ([unparsable-definitions.md](unparsable-definitions.md) §3.4):
   rebuilding needs the parsed definition, so such an index can still only be dropped.
 - **The new tree is built from the current rows** by the `CREATE INDEX` build (§2): a `UNIQUE` index

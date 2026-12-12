@@ -3158,8 +3158,8 @@ fn resolve_window_spec(
             SqlState::UndefinedFunction,
             format!("{lname} is not a window function"),
         );
-        let known = reserved_of(scope).is_scalar_func(&lname)
-            || scope.catalog.host_registry().has_function(&lname);
+        let known =
+            reserved_of(scope).is_scalar_func(&lname) || host_registry(scope).has_function(&lname);
         return Err(if known {
             err.no_hint()
         } else {

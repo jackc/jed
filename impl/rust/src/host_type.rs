@@ -4980,6 +4980,21 @@ impl HostTypeRegistry {
         self.casts.push(c);
     }
 
+    /// Keep family inference, catalog lookup and exact pair lookup on the same
+    /// set of registered conversions in a stored expression's registry.
+    pub(crate) fn retain_casts(&mut self, keep: impl Fn(usize) -> bool) {
+        self.catalog_casts.retain(|c| keep(c.func));
+        let old_len = self.casts.len();
+        self.casts.retain(|c| keep(c.func));
+        if self.casts.len() != old_len {
+            self.cast_index.clear();
+            for (i, c) in self.casts.iter().enumerate() {
+                self.cast_index
+                    .insert((c.source.clone(), c.target.clone()), i);
+            }
+        }
+    }
+
     /// The registered implicit cast from `source` to `target`, if any.
     pub(crate) fn implicit_cast(
         &self,

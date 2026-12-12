@@ -621,19 +621,18 @@ fn build_host_call(
             return Err(variadic_not_array());
         }
     }
+    let role = if op {
+        HostCallRole::Operator
+    } else {
+        HostCallRole::Named
+    };
     if form.identity() || (f.variadic_any && form.nvargs > 0) {
         // The arguments are the parameters as declared, or a VARIADIC "any" spread, each its own
         // argument of its own type.
         let rargs = coerce_domain_arg_list(scope, f, rargs, params)?;
         return Ok(match call {
-            Some(c) => {
-                let (mut r, t) = generic_host_call_node(reg, id, name, rargs, c);
-                if op && let RExpr::HostFunc { op: o, .. } = &mut r {
-                    *o = Some(host_operator_entry(reg, name, id));
-                }
-                (r, t)
-            }
-            None => host_call_node(reg, id, name, rargs, op),
+            Some(c) => generic_host_call_node(reg, id, name, rargs, c, role),
+            None => host_call_node(reg, id, name, rargs, role),
         });
     }
     let arity = f.arg_types.len();
@@ -722,11 +721,12 @@ fn build_host_call(
                     ctys: types,
                     result: c.result,
                 },
+                role,
             );
             (r, t, call_sigs)
         }
         None => {
-            let (r, t) = host_call_node(reg, id, name, out, op);
+            let (r, t) = host_call_node(reg, id, name, out, role);
             (r, t, form.arg_types.to_vec())
         }
     };

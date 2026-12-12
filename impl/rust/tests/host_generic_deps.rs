@@ -182,6 +182,41 @@ fn host_generic_deps_reopen_matching() {
 }
 
 #[test]
+fn host_generic_deps_reopen_new_overload() {
+    let path = tmp("hostfunc_generic_overload.jed");
+    create_generic_file(&path);
+    let exact = HostFunction::new(
+        "gen_hash",
+        vec!["i64"],
+        "i64",
+        Box::new(|_ctx, _args: &[Value]| Ok(Value::Int(-1))),
+    )
+    .volatility(Volatility::Immutable)
+    .component_id(GEN_COMPONENT)
+    .semantic_version(1);
+    let env = registry(vec![
+        exact,
+        gen_hash(GEN_COMPONENT, 1),
+        gen_first(GEN_COMPONENT, 1),
+    ]);
+    let mut db = open_file(&path, env);
+    // Fresh SQL picks the new exact overload. The index, generated column and
+    // constraint still call the generic one, even though its registry id changed.
+    assert_eq!(
+        ints(&mut db, "SELECT gen_hash(a) FROM t WHERE id = 1"),
+        [-1]
+    );
+    assert!(ints(&mut db, "SELECT id FROM t WHERE gen_hash(a) = 30").is_empty());
+    want_host_ok(&mut db, "INSERT INTO t (id, a) VALUES (3, 7)");
+    assert_eq!(ints(&mut db, "SELECT g FROM t WHERE id = 3"), [70]);
+    want_host_code(&mut db, "INSERT INTO t (id, a) VALUES (4, 10000)", "23514");
+    let report = full_check(&db);
+    assert!(report.ok() && report.skipped.is_empty(), "{report:#?}");
+    drop(db);
+    remove_db(&path);
+}
+
+#[test]
 fn host_generic_deps_reopen_stale() {
     let cases: [(&str, fn() -> Environment); 3] = [
         ("version", || gen_env(2)),
@@ -231,6 +266,9 @@ fn host_generic_deps_reopen_stale() {
             "ALTER TABLE t ALTER COLUMN g TYPE decimal",
             "XX002",
         );
+        if name == "slots" {
+            want_host_code(&mut db, "REINDEX INDEX t_hash", "XX002");
+        }
         // A DELETE maintains the indexes, so it is refused too (the index rule).
         want_host_code(&mut db, "DELETE FROM t WHERE id = 1", "XX002");
         drop(db);

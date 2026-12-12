@@ -213,7 +213,7 @@ func (k *integrityChecker) columnDomainPlan(col *catColumn) (*domainPlan, Integr
 // reachesStaleDomainCheck reports whether col's type reaches a domain one of whose checks records a
 // host function this environment no longer registers at that signature, component and version.
 func (k *integrityChecker) reachesStaleDomainCheck(col *catColumn) bool {
-	reg := k.snap.env.hosts
+	reg := k.engine().hostRegistry()
 	for name, d := range k.snap.domains {
 		for i := range d.Checks {
 			direct := col.Domain != nil && !col.Domain.Element && k.snap.domainReaches(col.Domain.Name, name)
@@ -353,18 +353,15 @@ func (k *integrityChecker) resolveCheck(table *catTable, c *checkConstraint) (*r
 	if c.Unparsed {
 		return nil, IntegritySkipUnparsableDefinition, nil
 	}
-	env := k.snap.env
-	for _, dep := range c.HostDeps {
-		id, ok := env.hosts.resolveDep(dep)
-		if !ok || !hostDepMatches(env.hosts.function(id), []hostFuncDep{dep}) {
-			return nil, IntegritySkipMissingHostFunction, nil
-		}
-	}
+	reg := k.engine().hostRegistry()
 	s := singleScope(k.engine(), table)
+	if s.bindStored(c.HostDeps) != nil || staleHostDep(reg, c.HostDeps) != "" {
+		return nil, IntegritySkipMissingHostFunction, nil
+	}
 	node, _, err := resolve(s, c.Expr, nil, &aggCtx{collecting: false}, &paramTypes{})
 	if err == nil {
 		// Verified before folding, so a folded immutable host call is checked too.
-		err = verifyCheckHostDeps(c.Name, node, env.hosts, c.HostDeps)
+		err = verifyCheckHostDeps(c.Name, node, reg, c.HostDeps)
 		if err != nil {
 			return nil, IntegritySkipMissingHostFunction, nil
 		}

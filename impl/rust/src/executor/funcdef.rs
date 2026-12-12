@@ -1190,7 +1190,7 @@ pub(crate) fn resolve_func_default(
         type_pos: SrcPos::NONE,
         noop: Default::default(),
     };
-    let s = Scope::empty(scope.catalog);
+    let s = Scope::empty(scope.catalog).with_bindings(host_registry(scope));
     let (r, _) = resolve(&s, &cast, None, &mut AggCtx::Forbidden, params)?;
     Ok(r)
 }
@@ -1231,8 +1231,7 @@ impl Engine {
 }
 
 impl RExpr {
-    /// Whether this call node calls a function definition of the database (whose persisted uses
-    /// name the definition and never record a host dependency).
+    /// Whether this call node calls a database function definition (v91 origin 1).
     pub(crate) fn file_def_call(&self) -> bool {
         if let RExpr::HostFunc { def: Some(_), .. } = self {
             return true;

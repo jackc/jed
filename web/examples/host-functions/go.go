@@ -96,7 +96,9 @@ func main() {
 	// Because discount is IMMUTABLE and carries a component identity, it can back a persisted index.
 	// On reopen, if the environment supplies a different component/version, the index is skipped for
 	// reads (a correct heap scan) and refused for writes — never a silently stale result.
-	mustExec(db, "CREATE INDEX ON product (discount(price_cents, 10))")
+	mustExec(db, "CREATE INDEX sale_price ON product (discount(price_cents, 10))")
+	// REINDEX keeps the selected discount overload if a closer match is added.
+	mustExec(db, "REINDEX INDEX sale_price")
 
 	// Call it by name from SQL, exactly like a built-in.
 	rows, err := db.Query(ctx,

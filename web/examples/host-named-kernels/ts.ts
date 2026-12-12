@@ -32,6 +32,7 @@ export function configure(builder: EnvironmentBuilder): void {
 //   "CREATE FUNCTION status_label(order_status) RETURNS text LANGUAGE internal AS 'myapp.status_label' IMMUTABLE"
 // );
 // // One of jed's own kernels, with a defaulted parameter.
+// // Choose the default before using bump in a stored expression such as an index.
 // await db.run(
 //   "CREATE FUNCTION bump(n i64, by i64 DEFAULT 1) RETURNS i64 LANGUAGE internal AS 'int64_add'"
 // );

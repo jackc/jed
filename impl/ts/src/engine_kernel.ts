@@ -1367,9 +1367,10 @@ export interface KernelBinding {
   // The declared result type when it is a host type: the node computes at the class's carrier and
   // binds the value to it, with the type's own out-of-range error.
   readonly hostResult: HostTypeEntry | null;
-  // def marks the call of a database's function definition (funcdef.ts): its persisted uses name
-  // the definition and record no host dependency.
+  // def marks a database's function definition (funcdef.ts).
   readonly def?: boolean;
+  // A registered cast calls this function in a distinct binding role (format v91).
+  viaCast?: boolean;
   // castKernel marks the node of a cast computed directly by a kernel (HostCastSpec.engineKernel),
   // which records no dependency.
   readonly castKernel?: boolean;

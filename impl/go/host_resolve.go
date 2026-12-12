@@ -14,6 +14,9 @@ func hostRegistryOf(s *scope) *hostRegistry {
 	if s == nil || s.catalog == nil {
 		return nil
 	}
+	if s.bindings != nil {
+		return s.bindings
+	}
 	return s.catalog.hostRegistry()
 }
 

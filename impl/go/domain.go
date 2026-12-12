@@ -233,7 +233,7 @@ func (db *engine) compileDomainCheck(d *domainType, c *domainCheck, params *para
 	if err != nil {
 		return nil, err
 	}
-	if call := staleHostCall(node, db.session.env.hosts, c.HostDeps); call != "" {
+	if call := staleHostCall(node, db.hostRegistry(), c.HostDeps); call != "" {
 		return nil, newError(CollationVersionMismatch, "check constraint "+c.Name+" of domain "+d.Name+
 			" depends on host function "+call+" whose registered component/version no longer matches the"+
 			" file; the constraint must be re-added")
@@ -255,9 +255,13 @@ func (db *engine) resolveDomainCheck(d *domainType, c *domainCheck, params *para
 			"domain check plans nest more than %d levels deep", maxDomainPlanDepth))
 	}
 	table := domainValueTable(d, db.readSnap().defaultCollation)
+	s := singleScope(db, table)
+	if err := s.bindStored(c.HostDeps); err != nil {
+		return nil, err
+	}
 	sub := &paramTypes{}
 	db.domainPlanDepth++
-	node, _, err := resolve(singleScope(db, table), c.Expr, nil, &aggCtx{collecting: false}, sub)
+	node, _, err := resolve(s, c.Expr, nil, &aggCtx{collecting: false}, sub)
 	db.domainPlanDepth--
 	if err != nil {
 		return nil, err

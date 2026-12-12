@@ -17,12 +17,44 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 90)
+## Version scope (`format_version` 91)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **91** — **persisted function and operator bindings**
+([extensibility.md §8.0](../design/extensibility.md)). The dependency lists for expression and
+partial indexes, exclusion constraints, stored generated columns and table and domain checks
+distinguish named calls, registered casts and operator uses. A later overload must not
+change the meaning of stored keys, values or constraints. An absent list means the
+expression selected no external function. Readers accept only the current format.
+A file without bindings changes only in the version and meta checksum.
+
+The v31 list retains its nonzero `u16 dep_count`. Each entry now contains the following fields.
+
+| Field | Encoding |
+|---|---|
+| Function name | `u16` byte length and UTF-8 bytes |
+| Signature | `u16` argument count, the argument references in order, then the result reference |
+| Implementation | `u16` byte length and UTF-8 bytes of the component ID, then `u32 semantic_version` |
+| Origin | `u8` with 0 for a host registration or 1 for a SQL function definition |
+| Roles | Nonzero `u16 role_count` followed by that many strings, each a `u16` byte length and UTF-8 bytes |
+
+Host signatures retain the v74 type references and v85 slot spellings. For a SQL definition
+every argument and result uses code 27 with the type spelling in the function entry. The
+implementation fields then hold the kernel name and version. Entries are unique and sorted
+by function name, argument type names in order (a prefix first), then origin. Strings sort
+by their UTF-8 bytes. Each entry gathers the roles in which that signature was used, in
+strictly increasing byte order. The empty string denotes a named call. The string `::`
+denotes a function invoked by a registered cast, including an implicit conversion or
+an element-wise array cast. Every other role must be a single operator symbol
+([grammar.md §4](../design/grammar.md)), including a prefix operator or an exclusion
+element's `WITH` operator. An unknown origin, SQL signature slot without a spelling,
+empty role list, repeated or out-of-order role, or invalid role is `XX001`.
+The `operator_table` golden binds `add8` both by name and as `###` in one check.
+The `host_exclude_table` golden binds `network_overlap` as `&&`.
 
 `format_version` **90** — **GiST expression keys** ([gist.md §5.3](../design/gist.md)).
 An ordinary GiST index (kind 2) accepts the same expression marker and SQL as a B-tree
@@ -269,7 +301,7 @@ order of a preloaded type's `id` or a host type's name), a list before every lis
 of — not of the encoded references, whose indices depend on the file's directory. Through v73 an
 argument or result was a `u8` scalar code or `25` and the descriptor, and the list sorted by the
 encoded bytes. **v85** adds a generic signature's slot spelling (code `27`) as a second form of an
-argument or result, sorted by the spelling (above).
+argument or result, sorted by the spelling (above). **v91** adds the origin and roles above.
 
 `format_version` **73** — **a host type's class follows its typmod**
 ([../design/layout-classes.md](../design/layout-classes.md) §13.7 7i;
@@ -1609,7 +1641,7 @@ after the checks, and retires column-flag bit0; **v56** drops the name, and move
 | &nbsp;&nbsp;`default_expr_len` | u16 — **only present when `flags` bit3 (`default_is_expr`)**; written *after* the typmod (in place of `default`) |
 | &nbsp;&nbsp;`default_expr` | UTF-8 — the default's expression text (*Check-expression text* below), `default_expr_len` bytes; with `flags` bit7 (**v55**) the generation expression's text instead |
 | &nbsp;&nbsp;`generated_flags` | u8 — **only present when `flags` bit7 (`is_generated`)** (**new in v84**), after the generation text: bit0 `has_host_deps` (not with `flags` bit0, else `XX001`); bits 1–7 reserved, written 0 |
-| &nbsp;&nbsp;`generated_host_deps` | only when `generated_flags` bit0: the v31 dependency list (Version scope above) of the host functions the stored generation expression calls ([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7a) |
+| &nbsp;&nbsp;`generated_host_deps` | only when `generated_flags` bit0: the v91 dependency list (Version scope above) of the stored generation expression ([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7a) |
 | &nbsp;&nbsp;`collation_len` | u16 — **only present when `flags` bit6 (`has_collation`)** (**new in v17**); written *after* the default |
 | &nbsp;&nbsp;`collation` | UTF-8 — the effective collation name (`collation.md` §5), `collation_len` bytes |
 | `pk_count` | u16 — primary-key member count (**new in v5**; `0` = no PK, synthetic rowid keys) |
@@ -1621,7 +1653,7 @@ after the checks, and retires column-flag bit0; **v56** drops the name, and move
 | &nbsp;&nbsp;`check_expr_len` | u16 |
 | &nbsp;&nbsp;`check_expr` | UTF-8 — the expression text (*Check-expression text* below) |
 | &nbsp;&nbsp;`check_flags` | u8 — **new in v35**: bit0 `has_host_deps`; bits 1–7 reserved, written 0 (a set reserved bit is `XX001`) |
-| &nbsp;&nbsp;`check_host_deps` | only when `check_flags` bit0 is set: the v31 dependency list (Version scope above), the same bytes an index writes |
+| &nbsp;&nbsp;`check_host_deps` | only when `check_flags` bit0 is set: the v91 dependency list (Version scope above), the same bytes an index writes |
 | `index_count` | u16 — the table's secondary indexes (**new in v5**; `0` for an unindexed table) |
 | per index (×`index_count`): | |
 | &nbsp;&nbsp;`index_name_len` | u16 |
@@ -1633,7 +1665,7 @@ after the checks, and retires column-flag bit0; **v56** drops the name, and move
 | &nbsp;&nbsp;`gist_expr_type` × expression count | **v90**, GiST only, in key order, with no count prefix. Scalar reference (26) or range (17 + element reference), typmod −1. The type determines the bound codec. |
 | &nbsp;&nbsp;`index_pred_len` | u16 — **only present when `index_flags` bit1 (`has_predicate`)** (**new in v27**); written after `index_kind` and any GiST expression types |
 | &nbsp;&nbsp;`index_pred` | UTF-8 — the partial index's predicate text (*Check-expression text* below), `index_pred_len` bytes; re-parses at load (kept unparsed on failure) and re-resolves against this table's columns (indexes.md §9) |
-| &nbsp;&nbsp;`host_deps` | only when bit2 is set: the v31 dependency list described in Version scope above; follows the optional predicate. A GiST index carries one for its key expressions, predicate functions and (v87) the host operators of the exclusion it backs |
+| &nbsp;&nbsp;`host_deps` | only when bit2 is set: the v91 dependency list described in Version scope above, following the optional predicate. A GiST index carries one for its key expressions, predicate functions and (v87) the host operators of the exclusion it backs |
 | &nbsp;&nbsp;`timezone_deps` | only when bit3 is set: `u8 dynamic`, `u16 count`, then `(name, version, checksum)` entries as specified for v32 above; follows the optional host list |
 | &nbsp;&nbsp;`key_option` ×`key_col_count` | only when bit4 is set (**new in v46**): per key element in index-key order, bit0 `desc`, bit1 `nulls_first`, bits 2–7 reserved; follows the optional timezone dependencies. Never all zero (a writer omits the list then) |
 | &nbsp;&nbsp;`opclass_deps` | only when bit6 is set (**new in v86**): `u16 count`, then per host-opclass key a type reference ‖ `u16` opclass name ‖ `u16` component ‖ `u32` version, as specified for v86 above; last |
@@ -1946,7 +1978,7 @@ body:
 | &nbsp;&nbsp;`check_name_len`, `check_name` | u16 + UTF-8 |
 | &nbsp;&nbsp;`check_flags` | u8 — bit0 `not_valid`; bit1 `has_host_deps` (**new in v84**); bits 2–7 reserved, written 0 |
 | &nbsp;&nbsp;`check_expr_len`, `check_expr` | u16 + UTF-8 — the expression text (*Check-expression text*; the checked value renders `value`) |
-| &nbsp;&nbsp;`check_host_deps` | only when `check_flags` bit1 (**v84**): the v31 dependency list of the host functions the check calls ([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7a) |
+| &nbsp;&nbsp;`check_host_deps` | only when `check_flags` bit1 (**v84**): the v91 dependency list of the check ([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7a) |
 
 The domain's **erased base** is the innermost non-domain type reached through code-`22` bases, with
 its typmod. A reader rejects as `XX001`: a domain whose name is also a composite or enum type's; a
@@ -3476,6 +3508,7 @@ the interior-node format and the split contract.
 | `statistics_terms_table.jed` | **GIN term statistics** (v42) — a table with an `i32[]` column and a `jsonb` column analyzed after small inserts: each summary carries bit2 and its term facts; the array's complete list (`untracked_term_rows = 0`) holds a term shared by two rows ahead of single-row terms, and the `jsonb` list holds key and value terms ([../design/statistics.md §4.5](../design/statistics.md)). An `i32` column beside them has no term facts |
 | `gist_expression_table.jed` | **Functional GiST** (v90, 256-byte pages) on `((hi - lo), id, i32range(lo, hi)) WHERE id > 1`. Only the two expression keys have type descriptors. |
 | `malformed_gist_expression_type.jed` | Invalid GiST expression result descriptor, rejected on open with `XX001`. |
+| `malformed_binding_*.jed` | Each corrupts one field of the `sum_ok` check dependency (origin, SQL signature, role count, order, uniqueness or operator spelling). Open rejects each with `XX001`. |
 | `exclude_followon_table.jed` | **Exclusion follow-ons** (v45) — an `EXCLUDE USING btree (a WITH =, c WITH =)` whose backing index `t_a_c_excl` is an ordered, non-unique two-column index (every row has an entry, NULL slots included) beside a partial `EXCLUDE USING gist (span WITH &&) WHERE (b > 0)` whose GiST index `t_span_excl` carries `has_predicate` + the text `b > 0` and holds only the rows the predicate admits ([../design/gist.md §7.1/§7.2](../design/gist.md)) |
 | `view_table.jed` | **views** (v38) — a table `t(a, b)` with two rows and three views: `v` = `SELECT * FROM t WHERE a > 0` (its stored text shows the frozen `"t" . "a" , "t" . "b"` expansion; dependency on `t` columns `a`, `b`), `w (x) AS SELECT a FROM v` (a column-list rename, a view dependency with no column list), and `n AS SELECT count(*) AS c FROM t` (a table dependency with zero columns); entries emitted after the table entry in name order `n`, `v`, `w` ([../design/views.md](../design/views.md)) |
 | `check_table.jed` | **`CHECK` constraints** (v4) — the catalog check list: an auto-named single-column check, an explicitly-named multi-column check, and a check whose text exercises the token rendering (string + decimal literals, `<=`); stored in name order |

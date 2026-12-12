@@ -1631,6 +1631,8 @@ pub(crate) enum RExpr {
         /// function's call, or a registered cast's, which is strict whatever its function declares
         /// (extensibility.md §4.2 "NULL handling").
         strict: bool,
+        /// A registered cast, recorded separately from a call by name.
+        cast: bool,
         /// The call's input collation (`HostContext::collation`), derived at resolve from its
         /// collatable arguments; `None` when none is collatable or the call was not spelled as a
         /// call.

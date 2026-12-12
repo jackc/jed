@@ -95,6 +95,7 @@ import {
 } from "./host_type.ts";
 import { resolveCallNotation } from "./host_call_form.ts";
 import type { DefaultDef } from "./ast.ts";
+import type { HostFuncDep } from "./catalog.ts";
 import type { FuncDef } from "./funcdef.ts";
 import type { KernelEntry } from "./kernel_registry.ts";
 import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
@@ -104,6 +105,7 @@ import { describeType, type HostCallInfo } from "./host_typeinfo.ts";
 import { callEngineKernel, sigResolved } from "./host_resolve.ts";
 import { type CallKindArgs, type ResolvedType, resolvedTypeEqual } from "./executor.ts";
 import {
+  depSigMatches,
   type HostResultRule,
   type HostSlot,
   NO_SIG,
@@ -1440,6 +1442,95 @@ export class HostFunctions {
   // hasDefinitions reports a database's view holding definitions.
   hasDefinitions(): boolean {
     return this.fileBase !== this.functions.length;
+  }
+
+  // Find the original overload by origin and declared signature, independently of its
+  // component/version, which an explicit rebuild can refresh.
+  resolveDep(dep: HostFuncDep): number | undefined {
+    return this.functionsNamed(dep.name).find((id) => {
+      const f = this.functionAt(id);
+      return f.scalar() && depSigMatches(dep, f);
+    });
+  }
+
+  // Keep the registry's IDs and the reserved tier. A function used solely in one role must never
+  // become a candidate for another role on reopen (extensibility.md §8.0).
+  withBindings(deps: readonly HostFuncDep[]): HostFunctions {
+    if (
+      !deps.length &&
+      !this.functionNames.size &&
+      !this.operatorNames.size &&
+      !this.casts.length &&
+      !this.catalogCasts.length
+    )
+      return this;
+    const functions = new Map<string, number[]>();
+    const operators = new Map<string, number[]>();
+    const castFunctions = new Map<number, boolean>();
+    const add = (names: Map<string, number[]>, key: string, id: number) => {
+      const list = names.get(key);
+      if (list === undefined) names.set(key, [id]);
+      else list.push(id);
+    };
+    for (const dep of deps) {
+      const fn = this.resolveDep(dep);
+      if (fn === undefined) {
+        if (!this.functionsNamed(dep.name).length)
+          throw engineError("undefined_function", "function does not exist: " + dep.name);
+        throw engineError(
+          "collation_version_mismatch",
+          "stored function signature no longer matches the file: " + dep.name,
+        );
+      }
+      for (const role of dep.roles) {
+        if (role === "::") {
+          castFunctions.set(fn, false);
+          continue;
+        }
+        if (role === "") {
+          add(functions, dep.name, fn);
+          continue;
+        }
+        const ids = this.operatorsSpelled(role);
+        const op = ids.find((i) => this.operators[i]!.fn === fn);
+        if (op === undefined) {
+          if (!ids.length)
+            throw engineError("undefined_function", "operator does not exist: " + role);
+          throw engineError(
+            "collation_version_mismatch",
+            "stored operator binding no longer matches the file: " + role,
+          );
+        }
+        add(operators, role, op);
+      }
+    }
+    // The catalog is in signature order. Candidate iteration uses registration order.
+    for (const list of functions.values()) list.sort((a, b) => a - b);
+    for (const list of operators.values()) list.sort((a, b) => a - b);
+    // Family matching scans the entries directly, while scalar resolution looks up a pair.
+    // Anonymous direct kernel casts have no named function dependency.
+    const keepCast = (c: HostCastEntry) => {
+      if (!castFunctions.has(c.fn)) return this.functionAt(c.fn).castKernel;
+      castFunctions.set(c.fn, true);
+      return true;
+    };
+    const casts = this.casts.filter(keepCast);
+    const catalogCasts = this.catalogCasts.filter(keepCast);
+    for (const [id, found] of castFunctions) {
+      if (!found) {
+        throw engineError(
+          "collation_version_mismatch",
+          "stored cast binding no longer matches the file: " + this.functionAt(id).name,
+        );
+      }
+    }
+    return Object.assign(Object.create(this) as HostFunctions, {
+      functionNames: functions,
+      operatorNames: operators,
+      casts,
+      catalogCasts,
+      castIndex: casts.length === this.casts.length ? this.castIndex : new CastIndex(casts),
+    });
   }
 
   // withDefinitions is a database's view of this registry: its preloaded functions followed by defs

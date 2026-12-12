@@ -80,7 +80,9 @@ fn main() -> jed::Result<()> {
     // Because discount is IMMUTABLE and carries a component identity, it can back a persisted index.
     // On reopen, if the environment supplies a different component/version, the index is skipped for
     // reads (a correct heap scan) and refused for writes — never a silently stale result.
-    db.execute("CREATE INDEX ON product (discount(price_cents, 10))", &[])?;
+    db.execute("CREATE INDEX sale_price ON product (discount(price_cents, 10))", &[])?;
+    // REINDEX keeps the selected discount overload if a closer match is added.
+    db.execute("REINDEX INDEX sale_price", &[])?;
 
     // Call it by name from SQL, exactly like a built-in.
     let sql = "SELECT shout(name), discount(price_cents, 15) AS sale, with_tax(price_cents) AS total \

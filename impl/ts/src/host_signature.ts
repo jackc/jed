@@ -11,6 +11,7 @@ import type { Expr } from "./ast.ts";
 import { type ColType, type HostFuncDep, hostColType, scalarColType } from "./catalog.ts";
 import { bindAggregateKernel } from "./engine_kernel.ts";
 import { engineError } from "./errors.ts";
+import type { FuncDef } from "./funcdef.ts";
 import { commonType, exprLocation } from "./eval_ops.ts";
 import {
   type AggCtx,
@@ -494,13 +495,22 @@ export function depArgName(d: HostFuncDep, i: number): string {
   return spelling !== "" ? spelling : sigName(d.argTypes[i]!);
 }
 
+// DROP, RENAME and changes to parameter defaults consult the same SQL identity as the resolver.
+export function depNamesDefinition(d: HostFuncDep, def: FuncDef): boolean {
+  return (
+    d.file &&
+    d.name === def.name &&
+    d.argTypes.length === def.params.length &&
+    def.params.every((p, i) => p.type === d.argSpellings?.[i])
+  );
+}
+
 // depSigMatches reports whether a dependency names f's signature: its name, and per argument the same
 // type (a concrete slot) or the same slot spelling (builtin-registration.md §7 step 7b).
-export function depSigMatches(
-  d: HostFuncDep,
-  f: { name: string; slots: readonly HostSlot[] | null; argTypes: readonly HostSig[] },
-): boolean {
-  if (d.name !== f.name || d.argTypes.length !== f.argTypes.length) return false;
+export function depSigMatches(d: HostFuncDep, f: HostFuncEntry): boolean {
+  if (f.def !== null) return depNamesDefinition(d, f.def);
+  if (d.file || d.name !== f.name) return false;
+  if (d.argTypes.length !== f.argTypes.length) return false;
   for (let i = 0; i < d.argTypes.length; i++) {
     const sl = f.slots?.[i];
     const want = sl !== undefined && !concreteScalar(sl) ? slotName(sl) : "";
@@ -509,6 +519,22 @@ export function depSigMatches(
     if (want === "" && !sigEqual(d.argTypes[i]!, f.argTypes[i]!)) return false;
   }
   return true;
+}
+
+// A signature selects the overload, while these fields verify the implementation used to
+// compute the stored values. REINDEX can refresh them without changing the overload.
+export function depImplementationMatches(d: HostFuncDep, f: HostFuncEntry): boolean {
+  if (f.def !== null) {
+    return (
+      f.unavailable === null &&
+      d.componentId === f.def.kernel &&
+      d.semanticVersion === f.def.version &&
+      d.resultSpelling === f.def.result
+    );
+  }
+  if (d.componentId !== f.componentId || d.semanticVersion !== f.semanticVersion) return false;
+  const spelling = depSpellings(f)?.result ?? "";
+  return (d.resultSpelling ?? "") === spelling && (spelling !== "" || sigEqual(d.result, f.result));
 }
 
 // resultMayCollate reports whether a function's result may be of a collatable type: a declared text

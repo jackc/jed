@@ -149,6 +149,26 @@ test("generic dependencies reopen with a matching registry", () => {
   }
 });
 
+test("adding an exact overload preserves stored generic calls across reopen", () => {
+  const env = envWith(
+    { ...genHashExact(GEN_COMPONENT, 1), kernel: () => intValue(-1n) },
+    genHash(GEN_COMPONENT, 1),
+    genFirst(GEN_COMPONENT, 1),
+  );
+  const db = openFile(createGenericFile("generic_extra.jed"), env);
+  try {
+    assert.deepEqual(ints(db, "SELECT gen_hash(a) FROM t WHERE id = 1"), [-1n]);
+    assert.deepEqual(ints(db, "SELECT id FROM t WHERE gen_hash(a) = 30"), []);
+    wantOK(db, "INSERT INTO t (id, a) VALUES (3, 7)");
+    assert.deepEqual(ints(db, "SELECT g FROM t WHERE id = 3"), [70n]);
+    wantCode(db, "INSERT INTO t (id, a) VALUES (4, 10000)", "23514");
+    const r = db.integrityCheck("main", { level: "full", constraints: true });
+    assert.deepEqual([r.findings, r.skipped], [[], []]);
+  } finally {
+    db.close();
+  }
+});
+
 for (const [name, env] of [
   ["version", () => genEnv(2)],
   ["component", () => envWith(genHash("org.other/gen", 1), genFirst("org.other/gen", 1))],
@@ -177,6 +197,7 @@ for (const [name, env] of [
       wantCode(db, "SELECT '{1}'::firsts", "XX002");
       assert.deepEqual(ints(db, "SELECT a FROM t WHERE id < 100 ORDER BY id"), [3n, 5n]);
       wantCode(db, "ALTER TABLE t ALTER COLUMN g TYPE decimal", "XX002");
+      if (name === "slots") wantCode(db, "REINDEX INDEX t_hash", "XX002");
       // A DELETE maintains the indexes, so it is refused too (the index rule).
       wantCode(db, "DELETE FROM t WHERE id = 1", "XX002");
     } finally {

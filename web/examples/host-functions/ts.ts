@@ -16,7 +16,8 @@ export function configure(builder: EnvironmentBuilder): void {
     cost: 2n,
     traps: false, // never throws, so a filter on it may run early
     preservesEquality: true, // equal inputs ⇒ equal outputs
-    componentId: 'com.example/discount', // a stable identity for index-backing
+    // REINDEX refreshes this implementation while keeping the selected overload.
+    componentId: 'com.example/discount',
     semanticVersion: 1, // bump when a formula change would invalidate stored index keys
     kernel: (_ctx, args) => {
       // strict + resolved (i64, i64), so both args are non-null ints

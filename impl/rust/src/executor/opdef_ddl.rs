@@ -1313,14 +1313,18 @@ impl Engine {
                     if ck.unparsed {
                         continue;
                     }
-                    let scope = Scope::single(self, t);
-                    let r = resolve(
-                        &scope,
-                        &ck.expr,
-                        None,
-                        &mut AggCtx::Forbidden,
-                        &mut ParamTypes::default(),
-                    );
+                    let r = self
+                        .host_registry()
+                        .for_bindings(&ck.host_deps)
+                        .and_then(|bindings| {
+                            resolve(
+                                &Scope::single(self, t).with_bindings(&bindings),
+                                &ck.expr,
+                                None,
+                                &mut AggCtx::Forbidden,
+                                &mut ParamTypes::default(),
+                            )
+                        });
                     let print = match &r {
                         Ok((e, _)) => fingerprint(Ok(vec![Some(e)])),
                         Err(e) => fingerprint(Err(e)),

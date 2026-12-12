@@ -892,11 +892,8 @@ func (k *integrityChecker) resolveForAgreement(table *catTable, def indexDef) (r
 		return resolvedIndex{}, IntegritySkipUnparsableDefinition, nil
 	}
 	env := k.snap.env
-	for _, dep := range def.HostDeps {
-		id, ok := env.hosts.resolveDep(dep)
-		if !ok || !hostDepMatches(env.hosts.function(id), []hostFuncDep{dep}) {
-			return resolvedIndex{}, IntegritySkipMissingHostFunction, nil
-		}
+	if staleHostDep(k.engine().hostRegistry(), def.HostDeps) != "" {
+		return resolvedIndex{}, IntegritySkipMissingHostFunction, nil
 	}
 	if verifyIndexTimezoneDeps(def.TimezoneDeps, env) != nil {
 		return resolvedIndex{}, IntegritySkipMissingLoadedData, nil

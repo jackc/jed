@@ -620,9 +620,8 @@ the same either way:
 
 ## Rebuilding indexes (`REINDEX`)
 
-`REINDEX` rebuilds indexes from their stored definitions, as if each were dropped and created again
-with the same name, keys, uniqueness, and predicate — in one all-or-nothing statement that keeps the
-constraints an index backs. It never changes a query's answer:
+`REINDEX` rebuilds indexes from their stored definitions in one atomic statement. Each index
+keeps its name, key expressions, uniqueness, predicate and the constraints it backs.
 
 ```sql
 REINDEX INDEX city_region;     -- one index
@@ -635,8 +634,12 @@ REINDEX DATABASE;              -- every index in the database (and your temporar
 Its main use is to make an index usable again after something it depends on changed: a
 [host function](../../api/host-functions/) with a new version, or the timezone data an index pinned
 (above). Until then reads skip such an index and writes to its table fail with `XX002`. `REINDEX`
-re-resolves the key and predicate against what is loaded now, records the new dependencies, and
-rebuilds the keys; a `UNIQUE` index re-checks its rows (`23505`). If any index fails, none changes.
+refreshes the implementation and timezone dependencies and rebuilds the keys. A `UNIQUE`
+index re-checks its rows (`23505`). If any index fails, none changes.
+
+Adding a closer function or operator overload leaves existing indexes alone. `REINDEX` keeps
+the original overload and fails if it is missing. To select the new overload, drop and
+recreate the index.
 An index whose stored definition this version of jed cannot parse (`XX003`) can only be dropped.
 
 The cost is exactly what `CREATE INDEX` of each rebuilt index would charge. `REINDEX INDEX` and

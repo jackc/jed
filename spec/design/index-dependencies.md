@@ -75,8 +75,9 @@ REINDEX INDEX active_accounts;      -- or REINDEX TABLE accounts, or REINDEX DAT
 
 `REINDEX` ([indexes.md](indexes.md) §10) re-resolves the key and predicate against the loaded data,
 pins the zones it now reads, and rebuilds the tree, verifying uniqueness, in one all-or-nothing
-statement; a zone the expression names that is still not loaded is `22023`. It is exactly the
-transactional drop-and-recreate:
+statement. A zone the expression names that is still missing is `22023`. `REINDEX` retains
+selected overloads ([extensibility.md §8.0](extensibility.md)). For this timezone example
+with no overload changes it has the effect of a transactional drop and create.
 
 ```sql
 BEGIN;

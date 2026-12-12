@@ -1418,7 +1418,10 @@ function operatorTableDB(): Engine {
   );
   run(db, "CREATE AGGREGATE s5(cents) (KERNEL = 'int64_sum')");
   run(db, "CREATE CAST (cents AS i64) WITH FUNCTION cent_val(cents) AS ASSIGNMENT");
-  run(db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)");
+  run(
+    db,
+    "CREATE TABLE t (id i32 PRIMARY KEY, n i64, CONSTRAINT sum_ok CHECK (add8(n, n) = (n ### n)))",
+  );
   run(db, "INSERT INTO t VALUES (1, 2)");
   return db;
 }

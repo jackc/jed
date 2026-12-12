@@ -28,7 +28,8 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 90 # v90: GiST expression keys use the v26 marker and text. After index_kind, each
+VERSION = 91 # Each persisted function dependency records its origin and the roles it filled.
+# v90: GiST expression keys use the v26 marker and text. After index_kind, each
 # expression contributes its result type, in key order. Host opclasses still use the v86 list.
 # v89: a fixed-width slot for a decimal-class host column — a type directory entry's flags
 # bit 7 marks a decimal-class host type naming decimal_io, whose typmod is numeric(p,s)'s packing
@@ -1533,7 +1534,7 @@ FUNCTION_TABLE = {
 #     HYPOTHETICAL)
 #   CREATE AGGREGATE s5(cents) (KERNEL = 'int64_sum')
 #   CREATE CAST (cents AS i64) WITH FUNCTION cent_val(cents) AS ASSIGNMENT
-#   CREATE TABLE t (id i32 PRIMARY KEY, n i64)
+#   CREATE TABLE t (id i32 PRIMARY KEY, n i64, CONSTRAINT sum_ok CHECK (add8(n, n) = (n ### n)))
 #   INSERT (1, 2)
 OPERATOR_TABLE = {
   functions: [fdef("add8", [fparam(nil, "i64"), fparam(nil, "i64")], "i64", "int64_add"),
@@ -1549,7 +1550,12 @@ OPERATOR_TABLE = {
               adef("s4", %w[i64 i64], "add8", "i64", finalfunc: "add8", initcond: "0", direct: 1, hypothetical: true),
               adef("s5", ["cents"], nil, nil, kernel: "int64_sum"),
               cdef("cents", "i64", "cent_val", context: 1)],
-  tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("n", "i64")], rows: [[1, 2]] }]
+  tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("n", "i64")],
+             checks: [{ name: "sum_ok", expr: "add8 ( n , n ) = ( n ### n )",
+                        host_deps: [{ name: "add8", arg_types: [{ spelling: "i64" }, { spelling: "i64" }],
+                                      result: { spelling: "i64" }, component_id: "int64_add",
+                                      semantic_version: 0, origin: 1, roles: ["", "###"] }] }],
+             rows: [[1, 2]] }]
 }.freeze
 
 # Set-returning function definitions (v79, format.md *Function entry*, ../design/builtin-registration.md
@@ -2279,7 +2285,8 @@ HOST_INET_TABLE = {
              indexes: [{ name: "t_a", cols: [1], kind: "gist" },
                        { name: "t_masklen", cols: [{ expr: "masklen ( a )" }],
                          host_deps: [{ name: "masklen", arg_types: [HOST_TYPES["inet"]], result: "i32",
-                                       component_id: "jed.example/inet/masklen(inet)", semantic_version: 0 }] }],
+                                       component_id: "jed.example/inet/masklen(inet)", semantic_version: 0,
+                                       origin: 0, roles: [""] }] }],
              rows: [[1, inet_body("192.168.1.5/24"), cidr_body("192.168.1.0/24"),
                      [inet_body("10.0.0.1"), inet_body("::1")], [inet_body("10.1.2.3"), 80]],
                     [2, inet_body("10.1.2.3"), cidr_body("10.0.0.0/8"), nil, nil],
@@ -2322,7 +2329,7 @@ HOST_EXCLUDE_TABLE = {
              indexes: [{ name: "t_net_excl", cols: [1], kind: "gist",
                          host_deps: [{ name: "network_overlap", arg_types: [HOST_TYPES["inet"], HOST_TYPES["inet"]],
                                        result: "boolean", component_id: "jed.example/inet/network_overlap(inet,inet)",
-                                       semantic_version: 0 }] }],
+                                       semantic_version: 0, origin: 0, roles: ["&&"] }] }],
              exclusions: [{ name: "t_net_excl", index: "t_net_excl",
                             elements: [[1, { host: "&&", right: HOST_TYPES["inet"] }]] }],
              rows: [[1, inet_body("10.0.0.0/16")], [2, inet_body("192.168.1.0/24")],
@@ -2861,7 +2868,7 @@ HOSTFUNC_CHECK_TABLE = {
     { name: "t_a_check", expr: "a <> 0" },
     { name: "t_a_check1", expr: "geo_hash ( a ) > 0",
       host_deps: [{ name: "geo_hash", arg_types: ["i64"], result: "i64",
-                    component_id: "com.example/geo_hash", semantic_version: 1 }] }
+                    component_id: "com.example/geo_hash", semantic_version: 1, origin: 0, roles: [""] }] }
   ],
   rows: []
 }.freeze
@@ -2876,7 +2883,7 @@ HOSTFUNC_CHECK_TABLE = {
 #                   h i64 GENERATED ALWAYS AS (a + 1) STORED, b small)
 #   INSERT INTO t (id, a, b) VALUES (1, 3, 4)
 GEO_HASH_DEP = { name: "geo_hash", arg_types: ["i64"], result: "i64",
-                 component_id: "com.example/geo_hash", semantic_version: 1 }.freeze
+                 component_id: "com.example/geo_hash", semantic_version: 1, origin: 0, roles: [""] }.freeze
 HOSTFUNC_GENERATED_TABLE = {
   types: [dtype("small", "i64", checks: [["small_check", "geo_hash ( value ) < 100", false, [GEO_HASH_DEP]]])],
   tables: [{ name: "t",
@@ -2896,7 +2903,8 @@ HOSTFUNC_GENERATED_TABLE = {
 #   CREATE INDEX t_mix_idx ON t (gen_mix(a, id))
 # t_gen_idx's list sorts by name (gen_first before gen_hash). Empty, isolating the catalog change.
 def gen_dep(name, args, result)
-  { name: name, arg_types: args, result: result, component_id: "com.example/gen", semantic_version: 1 }
+  { name: name, arg_types: args, result: result, component_id: "com.example/gen", semantic_version: 1,
+    origin: 0, roles: [""] }
 end
 HOSTFUNC_GENERIC_INDEX_TABLE = {
   name: "t",
@@ -2917,7 +2925,7 @@ HOSTFUNC_INDEX_TABLE = {
   indexes: [
     { name: "t_geo_idx", cols: [{ expr: "geo_hash ( a )" }],
       host_deps: [{ name: "geo_hash", arg_types: ["i64"], result: "i64",
-                    component_id: "com.example/geo_hash", semantic_version: 1 }] }
+                    component_id: "com.example/geo_hash", semantic_version: 1, origin: 0, roles: [""] }] }
   ],
   rows: []
 }.freeze
@@ -3828,7 +3836,23 @@ MALFORMED_FK_TYPE_TABLES = [
 # over a table scan. A NULL key never enters the R-tree.
 GIST_PROBE_TABLE = GIST_RANGE_TABLE.merge(rows: GIST_RANGE_TABLE[:rows] + (1001..1060).map { |id| [id, nil] }).freeze
 
+# Keep just the sum_ok check and the two definitions it uses. Forge one field of its binding.
+def malformed_binding(name, **changes)
+  table = OPERATOR_TABLE[:tables].first
+  check = table[:checks].first
+  dep = check[:host_deps].first.merge(changes)
+  { file: "malformed_binding_#{name}.jed", page_size: 256, malformed: :catalog, reject: true,
+    tables: [table.merge(checks: [check.merge(host_deps: [dep])])],
+    functions: OPERATOR_TABLE[:functions].select { |f| ["add8", "###"].include?(f[:name]) } }
+end
+
 MALFORMED_FIXTURES = [
+  malformed_binding("origin", origin: 2),
+  malformed_binding("signature", arg_types: [{ spelling: "i64" }, "i64"]),
+  malformed_binding("empty", roles: []),
+  malformed_binding("duplicate", roles: ["", "###", "###"]),
+  malformed_binding("order", roles: ["###", ""]),
+  malformed_binding("symbol", roles: ["", "*-"]),
   { file: "malformed_leaf_directory.jed", page_size: 256, tables: [MALFORMED_PK_TABLE],
     malformed: :leaf_directory, reject: true },
   { file: "malformed_wrong_tree_leaf.jed", page_size: 256, tables: [MALFORMED_PK_TABLE, MALFORMED_SHAPE_TABLE],
@@ -7727,7 +7751,7 @@ def malformed_fixture_image(fx)
   # gist_shared_root: two indexes claim the first tree. An incremental write
   # cannot retain that root on behalf of both indexes.
   forge = fx[:malformed] if %i[drop_types gist_shared_root].include?(fx[:malformed])
-  image = build_image(fx[:types] || [], [], fx[:tables], ps, forge: forge)
+  image = build_image(fx[:types] || [], [], fx[:tables], ps, forge: forge, functions: fx[:functions] || [])
   # A catalog the reference decoder itself rejects has no roots to read back (the forgery is the
   # table model).
   roots = %i[catalog drop_types].include?(fx[:malformed]) ? {} : table_root_pages(image, ps)
@@ -7866,6 +7890,8 @@ def write_host_deps(out, deps)
     out << host_dep_type_bytes(dep[:result])
     out << u16(dep[:component_id].bytesize) << dep[:component_id].b
     out << u32(dep[:semantic_version])
+    out << [dep.fetch(:origin)].pack("C") << u16(dep.fetch(:roles).size)
+    dep[:roles].each { |role| out << u16(role.bytesize) << role.b }
   end
 end
 
@@ -7888,6 +7914,15 @@ def dep_type_name(t)
   t[:spelling] || t[:name]
 end
 
+# A named call, a registered cast or a single operator token (grammar.md §4).
+def valid_binding_role?(role)
+  return true if role.empty? || role == "::"
+  return false unless role.ascii_only? && role.match?(/\A[~!@#^&|`?+*\/%<>=-]{1,63}\z/)
+  return false if role == "=>" || role.include?("--") || role.include?("/*")
+
+  role.size == 1 || !role.end_with?("+", "-") || role.match?(/[~!@#^&|`?%]/)
+end
+
 def read_host_deps(buf, pos)
   deps = []
   dc, pos = take(buf, pos, 2)
@@ -7902,18 +7937,33 @@ def read_host_deps(buf, pos)
       t, pos = read_host_dep_type(buf, pos)
       arg_types << t
     end
-    # The list sorts by name, then the argument types' names one by one, a prefix first (v74).
-    order = [dname.b, arg_types.map { |t| dep_type_name(t).b }]
-    raise "host-function dependencies are not in (name, argument types) order" if prev && (prev <=> order) == 1
-
-    prev = order
     result, pos = read_host_dep_type(buf, pos)
     cidl, pos = take(buf, pos, 2)
     cid, pos = take(buf, pos, cidl.unpack1("n"))
     svb, pos = take(buf, pos, 4)
+    header, pos = take(buf, pos, 3)
+    origin, count = header.unpack("Cn")
+    raise "invalid function dependency origin" unless [0, 1].include?(origin)
+    if origin == 1 && !(arg_types + [result]).all? { |t| t.is_a?(Hash) && t[:spelling] }
+      raise "a SQL function dependency must use type spellings"
+    end
+    raise "empty function dependency role list" if count.zero?
+
+    roles = []
+    count.times do
+      role, pos = take_str(buf, pos)
+      raise "invalid function dependency role" unless valid_binding_role?(role)
+      raise "unordered function dependency roles" if roles.last && roles.last.b >= role.b
+
+      roles << role
+    end
+    order = [dname.b, arg_types.map { |t| dep_type_name(t).b }, origin]
+    raise "unordered function dependencies" if prev && (prev <=> order) >= 0
+
+    prev = order
     deps << { name: dname.force_encoding("UTF-8"), arg_types: arg_types,
               result: result, component_id: cid.force_encoding("UTF-8"),
-              semantic_version: svb.unpack1("N") }
+              semantic_version: svb.unpack1("N"), origin: origin, roles: roles }
   end
   [deps, pos]
 end
@@ -9915,7 +9965,7 @@ def decode_unlocked(image, ps, meta)
             else
               read_tree_keys(image, ps, ix[:root_page])
             end
-      { name: ix[:name], cols: ix[:cols], timezone_deps: ix[:timezone_deps], orders: ix[:orders],
+      { name: ix[:name], cols: ix[:cols], host_deps: ix[:host_deps], timezone_deps: ix[:timezone_deps], orders: ix[:orders],
         entries: raw.map { |k| k.unpack1("H*") } }
     end
     tables << { name: entry[:name], columns: entry[:columns], pk: entry[:pk],
@@ -10041,13 +10091,13 @@ def expected_tables(fx)
       checks: (t[:checks] || []).map { |ck| { name: ck[:name], expr: ck[:expr], host_deps: ck[:host_deps] || [] } },
       indexes: (t[:indexes] || []).map do |ix|
         if ix[:kind] == "gist"
-          { name: ix[:name], cols: ix[:cols], timezone_deps: ix[:timezone_deps], orders: nil,
+          { name: ix[:name], cols: ix[:cols], host_deps: ix[:host_deps] || [], timezone_deps: ix[:timezone_deps], orders: nil,
             entries: gist_leaf_keys_sorted(t, ix).map { |k| k.unpack1("H*") } }
         else
           ent = ix[:kind] == "gin" ? gin_index_entries(t, ix) : index_entries(t, ix)
           # The decoded key options (nil when the index writes none — every element ASC NULLS LAST).
           orders = index_orders(ix).any? { |o| o != [false, false] } ? index_orders(ix).map { |o| ORDER_SYMBOLS.key(o) } : nil
-          { name: ix[:name], cols: ix[:cols], timezone_deps: ix[:timezone_deps], orders: orders,
+          { name: ix[:name], cols: ix[:cols], host_deps: ix[:host_deps] || [], timezone_deps: ix[:timezone_deps], orders: orders,
             entries: ent.map { |key, _| key }.sort.map { |key| key.unpack1("H*") } } # a tree walk is in key order
         end
       end,

@@ -414,6 +414,9 @@ export function resolveVirtualColumn(
   }
   let at = body;
   for (let i = 0; i < level; i++) at = new Scope([], scope.catalog, at, true);
+  // Virtual generation expressions admit only built-ins. A later registration must not
+  // redirect an expansion, including when read through an outer query.
+  at.bindings = scope.catalog.hostRegistry()?.withBindings([]);
   const r = resolveOne(at, ge.expr, sub);
   const test = guard === null ? null : resolve(at, guard, null, sub, new ParamTypes()).node;
   let node: RExpr = r.node;

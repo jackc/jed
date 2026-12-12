@@ -245,10 +245,23 @@ pub(crate) fn dep_arg_name(d: &crate::catalog::HostFuncDep, i: usize) -> String 
     }
 }
 
+/// A SQL definition's identity stays meaningful even if its kernel is unavailable.
+pub(crate) fn dep_names_definition(dep: &HostFuncDep, def: &FuncDef) -> bool {
+    dep.file
+        && dep.name == def.name
+        && dep
+            .arg_spellings
+            .iter()
+            .eq(def.params.iter().map(|p| &p.ty))
+}
+
 /// Whether a dependency names `f`'s signature: its name, and per argument the same type (a concrete
 /// slot) or the same slot spelling (builtin-registration.md §7 step 7b).
 pub(crate) fn dep_sig_matches(d: &crate::catalog::HostFuncDep, f: &HostFunction) -> bool {
-    if d.name != f.name || d.arg_types.len() != f.arg_types.len() {
+    if let Some(def) = &f.def {
+        return dep_names_definition(d, def);
+    }
+    if d.file || d.name != f.name || d.arg_types.len() != f.arg_types.len() {
         return false;
     }
     let slots = f.generic.as_ref().map(|g| &g.slots);
@@ -1535,12 +1548,13 @@ pub(crate) fn generic_host_call_node(
     label: &str,
     args: Vec<RExpr>,
     call: GenericCall,
+    role: HostCallRole,
 ) -> (RExpr, ResolvedType) {
     let f = registry.function(id);
     if f.ekernel.is_some() {
         // A generic function naming an engine kernel (family slots, builtin-registration.md §7
         // step 6c item 3) is the built-in node running the kernel at the call's types.
-        return generic_engine_kernel_node(registry, id, label, args, call);
+        return generic_engine_kernel_node(registry, id, label, args, call, role);
     }
     let result = call.result.clone();
     // The call's types as its kernel reads them (extensibility.md §4.2.8), described once here.
@@ -1555,11 +1569,12 @@ pub(crate) fn generic_host_call_node(
             name: label.into(),
             args,
             result: sig_of_resolved(&result).unwrap_or_else(no_sig),
-            op: None,
+            op: (role == HostCallRole::Operator).then(|| host_operator_entry(registry, label, id)),
             volatile: f.volatility == crate::extension::Volatility::Volatile,
             cost: f.cost,
             trap: host_trap_class(f),
-            strict: f.strict,
+            strict: f.strict || role == HostCallRole::Cast,
+            cast: role == HostCallRole::Cast,
             coll: None,
             generic: Some(Box::new(call)),
             call_sigs: None,

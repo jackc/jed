@@ -36,7 +36,7 @@ func operatorTableDB(t *testing.T) *Session {
 	run(t, db, "CREATE AGGREGATE s4(i64 ORDER BY i64) (SFUNC = add8, STYPE = i64, FINALFUNC = add8, INITCOND = '0', HYPOTHETICAL)")
 	run(t, db, "CREATE AGGREGATE s5(cents) (KERNEL = 'int64_sum')")
 	run(t, db, "CREATE CAST (cents AS i64) WITH FUNCTION cent_val(cents) AS ASSIGNMENT")
-	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64)")
+	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, n i64, CONSTRAINT sum_ok CHECK (add8(n, n) = (n ### n)))")
 	run(t, db, "INSERT INTO t VALUES (1, 2)")
 	return db
 }

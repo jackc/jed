@@ -142,8 +142,28 @@ func (db *engine) executeCreateFunction(cf *createFunction) (outcome, error) {
 			return outcome{}, err
 		}
 	}
+	// A new call form can redirect a stored call to another overload
+	// already used in the same expression (extensibility.md §8.0).
+	if old := snap.functions[d.key()]; old != nil && !sameCallForms(old, d) &&
+		slices.ContainsFunc(db.funcUses(old, nil), func(u funcUse) bool { return u.pinned }) {
+		return outcome{}, newError(DependentObjectsStillExist, "cannot change call forms of function "+old.display()+" because stored expressions depend on it")
+	}
 	db.working().putFunction(d)
 	return done, nil
+}
+
+// sameCallForms compares versions of a definition with the same identity arguments.
+func sameCallForms(old, next *funcDef) bool {
+	for i, p := range old.Params {
+		q := next.Params[i]
+		if p.Name != q.Name || p.Variadic != q.Variadic || (p.Default == nil) != (q.Default == nil) {
+			return false
+		}
+		if p.Default != nil && p.Default.Text != q.Default.Text {
+			return false
+		}
+	}
+	return true
 }
 
 // checkRestatedFacts compares the facts a definition restates with its kernel's (22023): a
@@ -323,7 +343,9 @@ func resolveFuncDefault(s *scope, fn *hostFuncEntry, p int, def *defaultDef, par
 		name += "[]"
 	}
 	cast := exprNode{Kind: exprCast, Cast: &castExpr{Inner: def.Expr, TypeName: name}}
-	r, _, err := resolve(emptyScope(s.catalog), cast, nil, &aggCtx{collecting: false}, params)
+	body := emptyScope(s.catalog)
+	body.bindings = s.bindings
+	r, _, err := resolve(body, cast, nil, &aggCtx{collecting: false}, params)
 	return r, err
 }
 
@@ -445,7 +467,8 @@ func errState(err error) SQLState {
 
 // funcUse is an object that uses a function definition.
 type funcUse struct {
-	desc string
+	desc   string
+	pinned bool // exact overload from a stored scalar dependency list
 	// view names a view (dropped by CASCADE); def a definition whose DEFAULT calls the function
 	// (dropped by CASCADE); neither for a stored expression (0A000 under CASCADE).
 	view string
@@ -465,10 +488,8 @@ func exprCallsName(text string, expr *exprNode, unparsed bool, name string) bool
 	return slices.Contains(req.functions, name)
 }
 
-// funcUses is every object using a definition named name: the stored expressions (column defaults,
-// generation expressions, CHECKs, index keys and predicates, domain defaults and checks), the views,
-// and the other definitions whose DEFAULT calls it. A use names the function by name, so with
-// several definitions of a name each is used by every use of the name.
+// funcUses finds uses of d. Indexed, constrained and generated expressions
+// have exact bindings. Views and defaults still name a function by text.
 func (db *engine) funcUses(d *funcDef, dropping []*funcDef) []funcUse {
 	name := d.Name
 	var out []funcUse
@@ -481,28 +502,19 @@ func (db *engine) funcUses(d *funcDef, dropping []*funcDef) []funcUse {
 				if de := c.DefaultExpr; de != nil && exprCallsName(de.ExprText, &de.Expr, de.Unparsed, name) {
 					out = append(out, funcUse{desc: depDefaultDesc(c.Name, "table", t.Name)})
 				}
-				if de := c.Generated; de != nil && exprCallsName(de.ExprText, &de.Expr, de.Unparsed, name) {
-					out = append(out, funcUse{desc: "column " + c.Name + " of table " + quoteIdentifier(t.Name)})
+				if de := c.Generated; de != nil && usesDefinition(de.HostDeps, d) {
+					out = append(out, funcUse{pinned: true, desc: "column " + c.Name + " of table " + quoteIdentifier(t.Name)})
 				}
 			}
 			for i := range t.Checks {
 				ck := &t.Checks[i]
-				if exprCallsName(ck.ExprText, &ck.Expr, ck.Unparsed, name) {
-					out = append(out, funcUse{desc: depConstraintDesc(ck.Name, t.Name)})
+				if usesDefinition(ck.HostDeps, d) {
+					out = append(out, funcUse{pinned: true, desc: depConstraintDesc(ck.Name, t.Name)})
 				}
 			}
 			for _, ix := range t.Indexes {
-				hit := false
-				for _, k := range ix.Keys {
-					if k.Expr != nil && exprCallsName(k.Expr.ExprText, &k.Expr.Expr, k.Expr.Unparsed, name) {
-						hit = true
-					}
-				}
-				if p := ix.Predicate; p != nil && exprCallsName(p.ExprText, &p.Expr, p.Unparsed, name) {
-					hit = true
-				}
-				if hit {
-					out = append(out, funcUse{desc: "index " + quoteIdentifier(ix.Name)})
+				if usesDefinition(ix.HostDeps, d) {
+					out = append(out, funcUse{pinned: true, desc: "index " + quoteIdentifier(ix.Name)})
 				}
 			}
 		}
@@ -513,8 +525,8 @@ func (db *engine) funcUses(d *funcDef, dropping []*funcDef) []funcUse {
 		}
 		for i := range dm.Checks {
 			ck := &dm.Checks[i]
-			if exprCallsName(ck.ExprText, &ck.Expr, ck.Unparsed, name) {
-				out = append(out, funcUse{desc: "constraint " + ck.Name + " on type " + dm.Name})
+			if usesDefinition(ck.HostDeps, d) {
+				out = append(out, funcUse{pinned: true, desc: "constraint " + ck.Name + " on type " + dm.Name})
 			}
 		}
 	}

@@ -258,7 +258,7 @@ func (db *engine) admitGeneratedExpr(table *catTable, ci int) error {
 	// A stored column's host functions are recorded under the index rule (builtin-registration.md §7
 	// step 7a): immutable and with a component identity (each 42P17), one dependency per signature.
 	var deps []hostFuncDep
-	if err := collectHostDeps(node, db.session.env.hosts, true, "a column generation expression", &deps); err != nil {
+	if err := collectHostDeps(node, db.hostRegistry(), true, "a column generation expression", &deps); err != nil {
 		return err
 	}
 	sortHostDeps(deps)
@@ -295,6 +295,9 @@ func (db *engine) resolveGeneratedExprs(table *catTable, need []bool, ptypes *pa
 		if ge.Unparsed {
 			return nil, unparsableGeneratedError(table.Name, col.Name)
 		}
+		if err := s.bindStored(ge.HostDeps); err != nil {
+			return nil, err
+		}
 		var node *rExpr
 		if col.Type.isScalar() {
 			sty := col.Type.ScalarTy()
@@ -312,7 +315,7 @@ func (db *engine) resolveGeneratedExprs(table *catTable, need []bool, ptypes *pa
 		}
 		// Reopen soundness (builtin-registration.md §7 step 7a): every host call must match a
 		// dependency recorded with the column, else XX002 before the write mutates anything.
-		if err := verifyGeneratedHostDeps(table.Name, col.Name, node, db.session.env.hosts, ge.HostDeps); err != nil {
+		if err := verifyGeneratedHostDeps(table.Name, col.Name, node, db.hostRegistry(), ge.HostDeps); err != nil {
 			return nil, err
 		}
 		out[i] = node
@@ -629,6 +632,11 @@ func resolveVirtualColumn(s *scope, ag *aggCtx, level, idx int, name string) (*r
 		groupKeys:     anc.groupKeys,
 		rels:          []scopeRel{{label: table.Name, table: table, offset: rel.offset, db: rel.db}},
 	}
+	// Virtual expressions admit only built-ins. Keep that selection even
+	// when a later registration is a better match for the same SQL.
+	if err := body.bindStored(nil); err != nil {
+		return nil, resolvedType{}, err
+	}
 	tm := columnTypmod(col)
 	ct := resolveColType(col.Type, snap.types, snap.enums)
 	var guard *exprNode
@@ -682,7 +690,7 @@ func atDepth(top *scope, level int, f func(*scope) error) error {
 	if level == 0 {
 		return f(top)
 	}
-	return atDepth(&scope{parent: top, catalog: top.catalog, allowSubquery: true}, level-1, f)
+	return atDepth(&scope{parent: top, catalog: top.catalog, bindings: top.bindings, allowSubquery: true}, level-1, f)
 }
 
 // virtualColumnAST is a qualified reference to the column at flat idx (its relation's label and the
@@ -828,6 +836,9 @@ func (db *engine) checkGeneratedRetype(table *catTable, ci int, target *catColum
 	t.Columns[ci] = *target
 	t.Columns[ci].GeneratedVirtual = false
 	s := singleScope(db, &t)
+	if err := s.bindStored(ge.HostDeps); err != nil {
+		return err
+	}
 	pt := &paramTypes{indexContext: true}
 	mismatch := func() error {
 		return newError(DatatypeMismatch, fmt.Sprintf(
@@ -856,18 +867,18 @@ func (db *engine) checkGeneratedRetype(table *catTable, ci int, target *catColum
 		}
 		node = n
 	}
-	if len(ge.HostDeps) == 0 && !rexprCallsHost(node) {
+	if len(ge.HostDeps) == 0 && !rexprCallsHost(node) && !rexprCallsFuncDef(node) {
 		return nil
 	}
 	// The stored values keep the implementations that computed them, so the recorded ones must still
-	// be registered (XX002 otherwise); the new type may resolve another overload, so the list is then
-	// re-recorded from this resolution (builtin-registration.md §7 step 7a).
-	if f := staleHostDep(db.session.env.hosts, ge.HostDeps); f != "" {
+	// be registered (XX002 otherwise). Re-collect the dependencies after coercion
+	// to the new result type (builtin-registration.md §7 step 7a).
+	if f := staleHostDep(db.hostRegistry(), ge.HostDeps); f != "" {
 		return newError(CollationVersionMismatch, "generated column "+target.Name+" of table "+table.Name+
 			" depends on host function "+f+" whose registered component/version no longer matches the file; the column must be recomputed")
 	}
 	var deps []hostFuncDep
-	if err := collectHostDeps(node, db.session.env.hosts, true, "a column generation expression", &deps); err != nil {
+	if err := collectHostDeps(node, db.hostRegistry(), true, "a column generation expression", &deps); err != nil {
 		return err
 	}
 	sortHostDeps(deps)

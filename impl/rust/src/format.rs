@@ -306,7 +306,8 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // packing; a table column of it declared (p,s) with p ≤ 38 stores in numeric(p,s)'s 2/4/8/16-byte
 // slot (spec/fileformat/format.md v89; builtin-registration.md §7 step 7f).
 // v90: GiST expressions record the result type used by each component bound.
-pub(crate) const FORMAT_VERSION: u16 = 90;
+// v91: pin persisted callable signatures to their source and the roles in which they resolved.
+pub(crate) const FORMAT_VERSION: u16 = 91;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -11613,6 +11614,11 @@ fn push_host_deps(out: &mut Vec<u8>, w: DirWriter, deps: &[HostFuncDep]) {
         }
         push_string(out, &dep.component_id);
         out.extend_from_slice(&dep.semantic_version.to_be_bytes());
+        out.push(u8::from(dep.file));
+        out.extend_from_slice(&(dep.roles.len() as u16).to_be_bytes());
+        for role in &dep.roles {
+            push_string(out, role);
+        }
     }
 }
 
@@ -11644,7 +11650,39 @@ fn read_host_deps(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Result<V
         let (result, result_spelling) = read_dep_type(buf, pos, ld)?;
         let component_id = read_string(buf, pos)?;
         let semantic_version = read_u32(buf, pos)?;
+        let file = match read_u8(buf, pos)? {
+            0 => false,
+            1 if !result_spelling.is_empty()
+                && arg_spellings.len() == ac
+                && arg_spellings.iter().all(|s| !s.is_empty()) =>
+            {
+                true
+            }
+            _ => {
+                return Err(corrupt(
+                    "invalid function dependency origin or SQL signature",
+                ));
+            }
+        };
+        let count = read_u16(buf, pos)?;
+        if count == 0 {
+            return Err(corrupt("empty function dependency roles"));
+        }
+        let mut roles = Vec::new();
+        for _ in 0..count {
+            let role = read_string(buf, pos)?;
+            if (!role.is_empty()
+                && role != crate::catalog::CAST_ROLE
+                && !crate::lexer::is_operator_symbol(&role))
+                || roles.last().is_some_and(|prev| prev >= &role)
+            {
+                return Err(corrupt("invalid or unordered function dependency roles"));
+            }
+            roles.push(role);
+        }
         deps.push(HostFuncDep {
+            file,
+            roles,
             name,
             arg_types,
             arg_spellings,

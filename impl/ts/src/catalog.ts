@@ -285,12 +285,16 @@ export type ForeignKey = {
 
 // HostFuncDep is a HOST-FUNCTION DEPENDENCY persisted with an index whose key/predicate expression
 // calls a host scalar function (spec/design/extensibility.md §8.1, format_version 31, delivery step
-// 4). One entry per DISTINCT host-function signature the index's expressions reference; it is the
+// 4). One entry per distinct signature and origin the expressions reference; it is the
 // resolved dependency the file records so a reopening binary can detect that the registry now supplies
 // a DIFFERENT implementation (a mismatch makes the index unusable — skipped for reads, refused for
 // writes — never a silent stale-key read). Sorted by (name, arg-type codes) when stored so
 // registration order never leaks (CLAUDE.md §8).
 export type HostFuncDep = {
+  // SQL definitions have canonical parameter spellings and name their kernel as the component.
+  file: boolean;
+  // The original roles. Empty for named calls, "::" for casts, else the operator symbol.
+  roles: string[];
   // The exact SQL function name — the correlation key to a re-resolved hostFunc node.
   name: string;
   // The exact argument signature — with `name`, identifies which overload this dependency pins. A

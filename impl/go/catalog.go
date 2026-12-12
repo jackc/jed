@@ -340,14 +340,16 @@ type foreignKey struct {
 	OnUpdate   fkAction
 }
 
-// hostFuncDep is a HOST-FUNCTION DEPENDENCY persisted with an index whose key/predicate expression
-// calls a host scalar function (spec/design/extensibility.md §8.1, format_version 31, delivery step
-// 4). One entry per DISTINCT host-function signature the index's expressions reference; it is the
-// RESOLVED dependency the file records so a reopening binary can detect that its environment now supplies
-// a DIFFERENT implementation (a mismatch makes the index unusable — skipped for reads, refused for
-// writes — never a silent stale-key read). Sorted by (Name, ArgTypes) when stored so registration
-// order never leaks (CLAUDE.md §8).
+// hostFuncDep records a selected scalar overload and its uses in a persisted
+// expression (extensibility.md §8.0). One entry per signature, in canonical
+// order independent of registration order.
 type hostFuncDep struct {
+	// File selects a SQL definition. Its slots are the declaration's type
+	// spellings and its implementation identity is the named kernel.
+	File bool
+	// Roles is the sorted set of operator symbols, "" for a named call
+	// and "::" for a registered cast (format v91).
+	Roles []string
 	// Name is the (exact) SQL function name — the correlation key to a re-resolved reHostFunc node.
 	Name string
 	// ArgTypes is the exact argument signature — with Name, identifies which overload this pins. A

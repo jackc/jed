@@ -2192,6 +2192,101 @@ impl ExtensionRegistry {
         })
     }
 
+    /// Restrict name and symbol lookup while re-resolving a stored expression. Keep
+    /// the original function ids: execution uses the unfiltered statement registry.
+    /// Functions reached through a registered cast have a separate binding role.
+    pub(crate) fn for_bindings(
+        &self,
+        deps: &[crate::catalog::HostFuncDep],
+    ) -> Result<std::borrow::Cow<'_, Self>> {
+        use std::borrow::Cow;
+        if deps.is_empty() && self.functions.is_empty() {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut functions = Vec::new();
+        let mut operators = Vec::new();
+        let mut casts = Vec::new();
+        for dep in deps {
+            let Some(id) = self.resolve_dep(dep) else {
+                if self.functions_named(&dep.name).is_empty() {
+                    return Err(EngineError::new(
+                        SqlState::UndefinedFunction,
+                        format!("function does not exist: {}", dep.name),
+                    ));
+                }
+                return Err(EngineError::new(
+                    SqlState::CollationVersionMismatch,
+                    format!(
+                        "stored function signature no longer matches the file: {}",
+                        dep.name
+                    ),
+                ));
+            };
+            for role in &dep.roles {
+                if role == crate::catalog::CAST_ROLE {
+                    casts.push(id);
+                    continue;
+                }
+                if role.is_empty() {
+                    functions.push(id);
+                    continue;
+                }
+                let ops = self.hosts.operators_spelled(role);
+                let Some(&op) = ops.iter().find(|&&i| self.hosts.operators[i].func == id) else {
+                    if ops.is_empty() {
+                        return Err(EngineError::new(
+                            SqlState::UndefinedFunction,
+                            format!("operator does not exist: {role}"),
+                        ));
+                    }
+                    return Err(EngineError::new(
+                        SqlState::CollationVersionMismatch,
+                        format!("stored operator binding no longer matches the file: {role}"),
+                    ));
+                };
+                operators.push(op);
+            }
+        }
+        // The matcher breaks ties by registration order, not the order on disk.
+        functions.sort_unstable();
+        operators.sort_unstable();
+        for &id in &casts {
+            if !self
+                .hosts
+                .casts
+                .iter()
+                .chain(&self.hosts.catalog_casts)
+                .any(|c| c.func == id)
+            {
+                return Err(EngineError::new(
+                    SqlState::CollationVersionMismatch,
+                    format!(
+                        "stored cast binding no longer matches the file: {}",
+                        self.functions[id].name
+                    ),
+                ));
+            }
+        }
+        let mut bound = self.clone();
+        // Direct engine casts have no named function dependency. Built-in
+        // conversions live in the separate, shared preloaded cast registry.
+        casts.sort_unstable();
+        bound
+            .hosts
+            .retain_casts(|id| self.functions[id].cast_kernel || casts.binary_search(&id).is_ok());
+        bound.function_names = crate::registry_index::NameIndex::default();
+        for id in functions {
+            bound.function_names.add(&self.functions[id].name, id);
+        }
+        bound.hosts.set_operators(
+            operators
+                .into_iter()
+                .map(|i| self.hosts.operators[i].clone())
+                .collect(),
+        );
+        Ok(Cow::Owned(bound))
+    }
+
     /// Whether a registered function of this name may take a call of `n` arguments: its parameter
     /// count, or fewer down to its defaults, or more into its variadic parameter (extensibility.md
     /// §4.2.7) — a host candidate of the argument-coercion pass (spec/design/arg-coercion.md §4.2).

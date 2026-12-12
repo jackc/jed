@@ -55,14 +55,17 @@ func rexprChildren(node *rExpr) []*rExpr {
 // its built-in node with kreg set (engine_kernel.go), fn the function: it is a registration the
 // expression depends on, though it runs as the built-in does.
 func walkIndexExprHostFuncs(node *rExpr, visit func(n *rExpr, fn int) error) error {
+	return walkScalarCalls(node, false, visit)
+}
+
+// Persisted bindings include calls through SQL definitions. Other users
+// of the host traversal only need calls into the embedding application.
+func walkScalarCalls(node *rExpr, includeSQL bool, visit func(n *rExpr, fn int) error) error {
 	if node == nil {
 		return nil
 	}
 	switch {
-	case node.fileDefCall():
-		// A database's function definition is no host dependency: a persisted use names the
-		// definition, whose own entry records its kernel (funcdef.go, builtin-registration.md D12
-		// item 3). Its arguments still are walked.
+	case !includeSQL && node.fileDefCall():
 	case node.kind == reHostFunc:
 		if err := visit(node, node.index); err != nil {
 			return err
@@ -77,7 +80,7 @@ func walkIndexExprHostFuncs(node *rExpr, visit func(n *rExpr, fn int) error) err
 		}
 	}
 	for _, child := range rexprChildren(node) {
-		if err := walkIndexExprHostFuncs(child, visit); err != nil {
+		if err := walkScalarCalls(child, includeSQL, visit); err != nil {
 			return err
 		}
 	}
@@ -138,6 +141,12 @@ func sortHostDeps(deps []hostFuncDep) {
 				return c
 			}
 		}
+		if len(a.ArgTypes) == len(b.ArgTypes) && a.File != b.File {
+			if a.File {
+				return 1
+			}
+			return -1
+		}
 		return len(a.ArgTypes) - len(b.ArgTypes)
 	})
 }
@@ -146,7 +155,7 @@ func sortHostDeps(deps []hostFuncDep) {
 // each host call (requireImmutable only for an index) and appends one dependency per distinct
 // (name, arg types) signature to out.
 func collectHostDeps(node *rExpr, reg *hostRegistry, requireImmutable bool, site string, out *[]hostFuncDep) error {
-	return walkIndexExprHostFuncs(node, func(n *rExpr, fn int) error {
+	return walkScalarCalls(node, true, func(n *rExpr, fn int) error {
 		hf := reg.function(fn)
 		if requireImmutable && hf.volatility != VolatilityImmutable {
 			return newError(InvalidObjectDefinition,
@@ -157,28 +166,11 @@ func collectHostDeps(node *rExpr, reg *hostRegistry, requireImmutable bool, site
 			// expression records no dependency on it.
 			return nil
 		}
-		if hf.componentID == nil {
+		if hf.def == nil && hf.componentID == nil {
 			return newError(InvalidObjectDefinition,
 				"host function "+hostCallText(n, hf)+" used in "+site+" must declare a component identity")
 		}
-		for _, d := range *out {
-			if depSigMatches(d, hf) {
-				return nil // already recorded this signature
-			}
-		}
-		// A generic function's family, polymorphic and container slots are recorded by their
-		// spellings (format v85, builtin-registration.md §7 step 7b); the call's bound types are
-		// re-resolved from the stored text, so nothing else is recorded.
-		argSpell, resultSpell := hf.depSpellings()
-		*out = append(*out, hostFuncDep{
-			Name:            hf.name,
-			ArgTypes:        append([]hostSigType(nil), hf.argTypes...),
-			ArgSpellings:    argSpell,
-			Result:          hf.result,
-			ResultSpelling:  resultSpell,
-			ComponentID:     *hf.componentID,
-			SemanticVersion: hf.semanticVersion,
-		})
+		recordBinding(out, hf, callRole(n))
 		return nil
 	})
 }
@@ -192,7 +184,7 @@ func collectHostDeps(node *rExpr, reg *hostRegistry, requireImmutable bool, site
 // (the table is read-only until a rebuild). A MISSING function is caught earlier by resolution itself
 // (42883). A no-op for an index that records no host dependency.
 func verifyIndexHostDeps(node *rExpr, reg *hostRegistry, deps []hostFuncDep) error {
-	return walkIndexExprHostFuncs(node, func(n *rExpr, fn int) error {
+	return walkScalarCalls(node, true, func(n *rExpr, fn int) error {
 		hf := reg.function(fn)
 		if hostDepMatches(hf, deps) {
 			return nil
@@ -219,7 +211,7 @@ func verifyCheckHostDeps(name string, node *rExpr, reg *hostRegistry, deps []hos
 // of node that no dependency of deps matches, "" when every one does (each caller's XX002 names it).
 func staleHostCall(node *rExpr, reg *hostRegistry, deps []hostFuncDep) string {
 	var call string
-	_ = walkIndexExprHostFuncs(node, func(n *rExpr, fn int) error {
+	_ = walkScalarCalls(node, true, func(n *rExpr, fn int) error {
 		hf := reg.function(fn)
 		if hostDepMatches(hf, deps) {
 			return nil
@@ -255,9 +247,7 @@ func hostDepMatches(hf *hostFuncEntry, deps []hostFuncDep) bool {
 		return true // a kernel cast records no dependency (collectHostDeps)
 	}
 	for _, d := range deps {
-		if depSigMatches(d, hf) &&
-			hf.componentID != nil && *hf.componentID == d.ComponentID &&
-			hf.semanticVersion == d.SemanticVersion {
+		if d.matchesImplementation(hf) {
 			return true
 		}
 	}
@@ -909,23 +899,11 @@ func (db *engine) exclusionHostDeps(table *catTable, elements []exclusionElement
 			return newError(UndefinedFunction, "operator does not exist: "+name+" "+el.Symbol+" "+name)
 		}
 		hf := reg.function(o.fn)
-		if hf.componentID == nil {
+		if hf.def == nil && hf.componentID == nil {
 			return newError(InvalidObjectDefinition,
 				"host function "+hf.name+" used in an exclusion constraint must declare a component identity")
 		}
-		if slices.ContainsFunc(*out, func(d hostFuncDep) bool { return depSigMatches(d, hf) }) {
-			continue
-		}
-		argSpell, resultSpell := hf.depSpellings()
-		*out = append(*out, hostFuncDep{
-			Name:            hf.name,
-			ArgTypes:        append([]hostSigType(nil), hf.argTypes...),
-			ArgSpellings:    argSpell,
-			Result:          hf.result,
-			ResultSpelling:  resultSpell,
-			ComponentID:     *hf.componentID,
-			SemanticVersion: hf.semanticVersion,
-		})
+		recordBinding(out, hf, el.Symbol)
 	}
 	return nil
 }
@@ -1666,7 +1644,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		}
 		// Host functions the check calls (spec/design/extensibility.md §7.1.2): each needs a component
 		// identity (42P17), and the resolved dependencies persist with the check.
-		if checkDeps[i], err = collectCheckHostDeps(node, db.session.env.hosts); err != nil {
+		if checkDeps[i], err = collectCheckHostDeps(node, db.hostRegistry()); err != nil {
 			return outcome{}, err
 		}
 	}
@@ -2206,6 +2184,9 @@ func (db *engine) resolveChecksWithParams(table *catTable, ptypes *paramTypes) (
 		if table.Checks[i].Unparsed {
 			return nil, unparsableCheckError(table.Name, table.Checks[i].Name)
 		}
+		if err := s.bindStored(table.Checks[i].HostDeps); err != nil {
+			return nil, err
+		}
 		node, _, err := resolve(s, table.Checks[i].Expr, nil, &aggCtx{collecting: false}, ptypes)
 		if err != nil {
 			return nil, err
@@ -2213,7 +2194,7 @@ func (db *engine) resolveChecksWithParams(table *catTable, ptypes *paramTypes) (
 		// Reopen soundness (spec/design/extensibility.md §7.1.2): every host call must still match the
 		// dependency persisted with the check, else XX002 before any mutation. Verified before folding,
 		// so a folded immutable host call is checked too (planner.md §3.7).
-		if err := verifyCheckHostDeps(table.Checks[i].Name, node, db.session.env.hosts, table.Checks[i].HostDeps); err != nil {
+		if err := verifyCheckHostDeps(table.Checks[i].Name, node, db.hostRegistry(), table.Checks[i].HostDeps); err != nil {
 			return nil, err
 		}
 		// A CHECK folds like any other expression (planner.md §3.7).
@@ -2344,6 +2325,14 @@ func (db *engine) resolveIndexWithParams(table *catTable, def indexDef, ptypes *
 	if err := verifyOpclassDeps(table, &def); err != nil {
 		return resolvedIndex{}, err
 	}
+	var bindings *hostRegistry
+	if len(def.HostDeps) > 0 || def.Predicate != nil || slices.ContainsFunc(def.Keys, func(k indexKey) bool { return k.Expr != nil }) {
+		var err error
+		bindings, err = db.hostRegistry().storedBindings(def.HostDeps)
+		if err != nil {
+			return resolvedIndex{}, err
+		}
+	}
 	keys := make([]resolvedKey, 0, len(def.Keys))
 	for _, k := range def.Keys {
 		if k.Expr == nil {
@@ -2351,6 +2340,7 @@ func (db *engine) resolveIndexWithParams(table *catTable, def indexDef, ptypes *
 			continue
 		}
 		s := indexScope(db, table)
+		s.bindings = bindings
 		node, rtype, err := resolve(s, k.Expr.Expr, nil, &aggCtx{collecting: false}, ptypes)
 		if err != nil {
 			return resolvedIndex{}, err
@@ -2380,6 +2370,7 @@ func (db *engine) resolveIndexWithParams(table *catTable, def indexDef, ptypes *
 	var predicate *rExpr
 	if def.Predicate != nil {
 		s := indexScope(db, table)
+		s.bindings = bindings
 		node, err := resolveBooleanFilterUnfolded(s, &def.Predicate.Expr, ptypes)
 		if err != nil {
 			return resolvedIndex{}, err
@@ -2391,8 +2382,8 @@ func (db *engine) resolveIndexWithParams(table *catTable, def indexDef, ptypes *
 	// which the read path swallows (resolveIndex's error → the planner skips it and heap-scans) and a
 	// write propagates (the table is read-only until a rebuild). A no-op for the common index that
 	// records no host dependency.
-	if len(def.HostDeps) > 0 {
-		reg := db.session.env.hosts
+	if def.Predicate != nil || !def.allColumns() {
+		reg := db.hostRegistry()
 		for i := range keys {
 			if keys[i].Expr != nil {
 				if err := verifyIndexHostDeps(keys[i].Expr, reg, def.HostDeps); err != nil {
@@ -3747,11 +3738,14 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 				}
 			}
 		}
-		// A new overload can change the key type, volatility or dependencies.
-		// Admit the rebuilt definitions even when there are no rows to visit.
+		// Re-admit expressions with new input types even in an empty table.
+		// Rebuilding unrelated trees must preserve their original overloads.
 		for i, ix := range table.Indexes {
-			if ix.Predicate != nil || slices.ContainsFunc(ix.Keys, func(k indexKey) bool { return k.Expr != nil }) {
-				def, err := db.readmitIndexDef(&table, &ix)
+			if ix.unparsed() || (ix.Predicate != nil && exprUsesRetypedColumn(ix.Predicate.Expr, table.Columns, columnSources)) ||
+				slices.ContainsFunc(ix.Keys, func(k indexKey) bool {
+					return k.Expr != nil && exprUsesRetypedColumn(k.Expr.Expr, table.Columns, columnSources)
+				}) {
+				def, err := db.readmitIndexDef(&table, &ix, false)
 				if err != nil {
 					return outcome{}, err
 				}
@@ -4028,7 +4022,7 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 			return outcome{}, err
 		}
 	}
-	constraintEntries, err := db.validateAlterConstraints(original, &table, at.DB, snap, constraintState, meter, rewriteRows)
+	constraintEntries, err := db.validateAlterConstraints(original, &table, at.DB, snap, constraintState, columnSources, meter, rewriteRows)
 	if err != nil {
 		return outcome{}, err
 	}
@@ -5384,7 +5378,7 @@ func (db *engine) executeReindex(rx *reindexStmt) (outcome, error) {
 			if old == nil {
 				panic("a REINDEX target index belongs to its table")
 			}
-			def, err := db.readmitIndexDef(table, old)
+			def, err := db.readmitIndexDef(table, old, true)
 			if err != nil {
 				return outcome{}, err
 			}
@@ -5432,15 +5426,24 @@ func (db *engine) executeReindex(rx *reindexStmt) (outcome, error) {
 // exactly as CREATE INDEX collects them (a missing function 42883, a no-longer-admissible one 42P17, an
 // unloaded named zone 22023). Column keys, their ordering options (§11), uniqueness, method, and
 // predicate text carry over.
-func (db *engine) readmitIndexDef(table *catTable, old *indexDef) (indexDef, error) {
+func (db *engine) readmitIndexDef(table *catTable, old *indexDef, reindex bool) (indexDef, error) {
 	if old.unparsed() {
 		return indexDef{}, unparsableIndexError(table.Name, old.Name)
 	}
 	var hostDeps []hostFuncDep
 	var timezoneDeps timeZoneDeps
+	var bindings *hostRegistry
+	if reindex {
+		// Refresh implementations without substituting a different overload.
+		var err error
+		bindings, err = db.hostRegistry().storedBindings(old.HostDeps)
+		if err != nil {
+			return indexDef{}, err
+		}
+	}
 	for _, k := range old.Keys {
 		if k.Expr != nil {
-			ty, err := db.admitIndexExpr(table, k.Expr.Expr, false, old.Kind, &hostDeps, &timezoneDeps)
+			ty, err := db.admitIndexExprWithBindings(table, k.Expr.Expr, false, old.Kind, &hostDeps, &timezoneDeps, bindings)
 			if err != nil {
 				return indexDef{}, err
 			}
@@ -5450,7 +5453,7 @@ func (db *engine) readmitIndexDef(table *catTable, old *indexDef) (indexDef, err
 		}
 	}
 	if old.Predicate != nil {
-		if _, err := db.admitIndexExpr(table, old.Predicate.Expr, true, indexBtree, &hostDeps, &timezoneDeps); err != nil {
+		if _, err := db.admitIndexExprWithBindings(table, old.Predicate.Expr, true, indexBtree, &hostDeps, &timezoneDeps, bindings); err != nil {
 			return indexDef{}, err
 		}
 	}
@@ -5591,6 +5594,10 @@ func (db *engine) reindexTargets(rx *reindexStmt) ([]reindexTarget, error) {
 // Shared by CREATE INDEX and REINDEX (§10), which re-admits every stored expression against the
 // current environment.
 func (db *engine) admitIndexExpr(table *catTable, expr exprNode, predicate bool, kind indexKind, hostDeps *[]hostFuncDep, tz *timeZoneDeps) (dataType, error) {
+	return db.admitIndexExprWithBindings(table, expr, predicate, kind, hostDeps, tz, nil)
+}
+
+func (db *engine) admitIndexExprWithBindings(table *catTable, expr exprNode, predicate bool, kind indexKind, hostDeps *[]hostFuncDep, tz *timeZoneDeps, bindings *hostRegistry) (dataType, error) {
 	var ty dataType
 	// A subquery is not a deterministic function of the row — 0A000 (the resolver admits an
 	// uncorrelated one, so it is rejected here, before resolution).
@@ -5598,6 +5605,7 @@ func (db *engine) admitIndexExpr(table *catTable, expr exprNode, predicate bool,
 		return dataType{}, err
 	}
 	s := indexScope(db, table)
+	s.bindings = bindings
 	pt := &paramTypes{indexContext: true}
 	var node *rExpr
 	if predicate {
@@ -5630,7 +5638,7 @@ func (db *engine) admitIndexExpr(table *catTable, expr exprNode, predicate bool,
 	// Collect + admit any host functions the expression calls (§8.1, step 4): each must be IMMUTABLE +
 	// carry a component identity, else 42P17 (this also closes the latent leak where a volatile host
 	// function passed the syntactic immutability walk).
-	if err := collectIndexHostDeps(node, db.session.env.hosts, hostDeps); err != nil {
+	if err := collectIndexHostDeps(node, db.hostRegistry(), hostDeps); err != nil {
 		return dataType{}, err
 	}
 	tz.merge(pt.timezoneDeps)

@@ -23,15 +23,14 @@ pub(crate) struct KernelBinding {
     /// The host function's id in the frozen registry: a persisted expression records it as a
     /// dependency, and the index, CHECK and generation-expression rules read its declarations.
     pub(crate) func: usize,
-    /// The call's spelling — the function name, or an operator's symbol when `op` — which EXPLAIN
+    /// The call's spelling — the function name or an operator's symbol — which EXPLAIN
     /// renders as it renders a callback's call.
     pub(crate) label: String,
-    pub(crate) op: bool,
+    pub(crate) role: HostCallRole,
     /// The declared result type when it is a host type: the node computes at the class's carrier
     /// and binds the value to it, with the type's own out-of-range error.
     pub(crate) host_result: Option<HostEntry>,
-    /// The call of a database's function definition (executor/funcdef.rs): its persisted uses
-    /// name the definition and record no host dependency.
+    /// Whether this registration is a SQL function definition (executor/funcdef.rs).
     pub(crate) def: bool,
 }
 
@@ -1484,7 +1483,7 @@ pub(crate) fn engine_kernel_call_node(
     id: usize,
     label: &str,
     args: Vec<RExpr>,
-    op: bool,
+    role: HostCallRole,
 ) -> (RExpr, ResolvedType) {
     let f = registry.function(id);
     // A host-registered result binds the kernel's value to its entry; a built-in one (a scalarless
@@ -1495,7 +1494,7 @@ pub(crate) fn engine_kernel_call_node(
         None
     };
     (
-        engine_kernel_node_of(f, id, label, host_result, args, op),
+        engine_kernel_node_of(f, id, label, host_result, args, role),
         sig_resolved(registry, &f.result),
     )
 }
@@ -1508,7 +1507,7 @@ pub(crate) fn engine_kernel_node_of(
     label: &str,
     host_result: Option<HostEntry>,
     args: Vec<RExpr>,
-    op: bool,
+    role: HostCallRole,
 ) -> RExpr {
     let k = f.ekernel.expect("a function naming an engine kernel");
     let carrier = match &host_result {
@@ -1518,7 +1517,7 @@ pub(crate) fn engine_kernel_node_of(
     let kreg = Box::new(KernelBinding {
         func: id,
         label: label.to_string(),
-        op,
+        role,
         host_result,
         def: f.def.is_some(),
     });
@@ -1537,6 +1536,7 @@ pub(crate) fn generic_engine_kernel_node(
     label: &str,
     args: Vec<RExpr>,
     call: GenericCall,
+    role: HostCallRole,
 ) -> (RExpr, ResolvedType) {
     let f = registry.function(id);
     let k = f.ekernel.expect("a function naming an engine kernel");
@@ -1550,7 +1550,7 @@ pub(crate) fn generic_engine_kernel_node(
     let kreg = Box::new(KernelBinding {
         func: id,
         label: label.to_string(),
-        op: false,
+        role,
         host_result,
         def: f.def.is_some(),
     });
@@ -1811,7 +1811,7 @@ pub(crate) fn engine_kernel_values(
     let kb = KernelBinding {
         func: id,
         label: f.name.clone(),
-        op: false,
+        role: HostCallRole::Named,
         host_result,
         def: f.def.is_some(),
     };

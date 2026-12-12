@@ -103,6 +103,30 @@ func TestHostGenericDepsReopenMatching(t *testing.T) {
 	}
 }
 
+func TestHostGenericDepsReopenWithExactOverload(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "overload.jed")
+	createGenericFile(t, path)
+	exact := NewHostFunction("gen_hash", []string{"i64"}, "i64",
+		func(_ *HostContext, _ []Value) (Value, error) { return IntValue(-1), nil }).
+		WithVolatility(VolatilityImmutable).WithComponentID("com.example/exact")
+	db := openGeoFile(t, path, envWith(t, genFirst(genComponent, 1), exact, genHash(genComponent, 1)))
+	defer db.Close()
+	wantHostOK(t, db, "INSERT INTO t (id, a, xs) VALUES (3, 7, '{1}')")
+	wantHostCode(t, db, "INSERT INTO t (id, a, xs) VALUES (4, 10000, '{1}')", "23514")
+	if got := geoIDs(t, db, "SELECT g FROM t WHERE id = 3"); !slices.Equal(got, []int64{70}) {
+		t.Fatalf("stored g = %v, want [70]", got)
+	}
+	if got := geoIDs(t, db, "SELECT gen_hash(a) FROM t WHERE id = 3"); !slices.Equal(got, []int64{-1}) {
+		t.Fatalf("new call = %v, want [-1]", got)
+	}
+	wantHostOK(t, db, "REINDEX INDEX t_hash")
+	report, err := db.IntegrityCheck(context.Background(), "main", IntegrityCheckOptions{Level: IntegrityFull, MaxFindings: Unlimited, Constraints: true})
+	if err != nil || !report.OK() || len(report.Skipped) != 0 {
+		t.Fatalf("integrity: %+v, err %v", report, err)
+	}
+}
+
 func TestHostGenericDepsReopenStale(t *testing.T) {
 	t.Parallel()
 	for name, env := range map[string]func(t *testing.T) *Environment{
@@ -138,6 +162,9 @@ func TestHostGenericDepsReopenStale(t *testing.T) {
 				t.Fatalf("a after the refused writes = %v, want [3 5]", got)
 			}
 			wantHostCode(t, db, "ALTER TABLE t ALTER COLUMN g TYPE decimal", "XX002")
+			if name == "slots" {
+				wantHostCode(t, db, "REINDEX INDEX t_hash", "XX002")
+			}
 			// A DELETE maintains the indexes, so it is refused too (the index rule).
 			wantHostCode(t, db, "DELETE FROM t WHERE id = 1", "XX002")
 		})

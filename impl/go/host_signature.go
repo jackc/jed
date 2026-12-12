@@ -411,8 +411,16 @@ func (d hostFuncDep) depArgName(i int) string {
 // depSigMatches reports whether a dependency names f's signature: its name, and per argument the same
 // type (a concrete slot) or the same slot spelling (builtin-registration.md §7 step 7b).
 func depSigMatches(d hostFuncDep, f *hostFuncEntry) bool {
-	if d.Name != f.name || len(d.ArgTypes) != len(f.argTypes) {
+	if d.File != (f.def != nil) || d.Name != f.name || len(d.ArgTypes) != len(f.argTypes) {
 		return false
+	}
+	if f.def != nil {
+		for i, p := range f.def.Params {
+			if d.ArgSpellings == nil || d.ArgSpellings[i] != p.Type {
+				return false
+			}
+		}
+		return true
 	}
 	for i := range d.ArgTypes {
 		want, have := "", ""

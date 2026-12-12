@@ -783,11 +783,11 @@ export function resolveFuncDefault(
     typeMod: null,
   };
   const empty = new Scope([], scope.catalog, null, false);
+  empty.bindings = scope.bindings;
   return resolve(empty, cast, null, { collecting: false, groupKeys: [], specs: [] }, params).node;
 }
 
-// fileDefCall reports whether call node n calls a function definition of the database (whose
-// persisted uses name the definition, never record a host dependency).
+// fileDefCall reports whether call node n calls a function definition of the database.
 export function fileDefCall(n: RExpr): boolean {
   if (n.kind === "hostFunc" && n.fn.def !== null) return true;
   return kregOf(n)?.def === true;

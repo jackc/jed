@@ -246,6 +246,7 @@ pub(crate) fn build_prefix_scope<'s>(
         star: None,
         storage_collation: false,
         subquery_derivs: Default::default(),
+        bindings: None,
         host_probes: Default::default(),
         lateral_view: None,
         lateral_hit: Default::default(),
@@ -258,6 +259,11 @@ pub(crate) fn build_prefix_scope<'s>(
 }
 
 impl<'a> Scope<'a> {
+    pub(crate) fn with_bindings(mut self, reg: &'a crate::extension::ExtensionRegistry) -> Self {
+        self.bindings = Some(reg);
+        self
+    }
+
     /// The lateral fence a parenthesized join's body is planned against (spec/design/grammar.md
     /// §15): an empty level over `parent`, so the body's ON clauses and non-LATERAL items see no
     /// relation to the join's left, carrying `view` — the prefix of those relations, one scope at the
@@ -297,6 +303,7 @@ impl<'a> Scope<'a> {
             star: None,
             storage_collation: false,
             subquery_derivs: Default::default(),
+            bindings: None,
             host_probes: Default::default(),
             lateral_view: None,
             lateral_hit: Default::default(),
@@ -603,6 +610,9 @@ pub(crate) struct Scope<'a> {
     /// overwrites any stale entry.
     pub(crate) subquery_derivs:
         std::cell::RefCell<Vec<(*const crate::ast::QueryExpr, Deriv, Typmod)>>,
+    /// A persisted expression resolves only against the signatures and operators that
+    /// supplied its original calls. The filtered view retains the catalog's function ids.
+    pub(crate) bindings: Option<&'a crate::extension::ExtensionRegistry>,
     /// Memoizes `host_slot_args`'s probe of a function argument resolved against this scope
     /// (host-types.md §5.2): each argument is probed at most once per scope, so nested calls resolve
     /// in quadratic, not exponential, time. Keyed by the argument's location and checked against the
@@ -779,6 +789,7 @@ impl<'a> Scope<'a> {
             star: None,
             storage_collation: false,
             subquery_derivs: Default::default(),
+            bindings: None,
             host_probes: Default::default(),
             lateral_view: None,
             lateral_hit: Default::default(),
@@ -812,6 +823,7 @@ impl<'a> Scope<'a> {
     pub(crate) fn blank_child(parent: &'a Scope<'a>) -> Scope<'a> {
         let mut scope = Scope::empty(parent.catalog);
         scope.parent = Some(parent);
+        scope.bindings = parent.bindings;
         scope.allow_subquery = true;
         scope
     }
@@ -870,6 +882,7 @@ impl<'a> Scope<'a> {
             star: None,
             storage_collation: false,
             subquery_derivs: Default::default(),
+            bindings: None,
             host_probes: Default::default(),
             lateral_view: None,
             lateral_hit: Default::default(),
@@ -967,6 +980,7 @@ impl<'a> Scope<'a> {
             star: None,
             storage_collation: false,
             subquery_derivs: Default::default(),
+            bindings: None,
             host_probes: Default::default(),
             lateral_view: None,
             lateral_hit: Default::default(),
@@ -1052,6 +1066,7 @@ impl<'a> Scope<'a> {
             star: None,
             storage_collation: false,
             subquery_derivs: Default::default(),
+            bindings: None,
             host_probes: Default::default(),
             lateral_view: None,
             lateral_hit: Default::default(),

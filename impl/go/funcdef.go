@@ -778,8 +778,7 @@ func coerceDomainArgs(s *scope, fn *hostFuncEntry, out []*rExpr, params *paramTy
 	return nil
 }
 
-// fileDefCall reports whether call node n calls a function definition of the database (whose
-// persisted uses name the definition, never record a host dependency).
+// fileDefCall reports whether call node n calls a database function definition.
 func (n *rExpr) fileDefCall() bool {
 	if n.hostFn != nil && n.hostFn.def != nil {
 		return true

@@ -617,6 +617,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     index maintenance; and arguments beyond column/constant/parameter. _(size: M)_
   - [ ] _follow-on:_ non-strict host functions, container arguments, and runtime enforcement of the
     `cross_core` declaration.
+- [x] Preserve the selected function and operator overloads of indexed expressions, checks and stored generation expressions across registration changes ([extensibility.md §8.0](spec/design/extensibility.md)).
 - [x] **Host functions in persisted indexes.** → [extensibility.md §7/§8.1/§11](spec/design/extensibility.md)
   - [ ] _follow-on:_ the full per-object graded reopen manifest ([compatibility.md](spec/design/compatibility.md)).
 - [x] **Host types, casts, operators and GiST opclasses.** → [host-types.md](spec/design/host-types.md)

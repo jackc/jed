@@ -3160,7 +3160,11 @@ func (db *engine) exclusionRecheck(table *catTable, def *indexDef, name string, 
 	if err != nil {
 		return nil, err
 	}
-	node, _, err := resolve(indexScope(db, table), ast, nil, &aggCtx{collecting: false}, &paramTypes{})
+	s := indexScope(db, table)
+	if err := s.bindStored(def.HostDeps); err != nil {
+		return nil, err
+	}
+	node, _, err := resolve(s, ast, nil, &aggCtx{collecting: false}, &paramTypes{})
 	if err != nil {
 		return nil, err
 	}

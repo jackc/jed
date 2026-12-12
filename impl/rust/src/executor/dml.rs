@@ -2993,7 +2993,8 @@ impl Engine {
         );
         wide.columns.push(right);
         let ast = crate::parser::parse_expression(&text)?;
-        let scope = Scope::index(self, &wide);
+        let bindings = self.host_registry().for_bindings(&def.host_deps)?;
+        let scope = Scope::index(self, &wide).with_bindings(&bindings);
         let node = resolve_boolean_filter_unfolded(&scope, &ast, &mut ParamTypes::default())?;
         let reg = self.host_registry();
         if let Some(stale) = super::ddl::first_stale_host_call(&node, reg, &def.host_deps) {

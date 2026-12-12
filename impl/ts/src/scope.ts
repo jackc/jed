@@ -306,6 +306,12 @@ export class Scope {
   // column, COLLATE, ||; a function result carries none), so stored key bytes and partial-index
   // membership never change meaning under the query-side function propagation.
   storageCollation = false;
+  // A stored expression sees only the overloads selected at definition time (format v91).
+  bindings?: HostFunctions;
+  withBindings(registry: HostFunctions | undefined): this {
+    this.bindings = registry;
+    return this;
+  }
   // Each scalar subquery resolved against this scope, keyed by its AST node, with its output
   // column's collation derivation (spec/design/collation.md §1 "Scalar subqueries") and typmod
   // (spec/design/create-table-as.md §2). resolve records them when it plans the body, so

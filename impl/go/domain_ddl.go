@@ -86,7 +86,7 @@ func (db *engine) validateDomainCheck(d *domainType, def *checkDef) ([]hostFuncD
 	if ty.kind != rtBool && ty.kind != rtNull {
 		return nil, positionError(typeError("argument of CHECK must be type boolean, not type "+rtName(ty)), exprLocation(def.Expr))
 	}
-	return collectCheckHostDeps(node, db.session.env.hosts)
+	return collectCheckHostDeps(node, db.hostRegistry())
 }
 
 // domainDefaultOf is the DEFAULT of a domain (domain.md §1). A host function in it takes a column
@@ -297,7 +297,7 @@ func (db *engine) validateDomainCheckRows(d *domainType, c *domainCheck, meter *
 	if err != nil {
 		return err
 	}
-	if c.HostDeps, err = collectCheckHostDeps(rx, db.session.env.hosts); err != nil {
+	if c.HostDeps, err = collectCheckHostDeps(rx, db.hostRegistry()); err != nil {
 		return err
 	}
 	env := &evalEnv{exec: db, rng: db.session.statementRng()}

@@ -544,7 +544,13 @@ fn engine_kernel_binds_builtin_node() {
         )
         .build();
         let cols = (0..n).map(RExpr::Column).collect();
-        let (node, ty) = crate::executor::host_call_node(env.functions(), 0, "f", cols, false);
+        let (node, ty) = crate::executor::host_call_node(
+            env.functions(),
+            0,
+            "f",
+            cols,
+            crate::executor::HostCallRole::Named,
+        );
         let got = match &node {
             RExpr::Arith { .. } => "arith",
             RExpr::Neg { .. } => "neg",

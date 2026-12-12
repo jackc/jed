@@ -522,9 +522,7 @@ function buildHostCall(
       coerceDomainArgs(scope, fn, rargs, params);
     }
     if (call !== null) {
-      const r = genericHostCallNode(reg, id, name, rargs, call.sigs, call.ctys, call.result);
-      if (op && r.node.kind === "hostFunc") r.node.operator = reg.operatorOf(name, id);
-      return r;
+      return genericHostCallNode(reg, id, name, rargs, call.sigs, call.ctys, call.result, op);
     }
     return hostCallNode(reg, id, name, rargs, op);
   }
@@ -592,7 +590,7 @@ function buildHostCall(
   const args = out as RExpr[];
   const r =
     call !== null
-      ? genericHostCallNode(reg, id, name, args, sigs!, types!, call.result)
+      ? genericHostCallNode(reg, id, name, args, sigs!, types!, call.result, op)
       : hostCallNode(reg, id, name, args, op);
   if (call === null) callSigs = form.argTypes;
   // The call's input collation is derived over its arguments as written (noteHostInputCollation).

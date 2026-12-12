@@ -2331,6 +2331,42 @@ file = "ddl/create_cast_jed.test"
 sql = "DROP CAST (hex8 AS text) CASCADE"
 reason = "jed: DROP CAST … CASCADE does not drop a stored expression that resolves through the cast (0A000). PostgreSQL's DROP CAST has no dependents. builtin-registration.md D12 item 7."
 
+# Stored scalar bindings (extensibility.md §8.0).
+[[override]]
+file = "ddl/binding_definition_jed.test"
+sql = "INSERT INTO t VALUES (2, 5)"
+reason = "After a SQL kernel replacement jed skips stale indexes and refuses writes with XX002 until REINDEX. PostgreSQL relies on the user to rebuild. This SQL is also checked after the rebuild, when both reject duplicates."
+
+[[override]]
+file = "ddl/binding_definition_jed.test"
+sql = "CREATE OR REPLACE FUNCTION incr(a i64, b i64 DEFAULT 2) RETURNS i64 LANGUAGE internal AS 'int64_add'"
+reason = "Changing a parameter default while stored expressions use the signature risks changing stored keys without a kernel change. jed refuses the replacement with 2BP01 until the dependency is removed. PostgreSQL accepts it."
+
+[[override]]
+file = "ddl/binding_definition_jed.test"
+sql = "CREATE OR REPLACE FUNCTION f(i32, i32 DEFAULT 1) RETURNS i32 LANGUAGE internal AS 'int32_add'"
+reason = "PostgreSQL can add a default while keeping a stored call bound to its original function. jed guards the set of eligible call forms with 2BP01 while this index uses the signature (extensibility.md §8.0)."
+
+[[override]]
+file = "ddl/binding_definition_jed.test"
+sql = "CREATE OR REPLACE FUNCTION f(x i32, y i32) RETURNS i32 LANGUAGE internal AS 'int32_add'"
+reason = "PostgreSQL can name an unnamed argument. jed refuses to add a named call form for a signature used by a stored expression (extensibility.md §8.0)."
+
+[[override]]
+file = "ddl/binding_function_jed.test"
+sql = "CREATE OR REPLACE FUNCTION prefix_words(p text, VARIADIC xs text[]) RETURNS text LANGUAGE internal AS 'jed.example/layouts.prefix_all'"
+reason = "jed refuses a change in variadic expansion while an index uses the signature because changing the eligible call forms can redirect stored calls (extensibility.md §8.0)."
+
+[[override]]
+file = "ddl/binding_function_jed.test"
+sql = "DROP CAST (hex8 AS text)"
+reason = "jed keeps registered cast bindings in stored checks and refuses DROP CAST with 2BP01 while in use. PostgreSQL tracks the underlying cast function (builtin-registration.md D12)."
+
+[[override]]
+file = "ddl/binding_overload_jed.test"
+sql = "DROP FUNCTION sqrt(decimal)"
+reason = "jed DROP FUNCTION addresses SQL definitions only (42883 without one). PostgreSQL pins the built-in (2BP01). Both keep the built-in callable."
+
 # --- Function definitions (builtin-registration.md D12, step D12a): a persisted use names the
 # function, and a signature names a table, by text, so jed refuses what would leave that text stale.
 [[override]]

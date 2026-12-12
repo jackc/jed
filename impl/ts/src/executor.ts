@@ -681,6 +681,8 @@ import {
   bindGeneric,
   type CallArg,
   depArgName,
+  depImplementationMatches,
+  depNamesDefinition,
   depSigMatches,
   depSpellings,
   type GenericBinding,
@@ -3397,6 +3399,13 @@ export class Engine {
     return funcRegistry(this.readSnap(), this.session.environment);
   }
 
+  // Restoring an empty dependency list also pins a decision: only built-ins were used.
+  private storedBindings(deps: readonly HostFuncDep[] | undefined): HostFunctions | undefined {
+    const reg = this.hostRegistry();
+    if (reg === null && !deps?.length) return undefined;
+    return (reg ?? this.session.environment.definitionBase()).withBindings(deps ?? []);
+  }
+
   // readSnap is the snapshot a read sees: the read pin if one is set (a data-modifying WITH statement
   // pins the pre-statement snapshot so every sub-statement reads it — writable-cte.md §2), else the
   // open transaction's working (read-your-writes for a writable tx; the pinned snapshot for a
@@ -4497,20 +4506,7 @@ export class Engine {
           `host function ${hf.name} used in an exclusion constraint must declare a component identity`,
         );
       }
-      if (out.some((d) => depSigMatches(d, hf))) continue;
-      const dep: HostFuncDep = {
-        name: hf.name,
-        argTypes: [...hf.argTypes],
-        result: hf.result,
-        componentId: hf.componentId,
-        semanticVersion: hf.semanticVersion,
-      };
-      const spell = depSpellings(hf);
-      if (spell !== null) {
-        dep.argSpellings = spell.args;
-        if (spell.result !== "") dep.resultSpelling = spell.result;
-      }
-      out.push(dep);
+      addHostDep(out, hf, el.symbol!, hf.componentId);
     }
   }
 
@@ -4544,7 +4540,7 @@ export class Engine {
     }
     // Collect + admit any host functions the predicate calls (§8.1, step 4), same rule as a key
     // expression (IMMUTABLE + component identity, else 42P17).
-    const hostFns = this.session.environment.hostFunctions();
+    const hostFns = this.hostRegistry();
     if (hostFns) collectIndexHostDeps(predNode, hostFns, hostDeps);
     mergeTimezoneDeps(timezoneDeps, predPt.timezoneDeps);
     return { exprText: pred.text, expr: pred.expr };
@@ -9250,7 +9246,7 @@ export class Engine {
       }
       // Host functions the check calls (spec/design/extensibility.md §7.1.2): each needs a component
       // identity (42P17), and the resolved dependencies persist with the check.
-      checkDeps.push(collectCheckHostDeps(node, this.session.environment.hostFunctions()));
+      checkDeps.push(collectCheckHostDeps(node, this.hostRegistry()));
     }
     // Naming (constraints.md §4.3): a single pass in textual order. An explicit name is
     // used as written; a derived name is built from the exact table/column names —
@@ -9765,7 +9761,7 @@ export class Engine {
   ): RExpr {
     if (c.unparsed) throw unparsableCheckError(table.name, c.name);
     const resolved = resolve(
-      scope,
+      scope.withBindings(this.storedBindings(c.hostDeps)),
       c.expr,
       null,
       { collecting: false, groupKeys: [], specs: [] },
@@ -9777,7 +9773,7 @@ export class Engine {
     verifyCheckHostDeps(
       c.name,
       resolved,
-      this.session.environment.hostFunctions(),
+      this.hostRegistry(),
       c.hostDeps ?? [],
     );
     // A CHECK folds like any other expression (planner.md §3.7).
@@ -9831,9 +9827,12 @@ export class Engine {
     // A GiST index's host opclasses must still be the ones that built its bounds (§7 step 7c).
     const stale = verifyOpclassDeps(table, def);
     if (stale !== null) throw stale;
+    const bindings = def.hostDeps?.length || def.predicate || def.keys.some((k) => k.kind === "expr")
+      ? this.storedBindings(def.hostDeps)
+      : undefined;
     const keys: ResolvedKey[] = def.keys.map((k) => {
       if (k.kind === "column") return { ...k };
-      const scope = Scope.index(this, table);
+      const scope = Scope.index(this, table).withBindings(bindings);
       const { node, type } = resolve(
         scope,
         k.expr,
@@ -9852,7 +9851,7 @@ export class Engine {
     // Re-resolve a partial index's predicate against the table's current columns (indexes.md §9).
     let predicate: RExpr | undefined;
     if (def.predicate) {
-      predicate = resolveBooleanFilterUnfolded(Scope.index(this, table), def.predicate.expr, ptypes);
+      predicate = resolveBooleanFilterUnfolded(Scope.index(this, table).withBindings(bindings), def.predicate.expr, ptypes);
     }
     // Reopen soundness (extensibility.md §8.1/§11, step 4): if this index depends on host functions,
     // verify each still matches the dependency persisted with the index. A mismatch is XX002, which
@@ -9860,12 +9859,12 @@ export class Engine {
     // scans) and a WRITE propagates (the table is read-only until a rebuild). A no-op for the common
     // index that records no host dependency. A MISSING
     // function is caught earlier by resolution itself above (42883).
-    const reg = this.session.environment.hostFunctions();
-    if (def.hostDeps && def.hostDeps.length > 0 && reg) {
+    const reg = this.hostRegistry();
+    if (reg && bindings) {
       for (const k of keys) {
-        if (k.kind === "expr") verifyIndexHostDeps(k.expr, reg, def.hostDeps);
+        if (k.kind === "expr") verifyIndexHostDeps(k.expr, reg, def.hostDeps ?? []);
       }
-      if (predicate) verifyIndexHostDeps(predicate, reg, def.hostDeps);
+      if (predicate) verifyIndexHostDeps(predicate, reg, def.hostDeps ?? []);
     }
     // Each key and the predicate fold like any other expression (planner.md §3.7), after the
     // verification above has seen every host call they make.
@@ -10086,7 +10085,7 @@ export class Engine {
   // domain cast is immutable when its checks are).
   compileDomainCheck(d: DomainType, c: DomainCheck, params: ParamTypes): RExpr {
     const node = this.resolveDomainCheck(d, c, params);
-    const call = staleHostCall(node, this.session.environment.hostFunctions(), c.hostDeps);
+    const call = staleHostCall(node, this.hostRegistry(), c.hostDeps);
     if (call !== null) {
       throw engineError(
         "collation_version_mismatch",
@@ -10112,7 +10111,7 @@ export class Engine {
       );
     }
     const table = domainValueTable(d, this.readSnap().defaultCollation);
-    const scope = Scope.single(this, table);
+    const scope = Scope.single(this, table).withBindings(this.storedBindings(c.hostDeps));
     const sub = new ParamTypes();
     this.domainPlanDepth++;
     let node: RExpr;
@@ -10418,7 +10417,7 @@ export class Engine {
     }
     // A stored column's host functions are recorded under the index rule (builtin-registration.md §7
     // step 7a): immutable and with a component identity (each 42P17), one dependency per signature.
-    const reg = this.session.environment.hostFunctions();
+    const reg = this.hostRegistry();
     const deps: HostFuncDep[] = [];
     if (reg !== null) collectHostDeps(node, reg, true, "a column generation expression", deps);
     sortHostDeps(deps);
@@ -10496,7 +10495,8 @@ export class Engine {
     const raw = rawGeneratedTable(table);
     const columns = raw.columns.slice();
     columns[ci] = { ...target, generatedVirtual: false };
-    const scope = Scope.single(this, { ...raw, columns });
+    // Retyping the result converts the stored values. The expression's input types are unchanged.
+    const scope = Scope.single(this, { ...raw, columns }).withBindings(this.storedBindings(ge.hostDeps));
     const pt = new ParamTypes();
     pt.indexContext = true;
     const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
@@ -10517,11 +10517,11 @@ export class Engine {
         throw e;
       }
     }
-    if ((ge.hostDeps === undefined || ge.hostDeps.length === 0) && !rexprCallsHost(node)) return;
+    if ((ge.hostDeps === undefined || ge.hostDeps.length === 0) && !rexprCallsHost(node) && !rexprCallsFuncDef(node)) return;
     // The stored values keep the implementations that computed them, so the recorded ones must still
-    // be registered (XX002 otherwise); the new type may resolve another overload, so the list is then
-    // re-recorded from this resolution (builtin-registration.md §7 step 7a).
-    const reg = this.session.environment.hostFunctions();
+    // be registered (XX002 otherwise). Recollect the list to account for the new result conversion
+    // (builtin-registration.md §7 step 7a).
+    const reg = this.hostRegistry();
     const stale = staleHostDep(reg, ge.hostDeps);
     if (stale !== null) {
       throw engineError(
@@ -10555,6 +10555,7 @@ export class Engine {
       // A write computes a virtual column only to check its NOT NULL (§3.1 step 3).
       if ((need !== null && !need[i]) || (isVirtual(col) && !col.notNull)) return null;
       if (ge.unparsed) throw unparsableGeneratedError(table.name, col.name);
+      scope.bindings = this.storedBindings(ge.hostDeps);
       const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
       const node =
         col.type.kind === "scalar"
@@ -10562,7 +10563,7 @@ export class Engine {
           : resolveContainerAssignTy(scope, col.type, col.name, ge.expr, forbidden, ptypes);
       // Reopen soundness (builtin-registration.md §7 step 7a): every host call must match a
       // dependency recorded with the column, else XX002 before the write mutates anything.
-      const call = staleHostCall(node, this.session.environment.hostFunctions(), ge.hostDeps);
+      const call = staleHostCall(node, this.hostRegistry(), ge.hostDeps);
       if (call !== null) {
         throw engineError(
           "collation_version_mismatch",
@@ -11668,7 +11669,7 @@ export class Engine {
                   typeError("argument of CHECK must be boolean"),
                   exprLocation(d.expr),
                 );
-              const hostDeps = collectCheckHostDeps(rn, this.session.environment.hostFunctions());
+              const hostDeps = collectCheckHostDeps(rn, this.hostRegistry());
               let name: string;
               if (d.name === null) {
                 const rs = checkReferencedColumns(d.expr, table.columns);
@@ -12424,6 +12425,8 @@ export class Engine {
       throw engineError("feature_not_supported", "cannot alter type of a column used by a view");
     }
 
+    const usesRetypedColumn = (expr: Expr): boolean =>
+      checkReferencedColumns(expr, table.columns).some((ci) => typeChangedColumns[ci]);
     if (typeChanged) {
       // Every surviving index keying a retyped column re-applies its CREATE INDEX column gate under
       // the end-state type (alter.md §3.3, gin.md §3) — once every action has passed its own
@@ -12486,11 +12489,15 @@ export class Engine {
           });
         }
       }
-      // A new overload can change the key type, volatility or dependencies.
-      // Admit the rebuilt definitions even when there are no rows to visit.
+      // A new input type can change the key type, volatility or dependencies. Re-admit only
+      // expressions affected by the change so unrelated indexes keep their original overloads.
       for (const [i, ix] of table.indexes.entries()) {
-        if (ix.predicate || ix.keys.some((k) => k.kind === "expr")) {
-          table.indexes[i] = this.readmitIndexDef(table, ix);
+        if (indexUnparsed(ix)) throw unparsableIndexError(table.name, ix.name);
+        if (
+          (ix.predicate && usesRetypedColumn(ix.predicate.expr)) ||
+          ix.keys.some((k) => k.kind === "expr" && usesRetypedColumn(k.expr))
+        ) {
+          table.indexes[i] = this.readmitIndexDef(table, ix, false);
         }
       }
     }
@@ -12729,20 +12736,22 @@ export class Engine {
       // extensibility.md §7.1.2). Each validated check is evaluated against EVERY row with the current
       // host-function implementations below, so its dependency list is re-collected from this end-state
       // resolution rather than verified: that is the rebuild a DROP + ADD performs, and it lets a type
-      // change select a different host overload.
+      // change select a different host overload only where an input column changed type.
       const checks: NamedCheck[] = [];
       for (let i = 0; i < table.checks.length; i++) {
         const c = table.checks[i]!;
         if (!addedConstraints.has(c.name)) continue;
         if (c.unparsed) throw unparsableCheckError(table.name, c.name);
+        const scope = Scope.single(this, table);
+        if (!usesRetypedColumn(c.expr)) scope.bindings = this.storedBindings(c.hostDeps);
         const node = resolve(
-          Scope.single(this, table),
+          scope,
           c.expr,
           null,
           { collecting: false, groupKeys: [], specs: [] },
           new ParamTypes(),
         ).node;
-        const hostFns = this.session.environment.hostFunctions();
+        const hostFns = this.hostRegistry();
         table.checks[i] = { ...c, hostDeps: collectCheckHostDeps(node, hostFns) };
         checks.push({ name: c.name, node });
       }
@@ -13956,7 +13965,7 @@ export class Engine {
       this.ensureCollationsWritable(table.columns);
       for (const name of target.names) {
         const old = table.indexes.find((i) => i.name === name)!;
-        const def = this.readmitIndexDef(table, old);
+        const def = this.readmitIndexDef(table, old, true);
         const entries = yield* this.buildIndexEntriesSteps(target.scope, table, def, meter);
         rebuilt.push({ scope: target.scope, tableKey: target.tableKey, def, entries });
       }
@@ -13992,18 +14001,20 @@ export class Engine {
   // again and its host-function and timezone dependencies re-collected from the current environment
   // exactly as CREATE INDEX collects them (a missing function 42883, a no-longer-admissible one 42P17,
   // an unloaded named zone 22023). Column keys, uniqueness, method, and predicate text carry over.
-  private readmitIndexDef(table: Table, old: IndexDef): IndexDef {
+  private readmitIndexDef(table: Table, old: IndexDef, reindex: boolean): IndexDef {
     if (indexUnparsed(old)) throw unparsableIndexError(table.name, old.name);
     const hostDeps: HostFuncDep[] = [];
     const timezoneDeps: TimeZoneDeps = { dynamic: false, zones: [] };
+    // REINDEX refreshes implementations. ALTER TYPE resolves against the new input types.
+    const bindings = reindex ? this.storedBindings(old.hostDeps) : undefined;
     for (const k of old.keys) {
       if (k.kind !== "expr") continue;
-      const ty = this.admitIndexExpr(table, k.expr, old.kind, hostDeps, timezoneDeps);
+      const ty = this.admitIndexExpr(table, k.expr, old.kind, hostDeps, timezoneDeps, bindings);
       verifyGistResultType(old.name, k, ty);
       if (old.kind === "gist") this.checkIndexColumnType("gist", ty);
     }
     if (old.predicate)
-      this.admitIndexExpr(table, old.predicate.expr, "predicate", hostDeps, timezoneDeps);
+      this.admitIndexExpr(table, old.predicate.expr, "predicate", hostDeps, timezoneDeps, bindings);
     // The backing index of an exclusion also records its host operators' functions (§7 step 7d).
     if (old.kind === "gist") requireGistClasses(table, old);
     for (const ex of table.exclusions) {
@@ -14125,11 +14136,12 @@ export class Engine {
     kind: IndexDef["kind"] | "predicate",
     hostDeps: HostFuncDep[],
     tz: TimeZoneDeps,
+    bindings?: HostFunctions,
   ): Type {
     // A subquery is not a deterministic function of the row — 0A000 (the resolver admits an
     // uncorrelated one, so it is rejected here, before resolution).
     rejectIndexPredicateStructure(expr);
-    const scope = Scope.index(this, table);
+    const scope = Scope.index(this, table).withBindings(bindings);
     const pt = new ParamTypes();
     pt.indexContext = true;
     let node: RExpr;
@@ -14159,7 +14171,7 @@ export class Engine {
     // Collect + admit any host functions the expression calls (§8.1, step 4): each must be IMMUTABLE
     // + carry a component identity, else 42P17 (this also closes the latent leak where a volatile host
     // function passed the syntactic immutability walk).
-    const hostFns = this.session.environment.hostFunctions();
+    const hostFns = this.hostRegistry();
     if (hostFns) collectIndexHostDeps(node, hostFns, hostDeps);
     mergeTimezoneDeps(tz, pt.timezoneDeps);
     return result;
@@ -14689,6 +14701,21 @@ export class Engine {
     d.params.forEach((p, i) => {
       if (p.default !== null) this.checkFuncDefault(reg, entry, i, args[i]!);
     });
+    // A new call form can redirect a stored call to another overload
+    // already used in the same expression (extensibility.md §8.0).
+    if (
+      old !== undefined &&
+      old.params.some((p, i) => {
+        const next = d.params[i]!;
+        return p.name !== next.name || p.variadic !== next.variadic || p.default?.text !== next.default?.text;
+      }) &&
+      this.funcUses(old, [], true).length > 0
+    ) {
+      throw engineError(
+        "dependent_objects_still_exist",
+        `cannot change call forms of function ${funcDisplay(old)} because stored expressions depend on it`,
+      );
+    }
     this.working().putFunction(d);
     return done;
   }
@@ -14871,26 +14898,25 @@ export class Engine {
     return { kind: "statement", cost: 0n, rowsAffected: null };
   }
 
-  // funcUses is every object using a definition named d.name: the stored expressions (column
-  // defaults, generation expressions, CHECKs, index keys and predicates, domain defaults and
-  // checks), the views, and the other definitions whose DEFAULT calls it. A use names the function by
-  // name, so with several definitions of a name each is used by every use of the name.
-  private funcUses(d: FuncDef, dropping: readonly FuncDef[]): FuncUse[] {
+  // Stored scalar expressions pin one SQL signature. Defaults, views and function bodies retain
+  // their name-based checks. Only the pinned uses constrain changing parameter defaults.
+  private funcUses(d: FuncDef, dropping: readonly FuncDef[], pinnedOnly = false): FuncUse[] {
+    const uses = (deps: readonly HostFuncDep[] | undefined): boolean =>
+      deps?.some((dep) => depNamesDefinition(dep, d)) ?? false;
     const name = d.name;
     const out: FuncUse[] = [];
     for (const snap of [this.readSnap(), this.tempSnap()]) {
       for (const t of snap.tablesSorted()) {
         for (const c of t.columns) {
           const de = c.defaultExpr;
-          if (de !== null && exprCallsName(de.exprText, de.expr, de.unparsed === true, name)) {
+          if (!pinnedOnly && de !== null && exprCallsName(de.exprText, de.expr, de.unparsed === true, name)) {
             out.push({
               desc: `default value for column ${c.name} of table ${quoteIdentifier(t.name)}`,
               view: null,
               def: null,
             });
           }
-          const ge = c.generated ?? null;
-          if (ge !== null && exprCallsName(ge.exprText, ge.expr, ge.unparsed === true, name)) {
+          if (uses(c.generated?.hostDeps)) {
             out.push({
               desc: `column ${c.name} of table ${quoteIdentifier(t.name)}`,
               view: null,
@@ -14899,7 +14925,7 @@ export class Engine {
           }
         }
         for (const ck of t.checks) {
-          if (exprCallsName(ck.exprText, ck.expr, ck.unparsed === true, name)) {
+          if (uses(ck.hostDeps)) {
             out.push({
               desc: `constraint ${ck.name} on table ${quoteIdentifier(t.name)}`,
               view: null,
@@ -14908,31 +14934,24 @@ export class Engine {
           }
         }
         for (const ix of t.indexes) {
-          let hit = false;
-          for (const k of ix.keys) {
-            if (k.kind === "expr" && exprCallsName(k.exprText, k.expr, k.unparsed === true, name)) {
-              hit = true;
-            }
+          if (uses(ix.hostDeps)) {
+            out.push({ desc: `index ${quoteIdentifier(ix.name)}`, view: null, def: null });
           }
-          const p = ix.predicate;
-          if (p !== undefined && exprCallsName(p.exprText, p.expr, p.unparsed === true, name)) {
-            hit = true;
-          }
-          if (hit) out.push({ desc: `index ${quoteIdentifier(ix.name)}`, view: null, def: null });
         }
       }
     }
     for (const dm of this.readSnap().domainsSorted()) {
       const de = dm.default;
-      if (de !== null && exprCallsName(de.exprText, de.expr, de.unparsed === true, name)) {
+      if (!pinnedOnly && de !== null && exprCallsName(de.exprText, de.expr, de.unparsed === true, name)) {
         out.push({ desc: `type ${dm.name}`, view: null, def: null });
       }
       for (const ck of dm.checks) {
-        if (exprCallsName(ck.exprText, ck.expr, ck.unparsed === true, name)) {
+        if (uses(ck.hostDeps)) {
           out.push({ desc: `constraint ${ck.name} on type ${dm.name}`, view: null, def: null });
         }
       }
     }
+    if (pinnedOnly) return out;
     for (const v of this.sessionViews()) {
       let hit: boolean;
       if (v.body !== null) {
@@ -16139,7 +16158,13 @@ export class Engine {
             view: null,
             def: null,
             print: attempt(() => [
-              resolve(Scope.single(this, t), ck.expr, null, NO_AGG_CTX(), new ParamTypes()).node,
+              resolve(
+                Scope.single(this, t).withBindings(this.storedBindings(ck.hostDeps)),
+                ck.expr,
+                null,
+                NO_AGG_CTX(),
+                new ParamTypes(),
+              ).node,
             ]),
           });
         }
@@ -16383,7 +16408,7 @@ export class Engine {
         exprLocation(def.expr),
       );
     }
-    return collectCheckHostDeps(node, this.session.environment.hostFunctions());
+    return collectCheckHostDeps(node, this.hostRegistry());
   }
 
   // domainDefaultOf is the DEFAULT of a domain (domain.md §1): a column expression default over the
@@ -16550,7 +16575,7 @@ export class Engine {
   ): HostFuncDep[] | undefined {
     this.refuseDomainContainers(d.name);
     const rx = this.resolveDomainCheck(d, c, new ParamTypes());
-    const hostDeps = collectCheckHostDeps(rx, this.session.environment.hostFunctions());
+    const hostDeps = collectCheckHostDeps(rx, this.hostRegistry());
     const env = this.maintenanceEnv(this.session.statementRng());
     this.scanDomainValues(
       d.name,
@@ -19679,7 +19704,7 @@ export class Engine {
     const col = quoteIdentifier(table.columns[el.column]!.name);
     const ast = parseExpression(`${col} ${el.symbol!} ${col}`);
     const { node } = resolve(
-      Scope.index(this, table),
+      Scope.index(this, table).withBindings(this.storedBindings(def.hostDeps)),
       ast,
       null,
       { collecting: false, groupKeys: [], specs: [] },
@@ -19689,7 +19714,7 @@ export class Engine {
     const moved = (r: RExpr): RExpr | null =>
       r.kind === "column" ? { ...r, index: ncols } : null;
     if (node.kind === "hostFunc" && node.args.length === 2) {
-      if (!hostDepMatches(node.fn, def.hostDeps ?? [])) {
+      if (!hostDepMatches(node.fn, def.hostDeps ?? [], el.symbol!)) {
         throw engineError(
           "collation_version_mismatch",
           `exclusion constraint ${name} depends on host function ${node.name} whose registered ` +
@@ -47630,8 +47655,8 @@ function derivedJoinGroup(plan: QueryPlan): JoinGroupLayout | null {
 // A call of a host function collectHostFuncNodes found: the function's id, and the text naming the
 // call in a message — a hostFunc node's or an engine kernel's built-in node's (a function's name, an
 // operator's symbol), or null for an element-wise array cast, which a message names by its cast
-// function's name (hostCallText). kernel marks an engine kernel's call (engine_kernel.ts).
-type HostCall = { id: number; text: string | null; kernel: boolean };
+// function's name (hostCallText). Roles distinguish named calls, casts and operator symbols.
+type HostCall = { id: number; text: string | null; role: string };
 
 // hostCallText names a host call for a message.
 function hostCallText(c: HostCall, hf: HostFuncEntry): string {
@@ -47642,9 +47667,11 @@ function hostCallText(c: HostCall, hf: HostFuncEntry): string {
 // An engine kernel's call runs as the built-in does, with no batched kernel to feed, so it does not
 // count.
 export function exprCallsHostFunction(e: RExpr): boolean {
-  const calls: HostCall[] = [];
-  collectHostFuncNodes(e, calls);
-  return calls.some((c) => !c.kernel);
+  return (
+    (e.kind === "hostFunc" && e.fn.def === null) ||
+    (e.kind === "arrayCast" && e.hostElem === "call") ||
+    estimatorExpressionChildren(e).some(exprCallsHostFunction)
+  );
 }
 
 // collectHostFuncNodes appends every call of a host function reachable in a resolved expression tree
@@ -47658,133 +47685,15 @@ export function exprCallsHostFunction(e: RExpr): boolean {
 // contain a subquery/aggregate/window/param (all rejected at CREATE INDEX), but the walk covers every
 // kind for robustness — the analogue of Rust's estimator_expression_children recursion.
 function collectHostFuncNodes(e: RExpr, out: HostCall[]): void {
-  // A database's function definition is no host dependency: a persisted use names the definition,
-  // whose own entry records its kernel (funcdef.ts, builtin-registration.md D12 item 3). Its
-  // arguments still are walked.
-  const fileDef = fileDefCall(e);
-  const kreg = kregOf(e);
-  if (kreg !== undefined && !fileDef) out.push({ id: kreg.fn, text: kreg.label, kernel: true });
-  switch (e.kind) {
-    case "hostFunc":
-      if (!fileDef) out.push({ id: e.id, text: e.name, kernel: false });
-      for (const a of e.args) collectHostFuncNodes(a, out);
-      return;
-    case "arrayCast":
-      if (e.hostElem === "call") out.push({ id: e.hostFn!, text: null, kernel: false });
-      collectHostFuncNodes(e.operand, out);
-      return;
-    case "subquery":
-    case "initPlan":
-      if (e.lhs !== null) collectHostFuncNodes(e.lhs, out);
-      return;
-    case "inValues":
-      collectHostFuncNodes(e.lhs, out);
-      return;
-    case "quantified":
-      collectHostFuncNodes(e.lhs, out);
-      collectHostFuncNodes(e.array, out);
-      return;
-    case "widthBucketArray":
-      collectHostFuncNodes(e.operand, out);
-      collectHostFuncNodes(e.thresholds, out);
-      return;
-    case "cast":
-    case "compositeCast":
-    case "rowFloat":
-    case "domainCoerce":
-    case "assignCoerce":
-    case "hostTypmod":
-    case "neg":
-    case "not":
-    case "isNull":
-    case "isJson":
-    case "jsonCtor":
-      collectHostFuncNodes(e.operand, out);
-      return;
-    case "arith":
-    case "compare":
-    case "and":
-    case "or":
-    case "distinct":
-    case "like":
-    case "regex":
-      collectHostFuncNodes(e.lhs, out);
-      collectHostFuncNodes(e.rhs, out);
-      return;
-    case "inList":
-      for (const o of e.operands) collectHostFuncNodes(o, out);
-      return;
-    case "jsonGet":
-    case "jsonHasKey":
-    case "jsonDelete":
-      collectHostFuncNodes(e.base, out);
-      collectHostFuncNodes(e.arg, out);
-      return;
-    case "jsonContains":
-    case "jsonConcat":
-      collectHostFuncNodes(e.a, out);
-      collectHostFuncNodes(e.b, out);
-      return;
-    case "casing":
-      collectHostFuncNodes(e.arg, out);
-      return;
-    case "atTimeZone":
-      collectHostFuncNodes(e.zone, out);
-      collectHostFuncNodes(e.value, out);
-      return;
-    case "dateTrunc":
-      collectHostFuncNodes(e.unit, out);
-      collectHostFuncNodes(e.value, out);
-      if (e.zone !== null) collectHostFuncNodes(e.zone, out);
-      return;
-    case "extract":
-      collectHostFuncNodes(e.value, out);
-      return;
-    case "dateConvert":
-      collectHostFuncNodes(e.inner, out);
-      return;
-    case "case":
-      for (const arm of e.arms) {
-        collectHostFuncNodes(arm.cond, out);
-        collectHostFuncNodes(arm.result, out);
-      }
-      collectHostFuncNodes(e.els, out);
-      return;
-    case "greatestLeast":
-    case "nullIf":
-    case "coalesce":
-    case "scalarFunc":
-    case "arrayFunc":
-    case "regexFunc":
-    case "enumFunc":
-    case "rangeFunc":
-    case "rangeCtor":
-    case "rangeOp":
-    case "rangeSetOp":
-    case "variadic":
-    case "jsonBuild":
-    case "jsonSetInsert":
-    case "jsonObjectFromArrays":
-    case "jsonImage":
-    case "jsonPathFn":
-    case "jsonSqlFn":
-      for (const a of e.args) collectHostFuncNodes(a, out);
-      return;
-    case "row":
-      for (const f of e.fields) collectHostFuncNodes(f, out);
-      return;
-    case "array":
-      for (const el of e.elements) collectHostFuncNodes(el, out);
-      return;
-    case "field":
-      collectHostFuncNodes(e.base, out);
-      return;
-    case "subscript":
-      collectHostFuncNodes(e.base, out);
-      for (const b of rSubscriptBounds(e.subscripts)) collectHostFuncNodes(b, out);
-      return;
-    default: // leaves: column, param, outerColumn, const*, constArray, constRange, dateClock
+  const k = kregOf(e);
+  if (k !== undefined) {
+    out.push({ id: k.fn, text: k.label, role: k.op ? k.label : k.viaCast ? "::" : "" });
+  } else if (e.kind === "hostFunc") {
+    out.push({ id: e.id, text: e.name, role: e.op ? e.name : e.viaCast ? "::" : "" });
+  } else if (e.kind === "arrayCast" && e.hostElem === "call") {
+    out.push({ id: e.hostFn!, text: null, role: "::" });
   }
+  for (const child of estimatorExpressionChildren(e)) collectHostFuncNodes(child, out);
 }
 
 // collectIndexHostDeps walks a resolved index key / predicate expression and collects the
@@ -47817,6 +47726,38 @@ function collectCheckHostDeps(node: RExpr, reg: HostFunctions | null): HostFuncD
 // codes), so registration order never leaks into the file bytes.
 function sortHostDeps(deps: HostFuncDep[]): void {
   deps.sort(compareHostDeps);
+  for (const d of deps) d.roles.sort(compareUtf8);
+}
+
+// A database definition pins its SQL signature and kernel. A host registration pins its
+// declared slots and component. Keep the roles separate even when the underlying call is shared.
+function addHostDep(out: HostFuncDep[], hf: HostFuncEntry, role: string, componentId: string): void {
+  const prior = out.find((d) => depSigMatches(d, hf));
+  if (prior !== undefined) {
+    if (!prior.roles.includes(role)) prior.roles.push(role);
+    return;
+  }
+  const def = hf.def;
+  const dep: HostFuncDep = {
+    name: hf.name,
+    argTypes: def === null ? [...hf.argTypes] : def.params.map(() => NO_SIG),
+    result: def === null ? hf.result : NO_SIG,
+    componentId,
+    semanticVersion: def?.version ?? hf.semanticVersion,
+    file: def !== null,
+    roles: [role],
+  };
+  if (def !== null) {
+    dep.argSpellings = def.params.map((p) => p.type);
+    dep.resultSpelling = def.result;
+  } else {
+    const spell = depSpellings(hf);
+    if (spell !== null) {
+      dep.argSpellings = spell.args;
+      if (spell.result !== "") dep.resultSpelling = spell.result;
+    }
+  }
+  out.push(dep);
 }
 
 // collectHostDeps is the shared walk behind collectIndexHostDeps / collectCheckHostDeps: it admits
@@ -47842,30 +47783,14 @@ function collectHostDeps(
     // A cast computed directly by a kernel: the kernel is public API (kernels.toml), so the
     // expression records no dependency on it.
     if (hf.castKernel) continue;
-    if (hf.componentId === null) {
+    const component = hf.def?.kernel ?? hf.componentId;
+    if (component === null) {
       throw engineError(
         "invalid_object_definition",
         `host function ${hostCallText(c, hf)} used in ${site} must declare a component identity`,
       );
     }
-    if (!out.some((d) => depSigMatches(d, hf))) {
-      // A generic function's family, polymorphic and container slots are recorded by their
-      // spellings (format v85, builtin-registration.md §7 step 7b); the call's bound types are
-      // re-resolved from the stored text, so nothing else is recorded.
-      const dep: HostFuncDep = {
-        name: hf.name,
-        argTypes: [...hf.argTypes],
-        result: hf.result,
-        componentId: hf.componentId,
-        semanticVersion: hf.semanticVersion,
-      };
-      const spell = depSpellings(hf);
-      if (spell !== null) {
-        dep.argSpellings = spell.args;
-        if (spell.result !== "") dep.resultSpelling = spell.result;
-      }
-      out.push(dep);
-    }
+    addHostDep(out, hf, c.role, component);
   }
 }
 
@@ -47882,7 +47807,7 @@ function verifyIndexHostDeps(node: RExpr, reg: HostFunctions, deps: HostFuncDep[
   collectHostFuncNodes(node, calls);
   for (const c of calls) {
     const hf = reg.functionAt(c.id);
-    if (!hostDepMatches(hf, deps)) {
+    if (!hostDepMatches(hf, deps, c.role)) {
       throw engineError(
         // XX002 — the graded "a versioned dependency no longer matches" reopen verdict, shared with
         // the collation version-skew case (extensibility.md §11/§15).
@@ -47927,7 +47852,7 @@ export function staleHostCall(
   collectHostFuncNodes(node, calls);
   for (const c of calls) {
     const hf = reg.functionAt(c.id);
-    if (!hostDepMatches(hf, deps ?? [])) return hostCallText(c, hf);
+    if (!hostDepMatches(hf, deps ?? [], c.role)) return hostCallText(c, hf);
   }
   return null;
 }
@@ -47941,29 +47866,19 @@ export function staleHostDep(
   reg: HostFunctions | null,
   deps: readonly HostFuncDep[] | undefined,
 ): string | null {
-  if (deps === undefined) return null;
-  const registered = reg?.entries() ?? [];
-  for (const dep of deps) {
-    // The registered scalar function the dependency names, by name and slots (§7 step 7b).
-    const hf = registered.find((f) => f.scalar() && depSigMatches(dep, f));
-    const ok =
-      hf !== undefined &&
-      hf.componentId === dep.componentId &&
-      hf.semanticVersion === dep.semanticVersion;
-    if (!ok) return dep.name;
+  for (const dep of deps ?? []) {
+    const id = reg?.resolveDep(dep);
+    if (reg === null || id === undefined || !depImplementationMatches(dep, reg.functionAt(id))) return dep.name;
   }
   return null;
 }
 
 // hostDepMatches reports whether a resolved host function's current registration matches one of deps
 // by signature, component identity, and semantic version.
-function hostDepMatches(hf: HostFuncEntry, deps: readonly HostFuncDep[]): boolean {
+function hostDepMatches(hf: HostFuncEntry, deps: readonly HostFuncDep[], role: string): boolean {
   if (hf.castKernel) return true; // a kernel cast records no dependency (collectHostDeps)
   return deps.some(
-    (d) =>
-      depSigMatches(d, hf) &&
-      hf.componentId === d.componentId &&
-      hf.semanticVersion === d.semanticVersion,
+    (d) => d.roles.includes(role) && depSigMatches(d, hf) && depImplementationMatches(d, hf),
   );
 }
 
@@ -47981,7 +47896,7 @@ function compareHostDeps(a: HostFuncDep, b: HostFuncDep): number {
     const t = compareUtf8(depArgName(a, i), depArgName(b, i));
     if (t !== 0) return t;
   }
-  return a.argTypes.length - b.argTypes.length;
+  return a.argTypes.length - b.argTypes.length || Number(a.file) - Number(b.file);
 }
 
 // compareUtf8 orders two strings by their UTF-8 bytes.
@@ -49337,6 +49252,7 @@ export type RExpr =
       args: RExpr[];
       result: HostSig;
       op: boolean;
+      viaCast?: boolean;
       argTypes: readonly HostSig[];
       volatile: boolean;
       trap: TrapClass;
