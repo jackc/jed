@@ -307,7 +307,7 @@ impl Engine {
         c: &crate::catalog::DomainCheck,
         params: &mut ParamTypes,
     ) -> Result<RExpr> {
-        let node = self.resolve_domain_check(d, c, params)?;
+        let node = self.resolve_domain_check(d, c, params, true)?;
         if let Some(call) = stale_host_call(&node, self.host_registry(), &c.host_deps) {
             return Err(EngineError::new(
                 SqlState::CollationVersionMismatch,
@@ -322,14 +322,14 @@ impl Engine {
         Ok(node)
     }
 
-    /// Resolve one domain check expression against its domain's `value` scope, with no dependency
-    /// verification ([`compile_domain_check`](Self::compile_domain_check)'s, and
-    /// `validate_domain_check_rows`' before it re-records).
+    /// Resolve a domain check against its `value` scope. Explicit validation rechecks all
+    /// stored rows and can record the selected overloads' current type identities.
     pub(crate) fn resolve_domain_check(
         &self,
         d: &DomainType,
         c: &crate::catalog::DomainCheck,
         params: &mut ParamTypes,
+        verify_types: bool,
     ) -> Result<RExpr> {
         if c.unparsed {
             return Err(crate::catalog::unparsable_error(format!(
@@ -345,7 +345,9 @@ impl Engine {
             ));
         }
         let table = domain_value_table(d, self.read_snap().default_collation());
-        let bindings = self.host_registry().for_bindings(&c.host_deps)?;
+        let bindings = self
+            .host_registry()
+            .bind_signatures(&c.host_deps, verify_types)?;
         let scope = Scope::single(self, &table).with_bindings(&bindings);
         let mut sub = ParamTypes::default();
         self.domain_plan_depth.set(depth + 1);

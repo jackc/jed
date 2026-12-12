@@ -390,21 +390,26 @@ pub(crate) fn stale_host_call(
     call
 }
 
-/// The first recorded dependency of `deps` whose function the registry no longer registers at that
-/// signature, component identity and version (`None` when every one is current). A statement that
+/// A stale recorded dependency. A missing or changed function takes precedence over a stale
+/// concrete type anywhere in the list (integrity-check.md §3.5). A statement that
 /// keeps stored values computed under `deps` and re-records them (`ALTER COLUMN … TYPE` of a stored
 /// generated column, builtin-registration.md §7 step 7a) checks it first, so re-recording never
 /// stamps stale values as current.
 pub(crate) fn stale_host_dep<'a>(
     reg: &crate::extension::ExtensionRegistry,
     deps: &'a [HostFuncDep],
-) -> Option<&'a str> {
-    deps.iter()
-        .find(|dep| {
-            !reg.resolve_dep(dep)
-                .is_some_and(|id| host_dep_matches(reg.function(id), std::slice::from_ref(*dep)))
-        })
-        .map(|dep| dep.name.as_str())
+) -> Option<(&'a str, IndexDeriveSkip)> {
+    let mut stale_type = None;
+    for dep in deps {
+        let f = reg.resolve_dep(dep).map(|id| reg.function(id));
+        let Some(f) = f.filter(|f| host_dep_matches(f, std::slice::from_ref(dep))) else {
+            return Some((&dep.name, IndexDeriveSkip::HostFunction));
+        };
+        if stale_type.is_none() && !reg.binding_types_current(dep, f) {
+            stale_type = Some((dep.name.as_str(), IndexDeriveSkip::HostType));
+        }
+    }
+    stale_type
 }
 
 /// A GiST index's host opclass dependencies (builtin-registration.md §7 step 7c): one per key column
@@ -5535,7 +5540,8 @@ impl Engine {
                 let bindings = if reads_retyped(&check.expr, &table.columns) {
                     Cow::Borrowed(self.host_registry())
                 } else {
-                    self.host_registry().for_bindings(&check.host_deps)?
+                    self.host_registry()
+                        .bind_signatures(&check.host_deps, false)?
                 };
                 let (node, _) = resolve(
                     &Scope::single(self, &table).with_bindings(&bindings),
@@ -6471,7 +6477,7 @@ impl Engine {
         verify_index_timezone_deps(&def.timezone_deps, &self.session.env)?;
         // A GiST index's host opclasses must still be the ones that built its bounds (§7 step 7c).
         verify_opclass_deps(table, def)?;
-        let bindings = self.index_bindings(def)?;
+        let bindings = self.index_bindings(def, true)?;
         let mut keys = Vec::with_capacity(def.keys.len());
         for k in &def.keys {
             keys.push(self.resolve_index_key(table, &def.name, k, params, &bindings)?);
@@ -6536,6 +6542,7 @@ impl Engine {
     fn index_bindings(
         &self,
         def: &IndexDef,
+        verify_types: bool,
     ) -> Result<Cow<'_, crate::extension::ExtensionRegistry>> {
         let reg = self.host_registry();
         if def.predicate.is_none()
@@ -6544,7 +6551,7 @@ impl Engine {
         {
             return Ok(Cow::Borrowed(reg));
         }
-        reg.for_bindings(&def.host_deps)
+        reg.bind_signatures(&def.host_deps, verify_types)
     }
 
     /// One index key element resolved for maintenance: a column keeps its ordinal; an expression
@@ -6585,9 +6592,15 @@ impl Engine {
         if def.unparsed() {
             return Ok(Err(IndexDeriveSkip::Unparsable));
         }
-        let Ok(bindings) = self.index_bindings(def) else {
+        let Ok(bindings) = self.index_bindings(def, false) else {
             return Ok(Err(IndexDeriveSkip::HostFunction));
         };
+        // Verify every recorded function (including exclusion operators) and its concrete
+        // types before attempting conversions or resolving under an incompatible type.
+        let reg = self.host_registry();
+        if let Some((_, reason)) = stale_host_dep(reg, &def.host_deps) {
+            return Ok(Err(reason));
+        }
         let params = &mut ParamTypes::default();
         let mut host = false;
         let mut loaded = false;
@@ -6619,7 +6632,6 @@ impl Engine {
                 }
             }
         };
-        let reg = self.host_registry();
         let exprs = keys
             .iter()
             .filter_map(|k| match k {
@@ -6631,11 +6643,6 @@ impl Engine {
             if verify_index_host_deps(rexpr, reg, &def.host_deps).is_err() {
                 host = true;
             }
-        }
-        // Every recorded function — an exclusion's host operators' too (builtin-registration.md §7
-        // step 7d) — must still be registered at its component and version.
-        if stale_host_dep(reg, &def.host_deps).is_some() {
-            host = true;
         }
         if host {
             return Ok(Err(IndexDeriveSkip::HostFunction));
@@ -7664,7 +7671,7 @@ impl Engine {
         // REINDEX refreshes implementations, preserving the selected overloads.
         // ALTER TYPE must instead resolve against the new operand types.
         let bindings = if reindex {
-            self.index_bindings(old)?
+            self.index_bindings(old, false)?
         } else {
             Cow::Borrowed(self.host_registry())
         };

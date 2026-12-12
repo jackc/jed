@@ -3,7 +3,7 @@ use jed::{Database, EngineError, Environment, HostType, MemoryOptions, SqlState}
 fn main() -> jed::Result<()> {
     // email keeps an address as written but compares it case-insensitively: its key is the address
     // lowercased, so jed compares, groups, sorts and indexes by the key while each value still prints
-    // as it was entered.
+    // as it was entered. Bump the type version if the key changes.
     let email = HostType::new(
         "email",
         "example.com/email",
@@ -18,6 +18,7 @@ fn main() -> jed::Result<()> {
         },
         |body: &[u8]| String::from_utf8_lossy(body).into_owned(),
     )
+    .with_version(1)
     .with_key(|body: &[u8]| body.to_ascii_lowercase());
     let env = Environment::builder().register_type(email)?.build();
 

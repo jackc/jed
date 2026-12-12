@@ -361,7 +361,7 @@ impl Engine {
         meter: &mut Meter,
     ) -> Result<()> {
         self.refuse_domain_containers(&d.name)?;
-        let rx = self.resolve_domain_check(d, c, &mut ParamTypes::default())?;
+        let rx = self.resolve_domain_check(d, c, &mut ParamTypes::default(), false)?;
         c.host_deps = collect_check_host_deps(&rx, self.host_registry())?;
         let rng = self.session.statement_rng();
         let env = EvalEnv {

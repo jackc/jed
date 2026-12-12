@@ -120,9 +120,9 @@ pub const FINDING_KINDS: &[&str] = &[
 
 /// The object's stored text does not parse in this binary (XX003).
 pub const SKIP_UNPARSABLE_DEFINITION: &str = "unparsable_definition";
-/// An expression names a host function the environment does not register.
+/// An expression needs a host function the environment does not provide at the recorded signature, component and version.
 pub const SKIP_MISSING_HOST_FUNCTION: &str = "missing_host_function";
-/// A GiST index is over a host type whose operator class the environment does not provide (unregistered, or registered at another component or version), so its entries cannot be derived.
+/// An index needs a host type, key or operator class the environment does not provide at its recorded identity.
 pub const SKIP_MISSING_HOST_TYPE: &str = "missing_host_type";
 /// A collation or time zone the object pins is not loaded, or is loaded at another version (XX002).
 pub const SKIP_MISSING_LOADED_DATA: &str = "missing_loaded_data";

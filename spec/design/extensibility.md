@@ -2102,6 +2102,19 @@ A SQL-defined function has its own origin, declared signature and result, kernel
 version. For host functions retain the existing component and version rules. See
 [format.md](../fileformat/format.md) for the bytes.
 
+For each **concrete host argument and result** in a persisted function signature,
+verify the recorded type's component, version, kind and declared layout
+([host-types.md §8–9](host-types.md)) before resolving the stored expression.
+Check every recorded overload, since a change in the types can affect which
+overload the resolver would choose for an untyped literal. An
+unchanged function can produce a different index key if its result type changes,
+even when no column stores that type. A mismatch has the same effect as a change
+to the function's semantic version. This applies to concrete positions in a
+generic signature too. Positions recorded only by slot spelling retain the
+spelling rule in §8.1. Ordinary overload selection still compares SQL type names.
+A rebuild that rechecks every row may refresh these identities for the recorded
+overloads. Retyping a generated result while keeping stored values may not.
+
 Reconstruct the overload candidates for the stored expression from the reserved built-ins
 and these recorded signatures in their original roles. There is no new candidate for an
 empty list. The ordinary resolver still inserts conversions, checks types and binds

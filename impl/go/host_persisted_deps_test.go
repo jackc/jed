@@ -7,11 +7,140 @@ package jed
 // spec/conformance/suites/types/host_persisted_deps_jed.test.
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
+
+// Only the type changes. No column stores it, so the signature is the only
+// place a dependency on the key's implementation can be detected.
+func signatureTag(component string, version uint32) *HostType {
+	return NewHostType("tag", component, func(s string) ([]byte, error) { return []byte(s), nil },
+		func(b []byte) string { return string(b) }).WithVersion(version)
+}
+
+func signatureEnv(t *testing.T, tag *HostType) *Environment {
+	t.Helper()
+	b := NewEnvironmentBuilder()
+	if err := b.RegisterType(tag); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []*HostFunction{
+		NewHostFunction("as_tag", []string{"text"}, "tag", func(_ *HostContext, args []Value) (Value, error) {
+			return tag.Value([]byte(args[0].String())), nil
+		}),
+		NewHostFunction("tag_ok", []string{"tag"}, "boolean", func(_ *HostContext, args []Value) (Value, error) {
+			return BoolValue(len(args[0].HostBody()) > 0), nil
+		}),
+		NewHostFunction("tagged", []string{"family:integer", "tag"}, "same_as_input", func(_ *HostContext, args []Value) (Value, error) {
+			return args[0], nil
+		}),
+	} {
+		if err := b.RegisterFunction(f.WithComponentID("test/" + f.name).WithSemanticVersion(1).WithVolatility(VolatilityImmutable)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b.Build()
+}
+
+func TestHostSignatureResultReopen(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "result.jed")
+	createGeoFile(t, path, signatureEnv(t, signatureTag("test/tag", 1).WithKey(bytes.ToLower)),
+		"CREATE TABLE t(id integer PRIMARY KEY, s text, bucket integer)",
+		"INSERT INTO t VALUES (1, 'A', 1)",
+		"INSERT INTO t SELECT i, i::text, i FROM generate_series(100,399) i",
+		"CREATE UNIQUE INDEX by_tag ON t (bucket, as_tag(s))")
+	// Even a lookup on just the ordinary prefix must skip an unusable index.
+	const query = "SELECT id FROM t WHERE bucket = 1"
+	current := signatureEnv(t, signatureTag("test/tag", 2).WithKey(bytes.Clone))
+	db := openGeoFile(t, path, current)
+	defer db.Close()
+	wantHostOK(t, db, "CREATE TABLE unrelated (id integer)")
+	if plan := bandPlan(t, db, query); strings.Contains(plan, "by_tag") {
+		t.Fatalf("used stale index: %s", plan)
+	}
+	if ids := geoIDs(t, db, query); !slices.Equal(ids, []int64{1}) {
+		t.Fatalf("read used stale keys: %v", ids)
+	}
+	wantHostCode(t, db, "UPDATE t SET s = 'B' WHERE id = 1", "XX002")
+	report, err := db.IntegrityCheck(t.Context(), "main", IntegrityCheckOptions{Level: IntegrityFull, Constraints: true, MaxFindings: Unlimited})
+	// Both agreement and uniqueness depend on the expression's key.
+	skip := IntegritySkip{Object: "by_tag", Reason: IntegritySkipMissingHostType}
+	if err != nil || !report.OK() || !slices.Equal(report.Skipped, []IntegritySkip{skip, skip}) {
+		t.Fatalf("stale index: %+v, %v", report, err)
+	}
+	wantHostOK(t, db, "REINDEX INDEX by_tag")
+	// Version 2 distinguishes A and a. A fresh reopen must keep that key.
+	wantHostOK(t, db, "INSERT INTO t VALUES (2, 'a', 1)")
+	db.Close()
+	rebuilt := openGeoFile(t, path, current)
+	defer rebuilt.Close()
+	if plan := bandPlan(t, rebuilt, query); !strings.Contains(plan, "by_tag") {
+		t.Fatalf("skipped rebuilt index: %s", plan)
+	}
+	wantHostCode(t, rebuilt, "INSERT INTO t VALUES (3, 'A', 1)", "23505")
+	wantHostOK(t, rebuilt, "UPDATE t SET s = 'B' WHERE id = 2")
+}
+
+func TestHostSignatureArgumentReopen(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "argument.jed")
+	original := signatureEnv(t, signatureTag("test/tag", 1).WithKey(bytes.Clone))
+	createGeoFile(t, path, original,
+		"CREATE TABLE checked (s text CHECK (tag_ok(s::tag)))",
+		"CREATE DOMAIN valid AS text CHECK (tag_ok(VALUE::tag))",
+		"CREATE TABLE uses_domain (s valid)",
+		"CREATE TABLE generated (n integer, g integer GENERATED ALWAYS AS (tagged(n, 'x'::tag)) STORED)",
+		"INSERT INTO generated (n) VALUES (1)")
+	for _, tag := range []*HostType{
+		signatureTag("test/tag", 2).WithKey(bytes.Clone),
+		signatureTag("other/tag", 1).WithKey(bytes.Clone),
+		signatureTag("test/tag", 1), // same version but a different kind
+	} {
+		db := openGeoFile(t, path, signatureEnv(t, tag))
+		wantHostCode(t, db, "INSERT INTO checked VALUES ('x')", "XX002")
+		wantHostCode(t, db, "SELECT 'x'::valid", "XX002")
+		wantHostCode(t, db, "UPDATE generated SET n = 2", "XX002")
+		wantHostCode(t, db, "ALTER TABLE generated ALTER COLUMN g TYPE bigint", "XX002")
+		report, err := db.IntegrityCheck(t.Context(), "main", IntegrityCheckOptions{Level: IntegrityFull, Constraints: true, MaxFindings: Unlimited})
+		if err != nil || !report.OK() || len(report.Skipped) != 2 {
+			t.Fatalf("stale checks: %+v, %v", report, err)
+		}
+		for _, skip := range report.Skipped {
+			if skip.Reason != IntegritySkipMissingHostFunction {
+				t.Fatalf("stale check: %+v", skip)
+			}
+		}
+		if got := geoIDs(t, db, "SELECT g FROM generated"); !slices.Equal(got, []int64{1}) {
+			t.Fatalf("stored value changed: %v", got)
+		}
+		db.Close()
+	}
+	db := openGeoFile(t, path, original)
+	defer db.Close()
+	wantHostOK(t, db, "INSERT INTO checked VALUES ('x')")
+	wantHostOK(t, db, "SELECT 'x'::valid")
+	wantHostOK(t, db, "UPDATE generated SET n = 2")
+}
+
+func TestHostSignatureLayoutReopen(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "width.jed")
+	env := func(width int) *Environment {
+		return signatureEnv(t, NewHostBytesType("tag", "test/tag", width,
+			func(s string) ([]byte, error) { return []byte(s), nil },
+			func(b []byte) string { return string(b) }))
+	}
+	createGeoFile(t, path, env(1), "CREATE TABLE t (s text CHECK (tag_ok('x'::tag)))")
+	db := openGeoFile(t, path, env(2))
+	defer db.Close()
+	// Check the stored width before trying to parse a one-byte literal again.
+	wantHostCode(t, db, "INSERT INTO t VALUES ('a')", "XX002")
+}
 
 func TestHostFuncGeneratedAdmission(t *testing.T) {
 	t.Parallel()

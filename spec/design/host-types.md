@@ -1389,6 +1389,12 @@ open `XX002`; from v83 a host may claim every class, so no entry does); an unava
 makes the open `XX002`. Each attached file resolves its own directory. The database opens; the
 verdict is per object ([extensibility.md §11](extensibility.md)):
 
+- A changed concrete argument or result type in a persisted host-function
+  signature makes the owning expression's implementation stale
+  ([extensibility.md §8.0](extensibility.md)). This check also covers types
+  used only in the signature. A stale B-tree expression index alone leaves its
+  base columns readable. `REINDEX` can record the new identity if no other
+  object still requires the old one.
 - A statement that **references a column** whose type is or contains an unavailable host type
   (`SELECT *` included) is `XX002` *type "inet" is not available: …* naming the reason (not
   registered / registered with a different component or version / registered with a different

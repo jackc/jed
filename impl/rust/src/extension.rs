@@ -2192,12 +2192,47 @@ impl ExtensionRegistry {
         })
     }
 
-    /// Restrict name and symbol lookup while re-resolving a stored expression. Keep
-    /// the original function ids: execution uses the unfiltered statement registry.
-    /// Functions reached through a registered cast have a separate binding role.
+    /// Overload selection checks names. A persisted call also pins the concrete types
+    /// in its signature (extensibility.md §8.0). As in persisted_sig, read the final
+    /// registration for the GiST flag a type may acquire after function registration.
+    pub(crate) fn binding_types_current(
+        &self,
+        dep: &crate::catalog::HostFuncDep,
+        f: &HostFunction,
+    ) -> bool {
+        let current = |stored: &SigType| match stored {
+            SigType::Host(h) => self.hosts.sig_host(h).is_some_and(|e| {
+                e.component_id == h.component_id
+                    && e.version == h.version
+                    && e.recorded_layout() == h.layout
+            }),
+            SigType::Scalar(_) => true,
+        };
+        for (i, arg) in dep.arg_types.iter().enumerate() {
+            if dep.arg_spellings.get(i).is_none_or(String::is_empty) && !current(arg) {
+                return false;
+            }
+        }
+        // A different declared result remains a change to the function itself.
+        !dep.result_spelling.is_empty() || dep.result != f.result || current(&dep.result)
+    }
+
+    /// Verify every stored type before resolution can attempt a conversion under a new type.
     pub(crate) fn for_bindings(
         &self,
         deps: &[crate::catalog::HostFuncDep],
+    ) -> Result<std::borrow::Cow<'_, Self>> {
+        self.bind_signatures(deps, true)
+    }
+
+    /// Restrict name and symbol lookup while re-resolving a stored expression. Keep
+    /// the original function ids: execution uses the unfiltered statement registry.
+    /// Functions reached through a registered cast have a separate binding role.
+    /// Rebuilds refresh type identities. Index integrity classifies them separately.
+    pub(crate) fn bind_signatures(
+        &self,
+        deps: &[crate::catalog::HostFuncDep],
+        verify_types: bool,
     ) -> Result<std::borrow::Cow<'_, Self>> {
         use std::borrow::Cow;
         if deps.is_empty() && self.functions.is_empty() {
@@ -2222,6 +2257,15 @@ impl ExtensionRegistry {
                     ),
                 ));
             };
+            if verify_types && !self.binding_types_current(dep, self.function(id)) {
+                return Err(EngineError::new(
+                    SqlState::CollationVersionMismatch,
+                    format!(
+                        "stored function type no longer matches the file: {}",
+                        dep.name
+                    ),
+                ));
+            }
             for role in &dep.roles {
                 if role == crate::catalog::CAST_ROLE {
                     casts.push(id);

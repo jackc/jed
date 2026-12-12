@@ -683,6 +683,8 @@ component that registered the type (`42501` otherwise). An empty component name 
 component is not the function's `component_id` (below): that names one implementation for a stored
 index or `CHECK`, while the component groups an extension's registrations for resolution.
 
+<span id="backing-an-index"></span>
+
 ## Backing an index
 
 An `immutable` host function may be the key (or partial-`WHERE` predicate) of an index —
@@ -710,6 +712,20 @@ result. A non-`immutable` or unversioned host function used in an index is rejec
 [`REINDEX`](../../sql/indexes/#reindex) — `REINDEX INDEX geo_idx` (or
 `REINDEX TABLE`, `REINDEX DATABASE`) refreshes the implementation and rebuilds the
 keys atomically. To switch to a newly added overload, drop and recreate the index.
+
+jed also records the identity of each concrete host type in the function's arguments
+and result. Suppose `parse_email(text)` returns a host type called `email`.
+
+```sql
+CREATE INDEX by_email ON contacts (parse_email(raw_address));
+```
+
+Changing how `email` builds its keys requires a new **type version**, even if
+`parse_email` stays the same. On reopen, a change to the type's component, version,
+kind or layout makes this index unusable even though the table stores only text.
+If this index is the only use of `email`, `REINDEX INDEX by_email` rebuilds it
+with the new keys. Table and domain checks and stored generated columns also
+verify concrete host types when evaluating a stored expression.
 
 ## In `DEFAULT` and `CHECK`
 

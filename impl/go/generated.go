@@ -873,7 +873,7 @@ func (db *engine) checkGeneratedRetype(table *catTable, ci int, target *catColum
 	// The stored values keep the implementations that computed them, so the recorded ones must still
 	// be registered (XX002 otherwise). Re-collect the dependencies after coercion
 	// to the new result type (builtin-registration.md §7 step 7a).
-	if f := staleHostDep(db.hostRegistry(), ge.HostDeps); f != "" {
+	if f, _ := staleHostDep(db.hostRegistry(), ge.HostDeps); f != "" {
 		return newError(CollationVersionMismatch, "generated column "+target.Name+" of table "+table.Name+
 			" depends on host function "+f+" whose registered component/version no longer matches the file; the column must be recomputed")
 	}

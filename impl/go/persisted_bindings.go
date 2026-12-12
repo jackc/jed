@@ -9,7 +9,7 @@ const castRole = "::"
 // overloads it selected at admission (extensibility.md §8.0). Limit the name
 // indexes, never the entry arrays: the evaluator and planner use the same
 // function ids and operator entries as an ordinary query.
-func (r *hostRegistry) storedBindings(deps []hostFuncDep) (*hostRegistry, error) {
+func (r *hostRegistry) storedBindings(deps []hostFuncDep, refresh bool) (*hostRegistry, error) {
 	if r == nil && len(deps) != 0 {
 		return nil, newError(UndefinedFunction, "function does not exist: "+deps[0].Name)
 	}
@@ -33,6 +33,11 @@ func (r *hostRegistry) storedBindings(deps []hostFuncDep) (*hostRegistry, error)
 				return nil, newError(UndefinedFunction, "function does not exist: "+d.Name)
 			}
 			return nil, newError(CollationVersionMismatch, "stored function signature no longer matches the file: "+d.Name)
+		}
+		// Verify every recorded type before resolution can convert a literal or
+		// choose a different recorded overload. A rebuild rechecks every row.
+		if !refresh && d.hasChangedType(r.function(id)) {
+			return nil, newError(CollationVersionMismatch, "stored function type no longer matches the file: "+d.Name)
 		}
 		for _, role := range d.Roles {
 			if role == castRole {
@@ -99,7 +104,7 @@ func (r *hostRegistry) boundCasts(entries []hostCastEntry, selected map[int]bool
 
 func (s *scope) bindStored(deps []hostFuncDep) error {
 	var err error
-	s.bindings, err = s.catalog.hostRegistry().storedBindings(deps)
+	s.bindings, err = s.catalog.hostRegistry().storedBindings(deps, false)
 	return err
 }
 
@@ -144,6 +149,21 @@ func recordBinding(out *[]hostFuncDep, f *hostFuncEntry, role string) {
 		d.ComponentID, d.SemanticVersion = *f.componentID, f.semanticVersion
 	}
 	*out = append(*out, d)
+}
+
+// depSigMatches selected the overload by SQL name. Its concrete host types
+// must still have the same directory identities (extensibility.md §8.0).
+// A change of result name is a function mismatch, checked separately below.
+func (d hostFuncDep) hasChangedType(f *hostFuncEntry) bool {
+	changed := func(stored, current hostSigType) bool {
+		return stored.host != nil && stored.equal(current) && entryDirIdent(stored.host) != entryDirIdent(current.host)
+	}
+	for i, arg := range d.ArgTypes {
+		if changed(arg, f.argTypes[i]) {
+			return true
+		}
+	}
+	return changed(d.Result, f.result)
 }
 
 func (d hostFuncDep) matchesImplementation(f *hostFuncEntry) bool {

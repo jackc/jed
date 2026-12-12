@@ -992,7 +992,7 @@ impl Engine {
         // The stored values keep the implementations that computed them, so the recorded ones must
         // still be registered (XX002 otherwise). Re-collect after coercion to the new result type
         // (builtin-registration.md §7 step 7a).
-        if let Some(f) = stale_host_dep(self.host_registry(), &ge.host_deps) {
+        if let Some((f, _)) = stale_host_dep(self.host_registry(), &ge.host_deps) {
             return Err(stale_generated_error(&table.name, &target.name, f));
         }
         let deps = collect_generated_host_deps(&node, self.host_registry())?;

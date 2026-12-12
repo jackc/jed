@@ -686,6 +686,7 @@ import {
   depNamesDefinition,
   depSigMatches,
   depSpellings,
+  depTypesMatch,
   type GenericBinding,
   type GenericCall,
   type HostSlot,
@@ -3404,10 +3405,13 @@ export class Engine {
   }
 
   // Restoring an empty dependency list also pins a decision: only built-ins were used.
-  private storedBindings(deps: readonly HostFuncDep[] | undefined): HostFunctions | undefined {
+  private storedBindings(
+    deps: readonly HostFuncDep[] | undefined,
+    refresh = false,
+  ): HostFunctions | undefined {
     const reg = this.hostRegistry();
     if (reg === null && !deps?.length) return undefined;
-    return (reg ?? this.session.environment.definitionBase()).withBindings(deps ?? []);
+    return (reg ?? this.session.environment.definitionBase()).withBindings(deps ?? [], refresh);
   }
 
   // readSnap is the snapshot a read sees: the read pin if one is set (a data-modifying WITH statement
@@ -10154,10 +10158,14 @@ export class Engine {
     return node;
   }
 
-  // resolveDomainCheck resolves one domain check expression against its domain's value scope, with no
-  // dependency verification (compileDomainCheck's, and validateDomainCheckRows' before it
-  // re-records).
-  private resolveDomainCheck(d: DomainType, c: DomainCheck, params: ParamTypes): RExpr {
+  // A validation checks all rows and refreshes the recorded bindings. Normal
+  // compilation verifies the stored types before resolving the expression.
+  private resolveDomainCheck(
+    d: DomainType,
+    c: DomainCheck,
+    params: ParamTypes,
+    refresh = false,
+  ): RExpr {
     if (c.unparsed) throw unparsableDomainCheckError(d.name, c.name);
     // Checks that cast to each other's domains compile inside one another; a cycle is bounded here
     // (domain.md §3, cost.md §7b). A plan's walk over a type's structure is bounded by the composite
@@ -10169,7 +10177,7 @@ export class Engine {
       );
     }
     const table = domainValueTable(d, this.readSnap().defaultCollation);
-    const scope = Scope.single(this, table).withBindings(this.storedBindings(c.hostDeps));
+    const scope = Scope.single(this, table).withBindings(this.storedBindings(c.hostDeps, refresh));
     const sub = new ParamTypes();
     this.domainPlanDepth++;
     let node: RExpr;
@@ -10584,7 +10592,7 @@ export class Engine {
     if (stale !== null) {
       throw engineError(
         "collation_version_mismatch",
-        `generated column ${target.name} of table ${table.name} depends on host function ${stale} whose ` +
+        `generated column ${target.name} of table ${table.name} depends on host function ${stale.name} whose ` +
           "registered component/version no longer matches the file; the column must be recomputed",
       );
     }
@@ -12813,7 +12821,7 @@ export class Engine {
         if (!addedConstraints.has(c.name)) continue;
         if (c.unparsed) throw unparsableCheckError(table.name, c.name);
         const scope = Scope.single(this, table);
-        if (!usesRetypedColumn(c.expr)) scope.bindings = this.storedBindings(c.hostDeps);
+        if (!usesRetypedColumn(c.expr)) scope.bindings = this.storedBindings(c.hostDeps, true);
         const node = resolve(
           scope,
           c.expr,
@@ -14076,7 +14084,7 @@ export class Engine {
     const hostDeps: HostFuncDep[] = [];
     const timezoneDeps: TimeZoneDeps = { dynamic: false, zones: [] };
     // REINDEX refreshes implementations. ALTER TYPE resolves against the new input types.
-    const bindings = reindex ? this.storedBindings(old.hostDeps) : undefined;
+    const bindings = reindex ? this.storedBindings(old.hostDeps, true) : undefined;
     for (const k of old.keys) {
       if (k.kind !== "expr") continue;
       const ty = this.admitIndexExpr(table, k.expr, old.kind, hostDeps, timezoneDeps, bindings);
@@ -16653,7 +16661,7 @@ export class Engine {
     meter: Meter,
   ): HostFuncDep[] | undefined {
     this.refuseDomainContainers(d.name);
-    const rx = this.resolveDomainCheck(d, c, new ParamTypes());
+    const rx = this.resolveDomainCheck(d, c, new ParamTypes(), true);
     const hostDeps = collectCheckHostDeps(rx, this.hostRegistry());
     const env = this.maintenanceEnv(this.session.statementRng());
     this.scanDomainValues(
@@ -48080,20 +48088,24 @@ export function staleHostCall(
   return null;
 }
 
-// staleHostDep reports the name of the first recorded dependency of deps whose function the registry
-// no longer registers at that signature, component identity and version (null when every one is
-// current). A statement that keeps stored values computed under deps and re-records them (ALTER
+// staleHostDep gives a changed or missing function precedence over a type-only
+// mismatch for index integrity reports (integrity-check.md §3.5). A statement
+// that keeps stored values computed under deps and re-records them (ALTER
 // COLUMN … TYPE of a stored generated column, builtin-registration.md §7 step 7a) checks it first, so
 // re-recording never stamps stale values as current.
 export function staleHostDep(
   reg: HostFunctions | null,
   deps: readonly HostFuncDep[] | undefined,
-): string | null {
+): { name: string; typeOnly: boolean } | null {
+  let staleType: string | null = null;
   for (const dep of deps ?? []) {
     const id = reg?.resolveDep(dep);
-    if (reg === null || id === undefined || !depImplementationMatches(dep, reg.functionAt(id))) return dep.name;
+    if (reg === null || id === undefined || !depImplementationMatches(dep, reg.functionAt(id))) {
+      return { name: dep.name, typeOnly: false };
+    }
+    if (staleType === null && !depTypesMatch(dep, reg.functionAt(id))) staleType = dep.name;
   }
-  return null;
+  return staleType === null ? null : { name: staleType, typeOnly: true };
 }
 
 // hostDepMatches reports whether a resolved host function's current registration matches one of deps

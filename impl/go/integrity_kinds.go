@@ -134,12 +134,11 @@ const (
 	// IntegritySkipUnparsableDefinition means the object's stored text does not parse in this
 	// binary (XX003).
 	IntegritySkipUnparsableDefinition IntegritySkipReason = "unparsable_definition"
-	// IntegritySkipMissingHostFunction means an expression names a host function the environment
-	// does not register.
+	// IntegritySkipMissingHostFunction means an expression needs a host function the environment
+	// does not provide at the recorded signature, component and version.
 	IntegritySkipMissingHostFunction IntegritySkipReason = "missing_host_function"
-	// IntegritySkipMissingHostType means a GiST index is over a host type whose operator class the
-	// environment does not provide (unregistered, or registered at another component or version),
-	// so its entries cannot be derived.
+	// IntegritySkipMissingHostType means an index needs a host type, key or operator class the
+	// environment does not provide at its recorded identity.
 	IntegritySkipMissingHostType IntegritySkipReason = "missing_host_type"
 	// IntegritySkipMissingLoadedData means a collation or time zone the object pins is not loaded,
 	// or is loaded at another version (XX002).

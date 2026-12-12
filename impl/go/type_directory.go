@@ -756,7 +756,8 @@ func (ld *typeDirLoad) readRangeElement(buf []byte, pos *int) (dataType, error) 
 }
 
 // readSig reads a persisted function signature's type reference (code 26 included): no typmod. A host
-// type decodes to a detached entry carrying its identity: a dependency matches a registration by name.
+// type decodes to a detached entry. Its name selects the overload and
+// its directory identity verifies the implementation (extensibility.md §8.0).
 func (ld *typeDirLoad) readSig(buf []byte, pos *int) (hostSigType, error) {
 	code, err := readU8(buf, pos)
 	if err != nil {

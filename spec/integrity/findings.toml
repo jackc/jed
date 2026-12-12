@@ -293,11 +293,11 @@ description = "The object's stored text does not parse in this binary (XX003)."
 
 [[skip]]
 reason = "missing_host_function"
-description = "An expression names a host function the environment does not register."
+description = "An expression needs a host function the environment does not provide at the recorded signature, component and version."
 
 [[skip]]
 reason = "missing_host_type"
-description = "A GiST index is over a host type whose operator class the environment does not provide (unregistered, or registered at another component or version), so its entries cannot be derived."
+description = "An index needs a host type, key or operator class the environment does not provide at its recorded identity."
 
 [[skip]]
 reason = "missing_loaded_data"

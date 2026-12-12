@@ -106,6 +106,7 @@ import { callEngineKernel, sigResolved } from "./host_resolve.ts";
 import { type CallKindArgs, type ResolvedType, resolvedTypeEqual } from "./executor.ts";
 import {
   depSigMatches,
+  depTypesMatch,
   type HostResultRule,
   type HostSlot,
   NO_SIG,
@@ -1455,7 +1456,7 @@ export class HostFunctions {
 
   // Keep the registry's IDs and the reserved tier. A function used solely in one role must never
   // become a candidate for another role on reopen (extensibility.md §8.0).
-  withBindings(deps: readonly HostFuncDep[]): HostFunctions {
+  withBindings(deps: readonly HostFuncDep[], refresh = false): HostFunctions {
     if (
       !deps.length &&
       !this.functionNames.size &&
@@ -1480,6 +1481,14 @@ export class HostFunctions {
         throw engineError(
           "collation_version_mismatch",
           "stored function signature no longer matches the file: " + dep.name,
+        );
+      }
+      // Verify every stored type before resolving a literal or selecting between
+      // recorded overloads. A rebuild rechecks all rows with the new types.
+      if (!refresh && !depTypesMatch(dep, this.functionAt(fn))) {
+        throw engineError(
+          "collation_version_mismatch",
+          "stored function type no longer matches the file: " + dep.name,
         );
       }
       for (const role of dep.roles) {

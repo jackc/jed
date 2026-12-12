@@ -808,7 +808,10 @@ class Checker {
   // both report XX002 on the write path.
   private resolveForCheck(table: Table, def: IndexDef): ResolvedIndex | IntegritySkipReasonName {
     if (indexUnparsed(def)) return "unparsable_definition";
-    if (this.hostDepsMissing(def.hostDeps)) return "missing_host_function";
+    if (def.hostDeps?.length) {
+      const stale = staleHostDep(this.engine.hostRegistry(), def.hostDeps);
+      if (stale !== null) return stale.typeOnly ? "missing_host_type" : "missing_host_function";
+    }
     // A GiST index over a host type whose opclass this environment does not provide: its entries
     // cannot be derived (host-types.md §9).
     if (def.kind === "gist" && !gistOpsUsable(gistIndexOps(table, def))) return "missing_host_type";

@@ -249,7 +249,9 @@ registers as **not comparable**, and then answers like `json`: `=`, `<`, `ORDER 
 | not comparable | `t.NotComparable()` | `.not_comparable()` | `{ …, comparable: false }` |
 
 A key cannot fail, and the host writes no decoder for it. Changing a type's kind is a layout change,
-as changing its class is.
+as changing its class is. Bump the type's version whenever a change to the key would invalidate
+stored indexes. This includes [indexes on functions](../host-functions/#backing-an-index)
+whose concrete result type supplies the key.
 
 <CodeTabs topic="host-type-keys" />
 
@@ -503,7 +505,7 @@ component, version or layout class). The type is then **unavailable** for that h
 - everything else works: other tables, `count(*)`, the table's other columns by name;
 - the planner skips GiST indexes that depend on the unavailable type.
 
-This applies even when the type appears only as the result of an indexed expression.
+A GiST index records its key type even when the type appears only as the result of an expression.
 Adding a type's first GiST class also changes its stored identity. Register the class
 before creating files that use the type.
 

@@ -708,9 +708,11 @@ func (db *engine) validateAlterConstraints(original, t *catTable, dbScope *strin
 		}
 		s := singleScope(db, t)
 		if !exprUsesRetypedColumn(c.Expr, t.Columns, sources) {
-			if err := s.bindStored(c.HostDeps); err != nil {
+			bindings, err := db.hostRegistry().storedBindings(c.HostDeps, true)
+			if err != nil {
 				return nil, err
 			}
+			s.bindings = bindings
 		}
 		node, _, err := resolve(s, c.Expr, nil, &aggCtx{collecting: false}, &paramTypes{})
 		if err != nil {

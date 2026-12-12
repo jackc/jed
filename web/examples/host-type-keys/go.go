@@ -13,7 +13,7 @@ import (
 func main() {
 	// email keeps an address as written but compares it case-insensitively: its key is the address
 	// lowercased, so jed compares, groups, sorts and indexes by the key while each value still prints
-	// as it was entered.
+	// as it was entered. Bump the type version if the key changes.
 	email := jed.NewHostType("email", "example.com/email",
 		func(text string) ([]byte, error) {
 			if !strings.Contains(text, "@") {
@@ -22,7 +22,7 @@ func main() {
 			return []byte(text), nil
 		},
 		func(body []byte) string { return string(body) },
-	).WithKey(func(body []byte) []byte { return bytes.ToLower(body) })
+	).WithVersion(1).WithKey(func(body []byte) []byte { return bytes.ToLower(body) })
 	builder := jed.NewEnvironmentBuilder()
 	if err := builder.RegisterType(email); err != nil {
 		log.Fatal(err)

@@ -890,7 +890,10 @@ func (k *integrityChecker) resolveForAgreement(table *catTable, def indexDef) (r
 	if def.unparsed() {
 		return resolvedIndex{}, IntegritySkipUnparsableDefinition, nil
 	}
-	if staleHostDep(k.engine().hostRegistry(), def.HostDeps) != "" {
+	if name, typeOnly := staleHostDep(k.engine().hostRegistry(), def.HostDeps); name != "" {
+		if typeOnly {
+			return resolvedIndex{}, IntegritySkipMissingHostType, nil
+		}
 		return resolvedIndex{}, IntegritySkipMissingHostFunction, nil
 	}
 	// A GiST index over a host type whose opclass this environment does not provide: its entries

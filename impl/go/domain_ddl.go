@@ -293,7 +293,7 @@ func (db *engine) validateDomainCheckRows(d *domainType, c *domainCheck, meter *
 	if err := db.refuseDomainContainers(d.Name); err != nil {
 		return err
 	}
-	rx, err := db.resolveDomainCheck(d, c, &paramTypes{})
+	rx, err := db.resolveDomainCheck(d, c, &paramTypes{}, true)
 	if err != nil {
 		return err
 	}

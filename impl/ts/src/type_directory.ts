@@ -114,6 +114,13 @@ function entryDirIdent(e: HostTypeEntry): TypeDirIdent {
   };
 }
 
+// A concrete signature slot has no typmod. Compare the directory identity
+// of its declared type, including a detached entry read by readSig.
+export function sameStoredType(a: HostSig, b: HostSig): boolean {
+  if (typeof a === "string" || typeof b === "string") return a === b;
+  return sameIdent(entryDirIdent(a), entryDirIdent(b));
+}
+
 const UTF8 = new TextEncoder();
 const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -676,8 +683,8 @@ export class TypeDirLoad {
   }
 
   // readSig reads a persisted function signature's type reference (code 26 included): no typmod. A
-  // host type decodes to a detached entry carrying its identity: a dependency matches a registration
-  // by name.
+  // host type decodes to a detached entry. A dependency selects an overload by name
+  // and verifies the stored type identity separately.
   readSig(buf: Uint8Array, cur: Cursor): HostSig {
     if (rdU8(buf, cur) !== TYPE_REF_SCALAR) throw corrupt("invalid host-dep type reference");
     const { s, tm } = this.readSlot(buf, cur);

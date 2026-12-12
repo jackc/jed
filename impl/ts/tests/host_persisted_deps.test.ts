@@ -16,11 +16,12 @@ import {
   type Database,
   EngineError,
   Environment,
+  hostValue,
   openDatabase,
 } from "../src/lib.ts";
 import type { HostFunctionSpec } from "../src/lib.ts";
 import type { Session } from "../src/shared.ts";
-import { intValue, type Value } from "../src/value.ts";
+import { boolValue, intValue, type Value } from "../src/value.ts";
 import { queryOutcome } from "./util.ts";
 
 function asInt(v: Value): bigint {
@@ -98,6 +99,169 @@ function createFile(path: string, env: Environment, stmts: string[]): void {
 function openFile(path: string, env: Environment): Database {
   return openDatabase(path, { skipFsync: true, environment: env });
 }
+
+// No column has type token. Only the persisted function signatures refer
+// to it. All functions keep their component and version throughout.
+function tokenEnv(
+  version: number,
+  { componentId = "test/token", customKey = true, rejectInput = false } = {},
+): Environment {
+  const utf8 = new TextEncoder();
+  const text = new TextDecoder();
+  const b = Environment.builder().registerType({
+    name: "token",
+    componentId,
+    version,
+    input: (s: string) => {
+      if (rejectInput) throw new Error("changed token input");
+      return utf8.encode(s);
+    },
+    output: (body: Uint8Array) => text.decode(body),
+    key: customKey ? (body: Uint8Array) => utf8.encode(text.decode(body).toLowerCase()) : undefined,
+  });
+  b.registerFunction({
+    name: "make_token",
+    argTypes: ["text"],
+    result: "token",
+    volatility: "immutable",
+    componentId: "test/make_token",
+    semanticVersion: 1,
+    kernel: (_, args) => {
+      const v = args[0]!;
+      assert.equal(v.kind, "text");
+      return hostValue("token", utf8.encode(v.text));
+    },
+  });
+  for (const [name, other] of [
+    ["token_ok", "text"],
+    ["token_ok_any", "anyelement"],
+  ] as const) {
+    b.registerFunction({
+      name,
+      argTypes: ["token", other],
+      result: "boolean",
+      volatility: "immutable",
+      componentId: "test/" + name,
+      semanticVersion: 1,
+      kernel: () => boolValue(true),
+    });
+  }
+  return b.build();
+}
+
+test("REINDEX refreshes a changed host result type without changing the overload", () => {
+  const path = join(scratch, "token_index.jed");
+  createFile(path, tokenEnv(1), [
+    "CREATE TABLE t (label text)",
+    "INSERT INTO t VALUES ('A')",
+    "CREATE INDEX by_token ON t (make_token(label))",
+  ]);
+  const update = "UPDATE t SET label = 'B'";
+  let db = openFile(path, tokenEnv(2));
+  try {
+    assert.deepEqual(ints(db, "SELECT count(*) FROM t WHERE label = 'A'"), [1n]);
+    wantCode(db, update, "XX002");
+    const r = db.integrityCheck("main", { level: "full" });
+    assert.deepEqual(r.skipped, [{ object: "by_token", reason: "missing_host_type" }]);
+    wantOK(db, "CREATE TABLE unrelated (n integer)");
+  } finally {
+    db.close();
+  }
+  db = openFile(path, tokenEnv(2));
+  try {
+    wantCode(db, update, "XX002");
+    wantOK(db, "REINDEX INDEX by_token");
+    wantOK(db, update);
+    assert.deepEqual(ints(db, "SELECT count(*) FROM t WHERE make_token(label) = 'b'::token"), [1n]);
+  } finally {
+    db.close();
+  }
+  db = openFile(path, tokenEnv(2));
+  try {
+    wantOK(db, update);
+  } finally {
+    db.close();
+  }
+  db = openFile(path, tokenEnv(1));
+  try {
+    wantCode(db, update, "XX002");
+  } finally {
+    db.close();
+  }
+});
+
+test("a changed concrete host argument makes checks and stored generation stale", () => {
+  const path = join(scratch, "token_arg.jed");
+  createFile(path, tokenEnv(1), [
+    "CREATE TABLE t (label text CONSTRAINT token_check CHECK (token_ok('x'::token, label)))",
+    "CREATE TABLE g (label text, n i64 GENERATED ALWAYS AS (CASE WHEN token_ok_any('x'::token, label) THEN 1 ELSE 0 END) STORED)",
+    "CREATE DOMAIN d AS text CHECK (token_ok('x'::token, VALUE))",
+    "CREATE TABLE u (label d)",
+    "INSERT INTO t VALUES ('A')",
+    "INSERT INTO g (label) VALUES ('A')",
+  ]);
+  for (const [change, environment] of [
+    ["matching", tokenEnv(1)],
+    ["version", tokenEnv(2)],
+    ["version with incompatible input", tokenEnv(2, { rejectInput: true })],
+    ["component", tokenEnv(1, { componentId: "other/token" })],
+    ["key kind", tokenEnv(1, { customKey: false })],
+  ] as const) {
+    const db = openFile(path, environment);
+    try {
+      assert.deepEqual(ints(db, "SELECT n FROM g"), [1n]);
+      for (const sql of ["UPDATE t SET label = 'B'", "UPDATE g SET label = 'B'", "SELECT 'B'::d"]) {
+        assert.equal(codeOf(db, sql), change === "matching" ? null : "XX002", change + " " + sql);
+      }
+      if (change !== "matching") {
+        // Retyping keeps the old stored values, so cannot refresh the implementation.
+        wantCode(db, "ALTER TABLE g ALTER COLUMN n TYPE decimal", "XX002");
+        const r = db.integrityCheck("main", { level: "full", constraints: true });
+        assert.deepEqual(r.skipped, [
+          { object: "token_check", reason: "missing_host_function" },
+          { object: "u.label", reason: "missing_host_function" },
+        ]);
+      }
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test("full row revalidation refreshes a changed host argument type", () => {
+  for (const domain of [true, false]) {
+    const path = join(scratch, domain ? "token_domain.jed" : "token_check.jed");
+    createFile(
+      path,
+      tokenEnv(1),
+      domain
+        ? [
+            "CREATE DOMAIN d AS text",
+            "CREATE TABLE t (label d)",
+            "INSERT INTO t VALUES ('A')",
+            "ALTER DOMAIN d ADD CONSTRAINT c CHECK (token_ok('x'::token, VALUE)) NOT VALID",
+          ]
+        : [
+            "CREATE TABLE t (label text CHECK (token_ok('x'::token, label)), n integer)",
+            "INSERT INTO t VALUES ('A', 1)",
+          ],
+    );
+    const db = openFile(path, tokenEnv(2));
+    try {
+      const update = "UPDATE t SET label = 'B'";
+      wantCode(db, update, "XX002");
+      wantOK(
+        db,
+        domain
+          ? "ALTER DOMAIN d VALIDATE CONSTRAINT c"
+          : "ALTER TABLE t ALTER COLUMN n TYPE bigint",
+      );
+      wantOK(db, update);
+    } finally {
+      db.close();
+    }
+  }
+});
 
 // createGeneratedFile writes a file whose stored column g is geo_hash(a) under v1 (a * 10) and whose
 // domain small's check small_check is geo_hash(VALUE) < 100, holding the row (1, 3, 30, 4).

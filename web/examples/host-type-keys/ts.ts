@@ -8,10 +8,11 @@ const text = new TextDecoder();
 export function configure(builder: EnvironmentBuilder): void {
   // email keeps an address as written but compares it case-insensitively: its key is the address
   // lowercased, so jed compares, groups, sorts and indexes by the key while each value still prints
-  // as it was entered.
+  // as it was entered. Bump the type version if the key changes.
   builder.registerType({
     name: 'email',
     componentId: 'example.com/email',
+    version: 1,
     input: (address: string): Uint8Array => {
       if (!address.includes('@')) {
         throw new EngineError('invalid_text_representation', `invalid email: ${address}`);

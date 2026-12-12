@@ -225,19 +225,22 @@ func staleHostCall(node *rExpr, reg *hostRegistry, deps []hostFuncDep) string {
 // errStopWalk ends a walk early; staleHostCall discards it.
 var errStopWalk = errors.New("stop")
 
-// staleHostDep reports the first recorded dependency of deps whose function the registry no longer
-// registers at that signature, component identity and version ("" when every one is current). A
-// statement that keeps stored values computed under deps and re-records them (ALTER COLUMN … TYPE of
-// a stored generated column, builtin-registration.md §7 step 7a) checks it first, so re-recording
-// never stamps stale values as current.
-func staleHostDep(reg *hostRegistry, deps []hostFuncDep) string {
+// staleHostDep names a changed function or one that uses a changed concrete type
+// ("" when all are current). Check before re-recording dependencies for stored
+// values that were not recomputed (builtin-registration.md §7 step 7a).
+// A missing or changed function takes priority over a type-only mismatch
+// in an index's integrity report (integrity-check.md §3.5).
+func staleHostDep(reg *hostRegistry, deps []hostFuncDep) (name string, typeOnly bool) {
 	for _, dep := range deps {
 		id, ok := reg.resolveDep(dep)
 		if !ok || !hostDepMatches(reg.function(id), []hostFuncDep{dep}) {
-			return dep.Name
+			return dep.Name, false
+		}
+		if name == "" && dep.hasChangedType(reg.function(id)) {
+			name = dep.Name
 		}
 	}
-	return ""
+	return name, name != ""
 }
 
 // hostDepMatches reports whether a resolved host function's current registration matches one of deps
@@ -2328,7 +2331,7 @@ func (db *engine) resolveIndexWithParams(table *catTable, def indexDef, ptypes *
 	var bindings *hostRegistry
 	if len(def.HostDeps) > 0 || def.Predicate != nil || slices.ContainsFunc(def.Keys, func(k indexKey) bool { return k.Expr != nil }) {
 		var err error
-		bindings, err = db.hostRegistry().storedBindings(def.HostDeps)
+		bindings, err = db.hostRegistry().storedBindings(def.HostDeps, false)
 		if err != nil {
 			return resolvedIndex{}, err
 		}
@@ -5445,7 +5448,7 @@ func (db *engine) readmitIndexDef(table *catTable, old *indexDef, reindex bool) 
 	if reindex {
 		// Refresh implementations without substituting a different overload.
 		var err error
-		bindings, err = db.hostRegistry().storedBindings(old.HostDeps)
+		bindings, err = db.hostRegistry().storedBindings(old.HostDeps, true)
 		if err != nil {
 			return indexDef{}, err
 		}

@@ -229,7 +229,7 @@ func (c *domainPlanCache) clear() { c.entries = nil }
 // applied: every host call must match a dependency recorded with the check, else XX002
 // (builtin-registration.md §7 step 7a). Its volatility and cacheability flow into params.
 func (db *engine) compileDomainCheck(d *domainType, c *domainCheck, params *paramTypes) (*rExpr, error) {
-	node, err := db.resolveDomainCheck(d, c, params)
+	node, err := db.resolveDomainCheck(d, c, params, false)
 	if err != nil {
 		return nil, err
 	}
@@ -241,9 +241,9 @@ func (db *engine) compileDomainCheck(d *domainType, c *domainCheck, params *para
 	return node, nil
 }
 
-// resolveDomainCheck resolves one domain check expression against its domain's value scope, with no
-// dependency verification (compileDomainCheck's, and validateDomainCheckRows' before it re-records).
-func (db *engine) resolveDomainCheck(d *domainType, c *domainCheck, params *paramTypes) (*rExpr, error) {
+// resolveDomainCheck binds one domain check in its domain's value scope. Only
+// validation over every stored value can refresh the recorded type identities.
+func (db *engine) resolveDomainCheck(d *domainType, c *domainCheck, params *paramTypes, refresh bool) (*rExpr, error) {
 	if c.Unparsed {
 		return nil, unparsableError(fmt.Sprintf("check constraint %q of domain %q", c.Name, d.Name))
 	}
@@ -256,9 +256,11 @@ func (db *engine) resolveDomainCheck(d *domainType, c *domainCheck, params *para
 	}
 	table := domainValueTable(d, db.readSnap().defaultCollation)
 	s := singleScope(db, table)
-	if err := s.bindStored(c.HostDeps); err != nil {
+	bindings, err := db.hostRegistry().storedBindings(c.HostDeps, refresh)
+	if err != nil {
 		return nil, err
 	}
+	s.bindings = bindings
 	sub := &paramTypes{}
 	db.domainPlanDepth++
 	node, _, err := resolve(s, c.Expr, nil, &aggCtx{collecting: false}, sub)

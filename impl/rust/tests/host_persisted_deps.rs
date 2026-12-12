@@ -7,7 +7,10 @@
 
 use jed::integrity_kinds as kinds;
 use jed::value::Value;
-use jed::{Database, Environment, HostFunction, IntegrityCheckOptions, IntegrityLevel};
+use jed::{
+    Database, Environment, HostFunction, HostType, IntegrityCheckOptions, IntegrityLevel,
+    Volatility,
+};
 
 use super::host_functions::{
     create_file, db_with_ext, geo_hash, geo_hash_coarse, ids, one, open_file, registry, remove_db,
@@ -41,6 +44,212 @@ fn ints(db: &mut Database, sql: &str) -> Vec<i64> {
             other => panic!("{sql:?}: {other:?} is not an integer"),
         })
         .collect()
+}
+
+/// Version 2 changes the key. Version 3 also rejects an old literal.
+/// The function implementations are fixed.
+fn label_env(version: u32) -> Environment {
+    let ty = HostType::new(
+        "label",
+        "test/label",
+        move |s| {
+            if version == 3 && s == "yes" {
+                return Err(jed::EngineError::new(
+                    jed::SqlState::InvalidTextRepresentation,
+                    "invalid label",
+                ));
+            }
+            Ok(s.as_bytes().to_vec())
+        },
+        |b| String::from_utf8_lossy(b).into_owned(),
+    )
+    .with_version(version)
+    .with_key(move |b| {
+        if version == 1 {
+            b.to_ascii_lowercase()
+        } else {
+            b.to_vec()
+        }
+    });
+    let make = HostFunction::new(
+        "make_label",
+        vec!["text"],
+        "label",
+        Box::new(|_, args: &[Value]| {
+            let Value::Text(s) = &args[0] else {
+                unreachable!()
+            };
+            Ok(Value::host("label", s.as_bytes()))
+        }),
+    );
+    let accepts = HostFunction::new(
+        "label_accepts",
+        vec!["label", "text"],
+        "bool",
+        Box::new(|_, args: &[Value]| {
+            let Value::Text(s) = &args[1] else {
+                unreachable!()
+            };
+            Ok(Value::Bool(args[0].host_body() == Some(s.as_bytes())))
+        }),
+    );
+    let matches = HostFunction::new(
+        "matches_label",
+        vec!["anyelement", "label"],
+        "bool",
+        Box::new(|_, args: &[Value]| {
+            Ok(Value::Bool(
+                args[1].host_body() == Some(args[0].render().as_bytes()),
+            ))
+        }),
+    );
+    let mut b = Environment::builder().register_type(ty).unwrap();
+    for f in [make, accepts, matches] {
+        b = b
+            .register_function(
+                f.volatility(Volatility::Immutable)
+                    .component_id("test/functions")
+                    .semantic_version(1),
+            )
+            .unwrap();
+    }
+    b.build()
+}
+
+fn skipped(db: &Database) -> Vec<(String, &'static str)> {
+    let report = db
+        .integrity_check(
+            "main",
+            &IntegrityCheckOptions {
+                level: IntegrityLevel::Full,
+                max_findings: 0,
+                constraints: true,
+                cancel: None,
+            },
+        )
+        .unwrap();
+    assert!(report.ok(), "{:?}", report.findings);
+    report
+        .skipped
+        .into_iter()
+        .map(|s| (s.object, s.reason))
+        .collect()
+}
+
+#[test]
+fn index_result_type_version() {
+    // No column uses label. Only the index function's concrete result pins it.
+    let path = tmp("hostfunc_result_type.jed");
+    create_file(
+        &path,
+        label_env(1),
+        &[
+            "CREATE TABLE t (id i32 PRIMARY KEY, s text)",
+            "INSERT INTO t VALUES (1, 'A')",
+            "CREATE UNIQUE INDEX labels ON t (make_label(s))",
+        ],
+    );
+    let mut db = open_file(&path, label_env(1));
+    want_host_code(&mut db, "INSERT INTO t VALUES (2, 'a')", "23505");
+    drop(db);
+    let mut db = open_file(&path, label_env(2));
+    want_host_ok(&mut db, "CREATE TABLE unrelated (id i32 PRIMARY KEY)");
+    assert_eq!(ints(&mut db, "SELECT id FROM t WHERE s = 'A'"), [1]);
+    // Full integrity with constraints checks both index agreement and uniqueness.
+    let skip = ("labels".to_string(), kinds::SKIP_MISSING_HOST_TYPE);
+    assert_eq!(skipped(&db), [skip.clone(), skip]);
+    want_host_code(&mut db, "UPDATE t SET s = 'B'", "XX002");
+    want_host_ok(&mut db, "REINDEX INDEX labels");
+    want_host_ok(&mut db, "INSERT INTO t VALUES (2, 'a')");
+    drop(db);
+    let mut db = open_file(&path, label_env(2));
+    assert!(skipped(&db).is_empty());
+    want_host_ok(&mut db, "UPDATE t SET s = 'B' WHERE id = 1");
+    want_host_code(&mut db, "UPDATE t SET s = 'a' WHERE id = 1", "23505");
+    drop(db);
+    remove_db(&path);
+}
+
+#[test]
+fn concrete_argument_type_version() {
+    // A typed literal supplies the only use of label. No result or column has this type.
+    let path = tmp("hostfunc_argument_type.jed");
+    create_file(
+        &path,
+        label_env(1),
+        &[
+            "CREATE TABLE checked (s text CHECK (label_accepts('yes'::label, s)))",
+            "CREATE DOMAIN allowed AS text CHECK (label_accepts('yes'::label, VALUE))",
+            "CREATE TABLE uses_domain (v allowed)",
+            "INSERT INTO checked VALUES ('yes')",
+            "INSERT INTO uses_domain VALUES ('yes')",
+            // A generic slot next to a concrete one. Only the latter carries an identity.
+            "CREATE TABLE derived (s text, ok bool GENERATED ALWAYS AS (matches_label(s, 'yes'::label)) STORED)",
+            "INSERT INTO derived (s) VALUES ('yes')",
+        ],
+    );
+    // Detect a changed slot before resolution tries to convert the stored literal.
+    let mut db = open_file(&path, label_env(3));
+    let err = db
+        .query_outcome("INSERT INTO checked VALUES ('yes')", &[])
+        .unwrap_err();
+    assert_eq!(err.code(), "XX002");
+    assert_eq!(
+        err.message,
+        "stored function type no longer matches the file: label_accepts"
+    );
+    drop(db);
+    let mut db = open_file(&path, label_env(2));
+    let skips = skipped(&db);
+    assert_eq!(skips.len(), 2, "{skips:?}");
+    assert!(
+        skips
+            .iter()
+            .all(|(_, reason)| *reason == kinds::SKIP_MISSING_HOST_FUNCTION)
+    );
+    want_host_code(&mut db, "INSERT INTO checked VALUES ('yes')", "XX002");
+    want_host_code(&mut db, "SELECT 'yes'::allowed", "XX002");
+    assert_eq!(ints(&mut db, "SELECT count(*) FROM derived WHERE ok"), [1]);
+    want_host_code(&mut db, "UPDATE derived SET s = 'no'", "XX002");
+    want_host_code(
+        &mut db,
+        "ALTER TABLE derived ALTER COLUMN ok TYPE text",
+        "XX002",
+    );
+    drop(db);
+    let mut db = open_file(&path, label_env(1));
+    want_host_ok(&mut db, "INSERT INTO checked VALUES ('yes')");
+    want_host_ok(&mut db, "SELECT 'yes'::allowed");
+    want_host_ok(&mut db, "UPDATE derived SET s = 'no'");
+    drop(db);
+    remove_db(&path);
+}
+
+#[test]
+fn validate_domain_refreshes_argument_type() {
+    let path = tmp("hostfunc_domain_type.jed");
+    create_file(
+        &path,
+        label_env(1),
+        &[
+            "CREATE DOMAIN allowed AS text",
+            "CREATE TABLE t (v allowed)",
+            "INSERT INTO t VALUES ('yes')",
+            "ALTER DOMAIN allowed ADD CONSTRAINT permitted CHECK (label_accepts('yes'::label, VALUE)) NOT VALID",
+        ],
+    );
+    let mut db = open_file(&path, label_env(2));
+    want_host_code(&mut db, "INSERT INTO t VALUES ('yes')", "XX002");
+    want_host_ok(
+        &mut db,
+        "ALTER DOMAIN allowed VALIDATE CONSTRAINT permitted",
+    );
+    drop(db);
+    let mut db = open_file(&path, label_env(2));
+    want_host_ok(&mut db, "INSERT INTO t VALUES ('yes')");
+    want_host_code(&mut db, "INSERT INTO t VALUES ('no')", "23514");
+    drop(db);
+    remove_db(&path);
 }
 
 #[test]

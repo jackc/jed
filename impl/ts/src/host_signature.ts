@@ -71,6 +71,7 @@ import { rangeByName, rangeElemOf, rangeElemResolved } from "./range.ts";
 import { adoptUnknownArg, bpcharToText, resolve } from "./resolve.ts";
 import { type ParamTypes, resolvedTypeOf, rtName, type Scope } from "./scope.ts";
 import { overflow } from "./store.ts";
+import { sameStoredType } from "./type_directory.ts";
 import { ALL_SCALAR_TYPES, inRange, type ScalarType } from "./types.ts";
 import type { Value } from "./value.ts";
 
@@ -519,6 +520,19 @@ export function depSigMatches(d: HostFuncDep, f: HostFuncEntry): boolean {
     if (want === "" && !sigEqual(d.argTypes[i]!, f.argTypes[i]!)) return false;
   }
   return true;
+}
+
+// depSigMatches selects by name and slot spelling. Verify the directory identities
+// of its concrete host types separately. A change of result name is a function
+// mismatch, checked by depImplementationMatches.
+export function depTypesMatch(d: HostFuncDep, f: HostFuncEntry): boolean {
+  for (let i = 0; i < d.argTypes.length; i++) {
+    const arg = d.argTypes[i]!;
+    if (sigIsHost(arg) && !sameStoredType(arg, f.argTypes[i]!)) return false;
+  }
+  return (
+    !sigIsHost(d.result) || !sigEqual(d.result, f.result) || sameStoredType(d.result, f.result)
+  );
 }
 
 // A signature selects the overload, while these fields verify the implementation used to

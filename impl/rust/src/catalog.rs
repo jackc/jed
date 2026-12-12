@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::ast::Expr;
 pub use crate::enum_type::{EnumLabel, EnumType};
+use crate::host_type::SigType;
 use crate::types::{DecimalTypmod, ScalarType, TemporalTypmod, Type};
 use crate::value::Value;
 
@@ -306,7 +307,7 @@ pub(crate) const CAST_ROLE: &str = "::";
 /// One entry per distinct overload, sorted by name, argument type names and origin.
 /// The signature and roles restrict resolution. The component or kernel and version
 /// let a reader detect when the implementation of the selected overload changed.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Eq, Debug)]
 pub struct HostFuncDep {
     /// SQL definition (kernel identity) or a registration (component identity).
     pub file: bool,
@@ -317,17 +318,42 @@ pub struct HostFuncDep {
     /// The exact scalar argument signature — with `name`, identifies which overload this dependency
     /// pins.
     /// A host-type argument is persisted with its type's identity (host-types.md §8).
-    pub arg_types: Vec<crate::host_type::SigType>,
+    pub arg_types: Vec<SigType>,
     /// SQL definitions store every declared type by spelling. Host registrations
     /// spell only generic slots, leaving concrete scalar slots empty (format v85).
     pub arg_spellings: Vec<String>,
     /// The declared result type or its code-27 spelling.
-    pub result: crate::host_type::SigType,
+    pub result: SigType,
     /// The SQL result type or a generic host result rule, empty for a concrete scalar.
     pub result_spelling: String,
     /// The host component ID or SQL kernel name and its semantic version.
     pub component_id: String,
     pub semantic_version: u32,
+}
+
+// A rebuild can change only a signature's type directory entry. Catalog change detection
+// must compare the recorded identities even though overload resolution compares names.
+impl PartialEq for HostFuncDep {
+    fn eq(&self, other: &Self) -> bool {
+        let same_type = |a: &SigType, b: &SigType| match (a, b) {
+            (SigType::Host(x), SigType::Host(y)) => x == y,
+            _ => a == b,
+        };
+        self.file == other.file
+            && self.roles == other.roles
+            && self.name == other.name
+            && self.arg_spellings == other.arg_spellings
+            && self.arg_types.len() == other.arg_types.len()
+            && self
+                .arg_types
+                .iter()
+                .zip(&other.arg_types)
+                .all(|(a, b)| same_type(a, b))
+            && self.result_spelling == other.result_spelling
+            && same_type(&self.result, &other.result)
+            && self.component_id == other.component_id
+            && self.semantic_version == other.semantic_version
+    }
 }
 
 /// One GiST key column's host opclass dependency (builtin-registration.md §7 step 7c, D5): a host

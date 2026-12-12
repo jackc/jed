@@ -217,7 +217,7 @@ func (k *integrityChecker) reachesStaleDomainCheck(col *catColumn) bool {
 	for name, d := range k.snap.domains {
 		for i := range d.Checks {
 			direct := col.Domain != nil && !col.Domain.Element && k.snap.domainReaches(col.Domain.Name, name)
-			if staleHostDep(reg, d.Checks[i].HostDeps) != "" &&
+			if fn, _ := staleHostDep(reg, d.Checks[i].HostDeps); fn != "" &&
 				(direct || k.snap.declContainsDomain(col.Type, col.Domain, name, 0)) {
 				return true
 			}
@@ -355,7 +355,7 @@ func (k *integrityChecker) resolveCheck(table *catTable, c *checkConstraint) (*r
 	}
 	reg := k.engine().hostRegistry()
 	s := singleScope(k.engine(), table)
-	if s.bindStored(c.HostDeps) != nil || staleHostDep(reg, c.HostDeps) != "" {
+	if name, _ := staleHostDep(reg, c.HostDeps); name != "" || s.bindStored(c.HostDeps) != nil {
 		return nil, IntegritySkipMissingHostFunction, nil
 	}
 	node, _, err := resolve(s, c.Expr, nil, &aggCtx{collecting: false}, &paramTypes{})
