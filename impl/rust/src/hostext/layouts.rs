@@ -1723,9 +1723,60 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     b = b.register_operator(
         HostOperator::new("~%", "band_volatile", "i64", "band64").commutator("~="),
     )?;
+    let lt_args = ["band64", "band64"];
+    b = b.register_function(
+        HostFunction::engine_kernel("band_lt", lt_args.to_vec(), "boolean", "integer_lt")
+            .component_id(component_of("band_lt", &lt_args)),
+    )?;
+    let near_args = ["band64", "band64", "f64"];
+    b = b.register_function(
+        HostFunction::new(
+            "band_near",
+            near_args.to_vec(),
+            "boolean",
+            Box::new(|_, args| {
+                let a = args[0].as_host_int().unwrap() as f64;
+                let b = args[1].as_host_int().unwrap() as f64;
+                let Value::Float64(r) = args[2] else {
+                    unreachable!("band_near scalar requires f64")
+                };
+                Ok(Value::Bool((a - b).abs() <= r))
+            }),
+        )
+        .volatility(Volatility::Immutable)
+        .traps(false)
+        .component_id(component_of("band_near", &near_args)),
+    )?;
     b = b.register_gist_opclass(
         "band64",
         crate::HostGistOpclass {
+            predicate_bounds: vec![
+                crate::HostGistPredicate {
+                    name: "band_near".into(),
+                    args: near_args.map(String::from).to_vec(),
+                    indexed_args: vec![0, 1],
+                    prepare: std::sync::Arc::new(|_, args| {
+                        let q = args[0].as_host_int().unwrap() as f64;
+                        let Value::Float64(r) = args[1] else {
+                            unreachable!("band_near probe requires f64")
+                        };
+                        // Deliberately lossy by one unit to exercise the exact recheck.
+                        Some(Box::new(move |bound| {
+                            band_key(&bound[..8]) as f64 - q <= r + 1.0
+                                && q - band_key(&bound[8..]) as f64 <= r + 1.0
+                        }))
+                    }),
+                },
+                crate::HostGistPredicate {
+                    name: "band_lt".into(),
+                    args: lt_args.map(String::from).to_vec(),
+                    indexed_args: vec![0],
+                    prepare: std::sync::Arc::new(|_, args| {
+                        let q = args[0].as_host_int().unwrap();
+                        Some(Box::new(move |bound| band_key(&bound[..8]) < q))
+                    }),
+                },
+            ],
             name: "band_ops".to_string(),
             // `=` is the type's own equality (builtin-registration.md §7 step 7d), so `b = q` and
             // EXCLUDE … (b WITH =) take the opclass.
@@ -1769,6 +1820,7 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     b.register_named_gist_opclass(
         "band64",
         crate::HostGistOpclass {
+            predicate_bounds: Vec::new(),
             name: "band_eq_ops".to_string(),
             operators: vec![crate::HostGistOperator {
                 symbol: "=".to_string(),

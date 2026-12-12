@@ -1268,6 +1268,25 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 	if err := b.RegisterOperator(jed.NewHostOperator("~%", "band_volatile", "i64", "band64").WithCommutator("~=")); err != nil {
 		return err
 	}
+	nearArgs := []string{"band64", "band64", "f64"}
+	near := jed.NewHostFunction("band_near", nearArgs, "boolean",
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			a, _ := args[0].HostInt()
+			c, _ := args[1].HostInt()
+			var radius float64
+			_ = args[2].Scan(&radius)
+			return jed.BoolValue(math.Abs(float64(a)-float64(c)) <= radius), nil
+		}).WithVolatility(jed.VolatilityImmutable).WithTraps(false).
+		WithComponentID(componentOf("band_near", nearArgs))
+	if err := b.RegisterFunction(near); err != nil {
+		return err
+	}
+	ltArgs := []string{"band64", "band64"}
+	lt := jed.NewEngineKernelFunction("band_lt", ltArgs, "boolean", "integer_lt").
+		WithComponentID(componentOf("band_lt", ltArgs))
+	if err := b.RegisterFunction(lt); err != nil {
+		return err
+	}
 	if err := b.RegisterGistOpclass("band64", &jed.HostGistOpclass{
 		Name: "band_ops",
 		// `=` is the type's own equality (builtin-registration.md §7 step 7d), so `b = q` and
@@ -1277,6 +1296,27 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 			{Symbol: "~#", Right: "i64"},
 			{Symbol: "=", Right: "band64"},
 		},
+		PredicateBounds: []jed.HostGistPredicate{{
+			Name: "band_near", Args: nearArgs, IndexedArgs: []int{0, 1},
+			Prepare: func(_ int, args []jed.Value) func([]byte) bool {
+				v, _ := args[0].HostInt()
+				q := float64(v)
+				var radius float64
+				if args[1].Kind() != jed.ValFloat64 || args[1].Scan(&radius) != nil {
+					return func([]byte) bool { return false }
+				}
+				// Admit one extra unit on either side to exercise exact rechecks.
+				return func(bound []byte) bool {
+					return float64(bandKey(bound[:8]))-q <= radius+1 && q-float64(bandKey(bound[8:])) <= radius+1
+				}
+			},
+		}, {
+			Name: "band_lt", Args: ltArgs, IndexedArgs: []int{0},
+			Prepare: func(_ int, args []jed.Value) func([]byte) bool {
+				q, _ := args[0].HostInt()
+				return func(bound []byte) bool { return bandKey(bound[:8]) < q }
+			},
+		}},
 		// A leaf's bound is [v, v]: its key twice.
 		LeafKey: func(key []byte) []byte { return append(append([]byte(nil), key...), key...) },
 		Union: func(a, c []byte) []byte {

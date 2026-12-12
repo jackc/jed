@@ -10,6 +10,7 @@
 //! (code 25) is new. A host value carries its registered type, so it renders itself through the
 //! type's output.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::decimal::Decimal;
@@ -909,6 +910,26 @@ pub struct HostGistOperator {
     pub right: String,
 }
 
+/// A pure, possibly lossy bound test for a single probe. It must keep every subtree
+/// or leaf where the predicate could match or raise an error.
+pub type HostGistTest = Box<dyn Fn(&[u8]) -> bool>;
+
+/// Prepare a [`HostGistTest`] for the indexed argument position and the remaining,
+/// non-NULL values in declaration order. Return `None` to admit all candidates.
+pub type HostGistPrepare = Arc<dyn Fn(usize, &[Value]) -> Option<HostGistTest> + Send + Sync>;
+
+/// One strict immutable boolean function accelerated by a [`HostGistOpclass`]
+/// (spec/design/host-types.md §7.2.1). Every candidate is rechecked with the scalar call.
+#[derive(Clone)]
+pub struct HostGistPredicate {
+    pub name: String,
+    /// The complete concrete argument signature.
+    pub args: Vec<String>,
+    /// Zero-based positions that may match the index key.
+    pub indexed_args: Vec<usize>,
+    pub prepare: HostGistPrepare,
+}
+
 /// A GiST operator class for a host type (spec/design/host-types.md §7). The index stores a bound
 /// for every row (`leaf_key` of its body) and, for every subtree, a bound covering its rows
 /// (`union`). A query `col SYMBOL q` descends only into subtrees whose bound is `consistent` with
@@ -919,6 +940,8 @@ pub struct HostGistOpclass {
     pub name: String,
     /// The operators the index can accelerate.
     pub operators: Vec<HostGistOperator>,
+    /// Predicate overloads the index can accelerate.
+    pub predicate_bounds: Vec<HostGistPredicate>,
     /// The bound of one value. `None` means the body itself.
     pub leaf_key: Option<HostGistLeafKey>,
     /// A bound covering both bounds. Required.
@@ -1674,6 +1697,8 @@ pub struct HostGistEntry {
     pub(crate) component_id: String,
     pub(crate) version: u32,
     pub(crate) ops: Vec<(String, SigType)>,
+    /// Frozen function id and indexed argument position. Never persisted.
+    pub(crate) predicates: BTreeMap<(usize, usize), HostGistPrepare>,
     pub(crate) leaf_key: Option<HostGistLeafKey>,
     pub(crate) union: HostGistUnion,
     pub(crate) consistent: Option<HostGistConsistent>,
@@ -1780,6 +1805,7 @@ pub(crate) fn missing_host_gist() -> Arc<HostGistEntry> {
                 component_id: String::new(),
                 version: 0,
                 ops: Vec::new(),
+                predicates: BTreeMap::new(),
                 leaf_key: None,
                 union: Arc::new(|_: &[u8], _: &[u8]| Vec::new()),
                 consistent: None,
@@ -4550,6 +4576,7 @@ impl HostTypeRegistry {
         type_name: &str,
         op: HostGistOpclass,
         named: bool,
+        functions: &[Arc<crate::extension::HostFunction>],
     ) -> Result<()> {
         let Some(pos) = self.types.iter().position(|e| e.name == type_name) else {
             if self.builtins.iter().any(|e| e.name == type_name) {
@@ -4658,6 +4685,58 @@ impl HostTypeRegistry {
             }
             ops.push((o.symbol.clone(), right));
         }
+        let mut predicates = BTreeMap::new();
+        for p in op.predicate_bounds {
+            let args = p
+                .args
+                .iter()
+                .map(|name| self.sig_type(name))
+                .collect::<Result<Vec<_>>>()?;
+            let Some((id, f)) = functions.iter().enumerate().find(|(_, f)| {
+                f.name == p.name && f.scalar() && f.generic.is_none() && f.signature_matches(&args)
+            }) else {
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!(
+                        "GiST predicate function does not exist: {}({})",
+                        p.name,
+                        p.args.join(", ")
+                    ),
+                ));
+            };
+            if f.component != e.component {
+                return Err(EngineError::new(
+                    SqlState::InsufficientPrivilege,
+                    "GiST predicate must belong to the indexed type's component",
+                ));
+            }
+            if !f.strict
+                || f.variadic
+                || f.volatility != crate::extension::Volatility::Immutable
+                || f.result != SigType::Scalar(ScalarType::Bool)
+            {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    "GiST predicate must be a strict immutable boolean function",
+                ));
+            }
+            if p.indexed_args.is_empty() {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    "GiST predicate requires an indexed argument",
+                ));
+            }
+            for pos in p.indexed_args {
+                if args.get(pos).and_then(SigType::host_name) != Some(type_name)
+                    || predicates.insert((id, pos), p.prepare.clone()).is_some()
+                {
+                    return Err(EngineError::new(
+                        SqlState::InvalidParameterValue,
+                        "invalid or repeated GiST predicate key position",
+                    ));
+                }
+            }
+        }
         let mut copy = e.copy();
         let component_id = if op.component_id.is_empty() {
             e.component_id.clone()
@@ -4674,6 +4753,7 @@ impl HostTypeRegistry {
             component_id,
             version,
             ops,
+            predicates,
             leaf_key: op.leaf_key,
             union,
             consistent: Some(consistent),
@@ -6001,6 +6081,7 @@ mod tests {
         );
         assert_eq!(reg(HostType::new_codec("isodate", "", "date_io")), "22023");
         let op = HostGistOpclass {
+            predicate_bounds: Vec::new(),
             component_id: String::new(),
             version: 0,
             name: "u".into(),
@@ -6009,10 +6090,7 @@ mod tests {
             union: None,
             consistent: None,
         };
-        assert_eq!(
-            code(r.hosts.register_gist_opclass("uuid", op, false)),
-            "42501"
-        );
+        assert_eq!(code(r.register_gist_opclass("uuid", op, false)), "42501");
         r.hosts
             .register_type(HostType::new_codec("isodate", "test/x", "date_io"))
             .unwrap();

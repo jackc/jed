@@ -20,12 +20,19 @@ func main() {
 	if err := inet.Register(builder); err != nil {
 		log.Fatal(err)
 	}
-	// Add an equality class in the type owner's component. Each leaf holds
+	// Support equality and inet_same_family in the type owner's component. Each leaf holds
 	// the address body. A subtree keeps the common prefix of its addresses.
 	if err := builder.Component(inet.ComponentID, func(b *jed.EnvironmentBuilder) error {
 		return b.RegisterNamedGistOpclass("inet", &jed.HostGistOpclass{
 			Name:      "gateway_eq_ops",
 			Operators: []jed.HostGistOperator{{Symbol: "=", Right: "inet"}},
+			PredicateBounds: []jed.HostGistPredicate{{
+				Name: "inet_same_family", Args: []string{"inet", "inet"}, IndexedArgs: []int{0, 1},
+				Prepare: func(_ int, args []jed.Value) func([]byte) bool {
+					family := args[0].HostBody()[0]
+					return func(bound []byte) bool { return len(bound) == 0 || bound[0] == family }
+				},
+			}},
 			Union: func(a, b []byte) []byte {
 				i := 0
 				for i < len(a) && i < len(b) && a[i] == b[i] {

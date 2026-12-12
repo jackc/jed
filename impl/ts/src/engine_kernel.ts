@@ -1358,6 +1358,8 @@ export interface KernelBinding {
   // The host function's id in the frozen registry: a persisted expression records it as a
   // dependency, and the index, CHECK and generation-expression rules read its declarations.
   readonly fn: number;
+  // The bound signature for this call, including a generic registration's resolved slots.
+  readonly argTypes: readonly HostSig[];
   // The call's spelling — the function name, or an operator's symbol when op — which EXPLAIN renders
   // as it renders a callback's call.
   readonly label: string;
@@ -1418,19 +1420,11 @@ export function kernelRangeError(k: KernelBinding, err: unknown): unknown {
 // kernelArgs is a kernel-bound node's arguments in call order: an operator node's operands, a unary
 // node's (or an integer conversion's cast node's) operand, a function node's arguments.
 export function kernelArgs(e: RExpr): RExpr[] {
-  switch (e.kind) {
-    case "arith":
-      return [e.lhs, e.rhs];
-    case "neg":
-    case "cast":
-      return [e.operand];
-    case "casing":
-      return [e.arg];
-    case "scalarFunc":
-      return e.args;
-    default:
-      return [];
-  }
+  if ("args" in e) return e.args;
+  if ("rhs" in e) return [e.lhs, e.rhs];
+  if ("operand" in e) return [e.operand];
+  if (e.kind === "casing") return [e.arg];
+  return [];
 }
 
 // The facts a registration naming an engine kernel resolves to: always the kernel's.

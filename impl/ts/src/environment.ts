@@ -617,7 +617,13 @@ export class EnvironmentBuilder {
   // type another component (or jed) registered, 42710 when the type already has one, 42602 for an empty name, 22023
   // for a missing union or consistent, 42883 for an operator that is not registered.
   registerGistOpclass(typeName: string, spec: HostGistOpclassSpec): this {
-    registerHostGistOpclass(this.contents.hosts, this.scope, typeName, spec);
+    registerHostGistOpclass(
+      this.contents.hosts,
+      this.contents.functions,
+      this.scope,
+      typeName,
+      spec,
+    );
     this.noteComponent();
     return this;
   }
@@ -625,7 +631,14 @@ export class EnvironmentBuilder {
   // Add a GiST class selected by name in CREATE INDEX or EXCLUDE. The owner must register
   // the default first (42704). Class names are unique per type (42710).
   registerNamedGistOpclass(typeName: string, spec: HostGistOpclassSpec): this {
-    registerHostGistOpclass(this.contents.hosts, this.scope, typeName, spec, true);
+    registerHostGistOpclass(
+      this.contents.hosts,
+      this.contents.functions,
+      this.scope,
+      typeName,
+      spec,
+      true,
+    );
     this.noteComponent();
     return this;
   }

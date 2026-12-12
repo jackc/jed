@@ -29,7 +29,9 @@ workers = {
 warmup, samples = workload.values_at("warmup", "samples")
 rounds = warmup + samples
 lanes = %w[gist_open gist_open_probe gist_unrelated_commit gist_reopen_after_commit gist_edit gist_insert gist_delete]
-sql = workload.values_at("probe", "unrelated", "edit", "check", "insert", "delete") + workload.fetch("setup")
+probe = ENV["JED_GIST_FALLBACK"] == "1" ? "fallback_probe" : "probe"
+sql = [workload.fetch(probe), *workload.values_at("unrelated", "edit", "check", "insert", "delete"),
+       workload.fetch("extension", ""), *workload.fetch("setup")]
 fingerprint = Digest::SHA256.file(source).hexdigest
 image = nil
 Dir.mktmpdir("jed-gist-") do |tmp|

@@ -10,12 +10,24 @@ export function configure(builder: EnvironmentBuilder): void {
   // host-type API (registerType, registerFunction, registerCast, registerOperator,
   // registerGistOpclass), so it doubles as a template for your own types.
   registerInet(builder);
-  // Add an equality class in the type owner's component. Each leaf holds
+  // Support equality and inet_same_family in the type owner's component. Each leaf holds
   // the address body. A subtree keeps the common prefix of its addresses.
   builder.component(INET_COMPONENT_ID, (b) => {
     b.registerNamedGistOpclass('inet', {
       name: 'gateway_eq_ops',
       operators: [{ symbol: '=', right: 'inet' }],
+      predicateBounds: [
+        {
+          name: 'inet_same_family',
+          args: ['inet', 'inet'],
+          indexedArgs: [0, 1],
+          prepare(_, [query]) {
+            if (query?.kind !== 'host' || !query.body) return null;
+            const family = query.body[0];
+            return (bound) => bound.length === 0 || bound[0] === family;
+          }
+        }
+      ],
       union(a, b) {
         let i = 0;
         while (i < a.length && i < b.length && a[i] === b[i]) i++;

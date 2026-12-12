@@ -31,6 +31,7 @@ import {
   type RExpr,
   type KeyMatch,
   gistKeyMatches,
+  estimatorLiteral,
   type ResolvedType,
   resolveCoercedHostCall,
   resolveHostLiteralCall,
@@ -46,6 +47,7 @@ import { castAppliesIn, lookupPreloadedCast } from "./cast_registry.ts";
 import {
   type HostCastEntry,
   type HostGistEntry,
+  type HostGistPredicate,
   type HostSig,
   type HostTypeEntry,
   type HostValue,
@@ -135,6 +137,7 @@ import { castTrapClass, hostTrapClass, nonTrapping } from "./trap_class.ts";
 import {
   classCarrier,
   ENGINE_KERNEL_BINDERS,
+  kernelArgs,
   type KernelBinding,
   kregOf,
 } from "./engine_kernel.ts";
@@ -259,7 +262,7 @@ export function genericHostCallNode(
     // A generic function naming an engine kernel (family slots, builtin-registration.md §7 step 6c
     // item 3) is the built-in node running the kernel at the call's types.
     const sig = sigOfResolved(result) ?? NO_SIG;
-    return engineKernelNode(fn, id, label, args, argTypes, sig, false);
+    return engineKernelNode(fn, id, label, args, argTypes, sig, false, argSigs);
   }
   return {
     node: {
@@ -307,6 +310,7 @@ function engineKernelNode(
   tys: readonly ResolvedType[],
   result: HostSig,
   op: boolean,
+  argSigs: readonly HostSig[] = fn.argTypes,
 ): { node: RExpr; type: ResolvedType } {
   const k = fn.ekernel!;
   // The kernel computes at its result type: a built-in one, or a host type's class carrier.
@@ -334,6 +338,7 @@ function engineKernelNode(
   });
   const kreg: KernelBinding = {
     fn: id,
+    argTypes: argSigs,
     label,
     op,
     hostResult,
@@ -2467,7 +2472,9 @@ export function evalHostArrayCast(
 // Range overlap and containment on already typed ranges are total. Preserve
 // multicolumn host/range plans when both operands are safe.
 function gistConjunctSafe(e: RExpr): boolean {
-  if (e.kind === "and") return gistConjunctSafe(e.lhs) && gistConjunctSafe(e.rhs);
+  if (e.kind === "and" && kregOf(e) === undefined) {
+    return gistConjunctSafe(e.lhs) && gistConjunctSafe(e.rhs);
+  }
   if (
     e.kind === "rangeOp" &&
     (e.op === "overlaps" || e.op === "contains" || e.op === "containedBy")
@@ -2497,18 +2504,24 @@ function gistRangeOperandSafe(e: RExpr): boolean {
   }
 }
 
-// gistHostMatch finds the first WHERE AND-chain conjunct a host GiST opclass on key
-// accelerates (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type)
-// the opclass lists, with Q a constant; or `Q SYMBOL col` when the operator declares a commutator C
-// the opclass lists for Q's type, read as `col C Q` (builtin-registration.md §3.3 item 6). Returns
-// Q and the symbol the opclass serves.
+// The plan retains the strategy and resolved signature, never an evaluated probe.
+export type HostGistProbe =
+  | { symbol: string; type?: HostSig }
+  | { prepare: HostGistPredicate["prepare"]; indexedArg: number; types: HostSig[] };
+
+// Match a direct predicate call, the indexed type's equality, or a listed operator (possibly
+// commuted). The live expression supplies the query operands again on each execution.
 export function gistHostMatch(
   filter: RExpr | null,
   key: KeyMatch,
   g: HostGistEntry | null,
-): { query: RExpr; symbol: string } | null {
+): { query: RExpr; probe: HostGistProbe } | null {
   if (filter === null || g === null) return null;
-  if (filter.kind === "and") {
+  // A kernel registration may lower to an AND or a comparison. Match only the registered
+  // predicate, never an apparent conjunction or the type's own equality.
+  const reg = kregOf(filter);
+  if (reg?.op || reg?.def || reg?.castKernel) return null;
+  if (reg === undefined && filter.kind === "and") {
     // Either sibling can run on a row omitted by the probe, including a NULL key.
     if (gistConjunctSafe(filter.rhs)) {
       const match = gistHostMatch(filter.lhs, key, g);
@@ -2516,16 +2529,35 @@ export function gistHostMatch(
     }
     return gistConjunctSafe(filter.lhs) ? gistHostMatch(filter.rhs, key, g) : null;
   }
+  const call =
+    reg !== undefined
+      ? { id: reg.fn, args: kernelArgs(filter), argTypes: reg.argTypes }
+      : filter.kind === "hostFunc" && !filter.op
+        ? filter
+        : null;
+  if (call !== null) {
+    const positions = g.predicates.get(call.id);
+    if (!positions || call.args.length !== call.argTypes.length) return null;
+    for (const [i, arg] of call.args.entries()) {
+      const prepare = positions.get(i);
+      if (!prepare || !gistKeyMatches(key, arg)) continue;
+      const fields = call.args.filter((_, j) => j !== i);
+      if (!fields.every(estimatorLiteral)) continue;
+      const types = call.argTypes.filter((_, j) => j !== i);
+      return { query: { kind: "row", fields }, probe: { prepare, indexedArg: i, types } };
+    }
+    return null;
+  }
   // The type's own `=`, when the opclass lists it (builtin-registration.md §7 step 7d): a
   // comparison of the indexed operand with a constant of its type.
   if (filter.kind === "compare" && filter.op === "eq" && g.listsEqual()) {
     const l = filter.lhs;
     const r = filter.rhs;
     if (gistKeyMatches(key, l) && rexprIsConstant(r)) {
-      return { query: r, symbol: "=" };
+      return { query: r, probe: { symbol: "=" } };
     }
     if (gistKeyMatches(key, r) && rexprIsConstant(l)) {
-      return { query: l, symbol: "=" };
+      return { query: l, probe: { symbol: "=" } };
     }
     return null;
   }
@@ -2546,7 +2578,7 @@ export function gistHostMatch(
       rexprIsConstant(b) &&
       g.accelerates(filter.name, filter.argTypes[1]!)
     ) {
-      return { query: b, symbol: filter.name };
+      return { query: b, probe: { symbol: filter.name, type: filter.argTypes[1]! } };
     }
     // The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the opclass is
     // asked for it with Q's type as its right operand.
@@ -2558,7 +2590,7 @@ export function gistHostMatch(
       rexprIsConstant(a) &&
       g.accelerates(o.commutator, filter.argTypes[0]!)
     ) {
-      return { query: a, symbol: o.commutator };
+      return { query: a, probe: { symbol: o.commutator, type: filter.argTypes[0]! } };
     }
   }
   return null;

@@ -11,7 +11,7 @@
 > [../fileformat/format.md](../fileformat/format.md) (`format_version` 68).
 >
 > Status: **built** in all three cores. Capabilities `host.types`, `host.operators`,
-> `host.gist_opclass`, `host.named_gist_opclass`. Corpus `suites/types/host_inet.test`, `suites/types/host_inet_jed.test`,
+> `host.gist_opclass`, `host.named_gist_opclass`, `host.gist_predicates`. Corpus `suites/types/host_inet.test`, `suites/types/host_inet_jed.test`,
 > `suites/query/host_inet_gist.test`, `suites/query/host_inet_gist_jed.test`, the `layouts`
 > extension's `suites/types/host_layouts_jed.test` and `suites/types/host_named_gist_opclass_jed.test`.
 > The `gist_host` NoREC relation compares containment through `inet_ops` with a full scan
@@ -1023,6 +1023,7 @@ gist_opclass {
   name                                   -- e.g. "inet_ops"; accepted in CREATE INDEX (§7.3)
   operators: [(symbol, right_type)]      -- each a registered host operator (symbol, this type, right_type),
                                          -- or ("=", this type): the type's own equality (format v87)
+  predicate_bounds: [(name, args, indexed_args, prepare)]   -- optional (§7.2.1)
   leaf_key(body)            -> bytes     -- optional; the identity by default
   union(a: bytes, b: bytes) -> bytes     -- a bound covering both
   consistent(bound: bytes, symbol, query: Value) -> bool
@@ -1032,7 +1033,7 @@ gist_opclass {
 
 | | Go | Rust | TS |
 |---|---|---|---|
-| opclass | `HostGistOpclass{Name, Operators, LeafKey, Union, Consistent, ComponentID, Version}` | `HostGistOpclass { name, operators, leaf_key, union, consistent, component_id, version }` | `{ name, operators, leafKey?, union, consistent, componentId?, version? }` |
+| opclass | `HostGistOpclass{Name, Operators, PredicateBounds, LeafKey, Union, Consistent, ComponentID, Version}` | `HostGistOpclass { name, operators, predicate_bounds, leaf_key, union, consistent, component_id, version }` | `{ name, operators, predicateBounds?, leafKey?, union, consistent, componentId?, version? }` |
 | default | `EnvironmentBuilder.RegisterGistOpclass(typeName, op)` | `register_gist_opclass(type_name, op)` | `registerGistOpclass(typeName, op)` |
 | additional | `EnvironmentBuilder.RegisterNamedGistOpclass(typeName, op)` | `register_named_gist_opclass(type_name, op)` | `registerNamedGistOpclass(typeName, op)` |
 
@@ -1119,6 +1120,45 @@ of another component or version refuses writes, `XX002`, until `REINDEX`). A GiS
 ([cost.md §3](cost.md)); the scan charges the descent's `page_read` and `gist_descent`, and nothing
 for the host routines (§10). The estimator gives a host GiST bound the `matching` access class
 ([estimator.md §7](estimator.md)) — the class it gives a range `&&`.
+
+### 7.2.1 Function predicates
+
+An opclass can also supply **predicate bounds** (`host.gist_predicates`). Each entry
+names one concrete scalar overload and the zero-based positions allowed to match the
+indexed key. Supply the complete argument types in declaration order. A name alone never
+matches another overload. Match by registration even if the engine lowers the
+call to a kernel node. In particular, a registered comparison function is distinct
+from the type's own equality strategy. The entry belongs to the selected class, including on a
+functional key. This is a read strategy over existing bound bytes. It adds no operator,
+exclusion strategy or catalog dependency.
+
+| Go | Rust | TypeScript |
+|---|---|---|
+| `PredicateBounds []HostGistPredicate` | `predicate_bounds: Vec<HostGistPredicate>` | `predicateBounds?: HostGistPredicate[]` |
+| `Name, Args, IndexedArgs, Prepare` | `name, args, indexed_args, prepare` | `name, args, indexedArgs, prepare` |
+
+Resolve the exact registered function when registering the class (missing overload
+`42883`). Its component must be the indexed type's (`42501`). Require a strict,
+immutable, non-variadic boolean function, a prepare routine and at least one indexed
+position. Each position must have the indexed type, in range and unique for that
+overload across the class. Invalid definitions fail with `22023`. The ordinary union and
+consistent routines remain required.
+
+Consider direct calls in the same safe conjunctions as operators. Inspect the arguments
+in declaration order. The selected position must match the key without a cast. The other
+arguments must be literal or parameter operands, including folded constants. Neither an
+unrelated row expression nor a potentially failing expression can become a probe.
+For each lookup evaluate those operands once and convert them to the exact resolved
+argument types, as for the scalar call. This includes widening, such as `f32` to `f64`,
+and applies to operator queries too. A NULL skips the lookup entirely.
+
+Call `prepare(indexed_position, values)` once per non-NULL probe. The values are in
+declaration order with the indexed argument omitted. It returns a pure bound test
+(`bytes → boolean`), or no test to admit all candidates. The test can reject an
+interior or leaf only if no row beneath it could match or raise an error. An empty
+interior cover never prunes. Apply the ordinary GiST visit charges and recheck the
+complete expression, including the exact scalar call and its cost, on every candidate.
+Keep prepared state local to the probe, never in a cached plan.
 
 ### 7.3 The opclass name in `CREATE INDEX`
 
@@ -1457,6 +1497,16 @@ bytes twice (`[v, v]`), `union` the bytewise least first half and greatest secon
 `band_or_null`, which also accepts either operand being NULL. The volatile operator
 `~% (i64, band64)` via `band_volatile` commutes to `~=`. Neither qualifies for a probe
 (`query/host_gist_operator_safety_jed.test`).
+
+`band_ops` accelerates the strict immutable non-trapping function
+`band_near(a band64, b band64, r f64)` on either of its first two arguments.
+Compare the absolute difference after converting each integer to `f64` with `r` (inclusive).
+The bound deliberately admits an extra unit on each side, testing
+`min - q <= r + 1 AND q - max <= r + 1` in `f64`. The residual removes false positives.
+The same class also supports position zero of
+`band_lt(band64, band64)`, registered with the engine kernel `integer_lt`.
+Its bound test accepts exactly when the minimum value is below the probe.
+See `query/host_gist_predicate_jed.test`.
 
 The default `band_ops` also supports equality. The additional `band_eq_ops` supports only
 equality. Its leaf is `0x01` followed by the eight key bytes, and its union is always `0x00`.

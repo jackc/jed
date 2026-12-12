@@ -103,11 +103,12 @@ export type GistBound =
 // order-preserving KEY bytes (skey) for =. A multi-column probe supplies one per column.
 // `any` marks an unconstrained column: every component is consistent and every leaf matches. A
 // multi-column read bound uses it for a `col @> 'empty'` component (gist.md §5.2).
-// A host opclass query (strategy "host") is `col hostSym hostQ`.
+// Host strategies use an operator query or a test prepared for one function call.
 export type GistQuery =
   | { rng: RangeVal }
   | { skey: Uint8Array }
   | { any: true }
+  | { hostTest: (bound: Uint8Array) => boolean }
   | { hostSym: string; hostQ: Value };
 
 type GistLeafEntry = { bound: GistBound[]; skey: Uint8Array };
@@ -514,10 +515,12 @@ function descendComp(union: GistBound, query: GistQuery, strat: GistStrategy): b
   if ("any" in query) return true;
   if (strat === "host") {
     const u = union as { host: HostGistEntry; hb: Uint8Array };
-    const q = query as { hostSym: string; hostQ: Value };
     // An older rewrite without the host could only persist an opaque,
     // empty cover. It cannot safely exclude any descendant.
-    return u.hb.length === 0 || u.host.consistent(u.hb, q.hostSym, q.hostQ);
+    if (u.hb.length === 0) return true;
+    if ("hostTest" in query) return query.hostTest(u.hb);
+    const q = query as { hostSym: string; hostQ: Value };
+    return u.host.consistent(u.hb, q.hostSym, q.hostQ);
   }
   if (strat === "equal") {
     const u = union as { smin: Uint8Array; smax: Uint8Array };
@@ -543,6 +546,7 @@ function leafMatchComp(bound: GistBound, query: GistQuery, strat: GistStrategy):
   if (strat === "host") {
     // A leaf bound may be lossy: consistent admits, the scan's residual filter rechecks.
     const b = bound as { host: HostGistEntry; hb: Uint8Array };
+    if ("hostTest" in query) return query.hostTest(b.hb);
     const q = query as { hostSym: string; hostQ: Value };
     return b.host.consistent(b.hb, q.hostSym, q.hostQ);
   }

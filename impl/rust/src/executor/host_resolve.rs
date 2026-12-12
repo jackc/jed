@@ -2447,7 +2447,7 @@ pub(crate) fn resolve_host_array_cast(
 // multicolumn host/range plans when both operands are safe.
 fn gist_conjunct_safe(e: &RExpr) -> bool {
     match e {
-        RExpr::And(l, r, _) => gist_conjunct_safe(l) && gist_conjunct_safe(r),
+        RExpr::And(l, r, None) => gist_conjunct_safe(l) && gist_conjunct_safe(r),
         RExpr::RangeOp {
             op: RangeOp::Overlaps | RangeOp::Contains | RangeOp::ContainedBy,
             args,
@@ -2477,30 +2477,63 @@ fn gist_range_operand_safe(e: &RExpr) -> bool {
     eval_range_ctor(*elem, &vals, &InputZone::new(&zone)).is_ok()
 }
 
-/// The first WHERE AND-chain conjunct a host GiST opclass on `key` accelerates
-/// (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type) the opclass
-/// lists, with `Q` a constant; or `Q SYMBOL col` when the operator declares a commutator `C` the
-/// opclass lists for `Q`'s type, read as `col C Q` (builtin-registration.md §3.3 item 6); or the
-/// type's own `col = Q` when the opclass lists `=` (§7 step 7d). Returns `Q` and the symbol the
-/// opclass serves.
+/// The first safe conjunct this key's selected host GiST class accelerates (§7.2).
 pub(crate) fn gist_host_match<'e>(
-    filter: Option<&'e RExpr>,
+    filter: &'e RExpr,
     key: &GistKey,
-    g: &HostGistEntry,
-) -> Option<(&'e RExpr, &'e str)> {
-    match filter? {
+    g: &'e HostGistEntry,
+) -> Option<GistOperand<'e>> {
+    // Registration checked the exact overload's strictness, volatility and signature.
+    // Both callback and engine-kernel calls must match the uncast key (§7.2.1).
+    let predicate = |id: usize, args: Vec<&'e RExpr>| {
+        for (indexed, arg) in args.iter().enumerate() {
+            if let Some(prepare) = g.predicates.get(&(id, indexed))
+                && key.matches(arg)
+                && args
+                    .iter()
+                    .enumerate()
+                    .all(|(i, q)| i == indexed || estimator_literal(q))
+            {
+                return Some(GistOperand::Predicate {
+                    function: id,
+                    args,
+                    indexed,
+                    prepare,
+                });
+            }
+        }
+        None
+    };
+    // A registered kernel retains its function identity even when lowered to an
+    // equality or AND node. Never treat that node as a native operator here.
+    if let Some(k) = filter.kreg() {
+        if k.op || k.def {
+            return None;
+        }
+        return predicate(k.func, kernel_args(filter));
+    }
+    match filter {
         RExpr::And(l, r, _) => {
             // Either sibling can run on a row omitted by the probe, including a NULL key.
             if gist_conjunct_safe(r)
-                && let Some(m) = gist_host_match(Some(l), key, g)
+                && let Some(m) = gist_host_match(l, key, g)
             {
                 return Some(m);
             }
             if gist_conjunct_safe(l) {
-                return gist_host_match(Some(r), key, g);
+                return gist_host_match(r, key, g);
             }
             None
         }
+        RExpr::HostFunc {
+            id,
+            args,
+            op: None,
+            def: None,
+            strict: true,
+            volatile: false,
+            ..
+        } => predicate(*id, args.iter().collect()),
         // The type's own `=`, when the opclass lists it (builtin-registration.md §7 step 7d): a
         // comparison of the bare column with a constant, which the comparison resolved to the
         // type's.
@@ -2511,10 +2544,18 @@ pub(crate) fn gist_host_match<'e>(
             ..
         } if g.lists_equal() => {
             if key.matches(lhs) && rexpr_is_constant(rhs) {
-                return Some((rhs, "="));
+                return Some(GistOperand::Operator {
+                    query: rhs,
+                    symbol: "=",
+                    slot: None,
+                });
             }
             if key.matches(rhs) && rexpr_is_constant(lhs) {
-                return Some((lhs, "="));
+                return Some(GistOperand::Operator {
+                    query: lhs,
+                    symbol: "=",
+                    slot: None,
+                });
             }
             None
         }
@@ -2532,7 +2573,11 @@ pub(crate) fn gist_host_match<'e>(
                 && rexpr_is_constant(&args[1])
                 && g.accelerates(name, &op.right)
             {
-                return Some((&args[1], name));
+                return Some(GistOperand::Operator {
+                    query: &args[1],
+                    symbol: name,
+                    slot: Some(&op.right),
+                });
             }
             // The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the
             // opclass is asked for it with Q's type as its right operand.
@@ -2542,7 +2587,11 @@ pub(crate) fn gist_host_match<'e>(
                         && rexpr_is_constant(&args[0])
                         && g.accelerates(c, &op.left) =>
                 {
-                    Some((&args[0], c.as_str()))
+                    Some(GistOperand::Operator {
+                        query: &args[0],
+                        symbol: c,
+                        slot: Some(&op.left),
+                    })
                 }
                 _ => None,
             }

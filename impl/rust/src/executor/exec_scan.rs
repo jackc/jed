@@ -2455,10 +2455,10 @@ impl Engine {
                                 .find_map(|f| match comp.strategy {
                                     crate::gist::GistStrategy::Equal => {
                                         gist_scalar_sibling_match(f, &comp.key, &sibling_columns)
-                                            .map(|(_, q)| q)
+                                            .map(|(_, q)| GistOperand::Native(q))
                                     }
                                     _ => gist_sibling_match(f, &comp.key, &sibling_columns)
-                                        .map(|(_, q)| q),
+                                        .map(|(_, q)| GistOperand::Native(q)),
                                 }),
                         ]
                     } else {

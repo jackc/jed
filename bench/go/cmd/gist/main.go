@@ -10,6 +10,7 @@ import (
 	"time"
 
 	jed "github.com/jackc/jed/impl/go"
+	"github.com/jackc/jed/impl/go/hostext/layouts"
 )
 
 func check(err error) {
@@ -25,16 +26,22 @@ func main() {
 	probe, unrelated, edit, verify := os.Args[3], os.Args[4], os.Args[5], os.Args[6]
 	insert, remove := os.Args[7], os.Args[8]
 	ctx := context.Background()
-	seed, err := jed.CreateMemory(jed.MemoryOptions{})
+	var env *jed.Environment
+	if os.Args[9] == "layouts" {
+		builder := jed.NewEnvironmentBuilder()
+		check(layouts.Register(builder))
+		env = builder.Build()
+	}
+	seed, err := jed.CreateMemory(jed.MemoryOptions{Environment: env})
 	check(err)
-	for _, sql := range os.Args[9:] {
+	for _, sql := range os.Args[10:] {
 		_, err = seed.Exec(ctx, sql)
 		check(err)
 	}
 	image, err := seed.Serialize(ctx, "main")
 	check(err)
 	check(seed.Close())
-	opts := jed.OpenOptions{SkipFsync: true, Locking: jed.LockingNone}
+	opts := jed.OpenOptions{Environment: env, SkipFsync: true, Locking: jed.LockingNone}
 	for range rounds {
 		check(os.WriteFile(path, image, 0o600))
 		start := time.Now()

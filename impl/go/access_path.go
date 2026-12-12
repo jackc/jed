@@ -409,10 +409,9 @@ type gistComp struct {
 	// hostKey is the column's host key use when its class follows its typmod (layout-classes.md
 	// §13.7 7i item 6): an equality constant its class cannot hold matches nothing.
 	hostKey *hostKeyUse
-	// host and hostSym are the opclass and operator symbol of a gistHost component
-	// (host-types.md §7.2).
-	host    *hostGistEntry
-	hostSym string
+	// A host component's opclass and operator or predicate strategy (host-types.md §7.2).
+	host  *hostGistEntry
+	probe hostGistProbe
 }
 
 // structuralSelectivity is the access class (estimator.md §7): the AND of each component's class —
@@ -2218,16 +2217,16 @@ func (db *engine) buildGistBoundForIndex(filter *rExpr, idx indexDef, rel scopeR
 		}
 		colTy := k.gistType(table.Columns)
 		if colTy.hostPath() && !colTy.Host.gistScalar() {
-			// A host opclass: a `col SYMBOL Q` conjunct over one of its operators.
+			// A host opclass can accelerate an operator or a predicate call.
 			g := colTy.Host.entry.gistNamed(k.GistName)
 			if !g.usable() || colTy.Host.entry.unavailable != "" {
 				return nil
 			}
-			_, sym, ok := gistHostMatch(filter, key, g)
+			_, probe, ok := gistHostMatch(filter, key, g)
 			if !ok {
 				return nil
 			}
-			comps = append(comps, gistComp{strategy: gistHost, key: key, host: g, hostSym: sym})
+			comps = append(comps, gistComp{strategy: gistHost, key: key, host: g, probe: probe})
 		} else if colTy.IsRange() {
 			// range_ops (GX1): a `col && Q` / `col @> Q` conjunct.
 			s, _, ok := gistMatch(filter, key)
@@ -2317,8 +2316,8 @@ func gistScalarMatchOperand(filter *rExpr, key keyMatch, queryOK func(*rExpr) bo
 // exec time — gistMatch for range_ops (&&/@>), gistScalarMatch for the scalar `=` opclass.
 func gistCompOperand(filter *rExpr, c gistComp) (*rExpr, bool) {
 	if c.strategy == gistHost {
-		q, _, ok := gistHostMatch(filter, c.key, c.host)
-		return q, ok
+		q, probe, ok := gistHostMatch(filter, c.key, c.host)
+		return q, ok && probe == c.probe
 	}
 	if c.strategy == gistEqual {
 		_, q, ok := gistScalarMatch(filter, c.key)
@@ -3820,12 +3819,24 @@ func (db *engine) gistBoundRows(scope *string, tableName string, gb *gistBoundPl
 		qv := values[i]
 		strats[i] = c.strategy
 		if c.strategy == gistHost {
-			// A host opclass (host-types.md §7.2): a NULL query is never TRUE. The query is of the
-			// operator's right type, a host or a built-in one (band64 ~= i64).
+			// Both operators and predicates are strict. Coerce each non-key
+			// argument exactly as the resolved call does (host-types.md §7.2).
 			if qv.kind == ValNull {
 				return nil, 0, 0, 0, nil
 			}
-			gq[i] = gistQuery{hostSym: c.hostSym, hostQ: qv}
+			if p := c.probe.predicate; p != nil {
+				inputs := *qv.composite()
+				for _, arg := range inputs {
+					if arg.IsNull() {
+						return nil, 0, 0, 0, nil
+					}
+				}
+				test := p.prepare(p.indexedArg, coerceSigRow(queries[i].hostArgs, inputs))
+				gq[i] = gistQuery{hostTest: test, any: test == nil}
+			} else {
+				query, _ := coerceSigArg(c.probe.right, qv)
+				gq[i] = gistQuery{hostSym: c.probe.symbol, hostQ: query}
+			}
 			allAny = false
 			continue
 		}

@@ -1,4 +1,4 @@
-use jed::{Database, Environment, HostGistOpclass, HostGistOperator, MemoryOptions, Value};
+use jed::{Database, Environment, HostGistOpclass, HostGistOperator, HostGistPredicate, MemoryOptions, Value};
 use std::sync::Arc;
 
 fn main() -> jed::Result<()> {
@@ -8,12 +8,21 @@ fn main() -> jed::Result<()> {
     // the public host-type API (register_type, register_function, register_cast, register_operator,
     // register_gist_opclass), so it doubles as a template for your own types.
     let builder = jed::hostext::inet::register(Environment::builder())?;
-    // Add an equality class in the type owner's component. Each leaf holds
+    // Support equality and inet_same_family in the type owner's component. Each leaf holds
     // the address body. A subtree keeps the common prefix of its addresses.
     let env = builder.component(jed::hostext::inet::COMPONENT_ID, |b| {
         b.register_named_gist_opclass("inet", HostGistOpclass {
             name: "gateway_eq_ops".into(),
             operators: vec![HostGistOperator { symbol: "=".into(), right: "inet".into() }],
+            predicate_bounds: vec![HostGistPredicate {
+                name: "inet_same_family".into(),
+                args: vec!["inet".into(), "inet".into()],
+                indexed_args: vec![0, 1],
+                prepare: Arc::new(|_, args| {
+                    let family = args[0].host_body()?[0];
+                    Some(Box::new(move |bound| bound.is_empty() || bound[0] == family))
+                }),
+            }],
             leaf_key: None,
             union: Some(Arc::new(|a, b| {
                 let n = a.iter().zip(b).take_while(|(x, y)| x == y).count();

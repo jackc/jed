@@ -94,6 +94,7 @@ fn versioned_band_env(
         .register_gist_opclass(
             "band",
             HostGistOpclass {
+                predicate_bounds: Vec::new(),
                 name: name.to_string(),
                 operators: vec![HostGistOperator {
                     symbol: "~=".to_string(),
@@ -164,6 +165,7 @@ const BAND_QUERY: &str = "SELECT id FROM b WHERE v ~= 1 ORDER BY id";
 
 fn equality_class(name: &str, version: u32) -> HostGistOpclass {
     HostGistOpclass {
+        predicate_bounds: Vec::new(),
         name: name.to_string(),
         component_id: String::new(),
         version,
@@ -178,6 +180,87 @@ fn equality_class(name: &str, version: u32) -> HostGistOpclass {
             true
         })),
     }
+}
+
+#[test]
+fn predicate_registration_and_prepare() {
+    let function = |name, strict, volatility| {
+        HostFunction::new(
+            name,
+            vec!["i64", "band", "f64"],
+            "boolean",
+            Box::new(|_, args| {
+                assert!(matches!(args[2], Value::Float64(_)));
+                Ok(Value::Bool(int_of(&args[0]) == int_of(&args[1])))
+            }),
+        )
+        .strict(strict)
+        .volatility(volatility)
+    };
+    let b = band_env("band_ops", "", 1)
+        .to_builder()
+        .register_function(function("probe", true, Volatility::Immutable))
+        .unwrap()
+        .register_function(function("non_strict", false, Volatility::Immutable))
+        .unwrap()
+        .register_function(function("unstable", true, Volatility::Stable))
+        .unwrap()
+        .component("other", |b| {
+            b.register_function(function("foreign_probe", true, Volatility::Immutable))
+        })
+        .unwrap();
+    let calls = Arc::new(Mutex::new(0));
+    let count = calls.clone();
+    let pred = jed::HostGistPredicate {
+        name: "probe".into(),
+        args: vec!["i64".into(), "band".into(), "f64".into()],
+        indexed_args: vec![1],
+        prepare: Arc::new(move |pos, args| {
+            assert_eq!(pos, 1);
+            assert!(matches!(args, [Value::Int(13), Value::Float64(1.0)]));
+            *count.lock().unwrap() += 1;
+            None // Admit all candidates. The exact call still filters them.
+        }),
+    };
+    let register = |predicates| {
+        let mut op = equality_class("probe_ops", 1);
+        op.predicate_bounds = predicates;
+        b.clone().register_named_gist_opclass("band", op)
+    };
+    let code = |result: jed::Result<jed::EnvironmentBuilder>| result.err().unwrap().code();
+    for (name, want) in [
+        ("missing", "42883"),
+        ("foreign_probe", "42501"),
+        ("non_strict", "22023"),
+        ("unstable", "22023"),
+    ] {
+        let mut p = pred.clone();
+        p.name = name.into();
+        assert_eq!(code(register(vec![p])), want);
+    }
+    for positions in [vec![], vec![0], vec![1, 1], vec![3]] {
+        let mut p = pred.clone();
+        p.indexed_args = positions;
+        assert_eq!(code(register(vec![p])), "22023");
+    }
+    assert_eq!(code(register(vec![pred.clone(), pred.clone()])), "22023");
+    let mut db = Database::create_memory(jed::MemoryOptions {
+        environment: register(vec![pred]).unwrap().build().to_builder().build(),
+        ..Default::default()
+    })
+    .unwrap();
+    want_host_ok(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v band)");
+    want_host_ok(
+        &mut db,
+        "INSERT INTO t SELECT i, i::text::band FROM generate_series(1, 600) i",
+    );
+    want_host_ok(&mut db, "CREATE INDEX ix ON t USING gist(v probe_ops)");
+    assert_eq!(
+        ints(&mut db, "SELECT id FROM t WHERE probe(13, v, 1::f32)"),
+        [13]
+    );
+    assert!(ints(&mut db, "SELECT id FROM t WHERE probe(13, v, NULL::f64)").is_empty());
+    assert_eq!(*calls.lock().unwrap(), 1);
 }
 
 #[test]
@@ -481,6 +564,7 @@ fn host_opclass_bool_class() {
         .register_gist_opclass(
             "yes",
             HostGistOpclass {
+                predicate_bounds: Vec::new(),
                 name: "yes_ops".to_string(),
                 operators: vec![HostGistOperator {
                     symbol: "~=".to_string(),

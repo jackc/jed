@@ -1699,6 +1699,11 @@ function lessBytes(a: Uint8Array, b: Uint8Array): boolean {
   return a.length < b.length;
 }
 
+function bandRadius(v: Value): number {
+  if (v.kind !== "f64") throw new Error("band_near requires a widened f64 radius");
+  return v.value;
+}
+
 // registerBand registers band64, an int64-class type ("#n", as ord64) with a GiST operator class of
 // its own (builtin-registration.md §7 step 7c), before wordset: `v ~= q` (band_has) holds when v
 // lies in band q, floor(v / 10) = q; band64(i64) and the assignment cast i64 → band64 build one;
@@ -1761,8 +1766,54 @@ function registerBand(b: EnvironmentBuilder): void {
     right: "band64",
     commutator: "~=",
   });
+  const nearArgs = ["band64", "band64", "f64"];
+  b.registerFunction({
+    name: "band_near",
+    argTypes: nearArgs,
+    result: "bool",
+    kernel: (_ctx, args) =>
+      boolValue(
+        Math.abs(Number(hostIntArg(args[0]!)) - Number(hostIntArg(args[1]!))) <=
+          bandRadius(args[2]!),
+      ),
+    volatility: "immutable",
+    traps: false,
+    componentId: componentOf("band_near", nearArgs),
+  });
+  const ltArgs = ["band64", "band64"];
+  b.registerFunction({
+    name: "band_lt",
+    argTypes: ltArgs,
+    result: "bool",
+    engineKernel: "integer_lt",
+    componentId: componentOf("band_lt", ltArgs),
+  });
   b.registerGistOpclass("band64", {
     name: "band_ops",
+    predicateBounds: [
+      {
+        name: "band_lt",
+        args: ltArgs,
+        indexedArgs: [0],
+        prepare: (_index, args) => {
+          const q = hostIntArg(args[0]!);
+          return (bound) => bandKey(bound.subarray(0, 8)) < q;
+        },
+      },
+      {
+        name: "band_near",
+        args: nearArgs,
+        indexedArgs: [0, 1],
+        prepare: (_index, args) => {
+          const q = Number(hostIntArg(args[0]!));
+          // Deliberately admit an extra unit on either side. The exact call rechecks it.
+          const limit = bandRadius(args[1]!) + 1;
+          return (bound) =>
+            Number(bandKey(bound.subarray(0, 8))) - q <= limit &&
+            q - Number(bandKey(bound.subarray(8))) <= limit;
+        },
+      },
+    ],
     // `=` is the type's own equality (builtin-registration.md §7 step 7d), so `b = q` and
     // EXCLUDE … (b WITH =) take the opclass.
     operators: [

@@ -744,7 +744,7 @@ GIST_MULTICOL_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_index ddl.gist_
                        func.range_constructors func.range_operators].freeze
 HOST_SRF_STREAM_REQ = %w[host.types host.set_returning query.select query.where_eq query.order_by
                          query.limit query.offset expr.arithmetic types.i64 types.text].freeze
-GIST_HOST_REQ = %w[host.types host.operators host.gist_opclass host.int_gist_opclass host.named_gist_opclass
+GIST_HOST_REQ = %w[host.gist_predicates types.f32 types.f64 host.types host.operators host.gist_opclass host.int_gist_opclass host.named_gist_opclass
                    ddl.create_table ddl.primary_key ddl.gist_index query.gist_scan dml.insert dml.insert_multi_row
                    query.select query.order_by query.where_eq types.i32 types.i64 cast.explicit cast.string_literal].freeze
 HOST_KEY_REQ = %w[host.types host.operators host.key_bounds ddl.create_table ddl.primary_key
@@ -4351,6 +4351,12 @@ def gen_gist_host(seed)
     "v = '##{key}'::band64" => bands.filter_map { |id, v| id.to_s if v == key },
     "v ~= #{key / 10}" => bands.filter_map { |id, v| id.to_s if v && v / 10 == key / 10 },
   }
+  # The predicate probes both argument positions. Only band_ops supports it, with
+  # deliberate false positives. Compare the two scans and the lossy traversal.
+  radius = rng.rand(0..4)
+  near = bands.filter_map { |id, v| id.to_s if v && (v - key).abs <= radius }
+  probes["band_near(v, '##{key}'::band64, #{radius}::f32)"] = near
+  probes["band_near('##{key}'::band64, v, #{radius}::f64)"] = near
   [nil, "band_eq_ops", "band_ops"].each do |opclass|
     stmt(out, "CREATE INDEX b_#{opclass} ON b USING gist (v #{opclass})") if opclass
     probes.each { |pred, exp| q(out, "I", "SELECT id FROM b WHERE #{pred} ORDER BY id", exp) }

@@ -9,8 +9,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (probe, unrelated, edit, verify) = (&args[3], &args[4], &args[5], &args[6]);
     let (insert, delete) = (&args[7], &args[8]);
     let second = format!("{path}.mutations");
-    let seed = Database::create_memory(MemoryOptions::default())?;
-    for sql in &args[9..] {
+    let mut options = MemoryOptions::default();
+    if args[9] == "layouts" {
+        options.environment = jed::hostext::layouts::register(jed::Environment::builder())?.build();
+    }
+    let environment = options.environment.clone();
+    let seed = Database::create_memory(options)?;
+    for sql in &args[10..] {
         seed.execute(sql, &[])?;
     }
     let image = seed.serialize("main")?;
@@ -19,6 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Database::open_with_options(
             path,
             OpenOptions {
+                environment: environment.clone(),
                 locking: Locking::None,
                 skip_fsync: true,
                 ..Default::default()

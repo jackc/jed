@@ -337,6 +337,7 @@ fn host_type_registration_errors() {
     }
 
     let opclass = |name: &str, with_union: bool, operators: &[(&str, &str)]| HostGistOpclass {
+        predicate_bounds: Vec::new(),
         component_id: String::new(),
         version: 0,
         name: name.to_string(),
@@ -819,6 +820,7 @@ fn host_type_class_registration() {
         .register_type(num_type("num", HostIntClass::Int16))
         .unwrap();
     let op = HostGistOpclass {
+        predicate_bounds: Vec::new(),
         component_id: String::new(),
         version: 0,
         name: "num_ops".to_string(),
@@ -1861,6 +1863,7 @@ fn host_type_bool_class() {
         .unwrap();
     // A bool-class type may register a GiST opclass, as an integer-class one may (§7 step 7c).
     let op = HostGistOpclass {
+        predicate_bounds: Vec::new(),
         component_id: String::new(),
         version: 0,
         name: "tb_ops".to_string(),
@@ -3191,6 +3194,7 @@ fn host_type_class_rule() {
         .register_type(cr_type(Some(cr_rule)))
         .unwrap();
     let op = HostGistOpclass {
+        predicate_bounds: Vec::new(),
         component_id: String::new(),
         version: 0,
         name: "cr_ops".to_string(),

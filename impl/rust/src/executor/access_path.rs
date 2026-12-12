@@ -461,7 +461,7 @@ impl Snapshot {
         &self,
         table_name: &str,
         gb: &GistBound,
-        queries: &[Option<&RExpr>],
+        queries: &[Option<GistOperand<'_>>],
         query_row: &[Value],
         env: &EvalEnv,
         meter: &mut Meter,
@@ -482,25 +482,61 @@ impl Snapshot {
         let mut strats = Vec::with_capacity(queries.len());
         let mut matches_nothing = false;
         for (comp, query) in gb.comps.iter().zip(queries) {
-            let qv = query
-                .expect("checked above")
-                .eval_unmetered(query_row, env, meter)?;
             strats.push(comp.strategy);
+            let qv = match query.as_ref().expect("checked above") {
+                GistOperand::Native(expr) => expr.eval_unmetered(query_row, env, meter)?,
+                GistOperand::Operator {
+                    query,
+                    symbol,
+                    slot,
+                } => {
+                    let v = query.eval_unmetered(query_row, env, meter)?;
+                    if matches!(v, Value::Null) {
+                        matches_nothing = true;
+                    } else {
+                        let query = match slot {
+                            Some(s) => crate::extension::coerce_sig_arg(s, v),
+                            None => v,
+                        };
+                        gquery.push(GistQuery::Host {
+                            symbol: symbol.to_string(),
+                            query,
+                        });
+                    }
+                    continue;
+                }
+                GistOperand::Predicate {
+                    function,
+                    args,
+                    indexed,
+                    prepare,
+                } => {
+                    // The bound routine must see the same values as the exact kernel,
+                    // including an f32 widened for an f64 parameter.
+                    let slots = &env
+                        .exec
+                        .session
+                        .env
+                        .functions()
+                        .function(*function)
+                        .arg_types;
+                    let mut values = Vec::with_capacity(args.len() - 1);
+                    for (i, arg) in args.iter().enumerate() {
+                        if i != *indexed {
+                            let v = arg.eval_unmetered(query_row, env, meter)?;
+                            values.push(crate::extension::coerce_sig_arg(&slots[i], v));
+                        }
+                    }
+                    if values.iter().any(|v| matches!(v, Value::Null)) {
+                        matches_nothing = true;
+                    } else {
+                        gquery.push(GistQuery::Predicate(prepare(*indexed, &values)));
+                    }
+                    continue;
+                }
+            };
             match (comp.strategy, qv) {
                 (_, Value::Null) => matches_nothing = true,
-                // A host opclass (host-types.md §7.2): the operator symbol and the query value, of
-                // the operator's right type — a host or a built-in one (`band64 ~= i64`,
-                // builtin-registration.md §7 step 7c).
-                (GistStrategy::Host, v) => {
-                    let (_, symbol) = comp
-                        .host
-                        .as_ref()
-                        .expect("a host GiST bound carries its opclass");
-                    gquery.push(GistQuery::Host {
-                        symbol: symbol.clone(),
-                        query: v,
-                    });
-                }
                 // A constant the column use's class cannot hold equals no key (layout-classes.md
                 // §13.7 7i item 6), as a NULL one.
                 (GistStrategy::Equal, Value::Host(h))

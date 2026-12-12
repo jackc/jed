@@ -115,6 +115,8 @@ pub enum GistQuery {
     /// multi-column read bound uses it for a `col @> 'empty'` component (TRUE for every non-NULL
     /// range, gist.md §5.2), whose overlap descent would wrongly prune.
     Any,
+    /// One predicate's prepared bound test. A declined test admits every bound.
+    Predicate(Option<crate::HostGistTest>),
     /// A host opclass query `col symbol q` (strategy `Host`).
     Host {
         symbol: String,
@@ -540,6 +542,9 @@ fn descend_comp(union: &GistBoundKey, query: &GistQuery, strat: GistStrategy) ->
         (GistBoundKey::Scalar { min, max }, GistQuery::Scalar(q), GistStrategy::Equal) => {
             min.as_slice() <= q.as_slice() && q.as_slice() <= max.as_slice()
         }
+        (GistBoundKey::Host(_, u), GistQuery::Predicate(test), GistStrategy::Host) => {
+            u.is_empty() || test.as_ref().is_none_or(|f| f(u))
+        }
         (GistBoundKey::Host(g, u), GistQuery::Host { symbol, query }, GistStrategy::Host) => {
             // An unavailable host class can leave an opaque, empty interior bound.
             u.is_empty() || g.consistent(u, symbol, query)
@@ -573,6 +578,9 @@ fn leaf_match_comp(bound: &GistBoundKey, query: &GistQuery, strat: GistStrategy)
             min.as_slice() == q.as_slice()
         }
         // A leaf bound may be lossy: `consistent` admits, the scan's residual filter rechecks.
+        (GistBoundKey::Host(_, b), GistQuery::Predicate(test), GistStrategy::Host) => {
+            test.as_ref().is_none_or(|f| f(b))
+        }
         (GistBoundKey::Host(g, b), GistQuery::Host { symbol, query }, GistStrategy::Host) => {
             g.consistent(b, symbol, query)
         }

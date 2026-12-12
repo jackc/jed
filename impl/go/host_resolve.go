@@ -1601,7 +1601,7 @@ func (e *rExpr) evalHostArrayCast(v Value, env *evalEnv, m *costMeter) (Value, e
 // Range overlap and containment on already typed ranges are total. Preserve
 // multicolumn host/range plans when both operands are safe.
 func gistConjunctSafe(e *rExpr) bool {
-	if e.kind == reAnd {
+	if e.kind == reAnd && e.kreg == nil {
 		return gistConjunctSafe(e.lhs) && gistConjunctSafe(e.rhs)
 	}
 	if e.kind == reRangeOp && (e.rop == roOverlaps || e.rop == roContains || e.rop == roContainedBy) {
@@ -1631,57 +1631,94 @@ func gistRangeOperandSafe(e *rExpr) bool {
 	return err == nil
 }
 
-// gistHostMatch finds the first WHERE AND-chain conjunct a host GiST opclass on a key
-// accelerates (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type)
-// the opclass lists, with Q a constant; or `Q SYMBOL col` when the operator declares a commutator C
-// the opclass lists for Q's type, read as `col C Q` (builtin-registration.md §3.3 item 6). Returns
-// Q and the symbol the opclass serves.
-func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry) (*rExpr, string, bool) {
+// hostGistProbe identifies the operator and right type, or the registered predicate
+// and indexed argument. The plan stores the strategy and recovers its operands on execution.
+type hostGistProbe struct {
+	symbol    string
+	right     hostSigType
+	predicate *hostGistPredicate
+}
+
+// gistHostMatch finds the first eligible host strategy on the indexed key (host-types.md §7.2).
+func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry) (*rExpr, hostGistProbe, bool) {
 	if filter == nil || g == nil {
-		return nil, "", false
+		return nil, hostGistProbe{}, false
+	}
+	// Match a lowered engine-kernel call by its registration, before its
+	// underlying comparison or connective could supply a different strategy.
+	if k := filter.kreg; k != nil {
+		if k.op || k.castKernel || k.def {
+			return nil, hostGistProbe{}, false
+		}
+		filter = &rExpr{kind: reHostFunc, index: k.fn, sargs: kernelArgs(filter), hostArgs: filter.hostArgs}
 	}
 	if filter.kind == reAnd {
 		// Either sibling can run on a row omitted by the probe, including a NULL key.
 		if gistConjunctSafe(filter.rhs) {
-			if q, sym, ok := gistHostMatch(filter.lhs, key, g); ok {
-				return q, sym, true
+			if q, probe, ok := gistHostMatch(filter.lhs, key, g); ok {
+				return q, probe, true
 			}
 		}
 		if gistConjunctSafe(filter.lhs) {
 			return gistHostMatch(filter.rhs, key, g)
 		}
-		return nil, "", false
+		return nil, hostGistProbe{}, false
+	}
+	if filter.kind == reHostFunc && !filter.hostOp && len(filter.sargs) == len(filter.hostArgs) {
+		for i, arg := range filter.sargs {
+			p := g.predicates[hostGistPredicateKey{function: filter.index, indexedArg: i}]
+			if p == nil || !key.gistMatches(arg) {
+				continue
+			}
+			// A row holds the other arguments in SQL order. Preserve their
+			// call signatures so Prepare sees the same values as the kernel.
+			var inputs []*rExpr
+			for j, q := range filter.sargs {
+				if j != i && estimatorLiteral(q) {
+					inputs = append(inputs, q)
+				}
+			}
+			if len(inputs) == len(filter.sargs)-1 {
+				slots := slices.Delete(slices.Clone(filter.hostArgs), i, i+1)
+				return &rExpr{kind: reRow, sargs: inputs, hostArgs: slots}, hostGistProbe{predicate: p}, true
+			}
+		}
+		return nil, hostGistProbe{}, false
 	}
 	// The type's own `=`, when the opclass lists it (builtin-registration.md §7 step 7d): a
 	// comparison of the indexed key with a constant, resolved to the type's equality.
-	if filter.kind == reCompare && filter.op == opEq && g.listsEqual() {
+	if filter.kind == reCompare && filter.op == opEq {
+		right, ok := g.equalType()
+		if !ok {
+			return nil, hostGistProbe{}, false
+		}
 		if key.gistMatches(filter.lhs) && rexprIsConstant(filter.rhs) {
-			return filter.rhs, "=", true
+			return filter.rhs, hostGistProbe{symbol: "=", right: right}, true
 		}
 		if key.gistMatches(filter.rhs) && rexprIsConstant(filter.lhs) {
-			return filter.lhs, "=", true
+			return filter.lhs, hostGistProbe{symbol: "=", right: right}, true
 		}
-		return nil, "", false
+		return nil, hostGistProbe{}, false
 	}
 	if filter.kind != reHostFunc || !filter.hostOp || len(filter.sargs) != 2 || len(filter.hostArgs) != 2 {
-		return nil, "", false
+		return nil, hostGistProbe{}, false
 	}
 	// GiST skips NULL keys and probes, and can skip calls on rejected rows.
 	// Check the actual call even when using its commutator's strategy.
 	if filter.hostFn == nil || !filter.hostFn.strict || filter.hostVolatile {
-		return nil, "", false
+		return nil, hostGistProbe{}, false
 	}
 	if key.gistMatches(filter.sargs[0]) && rexprIsConstant(filter.sargs[1]) &&
 		g.accelerates(filter.cText, filter.hostArgs[1]) {
-		return filter.sargs[1], filter.cText, true
+		return filter.sargs[1], hostGistProbe{symbol: filter.cText, right: filter.hostArgs[1]}, true
 	}
 	// The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the opclass is
 	// asked for it with Q's type as its right operand.
 	if o := filter.hostOperator; o != nil && o.commutator != "" && key.gistMatches(filter.sargs[1]) &&
 		rexprIsConstant(filter.sargs[0]) && g.accelerates(o.commutator, filter.hostArgs[0]) {
-		return filter.sargs[0], o.commutator, true
+		return filter.sargs[0], hostGistProbe{symbol: o.commutator, right: filter.hostArgs[0]}, true
 	}
-	return nil, "", false
+	return nil, hostGistProbe{}, false
 }
 
 // starColumnAvailable is the XX002 of expanding (`*`, `t.*`) a column whose type is or contains an

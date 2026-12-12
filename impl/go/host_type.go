@@ -467,6 +467,18 @@ type HostGistOperator struct {
 	Right  string
 }
 
+// HostGistPredicate describes one concrete scalar predicate with a lossy GiST bound.
+type HostGistPredicate struct {
+	Name string
+	Args []string
+	// IndexedArgs lists the zero-based argument positions that may supply the index key.
+	IndexedArgs []int
+	// Prepare receives the other, non-NULL arguments in SQL order once per probe. Its
+	// test must retain every bound containing a possible match or error. A nil test
+	// admits every bound. The executor evaluates the original predicate on each candidate.
+	Prepare func(indexedArg int, args []Value) func(bound []byte) bool
+}
+
 // HostGistOpclass is a GiST operator class for a host type (spec/design/host-types.md §7). The
 // index stores a bound for every row (LeafKey of its body) and, for every subtree, a bound covering
 // its rows (Union). A query `col SYMBOL q` descends only into subtrees whose bound is Consistent
@@ -476,6 +488,8 @@ type HostGistOpclass struct {
 	Name string
 	// Operators lists the operators the index can accelerate.
 	Operators []HostGistOperator
+	// PredicateBounds lists strict immutable boolean functions with prepared bounds.
+	PredicateBounds []HostGistPredicate
 	// LeafKey returns the bound of one value. nil means the body itself.
 	LeafKey func(body []byte) []byte
 	// Union returns a bound covering both bounds.
@@ -1225,9 +1239,21 @@ type hostGistEntry struct {
 	componentID string
 	version     uint32
 	ops         []hostGistOp
+	predicates  map[hostGistPredicateKey]*hostGistPredicate
 	leafKey     func(body []byte) []byte
 	union       func(a, b []byte) []byte
 	consistent  func(bound []byte, symbol string, query Value) bool
+}
+
+// A function ID identifies its exact overload in the frozen registry.
+// Take the probe types from the resolved call so no builder type entries escape.
+type hostGistPredicateKey struct {
+	function, indexedArg int
+}
+
+type hostGistPredicate struct {
+	indexedArg int
+	prepare    func(int, []Value) func([]byte) bool
 }
 
 // hostGinEntry is a registered host GIN opclass (builtin-registration.md §7 step 7e).
@@ -1259,18 +1285,14 @@ type hostGistOp struct {
 	right  hostSigType
 }
 
-// listsEqual reports whether the opclass lists its type's own `=` (builtin-registration.md §7 step
-// 7d), which serves `col = q` and EXCLUDE … WITH =.
-func (g *hostGistEntry) listsEqual() bool {
-	if g == nil {
-		return false
-	}
+// equalType gives the argument type of the opclass's own equality strategy, when listed.
+func (g *hostGistEntry) equalType() (hostSigType, bool) {
 	for _, op := range g.ops {
 		if op.symbol == "=" {
-			return true
+			return op.right, true
 		}
 	}
-	return false
+	return noSig, false
 }
 
 // accelerates reports whether the opclass serves `col symbol right`.
@@ -2941,6 +2963,40 @@ func (b *EnvironmentBuilder) resolveGist(e *hostTypeEntry, op *HostGistOpclass) 
 			return nil, newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", e.name, o.Symbol, right.CanonicalName()))
 		}
 		g.ops = append(g.ops, hostGistOp{symbol: o.Symbol, right: right})
+	}
+	for _, p := range op.PredicateBounds {
+		args := make([]hostSigType, len(p.Args))
+		for i, t := range p.Args {
+			var err error
+			args[i], err = b.sigType(t)
+			if err != nil {
+				return nil, err
+			}
+		}
+		id := b.operatorFunction(p.Name, nil, args)
+		if id < 0 {
+			return nil, newError(UndefinedFunction, "GiST predicate function does not exist: "+p.Name+"("+strings.Join(p.Args, ", ")+")")
+		}
+		f := &b.functions[id]
+		if f.component != e.component {
+			return nil, newError(InsufficientPrivilege, "GiST predicate must belong to the indexed type's component")
+		}
+		if !f.strict || f.volatility != VolatilityImmutable || !f.result.equal(scalarSig(scalarBool)) || f.variadic {
+			return nil, newError(InvalidParameterValue, "GiST predicate must be a strict immutable boolean function")
+		}
+		if p.Prepare == nil || len(p.IndexedArgs) == 0 {
+			return nil, newError(InvalidParameterValue, "GiST predicate requires Prepare and an indexed argument")
+		}
+		if g.predicates == nil {
+			g.predicates = make(map[hostGistPredicateKey]*hostGistPredicate)
+		}
+		for _, pos := range p.IndexedArgs {
+			key := hostGistPredicateKey{function: id, indexedArg: pos}
+			if pos < 0 || pos >= len(args) || args[pos].host != e || g.predicates[key] != nil {
+				return nil, newError(InvalidParameterValue, "invalid or repeated GiST predicate key position")
+			}
+			g.predicates[key] = &hostGistPredicate{indexedArg: pos, prepare: p.Prepare}
+		}
 	}
 	return g, nil
 }

@@ -36,6 +36,15 @@ Set `JED_GIST_WORKLOAD=bench/corpus/gist_expression.toml` to repeat the same mut
 and lookups with a functional key `(v + 1)`. Each probe and verification query uses
 the corresponding shifted value. Both workloads have the same expected row IDs.
 
+Set `JED_GIST_WORKLOAD=bench/corpus/gist_predicate.toml` to load the same `layouts`
+extension as the corpus and measure a selective three-argument `band_near` probe.
+Use `JED_GIST_FALLBACK=1` for the paired scan on the same index and data. Wrapping the
+predicate in `coalesce(…, false)` preserves the selected rows while hiding the bound. Compare
+`gist_open_probe` with `mise run bench:diff`. Both variants check the same answer
+before and after mutation. Median open and probe in milliseconds, scan → indexed
+(three warmups and eleven samples on this checkout, 2026-12-12) was Go 0.589 → 0.416,
+Rust 0.407 → 0.268 and TypeScript 1.447 → 0.929.
+
 The driver checks query results on every iteration, compares both final file hashes
 across cores and reads all four commit manifest counts. Raw samples and medians go
 to `bench/results/gist-<stamp>` or `JED_GIST_RESULTS`. To compare older cores,

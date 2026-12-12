@@ -140,6 +140,7 @@ fn host_class_lane_registration() {
         .register_type(deg("deg", HostFloatClass::Float64))
         .unwrap();
     let op = HostGistOpclass {
+        predicate_bounds: Vec::new(),
         component_id: String::new(),
         version: 0,
         name: "deg_ops".to_string(),

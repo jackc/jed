@@ -60,6 +60,7 @@ import type { Interval } from "./interval.ts";
 import type { Typmod } from "./resolve.ts";
 import type { JsonNode } from "./json.ts";
 import type { InputZone, ZoneRef } from "./timezone.ts";
+import type { HostFuncEntry } from "./extension.ts";
 import type { HostContext } from "./host_context.ts";
 import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
 
@@ -490,6 +491,16 @@ export interface HostGistOperatorSpec {
   right: string;
 }
 
+// A lossy GiST strategy for one concrete, strict, immutable boolean overload (§7.2.1).
+// Positions are zero-based. prepare receives the other arguments in declaration order
+// once per lookup. Its test may admit extra rows, and null admits every candidate.
+export interface HostGistPredicate {
+  name: string;
+  args: string[];
+  indexedArgs: number[];
+  prepare: (indexedArg: number, values: Value[]) => ((bound: Uint8Array) => boolean) | null;
+}
+
 // HostGistOpclassSpec is a GiST operator class for a host type (host-types.md §7). The index stores
 // a bound for every row (leafKey of its body, the body itself by default) and, for every subtree, a
 // bound covering its rows (union). A query `col SYMBOL q` descends only into subtrees whose bound is
@@ -497,6 +508,7 @@ export interface HostGistOperatorSpec {
 export interface HostGistOpclassSpec {
   name: string;
   operators?: HostGistOperatorSpec[];
+  predicateBounds?: HostGistPredicate[];
   leafKey?: (body: Uint8Array) => Uint8Array;
   union: (a: Uint8Array, b: Uint8Array) => Uint8Array;
   consistent: (bound: Uint8Array, symbol: string, query: Value) => boolean;
@@ -1828,6 +1840,10 @@ export function sigName(t: HostSig): string {
 // hostGistOp is one (symbol, right type) pair a host opclass accelerates.
 export type HostGistOp = { symbol: string; right: HostSig };
 
+// The environment preserves function IDs when freezing, as for host casts and operators.
+// Only the prepare callbacks are retained. No host entry from a builder is captured.
+type GistPredicateMap = ReadonlyMap<number, ReadonlyMap<number, HostGistPredicate["prepare"]>>;
+
 // HostGistEntry is a resolved host GiST opclass.
 export class HostGistEntry {
   readonly name: string;
@@ -1836,6 +1852,7 @@ export class HostGistEntry {
   readonly componentId: string;
   readonly version: number;
   readonly ops: HostGistOp[];
+  readonly predicates: GistPredicateMap;
   readonly leafKey: ((body: Uint8Array) => Uint8Array) | null;
   readonly union: (a: Uint8Array, b: Uint8Array) => Uint8Array;
   readonly consistent: (bound: Uint8Array, symbol: string, query: Value) => boolean;
@@ -1848,11 +1865,13 @@ export class HostGistEntry {
     consistent: (bound: Uint8Array, symbol: string, query: Value) => boolean,
     componentId = "",
     version = 0,
+    predicates: GistPredicateMap = new Map(),
   ) {
     this.name = name;
     this.componentId = componentId;
     this.version = version;
     this.ops = ops;
+    this.predicates = predicates;
     this.leafKey = leafKey;
     this.union = union;
     this.consistent = consistent;
@@ -3596,6 +3615,7 @@ function parseHostClass(name: string, cls: unknown): HostLayout {
 // Default and additional GiST classes share ownership, layout and operator checks (host-types.md §7).
 export function registerHostGistOpclass(
   reg: HostRegistration,
+  functions: readonly HostFuncEntry[],
   scope: string,
   typeName: string,
   op: HostGistOpclassSpec,
@@ -3679,11 +3699,68 @@ export function registerHostGistOpclass(
     op.consistent,
     op.componentId !== undefined && op.componentId !== "" ? op.componentId : e.componentId,
     op.version !== undefined && op.version !== 0 ? op.version : e.version,
+    resolveGistPredicates(reg, functions, e, op.predicateBounds ?? []),
   );
   if (named) {
     e.namedGist ??= new Map();
     e.namedGist.set(entry.name, entry);
   } else e.gist = entry;
+}
+
+function resolveGistPredicates(
+  reg: HostRegistration,
+  functions: readonly HostFuncEntry[],
+  type: HostTypeEntry,
+  predicates: HostGistPredicate[],
+): GistPredicateMap {
+  const byFunction = new Map<number, Map<number, HostGistPredicate["prepare"]>>();
+  for (const p of predicates) {
+    if (!Array.isArray(p.args) || !p.args.every((name) => typeof name === "string")) {
+      throw engineError("invalid_parameter_value", "GiST predicate requires argument types");
+    }
+    const args = p.args.map((name) => sigType(reg.types, name));
+    const id = operatorFunction(functions, p.name, p.args, args, false);
+    if (id < 0) {
+      throw engineError(
+        "undefined_function",
+        `GiST predicate function does not exist: ${p.name}(${p.args.join(", ")})`,
+      );
+    }
+    const fn = functions[id]!;
+    if (fn.component !== type.component) {
+      throw engineError(
+        "insufficient_privilege",
+        "GiST predicate must belong to the indexed type's component",
+      );
+    }
+    if (!fn.strict || fn.volatility !== "immutable" || fn.result !== "boolean" || fn.variadic) {
+      throw engineError(
+        "invalid_parameter_value",
+        "GiST predicate must be a strict immutable boolean function",
+      );
+    }
+    if (typeof p.prepare !== "function" || !Array.isArray(p.indexedArgs) || !p.indexedArgs.length) {
+      throw engineError(
+        "invalid_parameter_value",
+        "GiST predicate requires prepare and an indexed argument",
+      );
+    }
+    let positions = byFunction.get(id);
+    if (positions === undefined) {
+      positions = new Map();
+      byFunction.set(id, positions);
+    }
+    for (const pos of p.indexedArgs) {
+      if (!Number.isInteger(pos) || args[pos] !== type || positions.has(pos)) {
+        throw engineError(
+          "invalid_parameter_value",
+          "invalid or repeated GiST predicate key position",
+        );
+      }
+      positions.set(pos, p.prepare);
+    }
+  }
+  return byFunction;
 }
 
 // registerHostGinOpclass gives a registered host type that is not an array a GIN operator class of
@@ -4225,6 +4302,7 @@ export function copyRegistration(
       g.consistent,
       g.componentId,
       g.version,
+      g.predicates,
     );
   for (const c of types) {
     if (c.gin !== null) {

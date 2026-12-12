@@ -2107,7 +2107,8 @@ impl ExtensionRegistry {
         op: crate::host_type::HostGistOpclass,
         named: bool,
     ) -> Result<()> {
-        self.hosts.register_gist_opclass(type_name, op, named)?;
+        self.hosts
+            .register_gist_opclass(type_name, op, named, &self.functions)?;
         let entries: Vec<_> = self
             .functions
             .iter()

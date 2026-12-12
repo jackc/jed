@@ -128,8 +128,9 @@ type gistQuery struct {
 	// multi-column read bound uses it for a `col @> 'empty'` component (gist.md §5.2).
 	any bool
 	// A host opclass query (strategy gistHost): `col hostSym hostQ`.
-	hostSym string
-	hostQ   Value
+	hostSym  string
+	hostQ    Value
+	hostTest func([]byte) bool // prepared scalar predicate bound
 }
 
 // encodeComp serializes one component bound to its self-delimiting bytes (no outer length prefix —
@@ -430,9 +431,16 @@ func gistDescendComp(union gistBound, query gistQuery, strat gistStrategy) bool 
 	case gistHost:
 		// An opaque interior written without a registered Union has no
 		// covering bound. Descend and recheck each leaf.
-		return len(union.hb) == 0 || union.host.consistent(union.hb, query.hostSym, query.hostQ)
+		return len(union.hb) == 0 || query.matchesHost(union)
 	}
 	return false
+}
+
+func (q gistQuery) matchesHost(bound gistBound) bool {
+	if q.hostTest != nil {
+		return q.hostTest(bound.hb)
+	}
+	return bound.host.consistent(bound.hb, q.hostSym, q.hostQ)
 }
 
 // gistDescend descends into a child iff EVERY column's component is consistent with its query (a
@@ -461,7 +469,7 @@ func gistLeafMatchComp(bound gistBound, query gistQuery, strat gistStrategy) boo
 		return bytes.Equal(bound.smin, query.skey)
 	case gistHost:
 		// A leaf bound may be lossy: Consistent admits, the scan's residual filter rechecks.
-		return bound.host.consistent(bound.hb, query.hostSym, query.hostQ)
+		return query.matchesHost(bound)
 	}
 	return false
 }

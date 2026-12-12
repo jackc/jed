@@ -80,6 +80,10 @@ constraints make it a *seam* and not just an interface:
 
 The opclasses this feature ships: **`range_ops`** (§5, GX1) and a **scalar `=`** family (§6, GX2). A host type may register a third kind, a **host opclass** whose `union` and `consistent` are host routines over opaque bound bytes ([host-types.md §7](host-types.md)); the tree, penalty and split stay jed's. A host opclass may serve a `varbytes`, `bytes(n)`, integer- or `bool`-class type, and each key selects its type's default or a named class ([host-types.md §7.3](host-types.md)) and records its name, component and version (format v86, [builtin-registration.md](builtin-registration.md) §7 step 7c).
 
+A host class can also prepare a bound test for a specific function signature and
+indexed argument ([host-types.md §7.2.1](host-types.md)). Such probes use the same
+tree, cost model, ordering and exact recheck as operator probes.
+
 ## 3. The determinism decision (the load-bearing call)
 
 This is the §8 divergence hotspot to settle *before* any code. **PostgreSQL's GiST is not

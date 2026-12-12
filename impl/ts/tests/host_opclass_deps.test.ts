@@ -19,6 +19,7 @@ import {
   Environment,
   hostIntValue,
   type HostGistOpclassSpec,
+  type HostGistPredicate,
   openDatabase,
 } from "../src/lib.ts";
 import { boolValue, render, type Value } from "../src/value.ts";
@@ -240,6 +241,89 @@ function equalityClass(version = 1): HostGistOpclassSpec {
     },
   };
 }
+
+test("GiST predicate registration checks the function and each key position", () => {
+  const b = bandEnv("band_ops").toBuilder();
+  const args = ["band", "i64"];
+  const pred: HostGistPredicate = {
+    name: "band_has",
+    args,
+    indexedArgs: [0],
+    prepare: () => null,
+  };
+  const fn = {
+    argTypes: args,
+    result: "bool",
+    kernel: () => boolValue(true),
+    volatility: "immutable" as const,
+  };
+  b.registerFunction({ ...fn, name: "band_stable", volatility: "stable" });
+  b.registerFunction({ ...fn, name: "band_loose", strict: false });
+  b.registerFunction({ ...fn, name: "band_value", result: "i64" });
+  b.component("other", (c) => c.registerFunction({ ...fn, name: "other_has" }));
+  const add = (...predicateBounds: HostGistPredicate[]) =>
+    b.registerNamedGistOpclass("band", { ...equalityClass(), predicateBounds });
+  const state = (code: string) => (e: unknown) => e instanceof EngineError && e.code() === code;
+  assert.throws(() => add({ ...pred, args: ["band", "f64"] }), state("42883"));
+  assert.throws(() => add({ ...pred, name: "other_has" }), state("42501"));
+  for (const name of ["band_stable", "band_loose", "band_value"]) {
+    assert.throws(() => add({ ...pred, name }), state("22023"));
+  }
+  for (const indexedArgs of [[], [0, 0], [1], [-1], [2], [0.5]]) {
+    assert.throws(() => add({ ...pred, indexedArgs }), state("22023"));
+  }
+  // Invalid JavaScript calls can also omit a required field.
+  const missing = { ...pred, prepare: undefined } as unknown as HostGistPredicate;
+  assert.throws(() => add(missing), state("22023"));
+  assert.throws(() => add(pred, pred), state("22023"));
+  add(pred);
+});
+
+test("GiST predicates prepare a typed probe once and may decline to prune", () => {
+  const b = bandEnv("band_ops").toBuilder();
+  const args = ["band", "f64"];
+  let probes = 0;
+  b.registerFunction({
+    name: "band_has",
+    argTypes: args,
+    result: "bool",
+    kernel: (_ctx, a) => boolValue(a[1]!.kind === "f64" && Number(intOf(a[0]!)) === a[1]!.value),
+    volatility: "immutable",
+  });
+  b.registerNamedGistOpclass("band", {
+    ...equalityClass(),
+    predicateBounds: [
+      {
+        name: "band_has",
+        args,
+        indexedArgs: [0],
+        prepare: (pos, values) => {
+          probes++;
+          assert.equal(pos, 0);
+          assert.equal(values.length, 1);
+          assert.equal(values[0]!.kind, "f64");
+          return null;
+        },
+      },
+    ],
+  });
+  const env = b.build().toBuilder().build();
+  const path = createFile("predicate_gist.jed", env, [
+    "CREATE TABLE b (id i64 PRIMARY KEY, v band)",
+    "INSERT INTO b SELECT i, i::text::band FROM generate_series(1,300) s(i)",
+    "CREATE INDEX b_v ON b USING gist (v band_eq)",
+  ]);
+  const db = openFile(path, env);
+  try {
+    assert.deepEqual(ints(db, "SELECT id FROM b WHERE band_has(v, 12::f32)"), [12n]);
+    assert.equal(probes, 1);
+    assert.deepEqual(ints(db, "SELECT id FROM b WHERE band_has(v, NULL::f64)"), []);
+    assert.deepEqual(ints(db, "SELECT count(*) FROM b WHERE band_has(v, 12::i64)"), [10n]);
+    assert.equal(probes, 1);
+  } finally {
+    db.close();
+  }
+});
 
 test("named GiST classes require an owned default and unique names", () => {
   const state = (code: string) => (e: unknown) => e instanceof EngineError && e.code() === code;

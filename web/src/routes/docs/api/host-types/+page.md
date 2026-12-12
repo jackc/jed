@@ -72,6 +72,18 @@ On the same environment builder, a host also registers:
   list the type's own `=` (Go `{Symbol: "=", Right: <the type>}`, Rust `HostGistOperator { symbol:
   "=", right: <the type> }`, TypeScript `{ symbol: "=", right: <the type> }`), which then serves
   `col = q` and `EXCLUDE (col WITH =)`.
+
+  A class can also accelerate a **function call**. Register its name, full argument types,
+  zero-based indexed positions and a prepare callback in Go `PredicateBounds`, Rust
+  `predicate_bounds` or TypeScript `predicateBounds`. The function must belong to the
+  type's component and be strict, immutable, non-variadic and boolean. For example, in
+  `inet_same_family(gateway, $1)` either argument can be the indexed key. Once per lookup
+  the callback gets the indexed position and the remaining arguments, in signature order
+  and converted to the declared types. A NULL argument skips the lookup.
+
+  Return a function that accepts any bound that might contain a match or raise an error.
+  Return `nil`, `None` or `null` to let every candidate through. jed always rechecks the
+  original predicate. A false negative in this test can lose rows.
 - **A GIN operator class** (Go `RegisterGinOpclass`, Rust `register_gin_opclass`, TypeScript
   `registerGinOpclass`) that lets `CREATE INDEX … USING gin` index a type that is not an array:
   `ExtractValue` (Rust `extract_value`, TypeScript `extractValue`) returns a value's terms and

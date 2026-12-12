@@ -486,7 +486,7 @@ import {
 } from "./error_detail.ts";
 import { QUOTED_KEYWORDS } from "./pg_keywords_gen.ts";
 import { type PrivilegeSet, Privileges } from "./privileges.ts";
-import type { HostFunctions, HostFuncEntry, Volatility } from "./extension.ts";
+import { coerceSigArg, type HostFunctions, type HostFuncEntry, type Volatility } from "./extension.ts";
 import {
   boundSignature,
   boundSlot,
@@ -539,6 +539,7 @@ import {
   castTargetType,
   hostCastNode,
   gistHostMatch,
+  type HostGistProbe,
   gistClassKnown,
   hostExactSigMatch,
   hostLiteralConst,
@@ -17752,10 +17753,18 @@ export class Engine {
       const qv = values[i]!;
       strats.push(c.strategy);
       if (c.strategy === "host") {
-        // A host opclass (host-types.md §7.2): a NULL query is never TRUE. The query is of the
-        // operator's right type, a host or a built-in one (band64 ~= i64).
+        // Use the exact call's argument conversion for both operators and predicates.
         if (qv.kind === "null") return none;
-        gq.push({ hostSym: c.hostSym!, hostQ: qv });
+        const probe = c.hostProbe!;
+        if ("prepare" in probe) {
+          if (qv.kind !== "composite" || qv.fields.some((v) => v.kind === "null")) return none;
+          const args = qv.fields.map((v, j) => coerceSigArg(probe.types[j]!, v));
+          const test = probe.prepare(probe.indexedArg, args);
+          gq.push(test === null ? { any: true } : { hostTest: test });
+        } else {
+          const value = probe.type === undefined ? qv : coerceSigArg(probe.type, qv);
+          gq.push({ hostSym: probe.symbol, hostQ: value });
+        }
         allAny = false;
         continue;
       }
@@ -37044,9 +37053,9 @@ export type GistComp = {
   // hostKey is the column's host key use when its class follows its typmod (layout-classes.md
   // §13.7 7i item 6): an equality constant its class cannot hold matches nothing.
   hostKey?: HostKeyUse | null;
-  // host and hostSym are the opclass and operator symbol of a "host" component (host-types.md §7.2).
+  // The selected class and its operator or predicate strategy (host-types.md §7.2).
   host?: HostGistEntry;
-  hostSym?: string;
+  hostProbe?: HostGistProbe;
 };
 
 // gistStructuralSelectivity is a GiST bound's access class (estimator.md §7): the AND of each
@@ -42430,13 +42439,13 @@ export function buildGistBoundForIndex(
   const comps: GistComp[] = [];
   for (const { key, colType, gistName } of keys) {
     if (colType.kind === "host" && !layoutGistScalar(colType.layout)) {
-      // A host opclass: a `col SYMBOL Q` conjunct over one of its operators.
+      // A host opclass can supply a strategy for an operator or a function call.
       const h = typeHostEntry(colType);
       const host = h.gistClass(gistName);
       if (host === null || h.unavailable !== "") return null;
       const m = gistHostMatch(filter, key, host);
       if (m === null) return null;
-      comps.push({ strategy: "host", key, host, hostSym: m.symbol });
+      comps.push({ strategy: "host", key, host, hostProbe: m.probe });
     } else if (colType.kind === "range") {
       const m = gistMatch(filter, key);
       if (m === null) return null;

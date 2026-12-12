@@ -78,6 +78,7 @@ export type {
   HostJsonbTypmodApply,
   HostGistOpclassSpec,
   HostGistOperatorSpec,
+  HostGistPredicate,
   HostBytesTypeSpec,
   HostCodecTypeSpec,
   HostIntInput,

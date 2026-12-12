@@ -1,14 +1,23 @@
 // The shared driver supplies the SQL, checks the images and compares timings.
 import { writeFileSync } from "node:fs";
-import { createMemoryDatabase, openDatabase, render } from "../../../impl/ts/src/tooling.ts";
+import { registerLayouts } from "../../../impl/ts/src/hostext/layouts.ts";
+import {
+  createMemoryDatabase,
+  Environment,
+  openDatabase,
+  render,
+} from "../../../impl/ts/src/tooling.ts";
 
-const [path, rounds, probe, unrelated, edit, verify, insert, remove, ...setup] =
+const [path, rounds, probe, unrelated, edit, verify, insert, remove, extension, ...setup] =
   process.argv.slice(2);
-const seed = createMemoryDatabase();
+const environment =
+  extension === "layouts" ? registerLayouts(Environment.builder()).build() : undefined;
+const seed = createMemoryDatabase({ environment });
 for (const sql of setup) seed.execute(sql);
 const image = seed.serialize("main");
 seed.close();
-const open = (source = path) => openDatabase(source, { skipFsync: true, locking: "none" });
+const open = (source = path) =>
+  openDatabase(source, { environment, skipFsync: true, locking: "none" });
 const now = process.hrtime.bigint;
 for (let i = 0; i < Number(rounds); i++) {
   writeFileSync(path, image);

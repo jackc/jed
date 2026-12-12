@@ -126,8 +126,8 @@ pub(crate) struct GistComp {
     /// The column's host key use when its class follows its typmod (layout-classes.md §13.7 7i
     /// item 6): an equality constant its class cannot hold matches nothing.
     pub(crate) host_key: Option<HostKeyUse>,
-    /// The opclass and operator symbol of a host component (strategy `Host`, host-types.md §7.2).
-    pub(crate) host: Option<(std::sync::Arc<crate::host_type::HostGistEntry>, String)>,
+    /// The selected host opclass. Recover the probe from the live filter on each execution.
+    pub(crate) host: Option<std::sync::Arc<crate::host_type::HostGistEntry>>,
 }
 
 impl GistBound {
@@ -5284,20 +5284,19 @@ pub(crate) fn build_gist_bound_for_index(
         if let Type::Host(h) = col_ty
             && !h.gist_scalar()
         {
-            // A host opclass: a `col SYMBOL Q` conjunct over one of its operators.
+            // A host operator or scalar predicate listed on the selected class.
             let e = h.entry.as_ref()?;
             if e.unavailable.is_some() {
                 return None;
             }
             let g = e.gist_named(name)?.clone();
-            let (_, sym) = gist_host_match(Some(filter), &key, &g)?;
-            let sym = sym.to_string();
+            gist_host_match(filter, &key, &g)?;
             comps.push(GistComp {
                 strategy: crate::gist::GistStrategy::Host,
                 key,
                 scalar_type: None,
                 host_key: None,
-                host: Some((g, sym)),
+                host: Some(g),
             });
         } else if col_ty.range_element().is_some() {
             let (strategy, _) = gist_match(filter, &key)?;
@@ -5462,27 +5461,37 @@ where
     }
 }
 
-/// Recover one GiST bound component's constant query operand from the live filter at exec time —
-/// `gist_match` for `range_ops` (`&&`/`@>`), `gist_scalar_match` for the scalar `=` opclass.
-/// Centralizes the strategy dispatch so every scan site (SELECT / UPDATE / DELETE) recovers the
-/// operands uniformly.
-pub(crate) fn gist_comp_operand<'a>(filter: &'a RExpr, comp: &GistComp) -> Option<&'a RExpr> {
-    match comp.strategy {
-        crate::gist::GistStrategy::Host => {
-            let (g, _) = comp.host.as_ref()?;
-            gist_host_match(Some(filter), &comp.key, g).map(|(q, _)| q)
-        }
-        crate::gist::GistStrategy::Equal => gist_scalar_match(filter, &comp.key).map(|(_, q)| q),
-        _ => gist_match(filter, &comp.key).map(|(_, q)| q),
-    }
+/// Query inputs borrowed from the current filter. A host predicate prepares one bound
+/// test over its non-key arguments. No argument values live in the cached plan.
+pub(crate) enum GistOperand<'a> {
+    Native(&'a RExpr),
+    Operator {
+        query: &'a RExpr,
+        symbol: &'a str,
+        slot: Option<&'a SigType>,
+    },
+    Predicate {
+        function: usize,
+        args: Vec<&'a RExpr>,
+        indexed: usize,
+        prepare: &'a crate::HostGistPrepare,
+    },
 }
 
-/// Every component's query operand, in key order (`None` where the filter has none — impossible for
-/// a planned bound, kept total for safety: `gist_bound_rows` then gathers nothing).
-pub(crate) fn gist_query_operands<'a>(filter: &'a RExpr, gb: &GistBound) -> Vec<Option<&'a RExpr>> {
+/// Recover every component's operands in key order for SELECT, UPDATE and DELETE.
+pub(crate) fn gist_query_operands<'a>(
+    filter: &'a RExpr,
+    gb: &'a GistBound,
+) -> Vec<Option<GistOperand<'a>>> {
     gb.comps
         .iter()
-        .map(|c| gist_comp_operand(filter, c))
+        .map(|c| match c.strategy {
+            crate::gist::GistStrategy::Host => gist_host_match(filter, &c.key, c.host.as_ref()?),
+            crate::gist::GistStrategy::Equal => {
+                gist_scalar_match(filter, &c.key).map(|(_, q)| GistOperand::Native(q))
+            }
+            _ => gist_match(filter, &c.key).map(|(_, q)| GistOperand::Native(q)),
+        })
         .collect()
 }
 

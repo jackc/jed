@@ -434,6 +434,7 @@ fn component_inet_owns_its_types() {
         code(b.clone().register_gist_opclass(
             "cidr",
             jed::HostGistOpclass {
+                predicate_bounds: Vec::new(),
                 component_id: String::new(),
                 version: 0,
                 name: "x".into(),
