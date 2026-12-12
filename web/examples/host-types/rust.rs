@@ -87,6 +87,10 @@ fn main() -> jed::Result<()> {
     db.execute("CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)", &[])?;
     db.execute("CREATE INDEX route_prefix ON route USING gist (masklen(net))", &[])?;
 
+    // A clean report can still list indexes that the host could not check.
+    let report = db.integrity_check("main", &Default::default())?;
+    assert!(report.ok() && report.skipped.is_empty());
+
     // GiST checks the exact distance before returning the nearest gateway.
     let sql = "SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1";
     let nearest: Option<i32> = db.query_row(sql, (), |row| row.get(0))?;

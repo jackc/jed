@@ -11,6 +11,8 @@ package jed
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -267,6 +269,124 @@ func TestFunctionalGistReopen(t *testing.T) {
 	report, err := db.IntegrityCheck(context.Background(), "main", IntegrityCheckOptions{Level: IntegrityFull, MaxFindings: Unlimited})
 	if err != nil || !report.OK() || len(report.Skipped) != 0 {
 		t.Fatalf("integrity: %+v, %v", report, err)
+	}
+}
+
+// A zero version omits the registration. Only the variable-width type can
+// opt out of comparison, so its expression keys require host GiST bounds.
+func labelEnv(t *testing.T, fixed bool, typ, fn, class uint32, tz bool) *Environment {
+	t.Helper()
+	b := NewEnvironmentBuilder()
+	if tz {
+		b = testEnv("tz").ToBuilder()
+	}
+	if typ == 0 {
+		return b.Build()
+	}
+	input := func(s string) ([]byte, error) { return []byte(s), nil }
+	output := func(v []byte) string { return string(v) }
+	label := NewHostType("label", "test/label", input, output).NotComparable()
+	if fixed {
+		label = NewHostBytesType("label", "test/label", 1, input, output)
+	}
+	if err := b.RegisterType(label.WithVersion(typ)); err != nil {
+		t.Fatal(err)
+	}
+	if fn != 0 {
+		f := NewHostFunction("as_label", []string{"text"}, "label", func(_ *HostContext, a []Value) (Value, error) {
+			return label.Value([]byte(a[0].String())), nil
+		}).WithComponentID("test/as_label").WithVolatility(VolatilityImmutable).WithSemanticVersion(fn)
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if class != 0 {
+		err := b.RegisterGistOpclass("label", &HostGistOpclass{
+			Name: "label_ops", Version: class,
+			Union:      func(_, _ []byte) []byte { return nil },
+			Consistent: func([]byte, string, Value) bool { return true },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b.Build()
+}
+
+func TestGistExpressionDependencies(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dependencies.jed")
+	original := labelEnv(t, false, 1, 1, 1, true)
+	createGeoFile(t, path, original,
+		"CREATE TABLE t(id i32 PRIMARY KEY, raw text, stamp timestamptz)",
+		"INSERT INTO t SELECT i,i::text,NULL FROM generate_series(1,30) i",
+		"CREATE INDEX projected ON t USING gist(id,as_label(raw),as_label(raw) label_ops) WHERE raw IS NOT NULL AND (stamp AT TIME ZONE 'America/New_York') IS NULL")
+	check := func(db *Database, skips ...IntegritySkip) {
+		t.Helper()
+		r, err := db.IntegrityCheck(t.Context(), "main", IntegrityCheckOptions{Level: IntegrityFull, MaxFindings: Unlimited})
+		if err != nil || !r.OK() || !slices.Equal(r.Skipped, skips) {
+			t.Fatalf("integrity: %+v, %v, want skips %v", r, err, skips)
+		}
+	}
+	db := openGeoFile(t, path, original)
+	check(db)
+	db.Close()
+	cases, err := os.ReadFile("../../spec/conformance/storage/gist_dependencies.tsv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const insert = "INSERT INTO t VALUES (31,'31',NULL)"
+	for _, line := range strings.Split(string(cases), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		t.Log(line)
+		var typ, fn, class uint32
+		var tz bool
+		var reason IntegritySkipReason
+		var code string
+		if _, err := fmt.Sscan(line, &typ, &fn, &class, &tz, &reason, &code); err != nil {
+			t.Fatal(err)
+		}
+		db := openGeoFile(t, path, labelEnv(t, false, typ, fn, class, tz))
+		if got := geoIDs(t, db, "SELECT count(*) FROM t"); !slices.Equal(got, []int64{30}) {
+			t.Fatal(got)
+		}
+		check(db, IntegritySkip{Object: "projected", Reason: reason})
+		wantHostCode(t, db, insert, code)
+		db.Close()
+	}
+	current := labelEnv(t, false, 1, 2, 2, true)
+	db = openGeoFile(t, path, current)
+	wantHostOK(t, db, "REINDEX INDEX projected")
+	wantHostOK(t, db, "UPDATE t SET raw=NULL WHERE id=2")
+	wantHostOK(t, db, "DELETE FROM t WHERE id=3")
+	wantHostOK(t, db, insert)
+	check(db)
+	db.Close()
+	db = openGeoFile(t, path, current)
+	check(db)
+	wantHostOK(t, db, "DROP INDEX projected")
+	db.Close()
+	db = openGeoFile(t, path, NewEnvironment())
+	defer db.Close()
+	wantHostOK(t, db, "INSERT INTO t VALUES (32,'32',NULL)")
+	check(db)
+}
+
+func TestGistClassIsPartOfTypeIdentity(t *testing.T) {
+	for _, fixed := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "labels.jed")
+		original := labelEnv(t, fixed, 1, 1, 0, false)
+		createGeoFile(t, path, original,
+			"CREATE TABLE t(raw text, k label GENERATED ALWAYS AS (as_label(raw)) STORED)",
+			"INSERT INTO t(raw) VALUES ('a')")
+		db := openGeoFile(t, path, labelEnv(t, fixed, 1, 1, 1, false))
+		wantHostCode(t, db, "SELECT k FROM t", "XX002")
+		wantHostCode(t, db, "CREATE INDEX labels ON t USING gist(k)", "XX002")
+		db.Close()
+		db = openGeoFile(t, path, original)
+		wantHostOK(t, db, "SELECT k FROM t")
+		db.Close()
 	}
 }
 

@@ -530,6 +530,147 @@ fn gist_expression_reopen() {
     remove_db(&path);
 }
 
+// A zero version omits the registration. Only the variable-width type can
+// opt out of comparison, so its expression keys require host GiST bounds.
+fn label_env(fixed: bool, typ: u32, function: u32, class: u32, tz: bool) -> Environment {
+    let mut b = Environment::builder();
+    if tz {
+        b = b
+            .load_time_zone_data(include_bytes!("../../../spec/tz/fixtures/tzdata.jtz"))
+            .unwrap();
+    }
+    if typ == 0 {
+        return b.build();
+    }
+    let input = |s: &str| Ok(s.as_bytes().to_vec());
+    let output = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
+    let label = if fixed {
+        HostType::new_bytes("label", "test/label", 1, input, output)
+    } else {
+        HostType::new("label", "test/label", input, output).not_comparable()
+    };
+    b = b.register_type(label.with_version(typ)).unwrap();
+    if function != 0 {
+        b = b
+            .register_function(
+                HostFunction::new(
+                    "as_label",
+                    vec!["text"],
+                    "label",
+                    Box::new(|_, args| Ok(Value::host("label", args[0].render().into_bytes()))),
+                )
+                .component_id("test/as_label")
+                .volatility(Volatility::Immutable)
+                .semantic_version(function),
+            )
+            .unwrap();
+    }
+    if class != 0 {
+        b = b
+            .register_gist_opclass(
+                "label",
+                HostGistOpclass {
+                    name: "label_ops".into(),
+                    version: class,
+                    union: Some(Arc::new(|_, _| vec![])),
+                    consistent: Some(Arc::new(|_, _, _| true)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    b.build()
+}
+
+#[test]
+fn gist_expression_dependencies() {
+    let path = tmp("dependencies.jed");
+    let original = label_env(false, 1, 1, 1, true);
+    create_file(
+        &path,
+        original.clone(),
+        &[
+            "CREATE TABLE t(id i32 PRIMARY KEY, raw text, stamp timestamptz)",
+            "INSERT INTO t SELECT i,i::text,NULL FROM generate_series(1,30) i",
+            "CREATE INDEX projected ON t USING gist(id,as_label(raw),as_label(raw) label_ops) WHERE raw IS NOT NULL AND (stamp AT TIME ZONE 'America/New_York') IS NULL",
+        ],
+    );
+    let check = |db: &Database, expected: &[(&str, &str)]| {
+        let report = full_check(db);
+        assert!(report.ok(), "{report:?}");
+        let skips: Vec<_> = report
+            .skipped
+            .iter()
+            .map(|s| (s.object.as_str(), s.reason))
+            .collect();
+        assert_eq!(skips, expected);
+    };
+    check(&open_file(&path, original), &[]);
+    let insert = "INSERT INTO t VALUES (31,'31',NULL)";
+    let cases = include_str!("../../../spec/conformance/storage/gist_dependencies.tsv");
+    for line in cases.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<_> = line.split('\t').collect();
+        let [typ, function, class, tz, reason, code] = fields.as_slice() else {
+            panic!("malformed scenario {line}");
+        };
+        let env = label_env(
+            false,
+            typ.parse().unwrap(),
+            function.parse().unwrap(),
+            class.parse().unwrap(),
+            *tz == "1",
+        );
+        let mut db = open_file(&path, env);
+        assert_eq!(ints(&mut db, "SELECT count(*) FROM t"), [30], "{line}");
+        check(&db, &[("projected", reason)]);
+        want_host_code(&mut db, insert, code);
+    }
+    let current = label_env(false, 1, 2, 2, true);
+    let mut db = open_file(&path, current.clone());
+    want_host_ok(&mut db, "REINDEX INDEX projected");
+    want_host_ok(&mut db, "UPDATE t SET raw=NULL WHERE id=2");
+    want_host_ok(&mut db, "DELETE FROM t WHERE id=3");
+    want_host_ok(&mut db, insert);
+    check(&db, &[]);
+    drop(db);
+    let mut db = open_file(&path, current);
+    check(&db, &[]);
+    want_host_ok(&mut db, "DROP INDEX projected");
+    drop(db);
+    let mut db = open_file(&path, Environment::builder().build());
+    want_host_ok(&mut db, "INSERT INTO t VALUES (32,'32',NULL)");
+    check(&db, &[]);
+    drop(db);
+    remove_db(&path);
+}
+
+#[test]
+fn gist_class_is_part_of_type_identity() {
+    for fixed in [false, true] {
+        let path = tmp("labels.jed");
+        let original = label_env(fixed, 1, 1, 0, false);
+        create_file(
+            &path,
+            original.clone(),
+            &[
+                "CREATE TABLE t(raw text, k label GENERATED ALWAYS AS (as_label(raw)) STORED)",
+                "INSERT INTO t(raw) VALUES ('a')",
+            ],
+        );
+        let mut db = open_file(&path, label_env(fixed, 1, 1, 1, false));
+        want_host_code(&mut db, "SELECT k FROM t", "XX002");
+        want_host_code(&mut db, "CREATE INDEX labels ON t USING gist(k)", "XX002");
+        drop(db);
+        let mut db = open_file(&path, original);
+        want_host_ok(&mut db, "SELECT k FROM t");
+        drop(db);
+        remove_db(&path);
+    }
+}
+
 #[test]
 fn host_opclass_deps_reopen_matching() {
     let path = tmp("opclass_match.jed");

@@ -109,6 +109,10 @@ export function configure(builder: EnvironmentBuilder): void {
 // await db.run('CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)');
 // await db.run('CREATE INDEX route_prefix ON route USING gist (masklen(net))');
 //
+// // A clean report can still list indexes that the host could not check.
+// const report = await db.integrityCheck('main');
+// if (!report.ok || report.skipped.length) throw new Error(JSON.stringify(report));
+//
 // // GiST checks the exact distance before returning the nearest gateway.
 // const nearest = await db.all("SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1");
 // console.log(nearest[0].id); // 2n

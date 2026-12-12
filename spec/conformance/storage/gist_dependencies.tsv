@@ -1,0 +1,13 @@
+# A partial GiST has two keys returning the same host type, absent from the table.
+# Its predicate pins America/New_York. Skip priority is function, type, loaded data.
+# Reopen under these registrations. 0 omits a dependency, 1 matches, 2 changes it.
+# type<TAB>projection<TAB>opclass<TAB>tzdata<TAB>full integrity skip for projected<TAB>INSERT SQLSTATE
+0	0	0	1	missing_host_function	XX002
+2	1	1	1	missing_host_type	XX002
+1	0	1	1	missing_host_function	42883
+1	2	1	1	missing_host_function	XX002
+1	1	0	1	missing_host_type	XX002
+1	1	2	1	missing_host_type	XX002
+1	1	1	0	missing_loaded_data	XX002
+1	1	2	0	missing_host_type	XX002
+1	2	2	0	missing_host_function	XX002

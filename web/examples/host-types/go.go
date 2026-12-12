@@ -105,6 +105,15 @@ func main() {
 	mustExec(db, "CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)")
 	mustExec(db, "CREATE INDEX route_prefix ON route USING gist (masklen(net))")
 
+	// A clean report can still list indexes that the host could not check.
+	report, err := db.IntegrityCheck(ctx, "main", jed.IntegrityCheckOptions{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if !report.OK() || len(report.Skipped) != 0 {
+		log.Fatalf("integrity check: %+v", report)
+	}
+
 	// GiST checks the exact distance before returning the nearest gateway.
 	var nearest int32
 	sql := "SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1"

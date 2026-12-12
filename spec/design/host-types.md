@@ -1225,8 +1225,16 @@ rebuilds use that key's routines. The existing v86 dependency list records the s
 for every host-class key, including defaults, in key order. It skips native keys. No additional
 catalog field is stored. `jed_indexes.columns` continues to report column names.
 
-On reopen resolve each recorded name on its column's type, even if the current default has
-changed. An unavailable or stale class disables the index as in §7. `REINDEX` may refresh
+On reopen resolve each recorded name on the key's column or stored expression result type,
+even if the current default has changed. The index can be the only use of that type in the
+file. A full [integrity check](integrity-check.md#35-skips) reports `missing_host_function`
+if the projection is missing or stale, including when its result type is missing too. With a
+matching projection, an unavailable result type or class gives `missing_host_type`,
+even when the predicate depends on time zone data that is also unavailable. The
+[shared reopen cases](../conformance/storage/gist_dependencies.tsv) pin these outcomes
+and the corresponding write errors.
+
+An unavailable or stale class disables the index as in §7. `REINDEX` may refresh
 component identities and versions, but requires every recorded name to be available (`42704`
 even for an empty index). For `ALTER COLUMN TYPE`, a class that is the source type's default
 follows the new type's default. A nondefault class requires the same name on the new type
@@ -1366,8 +1374,11 @@ directory entry resolves against the handle's registry once, before any table is
 whose registered `component_id`, `version`, layout class (with its width), kind (§2.3) or
 GiST-opclass flag (§8) differs, or one with a reference that carries a typmod (§2.5) of a type now
 registered without one, is **unavailable** for that handle, and so is **every** use of it — the
-verdict is per entry, per file, not per use (`format_version` 74; through v73 it was per use). The
-classes compared are the uses' (§8): for every typmod a reference uses, `rule(typmod)` of the
+verdict is per entry, per file, not per use (`format_version` 74; through v73 it was per use).
+Adding a type's first GiST class changes that flag even for a `varbytes` or `bytes(n)`
+column on a table with no indexes over the type.
+
+The classes compared are the uses' (§8): for every typmod a reference uses, `rule(typmod)` of the
 registered class rule must be the pair's class, or the entry's class where there is no pair; the
 entry's class must be the registered class. So a rule that now names another class for a recorded
 typmod (or none of the type's lane value), or a rule added or removed where a use records a class

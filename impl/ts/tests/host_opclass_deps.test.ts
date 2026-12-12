@@ -8,7 +8,7 @@
 // impl/go/host_opclass_deps_test.go.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -21,9 +21,11 @@ import {
   type HostGistOpclassSpec,
   type HostGistOrder,
   type HostGistPredicate,
+  hostValue,
   openDatabase,
 } from "../src/lib.ts";
 import { boolValue, float64Value, render, type Value } from "../src/value.ts";
+import { specPath } from "./tomlmini.ts";
 import { queryOutcome } from "./util.ts";
 
 const BAND_COMPONENT = "com.example/band";
@@ -554,6 +556,126 @@ test("functional GiST keys pin their function, result type and named class", () 
     assert.deepEqual([report.skipped, report.findings], [[], []]);
   } finally {
     db.close();
+  }
+});
+
+// A zero version omits the registration. Only the variable-width type can
+// opt out of comparison, so its expression keys require host GiST bounds.
+function labelEnv(fixed: boolean, type: number, fn: number, op: number, tz: boolean): Environment {
+  const b = Environment.builder();
+  if (tz) b.loadTimeZoneData(new Uint8Array(readFileSync(specPath("tz/fixtures/tzdata.jtz"))));
+  if (type === 0) return b.build();
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  b.registerType({
+    name: "label",
+    componentId: "test/label",
+    version: type,
+    class: fixed ? "bytes(1)" : "varbytes",
+    comparable: fixed,
+    input: (s: string) => encoder.encode(s),
+    output: (v: Uint8Array) => decoder.decode(v),
+  });
+  if (fn)
+    b.registerFunction({
+      name: "as_label",
+      argTypes: ["text"],
+      result: "label",
+      volatility: "immutable",
+      componentId: "test/as_label",
+      semanticVersion: fn,
+      kernel: (_, args) => hostValue("label", encoder.encode(render(args[0]!))),
+    });
+  if (op)
+    b.registerGistOpclass("label", {
+      name: "label_ops",
+      version: op,
+      union: () => new Uint8Array(),
+      consistent: () => true,
+    });
+  return b.build();
+}
+
+test("GiST expression dependencies survive reopen, rebuild and drop", () => {
+  const original = labelEnv(false, 1, 1, 1, true);
+  const path = createFile("dependencies.jed", original, [
+    "CREATE TABLE t(id i32 PRIMARY KEY, raw text, stamp timestamptz)",
+    "INSERT INTO t SELECT i,i::text,NULL FROM generate_series(1,30) i",
+    "CREATE INDEX projected ON t USING gist(id,as_label(raw),as_label(raw) label_ops) WHERE raw IS NOT NULL AND (stamp AT TIME ZONE 'America/New_York') IS NULL",
+  ]);
+  const check = (db: Database, reason?: string) => {
+    const report = db.integrityCheck("main", { level: "full" });
+    assert.deepEqual(report.findings, []);
+    assert.deepEqual(report.skipped, reason ? [{ object: "projected", reason }] : []);
+  };
+  let db = openFile(path, original);
+  try {
+    check(db);
+  } finally {
+    db.close();
+  }
+  const insert = "INSERT INTO t VALUES (31,'31',NULL)";
+  const cases = readFileSync(specPath("conformance/storage/gist_dependencies.tsv"), "utf8");
+  for (const line of cases.split("\n")) {
+    if (line === "" || line.startsWith("#")) continue;
+    const [type, fn, op, tz, reason, code] = line.split("\t");
+    assert.ok(reason && code, line);
+    db = openFile(path, labelEnv(false, Number(type), Number(fn), Number(op), tz === "1"));
+    try {
+      assert.deepEqual(ints(db, "SELECT count(*) FROM t"), [30n], line);
+      check(db, reason);
+      wantCode(db, insert, code);
+    } finally {
+      db.close();
+    }
+  }
+  const current = labelEnv(false, 1, 2, 2, true);
+  db = openFile(path, current);
+  try {
+    wantOK(db, "REINDEX INDEX projected");
+    wantOK(db, "UPDATE t SET raw=NULL WHERE id=2");
+    wantOK(db, "DELETE FROM t WHERE id=3");
+    wantOK(db, insert);
+    check(db);
+  } finally {
+    db.close();
+  }
+  db = openFile(path, current);
+  try {
+    check(db);
+    wantOK(db, "DROP INDEX projected");
+  } finally {
+    db.close();
+  }
+  db = openFile(path, Environment.builder().build());
+  try {
+    wantOK(db, "INSERT INTO t VALUES (32,'32',NULL)");
+    check(db);
+  } finally {
+    db.close();
+  }
+});
+
+test("adding a GiST class changes stored type identity before any index exists", () => {
+  for (const fixed of [false, true]) {
+    const original = labelEnv(fixed, 1, 1, 0, false);
+    const path = createFile(`labels-${fixed}.jed`, original, [
+      "CREATE TABLE t(raw text, k label GENERATED ALWAYS AS (as_label(raw)) STORED)",
+      "INSERT INTO t(raw) VALUES ('a')",
+    ]);
+    let db = openFile(path, labelEnv(fixed, 1, 1, 1, false));
+    try {
+      wantCode(db, "SELECT k FROM t", "XX002");
+      wantCode(db, "CREATE INDEX labels ON t USING gist(k)", "XX002");
+    } finally {
+      db.close();
+    }
+    db = openFile(path, original);
+    try {
+      wantOK(db, "SELECT k FROM t");
+    } finally {
+      db.close();
+    }
   }
 });
 

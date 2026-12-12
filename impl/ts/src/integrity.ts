@@ -113,7 +113,6 @@ import {
 } from "./gist.ts";
 import { isByteaValue } from "./host_type.ts";
 import { applyTypmod } from "./host_typmod.ts";
-import { verifyIndexTimezoneDeps } from "./index_dependencies.ts";
 import type { IntegrityKindName, IntegritySkipReasonName } from "./integrity_kinds.ts";
 import type { SharedPaging } from "./paging.ts";
 import { compareBytes } from "./pmap.ts";
@@ -798,11 +797,12 @@ class Checker {
     }
   }
 
-  // resolveForCheck resolves an index for the check, or returns the first of its definition-level
-  // skips (§3.5): definitionSkip's, then a failure to resolve, then collationSkip's.
+  // Follow §3.5 skip precedence. Check host functions and types before resolveIndex
+  // tests the time zone dependencies. A stale class and missing time zone data
+  // both report XX002 on the write path.
   private resolveForCheck(table: Table, def: IndexDef): ResolvedIndex | IntegritySkipReasonName {
-    const reason = this.definitionSkip(def);
-    if (reason !== null) return reason;
+    if (indexUnparsed(def)) return "unparsable_definition";
+    if (this.hostDepsMissing(def.hostDeps)) return "missing_host_function";
     // A GiST index over a host type whose opclass this environment does not provide: its entries
     // cannot be derived (host-types.md §9).
     if (def.kind === "gist" && !gistOpsUsable(gistIndexOps(table, def))) return "missing_host_type";
@@ -822,24 +822,6 @@ class Checker {
       return resolveSkip(e);
     }
     return this.collationSkip(table, rindex) ? "missing_loaded_data" : rindex;
-  }
-
-  // definitionSkip is the first of the definition-level skips (§3.5) that applies to an index, decided
-  // from its definition and the handle's environment alone: a stored expression this binary cannot
-  // parse; a host function the environment does not register at the component and version the index
-  // pinned; a time zone the index pinned that is not loaded or is at another version. Collations are
-  // collationSkip's, after the index resolves.
-  private definitionSkip(def: IndexDef): IntegritySkipReasonName | null {
-    if (indexUnparsed(def)) return "unparsable_definition";
-    const env = this.target.storage.environment;
-    if (this.hostDepsMissing(def.hostDeps)) return "missing_host_function";
-    try {
-      verifyIndexTimezoneDeps(def.timezoneDeps, env);
-    } catch (e) {
-      if (e instanceof EngineError && e.code() === "XX002") return "missing_loaded_data";
-      throw e;
-    }
-    return null;
   }
 
   // reachesStaleDomainCheck reports whether col's type reaches a domain one of whose checks records a

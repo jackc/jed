@@ -501,10 +501,19 @@ component, version or layout class). The type is then **unavailable** for that h
 - writes to the table, `CREATE INDEX`, `REINDEX` and `ALTER TABLE` on it fail `XX002`, except
   `ALTER TABLE … DROP COLUMN` of the unavailable columns and `DROP TABLE`;
 - everything else works: other tables, `count(*)`, the table's other columns by name;
-- a GiST index over the type is not used, and the integrity check skips it with reason
-  `missing_host_type`.
+- the planner skips GiST indexes that depend on the unavailable type.
 
-Reopen with the type registered and everything works again.
+This applies even when the type appears only as the result of an indexed expression.
+Adding a type's first GiST class also changes its stored identity. Register the class
+before creating files that use the type.
+
+A full integrity check can succeed while listing skipped indexes. Check `skipped`
+alongside the findings. If several dependencies of a functional GiST index are
+unavailable, the report gives one reason. A missing or changed function
+(`missing_host_function`) takes priority over an unavailable type or operator class
+(`missing_host_type`), which takes priority over missing time zone or collation
+data (`missing_loaded_data`). Reopen with the original registrations and data to
+check those indexes.
 
 The full contract — registration errors, cast contexts, operator matching, the GiST routines'
 obligations and the file format — is in the

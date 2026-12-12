@@ -883,20 +883,15 @@ func (k *integrityChecker) engine() *engine {
 	return k.eng
 }
 
-// resolveForAgreement resolves def as the write path does for maintenance, or names the skip that
-// prevents its agreement check (§3.5), in the registered order: its stored text does not parse; a host
-// function it pinned is not registered at that component and version; a collation or time zone it
-// depends on is not loaded or is at another version.
+// resolveForAgreement follows §3.5 skip precedence. Check host functions and types
+// before resolveIndex tests the time zone dependencies. A stale class and missing
+// time zone data both report XX002 on the write path.
 func (k *integrityChecker) resolveForAgreement(table *catTable, def indexDef) (resolvedIndex, IntegritySkipReason, error) {
 	if def.unparsed() {
 		return resolvedIndex{}, IntegritySkipUnparsableDefinition, nil
 	}
-	env := k.snap.env
 	if staleHostDep(k.engine().hostRegistry(), def.HostDeps) != "" {
 		return resolvedIndex{}, IntegritySkipMissingHostFunction, nil
-	}
-	if verifyIndexTimezoneDeps(def.TimezoneDeps, env) != nil {
-		return resolvedIndex{}, IntegritySkipMissingLoadedData, nil
 	}
 	// A GiST index over a host type whose opclass this environment does not provide: its entries
 	// cannot be derived (host-types.md §9).

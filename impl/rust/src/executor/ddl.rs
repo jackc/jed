@@ -6561,10 +6561,8 @@ impl Engine {
 
     /// Resolve an index for the integrity check's agreement (spec/design/integrity-check.md §3.4,
     /// §3.5): the write path's [`resolve_index`](Self::resolve_index), except that the reasons this
-    /// environment cannot derive the index's entries are told apart, in skip precedence — stored text
-    /// this binary does not parse, then a host function not registered at the pinned component and
-    /// version, then a time zone or collation not loaded at the pinned version. Any other resolution
-    /// failure fails the call.
+    /// environment cannot derive the index's entries are told apart in skip precedence.
+    /// Check for unparsable text, then missing host functions, host types and loaded data.
     pub(crate) fn resolve_index_for_check(
         &self,
         table: &Table,
@@ -6625,14 +6623,8 @@ impl Engine {
         if stale_host_dep(reg, &def.host_deps).is_some() {
             host = true;
         }
-        if verify_index_timezone_deps(&def.timezone_deps, &self.session.env).is_err() {
-            loaded = true;
-        }
         if host {
             return Ok(Err(IndexDeriveSkip::HostFunction));
-        }
-        if loaded {
-            return Ok(Err(IndexDeriveSkip::LoadedData));
         }
         // Nor can a key over a custom-key host type whose key code is not registered
         // (host-types.md §2.3, §9).
@@ -6657,6 +6649,11 @@ impl Engine {
         // step 7c).
         if verify_opclass_deps(table, def).is_err() {
             return Ok(Err(IndexDeriveSkip::HostType));
+        }
+        // An unavailable GiST expression result type also raises XX002.
+        // Only classify it as missing loaded data after checking the host types.
+        if loaded || verify_index_timezone_deps(&def.timezone_deps, &self.session.env).is_err() {
+            return Ok(Err(IndexDeriveSkip::LoadedData));
         }
         if let Some(e) = other {
             return Err(e);
