@@ -1,0 +1,18 @@
+# The first key has an opaque union and the second key is canonical.
+# Search the same middle entry as gist_edit with both classes in one index.
+warmup = 3
+samples = 11
+extension = "layouts"
+setup = [
+  "CREATE TABLE points (id i32 PRIMARY KEY, v band64)",
+  "INSERT INTO points SELECT i, band64(i) FROM generate_series(1, 2000) AS s(i)",
+  "CREATE INDEX points_v ON points USING gist(v band_eq_ops, v band_ops)",
+  "CREATE TABLE notes (id i32 PRIMARY KEY)"
+]
+probe = "SELECT id FROM points WHERE v = '#1000'::band64"
+unrelated = "INSERT INTO notes VALUES (7)"
+edit = "UPDATE points SET v = '#2001' WHERE id = 1000"
+check = "SELECT id FROM notes WHERE id = 7 AND (SELECT id FROM points WHERE v = '#2001'::band64) = 1000 AND NOT EXISTS (SELECT 1 FROM points WHERE v = '#1000'::band64)"
+insert = "INSERT INTO points VALUES (2001, '#1000')"
+delete = "DELETE FROM points WHERE id = 1000"
+answer = "1000,7,2001"

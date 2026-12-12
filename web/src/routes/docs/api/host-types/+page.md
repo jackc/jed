@@ -73,6 +73,14 @@ On the same environment builder, a host also registers:
   "=", right: <the type> }`, TypeScript `{ symbol: "=", right: <the type> }`), which then serves
   `col = q` and `EXCLUDE (col WITH =)`.
 
+  To skip unrelated branches during a delete or update, a class can opt in with
+  Go `CanonicalUnion`, Rust `canonical_union` or TypeScript `canonicalUnion`.
+  Set it to true only when merging a nonempty parent bound with **any leaf
+  below it** always reproduces the exact parent bytes. A common prefix has
+  this property. Adding an address that already shares the prefix leaves it
+  unchanged. The default is false. An incorrect promise can leave an obsolete
+  entry in the index.
+
   A class can also accelerate a **function call**. Register its name, full argument types,
   zero-based indexed positions and a prepare callback in Go `PredicateBounds`, Rust
   `predicate_bounds` or TypeScript `predicateBounds`. The function must belong to the

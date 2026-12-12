@@ -1792,6 +1792,7 @@ function registerBand(b: EnvironmentBuilder): void {
   });
   b.registerGistOpclass("band64", {
     name: "band_ops",
+    canonicalUnion: true,
     predicateBounds: [
       {
         name: "band_lt",

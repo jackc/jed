@@ -1114,6 +1114,7 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "host.operators",
   "host.gist_opclass",
   "host.gist_predicates",
+  "host.gist_canonical_union",
   "host.named_gist_opclass",
   "host.key_bounds",
   "host.constant_folding",

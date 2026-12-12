@@ -104,6 +104,7 @@ fn versioned_band_env(
                 union: Some(Arc::new(|a: &[u8], c: &[u8]| {
                     [(&a[..8]).min(&c[..8]), (&a[8..]).max(&c[8..])].concat()
                 })),
+                canonical_union: false,
                 consistent: Some(Arc::new(move |bound: &[u8], _: &str, q: &Value| {
                     let q = int_of(q);
                     band_floor(key(&bound[..8])) <= q && q <= band_floor(key(&bound[8..]))
@@ -175,6 +176,7 @@ fn equality_class(name: &str, version: u32) -> HostGistOpclass {
         }],
         leaf_key: Some(Arc::new(move |k| [&[version as u8][..], k].concat())),
         union: Some(Arc::new(|_, _| vec![0])),
+        canonical_union: false,
         consistent: Some(Arc::new(move |k, _, _| {
             assert!(k == [0] || k[0] == version as u8);
             true
@@ -577,6 +579,7 @@ fn host_opclass_bool_class() {
                     vec![1 << (k[0] & 1)]
                 })),
                 union: Some(Arc::new(|a: &[u8], c: &[u8]| vec![a[0] | c[0]])),
+                canonical_union: false,
                 consistent: Some(Arc::new(|bound: &[u8], _: &str, q: &Value| {
                     let bit = if matches!(q, Value::Bool(true)) { 2 } else { 1 };
                     bound[0] & bit != 0

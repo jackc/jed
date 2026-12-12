@@ -78,6 +78,24 @@ fn sort_by_bound(children: &mut [ChildEntry]) {
     children.sort_by(|a, b| bound_total_cmp(&a.bound, &b.bound));
 }
 
+/// Test native components first. A host can also rule out a subtree if
+/// adding any descendant leaf is guaranteed to preserve the cover's bytes.
+fn may_contain_leaf(cover: &[GistBoundKey], leaf: &[GistBoundKey]) -> bool {
+    if !contains_bound(cover, leaf) {
+        return false;
+    }
+    for (outer, inner) in cover.iter().zip(leaf) {
+        if let (GistBoundKey::Host(class, bound), GistBoundKey::Host(_, key)) = (outer, inner)
+            && class.canonical_union
+            && !bound.is_empty()
+            && class.union_bounds(bound, key) != *bound
+        {
+            return false;
+        }
+    }
+    true
+}
+
 struct Edit<'a> {
     tree: &'a GistTree,
     entry: LeafEntry,
@@ -148,7 +166,7 @@ impl Edit<'_> {
                 for (i, child) in children.iter().enumerate() {
                     let candidate = match target {
                         Some(slot) => i == slot,
-                        None => contains_bound(&child.bound, &self.entry.bound),
+                        None => may_contain_leaf(&child.bound, &self.entry.bound),
                     };
                     if candidate
                         && let Some(result) =

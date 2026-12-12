@@ -127,7 +127,14 @@ function register(b: EnvironmentBuilder): void {
     for (const right of ["inet", "cidr"]) {
       for (const o of NETWORK_OPS) operators.push({ symbol: o.symbol, right });
     }
-    b.registerGistOpclass(t, { name: "inet_ops", operators, leafKey, union, consistent });
+    b.registerGistOpclass(t, {
+      name: "inet_ops",
+      operators,
+      leafKey,
+      union,
+      canonicalUnion: true,
+      consistent,
+    });
   }
 }
 

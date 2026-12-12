@@ -436,6 +436,19 @@ function editInterior(children: GistChildEntry[], origin?: DiskGist): ResidentNo
   return { leaf: false, children, origin };
 }
 
+// A canonical host union can exclude an old leaf after the native checks.
+// Structural validation still checks host covers by folding the whole child.
+function mayContainLeaf(cover: GistBound[], leaf: GistBound[]): boolean {
+  if (!gistBoundContains(cover, leaf)) return false;
+  for (let i = 0; i < cover.length; i++) {
+    const a = cover[i]!;
+    if (!("host" in a) || !a.host.canonicalUnion || a.hb.length === 0) continue;
+    const b = leaf[i]!;
+    if ("host" in b && cmpBytes(a.host.union(a.hb, b.hb), a.hb) !== 0) return false;
+  }
+  return true;
+}
+
 // A mutation returns the new root, or null for a duplicate insert or missed
 // remove. Older statement snapshots and savepoints share every untouched node.
 export function* editGistSteps(
@@ -487,13 +500,12 @@ export function* editGistSteps(
       }
 
       // Insert follows one penalty path. Delete follows every possible path
-      // in slot order until it finds the exact leaf. A host cover alone
-      // cannot prove absence, so only the native components can prune here.
+      // in slot order until it finds the exact leaf.
       const first = remove ? 0 : chooseChild(node.children, ops, entry.bound);
       const end = remove ? node.children.length : first + 1;
       for (let i = first; i < end; i++) {
         const child = node.children[i]!;
-        if (remove && !gistBoundContains(child.bound, entry.bound)) continue;
+        if (remove && !mayContainLeaf(child.bound, entry.bound)) continue;
         const changed = yield* edit(child.node, depth + 1, child.bound);
         if (changed === null) continue;
         const children = node.children.slice();
@@ -820,8 +832,7 @@ export function gistBoundContains(outer: GistBound[], inner: GistBound[]): boole
   for (let i = 0; i < outer.length; i++) {
     const a = outer[i]!;
     const b = inner[i]!;
-    // A host union need not be idempotent. A single descendant cannot
-    // prove non-containment; validate host covers from the whole child.
+    // Generic containment cannot assume that a host union is canonical.
     if ("host" in a) continue;
     if ("rng" in a) {
       if (!rangeContains(a.rng, (b as { rng: RangeVal }).rng)) return false;

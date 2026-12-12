@@ -1331,6 +1331,7 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 			}
 			return append(append([]byte(nil), lo...), hi...)
 		},
+		CanonicalUnion: true,
 		Consistent: func(bound []byte, symbol string, q jed.Value) bool {
 			if symbol == "=" {
 				v, _ := q.HostInt()

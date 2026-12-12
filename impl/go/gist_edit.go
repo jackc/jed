@@ -4,7 +4,10 @@ package jed
 // the current private root. The statement-visible root, savepoints and older
 // snapshots keep their immutable nodes until the writer publishes its root.
 
-import "slices"
+import (
+	"bytes"
+	"slices"
+)
 
 func (s *tableStore) editGist(key []byte, insert bool, meter *costMeter) (bool, error) {
 	next := *s.gist
@@ -167,10 +170,27 @@ func (t *gistTree) remove(entry gistLeafEntry, work *gistEditWork) (bool, error)
 	return true, nil
 }
 
+// A changed canonical union disproves containment. An equal union says
+// only to keep looking, as do opaque classes and empty host covers.
+func gistMayContainLeaf(cover, leaf []gistBound) bool {
+	if !nativeGistBoundsContain(cover, leaf) {
+		return false
+	}
+	for i := range cover {
+		c := &cover[i]
+		if c.host == nil || !c.host.canonicalUnion || len(c.hb) == 0 {
+			continue
+		}
+		if !bytes.Equal(c.host.union(c.hb, leaf[i].hb), c.hb) {
+			return false
+		}
+	}
+	return true
+}
+
 // A nil result means the entry was absent. An empty node asks the caller
 // to drop that slot. Overlapping covers can require multiple descents, but
-// only the successful path acquires private copies. A host union is opaque,
-// so only native components can disprove containment.
+// only the successful path acquires private copies.
 func gistRemoveNode(ref *gistNode, entry gistLeafEntry, work *gistEditWork) (*gistNode, error) {
 	node, err := work.visit(ref)
 	if err != nil {
@@ -187,7 +207,7 @@ func gistRemoveNode(ref *gistNode, entry gistLeafEntry, work *gistEditWork) (*gi
 		return next, nil
 	}
 	for i, c := range node.children {
-		if !nativeGistBoundsContain(c.bound, entry.bound) {
+		if !gistMayContainLeaf(c.bound, entry.bound) {
 			continue
 		}
 		child, err := gistRemoveNode(c.node, entry, work)

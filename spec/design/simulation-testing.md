@@ -630,9 +630,11 @@ table the transaction changed becomes *maybe*: its next use re-establishes it id
 table also re-creates them (`CREATE MATERIALIZED VIEW IF NOT EXISTS`) and refreshes each, which
 settles whether it is populated; only a populated materialized view of a certain table is read.
 
-Writer reads of a single-column range or `band64` GiST index can compare the filtered count
-with the count obtained by evaluating its predicate for each row. The generator also runs
-these comparisons directly after updates and deletions, including on partial indexes, while
+Writer reads of a single-column range, `band64`, `inet` or `cidr` GiST index can compare
+the filtered count with the count obtained by evaluating its predicate for each row.
+The generator also runs
+these comparisons directly after updates and deletions, including on partial indexes.
+Network overlap probes exercise common prefixes in both address families while
 the writer still has a mix of private and committed nodes. The driver fails a run if a
 `gist_count_mismatch` query returns a row or rejects its test input with `22P02`.
 Regression traces also probe pinned readers across edits, collapse roots, split them again

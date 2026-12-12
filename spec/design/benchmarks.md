@@ -66,6 +66,31 @@ eleven samples per version. Times include run-to-run noise.
 | Rust | 5.094 → 5.003 | 0.437 → 0.442 | 5.003 → 4.939 |
 | TypeScript | 7.238 → 7.539 | 0.912 → 0.869 | 6.704 → 7.812 |
 
+The same lookup with `JED_GIST_WORKLOAD=bench/corpus/gist_edit_mixed.toml`
+indexes `v` twice, first with the opaque `band_eq_ops`, then the canonical
+`band_ops`. The second key alone can rule out a branch during removal.
+
+**Canonical union pruning.** The following medians in milliseconds compare
+the accounting change (`fe745c5c2`) with pruning for the single-key workload.
+For the mixed key the baseline is `9bf9843ff`, so that comparison includes
+accounting too. Both use the same three warmups and eleven samples above.
+The file hashes for both copies matched across versions and cores. A faster
+removal changes how much of the tree the writer reads, with identical writes.
+
+| Core | Single update | Single delete | Mixed update | Mixed delete |
+| --- | ---: | ---: | ---: | ---: |
+| Go | 4.414 → 0.618 | 3.577 → 0.546 | 3.647 → 0.418 | 3.786 → 0.388 |
+| Rust | 5.003 → 0.492 | 4.939 → 0.421 | 5.325 → 0.499 | 5.247 → 0.429 |
+| TypeScript | 7.539 → 1.543 | 7.812 → 1.331 | 7.970 → 1.506 | 7.196 → 1.348 |
+
+The TypeScript insert rose from 0.869 to 1.275 ms on the single-key run.
+In a longer comparison of `9bf9843ff` with both changes (same single-key
+workload, 30 warmups and 51 samples), it rose from 1.179 to 1.285 ms.
+Inserts use the penalty path and get no removal pruning. In that longer
+comparison the update and delete respectively took 3.310 → 0.512 and
+3.298 → 0.540 ms in Go, 5.937 → 0.642 and 5.900 → 0.583 ms in Rust, and
+7.193 → 1.637 and 7.035 → 1.529 ms in TypeScript.
+
 The driver checks query results on every iteration, compares both final file hashes
 across cores and reads all four commit manifest counts. Raw samples and medians go
 to `bench/results/gist-<stamp>` or `JED_GIST_RESULTS`. To compare older cores,

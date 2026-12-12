@@ -28,6 +28,8 @@ export function configure(builder: EnvironmentBuilder): void {
           }
         }
       ],
+      // Merging a prefix with any address below it keeps that prefix.
+      canonicalUnion: true,
       union(a, b) {
         let i = 0;
         while (i < a.length && i < b.length && a[i] === b[i]) i++;

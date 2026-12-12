@@ -147,6 +147,7 @@ fn host_class_lane_registration() {
         operators: Vec::new(),
         leaf_key: Some(Arc::new(|b: &[u8]| b.to_vec())),
         union: Some(Arc::new(|a: &[u8], _: &[u8]| a.to_vec())),
+        canonical_union: false,
         consistent: Some(Arc::new(|_: &[u8], _: &str, _: &Value| true)),
     };
     assert_eq!(

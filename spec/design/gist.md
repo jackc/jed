@@ -211,10 +211,14 @@ entry operations implement partial indexes and exclusion constraints.
   right sibling before sorting. A root split starts with [left, right].
 - **Remove** searches for the exact bound and storage key depth first in slot
   order. Skip a child if any native component cannot contain the old bound.
-  All range covers contain the empty range. A host component cannot exclude
-  a child here. Its union need not be idempotent and its search operator need
-  not recognize its own leaf keys. Stop at the first exact match. A miss
-  leaves the root untouched and reports no removal to the caller.
+  All range covers contain the empty range. After native checks, consider host
+  components in key order. For a nonempty cover `P` whose selected operator class
+  declares [canonical union](host-types.md#71-bound-bytes), skip the child if
+  `union(P, old_leaf)` differs from `P` byte for byte. Any one component can
+  exclude the child. Ignore other host components, including empty covers.
+  Never call a query operator or `consistent` to locate the old key. Stop at
+  the first exact match. A miss leaves the root untouched and reports no removal
+  to the caller.
 - Drop an empty child. Keep nonempty children at their original depth, including
   an interior with a single child. Collapse a one-child root repeatedly. An
   empty tree has no page. A temporary empty state between removals and inserts

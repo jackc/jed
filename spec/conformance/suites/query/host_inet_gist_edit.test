@@ -1,0 +1,42 @@
+# IPv4 and IPv6 occupy disjoint children in each five-row tree. Removing
+# the last row visits only the root and right leaf of each index.
+# requires: host.types, host.operators, host.gist_opclass, host.gist_canonical_union, ddl.create_table, ddl.primary_key, ddl.gist_index, query.gist_scan, query.point_lookup, dml.insert, dml.insert_multi_row, dml.delete, query.select, query.where_eq, query.order_by, types.i32, resource.cost_metering
+# load-extension: inet
+
+statement ok
+CREATE TABLE networks (id i32 PRIMARY KEY, addr inet, net cidr)
+
+statement ok
+INSERT INTO networks VALUES
+  (1,'10.1.0.1/13','10.0.0.0/13'),
+  (2,'10.2.0.1/24','10.2.0.0/24'),
+  (3,'192.168.0.1','192.168.0.0/16'),
+  (4,'2001:db8:1::a/48','2001:db8:1::/48'),
+  (5,'2001:db8:2::b/63','2001:db8:2::/63')
+
+statement ok
+CREATE INDEX addr_g ON networks USING gist(addr inet_ops)
+
+statement ok
+CREATE INDEX net_g ON networks USING gist(net inet_ops)
+
+# PK lookup costs 3. Each index adds 2 page reads and 1 descent.
+# cost: 9
+statement ok
+DELETE FROM networks WHERE id=5
+
+query I nosort
+SELECT id FROM networks WHERE addr && '2001:db8::/32' ORDER BY id
+----
+4
+
+# Both root collapses add a promotion visit.
+# cost: 11
+statement ok
+DELETE FROM networks WHERE id=4
+
+query I nosort
+SELECT id FROM networks WHERE net >>= '10.2.0.1' ORDER BY id
+----
+1
+2

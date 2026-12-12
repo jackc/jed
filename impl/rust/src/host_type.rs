@@ -946,6 +946,10 @@ pub struct HostGistOpclass {
     pub leaf_key: Option<HostGistLeafKey>,
     /// A bound covering both bounds. Required.
     pub union: Option<HostGistUnion>,
+    /// For any nonempty cover and every descendant leaf, `union(cover, leaf)`
+    /// returns the exact bytes of the cover, even for a single leaf. Set this
+    /// to enable pruning during removal. A false promise can leave stale entries.
+    pub canonical_union: bool,
     /// Whether a row under a bound could satisfy `value SYMBOL query`. Required.
     pub consistent: Option<HostGistConsistent>,
     /// The identity of the opclass's routines, which a GiST index over it records
@@ -1701,6 +1705,7 @@ pub struct HostGistEntry {
     pub(crate) predicates: BTreeMap<(usize, usize), HostGistPrepare>,
     pub(crate) leaf_key: Option<HostGistLeafKey>,
     pub(crate) union: HostGistUnion,
+    pub(crate) canonical_union: bool,
     pub(crate) consistent: Option<HostGistConsistent>,
 }
 
@@ -1808,6 +1813,7 @@ pub(crate) fn missing_host_gist() -> Arc<HostGistEntry> {
                 predicates: BTreeMap::new(),
                 leaf_key: None,
                 union: Arc::new(|_: &[u8], _: &[u8]| Vec::new()),
+                canonical_union: false,
                 consistent: None,
             })
         })
@@ -4756,6 +4762,7 @@ impl HostTypeRegistry {
             predicates,
             leaf_key: op.leaf_key,
             union,
+            canonical_union: op.canonical_union,
             consistent: Some(consistent),
         });
         if named {
@@ -6088,6 +6095,7 @@ mod tests {
             operators: Vec::new(),
             leaf_key: None,
             union: None,
+            canonical_union: false,
             consistent: None,
         };
         assert_eq!(code(r.register_gist_opclass("uuid", op, false)), "42501");

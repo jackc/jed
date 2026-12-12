@@ -24,6 +24,8 @@ fn main() -> jed::Result<()> {
                 }),
             }],
             leaf_key: None,
+            // Merging a prefix with any address below it keeps that prefix.
+            canonical_union: true,
             union: Some(Arc::new(|a, b| {
                 let n = a.iter().zip(b).take_while(|(x, y)| x == y).count();
                 a[..n].to_vec()

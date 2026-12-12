@@ -511,6 +511,9 @@ export interface HostGistOpclassSpec {
   predicateBounds?: HostGistPredicate[];
   leafKey?: (body: Uint8Array) => Uint8Array;
   union: (a: Uint8Array, b: Uint8Array) => Uint8Array;
+  // Enables pruning on removal. For every nonempty cover P and every leaf L
+  // below it, union(P, L) must equal P byte for byte, even for a single leaf.
+  canonicalUnion?: boolean;
   consistent: (bound: Uint8Array, symbol: string, query: Value) => boolean;
   // componentId and version identify the opclass's routines, which a GiST index over it records
   // (builtin-registration.md §7 step 7c): a reopen under another identity or version makes the
@@ -1855,6 +1858,7 @@ export class HostGistEntry {
   readonly predicates: GistPredicateMap;
   readonly leafKey: ((body: Uint8Array) => Uint8Array) | null;
   readonly union: (a: Uint8Array, b: Uint8Array) => Uint8Array;
+  readonly canonicalUnion: boolean;
   readonly consistent: (bound: Uint8Array, symbol: string, query: Value) => boolean;
 
   constructor(
@@ -1866,6 +1870,7 @@ export class HostGistEntry {
     componentId = "",
     version = 0,
     predicates: GistPredicateMap = new Map(),
+    canonicalUnion = false,
   ) {
     this.name = name;
     this.componentId = componentId;
@@ -1874,6 +1879,7 @@ export class HostGistEntry {
     this.predicates = predicates;
     this.leafKey = leafKey;
     this.union = union;
+    this.canonicalUnion = canonicalUnion;
     this.consistent = consistent;
   }
 
@@ -3699,6 +3705,7 @@ export function registerHostGistOpclass(
     op.componentId !== undefined && op.componentId !== "" ? op.componentId : e.componentId,
     op.version !== undefined && op.version !== 0 ? op.version : e.version,
     resolveGistPredicates(reg, functions, e, op.predicateBounds ?? []),
+    op.canonicalUnion === true,
   );
   if (named) {
     e.namedGist ??= new Map();
@@ -4302,6 +4309,7 @@ export function copyRegistration(
       g.componentId,
       g.version,
       g.predicates,
+      g.canonicalUnion,
     );
   for (const c of types) {
     if (c.gin !== null) {

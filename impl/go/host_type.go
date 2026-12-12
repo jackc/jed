@@ -494,6 +494,10 @@ type HostGistOpclass struct {
 	LeafKey func(body []byte) []byte
 	// Union returns a bound covering both bounds.
 	Union func(a, b []byte) []byte
+	// CanonicalUnion lets removals skip unrelated subtrees. Enable it only
+	// when Union(cover, leaf) returns cover byte for byte for every nonempty
+	// subtree cover and every leaf below it, including singleton subtrees.
+	CanonicalUnion bool
 	// Consistent reports whether a row whose value lies under bound could satisfy
 	// `value SYMBOL query`. It may answer true too often (the row is rechecked), never false
 	// wrongly.
@@ -1236,13 +1240,14 @@ type hostGistEntry struct {
 	name string
 	// componentID and version are the opclass's identity, recorded by a GiST index over it
 	// (builtin-registration.md §7 step 7c).
-	componentID string
-	version     uint32
-	ops         []hostGistOp
-	predicates  map[hostGistPredicateKey]*hostGistPredicate
-	leafKey     func(body []byte) []byte
-	union       func(a, b []byte) []byte
-	consistent  func(bound []byte, symbol string, query Value) bool
+	componentID    string
+	version        uint32
+	ops            []hostGistOp
+	predicates     map[hostGistPredicateKey]*hostGistPredicate
+	leafKey        func(body []byte) []byte
+	union          func(a, b []byte) []byte
+	canonicalUnion bool
+	consistent     func(bound []byte, symbol string, query Value) bool
 }
 
 // A function ID identifies its exact overload in the frozen registry.
@@ -2931,7 +2936,10 @@ func (b *EnvironmentBuilder) resolveGist(e *hostTypeEntry, op *HostGistOpclass) 
 	if op.Union == nil || op.Consistent == nil {
 		return nil, newError(InvalidParameterValue, "host type "+e.name+": GiST opclass needs Union and Consistent")
 	}
-	g := &hostGistEntry{name: op.Name, componentID: op.ComponentID, version: op.Version, leafKey: op.LeafKey, union: op.Union, consistent: op.Consistent}
+	g := &hostGistEntry{
+		name: op.Name, componentID: op.ComponentID, version: op.Version,
+		leafKey: op.LeafKey, union: op.Union, canonicalUnion: op.CanonicalUnion, consistent: op.Consistent,
+	}
 	if g.componentID == "" {
 		g.componentID = e.componentID
 	}

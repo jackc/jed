@@ -351,6 +351,7 @@ fn host_type_registration_errors() {
         leaf_key: None,
         union: with_union
             .then(|| -> jed::HostGistUnion { Arc::new(|a: &[u8], _: &[u8]| a.to_vec()) }),
+        canonical_union: false,
         consistent: Some(Arc::new(|_: &[u8], _: &str, _: &Value| true)),
     };
     for (typ, op, want) in [
@@ -827,6 +828,7 @@ fn host_type_class_registration() {
         operators: Vec::new(),
         leaf_key: Some(Arc::new(|b: &[u8]| b.to_vec())),
         union: Some(Arc::new(|a: &[u8], _: &[u8]| a.to_vec())),
+        canonical_union: false,
         consistent: Some(Arc::new(|_: &[u8], _: &str, _: &Value| true)),
     };
     if let Err(e) = b.clone().register_gist_opclass("num", op) {
@@ -1870,6 +1872,7 @@ fn host_type_bool_class() {
         operators: Vec::new(),
         leaf_key: Some(Arc::new(|b: &[u8]| b.to_vec())),
         union: Some(Arc::new(|a: &[u8], _: &[u8]| a.to_vec())),
+        canonical_union: false,
         consistent: Some(Arc::new(|_: &[u8], _: &str, _: &Value| true)),
     };
     if let Err(e) = b.clone().register_gist_opclass("tb", op) {
@@ -3201,6 +3204,7 @@ fn host_type_class_rule() {
         operators: Vec::new(),
         leaf_key: None,
         union: Some(Arc::new(|a: &[u8], _: &[u8]| a.to_vec())),
+        canonical_union: false,
         consistent: Some(Arc::new(|_: &[u8], _: &str, _: &Value| true)),
     };
     match b.register_gist_opclass("cr", op) {

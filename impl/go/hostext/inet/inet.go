@@ -97,7 +97,7 @@ func register(b *jed.EnvironmentBuilder) error {
 		}
 		if err := b.RegisterGistOpclass(t, &jed.HostGistOpclass{
 			Name: "inet_ops", Operators: ops,
-			LeafKey: leafKey, Union: union, Consistent: consistent,
+			LeafKey: leafKey, Union: union, CanonicalUnion: true, Consistent: consistent,
 		}); err != nil {
 			return err
 		}

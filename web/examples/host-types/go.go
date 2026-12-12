@@ -33,6 +33,8 @@ func main() {
 					return func(bound []byte) bool { return len(bound) == 0 || bound[0] == family }
 				},
 			}},
+			// Merging a prefix with any address below it keeps that prefix.
+			CanonicalUnion: true,
 			Union: func(a, b []byte) []byte {
 				i := 0
 				for i < len(a) && i < len(b) && a[i] == b[i] {

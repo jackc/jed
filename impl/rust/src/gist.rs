@@ -630,8 +630,8 @@ fn contains_bound(outer: &[GistBoundKey], inner: &[GistBoundKey]) -> bool {
         (GistBoundKey::Scalar { min: a0, max: a1 }, GistBoundKey::Scalar { min: b0, max: b1 }) => {
             a0 <= b0 && b1 <= a1
         }
-        // A host has no contains method. Check its actual union against the
-        // child page in covers(), and keep all branches during an exact-key lookup.
+        // Host checks depend on the operation. covers() replays the child
+        // page's union, while may_contain_leaf() can use canonical unions.
         (GistBoundKey::Host(..), GistBoundKey::Host(..)) => true,
         _ => false,
     })

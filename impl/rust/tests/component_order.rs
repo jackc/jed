@@ -441,6 +441,7 @@ fn component_inet_owns_its_types() {
                 operators: Vec::new(),
                 leaf_key: None,
                 union: None,
+                canonical_union: false,
                 consistent: None,
             }
         )),

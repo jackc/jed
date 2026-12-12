@@ -1026,6 +1026,7 @@ gist_opclass {
   predicate_bounds: [(name, args, indexed_args, prepare)]   -- optional (§7.2.1)
   leaf_key(body)            -> bytes     -- optional; the identity by default
   union(a: bytes, b: bytes) -> bytes     -- a bound covering both
+  canonical_union: bool                  -- optional containment guarantee (§7.1), default false
   consistent(bound: bytes, symbol, query: Value) -> bool
   component_id, version                  -- the routines' identity; default the type's (format v86)
 }
@@ -1033,7 +1034,7 @@ gist_opclass {
 
 | | Go | Rust | TS |
 |---|---|---|---|
-| opclass | `HostGistOpclass{Name, Operators, PredicateBounds, LeafKey, Union, Consistent, ComponentID, Version}` | `HostGistOpclass { name, operators, predicate_bounds, leaf_key, union, consistent, component_id, version }` | `{ name, operators, predicateBounds?, leafKey?, union, consistent, componentId?, version? }` |
+| opclass | `HostGistOpclass{Name, Operators, PredicateBounds, LeafKey, Union, CanonicalUnion, Consistent, ComponentID, Version}` | `HostGistOpclass { name, operators, predicate_bounds, leaf_key, union, canonical_union, consistent, component_id, version }` | `{ name, operators, predicateBounds?, leafKey?, union, canonicalUnion?, consistent, componentId?, version? }` |
 | default | `EnvironmentBuilder.RegisterGistOpclass(typeName, op)` | `register_gist_opclass(type_name, op)` | `registerGistOpclass(typeName, op)` |
 | additional | `EnvironmentBuilder.RegisterNamedGistOpclass(typeName, op)` | `register_named_gist_opclass(type_name, op)` | `registerNamedGistOpclass(typeName, op)` |
 
@@ -1049,8 +1050,8 @@ gist_opclass {
 - **The tree is jed's.** The bound order is the bound's **bytes** (the scalar `=` opclass rule,
   [gist.md §4](gist.md)); `penalty` is jed's merged-bytes rule and `picksplit` its median split
   ([gist.md §3/§4.1](gist.md)), both computed through the host `union`. The same index edit history and host routines yield the
-  same tree across cores. When removing an exact entry, jed cannot use an opaque host
-  bound to prune a subtree. A multi-column key can still prune on its native components.
+  same tree across cores. During removal, host covers are opaque unless the selected
+  class declares the stronger guarantee below.
 - **The routines see bodies or key bytes.** `leaf_key`'s argument is the value's lane bytes (§2.1)
   for a `varbytes` or `bytes(n)` type, and the value's **key bytes** — its class's order-preserving
   key image, the bytes a B-tree keys it by ([encoding.md](encoding.md)): big-endian with the sign
@@ -1082,6 +1083,20 @@ bound ([gist.md §5.2](gist.md)) like any component. A row whose leaf bound is l
 `54000` *index row size N exceeds maximum 1024 for index* at the write (the page must hold a node of
 `GIST_FANOUT` entries). A `union` must return a bound no longer than the longer of its inputs — the
 host's obligation, which inet_ops meets (a union is a common prefix).
+
+**Canonical union.** A class may promise that for every nonempty subtree cover
+`P` and **every leaf bound** `L` below it, `union(P, L)` has exactly the bytes of
+`P`. This must hold at every depth, even for a child reduced to one entry by a
+deletion. Idempotence on equal inputs alone is insufficient. For example, adding
+a contained point to a canonical min/max interval leaves both endpoints unchanged.
+
+This promise lets [incremental removal](gist.md) reject a subtree before visiting
+it. Only the visited nodes incur traversal charges. An equal result is inconclusive,
+so removal still checks both the exact leaf bound and storage key. The host owns
+this guarantee. A false promise can leave an obsolete index entry after a write.
+Keep it disabled for unions with noncanonical encodings. The option applies per
+class, including named classes. It affects neither query consistency nor structural
+integrity checks, and changes no index bytes, recorded dependencies or build order.
 
 ### 7.2 Reads
 
@@ -1421,6 +1436,8 @@ not available: jed lexes no `&`/`|` operator and no prefix operator is overloada
 `0x00` covers both families). `union` keeps the common prefix; `consistent` descends iff the bound's
 prefix and the query's network agree on their first `min(bits, query bits)` bits (and the family
 matches) — necessary for all five operators, so it is sound; the recheck makes it exact.
+Both classes declare canonical union. Each descendant shares the masked prefix,
+and a mixed-family cover stays mixed when merged with either family.
 
 ### 11.1 The test extension: `layouts`
 
@@ -1509,9 +1526,11 @@ The same class also supports position zero of
 Its bound test accepts exactly when the minimum value is below the probe.
 See `query/host_gist_predicate_jed.test`.
 
-The default `band_ops` also supports equality. The additional `band_eq_ops` supports only
+The default `band_ops` declares canonical union for its min/max encoding and
+also supports equality. The additional `band_eq_ops` supports only
 equality. Its leaf is `0x01` followed by the eight key bytes, and its union is always `0x00`.
 The consistent test admits every interior bound and tests the exact key at a leaf.
+It leaves canonical union disabled because union changes even a singleton cover.
 The distinct encodings exercise per-key selection in `types/host_named_gist_opclass_jed.test`.
 
 Two `varbytes` types exercise §2.3's kinds:

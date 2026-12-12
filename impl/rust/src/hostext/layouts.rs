@@ -1803,6 +1803,7 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                 let hi = (&a[8..]).max(&c[8..]);
                 [lo, hi].concat()
             })),
+            canonical_union: true,
             consistent: Some(std::sync::Arc::new(
                 |bound: &[u8], symbol: &str, q: &Value| {
                     if symbol == "=" {
@@ -1830,6 +1831,7 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             }],
             leaf_key: Some(std::sync::Arc::new(|key| [&[1][..], key].concat())),
             union: Some(std::sync::Arc::new(|_, _| vec![0])),
+            canonical_union: false,
             consistent: Some(std::sync::Arc::new(|bound, _, q| {
                 bound == [0]
                     || (bound.len() == 9
