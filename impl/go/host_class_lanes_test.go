@@ -45,6 +45,9 @@ func TestHostClassLaneRegistration(t *testing.T) {
 		// No session or typmod-aware input, no class rule on these classes.
 		{jed.NewHostFloatType("f2", "c", jed.HostFloat64, degIn, degOut).WithSessionInput(func(*jed.HostContext, string) ([]byte, error) { return nil, nil }), "22023"},
 		{jed.NewHostFloatType("f3", "c", jed.HostFloat64, degIn, degOut).WithClassRule(func(int32) jed.HostClass { return jed.HostClass{} }), "22023"},
+		{jed.NewHostCodecType("f7", "c", "float64_io").
+			WithFloatTypmod(oneMod, parenOut, func(v float64, _ int32, _ bool) (float64, error) { return v, nil }).
+			WithClassRule(func(int32) jed.HostClass { return jed.HostClassVarbytes() }), "22023"},
 		// A typmod registered in another lane's form.
 		{jed.NewHostDecimalType("d2", "c", decIn, decOut).WithIntTypmod(oneMod, parenOut, func(n int64, _ int32, _ bool) (int64, error) { return n, nil }), "22023"},
 		{jed.NewHostFloatType("f4", "c", jed.HostFloat64, degIn, degOut).WithDecimalTypmod(oneMod, parenOut, func(d jed.Decimal, _ int32, _ bool) (jed.Decimal, error) { return d, nil }), "22023"},

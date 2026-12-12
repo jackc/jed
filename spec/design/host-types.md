@@ -100,10 +100,9 @@ Optionally, a **GiST opclass** (§7).
 | A type codec not offered to a host type (below) | `0A000` |
 | A typmod input on a type with no typmod, or in the other lane's form (§2.5) | `22023` |
 | A session input on a `bool` class, or in the other lane's form; no input at all (§5.1) | `22023` |
-| A typmod or session input beside a codec, or a typmod beside a codec that brings one (below) | `22023` |
+| A replacement input (typmod-aware or session-aware) beside a codec, or two sources of a typmod (below) | `22023` |
 
-**A named type codec instead of the two functions** (*built 2026-12-09, Go; Rust and TypeScript
-following*; [builtin-registration.md §3.6](builtin-registration.md) item 1). A host type may take
+**A named type codec instead of the two functions** ([builtin-registration.md §3.6](builtin-registration.md) item 1). A host type may take
 its input and output from one of jed's **type codecs**, the named engine kernels
 (`spec/functions/kernels.toml` `[[codec]]`) every built-in scalar type registers with: Go
 `NewHostCodecType(name, componentID, codec)`, listed by `EngineCodecs()`. Its layout class is the
@@ -116,9 +115,11 @@ fields (§2.5's typmod and typmod input, §5.1's session-reading input; builtin-
 step 6c item 6c): `int16_io`, `int32_io`, `int64_io`, `bool_io`, `date_io`, `bytea_io`, `uuid_io`,
 `timestamp_io` and `timestamptz_io` (*the last two built 2026-12-11 in every core*), and `float32_io`, `float64_io`, `decimal_io`, `interval_io`, `jsonb_io` and `time_io`
 (*`format_version` 83, built 2026-12-11 in every core*; builtin-registration.md
-§7 step 6c item 6d). A codec with a typmod brings it: the host type takes the codec's `typmod_in`,
-`typmod_out` and `typmod_apply` (`precision`: `(p)`, `0 … 6`, rounding), and registering a typmod
-of its own beside a codec that has one, or a typmod or session input beside any codec, is `22023`. A codec with a session input brings that too: a
+§7 step 6c item 6d). A codec with a typmod supplies all three modifier routines (§2.5).
+If the codec supplies none, a host may register its own for the codec's class. Decode with
+the codec first, then apply the modifier with the usual explicit or assignment flag. Supplying
+both sets of routines or replacing a codec's input is a registration error (`22023`).
+A codec with a session input brings that too: a
 type naming `timestamptz_io` reads an offset-less text in the session zone (a STABLE input, §5.1)
 and renders in the session zone, as `timestamptz` does, so its cast to text is STABLE and its value
 renders in the zone at any depth (an array, a record, json). That output is STABLE, as
@@ -1378,7 +1379,7 @@ among them is `42725`; `inet` registers likewise under `jed.example/inet`.
 | `wide16`, `wide32`, `wide64` | `int16`, `int32`, `int64` | as the `ord` types |
 | `twin16` | `int16` | as the `ord` types |
 | `isodate` | `int32` | `date`'s, through the `date_io` type codec (§2) |
-| `rawbytes` | `varbytes` | `bytea`'s, through the `bytea_io` type codec (§2) |
+| `rawbytes` | `varbytes` | `bytea_io` (§2), with an optional host byte limit `(n)`, 1 … 1000. Explicit casts truncate the decoded body. Oversize stores raise `22001`. |
 | `hex3`, `hex8`, `hex16` | `bytes(3)`, `bytes(8)`, `bytes(16)` | exactly `2n` hex digits, either case; output in lowercase |
 | `flag` | `bool` | exactly `yes` (true) or `no` (false); output the same |
 

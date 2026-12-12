@@ -1424,7 +1424,26 @@ function register(b: EnvironmentBuilder): void {
   // and output are bytea's (bytea_io). Neither is date or bytea: each has its own name, no function
   // and no cast but the I/O casts to text.
   b.registerType({ name: "isodate", componentId: LAYOUTS_COMPONENT_ID, codec: "date_io" });
-  b.registerType({ name: "rawbytes", componentId: LAYOUTS_COMPONENT_ID, codec: "bytea_io" });
+  b.registerType({
+    name: "rawbytes",
+    componentId: LAYOUTS_COMPONENT_ID,
+    codec: "bytea_io",
+    typmod: {
+      in: (mods) =>
+        oneModifier(mods, 1n, 1000n, "length for type rawbytes must be between 1 and 1000"),
+      out: parenTypmodOut,
+      apply(body: Uint8Array, n: number, explicit: boolean): Uint8Array {
+        if (body.length <= n) return body;
+        if (!explicit) {
+          throw new EngineError(
+            "string_data_right_truncation",
+            `value too long for type rawbytes(${n})`,
+          );
+        }
+        return body.slice(0, n);
+      },
+    },
+  });
   // twin16 casts implicitly to two built-in integer types, i32 and i64, at one cost (below).
   b.registerType({
     name: "twin16",

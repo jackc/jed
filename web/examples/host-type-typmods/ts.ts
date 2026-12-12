@@ -38,6 +38,25 @@ export function configure(builder: EnvironmentBuilder): void {
       }
     }
   });
+  // octets(2) keeps the first two bytes after bytea_io decodes the text.
+  builder.registerType({
+    name: 'octets',
+    componentId: 'example.com/tag',
+    codec: 'bytea_io',
+    typmod: {
+      in(mods: bigint[]) {
+        if (mods.length !== 1 || mods[0]! < 1n || mods[0]! > 255n) {
+          throw new EngineError(
+            'invalid_parameter_value',
+            'expected a byte count between 1 and 255'
+          );
+        }
+        return Number(mods[0]);
+      },
+      out: (n: number) => '(' + n + ')',
+      apply: (body: Uint8Array, n: number) => body.slice(0, n)
+    }
+  });
 }
 
 // In a separate Node application module:

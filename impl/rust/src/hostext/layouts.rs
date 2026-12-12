@@ -257,6 +257,17 @@ fn bounded_apply(body: &[u8], n: i32, explicit: bool) -> Result<Vec<u8>> {
     Ok(text.as_bytes()[..end].to_vec())
 }
 
+/// `rawbytes(n)` limits the decoded body to n bytes, including arbitrary non-UTF-8 data.
+fn rawbytes_apply(body: &[u8], n: i32, explicit: bool) -> Result<Vec<u8>> {
+    if !explicit && body.len() > n as usize {
+        return Err(EngineError::new(
+            SqlState::StringDataRightTruncation,
+            format!("value too long for type rawbytes({n})"),
+        ));
+    }
+    Ok(body[..body.len().min(n as usize)].to_vec())
+}
+
 /// `step64(n)`: `v` rounded toward zero to a multiple of `n` (the remainder takes `v`'s sign), which
 /// cannot overflow.
 fn step64_apply(v: i64, n: i32, _explicit: bool) -> Result<i64> {
@@ -1150,7 +1161,20 @@ fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     // and output are bytea's (bytea_io). Neither is date or bytea: each has its own name, no function
     // and no cast but the I/O casts to text.
     types.push(HostType::new_codec("isodate", COMPONENT_ID, "date_io"));
-    types.push(HostType::new_codec("rawbytes", COMPONENT_ID, "bytea_io"));
+    types.push(
+        HostType::new_codec("rawbytes", COMPONENT_ID, "bytea_io").with_typmod(
+            |mods| {
+                one_modifier(
+                    mods,
+                    1,
+                    1000,
+                    "length for type rawbytes must be between 1 and 1000",
+                )
+            },
+            paren_typmod_out,
+            rawbytes_apply,
+        ),
+    );
     // isots and isotstz name the codecs with a typmod and a session input (builtin-registration.md
     // §7 step 6c item 6c): isots is an int64 type whose input, output and precision typmod are
     // timestamp's (timestamp_io), isotstz one whose are timestamptz's (timestamptz_io): its input

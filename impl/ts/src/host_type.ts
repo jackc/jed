@@ -227,8 +227,9 @@ export type HostTypeSpec =
 // §2): its layout class is the codec's, and its values are of that class's host form — a body for
 // bytes(n) and varbytes, a bigint for an integer class, a boolean for bool. engineCodecs() lists the
 // codecs offered; naming one that does not exist is SQLSTATE 42883 at registration, and one not
-// offered to a host type (its class not yet a host's, or it has a type modifier or reads the session)
-// 0A000. `key` and `comparable: false` are varbytes only, as for HostBytesTypeSpec. registerType takes
+// offered to a host type 0A000. A type can supply a typmod when the codec does not bring one.
+// Its apply function takes the codec's lane value. The codec still supplies all text input.
+// `key` and `comparable: false` are varbytes only, as for HostBytesTypeSpec. registerType takes
 // it as an overload beside HostTypeSpec, so a HostTypeSpec literal keeps its contextual typing.
 //
 // `storedRange`, optional, is a stored-range check on a type naming an integer codec, as on
@@ -238,6 +239,14 @@ export interface HostCodecTypeSpec {
   componentId: string;
   codec: string;
   version?: number;
+  typmod?: HostTypmodSpec<
+    | HostTypmodApply
+    | HostIntTypmodApply
+    | HostFloatTypmodApply
+    | HostDecimalTypmodApply
+    | HostIntervalTypmodApply
+    | HostJsonbTypmodApply
+  >;
   key?: HostTypeKey;
   comparable?: boolean;
   category?: string;
@@ -3110,7 +3119,7 @@ function addHostType(
   const preferred = t.preferred === true;
   const cls = HOST_CLASS_OF_CODE.get(layout.classCode);
   const isInt = cls === "int16" || cls === "int32" || cls === "int64";
-  const tmSpec = codec !== null ? undefined : spec.typmod;
+  const tmSpec = spec.typmod;
   if (cls === "bool" && tmSpec !== undefined && tmSpec !== null) {
     // A bool type takes no typmod (layout-classes.md §13.7 7d item 2).
     throw engineError(
@@ -3237,7 +3246,7 @@ function newEntry(
       // From 6d a float, decimal, interval or jsonb codec's input and output in its class's lane,
       // with decimal_io's numeric(p,s) and interval_io's precision (and its typmod input), and
       // time_io's stored range (A-3).
-      typmod = codec.hostTypmod;
+      typmod = codec.hostTypmod ?? typmod;
       if (codec.hostLanes !== null) lanes = codec.hostLanes;
       if (codec.row.sessionInput && codec.zoneInput !== null) {
         forms = {
@@ -3384,16 +3393,12 @@ function checkClassLanes(
     if (tm.input !== undefined || tm.sessionInput !== undefined) {
       bad(`a ${cls} class takes no typmod input`);
     }
-    if (tm.classOf !== undefined && tm.classOf !== null) {
-      bad("a class rule needs an integer or bytes class");
-    }
   }
 }
 
 // checkCodecForms is registerType's check of a type naming codec (builtin-registration.md §7 step 6c
 // item 6c): the codec brings its input, so no input of the registration's own beside it, and a codec
-// with a type modifier brings that too (SQLSTATE 22023). The fields are not HostCodecTypeSpec's: a
-// JavaScript caller may still pass them.
+// with a type modifier brings that too (SQLSTATE 22023).
 function checkCodecForms(
   name: string,
   spec: HostBytesTypeSpec | HostIntTypeSpec | HostBoolTypeSpec,
@@ -3507,6 +3512,12 @@ function registrationTypmod(
   }
   const classOf = tm.classOf ?? null;
   if (CARRIED_CLASSES.has(cls)) {
+    if (classOf !== null) {
+      throw engineError(
+        "invalid_parameter_value",
+        `host type ${name}: a class rule needs an integer or bytes class`,
+      );
+    }
     // A float, decimal, interval or jsonb class's typmod_apply takes and returns the class's lane value
     // (builtin-registration.md §7 step 6c item 6d); a result of another form is 22000.
     const apply = tm.apply as unknown as (v: unknown, typmod: number, explicit: boolean) => unknown;

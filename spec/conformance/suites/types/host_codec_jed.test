@@ -6,7 +6,7 @@
 # varbytes body bytewise). Neither is the built-in type whose codec it names: it has its own name and
 # no function, operator or cast but the I/O casts to and from text. jed-only (the extension has no
 # PostgreSQL counterpart); cross-core-checked.
-# requires: host.types, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, types.i32, types.text, types.date, types.bytea
+# requires: host.types, host.typmods, types.array, introspect.columns, expr.array_subscript, cast.explicit, host.type_codecs, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, types.i32, types.text, types.date, types.bytea
 # load-extension: layouts
 
 query T nosort
@@ -90,3 +90,39 @@ SELECT '2024-01-01'::isodate::date
 
 statement error 42883
 SELECT '\x01'::rawbytes || '\x02'::rawbytes
+
+# bytea_io supplies I/O only. The type's own modifier counts decoded bytes.
+query TTT nosort
+SELECT 'abc'::rawbytes(2), rawbytes(1) '\x00ff', CAST('é' AS rawbytes(1))
+----
+\x6162
+\x00
+\xc3
+
+statement error 22023
+SELECT 'abc'::rawbytes(0)
+
+statement ok
+CREATE TABLE packets (k i32 PRIMARY KEY, payload rawbytes(2), parts rawbytes(1)[])
+
+statement ok
+INSERT INTO packets VALUES (1, '\x0102', '{a,b}')
+
+statement error 22001
+INSERT INTO packets VALUES (2, 'abc', NULL)
+
+statement error 22001
+INSERT INTO packets VALUES (3, NULL, '{ab}')
+
+query TT nosort
+SELECT payload, parts[2] FROM packets
+----
+\x0102
+\x62
+
+query T nosort
+SELECT type FROM jed_columns WHERE table_name = 'packets' ORDER BY ordinal
+----
+i32
+rawbytes(2)
+rawbytes(1)[]

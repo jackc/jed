@@ -46,6 +46,21 @@ func main() {
 		log.Fatal(err)
 	}
 
+	// octets(2) keeps the first two bytes after bytea_io decodes the text.
+	octets := jed.NewHostCodecType("octets", "example.com/tag", "bytea_io").WithTypmod(
+		func(mods []int64) (int32, error) {
+			if len(mods) != 1 || mods[0] < 1 || mods[0] > 255 {
+				return 0, errors.New("expected a byte count between 1 and 255")
+			}
+			return int32(mods[0]), nil
+		},
+		func(n int32) string { return fmt.Sprintf("(%d)", n) },
+		func(b []byte, n int32, _ bool) ([]byte, error) { return b[:min(len(b), int(n))], nil },
+	)
+	if err := builder.RegisterType(octets); err != nil {
+		log.Fatal(err)
+	}
+
 	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: builder.Build()})
 	if err != nil {
 		log.Fatal(err)

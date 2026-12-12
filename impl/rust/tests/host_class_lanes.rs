@@ -64,6 +64,12 @@ fn host_class_lane_registration() {
             deg("f3", HostFloatClass::Float64).with_class_rule(|_| HostClass::Int16),
             "22023",
         ),
+        (
+            HostType::new_codec("f5", "c", "float64_io")
+                .with_float_typmod(one_mod, paren_out, |f, _, _| Ok(f))
+                .with_class_rule(|_| HostClass::Int16),
+            "22023",
+        ),
         // A typmod registered in another lane's form.
         (
             HostType::new_decimal("d2", "c", dec_in, dec_out).with_int_typmod(

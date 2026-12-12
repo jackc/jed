@@ -167,6 +167,10 @@ read as a corrupt file (`XX001`). A
 type naming `timestamptz_io` reads text without an offset in the session time zone and shows its
 values in it, so, as for `timestamptz`, its input and its cast to text are STABLE.
 
+When the codec has no modifier, the host can provide one. For example, a type based on
+`bytea_io` can limit the number of bytes after decoding. A second modifier on a codec that
+already provides one, or a replacement input function, fails registration with `22023`.
+
 **A `bool` type is not `boolean`.** It has `boolean`'s bytes, keys, indexes and costs, but `WHERE`,
 `HAVING`, `ON`, `CHECK`, `CASE WHEN`, `FILTER` and `AND`/`OR`/`NOT` take only a real `boolean`, and
 answer `42804` for it, as they do for any other non-boolean value: compare it (`WHERE taxed = 'yes'`)

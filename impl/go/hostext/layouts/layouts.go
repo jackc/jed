@@ -82,9 +82,10 @@ var (
 	// isodate and rawbytes name engine type codecs (builtin-registration.md §3.6 item 1): isodate is
 	// an int32 type whose input and output are date's (date_io), rawbytes a varbytes type whose input
 	// and output are bytea's (bytea_io). Neither is date or bytea: each has its own name, no
-	// function and no cast but the I/O casts to text.
+	// function and no cast but the I/O casts to text. rawbytes adds its own byte-length modifier.
 	isodate  = jed.NewHostCodecType("isodate", ComponentID, "date_io")
-	rawbytes = jed.NewHostCodecType("rawbytes", ComponentID, "bytea_io")
+	rawbytes = jed.NewHostCodecType("rawbytes", ComponentID, "bytea_io").
+			WithTypmod(rawbytesTypmodIn, parenTypmodOut, rawbytesApply)
 	// isots and isotstz name the codecs with a typmod and a session input (builtin-registration.md
 	// §7 step 6c item 6c): isots is an int64 type whose input, output and precision typmod are
 	// timestamp's (timestamp_io), isotstz one whose are timestamptz's (timestamptz_io): its input reads
@@ -333,12 +334,27 @@ func boundedTypmodIn(mods []int64) (int32, error) {
 	return oneModifier(mods, 1, 1000, "length for type bounded must be between 1 and 1000")
 }
 
+func rawbytesTypmodIn(mods []int64) (int32, error) {
+	return oneModifier(mods, 1, 1000, "length for type rawbytes must be between 1 and 1000")
+}
+
 func step64TypmodIn(mods []int64) (int32, error) {
 	return oneModifier(mods, 1, 1000000, "step for type step64 must be between 1 and 1000000")
 }
 
 // parenTypmodOut renders a one-modifier typmod, `(n)`.
 func parenTypmodOut(typmod int32) string { return "(" + strconv.FormatInt(int64(typmod), 10) + ")" }
+
+// rawbytesApply limits the decoded body, including arbitrary non-UTF-8 bytes.
+func rawbytesApply(body []byte, n int32, explicit bool) ([]byte, error) {
+	if len(body) <= int(n) {
+		return body, nil
+	}
+	if !explicit {
+		return nil, &jed.EngineError{State: jed.StringDataRightTruncation, Message: fmt.Sprintf("value too long for type rawbytes(%d)", n)}
+	}
+	return body[:n], nil
+}
 
 // boundedApply cuts a value longer than n characters to n when explicit, else raises 22001.
 func boundedApply(body []byte, n int32, explicit bool) ([]byte, error) {

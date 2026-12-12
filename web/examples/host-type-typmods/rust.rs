@@ -35,7 +35,16 @@ fn main() -> jed::Result<()> {
             Ok(text.as_bytes()[..end].to_vec())
         },
     );
-    let env = Environment::builder().register_type(tag)?.build();
+    // octets(2) keeps the first two bytes after bytea_io decodes the text.
+    let octets = HostType::new_codec("octets", "example.com/tag", "bytea_io").with_typmod(
+        |mods| match mods {
+            [n @ 1..=255] => Ok(*n as i32),
+            _ => Err(EngineError::new(SqlState::InvalidParameterValue, "expected a byte count between 1 and 255")),
+        },
+        |n| format!("({n})"),
+        |body, n, _| Ok(body[..body.len().min(n as usize)].to_vec()),
+    );
+    let env = Environment::builder().register_type(tag)?.register_type(octets)?.build();
 
     let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
 

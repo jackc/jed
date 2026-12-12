@@ -108,6 +108,23 @@ test("input forms: registration errors and accepted forms", () => {
       { name, componentId, codec: "timestamp_io", typmod: { ...typmod, apply: intApply } },
       "brings its own type modifier",
     ],
+    [
+      { name, componentId, codec: "bool_io", typmod: { ...typmod, apply } },
+      "a bool class takes no type modifier",
+    ],
+    [
+      { name, componentId, codec: "bytea_io", typmod: { ...typmod } },
+      "typmod_in, typmod_out and typmod_apply are required together",
+    ],
+    [
+      {
+        name,
+        componentId,
+        codec: "float64_io",
+        typmod: { ...typmod, apply: Number, classOf: () => "int32" },
+      },
+      "a class rule needs an integer or bytes class",
+    ],
   ];
   for (const [spec, want] of cases) {
     const err = registerError(spec as HostTypeSpec);
@@ -147,6 +164,8 @@ test("input forms: registration errors and accepted forms", () => {
     { name, componentId, class: "int32", sessionInput: isin, output: iout },
     { name, componentId, codec: "timestamp_io" },
     { name, componentId, codec: "timestamptz_io" },
+    { name, componentId, codec: "int64_io", typmod: { ...typmod, apply: intApply } },
+    { name, componentId, codec: "float64_io", typmod: { ...typmod, apply: Number } },
   ];
   for (const spec of ok) assert.equal(registerError(spec), null, JSON.stringify(spec));
   // The codecs a host may name include the precision codecs, and from 6d time_io (with its stored

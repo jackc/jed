@@ -4386,7 +4386,8 @@ impl HostTypeRegistry {
                     ),
                 ));
             }
-        } else if !reserved && crate::host_class_lanes::carried_class(t.class) {
+        }
+        if !reserved && crate::host_class_lanes::carried_class(t.class) {
             // A float, decimal, interval or jsonb class (builtin-registration.md §7 step 6c item
             // 6d).
             t.check_class_lanes()?;

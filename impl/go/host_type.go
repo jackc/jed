@@ -869,7 +869,11 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 		// time_io's stored range (A-3); a float, decimal, interval or jsonb codec's input and output
 		// in its class's lane, with decimal_io's numeric(p,s) and interval_io's precision (and its
 		// typmod input, and decimal_io's slot width by typmod, decPack).
-		e.typmodIn, e.typmodOut, e.intTypmodApply = c.hostTypmodIn, c.hostTypmodOut, c.hostIntTypmodApply
+		// A codec without a modifier leaves the host's own modifier in place.
+		if c.hostTypmodIn != nil {
+			e.typmodIn, e.typmodOut, e.intTypmodApply = c.hostTypmodIn, c.hostTypmodOut, c.hostIntTypmodApply
+			e.classTypmodApply, e.classTypmodInput = c.hostClassTypmodApply, c.hostClassTypmodInput
+		}
 		if c.row.sessionInput {
 			e.zoneInput, e.zoneOutput = c.zoneInput, true
 		}
@@ -877,7 +881,6 @@ func (t *HostType) newEntry(kind uint8, width int) *hostTypeEntry {
 			e.storedValid = c.storedValid
 		}
 		e.classInput, e.classOutput = c.hostClassInput, c.hostClassOutput
-		e.classTypmodApply, e.classTypmodInput = c.hostClassTypmodApply, c.hostClassTypmodInput
 		// decimal_io's typmod is numeric(p,s)'s packing, recorded in the type directory (flags bit 7),
 		// so a column declared with one takes numeric(p,s)'s fixed-width slot (§7 step 7f).
 		e.decPack = c.row.typmod == "decimal"
@@ -2614,8 +2617,7 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 			return err
 		}
 	}
-	switch {
-	case t.codec != "":
+	if t.codec != "" {
 		// The codec supplies the input and output (bound for every row: TestEngineCodecsBound), and
 		// its typmod rules and session input (builtin-registration.md §7 step 6c item 6c).
 		if t.sessionInput != nil || t.intSessionInput != nil || t.typmodInput != nil || t.intTypmodInput != nil {
@@ -2628,11 +2630,15 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 		if c != nil && c.storedValid != nil && t.storedRange != nil {
 			return newError(InvalidParameterValue, "host type "+t.name+": type codec "+t.codec+" brings its own stored range")
 		}
+	}
+	switch {
 	case carriedClass(t.class):
-		// A float, decimal, interval or jsonb class (builtin-registration.md §7 step 6c item 6d).
+		// The lane's restrictions apply even when the codec supplies I/O.
 		if err := t.checkClassLanes(); err != nil {
 			return err
 		}
+	case t.codec != "":
+		// Input and output are already supplied by the codec.
 	case t.class == layoutBool:
 		if t.boolInput == nil || t.boolOutput == nil {
 			return newError(InvalidParameterValue, "host type "+t.name+": input and output are required")
