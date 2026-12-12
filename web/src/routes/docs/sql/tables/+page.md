@@ -17,6 +17,11 @@ INSERT INTO txn VALUES (1, 1, 25.00), (2, 2, 10.00);`;
 
 	const query = `SELECT id, owner, balance FROM account ORDER BY balance DESC;`;
 
+	const labelSeed = `CREATE TABLE labels (tags text[]);
+INSERT INTO labels VALUES (ARRAY['red', 'blue']);`;
+
+	const narrowLabels = `ALTER TABLE labels ALTER COLUMN tags TYPE varchar(3)[];`;
+
 	const unicodeEscapeDemo = `SELECT U&'caf\\00e9' AS U&"n\\00e4me",
        U&'d!0061t!+000061' UESCAPE '!' AS decoded;`;
 </script>
@@ -272,9 +277,19 @@ no usable default (`23502`). `DROP COLUMN` also rewrites the table, physically r
 and compacts surviving ordinals. As in PostgreSQL, same-table CHECK, index (including UNIQUE), and
 EXCLUDE dependents are removed automatically, as is a foreign key that owns the column on its local
 side. The default `RESTRICT` mode still reports `2BP01` for external dependents such as a foreign key
-that references the column from another table; `CASCADE` removes those too. `ALTER COLUMN TYPE`
-converts every row through jed's explicit cast matrix, or through a per-row `USING` expression, then
-revalidates constraints and rebuilds indexes. `ADD PRIMARY KEY` validates NOT NULL and uniqueness
+that references the column from another table; `CASCADE` removes those too.
+
+`ALTER COLUMN TYPE` converts every row, revalidates constraints and rebuilds indexes. Without
+`USING`, jed applies its cast rules for the base type and checks that each value fits the new
+`varchar(n)` or `char(n)` length. Only trailing spaces may be discarded. A single overlong array
+element also cancels the change with `22001`. A retained default is checked when inserted.
+
+Here the row contains `red` and `blue`. The second tag needs four characters. Try changing the
+length to 4, or append `USING tags::varchar(3)[]` before the semicolon to truncate it to `blu`.
+
+<LiveSql demo="narrowLabels" seed={labelSeed} query={narrowLabels} rows={2} />
+
+`ADD PRIMARY KEY` validates NOT NULL and uniqueness
 before re-keying; `DROP PRIMARY KEY` re-keys to synthetic rowids and retains member NOT NULL status.
 An identity column's default and `NOT NULL` belong to the identity, so `SET DEFAULT`, `DROP DEFAULT`,
 and `DROP NOT NULL` on it are errors; change it with the identity actions

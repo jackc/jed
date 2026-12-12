@@ -540,9 +540,9 @@ expression, and the simulation's `generated` knob (`ddl-churn`) carries both kin
 - **`ALTER COLUMN … TYPE` of a virtual column** never checks rows beyond the end-state `NOT NULL`
   and `CHECK` validation. PostgreSQL's outcome depends on whether its own rewrite runs (it raises a
   coercion error for `i32` → `i16` over an out-of-range row, but not for `text` → `varchar(2)`).
-- **`ALTER COLUMN … TYPE` of a stored column** casts the stored values by jed's explicit cast
-  matrix, as every jed `ALTER TYPE` does ([alter.md §3.3](alter.md)); PostgreSQL converts by
-  assignment.
+- **`ALTER COLUMN … TYPE` of a stored column** uses jed's explicit cast matrix for base type
+  conversions. PostgreSQL requires an assignment cast. Both apply character length limits by
+  assignment ([alter.md §3.3](alter.md)).
 
 ## 13. Follow-ons
 

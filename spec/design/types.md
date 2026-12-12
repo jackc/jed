@@ -1014,7 +1014,8 @@ precision (§16).
 
 **Two over-length behaviors, split exactly as PostgreSQL does (the §1 default):**
 
-- **Assignment** — storing into a `varchar(n)` column/field (INSERT, UPDATE, a composite field):
+- **Assignment** — storing into a `varchar(n)` column/field (INSERT, UPDATE, `ALTER COLUMN … TYPE`
+  without `USING`, a composite field including `record_in`):
   if the value is longer than `n`, it traps **`22001`** (`string_data_right_truncation`) — *unless*
   every code point beyond position `n` is a space (U+0020), in which case the value is **silently
   truncated to `n`** and stored (the SQL-standard trailing-space exception PG implements). So

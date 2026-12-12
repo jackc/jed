@@ -566,7 +566,7 @@ types, so the JSON record readers do not reach it. Corpus: `types/host_typmod_in
 | a value stored into a column, composite field, domain base or array element declared with a typmod (`INSERT`, `UPDATE`, `MERGE`, `ON CONFLICT`, a `DEFAULT`, a generated column) | false |
 | `CAST(x AS H(3))`, `x::H(3)`, a typed literal `H(3) '…'` | true |
 | a registered cast whose target is written with a typmod (§5.2; only an explicit cast names one) | true |
-| `ALTER TABLE … ALTER COLUMN … TYPE H(3)` without `USING` | true: it truncates or rounds instead of raising, jed's existing divergence for built-in typmods ([bpchar.md](bpchar.md), [array.md §10.12](array.md); PostgreSQL applies its assignment coercion, so `varchar(2)` raises `22001`) |
+| `ALTER TABLE … ALTER COLUMN … TYPE H(3)` without `USING` | true for a host typmod. The assignment rule for character lengths ([alter.md §3.3](alter.md)) leaves host callbacks unchanged. |
 
 An array value applies it to each non-NULL element; NULL is never passed. A cast that names the
 typmod its operand already has (`x::H(3)` of a column declared `H(3)`, or of an `H(3)` cast) is not

@@ -837,19 +837,37 @@ export function coerceStringToArrayUnder(
 ): Value {
   const he = tm !== null ? colTypeHostEntry(elem) : null;
   const under = he?.hasTypmodInput() === true;
-  const parsed = parseArrayLiteral(s, (tok): Value => {
-    if (tok === null) return nullValue();
+  return readArrayValues(s, (tok) => {
     if (under) return readTypmodInput(he!, tok, tm!, iz);
     // Coerce the token to the element type (a scalar via the string-literal coercion, a composite
     // via record_in — array-of-composite, spec/design/array.md §12 AC1 / §7).
     return coerceArrayElementText(tok, elem, iz);
   });
+}
+
+function readArrayValues(s: string, convert: (tok: string) => Value): Value {
+  const parsed = parseArrayLiteral(s, (tok) => (tok === null ? nullValue() : convert(tok)));
   return {
     kind: "array",
     dims: parsed.dims,
     lbounds: parsed.lbounds,
     elements: parsed.elements,
   };
+}
+
+// A character field read by record_in takes its declared length at input (composite.md §8).
+// Check each array element as it is read, before a later malformed token can mask its error.
+export function readRecordCharacter(
+  text: string,
+  ty: ColType,
+  len: number,
+  name: string,
+  iz: InputZone,
+): Value {
+  const elem = ty.kind === "array" ? ty.elem : ty;
+  const read = (s: string) =>
+    coerceForStore(textValue(s), elem, null, len, null, null, false, name, iz);
+  return ty.kind === "array" ? readArrayValues(text, read) : read(text);
 }
 
 // colTypeHostEntry is a scalar ColType's host entry, or null.
@@ -897,6 +915,7 @@ export function coerceRecordTextToValue(
   const vals = tokens.map((tok, i) => {
     if (tok === null) return nullValue();
     const f = ct.fields[i]!;
+    if (f.varcharLen !== null) return readRecordCharacter(tok, f.type, f.varcharLen, f.name, iz);
     if (f.type.kind === "composite") return coerceRecordTextToValue(tok, f.type, iz);
     if (f.type.kind === "enum") return { kind: "enum", e: f.type.t.parse(tok) } as Value;
     // A built-in's token is read under the field's typmod (an interval's qualifier, interval.md
@@ -909,7 +928,7 @@ export function coerceRecordTextToValue(
         f.hostTypmod,
       );
     }
-    // An array field applies its element typmod under the explicit-cast rule (array.md §13).
+    // Character lengths were checked on input above. Apply the remaining element modifiers.
     if (f.type.kind === "array") {
       return castArrayTypmod(coerceStringToArray(tok, f.type.elem, iz), {
         decimal: f.typmod,

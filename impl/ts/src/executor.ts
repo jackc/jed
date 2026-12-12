@@ -12272,11 +12272,16 @@ export class Engine {
                 break;
               }
               const source: Expr = edit.action.using ?? { kind: "column", name: col.name };
+              // Without USING, convert to the unbounded base first, then check the length by
+              // assignment (alter.md §3.3). A retained default is checked at its store site.
+              const assignLength =
+                edit.action.using === null && target.domain == null && target.varcharLen !== null;
+              const castMod = assignLength ? null : edit.action.typeMod;
               const cast: Expr = {
                 kind: "cast",
                 inner: source,
                 typeName: edit.action.typeName,
-                typeMod: edit.action.typeMod,
+                typeMod: castMod,
               };
               const resolved = resolve(
                 Scope.single(this, table),
@@ -12309,7 +12314,7 @@ export class Engine {
                   kind: "cast",
                   inner: { kind: "column", name: oldColumn.name },
                   typeName: er === null ? edit.action.typeName : er.typeName,
-                  typeMod: er === null ? edit.action.typeMod : er.typeMod,
+                  typeMod: er === null ? castMod : er.typeMod,
                 };
                 const node = resolve(
                   Scope.single(this, {
@@ -12334,11 +12339,9 @@ export class Engine {
                   m,
                 );
                 prepCost += m.accrued;
-                if (target.type.kind === "enum" || target.domain != null) {
-                  // An enum or domain column keeps no constant default: the converted value becomes
-                  // the expression default of its literal (enum.md §4, domain.md §7), and NULL no
-                  // default. A host column keeps it, as a built-in scalar column does
-                  // (layout-classes.md §13.1).
+                if (target.type.kind === "enum" || target.domain != null || assignLength) {
+                  // Keep a literal expression when assignment must still check the length,
+                  // as for an enum or domain (enum.md §4, domain.md §7).
                   if (converted.kind !== "null") {
                     const exprText = sqlLiteral(converted);
                     target = {
@@ -12357,7 +12360,7 @@ export class Engine {
                   kind: "cast",
                   inner: oldColumn.defaultExpr.expr,
                   typeName: edit.action.typeName,
-                  typeMod: edit.action.typeMod,
+                  typeMod: castMod,
                 };
                 resolve(
                   Scope.empty(this),
@@ -12366,7 +12369,7 @@ export class Engine {
                   { collecting: false, groupKeys: [], specs: [] },
                   new ParamTypes(),
                 );
-                const tm = edit.action.typeMod,
+                const tm = castMod,
                   tmText = tm === null ? "" : renderTypeMod(tm),
                   typeSql =
                     tm === null
@@ -12408,7 +12411,16 @@ export class Engine {
               table.columns[ci] = target;
               typeChangedColumns[ci] = true;
               typeChanged = true;
-              rowSteps.push({ kind: "setType", column: ci, value: resolved.node });
+              const value: RExpr = assignLength
+                ? {
+                    kind: "assignCoerce",
+                    operand: resolved.node,
+                    colType: this.colTypeOf(target.type),
+                    typmod: typmodOfColumn(target),
+                    column: target.name,
+                  }
+                : resolved.node;
+              rowSteps.push({ kind: "setType", column: ci, value });
               for (const check of table.checks) addedConstraints.add(check.name);
               for (const index of table.indexes) addedConstraints.add(index.name);
               for (const fk of table.fks) addedConstraints.add(fk.name);

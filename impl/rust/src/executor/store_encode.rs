@@ -1309,21 +1309,38 @@ pub(crate) fn coerce_string_to_array_under(
         (Some(tm), ColType::Host(h)) if h.entry.has_typmod_input() => Some((&h.entry, tm)),
         _ => None,
     };
-    let mut convert = |tok: Option<String>| -> Result<Value> {
-        match (tok, typmod_input) {
-            (None, _) => Ok(Value::Null),
-            (Some(t), Some((e, tm))) => {
-                crate::host_type::read_typmod_input(e, &t, tm, Some(iz), None)
-            }
-            (Some(t), None) => coerce_array_element_text(&t, elem, iz),
-        }
-    };
-    let parsed = crate::value::parse_array_literal(s, &mut convert)?;
+    read_array_values(s, &mut |t| match typmod_input {
+        Some((e, tm)) => crate::host_type::read_typmod_input(e, &t, tm, Some(iz), None),
+        None => coerce_array_element_text(&t, elem, iz),
+    })
+}
+
+fn read_array_values(s: &str, convert: &mut dyn FnMut(String) -> Result<Value>) -> Result<Value> {
+    let parsed = crate::value::parse_array_literal(s, &mut |tok| match tok {
+        Some(t) => convert(t),
+        None => Ok(Value::Null),
+    })?;
     Ok(Value::Array(ArrayVal {
         dims: parsed.dims,
         lbounds: parsed.lbounds,
         elements: parsed.elements,
     }))
+}
+
+/// A character field read by record_in takes its declared length at input (composite.md §8).
+/// Check each array element as it is read, before a later malformed token can mask its error.
+pub(crate) fn read_record_character(
+    text: String,
+    ty: &ColType,
+    tm: Typmod,
+    name: &str,
+    iz: &InputZone,
+) -> Result<Value> {
+    let read = |s, ty| coerce_for_store(Value::Text(s), ty, tm, false, name, iz);
+    match ty {
+        ColType::Array(elem) => read_array_values(&text, &mut |s| read(s, elem)),
+        _ => read(text, ty),
+    }
 }
 
 /// Coerce one array-element text token to a `Value` against the element `ColType` (the `array_in`
@@ -1381,6 +1398,13 @@ pub(crate) fn coerce_record_text(
     for (tok, f) in tokens.into_iter().zip(fields.iter()) {
         match tok {
             None => vals.push(Value::Null),
+            Some(s) if f.varchar_len.is_some() => vals.push(read_record_character(
+                s,
+                &f.ty,
+                Typmod::of_col_field(f),
+                &f.name,
+                iz,
+            )?),
             Some(s) => vals.push(match &f.ty {
                 ColType::Scalar(sc) => {
                     let (node, _) = coerce_string_literal(&s, *sc, Typmod::of_col_field(f), iz)?;

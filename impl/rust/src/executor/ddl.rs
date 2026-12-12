@@ -4844,6 +4844,13 @@ impl Engine {
                                 }
                                 continue;
                             }
+                            // Without USING, convert to the unbounded base first. The assignment
+                            // node checks the length before any character can be lost (alter.md
+                            // §3.3). A retained default is checked at its normal store site.
+                            let assign_length = using.is_none()
+                                && target.domain.is_none()
+                                && target.varchar_len.is_some();
+                            let type_mod = if assign_length { None } else { type_mod };
                             let source = using.unwrap_or_else(|| {
                                 Expr::Column(table.columns[ci].name.clone(), SrcPos::NONE)
                             });
@@ -4869,6 +4876,16 @@ impl Engine {
                                     target.ty.canonical_name()
                                 )));
                             }
+                            let value = if assign_length {
+                                RExpr::AssignCoerce {
+                                    inner: Box::new(value),
+                                    col_type: Box::new(snap.resolve_col_type(&target.ty)),
+                                    typmod: Typmod::of_column(&target),
+                                    column: target.name.clone(),
+                                }
+                            } else {
+                                value
+                            };
                             // A stored generated column converts its stored values like any column
                             // and keeps its expression, which must coerce to the new type
                             // (generated-columns.md §6.4).
@@ -4930,12 +4947,9 @@ impl Engine {
                                 let mut default_meter = self.session.new_meter();
                                 let converted = node.eval(&[default], &env, &mut default_meter)?;
                                 prep_cost += default_meter.accrued;
-                                if target.ty.is_enum() || target.domain.is_some() {
-                                    // An enum or domain column keeps no constant default: the
-                                    // converted value becomes the expression default of its literal
-                                    // (enum.md §4, domain.md §7), and NULL no default at all. A host
-                                    // column keeps it, as a built-in scalar column does
-                                    // (layout-classes.md §13.1).
+                                if target.ty.is_enum() || target.domain.is_some() || assign_length {
+                                    // Keep a literal expression when assignment must still check
+                                    // the length, as for an enum or domain (enum.md §4, domain.md §7).
                                     if !matches!(converted, Value::Null) {
                                         let expr_text = converted.sql_literal();
                                         let expr = crate::parser::parse_expression(&expr_text)?;

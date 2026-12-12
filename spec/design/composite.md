@@ -304,6 +304,10 @@ writer's pending catalog under the single-writer staging model (CLAUDE.md §3) �
   NULL, `""` is the empty text string, `""`→`"` and `\x`→`x` un-escape inside quotes. It is the
   exact inverse of `record_out` (values round-trip). A malformed literal or a wrong field count is
   `22P02`; a bad field value surfaces that field's own parse error (e.g. `22P02` for a non-integer).
+  Each field is read under its declared type modifier. A `varchar(n)` or `char(n)` field, including
+  each element of an array field, raises `22001` if any character beyond position `n` is not a
+  space. Short `char(n)` values are padded. This applies even in `'(…)'::t` because the cast parses
+  a record. An explicit `ROW(…)::t` cast still casts each field explicitly (§8 below).
   The pure tokenizer is `value::parse_record_tokens`; the executor does the per-field coercion.
 - A composite literal is written `'(Main,90210)'::addr` or `addr '(Main,90210)'` (✅ S6) — the
   cast / typed-literal machinery routes the **string-literal → composite** coercion through

@@ -118,6 +118,7 @@ test('the types page runs the char(n) demos', async ({ page }) => {
   await expect(rows.getByRole('cell', { name: '4', exact: true }).first()).toBeVisible();
   // 'ab  ' is the key 'ab' already holds.
   await expect(livePanel(page, 'bpcharErrorDemo').getByTestId('error-code')).toHaveText('23505');
+  await expect(livePanel(page, 'recordLengthDemo').getByTestId('error-code')).toHaveText('22001');
 });
 
 test('the types page autoruns the timestamp precision / interval fields demo', async ({ page }) => {
@@ -384,6 +385,11 @@ test('the types page autoruns the jsonpath variables demo', async ({ page }) => 
   await expect(rows).toContainText('[8, 12]');
   await expect(rows).toContainText('[1]');
   await expect(rows).toContainText('10.00');
+});
+
+test('the tables page rejects narrowing an array with an overlong tag', async ({ page }) => {
+  await page.goto('./docs/sql/tables/');
+  await expect(livePanel(page, 'narrowLabels').getByTestId('error-code')).toHaveText('22001');
 });
 
 test('the tables page decodes Unicode-escape literals and names live', async ({ page }) => {

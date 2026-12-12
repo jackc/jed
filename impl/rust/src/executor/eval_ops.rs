@@ -1756,6 +1756,12 @@ pub(crate) fn coerce_string_to_composite(
                 nodes.push(RExpr::ConstNull);
                 field_types.push((f.name.clone(), resolved_type_of_col(&f.ty, catalog)));
             }
+            Some(s) if f.varchar_len.is_some() => {
+                let ty = catalog.read_snap().resolve_col_type(&f.ty);
+                let value = read_record_character(s, &ty, Typmod::of_field(f), &f.name, iz)?;
+                nodes.push(value_to_rexpr(&value));
+                field_types.push((f.name.clone(), resolved_type_of_col(&f.ty, catalog)));
+            }
             Some(s) => {
                 let (node, ty) = match &f.ty {
                     Type::Composite(r) => {

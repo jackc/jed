@@ -373,11 +373,14 @@ a NULL slot (re-encoded under the new type), and `USING` is `42611`
 ([generated-columns.md §6.4](generated-columns.md)). `ALTER COLUMN … SET EXPRESSION AS (expr)` and
 `DROP EXPRESSION` are generated-columns.md §6.2–§6.3.
 
-The conversion uses jed's explicit cast matrix: without `USING`, the old column value is cast to
-the named target; with `USING`, the expression result is cast to it. A typmod'd array target
-(`numeric(4,1)[]`) coerces each element as that cast does ([array.md](array.md) §13). PostgreSQL
-converts without `USING` by assignment, so a `varchar(n)` (or `varchar(n)[]`) target there raises
-`22001` for a value jed cuts — a divergence recorded in array.md §10.12 and tracked in TODO.md. Actions apply left-to-right,
+The conversion uses jed's explicit cast matrix to select the conversion between base types.
+Without `USING`, a `varchar(n)` or `char(n)` target applies its **length by assignment** to the
+converted value, element by element for arrays ([array.md](array.md) §13). Any non-space beyond
+`n` code points aborts the entire statement with `22001`. The length check costs one
+`operator_eval` per row, in addition to any base conversion. A retained default takes the same
+length check when inserted, so narrowing an empty column can succeed even if its default is too
+long. With `USING`, the expression result is explicitly cast to the named target.
+Actions apply left-to-right,
 so a `USING` expression sees the row shape and types produced by earlier actions in the same
 statement. Existing defaults are converted and retained; an incompatible default aborts the ALTER.
 A default that does not take the new type as it is becomes `cast ( old as type )`, stored in the
@@ -449,7 +452,7 @@ here as the plausible later addition, has landed (§2.8).
 | Validation timing | End-state (§4) | Per-row transient | jed's standing end-state model (constraints.md §6.5); a finally-valid re-key succeeds |
 | Column rename | Rewrites this table's stored expression text (§2.2) | Same effect via dependency graph | jed stores expression *text*, not a resolved node tree (§0.2) |
 | Rename PK constraint | `<t>_pkey` is `42704` — no named PK object (§2.3); an ADD-supplied name is not persisted (§3.4) | Renames the auto-named or explicit PK constraint | jed persists no PK/NOT NULL constraint object; keeping the derived handle avoids a format field |
-| Type conversion without `USING` | Uses jed's explicit `CAST` matrix (§3.3) | Requires an implicit/assignment cast | One canonical strict conversion matrix; potentially lossy conversions remain visibly bounded to DDL rather than relaxing assignment |
+| Base type conversion without `USING` | Uses jed's explicit `CAST` matrix before assigning the character length (§3.3) | Requires an implicit/assignment cast | One canonical strict conversion matrix; potentially lossy conversions remain visibly bounded to DDL rather than relaxing assignment |
 | Drop-primary-key spelling | `DROP PRIMARY KEY [CASCADE\|RESTRICT]` (§3.4) | `DROP CONSTRAINT <name>` | jed has no persisted PK constraint object/name to address |
 | ALTER TABLE on a non-table | `42809` for an index or sequence | Lenient for some relation kinds | jed's ALTER TABLE owns only the table surface; object-specific ALTER statements remain separate |
 | Action order | Strictly left to right (§1): `ALTER c ADD GENERATED …, ALTER c DROP IDENTITY` succeeds; `ADD COLUMN n … , ALTER n ADD GENERATED …` works | Fixed passes: every DROP form first, ADD IDENTITY after ADD COLUMN, SET last; ADD IDENTITY resolves its column before any action runs (the two examples are `55000` / `42703`) | One readable rule for every action; each action sees exactly the state the ones before it produced |

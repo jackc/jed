@@ -920,19 +920,22 @@ func coerceStringToArray(s string, elem colType, iz *inputZone) (Value, error) {
 // (nil: none) by its type's typmod input, when it has one (host-types.md §2.5), in place of its input
 // and typmod_apply.
 func coerceStringToArrayUnder(s string, elem colType, tm *int32, iz *inputZone) (Value, error) {
+	return readArrayValues(s, func(tok string) (Value, error) {
+		if tm != nil && elem.Host != nil && elem.Host.hasTypmodInput() {
+			return elem.Host.readTypmodInput(tok, *tm, iz)
+		}
+		return coerceArrayElementText(tok, elem, iz)
+	})
+}
+
+func readArrayValues(s string, convert func(string) (Value, error)) (Value, error) {
 	var vals []Value
 	parsed, err := parseArrayLiteral(s, func(tok *string) error {
 		if tok == nil {
 			vals = append(vals, NullValue())
 			return nil
 		}
-		var ev Value
-		var err error
-		if tm != nil && elem.Host != nil && elem.Host.hasTypmodInput() {
-			ev, err = elem.Host.readTypmodInput(*tok, *tm, iz)
-		} else {
-			ev, err = coerceArrayElementText(*tok, elem, iz)
-		}
+		ev, err := convert(*tok)
 		if err != nil {
 			return err
 		}
@@ -946,6 +949,17 @@ func coerceStringToArrayUnder(s string, elem colType, tm *int32, iz *inputZone) 
 		vals = []Value{}
 	}
 	return arrayValueOf(&ArrayVal{Dims: parsed.Dims, Lbounds: parsed.Lbounds, Elements: vals}), nil
+}
+
+// A character field read by record_in takes its declared length at input (composite.md §8).
+// Check each array element as it is read, before a later malformed token can mask its error.
+func readRecordCharacter(text string, ty colType, tm typmod, name string, iz *inputZone) (Value, error) {
+	if ty.Elem != nil {
+		return readArrayValues(text, func(tok string) (Value, error) {
+			return coerceForStore(TextValue(tok), *ty.Elem, tm, false, name, iz)
+		})
+	}
+	return coerceForStore(TextValue(text), ty, tm, false, name, iz)
 }
 
 // coerceArrayElementText coerces one array-element token to a Value against the element ColType (the
@@ -1000,6 +1014,8 @@ func coerceRecordTextToValue(text string, ct colType, iz *inputZone) (Value, err
 		var v Value
 		var err error
 		switch {
+		case f.VarcharLen != nil:
+			v, err = readRecordCharacter(*tokens[i], f.Type, colFieldTypmod(&f), f.Name, iz)
 		case f.Type.Enum != nil:
 			var l *enumLabel
 			l, err = f.Type.Enum.parse(*tokens[i])
@@ -1013,7 +1029,7 @@ func coerceRecordTextToValue(text string, ct colType, iz *inputZone) (Value, err
 		case f.Type.Composite:
 			v, err = coerceRecordTextToValue(*tokens[i], f.Type, iz)
 		case f.Type.Elem != nil:
-			// An array field takes its element typmod under the explicit-cast rule (array.md §13).
+			// Character lengths were checked on input above. Apply the remaining element modifiers.
 			v, err = coerceStringToArray(*tokens[i], *f.Type.Elem, iz)
 			if err == nil {
 				v, err = castArrayTypmod(v, colFieldTypmod(&f))

@@ -524,11 +524,6 @@ corpus lands.
     casts carry). These cannot live in the PG-clean corpus, so they are per-core unit tests (`cast_array_runtime`);
     the agreeing numeric/text pairs are oracle-clean (`suites/cast/array_casts.test`), no override
     needed.
-12. **`ALTER COLUMN … TYPE T(m)[]` without `USING` converts with the explicit cast (§13)**, as
-    jed converts a scalar column ([alter.md](alter.md) §3.3): a `varchar(n)[]` target cuts an
-    over-long element where PostgreSQL's assignment coercion raises `22001`. The numeric and temporal
-    typmods round identically either way, so only `varchar(n)` differs, for scalar and array alike
-    (a follow-on in TODO.md).
 
 ## 11. Errors
 
@@ -691,8 +686,8 @@ elements stay NULL, and the value's shape (dimensions, lower bounds) is unchange
 
 | Context | `numeric(p,s)` | `varchar(n)` | `timestamp(p)` / `timestamptz(p)` | `interval` qualifier / `(p)` |
 |---|---|---|---|---|
-| **Assignment** — INSERT (`VALUES`, `SELECT`, a bound parameter), UPDATE, `ON CONFLICT DO UPDATE`, MERGE, a generated column, a domain default | round to `s`, `22003` past `p` | `22001` unless every excess code point is a space (then cut to `n`) | round to `p` | cut to the qualifier, round to `p` |
-| **Explicit cast** — `'{…}'::T(m)[]`, `expr::T(m)[]`, `CAST(… AS T(m)[])`, the typed literal `T(m)[] '{…}'`, `ALTER COLUMN … TYPE` (§10.12) | as above | silently cut to `n` | as above | as above |
+| **Assignment** — INSERT (`VALUES`, `SELECT`, a bound parameter), UPDATE, `ON CONFLICT DO UPDATE`, MERGE, a generated column, a domain default, `ALTER COLUMN … TYPE` without `USING`, a field read by `record_in` | round to `s`, `22003` past `p` | `22001` unless every excess code point is a space (then cut to `n`) | round to `p` | cut to the qualifier, round to `p` |
+| **Explicit cast** — `'{…}'::T(m)[]`, `expr::T(m)[]`, `CAST(… AS T(m)[])`, the typed literal `T(m)[] '{…}'`, `ALTER COLUMN … TYPE … USING` ([alter.md §3.3](alter.md)) | as above | silently cut to `n` | as above | as above |
 
 The cast forms are the existing array casts (§7) with the typmod applied after each element's
 conversion: a string literal folds at resolve (an overflow is that statement's error, as for the

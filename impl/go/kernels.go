@@ -1455,6 +1455,14 @@ func coerceStringToComposite(text string, ct *compositeType, catalog *engine, iz
 			// A NULL field: a NULL value, typed by the field's declared type.
 			nodes[i] = &rExpr{kind: reConstNull}
 			fields[i] = compositeRField{name: f.Name, ty: resolvedTypeOfCol(f.Type, snap)}
+		case f.VarcharLen != nil:
+			ty := resolveColType(f.Type, snap.types, snap.enums)
+			v, err := readRecordCharacter(*tokens[i], ty, fieldTypmod(&f), f.Name, iz)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			nodes[i] = valueToRExpr(v)
+			fields[i] = compositeRField{name: f.Name, ty: resolvedTypeOfCol(f.Type, snap)}
 		case f.Type.Comp != nil:
 			// A nested composite field: the token is its own quoted record literal — recurse.
 			nested := snap.compositeType(f.Type.Comp.Name)

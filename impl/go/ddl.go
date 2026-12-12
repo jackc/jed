@@ -3565,17 +3565,28 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 					}
 					continue
 				}
+				// Without USING, convert to the unbounded base first, then check the length
+				// by assignment (alter.md §3.3). A retained default is checked at its store site.
+				assignLength := edit.Using == nil && target.Domain == nil && target.VarcharLen != nil
+				castMod := edit.TypeMod
+				if assignLength {
+					castMod = nil
+				}
 				source := exprNode{Kind: exprColumn, Column: table.Columns[ci].Name}
 				if edit.Using != nil {
 					source = *edit.Using
 				}
-				cast := exprNode{Kind: exprCast, Cast: &castExpr{Inner: source, TypeName: edit.TypeName, TypeMod: edit.TypeMod}}
+				cast := exprNode{Kind: exprCast, Cast: &castExpr{Inner: source, TypeName: edit.TypeName, TypeMod: castMod}}
 				value, rt, err := resolve(singleScope(db, &table), cast, nil, &aggCtx{collecting: false}, &paramTypes{})
 				if err != nil {
 					return outcome{}, err
 				}
 				if !resolvedTypeEqual(rt, resolvedTypeOfCol(target.Type, db.readSnap())) {
 					return outcome{}, typeError("USING expression is not of type " + target.Type.CanonicalName())
+				}
+				if assignLength {
+					ct := resolveColType(target.Type, snap.types, snap.enums)
+					value = &rExpr{kind: reAssignCoerce, operand: value, assignTy: &ct, assignTm: columnTypmod(&target), assignCol: target.Name}
 				}
 				// A stored generated column converts its stored values like any column and keeps its
 				// expression, which must coerce to the new type (generated-columns.md §6.4).
@@ -3591,7 +3602,7 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 					defaultSource := exprNode{Kind: exprColumn, Column: oldColumn.Name}
 					// A domain target converts the constant to its erased base: the domain's constraints
 					// apply when the default is applied, not now (domain.md §4).
-					defaultType, defaultMod := edit.TypeName, edit.TypeMod
+					defaultType, defaultMod := edit.TypeName, castMod
 					er, err := db.readSnap().eraseDecl(edit.TypeName, edit.TypeMod)
 					if err != nil {
 						return outcome{}, err
@@ -3610,11 +3621,9 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 						return outcome{}, err
 					}
 					prepCost += m.Accrued
-					if target.Type.IsEnum() || target.Domain != nil {
-						// An enum or domain column keeps no constant default: the converted value becomes
-						// the expression default of its literal (enum.md §4, domain.md §7), and NULL no
-						// default. A host column keeps it, as a built-in scalar column does
-						// (layout-classes.md §13.1).
+					if target.Type.IsEnum() || target.Domain != nil || assignLength {
+						// Keep a literal expression when assignment must still check the length,
+						// as for an enum or domain (enum.md §4, domain.md §7).
 						if v.kind != ValNull {
 							exprText := v.sqlLiteral()
 							expr, err := parseExpression(exprText)
@@ -3630,13 +3639,13 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 					if oldColumn.DefaultExpr.Unparsed {
 						return outcome{}, unparsableDefaultError(original.Name, oldColumn.Name)
 					}
-					defaultCast := exprNode{Kind: exprCast, Cast: &castExpr{Inner: oldColumn.DefaultExpr.Expr, TypeName: edit.TypeName, TypeMod: edit.TypeMod}}
+					defaultCast := exprNode{Kind: exprCast, Cast: &castExpr{Inner: oldColumn.DefaultExpr.Expr, TypeName: edit.TypeName, TypeMod: castMod}}
 					if _, _, err := resolve(emptyScope(db), defaultCast, nil, &aggCtx{collecting: false}, &paramTypes{}); err != nil {
 						return outcome{}, err
 					}
 					typeSQL := edit.TypeName
-					if edit.TypeMod != nil {
-						if r := edit.TypeMod.render(); strings.HasPrefix(r, " ") {
+					if castMod != nil {
+						if r := castMod.render(); strings.HasPrefix(r, " ") {
 							typeSQL += r
 						} else {
 							typeSQL += " " + r

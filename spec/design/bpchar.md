@@ -72,7 +72,8 @@ Two rules, as PostgreSQL's `bpchar(bpchar, int4, bool)` length coercion:
 
 - **Assignment** — a value stored into a `char(n)` column, composite field, array element, or domain
   over one (INSERT, UPDATE, `ON CONFLICT DO UPDATE`, MERGE, a default, a generated column, `ADD
-  COLUMN`): a value **shorter** than `n` code points is **padded** with spaces to `n`; a value
+  COLUMN`, `ALTER COLUMN … TYPE` without `USING`, a field read by `record_in`). A value **shorter**
+  than `n` code points is **padded** with spaces to `n`. A value
   **longer** than `n` traps **`22001`** (*value too long for type character(n)*) unless every code
   point past `n` is a space, in which case it is cut to `n`.
 - **Explicit cast** — `x::char(n)`, `CAST(x AS char(n))`, the typed literal: a shorter value is
@@ -217,12 +218,8 @@ preserve equality.
 
 1. **`bpchar` vs `varchar` compares as text** (§5) — jed's `varchar` is `text`.
 2. **No assignment I/O cast** into `bpchar` from a non-string type (§6), as for `text`.
-3. **`ALTER COLUMN … TYPE char(n)` without `USING`** converts by the explicit cast (cuts), where
-   PostgreSQL converts by assignment (`22001`) — the open `varchar(n)` follow-on in TODO.md covers both.
-4. **The composite text literal** (`'(abcd)'::t` with a `char(3)` field) cuts by the explicit rule,
-   where PostgreSQL's `record_in` raises `22001` — the open `varchar(n)` follow-on covers both.
-5. **`jed_columns` spells `bpchar(3)`** where `format_type` spells `character(3)` (§9).
-6. **A GiST scalar index over `bpchar`** is `0A000` like one over `text` ([gist.md §6](gist.md)). (A
+3. **`jed_columns` spells `bpchar(3)`** where `format_type` spells `character(3)` (§9).
+4. **A GiST scalar index over `bpchar`** is `0A000` like one over `text` ([gist.md §6](gist.md)). (A
    GIN index over `bpchar[]` is built as PostgreSQL builds one: each element's term is its stripped
    text key, [gin.md §4.2](gin.md).)
 

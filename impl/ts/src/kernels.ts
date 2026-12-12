@@ -22,6 +22,7 @@ import {
   coerceDecimal,
   coerceStringToArray,
   coerceStringToArrayUnder,
+  readRecordCharacter,
   floatUnderflow,
   overflow,
   rexprConstToValue,
@@ -1290,6 +1291,10 @@ export function coerceStringToComposite(
     if (tok === null) {
       // A NULL field: a NULL value, typed by the field's declared type.
       nodes.push({ kind: "constNull" });
+      fieldTypes.push({ name: f.name, type: resolvedTypeOfCol(f.type, db) });
+    } else if (f.varcharLen !== null) {
+      const val = readRecordCharacter(tok, db.colTypeOf(f.type), f.varcharLen, f.name, iz);
+      nodes.push(valueToRExpr(val));
       fieldTypes.push({ name: f.name, type: resolvedTypeOfCol(f.type, db) });
     } else if (f.type.kind === "composite") {
       const nested = db.compositeType(f.type.name);

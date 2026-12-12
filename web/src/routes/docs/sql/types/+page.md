@@ -99,6 +99,9 @@ FROM codes ORDER BY code;`;
 INSERT INTO codes VALUES ('ab');
 INSERT INTO codes VALUES ('ab  ');`;
 
+	const labelType = `CREATE TYPE label AS (code char(2), tags varchar(3)[]);`;
+	const recordLengthDemo = `SELECT '(AB,"{red,blue}")'::label;`;
+
 	const precisionDemo = `SELECT
   '2024-01-15 10:30:45.678'::timestamp(1)   AS rounded,
   '2024-01-15 10:30:45.5'::timestamp(0)     AS half_rounds_up,
@@ -598,6 +601,17 @@ in PostgreSQL. `char(n)` works as an array element (`char(3)[]`), a composite fi
 base, and keeps its length through `CREATE TABLE … AS` and views. One difference from PostgreSQL:
 jed's `varchar` is `text`, so comparing a `char(n)` with a `varchar` value compares as text (the
 `varchar` side's trailing spaces count).
+
+### Reading a composite from text
+
+When jed reads a composite from text, each field and each array element must fit its declared
+length, apart from excess spaces. The example uses `CREATE TYPE label AS (code char(2), tags
+varchar(3)[])`. The tag `blue` is too long, so the cast raises `22001`.
+
+<LiveSql demo="recordLengthDemo" seed={labelType} query={recordLengthDemo} rows={2} />
+
+To truncate the tag, try `SELECT ROW('AB', ARRAY['red', 'blue'])::label`. Casting a `ROW`
+constructor explicitly casts each field and shortens `blue` to `blu`.
 
 ## Timestamp precision and interval fields
 
