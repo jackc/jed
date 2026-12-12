@@ -36,6 +36,14 @@ Set `JED_GIST_WORKLOAD=bench/corpus/gist_expression.toml` to repeat the same mut
 and lookups with a functional key `(v + 1)`. Each probe and verification query uses
 the corresponding shifted value. Both workloads have the same expected row IDs.
 
+Set `JED_GIST_WORKLOAD=bench/corpus/gist_cast_probe.toml` to measure resolution
+of fourteen nested casts to i64 in the projection of a one-row lookup with
+the `layouts` extension loaded. Reopening forces a fresh plan. On 2026-12-12,
+median `gist_open_probe` in milliseconds before (`2eefa0013`) and after
+reusing the source type across probes was Go 11.170 → 0.372, Rust
+2.904 → 0.285 and TypeScript 7.209 → 1.234. These numbers include open and
+execution. The deliberately deep cast chain exercises repeated planning work.
+
 Set `JED_GIST_WORKLOAD=bench/corpus/gist_predicate.toml` to load the same `layouts`
 extension as the corpus and measure a selective three-argument `band_near` probe.
 Use `JED_GIST_FALLBACK=1` for the paired scan on the same index and data. Wrapping the

@@ -1330,18 +1330,16 @@ fn resolve_catalog_cast(
     {
         return Ok(None);
     }
-    let m = mark_probe(agg, params);
-    let Ok((rinner, ity)) = resolve(scope, inner, None, agg, params) else {
-        rewind_probe(agg, params, &m);
+    let Some(source) = super::host_unify::probe_host_arg(scope, inner, agg, params) else {
         return Ok(None);
     };
     let Some(cc) = registry
         .hosts
-        .catalog_cast(&ity, &target, CastContext::Explicit)
+        .catalog_cast(&source, &target, CastContext::Explicit)
     else {
-        rewind_probe(agg, params, &m);
         return Ok(None);
     };
+    let (rinner, _) = resolve(scope, inner, None, agg, params)?;
     note_host_call(params, registry, cc.func);
     Ok(Some((host_cast_node(registry, cc, rinner), target)))
 }
@@ -1423,6 +1421,13 @@ pub(crate) fn resolve_host_cast(
         return Ok(None);
     }
     if type_name.ends_with("[]") {
+        return Ok(None);
+    }
+    // Reuse the source type across nested probes. The chosen cast still
+    // resolves its input for bindings and any error from the real pass.
+    if super::host_unify::probe_host_arg(scope, inner, agg, params)
+        .is_some_and(|t| !matches!(t, ResolvedType::Host(_)))
+    {
         return Ok(None);
     }
     let m = mark_probe(agg, params);

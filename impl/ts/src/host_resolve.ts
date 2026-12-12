@@ -1993,8 +1993,10 @@ export function resolveHostCast(
   // §13.1): no cast, 42846.
   if (reg === null || reg.types.length === 0 || isAdaptableOperand(inner)) return null;
   if (e.typeName.endsWith("[]")) return null;
-  // Only an operand that resolves to a host type takes this path; resolving any other operand here
-  // would resolve it twice, so peek only at a column-shaped or call-shaped one.
+  // Reuse the source type across nested probes. The chosen cast still
+  // resolves its input for bindings and any error from the real pass.
+  const source = probeHostArg(scope, inner, ag, params);
+  if (source.ok && source.t.kind !== "host") return null;
   const m = markProbe(ag, params);
   const r = resolve(scope, inner, null, ag, params);
   const ity = r.type;
@@ -2057,19 +2059,11 @@ function resolveCatalogCast(
   if (t === null || t.b.domain !== "") return null;
   const target = t.b.rt;
   if (!reg.catalogCasts.some((c) => resolvedTypeEqual(c.dstRT!, target))) return null;
-  const m = markProbe(ag, params);
-  let r: { node: RExpr; type: ResolvedType };
-  try {
-    r = resolve(scope, e.inner, null, ag, params);
-  } catch {
-    rewindProbe(ag, params, m);
-    return null;
-  }
-  const cc = reg.catalogCast(r.type, target, "explicit");
-  if (cc === null) {
-    rewindProbe(ag, params, m);
-    return null;
-  }
+  const source = probeHostArg(scope, e.inner, ag, params);
+  if (!source.ok) return null;
+  const cc = reg.catalogCast(source.t, target, "explicit");
+  if (cc === null) return null;
+  const r = resolve(scope, e.inner, null, ag, params);
   noteHostCall(params, reg, cc.fn);
   return { node: hostCastNode(reg, cc, r.node), type: target };
 }

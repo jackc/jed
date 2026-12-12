@@ -169,6 +169,15 @@ label:happy
 NULL
 NULL
 
+# An unrelated catalog cast with the same target must not cause repeated
+# resolution of every inner cast. The innermost call still uses lbl.
+query T nosort
+SELECT m::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text FROM e ORDER BY id
+----
+label:sad
+label:happy
+NULL
+
 statement ok
 CREATE TABLE et (id i32 PRIMARY KEY, s text)
 

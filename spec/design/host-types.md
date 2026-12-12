@@ -669,6 +669,12 @@ whatever the check collected (an aggregate, a window function, a `GROUPING` call
 a built-in statement's plan, `EXPLAIN` and cost never depend on which host types the environment
 registers ([layout-classes.md §2](layout-classes.md); `types/host_env_aggregates_jed.test`).
 
+When a cast to a built-in type falls through to built-in resolution,
+remember the operand's type for later probes of the same node in this scope.
+Nested casts otherwise repeat the same work at every ancestor. Rebuild
+the actual expression each time to collect its dependencies, parameter
+bindings and aggregates.
+
 ### 5.1 The I/O casts every host type has
 
 | Cast | Context | Runs |

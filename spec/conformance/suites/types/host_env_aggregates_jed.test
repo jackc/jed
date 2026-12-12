@@ -33,6 +33,13 @@ SELECT count(*), sum(amount)::text FROM ledger
 5
 18.50
 
+# Repeatedly checking for a host source used to double the work per cast.
+# The enclosing casts must still collect the aggregate exactly once.
+query T nosort
+SELECT sum(amount)::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text::text FROM ledger
+----
+18.50
+
 # Aggregates under operators a host overloads (`+`, `-`): two aggregates, not four.
 query ITT nosort
 EXPLAIN (VERBOSE, COSTS FALSE) SELECT max(id) + 1, sum(amount) - 1 FROM ledger

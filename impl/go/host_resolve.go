@@ -1080,16 +1080,17 @@ func resolveCatalogCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*
 	if !into {
 		return nil, resolvedType{}, false, nil
 	}
-	m := markProbe(ag, params)
-	rinner, ity, err := resolve(s, c.Inner, nil, ag, params)
-	if err != nil {
-		rewindProbe(ag, params, m)
+	pr := probeHostArg(s, &c.Inner, ag, params)
+	if !pr.ok {
 		return nil, resolvedType{}, false, nil
 	}
-	cc := reg.catalogCast(ity, target, CastExplicit)
+	cc := reg.catalogCast(pr.t, target, CastExplicit)
 	if cc == nil {
-		rewindProbe(ag, params, m)
 		return nil, resolvedType{}, false, nil
+	}
+	rinner, _, err := resolve(s, c.Inner, nil, ag, params)
+	if err != nil {
+		return nil, resolvedType{}, true, err
 	}
 	noteHostCall(params, reg, cc.fn)
 	return hostCastNode(reg, cc, rinner), target, true, nil
@@ -1174,6 +1175,11 @@ func resolveCastFromHost(s *scope, reg *hostRegistry, e exprNode, ag *aggCtx, pa
 		return nil, resolvedType{}, false, nil
 	}
 	if _, isArr := cutArraySuffix(c.TypeName); isArr {
+		return nil, resolvedType{}, false, nil
+	}
+	// Cache only the source type. Rebuild the chosen cast's input for its
+	// bindings and let a failed probe report its error in the real pass.
+	if pr := probeHostArg(s, &c.Inner, ag, params); pr.ok && pr.t.kind != rtHost {
 		return nil, resolvedType{}, false, nil
 	}
 	m := markProbe(ag, params)
