@@ -702,6 +702,9 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   **gin_jsonpath** — GIN `jsonb_ops` `@?` / `@@` (lax/strict `==`, `&&`/`||`, filter paths) gather
   through the extracted term tree (gin.md §2.2), compared with the same predicates over
   `doc::text::jsonb`, against by-construction rows;
+  **gist_nearest** — host distance ordering with ties, filters and OFFSET over arbitrary
+  keys is compared with the same function under a blocking sort, including omitted keys
+  and exact NULL distances at the end of a window. Both are checked against a direct model.
   **gist_inl** — GiST range `@>` and scalar `=` sibling bounds are compared with equivalent `<@`
   and paired-inequality full-scan spellings, including NULL/empty range queries;
   **topk** — a blocking ORDER BY LIMIT/OFFSET heap is compared with a DISTINCT-gated full sort over

@@ -51,6 +51,14 @@ join 40 outer rows against those 2,000 keys. Each probe supplies its own target 
 Median open and join in milliseconds, scan → indexed (same run conditions) was
 Go 11.403 → 2.157, Rust 16.766 → 3.269 and TypeScript 25.296 → 6.404.
 
+Use `JED_GIST_WORKLOAD=bench/corpus/gist_nearest.toml` for the five nearest
+of 2,000 host keys, with the primary key breaking ties. The same fallback
+switch orders by the distance function directly to force an exhaustive sort.
+Both paths verify the original window and the window after inserting a duplicate
+and deleting the original center key. Median open and probe in milliseconds,
+sort → indexed (three warmups and eleven samples on 2026-12-12) was
+Go 0.733 → 0.282, Rust 0.618 → 0.260 and TypeScript 1.892 → 1.215.
+
 Use `JED_GIST_WORKLOAD=bench/corpus/gist_edit.toml` to measure the search for
 one old host key in the middle of the tree. Both update and delete select by
 primary key. Only the second copy also contains a duplicate of the old key.

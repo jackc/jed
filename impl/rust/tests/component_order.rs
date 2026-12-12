@@ -435,6 +435,7 @@ fn component_inet_owns_its_types() {
             "cidr",
             jed::HostGistOpclass {
                 predicate_bounds: Vec::new(),
+                ordering: Vec::new(),
                 component_id: String::new(),
                 version: 0,
                 name: "x".into(),

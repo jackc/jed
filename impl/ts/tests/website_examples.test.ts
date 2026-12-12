@@ -170,6 +170,7 @@ try {
   await db.run("CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)");
   await db.run("CREATE INDEX route_prefix ON route USING gist (masklen(net))");
   assert.deepEqual(await db.all("SELECT id FROM route WHERE gateway = '10.1.0.1'::inet"), [{ id: 2n }]);
+  assert.deepEqual(await db.all("SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1"), [{ id: 2n }]);
   assert.deepEqual(await db.all("SELECT id FROM route WHERE masklen(net) = 24"), [{ id: 3n }]);
   const routes = await db.all("SELECT net, gateway FROM route WHERE net >>= $1 ORDER BY masklen(net) DESC", "10.1.2.77");
   assert.deepEqual(routes.map((r) => \`\${r.net} via \${r.gateway}\`), [

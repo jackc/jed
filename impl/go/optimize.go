@@ -68,6 +68,7 @@ func (db *engine) optimizeSelectRules(plan *selectPlan, rels []scopeRel) {
 	db.ruleCostedNWayJoin(plan, rels)
 	db.ruleJoinPkOrdered(plan, rels)
 	db.ruleOrderByLimitTopK(plan, rels)
+	db.ruleGistNearest(plan, rels)
 }
 
 // ruleHashJoin selects the deterministic two-input in-memory hash operator after INL has had first

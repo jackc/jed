@@ -159,6 +159,8 @@
 #              through WHERE / OFFSET / LIMIT, asking the kernel for no row past the window; the same
 #              query with `ORDER BY` (the kernel's own order) buffers every row first. The layouts
 #              extension's series(a, b) and pairs(n); both forms must return the by-construction rows.
+#   gist_nearest — exact distance and storage-key ties under a GiST ordering match
+#              an exhaustive sort of the host function, including a NULL tail.
 #   gist_host — a GiST index over the HOST type inet (inet_ops, host-types.md §7) bounds `addr OP Q`
 #              for << <<= >> >>= &&, and the commuted `Q OP' addr` through OP''s declared commutator;
 #              `Q OP' (addr + 0)` full-scans. On band64, compare = and ~= before indexing, with
@@ -4280,6 +4282,38 @@ def gen_host_srf_stream(seed)
   out.join("\n") + "\n"
 end
 
+def gen_gist_nearest(seed)
+  rng = Random.new(seed)
+  rows = (1..80).map { |id| [id, (id % 13).zero? ? nil : rng.rand(-20..20)] }
+  key = rng.rand(1..20)
+  probe = "'##{key}'::band64"
+  out = header(seed, %w[query.gist_nearest host.types host.operators host.gist_opclass host.int_gist_opclass
+                        ddl.create_table ddl.primary_key ddl.gist_index dml.insert dml.insert_multi_row
+                        query.select query.order_by query.order_by_expr query.where_eq query.limit query.offset
+                        types.i32 types.f64 cast.explicit cast.string_literal],
+               "GiST nearest, commuted probe and exhaustive distance sort")
+  out.insert(-2, "# load-extension: layouts")
+  stmt(out, "CREATE TABLE b (id i32 PRIMARY KEY, v band64, live i32)")
+  stmt(out, "INSERT INTO b VALUES " + rows.shuffle(random: rng).map do |id, v|
+    "(#{id}, #{v ? "'##{v}'" : 'NULL'}, #{id % 3})"
+  end.join(", "))
+  stmt(out, "CREATE INDEX b_v ON b USING gist(v)")
+  [["<^>", "band_distance"], ["<#>", "band_nullable_distance"]].each do |op, fn|
+    candidates = rows.reject { |id, _| (id % 3).zero? }.sort_by do |id, v|
+      distance = v && !(op == "<#>" && v.zero?) ? (v - key).abs : 100
+      [distance, id]
+    end
+    [rng.rand(0..7), candidates.size - 6].each do |offset|
+      limit = rng.rand(6..12)
+      expected = candidates.drop(offset).take(limit).map { |id, _| id.to_s }
+      ["#{fn}(v,#{probe})", "v #{op} #{probe}", "#{probe} #{op} v"].each do |order|
+        q(out, "I", "SELECT id FROM b WHERE live <> 0 ORDER BY #{order}, id LIMIT #{limit} OFFSET #{offset}", expected)
+      end
+    end
+  end
+  out.join("\n") + "\n"
+end
+
 # --- scenario: GiST over a host type (host-types.md §7) --------------------------------------------
 # inet_ops lists << <<= >> >>= && with the indexed column on the left; the host's consistent routine
 # descends by the bound `family ‖ bits ‖ prefix`. The commuted spelling (`Q >> addr` for `addr << Q`)
@@ -8046,6 +8080,7 @@ SCENARIOS = {
   "gist_partial" => method(:gen_gist_partial),
   "gist_multicol" => method(:gen_gist_multicol),
   "gist_host" => method(:gen_gist_host),
+  "gist_nearest" => method(:gen_gist_nearest),
   "host_srf_stream" => method(:gen_host_srf_stream),
   "host_key" => method(:gen_host_key),
   "host_span" => method(:gen_host_span),

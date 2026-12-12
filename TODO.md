@@ -197,9 +197,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     classes ([gist.md §5.3](spec/design/gist.md), format v90).
   - [ ] _follow-on:_ general-expression `WITH` operands. Exclusions still store per-column ordinals
     and report conflicting column values ([gist.md §11](spec/design/gist.md)).
-  - [ ] _follow-on, needs a decision:_ KNN `ORDER BY col <-> const [LIMIT n]`. PostgreSQL core has
-    `<->` only for geometric types; adopting `btree_gist`'s scalar distance operators into jed's core
-    surface is the call to make before the ordered-descent slice (gist.md §11).
+  - [x] Host GiST nearest-neighbor ordering with LIMIT, exact rechecks and optional
+    PK tie keys ([gist.md §6.2](spec/design/gist.md)).
+  - [ ] Decide whether to supply built-in scalar distance operators like PostgreSQL's
+    `btree_gist` extension ([gist.md §11](spec/design/gist.md)).
   - [ ] _follow-on, needs decisions:_ `DEFERRABLE` constraints and `SET CONSTRAINTS` — designed in
     [deferrable-constraints.md](spec/design/deferrable-constraints.md); §9 lists the four questions
     (deferrable primary key, pending-set granularity, which meter pays at COMMIT, worth it now).

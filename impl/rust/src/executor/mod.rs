@@ -94,6 +94,7 @@ mod reserved_operators;
 pub(crate) use reserved_operators::*;
 mod eval;
 mod exec_emit;
+mod gist_nearest;
 pub(crate) use exec_emit::FkKeyedTarget;
 mod exec_scan;
 mod fold;

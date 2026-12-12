@@ -1024,6 +1024,7 @@ gist_opclass {
   operators: [(symbol, right_type)]      -- each a registered host operator (symbol, this type, right_type),
                                          -- or ("=", this type): the type's own equality (format v87)
   predicate_bounds: [(name, args, indexed_args, prepare)]   -- optional (§7.2.1)
+  ordering: [(symbol, right_type, prepare)]  -- optional (§7.2.2)
   leaf_key(body)            -> bytes     -- optional; the identity by default
   union(a: bytes, b: bytes) -> bytes     -- a bound covering both
   canonical_union: bool                  -- optional containment guarantee (§7.1), default false
@@ -1034,7 +1035,7 @@ gist_opclass {
 
 | | Go | Rust | TS |
 |---|---|---|---|
-| opclass | `HostGistOpclass{Name, Operators, PredicateBounds, LeafKey, Union, CanonicalUnion, Consistent, ComponentID, Version}` | `HostGistOpclass { name, operators, predicate_bounds, leaf_key, union, canonical_union, consistent, component_id, version }` | `{ name, operators, predicateBounds?, leafKey?, union, canonicalUnion?, consistent, componentId?, version? }` |
+| opclass | `HostGistOpclass{Name, Operators, PredicateBounds, Ordering, LeafKey, Union, CanonicalUnion, Consistent, ComponentID, Version}` | `HostGistOpclass { name, operators, predicate_bounds, ordering, leaf_key, union, canonical_union, consistent, component_id, version }` | `{ name, operators, predicateBounds?, ordering?, leafKey?, union, canonicalUnion?, consistent, componentId?, version? }` |
 | default | `EnvironmentBuilder.RegisterGistOpclass(typeName, op)` | `register_gist_opclass(type_name, op)` | `registerGistOpclass(typeName, op)` |
 | additional | `EnvironmentBuilder.RegisterNamedGistOpclass(typeName, op)` | `register_named_gist_opclass(type_name, op)` | `registerNamedGistOpclass(typeName, op)` |
 
@@ -1073,7 +1074,8 @@ gist_opclass {
 - **Registration errors:** an unknown type or registering an additional class before the
   default is `42704`. A second default or a repeated name for the same type is `42710`.
   Names are local to the type and access method. Both registration paths reject an empty
-  name (`42602`) or a missing `union` or `consistent` (`22023`). An unregistered host operator
+  name (`42602`) or missing `union` (`22023`). A missing `consistent` is `22023`
+  except for a class with no search operators and at least one predicate or ordering. An unregistered host operator
   `(symbol, type, right)` is `42883`, as is `=` over another right type or on a type without equality.
 
 ### 7.1 Bound bytes
@@ -1175,6 +1177,27 @@ interior or leaf only if no row beneath it could match or raise an error. An emp
 interior cover never prunes. Apply the ordinary GiST visit charges and recheck the
 complete expression, including the exact scalar call and its cost, on every candidate.
 Keep prepared state local to the probe, never in a cached plan.
+
+### 7.2.2 Distance ordering
+
+Each optional ordering entry names a binary operator by symbol and right type.
+Resolve it on the indexed type and that right type (`42883` if absent). Require
+a function owned by the indexed type's component (`42501`) that is strict, immutable and nonvariadic.
+It must return f64. Require a prepare callback. Reject an invalid declaration or duplicate
+(symbol, resolved function) with `22023`. The callback gets the converted
+non-NULL probe once per scan. Its result maps a leaf or union bound to an f64
+lower bound for **every** non-NULL exact distance below it. A missing returned
+function or NaN means unknown (negative infinity). Any bound that might hide
+an error must also return negative infinity so the executor visits it. The
+host owns this guarantee. An overestimate can silently omit a nearer row or
+a required error. See [gist.md §6.2](gist.md) for traversal and exact rechecks.
+
+Go uses `Ordering []HostGistOrder` with `Symbol`, `Right` and
+`Prepare func(Value) func([]byte) float64`. Rust uses `ordering: Vec<HostGistOrder>`
+with `symbol`, `right` and `prepare` returning an optional bound function.
+TypeScript uses `ordering?: HostGistOrder[]` with `symbol`, `right` and
+`prepare` returning a bound function or null. The registration belongs to
+the existing class dependency and adds no stored fields.
 
 ### 7.3 The opclass name in `CREATE INDEX`
 
@@ -1525,6 +1548,15 @@ The same class also supports position zero of
 `band_lt(band64, band64)`, registered with the engine kernel `integer_lt`.
 Its bound test accepts exactly when the minimum value is below the probe.
 See `query/host_gist_predicate_jed.test`.
+
+The strict, immutable, nontrapping `band_distance(band64, band64)` function implements
+the self-commuting `<^>` operator. It returns the absolute difference after conversion
+of each argument to f64. For `band_ops` the lower bound is the distance to its
+[min,max] interval, converting endpoints in the same way. For `band_eq_ops`
+prepare returns no bound function, exercising exhaustive recheck.
+The self-commuting `<#>` operator calls `band_nullable_distance(band64, band64)`,
+which gives NULL if either value is zero and otherwise gives the same distance.
+Only `band_ops` lists it, using the same lower bound.
 
 The default `band_ops` declares canonical union for its min/max encoding and
 also supports equality. The additional `band_eq_ops` supports only

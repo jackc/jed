@@ -813,6 +813,8 @@ func (db *engine) renderSelectPlan(r *explainRender, sp *selectPlan, depth int) 
 			if sp.phys.pkReverse {
 				orderNote += " (reverse)"
 			}
+		case sp.phys.nearest != nil:
+			// The Scan detail already names the GiST index.
 		case sp.phys.indexOrder != nil:
 			orderNote = "index order: " + sp.phys.indexOrder.nameKey
 			if sp.phys.indexOrder.reverse {
@@ -880,7 +882,7 @@ func selectActualRootNode(sp *selectPlan) string {
 	if sp.distinctOn > 0 {
 		return "Distinct"
 	}
-	if len(sp.order) > 0 && !sp.phys.pkOrdered && sp.phys.indexOrder == nil && !sp.phys.joinPkOrdered {
+	if len(sp.order) > 0 && !sp.phys.pkOrdered && sp.phys.indexOrder == nil && sp.phys.nearest == nil && !sp.phys.joinPkOrdered {
 		return "Sort"
 	}
 	if sp.distinct {
@@ -1053,7 +1055,11 @@ func (db *engine) renderRelLeaf(r *explainRender, sp *selectPlan, i, depth int, 
 		if sp.phys.relINLBounds[i] != nil {
 			bound, inl = sp.phys.relINLBounds[i], true
 		}
-		detail := pushedFilterDetail(sp, i, db.scanDetail(rel.tableName, bound, inl, sp.relMasks[i]), r.verbose)
+		detail := db.scanDetail(rel.tableName, bound, inl, sp.relMasks[i])
+		if sp.phys.nearest != nil {
+			detail = fmt.Sprintf("GiST nearest: using %s; touched=%d", sp.phys.nearest.name, countTrue(sp.relMasks[i]))
+		}
+		detail = pushedFilterDetail(sp, i, detail, r.verbose)
 		r.emit(depth, "Scan "+rel.tableName, withNote(detail, note))
 		return nil
 	}

@@ -3096,7 +3096,7 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 	} else {
 		plan = db.estimateJoinTree(sp, len(sp.rels), ctx)
 	}
-	if sp.limit != nil && !sp.distinct && sp.distinctOn == 0 && (streamingScanEligible(sp) || sp.phys.indexOrder != nil || db.windowTopNEligible(sp)) {
+	if sp.limit != nil && !sp.distinct && sp.distinctOn == 0 && (streamingScanEligible(sp) || sp.phys.indexOrder != nil || sp.phys.nearest != nil || db.windowTopNEligible(sp)) {
 		target := *sp.limit
 		if sp.offset != nil {
 			target = satEstimateAdd(target, *sp.offset)
@@ -3106,6 +3106,10 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 			cap = requiredEstimateInput(db.estimatePredicateSelectivityWithStatistics(sp, sp.filter), target, plan.root.rows, plan.root.logicalRows)
 		}
 		db.capStreamingScanEstimate(&plan, sp, cap)
+		if sp.phys.nearest != nil {
+			addEstimatedRoot(&plan, estimatorUnitIndexFetch, plan.root.rows)
+			addEstimatedRoot(&plan, estimatorUnitOperatorEval, satEstimateMul(sumExprNodes(sp.orderExprs), plan.root.rows))
+		}
 	}
 	if sp.limit != nil && hostSetStreamEligible(sp) && !sp.whereContradiction() {
 		// A streamed set-returning host call stops pulling at the LIMIT window (host_srf.go).
@@ -3240,7 +3244,7 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 		plan = wrapEstimatedPlan(plan, rows, rows, [estimatorUnitCount]int64{})
 	}
 
-	orderElided := sp.phys.pkOrdered || sp.phys.indexOrder != nil || sp.phys.joinPkOrdered
+	orderElided := sp.phys.pkOrdered || sp.phys.indexOrder != nil || sp.phys.nearest != nil || sp.phys.joinPkOrdered
 	if len(sp.order) > 0 && !orderElided {
 		var local [estimatorUnitCount]int64
 		local[estimatorUnitOperatorEval] = satEstimateMul(sumExprNodes(sp.orderExprs), plan.root.rows)

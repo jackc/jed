@@ -1,7 +1,17 @@
 // inet-extension.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import type { EnvironmentBuilder } from 'jed-ts/browser/worker';
+import { float64Value, type EnvironmentBuilder } from 'jed-ts/browser/worker';
 import { INET_COMPONENT_ID, registerInet } from 'jed-ts/hostext/inet';
+
+// This illustrative distance counts mismatched bytes in the encoded addresses.
+// Only the known prefix can contribute to a subtree's lower bound.
+function prefixDifferences(prefix: Uint8Array, query: Uint8Array): number {
+  let n = 0;
+  for (let i = 0; i < prefix.length; i++) {
+    if (i >= query.length || prefix[i] !== query[i]) n++;
+  }
+  return n;
+}
 
 export function configure(builder: EnvironmentBuilder): void {
   // registerInet adds PostgreSQL's inet and cidr as HOST TYPES: each is a text input and output
@@ -10,12 +20,44 @@ export function configure(builder: EnvironmentBuilder): void {
   // host-type API (registerType, registerFunction, registerCast, registerOperator,
   // registerGistOpclass), so it doubles as a template for your own types.
   registerInet(builder);
-  // Support equality and inet_same_family in the type owner's component. Each leaf holds
-  // the address body. A subtree keeps the common prefix of its addresses.
+  // Register distance, equality and inet_same_family in the type owner's component.
+  // Each leaf holds the address body. A subtree keeps the common prefix of its addresses.
   builder.component(INET_COMPONENT_ID, (b) => {
+    b.registerFunction({
+      name: 'gateway_distance',
+      argTypes: ['inet', 'inet'],
+      result: 'f64',
+      strict: true,
+      volatility: 'immutable',
+      traps: false,
+      kernel(_, args) {
+        // Strict inet arguments always have encoded bodies.
+        const a = (args[0] as { body: Uint8Array }).body;
+        const q = (args[1] as { body: Uint8Array }).body;
+        return float64Value(prefixDifferences(a, q) + Math.max(0, q.length - a.length));
+      }
+    });
+    b.registerOperator({
+      symbol: '<->',
+      function: 'gateway_distance',
+      left: 'inet',
+      right: 'inet',
+      commutator: '<->'
+    });
     b.registerNamedGistOpclass('inet', {
       name: 'gateway_eq_ops',
       operators: [{ symbol: '=', right: 'inet' }],
+      ordering: [
+        {
+          symbol: '<->',
+          right: 'inet',
+          prepare(query) {
+            if (query.kind !== 'host' || !query.body) return null;
+            const q = query.body;
+            return (bound) => prefixDifferences(bound, q);
+          }
+        }
+      ],
       predicateBounds: [
         {
           name: 'inet_same_family',
@@ -59,6 +101,10 @@ export function configure(builder: EnvironmentBuilder): void {
 // await db.run('CREATE INDEX route_net ON route USING gist (net inet_ops)');
 // await db.run('CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)');
 // await db.run('CREATE INDEX route_prefix ON route USING gist (masklen(net))');
+//
+// // GiST checks the exact distance before returning the nearest gateway.
+// const nearest = await db.all("SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1");
+// console.log(nearest[0].id); // 2n
 //
 // // For a table of destinations, probe route_net once per outer row with
 // // SELECT d.addr, r.net FROM destinations d LEFT JOIN route r ON d.addr <<= r.net

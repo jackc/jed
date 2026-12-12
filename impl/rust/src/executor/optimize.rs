@@ -220,6 +220,10 @@ impl Engine {
         self.rule_costed_nway_join(plan, scope);
         self.rule_join_pk_ordered(plan, scope);
         self.rule_order_by_limit_top_k(plan);
+        if let Some(nearest) = self.gist_nearest_plan(plan, scope) {
+            plan.phys.nearest = Some(nearest);
+            plan.phys.top_k = None;
+        }
     }
 
     /// Select the deterministic two-input in-memory hash operator after INL has had first refusal.

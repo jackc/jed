@@ -128,6 +128,7 @@ fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             t,
             HostGistOpclass {
                 predicate_bounds: Vec::new(),
+                ordering: Vec::new(),
                 name: "inet_ops".to_string(),
                 operators,
                 leaf_key: Some(Arc::new(leaf_key)),

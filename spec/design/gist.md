@@ -563,6 +563,69 @@ storage-key order, the bound also composes with the two-table join top-N rule. C
 `query.gist_index_nested_loop` and the `gist*_index_nested_loop.test` suites pin both opclasses,
 cost, residuals, LEFT behavior, precedence, and EXPLAIN.
 
+### 6.2 Host distance ordering (KNN)
+
+An operator class can supply a [distance lower bound](host-types.md#722-distance-ordering)
+for a binary operator. This adds no built-in operators. Choose this path after
+the ordinary top-k rule when all the following apply.
+
+- One local base table (including a temporary table), no selected scan bound or
+  contradiction, ordinary blocking top-k, positive LIMIT and representable
+  `K = LIMIT + OFFSET`. LIMIT 0 retains the existing top-k error behavior.
+  A WHERE predicate must be safe for pushdown.
+- The first order slot is the sole computed order expression, a registered
+  operator in ascending order with NULLs last. Optional remaining keys must
+  satisfy the forward PK-order rule. Ties use the ascending storage key.
+- Choose the first usable, current, nonpartial one-key GiST index in catalog
+  order. Match a bare key column or a functional key by the ordinary GiST
+  expression rule. Match the exact operator by symbol and resolved function.
+  Also try the indexed operand on the right via its declared commutator with
+  the reversed signature. Always recheck in the original direction.
+- The other operand is a literal, bound parameter, bare outer reference or
+  nontrapping constant expression. Evaluate it once per execution as for
+  other GiST probes, including argument conversion to the declared type.
+  Never cache the prepared bound across executions.
+
+Use a min-heap of unopened nodes and candidate storage keys. Start with the
+root at negative infinity for a nonempty tree and non-NULL probe. Compare
+lower bounds by SQL f64 total order, then nodes before keys, then FIFO among
+nodes and storage bytes among keys. Enqueue children or entries in slot order.
+Check visited references and decode on pop, as for ordinary probes. A missing
+table row is corruption (`XX001`). Fetch only touched columns. Apply the
+residual filter before evaluating the original exact operator.
+
+Keep at most K non-NULL winners in a max-heap by (exact distance, storage key).
+Discard a worse or equal candidate, otherwise evict before admitting the
+replacement. Stop only when the minimum unseen bound is **strictly greater**
+than the worst of K winners or the frontier empties. Release the frontier
+and visited set. Transfer winners in ascending order, skipping OFFSET, to the
+ordinary projection emitter. If the window is still short, scan in storage
+order for qualifying NULL distances, continuing the same offset and stopping
+at LIMIT. This merges omitted NULL index keys with NULL operator results.
+For a NULL probe take only this storage-order pass and omit exact evaluation.
+This pass is unconditional for a short window, independent of whether a row
+count happens to be cached. Project only the final window.
+
+**Accounting.** Before each pop check limits. Charge one `page_read` per
+node, one `gist_descent` per interior, and one `operator_eval` per lower
+bound (including unknown, except an empty interior cover, always unknown).
+Check limits after charging node work. Charge ordinary point fetch units for
+each candidate (including `index_fetch`), filter and exact expression costs.
+The NULL pass charges the full table page and decompression block once,
+then row read, filter and applicable exact evaluation per row visited.
+No sort units. Use the ordinary visited set and reserve `ENTRY + len(storage
+key)` per heap item, zero key bytes for a node, plus the masked row size
+for winners. Release on pop, eviction, transfer or failure. Charge ordinary
+emitter rows after releasing their winner charge.
+
+Render `GiST nearest: using NAME; touched=N` on Scan, without Sort. Attribute
+all traversal, fetch and distance work to Scan and predicate work to Filter
+as usual. For estimates apply the existing streaming scan LIMIT/OFFSET cap
+(with filter selectivity) to the full scan. On the capped Scan add one
+`index_fetch` and the ordinary order-expression node estimate per input
+row. Retain the capped page estimate as a proxy in the absence of statistics
+for distance bounds. Apply the ordinary Filter, Limit and projection rules.
+
 ## 7. `EXCLUDE` constraints (GX3) ✅ LANDED
 
 ```sql
@@ -813,15 +876,8 @@ Each is its own vertical slice with a NoREC/oracle obligation ([conformance.md �
   care); an `intarray`-style signature opclass over array columns (an alternative to the GIN
   `array_ops`). jed ships no geometric types, so the PG built-in `point`/`box`/`poly`/`circle`
   opclasses are absent until such a type lands — at which point it slots into the same seam.
-- **KNN `ORDER BY col <-> const [LIMIT n]` — needs a surface decision.** PostgreSQL core defines `<->`
-  only for its geometric types; the scalar distance operators (`int2`/`int4`/`int8`/`float4`/`float8`
-  → the same type, `date` → `int4`, `timestamp`/`timestamptz`/`interval` → `interval`) come from the
-  `btree_gist` extension. jed already ships btree_gist's `=` opclass in-core (§6, a documented
-  divergence); adopting its `<->` operators too is the decision to make. If adopted, the slice is: the
-  operators as function-catalog data (overflow `22003`), a best-first ordered descent keyed by
-  `(distance, storage key)` (a tie order the blocking sort path must reproduce, so both paths agree), the
-  `ORDER BY col <-> const [LIMIT n]` planner rule with top-N cost and estimate, EXPLAIN, a NoREC relation
-  against `ORDER BY abs(col - c)`, and a benchmark lane.
+- **Built-in distance operators.** Host distance ordering (§6.2) leaves the choice
+  of scalar `btree_gist` operators, result types and overflow behavior open.
 - **SP-GiST** (`index_kind = 3`) — judged not worth starting. It is a fourth access method (new page
   types, integrity rules, goldens, and per-core tree code), and PostgreSQL's SP-GiST opclasses cover
   geometric points (quad-tree, k-d tree) and `inet`, which jed lacks; a radix trie over `text`, which the

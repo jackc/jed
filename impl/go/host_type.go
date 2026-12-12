@@ -490,6 +490,8 @@ type HostGistOpclass struct {
 	Operators []HostGistOperator
 	// PredicateBounds lists strict immutable boolean functions with prepared bounds.
 	PredicateBounds []HostGistPredicate
+	// Ordering lists operators whose distances have a lower bound on each GiST entry.
+	Ordering []HostGistOrder
 	// LeafKey returns the bound of one value. nil means the body itself.
 	LeafKey func(body []byte) []byte
 	// Union returns a bound covering both bounds.
@@ -500,7 +502,7 @@ type HostGistOpclass struct {
 	CanonicalUnion bool
 	// Consistent reports whether a row whose value lies under bound could satisfy
 	// `value SYMBOL query`. It may answer true too often (the row is rechecked), never false
-	// wrongly.
+	// wrongly. Optional for classes with only ordering or predicate bounds.
 	Consistent func(bound []byte, symbol string, query Value) bool
 	// ComponentID and Version identify the opclass's routines, which a GiST index over it records
 	// (builtin-registration.md §7 step 7c): a reopen under another identity or version makes the
@@ -1244,6 +1246,7 @@ type hostGistEntry struct {
 	version        uint32
 	ops            []hostGistOp
 	predicates     map[hostGistPredicateKey]*hostGistPredicate
+	ordering       []gistOrderEntry
 	leafKey        func(body []byte) []byte
 	union          func(a, b []byte) []byte
 	canonicalUnion bool
@@ -2794,7 +2797,7 @@ func (t *HostType) checkInputForms() error {
 // one for USING gist (spec/design/host-types.md §7). Each listed operator must already be
 // registered with RegisterOperator, with typeName on the left. It fails with SQLSTATE 42704 for an
 // unknown type, 42501 for a type another component (or jed) registered, 42710 when the type
-// already has an opclass, 42602 for an empty name, 22023 for a missing Union or Consistent, and
+// already has an opclass, 42602 for an empty name, 22023 for an invalid or missing callback, and
 // 42883 for an operator that is not registered.
 func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOpclass) error {
 	return b.registerGist(typeName, op, false)
@@ -2933,8 +2936,9 @@ func (b *EnvironmentBuilder) resolveGist(e *hostTypeEntry, op *HostGistOpclass) 
 	if op.Name == "" {
 		return nil, newError(InvalidName, "host type "+e.name+": GiST opclass name must not be empty")
 	}
-	if op.Union == nil || op.Consistent == nil {
-		return nil, newError(InvalidParameterValue, "host type "+e.name+": GiST opclass needs Union and Consistent")
+	needsConsistent := len(op.Operators) != 0 || (len(op.PredicateBounds) == 0 && len(op.Ordering) == 0)
+	if op.Union == nil || (op.Consistent == nil && needsConsistent) {
+		return nil, newError(InvalidParameterValue, "host type "+e.name+": GiST opclass needs union and consistent")
 	}
 	g := &hostGistEntry{
 		name: op.Name, componentID: op.ComponentID, version: op.Version,
@@ -3005,6 +3009,9 @@ func (b *EnvironmentBuilder) resolveGist(e *hostTypeEntry, op *HostGistOpclass) 
 			}
 			g.predicates[key] = &hostGistPredicate{indexedArg: pos, prepare: p.Prepare}
 		}
+	}
+	if err := b.resolveGistOrdering(e, g, op.Ordering); err != nil {
+		return nil, err
 	}
 	return g, nil
 }

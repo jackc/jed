@@ -30,6 +30,7 @@
 
 pub(crate) mod disk;
 mod edit;
+pub(crate) mod nearest;
 
 use crate::error::{EngineError, Result};
 use crate::format::{DecodeMode, PageRef, encode_range_body, read_range_body};

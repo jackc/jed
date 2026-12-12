@@ -1,5 +1,14 @@
-use jed::{Database, Environment, HostGistOpclass, HostGistOperator, HostGistPredicate, MemoryOptions, Value};
+use jed::{
+    Database, Environment, HostFunction, HostGistOpclass, HostGistOperator, HostGistOrder,
+    HostGistPredicate, HostOperator, MemoryOptions, Value, Volatility,
+};
 use std::sync::Arc;
+
+// This illustrative distance counts mismatched bytes in the encoded addresses.
+// Only the known prefix can contribute to a subtree's lower bound.
+fn prefix_differences(prefix: &[u8], query: &[u8]) -> usize {
+    prefix.iter().enumerate().filter(|&(i, b)| query.get(i) != Some(b)).count()
+}
 
 fn main() -> jed::Result<()> {
     // jed::hostext::inet::register adds PostgreSQL's inet and cidr as HOST TYPES: each is a text
@@ -8,12 +17,33 @@ fn main() -> jed::Result<()> {
     // the public host-type API (register_type, register_function, register_cast, register_operator,
     // register_gist_opclass), so it doubles as a template for your own types.
     let builder = jed::hostext::inet::register(Environment::builder())?;
-    // Support equality and inet_same_family in the type owner's component. Each leaf holds
-    // the address body. A subtree keeps the common prefix of its addresses.
+    // Register distance, equality and inet_same_family in the type owner's component.
+    // Each leaf holds the address body. A subtree keeps the common prefix of its addresses.
     let env = builder.component(jed::hostext::inet::COMPONENT_ID, |b| {
+        let distance = HostFunction::new(
+            "gateway_distance",
+            vec!["inet", "inet"],
+            "f64",
+            Box::new(|_, args| {
+                let a = args[0].host_body().unwrap();
+                let q = args[1].host_body().unwrap();
+                let n = prefix_differences(a, q) + q.len().saturating_sub(a.len());
+                Ok(Value::Float64(n as f64))
+            }),
+        ).strict(true).volatility(Volatility::Immutable).traps(false);
+        let op = HostOperator::new("<->", "gateway_distance", "inet", "inet").commutator("<->");
+        let b = b.register_function(distance)?.register_operator(op)?;
         b.register_named_gist_opclass("inet", HostGistOpclass {
             name: "gateway_eq_ops".into(),
             operators: vec![HostGistOperator { symbol: "=".into(), right: "inet".into() }],
+            ordering: vec![HostGistOrder {
+                symbol: "<->".into(),
+                right: "inet".into(),
+                prepare: Arc::new(|query| {
+                    let q = query.host_body()?.to_vec();
+                    Some(Box::new(move |bound| prefix_differences(bound, &q) as f64))
+                }),
+            }],
             predicate_bounds: vec![HostGistPredicate {
                 name: "inet_same_family".into(),
                 args: vec!["inet".into(), "inet".into()],
@@ -54,6 +84,11 @@ fn main() -> jed::Result<()> {
     db.execute("CREATE INDEX route_net ON route USING gist (net inet_ops)", &[])?;
     db.execute("CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)", &[])?;
     db.execute("CREATE INDEX route_prefix ON route USING gist (masklen(net))", &[])?;
+
+    // GiST checks the exact distance before returning the nearest gateway.
+    let sql = "SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1";
+    let nearest: Option<i32> = db.query_row(sql, (), |row| row.get(0))?;
+    assert_eq!(nearest, Some(2));
 
     // For a table of destinations, probe route_net once per outer row with
     // SELECT d.addr, r.net FROM destinations d LEFT JOIN route r ON d.addr <<= r.net

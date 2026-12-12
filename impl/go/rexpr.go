@@ -2228,6 +2228,8 @@ type physicalPlan struct {
 	// (cost.md §3 "secondary-index order"). Mutually exclusive with pkOrdered (the PK scan is
 	// cheaper). nil keeps the eager/streaming sort.
 	indexOrder *indexOrderPlan
+	// A distance order with a LIMIT can use best-first GiST traversal instead of topK.
+	nearest *gistNearestPlan
 	// joinPkOrdered reports that ORDER BY is satisfied by the OUTER relation's PK scan order in a
 	// two-table INNER/CROSS join (cost.md §3 "JOIN"): the join drives/probes the outer in PK order, so
 	// its output is already in order — the sort is elided and a LIMIT short-circuits the loop. Set only

@@ -36,6 +36,7 @@ pub(crate) fn select_actual_root_node(sp: &SelectPlan) -> String {
     if !sp.order.is_empty()
         && !sp.phys.pk_ordered
         && sp.phys.index_order.is_none()
+        && sp.phys.nearest.is_none()
         && !sp.phys.join_pk_ordered
     {
         return "Sort".to_string();
@@ -872,7 +873,7 @@ impl Engine {
             d += 1;
         }
         let mut order_note = String::new();
-        if !sp.order.is_empty() {
+        if !sp.order.is_empty() && sp.phys.nearest.is_none() {
             if sp.phys.pk_ordered {
                 order_note = "pk ordered".to_string();
                 if sp.phys.pk_reverse {
@@ -1134,12 +1135,16 @@ impl Engine {
                 Some(b) => (Some(b), true),
                 None => (sp.phys.rel_bounds[i].as_ref(), false),
             };
-            let detail = pushed_filter_detail(
-                sp,
-                i,
-                self.scan_detail(&rel.table_name, bound, inl, &sp.rel_masks[i]),
-                r.verbose,
-            );
+            let path = if let Some(n) = &sp.phys.nearest {
+                format!(
+                    "GiST nearest: using {}; touched={}",
+                    n.name,
+                    count_true(&sp.rel_masks[i])
+                )
+            } else {
+                self.scan_detail(&rel.table_name, bound, inl, &sp.rel_masks[i])
+            };
+            let detail = pushed_filter_detail(sp, i, path, r.verbose);
             r.emit(
                 depth,
                 format!("Scan {}", rel.table_name),

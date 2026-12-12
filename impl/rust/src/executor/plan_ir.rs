@@ -648,6 +648,8 @@ pub(crate) struct PhysicalPlan {
     /// (cost.md §3 "secondary-index order"). Mutually exclusive with `pk_ordered` (the PK scan is
     /// cheaper). `None` keeps the eager/streaming sort.
     pub(crate) index_order: Option<IndexOrder>,
+    /// Host GiST distance ordering replacing a blocking top-k (gist.md §6.2).
+    pub(crate) nearest: Option<super::gist_nearest::GistNearestPlan>,
     /// `ORDER BY` is satisfied by the OUTER relation's primary-key scan order in a two-table
     /// INNER/CROSS join (cost.md §3 "JOIN"): the join drives/probes the outer in PK order, so its
     /// output is already in order — the sort is elided and a `LIMIT` short-circuits the loop. Set only

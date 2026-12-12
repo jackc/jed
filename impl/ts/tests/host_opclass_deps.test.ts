@@ -19,10 +19,11 @@ import {
   Environment,
   hostIntValue,
   type HostGistOpclassSpec,
+  type HostGistOrder,
   type HostGistPredicate,
   openDatabase,
 } from "../src/lib.ts";
-import { boolValue, render, type Value } from "../src/value.ts";
+import { boolValue, float64Value, render, type Value } from "../src/value.ts";
 import { queryOutcome } from "./util.ts";
 
 const BAND_COMPONENT = "com.example/band";
@@ -325,6 +326,76 @@ test("GiST predicates prepare a typed probe once and may decline to prune", () =
     db.execute("INSERT INTO p VALUES (12), (NULL), (24)");
     assert.deepEqual(ints(db, "SELECT count(b.id) FROM p LEFT JOIN b ON band_has(b.v, p.r)"), [2n]);
     assert.equal(probes, 3);
+  } finally {
+    db.close();
+  }
+});
+
+test("GiST distance ordering validates the exact overload and prepares the converted probe", () => {
+  const b = bandEnv("band_ops").toBuilder();
+  const distance = {
+    name: "band_distance",
+    argTypes: ["band", "f64"],
+    result: "f64",
+    kernel: (_ctx: unknown, args: Value[]) => {
+      const probe = args[1]!;
+      assert.ok(probe.kind === "f64");
+      return float64Value(Math.abs(Number(intOf(args[0]!)) - probe.value));
+    },
+    volatility: "immutable" as const,
+  };
+  b.registerFunction(distance);
+  b.registerFunction({ ...distance, name: "band_stable", volatility: "stable" });
+  b.registerFunction({ ...distance, name: "band_loose", strict: false });
+  b.component("other", (c) => c.registerFunction({ ...distance, name: "other_distance" }));
+  for (const [symbol, fn] of [
+    ["<->", "band_distance"],
+    ["<#>", "band_stable"],
+    ["<~>", "band_loose"],
+    ["<%>", "other_distance"],
+  ]) {
+    b.registerOperator({ symbol, left: "band", right: "f64", function: fn });
+  }
+
+  const probes: number[] = [];
+  const order: HostGistOrder = {
+    symbol: "<->",
+    right: "f64",
+    prepare: (probe) => {
+      assert.ok(probe.kind === "f64");
+      probes.push(probe.value);
+      return () => NaN;
+    },
+  };
+  const add = (...ordering: HostGistOrder[]) =>
+    b.registerNamedGistOpclass("band", {
+      name: "distance_only",
+      union: () => Uint8Array.of(0),
+      ordering,
+    });
+  const state = (code: string) => (e: unknown) => e instanceof EngineError && e.code() === code;
+  assert.throws(() => add({ ...order, right: "i64" }), state("42883"));
+  assert.throws(() => add({ ...order, symbol: "<%>" }), state("42501"));
+  assert.throws(() => add({ ...order, symbol: "<#>" }), state("22023"));
+  assert.throws(() => add({ ...order, symbol: "<~>" }), state("22023"));
+  assert.throws(() => add({ ...order, symbol: "~=", right: "i64" }), state("22023"));
+  assert.throws(
+    () => add({ ...order, prepare: undefined } as unknown as HostGistOrder),
+    state("22023"),
+  );
+  assert.throws(() => add(order, order), state("22023"));
+  add(order);
+  const env = b.build().toBuilder().build();
+  const path = createFile("distance_gist.jed", env, [
+    "CREATE TABLE b (id i64 PRIMARY KEY, v band)",
+    "INSERT INTO b SELECT i, i::text::band FROM generate_series(1,12) s(i)",
+    "CREATE INDEX b_v ON b USING gist (v distance_only)",
+  ]);
+  const db = openFile(path, env);
+  try {
+    assert.deepEqual(ints(db, "SELECT id FROM b ORDER BY v <-> 9::f32 LIMIT 2"), [9n, 8n]);
+    assert.deepEqual(ints(db, "SELECT id FROM b ORDER BY v <-> NULL::f64 LIMIT 1"), [1n]);
+    assert.deepEqual(probes, [9]);
   } finally {
     db.close();
   }

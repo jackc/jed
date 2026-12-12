@@ -615,7 +615,8 @@ export class EnvironmentBuilder {
   // (host-types.md §7), in the component that registered the type (component). Each listed operator
   // must already be registered with the type on the left. 42704 for an unknown type, 42501 for a
   // type another component (or jed) registered, 42710 when the type already has one, 42602 for an empty name, 22023
-  // for a missing union or consistent, 42883 for an operator that is not registered.
+  // for a missing required routine or invalid ordering, 42883 for an operator that is not registered.
+  // Only predicate and ordering strategies can omit consistent.
   registerGistOpclass(typeName: string, spec: HostGistOpclassSpec): this {
     registerHostGistOpclass(
       this.contents.hosts,

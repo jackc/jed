@@ -1749,6 +1749,45 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         .traps(false)
         .component_id(component_of("band_near", &near_args)),
     )?;
+    let mut ordering = Vec::new();
+    for (symbol, function, nullable) in [
+        ("<^>", "band_distance", false),
+        ("<#>", "band_nullable_distance", true),
+    ] {
+        b = b.register_function(
+            HostFunction::new(
+                function,
+                lt_args.to_vec(),
+                "f64",
+                Box::new(move |_, args| {
+                    let a = args[0].as_host_int().unwrap();
+                    let b = args[1].as_host_int().unwrap();
+                    if nullable && (a == 0 || b == 0) {
+                        return Ok(Value::Null);
+                    }
+                    Ok(Value::Float64((a as f64 - b as f64).abs()))
+                }),
+            )
+            .volatility(Volatility::Immutable)
+            .traps(false)
+            .component_id(component_of(function, &lt_args)),
+        )?;
+        b = b.register_operator(
+            HostOperator::new(symbol, function, "band64", "band64").commutator(symbol),
+        )?;
+        ordering.push(crate::HostGistOrder {
+            symbol: symbol.into(),
+            right: "band64".into(),
+            prepare: std::sync::Arc::new(|q| {
+                let q = q.as_host_int().unwrap() as f64;
+                Some(Box::new(move |bound| {
+                    let lo = band_key(&bound[..8]) as f64;
+                    let hi = band_key(&bound[8..]) as f64;
+                    (lo - q).max(q - hi).max(0.0)
+                }))
+            }),
+        });
+    }
     b = b.register_gist_opclass(
         "band64",
         crate::HostGistOpclass {
@@ -1779,6 +1818,7 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                     }),
                 },
             ],
+            ordering,
             name: "band_ops".to_string(),
             // `=` is the type's own equality (builtin-registration.md §7 step 7d), so `b = q` and
             // EXCLUDE … (b WITH =) take the opclass.
@@ -1818,12 +1858,17 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             version: 0,
         },
     )?;
-    // This equality-only class uses an incompatible tagged leaf encoding.
-    // Its interior bound admits every child.
+    // The additional class uses a tagged leaf and admits every child.
+    // Ordering with unknown bounds exercises exhaustive exact rechecks.
     b.register_named_gist_opclass(
         "band64",
         crate::HostGistOpclass {
             predicate_bounds: Vec::new(),
+            ordering: vec![crate::HostGistOrder {
+                symbol: "<^>".into(),
+                right: "band64".into(),
+                prepare: std::sync::Arc::new(|_| None),
+            }],
             name: "band_eq_ops".to_string(),
             operators: vec![crate::HostGistOperator {
                 symbol: "=".to_string(),

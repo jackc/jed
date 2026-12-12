@@ -96,6 +96,7 @@ fn zone_env(fn_version: u32, no_id: bool) -> Environment {
         "zone",
         HostGistOpclass {
             predicate_bounds: Vec::new(),
+            ordering: Vec::new(),
             name: "zone_ops".to_string(),
             operators: ["&&", "<<", "="]
                 .iter()
@@ -224,6 +225,7 @@ fn host_gist_opclass_equal_registration() {
             "q",
             HostGistOpclass {
                 predicate_bounds: Vec::new(),
+                ordering: Vec::new(),
                 name: "q_ops".to_string(),
                 operators: vec![HostGistOperator {
                     symbol: "=".to_string(),

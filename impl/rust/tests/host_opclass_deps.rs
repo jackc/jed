@@ -95,6 +95,7 @@ fn versioned_band_env(
             "band",
             HostGistOpclass {
                 predicate_bounds: Vec::new(),
+                ordering: Vec::new(),
                 name: name.to_string(),
                 operators: vec![HostGistOperator {
                     symbol: "~=".to_string(),
@@ -167,6 +168,7 @@ const BAND_QUERY: &str = "SELECT id FROM b WHERE v ~= 1 ORDER BY id";
 fn equality_class(name: &str, version: u32) -> HostGistOpclass {
     HostGistOpclass {
         predicate_bounds: Vec::new(),
+        ordering: Vec::new(),
         name: name.to_string(),
         component_id: String::new(),
         version,
@@ -262,6 +264,92 @@ fn predicate_registration_and_prepare() {
         [13]
     );
     assert!(ints(&mut db, "SELECT id FROM t WHERE probe(13, v, NULL::f64)").is_empty());
+    assert_eq!(*calls.lock().unwrap(), 1);
+}
+
+#[test]
+fn ordering_registration_and_prepare() {
+    let function = |name, strict, volatility| {
+        HostFunction::new(
+            name,
+            vec!["band", "f64"],
+            "f64",
+            Box::new(|_, args| {
+                let Value::Float64(q) = args[1] else {
+                    panic!("expected converted f64 argument");
+                };
+                Ok(Value::Float64((int_of(&args[0]) as f64 - q).abs()))
+            }),
+        )
+        .strict(strict)
+        .volatility(volatility)
+    };
+    let mut b = band_env("band_ops", "", 1).to_builder();
+    for (symbol, name, strict, volatility) in [
+        ("<->", "distance", true, Volatility::Immutable),
+        ("~#", "non_strict", false, Volatility::Immutable),
+        ("~%", "unstable", true, Volatility::Stable),
+    ] {
+        b = b
+            .register_function(function(name, strict, volatility))
+            .unwrap()
+            .register_operator(HostOperator::new(symbol, name, "band", "f64"))
+            .unwrap();
+    }
+    let b = b
+        .component("other", |b| {
+            b.register_function(function("other_distance", true, Volatility::Immutable))?
+                .register_operator(HostOperator::new("~?", "other_distance", "band", "f64"))
+        })
+        .unwrap();
+    let calls = Arc::new(Mutex::new(0));
+    let count = calls.clone();
+    let order = jed::HostGistOrder {
+        symbol: "<->".into(),
+        right: "f64".into(),
+        prepare: Arc::new(move |probe| {
+            assert!(matches!(probe, Value::Float64(13.0)));
+            *count.lock().unwrap() += 1;
+            Some(Box::new(|_| f64::NAN)) // Unknown bound, still recheck each row.
+        }),
+    };
+    let register = |ordering| {
+        let op = HostGistOpclass {
+            name: "nearest_ops".into(),
+            ordering,
+            union: Some(Arc::new(|_, _| vec![0])),
+            ..Default::default()
+        };
+        b.clone().register_named_gist_opclass("band", op)
+    };
+    let code = |result: jed::Result<jed::EnvironmentBuilder>| result.err().unwrap().code();
+    for (symbol, right, want) in [
+        ("<!!>", "f64", "42883"),
+        ("~?", "f64", "42501"),
+        ("~#", "f64", "22023"),
+        ("~%", "f64", "22023"),
+        ("~=", "i64", "22023"),
+    ] {
+        let mut o = order.clone();
+        o.symbol = symbol.into();
+        o.right = right.into();
+        assert_eq!(code(register(vec![o])), want);
+    }
+    assert_eq!(code(register(vec![order.clone(), order.clone()])), "22023");
+    let mut db = Database::create_memory(jed::MemoryOptions {
+        environment: register(vec![order]).unwrap().build().to_builder().build(),
+        ..Default::default()
+    })
+    .unwrap();
+    want_host_ok(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v band)");
+    want_host_ok(
+        &mut db,
+        "INSERT INTO t VALUES (1, '9'), (2, '13'), (3, '11')",
+    );
+    want_host_ok(&mut db, "CREATE INDEX ix ON t USING gist(v nearest_ops)");
+    let query = "SELECT id FROM t ORDER BY v <-> 13::f32 LIMIT 2";
+    assert!(band_plan(&mut db, query).contains("GiST nearest: using ix"));
+    assert_eq!(ints(&mut db, query), [2, 3]);
     assert_eq!(*calls.lock().unwrap(), 1);
 }
 
@@ -567,6 +655,7 @@ fn host_opclass_bool_class() {
             "yes",
             HostGistOpclass {
                 predicate_bounds: Vec::new(),
+                ordering: Vec::new(),
                 name: "yes_ops".to_string(),
                 operators: vec![HostGistOperator {
                     symbol: "~=".to_string(),

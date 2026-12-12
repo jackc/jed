@@ -501,6 +501,16 @@ export interface HostGistPredicate {
   prepare: (indexedArg: number, values: Value[]) => ((bound: Uint8Array) => boolean) | null;
 }
 
+// A distance strategy for a strict immutable binary f64 operator (§7.2.2).
+// prepare receives the converted non-NULL probe. The lower bound must not
+// overestimate any exact distance, and must be -Infinity if a call could
+// fail. Returning null (or NaN for a bound) forces exhaustive rechecks.
+export interface HostGistOrder {
+  symbol: string;
+  right: string;
+  prepare: (probe: Value) => ((bound: Uint8Array) => number) | null;
+}
+
 // HostGistOpclassSpec is a GiST operator class for a host type (host-types.md §7). The index stores
 // a bound for every row (leafKey of its body, the body itself by default) and, for every subtree, a
 // bound covering its rows (union). A query `col SYMBOL q` descends only into subtrees whose bound is
@@ -509,12 +519,14 @@ export interface HostGistOpclassSpec {
   name: string;
   operators?: HostGistOperatorSpec[];
   predicateBounds?: HostGistPredicate[];
+  ordering?: HostGistOrder[];
   leafKey?: (body: Uint8Array) => Uint8Array;
   union: (a: Uint8Array, b: Uint8Array) => Uint8Array;
   // Enables pruning on removal. For every nonempty cover P and every leaf L
   // below it, union(P, L) must equal P byte for byte, even for a single leaf.
   canonicalUnion?: boolean;
-  consistent: (bound: Uint8Array, symbol: string, query: Value) => boolean;
+  // Required for search operators. Predicate and distance strategies have their own tests.
+  consistent?: (bound: Uint8Array, symbol: string, query: Value) => boolean;
   // componentId and version identify the opclass's routines, which a GiST index over it records
   // (builtin-registration.md §7 step 7c): a reopen under another identity or version makes the
   // index unusable until REINDEX. Absent (or "" and 0) take the type's own.
@@ -1847,6 +1859,12 @@ export type HostGistOp = { symbol: string; right: HostSig };
 // Only the prepare callbacks are retained. No host entry from a builder is captured.
 type GistPredicateMap = ReadonlyMap<number, ReadonlyMap<number, HostGistPredicate["prepare"]>>;
 
+type GistOrder = {
+  readonly symbol: string;
+  readonly fn: number;
+  readonly prepare: HostGistOrder["prepare"];
+};
+
 // HostGistEntry is a resolved host GiST opclass.
 export class HostGistEntry {
   readonly name: string;
@@ -1856,6 +1874,7 @@ export class HostGistEntry {
   readonly version: number;
   readonly ops: HostGistOp[];
   readonly predicates: GistPredicateMap;
+  readonly ordering: readonly GistOrder[];
   readonly leafKey: ((body: Uint8Array) => Uint8Array) | null;
   readonly union: (a: Uint8Array, b: Uint8Array) => Uint8Array;
   readonly canonicalUnion: boolean;
@@ -1871,12 +1890,14 @@ export class HostGistEntry {
     version = 0,
     predicates: GistPredicateMap = new Map(),
     canonicalUnion = false,
+    ordering: readonly GistOrder[] = [],
   ) {
     this.name = name;
     this.componentId = componentId;
     this.version = version;
     this.ops = ops;
     this.predicates = predicates;
+    this.ordering = ordering;
     this.leafKey = leafKey;
     this.union = union;
     this.canonicalUnion = canonicalUnion;
@@ -3664,7 +3685,12 @@ export function registerHostGistOpclass(
   if (typeof op.name !== "string" || op.name === "") {
     throw engineError("invalid_name", `host type ${e.name}: GiST opclass name must not be empty`);
   }
-  if (typeof op.union !== "function" || typeof op.consistent !== "function") {
+  const needsConsistent =
+    (op.operators?.length ?? 0) > 0 || (!op.predicateBounds?.length && !op.ordering?.length);
+  if (
+    typeof op.union !== "function" ||
+    ((needsConsistent || op.consistent !== undefined) && typeof op.consistent !== "function")
+  ) {
     throw engineError(
       "invalid_parameter_value",
       `host type ${e.name}: GiST opclass needs union and consistent`,
@@ -3701,16 +3727,60 @@ export function registerHostGistOpclass(
     ops,
     op.leafKey ?? null,
     op.union,
-    op.consistent,
+    op.consistent ?? (() => true),
     op.componentId !== undefined && op.componentId !== "" ? op.componentId : e.componentId,
     op.version !== undefined && op.version !== 0 ? op.version : e.version,
     resolveGistPredicates(reg, functions, e, op.predicateBounds ?? []),
     op.canonicalUnion === true,
+    resolveGistOrdering(reg, functions, e, op.ordering ?? []),
   );
   if (named) {
     e.namedGist ??= new Map();
     e.namedGist.set(entry.name, entry);
   } else e.gist = entry;
+}
+
+function resolveGistOrdering(
+  reg: HostRegistration,
+  functions: readonly HostFuncEntry[],
+  type: HostTypeEntry,
+  ordering: HostGistOrder[],
+): GistOrder[] {
+  const result: GistOrder[] = [];
+  for (const o of ordering) {
+    const right = sigType(reg.types, o.right);
+    const op = reg.operators[hostOperatorIndex(reg, o.symbol, type, right)];
+    if (op === undefined || op.reserved) {
+      throw engineError(
+        "undefined_function",
+        `operator does not exist: ${type.name} ${o.symbol} ${sigName(right)}`,
+      );
+    }
+    const fn = functions[op.fn]!;
+    if (fn.component !== type.component) {
+      throw engineError(
+        "insufficient_privilege",
+        "GiST ordering function must belong to the indexed type's component",
+      );
+    }
+    if (
+      !fn.strict ||
+      fn.volatility !== "immutable" ||
+      fn.result !== "f64" ||
+      fn.variadic ||
+      result.some((d) => d.symbol === op.symbol && d.fn === op.fn)
+    ) {
+      throw engineError(
+        "invalid_parameter_value",
+        "GiST ordering requires a unique strict immutable f64 operator",
+      );
+    }
+    if (typeof o.prepare !== "function") {
+      throw engineError("invalid_parameter_value", "GiST ordering requires prepare");
+    }
+    result.push({ symbol: op.symbol, fn: op.fn, prepare: o.prepare });
+  }
+  return result;
 }
 
 function resolveGistPredicates(
@@ -4310,6 +4380,7 @@ export function copyRegistration(
       g.version,
       g.predicates,
       g.canonicalUnion,
+      g.ordering,
     );
   for (const c of types) {
     if (c.gin !== null) {

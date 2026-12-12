@@ -1289,6 +1289,15 @@ capability.
 `query/limit_offset.test` pins the full/PK cases; `query/bounded_limit_streaming.test` pins ordered
 index, interval-set, GIN, GiST, compatible-order, and blocking-order cases cross-core.
 
+### GiST distance ordering
+
+A [nearest scan](gist.md#62-host-distance-ordering-knn) charges for the
+nodes it visits, lower bounds it evaluates, candidates fetched and exact
+distances rechecked. It can stop when all pending bounds exceed the worst
+retained distance. An unfilled window may also read the table in storage
+order for NULL distances. The visit, memory and guard order in gist.md §6.2
+applies in every core regardless of page residency.
+
 ### Blocking ORDER BY + LIMIT — bounded top-k, unchanged cost
 
 When an ORDER BY remains blocking but a plain SELECT has a constant LIMIT, the planner records

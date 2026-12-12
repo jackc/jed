@@ -120,7 +120,7 @@ type ResidentNode = (
   | { leaf: true; entries: GistLeafEntry[] }
   | { leaf: false; children: GistChildEntry[] }
 ) & { origin?: DiskGist };
-type GistNode = ResidentNode | DiskGist;
+export type GistNode = ResidentNode | DiskGist;
 export type GistTree = { root: GistNode; ops: GistOpclass[] };
 
 // A snapshot owns the root pointer (including its authentication tag), the
@@ -404,9 +404,9 @@ function sortChildren(children: GistChildEntry[]): void {
   });
 }
 
-// Decode a node for editing without touching its children. Only the surviving
-// bounds, storage keys and child references stay in the writer after the fault.
-function* editNodeSteps(
+// Decode a node without touching its children. Writers and best-first scans
+// can retain its detached bounds, storage keys and references across page faults.
+export function* loadGistNodeSteps(
   ref: GistNode,
   depth: number,
   parent: GistBound[] | null,
@@ -470,7 +470,7 @@ export function* editGistSteps(
     meter.guard();
     charge.reserve(meter, pageBytes);
     charge.reserve(meter, MEMORY_ENTRY + 4);
-    const node = yield* editNodeSteps(ref, depth, parent, seen);
+    const node = yield* loadGistNodeSteps(ref, depth, parent, seen);
     if (!node.leaf) {
       meter.charge(COSTS.gistDescent);
       meter.guard();

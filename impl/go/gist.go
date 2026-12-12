@@ -440,7 +440,8 @@ func (q gistQuery) matchesHost(bound gistBound) bool {
 	if q.hostTest != nil {
 		return q.hostTest(bound.hb)
 	}
-	return bound.host.consistent(bound.hb, q.hostSym, q.hostQ)
+	// A predicate-only or ordering-only class can omit the operator callback.
+	return bound.host.consistent == nil || bound.host.consistent(bound.hb, q.hostSym, q.hostQ)
 }
 
 // gistDescend descends into a child iff EVERY column's component is consistent with its query (a

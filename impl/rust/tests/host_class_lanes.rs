@@ -141,6 +141,7 @@ fn host_class_lane_registration() {
         .unwrap();
     let op = HostGistOpclass {
         predicate_bounds: Vec::new(),
+        ordering: Vec::new(),
         component_id: String::new(),
         version: 0,
         name: "deg_ops".to_string(),

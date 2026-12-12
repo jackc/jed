@@ -1049,6 +1049,7 @@ import {
   gistSearchSteps,
   type ReadGist,
 } from "./gist.ts";
+import { type GistNearestPlan, gistNearestSteps } from "./gist_nearest.ts";
 import {
   captureArray,
   captureArraySize,
@@ -7034,7 +7035,10 @@ export class Engine {
       sp.limit !== null &&
       !sp.distinct &&
       sp.distinctOn === 0 &&
-      (streamingScanEligible(sp) || sp.phys.indexOrder !== null || this.windowTopNEligible(sp))
+      (streamingScanEligible(sp) ||
+        sp.phys.indexOrder !== null ||
+        sp.phys.nearest !== null ||
+        this.windowTopNEligible(sp))
     ) {
       const target = saturatingEstimateAdd(sp.limit, sp.offset ?? 0n);
       const cap =
@@ -7047,6 +7051,15 @@ export class Engine {
               plan.root.logicalRows,
             );
       this.capStreamingScanEstimate(plan, sp, cap);
+      if (sp.phys.nearest !== null) {
+        addPlanUnit(plan.root, UNIT_INDEX_FETCH, plan.root.rows);
+        addPlanUnit(
+          plan.root,
+          UNIT_OPERATOR_EVAL,
+          saturatingEstimateMultiply(this.estimateSumExprNodes(sp.orderExprs), plan.root.rows),
+        );
+        plan.nodes[0] = plan.root;
+      }
     }
     if (sp.limit !== null && hostSetStreamEligible(sp) && !whereContradiction(sp)) {
       // A streamed set-returning host call stops pulling at the LIMIT window (host_srf.ts).
@@ -7200,7 +7213,8 @@ export class Engine {
         })();
       plan = wrapEstimatedPlan(plan, rows, rows, Array<bigint>(ESTIMATOR_UNIT_COUNT).fill(0n));
     }
-    const orderElided = sp.phys.pkOrdered || sp.phys.indexOrder !== null || sp.phys.joinPkOrdered;
+    const orderElided =
+      sp.phys.pkOrdered || sp.phys.indexOrder !== null || sp.phys.nearest !== null || sp.phys.joinPkOrdered;
     if (sp.order.length > 0 && !orderElided) {
       const local = Array<bigint>(ESTIMATOR_UNIT_COUNT).fill(0n);
       local[UNIT_OPERATOR_EVAL] = saturatingEstimateMultiply(
@@ -8282,7 +8296,7 @@ export class Engine {
         if (sp.phys.indexOrder.reverse) orderNote += " (reverse)";
       } else if (sp.phys.joinPkOrdered) {
         orderNote = "join pk ordered";
-      } else {
+      } else if (sp.phys.nearest === null) {
         let detail = `keys=${sp.order.length}`;
         if (sp.phys.topK !== null) detail += `, top-k=${sp.phys.topK}`;
         r.emit(d, "Sort", detail);
@@ -8475,7 +8489,7 @@ export class Engine {
     const detail = pushedFilterDetail(
       sp,
       i,
-      this.scanDetail(rel.tableName, bound, inl, sp.relMasks[i]!),
+      this.scanDetail(rel.tableName, bound, inl, sp.relMasks[i]!, sp.phys.nearest),
       r.verbose,
     );
     r.emit(depth, "Scan " + rel.tableName, withNote(detail, note));
@@ -8523,8 +8537,9 @@ export class Engine {
     b: ScanBound | null,
     inl: boolean,
     mask: boolean[] | null,
+    nearest: GistNearestPlan | null = null,
   ): string {
-    const parts = [this.accessPath(tableName, b, inl)];
+    const parts = [nearest ? "GiST nearest: using " + nearest.name : this.accessPath(tableName, b, inl)];
     const n = countTrue(mask);
     if (n > 0) parts.push(`touched=${n}`);
     return parts.join("; ");
@@ -28322,6 +28337,7 @@ export class Engine {
         indexOrder: null,
         joinPkOrdered: false,
         topK: null,
+        nearest: null,
         relBounds: [],
         relEstimates: [],
         relINLBounds: [],
@@ -35198,6 +35214,23 @@ export class Engine {
     // A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
     // over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
     const fast = !whereContradiction(plan);
+    if (fast && plan.phys.nearest !== null) {
+      const start = meter.accrued;
+      const rel = plan.rels[0]!;
+      const snap = this.relationSnap(rel.db, rel.tableName);
+      const { rows, filterWork } = yield* gistNearestSteps(
+        snap.store(rel.tableName),
+        snap.gistTreeFor(plan.phys.nearest.name),
+        plan,
+        plan.phys.nearest,
+        env,
+        meter,
+      );
+      const work = meter.accrued - start;
+      this.recordExplainActual(selectActualRelNode(rel), work - filterWork);
+      if (plan.filter !== null) this.recordExplainActualParent("Filter", work);
+      return { rows, mode: "project", start: 0, end: rows.length };
+    }
     // A set-returning host call alone in FROM streams (host_srf.ts): its kernel is pulled only as far
     // as the WHERE, OFFSET and LIMIT need.
     if (fast && hostSetStreamEligible(plan)) return yield* this.execHostSetStreamSteps(plan, env, meter);
@@ -42428,7 +42461,7 @@ function ginMatchOperand(
 
 // Resolve each GiST key once in catalog scope, then match its columns at the query relation's
 // offset. A constant and a sibling probe differ in how they establish a partial predicate.
-function gistProbeKeys(
+export function gistProbeKeys(
   idx: IndexDef,
   rel: ScopeRel,
   engine: Engine,
@@ -51450,6 +51483,7 @@ function selectActualRootNode(sp: SelectPlan): string {
     sp.order.length > 0 &&
     !sp.phys.pkOrdered &&
     sp.phys.indexOrder === null &&
+    sp.phys.nearest === null &&
     !sp.phys.joinPkOrdered
   )
     return "Sort";
@@ -51516,6 +51550,7 @@ export type PhysicalPlan = {
   // K = OFFSET + LIMIT for a blocking plain-SELECT sort. null means the rule did not fire, so the
   // ordinary full sort remains authoritative.
   topK: bigint | null;
+  nearest: GistNearestPlan | null;
   // Primary-key predicate pushdown, ONE entry per relation in rels: the WHERE conjuncts that bound
   // that relation's storage key, so its scan seeks/ranges instead of walking the whole B-tree
   // (cost.md §3 "bounded scan"). null ⇒ a full scan of that relation. In a JOIN each base table is

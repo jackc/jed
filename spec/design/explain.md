@@ -193,6 +193,10 @@ Attributes are separated by `; `. A node with no attributes is `-`.
   contradiction renders the same way: its target `Scan` still names the selected path, and the
   `Filter`, `Scan`, and DML root estimate zero rows and zero cost (plus any uncorrelated WHERE
   subquery).
+- A [host GiST nearest scan](gist.md#62-host-distance-ordering-knn) shows
+  `GiST nearest: using NAME; touched=N` on the Scan. Its cost includes index
+  traversal, row fetches and distance rechecks. The Filter still accounts for
+  the residual predicate. There is no Sort.
 - Sort details are `keys=N` and optionally `top-k=K`. Limit details are `limit=N` / `offset=N`; a
   parameter count shows its bound value (the custom plan's count), and a NULL count has no Limit node.
   Aggregate, Window, Values, set-op, CTE, and DML counts retain their established compact grammar.

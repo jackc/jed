@@ -1,0 +1,112 @@
+# The distance operator can stop at one match. DESC retains the top-k sort.
+# requires: query.gist_nearest, host.types, host.operators, host.gist_opclass, host.int_gist_opclass, ddl.create_table, ddl.primary_key, ddl.gist_index, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.order_by, query.order_by_expr, query.order_by_keys, query.order_by_topk, query.limit, query.offset, query.explain, query.explain_analyze, cast.explicit, cast.string_literal, types.i32, types.f64, resource.cost_metering, resource.cost_limit, resource.query_memory
+# load-extension: layouts
+
+statement ok
+CREATE TABLE markers (id i32 PRIMARY KEY, v band64)
+
+statement ok
+INSERT INTO markers VALUES (1,'#1'),(2,'#2'),(3,'#3')
+
+statement ok
+CREATE INDEX marks ON markers USING gist(v)
+
+query ITTII nosort
+EXPLAIN SELECT id FROM markers ORDER BY v <^> '#2'::band64,id LIMIT 1
+----
+0
+Limit
+limit=1
+1
+36
+1
+Scan markers
+GiST nearest: using marks; touched=2
+1
+35
+
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT id FROM markers WHERE id<>2 ORDER BY v <^> '#2'::band64,id LIMIT 1
+----
+0
+Analyze
+cost=112 rows=1
+1
+72
+112
+1
+Limit
+limit=1
+1
+72
+112
+2
+Filter
+conjuncts=1
+2
+71
+111
+3
+Scan markers
+GiST nearest: using marks; touched=2
+2
+69
+108
+
+query ITTII nosort
+EXPLAIN SELECT id FROM markers ORDER BY v <^> '#2'::band64 DESC,id LIMIT 1
+----
+0
+Limit
+limit=1
+1
+8
+1
+Sort
+keys=2, top-k=1
+3
+7
+2
+Scan markers
+Full scan; touched=2
+3
+4
+
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT id FROM markers ORDER BY v <^> NULL::band64,id LIMIT 1 OFFSET 1
+----
+0
+Analyze
+cost=4 rows=1
+1
+70
+4
+1
+Limit
+limit=1 offset=1
+1
+70
+4
+2
+Scan markers
+GiST nearest: using marks; touched=2
+2
+69
+3
+
+# A visited page, three key entries and one two-column winner.
+# max_query_memory_bytes: 240
+# max_cost: 41
+# cost: 40
+query I nosort
+SELECT id FROM markers ORDER BY v <^> '#2'::band64,id LIMIT 1
+----
+2
+
+# max_query_memory_bytes: 239
+statement error 54P05
+SELECT id FROM markers ORDER BY v <^> '#2'::band64,id LIMIT 1
+
+# max_cost: 40
+statement error 54P01
+SELECT id FROM markers ORDER BY v <^> '#2'::band64,id LIMIT 1

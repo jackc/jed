@@ -174,12 +174,13 @@ pub use json::JsonNode;
 pub use host_type::{
     CastContext, DEFAULT_COERCION_COST, DeclaredType, GinSearchMode, HostBoolInput, HostBoolOutput,
     HostCast, HostClass, HostClassRule, HostGinExtractQuery, HostGinExtractValue, HostGinOpclass,
-    HostGistConsistent, HostGistLeafKey, HostGistOpclass, HostGistOperator, HostGistPredicate,
-    HostGistPrepare, HostGistTest, HostGistUnion, HostIntClass, HostIntInput, HostIntOutput,
-    HostIntSessionInput, HostIntSessionTypmodInput, HostIntTypmodApply, HostIntTypmodInput,
-    HostOperator, HostSessionInput, HostSessionTypmodInput, HostTextTypmodIn, HostType,
-    HostTypeHandle, HostTypeInput, HostTypeKey, HostTypeOutput, HostTypmodApply, HostTypmodIn,
-    HostTypmodInput, HostTypmodOut, HostValue, Selectivity,
+    HostGistConsistent, HostGistDistance, HostGistLeafKey, HostGistOpclass, HostGistOperator,
+    HostGistOrder, HostGistOrderPrepare, HostGistPredicate, HostGistPrepare, HostGistTest,
+    HostGistUnion, HostIntClass, HostIntInput, HostIntOutput, HostIntSessionInput,
+    HostIntSessionTypmodInput, HostIntTypmodApply, HostIntTypmodInput, HostOperator,
+    HostSessionInput, HostSessionTypmodInput, HostTextTypmodIn, HostType, HostTypeHandle,
+    HostTypeInput, HostTypeKey, HostTypeOutput, HostTypmodApply, HostTypmodIn, HostTypmodInput,
+    HostTypmodOut, HostValue, Selectivity,
 };
 // The integrity check (spec/design/integrity-check.md): `Database::integrity_check`'s options and report.
 pub use integrity::{
@@ -660,6 +661,7 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // candidate rows; the predicate stays the residual filter (same rows as the full scan, lower
     // cost — spec/design/gist.md §5).
     "query.gist_scan",
+    "query.gist_nearest",
     // GiST range bounds through a catalog commutator (builtin-registration.md §3.3 item 6).
     "query.gist_commuted",
     // GiST scalar `=` bounded scan (spec/design/gist.md §6): a `scalar_col = const` against a

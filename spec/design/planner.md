@@ -844,6 +844,7 @@ then takes the unoptimized path (full scan, eager sort), which is always correct
 | 6 | **bounded costed join search** | maximal hard-fenced base INNER/CROSS islands: exhaustive Pareto-frontier left-deep DP through 8 movable relations, deterministic cheapest-next above it; ordinary access, physically-dependent INL, and ON-equijoin hash (residual ON through the §3.5 gate) are chosen per step | `relationOrder`, `joinSteps`, `relBounds`, `relINLBounds` | estimator.md §9.2/§10; cost.md §3 "JOIN" |
 | 7 | **join sort-elision** | a selected fence-free left-deep INNER/CROSS tree, a LIMIT, forward driver-PK ORDER BY with no key beyond that PK, no eager non-PK bound on the driver; the materialized left subtree feeds a streaming final join step | `joinPkOrdered` | estimator.md §10.4; cost.md §3 "JOIN" (the join top-N) |
 | 8 | **blocking ORDER BY top-k** | rules 4–7 did not elide the sort; plain SELECT (no DISTINCT or DISTINCT ON, aggregate/group, or window), ORDER BY + constant LIMIT; checked `K = OFFSET + LIMIT` (`LIMIT 0` ⇒ K=0) | `topK` | cost.md §3 "blocking ORDER BY top-k" (full scan/evaluation and cost retained; sort work reduced) |
+| 9 | **GiST nearest** | From rule 8, a positive window with a matching host ordering operator, no access bound and a safe residual ([gist.md §6.2](gist.md)) replaces blocking top-k with a best-first GiST scan. |
 
 Data-flow dependencies fixing the order: rules 2–3 first form the staged fixed join choice; rule 5
 reads the complete rule-1 inventory and subsumes rule 4's provisional single-relation order decision;
@@ -855,9 +856,9 @@ exclusive by their gates; hash join preserves the same physical-outer then physi
 enumeration and may compose with join sort-elision.
 
 A `DISTINCT ON` plan ([grammar.md](grammar.md) §11.1) is planned without its `LIMIT`/`OFFSET`:
-rules 4–8 see no LIMIT, so its access path and join order are chosen as for the unlimited query, an
-order-only index walk (rule 5 adds one only under a LIMIT) is never a candidate, and rule 8 never
-fires. A single-base-relation plan with no aggregate or window keeps its **effective sort** — the
+rules 4–9 see no LIMIT, so its access path and join order are chosen as for the unlimited query, an
+order-only index walk (rule 5 adds one only under a LIMIT) is never a candidate, and rules 8 and 9
+never fire. A single-base-relation plan with no aggregate or window keeps its **effective sort** — the
 `ORDER BY` with the unmatched `ON` keys appended — for rules 4 and 5, so the primary-key order
 (forward or reverse) or the walk of a bounding ordered index may serve it like any `ORDER BY`. When
 it does, the sort is elided and the executor deduplicates as rows stream: a row whose `ON` key
@@ -884,8 +885,7 @@ code, not in the optimizer pass.
 **EXPLAIN** renders every rule's decision ([explain.md §4](explain.md)): rule 1 as the
 scan's access-path detail, rule 2 as the `Index-nested-loop` prefix, rule 3 as `Hash Join`, rules
 4–7 as the sort-elision note (`ordered: pk ordered` / `index order: <index>` / `join pk ordered`) —
-and rule 8 as `Sort keys=N, top-k=K`, which makes each rule corpus-assertable without touching
-internals.
+rule 8 as `Sort keys=N, top-k=K` and rule 9 as `GiST nearest: using NAME` on Scan.
 
 ## 5. Access-path inventory and staged selection (rule 1)
 

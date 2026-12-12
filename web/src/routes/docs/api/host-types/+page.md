@@ -97,6 +97,24 @@ On the same environment builder, a host also registers:
   listed operator, its declared commutator or a registered function predicate. The
   other arguments can be bare columns from earlier relations, mixed with constants
   and parameters. Look for `Index-nested-loop GiST bound` in `EXPLAIN`.
+
+  To support **nearest-neighbor queries**, add an entry to Go `Ordering`, Rust
+  `ordering` or TypeScript `ordering` with the operator symbol, right argument type
+  and a prepare callback. Use a strict, immutable, non-variadic binary operator whose
+  function belongs to the type's component and returns `f64`. For each non-NULL
+  lookup, the callback receives the converted probe and returns a function that maps
+  a leaf or subtree bound to a **lower bound** on every distance it contains.
+
+  jed checks the original operator on candidate rows. An overestimate can hide a
+  nearer row. Return negative infinity if the exact operator could raise an error
+  or the distance is unknown. Returning `nil`, `None` or `null` from prepare disables
+  pruning for the probe.
+
+  Look for `GiST nearest` in `EXPLAIN` on a single-table query with a positive
+  `LIMIT`. Order by the distance operator ascending with NULLs last, optionally
+  followed by the ascending primary key. Use a nonpartial, single-key GiST index.
+  The key can be a column or a matching expression. When the window extends into
+  NULL distances, jed scans in storage order to include rows omitted from the index.
 - **A GIN operator class** (Go `RegisterGinOpclass`, Rust `register_gin_opclass`, TypeScript
   `registerGinOpclass`) that lets `CREATE INDEX … USING gin` index a type that is not an array:
   `ExtractValue` (Rust `extract_value`, TypeScript `extractValue`) returns a value's terms and
@@ -235,7 +253,10 @@ only on the public API: Go `hostext/inet`, Rust `jed::hostext::inet`, TypeScript
 It registers the two types with PostgreSQL's input and output rules, the network functions
 (`masklen`, `network`, `broadcast`, `host`, `netmask`, `set_masklen`, `inet_merge`, `abbrev`, …),
 the casts, the operators `<<` `<<=` `>>` `>>=` `&&` and inet arithmetic, and the `inet_ops` GiST
-operator class. The example below adds a second class for equality searches on gateway addresses.
+operator class. The example below adds a second class for gateway addresses. Its illustrative
+`<->` operator counts positions where the encoded bytes differ, including missing bytes.
+A mismatch in the common prefix of a subtree contributes to every distance below it.
+The class uses that count as its lower bound.
 
 Register the default first. The component that owns the type can then register additional
 classes with their own operators and bound encodings.
@@ -256,6 +277,7 @@ CREATE INDEX route_prefix ON route USING gist (masklen(net));
 -- The routes containing an address, most specific first (the GiST index bounds the scan).
 SELECT net, gateway FROM route WHERE net >>= '10.1.2.77' ORDER BY masklen(net) DESC;
 SELECT id FROM route WHERE gateway = '10.1.0.1'::inet;
+SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1;
 
 -- A functional GiST key can use the scalar class of a host function's result.
 SELECT id FROM route WHERE masklen(net) = 24;

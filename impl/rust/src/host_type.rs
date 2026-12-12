@@ -930,6 +930,22 @@ pub struct HostGistPredicate {
     pub prepare: HostGistPrepare,
 }
 
+/// A lower bound on every non-NULL distance under a leaf or union bound. Use negative
+/// infinity for unknown bounds (including any that may raise errors). NaN is also unknown.
+pub type HostGistDistance = Box<dyn Fn(&[u8]) -> f64>;
+
+/// Prepare once for a non-NULL probe. Returning `None` makes every lower bound unknown.
+pub type HostGistOrderPrepare = Arc<dyn Fn(&Value) -> Option<HostGistDistance> + Send + Sync>;
+
+/// A strict immutable binary f64 operator for nearest-neighbor search. The indexed type
+/// is on the left. An overestimated bound can silently omit a nearer row or an error.
+#[derive(Clone)]
+pub struct HostGistOrder {
+    pub symbol: String,
+    pub right: String,
+    pub prepare: HostGistOrderPrepare,
+}
+
 /// A GiST operator class for a host type (spec/design/host-types.md §7). The index stores a bound
 /// for every row (`leaf_key` of its body) and, for every subtree, a bound covering its rows
 /// (`union`). A query `col SYMBOL q` descends only into subtrees whose bound is `consistent` with
@@ -942,6 +958,8 @@ pub struct HostGistOpclass {
     pub operators: Vec<HostGistOperator>,
     /// Predicate overloads the index can accelerate.
     pub predicate_bounds: Vec<HostGistPredicate>,
+    /// Distance operators for nearest-neighbor queries.
+    pub ordering: Vec<HostGistOrder>,
     /// The bound of one value. `None` means the body itself.
     pub leaf_key: Option<HostGistLeafKey>,
     /// A bound covering both bounds. Required.
@@ -950,7 +968,7 @@ pub struct HostGistOpclass {
     /// returns the exact bytes of the cover, even for a single leaf. Set this
     /// to enable pruning during removal. A false promise can leave stale entries.
     pub canonical_union: bool,
-    /// Whether a row under a bound could satisfy `value SYMBOL query`. Required.
+    /// Whether a row under a bound could satisfy `value SYMBOL query`. Required for search operators.
     pub consistent: Option<HostGistConsistent>,
     /// The identity of the opclass's routines, which a GiST index over it records
     /// (builtin-registration.md §7 step 7c): a reopen under another identity or version makes the
@@ -1694,6 +1712,14 @@ pub(crate) fn host_gist_class(c: LayoutClass) -> bool {
     ) || crate::layout::class_info(c).integer
 }
 
+/// A distance operator resolved at registration. Its function ID is local to this environment.
+pub(crate) struct GistOrdering {
+    pub(crate) symbol: String,
+    pub(crate) func: usize,
+    pub(crate) right: SigType,
+    pub(crate) prepare: HostGistOrderPrepare,
+}
+
 /// A resolved host GiST opclass.
 pub struct HostGistEntry {
     pub(crate) name: String,
@@ -1703,6 +1729,7 @@ pub struct HostGistEntry {
     pub(crate) ops: Vec<(String, SigType)>,
     /// Frozen function id and indexed argument position. Never persisted.
     pub(crate) predicates: BTreeMap<(usize, usize), HostGistPrepare>,
+    pub(crate) ordering: Vec<GistOrdering>,
     pub(crate) leaf_key: Option<HostGistLeafKey>,
     pub(crate) union: HostGistUnion,
     pub(crate) canonical_union: bool,
@@ -1731,7 +1758,7 @@ impl HostGistEntry {
 
     /// Whether this opclass has its routines (not the missing placeholder).
     pub(crate) fn usable(&self) -> bool {
-        self.consistent.is_some()
+        self.consistent.is_some() || !self.predicates.is_empty() || !self.ordering.is_empty()
     }
 
     /// A bound covering both bounds.
@@ -1811,6 +1838,7 @@ pub(crate) fn missing_host_gist() -> Arc<HostGistEntry> {
                 version: 0,
                 ops: Vec::new(),
                 predicates: BTreeMap::new(),
+                ordering: Vec::new(),
                 leaf_key: None,
                 union: Arc::new(|_: &[u8], _: &[u8]| Vec::new()),
                 canonical_union: false,
@@ -4647,7 +4675,12 @@ impl HostTypeRegistry {
                 format!("host type {}: GiST opclass name must not be empty", e.name),
             ));
         }
-        let (Some(union), Some(consistent)) = (op.union, op.consistent) else {
+        let needs_consistent =
+            !op.operators.is_empty() || (op.predicate_bounds.is_empty() && op.ordering.is_empty());
+        let Some(union) = op
+            .union
+            .filter(|_| !needs_consistent || op.consistent.is_some())
+        else {
             return Err(EngineError::new(
                 SqlState::InvalidParameterValue,
                 format!(
@@ -4743,6 +4776,50 @@ impl HostTypeRegistry {
                 }
             }
         }
+        let mut ordering: Vec<GistOrdering> = Vec::new();
+        for o in op.ordering {
+            let right = self.sig_type(&o.right)?;
+            let Some(ho) = self.operators_for(&o.symbol).find(|ho| {
+                !ho.reserved && ho.left.host_name() == Some(type_name) && ho.right == right
+            }) else {
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!(
+                        "operator does not exist: {} {} {}",
+                        e.name,
+                        o.symbol,
+                        right.canonical_name()
+                    ),
+                ));
+            };
+            let func = ho.func;
+            let f = &functions[func];
+            if f.component != e.component {
+                return Err(EngineError::new(
+                    SqlState::InsufficientPrivilege,
+                    "GiST ordering function must belong to the indexed type's component",
+                ));
+            }
+            if !f.strict
+                || f.variadic
+                || f.volatility != crate::extension::Volatility::Immutable
+                || f.result != SigType::Scalar(ScalarType::Float64)
+                || ordering
+                    .iter()
+                    .any(|d| d.symbol == o.symbol && d.func == func)
+            {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    "GiST ordering requires a unique strict immutable f64 operator",
+                ));
+            }
+            ordering.push(GistOrdering {
+                symbol: o.symbol,
+                func,
+                right,
+                prepare: o.prepare,
+            });
+        }
         let mut copy = e.copy();
         let component_id = if op.component_id.is_empty() {
             e.component_id.clone()
@@ -4760,10 +4837,11 @@ impl HostTypeRegistry {
             version,
             ops,
             predicates,
+            ordering,
             leaf_key: op.leaf_key,
             union,
             canonical_union: op.canonical_union,
-            consistent: Some(consistent),
+            consistent: op.consistent,
         });
         if named {
             copy.named_gist.push(class);
@@ -6089,6 +6167,7 @@ mod tests {
         assert_eq!(reg(HostType::new_codec("isodate", "", "date_io")), "22023");
         let op = HostGistOpclass {
             predicate_bounds: Vec::new(),
+            ordering: Vec::new(),
             component_id: String::new(),
             version: 0,
             name: "u".into(),

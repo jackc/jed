@@ -360,6 +360,8 @@ var supportedCapabilities = []string{
 	// column descends the resident R-tree to candidate rows; the predicate stays the residual filter
 	// (same rows as the full scan, lower cost — spec/design/gist.md §5).
 	"query.gist_scan",
+	// Host distance operators over GiST with a bounded ascending window (gist.md §6.2).
+	"query.gist_nearest",
 	// GiST range bounds through a catalog commutator (builtin-registration.md §3.3 item 6).
 	"query.gist_commuted",
 	// GiST scalar `=` bounded scan (spec/design/gist.md §6): a `scalar_col = const` against a

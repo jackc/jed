@@ -630,6 +630,13 @@ stream applies §8.2's deterministic final-step prefix model while retaining its
 subtree, base materialization, and hash-build work. Consequently estimates are computed over a
 complete candidate pipeline rather than by blindly adding immutable logical-node estimates.
 
+A [host GiST nearest scan](gist.md#62-host-distance-ordering-knn) uses the streaming
+prefix for its point fetch count. For each estimated candidate, add one `index_fetch`
+and the ordinary distance-expression estimate on Scan. Use the capped table page
+estimate as a proxy for locality. We lack statistics for the distance lower bounds
+and for the possible extra pass over NULLs. This rule prices the chosen path for
+EXPLAIN and adds no Sort node.
+
 The following attribution rules close the remaining current-plan shapes:
 
 - a residual `Filter` applies the complete predicate once to the logical input population, caps the

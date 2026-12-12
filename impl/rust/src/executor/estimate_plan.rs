@@ -1228,6 +1228,7 @@ impl Engine {
             && sp.distinct_on == 0
             && (streaming_scan_eligible(sp)
                 || sp.phys.index_order.is_some()
+                || sp.phys.nearest.is_some()
                 || self.window_top_n_eligible(sp))
         {
             let target = sat_add(limit, sp.offset.unwrap_or(0));
@@ -1240,6 +1241,15 @@ impl Engine {
                 )
             });
             self.cap_streaming_scan_estimate(&mut plan, sp, cap);
+            if sp.phys.nearest.is_some() {
+                let rows = plan.root.rows;
+                plan.root.add_unit(UNIT_INDEX_FETCH, rows);
+                plan.root.add_unit(
+                    UNIT_OPERATOR_EVAL,
+                    sat_mul(sum_expr_nodes(&sp.order_exprs), rows),
+                );
+                plan.nodes[0] = plan.root.clone();
+            }
         }
         if let Some(limit) = sp.limit
             && host_set_stream_eligible(sp)
@@ -1429,8 +1439,10 @@ impl Engine {
             plan = EstimatedPlan::wrap(plan, rows, rows, [0; ESTIMATOR_UNIT_COUNT]);
         }
 
-        let order_elided =
-            sp.phys.pk_ordered || sp.phys.index_order.is_some() || sp.phys.join_pk_ordered;
+        let order_elided = sp.phys.pk_ordered
+            || sp.phys.index_order.is_some()
+            || sp.phys.nearest.is_some()
+            || sp.phys.join_pk_ordered;
         if !sp.order.is_empty() && !order_elided {
             let mut local = [0; ESTIMATOR_UNIT_COUNT];
             local[UNIT_OPERATOR_EVAL] = sat_mul(sum_expr_nodes(&sp.order_exprs), plan.root.rows);

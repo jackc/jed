@@ -487,6 +487,9 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
 	// over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
 	fast := !plan.whereContradiction()
+	if fast && plan.phys.nearest != nil {
+		return db.execGistNearest(plan, env, meter)
+	}
 	// A set-returning host call alone in FROM streams (host_srf.go): its kernel is pulled only as far
 	// as the WHERE, OFFSET and LIMIT need.
 	if fast && hostSetStreamEligible(plan) {

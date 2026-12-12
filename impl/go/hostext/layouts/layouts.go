@@ -1289,6 +1289,33 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 	if err := b.RegisterFunction(lt); err != nil {
 		return err
 	}
+	for _, distance := range []struct{ symbol, name string }{
+		{"<^>", "band_distance"}, {"<#>", "band_nullable_distance"},
+	} {
+		f := jed.NewHostFunction(distance.name, ltArgs, "f64",
+			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+				a, _ := args[0].HostInt()
+				c, _ := args[1].HostInt()
+				if distance.symbol == "<#>" && (a == 0 || c == 0) {
+					return jed.NullValue(), nil
+				}
+				return jed.Float64Value(math.Abs(float64(a) - float64(c))), nil
+			}).WithVolatility(jed.VolatilityImmutable).WithTraps(false).
+			WithComponentID(componentOf(distance.name, ltArgs))
+		if err := b.RegisterFunction(f); err != nil {
+			return err
+		}
+		op := jed.NewHostOperator(distance.symbol, distance.name, "band64", "band64").WithCommutator(distance.symbol)
+		if err := b.RegisterOperator(op); err != nil {
+			return err
+		}
+	}
+	prepareDistance := func(query jed.Value) func([]byte) float64 {
+		q, _ := query.HostInt()
+		return func(bound []byte) float64 {
+			return max(0, float64(bandKey(bound[:8]))-float64(q), float64(q)-float64(bandKey(bound[8:])))
+		}
+	}
 	if err := b.RegisterGistOpclass("band64", &jed.HostGistOpclass{
 		Name: "band_ops",
 		// `=` is the type's own equality (builtin-registration.md §7 step 7d), so `b = q` and
@@ -1297,6 +1324,10 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 			{Symbol: "~=", Right: "i64"},
 			{Symbol: "~#", Right: "i64"},
 			{Symbol: "=", Right: "band64"},
+		},
+		Ordering: []jed.HostGistOrder{
+			{Symbol: "<^>", Right: "band64", Prepare: prepareDistance},
+			{Symbol: "<#>", Right: "band64", Prepare: prepareDistance},
 		},
 		PredicateBounds: []jed.HostGistPredicate{{
 			Name: "band_near", Args: nearArgs, IndexedArgs: []int{0, 1},
@@ -1343,13 +1374,16 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 	}); err != nil {
 		return err
 	}
-	// An equality-only alternative with a distinct encoding. An interior
+	// A distinct encoding with no useful distance bound. An interior
 	// admits every query. A leaf holds a tag followed by the exact key.
 	return b.RegisterNamedGistOpclass("band64", &jed.HostGistOpclass{
 		Name:      "band_eq_ops",
 		Operators: []jed.HostGistOperator{{Symbol: "=", Right: "band64"}},
-		LeafKey:   func(key []byte) []byte { return append([]byte{1}, key...) },
-		Union:     func(_, _ []byte) []byte { return []byte{0} },
+		Ordering: []jed.HostGistOrder{{
+			Symbol: "<^>", Right: "band64", Prepare: func(jed.Value) func([]byte) float64 { return nil },
+		}},
+		LeafKey: func(key []byte) []byte { return append([]byte{1}, key...) },
+		Union:   func(_, _ []byte) []byte { return []byte{0} },
 		Consistent: func(bound []byte, _ string, q jed.Value) bool {
 			v, _ := q.HostInt()
 			return bound[0] == 0 || bandKey(bound[1:]) == v

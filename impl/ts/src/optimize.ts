@@ -29,6 +29,8 @@ import {
   detectINLBound,
   estimateScanCandidates,
   fkTypesEqual,
+  gistKeyMatches,
+  gistProbeKeys,
   inventoryScanCandidates,
   inventorySingleRelationCandidates,
   inventoryINLCandidates,
@@ -39,17 +41,19 @@ import {
   orderSatisfiedByPK,
   physicalRelOrdinal,
   relationColumnRange,
+  rexprIsConstant,
   scanBoundHasStorageOrder,
   selectCostedScanCandidate,
   selectLegacyScanCandidate,
 } from "./executor.ts";
 import { JOIN_DP_LIMIT } from "./estimator_constants.ts";
-import { BYTEA_HOST, layoutInClass } from "./host_type.ts";
+import { BYTEA_HOST, layoutGistScalar, layoutInClass, sigEqual } from "./host_type.ts";
 import { hasEquality } from "./layout.ts";
-import { accessPredicate, pushdownSafe } from "./rewrite.ts";
+import { accessPredicate, pushdownSafe, whereContradiction } from "./rewrite.ts";
 import type { Snapshot } from "./snapshot.ts";
 import { isAttachmentScope } from "./session.ts";
-import type { ScalarType, Type } from "./types.ts";
+import { nonTrapping } from "./trap_class.ts";
+import { type ScalarType, type Type, typeHostEntry } from "./types.ts";
 import { rangeElemOfType } from "./range.ts";
 
 // optimizeSelect applies the physical rules to a freshly resolved logical plan, in a FIXED order
@@ -101,6 +105,7 @@ function optimizeSelectRules(
   ruleCostedNWayJoin(plan, rels, snap, eng);
   ruleJoinPkOrdered(plan, rels, snap);
   ruleOrderByLimitTopK(plan);
+  ruleGistNearest(plan, rels, snap, eng);
 }
 
 // ruleHashJoin selects the deterministic two-input in-memory hash operator after INL has had first
@@ -1337,4 +1342,67 @@ function ruleOrderByLimitTopK(plan: SelectPlan): void {
   }
   const k = (plan.offset ?? 0n) + plan.limit;
   if (k <= 9223372036854775807n) plan.phys.topK = k;
+}
+
+// Replace a blocking top-k with best-first traversal (gist.md §6.2). Keep only the
+// probe position in the plan so every execution uses its own parameter or outer row.
+function ruleGistNearest(plan: SelectPlan, rels: ScopeRel[], snap: Snapshot, eng: Engine): void {
+  if (
+    plan.phys.topK === null ||
+    plan.phys.topK === 0n ||
+    rels.length !== 1 ||
+    !rels[0]!.base ||
+    isAttachmentScope(rels[0]!.db) ||
+    plan.phys.relBounds[0] !== null ||
+    whereContradiction(plan) ||
+    (plan.filter !== null && !pushdownSafe(plan.filter)) ||
+    plan.orderExprs.length !== 1 ||
+    plan.order[0]!.idx !== plan.rels[0]!.colCount ||
+    plan.order[0]!.descending ||
+    plan.order[0]!.nullsFirst
+  )
+    return;
+  const rel = rels[0]!;
+  if (
+    plan.order.length > 1 &&
+    orderSatisfiedByPK(snap, rel.table, rel.offset, plan.order.slice(1))?.reverse !== false
+  )
+    return;
+  const expr = plan.orderExprs[0]!;
+  if (
+    expr.kind !== "hostFunc" ||
+    !expr.op ||
+    expr.operator === null ||
+    expr.args.length !== 2 ||
+    expr.argTypes.length !== 2 ||
+    !expr.strict ||
+    expr.fn.volatility !== "immutable" ||
+    expr.result !== "f64"
+  )
+    return;
+  for (const idx of rel.table.indexes) {
+    if (idx.kind !== "gist" || idx.keys.length !== 1 || idx.predicate) continue;
+    const key = gistProbeKeys(idx, rel, eng, () => false)?.[0];
+    if (!key || key.colType.kind !== "host" || layoutGistScalar(key.colType.layout)) continue;
+    const type = typeHostEntry(key.colType);
+    const host = type.gistClass(key.gistName);
+    if (!host?.ordering.length || type.unavailable !== "") continue;
+    for (const [i, arg] of expr.args.entries()) {
+      if (!gistKeyMatches(key.key, arg)) continue;
+      const probe = expr.args[1 - i]!;
+      if (probe.kind !== "outerColumn" && !(rexprIsConstant(probe) && nonTrapping(probe))) continue;
+      for (const order of host.ordering) {
+        if (i === 0) {
+          if (order.symbol !== expr.name || order.fn !== expr.id) continue;
+        } else {
+          if (order.symbol !== expr.operator.commutator) continue;
+          const commuted = eng.hostRegistry()!.functionAt(order.fn);
+          if (!sigEqual(commuted.argTypes[1]!, expr.argTypes[0]!)) continue;
+        }
+        plan.phys.nearest = { name: idx.name, probeArg: 1 - i, prepare: order.prepare };
+        plan.phys.topK = null;
+        return;
+      }
+    }
+  }
 }

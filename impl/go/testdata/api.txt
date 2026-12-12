@@ -312,11 +312,15 @@ field HostGistOpclass.Consistent func(bound []byte, symbol string, query Value) 
 field HostGistOpclass.LeafKey func(body []byte) []byte
 field HostGistOpclass.Name string
 field HostGistOpclass.Operators []HostGistOperator
+field HostGistOpclass.Ordering []HostGistOrder
 field HostGistOpclass.PredicateBounds []HostGistPredicate
 field HostGistOpclass.Union func(a, b []byte) []byte
 field HostGistOpclass.Version uint32
 field HostGistOperator.Right string
 field HostGistOperator.Symbol string
+field HostGistOrder.Prepare func(query Value) func(bound []byte) float64
+field HostGistOrder.Right string
+field HostGistOrder.Symbol string
 field HostGistPredicate.Args []string
 field HostGistPredicate.IndexedArgs []int
 field HostGistPredicate.Name string
@@ -860,6 +864,7 @@ type HostFunction struct
 type HostGinOpclass struct
 type HostGistOpclass struct
 type HostGistOperator struct
+type HostGistOrder struct
 type HostGistPredicate struct
 type HostIntClass uint8
 type HostIntInput func(string) (int64, error)

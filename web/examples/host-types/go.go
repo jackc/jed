@@ -10,6 +10,18 @@ import (
 	"github.com/jackc/jed/impl/go/hostext/inet"
 )
 
+// This illustrative distance counts mismatched bytes in the encoded addresses.
+// Only the known prefix can contribute to a subtree's lower bound.
+func prefixDifferences(prefix, query []byte) int {
+	n := 0
+	for i, b := range prefix {
+		if i >= len(query) || query[i] != b {
+			n++
+		}
+	}
+	return n
+}
+
 func main() {
 	// inet.Register adds PostgreSQL's inet and cidr as HOST TYPES: each is a text input and output
 	// registered on the EnvironmentBuilder, plus functions (masklen, network, ...), casts, operator
@@ -20,12 +32,32 @@ func main() {
 	if err := inet.Register(builder); err != nil {
 		log.Fatal(err)
 	}
-	// Support equality and inet_same_family in the type owner's component. Each leaf holds
-	// the address body. A subtree keeps the common prefix of its addresses.
+	// Register distance, equality and inet_same_family in the type owner's component.
+	// Each leaf holds the address body. A subtree keeps the common prefix of its addresses.
 	if err := builder.Component(inet.ComponentID, func(b *jed.EnvironmentBuilder) error {
+		distance := jed.NewHostFunction("gateway_distance", []string{"inet", "inet"}, "f64",
+			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+				a, q := args[0].HostBody(), args[1].HostBody()
+				n := prefixDifferences(a, q) + max(0, len(q)-len(a))
+				return jed.Float64Value(float64(n)), nil
+			}).WithStrict(true).WithVolatility(jed.VolatilityImmutable).WithTraps(false)
+		if err := b.RegisterFunction(distance); err != nil {
+			return err
+		}
+		op := jed.NewHostOperator("<->", "gateway_distance", "inet", "inet").WithCommutator("<->")
+		if err := b.RegisterOperator(op); err != nil {
+			return err
+		}
 		return b.RegisterNamedGistOpclass("inet", &jed.HostGistOpclass{
 			Name:      "gateway_eq_ops",
 			Operators: []jed.HostGistOperator{{Symbol: "=", Right: "inet"}},
+			Ordering: []jed.HostGistOrder{{
+				Symbol: "<->", Right: "inet",
+				Prepare: func(query jed.Value) func([]byte) float64 {
+					q := query.HostBody()
+					return func(bound []byte) float64 { return float64(prefixDifferences(bound, q)) }
+				},
+			}},
 			PredicateBounds: []jed.HostGistPredicate{{
 				Name: "inet_same_family", Args: []string{"inet", "inet"}, IndexedArgs: []int{0, 1},
 				Prepare: func(_ int, args []jed.Value) func([]byte) bool {
@@ -68,6 +100,14 @@ func main() {
 	mustExec(db, "CREATE INDEX route_net ON route USING gist (net inet_ops)")
 	mustExec(db, "CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)")
 	mustExec(db, "CREATE INDEX route_prefix ON route USING gist (masklen(net))")
+
+	// GiST checks the exact distance before returning the nearest gateway.
+	var nearest int32
+	sql := "SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1"
+	if err := db.QueryRow(ctx, sql).Scan(&nearest); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(nearest) // 2
 
 	// For a table of destinations, probe route_net once per outer row with
 	// SELECT d.addr, r.net FROM destinations d LEFT JOIN route r ON d.addr <<= r.net

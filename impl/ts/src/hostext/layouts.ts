@@ -1790,8 +1790,47 @@ function registerBand(b: EnvironmentBuilder): void {
     engineKernel: "integer_lt",
     componentId: componentOf("band_lt", ltArgs),
   });
+  for (const [name, symbol] of [
+    ["band_distance", "<^>"],
+    ["band_nullable_distance", "<#>"],
+  ] as const) {
+    b.registerFunction({
+      name,
+      argTypes: ltArgs,
+      result: "f64",
+      kernel: (_ctx, args) => {
+        const a = hostIntArg(args[0]!);
+        const b = hostIntArg(args[1]!);
+        if (symbol === "<#>" && (a === 0n || b === 0n)) return nullValue();
+        return float64Value(Math.abs(Number(a) - Number(b)));
+      },
+      volatility: "immutable",
+      traps: false,
+      componentId: componentOf(name, ltArgs),
+    });
+    b.registerOperator({
+      symbol,
+      function: name,
+      left: "band64",
+      right: "band64",
+      commutator: symbol,
+    });
+  }
+  const distanceBound = (probe: Value) => {
+    const q = Number(hostIntArg(probe));
+    return (bound: Uint8Array) =>
+      Math.max(
+        0,
+        Number(bandKey(bound.subarray(0, 8))) - q,
+        q - Number(bandKey(bound.subarray(8))),
+      );
+  };
   b.registerGistOpclass("band64", {
     name: "band_ops",
+    ordering: [
+      { symbol: "<^>", right: "band64", prepare: distanceBound },
+      { symbol: "<#>", right: "band64", prepare: distanceBound },
+    ],
     canonicalUnion: true,
     predicateBounds: [
       {
@@ -1855,6 +1894,7 @@ function registerBand(b: EnvironmentBuilder): void {
   // A deliberately different encoding for the same column. Only leaves narrow the search.
   b.registerNamedGistOpclass("band64", {
     name: "band_eq_ops",
+    ordering: [{ symbol: "<^>", right: "band64", prepare: () => null }],
     operators: [{ symbol: "=", right: "band64" }],
     leafKey: (key) => Uint8Array.of(1, ...key),
     union: () => Uint8Array.of(0),
