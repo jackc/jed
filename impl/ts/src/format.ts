@@ -8576,6 +8576,7 @@ function* loadAtMetaSteps(
       if (indexNames.has(idx.name))
         throw engineError("data_corrupted", "duplicate index name " + idx.name);
       indexNames.add(idx.name);
+      if (idx.kind === "gist") bindGistOpclasses(table, idx);
     }
     const hasPK = pkIndices(table).length > 0;
     snap.putTable(table, pageSize);
@@ -8742,6 +8743,26 @@ function* loadAtMetaSteps(
     );
   }
   return db;
+}
+
+// Restore the selected classes after domain erasure and before installing the tree. Host
+// dependencies follow the key positions, including repeated columns. Native keys have no entry.
+function bindGistOpclasses(table: Table, index: IndexDef): void {
+  const deps = index.opclassDeps ?? [];
+  let pos = 0;
+  for (const key of index.keys) {
+    if (key.kind !== "column") continue;
+    const ty = table.columns[key.column]!.type;
+    if (ty.kind !== "host" || !ty.layout.gist) continue;
+    const dep = deps[pos++];
+    if (dep === undefined || ty.entry === null || !sigEqual(dep.type, ty.entry)) {
+      throw engineError("data_corrupted", "GiST key has no matching host opclass dependency");
+    }
+    key.gistName = dep.opclass;
+  }
+  if (pos !== deps.length) {
+    throw engineError("data_corrupted", "GiST opclass dependency has no corresponding key");
+  }
 }
 
 // validateLoadedReferences checks the catalog facts that need resolved types or other entries, which

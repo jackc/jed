@@ -1189,6 +1189,10 @@ id = "host.gist_opclass"
 description = "Host GiST operator classes (spec/design/host-types.md §7): a host registers a named opclass for its type (leaf key, union, consistent) naming the host operators it accelerates; CREATE INDEX … USING gist (col [opclass]) builds a jed GiST tree over host-produced bounds, and WHERE col OP const for an accelerated operator bounds the scan by descending it (consistent over each bound, the operator re-applied as the residual — results identical to the full scan). A named opclass that is not the type's is 42704; a host type without a GiST opclass is 42704 for USING gist. A file opened without the type keeps the index unused and commits it with empty interior bounds. Cost as query.gist_scan. Builds on host.operators and ddl.gist_index."
 
 [[capability]]
+id = "host.named_gist_opclass"
+description = "Named GiST operator classes (host-types.md §7.3). A host type can supply additional classes after its default. CREATE INDEX and EXCLUDE choose per key. The v86 dependencies preserve the selection on reopen, including repeated columns. Builds on host.gist_opclass."
+
+[[capability]]
 id = "host.key_bounds"
 description = "Key bounds over a host-typed key element (spec/design/indexes.md §5.1, host-types.md §4): a host type's key is its body's bytea key, so a PRIMARY KEY, secondary B-tree index (equality prefix and range), composite-key tuple set, IN list / = ANY / interval set / key set, and index-nested-loop inner over a host column seek exactly as over a bytea column, for a comparison resolved to the type's own comparison with the bare column on one side and a host constant, parameter, outer or sibling column of the same type on the other. A comparison reached through a registered cast of the column (a cidr column against an inet value) does not bound. A span atom col = k / col <> k admits a host column against a host constant (packed-leaf.md Track A4). A cost-visible optimization; rows identical. Builds on host.types and query.point_lookup."
 

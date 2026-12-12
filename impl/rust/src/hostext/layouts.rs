@@ -1678,7 +1678,7 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     b = b.register_operator(
         HostOperator::new("~%", "band_volatile", "i64", "band64").commutator("~="),
     )?;
-    b.register_gist_opclass(
+    b = b.register_gist_opclass(
         "band64",
         crate::HostGistOpclass {
             name: "band_ops".to_string(),
@@ -1715,6 +1715,28 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                     band_of(band_key(&bound[..8])) <= band && band <= band_of(band_key(&bound[8..]))
                 },
             )),
+            component_id: String::new(),
+            version: 0,
+        },
+    )?;
+    // This equality-only class uses an incompatible tagged leaf encoding.
+    // Its interior bound admits every child.
+    b.register_named_gist_opclass(
+        "band64",
+        crate::HostGistOpclass {
+            name: "band_eq_ops".to_string(),
+            operators: vec![crate::HostGistOperator {
+                symbol: "=".to_string(),
+                right: "band64".to_string(),
+            }],
+            leaf_key: Some(std::sync::Arc::new(|key| [&[1][..], key].concat())),
+            union: Some(std::sync::Arc::new(|_, _| vec![0])),
+            consistent: Some(std::sync::Arc::new(|bound, _, q| {
+                bound == [0]
+                    || (bound.len() == 9
+                        && bound[0] == 1
+                        && q.as_host_int() == Some(band_key(&bound[1..])))
+            })),
             component_id: String::new(),
             version: 0,
         },

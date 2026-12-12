@@ -1,4 +1,5 @@
-use jed::{Database, Environment, MemoryOptions, Value};
+use jed::{Database, Environment, HostGistOpclass, HostGistOperator, MemoryOptions, Value};
+use std::sync::Arc;
 
 fn main() -> jed::Result<()> {
     // jed::hostext::inet::register adds PostgreSQL's inet and cidr as HOST TYPES: each is a text
@@ -6,7 +7,25 @@ fn main() -> jed::Result<()> {
     // casts, operator overloads (<< <<= >> >>= &&) and the inet_ops GiST operator class. It uses only
     // the public host-type API (register_type, register_function, register_cast, register_operator,
     // register_gist_opclass), so it doubles as a template for your own types.
-    let env = jed::hostext::inet::register(Environment::builder())?.build();
+    let builder = jed::hostext::inet::register(Environment::builder())?;
+    // Add an equality class in the type owner's component. Each leaf holds
+    // the address body. A subtree keeps the common prefix of its addresses.
+    let env = builder.component(jed::hostext::inet::COMPONENT_ID, |b| {
+        b.register_named_gist_opclass("inet", HostGistOpclass {
+            name: "gateway_eq_ops".into(),
+            operators: vec![HostGistOperator { symbol: "=".into(), right: "inet".into() }],
+            leaf_key: None,
+            union: Some(Arc::new(|a, b| {
+                let n = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+                a[..n].to_vec()
+            })),
+            consistent: Some(Arc::new(|bound, _, query| {
+                query.host_body().is_some_and(|body| body.starts_with(bound))
+            })),
+            component_id: String::new(),
+            version: 0,
+        })
+    })?.build();
 
     let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
 
@@ -20,9 +39,9 @@ fn main() -> jed::Result<()> {
         &[],
     )?;
 
-    // A GiST index over the host type: the opclass name is optional in jed (inet_ops is the type's
-    // registered opclass) and accepted for PostgreSQL compatibility.
+    // inet_ops is the default. Select the equality class explicitly for gateway.
     db.execute("CREATE INDEX route_net ON route USING gist (net inet_ops)", &[])?;
+    db.execute("CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)", &[])?;
 
     // Longest-prefix match: the routes whose network contains the address, most specific first.
     // `net >>= $1` is a host operator; the index bounds the scan. A text parameter goes through the

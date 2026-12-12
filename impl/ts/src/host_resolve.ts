@@ -2617,10 +2617,9 @@ export function missingGistErr(h: HostTypeEntry): EngineError {
   );
 }
 
-// opclassIsDefault reports whether a CREATE INDEX key's written opclass name is the default opclass
-// the key already gets: only a host type's registered GiST opclass is accepted this slice
-// (host-types.md §7.3). ci < 0 (an unknown column) answers false; the column error is raised later.
-export function opclassIsDefault(
+// A written opclass must belong to this type and access method (host-types.md §7.3).
+// ci < 0 (an unknown column) answers false; the column error is raised later.
+export function opclassKnown(
   kind: "btree" | "gin" | "gist",
   columns: readonly Column[],
   ci: number,
@@ -2634,7 +2633,7 @@ export function opclassIsDefault(
   if (kind !== "gist" || ci < 0) return false;
   const t = columns[ci]!.type;
   if (t.kind !== "host" || t.entry === null) return false;
-  return t.entry.gist !== null && t.entry.gist.name === name;
+  return t.entry.gistClass(name) !== null;
 }
 
 // alterHostGate is the XX002 of an ALTER TABLE on a table with a column of an unavailable host type

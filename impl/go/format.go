@@ -1951,7 +1951,13 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 		if _, dup := snap.tables[table.Name]; dup {
 			return nil, newError(DataCorrupted, "duplicate table name "+table.Name)
 		}
-		for _, idx := range table.Indexes {
+		for i := range table.Indexes {
+			idx := &table.Indexes[i]
+			if idx.Kind == indexGist {
+				if err := idx.restoreGistClasses(table.Columns); err != nil {
+					return nil, err
+				}
+			}
 			if indexNames[idx.Name] {
 				return nil, newError(DataCorrupted, "duplicate index name "+idx.Name)
 			}
@@ -7002,6 +7008,28 @@ func decodeLeafNode(block []byte, pageID pageRef, colTypes []colType, paging *sh
 	packed := &packedLeaf{dirs: leaf, colTypes: colTypes, paging: paging, cap: pcap, n: n}
 	packed.held = held + packed.structBytes()
 	return &pnode{packed: packed, page: pageID.page, tag: pageID.tag}, nil
+}
+
+// The v86 dependency list follows host keys, including repeated columns.
+// Match against the stored layout flags after resolving domains, even when
+// the current environment does not have the type or its operator class.
+func (def *indexDef) restoreGistClasses(columns []catColumn) error {
+	n := 0
+	for i, key := range def.Keys {
+		ty := columns[key.Col].Type
+		if !ty.hostPath() || !ty.Host.Gist {
+			continue
+		}
+		if n >= len(def.OpclassDeps) || def.OpclassDeps[n].Type.CanonicalName() != ty.Host.Name {
+			return newError(DataCorrupted, "GiST index "+def.Name+" host key has no matching opclass dependency")
+		}
+		def.Keys[i].GistName = def.OpclassDeps[n].Opclass
+		n++
+	}
+	if n != len(def.OpclassDeps) {
+		return newError(DataCorrupted, "GiST index "+def.Name+" has an opclass dependency for no key")
+	}
+	return nil
 }
 
 // decodeTableEntry decodes one table definition as tableEntryBytes writes it: the name, then the

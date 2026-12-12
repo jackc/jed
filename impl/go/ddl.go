@@ -688,9 +688,8 @@ func (db *engine) resolveExclusionDefinition(table *catTable, using string, elem
 			return 0, nil, nil, newError(DuplicateColumn, "column "+el.Column+" appears twice in exclusion constraint")
 		}
 		ty := table.Columns[ci].Type
-		// A written operator-class name must be the one the column already gets, as in CREATE INDEX
-		// (host-types.md §7.3); PostgreSQL resolves the opclass before the operator.
-		if el.Opclass != "" && !opclassIsDefault(method, table.Columns, ci, el.Opclass) {
+		// PostgreSQL resolves the opclass before the operator.
+		if el.Opclass != "" && !hasIndexOpclass(method, table.Columns, ci, el.Opclass) {
 			return 0, nil, nil, newError(UndefinedObject, fmt.Sprintf("operator class %q does not exist for access method %q", el.Opclass, indexMethodName(method)))
 		}
 		var op exclusionOp
@@ -707,7 +706,7 @@ func (db *engine) resolveExclusionDefinition(table *catTable, using string, elem
 		} else if ty.hostPath() && ty.Host.Gist {
 			// A type with a GiST opclass of its own: any operator the opclass lists that is its own
 			// commutator (builtin-registration.md §7 step 7d).
-			hel, err := db.hostExclusionElement(ty, el.Op)
+			hel, err := db.hostExclusionElement(ty, el.Op, el.Opclass)
 			if err != nil {
 				return 0, nil, nil, err
 			}
@@ -728,27 +727,79 @@ func (db *engine) resolveExclusionDefinition(table *catTable, using string, elem
 	return method, cols, resolved, nil
 }
 
+// The backing index owns the class selection, just as for CREATE INDEX.
+func exclusionKeys(cols []int, elements []excludeElementDef) []indexKey {
+	keys := columnKeys(cols)
+	for i := range keys {
+		keys[i].GistName = elements[i].Opclass
+	}
+	return keys
+}
+
+// Rebuilding must never discard a missing class, even on an empty index or
+// when the same type occurs elsewhere in the dependency list.
+func (def *indexDef) requireGistClasses(columns []catColumn) error {
+	if def.Kind == indexGist {
+		for _, k := range def.Keys {
+			if k.GistName != "" && !hasIndexOpclass(indexGist, columns, k.Col, k.GistName) {
+				return newError(UndefinedObject, fmt.Sprintf("operator class %q for type %s does not exist for access method gist",
+					k.GistName, columns[k.Col].Type.CanonicalName()))
+			}
+		}
+	}
+	return nil
+}
+
 // retypeGistDefinitions re-resolves, after ALTER COLUMN … TYPE, each GiST exclusion element over a
 // retyped column (its operator under the new type: a host opclass's own, or a built-in strategy)
 // and the host-operator dependencies its backing index records, and re-records the host opclasses
 // of every GiST index keying a retyped column.
-func (db *engine) retypeGistDefinitions(table *catTable, sources []alterColumnSource) error {
+func (db *engine) retypeGistDefinitions(table, original *catTable, sources []alterColumnSource) error {
 	retyped := func(ci int) bool { return ci >= 0 && ci < len(sources) && sources[ci].typeChanged }
+	for i := range table.Indexes {
+		def := &table.Indexes[i]
+		if (def.Kind != indexGist && def.Kind != indexGin) || !slices.ContainsFunc(def.Keys, func(k indexKey) bool { return k.Expr == nil && retyped(k.Col) }) {
+			continue
+		}
+		if def.Kind == indexGist {
+			// Reopen restores the selected name even for a default. Only a
+			// nondefault selection must carry over by name to the new type.
+			for j := range def.Keys {
+				k := &def.Keys[j]
+				src := sources[k.Col]
+				if !src.typeChanged || src.added != nil || k.GistName == "" {
+					continue
+				}
+				old := original.Columns[src.original].Type.Host
+				if old != nil && old.entry != nil && old.entry.gist != nil && old.entry.gist.name == k.GistName {
+					k.GistName = ""
+				}
+			}
+			if err := def.requireGistClasses(table.Columns); err != nil {
+				return err
+			}
+		}
+		def.OpclassDeps = gistOpclassDeps(table.Columns, def)
+	}
 	for xi := range table.Exclusions {
 		ex := &table.Exclusions[xi]
 		pos := slices.IndexFunc(table.Indexes, func(ix indexDef) bool { return ix.Name == ex.Index })
 		if pos < 0 || table.Indexes[pos].Kind != indexGist {
 			continue
 		}
-		changed := false
+		if !slices.ContainsFunc(ex.Elements, func(el exclusionElement) bool { return retyped(el.Column) }) {
+			continue
+		}
+		// Rebuilding one key refreshes every dependency. Recheck the other
+		// host classes too in case a replacement dropped its WITH operator.
 		for j, el := range ex.Elements {
-			if !retyped(el.Column) {
+			if !retyped(el.Column) && el.Op != exclHost {
 				continue
 			}
 			ty := table.Columns[el.Column].Type
 			var nel exclusionElement
 			if ty.hostPath() && ty.Host.Gist {
-				h, err := db.hostExclusionElement(ty, el.symbol())
+				h, err := db.hostExclusionElement(ty, el.symbol(), table.Indexes[pos].Keys[j].GistName)
 				if err != nil {
 					return err
 				}
@@ -762,10 +813,6 @@ func (db *engine) retypeGistDefinitions(table *catTable, sources []alterColumnSo
 			}
 			nel.Column = el.Column
 			ex.Elements[j] = nel
-			changed = true
-		}
-		if !changed {
-			continue
 		}
 		def := &table.Indexes[pos]
 		var hostDeps []hostFuncDep
@@ -786,13 +833,6 @@ func (db *engine) retypeGistDefinitions(table *catTable, sources []alterColumnSo
 		sortHostDeps(hostDeps)
 		def.HostDeps = hostDeps
 	}
-	for i := range table.Indexes {
-		def := &table.Indexes[i]
-		if (def.Kind != indexGist && def.Kind != indexGin) || !slices.ContainsFunc(def.Keys, func(k indexKey) bool { return k.Expr == nil && retyped(k.Col) }) {
-			continue
-		}
-		def.OpclassDeps = gistOpclassDeps(table.Columns, def)
-	}
 	return nil
 }
 
@@ -801,7 +841,7 @@ func (db *engine) retypeGistDefinitions(table *catTable, sources []alterColumnSo
 // ComputeIndexAttrs order: the operator over (type, type) — a registered host operator, or the
 // type's own `=` (D8) — else 42883; it must be its own commutator, else 42809; and the opclass must
 // list it, else 42809.
-func (db *engine) hostExclusionElement(ty dataType, operator string) (exclusionElement, error) {
+func (db *engine) hostExclusionElement(ty dataType, operator, className string) (exclusionElement, error) {
 	e := ty.Host.entry
 	if e == nil {
 		return exclusionElement{}, newError(UndefinedObject, "type "+ty.CanonicalName()+" does not exist")
@@ -826,7 +866,7 @@ func (db *engine) hostExclusionElement(ty dataType, operator string) (exclusionE
 				withDetail("Only commutative operators can be used in exclusion constraints.")
 		}
 	}
-	g := e.gist
+	g := e.gistNamed(className)
 	if !g.accelerates(operator, sig) {
 		family := ""
 		if g != nil {
@@ -2028,7 +2068,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		// is NOT unique (PostgreSQL's indisunique = false): the constraint, not the index, enforces it
 		// (23P01, gist.md §7.2), so it is no FOREIGN KEY target and no ON CONFLICT column-list
 		// arbiter. Plain-column keys; only a partial predicate can carry a dependency.
-		def := indexDef{Name: name, Keys: columnKeys(indices), Unique: false, Kind: method, Predicate: predicate, HostDeps: hostDeps, TimezoneDeps: timezoneDeps}
+		def := indexDef{Name: name, Keys: exclusionKeys(indices, exc.Elements), Unique: false, Kind: method, Predicate: predicate, HostDeps: hostDeps, TimezoneDeps: timezoneDeps}
 		def.OpclassDeps = gistOpclassDeps(table.Columns, &def)
 		nameKey := name
 		pos := len(table.Indexes)
@@ -2350,7 +2390,7 @@ func (db *engine) resolveIndexWithParams(table *catTable, def indexDef, ptypes *
 	if predicate != nil {
 		foldConstants(s, predicate)
 	}
-	return resolvedIndex{Name: def.Name, Unique: def.Unique, Kind: def.Kind, Keys: keys, Orders: def.keyOrders(), Predicate: predicate}, nil
+	return resolvedIndex{Name: def.Name, Unique: def.Unique, Kind: def.Kind, Keys: keys, GistOps: def.gistOps(table.Columns), Orders: def.keyOrders(), Predicate: predicate}, nil
 }
 
 // resolveTableIndexes resolves every index of a table once per statement (the maintenance driver —
@@ -3639,7 +3679,7 @@ func (db *engine) executeAlterTableBody(at *alterTable) (outcome, error) {
 		// A GiST exclusion over a retyped column re-resolves its operators under the new type, as
 		// PostgreSQL re-creates the constraint, and a GiST index re-records its host opclasses
 		// (builtin-registration.md §7 steps 7c–7d).
-		if err := db.retypeGistDefinitions(&table, columnSources); err != nil {
+		if err := db.retypeGistDefinitions(&table, original, columnSources); err != nil {
 			return outcome{}, err
 		}
 		for _, fk := range table.ForeignKeys {
@@ -5049,7 +5089,7 @@ func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 		// columns, validate it is immutable + indexable-typed, and store its canonical text
 		// (persisted, format_version 26). Expression keys are B-tree only this slice — GIN/GiST take
 		// a single plain column.
-		if elem.Opclass != "" && (elem.isExpr() || !opclassIsDefault(kind, columns, table.ColumnIndex(elem.Column), elem.Opclass)) {
+		if elem.Opclass != "" && (elem.isExpr() || !hasIndexOpclass(kind, columns, table.ColumnIndex(elem.Column), elem.Opclass)) {
 			if elem.isExpr() || table.ColumnIndex(elem.Column) >= 0 {
 				return outcome{}, newError(UndefinedObject, fmt.Sprintf("operator class %q does not exist for access method %q", elem.Opclass, indexMethodName(kind)))
 			}
@@ -5095,7 +5135,11 @@ func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 			}
 		}
 		// A duplicate column in the list is ALLOWED (PostgreSQL allows it — indexes.md §1).
-		ciKeys = append(ciKeys, indexKey{Col: idx})
+		key := indexKey{Col: idx}
+		if kind == indexGist {
+			key.GistName = elem.Opclass
+		}
+		ciKeys = append(ciKeys, key)
 	}
 	// GIN has no uniqueness (undefined for an inverted index — spec/design/gin.md §3, 0A000). A
 	// multi-column GIN takes up to 32 key columns (PostgreSQL's INDEX_MAX_KEYS, 54011), each with its
@@ -5371,9 +5415,19 @@ func (db *engine) readmitIndexDef(table *catTable, old *indexDef) (indexDef, err
 			return indexDef{}, err
 		}
 	}
-	// The backing index of an exclusion also records its host operators' functions (§7 step 7d).
+	if err := old.requireGistClasses(table.Columns); err != nil {
+		return indexDef{}, err
+	}
+	// A replacement class must still support the exclusion's operators.
 	for _, ex := range table.Exclusions {
 		if ex.Index == old.Name {
+			for j, el := range ex.Elements {
+				if el.Op == exclHost {
+					if _, err := db.hostExclusionElement(table.Columns[el.Column].Type, el.Symbol, old.Keys[j].GistName); err != nil {
+						return indexDef{}, err
+					}
+				}
+			}
 			if err := db.exclusionHostDeps(table, ex.Elements, &hostDeps); err != nil {
 				return indexDef{}, err
 			}
@@ -5389,7 +5443,7 @@ func (db *engine) readmitIndexDef(table *catTable, old *indexDef) (indexDef, err
 	// The opclasses are re-recorded from the current registrations; one now missing is 42704 as at
 	// CREATE INDEX (builtin-registration.md §7 step 7c).
 	def.OpclassDeps = gistOpclassDeps(table.Columns, &def)
-	if len(def.OpclassDeps) != len(old.OpclassDeps) {
+	if def.Kind == indexGin && len(def.OpclassDeps) != len(old.OpclassDeps) {
 		for _, dep := range old.OpclassDeps {
 			if !slices.ContainsFunc(def.OpclassDeps, func(d hostOpclassDep) bool { return d.Type.equal(dep.Type) }) {
 				return indexDef{}, newError(UndefinedObject, "data type "+dep.Type.CanonicalName()+

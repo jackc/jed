@@ -8794,11 +8794,20 @@ fn validate_loaded_references(snap: &Snapshot) -> Result<()> {
                     }
                 }
                 IndexKind::Gist => {
+                    let mut deps = idx.opclass_deps.iter();
                     for key in &idx.keys {
                         let IndexKey::Column(c) = key else {
                             return Err(corrupt("a non-btree index cannot have an expression key"));
                         };
                         let ty = &t.columns[*c].ty;
+                        if let Type::Host(h) = ty
+                            && h.layout.gist
+                            && deps.next().and_then(|d| d.ty.host_name()) != Some(h.name.as_str())
+                        {
+                            return Err(corrupt(
+                                "GiST key has no matching host opclass dependency",
+                            ));
+                        }
                         if !ty.is_range()
                             && !crate::executor::is_gist_scalar_type(ty)
                             && !ty.is_host()
@@ -8808,6 +8817,9 @@ fn validate_loaded_references(snap: &Snapshot) -> Result<()> {
                                 idx.name
                             )));
                         }
+                    }
+                    if deps.next().is_some() {
+                        return Err(corrupt("GiST opclass dependency has no corresponding key"));
                     }
                 }
             }

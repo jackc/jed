@@ -78,10 +78,13 @@ everything else in the index entry (the key options last before it): `u16 count`
 else `XX001`), then per key column whose host type registers its own GiST opclass, in key order, a
 type reference (code `26` ‖ directory index ‖ typmod `−1`; the entry must carry `flags` bit 6, else
 `XX001`) ‖ `u16 len` opclass name ‖ `u16 len` component identity ‖ `u32` version (the name and
-component non-empty, else `XX001`). A writer sets the bit exactly when the index keys such a column. A
-reopen compares the list with the registry: another opclass name, component or version (by default the
-type's) makes the index unusable as a stale host-function index is — reads skip it, a write that
-maintains it is `XX002`, `REINDEX` rebuilds it and re-records the list. A type directory entry of class
+component non-empty, else `XX001`). A writer sets the bit exactly when the index keys such a column.
+Each occurrence of a host-class key consumes one entry, even when a column repeats. Native keys
+consume none. A count or type mismatch is `XX001`. Each name selects the class for that key,
+including when the writer used the default. A reopen resolves the recorded name on that type.
+An unavailable name or changed component or version makes the index stale. Reads skip it and
+a write that maintains it is `XX002`. `REINDEX` requires the recorded names and refreshes their
+components and versions. A type directory entry of class
 `bool` or an integer class may now carry `flags` bit 6 (`own_gist`, through v85 `XX001`); its GiST
 component bound is then the host's `u16 bound_len ‖ bound bytes`, the host's routines having read the
 class's key bytes (the order-preserving key image), not its lane body. A file with no host-opclass

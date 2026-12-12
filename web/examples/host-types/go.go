@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -19,6 +20,26 @@ func main() {
 	if err := inet.Register(builder); err != nil {
 		log.Fatal(err)
 	}
+	// Add an equality class in the type owner's component. Each leaf holds
+	// the address body. A subtree keeps the common prefix of its addresses.
+	if err := builder.Component(inet.ComponentID, func(b *jed.EnvironmentBuilder) error {
+		return b.RegisterNamedGistOpclass("inet", &jed.HostGistOpclass{
+			Name:      "gateway_eq_ops",
+			Operators: []jed.HostGistOperator{{Symbol: "=", Right: "inet"}},
+			Union: func(a, b []byte) []byte {
+				i := 0
+				for i < len(a) && i < len(b) && a[i] == b[i] {
+					i++
+				}
+				return bytes.Clone(a[:i])
+			},
+			Consistent: func(bound []byte, _ string, query jed.Value) bool {
+				return bytes.HasPrefix(query.HostBody(), bound)
+			},
+		})
+	}); err != nil {
+		log.Fatal(err)
+	}
 
 	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: builder.Build()})
 	if err != nil {
@@ -34,9 +55,9 @@ func main() {
 		(3, '10.1.2.0/24', '10.1.2.1'),
 		(4, '0.0.0.0/0', '192.168.0.1')`)
 
-	// A GiST index over the host type: the opclass name is optional in jed (inet_ops is the type's
-	// registered opclass) and accepted for PostgreSQL compatibility.
+	// inet_ops is the default. Select the equality class explicitly for gateway.
 	mustExec(db, "CREATE INDEX route_net ON route USING gist (net inet_ops)")
+	mustExec(db, "CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)")
 
 	// Longest-prefix match: the routes whose network contains the address, most specific first.
 	// `net >>= $1` is a host operator; the index bounds the scan.

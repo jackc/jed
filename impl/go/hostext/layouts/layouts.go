@@ -1240,7 +1240,7 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 	if err := b.RegisterOperator(jed.NewHostOperator("~%", "band_volatile", "i64", "band64").WithCommutator("~=")); err != nil {
 		return err
 	}
-	return b.RegisterGistOpclass("band64", &jed.HostGistOpclass{
+	if err := b.RegisterGistOpclass("band64", &jed.HostGistOpclass{
 		Name: "band_ops",
 		// `=` is the type's own equality (builtin-registration.md §7 step 7d), so `b = q` and
 		// EXCLUDE … (b WITH =) take the opclass.
@@ -1268,6 +1268,20 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 			}
 			band := intArg(q)
 			return bandOf(bandKey(bound[:8])) <= band && band <= bandOf(bandKey(bound[8:]))
+		},
+	}); err != nil {
+		return err
+	}
+	// An equality-only alternative with a distinct encoding. An interior
+	// admits every query. A leaf holds a tag followed by the exact key.
+	return b.RegisterNamedGistOpclass("band64", &jed.HostGistOpclass{
+		Name:      "band_eq_ops",
+		Operators: []jed.HostGistOperator{{Symbol: "=", Right: "band64"}},
+		LeafKey:   func(key []byte) []byte { return append([]byte{1}, key...) },
+		Union:     func(_, _ []byte) []byte { return []byte{0} },
+		Consistent: func(bound []byte, _ string, q jed.Value) bool {
+			v, _ := q.HostInt()
+			return bound[0] == 0 || bandKey(bound[1:]) == v
 		},
 	})
 }

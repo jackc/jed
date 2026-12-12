@@ -11,11 +11,11 @@
 > [../fileformat/format.md](../fileformat/format.md) (`format_version` 68).
 >
 > Status: **built** in all three cores. Capabilities `host.types`, `host.operators`,
-> `host.gist_opclass`; corpus `suites/types/host_inet.test`, `suites/types/host_inet_jed.test`,
+> `host.gist_opclass`, `host.named_gist_opclass`. Corpus `suites/types/host_inet.test`, `suites/types/host_inet_jed.test`,
 > `suites/query/host_inet_gist.test`, `suites/query/host_inet_gist_jed.test`, the `layouts`
-> extension's `suites/types/host_layouts_jed.test`; NoREC relation
-> `gist_host` (`addr OP Q` and the commuted `Q OP' addr` through `inet_ops` against the `addr + 0`
-> full-scan spelling).
+> extension's `suites/types/host_layouts_jed.test` and `suites/types/host_named_gist_opclass_jed.test`.
+> The `gist_host` NoREC relation compares containment through `inet_ops` with a full scan
+> and probes `band64` before indexing, with `band_eq_ops`, and with both classes.
 
 ## 1. The decisions this slice takes
 
@@ -57,9 +57,9 @@ The other decisions:
 - **One version.** A host type carries `component_id` and one `version`. A file whose recorded
   identity differs from the registration (or whose type is not registered) treats the type as
   unavailable (§9). The five-field tuple of extensibility.md §7 is not needed yet.
-- **The GiST opclass is part of the type's registration** (one default opclass per type), so the
-  type's identity covers it. Its routines are `leaf_key`, `union` and `consistent`; jed keeps its
-  own deterministic `penalty` and `picksplit` (§7).
+- **The type owner registers GiST classes** with one default and optional additional classes.
+  Each class supplies `leaf_key`, `union` and `consistent` and has its own recorded identity.
+  jed keeps its deterministic `penalty` and `picksplit` (§7).
 - **Host operators are built as decided** in [extensibility.md §4.2.2](extensibility.md). `<<=` and
   `>>=`, which have no built-in meaning, are generic operators ([grammar.md §4](grammar.md), §6.1).
 
@@ -995,8 +995,9 @@ is `42725` (`>>` is also the range operator), both as in PostgreSQL.
 
 ## 7. Host GiST operator classes
 
-A host type may carry one GiST operator class, registered after its operators. It is the default
-opclass for (type, `gist`):
+A host type may carry a default GiST operator class and additional named classes. The type
+owner registers its operators first, then the default, then any additional classes. Each
+class has its own operator set, bound encoding and routines.
 
 ```
 gist_opclass {
@@ -1013,7 +1014,8 @@ gist_opclass {
 | | Go | Rust | TS |
 |---|---|---|---|
 | opclass | `HostGistOpclass{Name, Operators, LeafKey, Union, Consistent, ComponentID, Version}` | `HostGistOpclass { name, operators, leaf_key, union, consistent, component_id, version }` | `{ name, operators, leafKey?, union, consistent, componentId?, version? }` |
-| register | `EnvironmentBuilder.RegisterGistOpclass(typeName, op)` | `register_gist_opclass(type_name, op)` | `registerGistOpclass(typeName, op)` |
+| default | `EnvironmentBuilder.RegisterGistOpclass(typeName, op)` | `register_gist_opclass(type_name, op)` | `registerGistOpclass(typeName, op)` |
+| additional | `EnvironmentBuilder.RegisterNamedGistOpclass(typeName, op)` | `register_named_gist_opclass(type_name, op)` | `registerNamedGistOpclass(typeName, op)` |
 
 - **`consistent(bound, symbol, query)`** answers *could a row whose value lies under `bound`
   satisfy `value SYMBOL query`?* It is called on interior bounds (descend iff true) and on leaf
@@ -1039,19 +1041,19 @@ gist_opclass {
   follow-on, §12); a float- or `interval`-class type has the scalar `=` opclass instead.
 - **The opclass is a recorded dependency** (format v86, builtin-registration.md §7 step 7c, D5): a
   GiST index keying it records, per such key column, the type, the opclass name and its
-  `component_id` and `version` (by default the type's). A reopen whose registry gives another name,
-  identity or version — or none — makes the index unusable as a stale host-function index is
+  `component_id` and `version` (by default the type's). A reopen whose registry lacks that name
+  or gives it a different identity or version makes the index unusable as a stale host-function index is
   (extensibility.md §8.1): reads skip it, a write that maintains it is `XX002`, `integrityCheck`
-  skips it (`missing_host_type`), and `REINDEX` rebuilds it with the current routines and records
-  them.
+  skips it (`missing_host_type`), and `REINDEX` requires the named class (§7.3).
 - **`=` may be listed** ([builtin-registration.md](builtin-registration.md) §7 step 7d, D8): as
   `("=", this type)`, the type's own equality, not an overload — no host operator is registered for
   it. `consistent` receives it as any listed symbol, its query a value of the type. A `col = q`
   conjunct then reads the index (§7.2), and `EXCLUDE … (col WITH =)` takes the opclass.
-- **Registration errors:** an unknown type is `42704`; a type that already has an opclass `42710`;
-  an empty name `42602`; a missing `union` or `consistent` `22023`; an operator `(symbol, type,
-  right)` that is not a registered host operator `42883`; `=` over another right type, or on a type
-  without equality, `42883`.
+- **Registration errors:** an unknown type or registering an additional class before the
+  default is `42704`. A second default or a repeated name for the same type is `42710`.
+  Names are local to the type and access method. Both registration paths reject an empty
+  name (`42602`) or a missing `union` or `consistent` (`22023`). An unregistered host operator
+  `(symbol, type, right)` is `42883`, as is `=` over another right type or on a type without equality.
 
 ### 7.1 Bound bytes
 
@@ -1064,7 +1066,7 @@ host's obligation, which inet_ops meets (a union is a common prefix).
 ### 7.2 Reads
 
 A conjunct `col SYMBOL q` of a `WHERE` (an AND-chain conjunct, as for range_ops) is a **host GiST
-bound** when `col` is a bare column of a GiST index key whose type's opclass lists
+bound** when `col` is a bare column of a GiST index key whose selected opclass lists
 `(SYMBOL, right_type)`, the conjunct resolved to that host operator with `col` as its left operand
 uncast, and `q` is a constant or parameter as [gin.md §6](gin.md) defines one. The operator
 invoked by the query must be **strict and non-volatile**, including when a commutator supplies
@@ -1107,12 +1109,26 @@ for the host routines (§10). The estimator gives a host GiST bound the `matchin
 CREATE INDEX ON hosts USING gist (addr inet_ops)
 ```
 
-An opclass name is accepted only when it names the default opclass the key already gets: a host
-type's registered opclass name for `gist`. Any other name — including a built-in opclass name,
-whose acceptance is a follow-on — is `42704` *operator class "x" does not exist for access method
-"gist"*. The name is not persisted (it changes nothing), and `jed_indexes` and the CLI dump omit
-it. (PostgreSQL's `inet` has no *default* GiST opclass, so a PostgreSQL index needs the name; jed
-accepts it with or without.) For `gin`, a host type's registered GIN opclass name (§7.4).
+Each GiST column key selects its type's default when the name is omitted, or the registered
+class of that name. This includes the backing keys of `EXCLUDE USING gist (col class WITH op)`,
+where the selected class must list the operator (§7.2). An unknown name, including a built-in
+opclass name, is `42704`. For `gin` only the type's single registered class (§7.4) is accepted.
+PostgreSQL's `inet` requires the GiST class name. jed's example makes `inet_ops` the default.
+
+The selection belongs to the **key position**. Even two uses of the same column in an index
+can select different classes. Leaf encoding, union, search, maintenance, integrity checks and
+rebuilds use that key's routines. The existing v86 dependency list records the selected name
+for every host-class key, including defaults, in key order. It skips native keys. No additional
+catalog field is stored. `jed_indexes.columns` continues to report column names.
+
+On reopen resolve each recorded name on its column's type, even if the current default has
+changed. An unavailable or stale class disables the index as in §7. `REINDEX` may refresh
+component identities and versions, but requires every recorded name to be available (`42704`
+even for an empty index). For `ALTER COLUMN TYPE`, a class that is the source type's default
+follows the new type's default. A nondefault class requires the same name on the new type
+(`42704` if absent). Check all keys before replacing a dependency list. For an exclusion,
+recheck every host operator even when only a sibling key changed type. A replacement class
+that no longer lists the exclusion operator fails with `42809`.
 
 ### 7.4 GIN operator classes
 
@@ -1409,7 +1425,7 @@ ties (`42725`) while a family slot admits neither cast (`42883`; arg-coercion.md
 `^ (ord64, ord64)` (a ranked symbol with no built-in meaning), both via `ord_distance` — a symbol jed has no built-in for ([grammar.md §4](grammar.md);
 corpus `types/host_generic_operator_jed.test`).
 
-**An integer-class GiST opclass** ([builtin-registration.md](builtin-registration.md) §7 step 7c),
+**Integer-class GiST opclasses** ([builtin-registration.md](builtin-registration.md) §7 step 7c),
 registered last, after the ordered-set aggregates: the type `band64` (class `int64`, `ord64`'s text
 form), the function `band64(i64)` → `band64`, `band_has(band64, i64)` → `boolean` (`floor(v / 10) =
 q`), the assignment cast `i64 → band64` (via `band64`), the operator `~= (band64, i64)` via
@@ -1420,6 +1436,11 @@ bytes twice (`[v, v]`), `union` the bytewise least first half and greatest secon
 `band_or_null`, which also accepts either operand being NULL. The volatile operator
 `~% (i64, band64)` via `band_volatile` commutes to `~=`. Neither qualifies for a probe
 (`query/host_gist_operator_safety_jed.test`).
+
+The default `band_ops` also supports equality. The additional `band_eq_ops` supports only
+equality. Its leaf is `0x01` followed by the eight key bytes, and its union is always `0x00`.
+The consistent test admits every interior bound and tests the exact key at a leaf.
+The distinct encodings exercise per-key selection in `types/host_named_gist_opclass_jed.test`.
 
 Two `varbytes` types exercise §2.3's kinds:
 

@@ -5176,7 +5176,7 @@ pub(crate) fn build_gist_bound_for_index(
     }
     let columns = &rel.table.columns;
     let mut comps = Vec::with_capacity(idx.keys.len());
-    for key in &idx.keys {
+    for (key, name) in idx.keys.iter().zip(idx.gist_key_names(columns)) {
         let ci = key.as_column()?;
         let col_global = rel.offset + ci;
         let col_ty = &columns[ci].ty;
@@ -5188,7 +5188,7 @@ pub(crate) fn build_gist_bound_for_index(
             if e.unavailable.is_some() {
                 return None;
             }
-            let g = e.gist.clone()?;
+            let g = e.gist_named(name)?.clone();
             let (_, sym) = gist_host_match(Some(filter), col_global, &g)?;
             let sym = sym.to_string();
             comps.push(GistComp {
@@ -5792,6 +5792,8 @@ pub(crate) struct ResolvedIndex {
     pub unique: bool,
     pub kind: IndexKind,
     pub keys: Vec<ResolvedKey>,
+    /// Selected bound codecs, one per GiST key (empty for other methods).
+    pub gist_ops: Vec<crate::gist::GistOpclass>,
     /// Each key element's sort order (indexes.md §11), parallel to `keys` (always full length here):
     /// the entry slot of element `i` is the encoding.md §2.16 ordered slot under `orders[i]`.
     pub orders: Vec<KeyOrder>,
@@ -5964,7 +5966,13 @@ pub(crate) fn index_entry_keys(
             storage_key,
             row,
         )?,
-        IndexKind::Gist => gist_entries(columns, &rindex.column_ordinals(), storage_key, row)?,
+        IndexKind::Gist => gist_entries(
+            columns,
+            &rindex.column_ordinals(),
+            &rindex.gist_ops,
+            storage_key,
+            row,
+        )?,
     })
 }
 
@@ -5978,6 +5986,7 @@ pub(crate) fn index_entry_keys_columns(
     col_types: &[ColType],
     colls: &[Option<std::sync::Arc<Collation>>],
     def: &IndexDef,
+    gist_ops: &[crate::gist::GistOpclass],
     storage_key: &[u8],
     row: &Row,
 ) -> Result<Vec<Vec<u8>>> {
@@ -6001,7 +6010,7 @@ pub(crate) fn index_entry_keys_columns(
             vec![out]
         }
         IndexKind::Gin => gin_entries(columns, col_types, &cols, storage_key, row)?,
-        IndexKind::Gist => gist_entries(columns, &cols, storage_key, row)?,
+        IndexKind::Gist => gist_entries(columns, &cols, gist_ops, storage_key, row)?,
     })
 }
 
@@ -6015,6 +6024,7 @@ pub(crate) fn index_entry_keys_columns(
 pub(crate) fn gist_entries(
     columns: &[Column],
     cols: &[usize],
+    gist_ops: &[crate::gist::GistOpclass],
     storage_key: &[u8],
     row: &Row,
 ) -> Result<Vec<Vec<u8>>> {
@@ -6026,7 +6036,7 @@ pub(crate) fn gist_entries(
     // Pre-encode scalar key bytes (and host leaf bounds) so the borrowed `GistLeafComp::Scalar(&[u8])`
     // outlives the build.
     let mut scalar_keys: Vec<Vec<u8>> = Vec::new();
-    for (&ci, v) in cols.iter().zip(&vals) {
+    for ((&ci, v), op) in cols.iter().zip(&vals).zip(gist_ops) {
         let col = &columns[ci];
         if matches!(**v, Value::Null) {
             return Ok(Vec::new()); // any NULL excluded column → row not indexed (NULL rule)
@@ -6035,9 +6045,12 @@ pub(crate) fn gist_entries(
             && !h.gist_scalar()
         {
             // A host opclass: the row body's leaf key (host-types.md §7.1).
-            let Some(g) = h.entry.as_ref().and_then(|e| e.gist.clone()) else {
-                return Err(crate::host_type::missing_gist_err(h));
+            let crate::gist::GistOpclass::Host(g) = op else {
+                unreachable!("host GiST column has a host codec")
             };
+            if !g.usable() {
+                return Err(crate::host_type::missing_gist_err(h));
+            }
             // A bytes-class type's routines see its stored body, an integer- or bool-class type's
             // its class's key bytes (the order-preserving key image a B-tree keys it by —
             // builtin-registration.md §7 step 7c).

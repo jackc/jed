@@ -1,0 +1,258 @@
+# Named GiST classes (host-types.md §7.3). The layouts extension supplies two incompatible
+# encodings for band64. Only the default supports ~=. The disk pass reopens before each record.
+# requires: host.types, host.operators, host.gist_opclass, host.named_gist_opclass, host.int_gist_opclass, host.gist_exclude, ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_multicolumn_index, ddl.gist_scalar_index, ddl.gist_partial_index, ddl.exclusion_constraint, ddl.alter_table, ddl.reindex, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.set_returning, query.explain, query.gist_scan, query.where_eq, query.order_by, query.logical_connectives, types.i32, types.i64, types.boolean, types.domain, cast.explicit, cast.string_literal
+# load-extension: layouts
+
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY, v band64, k i32, active boolean)
+
+statement ok
+INSERT INTO b SELECT i, band64(i), i % 3, true FROM generate_series(1,300) s(i)
+
+statement error 42704
+CREATE INDEX wrong_type ON b USING gist (k band_eq_ops)
+
+statement error 42704
+CREATE INDEX wrong_method ON b (v band_eq_ops)
+
+statement error 42704
+CREATE INDEX unknown_class ON b USING gist (v no_such_ops)
+
+statement ok
+CREATE INDEX eq_idx ON b USING gist (v band_eq_ops)
+
+query ITTII nosort
+EXPLAIN SELECT id FROM b WHERE v = '#12'::band64
+----
+0
+Filter
+conjuncts=1
+2
+109
+1
+Scan b
+GiST bound: using eq_idx; touched=2
+3
+104
+
+# The default class would support this operator. The selected class cannot.
+query ITTII nosort
+EXPLAIN SELECT id FROM b WHERE v ~= 1
+----
+0
+Filter
+conjuncts=1
+100
+701
+1
+Scan b
+Full scan; touched=2
+300
+301
+
+query I nosort
+SELECT id FROM b WHERE '#12'::band64 = v
+----
+12
+
+# Two indexes on the same column use independent classes.
+statement ok
+CREATE INDEX other_idx ON b USING gist (v)
+
+query ITTII nosort
+EXPLAIN SELECT id FROM b WHERE v ~= 1
+----
+0
+Filter
+conjuncts=1
+3
+110
+1
+Scan b
+GiST bound: using other_idx; touched=2
+3
+104
+
+statement ok
+UPDATE b SET v = '#12' WHERE id = 101
+
+statement ok
+DELETE FROM b WHERE id = 12
+
+statement ok
+INSERT INTO b VALUES (301, '#12', 2, true), (302, NULL, 2, true)
+
+statement ok
+REINDEX TABLE b
+
+query I nosort
+SELECT id FROM b WHERE v = '#12'::band64 ORDER BY id
+----
+101
+301
+
+query I nosort
+SELECT id FROM b WHERE v ~= 1 ORDER BY id
+----
+10
+11
+13
+14
+15
+16
+17
+18
+19
+101
+301
+
+statement ok
+DROP INDEX eq_idx
+
+statement ok
+DROP INDEX other_idx
+
+# Host dependencies are positional. The scalar between two uses of v consumes no dependency.
+statement ok
+CREATE INDEX mix ON b USING gist (v band_eq_ops, k, v band_ops) WHERE active
+
+query ITTII nosort
+EXPLAIN SELECT id FROM b WHERE v = '#12'::band64 AND k = 2 AND active
+----
+0
+Filter
+conjuncts=3
+1
+41
+1
+Scan b
+GiST bound: using mix; touched=4
+1
+36
+
+statement ok
+UPDATE b SET active = false WHERE id = 101
+
+statement ok
+REINDEX INDEX mix
+
+query I nosort
+SELECT id FROM b WHERE v = '#12'::band64 AND k = 2 AND active
+----
+301
+
+statement error 42704
+ALTER TABLE b ALTER COLUMN v TYPE i64 USING id::i64
+
+query I nosort
+SELECT id FROM b WHERE v = '#12'::band64 AND k = 2 AND active
+----
+301
+
+# The backing index of an exclusion uses the same per-key selection, including after rebuild.
+statement ok
+CREATE TABLE e (id i32 PRIMARY KEY, v band64, CONSTRAINT no_dups EXCLUDE USING gist (v band_eq_ops WITH =))
+
+statement ok
+INSERT INTO e VALUES (1,'#12'), (2,'#13')
+
+statement error 23P01
+INSERT INTO e VALUES (3,'#12')
+
+statement ok
+REINDEX INDEX no_dups
+
+statement error 23P01
+UPDATE e SET v = '#12' WHERE id = 2
+
+statement ok
+ALTER TABLE e DROP CONSTRAINT no_dups
+
+statement error 42704
+ALTER TABLE e ADD CONSTRAINT no_dups EXCLUDE USING gist (v no_such_ops WITH =)
+
+statement ok
+ALTER TABLE e ADD CONSTRAINT no_dups EXCLUDE USING gist (v band_eq_ops WITH =)
+
+statement error 23P01
+INSERT INTO e VALUES (4,'#13')
+
+# A domain's erased type determines which dependency belongs to the key.
+statement ok
+CREATE DOMAIN zone AS band64
+
+statement ok
+CREATE TABLE zones (id i32 PRIMARY KEY, v zone)
+
+statement ok
+CREATE INDEX zones_eq ON zones USING gist (v band_eq_ops)
+
+statement ok
+INSERT INTO zones SELECT i, band64(i) FROM generate_series(1,300) s(i)
+
+statement ok
+REINDEX INDEX zones_eq
+
+query I nosort
+SELECT id FROM zones WHERE v = '#12'::band64
+----
+12
+
+query ITTII nosort
+EXPLAIN SELECT id FROM zones WHERE v ~= 1
+----
+0
+Filter
+conjuncts=1
+100
+701
+1
+Scan zones
+Full scan; touched=2
+300
+301
+
+# A constraint added in the same statement as a type change uses the destination type.
+statement ok
+CREATE TABLE x (id i32 PRIMARY KEY, v i64)
+
+statement ok
+ALTER TABLE x ALTER COLUMN v TYPE band64 USING band64(v), ADD CONSTRAINT unique_v EXCLUDE USING gist (v band_eq_ops WITH =)
+
+statement ok
+INSERT INTO x SELECT i, band64(i) FROM generate_series(1,300) s(i)
+
+statement error 23P01
+INSERT INTO x VALUES (301, '#12')
+
+query ITTII nosort
+EXPLAIN SELECT id FROM x WHERE v ~= 1
+----
+0
+Filter
+conjuncts=1
+100
+701
+1
+Scan x
+Full scan; touched=2
+300
+301
+
+# An explicitly written default follows the new type's default.
+statement ok
+CREATE TABLE d (id i32 PRIMARY KEY, v band64)
+
+statement ok
+CREATE INDEX d_g ON d USING gist (v band_ops)
+
+statement ok
+INSERT INTO d VALUES (1,'#12')
+
+statement ok
+ALTER TABLE d ALTER COLUMN v TYPE i64 USING id::i64
+
+query I nosort
+SELECT id FROM d WHERE v = 1
+----
+1

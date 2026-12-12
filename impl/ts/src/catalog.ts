@@ -330,9 +330,10 @@ export type HostOpclassDep = {
 // table's columns) or an expression over the table's columns (`lower(email)`), carrying its persisted
 // canonical text and the re-parsed (unresolved) AST — the write/plan paths re-resolve it against the
 // table per statement, exactly as a CHECK is re-resolved. Only a B-tree index may carry an expression
-// element (GIN/GiST are single column, this slice).
+// element (GIN/GiST take plain column keys).
 export type IndexKey =
-  | { kind: "column"; column: number }
+  // The selected GiST class is restored from this key's v86 dependency on reopen.
+  | { kind: "column"; column: number; gistName?: string }
   // unparsed: the stored text does not parse in this binary (spec/design/unparsable-definitions.md
   // §3.4) — expr is a placeholder; the index is skipped by reads and refuses writes.
   | { kind: "expr"; exprText: string; expr: Expr; unparsed?: true };

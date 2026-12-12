@@ -1761,6 +1761,15 @@ function registerBand(b: EnvironmentBuilder): void {
       );
     },
   });
+  // A deliberately different encoding for the same column. Only leaves narrow the search.
+  b.registerNamedGistOpclass("band64", {
+    name: "band_eq_ops",
+    operators: [{ symbol: "=", right: "band64" }],
+    leafKey: (key) => Uint8Array.of(1, ...key),
+    union: () => Uint8Array.of(0),
+    consistent: (bound, _symbol, q) =>
+      bound[0] === 0 || bandKey(bound.subarray(1)) === hostIntArg(q),
+  });
 }
 
 // wordsOf is a wordset body's words: its comma-separated parts, empty parts dropped.

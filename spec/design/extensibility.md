@@ -2112,8 +2112,8 @@ OpClass { identity, access_method, input_type_pattern, strategies (operator → 
           support_routines, semantic_version, default_for_type }
 ```
 
-The first surface can permit **one default opclass per (type, access method)** while keeping the data
-model open to multiple opclasses later. PostgreSQL's durable idea: an access method defines the
+There is **one default opclass per (type, access method)**. Host GiST also accepts additional
+classes selected by name per key ([host-types.md §7.3](host-types.md)). An access method defines the
 required *support roles*, and an opclass binds a type's routines + operator→strategy map to them.
 The operators in that map are host operators (§4.2.2): an opclass names a `(symbol, left, right)`
 binding, not a function.

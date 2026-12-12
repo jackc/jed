@@ -8925,6 +8925,19 @@ def decode_catalog(entries)
   end
   tables.each do |t|
     t[:columns] = t[:columns].map(&erase)
+    # Each host-class key consumes one dependency in key order, even when two
+    # keys use the same column. Only the host knows which class names it offers.
+    t[:indexes].each do |ix|
+      next unless ix[:kind] == "gist"
+
+      types_by_key = ix[:cols].filter_map do |ci|
+        host = t[:columns].fetch(ci)[:host]
+        host[:name] if host && host[:gist]
+      end
+      unless ix[:opclass_deps].map { |d| d[:type][:name] } == types_by_key
+        raise "GiST index #{ix[:name]} has mismatched host opclass dependencies"
+      end
+    end
   end
   stats_entries.each do |buf|
     pos = decode_statistics_entry(buf, 0, tables, statistics, expected)

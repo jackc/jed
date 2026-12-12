@@ -1,7 +1,7 @@
 // inet-extension.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
 import type { EnvironmentBuilder } from 'jed-ts/browser/worker';
-import { registerInet } from 'jed-ts/hostext/inet';
+import { INET_COMPONENT_ID, registerInet } from 'jed-ts/hostext/inet';
 
 export function configure(builder: EnvironmentBuilder): void {
   // registerInet adds PostgreSQL's inet and cidr as HOST TYPES: each is a text input and output
@@ -10,6 +10,24 @@ export function configure(builder: EnvironmentBuilder): void {
   // host-type API (registerType, registerFunction, registerCast, registerOperator,
   // registerGistOpclass), so it doubles as a template for your own types.
   registerInet(builder);
+  // Add an equality class in the type owner's component. Each leaf holds
+  // the address body. A subtree keeps the common prefix of its addresses.
+  builder.component(INET_COMPONENT_ID, (b) => {
+    b.registerNamedGistOpclass('inet', {
+      name: 'gateway_eq_ops',
+      operators: [{ symbol: '=', right: 'inet' }],
+      union(a, b) {
+        let i = 0;
+        while (i < a.length && i < b.length && a[i] === b[i]) i++;
+        return a.slice(0, i);
+      },
+      consistent(bound, _, query) {
+        if (query.kind !== 'host' || !query.body) return false;
+        const body = query.body;
+        return bound.every((byte, i) => body[i] === byte);
+      }
+    });
+  });
 }
 
 // In a separate Node application module:
@@ -23,9 +41,9 @@ export function configure(builder: EnvironmentBuilder): void {
 //   (3, '10.1.2.0/24', '10.1.2.1'),
 //   (4, '0.0.0.0/0', '192.168.0.1')`);
 //
-// // A GiST index over the host type: the opclass name is optional in jed (inet_ops is the type's
-// // registered opclass) and accepted for PostgreSQL compatibility.
+// // inet_ops is the default. Select the equality class explicitly for gateway.
 // await db.run('CREATE INDEX route_net ON route USING gist (net inet_ops)');
+// await db.run('CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)');
 //
 // // Longest-prefix match: the routes whose network contains the address, most specific first.
 // // `net >>= $1` is a host operator; the index bounds the scan. A host value reads as its text.

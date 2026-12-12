@@ -675,9 +675,9 @@ export class HostTypeEntry {
   readonly version: number;
   readonly input: HostTypeInput | null;
   readonly output: HostTypeOutput | null;
-  // The type's GiST opclass, or null. Set by registerGistOpclass on the builder's own entry; build()
-  // copies entries, so an Environment built earlier never sees it.
+  // One default GiST class and optionally additional classes selected explicitly by name.
   gist: HostGistEntry | null;
+  namedGist?: Map<string, HostGistEntry>;
   // The type's own GIN opclass (builtin-registration.md §7 step 7e), or null; set like gist.
   gin: HostGinEntry | null = null;
   // The reason the type cannot be used ("" for a registered type).
@@ -1133,11 +1133,17 @@ export class HostTypeEntry {
     return this.typmodPacking === null ? -1 : this.typmodPacking.pack(tm);
   }
 
-  // clone copies the registration (the GiST opclass is re-pointed by the caller).
+  gistClass(name?: string): HostGistEntry | null {
+    if (!name || name === this.gist?.name) return this.gist;
+    return this.namedGist?.get(name) ?? null;
+  }
+
+  // clone copies the registration (the opclasses are re-pointed by the caller).
   clone(): HostTypeEntry {
     const c = this.cloneEntry();
     c.component = this.component;
     c.gin = this.gin;
+    if (this.namedGist) c.namedGist = new Map(this.namedGist);
     return c;
   }
 
@@ -3574,15 +3580,13 @@ function parseHostClass(name: string, cls: unknown): HostLayout {
   );
 }
 
-// registerHostGistOpclass gives a registered host type its GiST operator class (host-types.md §7), in
-// the component scope: 42704 for an unknown type, 42501 for a type another component (or jed)
-// registered, 42710 when the type already has one, 42602 for an empty name, 22023 for
-// a missing union or consistent, and 42883 for an operator that is not a registered host operator.
+// Default and additional GiST classes share ownership, layout and operator checks (host-types.md §7).
 export function registerHostGistOpclass(
   reg: HostRegistration,
   scope: string,
   typeName: string,
   op: HostGistOpclassSpec,
+  named = false,
 ): void {
   const e = findHostType(reg.types, typeName);
   if (e === null) {
@@ -3594,7 +3598,10 @@ export function registerHostGistOpclass(
     // a type it registered.
     throw engineError("insufficient_privilege", `must be owner of type ${typeName}`);
   }
-  if (e.gist !== null) {
+  if (named && e.gist === null) {
+    throw engineError("undefined_object", "register the default GiST operator class first");
+  }
+  if ((!named && e.gist !== null) || (op.name && e.gistClass(op.name) !== null)) {
     throw engineError(
       "duplicate_object",
       `type ${JSON.stringify(typeName)} already has a GiST operator class`,
@@ -3651,7 +3658,7 @@ export function registerHostGistOpclass(
     }
     ops.push({ symbol: o.symbol, right });
   }
-  e.gist = new HostGistEntry(
+  const entry = new HostGistEntry(
     op.name,
     ops,
     op.leafKey ?? null,
@@ -3660,6 +3667,10 @@ export function registerHostGistOpclass(
     op.componentId !== undefined && op.componentId !== "" ? op.componentId : e.componentId,
     op.version !== undefined && op.version !== 0 ? op.version : e.version,
   );
+  if (named) {
+    e.namedGist ??= new Map();
+    e.namedGist.set(entry.name, entry);
+  } else e.gist = entry;
 }
 
 // registerHostGinOpclass gives a registered host type that is not an array a GIN operator class of
@@ -4192,6 +4203,16 @@ export function copyRegistration(
     remap.set(e, c);
     types.push(c);
   }
+  const remapGist = (g: HostGistEntry) =>
+    new HostGistEntry(
+      g.name,
+      g.ops.map((op) => ({ symbol: op.symbol, right: remapSig(op.right, remap) })),
+      g.leafKey,
+      g.union,
+      g.consistent,
+      g.componentId,
+      g.version,
+    );
   for (const c of types) {
     if (c.gin !== null) {
       const g = c.gin;
@@ -4204,18 +4225,8 @@ export function copyRegistration(
         g.version,
       );
     }
-    if (c.gist !== null) {
-      const g = c.gist;
-      c.gist = new HostGistEntry(
-        g.name,
-        g.ops.map((op) => ({ symbol: op.symbol, right: remapSig(op.right, remap) })),
-        g.leafKey,
-        g.union,
-        g.consistent,
-        g.componentId,
-        g.version,
-      );
-    }
+    if (c.gist !== null) c.gist = remapGist(c.gist);
+    if (c.namedGist) for (const [name, g] of c.namedGist) c.namedGist.set(name, remapGist(g));
   }
   return {
     types,

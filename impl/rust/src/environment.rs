@@ -285,7 +285,20 @@ impl EnvironmentBuilder {
         type_name: &str,
         op: crate::host_type::HostGistOpclass,
     ) -> Result<Self> {
-        Arc::make_mut(&mut self.contents.functions).register_gist_opclass(type_name, op)?;
+        Arc::make_mut(&mut self.contents.functions).register_gist_opclass(type_name, op, false)?;
+        Ok(self)
+    }
+
+    /// Add an explicitly selectable GiST class for `USING gist (column class_name)`.
+    /// The same ownership and operator checks as [`Self::register_gist_opclass`] apply.
+    /// The default must already be registered (`42704`) and names must be unique per
+    /// type (`42710`), including the default's name.
+    pub fn register_named_gist_opclass(
+        mut self,
+        type_name: &str,
+        op: crate::host_type::HostGistOpclass,
+    ) -> Result<Self> {
+        Arc::make_mut(&mut self.contents.functions).register_gist_opclass(type_name, op, true)?;
         Ok(self)
     }
 

@@ -789,6 +789,7 @@ var supportedCapabilities = []string{
 	"host.types",
 	"host.operators",
 	"host.gist_opclass",
+	"host.named_gist_opclass",
 	"host.key_bounds",
 	"host.constant_folding",
 	// Declared traps / preserves_equality on host code (builtin-registration.md §3.3 item 1).

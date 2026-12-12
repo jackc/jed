@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -606,6 +607,7 @@ type hostTypeEntry struct {
 	classTypmodApply func(c Value, tm int32, explicit bool) (Value, error)
 	classTypmodInput func(text string, tm int32) (Value, error)
 	gist             *hostGistEntry
+	namedGist        []*hostGistEntry
 	// gin is the type's own GIN opclass (builtin-registration.md §7 step 7e), nil when none.
 	gin *hostGinEntry
 	// unavailable is the reason the type cannot be used ("" for a registered type).
@@ -1176,7 +1178,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		selectLiteral: e.selectLiteral, storedValid: e.storedValid, inlineTypmod: e.inlineTypmod,
 		declTypmodIn: e.declTypmodIn, typmodInput: e.typmodInput, clockLiteral: e.clockLiteral,
 		decimalInput: e.decimalInput, decimalOutput: e.decimalOutput, intervalInput: e.intervalInput, intervalOutput: e.intervalOutput,
-		widthOfTypmod: e.widthOfTypmod, gist: e.gist, gin: e.gin, unavailable: e.unavailable, nameOnly: e.nameOnly, isPreloaded: e.isPreloaded,
+		widthOfTypmod: e.widthOfTypmod, gist: e.gist, namedGist: slices.Clone(e.namedGist), gin: e.gin, unavailable: e.unavailable, nameOnly: e.nameOnly, isPreloaded: e.isPreloaded,
 		classInput: e.classInput, classOutput: e.classOutput, classTypmodApply: e.classTypmodApply, classTypmodInput: e.classTypmodInput,
 		scalar: e.scalar, inline: e.inline,
 		outputString: e.outputString, category: e.category, preferred: e.preferred,
@@ -2744,6 +2746,31 @@ func (t *HostType) checkInputForms() error {
 // already has an opclass, 42602 for an empty name, 22023 for a missing Union or Consistent, and
 // 42883 for an operator that is not registered.
 func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOpclass) error {
+	return b.registerGist(typeName, op, false)
+}
+
+// RegisterNamedGistOpclass adds an explicitly selectable GiST class to a type that already
+// has a default. CREATE INDEX selects it with USING gist (column class_name).
+func (b *EnvironmentBuilder) RegisterNamedGistOpclass(typeName string, op *HostGistOpclass) error {
+	return b.registerGist(typeName, op, true)
+}
+
+func (e *hostTypeEntry) gistNamed(name string) *hostGistEntry {
+	if e == nil {
+		return nil
+	}
+	if name == "" || (e.gist != nil && e.gist.name == name) {
+		return e.gist
+	}
+	for _, g := range e.namedGist {
+		if g.name == name {
+			return g
+		}
+	}
+	return nil
+}
+
+func (b *EnvironmentBuilder) registerGist(typeName string, op *HostGistOpclass, named bool) error {
 	e := b.hostType(typeName)
 	if e == nil {
 		return newError(UndefinedObject, fmt.Sprintf("type %q does not exist", typeName))
@@ -2754,7 +2781,13 @@ func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOp
 		// only to a type it registered.
 		return newError(InsufficientPrivilege, fmt.Sprintf("must be owner of type %s", typeName))
 	}
-	if e.gist != nil {
+	if op == nil {
+		return newError(InvalidParameterValue, "nil GiST operator class")
+	}
+	if named && e.gist == nil {
+		return newError(UndefinedObject, "register the default GiST operator class first")
+	}
+	if (!named && e.gist != nil) || (op.Name != "" && e.gistNamed(op.Name) != nil) {
 		return newError(DuplicateObject, fmt.Sprintf("type %q already has a GiST operator class", typeName))
 	}
 	if e.classRule != nil {
@@ -2773,7 +2806,11 @@ func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOp
 	}
 	// The builder owns its entries; Build copies them, so an Environment built earlier never sees
 	// this change.
-	e.gist = g
+	if named {
+		e.namedGist = append(e.namedGist, g)
+	} else {
+		e.gist = g
+	}
 	b.noteComponent()
 	return nil
 }
@@ -3633,10 +3670,13 @@ func gistOpclassDeps(columns []catColumn, def *indexDef) []hostOpclassDep {
 			continue
 		}
 		ty := columns[ci].Type
-		if !ty.hostPath() || ty.Host.gistScalar() || ty.Host.entry == nil || !ty.Host.entry.gist.usable() {
+		if !ty.hostPath() || ty.Host.gistScalar() || ty.Host.entry == nil {
 			continue
 		}
-		g := ty.Host.entry.gist
+		g := ty.Host.entry.gistNamed(k.GistName)
+		if !g.usable() {
+			continue
+		}
 		deps = append(deps, hostOpclassDep{Type: hostSig(ty.Host.entry), Opclass: g.name, ComponentID: g.componentID, Version: g.version})
 	}
 	return deps
@@ -3688,10 +3728,8 @@ func verifyOpclassDeps(table *catTable, def *indexDef) error {
 	return nil
 }
 
-// opclassIsDefault reports whether a CREATE INDEX key's written opclass name is the default opclass
-// the key already gets: only a host type's registered GiST opclass is accepted this slice
-// (host-types.md §7.3). ci < 0 (an unknown column) answers false; the column error is raised later.
-func opclassIsDefault(kind indexKind, columns []catColumn, ci int, name string) bool {
+// hasIndexOpclass checks an explicit name on a CREATE INDEX or EXCLUDE key (§7.3).
+func hasIndexOpclass(kind indexKind, columns []catColumn, ci int, name string) bool {
 	if kind == indexGin && ci >= 0 {
 		// A host type's own GIN opclass (builtin-registration.md §7 step 7e).
 		h := columns[ci].Type.Host
@@ -3701,5 +3739,5 @@ func opclassIsDefault(kind indexKind, columns []catColumn, ci int, name string) 
 		return false
 	}
 	h := columns[ci].Type.Host
-	return h != nil && h.entry != nil && h.entry.gist != nil && h.entry.gist.name == name
+	return h != nil && columns[ci].Type.hostPath() && h.entry.gistNamed(name).usable()
 }

@@ -161,8 +161,8 @@
 #              extension's series(a, b) and pairs(n); both forms must return the by-construction rows.
 #   gist_host — a GiST index over the HOST type inet (inet_ops, host-types.md §7) bounds `addr OP Q`
 #              for << <<= >> >>= &&, and the commuted `Q OP' addr` through OP''s declared commutator;
-#              `Q OP' (addr + 0)` full-scans. Mixed IPv4/IPv6
-#              rows with varied masks and a NULL; expected ids are computed by construction.
+#              `Q OP' (addr + 0)` full-scans. On band64, compare = and ~= before indexing, with
+#              the named equality-only class, then with both the named and default classes.
 #   host_key — an inet PRIMARY KEY, secondary B-tree index and composite-PK member seek as a bytea
 #              key does (indexes.md §5.1): `k = c`, ranges, BETWEEN, IN, `= ANY (ARRAY[…])`, a
 #              composite tuple set and an index-nested-loop join; the same predicates over `k + 0`
@@ -744,9 +744,9 @@ GIST_MULTICOL_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_index ddl.gist_
                        func.range_constructors func.range_operators].freeze
 HOST_SRF_STREAM_REQ = %w[host.types host.set_returning query.select query.where_eq query.order_by
                          query.limit query.offset expr.arithmetic types.i64 types.text].freeze
-GIST_HOST_REQ = %w[host.types host.operators host.gist_opclass ddl.create_table ddl.primary_key
-                   ddl.gist_index query.gist_scan dml.insert dml.insert_multi_row query.select
-                   query.order_by types.i32].freeze
+GIST_HOST_REQ = %w[host.types host.operators host.gist_opclass host.int_gist_opclass host.named_gist_opclass
+                   ddl.create_table ddl.primary_key ddl.gist_index query.gist_scan dml.insert dml.insert_multi_row
+                   query.select query.order_by query.where_eq types.i32 types.i64 cast.explicit cast.string_literal].freeze
 HOST_KEY_REQ = %w[host.types host.operators host.key_bounds ddl.create_table ddl.primary_key
                   ddl.composite_primary_key ddl.secondary_index dml.insert dml.insert_multi_row
                   dml.insert_select dml.update dml.delete query.select query.where_eq
@@ -4268,7 +4268,7 @@ end
 # --- scenario: GiST over a host type (host-types.md §7) --------------------------------------------
 # inet_ops lists << <<= >> >>= && with the indexed column on the left; the host's consistent routine
 # descends by the bound `family ‖ bits ‖ prefix`. The commuted spelling (`Q >> addr` for `addr << Q`)
-# is the same predicate and is not GiST-matched, so it full-scans. Expected ids come from the inet
+# uses the same bound, while `Q >> (addr + 0)` full-scans. Expected ids come from the inet
 # rules: a <<= b iff same family, masklen(a) >= masklen(b) and a's first masklen(b) bits equal b's;
 # && iff either contains the other. A NULL addr matches nothing.
 def gen_gist_host(seed)
@@ -4309,8 +4309,8 @@ def gen_gist_host(seed)
   }
   commute = { "<<" => ">>", "<<=" => ">>=", ">>" => "<<", ">>=" => "<<=", "&&" => "&&" }
 
-  out = header(seed, GIST_HOST_REQ, "GiST over a host type (addr OP Q and the commuted spelling via inet_ops vs a full scan)")
-  out.insert(-2, "# load-extension: inet")
+  out = header(seed, GIST_HOST_REQ, "GiST over host types (inet_ops and named band64 classes vs a full scan)")
+  out.insert(-2, "# load-extension: inet", "# load-extension: layouts")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, addr inet)")
   stmt(out, "INSERT INTO t VALUES #{rows.map { |id, v| "(#{id}, #{v ? "'#{text.call(v)}'" : 'NULL'})" }.join(', ')}")
   stmt(out, "CREATE INDEX t_addr_gist ON t USING gist (addr inet_ops)")
@@ -4327,6 +4327,20 @@ def gen_gist_host(seed)
       out << "# full scan (addr + 0 names no column) — MUST match"
       q(out, "I", "SELECT id FROM t WHERE #{lit} #{commute[op]} (addr + 0) ORDER BY id", exp)
     end
+  end
+
+  # Same column, incompatible key encodings. Only the default class can bound ~=.
+  bands = (1..300).map { |id| [id, id == null_id ? nil : rng.rand(0..99)] }
+  key = bands.filter_map(&:last).sample(random: rng)
+  stmt(out, "CREATE TABLE b (id i32 PRIMARY KEY, v band64)")
+  stmt(out, "INSERT INTO b VALUES #{bands.map { |id, v| "(#{id}, #{v ? "'##{v}'" : 'NULL'})" }.join(', ')}")
+  probes = {
+    "v = '##{key}'::band64" => bands.filter_map { |id, v| id.to_s if v == key },
+    "v ~= #{key / 10}" => bands.filter_map { |id, v| id.to_s if v && v / 10 == key / 10 },
+  }
+  [nil, "band_eq_ops", "band_ops"].each do |opclass|
+    stmt(out, "CREATE INDEX b_#{opclass} ON b USING gist (v #{opclass})") if opclass
+    probes.each { |pred, exp| q(out, "I", "SELECT id FROM b WHERE #{pred} ORDER BY id", exp) }
   end
 
   out.join("\n") + "\n"

@@ -622,6 +622,14 @@ export class EnvironmentBuilder {
     return this;
   }
 
+  // Add a GiST class selected by name in CREATE INDEX or EXCLUDE. The owner must register
+  // the default first (42704). Class names are unique per type (42710).
+  registerNamedGistOpclass(typeName: string, spec: HostGistOpclassSpec): this {
+    registerHostGistOpclass(this.contents.hosts, this.scope, typeName, spec, true);
+    this.noteComponent();
+    return this;
+  }
+
   // registerGinOpclass gives a registered host type that is not an array a GIN operator class of its
   // own (builtin-registration.md §7 step 7e; host-types.md §7.4), in the component that registered
   // the type. The type must be of a bytes, integer or bool class (0A000), as for a GiST opclass; each

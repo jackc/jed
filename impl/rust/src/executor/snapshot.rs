@@ -745,12 +745,21 @@ impl Snapshot {
                             .to_string(),
                     ));
                 }
+                let gist_ops = crate::gist::disk::gist_ops(&table, def);
                 let mut ekeys: Vec<(Vec<u8>, usize)> = Vec::new();
                 for (k, row) in &entries {
                     ekeys.extend(
-                        index_entry_keys_columns(&table.columns, &col_types, &colls, def, k, row)?
-                            .into_iter()
-                            .map(|ek| (ek, k.len())),
+                        index_entry_keys_columns(
+                            &table.columns,
+                            &col_types,
+                            &colls,
+                            def,
+                            &gist_ops,
+                            k,
+                            row,
+                        )?
+                        .into_iter()
+                        .map(|ek| (ek, k.len())),
                     );
                 }
                 ekeys.sort_unstable();

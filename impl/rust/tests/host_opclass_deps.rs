@@ -150,6 +150,117 @@ fn full_check(db: &Database) -> jed::IntegrityReport {
 
 const BAND_QUERY: &str = "SELECT id FROM b WHERE v ~= 1 ORDER BY id";
 
+fn equality_class(name: &str, version: u32) -> HostGistOpclass {
+    HostGistOpclass {
+        name: name.to_string(),
+        component_id: String::new(),
+        version,
+        operators: vec![HostGistOperator {
+            symbol: "=".into(),
+            right: "band".into(),
+        }],
+        leaf_key: Some(Arc::new(move |k| [&[version as u8][..], k].concat())),
+        union: Some(Arc::new(|_, _| vec![0])),
+        consistent: Some(Arc::new(move |k, _, _| {
+            assert!(k == [0] || k[0] == version as u8);
+            true
+        })),
+    }
+}
+
+#[test]
+fn named_class_registration() {
+    let code = |result: jed::Result<jed::EnvironmentBuilder>| result.err().unwrap().code();
+    let b = Environment::builder()
+        .register_type(HostType::new_bool(
+            "band",
+            BAND_COMPONENT,
+            |s| Ok(s == "yes"),
+            |v| v.to_string(),
+        ))
+        .unwrap();
+    let register = |b: jed::EnvironmentBuilder| {
+        b.register_named_gist_opclass("band", equality_class("eq_ops", 1))
+    };
+    assert_eq!(code(register(b.clone())), "42704");
+    let b = b
+        .register_gist_opclass("band", equality_class("default_ops", 1))
+        .unwrap();
+    assert_eq!(
+        code(
+            b.clone()
+                .register_named_gist_opclass("band", equality_class("default_ops", 1))
+        ),
+        "42710"
+    );
+    assert_eq!(code(b.clone().component("other", register)), "42501");
+    let b = register(b).unwrap().build().to_builder();
+    assert_eq!(code(register(b)), "42710");
+}
+
+#[test]
+fn named_class_reopen_and_reindex() {
+    let path = tmp("opclass_named.jed");
+    let base = band_env("band_ops", "", 1);
+    let env = |version| {
+        base.to_builder()
+            .register_named_gist_opclass("band", equality_class("eq_ops", version))
+            .unwrap()
+            .build()
+    };
+    create_file(
+        &path,
+        env(1),
+        &[
+            "CREATE TABLE b (id i64 PRIMARY KEY, v band)",
+            "CREATE INDEX b_v ON b USING gist (v eq_ops)",
+            "INSERT INTO b SELECT i, i::text::band FROM generate_series(1,300) AS s(i)",
+            "CREATE TABLE t (id i64 PRIMARY KEY, v band, n i32)",
+            "CREATE INDEX mix ON t USING gist (v, n, v eq_ops)",
+            "CREATE TABLE e (id i64 PRIMARY KEY, v band, n i32, CONSTRAINT ex EXCLUDE USING gist (v eq_ops WITH =, n WITH =))",
+        ],
+    );
+    let sql = "SELECT id FROM b WHERE v = '12'::band";
+    let mut db = open_file(&path, base.clone());
+    assert!(!band_plan(&mut db, sql).contains("GiST"));
+    assert_eq!(ints(&mut db, sql), [12]);
+    want_host_code(&mut db, "DELETE FROM b WHERE id = 12", "XX002");
+    want_host_code(&mut db, "REINDEX INDEX mix", "42704");
+    want_host_code(&mut db, "ALTER TABLE t ALTER COLUMN n TYPE i64", "42704");
+    drop(db);
+
+    let mut db = open_file(&path, env(2));
+    assert!(!band_plan(&mut db, sql).contains("GiST"));
+    want_host_code(&mut db, "INSERT INTO b VALUES (301, '1')", "XX002");
+    assert!(full_check(&db).skipped.iter().any(|s| s.object == "b_v"));
+    want_host_ok(&mut db, "REINDEX INDEX b_v");
+    want_host_ok(&mut db, "REINDEX INDEX mix");
+    want_host_ok(&mut db, "REINDEX INDEX ex");
+    drop(db);
+
+    let mut db = open_file(&path, env(2));
+    assert!(band_plan(&mut db, sql).contains("GiST bound: using b_v"));
+    assert_eq!(ints(&mut db, sql), [12]);
+    want_host_ok(&mut db, "INSERT INTO t VALUES (1, '2', 3)");
+    let report = full_check(&db);
+    assert!(report.ok() && report.skipped.is_empty());
+    drop(db);
+
+    let mut removed_operator = equality_class("eq_ops", 3);
+    removed_operator.operators.clear();
+    let mut db = open_file(
+        &path,
+        base.to_builder()
+            .register_named_gist_opclass("band", removed_operator)
+            .unwrap()
+            .build(),
+    );
+    want_host_code(&mut db, "REINDEX INDEX ex", "42809");
+    want_host_code(&mut db, "ALTER TABLE e ALTER COLUMN n TYPE i64", "42809");
+    drop(db);
+    remove_db(&path);
+}
+
 #[test]
 fn host_opclass_deps_reopen_matching() {
     let path = tmp("opclass_match.jed");

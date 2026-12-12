@@ -534,7 +534,7 @@ import {
   hostAssignToScalar,
   hostStoreCast,
   missingGistErr,
-  opclassIsDefault,
+  opclassKnown,
   unavailableHostColumn,
   castTargetType,
   hostCastNode,
@@ -4336,9 +4336,8 @@ export class Engine {
           `column ${el.column} appears twice in exclusion constraint`,
         );
       const ty = table.columns[column]!.type;
-      // A written operator-class name must be the one the column already gets, as in CREATE INDEX
-      // (host-types.md §7.3); PostgreSQL resolves the opclass before the operator.
-      if (el.opclass !== "" && !opclassIsDefault(method, table.columns, column, el.opclass)) {
+      // PostgreSQL resolves the opclass before the operator (host-types.md §7.3).
+      if (el.opclass !== "" && !opclassKnown(method, table.columns, column, el.opclass)) {
         throw engineError(
           "undefined_object",
           `operator class ${JSON.stringify(el.opclass)} does not exist for access method ${JSON.stringify(method)}`,
@@ -4357,7 +4356,7 @@ export class Engine {
       } else if (ty.kind === "host" && ty.layout.gist) {
         // A type with a GiST opclass of its own: any operator the opclass lists that is its own
         // commutator (builtin-registration.md §7 step 7d).
-        const hel = this.hostExclusionElement(ty, el.op);
+        const hel = this.hostExclusionElement(ty, el.op, el.opclass);
         hel.column = column;
         columns.push(column);
         elements.push(hel);
@@ -4371,29 +4370,30 @@ export class Engine {
     return { method, columns, elements };
   }
 
-  // retypeGistDefinitions re-resolves, after ALTER COLUMN … TYPE, each GiST exclusion element over a
-  // retyped column (its operator under the new type: a host opclass's own, or a built-in strategy)
-  // and the host-operator dependencies its backing index records, and re-records the host opclasses
-  // of every GiST index keying a retyped column.
+  // ALTER COLUMN … TYPE refreshes all the opclass dependencies of each affected index.
+  // Recheck every host exclusion operator, even if only another key's type changed.
   private retypeGistDefinitions(table: Table, retypedColumns: boolean[]): void {
     const retyped = (ci: number): boolean => retypedColumns[ci] === true;
     for (const ex of table.exclusions) {
       const def = table.indexes.find((ix) => ix.name === ex.index);
       if (def === undefined || def.kind !== "gist") continue;
-      let changed = false;
-      ex.elements = ex.elements.map((el) => {
-        if (!retyped(el.column)) return el;
-        changed = true;
+      if (!ex.elements.some((el) => retyped(el.column))) continue;
+      ex.elements = ex.elements.map((el, i) => {
+        if (!retyped(el.column) && el.op !== "host") return el;
         const ty = table.columns[el.column]!.type;
         const symbol = exclusionElementSymbol(el);
         if (ty.kind === "host" && ty.layout.gist) {
-          const h = this.hostExclusionElement(ty, symbol);
+          const key = def.keys[i]!;
+          const h = this.hostExclusionElement(
+            ty,
+            symbol,
+            key.kind === "column" ? key.gistName : undefined,
+          );
           h.column = el.column;
           return h;
         }
         return { column: el.column, op: gistExclusionOp(ty, symbol) };
       });
-      if (!changed) continue;
       const hostDeps: HostFuncDep[] = [];
       const timezoneDeps: TimeZoneDeps = { dynamic: false, zones: [] };
       // An exclusion's keys are plain columns, so its predicate's functions and its operators' are
@@ -4423,7 +4423,11 @@ export class Engine {
   // ComputeIndexAttrs order: the operator over (type, type) — a registered host operator, or the
   // type's own `=` (D8) — else 42883; it must be its own commutator, else 42809; and the opclass must
   // list it, else 42809. The element's column is the caller's.
-  hostExclusionElement(ty: Type & { kind: "host" }, operator: string): ExclusionElement {
+  hostExclusionElement(
+    ty: Type & { kind: "host" },
+    operator: string,
+    gistName?: string,
+  ): ExclusionElement {
     const e = ty.entry;
     if (e === null) throw engineError("undefined_object", `type ${ty.name} does not exist`);
     if (e.unavailable !== "") throw e.unavailableErr();
@@ -4442,7 +4446,7 @@ export class Engine {
         ).withDetail("Only commutative operators can be used in exclusion constraints.");
       }
     }
-    const g = e.gist;
+    const g = e.gistClass(gistName);
     if (g === null || !g.accelerates(operator, e)) {
       throw engineError(
         "wrong_object_type",
@@ -9554,7 +9558,7 @@ export class Engine {
       if (pos < 0) pos = table.indexes.length;
       const xdef: IndexDef = {
         name,
-        keys: indices.map((c) => ({ kind: "column", column: c })),
+        keys: indices.map((c, i) => indexColumnKey(c, exc.elements[i]!.opclass)),
         // A btree exclusion's index is NOT unique (PostgreSQL's indisunique = false): the
         // constraint, not the index, enforces it (23P01, gist.md §7.2), so it is no FOREIGN KEY
         // target and no ON CONFLICT column-list arbiter.
@@ -9808,7 +9812,7 @@ export class Engine {
     const stale = verifyOpclassDeps(table, def);
     if (stale !== null) throw stale;
     const keys: ResolvedKey[] = def.keys.map((k) => {
-      if (k.kind === "column") return { kind: "column", column: k.column };
+      if (k.kind === "column") return { ...k };
       const scope = Scope.index(this, table);
       const { node, type } = resolve(
         scope,
@@ -11862,7 +11866,7 @@ export class Engine {
               }
               const xdef: IndexDef = {
                 name,
-                keys: cols.map((column) => ({ kind: "column", column })),
+                keys: cols.map((column, i) => indexColumnKey(column, d.elements[i]!.opclass)),
                 unique: false,
                 kind: method,
                 predicate,
@@ -12402,10 +12406,24 @@ export class Engine {
       // validation (so a later action's 42703 wins) and before any row is rewritten (so a row-level
       // USING error never does): a GIN index needs a GIN operator class, a GiST index a GiST one, an
       // ordered index a key-encodable type. Plain-column keys only.
-      for (const index of table.indexes)
-        for (const k of index.keys)
-          if (k.kind === "column" && typeChangedColumns[k.column])
-            this.checkIndexColumnType(index.kind, table.columns[k.column]!.type);
+      for (const index of table.indexes) {
+        for (const k of index.keys) {
+          if (k.kind !== "column" || !typeChangedColumns[k.column]) continue;
+          this.checkIndexColumnType(index.kind, table.columns[k.column]!.type);
+          // The catalog records every selected name. A former default follows the new
+          // type's default. Explicit alternatives must still exist on the new type.
+          if (k.gistName !== undefined) {
+            const src = columnSources[k.column]!;
+            const prev = src.kind === "original" ? original.columns[src.column]!.type : null;
+            if (prev?.kind === "host" && prev.entry?.gist?.name === k.gistName) delete k.gistName;
+          }
+        }
+        if (
+          index.kind === "gist" &&
+          index.keys.some((k) => k.kind === "column" && typeChangedColumns[k.column])
+        )
+          requireGistClasses(table, index);
+      }
       // A GiST exclusion over a retyped column re-resolves its operators under the new type, as
       // PostgreSQL re-creates the constraint, and a GiST index re-records its host opclasses
       // (builtin-registration.md §7 steps 7c–7d).
@@ -13690,10 +13708,10 @@ export class Engine {
     const timezoneDeps: TimeZoneDeps = { dynamic: false, zones: [] };
     for (let elemI = 0; elemI < ci.keys.length; elemI++) {
       const elem = ci.keys[elemI]!;
-      // A written operator class must be the default one the key already gets (host-types.md §7.3).
+      // Check a written operator class on this key's type (host-types.md §7.3).
       if (elem.opclass !== undefined) {
         const oci = elem.kind === "column" ? columnIndex(table, elem.name) : -1;
-        if (elem.kind === "expr" || !opclassIsDefault(kind, columns, oci, elem.opclass)) {
+        if (elem.kind === "expr" || !opclassKnown(kind, columns, oci, elem.opclass)) {
           if (elem.kind === "expr" || oci >= 0) {
             throw engineError(
               "undefined_object",
@@ -13704,8 +13722,7 @@ export class Engine {
       }
       // An EXPRESSION key element (spec/design/indexes.md §1/§2): resolve it against the table's
       // columns, validate it is immutable + indexable-typed, and store its canonical text (persisted,
-      // format_version 26). Expression keys are B-tree only this slice — GIN/GiST take a single plain
-      // column.
+      // format_version 26). Expression keys are B-tree only. GIN/GiST take plain column keys.
       if (elem.kind === "expr") {
         if (kind !== "btree") {
           throw engineError(
@@ -13742,7 +13759,7 @@ export class Engine {
         }
       }
       // A duplicate column in the list is ALLOWED (PostgreSQL allows it — indexes.md §1).
-      ciKeys.push({ kind: "column", column: idx });
+      ciKeys.push(indexColumnKey(idx, kind === "gist" ? elem.opclass : undefined));
     }
     // GIN has no uniqueness (undefined for an inverted index — spec/design/gin.md §3, 0A000). A
     // multi-column GIN takes up to 32 key columns (PostgreSQL's INDEX_MAX_KEYS, 54011), each with
@@ -13950,8 +13967,17 @@ export class Engine {
     }
     if (old.predicate) this.admitIndexExpr(table, old.predicate.expr, true, hostDeps, timezoneDeps);
     // The backing index of an exclusion also records its host operators' functions (§7 step 7d).
+    if (old.kind === "gist") requireGistClasses(table, old);
     for (const ex of table.exclusions) {
-      if (ex.index === old.name) this.exclusionHostDeps(table, ex.elements, hostDeps);
+      if (ex.index !== old.name) continue;
+      for (const [i, el] of ex.elements.entries()) {
+        if (el.op !== "host") continue;
+        const ty = table.columns[el.column]!.type;
+        const key = old.keys[i]!;
+        if (ty.kind === "host" && key.kind === "column")
+          this.hostExclusionElement(ty, el.symbol!, key.gistName);
+      }
+      this.exclusionHostDeps(table, ex.elements, hostDeps);
     }
     sortHostDeps(hostDeps);
     validateTimezoneDeps(timezoneDeps);
@@ -42343,21 +42369,22 @@ export function buildGistBoundForIndex(
   engine: Engine,
 ): GistBound | null {
   if (idx.kind !== "gist") return null;
-  const cols = indexColumnOrdinals(idx);
-  if (cols === null) return null;
   // A host opclass no longer the one that built the bounds: never read (§7 step 7c).
   if (verifyOpclassDeps(rel.table, idx) !== null) return null;
   const comps: GistComp[] = [];
-  for (const ci of cols) {
+  for (const key of idx.keys) {
+    if (key.kind !== "column") return null;
+    const ci = key.column;
     const colGlobal = rel.offset + ci;
     const colType = rel.table.columns[ci]!.type;
     if (colType.kind === "host" && !layoutGistScalar(colType.layout)) {
       // A host opclass: a `col SYMBOL Q` conjunct over one of its operators.
       const h = typeHostEntry(colType);
-      if (h.gist === null || h.unavailable !== "") return null;
-      const m = gistHostMatch(filter, colGlobal, h.gist);
+      const host = h.gistClass(key.gistName);
+      if (host === null || h.unavailable !== "") return null;
+      const m = gistHostMatch(filter, colGlobal, host);
       if (m === null) return null;
-      comps.push({ strategy: "host", colGlobal, host: h.gist, hostSym: m.symbol });
+      comps.push({ strategy: "host", colGlobal, host, hostSym: m.symbol });
     } else if (colType.kind === "range") {
       const m = gistMatch(filter, colGlobal);
       if (m === null) return null;
@@ -42732,7 +42759,7 @@ export function rexprAvailable(
 // from resolvedToKeyType), and its collation (evaluated against each row, unmetered, to yield the
 // key value). Built once per statement by Engine.resolveIndex from an IndexDef.
 export type ResolvedKey =
-  | { kind: "column"; column: number }
+  | Extract<IndexKey, { kind: "column" }>
   | { kind: "expr"; expr: RExpr; type: Type; coll: Collation | null };
 
 // ResolvedIndex is an index resolved for one statement's maintenance: the def's identity
@@ -42936,7 +42963,7 @@ export function* indexEntryKeysSteps(
       row,
     );
   if (rindex.kind === "gist")
-    return yield* gistEntriesSteps(columns, resolvedIndexColumnOrdinals(rindex), storageKey, row);
+    return yield* gistEntriesSteps(columns, rindex.keys, storageKey, row);
   return [yield* indexEntryKeySteps(colTypes, colls, rindex, storageKey, row, env)];
 }
 
@@ -42964,10 +42991,10 @@ export function* indexEntryKeysColumnsSteps(
   storageKey: Uint8Array,
   row: Row,
 ): Steps<Uint8Array[]> {
+  if (def.kind === "gist") return yield* gistEntriesSteps(columns, def.keys, storageKey, row);
   const cols = indexColumnOrdinals(def);
   if (cols === null) throw new Error("indexEntryKeysColumns called on an expression index");
   if (def.kind === "gin") return yield* ginEntriesSteps(columns, colTypes, cols, storageKey, row);
-  if (def.kind === "gist") return yield* gistEntriesSteps(columns, cols, storageKey, row);
   const parts: Uint8Array[] = [];
   for (let i = 0; i < cols.length; i++) {
     if (shouldCooperate()) yield COOPERATE;
@@ -42982,6 +43009,24 @@ export function* indexEntryKeysColumnsSteps(
   }
   parts.push(storageKey);
   return [concatBytes(parts)];
+}
+
+function indexColumnKey(column: number, gistName?: string): IndexKey {
+  return gistName ? { kind: "column", column, gistName } : { kind: "column", column };
+}
+
+// A rebuild must resolve every class before refreshing the dependencies. Two keys
+// of the same type may have different classes, even on an empty table.
+function requireGistClasses(table: Table, def: IndexDef): void {
+  for (const key of def.keys) {
+    if (key.kind !== "column" || key.gistName === undefined) continue;
+    if (!opclassKnown("gist", table.columns, key.column, key.gistName)) {
+      throw engineError(
+        "undefined_object",
+        `operator class ${JSON.stringify(key.gistName)} for type ${typeCanonicalName(table.columns[key.column]!.type)} does not exist for access method gist`,
+      );
+    }
+  }
 }
 
 // gistOpclassDeps collects a GiST index's host opclass dependencies (builtin-registration.md §7 step
@@ -42999,7 +43044,7 @@ export function gistOpclassDeps(
     const ty = columns[k.column]!.type;
     if (ty.kind !== "host" || layoutGistScalar(ty.layout)) continue;
     const e = typeHostEntry(ty);
-    const g = e.gist;
+    const g = e.gistClass(k.gistName);
     if (e.unavailable !== "" || g === null || !g.usable()) continue;
     deps.push({ type: e, opclass: g.name, componentId: g.componentId, version: g.version });
   }
@@ -43076,11 +43121,11 @@ function hostGistBody(colType: Type, v: Value & { kind: "host" }): Uint8Array {
 // range_ops for a range column (its element subtype as a ColType — the codec/comparator key for the
 // R-tree bounds, §4.1), the scalar `=` opclass otherwise (a fixed-width keyable scalar, the CREATE
 // INDEX gate). Computed consistently in gistEntries, the tree builder, and the serializer.
-export function gistOpclassFor(colType: Type): GistOpclass {
+export function gistOpclassFor(colType: Type, gistName?: string): GistOpclass {
   if (colType.kind === "host" && !layoutGistScalar(colType.layout)) {
     // An unavailable host type keeps its bound codec (u16 len ‖ bytes) through a placeholder opclass
     // with no routines (host-types.md §9).
-    return { scalar: false, host: typeHostEntry(colType).gist ?? MISSING_HOST_GIST };
+    return { scalar: false, host: typeHostEntry(colType).gistClass(gistName) ?? MISSING_HOST_GIST };
   }
   if (colType.kind === "range") {
     return gistRangeOpclass(rangeElemCol(rangeElemOfType(colType.elem)!));
@@ -43092,37 +43137,30 @@ export function gistOpclassFor(colType: Type): GistOpclass {
 // encoding and withhold even its union routine on a copy or integrity walk.
 export function gistIndexOps(table: Table, index: IndexDef): GistOpclass[] {
   const current = opclassDepsCurrent(table.columns, index);
-  return indexColumnOrdinals(index)!.map((ci) => {
-    const op = gistOpclassFor(table.columns[ci]!.type);
+  return index.keys.map((key) => {
+    if (key.kind !== "column") throw new Error("GiST index keys are plain columns");
+    const op = gistOpclassFor(table.columns[key.column]!.type, key.gistName);
     return !current && op.host ? { scalar: false, host: MISSING_HOST_GIST } : op;
   });
 }
 
-// gistEntries builds a GiST index's entry keys for one row (spec/design/gist.md §4.1/§7): exactly one
+// gistEntriesSteps builds a GiST index's entry keys for one row (spec/design/gist.md §4.1/§7): one
 // leaf key, the per-column component bounds concatenated then ‖ storage_key (the GIN term ‖ skey
 // pattern), so all existing index maintenance (insert/update/delete) reuses it unchanged. A
 // single-column GX1/GX2 index has one component; an EXCLUDE backing index one per WITH column. A NULL
 // in ANY indexed column produces no entry (the §7 exclusion NULL rule — a row with a NULL excluded
 // column never conflicts and is left out of the tree). The empty range is a real value and IS indexed.
-export function gistEntries(
+function* gistEntriesSteps(
   columns: Column[],
-  cols: number[],
-  storageKey: Uint8Array,
-  row: Row,
-): Uint8Array[] {
-  return runSync(gistEntriesSteps(columns, cols, storageKey, row));
-}
-
-export function* gistEntriesSteps(
-  columns: Column[],
-  cols: number[],
+  keys: (IndexKey | ResolvedKey)[],
   storageKey: Uint8Array,
   row: Row,
 ): Steps<Uint8Array[]> {
   const inputs: GistLeafInput[] = [];
-  for (const ci of cols) {
+  for (const key of keys) {
     if (shouldCooperate()) yield COOPERATE;
-
+    if (key.kind !== "column") throw new Error("GiST index keys are plain columns");
+    const ci = key.column;
     const colType = columns[ci]!.type;
     const v = yield* residentValueSteps(row[ci]!); // a spilled range (a numrange over huge decimals) may be deferred
     if (v.kind === "null") return []; // any NULL excluded column → row not indexed (NULL rule)
@@ -43130,7 +43168,7 @@ export function* gistEntriesSteps(
       // A host opclass: the leafKey of the row's body, or of an integer- or bool-class value's key
       // bytes (host-types.md §7.1; builtin-registration.md §7 step 7c).
       const h = typeHostEntry(colType);
-      const g = h.gist;
+      const g = h.gistClass(key.gistName);
       if (g === null || v.kind !== "host") throw missingGistErr(h);
       const hb = g.leafBound(hostGistBody(colType, v));
       if (hb.length > MAX_HOST_GIST_BOUND) {

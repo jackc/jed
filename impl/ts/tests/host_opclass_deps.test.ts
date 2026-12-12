@@ -17,6 +17,7 @@ import {
   type Database,
   EngineError,
   Environment,
+  type HostGistOpclassSpec,
   openDatabase,
 } from "../src/lib.ts";
 import { boolValue, render, type Value } from "../src/value.ts";
@@ -188,6 +189,7 @@ for (const [name, env] of [
       wantCode(db, "INSERT INTO b VALUES (4, '15')", "XX002");
       wantCode(db, "UPDATE b SET v = '16' WHERE id = 1", "XX002");
       wantCode(db, "DELETE FROM b WHERE id = 1", "XX002");
+      if (name === "name") wantCode(db, "REINDEX INDEX b_v", "42704");
       const r = db.integrityCheck("main", { level: "full" });
       assert.ok(
         r.skipped.some((s) => s.object === "b_v" && s.reason === "missing_host_type"),
@@ -215,6 +217,106 @@ test("REINDEX re-records an index's opclass dependencies", () => {
   db = openFile(path, bandEnv("band_ops"));
   try {
     wantCode(db, "INSERT INTO b VALUES (6, '1')", "XX002");
+  } finally {
+    db.close();
+  }
+});
+
+function equalityClass(version = 1): HostGistOpclassSpec {
+  return {
+    name: "band_eq",
+    version,
+    operators: [{ symbol: "=", right: "band" }],
+    leafKey: (key) => Uint8Array.of(version, ...key),
+    union: (a, b) => {
+      assert.equal(a[0], version);
+      assert.equal(b[0], version);
+      return Uint8Array.of(version);
+    },
+    consistent: (bound, _symbol, q) => {
+      assert.equal(bound[0], version);
+      return bound.length === 1 || bandKey(bound.subarray(1)) === intOf(q);
+    },
+  };
+}
+
+test("named GiST classes require an owned default and unique names", () => {
+  const state = (code: string) => (e: unknown) => e instanceof EngineError && e.code() === code;
+  const b = Environment.builder().registerType({
+    name: "band",
+    componentId: BAND_COMPONENT,
+    class: "int64",
+    input: (s: string): bigint => BigInt(s),
+    output: (v: bigint): string => v.toString(),
+  });
+  const add = () => b.registerNamedGistOpclass("band", equalityClass());
+  assert.throws(add, state("42704"));
+  const def = { ...equalityClass(), name: "band_ops" };
+  b.registerGistOpclass("band", def);
+  assert.throws(() => b.component("other", add), state("42501"));
+  assert.throws(() => b.registerNamedGistOpclass("band", def), state("42710"));
+  assert.throws(() => b.registerNamedGistOpclass("band", { ...def, name: "" }), state("42602"));
+  add();
+  assert.throws(add, state("42710"));
+});
+
+test("a named class is pinned by key position across builds, reopen and REINDEX", () => {
+  const b = bandEnv("band_ops").toBuilder();
+  const original = b.build();
+  const env = b.registerNamedGistOpclass("band", equalityClass()).build().toBuilder().build();
+  const path = createFile("named_gist.jed", env, [
+    "CREATE TABLE b (id i64 PRIMARY KEY, v band)",
+    "INSERT INTO b SELECT i, i::text::band FROM generate_series(1,300) s(i)",
+    "CREATE INDEX b_eq ON b USING gist(v band_eq)",
+    "CREATE INDEX b_v ON b USING gist(v)",
+    "CREATE TABLE empty_b (id i64 PRIMARY KEY, n i32, v band)",
+    "CREATE INDEX both ON empty_b USING gist(v, n, v band_eq)",
+    "CREATE TABLE x (v band, n i32, CONSTRAINT x_eq EXCLUDE USING gist (v band_eq WITH =, n WITH =))",
+  ]);
+  const query = "SELECT id FROM b WHERE v = '12'::band";
+  let db = openFile(path, original);
+  try {
+    assert.doesNotMatch(plan(db, query), /GiST/);
+    assert.match(plan(db, BAND_QUERY), /GiST bound: using b_v/);
+    assert.deepEqual(ints(db, query), [12n]);
+    wantCode(db, "INSERT INTO b VALUES (301, '12')", "XX002");
+    wantCode(db, "REINDEX INDEX both", "42704");
+    wantCode(db, "ALTER TABLE empty_b ALTER COLUMN n TYPE i64", "42704");
+    assert.ok(
+      db.integrityCheck("main", { level: "full" }).skipped.some((s) => s.object === "b_eq"),
+    );
+  } finally {
+    db.close();
+  }
+  const changed = original.toBuilder().registerNamedGistOpclass("band", {
+    ...equalityClass(2),
+    operators: [],
+  });
+  db = openFile(path, changed.build());
+  try {
+    wantCode(db, "REINDEX INDEX x_eq", "42809");
+    wantCode(db, "ALTER TABLE x ALTER COLUMN n TYPE i64", "42809");
+  } finally {
+    db.close();
+  }
+  const next = original.toBuilder().registerNamedGistOpclass("band", equalityClass(2)).build();
+  db = openFile(path, next);
+  try {
+    assert.doesNotMatch(plan(db, query), /GiST/);
+    wantOK(db, "REINDEX TABLE b");
+    wantOK(db, "REINDEX INDEX both");
+    wantOK(db, "REINDEX INDEX x_eq");
+    assert.match(plan(db, query), /GiST bound: using b_eq/);
+    wantOK(db, "INSERT INTO b VALUES (301, '12')");
+  } finally {
+    db.close();
+  }
+  db = openFile(path, next);
+  try {
+    assert.deepEqual(ints(db, query + " ORDER BY id"), [12n, 301n]);
+    wantOK(db, "INSERT INTO empty_b VALUES (1, 1, '12')");
+    const r = db.integrityCheck("main", { level: "full" });
+    assert.deepEqual([r.findings, r.skipped], [[], []]);
   } finally {
     db.close();
   }

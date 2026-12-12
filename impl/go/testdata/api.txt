@@ -568,6 +568,7 @@ method (*EnvironmentBuilder) RegisterFunction(*HostFunction) error
 method (*EnvironmentBuilder) RegisterGinOpclass(string, *HostGinOpclass) error
 method (*EnvironmentBuilder) RegisterGistOpclass(string, *HostGistOpclass) error
 method (*EnvironmentBuilder) RegisterKernel(*Kernel) error
+method (*EnvironmentBuilder) RegisterNamedGistOpclass(string, *HostGistOpclass) error
 method (*EnvironmentBuilder) RegisterOperator(*HostOperator) error
 method (*EnvironmentBuilder) RegisterType(*HostType) error
 method (*EnvironmentBuilder) SetClockSource(ClockSource)

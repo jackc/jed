@@ -1051,6 +1051,7 @@ pub struct HostTypeEntry {
     /// `decimal` has one; `None` for every other type.
     pub(crate) width_of_typmod: Option<WidthOfTypmod>,
     pub(crate) gist: Option<Arc<HostGistEntry>>,
+    named_gist: Vec<Arc<HostGistEntry>>,
     /// The type's own GIN opclass (builtin-registration.md §7 step 7e), `None` when none.
     pub(crate) gin: Option<Arc<HostGinEntry>>,
     /// A registered custom-key type's key (host-types.md §2.3); `None` for every other type and for
@@ -1147,6 +1148,7 @@ impl HostTypeEntry {
             jsonb_output: None,
             width_of_typmod: None,
             gist: None,
+            named_gist: Vec::new(),
             gin: None,
             key: None,
             unavailable: Some(reason.into()),
@@ -1574,6 +1576,7 @@ impl HostTypeEntry {
             jsonb_output: self.jsonb_output.clone(),
             width_of_typmod: self.width_of_typmod,
             gist: self.gist.clone(),
+            named_gist: self.named_gist.clone(),
             gin: self.gin.clone(),
             key: self.key.clone(),
             unavailable: self.unavailable.clone(),
@@ -1976,6 +1979,7 @@ impl HostType {
             jsonb_output: None,
             width_of_typmod: None,
             gist: None,
+            named_gist: Vec::new(),
             gin: None,
             key: self.key.clone(),
             unavailable: None,
@@ -3281,6 +3285,7 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         jsonb_output: None,
         width_of_typmod: None,
         gist: None,
+        named_gist: Vec::new(),
         gin: None,
         key: None,
         unavailable: Some("a value built by name".to_string()),
@@ -4517,6 +4522,7 @@ impl HostTypeRegistry {
         &mut self,
         type_name: &str,
         op: HostGistOpclass,
+        named: bool,
     ) -> Result<()> {
         let Some(pos) = self.types.iter().position(|e| e.name == type_name) else {
             if self.builtins.iter().any(|e| e.name == type_name) {
@@ -4541,7 +4547,13 @@ impl HostTypeRegistry {
                 format!("must be owner of type {type_name}"),
             ));
         }
-        if e.gist.is_some() {
+        if named && e.gist.is_none() {
+            return Err(EngineError::new(
+                SqlState::UndefinedObject,
+                "register the default GiST operator class first",
+            ));
+        }
+        if (!named && e.gist.is_some()) || e.gist_named(Some(&op.name)).is_some() {
             return Err(EngineError::new(
                 SqlState::DuplicateObject,
                 format!("type \"{type_name}\" already has a GiST operator class"),
@@ -4630,7 +4642,7 @@ impl HostTypeRegistry {
         } else {
             op.version
         };
-        copy.gist = Some(Arc::new(HostGistEntry {
+        let class = Arc::new(HostGistEntry {
             name: op.name,
             component_id,
             version,
@@ -4638,7 +4650,12 @@ impl HostTypeRegistry {
             leaf_key: op.leaf_key,
             union,
             consistent: Some(consistent),
-        }));
+        });
+        if named {
+            copy.named_gist.push(class);
+        } else {
+            copy.gist = Some(class);
+        }
         self.types[pos] = HostEntry(Arc::new(copy));
         self.note_component();
         Ok(())
@@ -4847,9 +4864,19 @@ impl HostTypeRegistry {
     }
 }
 
-/// Whether a CREATE INDEX key's written opclass name is the default opclass the key already gets:
-/// only a host type's registered GiST opclass is accepted this slice (host-types.md §7.3).
-pub(crate) fn opclass_is_default(
+impl HostTypeEntry {
+    /// A bare key selects the default. A recorded name always selects that exact class.
+    pub(crate) fn gist_named(&self, name: Option<&str>) -> Option<&Arc<HostGistEntry>> {
+        let default = self.gist.as_ref()?;
+        match name {
+            Some(n) if n != default.name => self.named_gist.iter().find(|g| g.name == n),
+            _ => Some(default),
+        }
+    }
+}
+
+/// Whether the named class is registered for the key's type and method (host-types.md §7.3).
+pub(crate) fn opclass_known(
     kind: crate::catalog::IndexKind,
     ty: Option<&crate::types::Type>,
     name: &str,
@@ -4869,8 +4896,8 @@ pub(crate) fn opclass_is_default(
         Some(crate::types::Type::Host(h)) => h
             .entry
             .as_ref()
-            .and_then(|e| e.gist.as_ref())
-            .is_some_and(|g| g.name == name),
+            .and_then(|e| e.gist_named(Some(name)))
+            .is_some(),
         _ => false,
     }
 }
@@ -5955,7 +5982,10 @@ mod tests {
             union: None,
             consistent: None,
         };
-        assert_eq!(code(r.hosts.register_gist_opclass("uuid", op)), "42501");
+        assert_eq!(
+            code(r.hosts.register_gist_opclass("uuid", op, false)),
+            "42501"
+        );
         r.hosts
             .register_type(HostType::new_codec("isodate", "test/x", "date_io"))
             .unwrap();

@@ -33,10 +33,11 @@ type resolvedKey struct {
 // indexes are always plain-column (this slice), so their entry builders read the ordinals back via
 // columnOrdinals.
 type resolvedIndex struct {
-	Name   string
-	Unique bool
-	Kind   indexKind
-	Keys   []resolvedKey
+	GistOps []gistOpclass
+	Name    string
+	Unique  bool
+	Kind    indexKind
+	Keys    []resolvedKey
 	// Orders is each key element's sort order (indexes.md §11), parallel to Keys (always full length
 	// here): the entry slot of element i is the encoding.md §2.16 ordered slot under Orders[i].
 	Orders []keyOrder
@@ -321,7 +322,7 @@ func indexEntryKeys(columns []catColumn, colTypes []colType, colls []*compiledCo
 		return ginEntries(columns, colTypes, rindex.columnOrdinals(), storageKey, row)
 	}
 	if rindex.Kind == indexGist {
-		return gistEntries(columns, rindex.columnOrdinals(), storageKey, row)
+		return gistEntries(columns, rindex.columnOrdinals(), rindex.GistOps, storageKey, row)
 	}
 	ek, err := indexEntryKey(colTypes, colls, rindex, storageKey, row, env)
 	if err != nil {
@@ -344,7 +345,7 @@ func indexEntryKeysColumns(columns []catColumn, colTypes []colType, colls []*com
 	for i, c := range cols {
 		keys[i] = resolvedKey{Col: c}
 	}
-	ri := &resolvedIndex{Name: def.Name, Unique: def.Unique, Kind: def.Kind, Keys: keys, Orders: def.keyOrders()}
+	ri := &resolvedIndex{Name: def.Name, Unique: def.Unique, Kind: def.Kind, Keys: keys, GistOps: def.gistOps(columns), Orders: def.keyOrders()}
 	return indexEntryKeys(columns, colTypes, colls, ri, storageKey, row, nil)
 }
 
@@ -352,8 +353,7 @@ func indexEntryKeysColumns(columns []catColumn, colTypes []colType, colls []*com
 // leaf key, encodeRangeBody(bound) ‖ storage_key (the GIN term ‖ skey pattern), so all existing
 // index maintenance (insert/update/delete) reuses it unchanged. A NULL range value is not indexed;
 // the empty range is a real value and IS indexed. cols is the index's plain-column ordinals.
-func gistEntries(columns []catColumn, cols []int, storageKey []byte, row storedRow) ([][]byte, error) {
-	ops := make([]gistOpclass, len(cols))
+func gistEntries(columns []catColumn, cols []int, ops []gistOpclass, storageKey []byte, row storedRow) ([][]byte, error) {
 	bound := make([]gistBound, len(cols))
 	for i, ci := range cols {
 		col := columns[ci]
@@ -366,11 +366,10 @@ func gistEntries(columns []catColumn, cols []int, storageKey []byte, row storedR
 		}
 		if col.Type.hostPath() && !col.Type.Host.gistScalar() {
 			// A host opclass: the row body's LeafKey (host-types.md §7.1).
-			g := col.Type.Host.entry.gist
-			if g == nil {
+			g := ops[i].host
+			if !g.usable() {
 				return nil, missingGistErr(col.Type.Host)
 			}
-			ops[i] = gistOpclass{host: g}
 			hb := g.leafBound(hostGistBody(col.Type, v))
 			if len(hb) > maxHostGistBound {
 				return nil, newError(ProgramLimitExceeded, fmt.Sprintf("index row size %d exceeds maximum %d for index", len(hb), maxHostGistBound))
@@ -378,10 +377,7 @@ func gistEntries(columns []catColumn, cols []int, storageKey []byte, row storedR
 			bound[i] = gistBound{host: g, hb: hb}
 			continue
 		}
-		if rt, ok := col.Type.RangeElement(); ok {
-			// range_ops: the row range's value-codec bytes.
-			elem, _ := rangeElemOfType(rt)
-			ops[i] = gistOpclass{scalar: false, elem: *elem.col()}
+		if col.Type.IsRange() {
 			bound[i] = gistBound{rng: v.rangeVal()}
 			continue
 		}
@@ -391,7 +387,6 @@ func gistEntries(columns []catColumn, cols []int, storageKey []byte, row storedR
 		if err != nil {
 			panic("a fixed-width GiST scalar key is infallible (no collation)")
 		}
-		ops[i] = gistOpclass{scalar: true}
 		bound[i] = gistBound{smin: k, smax: k}
 	}
 	return [][]byte{gistLeafKey(ops, bound, storageKey)}, nil

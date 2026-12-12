@@ -61,7 +61,7 @@ On the same environment builder, a host also registers:
   class on an operator that does not return boolean, a commutator already paired with another
   operator) and a missing commutator or negator is `42883`. jed trusts what is declared: a wrong
   commutator can make an index scan miss rows.
-- **A GiST operator class** that lets `CREATE INDEX … USING gist` accelerate some of those
+- **GiST operator classes** that let `CREATE INDEX … USING gist` accelerate some of those
   operators. The host supplies a leaf key, a `union` of two bounds and a `consistent` test; the
   tree, its splits and its pages are jed's. Every candidate row is rechecked with the operator, so
   a lossy `consistent` costs work, never a wrong row. A `varbytes` or `bytes(n)` type's routines
@@ -206,22 +206,34 @@ only on the public API: Go `hostext/inet`, Rust `jed::hostext::inet`, TypeScript
 It registers the two types with PostgreSQL's input and output rules, the network functions
 (`masklen`, `network`, `broadcast`, `host`, `netmask`, `set_masklen`, `inet_merge`, `abbrev`, …),
 the casts, the operators `<<` `<<=` `>>` `>>=` `&&` and inet arithmetic, and the `inet_ops` GiST
-operator class.
+operator class. The example below adds a second class for equality searches on gateway addresses.
+
+Register the default first. The component that owns the type can then register additional
+classes with their own operators and bound encodings.
+
+| Class | Go | Rust | TypeScript |
+|---|---|---|---|
+| Default | `RegisterGistOpclass` | `register_gist_opclass` | `registerGistOpclass` |
+| Additional | `RegisterNamedGistOpclass` | `register_named_gist_opclass` | `registerNamedGistOpclass` |
 
 <CodeTabs topic="host-types" />
 
 ```sql
 CREATE TABLE route (id i32 PRIMARY KEY, net cidr NOT NULL, gateway inet);
 CREATE INDEX route_net ON route USING gist (net inet_ops);
+CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops);
 
 -- The routes containing an address, most specific first (the GiST index bounds the scan).
 SELECT net, gateway FROM route WHERE net >>= '10.1.2.77' ORDER BY masklen(net) DESC;
+SELECT id FROM route WHERE gateway = '10.1.0.1'::inet;
 ```
 
-The operator class name after the key is optional: a host type's registered GiST opclass is its
-default. jed accepts the name so PostgreSQL's spelling works; any other name is `42704`.
+Omit the name to use the type's default. A duplicate registration for the same type raises
+`42710`. An unknown class raises `42704`. Each key keeps its chosen name when the database
+reopens, even if the type has a new default. If a class is missing, restore it before running
+`REINDEX`, or recreate the index with a different class.
 
-An `EXCLUDE` constraint may name any operator of the type's GiST opclass that is its own
+An `EXCLUDE` constraint may name any operator of the selected GiST class that is its own
 commutator:
 
 ```sql

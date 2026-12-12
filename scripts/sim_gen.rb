@@ -61,8 +61,8 @@ module SimGen
     "generated" => 0,    # generated columns (format v55/v62): stored and virtual columns over id, created and added, never written
     "host_persisted" => 0, # host functions in persisted expressions (format v84): stored generated columns over the layouts extension's i64_plus / shout and an `hpos` domain whose check calls i64_plus, in main, created and added
     "host_persisted_generic" => 0, # generic host functions in persisted expressions (format v85): stored generated columns over the layouts extension's fam_double / first_elem / fam_max (family, polymorphic and container slots) and an `hgen` domain whose check calls fam_max, in main, created and added; on in ddl-churn
-    "host_int_gist" => 0, # integer-class host GiST opclasses (format v86): `band64` columns of the layouts extension in main, created, added, updated and GiST-indexed with its own `band_ops` (whole, partial and multi-column), so the index's recorded opclass and host bounds over key bytes ride the table entry and the tree; on in ddl-churn
-    "host_gist_exclude" => 0, # EXCLUDE with a host operator (format v87): an inet / cidr / band64 column of main (the host_inet / host_int_gist knobs) sometimes gains `ALTER TABLE … ADD CONSTRAINT … EXCLUDE USING gist (id WITH =, col WITH &&)` (inet_ops) or `(id WITH =, col WITH =)` (band_ops' `=`) instead of an index — the key making a conflict impossible — so the exclusion's host operator and its backing index's recorded function ride the table entry and every write probes them under faults; on in ddl-churn
+    "host_int_gist" => 0, # the layouts extension's band64 columns use the default band_ops or the named band_eq_ops for whole, partial and multi-column GiST indexes in ddl-churn
+    "host_gist_exclude" => 0, # EXCLUDE over inet / cidr (`&&`) or band64 (`=` with either class) beside the primary key in ddl-churn, so writes probe the recorded host operator under faults without a possible conflict
     "host_gin" => 0, # host GIN opclasses (format v88): `wordset` columns of the layouts extension in main, created, added, updated and GIN-indexed with its own `wordset_ops` (the `gin` knob's index, grown a host column), so the index's recorded opclass and its framed terms ride the table entry and the posting tree; on in ddl-churn
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
     "steps" => 300,
@@ -1041,7 +1041,7 @@ module SimGen
       t.cols.drop(t.orig).each do |name, type, _|
         on("ALTER TABLE #{t.name} ADD COLUMN IF NOT EXISTS #{name} #{type}")
       end
-      t.indexes.sort.each { |n, (col, unique, am, where)| on(index_sql(n, t.name, col, unique, am, where)) }
+      t.indexes.sort.each { |n, index| on(index_sql(n, t.name, *index)) }
       # A materialized view of an uncertain table may or may not exist, and may be unpopulated: it is
       # re-created if missing, its index likewise, and refreshed so it is populated for certain.
       (t.matviews || {}).sort.each do |name, m|
@@ -1058,8 +1058,10 @@ module SimGen
     end
 
     # am: nil (B-tree), true (GiST) or :gin; where: a partial index's predicate, or nil.
-    def index_sql(name, table, col, unique, am = nil, where = nil)
+    # A named GiST class applies to the last key, after any additional integer key.
+    def index_sql(name, table, col, unique, am, where, opclass)
       using = am == :gin ? " USING gin" : am ? " USING gist" : ""
+      col = "#{col} #{opclass}" if opclass
       "CREATE #{unique ? 'UNIQUE ' : ''}INDEX IF NOT EXISTS #{name} ON #{table}#{using} (#{col})" +
         (where ? " WHERE #{where}" : "")
     end
@@ -1186,12 +1188,16 @@ module SimGen
       return if cols.empty?
 
       col, type, role = @rng.pick(cols)
+      # Keep the class separate from the column name used in GiST probes, and replay it
+      # unchanged if a fault leaves the index's existence uncertain.
+      opclass = "band_eq_ops" if type == "band64" && @rng.chance(500)
       # An exclusion over a host operator (builtin-registration.md §7 step 7d): inet_ops' `&&`, or
-      # band_ops' `=`, beside the key's `=`, so no two rows ever conflict (the generator cannot
+      # band64's `=`, beside the key's `=`, so no two rows ever conflict (the generator cannot
       # predict a 23P01, which would abort its transaction) while every write probes the host
       # component. Not recorded as an index: its backing index goes with the constraint.
       if @p["host_gist_exclude"].positive? && db_of(t.name) == "main" && %w[inet cidr band64].include?(type) && @rng.chance(500)
-        on("ALTER TABLE #{t.name} ADD CONSTRAINT #{fresh('xc')} EXCLUDE USING gist (id WITH =, #{col} WITH #{type == 'band64' ? '=' : '&&'})")
+        key = opclass ? "#{col} #{opclass}" : col
+        on("ALTER TABLE #{t.name} ADD CONSTRAINT #{fresh('xc')} EXCLUDE USING gist (id WITH =, #{key} WITH #{type == 'band64' ? '=' : '&&'})")
         return
       end
       am = { "i32range" => true, "inet" => true, "cidr" => true, "band64" => true, "i32[]" => :gin, "wordset" => :gin }[type]
@@ -1204,8 +1210,8 @@ module SimGen
         ints = t.cols.drop(1).select { |_, ty, _| %w[i32 i64].include?(ty) }
         col = "#{@rng.pick(ints)[0]}, #{col}" unless ints.empty?
       end
-      t.indexes[name] = where ? [col, unique, am, where] : am ? [col, unique, am] : [col, unique]
-      on(index_sql(name, t.name, col, unique, am, where).sub(" IF NOT EXISTS", ""))
+      t.indexes[name] = [col, unique, am, where, opclass]
+      on(index_sql(name, t.name, *t.indexes[name]).sub(" IF NOT EXISTS", ""))
     end
 
     def drop_index

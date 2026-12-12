@@ -387,10 +387,11 @@ type hostOpclassDep struct {
 // persisted canonical text and the re-parsed (unresolved) AST — the write/plan paths re-resolve it
 // against the table per statement, exactly as a CHECK is re-resolved. Go has no sum types: Expr ==
 // nil discriminates a column key (read Col) from an expression key (read Expr). Only a B-tree index
-// may carry an expression element (GIN/GiST are single column, this slice).
+// may carry an expression element.
 type indexKey struct {
-	Col  int
-	Expr *indexKeyExpr
+	GistName string // selected host opclass, restored from the per-key v86 dependency
+	Col      int
+	Expr     *indexKeyExpr
 }
 
 // indexKeyExpr is an index expression key's persisted text + parsed AST (modeled on

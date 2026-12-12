@@ -377,6 +377,22 @@ pub struct IndexKeyExpr {
 }
 
 impl IndexDef {
+    /// GiST dependencies are in host-key order. Include the skipped native keys
+    /// here so two occurrences of one column can select different classes.
+    pub(crate) fn gist_key_names<'a>(
+        &'a self,
+        columns: &'a [Column],
+    ) -> impl Iterator<Item = Option<&'a str>> {
+        let mut deps = self.opclass_deps.iter();
+        self.keys.iter().map(move |key| {
+            let ci = key.as_column()?;
+            if matches!(&columns[ci].ty, Type::Host(h) if h.layout.gist) {
+                return deps.next().map(|d| d.opclass.as_str());
+            }
+            None
+        })
+    }
+
     /// The persisted expression texts of the index — its expression keys and partial predicate.
     pub fn stored_texts(&self) -> Vec<&str> {
         let mut out: Vec<&str> = self

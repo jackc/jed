@@ -40,8 +40,15 @@ func bandEnv(t *testing.T, name, opComponent string, opVersion uint32) *Environm
 	if err := b.RegisterOperator(NewHostOperator("~=", "band_has", "band", "i64")); err != nil {
 		t.Fatal(err)
 	}
+	if err := b.RegisterGistOpclass("band", bandClass(name, opComponent, opVersion)); err != nil {
+		t.Fatal(err)
+	}
+	return b.Build()
+}
+
+func bandClass(name, opComponent string, opVersion uint32) *HostGistOpclass {
 	key := func(k []byte) int64 { return int64(binary.BigEndian.Uint64(k) ^ (1 << 63)) }
-	if err := b.RegisterGistOpclass("band", &HostGistOpclass{
+	return &HostGistOpclass{
 		Name:      name,
 		Operators: []HostGistOperator{{Symbol: "~=", Right: "i64"}},
 		LeafKey:   func(k []byte) []byte { return append(slices.Clone(k), k...) },
@@ -60,10 +67,7 @@ func bandEnv(t *testing.T, name, opComponent string, opVersion uint32) *Environm
 		},
 		ComponentID: opComponent,
 		Version:     opVersion,
-	}); err != nil {
-		t.Fatal(err)
 	}
-	return b.Build()
 }
 
 func bandFloor(v int64) int64 {
@@ -72,6 +76,133 @@ func bandFloor(v int64) int64 {
 		q--
 	}
 	return q
+}
+
+func TestNamedGistRegistration(t *testing.T) {
+	b := NewEnvironmentBuilder()
+	if err := b.RegisterType(NewHostType("tile", "test/tile", func(s string) ([]byte, error) {
+		return []byte(s), nil
+	}, func(v []byte) string { return string(v) })); err != nil {
+		t.Fatal(err)
+	}
+	op := HostGistOpclass{
+		Name: "tile_ops", Union: func(_, _ []byte) []byte { return nil },
+		Consistent: func([]byte, string, Value) bool { return true },
+	}
+	check := func(err error, code string) {
+		t.Helper()
+		if err == nil || errCodeOf(err) != code {
+			t.Fatalf("got %v, want %s", err, code)
+		}
+	}
+	check(b.RegisterNamedGistOpclass("tile", &op), "42704")
+	if err := b.RegisterGistOpclass("tile", &op); err != nil {
+		t.Fatal(err)
+	}
+	check(b.RegisterNamedGistOpclass("tile", &op), "42710")
+	op.Name = "tile_alt"
+	check(b.Component("other", func(b *EnvironmentBuilder) error {
+		return b.RegisterNamedGistOpclass("tile", &op)
+	}), "42501")
+	if err := b.RegisterNamedGistOpclass("tile", &op); err != nil {
+		t.Fatal(err)
+	}
+	check(b.Build().ToBuilder().RegisterNamedGistOpclass("tile", &op), "42710")
+}
+
+// A default selected implicitly is still pinned to its name across a registry change.
+func TestNamedGistDefaultChanged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "default.jed")
+	createBandFile(t, path)
+	replacement := bandEnv(t, "new_ops", "", 0)
+	db := openGeoFile(t, path, replacement)
+	wantHostCode(t, db, "REINDEX INDEX b_v", "42704")
+	db.Close()
+
+	b := replacement.ToBuilder()
+	if err := b.RegisterNamedGistOpclass("band", bandClass("band_ops", "", 0)); err != nil {
+		t.Fatal(err)
+	}
+	db = openGeoFile(t, path, b.Build())
+	if plan := bandPlan(t, db, bandQuery); !strings.Contains(plan, "using b_v") {
+		t.Fatalf("existing index lost its class: %s", plan)
+	}
+	wantHostOK(t, db, "REINDEX INDEX b_v")
+	db.Close()
+
+	db = openGeoFile(t, path, bandEnv(t, "band_ops", "", 0))
+	defer db.Close()
+	if plan := bandPlan(t, db, bandQuery); !strings.Contains(plan, "using b_v") {
+		t.Fatalf("REINDEX changed the class: %s", plan)
+	}
+}
+
+// A class may change version or disappear on reopen.
+func TestNamedGistReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "classes.jed")
+	base := bandEnv(t, "band_ops", "", 0)
+	withEQ := func(version uint32, supportsEQ bool) *Environment {
+		b := base.ToBuilder()
+		op := HostGistOpclass{
+			Name: "band_eq", Version: version,
+			Union:      func(_, _ []byte) []byte { return nil },
+			Consistent: func([]byte, string, Value) bool { return true },
+		}
+		if supportsEQ {
+			op.Operators = []HostGistOperator{{Symbol: "=", Right: "band"}}
+		}
+		if err := b.RegisterNamedGistOpclass("band", &op); err != nil {
+			t.Fatal(err)
+		}
+		return b.Build().ToBuilder().Build()
+	}
+	env := withEQ(1, true)
+	createGeoFile(t, path, env,
+		"CREATE TABLE b (id i64 PRIMARY KEY, v band)",
+		"INSERT INTO b SELECT i, i::text::band FROM generate_series(1,300) s(i)",
+		"CREATE INDEX eq ON b USING gist (v band_eq)",
+		"CREATE INDEX bands ON b USING gist (v)",
+		"CREATE TABLE empty_t (n i32, v band)",
+		"CREATE INDEX both ON empty_t USING gist (v, n, v band_eq)",
+		"CREATE TABLE e (n i32, v band, CONSTRAINT ex EXCLUDE USING gist (n WITH =, v band_eq WITH =))")
+	const sql = "SELECT id FROM b WHERE v = '12'::band"
+	db := openGeoFile(t, path, base)
+	if strings.Contains(bandPlan(t, db, sql), "GiST") || !strings.Contains(bandPlan(t, db, bandQuery), "using bands") {
+		t.Fatal("only the index whose class is missing should be skipped")
+	}
+	if ids := geoIDs(t, db, sql); !slices.Equal(ids, []int64{12}) {
+		t.Fatal(ids)
+	}
+	wantHostCode(t, db, "INSERT INTO b VALUES (301,'12')", "XX002")
+	wantHostCode(t, db, "REINDEX INDEX both", "42704")
+	wantHostCode(t, db, "ALTER TABLE empty_t ALTER COLUMN n TYPE i64", "42704")
+	db.Close()
+
+	db = openGeoFile(t, path, withEQ(2, false))
+	wantHostCode(t, db, "REINDEX INDEX ex", "42809")
+	wantHostCode(t, db, "ALTER TABLE e ALTER COLUMN n TYPE i64", "42809")
+	db.Close()
+
+	db = openGeoFile(t, path, withEQ(2, true))
+	if strings.Contains(bandPlan(t, db, sql), "GiST") {
+		t.Fatal("read stale named class")
+	}
+	wantHostOK(t, db, "REINDEX INDEX eq")
+	wantHostOK(t, db, "REINDEX INDEX both")
+	wantHostOK(t, db, "REINDEX INDEX ex")
+	db.Close()
+
+	db = openGeoFile(t, path, withEQ(2, true))
+	defer db.Close()
+	if !strings.Contains(bandPlan(t, db, sql), "using eq") {
+		t.Fatal("rebuild did not preserve the selected class")
+	}
+	wantHostOK(t, db, "INSERT INTO b VALUES (301,'12')")
+	wantHostOK(t, db, "INSERT INTO empty_t VALUES (1,'10')")
+	report, err := db.IntegrityCheck(context.Background(), "main", IntegrityCheckOptions{Level: IntegrityFull, MaxFindings: Unlimited})
+	if err != nil || !report.OK() || len(report.Skipped) > 0 {
+		t.Fatalf("integrity: %+v, %v", report, err)
+	}
 }
 
 // createBandFile writes a table b over band with a GiST index b_v, rows 1–3 and filler 100 … 399.

@@ -72,14 +72,12 @@ type gistOpclass struct {
 	host   *hostGistEntry // a host type's opclass (host-types.md §7); scalar is false
 }
 
-// gistOpclassFor returns the opclass for a GiST index column of type ty (gist.md §5/§6): range_ops
-// for a range column, the scalar `=` opclass otherwise (the gate guarantees a supported column type,
-// so a non-range column here is a fixed-width keyable scalar).
-func gistOpclassFor(ty dataType) gistOpclass {
+// gistOpclass selects the key's host class, range_ops or the scalar equality class.
+func (k indexKey) gistOpclass(ty dataType) gistOpclass {
 	if ty.hostPath() && !ty.Host.gistScalar() {
 		// An unavailable host type keeps its bound codec (u16 len ‖ bytes) through a placeholder
 		// opclass with no routines (host-types.md §9).
-		g := ty.Host.entry.gist
+		g := ty.Host.entry.gistNamed(k.GistName)
 		if g == nil {
 			g = missingHostGist
 		}
@@ -92,13 +90,16 @@ func gistOpclassFor(ty dataType) gistOpclass {
 	return gistOpclass{scalar: true}
 }
 
-// gistOps resolves the bound codecs for a stored index. A stale opclass
-// still uses host framing, but its replacement must never see stored bytes.
-func (idx *indexDef) gistOps(columns []catColumn) []gistOpclass {
-	current := opclassDepsCurrent(columns, idx)
-	ops := make([]gistOpclass, len(idx.Keys))
-	for i, key := range idx.Keys {
-		ops[i] = gistOpclassFor(columns[key.Col].Type)
+// gistOps resolves the bound codecs in key order, including repeated columns.
+func (d *indexDef) gistOps(columns []catColumn) []gistOpclass {
+	if d.Kind != indexGist {
+		return nil
+	}
+	current := opclassDepsCurrent(columns, d)
+	ops := make([]gistOpclass, len(d.Keys))
+	for i, k := range d.Keys {
+		ops[i] = k.gistOpclass(columns[k.Col].Type)
+		// A stale class still uses host framing. Keep the stored bounds opaque.
 		if !current && ops[i].host != nil {
 			ops[i].host = missingHostGist
 		}

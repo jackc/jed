@@ -581,10 +581,11 @@ the tree from its entries and can pack a sparse tree more tightly.
 - **Partial** — `CREATE INDEX … USING gist (during) WHERE live` indexes only the live rows and is
   considered when the query's `WHERE` implies the predicate, as for a [partial index](#partial-indexes).
 - **Temporary tables** take GiST indexes and `EXCLUDE` constraints too.
-- **Host types** — a [host type](../../api/host-types/) with a registered GiST operator class takes a
-  GiST index, considered for `col OP Q` with one of the operators the class lists (for the example
-  `inet` extension: `<<`, `<<=`, `>>`, `>>=`, `&&`). The class name may follow the key —
-  `USING gist (addr inet_ops)`, as PostgreSQL requires — or be omitted.
+- **Host types** — each key can select a registered GiST operator class. The planner considers
+  the index for `col OP Q` when the selected class lists that operator. For example,
+  `USING gist (net inet_ops, gateway gateway_eq_ops)` uses the two classes from the
+  [network example](../../api/host-types/). Omit a name to use the type's default.
+  The same choice applies to `EXCLUDE USING gist (gateway gateway_eq_ops WITH =)`.
 - **No `UNIQUE`** — `CREATE UNIQUE INDEX … USING gist` is `0A000`; express uniqueness as
   `EXCLUDE (col WITH =)`.
 

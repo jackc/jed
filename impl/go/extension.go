@@ -1213,14 +1213,21 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 		}
 		return t
 	}
+	freezeGist := func(src *hostGistEntry) *hostGistEntry {
+		if src == nil {
+			return nil
+		}
+		g := *src
+		g.ops = make([]hostGistOp, len(src.ops))
+		for i, op := range src.ops {
+			g.ops[i] = hostGistOp{symbol: op.symbol, right: sig(op.right)}
+		}
+		return &g
+	}
 	for _, c := range r.types {
-		if c.gist != nil {
-			g := *c.gist
-			g.ops = make([]hostGistOp, len(c.gist.ops))
-			for i, op := range c.gist.ops {
-				g.ops[i] = hostGistOp{symbol: op.symbol, right: sig(op.right)}
-			}
-			c.gist = &g
+		c.gist = freezeGist(c.gist)
+		for i, g := range c.namedGist {
+			c.namedGist[i] = freezeGist(g)
 		}
 	}
 	r.functions = make([]hostFuncEntry, len(b.functions))
