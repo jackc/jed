@@ -1271,10 +1271,10 @@ impl Engine {
 
     // ---- dependencies ---------------------------------------------------------------------------
 
-    /// A view body's verbose plan (the fingerprint's form for a view).
+    /// Include the selected signatures. EXPLAIN can render two overloads identically.
     fn plan_print(&self, body: &QueryExpr) -> String {
-        let plan = match self.trace_view_body(body) {
-            Ok((plan, _)) => plan,
+        let (plan, mut trace) = match self.trace_view_body(body) {
+            Ok(result) => result,
             Err(e) => return fingerprint(Err(&e)),
         };
         let mut r = ExplainRender::default();
@@ -1283,6 +1283,12 @@ impl Engine {
             return fingerprint(Err(&e));
         }
         let mut b = String::new();
+        trace.calls.sort();
+        trace.calls.dedup();
+        for key in trace.calls {
+            b.push_str(&key);
+            b.push('\0');
+        }
         for row in &r.rows {
             for v in row.iter().take(3) {
                 b.push_str(&plan_cell(v));

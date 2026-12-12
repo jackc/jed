@@ -187,7 +187,8 @@ PostgreSQL.
 
 The argument list is required. A missing aggregate is `42883`, a built-in or preloaded one is the
 system's (`2BP01`), and `DROP AGGREGATE` of a function (or `DROP FUNCTION` of an aggregate) is
-`42809`. An aggregate a view uses cannot be dropped (`2BP01`; `CASCADE` drops the view). A function
+`42809`. A [view](../views/#dependencies) blocks dropping the overload it currently uses
+(`2BP01`), even if another overload would work. `CASCADE` drops that view. A function
 an aggregate uses cannot be dropped (`2BP01`; `CASCADE` drops the aggregate) or renamed (`0A000`).
 `ALTER AGGREGATE` is `0A000`.
 

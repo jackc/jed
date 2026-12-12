@@ -679,9 +679,16 @@ impl Engine {
         for (v, _) in self.session_views() {
             let hit = match &v.body {
                 Some(body) => {
-                    let mut req = PrivReq::default();
-                    collect_query_privs(body, &mut req, &HashSet::new());
-                    req.functions.iter().any(|f| f == name)
+                    if !dropping.is_empty()
+                        && let Ok((_, trace)) = self.trace_view_body(body)
+                    {
+                        trace.calls.contains(&format!("function {}", d.key()))
+                    } else {
+                        // Keep the conservative name check for RENAME and a body that cannot plan.
+                        let mut req = PrivReq::default();
+                        collect_query_privs(body, &mut req, &HashSet::new());
+                        req.functions.iter().any(|f| f == name)
+                    }
                 }
                 None => crate::parser::text_names_identifier(&v.definition, name),
             };

@@ -28,6 +28,8 @@ pub(crate) const MAX_VIEW_EXPANSIONS: usize = 1024;
 /// What one traced planning pass of a view body binds (spec/design/views.md §5/§6/§7).
 #[derive(Default)]
 pub(crate) struct ViewTrace {
+    /// The catalog signatures selected by this body, used at DROP only (§6.3).
+    pub(crate) calls: Vec<String>,
     /// The FROM items that bind a catalog table or view, keyed by the table-name token position.
     /// Keyed (not appended) because a pushed-down derived body is planned twice.
     pub(crate) items: BTreeMap<usize, TraceItem>,
@@ -296,9 +298,13 @@ impl Engine {
     /// rename rewrite; never for an ordinary read.
     pub(crate) fn trace_view_body(&self, body: &QueryExpr) -> Result<(QueryPlan, ViewTrace)> {
         let saved = self.view_trace.replace(Some(ViewTrace::default()));
-        let mut ptypes = ParamTypes::default();
+        let mut ptypes = ParamTypes {
+            view_calls: Some(Vec::new()),
+            ..ParamTypes::default()
+        };
         let planned = self.plan_query(body, None, &[], &mut ptypes);
-        let trace = self.view_trace.replace(saved).unwrap_or_default();
+        let mut trace = self.view_trace.replace(saved).unwrap_or_default();
+        trace.calls = ptypes.view_calls.unwrap_or_default();
         Ok((planned?, trace))
     }
 

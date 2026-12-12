@@ -609,6 +609,7 @@ fn build_host_call(
     }
     let id = form.id;
     note_host_call(params, reg, id);
+    note_view_call(scope, params, reg, id, name, op);
     let f = reg.function(id);
     if f.variadic_any && form.keyword {
         // VARIADIC "any" with the keyword: the last argument is passed as it is, and must be an

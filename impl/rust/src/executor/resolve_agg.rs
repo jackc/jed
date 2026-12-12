@@ -1741,6 +1741,11 @@ fn match_aggregate_call(
         return Err(no_agg_overload(name));
     };
     let h = cand(k);
+    if let (Some(d), Some(calls)) = (&h.def, &mut params.view_calls)
+        && scope.catalog.view_tracing()
+    {
+        calls.push(format!("aggregate {}", d.key()));
+    }
     if h.ordered_set && !within_group {
         return Err(EngineError::new(
             SqlState::WrongObjectType,

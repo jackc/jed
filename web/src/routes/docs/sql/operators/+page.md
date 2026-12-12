@@ -66,6 +66,8 @@ column or view uses cannot be dropped (`2BP01`); `CASCADE` drops the views but n
 constraint, index or default (`0A000`: drop those first). Dropping an operator clears its partners'
 `COMMUTATOR` and `NEGATOR` links. A function an operator uses cannot be dropped (`2BP01`; `CASCADE`
 drops the operator) or renamed (`0A000`). `ALTER OPERATOR` is `0A000`.
+A [view](../views/#dependencies) depends on the overload it currently selects by symbol
+and operand types. Other overloads of that symbol remain independent.
 
 Operator DDL is transactional and needs the session's `allow_ddl`, and nothing more: an operator over
 a function bound to an application's kernel does not need `allow_host_kernels`

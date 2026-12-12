@@ -2331,6 +2331,27 @@ file = "ddl/create_cast_jed.test"
 sql = "DROP CAST (hex8 AS text) CASCADE"
 reason = "jed: DROP CAST … CASCADE does not drop a stored expression that resolves through the cast (0A000). PostgreSQL's DROP CAST has no dependents. builtin-registration.md D12 item 7."
 
+# Late-bound view bodies (views.md §6.3).
+[[override]]
+file = "ddl/view_overloads_jed.test"
+sql = "SELECT value FROM adjusted"
+reason = "A view resolves its calls again at each use (views.md §6.3). After the i32 overload appears, adjust(x) selects it and returns -3. PostgreSQL keeps the i64 binding chosen at CREATE VIEW and returns 3."
+
+[[override]]
+file = "ddl/view_overloads_jed.test"
+sql = "DROP FUNCTION adjust(i32)"
+reason = "jed protects the overload a view currently selects (views.md §6.3), so the new exact i32 overload is in use (2BP01). PostgreSQL would allow the drop."
+
+[[override]]
+file = "ddl/view_overloads_jed.test"
+sql = "DROP FUNCTION adjust(i64)"
+reason = "The view no longer uses the i64 overload (views.md §6.3). PostgreSQL retains the original dependency and refuses the drop with 2BP01."
+
+[[override]]
+file = "ddl/view_overloads_jed.test"
+sql = "DROP FUNCTION abs(i32)"
+reason = "jed addresses SQL definitions only, so the unused overload can be dropped. PostgreSQL resolves the unqualified name to the pinned built-in (2BP01). DROP FUNCTION public.abs(integer) succeeds."
+
 # Stored scalar bindings (extensibility.md §8.0).
 [[override]]
 file = "ddl/binding_definition_jed.test"

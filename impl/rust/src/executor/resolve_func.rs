@@ -2569,6 +2569,9 @@ pub(crate) fn has_correlated_subquery(e: &RExpr) -> bool {
 /// statement (so a `$1` used in both WHERE and the select list unifies), then `finalize`d.
 #[derive(Default)]
 pub(crate) struct ParamTypes {
+    /// SQL signatures selected in a traced view body (views.md §6.3). Rewind a discarded
+    /// probe's calls along with its other resolution state.
+    pub(crate) view_calls: Option<Vec<String>>,
     /// Each parameter's inferred type: a scalar, or a container — an array, range, or named
     /// composite (spec/design/api.md §5) — as the resolved column type the binder coerces into.
     pub(crate) types: Vec<Option<ColType>>,
@@ -2626,6 +2629,7 @@ pub(crate) const OPERATOR_UNKNOWN_PASS: i64 = -1;
 /// statement resolves exactly as it would without the probe. `index_context` is the statement's.
 pub(crate) struct ProbeMark {
     agg: AggMark,
+    view_calls: usize,
     types: Vec<Option<ColType>>,
     cast_operands: Vec<(usize, Option<ResolvedType>)>,
     uncacheable: bool,
@@ -2640,6 +2644,7 @@ pub(crate) struct ProbeMark {
 pub(crate) fn mark_probe(agg: &AggCtx, params: &ParamTypes) -> ProbeMark {
     ProbeMark {
         agg: agg.mark(),
+        view_calls: params.view_calls.as_ref().map_or(0, Vec::len),
         types: params.types.clone(),
         cast_operands: params.cast_operands.clone(),
         uncacheable: params.uncacheable,
@@ -2655,6 +2660,9 @@ pub(crate) fn mark_probe(agg: &AggCtx, params: &ParamTypes) -> ProbeMark {
 /// (the binary operator's attempts), restoring the same state each time.
 pub(crate) fn rewind_probe(agg: &mut AggCtx, params: &mut ParamTypes, m: &ProbeMark) {
     agg.rewind(m.agg);
+    if let Some(calls) = &mut params.view_calls {
+        calls.truncate(m.view_calls);
+    }
     params.types.clone_from(&m.types);
     params.cast_operands.clone_from(&m.cast_operands);
     params.uncacheable = m.uncacheable;

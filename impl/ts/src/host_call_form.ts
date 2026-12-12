@@ -29,6 +29,7 @@ import {
   hostCallNode,
   hostRegistryOf,
   noteHostCall,
+  noteViewCall,
   sigOfResolved,
   sigResolved,
 } from "./host_resolve.ts";
@@ -505,6 +506,7 @@ function buildHostCall(
   if (form.ambiguous) throw ambiguousFuncOverload(name);
   const id = form.id;
   noteHostCall(params, reg, id);
+  noteViewCall(scope, params, reg, id, name, op);
   const fn = reg.functionAt(id);
   if (fn.variadicAny && form.variadicKw) {
     // VARIADIC "any" with the keyword: the last argument is passed as it is, and must be an array

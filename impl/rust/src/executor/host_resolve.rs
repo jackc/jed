@@ -6,6 +6,35 @@ use super::*;
 use crate::extension::ExtensionRegistry;
 use crate::host_type::{CastContext, HostCastEntry, HostGistEntry};
 
+/// Record the selected catalog signature before a kernel can erase it from the plan. An
+/// operator depends on its implementation separately. Nested view traces are suspended.
+pub(crate) fn note_view_call(
+    scope: &Scope,
+    params: &mut ParamTypes,
+    registry: &ExtensionRegistry,
+    id: usize,
+    name: &str,
+    op: bool,
+) {
+    let Some(calls) = &mut params.view_calls else {
+        return;
+    };
+    if !scope.catalog.view_tracing() {
+        return;
+    }
+    if op {
+        if let Some(d) = registry
+            .hosts
+            .operator_of(name, id)
+            .and_then(|o| o.def.as_ref())
+        {
+            calls.push(format!("operator {}", d.key()));
+        }
+    } else if let Some(d) = &registry.function(id).def {
+        calls.push(format!("function {}", d.key()));
+    }
+}
+
 /// The statement's frozen host registry.
 pub(crate) fn host_registry<'a>(scope: &Scope<'a>) -> &'a ExtensionRegistry {
     // The database's function definitions follow the preloaded functions (executor/funcdef.rs).
@@ -484,6 +513,7 @@ fn resolve_host_operator_call(
     params.operator_cost = 0;
     if let Some(id) = host_exact_match(registry, &ids, &tys) {
         note_host_call(params, registry, id);
+        note_view_call(scope, params, registry, id, sym, true);
         let rargs = coerce_domain_arg_list(scope, registry.function(id), rargs, params)?;
         return Ok(Some(host_call_node(
             registry,
@@ -517,6 +547,7 @@ fn resolve_host_operator_call(
             let t = adopt_host_slot(scope, &args[i], lit, &known, &mut rargs[i], agg, params)?;
             tys[i] = t;
             note_host_call(params, registry, id);
+            note_view_call(scope, params, registry, id, sym, true);
             let rargs = coerce_domain_arg_list(scope, registry.function(id), rargs, params)?;
             return Ok(Some(host_call_node(
                 registry,
@@ -569,6 +600,7 @@ pub(crate) fn resolve_host_prefix_operator(
     let tys = vec![t0];
     let found = if let Some(id) = host_exact_match(registry, &ids, &tys) {
         note_host_call(params, registry, id);
+        note_view_call(scope, params, registry, id, sym, true);
         let rargs = coerce_domain_arg_list(scope, registry.function(id), rargs, params)?;
         Some(host_call_node(
             registry,

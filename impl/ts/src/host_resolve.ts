@@ -85,8 +85,8 @@ import { NEG_INFINITY, POS_INFINITY } from "./timestamp.ts";
 import { constArgValue, prepareHostCall } from "./host_prepare.ts";
 import { callInfoOf } from "./host_typeinfo.ts";
 import { genericResult, NO_SIG } from "./host_signature.ts";
-import { coerceDomainArgs, funcTypeSpelling } from "./funcdef.ts";
-import { defTypeOf } from "./opdef.ts";
+import { coerceDomainArgs, funcKey, funcTypeSpelling } from "./funcdef.ts";
+import { defTypeOf, operKey } from "./opdef.ts";
 import {
   callForms,
   checkNamedCall,
@@ -394,6 +394,26 @@ export function hostCallId(node: RExpr): number | null {
   return kregOf(node)?.fn ?? null;
 }
 
+// Record the selected catalog signature before a kernel can erase it from the plan. An
+// operator depends on its implementation separately. Nested view traces are suspended.
+export function noteViewCall(
+  scope: Scope,
+  params: ParamTypes | null,
+  reg: HostFunctions,
+  id: number,
+  name: string,
+  op: boolean,
+): void {
+  if (!params?.viewCalls || scope.catalog.viewTrace === null) return;
+  if (op) {
+    const d = reg.operatorOf(name, id)?.def;
+    if (d) params.viewCalls.push("operator " + operKey(d));
+  } else {
+    const d = reg.functionAt(id).def;
+    if (d) params.viewCalls.push("function " + funcKey(d));
+  }
+}
+
 // noteHostCall records, on the statement being resolved, what a call of host function id implies
 // for a lane attempt: a volatile function's effect cannot be taken back by a discarded attempt, so
 // a subquery body that calls one is not attempt-safe (cost.md §6.1); a non-volatile one is, as a
@@ -665,6 +685,7 @@ function resolveHostOperatorCall(
   const exact = hostExactMatch(reg, ids, tys);
   if (exact !== null) {
     noteHostCall(params, reg, exact);
+    noteViewCall(scope, params, reg, exact, sym, true);
     coerceDomainArgs(scope, reg.functionAt(exact), rargs, params);
     const r = hostCallNode(reg, exact, sym, rargs, true);
     completeHostCall(scope, params, r.node, args);
@@ -687,6 +708,7 @@ function resolveHostOperatorCall(
       rargs[i] = r.node;
       tys[i] = r.type;
       noteHostCall(params, reg, id);
+      noteViewCall(scope, params, reg, id, sym, true);
       coerceDomainArgs(scope, reg.functionAt(id), rargs, params);
       const call = hostCallNode(reg, id, sym, rargs, true);
       completeHostCall(scope, params, call.node, args);
@@ -742,6 +764,7 @@ export function resolveHostPrefixOperator(
   const exact = hostExactMatch(reg, ids, tys);
   if (exact !== null) {
     noteHostCall(params, reg, exact);
+    noteViewCall(scope, params, reg, exact, sym, true);
     coerceDomainArgs(scope, reg.functionAt(exact), rargs, params);
     const r = hostCallNode(reg, exact, sym, rargs, true);
     completeHostCall(scope, params, r.node, args);

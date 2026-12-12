@@ -22,13 +22,17 @@ fn main() -> jed::Result<()> {
         // One of jed's own kernels, with a defaulted parameter.
         // Choose the default before using bump in a stored expression such as an index.
         "CREATE FUNCTION bump(n i64, by i64 DEFAULT 1) RETURNS i64 LANGUAGE internal AS 'int64_add'",
+        "CREATE FUNCTION bump(n i32, by i32 DEFAULT 1) RETURNS i32 LANGUAGE internal AS 'int32_add'",
         "CREATE TABLE orders (id i64 PRIMARY KEY, status order_status)",
+        // The view calls bump(i64, i64), so dropping the i32 overload is safe.
+        "CREATE VIEW order_bumps AS SELECT id, bump(id) AS next_id, status FROM orders",
+        "DROP FUNCTION bump(i32, i32)",
         "INSERT INTO orders VALUES (1, 'paid'), (2, 'new')",
     ] {
         db.execute(sql, &[])?;
     }
     for row in db.query(
-        "SELECT bump(id), bump(id, by => 10), status_label(status) FROM orders ORDER BY id",
+        "SELECT next_id, bump(id, by => 10), status_label(status) FROM order_bumps ORDER BY id",
         &[],
     )? {
         let row = row?;

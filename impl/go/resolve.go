@@ -989,6 +989,9 @@ func missingFromEntry(qualifier string) error {
 // statement (spec/design/api.md §5). types[i] is the inferred scalar type of $(i+1); a nil entry
 // marks a parameter referenced before any context fixed its type.
 type paramTypes struct {
+	// A traced view body collects the SQL definitions selected by resolution (views.md §6.3).
+	// A probe that loses overload selection must discard its calls too.
+	viewCalls []string
 	// operatorCost is the coercion cost of the operator or host call last chosen by a coercion pass
 	// (0 for an exact match), read by resolveBinary to rank a symbol's reserved and host operators
 	// together (builtin-registration.md D1 item 2). Every path choosing an operator sets it once its
@@ -1082,6 +1085,7 @@ type probeMark struct {
 // paramMark is a copy of the paramTypes state resolution changes. resolveDepth is balanced across
 // any resolve, and indexContext and frame are the statement's.
 type paramMark struct {
+	viewCalls    int
 	types        []*colType
 	castOperands []castOperandSlot
 	uncacheable  bool
@@ -1102,6 +1106,7 @@ func markProbe(ag *aggCtx, params *paramTypes) probeMark {
 		return m
 	}
 	m.params = paramMark{
+		viewCalls:    len(params.viewCalls),
 		types:        slices.Clone(params.types),
 		castOperands: slices.Clone(params.castOperands),
 		uncacheable:  params.uncacheable,
@@ -1125,6 +1130,7 @@ func rewindProbe(ag *aggCtx, params *paramTypes, m probeMark) {
 	}
 	// Copied again, so a mark rewound twice (resolveBinary's) restores the same state each time.
 	p := m.params
+	params.viewCalls = params.viewCalls[:p.viewCalls]
 	params.types = slices.Clone(p.types)
 	params.castOperands = slices.Clone(p.castOperands)
 	params.uncacheable = p.uncacheable

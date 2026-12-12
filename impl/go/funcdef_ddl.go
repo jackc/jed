@@ -489,7 +489,7 @@ func exprCallsName(text string, expr *exprNode, unparsed bool, name string) bool
 }
 
 // funcUses finds uses of d. Indexed, constrained and generated expressions
-// have exact bindings. Views and defaults still name a function by text.
+// have exact bindings. At DROP a view uses its currently selected overload (views.md §6.3).
 func (db *engine) funcUses(d *funcDef, dropping []*funcDef) []funcUse {
 	name := d.Name
 	var out []funcUse
@@ -531,15 +531,7 @@ func (db *engine) funcUses(d *funcDef, dropping []*funcDef) []funcUse {
 		}
 	}
 	for _, v := range db.sessionViews() {
-		hit := false
-		if v.Body != nil {
-			req := &privReq{}
-			collectQueryPrivs(v.Body, req, nil)
-			hit = slices.Contains(req.functions, name)
-		} else {
-			hit = textNamesIdentifier(v.Definition, name)
-		}
-		if hit {
+		if db.viewUsesFunction(v, d, len(dropping) > 0) {
 			out = append(out, funcUse{desc: db.viewKindWord(v.Name) + " " + quoteIdentifier(v.Name), view: v.Name})
 		}
 	}
@@ -566,6 +558,21 @@ func (db *engine) funcUses(d *funcDef, dropping []*funcDef) []funcUse {
 		}
 	}
 	return out
+}
+
+// Keep the conservative name check for RENAME and a body that cannot be planned.
+func (db *engine) viewUsesFunction(v *viewDef, d *funcDef, dropping bool) bool {
+	if v.Body == nil {
+		return textNamesIdentifier(v.Definition, d.Name)
+	}
+	if dropping {
+		if _, trace, err := db.traceViewBody(v.Body); err == nil {
+			return slices.Contains(trace.calls, "function "+d.key())
+		}
+	}
+	req := &privReq{}
+	collectQueryPrivs(v.Body, req, nil)
+	return slices.Contains(req.functions, d.Name)
 }
 
 // dropFunctions drops definitions, with their users under CASCADE.

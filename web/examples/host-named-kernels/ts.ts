@@ -36,10 +36,16 @@ export function configure(builder: EnvironmentBuilder): void {
 // await db.run(
 //   "CREATE FUNCTION bump(n i64, by i64 DEFAULT 1) RETURNS i64 LANGUAGE internal AS 'int64_add'"
 // );
+// await db.run(
+//   "CREATE FUNCTION bump(n i32, by i32 DEFAULT 1) RETURNS i32 LANGUAGE internal AS 'int32_add'"
+// );
 // await db.run('CREATE TABLE orders (id i64 PRIMARY KEY, status order_status)');
+// // The view calls bump(i64, i64), so dropping the i32 overload is safe.
+// await db.run('CREATE VIEW order_bumps AS SELECT id, bump(id) AS next_id, status FROM orders');
+// await db.run('DROP FUNCTION bump(i32, i32)');
 // await db.run("INSERT INTO orders VALUES (1, 'paid'), (2, 'new')");
 // for (const r of await db.all(
-//   'SELECT bump(id) AS a, bump(id, by => 10) AS b, status_label(status) AS c FROM orders ORDER BY id'
+//   'SELECT next_id AS a, bump(id, by => 10) AS b, status_label(status) AS c FROM order_bumps ORDER BY id'
 // )) {
 //   console.log(`${r.a} | ${r.b} | ${r.c}`);
 //   // 2 | 11 | order is paid

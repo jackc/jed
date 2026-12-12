@@ -14910,8 +14910,8 @@ export class Engine {
     return { kind: "statement", cost: 0n, rowsAffected: null };
   }
 
-  // Stored scalar expressions pin one SQL signature. Defaults, views and function bodies retain
-  // their name-based checks. Only the pinned uses constrain changing parameter defaults.
+  // Stored scalar expressions pin one SQL signature. A view uses its currently selected
+  // overload at DROP. Only the pinned uses constrain changing parameter defaults.
   private funcUses(d: FuncDef, dropping: readonly FuncDef[], pinnedOnly = false): FuncUse[] {
     const uses = (deps: readonly HostFuncDep[] | undefined): boolean =>
       deps?.some((dep) => depNamesDefinition(dep, d)) ?? false;
@@ -14965,15 +14965,7 @@ export class Engine {
     }
     if (pinnedOnly) return out;
     for (const v of this.sessionViews()) {
-      let hit: boolean;
-      if (v.body !== null) {
-        const req = emptyPrivReq();
-        collectQueryPrivs(v.body, req, new Set());
-        hit = req.functions.includes(name);
-      } else {
-        hit = textNamesIdentifier(v.definition, name);
-      }
-      if (hit) {
+      if (this.viewUsesFunction(v, d, dropping.length > 0)) {
         out.push({
           desc: `${this.viewKindWord(v.name)} ${quoteIdentifier(v.name)}`,
           view: v.name,
@@ -15013,6 +15005,21 @@ export class Engine {
       }
     }
     return out;
+  }
+
+  private viewUsesFunction(v: ViewDef, d: FuncDef, dropping: boolean): boolean {
+    if (v.body === null) return textNamesIdentifier(v.definition, d.name);
+    if (dropping) {
+      try {
+        return this.traceViewBody(v.body).trace.calls.includes("function " + funcKey(d));
+      } catch (e) {
+        if (!(e instanceof EngineError)) throw e;
+      }
+    }
+    // Keep the conservative name check for RENAME and a body that cannot be planned.
+    const req = emptyPrivReq();
+    collectQueryPrivs(v.body, req, new Set());
+    return req.functions.includes(d.name);
   }
 
   // dropFunctions drops definitions, with their users under CASCADE.
@@ -16130,18 +16137,20 @@ export class Engine {
     this.dropDefinitions({ ops: [], aggs: [], casts: [d] }, dc.cascade);
   }
 
-  // planPrint renders a view body's verbose plan (fingerprint's form for a view).
+  // Include the selected signatures. EXPLAIN can render two overloads identically.
   private planPrint(body: QueryExpr): string {
-    let plan: QueryPlan;
+    let calls: string[];
     const r = new ExplainRender();
     r.verbose = true;
     try {
-      plan = this.traceViewBody(body).plan;
+      const { plan, trace } = this.traceViewBody(body);
+      calls = trace.calls;
       this.renderQueryPlan(r, plan, 0);
     } catch (e) {
       return defFingerprint(e, []);
     }
     let out = "";
+    for (const key of [...new Set(calls)].sort(compareTextC)) out += key + "\u0000";
     for (const row of r.rows) out += `${row.depth}\u0000${row.node}\u0000${row.detail}\u0000`;
     return out;
   }
@@ -24955,7 +24964,9 @@ export class Engine {
     const trace = new ViewTrace();
     this.viewTrace = trace;
     try {
-      const plan = this.planQuery(body, null, [], new ParamTypes());
+      const params = new ParamTypes();
+      params.viewCalls = trace.calls;
+      const plan = this.planQuery(body, null, [], params);
       return { plan, trace };
     } finally {
       this.viewTrace = saved;
@@ -55079,6 +55090,9 @@ function resolveAggregateCall(
     throw noAggOverload(name);
   }
   let h = cands[id]!;
+  if (h.def !== null && params.viewCalls !== null && scope.catalog.viewTrace !== null) {
+    params.viewCalls.push("aggregate " + aggKey(h.def));
+  }
   const isReserved = id < nres;
   // PostgreSQL's checks once the undivided argument list has chosen an aggregate (parse_func.c).
   const withinGroup = e.withinGroup !== undefined && e.withinGroup !== null;

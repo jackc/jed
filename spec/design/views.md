@@ -474,6 +474,25 @@ matches it (pinned against the PG 18 oracle):
 The dependency list is sorted by `(name, kind)` byte order (a type may share a table's name).
 Re-validation (§8) compares the whole list, these kinds included.
 
+### 6.3 SQL-defined functions, aggregates and operators
+
+`DROP FUNCTION`, `DROP AGGREGATE` and `DROP OPERATOR` check the **exact signature selected by
+the view body in the current catalog**, before removing any overload. A dependent view blocks
+the drop (`2BP01`). With `CASCADE` it and its dependents are dropped (§6.1). An unused overload
+of the same name is free to go. For instance, if `tsum(x)` chooses `tsum(i32)`, dropping
+`tsum(i32)` cannot silently redirect the view to `tsum(i64)`, even if both calls print alike.
+
+Trace the selected database definitions during resolution, before an engine kernel takes the
+place of a call in the plan. Use the definition's declared argument types, including omitted
+defaults, and the symbol and operand types for an operator. Discard speculative matches. A nested
+view has its own dependencies. If a view cannot be planned, `DROP FUNCTION` retains its conservative
+name check. This rule covers view bodies, including temporary and materialized views.
+
+Views remain late-bound (§3). Adding a closer overload can change the next read and which
+signature a later drop must protect. PostgreSQL retains the original binding. These signatures
+are never written to the view entry, unlike the bindings of stored scalar expressions
+([extensibility.md §8.0](extensibility.md)).
+
 ## 7. `RENAME` rewrites the stored text
 
 Text binds by name, so a rename of something a view reads must rewrite the view. Each rewrite is a
@@ -750,6 +769,7 @@ Recorded divergences from PostgreSQL (CLAUDE.md §1):
 | `security_barrier` changes no plan | jed pushes only non-trapping, pure outer conditions into a view body, which reveal nothing about a row the view's own `WHERE` rejects (§16.2) |
 | `DROP SEQUENCE` / `DROP TYPE … CASCADE` of an owned sequence or of a type a column uses is `0A000`; PG drops the default or column | `CASCADE` drops only views (§6.2) |
 | A view records no dependency on a collation or host function | neither can be dropped through SQL; a view stores no derived value (§6.2) |
+| A closer SQL overload can redirect a view and its drop dependency | the view body resolves against the current catalog (§6.3) |
 | PG also accepts `ALTER TABLE v SET / RESET (options)` on a view; jed accepts only the `ALTER VIEW` spelling | the `ALTER TABLE` grammar has no option lists |
 | A zero-column view is `0A000` | the canonical text cannot express an empty select list after `*` expansion |
 | `ANALYZE v` succeeds silently; PG also emits a warning | jed has no notice channel |

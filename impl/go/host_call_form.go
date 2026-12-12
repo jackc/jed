@@ -499,6 +499,7 @@ func buildHostCall(s *scope, fc *funcCallExpr, form *hostCallForm, rargs []*rExp
 	}
 	id := form.id
 	noteHostCall(params, reg, id)
+	noteViewCall(s, params, reg, id, fc.Name, op)
 	fn := reg.function(id)
 	if fn.variadicAny && fc.Variadic {
 		// VARIADIC "any" with the keyword: the last argument is passed as it is, and must be an

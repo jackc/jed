@@ -141,7 +141,8 @@ a function's kernel declares is `2BP01`, and renaming such a table is `0A000`.
 
 Indexes, checks and generated columns depend on the specific overload they selected.
 Adding a better match affects new SQL. You can drop an unused overload of the same name.
-Views and ordinary defaults still resolve their calls at use time.
+Views and ordinary defaults resolve their calls at use time. For a [view](../views/#dependencies),
+`DROP FUNCTION` checks the overload it would call now, including any defaulted parameters.
 
 When `CREATE OR REPLACE FUNCTION` changes the kernel behind an indexed signature, reads
 skip the stale index and writes fail with `XX002` until you run `REINDEX`. Affected checks

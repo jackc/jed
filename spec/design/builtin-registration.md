@@ -1211,7 +1211,8 @@ weakens the first and third.
        check what an `internal` or C function returns (its function-call step has no domain
        coercion; checked against PostgreSQL 18: `int4um` declared `RETURNS posint` returns `-5`).
      - **Persisted uses.** Indexes, checks and generated expressions depend on the selected
-       signature ([extensibility.md §8.0](extensibility.md)). Views and defaults conservatively
+       signature ([extensibility.md §8.0](extensibility.md)). At `DROP`, a view body depends on
+       the overload it currently selects ([views.md §6.3](views.md)). Defaults conservatively
        match the name across overloads. A `CHECK`, index, column default or generated column
        using the function makes `DROP FUNCTION` `2BP01` and its `CASCADE` `0A000` (DROP TYPE's precedent, composite.md §7: a
        stored expression is not dropped); a view or another definition's default makes it
@@ -1318,7 +1319,10 @@ weakens the first and third.
      - **Dependencies.** A persisted use (a `CHECK`, default or generated expression, index key
        or predicate, domain check, function `DEFAULT` or view) is stored text. On use,
        v91 restricts scalar resolution for indexes, checks and generated expressions to the
-       overloads selected at admission ([extensibility.md §8.0](extensibility.md)). `DROP` of an operator, aggregate or cast
+       overloads selected at admission ([extensibility.md §8.0](extensibility.md)). Views stay
+       late-bound. Their resolution includes the selected operator and aggregate signatures
+       ([views.md §6.3](views.md)), even when their rendered plans are identical.
+       `DROP` of an operator, aggregate or cast
        re-resolves every persisted use without the dropped definitions; one whose resolution
        changes (an error, another operator, or a fallback such as the I/O cast) is a dependent:
        `2BP01`, with `CASCADE` dropping the views and `0A000` for a stored expression, as D12a's

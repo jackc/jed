@@ -2090,6 +2090,8 @@ export function typeFromResolved(rt: ResolvedType): Type {
 // marks a parameter referenced before any context fixed its type. Shared across every clause so a
 // $1 used in both WHERE and the select list unifies, then finalized.
 export class ParamTypes {
+  // Selected SQL signatures in a traced view body (views.md §6.3), rewound on discarded probes.
+  viewCalls: string[] | null = null;
   // types[i] is $(i+1)'s inferred type: a scalar, or a container — an array, range, or named
   // composite (spec/design/api.md §5) — as the resolved column type the binder coerces into.
   types: (ColType | null)[] = [];

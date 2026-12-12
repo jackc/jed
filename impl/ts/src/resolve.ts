@@ -922,6 +922,7 @@ export function setCastOperandType(params: ParamTypes, e: Expr, t: ResolvedType 
 // without the probe. indexContext is the statement's, so it needs no mark.
 export type ProbeMark = {
   ag: AggMark;
+  viewCalls: number;
   types: (ColType | null)[];
   uncacheable: boolean;
   nonimmutable: boolean;
@@ -937,6 +938,7 @@ export type ProbeMark = {
 export function markProbe(ag: AggCtx, params: ParamTypes): ProbeMark {
   return {
     ag: aggMark(ag),
+    viewCalls: params.viewCalls?.length ?? 0,
     types: [...params.types],
     uncacheable: params.uncacheable,
     nonimmutable: params.nonimmutable,
@@ -955,6 +957,7 @@ export function markProbe(ag: AggCtx, params: ParamTypes): ProbeMark {
 // a mark rewound twice (resolveBinaryWithHosts') restores the same state each time.
 export function rewindProbe(ag: AggCtx, params: ParamTypes, m: ProbeMark): void {
   aggRewind(ag, m.ag);
+  if (params.viewCalls !== null) params.viewCalls.length = m.viewCalls;
   params.types = [...m.types];
   params.uncacheable = m.uncacheable;
   params.nonimmutable = m.nonimmutable;

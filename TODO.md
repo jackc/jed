@@ -54,11 +54,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - `i64range @> 2` is true (PG 42883).
   - `$1 = $2` types the parameters i64 (PG text).
   - the host APIs read every integer as one 64-bit kind (TS `bigint` for an i32 column).
-- [ ] **View dependencies on overloaded definitions.** A view using `tsum(x)` on an `i32` column
-  can silently switch to `tsum(i64)` on `DROP AGGREGATE tsum(i32)` if the plan print stays the same.
-  Check the exact aggregate, function or operator signature at DROP while preserving late binding
-  for views. The stored-expression bindings in [extensibility.md §8.0](spec/design/extensibility.md)
-  cover indexes, checks and stored generation expressions.
 
 ---
 

@@ -966,9 +966,9 @@ func fingerprint(err error, exprs ...*rExpr) string {
 	return b.String()
 }
 
-// planPrint renders a view body's verbose plan (fingerprint's form for a view).
+// planPrint includes the selected signatures. EXPLAIN can render two overloads identically.
 func (db *engine) planPrint(body *queryExpr) string {
-	plan, _, err := db.traceViewBody(body)
+	plan, trace, err := db.traceViewBody(body)
 	if err != nil {
 		return fingerprint(err)
 	}
@@ -977,6 +977,11 @@ func (db *engine) planPrint(body *queryExpr) string {
 		return fingerprint(err)
 	}
 	var b strings.Builder
+	slices.Sort(trace.calls)
+	for _, key := range slices.Compact(trace.calls) {
+		b.WriteString(key)
+		b.WriteByte(0)
+	}
 	for _, row := range r.rows {
 		for _, v := range row[:3] {
 			b.WriteString(v.String())

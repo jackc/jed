@@ -192,6 +192,8 @@ A missing view is `42P01` unless you write `IF EXISTS`. Naming a table (or index
 another view in the same list does not block the drop. `DROP VIEW` on a view that another view reads
 is `2BP01`. `CASCADE` drops the dependent views too, and every view that depends on those.
 
+<span id="dependencies"></span>
+
 ## Dependencies
 
 jed tracks which tables and columns each view reads and refuses changes that would break it:
@@ -216,6 +218,13 @@ Dependencies also cover the **sequences** a view names in `nextval('s')`, `currv
 `CASCADE` drops the dependent views. `ALTER SEQUENCE s RENAME TO s2` updates the views that use `s`.
 Collations and host functions are not tracked: SQL cannot drop them, and a view whose collation or
 function is missing fails with the ordinary error when it is read.
+
+`DROP FUNCTION`, `DROP AGGREGATE` and `DROP OPERATOR` check the **exact overload the view
+uses now**. If `total(x)` calls `total(i32)`, dropping that signature fails with `2BP01`
+even when `total(i64)` could accept the same input. You can drop an unused overload.
+`CASCADE` removes the views that use the dropped signature and their dependents.
+jed resolves the stored query each time it runs, so adding a closer match can change
+which overload the view uses. PostgreSQL keeps the original binding.
 
 ## Renaming tables and columns
 

@@ -27,6 +27,8 @@ import (
 
 // viewTrace is what one traced planning pass of a view body binds (views.md §5/§6/§7).
 type viewTrace struct {
+	// The catalog signatures selected by this body, used at DROP only (§6.3).
+	calls []string
 	// items are the FROM items that bind a catalog table or view, keyed by the table-name token
 	// position. Keyed (not appended) because a pushed-down derived body is planned twice.
 	items map[tokPos]traceItem
@@ -299,7 +301,9 @@ func (db *engine) traceViewBody(body *queryExpr) (queryPlan, *viewTrace, error) 
 	saved := db.viewTrace
 	trace := newViewTrace()
 	db.viewTrace = trace
-	plan, err := db.planQuery(*body, nil, nil, &paramTypes{})
+	params := &paramTypes{viewCalls: []string{}}
+	plan, err := db.planQuery(*body, nil, nil, params)
+	trace.calls = params.viewCalls
 	db.viewTrace = saved
 	return plan, trace, err
 }

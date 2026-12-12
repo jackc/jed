@@ -40,6 +40,8 @@ export type TraceStar = { qualified: boolean; cols: [string | null, string][] };
 
 // ViewTrace is what one traced planning pass of a view body binds (views.md §5/§6/§7).
 export class ViewTrace {
+  // The catalog signatures selected by this body, used at DROP only (§6.3).
+  calls: string[] = [];
   // The FROM items that bind a catalog table or view, keyed by the table-name token position. Keyed
   // (not appended) because a pushed-down derived body is planned twice.
   items: Map<number, TraceItem> = new Map();

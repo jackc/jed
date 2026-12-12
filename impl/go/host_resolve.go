@@ -89,6 +89,21 @@ func genericHostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr
 	return node, result
 }
 
+// noteViewCall records the selected catalog signature before a kernel can erase it from the
+// plan. An operator depends on its implementation separately. Nested view traces are suspended.
+func noteViewCall(s *scope, params *paramTypes, reg *hostRegistry, id int, name string, op bool) {
+	if params == nil || params.viewCalls == nil || !s.catalog.viewTracing() {
+		return
+	}
+	if op {
+		if o := reg.operatorOf(name, id); o != nil && o.def != nil {
+			params.viewCalls = append(params.viewCalls, "operator "+o.def.key())
+		}
+	} else if d := reg.function(id).def; d != nil {
+		params.viewCalls = append(params.viewCalls, "function "+d.key())
+	}
+}
+
 // noteHostCall records, on the statement being resolved, what a call of host function id implies
 // for a lane attempt: a volatile function's effect cannot be taken back by a discarded attempt, so
 // a subquery body that calls one is not attempt-safe (cost.md §6.1); a non-volatile one is, as a
@@ -369,6 +384,7 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 	params.operatorCost = 0
 	if id, ok := hostExactMatch(reg, ids, tys); ok {
 		noteHostCall(params, reg, id)
+		noteViewCall(s, params, reg, id, sym, true)
 		if err := coerceDomainArgs(s, reg.function(id), rargs, params); err != nil {
 			return nil, resolvedType{}, false, err
 		}
@@ -398,6 +414,7 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 			}
 			tys[i] = t
 			noteHostCall(params, reg, id)
+			noteViewCall(s, params, reg, id, sym, true)
 			if err := coerceDomainArgs(s, reg.function(id), rargs, params); err != nil {
 				return nil, resolvedType{}, false, err
 			}
@@ -441,6 +458,7 @@ func resolveHostPrefixOperator(s *scope, sym string, operand exprNode, ag *aggCt
 	rargs, tys := []*rExpr{r0}, []resolvedType{t0}
 	if id, ok := hostExactMatch(reg, ids, tys); ok {
 		noteHostCall(params, reg, id)
+		noteViewCall(s, params, reg, id, sym, true)
 		if err := coerceDomainArgs(s, reg.function(id), rargs, params); err != nil {
 			return nil, resolvedType{}, false, err
 		}

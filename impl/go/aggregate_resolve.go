@@ -357,6 +357,9 @@ func resolveAggregateCall(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	// The call's own entry: a generic aggregate's types as the call bound them, and the call's types
 	// and input collation for its context (HostContext.ArgType, Collation).
 	h := cands[id]
+	if h.def != nil && params.viewCalls != nil && s.catalog.viewTracing() {
+		params.viewCalls = append(params.viewCalls, "aggregate "+h.def.key())
+	}
 	isReserved := id < nres
 	// PostgreSQL's checks once the undivided argument list has chosen an aggregate (parse_func.c).
 	if h.orderedSet && fc.WithinGroup == nil {
