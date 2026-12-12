@@ -39,7 +39,8 @@ against the domain's constraints, as a function argument is. Dropping a type an 
 
 - The symbol is any operator jed's lexer reads (`###`, `@~@`, `<->`). Comparison and pattern
   operators (`=`, `<`, `~~`, …) are closed (`0A000`), and so is a prefix form of a symbol the grammar
-  reads only between two operands (`+`, `*`).
+  reads only between two operands (`+`, `*`). Only the [host registration API](../../api/host-types/)
+  can bind infix `~` and `~~` to predicates over application types.
 - An operator already defined for the symbol and types, or a built-in operator that already accepts
   those operand types, is `42723`.
 - `COMMUTATOR` names the operator that gives the same result with its operands swapped, and

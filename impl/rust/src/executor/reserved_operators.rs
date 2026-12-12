@@ -4,8 +4,8 @@
 //! catalog.toml and kernels.toml) as a host registers an operator — a function naming the row's
 //! engine kernel and the operator naming that function — under the reserved component, while the
 //! reserved tier's scratch registry seeds. The comparison and pattern rows register closed (D8):
-//! their symbols take no host operator. Built once per process on first use and shared by every
-//! environment.
+//! their signatures keep their built-in meaning even alongside a host infix predicate.
+//! Built once per process on first use and shared by every environment.
 //!
 //! The operator matcher ([`ReservedTier::match_binary_operator`]) chooses among a symbol's operators
 //! as PostgreSQL's `oper_select_candidate` does, and every built-in operator resolves through it.

@@ -20,6 +20,8 @@ fn main() -> jed::Result<()> {
     // Register distance, equality and inet_same_family in the type owner's component.
     // Each leaf holds the address body. A subtree keeps the common prefix of its addresses.
     let env = builder.component(jed::hostext::inet::COMPONENT_ID, |b| {
+        let family = HostOperator::new("~", "inet_same_family", "inet", "inet").commutator("~");
+        let b = b.register_operator(family)?;
         let distance = HostFunction::new(
             "gateway_distance",
             vec!["inet", "inet"],

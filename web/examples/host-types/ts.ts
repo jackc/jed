@@ -23,6 +23,13 @@ export function configure(builder: EnvironmentBuilder): void {
   // Register distance, equality and inet_same_family in the type owner's component.
   // Each leaf holds the address body. A subtree keeps the common prefix of its addresses.
   builder.component(INET_COMPONENT_ID, (b) => {
+    b.registerOperator({
+      symbol: '~',
+      function: 'inet_same_family',
+      left: 'inet',
+      right: 'inet',
+      commutator: '~'
+    });
     b.registerFunction({
       name: 'gateway_distance',
       argTypes: ['inet', 'inet'],

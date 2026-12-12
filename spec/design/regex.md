@@ -17,6 +17,11 @@ force backtracking) are excluded. The SQL-standard `SIMILAR TO` is PostgreSQL's 
 this engine (§8f). This is the
 *overriding reason* for the divergence: **determinism (§8/§10) + untrusted-query safety (§13)**.
 
+A plain infix `~` with a host-typed operand may instead resolve to a host
+predicate ([extensibility.md §4.2.2](extensibility.md)). The rules here
+describe a call that resolves to the regex engine. Negated, case-insensitive
+and translated `SIMILAR TO` patterns always use this engine.
+
 The engine is **hand-written in each core** (Rust/Go/TS) like the parser and executor — never
 delegated to a language's native regex library. Native libraries would break the project's
 core invariant three ways: different flavors (leftmost-first vs leftmost-longest), different

@@ -1867,6 +1867,8 @@ const (
 	// OpJsonPathMatch is the `@@` jsonpath-match operator (`jsonb @@ jsonpath` = `jsonb_path_match`)
 	// — jsonpath.md §6.
 	opJsonPathMatch
+	// opTilde lets the binary overload resolver rank plain infix ~ against text regex.
+	opTilde
 	// OpGeneric is a generic infix operator spelled by binaryExpr.Sym (spec/design/grammar.md §4): a
 	// symbol the grammar does not rank, at the "any other operator" rung. No built-in operator uses
 	// one; it resolves against the host operators of its symbol, else 42883.

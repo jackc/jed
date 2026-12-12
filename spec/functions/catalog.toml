@@ -17,7 +17,7 @@ schema_version = 2
 # also bind any GENERIC operator — a symbol that lexes as one operator token the grammar does not
 # rank (grammar.md §4) — so this list is not the whole registrable set; it is the ranked symbols
 # that are open. The comparisons, the regex and LIKE operators and the keyword forms are
-# deliberately absent (their meaning is fixed, builtin-registration.md D8). Codegen'd per core
+# absent here. The narrower predicate rule below applies separately (D8). Codegen'd per core
 # (OVERLOADABLE_OPERATORS).
 overloadable_operators = [
   "+", "-", "*", "/", "%",
@@ -25,6 +25,10 @@ overloadable_operators = [
   "<<", ">>", "&<", "&>", "-|-",
   "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@",
 ]
+
+# Binary predicates permitted through host registration only. A signature must
+# include a host-defined operand and return boolean (extensibility.md §4.2.2).
+host_predicate_operators = ["~", "~~"]
 
 # Built-in function names resolved by hand, outside an [[operator]] / [[aggregate]] / [[set_returning]]
 # / [[window]] row of their own (or beside one): dedicated resolvers, the JSON image and jsonpath

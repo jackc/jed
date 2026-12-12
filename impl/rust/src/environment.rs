@@ -262,13 +262,13 @@ impl EnvironmentBuilder {
     /// [`HostOperator::new`](crate::HostOperator::new) and declaring its commutator, negator and
     /// selectivity class. Built-in operators always resolve first: a host operator serves only
     /// operand types no built-in operator accepts. Fails with `42601` for a symbol jed does not lex,
-    /// `0A000` for a symbol that cannot be overloaded (a comparison or regular-expression operator),
+    /// `0A000` for a closed symbol or an infix `~` or `~~` with no host-defined operand type,
     /// `42704` for an unknown type, `42883` when no such function is registered or the declared
     /// commutator or negator is not registered, `42723` when the operator is already registered or a
     /// built-in operator already accepts the operand types, and `42P13` when a declared fact
     /// contradicts itself (an operator as its own negator, a negator or selectivity class on an
     /// operator that does not return boolean, a commutator or negator already linked to another
-    /// operator). A failed registration changes nothing.
+    /// operator) or an infix `~` or `~~` does not return boolean. A failed registration changes nothing.
     pub fn register_operator(mut self, op: crate::host_type::HostOperator) -> Result<Self> {
         Arc::make_mut(&mut self.contents.functions).register_operator(op)?;
         Ok(self)

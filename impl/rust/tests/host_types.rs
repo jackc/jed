@@ -162,7 +162,14 @@ fn generic_operator_messages() {
         ("a", "ERROR 42601: \"a\" is not an operator"),
         ("=>", "ERROR 42601: \"=>\" is not an operator"),
         ("=", "ERROR 0A000: operator = cannot be overloaded"),
-        ("~~", "ERROR 0A000: operator ~~ cannot be overloaded"),
+        (
+            "~",
+            "ERROR 42P13: the infix ~ predicate must return boolean",
+        ),
+        (
+            "~~",
+            "ERROR 42P13: the infix ~~ predicate must return boolean",
+        ),
     ] {
         let got = match jed::hostext::layouts::register(Environment::builder()).and_then(|b| {
             b.register_operator(jed::HostOperator::new(
@@ -298,12 +305,14 @@ fn host_type_registration_errors() {
         ("--", "blob_has", "blob", "blob", "42601"),
         ("/*", "blob_has", "blob", "blob", "42601"),
         (&"@".repeat(64), "blob_has", "blob", "blob", "42601"),
-        // The closed comparison and pattern symbols (builtin-registration.md D8).
+        // D8 allows infix ~ and ~~ only on a signature with a host type.
         ("=", "blob_has", "blob", "blob", "0A000"),
         ("!=", "blob_has", "blob", "blob", "0A000"),
-        ("~", "blob_has", "blob", "blob", "0A000"),
+        ("~", "blob_has", "blob", "blob", ""),
+        ("~", "text_cat", "text", "text", "0A000"),
         ("!~*", "blob_has", "blob", "blob", "0A000"),
-        ("~~", "blob_has", "blob", "blob", "0A000"),
+        ("~~", "blob_has", "blob", "blob", ""),
+        ("~~", "bytea_has", "bytea", "bytea", "0A000"),
         // A generic operator: any other symbol (D11).
         ("&", "blob_has", "blob", "blob", ""),
         ("<->", "blob_has", "blob", "blob", ""),
@@ -3310,5 +3319,65 @@ fn host_type_class_rule() {
         assert_eq!(run(&db, "SELECT id FROM t"), "1");
         db.close().unwrap();
     }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A newly registered infix predicate wins in fresh SQL. The index still
+/// matches through label's implicit cast to text and the built-in regex.
+#[test]
+fn pattern_operator_reopen_preserves_partial_index() {
+    let path = tmp("pattern_operator.jed");
+    let layouts = jed::hostext::layouts::register(Environment::builder()).unwrap();
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                environment: layouts.clone().build(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for sql in [
+        "CREATE TABLE rx (id i64 PRIMARY KEY, v label, n i64)",
+        "CREATE UNIQUE INDEX rx_key ON rx(n) WHERE v ~ '^a'::text",
+        "INSERT INTO rx VALUES (1,'abc',1)",
+    ] {
+        assert_eq!(run(&db, sql), "", "{sql}");
+    }
+    let matches = "SELECT id FROM rx WHERE v ~ '^a'::text";
+    assert_eq!(run(&db, matches), "1");
+    db.close().unwrap();
+
+    let env = layouts
+        .register_function(
+            HostFunction::new(
+                "label_never_matches",
+                vec!["label", "text"],
+                "bool",
+                Box::new(|_ctx, _args| Ok(Value::Bool(false))),
+            )
+            .volatility(jed::Volatility::Immutable)
+            .component_id("test/label_never_matches"),
+        )
+        .unwrap()
+        .register_operator(jed::HostOperator::new(
+            "~",
+            "label_never_matches",
+            "label",
+            "text",
+        ))
+        .unwrap()
+        .build();
+    let db = open(&path, env);
+    assert_eq!(run(&db, matches), "");
+    let duplicate = "INSERT INTO rx VALUES (2,'abc',1)";
+    assert_eq!(exec_state(&db, duplicate, &[]), "23505");
+    assert_eq!(run(&db, "REINDEX INDEX rx_key"), "");
+    assert_eq!(exec_state(&db, duplicate, &[]), "23505");
+    assert_eq!(run(&db, matches), "");
+    check_integrity(&db, &[]);
+    db.close().unwrap();
     let _ = std::fs::remove_file(&path);
 }

@@ -2682,8 +2682,11 @@ impl ExtensionRegistry {
         if o.prefix {
             return self.register_prefix_operator(o);
         }
-        // jed's own comparison and pattern operators register while seeding, closed (D8).
-        let closed = !crate::host_type::overloadable_symbol(symbol);
+        // The host predicate exception to D8 is infix-only. Both the reserved
+        // tier and SQL CREATE OPERATOR keep their closed-symbol rule.
+        let predicate =
+            !self.seeding && crate::operators::HOST_PREDICATE_OPERATORS.contains(&symbol);
+        let closed = !predicate && !crate::host_type::overloadable_symbol(symbol);
         if closed && !self.seeding {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
@@ -2692,6 +2695,12 @@ impl ExtensionRegistry {
         }
         let l = self.operand_sig(&o.left)?;
         let r = self.operand_sig(&o.right)?;
+        if predicate && !l.is_host() && !r.is_host() {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!("operator {symbol} cannot be overloaded"),
+            ));
+        }
         let sig = [l.clone(), r.clone()];
         let Some(func) = self.operator_function(&o.function, &[&o.left, &o.right], &sig) else {
             return Err(EngineError::new(
@@ -2721,6 +2730,11 @@ impl ExtensionRegistry {
         let bool_result =
             |id: usize| self.functions[id].result == SigType::Scalar(ScalarType::Bool);
         if !bool_result(func) {
+            if predicate {
+                return Err(invalid(format!(
+                    "the infix {symbol} predicate must return boolean"
+                )));
+            }
             if o.negator.is_some() {
                 return Err(invalid("only boolean operators can have negators".into()));
             }

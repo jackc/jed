@@ -2561,6 +2561,8 @@ pub enum BinaryOp {
     JsonPathExists,
     /// The `@@` jsonpath-match operator (`jsonb @@ jsonpath` = `jsonb_path_match`) — jsonpath.md §6.
     JsonPathMatch,
+    /// Plain infix `~` in binary overload resolution. Parsed as Expr::Regex.
+    Tilde,
 }
 
 /// One ORDER BY sort key, in one of three modes resolved at parse time (spec/design/grammar.md §10):

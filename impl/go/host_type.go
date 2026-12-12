@@ -2609,8 +2609,8 @@ type hostOperatorEntry struct {
 	// reserved tier's operator functions (reservedTier.opFns), not of the host registry's — the
 	// first level of an operator's two-level function id (builtin-registration.md §7 step 6c item 3).
 	reserved bool
-	// closed marks a reserved comparison or pattern operator (D8): registered, but a symbol no host
-	// may add an operator to.
+	// closed marks a reserved comparison or pattern operator (D8). Only the
+	// host predicate exception can add other signatures to a closed symbol.
 	closed bool
 	// slots names a reserved polymorphic operator's operand pseudo-types (left, right; "" for a
 	// concrete operand), whose left and right are then noSig.
@@ -3273,10 +3273,10 @@ func (o *HostOperator) WithNegator(symbol string) *HostOperator { o.negator = sy
 func (o *HostOperator) WithSelectivity(s Selectivity) *HostOperator { o.selectivity = s; return o }
 
 // RegisterOperator binds the binary or prefix operator o (spec/design/extensibility.md §4.2.2).
-// Built-in operators always resolve first: a host operator serves only operand types no built-in
-// operator accepts. It fails with SQLSTATE 42601 for a symbol jed does not lex, 0A000 for a symbol
-// that cannot be overloaded (a binary comparison or regular-expression operator, or a prefix form of
-// a symbol the grammar parses only as infix), 42704 for an unknown type, 42883 when no such
+// Infix ~ and ~~ require a host-defined operand type and a boolean result. The built-in text
+// patterns retain their meaning. Registration fails with SQLSTATE 42601 for a symbol jed does
+// not lex, 0A000 for a symbol that cannot be overloaded for these operands (including comparisons
+// and the remaining infix pattern symbols), 42704 for an unknown type, 42883 when no such
 // function is registered or the declared commutator or negator is not registered, 42723 when the
 // operator is already registered or a built-in operator already accepts the operand types, 42P13
 // when a declared fact contradicts itself (an operator as its own negator, a negator or selectivity
@@ -3291,8 +3291,10 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 	if o.prefix {
 		return b.registerPrefixOperator(o)
 	}
-	// jed's own comparison and pattern operators register while seeding, closed (D8).
-	closed := !overloadableSymbol(symbol)
+	// The infix predicate exception belongs only to the host API. Reserved
+	// operators still seed as closed and SQL definitions keep their own gate.
+	predicate := !b.seeding && slices.Contains(hostPredicateOperators, symbol)
+	closed := !overloadableSymbol(symbol) && !predicate
 	if closed && !b.seeding {
 		return newError(FeatureNotSupported, fmt.Sprintf("operator %s cannot be overloaded", symbol))
 	}
@@ -3304,6 +3306,9 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 	r, err := b.operandSig(o.right)
 	if err != nil {
 		return err
+	}
+	if predicate && !l.isHost() && !r.isHost() {
+		return newError(FeatureNotSupported, fmt.Sprintf("operator %s cannot be overloaded", symbol))
 	}
 	fn := b.operatorFunction(o.function, []string{o.left, o.right}, []hostSigType{l, r})
 	if fn < 0 {
@@ -3320,6 +3325,9 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 		return res.host == nil && res.scalar == scalarBool
 	}
 	if !boolResult(fn) {
+		if predicate {
+			return newError(InvalidFunctionDefinition, "the infix "+symbol+" predicate must return boolean")
+		}
 		if o.negator != "" {
 			return newError(InvalidFunctionDefinition, "only boolean operators can have negators")
 		}

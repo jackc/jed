@@ -133,15 +133,17 @@ def arg_coercions
   rows.map { |r| [r["from"], r["to"], r["cost"]] }
 end
 
-# The two trap-classification fields of an operator row (functions.md §15): absent traps ⇒ true.
 # The binary operator symbols a host may overload (extensibility.md §4.2.2, host-types.md §6.1), in
 # catalog order.
-def overloadable_operators
-  syms = TomlRB.load_file(CATALOG)["overloadable_operators"] || []
-  fail!("#{CATALOG}: overloadable_operators is empty") if syms.empty?
-  fail!("#{CATALOG}: overloadable_operators has a duplicate") if syms.uniq.length != syms.length
+def operator_symbols(key)
+  syms = TomlRB.load_file(CATALOG)[key] || []
+  fail!("#{CATALOG}: #{key} is empty") if syms.empty?
+  fail!("#{CATALOG}: #{key} has a duplicate") if syms.uniq.length != syms.length
   syms
 end
+
+def overloadable_operators = operator_symbols("overloadable_operators")
+def host_predicate_operators = operator_symbols("host_predicate_operators")
 
 def hand_resolved_functions
   names = TomlRB.load_file(CATALOG)["hand_resolved_functions"] || []
@@ -472,6 +474,10 @@ def rust_file(ops, aggs, srfs, wins)
     /// The binary operator symbols a host may overload (catalog.toml `overloadable_operators`).
     #[rustfmt::skip]
     pub const OVERLOADABLE_OPERATORS: &[&str] = #{rust_slice(overloadable_operators)};
+
+    /// Infix predicates requiring a host-defined operand and boolean result.
+    #[rustfmt::skip]
+    pub const HOST_PREDICATE_OPERATORS: &[&str] = #{rust_slice(host_predicate_operators)};
   RS
 end
 
@@ -804,6 +810,9 @@ def go_file(ops, aggs, srfs, wins)
     // overloadableOperators are the binary operator symbols a host may overload (catalog.toml
     // overloadable_operators).
     var overloadableOperators = #{go_slice(overloadable_operators)}
+
+    // Infix predicates requiring a host-defined operand and boolean result.
+    var hostPredicateOperators = #{go_slice(host_predicate_operators)}
   GO
 end
 
@@ -1110,6 +1119,9 @@ def ts_file(ops, aggs, srfs, wins)
 
     // The binary operator symbols a host may overload (catalog.toml overloadable_operators).
     export const OVERLOADABLE_OPERATORS: readonly string[] = #{ts_arr(overloadable_operators)};
+
+    // Infix predicates requiring a host-defined operand and boolean result.
+    export const HOST_PREDICATE_OPERATORS: readonly string[] = #{ts_arr(host_predicate_operators)};
   TS
 end
 

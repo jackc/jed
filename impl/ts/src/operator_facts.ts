@@ -16,6 +16,7 @@ import { binaryOpSymbol } from "./resolve.ts";
 // The binary operators with an infix symbol a catalog fact can name (every BinaryOp but and, or
 // and generic).
 const SYMBOL_OPS: readonly BinaryOp[] = [
+  "tilde",
   "add",
   "sub",
   "mul",

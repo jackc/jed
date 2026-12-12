@@ -703,7 +703,7 @@ commutator is the operator itself over one type; the later of a pair links both;
 names (Go: `NewHostOperator(...).WithCommutator(s).WithNegator(s).WithSelectivity(c)`).
 
 **Which symbols.** Any symbol that lexes as exactly one operator token ([grammar.md §4](grammar.md)),
-except the closed comparison and pattern symbols below:
+subject to the restrictions below.
 
 | Registrable | Symbols |
 |---|---|
@@ -712,6 +712,7 @@ except the closed comparison and pattern symbols below:
 | range position | `<<` `>>` `&<` `&>` `-\|-` |
 | JSON | `->` `->>` `#>` `#>>` `?` `?\|` `?&` `#-` `@?` `@@` |
 | ranked, no built-in | `^` (its own rung, tighter than `*`) |
+| host predicates | infix `~` and `~~` under the restrictions below |
 | generic | any other operator run: `<->`, `<<=`, `>>=`, `#`, `\|/`, `@-`, … (at most 63 bytes) |
 
 The ranked symbols with a built-in meaning that an overload extends are shared data
@@ -721,15 +722,26 @@ already has ([functions.md §6](functions.md), [grammar.ebnf](../grammar/grammar
 symbol its rung, a generic one the "any other operator" rung. PostgreSQL also fixes precedence by
 symbol rather than by operator.
 
+**Infix host predicates** (`host_predicate_operators` in the catalog, D8).
+The host registration API alone accepts binary `~` and `~~` with at least one
+non-preloaded host operand type and a boolean result. A preloaded type by itself
+does not qualify. SQL `CREATE OPERATOR` keeps the closed-symbol rule. Resolving
+either infix token considers these overloads only when at least one operand
+already has a host-defined type before any implicit cast or unknown-argument
+adoption. Thus an environment cannot capture a text expression or two bare
+string literals. Resolve plain `~` by the usual binary rule below with the
+existing regex operator as its built-in candidate. Symbolic `~~` is a generic
+operator, with no built-in candidate. It does not change keyword `LIKE`.
+The normal host function costs, dependencies and GiST eligibility apply.
+
 Not overloadable:
 
 - **Comparisons**: `=` `<>` `<` `>` `<=` `>=` and `IS [NOT] DISTINCT FROM`. The planner relies on
   what they mean: index matching, equivalence classes, hash and merge joins, sort elision. A host type
   gets them from its Equatable and Ordered methods (§3.2), never from an operator registration.
-- **The regex operators** `~` `~*` `!~` `!~*`. `!~` is `~` with a negation flag, and `SIMILAR TO`
-  desugars to `~`, so these are not independent symbols. PostgreSQL's LIKE spellings `~~` `~~*`
-  `!~~` `!~~*` are closed too (builtin-registration.md D8), though jed lexes them as generic
-  operators.
+- **The remaining pattern symbols** `~*`, `!~`, `!~*`, `~~*`, `!~~` and `!~~*`.
+  The parser carries a negation flag for `!~` and translates `SIMILAR TO`
+  to a regex. Neither can invoke a plain `~` host predicate.
 - **Keyword and structural forms**: `AND` `OR` `NOT`, `IS`, `IN`, `BETWEEN`, `LIKE`/`ILIKE`,
   `AT TIME ZONE`, `::`, `COLLATE`, subscripts, field selection.
 - **Prefix forms of the infix-only symbols** (`+`, `*`, `/`, `<`, …): the grammar parses them only
@@ -780,7 +792,8 @@ added — and the host operators registered for the symbol, matched the way host
 | Case | SQLSTATE |
 |---|---|
 | A symbol that does not lex as exactly one operator token (`=>`, `<->-`, a word, a comment start, longer than 63 bytes) | `42601` |
-| A closed comparison or pattern symbol (`=` `<>` `!=` `<` `>` `<=` `>=` `~` `~*` `!~` `!~*` `~~` `~~*` `!~~` `!~~*`) | `0A000` |
+| A closed comparison or pattern symbol, or infix `~` or `~~` with no host-defined operand type | `0A000` |
+| An infix `~` or `~~` host predicate whose function does not return boolean | `42P13` |
 | No registered function of that name with exactly that two-argument signature (one argument for a prefix operator) | `42883` |
 | A second binding of the same `(symbol, left, right)` | `42723` |
 | A built-in operator already accepts `(left, right)` for that symbol | `42723` |

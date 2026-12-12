@@ -1689,7 +1689,9 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         "band64",
         CastContext::Assignment,
     ))?;
-    b = b.register_operator(HostOperator::new("~=", "band_has", "band64", "i64"))?;
+    for symbol in ["~=", "~", "~~"] {
+        b = b.register_operator(HostOperator::new(symbol, "band_has", "band64", "i64"))?;
+    }
     // A NULL-accepting strategy and a volatile commuted call exercise probe eligibility.
     b = b.register_function(
         HostFunction::new(
@@ -1825,6 +1827,14 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             operators: vec![
                 crate::HostGistOperator {
                     symbol: "~=".to_string(),
+                    right: "i64".to_string(),
+                },
+                crate::HostGistOperator {
+                    symbol: "~".to_string(),
+                    right: "i64".to_string(),
+                },
+                crate::HostGistOperator {
+                    symbol: "~~".to_string(),
                     right: "i64".to_string(),
                 },
                 crate::HostGistOperator {

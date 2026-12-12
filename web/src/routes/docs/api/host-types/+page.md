@@ -34,10 +34,17 @@ On the same environment builder, a host also registers:
   The symbol is one of jed's existing operators (`&&`, `<<`, `+`, `||`, …) or any new one that reads
   as a single operator token (`<<=`, `>>=`, `<->`, `#`, up to 63 characters; see
   the operator tokens section of the Querying page). A new symbol parses at the
-  "any other operator" precedence, like `||`. A symbol that is not one operator token is `42601`;
-  the comparisons `=` `<>` `!=` `<` `>` `<=` `>=` and the pattern operators `~` `~*` `!~` `!~*`
-  `~~` `~~*` `!~~` `!~~*` are not registrable (`0A000`) — they compare bodies, or keys for a type
-  with a custom key (below). Go `NewHostPrefixOperator(symbol, function, operand)` (Rust
+  "any other operator" precedence, like `||`. A symbol that is not one operator token is `42601`.
+  Comparisons and the pattern symbols `~*`, `!~`, `!~*`, `~~*`, `!~~` and `!~~*` are closed
+  to binary overloads (`0A000`).
+
+  You can register **infix `~` and `~~`** for predicates. At least one operand type must be
+  host-defined (`0A000` otherwise) and the function must return `boolean` (`42P13` otherwise).
+  Use a typed operand in the query, for example `gateway ~ '10.1.0.1'::inet` in the example below.
+  Two string literals still use regular-expression matching for `~`. Keyword `LIKE`,
+  `SIMILAR TO` and the SQL `CREATE OPERATOR` restrictions stay the same.
+
+  Go `NewHostPrefixOperator(symbol, function, operand)` (Rust
   `HostOperator::prefix`, TypeScript `prefix: true`) registers a **prefix** operator such as PostgreSQL's `~inet`: the symbol is
   `-` or any operator that can stand before its operand (`~`, `!!`, `@-`; not `+` or `*`, `0A000`), it
   may declare a negator and a selectivity class when it returns `boolean`, and it may not declare a
@@ -253,7 +260,9 @@ only on the public API: Go `hostext/inet`, Rust `jed::hostext::inet`, TypeScript
 It registers the two types with PostgreSQL's input and output rules, the network functions
 (`masklen`, `network`, `broadcast`, `host`, `netmask`, `set_masklen`, `inet_merge`, `abbrev`, …),
 the casts, the operators `<<` `<<=` `>>` `>>=` `&&` and inet arithmetic, and the `inet_ops` GiST
-operator class. The example below adds a second class for gateway addresses. Its illustrative
+operator class. The example below binds infix `~` to `inet_same_family` so two addresses
+match if both are IPv4 or both are IPv6. It also adds a second class for gateway addresses.
+Its illustrative
 `<->` operator counts positions where the encoded bytes differ, including missing bytes.
 A mismatch in the common prefix of a subtree contributes to every distance below it.
 The class uses that count as its lower bound.
@@ -277,6 +286,7 @@ CREATE INDEX route_prefix ON route USING gist (masklen(net));
 -- The routes containing an address, most specific first (the GiST index bounds the scan).
 SELECT net, gateway FROM route WHERE net >>= '10.1.2.77' ORDER BY masklen(net) DESC;
 SELECT id FROM route WHERE gateway = '10.1.0.1'::inet;
+SELECT id FROM route WHERE gateway ~ '10.1.0.1'::inet;
 SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1;
 
 -- A functional GiST key can use the scalar class of a host function's result.

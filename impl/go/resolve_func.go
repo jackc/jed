@@ -2581,6 +2581,8 @@ func valueToOptTextArray(v Value) []*string {
 // `operator does not exist` message (only the comparison operators reach resolveQuantified).
 func binaryOpSymbol(op binaryOp) string {
 	switch op {
+	case opTilde:
+		return "~"
 	case opEq:
 		return "="
 	case opNe:

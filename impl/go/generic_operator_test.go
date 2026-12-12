@@ -33,7 +33,8 @@ var registerOperatorMessageCases = []struct{ sym, want string }{
 	{"a", `ERROR 42601: "a" is not an operator`},
 	{"=>", `ERROR 42601: "=>" is not an operator`},
 	{"=", "ERROR 0A000: operator = cannot be overloaded"},
-	{"~~", "ERROR 0A000: operator ~~ cannot be overloaded"},
+	{"~", "ERROR 42P13: the infix ~ predicate must return boolean"},
+	{"~~", "ERROR 42P13: the infix ~~ predicate must return boolean"},
 }
 
 func engineMessage(err error) string {

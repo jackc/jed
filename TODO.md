@@ -623,6 +623,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [x] **Host types, casts, operators and GiST opclasses.** → [host-types.md](spec/design/host-types.md)
   (extensibility.md §14 steps 4c–7, `format_version` 67). Worked example: PostgreSQL's `inet`/`cidr`
   with `inet_ops`, shipped with each core and exercised by the corpus (`# load-extension: inet`).
+  - [x] Permit host predicates under infix `~` and `~~` with a host-typed operand ([D8](spec/design/builtin-registration.md)).
   - [ ] _follow-on:_ prefix (unary) host operators (PostgreSQL's `~inet`).
   - [ ] _follow-on:_ a host comparator and key encoder for a type whose order cannot be its bytes;
     a non-orderable host type.

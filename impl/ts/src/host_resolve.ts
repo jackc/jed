@@ -102,7 +102,7 @@ import {
   isHostRegistered,
   probeHostArg,
 } from "./host_unify.ts";
-import type { OperatorDesc } from "./operators.ts";
+import { HOST_PREDICATE_OPERATORS, type OperatorDesc } from "./operators.ts";
 import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
 import { isAdaptableOperand, resolveParamNode } from "./kernels.ts";
 import {
@@ -659,6 +659,8 @@ function resolveHostOperatorCall(
     rargs.push(r.node);
     tys.push(r.type);
   }
+  // D8 requires a host-typed operand before adopting unknowns or inserting casts.
+  if (HOST_PREDICATE_OPERATORS.includes(sym) && !tys.some(isHostRegistered)) return null;
   params.operatorCost = 0;
   const exact = hostExactMatch(reg, ids, tys);
   if (exact !== null) {
@@ -1337,6 +1339,7 @@ export function isOperatorMismatch(err: unknown): boolean {
 
 // The binary operators a host may bind, for mapping a registered symbol to its operator.
 const OVERLOADABLE_BINARY_OPS: readonly BinaryOp[] = [
+  "tilde",
   "add",
   "sub",
   "mul",

@@ -361,6 +361,11 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 		}
 		rargs[i], tys[i] = r, t
 	}
+	// An infix host predicate needs a host operand as written, before
+	// adopting unknown literals or inserting implicit casts (D8).
+	if slices.Contains(hostPredicateOperators, sym) && !isHostRegistered(tys[0]) && !isHostRegistered(tys[1]) {
+		return nil, resolvedType{}, false, nil
+	}
 	params.operatorCost = 0
 	if id, ok := hostExactMatch(reg, ids, tys); ok {
 		noteHostCall(params, reg, id)
@@ -880,13 +885,13 @@ func isOperatorMismatch(err error) bool {
 	return false
 }
 
-// closedOperators are the comparison and pattern symbols no registration may bind
+// closedOperators are the comparison and pattern symbols SQL definitions may not bind
 // (builtin-registration.md D8): their meaning comes from a type's equality and order, or is the
 // regex / LIKE match. `~~` and its relatives are PostgreSQL's spellings of LIKE, which jed lexes as
 // generic operators.
 var closedOperators = []string{"=", "<>", "!=", "<", ">", "<=", ">=", "~", "~*", "!~", "!~*", "~~", "~~*", "!~~", "!~~*"}
 
-// overloadableSymbol reports whether a host may bind symbol (extensibility.md §4.2.2): a generic
+// overloadableSymbol reports whether SQL may bind symbol (extensibility.md §4.2.2): a generic
 // operator (a symbol the grammar does not rank), or a ranked symbol whose built-in meaning an
 // overload extends (catalog.toml overloadable_operators) — never a closed comparison or pattern
 // symbol.

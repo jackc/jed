@@ -1197,6 +1197,10 @@ id = "host.operators"
 description = "Host operators (spec/design/host-types.md §6, extensibility.md §4.2.2): a host overloads an existing binary operator symbol (including << <<= >> >>= && + -) over typed operands with a registered host function. Resolution follows PostgreSQL: an exact (L,R) match wins, an unknown operand (literal, NULL or parameter) assumes the other side's type, then implicit host casts; more than one candidate is 42725, none 42883. A host comparison between two host types applies the one implicit direction. Charged as the function's declared cost. Builds on host.types."
 
 [[capability]]
+id = "host.infix_predicates"
+description = "Restricted binary ~ and ~~ host predicates with a host-defined operand and boolean result (extensibility.md §4.2.2). Only an already host-typed operand enables them. Text regex, pattern keywords, comparisons, prefix operators and CREATE OPERATOR are unchanged. Builds on host.operators."
+
+[[capability]]
 id = "host.gist_opclass"
 description = "Host GiST operator classes (spec/design/host-types.md §7): a host registers a named opclass for its type (leaf key, union, consistent) naming the host operators it accelerates; CREATE INDEX … USING gist (col [opclass]) builds a jed GiST tree over host-produced bounds, and WHERE col OP const for an accelerated operator bounds the scan by descending it (consistent over each bound, the operator re-applied as the residual — results identical to the full scan). A named opclass that is not the type's is 42704; a host type without a GiST opclass is 42704 for USING gist. A file opened without the type keeps the index unused and commits it with empty interior bounds. Cost as query.gist_scan. Builds on host.operators and ddl.gist_index."
 

@@ -1581,6 +1581,19 @@ function resolveNode(
         ? resolveLikeStep(scope, e, ag, params)
         : resolveLikeExpr(scope, e, ag, params);
     case "regex":
+      if (!e.negated && !e.insensitive && !e.similar && hostBinaryCandidate(scope, "tilde")) {
+        // An outer type probe can revisit this expression. Rank its operands once
+        // per scope so nested probes do not multiply. Rebuild the chosen call
+        // each time to collect bindings, costs and parameter types as usual.
+        const host = scope.hostTilde?.get(e);
+        if (host === true) return resolveGenericOperator(scope, "~", e.lhs, e.rhs, ag, params);
+        if (host === undefined) {
+          const r = resolveBinaryWithHosts(scope, "tilde", e.lhs, e.rhs, ag, params, e);
+          scope.hostTilde ??= new Map();
+          scope.hostTilde.set(e, r.node.kind !== "regex");
+          return r;
+        }
+      }
       return castsHostToBuiltin(hostRegistryOf(scope))
         ? resolveRegexStep(scope, e, ag, params)
         : resolveRegexExpr(scope, e, ag, params);
@@ -4460,6 +4473,13 @@ export function resolveBuiltinBinary(
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
   switch (op) {
+    case "tilde":
+      return resolveRegexExpr(
+        scope,
+        { kind: "regex", lhs, rhs, negated: false, insensitive: false, similar: false },
+        ag,
+        params,
+      );
     case "add":
     case "sub":
     case "mul":
@@ -6087,6 +6107,8 @@ function regexOperatorSymbol(negated: boolean, insensitive: boolean): string {
 // `operator does not exist` message.
 export function binaryOpSymbol(op: BinaryOp): string {
   switch (op) {
+    case "tilde":
+      return "~";
     case "eq":
       return "=";
     case "ne":

@@ -946,10 +946,9 @@ ineligible for the columnar lanes' attempt, as a reconciling cast does.
 
 Built as decided in [extensibility.md §4.2.2](extensibility.md): `register_operator` binds an existing binary symbol to a registered host
 function of exactly that two-argument signature, for operand types the built-in operators reject.
-The registration errors, the not-overloadable set (comparisons, regex operators, keyword forms,
-prefix operators), and "the built-in resolution runs first and its error stands when no host
-operator matches" are as written there. The overloadable symbols are carried as shared data
-(`overloadable_operators` in [../functions/catalog.toml](../functions/catalog.toml)).
+The registration errors, symbol restrictions and resolution rule are as written there.
+The ranked overloads and restricted infix host predicates are shared data
+(`overloadable_operators` and `host_predicate_operators` in [../functions/catalog.toml](../functions/catalog.toml)).
 
 | | Go | Rust | TS |
 |---|---|---|---|
@@ -979,7 +978,7 @@ builtin-registration.md D11): any run of the operator characters is one token by
 lexing rule, and a symbol the grammar does not rank sits at the "any other operator" rung (the
 rung of `<<` and `&&`, left-associative), where it resolves against the host operators registered
 for it. So a host may bind `<<=`, `>>=`, or any other symbol that lexes as one operator token
-(`<->` for a vector type, `#`, `|/`) except the closed comparison and pattern symbols
+(`<->` for a vector type, `#`, `|/`) subject to the restrictions on comparison and pattern symbols
 ([extensibility.md §4.2.2](extensibility.md)). Lexing never depends on the environment: the run
 is one token whatever is registered, and only its resolution differs. With no host overload that
 matches, `a <<= b` is `42883` *operator does not exist*. Unspaced SQL lexes as PostgreSQL lexes it:
@@ -1554,6 +1553,9 @@ The same class also supports position zero of
 `band_lt(band64, band64)`, registered with the engine kernel `integer_lt`.
 Its bound test accepts exactly when the minimum value is below the probe.
 See `query/host_gist_predicate_jed.test`.
+
+The test extension also registers `~` and `~~` as infix aliases of
+`band_has(band64, i64)` with the same GiST strategy as `~=` in `band_ops`.
 
 The strict, immutable, nontrapping `band_distance(band64, band64)` function implements
 the self-commuting `<^>` operator. It returns the absolute difference after conversion

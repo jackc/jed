@@ -162,6 +162,8 @@ export type BinaryOp =
   // jsonPathMatch is the `@@` jsonpath-match operator (`jsonb @@ jsonpath` = `jsonb_path_match`)
   // — spec/design/jsonpath.md §6. Reuses the path-match kernel.
   | "jsonPathMatch"
+  // The resolver ranks plain infix ~ against host predicates. Its syntax stays a regex node.
+  | "tilde"
   // generic is a generic operator (spec/design/grammar.md §4): a symbol the grammar does not rank, at
   // the "any other operator" rung; the node's `symbol` holds its spelling. It resolves against the
   // host operators of that symbol, and is 42883 when none matches.

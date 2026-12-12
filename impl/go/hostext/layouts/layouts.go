@@ -1239,8 +1239,10 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 	if err := b.RegisterCast(jed.NewHostCast("i64", "band64", "band64", jed.CastAssignment)); err != nil {
 		return err
 	}
-	if err := b.RegisterOperator(jed.NewHostOperator("~=", "band_has", "band64", "i64")); err != nil {
-		return err
+	for _, symbol := range []string{"~=", "~", "~~"} {
+		if err := b.RegisterOperator(jed.NewHostOperator(symbol, "band_has", "band64", "i64")); err != nil {
+			return err
+		}
 	}
 	// A NULL-accepting strategy and a volatile commuted call exercise probe eligibility.
 	orNull := jed.NewHostFunction("band_or_null", []string{"band64", "i64"}, "boolean",
@@ -1322,6 +1324,8 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 		// EXCLUDE … (b WITH =) take the opclass.
 		Operators: []jed.HostGistOperator{
 			{Symbol: "~=", Right: "i64"},
+			{Symbol: "~", Right: "i64"},
+			{Symbol: "~~", Right: "i64"},
 			{Symbol: "~#", Right: "i64"},
 			{Symbol: "=", Right: "band64"},
 		},

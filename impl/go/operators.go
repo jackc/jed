@@ -10887,3 +10887,6 @@ var argCoercions = []argCoercionDesc{
 // overloadableOperators are the binary operator symbols a host may overload (catalog.toml
 // overloadable_operators).
 var overloadableOperators = []string{"+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"}
+
+// Infix predicates requiring a host-defined operand and boolean result.
+var hostPredicateOperators = []string{"~", "~~"}

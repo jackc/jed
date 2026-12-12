@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	jed "github.com/jackc/jed/impl/go"
+	"github.com/jackc/jed/impl/go/hostext/layouts"
 )
 
 // blob is a toy host type: its body is its text, its GiST leaf key the whole body.
@@ -111,12 +112,16 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 		{"--", "blob_has", "blob", "blob", "42601"},
 		{"/*", "blob_has", "blob", "blob", "42601"},
 		{strings.Repeat("@", 64), "blob_has", "blob", "blob", "42601"},
-		// The closed comparison and pattern symbols (builtin-registration.md D8).
+		// The closed comparison and pattern symbols and the host predicate exception (D8).
 		{"=", "blob_has", "blob", "blob", "0A000"},
 		{"!=", "blob_has", "blob", "blob", "0A000"},
-		{"~", "blob_has", "blob", "blob", "0A000"},
+		{"~", "blob_has", "blob", "blob", ""},
+		{"~", "text_cat", "text", "text", "0A000"},
+		{"~", "bytea_has", "bytea", "bytea", "0A000"},
 		{"!~*", "blob_has", "blob", "blob", "0A000"},
-		{"~~", "blob_has", "blob", "blob", "0A000"},
+		{"~~", "blob_has", "blob", "blob", ""},
+		{"~~", "text_cat", "text", "text", "0A000"},
+		{"~~", "bytea_has", "bytea", "bytea", "0A000"},
 		// A generic operator: any other symbol (D11).
 		{"&", "blob_has", "blob", "blob", ""},
 		{"<->", "blob_has", "blob", "blob", ""},
@@ -1104,5 +1109,68 @@ func TestHostTypeClassRule(t *testing.T) {
 			t.Errorf("id: %s", got)
 		}
 		db.Close()
+	}
+}
+
+// The original predicate was a regex through label's implicit cast. A new
+// host overload is visible to fresh queries, including on the same table.
+func TestHostInfixRegexReopen(t *testing.T) {
+	t.Parallel()
+	b := jed.NewEnvironmentBuilder()
+	if err := layouts.Register(b); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "regex.jed")
+	db, err := jed.Create(path, jed.CreateOptions{Open: jed.OpenOptions{Environment: b.Build()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{
+		"CREATE TABLE rx (id i64 PRIMARY KEY, v label, n i64)",
+		"CREATE UNIQUE INDEX rx_key ON rx(n) WHERE v ~ '^a'::text",
+		"INSERT INTO rx VALUES (1,'abc',1)",
+	} {
+		if _, err := db.Exec(t.Context(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const matches = "SELECT id FROM rx WHERE v ~ '^a'::text"
+	if got := queryJoined(t, db, matches); got != "1" {
+		t.Fatalf("initial match = %q, want 1", got)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fn := jed.NewHostFunction("label_match", []string{"label", "text"}, "boolean",
+		func(*jed.HostContext, []jed.Value) (jed.Value, error) { return jed.BoolValue(false), nil }).
+		WithVolatility(jed.VolatilityImmutable).WithComponentID("test/label_match")
+	if err := b.RegisterFunction(fn); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RegisterOperator(jed.NewHostOperator("~", "label_match", "label", "text")); err != nil {
+		t.Fatal(err)
+	}
+	db, err = jed.Open(path, jed.OpenOptions{Environment: b.Build()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if got := queryJoined(t, db, matches); got != "" {
+		t.Fatalf("expected the new host predicate to reject all rows, got %s", got)
+	}
+	checkDuplicate := func() {
+		t.Helper()
+		if _, err := db.Exec(t.Context(), "INSERT INTO rx VALUES (2,'abc',1)"); stateOf(err) != "23505" {
+			t.Fatalf("expected a duplicate in the original regex index, got %v", err)
+		}
+	}
+	checkDuplicate()
+	if _, err := db.Exec(t.Context(), "REINDEX INDEX rx_key"); err != nil {
+		t.Fatal(err)
+	}
+	checkDuplicate()
+	report, err := db.IntegrityCheck(t.Context(), "main", jed.IntegrityCheckOptions{Level: jed.IntegrityFull, MaxFindings: jed.Unlimited})
+	if err != nil || !report.OK() || len(report.Skipped) != 0 {
+		t.Fatalf("integrity: %+v, err %v", report, err)
 	}
 }

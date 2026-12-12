@@ -327,6 +327,9 @@ export class Scope {
   // declined and extensibility.md §4.2.2's step 3 then resolved it (host_resolve.ts
   // hostOperandStep), so a later resolution takes that path directly. Null until the first entry.
   hostOperandSteps: Map<object, boolean> | null = null;
+  // Which tier won plain infix ~. A built-in winner can independently require
+  // the implicit-cast retry recorded in hostOperandSteps for the same node.
+  hostTilde: Map<Expr, boolean> | null = null;
   // Set on a LATERAL FENCE only (spec/design/grammar.md §15): the empty scope a parenthesized join's
   // body is planned against when the join is not the first item of its FROM. The fence hides the
   // relations to the join's left from the body's ON clauses and non-LATERAL items (PostgreSQL's
@@ -3606,6 +3609,8 @@ function compositeCastTargetName(to: ColType | null): string {
 
 function explainOp(op: BinaryOp): string {
   switch (op) {
+    case "tilde":
+      return "~";
     case "add":
       return "+";
     case "sub":

@@ -941,10 +941,11 @@ grew out of §8 item 6, was decided later the same day, with its sub-questions s
   immutable and `traps = false` for every registrant (it couples folding to the reordering fact,
   inviting a false `traps = false`, and takes folding away from host calls for no safety gain, since
   a raise is never folded), and keeping two rules.
-- **D8. Comparison and pattern operators — decided 2026-12-09: closed, with no new concept.** The
+- **D8. Comparison and pattern operators — decided 2026-12-09, amended 2026-12-12.** The
   comparison forms (`=` `<>` `<` `<=` `>` `>=`, `IS [NOT] DISTINCT FROM`, and `IN`, `BETWEEN`, the
   simple `CASE` and quantified comparisons built on them) and the pattern operators (`LIKE`,
-  `ILIKE`, `~` and kin) take no host overload. Within one type their meaning is the type's layout
+  `ILIKE`, `~` and kin) are closed except for the two infix symbols below.
+  Within one type the comparisons follow the type's layout
   class or its custom equality, order or key (layout-classes §4), one definition shared by the
   B-tree key, stored-bytes equality, `GROUP BY` and `DISTINCT`, the prover and the estimator, as
   PostgreSQL's default B-tree opclass is. Two different types compare when D9's unification brings
@@ -956,8 +957,18 @@ grew out of §8 item 6, was decided later the same day, with its sub-questions s
   every pair without one has no operator, `42883` (`int = float`, `timestamp = timestamptz`; item 13). Comparing
   `bpchar` with `text` as `text` needs D9's preferred-type rule, since both directions are
   implicit; if D9 cannot reproduce it, that row is D9's recorded exception. A host type reaches
-  the pattern operators through a cast to `text`; a case-insensitive `LIKE` for a `citext`-like
-  type is a matter for the type's collation (§3.6 item 4), not an overload. Rejected: a separate
+  text patterns through a cast to `text`. A case-insensitive `LIKE` for a `citext`-like
+  type is a matter for the type's collation (§3.6 item 4).
+
+  **Infix predicate exception.** Extensions use the same symbols as pattern tests for
+  unrelated predicates such as geometric containment. Casting an operand to text cannot
+  express this operation or identify its GiST strategy. A host may register a boolean
+  binary `~` or `~~` over a signature containing a host-defined type. The operands as
+  written must include a host-typed operand to consider the overload. The comparison
+  and text rules, pattern keywords, negated and case-insensitive forms and SQL
+  `CREATE OPERATOR` keep their previous meaning. See [extensibility.md §4.2.2](extensibility.md).
+
+  Rejected: a separate
   registrable comparable pair (a second mechanism beside implicit casts that could disagree with
   them), and PostgreSQL's open comparison operators tied to operator families (the planner trusts
   `=` and `<` to match the key image, so an overload that disagreed would give wrong index results;
@@ -1937,8 +1948,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
         engine-kernel function may take a polymorphic slot, meeting only the contract slot of the
         same pseudo-type (`array_cat`, `range_union`, …; a host's may not yet), an operator may name
         a polymorphic function, and the comparison and pattern operators (`= <> < > <= >= ~ ~*`, 128
-        registrations) register **closed** (D8): no host may add an operator to their symbols, as
-        before. The keyword forms without a symbol (`AND`, `OR`, `NOT`, `IS [NOT] NULL`,
+        registrations) register **closed** (D8). Only the host predicate exception of D8
+        allows another signature under a closed symbol. The keyword forms without a symbol (`AND`, `OR`, `NOT`, `IS [NOT] NULL`,
         `IS [NOT] DISTINCT FROM`, `LIKE`, `ILIKE`) are not operators and keep their kernel path. The
         **operator matcher** (`matchBinaryOperator`) chooses among a symbol's registered operators
         as PostgreSQL's `oper_select_candidate` does: exact operand types; one unknown operand

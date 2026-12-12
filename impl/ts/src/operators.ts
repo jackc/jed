@@ -10557,3 +10557,6 @@ export const ARG_COERCIONS: readonly ArgCoercionDesc[] = [
 
 // The binary operator symbols a host may overload (catalog.toml overloadable_operators).
 export const OVERLOADABLE_OPERATORS: readonly string[] = ["+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"];
+
+// Infix predicates requiring a host-defined operand and boolean result.
+export const HOST_PREDICATE_OPERATORS: readonly string[] = ["~", "~~"];

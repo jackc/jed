@@ -1736,7 +1736,9 @@ function registerBand(b: EnvironmentBuilder): void {
     componentId: componentOf("band64", ["i64"]),
   });
   b.registerCast({ source: "i64", target: "band64", function: "band64", context: "assignment" });
-  b.registerOperator({ symbol: "~=", function: "band_has", left: "band64", right: "i64" });
+  for (const symbol of ["~=", "~", "~~"]) {
+    b.registerOperator({ symbol, function: "band_has", left: "band64", right: "i64" });
+  }
   // A NULL-accepting strategy and a volatile commuted call exercise probe eligibility.
   b.registerFunction({
     name: "band_or_null",
@@ -1860,6 +1862,8 @@ function registerBand(b: EnvironmentBuilder): void {
     // EXCLUDE … (b WITH =) take the opclass.
     operators: [
       { symbol: "~=", right: "i64" },
+      { symbol: "~", right: "i64" },
+      { symbol: "~~", right: "i64" },
       { symbol: "~#", right: "i64" },
       { symbol: "=", right: "band64" },
     ],

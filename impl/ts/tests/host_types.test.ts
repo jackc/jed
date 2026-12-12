@@ -227,7 +227,8 @@ test("generic operator messages", () => {
     ["a", 'ERROR 42601: "a" is not an operator'],
     ["=>", 'ERROR 42601: "=>" is not an operator'],
     ["=", "ERROR 0A000: operator = cannot be overloaded"],
-    ["~~", "ERROR 0A000: operator ~~ cannot be overloaded"],
+    ["~", "ERROR 42P13: the infix ~ predicate must return boolean"],
+    ["~~", "ERROR 42P13: the infix ~~ predicate must return boolean"],
   ] as const) {
     let got = "";
     try {
@@ -313,9 +314,17 @@ test("host type registration errors", () => {
     // The closed comparison and pattern symbols (builtin-registration.md D8).
     ["=", "blob_has", "blob", "blob", "0A000"],
     ["!=", "blob_has", "blob", "blob", "0A000"],
-    ["~", "blob_has", "blob", "blob", "0A000"],
+    ["~", "blob_has", "blob", "blob", ""],
+    ["~", "missing", "text", "text", "0A000"],
+    ["~", "missing", "uuid", "bytea", "0A000"],
+    ["~*", "blob_has", "blob", "blob", "0A000"],
+    ["!~", "blob_has", "blob", "blob", "0A000"],
     ["!~*", "blob_has", "blob", "blob", "0A000"],
-    ["~~", "blob_has", "blob", "blob", "0A000"],
+    ["~~", "blob_has", "blob", "blob", ""],
+    ["~~", "missing", "text", "text", "0A000"],
+    ["~~*", "blob_has", "blob", "blob", "0A000"],
+    ["!~~", "blob_has", "blob", "blob", "0A000"],
+    ["!~~*", "blob_has", "blob", "blob", "0A000"],
     // A generic operator: any other symbol (D11).
     ["&", "blob_has", "blob", "blob", ""],
     ["<->", "blob_has", "blob", "blob", ""],
@@ -4095,5 +4104,43 @@ test("host type class rule", () => {
     } finally {
       db.close();
     }
+  }
+});
+
+// New SQL can use a typed ~ overload. The partial index still uses the implicit label-to-text
+// cast and built-in regex it selected when it was created, including during REINDEX.
+test("reopen preserves the built-in regex in a partial index", () => {
+  const path = join(scratch, "pattern-reopen.jed");
+  const query = "SELECT id FROM rx WHERE v ~ '^a'::text";
+  let db = createDatabase(path, { skipFsync: true, environment: layoutsEnv() });
+  try {
+    db.execute("CREATE TABLE rx (id i64 PRIMARY KEY, v label, n i64)");
+    db.execute("CREATE UNIQUE INDEX rx_key ON rx(n) WHERE v ~ '^a'::text");
+    db.execute("INSERT INTO rx VALUES (1, 'abc', 1)");
+    assert.equal(run(db, query), "1");
+  } finally {
+    db.close();
+  }
+
+  const b = registerLayouts(Environment.builder());
+  b.registerFunction({
+    name: "label_never",
+    argTypes: ["label", "text"],
+    result: "bool",
+    kernel: () => boolValue(false),
+    volatility: "immutable",
+    componentId: "test/label_never",
+  });
+  b.registerOperator({ symbol: "~", function: "label_never", left: "label", right: "text" });
+  db = openDatabase(path, { skipFsync: true, environment: b.build() });
+  try {
+    assert.equal(run(db, query), "");
+    const duplicate = () => db.execute("INSERT INTO rx VALUES (2, 'abc', 1)");
+    assert.equal(stateOf(duplicate), "23505");
+    db.execute("REINDEX INDEX rx_key");
+    assert.equal(stateOf(duplicate), "23505");
+    checkIntegrity(db);
+  } finally {
+    db.close();
   }
 });

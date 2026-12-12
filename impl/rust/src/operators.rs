@@ -11325,3 +11325,7 @@ pub const ARG_COERCIONS: &[ArgCoercionDesc] = &[
 /// The binary operator symbols a host may overload (catalog.toml `overloadable_operators`).
 #[rustfmt::skip]
 pub const OVERLOADABLE_OPERATORS: &[&str] = &["+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"];
+
+/// Infix predicates requiring a host-defined operand and boolean result.
+#[rustfmt::skip]
+pub const HOST_PREDICATE_OPERATORS: &[&str] = &["~", "~~"];

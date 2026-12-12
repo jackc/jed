@@ -51,6 +51,7 @@ import {
   type PreloadedStringIO,
 } from "./engine_codec.ts";
 import { ENGINE_CODEC_ROWS } from "./kernels_gen.ts";
+import { HOST_PREDICATE_OPERATORS } from "./operators.ts";
 import type { CarriedValue, Value } from "./value.ts";
 import type { TypeMod } from "./ast.ts";
 import type { ResolvedType } from "./executor.ts";
@@ -2015,8 +2016,8 @@ export type HostOperatorEntry = {
   // registry's — the first level of an operator's two-level function id (builtin-registration.md §7
   // step 6c item 3).
   reserved?: boolean;
-  // closed marks a reserved comparison or pattern operator (D8): registered, but a symbol no host may
-  // add an operator to.
+  // closed marks a reserved comparison or pattern operator (D8). SQL definitions
+  // cannot bind its symbol. Hosts have the restricted infix predicate exception.
   closed?: boolean;
   // slots names a reserved polymorphic operator's operand pseudo-types (left, right; "" for a
   // concrete operand), whose left and right are then NO_SIG; absent on a concrete operator.
@@ -2959,7 +2960,7 @@ export function hostKindOK(kind: number, classCode: number): boolean {
 
 // ---- registration ----------------------------------------------------------------------------
 
-// The comparison and pattern symbols no registration may bind (builtin-registration.md D8): their
+// The comparison and pattern symbols SQL definitions may not bind (builtin-registration.md D8): their
 // meaning comes from a type's equality and order, or is the regex / LIKE match. `~~` and its
 // relatives are PostgreSQL's spellings of LIKE, which jed lexes as generic operators.
 export const CLOSED_OPERATORS = [
@@ -4049,7 +4050,7 @@ export function registerHostCast<F extends FnSig>(
 // that does not return boolean, a commutator or negator already linked to another operator). A
 // failed registration changes nothing. A host may bind a generic operator (a symbol the grammar does
 // not rank), or a ranked symbol whose built-in meaning an overload extends (catalog.toml
-// `overloadable_operators`) — never a closed comparison or pattern symbol.
+// `overloadable_operators`). The two restricted infix predicates require a host type (D8).
 export function registerHostOperator(
   reg: HostRegistration,
   functions: readonly FnSig[],
@@ -4069,12 +4070,16 @@ export function registerHostOperator(
   // jed's own comparison and pattern operators register while seeding, closed (D8).
   const closed =
     CLOSED_OPERATORS.includes(symbol) || !(overloadable.includes(symbol) || lexing.generic(symbol));
-  if (closed && !seeding) {
+  const predicate = !seeding && HOST_PREDICATE_OPERATORS.includes(symbol);
+  if (closed && !seeding && !predicate) {
     throw engineError("feature_not_supported", `operator ${symbol} cannot be overloaded`);
   }
   const left = o.left ?? "";
   const l = operandSig(reg, left, seeding);
   const r = operandSig(reg, o.right, seeding);
+  if (predicate && !sigIsRegistered(l) && !sigIsRegistered(r)) {
+    throw engineError("feature_not_supported", `operator ${symbol} cannot be overloaded`);
+  }
   const fn = operatorFunction(functions, o.function, [left, o.right], [l, r], seeding);
   if (fn < 0) {
     throw engineError(
@@ -4102,6 +4107,12 @@ export function registerHostOperator(
   const commutator = o.commutator ?? "";
   const negator = o.negator ?? "";
   if (!boolResult(fn)) {
+    if (predicate) {
+      throw engineError(
+        "invalid_function_definition",
+        `the infix ${symbol} predicate must return boolean`,
+      );
+    }
     if (negator !== "") {
       throw engineError("invalid_function_definition", "only boolean operators can have negators");
     }

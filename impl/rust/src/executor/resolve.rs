@@ -21,6 +21,9 @@ pub(crate) fn resolve_builtin_binary(
             resolve_comparison(scope, op, lhs, rhs, agg, params)
         }
         BinaryOp::And | BinaryOp::Or => resolve_and_or(scope, op, lhs, rhs, agg, params),
+        BinaryOp::Tilde => {
+            outline(|| resolve_regex(scope, lhs, rhs, false, false, false, agg, params))
+        }
         BinaryOp::Concat => outline(|| resolve_concat(scope, lhs, rhs, agg, params)),
         // The containment/overlap operators (@>/<@/&&, shared by arrays and ranges) and the five
         // range-only positional/adjacency operators (<</>>/&</&>/-|-) all dispatch here: the operand
@@ -1690,6 +1693,7 @@ pub(crate) fn binary_op_symbol(op: BinaryOp) -> &'static str {
         BinaryOp::JsonDeletePath => "#-",
         BinaryOp::JsonPathExists => "@?",
         BinaryOp::JsonPathMatch => "@@",
+        BinaryOp::Tilde => "~",
     }
 }
 

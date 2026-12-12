@@ -3987,8 +3987,8 @@ pub(crate) struct HostOperatorEntry {
     /// operator functions, not of the registry's — the first level of an operator's two-level
     /// function id.
     pub(crate) reserved: bool,
-    /// A reserved comparison or pattern operator (D8): registered, but a symbol no host may add an
-    /// operator to.
+    /// A reserved comparison or pattern operator closed to SQL definitions (D8).
+    /// A host predicate with its own operand type is a separate registration.
     pub(crate) closed: bool,
     /// A reserved polymorphic operator's operand pseudo-types (left, right; `""` for a concrete
     /// operand), whose `left` and `right` are then the placeholder.
@@ -4218,7 +4218,7 @@ impl HostCast {
     }
 }
 
-/// The comparison and pattern symbols no registration may bind (builtin-registration.md D8): their
+/// The comparison and pattern symbols SQL definitions may not bind (builtin-registration.md D8): their
 /// meaning comes from a type's equality and order, or is the regex / LIKE match. `~~` and its
 /// relatives are PostgreSQL's spellings of LIKE, which jed lexes as generic operators.
 pub(crate) const CLOSED_OPERATORS: &[&str] = &[
@@ -4230,7 +4230,7 @@ pub(crate) fn lexed_binary_symbol(symbol: &str) -> bool {
     crate::lexer::is_operator_symbol(symbol)
 }
 
-/// Whether a host may bind `symbol` (extensibility.md §4.2.2): a generic operator (a symbol the
+/// Whether SQL may bind `symbol` (extensibility.md §4.2.2): a generic operator (a symbol the
 /// grammar does not rank), or a ranked symbol whose built-in meaning an overload extends
 /// (catalog.toml `overloadable_operators`) — never a closed comparison or pattern symbol.
 pub(crate) fn overloadable_symbol(symbol: &str) -> bool {

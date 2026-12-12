@@ -15,6 +15,9 @@ use crate::host_type::{CastContext, HostCastEntry};
 /// be cloned, and a temporary's address reused).
 #[derive(Default)]
 pub(crate) struct HostProbes {
+    /// Plain infix `~` overload decisions, keyed by token location and verified
+    /// against the original expression. True selects the host predicate.
+    pub(crate) infix_tildes: std::collections::BTreeMap<u32, Vec<(Expr, bool)>>,
     /// The type of each built-in call's argument or built-in operator's operand probed
     /// ([`probe_host_arg`]), `None` when it did not resolve.
     pub(crate) args: std::collections::BTreeMap<u32, Vec<(Expr, Option<ResolvedType>)>>,

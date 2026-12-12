@@ -475,6 +475,12 @@ fn resolve_host_operator_call(
         rargs.push(r);
         tys.push(t);
     }
+    // Check the written types before adopting literals or applying casts.
+    if crate::operators::HOST_PREDICATE_OPERATORS.contains(&sym)
+        && !tys.iter().any(super::host_unify::is_host_registered)
+    {
+        return Ok(None);
+    }
     params.operator_cost = 0;
     if let Some(id) = host_exact_match(registry, &ids, &tys) {
         note_host_call(params, registry, id);
@@ -688,6 +694,49 @@ pub(crate) fn resolve_binary(
         return resolve_builtin_binary_step(scope, op, lhs, rhs, agg, params);
     }
     resolve_binary_with_host_operators(scope, op, lhs, rhs, agg, params)
+}
+
+/// Rank plain `~` only once per node and scope. A nested match may be
+/// resolved repeatedly while probing its parent's operands. Rebind the
+/// winning form each time so parameters and aggregates stay in their context.
+#[inline(never)]
+pub(crate) fn resolve_infix_tilde(
+    scope: &Scope,
+    expr: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let Expr::Regex { lhs, rhs, pos, .. } = expr else {
+        unreachable!("plain infix ~ is parsed as a regex");
+    };
+    let key = pos.0;
+    let host = scope
+        .host_probes
+        .borrow()
+        .infix_tildes
+        .get(&key)
+        .and_then(|bucket| {
+            bucket
+                .iter()
+                .find(|(e, _)| e == expr)
+                .map(|(_, host)| *host)
+        });
+    match host {
+        Some(true) => resolve_generic_operator(scope, "~", Some(lhs), rhs, agg, params),
+        Some(false) => resolve_builtin_binary_step(scope, BinaryOp::Tilde, lhs, rhs, agg, params),
+        None => {
+            let result = resolve_binary(scope, BinaryOp::Tilde, lhs, rhs, agg, params)?;
+            let host = !matches!(result.0, RExpr::Regex { .. });
+            scope
+                .host_probes
+                .borrow_mut()
+                .infix_tildes
+                .entry(key)
+                .or_default()
+                .push((expr.clone(), host));
+            Ok(result)
+        }
+    }
 }
 
 /// [`resolve_binary`] for a symbol with host operators registered. Its own never-inlined frame, so
@@ -1270,6 +1319,7 @@ const BINARY_OPS: &[BinaryOp] = &[
     BinaryOp::JsonDeletePath,
     BinaryOp::JsonPathExists,
     BinaryOp::JsonPathMatch,
+    BinaryOp::Tilde,
 ];
 
 /// Whether the built-in resolution of the binary operator spelled `symbol` accepts operands of

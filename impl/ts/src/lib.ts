@@ -1113,6 +1113,7 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // Host-registered types, host operators and host GiST opclasses (spec/design/host-types.md).
   "host.types",
   "host.operators",
+  "host.infix_predicates",
   "host.gist_opclass",
   "host.gist_predicates",
   "host.gist_canonical_union",

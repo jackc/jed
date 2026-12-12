@@ -35,6 +35,10 @@ func main() {
 	// Register distance, equality and inet_same_family in the type owner's component.
 	// Each leaf holds the address body. A subtree keeps the common prefix of its addresses.
 	if err := builder.Component(inet.ComponentID, func(b *jed.EnvironmentBuilder) error {
+		family := jed.NewHostOperator("~", "inet_same_family", "inet", "inet").WithCommutator("~")
+		if err := b.RegisterOperator(family); err != nil {
+			return err
+		}
 		distance := jed.NewHostFunction("gateway_distance", []string{"inet", "inet"}, "f64",
 			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 				a, q := args[0].HostBody(), args[1].HostBody()

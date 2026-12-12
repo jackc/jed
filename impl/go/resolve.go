@@ -154,6 +154,9 @@ type scope struct {
 	// its operands as written declined and extensibility.md §4.2.2's step 3 then resolved it
 	// (hostOperandStep), so a later resolution takes that path directly.
 	hostOperandSteps map[any]bool
+	// hostRegex records which tier won for a plain infix ~ in this scope.
+	// The built-in tier's possible operand conversion is a separate decision.
+	hostRegex map[*regexExpr]bool
 	// subqueryDerivs records each scalar subquery resolved against this scope, keyed by its AST
 	// node, with its output column's collation derivation (spec/design/collation.md §1 "Scalar
 	// subqueries") and typmod (spec/design/create-table-as.md §2). resolve records them when it plans
@@ -4216,6 +4219,25 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				return resolveLike(s, &like, ag, params)
 			}, ag, params)
 	case exprRegex:
+		// Only plain infix ~ participates in binary overload resolution. An
+		// enclosing operand probe may resolve this expression repeatedly.
+		// Remember the winning tier to avoid repeating the nested probes,
+		// but always rebuild the call and collect its plan dependencies.
+		if !e.Regex.Negated && !e.Regex.Insensitive && !e.Regex.Similar && len(hostRegistryOf(s).operatorsFor("~")) > 0 {
+			rx := e.Regex
+			if host, seen := s.hostRegex[rx]; !seen {
+				r, t, err := resolveBinary(s, &binaryExpr{Op: opTilde, Lhs: rx.Lhs, Rhs: rx.Rhs}, ag, params)
+				if err == nil {
+					if s.hostRegex == nil {
+						s.hostRegex = make(map[*regexExpr]bool)
+					}
+					s.hostRegex[rx] = r.hostOp || (r.kreg != nil && r.kreg.op)
+				}
+				return r, t, err
+			} else if host {
+				return resolveGenericOperator(s, "~", &rx.Lhs, rx.Rhs, ag, params)
+			}
+		}
 		// As LIKE: a host operand converts as the operator's last step. SIMILAR TO is `~` over the
 		// translated pattern.
 		sym := "~"
@@ -5417,6 +5439,8 @@ func collatedValueCmp(coll *compiledCollation, a, b Value, m *costMeter) (int, e
 // operators).
 func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	switch b.Op {
+	case opTilde:
+		return resolveRegex(s, &regexExpr{Lhs: b.Lhs, Rhs: b.Rhs}, ag, params)
 	case opAdd, opSub, opMul, opDiv, opMod:
 		// Two untyped operands (a string literal or NULL each) match several arithmetic operators and
 		// none is best: PostgreSQL's 42725 (error-fields.md §11.7).

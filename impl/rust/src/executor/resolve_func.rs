@@ -8410,6 +8410,19 @@ fn resolve_node(
             similar,
             ..
         } => outline(|| {
+            // Only the plain infix token can name a host predicate. Do not
+            // redirect negated regexes or SIMILAR TO's translated pattern.
+            if !*negated
+                && !*insensitive
+                && !*similar
+                && host_registry(scope)
+                    .hosts
+                    .operators_for("~")
+                    .next()
+                    .is_some()
+            {
+                return resolve_infix_tilde(scope, e, agg, params);
+            }
             // As LIKE: a host operand converts as the operator's last step. SIMILAR TO is `~` over
             // the translated pattern.
             let rx = |l: &Expr, r: &Expr, agg: &mut AggCtx, params: &mut ParamTypes| {
@@ -9852,7 +9865,7 @@ fn distinct_node(
 
 /// Resolve `lhs ~ rhs` and its forms, SIMILAR TO's included (grammar.md §22b, §22c).
 #[allow(clippy::too_many_arguments)]
-fn resolve_regex(
+pub(crate) fn resolve_regex(
     scope: &Scope,
     lhs: &Expr,
     rhs: &Expr,
