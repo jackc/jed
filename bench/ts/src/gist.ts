@@ -8,8 +8,22 @@ import {
   render,
 } from "../../../impl/ts/src/tooling.ts";
 
-const [path, rounds, probe, unrelated, edit, verify, insert, remove, extension, ...setup] =
-  process.argv.slice(2);
+const [
+  path,
+  rounds,
+  probe,
+  unrelated,
+  edit,
+  verify,
+  insert,
+  remove,
+  orderedInsert,
+  orderedCheck,
+  extension,
+  ...setup
+] = process.argv.slice(2);
+const second = path + ".mutations";
+const third = path + ".ordered";
 const environment =
   extension === "layouts" ? registerLayouts(Environment.builder()).build() : undefined;
 const seed = createMemoryDatabase({ environment });
@@ -46,20 +60,26 @@ for (let i = 0; i < Number(rounds); i++) {
   db = open();
   read(verify);
   db.close();
-  const second = path + ".mutations";
   writeFileSync(second, image);
-  const commit = (sql: string) => {
-    const d = open(second);
+  const commit = (target: string, sql: string) => {
+    const d = open(target);
     const start = now();
     d.execute(sql);
     const duration = now() - start;
     d.close();
     return duration;
   };
-  const added = commit(insert);
-  const deleted = commit(remove);
+  const added = commit(second, insert);
+  const deleted = commit(second, remove);
   db = open(second);
   read(probe);
   db.close();
-  console.log([opened, elapsed, write, reopen, update, added, deleted, result.join(",")].join(" "));
+  writeFileSync(third, image);
+  const ordered = commit(third, orderedInsert);
+  db = open(third);
+  read(orderedCheck);
+  db.close();
+  console.log(
+    [opened, elapsed, write, reopen, update, added, deleted, ordered, result.join(",")].join(" "),
+  );
 }

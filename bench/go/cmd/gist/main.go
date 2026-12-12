@@ -25,16 +25,18 @@ func main() {
 	check(err)
 	probe, unrelated, edit, verify := os.Args[3], os.Args[4], os.Args[5], os.Args[6]
 	insert, remove := os.Args[7], os.Args[8]
+	orderedInsert, orderedCheck := os.Args[9], os.Args[10]
+	second, third := path+".mutations", path+".ordered"
 	ctx := context.Background()
 	var env *jed.Environment
-	if os.Args[9] == "layouts" {
+	if os.Args[11] == "layouts" {
 		builder := jed.NewEnvironmentBuilder()
 		check(layouts.Register(builder))
 		env = builder.Build()
 	}
 	seed, err := jed.CreateMemory(jed.MemoryOptions{Environment: env})
 	check(err)
-	for _, sql := range os.Args[10:] {
+	for _, sql := range os.Args[12:] {
 		_, err = seed.Exec(ctx, sql)
 		check(err)
 	}
@@ -78,10 +80,9 @@ func main() {
 		check(err)
 		read(verify)
 		check(db.Close())
-		second := path + ".mutations"
 		check(os.WriteFile(second, image, 0o600))
-		commit := func(sql string) time.Duration {
-			d, err := jed.Open(second, opts)
+		commit := func(target, sql string) time.Duration {
+			d, err := jed.Open(target, opts)
 			check(err)
 			start := time.Now()
 			_, err = d.Exec(ctx, sql)
@@ -90,13 +91,19 @@ func main() {
 			check(d.Close())
 			return took
 		}
-		added := commit(insert)
-		deleted := commit(remove)
+		added := commit(second, insert)
+		deleted := commit(second, remove)
 		db, err = jed.Open(second, opts)
 		check(err)
 		read(probe)
 		check(db.Close())
+		check(os.WriteFile(third, image, 0o600))
+		ordered := commit(third, orderedInsert)
+		db, err = jed.Open(third, opts)
+		check(err)
+		read(orderedCheck)
+		check(db.Close())
 		fmt.Println(opened.Nanoseconds(), elapsed.Nanoseconds(), write.Nanoseconds(), reopen.Nanoseconds(),
-			update.Nanoseconds(), added.Nanoseconds(), deleted.Nanoseconds(), strings.Join(result, ","))
+			update.Nanoseconds(), added.Nanoseconds(), deleted.Nanoseconds(), ordered.Nanoseconds(), strings.Join(result, ","))
 	}
 }

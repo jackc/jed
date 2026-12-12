@@ -28,9 +28,10 @@ workers = {
 }
 warmup, samples = workload.values_at("warmup", "samples")
 rounds = warmup + samples
-lanes = %w[gist_open gist_open_probe gist_unrelated_commit gist_reopen_after_commit gist_edit gist_insert gist_delete]
+lanes = %w[gist_open gist_open_probe gist_unrelated_commit gist_reopen_after_commit gist_edit
+           gist_insert gist_delete gist_ordered_insert]
 probe = ENV["JED_GIST_FALLBACK"] == "1" ? "fallback_probe" : "probe"
-sql = [workload.fetch(probe), *workload.values_at("unrelated", "edit", "check", "insert", "delete"),
+sql = [*workload.fetch_values(probe, "unrelated", "edit", "check", "insert", "delete", "ordered_insert", "ordered_check"),
        workload.fetch("extension", ""), *workload.fetch("setup")]
 fingerprint = Digest::SHA256.file(source).hexdigest
 image = nil
@@ -40,18 +41,18 @@ Dir.mktmpdir("jed-gist-") do |tmp|
       path = "#{tmp}/#{core}.jed"
       records = IO.popen([*command, path, rounds.to_s, *sql], &:readlines)
       abort "#{core} worker failed" unless $?.success? && records.size == rounds
-      files = [path, "#{path}.mutations"]
-      hashes = files.map { |p| Digest::SHA256.file(p).hexdigest }
+      files = { path => 2, "#{path}.mutations" => 2, "#{path}.ordered" => 1 }
+      hashes = files.keys.map { |p| Digest::SHA256.file(p).hexdigest }
       image ||= hashes
       abort "#{core} produced a different image" unless hashes == image
-      # Each pair of commits occupies the two meta slots of its own copy.
-      # Count recovery manifest entries in transaction order (format.md).
-      counts = files.flat_map do |p|
+      # Count only the commits made on each copy, in transaction order (format.md).
+      # The ordered insert leaves one meta slot from the source image.
+      counts = files.flat_map do |p, commits|
         size = File.binread(p, 4, 8).unpack1("N")
         metas = [0, size].map { |off| File.binread(p, 44, off) }.sort_by { |m| m[12, 8].unpack1("Q>") }
-        metas.map { |m| m[40, 4].unpack1("N") }
+        metas.last(commits).map { |m| m[40, 4].unpack1("N") }
       end
-      puts "#{core} manifest entries for unrelated commit, update, insert and delete: #{counts.join(', ')}"
+      puts "#{core} manifest entries for unrelated commit, update, insert, delete and ordered insert: #{counts.join(', ')}"
       measurements = records.map do |line|
         fields = line.split
         abort "#{core} unexpected result: #{line}" unless fields.pop == workload.fetch("answer") && fields.size == lanes.length
@@ -62,7 +63,8 @@ Dir.mktmpdir("jed-gist-") do |tmp|
         puts "#{core} #{name} #{(ns / 1e6).round(3)} ms"
         file.puts JSON.generate(bench: name, dataset: "gist", engine: "jed", lang: core, variant: "core",
                                 fingerprint: fingerprint, checksum: workload.fetch("answer"), ns_per_op: ns,
-                                samples_ns: times, image_sha256: image.first, mutation_sha256: image.last, manifest_entries: counts)
+                                samples_ns: times, image_sha256: image[0], mutation_sha256: image[1],
+                                ordered_sha256: image[2], manifest_entries: counts)
       end
     end
   end

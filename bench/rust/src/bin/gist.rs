@@ -8,14 +8,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rounds: usize = args[2].parse()?;
     let (probe, unrelated, edit, verify) = (&args[3], &args[4], &args[5], &args[6]);
     let (insert, delete) = (&args[7], &args[8]);
+    let (ordered_insert, ordered_check) = (&args[9], &args[10]);
     let second = format!("{path}.mutations");
+    let third = format!("{path}.ordered");
     let mut options = MemoryOptions::default();
-    if args[9] == "layouts" {
+    if args[11] == "layouts" {
         options.environment = jed::hostext::layouts::register(jed::Environment::builder())?.build();
     }
     let environment = options.environment.clone();
     let seed = Database::create_memory(options)?;
-    for sql in &args[10..] {
+    for sql in &args[12..] {
         seed.execute(sql, &[])?;
     }
     let image = seed.serialize("main")?;
@@ -58,28 +60,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         db.close()?;
         std::fs::write(&second, &image)?;
-        let mut edits = [0; 2];
-        for (duration, sql) in edits.iter_mut().zip([insert, delete]) {
-            let db = open(&second)?;
+        let commit = |target: &str, sql: &str| -> jed::Result<u128> {
+            let db = open(target)?;
             let start = Instant::now();
             db.execute(sql, &[])?;
-            *duration = start.elapsed().as_nanos();
+            let duration = start.elapsed().as_nanos();
             db.close()?;
-        }
+            Ok(duration)
+        };
+        let added = commit(&second, insert)?;
+        let deleted = commit(&second, delete)?;
         let db = open(&second)?;
         for row in db.query(probe, &[])? {
             result.push(row?[0].render());
         }
         db.close()?;
+        std::fs::write(&third, &image)?;
+        let ordered = commit(&third, ordered_insert)?;
+        let db = open(&third)?;
+        for row in db.query(ordered_check, &[])? {
+            result.push(row?[0].render());
+        }
+        db.close()?;
         println!(
-            "{} {} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {} {}",
             opened.as_nanos(),
             elapsed.as_nanos(),
             write.as_nanos(),
             reopen.as_nanos(),
             update.as_nanos(),
-            edits[0],
-            edits[1],
+            added,
+            deleted,
+            ordered,
             result.join(",")
         );
     }

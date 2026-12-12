@@ -28,9 +28,13 @@ from a fresh local copy with locking and fsync disabled and the OS cache warm.
 The first copy measures open, open through the first point lookup, an insert into
 a different table, reopen after that commit, and an indexed update of the highest
 key. On a second copy the worker inserts a duplicate of the middle key, reopens
-and deletes the original row. Each mutation includes commit. Setup, copying,
-closing, process startup and the final verification of reopened copies are
-outside the samples. Three warmups precede eleven samples.
+and deletes the original row. On a third copy `gist_ordered_insert` measures
+inserting a row whose primary key and GiST key both exceed the previous maximum.
+Both insert timings start from identical bytes on freshly opened handles.
+The ordered case reopens and probes both the old and new maximum keys.
+Each mutation includes commit. Setup, copying, closing, process startup and the
+final verification of reopened copies are outside the samples. Three warmups
+precede eleven samples.
 
 Set `JED_GIST_WORKLOAD=bench/corpus/gist_expression.toml` to repeat the same mutations
 and lookups with a functional key `(v + 1)`. Each probe and verification query uses
@@ -107,8 +111,8 @@ comparison the update and delete respectively took 3.310 → 0.512 and
 3.298 → 0.540 ms in Go, 5.937 → 0.642 and 5.900 → 0.583 ms in Rust, and
 7.193 → 1.637 and 7.035 → 1.529 ms in TypeScript.
 
-The driver checks query results on every iteration, compares both final file hashes
-across cores and reads all four commit manifest counts. Raw samples and medians go
+The driver checks query results on every iteration, compares the three final file
+hashes across cores and reads all five commit manifest counts. Raw samples and medians go
 to `bench/results/gist-<stamp>` or `JED_GIST_RESULTS`. To compare older cores,
 copy the workers and workload into that checkout, set `JED_GIST_ROOT` to its
 path and run the same task. Compare result directories with

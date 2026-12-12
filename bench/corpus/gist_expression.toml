@@ -15,4 +15,6 @@ check = "SELECT id FROM notes WHERE id = 7 AND (SELECT id FROM points WHERE v + 
 # order, reopen and remove its original row by primary key.
 insert = "INSERT INTO points VALUES (2001, 1000)"
 delete = "DELETE FROM points WHERE id = 1000"
-answer = "1000,7,2001"
+ordered_insert = "INSERT INTO points VALUES (2001, 2001)"
+ordered_check = "SELECT id FROM points WHERE v + 1 = 2002 AND (SELECT id FROM points WHERE v + 1 = 2001) = 2000"
+answer = "1000,7,2001,2001"
