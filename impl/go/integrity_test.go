@@ -195,6 +195,7 @@ var integrityGoldenSkips = map[string][]IntegritySkip{
 		{Object: "t_gen_idx", Reason: IntegritySkipMissingHostFunction},
 		{Object: "t_mix_idx", Reason: IntegritySkipMissingHostFunction},
 	},
+	"unparsable_gist_expression.jed": {{Object: "addr_g", Reason: IntegritySkipUnparsableDefinition}},
 	"unparsable_definitions.jed": {
 		{Object: "e_r_excl", Reason: IntegritySkipUnparsableDefinition},
 		{Object: "p_future_idx", Reason: IntegritySkipUnparsableDefinition},

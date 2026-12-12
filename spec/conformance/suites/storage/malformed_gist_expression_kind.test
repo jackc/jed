@@ -1,0 +1,4 @@
+# A reserved index kind cannot carry an expression key.
+# requires: harness.fixture_open, harness.fixture_open_error
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_gist_expression_kind.jed error XX001

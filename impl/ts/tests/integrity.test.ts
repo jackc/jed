@@ -182,6 +182,7 @@ const NOT_CLEAN = (f: string): boolean =>
 // The full-level skips of a golden opened without the extension it was written with: icase's custom
 // key is unknown, so the index over it cannot be derived (host-types.md §2.3, §9).
 const GOLDEN_FULL_SKIPS: Record<string, { object: string; reason: string }[]> = {
+  "unparsable_gist_expression.jed": [{ object: "addr_g", reason: "unparsable_definition" }],
   "host_layouts_table.jed": [{ object: "s_v", reason: "missing_host_type" }],
   // wordset's GIN opclass (builtin-registration.md §7 step 7e) is the layouts extension's, so its
   // index's terms cannot be derived.

@@ -2453,9 +2453,11 @@ test("view unparsable definition loads", () => {
 // byte: an unparsed object's text, and the rest of its entry, are written back unchanged
 // (spec/design/unparsable-definitions.md §2).
 test("unparsable definitions round trip", () => {
-  const image = fixture("unparsable_definitions.jed");
-  const loaded = loadEngine(image, GOLDEN_ENV);
-  assert.ok(bytesEqual(toImage(loaded, GOLDEN_PAGE_SIZE, 1n), image), "re-serialized bytes differ");
+  for (const name of ["unparsable_definitions.jed", "unparsable_gist_expression.jed"]) {
+    const image = fixture(name);
+    const loaded = loadEngine(image, GOLDEN_ENV);
+    assert.ok(bytesEqual(toImage(loaded, GOLDEN_PAGE_SIZE, 1n), image), name);
+  }
 });
 
 // A dependency on a missing table is corruption (XX001): the loader checks every dependency names

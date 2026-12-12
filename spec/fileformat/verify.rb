@@ -3144,6 +3144,16 @@ GIST_EXPRESSION_TABLE = {
   rows: [[1, 9, 1], [2, 10, 17], [3, 3, 5], [4, 1, 8], [5, 6, 8], [6, 11, 14]]
 }.freeze
 
+# The only use of inet is in the index. Supply its leaf values without having to
+# parse the key, just as where: supplies a fixture's partial predicate.
+UNPARSABLE_GIST_EXPRESSION = {
+  name: "t", columns: [col("id", "i32", pk: true), col("addr", "text")],
+  indexes: [{ name: "addr_g", kind: "gist",
+              cols: [{ expr: "addr is future syntax", type: "bytea", host: HOST_TYPES.fetch("inet") }],
+              expression_value: ->(row) { inet_body(row[1]) } }],
+  rows: [[1, "10.0.0.1"], [2, "192.0.2.1"]]
+}.freeze
+
 # An EXCLUDE constraint (v21 — spec/design/gist.md §7/§8, GX3): pins the per-table exclusion catalog
 # list (name + backing GiST index name + the (column, operator) element vector) AND a MULTI-COLUMN
 # GiST index whose leaf bound is a scalar `[min,max]` room component concatenated with a range during
@@ -3846,6 +3856,14 @@ def malformed_binding(name, **changes)
     functions: OPERATOR_TABLE[:functions].select { |f| ["add8", "###"].include?(f[:name]) } }
 end
 
+# No tree pages and no leftover bytes from the missing field. Only the
+# catalog can expose the defect. GIN and reserved kinds have no result descriptor.
+def malformed_gist_expression(name, **changes)
+  ix = UNPARSABLE_GIST_EXPRESSION[:indexes].first.merge(changes)
+  table = UNPARSABLE_GIST_EXPRESSION.merge(indexes: [ix], rows: [])
+  { file: "malformed_gist_expression_#{name}.jed", page_size: 256, tables: [table], malformed: :catalog, reject: true }
+end
+
 MALFORMED_FIXTURES = [
   malformed_binding("origin", origin: 2),
   malformed_binding("signature", arg_types: [{ spelling: "i64" }, "i64"]),
@@ -3872,6 +3890,13 @@ MALFORMED_FIXTURES = [
                indexes: [{ name: "t_g", kind: "gist", cols: [{ expr: "lower ( s )", type: "text" }] }],
                rows: [] }],
     malformed: :catalog, reject: true },
+  malformed_gist_expression("unique", unique: true),
+  malformed_gist_expression("gin", kind: "btree", forged_kind: 1),
+  malformed_gist_expression("kind", kind: "btree", forged_kind: 0xff),
+  malformed_gist_expression("missing_class", forged_opclasses: []),
+  malformed_gist_expression("wrong_class", forged_opclasses: [
+    { type: HOST_TYPES.fetch("cidr"), opclass: "inet_ops", component: "jed.example/inet", version: 0 }
+  ]),
   { file: "malformed_decimal_group.jed", page_size: 256, tables: [DECIMAL_TABLE],
     malformed: :decimal_group, reject: true },
   { file: "malformed_time_value.jed", page_size: 256, tables: [MALFORMED_TIME_TABLE],
@@ -4058,6 +4083,7 @@ FIXTURES = ([
   { file: "gist_range_table.jed", page_size: 256, tables: [GIST_RANGE_TABLE] },
   { file: "gist_scalar_table.jed", page_size: 256, tables: [GIST_SCALAR_TABLE] },
   { file: "gist_expression_table.jed", page_size: 256, tables: [GIST_EXPRESSION_TABLE] },
+  { file: "unparsable_gist_expression.jed", page_size: 256, tables: [UNPARSABLE_GIST_EXPRESSION] },
   { file: "gist_exclude_table.jed", page_size: 256, tables: [GIST_EXCLUDE_TABLE] },
   { file: "exclude_followon_table.jed", page_size: 256, tables: [EXCLUDE_FOLLOWON_TABLE] },
   { file: "gist_followon_table.jed", page_size: 256, tables: [GIST_FOLLOWON_TABLE] },
@@ -4867,13 +4893,13 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
     has_timezone_deps = timezone_deps && (timezone_deps[:dynamic] || !timezone_deps[:zones].empty?)
     orders = index_orders(ix)
     has_key_options = orders.any? { |o| o != [false, false] }
-    opclass_deps = index_opclass_deps(table, ix)
+    opclass_deps = ix[:forged_opclasses] || index_opclass_deps(table, ix)
     # bit5 is_constraint (v50 — the unique index backs a UNIQUE constraint, constraints.md §5.5).
     out << [(ix[:unique] ? 1 : 0) | (ix[:predicate] ? 2 : 0) | (host_deps.empty? ? 0 : 4) | (has_timezone_deps ? 8 : 0) |
             (has_key_options ? 16 : 0) | (ix[:constraint] ? 32 : 0) | (opclass_deps.empty? ? 0 : 64)].pack("C")
 
     # v13: index_kind byte (0 = btree, 1 = GIN); v20: 2 = GiST (gist.md §8).
-    out << [{ "gin" => 1, "gist" => 2 }.fetch(ix[:kind], 0)].pack("C")
+    out << [ix[:forged_kind] || { "gin" => 1, "gist" => 2 }.fetch(ix[:kind], 0)].pack("C")
     # v90: one result descriptor per GiST expression, skipping column keys.
     if ix[:kind] == "gist"
       ix[:cols].each do |key|
@@ -6028,7 +6054,13 @@ end
 # One bound per key. Any NULL omits the row. The caller has tested the predicate first.
 def gist_leaf_bound(table, ix, ops, row)
   ix[:cols].each_with_index.map do |key, i|
-    v = key.is_a?(Hash) ? expr_key_value(table, key[:expr], row).last : row[key]
+    v = if !key.is_a?(Hash)
+          row[key]
+        elsif ix[:expression_value]
+          ix[:expression_value].call(row)
+        else
+          expr_key_value(table, key[:expr], row).last
+        end
     return nil if v.nil?
 
     gist_comp_leaf(ops[i], v)

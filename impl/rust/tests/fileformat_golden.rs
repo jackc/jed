@@ -3145,11 +3145,20 @@ fn view_unparsable_definition_loads() {
 /// (spec/design/unparsable-definitions.md §2).
 #[test]
 fn unparsable_definitions_round_trip() {
-    let image = fixture("unparsable_definitions.jed");
-    let loaded = Database::from_image(&image, golden_env())
-        .unwrap_or_else(|e| panic!("load unparsable_definitions.jed: {}", e.message))
-        .session(SessionOptions::default());
-    assert_eq!(loaded.to_image(GOLDEN_PAGE_SIZE, 1).unwrap(), image);
+    for name in [
+        "unparsable_definitions.jed",
+        "unparsable_gist_expression.jed",
+    ] {
+        let image = fixture(name);
+        let loaded = Database::from_image(&image, golden_env())
+            .unwrap_or_else(|e| panic!("load {name}: {}", e.message))
+            .session(SessionOptions::default());
+        assert_eq!(
+            loaded.to_image(GOLDEN_PAGE_SIZE, 1).unwrap(),
+            image,
+            "{name}"
+        );
+    }
 }
 
 /// A dependency on a missing table is corruption (`XX001`): the loader checks every dependency

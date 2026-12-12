@@ -2213,21 +2213,25 @@ func TestViewUnparsableDefinitionLoads(t *testing.T) {
 // byte: an unparsed object's text, and the rest of its entry, are written back unchanged
 // (spec/design/unparsable-definitions.md §2).
 func TestUnparsableDefinitionsRoundTrip(t *testing.T) {
-	image := fixture(t, "unparsable_definitions.jed")
-	loaded, err := loadEngine(image, NewEnvironment())
-	if err != nil {
-		t.Fatalf("load unparsable_definitions.jed: %v", err)
-	}
-	again, err := loaded.toImage(goldenPageSize, 1)
-	if err != nil {
-		t.Fatalf("ToImage: %v", err)
-	}
-	if !bytes.Equal(again, image) {
-		t.Fatalf("re-serialized image differs from the fixture (%d vs %d bytes)", len(again), len(image))
-	}
-	view := loaded.readSnap().view("u")
-	if view == nil || !view.Unparsed || view.Definition != "select id , v from t where v is future syntax" {
-		t.Fatalf("view u = %+v", view)
+	for _, name := range []string{"unparsable_definitions.jed", "unparsable_gist_expression.jed"} {
+		image := fixture(t, name)
+		loaded, err := loadEngine(image, NewEnvironment())
+		if err != nil {
+			t.Fatalf("load %s: %v", name, err)
+		}
+		again, err := loaded.toImage(goldenPageSize, 1)
+		if err != nil {
+			t.Fatalf("%s ToImage: %v", name, err)
+		}
+		if !bytes.Equal(again, image) {
+			t.Fatalf("%s: re-serialized image differs from the fixture (%d vs %d bytes)", name, len(again), len(image))
+		}
+		if name == "unparsable_definitions.jed" {
+			view := loaded.readSnap().view("u")
+			if view == nil || !view.Unparsed || view.Definition != "select id , v from t where v is future syntax" {
+				t.Fatalf("view u = %+v", view)
+			}
+		}
 	}
 }
 

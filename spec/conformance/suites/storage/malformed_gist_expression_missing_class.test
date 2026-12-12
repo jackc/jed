@@ -1,0 +1,4 @@
+# The inet result requires an opclass dependency, even without any tree pages.
+# requires: harness.fixture_open, harness.fixture_open_error
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_gist_expression_missing_class.jed error XX001

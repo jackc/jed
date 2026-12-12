@@ -372,6 +372,10 @@ const GOLDEN_SKIPS: &[(&str, &[(&str, &str)])] = &[
         &[("s_v", kinds::SKIP_MISSING_HOST_TYPE)],
     ),
     (
+        "unparsable_gist_expression.jed",
+        &[("addr_g", kinds::SKIP_UNPARSABLE_DEFINITION)],
+    ),
+    (
         "unparsable_definitions.jed",
         &[
             ("e_r_excl", kinds::SKIP_UNPARSABLE_DEFINITION),

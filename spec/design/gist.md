@@ -790,7 +790,14 @@ index tree's; only the entry *key bytes* differ (a bounding key, §4). Golden: `
 **Functional GiST (v90)** keeps kind 2, the v26 expression text and ordinary GiST pages.
 After the kind, each expression contributes one scalar or range type descriptor. The
 `gist_expression_table.jed` fixture mixes both with a column and a predicate. The
-`gist` NoREC relation compares a constructed-range probe before indexing, after indexing
+`unparsable_gist_expression.jed` fixture has an `inet` key on a table with no host
+columns. Its stored type and opclass must survive a byte-exact round trip even when
+the SQL cannot be parsed. Reads skip the index and writes or rebuilds fail with
+`XX003` until it is dropped ([unparsable-definitions.md §3.4](unparsable-definitions.md)).
+The `malformed_gist_expression_*` fixtures check catalog errors at open (`XX001`),
+independently of tree traversal.
+
+The `gist` NoREC relation compares a constructed-range probe before indexing, after indexing
 and with a different expression that computes the same range.
 
 **GX2 — no further bump.** The scalar `=` opclass (§6) reuses v20's GiST page types `5`/`6` and the
