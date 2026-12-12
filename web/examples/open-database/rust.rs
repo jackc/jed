@@ -8,7 +8,8 @@ fn main() -> jed::Result<()> {
     // transaction use `db.update(...)` or mint a `Session`.
     let db = Database::create("people.jed", CreateOptions::default())?;
 
-    db.execute("CREATE TABLE person (id i32 PRIMARY KEY, name text NOT NULL)", &[])?;
+    db.execute("CREATE DOMAIN person_name AS text CHECK (VALUE <> '')", &[])?;
+    db.execute("CREATE TABLE person (id i32 PRIMARY KEY, name person_name NOT NULL)", &[])?;
     db.execute("INSERT INTO person VALUES (1, 'Ada'), (2, 'Grace')", &[])?;
 
     // query() returns a row cursor; execute() is for statements that produce no rows. The cursor

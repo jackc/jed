@@ -62,7 +62,7 @@ jed check [--quick] [--constraints] [--max-findings N] [--format text|json] DBFI
   -c SQL                  execute the statements, then exit (repeatable) — script mode
   -f FILE                 execute a SQL file, then exit (repeatable; '-' = stdin) — script mode
   --import-csv TABLE=FILE import an RFC 4180 CSV into TABLE (repeatable) — script mode
-  --dump                  write the database as SQL (sequences, schema, rows, indexes, views),
+  --dump                  write the database as SQL (sequences, types, tables, rows, indexes, views),
                           then exit
   --format FORMAT         script-mode output format:
                           aligned (default) | box | markdown | csv | json
@@ -229,15 +229,35 @@ a quoted `""` as the empty string (the PG `COPY ... CSV` convention — the inve
 sequence, in name byte order, as pg_dump writes them before the tables a default may name them
 from: `CREATE SEQUENCE s INCREMENT BY … MINVALUE … MAXVALUE … START WITH … CACHE … [NO] CYCLE`
 with every option spelled out ([sequences.md](sequences.md) §1), then, unless the counter is
-untouched, `SELECT setval('s', last_value, is_called)`. Then every function definition
-([builtin-registration.md](builtin-registration.md) D12a) in `jed_functions` order, as its
+untouched, `SELECT setval('s', last_value, is_called)`.
+
+Next come all user-defined types, including unused ones. Each `CREATE TYPE` or `CREATE DOMAIN`
+follows the declarations of its field or base types, including array element types. Among ready definitions
+the first name in byte order wins. An [enum](enum.md) lists its labels in current sort order. A
+[composite](composite.md) lists its fields in declaration order with their type modifiers and
+`NOT NULL`. A [domain](domain.md) keeps its declared base, collation and named `NOT NULL`.
+References to a declared type use [`quote_ident`](string-functions.md) so a name like `"char"`
+keeps its meaning in a type position. An array suffix follows the closing quote. Collation
+names always use double quotes, including a column's override of its domain's collation.
+
+The dump writes each function definition
+([builtin-registration.md](builtin-registration.md) D12a) in `jed_functions` order as its
 round-tripping `CREATE FUNCTION`, ahead of the tables whose defaults, checks or generated columns
 may call it — except one whose signature names a table's row type, which follows that table's
 `CREATE TABLE`. Operator, aggregate and cast definitions (D12b) follow the functions in that
 order, each kind in catalog key order, and one naming a table's row type is likewise held back
-until after that table, keeping the kind order. (The dump writes no `CREATE TYPE` or `CREATE DOMAIN` yet, so a database whose
-definitions name an enum, composite or domain does not replay.) Then, per table — in the
-catalog's standing order — a `CREATE TABLE` (columns with typmods, NOT NULL, DEFAULT;
+until after that table, keeping the kind order. Type names in signatures use SQL identifier
+quoting. A user-defined type shadows a table of the same name, so a signature using that type
+does not wait for the table.
+
+Before the tables, `ALTER DOMAIN` restores each domain's stored default and validated checks in
+domain name order, checks in constraint name order. Their expressions can now use the other types
+and functions. Setting defaults after all domains exist also prevents a derived domain from
+inheriting a default its base acquired later ([domain.md §1](domain.md)). A check marked
+`NOT VALID` is added with that flag **after** the table rows, so historical values that predate it
+still load.
+
+Then, per table — in the catalog's standing order — a `CREATE TABLE` (columns with typmods, NOT NULL, DEFAULT;
 table-level `PRIMARY KEY` in key order; named `CHECK`s from their persisted text), one
 `INSERT` per row in primary-key order (a no-PK table dumps in storage order, which replays
 into the same rowids), then `CREATE [UNIQUE] INDEX` statements (after the rows, so a

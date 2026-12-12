@@ -513,7 +513,12 @@ fn dump_replays_into_an_identical_database() {
              CREATE TABLE u (a i64, b i32 UNIQUE); INSERT INTO u VALUES (5, 6); \
              CREATE SEQUENCE counter START 10; SELECT nextval('counter'); \
              CREATE TABLE w (id serial PRIMARY KEY, n i64 DEFAULT nextval('counter')); \
-             INSERT INTO w DEFAULT VALUES; ALTER SEQUENCE w_id_seq RENAME TO w_ids",
+             INSERT INTO w DEFAULT VALUES; ALTER SEQUENCE w_id_seq RENAME TO w_ids; \
+             CREATE TYPE status AS ENUM ('new', 'done'); \
+             CREATE DOMAIN priority AS i32 DEFAULT 1 CHECK (VALUE > 0); \
+             CREATE TYPE item AS (state status, rank priority); \
+             CREATE TABLE work (id i32 PRIMARY KEY, job item); \
+             INSERT INTO work VALUES (1, '(new,2)')",
         ],
         "",
     );
@@ -527,6 +532,14 @@ fn dump_replays_into_an_identical_database() {
     let first = std::fs::read_to_string(&dump_path).unwrap();
     assert!(first.starts_with("BEGIN;\n"), "dump: {first}");
     assert!(first.contains("PRIMARY KEY (id)"), "dump: {first}");
+    assert!(
+        first.contains("CREATE TYPE item AS (state status, rank priority);"),
+        "{first}"
+    );
+    assert!(
+        first.contains("INSERT INTO work VALUES (1, '(new,2)');"),
+        "{first}"
+    );
     assert!(
         first.contains("CREATE UNIQUE INDEX u_b_key ON u (b);"),
         "dump: {first}"

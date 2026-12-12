@@ -224,6 +224,18 @@ program is written in.
 
 ## Copying and exporting a database
 
+To export the example above as SQL and replay it into a fresh file, run
+
+```sh
+jed --readonly people.jed --dump -o people.sql
+jed --create restored.jed -f people.sql
+```
+
+The CLI writes enums, domains and composite types in dependency order before the tables that use
+them. In this example, the script creates `person_name` and restores its check before creating
+`person`. A domain check added with `NOT VALID` goes after the rows so existing values can still
+load.
+
 Close all handles successfully before copying a database file, and prevent another process from
 opening it during the copy. Copying a file while commits are in flight is not a snapshot backup.
 For a live **plaintext** database, `serialize` exports a consistent committed snapshot as bytes

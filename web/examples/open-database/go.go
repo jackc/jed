@@ -20,7 +20,8 @@ func main() {
 	defer db.Close()
 
 	ctx := context.Background()
-	mustExec(db, "CREATE TABLE person (id i32 PRIMARY KEY, name text NOT NULL)")
+	mustExec(db, "CREATE DOMAIN person_name AS text CHECK (VALUE <> '')")
+	mustExec(db, "CREATE TABLE person (id i32 PRIMARY KEY, name person_name NOT NULL)")
 	mustExec(db, "INSERT INTO person VALUES (1, 'Ada'), (2, 'Grace')")
 
 	// Query returns a row cursor; Exec is for statements that produce no rows.

@@ -5,7 +5,8 @@ import { createDatabase, render } from 'jed-ts';
 // createMemoryDatabase() makes a transient in-memory database on either platform.
 const db = await createDatabase('people.jed', { backend: 'typescript' });
 try {
-  await db.execute('CREATE TABLE person (id i32 PRIMARY KEY, name text NOT NULL)');
+  await db.execute("CREATE DOMAIN person_name AS text CHECK (VALUE <> '')");
+  await db.execute('CREATE TABLE person (id i32 PRIMARY KEY, name person_name NOT NULL)');
   await db.execute("INSERT INTO person VALUES (1, 'Ada'), (2, 'Grace')");
 
   // Each bare operation autocommits. Delivery fetches bounded typed batches;

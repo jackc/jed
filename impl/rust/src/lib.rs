@@ -230,8 +230,42 @@ pub mod tooling {
     // `Database::table` / `Session::table`).
     pub use crate::ast::CheckOption;
     pub use crate::catalog::{
-        CompositeType, IdentityKind, IndexKey, IndexKeyExpr, SequenceDef, Table, ViewDef,
+        Column, CompositeType, IdentityKind, IndexKey, IndexKeyExpr, SequenceDef, Table, ViewDef,
     };
+    /// The main database's declared types, each kind in name byte order (cli.md §3).
+    pub struct UserTypes<'a> {
+        pub enums: Vec<&'a crate::catalog::EnumType>,
+        pub composites: Vec<&'a CompositeType>,
+        pub domains: Vec<&'a crate::catalog::DomainType>,
+    }
+
+    /// A column, field or domain base as replayable SQL and the type declaration it depends on.
+    /// A domain overrides the erased type, including whether the declaration itself names an array.
+    pub fn declared_type_sql<'a>(
+        ty: &'a Type,
+        domain: Option<&'a crate::catalog::DomainUse>,
+        decimal: Option<&crate::types::DecimalTypmod>,
+        varchar_len: Option<u32>,
+        temporal: Option<crate::types::TemporalTypmod>,
+    ) -> (String, Option<&'a str>) {
+        let (name, array) = if let Some(d) = domain {
+            (d.name.as_str(), d.element)
+        } else if let Some(name) = ty.user_type_name() {
+            (name, ty.is_array())
+        } else {
+            return (
+                crate::catalog::catalog_type_text(ty, decimal, varchar_len, temporal),
+                None,
+            );
+        };
+        // A bare keyword such as char can denote a different type in this position.
+        let mut sql = crate::executor::quote_ident_text(name);
+        if array {
+            sql.push_str("[]");
+        }
+        (sql, Some(name))
+    }
+
     /// Query-memory accounting underflows (spec/design/memory.md) — the conformance harness's check.
     pub use crate::cost::{QUERY_MEMORY_UNDERFLOWS, query_memory_peak, reset_query_memory_peak};
     /// An index key element's sort order (spec/design/indexes.md §11) — the dump renders it.

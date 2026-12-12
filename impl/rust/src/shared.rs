@@ -5755,6 +5755,21 @@ impl Session {
         self.engine.sequence(name)
     }
 
+    /// The main database's user-defined types, for the CLI dump (cli.md §3).
+    #[doc(hidden)]
+    pub fn user_types(&self) -> crate::tooling::UserTypes<'_> {
+        let snap = self.engine.read_snap();
+        crate::tooling::UserTypes {
+            enums: snap
+                .enum_types_sorted()
+                .into_iter()
+                .map(Arc::as_ref)
+                .collect(),
+            composites: snap.composite_types_sorted(),
+            domains: snap.domains_sorted(),
+        }
+    }
+
     /// Every view of the main database this session sees, in dependency order — a view after every
     /// view it reads, ties in name byte order (spec/design/views.md §11, the CLI dump order). The
     /// [`ViewDef`](crate::tooling::ViewDef) return is the doc-hidden `tooling` introspection seam;
@@ -5766,41 +5781,66 @@ impl Session {
 
     /// Every function, operator, aggregate and cast definition of the main database this session
     /// sees (builtin-registration.md D12): the functions, then the operators, the aggregates and the
-    /// casts, each kind in catalog key order. Each is its recreating statement (the `definition`
-    /// column of `jed_functions`, `jed_operators`, `jed_aggregates` or `jed_casts`) and the type
-    /// spellings its signature names — a function's parameters then its result, an operator's
-    /// operands, an aggregate's arguments then its state, a cast's source then its target. The
-    /// doc-hidden `tooling` seam the CLI dump uses to place a definition after the tables whose row
-    /// types it names (cli.md §3); SQL's catalog relations are the introspection surface.
+    /// casts, each kind in catalog key order. Each is its recreating statement and the tables
+    /// whose row types its signature uses. The CLI dump (cli.md §3) quotes type identifiers in a
+    /// copy of each definition, leaving the catalog's introspection text untouched.
     #[doc(hidden)]
     pub fn function_definitions(&self) -> Vec<(String, Vec<String>)> {
         let snap = self.engine.read_snap();
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        let signature_type = |ty: &mut String, tables: &mut Vec<String>| {
+            if ty.is_empty() {
+                return;
+            }
+            // A declared type can shadow a table of the same name. Ask the signature resolver
+            // which one this spelling actually names before deferring the definition.
+            if snap.table(ty).is_some() && snap.func_type(ty).is_ok_and(|t| t.table.is_some()) {
+                tables.push(ty.clone());
+            }
+            let array = ty.strip_suffix("[]");
+            let base = array.unwrap_or(ty);
+            let mut sql = if snap.type_name_taken(base) || snap.table(base).is_some() {
+                crate::executor::quote_ident_text(base)
+            } else {
+                crate::parser::quote_identifier(base)
+            };
+            if array.is_some() {
+                sql.push_str("[]");
+            }
+            *ty = sql;
+        };
         for d in snap.functions_sorted() {
-            let mut types: Vec<String> = d.params.iter().map(|p| p.ty.clone()).collect();
-            types.push(d.result.clone());
-            out.push((d.create_statement(), types));
+            let mut d = (**d).clone();
+            let mut tables = Vec::new();
+            for p in d.params.iter_mut().chain(d.columns.iter_mut().flatten()) {
+                signature_type(&mut p.ty, &mut tables);
+            }
+            signature_type(&mut d.result, &mut tables);
+            out.push((d.create_statement(), tables));
         }
         for d in snap.operators_sorted() {
-            let mut types = Vec::new();
-            if !d.left.is_empty() {
-                types.push(d.left.clone());
-            }
-            types.push(d.right.clone());
-            out.push((d.create_statement(), types));
+            let mut d = (**d).clone();
+            let mut tables = Vec::new();
+            signature_type(&mut d.left, &mut tables);
+            signature_type(&mut d.right, &mut tables);
+            out.push((d.create_statement(), tables));
         }
         for d in snap.aggregates_sorted() {
-            let mut types = d.args.clone();
-            if !d.stype.is_empty() {
-                types.push(d.stype.clone());
+            let mut d = (**d).clone();
+            let mut tables = Vec::new();
+            for ty in &mut d.args {
+                signature_type(ty, &mut tables);
             }
-            out.push((d.create_statement(), types));
+            signature_type(&mut d.stype, &mut tables);
+            signature_type(&mut d.mstype, &mut tables);
+            out.push((d.create_statement(), tables));
         }
         for d in snap.casts_sorted() {
-            out.push((
-                d.create_statement(),
-                vec![d.source.clone(), d.target.clone()],
-            ));
+            let mut d = (**d).clone();
+            let mut tables = Vec::new();
+            signature_type(&mut d.source, &mut tables);
+            signature_type(&mut d.target, &mut tables);
+            out.push((d.create_statement(), tables));
         }
         out
     }

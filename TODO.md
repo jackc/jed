@@ -171,8 +171,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     §11).
   - [ ] _follow-on (each once its type/operator surface exists):_ opclasses for multiranges, a future
     map type, `pg_trgm`-style trigram `text`, and `intarray`-style array signatures.
-- [ ] **CLI dump** — emit enum, domain and composite definitions before tables that use them
-  so those tables replay ([cli.md §3](spec/design/cli.md)).
 - [x] **Stored and virtual generated columns.** → [generated-columns.md](spec/design/generated-columns.md)
   - [ ] _follow-on:_ persist timezone dependencies for timezone-dependent generation expressions.
   - [ ] _follow-on:_ carry a virtual column's value through an outer join, lifting the `0A000` for a

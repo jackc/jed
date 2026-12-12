@@ -1,5 +1,6 @@
 //! `.dump`-style SQL export (spec/design/cli.md §3): `--dump` writes a SQL script that
-//! recreates the database — every standalone sequence with its current value, then every function
+//! recreates the database — every standalone sequence with its current value, user-defined
+//! types in dependency order, then every function
 //! definition (one naming a table's row type after that table), then the schema (CREATE TABLE with PRIMARY KEY / NOT NULL / DEFAULT / CHECK; a `serial` column as its
 //! pseudo-type, which recreates its owned sequence), one INSERT per row, then CREATE INDEX statements (after the rows, so a replay
 //! builds each index once), then every view (spec/design/views.md §11) and materialized view
@@ -8,10 +9,13 @@
 //! BEGIN/COMMIT so a file-backed replay commits durably once. Replaying the script into a fresh
 //! database yields the same logical state: dump → replay → dump is byte-identical.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
 use jed::Value;
-use jed::tooling::{CheckOption, IdentityKind, SequenceDef, Table};
+use jed::tooling::{
+    CheckOption, Column, IdentityKind, SequenceDef, Table, UserTypes, declared_type_sql,
+};
 
 /// A schema-only replay of the dump's DDL into a scratch in-memory database with the source's
 /// environment, kept in step as the dump is written. The replay names a `serial` column's owned
@@ -91,23 +95,31 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
             writeln!(out, "{setval}")?;
         }
     }
+    let types = type_definitions(db.user_types())?;
+    for stmt in types.create {
+        writeln!(out, "{stmt}")?;
+        shadow.run(&stmt);
+    }
     let names = db.table_names();
     let views = db.views_in_dependency_order();
     // Function, operator, aggregate and cast definitions (builtin-registration.md D12) follow the
-    // sequences, ahead of every table whose default, CHECK, index or generated column may use one:
+    // types, ahead of every table whose default, CHECK, index or generated column may use one:
     // the functions, then the operators, the aggregates and the casts, each in catalog key order. A
     // definition naming a table's row type instead follows the CREATE TABLE of the last such table.
     let mut pending: Vec<(String, Vec<String>)> = Vec::new();
-    for (def, types) in db.function_definitions() {
-        if names_a_table(&types, &names) {
-            pending.push((def, types));
+    for (def, tables) in db.function_definitions() {
+        if !tables.is_empty() {
+            pending.push((def, tables));
         } else {
             let stmt = format!("{def};");
             writeln!(out, "{stmt}")?;
             shadow.run(&stmt);
         }
     }
-    let mut created: Vec<String> = Vec::new();
+    for stmt in types.before_tables {
+        writeln!(out, "{stmt}")?;
+        shadow.run(&stmt);
+    }
     for name in &names {
         // A materialized view's table half is dumped with the view (below), not as a table.
         if views.iter().any(|v| v.materialized && &v.name == name) {
@@ -127,10 +139,12 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
         for stmt in serial_sql(db, &mut shadow, name, &serials) {
             writeln!(out, "{stmt}")?;
         }
-        created.push(name.clone());
+        for (_, tables) in &mut pending {
+            tables.retain(|t| t != name);
+        }
         let (ready, later): (Vec<_>, Vec<_>) = pending
             .into_iter()
-            .partition(|(_, types)| !names_a_table(types, &uncreated(&names, &created)));
+            .partition(|(_, tables)| tables.is_empty());
         pending = later;
         for (def, _) in ready {
             let stmt = format!("{def};");
@@ -178,6 +192,10 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
     // A definition naming a table the loop did not create (a materialized view's) comes last.
     for (def, _) in pending {
         let stmt = format!("{def};");
+        writeln!(out, "{stmt}")?;
+        shadow.run(&stmt);
+    }
+    for stmt in types.after_tables {
         writeln!(out, "{stmt}")?;
         shadow.run(&stmt);
     }
@@ -250,20 +268,132 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
     writeln!(out, "COMMIT;")
 }
 
-/// Whether a function signature's type spellings (`[]` stripped) name one of `tables`.
-fn names_a_table(types: &[String], tables: &[String]) -> bool {
-    types
-        .iter()
-        .any(|t| tables.iter().any(|n| n == t.trim_end_matches("[]")))
+#[derive(Default)]
+struct TypeDefinitions {
+    create: Vec<String>,
+    before_tables: Vec<String>,
+    after_tables: Vec<String>,
 }
 
-/// The tables of `names` the dump has not yet created.
-fn uncreated(names: &[String], created: &[String]) -> Vec<String> {
-    names
+/// Order declarations by their field/base references. Domain expressions are separate ALTERs:
+/// they can name a later type or function, and a derived domain must not accidentally inherit
+/// a default set on its base after the derived domain was created (domain.md §1).
+fn type_definitions(types: UserTypes<'_>) -> io::Result<TypeDefinitions> {
+    let mut out = TypeDefinitions::default();
+    // Each declaration waits for one edge per reference, including repeated fields of a type.
+    let mut pending = BTreeMap::new();
+    let mut users: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for e in types.enums {
+        let labels: Vec<String> = e
+            .labels()
+            .iter()
+            .map(|l| format!("'{}'", l.label.replace('\'', "''")))
+            .collect();
+        let sql = format!(
+            "CREATE TYPE {} AS ENUM ({});",
+            q(&e.name),
+            labels.join(", ")
+        );
+        pending.insert(e.name.as_str(), (sql, 0usize));
+    }
+    for c in types.composites {
+        let mut fields = Vec::new();
+        let mut count = 0;
+        for f in &c.fields {
+            let (ty, dep) = declared_type_sql(
+                &f.ty,
+                f.domain.as_ref(),
+                f.decimal.as_ref(),
+                f.varchar_len,
+                f.temporal,
+            );
+            if let Some(dep) = dep {
+                users.entry(dep).or_default().push(&c.name);
+                count += 1;
+            }
+            let nn = if f.not_null { " NOT NULL" } else { "" };
+            fields.push(format!("{} {ty}{nn}", q(&f.name)));
+        }
+        let sql = format!("CREATE TYPE {} AS ({});", q(&c.name), fields.join(", "));
+        pending.insert(c.name.as_str(), (sql, count));
+    }
+    for d in types.domains {
+        let (base, dep) = declared_type_sql(
+            &d.ty,
+            d.base_domain.as_ref(),
+            d.decimal.as_ref(),
+            d.varchar_len,
+            d.temporal,
+        );
+        if let Some(dep) = dep {
+            users.entry(dep).or_default().push(&d.name);
+        }
+        let name = q(&d.name);
+        let mut sql = format!("CREATE DOMAIN {name} AS {base}");
+        if let Some(collation) = &d.collation {
+            sql.push_str(&collate_sql(collation));
+        }
+        if let Some(nn) = &d.not_null {
+            sql.push_str(&format!(" CONSTRAINT {} NOT NULL", q(nn)));
+        }
+        sql.push(';');
+        pending.insert(d.name.as_str(), (sql, usize::from(dep.is_some())));
+        if let Some(default) = &d.default {
+            out.before_tables.push(format!(
+                "ALTER DOMAIN {name} SET DEFAULT {};",
+                default.expr_text
+            ));
+        }
+        for check in &d.checks {
+            let stmt = format!(
+                "ALTER DOMAIN {name} ADD CONSTRAINT {} CHECK ({})",
+                q(&check.name),
+                check.expr_text
+            );
+            if check.not_valid {
+                // Old rows need not satisfy this check. Enforce it only once they are restored.
+                out.after_tables.push(format!("{stmt} NOT VALID;"));
+            } else {
+                out.before_tables.push(format!("{stmt};"));
+            }
+        }
+    }
+    let mut ready: BTreeSet<&str> = pending
         .iter()
-        .filter(|n| !created.contains(n))
-        .cloned()
-        .collect()
+        .filter_map(|(&name, (_, count))| (*count == 0).then_some(name))
+        .collect();
+    while let Some(name) = ready.pop_first() {
+        let (sql, _) = pending.remove(name).expect("ready type is pending");
+        out.create.push(sql);
+        for user in users.remove(name).unwrap_or_default() {
+            let (_, count) = pending.get_mut(user).expect("dependent type is pending");
+            *count -= 1;
+            if *count == 0 {
+                ready.insert(user);
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return Err(io::Error::other("unresolved type dependencies in catalog"));
+    }
+    Ok(out)
+}
+
+/// COLLATE requires a quoted identifier even for a lowercase name (collation.md §1).
+fn collate_sql(name: &str) -> String {
+    format!(" COLLATE \"{}\"", name.replace('"', "\"\""))
+}
+
+/// Quote user-defined names in column types, leaving the array suffix outside the quotes.
+fn column_type_sql(col: &Column) -> String {
+    declared_type_sql(
+        &col.ty,
+        col.domain.as_ref(),
+        col.decimal.as_ref(),
+        col.varchar_len,
+        col.temporal,
+    )
+    .0
 }
 
 /// The CREATE INDEX statements for a table's secondary indexes, in catalog order. A column key dumps
@@ -331,7 +461,11 @@ fn create_table_sql(table: &Table, serials: &[(usize, String)]) -> String {
             parts.push(format!("  {} {pseudo}", q(&col.name)));
             continue;
         }
-        let mut line = format!("  {} {}", q(&col.name), col.type_text());
+        let mut line = format!("  {} {}", q(&col.name), column_type_sql(col));
+        // An explicit "C" overrides a domain's collation and is stored as None.
+        if col.domain.is_some() && col.ty.is_collatable() {
+            line.push_str(&collate_sql(col.collation.as_deref().unwrap_or("C")));
+        }
         if col.not_null && !col.primary_key {
             line.push_str(" NOT NULL");
         }
@@ -565,7 +699,7 @@ fn serial_sql(
         if !matches!(col.type_text().as_str(), "i16" | "i32" | "i64") {
             changes.push(format!(
                 "ALTER TABLE {tq} ALTER COLUMN {cq} TYPE {};",
-                col.type_text()
+                column_type_sql(col)
             ));
         }
         if !col.not_null {
@@ -852,6 +986,127 @@ mod tests {
         assert_eq!(dump_to_string(&mut db), "BEGIN;\nCOMMIT;\n");
     }
 
+    #[test]
+    fn user_types_round_trip_in_dependency_order() {
+        let mut db = replay(
+            r#"CREATE TYPE "z""Mood" AS ENUM ('sad', 'great');
+               ALTER TYPE "z""Mood" ADD VALUE 'it''s ok' BEFORE 'great';
+               CREATE DOMAIN "y Mood" AS "z""Mood" CONSTRAINT "Required" NOT NULL;
+               CREATE DOMAIN moods AS "y Mood"[];
+               CREATE TYPE "b Pair" AS ("First" "y Mood" NOT NULL, others moods, price numeric(6,2));
+               CREATE TYPE a AS (p "b Pair", ps "b Pair"[], tags varchar(3)[]);
+               CREATE DOMAIN aa AS a;
+               CREATE TYPE unused AS ENUM ();
+               CREATE DOMAIN code AS varchar(8) COLLATE "C";
+               CREATE TABLE t (id i32 PRIMARY KEY, x aa, m "z""Mood"[], d "y Mood"[]);
+               INSERT INTO t VALUES (1, NULL, '{sad,great}', '{great}');"#,
+        );
+        let first = dump_to_string(&mut db);
+        assert!(
+            first.starts_with(
+                r#"BEGIN;
+CREATE DOMAIN code AS varchar(8) COLLATE "C";
+CREATE TYPE unused AS ENUM ();
+CREATE TYPE "z""Mood" AS ENUM ('sad', 'it''s ok', 'great');
+CREATE DOMAIN "y Mood" AS "z""Mood" CONSTRAINT "Required" NOT NULL;
+CREATE DOMAIN moods AS "y Mood"[];
+CREATE TYPE "b Pair" AS ("First" "y Mood" NOT NULL, others moods, price decimal(6,2));
+CREATE TYPE a AS (p "b Pair", ps "b Pair"[], tags varchar(3)[]);
+CREATE DOMAIN aa AS a;
+CREATE TABLE t ("#
+            ),
+            "{first}"
+        );
+        let mut replayed = replay(&first);
+        assert_eq!(dump_to_string(&mut replayed), first);
+        let err = replayed
+            .execute(r#"SELECT NULL::"y Mood""#, &[])
+            .unwrap_err();
+        assert_eq!(err.code(), "23502");
+    }
+
+    #[test]
+    fn type_references_keep_keyword_identifiers_quoted() {
+        let mut db = replay(
+            r#"CREATE TYPE "char" AS ENUM ('long');
+               CREATE DOMAIN "character" AS "char";
+               CREATE TYPE pair AS (first "character", others "char"[]);
+               CREATE TABLE t (x "char", y "character", z pair);
+               INSERT INTO t VALUES ('long', 'long', '(long,{long})');
+               CREATE DOMAIN "nchar" AS i64;
+               CREATE DOMAIN "setof" AS i64;
+               CREATE FUNCTION addn("nchar", "nchar") RETURNS "setof" LANGUAGE internal AS 'int64_add';"#,
+        );
+        let first = dump_to_string(&mut db);
+        assert!(first.contains(r#"AS "char";"#), "{first}");
+        assert!(first.contains(r#"others "char"[]"#), "{first}");
+        assert!(
+            first.contains(r#"addn("nchar", "nchar") RETURNS "setof""#),
+            "{first}"
+        );
+        let mut replayed = replay(&first);
+        assert_eq!(dump_to_string(&mut replayed), first);
+        assert_eq!(one_i64(&mut replayed, "SELECT addn(4, 5)"), 9);
+    }
+
+    #[test]
+    fn domain_collation_and_column_override_round_trip() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../spec/collation/fixtures/unicode.jucd");
+        let env = jed::Environment::builder()
+            .load_unicode_data(&std::fs::read(path).unwrap())
+            .unwrap()
+            .build();
+        let mut db = replay_in(
+            r#"CREATE DOMAIN word AS text COLLATE "unicode";
+               CREATE TABLE t (a word, b word COLLATE "C");"#,
+            env.clone(),
+        );
+        let first = dump_to_string(&mut db);
+        assert!(
+            first.contains(r#"CREATE DOMAIN word AS text COLLATE "unicode";"#),
+            "{first}"
+        );
+        let mut replayed = replay_in(&first, env);
+        let t = replayed.table("t").unwrap();
+        assert_eq!(t.columns[0].collation.as_deref(), Some("unicode"));
+        assert_eq!(t.columns[1].collation, None);
+        assert_eq!(dump_to_string(&mut replayed), first);
+    }
+
+    #[test]
+    fn domain_expressions_round_trip_around_functions_and_historical_rows() {
+        let mut db = replay(
+            "CREATE DOMAIN n AS i64 CONSTRAINT positive CHECK (VALUE > 0);
+             CREATE DOMAIN child AS n;
+             CREATE DOMAIN \"z Number\" AS n;
+             CREATE TABLE \"z Number\" (id i32 PRIMARY KEY);
+             CREATE FUNCTION addn(\"z Number\", \"z Number\") RETURNS n LANGUAGE internal AS 'int64_add';
+             ALTER DOMAIN n SET DEFAULT addn(4, 3);
+             CREATE TABLE t (id i32 PRIMARY KEY, a n, b child);
+             INSERT INTO t (id, a) VALUES (1, 1);
+             ALTER DOMAIN n ADD CONSTRAINT bigger CHECK (VALUE > 2) NOT VALID;",
+        );
+        let first = dump_to_string(&mut db);
+        assert!(first.contains("ALTER DOMAIN n ADD CONSTRAINT positive CHECK (value > 0);"));
+        assert!(
+            first.contains("ALTER DOMAIN n ADD CONSTRAINT bigger CHECK (value > 2) NOT VALID;")
+        );
+        let mut replayed = replay(&first);
+        assert_eq!(dump_to_string(&mut replayed), first);
+        replayed
+            .execute("INSERT INTO t (id) VALUES (2)", &[])
+            .unwrap();
+        assert_eq!(
+            one_i64(&mut replayed, "SELECT a FROM t WHERE id = 2 AND b IS NULL"),
+            7
+        );
+        for value in [1, 2] {
+            let sql = format!("INSERT INTO t (id, a) VALUES (3, {value})");
+            assert_eq!(replayed.execute(&sql, &[]).unwrap_err().code(), "23514");
+        }
+    }
+
     // A generated column dumps its expression and kind and is left out of the INSERTs (replay
     // recomputes a stored one — spec/design/generated-columns.md §7): dump → replay → dump is
     // byte-identical.
@@ -1028,9 +1283,16 @@ mod tests {
     }
 
     fn replay(script: &str) -> jed::Session {
-        let mut replayed = jed::Database::create_memory(jed::MemoryOptions::default())
-            .expect("in-memory create is infallible")
-            .session(jed::SessionOptions::default());
+        replay_in(script, jed::Environment::default())
+    }
+
+    fn replay_in(script: &str, environment: jed::Environment) -> jed::Session {
+        let mut replayed = jed::Database::create_memory(jed::MemoryOptions {
+            environment,
+            ..jed::MemoryOptions::default()
+        })
+        .expect("in-memory create is infallible")
+        .session(jed::SessionOptions::default());
         for stmt in crate::splitter::split(script).unwrap() {
             replayed
                 .execute(&stmt.sql, &[])
