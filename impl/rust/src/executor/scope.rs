@@ -510,11 +510,24 @@ pub(crate) struct DmCte {
 }
 
 /// A data-modifying statement in a writable-CTE position (a CTE body or the `WITH` primary).
+#[derive(Clone)]
 pub(crate) enum DmStmt {
     Insert(Box<Insert>),
     Update(Box<Update>),
     Delete(Box<Delete>),
     Merge(Box<Merge>),
+}
+
+impl DmStmt {
+    pub(super) fn from_body(body: &CteBody) -> Option<Self> {
+        match body {
+            CteBody::Insert(ins) => Some(Self::Insert(ins.clone())),
+            CteBody::Update(upd) => Some(Self::Update(upd.clone())),
+            CteBody::Delete(del) => Some(Self::Delete(del.clone())),
+            CteBody::Merge(m) => Some(Self::Merge(m.clone())),
+            CteBody::Query(_) => None,
+        }
+    }
 }
 
 /// The recursive half of a `WITH RECURSIVE` CTE (spec/design/recursive-cte.md §4): the planned

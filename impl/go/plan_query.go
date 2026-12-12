@@ -796,7 +796,7 @@ func (db *engine) runWithDml(wq *withQuery, params []Value) (outcome, error) {
 	// (2c) Type the parameters of every data-modifying part into the statement's collection: each part
 	//      resolves as it will run and stops at its bind point (stmtParams), so a $N is typed, and
 	//      unifies, statement-wide (api.md §5) before anything executes.
-	if err := db.typeDmlParts(wq, modes, bindings, ptypes); err != nil {
+	if err := db.typeDmlParts(&wq.Body, modes, bindings, ptypes); err != nil {
 		return outcome{}, err
 	}
 	ptys, err := ptypes.finalize()
@@ -921,10 +921,10 @@ func (db *engine) runWithDml(wq *withQuery, params []Value) (outcome, error) {
 	return out, nil
 }
 
-// typeDmlParts runs the typing pass of a WITH's data-modifying parts (stmtParams): each data-modifying
-// CTE, then a data-modifying primary, resolved against the bindings before it, merges its parameter
+// typeDmlParts types each data-modifying CTE, then the primary write (also a standalone DML
+// statement for EXPLAIN). Each resolves against the bindings before it, merges its parameter
 // types into ptypes and stops before executing.
-func (db *engine) typeDmlParts(wq *withQuery, modes []cteMode, bindings []*cteBinding, ptypes *paramTypes) error {
+func (db *engine) typeDmlParts(body *cteBody, modes []cteMode, bindings []*cteBinding, ptypes *paramTypes) error {
 	prev := db.stmtParams
 	db.stmtParams = &stmtParams{typing: ptypes}
 	defer func() { db.stmtParams = prev }()
@@ -960,20 +960,20 @@ func (db *engine) typeDmlParts(wq *withQuery, modes []cteMode, bindings []*cteBi
 			return err
 		}
 	}
-	if !wq.Body.IsDataModifying() {
+	if !body.IsDataModifying() {
 		return nil // a query primary was planned into ptypes already
 	}
 	ctx := topLevelCteCtx(modes, bindings, buffers)
 	var err error
 	switch {
-	case wq.Body.Insert != nil:
-		_, err = db.executeInsert(wq.Body.Insert, nil, ctx)
-	case wq.Body.Update != nil:
-		_, err = db.executeUpdate(wq.Body.Update, nil, ctx)
-	case wq.Body.Merge != nil:
-		_, err = db.executeMerge(wq.Body.Merge, nil, ctx)
-	case wq.Body.Delete != nil:
-		_, err = db.executeDelete(wq.Body.Delete, nil, ctx)
+	case body.Insert != nil:
+		_, err = db.executeInsert(body.Insert, nil, ctx)
+	case body.Update != nil:
+		_, err = db.executeUpdate(body.Update, nil, ctx)
+	case body.Merge != nil:
+		_, err = db.executeMerge(body.Merge, nil, ctx)
+	case body.Delete != nil:
+		_, err = db.executeDelete(body.Delete, nil, ctx)
 	}
 	return typed(err)
 }

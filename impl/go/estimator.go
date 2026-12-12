@@ -3555,7 +3555,7 @@ func (db *engine) estimateExplainScoped(inner *statement, bindings []*cteBinding
 		if !ok {
 			return nil, newError(UndefinedTable, "table does not exist: "+upd.Table).withPosition(int32(upd.TablePos))
 		}
-		filter, err := db.explainDmlFilter(table, upd.Filter, bindings, vw)
+		filter, _, err := db.explainUpdateTarget(table, upd, bindings, vw)
 		if err != nil {
 			return nil, err
 		}
@@ -3577,7 +3577,7 @@ func (db *engine) estimateExplainScoped(inner *statement, bindings []*cteBinding
 		if !ok {
 			return nil, newError(UndefinedTable, "table does not exist: "+del.Table).withPosition(int32(del.TablePos))
 		}
-		filter, err := db.explainDmlFilter(table, del.Filter, bindings, vw)
+		filter, _, err := db.explainDeleteTarget(table, del, bindings, vw)
 		if err != nil {
 			return nil, err
 		}
@@ -3594,7 +3594,7 @@ func (db *engine) estimateExplainScoped(inner *statement, bindings []*cteBinding
 }
 
 func (db *engine) estimateExplainWithDml(wq *withQuery) ([]planEstimate, error) {
-	wp, err := db.planExplainWithDml(wq)
+	wp, err := db.planExplainWithDml(wq, db.newParamTypes())
 	if err != nil {
 		return nil, err
 	}

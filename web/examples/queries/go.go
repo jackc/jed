@@ -23,12 +23,20 @@ func main() {
 
 	ctx := context.Background()
 
-	// Exec binds native Go args to $1, $2, … and returns a command tag. No hand-built Value — the
-	// pgx-style conversion handles int/string/[]byte/time.Time/…; the context.Context can cancel a
-	// long-running statement with 57014.
-	if _, err := db.Exec(ctx,
-		"INSERT INTO account (id, name, balance) VALUES ($1, $2, $3)",
-		1, "Ada", int64(100)); err != nil {
+	// Bind the same arguments to $1, $2, $3 for both calls. EXPLAIN leaves the table unchanged.
+	const insert = "INSERT INTO account (id, name, balance) VALUES ($1, $2, $3)"
+	args := []any{1, "Ada", int64(100)}
+	var depth int32
+	var node, detail string
+	var estRows, estCost int64
+	plan := db.QueryRow(ctx, "EXPLAIN "+insert, args...)
+	if err := plan.Scan(&depth, &node, &detail, &estRows, &estCost); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(node) // Insert account
+
+	// Exec executes the INSERT and returns a command tag.
+	if _, err := db.Exec(ctx, insert, args...); err != nil {
 		log.Fatal(err)
 	}
 

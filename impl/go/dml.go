@@ -1621,7 +1621,6 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 	if err := db.ensureCollationsWritable(table.Columns); err != nil {
 		return outcome{}, err
 	}
-	store := db.writeStoreScoped(ins.DB, ins.Table) // routes a temp / attachment INSERT to its working snapshot
 	// The key members in key order — one for a single-column PK, several for a composite
 	// (constraints.md §3), empty for a no-PK (rowid) table.
 	pk := table.PKIndices()
@@ -1792,6 +1791,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 		if planning.bind(bound) {
 			return restart(bound)
 		}
+		store := db.writeStoreScoped(ins.DB, ins.Table)
 		meter := db.session.newMeter()
 		if err := db.foldUncorrelatedInPlan(&plan, bound, ctx, &meter.Accrued); err != nil {
 			return outcome{}, err
@@ -1995,6 +1995,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 	if planning.bind(bound) {
 		return restart(bound)
 	}
+	store := db.writeStoreScoped(ins.DB, ins.Table)
 
 	// INSERT ... VALUES reads no rows; with only literal values and constant defaults it
 	// evaluates no expression tree (leaves), so a plain fully-inline insert still costs zero. An

@@ -38,6 +38,11 @@ the query it runs ([create-table-as.md](create-table-as.md) §7). Other DDL (the
   planned with them — its custom plan ([estimator.md](estimator.md) §6.1), so estimates and the
   selected access path reflect the values. A `$N` source always renders symbolically. Without
   values a `$N` is planned unbound (its generic estimate), and ANALYZE then fails to bind.
+- With supplied values, infer and unify parameter types across the **entire** inner statement
+  before binding ([api.md §5](api.md)). This includes every writable CTE and expressions that
+  contribute no estimate, such as `VALUES` slots, `SET` assignments, `ON CONFLICT` actions and
+  `RETURNING`. Use the same contexts and binding errors as the statement itself. The typing
+  pass stops before execution, so it cannot write rows, advance a sequence or evaluate a subquery.
 
 ## 2. Output shape
 

@@ -325,6 +325,11 @@ its values (its *custom plan* — see [prepared statements](../../api/queries/))
 < $2` bound to 5 and 3 reads no table either. Run `EXPLAIN` from your host with the values to see the
 plan they get; a `$N` still prints as `$N`. Without values, `EXPLAIN` plans the parameters as unknown.
 
+For a write, pass the same arguments you would use to run it. Both `EXPLAIN` and
+`EXPLAIN ANALYZE` check the types of parameters in `VALUES`, `SET`, `ON CONFLICT`, `RETURNING`
+and data-modifying `WITH` clauses, even when the plan omits those expressions.
+The [host examples](../../api/queries/) show how to preview a parameterized `INSERT` before running it.
+
 A condition on a subquery in `FROM` moves **into** the subquery when it only compares the subquery's
 plain output columns and the subquery has no `LIMIT` or `OFFSET`. The subquery is then planned as if
 you had written the condition inside it — here it becomes a primary-key lookup on `city` rather than a

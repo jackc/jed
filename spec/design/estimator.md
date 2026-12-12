@@ -285,14 +285,15 @@ planning by construction, so the memo is invisible to results, plans, estimates,
 discarded with its entry. The one-shot `query(sql, params)` has no entry and plans probe-then-custom.
 Planning stays unmetered ([cost.md](cost.md)).
 
-**EXPLAIN** with bound values (plain or ANALYZE) types the parameters with a probe pass and then
-estimates and renders the custom plan; ANALYZE executes it. Without values a `$N` is planned
+**EXPLAIN** with bound values (plain or ANALYZE) probes the whole statement for parameter types,
+including DML expressions outside the estimate tree ([explain.md §1](explain.md)). It then
+estimates and renders the custom plan. ANALYZE executes it. Without values a `$N` is planned
 unbound. **Divergence:** PostgreSQL may switch a sensitive statement to a generic plan after five
 executions; jed never does, and offers no `plan_cache_mode` (CLAUDE.md §1: determinism is the
 overriding reason).
 
-**Conformance.** The shared corpus binds no parameters ([conformance.md §1.2](conformance.md)), and
-its literal EXPLAIN records already pin every custom plan. Each core's host-API tests assert that a
+**Conformance.** The shared corpus binds parameters ([conformance.md §1.2](conformance.md)) to
+compare custom plans with their literal twins and check DML binding. Each core's host-API tests assert that a
 prepared statement's EXPLAIN and actual cost with bound values equal the literal query's (an MCV
 versus a rare value, a histogram range, a GIN tag, `generate_series` bounds, a NULL key, DML target
 scans, an `INSERT ... SELECT` source, a subquery inside DELETE); that a key lookup is planned once;

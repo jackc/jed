@@ -203,11 +203,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] **Rust cached typed programs** — [proposal](spec/design/rust-expression-specialization.md).
   - [ ] **TS CSP-compatible specialization** — [proposal](spec/design/ts-expression-specialization.md).
 - [x] **Cost as a plan input.** → [estimator.md](spec/design/estimator.md), [statistics.md](spec/design/statistics.md), [explain.md](spec/design/explain.md)
-  - [ ] _follow-on:_ EXPLAIN given values fails with 42601 ("statement expects 0") when a `$N`
-    appears only where estimation does not resolve — an `INSERT … VALUES` slot, and likely an
-    `UPDATE … SET` value or a RETURNING item: the typing pass of `estimate_explain` /
-    `estimateExplain` types only what it estimates. Type the whole statement there, in every core.
-    _(size: S)_
   - [ ] _follow-on:_ `f64key IN (SELECT f32col)` (and the reverse) still full-scans: a membership
     subquery's point set keeps the same-width lane rule ([memory.md §5.4](spec/design/memory.md));
     the `= ANY(array)` float pair is landed. _(size: S)_

@@ -874,7 +874,7 @@ impl Engine {
         //      each part resolves as it will run and stops at its bind point (`plan_params`
         //      statement-wide state), so a `$N` is typed, and unifies, statement-wide (api.md §5)
         //      before anything executes.
-        let ptypes = self.type_dml_parts(&body, &modes, &bindings, ptypes)?;
+        let ptypes = self.type_dml_parts(DmStmt::from_body(&body), &modes, &bindings, ptypes)?;
         let bound = bind_params(params, &ptypes.finalize()?, &self.input_zone())?;
         if planning.bind(&bound) {
             let retry = retry.expect("a probing boundary keeps its statement");
@@ -1002,12 +1002,12 @@ impl Engine {
         Ok(outcome)
     }
 
-    /// The typing pass of a WITH's data-modifying parts (`plan_params` statement-wide state): each
+    /// The typing pass of a statement's data-modifying parts (`plan_params` statement-wide state): each
     /// data-modifying CTE, then a data-modifying primary, resolved against the bindings before it,
     /// merges its parameter types into `ptypes` and stops at its bind point, before executing.
-    fn type_dml_parts(
+    pub(super) fn type_dml_parts(
         &mut self,
-        body: &CteBody,
+        primary: Option<DmStmt>,
         modes: &[CteMode],
         bindings: &[CteBinding],
         ptypes: ParamTypes,
@@ -1015,7 +1015,13 @@ impl Engine {
         let guard = plan_params::begin_part_typing(ptypes);
         let buffers: Vec<Vec<Row>> = vec![Vec::new(); bindings.len()];
         // Every part stops at its bind point; one that returned without reaching it would have run.
-        let typed = |r: Result<Outcome>| -> Result<()> {
+        let mut type_part = |stmt: DmStmt, ctx: CteCtx<'_>| -> Result<()> {
+            let r = match stmt {
+                DmStmt::Insert(ins) => self.execute_insert(*ins, &[], ctx),
+                DmStmt::Update(upd) => self.execute_update(*upd, &[], ctx),
+                DmStmt::Delete(del) => self.execute_delete(*del, &[], ctx),
+                DmStmt::Merge(m) => self.execute_merge(*m, &[], ctx),
+            };
             let reached = plan_params::take_part_reached();
             match r {
                 Ok(_) => unreachable!("a data-modifying part ran during parameter typing"),
@@ -1029,26 +1035,11 @@ impl Engine {
             };
             let view =
                 CteCtxView::extend(CteCtx::empty(), &modes[..i], &bindings[..i], &buffers[..i]);
-            let ctx = view.ctx();
-            let r = match &dm.stmt {
-                DmStmt::Insert(ins) => self.execute_insert((**ins).clone(), &[], ctx),
-                DmStmt::Update(upd) => self.execute_update((**upd).clone(), &[], ctx),
-                DmStmt::Delete(del) => self.execute_delete((**del).clone(), &[], ctx),
-                DmStmt::Merge(m) => self.execute_merge((**m).clone(), &[], ctx),
-            };
-            typed(r)?;
+            type_part(dm.stmt.clone(), view.ctx())?;
         }
-        if body.is_data_modifying() {
+        if let Some(stmt) = primary {
             let view = CteCtxView::extend(CteCtx::empty(), modes, bindings, &buffers);
-            let ctx = view.ctx();
-            let r = match body {
-                CteBody::Insert(ins) => self.execute_insert((**ins).clone(), &[], ctx),
-                CteBody::Update(upd) => self.execute_update((**upd).clone(), &[], ctx),
-                CteBody::Delete(del) => self.execute_delete((**del).clone(), &[], ctx),
-                CteBody::Merge(m) => self.execute_merge((**m).clone(), &[], ctx),
-                CteBody::Query(_) => unreachable!("a query primary is not data-modifying"),
-            };
-            typed(r)?;
+            type_part(stmt, view.ctx())?;
         }
         Ok(plan_params::end_part_typing(guard))
     }
@@ -1066,12 +1057,7 @@ impl Engine {
         ctx: CteCtx,
     ) -> Result<(Vec<Row>, i64)> {
         let stmt = match &bindings[i].source {
-            CteSource::Dml(dm) => match &dm.stmt {
-                DmStmt::Insert(ins) => DmStmt::Insert(ins.clone()),
-                DmStmt::Update(upd) => DmStmt::Update(upd.clone()),
-                DmStmt::Delete(del) => DmStmt::Delete(del.clone()),
-                DmStmt::Merge(m) => DmStmt::Merge(m.clone()),
-            },
+            CteSource::Dml(dm) => dm.stmt.clone(),
             CteSource::Query(_) => unreachable!("exec_dm_cte requires a data-modifying binding"),
         };
         let node = match &stmt {

@@ -134,12 +134,7 @@ impl Engine {
         // A `$N` still renders symbolically. Without values a `$N` is planned unbound.
         let mut planning = plan_params::begin();
         if !params.is_empty() {
-            self.estimate_explain(&inner)?;
-            let types = ParamTypes {
-                types: planning.probe_types(),
-                ..ParamTypes::default()
-            }
-            .finalize()?;
+            let types = self.explain_param_types(&inner, &planning)?.finalize()?;
             let bound = bind_params(params, &types, &self.input_zone())?;
             planning.bind(&bound);
         }
@@ -155,6 +150,32 @@ impl Engine {
         r.verbose = verbose;
         self.render_explain(&mut r, &inner, 0)?;
         self.explain_outcome(r.rows, analyze, costs, lane, run.as_ref().unwrap_or(&inner))
+    }
+
+    /// Estimates omit VALUES slots, assignments, conflict actions and RETURNING. Use the
+    /// writable WITH typing pass, which stops each write at its bind point.
+    fn explain_param_types(
+        &mut self,
+        inner: &Statement,
+        planning: &plan_params::Planning,
+    ) -> Result<ParamTypes> {
+        let mut types = ParamTypes::default();
+        let body = match inner {
+            Statement::With(wq) if with_has_dml(wq) => {
+                let (bindings, modes, _) = self.plan_explain_with_dml(wq, &mut types)?;
+                return self.type_dml_parts(DmStmt::from_body(&wq.body), &modes, &bindings, types);
+            }
+            Statement::Insert(ins) => DmStmt::Insert(Box::new(ins.clone())),
+            Statement::Update(upd) => DmStmt::Update(Box::new(upd.clone())),
+            Statement::Delete(del) => DmStmt::Delete(Box::new(del.clone())),
+            Statement::Merge(m) => DmStmt::Merge(Box::new(m.clone())),
+            _ => {
+                self.plan_explain_inner(inner)?;
+                types.types = planning.probe_types();
+                return Ok(types);
+            }
+        };
+        self.type_dml_parts(Some(body), &[], &[], types)
     }
 
     /// Render the plan AND run the inner statement, reporting the inner's ACTUAL accrued cost + row
@@ -357,20 +378,20 @@ impl Engine {
     pub(crate) fn plan_explain_with_dml(
         &self,
         wq: &WithQuery,
+        ptypes: &mut ParamTypes,
     ) -> Result<(Vec<CteBinding>, Vec<CteMode>, Option<QueryPlan>)> {
-        let mut ptypes = ParamTypes::default();
         let bindings = self.plan_cte_bindings(
             &wq.ctes,
             wq.recursive,
             &[],
             None,
-            &mut ptypes,
+            ptypes,
             CtePrimary::Body(&wq.body),
         )?;
         let primary = match &wq.body {
             CteBody::Query(query) => {
                 let visible: Vec<&CteBinding> = bindings.iter().collect();
-                Some(self.plan_query(query, None, &visible, &mut ptypes)?)
+                Some(self.plan_query(query, None, &visible, ptypes)?)
             }
             _ => None,
         };
@@ -392,7 +413,8 @@ impl Engine {
         wq: &WithQuery,
         depth: i64,
     ) -> Result<()> {
-        let (bindings, modes, primary) = self.plan_explain_with_dml(wq)?;
+        let (bindings, modes, primary) =
+            self.plan_explain_with_dml(wq, &mut ParamTypes::default())?;
         r.emit(depth, "WITH", format!("ctes={}", bindings.len()));
         for (i, binding) in bindings.iter().enumerate() {
             r.emit(
@@ -493,14 +515,12 @@ impl Engine {
             )
             .at_target(upd.table_pos.0)
         })?;
-        let filter = self.explain_dml_filter(table, upd.filter.as_ref(), bindings, vw.as_ref())?;
+        let (filter, mask) = self.explain_update_target(table, upd, bindings, vw.as_ref())?;
         r.emit(
             depth,
             format!("Update {}", upd.table),
             format!("sets={}", upd.assignments.len()),
         );
-        let mask =
-            self.explain_update_touched(table, upd, filter.as_ref(), bindings, vw.as_ref())?;
         self.render_dml_scan(r, table, &upd.table, filter.as_ref(), &mask, depth + 1);
         Ok(())
     }
@@ -590,10 +610,8 @@ impl Engine {
             )
             .at_target(del.table_pos.0)
         })?;
-        let filter = self.explain_dml_filter(table, del.filter.as_ref(), bindings, vw.as_ref())?;
+        let (filter, mask) = self.explain_delete_target(table, del, bindings, vw.as_ref())?;
         r.emit(depth, format!("Delete {}", del.table), "-");
-        let mask =
-            self.explain_delete_touched(table, del, filter.as_ref(), bindings, vw.as_ref())?;
         self.render_dml_scan(r, table, &del.table, filter.as_ref(), &mask, depth + 1);
         Ok(())
     }
@@ -601,17 +619,17 @@ impl Engine {
     /// Resolve an UPDATE/DELETE WHERE predicate against a single-table scope (the same prologue the
     /// executors use), or `None` for a bare (no-WHERE) statement. A write through a view puts its
     /// views' WHERE clauses first (views.md §15.2).
-    pub(crate) fn explain_dml_filter(
+    fn explain_dml_filter(
         &self,
         table: &Table,
         where_: Option<&Expr>,
         bindings: &[&CteBinding],
         vw: Option<&ViewWrite>,
+        ptypes: &mut ParamTypes,
     ) -> Result<Option<RExpr>> {
         let mut scope = Scope::write_target(self, table, vw);
         scope.ctes = bindings;
-        let mut ptypes = ParamTypes::default();
-        let mut filter = self.resolve_write_filter(&scope, table, vw, where_, &mut ptypes)?;
+        let mut filter = self.resolve_write_filter(&scope, table, vw, where_, ptypes)?;
         if let Some(f) = filter.as_mut() {
             self.mark_uncorrelated_for_explain(f);
         }
@@ -665,16 +683,18 @@ impl Engine {
         );
     }
 
-    fn explain_delete_touched(
+    pub(super) fn explain_delete_target(
         &self,
         table: &Table,
         del: &Delete,
-        filter: Option<&RExpr>,
         bindings: &[&CteBinding],
         vw: Option<&ViewWrite>,
-    ) -> Result<Vec<bool>> {
+    ) -> Result<(Option<RExpr>, Vec<bool>)> {
+        let mut ptypes = ParamTypes::default();
+        let filter =
+            self.explain_dml_filter(table, del.filter.as_ref(), bindings, vw, &mut ptypes)?;
         let mut mask = vec![false; table.columns.len()];
-        if let Some(filter) = filter {
+        if let Some(filter) = &filter {
             collect_touched(filter, 0, &mut mask);
         }
         if let Some(items) = &del.returning {
@@ -684,7 +704,7 @@ impl Engine {
                 items,
                 true,
                 bindings,
-                &mut ParamTypes::default(),
+                &mut ptypes,
                 vw,
                 None,
             )?;
@@ -696,21 +716,19 @@ impl Engine {
                 *touched |= ret_mask[i];
             }
         }
-        Ok(mask)
+        Ok((filter, mask))
     }
 
-    fn explain_update_touched(
+    /// Resolve SET, WHERE and RETURNING in execution order. An earlier occurrence of a
+    /// parameter can select an overload in a later clause, even during estimation.
+    pub(super) fn explain_update_target(
         &self,
         table: &Table,
         upd: &Update,
-        filter: Option<&RExpr>,
         bindings: &[&CteBinding],
         vw: Option<&ViewWrite>,
-    ) -> Result<Vec<bool>> {
+    ) -> Result<(Option<RExpr>, Vec<bool>)> {
         let mut mask = vec![false; table.columns.len()];
-        if let Some(filter) = filter {
-            collect_touched(filter, 0, &mut mask);
-        }
         let mut scope = Scope::write_target(self, table, vw);
         scope.ctes = bindings;
         let mut ptypes = ParamTypes::default();
@@ -753,6 +771,11 @@ impl Engine {
             };
             collect_touched(&source, 0, &mut mask);
         }
+        let filter =
+            self.explain_dml_filter(table, upd.filter.as_ref(), bindings, vw, &mut ptypes)?;
+        if let Some(filter) = &filter {
+            collect_touched(filter, 0, &mut mask);
+        }
         if let Some(items) = &upd.returning {
             let (nodes, _, _) = self.resolve_returning(
                 upd.db.as_deref(),
@@ -773,7 +796,7 @@ impl Engine {
                 mask[i] |= ret_mask[n + i] || (ret_mask[i] && !assigned[i]);
             }
         }
-        Ok(mask)
+        Ok((filter, mask))
     }
 
     /// EXPLAIN compatibility wrapper over the typed mutation physical plan used by execution. The

@@ -514,6 +514,7 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "query.explain",
   // EXPLAIN of a DML statement (INSERT/UPDATE/DELETE), plan-only — renders without mutating.
   "dml.explain",
+  "dml.explain_params",
   // EXPLAIN ANALYZE — run the inner statement and report its actual accrued cost + row count on
   // an Analyze root (query = read; dml = the mutation runs and commits). spec/design/explain.md §3
   "query.explain_analyze",

@@ -1849,8 +1849,8 @@ impl Engine {
                         )
                         .at_target(update.table_pos.0)
                     })?;
-                let filter =
-                    self.explain_dml_filter(table, update.filter.as_ref(), &visible, vw.as_ref())?;
+                let (filter, _) =
+                    self.explain_update_target(table, update, &visible, vw.as_ref())?;
                 let scan =
                     self.estimate_mutation_scan(table, update.db.as_deref(), filter.as_ref(), ctx);
                 EstimatedPlan::parent(scan.root.clone(), &[&scan])
@@ -1868,8 +1868,8 @@ impl Engine {
                         )
                         .at_target(delete.table_pos.0)
                     })?;
-                let filter =
-                    self.explain_dml_filter(table, delete.filter.as_ref(), &visible, vw.as_ref())?;
+                let (filter, _) =
+                    self.explain_delete_target(table, delete, &visible, vw.as_ref())?;
                 let scan =
                     self.estimate_mutation_scan(table, delete.db.as_deref(), filter.as_ref(), ctx);
                 EstimatedPlan::parent(scan.root.clone(), &[&scan])
@@ -1881,7 +1881,8 @@ impl Engine {
     }
 
     fn estimate_explain_with_dml(&self, wq: &WithQuery) -> Result<Vec<PlanEstimate>> {
-        let (bindings, modes, primary_plan) = self.plan_explain_with_dml(wq)?;
+        let (bindings, modes, primary_plan) =
+            self.plan_explain_with_dml(wq, &mut ParamTypes::default())?;
         let mut ctx = EstimateCteCtx {
             modes: modes.clone(),
             bodies: Vec::with_capacity(bindings.len()),

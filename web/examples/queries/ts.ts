@@ -2,13 +2,13 @@ import { openDatabase, render } from 'jed-ts';
 
 const db = await openDatabase('app.jed');
 try {
-  // Native JS parameters bind to $1, $2, …; integer results remain exact bigint.
-  const { changes } = await db.run(
-    'INSERT INTO account (id, name, balance) VALUES ($1, $2, $3)',
-    1,
-    'Ada',
-    100
-  );
+  // Bind the same arguments to $1, $2, $3 for both calls. EXPLAIN leaves the table unchanged.
+  const insert = 'INSERT INTO account (id, name, balance) VALUES ($1, $2, $3)';
+  const args = [1, 'Ada', 100];
+  const plan = await db.get(`EXPLAIN ${insert}`, ...args);
+  console.log(plan?.node); // Insert account
+
+  const { changes } = await db.run(insert, ...args);
   console.log(`inserted ${changes} row`);
 
   const row = await db.get('SELECT balance FROM account WHERE id = $1', 1);

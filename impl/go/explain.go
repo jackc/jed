@@ -100,10 +100,11 @@ func (db *engine) executeExplain(ex *explain, params []Value) (outcome, error) {
 	planning := db.beginPlanning()
 	defer planning.end()
 	if len(params) > 0 {
-		if _, err := db.estimateExplain(inner); err != nil {
+		types, err := db.explainParamTypes(inner)
+		if err != nil {
 			return outcome{}, err
 		}
-		ptys, err := (&paramTypes{types: planning.frame.types}).finalize()
+		ptys, err := types.finalize()
 		if err != nil {
 			return outcome{}, err
 		}
@@ -125,6 +126,27 @@ func (db *engine) executeExplain(ex *explain, params []Value) (outcome, error) {
 		return outcome{}, err
 	}
 	return db.explainOutcome(r.rows, ex)
+}
+
+// Estimates omit VALUES slots, assignments, conflict actions and RETURNING. Use the
+// writable WITH typing pass, which stops each write at its bind point.
+func (db *engine) explainParamTypes(inner *statement) (*paramTypes, error) {
+	types := db.newParamTypes()
+	switch {
+	case inner.With != nil && withHasDml(inner.With):
+		plan, err := db.planExplainWithDml(inner.With, types)
+		if err != nil {
+			return nil, err
+		}
+		return types, db.typeDmlParts(&plan.body, plan.modes, plan.bindings, types)
+	case inner.Insert != nil || inner.Update != nil || inner.Delete != nil || inner.Merge != nil:
+		body := cteBody{Insert: inner.Insert, Update: inner.Update, Delete: inner.Delete, Merge: inner.Merge}
+		return types, db.typeDmlParts(&body, nil, nil, types)
+	default:
+		_, err := db.planExplainInner(inner)
+		types.types = types.frame.types
+		return types, err
+	}
 }
 
 // executeExplainAnalyze renders the plan AND runs the inner statement, reporting the inner's ACTUAL
@@ -444,8 +466,7 @@ type explainWithPlan struct {
 	body     cteBody
 }
 
-func (db *engine) planExplainWithDml(wq *withQuery) (*explainWithPlan, error) {
-	ptypes := db.newParamTypes()
+func (db *engine) planExplainWithDml(wq *withQuery, ptypes *paramTypes) (*explainWithPlan, error) {
 	bindings, err := db.planCteBindings(wq.Ctes, wq.Recursive, nil, nil, ptypes, ctePrimary{body: &wq.Body})
 	if err != nil {
 		return nil, err
@@ -471,7 +492,7 @@ func (db *engine) planExplainWithDml(wq *withQuery) (*explainWithPlan, error) {
 }
 
 func (db *engine) renderExplainWithDml(r *explainRender, wq *withQuery, depth int) error {
-	plan, err := db.planExplainWithDml(wq)
+	plan, err := db.planExplainWithDml(wq, db.newParamTypes())
 	if err != nil {
 		return err
 	}
@@ -546,15 +567,11 @@ func (db *engine) explainUpdate(r *explainRender, upd *update, depth int, bindin
 	if !ok {
 		return newError(UndefinedTable, "table does not exist: "+upd.Table).withPosition(int32(upd.TablePos))
 	}
-	filter, err := db.explainDmlFilter(table, upd.Filter, bindings, vw)
+	filter, mask, err := db.explainUpdateTarget(table, upd, bindings, vw)
 	if err != nil {
 		return err
 	}
 	r.emit(depth, "Update "+upd.Table, fmt.Sprintf("sets=%d", len(upd.Assignments)))
-	mask, err := db.explainUpdateTouched(table, upd, filter, bindings, vw)
-	if err != nil {
-		return err
-	}
 	db.renderDmlScan(r, table, upd.Table, filter, mask, depth+1)
 	return nil
 }
@@ -571,15 +588,11 @@ func (db *engine) explainDelete(r *explainRender, del *deleteStmt, depth int, bi
 	if !ok {
 		return newError(UndefinedTable, "table does not exist: "+del.Table).withPosition(int32(del.TablePos))
 	}
-	filter, err := db.explainDmlFilter(table, del.Filter, bindings, vw)
+	filter, mask, err := db.explainDeleteTarget(table, del, bindings, vw)
 	if err != nil {
 		return err
 	}
 	r.emit(depth, "Delete "+del.Table, "-")
-	mask, err := db.explainDeleteTouched(table, del, filter, bindings, vw)
-	if err != nil {
-		return err
-	}
 	db.renderDmlScan(r, table, del.Table, filter, mask, depth+1)
 	return nil
 }
@@ -624,10 +637,8 @@ func (db *engine) explainMerge(r *explainRender, m *mergeStmt, depth int, bindin
 // explainDmlFilter resolves an UPDATE/DELETE WHERE predicate against a single-table scope (the same
 // prologue the executors use), or returns nil for a bare (no-WHERE) statement. A write through a
 // view puts its views' WHERE clauses first (views.md §15.2).
-func (db *engine) explainDmlFilter(table *catTable, where *exprNode, bindings []*cteBinding, vw *viewWrite) (*rExpr, error) {
-	s := writeTargetScope(db, table, vw)
-	s.ctes = bindings
-	filter, err := db.resolveWriteFilter(s, table, vw, where, db.newParamTypes())
+func (db *engine) explainDmlFilter(s *scope, table *catTable, where *exprNode, vw *viewWrite, ptypes *paramTypes) (*rExpr, error) {
+	filter, err := db.resolveWriteFilter(s, table, vw, where, ptypes)
 	if err != nil {
 		return nil, err
 	}
@@ -670,15 +681,24 @@ func (db *engine) renderDmlScan(r *explainRender, table *catTable, name string, 
 	r.emit(d, "Scan "+name, db.scanDetail(name, db.dmlScanBound(table, filter), false, mask))
 }
 
-func (db *engine) explainDeleteTouched(table *catTable, del *deleteStmt, filter *rExpr, bindings []*cteBinding, vw *viewWrite) ([]bool, error) {
+// The target scan and touched columns share one parameter context in execution order.
+// A WHERE condition can supply the type that resolves an overloaded call in RETURNING.
+func (db *engine) explainDeleteTarget(table *catTable, del *deleteStmt, bindings []*cteBinding, vw *viewWrite) (*rExpr, []bool, error) {
+	s := writeTargetScope(db, table, vw)
+	s.ctes = bindings
+	ptypes := db.newParamTypes()
+	filter, err := db.explainDmlFilter(s, table, del.Filter, vw, ptypes)
+	if err != nil {
+		return nil, nil, err
+	}
 	mask := make([]bool, len(table.Columns))
 	collectTouched(filter, 0, mask)
 	if del.Returning == nil {
-		return mask, nil
+		return filter, mask, nil
 	}
-	nodes, _, _, err := db.resolveReturning(table, *del.Returning, true, bindings, db.newParamTypes(), vw, nil)
+	nodes, _, _, err := db.resolveReturning(table, *del.Returning, true, bindings, ptypes, vw, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	retMask := make([]bool, 2*len(mask))
 	for _, node := range nodes {
@@ -687,12 +707,12 @@ func (db *engine) explainDeleteTouched(table *catTable, del *deleteStmt, filter 
 	for i := range mask {
 		mask[i] = mask[i] || retMask[i]
 	}
-	return mask, nil
+	return filter, mask, nil
 }
 
-func (db *engine) explainUpdateTouched(table *catTable, upd *update, filter *rExpr, bindings []*cteBinding, vw *viewWrite) ([]bool, error) {
+// UPDATE types SET before WHERE, then RETURNING, as executeUpdateTarget does.
+func (db *engine) explainUpdateTarget(table *catTable, upd *update, bindings []*cteBinding, vw *viewWrite) (*rExpr, []bool, error) {
 	mask := make([]bool, len(table.Columns))
-	collectTouched(filter, 0, mask)
 	s := writeTargetScope(db, table, vw)
 	s.ctes = bindings
 	ptypes := db.newParamTypes()
@@ -700,7 +720,7 @@ func (db *engine) explainUpdateTouched(table *catTable, upd *update, filter *rEx
 	for _, a := range upd.Assignments {
 		idx := table.ColumnIndex(a.Column)
 		if idx < 0 {
-			return nil, newError(UndefinedColumn, "column does not exist: "+a.Column)
+			return nil, nil, newError(UndefinedColumn, "column does not exist: "+a.Column)
 		}
 		assigned[idx] = true
 		if a.IsDefault {
@@ -715,14 +735,19 @@ func (db *engine) explainUpdateTouched(table *catTable, upd *update, filter *rEx
 			node, err = resolveContainerUpdate(s, col, a.Value, &aggCtx{collecting: false}, ptypes)
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		collectTouched(node, 0, mask)
 	}
+	filter, err := db.explainDmlFilter(s, table, upd.Filter, vw, ptypes)
+	if err != nil {
+		return nil, nil, err
+	}
+	collectTouched(filter, 0, mask)
 	if upd.Returning != nil {
 		nodes, _, _, err := db.resolveReturning(table, *upd.Returning, false, bindings, ptypes, vw, nil)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		retMask := make([]bool, 2*len(mask))
 		for _, node := range nodes {
@@ -732,7 +757,7 @@ func (db *engine) explainUpdateTouched(table *catTable, upd *update, filter *rEx
 			mask[i] = mask[i] || retMask[len(mask)+i] || retMask[i] && !assigned[i]
 		}
 	}
-	return mask, nil
+	return filter, mask, nil
 }
 
 // dmlScanBound is EXPLAIN's compatibility wrapper over the typed mutation physical plan used by the

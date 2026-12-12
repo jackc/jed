@@ -21,7 +21,10 @@ every language. Rust and Go use familiar embedded-SQL interfaces; TypeScript kee
   and `all` methods return promises, with object rows for `get` and `all`. Use
   `for await (const row of await statement.query())` for bounded batches of typed values.
 
-Use the **language selector** in the top bar to switch this example between the three.
+The example opens `app.jed` with an empty `account (id i32 PRIMARY KEY, name text, balance i64)`
+table. It passes the same three arguments to [`EXPLAIN`](../../sql/explain/) and the `INSERT`.
+The first plan row's `node` is `Insert account`. Only the second call inserts Ada's row.
+Use the **language selector** in the top bar to switch between the three examples.
 
 <CodeTabs topic="queries" />
 

@@ -585,6 +585,10 @@ id = "dml.explain"
 description = "EXPLAIN of INSERT / UPDATE / DELETE renders without execution, including complete data-modifying-WITH definition and primary-DML trees (spec/design/explain.md). UPDATE/DELETE target scans use the executor's access-path planner and append the exact resolved DML touched-set count (filter, assignment sources, and storage-reading RETURNING side). VERBOSE prints resolved residual/projection expressions. Builds on query.explain."
 
 [[capability]]
+id = "dml.explain_params"
+description = "EXPLAIN with bound parameters types every DML expression, including writable CTE bodies, VALUES, assignments, ON CONFLICT and RETURNING, before choosing the custom plan (spec/design/explain.md §1). Only ANALYZE executes the statement. Builds on dml.explain and harness.params."
+
+[[capability]]
 id = "query.gin_scan"
 description = "GIN-bounded scan — a SELECT base relation whose WHERE has `arr_col @> const` (contains) or `arr_col && const` (overlaps) against a GIN-indexed array column bounds the scan to candidate rows: the opclass extracts the query terms, each term's posting list is a prefix range scan of the GIN tree, the sets combine by INTERSECTION (@>) or UNION (&&), and the original predicate stays the residual WHERE filter (results identical to the full scan — gin.md §6). Degenerate constant queries: a NULL / NULL-containing query (and && of an empty/all-NULL query) is a provably-empty bound; @> '{}' falls back to the full scan. Cost: page_read per query term + gin_entry per posting entry + per-candidate point-lookup (page_read + storage_row_read) + residual operator_eval + row_produced (cost.md §3). With query.bounded_limit_streaming the posting gather remains complete while candidate table lookups stop at the LIMIT window. A cost-visible optimization (a core lacking it full-scans and computes the higher cost, so cost-asserting GIN tests require it); narrowings: constant query only and @>/&& only. Builds on ddl.gin_index and func.array_containment"
 

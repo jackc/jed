@@ -7432,7 +7432,10 @@ export class Engine {
         throw engineError("undefined_table", "table does not exist: " + stmt.table).atTarget(
           stmt.tableLoc,
         );
-      const filter = this.explainDmlFilter(table, stmt.filter, bindings, vw);
+      const { filter } =
+        stmt.kind === "update"
+          ? this.explainUpdateTarget(table, stmt, bindings, vw)
+          : this.explainDeleteTarget(table, stmt, bindings, vw);
       const scan = this.estimateMutationScan(table, stmt.db, filter, ctx);
       return parentEstimatedPlan(scan.root, scan).nodes;
     }
@@ -7627,9 +7630,22 @@ export class Engine {
     const planning = Planning.begin();
     try {
       if (params.length > 0) {
-        this.estimateExplain(ex.inner);
+        // Estimates omit VALUES slots, assignments, conflict actions and RETURNING.
+        // Use the writable WITH typing pass, which stops each write at its bind point.
+        const inner = ex.inner;
         const types = new ParamTypes();
-        types.types = planning.probeTypes();
+        if (inner.kind === "with" && withHasDml(inner)) {
+          const plan = this.planExplainWithDml(inner, types);
+          yield* this.typeDmlPartsSteps(plan.body, plan.modes, plan.bindings, types);
+        } else if (
+          inner.kind === "insert" || inner.kind === "update" ||
+          inner.kind === "delete" || inner.kind === "merge"
+        ) {
+          yield* this.typeDmlPartsSteps(inner, [], [], types);
+        } else {
+          this.planExplainInner(inner);
+          types.types = planning.probeTypes();
+        }
         planning.bind(bindParams(params, types.finalize(), this.inputZone()));
       }
       return yield* this.executeExplainPlannedSteps(ex, run, params);
@@ -7902,13 +7918,12 @@ export class Engine {
     }
   }
 
-  private planExplainWithDml(wq: WithQuery): {
+  private planExplainWithDml(wq: WithQuery, ptypes = new ParamTypes()): {
     bindings: CteBinding[];
     modes: CteMode[];
     primary: QueryPlan | null;
     body: CteBody;
   } {
-    const ptypes = new ParamTypes();
     const bindings = this.planCteBindings(wq.ctes, wq.recursive, [], null, ptypes, wq.body);
     const query = cteBodyAsQuery(wq.body);
     const primary = query === null ? null : this.planQuery(query, null, bindings, ptypes);
@@ -7983,16 +7998,9 @@ export class Engine {
         upd.tableLoc,
       );
     }
-    const filter = this.explainDmlFilter(table, upd.filter, bindings, vw);
+    const { filter, mask } = this.explainUpdateTarget(table, upd, bindings, vw);
     r.emit(depth, "Update " + upd.table, `sets=${upd.assignments.length}`);
-    this.renderDmlScan(
-      r,
-      table,
-      upd.table,
-      filter,
-      this.explainUpdateTouched(table, upd, filter, bindings, vw),
-      depth + 1,
-    );
+    this.renderDmlScan(r, table, upd.table, filter, mask, depth + 1);
   }
 
   // explainDelete renders a DELETE plan: the Delete root, the residual Filter, then the target scan
@@ -8011,16 +8019,9 @@ export class Engine {
         del.tableLoc,
       );
     }
-    const filter = this.explainDmlFilter(table, del.filter, bindings, vw);
+    const { filter, mask } = this.explainDeleteTarget(table, del, bindings, vw);
     r.emit(depth, "Delete " + del.table, "-");
-    this.renderDmlScan(
-      r,
-      table,
-      del.table,
-      filter,
-      this.explainDeleteTouched(table, del, filter, bindings, vw),
-      depth + 1,
-    );
+    this.renderDmlScan(r, table, del.table, filter, mask, depth + 1);
   }
 
   // explainMerge renders a MERGE plan (spec/design/merge.md §12, explain.md §4): the Merge root, the
@@ -8066,10 +8067,11 @@ export class Engine {
     where: Expr | null,
     bindings: CteBinding[],
     vw: ViewWrite | null,
+    ptypes: ParamTypes,
   ): RExpr | null {
     const scope = Scope.writeTarget(this, table, vw);
     scope.ctes = bindings;
-    const filter = this.resolveWriteFilter(scope, table, vw, where, new ParamTypes());
+    const filter = this.resolveWriteFilter(scope, table, vw, where, ptypes);
     return filter === null ? null : this.markUncorrelatedForExplain(filter);
   }
 
@@ -8111,33 +8113,34 @@ export class Engine {
     r.emit(d, "Scan " + name, this.scanDetail(name, this.dmlScanBound(table, filter), false, mask));
   }
 
-  private explainDeleteTouched(
+  // Estimate and render resolve the target in execution order. Earlier clauses can type a
+  // parameter used in a later overloaded call (functions.md §9.1).
+  private explainDeleteTarget(
     table: Table,
     del: Delete,
-    filter: RExpr | null,
     bindings: CteBinding[],
     vw: ViewWrite | null,
-  ): boolean[] {
+  ): { filter: RExpr | null; mask: boolean[] } {
+    const ptypes = new ParamTypes();
+    const filter = this.explainDmlFilter(table, del.filter, bindings, vw, ptypes);
     const mask = new Array<boolean>(table.columns.length).fill(false);
     if (filter !== null) collectTouched(filter, 0, mask);
     if (del.returning !== null) {
-      const ret = this.resolveReturning(table, del.returning, true, bindings, new ParamTypes(), vw);
+      const ret = this.resolveReturning(table, del.returning, true, bindings, ptypes, vw);
       const retMask = new Array<boolean>(2 * mask.length).fill(false);
       for (const node of ret.nodes) collectTouched(node, 0, retMask);
       for (let i = 0; i < mask.length; i++) mask[i] ||= retMask[i]!;
     }
-    return mask;
+    return { filter, mask };
   }
 
-  private explainUpdateTouched(
+  private explainUpdateTarget(
     table: Table,
     upd: Update,
-    filter: RExpr | null,
     bindings: CteBinding[],
     vw: ViewWrite | null,
-  ): boolean[] {
+  ): { filter: RExpr | null; mask: boolean[] } {
     const mask = new Array<boolean>(table.columns.length).fill(false);
-    if (filter !== null) collectTouched(filter, 0, mask);
     const scope = Scope.writeTarget(this, table, vw);
     scope.ctes = bindings;
     const ptypes = new ParamTypes();
@@ -8167,6 +8170,8 @@ export class Engine {
             );
       collectTouched(source, 0, mask);
     }
+    const filter = this.explainDmlFilter(table, upd.filter, bindings, vw, ptypes);
+    if (filter !== null) collectTouched(filter, 0, mask);
     if (upd.returning !== null) {
       const ret = this.resolveReturning(table, upd.returning, false, bindings, ptypes, vw);
       const n = mask.length;
@@ -8174,7 +8179,7 @@ export class Engine {
       for (const node of ret.nodes) collectTouched(node, 0, retMask);
       for (let i = 0; i < n; i++) mask[i] ||= retMask[n + i]! || (retMask[i]! && !assigned[i]);
     }
-    return mask;
+    return { filter, mask };
   }
 
   // dmlScanBound is EXPLAIN's compatibility wrapper over the typed mutation physical plan used by
@@ -18529,7 +18534,6 @@ export class Engine {
     // Refuse the write if any of this table's collated keys are version-skewed (slice 2d): a
     // maintained B-tree would mix two orderings (collation.md §12, XX002).
     this.ensureCollationsWritable(table.columns);
-    const store = this.writeStoreScoped(ins.db, ins.table); // routes a temp / attachment INSERT to its working snapshot
     // The key members in key order — one for a single-column PK, several for a composite
     // (constraints.md §3), empty for a no-PK (rowid) table.
     const pk = pkIndices(table);
@@ -18690,6 +18694,7 @@ export class Engine {
         return yield* restartPlanningSteps(bound, () =>
           this.executeInsertSteps(written, params, ctx),
         );
+      const store = this.writeStoreScoped(ins.db, ins.table);
       const meter = this.session.newMeter();
       const foldCost = { value: 0n };
       yield* this.foldUncorrelatedInPlanSteps(plan, bound, ctx, foldCost);
@@ -18917,6 +18922,7 @@ export class Engine {
       return yield* restartPlanningSteps(bound, () =>
         this.executeInsertSteps(written, params, ctx),
       );
+    const store = this.writeStoreScoped(ins.db, ins.table);
 
     // INSERT ... VALUES reads no rows; with only literal values and constant defaults it
     // evaluates no expression tree (leaves), so a plain fully-inline insert still costs zero. An

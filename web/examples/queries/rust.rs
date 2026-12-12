@@ -3,13 +3,18 @@ use jed::Database;
 fn main() -> jed::Result<()> {
     let db = Database::open("app.jed")?;
 
-    // run() binds native params — a tuple here — to $1, $2, … and returns the affected-row count.
-    // No hand-built Value::Int / Value::Text: the rusqlite-style ToValue/Params traits do the
-    // conversion (and a raw &[Value] still works — it implements Params too).
-    let affected = db.run(
-        "INSERT INTO account (id, name, balance) VALUES ($1, $2, $3)",
-        (1, "Ada", 100_i64),
-    )?;
+    // Bind the same tuple to $1, $2, $3 for both calls. EXPLAIN leaves the table unchanged.
+    let insert = "INSERT INTO account (id, name, balance) VALUES ($1, $2, $3)";
+    let args = (1, "Ada", 100_i64);
+    let node: Option<String> = db.query_row(&format!("EXPLAIN {insert}"), args, |row| {
+        row.get_by_name("node")
+    })?;
+    if let Some(node) = node {
+        println!("{node}"); // Insert account
+    }
+
+    // run() executes the INSERT and returns the affected-row count.
+    let affected = db.run(insert, args)?;
     println!("inserted {affected} row");
 
     // query_row maps the FIRST row through a closure, returning Option<T> (None when nothing
