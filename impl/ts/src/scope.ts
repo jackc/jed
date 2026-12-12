@@ -22,7 +22,7 @@ import {
   type Engine,
   enumFuncName,
   queryPlanColumnDerivs,
-  queryPlanColumnTypmods,
+  queryPlanColumnDecls,
   astSubscriptExprs,
   exprHasAggregate,
   itemsHaveAggregate,
@@ -40,6 +40,7 @@ import type { EnumType } from "./enum_type.ts";
 import {
   type Deriv,
   type Typmod,
+  type OutputDecl,
   TYPMOD_NONE,
   commonCollation,
   commonTypmod,
@@ -1755,6 +1756,7 @@ function cteRefsTableref(tref: TableRef, visit: CteRefVisitor): number {
 function cteRefsExpr(e: Expr, visit: CteRefVisitor): number {
   switch (e.kind) {
     case "scalarSubquery":
+    case "arraySubquery":
     case "exists":
       return cteRefsQuery(e.query, visit);
     case "inSubquery":
@@ -1912,8 +1914,8 @@ export function checkRecursiveColumnTypes(
     }
     // The non-recursive term also fixed the column's typmod, so the overall common typmod must
     // equal it (PostgreSQL compares type and typmod — create-table-as.md §2).
-    const atMod = queryPlanColumnTypmods(anchor)[i]!;
-    const overallMod = commonTypmod([atMod, queryPlanColumnTypmods(recursive)[i]!]);
+    const atMod = queryPlanColumnDecls(anchor)[i]!;
+    const overallMod = commonTypmod([atMod, queryPlanColumnDecls(recursive)[i]!]);
     if (!typmodEqual(overallMod, atMod)) {
       throw engineError(
         "datatype_mismatch",
@@ -1979,7 +1981,7 @@ export function cteSyntheticTable(name: string, plan: QueryPlan, rename: string[
     plan.columnNames,
     plan.columnTypes,
     queryPlanColumnDerivs(plan),
-    queryPlanColumnTypmods(plan),
+    queryPlanColumnDecls(plan),
     rename,
   );
 }
@@ -1994,7 +1996,7 @@ export function cteSyntheticTableCols(
   bodyNames: string[],
   bodyTypes: ResolvedType[],
   bodyDerivs: Deriv[] | null,
-  bodyTypmods: Typmod[] | null,
+  bodyTypmods: OutputDecl[] | null,
   rename: string[] | null,
 ): Table {
   let colNames: string[];
@@ -2027,7 +2029,8 @@ export function cteSyntheticTableCols(
   }));
   columns.forEach((col, i) => {
     setSyntheticCollation(col, bodyDerivs === null ? { kind: "none" } : bodyDerivs[i]!);
-    const t = bodyTypmods === null ? TYPMOD_NONE : bodyTypmods[i]!;
+    const t: OutputDecl = bodyTypmods === null ? TYPMOD_NONE : bodyTypmods[i]!;
+    col.domain = t.domain ?? null;
     col.decimal = t.decimal;
     col.varcharLen = t.varcharLen;
     col.temporal = t.temporal;
@@ -2788,6 +2791,7 @@ export function exprCallsSeqMutator(e: Expr): boolean {
     case "nullIf":
       return e.args.some(exprCallsSeqMutator);
     case "scalarSubquery":
+    case "arraySubquery":
     case "exists":
       return queryCallsSeqMutator(e.query);
     case "inSubquery":
@@ -3220,6 +3224,7 @@ export function collectExprPrivs(e: Expr, req: PrivReq, locals: Set<string>): vo
       for (const a of e.args) collectExprPrivs(a, req, locals);
       break;
     case "scalarSubquery":
+    case "arraySubquery":
     case "exists":
       collectQueryPrivs(e.query, req, locals);
       break;
@@ -3244,6 +3249,7 @@ export function exprReadsColumns(e: Expr): boolean {
     case "qualifiedColumn":
       return true;
     case "scalarSubquery":
+    case "arraySubquery":
     case "exists":
     case "inSubquery":
     case "quantifiedSubquery":
@@ -3940,6 +3946,7 @@ function renderSubquery(
   lhs: RExpr | null,
 ): string {
   if (s.subKind === "scalar") return "scalar(<subquery>)";
+  if (s.subKind === "array") return "array(<subquery>)";
   if (s.subKind === "exists") return `${s.negated ? "not " : ""}exists(<subquery>)`;
   if (s.subKind === "in") return `${renderRExpr(lhs!)} ${s.negated ? "not " : ""}in (<subquery>)`;
   return `${renderRExpr(lhs!)} ${explainOp(s.op!)} ${s.all ? "all" : "any"}(<subquery>)`;

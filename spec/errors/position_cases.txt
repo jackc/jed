@@ -1152,10 +1152,10 @@ code: 42725
 position: 8
 hint: Could not choose a best candidate function. You might need to add explicit type casts.
 
-# jed: PostgreSQL reports a known non-window function as 42809; jed as 42883. Neither has a hint.
+# An existing scalar function used as a window function has no hint.
 case: not a window function
 run: SELECT abs(1) OVER ()
-code: 42883
+code: 42809
 position: 8
 
 # --- operators (42883 / 42804) -------------------------------------------------------------------

@@ -2161,16 +2161,23 @@ class Parser {
     };
   }
 
-  // consumeArrayBrackets consumes a trailing array type suffix `[]` (spec/design/array.md §1) after
-  // a type name (and its optional typmod). Returns whether the type is an array. Multiple `[][]`
-  // collapse to one array level — multidimensionality is a value property (§2). Only the empty
-  // bracket form `[]` is accepted this slice.
+  // Shape belongs to the value (array.md §1). The SQL-standard ARRAY form allows
+  // at most one size and requires it if brackets are present.
   private consumeArrayBrackets(): boolean {
-    let isArray = false;
+    const standard = this.peekKeyword() === "array";
+    if (standard) this.advance();
+    let isArray = standard;
     while (this.peek().kind === "lbracket") {
-      this.advance(); // "["
+      this.advance();
+      if (standard || this.peek().kind !== "rbracket") {
+        const n = this.peek();
+        if (n.kind !== "int" || n.int! > 2147483647n)
+          throw engineError("syntax_error", "expected an integer array bound");
+        this.advance();
+      }
       this.expect("rbracket");
       isArray = true;
+      if (standard) break;
     }
     return isArray;
   }
@@ -2789,7 +2796,7 @@ class Parser {
       let named =
         isIdentKind(next.kind) &&
         !(t.kind === "word" && multiWordTypeStart(t.word!, this.peekKeywordAt(1)));
-      if (next.kind === "word" && next.word === "default") named = false;
+      if (next.kind === "word" && (next.word === "default" || next.word === "array")) named = false;
       if (named) {
         d.name = identName(t)!;
         this.advance();
@@ -5610,7 +5617,7 @@ class Parser {
         this.advance();
         star = true;
       }
-      while (!star) {
+      while (args.length !== 0 || this.peek().kind !== "rparen") {
         let argName: string | null = null;
         if (isIdentKind(this.peek().kind) && this.peekKindAt(1) === "fatArrow") {
           argName = this.expectIdentifier();
@@ -5927,20 +5934,15 @@ class Parser {
       this.expectKeyword("ordinality");
       return { kind: "ordinality", name };
     }
-    // `name type …` — parse the type name + optional `[]`.
+    // `name type …` — preserve any array suffix for both column kinds.
     const typeName = bpcharName(this.expectTypeName());
-    let array = false;
-    if (this.peek().kind === "lbracket") {
-      this.advance();
-      this.expect("rbracket");
-      array = true;
-    }
+    const array = this.consumeArrayBrackets();
     // `EXISTS` column.
     if (this.peekKeyword() === "exists") {
       this.advance();
       const path = this.parseJtPathClause();
       const onError = this.parseJsonOnErrorOnly();
-      return { kind: "exists", name, typeName, path, onError };
+      return { kind: "exists", name, typeName, array, path, onError };
     }
     // A regular column.
     this.skipFormatJson();
@@ -7293,22 +7295,20 @@ class Parser {
     // shape first so a relation alias such as `null`, `cast`, or `case` remains usable.
     if (this.atQualifiedColumnRef()) return this.parseQualifiedPrimary();
     if (this.peek().kind === "lparen") return this.parseParenPrimary();
-    // `EXISTS ( SELECT ... )` — the existence predicate (grammar.md §26). Recognized only when an
-    // open-paren + a query start (`SELECT`, or a nested `WITH` — cte.md §7) follows, so `exists`
-    // stays usable as a column / function name.
+    // EXISTS and ARRAY share the query lookahead, leaving ordinary names alone (§26).
+    const keyword = this.peekKeyword();
     if (
-      this.peekKeyword() === "exists" &&
+      (keyword === "exists" || keyword === "array") &&
       this.tokens[this.pos + 1]?.kind === "lparen" &&
       this.isQueryStartAtOffset(2)
     )
-      return this.parseExistsPrimary();
+      return this.parseQueryPrimary(keyword === "array" ? "arraySubquery" : "exists");
     // `ROW(e1, e2, …)` composite constructor (spec/design/composite.md §1). Recognized when `ROW`
     // is immediately followed by `(`, so `row` stays usable as a column / function name otherwise.
     // The bare `(a, b)` form is parsed with the parenthesized expression above.
     if (this.peekKeyword() === "row" && this.peekKindAt(1) === "lparen")
       return this.parseRowConstructor();
-    // `ARRAY[e1, e2, …]` array constructor (spec/design/array.md §1). Recognized when `ARRAY` is
-    // immediately followed by `[`, so `array` stays usable as an identifier otherwise.
+    // ARRAY[e1, e2, …] list constructor (array.md §1).
     if (this.peekKeyword() === "array" && this.peekKindAt(1) === "lbracket")
       return this.parseArrayConstructor();
     // A typed string literal `type '...'` (grammar.md §36) — PostgreSQL's `type 'string'`, equal to
@@ -7536,14 +7536,13 @@ class Parser {
     return e;
   }
 
-  // parseExistsPrimary parses `EXISTS ( query )` (a parsePrimary arm).
-  private parseExistsPrimary(): Expr {
+  private parseQueryPrimary(kind: "arraySubquery" | "exists"): Expr {
     const loc = this.here();
-    this.advance(); // EXISTS
+    this.advance();
     this.expect("lparen");
     const query = this.parseSubquery();
     this.expect("rparen");
-    return { kind: "exists", query, loc };
+    return { kind, query, loc };
   }
 
   // parseRowConstructor parses `ROW(e1, e2, …)` (a parsePrimary arm).

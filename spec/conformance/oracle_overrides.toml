@@ -1650,10 +1650,20 @@ sql = "SELECT '{\"a\": 1, \"b\": 2}'::jsonb = ANY(ARRAY[$1])"
 params = "'{\"b\":2, \"a\":1}'"
 reason = "jed re-resolves an ARRAY[…] constructor beside a concrete operand with that operand's type as the element type, so a bare parameter element takes it (array-functions.md §11.3, §11.5 item 15), as a string-literal element does (the types/uuid.test override). PostgreSQL types the constructor text[] and reports 42883 operator does not exist."
 
+[[override]]
+file = "types/record_comparison.test"
+sql = "SELECT ROW(2::i64, 'x'::text) = ANY(ARRAY[]::pt[])"
+reason = "jed checks record field types at resolve time (composite.md §5), so an integer width mismatch is 42804 even for an empty array. PostgreSQL checks while comparing each record and returns false for an empty array."
+
 # --- unnest(record[]) AS u(c type, …) (spec/design/composite.md §13): jed's anonymous record has a
 # static field list, so the column-definition list is checked against it at plan time and matched
 # with integer widths interchangeable; PostgreSQL's `record` is dynamic, checked at the first
 # non-NULL element by exact (binary-coercible) type.
+[[override]]
+file = "json/domain_record.test"
+sql = "SELECT * FROM unnest(ARRAY[ROW(0)]) AS u(n qty)"
+reason = "jed records an anonymous row field by its erased type (domain.md §2), so a declared domain matches the base field and checks the assigned value (23514). PostgreSQL retains the field type and rejects a base field in a domain column as a shape mismatch (42804, composite.md §13)."
+
 [[override]]
 file = "types/record_unnest_coldef.test"
 sql = "SELECT * FROM unnest((SELECT array_agg(ROW(id, name)) FROM t WHERE id > 5)) AS u(id i32)"
@@ -1683,6 +1693,17 @@ reason = "jed: an integer-array field may fill a narrower declared integer-array
 file = "types/record_unnest_coldef.test"
 sql = "SELECT * FROM unnest(ARRAY[ROW(1, 'a')]) AS u(a i32, b text)"
 reason = "jed: a bare string literal inside ROW(…) is typed text (composite.md §13), so it fills a text column. PostgreSQL leaves it the pseudo-type unknown, which matches no declared column type (42804, \"Returned type unknown at ordinal position 2\"). A lenient divergence."
+
+# --- JSON_TABLE column type restrictions (json-table.md §3.3) ----------------------------------
+[[override]]
+file = "json/json_table_columns.test"
+sql = "SELECT * FROM JSON_TABLE('[]', '$[*]' COLUMNS (a int ARRAY[2] EXISTS))"
+reason = "jed supports scalar JSON_TABLE EXISTS columns only. Resolving an array declaration raises 0A000 even when the path selects no rows (json-table.md §3.3)."
+
+[[override]]
+file = "json/json_table_columns.test"
+sql = "SELECT * FROM JSON_TABLE('{\"a\":[1,2]}', '$' COLUMNS (a int[]))"
+reason = "jed defers converting a JSON array into a SQL array in a regular JSON_TABLE column and raises 0A000 at resolution (json-table.md §3.3)."
 
 # --- SQL/JSON DEFAULT behaviors (json-sql-functions.md §5.3) -------------------------------------
 [[override]]

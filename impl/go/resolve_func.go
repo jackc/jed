@@ -1517,9 +1517,8 @@ func resolveQuantified(s *scope, q *quantifiedExpr, ag *aggCtx, params *paramTyp
 	// (host-types.md §5.2).
 	rl, lt, ra, at = reconcileHostArrayComparison(s, rl, lt, ra, at, params)
 	rl, lt, ra, at = floatArrayOperands(rl, lt, ra, at)
-	// A row against an array of rows compares as records, which PostgreSQL's record comparison
-	// rejects when a field pairs an integer or decimal with a float (no field cast there).
-	if err := dissimilarFloatFields(lt, *at.elem); err != nil {
+	// ANY/ALL compares records directly, without field casts (composite.md §5).
+	if err := checkRecordFields(lt, *at.elem, &q.Lhs, nil); err != nil {
 		return nil, resolvedType{}, err
 	}
 	// `x` and the element type must be comparable; PG reports operator-not-found (42883) here, NOT
@@ -1610,20 +1609,57 @@ func floatArrayOperands(rl *rExpr, lt resolvedType, ra *rExpr, at resolvedType) 
 	return rl, lt, ra, at
 }
 
-// dissimilarFloatFields is PostgreSQL's 42804 for two record types compared field by field without
-// a cast (record_eq / record_lt): a field pairing an integer or decimal with a float, at the top
-// level or nested, has no comparison there. nil for any other pair.
-func dissimilarFloatFields(lt, rt resolvedType) error {
-	if lt.kind != rtComposite || rt.kind != rtComposite || len(lt.comp.fields) != len(rt.comp.fields) {
+// Direct row constructors compare by scalar operators. Adapt a bare label to the enum across
+// from it, preserving explicit text casts. Nested pairs of records use record_eq (enum.md §6).
+func resolveComparisonOperands(s *scope, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, *rExpr, resolvedType, error) {
+	rl, lt, rr, rt, err := resolveOperatorOperands(s, lhs, rhs, ag, params)
+	if err != nil || lt.kind != rtComposite || rt.kind != rtComposite {
+		return rl, lt, rr, rt, err
+	}
+	if lhs.Kind != exprRow || rhs.Kind != exprRow || rl.kind != reRow || rr.kind != reRow {
+		return rl, lt, rr, rt, checkRecordFields(lt, rt, &lhs, &rhs)
+	}
+	for i := 0; i < len(lt.comp.fields) && i < len(rt.comp.fields); i++ {
+		a, b := &lt.comp.fields[i].ty, &rt.comp.fields[i].ty
+		switch {
+		case b.kind == rtEnum && isStringLiteral(lhs.RowItems[i]):
+			rl.sargs[i], *a, _, err = adoptContainerParam(s, lhs.RowItems[i], *b, params)
+		case a.kind == rtEnum && isStringLiteral(rhs.RowItems[i]):
+			rr.sargs[i], *b, _, err = adoptContainerParam(s, rhs.RowItems[i], *a, params)
+		default:
+			err = checkRecordFields(*a, *b, &lhs.RowItems[i], &rhs.RowItems[i])
+		}
+		if err != nil {
+			return nil, resolvedType{}, nil, resolvedType{}, err
+		}
+	}
+	return rl, lt, rr, rt, nil
+}
+
+// PostgreSQL's record_eq / record_cmp require the same field types, including integer widths.
+func checkRecordFields(lt, rt resolvedType, lhs, rhs *exprNode) error {
+	if lt.kind != rtComposite || rt.kind != rtComposite {
 		return nil
+	}
+	if len(lt.comp.fields) != len(rt.comp.fields) {
+		return newError(DatatypeMismatch, "cannot compare records of different sizes").noHint()
 	}
 	for i := range lt.comp.fields {
 		a, b := lt.comp.fields[i].ty, rt.comp.fields[i].ty
-		if (isIntOrDecimalKind(a.kind) && isFloatKind(b.kind)) || (isFloatKind(a.kind) && isIntOrDecimalKind(b.kind)) {
-			return typeError(fmt.Sprintf("cannot compare dissimilar column types %s and %s at record column %d", rtName(a), rtName(b), i+1))
+		// In a row facing a named composite, a bare string has no text coercion.
+		unknown := func(e *exprNode) bool {
+			return e != nil && e.Kind == exprRow && i < len(e.RowItems) && isStringLiteral(e.RowItems[i])
 		}
-		if err := dissimilarFloatFields(a, b); err != nil {
-			return err
+		lu, ru := rt.comp.named && unknown(lhs), lt.comp.named && unknown(rhs)
+		if lu || ru || !resolvedTypeEqual(a, b) {
+			at, bt := rtName(a), rtName(b)
+			if lu {
+				at = "unknown"
+			}
+			if ru {
+				bt = "unknown"
+			}
+			return newError(DatatypeMismatch, fmt.Sprintf("cannot compare dissimilar column types %s and %s at record column %d", at, bt, i+1)).noHint()
 		}
 	}
 	return nil

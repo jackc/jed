@@ -2631,7 +2631,7 @@ func (db *engine) estimateCatalogRows(srf *srfPlan) int64 {
 	case srfJedSequences:
 		return satEstimateAdd(0, int64(len(snap.sequences)))
 	case srfJedTypes:
-		return satEstimateAdd(0, int64(len(snap.types)))
+		return satEstimateAdd(0, int64(len(snap.types)+len(snap.domains)+len(snap.enums)))
 	case srfJedFunctions:
 		return satEstimateAdd(0, int64(len(snap.functions)))
 	case srfJedOperators:
@@ -2749,7 +2749,9 @@ func (db *engine) estimateRelationProduced(sp *selectPlan, index int, ctx *estim
 		return leafEstimatedPlan(e)
 	case rel.srf != nil:
 		rows := defaultSRFRows
-		if rel.srf.kind == srfGenerateSeries {
+		if rel.srf.kind == srfScalar {
+			rows = 1
+		} else if rel.srf.kind == srfGenerateSeries {
 			rows = estimateGenerateSeriesRows(rel.srf)
 		} else if rel.srf.kind >= srfJedTables {
 			rows = db.estimateCatalogRows(rel.srf)

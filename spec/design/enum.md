@@ -237,6 +237,9 @@ column; `(m::text)` is `42P17` (§2, the cast is stable).
 - `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `BETWEEN`, `IN`, `= ANY` / `ALL`
   compare two values of the **same** enum type by sort key. An enum against another enum type or a
   typed non-enum operand (`m = 'ok'::text`) is **`42883`** *operator does not exist: mood = text*.
+  Comparing row constructors adapts each bare string literal against its opposite enum field,
+  in either direction. Thus `(m, n) = ('ok', 'sad')` reads both labels by their own enum types,
+  and a label outside its enum is `22P02`.
 - `ORDER BY`, `DISTINCT`, `GROUP BY`, window partitions and orders, `min` / `max`, and `array_agg`
   follow the sort key; NULL is the largest value ([encoding.md §4](encoding.md)).
 - **The enum support functions** — each takes its arguments for their type only, so `NULL::mood`
@@ -293,11 +296,9 @@ corpus exercises them:
 5. **`ALTER TYPE … RENAME VALUE` is `0A000`** (§1.1).
 6. **No key pushdown** over an enum key (§5) — plan shape only; results are PostgreSQL's.
 
-7. **Two literal-adaptation gaps** (jed is stricter; a follow-on). A bare string literal inside a row
-   constructor compared with enum columns does not adapt — `(m, n) = ('ok', 'sad')` is `42883`,
-   where PostgreSQL reads both as the enums — and neither does a recursive CTE's recursive-term literal
-   facing an enum anchor column (`SELECT 'sad'::mood UNION SELECT 'ok' FROM r` is `42804`). Writing
-   the cast (`'ok'::mood`) works in both.
+7. **Recursive CTE literal adaptation** (a follow-on). A recursive-term literal facing an enum
+   anchor column needs an explicit cast (`'ok'::mood`). Without one,
+   `SELECT 'sad'::mood UNION SELECT 'ok' FROM r` is `42804`.
 
 ## 9. Errors
 

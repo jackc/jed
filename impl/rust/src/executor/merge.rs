@@ -48,7 +48,7 @@ pub(crate) type MergeReturning = (
     Vec<String>,
     Vec<ResolvedType>,
     Vec<Deriv>,
-    Vec<Typmod>,
+    Vec<OutputDecl>,
 );
 
 /// A resolved `MERGE` (merge.md §2/§3), owning everything execution needs.

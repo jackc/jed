@@ -115,6 +115,7 @@ var supportedCapabilities = []string{
 	// format_version 44).
 	"ddl.composite_default",
 	"types.array",
+	"types.array_bounds",
 	// Array element subscript a[i] — 1-based, OOB/NULL → NULL, non-array base 42804 (array.md §6).
 	"expr.array_subscript",
 	// Multidimensional array values + custom lower bounds (array.md §12).
@@ -445,6 +446,7 @@ var supportedCapabilities = []string{
 	"query.select_no_from",
 	// Set-returning functions in FROM: generate_series, a computed row source, including
 	// fixed-output column aliases `AS g(c1, …)` (functions.md §10, grammar.md §35).
+	"query.scalar_from",
 	"query.set_returning",
 	// The numeric overload generate_series(numeric, numeric[, numeric]) (functions.md §10).
 	"query.generate_series_numeric",
@@ -545,9 +547,10 @@ var supportedCapabilities = []string{
 	// A `VALUES` list as a query: a statement, a set-operation operand, a subquery / CTE / view
 	// body, and an INSERT query-source operand — spec/design/grammar.md §25.
 	"query.values_query",
-	// Subqueries: scalar / IN / EXISTS, both uncorrelated (folded once) and correlated
+	// Subqueries: scalar / ARRAY / IN / EXISTS, both uncorrelated (folded once) and correlated
 	// (re-executed per outer row, any depth) — spec/design/grammar.md §26.
 	"query.subquery_scalar",
+	"query.subquery_array",
 	"query.subquery_in",
 	"query.subquery_exists",
 	"query.subquery_correlated",

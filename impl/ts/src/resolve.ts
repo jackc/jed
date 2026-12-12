@@ -28,10 +28,12 @@ import {
   noFuncOverload,
   polyResultType,
   queryPlanColumnDerivs,
-  queryPlanColumnTypmods,
+  queryPlanColumnDecls,
   rangeBoundAssignable,
   resolveFuncCall,
   resolveHostOrderedSet,
+  isAggregateName,
+  aggSortKeyExpr,
   resolveHypotheticalSetAggregate,
   isUndefinedFunction,
   resolveOrderedSetAggregate,
@@ -183,7 +185,14 @@ import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts
 import { foldConstants } from "./fold.ts";
 import { followLayer } from "./view_write.ts";
 import { type DomainPlan, eraseDecl, isDomainCastTarget } from "./domain.ts";
-import { colTypeHost, domainUseText, hostColType, scalarColType } from "./catalog.ts";
+import {
+  type DomainUse,
+  colTypeHost,
+  domainUseEqual,
+  domainUseText,
+  hostColType,
+  scalarColType,
+} from "./catalog.ts";
 import {
   classifyComparable,
   coerceStringLiteral,
@@ -259,7 +268,7 @@ import { type PropertyTable, sortKey as collationSortKey } from "./collation.ts"
 import { compileRegex, compileSimilar, foldRegexPattern, similarToEscape } from "./regex.ts";
 import type { Collation } from "./collation.ts";
 import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
-import { bindOperator, soleKernel } from "./engine_kernel.ts";
+import { bindOperator, findWindowKernel, soleKernel } from "./engine_kernel.ts";
 import {
   AMBIGUOUS_OPERATOR,
   bindReservedOperator,
@@ -285,7 +294,7 @@ export type Projections = {
   names: string[];
   types: ResolvedType[];
   derivs: Deriv[];
-  typmods: Typmod[];
+  typmods: OutputDecl[];
 };
 
 // starColumnDeriv is the derivation of a column a `*` or `t.*` expanded, located at the `*` or the
@@ -321,7 +330,7 @@ export function resolveProjections(
     const names: string[] = [];
     const types: ResolvedType[] = [];
     const derivs: Deriv[] = [];
-    const typmods: Typmod[] = [];
+    const typmods: OutputDecl[] = [];
     // The FROM planner fixed the `*` order (USING/NATURAL merges per join — PostgreSQL,
     // grammar.md §15); a merge's underlying copies are hidden and so absent from it.
     if (scope.star !== null) {
@@ -335,7 +344,7 @@ export function resolveProjections(
         names.push(c.name);
         types.push(resolvedTypeOfCol(c.type, scope.catalog));
         derivs.push(starColumnDeriv(c, items.loc));
-        typmods.push(typmodOfColumn(c));
+        typmods.push(outputDeclOfColumn(c));
         scope.traceFlat(idx);
       }
       // A written `*` in a view body is frozen into its expansion (views.md §5).
@@ -373,7 +382,7 @@ export function resolveProjections(
         names.push(c.name);
         types.push(resolvedTypeOfCol(c.type, scope.catalog));
         derivs.push(starColumnDeriv(c, items.loc));
-        typmods.push(typmodOfColumn(c));
+        typmods.push(outputDeclOfColumn(c));
       });
     }
     return { nodes, names, types, derivs, typmods };
@@ -382,7 +391,7 @@ export function resolveProjections(
   const names: string[] = [];
   const types: ResolvedType[] = [];
   const derivs: Deriv[] = [];
-  const typmods: Typmod[] = [];
+  const typmods: OutputDecl[] = [];
   for (const it of items.items) {
     // `t.*` expands the FROM relation labeled `qualifier` into one output column per column, in
     // catalog order (grammar.md §15) — like bare `*` but for one named relation and mixable with
@@ -433,7 +442,7 @@ export function resolveProjections(
         names.push(c.name);
         types.push(resolvedTypeOfCol(c.type, scope.catalog));
         derivs.push(starColumnDeriv(c, starLoc));
-        typmods.push(typmodOfColumn(c));
+        typmods.push(outputDeclOfColumn(c));
         scope.traceFlat(slots[i]!);
       });
       // A written `rel.*` in a view body is frozen into `"rel" . "col"` references (views.md §5).
@@ -453,7 +462,7 @@ export function resolveProjections(
       const base = it.expr.base;
       const { type: baseType } = resolve(scope, base, null, ag, params);
       // Each field keeps its declared typmod (PostgreSQL's FieldSelect).
-      const fieldTypmods = (compositeOfExpr(scope, base)?.fields ?? []).map(typmodOfColumn);
+      const fieldTypmods = (compositeOfExpr(scope, base)?.fields ?? []).map(outputDeclOfColumn);
       if (baseType.kind !== "composite") {
         throw engineError(
           "wrong_object_type",
@@ -478,7 +487,7 @@ export function resolveProjections(
     // The output column's collation derivation (spec/design/collation.md §1 "Derived relations"),
     // which a derived table / CTE over this body carries into its synthetic column.
     derivs.push(rtCollatable(type) ? deriveCollation(scope, it.expr) : { kind: "none" });
-    typmods.push(deriveTypmod(scope, it.expr));
+    typmods.push(deriveOutputDecl(scope, it.expr));
     names.push(it.alias ?? outputName(scope, it.expr));
   }
   return { nodes, names, types, derivs, typmods };
@@ -728,7 +737,7 @@ function expandLayerColumns(scope: Scope, rel: number, ag: AggCtx, out: Projecti
     out.names.push(c.name);
     out.types.push(type);
     out.derivs.push(catColumnDeriv(c));
-    out.typmods.push(typmodOfColumn(c));
+    out.typmods.push(outputDeclOfColumn(c));
   });
 }
 
@@ -1330,7 +1339,12 @@ function locateNodeError(err: EngineError, e: Expr): EngineError {
   let pos: number | undefined;
   switch (e.kind) {
     case "funcCall":
-      if (err.state === "undefined_function" || err.state === "ambiguous_function") pos = e.loc;
+      if (
+        err.state === "undefined_function" ||
+        err.state === "ambiguous_function" ||
+        err.state === "wrong_object_type"
+      )
+        pos = e.loc;
       break;
     case "binary":
       if (operatorError && e.op !== "and" && e.op !== "or") {
@@ -1512,7 +1526,8 @@ function resolveNode(
     case "literal":
       return resolveLiteralExpr(scope, e, ctx, params);
     case "scalarSubquery":
-      return resolveScalarSubqueryExpr(scope, e, ag, params);
+    case "arraySubquery":
+      return resolveSingleColumnSubquery(scope, e, ag, params);
     case "exists":
       return resolveExistsExpr(scope, e, ag, params);
     case "inSubquery":
@@ -1975,16 +1990,26 @@ function resolveFuncCallExpr(
   // (extensibility.md §4.2.11): PostgreSQL's ordered-set call rules, OVER and a missing WITHIN
   // GROUP included.
   if (
-    reg !== null &&
-    (reg.isOrderedSetAggregate(e.name) ||
-      (e.withinGroup !== undefined && e.withinGroup !== null && reg.isHostAggregateCall(e)))
+    reg?.isOrderedSetAggregate(e.name) ||
+    (e.withinGroup !== undefined &&
+      e.withinGroup !== null &&
+      (isAggregateName(reservedOf(scope), e.name) || reg?.isHostAggregateCall(e)))
   ) {
     return resolveHostOrderedSet(scope, e, ag, params);
   }
-  // WITHIN GROUP on a non-ordered-set function (an ordinary aggregate or a scalar function) is
-  // 42883 — PG models it as a missing overload (`sum(numeric, numeric) does not exist`).
+  // A matching scalar overload on the combined list rejects WITHIN GROUP (aggregates.md §5).
   if (e.withinGroup !== undefined && e.withinGroup !== null) {
-    throw noAggOverload(e.name);
+    const args = [...e.args, ...e.withinGroup.map(aggSortKeyExpr)];
+    resolveFuncCall(
+      scope,
+      { name: e.name, args, argNames: [], star: false, distinct: false, variadic: false },
+      { collecting: false, groupKeys: [], specs: [] },
+      params,
+    );
+    throw engineError(
+      "wrong_object_type",
+      `WITHIN GROUP specified, but ${e.name} is not an aggregate function`,
+    );
   }
   // An `OVER name` the desugar pass did not reach (window.md §5.3) sits where a window function
   // cannot run (WHERE, HAVING, GROUP BY, a JOIN ON, …) — 42P20, PostgreSQL's context check, which
@@ -2043,12 +2068,15 @@ function resolveFuncCallExpr(
       params,
     );
   }
-  // A window-only function (row_number/…) used WITHOUT OVER is 42809 (PG's wrong_object_type,
-  // not the windowing_error 42P20 it uses for a window in WHERE — window.md §7, oracle-verified).
-  if (
-    reservedOf(scope).isWindowOnlyName(e.name) ||
-    (hostRegistryOf(scope)?.hasWindowFunction(e.name) ?? false)
-  ) {
+  // Lookup precedes the missing OVER check (window.md §7).
+  if (reg?.hasWindowFunction(e.name)) throw windowRequiresOver(e.name);
+  const row = reservedOf(scope).windowRows(e.name)[0];
+  if (row !== undefined) {
+    if (
+      !isHypotheticalSetName(e.name) &&
+      findWindowKernel(reservedOf(scope), row, e.args.length) === undefined
+    )
+      throw noFuncOverload(e.name);
     throw windowRequiresOver(e.name);
   }
   const r = resolveFuncCall(scope, e, ag, params);
@@ -2175,9 +2203,9 @@ function resolveLiteralExpr(
   }
 }
 
-function resolveScalarSubqueryExpr(
+function resolveSingleColumnSubquery(
   scope: Scope,
-  e: Of<"scalarSubquery">,
+  e: Of<"scalarSubquery" | "arraySubquery">,
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
@@ -2189,23 +2217,28 @@ function resolveScalarSubqueryExpr(
   if (plan.columnTypes.length !== 1) {
     throw engineError("syntax_error", "subquery must return only one column");
   }
+  const array = e.kind === "arraySubquery";
+  let type = plan.columnTypes[0]!;
+  // ARRAY stacks array inputs and resolves an untyped NULL as text (array.md §1).
+  if (array && type.kind !== "array")
+    type = { kind: "array", elem: type.kind === "null" ? { kind: "text" } : type };
   noteSubqueryDeriv(
     scope,
     e.query,
     queryPlanColumnDerivs(plan)[0]!,
-    queryPlanColumnTypmods(plan)[0]!,
+    queryPlanColumnDecls(plan)[0]!,
   );
   return {
     node: {
       kind: "subquery",
       plan,
       attemptSafe: params.lastSubqueryAttemptSafe,
-      subKind: "scalar",
+      subKind: array ? "array" : "scalar",
       lhs: null,
       negated: false,
       rowValued: false,
     },
-    type: plan.columnTypes[0]!,
+    type,
   };
 }
 
@@ -3334,7 +3367,7 @@ function resolveIsDistinctExpr(
   const p0 = floatOperands(
     reconcileHostComparison(
       scope,
-      resolveOperatorOperands(scope, e.lhs, e.rhs, ag, params),
+      resolveComparisonOperands(scope, e.lhs, e.rhs, ag, params),
       params,
     ),
   );
@@ -3938,16 +3971,20 @@ export function deriveCollation(scope: Scope, e: Expr): Deriv {
   if (e.kind === "cast") {
     const snap = scope.catalog.typeCatalogSnap();
     let collatable = castTargetCollatable(e.typeName);
+    let domainCollation: string | null = null;
     if (!collatable && isDomainCastTarget(snap, e.typeName)) {
       try {
         const er = eraseDecl(snap, e.typeName, null);
         collatable = er !== null && castTargetCollatable(er.typeName);
+        domainCollation = er?.collation ?? null;
       } catch {
         collatable = false;
       }
     }
     if (!collatable) return { kind: "none" };
     const d = deriveCollation(scope, e.inner);
+    if (domainCollation !== null && d.kind !== "explicit")
+      return { kind: "implicit", name: domainCollation, loc: e.loc };
     return e.typeMod !== null ? combineDeriv({ kind: "none" }, d) : d;
   }
   // CASE combines its results only — never the simple-CASE operand or a WHEN condition.
@@ -3986,7 +4023,7 @@ export function deriveCollation(scope: Scope, e: Expr): Deriv {
   }
   // A scalar subquery: its output column's collation, recorded when resolve planned it, located at
   // that column's expression (spec/design/error-fields.md §10.2).
-  if (e.kind === "scalarSubquery") {
+  if (e.kind === "scalarSubquery" || e.kind === "arraySubquery") {
     return scope.subqueryDerivs.get(e.query)?.deriv ?? { kind: "none" };
   }
   return { kind: "none" };
@@ -4037,6 +4074,58 @@ export function typmodOfColumn(col: {
     varcharLen: col.varcharLen,
     temporal: col.temporal,
     host: hostTypmodOf(col.type),
+  };
+}
+
+// A projected column keeps its declaration independently of its expression's erased type
+// (create-table-as.md §2). An ordinary typmod carries no domain.
+export type OutputDecl = Typmod & { domain?: DomainUse | null };
+
+export function outputDeclOfColumn(
+  c: Parameters<typeof typmodOfColumn>[0] & { domain?: DomainUse | null },
+): OutputDecl {
+  return { ...typmodOfColumn(c), domain: c.domain ?? null };
+}
+
+export function deriveOutputDecl(scope: Scope, e: Expr): OutputDecl {
+  switch (e.kind) {
+    case "column":
+    case "qualifiedColumn":
+      try {
+        const r =
+          e.kind === "column"
+            ? scope.resolveBare(e.name)
+            : scope.resolveQualified(e.qualifier, e.name);
+        return outputDeclOfColumn(scope.columnOf(r));
+      } catch {
+        return TYPMOD_NONE;
+      }
+    case "fieldAccess": {
+      const field = compositeOfExpr(scope, e.base)?.fields.find((f) => f.name === e.field);
+      return field === undefined ? TYPMOD_NONE : outputDeclOfColumn(field);
+    }
+    case "collate":
+      return deriveOutputDecl(scope, e.inner);
+    case "cast":
+    case "typedLiteral": {
+      const snap = scope.catalog.typeCatalogSnap();
+      if (isDomainCastTarget(snap, e.typeName)) {
+        const element = e.typeName.endsWith("[]");
+        const name = element ? e.typeName.slice(0, -2) : e.typeName;
+        return { ...typmodOfColumn(snap.domain(name)!), domain: { name, element } };
+      }
+      break;
+    }
+  }
+  const { decimal, varcharLen, temporal, host } = deriveTypmod(scope, e);
+  return { decimal, varcharLen, temporal, host };
+}
+
+export function commonOutputDecl(inputs: OutputDecl[]): OutputDecl {
+  const d = inputs[0]?.domain;
+  return {
+    ...commonTypmod(inputs),
+    domain: d != null && inputs.every((t) => domainUseEqual(d, t.domain)) ? d : null,
   };
 }
 
@@ -4126,6 +4215,7 @@ export function deriveTypmod(scope: Scope, e: Expr): Typmod {
     case "nullIf":
       return deriveTypmod(scope, e.args[0]!);
     case "scalarSubquery":
+    case "arraySubquery":
       // A scalar subquery: its output column's typmod, recorded when resolve planned it.
       return scope.subqueryDerivs.get(e.query)?.typmod ?? TYPMOD_NONE;
     case "fieldAccess": {
@@ -4592,7 +4682,7 @@ export function resolveBuiltinBinary(
         p = floatOperands(
           reconcileHostComparison(
             scope,
-            resolveOperatorOperands(scope, lhs, rhs, ag, params),
+            resolveComparisonOperands(scope, lhs, rhs, ag, params),
             params,
           ),
         );
@@ -6000,9 +6090,8 @@ export function resolveQuantified(
   const rl = { node: fa.rl, type: fa.lt };
   const ra = { node: fa.ra, type: fa.at };
   const elem = (fa.at as ResolvedType & { kind: "array" }).elem;
-  // A row against an array of rows compares as records, which PostgreSQL's record comparison rejects
-  // when a field pairs an integer or decimal with a float (no field cast there).
-  dissimilarFloatFields(rl.type, elem);
+  // ANY/ALL compares records directly, without field casts (composite.md §5).
+  checkRecordFields(rl.type, elem, lhs);
   // `x` and the element type must be comparable; PG reports operator-not-found (42883) here, NOT the
   // bare 42804 a plain `int = text` raises — matching AF4's element-mismatch posture (§10.2).
   try {
@@ -6383,25 +6472,57 @@ function withFloatConv(node: RExpr, conv: FloatConv | null): RExpr {
   return conv === null ? node : { kind: "rowFloat", operand: node, conv };
 }
 
-// dissimilarFloatFields is PostgreSQL's 42804 for two record types compared field by field without
-// a cast (record_eq / record_lt): a field pairing an integer or decimal with a float, at the top
-// level or nested, has no comparison there. Returns normally for any other pair.
-function dissimilarFloatFields(lt: ResolvedType, rt: ResolvedType): void {
-  if (lt.kind !== "composite" || rt.kind !== "composite" || lt.fields.length !== rt.fields.length) {
-    return;
+// Direct row constructors compare by scalar operators. Adapt a bare label to the enum across
+// from it, preserving explicit text casts. Nested pairs of records use record_eq (enum.md §6).
+function resolveComparisonOperands(
+  scope: Scope,
+  lhs: Expr,
+  rhs: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+) {
+  const p = resolveOperatorOperands(scope, lhs, rhs, ag, params);
+  const { rl, lt, rr, rt } = p;
+  if (lt.kind !== "composite" || rt.kind !== "composite") return p;
+  if (lhs.kind !== "row" || rhs.kind !== "row" || rl.kind !== "row" || rr.kind !== "row") {
+    checkRecordFields(lt, rt, lhs, rhs);
+    return p;
+  }
+  for (let i = 0; i < lt.fields.length && i < rt.fields.length; i++) {
+    const a = lt.fields[i]!;
+    const b = rt.fields[i]!;
+    if (b.type.kind === "enum" && isStringLiteral(lhs.fields[i]!)) {
+      const adopted = adoptContainerParam(scope, lhs.fields[i]!, b.type, params)!;
+      rl.fields[i] = adopted.node;
+      a.type = adopted.type;
+    } else if (a.type.kind === "enum" && isStringLiteral(rhs.fields[i]!)) {
+      const adopted = adoptContainerParam(scope, rhs.fields[i]!, a.type, params)!;
+      rr.fields[i] = adopted.node;
+      b.type = adopted.type;
+    } else {
+      checkRecordFields(a.type, b.type, lhs.fields[i], rhs.fields[i]);
+    }
+  }
+  return p;
+}
+
+// PostgreSQL's record_eq / record_cmp require the same field types, including integer widths.
+function checkRecordFields(lt: ResolvedType, rt: ResolvedType, lhs?: Expr, rhs?: Expr): void {
+  if (lt.kind !== "composite" || rt.kind !== "composite") return;
+  if (lt.fields.length !== rt.fields.length) {
+    throw typeError("cannot compare records of different sizes").noHint();
   }
   for (let i = 0; i < lt.fields.length; i++) {
     const a = lt.fields[i]!.type;
     const b = rt.fields[i]!.type;
-    if (
-      (isIntOrDecimalKind(a) && b.kind === "float") ||
-      (a.kind === "float" && isIntOrDecimalKind(b))
-    ) {
+    // In a row facing a named composite, a bare string has no text coercion.
+    const lu = rt.name !== null && lhs?.kind === "row" && isStringLiteral(lhs.fields[i]!);
+    const ru = lt.name !== null && rhs?.kind === "row" && isStringLiteral(rhs.fields[i]!);
+    if (lu || ru || !resolvedTypeEqual(a, b)) {
       throw typeError(
-        `cannot compare dissimilar column types ${rtName(a)} and ${rtName(b)} at record column ${i + 1}`,
-      );
+        `cannot compare dissimilar column types ${lu ? "unknown" : rtName(a)} and ${ru ? "unknown" : rtName(b)} at record column ${i + 1}`,
+      ).noHint();
     }
-    dissimilarFloatFields(a, b);
   }
 }
 

@@ -4806,6 +4806,10 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			}
 			m.releaseQuery(held)
 			return v, nil
+		case sqArray:
+			v, err := arraySubquery(e.subPlan, r.rows)
+			m.releaseQuery(held)
+			return v, err
 		case sqExists:
 			// EXISTS ignores the select list entirely and is never NULL.
 			m.releaseQuery(held)
@@ -4861,7 +4865,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			return Value{}, err
 		}
 		switch e.subKind {
-		case sqScalar:
+		case sqScalar, sqArray:
 			return e.init.scalar.eval(row, env, m)
 		case sqExists:
 			return BoolValue(e.init.exists), nil

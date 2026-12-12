@@ -140,6 +140,11 @@ The same holds in `FROM`, where `name(*)` parses as a table function: `FROM gene
 argument, and `DISTINCT *`, are `42601` (the grammar); `GROUPING(*)` is `42601` (§12, a grammar
 form in PostgreSQL).
 
+For `WITHIN GROUP`, lookup counts the fields in `ORDER BY` **after** the direct arguments.
+`count(*) WITHIN GROUP (ORDER BY a)` therefore finds the ordinary one-argument `count`, then
+fails with `42809` because it is not an ordered-set aggregate. `sum(a) WITHIN GROUP (ORDER BY a)`
+finds no two-argument overload and fails with `42883`.
+
 ### `DISTINCT` inside an aggregate (`COUNT(DISTINCT x)`)
 
 A leading `DISTINCT` makes the aggregate fold only the **distinct** argument values: `COUNT(DISTINCT
@@ -482,9 +487,9 @@ per group) and with `FILTER (WHERE cond)` (the filter restricts the collected ro
 itself does not support an ordered-set aggregate as a window function (*"OVER is not supported for
 ordered-set aggregate …"*), so this **matches** PG, not a divergence. An aggregate inside the
 `WITHIN GROUP` `ORDER BY` is **`42803`** (*"aggregate function calls cannot be nested"*, PG). A
-`WITHIN GROUP` clause on a **non**-ordered-set function — an ordinary aggregate (`sum`) or a scalar
-function — is **`42883`** (PG models it as a missing `sum(…, …)` overload), as is an ordered-set
-aggregate used **without** `WITHIN GROUP` (PG: *"function mode() does not exist"*).
+`WITHIN GROUP` clause whose combined argument list matches an ordinary aggregate or a scalar
+function gives **`42809`** (§5). A missing overload (`sum(…, …)` or `mode()` without
+`WITHIN GROUP`) gives **`42883`**.
 
 **Cost** (the cross-core contract, §8). The aggregated argument is evaluated **per row**
 (`operator_eval`s) and `aggregate_accumulate` is charged per `(passing input row × aggregate)` — the

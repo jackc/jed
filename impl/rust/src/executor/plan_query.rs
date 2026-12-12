@@ -181,8 +181,8 @@ impl Engine {
                             types.extend(sc.types.iter().cloned());
                             let mut derivs = anchor_plan.column_derivs().to_vec();
                             derivs.extend(sc.types.iter().map(|_| Deriv::None));
-                            let mut typmods = anchor_plan.column_typmods().to_vec();
-                            typmods.extend(sc.types.iter().map(|_| Typmod::NONE));
+                            let mut typmods = anchor_plan.column_decls().to_vec();
+                            typmods.extend(sc.types.iter().map(|_| OutputDecl::default()));
                             table = cte_synthetic_table_cols(
                                 &lname,
                                 &names,
@@ -1315,8 +1315,10 @@ impl Engine {
             .collect::<Result<_>>()?;
         // Each column keeps the operands' typmod when they agree (PostgreSQL's
         // select_common_typmod, create-table-as.md §2).
-        let column_typmods: Vec<Typmod> = (0..column_types.len())
-            .map(|i| common_typmod([lhs.column_typmods()[i], rhs.column_typmods()[i]]))
+        let column_decls: Vec<OutputDecl> = (0..column_types.len())
+            .map(|i| {
+                common_output_decl(&[lhs.column_decls()[i].clone(), rhs.column_decls()[i].clone()])
+            })
             .collect();
 
         // Trailing ORDER BY resolves keys by OUTPUT column name (no relation scope after a set
@@ -1357,7 +1359,7 @@ impl Engine {
             column_names,
             column_types,
             column_derivs,
-            column_typmods,
+            column_decls,
             order,
             limit: resolve_row_count(self, so.limit, true, ptypes)?,
             offset: resolve_row_count(self, so.offset, false, ptypes)?,
@@ -1575,7 +1577,7 @@ impl Engine {
         // Per column: each row's collation derivation, combined after the loop (collation.md §1).
         let mut col_derivs: Vec<Vec<Deriv>> = vec![Vec::with_capacity(rows.len()); arity];
         // Per column: each row's typmod, combined after the loop (create-table-as.md §2).
-        let mut col_typmods: Vec<Vec<Typmod>> = vec![Vec::with_capacity(rows.len()); arity];
+        let mut col_typmods: Vec<Vec<OutputDecl>> = vec![Vec::with_capacity(rows.len()); arity];
         // Every value resolves first, then each column's types unify in row order (PostgreSQL's
         // transformValuesClause).
         let mut cell_types: Vec<Vec<ResolvedType>> = Vec::with_capacity(rows.len());
@@ -1596,7 +1598,7 @@ impl Engine {
                     col_params[ci].push(*idx0);
                 }
                 col_derivs[ci].push(derive_collation(&scope, val)?);
-                col_typmods[ci].push(derive_typmod(&scope, val));
+                col_typmods[ci].push(derive_output_decl(&scope, val));
                 resolved_row.push(node);
                 row_types.push(ty);
             }
@@ -1686,13 +1688,13 @@ impl Engine {
                 }
             })
             .collect::<Result<_>>()?;
-        let column_typmods = col_typmods.into_iter().map(common_typmod).collect();
+        let column_decls = col_typmods.iter().map(|t| common_output_decl(t)).collect();
         Ok(ValuesPlan {
             rows: resolved_rows,
             column_types: col_types,
             column_names,
             column_derivs,
-            column_typmods,
+            column_decls,
         })
     }
 

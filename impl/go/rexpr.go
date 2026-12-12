@@ -772,6 +772,7 @@ type subqueryKind int
 
 const (
 	sqScalar subqueryKind = iota
+	sqArray
 	sqExists
 	sqIn
 	// sqQuantified is `lhs op ANY/ALL(SELECT …)` (array-functions.md §11.6): the node carries the
@@ -1670,19 +1671,19 @@ func (p *queryPlan) columnDerivs() []deriv {
 	return p.setop.columnDerivs
 }
 
-// columnTypmods returns the plan's per-output-column typmods (spec/design/create-table-as.md §2) —
+// columnDecls returns the plan's per-output-column declarations (spec/design/create-table-as.md §2) —
 // what a derived table / CTE synthetic column records and a `CREATE TABLE … AS` column keeps.
-func (p *queryPlan) columnTypmods() []typmod {
+func (p *queryPlan) columnDecls() []outputDecl {
 	if p.sel != nil {
-		return p.sel.columnTypmods
+		return p.sel.columnDecls
 	}
 	if p.values != nil {
-		return p.values.columnTypmods
+		return p.values.columnDecls
 	}
 	if p.with != nil {
-		return p.with.body.columnTypmods()
+		return p.with.body.columnDecls()
 	}
-	return p.setop.columnTypmods
+	return p.setop.columnDecls
 }
 
 // valuesPlan is a resolved VALUES-body relation (spec/design/grammar.md §42), executable to its
@@ -1699,8 +1700,8 @@ type valuesPlan struct {
 	// columnDerivs is each column's common collation across the rows (spec/design/collation.md §1),
 	// as for a UNION ALL column — a VALUES list never errors on an implicit conflict.
 	columnDerivs []deriv
-	// columnTypmods is each column's common typmod across the rows (create-table-as.md §2).
-	columnTypmods []typmod
+	// columnDecls is each column's common declaration across the rows (create-table-as.md §2).
+	columnDecls []outputDecl
 }
 
 // cteMode is how a referenced CTE is evaluated (spec/design/cte.md §3, cost.md §3). Decided per CTE
@@ -1887,6 +1888,8 @@ type srfKind int
 const (
 	// srfGenerateSeries is generate_series(start, stop[, step]) — an integer series (functions.md §10).
 	srfGenerateSeries srfKind = iota
+	// A scalar call in FROM produces one row even for NULL (functions.md §10).
+	srfScalar
 	// srfUnnest is unnest(anyarray) — one row per array element, flattened row-major (array-functions.md §9).
 	srfUnnest
 	// srfUnnestRecord is unnest(record[]) AS u(c type, …) — one row per anonymous-record element, its
@@ -2052,7 +2055,7 @@ type jtColOrdinality struct {
 type jtColRegular struct {
 	idx       int
 	returning dataType
-	decimal   *decimalTypmod
+	column    catColumn
 	path      string
 	// query selects JSON_QUERY semantics (json/jsonb returning) vs JSON_VALUE (scalar).
 	query   bool
@@ -2068,6 +2071,7 @@ type jtColRegular struct {
 // jtColExists is an EXISTS column: JSON_EXISTS of `path`, coerced to `returning` (bool/int), written
 // to flat index `idx`.
 type jtColExists struct {
+	column    catColumn
 	idx       int
 	returning dataType
 	path      string
@@ -2158,9 +2162,9 @@ type selectPlan struct {
 	// columnDerivs is each output column's collation derivation (collation.md §1 "Derived relations"),
 	// carried into a derived table / CTE over this SELECT.
 	columnDerivs []deriv
-	// columnTypmods is each output column's typmod (create-table-as.md §2), carried the same way.
-	columnTypmods []typmod
-	distinct      bool
+	// columnDecls is each output column's declaration (create-table-as.md §2), carried the same way.
+	columnDecls []outputDecl
+	distinct    bool
 	// distinctOn is the number of leading order keys that form a DISTINCT ON dedup key (0 = none).
 	// The sorted rows keep the first of each run of equal keys, before LIMIT/OFFSET and projection
 	// (spec/design/grammar.md §11.1). distinct is false when this is set.
@@ -2290,11 +2294,11 @@ type setOpPlan struct {
 	// derivConflicted for a UNION ALL column over conflicting implicit collations, derivNone for a
 	// non-text column.
 	columnDerivs []deriv
-	// columnTypmods is each output column's typmod: the inputs' common typmod (create-table-as.md §2).
-	columnTypmods []typmod
-	order         []orderSlot
-	limit         *int64
-	offset        *int64
+	// columnDecls is each output column's declaration: the inputs' common typmod (create-table-as.md §2).
+	columnDecls []outputDecl
+	order       []orderSlot
+	limit       *int64
+	offset      *int64
 	// lhsConvert and rhsConvert are each arm's per-column conversion to a host common type
 	// (host-types.md §5.3), applied as the arm's rows arrive; nil when no column converts.
 	lhsConvert []setopConvert

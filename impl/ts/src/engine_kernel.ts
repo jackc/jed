@@ -932,13 +932,24 @@ function attachWindowKernel(
   }
 }
 
-// windowKernelAt is the window kernel of window row w of tier t's call form of arity args.
-export function windowKernelAt(t: ReservedTier, w: WindowDesc, args: number): WindowKernel {
+// Look up the window kernel of row w of tier t's call form of arity args.
+export function findWindowKernel(
+  t: ReservedTier,
+  w: WindowDesc,
+  args: number,
+): WindowKernel | undefined {
   if (t.windowKernels === null) attachRowKernels(t);
   const kernels = t.windowKernels!.get(w);
   if (kernels !== undefined) {
     for (const wk of kernels) if (wk.arity === args) return wk;
   }
+  return undefined;
+}
+
+// windowKernelAt is the window kernel of a call whose arity has already been checked.
+export function windowKernelAt(t: ReservedTier, w: WindowDesc, args: number): WindowKernel {
+  const wk = findWindowKernel(t, w, args);
+  if (wk !== undefined) return wk;
   throw new Error(`BUG: catalog window function ${w.name} has no kernel of its call form`);
 }
 

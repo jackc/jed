@@ -804,7 +804,7 @@ pub struct Engine {
 }
 
 /// A view body's output columns: names, types, collation derivations, and typmods.
-pub(crate) type ViewColumns = (Vec<String>, Vec<ResolvedType>, Vec<Deriv>, Vec<Typmod>);
+pub(crate) type ViewColumns = (Vec<String>, Vec<ResolvedType>, Vec<Deriv>, Vec<OutputDecl>);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ActualCostKey {

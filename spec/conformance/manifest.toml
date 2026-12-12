@@ -781,6 +781,10 @@ id = "query.select_no_from"
 description = "FROM-less SELECT — the select list evaluates over ONE virtual zero-column row with no table access (PostgreSQL semantics, spec/design/grammar.md §34): WHERE/LIMIT/OFFSET/DISTINCT/HAVING/aggregates compose (SELECT 1 WHERE false → zero rows; SELECT count(*) → 1 via the single-group rule), and it is a full citizen of set operations, subqueries (a correlated zero-relation scope resolves purely outward), and INSERT ... SELECT. SELECT * with no FROM is 42601 (PG's exact message), a bare column the ordinary 42703. Cost charges no scan units — just the items' metered evaluation plus row_produced (spec/design/cost.md §3)"
 
 [[capability]]
+id = "query.scalar_from"
+description = "A scalar function in FROM yields one column and exactly one row per invocation, including a NULL result. Empty argument lists, aliases and implicit lateral calls use the ordinary function and table naming rules (functions.md §10, grammar.md §35)."
+
+[[capability]]
 id = "query.set_returning"
 description = "Set-returning functions in the FROM clause — generate_series(start, stop[, step]) over the integer family, the engine's first SRF, a COMPUTED row source rather than a scanned table (spec/design/functions.md §10, grammar.md §35). The produced relation has one column typed at the promoted integer type of the args; without an explicit column list its name is the relation alias, else generate_series (PostgreSQL's chooseScalarFunctionAlias — a function with a named OUT parameter keeps that name instead, functions.md §10), and a bare reference to the relation label that names no column reads that one column (the scalar-function whole-row reference, grammar.md §35). A table-function alias may carry AS g(c1, …): output columns are renamed left-to-right, fewer names is a partial rename, and more names than available is 42P10. The relation joins/cross-joins with other FROM relations and composes with WHERE/ORDER BY/LIMIT/subqueries; its arguments are implicitly LATERAL and may see $N, an outer column, or an earlier sibling. PostgreSQL semantics: any NULL arg → zero rows; start past stop for the step direction → zero rows; a step of zero → 22023; an i64 overflow while stepping stops the series cleanly. The SELECT-list SRF position and WITH ORDINALITY remain deferred. Each generated element charges one generated_row (spec/design/cost.md §3), so a max_cost ceiling bounds a runaway series (54P01)"
 
@@ -999,6 +1003,10 @@ description = "INTERSECT / INTERSECT ALL — rows present in both operands; the 
 [[capability]]
 id = "query.except"
 description = "EXCEPT / EXCEPT ALL — rows in the left operand not in the right; the bare form is distinct, ALL keeps max(0,m-n) multiplicities; same column/type unification and trailing ORDER BY rules as UNION (spec/design/grammar.md §25)"
+
+[[capability]]
+id = "query.subquery_array"
+description = "ARRAY(query_expr) collects one column in query order, including NULLs, with an empty array for zero rows. Array inputs stack one dimension deeper (array.md §1)."
 
 [[capability]]
 id = "query.subquery_scalar"
@@ -1398,7 +1406,7 @@ description = "enum types — CREATE TYPE name AS ENUM ('label', …) (zero or m
 
 [[capability]]
 id = "types.domain"
-description = "domains — CREATE DOMAIN name [AS] base [COLLATE] [DEFAULT expr] [[CONSTRAINT n] NOT NULL | NULL | CHECK (expr)]…, ALTER DOMAIN (SET/DROP DEFAULT, SET/DROP NOT NULL, ADD [CONSTRAINT n] CHECK/NOT NULL [NOT VALID], VALIDATE/DROP/RENAME CONSTRAINT, RENAME TO), DROP DOMAIN [IF EXISTS] … [CASCADE | RESTRICT] with 2BP01 dependents (spec/design/domain.md). A domain is erased from expression types: its values, operators, keys and codec are its base type's. Its NOT NULL (23502) and CHECK (23514, VALUE names the checked value, inner domain's checks first, then by name) run at every assignment site: casts and typed literals, every INSERT column (defaults included), assigned UPDATE / ON CONFLICT DO UPDATE / MERGE columns, generated columns, ALTER TABLE ADD COLUMN / ALTER COLUMN TYPE, composite fields and array elements (d[]). A column default overrides the domain's; a domain over a domain copies its default at CREATE. ADD CONSTRAINT / SET NOT NULL / VALIDATE scan stored values (23514 / 23502) and are 0A000 while an array or composite column holds the domain. Persisted as catalog group 9 + type code 22 (format_version 58)."
+description = "domains — CREATE DOMAIN name [AS] base [COLLATE] [DEFAULT expr] [[CONSTRAINT n] NOT NULL | NULL | CHECK (expr)]…, ALTER DOMAIN (SET/DROP DEFAULT, SET/DROP NOT NULL, ADD [CONSTRAINT n] CHECK/NOT NULL [NOT VALID], VALIDATE/DROP/RENAME CONSTRAINT, RENAME TO), DROP DOMAIN [IF EXISTS] … [CASCADE | RESTRICT] with 2BP01 dependents (spec/design/domain.md). A domain is erased from expression types: its values, operators, keys and codec are its base type's. Its NOT NULL (23502) and CHECK (23514, VALUE names the checked value, inner domain's checks first, then by name) run at every assignment site: casts and typed literals, every INSERT column (defaults included), assigned UPDATE / ON CONFLICT DO UPDATE / MERGE columns, generated columns, ALTER TABLE ADD COLUMN / ALTER COLUMN TYPE, composite fields, array elements (d[]) and record columns. Direct column references and domain casts keep their domain in views and CREATE TABLE AS. Casts respect a declared or inherited domain collation. A column default overrides the domain's; a domain over a domain copies its default at CREATE. ADD CONSTRAINT / SET NOT NULL / VALIDATE scan stored values (23514 / 23502) and are 0A000 while an array or composite column holds the domain. Persisted as catalog group 9 + type code 22 (format_version 58)."
 
 [[capability]]
 id = "ddl.type_expression_dependencies"
@@ -1699,6 +1707,10 @@ description = "anonymous record columns of derived relations (spec/design/compos
 [[capability]]
 id = "expr.array_subscript"
 description = "array element subscript a[i] (spec/design/array.md §6) — reads the i-th element of an array, 1-based (PG / SQL-standard convention). An out-of-bounds index (0, negative, or past the end), a NULL index, and a subscript of a NULL array all yield NULL — never an error (PG, a documented divergence from the SQL standard's mandated data exception). The result type is the element type; the un-aliased output column is named after the base array. The index is an integer expression (a literal adapts to int4); subscripting a non-array base is 42804. Builds on types.array"
+
+[[capability]]
+id = "types.array_bounds"
+description = "T[n], T ARRAY and T ARRAY[n] type names normalize to T[] and leave the value's shape unconstrained (array.md §1)."
 
 [[capability]]
 id = "types.array_typmod"
@@ -2295,7 +2307,7 @@ description = "The jed_sequences catalog relation (spec/design/introspection.md 
 
 [[capability]]
 id = "introspect.types"
-description = "The jed_types catalog relation (spec/design/introspection.md §5.3, slice I3): one row per USER-DEFINED type of the qualified database — columns `name text NOT NULL` (as created), `kind text NOT NULL` ('composite', the only user-definable kind today). Built-in types and structural array/range types are not catalog objects, so never rows. CREATE TYPE is persistent DDL, so temp.jed_types resolves and is always empty. Generation order: ascending lowercased name. Same computed-relation model as introspect.tables. jed-specific, cross-core-checked, NOT oracle-checked."
+description = "The jed_types catalog relation (spec/design/introspection.md §5.3, slice I3): one row per USER-DEFINED type of the qualified database — columns `name text NOT NULL` (as created), `kind text NOT NULL` ('composite', 'domain', or 'enum'). Built-in types and structural array/range types are not catalog objects, so never rows. CREATE TYPE and CREATE DOMAIN are persistent DDL, so temp.jed_types resolves and is always empty. Generation order: ascending name byte order across all kinds. Same computed-relation model as introspect.tables. jed-specific, cross-core-checked, NOT oracle-checked."
 
 [[capability]]
 id = "introspect.type_fields"

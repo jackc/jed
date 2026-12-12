@@ -446,8 +446,8 @@ impl Engine {
             }
             // The non-recursive term also fixed the column's typmod, so the overall common typmod must
             // equal it (PostgreSQL compares type and typmod — create-table-as.md §2).
-            let at_mod = anchor.column_typmods()[i];
-            let overall_mod = common_typmod([at_mod, recursive.column_typmods()[i]]);
+            let at_mod = anchor.column_decls()[i].typmod;
+            let overall_mod = common_typmod([at_mod, recursive.column_decls()[i].typmod]);
             if overall_mod != at_mod {
                 return Err(EngineError::new(
                     SqlState::DatatypeMismatch,
@@ -596,7 +596,9 @@ pub(crate) fn cte_refs_tableref(
 pub(crate) fn cte_refs_expr(e: &Expr, shadowed: &[&str], visit: &mut CteRefVisitor) -> usize {
     let mut sub = |x: &Expr| cte_refs_expr(x, shadowed, visit);
     match e {
-        Expr::ScalarSubquery(q, _) | Expr::Exists(q, _) => cte_refs_query(q, shadowed, visit),
+        Expr::ScalarSubquery(q, _) | Expr::ArraySubquery(q, _) | Expr::Exists(q, _) => {
+            cte_refs_query(q, shadowed, visit)
+        }
         Expr::InSubquery { lhs, query, .. } | Expr::QuantifiedSubquery { lhs, query, .. } => {
             sub(lhs) + cte_refs_query(query, shadowed, visit)
         }
@@ -860,7 +862,7 @@ pub(crate) fn cte_synthetic_table(
         plan.column_names(),
         plan.column_types(),
         Some(plan.column_derivs()),
-        Some(plan.column_typmods()),
+        Some(plan.column_decls()),
         rename,
     )
 }
@@ -875,7 +877,7 @@ pub(crate) fn cte_synthetic_table_cols(
     body_names: &[String],
     body_types: &[ResolvedType],
     body_derivs: Option<&[Deriv]>,
-    body_typmods: Option<&[Typmod]>,
+    body_typmods: Option<&[OutputDecl]>,
     rename: Option<&[String]>,
 ) -> Result<Box<Table>> {
     let col_names: Vec<String> = match rename {
@@ -928,7 +930,8 @@ pub(crate) fn cte_synthetic_table_cols(
             };
             let d = body_derivs.map_or(&Deriv::None, |ds| &ds[i]);
             set_synthetic_collation(&mut col, d);
-            let t = body_typmods.map_or(Typmod::NONE, |ts| ts[i]);
+            col.domain = body_typmods.and_then(|ts| ts[i].domain.clone());
+            let t = body_typmods.map_or(Typmod::NONE, |ts| ts[i].typmod);
             col.decimal = t.decimal;
             col.varchar_len = t.varchar_len;
             col.temporal = t.temporal;

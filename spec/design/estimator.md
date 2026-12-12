@@ -417,6 +417,7 @@ the plan contract; the chosen plan still returns identical rows.
 
 - A FROM-less `Result`: one virtual row before WHERE; the ordinary predicate may reduce it to zero.
 - Literal `VALUES`: exact authored row count.
+- A scalar function in FROM: one row per invocation, one `generated_row` plus the call expression.
 - `generate_series` with plan-time literal bounds/step: exact checked cardinality; other SRFs and
   non-literal bounds: `default_srf_rows`. For the numeric overload ([functions.md](functions.md)
   §10) the bounds and step are taken at the largest of their scales: when every unscaled integer

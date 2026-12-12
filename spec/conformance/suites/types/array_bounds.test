@@ -1,0 +1,36 @@
+# Array size annotations leave dimensions and lengths to each value (array.md §1).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.select_no_from, query.where_eq, cast.explicit, cast.array, cast.string_literal, types.i32, types.text, types.varchar_length, types.array, types.array_typmod, types.array_multidim, types.array_bounds
+
+statement ok
+CREATE TABLE sizes (id i32 PRIMARY KEY, a i32[3], b text ARRAY, c i32 ARRAY[1], d i32[2][][4])
+
+statement ok
+INSERT INTO sizes VALUES (1, '{1,2}', '{a,b}', '{{1,2},{3,4}}', '{5}')
+
+# types: i32[], text[], i32[], i32[]
+query TTTT nosort
+SELECT a, b, c, d FROM sizes WHERE id = 1
+----
+{1,2}
+{a,b}
+{{1,2},{3,4}}
+{5}
+
+query TTT nosort
+SELECT '{1,2}'::i32[0], CAST('{abc,xy}' AS varchar(2) ARRAY[3]), '{}'::text ARRAY
+----
+{1,2}
+{ab,xy}
+{}
+
+statement error 42601
+CREATE TABLE invalid_size (a i32[-1])
+
+statement error 42601
+CREATE TABLE invalid_size (a i32[2147483648])
+
+statement error 42601
+CREATE TABLE invalid_size (a i32 ARRAY[])
+
+statement error 42601
+CREATE TABLE invalid_size (a i32 ARRAY[1][2])

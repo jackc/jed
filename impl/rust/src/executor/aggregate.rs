@@ -1022,12 +1022,31 @@ fn check_array_agg_input(shape: &mut Option<(Vec<usize>, Vec<i32>)>, value: &Val
     Ok(())
 }
 
+/// ARRAY(query) uses array_agg's shape checks and stacking, with an empty array for zero rows.
+pub(crate) fn array_subquery(plan: &QueryPlan, rows: Vec<Vec<Value>>) -> Result<ArrayVal> {
+    let nested = matches!(plan.column_types()[0], ResolvedType::Array(_));
+    let mut elems = Vec::with_capacity(rows.len());
+    let mut shape = None;
+    for row in rows {
+        let value = subquery_row_value(row, false);
+        if nested {
+            check_array_agg_input(&mut shape, &value)?;
+        }
+        elems.push(value);
+    }
+    Ok(collect_array(nested, elems))
+}
+
 /// array_agg's result over a non-empty group's inputs (aggregates.md §23): a 1-D array of the inputs,
 /// or — over array inputs, whose shapes the fold has already matched — the inputs stacked into one
 /// more dimension (lower bound 1).
 pub(crate) fn finalize_array_agg(nested: bool, elems: Vec<Value>) -> Value {
+    Value::Array(collect_array(nested, elems))
+}
+
+fn collect_array(nested: bool, elems: Vec<Value>) -> ArrayVal {
     if !nested {
-        return Value::Array(ArrayVal::one_dim(elems));
+        return ArrayVal::one_dim(elems);
     }
     let n = elems.len();
     let mut out = ArrayVal::empty();
@@ -1043,7 +1062,7 @@ pub(crate) fn finalize_array_agg(nested: bool, elems: Vec<Value>) -> Value {
         }
         out.elements.extend(a.elements);
     }
-    Value::Array(out)
+    out
 }
 
 /// Join string_agg's non-NULL values in fold order (aggregates.md §23): the first value alone, each

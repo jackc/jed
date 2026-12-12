@@ -240,7 +240,7 @@ func TestCompositeColumnCompareAndOrder(t *testing.T) {
 	runComposite(t, db, "INSERT INTO p VALUES (2, ROW('Oak', 10))")
 	runComposite(t, db, "INSERT INTO p VALUES (3, ROW('Elm', 99))")
 	// WHERE composite = ROW(...).
-	if got, want := queryRendered(t, db, "SELECT id FROM p WHERE home = ROW('Oak', 10)"), [][]string{{"2"}}; !reflect.DeepEqual(got, want) {
+	if got, want := queryRendered(t, db, "SELECT id FROM p WHERE home = ROW('Oak'::text, 10)"), [][]string{{"2"}}; !reflect.DeepEqual(got, want) {
 		t.Errorf("where composite =: got %v, want %v", got, want)
 	}
 	// ORDER BY composite column — lexicographic: Elm/99, Oak/10, Oak/30.

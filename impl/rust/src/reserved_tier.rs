@@ -332,18 +332,26 @@ impl ReservedTier {
         }
     }
 
-    /// The window kernel of window row `w`'s call form of arity `args`.
-    pub(crate) fn window_kernel_at(&self, w: &'static WindowDesc, args: usize) -> &WindowKernel {
+    /// The window kernel of window row `w`'s call form of arity `args`, if it exists.
+    pub(crate) fn find_window_kernel(
+        &self,
+        w: &'static WindowDesc,
+        args: usize,
+    ) -> Option<&WindowKernel> {
         self.windows
             .iter()
             .position(|x| std::ptr::eq(*x, w))
             .and_then(|i| self.window_kernels[i].iter().find(|wk| wk.arity == args))
-            .unwrap_or_else(|| {
-                panic!(
-                    "BUG: catalog window function {} has no kernel of its call form",
-                    w.name
-                )
-            })
+    }
+
+    /// The window kernel of a call whose arity has already been checked.
+    pub(crate) fn window_kernel_at(&self, w: &'static WindowDesc, args: usize) -> &WindowKernel {
+        self.find_window_kernel(w, args).unwrap_or_else(|| {
+            panic!(
+                "BUG: catalog window function {} has no kernel of its call form",
+                w.name
+            )
+        })
     }
 
     /// Attach aggregate kernel `k` to what its builtin entries name: an entry by families to the

@@ -206,6 +206,15 @@ resolve time (a row comparison of unequal sizes is `42804`, PostgreSQL's `42601`
   with NULLs-last per field (`null_ordering = "nulls-last-ascending"`, [compare.toml](../types/compare.toml)),
   so DISTINCT/GROUP BY/ORDER BY are well-defined. The recursion bottoms out in the per-field
   scalar comparators (so e.g. the TS UTF-8 text-ordering trap recurses correctly).
+- **Record comparison.** Against a named composite, or when comparing a row with an array of
+  records (`ANY` / `ALL`), corresponding fields must have the same type, including integer and
+  float widths. A bare string literal in a row compared with a named composite is unknown,
+  so write `ROW(2, 'x'::text)` for a composite with fields `(i32, text)`.
+  A mismatch is `42804` (*cannot compare dissimilar column types*). As for the
+  column-definition check in §13, jed checks the static field lists at resolve time, even if
+  the array is empty or an earlier field would decide the comparison in PostgreSQL.
+  Two row constructors compared directly use field-wise scalar comparison instead. A bare string
+  facing an enum field there takes the enum type ([enum.md §6](enum.md)).
 - **A float field beside an integer or decimal field** (`ROW(d) = ROW(f)`, a row subquery or row
   membership): the integer or decimal field takes its implicit cast to `f64` before the comparison,
   as PostgreSQL's field-wise row comparison casts it, `22003` for a `decimal` outside the `f64`
@@ -554,7 +563,9 @@ cycle detection ([recursive-cte.md](recursive-cte.md) §9). Corpus: `suites/type
     is not its column's, is **`42804`** *function return row and query-specified return row do not
     match*. A declared column may be any scalar, range, named composite, or array of a scalar or
     composite; a type modifier (`decimal(6,2)`, `varchar(3)`) is accepted and **not** enforced —
-    PostgreSQL's match is binary-coercibility, which neither checks nor applies it.
+    PostgreSQL's match is binary-coercibility, which neither checks nor applies it. A domain in the
+    list uses its base type for the shape match and checks each assigned field
+    ([domain.md](domain.md) §4).
   - **Deliberate divergences** (ledgered). (1) jed checks the shape **at plan time**, against the
     record's static field list (CLAUDE.md §4); PostgreSQL checks the row it gets back, so an
     empty or all-NULL array never errors there. (2) **Integer widths are interchangeable** — also as
@@ -564,7 +575,9 @@ cycle detection ([recursive-cte.md](recursive-cte.md) §9). Corpus: `suites/type
     the match to PostgreSQL's is open ([builtin-registration.md](builtin-registration.md) §8 item
     17). A value outside a narrower declared integer type is `22003` at execution; PostgreSQL
     rejects the field type itself (`42804`). (3) A bare string literal inside `ROW(…)` is `text` in jed, so it
-    fills a `text` column; PostgreSQL's is `unknown` and matches nothing.
+    fills a `text` column; PostgreSQL's is `unknown` and matches nothing. (4) An anonymous row's
+    field type is its erased base type ([domain.md](domain.md) §2). A domain in the list accepts a
+    matching base field and checks the value. PostgreSQL requires a domain-typed field (`42804`).
 - **Deliberate divergence — jed keeps the field list.** PostgreSQL's `record` is *dynamic*: it keeps
   a derived record's fields only where the planner still sees the `ROW(…)` expression (a plain
   derived table or CTE — jed agrees there). Through a `VALUES` list, a `record[]` element, or a

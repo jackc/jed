@@ -132,8 +132,9 @@ privilege check all come first, as in PostgreSQL), and then:
    data type of view column "a" from i32 to i64*, then a different collation is *cannot change
    collation of view column "b" from "C" to "es"*. New columns may be **appended** after the
    existing ones. Names are the final output names (the column list applied over the body's names).
-   A type is the resolved output type with the typmod the column keeps
-   ([create-table-as.md](create-table-as.md) §2): `varchar(3)` → `varchar(4)` or `text`, and
+   A type includes the domain and typmod the output keeps. Replacing a domain with its base type
+   or a different domain is refused even if the values have the same representation
+   ([create-table-as.md](create-table-as.md) §2). Similarly, `varchar(3)` → `varchar(4)` or `text`, and
    `decimal(5,2)` → `decimal(6,2)` or `decimal`, are refused, as in PostgreSQL. A collation is the
    collation name the column's derivation carries ([collation.md](collation.md) §1); a column that derives no collation
    (a literal) has the database's default collation, PostgreSQL's `default`; an indeterminate
@@ -730,7 +731,7 @@ Their columns **are** listed in `jed_columns`, as in PostgreSQL's `information_s
 row per output column, nullable, keyless, with the column's view default (§16.1) as
 `column_default`. A view's column types are not catalog
 facts (§3), so reading `jed_columns` plans each view's body to type its columns; the types are
-result types reported with the typmod each column keeps ([introspection.md](introspection.md) §5 *View
+result types reported with the domain and typmod each column keeps ([introspection.md](introspection.md) §5 *View
 columns*).
 
 **The CLI dump** (`jed --dump`, [cli.md](cli.md)) emits each view as

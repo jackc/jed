@@ -14,16 +14,12 @@ import (
 // jsonTableRows and the jed{Tables,Columns,Indexes,Constraints}Rows introspection sources), plus the
 // JSON_TABLE column-tree machinery.
 
-// resolveSRF resolves a FROM-clause set-returning function call (generate_series(...)) into a
-// SYNTHETIC one-column relation plus its resolved argument expressions (spec/design/functions.md
-// §10). Only generate_series exists this slice (any other name → 42883), with 2 or 3 integer
-// args (a wrong arity/type → 42883). Non-LATERAL: the args resolve against an EMPTY-local-rels
-// scope whose parent is the enclosing query, so $N and correlated outer columns resolve while a
-// sibling FROM table does not (42703/42P01). The produced column is typed at the PROMOTED integer
-// type of the args (PG); a NULL-typed arg contributes no width. Its NAME follows PostgreSQL's
+// resolveSRF resolves a table function into a synthetic relation and its generator (functions.md
+// §10). Its arguments see earlier FROM items through the implicit lateral parent. A single
+// output column's name follows PostgreSQL's
 // single-column function-alias rule (srfColumnName): a named OUT parameter, else the table alias
 // when one is given (generate_series(1,5) AS g ⇒ column g), else the function name.
-func (db *engine) resolveSRF(name string, args []*exprNode, argNames []*string, alias *string, columnDefs []typeFieldDef, parent *scope, ctes []*cteBinding, ptypes *paramTypes) (*catTable, *srfPlan, error) {
+func (db *engine) resolveSRF(name string, namePos srcPos, args []*exprNode, argNames []*string, alias *string, columnDefs []typeFieldDef, parent *scope, ctes []*cteBinding, ptypes *paramTypes) (*catTable, *srfPlan, error) {
 	// A host argument converts by a retry once the resolution as written declines it, into the
 	// family of the function's [[set_returning]] rows (host-types.md §5.2 "A resolver-routed
 	// function's argument"). The probe scope is the arguments' own, fresh per call.
@@ -37,10 +33,6 @@ func (db *engine) resolveSRF(name string, args []*exprNode, argNames []*string, 
 	if reg.hasSetFunction(name) && !reg.reservedTier().isSetReturningName(name) {
 		return hostSet()
 	}
-	// A host window function is called only with OVER (PostgreSQL's 42809 in FROM too).
-	if reg.hasWindowFunction(name) && !reg.reservedTier().isSetReturningName(name) {
-		return nil, nil, windowRequiresOver(name)
-	}
 	// A built-in set-returning name no resolver hook types registers its rows as set-returning
 	// functions naming their set kernels (builtin-registration.md §7 step 6c item 4): its calls are
 	// matched with the host set-returning functions of the name, as a scalar call is.
@@ -48,6 +40,30 @@ func (db *engine) resolveSRF(name string, args []*exprNode, argNames []*string, 
 		return hostSet()
 	}
 	probe := &scope{rels: nil, parent: parent, catalog: db, allowSubquery: true, ctes: ctes, hints: scopeHints{lateralActive: true}}
+	if t := reg.reservedTier(); t.setHook(name) == hookNone && !t.isSetReturningName(name) {
+		// Resolve the call itself, including named arguments, host hooks and aggregate errors.
+		call := exprNode{Kind: exprFuncCall, Pos: namePos, FuncCall: &funcCallExpr{Name: name, Args: args, ArgNames: argNames}}
+		node, ty, err := resolve(probe, call, nil, &aggCtx{}, ptypes)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := noColumnDefinitions(name, columnDefs); err != nil {
+			return nil, nil, err
+		}
+		col, err := typeFromResolved(ty)
+		if err != nil {
+			return nil, nil, err
+		}
+		table := db.srfTable(name, alias, col)
+		if ty.collatable() {
+			d, err := deriveCollation(probe, call)
+			if err != nil {
+				return nil, nil, err
+			}
+			setSyntheticCollation(&table.Columns[0], d)
+		}
+		return table, &srfPlan{kind: srfScalar, args: []*rExpr{node}}, nil
+	}
 	var tbl *catTable
 	var sp *srfPlan
 	_, _, err := hostOperandStep(probe, name, args, setReturningFamilies(reg.reservedTier(), name),
@@ -81,7 +97,7 @@ func (db *engine) resolveSRF(name string, args []*exprNode, argNames []*string, 
 func (db *engine) starTableFunction(name string, parent *scope, ctes []*cteBinding, ptypes *paramTypes) error {
 	reg := db.hostRegistry()
 	if reg.reservedTier().isSetReturningName(name) || reg.hasSetFunction(name) {
-		_, _, err := db.resolveSRF(name, nil, nil, nil, nil, parent, ctes, ptypes)
+		_, _, err := db.resolveSRF(name, 0, nil, nil, nil, nil, parent, ctes, ptypes)
 		if err == nil {
 			return starOnNonAggregate(name)
 		}
@@ -116,6 +132,51 @@ func (db *engine) resolveSRFAsWritten(name string, args []*exprNode, argNames []
 	return nil, nil, newError(UndefinedFunction, "function does not exist: "+name).hinted(hintFunctionNoMatch)
 }
 
+func (db *engine) domainColumnCollation(du *domainUse) string {
+	if du != nil {
+		return db.readSnap().domain(du.Name).Collation
+	}
+	return ""
+}
+
+// domainRecordColumn resolves a domain declaration in a record or JSON_TABLE list. Keep
+// the declaration on the synthetic column while the generator works with its erased base.
+func (db *engine) domainRecordColumn(name, typeName string, tm *typeMod, scalarOnly bool) (*catColumn, error) {
+	er, err := db.readSnap().eraseDecl(typeName, tm)
+	if er == nil || err != nil {
+		return nil, err
+	}
+	db.traceType(er.Domain.Name)
+	d := db.readSnap().domain(er.Domain.Name)
+	ty := d.Type
+	if er.Domain.Element {
+		ty = arrayT(ty)
+	}
+	if _, scalar := ty.AsScalar(); scalarOnly && !scalar && !ty.Host.preloaded() {
+		return nil, newError(FeatureNotSupported, "a non-scalar JSON record column is not supported yet")
+	}
+	return &catColumn{Name: name, Type: ty, Domain: &er.Domain, Decimal: d.Decimal, VarcharLen: d.VarcharLen, Temporal: d.Temporal, Collation: d.Collation}, nil
+}
+
+// assignRecordColumn checks a field produced by a typed source (unnest, a host, or JSON_TABLE).
+// A domain's base modifier applies before its constraints, as on a table-column assignment.
+func (db *engine) assignRecordColumn(c *catColumn, v Value, rng *stmtRng, m *costMeter) (Value, error) {
+	if c.Domain != nil {
+		ct := resolveColType(c.Type, db.readSnap().types, db.readSnap().enums)
+		var err error
+		v, err = coerceForStore(v, ct, columnTypmod(c), false, c.Name, db.meteredInputZone(m))
+		if err != nil {
+			return Value{}, err
+		}
+	}
+	if c.Domain != nil || c.Type.IsComposite() || c.Type.IsArray() {
+		if err := db.enforceColumnDomain(c, v, rng, m); err != nil {
+			return Value{}, err
+		}
+	}
+	return v, nil
+}
+
 // resolveJSONRecord resolves a json/jsonb RECORD-returning SRF (R1 — json[b]_to_record /
 // json[b]_to_recordset, json-table.md §2): the one argument is a json/jsonb document; the output
 // columns come from the C0 col-def list `AS t(col type, …)` (required — else 42601). The synthetic
@@ -147,6 +208,12 @@ func (db *engine) resolveJSONRecord(name string, jsonb, set bool, args []*exprNo
 	}
 	columns := make([]catColumn, 0, len(columnDefs))
 	for _, d := range columnDefs {
+		if col, err := db.domainRecordColumn(d.Name, d.TypeName, d.TypeMod, true); err != nil {
+			return nil, nil, err
+		} else if col != nil {
+			columns = append(columns, *col)
+			continue
+		}
 		// A composite/array column type in the col-def list is a deferred 0A000 follow-on.
 		if strings.HasSuffix(d.TypeName, "[]") || db.compositeType(d.TypeName) != nil ||
 			db.readSnap().enumType(d.TypeName) != nil {
@@ -200,15 +267,9 @@ func (db *engine) resolveJSONPopulate(name string, jsonb, set bool, args []*expr
 	if ctype == nil {
 		return nil, nil, newError(UndefinedObject, "composite type no longer exists")
 	}
-	// Filling a composite with domain-typed fields would skip their checks: a follow-on
-	// (spec/design/domain.md §4).
-	if slices.ContainsFunc(ctype.Fields, func(f compositeField) bool { return f.Domain != nil }) {
-		return nil, nil, newError(FeatureNotSupported, fmt.Sprintf(
-			"%s of a composite type with domain-typed fields (%s) is not supported yet", name, ctype.Name))
-	}
 	columns := make([]catColumn, 0, len(ctype.Fields))
 	for _, f := range ctype.Fields {
-		columns = append(columns, catColumn{Name: f.Name, Type: f.Type, Decimal: f.Decimal, VarcharLen: f.VarcharLen, Temporal: f.Temporal})
+		columns = append(columns, catColumn{Name: f.Name, Type: f.Type, Domain: f.Domain, Decimal: f.Decimal, VarcharLen: f.VarcharLen, Temporal: f.Temporal, Collation: db.domainColumnCollation(f.Domain)})
 	}
 	// The SECOND argument is the json/jsonb document.
 	want := hostSig(jsonHostType)
@@ -316,13 +377,11 @@ func (db *engine) resolveJtColumns(cols []jtColumn, outColumns *[]catColumn, arg
 			*outColumns = append(*outColumns, newJtColumn(c.Name, scalarT(scalarInt32), nil))
 			resolved = append(resolved, &jtColOrdinality{idx: idx})
 		case *jtColumnRegular:
-			if c.Array {
-				return nil, newError(FeatureNotSupported, "an array JSON_TABLE column is not supported yet")
-			}
-			st, decimal, err := jtScalarType(db, c.TypeName)
+			column, err := db.jtScalarColumn(c.Name, c.TypeName, c.Array)
 			if err != nil {
 				return nil, err
 			}
+			st := column.Type
 			if !c.KeepQuotes {
 				return nil, newError(FeatureNotSupported, "JSON_TABLE OMIT QUOTES is not supported yet")
 			}
@@ -335,7 +394,7 @@ func (db *engine) resolveJtColumns(cols []jtColumn, outColumns *[]catColumn, arg
 				return nil, err
 			}
 			idx := len(*outColumns)
-			*outColumns = append(*outColumns, newJtColumn(c.Name, st, decimal))
+			*outColumns = append(*outColumns, column)
 			onEmpty, onEmptyDefault, err := resolveJSONBehavior(argScope, c.OnEmpty, jOBNull, st, ptypes)
 			if err != nil {
 				return nil, err
@@ -347,7 +406,7 @@ func (db *engine) resolveJtColumns(cols []jtColumn, outColumns *[]catColumn, arg
 			resolved = append(resolved, &jtColRegular{
 				idx:            idx,
 				returning:      st,
-				decimal:        decimal,
+				column:         column,
 				path:           compiled,
 				query:          query,
 				wrapper:        c.Wrapper,
@@ -357,17 +416,19 @@ func (db *engine) resolveJtColumns(cols []jtColumn, outColumns *[]catColumn, arg
 				onErrorDefault: onErrorDefault,
 			})
 		case *jtColumnExists:
-			st, _, err := jtScalarType(db, c.TypeName)
+			column, err := db.jtScalarColumn(c.Name, c.TypeName, c.Array)
 			if err != nil {
 				return nil, err
 			}
+			st := column.Type
 			compiled, err := jtCompilePath(c.Path, c.Name, db.session.env.propertyTable())
 			if err != nil {
 				return nil, err
 			}
 			idx := len(*outColumns)
-			*outColumns = append(*outColumns, newJtColumn(c.Name, st, nil))
+			*outColumns = append(*outColumns, column)
 			resolved = append(resolved, &jtColExists{
+				column:    column,
 				idx:       idx,
 				returning: st,
 				path:      compiled,
@@ -520,11 +581,11 @@ func (db *engine) resolveUnnestRecord(rec *compositeRType, defs []typeFieldDef, 
 	}
 	columns := make([]catColumn, 0, len(defs))
 	for _, d := range defs {
-		ty, err := db.resolveColdefType(d)
+		col, err := db.resolveRecordColumn(d)
 		if err != nil {
 			return nil, err
 		}
-		columns = append(columns, catColumn{Name: d.Name, Type: ty})
+		columns = append(columns, col)
 	}
 	const mismatch = "function return row and query-specified return row do not match"
 	if len(rec.fields) != len(columns) {
@@ -554,6 +615,18 @@ func (db *engine) resolveUnnestRecord(rec *compositeRType, defs []typeFieldDef, 
 	return &catTable{Name: tname, Columns: columns}, nil
 }
 
+func (db *engine) resolveRecordColumn(d typeFieldDef) (catColumn, error) {
+	col, err := db.domainRecordColumn(d.Name, d.TypeName, d.TypeMod, false)
+	if err != nil {
+		return catColumn{}, err
+	}
+	if col != nil {
+		return *col, nil
+	}
+	ty, err := db.resolveColdefType(d)
+	return catColumn{Name: d.Name, Type: ty}, err
+}
+
 // resolveColdefType is the type of one column-definition-list entry of unnest(record[]): a scalar
 // (its type modifier dropped), a range, a named composite, or an array of a scalar or composite. An
 // unknown name is 42704.
@@ -568,15 +641,6 @@ func (db *engine) resolveColdefType(d typeFieldDef) (dataType, error) {
 		}
 		if rdesc, ok := rangeByName(n); ok {
 			return rangeT(rangeElemOf(rdesc).dataType()), nil
-		}
-		// A domain in a column-definition list is a follow-on (spec/design/domain.md §4).
-		if db.readSnap().domain(n) != nil {
-			return dataType{}, newError(FeatureNotSupported, fmt.Sprintf("a domain (%s) in a column definition list is not supported yet", n))
-		}
-		// A composite with domain-typed fields would be filled without the domain checks.
-		if ct := db.readSnap().compositeType(n); ct != nil && slices.ContainsFunc(ct.Fields, func(f compositeField) bool { return f.Domain != nil }) {
-			return dataType{}, newError(FeatureNotSupported, fmt.Sprintf(
-				"a composite type with domain-typed fields (%s) in a column definition list is not supported yet", n))
 		}
 		if ut, ok := db.readSnap().userType(n); ok {
 			return ut, nil
@@ -1471,20 +1535,36 @@ func (db *engine) jedSequencesRows(sp *srfPlan, m *costMeter) ([]storedRow, erro
 }
 
 // jedTypesRows generates the rows of the jed_types catalog relation (introspection.md §5.3): one
-// row per user-defined type of the scope's snapshot, in ascending name byte order. Every user
-// type is a composite today. Cost mirrors jedTablesRows.
+// row per user-defined type of the scope's snapshot, in ascending name byte order across kinds.
 func (db *engine) jedTypesRows(sp *srfPlan, m *costMeter) ([]storedRow, error) {
 	snap := db.snapForScope(sp.introspectScope)
 	if snap == nil {
 		return nil, newError(UndefinedTable, `database "`+sp.introspectScope+`" is not attached`)
 	}
-	var out []storedRow
-	for _, ct := range snap.compositeTypesSorted() {
+	names := make([]string, 0, len(snap.types)+len(snap.enums)+len(snap.domains))
+	for name := range snap.types {
+		names = append(names, name)
+	}
+	for name := range snap.enums {
+		names = append(names, name)
+	}
+	for name := range snap.domains {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	out := make([]storedRow, 0, len(names))
+	for _, name := range names {
 		if err := m.Step(); err != nil {
 			return nil, err
 		}
 		m.Charge(costs.GeneratedRow)
-		out = append(out, storedRow{TextValue(ct.Name), TextValue("composite")})
+		kind := "composite"
+		if snap.enums[name] != nil {
+			kind = "enum"
+		} else if snap.domains[name] != nil {
+			kind = "domain"
+		}
+		out = append(out, storedRow{TextValue(name), TextValue(kind)})
 	}
 	return out, nil
 }
@@ -1793,18 +1873,20 @@ func (db *engine) jsonSrfRows(sp *srfPlan, env *evalEnv, m *costMeter) ([]stored
 		if err != nil {
 			return nil, err
 		}
-		base = make(storedRow, len(sp.recordCols))
-		for i := range base {
-			base[i] = NullValue()
-		}
 		if bv.kind != ValNull {
-			copy(base, *bv.composite())
+			base = *bv.composite()
 		}
 	}
 	if arg.kind == ValNull {
 		// A NULL document: populate_record returns the base row unchanged (PostgreSQL returns the
 		// record argument as is — one row, all NULL for a NULL base); every other form yields no rows.
-		if sp.kind == srfJSONRecord && base != nil {
+		if sp.kind == srfJSONRecord && len(sp.args) == 2 {
+			if base == nil {
+				base = make(storedRow, len(sp.recordCols))
+				for i := range base {
+					base[i] = NullValue()
+				}
+			}
 			if err := m.Step(); err != nil {
 				return nil, err
 			}
@@ -2019,22 +2101,22 @@ func jsonRecordRow(node *JSONNode, verbatim string, cols []catColumn, base store
 				member = &node.Obj[mi].Val // last wins
 			}
 		}
-		if member == nil {
-			if base != nil {
-				row = append(row, base[ci])
-			} else {
-				row = append(row, NullValue())
+		if member == nil && base != nil {
+			row = append(row, base[ci])
+			continue
+		}
+		v := NullValue()
+		if member != nil && member.Kind != JNull {
+			var err error
+			v, err = coerceJSONMember(member, col.Type, columnTypmod(col), env, m)
+			if err != nil {
+				return nil, err
 			}
-			continue
 		}
-		// A JSON null member → SQL NULL (it overrides a base field).
-		if member.Kind == JNull {
-			row = append(row, NullValue())
-			continue
-		}
-		v, err := coerceJSONMember(member, col.Type, columnTypmod(col), env, m)
-		if err != nil {
-			return nil, err
+		if col.Domain != nil {
+			if err := env.exec.enforceColumnDomain(col, v, env.rng, m); err != nil {
+				return nil, err
+			}
 		}
 		row = append(row, v)
 	}
@@ -2057,17 +2139,21 @@ func jsonRecordRowVerbatim(text string, cols []catColumn, base storedRow, env *e
 				sub, found = mem.value, true // last wins
 			}
 		}
-		if !found {
-			if base != nil {
-				row = append(row, base[ci])
-			} else {
-				row = append(row, NullValue())
-			}
+		if !found && base != nil {
+			row = append(row, base[ci])
 			continue
 		}
-		v, err := coerceJSONMemberVerbatim(sub, col.Type, columnTypmod(col), env, m)
-		if err != nil {
-			return nil, err
+		v := NullValue()
+		if found {
+			v, err = coerceJSONMemberVerbatim(sub, col.Type, columnTypmod(col), env, m)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if col.Domain != nil {
+			if err := env.exec.enforceColumnDomain(col, v, env.rng, m); err != nil {
+				return nil, err
+			}
 		}
 		row = append(row, v)
 	}
@@ -2426,16 +2512,22 @@ func checkJtDuplicateNames(cols []jtColumn, seen map[string]bool) error {
 	return nil
 }
 
-// jtScalarType resolves a JSON_TABLE column type name → its scalar type + decimal typmod (a composite
-// → 0A000, an unknown name → 42704).
-func jtScalarType(db *engine, typeName string) (dataType, *decimalTypmod, error) {
+func (db *engine) jtScalarColumn(name, typeName string, array bool) (catColumn, error) {
+	if array {
+		return catColumn{}, newError(FeatureNotSupported, "an array JSON_TABLE column is not supported yet")
+	}
+	if col, err := db.domainRecordColumn(name, typeName, nil, true); err != nil {
+		return catColumn{}, err
+	} else if col != nil {
+		return *col, nil
+	}
 	if bt, ok := builtinTypeNamed(typeName); ok {
-		return bt, nil, nil
+		return newJtColumn(name, bt, nil), nil
 	}
 	if db.compositeType(typeName) != nil || db.readSnap().enumType(typeName) != nil {
-		return dataType{}, nil, newError(FeatureNotSupported, "a composite or enum JSON_TABLE column is not supported yet")
+		return catColumn{}, newError(FeatureNotSupported, "a composite or enum JSON_TABLE column is not supported yet")
 	}
-	return dataType{}, nil, newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", typeName))
+	return catColumn{}, newError(UndefinedObject, fmt.Sprintf("type %q does not exist", typeName))
 }
 
 // jtCompilePath compiles a JSON_TABLE column path — the explicit `PATH p`, or the default
@@ -2487,7 +2579,7 @@ func expandJtLevel(cols []jtCol, items []JSONNode, vars jpVars, env *evalEnv, m 
 				}
 				local = append(local, jtAssign{idx: c.idx, v: v})
 			case *jtColExists:
-				v, err := evalJtExists(item, c, vars, env.exec.session.env.propertyTable(), m)
+				v, err := evalJtExists(item, c, vars, env, m)
 				if err != nil {
 					return nil, err
 				}
@@ -2550,6 +2642,38 @@ func expandJtNested(children []*jtColNested, item *JSONNode, vars jpVars, env *e
 	return union, nil
 }
 
+// A domain's input error takes ON ERROR. A failing fallback is a RETURNING type
+// mismatch (42804), and a resource abort is never a SQL/JSON error.
+func jtAssignmentError(err error) bool {
+	var ee *EngineError
+	return isSQLJSONError(err) || (errors.As(err, &ee) && (ee.Code() == "23502" || ee.Code() == "23514"))
+}
+
+func jtDomainBehavior(c *catColumn, behavior jsonOnBehavior, clause jsonClause, defaults jsonDefaults, cause error, env *evalEnv, m *costMeter) (Value, error) {
+	v, err := applyJSONBehavior(behavior, clause, defaults, cause, c.Type, env, m)
+	if err != nil {
+		return Value{}, err
+	}
+	if c.Type.IsInteger() && v.kind == ValBool {
+		if v.boolVal() {
+			v = IntValue(1)
+		} else {
+			v = IntValue(0)
+		}
+	}
+	v, err = env.exec.assignRecordColumn(c, v, env.rng, m)
+	var ee *EngineError
+	if errors.As(err, &ee) && jtAssignmentError(ee) {
+		name := "ERROR"
+		if clause == jsonClauseEmpty {
+			name = "EMPTY"
+		}
+		label := [...]string{"NULL", "ERROR", "TRUE", "FALSE", "UNKNOWN", "EMPTY ARRAY", "EMPTY OBJECT", "DEFAULT"}[behavior]
+		return Value{}, newError(DatatypeMismatch, "could not coerce ON "+name+" expression ("+label+") to the RETURNING type").withDetail(ee.Message)
+	}
+	return v, err
+}
+
 // evalJtRegular evaluates a regular JSON_TABLE column over a row item — JSON_VALUE (scalar) /
 // JSON_QUERY (json/jsonb) semantics, with the column's wrapper / ON EMPTY / ON ERROR.
 func evalJtRegular(item *JSONNode, c *jtColRegular, vars jpVars, env *evalEnv, m *costMeter) (Value, error) {
@@ -2559,15 +2683,34 @@ func evalJtRegular(item *JSONNode, c *jtColRegular, vars jpVars, env *evalEnv, m
 		return Value{}, err
 	}
 	seq, err := p.Eval(*item, jtEvalOpts(vars), m)
+	kind := jsValue
+	if c.query {
+		kind = jsQuery
+	}
+	if c.column.Domain != nil {
+		if err == nil {
+			if len(seq) == 0 && (kind == jsValue || c.wrapper == jWWithout) {
+				return jtDomainBehavior(&c.column, c.onEmpty, jsonClauseEmpty, defaults, newError(NoSQLJSONItem, "no SQL/JSON item"), env, m)
+			}
+			var v Value
+			v, err = evalJSONSqlResult(kind, seq, c.returning, c.wrapper, jOBError, jOBError, defaults, false, env, m)
+			if err == nil {
+				v, err = env.exec.assignRecordColumn(&c.column, v, env.rng, m)
+			}
+			if err == nil {
+				return v, nil
+			}
+		}
+		if !jtAssignmentError(err) {
+			return Value{}, err
+		}
+		return jtDomainBehavior(&c.column, c.onError, jsonClauseError, defaults, err, env, m)
+	}
 	if err != nil {
 		if isSQLJSONError(err) {
 			return applyJSONBehavior(c.onError, jsonClauseError, defaults, err, c.returning, env, m)
 		}
 		return Value{}, err
-	}
-	kind := jsValue
-	if c.query {
-		kind = jsQuery
 	}
 	// A JSON_TABLE row item is never a constant operand, so a wrapped column charges its array.
 	return evalJSONSqlResult(kind, seq, c.returning, c.wrapper, c.onEmpty, c.onError, defaults, false, env, m)
@@ -2575,13 +2718,35 @@ func evalJtRegular(item *JSONNode, c *jtColRegular, vars jpVars, env *evalEnv, m
 
 // evalJtExists evaluates an EXISTS JSON_TABLE column over a row item — JSON_EXISTS, coerced to the
 // column type (a NON-empty sequence is true; a structural error honors ON ERROR, default FALSE).
-func evalJtExists(item *JSONNode, c *jtColExists, vars jpVars, prop *propertyTable, m *costMeter) (Value, error) {
-	p, err := compileMetered(c.path, m, prop)
+func evalJtExists(item *JSONNode, c *jtColExists, vars jpVars, env *evalEnv, m *costMeter) (Value, error) {
+	p, err := compileMetered(c.path, m, env.exec.session.env.propertyTable())
 	if err != nil {
 		return Value{}, err
 	}
 	var exists bool
 	seq, err := p.Eval(*item, jpEvalOpts{exists: true, vars: vars}, m)
+	if c.column.Domain != nil {
+		if err == nil {
+			v := BoolValue(len(seq) > 0)
+			if c.returning.IsInteger() {
+				if len(seq) > 0 {
+					v = IntValue(1)
+				} else {
+					v = IntValue(0)
+				}
+			} else if !c.returning.IsBool() {
+				return Value{}, newError(FeatureNotSupported, "an EXISTS JSON_TABLE column must be boolean or integer this slice")
+			}
+			v, err = env.exec.assignRecordColumn(&c.column, v, env.rng, m)
+			if err == nil {
+				return v, nil
+			}
+		}
+		if !jtAssignmentError(err) {
+			return Value{}, err
+		}
+		return jtDomainBehavior(&c.column, c.onError, jsonClauseError, jsonDefaults{}, err, env, m)
+	}
 	if err != nil {
 		if isSQLJSONError(err) {
 			switch c.onError {
@@ -2697,12 +2862,16 @@ func (db *engine) unnestRecordRows(sp *srfPlan, env *evalEnv, m *costMeter, mask
 		var row storedRow
 		if e.kind == ValComposite {
 			fields := *e.composite()
+			row = make(storedRow, width)
 			for i, f := range fields {
 				if err := checkRecordFieldValue(f, sp.recordCols[i].Type); err != nil {
 					return nil, err
 				}
+				row[i], err = db.assignRecordColumn(&sp.recordCols[i], f, env.rng, m)
+				if err != nil {
+					return nil, err
+				}
 			}
-			row = append(storedRow(nil), fields...)
 		} else {
 			row = make(storedRow, width)
 			for i := range row {

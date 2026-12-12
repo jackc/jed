@@ -2256,6 +2256,12 @@ impl Engine {
         if let Some(srf) = &rel.srf {
             return outline(|| {
                 let rows = match srf.kind {
+                    SrfKind::Scalar => {
+                        let value = srf.args[0].eval(&[], &env, meter)?;
+                        meter.checkpoint()?;
+                        meter.charge(COSTS.generated_row);
+                        Ok(vec![vec![value]])
+                    }
                     SrfKind::GenerateSeries => {
                         return self.generate_series_rows(srf, &env, meter, mask);
                     }

@@ -124,6 +124,62 @@ SELECT jsonb_object_agg(*) FROM t
 statement error 42809
 SELECT row_number(*) FROM t
 
+# Lookup comes before checking for OVER. Only a matching window call needs the clause.
+statement error 42883
+SELECT lag() FROM t
+
+statement error 42883
+SELECT lead(*) FROM t
+
+statement error 42883
+SELECT ntile() FROM t
+
+statement error 42883
+SELECT first_value() FROM t
+
+statement error 42883
+SELECT nth_value() FROM t
+
+statement error 42883
+SELECT row_number(a) FROM t
+
+statement error 42883
+SELECT lag(a, 1, 2, 3) FROM t
+
+statement error 42809
+SELECT rank(a) FROM t
+
+statement error 42809
+SELECT lag(a) FROM t
+
+statement error 42809
+SELECT lower('a') OVER ()
+
+statement error 42883
+SELECT lower() OVER ()
+
+statement error 42883
+SELECT no_such_function(a) OVER () FROM t
+
+# WITHIN GROUP looks up the combined direct arguments and order keys.
+statement error 42809
+SELECT count(*) WITHIN GROUP (ORDER BY a) FROM t
+
+statement error 42809
+SELECT sum() WITHIN GROUP (ORDER BY a) FROM t
+
+statement error 42883
+SELECT sum() WITHIN GROUP (ORDER BY s) FROM t
+
+statement error 42883
+SELECT count(a) WITHIN GROUP (ORDER BY a) FROM t
+
+statement error 42809
+SELECT lower() WITHIN GROUP (ORDER BY s) FROM t
+
+statement error 42883
+SELECT lower(s) WITHIN GROUP (ORDER BY a) FROM t
+
 # DISTINCT cannot combine with *, and * is the whole argument list (42601, grammar).
 statement error 42601
 SELECT count(DISTINCT *) FROM t

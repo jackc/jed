@@ -161,7 +161,7 @@ test("composite column compare and order", () => {
   run(db, "INSERT INTO p VALUES (2, ROW('Oak', 10))");
   run(db, "INSERT INTO p VALUES (3, ROW('Elm', 99))");
   // WHERE composite = ROW(...).
-  assert.deepStrictEqual(query(db, "SELECT id FROM p WHERE home = ROW('Oak', 10)"), [["2"]]);
+  assert.deepStrictEqual(query(db, "SELECT id FROM p WHERE home = ROW('Oak'::text, 10)"), [["2"]]);
   // ORDER BY composite column — lexicographic: Elm/99, Oak/10, Oak/30.
   assert.deepStrictEqual(query(db, "SELECT id FROM p ORDER BY home"), [["3"], ["2"], ["1"]]);
 });

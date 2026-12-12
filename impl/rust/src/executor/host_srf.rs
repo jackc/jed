@@ -315,9 +315,9 @@ impl Engine {
             super::srf::check_coldef_names(defs)?;
             let mut fields = Vec::with_capacity(defs.len());
             for d in defs {
-                let ty = self.resolve_coldef_type(d)?;
-                fields.push((d.name.clone(), resolved_type_of_col(&ty, self)));
-                def_cols.push(srf_column(&d.name, ty));
+                let col = self.resolve_record_column(d)?;
+                fields.push((d.name.clone(), resolved_type_of_col(&col.ty, self)));
+                def_cols.push(col);
             }
             record_row = Some(ResolvedType::Composite(Box::new(CompositeRType {
                 name: None,
@@ -708,8 +708,12 @@ impl HostSetRun {
             ));
         }
         let mut row = Vec::with_capacity(vals.len());
-        for (v, t) in vals.into_iter().zip(cols) {
-            row.push(check_generic_result(f, v, t)?);
+        for (i, (v, t)) in vals.into_iter().zip(cols).enumerate() {
+            let v = check_generic_result(f, v, t)?;
+            row.push(match sp.record_cols.get(i) {
+                Some(col) => env.exec.assign_record_column(col, v, env, m)?,
+                None => v,
+            });
         }
         Ok(Some(row))
     }

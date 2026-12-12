@@ -639,6 +639,7 @@ query surfaces (CLAUDE.md §13). jed adds it as a sixth structured field.
 | a FROM-clause table or view name | `42P01` | the name — the database qualifier of `db.t` |
 | an `INSERT` / `UPDATE` / `DELETE` target, also in a writable CTE or under `EXPLAIN` | `42P01` | the name — the database qualifier of `db.t` |
 | a function call, aggregate, window function, or FROM-clause table function with no implementation for its arguments, or with several and none best | `42883`, `42725` | the function name; for a special form the keyword PostgreSQL rewrites from (`SUBSTRING`, `POSITION`, `OVERLAY`, the `AT` of `AT TIME ZONE`, the `LIKE` of `LIKE … ESCAPE`) |
+| a scalar call with `OVER`, a window function without `OVER`, or an ordinary aggregate with `WITHIN GROUP` | `42809` | the function name |
 | an operator with no implementation for its operand types, or an arithmetic operator over only untyped operands | `42883`, `42725` | the operator token; the `NOT` of `NOT IN` / `NOT BETWEEN` / `NOT LIKE`, else the `IN` / `BETWEEN` / `LIKE` / `ILIKE` keyword; the `IS` of `IS [NOT] DISTINCT FROM`; the `NULLIF` keyword; the comparison of `op ANY` / `op ALL` |
 | a non-boolean argument of `WHERE`, `JOIN … ON`, `HAVING`, `AND`, `OR`, `NOT`, a searched `CASE WHEN`, `FILTER`, or `CHECK` | `42804` | the argument's location (below) |
 | a set of expressions with no common type: `CASE` results, `COALESCE`, `GREATEST` / `LEAST`, `ARRAY[…]` elements, a `VALUES` column, a set-operation column | `42804` | the location of the first expression that does not unify with those before it, in PostgreSQL's order: a `CASE`'s `ELSE` result first, then its `THEN` results; a set operation's right operand's column |
@@ -897,7 +898,7 @@ against its column, at resolve time or, for a literal slot or a constant default
 A raise site can also decide that its error carries no hint, and an enclosing context never adds one
 then. These conditions carry **no** hint, as in PostgreSQL:
 
-- a known function used as a window function (`abs(1) OVER ()`; PostgreSQL's `42809`, jed's `42883`);
+- a matching scalar function used as a window function (`abs(1) OVER ()`, `42809`);
   an unknown name used that way is a lookup failure and carries the function sentence;
 - a grouping or `DISTINCT` key, or a set operation's column, whose type has no equality operator
   (`could not identify an equality operator for type json`);

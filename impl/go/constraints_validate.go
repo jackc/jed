@@ -18,7 +18,7 @@ import (
 // a documented micro-order divergence).
 func rejectCheckStructure(e exprNode, hosts *hostRegistry) error {
 	switch e.Kind {
-	case exprScalarSubquery, exprExists, exprInSubquery, exprQuantifiedSubquery:
+	case exprScalarSubquery, exprArraySubquery, exprExists, exprInSubquery, exprQuantifiedSubquery:
 		return newError(FeatureNotSupported, "cannot use subquery in check constraint")
 	case exprParam:
 		return newError(UndefinedParameter,
@@ -202,7 +202,7 @@ func rejectDefaultStructure(e exprNode, hosts *hostRegistry) error {
 	switch e.Kind {
 	case exprColumn, exprQualifiedColumn:
 		return newError(FeatureNotSupported, "cannot use column reference in DEFAULT expression")
-	case exprScalarSubquery, exprExists, exprInSubquery, exprQuantifiedSubquery:
+	case exprScalarSubquery, exprArraySubquery, exprExists, exprInSubquery, exprQuantifiedSubquery:
 		return newError(FeatureNotSupported, "cannot use subquery in DEFAULT expression")
 	case exprParam:
 		return newError(UndefinedParameter,
@@ -518,7 +518,7 @@ func indexExprHasSubquery(e exprNode) bool {
 	var walk func(e exprNode) bool
 	walk = func(e exprNode) bool {
 		switch e.Kind {
-		case exprScalarSubquery, exprExists, exprInSubquery, exprQuantifiedSubquery:
+		case exprScalarSubquery, exprArraySubquery, exprExists, exprInSubquery, exprQuantifiedSubquery:
 			return true
 		case exprCast:
 			return walk(e.Cast.Inner)

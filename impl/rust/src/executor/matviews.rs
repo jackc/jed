@@ -167,7 +167,11 @@ impl Engine {
             query: body.clone(),
             with_data: cv.with_data,
         };
-        let columns = self.ctas_columns(&ct, &cta, &plan, false)?;
+        let mut columns = self.ctas_columns(&ct, &cta, &plan, false)?;
+        // The materialized table is constraint-free (materialized-views.md §5).
+        for c in &mut columns {
+            c.domain = None;
+        }
         if columns.is_empty() {
             return Err(matview_not_supported(
                 "a materialized view must have at least one column",

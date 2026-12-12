@@ -3777,6 +3777,9 @@ impl RExpr {
                             .map(|row| subquery_row_value(row, *row_valued))
                             .unwrap_or(Value::Null))
                     }
+                    SubqueryKind::Array => {
+                        super::aggregate::array_subquery(plan, r.rows).map(Value::Array)
+                    }
                     // EXISTS ignores the select list entirely and is never NULL.
                     SubqueryKind::Exists => Ok(Value::Bool(!r.rows.is_empty() != *negated)),
                     SubqueryKind::In => {

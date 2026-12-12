@@ -2,6 +2,8 @@
 	import LiveSql from '$lib/components/LiveSql.svelte';
 
 	const seed = `CREATE TYPE addr AS (street text NOT NULL, zip i32);
+CREATE DOMAIN zip_code AS i32 CHECK (VALUE BETWEEN 0 AND 99999);
+CREATE TYPE status AS ENUM ('open', 'closed');
 CREATE SEQUENCE invoice_no START WITH 1000;
 CREATE TABLE customer (
   id    serial PRIMARY KEY,
@@ -23,6 +25,8 @@ CREATE TABLE booking (
 	const query = `SELECT table_name, name, ordinal, type, not_null, pk_ordinal
 FROM jed_columns
 ORDER BY table_name, ordinal;`;
+
+	const typeKinds = `SELECT name, kind FROM jed_types ORDER BY name;`;
 </script>
 
 <svelte:head>
@@ -79,8 +83,8 @@ Fourteen relations ship today:
   last value handed out; `NULL` until the sequence is first read), and `owned_by_table` /
   `owned_by_column` (the `serial` or `IDENTITY` column that owns it; `NULL` for a standalone
   sequence).
-- **`jed_types`** — one row per user-defined type: `name` and `kind` (`composite`, the only kind
-  you can create today). Built-in types are not listed.
+- **`jed_types`** lists each user-defined type by `name` and `kind` (`composite`, `domain`, or
+  `enum`). It omits built-in types, arrays and ranges.
 - **`jed_type_fields`** — one row per field of every composite type, shaped like `jed_columns`:
   `type_name`, `name`, `ordinal`, `type` (the same canonical type text), and `not_null`.
 - **`jed_views`** — one row per [view](../views/): `name`, `definition` (the stored query text,
@@ -107,6 +111,12 @@ Fourteen relations ship today:
   aggregate defined by `KERNEL = '…'` has a `kernel` and no transition function or state type); a cast's
   `source`, `target`, `function` and `context` (`explicit`, `assignment` or `implicit`). Each
   has a `definition` that recreates it. Go core only for now.
+
+The same query lists all three kinds of user-defined type.
+
+<LiveSql demo="typeKinds" {seed} query={typeKinds} rows={3} />
+
+Use `jed_columns` to inspect the columns of each table.
 
 <LiveSql {seed} {query} rows={10} />
 

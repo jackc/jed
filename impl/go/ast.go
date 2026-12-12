@@ -1299,6 +1299,7 @@ type jtColumnRegular struct {
 type jtColumnExists struct {
 	Name     string
 	TypeName string
+	Array    bool
 	Path     *string
 	OnError  *jsonOnBehavior
 }
@@ -1706,6 +1707,8 @@ const (
 	// (spec/design/grammar.md §26). resolve plans it once against the scope chain; an uncorrelated
 	// one is then folded to a constant, a correlated one is re-executed per outer row.
 	exprScalarSubquery
+	// ARRAY ( query_expr ) collects one column (array.md §1).
+	exprArraySubquery
 	// ExprExists is `EXISTS ( query_expr )` (a leading NOT is the ordinary unary connective).
 	exprExists
 	// ExprInSubquery is `lhs [NOT] IN ( query_expr )` (spec/design/grammar.md §26) — membership of
@@ -1911,7 +1914,7 @@ type exprNode struct {
 	Greatest      bool
 	// NullIf is the [a, b] argument pair of an ExprNullIf (exactly two, in source order).
 	NullIf     []exprNode
-	Subquery   *queryExpr      // ExprScalarSubquery, ExprExists (the inner query)
+	Subquery   *queryExpr      // ExprScalarSubquery, ExprArraySubquery, ExprExists (the inner query)
 	InSubquery *inSubqueryExpr // ExprInSubquery
 	Quantified *quantifiedExpr // ExprQuantified
 

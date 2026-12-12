@@ -1606,8 +1606,9 @@ argument (the value sorted over). Parser rules, byte-identical across the three 
    parses byte-identically to before); the one-key restriction, the per-name validity, and every error
    below are resolve-time concerns driven by [aggregates.md](aggregates.md) §13. `WITHIN`/`GROUP` are
    recognized positionally, right after the call's `)`, so they stay non-reserved.
-2. **Resolve-time meaning.** A second sort key, `WITHIN GROUP` on a non-ordered-set function, and
-   an ordered-set aggregate **without** `WITHIN GROUP` are all **`42883`**; `OVER` on an
+2. **Resolve-time meaning.** The sort keys count toward overload lookup. `WITHIN GROUP` on a
+   matching ordinary aggregate or scalar function is **`42809`**. A missing overload, including
+   `mode()` without `WITHIN GROUP`, is **`42883`**. `OVER` on an
    ordered-set aggregate is **`0A000`**; an out-of-range percentile fraction is **`22003`**; an
    aggregate inside the `WITHIN GROUP` order key is **`42803`** — see [aggregates.md](aggregates.md)
    §13.
@@ -2301,10 +2302,10 @@ operand (`SELECT a FROM t UNION VALUES (2), (4)`, `VALUES (1) EXCEPT SELECT …`
 costs its rows twice — once produced by the `VALUES` relation, once by the wrapping query's scan —
 the §42 derived-table charges, no new unit.
 
-## 26. Subqueries (scalar / `IN` / `EXISTS`)
+## 26. Subqueries (scalar / `ARRAY` / `IN` / `EXISTS`)
 
 A **subquery** is a parenthesized `query_expr` (a `SELECT`, or a set operation — §25) used
-inside an expression. The three forms below work both **uncorrelated** (the subquery's result
+inside an expression. The forms below work both **uncorrelated** (the subquery's result
 is independent of the enclosing query) and **correlated** (the subquery references a column of
 an enclosing query — see [Correlated subqueries](#correlated-subqueries) below). They are
 available wherever an expression resolves against a relation: a `SELECT`, and a **`DELETE`
@@ -2321,6 +2322,7 @@ subqueries inside its source query.
   allowed: `WHERE x = (SELECT max(id) FROM t)`, in the select list, or nested in a larger
   expression `(SELECT …) + 1`. It yields the value of the subquery's single row and single
   column.
+- **`ARRAY ( query_expr )`** — collect the subquery's single output column into an array.
 - **`x [NOT] IN ( query_expr )`** — membership of `x` in the subquery's single output column.
 - **`[NOT] EXISTS ( query_expr )`** — whether the subquery produces at least one row.
 
@@ -2329,7 +2331,8 @@ A row constructor on the left of a comparison, `IN`, or `ANY`/`ALL` makes the su
 
 **Disambiguation.** A `(` that begins a `primary` starts a scalar subquery when the next token
 is `SELECT`, otherwise a parenthesized expression. `IN (` likewise: a leading `SELECT` is the
-IN-subquery, otherwise the §20 value list. `EXISTS` is a keyword prefix taking `( query_expr )`.
+IN-subquery, otherwise the §20 value list. `EXISTS` and `ARRAY` take `( query_expr )` with the
+same query lookahead. Square brackets select the list constructor `ARRAY[…]`.
 Because the operand is a full `query_expr`, `IN (SELECT … UNION …)` and `EXISTS (… INTERSECT …)`
 parse. A nested `WITH` (cte.md §7) or a parenthesized query (§25 — `((SELECT …) UNION (SELECT …))`,
 recognized by the §25 run-of-`(` lookahead) also begins a subquery.
@@ -2372,6 +2375,8 @@ subquery's *result*, which is independent of how many times it ran.
   NULL). The folded constant carries the subquery's resolved output type, so it participates in
   cross-type comparison/promotion exactly as a column of that type would (`int = (SELECT bigint)`
   → `bigint`).
+- **`ARRAY`** — the same column-count check as scalar, with any row count. The result is
+  a typed array, empty for zero rows. Array inputs stack ([array.md §1](array.md)).
 - **`IN`** — the subquery must produce **exactly one column** (else `42601`, "subquery has too
   many columns"). A **non-empty** result folds to the same OR-chain `x IN (v1, v2, …)` desugars
   to (§20), so the three-valued NULL semantics are inherited verbatim: a NULL in the result with
@@ -2948,7 +2953,7 @@ keywords (§3) and the ≥ 1 select-item rule, not separate decisions:
 None of these forms appear in the conformance corpus (they would pin oracle overrides
 for zero value); the corpus tests the PG-agreeing surface.
 
-## 35. Set-returning functions in `FROM` (`generate_series`)
+## 35. Table functions in `FROM`
 
 A `table_ref` may be a **set-returning function (SRF)** call instead of a base table name
 ([grammar.ebnf](../grammar/grammar.ebnf) `table_function`): `SELECT * FROM
@@ -2961,7 +2966,12 @@ catalog data ([catalog.toml](../functions/catalog.toml) `[[set_returning]]`). Th
 identical for both: a single `table_function` production keyed on a `(` after the leading
 identifier — the resolver dispatches by name.
 
-**Syntax.** `table_function ::= identifier "(" ( "*" | function_arg ("," function_arg)* ) ")"` — a `(`
+A **scalar function** in `FROM` produces one row with one column, including when its value
+is NULL. It uses ordinary scalar overload resolution and the same aliases and implicit
+`LATERAL` scope as a set-returning function. An empty argument list is valid syntax for either
+kind, so `FROM pi()` produces one row and `FROM unnest()` fails lookup (`42883`).
+
+**Syntax.** `table_function ::= identifier "(" ( "*" | function_arg ("," function_arg)* )? ")"` — a `(`
 immediately after the leading identifier in `table_ref` position marks the function form (a
 **one-token lookahead**, a §8 cross-core determinism surface; a bare table name has no `(` there).
 The arguments are general expressions parsed exactly like a `function_call`'s, minus the

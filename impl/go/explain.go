@@ -2163,6 +2163,8 @@ func explainSubquery(e *rExpr) string {
 	switch e.subKind {
 	case sqScalar:
 		return "scalar(<subquery>)"
+	case sqArray:
+		return "array(<subquery>)"
 	case sqExists:
 		return map[bool]string{true: "not exists(<subquery>)", false: "exists(<subquery>)"}[e.negated]
 	case sqIn:

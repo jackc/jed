@@ -24,6 +24,12 @@ fn main() -> jed::Result<()> {
         db.query_row("SELECT balance FROM account WHERE id = $1", (1,), |row| row.get(0))?;
     println!("balance = {balance:?}");
 
+    // Collect one ordered column as an array and read its SQL text form.
+    let positive = "SELECT ARRAY(SELECT id FROM account WHERE balance > 0 ORDER BY id)::text AS ids";
+    if let Some(ids) = db.query_row(positive, (), |row| row.get::<String>(0))? {
+        println!("positive balances: {ids}");
+    }
+
     // query_map maps every row; read columns by index or by name.
     let names: Vec<String> = db.query_map("SELECT name FROM account ORDER BY id", (), |row| {
         row.get_by_name("name")

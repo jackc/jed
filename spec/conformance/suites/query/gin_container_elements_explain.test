@@ -1,10 +1,8 @@
 # GIN over enum, composite, and jsonb element arrays — the selected plan (jed-only: EXPLAIN is jed's
 # own rendering, never oracle-imported). Pins that each element kind bounds `@>`, `<@`, `&&`,
 # `= ANY`, array `=`, and a mutation's target-row scan (spec/design/gin.md §3/§4.6/§6), that ANALYZE
-# collects their terms and refines the estimate, and that an anonymous-record `= ANY` operand whose
-# fields are not of the composite's field types keeps the plan but gathers by the full scan (an
-# integer field outside the composite field's width keys differently from every stored element;
-# PostgreSQL rejects that comparison, 42804, so the rows are pinned here, not in the oracle test).
+# collects their terms and refines the estimate. Anonymous-record `= ANY` checks field types
+# before the planner can select a bound.
 # The rows are oracle-checked in query/gin_container_elements.test.
 # Format: ../../../design/conformance.md.
 # requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.gin_index, query.gin_element_types, query.gin_container_elements, query.gin_scan, query.gin_any_eq, query.gin_array_eq, query.gin_contained, query.gin_mutation, query.explain, dml.explain, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.order_by, func.array_containment, func.array_quantified, func.json_builders, types.composite, types.array_composite, types.enum, types.jsonb, types.text, types.i32, types.array, cast.operator, maintenance.analyze, maintenance.analyze_gin_terms, resource.cost_metering
@@ -116,29 +114,16 @@ conjuncts=1
 Scan t
 GIN bound: using t_ps_gin; touched=1
 
-# an anonymous record whose integer field fits the composite's i32 field gathers its term
+# an anonymous record with the composite's field types gathers its term
 # cost: 1602
 query I nosort
 SELECT count(*) FROM t WHERE ROW(2, 'x'::text) = ANY(ps)
 ----
 40
 
-# one that does not fit plans the same bound but reads every row; the residual keeps none
-query ITT nosort
+# a mismatched integer width fails even for EXPLAIN
+statement error 42804
 EXPLAIN (COSTS false) SELECT id FROM t WHERE ROW(3000000000, 'x'::text) = ANY(ps)
-----
-0
-Filter
-conjuncts=1
-1
-Scan t
-GIN bound: using t_ps_gin; touched=2
-
-# cost: 8018
-query I nosort
-SELECT count(*) FROM t WHERE ROW(3000000000, 'x'::text) = ANY(ps)
-----
-0
 
 # the estimates: the structural default before ANALYZE, the term facts after
 query ITTII nosort

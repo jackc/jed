@@ -48,6 +48,21 @@ test('the types page runs the array typmod demos', async ({ page }) => {
   );
 });
 
+test('the types page compares enum labels and checks record field widths', async ({ page }) => {
+  await page.goto('./docs/sql/types/');
+  await expect(livePanel(page, 'recordComparison').getByTestId('error-code')).toHaveText('42804');
+  const rows = livePanel(page, 'enumDemo').getByTestId('result-rows');
+  await expect(rows.getByRole('row').filter({ hasText: 'ann' })).toContainText('happy');
+});
+
+test('a scalar function in FROM reads each product name', async ({ page }) => {
+  await page.goto('./docs/sql/select/');
+  const rows = livePanel(page, 'scalarFrom').getByTestId('result-rows');
+  const coffee = rows.getByRole('row').filter({ hasText: /Coffee/ });
+  await expect(coffee).toContainText('coffee');
+  await expect(coffee).toContainText('notebook');
+});
+
 test('the types page runs the domain demos', async ({ page }) => {
   await page.goto('./docs/sql/types/');
   // A domain is its base type in expressions; its column default applies when the column has none.
@@ -56,6 +71,9 @@ test('the types page runs the domain demos', async ({ page }) => {
   await expect(rows.getByRole('cell', { name: '30', exact: true })).toBeVisible();
   // A value failing the domain's CHECK is 23514.
   await expect(livePanel(page, 'domainErrorDemo').getByTestId('error-code')).toHaveText('23514');
+  const projected = livePanel(page, 'domainOutputDemo').getByTestId('result-rows');
+  await expect(projected.getByRole('cell', { name: 'quantity', exact: true })).toBeVisible();
+  await expect(projected.getByRole('cell', { name: 'i32', exact: true })).toBeVisible();
   // A NOT VALID constraint leaves the stored -5 alone and checks the new cast.
   const altered = livePanel(page, 'domainAlterDemo').getByTestId('result-rows');
   await expect(altered.getByRole('cell', { name: '1', exact: true })).toBeVisible();
@@ -295,7 +313,17 @@ test('the types page autoruns the array cast demo', async ({ page }) => {
   const arrayCastPanel = livePanel(page, 'arrayCastDemo');
   const rows = arrayCastPanel.getByTestId('result-rows');
   await expect(rows).toContainText('{1,2,3}');
+  await expect(rows).toContainText('{10,20,30}');
   await expect(rows).toContainText('{2,2,-3}');
+});
+
+test('an array subquery collects matching order IDs and returns an empty array for no orders', async ({
+  page
+}) => {
+  await page.goto('./docs/sql/select/');
+  const rows = livePanel(page, 'orderIds').getByTestId('result-rows');
+  await expect(rows.getByRole('row').filter({ hasText: 'Ada' })).toContainText('{1,2}');
+  await expect(rows.getByRole('row').filter({ hasText: 'Linus' })).toContainText('{}');
 });
 
 test('the types page updates json/jsonb through the shared assignment rule', async ({ page }) => {
@@ -544,6 +572,14 @@ test('the select page orders an aggregate input live', async ({ page }) => {
   await expect(panel.getByTestId('result-rows')).toContainText(
     '["Pen", "Notebook", "Coffee", "Mug"]'
   );
+});
+
+test('the catalog lists composites, domains and enums together', async ({ page }) => {
+  await page.goto('./docs/sql/introspection/');
+  const rows = livePanel(page, 'typeKinds').getByTestId('result-rows');
+  await expect(rows).toContainText('composite');
+  await expect(rows).toContainText('enum');
+  await expect(rows).toContainText('domain');
 });
 
 test('the select page keeps one row per group with DISTINCT ON live', async ({ page }) => {

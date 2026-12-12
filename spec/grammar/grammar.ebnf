@@ -464,7 +464,7 @@ drop_type      ::= "DROP" "TYPE" ("IF" "EXISTS")? identifier ("CASCADE" | "RESTR
  * NULL NOT VALID is 0A000. DROP DOMAIN takes a list; RESTRICT is the default (2BP01 with
  * dependents), CASCADE drops dependent views and is 0A000 while a column, field, or domain uses it.
  * DROP TYPE also drops a domain. None of DOMAIN, VALUE, VALIDATE, VALID is reserved. */
-create_domain  ::= "CREATE" "DOMAIN" identifier "AS"? type_name ("[" "]")? domain_option*
+create_domain  ::= "CREATE" "DOMAIN" identifier "AS"? type_name domain_option*
 domain_option  ::= collate_clause
                  | "DEFAULT" expr
                  | ("CONSTRAINT" identifier)? ( "NOT" "NULL" | "NULL" | "CHECK" "(" expr ")" )
@@ -493,9 +493,9 @@ drop_domain    ::= "DROP" "DOMAIN" ("IF" "EXISTS")? identifier ("," identifier)*
 create_function ::= "CREATE" ("OR" "REPLACE")? "FUNCTION" identifier
                     "(" (func_param ("," func_param)*)? ")"
                     "RETURNS" func_returns function_option*
-func_returns    ::= "SETOF"? type_name ("[" "]")?
-                  | "TABLE" "(" identifier type_name ("[" "]")? ("," identifier type_name ("[" "]")?)* ")"
-func_param      ::= "VARIADIC"? identifier? type_name ("[" "]")? (("DEFAULT" | "=") expr)?
+func_returns    ::= "SETOF"? type_name
+                  | "TABLE" "(" identifier type_name ("," identifier type_name)* ")"
+func_param      ::= "VARIADIC"? identifier? type_name (("DEFAULT" | "=") expr)?
 function_option ::= "LANGUAGE" identifier
                   | "AS" string_literal
                   | "IMMUTABLE" | "STABLE" | "VOLATILE"
@@ -505,7 +505,7 @@ function_option ::= "LANGUAGE" identifier
                   | "ROWS" signed_integer
                   | "WINDOW"
 func_ref        ::= identifier ("(" (func_param_type ("," func_param_type)*)? ")")?
-func_param_type ::= "VARIADIC"? identifier? type_name ("[" "]")?
+func_param_type ::= "VARIADIC"? identifier? type_name
 drop_function   ::= "DROP" "FUNCTION" ("IF" "EXISTS")? func_ref ("," func_ref)* ("CASCADE" | "RESTRICT")?
 alter_function  ::= "ALTER" "FUNCTION" func_ref "RENAME" "TO" identifier
 
@@ -523,9 +523,9 @@ alter_function  ::= "ALTER" "FUNCTION" func_ref "RENAME" "TO" identifier
  * 42P13. */
 create_operator  ::= "CREATE" "OPERATOR" operator_symbol "(" def_attribute ("," def_attribute)* ")"
 def_attribute    ::= identifier ("=" def_value)?
-def_value        ::= type_name ("[" "]")? | operator_symbol
+def_value        ::= type_name | operator_symbol
                    | string_literal | numeric_literal
-operator_ref     ::= operator_symbol "(" (type_name ("[" "]")? | "NONE") "," type_name ("[" "]")? ")"
+operator_ref     ::= operator_symbol "(" (type_name | "NONE") "," type_name ")"
 drop_operator    ::= "DROP" "OPERATOR" ("IF" "EXISTS")? operator_ref ("," operator_ref)*
                      ("CASCADE" | "RESTRICT")?
 create_aggregate ::= "CREATE" "AGGREGATE" identifier "(" aggregate_args ")"
@@ -536,9 +536,9 @@ aggregate_args   ::= "*"
 aggregate_ref    ::= identifier "(" aggregate_args ")"
 drop_aggregate   ::= "DROP" "AGGREGATE" ("IF" "EXISTS")? aggregate_ref ("," aggregate_ref)*
                      ("CASCADE" | "RESTRICT")?
-create_cast      ::= "CREATE" "CAST" "(" type_name ("[" "]")? "AS" type_name ("[" "]")? ")"
+create_cast      ::= "CREATE" "CAST" "(" type_name "AS" type_name ")"
                      "WITH" "FUNCTION" func_ref ("AS" ("ASSIGNMENT" | "IMPLICIT"))?
-drop_cast        ::= "DROP" "CAST" ("IF" "EXISTS")? "(" type_name ("[" "]")? "AS" type_name ("[" "]")? ")"
+drop_cast        ::= "DROP" "CAST" ("IF" "EXISTS")? "(" type_name "AS" type_name ")"
                      ("CASCADE" | "RESTRICT")?
 
 /* CREATE [OR REPLACE] [TEMP] [RECURSIVE] VIEW / DROP VIEW / ALTER VIEW (../design/views.md,
@@ -657,9 +657,12 @@ alter_sequence_option ::= sequence_option | "RESTART" ("WITH"? signed_integer)?
  * modifier is instead PostgreSQL's opt_interval — a field qualifier, with an optional precision
  * after a trailing SECOND — or a bare precision, never both (interval_typmod;
  * ../design/interval.md §6.1). type_name appears in a column_def and in CAST(expr AS type_name). */
-type_name      ::= type_word ("(" typmod_arg ("," typmod_arg)? ")")?
+type_name      ::= base_type array_suffix?
+base_type      ::= type_word ("(" typmod_arg ("," typmod_arg)? ")")?
                  | ("timestamp" | "time") "(" integer ")" time_zone_words
                  | "interval" interval_typmod?
+/* Sizes are documentation only, an unsigned integer through 2147483647 (array.md §1). */
+array_suffix   ::= ("[" integer? "]")+ | "ARRAY" ("[" integer "]")?
 /* Identifier arguments are for opt-in host modifiers (host-types.md §2.5).
  * Built-in names keep the integer-only syntax. */
 typmod_arg     ::= "-"? integer | identifier
@@ -1203,7 +1206,7 @@ derived_alias  ::= "AS"? identifier ("(" identifier ("," identifier)* ")")?
  * only jsonb_path_query[_tz] declares parameter names (target, path, vars, silent), so a named
  * argument to any other is 42883. "(*)" parses (PostgreSQL) and is the resolver's 42883 or 42809
  * (../design/aggregates.md §5). */
-table_function ::= identifier "(" ("*" | function_arg ("," function_arg)*) ")"
+table_function ::= identifier "(" ("*" | function_arg ("," function_arg)*)? ")"
 
 /* A table function's alias may carry a rename-only list or a typed column-definition list (a type
  * after the first name decides). The typed list declares a record-returning function's columns —
@@ -1213,7 +1216,7 @@ table_function ::= identifier "(" ("*" | function_arg ("," function_arg)*) ")"
 table_function_alias ::= "AS"? identifier ("(" identifier ("," identifier)* ")" | "(" column_def_list ")")?
                        | "AS" "(" column_def_list ")"
 
-column_def_list ::= identifier type_name ("[" "]")? ("," identifier type_name ("[" "]")?)*
+column_def_list ::= identifier type_name ("," identifier type_name)*
 
 /* A join_clause is INNER/OUTER JOIN ... (ON <expr> | USING (cols)) (the "INNER" keyword is
  * optional — a bare "JOIN" is INNER), a NATURAL join (a derived condition, no ON/USING), or
@@ -1529,9 +1532,8 @@ subscript      ::= "[" ( a_expr [ ":" [ a_expr ] ] | ":" [ a_expr ] ) "]"
 
 /* A "(" begins either a parenthesized expression "(" expr ")" or a SCALAR SUBQUERY
  * "(" query_expr ")" (../design/grammar.md §26) — disambiguated by a leading "SELECT" (or a nested "WITH", cte.md §7) after the
- * "(". "EXISTS" "(" query_expr ")" is the existence predicate. Both subquery forms (and the
- * IN-subquery above) are UNCORRELATED this slice: a reference to an outer-query column, or a bind
- * parameter "$N", inside the subquery is a 0A000 (../design/grammar.md §26).
+ * "(". EXISTS and ARRAY take a query in parentheses, with the same lookahead. Subqueries
+ * may refer to enclosing queries (../design/grammar.md §26).
  *   ROW CONSTRUCTORS (../design/composite.md §1): "ROW" "(" … ")" (zero or more fields; "ROW" is
  * recognized only when "(" follows) and the BARE form — two or more comma-separated expressions in
  * parentheses, "(a, b)" — build the same anonymous composite. A single parenthesized expression stays
@@ -1559,6 +1561,8 @@ primary        ::= number
                  | nullif_expr
                  | function_call
                  | "EXISTS" "(" subquery_expr ")"
+                 | "ARRAY" "(" subquery_expr ")"
+                 | "ARRAY" "[" ( expr ( "," expr )* )? "]"
                  | "ROW" "(" ( expr ( "," expr )* )? ")"
                  | "(" ( subquery_expr | expr ( "," expr )* ) ")"
                  | column_ref

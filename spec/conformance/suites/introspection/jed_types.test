@@ -1,12 +1,12 @@
 # The jed_types + jed_type_fields catalog relations (spec/design/introspection.md §5.3, slice I3):
 # read-only COMPUTED relations over the qualified database's USER-DEFINED types. jed_types has one
-# row per type (name / kind — 'composite', the only user-definable kind today); jed_type_fields has
+# row per type (name / kind — 'composite', 'domain', or 'enum'); jed_type_fields has
 # one row per field (type_name / name / ordinal / type / not_null — jed_columns' shape, with the
 # same canonical type text). Built-in and structural (array/range) types are not catalog objects, so
 # they are never rows. Resolution / qualifier scoping / read-only rejection / privileges / cost are
 # the same model as jed_tables (pinned there). jed-specific, so CROSS-CORE-checked, NOT
 # PostgreSQL-oracle-checked.
-# requires: introspect.types, introspect.type_fields, introspect.columns, types.composite, types.composite_array_field, types.array, types.decimal, types.varchar_length, ddl.create_table, ddl.primary_key, ddl.drop_table, dml.insert, dml.update, dml.delete, query.select, query.where_eq, query.order_by, query.cte, query.join_inner, query.qualified_table, query.explain, query.aggregates, session.privileges, resource.cost_metering, types.i32, types.text
+# requires: introspect.types, introspect.type_fields, introspect.columns, types.composite, types.domain, types.enum, types.composite_array_field, types.array, types.decimal, types.varchar_length, ddl.create_table, ddl.primary_key, ddl.drop_table, dml.insert, dml.update, dml.delete, query.select, query.where_eq, query.order_by, query.cte, query.join_inner, query.qualified_table, query.explain, query.aggregates, session.privileges, resource.cost_metering, types.i32, types.text
 
 # --- an empty database lists no types and no fields -----------------------------------------------
 
@@ -245,3 +245,45 @@ query I nosort
 SELECT count(*) FROM jed_types
 ----
 2
+
+statement ok
+CREATE DOMAIN zipcode AS i32
+
+statement ok
+CREATE TYPE "Color" AS ENUM ('blue', 'green')
+
+# All kinds share one name order. Fields still belong only to composites.
+query TT nosort
+SELECT name, kind FROM jed_types ORDER BY name
+----
+Color
+enum
+Money
+composite
+addr
+composite
+zipcode
+domain
+
+# cost: 8
+query T rowsort
+SELECT name FROM jed_types
+----
+Color
+Money
+addr
+zipcode
+
+query ITTII nosort
+EXPLAIN SELECT name FROM jed_types
+----
+0
+Catalog Scan jed_types
+db=main
+4
+8
+
+query I nosort
+SELECT count(*) FROM jed_type_fields
+----
+4

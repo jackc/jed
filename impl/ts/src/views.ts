@@ -21,7 +21,7 @@ import type { CheckOption, TableRef, TableRefPos, ViewOption } from "./ast.ts";
 import type { Table, ViewDef, ViewDep, ViewDepKind } from "./catalog.ts";
 import { type EngineError, engineError } from "./errors.ts";
 import { type ResolvedType, temporalTypmodText } from "./executor.ts";
-import type { Typmod } from "./resolve.ts";
+import type { OutputDecl } from "./resolve.ts";
 import { rtName } from "./scope.ts";
 import { compareViewDeps } from "./format.ts";
 import { lex } from "./lexer.ts";
@@ -110,7 +110,8 @@ export function renamedBaseTable(table: Table, tref: TableRef, list: string[]): 
 // viewColumnTypeText is the type text of a view output column (introspection.md §5, views.md §1.2):
 // the result type with the typmod the column keeps applied at a scalar leaf (`varchar(3)`,
 // `decimal(5,2)`, the element of `decimal(5,2)[]` — array.md §13), and an untyped NULL as text.
-export function viewColumnTypeText(t: ResolvedType, tm: Typmod): string {
+export function viewColumnTypeText(t: ResolvedType, tm: OutputDecl): string {
+  if (tm.domain != null) return tm.domain.name + (tm.domain.element ? "[]" : "");
   if (t.kind === "array") return `${viewColumnTypeText(t.elem, tm)}[]`;
   if (t.kind === "null") return "text";
   if (t.kind === "text" && tm.varcharLen !== null) return `varchar(${tm.varcharLen})`;

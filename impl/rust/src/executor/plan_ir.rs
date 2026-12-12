@@ -93,14 +93,14 @@ impl QueryPlan {
         }
     }
 
-    /// The per-output-column typmods (spec/design/create-table-as.md §2) — what a derived table /
+    /// The output domains and typmods (spec/design/create-table-as.md §2) — what a derived table /
     /// CTE synthetic column records and a `CREATE TABLE … AS` column keeps.
-    pub(crate) fn column_typmods(&self) -> &[Typmod] {
+    pub(crate) fn column_decls(&self) -> &[OutputDecl] {
         match self {
-            QueryPlan::Select(s) => &s.column_typmods,
-            QueryPlan::SetOp(s) => &s.column_typmods,
-            QueryPlan::Values(v) => &v.column_typmods,
-            QueryPlan::With(w) => w.body.column_typmods(),
+            QueryPlan::Select(s) => &s.column_decls,
+            QueryPlan::SetOp(s) => &s.column_decls,
+            QueryPlan::Values(v) => &v.column_decls,
+            QueryPlan::With(w) => w.body.column_decls(),
         }
     }
 }
@@ -119,8 +119,8 @@ pub(crate) struct ValuesPlan {
     /// Each column's common collation across the rows (spec/design/collation.md §1), as for a
     /// UNION ALL column — a VALUES list never errors on an implicit conflict.
     pub(crate) column_derivs: Vec<Deriv>,
-    /// Each column's common typmod across the rows (create-table-as.md §2).
-    pub(crate) column_typmods: Vec<Typmod>,
+    /// Each column's common domain and typmod across the rows (create-table-as.md §2).
+    pub(crate) column_decls: Vec<OutputDecl>,
 }
 
 /// One relation in a SELECT plan: the table name (looked up in the store at exec), the flat
@@ -285,6 +285,8 @@ impl<'a> CteCtxView<'a> {
 /// the resolution narrows the catalog name to one of these.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SrfKind {
+    /// A scalar call in FROM evaluates once and produces one row even for NULL (functions.md §10).
+    Scalar,
     /// `generate_series(start, stop[, step])` — an integer series (functions.md §10).
     GenerateSeries,
     /// `unnest(anyarray)` — one row per array element, flattened row-major (array-functions.md §9).
@@ -430,8 +432,7 @@ pub(crate) enum JtCol {
     /// (json/jsonb) semantics, coerce to `returning`.
     Regular {
         idx: usize,
-        returning: Type,
-        decimal: Option<DecimalTypmod>,
+        column: Box<Column>,
         path: String,
         /// JSON_QUERY semantics (json/jsonb returning) vs JSON_VALUE (scalar).
         query: bool,
@@ -447,7 +448,7 @@ pub(crate) enum JtCol {
     /// An `EXISTS` column: JSON_EXISTS of `path`, coerced to `returning` (bool/int).
     Exists {
         idx: usize,
-        returning: Type,
+        column: Box<Column>,
         path: String,
         on_error: JsonOnBehavior,
     },
@@ -562,8 +563,8 @@ pub(crate) struct SelectPlan {
     /// Each output column's collation derivation (collation.md §1 "Derived relations"), carried
     /// into a derived table / CTE over this SELECT.
     pub(crate) column_derivs: Vec<Deriv>,
-    /// Each output column's typmod (create-table-as.md §2), carried the same way.
-    pub(crate) column_typmods: Vec<Typmod>,
+    /// Each output column's domain and typmod (create-table-as.md §2), carried the same way.
+    pub(crate) column_decls: Vec<OutputDecl>,
     pub(crate) distinct: bool,
     /// `DISTINCT ON`: the number of leading `order` keys that form the dedup key (0 = none). The
     /// sorted rows keep the first of each run of equal keys, before LIMIT/OFFSET and projection

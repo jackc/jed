@@ -137,7 +137,7 @@ impl Engine {
     ) -> Result<Vec<Column>> {
         let types = plan.column_types();
         let derivs = plan.column_derivs();
-        let typmods = plan.column_typmods();
+        let typmods = plan.column_decls();
         let renames = cta.column_names.as_deref().unwrap_or(&[]);
         let names: Vec<String> = plan
             .column_names()
@@ -192,12 +192,12 @@ impl Engine {
                 _ => false,
             };
             let typmod = match &ty {
-                t if builtin_leaf(t) => typmods[i],
-                Type::Array(elem) if builtin_leaf(elem) => typmods[i],
+                t if builtin_leaf(t) => typmods[i].typmod,
+                Type::Array(elem) if builtin_leaf(elem) => typmods[i].typmod,
                 _ => Typmod::NONE,
             };
             // A host column keeps its typmod in its type (host-types.md §2.5).
-            let ty = with_host_typmod(ty, typmods[i].host);
+            let ty = with_host_typmod(ty, typmods[i].typmod.host);
             let collation = if !ty.is_collatable() {
                 None
             } else {
@@ -222,7 +222,7 @@ impl Engine {
                 collation,
                 no_collation: false,
                 collation_conflict: false,
-                domain: None,
+                domain: typmods[i].domain.clone(),
                 generated: None,
                 generated_virtual: false,
             });

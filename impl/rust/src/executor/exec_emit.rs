@@ -1645,6 +1645,9 @@ impl Engine {
                 let value = values().into_iter().next().unwrap_or(Value::Null);
                 InitResult::Scalar(value_to_rexpr(&value))
             }
+            SubqueryKind::Array => InitResult::Scalar(RExpr::ConstArray(Box::new(
+                super::aggregate::array_subquery(&slot.plan, r.rows)?,
+            ))),
             SubqueryKind::Exists => InitResult::Exists(!r.rows.is_empty() != slot.negated),
             SubqueryKind::In => {
                 let list = converted(values())?;

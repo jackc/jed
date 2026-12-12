@@ -130,9 +130,19 @@ ORDER BY c.category;`;
 FROM (SELECT name, price, CASE WHEN id = 3 THEN 'Joe' END AS nickname FROM product) AS p
 ORDER BY name;`;
 
+	const scalarFrom = `SELECT name, normalized, lag(normalized) OVER (ORDER BY id) AS previous
+FROM product CROSS JOIN lower(product.name) AS normalized
+ORDER BY id;`;
+
 	const unnestExample = `SELECT colors.tag
 FROM unnest(ARRAY['red', 'green', 'blue']) AS colors(tag)
 ORDER BY colors.tag;`;
+
+	const orderIds = `SELECT c.name,
+       ARRAY(SELECT o.id FROM orders AS o
+             WHERE o.customer_id = c.id ORDER BY o.id) AS order_ids
+FROM customer AS c
+ORDER BY c.name;`;
 
 	const containmentExample = `SELECT ARRAY[1, 2, 3] @> ARRAY[2]   AS contains,
        ARRAY[2]       <@ ARRAY[1, 2, 3] AS contained_by,
@@ -264,6 +274,7 @@ The ordered-set aggregates `mode`, `percentile_cont`, and `percentile_disc` are 
 `WITHIN GROUP (ORDER BY …)` clause (for example, `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`
 for the median), and the hypothetical-set aggregates `rank`, `dense_rank`, `percent_rank`, and
 `cume_dist` take a hypothetical row the same way (`rank(50) WITHIN GROUP (ORDER BY score)`).
+An ordinary aggregate such as `count(*)` rejects `WITHIN GROUP (ORDER BY price)` with `42809`.
 The percentile functions also accept an array of fractions and return an array with the same
 dimensions and lower bounds, with one percentile per element and NULLs preserved.
 `FILTER (WHERE …)` and these aggregate forms also compose with window functions (`OVER`).
@@ -625,7 +636,17 @@ comparable, and the result has `a`'s type — except that an integer compared wi
 `decimal`, as in PostgreSQL. Like `GREATEST`/`LEAST` it is eager: both operands are always
 evaluated.
 
-## Set-returning functions in `FROM`
+## Functions in `FROM`
+
+A scalar function supplies one row with one column, even when the result is `NULL`.
+`SELECT * FROM pi()` names the column `pi`. A table alias renames it. When a call reads an
+earlier table, jed evaluates it for each row of that table.
+
+<LiveSql demo="scalarFrom" {seed} query={scalarFrom} rows={4} />
+
+Here `lag` reads the previous row's normalized name. Try removing `OVER (ORDER BY id)`.
+`lag(normalized)` needs that clause (`42809`), while `lag()` has too few arguments (`42883`).
+Applying `OVER` to a scalar function such as `lower` gives `42809`.
 
 A `FROM` item can be a set-returning function — a computed row source instead of a stored table.
 `generate_series(start, stop[, step])` yields an integer series, or a `decimal` series when any
@@ -642,6 +663,19 @@ left-to-right renaming, and a shorter list leaves the remaining output names unc
 composes with `WHERE` / `ORDER BY` / `LIMIT` / joins like any other:
 
 <LiveSql demo="unnestExample" query={unnestExample} rows={6} />
+
+<span id="arrays-from-a-subquery"></span>
+
+## Arrays from a subquery
+
+`ARRAY(SELECT …)` collects a single column into an array, keeping duplicates and `NULL` elements.
+Put `ORDER BY` inside the subquery to control element order. Here each customer gets an array of
+order IDs. Linus has no orders, so his array is empty.
+
+<LiveSql demo="orderIds" seed={parenSeed} query={orderIds} rows={3} />
+
+If the column itself contains arrays, the result has one extra dimension. Each input array must
+be nonempty, have the same dimensions and lower bounds, and be a non-`NULL` value.
 
 ## Array containment and overlap
 

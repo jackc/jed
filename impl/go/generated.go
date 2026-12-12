@@ -26,7 +26,7 @@ func generatedExprOf(def *generatedDef) *defaultExprDef {
 // parameter 42P02.
 func rejectGeneratedStructure(e exprNode, hosts *hostRegistry) error {
 	switch e.Kind {
-	case exprScalarSubquery, exprExists, exprInSubquery, exprQuantifiedSubquery:
+	case exprScalarSubquery, exprArraySubquery, exprExists, exprInSubquery, exprQuantifiedSubquery:
 		return newError(FeatureNotSupported, "cannot use subquery in column generation expression")
 	case exprParam:
 		return newError(UndefinedParameter, "there is no parameter $"+strconv.FormatUint(e.Param, 10))

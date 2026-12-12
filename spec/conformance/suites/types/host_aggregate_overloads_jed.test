@@ -142,7 +142,7 @@ SELECT ord_sum(a, b ORDER BY id) FROM pairs
 statement error 42809
 SELECT ord_sum(a, b) FILTER (WHERE id > 1) FROM pairs
 
-statement error 42883
+statement error 42809
 SELECT ord_sum(a, b) OVER () FROM pairs
 
 statement error 42883

@@ -209,6 +209,7 @@ fn shortcuts_agree_in(env: crate::environment::Environment, host_cols: &[(&str, 
                             let mut params = ParamTypes::default();
                             let r = db.resolve_srf(
                                 name,
+                                SrcPos::NONE,
                                 &args,
                                 names,
                                 None,

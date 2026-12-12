@@ -1573,9 +1573,8 @@ pub(crate) fn resolve_aggregate_call(
     )
 }
 
-/// The host aggregates of `name` matched over arguments already resolved, `rargs` of types `tys`,
-/// for a call with (`within_group`) or without a `WITHIN GROUP` clause: [`resolve_aggregate_call`]
-/// over the host aggregates alone (a host ordered-set aggregate's call, extensibility.md §4.2.11).
+/// Match the combined argument list of a WITHIN GROUP call. A reserved ordinary aggregate that
+/// matches raises 42809 in the matcher. Only a host ordered-set aggregate can succeed.
 /// It returns the argument nodes as the call converted them, the result type and the bound
 /// aggregate.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1584,7 +1583,6 @@ fn host_aggregate_bind(
     name: &str,
     args: &[Expr],
     distinct: bool,
-    within_group: bool,
     sub: &mut AggCtx,
     params: &mut ParamTypes,
     rargs: Vec<RExpr>,
@@ -1601,8 +1599,8 @@ fn host_aggregate_bind(
         args,
         false,
         distinct,
-        within_group,
-        &[],
+        true,
+        reserved_of(scope).aggregate_entries(name, rargs.len()),
         &host_ids,
         sub,
         params,
@@ -1611,7 +1609,7 @@ fn host_aggregate_bind(
     )?;
     match call.choice {
         AggChoice::Host(h) => Ok((call.nodes, call.result, h)),
-        AggChoice::Reserved { .. } => unreachable!("no reserved candidate"),
+        AggChoice::Reserved { .. } => unreachable!("reserved aggregates are ordinary"),
     }
 }
 
@@ -1959,8 +1957,10 @@ pub(crate) fn route_host_ordered_set(
 ) -> Option<Result<(RExpr, ResolvedType)>> {
     let reg = host_registry(scope);
     if !reg.is_ordered_set_aggregate(name)
-        && !within_group
-            .is_some_and(|keys| reg.is_host_aggregate_call(name, args.len() + keys.len()))
+        && !within_group.is_some_and(|keys| {
+            reserved_of(scope).is_aggregate_name(name)
+                || reg.is_host_aggregate_call(name, args.len() + keys.len())
+        })
     {
         return None;
     }
@@ -2100,9 +2100,8 @@ pub(crate) fn resolve_host_ordered_set(
         mut sorts,
         grouped,
     } = resolve_osa_call_list(scope, &args[..nd], keys, agg, params)?;
-    let (mut nodes, result, host) = host_aggregate_bind(
-        scope, name, &exprs, false, true, &mut sub, params, nodes, tys,
-    )?;
+    let (mut nodes, result, host) =
+        host_aggregate_bind(scope, name, &exprs, false, &mut sub, params, nodes, tys)?;
     if host.agg.num_direct != nd {
         // PostgreSQL's check after resolving the undivided list: the division must be the declared
         // one.
@@ -2134,7 +2133,6 @@ pub(crate) fn resolve_host_ordered_set(
         name,
         &again.exprs,
         false,
-        true,
         &mut sub,
         params,
         again.nodes,
@@ -3157,19 +3155,15 @@ fn resolve_window_spec(
         agg_collation = minmax_collation(scope, aggplan, args, &result)?;
         (WindowPlan::Agg(aggplan), result)
     } else {
-        // A known non-window function is PostgreSQL's 42809 (no hint); an unknown name is its
-        // function-lookup failure (error-fields.md §11.7).
-        let err = EngineError::new(
-            SqlState::UndefinedFunction,
+        // Look up the scalar call first. Only a matching overload makes OVER invalid (42809).
+        resolve_func_call(
+            scope, name, args, None, false, false, None, None, false, sub, params,
+        )?;
+        return Err(EngineError::new(
+            SqlState::WrongObjectType,
             format!("{lname} is not a window function"),
-        );
-        let known =
-            reserved_of(scope).is_scalar_func(&lname) || host_registry(scope).has_function(&lname);
-        return Err(if known {
-            err.no_hint()
-        } else {
-            err.hinted(error_hint::FUNCTION_NO_MATCH)
-        });
+        )
+        .no_hint());
     };
     // Resolve the window definition (PARTITION BY / ORDER BY expressions → slots, explicit frame).
     // Keys resolve in `sub` (the grouped Collect, so a bare grouping column → its grouped-row slot

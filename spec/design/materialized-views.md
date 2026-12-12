@@ -97,8 +97,9 @@ ALTER MATERIALIZED VIEW [IF EXISTS] [main.]name RENAME [COLUMN] col TO new_col
 8. **`WITH DATA` fills it** (§3.1). A materialized view the body reads that is itself unpopulated is
    `55000` first (§4).
 
-The created columns are `CREATE TABLE … AS`'s exactly (create-table-as.md §2): name, type, typmod,
-collation, and nothing else. A view's output types are derived on every use (views.md §3); a
+The created columns take the name, base type, typmod and collation of `CREATE TABLE … AS`
+([create-table-as.md](create-table-as.md) §2). A materialized view keeps the erased base type of a
+domain output because its stored table cannot carry domain constraints (§5). A view's output types are derived on every use (views.md §3); a
 materialized view's are fixed when it is created, and every change that could alter its body's
 output is already blocked or re-validated (views.md §6, §8), so the body keeps producing them.
 

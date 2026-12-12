@@ -1,0 +1,106 @@
+# A bare output column, cast or typed literal keeps its domain across views and CREATE TABLE AS
+# (spec/design/create-table-as.md §2, domain.md §2). The base type still governs expressions.
+# requires: ddl.create_table, ddl.create_table_as, ddl.view, dml.insert, query.select, query.select_star, query.order_by, query.derived_table, query.cte, query.union, query.values_query, types.domain, types.i32, types.text, types.varchar_length, types.array, types.composite, cast.explicit, cast.operator, cast.array, cast.composite, expr.arithmetic
+
+statement ok
+CREATE DOMAIN pos AS i32 DEFAULT 8 NOT NULL CHECK (VALUE > 0)
+
+statement ok
+CREATE DOMAIN pos2 AS i32 CHECK (VALUE > 0)
+
+statement ok
+CREATE DOMAIN tag AS varchar(3) CHECK (length(VALUE) > 1)
+
+statement ok
+CREATE TABLE src (x pos, label tag)
+
+statement ok
+INSERT INTO src VALUES (1, 'abc')
+
+statement ok
+CREATE VIEW renamed (n, t) AS SELECT * FROM src
+
+statement ok
+CREATE VIEW nested AS SELECT r.*, 3::pos AS m, n + 1 AS computed FROM renamed AS r
+
+statement ok
+CREATE TABLE copy AS WITH c AS (SELECT * FROM nested) SELECT * FROM (SELECT * FROM c) AS q
+
+statement error 23514
+INSERT INTO copy VALUES (-1, 'ok', 1, 1)
+
+statement error 23514
+INSERT INTO copy VALUES (1, 'ok', 0, 1)
+
+statement error 23502
+INSERT INTO copy VALUES (1, 'ok', NULL, 1)
+
+statement error 22001
+INSERT INTO copy VALUES (1, 'long', 1, 1)
+
+statement error 23514
+INSERT INTO copy VALUES (1, 'x', 1, 1)
+
+statement ok
+INSERT INTO copy (t, computed) VALUES ('ok', -1)
+
+query ITII nosort
+SELECT * FROM copy ORDER BY n
+----
+1
+abc
+3
+2
+8
+ok
+8
+-1
+
+# Name and base type alone do not suffice when replacing a view.
+statement error 42P16
+CREATE OR REPLACE VIEW renamed AS SELECT x::i32 AS n, label AS t FROM src
+
+statement error 42P16
+CREATE OR REPLACE VIEW renamed AS SELECT x::pos2 AS n, label AS t FROM src
+
+statement ok
+CREATE OR REPLACE VIEW renamed AS SELECT 4::pos AS n, label AS t FROM src
+
+statement ok
+CREATE TABLE empty AS SELECT tag 'abc' AS t, ARRAY[1]::pos[] AS xs, 1::pos::i32 AS n WITH NO DATA
+
+statement error 22001
+INSERT INTO empty VALUES ('long', ARRAY[1], 0)
+
+statement error 23514
+INSERT INTO empty VALUES ('ok', ARRAY[0], 0)
+
+statement ok
+INSERT INTO empty VALUES ('ok', ARRAY[1], 0)
+
+statement ok
+CREATE TYPE pair AS (x pos, y pos)
+
+statement ok
+CREATE TABLE fields AS SELECT (ROW(1, 2)::pair).x AS a, (ROW(1, 2)::pair).*
+
+statement error 23514
+INSERT INTO fields VALUES (0, 1, 1)
+
+statement error 23514
+INSERT INTO fields VALUES (1, 1, 0)
+
+statement ok
+CREATE TABLE combined (a, b) AS VALUES (1::pos, 1::pos), (2::pos, 2::pos2)
+
+statement error 23514
+INSERT INTO combined VALUES (0, 0)
+
+statement ok
+INSERT INTO combined VALUES (1, 0)
+
+statement ok
+CREATE TABLE unioned AS SELECT x FROM src UNION ALL SELECT 2::pos
+
+statement error 23514
+INSERT INTO unioned VALUES (0)

@@ -111,13 +111,16 @@ INSERT INTO shipment VALUES (1, NULL, NULL);   -- ok: references nothing
 INSERT INTO shipment VALUES (2, 'west', NULL); -- error 23503 under MATCH FULL
 ```
 
+<span id="creating-a-table-from-a-query"></span>
+
 ## Creating a table from a query
 
 `CREATE TABLE … AS query` creates a table from a query's result and fills it with the query's rows
 in the same statement, as in PostgreSQL. Each column takes the query column's name and type. A
 column copied straight from a table keeps its `numeric(p,s)` or `varchar(n)` limit; a computed
-column such as `balance * 2` does not. Constraints, defaults, and keys are not copied. Try it in the
-panel above:
+column such as `balance * 2` does not. A bare [domain](../types/#domains) column or domain cast
+keeps its domain, so its checks and default apply to new rows too. Source table constraints,
+column defaults, and keys stay with the source table. Try it in the panel above.
 
 ```sql
 CREATE TABLE big_spender AS SELECT owner, balance FROM account WHERE balance > 60;

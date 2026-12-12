@@ -315,14 +315,14 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			if tref.Star {
 				serr = db.starTableFunction(tref.Name, srfParent, ctes, ptypes)
 			} else {
-				tbl, sp, serr = db.resolveSRF(tref.Name, tref.Args, tref.ArgNames, tref.Alias, tref.ColumnDefs, srfParent, ctes, ptypes)
+				tbl, sp, serr = db.resolveSRF(tref.Name, tref.Src, tref.Args, tref.ArgNames, tref.Alias, tref.ColumnDefs, srfParent, ctes, ptypes)
 			}
 			if serr == nil && rightSide && lateralEligible && slices.ContainsFunc(sp.args, func(a *rExpr) bool { return rexprReferencesOuter(a, 0) }) {
 				// Correlated only outside this FROM (the left side refused above).
 				detached = true
 				serr = db.planAgain(ctes, func() error {
 					var rerr error
-					tbl, sp, rerr = db.resolveSRF(tref.Name, tref.Args, tref.ArgNames, tref.Alias, tref.ColumnDefs, lateralParentScope, ctes, ptypes)
+					tbl, sp, rerr = db.resolveSRF(tref.Name, tref.Src, tref.Args, tref.ArgNames, tref.Alias, tref.ColumnDefs, lateralParentScope, ctes, ptypes)
 					return rerr
 				})
 			}
@@ -954,7 +954,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			}
 		}
 	}
-	projections, columnNames, columnTypes, columnDerivs, columnTypmods, err := resolveProjections(s, items, projAgg, ptypes)
+	projections, columnNames, columnTypes, columnDerivs, columnDecls, err := resolveProjections(s, items, projAgg, ptypes)
 	if err != nil {
 		return nil, err
 	}
@@ -968,12 +968,12 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		columnNames = append(columnNames, e.Column)
 		columnTypes = append(columnTypes, ty)
 		columnDerivs = append(columnDerivs, deriv{})
-		columnTypmods = append(columnTypmods, typmod{})
+		columnDecls = append(columnDecls, outputDecl{})
 	}
 	var group *joinGroupLayout
 	if sel.JoinGroup {
 		var err error
-		if group, err = joinGroupOutputs(s, &projections, &columnNames, &columnTypes, &columnDerivs, &columnTypmods); err != nil {
+		if group, err = joinGroupOutputs(s, &projections, &columnNames, &columnTypes, &columnDerivs, &columnDecls); err != nil {
 			return nil, err
 		}
 	}
@@ -1493,7 +1493,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		groupSets: groupSets, groupingSpecs: groupingSpecs,
 		aggSpecs: aggSpecs, hasWindow: hasWindow, windowSpecs: windowSpecs, windowKeys: windowKeys, having: having,
 		order: order, orderExprs: orderExprs, projections: projections,
-		columnNames: columnNames, columnTypes: columnTypes, columnDerivs: columnDerivs, columnTypmods: columnTypmods, distinct: sel.Distinct && distinctOn == 0, distinctOn: distinctOn,
+		columnNames: columnNames, columnTypes: columnTypes, columnDerivs: columnDerivs, columnDecls: columnDecls, distinct: sel.Distinct && distinctOn == 0, distinctOn: distinctOn,
 		limit: planLimit, offset: planOffset, group: group,
 	}
 	if sel.ParenJoin {
@@ -1816,7 +1816,7 @@ type joinGroupLayout struct {
 // omitted (a USING/NATURAL copy superseded by a merge), so each inner relation's columns are all
 // present, and records where each inner label's columns landed. Every star output is a bare column,
 // or a virtual generated column's expansion.
-func joinGroupOutputs(s *scope, projections *[]*rExpr, names *[]string, types *[]resolvedType, derivs *[]deriv, typmods *[]typmod) (*joinGroupLayout, error) {
+func joinGroupOutputs(s *scope, projections *[]*rExpr, names *[]string, types *[]resolvedType, derivs *[]deriv, typmods *[]outputDecl) (*joinGroupLayout, error) {
 	// The flat column behind each star output, in output order. A virtual generated column's output is
 	// its expansion, not a bare column (generated-columns.md §5.1), so the star order says which.
 	flats := slices.Clone(s.star)
@@ -1859,7 +1859,7 @@ func joinGroupOutputs(s *scope, projections *[]*rExpr, names *[]string, types *[
 		*names = append(*names, c.Name)
 		*types = append(*types, resolvedTypeOfCol(c.Type, s.catalog.readSnap()))
 		*derivs = append(*derivs, catColumnDeriv(c))
-		*typmods = append(*typmods, columnTypmod(c))
+		*typmods = append(*typmods, columnDecl(c))
 	}
 	for _, idx := range flats {
 		c := s.columnAt(idx)

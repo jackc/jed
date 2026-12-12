@@ -93,7 +93,7 @@ impl Parser {
             let next = self.peek_at(1).clone();
             let mut named = is_ident(&next)
                 && !(matches!(&t, Token::Word(w) if multi_word_type_start(w, self.peek_keyword_at(1))));
-            if matches!(&next, Token::Word(w) if w == "default") {
+            if matches!(&next, Token::Word(w) if w == "default" || w == "array") {
                 named = false;
             }
             if named {

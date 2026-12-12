@@ -124,7 +124,7 @@ func (p *parser) parseFuncParam(withDefault bool) (funcParamDecl, error) {
 	if t := p.peek(); isIdentKind(t.Kind) && p.pos+1 < len(p.tokens) {
 		next := p.tokens[p.pos+1]
 		named := isIdentKind(next.Kind) && !(t.Kind == tokWord && multiWordTypeStart(t.Word, p.peekKeywordAt(1)))
-		if next.Kind == tokWord && next.Word == "default" {
+		if next.Kind == tokWord && (next.Word == "default" || next.Word == "array") {
 			named = false
 		}
 		if named {

@@ -22,7 +22,9 @@ func main() {
 	ctx := context.Background()
 	mustExec(db, "CREATE DOMAIN person_name AS text CHECK (VALUE <> '')")
 	mustExec(db, "CREATE TABLE person (id i32 PRIMARY KEY, name person_name NOT NULL)")
-	mustExec(db, "INSERT INTO person VALUES (1, 'Ada'), (2, 'Grace')")
+	// Check the imported names against the domain as the JSON rows are read.
+	mustExec(db, `INSERT INTO person SELECT * FROM jsonb_to_recordset(
+		'[{"id":1,"name":"Ada"},{"id":2,"name":"Grace"}]') AS p(id i32, name person_name)`)
 
 	// Query returns a row cursor; Exec is for statements that produce no rows.
 	rows, err := db.Query(ctx, "SELECT name FROM person ORDER BY id")

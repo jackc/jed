@@ -1874,6 +1874,7 @@ pub(crate) enum RExpr {
 #[derive(Clone)]
 pub(crate) enum SubqueryKind {
     Scalar,
+    Array,
     Exists,
     In,
     /// `lhs op ANY/ALL(SELECT …)` — the quantified-subquery form (array-functions.md §11.6). `lhs`

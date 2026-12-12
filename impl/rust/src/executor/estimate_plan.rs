@@ -588,9 +588,7 @@ impl Engine {
                 return snap.sequences_sorted().len().min(MAX_ESTIMATE as usize) as i64;
             }
             SrfKind::JedTypes => {
-                return snap
-                    .composite_types_sorted()
-                    .len()
+                return (snap.types.len() + snap.enums.len() + snap.domains.len())
                     .min(MAX_ESTIMATE as usize) as i64;
             }
             SrfKind::JedViews | SrfKind::JedMatviews => {
@@ -749,6 +747,7 @@ impl Engine {
         }
         if let Some(srf) = &rel.srf {
             let rows = match srf.kind {
+                SrfKind::Scalar => 1,
                 SrfKind::GenerateSeries => Self::estimate_generate_series_rows(srf),
                 kind if kind.is_catalog() => self.estimate_catalog_rows(srf),
                 _ => DEFAULT_SRF_ROWS,

@@ -586,7 +586,7 @@ impl Engine {
                     plan.column_names().to_vec(),
                     plan.column_types().to_vec(),
                     plan.column_derivs().to_vec(),
-                    plan.column_typmods().to_vec(),
+                    plan.column_decls().to_vec(),
                 ),
             );
             Ok(metas)
@@ -692,7 +692,7 @@ impl Engine {
 
 /// A view's output names, types, collation derivations, and typmods (the `Engine::view_columns`
 /// value).
-pub(crate) type ViewColumnsMeta = (Vec<String>, Vec<ResolvedType>, Vec<Deriv>, Vec<Typmod>);
+pub(crate) type ViewColumnsMeta = (Vec<String>, Vec<ResolvedType>, Vec<Deriv>, Vec<OutputDecl>);
 
 /// Resolve a reference to column `col` of the layered relation `rel` found `level` scopes out
 /// (views.md §15.2): an updatable column is the base column itself; a read-only one is its select

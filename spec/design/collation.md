@@ -181,7 +181,9 @@ SELECT 'ä' < 'z' COLLATE "de"                      -- per-expression collation 
     `name`'s collation); a cast from a non-text type derives none. A cast to `varchar(n)` (a length
     coercion — a node of its own in PostgreSQL) combines its operand like a function, so it turns a
     conflicted column (below) into no collation, where a plain `::text` leaves it conflicted. A cast
-    to any non-text type derives none.
+    to a collated domain (including an array of domains) takes the domain's declared or inherited
+    collation implicitly unless the operand has explicit derivation. A domain without a declared
+    or inherited collation follows its base. A cast to a non-collatable type derives none.
   - **`CASE`, `COALESCE`, `GREATEST`/`LEAST`, `NULLIF`** combine their **result** inputs: every
     `THEN` and the `ELSE` of a `CASE` (never the simple-`CASE` operand or a `WHEN` condition —
     PostgreSQL's `CaseExpr` rule), and every argument of the others (both operands of `NULLIF`,

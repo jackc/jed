@@ -16,7 +16,7 @@ import {
   type QueryPlan,
   type ResolvedType,
   queryPlanColumnDerivs,
-  queryPlanColumnTypmods,
+  queryPlanColumnDecls,
 } from "./executor.ts";
 import { TYPMOD_NONE } from "./resolve.ts";
 import { rtCollatable, rtName, typeFromResolved } from "./scope.ts";
@@ -38,7 +38,7 @@ export function ctasColumns(
 ): Column[] {
   const types = plan.columnTypes;
   const derivs = queryPlanColumnDerivs(plan);
-  const typmods = queryPlanColumnTypmods(plan);
+  const typmods = queryPlanColumnDecls(plan);
   const renames = cta.columnNames ?? [];
   const names = plan.columnNames.map((n, i) => renames[i] ?? n);
   // A text column whose collation could not be derived (two different implicit collations met in a
@@ -86,6 +86,7 @@ export function ctasColumns(
     return {
       name: names[i]!,
       type: ty,
+      domain: typmods[i]!.domain ?? null,
       decimal: typmod.decimal,
       varcharLen: typmod.varcharLen,
       temporal: typmod.temporal,

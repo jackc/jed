@@ -32,13 +32,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 
 - [x] **Scalar string functions.** → [string-functions.md](spec/design/string-functions.md)
   - [ ] _follow-on:_ full-Unicode `initcap` word classification and non-ASCII titlecasing.
-- [x] **`f(*)` and column-definition lists match PG.** → [aggregates.md §5](spec/design/aggregates.md)
-  - [ ] _follow-on:_ error codes that still differ from PG (unrelated to `*`): a window function
-    without `OVER` (`lag()`, `ntile()`, `first_value()`) is 42809 in jed and 42883 in PG.
-    `lower('a') OVER ()` and `count(*) WITHIN GROUP (ORDER BY a)` are 42883 in jed and 42809
-    in PG. Pin the corrected codes in the corpus.
-  - [ ] _follow-on:_ `FROM f()` (an empty argument list) fails to parse (42601), and a scalar
-    function in `FROM` (`FROM lower('a')`) is unsupported (42883); PG accepts both.
 - [ ] **Literal and cast follow-ons after PG-typed integer literals** (builtin-registration.md §8
   items 16–17). Each differs from PostgreSQL and was outside those decisions:
   - integer widths stay interchangeable in an `unnest(record[])` column-definition list
@@ -54,9 +47,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 
 ## The type system (§4)
 
-- [x] **Array element typmods.** → [array.md §13](spec/design/array.md)
-  - [ ] _follow-on:_ the `T[n]`, `T ARRAY` and `T ARRAY[n]` type spellings (`42601` today,
-    [array.md §1](spec/design/array.md)) and the `ARRAY(subquery)` constructor.
 - [x] **Exact `decimal`.** → [decimal.md](spec/design/decimal.md)
   - [ ] _follow-on:_ base plus offsets (region kinds 1 and 6) for the 16-byte `numeric(p,s)` slot of
     format v61, which is always a plain region today: the offset measure and the in-place region
@@ -82,10 +72,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     so there is no PostgreSQL behavior to follow.
 - [x] **Composite types.** → [composite.md](spec/design/composite.md)
   - [ ] _follow-on:_ an array-of-composite field as a key, and a composite foreign key (`0A000`).
-  - [ ] _follow-on:_ comparing an anonymous record with a composite of dissimilar field types:
-    `ROW(2.0, 'x') = ANY(pts)` over a `(x i32, tag text)` array returns false where PostgreSQL raises
-    `42804` (*cannot compare dissimilar column types*), and an integer field of another width is
-    accepted where PostgreSQL rejects it ([composite.md](spec/design/composite.md)).
   - [ ] _follow-on:_ `DROP TYPE` / `DROP DOMAIN … CASCADE` dropping what uses the type — a column or
     composite field of it, and a default, constraint, index, or generated column whose stored
     expression names it, as PostgreSQL does (`0A000` today — [composite.md §7](spec/design/composite.md)).
@@ -93,24 +79,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ `ALTER TYPE … RENAME VALUE` — needs every persisted expression text that names
     the old label (defaults, checks, predicates, view bodies, generated columns) rewritten first
     ([enum.md §1.1](spec/design/enum.md)).
-  - [ ] _follow-on:_ adapt a bare string literal to an enum inside a row constructor
-    (`(m, n) = ('ok', 'sad')`, `42883` today — [enum.md §8](spec/design/enum.md)).
 - [x] **Domains.** → [domain.md](spec/design/domain.md)
-  - [ ] _follow-on:_ keep the domain of a `CREATE TABLE … AS` / view output column that is a bare
-    domain-typed column or a domain cast, so the new table's column keeps the constraints (it takes
-    the base type today — [domain.md §8](spec/design/domain.md)).
-  - [ ] _follow-on:_ domains in column-definition lists (`JSON_TABLE`, `json[b]_to_record`,
-    `AS x(a d)`) and `json[b]_populate_record` into a composite with domain-typed fields (`0A000`
-    today — [domain.md §4](spec/design/domain.md)).
-  - [ ] _follow-on:_ a cast to a collated domain derives the domain's collation, as PostgreSQL's
-    `CoerceToDomain` does ([domain.md §8](spec/design/domain.md)).
   - [ ] _follow-on:_ `ALTER DOMAIN … RENAME TO` while a view or stored expression names the domain —
     rewrite those texts instead of refusing (`0A000` today, only while one names the domain as a
     type — [domain.md §5](spec/design/domain.md)).
   - [ ] _follow-on:_ an array of a domain whose base is an array (`0A000` today), with nested-array
     domains ([domain.md §2](spec/design/domain.md)).
-  - [ ] _follow-on:_ `jed_types` rows for domains and enums, with their `kind`
-    ([introspection.md §5.3](spec/design/introspection.md)).
 
 ---
 

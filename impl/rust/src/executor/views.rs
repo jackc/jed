@@ -437,7 +437,7 @@ impl Engine {
                     plan.column_names().to_vec(),
                     plan.column_types().to_vec(),
                     plan.column_derivs().to_vec(),
-                    plan.column_typmods().to_vec(),
+                    plan.column_decls().to_vec(),
                 )
             });
     }
@@ -462,8 +462,8 @@ impl Engine {
         Ok(plan
             .column_types()
             .iter()
-            .zip(plan.column_typmods())
-            .map(|(t, tm)| view_column_type_text(t, *tm))
+            .zip(plan.column_decls())
+            .map(|(t, tm)| view_column_type_text(t, tm))
             .collect())
     }
 
@@ -478,7 +478,7 @@ impl Engine {
             column_types: types.clone(),
             column_names: names.clone(),
             column_derivs: derivs.clone(),
-            column_typmods: typmods.clone(),
+            column_decls: typmods.clone(),
         }))
     }
 
@@ -696,7 +696,7 @@ impl Engine {
         let body_names = plan.column_names().to_vec();
         let body_types = plan.column_types().to_vec();
         let body_derivs = plan.column_derivs().to_vec();
-        let body_typmods = plan.column_typmods().to_vec();
+        let body_typmods = plan.column_decls().to_vec();
         let columns = view_output_names(&body_names, cv.columns.as_deref())?;
         // A view column cannot be an anonymous record (or an array of one) — 42P16, as for a
         // CREATE TABLE … AS column (composite.md §1).
@@ -889,7 +889,7 @@ impl Engine {
         names: &[String],
         types: &[ResolvedType],
         derivs: &[Deriv],
-        typmods: &[Typmod],
+        typmods: &[OutputDecl],
     ) -> Result<()> {
         let invalid = |msg: String| EngineError::new(SqlState::InvalidTableDefinition, msg);
         if names.len() < old.columns.len() {
@@ -905,7 +905,7 @@ impl Engine {
                 (
                     plan.column_types().to_vec(),
                     plan.column_derivs().to_vec(),
-                    plan.column_typmods().to_vec(),
+                    plan.column_decls().to_vec(),
                 )
             });
         for (i, old_name) in old.columns.iter().enumerate() {
@@ -919,8 +919,8 @@ impl Engine {
                 continue;
             };
             let (was, is) = (
-                view_column_type_text(&old_types[i], old_typmods[i]),
-                view_column_type_text(&types[i], typmods[i]),
+                view_column_type_text(&old_types[i], &old_typmods[i]),
+                view_column_type_text(&types[i], &typmods[i]),
             );
             if old_types[i] != types[i] || was != is {
                 return Err(invalid(format!(
@@ -1284,9 +1284,13 @@ impl Engine {
 /// The type text of a view output column (introspection.md §5, views.md §1.2): the result type with
 /// the typmod the column keeps applied at a scalar leaf (`varchar(3)`, `decimal(5,2)`, the element
 /// of `decimal(5,2)[]` — array.md §13), and an untyped NULL as `text`.
-pub(crate) fn view_column_type_text(t: &ResolvedType, tm: Typmod) -> String {
+pub(crate) fn view_column_type_text(t: &ResolvedType, decl: &OutputDecl) -> String {
+    if let Some(domain) = &decl.domain {
+        return domain.type_text();
+    }
+    let tm = decl.typmod;
     if let ResolvedType::Array(elem) = t {
-        return format!("{}[]", view_column_type_text(elem, tm));
+        return format!("{}[]", view_column_type_text(elem, decl));
     }
     if let Some(temporal) = tm.temporal
         && (t.is_timestamptz() || t.is_timestamp() || t.is_interval())

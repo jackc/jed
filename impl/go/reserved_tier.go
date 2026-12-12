@@ -469,12 +469,20 @@ func (a *aggregateDesc) kernelAt(t resolvedType) *aggregateKernel {
 	panic("BUG: catalog aggregate " + a.Name + " has no kernel at " + rtName(t))
 }
 
-// kernelAt is the window kernel of row w's call form of arity args.
-func (w *windowDesc) kernelAt(args int) *windowKernel {
+// findKernel is the window kernel of row w's call form of arity args, if it exists.
+func (w *windowDesc) findKernel(args int) *windowKernel {
 	for i := range w.kernels {
 		if w.kernels[i].arity == args {
 			return &w.kernels[i]
 		}
+	}
+	return nil
+}
+
+// kernelAt is the window kernel of a call whose arity has already been checked.
+func (w *windowDesc) kernelAt(args int) *windowKernel {
+	if wk := w.findKernel(args); wk != nil {
+		return wk
 	}
 	panic("BUG: catalog window function " + w.Name + " has no kernel of its call form")
 }

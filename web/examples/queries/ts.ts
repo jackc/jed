@@ -14,6 +14,12 @@ try {
   const row = await db.get('SELECT balance FROM account WHERE id = $1', 1);
   console.log(`balance = ${row?.balance}`);
 
+  // Collect one ordered column as an array and read its SQL text form.
+  const ids = await db.get(
+    'SELECT ARRAY(SELECT id FROM account WHERE balance > 0 ORDER BY id)::text AS ids'
+  );
+  console.log(`positive balances: ${ids?.ids}`);
+
   // Preparation lives in the worker. get/all/run accept native JS parameters;
   // query accepts typed Value[] and yields typed rows through async iteration.
   const stmt = await db.prepare('SELECT id, name FROM account ORDER BY id');

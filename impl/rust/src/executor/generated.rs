@@ -76,6 +76,7 @@ fn expr_children(e: &Expr) -> Vec<&Expr> {
         | Expr::TypedLiteral { .. }
         | Expr::Param(..)
         | Expr::ScalarSubquery(..)
+        | Expr::ArraySubquery(..)
         | Expr::Exists(..) => Vec::new(),
         Expr::Row(items, _) | Expr::Array(items, _) | Expr::Coalesce(items, _) => {
             items.iter().collect()
@@ -175,6 +176,7 @@ fn index_expr_has_subquery_shallow(e: &Expr) -> bool {
     matches!(
         e,
         Expr::ScalarSubquery(_, _)
+            | Expr::ArraySubquery(_, _)
             | Expr::Exists(_, _)
             | Expr::InSubquery { .. }
             | Expr::QuantifiedSubquery { .. }

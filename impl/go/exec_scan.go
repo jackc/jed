@@ -2334,6 +2334,16 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		var rows []storedRow
 		var err error
 		switch rel.srf.kind {
+		case srfScalar:
+			v, err := rel.srf.args[0].eval(nil, env, meter)
+			if err != nil {
+				return nil, err
+			}
+			if err := meter.Step(); err != nil {
+				return nil, err
+			}
+			meter.Charge(costs.GeneratedRow)
+			rows = []storedRow{{v}}
 		case srfGenerateSeries:
 			return db.generateSeriesRows(rel.srf, env, meter, mask)
 		case srfUnnest:

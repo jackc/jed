@@ -48,6 +48,14 @@ func main() {
 	}
 	fmt.Printf("balance = %d\n", balance)
 
+	// Collect one ordered column as an array and read its SQL text form.
+	const positive = "SELECT ARRAY(SELECT id FROM account WHERE balance > 0 ORDER BY id)::text AS ids"
+	var ids string
+	if err := db.QueryRow(ctx, positive).Scan(&ids); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("positive balances: %s\n", ids)
+
 	// Query + the MapRows iterator (Go 1.23+) maps each row to a struct by column name and ranges
 	// them; the cursor closes on loop exit, and a stream error surfaces as the loop's err.
 	rows, err := db.Query(ctx, "SELECT id, name FROM account ORDER BY id")

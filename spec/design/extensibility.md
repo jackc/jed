@@ -823,8 +823,8 @@ A host may register an **aggregate**: PostgreSQL's `CREATE AGGREGATE`, registere
 unless declared otherwise. It is called wherever a built-in aggregate may be: a plain or grouped
 query, grouping sets, `HAVING`, `FILTER`, `DISTINCT`, an in-aggregate `ORDER BY`, and `OVER` (a
 window aggregate). With `WITHIN GROUP`, the ordering keys count as additional arguments.
-A matching plain host aggregate raises `42809`. A missing aggregate overload raises `42883`
-(§4.2.11).
+A matching plain host aggregate or scalar raises `42809`. If no overload matches, the call
+raises `42883` (§4.2.11).
 
 **What it declares.**
 

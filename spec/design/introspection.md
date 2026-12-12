@@ -316,7 +316,8 @@ body**, exactly as a reference to the view would plan it. The `type` text is the
 query over the view produces, rendered by the same rules as above with two consequences of being a
 *result* type:
 
-- **The typmods the body keeps.** The `type` text carries the typmod the column's output keeps
+- **The domain and typmod the body keeps.** A bare domain column or domain cast reads as the
+  domain's name, including an element domain's `[]`. Otherwise `type` includes the output's typmod
   ([create-table-as.md](create-table-as.md) §2, PostgreSQL's `exprTypmod`): a bare reference to a
   `varchar(10)` column reads as `varchar(10)` and to a `decimal(8,2)` one as `decimal(8,2)`, through
   any chain of views, while an expression over them (`price * 2`) has none (`decimal`). This is the
@@ -489,7 +490,7 @@ jed_sequences(
 
 jed_types(
   name  text NOT NULL,                -- the type name as created
-  kind  text NOT NULL                 -- 'composite' (the only user-definable type kind today)
+  kind  text NOT NULL                 -- 'composite', 'domain', or 'enum'
 )
 
 jed_type_fields(
@@ -527,10 +528,9 @@ Owned temp sequences (temp-tables.md §8) live in the session temp domain, so
 
 **`jed_types` lists user-defined types only.** Built-in types are the spec (`spec/types/`), not
 catalog facts, and arrays/ranges are structural (no catalog object — array.md §3, ranges.md §3), so
-none is a row — the §5 user-objects-only rule. Today every row has `kind = 'composite'`; the column
-holds the door open for a future user-definable kind (an enum, a domain) to arrive as a new value,
-not a new relation. `CREATE TYPE` is persistent DDL, so `temp.jed_types` resolves but is always
-empty.
+none is a row — the §5 user-objects-only rule. Composites, domains and enums share a name
+space and a single name ordering. Only composites contribute rows to `jed_type_fields`.
+`CREATE TYPE` and `CREATE DOMAIN` are persistent DDL, so `temp.jed_types` resolves but is always empty.
 
 **Fields are their own relation, mirroring `jed_tables` / `jed_columns`.** A composite field has
 the same shape as a table column (name, ordinal, typmod-bearing type, NOT NULL), so

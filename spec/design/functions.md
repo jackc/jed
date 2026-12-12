@@ -573,6 +573,12 @@ among themselves, it never compares two families, the one divergence from the op
 SRF `arg_families` slot, interpreted by the hand-written resolver exactly as for the array
 functions).
 
+**Scalar calls in FROM.** A scalar call such as `lower('A')` or `pi()` resolves as an ordinary
+expression and supplies a single column of its result type and collation. The executor evaluates the
+call once per invocation (per left row when correlated), then charges one `generated_row` and admits
+one row to the relation buffer even for a NULL result. The same rule covers a host scalar function.
+Column names and implicit lateral references follow [grammar.md §35](grammar.md).
+
 **`generate_series` (FROM-clause only, integer and numeric).** The first SRF is a row source in the
 `FROM` clause ([grammar.md](grammar.md) §35): `generate_series(start, stop)` and
 `generate_series(start, stop, step)` over the integer family. It resolves to a **synthetic
@@ -662,10 +668,9 @@ built-in window function is ([window.md](window.md)); in `FROM` or without `OVER
 aggregated)` definition — are called as the built-in ordered-set aggregates are, `name(direct…)
 WITHIN GROUP (ORDER BY aggregated…)` ([aggregates.md §13](aggregates.md)). The call resolves on its
 direct arguments and keys as one argument list, PostgreSQL's rule; without `WITHIN GROUP` it is
-`42809`, as is `WITHIN GROUP` on a host or database plain aggregate whose arguments match, and
-`OVER` is `0A000`. A built-in ordered-set name (`mode`) may be overloaded by one; a built-in plain
-aggregate called with `WITHIN GROUP` stays `42883` (PostgreSQL's `42809` when the combined list
-matches, e.g. `count(*) WITHIN GROUP (ORDER BY x)` — a divergence these resolvers predate).
+`42809`, and `OVER` on an ordered-set aggregate is `0A000`. A host may overload a built-in ordered-set
+name (`mode`). If the combined list matches a plain aggregate or scalar function, `WITHIN GROUP`
+gives `42809`. A missing overload gives `42883` ([aggregates.md §5](aggregates.md)).
 
 **Output column names (PostgreSQL's `chooseScalarFunctionAlias`).** A one-column SRF's column is
 named by catalog data, the same in every core: `column` is the name with no table alias, and

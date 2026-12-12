@@ -1655,6 +1655,12 @@ func (db *engine) runInitPlan(e *rExpr, params []Value, ctes cteCtx) (int64, err
 			val = subqueryRowValue(r.rows[0], e.rowValued)
 		}
 		slot.scalar = valueToRExpr(val)
+	case sqArray:
+		val, err := arraySubquery(e.subPlan, r.rows)
+		if err != nil {
+			return 0, err
+		}
+		slot.scalar = valueToRExpr(val)
 	case sqExists:
 		slot.exists = (len(r.rows) > 0) != e.negated
 	case sqQuantified:

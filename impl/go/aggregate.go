@@ -1111,6 +1111,25 @@ func (a *acc) finalize(m *costMeter) (Value, error) {
 	}
 }
 
+// arraySubquery uses array_agg's shape checks and stacking, with an empty array for zero rows.
+func arraySubquery(plan *queryPlan, rows [][]Value) (Value, error) {
+	nested := plan.columnTypes()[0].kind == rtArray
+	elems := make([]Value, len(rows))
+	var shape acc
+	for i, row := range rows {
+		elems[i] = row[0]
+		if nested {
+			if err := shape.checkArrayAggInput(elems[i]); err != nil {
+				return Value{}, err
+			}
+		}
+	}
+	if nested && len(elems) != 0 {
+		return buildNestedArray(elems)
+	}
+	return ArrayValue(elems), nil
+}
+
 // finalizeArrayAgg builds array_agg's result from a non-empty group's inputs (aggregates.md §23): a
 // 1-D array of the inputs, or — over array inputs, whose shapes the fold has already matched — the
 // inputs stacked into one more dimension (lower bound 1).

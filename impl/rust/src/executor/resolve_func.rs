@@ -2073,7 +2073,7 @@ pub(crate) type Projections = (
     Vec<String>,
     Vec<ResolvedType>,
     Vec<Deriv>,
-    Vec<Typmod>,
+    Vec<OutputDecl>,
 );
 
 /// Resolve `SELECT` items against the FROM scope into evaluable projections (any result type
@@ -2116,7 +2116,7 @@ pub(crate) fn resolve_projections(
                     names.push(c.name.clone());
                     types.push(resolved_type_of_col(&c.ty, scope.catalog));
                     derivs.push(cat_column_deriv(c));
-                    typmods.push(Typmod::of_column(c));
+                    typmods.push(OutputDecl::of_column(c));
                     scope.trace_flat(idx);
                 }
                 // A written `*` in a view body is frozen into its expansion (views.md §5).
@@ -2165,7 +2165,7 @@ pub(crate) fn resolve_projections(
                     names.push(c.name.clone());
                     types.push(resolved_type_of_col(&c.ty, scope.catalog));
                     derivs.push(cat_column_deriv(c));
-                    typmods.push(Typmod::of_column(c));
+                    typmods.push(OutputDecl::of_column(c));
                 }
             }
             Ok((nodes, names, types, derivs, typmods))
@@ -2238,7 +2238,7 @@ pub(crate) fn resolve_projections(
                         names.push(c.name.clone());
                         types.push(resolved_type_of_col(&c.ty, scope.catalog));
                         derivs.push(cat_column_deriv(c));
-                        typmods.push(Typmod::of_column(c));
+                        typmods.push(OutputDecl::of_column(c));
                         scope.trace_flat(slots[i]);
                     }
                     // A written `rel.*` in a view body is frozen into `"rel" . "col"` references
@@ -2264,8 +2264,8 @@ pub(crate) fn resolve_projections(
                 if let Expr::FieldStar { base } = &it.expr {
                     let (_, base_ty) = resolve(scope, base, None, agg, params)?;
                     // Each field keeps its declared typmod (PostgreSQL's FieldSelect).
-                    let field_typmods: Vec<Typmod> = composite_of_expr(scope, base)
-                        .map(|def| def.fields.iter().map(Typmod::of_field).collect())
+                    let field_typmods: Vec<OutputDecl> = composite_of_expr(scope, base)
+                        .map(|def| def.fields.iter().map(OutputDecl::of_field).collect())
                         .unwrap_or_default();
                     let fields = match base_ty {
                         ResolvedType::Composite(c) => c.fields,
@@ -2288,7 +2288,7 @@ pub(crate) fn resolve_projections(
                         names.push(fname);
                         types.push(fty);
                         derivs.push(Deriv::None);
-                        typmods.push(field_typmods.get(i).copied().unwrap_or_default());
+                        typmods.push(field_typmods.get(i).cloned().unwrap_or_default());
                     }
                     continue;
                 }
@@ -2306,7 +2306,7 @@ pub(crate) fn resolve_projections(
                     Deriv::None
                 };
                 derivs.push(d);
-                typmods.push(derive_typmod(scope, &it.expr));
+                typmods.push(derive_output_decl(scope, &it.expr));
                 nodes.push(node);
                 types.push(ty);
             }
@@ -2326,7 +2326,7 @@ fn push_layer_columns(
     names: &mut Vec<String>,
     types: &mut Vec<ResolvedType>,
     derivs: &mut Vec<Deriv>,
-    typmods: &mut Vec<Typmod>,
+    typmods: &mut Vec<OutputDecl>,
 ) -> Result<()> {
     let layer = scope.rels[rel].layer.expect("a layered relation");
     for (col, c) in layer.columns.iter().enumerate() {
@@ -2336,7 +2336,7 @@ fn push_layer_columns(
         names.push(c.name.clone());
         types.push(ty);
         derivs.push(cat_column_deriv(c));
-        typmods.push(Typmod::of_column(c));
+        typmods.push(OutputDecl::of_column(c));
     }
     Ok(())
 }
@@ -3744,6 +3744,7 @@ fn render_explain_value(value: &Value) -> String {
 fn explain_subquery(kind: SubqueryKind, lhs: Option<&RExpr>, negated: bool) -> String {
     match kind {
         SubqueryKind::Scalar => "scalar(<subquery>)".to_string(),
+        SubqueryKind::Array => "array(<subquery>)".to_string(),
         SubqueryKind::Exists => format!("{}exists(<subquery>)", if negated { "not " } else { "" }),
         SubqueryKind::In => format!(
             "{} {}in (<subquery>)",
@@ -4745,7 +4746,9 @@ pub(crate) fn expr_calls_seq_mutator(e: &Expr) -> bool {
         Expr::GreatestLeast { args, .. } | Expr::NullIf { args, .. } => {
             args.iter().any(expr_calls_seq_mutator)
         }
-        Expr::ScalarSubquery(q, _) | Expr::Exists(q, _) => query_calls_seq_mutator(q),
+        Expr::ScalarSubquery(q, _) | Expr::ArraySubquery(q, _) | Expr::Exists(q, _) => {
+            query_calls_seq_mutator(q)
+        }
         Expr::InSubquery { lhs, query, .. } | Expr::QuantifiedSubquery { lhs, query, .. } => {
             expr_calls_seq_mutator(lhs) || query_calls_seq_mutator(query)
         }
@@ -5308,7 +5311,9 @@ pub(crate) fn collect_expr_privs(e: &Expr, req: &mut PrivReq, locals: &HashSet<S
                 collect_expr_privs(a, req, locals);
             }
         }
-        Expr::ScalarSubquery(q, _) | Expr::Exists(q, _) => collect_query_privs(q, req, locals),
+        Expr::ScalarSubquery(q, _) | Expr::ArraySubquery(q, _) | Expr::Exists(q, _) => {
+            collect_query_privs(q, req, locals)
+        }
         Expr::InSubquery { lhs, query, .. } | Expr::QuantifiedSubquery { lhs, query, .. } => {
             collect_expr_privs(lhs, req, locals);
             collect_query_privs(query, req, locals);
@@ -5327,7 +5332,7 @@ pub(crate) fn collect_expr_privs(e: &Expr, req: &mut PrivReq, locals: &HashSet<S
 pub(crate) fn expr_reads_columns(e: &Expr) -> bool {
     match e {
         Expr::Column(_, _) | Expr::QualifiedColumn { .. } => true,
-        Expr::ScalarSubquery(_, _) | Expr::Exists(_, _) => true,
+        Expr::ScalarSubquery(_, _) | Expr::ArraySubquery(_, _) | Expr::Exists(_, _) => true,
         Expr::Literal(_, _) | Expr::TypedLiteral { .. } | Expr::Param(_, _) => false,
         Expr::Row(es, _) | Expr::Array(es, _) => es.iter().any(expr_reads_columns),
         Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => expr_reads_columns(base),
@@ -6882,7 +6887,9 @@ fn locate_node_error(err: EngineError, e: &Expr) -> EngineError {
         Expr::FuncCall { pos, .. }
             if matches!(
                 err.state,
-                SqlState::UndefinedFunction | SqlState::AmbiguousFunction
+                SqlState::UndefinedFunction
+                    | SqlState::AmbiguousFunction
+                    | SqlState::WrongObjectType
             ) =>
         {
             *pos
@@ -7103,10 +7110,31 @@ fn resolve_special_call(
     ) {
         return Some(r);
     }
-    // WITHIN GROUP on a non-ordered-set function (an ordinary aggregate or a scalar function)
-    // is 42883 — PG models it as a missing overload (`sum(numeric, numeric) does not exist`).
-    if within_group.is_some() {
-        return Some(Err(no_agg_overload(name)));
+    // A matching scalar overload on the combined list rejects WITHIN GROUP (aggregates.md §5).
+    if let Some(keys) = within_group {
+        let mut combined = args.clone();
+        combined.extend(keys.iter().map(agg_sort_key_expr));
+        return Some(
+            resolve_func_call(
+                scope,
+                name,
+                &combined,
+                None,
+                false,
+                false,
+                None,
+                None,
+                false,
+                &mut AggCtx::Forbidden,
+                params,
+            )
+            .and_then(|_| {
+                Err(EngineError::new(
+                    SqlState::WrongObjectType,
+                    format!("WITHIN GROUP specified, but {name} is not an aggregate function"),
+                ))
+            }),
+        );
     }
     // An `OVER name` the desugar pass did not reach (window.md §5.3) sits where a window
     // function cannot run (WHERE, HAVING, GROUP BY, a JOIN ON, …) — 42P20, PostgreSQL's
@@ -7365,13 +7393,23 @@ fn resolve_node(
             if let Some(r) = resolve_special_call(scope, e, agg, params) {
                 return r;
             }
-            // A window-only function (row_number/…) or a host window function used WITHOUT OVER is
-            // 42809 (PG's wrong_object_type, not the windowing_error 42P20 it uses for a window in
-            // WHERE — window.md §7, oracle-verified).
-            if reserved_of(scope).is_window_only_name(name)
-                || host_registry(scope).has_window_function(name)
-            {
+            // Lookup precedes the missing OVER check (window.md §7). A hypothetical-set
+            // name with arguments needs WITHIN GROUP instead (also 42809).
+            if host_registry(scope).has_window_function(name) {
                 return Err(window_requires_over(name));
+            }
+            if let Some(row) = reserved_of(scope).window_rows(name).first() {
+                return Err(
+                    if !is_hypothetical_set_name(name)
+                        && reserved_of(scope)
+                            .find_window_kernel(row, args.len())
+                            .is_none()
+                    {
+                        no_func_overload(name)
+                    } else {
+                        window_requires_over(name)
+                    },
+                );
             }
             let names = arg_names.as_deref().map(Vec::as_slice);
             let (mut r, t) = resolve_func_call(
@@ -7537,7 +7575,7 @@ fn resolve_node(
         // `plan_subquery` rejects a non-SELECT context and a `$N` inside (both 0A000). The fold
         // pass folds an uncorrelated one to a constant; a correlated one (an OuterColumn in its
         // plan) is re-executed per outer row by the evaluator.
-        Expr::ScalarSubquery(inner, _) => outline(|| {
+        Expr::ScalarSubquery(inner, _) | Expr::ArraySubquery(inner, _) => outline(|| {
             let plan = plan_subquery(scope, inner, agg, params)?;
             if plan.column_types().len() != 1 {
                 return Err(EngineError::new(
@@ -7545,17 +7583,30 @@ fn resolve_node(
                     "subquery must return only one column",
                 ));
             }
-            let out_type = plan.column_types()[0].clone();
+            let mut out_type = plan.column_types()[0].clone();
+            let kind = if matches!(e, Expr::ArraySubquery(..)) {
+                // ARRAY stacks array inputs, preserving the element type. An untyped NULL
+                // takes text as it does for ARRAY[NULL] (array.md §1).
+                if !matches!(out_type, ResolvedType::Array(_)) {
+                    if out_type == ResolvedType::Null {
+                        out_type = ResolvedType::Text;
+                    }
+                    out_type = ResolvedType::Array(Box::new(out_type));
+                }
+                SubqueryKind::Array
+            } else {
+                SubqueryKind::Scalar
+            };
             note_subquery_deriv(
                 scope,
                 inner,
                 &plan.column_derivs()[0],
-                plan.column_typmods()[0],
+                plan.column_decls()[0].typmod,
             );
             Ok((
                 RExpr::Subquery {
                     plan: Box::new(plan),
-                    kind: SubqueryKind::Scalar,
+                    kind,
                     lhs: None,
                     negated: false,
                     row_valued: false,
@@ -8191,7 +8242,9 @@ fn resolve_node(
             // (a literal adapts to its sibling; a text literal stays text), then require
             // the operands be comparable (both integer-ish or both text-ish; a mixed pair
             // is 42804). The result is always a definite boolean (functions.md §3).
-            let (rl, lt, rr, rt) = resolve_operator_operands(scope, lhs, rhs, agg, params)?;
+            let mut ops = resolve_operator_operands(scope, lhs, rhs, agg, params)?;
+            prepare_row_comparison(scope, lhs, rhs, &mut ops, params)?;
+            let (rl, lt, rr, rt) = ops;
             // Different host types are reconciled by an implicit cast, as for `=` (host-types.md
             // §5.2).
             let (rl, lt, rr, rt) = reconcile_host_comparison(scope, rl, lt, rr, rt, params);
@@ -8889,6 +8942,24 @@ pub(crate) fn derive_collation(scope: &Scope, e: &Expr) -> Result<Deriv> {
             combine_derivs(scope, args)?
         }
         _ if scope.storage_collation => Deriv::None,
+        // CoerceToDomain supplies an implicit collation unless the operand is explicit.
+        Expr::Cast {
+            inner, type_name, ..
+        } if is_domain_cast_target(scope, type_name) => {
+            let Ok(Some(er)) = scope.catalog.read_snap().erase_decl(type_name, &None) else {
+                return Ok(Deriv::None);
+            };
+            if !cast_target_collatable(&er.type_name) {
+                return Ok(Deriv::None);
+            }
+            let d = derive_collation(scope, inner)?;
+            match er.collation {
+                Some(name) if !matches!(d, Deriv::Explicit(..)) => {
+                    Deriv::Implicit(name, e.location())
+                }
+                _ => d,
+            }
+        }
         // A cast to text / text[] keeps its operand's derivation (a non-collatable operand derives
         // none); a `varchar(n)` length coercion is a node of its own (PostgreSQL), so it combines
         // like a function and a conflicted operand yields.
@@ -8897,16 +8968,7 @@ pub(crate) fn derive_collation(scope: &Scope, e: &Expr) -> Result<Deriv> {
             type_name,
             type_mod,
             ..
-        } if cast_target_collatable(type_name)
-            || is_domain_cast_target(scope, type_name)
-                && scope
-                    .catalog
-                    .read_snap()
-                    .erase_decl(type_name, &None)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|er| cast_target_collatable(&er.type_name)) =>
-        {
+        } if cast_target_collatable(type_name) => {
             let d = derive_collation(scope, inner)?;
             if type_mod.is_some() {
                 combine_deriv(Deriv::None, d)?
@@ -8957,7 +9019,7 @@ pub(crate) fn derive_collation(scope: &Scope, e: &Expr) -> Result<Deriv> {
         },
         // A scalar subquery: its output column's collation, recorded when `resolve` planned it,
         // located at that column's expression (error-fields.md §10.2).
-        Expr::ScalarSubquery(q, _) => {
+        Expr::ScalarSubquery(q, _) | Expr::ArraySubquery(q, _) => {
             let key: *const QueryExpr = q.as_ref();
             let d = scope
                 .subquery_derivs
@@ -9040,6 +9102,90 @@ impl Typmod {
             temporal: field.temporal,
             host: field.host_typmod,
         }
+    }
+}
+
+/// Declaration metadata of a projected column (create-table-as.md §2). The expression's
+/// resolved type remains the domain's erased base type.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OutputDecl {
+    pub(crate) typmod: Typmod,
+    pub(crate) domain: Option<crate::catalog::DomainUse>,
+}
+
+impl OutputDecl {
+    pub(crate) fn of_column(c: &Column) -> Self {
+        Self {
+            typmod: Typmod::of_column(c),
+            domain: c.domain.clone(),
+        }
+    }
+
+    fn of_field(f: &crate::catalog::CompositeField) -> Self {
+        Self {
+            typmod: Typmod::of_field(f),
+            domain: f.domain.clone(),
+        }
+    }
+}
+
+pub(crate) fn derive_output_decl(scope: &Scope, e: &Expr) -> OutputDecl {
+    match e {
+        Expr::Column(name, _) => scope
+            .resolve_bare(name)
+            .map(|r| OutputDecl::of_column(scope.column_of(r)))
+            .unwrap_or_default(),
+        Expr::QualifiedColumn {
+            qualifier, name, ..
+        } => scope
+            .resolve_qualified(qualifier, name)
+            .map(|r| OutputDecl::of_column(scope.column_of(r)))
+            .unwrap_or_default(),
+        Expr::FieldAccess { base, field } => composite_of_expr(scope, base)
+            .and_then(|def| def.fields.iter().find(|f| f.name == *field))
+            .map(OutputDecl::of_field)
+            .unwrap_or_default(),
+        Expr::Collate { inner, .. } => derive_output_decl(scope, inner),
+        Expr::Cast { type_name, .. } | Expr::TypedLiteral { type_name, .. }
+            if is_domain_cast_target(scope, type_name) =>
+        {
+            let base = type_name.strip_suffix("[]").unwrap_or(type_name);
+            let d = scope
+                .catalog
+                .read_snap()
+                .domain(base)
+                .expect("a domain cast");
+            OutputDecl {
+                typmod: Typmod {
+                    decimal: d.decimal,
+                    varchar_len: d.varchar_len,
+                    temporal: d.temporal,
+                    host: host_typmod_of(&d.ty),
+                },
+                domain: Some(crate::catalog::DomainUse {
+                    name: base.to_string(),
+                    element: type_name.ends_with("[]"),
+                }),
+            }
+        }
+        _ => OutputDecl {
+            typmod: derive_typmod(scope, e),
+            domain: None,
+        },
+    }
+}
+
+/// Two different domains can have the same base modifier. Keep each fact independently.
+pub(crate) fn common_output_decl(inputs: &[OutputDecl]) -> OutputDecl {
+    let Some(first) = inputs.first() else {
+        return OutputDecl::default();
+    };
+    OutputDecl {
+        typmod: common_typmod(inputs.iter().map(|t| t.typmod)),
+        domain: first
+            .domain
+            .clone()
+            .filter(|_| inputs.iter().all(|t| t.domain == first.domain)),
     }
 }
 
@@ -9130,7 +9276,7 @@ pub(crate) fn derive_typmod(scope: &Scope, e: &Expr) -> Typmod {
         // exprTypmod); an integer `a` widened to decimal has none, as integers carry none.
         Expr::NullIf { args, .. } => derive_typmod(scope, &args[0]),
         // A scalar subquery: its output column's typmod, recorded when `resolve` planned it.
-        Expr::ScalarSubquery(q, _) => {
+        Expr::ScalarSubquery(q, _) | Expr::ArraySubquery(q, _) => {
             let key: *const QueryExpr = q.as_ref();
             scope
                 .subquery_derivs

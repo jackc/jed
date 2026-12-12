@@ -162,10 +162,10 @@ func (db *engine) planCteBindings(ctes []cte, recursive bool, inherited []*cteBi
 				names = append(names, sc.names...)
 				types := append(append([]resolvedType{}, anchorPlan.columnTypes()...), sc.types...)
 				derivs := append([]deriv{}, anchorPlan.columnDerivs()...)
-				typmods := append([]typmod{}, anchorPlan.columnTypmods()...)
+				typmods := append([]outputDecl{}, anchorPlan.columnDecls()...)
 				for range sc.types {
 					derivs = append(derivs, deriv{})
-					typmods = append(typmods, typmod{})
+					typmods = append(typmods, outputDecl{})
 				}
 				table, err = cteSyntheticTableCols(lname, names, types, derivs, typmods, nil)
 				if err != nil {
@@ -1566,7 +1566,7 @@ func cteRefsTableref(tref *tableRef, visit cteRefVisitor) int {
 // (like exprHasAggregate).
 func cteRefsExpr(e exprNode, visit cteRefVisitor) int {
 	switch e.Kind {
-	case exprScalarSubquery, exprExists:
+	case exprScalarSubquery, exprArraySubquery, exprExists:
 		return cteRefsQuery(*e.Subquery, visit)
 	case exprInSubquery:
 		return cteRefsExpr(e.InSubquery.Lhs, visit) + cteRefsQuery(e.InSubquery.Query, visit)
@@ -1901,8 +1901,8 @@ func (db *engine) checkRecursiveColumnTypes(anchorAST, recursiveAST queryExpr, a
 		}
 		// The non-recursive term also fixed the column's typmod, so the overall common typmod must
 		// equal it (PostgreSQL compares type and typmod — create-table-as.md §2).
-		atMod := anchor.columnTypmods()[i]
-		overallMod := commonTypmod([]typmod{atMod, recursive.columnTypmods()[i]})
+		atMod := anchor.columnDecls()[i].typmod
+		overallMod := commonTypmod([]typmod{atMod, recursive.columnDecls()[i].typmod})
 		if !overallMod.equal(atMod) {
 			return nil, newError(DatatypeMismatch, fmt.Sprintf(
 				"recursive query %q column %d has type %s in non-recursive term but type %s overall",
@@ -1977,7 +1977,7 @@ func collationIdentity(d deriv) string {
 // column carries its body output's collation derivation (spec/design/collation.md §1 "Derived
 // relations").
 func cteSyntheticTable(name string, plan *queryPlan, rename []string) (*catTable, error) {
-	return cteSyntheticTableCols(name, plan.columnNames(), plan.columnTypes(), plan.columnDerivs(), plan.columnTypmods(), rename)
+	return cteSyntheticTableCols(name, plan.columnNames(), plan.columnTypes(), plan.columnDerivs(), plan.columnDecls(), rename)
 }
 
 // cteSyntheticTableCols is the shared core of cteSyntheticTable, over explicit body column names +
@@ -1985,7 +1985,7 @@ func cteSyntheticTable(name string, plan *queryPlan, rename []string) (*catTable
 // (whose "body output" is its RETURNING projection, not a queryPlan) builds its synthetic relation the
 // same way (spec/design/writable-cte.md §1). Each column records its body output's typmod, so a
 // reference to it keeps the typmod (spec/design/create-table-as.md §2).
-func cteSyntheticTableCols(name string, bodyNames []string, bodyTypes []resolvedType, bodyDerivs []deriv, bodyTypmods []typmod, rename []string) (*catTable, error) {
+func cteSyntheticTableCols(name string, bodyNames []string, bodyTypes []resolvedType, bodyDerivs []deriv, bodyTypmods []outputDecl, rename []string) (*catTable, error) {
 	var colNames []string
 	if rename != nil {
 		// PostgreSQL allows FEWER aliases than the body has columns — the first len(rename) columns
@@ -2021,6 +2021,7 @@ func cteSyntheticTableCols(name string, bodyNames []string, bodyTypes []resolved
 		}
 		setSyntheticCollation(&columns[i], d)
 		if bodyTypmods != nil {
+			columns[i].Domain = bodyTypmods[i].domain
 			columns[i].Decimal = bodyTypmods[i].Decimal
 			columns[i].VarcharLen = bodyTypmods[i].VarcharLen
 			columns[i].Temporal = bodyTypmods[i].Temporal
@@ -2317,9 +2318,9 @@ func (db *engine) planSetOp(so *setOp, parent *scope, ctes []*cteBinding, ptypes
 	}
 	// Each column keeps the operands' typmod when they agree (PostgreSQL's select_common_typmod,
 	// create-table-as.md §2).
-	columnTypmods := make([]typmod, len(columnTypes))
+	columnDecls := make([]outputDecl, len(columnTypes))
 	for i := range columnTypes {
-		columnTypmods[i] = commonTypmod([]typmod{lhs.columnTypmods()[i], rhs.columnTypmods()[i]})
+		columnDecls[i] = commonOutputDecl([]outputDecl{lhs.columnDecls()[i], rhs.columnDecls()[i]})
 	}
 
 	order := make([]orderSlot, 0, len(so.OrderBy))
@@ -2354,7 +2355,7 @@ func (db *engine) planSetOp(so *setOp, parent *scope, ctes []*cteBinding, ptypes
 	}
 	return &setOpPlan{
 		op: so.Op, all: so.All, lhs: lhs, rhs: rhs,
-		columnNames: columnNames, columnTypes: columnTypes, columnDerivs: columnDerivs, columnTypmods: columnTypmods,
+		columnNames: columnNames, columnTypes: columnTypes, columnDerivs: columnDerivs, columnDecls: columnDecls,
 		order: order, limit: limit, offset: offset, lhsConvert: lhsConvert, rhsConvert: rhsConvert,
 	}, nil
 }
@@ -2675,7 +2676,7 @@ func (db *engine) planValues(rows [][]*exprNode, parent *scope, ctes []*cteBindi
 	// Per column: each row's collation derivation, combined after the loop (collation.md §1).
 	colDerivs := make([][]deriv, arity)
 	// Per column: each row's typmod, combined after the loop (create-table-as.md §2).
-	colTypmods := make([][]typmod, arity)
+	colTypmods := make([][]outputDecl, arity)
 	// Every value resolves first, then each column's types unify in row order (PostgreSQL's
 	// transformValuesClause).
 	cellTypes := make([][]resolvedType, len(rows))
@@ -2698,7 +2699,7 @@ func (db *engine) planValues(rows [][]*exprNode, parent *scope, ctes []*cteBindi
 				return nil, err
 			}
 			colDerivs[ci] = append(colDerivs[ci], d)
-			colTypmods[ci] = append(colTypmods[ci], deriveTypmod(s, *val))
+			colTypmods[ci] = append(colTypmods[ci], deriveOutputDecl(s, *val))
 			resolvedRow[ci] = node
 			cellTypes[ri][ci] = ty
 		}
@@ -2776,11 +2777,11 @@ func (db *engine) planValues(rows [][]*exprNode, parent *scope, ctes []*cteBindi
 		}
 		colDerivsOut[ci] = d
 	}
-	colTypmodsOut := make([]typmod, arity)
+	colTypmodsOut := make([]outputDecl, arity)
 	for ci := range colTypmodsOut {
-		colTypmodsOut[ci] = commonTypmod(colTypmods[ci])
+		colTypmodsOut[ci] = commonOutputDecl(colTypmods[ci])
 	}
-	return &valuesPlan{rows: resolvedRows, columnTypes: colTypes, columnNames: colNames, columnDerivs: colDerivsOut, columnTypmods: colTypmodsOut}, nil
+	return &valuesPlan{rows: resolvedRows, columnTypes: colTypes, columnNames: colNames, columnDerivs: colDerivsOut, columnDecls: colTypmodsOut}, nil
 }
 
 // execValuesPlan executes a resolved VALUES-body relation (spec/design/grammar.md §42): evaluate

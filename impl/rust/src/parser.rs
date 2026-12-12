@@ -2120,17 +2120,27 @@ impl Parser {
         })
     }
 
-    /// Consume a trailing array type suffix `[]` (spec/design/array.md §1) after a type name (and
-    /// its optional typmod). Returns whether the type is an array. Multiple `[][]` collapse to one
-    /// array level — multidimensionality is a value property, not array-of-array (§2), so the type
-    /// is dimension-agnostic. Only the empty-bracket form `[]` is accepted this slice (a size like
-    /// `[3]` is deferred).
+    /// Array type suffixes (array.md §1). Shape belongs to the value. The SQL-standard
+    /// `ARRAY` form allows at most one size and requires it if brackets are present.
     fn consume_array_brackets(&mut self) -> Result<bool> {
-        let mut is_array = false;
+        let standard = self.peek_keyword() == Some("array");
+        if standard {
+            self.bump();
+        }
+        let mut is_array = standard;
         while matches!(self.peek(), Token::LBracket) {
-            self.bump(); // [
+            self.bump();
+            if standard || !matches!(self.peek(), Token::RBracket) {
+                if !matches!(self.peek(), Token::Int(n) if *n <= i32::MAX as u64) {
+                    return Err(syntax("expected an integer array bound".to_string()));
+                }
+                self.bump();
+            }
             self.expect(&Token::RBracket)?;
             is_array = true;
+            if standard {
+                break;
+            }
         }
         Ok(is_array)
     }
@@ -5290,36 +5300,26 @@ impl Parser {
         } else {
             None
         };
-        // A `(` right after the name = a set-returning function call (no `DISTINCT`; `name(*)`
+        // A `(` right after the name = a table function call (no `DISTINCT`; `name(*)`
         // parses, as PostgreSQL's does, and is the resolver's 42883 or 42809).
         // An argument may be named (`name => value`, grammar.md §17); `arg_names` is `None` when
         // every argument is positional.
         let mut arg_names = None;
         let mut star = false;
-        let args = if matches!(self.peek(), Token::LParen)
-            && matches!(self.peek_at(1), Token::Star)
-            && matches!(self.peek_at(2), Token::RParen)
-        {
-            if db.is_some() {
-                return Err(syntax(
-                    "a database-qualified name cannot be a function call",
-                ));
-            }
-            self.bump(); // (
-            self.bump(); // *
-            self.bump(); // )
-            star = true;
-            Some(Vec::new())
-        } else if matches!(self.peek(), Token::LParen) {
+        let args = if matches!(self.peek(), Token::LParen) {
             if db.is_some() {
                 return Err(syntax(
                     "a database-qualified name cannot be a function call",
                 ));
             }
             self.bump();
+            if matches!(self.peek(), Token::Star) && matches!(self.peek_at(1), Token::RParen) {
+                self.bump();
+                star = true;
+            }
             let mut a = Vec::new();
             let mut names: Vec<Option<String>> = Vec::new();
-            loop {
+            while !a.is_empty() || !matches!(self.peek(), Token::RParen) {
                 let argname = if is_ident(self.peek()) && matches!(self.peek_at(1), Token::FatArrow)
                 {
                     let nm = self.expect_identifier()?;
@@ -5696,15 +5696,9 @@ impl Parser {
             self.expect_keyword("ordinality")?;
             return Ok(JtColumn::Ordinality { name });
         }
-        // `name type …` — parse the type name + optional `[]`.
+        // `name type …` — preserve any array suffix for both column kinds.
         let type_name = bpchar_name(self.expect_type_name()?);
-        let array = if matches!(self.peek(), Token::LBracket) {
-            self.bump();
-            self.expect(&Token::RBracket)?;
-            true
-        } else {
-            false
-        };
+        let array = self.consume_array_brackets()?;
         // `EXISTS` column.
         if self.peek_keyword().as_deref() == Some("exists") {
             self.bump();
@@ -5713,6 +5707,7 @@ impl Parser {
             return Ok(JtColumn::Exists {
                 name,
                 type_name,
+                array,
                 path,
                 on_error,
             });
@@ -7597,20 +7592,23 @@ impl Parser {
                 Ok(e)
             });
         }
-        // `EXISTS ( SELECT ... )` — the existence predicate (grammar.md §26). Recognized only when
-        // an open-paren + a query start (`SELECT`, or a nested `WITH` — cte.md §7) follows, so
-        // `exists` stays usable as a column / function name.
-        if self.peek_keyword().as_deref() == Some("exists")
+        // EXISTS and ARRAY share the query lookahead, leaving ordinary names alone (§26).
+        if matches!(self.peek_keyword(), Some("exists" | "array"))
             && matches!(self.tokens.get(self.pos + 1), Some(Token::LParen))
             && self.is_query_start_at(self.pos + 2)
         {
             return outline(|| {
                 let pos = self.here();
-                self.bump(); // EXISTS
+                let array = self.peek_keyword() == Some("array");
+                self.bump();
                 self.expect(&Token::LParen)?;
                 let q = self.parse_subquery()?;
                 self.expect(&Token::RParen)?;
-                Ok(Expr::Exists(Box::new(q), pos))
+                Ok(if array {
+                    Expr::ArraySubquery(Box::new(q), pos)
+                } else {
+                    Expr::Exists(Box::new(q), pos)
+                })
             });
         }
         if self.peek_keyword().as_deref() == Some("cast") {
@@ -7707,9 +7705,7 @@ impl Parser {
                 Ok(Expr::Row(fields, pos))
             });
         }
-        // `ARRAY[e1, e2, …]` array constructor (spec/design/array.md §1). Recognized only when
-        // `ARRAY` is immediately followed by `[`, so `array` stays usable as an identifier
-        // otherwise. `ARRAY[]` is the empty array.
+        // `ARRAY[e1, e2, …]` list constructor. `ARRAY[]` is the empty array (array.md §1).
         if self.peek_keyword().as_deref() == Some("array")
             && matches!(self.peek_at(1), Token::LBracket)
         {

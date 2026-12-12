@@ -1444,7 +1444,7 @@ func discardSafe(e *rExpr) bool {
 			return false
 		}
 		switch e.subKind {
-		case sqScalar, sqExists:
+		case sqScalar, sqArray, sqExists:
 			return true
 		case sqIn:
 			return !e.elemExact && !e.elemPromoted && e.lhs != nil && discardSafe(e.lhs)

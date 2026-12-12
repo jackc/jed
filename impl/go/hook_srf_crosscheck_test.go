@@ -269,7 +269,7 @@ func crossCheckSetCall(sess *Session, tbl *catTable, name string, fc *funcCallEx
 			}
 			return srfCrossCheckResult{}
 		}
-		table, plan, err := sess.engine.resolveSRF(name, args, fc.ArgNames, alias, defs, singleScope(sess.engine, tbl), nil, params)
+		table, plan, err := sess.engine.resolveSRF(name, 0, args, fc.ArgNames, alias, defs, singleScope(sess.engine, tbl), nil, params)
 		if err != nil {
 			return srfCrossCheckResult{err: errString(err)}
 		}

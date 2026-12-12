@@ -2366,18 +2366,29 @@ func (p *parser) parseColumnDef(tableName string, checks *[]checkDef, uniques *[
 	}
 }
 
-// consumeArrayBrackets consumes a trailing array type suffix `[]` (spec/design/array.md §1) after a
-// type name (and its optional typmod). Returns whether the type is an array. Multiple `[][]`
-// collapse to one array level — multidimensionality is a value property, not array-of-array (§2).
-// Only the empty-bracket form `[]` is accepted this slice.
+// consumeArrayBrackets reads the array type suffix (array.md §1). Shape belongs to the value.
+// The SQL-standard ARRAY form allows at most one size and requires it if brackets are present.
 func (p *parser) consumeArrayBrackets() (bool, error) {
-	isArray := false
+	standard := p.peekKeyword() == "array"
+	if standard {
+		p.advance()
+	}
+	isArray := standard
 	for p.peek().Kind == tokLBracket {
-		p.advance() // '['
+		p.advance()
+		if standard || p.peek().Kind != tokRBracket {
+			if n := p.peek(); n.Kind != tokInt || n.Int > math.MaxInt32 {
+				return false, newError(SyntaxError, "expected an integer array bound")
+			}
+			p.advance()
+		}
 		if err := p.expect(tokRBracket); err != nil {
 			return false, err
 		}
 		isArray = true
+		if standard {
+			break
+		}
 	}
 	return isArray, nil
 }
@@ -5915,7 +5926,7 @@ func (p *parser) parseTableRef() (tableRef, error) {
 			p.advance()
 			star = true
 		}
-		for !star {
+		for len(args) != 0 || p.peek().Kind != tokRParen {
 			var argName *string
 			if isIdentKind(p.peek().Kind) && p.peekKindAt(1) == tokFatArrow {
 				nm, err := p.expectIdentifier()
@@ -6178,19 +6189,15 @@ func (p *parser) parseJtColumn() (jtColumn, error) {
 		}
 		return &jtColumnOrdinality{Name: name}, nil
 	}
-	// `name type …` — parse the type name + optional `[]`.
+	// `name type …` — preserve any array suffix for both column kinds.
 	typeName, err := p.expectTypeName()
 	if err != nil {
 		return nil, err
 	}
 	typeName = bpcharName(typeName)
-	array := false
-	if p.peek().Kind == tokLBracket {
-		p.advance()
-		if err := p.expect(tokRBracket); err != nil {
-			return nil, err
-		}
-		array = true
+	array, err := p.consumeArrayBrackets()
+	if err != nil {
+		return nil, err
 	}
 	// `EXISTS` column.
 	if p.peekKeyword() == "exists" {
@@ -6203,7 +6210,7 @@ func (p *parser) parseJtColumn() (jtColumn, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &jtColumnExists{Name: name, TypeName: typeName, Path: path, OnError: onError}, nil
+		return &jtColumnExists{Name: name, TypeName: typeName, Array: array, Path: path, OnError: onError}, nil
 	}
 	// A regular column.
 	p.skipFormatJSON()
@@ -8304,12 +8311,14 @@ func (p *parser) parsePrimary() (exprNode, error) {
 		}
 		return e, nil
 	}
-	// `EXISTS ( SELECT ... )` — the existence predicate (grammar.md §26). Recognized only when an
-	// open-paren + a query start (`SELECT`, or a nested `WITH` — cte.md §7) follows, so `exists`
-	// stays usable as a column / function name.
-	if p.peekKeyword() == "exists" && p.peekKindAt(1) == tokLParen && p.isQueryStartAtOffset(2) {
-		existsPos := p.here()
-		p.advance() // EXISTS
+	// EXISTS and ARRAY share the query lookahead, leaving ordinary names alone (§26).
+	if kw := p.peekKeyword(); (kw == "exists" || kw == "array") && p.peekKindAt(1) == tokLParen && p.isQueryStartAtOffset(2) {
+		pos := p.here()
+		kind := exprExists
+		if kw == "array" {
+			kind = exprArraySubquery
+		}
+		p.advance()
 		if err := p.expect(tokLParen); err != nil {
 			return exprNode{}, err
 		}
@@ -8320,7 +8329,7 @@ func (p *parser) parsePrimary() (exprNode, error) {
 		if err := p.expect(tokRParen); err != nil {
 			return exprNode{}, err
 		}
-		return exprNode{Kind: exprExists, Subquery: &q, Pos: existsPos}, nil
+		return exprNode{Kind: kind, Subquery: &q, Pos: pos}, nil
 	}
 	// `ROW(e1, e2, …)` composite constructor (spec/design/composite.md §1). Recognized when ROW is
 	// immediately followed by `(`, so `row` stays usable as a column / function name otherwise. The
@@ -8353,8 +8362,7 @@ func (p *parser) parsePrimary() (exprNode, error) {
 		}
 		return exprNode{Kind: exprRow, RowItems: items, Pos: rowPos}, nil
 	}
-	// `ARRAY[e1, e2, …]` array constructor (spec/design/array.md §1). Recognized when ARRAY is
-	// immediately followed by `[`, so `array` stays usable as an identifier otherwise.
+	// ARRAY[e1, e2, …] list constructor (array.md §1).
 	if p.peekKeyword() == "array" && p.peekKindAt(1) == tokLBracket {
 		arrayPos := p.here()
 		p.advance() // ARRAY

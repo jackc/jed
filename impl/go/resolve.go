@@ -1550,13 +1550,13 @@ func resolvedTypeOfCol(ty dataType, snap *snapshot) resolvedType {
 // `*` expands across ALL relations in FROM order, each relation's columns in catalog order (§15).
 // expandLayerColumns expands a layered relation's `*` (a write through a view, views.md §15.2): each
 // of the view's columns, by name, resolved through the layer.
-func expandLayerColumns(s *scope, rel int, ag *aggCtx) ([]*rExpr, []string, []resolvedType, []deriv, []typmod, error) {
+func expandLayerColumns(s *scope, rel int, ag *aggCtx) ([]*rExpr, []string, []resolvedType, []deriv, []outputDecl, error) {
 	layer := s.rels[rel].layer
 	var ps []*rExpr
 	var names []string
 	var types []resolvedType
 	var derivs []deriv
-	var typmods []typmod
+	var typmods []outputDecl
 	for col := range layer.columns {
 		c := &layer.columns[col]
 		node, ty, err := resolveColumnRef(s, ag, resolved{layered: true, rel: rel, col: col}, c.Name)
@@ -1567,12 +1567,12 @@ func expandLayerColumns(s *scope, rel int, ag *aggCtx) ([]*rExpr, []string, []re
 		names = append(names, c.Name)
 		types = append(types, ty)
 		derivs = append(derivs, catColumnDeriv(c))
-		typmods = append(typmods, columnTypmod(c))
+		typmods = append(typmods, columnDecl(c))
 	}
 	return ps, names, types, derivs, typmods, nil
 }
 
-func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTypes) ([]*rExpr, []string, []resolvedType, []deriv, []typmod, error) {
+func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTypes) ([]*rExpr, []string, []resolvedType, []deriv, []outputDecl, error) {
 	if items.All {
 		// `*` with nothing to expand — a FROM-less SELECT — is PostgreSQL's exact error
 		// (grammar.md §34). Qualifier-only rels don't count: they are RETURNING's old/new
@@ -1591,7 +1591,7 @@ func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTy
 		var names []string
 		var types []resolvedType
 		var derivs []deriv
-		var typmods []typmod
+		var typmods []outputDecl
 		// A write through a view returns the view's columns (views.md §15.2).
 		for ri, r := range s.rels {
 			if r.layer != nil && !r.qualifierOnly {
@@ -1640,7 +1640,7 @@ func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTy
 			names = append(names, c.Name)
 			types = append(types, resolvedTypeOfCol(c.Type, s.catalog.readSnap()))
 			derivs = append(derivs, catColumnDeriv(c))
-			typmods = append(typmods, columnTypmod(c))
+			typmods = append(typmods, columnDecl(c))
 			s.traceFlat(idx)
 		}
 		// A written `*` in a view body is frozen into its expansion (views.md §5).
@@ -1658,7 +1658,7 @@ func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTy
 	names := make([]string, 0, len(items.Items))
 	types := make([]resolvedType, 0, len(items.Items))
 	derivs := make([]deriv, 0, len(items.Items))
-	typmods := make([]typmod, 0, len(items.Items))
+	typmods := make([]outputDecl, 0, len(items.Items))
 	for _, it := range items.Items {
 		// `t.*` expands the FROM relation labeled Qualifier into one output column per column, in
 		// catalog order (grammar.md §15) — like bare `*` but for one named relation and mixable with
@@ -1723,7 +1723,7 @@ func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTy
 				names = append(names, table.Columns[i].Name)
 				types = append(types, resolvedTypeOfCol(table.Columns[i].Type, s.catalog.readSnap()))
 				derivs = append(derivs, catColumnDeriv(&table.Columns[i]))
-				typmods = append(typmods, columnTypmod(&table.Columns[i]))
+				typmods = append(typmods, columnDecl(&table.Columns[i]))
 				s.traceFlat(slots[i])
 			}
 			// A written `rel.*` in a view body is frozen into `"rel" . "col"` references (views.md §5).
@@ -1752,10 +1752,10 @@ func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTy
 				))
 			}
 			// Each field keeps its declared typmod (PostgreSQL's FieldSelect).
-			var fieldTypmods []typmod
+			var fieldTypmods []outputDecl
 			if def := compositeOfExpr(s, *it.Expr.Base); def != nil {
 				for j := range def.Fields {
-					fieldTypmods = append(fieldTypmods, fieldTypmod(&def.Fields[j]))
+					fieldTypmods = append(fieldTypmods, fieldDecl(&def.Fields[j]))
 				}
 			}
 			for i, f := range baseTy.comp.fields {
@@ -1763,7 +1763,7 @@ func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTy
 				names = append(names, f.name)
 				types = append(types, f.ty)
 				derivs = append(derivs, deriv{})
-				tm := typmod{}
+				tm := outputDecl{}
 				if i < len(fieldTypmods) {
 					tm = fieldTypmods[i]
 				}
@@ -1786,7 +1786,7 @@ func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTy
 			}
 		}
 		derivs = append(derivs, d)
-		typmods = append(typmods, deriveTypmod(s, it.Expr))
+		typmods = append(typmods, deriveOutputDecl(s, it.Expr))
 		if it.Alias != nil {
 			names = append(names, *it.Alias)
 		} else {
@@ -2648,7 +2648,7 @@ func locateNodeError(err error, e exprNode) error {
 	operatorHint := ""
 	switch e.Kind {
 	case exprFuncCall:
-		if ee.State == UndefinedFunction || ee.State == AmbiguousFunction {
+		if ee.State == UndefinedFunction || ee.State == AmbiguousFunction || ee.State == WrongObjectType {
 			pos = e.Pos
 		}
 	case exprBinary:
@@ -2721,7 +2721,7 @@ func isUnknownLiteral(e exprNode) bool {
 func exprLocation(e exprNode) srcPos {
 	switch e.Kind {
 	case exprColumn, exprQualifiedColumn, exprLiteral, exprTypedLiteral, exprUnary, exprCase, exprFuncCall,
-		exprParam, exprRow, exprArray, exprCoalesce, exprGreatestLeast, exprExtract, exprScalarSubquery,
+		exprParam, exprRow, exprArray, exprCoalesce, exprGreatestLeast, exprExtract, exprScalarSubquery, exprArraySubquery,
 		exprExists, exprJsonCtor, exprJsonExists, exprJsonValue, exprJsonQuery:
 		return e.Pos
 	case exprCast:
@@ -3243,13 +3243,20 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// A host ordered-set aggregate's name, or WITHIN GROUP on a host aggregate's name
 		// (extensibility.md §4.2.11): PostgreSQL's ordered-set call rules, OVER and a missing WITHIN
 		// GROUP included.
-		if reg.isOrderedSetAggregate(fc.Name) || (fc.WithinGroup != nil && reg.isHostAggregateCall(fc)) {
+		if reg.isOrderedSetAggregate(fc.Name) || (fc.WithinGroup != nil && (reservedOf(s).isAggregateName(fc.Name) || reg.isHostAggregateCall(fc))) {
 			return resolveHostOrderedSet(s, fc, ag, params)
 		}
-		// WITHIN GROUP on a non-ordered-set function (an ordinary aggregate or a scalar function) is
-		// 42883 — PG models it as a missing overload (`sum(numeric, numeric) does not exist`).
-		if e.FuncCall.WithinGroup != nil {
-			return nil, resolvedType{}, noAggOverload(e.FuncCall.Name)
+		// A matching scalar overload on the combined list rejects WITHIN GROUP (aggregates.md §5).
+		if fc.WithinGroup != nil {
+			call := &funcCallExpr{Name: fc.Name, Args: append([]*exprNode(nil), fc.Args...)}
+			for i := range fc.WithinGroup {
+				key := aggSortKeyExpr(&fc.WithinGroup[i])
+				call.Args = append(call.Args, &key)
+			}
+			if _, _, err := resolveFuncCall(s, call, &aggCtx{}, params); err != nil {
+				return nil, resolvedType{}, err
+			}
+			return nil, resolvedType{}, newError(WrongObjectType, "WITHIN GROUP specified, but "+fc.Name+" is not an aggregate function")
 		}
 		// An `OVER name` the desugar pass did not reach (window.md §5.3) sits where a window function
 		// cannot run (WHERE, HAVING, GROUP BY, a JOIN ON, …) — 42P20, PostgreSQL's context check, which
@@ -3289,10 +3296,15 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			}
 			return resolveWindowCall(s, e.FuncCall, e.FuncCall.Filter, ag, params)
 		}
-		// A window-only function (row_number/…) used WITHOUT OVER is 42809 (PG's wrong_object_type,
-		// not the windowing_error 42P20 it uses for a window in WHERE — window.md §7, oracle-verified).
-		if reservedOf(s).isWindowOnlyName(e.FuncCall.Name) || hostRegistryOf(s).hasWindowFunction(e.FuncCall.Name) {
-			return nil, resolvedType{}, windowRequiresOver(e.FuncCall.Name)
+		// Lookup precedes the missing OVER check (window.md §7).
+		if reg.hasWindowFunction(fc.Name) {
+			return nil, resolvedType{}, windowRequiresOver(fc.Name)
+		}
+		if rows := reservedOf(s).windowRows(fc.Name); len(rows) != 0 {
+			if !isHypotheticalSetName(fc.Name) && rows[0].findKernel(len(fc.Args)) == nil {
+				return nil, resolvedType{}, noFuncOverload(fc.Name)
+			}
+			return nil, resolvedType{}, windowRequiresOver(fc.Name)
 		}
 		r, t, err := resolveFuncCall(s, e.FuncCall, ag, params)
 		if err == nil {
@@ -3420,7 +3432,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		node, rt, err := coerceStringLiteral(e.TypeLitText, target, typmod{}, iz)
 		params.noteInputZone(iz)
 		return node, rt, positionError(err, e.Pos)
-	case exprScalarSubquery:
+	case exprScalarSubquery, exprArraySubquery:
 		// A subquery in expression position (§26): PLANNED ONCE against the scope chain here, so
 		// its column-count / type errors fire even over an empty outer. planSubquery rejects a
 		// non-SELECT context and a $N inside (both 0A000). The fold pass folds an uncorrelated one
@@ -3433,8 +3445,20 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return nil, resolvedType{}, newError(SyntaxError, "subquery must return only one column")
 		}
 		outType := plan.columnTypes()[0]
-		noteSubqueryDeriv(s, e.Subquery, plan.columnDerivs()[0], plan.columnTypmods()[0])
-		return &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqScalar, attemptSafe: params.lastSubqueryAttemptSafe}, outType, nil
+		kind := sqScalar
+		if e.Kind == exprArraySubquery {
+			kind = sqArray
+			// ARRAY stacks array inputs and resolves an untyped NULL as text (array.md §1).
+			if outType.kind != rtArray {
+				elem := outType
+				if elem.kind == rtNull {
+					elem = resolvedType{kind: rtText}
+				}
+				outType = resolvedType{kind: rtArray, elem: &elem}
+			}
+		}
+		noteSubqueryDeriv(s, e.Subquery, plan.columnDerivs()[0], plan.columnDecls()[0].typmod)
+		return &rExpr{kind: reSubquery, subPlan: &plan, subKind: kind, attemptSafe: params.lastSubqueryAttemptSafe}, outType, nil
 	case exprExists:
 		// EXISTS ignores the select list entirely; the result is boolean, never NULL. A NOT
 		// EXISTS parses as the unary NOT wrapping this, so negated here is always false.
@@ -4119,7 +4143,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// literal adapts to its sibling; a text literal stays text), then require the
 		// operands be comparable (both integer-ish or both text-ish; a mixed pair has no
 		// operator, 42883). The result is always a definite boolean (functions.md §3).
-		rl, lt, rr, rt, err := resolveOperatorOperands(s, e.IsDistinct.Lhs, e.IsDistinct.Rhs, ag, params)
+		rl, lt, rr, rt, err := resolveComparisonOperands(s, e.IsDistinct.Lhs, e.IsDistinct.Rhs, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -4652,8 +4676,19 @@ func deriveCollation(s *scope, e exprNode) (deriv, error) {
 		// A cast to text / text[] keeps its operand's derivation (a non-collatable operand derives
 		// none); a varchar(n) length coercion is a node of its own (PostgreSQL), so it combines like a
 		// function and a conflicted operand yields.
-		if !castTargetCollatable(e.Cast.TypeName) && !domainCastCollatable(s, e.Cast.TypeName) {
-			return deriv{}, nil
+		if !castTargetCollatable(e.Cast.TypeName) {
+			if !isDomainCastTarget(s, e.Cast.TypeName) {
+				return deriv{}, nil
+			}
+			er, err := s.catalog.readSnap().eraseDecl(e.Cast.TypeName, nil)
+			if err != nil || er == nil || !castTargetCollatable(er.TypeName) {
+				return deriv{}, nil
+			}
+			d, err := deriveCollation(s, e.Cast.Inner)
+			if err != nil || !er.HasColl || d.kind == derivExplicit {
+				return d, err
+			}
+			return deriv{name: er.Collation, kind: derivImplicit, pos: e.Pos}, nil
 		}
 		d, err := deriveCollation(s, e.Cast.Inner)
 		if err != nil {
@@ -4700,7 +4735,7 @@ func deriveCollation(s *scope, e exprNode) (deriv, error) {
 		return combineDerivList(s, e.GreatestLeast)
 	case exprNullIf:
 		return combineDerivList(s, e.NullIf)
-	case exprScalarSubquery:
+	case exprScalarSubquery, exprArraySubquery:
 		// A scalar subquery: its output column's collation, recorded when resolve planned it.
 		if o, ok := s.subqueryDerivs[e.Subquery]; ok {
 			return derivAt(o.d, subqueryOutputLocation(e.Subquery)), nil
@@ -4789,6 +4824,75 @@ type typmod struct {
 	// element. A catalog column, field or domain carries it in its type (hostTypeRef.Typmod), so
 	// columnTypmod and fieldTypmod read it from there.
 	Host *int32
+}
+
+// outputDecl keeps the declaration a query column passes to a derived relation, view or CTAS
+// (create-table-as.md §2). The expression's resolved type remains the erased base type.
+type outputDecl struct {
+	typmod
+	domain *domainUse
+}
+
+func columnDecl(c *catColumn) outputDecl {
+	return outputDecl{typmod: columnTypmod(c), domain: c.Domain}
+}
+
+func fieldDecl(f *compositeField) outputDecl {
+	return outputDecl{typmod: fieldTypmod(f), domain: f.Domain}
+}
+
+func deriveOutputDecl(s *scope, e exprNode) outputDecl {
+	switch e.Kind {
+	case exprColumn:
+		if r, err := s.resolveBare(e.Column); err == nil {
+			return columnDecl(s.columnOf(r))
+		}
+	case exprQualifiedColumn:
+		if r, err := s.resolveQualified(e.Qualifier, e.Column); err == nil {
+			return columnDecl(s.columnOf(r))
+		}
+	case exprFieldAccess:
+		if def := compositeOfExpr(s, *e.Base); def != nil {
+			for i := range def.Fields {
+				if def.Fields[i].Name == e.Field {
+					return fieldDecl(&def.Fields[i])
+				}
+			}
+		}
+	case exprCollate:
+		return deriveOutputDecl(s, e.Collate.Inner)
+	case exprCast, exprTypedLiteral:
+		name := e.TypeLitName
+		if e.Kind == exprCast {
+			name = e.Cast.TypeName
+		}
+		if isDomainCastTarget(s, name) {
+			base, element := cutArraySuffix(name)
+			d := s.catalog.readSnap().domain(base)
+			return outputDecl{
+				typmod: typmod{Decimal: d.Decimal, VarcharLen: d.VarcharLen, Temporal: d.Temporal, Host: hostTypmodOf(d.Type)},
+				domain: &domainUse{Name: base, Element: element},
+			}
+		}
+	}
+	return outputDecl{typmod: deriveTypmod(s, e)}
+}
+
+// Common typmod and domain are independent: two different domains can have the same base modifier.
+func commonOutputDecl(inputs []outputDecl) outputDecl {
+	if len(inputs) == 0 {
+		return outputDecl{}
+	}
+	out := inputs[0]
+	for _, t := range inputs[1:] {
+		if !t.typmod.equal(out.typmod) {
+			out.typmod = typmod{}
+		}
+		if !sameDomainUse(t.domain, out.domain) {
+			out.domain = nil
+		}
+	}
+	return out
 }
 
 // columnTypmod is a column's declared typmod (a catalog column, or a synthetic one that recorded its
@@ -4912,7 +5016,7 @@ func deriveTypmod(s *scope, e exprNode) typmod {
 		// NULLIF returns its first argument, so it keeps that argument's typmod (PostgreSQL's
 		// exprTypmod); an integer `a` widened to decimal has none, as integers carry none.
 		return deriveTypmod(s, e.NullIf[0])
-	case exprScalarSubquery:
+	case exprScalarSubquery, exprArraySubquery:
 		// A scalar subquery: its output column's typmod, recorded when resolve planned it.
 		if o, ok := s.subqueryDerivs[e.Subquery]; ok {
 			return o.tm
@@ -5195,16 +5299,6 @@ func compositeCastDomainPlan(s *scope, typeName string, params *paramTypes) (*do
 		ty = arrayT(ty)
 	}
 	return s.catalog.domainPlanFor(ty, nil, params)
-}
-
-// domainCastCollatable reports whether a cast target names a domain whose erased base is text /
-// text[] — a domain cast derives its collation like a cast to that base (domain.md §8).
-func domainCastCollatable(s *scope, name string) bool {
-	if !isDomainCastTarget(s, name) {
-		return false
-	}
-	er, err := s.catalog.readSnap().eraseDecl(name, nil)
-	return err == nil && er != nil && castTargetCollatable(er.TypeName)
 }
 
 func castTargetCollatable(name string) bool {
@@ -5574,7 +5668,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			rt = ty
 			rl, lt, rr, rt = floatOperands(rl, lt, rr, rt)
 		} else {
-			rl, lt, rr, rt, err = resolveOperatorOperands(s, b.Lhs, b.Rhs, ag, params)
+			rl, lt, rr, rt, err = resolveComparisonOperands(s, b.Lhs, b.Rhs, ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}

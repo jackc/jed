@@ -61,11 +61,12 @@ SELECT * FROM t WHERE xs = ARRAY[40, 50]
   array-of-array; §2). An unknown element type is `42704`.
 - **Type-name spellings.** The canonical spelling is **`T[]`** (the element's canonical name +
   `[]`). `T[][]` (a multidim declaration — same type) normalizes to it, as in PostgreSQL.
-  PostgreSQL's other spellings, whose size decorations are documentation-only — `T[n]` and the
-  SQL-standard `T ARRAY` / `T ARRAY[n]` — are not parsed yet (`42601`; a follow-on in TODO.md). The resolved
+  Each bracket pair can contain an unsigned integer through 2147483647, as in `T[2][][3]`.
+  The SQL-standard spellings `T ARRAY` and `T ARRAY[n]` allow at most one size and require
+  the number if brackets are present. All sizes are documentation only. The resolved
   type always **renders** and reports (`# types:`) as `T[]` regardless of any value's
   dimensionality — one canonical name per type (determinism, [types.md §2](types.md)).
-- **Two constructors, both PG.** `ARRAY[e1, e2, …]` (the expression constructor — elements are
+- **Expression constructor and text literal.** `ARRAY[e1, e2, …]` (the expression constructor — elements are
   arbitrary expressions, unified to one element type by the rule every common-type site uses,
   `COALESCE`'s included ([types.md §4](types.md)): integers promote to the widest, an integer beside a
   `decimal` gives `decimal` (`ARRAY[1, 1.5]` is a `decimal[]`, each integer converted scale-0), `f32`
@@ -77,6 +78,14 @@ SELECT * FROM t WHERE xs = ARRAY[40, 50]
   `42846` *ARRAY could not convert type text[] to i64[]*) and the `'{…}'` text literal coerced by a
   named type (`'{1,2,3}'::i32[]`, `i32[] '{1,2,3}'`). `ARRAY[]::i32[]` is the empty array;
   `'{}'` is the empty array (zero elements, `ndim = 0` — §4).
+- **Subquery constructor.** `ARRAY(query_expr)` takes exactly one column (`42601` otherwise),
+  keeps its element type, typmod and collation, and collects its rows in query order, including
+  duplicates and SQL NULLs. Specify `ORDER BY` inside the query to fix the order. Zero rows give
+  the typed empty array `{}`. Scalar elements get a one-based dimension. Array inputs stack
+  under one new one-based outer dimension, following [aggregates.md §23](aggregates.md)
+  including its checks for NULL (`22004`), empty or mismatched shapes and lower bounds (`2202E`),
+  and a seventh dimension (`54000`). The ordinary subquery rules apply to correlation, first
+  use, cost and the memory charged for the inner rows ([grammar.md §26](grammar.md)).
 - **Subscripting** `a[i]` reads the *i*-th element, **1-based**, returning the element type;
   an out-of-bounds or NULL subscript yields **NULL**, never an error (PG; §6).
 - **NULL at three levels, all distinct** (PG): a **NULL array** (the whole value is SQL-NULL), an

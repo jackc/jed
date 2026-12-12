@@ -89,6 +89,11 @@ DROP DOMAIN [IF EXISTS] posint [, …] [CASCADE | RESTRICT]
 - **`COLLATE`** is allowed only on a collatable base (`text`, `varchar`, `text[]`, or a domain over
   one) — else `42804` *collations are not supported by type i32* — and names a known collation
   (`42704`). A domain without `COLLATE` over a domain inherits the base domain's collation.
+  A cast to a collated domain takes that collation implicitly, including for a domain over
+  an array or an array of domains. An explicit `COLLATE` on the operand prevails.
+  Without a domain collation the cast follows its base type ([collation.md §1](collation.md)).
+- **Introspection.** `jed_types` lists a domain with kind `domain`. `jed_columns.type` and
+  `jed_type_fields.type` render the declared name (`posint`, `posint[]`).
 - A domain is usable wherever a type name is: a column, a composite field, an array element
   (`posint[]`), a cast target (`'5'::posint`, `CAST(x AS posint)`), a typed literal (`posint '5'`),
   a parameter cast (`$1::posint`), and another domain's base. Like composite and enum types, a domain
@@ -116,11 +121,11 @@ result types are therefore the base type's, with no new code — a domain column
 bytes are byte-identical to a base column's. The only new runtime work is the **domain check** (§3)
 at the assignment sites (§4).
 
-Observable consequences, each a deliberate divergence (§8): a `CREATE TABLE … AS` or view output
-column computed from a domain value has the base type (PostgreSQL keeps the domain for a bare column
-reference or domain cast); a host sees a domain column's base type; and a domain over an enum
-compares with that enum (`'ok'::dm < 'sad'::mood`), where PostgreSQL's polymorphic enum operators
-reject the pair.
+An output column carries its declaration separately from the expression type. A bare column
+(including a star expansion) or a domain cast keeps its domain use through a derived table, CTE,
+view or `CREATE TABLE … AS` ([create-table-as.md](create-table-as.md) §2). A host sees the base type.
+A domain over an enum compares with that enum (`'ok'::dm < 'sad'::mood`), where PostgreSQL's
+polymorphic enum operators reject the pair.
 
 ## 3. The domain check
 
@@ -187,14 +192,19 @@ fields) is free. A cast to a domain is one more expression node — `cast(x as d
    value-level assignment site, so a domain-typed expression is checked even outside any table.
 7. **Composite fields and array elements** are checked as part of the value they belong to (§3), at
    whichever of 1–6 builds that value.
+8. **Record columns** declared with a domain in a function's column-definition list, including
+   `json[b]_to_record[set]`, and domain fields of `json[b]_populate_record[set]` check each
+   assignment in field order. A missing member with no base field assigns NULL, even when the domain
+   has a default. A missing member that keeps an existing base field makes no assignment.
+   `JSON_TABLE` checks a regular or `EXISTS` column at the level where it is evaluated. The SQL/JSON
+   behavior clauses and the NULLs supplied by a nested outer join follow
+   [json-table.md](json-table.md) §§2–3.
 
 A domain cast is **immutable** when its base cast and every check expression are, so it may appear
 in an index expression or a generated column (PostgreSQL allows both).
 
 `IDENTITY` on a domain column is `22023` *identity column type must be smallint, integer, or
-bigint*, as in PostgreSQL. A column-definition list (`JSON_TABLE`, `json[b]_to_record`, a function in
-`FROM … AS x(a d)`) naming a domain, and `json[b]_populate_record[set]` into a composite with
-domain-typed fields, are `0A000` (a follow-on, as for enums).
+bigint*, as in PostgreSQL.
 
 ## 5. `ALTER DOMAIN`
 
@@ -288,9 +298,12 @@ Full byte layout in [../fileformat/format.md](../fileformat/format.md); the shap
 Recorded in [../conformance/oracle_overrides.toml](../conformance/oracle_overrides.toml) where the
 corpus exercises them:
 
-1. **Erasure** (§2): a `CREATE TABLE … AS` / view column computed from a domain has the base type,
-   so the new table's column carries no domain constraint; a host sees the base type; a domain over an
-   enum compares with the enum.
+1. **Erasure** (§2). A host sees the base type and a domain over an enum compares with the enum.
+   Expressions outside the output rules of [create-table-as.md](create-table-as.md) §2 use the
+   base type even where PostgreSQL can infer a common domain. A materialized view uses the base type
+   because its stored table cannot carry constraints ([materialized-views.md](materialized-views.md)
+   §5). A domain in an anonymous-record `unnest` list accepts a matching base field and checks
+   the value ([composite.md](composite.md) §13).
 2. **A same-domain value re-checks** — a cast `x::d` or an assignment `SET a = a` where the value is
    already a `d`: PostgreSQL adds no domain coercion when the expression's type is already the
    domain. Observable only on a value stored before a `NOT VALID` constraint.
@@ -302,23 +315,14 @@ corpus exercises them:
 6. **No `NOTICE`** for `DROP CONSTRAINT IF EXISTS` / `DROP DOMAIN IF EXISTS` of a missing name.
 7. **Host functions** in a domain check must declare a component identity (`42P17`, §1); PostgreSQL
    has no counterpart.
-8. **A cast to a domain with a collation** keeps its operand's collation derivation; PostgreSQL's
-   `CoerceToDomain` carries the domain's collation (implicit). A column of the domain does take the
-   domain's collation (§1).
 
 ## 9. Follow-ons
 
-- `CREATE TABLE … AS` / views keeping the domain of a bare domain-typed column (§8.1).
-- Domains in column-definition lists and `json[b]_populate_record` (§4).
-- A cast to a collated domain deriving the domain's collation (§8.8).
 - `RENAME TO` rewriting the stored expressions and view bodies that name the domain (§5).
 - `DROP … CASCADE` dropping the defaults, constraints, indexes, and columns whose stored expressions
   name the domain (§6), shared with every user-defined type ([composite.md](composite.md) §7).
 - An array of a domain whose base is an array (§2), with nested arrays. (One whose base carries a
   type modifier landed with array element typmods, [array.md](array.md) §13.)
-- `jed_types` rows for domains (and enums), with a `kind`; today `jed_columns.type` and
-  `jed_type_fields.type` render a domain-typed column or field by the domain's name (`posint`,
-  `posint[]`).
 
 ## 10. Errors
 

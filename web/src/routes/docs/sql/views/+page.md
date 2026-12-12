@@ -246,7 +246,8 @@ order. It may add new columns at the end:
 <LiveSql demo="replace" {seed} query={replace} rows={2} />
 
 A change to an existing column is `42P16`: fewer columns, a different name, a different type, or a
-different collation. A type includes its length or precision, so `varchar(3)` cannot become
+different collation. A bare domain column or domain cast keeps its [domain](../types/#domains).
+Replacing that column with its base type also raises `42P16`. A type includes its length or precision, so `varchar(3)` cannot become
 `varchar(4)` or `text`, and `numeric(5,2)` cannot become `numeric(6,2)`. To rename a column, use
 `ALTER VIEW … RENAME COLUMN` (below). Two details differ from PostgreSQL:
 

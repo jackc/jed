@@ -624,11 +624,9 @@ jsonb term     = jsonb-order-preserving(element)[0 .. min(k, 128)]    (encoding.
 - **Query values.** An array operand `Q` has the column's array type (resolution coerces it —
   [array-functions.md §10](array-functions.md)), so its elements key by the column's field types. A
   `c = ANY(col)` scalar may instead be an anonymous record (`ROW(2, 'x'::text) = ANY(col)`), which jed
-  compares with each composite element field by field. Its key is the stored key of an equal element
-  only when every field value is of the composite field's type: the same kind, and an integer within
-  the field's width. When one is not, the bound gathers by the **full scan** and the residual
-  decides — the record is never converted. An enum or `jsonb` operand always has the column's
-  element type. (PostgreSQL rejects a record whose field types differ, `42804`; jed compares it.)
+  compares with each composite element field by field. The fields must have matching types,
+  including integer widths, before the planner selects a bound (`42804` on a mismatch,
+  [composite.md §5](composite.md)). An enum or `jsonb` operand always has the column's element type.
 - PostgreSQL's `array_ops` stores whole elements and has no cut.
 
 ## 5. Maintenance (every write path, phase 2)

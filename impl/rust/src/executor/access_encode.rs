@@ -9017,8 +9017,8 @@ pub(crate) struct SetOpPlan {
     /// the inputs' common collation, implicit (an explicit input is demoted), `Conflicted` for a
     /// UNION ALL column over conflicting implicit collations, `None` for a non-text column.
     pub(crate) column_derivs: Vec<Deriv>,
-    /// Each output column's typmod: the inputs' common typmod (create-table-as.md §2).
-    pub(crate) column_typmods: Vec<Typmod>,
+    /// Each output column keeps the inputs' common domain and typmod (create-table-as.md §2).
+    pub(crate) column_decls: Vec<OutputDecl>,
     /// (output slot, descending, nulls_first) — the trailing ORDER BY resolved by output name.
     pub(crate) order: Vec<SortKey>,
     pub(crate) limit: Option<i64>,
@@ -9390,7 +9390,7 @@ pub(crate) fn discard_safe(e: &RExpr) -> bool {
         RExpr::InitPlan { slot, lhs } => {
             slot.attempt_safe
                 && match slot.kind {
-                    SubqueryKind::Scalar | SubqueryKind::Exists => true,
+                    SubqueryKind::Scalar | SubqueryKind::Array | SubqueryKind::Exists => true,
                     SubqueryKind::In => {
                         slot.points.is_none() && lhs.as_deref().is_some_and(discard_safe)
                     }

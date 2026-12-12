@@ -142,7 +142,7 @@ func ctasQueryStatement(q queryExpr) statement {
 func (db *engine) ctasColumns(ct *createTable, plan *queryPlan, targetTemp bool) ([]catColumn, error) {
 	types := plan.columnTypes()
 	derivs := plan.columnDerivs()
-	typmods := plan.columnTypmods()
+	typmods := plan.columnDecls()
 	renames := ct.AsQuery.ColumnNames
 	names := make([]string, len(plan.columnNames()))
 	for i, n := range plan.columnNames() {
@@ -183,9 +183,9 @@ func (db *engine) ctasColumns(ct *createTable, plan *queryPlan, targetTemp bool)
 		// member keeps its codec's (time(p)).
 		var tm typmod
 		if _, ok := ty.AsScalar(); ok || ty.builtinLeaf() {
-			tm = typmods[i]
+			tm = typmods[i].typmod
 		} else if ty.Array != nil && (ty.Array.isScalar() || ty.Array.builtinLeaf()) {
-			tm = typmods[i]
+			tm = typmods[i].typmod
 		}
 		// A host column keeps its typmod in its type (host-types.md §2.5).
 		ty = withHostTypmod(ty, typmods[i].Host)
@@ -205,6 +205,7 @@ func (db *engine) ctasColumns(ct *createTable, plan *queryPlan, targetTemp bool)
 		columns = append(columns, catColumn{
 			Name:       names[i],
 			Type:       ty,
+			Domain:     typmods[i].domain,
 			Decimal:    tm.Decimal,
 			VarcharLen: tm.VarcharLen,
 			Temporal:   tm.Temporal,

@@ -270,7 +270,7 @@ func shortcutSetDiff(sess *Session, tbl *catTable, name string, fc *funcCallExpr
 	run := func(off bool) (r shortcutResult) {
 		withShortcuts(off, func() {
 			params := sess.engine.newParamTypes()
-			table, plan, err := sess.engine.resolveSRF(name, fc.Args, fc.ArgNames, nil, nil, singleScope(sess.engine, tbl), nil, params)
+			table, plan, err := sess.engine.resolveSRF(name, 0, fc.Args, fc.ArgNames, nil, nil, singleScope(sess.engine, tbl), nil, params)
 			r = shortcutResult{
 				table: table, plan: plan, types: params.types, nonimmutable: params.nonimmutable,
 				attemptUnsafe: params.attemptUnsafe, uncacheable: params.uncacheable, operatorCost: params.operatorCost,

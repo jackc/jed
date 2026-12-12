@@ -410,7 +410,7 @@ func (db *engine) planViewReference(viewName string, body *queryExpr, written *t
 		if _, ok := db.viewColumns[viewName]; !ok {
 			db.viewColumns[viewName] = &valuesPlan{
 				columnTypes: plan.columnTypes(), columnNames: plan.columnNames(), columnDerivs: plan.columnDerivs(),
-				columnTypmods: plan.columnTypmods(),
+				columnDecls: plan.columnDecls(),
 			}
 		}
 		return nil
@@ -436,7 +436,7 @@ func (db *engine) viewColumnTypes(view *viewDef) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	types, typmods := plan.columnTypes(), plan.columnTypmods()
+	types, typmods := plan.columnTypes(), plan.columnDecls()
 	out := make([]string, len(types))
 	for i, t := range types {
 		out[i] = viewColumnTypeText(t, typmods[i])
@@ -729,7 +729,7 @@ func (db *engine) executeCreateView(cv *createView) (outcome, error) {
 	bodyNames := append([]string(nil), plan.columnNames()...)
 	bodyTypes := append([]resolvedType(nil), plan.columnTypes()...)
 	bodyDerivs := append([]deriv(nil), plan.columnDerivs()...)
-	bodyTypmods := append([]typmod(nil), plan.columnTypmods()...)
+	bodyTypmods := append([]outputDecl(nil), plan.columnDecls()...)
 	columns, err := viewOutputNames(bodyNames, cv.Columns)
 	if err != nil {
 		return outcome{}, err
@@ -911,7 +911,7 @@ func (db *engine) checkViewOwnerPrivileges(deps []viewDep, trace *viewTrace) err
 // PostgreSQL's checkViewColumns): no fewer columns, then each existing column keeps its name, type
 // (typmod included), and collation, all 42P16. The existing types and collations come from planning
 // the view's current body; a body that no longer plans compares only the names and the count.
-func (db *engine) checkViewReplacement(old *viewDef, names []string, types []resolvedType, derivs []deriv, typmods []typmod) error {
+func (db *engine) checkViewReplacement(old *viewDef, names []string, types []resolvedType, derivs []deriv, typmods []outputDecl) error {
 	invalid := func(msg string) error { return newError(InvalidTableDefinition, msg) }
 	if len(names) < len(old.Columns) {
 		return invalid("cannot drop columns from view")
@@ -933,7 +933,7 @@ func (db *engine) checkViewReplacement(old *viewDef, names []string, types []res
 			continue
 		}
 		oldType := current.columnTypes()[i]
-		wasType := viewColumnTypeText(oldType, current.columnTypmods()[i])
+		wasType := viewColumnTypeText(oldType, current.columnDecls()[i])
 		isType := viewColumnTypeText(types[i], typmods[i])
 		if !resolvedTypeEqual(oldType, types[i]) || wasType != isType {
 			return invalid(fmt.Sprintf("cannot change data type of view column \"%s\" from %s to %s",
@@ -1314,7 +1314,10 @@ func (db *engine) executeDropView(dv *dropView) (outcome, error) {
 // viewColumnTypeText is the type text of a view output column (introspection.md §5, views.md §1.2):
 // the result type with the typmod the column keeps applied at a scalar leaf (`varchar(3)`,
 // `decimal(5,2)`, the element of `decimal(5,2)[]` — array.md §13), and an untyped NULL as text.
-func viewColumnTypeText(t resolvedType, tm typmod) string {
+func viewColumnTypeText(t resolvedType, tm outputDecl) string {
+	if tm.domain != nil {
+		return tm.domain.typeText()
+	}
 	if t.kind == rtArray && t.elem != nil {
 		return viewColumnTypeText(*t.elem, tm) + "[]"
 	}

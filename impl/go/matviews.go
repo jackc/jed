@@ -122,6 +122,10 @@ func (db *engine) executeCreateMatView(cv *createView) (outcome, error) {
 	if err != nil {
 		return outcome{}, err
 	}
+	// The materialized table is constraint-free (materialized-views.md §5).
+	for i := range columns {
+		columns[i].Domain = nil
+	}
 	if len(columns) == 0 {
 		return outcome{}, matviewNotSupported("a materialized view must have at least one column")
 	}

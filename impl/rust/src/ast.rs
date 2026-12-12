@@ -1623,6 +1623,7 @@ pub enum JtColumn {
     Exists {
         name: String,
         type_name: String,
+        array: bool,
         path: Option<String>,
         on_error: Option<JsonOnBehavior>,
     },
@@ -2337,6 +2338,8 @@ pub enum Expr {
     /// a correlated one is re-executed per outer row. A `$N` inside is a `0A000`. The position is
     /// the opening `(`'s (spec/design/error-fields.md §10.2).
     ScalarSubquery(Box<QueryExpr>, SrcPos),
+    /// `ARRAY ( query_expr )` collects one column (array.md §1). Position of the ARRAY keyword.
+    ArraySubquery(Box<QueryExpr>, SrcPos),
     /// `EXISTS ( query_expr )` (grammar.md §26) — the bare existence predicate (a leading `NOT`
     /// is the ordinary unary connective wrapping this). The position is the `EXISTS` keyword's.
     Exists(Box<QueryExpr>, SrcPos),
@@ -2400,6 +2403,7 @@ impl Expr {
             | Expr::GreatestLeast { pos, .. }
             | Expr::Extract { pos, .. }
             | Expr::ScalarSubquery(_, pos)
+            | Expr::ArraySubquery(_, pos)
             | Expr::Exists(_, pos)
             | Expr::JsonCtor { pos, .. }
             | Expr::JsonExists { pos, .. }

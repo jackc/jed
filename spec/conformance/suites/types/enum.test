@@ -12,6 +12,30 @@ CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
 statement ok
 CREATE TYPE color AS ENUM ('red', 'green', 'blue')
 
+# Each bare string literal in a row constructor reads as the opposite field's enum.
+query BBB nosort
+SELECT (m, n) = ('ok', 'sad'), ('sad', 'ok') < (m, n), (m, 'red') = ('ok', c)
+FROM (SELECT 'ok'::mood AS m, 'sad'::mood AS n, 'red'::color AS c) AS v
+----
+true
+true
+true
+
+# Nested records compare as records, so their inner labels have no enum context.
+statement error 42804
+SELECT ROW(ROW('happy'::mood, 'red'::color), 1) = ROW(ROW('happy', 'red'), 1)
+
+query B nosort
+SELECT ('ok'::mood, 1) IS NOT DISTINCT FROM ('ok', 1)
+----
+true
+
+statement error 22P02
+SELECT ('ok'::mood, 1) = ('missing', 1)
+
+statement error 42883
+SELECT ('ok'::mood, 1) = ('ok'::text, 1)
+
 # --- input and output ---
 
 query TT nosort

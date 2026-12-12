@@ -152,6 +152,7 @@ pub(crate) fn expr_has_aggregate(e: &Expr, hosts: &ExtensionRegistry) -> bool {
         // A subquery is an independent query: an aggregate INSIDE it does not make the OUTER query
         // an aggregate query (the outer reference, if any, is just a constant to the subquery).
         Expr::ScalarSubquery(_, _)
+        | Expr::ArraySubquery(_, _)
         | Expr::Exists(_, _)
         | Expr::InSubquery { .. }
         | Expr::QuantifiedSubquery { .. } => false,
@@ -253,6 +254,7 @@ pub(crate) fn expr_has_window(e: &Expr) -> bool {
         }
         // A subquery is an independent query: a window function inside it is the subquery's own.
         Expr::ScalarSubquery(_, _)
+        | Expr::ArraySubquery(_, _)
         | Expr::Exists(_, _)
         | Expr::InSubquery { .. }
         | Expr::QuantifiedSubquery { .. } => false,

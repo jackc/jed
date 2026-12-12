@@ -39,7 +39,13 @@ const cases: Record<string, Example> = {
     rows: [{ name: "Ada" }, { name: "Grace" }],
   },
   queries: {
-    output: ["Insert account", "inserted 1 row", "balance = 100", "1: Ada"],
+    output: [
+      "Insert account",
+      "inserted 1 row",
+      "balance = 100",
+      "positive balances: {1}",
+      "1: Ada",
+    ],
     database: "app.jed",
     seed: "CREATE TABLE account (id i32 PRIMARY KEY, name text, balance i64)",
   },

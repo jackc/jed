@@ -184,7 +184,10 @@ fn composite_column_compare_and_order() {
     run(&mut db, "INSERT INTO p VALUES (3, ROW('Elm', 99))");
     // WHERE composite = ROW(...).
     assert_eq!(
-        query(&mut db, "SELECT id FROM p WHERE home = ROW('Oak', 10)"),
+        query(
+            &mut db,
+            "SELECT id FROM p WHERE home = ROW('Oak'::text, 10)"
+        ),
         vec![vec!["2".to_string()]]
     );
     // ORDER BY composite column — lexicographic: Elm/99, Oak/10, Oak/30.

@@ -411,6 +411,7 @@ export type Expr =
   // correlated one is re-executed per outer row. A `$N` inside is a 0A000. `loc` is the opening
   // `(`'s source character position.
   | { kind: "scalarSubquery"; query: QueryExpr; loc?: SrcLoc }
+  | { kind: "arraySubquery"; query: QueryExpr; loc?: SrcLoc }
   // `EXISTS ( query_expr )` (a leading NOT is the ordinary unary connective). grammar.md §26. `loc` is
   // the EXISTS keyword's source character position.
   | { kind: "exists"; query: QueryExpr; loc?: SrcLoc }
@@ -1492,6 +1493,7 @@ export type JtColumn =
       kind: "exists";
       name: string;
       typeName: string;
+      array: boolean;
       path: string | null;
       onError: JsonOnBehavior | null;
     }

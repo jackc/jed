@@ -13,6 +13,7 @@ use crate::extension::ExtensionRegistry;
 pub(crate) fn reject_check_structure(e: &Expr, hosts: &ExtensionRegistry) -> Result<()> {
     match e {
         Expr::ScalarSubquery(_, _)
+        | Expr::ArraySubquery(_, _)
         | Expr::Exists(_, _)
         | Expr::InSubquery { .. }
         | Expr::QuantifiedSubquery { .. } => Err(EngineError::new(
@@ -150,6 +151,7 @@ pub(crate) fn reject_default_structure(e: &Expr, hosts: &ExtensionRegistry) -> R
             "cannot use column reference in DEFAULT expression",
         )),
         Expr::ScalarSubquery(_, _)
+        | Expr::ArraySubquery(_, _)
         | Expr::Exists(_, _)
         | Expr::InSubquery { .. }
         | Expr::QuantifiedSubquery { .. } => Err(EngineError::new(
@@ -385,6 +387,7 @@ pub(crate) fn check_referenced_columns(e: &Expr, columns: &[Column]) -> Vec<usiz
             }
             // Unreachable in a validated check (rejected by `reject_check_structure`).
             Expr::ScalarSubquery(_, _)
+            | Expr::ArraySubquery(_, _)
             | Expr::Exists(_, _)
             | Expr::InSubquery { .. }
             | Expr::QuantifiedSubquery { .. } => {}
@@ -429,6 +432,7 @@ pub(crate) fn index_expr_first_param(e: &Expr) -> Option<u32> {
         | Expr::TypedLiteral { .. }
         | Expr::QualifiedStar { .. } => None,
         Expr::ScalarSubquery(_, _)
+        | Expr::ArraySubquery(_, _)
         | Expr::Exists(_, _)
         | Expr::InSubquery { .. }
         | Expr::QuantifiedSubquery { .. } => None,
@@ -510,6 +514,7 @@ pub(crate) fn index_expr_first_param(e: &Expr) -> Option<u32> {
 pub(crate) fn index_expr_has_subquery(e: &Expr) -> bool {
     match e {
         Expr::ScalarSubquery(_, _)
+        | Expr::ArraySubquery(_, _)
         | Expr::Exists(_, _)
         | Expr::InSubquery { .. }
         | Expr::QuantifiedSubquery { .. } => true,

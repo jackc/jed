@@ -518,7 +518,8 @@ func resolveHostOrderedSet(s *scope, fc *funcCallExpr, ag *aggCtx, params *param
 	if fc.ArgNames != nil {
 		call.ArgNames = append(append([]*string(nil), fc.ArgNames[:nd]...), make([]*string, len(fc.WithinGroup))...)
 	}
-	_, argNodes, result, host, err := resolveHostAggregate(s, &call, sub, params, rargs, tys)
+	// A matching reserved ordinary aggregate raises 42809 in the matcher.
+	_, argNodes, result, host, err := resolveAggregateCall(s, &call, sub, params, rargs, tys, reservedOf(s).isAggregateName(name))
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
@@ -1163,13 +1164,11 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 		}
 		plan = planAgg
 	default:
-		// A known non-window function is PostgreSQL's 42809 (no hint); an unknown name is its
-		// function-lookup failure (error-fields.md §11.7).
-		err := newError(UndefinedFunction, name+" is not a window function")
-		if reservedOf(s).isScalarFunc(name) || hostRegistryOf(s).hasFunction(name) {
-			return nil, resolvedType{}, err.noHint()
+		// Only a matching scalar overload makes OVER invalid (42809).
+		if _, _, err := resolveFuncCall(s, fc, sub, params); err != nil {
+			return nil, resolvedType{}, err
 		}
-		return nil, resolvedType{}, err.hinted(hintFunctionNoMatch)
+		return nil, resolvedType{}, newError(WrongObjectType, name+" is not a window function").noHint()
 	}
 	// Resolve the window definition (PARTITION BY / ORDER BY expressions → slots, explicit frame).
 	// Keys resolve in `sub` (the grouped collecting ctx — a bare grouping column → its grouped-row

@@ -157,6 +157,7 @@ import {
   utf8ByteLength,
   valueToOptTextArray,
   jsonTextPathArg,
+  arraySubquery,
   widthBucketErr,
   widthBucketFloat,
   widthBucketNumeric,
@@ -3776,6 +3777,8 @@ function* evalSubqueryNodeSteps(e: Of<"subquery">, row: Row, env: EvalEnv, m: Me
     }
     // 0 rows -> NULL (the static type was settled at resolve).
     out = r.rows.length === 0 ? nullValue() : subqueryRowValue(r.rows[0]!, e.rowValued);
+  } else if (e.subKind === "array") {
+    out = arraySubquery(e.plan, r.rows);
   } else if (e.subKind === "exists") {
     // EXISTS ignores the select list entirely and is never NULL.
     out = { kind: "bool", value: r.rows.length > 0 !== e.negated };

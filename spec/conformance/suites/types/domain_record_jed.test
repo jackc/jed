@@ -1,0 +1,22 @@
+# Domain columns of a host SETOF record function use the kernel's base result types and check
+# each returned field (domain.md §4). Cover both streaming and buffered plans.
+# requires: host.set_returning, ddl.create_function, query.select, query.select_star, query.order_by, types.domain, types.i64, types.text, func.coldeflist
+# load-extension: layouts
+
+statement ok
+CREATE FUNCTION recs(i64) RETURNS SETOF record LANGUAGE internal AS 'jed.example/layouts.rows_of'
+
+statement ok
+CREATE DOMAIN small AS i64 CHECK (VALUE < 15)
+
+query IT nosort
+SELECT * FROM recs(1) AS r(x small, y text)
+----
+10
+r1c1
+
+statement error 23514
+SELECT * FROM recs(2) AS r(x small, y text)
+
+statement error 23514
+SELECT * FROM recs(2) AS r(x small, y text) ORDER BY x

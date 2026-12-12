@@ -1693,7 +1693,11 @@ a literal projection is a leaf), `SELECT 1 + 2` costs **2**, `SELECT 1 WHERE fal
 (1 `aggregate_accumulate` + 1 `row_produced`). As a set-operation operand, a subquery, or an
 `INSERT … SELECT` source it composes by the rules below with no special case.
 
-### `generated_row` — a set-returning function's computed rows
+### `generated_row` — a table function's computed rows
+
+A scalar function in `FROM` charges its ordinary expression cost, then one guarded
+`generated_row` per invocation, even when the result is NULL. A correlated call repeats
+both charges for each input row.
 
 A set-returning function in the `FROM` clause (`generate_series` — [functions.md](functions.md)
 §10, [grammar.md](grammar.md) §35) is a **computed** row source, not a scanned table: it touches
@@ -1935,7 +1939,7 @@ identical: the sum of two independently-deterministic operand costs and a per-ro
 
 ### Subqueries — initplan once on first use, correlated per outer row
 
-A subquery ([grammar.md](grammar.md) §26) — scalar `(SELECT …)`, `x IN (SELECT …)`, or
+A subquery ([grammar.md](grammar.md) §26) — scalar `(SELECT …)`, `ARRAY(SELECT …)`, `x IN (SELECT …)`, or
 `EXISTS (SELECT …)` — composes its operand query's cost into the enclosing query with **no new
 cost unit**. The subquery runs through the ordinary query path, so it **already** charges its
 own `storage_row_read` / `operator_eval` / `row_produced` exactly as any `SELECT` does; the

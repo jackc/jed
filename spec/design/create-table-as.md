@@ -77,6 +77,13 @@ A column is created for each output column of the query, in order, with:
   storable type: **`42P16`** *column "r" has pseudo-type record* (`record[]` for an array of one).
   A type no declared column may have in jed is the same `0A000` as for `CREATE TABLE`: an array
   whose element is an array or a range.
+- **its domain** — a bare reference (including `*` and `t.*`), a named composite field, a domain
+  cast or typed literal keeps the declared domain or domain array, with its base type modifier.
+  Derived tables, CTEs and views pass this declaration through. A `VALUES` or set-operation column
+  keeps a domain when every input declares that same domain. Other expressions such as `n + 1` or
+  `n::i32` use the ordinary result type. The new column takes the domain's constraints and default
+  ([domain.md](domain.md) §§2–4), including when made `WITH NO DATA`. The fill checks the new
+  column as `INSERT … SELECT` does, including the same-domain recheck (domain.md §8.2).
 - **its typmod** — the `numeric(p,s)` precision and scale, the `varchar(n)` or `char(n)` length
   ([bpchar.md](bpchar.md) §3), or the
   `timestamp(p)` precision / interval qualifier and precision (timestamp.md §8, interval.md §6.1)
@@ -112,7 +119,7 @@ A column is created for each output column of the query, in order, with:
   collation cannot be derived — two different implicit collations meeting in a `UNION ALL` / `VALUES`
   column or an expression — is **`42P22`** *no collation was derived for column "x" with collatable
   type text*, as in PostgreSQL (which would otherwise have to invent one).
-- **nothing else**: no `NOT NULL`, `DEFAULT`, `CHECK`, `UNIQUE`, primary key, foreign key, index, or
+- **nothing else**: no source column's `NOT NULL`, `DEFAULT`, `CHECK`, `UNIQUE`, primary key, foreign key, index, or
   identity is copied. The table has no primary key and so uses the synthetic rowid
   ([storage.md](storage.md)).
 

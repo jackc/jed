@@ -50,6 +50,9 @@ pub(crate) fn json_record_row(
                     coerce_json_member_verbatim(s, &col.ty, Typmod::of_column(col), env, meter)?
                 }
             };
+            if col.domain.is_some() && (sub.is_some() || base.is_none()) {
+                env.exec.enforce_column_domain(col, &val, env.rng, meter)?;
+            }
             row.push(val);
         }
         return Ok(row);
@@ -69,6 +72,9 @@ pub(crate) fn json_record_row(
             Some(JsonNode::Null) => Value::Null, // a JSON null overrides a base field
             Some(v) => coerce_json_member(v, &col.ty, Typmod::of_column(col), env, meter)?,
         };
+        if col.domain.is_some() && (member.is_some() || base.is_none()) {
+            env.exec.enforce_column_domain(col, &val, env.rng, meter)?;
+        }
         row.push(val);
     }
     Ok(row)
@@ -884,8 +890,7 @@ pub(crate) fn expand_jt_level(
                 JtCol::Ordinality { idx } => local.push((*idx, Value::Int(ord))),
                 JtCol::Regular {
                     idx,
-                    returning,
-                    decimal,
+                    column,
                     path,
                     query,
                     wrapper,
@@ -900,19 +905,48 @@ pub(crate) fn expand_jt_level(
                         row: &[],
                     };
                     let v = eval_jt_regular(
-                        item, path, vars, *query, returning, *decimal, *wrapper, *on_empty,
-                        *on_error, jd, env, meter,
+                        item, path, vars, *query, column, *wrapper, *on_empty, *on_error, jd, env,
+                        meter,
                     )?;
                     local.push((*idx, v));
                 }
                 JtCol::Exists {
                     idx,
-                    returning,
+                    column,
                     path,
                     on_error,
                 } => {
                     let casing = env.exec.session.env.property();
-                    let v = eval_jt_exists(item, path, vars, casing, returning, *on_error, meter)?;
+                    let v = if column.domain.is_some() {
+                        let result = eval_jt_exists(
+                            item,
+                            path,
+                            vars,
+                            casing,
+                            &column.ty,
+                            JsonOnBehavior::Error,
+                            meter,
+                        )
+                        .and_then(|v| env.exec.assign_record_column(column, v, env, meter));
+                        match result {
+                            Err(e) if jt_assignment_error(&e) => jt_domain_behavior(
+                                column,
+                                *on_error,
+                                JsonClause::Error,
+                                JsonDefaults {
+                                    on_empty: None,
+                                    on_error: None,
+                                    row: &[],
+                                },
+                                e,
+                                env,
+                                meter,
+                            )?,
+                            other => other?,
+                        }
+                    } else {
+                        eval_jt_exists(item, path, vars, casing, &column.ty, *on_error, meter)?
+                    };
                     local.push((*idx, v));
                 }
                 JtCol::Nested { .. } => {}
@@ -969,6 +1003,48 @@ pub(crate) fn expand_jt_nested(
     Ok(union)
 }
 
+fn jt_assignment_error(e: &EngineError) -> bool {
+    is_sqljson_error(e) || matches!(e.code(), "23502" | "23514")
+}
+
+/// Input errors take ON ERROR. A fallback must itself satisfy the domain.
+fn jt_domain_behavior(
+    col: &Column,
+    behavior: JsonOnBehavior,
+    clause: JsonClause,
+    defaults: JsonDefaults<'_>,
+    cause: EngineError,
+    env: &EvalEnv,
+    meter: &mut Meter,
+) -> Result<Value> {
+    let v = apply_json_behavior(behavior, clause, defaults, cause, &col.ty, env, meter)?;
+    let v = match v {
+        Value::Bool(b) if col.ty.is_integer() => Value::Int(i64::from(b)),
+        other => other,
+    };
+    env.exec
+        .assign_record_column(col, v, env, meter)
+        .map_err(|e| {
+            if !jt_assignment_error(&e) {
+                return e;
+            }
+            let name = match clause {
+                JsonClause::Error => "ERROR",
+                JsonClause::Empty => "EMPTY",
+            };
+            let label = match behavior {
+                JsonOnBehavior::EmptyArray => "EMPTY ARRAY".to_string(),
+                JsonOnBehavior::EmptyObject => "EMPTY OBJECT".to_string(),
+                _ => format!("{behavior:?}").to_ascii_uppercase(),
+            };
+            EngineError::new(
+                SqlState::DatatypeMismatch,
+                format!("could not coerce ON {name} expression ({label}) to the RETURNING type"),
+            )
+            .with_detail(Some(e.message.clone()))
+        })
+}
+
 /// Evaluate a regular `JSON_TABLE` column over a row item — JSON_VALUE (scalar) / JSON_QUERY
 /// (json/jsonb) semantics, with the column's wrapper / ON EMPTY / ON ERROR.
 #[allow(clippy::too_many_arguments)]
@@ -977,8 +1053,7 @@ pub(crate) fn eval_jt_regular(
     path: &str,
     vars: crate::jsonpath::Vars<'_>,
     query: bool,
-    returning: &Type,
-    decimal: Option<DecimalTypmod>,
+    column: &Column,
     wrapper: JsonWrapper,
     on_empty: JsonOnBehavior,
     on_error: JsonOnBehavior,
@@ -988,7 +1063,50 @@ pub(crate) fn eval_jt_regular(
 ) -> Result<Value> {
     let casing = env.exec.session.env.property();
     let p = crate::jsonpath::compile_metered(path, casing, meter)?;
-    let seq = match crate::jsonpath::eval(&p, item, jt_eval(vars, casing), meter) {
+    let returning = &column.ty;
+    let kind = if query {
+        JsonSqlKind::Query
+    } else {
+        JsonSqlKind::Value
+    };
+    let seq = crate::jsonpath::eval(&p, item, jt_eval(vars, casing), meter);
+    if column.domain.is_some() {
+        let result = match seq {
+            Ok(s) if s.is_empty() && (!query || matches!(wrapper, JsonWrapper::Without)) => {
+                return jt_domain_behavior(
+                    column,
+                    on_empty,
+                    JsonClause::Empty,
+                    defaults,
+                    EngineError::new(SqlState::NoSqlJsonItem, "no SQL/JSON item"),
+                    env,
+                    meter,
+                );
+            }
+            Ok(s) => eval_json_sql_result(
+                kind,
+                s,
+                returning,
+                None,
+                wrapper,
+                JsonOnBehavior::Error,
+                JsonOnBehavior::Error,
+                defaults,
+                false,
+                env,
+                meter,
+            )
+            .and_then(|v| env.exec.assign_record_column(column, v, env, meter)),
+            Err(e) => Err(e),
+        };
+        return match result {
+            Err(e) if jt_assignment_error(&e) => {
+                jt_domain_behavior(column, on_error, JsonClause::Error, defaults, e, env, meter)
+            }
+            other => other,
+        };
+    }
+    let seq = match seq {
         Ok(s) => s,
         Err(e) if is_sqljson_error(&e) => {
             return apply_json_behavior(
@@ -1003,14 +1121,9 @@ pub(crate) fn eval_jt_regular(
         }
         Err(e) => return Err(e),
     };
-    let kind = if query {
-        JsonSqlKind::Query
-    } else {
-        JsonSqlKind::Value
-    };
     // A JSON_TABLE row item is never a constant operand, so a wrapped column charges its array.
     eval_json_sql_result(
-        kind, seq, returning, decimal, wrapper, on_empty, on_error, defaults, false, env, meter,
+        kind, seq, returning, None, wrapper, on_empty, on_error, defaults, false, env, meter,
     )
 }
 

@@ -284,10 +284,11 @@ SELECT ord_sum('#4'), lane_sumsq(3), sum('#6'::ord32)
 statement error 42883
 SELECT ord_sum(v) FROM ha
 
-# WITHIN GROUP belongs to the ordered-set aggregates: PostgreSQL's missing overload, as for sum.
-statement error 42883
+# The ordering key makes this a call to the binary ord_sum scalar.
+statement error 42809
 SELECT ord_sum(o) WITHIN GROUP (ORDER BY o) FROM ha
 
+# There is no binary sum overload.
 statement error 42883
 SELECT sum(v) WITHIN GROUP (ORDER BY v) FROM ha
 

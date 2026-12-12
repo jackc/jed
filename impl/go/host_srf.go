@@ -284,12 +284,12 @@ func (db *engine) resolveHostSRF(name string, args []*exprNode, argNames []*stri
 		}
 		comp := &compositeRType{}
 		for _, d := range columnDefs {
-			ty, err := db.resolveColdefType(d)
+			col, err := db.resolveRecordColumn(d)
 			if err != nil {
 				return nil, nil, err
 			}
-			defCols = append(defCols, catColumn{Name: d.Name, Type: ty})
-			comp.fields = append(comp.fields, compositeRField{name: d.Name, ty: resolvedTypeOfCol(ty, db.readSnap())})
+			defCols = append(defCols, col)
+			comp.fields = append(comp.fields, compositeRField{name: d.Name, ty: resolvedTypeOfCol(col.Type, db.readSnap())})
 		}
 		argScope.srfRow = &resolvedType{kind: rtComposite, comp: comp}
 	}
@@ -377,7 +377,7 @@ func (db *engine) resolveHostSRF(name string, args []*exprNode, argNames []*stri
 			cols = append(cols, f.ty)
 		}
 	}
-	return table, &srfPlan{kind: srfHost, args: []*rExpr{m.host}, hostCols: cols, hostRows: fn.set.rows}, nil
+	return table, &srfPlan{kind: srfHost, args: []*rExpr{m.host}, hostCols: cols, recordCols: defCols, hostRows: fn.set.rows}, nil
 }
 
 // ---- execution: the row stream ---------------------------------------------------------------
@@ -385,12 +385,13 @@ func (db *engine) resolveHostSRF(name string, args []*exprNode, argNames []*stri
 // hostSetRun is one call of a set-returning host function: its kernel's row stream, pulled a row at
 // a time under the call's context.
 type hostSetRun struct {
-	fn   *hostFuncEntry
-	cols []resolvedType
-	m    *costMeter
-	ctx  HostContext
-	rows HostRows
-	done bool
+	fn         *hostFuncEntry
+	cols       []resolvedType
+	recordCols []catColumn
+	m          *costMeter
+	ctx        HostContext
+	rows       HostRows
+	done       bool
 }
 
 // openHostSet starts a set-returning call (sp's call node): the statement's cancellation is checked,
@@ -400,7 +401,7 @@ type hostSetRun struct {
 func (db *engine) openHostSet(sp *srfPlan, env *evalEnv, m *costMeter) (*hostSetRun, error) {
 	e := sp.args[0]
 	fn := e.hostEntry(env.exec.session.env.hosts)
-	run := &hostSetRun{fn: fn, cols: sp.hostCols, m: m}
+	run := &hostSetRun{fn: fn, cols: sp.hostCols, recordCols: sp.recordCols, m: m}
 	if err := m.Checkpoint(); err != nil {
 		return nil, err
 	}
@@ -484,6 +485,13 @@ func (r *hostSetRun) next() (storedRow, bool, error) {
 		if err != nil {
 			r.close()
 			return nil, false, err
+		}
+		if r.recordCols != nil {
+			c, err = r.ctx.db.assignRecordColumn(&r.recordCols[i], c, r.ctx.rng, r.m)
+			if err != nil {
+				r.close()
+				return nil, false, err
+			}
 		}
 		row[i] = c
 	}

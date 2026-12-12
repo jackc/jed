@@ -573,9 +573,12 @@ before it or per input row — PostgreSQL's SQLSTATE `42P20` (`windowing_error`)
 - **A window-only function used without `OVER`** — `row_number()` with no `OVER` is **`42809`**
   (`wrong_object_type`, "window function row_number requires an OVER clause" — PG's code here,
   oracle-verified, *not* the `42P20` PG uses for a window function in WHERE/HAVING); an *aggregate*
-  without `OVER` is simply an ordinary aggregate.
-- **`OVER w` naming a non-window** (a `WINDOW` name that doesn't exist) — `42704`; `OVER` on a
-  scalar/SRF function — `42P20`.
+  without `OVER` is simply an ordinary aggregate. Lookup comes first. A call with no matching
+  arity (`lag()`, `ntile()`, `first_value()`, `row_number(1)`) gives `42883`. A hypothetical-set
+  name such as `rank(1)` without `WITHIN GROUP` gives `42809`.
+- **`OVER w` naming a non-window** (a `WINDOW` name that doesn't exist) — `42704`.
+- **`OVER` on a scalar function** — `42809` for a matching call (`lower('a') OVER ()`),
+  `42883` for no such overload (`lower() OVER ()`).
 
 Matching is on the **code**, not the message ([conformance.md](conformance.md) §2), so one code
 covers every site with site-specific message detail. (The aggregate analog is `42803`,

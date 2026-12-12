@@ -547,7 +547,7 @@ func (db *engine) planWriteTarget(view *viewDef) (map[string]*valuesPlan, error)
 		}
 		metas[view.Name] = &valuesPlan{
 			columnTypes: plan.columnTypes(), columnNames: plan.columnNames(), columnDerivs: plan.columnDerivs(),
-			columnTypmods: plan.columnTypmods(),
+			columnDecls: plan.columnDecls(),
 		}
 		return nil
 	})

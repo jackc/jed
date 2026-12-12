@@ -48,7 +48,7 @@ type mergeReturning struct {
 	names   []string
 	types   []resolvedType
 	derivs  []deriv
-	typmods []typmod
+	typmods []outputDecl
 }
 
 // mergePlan is a resolved MERGE (merge.md §2/§3), owning everything execution needs.

@@ -599,7 +599,6 @@ import {
   hostSetRowsSteps,
   openHostSetSteps,
 } from "./host_srf.ts";
-import { windowRequiresOver } from "./host_window.ts";
 import {
   type HostCastEntry,
   type HostGinEntry,
@@ -1158,9 +1157,11 @@ import {
   columnCollation,
   commonCollation,
   combineDerivs,
-  commonTypmod,
+  type OutputDecl,
+  outputDeclOfColumn,
+  commonOutputDecl,
   deriveCollation,
-  deriveTypmod,
+  deriveOutputDecl,
   jsonArgNode,
   jsonpathContextNode,
   objectKeyNull,
@@ -6462,6 +6463,7 @@ export class Engine {
   }
 
   private estimateSrfRows(srf: SrfPlan): bigint {
+    if (srf.kind === "scalar") return 1n;
     if (srf.kind !== "generate_series" || srf.args.length < 2 || srf.args.length > 3) {
       return DEFAULT_SRF_ROWS;
     }
@@ -6500,7 +6502,11 @@ export class Engine {
       const count = snap.viewsSorted().filter((v) => v.materialized === materialized).length;
       return saturatingEstimateAdd(0n, BigInt(count));
     }
-    if (srf.kind === "jed_types") return saturatingEstimateAdd(0n, BigInt(snap.types.size));
+    if (srf.kind === "jed_types")
+      return saturatingEstimateAdd(
+        0n,
+        BigInt(snap.types.size + snap.enums.size + snap.domains.size),
+      );
     if (srf.kind === "jed_functions") return saturatingEstimateAdd(0n, BigInt(snap.functions.size));
     if (srf.kind === "jed_operators") return saturatingEstimateAdd(0n, BigInt(snap.operators.size));
     if (srf.kind === "jed_aggregates") return saturatingEstimateAdd(0n, BigInt(snap.aggregates.size));
@@ -23978,7 +23984,7 @@ export class Engine {
               ...queryPlanColumnDerivs(anchorPlan),
               ...sc.types.map((): Deriv => ({ kind: "none" })),
             ],
-            [...queryPlanColumnTypmods(anchorPlan), ...sc.types.map(() => TYPMOD_NONE)],
+            [...queryPlanColumnDecls(anchorPlan), ...sc.types.map(() => TYPMOD_NONE)],
             null,
           );
         }
@@ -25070,7 +25076,7 @@ export class Engine {
     const plan = this.inViewBody({ depth: 0, bodyDepth: view.depth }, () =>
       this.planQuery(body, null, [], new ParamTypes()),
     );
-    const typmods = queryPlanColumnTypmods(plan);
+    const typmods = queryPlanColumnDecls(plan);
     return plan.columnTypes.map((t, i) => viewColumnTypeText(t, typmods[i]!));
   }
 
@@ -25098,7 +25104,7 @@ export class Engine {
           columnTypes: plan.columnTypes,
           columnNames: plan.columnNames,
           columnDerivs: queryPlanColumnDerivs(plan),
-          columnTypmods: queryPlanColumnTypmods(plan),
+          columnDecls: queryPlanColumnDecls(plan),
         });
       }
       return plan;
@@ -25458,7 +25464,7 @@ export class Engine {
         columnTypes: plan.columnTypes,
         columnNames: plan.columnNames,
         columnDerivs: queryPlanColumnDerivs(plan),
-        columnTypmods: queryPlanColumnTypmods(plan),
+        columnDecls: queryPlanColumnDecls(plan),
       });
       return metas;
     });
@@ -25837,7 +25843,7 @@ export class Engine {
         columns,
         bodyTypes,
         bodyDerivs,
-        queryPlanColumnTypmods(first.plan),
+        queryPlanColumnDecls(first.plan),
       );
       if (this.viewReads(deps, cv.name)) {
         throw engineError(
@@ -25960,7 +25966,7 @@ export class Engine {
     names: string[],
     types: ResolvedType[],
     derivs: Deriv[],
-    typmods: Typmod[],
+    typmods: OutputDecl[],
   ): void {
     const invalid = (msg: string): EngineError => engineError("invalid_table_definition", msg);
     if (names.length < old.columns.length) throw invalid("cannot drop columns from view");
@@ -25981,7 +25987,7 @@ export class Engine {
       }
       if (current === null) continue;
       const oldType = current.columnTypes[i]!;
-      const wasType = viewColumnTypeText(oldType, queryPlanColumnTypmods(current)[i]!);
+      const wasType = viewColumnTypeText(oldType, queryPlanColumnDecls(current)[i]!);
       const isType = viewColumnTypeText(types[i]!, typmods[i]!);
       if (!astDeepEqual(oldType, types[i]) || wasType !== isType) {
         throw invalid(
@@ -26271,6 +26277,8 @@ export class Engine {
       withData: cv.withData,
     };
     const columns = ctasColumns(ct, cta, prep.plan, false, this.readSnap().defaultCollation);
+    // The materialized table is constraint-free (materialized-views.md §5).
+    for (const c of columns) c.domain = null;
     if (columns.length === 0) {
       throw matviewNotSupported("a materialized view must have at least one column");
     }
@@ -27227,10 +27235,10 @@ export class Engine {
     });
     // Each column keeps the operands' typmod when they agree (PostgreSQL's select_common_typmod,
     // create-table-as.md §2).
-    const lhsTypmods = queryPlanColumnTypmods(lhs);
-    const rhsTypmods = queryPlanColumnTypmods(rhs);
-    const columnTypmods: Typmod[] = columnTypes.map((_t, i) =>
-      commonTypmod([lhsTypmods[i]!, rhsTypmods[i]!]),
+    const lhsTypmods = queryPlanColumnDecls(lhs);
+    const rhsTypmods = queryPlanColumnDecls(rhs);
+    const columnDecls: OutputDecl[] = columnTypes.map((_t, i) =>
+      commonOutputDecl([lhsTypmods[i]!, rhsTypmods[i]!]),
     );
     const order: OrderSlot[] = so.orderBy.map((key) => {
       const idx = resolveSetopOrderKey(key, columnNames);
@@ -27264,7 +27272,7 @@ export class Engine {
       columnNames,
       columnTypes,
       columnDerivs,
-      columnTypmods,
+      columnDecls,
       order,
       limit: this.resolveRowCount(so.limit, true, ptypes),
       offset: this.resolveRowCount(so.offset, false, ptypes),
@@ -27395,7 +27403,7 @@ export class Engine {
     // Per column: each row's collation derivation, combined after the loop (collation.md §1).
     const colDerivs: Deriv[][] = Array.from({ length: arity }, () => []);
     // Per column: each row's typmod, combined after the loop (create-table-as.md §2).
-    const colTypmods: Typmod[][] = Array.from({ length: arity }, () => []);
+    const colTypmods: OutputDecl[][] = Array.from({ length: arity }, () => []);
     // Every value resolves first, then each column's types unify in row order (PostgreSQL's
     // transformValuesClause).
     const cellTypes: ResolvedType[][] = [];
@@ -27416,7 +27424,7 @@ export class Engine {
         );
         if (node.kind === "param") colParams[ci]!.push(node.index);
         colDerivs[ci]!.push(deriveCollation(scope, val));
-        colTypmods[ci]!.push(deriveTypmod(scope, val));
+        colTypmods[ci]!.push(deriveOutputDecl(scope, val));
         resolvedRow.push(node);
         rowTypes.push(type);
       });
@@ -27499,14 +27507,14 @@ export class Engine {
     const columnDerivs: Deriv[] = colTypes.map((t, ci) =>
       rtCollatable(t) ? commonCollation(colDerivs[ci]!, true) : { kind: "none" },
     );
-    const columnTypmods = colTypmods.map(commonTypmod);
+    const columnDecls = colTypmods.map(commonOutputDecl);
     return {
       kind: "values",
       rows: resolvedRows,
       columnTypes: colTypes,
       columnNames,
       columnDerivs,
-      columnTypmods,
+      columnDecls,
     };
   }
 
@@ -27840,6 +27848,7 @@ export class Engine {
             srfParent,
             ctes,
             ptypes,
+            tref.loc,
           );
           if (rightSide && lateralEligible && r.srf.args.some((a) => rexprReferencesOuter(a, 0))) {
             // Correlated only outside this FROM (the left side refused above).
@@ -27855,6 +27864,7 @@ export class Engine {
                 lateralParentScope,
                 ctes,
                 ptypes,
+                tref.loc,
               ),
             );
           }
@@ -28171,7 +28181,7 @@ export class Engine {
       names: columnNames,
       types: columnTypes,
       derivs: columnDerivs,
-      typmods: columnTypmods,
+      typmods: columnDecls,
     } = resolveProjections(scope, itemsRef, projAgg, ptypes);
     // A SEARCH / CYCLE recursive term's hidden trailing outputs (recursive-cte.md §9).
     for (const e of sel.tail ?? []) {
@@ -28180,7 +28190,7 @@ export class Engine {
       columnNames.push(e.kind === "qualifiedColumn" ? e.name : "?column?");
       columnTypes.push(r.type);
       columnDerivs.push({ kind: "none" });
-      columnTypmods.push(TYPMOD_NONE);
+      columnDecls.push(TYPMOD_NONE);
     }
     const group =
       sel.joinGroup === true
@@ -28190,7 +28200,7 @@ export class Engine {
             columnNames,
             columnTypes,
             columnDerivs,
-            columnTypmods,
+            columnDecls,
           )
         : null;
     // Validate every WINDOW-clause entry's keys and frame, referenced or not (window.md §5.3).
@@ -28387,7 +28397,7 @@ export class Engine {
       columnNames,
       columnTypes,
       columnDerivs,
-      columnTypmods,
+      columnDecls,
       distinct: sel.distinct && distinctOn === 0,
       distinctOn,
       limit: this.resolveRowCount(sel.limit, true, ptypes),
@@ -29229,13 +29239,9 @@ export class Engine {
     return starOnNonAggregate(name);
   }
 
-  // resolveSRF resolves a FROM-clause set-returning function call (generate_series(...)) into a
-  // SYNTHETIC one-column relation plus its resolved argument expressions (spec/design/functions.md
-  // §10). Only generate_series exists this slice (any other name → 42883), with 2 or 3 integer
-  // args (a wrong arity/type → 42883). Non-LATERAL: the args resolve against an EMPTY-local-rels
-  // scope whose parent is the enclosing query, so $N and correlated outer columns resolve while a
-  // sibling FROM table does not (42703/42P01). The produced column is typed at the PROMOTED
-  // integer type of the args (PG); a NULL-typed arg contributes no width. Its NAME follows
+  // Resolve a table function to a synthetic relation and its generator (functions.md §10).
+  // Its arguments see earlier FROM items through the implicit lateral parent. A single output
+  // column's name follows
   // PostgreSQL's single-column function-alias rule (srfColumnName): a named OUT parameter, else the
   // table alias when one is given (generate_series(1,5) AS g ⇒ column g), else the function name.
   private resolveSRF(
@@ -29247,6 +29253,7 @@ export class Engine {
     parent: Scope | null,
     ctes: CteBinding[],
     ptypes: ParamTypes,
+    loc = 0,
   ): { table: Table; srf: SrfPlan } {
     // A set-returning host function or definition (host_srf.ts): its own name, or, once the built-in
     // resolver declines a call with 42883, a built-in set-returning name it overloads.
@@ -29259,10 +29266,6 @@ export class Engine {
     const hasSet = reg?.hasSetFunction(name) ?? false;
     const builtins = reservedTierOf(reg);
     if (hasSet && !builtins.isSetReturningName(name)) return hostSet();
-    // A host window function is called only with OVER (PostgreSQL's 42809 in FROM too).
-    if ((reg?.hasWindowFunction(name) ?? false) && !builtins.isSetReturningName(name)) {
-      throw windowRequiresOver(name);
-    }
     // A built-in set-returning name no resolver hook types registers its rows as set-returning
     // functions naming their set kernels (builtin-registration.md §7 step 6c item 4): its calls are
     // matched with the host set-returning functions of the name, as a scalar call is.
@@ -29275,6 +29278,26 @@ export class Engine {
     const probe = new Scope([], this, parent, true, ctes);
     probe.hints = { unseen: [], onClause: false, lateralActive: true };
     const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+    if (builtins.setHook(name) === HOOK_NONE && !builtins.isSetReturningName(name)) {
+      // Resolve the call itself, including named arguments, host hooks and aggregate errors.
+      const call: Expr = {
+        kind: "funcCall",
+        name,
+        args,
+        argNames,
+        star: false,
+        distinct: false,
+        variadic: false,
+        loc,
+      };
+      const { node, type } = resolve(probe, call, null, forbidden, ptypes);
+      noColumnDefinitions(name, columnDefs);
+      const table = srfTable(builtins, name, alias, typeFromResolved(type));
+      if (rtCollatable(type)) {
+        setSyntheticCollation(table.columns[0]!, deriveCollation(probe, call));
+      }
+      return { table, srf: { kind: "scalar", args: [node] } };
+    }
     try {
       return hostOperandStep(
         probe,
@@ -29329,14 +29352,14 @@ export class Engine {
     };
     checkNamedCall(fc);
     // A column-definition list is the record call's row type, which its context describes.
-    let defCols: Column[] = [];
+    const defCols: Column[] = [];
     if (columnDefs !== null) {
       checkColdefNames(columnDefs);
       const fields: { name: string; type: ResolvedType }[] = [];
       for (const d of columnDefs) {
-        const ty = this.resolveColdefType(d);
-        defCols.push(syntheticColumn(d.name, ty));
-        fields.push({ name: d.name, type: resolvedTypeOfCol(ty, this) });
+        const col = this.resolveRecordColumn(d);
+        defCols.push(col);
+        fields.push({ name: d.name, type: resolvedTypeOfCol(col.type, this) });
       }
       argScope.srfRow = { kind: "composite", name: null, fields };
     }
@@ -29395,7 +29418,6 @@ export class Engine {
         }
         table = srfTableCols(alias ?? name, null, []);
         table.columns = defCols;
-        defCols = [];
         break;
       }
     }
@@ -29418,7 +29440,13 @@ export class Engine {
     }
     return {
       table,
-      srf: { kind: "host", args: [m.host], hostCols: cols, hostRows: set.rows },
+      srf: {
+        kind: "host",
+        args: [m.host],
+        hostCols: cols,
+        recordCols: defCols,
+        hostRows: set.rows,
+      },
     };
   }
 
@@ -29497,6 +29525,62 @@ export class Engine {
     );
   }
 
+  // Keep a domain's erased type and declaration together in a record or JSON_TABLE column.
+  private domainRecordColumn(
+    name: string,
+    typeName: string,
+    tm: TypeMod | null,
+    scalarOnly: boolean,
+  ): Column | null {
+    const er = eraseDecl(this.readSnap(), typeName, tm);
+    if (er === null) return null;
+    this.traceType(er.domain.name);
+    const d = this.readSnap().domain(er.domain.name)!;
+    const ty: Type = er.domain.element ? { kind: "array", elem: d.type } : d.type;
+    if (scalarOnly && ty.kind !== "scalar" && !(ty.kind === "host" && ty.entry?.preloaded())) {
+      throw engineError(
+        "feature_not_supported",
+        "a non-scalar JSON record column is not supported yet",
+      );
+    }
+    return {
+      ...syntheticColumn(name, ty),
+      domain: er.domain,
+      decimal: d.decimal,
+      varcharLen: d.varcharLen,
+      temporal: d.temporal,
+      collation: d.collation,
+    };
+  }
+
+  private resolveRecordColumn(d: TypeFieldDef): Column {
+    return (
+      this.domainRecordColumn(d.name, d.typeName, d.typeMod, false) ??
+      syntheticColumn(d.name, this.resolveColdefType(d))
+    );
+  }
+
+  // A typed record source (unnest, host, JSON_TABLE) applies a domain's base modifier first.
+  assignRecordColumn(col: Column, v: Value, rng: StmtRng, m: Meter): Value {
+    if (col.domain != null) {
+      v = coerceForStore(
+        v,
+        this.readSnap().resolveColType(col.type),
+        col.decimal,
+        col.varcharLen,
+        col.temporal,
+        hostTypmodOf(col.type),
+        false,
+        col.name,
+        this.meteredInputZone(m),
+      );
+    }
+    if (col.domain != null || col.type.kind === "composite" || col.type.kind === "array") {
+      this.enforceColumnDomain(col, v, rng, m);
+    }
+    return v;
+  }
+
   // resolveJsonRecord resolves a json/jsonb RECORD-returning SRF (R1 — `json[b]_to_record` /
   // `json[b]_to_recordset`, json-table.md §2): the one argument is a json/jsonb document; the output
   // columns come from the C0 col-def list `AS t(col type, …)` (required — else 42601). The synthetic
@@ -29532,6 +29616,11 @@ export class Engine {
     checkColdefNames(columnDefs);
     const columns: Column[] = [];
     for (const d of columnDefs) {
+      const column = this.domainRecordColumn(d.name, d.typeName, d.typeMod, true);
+      if (column !== null) {
+        columns.push(column);
+        continue;
+      }
       // A composite/array column type in the col-def list is a deferred 0A000 follow-on.
       if (
         d.typeName.endsWith("[]") ||
@@ -29608,26 +29697,19 @@ export class Engine {
     if (ctype === undefined) {
       throw engineError("undefined_object", "composite type no longer exists");
     }
-    // Filling a composite with domain-typed fields would skip their checks: a follow-on
-    // (spec/design/domain.md §4).
-    if (ctype.fields.some((f) => f.domain != null)) {
-      throw engineError(
-        "feature_not_supported",
-        `${name} of a composite type with domain-typed fields (${ctype.name}) is not supported yet`,
-      );
-    }
     const columns: Column[] = ctype.fields.map((f: CompositeField) => ({
       name: f.name,
       type: f.type,
       decimal: f.decimal,
       varcharLen: f.varcharLen,
       temporal: f.temporal,
+      domain: f.domain ?? null,
       primaryKey: false,
       notNull: false,
       default: null,
       defaultExpr: null,
       identity: null,
-      collation: null,
+      collation: f.domain == null ? null : this.readSnap().domain(f.domain.name)!.collation,
     }));
     // The SECOND argument is the json/jsonb document.
     const { node: doc, type } = resolveAdopting(
@@ -29725,6 +29807,19 @@ export class Engine {
     };
   }
 
+  private jtScalarColumn(name: string, typeName: string, array: boolean): Column {
+    if (array) {
+      throw engineError(
+        "feature_not_supported",
+        "an array JSON_TABLE column is not supported yet",
+      );
+    }
+    return (
+      this.domainRecordColumn(name, typeName, null, true) ??
+      jtColumn(name, jtScalarType(this, typeName), null)
+    );
+  }
+
   // resolveJtColumns recursively resolves a `JSON_TABLE` COLUMNS tree, flattening the leaf columns
   // into `outColumns` (pre-order, declaration order) and assigning each its flat output index. Port
   // of impl/rust/src/executor.rs `resolve_jt_columns`.
@@ -29749,13 +29844,8 @@ export class Engine {
           break;
         }
         case "regular": {
-          if (col.array) {
-            throw engineError(
-              "feature_not_supported",
-              "an array JSON_TABLE column is not supported yet",
-            );
-          }
-          const st = jtScalarType(this, col.typeName);
+          const column = this.jtScalarColumn(col.name, col.typeName, col.array);
+          const st = column.type;
           if (!col.keepQuotes) {
             throw engineError(
               "feature_not_supported",
@@ -29771,13 +29861,14 @@ export class Engine {
           }
           const compiled = jtCompilePath(col.path, col.name);
           const idx = outColumns.length;
-          outColumns.push(jtColumn(col.name, st, null));
+          outColumns.push(column);
           const empty = resolveJsonBehavior(argScope, col.onEmpty, "null", st, ptypes);
           const error = resolveJsonBehavior(argScope, col.onError, "null", st, ptypes);
           resolved.push({
             kind: "regular",
             idx,
             returning: st,
+            column,
             decimal: null,
             path: compiled,
             query,
@@ -29790,14 +29881,16 @@ export class Engine {
           break;
         }
         case "exists": {
-          const st = jtScalarType(this, col.typeName);
+          const column = this.jtScalarColumn(col.name, col.typeName, col.array);
+          const st = column.type;
           const compiled = jtCompilePath(col.path, col.name);
           const idx = outColumns.length;
-          outColumns.push(jtColumn(col.name, st, null));
+          outColumns.push(column);
           resolved.push({
             kind: "exists",
             idx,
             returning: st,
+            column,
             path: compiled,
             onError: col.onError ?? "false",
           });
@@ -29990,19 +30083,7 @@ export class Engine {
     alias: string | null,
   ): Table {
     checkColdefNames(defs);
-    const columns: Column[] = defs.map((d) => ({
-      name: d.name,
-      type: this.resolveColdefType(d),
-      decimal: null,
-      varcharLen: null,
-      temporal: null,
-      primaryKey: false,
-      notNull: false,
-      default: null,
-      defaultExpr: null,
-      identity: null,
-      collation: null,
-    }));
+    const columns = defs.map((d) => this.resolveRecordColumn(d));
     const mismatch = "function return row and query-specified return row do not match";
     if (fields.length !== columns.length) {
       throw engineError("datatype_mismatch", mismatch).withDetail(
@@ -30040,20 +30121,6 @@ export class Engine {
       }
       const rdesc = rangeByName(n);
       if (rdesc !== undefined) return { kind: "range", elem: rangeElemType(rangeElemOf(rdesc)) };
-      // A domain in a column-definition list is a follow-on (spec/design/domain.md §4).
-      if (this.readSnap().domain(n) !== undefined) {
-        throw engineError(
-          "feature_not_supported",
-          `a domain (${n}) in a column definition list is not supported yet`,
-        );
-      }
-      // A composite with domain-typed fields would be filled without the domain checks.
-      if (this.readSnap().types.get(n)?.fields.some((f) => f.domain != null)) {
-        throw engineError(
-          "feature_not_supported",
-          `a composite type with domain-typed fields (${n}) in a column definition list is not supported yet`,
-        );
-      }
       const ut = this.readSnap().userType(n);
       if (ut !== null) return ut;
       throw engineError("undefined_object", "type does not exist: " + n);
@@ -30309,18 +30376,21 @@ export class Engine {
   }
 
   // jedTypesRows generates the rows of the jed_types catalog relation (introspection.md §5.3): one
-  // row per user-defined type of the scope's snapshot, in ascending name byte order. Every
-  // user type is a composite today. Cost mirrors jedTablesRows.
+  // row per user-defined type of the scope's snapshot, in ascending name byte order across kinds.
   private jedTypesRows(srf: SrfPlan, meter: Meter): Row[] {
     const snap = this.snapForScope(srf.introspectScope!);
     if (snap === undefined) {
       throw engineError("undefined_table", `database "${srf.introspectScope}" is not attached`);
     }
     const out: Row[] = [];
-    for (const ty of snap.compositeTypesSorted()) {
+    const names = [...snap.types.keys(), ...snap.enums.keys(), ...snap.domains.keys()].sort(
+      compareTextC,
+    );
+    for (const name of names) {
       meter.guard();
       meter.charge(COSTS.generatedRow);
-      out.push([textValue(ty.name), textValue("composite")]);
+      const kind = snap.enums.has(name) ? "enum" : snap.domains.has(name) ? "domain" : "composite";
+      out.push([textValue(name), textValue(kind)]);
     }
     return out;
   }
@@ -30634,11 +30704,12 @@ export class Engine {
       meter.charge(COSTS.generatedRow);
       let row: Row;
       if (e.kind === "composite") {
+        row = [];
         for (let i = 0; i < e.fields.length; i++) {
           if (shouldCooperate()) yield COOPERATE;
           checkRecordFieldValue(e.fields[i]!, cols[i]!.type);
+          row.push(this.assignRecordColumn(cols[i]!, e.fields[i]!, env.rng, meter));
         }
-        row = [...e.fields];
       } else {
         row = cols.map((): Value => ({ kind: "null" }));
       }
@@ -30684,19 +30755,16 @@ export class Engine {
     let base: Row | null = null;
     if (srf.kind === "json_record" && srf.args.length === 2) {
       const bv = yield* evalExprSteps(srf.args[1]!, [], env, meter);
-      base =
-        bv.kind === "composite"
-          ? bv.fields
-          : (srf.recordCols ?? []).map(() => nullValue() as Value);
+      base = bv.kind === "composite" ? bv.fields : null;
     }
     if (arg.kind === "null") {
       // A NULL document: populate_record returns the base row unchanged (PostgreSQL returns the
       // record argument as is — one row, all NULL for a NULL base); every other form yields no rows
       // (PG; the empty_on_null discipline).
-      if (srf.kind === "json_record" && srf.recordSet !== true && base !== null) {
+      if (srf.kind === "json_record" && srf.recordSet !== true && srf.args.length === 2) {
         meter.guard();
         meter.charge(COSTS.generatedRow);
-        return [base];
+        return [base ?? srf.recordCols!.map(() => nullValue())];
       }
       return [];
     }
@@ -30894,6 +30962,9 @@ export class Engine {
     e.core = null;
     e.attachedCommitted = attached;
     e.session = SessionState.frozenRead(this.session, tempSnap);
+    // Domain assignments in FROM functions use the cursor's own statement snapshot.
+    e.domainPlans = { catGen: -1n, entries: new Map() };
+    e.domainPlanDepth = 0;
     e.pageSize = this.pageSize;
     e.paging = this.paging;
     e.path = this.path;
@@ -32640,12 +32711,26 @@ export class Engine {
     const mask = plan.relMasks[ri]!;
     let srfRows: Row[];
     switch (srf.kind) {
+      case "scalar": {
+        const value = yield* evalExprSteps(srf.args[0]!, [], env, meter);
+        meter.guard();
+        meter.charge(COSTS.generatedRow);
+        srfRows = [[value]];
+        break;
+      }
       case "unnest":
         return yield* this.unnestRowsSteps(srf, env, meter, mask);
       case "unnest_record":
         return yield* this.unnestRecordRowsSteps(srf, env, meter, mask);
       case "host":
-        return yield* hostSetRowsSteps(srf.args[0]!, srf.hostCols!, env, meter, mask);
+        return yield* hostSetRowsSteps(
+          srf.args[0]!,
+          srf.hostCols!,
+          env,
+          meter,
+          mask,
+          srf.recordCols,
+        );
       case "generate_series":
         return yield* this.generateSeriesRowsSteps(srf, env, meter, mask);
       case "jsonb_array_elements":
@@ -35392,7 +35477,7 @@ export class Engine {
   private *execHostSetStreamSteps(plan: SelectPlan, env: EvalEnv, meter: Meter): Steps<Emitter> {
     const start = meter.accrued;
     const srf = plan.rels[0]!.srf!;
-    const run = yield* openHostSetSteps(srf.args[0]!, srf.hostCols!, env, meter);
+    const run = yield* openHostSetSteps(srf.args[0]!, srf.hostCols!, env, meter, srf.recordCols);
     const stream = new HostSetStream(
       run,
       plan.filter,
@@ -36401,6 +36486,8 @@ export class Engine {
           r.rows.length === 1 ? subqueryRowValue(r.rows[0]!, slot.rowValued) : nullValue(),
         ),
       };
+    } else if (slot.subKind === "array") {
+      result = { kind: "scalar", node: valueToRExpr(arraySubquery(slot.plan, r.rows)) };
     } else if (slot.subKind === "exists") {
       result = { kind: "exists", value: r.rows.length > 0 !== slot.negated };
     } else if (slot.subKind === "in") {
@@ -47621,7 +47708,7 @@ function joinGroupOutputs(
   names: string[],
   types: ResolvedType[],
   derivs: Deriv[],
-  typmods: Typmod[],
+  typmods: OutputDecl[],
 ): JoinGroupLayout {
   // The flat column behind each star output, in output order. A virtual generated column's output
   // is its expansion, not a bare column (generated-columns.md §5.1), so the star order says which.
@@ -47659,7 +47746,7 @@ function joinGroupOutputs(
     names.push(c.name);
     types.push(resolvedTypeOfCol(c.type, s.catalog));
     derivs.push(catColumnDeriv(c));
-    typmods.push(typmodOfColumn(c));
+    typmods.push(outputDeclOfColumn(c));
   }
   for (const idx of flats) {
     const c = s.columnAt(idx);
@@ -49588,7 +49675,7 @@ export type RExpr =
     };
 
 // SubqueryKind selects which subquery form a "subquery" RExpr is (spec/design/grammar.md §26).
-export type SubqueryKind = "scalar" | "exists" | "in" | "quantified";
+export type SubqueryKind = "scalar" | "array" | "exists" | "in" | "quantified";
 
 // JsonGetOp selects which jsonb accessor operator a "jsonGet" RExpr applies
 // (spec/design/json-sql-functions.md §1): "arrow" `->` — field by key (text arg) or element by
@@ -50051,6 +50138,7 @@ export type PlanRel = {
 //                                 declared columns.
 export type SrfKind =
   | "generate_series"
+  | "scalar"
   | "unnest"
   // unnest(record[]) AS u(c type, …) — one row per anonymous-record element, its fields spread over
   // the column-definition list's columns (recordCols; composite.md §13).
@@ -50484,6 +50572,7 @@ export type JtCol =
   | {
       kind: "regular";
       idx: number;
+      column: Column;
       returning: Type;
       decimal: DecimalTypmod | null;
       path: string;
@@ -50498,7 +50587,14 @@ export type JtCol =
       onErrorDefault: RExpr | null;
     }
   // An `EXISTS` column: JSON_EXISTS of `path`, coerced to `returning` (bool/int).
-  | { kind: "exists"; idx: number; returning: Type; path: string; onError: JsonOnBehavior }
+  | {
+      kind: "exists";
+      idx: number;
+      column: Column;
+      returning: Type;
+      path: string;
+      onError: JsonOnBehavior;
+    }
   // A `NESTED PATH` subtree: expanded over the row item (the default-plan LEFT OUTER / sibling UNION).
   | { kind: "nested"; path: string; columns: JtCol[] };
 
@@ -50646,20 +50742,28 @@ export function jsonRecordRow(
     const subs = verbatimObjectMembers(verbatim);
     return cols.map((col, ci) => {
       const sub = subs.findLast((m) => m.key === col.name)?.value; // last wins
-      if (sub === undefined) return base === null ? nullValue() : base[ci]!;
-      return coerceJsonMemberVerbatim(sub, col.type, typmodOfColumn(col), env, meter);
+      if (sub === undefined && base !== null) return base[ci]!;
+      const v =
+        sub === undefined
+          ? nullValue()
+          : coerceJsonMemberVerbatim(sub, col.type, typmodOfColumn(col), env, meter);
+      if (col.domain != null) env.exec.enforceColumnDomain(col, v, env.rng, meter);
+      return v;
     });
   }
   const row: Value[] = [];
   cols.forEach((col, ci) => {
     const member = node.members.findLast((m) => m.key === col.name)?.value; // last wins
-    if (member === undefined) {
-      row.push(base === null ? nullValue() : base[ci]!);
-    } else if (member.kind === "null") {
-      row.push(nullValue()); // a JSON null overrides a base field
-    } else {
-      row.push(coerceJsonMember(member, col.type, typmodOfColumn(col), env, meter));
+    if (member === undefined && base !== null) {
+      row.push(base[ci]!);
+      return;
     }
+    const v =
+      member === undefined || member.kind === "null"
+        ? nullValue()
+        : coerceJsonMember(member, col.type, typmodOfColumn(col), env, meter);
+    if (col.domain != null) env.exec.enforceColumnDomain(col, v, env.rng, meter);
+    row.push(v);
   });
   return row;
 }
@@ -51113,6 +51217,10 @@ export function* expandJtLevelSteps(
     const local: JtAssign = [];
     for (const col of cols) {
       if (shouldCooperate()) yield COOPERATE;
+      if ((col.kind === "regular" || col.kind === "exists") && col.column.domain != null) {
+        local.push([col.idx, yield* evalJtDomainSteps(item, col, vars, env, meter)]);
+        continue;
+      }
       switch (col.kind) {
         case "ordinality":
           local.push([col.idx, intValue(ord)]);
@@ -51193,6 +51301,105 @@ export function* expandJtNestedSteps(
   }
   if (union.length === 0) union.push([]);
   return union;
+}
+
+// Domain failures on the input honor ON ERROR. The fallback itself must satisfy the domain.
+function jtAssignmentError(e: unknown): e is EngineError {
+  return (
+    e instanceof EngineError &&
+    (e.code().startsWith("22") || e.code() === "23502" || e.code() === "23514")
+  );
+}
+
+function* evalJtDomainSteps(
+  item: JsonNode,
+  col: Extract<JtCol, { kind: "regular" | "exists" }>,
+  vars: JsonPathVars,
+  env: EvalEnv,
+  meter: Meter,
+): Steps<Value> {
+  const defaults: JsonDefaults =
+    col.kind === "regular"
+      ? { onEmpty: col.onEmptyDefault, onError: col.onErrorDefault, row: [] }
+      : { onEmpty: null, onError: null, row: [] };
+  const assign = (value: Value): Value => {
+    if (
+      col.kind === "exists" &&
+      value.kind === "bool" &&
+      col.returning.kind === "scalar" &&
+      isInteger(col.returning.scalar)
+    ) {
+      value = intValue(value.value ? 1n : 0n);
+    }
+    return env.exec.assignRecordColumn(col.column, value, env.rng, meter);
+  };
+  let behavior = col.onError;
+  let clause: "empty" | "error" = "error";
+  let cause: EngineError;
+  const p = jsonPathCompileMetered(col.path, meter, env.environment.property());
+  try {
+    if (col.kind === "exists") {
+      if (
+        col.returning.kind !== "scalar" ||
+        !(isInteger(col.returning.scalar) || isBool(col.returning.scalar))
+      ) {
+        throw engineError(
+          "feature_not_supported",
+          "an EXISTS JSON_TABLE column must be boolean or integer this slice",
+        );
+      }
+      return assign(boolValue(jsonPathEval(p, item, { exists: true, vars }, meter).length > 0));
+    }
+    const seq = jsonPathEval(p, item, jtEval(vars), meter);
+    if (seq.length === 0 && (!col.query || col.wrapper === "without")) {
+      behavior = col.onEmpty;
+      clause = "empty";
+      cause = engineError("no_sql_json_item", "no SQL/JSON item");
+    } else {
+      return assign(
+        yield* evalJsonSqlResultSteps(
+          col.query ? "query" : "value",
+          seq,
+          col.returning,
+          null,
+          col.wrapper,
+          "error",
+          "error",
+          defaults,
+          false,
+          env,
+          meter,
+        ),
+      );
+    }
+  } catch (e) {
+    if (!jtAssignmentError(e)) throw e;
+    cause = e;
+  }
+  const fallback = yield* applyJsonBehaviorSteps(
+    behavior,
+    clause,
+    defaults,
+    cause,
+    col.returning,
+    env,
+    meter,
+  );
+  try {
+    return assign(fallback);
+  } catch (e) {
+    if (!jtAssignmentError(e)) throw e;
+    const label =
+      behavior === "emptyArray"
+        ? "EMPTY ARRAY"
+        : behavior === "emptyObject"
+          ? "EMPTY OBJECT"
+          : behavior.toUpperCase();
+    throw engineError(
+      "datatype_mismatch",
+      `could not coerce ON ${clause.toUpperCase()} expression (${label}) to the RETURNING type`,
+    ).withDetail(e.message);
+  }
 }
 
 // evalJtRegular evaluates a regular `JSON_TABLE` column over a row item — JSON_VALUE (scalar) /
@@ -51409,8 +51616,8 @@ export type SelectPlan = {
   // columnDerivs is each output column's collation derivation (collation.md §1 "Derived relations"),
   // carried into a derived table / CTE over this SELECT.
   columnDerivs: Deriv[];
-  // columnTypmods is each output column's typmod (create-table-as.md §2), carried the same way.
-  columnTypmods: Typmod[];
+  // columnDecls is each output column's domain and typmod (create-table-as.md §2).
+  columnDecls: OutputDecl[];
   distinct: boolean;
   // distinctOn is the number of leading order keys that form a DISTINCT ON dedup key (0 = none). The
   // sorted rows keep the first of each run of equal keys, before LIMIT/OFFSET and projection
@@ -51643,8 +51850,8 @@ export type SetOpPlan = {
   // operations"): the inputs' common collation, implicit (an explicit input is demoted), "conflicted"
   // for a UNION ALL column over conflicting implicit collations, none for a non-text column.
   columnDerivs: Deriv[];
-  // columnTypmods is each output column's typmod: the inputs' common typmod (create-table-as.md §2).
-  columnTypmods: Typmod[];
+  // Each output column keeps the inputs' common domain and typmod (create-table-as.md §2).
+  columnDecls: OutputDecl[];
   order: OrderSlot[];
   limit: bigint | null;
   offset: bigint | null;
@@ -51669,8 +51876,8 @@ export type ValuesPlan = {
   // columnDerivs is each column's common collation across the rows (spec/design/collation.md §1), as
   // for a UNION ALL column — a VALUES list never errors on an implicit conflict.
   columnDerivs: Deriv[];
-  // columnTypmods is each column's common typmod across the rows (create-table-as.md §2).
-  columnTypmods: Typmod[];
+  // Each column keeps the rows' common domain and typmod (create-table-as.md §2).
+  columnDecls: OutputDecl[];
 };
 
 // WithPlan is a planned nested `WITH … query_expr` (spec/design/cte.md §7): the nested CTE bindings
@@ -51713,11 +51920,11 @@ export function queryPlanColumnDerivs(plan: QueryPlan): Deriv[] {
   return plan.columnDerivs;
 }
 
-// queryPlanColumnTypmods returns the plan's per-output-column typmods (spec/design/create-table-as.md
+// queryPlanColumnDecls returns the plan's per-output-column typmods (spec/design/create-table-as.md
 // §2) — what a derived table / CTE synthetic column records and a `CREATE TABLE … AS` column keeps.
-export function queryPlanColumnTypmods(plan: QueryPlan): Typmod[] {
-  if (plan.kind === "with") return queryPlanColumnTypmods(plan.body);
-  return plan.columnTypmods;
+export function queryPlanColumnDecls(plan: QueryPlan): OutputDecl[] {
+  if (plan.kind === "with") return queryPlanColumnDecls(plan.body);
+  return plan.columnDecls;
 }
 
 // ScanCache is a prepared statement's memoized scan plan (spec/design/api.md §2.4): the resolved
@@ -52552,7 +52759,7 @@ export function newHostAcc(h: HostAggEntry): Acc {
 // checkArrayAggInput validates one input of array_agg over arrays (PostgreSQL accumArrayResultArr,
 // aggregates.md §23): a NULL is 22004, an empty first input 2202E, a result past MAXDIM 54000, and an
 // input whose shape differs from the first's 2202E. The first input is kept in a.cur as the shape.
-function checkArrayAggInput(a: Acc, v: Value): void {
+function checkArrayAggInput(a: Pick<Acc, "cur">, v: Value): void {
   if (v.kind === "null")
     throw engineError("null_value_not_allowed", "cannot accumulate null arrays");
   if (v.kind !== "array") throw new Error("a nested array_agg holds only arrays");
@@ -52579,6 +52786,15 @@ function checkArrayAggInput(a: Acc, v: Value): void {
     );
 }
 
+// ARRAY(query) uses array_agg's shape checks and stacking, with an empty array for zero rows.
+export function arraySubquery(plan: QueryPlan, rows: Row[]): Value {
+  const elems = rows.map((row) => row[0]!);
+  if (plan.columnTypes[0]!.kind !== "array" || elems.length === 0) return arrayValue(elems);
+  const shape = { cur: null };
+  for (const elem of elems) checkArrayAggInput(shape, elem);
+  return finalizeArrayAgg("arrayAggArray", elems);
+}
+
 // finalizeArrayAgg builds array_agg's result over a non-empty group's inputs (aggregates.md §23): a
 // 1-D array of the inputs, or — over array inputs, whose shapes the fold has already matched — the
 // inputs stacked into one more dimension (lower bound 1).
@@ -52586,7 +52802,10 @@ export function finalizeArrayAgg(plan: AggPlan, elems: Value[]): Value {
   if (plan === "arrayAgg") return arrayValue(elems.slice());
   const first = elems[0] as { dims: number[]; lbounds: number[] };
   const elements: Value[] = [];
-  for (const e of elems) elements.push(...(e as { elements: Value[] }).elements);
+  // A subarray may exceed the runtime's maximum argument count.
+  for (const e of elems) {
+    for (const element of (e as { elements: Value[] }).elements) elements.push(element);
+  }
   return {
     kind: "array",
     dims: [elems.length, ...first.dims],
@@ -54363,6 +54582,7 @@ function typeHasUserType(ty: Type): boolean {
 export function rejectCheckStructure(e: Expr, hosts: HostFunctions | null): void {
   switch (e.kind) {
     case "scalarSubquery":
+    case "arraySubquery":
     case "exists":
     case "inSubquery":
     case "quantifiedSubquery":
@@ -54461,6 +54681,7 @@ export function rejectDefaultStructure(e: Expr, hosts: HostFunctions | null): vo
         "cannot use column reference in DEFAULT expression",
       );
     case "scalarSubquery":
+    case "arraySubquery":
     case "exists":
     case "inSubquery":
     case "quantifiedSubquery":
@@ -54567,6 +54788,7 @@ export function indexKeyLabel(k: IndexKey, t: Table): string {
 export function indexExprHasSubquery(e: Expr): boolean {
   switch (e.kind) {
     case "scalarSubquery":
+    case "arraySubquery":
     case "exists":
     case "inSubquery":
     case "quantifiedSubquery":
@@ -55406,7 +55628,16 @@ export function resolveHostOrderedSet(
     sorts.push(k.sort);
   }
   const call = { name, args, distinct: false, star: false, withinGroup: fc.withinGroup };
-  const h = resolveAggregateCall(scope, call, sub, params, rargs, tys, false);
+  // A matching reserved ordinary aggregate raises 42809 in the matcher.
+  const h = resolveAggregateCall(
+    scope,
+    call,
+    sub,
+    params,
+    rargs,
+    tys,
+    isAggregateName(reservedOf(scope), name),
+  );
   const host = h.entry;
   if (host.numDirect !== nd) {
     // PostgreSQL's check after resolving the undivided list: the division must be the declared one.
@@ -55479,7 +55710,7 @@ function resolveAggFilter(scope: Scope, filter: Expr | null, params: ParamTypes)
 
 // aggSortKeyExpr is the expression an aggregate sort key orders by: its general expression, or the
 // (qualified) column reference a column key names.
-function aggSortKeyExpr(key: OrderKey): Expr {
+export function aggSortKeyExpr(key: OrderKey): Expr {
   if (key.expr !== null && key.expr !== undefined) return key.expr;
   if (key.qualifier !== null && key.qualifier !== undefined && key.qualifier !== "")
     return { kind: "qualifiedColumn", qualifier: key.qualifier, name: key.column, loc: key.loc };
@@ -56214,12 +56445,14 @@ function resolveWindowCallWith(
     });
     return { node: { kind: "column", index: slot }, type: result };
   } else {
-    // A known non-window function is PostgreSQL's 42809 (no hint); an unknown name is its
-    // function-lookup failure (error-fields.md §11.7).
-    const err = engineError("undefined_function", `${lname} is not a window function`);
-    const hostFns = hostRegistryOf(scope);
-    const known = reservedOf(scope).isScalarFunc(lname) || (hostFns?.hasFunction(lname) ?? false);
-    throw known ? err.noHint() : err.hinted(FUNCTION_NO_MATCH);
+    // Only a matching scalar overload makes OVER invalid (42809).
+    resolveFuncCall(
+      scope,
+      { ...e, argNames: e.argNames ?? [], variadic: e.variadic ?? false, distinct: false },
+      sub,
+      params,
+    );
+    throw engineError("wrong_object_type", `${lname} is not a window function`).noHint();
   }
   // Resolve the window definition (PARTITION BY / ORDER BY expressions → slots, explicit frame).
   // Keys resolve in `sub` (the grouped collecting ctx sharing ag.specs, or plain Forbidden); a
@@ -59447,7 +59680,8 @@ export function discardSafe(e: RExpr): boolean {
     case "initPlan": {
       const slot = e.slot;
       if (!slot.attemptSafe) return false;
-      if (slot.subKind === "scalar" || slot.subKind === "exists") return true;
+      if (slot.subKind === "scalar" || slot.subKind === "array" || slot.subKind === "exists")
+        return true;
       if (slot.subKind === "in")
         return slot.points === undefined && e.lhs !== null && discardSafe(e.lhs);
       return false;

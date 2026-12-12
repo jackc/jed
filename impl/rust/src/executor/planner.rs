@@ -408,6 +408,7 @@ impl Engine {
                             let resolved = self
                                 .resolve_srf(
                                     &tref.name,
+                                    tref.pos.src,
                                     args,
                                     tref.arg_names.as_deref(),
                                     tref.alias.as_deref(),
@@ -424,6 +425,7 @@ impl Engine {
                                 self.plan_again(ctes, || {
                                     self.resolve_srf(
                                         &tref.name,
+                                        tref.pos.src,
                                         args,
                                         tref.arg_names.as_deref(),
                                         tref.alias.as_deref(),
@@ -440,6 +442,7 @@ impl Engine {
                         } else {
                             self.resolve_srf(
                                 &tref.name,
+                                tref.pos.src,
                                 args,
                                 tref.arg_names.as_deref(),
                                 tref.alias.as_deref(),
@@ -1371,7 +1374,7 @@ impl Engine {
                 mut column_names,
                 mut column_types,
                 mut column_derivs,
-                mut column_typmods,
+                mut column_decls,
             ) = resolve_projections(&scope, items_ref, &mut agg_ctx, ptypes)?;
             // The rest runs in its own frame: the projection's subqueries recurse through the call
             // above, so that recursion carries only this prefix (spec/design/cost.md §7.1).
@@ -1388,7 +1391,7 @@ impl Engine {
                         column_names.push(name);
                         column_types.push(ty);
                         column_derivs.push(Deriv::None);
-                        column_typmods.push(Typmod::NONE);
+                        column_decls.push(OutputDecl::default());
                         Ok(())
                     })?;
                 }
@@ -1400,7 +1403,7 @@ impl Engine {
                             &mut column_names,
                             &mut column_types,
                             &mut column_derivs,
-                            &mut column_typmods,
+                            &mut column_decls,
                         )?)
                     } else {
                         None
@@ -2076,7 +2079,10 @@ impl Engine {
                             let record_cols = if matches!(
                                 kind,
                                 SrfKind::JsonRecord { .. } | SrfKind::UnnestRecord
-                            ) {
+                            ) || (matches!(kind, SrfKind::Host)
+                                && synthetic[si].columns.iter().any(|c| {
+                                    c.domain.is_some() || c.ty.is_composite() || c.ty.is_array()
+                                })) {
                                 match renamed_record_cols.iter().position(|(at, _)| *at == si) {
                                     Some(k) => renamed_record_cols.swap_remove(k).1,
                                     None => synthetic[si].columns.clone(),
@@ -2162,7 +2168,7 @@ impl Engine {
                         column_names,
                         column_types,
                         column_derivs,
-                        column_typmods,
+                        column_decls,
                         distinct: sel.distinct && distinct_on == 0,
                         distinct_on,
                         limit: resolve_row_count(self, sel.limit, true, ptypes)?,
@@ -2375,7 +2381,7 @@ impl Engine {
                     column_names,
                     column_types,
                     column_derivs,
-                    column_typmods,
+                    column_decls,
                     order,
                     limit,
                     offset,
@@ -2393,7 +2399,7 @@ impl Engine {
                     column_names,
                     column_types,
                     column_derivs,
-                    column_typmods,
+                    column_decls,
                     order,
                     limit,
                     offset,
@@ -2730,7 +2736,7 @@ fn join_group_outputs(
     names: &mut Vec<String>,
     types: &mut Vec<ResolvedType>,
     derivs: &mut Vec<Deriv>,
-    typmods: &mut Vec<Typmod>,
+    typmods: &mut Vec<OutputDecl>,
 ) -> Result<JoinGroupLayout> {
     // `pos[flat]` is the output position of the scope's flat column `flat`.
     let mut pos: Vec<usize> = vec![usize::MAX; scope.width()];
@@ -2774,7 +2780,7 @@ fn join_group_outputs(
         names.push(c.name.clone());
         types.push(resolved_type_of_col(&c.ty, scope.catalog));
         derivs.push(cat_column_deriv(c));
-        typmods.push(Typmod::of_column(c));
+        typmods.push(OutputDecl::of_column(c));
     }
     for idx in &flats {
         let c = scope.column_at(*idx);

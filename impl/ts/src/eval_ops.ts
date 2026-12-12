@@ -1263,6 +1263,7 @@ export function exprLocation(e: Expr): number | undefined {
     case "greatestLeast":
     case "extract":
     case "scalarSubquery":
+    case "arraySubquery":
     case "exists":
     case "jsonCtor":
     case "jsonExists":

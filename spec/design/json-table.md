@@ -78,6 +78,13 @@ extra member is ignored. A `json` document keeps duplicate keys and the **last**
 (PostgreSQL hashes the object; `jsonb` is already canonical), and only the winning member is
 coerced.
 
+A scalar domain in the list or the base composite keeps its domain declaration. Convert each member
+under the base type modifier and check the domain before moving to the next field
+([domain.md](domain.md) §4). This includes a JSON null and a missing member without a non-NULL
+base row. A member absent from a non-NULL base row's document keeps the existing field unchanged,
+and a NULL document makes no assignments. The same restrictions on container and enum conversions
+apply to their domains.
+
 **A `json` document's members convert from their source text**, as PostgreSQL's json populate path
 does: `json` is the type that keeps its text, so a member is never re-rendered. A string member is
 its de-escaped content; any other member is its exact sub-text (a container keeps its whitespace
@@ -162,6 +169,18 @@ and derived-table paths already share:
   current row item. Each `NESTED` level adds one to the SQL parser's nesting counter
   (`MAX_EXPR_DEPTH`, [cost.md §7](cost.md); [json.md §6.4](json.md)), so a deep `NESTED` chain is
   `54001` at parse time.
+
+Regular and `EXISTS` columns require scalar types. Any array spelling (`T[]`, `T[n]`, `T ARRAY`
+or `T ARRAY[n]`, [array.md §1](array.md)) raises `0A000` at column resolution, before any row
+is read. The column's `ON ERROR` clause cannot catch a type declaration error.
+
+A regular or `EXISTS` column may declare a domain over a supported type. It keeps its domain
+and checks the converted value, including NULL. Failure of this conversion or domain check takes
+the column's `ON ERROR` behavior. `ERROR ON ERROR` propagates the original error. If a behavior's
+result itself fails the domain check, including an implicit NULL for `ON EMPTY` or `ON ERROR`,
+raise `42804` with the domain error as detail. Errors evaluating the default expression itself
+propagate as usual. An outer or
+sibling join padding a nested column with NULL makes no assignment to that column.
 
 **The default plan (T1) — parent→child LEFT OUTER, sibling NESTED paths UNIONed:**
 

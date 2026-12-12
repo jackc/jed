@@ -40,6 +40,7 @@ export function generatedExprOf(def: GeneratedDef): DefaultExpr {
 export function rejectGeneratedStructure(e: Expr, hosts: HostFunctions | null): void {
   switch (e.kind) {
     case "scalarSubquery":
+    case "arraySubquery":
     case "exists":
     case "inSubquery":
     case "quantifiedSubquery":

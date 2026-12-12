@@ -15,6 +15,7 @@ import type { Meter } from "./cost.ts";
 import { COSTS } from "./costs.ts";
 import { engineError } from "./errors.ts";
 import type { EvalEnv, ResolvedType, RExpr } from "./executor.ts";
+import type { Column } from "./catalog.ts";
 import { evalExprSteps, evalFilter } from "./eval.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import { coerceSigArg, type HostFuncEntry } from "./extension.ts";
@@ -206,11 +207,21 @@ export class HostSetRun {
   private readonly fn: HostFuncEntry;
   private readonly cols: readonly ResolvedType[];
   private readonly m: Meter;
+  private readonly recordCols: readonly Column[];
+  private readonly env: EvalEnv;
   readonly ctx = new HostContext();
   private rows: HostRows | null = null;
   private done = false;
 
-  constructor(fn: HostFuncEntry, cols: readonly ResolvedType[], m: Meter) {
+  constructor(
+    fn: HostFuncEntry,
+    cols: readonly ResolvedType[],
+    m: Meter,
+    env: EvalEnv,
+    recordCols: readonly Column[],
+  ) {
+    this.env = env;
+    this.recordCols = recordCols;
     this.fn = fn;
     this.cols = cols;
     this.m = m;
@@ -285,7 +296,10 @@ export class HostSetRun {
       }
       const row: Row = new Array<Value>(vals.length);
       for (let i = 0; i < vals.length; i++) {
-        row[i] = checkGenericResult(this.fn, vals[i]!, this.cols[i]!);
+        const v = checkGenericResult(this.fn, vals[i]!, this.cols[i]!);
+        const col = this.recordCols[i];
+        row[i] =
+          col === undefined ? v : this.env.exec.assignRecordColumn(col, v, this.env.rng, this.m);
       }
       return row;
     } catch (err) {
@@ -311,9 +325,10 @@ export function* openHostSetSteps(
   cols: readonly ResolvedType[],
   env: EvalEnv,
   m: Meter,
+  recordCols: readonly Column[] = [],
 ): Steps<HostSetRun> {
   const e = call as HostFuncNode;
-  const run = new HostSetRun(e.fn, cols, m);
+  const run = new HostSetRun(e.fn, cols, m, env, recordCols);
   yield* run.openSteps(e, env);
   return run;
 }
@@ -327,8 +342,9 @@ export function* hostSetRowsSteps(
   env: EvalEnv,
   m: Meter,
   mask: boolean[],
+  recordCols: readonly Column[] = [],
 ): Steps<Row[]> {
-  const run = yield* openHostSetSteps(call, cols, env, m);
+  const run = yield* openHostSetSteps(call, cols, env, m, recordCols);
   try {
     const out: Row[] = [];
     for (;;) {

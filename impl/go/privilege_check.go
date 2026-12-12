@@ -330,7 +330,7 @@ func exprCallsSeqMutator(e *exprNode) bool {
 			}
 		}
 		return false
-	case exprScalarSubquery, exprExists:
+	case exprScalarSubquery, exprArraySubquery, exprExists:
 		return queryCallsSeqMutator(e.Subquery)
 	case exprInSubquery:
 		return exprCallsSeqMutator(&e.InSubquery.Lhs) || queryCallsSeqMutator(&e.InSubquery.Query)
@@ -1417,7 +1417,7 @@ func collectExprPrivs(e *exprNode, req *privReq, locals map[string]bool) {
 		for i := range e.NullIf {
 			collectExprPrivs(&e.NullIf[i], req, locals)
 		}
-	case exprScalarSubquery, exprExists:
+	case exprScalarSubquery, exprArraySubquery, exprExists:
 		collectQueryPrivs(e.Subquery, req, locals)
 	case exprInSubquery:
 		collectExprPrivs(&e.InSubquery.Lhs, req, locals)
@@ -1438,7 +1438,7 @@ func exprReadsColumns(e *exprNode) bool {
 	switch e.Kind {
 	case exprColumn, exprQualifiedColumn:
 		return true
-	case exprScalarSubquery, exprExists, exprInSubquery, exprQuantifiedSubquery:
+	case exprScalarSubquery, exprArraySubquery, exprExists, exprInSubquery, exprQuantifiedSubquery:
 		return true
 	case exprLiteral, exprTypedLiteral, exprParam:
 		return false

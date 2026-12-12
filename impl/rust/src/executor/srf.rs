@@ -19,7 +19,17 @@ impl Engine {
     ) -> EngineError {
         let reg = self.host_registry();
         if reg.reserved_tier().is_set_returning_name(name) || reg.has_set_function(name) {
-            return match self.resolve_srf(name, &[], None, None, None, parent, ctes, ptypes) {
+            return match self.resolve_srf(
+                name,
+                SrcPos::NONE,
+                &[],
+                None,
+                None,
+                None,
+                parent,
+                ctes,
+                ptypes,
+            ) {
                 Ok(_) => star_on_non_aggregate(name),
                 Err(e) if is_undefined_function(&e) => no_zero_arg_function(name),
                 Err(e) => e,
@@ -38,19 +48,16 @@ impl Engine {
         }
     }
 
-    /// Resolve a FROM-clause set-returning function call into a **synthetic one-column relation**
-    /// plus its resolved argument expressions and the [`SrfKind`] selecting its generator
-    /// (spec/design/functions.md §10, array-functions.md §9). Two SRFs exist: `generate_series`
-    /// (2/3 integer args) and the polymorphic `unnest(anyarray)` (1 array arg); any other name →
-    /// `42883`. Non-LATERAL: the args resolve against an EMPTY-local-rels scope whose `parent` is
-    /// the enclosing query, so `$N` and correlated outer columns resolve while a sibling FROM table
-    /// does not (42703/42P01). The produced column's NAME follows PostgreSQL's single-column
+    /// Resolve a table function to a synthetic relation and its generator (functions.md §10).
+    /// Its arguments see earlier FROM items through the implicit lateral parent. A single
+    /// output column's name follows PostgreSQL's single-column
     /// function-alias rule (`srf_column_name`): a named OUT parameter, else the table alias when one
     /// is given (`unnest(xs) AS g` ⇒ column `g`), else the function name. Returns `(synthetic table, resolved args, kind)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_srf<'a>(
         &'a self,
         name: &str,
+        name_pos: SrcPos,
         args: &[Expr],
         arg_names: Option<&[Option<String>]>,
         alias: Option<&str>,
@@ -59,8 +66,7 @@ impl Engine {
         ctes: &'a [&'a CteBinding],
         ptypes: &mut ParamTypes,
     ) -> Result<HostSrfResolved> {
-        // The args see only params/outer — never sibling FROM tables (non-LATERAL); CTE bindings
-        // are inherited so an arg subquery can reference a CTE (cte.md §2).
+        // CTE bindings are inherited so an arg subquery can reference a CTE (cte.md §2).
         let arg_scope = || Scope {
             rels: Vec::new(),
             parent,
@@ -105,10 +111,6 @@ impl Engine {
         if reg.has_set_function(name) && !reg.reserved_tier().is_set_returning_name(name) {
             return host_set(ptypes);
         }
-        // A host window function is called only with OVER (PostgreSQL's 42809 in FROM too).
-        if reg.has_window_function(name) && !reg.reserved_tier().is_set_returning_name(name) {
-            return Err(window_requires_over(name));
-        }
         // A built-in set-returning name no resolver hook types registers its rows as set-returning
         // functions naming their set kernels (builtin-registration.md §7 step 6c item 4): its calls
         // are matched with the host set-returning functions of the name, as a scalar call is.
@@ -117,6 +119,31 @@ impl Engine {
             return host_set(ptypes);
         }
         let arg_scope = arg_scope();
+        if tier.set_hook(name).is_none() && !tier.is_set_returning_name(name) {
+            // Resolve the call itself, including named arguments, host hooks and aggregate errors.
+            let mut call = bare_call(name, false);
+            if let Expr::FuncCall {
+                args: values,
+                arg_names: names,
+                pos,
+                ..
+            } = &mut call
+            {
+                *values = args.to_vec();
+                *names = arg_names.map(|n| Box::new(n.to_vec()));
+                *pos = name_pos;
+            }
+            let (node, ty) = resolve(&arg_scope, &call, None, &mut AggCtx::Forbidden, ptypes)?;
+            no_column_definitions(name, column_defs)?;
+            let mut table = self.srf_table(name, alias, type_from_resolved(&ty)?);
+            if ty.collatable() {
+                set_synthetic_collation(
+                    &mut table.columns[0],
+                    &derive_collation(&arg_scope, &call)?,
+                );
+            }
+            return Ok((table, vec![node], SrfKind::Scalar, None));
+        }
         // A host argument converts by a retry once the resolution as written declines it, into the
         // family of the function's [[set_returning]] rows (host-types.md §5.2 "A resolver-routed
         // function's argument"). The arguments' scope is fresh per call, so is its memo.
@@ -187,6 +214,85 @@ impl Engine {
         .hinted(error_hint::FUNCTION_NO_MATCH))
     }
 
+    /// A domain record column exposes the erased type for expression resolution but keeps
+    /// its declaration for assignment, view dependencies, and projected output columns.
+    fn domain_record_column(
+        &self,
+        name: &str,
+        type_name: &str,
+        tm: &Option<TypeMod>,
+        scalar_only: bool,
+    ) -> Result<Option<Column>> {
+        let Some(er) = self.read_snap().erase_decl(type_name, tm)? else {
+            return Ok(None);
+        };
+        self.trace_type(&er.domain.name);
+        let d = self
+            .read_snap()
+            .domain(&er.domain.name)
+            .expect("erased a domain");
+        let ty = if er.domain.element {
+            Type::Array(Box::new(d.ty.clone()))
+        } else {
+            d.ty.clone()
+        };
+        if scalar_only
+            && ty.as_scalar().is_none()
+            && !matches!(&ty,Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.scalarless_builtin()))
+        {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "a non-scalar JSON record column is not supported yet",
+            ));
+        }
+        let mut col = jt_column(name, ty, d.decimal);
+        col.varchar_len = d.varchar_len;
+        col.temporal = d.temporal;
+        col.collation = d.collation.clone();
+        col.domain = Some(er.domain);
+        Ok(Some(col))
+    }
+
+    pub(crate) fn resolve_record_column(&self, d: &TypeFieldDef) -> Result<Column> {
+        if let Some(col) = self.domain_record_column(&d.name, &d.type_name, &d.type_mod, false)? {
+            return Ok(col);
+        }
+        Ok(jt_column(&d.name, self.resolve_coldef_type(d)?, None))
+    }
+
+    fn jt_scalar_column(&self, name: &str, type_name: &str, array: bool) -> Result<Column> {
+        if array {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "an array JSON_TABLE column is not supported yet",
+            ));
+        }
+        if let Some(col) = self.domain_record_column(name, type_name, &None, true)? {
+            return Ok(col);
+        }
+        Ok(jt_column(name, jt_scalar_type(self, type_name)?, None))
+    }
+
+    /// Typed sources (unnest, host, JSON_TABLE) apply a domain's base modifier before checks.
+    pub(crate) fn assign_record_column(
+        &self,
+        col: &Column,
+        v: Value,
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<Value> {
+        let v = if col.domain.is_some() {
+            let ct = self.read_snap().resolve_col_type(&col.ty);
+            self.metered_store(meter, |iz| {
+                coerce_for_store(v, &ct, Typmod::of_column(col), false, &col.name, iz)
+            })?
+        } else {
+            v
+        };
+        self.enforce_column_domain(col, &v, env.rng, meter)?;
+        Ok(v)
+    }
+
     /// Resolve a json/jsonb RECORD-returning SRF (R1 — `json[b]_to_record` / `json[b]_to_recordset`,
     /// json-table.md §2): the one argument is a json/jsonb document; the output columns come from the
     /// C0 col-def list `AS t(col type, …)` (required — else 42601). The synthetic table's columns are
@@ -232,6 +338,12 @@ impl Engine {
         check_coldef_names(defs)?;
         let mut columns = Vec::with_capacity(defs.len());
         for d in defs {
+            if let Some(col) =
+                self.domain_record_column(&d.name, &d.type_name, &d.type_mod, true)?
+            {
+                columns.push(col);
+                continue;
+            }
             // A composite/array column type in the col-def list is a deferred 0A000 follow-on.
             if d.type_name.ends_with("[]")
                 || self.composite_type(&d.type_name).is_some()
@@ -326,17 +438,6 @@ impl Engine {
                 ));
             }
         };
-        // Filling a composite with domain-typed fields would skip their checks: a follow-on
-        // (spec/design/domain.md §4).
-        if ctype.fields.iter().any(|f| f.domain.is_some()) {
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                format!(
-                    "{name} of a composite type with domain-typed fields ({}) is not supported yet",
-                    ctype.name
-                ),
-            ));
-        }
         let columns: Vec<Column> = ctype
             .fields
             .iter()
@@ -351,10 +452,13 @@ impl Engine {
                 default: None,
                 default_expr: None,
                 identity: None,
-                collation: None,
+                collation: f
+                    .domain
+                    .as_ref()
+                    .and_then(|du| self.read_snap().domain(&du.name)?.collation.clone()),
                 no_collation: false,
                 collation_conflict: false,
-                domain: None,
+                domain: f.domain.clone(),
                 generated: None,
                 generated_virtual: false,
             })
@@ -554,13 +658,8 @@ impl Engine {
                     on_empty,
                     on_error,
                 } => {
-                    if *array {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "an array JSON_TABLE column is not supported yet",
-                        ));
-                    }
-                    let st = jt_scalar_type(self, type_name)?;
+                    let column = self.jt_scalar_column(name, type_name, *array)?;
+                    let st = &column.ty;
                     if !*keep_quotes {
                         return Err(EngineError::new(
                             SqlState::FeatureNotSupported,
@@ -577,13 +676,13 @@ impl Engine {
                     let compiled =
                         jt_compile_path(path.as_deref(), name, self.session.env.property())?;
                     let idx = out_columns.len();
-                    out_columns.push(jt_column(name, st.clone(), None));
+                    out_columns.push(column.clone());
                     let mut behavior = |clause: &Option<JsonBehavior>| -> Result<_> {
                         let (b, default) = resolve_json_behavior(
                             arg_scope,
                             clause.as_ref(),
                             JsonOnBehavior::Null,
-                            &st,
+                            st,
                             ptypes,
                         )?;
                         let at = default.map(|d| {
@@ -596,8 +695,7 @@ impl Engine {
                     let (on_error, on_error_default) = behavior(on_error)?;
                     resolved.push(JtCol::Regular {
                         idx,
-                        returning: st,
-                        decimal: None,
+                        column: Box::new(column),
                         path: compiled,
                         query,
                         wrapper: *wrapper,
@@ -610,17 +708,18 @@ impl Engine {
                 JtColumn::Exists {
                     name,
                     type_name,
+                    array,
                     path,
                     on_error,
                 } => {
-                    let st = jt_scalar_type(self, type_name)?;
+                    let column = self.jt_scalar_column(name, type_name, *array)?;
                     let compiled =
                         jt_compile_path(path.as_deref(), name, self.session.env.property())?;
                     let idx = out_columns.len();
-                    out_columns.push(jt_column(name, st.clone(), None));
+                    out_columns.push(column.clone());
                     resolved.push(JtCol::Exists {
                         idx,
-                        returning: st,
+                        column: Box::new(column),
                         path: compiled,
                         on_error: on_error.unwrap_or(JsonOnBehavior::False),
                     });
@@ -835,24 +934,7 @@ impl Engine {
         check_coldef_names(defs)?;
         let mut columns = Vec::with_capacity(defs.len());
         for d in defs {
-            columns.push(Column {
-                name: d.name.clone(),
-                ty: self.resolve_coldef_type(d)?,
-                decimal: None,
-                varchar_len: None,
-                temporal: None,
-                primary_key: false,
-                not_null: false,
-                default: None,
-                default_expr: None,
-                identity: None,
-                collation: None,
-                no_collation: false,
-                collation_conflict: false,
-                domain: None,
-                generated: None,
-                generated_virtual: false,
-            });
+            columns.push(self.resolve_record_column(d)?);
         }
         let mismatch = "function return row and query-specified return row do not match";
         if rec.fields.len() != columns.len() {
@@ -912,26 +994,6 @@ impl Engine {
                     crate::range::RangeElem::of(rdesc).ty().clone(),
                 )));
             }
-            // A domain in a column-definition list is a follow-on (spec/design/domain.md §4).
-            if self.read_snap().domain(n).is_some() {
-                return Err(EngineError::new(
-                    SqlState::FeatureNotSupported,
-                    format!("a domain ({n}) in a column definition list is not supported yet"),
-                ));
-            }
-            // A composite with domain-typed fields would be filled without the domain checks.
-            if self
-                .read_snap()
-                .composite_type(n)
-                .is_some_and(|ct| ct.fields.iter().any(|f| f.domain.is_some()))
-            {
-                return Err(EngineError::new(
-                    SqlState::FeatureNotSupported,
-                    format!(
-                        "a composite type with domain-typed fields ({n}) in a column definition list is not supported yet"
-                    ),
-                ));
-            }
             match self.read_snap().user_type(n) {
                 Some(ut) => Ok(ut),
                 None => Err(undefined(n)),
@@ -971,12 +1033,14 @@ impl Engine {
             meter.checkpoint()?;
             meter.charge(COSTS.generated_row);
             let row = match e {
-                Value::Composite(fields) => {
-                    for (v, col) in fields.iter().zip(&srf.record_cols) {
-                        check_record_field_value(v, &col.ty)?;
-                    }
-                    fields
-                }
+                Value::Composite(fields) => fields
+                    .into_iter()
+                    .zip(&srf.record_cols)
+                    .map(|(v, col)| {
+                        check_record_field_value(&v, &col.ty)?;
+                        self.assign_record_column(col, v, env, meter)
+                    })
+                    .collect::<Result<Row>>()?,
                 _ => vec![Value::Null; width],
             };
             meter.admit_row_masked(&row, mask)?;
@@ -1269,8 +1333,7 @@ impl Engine {
     }
 
     /// Generate the rows of the `jed_types` catalog relation (introspection.md §5.3): one row per
-    /// user-defined type of the scope's snapshot, in ascending name byte order. Every user type
-    /// is a composite today. Cost mirrors jed_tables_rows.
+    /// user-defined type of the scope's snapshot, in ascending name byte order across kinds.
     pub(crate) fn jed_types_rows(&self, srf: &SrfPlan, meter: &mut Meter) -> Result<Vec<Row>> {
         let Some(snap) = self.snap_for_scope(&srf.introspect_scope) else {
             return Err(EngineError::new(
@@ -1278,13 +1341,21 @@ impl Engine {
                 format!("database \"{}\" is not attached", srf.introspect_scope),
             ));
         };
-        let mut out: Vec<Row> = Vec::new();
-        for ty in snap.composite_types_sorted() {
+        let mut types: Vec<_> = snap
+            .types
+            .keys()
+            .map(|n| (n, "composite"))
+            .chain(snap.domains.keys().map(|n| (n, "domain")))
+            .chain(snap.enums.keys().map(|n| (n, "enum")))
+            .collect();
+        types.sort_unstable();
+        let mut out = Vec::with_capacity(types.len());
+        for (name, kind) in types {
             meter.checkpoint()?;
             meter.charge(COSTS.generated_row);
             out.push(vec![
-                Value::Text(ty.name.clone()),
-                Value::Text("composite".to_string()),
+                Value::Text(name.clone()),
+                Value::Text(kind.to_string()),
             ]);
         }
         Ok(out)
@@ -1636,10 +1707,10 @@ impl Engine {
         // an all-NULL row of the composite's shape. The `_to_record` forms have no base (None).
         let base: Option<Row> = match srf.kind {
             SrfKind::JsonRecord { .. } if srf.args.len() == 2 => {
-                Some(match srf.args[1].eval(&[], env, meter)? {
-                    Value::Composite(fields) => fields,
-                    _ => vec![Value::Null; srf.record_cols.len()],
-                })
+                match srf.args[1].eval(&[], env, meter)? {
+                    Value::Composite(fields) => Some(fields),
+                    _ => None,
+                }
             }
             _ => None,
         };
@@ -1647,10 +1718,12 @@ impl Engine {
             // A NULL document: populate_record returns the base row unchanged (PostgreSQL returns
             // the record argument as is — one row, all NULL for a NULL base); every other form
             // yields no rows.
-            if let (SrfKind::JsonRecord { set: false, .. }, Some(b)) = (srf.kind, &base) {
+            if matches!(srf.kind, SrfKind::JsonRecord { set: false, .. }) && srf.args.len() == 2 {
                 meter.checkpoint()?;
                 meter.charge(COSTS.generated_row);
-                return Ok(vec![b.clone()]);
+                return Ok(vec![
+                    base.unwrap_or_else(|| vec![Value::Null; srf.record_cols.len()]),
+                ]);
             }
             return Ok(Vec::new());
         }

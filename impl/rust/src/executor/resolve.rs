@@ -381,7 +381,8 @@ fn resolve_comparison(
             Ok(float_operands(rl, lt, rr, rt))
         })?,
         _ => {
-            let ops = resolve_operator_operands(scope, lhs, rhs, agg, params)?;
+            let mut ops = resolve_operator_operands(scope, lhs, rhs, agg, params)?;
+            prepare_row_comparison(scope, lhs, rhs, &mut ops, params)?;
             return finish_comparison(scope, op, lhs, rhs, ops, params);
         }
     };
@@ -1476,9 +1477,8 @@ pub(crate) fn resolve_quantified(
             ));
         }
     };
-    // A row against an array of rows compares as records, which PostgreSQL's record comparison
-    // rejects when a field pairs an integer or decimal with a float (no field cast there).
-    dissimilar_float_fields(&lt, &elem)?;
+    // ANY/ALL compares records directly, without field casts (composite.md §5).
+    check_record_fields(&lt, &elem, Some(lhs), None)?;
     // `x` and the element type must be comparable; PG reports operator-not-found (42883) here, NOT
     // the bare 42804 a plain `int = text` raises — matching AF4's element-mismatch posture (§10.2).
     classify_comparable(&lt, &elem).map_err(|_| {
@@ -2751,31 +2751,75 @@ pub(crate) fn with_float_conv(node: RExpr, conv: Option<FloatConv>) -> RExpr {
     }
 }
 
-/// PostgreSQL's 42804 for two record types compared field by field without a cast (record_eq /
-/// record_lt): a field pairing an integer or decimal with a float, at the top level or nested, has no
-/// comparison there. `Ok` for any other pair.
-pub(crate) fn dissimilar_float_fields(lt: &ResolvedType, rt: &ResolvedType) -> Result<()> {
+/// Direct row constructors compare by scalar operators. Adapt a bare label to the enum across
+/// from it, preserving explicit text casts. A nested pair of records uses record_eq (enum.md §6).
+#[inline(never)]
+pub(crate) fn prepare_row_comparison(
+    scope: &Scope,
+    lhs: &Expr,
+    rhs: &Expr,
+    (rl, lt, rr, rt): &mut (RExpr, ResolvedType, RExpr, ResolvedType),
+    params: &mut ParamTypes,
+) -> Result<()> {
+    let (ResolvedType::Composite(lc), ResolvedType::Composite(rc)) = (&mut *lt, &mut *rt) else {
+        return Ok(());
+    };
+    let (Expr::Row(xs, _), Expr::Row(ys, _), RExpr::Row(left), RExpr::Row(right)) =
+        (lhs, rhs, rl, rr)
+    else {
+        return check_record_fields(lt, rt, Some(lhs), Some(rhs));
+    };
+    for (i, ((_, a), (_, b))) in lc.fields.iter_mut().zip(&mut rc.fields).enumerate() {
+        if matches!(b, ResolvedType::Enum(_)) && is_string_literal(&xs[i]) {
+            (left[i], *a) = adopt_container_param(scope, &xs[i], b, params)?.expect("enum literal");
+        } else if matches!(a, ResolvedType::Enum(_)) && is_string_literal(&ys[i]) {
+            (right[i], *b) =
+                adopt_container_param(scope, &ys[i], a, params)?.expect("enum literal");
+        } else {
+            check_record_fields(a, b, Some(&xs[i]), Some(&ys[i]))?;
+        }
+    }
+    Ok(())
+}
+
+/// PostgreSQL's record_eq / record_cmp require the same field types, including integer widths.
+fn check_record_fields(
+    lt: &ResolvedType,
+    rt: &ResolvedType,
+    lhs: Option<&Expr>,
+    rhs: Option<&Expr>,
+) -> Result<()> {
     let (ResolvedType::Composite(lc), ResolvedType::Composite(rc)) = (lt, rt) else {
         return Ok(());
     };
     if lc.fields.len() != rc.fields.len() {
-        return Ok(());
+        return Err(type_error("cannot compare records of different sizes").no_hint());
     }
     for (i, ((_, a), (_, b))) in lc.fields.iter().zip(rc.fields.iter()).enumerate() {
-        if (is_int_or_decimal(a) && matches!(b, ResolvedType::Float(_)))
-            || (matches!(a, ResolvedType::Float(_)) && is_int_or_decimal(b))
-        {
+        // In a row facing a named composite, a bare string has no text coercion.
+        let unknown = |e: Option<&Expr>| matches!(e, Some(Expr::Row(xs, _)) if xs.get(i).is_some_and(is_string_literal));
+        let lu = rc.name.is_some() && unknown(lhs);
+        let ru = lc.name.is_some() && unknown(rhs);
+        if lu || ru || a != b {
             return Err(EngineError::new(
                 SqlState::DatatypeMismatch,
                 format!(
                     "cannot compare dissimilar column types {} and {} at record column {}",
-                    a.type_name(),
-                    b.type_name(),
+                    if lu {
+                        "unknown".to_string()
+                    } else {
+                        a.type_name()
+                    },
+                    if ru {
+                        "unknown".to_string()
+                    } else {
+                        b.type_name()
+                    },
                     i + 1
                 ),
-            ));
+            )
+            .no_hint());
         }
-        dissimilar_float_fields(a, b)?;
     }
     Ok(())
 }

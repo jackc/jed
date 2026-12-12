@@ -3,9 +3,9 @@
 # jsonpath member name, so a column named `a.b`, `a b`, `1`, `$a` or one containing a quote reads
 # that member rather than navigating a dotted path (PostgreSQL builds the same path). Every column
 # name across the whole COLUMNS tree (NESTED levels included) must be unique (42712), and each
-# COLUMNS level allows at most one FOR ORDINALITY column (42601). Output matches the postgres:18
-# oracle. Format: ../../../design/conformance.md.
-# requires: query.select, types.jsonb, types.jsonpath, func.jsonb_path, expr.json_query_fns, func.json_table, resource.cost_metering
+# COLUMNS level allows at most one FOR ORDINALITY column (42601). The array restrictions (§3.3)
+# are recorded in oracle_overrides.toml. Format: ../../../design/conformance.md.
+# requires: query.select, types.jsonb, types.jsonpath, types.array, types.array_bounds, func.jsonb_path, expr.json_query_fns, func.json_table, resource.cost_metering
 
 # A dotted column name is one member name, not a two-step path.
 # cost: 19
@@ -76,3 +76,11 @@ SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a FOR ORDINALITY, NESTED PATH '$
 
 statement error 42601
 SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (a FOR ORDINALITY, NESTED PATH '$' COLUMNS (b FOR ORDINALITY, c FOR ORDINALITY)))
+
+# An array type is unsupported even if its element type would work. EXISTS must preserve
+# the array suffix through resolution, including when no rows match the root path.
+statement error 0A000
+SELECT * FROM JSON_TABLE('[]', '$[*]' COLUMNS (a int ARRAY[2] EXISTS))
+
+statement error 0A000
+SELECT * FROM JSON_TABLE('{"a":[1,2]}', '$' COLUMNS (a int[]))

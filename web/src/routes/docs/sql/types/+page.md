@@ -144,8 +144,8 @@ INSERT INTO codes VALUES ('ab  ');`;
 
 	const arrayCastDemo = `SELECT
   (ARRAY[1, 2, 3])::text                     AS array_to_text,
-  ('{10,20,30}'::text)::i32[]                AS text_to_array,
-  (ARRAY[1, 2, 3]::i32[])::i64[]             AS widen_elements,
+  ('{10,20,30}'::text)::i32[2]               AS text_to_array,
+  (ARRAY[1, 2, 3]::i32 ARRAY)::i64 ARRAY[3]  AS widen_elements,
   (ARRAY[1.7, 2.2, -2.5]::numeric[])::i32[]  AS round_elements;`;
 
 	const arrayTypmodDemo = `CREATE TABLE prices (id i32 PRIMARY KEY, amounts numeric(6,2)[], tags varchar(4)[]);
@@ -189,12 +189,16 @@ INSERT INTO rules VALUES (1, '$.a'), (2, '$.tags[*] ? (@ starts with "x")');
 SELECT id, path, jsonb_path_query_array('{"a": 1, "tags": ["xy", "z", "xz"]}', path) AS matches
 FROM rules ORDER BY id;`;
 
+	const recordComparison = `CREATE TYPE marker AS (x i32, tag text);
+SELECT ROW(2::i64, 'north'::text) = ANY(ARRAY[ROW(2, 'north')::marker]);`;
+
 	const enumDemo = `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
 CREATE TABLE person (name text PRIMARY KEY, m mood NOT NULL DEFAULT 'ok');
 INSERT INTO person VALUES ('ann', 'happy'), ('bob', 'sad'), ('cy', 'ok');
 ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
 INSERT INTO person VALUES ('dee', 'meh');
-SELECT name, m, m > 'sad' AS above_sad FROM person ORDER BY m;`;
+SELECT name, m, m > 'sad' AS above_sad, (name, m) = ('ann', 'happy') AS matches
+FROM person ORDER BY m;`;
 
 	const enumRangeDemo = `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
 SELECT
@@ -214,6 +218,12 @@ SELECT id, contact, credits, credits * 2 AS doubled FROM account ORDER BY id;`;
 	const domainErrorDemo = `CREATE DOMAIN posint AS i32 CHECK (VALUE > 0);
 CREATE TABLE account (id posint PRIMARY KEY, credits posint);
 INSERT INTO account VALUES (1, 0);`;
+
+	const domainOutputDemo = `CREATE DOMAIN quantity AS i32 NOT NULL CHECK (VALUE > 0);
+CREATE VIEW incoming AS
+  SELECT * FROM jsonb_to_recordset('[{"n":2},{"n":4}]') AS item(n quantity);
+CREATE TABLE stock AS SELECT n, n * 2 AS doubled FROM incoming;
+SELECT name, type FROM jed_columns WHERE table_name = 'stock' ORDER BY ordinal;`;
 
 	const domainAlterDemo = `CREATE DOMAIN posint AS i32;
 CREATE TABLE account (id i32 PRIMARY KEY, credits posint);
@@ -613,6 +623,15 @@ varchar(3)[])`. The tag `blue` is too long, so the cast raises `22001`.
 To truncate the tag, try `SELECT ROW('AB', ARRAY['red', 'blue'])::label`. Casting a `ROW`
 constructor explicitly casts each field and shortens `blue` to `blu`.
 
+### Comparing records
+
+When comparing a row to a named composite or to the elements of an array of records,
+match each field's type exactly. An `i64` field paired with an `i32` field raises `42804` even
+when the number fits in both. Change `2::i64` to `2::i32` to get `true`. Keep the `::text`
+cast so that the bare label has a type when compared to the named composite.
+
+<LiveSql demo="recordComparison" query={recordComparison} rows={2} />
+
 ## Timestamp precision and interval fields
 
 Interval addition and subtraction operate on the month, day, and microsecond fields separately.
@@ -694,6 +713,10 @@ string:
 <LiveSql demo="byteaHashDemo" query={byteaHashDemo} rows={1} />
 
 ## Array casts
+
+`i32[]`, `i32[2]`, `i32 ARRAY`, and `i32 ARRAY[2]` all name the same array type.
+Declared sizes just document the intended shape. In the example, casting three numbers to
+`i32[2]` keeps all three. A multidimensional declaration like `i32[2][3]` also reports as `i32[]`.
 
 An array casts three ways, all with an explicit `CAST` / `::`. `array → text` renders the `{…}` form
 (`array_out`); `text → T[]` parses the `{…}` form per row (`array_in`); and an `array → array` of a
@@ -830,7 +853,12 @@ JSON error instead of raising it: the functions then return what they found befo
 are not UTF-8 fail with `22021`). Passing a date or timestamp value, or a `NaN` or infinite float, is not supported yet
 (`0A000`). The `_tz`
 forms of the functions (`jsonb_path_exists_tz`, …) behave the same; as in PostgreSQL they are
-`STABLE`, so an index expression cannot use them. `JSON_VALUE`, `JSON_QUERY`, and a `JSON_TABLE`
+`STABLE`, so an index expression cannot use them.
+
+`JSON_TABLE` requires scalar types for regular and `EXISTS` columns. Declaring a SQL array
+column raises `0A000` even if the row path matches nothing.
+
+`JSON_VALUE`, `JSON_QUERY`, and a `JSON_TABLE`
 column also take `ON EMPTY` and `ON ERROR` clauses, as in PostgreSQL: `NULL`, `ERROR`, `EMPTY
 ARRAY`/`EMPTY OBJECT`, or `DEFAULT expr`, where the expression is a constant, a function call, or an
 operator expression that names no column. It is converted to the `RETURNING` type and evaluated
@@ -935,7 +963,8 @@ labels, as in PostgreSQL. Values compare and sort in declaration order, not alph
 enum column orders, groups, and serves as a `PRIMARY KEY`, `UNIQUE` column, index key, or foreign
 key. A bare string literal is read as the enum where one is expected (`m > 'sad'`, an `INSERT`
 value, a `DEFAULT`); a string that is no label is `22P02`, and labels are matched exactly, case and
-spaces included.
+spaces included. In a comparison of two row constructors, each literal takes its context from
+the opposite field. In `(name, m) = ('ann', 'happy')`, `'happy'` is a `mood` value.
 
 `ALTER TYPE name ADD VALUE 'label'` appends a label, and `BEFORE 'x'` or `AFTER 'x'` places it next
 to an existing one. Adding a label never rewrites stored rows or index keys, and it can be used at
@@ -963,6 +992,8 @@ GiST operator class — on the environment it opens the database with. They are 
 built-in types. See [Host types](../../api/host-types/); each core ships PostgreSQL's `inet` and
 `cidr` as an example.
 
+<span id="domains"></span>
+
 ## Domains
 
 `CREATE DOMAIN name AS base` makes a named type that is its base type plus constraints, as in
@@ -970,6 +1001,10 @@ PostgreSQL. A domain may add `NOT NULL`, any number of `CHECK (…)` constraints
 being checked `VALUE`, a `DEFAULT`, and (over `text`) a `COLLATE`. Its base may be any type a column
 may have — a scalar with its modifier (`varchar(20)`, `numeric(8,2)`), a composite, an enum, a range,
 an array, or another domain, whose constraints then apply too.
+
+A cast to a domain takes its declared or inherited collation. For example, after
+`CREATE DOMAIN code AS text COLLATE "C"`, `ORDER BY name::code` sorts by byte order even
+when the column uses a different collation. An explicit `COLLATE` on the input still wins.
 
 A domain value is its base type everywhere in an expression: `credits * 2` is an `i32`, and a domain
 column sorts, indexes, and keys exactly like its base. The constraints are checked wherever a value
@@ -983,6 +1018,19 @@ A `NULL` assigned to a `NOT NULL` domain is `23502`, and a value whose check is 
 
 <LiveSql demo="domainErrorDemo" query={domainErrorDemo} rows={3} />
 
+You can declare a domain in a function's column list, such as `AS item(n quantity)`. The JSON
+record functions check the converted values, including a missing member that becomes SQL NULL.
+`jsonb_populate_record` and its `json` and recordset variants keep an existing base field when the
+member is absent. In `JSON_TABLE`, a failed domain check takes the column's `ON ERROR` action.
+Use `ERROR ON ERROR` to see the original error. A fallback that also violates the domain raises
+`42804`.
+
+A view or [table created from a query](../tables/#creating-a-table-from-a-query) keeps the domain
+of a bare column or domain cast. In this example, `n` keeps its positive quantity check and
+`doubled` is an ordinary integer. Try changing the first quantity to zero.
+
+<LiveSql demo="domainOutputDemo" query={domainOutputDemo} rows={5} />
+
 `ALTER DOMAIN` adds and drops constraints, sets or drops the default and `NOT NULL`, and renames the
 domain or a constraint. Adding a constraint first checks every stored value of the domain, unless it
 is added `NOT VALID`, which checks only values assigned from then on:
@@ -990,9 +1038,8 @@ is added `NOT VALID`, which checks only values assigned from then on:
 <LiveSql demo="domainAlterDemo" query={domainAlterDemo} rows={7} />
 
 `DROP DOMAIN` fails with `2BP01` while a column, a composite field, another domain, or a view uses
-it, or while a stored expression names it in a cast (`CHECK (a::posint > 0)`). A few edges differ
-from PostgreSQL: a `CREATE TABLE … AS` column computed from a domain value has the base type,
-`RENAME TO` is refused while a view or a stored expression names the domain as a type, and
+it, or while a stored expression names it in a cast (`CHECK (a::posint > 0)`). A materialized view
+stores the base type. `RENAME TO` is refused while a view or a stored expression names the domain as a type, and
 `DROP … CASCADE` does not drop the columns or expressions that use a type.
 
 <span id="time-zones"></span>
