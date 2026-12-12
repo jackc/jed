@@ -1099,8 +1099,9 @@ gist.md), and a multi-column GiST index whose every column is constrained (gist.
 component counting as accelerable). The commuted form `q SYMBOL col` takes the bound when the
 operator declares a commutator `COM` (§6) that the opclass lists for `q`'s type, read as `col COM q`
 (`'10.0.0.0/8'::inet >> addr` is `addr << '10.0.0.0/8'`). A comparison `col = q` (either side)
-takes the bound when the opclass lists `=` (§7). The join-sibling query (gist.md §6.1) is a
-follow-on.
+takes the bound when the opclass lists `=` (§7). A single-key GiST index can also take its probe from earlier relations
+([gist.md §6.1](gist.md)). A predicate can mix constants with those columns.
+The same safety, NULL handling and residual evaluation apply to each probe.
 
 Pruning a row can suppress an error in another conjunct, even on the right of a strict
 operator when a NULL key would have produced UNKNOWN. Require every other `WHERE` conjunct
@@ -1747,7 +1748,6 @@ type. This doc describes what is built and is edited as each step of that design
 - An unknown argument beside a typed argument that needs a coercion into a host function's slot:
   `set_masklen('10.0.0.0/8', 16)` (an `i64` constant for the `i32` slot) is `42883`, where
   PostgreSQL selects `set_masklen(inet, integer)`.
-- The join-sibling GiST bound.
 - Built-in opclass names in `CREATE INDEX`.
 - A declared per-type cost for input/output; the §9 cost-admission gate for host types.
 - Separate storage and semantic versions, so a semantic bump invalidates indexes but not values.

@@ -2447,7 +2447,15 @@ impl Engine {
                     let queries = if inl {
                         // A sibling bound has one column or expression key (gist.md §6.1).
                         let comp = &gb.comps[0];
-                        vec![
+                        let operand = if let Some(g) = &comp.host {
+                            let filter = match gb.host_on {
+                                Some(i) => plan.joins[i].on.as_ref(),
+                                None => plan.filter.get(),
+                            };
+                            filter.and_then(|f| {
+                                gist_host_match(f, &comp.key, g, Some(&sibling_columns))
+                            })
+                        } else {
                             inl_filters
                                 .iter()
                                 .copied()
@@ -2459,8 +2467,9 @@ impl Engine {
                                     }
                                     _ => gist_sibling_match(f, &comp.key, &sibling_columns)
                                         .map(|(_, q)| GistOperand::Native(q)),
-                                }),
-                        ]
+                                })
+                        };
+                        vec![operand]
                     } else {
                         match plan.filter.access() {
                             Some(f) => gist_query_operands(f, gb),

@@ -503,13 +503,26 @@ ordered-index key form, so it must never be probed as a B-tree).
 
 ### 6.1 Join sibling query operands
 
-For an INNER/CROSS/LEFT join's right base relation, range_ops `&&`/`@>` and fixed-width scalar `=`
+For an INNER/CROSS/LEFT join's right base relation, range_ops `&&`/`@>`, fixed-width scalar `=` and host strategies
 may take the opclass query from a **bare column of an earlier sibling relation**. The value is
-evaluated once for the current combined left row; the engine forms the same range/scalar query,
+evaluated once for the current combined left row; the engine forms the same query as for a constant,
 descends the tree, sorts candidate storage keys, fetches them in that order, and reapplies
 the complete ON and WHERE predicates. NULL, empty-overlap, empty-containment fallback, and scalar
 encoding behave exactly as for a constant query **per outer row**. A LEFT join NULL-extends a miss or
 empty bound. The always-recheck posture covers lossy candidates unchanged.
+
+For a host class, consider its listed equality, strict non-volatile operators (including
+declared commutators) and registered predicate positions ([host-types.md §7.2.1](host-types.md)).
+A function probe can take several earlier columns, with constants or parameters in the
+remaining positions. At least one operand must come from an earlier relation. Skip constant
+matches when choosing the sibling strategy, including an earlier conjunct on the same key.
+Reconstruct that strategy from the selected ON or WHERE at execution, using the same
+available columns. Convert every operand to the resolved signature before preparing a new
+test per left row. A NULL operand produces no candidates. Apply the safe-conjunct gate
+to both sides of AND and never prune a join input from WHERE when an ON can trap.
+When any ON can trap, the ON supplying the probe must itself imply any partial
+index condition. Using a later WHERE to complete the implication could suppress
+the error. The selected class must be current. Capability `query.host_gist_index_nested_loop`.
 
 The indexed key may be an expression (§5.3), including a range constructed from two
 columns. A probe of a nullable relation's functional index must match in ON to preserve

@@ -41,6 +41,9 @@ pub(crate) struct GistBound {
     pub(crate) name_key: String,
     /// One per index key column, in key order (never empty).
     pub(crate) comps: Vec<GistComp>,
+    /// For a host sibling probe, the selected ON ordinal (None means WHERE).
+    /// Several ONs can become available together after join reordering.
+    pub(crate) host_on: Option<usize>,
 }
 
 /// The operand matched during both planning and query extraction. Expression
@@ -4350,16 +4353,23 @@ fn value_point_keys(
 /// table that is the right/nullable side of an INNER/CROSS/LEFT join (a RIGHT/FULL preserved side
 /// cannot be bounded per outer row — it would drop rows matching no outer row).
 pub(crate) fn detect_inl_bound(
-    on: Option<&RExpr>,
-    where_filter: Option<&RExpr>,
+    plan: &SelectPlan,
+    on_index: usize,
     rel: &ScopeRel,
     catalog: &Engine,
 ) -> Option<ScanBound> {
     let sibling_columns = [(0, rel.offset)];
-    inventory_inl_candidates(on, where_filter, rel, &sibling_columns, catalog)
-        .into_iter()
-        .next()
-        .and_then(|candidate| candidate.bound)
+    inventory_inl_candidates(
+        plan,
+        Some(on_index),
+        plan.filter.get(),
+        rel,
+        &sibling_columns,
+        catalog,
+    )
+    .into_iter()
+    .next()
+    .and_then(|candidate| candidate.bound)
 }
 
 /// Whether the WHERE `filter` implies a partial index's resolved predicate (indexes.md §9.1). An
@@ -4414,7 +4424,8 @@ fn inl_predicate_implied(
 }
 
 pub(crate) fn inventory_inl_candidates<'a>(
-    on: Option<&'a RExpr>,
+    plan: &'a SelectPlan,
+    on_index: Option<usize>,
     where_filter: Option<&'a RExpr>,
     rel: &ScopeRel,
     sibling_columns: &[(usize, usize)],
@@ -4426,6 +4437,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
     if rel.is_attachment() {
         return Vec::new();
     }
+    let on = on_index.and_then(|i| plan.joins[i].on.as_ref());
     let sibling_range = Some(sibling_columns);
     // Collect the key's bound terms from BOTH the ON and the WHERE (a NULL predicate contributes
     // none), with sibling columns admitted.
@@ -4599,9 +4611,28 @@ pub(crate) fn inventory_inl_candidates<'a>(
         let table = rel.catalog_table();
         let ty = idx.keys[0].gist_type(&table.columns);
         let scalar = is_gist_scalar_type(ty);
-        if !scalar && !ty.is_range() {
+        let host = if let Type::Host(h) = ty
+            && !h.gist_scalar()
+        {
+            if !crate::executor::ddl::opclass_deps_current(&table.columns, idx) {
+                continue;
+            }
+            let name = idx.gist_key_names(&table.columns).next().flatten();
+            h.entry
+                .as_ref()
+                .filter(|e| e.unavailable.is_none())
+                .and_then(|e| e.gist_named(name))
+                .filter(|g| g.usable())
+                .cloned()
+        } else {
+            None
+        };
+        if !scalar && !ty.is_range() && host.is_none() {
             continue;
         }
+        // A trapping ON rules out WHERE both as a probe and as a reason to
+        // omit rows outside a partial host index, even for an ON probe.
+        let probe_where = where_filter.filter(|_| host.is_none() || plan.safe_join_ons());
         let key = if let Some(ci) = idx.keys[0].as_column()
             && idx.predicate.is_none()
         {
@@ -4611,7 +4642,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
                 continue;
             };
             if let Some(pred) = &rindex.predicate
-                && !inl_predicate_implied(on, where_filter, pred, rel.offset)
+                && !inl_predicate_implied(on, probe_where, pred, rel.offset)
             {
                 continue;
             }
@@ -4623,18 +4654,30 @@ pub(crate) fn inventory_inl_candidates<'a>(
         // For a nullable inner relation, a functional WHERE match may depend on
         // NULL extension. Only ON can supply the probe in that case (§6.1).
         let allow_where = !rel.nullable || matches!(key, GistKey::Column(_));
-        let Some((strategy, _)) = on
-            .into_iter()
-            .chain(where_filter.filter(|_| allow_where))
-            .find_map(|filter| {
-                if scalar {
-                    gist_scalar_sibling_match(filter, &key, sibling_columns)
-                } else {
-                    gist_sibling_match(filter, &key, sibling_columns)
-                }
-            })
-        else {
-            continue;
+        let mut host_on = None;
+        let strategy = if let Some(g) = &host {
+            let eligible = |f| gist_host_match(f, &key, g, Some(sibling_columns)).is_some();
+            if on.is_some_and(eligible) {
+                host_on = on_index;
+            } else if !allow_where || !probe_where.is_some_and(eligible) {
+                continue;
+            }
+            crate::gist::GistStrategy::Host
+        } else {
+            let Some((strategy, _)) = on
+                .into_iter()
+                .chain(probe_where.filter(|_| allow_where))
+                .find_map(|filter| {
+                    if scalar {
+                        gist_scalar_sibling_match(filter, &key, sibling_columns)
+                    } else {
+                        gist_sibling_match(filter, &key, sibling_columns)
+                    }
+                })
+            else {
+                continue;
+            };
+            strategy
         };
         let name_key = idx.name.to_string();
         candidates.push(storage_order_candidate(
@@ -4642,12 +4685,13 @@ pub(crate) fn inventory_inl_candidates<'a>(
             name_key.clone(),
             Some(ScanBound::Gist(GistBound {
                 name_key,
+                host_on,
                 comps: vec![GistComp {
                     strategy,
                     key,
                     scalar_type: scalar.then(|| ty.scalar()),
                     host_key: host_key_use(ty),
-                    host: None,
+                    host,
                 }],
             })),
             where_filter,
@@ -5290,7 +5334,7 @@ pub(crate) fn build_gist_bound_for_index(
                 return None;
             }
             let g = e.gist_named(name)?.clone();
-            gist_host_match(filter, &key, &g)?;
+            gist_host_match(filter, &key, &g, None)?;
             comps.push(GistComp {
                 strategy: crate::gist::GistStrategy::Host,
                 key,
@@ -5322,6 +5366,7 @@ pub(crate) fn build_gist_bound_for_index(
     }
     Some(GistBound {
         name_key: idx.name.to_string(),
+        host_on: None,
         comps,
     })
 }
@@ -5341,16 +5386,18 @@ pub(crate) fn gist_match<'a>(
     gist_match_operand(filter, key, rexpr_is_constant)
 }
 
+/// A bare column of a physical-left relation. A reordered join can have gaps
+/// in its prefix's logical column slots.
+pub(crate) fn gist_sibling_column(q: &RExpr, ranges: &[(usize, usize)]) -> bool {
+    matches!(q, RExpr::Column(i) if ranges.iter().any(|(start, end)| *i >= *start && *i < *end))
+}
+
 pub(crate) fn gist_sibling_match<'a>(
     filter: &'a RExpr,
     key: &GistKey,
     sibling_columns: &[(usize, usize)],
 ) -> Option<(crate::gist::GistStrategy, &'a RExpr)> {
-    gist_match_operand(
-        filter,
-        key,
-        |q| matches!(q, RExpr::Column(i) if sibling_columns.iter().any(|(start, end)| *i >= *start && *i < *end)),
-    )
+    gist_match_operand(filter, key, |q| gist_sibling_column(q, sibling_columns))
 }
 
 fn gist_match_operand<'a, F>(
@@ -5424,11 +5471,7 @@ pub(crate) fn gist_scalar_sibling_match<'a>(
     key: &GistKey,
     sibling_columns: &[(usize, usize)],
 ) -> Option<(crate::gist::GistStrategy, &'a RExpr)> {
-    gist_scalar_match_operand(
-        filter,
-        key,
-        |q| matches!(q, RExpr::Column(i) if sibling_columns.iter().any(|(start, end)| *i >= *start && *i < *end)),
-    )
+    gist_scalar_match_operand(filter, key, |q| gist_sibling_column(q, sibling_columns))
 }
 
 fn gist_scalar_match_operand<'a, F>(
@@ -5486,7 +5529,9 @@ pub(crate) fn gist_query_operands<'a>(
     gb.comps
         .iter()
         .map(|c| match c.strategy {
-            crate::gist::GistStrategy::Host => gist_host_match(filter, &c.key, c.host.as_ref()?),
+            crate::gist::GistStrategy::Host => {
+                gist_host_match(filter, &c.key, c.host.as_ref()?, None)
+            }
             crate::gist::GistStrategy::Equal => {
                 gist_scalar_match(filter, &c.key).map(|(_, q)| GistOperand::Native(q))
             }

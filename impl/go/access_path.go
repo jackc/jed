@@ -396,6 +396,9 @@ func intervalPlanHasRange(specs []intervalSpec, clip []boundTerm) bool {
 type gistBoundPlan struct {
 	nameKey string
 	comps   []gistComp // never empty
+	// A host sibling probe records the chosen ON ordinal (-1 for WHERE).
+	// Multiple ON clauses can use the same strategy with different probes.
+	hostOnIndex int
 }
 
 // gistComp is one key column's part of a gistBoundPlan.
@@ -1484,8 +1487,8 @@ func valuePointKeys(keyType scalarType, hu *hostKeyUse, elems []Value, coll *com
 // key ride along and tighten the per-outer-row seek. The whole on/where stays the residual filter (a
 // superset), so the ROWS are unchanged; only the inner re-scan cost drops. Caller restricts this to
 // a base table that is the right/nullable side of an INNER/CROSS/LEFT join.
-func detectINLBound(on *rExpr, whereFilter *rExpr, rel scopeRel, db *engine) *scanBound {
-	candidates := inventoryINLCandidates(on, whereFilter, rel, columnRanges{{start: 0, end: rel.offset}}, db)
+func (plan *selectPlan) detectINLBound(onIndex int, rel scopeRel, db *engine) *scanBound {
+	candidates := plan.inventoryINLCandidates(onIndex, plan.filter, rel, columnRanges{{start: 0, end: rel.offset}}, db)
 	if len(candidates) == 0 {
 		return nil
 	}
@@ -1529,10 +1532,14 @@ func (db *engine) inlPartialAdmissible(on, whereFilter *rExpr, rel scopeRel, idx
 // inventoryINLCandidates returns every sibling-dependent access path for rel in canonical
 // estimator order. siblingColumns is the selected physical-left relation's logical slot interval;
 // this is deliberately independent of FROM ordinal so P7 can cost the reverse orientation.
-func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, siblingColumns columnRanges, db *engine) []scanCandidate {
+func (plan *selectPlan) inventoryINLCandidates(onIndex int, whereFilter *rExpr, rel scopeRel, siblingColumns columnRanges, db *engine) []scanCandidate {
 	// A host-attached inner relation full-scans per outer row (attached-databases.md §8).
 	if rel.isAttachment() {
 		return nil
+	}
+	var on *rExpr
+	if onIndex >= 0 {
+		on = plan.joins[onIndex].on
 	}
 	collect := func(keyIdx int, ty scalarType, coll *compiledCollation) []boundTerm {
 		colColl := ""
@@ -1679,12 +1686,23 @@ func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, sibling
 	// column from an earlier sibling, never the indexed relation itself or a later relation.
 	filters := []*rExpr{on, whereFilter}
 	for _, idx := range rel.table.Indexes {
-		if idx.Kind != indexGist || len(idx.Keys) != 1 ||
-			(idx.Predicate != nil && !db.inlPartialAdmissible(on, whereFilter, rel, idx)) {
+		if idx.Kind != indexGist || len(idx.Keys) != 1 || !opclassDepsCurrent(rel.table.Columns, &idx) {
 			continue
 		}
 		k := idx.Keys[0]
 		colTy := k.gistType(rel.table.Columns)
+		hostClass := colTy.hostPath() && !colTy.Host.gistScalar()
+		if idx.Predicate != nil {
+			// A partial index justified by WHERE could hide an error in
+			// the host ON call. In that case require ON alone to imply it.
+			proof := whereFilter
+			if hostClass && plan.joinMayTrap() {
+				proof = nil
+			}
+			if !db.inlPartialAdmissible(on, proof, rel, idx) {
+				continue
+			}
+		}
 		key := columnMatch(rel.offset + k.Col)
 		probes := filters
 		if k.Expr != nil {
@@ -1699,7 +1717,22 @@ func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, sibling
 			}
 		}
 		for _, filter := range probes {
-			if colTy.IsRange() {
+			if hostClass {
+				g := colTy.Host.entry.gistNamed(k.GistName)
+				if filter == nil || !g.usable() || colTy.Host.entry.unavailable != "" || (filter == whereFilter && plan.joinMayTrap()) {
+					continue
+				}
+				if _, probe, ok := gistHostMatch(filter, key, g, siblingColumns); ok {
+					source := onIndex
+					if filter == whereFilter {
+						source = -1
+					}
+					comp := gistComp{strategy: gistHost, key: key, host: g, probe: probe}
+					bound := &scanBound{gist: &gistBoundPlan{nameKey: idx.Name, comps: []gistComp{comp}, hostOnIndex: source}}
+					candidates = append(candidates, storageOrderCandidate(scanCandidateGist, idx.Name, bound, whereFilter))
+					break
+				}
+			} else if colTy.IsRange() {
 				if s, _, ok := gistSiblingMatch(filter, key, siblingColumns); ok {
 					bound := &scanBound{gist: &gistBoundPlan{nameKey: idx.Name, comps: []gistComp{{strategy: s, key: key}}}}
 					candidates = append(candidates, storageOrderCandidate(scanCandidateGist, bound.gist.nameKey, bound, whereFilter))
@@ -2222,7 +2255,7 @@ func (db *engine) buildGistBoundForIndex(filter *rExpr, idx indexDef, rel scopeR
 			if !g.usable() || colTy.Host.entry.unavailable != "" {
 				return nil
 			}
-			_, probe, ok := gistHostMatch(filter, key, g)
+			_, probe, ok := gistHostMatch(filter, key, g, nil)
 			if !ok {
 				return nil
 			}
@@ -2316,7 +2349,7 @@ func gistScalarMatchOperand(filter *rExpr, key keyMatch, queryOK func(*rExpr) bo
 // exec time — gistMatch for range_ops (&&/@>), gistScalarMatch for the scalar `=` opclass.
 func gistCompOperand(filter *rExpr, c gistComp) (*rExpr, bool) {
 	if c.strategy == gistHost {
-		q, probe, ok := gistHostMatch(filter, c.key, c.host)
+		q, probe, ok := gistHostMatch(filter, c.key, c.host, nil)
 		return q, ok && probe == c.probe
 	}
 	if c.strategy == gistEqual {

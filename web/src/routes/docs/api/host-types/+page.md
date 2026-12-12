@@ -84,6 +84,11 @@ On the same environment builder, a host also registers:
   Return a function that accepts any bound that might contain a match or raise an error.
   Return `nil`, `None` or `null` to let every candidate through. jed always rechecks the
   original predicate. A false negative in this test can lose rows.
+
+  In a join, a single GiST key can be probed once per outer row. The probe may use a
+  listed operator, its declared commutator or a registered function predicate. The
+  other arguments can be bare columns from earlier relations, mixed with constants
+  and parameters. Look for `Index-nested-loop GiST bound` in `EXPLAIN`.
 - **A GIN operator class** (Go `RegisterGinOpclass`, Rust `register_gin_opclass`, TypeScript
   `registerGinOpclass`) that lets `CREATE INDEX … USING gin` index a type that is not an array:
   `ExtractValue` (Rust `extract_value`, TypeScript `extractValue`) returns a value's terms and

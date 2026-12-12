@@ -1882,10 +1882,9 @@ export class HostGistEntry {
     return this.ops.some((op) => op.symbol === symbol && sigEqual(op.right, right));
   }
 
-  // listsEqual reports whether the opclass lists its type's own `=` (builtin-registration.md §7 step
-  // 7d), which serves `col = q` and EXCLUDE … WITH =.
-  listsEqual(): boolean {
-    return this.ops.some((op) => op.symbol === "=");
+  // The declared operand type of the class's own equality, when listed.
+  equalType(): HostSig | undefined {
+    return this.ops.find((op) => op.symbol === "=")?.right;
   }
 
   // leafBound is a row's GiST bound: leafKey of its body, or (a copy of) the body itself.

@@ -162,7 +162,8 @@
 #   gist_host — a GiST index over the HOST type inet (inet_ops, host-types.md §7) bounds `addr OP Q`
 #              for << <<= >> >>= &&, and the commuted `Q OP' addr` through OP''s declared commutator;
 #              `Q OP' (addr + 0)` full-scans. On band64, compare = and ~= before indexing, with
-#              the named equality-only class, then with both the named and default classes.
+#              the named equality-only class, then with both the named and default classes. Compare a
+#              lossy predicate and an outer-row-dependent LEFT JOIN to the unindexed answers.
 #   host_key — an inet PRIMARY KEY, secondary B-tree index and composite-PK member seek as a bytea
 #              key does (indexes.md §5.1): `k = c`, ranges, BETWEEN, IN, `= ANY (ARRAY[…])`, a
 #              composite tuple set and an index-nested-loop join; the same predicates over `k + 0`
@@ -744,7 +745,8 @@ GIST_MULTICOL_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_index ddl.gist_
                        func.range_constructors func.range_operators].freeze
 HOST_SRF_STREAM_REQ = %w[host.types host.set_returning query.select query.where_eq query.order_by
                          query.limit query.offset expr.arithmetic types.i64 types.text].freeze
-GIST_HOST_REQ = %w[host.gist_predicates types.f32 types.f64 host.types host.operators host.gist_opclass host.int_gist_opclass host.named_gist_opclass
+GIST_HOST_REQ = %w[host.gist_predicates types.f32 types.f64 query.gist_index_nested_loop
+                   query.host_gist_index_nested_loop query.qualified_column query.join_left host.types host.operators host.gist_opclass host.int_gist_opclass host.named_gist_opclass
                    ddl.create_table ddl.primary_key ddl.gist_index query.gist_scan dml.insert dml.insert_multi_row
                    query.select query.order_by query.where_eq types.i32 types.i64 cast.explicit cast.string_literal].freeze
 HOST_KEY_REQ = %w[host.types host.operators host.key_bounds ddl.create_table ddl.primary_key
@@ -4357,9 +4359,21 @@ def gen_gist_host(seed)
   near = bands.filter_map { |id, v| id.to_s if v && (v - key).abs <= radius }
   probes["band_near(v, '##{key}'::band64, #{radius}::f32)"] = near
   probes["band_near('##{key}'::band64, v, #{radius}::f64)"] = near
+  # Multiple probes including an empty interval and NULL in either argument.
+  targets = [[key, radius], [rng.rand(0..99), 0], [120, 3], [nil, 1], [key, nil]]
+  stmt(out, "CREATE TABLE p (id i32 PRIMARY KEY, q band64, r f32)")
+  stmt(out, "INSERT INTO p VALUES " + targets.each_with_index.map do |(v, r), i|
+    "(#{i}, #{v ? "'##{v}'" : "NULL"}, #{r || "NULL"})"
+  end.join(", "))
+  joined = targets.each_with_index.flat_map do |(v, r), i|
+    ids = bands.filter_map { |id, x| id if x && v && r && (x - v).abs <= r }
+    ids = ["NULL"] if ids.empty?
+    ids.flat_map { |id| [i.to_s, id.to_s] }
+  end
   [nil, "band_eq_ops", "band_ops"].each do |opclass|
     stmt(out, "CREATE INDEX b_#{opclass} ON b USING gist (v #{opclass})") if opclass
     probes.each { |pred, exp| q(out, "I", "SELECT id FROM b WHERE #{pred} ORDER BY id", exp) }
+    q(out, "II", "SELECT p.id, b.id FROM p LEFT JOIN b ON band_near(p.q, b.v, p.r) ORDER BY p.id, b.id", joined)
   end
 
   out.join("\n") + "\n"

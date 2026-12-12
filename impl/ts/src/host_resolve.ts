@@ -2506,8 +2506,15 @@ function gistRangeOperandSafe(e: RExpr): boolean {
 
 // The plan retains the strategy and resolved signature, never an evaluated probe.
 export type HostGistProbe =
-  | { symbol: string; type?: HostSig }
-  | { prepare: HostGistPredicate["prepare"]; indexedArg: number; types: HostSig[] };
+  | { symbol: string; type: HostSig }
+  | { id: number; prepare: HostGistPredicate["prepare"]; indexedArg: number; types: HostSig[] };
+
+export function sameHostGistProbe(a: HostGistProbe, b: HostGistProbe): boolean {
+  if ("symbol" in a) {
+    return "symbol" in b && a.symbol === b.symbol && sigEqual(a.type, b.type);
+  }
+  return "id" in b && a.id === b.id && a.indexedArg === b.indexedArg;
+}
 
 // Match a direct predicate call, the indexed type's equality, or a listed operator (possibly
 // commuted). The live expression supplies the query operands again on each execution.
@@ -2515,6 +2522,7 @@ export function gistHostMatch(
   filter: RExpr | null,
   key: KeyMatch,
   g: HostGistEntry | null,
+  sibling?: (e: RExpr) => boolean,
 ): { query: RExpr; probe: HostGistProbe } | null {
   if (filter === null || g === null) return null;
   // A kernel registration may lower to an AND or a comparison. Match only the registered
@@ -2524,10 +2532,10 @@ export function gistHostMatch(
   if (reg === undefined && filter.kind === "and") {
     // Either sibling can run on a row omitted by the probe, including a NULL key.
     if (gistConjunctSafe(filter.rhs)) {
-      const match = gistHostMatch(filter.lhs, key, g);
+      const match = gistHostMatch(filter.lhs, key, g, sibling);
       if (match !== null) return match;
     }
-    return gistConjunctSafe(filter.lhs) ? gistHostMatch(filter.rhs, key, g) : null;
+    return gistConjunctSafe(filter.lhs) ? gistHostMatch(filter.rhs, key, g, sibling) : null;
   }
   const call =
     reg !== undefined
@@ -2542,22 +2550,30 @@ export function gistHostMatch(
       const prepare = positions.get(i);
       if (!prepare || !gistKeyMatches(key, arg)) continue;
       const fields = call.args.filter((_, j) => j !== i);
-      if (!fields.every(estimatorLiteral)) continue;
+      // A parameterized bound can include literal operands, but at least one operand
+      // must come from the current outer row. Skip a purely constant conjunct.
+      if (sibling && !fields.some(sibling)) continue;
+      if (!fields.every((e) => estimatorLiteral(e) || sibling?.(e))) continue;
       const types = call.argTypes.filter((_, j) => j !== i);
-      return { query: { kind: "row", fields }, probe: { prepare, indexedArg: i, types } };
+      return {
+        query: { kind: "row", fields },
+        probe: { id: call.id, prepare, indexedArg: i, types },
+      };
     }
     return null;
   }
-  // The type's own `=`, when the opclass lists it (builtin-registration.md §7 step 7d): a
-  // comparison of the indexed operand with a constant of its type.
-  if (filter.kind === "compare" && filter.op === "eq" && g.listsEqual()) {
+  // A binary probe has a single query operand. For joins it must be an earlier column.
+  const queryOK = sibling ?? rexprIsConstant;
+  if (filter.kind === "compare" && filter.op === "eq") {
+    const type = g.equalType();
+    if (type === undefined) return null;
     const l = filter.lhs;
     const r = filter.rhs;
-    if (gistKeyMatches(key, l) && rexprIsConstant(r)) {
-      return { query: r, probe: { symbol: "=" } };
+    if (gistKeyMatches(key, l) && queryOK(r)) {
+      return { query: r, probe: { symbol: "=", type } };
     }
-    if (gistKeyMatches(key, r) && rexprIsConstant(l)) {
-      return { query: l, probe: { symbol: "=" } };
+    if (gistKeyMatches(key, r) && queryOK(l)) {
+      return { query: l, probe: { symbol: "=", type } };
     }
     return null;
   }
@@ -2573,11 +2589,7 @@ export function gistHostMatch(
   ) {
     const a = filter.args[0]!;
     const b = filter.args[1]!;
-    if (
-      gistKeyMatches(key, a) &&
-      rexprIsConstant(b) &&
-      g.accelerates(filter.name, filter.argTypes[1]!)
-    ) {
+    if (gistKeyMatches(key, a) && queryOK(b) && g.accelerates(filter.name, filter.argTypes[1]!)) {
       return { query: b, probe: { symbol: filter.name, type: filter.argTypes[1]! } };
     }
     // The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the opclass is
@@ -2587,7 +2599,7 @@ export function gistHostMatch(
       o !== null &&
       o.commutator !== "" &&
       gistKeyMatches(key, b) &&
-      rexprIsConstant(a) &&
+      queryOK(a) &&
       g.accelerates(o.commutator, filter.argTypes[0]!)
     ) {
       return { query: a, probe: { symbol: o.commutator, type: filter.argTypes[0]! } };

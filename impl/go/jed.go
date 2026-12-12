@@ -315,6 +315,7 @@ var supportedCapabilities = []string{
 	"query.hash_join",
 	"query.gin_index_nested_loop",
 	"query.gist_index_nested_loop",
+	"query.host_gist_index_nested_loop",
 	// Index range scans + multi-column prefix bounds (spec/design/indexes.md §5.1).
 	"query.index_range",
 	"query.index_prefix",

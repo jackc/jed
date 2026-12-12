@@ -240,7 +240,10 @@ When a join's inner relation is matched on **its own primary key or index** agai
 outer relation (`c.id = t.city_id`), jed opens that bound **per outer row** instead of re-scanning the
 whole inner table — an `Index-nested-loop … bound` on the inner `Scan`. Alongside primary-key and
 ordered B-tree comparisons, GIN array predicates (`@>`, `&&`, array `=`, scalar `= ANY`) and GiST
-range/scalar predicates (`&&`, `@>`, `=`) can use a bare earlier-sibling column. EXPLAIN names these
+range/scalar predicates (`&&`, `@>`, `=`) can use a bare earlier-sibling column.
+A host GiST class can do this with a listed operator or registered function predicate.
+For example, `s.addr <<= r.net` can probe an index on `r.net` for each address via
+the operator's declared commutator. EXPLAIN names these
 `Index-nested-loop GIN bound` and `Index-nested-loop GiST bound`. A key list can come from the outer
 row too: `o.id = ANY(l.ids)` looks up each element of the outer row's array, and `b.store =
 s.store AND b.sku IN (7, 9)` looks up each `(store, sku)` pair for the outer row's store — an

@@ -282,6 +282,7 @@ import {
   joinOn,
   postJoinFilter,
   pushedFilter,
+  pushdownSafe,
   refreshPushdownResiduals,
   rewriteWhere,
   substituteBodyColumns,
@@ -539,6 +540,7 @@ import {
   castTargetType,
   hostCastNode,
   gistHostMatch,
+  sameHostGistProbe,
   type HostGistProbe,
   gistClassKnown,
   hostExactSigMatch,
@@ -17762,7 +17764,7 @@ export class Engine {
           const test = probe.prepare(probe.indexedArg, args);
           gq.push(test === null ? { any: true } : { hostTest: test });
         } else {
-          const value = probe.type === undefined ? qv : coerceSigArg(probe.type, qv);
+          const value = coerceSigArg(probe.type, qv);
           gq.push({ hostSym: probe.symbol, hostQ: value });
         }
         allAny = false;
@@ -32767,17 +32769,25 @@ export class Engine {
     } else if (relBound !== null && relBound.kind === "gist") {
       let q: (RExpr | null)[];
       if (inl) {
-        // A sibling bound is single-key (gist.md §6.1). Recover ON before WHERE as in planning.
+        // A sibling bound is single-key (gist.md §6.1).
         const comp = relBound.gist.comps[0]!;
         let one: RExpr | null = null;
-        for (const filter of [...inlFilters, plan.filter]) {
-          if (shouldCooperate()) yield COOPERATE;
-          if (filter === null) continue;
-          one =
-            comp.strategy === "equal"
-              ? (gistScalarSiblingMatch(filter, comp.key, siblingRange)?.query ?? null)
-              : (gistSiblingMatch(filter, comp.key, siblingRange)?.query ?? null);
-          if (one !== null) break;
+        if (comp.strategy === "host") {
+          // Multiple ONs may become available in one N-way step. Recover only the planned
+          // source, even for two calls of the same predicate over different outer columns.
+          const source = comp.hostOn == null ? plan.filter : plan.joins[comp.hostOn]!.on;
+          const match = gistHostSiblingMatch(source, comp.key, comp.host!, siblingRange);
+          if (match && sameHostGistProbe(match.probe, comp.hostProbe!)) one = match.query;
+        } else {
+          for (const filter of [...inlFilters, plan.filter]) {
+            if (shouldCooperate()) yield COOPERATE;
+            if (filter === null) continue;
+            one =
+              comp.strategy === "equal"
+                ? (gistScalarSiblingMatch(filter, comp.key, siblingRange)?.query ?? null)
+                : (gistSiblingMatch(filter, comp.key, siblingRange)?.query ?? null);
+            if (one !== null) break;
+          }
         }
         q = [one];
       } else {
@@ -37056,6 +37066,8 @@ export type GistComp = {
   // The selected class and its operator or predicate strategy (host-types.md §7.2).
   host?: HostGistEntry;
   hostProbe?: HostGistProbe;
+  // Join probe source: ON ordinal, or null for WHERE.
+  hostOn?: number | null;
 };
 
 // gistStructuralSelectivity is a GiST bound's access class (estimator.md §7): the AND of each
@@ -41522,14 +41534,14 @@ function intervalSpecsLabel(specs: IntervalSpec[]): string {
 // superset), so the ROWS are unchanged; only the inner re-scan cost drops. Caller restricts this to a
 // base table that is the right/nullable side of an INNER/CROSS/LEFT join.
 export function detectINLBound(
-  on: RExpr | null,
-  whereFilter: RExpr | null,
+  plan: SelectPlan,
+  onIndex: number,
   rel: ScopeRel,
   snap: Snapshot,
   engine: Engine,
 ): ScanBound | null {
   return (
-    inventoryINLCandidates(on, whereFilter, rel, [{ start: 0, end: rel.offset }], snap, engine)[0]
+    inventoryINLCandidates(plan, onIndex, plan.filter, rel, [{ start: 0, end: rel.offset }], snap, engine)[0]
       ?.bound ?? null
   );
 }
@@ -41589,11 +41601,18 @@ function inlPredicateImplied(
   return predicateRejectsNull(pred) && filtersImplyPredicate(filters, pred, offset);
 }
 
+// A host GiST probe from WHERE can skip rows before ON runs. Use this gate for both
+// constant and parameterized access, including in the costed join search.
+export function hostGistWhereSafe(plan: SelectPlan): boolean {
+  return plan.joins.every((j) => j.on === null || pushdownSafe(j.on));
+}
+
 // inventoryINLCandidates enumerates every legal sibling-dependent inner access path in canonical
 // access-kind/name order. siblingRange is the selected physical outer relation's logical slot range,
 // so reverse orientation never admits a column from the dependency side by source-position accident.
 export function inventoryINLCandidates(
-  on: RExpr | null,
+  plan: SelectPlan,
+  onIndex: number | null,
   whereFilter: RExpr | null,
   rel: ScopeRel,
   siblingRange: ColumnRange,
@@ -41603,6 +41622,7 @@ export function inventoryINLCandidates(
   // A host-attached inner relation full-scans per outer row this slice (attached-databases.md §8): the
   // seek would resolve its index store unscoped. Index-nested-loop over an attachment is a perf follow-on.
   if (isAttachmentScope(rel.db)) return [];
+  const on = onIndex === null ? null : plan.joins[onIndex]!.on;
   const candidates: ScanCandidate[] = [];
   const collect = (keyIdx: number, ty: ScalarType, coll: Collation | null): BoundTerm[] => {
     const colColl = coll !== null ? coll.name : null;
@@ -41753,17 +41773,42 @@ export function inventoryINLCandidates(
     // A partial GiST index holds only its predicate's rows, so it is an inner only under the
     // indexes.md §9.3 index-nested-loop rule (gist.md §5.1).
     if (idx.kind !== "gist" || idx.keys.length !== 1) continue;
-    const keys = gistProbeKeys(idx, rel, engine, (pred) =>
-      inlPredicateImplied(on, whereFilter, rel.offset, pred),
-    );
+    let partial: RExpr | null = null;
+    const keys = gistProbeKeys(idx, rel, engine, (pred) => {
+      partial = pred;
+      return inlPredicateImplied(on, whereFilter, rel.offset, pred);
+    });
     if (keys === null) continue;
-    const { key, colType } = keys[0]!;
+    const { key, colType, gistName } = keys[0]!;
     for (const filter of filters) {
       // ON determines which rows match before NULL-extension. A non-strict expression in
       // WHERE can still accept a NULL-extended row, so it cannot restrict this inner probe.
       if (key.kind === "expr" && rel.nullable && filter !== on) continue;
       let comp: GistComp;
-      if (colType.kind === "range") {
+      if (colType.kind === "host" && !layoutGistScalar(colType.layout)) {
+        if (filter !== on && !hostGistWhereSafe(plan)) continue;
+        // A proof that needs WHERE could skip a row before a trapping ON evaluates it.
+        if (
+          partial !== null &&
+          filter === on &&
+          !hostGistWhereSafe(plan) &&
+          !filterImpliesPredicate(on, partial, rel.offset)
+        ) {
+          continue;
+        }
+        const h = typeHostEntry(colType);
+        const host = h.gistClass(gistName);
+        if (!host?.usable() || h.unavailable !== "") continue;
+        const m = gistHostSiblingMatch(filter, key, host, siblingRange);
+        if (m === null) continue;
+        comp = {
+          strategy: "host",
+          key,
+          host,
+          hostProbe: m.probe,
+          hostOn: filter === on ? onIndex : null,
+        };
+      } else if (colType.kind === "range") {
         const m = gistSiblingMatch(filter, key, siblingRange);
         if (m === null) continue;
         comp = { strategy: m.strategy, key };
@@ -42540,6 +42585,20 @@ function gistScalarMatchOperand(
     if (gistKeyMatches(key, filter.rhs) && queryOK(filter.lhs)) return { query: filter.lhs };
   }
   return null;
+}
+
+function gistHostSiblingMatch(
+  filter: RExpr | null,
+  key: KeyMatch,
+  host: HostGistEntry,
+  siblingRange: ColumnRange,
+) {
+  return gistHostMatch(
+    filter,
+    key,
+    host,
+    (q) => q.kind === "column" && columnRangeContains(siblingRange, q.index),
+  );
 }
 
 // gistCompOperand recovers one GiST bound component's constant query operand from the live filter

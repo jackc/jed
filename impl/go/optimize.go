@@ -263,6 +263,10 @@ func (db *engine) ruleOrderByLimitTopK(plan *selectPlan, _ []scopeRel) {
 	plan.phys.topK = &k
 }
 
+func (plan *selectPlan) joinMayTrap() bool {
+	return slices.ContainsFunc(plan.joins, func(j planJoin) bool { return j.on != nil && !pushdownSafe(j.on) })
+}
+
 // A host GiST probe from WHERE can skip rows before ON runs. Apply the
 // error gate to every inventory used by the legacy and costed join rules.
 func inventoryJoinScanCandidates(plan *selectPlan, rel scopeRel, db *engine) []scanCandidate {
@@ -270,7 +274,7 @@ func inventoryJoinScanCandidates(plan *selectPlan, rel scopeRel, db *engine) []s
 	return slices.DeleteFunc(candidates, func(c scanCandidate) bool {
 		return c.bound != nil && c.bound.gist != nil &&
 			slices.ContainsFunc(c.bound.gist.comps, func(comp gistComp) bool { return comp.host != nil }) &&
-			slices.ContainsFunc(plan.joins, func(j planJoin) bool { return j.on != nil && !pushdownSafe(j.on) })
+			plan.joinMayTrap()
 	})
 }
 
@@ -499,7 +503,7 @@ func (db *engine) ruleCostedTwoRelationJoin(plan *selectPlan, rels []scopeRel) {
 				base.algorithm = joinAlgorithmNested
 				candidates = append(candidates, base)
 			}
-			inl := inventoryINLCandidates(plan.joins[0].on, plan.filter, rels[inner], relationColumnRange(plan, outer), db)
+			inl := plan.inventoryINLCandidates(0, plan.filter, rels[inner], relationColumnRange(plan, outer), db)
 			for _, ic := range inl {
 				candidates = append(candidates, twoRelationCandidate{
 					order: order, outerIdentity: oc.identity, innerIdentity: ic.identity,
@@ -781,11 +785,11 @@ func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state
 		}
 		var inl []inlChoice
 		for _, onIndex := range onIndices {
-			for _, candidate := range inventoryINLCandidates(plan.joins[onIndex].on, nil, rels[inner], siblingColumns, db) {
+			for _, candidate := range plan.inventoryINLCandidates(onIndex, nil, rels[inner], siblingColumns, db) {
 				inl = append(inl, inlChoice{candidate, onIndex})
 			}
 		}
-		for _, candidate := range inventoryINLCandidates(nil, plan.filter, rels[inner], siblingColumns, db) {
+		for _, candidate := range plan.inventoryINLCandidates(-1, plan.filter, rels[inner], siblingColumns, db) {
 			inl = append(inl, inlChoice{candidate, -1})
 		}
 		sort.SliceStable(inl, func(i, j int) bool {
@@ -1045,7 +1049,7 @@ func (db *engine) ruleIndexNestedLoop(plan *selectPlan, rels []scopeRel) {
 		if k := plan.joins[i-1].kind; k != joinInner && k != joinCross && k != joinLeft {
 			continue
 		}
-		plan.phys.relINLBounds[i] = detectINLBound(plan.joins[i-1].on, plan.filter, rel, db)
+		plan.phys.relINLBounds[i] = plan.detectINLBound(i-1, rel, db)
 	}
 }
 

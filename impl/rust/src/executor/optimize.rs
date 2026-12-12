@@ -24,6 +24,15 @@ fn relation_columns(plan: &SelectPlan, ordinal: usize) -> (usize, usize) {
     (rel.offset, rel.offset + rel.col_count)
 }
 
+impl SelectPlan {
+    /// A WHERE-derived host probe prunes rows before a join's ON can raise.
+    pub(crate) fn safe_join_ons(&self) -> bool {
+        self.joins
+            .iter()
+            .all(|j| j.on.as_ref().is_none_or(pushdown_safe))
+    }
+}
+
 // A host GiST probe from WHERE can skip rows before ON runs. Apply the
 // error gate to every inventory used by the legacy and costed join rules.
 fn inventory_join_scan_candidates<'a>(
@@ -36,11 +45,7 @@ fn inventory_join_scan_candidates<'a>(
         let Some(ScanBound::Gist(g)) = &c.bound else {
             return true;
         };
-        !g.comps.iter().any(|c| c.host.is_some())
-            || plan
-                .joins
-                .iter()
-                .all(|j| j.on.as_ref().is_none_or(pushdown_safe))
+        !g.comps.iter().any(|c| c.host.is_some()) || plan.safe_join_ons()
     });
     candidates
 }
@@ -56,6 +61,9 @@ type OwnedCandidates = Rc<Vec<(ScanCandidateIdentity, Option<ScanBound>)>>;
 #[derive(Default)]
 struct NwayInventoryMemo {
     scan: HashMap<usize, OwnedCandidates>,
+    // A fixed relation keeps the original INL bound. Its partial-index proof
+    // can use both ON and WHERE, unlike a search candidate from just one source.
+    fixed_inl: HashMap<usize, ScanBound>,
     inl: HashMap<(usize, Option<usize>, Vec<usize>), OwnedCandidates>,
     /// One read of a relation through an access path: keyed by the relation, the path, and (for an
     /// index-nested-loop probe, whose bound names the relations before it) that prefix.
@@ -95,14 +103,11 @@ impl NwayInventoryMemo {
                     .iter()
                     .map(|&source| relation_columns(plan, source))
                     .collect();
-                let (on, filter) = match on_index {
-                    Some(index) => (plan.joins[index].on.as_ref(), None),
-                    None => (None, plan.filter.get()),
-                };
                 Rc::new(
                     inventory_inl_candidates(
-                        on,
-                        filter,
+                        plan,
+                        on_index,
+                        plan.filter.get().filter(|_| on_index.is_none()),
                         &scope.rels[ordinal],
                         &sibling_columns,
                         scope.catalog,
@@ -310,7 +315,8 @@ impl Engine {
                     });
                 }
                 for ic in inventory_inl_candidates(
-                    plan.joins[0].on.as_ref(),
+                    plan,
+                    Some(0),
                     plan.filter.get(),
                     &scope.rels[inner],
                     &[relation_columns(plan, outer)],
@@ -422,6 +428,13 @@ impl Engine {
             .collect();
 
         let memo = &mut NwayInventoryMemo::default();
+        for segment in &segments {
+            if let JoinSearchSegment::Fixed(ordinal) = segment
+                && let Some(bound) = &plan.phys.rel_inl_bounds[*ordinal]
+            {
+                memo.fixed_inl.insert(*ordinal, bound.clone());
+            }
+        }
         let mut state = None;
         for segment in segments {
             state = match segment {
@@ -771,6 +784,10 @@ impl Engine {
                         .and_then(|(_, bound)| bound.clone());
                 }
                 JoinSearchAccess::Inl { identity, on_index } => {
+                    if let Some(bound) = memo.fixed_inl.get(&ordinal) {
+                        plan.phys.rel_inl_bounds[ordinal] = Some(bound.clone());
+                        continue;
+                    }
                     plan.phys.rel_inl_bounds[ordinal] = memo
                         .inl(plan, scope, ordinal, *on_index, &state.order[..position])
                         .iter()
@@ -1401,12 +1418,7 @@ impl Engine {
                 {
                     return None;
                 }
-                detect_inl_bound(
-                    plan.joins[i - 1].on.as_ref(),
-                    plan.filter.get(),
-                    rel,
-                    scope.catalog,
-                )
+                detect_inl_bound(plan, i - 1, rel, scope.catalog)
             })
             .collect();
     }

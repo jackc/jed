@@ -2482,7 +2482,14 @@ pub(crate) fn gist_host_match<'e>(
     filter: &'e RExpr,
     key: &GistKey,
     g: &'e HostGistEntry,
+    siblings: Option<&[(usize, usize)]>,
 ) -> Option<GistOperand<'e>> {
+    // The sibling inventory requires a probe that varies with the outer row.
+    let sibling = |q: &RExpr| siblings.is_some_and(|ranges| gist_sibling_column(q, ranges));
+    let operator_arg = |q: &RExpr| match siblings {
+        Some(_) => sibling(q),
+        None => rexpr_is_constant(q),
+    };
     // Registration checked the exact overload's strictness, volatility and signature.
     // Both callback and engine-kernel calls must match the uncast key (§7.2.1).
     let predicate = |id: usize, args: Vec<&'e RExpr>| {
@@ -2492,7 +2499,12 @@ pub(crate) fn gist_host_match<'e>(
                 && args
                     .iter()
                     .enumerate()
-                    .all(|(i, q)| i == indexed || estimator_literal(q))
+                    .all(|(i, q)| i == indexed || estimator_literal(q) || sibling(q))
+                && (siblings.is_none()
+                    || args
+                        .iter()
+                        .enumerate()
+                        .any(|(i, q)| i != indexed && sibling(q)))
             {
                 return Some(GistOperand::Predicate {
                     function: id,
@@ -2516,12 +2528,12 @@ pub(crate) fn gist_host_match<'e>(
         RExpr::And(l, r, _) => {
             // Either sibling can run on a row omitted by the probe, including a NULL key.
             if gist_conjunct_safe(r)
-                && let Some(m) = gist_host_match(l, key, g)
+                && let Some(m) = gist_host_match(l, key, g, siblings)
             {
                 return Some(m);
             }
             if gist_conjunct_safe(l) {
-                return gist_host_match(r, key, g);
+                return gist_host_match(r, key, g, siblings);
             }
             None
         }
@@ -2535,22 +2547,21 @@ pub(crate) fn gist_host_match<'e>(
             ..
         } => predicate(*id, args.iter().collect()),
         // The type's own `=`, when the opclass lists it (builtin-registration.md §7 step 7d): a
-        // comparison of the bare column with a constant, which the comparison resolved to the
-        // type's.
+        // comparison resolved to this type's equality.
         RExpr::Compare {
             op: CmpOp::Eq,
             lhs,
             rhs,
             ..
         } if g.lists_equal() => {
-            if key.matches(lhs) && rexpr_is_constant(rhs) {
+            if key.matches(lhs) && operator_arg(rhs) {
                 return Some(GistOperand::Operator {
                     query: rhs,
                     symbol: "=",
                     slot: None,
                 });
             }
-            if key.matches(rhs) && rexpr_is_constant(lhs) {
+            if key.matches(rhs) && operator_arg(lhs) {
                 return Some(GistOperand::Operator {
                     query: lhs,
                     symbol: "=",
@@ -2569,10 +2580,7 @@ pub(crate) fn gist_host_match<'e>(
             volatile: false,
             ..
         } if args.len() == 2 => {
-            if key.matches(&args[0])
-                && rexpr_is_constant(&args[1])
-                && g.accelerates(name, &op.right)
-            {
+            if key.matches(&args[0]) && operator_arg(&args[1]) && g.accelerates(name, &op.right) {
                 return Some(GistOperand::Operator {
                     query: &args[1],
                     symbol: name,
@@ -2584,7 +2592,7 @@ pub(crate) fn gist_host_match<'e>(
             match &op.commutator {
                 Some(c)
                     if key.matches(&args[1])
-                        && rexpr_is_constant(&args[0])
+                        && operator_arg(&args[0])
                         && g.accelerates(c, &op.left) =>
                 {
                     Some(GistOperand::Operator {

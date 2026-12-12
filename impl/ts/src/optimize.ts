@@ -32,6 +32,7 @@ import {
   inventoryScanCandidates,
   inventorySingleRelationCandidates,
   inventoryINLCandidates,
+  hostGistWhereSafe,
   needsEagerScan,
   orderSatisfiedByIndex,
   orderSatisfiedByIndexes,
@@ -306,7 +307,7 @@ function inventoryJoinScanCandidates(
     ({ bound }) =>
       bound?.kind !== "gist" ||
       !bound.gist.comps.some((c) => c.strategy === "host") ||
-      plan.joins.every((j) => j.on === null || pushdownSafe(j.on)),
+      hostGistWhereSafe(plan),
   );
 }
 
@@ -555,7 +556,8 @@ function ruleCostedTwoRelationJoin(
         });
       }
       for (const innerAccess of inventoryINLCandidates(
-        plan.joins[0]!.on,
+        plan,
+        0,
         plan.filter,
         rels[inner]!,
         relationColumnRange(plan, outer),
@@ -834,7 +836,8 @@ function expandJoinSearchState(
     const inl: { candidate: ScanCandidate; onIndex: number }[] = [];
     for (const onIndex of onIndices) {
       for (const candidate of inventoryINLCandidates(
-        plan.joins[onIndex]!.on,
+        plan,
+        onIndex,
         null,
         rels[inner]!,
         siblingColumns,
@@ -845,6 +848,7 @@ function expandJoinSearchState(
       }
     }
     for (const candidate of inventoryINLCandidates(
+      plan,
       null,
       plan.filter,
       rels[inner]!,
@@ -1192,7 +1196,7 @@ function ruleIndexNestedLoop(
     }
     const k = plan.joins[i - 1]!.kind;
     if (k !== "inner" && k !== "cross" && k !== "left") return null;
-    return detectINLBound(plan.joins[i - 1]!.on, plan.filter, rel, snap, eng);
+    return detectINLBound(plan, i - 1, rel, snap, eng);
   });
 }
 

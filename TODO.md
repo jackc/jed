@@ -185,6 +185,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ a `ROW(...)` constructor query operand is not constant-folded, so a composite
     GIN bound gets the structural estimate instead of term statistics (gin.md §4.6).
 - [x] **GiST and `EXCLUDE` constraints.** → [gist.md](spec/design/gist.md), [constraints.md §5](spec/design/constraints.md)
+  - [x] Probe a single host GiST key from earlier relations in a join ([gist.md §6.1](spec/design/gist.md)).
   - [x] Bind host function predicates to GiST keys by overload and argument ([host-types.md §7.2.1](spec/design/host-types.md)).
   - [x] Select a named host operator class per GiST key in indexes and exclusions ([host-types.md §7.3](spec/design/host-types.md)).
   - [x] Incremental GiST insertion, deletion and update with immutable paths ([gist.md §4.1](spec/design/gist.md)).

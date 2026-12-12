@@ -1640,7 +1640,9 @@ type hostGistProbe struct {
 }
 
 // gistHostMatch finds the first eligible host strategy on the indexed key (host-types.md §7.2).
-func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry) (*rExpr, hostGistProbe, bool) {
+// At scan open (nil siblings) use constants. For an INL require a bare column
+// from the physical left side, optionally alongside literal or parameter operands.
+func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry, siblings columnRanges) (*rExpr, hostGistProbe, bool) {
 	if filter == nil || g == nil {
 		return nil, hostGistProbe{}, false
 	}
@@ -1655,14 +1657,17 @@ func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry) (*rExpr, hostG
 	if filter.kind == reAnd {
 		// Either sibling can run on a row omitted by the probe, including a NULL key.
 		if gistConjunctSafe(filter.rhs) {
-			if q, probe, ok := gistHostMatch(filter.lhs, key, g); ok {
+			if q, probe, ok := gistHostMatch(filter.lhs, key, g, siblings); ok {
 				return q, probe, true
 			}
 		}
 		if gistConjunctSafe(filter.lhs) {
-			return gistHostMatch(filter.rhs, key, g)
+			return gistHostMatch(filter.rhs, key, g, siblings)
 		}
 		return nil, hostGistProbe{}, false
+	}
+	isSibling := func(q *rExpr) bool {
+		return q.kind == reColumn && siblings.contains(q.index)
 	}
 	if filter.kind == reHostFunc && !filter.hostOp && len(filter.sargs) == len(filter.hostArgs) {
 		for i, arg := range filter.sargs {
@@ -1673,29 +1678,40 @@ func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry) (*rExpr, hostG
 			// A row holds the other arguments in SQL order. Preserve their
 			// call signatures so Prepare sees the same values as the kernel.
 			var inputs []*rExpr
+			hasSibling := false
 			for j, q := range filter.sargs {
-				if j != i && estimatorLiteral(q) {
-					inputs = append(inputs, q)
+				if j == i {
+					continue
 				}
+				if isSibling(q) {
+					hasSibling = true
+				} else if !estimatorLiteral(q) {
+					break
+				}
+				inputs = append(inputs, q)
 			}
-			if len(inputs) == len(filter.sargs)-1 {
+			if len(inputs) == len(filter.sargs)-1 && (siblings == nil || hasSibling) {
 				slots := slices.Delete(slices.Clone(filter.hostArgs), i, i+1)
 				return &rExpr{kind: reRow, sargs: inputs, hostArgs: slots}, hostGistProbe{predicate: p}, true
 			}
 		}
 		return nil, hostGistProbe{}, false
 	}
+	queryOK := rexprIsConstant
+	if siblings != nil {
+		queryOK = isSibling
+	}
 	// The type's own `=`, when the opclass lists it (builtin-registration.md §7 step 7d): a
-	// comparison of the indexed key with a constant, resolved to the type's equality.
+	// comparison of the indexed key with a probe, resolved to the type's equality.
 	if filter.kind == reCompare && filter.op == opEq {
 		right, ok := g.equalType()
 		if !ok {
 			return nil, hostGistProbe{}, false
 		}
-		if key.gistMatches(filter.lhs) && rexprIsConstant(filter.rhs) {
+		if key.gistMatches(filter.lhs) && queryOK(filter.rhs) {
 			return filter.rhs, hostGistProbe{symbol: "=", right: right}, true
 		}
-		if key.gistMatches(filter.rhs) && rexprIsConstant(filter.lhs) {
+		if key.gistMatches(filter.rhs) && queryOK(filter.lhs) {
 			return filter.lhs, hostGistProbe{symbol: "=", right: right}, true
 		}
 		return nil, hostGistProbe{}, false
@@ -1708,14 +1724,14 @@ func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry) (*rExpr, hostG
 	if filter.hostFn == nil || !filter.hostFn.strict || filter.hostVolatile {
 		return nil, hostGistProbe{}, false
 	}
-	if key.gistMatches(filter.sargs[0]) && rexprIsConstant(filter.sargs[1]) &&
+	if key.gistMatches(filter.sargs[0]) && queryOK(filter.sargs[1]) &&
 		g.accelerates(filter.cText, filter.hostArgs[1]) {
 		return filter.sargs[1], hostGistProbe{symbol: filter.cText, right: filter.hostArgs[1]}, true
 	}
 	// The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the opclass is
 	// asked for it with Q's type as its right operand.
 	if o := filter.hostOperator; o != nil && o.commutator != "" && key.gistMatches(filter.sargs[1]) &&
-		rexprIsConstant(filter.sargs[0]) && g.accelerates(o.commutator, filter.hostArgs[0]) {
+		queryOK(filter.sargs[0]) && g.accelerates(o.commutator, filter.hostArgs[0]) {
 		return filter.sargs[0], hostGistProbe{symbol: o.commutator, right: filter.hostArgs[0]}, true
 	}
 	return nil, hostGistProbe{}, false

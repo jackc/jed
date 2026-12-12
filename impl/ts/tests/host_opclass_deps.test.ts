@@ -320,6 +320,11 @@ test("GiST predicates prepare a typed probe once and may decline to prune", () =
     assert.deepEqual(ints(db, "SELECT id FROM b WHERE band_has(v, NULL::f64)"), []);
     assert.deepEqual(ints(db, "SELECT count(*) FROM b WHERE band_has(v, 12::i64)"), [10n]);
     assert.equal(probes, 1);
+    // Two non-NULL outer rows require two fresh preparations with the widened value.
+    db.execute("CREATE TABLE p (r f32)");
+    db.execute("INSERT INTO p VALUES (12), (NULL), (24)");
+    assert.deepEqual(ints(db, "SELECT count(b.id) FROM p LEFT JOIN b ON band_has(b.v, p.r)"), [2n]);
+    assert.equal(probes, 3);
   } finally {
     db.close();
   }

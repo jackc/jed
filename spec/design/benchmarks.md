@@ -45,6 +45,12 @@ before and after mutation. Median open and probe in milliseconds, scan → index
 (three warmups and eleven samples on this checkout, 2026-12-12) was Go 0.589 → 0.416,
 Rust 0.407 → 0.268 and TypeScript 1.447 → 0.929.
 
+Use `JED_GIST_WORKLOAD=bench/corpus/gist_join.toml` with the same fallback switch to
+join 40 outer rows against those 2,000 keys. Each probe supplies its own target and
+`f32` radius. The paired scan uses the same rows and the same scalar predicate.
+Median open and join in milliseconds, scan → indexed (same run conditions) was
+Go 11.403 → 2.157, Rust 16.766 → 3.269 and TypeScript 25.296 → 6.404.
+
 The driver checks query results on every iteration, compares both final file hashes
 across cores and reads all four commit manifest counts. Raw samples and medians go
 to `bench/results/gist-<stamp>` or `JED_GIST_RESULTS`. To compare older cores,

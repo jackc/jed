@@ -2508,7 +2508,16 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 	} else if sb != nil && sb.gist != nil {
 		// Re-find Q using the same operand class as planning. GiST remains always-recheck.
 		var queries []*rExpr
-		if inl {
+		if inl && sb.gist.comps[0].strategy == gistHost {
+			comp := sb.gist.comps[0]
+			filter := plan.filter
+			if i := sb.gist.hostOnIndex; i >= 0 {
+				filter = plan.joins[i].on
+			}
+			if q, probe, ok := gistHostMatch(filter, comp.key, comp.host, siblingColumns); ok && probe == comp.probe {
+				queries = []*rExpr{q}
+			}
+		} else if inl {
 			// A sibling bound is single-column (gist.md §6.1).
 			comp := sb.gist.comps[0]
 			queries = []*rExpr{nil}

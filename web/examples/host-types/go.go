@@ -67,6 +67,10 @@ func main() {
 	mustExec(db, "CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)")
 	mustExec(db, "CREATE INDEX route_prefix ON route USING gist (masklen(net))")
 
+	// For a table of destinations, probe route_net once per outer row with
+	// SELECT d.addr, r.net FROM destinations d LEFT JOIN route r ON d.addr <<= r.net
+	// The declared commutator lets the index on the right serve this predicate.
+
 	// Longest-prefix match: the routes whose network contains the address, most specific first.
 	// `net >>= $1` is a host operator; the index bounds the scan.
 	rows, err := db.Query(ctx,
