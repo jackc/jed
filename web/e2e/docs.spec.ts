@@ -556,11 +556,11 @@ test('the select page keeps one row per group with DISTINCT ON live', async ({ p
   await panel
     .getByTestId('sql-input')
     .fill(
-      'SELECT DISTINCT ON (category) category, name FROM product ORDER BY category, price DESC'
+      'SELECT DISTINCT ON (category) category, name FROM product ORDER BY category, price DESC LIMIT 1 OFFSET 1'
     );
   await panel.getByTestId('run-button').click();
-  await expect(panel.getByTestId('result-rows')).toContainText('Mug');
   await expect(panel.getByTestId('result-rows')).toContainText('Notebook');
+  await expect(panel.getByTestId('result-rows')).not.toContainText('Mug');
 });
 
 test('the select page inserts the rows of a set operation live', async ({ page }) => {

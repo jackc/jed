@@ -20,6 +20,7 @@ import {
   evalFilterSteps,
   evalExpressionsSteps,
   isPendingEval,
+  operatorCost,
 } from "./eval.ts";
 // Statement executor (CLAUDE.md §10). Mirrors executor.go / executor.rs: dispatch a
 // parsed statement; analyze (resolve types, predicates, projections against the
@@ -299,7 +300,7 @@ import {
   MEMORY_ROW,
   MEMORY_VALUE,
 } from "./costs.ts";
-import { chargeHashKey, chargeHashKeys, chargeSortKey, chargeSortKeys, hashKeyUnits } from "./key_meter.ts";
+import { chargeDecimalSortSlot, chargeHashKey, chargeHashKeys, chargeSortKey, chargeSortKeys, hashKeyUnits } from "./key_meter.ts";
 import {
   entryBytes,
   entryBytesAt,
@@ -413,6 +414,7 @@ import {
 import type { IncrState } from "./incr_reclaim.ts";
 import {
   Decimal,
+  decGroups,
   momentVariance,
   safeDigitCount,
   workLinear,
@@ -7020,6 +7022,23 @@ export class Engine {
     return parentEstimatedPlan(root, outer, inner);
   }
 
+  // Count runs of the leading sort keys over the full qualifying population (estimator.md §7).
+  private estimateDistinctOnRows(sp: SelectPlan, input: bigint): bigint {
+    const keys = sp.order.slice(0, sp.distinctOn);
+    const inputWidth = sp.rels.reduce((w, r) => w + r.colCount, 0);
+    const simple = !sp.isAgg && keys.every((k) => k.idx < inputWidth);
+    if (simple) {
+      const groups = this.estimateSimpleDistinctRows(
+        sp,
+        keys.map((k) => k.idx),
+        input,
+      );
+      if (groups !== null) return groups;
+    }
+    const maxRows = this.estimatePow(DEFAULT_DISTINCT_VALUES, keys.length);
+    return input > maxRows ? maxRows : input;
+  }
+
   private estimateSelectPlan(sp: SelectPlan, ctx: EstimateCteContext | null): EstimatedPlan {
     // A FROM-less SELECT reads one virtual row, unless a WHERE contradiction removes it
     // (planner.md §3.1).
@@ -7027,25 +7046,39 @@ export class Engine {
       sp.rels.length === 0
         ? leafEstimatedPlan(emptyPlanEstimate(whereContradiction(sp) ? 0n : 1n))
         : this.estimateJoinTree(sp, sp.rels.length, ctx);
+    let streamedGroups: bigint | null = null;
     if (
       sp.limit !== null &&
       !sp.distinct &&
-      sp.distinctOn === 0 &&
       (streamingScanEligible(sp) ||
         sp.phys.indexOrder !== null ||
         sp.phys.nearest !== null ||
         this.windowTopNEligible(sp))
     ) {
-      const target = saturatingEstimateAdd(sp.limit, sp.offset ?? 0n);
+      let target = saturatingEstimateAdd(sp.limit, sp.offset ?? 0n);
+      const selectivity =
+        sp.filter === null ? null : this.estimatePredicateSelectivityWithStatistics(sp, sp.filter);
+      if (sp.distinctOn > 0) {
+        // One survivor starts the last run. Earlier runs consume their average length.
+        if (sp.limit === 0n) target = 0n;
+        let survivors = plan.root.rows;
+        if (selectivity !== null) {
+          const filtered = estimateSelectivity(selectivity, plan.root.logicalRows);
+          if (filtered < survivors) survivors = filtered;
+        }
+        const groups = this.estimateDistinctOnRows(sp, survivors);
+        streamedGroups = target < groups ? target : groups;
+        if (target > groups) target = plan.root.rows;
+        else if (target > 0n)
+          target = saturatingEstimateAdd(
+            1n,
+            ceilEstimateMultiplyDivide(target - 1n, survivors, groups),
+          );
+      }
       const cap =
-        sp.filter === null
+        selectivity === null
           ? target
-          : this.requiredEstimateInput(
-              this.estimatePredicateSelectivityWithStatistics(sp, sp.filter),
-              target,
-              plan.root.rows,
-              plan.root.logicalRows,
-            );
+          : this.requiredEstimateInput(selectivity, target, plan.root.rows, plan.root.logicalRows);
       this.capStreamingScanEstimate(plan, sp, cap);
       if (sp.phys.nearest !== null) {
         addPlanUnit(plan.root, UNIT_INDEX_FETCH, plan.root.rows);
@@ -7221,26 +7254,8 @@ export class Engine {
       this.addExpressionListSubqueries(plan.root, sp.orderExprs, plan.root.rows, ctx);
       plan.nodes[0] = plan.root;
     }
-    // DISTINCT ON dedups the sorted rows by its leading sort keys (estimator.md §7): the group count
-    // over those keys, with column statistics when every key is a bare input column of an ungrouped
-    // query.
     if (sp.distinctOn > 0) {
-      const keys = sp.order.slice(0, sp.distinctOn);
-      const inputWidth = sp.rels.reduce((w, r) => w + r.colCount, 0);
-      const input = plan.root.rows;
-      const simple = !sp.isAgg && keys.every((k) => k.idx < inputWidth);
-      const rows =
-        (simple
-          ? this.estimateSimpleDistinctRows(
-              sp,
-              keys.map((k) => k.idx),
-              input,
-            )
-          : null) ??
-        (() => {
-          const maxRows = this.estimatePow(DEFAULT_DISTINCT_VALUES, keys.length);
-          return input > maxRows ? maxRows : input;
-        })();
+      const rows = streamedGroups ?? this.estimateDistinctOnRows(sp, plan.root.rows);
       plan = wrapEstimatedPlan(plan, rows, rows, Array<bigint>(ESTIMATOR_UNIT_COUNT).fill(0n));
     }
     if (sp.limit !== null || sp.offset !== null) {
@@ -31850,6 +31865,8 @@ export class Engine {
     const out: Value[][] = [];
     if (limit !== 0n) {
       let passed = 0n;
+      const onRuns =
+        plan.distinctOn > 0 ? new DistinctOnRuns(plan.order.slice(0, plan.distinctOn)) : null;
       const visit = function* (this: Engine, ekey: Uint8Array): Steps<boolean> {
           meter.guard(); // enforce the cost ceiling per scanned entry (CLAUDE.md §13)
           // Peel the fixed-width PK suffix off the END of the index entry key (indexes.md §3): the
@@ -31874,6 +31891,7 @@ export class Engine {
             filterWork += meter.accrued - before;
             if (!keep) return true;
           }
+          if (onRuns !== null && !onRuns.onNewRun(row)) return true;
           passed += 1n;
           if (passed <= offset) return true;
           const before = meter.accrued;
@@ -31905,6 +31923,7 @@ export class Engine {
     if (selectActualRootNode(plan) !== scanNode) this.recordExplainActual(scanNode, scanWork);
     if (plan.filter !== null && selectActualRootNode(plan) !== "Filter")
       this.recordExplainActualParent("Filter", scanWork + filterWork);
+    if (plan.distinctOn > 0) this.recordExplainActualParent("Distinct", scanWork + filterWork);
     return {
       columnNames: plan.columnNames,
       columnTypes: plan.columnTypes,
@@ -32033,14 +32052,32 @@ export class Engine {
           // whose untouched slots stay NULL — the form sort state holds (memory.md §6.1). The
           // sort takes the row only when it keeps it: the sorter always, the top-k heap when the
           // row enters it. The sort never stops early — it must see every row.
-          const width = store.columnTypes().length;
+          const colTypes = store.columnTypes();
+          const width = colTypes.length;
+          const lead = plan.order[0]!;
+          const scale =
+            keeper !== null && plan.filter === null
+              ? topKDecimalScale(colTypes, mask, plan.order)
+              : -1;
+          let cutoff = Number.NaN;
           let scratch: Row | null = null;
           yield* store.foldLeavesMaskedSteps(
             bound,
             function* (this: Engine, node: PNode, first: number, last: number): Steps<void> {
+              let survivors = 0;
               for (let i = first; i <= last; i++) {
                 meter.guard(); // enforce the cost ceiling per scanned row (CLAUDE.md §13)
                 meter.charge(COSTS.storageRowRead);
+                if (!Number.isNaN(cutoff)) {
+                  // A strictly worse leading key loses regardless of subsequent keys or input
+                  // position. Ties, NULLs (+Infinity) and unavailable slots take the full path.
+                  const u = colNumSlot(node, i, lead.idx);
+                  if (Number.isSafeInteger(u) && (lead.descending ? u < cutoff : u > cutoff)) {
+                    chargeDecimalSortSlot(meter, u);
+                    survivors++;
+                    continue;
+                  }
+                }
                 if (scratch === null) scratch = new Array(width).fill(nullValue());
                 const row: Row = scratch;
                 for (let c = 0; c < width; c++) {
@@ -32054,13 +32091,16 @@ export class Engine {
                   filterWork += meter.accrued - before;
                   if (!keep) continue;
                 }
-                survivorCount++;
+                survivors++;
                 // A survivor's sort keys are charged as the sorter receives it (cost.md §3
                 // "sort_key / hash_key"); the keeper charges its own. A structure reserving without
                 // the meter reports a reached cost ceiling first (§6.7).
                 meter.costFirst(() => {
                   if (keeper !== null) {
-                    if (keeper.offer(row)) scratch = null;
+                    if (keeper.offer(row)) {
+                      scratch = null;
+                      if (scale >= 0) cutoff = keeper.decimalCutoff(scale);
+                    }
                   } else {
                     chargeSortKeys(meter, row, plan.order);
                     sorter!.push(row);
@@ -32068,6 +32108,7 @@ export class Engine {
                   }
                 });
               }
+              survivorCount += BigInt(survivors);
             }.bind(this),
           );
         }
@@ -33662,6 +33703,8 @@ export class Engine {
           }
           return isInteger(ty.scalar) ? 0 : -1;
         });
+        const pairs =
+          !grouped && exprOps ? plan.aggSpecs.map((spec) => decimalFoldPair(spec, colTypes)) : null;
         let decWork = 0;
         const decimalWorkUnits = COSTS.decimalWork;
         const flushDecWork = (): void => {
@@ -33735,6 +33778,15 @@ export class Engine {
                 }
                 let v: Value;
                 if (k === 4) {
+                  const pair = pairs?.[s];
+                  if (pair) {
+                    const work = foldDecimalPair(whole[s]!, pair, n, i);
+                    if (work >= 0) {
+                      meter.charge(pair.cost);
+                      decWork += work;
+                      continue;
+                    }
+                  }
                   const reads = opReads[s]!;
                   for (let x = 0; x < reads.length; x++) {
                     const c = reads[x]!;
@@ -34401,7 +34453,8 @@ export class Engine {
   // intermediate row sequence and keyed state owner can release its rows to scratch.
   private boundedBlockingEligible(plan: SelectPlan): boolean {
     if (this.spillSink?.createScratch === undefined || this.session.workMem <= 0) return false;
-    if (streamingScanEligible(plan)) return false;
+    // An order-only walk also drops adjacent DISTINCT ON duplicates as it reads.
+    if (streamingScanEligible(plan) || plan.phys.indexOrder !== null) return false;
     if (plan.rels.length <= 1 && !plan.isAgg && !plan.distinct && plan.distinctOn === 0) return false;
     // A join takes the bounded lane only when it owns join state (a hash table or physical join
     // steps); a plain nested loop stays on the eager path — the lane choice every core mirrors, so a
@@ -51269,6 +51322,28 @@ export function evalJtExists(
 // right relation is rels[k+1].
 export type PlanJoin = { kind: JoinKind; on: RExpr | null };
 
+// Only native integer companions can be skipped here: they have no key payload and need no
+// deferred reads. A repeated leading key would owe a second decimal charge (packed-leaf.md §11).
+function topKDecimalScale(types: ColType[], mask: boolean[], order: OrderSlot[]): number {
+  const idx = order[0]!.idx;
+  const leading = types[idx];
+  if (
+    leading?.kind !== "scalar" ||
+    leading.host !== undefined ||
+    leading.fixedDec === undefined ||
+    leading.fixedDec.width === 16 ||
+    leading.fixedDec.scale < 0
+  )
+    return -1;
+  for (let i = 1; i < order.length; i++) if (order[i]!.idx === idx) return -1;
+  for (let i = 0; i < types.length; i++) {
+    if (i === idx || mask[i] === false) continue;
+    const t = types[i]!;
+    if (t.kind !== "scalar" || t.host !== undefined || !isInteger(t.scalar)) return -1;
+  }
+  return leading.fixedDec.scale;
+}
+
 // OrderSlot is a resolved ORDER BY key: a flat/synthetic slot + per-key direction flags + an optional
 // collation. A null collation is the C/value order; a non-null collation orders this key by its UCA
 // sort key (spec/design/collation.md §8) via the decorate sorter — it never reaches the spill Sorter
@@ -52260,10 +52335,10 @@ export type Acc = {
   plan: AggPlan;
   count: bigint;
   sumInt: bigint;
-  // The decimal SUM/AVG running sum. While sumNS >= 0 the running sum is instead the safe integer
-  // sumN at display scale sumNS (the columnar lane's fold, foldSmallDecimal) and sumDec is stale:
-  // every reader goes through accSumDec.
+  // While sumNS >= 0 the SUM/AVG coefficient is sumHigh * SUM_BASE + sumN at display
+  // scale sumNS. Both parts are safe integers of the same sign. Read through accSumDec.
   sumDec: Decimal;
+  sumHigh: number;
   sumN: number;
   sumNS: number;
   seen: boolean;
@@ -52372,6 +52447,7 @@ export function newAcc(
     count: 0n,
     sumInt: 0n,
     sumDec: Decimal.fromBigInt(0n),
+    sumHigh: 0,
     sumN: 0,
     sumNS: -1,
     seen: false,
@@ -52773,19 +52849,85 @@ function accSumDec(a: Acc): Decimal {
   return a.sumDec;
 }
 
-// settleSmallSum moves a running sum held as a safe integer (foldSmallDecimal) back into sumDec.
+// The two slots are the entire expression. A cast, a host operand or an unsupported
+// scale still needs the evaluator and its ordinary checks.
+type DecimalFoldPair = {
+  lhs: number;
+  rhs: number;
+  op: "add" | "sub" | "mul";
+  scale: number;
+  cost: bigint;
+};
+
+function decimalFoldPair(spec: AggSpec, types: ColType[]): DecimalFoldPair | null {
+  const e = spec.operand;
+  if (
+    (spec.plan !== "sumDecimal" && spec.plan !== "avg") ||
+    e?.kind !== "arith" ||
+    !isDecimal(e.result) ||
+    (e.op !== "mul" && e.op !== "add" && e.op !== "sub") ||
+    e.lhs.kind !== "column" ||
+    e.rhs.kind !== "column"
+  )
+    return null;
+  const lhs = e.lhs.index;
+  const rhs = e.rhs.index;
+  const a = types[lhs];
+  const b = types[rhs];
+  if (
+    a?.kind !== "scalar" ||
+    b?.kind !== "scalar" ||
+    a.host !== undefined ||
+    b.host !== undefined ||
+    !a.fixedDec ||
+    !b.fixedDec ||
+    a.fixedDec.width === 16 ||
+    b.fixedDec.width === 16
+  )
+    return null;
+  const x = a.fixedDec.scale;
+  const y = b.fixedDec.scale;
+  if (x < 0 || y < 0 || (e.op !== "mul" && x !== y)) return null;
+  return { lhs, rhs, op: e.op, scale: e.op === "mul" ? x + y : x, cost: operatorCost(e.op) };
+}
+
+// Return expression plus fold decimal_work, or -1 for the normal evaluator. An
+// unavailable slot or an inexact product has not changed the accumulator or meter.
+function foldDecimalPair(a: Acc, pair: DecimalFoldPair, n: PNode, i: number): number {
+  const x = colNumSlot(n, i, pair.lhs);
+  const y = colNumSlot(n, i, pair.rhs);
+  if (x === Number.POSITIVE_INFINITY || y === Number.POSITIVE_INFINITY) return 0;
+  if (!Number.isSafeInteger(x) || !Number.isSafeInteger(y)) return -1;
+  const u = pair.op === "mul" ? x * y : pair.op === "add" ? x + y : x - y;
+  if (!Number.isSafeInteger(u)) return -1;
+  const w = foldSmallDecimal(a, u, pair.scale);
+  if (w < 0) return -1;
+  const gx = decGroups(safeDigitCount(Math.abs(x)));
+  const gy = decGroups(safeDigitCount(Math.abs(y)));
+  return w + (pair.op === "mul" ? gx * gy : Math.max(gx, gy)) - 1;
+}
+
+// Three base-10^4 groups. The split lets a long fold of short products cross 2^53
+// without constructing a Decimal for every subsequent row.
+const SUM_BASE = 1e12;
+
+function sumDigits(high: number, low: number): number {
+  return high === 0 ? safeDigitCount(Math.abs(low)) : 12 + safeDigitCount(Math.abs(high));
+}
+
 function settleSmallSum(a: Acc): void {
-  a.sumDec = Decimal.fromUnscaledNumber(a.sumN, a.sumNS);
+  if (a.sumHigh === 0) {
+    a.sumDec = Decimal.fromUnscaledNumber(a.sumN, a.sumNS);
+  } else {
+    const digits = String(Math.abs(a.sumHigh)) + String(Math.abs(a.sumN)).padStart(12, "0");
+    a.sumDec = Decimal.fromDigitsScale(a.sumHigh < 0, digits, a.sumNS);
+    a.sumHigh = 0;
+  }
   a.sumNS = -1;
 }
 
-// foldSmallDecimal is foldAcc's decimal SUM/AVG fold of the decimal whose unscaled integer at display
-// scale s is the safe integer u, with the running sum kept as a safe integer while it is one at
-// scale s: the same sum, scale and decimal_work as the Decimal fold (decimal.md §7) with no Decimal
-// built. It returns the decimal_work units owed (W − 1, which the caller charges, cost.md §3), or −1
-// when it folded nothing — the sum is not held at scale s, or the result leaves the safe integers —
-// and the caller folds the value through foldAcc. It does not guard: the caller does, at least every
-// 256 records.
+// Fold a safe coefficient u at scale s. Return decimal_work (W − 1) for the caller to
+// charge, or −1 with the accumulator unchanged for the general fold. The caller guards.
 function foldSmallDecimal(a: Acc, u: number, s: number): number {
   let m: number;
   if (a.sumNS === s) m = a.sumN;
@@ -52796,14 +52938,25 @@ function foldSmallDecimal(a: Acc, u: number, s: number): number {
     m = a.sumDec.unscaledNumber();
     if (Number.isNaN(m)) return -1;
   }
-  const r = m + u;
-  if (!Number.isSafeInteger(r)) {
-    if (a.sumNS >= 0) settleSmallSum(a);
-    return -1;
+  let r = m + u;
+  if (!Number.isSafeInteger(r)) return -1;
+  let high = a.sumHigh;
+  if (Math.abs(r) >= SUM_BASE) {
+    const carry = Math.trunc(r / SUM_BASE);
+    high += carry;
+    if (!Number.isSafeInteger(high)) return -1;
+    r -= carry * SUM_BASE;
   }
-  const am = m < 0 ? -m : m;
-  const au = u < 0 ? -u : u;
-  const d = safeDigitCount(am > au ? am : au);
+  // Borrow when the low part changes sign. This keeps the digit count exact on cancellation.
+  if (high > 0 && r < 0) {
+    high--;
+    r += SUM_BASE;
+  } else if (high < 0 && r > 0) {
+    high++;
+    r -= SUM_BASE;
+  }
+  const d = Math.max(sumDigits(a.sumHigh, m), safeDigitCount(Math.abs(u)));
+  a.sumHigh = high;
   a.sumN = r;
   a.sumNS = s;
   if (a.plan === "avg") a.count += 1n;
@@ -59129,8 +59282,7 @@ function packedStateBytes(accs: Acc[]): number {
 // digit groups (memsize.ts valueBytes) — in either form it is held.
 function decimalSumBytes(a: Acc): number {
   if (a.sumNS < 0) return MEMORY_DECIMAL_GROUP * a.sumDec.limbs.length;
-  const m = a.sumN < 0 ? -a.sumN : a.sumN;
-  return MEMORY_DECIMAL_GROUP * ((safeDigitCount(m) + 3) >> 2);
+  return MEMORY_DECIMAL_GROUP * ((sumDigits(a.sumHigh, a.sumN) + 3) >> 2);
 }
 
 // accVariableBytes is the part of an accumulator's packed size that changes as it folds: a decimal

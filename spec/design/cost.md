@@ -1507,8 +1507,8 @@ each row's keys, the `ON` expressions first (§ "`sort_key` / `hash_key`"); the 
 compare are unmetered. Projection `operator_eval` and `row_produced` are charged only for
 emitted rows, after `LIMIT`/`OFFSET`. A `DISTINCT ON` query never takes the `ORDER BY` top-k.
 
-When the scan already yields the effective sort order (planner.md §4: the primary-key order,
-forward or reverse, or the walk of a bounding ordered index), the sort is **elided** and charges no
+When a scan yields the effective sort order (planner.md §4) by primary key, by a bounded ordered
+index or by an order-only index walk under `LIMIT`, the sort is **elided** and charges no
 `sort_key`; each scanned row that passes the `WHERE` is compared with the previous kept row's `ON`
 key (unmetered) and, when equal, dropped unprojected. With a `LIMIT` the scan **stops** once
 `OFFSET + LIMIT` rows are kept, so `storage_row_read` and the `WHERE` charges cover only the rows

@@ -416,8 +416,12 @@ CORES = {
 }.freeze
 
 # Scenarios whose optimization runs only on a file-backed database. Their files also run in the disk
-# mode, at the default work_mem and at a tiny one that makes every spill-capable structure spill.
-DISK_SCENARIOS = { "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }] }.freeze
+# mode. Grouped folds also run with a tiny work_mem to force every spill-capable structure to spill.
+DISK_SCENARIOS = {
+  "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }],
+  "topk" => [{}],
+  "distinct_on_order" => [{}],
+}.freeze
 
 # Per-scenario `# requires:` — the minimal capability set, so a still-incomplete core skips a
 # scenario it can't run rather than failing (conformance.md §3), and each scenario gates tightly.
@@ -583,7 +587,7 @@ BOUNDED_LIMIT_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index ddl.
                        expr.arithmetic types.i32 types.array func.array_containment].freeze
 TOPK_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
               query.distinct query.order_by query.order_by_keys query.order_by_expr query.limit
-              query.offset query.order_by_topk expr.arithmetic types.i32 null.three_valued].freeze
+              query.offset query.order_by_topk expr.arithmetic types.i32 types.decimal null.three_valued].freeze
 HASH_JOIN_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                    query.join_inner query.join_left query.qualified_column query.order_by
                    query.order_by_keys query.hash_join expr.arithmetic types.i32
@@ -599,6 +603,7 @@ DISTINCT_ORDER_REQ = %w[ddl.create_table ddl.primary_key ddl.composite_primary_k
                         types.i32].freeze
 DISTINCT_ON_ORDER_REQ = %w[ddl.create_table ddl.primary_key ddl.composite_primary_key
                            ddl.secondary_index dml.insert dml.insert_multi_row query.select
+                           dml.insert_select query.set_returning maintenance.analyze
                            query.distinct_on query.distinct_on_streaming query.order_by
                            query.order_by_keys query.limit query.offset
                            query.order_by_pk_scan query.comparison_order expr.arithmetic
@@ -2884,6 +2889,14 @@ def gen_topk(seed)
   q(out, "III", "SELECT id, a, b FROM t ORDER BY a, b DESC, id LIMIT #{k} OFFSET #{off}", flat.call(expected))
   q(out, "III", "SELECT DISTINCT id, a, b FROM t ORDER BY a, b DESC, id LIMIT #{k} OFFSET #{off}", flat.call(expected))
 
+  # The same ordering with a fixed decimal first. Adding zero forces a full value comparison.
+  stmt(out, "CREATE TABLE prices (id i32 PRIMARY KEY, d numeric(12,2), b i32)")
+  prices = rows.map { |id, a, b| "(#{id}, #{sqlv.call(a && a * 10000)}, #{sqlv.call(b)})" }.join(', ')
+  stmt(out, "INSERT INTO prices VALUES #{prices}")
+  ids = expected.map { |id, _a, _b| id.to_s }
+  q(out, "I", "SELECT id FROM prices ORDER BY d, b DESC, id LIMIT #{k} OFFSET #{off}", ids)
+  q(out, "I", "SELECT id FROM prices ORDER BY d + 0, b DESC, id LIMIT #{k} OFFSET #{off}", ids)
+
   # Expression key: NULL sum sorts last; DESC id is the stable total-order tie-break.
   expr = rows.sort do |x, y|
     xs = x[1].nil? || x[2].nil? ? nil : x[1] + x[2]
@@ -3214,6 +3227,24 @@ def gen_distinct_on_order(seed)
   q(out, "II", "SELECT DISTINCT ON (c) c, b FROM t WHERE c >= #{lo} ORDER BY c, b LIMIT 2", flat.call(by_c[0, 2]))
   q(out, "II", "SELECT DISTINCT ON (c + 0) c, b FROM t WHERE c + 0 >= #{lo} ORDER BY c + 0, b LIMIT 2",
     flat.call(by_c[0, 2]))
+
+  # Enough analyzed runs to make an order-only walk cheaper than the forced sort.
+  # Each (c, b) ties twice. In both directions the smaller id must win that tie.
+  stmt(out, "CREATE TABLE runs (id i32 PRIMARY KEY, c i32, b i32)")
+  stmt(out, "INSERT INTO runs SELECT g, g % 256, g / 512 FROM generate_series(0, 1023) AS g")
+  stmt(out, "CREATE INDEX runs_cb ON runs (c, b)")
+  stmt(out, "ANALYZE runs")
+  off = rng.rand(0..3)
+  ["ASC", "DESC"].each do |dir|
+    expected = [off, off + 1].flat_map do |i|
+      c, b = dir == "ASC" ? [i, 0] : [255 - i, 1]
+      [c, b, c + 512 * b].map(&:to_s)
+    end
+    ["c", "c + 0"].each do |key|
+      q(out, "III", "SELECT DISTINCT ON (#{key}) c, b, id FROM runs " \
+                    "ORDER BY #{key} #{dir}, b #{dir} LIMIT 2 OFFSET #{off}", expected)
+    end
+  end
 
   out.join("\n") + "\n"
 end
@@ -3748,7 +3779,7 @@ GROUPED_FOLD_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_mul
                       query.aggregates query.aggregate_distinct query.aggregate_filter query.group_by
                       query.having query.order_by query.distinct query.derived_table
                       query.subquery_scalar query.subquery_correlated query.is_distinct_from
-                      expr.arithmetic types.i32 types.text types.decimal].freeze
+                      expr.arithmetic expr.decimal_arithmetic types.i32 types.text types.decimal].freeze
 
 def gen_grouped_fold(seed)
   rng = Random.new(seed)
@@ -3829,6 +3860,24 @@ def gen_grouped_fold(seed)
             "SELECT k.b, k.a, (SELECT count(*) FROM t WHERE #{rmatch}), (SELECT sum(d) FROM t WHERE #{rmatch}), " \
             "(SELECT max(v) FROM t WHERE #{rmatch}) FROM (SELECT DISTINCT b, a FROM t WHERE id % #{m} <> 0) k " \
             "ORDER BY k.b, k.a", exp)
+
+  # Fixed-slot arithmetic vs the row evaluator. A FILTER on an aggregate forces
+  # the row path. Compute exact answers in cents, preserving the product's scale.
+  stmt(out, "CREATE TABLE amounts (id i32 PRIMARY KEY, x numeric(12,2), y numeric(12,2))")
+  rows.each_slice(25) do |chunk|
+    values = chunk.map { |id, _, _, v, d| "(#{id}, #{cents.call(d)}, #{str.call(v)})" }
+    stmt(out, "INSERT INTO amounts VALUES #{values.join(', ')}")
+  end
+  pairs = rows.filter_map { |_, _, _, v, d| [d, v] if d && v }
+  expected = if pairs.empty?
+               %w[NULL NULL NULL]
+             else
+               [cents.call(pairs.sum { |x, y| x * y }) + "00",
+                cents.call(pairs.sum { |x, y| x + y * 100 }),
+                cents.call(pairs.sum { |x, y| x - y * 100 })]
+             end
+  q(out, "DDD", "SELECT sum(x * y), sum(x + y), sum(x - y) FROM amounts", expected)
+  q(out, "DDD", "SELECT sum(x * y) FILTER (WHERE TRUE), sum(x + y), sum(x - y) FROM amounts", expected)
   out.join("\n") + "\n"
 end
 

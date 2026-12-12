@@ -25,7 +25,8 @@ ORDER BY category;`;
 
 	const distinctOn = `SELECT DISTINCT ON (category) category, name, price
 FROM product
-ORDER BY category, price;`;
+ORDER BY category, price
+LIMIT 2;`;
 
 	const filtered = `SELECT name, price
 FROM product
@@ -312,9 +313,11 @@ remain, and window functions see every row. When the `ORDER BY` leaves a tie ins
 keeps the first row by primary key, where PostgreSQL's choice is unspecified. Only the rows that are
 kept evaluate the select list.
 
-When the table's primary-key order, or the walk of an index the `WHERE` already bounds, yields the
-sort order, jed skips the sort and drops duplicates as rows arrive, so a `LIMIT` stops reading the
-table early. Over a `DISTINCT ON` subquery, CTE or view, an outer `WHERE` condition that reads only
+When a primary key or index supplies the sort order, jed skips the sort and drops duplicates as
+rows arrive. With a `LIMIT`, jed can choose an index just for its order, even without a `WHERE`
+clause. It stops after finding enough distinct groups to cover the offset and limit.
+
+Over a `DISTINCT ON` subquery, CTE or view, an outer `WHERE` condition that reads only
 its key columns filters before the duplicates are dropped, so it can use the table's keys and
 indexes, as in PostgreSQL. A condition on any other column still filters the kept rows.
 

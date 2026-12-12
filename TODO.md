@@ -32,11 +32,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 
 - [x] **Scalar string functions.** → [string-functions.md](spec/design/string-functions.md)
   - [ ] _follow-on:_ full-Unicode `initcap` word classification and non-ASCII titlecasing.
-- [x] **`DISTINCT ON`.** → [grammar.md §11.1](spec/design/grammar.md)
-  - [ ] _follow-on:_ plan a `DISTINCT ON` with its `LIMIT`. Today an order-only index walk, which
-    rule 5 adds only under a `LIMIT`, is never a candidate, and the estimate of a streaming
-    `DISTINCT ON` (like a streaming `DISTINCT`) does not model the early stop (planner.md §4,
-    estimator.md §8.3).
 - [x] **`f(*)` and column-definition lists match PG.** → [aggregates.md §5](spec/design/aggregates.md)
   - [ ] _follow-on:_ error codes that still differ from PG (unrelated to `*`): a window function
     without `OVER` (`lag()`, `ntile()`, `first_value()`) is 42809 in jed and 42883 in PG.
@@ -67,8 +62,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     format v61, which is always a plain region today: the offset measure and the in-place region
     reads are 64-bit in every core, and an 8-byte offset width would need allowing for a 16-byte
     column ([decimal.md §6a](spec/design/decimal.md), [leaf-structural.md](spec/design/leaf-structural.md)).
-  - [ ] _follow-on (TS):_ `decimal_arith_scan` (about 2× Rust/Go) and `decimal_order_by_limit` (about
-    4× Rust) ([benchmarks.md §11](spec/design/benchmarks.md)).
   - [ ] _follow-on:_ widen the columnar aggregate lane — non-integer and multi-column keys, `GROUP BY`
     on the primary key, top-N by an expression, and regex/array/range/JSON filters in the
     safe-to-discard allowlist ([memory.md §5.4](spec/design/memory.md), [cost.md §6.1](spec/design/cost.md)).

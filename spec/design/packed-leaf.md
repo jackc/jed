@@ -624,6 +624,14 @@ expanded row vectors.
   lane is an attempt that checks its earned cost at the same points, cost.md §6.1). Rust and Go
   keep their own forms (Go folds a short decimal from its slot, `smallDecimalAt`).
 
+  In the TS streaming top-k sort, a full heap can reject a row using just its first sort
+  key. With no filter, a fixed-width decimal first and only native integer columns otherwise
+  touched, compare the slot and heap root as safe integers at the column's scale. A strictly
+  worse slot cannot enter the heap. Charge its storage read and decimal key payload (one
+  `DECIMAL_GROUP` per four coefficient digits, zero for zero) at the usual guard points.
+  The integer keys cost nothing. Ties, NULLs, unavailable slots and values outside the safe
+  range take the ordinary comparison path. Only retained rows occupy heap memory as before.
+
   **Budgets.** The lane choice decides which buffers a statement reserves, so under a query-memory
   budget it decides where `54P05` trips; memory.md §5.4 and §6.6.1 specify the choice and the
   bounded group table's charges, and `mise run conformance:query_memory` holds the three cores to the

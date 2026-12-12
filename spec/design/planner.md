@@ -855,18 +855,15 @@ the three preceding sort-elision decisions. Rules 4–6 that select scan order r
 exclusive by their gates; hash join preserves the same physical-outer then physical-inner candidate
 enumeration and may compose with join sort-elision.
 
-A `DISTINCT ON` plan ([grammar.md](grammar.md) §11.1) is planned without its `LIMIT`/`OFFSET`:
-rules 4–9 see no LIMIT, so its access path and join order are chosen as for the unlimited query, an
-order-only index walk (rule 5 adds one only under a LIMIT) is never a candidate, and rules 8 and 9
-never fire. A single-base-relation plan with no aggregate or window keeps its **effective sort** — the
-`ORDER BY` with the unmatched `ON` keys appended — for rules 4 and 5, so the primary-key order
-(forward or reverse) or the walk of a bounding ordered index may serve it like any `ORDER BY`. When
-it does, the sort is elided and the executor deduplicates as rows stream: a row whose `ON` key
-equals the previous kept row's is dropped unprojected (the compare is unmetered, as after a sort),
-and `LIMIT` stops the scan once its window is full (cost.md §3 "`SELECT DISTINCT ON`"). Every other
-`DISTINCT ON` plan sets none of the order fields, and the executor sorts and then dedups. As for a
-streaming plain `DISTINCT`, the estimate does not model the early stop: it is the unlimited
-pipeline's, sliced at the `Limit` node (estimator.md §8.3).
+For `DISTINCT ON` on one base table without aggregates or windows, rules 4–5 see the
+effective order (the `ORDER BY` with unmatched `ON` keys appended), `LIMIT` and `OFFSET`.
+Rule 5 compares the complete pipeline, including order-only index walks when a limit is
+present. A primary-key scan or exact ordered index walk can stream the deduplication.
+After the residual filter, compare the leading keys with the previous run, skip duplicates
+before applying the offset and project only the requested rows. Estimation counts key runs
+([estimator.md §8.3](estimator.md)). A blocking sort must still see every qualifying row.
+Rules 8 and 9 cannot truncate a `DISTINCT ON` input at the number of requested groups.
+Other shapes keep their unordered, unlimited access and join search followed by sort and dedup.
 
 The physical fields live in a dedicated sub-struct of the plan (`phys` — Go
 `physicalPlan`, Rust/TS `PhysicalPlan`), so the stage boundary is visible in the type: the

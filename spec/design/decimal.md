@@ -127,6 +127,15 @@ only a final result over the cap traps `22003`. This is the **`add_uncapped` acc
 trap at *whichever* intermediate first crossed the cap, making the trap depend on summation
 order — an order-dependent error this avoids (the in-fold `decimal_work` cost still meters each
 add, charged before it, so a cost ceiling aborts an unbounded accumulation — §6, cost.md §6).
+The TS fold can hold a fixed-scale running coefficient in two signed safe integers, with
+the low part carrying twelve decimal digits. A carry, a borrow, or cancellation across zero
+must preserve the exact unscaled value and its logical group count for cost and memory. A
+change of scale or an unsafe addition continues in the uncapped limb representation.
+For a whole-table `SUM` or `AVG` of two fixed-scale decimal columns, the TS columnar fold
+can also add, subtract or multiply their unscaled integers directly. Both operands and the
+result must be exact safe integers. Addition and subtraction require equal scales, and
+multiplication adds the scales. Charge the operator even on NULL, and the same logical
+operand groups and running-sum groups as the ordinary expression and fold.
 Declarability is unchanged: `numeric(p,s)` still requires
 `p ≤ max_precision = 1000` and `|s| ≤ 1000` (also PG's rule), so a *constrained* column never
 approaches the format caps — only unconstrained `numeric` values can.

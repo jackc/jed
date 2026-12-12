@@ -682,7 +682,10 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   the `SELECT DISTINCT` keys, which hold no group state. Since the path runs only on a file-backed
   database, the sweep also runs this scenario's files in the disk mode, once at the default `work_mem`
   (folded in place throughout) and once at 256 bytes (the map spills mid-fold), and every form must
-  return the by-construction rows in all three runs; **contradiction** — a plan-time-proven
+  return the by-construction rows in all three runs. A fixed decimal pair also checks
+  sums of products, sums and differences against the ordinary row evaluator forced by
+  `FILTER (WHERE TRUE)`.
+  **contradiction** — a plan-time-proven
   empty bare-column literal AND-chain reads nothing ([planner.md §3.1](planner.md)) and must agree with
   the unproven `col + 0` spelling (empty rows, a zero ungrouped COUNT), plus satisfiable near-miss
   ranges; **dml_contradiction** — UPDATE/DELETE whose WHERE is a proven contradiction read nothing,
@@ -708,7 +711,13 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   **gist_inl** — GiST range `@>` and scalar `=` sibling bounds are compared with equivalent `<@`
   and paired-inequality full-scan spellings, including NULL/empty range queries;
   **topk** — a blocking ORDER BY LIMIT/OFFSET heap is compared with a DISTINCT-gated full sort over
-  PK-unique rows, covering mixed direction, NULL placement, ties, expression keys, and LIMIT 0;
+  PK-unique rows, covering mixed direction, NULL placement, ties, expression keys, and LIMIT 0.
+  A fixed decimal leading key is also paired with the equivalent expression `d + 0` to compare
+  direct slot filtering with ordinary row comparisons. This scenario also runs on disk to
+  exercise packed leaves (packed-leaf.md §11).
+  **distinct_on_order** compares streaming deduplication with a forced sort. An analyzed
+  table with duplicate keys exercises order-only index walks in both directions under a
+  limit and offset, checking which primary key survives each tie in memory and on disk.
   **hash_join** — same-type bare-column equality selects deterministic hash build/probe while
   wrapping the left key in `+ 0` retains nested loop; INNER/LEFT, duplicates, NULLs, and multiple
   equality keys must return the same total-ordered rows;

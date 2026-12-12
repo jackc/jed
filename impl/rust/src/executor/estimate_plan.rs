@@ -1212,6 +1212,27 @@ impl Engine {
         EstimatedPlan::parent(root, &[&outer, &inner])
     }
 
+    // Count runs of the leading sort keys over the full qualifying population (estimator.md §7).
+    fn estimate_distinct_on_rows(&self, sp: &SelectPlan, input: i64) -> i64 {
+        let keys = &sp.order[..sp.distinct_on];
+        let input_width: usize = sp.rels.iter().map(|r| r.col_count).sum();
+        let default = || input.min(estimate_pow(DEFAULT_DISTINCT_VALUES, keys.len()));
+        if !sp.is_agg
+            && keys
+                .iter()
+                .all(|SortKey { col: slot, .. }| *slot < input_width)
+        {
+            self.estimate_simple_distinct_rows(
+                sp,
+                keys.iter().map(|SortKey { col: slot, .. }| slot),
+                input,
+            )
+            .unwrap_or_else(default)
+        } else {
+            default()
+        }
+    }
+
     fn estimate_select_plan(&self, sp: &SelectPlan, ctx: Option<&EstimateCteCtx>) -> EstimatedPlan {
         let mut plan = if sp.rels.is_empty() {
             // One virtual row, unless a WHERE contradiction removes it (planner.md §3.1).
@@ -1223,22 +1244,38 @@ impl Engine {
         } else {
             self.estimate_join_tree(sp, sp.rels.len(), ctx)
         };
+        let mut streamed_groups = None;
         if let Some(limit) = sp.limit
             && !sp.distinct
-            && sp.distinct_on == 0
             && (streaming_scan_eligible(sp)
                 || sp.phys.index_order.is_some()
                 || sp.phys.nearest.is_some()
                 || self.window_top_n_eligible(sp))
         {
-            let target = sat_add(limit, sp.offset.unwrap_or(0));
-            let cap = sp.filter.get().map_or(target, |filter| {
-                required_estimate_input(
-                    &self.estimate_predicate_selectivity_with_statistics(sp, Some(filter)),
-                    target,
-                    plan.root.rows,
-                    plan.root.logical_rows,
-                )
+            let mut target = sat_add(limit, sp.offset.unwrap_or(0));
+            let selectivity = sp.filter.get().map(|filter| {
+                self.estimate_predicate_selectivity_with_statistics(sp, Some(filter))
+            });
+            if sp.distinct_on > 0 {
+                // One survivor starts the last run. Earlier runs consume their average length.
+                if limit == 0 {
+                    target = 0;
+                }
+                let survivors = selectivity.as_ref().map_or(plan.root.rows, |sel| {
+                    estimate_rows(sel, plan.root.logical_rows).min(plan.root.rows)
+                });
+                let groups = self.estimate_distinct_on_rows(sp, survivors);
+                streamed_groups = Some(target.min(groups));
+                target = if target == 0 {
+                    0
+                } else if target > groups {
+                    plan.root.rows
+                } else {
+                    sat_add(1, ceil_estimate_mul_div(target - 1, survivors, groups))
+                };
+            }
+            let cap = selectivity.as_ref().map_or(target, |sel| {
+                required_estimate_input(sel, target, plan.root.rows, plan.root.logical_rows)
             });
             self.cap_streaming_scan_estimate(&mut plan, sp, cap);
             if sp.phys.nearest.is_some() {
@@ -1453,28 +1490,9 @@ impl Engine {
             plan.nodes[0] = plan.root.clone();
         }
 
-        // DISTINCT ON dedups the sorted rows by its leading sort keys (estimator.md §7): the group
-        // count over those keys, with column statistics when every key is a bare input column of an
-        // ungrouped query.
         if sp.distinct_on > 0 {
-            let keys = &sp.order[..sp.distinct_on];
-            let input_width: usize = sp.rels.iter().map(|r| r.col_count).sum();
-            let input = plan.root.rows;
-            let default = || input.min(estimate_pow(DEFAULT_DISTINCT_VALUES, keys.len()));
-            let rows = if !sp.is_agg
-                && keys
-                    .iter()
-                    .all(|SortKey { col: slot, .. }| *slot < input_width)
-            {
-                self.estimate_simple_distinct_rows(
-                    sp,
-                    keys.iter().map(|SortKey { col: slot, .. }| slot),
-                    input,
-                )
-                .unwrap_or_else(default)
-            } else {
-                default()
-            };
+            let rows = streamed_groups
+                .unwrap_or_else(|| self.estimate_distinct_on_rows(sp, plan.root.rows));
             plan = EstimatedPlan::wrap(plan, rows, rows, [0; ESTIMATOR_UNIT_COUNT]);
         }
 

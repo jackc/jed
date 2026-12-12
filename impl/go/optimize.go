@@ -35,23 +35,13 @@ func relationColumnRange(plan *selectPlan, ordinal int) columnRanges {
 // scope's relation list — the rules need the *catTable pointers the owned plan deliberately drops
 // (planRel carries only names, so the plan outlives the scope).
 func (db *engine) optimizeSelect(plan *selectPlan, rels []scopeRel) {
-	// A DISTINCT ON plan's LIMIT/OFFSET window its deduplicated rows, so no rule may stop its input
-	// at them: it is optimized without them (planner.md §4). A single-relation plain plan keeps its
-	// sort, which the PK or an index walk may satisfy — the executor then dedups as the rows stream
-	// and the window stops the scan; any other plan is optimized unordered too, and sorts and then
-	// dedups.
-	if plan.distinctOn > 0 {
-		keepOrder := len(plan.rels) == 1 && !plan.isAgg && !plan.hasWindow
+	// Single-table order selection can price the prefix through DISTINCT ON.
+	// Other shapes still sort and deduplicate the complete result (planner.md §4).
+	if plan.distinctOn > 0 && (len(plan.rels) != 1 || plan.isAgg || plan.hasWindow) {
 		order, limit, offset, distinctOn := plan.order, plan.limit, plan.offset, plan.distinctOn
-		if !keepOrder {
-			plan.order = nil
-		}
-		plan.limit, plan.offset, plan.distinctOn = nil, nil, 0
+		plan.order, plan.limit, plan.offset, plan.distinctOn = nil, nil, nil, 0
 		db.optimizeSelectRules(plan, rels)
-		if !keepOrder {
-			plan.order = order
-		}
-		plan.limit, plan.offset, plan.distinctOn = limit, offset, distinctOn
+		plan.order, plan.limit, plan.offset, plan.distinctOn = order, limit, offset, distinctOn
 		return
 	}
 	db.optimizeSelectRules(plan, rels)
@@ -246,7 +236,7 @@ func hashJoinKeyableScalar(ty scalarType) bool {
 // already elided by PK/index/join order win first. LIMIT 0 deliberately records K=0 regardless of
 // OFFSET; otherwise OFFSET+LIMIT is checked in i64 and overflow falls back to the full sort.
 func (db *engine) ruleOrderByLimitTopK(plan *selectPlan, _ []scopeRel) {
-	if plan.isAgg || plan.hasWindow || plan.distinct || len(plan.order) == 0 || plan.limit == nil ||
+	if plan.isAgg || plan.hasWindow || plan.distinct || plan.distinctOn > 0 || len(plan.order) == 0 || plan.limit == nil ||
 		plan.phys.pkOrdered || plan.phys.indexOrder != nil || plan.phys.joinPkOrdered {
 		return
 	}

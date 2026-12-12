@@ -1578,6 +1578,7 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 	out := make([][]Value, 0)
 	if plan.limit == nil || *plan.limit > 0 {
 		var passed int64
+		var onRun distinctOnRun
 		visit := func(ekey []byte, _ storedRow) (bool, error) {
 			if err := meter.Step(); err != nil { // enforce the cost ceiling per scanned entry (CLAUDE.md §13)
 				return false, err
@@ -1611,6 +1612,9 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 				if !v {
 					return true, nil
 				}
+			}
+			if plan.distinctOn > 0 && !onRun.newRun(row, plan.order[:plan.distinctOn]) {
+				return true, nil
 			}
 			passed++
 			if passed <= offset {
@@ -1663,6 +1667,9 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 	}
 	if plan.filter != nil && selectActualRootNode(plan) != "Filter" {
 		db.explainActual.recordParent("Filter", scanWork+filterWork)
+	}
+	if plan.distinctOn > 0 {
+		db.explainActual.recordParent("Distinct", scanWork+filterWork)
 	}
 	return selectResult{columnNames: plan.columnNames, columnTypes: plan.columnTypes, rows: out, cost: meter.Accrued}, nil
 }

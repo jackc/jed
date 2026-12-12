@@ -5,7 +5,8 @@
 
 import type { Collation } from "./collation.ts";
 import { type Meter, smallMultiples } from "./cost.ts";
-import { COSTS } from "./costs.ts";
+import { COSTS, MEMORY_DECIMAL_GROUP } from "./costs.ts";
+import { safeDigitCount } from "./decimal.ts";
 import { codePointCount, payloadBytes } from "./memsize.ts";
 import { type Value, bpcharTrim } from "./value.ts";
 
@@ -36,6 +37,16 @@ export function chargeSortKey(m: Meter, v: Value, coll: Collation | null): void 
     coll !== null && (v.kind === "text" || v.kind === "bpchar" || v.kind === "array")
       ? COSTS.collate * BigInt(collatedCodePoints(v))
       : sortKeyCost(payloadBytes(v));
+  if (units === 0n) return;
+  m.charge(units);
+  m.guard();
+}
+
+// The key charge of a safe-integer fixed decimal slot without building the value (packed-leaf.md
+// §11). Its payload is one group per four coefficient digits, with no groups for zero.
+export function chargeDecimalSortSlot(m: Meter, unscaled: number): void {
+  const groups = (safeDigitCount(Math.abs(unscaled)) + 3) >> 2;
+  const units = sortKeyCost(MEMORY_DECIMAL_GROUP * groups);
   if (units === 0n) return;
   m.charge(units);
   m.guard();

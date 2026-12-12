@@ -1402,6 +1402,11 @@ impl Engine {
         let mut out: Vec<Vec<Value>> = Vec::new();
         if limit != Some(0) {
             let mut passed: i64 = 0;
+            let mut seen = StreamDedup::new(crate::spill_buffer::SeenRows::new(
+                self.session.work_mem,
+                self.spill.clone(),
+                meter.state_charge(),
+            ));
             let mut visit = |ekey: &[u8], _erow: &Row| -> Result<bool> {
                 meter.checkpoint()?; // enforce the cost ceiling per scanned entry (CLAUDE.md §13)
                 // Peel the fixed-width PK suffix off the END of the index entry key (indexes.md §3):
@@ -1433,7 +1438,10 @@ impl Engine {
                     }
                     None => true,
                 };
-                if !keep {
+                if !keep
+                    || (plan.distinct_on > 0
+                        && !seen.on_new_run(&row, &plan.order[..plan.distinct_on]))
+                {
                     return Ok(true);
                 }
                 passed += 1;
@@ -1478,6 +1486,9 @@ impl Engine {
             }
             if plan.filter.is_some() && root != "Filter" {
                 profile.record_parent("Filter".to_string(), scan_work + filter_work);
+            }
+            if plan.distinct_on > 0 {
+                profile.record_parent("Distinct".to_string(), scan_work + filter_work);
             }
         }
         Ok(SelectResult {

@@ -1162,7 +1162,7 @@ function nbase4WeightLead(d: Decimal): [number, number] {
 // ============================================================================
 
 // max(1, ceil(n/4)) — the base-10⁴ group count of an n-digit coefficient.
-function decGroups(n: number): number {
+export function decGroups(n: number): number {
   return Math.max(1, Math.ceil(n / 4));
 }
 

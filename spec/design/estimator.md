@@ -631,6 +631,14 @@ stream applies §8.2's deterministic final-step prefix model while retaining its
 subtree, base materialization, and hash-build work. Consequently estimates are computed over a
 complete candidate pipeline rather than by blindly adding immutable logical-node estimates.
 
+For an ordered scan feeding `DISTINCT ON`, take the estimated rows surviving the filter
+`S` before capping the scan and the §7 group count `G` on those rows. For a positive
+limit the requested group count `T` is the saturated sum of offset and limit. A zero
+limit needs zero rows. When `T > G`, price the full scan. Otherwise, assuming uniform
+runs, the first row of run `T` needs `1 + ceil((T - 1) × S / G)` survivors. Apply the
+filtered prefix calculation above to that target. The Distinct node delivers
+`min(T, G)` groups. With a blocking sort or no limit, estimate the full input.
+
 A [host GiST nearest scan](gist.md#62-host-distance-ordering-knn) uses the streaming
 prefix for its point fetch count. For each estimated candidate, add one `index_fetch`
 and the ordinary distance-expression estimate on Scan. Use the capped table page

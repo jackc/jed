@@ -68,19 +68,16 @@ export function optimizeSelect(
   snap: Snapshot,
   eng: Engine,
 ): void {
-  // A DISTINCT ON plan's LIMIT/OFFSET window its deduplicated rows, so no rule may stop its input at
-  // them: it is optimized without them (planner.md §4). A single-relation plain plan keeps its sort,
-  // which the PK or an index walk may satisfy — the executor then dedups as the rows stream and the
-  // window stops the scan; any other plan is optimized unordered too, and sorts and then dedups.
-  if (plan.distinctOn > 0) {
-    const keepOrder = plan.rels.length === 1 && !plan.isAgg && !plan.hasWindow;
+  // Single-table order selection can price the prefix through DISTINCT ON.
+  // Other shapes still sort and deduplicate the complete result (planner.md §4).
+  if (plan.distinctOn > 0 && (plan.rels.length !== 1 || plan.isAgg || plan.hasWindow)) {
     const { order, limit, offset, distinctOn } = plan;
-    if (!keepOrder) plan.order = [];
+    plan.order = [];
     plan.limit = null;
     plan.offset = null;
     plan.distinctOn = 0;
     optimizeSelectRules(plan, rels, snap, eng);
-    if (!keepOrder) plan.order = order;
+    plan.order = order;
     plan.limit = limit;
     plan.offset = offset;
     plan.distinctOn = distinctOn;
@@ -1328,6 +1325,7 @@ function ruleOrderByLimitTopK(plan: SelectPlan): void {
     plan.isAgg ||
     plan.hasWindow ||
     plan.distinct ||
+    plan.distinctOn > 0 ||
     plan.order.length === 0 ||
     plan.limit === null ||
     plan.phys.pkOrdered ||

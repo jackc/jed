@@ -23,7 +23,8 @@ func (db *engine) boundedBlockingEligible(p *selectPlan) bool {
 	if len(p.rels) == 0 && !p.isAgg && !p.distinct && p.distinctOn == 0 {
 		return false
 	}
-	if streamingScanEligible(p) {
+	// An order-only walk also drops adjacent DISTINCT ON duplicates as it reads.
+	if streamingScanEligible(p) || p.phys.indexOrder != nil {
 		return false
 	}
 	if len(p.rels) == 1 && !p.isAgg && !p.distinct && p.distinctOn == 0 {

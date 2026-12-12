@@ -812,8 +812,8 @@ traps only on the emitted row's `b`. This diverges from PostgreSQL, which comput
 item below its sort, over every row, and so can trap on a row the dedup drops (the override ledger
 records the case).
 
-**Planning.** When the scan already yields the effective sort order — the primary-key order, or
-the walk of a bounding ordered index, of a single-table query with no aggregate or window — the sort
+**Planning.** When a single-table scan without an aggregate or window yields the effective sort
+order, using the primary key, a bounded index or (under `LIMIT`) an index just for its order, the sort
 is elided and the dedup runs as rows stream, so a `LIMIT` stops the scan once its window is full
 (planner.md §4). Otherwise the query takes the blocking sort path; the `ORDER BY` top-k never
 applies, since a row the top-k keeps may still be dropped. An outer WHERE conjunct moves into a

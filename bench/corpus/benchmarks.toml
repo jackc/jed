@@ -4694,6 +4694,25 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "distinct_on_index_limit"
+description = "First order per customer by secondary index, ten customers over 50k rows"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT DISTINCT ON (cust) cust, id, amt FROM don_indexed ORDER BY cust, id LIMIT 10"
+warmup = 3
+iterations = 15
+seed = 4338
+expect_rows_per_iter = 10
+setup_sql = [
+  "DROP TABLE IF EXISTS don_indexed",
+  "CREATE TABLE don_indexed (id bigint PRIMARY KEY, cust integer, amt bigint)",
+  "INSERT INTO don_indexed SELECT i, (i % 10000)::integer, (i * 7919) % 10000 FROM generate_series(1, 50000) AS i",
+  "CREATE INDEX don_cust_id ON don_indexed (cust, id)",
+  "ANALYZE don_indexed"
+]
+
+[[bench]]
 name = "distinct_on_pushdown"
 description = "SELECT * FROM (DISTINCT ON (cust) … ORDER BY cust, id DESC) s WHERE cust = $1 over 100k rows; the ON-key conjunct bounds the body's PK scan"
 dataset = "scratch"

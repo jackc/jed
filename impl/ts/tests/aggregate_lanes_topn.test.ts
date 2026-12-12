@@ -68,3 +68,41 @@ test("top-N windows match the full sort", () => {
     });
   }
 });
+
+// A reopened, packed leaf can discard a strictly worse leading decimal before building the
+// row. The resident path still calls offer for every row. Exercise both sides of 2^53, ties
+// on the leading key, zero (free), NULL placement, the cost guard and the heap's memory charge.
+test("packed decimal top-k agrees with resident rows and charges", () => {
+  const seed = [
+    "CREATE TABLE p (id i32 PRIMARY KEY, d numeric(18,2))",
+    "INSERT INTO p VALUES (1, 1), (2, 1), (3, 0), (4, -1), (5, NULL), (6, 0.01), " +
+      "(7, -100.00), (8, 999999.99), (9, 1000000.00), (10, -10000000000.00), " +
+      "(11, 90071992547409.91), (12, 90071992547409.93), (13, -90071992547409.93)",
+  ];
+  const orders = ["d DESC NULLS LAST, id DESC", "d, id", "d DESC NULLS FIRST, id", "d, d, id"];
+  withDb(false, seed, (resident) => {
+    withDb(true, seed, (packed) => {
+      for (const order of orders) {
+        const sql = `SELECT id, d FROM p ORDER BY ${order} LIMIT 2 OFFSET 1`;
+        const want = outcome(resident, sql);
+        assert.ok(!("error" in want), show(want));
+        assert.deepEqual(outcome(packed, sql), want, sql);
+        for (const [cost, memory] of [
+          [23n, 0n],
+          [0n, 240n],
+          [want.cost + 1n, 4096n],
+        ] as const) {
+          for (const s of [resident, packed]) {
+            s.setMaxCost(cost);
+            s.setMaxQueryMemoryBytes(memory);
+          }
+          assert.deepEqual(outcome(packed, sql), outcome(resident, sql), sql);
+        }
+        for (const s of [resident, packed]) {
+          s.setMaxCost(0n);
+          s.setMaxQueryMemoryBytes(0n);
+        }
+      }
+    });
+  });
+});

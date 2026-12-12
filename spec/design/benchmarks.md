@@ -2304,9 +2304,25 @@ the v51 table's numbers above, not re-run:
 
 Every run returned the same checksum on every lane. Six non-decimal controls (`point_lookup_pk`,
 `full_scan_agg`, `group_by_agg`, `order_by_limit`, `varscan_text_eq`, `hash_join_equijoin`) moved
-within noise. What remains is `decimal_arith_scan`, whose `sum(amount * fee)` passes 2⁵³ and folds
-as a `Decimal` from there, and `decimal_order_by_limit`, which still builds a decimal value per row
-and accrues its per-row charges as bigints.
+within noise. Two costs remained in that run. The product sum passed 2⁵³ and switched to limb
+arithmetic. The ordered query built a decimal for every input row.
+
+**TS follow-up.** A fixed-scale decimal sum can now carry its high digits separately.
+The whole-table fold reads pairs of short decimal slots directly for exact addition, subtraction
+and multiplication. A full top-k heap can reject a strictly worse leading decimal key before
+materializing the row. Ties, NULLs, unavailable slots and unsafe integers keep the general path.
+See [decimal.md §2](decimal.md) and [packed-leaf.md §11](packed-leaf.md).
+
+Isolated Node core runs against `f4763153c` on the same machine, with the same scratch workloads
+and iteration counts. All checksums and harness fingerprints matched. Times are milliseconds
+per query, with the mean change from `mise run bench:diff`. The third query exercises the
+order-only index walk under `DISTINCT ON` ([planner.md §4](planner.md)).
+
+| Query | Iterations | Median before | Median after | Mean change |
+|---|---:|---:|---:|---:|
+| `decimal_arith_scan` | 12 | 71.95 | 20.66 | −71.5% |
+| `decimal_order_by_limit` | 39 | 33.41 | 12.56 | −62.1% |
+| `distinct_on_index_limit` | 15 | 30.42 | 0.12 | −99.6% |
 
 ### Flat IN list and DISTINCT ON planning
 

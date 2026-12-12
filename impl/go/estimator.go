@@ -3084,6 +3084,33 @@ func (db *engine) estimateTwoRelationJoin(sp *selectPlan, ctx *estimateCTECtx) e
 	return parentEstimatedPlan(root, outer, inner)
 }
 
+// Count runs of the leading sort keys over the full qualifying population (estimator.md §7).
+func (db *engine) estimateDistinctOnRows(sp *selectPlan, input int64) int64 {
+	keys := sp.order[:sp.distinctOn]
+	inputWidth := 0
+	for _, r := range sp.rels {
+		inputWidth += r.colCount
+	}
+	rows := input
+	if maxRows := satEstimatePow(defaultDistinctValues, len(keys)); rows > maxRows {
+		rows = maxRows
+	}
+	if !sp.isAgg {
+		globals := make([]int, 0, len(keys))
+		for _, k := range keys {
+			if k.idx >= inputWidth {
+				globals = nil
+				break
+			}
+			globals = append(globals, k.idx)
+		}
+		if estimated, ok := db.estimateSimpleDistinctRows(sp, globals, input); ok {
+			rows = estimated
+		}
+	}
+	return rows
+}
+
 func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estimatedPlan {
 	var plan estimatedPlan
 	if len(sp.rels) == 0 {
@@ -3096,14 +3123,39 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 	} else {
 		plan = db.estimateJoinTree(sp, len(sp.rels), ctx)
 	}
-	if sp.limit != nil && !sp.distinct && sp.distinctOn == 0 && (streamingScanEligible(sp) || sp.phys.indexOrder != nil || sp.phys.nearest != nil || db.windowTopNEligible(sp)) {
+	streamedGroups := int64(-1)
+	if sp.limit != nil && !sp.distinct && (streamingScanEligible(sp) || sp.phys.indexOrder != nil || sp.phys.nearest != nil || db.windowTopNEligible(sp)) {
 		target := *sp.limit
 		if sp.offset != nil {
 			target = satEstimateAdd(target, *sp.offset)
 		}
 		cap := target
+		var selectivity selectivityExpr
 		if sp.filter != nil {
-			cap = requiredEstimateInput(db.estimatePredicateSelectivityWithStatistics(sp, sp.filter), target, plan.root.rows, plan.root.logicalRows)
+			selectivity = db.estimatePredicateSelectivityWithStatistics(sp, sp.filter)
+		}
+		if sp.distinctOn > 0 {
+			// One survivor starts the last run. Earlier runs consume their average length.
+			if *sp.limit == 0 {
+				target = 0
+			}
+			survivors := plan.root.rows
+			if sp.filter != nil {
+				survivors = min64(survivors, estimateSelectivity(selectivity, plan.root.logicalRows))
+			}
+			groups := db.estimateDistinctOnRows(sp, survivors)
+			streamedGroups = min64(groups, target)
+			switch {
+			case target == 0:
+				cap = 0
+			case target > groups:
+				cap = plan.root.rows
+			default:
+				cap = satEstimateAdd(1, ceilEstimateMulDiv(target-1, survivors, groups))
+			}
+		}
+		if sp.filter != nil {
+			cap = requiredEstimateInput(selectivity, cap, plan.root.rows, plan.root.logicalRows)
 		}
 		db.capStreamingScanEstimate(&plan, sp, cap)
 		if sp.phys.nearest != nil {
@@ -3253,32 +3305,10 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 		plan.nodes[0] = plan.root
 	}
 
-	// DISTINCT ON dedups the sorted rows by its leading sort keys (estimator.md §7): the group count
-	// over those keys, with column statistics when every key is a bare input column of an ungrouped
-	// query.
 	if sp.distinctOn > 0 {
-		keys := sp.order[:sp.distinctOn]
-		inputWidth := 0
-		for _, r := range sp.rels {
-			inputWidth += r.colCount
-		}
-		input := plan.root.rows
-		rows := input
-		if maxRows := satEstimatePow(defaultDistinctValues, len(keys)); rows > maxRows {
-			rows = maxRows
-		}
-		if !sp.isAgg {
-			globals := make([]int, 0, len(keys))
-			for _, k := range keys {
-				if k.idx >= inputWidth {
-					globals = nil
-					break
-				}
-				globals = append(globals, k.idx)
-			}
-			if estimated, ok := db.estimateSimpleDistinctRows(sp, globals, input); ok {
-				rows = estimated
-			}
+		rows := streamedGroups
+		if rows < 0 {
+			rows = db.estimateDistinctOnRows(sp, plan.root.rows)
 		}
 		plan = wrapEstimatedPlan(plan, rows, rows, [estimatorUnitCount]int64{})
 	}
