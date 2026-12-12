@@ -400,8 +400,8 @@ type gistBoundPlan struct {
 
 // gistComp is one key column's part of a gistBoundPlan.
 type gistComp struct {
-	strategy  gistStrategy
-	colGlobal int
+	strategy gistStrategy
+	key      keyMatch
 	// scalarType is the GiST-indexed column's scalar type for the scalar `=` opclass (strategy
 	// gistEqual, GX2): gistBoundRows encodes the equality constant to its order-preserving key bytes
 	// with it. Unused for range_ops, whose &&/@> query is a range constant the R-tree compares directly.
@@ -1684,19 +1684,31 @@ func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, sibling
 			(idx.Predicate != nil && !db.inlPartialAdmissible(on, whereFilter, rel, idx)) {
 			continue
 		}
-		ci := idx.firstColumn()
-		colGlobal := rel.offset + ci
-		colTy := rel.table.Columns[ci].Type
-		for _, filter := range filters {
+		k := idx.Keys[0]
+		colTy := k.gistType(rel.table.Columns)
+		key := columnMatch(rel.offset + k.Col)
+		probes := filters
+		if k.Expr != nil {
+			ri, err := db.resolveIndex(rel.catalogTable(), idx)
+			if err != nil {
+				continue
+			}
+			key = exprMatch(ri.Keys[0].Expr, rel.offset)
+			if rel.nullable {
+				// An unmatched row can satisfy a non-strict expression in WHERE.
+				probes = filters[:1] // ON only
+			}
+		}
+		for _, filter := range probes {
 			if colTy.IsRange() {
-				if s, _, ok := gistSiblingMatch(filter, colGlobal, siblingColumns); ok {
-					bound := &scanBound{gist: &gistBoundPlan{nameKey: idx.Name, comps: []gistComp{{strategy: s, colGlobal: colGlobal}}}}
+				if s, _, ok := gistSiblingMatch(filter, key, siblingColumns); ok {
+					bound := &scanBound{gist: &gistBoundPlan{nameKey: idx.Name, comps: []gistComp{{strategy: s, key: key}}}}
 					candidates = append(candidates, storageOrderCandidate(scanCandidateGist, bound.gist.nameKey, bound, whereFilter))
 					break
 				}
 			} else if isGistScalarType(colTy) {
-				if _, _, ok := gistScalarSiblingMatch(filter, colGlobal, siblingColumns); ok {
-					bound := &scanBound{gist: &gistBoundPlan{nameKey: idx.Name, comps: []gistComp{{strategy: gistEqual, colGlobal: colGlobal, scalarType: colTy.ScalarTy(), hostKey: colTy.hostKeyUse()}}}}
+				if _, _, ok := gistScalarSiblingMatch(filter, key, siblingColumns); ok {
+					bound := &scanBound{gist: &gistBoundPlan{nameKey: idx.Name, comps: []gistComp{{strategy: gistEqual, key: key, scalarType: colTy.ScalarTy(), hostKey: colTy.hostKeyUse()}}}}
 					candidates = append(candidates, storageOrderCandidate(scanCandidateGist, bound.gist.nameKey, bound, whereFilter))
 					break
 				}
@@ -2181,85 +2193,120 @@ func (db *engine) buildGistBoundForIndex(filter *rExpr, idx indexDef, rel scopeR
 	if filter == nil || idx.Kind != indexGist {
 		return nil
 	}
-	cols := idx.columnOrdinals()
-	if cols == nil {
+	table := rel.catalogTable()
+	var resolved resolvedIndex
+	functional := !idx.allColumns()
+	if functional || idx.Predicate != nil {
+		// A NULL-extended row can match a non-strict expression even when
+		// no stored row qualified. Do not push such a WHERE below the join.
+		if rel.nullable && functional {
+			return nil
+		}
+		var err error
+		resolved, err = db.resolveIndex(table, idx)
+		if err != nil || (idx.Predicate != nil && !filterImpliesPredicate(filter, resolved.Predicate, rel.offset)) {
+			return nil
+		}
+	} else if verifyOpclassDeps(table, &idx) != nil {
 		return nil
 	}
-	if verifyOpclassDeps(rel.table, &idx) != nil {
-		// A host opclass no longer the one that built the bounds: never read (§7 step 7c).
-		return nil
-	}
-	comps := make([]gistComp, 0, len(cols))
-	for i, ci := range cols {
-		colGlobal := rel.offset + ci
-		colTy := rel.table.Columns[ci].Type
+	comps := make([]gistComp, 0, len(idx.Keys))
+	for i, k := range idx.Keys {
+		key := columnMatch(rel.offset + k.Col)
+		if k.Expr != nil {
+			key = exprMatch(resolved.Keys[i].Expr, rel.offset)
+		}
+		colTy := k.gistType(table.Columns)
 		if colTy.hostPath() && !colTy.Host.gistScalar() {
 			// A host opclass: a `col SYMBOL Q` conjunct over one of its operators.
-			g := colTy.Host.entry.gistNamed(idx.Keys[i].GistName)
+			g := colTy.Host.entry.gistNamed(k.GistName)
 			if !g.usable() || colTy.Host.entry.unavailable != "" {
 				return nil
 			}
-			_, sym, ok := gistHostMatch(db.hostRegistry(), filter, colGlobal, g)
+			_, sym, ok := gistHostMatch(filter, key, g)
 			if !ok {
 				return nil
 			}
-			comps = append(comps, gistComp{strategy: gistHost, colGlobal: colGlobal, host: g, hostSym: sym})
+			comps = append(comps, gistComp{strategy: gistHost, key: key, host: g, hostSym: sym})
 		} else if colTy.IsRange() {
 			// range_ops (GX1): a `col && Q` / `col @> Q` conjunct.
-			s, _, ok := gistMatch(filter, colGlobal)
+			s, _, ok := gistMatch(filter, key)
 			if !ok {
 				return nil
 			}
-			comps = append(comps, gistComp{strategy: s, colGlobal: colGlobal})
+			comps = append(comps, gistComp{strategy: s, key: key})
 		} else if isGistScalarType(colTy) {
 			// scalar `=` opclass (GX2): a `col = Q` conjunct over a fixed-width keyable scalar.
-			if _, _, ok := gistScalarMatch(filter, colGlobal); !ok {
+			if _, _, ok := gistScalarMatch(filter, key); !ok {
 				return nil
 			}
-			comps = append(comps, gistComp{strategy: gistEqual, colGlobal: colGlobal, scalarType: colTy.ScalarTy(), hostKey: colTy.hostKeyUse()})
+			comps = append(comps, gistComp{strategy: gistEqual, key: key, scalarType: colTy.ScalarTy(), hostKey: colTy.hostKeyUse()})
 		} else {
-			return nil
-		}
-	}
-	if idx.Predicate != nil {
-		rindex, err := db.resolveIndex(rel.table, idx)
-		if err != nil || rindex.Predicate == nil || !filterImpliesPredicate(filter, rindex.Predicate, rel.offset) {
 			return nil
 		}
 	}
 	return &gistBoundPlan{nameKey: idx.Name, comps: comps}
 }
 
-// gistScalarMatch finds the first WHERE AND-chain conjunct a GiST scalar `=` opclass on colGlobal
+// gistMatches extends ordinary index-expression matching to range constructors
+// and concrete host calls. Check the binding, not only the function's SQL name.
+func (k keyMatch) gistMatches(x *rExpr) bool {
+	if k.expr == nil {
+		return k.matches(x)
+	}
+	return gistExprEqual(x, k.expr, k.offset)
+}
+
+func gistExprEqual(a, b *rExpr, offset int) bool {
+	if a == nil || b == nil || a.kind != b.kind || (a.kind != reHostFunc && a.kind != reRangeCtor) {
+		return rexprEqShifted(a, b, offset)
+	}
+	if a.kind == reRangeCtor {
+		if a.relem != b.relem {
+			return false
+		}
+	} else {
+		if a.hostFn == nil || a.hostFn != b.hostFn || a.hostRes != nil || b.hostRes != nil ||
+			a.hostVolatile || b.hostVolatile || a.hostCallSigs != nil || b.hostCallSigs != nil ||
+			a.hostStrict(a.hostFn) != b.hostStrict(b.hostFn) || a.hostOp != b.hostOp || a.cText != b.cText ||
+			!slices.EqualFunc(a.hostArgs, b.hostArgs, hostSigType.equal) ||
+			(a.hostColl == nil) != (b.hostColl == nil) || (a.hostColl != nil && *a.hostColl != *b.hostColl) {
+			return false
+		}
+	}
+	return slices.EqualFunc(a.sargs, b.sargs, func(x, y *rExpr) bool { return gistExprEqual(x, y, offset) })
+}
+
+// gistScalarMatch finds the first WHERE AND-chain conjunct a GiST scalar `=` opclass on key
 // accelerates (spec/design/gist.md §6): `col = Q` where Q is a constant (re-evaluable per scan).
 // Equality is commutative (the column may be either operand). <> and the inequalities are not
 // accelerated (the `=` opclass has only the equal strategy). Returns the Equal strategy and the
 // constant operand — used at plan time (strategy) and exec time (recover from plan.filter).
-func gistScalarMatch(filter *rExpr, colGlobal int) (gistStrategy, *rExpr, bool) {
-	return gistScalarMatchOperand(filter, colGlobal, rexprIsConstant)
+func gistScalarMatch(filter *rExpr, key keyMatch) (gistStrategy, *rExpr, bool) {
+	return gistScalarMatchOperand(filter, key, rexprIsConstant)
 }
 
-func gistScalarSiblingMatch(filter *rExpr, colGlobal int, siblingColumns columnRanges) (gistStrategy, *rExpr, bool) {
-	return gistScalarMatchOperand(filter, colGlobal, func(e *rExpr) bool {
+func gistScalarSiblingMatch(filter *rExpr, key keyMatch, siblingColumns columnRanges) (gistStrategy, *rExpr, bool) {
+	return gistScalarMatchOperand(filter, key, func(e *rExpr) bool {
 		return e != nil && e.kind == reColumn && siblingColumns.contains(e.index)
 	})
 }
 
-func gistScalarMatchOperand(filter *rExpr, colGlobal int, queryOK func(*rExpr) bool) (gistStrategy, *rExpr, bool) {
+func gistScalarMatchOperand(filter *rExpr, key keyMatch, queryOK func(*rExpr) bool) (gistStrategy, *rExpr, bool) {
 	if filter == nil {
 		return 0, nil, false
 	}
 	if filter.kind == reAnd {
-		if s, q, ok := gistScalarMatchOperand(filter.lhs, colGlobal, queryOK); ok {
+		if s, q, ok := gistScalarMatchOperand(filter.lhs, key, queryOK); ok {
 			return s, q, true
 		}
-		return gistScalarMatchOperand(filter.rhs, colGlobal, queryOK)
+		return gistScalarMatchOperand(filter.rhs, key, queryOK)
 	}
 	if filter.kind == reCompare && filter.op == opEq {
-		if isColumn(filter.lhs, colGlobal) && queryOK(filter.rhs) {
+		if key.gistMatches(filter.lhs) && queryOK(filter.rhs) {
 			return gistEqual, filter.rhs, true
 		}
-		if isColumn(filter.rhs, colGlobal) && queryOK(filter.lhs) {
+		if key.gistMatches(filter.rhs) && queryOK(filter.lhs) {
 			return gistEqual, filter.lhs, true
 		}
 	}
@@ -2270,14 +2317,14 @@ func gistScalarMatchOperand(filter *rExpr, colGlobal int, queryOK func(*rExpr) b
 // exec time — gistMatch for range_ops (&&/@>), gistScalarMatch for the scalar `=` opclass.
 func gistCompOperand(filter *rExpr, c gistComp) (*rExpr, bool) {
 	if c.strategy == gistHost {
-		q, _, ok := gistHostMatch(nil, filter, c.colGlobal, c.host)
+		q, _, ok := gistHostMatch(filter, c.key, c.host)
 		return q, ok
 	}
 	if c.strategy == gistEqual {
-		_, q, ok := gistScalarMatch(filter, c.colGlobal)
+		_, q, ok := gistScalarMatch(filter, c.key)
 		return q, ok
 	}
-	_, q, ok := gistMatch(filter, c.colGlobal)
+	_, q, ok := gistMatch(filter, c.key)
 	return q, ok
 }
 
@@ -2297,31 +2344,31 @@ func gistQueryOperands(filter *rExpr, gb *gistBoundPlan) []*rExpr {
 	return out
 }
 
-// gistMatch finds the first WHERE AND-chain conjunct a GiST range_ops index on colGlobal accelerates
+// gistMatch finds the first WHERE AND-chain conjunct a GiST range_ops index on key accelerates
 // (spec/design/gist.md §5): `col && Q` (overlap) or `col @> Q` (contains), or either written with
 // the column on the right through the operator's commutator (`Q && col`, `Q <@ col`). `Q @> col` is
 // `col <@ Q`, which range_ops does not accelerate. Q must be a constant. The other range operators
 // stay full-scan this slice. Returns the strategy and the constant query operand — used at plan
 // time (strategy) and exec time (recover from plan.filter).
-func gistMatch(filter *rExpr, colGlobal int) (gistStrategy, *rExpr, bool) {
-	return gistMatchOperand(filter, colGlobal, rexprIsConstant)
+func gistMatch(filter *rExpr, key keyMatch) (gistStrategy, *rExpr, bool) {
+	return gistMatchOperand(filter, key, rexprIsConstant)
 }
 
-func gistSiblingMatch(filter *rExpr, colGlobal int, siblingColumns columnRanges) (gistStrategy, *rExpr, bool) {
-	return gistMatchOperand(filter, colGlobal, func(e *rExpr) bool {
+func gistSiblingMatch(filter *rExpr, key keyMatch, siblingColumns columnRanges) (gistStrategy, *rExpr, bool) {
+	return gistMatchOperand(filter, key, func(e *rExpr) bool {
 		return e != nil && e.kind == reColumn && siblingColumns.contains(e.index)
 	})
 }
 
-func gistMatchOperand(filter *rExpr, colGlobal int, queryOK func(*rExpr) bool) (gistStrategy, *rExpr, bool) {
+func gistMatchOperand(filter *rExpr, key keyMatch, queryOK func(*rExpr) bool) (gistStrategy, *rExpr, bool) {
 	if filter == nil {
 		return 0, nil, false
 	}
 	if filter.kind == reAnd {
-		if s, q, ok := gistMatchOperand(filter.lhs, colGlobal, queryOK); ok {
+		if s, q, ok := gistMatchOperand(filter.lhs, key, queryOK); ok {
 			return s, q, true
 		}
-		return gistMatchOperand(filter.rhs, colGlobal, queryOK)
+		return gistMatchOperand(filter.rhs, key, queryOK)
 	}
 	if filter.kind == reRangeOp && len(filter.sargs) == 2 {
 		// `col OP Q` takes OP's strategy (&& or @>); `Q OP col` is `col OP' Q` for OP's commutator
@@ -2329,12 +2376,12 @@ func gistMatchOperand(filter *rExpr, colGlobal int, queryOK func(*rExpr) bool) (
 		// builtin-registration.md §3.3 item 6).
 		if op, ok := rangeOpOperator(filter.rop); ok {
 			a, b := filter.sargs[0], filter.sargs[1]
-			if isColumn(a, colGlobal) && queryOK(b) {
+			if key.gistMatches(a) && queryOK(b) {
 				if s, ok := gistRangeStrategy(op); ok {
 					return s, b, true
 				}
 			}
-			if c, ok := commutatorOf(op); ok && isColumn(b, colGlobal) && queryOK(a) {
+			if c, ok := commutatorOf(op); ok && key.gistMatches(b) && queryOK(a) {
 				if s, ok := gistRangeStrategy(c); ok {
 					return s, a, true
 				}

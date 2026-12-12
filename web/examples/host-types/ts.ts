@@ -44,6 +44,7 @@ export function configure(builder: EnvironmentBuilder): void {
 // // inet_ops is the default. Select the equality class explicitly for gateway.
 // await db.run('CREATE INDEX route_net ON route USING gist (net inet_ops)');
 // await db.run('CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)');
+// await db.run('CREATE INDEX route_prefix ON route USING gist (masklen(net))');
 //
 // // Longest-prefix match: the routes whose network contains the address, most specific first.
 // // `net >>= $1` is a host operator; the index bounds the scan. A host value reads as its text.

@@ -1631,34 +1631,34 @@ func gistRangeOperandSafe(e *rExpr) bool {
 	return err == nil
 }
 
-// gistHostMatch finds the first WHERE AND-chain conjunct a host GiST opclass on colGlobal
+// gistHostMatch finds the first WHERE AND-chain conjunct a host GiST opclass on a key
 // accelerates (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type)
 // the opclass lists, with Q a constant; or `Q SYMBOL col` when the operator declares a commutator C
 // the opclass lists for Q's type, read as `col C Q` (builtin-registration.md §3.3 item 6). Returns
 // Q and the symbol the opclass serves.
-func gistHostMatch(_ *hostRegistry, filter *rExpr, colGlobal int, g *hostGistEntry) (*rExpr, string, bool) {
+func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry) (*rExpr, string, bool) {
 	if filter == nil || g == nil {
 		return nil, "", false
 	}
 	if filter.kind == reAnd {
 		// Either sibling can run on a row omitted by the probe, including a NULL key.
 		if gistConjunctSafe(filter.rhs) {
-			if q, sym, ok := gistHostMatch(nil, filter.lhs, colGlobal, g); ok {
+			if q, sym, ok := gistHostMatch(filter.lhs, key, g); ok {
 				return q, sym, true
 			}
 		}
 		if gistConjunctSafe(filter.lhs) {
-			return gistHostMatch(nil, filter.rhs, colGlobal, g)
+			return gistHostMatch(filter.rhs, key, g)
 		}
 		return nil, "", false
 	}
 	// The type's own `=`, when the opclass lists it (builtin-registration.md §7 step 7d): a
-	// comparison of the bare column with a constant, which the comparison resolved to the type's.
+	// comparison of the indexed key with a constant, resolved to the type's equality.
 	if filter.kind == reCompare && filter.op == opEq && g.listsEqual() {
-		if isColumn(filter.lhs, colGlobal) && rexprIsConstant(filter.rhs) {
+		if key.gistMatches(filter.lhs) && rexprIsConstant(filter.rhs) {
 			return filter.rhs, "=", true
 		}
-		if isColumn(filter.rhs, colGlobal) && rexprIsConstant(filter.lhs) {
+		if key.gistMatches(filter.rhs) && rexprIsConstant(filter.lhs) {
 			return filter.lhs, "=", true
 		}
 		return nil, "", false
@@ -1671,13 +1671,13 @@ func gistHostMatch(_ *hostRegistry, filter *rExpr, colGlobal int, g *hostGistEnt
 	if filter.hostFn == nil || !filter.hostFn.strict || filter.hostVolatile {
 		return nil, "", false
 	}
-	if isColumn(filter.sargs[0], colGlobal) && rexprIsConstant(filter.sargs[1]) &&
+	if key.gistMatches(filter.sargs[0]) && rexprIsConstant(filter.sargs[1]) &&
 		g.accelerates(filter.cText, filter.hostArgs[1]) {
 		return filter.sargs[1], filter.cText, true
 	}
 	// The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the opclass is
 	// asked for it with Q's type as its right operand.
-	if o := filter.hostOperator; o != nil && o.commutator != "" && isColumn(filter.sargs[1], colGlobal) &&
+	if o := filter.hostOperator; o != nil && o.commutator != "" && key.gistMatches(filter.sargs[1]) &&
 		rexprIsConstant(filter.sargs[0]) && g.accelerates(o.commutator, filter.hostArgs[0]) {
 		return filter.sargs[0], o.commutator, true
 	}

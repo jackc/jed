@@ -187,10 +187,10 @@ import {
   columnIndex,
   canonicalKeyOrders,
   indexColumnOrdinals,
+  gistKeyType,
   indexKeyOrder,
   isUniqueConstraint,
   indexKeyOrderEffective,
-  indexFirstColumn,
   pkIndices,
   seqDataTypeDefaultBounds,
   seqDataTypeForScalar,
@@ -539,6 +539,7 @@ import {
   castTargetType,
   hostCastNode,
   gistHostMatch,
+  gistClassKnown,
   hostExactSigMatch,
   hostLiteralConst,
   hostOperandStep,
@@ -644,6 +645,7 @@ import {
   layoutGistScalar,
   layoutKeyable,
   sigEqual,
+  sameSig,
   sigIsHost,
   sigIsRegistered,
   sigName,
@@ -4400,7 +4402,7 @@ export class Engine {
       // the whole list.
       if (def.predicate !== undefined) {
         if (indexUnparsed(def)) throw unparsableIndexError(table.name, def.name);
-        this.admitIndexExpr(table, def.predicate.expr, true, hostDeps, timezoneDeps);
+        this.admitIndexExpr(table, def.predicate.expr, "predicate", hostDeps, timezoneDeps);
       }
       this.exclusionHostDeps(table, ex.elements, hostDeps);
       sortHostDeps(hostDeps);
@@ -9821,7 +9823,11 @@ export class Engine {
         { collecting: false, groupKeys: [], specs: [] },
         ptypes,
       );
-      const ty = indexExprKeyType(type);
+      const ty = indexExprKeyType(type, def.kind === "gist");
+      verifyGistResultType(def.name, k, ty);
+      if (def.kind === "gist") {
+        return { kind: "expr", expr: node, type: ty, coll: null, gistName: k.gistName };
+      }
       const coll = resolveDeriv(scope.catalog, deriveCollation(scope, k.expr));
       return { kind: "expr", expr: node, type: ty, coll };
     });
@@ -9834,7 +9840,7 @@ export class Engine {
     // verify each still matches the dependency persisted with the index. A mismatch is XX002, which
     // the READ path swallows (buildIndexAccessPredicate try/catch → the planner skips it and heap-
     // scans) and a WRITE propagates (the table is read-only until a rebuild). A no-op for the common
-    // index that records no host dependency (and for GIN/GiST whose keys are plain columns). A MISSING
+    // index that records no host dependency. A MISSING
     // function is caught earlier by resolution itself above (42883).
     const reg = this.session.environment.hostFunctions();
     if (def.hostDeps && def.hostDeps.length > 0 && reg) {
@@ -13709,7 +13715,7 @@ export class Engine {
     for (let elemI = 0; elemI < ci.keys.length; elemI++) {
       const elem = ci.keys[elemI]!;
       // Check a written operator class on this key's type (host-types.md §7.3).
-      if (elem.opclass !== undefined) {
+      if (elem.opclass !== undefined && !(kind === "gist" && elem.kind === "expr")) {
         const oci = elem.kind === "column" ? columnIndex(table, elem.name) : -1;
         if (elem.kind === "expr" || !opclassKnown(kind, columns, oci, elem.opclass)) {
           if (elem.kind === "expr" || oci >= 0) {
@@ -13722,24 +13728,36 @@ export class Engine {
       }
       // An EXPRESSION key element (spec/design/indexes.md §1/§2): resolve it against the table's
       // columns, validate it is immutable + indexable-typed, and store its canonical text (persisted,
-      // format_version 26). Expression keys are B-tree only. GIN/GiST take plain column keys.
+      // format_version 26). GiST also needs the result type to decode bounds on open.
       if (elem.kind === "expr") {
-        if (kind !== "btree") {
+        if (kind === "gin") {
           throw engineError(
             "feature_not_supported",
             `an expression key on a ${ci.using ?? ""} index is not supported yet`,
           );
         }
-        this.admitIndexExpr(table, elem.expr, false, hostDeps, timezoneDeps);
-        ciKeys.push({ kind: "expr", exprText: elem.text, expr: elem.expr });
-        continue;
+        const ty = this.admitIndexExpr(table, elem.expr, kind, hostDeps, timezoneDeps);
+        const key: IndexKey = { kind: "expr", exprText: elem.text, expr: elem.expr };
+        if (kind === "gist") {
+          if (elem.opclass !== undefined && !gistClassKnown(ty, elem.opclass)) {
+            throw engineError(
+              "undefined_object",
+              `operator class ${JSON.stringify(elem.opclass)} does not exist for access method "gist"`,
+            );
+          }
+          this.checkIndexColumnType(kind, ty);
+          key.gistType = ty;
+          if (elem.opclass !== undefined) key.gistName = elem.opclass;
+        }
+        ciKeys.push(key);
+      } else {
+        const idx = columnIndex(table, elem.name);
+        if (idx < 0) {
+          throw engineError("undefined_column", "column does not exist: " + elem.name);
+        }
+        this.checkIndexColumnType(kind, columns[idx]!.type);
+        ciKeys.push(indexColumnKey(idx, kind === "gist" ? elem.opclass : undefined));
       }
-      const name = elem.name;
-      const idx = columnIndex(table, name);
-      if (idx < 0) {
-        throw engineError("undefined_column", "column does not exist: " + name);
-      }
-      this.checkIndexColumnType(kind, columns[idx]!.type);
       // Ordering options (indexes.md §11): only an ordered B-tree takes them. PostgreSQL rejects any
       // WRITTEN option on an unordered access method, explicit ASC included — the direction first,
       // then the NULLS placement (0A000).
@@ -13758,8 +13776,6 @@ export class Engine {
           );
         }
       }
-      // A duplicate column in the list is ALLOWED (PostgreSQL allows it — indexes.md §1).
-      ciKeys.push(indexColumnKey(idx, kind === "gist" ? elem.opclass : undefined));
     }
     // GIN has no uniqueness (undefined for an inverted index — spec/design/gin.md §3, 0A000). A
     // multi-column GIN takes up to 32 key columns (PostgreSQL's INDEX_MAX_KEYS, 54011), each with
@@ -13963,9 +13979,13 @@ export class Engine {
     const hostDeps: HostFuncDep[] = [];
     const timezoneDeps: TimeZoneDeps = { dynamic: false, zones: [] };
     for (const k of old.keys) {
-      if (k.kind === "expr") this.admitIndexExpr(table, k.expr, false, hostDeps, timezoneDeps);
+      if (k.kind !== "expr") continue;
+      const ty = this.admitIndexExpr(table, k.expr, old.kind, hostDeps, timezoneDeps);
+      verifyGistResultType(old.name, k, ty);
+      if (old.kind === "gist") this.checkIndexColumnType("gist", ty);
     }
-    if (old.predicate) this.admitIndexExpr(table, old.predicate.expr, true, hostDeps, timezoneDeps);
+    if (old.predicate)
+      this.admitIndexExpr(table, old.predicate.expr, "predicate", hostDeps, timezoneDeps);
     // The backing index of an exclusion also records its host operators' functions (§7 step 7d).
     if (old.kind === "gist") requireGistClasses(table, old);
     for (const ex of table.exclusions) {
@@ -14073,8 +14093,8 @@ export class Engine {
     return out;
   }
 
-  // admitIndexExpr resolves one index key expression (predicate false) or partial-index predicate
-  // (predicate true) against table and admits it for a persisted index (spec/design/indexes.md
+  // admitIndexExpr resolves one key expression or partial-index predicate against the table
+  // and returns its result type for a persisted index (spec/design/indexes.md
   // §1/§2/§9): a subquery is 0A000 and a bind parameter 42P02 (structural pre-walk); an aggregate
   // 42803 / window 42P20 / non-boolean predicate 42804 fall out of the resolver; a non-immutable
   // operation is 42P17; a key's result type must be key-encodable (0A000). The host-function and
@@ -14084,10 +14104,10 @@ export class Engine {
   private admitIndexExpr(
     table: Table,
     expr: Expr,
-    predicate: boolean,
+    kind: IndexDef["kind"] | "predicate",
     hostDeps: HostFuncDep[],
     tz: TimeZoneDeps,
-  ): void {
+  ): Type {
     // A subquery is not a deterministic function of the row — 0A000 (the resolver admits an
     // uncorrelated one, so it is rejected here, before resolution).
     rejectIndexPredicateStructure(expr);
@@ -14095,9 +14115,11 @@ export class Engine {
     const pt = new ParamTypes();
     pt.indexContext = true;
     let node: RExpr;
-    if (predicate) {
+    let result: Type;
+    if (kind === "predicate") {
       // Unfolded: a folded immutable host call is still a dependency (planner.md §3.7).
       node = resolveBooleanFilterUnfolded(scope, expr, pt);
+      result = scalarT("boolean");
       if (pt.nonimmutable) {
         throw engineError(
           "invalid_object_definition",
@@ -14113,7 +14135,7 @@ export class Engine {
           "functions in index expression must be marked IMMUTABLE",
         );
       }
-      indexExprKeyType(r.type);
+      result = indexExprKeyType(r.type, kind === "gist");
       node = r.node;
     }
     // Collect + admit any host functions the expression calls (§8.1, step 4): each must be IMMUTABLE
@@ -14122,6 +14144,7 @@ export class Engine {
     const hostFns = this.session.environment.hostFunctions();
     if (hostFns) collectIndexHostDeps(node, hostFns, hostDeps);
     mergeTimezoneDeps(tz, pt.timezoneDeps);
+    return result;
   }
 
   // buildIndexEntriesSteps computes a new index's entry keys from table's current rows (the CREATE INDEX
@@ -32735,7 +32758,7 @@ export class Engine {
     } else if (relBound !== null && relBound.kind === "gist") {
       let q: (RExpr | null)[];
       if (inl) {
-        // A sibling bound is single-column (gist.md §6.1).
+        // A sibling bound is single-key (gist.md §6.1). Recover ON before WHERE as in planning.
         const comp = relBound.gist.comps[0]!;
         let one: RExpr | null = null;
         for (const filter of [...inlFilters, plan.filter]) {
@@ -32743,8 +32766,8 @@ export class Engine {
           if (filter === null) continue;
           one =
             comp.strategy === "equal"
-              ? (gistScalarSiblingMatch(filter, comp.colGlobal, siblingRange)?.query ?? null)
-              : (gistSiblingMatch(filter, comp.colGlobal, siblingRange)?.query ?? null);
+              ? (gistScalarSiblingMatch(filter, comp.key, siblingRange)?.query ?? null)
+              : (gistSiblingMatch(filter, comp.key, siblingRange)?.query ?? null);
           if (one !== null) break;
         }
         q = [one];
@@ -37010,10 +37033,10 @@ export type GistBound = {
   comps: GistComp[]; // never empty
 };
 
-// GistComp is one key column's part of a GistBound.
+// GistComp retains the key matcher so execution can recover the live query operand.
 export type GistComp = {
   strategy: GistStrategy;
-  colGlobal: number;
+  key: KeyMatch;
   // scalarType is the GiST-indexed column's scalar type for the scalar `=` opclass (strategy "equal",
   // GX2): gistBoundRows encodes the equality constant to its order-preserving key bytes with it.
   // Undefined for range_ops, whose &&/@> query is a range constant the R-tree compares directly.
@@ -41538,13 +41561,23 @@ function inlPartialAdmissible(
   } catch {
     return false;
   }
-  const pred = rindex.predicate;
-  if (pred === undefined) return false;
-  if (on !== null && filterImpliesPredicate(on, pred, rel.offset)) return true;
+  return (
+    rindex.predicate !== undefined &&
+    inlPredicateImplied(on, whereFilter, rel.offset, rindex.predicate)
+  );
+}
+
+function inlPredicateImplied(
+  on: RExpr | null,
+  whereFilter: RExpr | null,
+  offset: number,
+  pred: RExpr,
+): boolean {
+  if (on !== null && filterImpliesPredicate(on, pred, offset)) return true;
   const filters: RExpr[] = [];
   if (on !== null) filters.push(on);
   if (whereFilter !== null) filters.push(whereFilter);
-  return predicateRejectsNull(pred) && filtersImplyPredicate(filters, pred, rel.offset);
+  return predicateRejectsNull(pred) && filtersImplyPredicate(filters, pred, offset);
 }
 
 // inventoryINLCandidates enumerates every legal sibling-dependent inner access path in canonical
@@ -41710,55 +41743,41 @@ export function inventoryINLCandidates(
   for (const idx of rel.table.indexes) {
     // A partial GiST index holds only its predicate's rows, so it is an inner only under the
     // indexes.md §9.3 index-nested-loop rule (gist.md §5.1).
-    if (
-      idx.kind !== "gist" ||
-      idx.keys.length !== 1 ||
-      (idx.predicate !== undefined && !inlPartialAdmissible(on, whereFilter, rel, idx, engine))
-    )
-      continue;
-    const ci = indexFirstColumn(idx);
-    const colGlobal = rel.offset + ci;
-    const colType = rel.table.columns[ci]!.type;
+    if (idx.kind !== "gist" || idx.keys.length !== 1) continue;
+    const keys = gistProbeKeys(idx, rel, engine, (pred) =>
+      inlPredicateImplied(on, whereFilter, rel.offset, pred),
+    );
+    if (keys === null) continue;
+    const { key, colType } = keys[0]!;
     for (const filter of filters) {
+      // ON determines which rows match before NULL-extension. A non-strict expression in
+      // WHERE can still accept a NULL-extended row, so it cannot restrict this inner probe.
+      if (key.kind === "expr" && rel.nullable && filter !== on) continue;
+      let comp: GistComp;
       if (colType.kind === "range") {
-        const m = gistSiblingMatch(filter, colGlobal, siblingRange);
-        if (m !== null)
-          candidates.push(
-            storageOrderCandidate(
-              "gist",
-              idx.name,
-              {
-                kind: "gist",
-                gist: { nameKey: idx.name, comps: [{ strategy: m.strategy, colGlobal }] },
-              },
-              whereFilter,
-            ),
-          );
+        const m = gistSiblingMatch(filter, key, siblingRange);
+        if (m === null) continue;
+        comp = { strategy: m.strategy, key };
       } else if (isGistScalarType(colType)) {
-        if (gistScalarSiblingMatch(filter, colGlobal, siblingRange) !== null)
-          candidates.push(
-            storageOrderCandidate(
-              "gist",
-              idx.name,
-              {
-                kind: "gist",
-                gist: {
-                  nameKey: idx.name,
-                  comps: [
-                    {
-                      strategy: "equal",
-                      colGlobal,
-                      scalarType: typeScalar(colType),
-                      hostKey: hostKeyUse(colType),
-                    },
-                  ],
-                },
-              },
-              whereFilter,
-            ),
-          );
+        if (gistScalarSiblingMatch(filter, key, siblingRange) === null) continue;
+        comp = {
+          strategy: "equal",
+          key,
+          scalarType: typeScalar(colType),
+          hostKey: hostKeyUse(colType),
+        };
+      } else {
+        continue;
       }
-      if (candidates.at(-1)?.identity.indexName === idx.name) break;
+      candidates.push(
+        storageOrderCandidate(
+          "gist",
+          idx.name,
+          { kind: "gist", gist: { nameKey: idx.name, comps: [comp] } },
+          whereFilter,
+        ),
+      );
+      break;
     }
   }
   for (const idx of rel.table.indexes) {
@@ -42354,6 +42373,39 @@ function ginMatchOperand(
   return null;
 }
 
+// Resolve each GiST key once in catalog scope, then match its columns at the query relation's
+// offset. A constant and a sibling probe differ in how they establish a partial predicate.
+function gistProbeKeys(
+  idx: IndexDef,
+  rel: ScopeRel,
+  engine: Engine,
+  implied: (predicate: RExpr) => boolean,
+): { key: KeyMatch; colType: Type; gistName?: string }[] | null {
+  const table = rel.catalogTable ?? rel.table;
+  let keys: ResolvedKey[];
+  if (!idx.predicate && idx.keys.every((k) => k.kind === "column")) {
+    if (verifyOpclassDeps(table, idx) !== null) return null;
+    keys = idx.keys;
+  } else {
+    let resolved: ResolvedIndex;
+    try {
+      resolved = engine.resolveIndex(table, idx);
+    } catch {
+      return null;
+    }
+    if (resolved.predicate !== undefined && !implied(resolved.predicate)) return null;
+    keys = resolved.keys;
+  }
+  return keys.map((item) => ({
+    key:
+      item.kind === "column"
+        ? { kind: "column", index: rel.offset + item.column }
+        : { kind: "expr", expr: item.expr, offset: rel.offset },
+    colType: item.kind === "column" ? table.columns[item.column]!.type : item.type,
+    gistName: item.gistName,
+  }));
+}
+
 // buildGistBoundForIndex inventories one GiST index. Every key column must have an accelerable WHERE
 // conjunct — `&&` / `@>` against a constant range for a range column, `=` against a constant for a
 // scalar column (the first such AND-chain conjunct per column) — because an index row exists only
@@ -42369,31 +42421,31 @@ export function buildGistBoundForIndex(
   engine: Engine,
 ): GistBound | null {
   if (idx.kind !== "gist") return null;
-  // A host opclass no longer the one that built the bounds: never read (§7 step 7c).
-  if (verifyOpclassDeps(rel.table, idx) !== null) return null;
+  // A non-strict expression can be true on an outer join's NULL-extended row.
+  if (rel.nullable && idx.keys.some((k) => k.kind === "expr")) return null;
+  const keys = gistProbeKeys(idx, rel, engine, (pred) =>
+    filterImpliesPredicate(filter, pred, rel.offset),
+  );
+  if (keys === null) return null;
   const comps: GistComp[] = [];
-  for (const key of idx.keys) {
-    if (key.kind !== "column") return null;
-    const ci = key.column;
-    const colGlobal = rel.offset + ci;
-    const colType = rel.table.columns[ci]!.type;
+  for (const { key, colType, gistName } of keys) {
     if (colType.kind === "host" && !layoutGistScalar(colType.layout)) {
       // A host opclass: a `col SYMBOL Q` conjunct over one of its operators.
       const h = typeHostEntry(colType);
-      const host = h.gistClass(key.gistName);
+      const host = h.gistClass(gistName);
       if (host === null || h.unavailable !== "") return null;
-      const m = gistHostMatch(filter, colGlobal, host);
+      const m = gistHostMatch(filter, key, host);
       if (m === null) return null;
-      comps.push({ strategy: "host", colGlobal, host, hostSym: m.symbol });
+      comps.push({ strategy: "host", key, host, hostSym: m.symbol });
     } else if (colType.kind === "range") {
-      const m = gistMatch(filter, colGlobal);
+      const m = gistMatch(filter, key);
       if (m === null) return null;
-      comps.push({ strategy: m.strategy, colGlobal });
+      comps.push({ strategy: m.strategy, key });
     } else if (isGistScalarType(colType)) {
-      if (gistScalarMatch(filter, colGlobal) === null) return null;
+      if (gistScalarMatch(filter, key) === null) return null;
       comps.push({
         strategy: "equal",
-        colGlobal,
+        key,
         scalarType: typeScalar(colType),
         hostKey: hostKeyUse(colType),
       });
@@ -42401,57 +42453,82 @@ export function buildGistBoundForIndex(
       return null;
     }
   }
-  if (idx.predicate !== undefined) {
-    let rindex: ResolvedIndex;
-    try {
-      rindex = engine.resolveIndex(rel.table, idx);
-    } catch {
-      return null;
-    }
-    if (
-      rindex.predicate === undefined ||
-      !filterImpliesPredicate(filter, rindex.predicate, rel.offset)
-    )
-      return null;
-  }
   return { nameKey: idx.name, comps };
 }
 
-// gistScalarMatch finds the first WHERE AND-chain conjunct a GiST scalar `=` opclass on colGlobal
+// GiST also recognizes concrete host calls and built-in range constructors (§5.3).
+// Compare registration and call semantics before descending through the arguments.
+export function gistKeyMatches(key: KeyMatch, operand: RExpr): boolean {
+  if (key.kind === "column") return isColumnRef(operand, key.index);
+  return gistExprMatches(operand, key.expr, key.offset);
+}
+
+function gistExprMatches(a: RExpr, b: RExpr, offset: number): boolean {
+  if (a.kind === "hostFunc" && b.kind === "hostFunc") {
+    return (
+      a.id === b.id &&
+      a.name === b.name &&
+      !a.volatile &&
+      !b.volatile &&
+      a.res === undefined &&
+      b.res === undefined &&
+      a.callSigs === undefined &&
+      b.callSigs === undefined &&
+      a.strict === b.strict &&
+      a.op === b.op &&
+      a.coll?.name === b.coll?.name &&
+      a.coll?.indeterminate === b.coll?.indeterminate &&
+      sigEqual(a.result, b.result) &&
+      sameSig(a.argTypes, b.argTypes) &&
+      a.args.length === b.args.length &&
+      a.args.every((arg, i) => gistExprMatches(arg, b.args[i]!, offset))
+    );
+  }
+  if (a.kind === "rangeCtor" && b.kind === "rangeCtor") {
+    return (
+      a.elem === b.elem &&
+      a.args.length === b.args.length &&
+      a.args.every((arg, i) => gistExprMatches(arg, b.args[i]!, offset))
+    );
+  }
+  return rexprEqShifted(a, b, offset);
+}
+
+// gistScalarMatch finds the first WHERE AND-chain conjunct a GiST scalar `=` opclass on key
 // accelerates (spec/design/gist.md §6): `col = Q` where Q is a constant (re-evaluable per scan).
 // Equality is commutative (the column may be either operand). <> and the inequalities are not
 // accelerated (the `=` opclass has only the equal strategy). Returns the constant operand — used at
 // plan time (existence) and exec time (recover from plan.filter).
-export function gistScalarMatch(filter: RExpr, colGlobal: number): { query: RExpr } | null {
-  return gistScalarMatchOperand(filter, colGlobal, rexprIsConstant);
+export function gistScalarMatch(filter: RExpr, key: KeyMatch): { query: RExpr } | null {
+  return gistScalarMatchOperand(filter, key, rexprIsConstant);
 }
 
 export function gistScalarSiblingMatch(
   filter: RExpr,
-  colGlobal: number,
+  key: KeyMatch,
   siblingRange: ColumnRange,
 ): { query: RExpr } | null {
   return gistScalarMatchOperand(
     filter,
-    colGlobal,
+    key,
     (q) => q.kind === "column" && columnRangeContains(siblingRange, q.index),
   );
 }
 
 function gistScalarMatchOperand(
   filter: RExpr,
-  colGlobal: number,
+  key: KeyMatch,
   queryOK: (query: RExpr) => boolean,
 ): { query: RExpr } | null {
   if (filter.kind === "and") {
     return (
-      gistScalarMatchOperand(filter.lhs, colGlobal, queryOK) ??
-      gistScalarMatchOperand(filter.rhs, colGlobal, queryOK)
+      gistScalarMatchOperand(filter.lhs, key, queryOK) ??
+      gistScalarMatchOperand(filter.rhs, key, queryOK)
     );
   }
   if (filter.kind === "compare" && filter.op === "eq") {
-    if (isColumnRef(filter.lhs, colGlobal) && queryOK(filter.rhs)) return { query: filter.rhs };
-    if (isColumnRef(filter.rhs, colGlobal) && queryOK(filter.lhs)) return { query: filter.lhs };
+    if (gistKeyMatches(key, filter.lhs) && queryOK(filter.rhs)) return { query: filter.rhs };
+    if (gistKeyMatches(key, filter.rhs) && queryOK(filter.lhs)) return { query: filter.lhs };
   }
   return null;
 }
@@ -42459,9 +42536,9 @@ function gistScalarMatchOperand(
 // gistCompOperand recovers one GiST bound component's constant query operand from the live filter
 // at exec time — gistMatch for range_ops (&&/@>), gistScalarMatch for the scalar `=` opclass.
 function gistCompOperand(filter: RExpr, c: GistComp): RExpr | null {
-  if (c.strategy === "host") return gistHostMatch(filter, c.colGlobal, c.host!)?.query ?? null;
-  if (c.strategy === "equal") return gistScalarMatch(filter, c.colGlobal)?.query ?? null;
-  return gistMatch(filter, c.colGlobal)?.query ?? null;
+  if (c.strategy === "host") return gistHostMatch(filter, c.key, c.host!)?.query ?? null;
+  if (c.strategy === "equal") return gistScalarMatch(filter, c.key)?.query ?? null;
+  return gistMatch(filter, c.key)?.query ?? null;
 }
 
 // gistQueryOperands recovers every component's operand, in key order (null where the filter has none
@@ -42471,7 +42548,7 @@ export function gistQueryOperands(filter: RExpr | null, gb: GistBound): (RExpr |
   return gb.comps.map((c) => (filter === null ? null : gistCompOperand(filter, c)));
 }
 
-// gistMatch finds the first WHERE AND-chain conjunct a GiST range_ops index on colGlobal accelerates
+// gistMatch finds the first WHERE AND-chain conjunct a GiST range_ops index on key accelerates
 // (spec/design/gist.md §5): `col && Q` (overlap) or `col @> Q` (contains), or either written with
 // the column on the right through the operator's commutator (`Q && col`, `Q <@ col`). `Q @> col` is
 // `col <@ Q`, which range_ops does not accelerate. Q must be a constant. The other range operators
@@ -42479,32 +42556,32 @@ export function gistQueryOperands(filter: RExpr | null, gb: GistBound): (RExpr |
 // time (strategy) and exec time (recover from plan.filter).
 export function gistMatch(
   filter: RExpr,
-  colGlobal: number,
+  key: KeyMatch,
 ): { strategy: GistStrategy; query: RExpr } | null {
-  return gistMatchOperand(filter, colGlobal, rexprIsConstant);
+  return gistMatchOperand(filter, key, rexprIsConstant);
 }
 
 export function gistSiblingMatch(
   filter: RExpr,
-  colGlobal: number,
+  key: KeyMatch,
   siblingRange: ColumnRange,
 ): { strategy: GistStrategy; query: RExpr } | null {
   return gistMatchOperand(
     filter,
-    colGlobal,
+    key,
     (q) => q.kind === "column" && columnRangeContains(siblingRange, q.index),
   );
 }
 
 function gistMatchOperand(
   filter: RExpr,
-  colGlobal: number,
+  key: KeyMatch,
   queryOK: (query: RExpr) => boolean,
 ): { strategy: GistStrategy; query: RExpr } | null {
   if (filter.kind === "and") {
     return (
-      gistMatchOperand(filter.lhs, colGlobal, queryOK) ??
-      gistMatchOperand(filter.rhs, colGlobal, queryOK)
+      gistMatchOperand(filter.lhs, key, queryOK) ??
+      gistMatchOperand(filter.rhs, key, queryOK)
     );
   }
   if (filter.kind === "rangeOp" && filter.args.length === 2) {
@@ -42515,12 +42592,12 @@ function gistMatchOperand(
     if (op !== null) {
       const a = filter.args[0]!;
       const b = filter.args[1]!;
-      if (isColumnRef(a, colGlobal) && queryOK(b)) {
+      if (gistKeyMatches(key, a) && queryOK(b)) {
         const s = gistRangeStrategy(op);
         if (s !== null) return { strategy: s, query: b };
       }
       const c = commutatorOf(op);
-      if (c !== null && isColumnRef(b, colGlobal) && queryOK(a)) {
+      if (c !== null && gistKeyMatches(key, b) && queryOK(a)) {
         const s = gistRangeStrategy(c);
         if (s !== null) return { strategy: s, query: a };
       }
@@ -42760,12 +42837,11 @@ export function rexprAvailable(
 // key value). Built once per statement by Engine.resolveIndex from an IndexDef.
 export type ResolvedKey =
   | Extract<IndexKey, { kind: "column" }>
-  | { kind: "expr"; expr: RExpr; type: Type; coll: Collation | null };
+  | { kind: "expr"; expr: RExpr; type: Type; coll: Collation | null; gistName?: string };
 
 // ResolvedIndex is an index resolved for one statement's maintenance: the def's identity
 // (name / unique / kind) plus its per-element ResolvedKeys. Owned (no borrow of the catalog) so the
-// write paths can mutate stores while holding it. GIN/GiST indexes are always plain-column (this
-// slice), so their entry builders read the ordinals back via resolvedIndexColumnOrdinals.
+// write paths can mutate stores while holding it.
 export type ResolvedIndex = {
   name: string;
   unique: boolean;
@@ -42780,17 +42856,18 @@ export type ResolvedIndex = {
   predicate?: RExpr;
 };
 
-// resolvedIndexColumnOrdinals are the plain-column ordinals of a GIN/GiST index (always all columns,
-// this slice) — throws if a resolved key is an expression (structurally impossible for GIN/GiST).
+// GIN and exclusion constraints always have plain column keys.
 export function resolvedIndexColumnOrdinals(rindex: ResolvedIndex): number[] {
   return rindex.keys.map((k) => {
-    if (k.kind !== "column") throw new Error("GIN/GiST index keys are plain columns");
+    if (k.kind !== "column") throw new Error("expected a plain column key");
     return k.column;
   });
 }
 
 // ALTER may change an expression's result type. Apply the CREATE INDEX gate on re-resolution too.
-function indexExprKeyType(rt: ResolvedType): Type {
+function indexExprKeyType(rt: ResolvedType, gist = false): Type {
+  // A host class may provide its own GiST bounds without a B-tree encoding.
+  if (gist && rt.kind === "host" && rt.t.ownGist()) return hostT(rt.t);
   const ty = resolvedToKeyType(rt);
   if (ty === null) {
     throw engineError(
@@ -42799,6 +42876,26 @@ function indexExprKeyType(rt: ResolvedType): Type {
     );
   }
   return ty;
+}
+
+// Re-resolution cannot change the codec that interprets a stored GiST key (gist.md §5.3).
+function verifyGistResultType(
+  name: string,
+  key: Extract<IndexKey, { kind: "expr" }>,
+  ty: Type,
+): void {
+  // A host scalar using the built-in equality class has no opclass dependency.
+  // The descriptor still pins its original type registration and key encoding.
+  if (key.gistType?.kind === "host") {
+    const e = typeHostEntry(key.gistType);
+    if (e.unavailable !== "") throw e.unavailableErr();
+  }
+  if (key.gistType !== undefined && !fkTypesEqual(key.gistType, ty)) {
+    throw engineError(
+      "feature_not_supported",
+      `the result type of GiST index ${name} has changed, recreate the index`,
+    );
+  }
 }
 
 // resolvedToKeyType is the order-preserving key Type an index-expression result encodes under, or
@@ -42942,8 +43039,7 @@ export function* indexRowQualifiesSteps(
 // uniformly as "a row maps to a set of entries." A PARTIAL index contributes the EMPTY set for a row
 // whose predicate is not TRUE (spec/design/indexes.md §9), which is what makes INSERT/DELETE/UPDATE
 // maintenance uniform (the UPDATE old-set/new-set diff handles a row entering/leaving/moving for
-// free). env evaluates any expression key element or the partial predicate (B-tree only — GIN/GiST
-// are plain-column, this slice).
+// free). env evaluates any expression key element or the partial predicate.
 export function* indexEntryKeysSteps(
   columns: Column[],
   colTypes: ColType[],
@@ -42963,7 +43059,7 @@ export function* indexEntryKeysSteps(
       row,
     );
   if (rindex.kind === "gist")
-    return yield* gistEntriesSteps(columns, rindex.keys, storageKey, row);
+    return yield* gistEntriesSteps(columns, rindex.keys, storageKey, row, env);
   return [yield* indexEntryKeySteps(colTypes, colls, rindex, storageKey, row, env)];
 }
 
@@ -42991,7 +43087,8 @@ export function* indexEntryKeysColumnsSteps(
   storageKey: Uint8Array,
   row: Row,
 ): Steps<Uint8Array[]> {
-  if (def.kind === "gist") return yield* gistEntriesSteps(columns, def.keys, storageKey, row);
+  if (def.kind === "gist" && def.keys.every((k) => k.kind === "column"))
+    return yield* gistEntriesSteps(columns, def.keys, storageKey, row);
   const cols = indexColumnOrdinals(def);
   if (cols === null) throw new Error("indexEntryKeysColumns called on an expression index");
   if (def.kind === "gin") return yield* ginEntriesSteps(columns, colTypes, cols, storageKey, row);
@@ -43019,11 +43116,12 @@ function indexColumnKey(column: number, gistName?: string): IndexKey {
 // of the same type may have different classes, even on an empty table.
 function requireGistClasses(table: Table, def: IndexDef): void {
   for (const key of def.keys) {
-    if (key.kind !== "column" || key.gistName === undefined) continue;
-    if (!opclassKnown("gist", table.columns, key.column, key.gistName)) {
+    if (key.gistName === undefined) continue;
+    const ty = gistKeyType(table.columns, key);
+    if (!gistClassKnown(ty, key.gistName)) {
       throw engineError(
         "undefined_object",
-        `operator class ${JSON.stringify(key.gistName)} for type ${typeCanonicalName(table.columns[key.column]!.type)} does not exist for access method gist`,
+        `operator class ${JSON.stringify(key.gistName)} for type ${typeCanonicalName(ty)} does not exist for access method gist`,
       );
     }
   }
@@ -43040,8 +43138,7 @@ export function gistOpclassDeps(
   if (def.kind !== "gist") return undefined;
   const deps: HostOpclassDep[] = [];
   for (const k of def.keys) {
-    if (k.kind !== "column") continue;
-    const ty = columns[k.column]!.type;
+    const ty = gistKeyType(columns, k);
     if (ty.kind !== "host" || layoutGistScalar(ty.layout)) continue;
     const e = typeHostEntry(ty);
     const g = e.gistClass(k.gistName);
@@ -43138,8 +43235,7 @@ export function gistOpclassFor(colType: Type, gistName?: string): GistOpclass {
 export function gistIndexOps(table: Table, index: IndexDef): GistOpclass[] {
   const current = opclassDepsCurrent(table.columns, index);
   return index.keys.map((key) => {
-    if (key.kind !== "column") throw new Error("GiST index keys are plain columns");
-    const op = gistOpclassFor(table.columns[key.column]!.type, key.gistName);
+    const op = gistOpclassFor(gistKeyType(table.columns, key), key.gistName);
     return !current && op.host ? { scalar: false, host: MISSING_HOST_GIST } : op;
   });
 }
@@ -43152,17 +43248,23 @@ export function gistIndexOps(table: Table, index: IndexDef): GistOpclass[] {
 // column never conflicts and is left out of the tree). The empty range is a real value and IS indexed.
 function* gistEntriesSteps(
   columns: Column[],
-  keys: (IndexKey | ResolvedKey)[],
+  keys: ResolvedKey[],
   storageKey: Uint8Array,
   row: Row,
+  env?: EvalEnv,
 ): Steps<Uint8Array[]> {
   const inputs: GistLeafInput[] = [];
   for (const key of keys) {
     if (shouldCooperate()) yield COOPERATE;
-    if (key.kind !== "column") throw new Error("GiST index keys are plain columns");
-    const ci = key.column;
-    const colType = columns[ci]!.type;
-    const v = yield* residentValueSteps(row[ci]!); // a spilled range (a numrange over huge decimals) may be deferred
+    const colType = key.kind === "column" ? columns[key.column]!.type : key.type;
+    let v: Value;
+    if (key.kind === "column") v = yield* residentValueSteps(row[key.column]!);
+    else {
+      // Resolved expression keys are evaluated in index order after the partial predicate.
+      const meter = env!.maintenanceMeter?.() ?? env!.exec.session.scratchMeter();
+      v = yield* evalExprSteps(key.expr, row, env!, meter);
+      v = yield* residentValueSteps(v);
+    }
     if (v.kind === "null") return []; // any NULL excluded column → row not indexed (NULL rule)
     if (colType.kind === "host" && !layoutGistScalar(colType.layout)) {
       // A host opclass: the leafKey of the row's body, or of an integer- or bool-class value's key

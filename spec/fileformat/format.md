@@ -17,12 +17,26 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 89)
+## Version scope (`format_version` 90)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **90** — **GiST expression keys** ([gist.md §5.3](../design/gist.md)).
+An ordinary GiST index (kind 2) accepts the same expression marker and SQL as a B-tree
+(`u16 0xFFFF ‖ u16 len ‖ canonical UTF-8 SQL`). Immediately after `index_kind`, before the
+optional predicate, store one descriptor per GiST expression in key order with no count.
+Each descriptor is its resolved scalar type reference (code 26 with its directory index and typmod −1)
+or range type (code 17 followed by its element reference, as for a range column). A
+typmod other than −1 is `XX001`. The descriptor selects the bound codec at open,
+including for types with no host opclass.
+Host-class results consume an entry in the existing v86 dependency list just like columns.
+The existing predicate, host-function and timezone dependency fields apply. An invalid
+descriptor, mismatched dependency, unique GiST index or expression in a GIN index or an
+exclusion backing index is `XX001`. Files without GiST expressions change only in the
+version and meta checksum.
 
 `format_version` **89** — **a fixed-width slot for a `decimal`-class host column**
 ([../design/builtin-registration.md](../design/builtin-registration.md) §7 step 7f;
@@ -1614,14 +1628,15 @@ after the checks, and retires column-flag bit0; **v56** drops the name, and move
 | &nbsp;&nbsp;`index_name` | UTF-8 (original case) |
 | &nbsp;&nbsp;`key_col_count` | u16 — ≥ 1; per index key **element** (a column or, **v26**, an expression): |
 | &nbsp;&nbsp;`key_element` ×`key_col_count` | per element a `u16` in **index-key order**: a **column ordinal** (`< col_count`; duplicates allowed — indexes.md §1; an out-of-range non-sentinel ordinal is `XX001`), **or** the sentinel **`0xFFFF`** (**new in v26**) marking an **expression key**, immediately followed by a `u16 expr_len` + `expr_len` UTF-8 bytes of the expression's canonical text (*Check-expression text* below). An expression element re-parses at load (kept unparsed on failure — [unparsable-definitions.md](../design/unparsable-definitions.md)) and re-resolves against this table's columns to recover its result type; a plain column index writes no `0xFFFF` and is byte-identical to v6 |
-| &nbsp;&nbsp;`index_flags` | u8 — bit0 `unique` (**new in v6** — indexes.md §8); **bit1 `has_predicate`** (**new in v27** — a partial index, indexes.md §9; the predicate text follows `index_kind`); bit2 `has_host_deps` (v31), bit3 `has_timezone_deps` (v32), **bit4 `has_key_options`** (**new in v46** — indexes.md §11; B-tree only); **bit5 `is_constraint`** (**new in v50** — the index backs a `UNIQUE` constraint, constraints.md §5.5; only with bit0); **bit6 `has_opclass_deps`** (**new in v86** — GiST only); bit7 reserved, written 0 (a set reserved bit is `XX001`) |
+| &nbsp;&nbsp;`index_flags` | u8 — bit0 `unique` (**new in v6** — indexes.md §8); **bit1 `has_predicate`** (**new in v27** — a partial index, indexes.md §9; the predicate text follows `index_kind` and any GiST expression types); bit2 `has_host_deps` (v31), bit3 `has_timezone_deps` (v32), **bit4 `has_key_options`** (**new in v46** — indexes.md §11; B-tree only); **bit5 `is_constraint`** (**new in v50** — the index backs a `UNIQUE` constraint, constraints.md §5.5; only with bit0); **bit6 `has_opclass_deps`** (**new in v86** — GiST only); bit7 reserved, written 0 (a set reserved bit is `XX001`) |
 | &nbsp;&nbsp;`index_kind` | u8 — **new in v13**: `0` = ordered B-tree, `1` = GIN ([../design/gin.md](../design/gin.md)); `2` = GiST (**new in v20** — a persisted R-tree, `index_root_page` points at its root, pages 5/6 above, [../design/gist.md](../design/gist.md)); `3…` reserved. At v20 a value `> 2` is `XX001`. A GIN/GiST index always has `index_flags` bit0 (`unique`) clear. A partial index (`index_flags` bit1) is B-tree, or (**v45**) the GiST index backing a partial exclusion constraint, or (**v65**) any GiST index — `has_predicate` set on a GIN index is `XX001` |
-| &nbsp;&nbsp;`index_pred_len` | u16 — **only present when `index_flags` bit1 (`has_predicate`)** (**new in v27**); written *after* `index_kind` |
+| &nbsp;&nbsp;`gist_expr_type` × expression count | **v90**, GiST only, in key order, with no count prefix. Scalar reference (26) or range (17 + element reference), typmod −1. The type determines the bound codec. |
+| &nbsp;&nbsp;`index_pred_len` | u16 — **only present when `index_flags` bit1 (`has_predicate`)** (**new in v27**); written after `index_kind` and any GiST expression types |
 | &nbsp;&nbsp;`index_pred` | UTF-8 — the partial index's predicate text (*Check-expression text* below), `index_pred_len` bytes; re-parses at load (kept unparsed on failure) and re-resolves against this table's columns (indexes.md §9) |
-| &nbsp;&nbsp;`host_deps` | only when bit2 is set: the v31 dependency list described in Version scope above; follows the optional predicate. A GiST index carries one for its predicate's functions and (v87) the host operators of the exclusion it backs |
+| &nbsp;&nbsp;`host_deps` | only when bit2 is set: the v31 dependency list described in Version scope above; follows the optional predicate. A GiST index carries one for its key expressions, predicate functions and (v87) the host operators of the exclusion it backs |
 | &nbsp;&nbsp;`timezone_deps` | only when bit3 is set: `u8 dynamic`, `u16 count`, then `(name, version, checksum)` entries as specified for v32 above; follows the optional host list |
 | &nbsp;&nbsp;`key_option` ×`key_col_count` | only when bit4 is set (**new in v46**): per key element in index-key order, bit0 `desc`, bit1 `nulls_first`, bits 2–7 reserved; follows the optional timezone dependencies. Never all zero (a writer omits the list then) |
-| &nbsp;&nbsp;`opclass_deps` | only when bit6 is set (**new in v86**): `u16 count`, then per host-opclass key column a type reference ‖ `u16` opclass name ‖ `u16` component ‖ `u32` version, as specified for v86 above; last |
+| &nbsp;&nbsp;`opclass_deps` | only when bit6 is set (**new in v86**): `u16 count`, then per host-opclass key a type reference ‖ `u16` opclass name ‖ `u16` component ‖ `u32` version, as specified for v86 above; last |
 | `fk_count` | u16 — the table's `FOREIGN KEY` constraints (**new in v11**; `0` for a table with none) |
 | per foreign key (×`fk_count`): | |
 | &nbsp;&nbsp;`fk_name_len` | u16 |
@@ -3459,6 +3474,8 @@ the interior-node format and the split contract.
 | `gin_text_table.jed` | **GIN over text elements** (no version bump — the text key is already on disk) — a `USING gin` index over a `text[]` column: each term is the element's `C` text key (`text-terminated-escape` over its UTF-8, [../design/encoding.md §2.4](../design/encoding.md); [../design/gin.md §4.2](../design/gin.md)), never a collation sort key; a duplicate element is one entry, the empty string is a term, NULL elements and empty/NULL arrays have none. The over-128-byte cut form cannot fit this page size and is pinned cross-core by `query/gin_text_elements.test` costs |
 | `gin_decimal_bytea_table.jed` | **GIN over decimal and bytea elements** (no version bump — both keys are already on disk) — `USING gin` indexes over a `decimal[]` and a `bytea[]` column: a decimal term is the element's value-based `decimal-order-preserving` key ([../design/encoding.md §2.5](../design/encoding.md)), so `1.5` and `1.50` of one row are ONE entry while the stored values keep their scales, and `0.00` is the zero term `04`; a bytea term is its `bytea-terminated-escape` key ([../design/encoding.md §2.6](../design/encoding.md)) — an embedded `0x00` escaped, the empty value a term, a duplicate one entry ([../design/gin.md §4.3](../design/gin.md)). NULL elements and empty/NULL arrays have none. The over-128-byte cut forms cannot fit this page size and are pinned cross-core by the `query/gin_decimal_elements.test` and `query/gin_bytea_elements.test` costs |
 | `statistics_terms_table.jed` | **GIN term statistics** (v42) — a table with an `i32[]` column and a `jsonb` column analyzed after small inserts: each summary carries bit2 and its term facts; the array's complete list (`untracked_term_rows = 0`) holds a term shared by two rows ahead of single-row terms, and the `jsonb` list holds key and value terms ([../design/statistics.md §4.5](../design/statistics.md)). An `i32` column beside them has no term facts |
+| `gist_expression_table.jed` | **Functional GiST** (v90, 256-byte pages) on `((hi - lo), id, i32range(lo, hi)) WHERE id > 1`. Only the two expression keys have type descriptors. |
+| `malformed_gist_expression_type.jed` | Invalid GiST expression result descriptor, rejected on open with `XX001`. |
 | `exclude_followon_table.jed` | **Exclusion follow-ons** (v45) — an `EXCLUDE USING btree (a WITH =, c WITH =)` whose backing index `t_a_c_excl` is an ordered, non-unique two-column index (every row has an entry, NULL slots included) beside a partial `EXCLUDE USING gist (span WITH &&) WHERE (b > 0)` whose GiST index `t_span_excl` carries `has_predicate` + the text `b > 0` and holds only the rows the predicate admits ([../design/gist.md §7.1/§7.2](../design/gist.md)) |
 | `view_table.jed` | **views** (v38) — a table `t(a, b)` with two rows and three views: `v` = `SELECT * FROM t WHERE a > 0` (its stored text shows the frozen `"t" . "a" , "t" . "b"` expansion; dependency on `t` columns `a`, `b`), `w (x) AS SELECT a FROM v` (a column-list rename, a view dependency with no column list), and `n AS SELECT count(*) AS c FROM t` (a table dependency with zero columns); entries emitted after the table entry in name order `n`, `v`, `w` ([../design/views.md](../design/views.md)) |
 | `check_table.jed` | **`CHECK` constraints** (v4) — the catalog check list: an auto-named single-column check, an explicitly-named multi-column check, and a check whose text exercises the token rendering (string + decimal literals, `<=`); stored in name order |

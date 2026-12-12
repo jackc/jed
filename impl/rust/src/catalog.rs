@@ -357,8 +357,8 @@ pub struct HostOpclassDep {
 /// One index key element (spec/design/indexes.md §1): a bare column (by ordinal into the
 /// table's columns) or an **expression** over the table's columns (`lower(email)`), carrying
 /// its persisted canonical text and the re-parsed (unresolved) AST — the write/plan paths
-/// re-resolve it against the table per statement, exactly as a CHECK is re-resolved. Only a
-/// B-tree index may carry an expression element (GIN/GiST are single column, this slice).
+/// re-resolve it against the table per statement, exactly as a CHECK is re-resolved.
+/// B-tree and GiST indexes can carry expressions.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum IndexKey {
     Column(usize),
@@ -370,10 +370,25 @@ pub enum IndexKey {
 pub struct IndexKeyExpr {
     pub expr_text: String,
     pub expr: Expr,
+    /// GiST keys keep the bound codec available at open, before any SQL resolution (v90).
+    pub gist_type: Option<Box<Type>>,
     /// Stored text this binary's parser rejects (spec/design/unparsable-definitions.md §3.4): `expr`
     /// is a placeholder and `expr_text` is kept verbatim. The index is skipped by reads and refuses
     /// writes.
     pub unparsed: bool,
+}
+
+impl IndexKey {
+    /// The type used to encode and compare this GiST component.
+    pub(crate) fn gist_type<'a>(&'a self, columns: &'a [Column]) -> &'a Type {
+        match self {
+            Self::Column(ci) => &columns[*ci].ty,
+            Self::Expr(e) => e
+                .gist_type
+                .as_deref()
+                .expect("a GiST expression has a stored result type"),
+        }
+    }
 }
 
 impl IndexDef {
@@ -385,8 +400,9 @@ impl IndexDef {
     ) -> impl Iterator<Item = Option<&'a str>> {
         let mut deps = self.opclass_deps.iter();
         self.keys.iter().map(move |key| {
-            let ci = key.as_column()?;
-            if matches!(&columns[ci].ty, Type::Host(h) if h.layout.gist) {
+            if self.kind == IndexKind::Gist
+                && matches!(key.gist_type(columns), Type::Host(h) if h.layout.gist)
+            {
                 return deps.next().map(|d| d.opclass.as_str());
             }
             None
@@ -439,8 +455,7 @@ pub struct TimeZoneDeps {
 /// PG). The index's B-tree lives in the snapshot's index-store map, keyed by the exact
 /// name. A `unique` index enforces uniqueness over its key tuple (NULLS DISTINCT —
 /// spec/design/indexes.md §8); it is what backs a `UNIQUE` constraint
-/// (spec/design/constraints.md §5). `kind` selects ordered-B-tree vs GIN
-/// (spec/design/gin.md); a GIN index is never `unique`.
+/// (spec/design/constraints.md §5). Only an ordered B-tree can be `unique`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct IndexDef {
     pub name: String,
@@ -456,8 +471,8 @@ pub struct IndexDef {
     /// A **partial** index's `WHERE predicate` (spec/design/indexes.md §9): only rows whose
     /// predicate is TRUE are indexed / constrained. `None` for an ordinary (full) index. Carries
     /// the persisted canonical text + the re-parsed (unresolved) AST — re-resolved against the
-    /// table per statement, like an expression key ([`IndexKeyExpr`]). Partial indexes are B-tree
-    /// only (a GIN/GiST index never carries one).
+    /// table per statement, like an expression key ([`IndexKeyExpr`]). B-tree and GiST indexes
+    /// can carry a partial predicate.
     pub predicate: Option<IndexKeyExpr>,
     /// Persisted **host-function dependencies** (spec/design/extensibility.md §8.1, `format_version`
     /// 31): one entry per distinct host scalar function this index's key/predicate expressions call,
@@ -504,25 +519,17 @@ impl IndexDef {
     }
 
     /// Whether every key element is a plain column (no expression key) — the common case, and
-    /// the GIN/GiST invariant. Lets column-only code paths fast-check.
+    /// the GIN invariant. Lets column-only code paths fast-check.
     pub fn all_columns(&self) -> bool {
         self.keys.iter().all(|k| matches!(k, IndexKey::Column(_)))
     }
 
     /// The key elements' column ordinals if every element is a plain column, else `None` (the
-    /// index has at least one expression key). The many column-only consumers — the GIN/GiST
+    /// index has at least one expression key). The many column-only consumers — the GIN
     /// entry builders, FK-target matching, introspection — use this; an expression key makes the
     /// index ineligible for those (an FK cannot target an expression index, etc.).
     pub fn column_ordinals(&self) -> Option<Vec<usize>> {
         self.keys.iter().map(IndexKey::as_column).collect()
-    }
-
-    /// The column ordinal of the first key element, assuming a single-column index — used by the
-    /// GIN/GiST paths, which are always single-column plain-column indexes (this slice).
-    pub fn first_column(&self) -> usize {
-        self.keys[0]
-            .as_column()
-            .expect("GIN/GiST index key is a plain column")
     }
 }
 

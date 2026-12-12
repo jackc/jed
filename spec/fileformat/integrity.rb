@@ -268,10 +268,9 @@ class IntegrityCheck
     when "gist"
       # The predicate first, as the write path evaluates it, then the NULL rule (gist.md §4.1).
       return [] if predicate && !StoredExpr.filter?(predicate, t[:columns], row)
-      return [] if ix[:cols].any? { |ci| row[ci].nil? }
-
       ops = gist_opclasses_for(t, ix)
-      [[gist_encode_bound(ops, gist_leaf_bound(ops, row, ix[:cols])).b, key]]
+      bound = gist_leaf_bound(t, ix, ops, row)
+      bound ? [[gist_encode_bound(ops, bound).b, key]] : []
     else
       return [] if predicate && !StoredExpr.filter?(predicate, t[:columns], row)
 

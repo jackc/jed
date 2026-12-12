@@ -205,6 +205,71 @@ func TestNamedGistReopen(t *testing.T) {
 	}
 }
 
+// No table column has type band. Opening and copying its index must work even
+// when the host function which produced the bounds is no longer available.
+func TestFunctionalGistReopen(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "functional.jed")
+	env := func(version uint32) *Environment {
+		b := bandEnv(t, "band_ops", "", 0).ToBuilder()
+		if err := b.RegisterNamedGistOpclass("band", bandClass("project_ops", "", 0)); err != nil {
+			t.Fatal(err)
+		}
+		if version != 0 {
+			project := NewHostFunction("project", []string{"i64"}, "band",
+				func(_ *HostContext, args []Value) (Value, error) {
+					return HostIntValue("band", args[0].num+int64(version-1)*10), nil
+				}).WithComponentID(bandComponent).WithVolatility(VolatilityImmutable).WithSemanticVersion(version)
+			if err := b.RegisterFunction(project); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return b.Build()
+	}
+	createGeoFile(t, path, env(1),
+		"CREATE TABLE b (id i64 PRIMARY KEY)",
+		"INSERT INTO b SELECT i FROM generate_series(1,300) s(i)",
+		"CREATE INDEX projected ON b USING gist (project(id) project_ops)")
+	const sql = "SELECT id FROM b WHERE project(id) ~= 1 ORDER BY id"
+	db := openGeoFile(t, path, NewEnvironment())
+	if got := geoIDs(t, db, "SELECT id FROM b WHERE id = 12"); !slices.Equal(got, []int64{12}) {
+		t.Fatal(got)
+	}
+	wantHostOK(t, db, "CREATE TABLE unrelated (id i32)")
+	db.Close()
+
+	db = openGeoFile(t, path, env(0))
+	wantHostCode(t, db, "INSERT INTO b VALUES (301)", "42883")
+	wantHostCode(t, db, "REINDEX INDEX projected", "42883")
+	db.Close()
+
+	db = openGeoFile(t, path, env(2))
+	if plan := bandPlan(t, db, sql); strings.Contains(plan, "GiST") {
+		t.Fatalf("read stale bounds: %s", plan)
+	}
+	want := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9}
+	if got := geoIDs(t, db, sql); !slices.Equal(got, want) {
+		t.Fatal(got)
+	}
+	wantHostCode(t, db, "INSERT INTO b VALUES (301)", "XX002")
+	wantHostOK(t, db, "REINDEX INDEX projected")
+	db.Close()
+
+	db = openGeoFile(t, path, env(2))
+	defer db.Close()
+	if plan := bandPlan(t, db, sql); !strings.Contains(plan, "using projected") {
+		t.Fatalf("skipped rebuilt index: %s", plan)
+	}
+	if got := geoIDs(t, db, sql); !slices.Equal(got, want) {
+		t.Fatal(got)
+	}
+	wantHostOK(t, db, "INSERT INTO b VALUES (301)")
+	report, err := db.IntegrityCheck(context.Background(), "main", IntegrityCheckOptions{Level: IntegrityFull, MaxFindings: Unlimited})
+	if err != nil || !report.OK() || len(report.Skipped) != 0 {
+		t.Fatalf("integrity: %+v, %v", report, err)
+	}
+}
+
 // createBandFile writes a table b over band with a GiST index b_v, rows 1–3 and filler 100 … 399.
 func createBandFile(t *testing.T, path string) {
 	t.Helper()

@@ -159,6 +159,14 @@ INSERT INTO booking VALUES
 WHERE during && '[14,16)'
 ORDER BY id;`;
 
+	const gistExpressionSeed = `CREATE TABLE shifts (id i32 PRIMARY KEY, starts i32, ends i32);
+INSERT INTO shifts VALUES (1, 8, 12), (2, 10, 16), (3, 12, 18);
+CREATE INDEX shift_hours ON shifts USING gist (int4range(starts, ends));`;
+
+	const gistExpressionQuery = `SELECT id FROM shifts
+WHERE int4range(starts, ends) && int4range(11, 12)
+ORDER BY id;`;
+
 	const gistMultiQuery = `SELECT id FROM booking
 WHERE room = 101 AND during && '[14,16)'
 ORDER BY id;`;
@@ -563,6 +571,17 @@ place. A delete can search multiple branches if their bounds overlap. `REINDEX` 
 the tree from its entries and can pack a sparse tree more tightly.
 
 <LiveSql seed={gistSeed} query={gistQuery} rows={6} />
+
+A **functional GiST index** can index a range constructed from two columns. Here the shifts
+overlapping the hour from 11 to 12 are 1 and 2. Shift 3 starts at the upper bound and is excluded.
+
+<LiveSql seed={gistExpressionSeed} query={gistExpressionQuery} rows={4} />
+
+Use a function call or parenthesize a general expression such as `USING gist ((room + 1))`.
+The expression must be immutable and its result must support GiST. Match the indexed expression
+in the query, including the range bounds. You can mix expressions with columns, select a
+host operator class for each key and use a partial predicate. To change an expression's
+result type, drop the index and recreate it after altering the table.
 
 - **Range columns** — the planner considers the index for `col && Q` (overlaps) and `col @> Q`
   (contains a range) when `Q` is a constant or an earlier table's column in the same `FROM`. The other

@@ -12,7 +12,8 @@ include Tasks
 # For a baseline, use the same workload and workers in a checkout of the older cores.
 Dir.chdir(ENV.fetch("JED_GIST_ROOT", ROOT))
 
-workload = TomlRB.load_file("bench/corpus/gist.toml")
+source = ENV.fetch("JED_GIST_WORKLOAD", "bench/corpus/gist.toml")
+workload = TomlRB.load_file(source)
 out = ENV.fetch("JED_GIST_RESULTS") { "bench/results/gist-#{stamp}" }
 FileUtils.mkdir_p([out, "bench/rust/target/release"])
 sh("go", "build", "-buildvcs=false", "-o", "bin/gist", "./cmd/gist", chdir: "bench/go")
@@ -29,7 +30,7 @@ warmup, samples = workload.values_at("warmup", "samples")
 rounds = warmup + samples
 lanes = %w[gist_open gist_open_probe gist_unrelated_commit gist_reopen_after_commit gist_edit gist_insert gist_delete]
 sql = workload.values_at("probe", "unrelated", "edit", "check", "insert", "delete") + workload.fetch("setup")
-fingerprint = Digest::SHA256.file("bench/corpus/gist.toml").hexdigest
+fingerprint = Digest::SHA256.file(source).hexdigest
 image = nil
 Dir.mktmpdir("jed-gist-") do |tmp|
   File.open("#{out}/gist.jsonl", "w") do |file|

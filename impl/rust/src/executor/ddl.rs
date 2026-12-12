@@ -5,13 +5,41 @@
 use super::*;
 
 /// ALTER may change an expression's result type. Apply the CREATE INDEX gate on re-resolution too.
-fn index_expr_key_type(rt: &ResolvedType) -> Result<Type> {
+fn index_expr_key_type(rt: &ResolvedType, gist: bool) -> Result<Type> {
+    // A host opclass can encode its own bound without a B-tree key.
+    if gist
+        && let ResolvedType::Host(h) = rt
+        && h.gist.is_some()
+    {
+        return Ok(Type::of_entry(h));
+    }
     resolved_to_key_type(rt).ok_or_else(|| {
         EngineError::new(
             SqlState::FeatureNotSupported,
             "an index on an expression of this result type is not supported yet".to_string(),
         )
     })
+}
+
+fn verify_gist_result(e: &IndexKeyExpr, ty: &Type, index: &str) -> Result<()> {
+    let Some(stored) = e.gist_type.as_deref() else {
+        return Ok(());
+    };
+    // A projection can be the only use of this host type in the table.
+    // Its current registration must still implement the file's layout.
+    if let Type::Host(h) = stored
+        && let Some(entry) = &h.entry
+        && entry.unavailable.is_some()
+    {
+        return Err(entry.unavailable_err());
+    }
+    if stored != ty {
+        return Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            format!("the result type of GiST index {index} has changed, recreate the index"),
+        ));
+    }
+    Ok(())
 }
 
 /// Walk a resolved index key / predicate expression and collect the **host-function dependencies**
@@ -233,7 +261,7 @@ pub(crate) fn first_stale_host_call(
 /// (`resolve_index(...).ok()?` → the planner skips the index, a correct heap scan) and a **write**
 /// propagates (the table is read-only until a rebuild). A *missing* function is caught earlier by
 /// resolution itself (`42883`). A no-op for an index that records no host dependency (the common case,
-/// and for GIN/GiST whose keys are plain columns).
+/// including column-only indexes without a predicate or host exclusion).
 fn verify_index_host_deps(
     node: &RExpr,
     reg: &crate::extension::ExtensionRegistry,
@@ -367,10 +395,7 @@ fn gist_opclass_deps<'a>(
     let mut deps = Vec::new();
     for k in &def.keys {
         let name = names.next().flatten();
-        let Some(ci) = k.as_column() else {
-            continue;
-        };
-        let Type::Host(h) = &columns[ci].ty else {
+        let Type::Host(h) = k.gist_type(columns) else {
             continue;
         };
         if h.gist_scalar() || h.preloaded() {
@@ -804,18 +829,20 @@ impl Engine {
             let mut deps = def.opclass_deps.iter();
             let mut names = Vec::with_capacity(def.keys.len());
             for (i, key) in def.keys.iter().enumerate() {
-                let ci = key.as_column().expect("GiST has column keys");
-                let ty = &table.columns[ci].ty;
+                let ty = key.gist_type(&table.columns);
                 let mut name = None;
-                let host = match exclusion {
-                    Some(ex) => matches!(ex.elements[i].op, ExclusionOp::Host { .. }),
-                    None => had_host_gist(ci),
+                let host = match (exclusion, key) {
+                    (Some(ex), _) => matches!(ex.elements[i].op, ExclusionOp::Host { .. }),
+                    (None, IndexKey::Column(ci)) => had_host_gist(*ci),
+                    (None, IndexKey::Expr(_)) => matches!(ty, Type::Host(h) if h.layout.gist),
                 };
                 if host && let Some(dep) = deps.next() {
                     // A default follows the new type. An alternative keeps its name.
                     let source = self.host_registry().result_entry(&dep.ty);
                     let default = source.as_ref().and_then(|e| e.gist.as_ref());
-                    if !is_retyped(ci) || default.is_none_or(|g| g.name != dep.opclass) {
+                    if !key.as_column().is_some_and(is_retyped)
+                        || default.is_none_or(|g| g.name != dep.opclass)
+                    {
                         require_gist_name(ty, &dep.opclass)?;
                         name = Some(dep.opclass.as_str());
                     }
@@ -869,7 +896,7 @@ impl Engine {
                     ));
                 }
                 let expr = p.expr.clone();
-                self.admit_index_expr(table, &expr, true, &mut host_deps, &mut timezone_deps)?;
+                self.admit_index_expr(table, &expr, None, &mut host_deps, &mut timezone_deps)?;
             }
             self.exclusion_host_deps(table, &table.exclusions[xi].elements, &mut host_deps)?;
             sort_host_deps(&mut host_deps);
@@ -1162,10 +1189,11 @@ impl Engine {
         host_deps: &mut Vec<HostFuncDep>,
         timezone_deps: &mut TimeZoneDeps,
     ) -> Result<IndexKeyExpr> {
-        self.admit_index_expr(table, &pred.expr, true, host_deps, timezone_deps)?;
+        self.admit_index_expr(table, &pred.expr, None, host_deps, timezone_deps)?;
         Ok(IndexKeyExpr {
             expr_text: pred.text.clone(),
             expr: pred.expr.clone(),
+            gist_type: None,
             unparsed: false,
         })
     }
@@ -6355,7 +6383,7 @@ impl Engine {
         verify_opclass_deps(table, def)?;
         let mut keys = Vec::with_capacity(def.keys.len());
         for k in &def.keys {
-            keys.push(self.resolve_index_key(table, k, params)?);
+            keys.push(self.resolve_index_key(table, &def.name, k, params)?);
         }
         // Re-resolve a partial index's predicate against the table's current columns (indexes.md §9).
         let predicate = match &def.predicate {
@@ -6419,6 +6447,7 @@ impl Engine {
     fn resolve_index_key(
         &self,
         table: &Table,
+        index: &str,
         key: &IndexKey,
         params: &mut ParamTypes,
     ) -> Result<ResolvedKey> {
@@ -6430,7 +6459,8 @@ impl Engine {
                 // ([`fold_index_exprs`](Self::fold_index_exprs), planner.md §3.7).
                 let (rexpr, rtype) =
                     resolve(&scope, &e.expr, None, &mut AggCtx::Forbidden, params)?;
-                let ty = index_expr_key_type(&rtype)?;
+                let ty = index_expr_key_type(&rtype, e.gist_type.is_some())?;
+                verify_gist_result(e, &ty, index)?;
                 let coll = resolve_deriv(scope.catalog, derive_collation(&scope, &e.expr)?)?;
                 Ok(ResolvedKey::Expr(rexpr, ty, coll))
             }
@@ -6464,7 +6494,7 @@ impl Engine {
         };
         let mut keys = Vec::with_capacity(def.keys.len());
         for k in &def.keys {
-            match self.resolve_index_key(table, k, params) {
+            match self.resolve_index_key(table, &def.name, k, params) {
                 Ok(rk) => keys.push(rk),
                 Err(e) => note(e),
             }
@@ -7154,37 +7184,31 @@ impl Engine {
         let mut host_deps: Vec<HostFuncDep> = Vec::new();
         let mut timezone_deps = TimeZoneDeps::default();
         for (elem_i, elem) in ci.keys.iter().enumerate() {
-            // A written class must belong to this key's type (host-types.md §7.3).
-            // An unknown column keeps its 42703 below.
-            if let Some(Some(opclass)) = ci.key_opclasses.get(elem_i) {
-                let ci_col = match elem {
-                    IndexKeyElem::Column(c) => table.column_index(c),
-                    IndexKeyElem::Expr { .. } => None,
+            let opclass = ci.key_opclasses.get(elem_i).and_then(Option::as_deref);
+            let unknown_class = |name: &str| {
+                let method = match kind {
+                    IndexKind::Gin => "gin",
+                    IndexKind::Gist => "gist",
+                    IndexKind::Btree => "btree",
                 };
-                let is_expr = matches!(elem, IndexKeyElem::Expr { .. });
-                let known =
-                    crate::host_type::opclass_known(kind, ci_col.map(|i| &columns[i].ty), opclass);
-                if (is_expr || !known) && (is_expr || ci_col.is_some()) {
-                    return Err(EngineError::new(
-                        SqlState::UndefinedObject,
-                        format!(
-                            "operator class \"{opclass}\" does not exist for access method \"{}\"",
-                            match kind {
-                                IndexKind::Gin => "gin",
-                                IndexKind::Gist => "gist",
-                                _ => "btree",
-                            }
-                        ),
-                    ));
-                }
-            }
+                EngineError::new(
+                    SqlState::UndefinedObject,
+                    format!(
+                        "operator class \"{name}\" does not exist for access method \"{method}\""
+                    ),
+                )
+            };
             // An EXPRESSION key element (spec/design/indexes.md §1/§2): resolve it against the
             // table's columns, validate it is immutable + indexable-typed, and store its canonical
-            // text (persisted, format_version 26). Expression keys are B-tree only this slice —
-            // GIN/GiST take a single plain column.
-            let name = match elem {
+            // text (v26), plus the type of a GiST expression (v90).
+            let key = match elem {
                 IndexKeyElem::Expr { text, expr } => {
-                    if kind != IndexKind::Btree {
+                    if let Some(name) = opclass
+                        && kind != IndexKind::Gist
+                    {
+                        return Err(unknown_class(name));
+                    }
+                    if kind == IndexKind::Gin {
                         return Err(EngineError::new(
                             SqlState::FeatureNotSupported,
                             format!(
@@ -7193,23 +7217,47 @@ impl Engine {
                             ),
                         ));
                     }
-                    self.admit_index_expr(table, expr, false, &mut host_deps, &mut timezone_deps)?;
-                    ci_keys.push(IndexKey::Expr(IndexKeyExpr {
+                    let ty = self
+                        .admit_index_expr(
+                            table,
+                            expr,
+                            Some(kind),
+                            &mut host_deps,
+                            &mut timezone_deps,
+                        )?
+                        .expect("key admission resolves a type");
+                    if kind == IndexKind::Gist {
+                        if let Some(name) = opclass
+                            && !crate::host_type::opclass_known(kind, Some(&ty), name)
+                        {
+                            return Err(unknown_class(name));
+                        }
+                        self.check_index_column_type(kind, &ty)?;
+                    }
+                    IndexKey::Expr(IndexKeyExpr {
                         expr_text: text.clone(),
                         expr: expr.clone(),
+                        gist_type: (kind == IndexKind::Gist).then(|| Box::new(ty)),
                         unparsed: false,
-                    }));
-                    continue;
+                    })
                 }
-                IndexKeyElem::Column(name) => name,
+                IndexKeyElem::Column(name) => {
+                    let idx = table.column_index(name).ok_or_else(|| {
+                        EngineError::new(
+                            SqlState::UndefinedColumn,
+                            format!("column does not exist: {name}"),
+                        )
+                    })?;
+                    let ty = &columns[idx].ty;
+                    if let Some(name) = opclass
+                        && !crate::host_type::opclass_known(kind, Some(ty), name)
+                    {
+                        return Err(unknown_class(name));
+                    }
+                    self.check_index_column_type(kind, ty)?;
+                    IndexKey::Column(idx)
+                }
             };
-            let idx = table.column_index(name).ok_or_else(|| {
-                EngineError::new(
-                    SqlState::UndefinedColumn,
-                    format!("column does not exist: {name}"),
-                )
-            })?;
-            self.check_index_column_type(kind, &columns[idx].ty)?;
             // Ordering options (indexes.md §11): only an ordered B-tree takes them. PostgreSQL rejects
             // any WRITTEN option on an unordered access method, explicit `ASC` included — the
             // direction first, then the NULLS placement (0A000).
@@ -7236,7 +7284,7 @@ impl Engine {
                 }
             }
             // A duplicate column in the list is ALLOWED (PostgreSQL allows it — indexes.md §1).
-            ci_keys.push(IndexKey::Column(idx));
+            ci_keys.push(key);
         }
         // GIN has no uniqueness (undefined for an inverted index — spec/design/gin.md §3, 0A000).
         // A multi-column GIN takes up to 32 key columns (PostgreSQL's INDEX_MAX_KEYS, 54011), each
@@ -7507,19 +7555,30 @@ impl Engine {
         let mut timezone_deps = TimeZoneDeps::default();
         for k in &old.keys {
             if let IndexKey::Expr(e) = k {
-                self.admit_index_expr(table, &e.expr, false, &mut host_deps, &mut timezone_deps)?;
+                let ty = self
+                    .admit_index_expr(
+                        table,
+                        &e.expr,
+                        Some(old.kind),
+                        &mut host_deps,
+                        &mut timezone_deps,
+                    )?
+                    .expect("key admission resolves a type");
+                verify_gist_result(e, &ty, &old.name)?;
+                if old.kind == IndexKind::Gist {
+                    self.check_index_column_type(old.kind, &ty)?;
+                }
             }
         }
         if let Some(pred) = &old.predicate {
-            self.admit_index_expr(table, &pred.expr, true, &mut host_deps, &mut timezone_deps)?;
+            self.admit_index_expr(table, &pred.expr, None, &mut host_deps, &mut timezone_deps)?;
         }
         // Check every key, even for an empty table or a repeated type. REINDEX
         // may refresh a component or version, never replace a missing class.
         if old.kind == IndexKind::Gist {
             for (key, name) in old.keys.iter().zip(old.gist_key_names(&table.columns)) {
                 if let Some(name) = name {
-                    let ci = key.as_column().expect("GiST has column keys");
-                    require_gist_name(&table.columns[ci].ty, name)?;
+                    require_gist_name(key.gist_type(&table.columns), name)?;
                 }
             }
         }
@@ -7684,16 +7743,16 @@ impl Engine {
         &self,
         table: &Table,
         expr: &Expr,
-        predicate: bool,
+        key_kind: Option<IndexKind>,
         host_deps: &mut Vec<HostFuncDep>,
         tz: &mut TimeZoneDeps,
-    ) -> Result<()> {
+    ) -> Result<Option<Type>> {
         // A subquery is not a deterministic function of the row — 0A000 (the resolver admits an
         // uncorrelated one, so it is rejected here, before resolution).
         reject_index_predicate_structure(expr)?;
         let scope = Scope::index(self, table);
         let mut pt = ParamTypes::for_index();
-        let node = if predicate {
+        let (node, ty) = if key_kind.is_none() {
             // Unfolded: a folded immutable host call is still a dependency (planner.md §3.7).
             let node = resolve_boolean_filter_unfolded(&scope, expr, &mut pt)?;
             if pt.nonimmutable {
@@ -7702,7 +7761,7 @@ impl Engine {
                     "functions in index predicate must be marked IMMUTABLE".to_string(),
                 ));
             }
-            node
+            (node, None)
         } else {
             let (node, rtype) = resolve(&scope, expr, None, &mut AggCtx::Forbidden, &mut pt)?;
             // Dependencies accumulate at each resolved operation, through every child.
@@ -7712,15 +7771,20 @@ impl Engine {
                     "functions in index expression must be marked IMMUTABLE".to_string(),
                 ));
             }
-            index_expr_key_type(&rtype)?;
-            node
+            (
+                node,
+                Some(index_expr_key_type(
+                    &rtype,
+                    key_kind == Some(IndexKind::Gist),
+                )?),
+            )
         };
         // Collect + admit any host functions the expression calls (§8.1, step 4): each must be
         // IMMUTABLE + carry a component identity, else 42P17 (this also closes the latent leak where
         // a volatile host function passed the syntactic immutability walk).
         collect_index_host_deps(&node, self.host_registry(), host_deps)?;
         tz.merge(&pt.timezone_deps);
-        Ok(())
+        Ok(ty)
     }
 
     /// Compute a new index's entry keys from `table`'s current rows (the CREATE INDEX build, shared

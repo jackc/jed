@@ -1179,7 +1179,14 @@ module SimGen
       end
     end
 
-    # A GiST index on a range column (S13), a GIN index on an `i32[]` one (the `gin` knob), otherwise a
+    # GiST result descriptors (v90) for queries as well as DDL. Every table has an i64 id.
+    GIST_EXPRESSIONS = {
+      "(id % 500)" => "i64",
+      "i32range((id % 500)::i32, (id % 500)::i32 + 7)" => "i32range",
+      "band64(id % 500)" => "band64"
+    }.freeze
+
+    # A GiST index on a range column or expression, a GIN index on an `i32[]` one (the `gin` knob), otherwise a
     # B-tree on an integer one or a host type's (`icase` by its custom key, `step64(10)` and
     # `bounded(8)` by their bodies, `tag(3)` and `scaled(4)` by their uses' class keys). A key column (i64 or icase) may be uniquely indexed.
     def create_index
@@ -1202,6 +1209,13 @@ module SimGen
       end
       am = { "i32range" => true, "inet" => true, "cidr" => true, "band64" => true, "i32[]" => :gin, "wordset" => :gin }[type]
       unique = role == :key && @rng.chance(500)
+      if @p["gist"].positive? && @rng.chance(250)
+        choices = GIST_EXPRESSIONS.keys
+        choices = choices.reject { |k| GIST_EXPRESSIONS[k] == "band64" } unless @p["host_int_gist"].positive? && db_of(t.name) == "main"
+        col = @rng.pick(choices)
+        am, unique = true, false
+        opclass = GIST_EXPRESSIONS[col] == "band64" ? "band_eq_ops" : nil
+      end
       name = fresh("ix")
       # A partial GiST index (gist.md §5.1) holds only the rows its predicate admits.
       where = am == true && @p["gist_partial"].positive? && @rng.chance(@p["gist_partial"]) ? "id % 3 <> 0" : nil
@@ -1732,6 +1746,7 @@ module SimGen
     def gist_probe_sql(table)
       candidates = table.indexes.sort.filter_map do |_, (col, _, am, where)|
         next unless am == true
+        next [col, GIST_EXPRESSIONS[col], where] if GIST_EXPRESSIONS.key?(col)
 
         column = table.cols.find { |name, type, _| name == col && %w[i32range band64].include?(type) }
         [col, column[1], where] if column
@@ -1740,7 +1755,11 @@ module SimGen
 
       name, type, where = @rng.pick(candidates)
       key = @rng.range(1, 500)
-      predicate = type == "i32range" ? "#{name} && i32range(#{key},#{key + 1})" : "#{name} = '##{key}'::band64"
+      predicate = case type
+                  when "i32range" then "#{name} && i32range(#{key},#{key + 1})"
+                  when "band64" then "#{name} = '##{key}'::band64"
+                  when "i64" then "#{name} = #{key}"
+                  end
       predicate = "#{where} AND #{predicate}" if where
       "SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM #{table.name} WHERE #{predicate}) <> " \
         "(SELECT count(CASE WHEN #{predicate} THEN 1 END) FROM #{table.name})"

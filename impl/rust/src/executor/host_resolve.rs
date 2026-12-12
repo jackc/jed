@@ -2477,7 +2477,7 @@ fn gist_range_operand_safe(e: &RExpr) -> bool {
     eval_range_ctor(*elem, &vals, &InputZone::new(&zone)).is_ok()
 }
 
-/// The first WHERE AND-chain conjunct a host GiST opclass on `col_global` accelerates
+/// The first WHERE AND-chain conjunct a host GiST opclass on `key` accelerates
 /// (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type) the opclass
 /// lists, with `Q` a constant; or `Q SYMBOL col` when the operator declares a commutator `C` the
 /// opclass lists for `Q`'s type, read as `col C Q` (builtin-registration.md §3.3 item 6); or the
@@ -2485,19 +2485,19 @@ fn gist_range_operand_safe(e: &RExpr) -> bool {
 /// opclass serves.
 pub(crate) fn gist_host_match<'e>(
     filter: Option<&'e RExpr>,
-    col_global: usize,
+    key: &GistKey,
     g: &HostGistEntry,
 ) -> Option<(&'e RExpr, &'e str)> {
     match filter? {
         RExpr::And(l, r, _) => {
             // Either sibling can run on a row omitted by the probe, including a NULL key.
             if gist_conjunct_safe(r)
-                && let Some(m) = gist_host_match(Some(l), col_global, g)
+                && let Some(m) = gist_host_match(Some(l), key, g)
             {
                 return Some(m);
             }
             if gist_conjunct_safe(l) {
-                return gist_host_match(Some(r), col_global, g);
+                return gist_host_match(Some(r), key, g);
             }
             None
         }
@@ -2510,10 +2510,10 @@ pub(crate) fn gist_host_match<'e>(
             rhs,
             ..
         } if g.lists_equal() => {
-            if is_column(lhs, col_global) && rexpr_is_constant(rhs) {
+            if key.matches(lhs) && rexpr_is_constant(rhs) {
                 return Some((rhs, "="));
             }
-            if is_column(rhs, col_global) && rexpr_is_constant(lhs) {
+            if key.matches(rhs) && rexpr_is_constant(lhs) {
                 return Some((lhs, "="));
             }
             None
@@ -2528,7 +2528,7 @@ pub(crate) fn gist_host_match<'e>(
             volatile: false,
             ..
         } if args.len() == 2 => {
-            if is_column(&args[0], col_global)
+            if key.matches(&args[0])
                 && rexpr_is_constant(&args[1])
                 && g.accelerates(name, &op.right)
             {
@@ -2538,7 +2538,7 @@ pub(crate) fn gist_host_match<'e>(
             // opclass is asked for it with Q's type as its right operand.
             match &op.commutator {
                 Some(c)
-                    if is_column(&args[1], col_global)
+                    if key.matches(&args[1])
                         && rexpr_is_constant(&args[0])
                         && g.accelerates(c, &op.left) =>
                 {

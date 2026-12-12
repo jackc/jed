@@ -222,10 +222,14 @@ classes with their own operators and bound encodings.
 CREATE TABLE route (id i32 PRIMARY KEY, net cidr NOT NULL, gateway inet);
 CREATE INDEX route_net ON route USING gist (net inet_ops);
 CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops);
+CREATE INDEX route_prefix ON route USING gist (masklen(net));
 
 -- The routes containing an address, most specific first (the GiST index bounds the scan).
 SELECT net, gateway FROM route WHERE net >>= '10.1.2.77' ORDER BY masklen(net) DESC;
 SELECT id FROM route WHERE gateway = '10.1.0.1'::inet;
+
+-- A functional GiST key can use the scalar class of a host function's result.
+SELECT id FROM route WHERE masklen(net) = 24;
 ```
 
 Omit the name to use the type's default. A duplicate registration for the same type raises

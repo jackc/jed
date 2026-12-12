@@ -329,14 +329,25 @@ export type HostOpclassDep = {
 // IndexKey is one index key element (spec/design/indexes.md §1): a bare column (by ordinal into the
 // table's columns) or an expression over the table's columns (`lower(email)`), carrying its persisted
 // canonical text and the re-parsed (unresolved) AST — the write/plan paths re-resolve it against the
-// table per statement, exactly as a CHECK is re-resolved. Only a B-tree index may carry an expression
-// element (GIN/GiST take plain column keys).
+// table per statement, exactly as a CHECK is re-resolved. A GiST expression also stores its result
+// type so the page decoder can select a bound codec without an expression resolver (format v90).
 export type IndexKey =
   // The selected GiST class is restored from this key's v86 dependency on reopen.
   | { kind: "column"; column: number; gistName?: string }
   // unparsed: the stored text does not parse in this binary (spec/design/unparsable-definitions.md
   // §3.4) — expr is a placeholder; the index is skipped by reads and refuses writes.
-  | { kind: "expr"; exprText: string; expr: Expr; unparsed?: true };
+  | {
+      kind: "expr";
+      exprText: string;
+      expr: Expr;
+      unparsed?: true;
+      gistType?: Type;
+      gistName?: string;
+    };
+
+export function gistKeyType(columns: readonly Column[], key: IndexKey): Type {
+  return key.kind === "column" ? columns[key.column]!.type : key.gistType!;
+}
 
 // IndexDef is one secondary index of a table (spec/design/indexes.md): its
 // (relation-namespace) name and its key elements in index-key order (columns and/or
@@ -361,7 +372,7 @@ export type IndexDef = {
   // predicate is a PARTIAL index's WHERE predicate (spec/design/indexes.md §9): only rows whose
   // predicate is TRUE are indexed / constrained. undefined for an ordinary (full) index. Carries the
   // persisted canonical text + the re-parsed (unresolved) AST — re-resolved against the table per
-  // statement, like an expression key. Partial indexes are B-tree only (format_version 27).
+  // statement, like an expression key. B-tree and GiST indexes can carry a predicate.
   predicate?: { exprText: string; expr: Expr; unparsed?: true };
   // hostDeps is the persisted HOST-FUNCTION DEPENDENCY list (spec/design/extensibility.md §8.1,
   // format_version 31): one entry per distinct host scalar function this index's key/predicate
@@ -369,12 +380,11 @@ export type IndexDef = {
   // against. undefined / empty for the overwhelmingly common index with no host-function key
   // (byte-identical to v30 then). On reopen the per-statement re-resolution (Engine.resolveIndex)
   // compares each against the current registry; a mismatch makes the index unusable. Sorted by
-  // (name, arg-type codes). B-tree only (a GIN/GiST index's keys are plain columns).
+  // (name, arg-type codes). Applies to B-tree and GiST indexes.
   hostDeps?: HostFuncDep[];
   timezoneDeps?: TimeZoneDeps;
-  // opclassDeps are a GiST index's host opclass dependencies (format_version 86,
-  // builtin-registration.md §7 step 7c): one per key column whose type's own opclass it keys, in key
-  // order, pinning the opclass's name, component identity and version. Absent for every other index.
+  // opclassDeps are a GiST or GIN index's host opclass dependencies (format_version 86/88):
+  // one per key using a host class, in key order, pinning the name, component and version.
   // A reopen whose registry supplies another makes the index unusable until REINDEX.
   opclassDeps?: HostOpclassDep[];
   // orders is the per-key-element sort order (spec/design/indexes.md §11, format_version 46),
@@ -408,7 +418,6 @@ export function canonicalKeyOrders(orders: KeyOrder[]): KeyOrder[] {
   return orders.every(keyOrderIsDefault) ? [] : orders;
 }
 
-// indexKeyColumn is the column ordinal of a plain column key element, else null (an expression key).
 // columnDefaultText is the column's DEFAULT as canonical SQL text (introspection.md §5
 // column_default): an expression default's persisted expression text verbatim, or a constant
 // default's stored value as a SQL literal (sqlLiteral). null for no default and for DEFAULT NULL
@@ -419,19 +428,15 @@ export function columnDefaultText(c: Column): string | null {
   return sqlLiteral(c.default);
 }
 
-export function indexKeyColumn(k: IndexKey): number | null {
-  return k.kind === "column" ? k.column : null;
-}
-
 // indexAllColumns reports whether every key element is a plain column (no expression key) — the
-// common case, and the GIN/GiST invariant. Lets column-only code paths fast-check.
+// common case, and the GIN invariant. Lets column-only code paths fast-check.
 export function indexAllColumns(def: IndexDef): boolean {
   return def.keys.every((k) => k.kind === "column");
 }
 
 // indexColumnOrdinals returns the key elements' column ordinals if every element is a plain column,
 // else null (the index has at least one expression key). The many column-only consumers — the
-// GIN/GiST entry builders, FK-target matching, introspection — use this; an expression key makes the
+// GIN entry builder, FK-target matching, introspection — use this; an expression key makes the
 // index ineligible for those (an FK cannot target an expression index, etc.).
 export function indexColumnOrdinals(def: IndexDef): number[] | null {
   const out: number[] = [];
@@ -440,14 +445,6 @@ export function indexColumnOrdinals(def: IndexDef): number[] | null {
     out.push(k.column);
   }
   return out;
-}
-
-// indexFirstColumn is the column ordinal of the first key element, assuming a single-column index —
-// used by the GIN/GiST paths, which are always single-column plain-column indexes (this slice).
-export function indexFirstColumn(def: IndexDef): number {
-  const c = indexKeyColumn(def.keys[0]!);
-  if (c === null) throw new Error("GIN/GiST index key is a plain column");
-  return c;
 }
 
 // CheckConstraint is one CHECK constraint: its (resolved, unique-per-table) name, its

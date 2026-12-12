@@ -615,7 +615,7 @@ func rejectParamsForDDL(params []Value) error {
 // accumulate into hostDeps / timezoneDeps. Returns the stored form (the canonical text + the
 // unresolved AST, re-resolved per statement).
 func (db *engine) resolveIndexPredicate(table *catTable, pred *indexPredicate, hostDeps *[]hostFuncDep, timezoneDeps *timeZoneDeps) (*indexKeyExpr, error) {
-	if err := db.admitIndexExpr(table, pred.Expr, true, hostDeps, timezoneDeps); err != nil {
+	if _, err := db.admitIndexExpr(table, pred.Expr, true, indexBtree, hostDeps, timezoneDeps); err != nil {
 		return nil, err
 	}
 	return &indexKeyExpr{ExprText: pred.Text, Expr: pred.Expr}, nil
@@ -741,9 +741,9 @@ func exclusionKeys(cols []int, elements []excludeElementDef) []indexKey {
 func (def *indexDef) requireGistClasses(columns []catColumn) error {
 	if def.Kind == indexGist {
 		for _, k := range def.Keys {
-			if k.GistName != "" && !hasIndexOpclass(indexGist, columns, k.Col, k.GistName) {
+			if k.GistName != "" && !hasGistOpclass(k.gistType(columns), k.GistName) {
 				return newError(UndefinedObject, fmt.Sprintf("operator class %q for type %s does not exist for access method gist",
-					k.GistName, columns[k.Col].Type.CanonicalName()))
+					k.GistName, k.gistType(columns).CanonicalName()))
 			}
 		}
 	}
@@ -766,6 +766,9 @@ func (db *engine) retypeGistDefinitions(table, original *catTable, sources []alt
 			// nondefault selection must carry over by name to the new type.
 			for j := range def.Keys {
 				k := &def.Keys[j]
+				if k.Expr != nil {
+					continue
+				}
 				src := sources[k.Col]
 				if !src.typeChanged || src.added != nil || k.GistName == "" {
 					continue
@@ -823,7 +826,7 @@ func (db *engine) retypeGistDefinitions(table, original *catTable, sources []alt
 			if def.Predicate.Unparsed {
 				return unparsableIndexError(table.Name, def.Name)
 			}
-			if err := db.admitIndexExpr(table, def.Predicate.Expr, true, &hostDeps, &timezoneDeps); err != nil {
+			if _, err := db.admitIndexExpr(table, def.Predicate.Expr, true, indexBtree, &hostDeps, &timezoneDeps); err != nil {
 				return err
 			}
 		}
@@ -2295,12 +2298,29 @@ func (db *engine) resolveDefaultExprsFor(table *catTable, need []bool, ptypes *p
 }
 
 // ALTER may change an expression's result type. Apply the CREATE INDEX gate on re-resolution too.
-func indexExprKeyType(rt resolvedType) (dataType, error) {
+func indexExprKeyType(rt resolvedType, kind indexKind) (dataType, error) {
+	// A host GiST class can encode bounds for a type without a B-tree key.
+	if kind == indexGist && rt.kind == rtHost && rt.host.ownGist() {
+		return hostT(rt.host), nil
+	}
 	ty, ok := resolvedToKeyType(rt)
 	if !ok {
 		return dataType{}, newError(FeatureNotSupported, "an index on an expression of this result type is not supported yet")
 	}
 	return ty, nil
+}
+
+func (key *indexKeyExpr) checkGistType(ty dataType, index string) error {
+	if key.GistType == nil {
+		return nil
+	}
+	if stored := key.GistType; stored.hostPath() && stored.Host.entry.unavailable != "" {
+		return stored.Host.entry.unavailableErr()
+	}
+	if !typesEqual(*key.GistType, ty) {
+		return newError(FeatureNotSupported, "the result type of GiST index "+index+" has changed, recreate the index")
+	}
+	return nil
 }
 
 // resolveIndex resolves an index's key elements for one statement's maintenance
@@ -2335,9 +2355,16 @@ func (db *engine) resolveIndexWithParams(table *catTable, def indexDef, ptypes *
 		if err != nil {
 			return resolvedIndex{}, err
 		}
-		ty, err := indexExprKeyType(rtype)
+		ty, err := indexExprKeyType(rtype, def.Kind)
 		if err != nil {
 			return resolvedIndex{}, err
+		}
+		if def.Kind == indexGist {
+			if err := k.Expr.checkGistType(ty, def.Name); err != nil {
+				return resolvedIndex{}, err
+			}
+			keys = append(keys, resolvedKey{Expr: node, Ty: ty})
+			continue
 		}
 		d, err := deriveCollation(s, k.Expr.Expr)
 		if err != nil {
@@ -5085,33 +5112,42 @@ func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 	var hostDeps []hostFuncDep
 	var timezoneDeps timeZoneDeps
 	for elemI, elem := range ci.Keys {
-		// An EXPRESSION key element (spec/design/indexes.md §1/§2): resolve it against the table's
-		// columns, validate it is immutable + indexable-typed, and store its canonical text
-		// (persisted, format_version 26). Expression keys are B-tree only this slice — GIN/GiST take
-		// a single plain column.
-		if elem.Opclass != "" && (elem.isExpr() || !hasIndexOpclass(kind, columns, table.ColumnIndex(elem.Column), elem.Opclass)) {
-			if elem.isExpr() || table.ColumnIndex(elem.Column) >= 0 {
-				return outcome{}, newError(UndefinedObject, fmt.Sprintf("operator class %q does not exist for access method %q", elem.Opclass, indexMethodName(kind)))
-			}
+		var key indexKey
+		unknownClass := func() error {
+			return newError(UndefinedObject, fmt.Sprintf("operator class %q does not exist for access method %q", elem.Opclass, indexMethodName(kind)))
 		}
 		if elem.isExpr() {
-			if kind != indexBtree {
-				return outcome{}, newError(FeatureNotSupported,
-					"an expression key on a "+ci.Using+" index is not supported yet")
+			if elem.Opclass != "" && kind != indexGist {
+				return outcome{}, unknownClass()
 			}
-			if err := db.admitIndexExpr(table, *elem.Expr, false, &hostDeps, &timezoneDeps); err != nil {
+			if kind == indexGin {
+				return outcome{}, newError(FeatureNotSupported, "an expression key on a gin index is not supported yet")
+			}
+			ty, err := db.admitIndexExpr(table, *elem.Expr, false, kind, &hostDeps, &timezoneDeps)
+			if err != nil {
 				return outcome{}, err
 			}
-			ciKeys = append(ciKeys, indexKey{Expr: &indexKeyExpr{ExprText: elem.Text, Expr: *elem.Expr}})
-			continue
-		}
-		name := elem.Column
-		idx := table.ColumnIndex(name)
-		if idx < 0 {
-			return outcome{}, newError(UndefinedColumn, "column does not exist: "+name)
-		}
-		if err := db.indexColumnTypeGate(kind, columns[idx].Type); err != nil {
-			return outcome{}, err
+			key.Expr = &indexKeyExpr{ExprText: elem.Text, Expr: *elem.Expr}
+			if kind == indexGist {
+				if elem.Opclass != "" && !hasGistOpclass(ty, elem.Opclass) {
+					return outcome{}, unknownClass()
+				}
+				if err := db.indexColumnTypeGate(kind, ty); err != nil {
+					return outcome{}, err
+				}
+				key.Expr.GistType = &ty
+			}
+		} else {
+			key.Col = table.ColumnIndex(elem.Column)
+			if key.Col < 0 {
+				return outcome{}, newError(UndefinedColumn, "column does not exist: "+elem.Column)
+			}
+			if elem.Opclass != "" && !hasIndexOpclass(kind, columns, key.Col, elem.Opclass) {
+				return outcome{}, unknownClass()
+			}
+			if err := db.indexColumnTypeGate(kind, columns[key.Col].Type); err != nil {
+				return outcome{}, err
+			}
 		}
 		// Ordering options (indexes.md §11): only an ordered B-tree takes them. PostgreSQL rejects any
 		// WRITTEN option on an unordered access method, explicit ASC included — the direction first,
@@ -5135,7 +5171,6 @@ func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 			}
 		}
 		// A duplicate column in the list is ALLOWED (PostgreSQL allows it — indexes.md §1).
-		key := indexKey{Col: idx}
 		if kind == indexGist {
 			key.GistName = elem.Opclass
 		}
@@ -5405,13 +5440,17 @@ func (db *engine) readmitIndexDef(table *catTable, old *indexDef) (indexDef, err
 	var timezoneDeps timeZoneDeps
 	for _, k := range old.Keys {
 		if k.Expr != nil {
-			if err := db.admitIndexExpr(table, k.Expr.Expr, false, &hostDeps, &timezoneDeps); err != nil {
+			ty, err := db.admitIndexExpr(table, k.Expr.Expr, false, old.Kind, &hostDeps, &timezoneDeps)
+			if err != nil {
+				return indexDef{}, err
+			}
+			if err := k.Expr.checkGistType(ty, old.Name); err != nil {
 				return indexDef{}, err
 			}
 		}
 	}
 	if old.Predicate != nil {
-		if err := db.admitIndexExpr(table, old.Predicate.Expr, true, &hostDeps, &timezoneDeps); err != nil {
+		if _, err := db.admitIndexExpr(table, old.Predicate.Expr, true, indexBtree, &hostDeps, &timezoneDeps); err != nil {
 			return indexDef{}, err
 		}
 	}
@@ -5551,11 +5590,12 @@ func (db *engine) reindexTargets(rx *reindexStmt) ([]reindexTarget, error) {
 // dependencies it reaches accumulate into hostDeps / tz (extensibility.md §8.1, index-dependencies.md).
 // Shared by CREATE INDEX and REINDEX (§10), which re-admits every stored expression against the
 // current environment.
-func (db *engine) admitIndexExpr(table *catTable, expr exprNode, predicate bool, hostDeps *[]hostFuncDep, tz *timeZoneDeps) error {
+func (db *engine) admitIndexExpr(table *catTable, expr exprNode, predicate bool, kind indexKind, hostDeps *[]hostFuncDep, tz *timeZoneDeps) (dataType, error) {
+	var ty dataType
 	// A subquery is not a deterministic function of the row — 0A000 (the resolver admits an
 	// uncorrelated one, so it is rejected here, before resolution).
 	if err := rejectIndexPredicateStructure(expr); err != nil {
-		return err
+		return dataType{}, err
 	}
 	s := indexScope(db, table)
 	pt := &paramTypes{indexContext: true}
@@ -5564,11 +5604,11 @@ func (db *engine) admitIndexExpr(table *catTable, expr exprNode, predicate bool,
 		// Unfolded: a folded immutable host call is still a dependency (planner.md §3.7).
 		pnode, err := resolveBooleanFilterUnfolded(s, &expr, pt)
 		if err != nil {
-			return err
+			return dataType{}, err
 		}
 		// Dependencies accumulate at each resolved operation, through every child.
 		if pt.nonimmutable {
-			return newError(InvalidObjectDefinition, "functions in index predicate must be marked IMMUTABLE")
+			return dataType{}, newError(InvalidObjectDefinition, "functions in index predicate must be marked IMMUTABLE")
 		}
 		node = pnode
 	} else {
@@ -5576,13 +5616,14 @@ func (db *engine) admitIndexExpr(table *catTable, expr exprNode, predicate bool,
 		// out of the resolver, as for a CHECK).
 		knode, rtype, err := resolve(s, expr, nil, &aggCtx{collecting: false}, pt)
 		if err != nil {
-			return err
+			return dataType{}, err
 		}
 		if pt.nonimmutable {
-			return newError(InvalidObjectDefinition, "functions in index expression must be marked IMMUTABLE")
+			return dataType{}, newError(InvalidObjectDefinition, "functions in index expression must be marked IMMUTABLE")
 		}
-		if _, err := indexExprKeyType(rtype); err != nil {
-			return err
+		ty, err = indexExprKeyType(rtype, kind)
+		if err != nil {
+			return dataType{}, err
 		}
 		node = knode
 	}
@@ -5590,10 +5631,10 @@ func (db *engine) admitIndexExpr(table *catTable, expr exprNode, predicate bool,
 	// carry a component identity, else 42P17 (this also closes the latent leak where a volatile host
 	// function passed the syntactic immutability walk).
 	if err := collectIndexHostDeps(node, db.session.env.hosts, hostDeps); err != nil {
-		return err
+		return dataType{}, err
 	}
 	tz.merge(pt.timezoneDeps)
-	return nil
+	return ty, nil
 }
 
 // buildIndexEntries computes a new index's entry keys from table's current rows (the CREATE INDEX

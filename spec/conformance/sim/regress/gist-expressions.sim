@@ -1,0 +1,42 @@
+# A plain key separates the two native result types. The same host expression
+# uses two classes, each with its own bound representation. The predicate
+# excludes a reversed range. Mutations cross its boundary after a crash.
+# format: simulation
+# profile: mixed
+# seed: 65
+# page_size: 1024
+# cache_bytes: 2048
+# clock: 1700000000000000
+open w1 write
+on w1 CREATE TABLE spans (id i32 PRIMARY KEY, lo i32, hi i32, v i32, active boolean)
+on w1 INSERT INTO spans SELECT i, i, i+5, i, true FROM generate_series(1,300) s(i)
+on w1 INSERT INTO spans VALUES (301,9,1,12,false), (302,9,15,NULL,true)
+on w1 CREATE INDEX span_g ON spans USING gist ((hi-lo), id, i32range(lo,hi)) WHERE active
+on w1 CREATE INDEX value_g ON spans USING gist (band64(v::i64) band_eq_ops)
+on w1 CREATE INDEX pair_g ON spans USING gist (band64(v::i64) band_eq_ops, (hi-lo), band64(v::i64) band_ops) WHERE active
+commit w1
+crash process
+check
+open w2 write
+on w2 UPDATE spans SET hi=14, active=true WHERE id=301
+on w2 UPDATE spans SET v=12 WHERE id=302
+on w2 UPDATE spans SET lo=22, hi=1, active=false WHERE id=20
+on w2 DELETE FROM spans WHERE id=12
+on w2 SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM spans WHERE band64(v::i64)='#12'::band64) <> 2
+commit w2
+crash process
+check
+open w3 write
+on w3 INSERT INTO spans VALUES (12,12,17,12,true)
+on w3 REINDEX TABLE spans
+commit w3
+reopen
+check
+backup compacted
+restore 1
+check
+open r1 read
+on r1 SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM spans WHERE active AND hi-lo=5 AND id=301 AND i32range(lo,hi) && i32range(10,13)) <> 1
+on r1 SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM spans WHERE active AND band64(v::i64)='#12'::band64 AND hi-lo=5 AND band64(v::i64) ~= 1) <> 2
+on r1 SELECT 1 AS gist_count_mismatch WHERE (SELECT count(*) FROM spans WHERE band64(v::i64)='#12'::band64) <> 3
+close r1

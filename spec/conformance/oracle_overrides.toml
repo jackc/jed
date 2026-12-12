@@ -21,6 +21,12 @@
 # check: the ordinary oracle plan agrees; the forced-index bug is documented here
 # and in the design's divergence ledger rather than adopted as SQL semantics.
 
+# Functional GiST (gist.md §5.3). query/gist_expression_jed.test checks the
+# in-core scalar equality class and ALTER TYPE on coalesce(v, NULL). A change
+# in the persisted result type requires explicit recreation (0A000). PostgreSQL
+# can rebuild with a new class when btree_gist is installed. This scenario is
+# jed-only. The comparable range cases in ddl/gist_expression.test need no override.
+
 [[override]]
 file = "query/scalar_foundations.test"
 sql = "SELECT 1 / 0 LIMIT 0"

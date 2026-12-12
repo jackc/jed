@@ -431,6 +431,10 @@ table charges 0. `DROP INDEX` charges 0.
 
 ## 6. Persistence (`format_version` 6, expression keys `format_version` 26, partial predicates `format_version` 27)
 
+A [functional GiST index](gist.md) reuses the expression text and dependency lists.
+It also records each expression's result type after the index kind (v90) so the page
+reader can select the right bound codec without an expression resolver.
+
 The catalog reshape (v5) + the unique flag (v6)
 ([../fileformat/format.md](../fileformat/format.md)):
 

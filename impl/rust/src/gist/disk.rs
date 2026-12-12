@@ -72,15 +72,14 @@ pub(crate) fn gist_ops(table: &Table, idx: &IndexDef) -> Vec<GistOpclass> {
     idx.keys
         .iter()
         .zip(idx.gist_key_names(&table.columns))
-        .map(|(key, name)| {
-            let ci = key.as_column().expect("GiST has column keys");
-            match opclass_for(&table.columns[ci].ty, name) {
+        .map(
+            |(key, name)| match opclass_for(key.gist_type(&table.columns), name) {
                 GistOpclass::Host(_) if !current => {
                     GistOpclass::Host(crate::host_type::missing_host_gist())
                 }
                 op => op,
-            }
-        })
+            },
+        )
         .collect()
 }
 

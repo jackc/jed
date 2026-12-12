@@ -617,8 +617,9 @@ export class TypeDirLoad {
 
   // readType reads a scalar reference (its code 26 already read) as the type and typmod a column,
   // field, array element or domain base declares.
-  readType(buf: Uint8Array, cur: Cursor): { type: Type; tm: TypmodParts } {
+  readType(buf: Uint8Array, cur: Cursor, allowTypmod = true): { type: Type; tm: TypmodParts } {
     const { s, tm } = this.readSlot(buf, cur);
+    if (!allowTypmod && tm !== -1) throw corrupt("unexpected GiST expression type modifier");
     if (s.preloaded) {
       const e = s.entry;
       let parts = NO_TYPMOD_PARTS;

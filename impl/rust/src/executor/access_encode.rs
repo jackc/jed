@@ -43,12 +43,82 @@ pub(crate) struct GistBound {
     pub(crate) comps: Vec<GistComp>,
 }
 
-/// One key column's part of a [`GistBound`].
+/// The operand matched during both planning and query extraction. Expression
+/// keys are table-local and match the filter's columns at the relation offset.
+#[derive(Clone)]
+pub(crate) enum GistKey {
+    Column(usize),
+    Expr(std::rc::Rc<RExpr>, usize),
+}
+
+impl GistKey {
+    pub(crate) fn matches(&self, operand: &RExpr) -> bool {
+        match self {
+            Self::Column(col) => is_column(operand, *col),
+            Self::Expr(expr, offset) => gist_expr_matches(operand, expr, *offset),
+        }
+    }
+}
+
+/// Match the same concrete host registration or range constructor, including
+/// its bounds argument. Other shapes follow the B-tree structural matcher.
+fn gist_expr_matches(a: &RExpr, b: &RExpr, offset: usize) -> bool {
+    let args_match = |xs: &[RExpr], ys: &[RExpr]| {
+        xs.len() == ys.len()
+            && xs
+                .iter()
+                .zip(ys)
+                .all(|(x, y)| gist_expr_matches(x, y, offset))
+    };
+    match (a, b) {
+        (RExpr::RangeCtor { elem: ea, args: aa }, RExpr::RangeCtor { elem: eb, args: ab }) => {
+            ea == eb && args_match(aa, ab)
+        }
+        (
+            RExpr::HostFunc {
+                id: ia,
+                name: na,
+                args: aa,
+                result: ra,
+                strict: sa,
+                coll: ca,
+                op: oa,
+                generic: None,
+                call_sigs: None,
+                volatile: false,
+                ..
+            },
+            RExpr::HostFunc {
+                id: ib,
+                name: nb,
+                args: ab,
+                result: rb,
+                strict: sb,
+                coll: cb,
+                op: ob,
+                generic: None,
+                call_sigs: None,
+                volatile: false,
+                ..
+            },
+        ) => {
+            ia == ib
+                && na == nb
+                && ra == rb
+                && sa == sb
+                && ca == cb
+                && oa.is_some() == ob.is_some()
+                && args_match(aa, ab)
+        }
+        _ => rexpr_eq_shifted(a, b, offset),
+    }
+}
+
+/// One key's part of a [`GistBound`].
 #[derive(Clone)]
 pub(crate) struct GistComp {
     pub(crate) strategy: crate::gist::GistStrategy,
-    /// The GiST-indexed column's global scope index (`rel.offset + ci`).
-    pub(crate) col_global: usize,
+    pub(crate) key: GistKey,
     /// `Some(scalar)` for the scalar `=` opclass (GX2): the column's scalar type, so `gist_bound_rows`
     /// can encode the equality constant to its order-preserving key bytes. `None` for `range_ops`,
     /// whose `&&`/`@>` query is a range constant the resident R-tree compares directly.
@@ -4327,11 +4397,20 @@ fn inl_partial_admissible(
     let Some(pred) = &rindex.predicate else {
         return false;
     };
-    if on.is_some_and(|f| filter_implies_predicate(f, pred, rel.offset)) {
+    inl_predicate_implied(on, where_filter, pred, rel.offset)
+}
+
+fn inl_predicate_implied(
+    on: Option<&RExpr>,
+    where_filter: Option<&RExpr>,
+    pred: &RExpr,
+    offset: usize,
+) -> bool {
+    if on.is_some_and(|f| filter_implies_predicate(f, pred, offset)) {
         return true;
     }
     let filters: Vec<&RExpr> = on.into_iter().chain(where_filter).collect();
-    predicate_rejects_null(pred) && filters_imply_predicate(&filters, pred, rel.offset)
+    predicate_rejects_null(pred) && filters_imply_predicate(&filters, pred, offset)
 }
 
 pub(crate) fn inventory_inl_candidates<'a>(
@@ -4514,60 +4593,65 @@ pub(crate) fn inventory_inl_candidates<'a>(
     // Opclass sibling bounds follow the cheaper primary-key and ordered-B-tree paths. GiST precedes
     // GIN, matching ordinary SELECT planning. Only a bare earlier-sibling column is admissible.
     for idx in &rel.table.indexes {
-        if idx.kind != IndexKind::Gist
-            || idx.keys.len() != 1
-            || (idx.predicate.is_some()
-                && !inl_partial_admissible(on, where_filter, rel, idx, catalog))
-        {
+        if idx.kind != IndexKind::Gist || idx.keys.len() != 1 {
             continue;
         }
-        let ci = idx.first_column();
-        let col_global = rel.offset + ci;
-        let col_ty = &rel.table.columns[ci].ty;
-        for filter in &filters {
-            if col_ty.range_element().is_some() {
-                if let Some((strategy, _)) = gist_sibling_match(filter, col_global, sibling_columns)
-                {
-                    let name_key = idx.name.to_string();
-                    candidates.push(storage_order_candidate(
-                        ScanCandidateKind::Gist,
-                        name_key.clone(),
-                        Some(ScanBound::Gist(GistBound {
-                            name_key,
-                            comps: vec![GistComp {
-                                strategy,
-                                col_global,
-                                scalar_type: None,
-                                host_key: None,
-                                host: None,
-                            }],
-                        })),
-                        where_filter,
-                    ));
-                    break;
-                }
-            } else if is_gist_scalar_type(col_ty)
-                && gist_scalar_sibling_match(filter, col_global, sibling_columns).is_some()
-            {
-                let name_key = idx.name.to_string();
-                candidates.push(storage_order_candidate(
-                    ScanCandidateKind::Gist,
-                    name_key.clone(),
-                    Some(ScanBound::Gist(GistBound {
-                        name_key,
-                        comps: vec![GistComp {
-                            strategy: crate::gist::GistStrategy::Equal,
-                            col_global,
-                            scalar_type: Some(col_ty.scalar()),
-                            host_key: host_key_use(col_ty),
-                            host: None,
-                        }],
-                    })),
-                    where_filter,
-                ));
-                break;
-            }
+        let table = rel.catalog_table();
+        let ty = idx.keys[0].gist_type(&table.columns);
+        let scalar = is_gist_scalar_type(ty);
+        if !scalar && !ty.is_range() {
+            continue;
         }
+        let key = if let Some(ci) = idx.keys[0].as_column()
+            && idx.predicate.is_none()
+        {
+            GistKey::Column(rel.offset + ci)
+        } else {
+            let Ok(rindex) = catalog.resolve_index(table, idx) else {
+                continue;
+            };
+            if let Some(pred) = &rindex.predicate
+                && !inl_predicate_implied(on, where_filter, pred, rel.offset)
+            {
+                continue;
+            }
+            match rindex.keys.into_iter().next().expect("a single GiST key") {
+                ResolvedKey::Column(ci) => GistKey::Column(rel.offset + ci),
+                ResolvedKey::Expr(expr, ..) => GistKey::Expr(std::rc::Rc::new(expr), rel.offset),
+            }
+        };
+        // For a nullable inner relation, a functional WHERE match may depend on
+        // NULL extension. Only ON can supply the probe in that case (§6.1).
+        let allow_where = !rel.nullable || matches!(key, GistKey::Column(_));
+        let Some((strategy, _)) = on
+            .into_iter()
+            .chain(where_filter.filter(|_| allow_where))
+            .find_map(|filter| {
+                if scalar {
+                    gist_scalar_sibling_match(filter, &key, sibling_columns)
+                } else {
+                    gist_sibling_match(filter, &key, sibling_columns)
+                }
+            })
+        else {
+            continue;
+        };
+        let name_key = idx.name.to_string();
+        candidates.push(storage_order_candidate(
+            ScanCandidateKind::Gist,
+            name_key.clone(),
+            Some(ScanBound::Gist(GistBound {
+                name_key,
+                comps: vec![GistComp {
+                    strategy,
+                    key,
+                    scalar_type: scalar.then(|| ty.scalar()),
+                    host_key: host_key_use(ty),
+                    host: None,
+                }],
+            })),
+            where_filter,
+        ));
     }
     for idx in &rel.table.indexes {
         if idx.kind != IndexKind::Gin
@@ -5159,8 +5243,8 @@ pub(crate) fn build_gin_multi_arm_bound(filter: &RExpr, rel: &ScopeRel) -> Optio
 /// value there is NULL (gist.md §5.2). The bound is then the per-column conjunction. A PARTIAL GiST
 /// index — a `CREATE INDEX … USING gist … WHERE`, or the backing index of a partial `EXCLUDE … WHERE`
 /// — holds only its qualifying rows, so it is a candidate only when the WHERE implies its predicate
-/// (gist.md §5.1, the indexes.md §9.1 prover). Each bound conjunct is a strict operator on this
-/// relation's column, so it rejects a NULL-extended row exactly as a partial B-tree bound's does.
+/// (gist.md §5.1, the indexes.md §9.1 prover). A strict probe on a column rejects NULL-extended
+/// rows. A functional key needs the additional outer-join guard below.
 pub(crate) fn build_gist_bound_for_index(
     filter: &RExpr,
     idx: &IndexDef,
@@ -5170,16 +5254,33 @@ pub(crate) fn build_gist_bound_for_index(
     if idx.kind != IndexKind::Gist {
         return None;
     }
-    if crate::executor::ddl::verify_opclass_deps(rel.table, idx).is_err() {
-        // A host opclass no longer the one that built the bounds: never read (§7 step 7c).
+    let table = rel.catalog_table();
+    let has_expr = !idx.all_columns();
+    // A constructor or COALESCE can turn a NULL-extended row into a match.
+    if has_expr && rel.nullable {
         return None;
     }
-    let columns = &rel.table.columns;
+    let mut resolved = if has_expr || idx.predicate.is_some() {
+        // Also checks stored function, time zone, result type and opclass dependencies.
+        let rindex = catalog.resolve_index(table, idx).ok()?;
+        if let Some(pred) = &rindex.predicate
+            && !filter_implies_predicate(filter, pred, rel.offset)
+        {
+            return None;
+        }
+        Some(rindex.keys.into_iter())
+    } else {
+        crate::executor::ddl::verify_opclass_deps(table, idx).ok()?;
+        None
+    };
+    let columns = &table.columns;
     let mut comps = Vec::with_capacity(idx.keys.len());
-    for (key, name) in idx.keys.iter().zip(idx.gist_key_names(columns)) {
-        let ci = key.as_column()?;
-        let col_global = rel.offset + ci;
-        let col_ty = &columns[ci].ty;
+    for (k, name) in idx.keys.iter().zip(idx.gist_key_names(columns)) {
+        let col_ty = k.gist_type(columns);
+        let key = match resolved.as_mut().and_then(Iterator::next) {
+            Some(ResolvedKey::Expr(expr, ..)) => GistKey::Expr(std::rc::Rc::new(expr), rel.offset),
+            _ => GistKey::Column(rel.offset + k.as_column()?),
+        };
         if let Type::Host(h) = col_ty
             && !h.gist_scalar()
         {
@@ -5189,41 +5290,34 @@ pub(crate) fn build_gist_bound_for_index(
                 return None;
             }
             let g = e.gist_named(name)?.clone();
-            let (_, sym) = gist_host_match(Some(filter), col_global, &g)?;
+            let (_, sym) = gist_host_match(Some(filter), &key, &g)?;
             let sym = sym.to_string();
             comps.push(GistComp {
                 strategy: crate::gist::GistStrategy::Host,
-                col_global,
+                key,
                 scalar_type: None,
                 host_key: None,
                 host: Some((g, sym)),
             });
         } else if col_ty.range_element().is_some() {
-            let (strategy, _) = gist_match(filter, col_global)?;
+            let (strategy, _) = gist_match(filter, &key)?;
             comps.push(GistComp {
                 strategy,
-                col_global,
+                key,
                 scalar_type: None,
                 host_key: None,
                 host: None,
             });
         } else if is_gist_scalar_type(col_ty) {
-            gist_scalar_match(filter, col_global)?;
+            gist_scalar_match(filter, &key)?;
             comps.push(GistComp {
                 strategy: crate::gist::GistStrategy::Equal,
-                col_global,
+                key,
                 scalar_type: Some(col_ty.scalar()),
                 host_key: host_key_use(col_ty),
                 host: None,
             });
         } else {
-            return None;
-        }
-    }
-    if idx.predicate.is_some() {
-        let rindex = catalog.resolve_index(rel.table, idx).ok()?;
-        let pred = rindex.predicate.as_ref()?;
-        if !filter_implies_predicate(filter, pred, rel.offset) {
             return None;
         }
     }
@@ -5233,7 +5327,7 @@ pub(crate) fn build_gist_bound_for_index(
     })
 }
 
-/// Find the first WHERE AND-chain conjunct that a GiST `range_ops` index on `col_global`
+/// Find the first WHERE AND-chain conjunct that a GiST `range_ops` index on `key`
 /// accelerates (spec/design/gist.md §5): `col && Q` (overlap) or `col @> Q` (contains), or either
 /// written with the column on the right through the operator's commutator (`Q && col`,
 /// `Q <@ col`). `Q @> col` is `col <@ Q`, which range_ops does not accelerate. `Q` must be a
@@ -5241,49 +5335,50 @@ pub(crate) fn build_gist_bound_for_index(
 /// slice (gist.md §5). Returns the descent strategy and a reference to the constant query operand —
 /// used at plan time (the strategy) and exec time (recover the operand from `plan.filter`), so the
 /// two agree on the same conjunct by construction.
-pub(crate) fn gist_match(
-    filter: &RExpr,
-    col_global: usize,
-) -> Option<(crate::gist::GistStrategy, &RExpr)> {
-    gist_match_operand(filter, col_global, rexpr_is_constant)
+pub(crate) fn gist_match<'a>(
+    filter: &'a RExpr,
+    key: &GistKey,
+) -> Option<(crate::gist::GistStrategy, &'a RExpr)> {
+    gist_match_operand(filter, key, rexpr_is_constant)
 }
 
 pub(crate) fn gist_sibling_match<'a>(
     filter: &'a RExpr,
-    col_global: usize,
+    key: &GistKey,
     sibling_columns: &[(usize, usize)],
 ) -> Option<(crate::gist::GistStrategy, &'a RExpr)> {
     gist_match_operand(
         filter,
-        col_global,
+        key,
         |q| matches!(q, RExpr::Column(i) if sibling_columns.iter().any(|(start, end)| *i >= *start && *i < *end)),
     )
 }
 
-fn gist_match_operand<F>(
-    filter: &RExpr,
-    col_global: usize,
+fn gist_match_operand<'a, F>(
+    filter: &'a RExpr,
+    key: &GistKey,
     query_ok: F,
-) -> Option<(crate::gist::GistStrategy, &RExpr)>
+) -> Option<(crate::gist::GistStrategy, &'a RExpr)>
 where
     F: Fn(&RExpr) -> bool + Copy,
 {
     match filter {
-        RExpr::And(l, r, _) => gist_match_operand(l, col_global, query_ok)
-            .or_else(|| gist_match_operand(r, col_global, query_ok)),
+        RExpr::And(l, r, _) => {
+            gist_match_operand(l, key, query_ok).or_else(|| gist_match_operand(r, key, query_ok))
+        }
         // `col OP Q` takes OP's strategy (&& or @>); `Q OP col` is `col OP' Q` for OP's commutator
         // OP' (catalog data: `Q && col` is `col && Q`, `Q <@ col` is `col @> Q` —
         // builtin-registration.md §3.3 item 6).
         RExpr::RangeOp { op, args, .. } if args.len() == 2 => {
             let sym = range_op_symbol(*op)?;
-            if is_column(&args[0], col_global)
+            if key.matches(&args[0])
                 && query_ok(&args[1])
                 && let Some(s) = gist_range_strategy(sym)
             {
                 return Some((s, &args[1]));
             }
             let c = commutator_symbol(sym)?;
-            if is_column(&args[1], col_global) && query_ok(&args[0]) {
+            if key.matches(&args[1]) && query_ok(&args[0]) {
                 return gist_range_strategy(c).map(|s| (s, &args[0]));
             }
             None
@@ -5312,52 +5407,52 @@ fn gin_array_strategy(symbol: &str) -> Option<GinStrategy> {
     }
 }
 
-/// Find the first WHERE AND-chain conjunct that a GiST scalar `=` opclass on `col_global`
+/// Find the first WHERE AND-chain conjunct that a GiST scalar `=` opclass on `key`
 /// accelerates (spec/design/gist.md §6): `col = Q` where `Q` is a **constant** (re-evaluable per
 /// scan, not per row). Equality is commutative — the column may be either operand. `<>` and the
 /// inequalities are not accelerated (a GiST `=` opclass has only the equal strategy). Returns the
 /// `Equal` strategy and a reference to the constant operand (recovered at exec from `plan.filter`,
 /// so plan and exec agree on the same conjunct by construction — the `gist_match` precedent).
-pub(crate) fn gist_scalar_match(
-    filter: &RExpr,
-    col_global: usize,
-) -> Option<(crate::gist::GistStrategy, &RExpr)> {
-    gist_scalar_match_operand(filter, col_global, rexpr_is_constant)
+pub(crate) fn gist_scalar_match<'a>(
+    filter: &'a RExpr,
+    key: &GistKey,
+) -> Option<(crate::gist::GistStrategy, &'a RExpr)> {
+    gist_scalar_match_operand(filter, key, rexpr_is_constant)
 }
 
 pub(crate) fn gist_scalar_sibling_match<'a>(
     filter: &'a RExpr,
-    col_global: usize,
+    key: &GistKey,
     sibling_columns: &[(usize, usize)],
 ) -> Option<(crate::gist::GistStrategy, &'a RExpr)> {
     gist_scalar_match_operand(
         filter,
-        col_global,
+        key,
         |q| matches!(q, RExpr::Column(i) if sibling_columns.iter().any(|(start, end)| *i >= *start && *i < *end)),
     )
 }
 
-fn gist_scalar_match_operand<F>(
-    filter: &RExpr,
-    col_global: usize,
+fn gist_scalar_match_operand<'a, F>(
+    filter: &'a RExpr,
+    key: &GistKey,
     query_ok: F,
-) -> Option<(crate::gist::GistStrategy, &RExpr)>
+) -> Option<(crate::gist::GistStrategy, &'a RExpr)>
 where
     F: Fn(&RExpr) -> bool + Copy,
 {
     use crate::gist::GistStrategy;
     match filter {
-        RExpr::And(l, r, _) => gist_scalar_match_operand(l, col_global, query_ok)
-            .or_else(|| gist_scalar_match_operand(r, col_global, query_ok)),
+        RExpr::And(l, r, _) => gist_scalar_match_operand(l, key, query_ok)
+            .or_else(|| gist_scalar_match_operand(r, key, query_ok)),
         RExpr::Compare {
             op: CmpOp::Eq,
             lhs,
             rhs,
             ..
         } => {
-            if is_column(lhs, col_global) && query_ok(rhs) {
+            if key.matches(lhs) && query_ok(rhs) {
                 Some((GistStrategy::Equal, rhs.as_ref()))
-            } else if is_column(rhs, col_global) && query_ok(lhs) {
+            } else if key.matches(rhs) && query_ok(lhs) {
                 Some((GistStrategy::Equal, lhs.as_ref()))
             } else {
                 None
@@ -5375,12 +5470,10 @@ pub(crate) fn gist_comp_operand<'a>(filter: &'a RExpr, comp: &GistComp) -> Optio
     match comp.strategy {
         crate::gist::GistStrategy::Host => {
             let (g, _) = comp.host.as_ref()?;
-            gist_host_match(Some(filter), comp.col_global, g).map(|(q, _)| q)
+            gist_host_match(Some(filter), &comp.key, g).map(|(q, _)| q)
         }
-        crate::gist::GistStrategy::Equal => {
-            gist_scalar_match(filter, comp.col_global).map(|(_, q)| q)
-        }
-        _ => gist_match(filter, comp.col_global).map(|(_, q)| q),
+        crate::gist::GistStrategy::Equal => gist_scalar_match(filter, &comp.key).map(|(_, q)| q),
+        _ => gist_match(filter, &comp.key).map(|(_, q)| q),
     }
 }
 
@@ -5785,8 +5878,7 @@ pub(crate) enum ResolvedKey {
 
 /// An index resolved for one statement's maintenance: the def's identity (name / unique / kind)
 /// plus its per-element [`ResolvedKey`]s. Owned (no borrow of the catalog) so the write paths can
-/// mutate stores while holding it. GIN/GiST indexes are always plain-column (this slice), so their
-/// entry builders read the ordinals back via [`ResolvedKey::Column`].
+/// mutate stores while holding it. GIN indexes always use column keys.
 pub(crate) struct ResolvedIndex {
     pub name: String,
     pub unique: bool,
@@ -5804,13 +5896,13 @@ pub(crate) struct ResolvedIndex {
 }
 
 impl ResolvedIndex {
-    /// The plain-column ordinals of a GIN/GiST index (always all columns, this slice).
+    /// The plain-column ordinals of a GIN index.
     fn column_ordinals(&self) -> Vec<usize> {
         self.keys
             .iter()
             .map(|k| match k {
                 ResolvedKey::Column(c) => *c,
-                ResolvedKey::Expr(..) => unreachable!("GIN/GiST index keys are plain columns"),
+                ResolvedKey::Expr(..) => unreachable!("GIN index keys are plain columns"),
             })
             .collect()
     }
@@ -5937,7 +6029,7 @@ pub(crate) fn index_row_qualifies(
 /// maintenance uniform (the UPDATE old-set/new-set diff handles a row entering/leaving/moving for
 /// free). `colls` (column-ordinal-indexed) selects each text key column's collated form (§2.12);
 /// a GIN term is always the `C` key (gin.md §4.2), so a GIN index never collates. `env` evaluates any expression key
-/// element or the partial predicate (B-tree only — GIN/GiST are plain-column, this slice).
+/// element or the partial predicate (B-tree and GiST).
 pub(crate) fn index_entry_keys(
     columns: &[Column],
     col_types: &[ColType],
@@ -5967,11 +6059,15 @@ pub(crate) fn index_entry_keys(
             row,
         )?,
         IndexKind::Gist => gist_entries(
-            columns,
-            &rindex.column_ordinals(),
+            rindex.keys.iter().map(|key| match key {
+                ResolvedKey::Column(ci) => Ok((&columns[*ci].ty, resident(&row[*ci])?)),
+                ResolvedKey::Expr(expr, ty, _) => {
+                    let value = expr.eval(row, env, &mut env.exec.session.scratch_meter())?;
+                    Ok((ty, Cow::Owned(value)))
+                }
+            }),
             &rindex.gist_ops,
             storage_key,
-            row,
         )?,
     })
 }
@@ -6010,7 +6106,12 @@ pub(crate) fn index_entry_keys_columns(
             vec![out]
         }
         IndexKind::Gin => gin_entries(columns, col_types, &cols, storage_key, row)?,
-        IndexKind::Gist => gist_entries(columns, &cols, gist_ops, storage_key, row)?,
+        IndexKind::Gist => gist_entries(
+            cols.iter()
+                .map(|&ci| Ok((&columns[ci].ty, resident(&row[ci])?))),
+            gist_ops,
+            storage_key,
+        )?,
     })
 }
 
@@ -6021,27 +6122,24 @@ pub(crate) fn index_entry_keys_columns(
 /// `WITH` column. A NULL in **any** indexed column produces NO entry (the §7 exclusion NULL rule —
 /// a row with a NULL excluded column never conflicts and is left out of the tree; the GIN NULL-skip
 /// precedent). The empty range is a real value and IS indexed.
-pub(crate) fn gist_entries(
-    columns: &[Column],
-    cols: &[usize],
+fn gist_entries<'a>(
+    components: impl Iterator<Item = Result<(&'a Type, Cow<'a, Value>)>>,
     gist_ops: &[crate::gist::GistOpclass],
     storage_key: &[u8],
-    row: &Row,
 ) -> Result<Vec<Vec<u8>>> {
-    // A spilled range (a `numrange` over huge decimals) may still be deferred — resolve it first.
-    let vals: Vec<Cow<'_, Value>> = cols
-        .iter()
-        .map(|&ci| resident(&row[ci]))
-        .collect::<Result<_>>()?;
+    // Evaluate in key order, stopping at the first NULL. Keep the range values alive
+    // until leaf_key_multi writes the borrowed bounds.
+    let mut vals = Vec::with_capacity(gist_ops.len());
     // Pre-encode scalar key bytes (and host leaf bounds) so the borrowed `GistLeafComp::Scalar(&[u8])`
     // outlives the build.
     let mut scalar_keys: Vec<Vec<u8>> = Vec::new();
-    for ((&ci, v), op) in cols.iter().zip(&vals).zip(gist_ops) {
-        let col = &columns[ci];
-        if matches!(**v, Value::Null) {
+    for (component, op) in components.zip(gist_ops) {
+        let (ty, value) = component?;
+        let v = value.as_ref();
+        if matches!(v, Value::Null) {
             return Ok(Vec::new()); // any NULL excluded column → row not indexed (NULL rule)
         }
-        if let Type::Host(h) = &col.ty
+        if let Type::Host(h) = ty
             && !h.gist_scalar()
         {
             // A host opclass: the row body's leaf key (host-types.md §7.1).
@@ -6063,7 +6161,7 @@ pub(crate) fn gist_entries(
                     .expect("a host GiST column holds a host value or NULL");
                 g.leaf_bound(body)
             } else {
-                let k = encode_key_value(col.ty.scalar(), v, None)
+                let k = encode_key_value(ty.scalar(), v, None)
                     .expect("an integer or bool key is infallible (no collation)");
                 g.leaf_bound(&k)
             };
@@ -6078,27 +6176,24 @@ pub(crate) fn gist_entries(
                 ));
             }
             scalar_keys.push(hb);
-            continue;
-        }
-        if col.ty.range_element().is_none() {
+        } else if ty.range_element().is_none() {
             // scalar `=` opclass: the value's order-preserving KEY bytes (gist.md §6). The column
             // is a FIXED-WIDTH keyable (the gate), so the key encoding is collation-free/infallible.
-            let k = encode_key_value(col.ty.scalar(), v, None)
+            let k = encode_key_value(ty.scalar(), v, None)
                 .expect("a fixed-width GiST scalar key is infallible (no collation)");
             scalar_keys.push(k);
         }
+        vals.push((ty, value));
     }
-    let mut comps: Vec<crate::gist::GistLeafComp> = Vec::with_capacity(cols.len());
+    let mut comps = Vec::with_capacity(vals.len());
     let mut next_scalar = 0usize;
-    for (&ci, v) in cols.iter().zip(&vals) {
-        let col = &columns[ci];
-        if matches!(&col.ty, Type::Host(h) if !h.gist_scalar()) {
+    for (ty, v) in &vals {
+        if matches!(ty, Type::Host(h) if !h.gist_scalar()) {
             comps.push(crate::gist::GistLeafComp::Host(&scalar_keys[next_scalar]));
             next_scalar += 1;
             continue;
         }
-        match col
-            .ty
+        match ty
             .range_element()
             .and_then(crate::range::RangeElem::of_type)
         {

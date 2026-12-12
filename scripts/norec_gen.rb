@@ -726,7 +726,7 @@ GIN_STATS_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index ddl.gin_
                    dml.insert_select query.select query.set_returning query.order_by query.where_eq
                    types.i32 types.i64 types.array func.array func.array_containment
                    func.array_quantified expr.arithmetic cast.operator].freeze
-GIST_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_index query.gist_scan dml.insert
+GIST_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_index ddl.gist_index_expr ddl.index_expr expr.arithmetic query.gist_scan dml.insert
               dml.insert_multi_row query.select query.order_by types.i32 types.range
               func.range_constructors func.range_operators].freeze
 EXCLUDE_BTREE_REQ = %w[ddl.create_table ddl.primary_key ddl.exclusion_constraint ddl.exclusion_btree
@@ -4218,6 +4218,19 @@ def gen_gist(seed)
   gpair.call("@> a mid singleton {3}=[3,4)", 3, 4)
   gpair.call("@> a small span [2,5)", 2, 5)
   gpair.call("@> a high span [50,60) (likely absent)", 50, 60)
+
+  # Probe the same constructed ranges before and after building a functional GiST.
+  # Ground truth comes from the endpoints, independent of either query plan.
+  spans = (1..300).map { |id| lo = rng.rand(0..200); [id, lo, lo + rng.rand(0..8)] }
+  point = rng.rand(0..200)
+  expected = spans.filter_map { |id, lo, hi| id.to_s if lo <= point && point < hi }
+  stmt(out, "CREATE TABLE spans (id i32 PRIMARY KEY, lo i32, hi i32)")
+  stmt(out, "INSERT INTO spans VALUES #{spans.map { |row| "(#{row.join(',')})" }.join(',')}")
+  probe = "SELECT id FROM spans WHERE int4range(lo,hi) @> int4range(#{point},#{point + 1}) ORDER BY id"
+  q(out, "I", probe, expected)
+  stmt(out, "CREATE INDEX span_expr ON spans USING gist (int4range(lo,hi))")
+  q(out, "I", probe, expected)
+  q(out, "I", probe.sub("lo,hi", "lo + 0,hi"), expected)
 
   out.join("\n") + "\n"
 end

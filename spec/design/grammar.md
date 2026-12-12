@@ -2655,8 +2655,8 @@ what was *written*, because an unordered access method rejects any written optio
 **The optional trailing `WHERE predicate`** makes the index **partial** — only rows whose
 predicate is TRUE are indexed ([indexes.md §9](indexes.md)). `WHERE` is recognized
 positionally after the closing `)` (it stays non-reserved — a column may be named `where`);
-the predicate is an ordinary boolean `expr` over the table's columns. B-tree only this
-slice (a `WHERE` on `USING gin`/`gist` is `0A000`).
+the predicate is an ordinary boolean `expr` over the table's columns. B-tree and GiST indexes accept
+a predicate. A `WHERE` on `USING gin` is `0A000`.
 
 **`UNIQUE` needs no lookahead of its own**: after `CREATE`, the next word being `UNIQUE`
 can only be this form (`CREATE TABLE`/`CREATE INDEX` are the only `CREATE` statements, and
@@ -2702,16 +2702,19 @@ PostgreSQL's `index_elem`). Each parser reads one element by peeking:
   a bare column reference (`(a)`, `((a))`), it **normalizes to a column key** — PG treats
   `(a)` as the column `a`.
 - an identifier **followed by `(`** → a **function-call** expression (`lower(email)`),
-  parsed by the ordinary function-call path; the element must then end (`,` or `)`) — a
-  trailing operator (`lower(x) + 1`) is a syntax error, so a general expression must be
-  parenthesized.
+  parsed by the ordinary function-call path. A trailing operator (`lower(x) + 1`) is a
+  syntax error, so a general expression must be parenthesized.
 - an identifier **not** followed by `(` → a **bare column** key (as before).
 
 A bare operator expression `a + b` is therefore a `42601` syntax error (the identifier `a`
 is a column key, and the following `+` is unexpected) — matching PostgreSQL, which requires
-`(a + b)`. `ASC` / `DESC` / `NULLS` / `COLLATE` after an element are likewise unexpected
-tokens (deferred narrowings; PostgreSQL accepts them). The `USING method` clause is
-recognized positionally after the table name (as for the plain-column form).
+`(a + b)`. A key may be followed by an operator class name and ordering options.
+Per-key `COLLATE` remains unsupported. The `USING method` clause is recognized
+positionally after the table name.
+
+B-tree and GiST accept expression keys. A [functional GiST key](gist.md) selects
+its operator class by the expression's result type and optional class name
+([host-types.md §7.3](host-types.md)). GIN requires column keys.
 
 **Where the errors fire.** The parser knows no catalog; CREATE INDEX's execution validates
 in PostgreSQL's order — table `42P01`, then each key element in list order (a column key:

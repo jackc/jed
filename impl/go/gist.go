@@ -98,7 +98,7 @@ func (d *indexDef) gistOps(columns []catColumn) []gistOpclass {
 	current := opclassDepsCurrent(columns, d)
 	ops := make([]gistOpclass, len(d.Keys))
 	for i, k := range d.Keys {
-		ops[i] = k.gistOpclass(columns[k.Col].Type)
+		ops[i] = k.gistOpclass(k.gistType(columns))
 		// A stale class still uses host framing. Keep the stored bounds opaque.
 		if !current && ops[i].host != nil {
 			ops[i].host = missingHostGist

@@ -3665,11 +3665,7 @@ func gistOpclassDeps(columns []catColumn, def *indexDef) []hostOpclassDep {
 	}
 	var deps []hostOpclassDep
 	for _, k := range def.Keys {
-		ci, ok := k.asColumn()
-		if !ok {
-			continue
-		}
-		ty := columns[ci].Type
+		ty := k.gistType(columns)
 		if !ty.hostPath() || ty.Host.gistScalar() || ty.Host.entry == nil {
 			continue
 		}
@@ -3738,6 +3734,9 @@ func hasIndexOpclass(kind indexKind, columns []catColumn, ci int, name string) b
 	if kind != indexGist || ci < 0 {
 		return false
 	}
-	h := columns[ci].Type.Host
-	return h != nil && columns[ci].Type.hostPath() && h.entry.gistNamed(name).usable()
+	return hasGistOpclass(columns[ci].Type, name)
+}
+
+func hasGistOpclass(ty dataType, name string) bool {
+	return ty.hostPath() && ty.Host.entry.gistNamed(name).usable()
 }

@@ -28,7 +28,9 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 89 # v89: a fixed-width slot for a decimal-class host column — a type directory entry's flags
+VERSION = 90 # v90: GiST expression keys use the v26 marker and text. After index_kind, each
+# expression contributes its result type, in key order. Host opclasses still use the v86 list.
+# v89: a fixed-width slot for a decimal-class host column — a type directory entry's flags
 # bit 7 marks a decimal-class host type naming decimal_io, whose typmod is numeric(p,s)'s packing
 # (p << 16 | s), and a table column declared with one stores in numeric(p,s)'s 2-, 4-, 8- or 16-byte
 # slot, exactly as numeric(p,s) does; bit 7 on another class or a preloaded entry, or such a use's
@@ -3123,6 +3125,17 @@ GIST_SCALAR_TABLE = {
   rows: [[1, 10], [2, 20], [3, 10], [4, 30], [5, 20], [6, 40], [7, 10], [8, 50], [9, nil]]
 }.freeze
 
+# Functional GiST (v90, gist.md §5.3). Only the two expressions carry result types.
+# The predicate follows both descriptors, excludes an invalid range and leaves enough
+# entries for a split. The three bounds use two different encodings on every page.
+GIST_EXPRESSION_TABLE = {
+  name: "t",
+  columns: [col("id", "i32", pk: true), col("lo", "i32"), col("hi", "i32")],
+  indexes: [{ name: "t_g", kind: "gist", predicate: "id > 1",
+              cols: [{ expr: "hi - lo", type: "i32" }, 0, { expr: "i32range ( lo , hi )", type: "i32range" }] }],
+  rows: [[1, 9, 1], [2, 10, 17], [3, 3, 5], [4, 1, 8], [5, 6, 8], [6, 11, 14]]
+}.freeze
+
 # An EXCLUDE constraint (v21 — spec/design/gist.md §7/§8, GX3): pins the per-table exclusion catalog
 # list (name + backing GiST index name + the (column, operator) element vector) AND a MULTI-COLUMN
 # GiST index whose leaf bound is a scalar `[min,max]` room component concatenated with a range during
@@ -3829,6 +3842,12 @@ MALFORMED_FIXTURES = [
   { file: "malformed_gist_shared_root.jed", page_size: 512,
     tables: [GIST_RANGE_TABLE.merge(indexes: %w[t_g1 t_g2].map { |name| { name: name, cols: [1], kind: "gist" } })],
     malformed: :gist_shared_root, reject: true },
+  # A valid scalar reference in the wrong place. Even an empty tree needs a bound codec.
+  { file: "malformed_gist_expression_type.jed", page_size: 256,
+    tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("s", "text")],
+               indexes: [{ name: "t_g", kind: "gist", cols: [{ expr: "lower ( s )", type: "text" }] }],
+               rows: [] }],
+    malformed: :catalog, reject: true },
   { file: "malformed_decimal_group.jed", page_size: 256, tables: [DECIMAL_TABLE],
     malformed: :decimal_group, reject: true },
   { file: "malformed_time_value.jed", page_size: 256, tables: [MALFORMED_TIME_TABLE],
@@ -4014,6 +4033,7 @@ FIXTURES = ([
   { file: "array_pk_table.jed", page_size: 256, tables: [ARRAY_PK_TABLE] },
   { file: "gist_range_table.jed", page_size: 256, tables: [GIST_RANGE_TABLE] },
   { file: "gist_scalar_table.jed", page_size: 256, tables: [GIST_SCALAR_TABLE] },
+  { file: "gist_expression_table.jed", page_size: 256, tables: [GIST_EXPRESSION_TABLE] },
   { file: "gist_exclude_table.jed", page_size: 256, tables: [GIST_EXCLUDE_TABLE] },
   { file: "exclude_followon_table.jed", page_size: 256, tables: [EXCLUDE_FOLLOWON_TABLE] },
   { file: "gist_followon_table.jed", page_size: 256, tables: [GIST_FOLLOWON_TABLE] },
@@ -4830,6 +4850,18 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
 
     # v13: index_kind byte (0 = btree, 1 = GIN); v20: 2 = GiST (gist.md §8).
     out << [{ "gin" => 1, "gist" => 2 }.fetch(ix[:kind], 0)].pack("C")
+    # v90: one result descriptor per GiST expression, skipping column keys.
+    if ix[:kind] == "gist"
+      ix[:cols].each do |key|
+        next unless key.is_a?(Hash)
+
+        if (elem = range_elem(key[:type]))
+          out << [17].pack("C") << scalar_ref(elem)
+        else
+          out << (key[:host] ? host_ref(key[:host].merge(typmod: nil)) : scalar_ref(key[:type]))
+        end
+      end
+    end
     out << ptr(index_roots[k]) if index_roots # v56: the roots live in the table state entry
     # v27: a partial index's predicate canonical text (u16 len + UTF-8) after index_kind.
     out << u16(ix[:predicate].bytesize) << ix[:predicate].b if ix[:predicate]
@@ -5683,6 +5715,16 @@ end
 # anything else by expr.rb.
 def expr_key_value(table, text, row)
   ast = StoredExpr.parse(text)
+  # The functional GiST golden uses the two-argument, bounded i32 range constructor.
+  if ast[0] == :call && ast[1] == "i32range" && ast[2].size == 2
+    args = ast[2].map { |a| StoredExpr.value_of(a, table[:columns], row) }
+    raise StoredExpr::Unsupported, "i32range bounds" unless args.all? { |t, v| t == "i32" && v }
+
+    lo, hi = args.map(&:last)
+    raise StoredExpr::EvalError.new("22000", "range bounds reversed") if hi < lo
+
+    return ["i32range", lo == hi ? :empty : rng(lo, hi)]
+  end
   hf = ast[0] == :call && HOST_FUNCTIONS[ast[1]]
   return StoredExpr.value_of(ast, table[:columns], row) unless hf
 
@@ -5921,9 +5963,7 @@ def index_opclass_deps(table, ix)
   return [] unless ix[:kind] == "gist"
 
   ix[:cols].filter_map do |ci|
-    next if ci.is_a?(Hash)
-
-    h = table[:columns][ci][:host]
+    h = gist_key_type(table, ci)[:host]
     next unless h && h[:gist]
 
     op = HOST_GIST_OPCLASSES[h[:name]] or raise "host type #{h[:name]} has no GiST opclass"
@@ -5931,10 +5971,13 @@ def index_opclass_deps(table, ix)
   end
 end
 
+def gist_key_type(table, key) = key.is_a?(Hash) ? key : table[:columns].fetch(key)
+
 def gist_opclasses_for(table, ix)
   ix[:cols].map do |ci|
-    ct = table[:columns][ci][:type]
-    if (h = table[:columns][ci][:host]) && h[:gist]
+    descriptor = gist_key_type(table, ci)
+    ct = descriptor[:type]
+    if (h = descriptor[:host]) && h[:gist]
       # A host type's registered opclass (v67, host-types.md §7): the host's leaf key and union over
       # opaque bound bytes, ordered by those bytes.
       op = HOST_GIST_OPCLASSES[h[:name]] or raise "host type #{h[:name]} has no GiST opclass"
@@ -5958,10 +6001,14 @@ def gist_comp_leaf(op, v)
   [k, k]
 end
 
-# A row's TUPLE leaf bound: one component per indexed column (callers skip a row with any NULL indexed
-# column — gist.md §4.1/§7). For a single-column index this is a one-element tuple.
-def gist_leaf_bound(ops, row, cols)
-  ops.each_with_index.map { |op, k| gist_comp_leaf(op, row[cols[k]]) }
+# One bound per key. Any NULL omits the row. The caller has tested the predicate first.
+def gist_leaf_bound(table, ix, ops, row)
+  ix[:cols].each_with_index.map do |key, i|
+    v = key.is_a?(Hash) ? expr_key_value(table, key[:expr], row).last : row[key]
+    return nil if v.nil?
+
+    gist_comp_leaf(ops[i], v)
+  end
 end
 
 # range_union (range.rs, strict = false) — the convex hull. `empty` contributes nothing; otherwise
@@ -6157,9 +6204,10 @@ def serialize_gist_index(table, ix, next_index, pages)
   ops = gist_opclasses_for(table, ix)
   entries = []
   table_entries(table).each do |storage_key, row|
-    next if ix[:cols].any? { |ci| row[ci].nil? } || !index_admits?(table, ix, row)
+    next unless index_admits?(table, ix, row)
 
-    entries << [gist_leaf_bound(ops, row, ix[:cols]), storage_key]
+    bound = gist_leaf_bound(table, ix, ops, row)
+    entries << [bound, storage_key] if bound
   end
   return [0, next_index] if entries.empty?
 
@@ -6174,9 +6222,10 @@ def gist_leaf_keys_sorted(table, ix)
   ops = gist_opclasses_for(table, ix)
   keys = []
   table_entries(table).each do |storage_key, row|
-    next if ix[:cols].any? { |ci| row[ci].nil? } || !index_admits?(table, ix, row)
+    next unless index_admits?(table, ix, row)
 
-    keys << (gist_encode_bound(ops, gist_leaf_bound(ops, row, ix[:cols])) + storage_key).b
+    bound = gist_leaf_bound(table, ix, ops, row)
+    keys << (gist_encode_bound(ops, bound) + storage_key).b if bound
   end
   keys.sort
 end
@@ -8562,6 +8611,28 @@ def decode_table_entry(buf, pos, state: true)
     raise "a constraint index must be unique (v50)" if (fb.getbyte(0) & 32) != 0 && (fb.getbyte(0) & 1).zero?
     kb, pos = take(buf, pos, 1) # v13: index_kind byte (0 = btree, 1 = GIN); v20: 2 = GiST
     raise "reserved index kind (only 0=btree, 1=gin, 2=gist defined — v20)" if kb.getbyte(0) > 2
+    exprs = cols.grep(Hash)
+    raise "a GIN index cannot have expression keys" if kb.getbyte(0) == 1 && !exprs.empty?
+    if kb.getbyte(0) == 2
+      raise "a GiST index cannot be unique" unless (fb.getbyte(0) & 1).zero?
+
+      # v90: use the stored result type even if the expression cannot be resolved.
+      exprs.each do |key|
+        case buf.getbyte(pos)
+        when 17
+          key[:type], pos = read_range_elem(buf, pos + 1)
+        when TYPE_REF_SCALAR
+          type, host, pos = read_plain_type_ref(buf, pos, "GiST expression result")
+          key[:type] = host ? host_class_type(host) : type
+          key[:host] = host if host
+          unless host&.fetch(:gist) || STORAGE_WIDTH[key[:type]] || bytes_n_width(key[:type])
+            raise "no GiST operator class for expression type #{type}"
+          end
+        else
+          raise "invalid GiST expression result type code #{buf.getbyte(pos)}"
+        end
+      end
+    end
     raise "a non-GiST, non-GIN index with host opclass dependencies (v86, v88)" if (fb.getbyte(0) & 64) != 0 && kb.getbyte(0).zero?
     has_predicate = (fb.getbyte(0) & 0b10) != 0
     # v45: a GiST index may be partial (the backing index of EXCLUDE … WHERE, gist.md §7.1).
@@ -8583,7 +8654,9 @@ def decode_table_entry(buf, pos, state: true)
     host_deps, pos = read_host_deps(buf, pos) if has_host_deps
     timezone_deps = nil
     if (fb.getbyte(0) & 8) != 0
-      raise "a non-btree index cannot have timezone dependencies" if kb.getbyte(0) != 0 && !(kb.getbyte(0) == 2 && has_predicate)
+      if kb.getbyte(0) != 0 && !(kb.getbyte(0) == 2 && (has_predicate || !exprs.empty?))
+        raise "timezone dependencies require a predicate or expression key"
+      end
       db, pos = take(buf, pos, 1)
       dc, pos = take(buf, pos, 2)
       dynamic, count = db.getbyte(0), dc.unpack1("n")
@@ -8695,6 +8768,11 @@ def decode_table_entry(buf, pos, state: true)
     exclusions << { name: ename, index: iname, elements: elements }
   end
   indexes.each do |ix|
+    if ix[:cols].any?(Hash)
+      raise "an exclusion index cannot have expression keys" if exclusions.any? { |ex| ex[:index] == ix[:name] }
+
+      next
+    end
     next unless ix[:kind] == "gist" && ix[:predicate].nil? && !ix[:host_deps].empty?
     next if exclusions.any? { |ex| ex[:index] == ix[:name] && ex[:elements].any? { |_, op| op.is_a?(Hash) } }
 
@@ -8931,7 +9009,7 @@ def decode_catalog(entries)
       next unless ix[:kind] == "gist"
 
       types_by_key = ix[:cols].filter_map do |ci|
-        host = t[:columns].fetch(ci)[:host]
+        host = gist_key_type(t, ci)[:host]
         host[:name] if host && host[:gist]
       end
       unless ix[:opclass_deps].map { |d| d[:type][:name] } == types_by_key

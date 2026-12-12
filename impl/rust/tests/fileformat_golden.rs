@@ -871,6 +871,30 @@ fn gist_scalar_table_db() -> Session {
     db
 }
 
+/// Two v90 expression keys with a plain key between them and a partial predicate.
+fn gist_expression_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(
+        &mut db,
+        "CREATE TABLE t (id i32 PRIMARY KEY, lo i32, hi i32)",
+    );
+    run(
+        &mut db,
+        "INSERT INTO t VALUES (1,9,1), (2,10,17), (3,3,5), (4,1,8), (5,6,8), (6,11,14)",
+    );
+    run(
+        &mut db,
+        "CREATE INDEX t_g ON t USING gist ((hi - lo), id, i32range(lo, hi)) WHERE id > 1",
+    );
+    db
+}
+
 /// An `EXCLUDE USING gist (room WITH =, during WITH &&)` constraint (GX3, v21 — spec/design/gist.md
 /// §7/§8): pins the per-table exclusion catalog list (name + backing index name + the
 /// `(column, operator)` element vector) AND the **multi-column** GiST node bytes (each leaf bound a
@@ -3367,6 +3391,7 @@ fn write_matches_goldens() {
         ("array_pk_table.jed", array_pk_table_db),
         ("gist_range_table.jed", gist_range_table_db),
         ("gist_scalar_table.jed", gist_scalar_table_db),
+        ("gist_expression_table.jed", gist_expression_table_db),
         ("gist_exclude_table.jed", gist_exclude_table_db),
         ("exclude_followon_table.jed", exclude_followon_table_db),
         ("gist_followon_table.jed", gist_followon_table_db),
@@ -3494,6 +3519,7 @@ fn read_goldens_reproduces_rows() {
         ("array_pk_table.jed", array_pk_table_db, "k"),
         ("gist_range_table.jed", gist_range_table_db, "t"),
         ("gist_scalar_table.jed", gist_scalar_table_db, "t"),
+        ("gist_expression_table.jed", gist_expression_table_db, "t"),
         ("gist_exclude_table.jed", gist_exclude_table_db, "booking"),
         ("exclude_followon_table.jed", exclude_followon_table_db, "t"),
         ("gist_followon_table.jed", gist_followon_table_db, "t"),

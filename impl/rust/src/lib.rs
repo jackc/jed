@@ -369,6 +369,7 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // on-disk R-tree (pages 5/6, format_version 20) + the maintained leaf store. The query-side
     // planner bound is query.gist_scan (spec/design/gist.md GX1).
     "ddl.gist_index",
+    "ddl.gist_index_expr",
     "ddl.gist_partial_index",
     "ddl.gist_multicolumn_index",
     // GiST scalar `=` opclass (the in-core btree_gist, spec/design/gist.md GX2): CREATE INDEX …

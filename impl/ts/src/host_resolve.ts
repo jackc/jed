@@ -29,6 +29,8 @@ import {
   type FloatConv,
   type FuncCallArgs,
   type RExpr,
+  type KeyMatch,
+  gistKeyMatches,
   type ResolvedType,
   resolveCoercedHostCall,
   resolveHostLiteralCall,
@@ -2495,34 +2497,34 @@ function gistRangeOperandSafe(e: RExpr): boolean {
   }
 }
 
-// gistHostMatch finds the first WHERE AND-chain conjunct a host GiST opclass on colGlobal
+// gistHostMatch finds the first WHERE AND-chain conjunct a host GiST opclass on key
 // accelerates (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type)
 // the opclass lists, with Q a constant; or `Q SYMBOL col` when the operator declares a commutator C
 // the opclass lists for Q's type, read as `col C Q` (builtin-registration.md §3.3 item 6). Returns
 // Q and the symbol the opclass serves.
 export function gistHostMatch(
   filter: RExpr | null,
-  colGlobal: number,
+  key: KeyMatch,
   g: HostGistEntry | null,
 ): { query: RExpr; symbol: string } | null {
   if (filter === null || g === null) return null;
   if (filter.kind === "and") {
     // Either sibling can run on a row omitted by the probe, including a NULL key.
     if (gistConjunctSafe(filter.rhs)) {
-      const match = gistHostMatch(filter.lhs, colGlobal, g);
+      const match = gistHostMatch(filter.lhs, key, g);
       if (match !== null) return match;
     }
-    return gistConjunctSafe(filter.lhs) ? gistHostMatch(filter.rhs, colGlobal, g) : null;
+    return gistConjunctSafe(filter.lhs) ? gistHostMatch(filter.rhs, key, g) : null;
   }
   // The type's own `=`, when the opclass lists it (builtin-registration.md §7 step 7d): a
-  // comparison of the bare column with a constant, which the comparison resolved to the type's.
+  // comparison of the indexed operand with a constant of its type.
   if (filter.kind === "compare" && filter.op === "eq" && g.listsEqual()) {
     const l = filter.lhs;
     const r = filter.rhs;
-    if (l.kind === "column" && l.index === colGlobal && rexprIsConstant(r)) {
+    if (gistKeyMatches(key, l) && rexprIsConstant(r)) {
       return { query: r, symbol: "=" };
     }
-    if (r.kind === "column" && r.index === colGlobal && rexprIsConstant(l)) {
+    if (gistKeyMatches(key, r) && rexprIsConstant(l)) {
       return { query: l, symbol: "=" };
     }
     return null;
@@ -2540,8 +2542,7 @@ export function gistHostMatch(
     const a = filter.args[0]!;
     const b = filter.args[1]!;
     if (
-      a.kind === "column" &&
-      a.index === colGlobal &&
+      gistKeyMatches(key, a) &&
       rexprIsConstant(b) &&
       g.accelerates(filter.name, filter.argTypes[1]!)
     ) {
@@ -2553,8 +2554,7 @@ export function gistHostMatch(
     if (
       o !== null &&
       o.commutator !== "" &&
-      b.kind === "column" &&
-      b.index === colGlobal &&
+      gistKeyMatches(key, b) &&
       rexprIsConstant(a) &&
       g.accelerates(o.commutator, filter.argTypes[0]!)
     ) {
@@ -2630,8 +2630,10 @@ export function opclassKnown(
     const t = columns[ci]!.type;
     return t.kind === "host" && t.entry !== null && t.entry.gin?.name === name;
   }
-  if (kind !== "gist" || ci < 0) return false;
-  const t = columns[ci]!.type;
+  return kind === "gist" && ci >= 0 && gistClassKnown(columns[ci]!.type, name);
+}
+
+export function gistClassKnown(t: Type, name: string): boolean {
   if (t.kind !== "host" || t.entry === null) return false;
   return t.entry.gistClass(name) !== null;
 }

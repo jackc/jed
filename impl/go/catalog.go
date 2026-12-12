@@ -386,17 +386,26 @@ type hostOpclassDep struct {
 // the table's columns) or an expression over the table's columns (`lower(email)`), carrying its
 // persisted canonical text and the re-parsed (unresolved) AST — the write/plan paths re-resolve it
 // against the table per statement, exactly as a CHECK is re-resolved. Go has no sum types: Expr ==
-// nil discriminates a column key (read Col) from an expression key (read Expr). Only a B-tree index
-// may carry an expression element.
+// nil discriminates a column key (read Col) from an expression key (read Expr). B-tree and GiST
+// indexes may carry expression keys.
 type indexKey struct {
 	GistName string // selected host opclass, restored from the per-key v86 dependency
 	Col      int
 	Expr     *indexKeyExpr
 }
 
+func (k indexKey) gistType(columns []catColumn) dataType {
+	if k.Expr != nil {
+		return *k.Expr.GistType
+	}
+	return columns[k.Col].Type
+}
+
 // indexKeyExpr is an index expression key's persisted text + parsed AST (modeled on
 // checkConstraint / defaultExprDef).
 type indexKeyExpr struct {
+	// GistType selects the bound codec without resolving the expression at open (v90).
+	GistType *dataType
 	ExprText string
 	Expr     exprNode
 	// Unparsed marks stored text this binary's parser rejects (spec/design/unparsable-definitions.md):
@@ -499,7 +508,7 @@ func canonicalKeyOrders(orders []keyOrder) []keyOrder {
 }
 
 // allColumns reports whether every key element is a plain column (no expression key) — the common
-// case, and the GIN/GiST invariant. Lets column-only code paths fast-check.
+// case, and the GIN invariant. Lets column-only code paths fast-check.
 func (d *indexDef) allColumns() bool {
 	for _, k := range d.Keys {
 		if k.Expr != nil {
@@ -510,8 +519,8 @@ func (d *indexDef) allColumns() bool {
 }
 
 // columnOrdinals returns the key elements' column ordinals if every element is a plain column, else
-// nil (the index has at least one expression key). The many column-only consumers — the GIN/GiST
-// entry builders, FK-target matching, introspection — use this; an expression key makes the index
+// nil (the index has at least one expression key). The many column-only consumers — the GIN
+// entry builder, FK-target matching, introspection — use this; an expression key makes the index
 // ineligible for those (an FK cannot target an expression index, etc.).
 func (d *indexDef) columnOrdinals() []int {
 	out := make([]int, 0, len(d.Keys))
@@ -523,16 +532,6 @@ func (d *indexDef) columnOrdinals() []int {
 		out = append(out, c)
 	}
 	return out
-}
-
-// firstColumn returns the column ordinal of the first key element, assuming a single-column index —
-// used by the GIN/GiST paths, which are always single-column plain-column indexes (this slice).
-func (d *indexDef) firstColumn() int {
-	c, ok := d.Keys[0].asColumn()
-	if !ok {
-		panic("GIN/GiST index key is a plain column")
-	}
-	return c
 }
 
 // viewDef is a view (spec/design/views.md §3): a named, persisted query, the fifth database-level

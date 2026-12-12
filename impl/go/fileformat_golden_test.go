@@ -455,6 +455,15 @@ func gistScalarTableDB(t *testing.T) *Session {
 	return db
 }
 
+// Two v90 expression keys with a plain key between them and a partial predicate.
+func gistExpressionTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, lo i32, hi i32)")
+	run(t, db, "INSERT INTO t VALUES (1,9,1), (2,10,17), (3,3,5), (4,1,8), (5,6,8), (6,11,14)")
+	run(t, db, "CREATE INDEX t_g ON t USING gist ((hi - lo), id, i32range(lo, hi)) WHERE id > 1")
+	return db
+}
+
 // gistExcludeTableDB has an EXCLUDE constraint (v21 — spec/design/gist.md §7/§8, GX3): pins the
 // per-table exclusion catalog list (name + backing index name + the (column, operator) element
 // vector) AND a MULTI-COLUMN GiST index whose leaf bound is a scalar [min,max] room component
@@ -1612,6 +1621,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"array_pk_table.jed", arrayPKTableDB},
 		{"gist_range_table.jed", gistRangeTableDB},
 		{"gist_scalar_table.jed", gistScalarTableDB},
+		{"gist_expression_table.jed", gistExpressionTableDB},
 		{"gist_exclude_table.jed", gistExcludeTableDB},
 		{"exclude_followon_table.jed", excludeFollowonTableDB},
 		{"gist_followon_table.jed", gistFollowonTableDB},
@@ -1726,6 +1736,7 @@ func TestReadGoldensReproducesRows(t *testing.T) {
 		{"array_pk_table.jed", arrayPKTableDB, "k"},
 		{"gist_range_table.jed", gistRangeTableDB, "t"},
 		{"gist_scalar_table.jed", gistScalarTableDB, "t"},
+		{"gist_expression_table.jed", gistExpressionTableDB, "t"},
 		{"gist_exclude_table.jed", gistExcludeTableDB, "booking"},
 		{"exclude_followon_table.jed", excludeFollowonTableDB, "t"},
 		{"gist_followon_table.jed", gistFollowonTableDB, "t"},

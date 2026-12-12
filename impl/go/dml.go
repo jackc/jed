@@ -29,9 +29,7 @@ type resolvedKey struct {
 }
 
 // resolvedIndex is an index resolved for one statement's maintenance: the def's identity (name /
-// unique / kind) plus its per-element resolvedKeys. Owned (no borrow of the catalog). GIN/GiST
-// indexes are always plain-column (this slice), so their entry builders read the ordinals back via
-// columnOrdinals.
+// unique / kind) plus its per-element resolvedKeys. Owned (no borrow of the catalog).
 type resolvedIndex struct {
 	GistOps []gistOpclass
 	Name    string
@@ -167,13 +165,12 @@ func (db *engine) insertTargetSignatureMatches(dbScope *string, want insertTarge
 		got.catGen == want.catGen && got.table == want.table
 }
 
-// columnOrdinals returns the plain-column ordinals of a GIN/GiST index (always all columns, this
-// slice); it panics on an expression key (a GIN/GiST expression key is structurally impossible).
+// columnOrdinals returns the ordinals of a GIN index, which requires column keys.
 func (r *resolvedIndex) columnOrdinals() []int {
 	out := make([]int, len(r.Keys))
 	for i, k := range r.Keys {
 		if k.Expr != nil {
-			panic("GIN/GiST index keys are plain columns")
+			panic("GIN index keys are plain columns")
 		}
 		out[i] = k.Col
 	}
@@ -322,7 +319,7 @@ func indexEntryKeys(columns []catColumn, colTypes []colType, colls []*compiledCo
 		return ginEntries(columns, colTypes, rindex.columnOrdinals(), storageKey, row)
 	}
 	if rindex.Kind == indexGist {
-		return gistEntries(columns, rindex.columnOrdinals(), rindex.GistOps, storageKey, row)
+		return gistEntries(columns, rindex, storageKey, row, env)
 	}
 	ek, err := indexEntryKey(colTypes, colls, rindex, storageKey, row, env)
 	if err != nil {
@@ -349,41 +346,50 @@ func indexEntryKeysColumns(columns []catColumn, colTypes []colType, colls []*com
 	return indexEntryKeys(columns, colTypes, colls, ri, storageKey, row, nil)
 }
 
-// gistEntries builds a GiST index's entry keys for one row (spec/design/gist.md §4.1): exactly one
-// leaf key, encodeRangeBody(bound) ‖ storage_key (the GIN term ‖ skey pattern), so all existing
-// index maintenance (insert/update/delete) reuses it unchanged. A NULL range value is not indexed;
-// the empty range is a real value and IS indexed. cols is the index's plain-column ordinals.
-func gistEntries(columns []catColumn, cols []int, ops []gistOpclass, storageKey []byte, row storedRow) ([][]byte, error) {
-	bound := make([]gistBound, len(cols))
-	for i, ci := range cols {
-		col := columns[ci]
-		v, err := residentValue(row[ci]) // a spilled range (a numrange over huge decimals) may be deferred
+// gistEntries builds one leaf key using the selected codec for each column or
+// expression (gist.md §5.3). The partial predicate has already passed.
+func gistEntries(columns []catColumn, index *resolvedIndex, storageKey []byte, row storedRow, env *evalEnv) ([][]byte, error) {
+	ops := index.GistOps
+	bound := make([]gistBound, len(index.Keys))
+	for i, key := range index.Keys {
+		var v Value
+		var err error
+		ty := key.Ty
+		if key.Expr == nil {
+			ty = columns[key.Col].Type
+			v, err = residentValue(row[key.Col])
+		} else {
+			v, err = key.Expr.eval(row, env, env.exec.session.scratchMeter())
+			if err == nil {
+				v, err = residentValue(v)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
 		if v.kind == ValNull {
 			return nil, nil // any NULL excluded column → row not indexed (the §7 NULL rule)
 		}
-		if col.Type.hostPath() && !col.Type.Host.gistScalar() {
+		if ty.hostPath() && !ty.Host.gistScalar() {
 			// A host opclass: the row body's LeafKey (host-types.md §7.1).
 			g := ops[i].host
 			if !g.usable() {
-				return nil, missingGistErr(col.Type.Host)
+				return nil, missingGistErr(ty.Host)
 			}
-			hb := g.leafBound(hostGistBody(col.Type, v))
+			hb := g.leafBound(hostGistBody(ty, v))
 			if len(hb) > maxHostGistBound {
 				return nil, newError(ProgramLimitExceeded, fmt.Sprintf("index row size %d exceeds maximum %d for index", len(hb), maxHostGistBound))
 			}
 			bound[i] = gistBound{host: g, hb: hb}
 			continue
 		}
-		if col.Type.IsRange() {
+		if ty.IsRange() {
 			bound[i] = gistBound{rng: v.rangeVal()}
 			continue
 		}
 		// scalar `=` opclass: the value's order-preserving KEY bytes (gist.md §6). The column is a
 		// FIXED-WIDTH keyable (the gate), so the key encoding is collation-free and infallible.
-		k, err := encodeKeyValue(col.Type.ScalarTy(), v, nil)
+		k, err := encodeKeyValue(ty.ScalarTy(), v, nil)
 		if err != nil {
 			panic("a fixed-width GiST scalar key is infallible (no collation)")
 		}

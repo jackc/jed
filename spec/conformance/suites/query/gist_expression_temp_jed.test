@@ -1,0 +1,24 @@
+# skip: disk — a temporary table does not survive the per-record reopen.
+# Functional GiST indexes in the temporary table namespace (gist.md §4.2, §5.3).
+# requires: ddl.create_table, ddl.primary_key, ddl.temp_table, ddl.index_expr, ddl.gist_index, ddl.gist_index_expr, ddl.reindex, ddl.gist_scalar_index, query.gist_scalar_scan, dml.insert_select, dml.update, query.where_eq, query.set_returning, query.select, query.order_by, types.i32, expr.arithmetic
+
+statement ok
+CREATE TEMP TABLE offsets (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO offsets SELECT i, i FROM generate_series(1,300) s(i)
+
+statement ok
+CREATE INDEX offsets_g ON offsets USING gist ((v + 5))
+
+statement ok
+UPDATE offsets SET v = 1 WHERE v + 5 = 15
+
+statement ok
+REINDEX TABLE offsets
+
+query I nosort
+SELECT id FROM offsets WHERE v + 5 = 6 ORDER BY id
+----
+1
+10

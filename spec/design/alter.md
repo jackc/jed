@@ -361,7 +361,9 @@ its own validation and before any row is rewritten, so a later action's error (a
 `42703`) is reported first and a row-level `USING` error never is. PostgreSQL re-creates the index
 under the new type at that point. Apply the same admission rules to every surviving expression
 key and partial predicate before the rewrite. Each must still be immutable (`42P17`), and each
-expression key must still be key-encodable. As at `CREATE INDEX`, jed reports `0A000` for an ordered key
+ordered expression key must still be key-encodable. A GiST expression must keep its
+recorded result type, or the statement fails with `0A000` ([gist.md §5.3](gist.md)).
+As at `CREATE INDEX`, jed reports `0A000` for an ordered key
 of type `json`, where PostgreSQL reports `42704` for the missing operator class.
 
 A column a **view** references cannot change type: `0A000` (*cannot alter type of a column used by

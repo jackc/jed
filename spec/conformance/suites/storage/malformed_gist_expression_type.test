@@ -1,0 +1,5 @@
+# A well-formed type reference for an unsupported GiST expression result (format.md v90).
+# Even with no rows and no tree pages to decode, the catalog must fail to open.
+# requires: harness.fixture_open, harness.fixture_open_error
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_gist_expression_type.jed error XX001

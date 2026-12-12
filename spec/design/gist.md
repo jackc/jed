@@ -20,6 +20,7 @@
 ```sql
 -- GX1/GX2: the index as an acceleration structure
 CREATE INDEX [name] ON table USING gist (col)
+CREATE INDEX [name] ON table USING gist (int4range(lo, hi), (k + 1))
 
 -- GX3: the exclusion constraint, backed by a GiST index
 CREATE TABLE t (
@@ -412,6 +413,37 @@ descent is costed as any GiST descent (§9).
 (the booking shape, EXPLAIN, the backing index of an exclusion, a partial multi-column index, the
 32-column limit).
 
+### 5.3 Functional GiST indexes
+
+A GiST key may be a function call or parenthesized expression, with an optional host
+opclass name. Resolve and validate it like a B-tree expression ([indexes.md §2](indexes.md)),
+including immutability and stored dependencies, then apply the **GiST column** type and
+operator-class gates to its result. This covers range, scalar and host bounds, mixed with
+plain keys or other expressions. Ordering options and UNIQUE still fail with `0A000`.
+GIN and exclusion constraints still require column keys.
+
+Build and maintain entries using the B-tree expression evaluation rules, testing a partial
+predicate before evaluating the keys in order. Stop at the first NULL and omit the entry (§5.2).
+Match a query operand by resolved expression identity in its table's scope, as for B-tree keys. Apply
+the same GiST strategies, residual rechecks, operator safety and all-keys rule as for
+columns. A candidate on the nullable side of an outer join must preserve NULL-extended
+rows. An expression may turn a NULL input into a non-NULL value, so skip functional
+indexes on the nullable side for a WHERE probe. An ON probe can still use them (§6.1).
+
+For a range constructor match the subtype and each argument, including the bounds flags.
+For an ordinary concrete host call require the same registration, effective strictness,
+operator, signature and input collation. Compare their arguments recursively. Generic
+bindings and calls with rewritten argument lists do not match. For other nodes use
+the B-tree structural matcher. Keep the comparison against the original catalog columns
+even under a FROM alias list.
+
+Persist the result type with each GiST expression (format v90). This lets the storage layer
+decode bounds without resolving SQL or invoking an unavailable function. On re-resolution,
+including ALTER TYPE and REINDEX, reject a different result type before changing data
+(`0A000`, recreate the index). A named class stays tied to its key per
+[host-types.md §7.3](host-types.md). Unavailable or stale dependencies follow the same
+read, maintenance, integrity and rebuild rules as column keys and partial predicates.
+
 ## 6. Scalar `=` opclasses — the in-core `btree_gist` equivalent (GX2) ✅ LANDED
 
 A GiST opclass over a **keyable scalar** whose bounding key is `[min, max]` over that type's
@@ -475,7 +507,9 @@ the complete ON and WHERE predicates. NULL, empty-overlap, empty-containment fal
 encoding behave exactly as for a constant query **per outer row**. A LEFT join NULL-extends a miss or
 empty bound. The always-recheck posture covers lossy candidates unchanged.
 
-The query node must itself be the earlier column: expressions, a column from the indexed relation,
+The indexed key may be an expression (§5.3), including a range constructed from two
+columns. A probe of a nullable relation's functional index must match in ON to preserve
+the NULL-extended row. The query node must itself be the earlier column: expressions, a column from the indexed relation,
 later siblings, and correlated outers do not qualify. A multi-column GiST index (§5.2) is not a sibling
 bound. PK and ordered-B-tree sibling bounds win first; GiST then precedes GIN. A usable
 sibling GiST bound overrides an ordinary once-materialized constant bound. Because candidates are in
@@ -644,6 +678,12 @@ index always has `index_flags` bit0 (`unique`) clear (§1). The node/record fram
 index tree's; only the entry *key bytes* differ (a bounding key, §4). Golden: `gist_range_table.jed`
 (`rust == go == ts == ruby`, the §8 cross-core round-trip).
 
+**Functional GiST (v90)** keeps kind 2, the v26 expression text and ordinary GiST pages.
+After the kind, each expression contributes one scalar or range type descriptor. The
+`gist_expression_table.jed` fixture mixes both with a column and a predicate. The
+`gist` NoREC relation compares a constructed-range probe before indexing, after indexing
+and with a different expression that computes the same range.
+
 **GX2 — no further bump.** The scalar `=` opclass (§6) reuses v20's GiST page types `5`/`6` and the
 `index_kind = 2` discriminator unchanged; only the *content* of a bound differs (a `[min, max]`
 key-blob pair instead of a range body), and which flavor a node holds is determined by the **indexed
@@ -691,6 +731,9 @@ corpus directives when GX1 lands.
   (deterministic linear split + least-enlargement penalty vs. PG's quadratic heuristics) and is
   insertion-order-sensitive but cross-core byte-identical. Which rows match / which writes are
   rejected is identical to PG. A plan/cost/bytes divergence, never a result divergence.
+- **Result type changes.** PostgreSQL can re-create an expression index under a new
+  result type during ALTER TYPE. jed requires explicit recreation (`0A000`) to avoid
+  interpreting old bounds with a new codec or silently switching an operator class.
 - **`btree_gist` is in-core**, not an extension (§6) — jed owns its surface, so a scalar `=`
   column in a GiST exclusion needs no `CREATE EXTENSION`.
 - **No system-catalog surface** — PG exposes GiST via `pg_am`/`pg_index`/`pg_constraint`; jed has
@@ -708,19 +751,10 @@ Each is its own vertical slice with a NoREC/oracle obligation ([conformance.md �
   §6). `text` additionally needs the column collation threaded into the key encoding (the ordered
   index's `key_collation_ctx` precedent), so its sort-key bound matches the collated probe. Each is
   its own small slice; the codec already length-prefixes the bound, so no node-format change.
-- **General-expression** WITH operands (`EXCLUDE USING gist ((lower(name)) WITH =)`). Landed so far:
-  the `WHERE (predicate)` partial form (§7.1), `EXCLUDE USING btree` (§7.2), `ALTER TABLE … ADD
-  CONSTRAINT … EXCLUDE`, partial GiST indexes serving reads (§5.1), multi-column GiST serving reads
-  (§5.2), and GiST/EXCLUDE on temporary tables (§4.2). This one needs GiST **expression keys** first
-  (`CREATE INDEX … USING gist ((expr))` is `0A000` today), and those need a decision: a column's opclass
-  is chosen from its type (`opclass_for`), which the snapshot needs to interpret persisted bounds
-  even when no expression resolver is available. Options include
-  (a) persist each GiST key's resolved type in the index entry (a format change), so a load needs no
-  resolver; (b) resolve with a builtins-only resolver at load (a host function in the key then fails
-  the open); (c) build expression-keyed trees lazily at the engine level on first use. Beyond that:
-  the exclusion entry stores a column ordinal per element (a format change to name a key position),
-  the `23P01` `Detail` must render an expression key, `RENAME`/`DROP COLUMN` must track expression
-  dependencies, and the Ruby golden must evaluate the expression.
+- **General-expression** WITH operands. Functional indexes (§5.3) supply the bounds, but an
+  exclusion entry still stores a column ordinal per element. Supporting an expression would
+  require a key position, expression-aware `23P01` detail and dependency tracking for the
+  constraint when a referenced column is renamed or dropped.
 - **Multi-column GiST, the rest** — a read that leaves a key column unconstrained (§5.2) needs a
   NULL component in the leaf bound, so a row with a NULL key column is indexed as PostgreSQL indexes
   it (a format change); a multi-column index-nested-loop sibling bound (§6.1).

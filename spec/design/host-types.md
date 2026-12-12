@@ -1066,7 +1066,8 @@ host's obligation, which inet_ops meets (a union is a common prefix).
 ### 7.2 Reads
 
 A conjunct `col SYMBOL q` of a `WHERE` (an AND-chain conjunct, as for range_ops) is a **host GiST
-bound** when `col` is a bare column of a GiST index key whose selected opclass lists
+bound** when `col` matches a GiST column or expression key ([gist.md §5.3](gist.md))
+whose selected opclass lists
 `(SYMBOL, right_type)`, the conjunct resolved to that host operator with `col` as its left operand
 uncast, and `q` is a constant or parameter as [gin.md §6](gin.md) defines one. The operator
 invoked by the query must be **strict and non-volatile**, including when a commutator supplies
@@ -1109,7 +1110,7 @@ for the host routines (§10). The estimator gives a host GiST bound the `matchin
 CREATE INDEX ON hosts USING gist (addr inet_ops)
 ```
 
-Each GiST column key selects its type's default when the name is omitted, or the registered
+Each GiST key uses its column or expression result type to select the default when the name is omitted, or the registered
 class of that name. This includes the backing keys of `EXCLUDE USING gist (col class WITH op)`,
 where the selected class must list the operator (§7.2). An unknown name, including a built-in
 opclass name, is `42704`. For `gin` only the type's single registered class (§7.4) is accepted.

@@ -17,6 +17,7 @@ import {
   type Database,
   EngineError,
   Environment,
+  hostIntValue,
   type HostGistOpclassSpec,
   openDatabase,
 } from "../src/lib.ts";
@@ -319,6 +320,123 @@ test("a named class is pinned by key position across builds, reopen and REINDEX"
     assert.deepEqual([r.findings, r.skipped], [[], []]);
   } finally {
     db.close();
+  }
+});
+
+// The table itself never uses band. Its expression descriptors and dependencies must
+// suffice to open and inspect the file even with no registrations.
+test("functional GiST keys pin their function, result type and named class", () => {
+  const registry = (fn: number, op: number): Environment => {
+    const b = bandEnv("band_ops").toBuilder();
+    if (op) b.registerNamedGistOpclass("band", equalityClass(op));
+    if (fn)
+      b.registerFunction({
+        name: "bucket",
+        componentId: BAND_COMPONENT,
+        semanticVersion: fn,
+        volatility: "immutable",
+        argTypes: ["i64"],
+        result: "band",
+        kernel: (_ctx, args) => hostIntValue("band", intOf(args[0]!) + BigInt(fn)),
+      });
+    return b.build();
+  };
+  const path = createFile("gist_expr.jed", registry(1, 1), [
+    "CREATE TABLE t (id i64 PRIMARY KEY, v i64)",
+    "INSERT INTO t SELECT i, i FROM generate_series(1,300) s(i)",
+    "CREATE INDEX projected ON t USING gist (bucket(v) band_eq, v)",
+  ]);
+  const sql = "SELECT id FROM t WHERE bucket(v) = '14'::band AND v = 12";
+  const insert = "INSERT INTO t VALUES (301, 15)";
+  let db = openFile(path, Environment.builder().build());
+  try {
+    assert.deepEqual(ints(db, "SELECT count(*) FROM t"), [300n]);
+    assert.ok(
+      db.integrityCheck("main", { level: "full" }).skipped.some((s) => s.object === "projected"),
+    );
+    wantCode(db, insert, "XX002");
+  } finally {
+    db.close();
+  }
+  for (const [fn, op, code] of [
+    [0, 1, "42883"],
+    [1, 0, "42704"],
+  ] as const) {
+    db = openFile(path, registry(fn, op));
+    try {
+      wantCode(db, insert, op ? "42883" : "XX002");
+      wantCode(db, "REINDEX INDEX projected", code);
+    } finally {
+      db.close();
+    }
+  }
+  for (const env of [registry(2, 1), registry(1, 2)]) {
+    db = openFile(path, env);
+    try {
+      assert.doesNotMatch(plan(db, sql), /GiST/);
+      wantCode(db, insert, "XX002");
+    } finally {
+      db.close();
+    }
+  }
+  db = openFile(path, registry(2, 2));
+  try {
+    wantOK(db, "REINDEX INDEX projected");
+    wantOK(db, insert);
+  } finally {
+    db.close();
+  }
+  db = openFile(path, registry(2, 2));
+  try {
+    assert.match(plan(db, sql), /GiST bound: using projected/);
+    assert.deepEqual(ints(db, sql), [12n]);
+    const report = db.integrityCheck("main", { level: "full" });
+    assert.deepEqual([report.skipped, report.findings], [[], []]);
+  } finally {
+    db.close();
+  }
+});
+
+test("a scalar GiST expression detects a changed host type even without a host class", () => {
+  const registry = (version: number, changedResult = false) =>
+    Environment.builder()
+      .registerType({
+        name: "slot",
+        version,
+        componentId: BAND_COMPONENT,
+        class: "int64",
+        input: (s: string) => BigInt(s),
+        output: (v: bigint) => v.toString(),
+      })
+      .registerFunction({
+        name: "as_slot",
+        componentId: BAND_COMPONENT,
+        volatility: "immutable",
+        argTypes: ["i64"],
+        result: changedResult ? "i64" : "slot",
+        kernel: (_ctx, args) => (changedResult ? args[0]! : hostIntValue("slot", intOf(args[0]!))),
+      })
+      .build();
+  const path = createFile("gist_expr_scalar.jed", registry(1), [
+    "CREATE TABLE t (id i64 PRIMARY KEY)",
+    "INSERT INTO t SELECT i FROM generate_series(1,300) s(i)",
+    "CREATE INDEX projected ON t USING gist (as_slot(id))",
+  ]);
+  for (const [version, changed, code] of [
+    [2, false, "XX002"],
+    [2, true, "XX002"],
+    [1, true, "0A000"],
+  ] as const) {
+    const db = openFile(path, registry(version, changed));
+    try {
+      const sql = "SELECT id FROM t WHERE as_slot(id) = " + (changed ? "14" : "'14'::slot");
+      assert.doesNotMatch(plan(db, sql), /GiST/);
+      assert.deepEqual(ints(db, sql), [14n]);
+      wantCode(db, "INSERT INTO t VALUES (301)", code);
+      wantCode(db, "REINDEX INDEX projected", code);
+    } finally {
+      db.close();
+    }
   }
 });
 

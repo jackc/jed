@@ -516,6 +516,15 @@ function gistScalarTableDB(): Engine {
   return db;
 }
 
+// Two v90 expression keys with a plain key between them and a partial predicate.
+function gistExpressionTableDB(): Engine {
+  const db = goldenDb();
+  run(db, "CREATE TABLE t (id i32 PRIMARY KEY, lo i32, hi i32)");
+  run(db, "INSERT INTO t VALUES (1,9,1), (2,10,17), (3,3,5), (4,1,8), (5,6,8), (6,11,14)");
+  run(db, "CREATE INDEX t_g ON t USING gist ((hi - lo), id, i32range(lo, hi)) WHERE id > 1");
+  return db;
+}
+
 // gistExcludeTableDB has an EXCLUDE constraint (v21 — spec/design/gist.md §7/§8, GX3): pins the
 // per-table exclusion catalog list (name + backing index name + the (column, operator) element
 // vector) AND a MULTI-COLUMN GiST index whose leaf bound is a scalar [min,max] room component
@@ -1933,6 +1942,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "array_pk_table.jed", build: arrayPkTableDB },
     { name: "gist_range_table.jed", build: gistRangeTableDB },
     { name: "gist_scalar_table.jed", build: gistScalarTableDB },
+    { name: "gist_expression_table.jed", build: gistExpressionTableDB },
     { name: "gist_exclude_table.jed", build: gistExcludeTableDB },
     { name: "exclude_followon_table.jed", build: excludeFollowonTableDB },
     { name: "gist_followon_table.jed", build: gistFollowonTableDB },
@@ -2043,6 +2053,7 @@ test("read goldens reproduces rows", () => {
     { name: "array_pk_table.jed", build: arrayPkTableDB, table: "k" },
     { name: "gist_range_table.jed", build: gistRangeTableDB, table: "t" },
     { name: "gist_scalar_table.jed", build: gistScalarTableDB, table: "t" },
+    { name: "gist_expression_table.jed", build: gistExpressionTableDB, table: "t" },
     { name: "gist_exclude_table.jed", build: gistExcludeTableDB, table: "booking" },
     { name: "exclude_followon_table.jed", build: excludeFollowonTableDB, table: "t" },
     { name: "gist_followon_table.jed", build: gistFollowonTableDB, table: "t" },

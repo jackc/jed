@@ -2516,9 +2516,9 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 				var q *rExpr
 				var ok bool
 				if comp.strategy == gistEqual {
-					_, q, ok = gistScalarSiblingMatch(filter, comp.colGlobal, siblingColumns)
+					_, q, ok = gistScalarSiblingMatch(filter, comp.key, siblingColumns)
 				} else {
-					_, q, ok = gistSiblingMatch(filter, comp.colGlobal, siblingColumns)
+					_, q, ok = gistSiblingMatch(filter, comp.key, siblingColumns)
 				}
 				if ok {
 					queries[0] = q

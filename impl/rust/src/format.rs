@@ -305,7 +305,8 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // (decimal_typmod) marks a decimal-class host type naming decimal_io, whose typmod is numeric(p,s)'s
 // packing; a table column of it declared (p,s) with p ≤ 38 stores in numeric(p,s)'s 2/4/8/16-byte
 // slot (spec/fileformat/format.md v89; builtin-registration.md §7 step 7f).
-pub(crate) const FORMAT_VERSION: u16 = 89;
+// v90: GiST expressions record the result type used by each component bound.
+pub(crate) const FORMAT_VERSION: u16 = 90;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -3884,6 +3885,15 @@ impl Engine {
                 }
             }
             erase_loaded_columns(&snap, &mut table)?;
+            for idx in &mut table.indexes {
+                for key in &mut idx.keys {
+                    if let IndexKey::Expr(e) = key
+                        && let Some(ty) = &mut e.gist_type
+                    {
+                        ld.bind_data_type(ty);
+                    }
+                }
+            }
             // The table's roots and row count are its state entry's (format.md *Table state
             // entry*).
             let st = tree_cat
@@ -6031,6 +6041,20 @@ fn table_entry_bytes(table: &Table, w: DirWriter<'_>) -> Vec<u8> {
         );
         // v13: index_kind byte (0 = ordered B-tree, 1 = GIN — spec/design/gin.md §7).
         out.push(idx.kind as u8);
+        // v90: a descriptor per GiST expression in key order, before the predicate.
+        if idx.kind == IndexKind::Gist {
+            for key in &idx.keys {
+                if matches!(key, IndexKey::Expr(_)) {
+                    match key.gist_type(&table.columns) {
+                        Type::Range(elem) => {
+                            out.push(17);
+                            push_range_element_type(&mut out, w, elem);
+                        }
+                        ty => w.type_ref(&mut out, ty, (None, None, None)),
+                    }
+                }
+            }
+        }
         // v27: a partial index's predicate canonical text (u16 len + UTF-8), after index_kind —
         // only when bit1 is set (indexes.md §9, format.md).
         if let Some(p) = &idx.predicate {
@@ -8796,10 +8820,7 @@ fn validate_loaded_references(snap: &Snapshot) -> Result<()> {
                 IndexKind::Gist => {
                     let mut deps = idx.opclass_deps.iter();
                     for key in &idx.keys {
-                        let IndexKey::Column(c) = key else {
-                            return Err(corrupt("a non-btree index cannot have an expression key"));
-                        };
-                        let ty = &t.columns[*c].ty;
+                        let ty = key.gist_type(&t.columns);
                         if let Type::Host(h) = ty
                             && h.layout.gist
                             && deps.next().and_then(|d| d.ty.host_name()) != Some(h.name.as_str())
@@ -8810,7 +8831,7 @@ fn validate_loaded_references(snap: &Snapshot) -> Result<()> {
                         }
                         if !ty.is_range()
                             && !crate::executor::is_gist_scalar_type(ty)
-                            && !ty.is_host()
+                            && !matches!(ty, Type::Host(h) if h.layout.gist)
                         {
                             return Err(corrupt(&format!(
                                 "GiST index {} column has no operator class",
@@ -8859,10 +8880,13 @@ fn validate_loaded_references(snap: &Snapshot) -> Result<()> {
                 )));
             }
         }
-        // v87: a whole GiST index records host functions only for the host operators of the
-        // exclusion it backs.
+        // A whole, column-only GiST index records host functions only for its exclusion.
         for idx in &t.indexes {
-            if idx.kind != IndexKind::Gist || idx.predicate.is_some() || idx.host_deps.is_empty() {
+            if idx.kind != IndexKind::Gist
+                || idx.predicate.is_some()
+                || idx.host_deps.is_empty()
+                || idx.keys.iter().any(|k| matches!(k, IndexKey::Expr(_)))
+            {
                 continue;
             }
             if !t
@@ -9783,6 +9807,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
                 keys.push(IndexKey::Expr(IndexKeyExpr {
                     expr_text: text,
                     expr,
+                    gist_type: None,
                     unparsed,
                 }));
             } else {
@@ -9815,10 +9840,30 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
         if iflags & 0b100_0000 != 0 && !matches!(kind, IndexKind::Gist | IndexKind::Gin) {
             return Err(corrupt("a non-GiST index with host opclass dependencies"));
         }
-        // A GIN/GiST index is single-column plain (this slice): an expression key on either is
-        // structurally impossible in a valid file.
-        if kind != IndexKind::Btree && !keys.iter().all(|k| matches!(k, IndexKey::Column(_))) {
-            return Err(corrupt("a non-btree index cannot have an expression key"));
+        let has_expr = keys.iter().any(|k| matches!(k, IndexKey::Expr(_)));
+        if kind == IndexKind::Gin && has_expr {
+            return Err(corrupt("a GIN index cannot have an expression key"));
+        }
+        if kind == IndexKind::Gist {
+            if iflags & 1 != 0 {
+                return Err(corrupt("a GiST index cannot be unique"));
+            }
+            for key in &mut keys {
+                let IndexKey::Expr(e) = key else { continue };
+                e.gist_type = Some(Box::new(match read_u8(buf, pos)? {
+                    17 => Type::Range(Box::new(read_range_element_type(buf, pos, ld)?)),
+                    TYPE_REF_SCALAR => {
+                        let (ty, tm) = ld.read_type(buf, pos)?;
+                        if tm != (None, None, None)
+                            || matches!(&ty, Type::Host(h) if h.typmod.is_some())
+                        {
+                            return Err(corrupt("unexpected GiST expression type modifier"));
+                        }
+                        ty
+                    }
+                    _ => return Err(corrupt("invalid GiST expression result type")),
+                }));
+            }
         }
         let has_predicate = iflags & 0b10 != 0;
         // A partial index is B-tree (indexes.md §9) or GiST (v45 for a partial exclusion's backing
@@ -9834,6 +9879,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
             Some(IndexKeyExpr {
                 expr_text: text,
                 expr,
+                gist_type: None,
                 unparsed,
             })
         } else {
@@ -9855,7 +9901,8 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Resu
         };
         let mut timezone_deps = TimeZoneDeps::default();
         if iflags & 8 != 0 {
-            if kind != IndexKind::Btree && !(kind == IndexKind::Gist && has_predicate) {
+            if kind != IndexKind::Btree && !(kind == IndexKind::Gist && (has_predicate || has_expr))
+            {
                 return Err(corrupt(
                     "a non-btree index cannot have timezone dependencies",
                 ));

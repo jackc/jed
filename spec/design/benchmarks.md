@@ -32,6 +32,10 @@ and deletes the original row. Each mutation includes commit. Setup, copying,
 closing, process startup and the final verification of reopened copies are
 outside the samples. Three warmups precede eleven samples.
 
+Set `JED_GIST_WORKLOAD=bench/corpus/gist_expression.toml` to repeat the same mutations
+and lookups with a functional key `(v + 1)`. Each probe and verification query uses
+the corresponding shifted value. Both workloads have the same expected row IDs.
+
 The driver checks query results on every iteration, compares both final file hashes
 across cores and reads all four commit manifest counts. Raw samples and medians go
 to `bench/results/gist-<stamp>` or `JED_GIST_RESULTS`. To compare older cores,

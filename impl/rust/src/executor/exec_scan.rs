@@ -2445,7 +2445,7 @@ impl Engine {
                 }
                 Some(ScanBound::Gist(gb)) => {
                     let queries = if inl {
-                        // A sibling bound is single-column (gist.md §6.1).
+                        // A sibling bound has one column or expression key (gist.md §6.1).
                         let comp = &gb.comps[0];
                         vec![
                             inl_filters
@@ -2453,13 +2453,11 @@ impl Engine {
                                 .copied()
                                 .chain(plan.filter.get())
                                 .find_map(|f| match comp.strategy {
-                                    crate::gist::GistStrategy::Equal => gist_scalar_sibling_match(
-                                        f,
-                                        comp.col_global,
-                                        &sibling_columns,
-                                    )
-                                    .map(|(_, q)| q),
-                                    _ => gist_sibling_match(f, comp.col_global, &sibling_columns)
+                                    crate::gist::GistStrategy::Equal => {
+                                        gist_scalar_sibling_match(f, &comp.key, &sibling_columns)
+                                            .map(|(_, q)| q)
+                                    }
+                                    _ => gist_sibling_match(f, &comp.key, &sibling_columns)
                                         .map(|(_, q)| q),
                                 }),
                         ]

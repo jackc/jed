@@ -44,23 +44,35 @@ fn band_floor(v: i64) -> i64 {
 /// `band ~= i64` (floor(v / 10) = q) and its GiST opclass `name` at `op_component`/`op_version`
 /// ("" and 0: the type's own identity).
 fn band_env(name: &str, op_component: &str, op_version: u32) -> Environment {
+    versioned_band_env(name, op_component, op_version, 1)
+}
+
+fn versioned_band_env(
+    name: &str,
+    op_component: &str,
+    op_version: u32,
+    type_version: u32,
+) -> Environment {
     let key = |k: &[u8]| -> i64 {
         let mut b = [0u8; 8];
         b.copy_from_slice(&k[..8]);
         (u64::from_be_bytes(b) ^ (1 << 63)) as i64
     };
     Environment::builder()
-        .register_type(HostType::new_int(
-            "band",
-            BAND_COMPONENT,
-            HostIntClass::Int64,
-            |s: &str| {
-                s.parse::<i64>().map_err(|_| {
-                    jed::EngineError::new(jed::SqlState::InvalidTextRepresentation, "bad band")
-                })
-            },
-            |v: i64| v.to_string(),
-        ))
+        .register_type(
+            HostType::new_int(
+                "band",
+                BAND_COMPONENT,
+                HostIntClass::Int64,
+                |s: &str| {
+                    s.parse::<i64>().map_err(|_| {
+                        jed::EngineError::new(jed::SqlState::InvalidTextRepresentation, "bad band")
+                    })
+                },
+                |v: i64| v.to_string(),
+            )
+            .with_version(type_version),
+        )
         .unwrap()
         .register_function(
             HostFunction::new(
@@ -257,6 +269,90 @@ fn named_class_reopen_and_reindex() {
     );
     want_host_code(&mut db, "REINDEX INDEX ex", "42809");
     want_host_code(&mut db, "ALTER TABLE e ALTER COLUMN n TYPE i64", "42809");
+    drop(db);
+    remove_db(&path);
+}
+
+#[test]
+fn gist_expression_reopen() {
+    // No column names the result type. A file can open and retain its original
+    // bounds even without the extension, or with a new projection or class.
+    let path = tmp("gist_expression.jed");
+    let env = |function_version: u32, class_version, type_version| {
+        versioned_band_env("band_ops", "", 1, type_version)
+            .to_builder()
+            .register_named_gist_opclass("band", equality_class("eq_ops", class_version))
+            .unwrap()
+            .register_function(
+                HostFunction::new(
+                    "project_band",
+                    vec!["i64"],
+                    "band",
+                    Box::new(move |_, args: &[Value]| {
+                        Ok(Value::host_int(
+                            "band",
+                            int_of(&args[0]) + i64::from(function_version),
+                        ))
+                    }),
+                )
+                .volatility(Volatility::Immutable)
+                .component_id(BAND_COMPONENT)
+                .semantic_version(function_version),
+            )
+            .unwrap()
+            .build()
+    };
+    create_file(
+        &path,
+        env(1, 1, 1),
+        &[
+            "CREATE TABLE b (id i64 PRIMARY KEY)",
+            "INSERT INTO b SELECT i FROM generate_series(1,300) s(i)",
+            "CREATE INDEX projected ON b USING gist (project_band(id) eq_ops)",
+        ],
+    );
+    let sql = "SELECT id FROM b WHERE project_band(id) = '12'::band";
+    let mut db = open_file(&path, Environment::builder().build());
+    assert_eq!(ints(&mut db, "SELECT id FROM b WHERE id=11"), [11]);
+    want_host_code(&mut db, "REINDEX INDEX projected", "42883");
+    assert!(
+        full_check(&db)
+            .skipped
+            .iter()
+            .any(|s| s.object == "projected")
+    );
+    drop(db);
+
+    let mut db = open_file(&path, env(1, 1, 2));
+    want_host_code(&mut db, "REINDEX INDEX projected", "XX002");
+    want_host_code(&mut db, "INSERT INTO b VALUES (301)", "XX002");
+    drop(db);
+
+    let mut db = open_file(&path, env(1, 1, 1));
+    assert!(band_plan(&mut db, sql).contains("using projected"));
+    assert_eq!(ints(&mut db, sql), [11]);
+    drop(db);
+
+    for config in [env(1, 2, 1), env(2, 1, 1)] {
+        let mut db = open_file(&path, config);
+        assert!(!band_plan(&mut db, sql).contains("using projected"));
+        want_host_code(&mut db, "INSERT INTO b VALUES (301)", "XX002");
+        assert!(
+            full_check(&db)
+                .skipped
+                .iter()
+                .any(|s| s.object == "projected")
+        );
+    }
+    let mut db = open_file(&path, env(2, 2, 1));
+    want_host_ok(&mut db, "REINDEX INDEX projected");
+    drop(db);
+    let mut db = open_file(&path, env(2, 2, 1));
+    assert!(band_plan(&mut db, sql).contains("using projected"));
+    assert_eq!(ints(&mut db, sql), [10]);
+    want_host_ok(&mut db, "INSERT INTO b VALUES (301)");
+    let report = full_check(&db);
+    assert!(report.ok() && report.skipped.is_empty());
     drop(db);
     remove_db(&path);
 }

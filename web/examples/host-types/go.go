@@ -58,6 +58,7 @@ func main() {
 	// inet_ops is the default. Select the equality class explicitly for gateway.
 	mustExec(db, "CREATE INDEX route_net ON route USING gist (net inet_ops)")
 	mustExec(db, "CREATE INDEX route_gateway ON route USING gist (gateway gateway_eq_ops)")
+	mustExec(db, "CREATE INDEX route_prefix ON route USING gist (masklen(net))")
 
 	// Longest-prefix match: the routes whose network contains the address, most specific first.
 	// `net >>= $1` is a host operator; the index bounds the scan.

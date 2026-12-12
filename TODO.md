@@ -189,10 +189,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] Incremental GiST insertion, deletion and update with immutable paths ([gist.md §4.1](spec/design/gist.md)).
   - [x] Reuse unchanged GiST roots and pages across commits ([gist.md §4.1](spec/design/gist.md)).
   - [x] Demand-paged GiST reads, including exclusion probes. See [gist.md §4.1](spec/design/gist.md).
-  - [ ] _follow-on, needs a decision:_ general-expression `WITH` operands. Blocked on GiST
-    expression keys, whose opclass must be known to decode a paged index,
-    where no expression resolver exists: persist the key type (format change), resolve with builtins
-    only, or build expression-keyed trees lazily (gist.md §11).
+  - [x] Functional GiST indexes over immutable expressions, including host results and named
+    classes ([gist.md §5.3](spec/design/gist.md), format v90).
+  - [ ] _follow-on:_ general-expression `WITH` operands. Exclusions still store per-column ordinals
+    and report conflicting column values ([gist.md §11](spec/design/gist.md)).
   - [ ] _follow-on, needs a decision:_ KNN `ORDER BY col <-> const [LIMIT n]`. PostgreSQL core has
     `<->` only for geometric types; adopting `btree_gist`'s scalar distance operators into jed's core
     surface is the call to make before the ordered-descent slice (gist.md §11).

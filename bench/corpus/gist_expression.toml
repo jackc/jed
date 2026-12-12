@@ -1,0 +1,18 @@
+# Same rows and edits as gist.toml, indexing an expression over v.
+warmup = 3
+samples = 11
+setup = [
+  "CREATE TABLE points (id i32 PRIMARY KEY, v i32)",
+  "INSERT INTO points SELECT i, i FROM generate_series(1, 2000) AS s(i)",
+  "CREATE INDEX points_v ON points USING gist ((v + 1))",
+  "CREATE TABLE notes (id i32 PRIMARY KEY)"
+]
+probe = "SELECT id FROM points WHERE v + 1 = 1001"
+unrelated = "INSERT INTO notes VALUES (7)"
+edit = "UPDATE points SET v = 2001 WHERE id = 2000"
+check = "SELECT id FROM notes WHERE id = 7 AND (SELECT id FROM points WHERE v + 1 = 2002) = 2000"
+# A second copy of the compact image. Insert a duplicate value out of
+# order, reopen and remove its original row by primary key.
+insert = "INSERT INTO points VALUES (2001, 1000)"
+delete = "DELETE FROM points WHERE id = 1000"
+answer = "1000,7,2001"
