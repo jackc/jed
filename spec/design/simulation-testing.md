@@ -639,6 +639,11 @@ the writer still has a mix of private and committed nodes. The driver fails a ru
 `gist_count_mismatch` query returns a row or rejects its test input with `22P02`.
 Regression traces also probe pinned readers across edits, collapse roots, split them again
 and restore compacted and page-identical backups.
+[The service backup trace for functional GiST](../conformance/sim/regress/gist-service-backups.sim)
+keeps a reader open on a page client across two newer commits. The client makes a
+page-identical backup after the first commit and a compacted backup after the second.
+A probe using a named class must return the original keys for that reader and each
+commit's own keys after restore.
 
 In an image-checked regression, `# gist_reuse: index_name all 83 ...` compares
 the named tree across consecutive process-crash images of main. The independent

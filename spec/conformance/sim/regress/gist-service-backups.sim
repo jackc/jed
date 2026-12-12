@@ -1,0 +1,43 @@
+# The client reads an old functional GiST while backing up the latest version.
+# Give each backup a distinct answer so losing either copy fails a restore probe.
+# format: simulation
+# profile: service
+# seed: 71
+# page_size: 1024
+# cache_bytes: 2048
+# processes: service
+# clock: 1700000000000000
+open w1 write p0
+on w1 CREATE TABLE items (id i32 PRIMARY KEY, v i32)
+on w1 INSERT INTO items SELECT i, i FROM generate_series(1,300) s(i)
+on w1 CREATE INDEX projected ON items USING gist (band64(v) band_eq_ops)
+commit w1
+reopen
+spawn p1
+open r1 read p1
+on r1 SELECT 1 AS gist_count_mismatch WHERE coalesce((SELECT string_agg(id::text,',' ORDER BY id) FROM items WHERE band64(v)='#12'::band64),'') <> '12'
+open w2 write p0
+on w2 DELETE FROM items WHERE id=12
+on w2 UPDATE items SET v=12 WHERE id IN (100,101)
+commit w2
+backup page_identical p1
+open w3 write p0
+on w3 UPDATE items SET v=12 WHERE id=102
+commit w3
+backup compacted p1
+on r1 SELECT 1 AS gist_count_mismatch WHERE coalesce((SELECT string_agg(id::text,',' ORDER BY id) FROM items WHERE band64(v)='#12'::band64),'') <> '12'
+open r2 read p1
+on r2 SELECT 1 AS gist_count_mismatch WHERE coalesce((SELECT string_agg(id::text,',' ORDER BY id) FROM items WHERE band64(v)='#12'::band64),'') <> '100,101,102'
+close r2
+close r1
+check
+restore 2
+open r3 read p0
+on r3 SELECT 1 AS gist_count_mismatch WHERE coalesce((SELECT string_agg(id::text,',' ORDER BY id) FROM items WHERE band64(v)='#12'::band64),'') <> '100,101'
+close r3
+check
+restore 1
+open r4 read p0
+on r4 SELECT 1 AS gist_count_mismatch WHERE coalesce((SELECT string_agg(id::text,',' ORDER BY id) FROM items WHERE band64(v)='#12'::band64),'') <> '100,101,102'
+close r4
+check

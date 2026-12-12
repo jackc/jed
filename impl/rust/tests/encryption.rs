@@ -700,6 +700,100 @@ fn sealed_handle(path: &Path, credential: Option<Credential>) -> Database {
     .unwrap()
 }
 
+/// Only the expression uses band64. Both rewrites must preserve the original
+/// named class's opaque bounds without passing them to its replacement.
+#[test]
+fn gist_rekey_stale_named_class() {
+    use jed::hostext::layouts;
+    use std::sync::Arc;
+
+    let env = |version| {
+        let op = jed::HostGistOpclass {
+            name: "copy_ops".into(),
+            version,
+            operators: vec![jed::HostGistOperator {
+                symbol: "=".into(),
+                right: "band64".into(),
+            }],
+            union: Some(Arc::new(move |_, _| {
+                assert_eq!(version, 1, "replacement class saw stored bounds");
+                vec![0]
+            })),
+            consistent: Some(Arc::new(|_, _, _| true)),
+            ..Default::default()
+        };
+        layouts::register(Environment::builder())
+            .unwrap()
+            .component(layouts::COMPONENT_ID, |b| {
+                b.register_named_gist_opclass("band64", op)
+            })
+            .unwrap()
+            .build()
+    };
+    let path = tmp("enc_gist_rekey.jed");
+    let original = OpenOptions {
+        environment: env(1),
+        skip_fsync: true,
+        ..Default::default()
+    };
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: PAGE,
+            open: original.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    exec(&db, "CREATE TABLE items (id i32 PRIMARY KEY, v i32)");
+    exec(
+        &db,
+        "INSERT INTO items SELECT i,i FROM generate_series(1,300) s(i)",
+    );
+    exec(
+        &db,
+        "CREATE INDEX projected ON items USING gist (band64(v) copy_ops)",
+    );
+    db.close().unwrap();
+
+    let db = Database::open_with_options(
+        &path,
+        OpenOptions {
+            environment: env(2),
+            skip_fsync: true,
+            scratch_encryption: jed::ScratchEncryption::On,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.compact("main").unwrap();
+    db.rekey("main", Some(Credential::Key(KEY)), Argon2Params::default())
+        .unwrap();
+    db.close().unwrap();
+
+    let db = Database::open_with_options(
+        &path,
+        OpenOptions {
+            credential: Some(Credential::Key(KEY)),
+            ..original
+        },
+    )
+    .unwrap();
+    let probe = "SELECT id FROM items WHERE band64(v)='#12'::band64 ORDER BY id";
+    assert!(
+        rows(&db, &format!("EXPLAIN {probe}"))
+            .iter()
+            .flatten()
+            .any(|v| v.render().contains("GiST bound: using projected"))
+    );
+    assert_eq!(rows(&db, probe), [[Value::Int(12)]]);
+    exec(&db, "INSERT INTO items VALUES (301,12)");
+    assert_eq!(rows(&db, probe), [[Value::Int(12)], [Value::Int(301)]]);
+    let report = db.integrity_check("main", &Default::default()).unwrap();
+    assert!(report.ok() && report.skipped.is_empty());
+    db.close().unwrap();
+}
+
 /// Rotating the data key, encrypting a plaintext file and decrypting an encrypted one
 /// (encryption.md §5): every tree rebuilt under the target layout, the rows unchanged.
 #[test]

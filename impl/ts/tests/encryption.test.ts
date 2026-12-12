@@ -35,6 +35,7 @@ import type { Engine } from "../src/executor.ts";
 import { setSpillDirForTest, tempSpills } from "../src/tooling.ts";
 import { insecureSeededKeyEntropy } from "../src/environment.ts";
 import { EngineError } from "../src/errors.ts";
+import { LAYOUTS_COMPONENT_ID, registerLayouts } from "../src/hostext/layouts.ts";
 import {
   attachFile,
   attachMemory,
@@ -686,6 +687,52 @@ function sealedHandle(path: string, credential?: Credential, pageSize = PAGE): D
 function keyPage(path: string): Uint8Array {
   return new Uint8Array(readFileSync(path)).slice(2 * PAGE, 3 * PAGE);
 }
+
+// Only the expression uses band64. Both rewrites must preserve the original
+// named class's opaque bounds without passing them to its replacement.
+test("compaction and rekey preserve a functional GiST under a stale named class", () => {
+  const env = (version: number) =>
+    registerLayouts(Environment.builder())
+      .component(LAYOUTS_COMPONENT_ID, (b) =>
+        b.registerNamedGistOpclass("band64", {
+          name: "copy_ops",
+          version,
+          operators: [{ symbol: "=", right: "band64" }],
+          union: () => {
+            assert.equal(version, 1, "replacement class saw stored bounds");
+            return Uint8Array.of(0);
+          },
+          consistent: () => true,
+        }),
+      )
+      .build();
+  const path = tmp("enc_gist_rekey.jed");
+  const original = { environment: env(1), skipFsync: true };
+  let db = createDatabase(path, { ...original, pageSize: PAGE });
+  exec(db, "CREATE TABLE items (id i32 PRIMARY KEY, v i32)");
+  exec(db, "INSERT INTO items SELECT i,i FROM generate_series(1,300) s(i)");
+  exec(db, "CREATE INDEX projected ON items USING gist (band64(v) copy_ops)");
+  db.close();
+
+  db = openDatabase(path, { environment: env(2), skipFsync: true, scratchEncryption: "on" });
+  db.compact("main");
+  db.rekey("main", KEY);
+  db.close();
+
+  db = openDatabase(path, { ...original, credential: KEY });
+  const probe = "SELECT id FROM items WHERE band64(v)='#12'::band64 ORDER BY id";
+  assert.ok(
+    rows(db, `EXPLAIN ${probe}`)
+      .flat()
+      .some((v) => v.kind === "text" && v.text.includes("GiST bound: using projected")),
+  );
+  assert.deepEqual(rows(db, probe), [[{ kind: "int", int: 12n }]]);
+  exec(db, "INSERT INTO items VALUES (301,12)");
+  assert.deepEqual(rows(db, probe), [[{ kind: "int", int: 12n }], [{ kind: "int", int: 301n }]]);
+  const report = db.integrityCheck("main", { level: "full" });
+  assert.deepEqual([report.findings, report.skipped], [[], []]);
+  db.close();
+});
 
 // Rotating the data key, encrypting a plaintext file and decrypting an encrypted one (encrypted.md
 // §12): every tree rebuilt under the target layout, the rows unchanged.
