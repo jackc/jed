@@ -2827,7 +2827,9 @@ not in the statement's syntax tree. The full design is [json.md §6.4](json.md):
 **`MAX_JSON_DEPTH = 256`** is enforced where documents are produced. The text parser and every
 constructor that nests values in a new container raise `54001`. A stored `jsonb` body deeper than
 the limit is `XX001` (a crafted file, like §7b's catalog check). The jsonpath compiler counts its
-own nesting against the same 256 (`54001`). A deterministic cross-core constant (§8), pinned by
+own nesting against the same 256 (`54001`). The decoder applies that check to stored path text
+as a structural guard, without evaluation charges, reporting corruption as `XX001`.
+A deterministic cross-core constant (§8), pinned by
 [../conformance/suites/resource/json_depth_limit.test](../conformance/suites/resource/json_depth_limit.test)
 (gated by `resource.json_depth_limit`; jed-specific, **not** oracle-checked).
 

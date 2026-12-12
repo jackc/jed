@@ -3238,6 +3238,12 @@ test("json, jsonb and jsonpath are preloaded types", () => {
     "XX001",
     "jsonpath: non-UTF-8",
   );
+  for (const body of ["$[", "$" + " + 1".repeat(257)]) {
+    assert.equal(
+      stateOf(() => storedHostValue(jpe, new TextEncoder().encode(body))),
+      "XX001",
+    );
+  }
   // jsonb has no scalar member either: its values stay inline (kind "jsonb"), held and stored as the
   // jsonb class's tree through that class's carrier, and it is comparable by its entry's rule.
   const jbe = JSONB_HOST;

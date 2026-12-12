@@ -114,6 +114,7 @@ import {
   compile as jsonPathCompile,
   render as jsonPathRender,
   sessionInput as jsonPathSessionInput,
+  validateStoredJsonPath,
 } from "./jsonpath.ts";
 export function widthBucketNumeric(
   op: Decimal,
@@ -1670,6 +1671,7 @@ setJsonHooks(
   jsonbOut,
   (s: string): string => jsonPathRender(jsonPathCompile(s, undefined)),
   jsonPathSessionInput,
+  validateStoredJsonPath,
 );
 
 // floatTextHasNonzeroDigit reports whether a finite float literal's mantissa (the text before any

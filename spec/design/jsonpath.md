@@ -45,12 +45,14 @@ program and run per row, never re-parsed per row.
   The on-disk codec is the **canonical text** of the parsed path (`jsonpath_out`'s output), the
   bytes of its layout class `varbytes` exactly as a `json` value's (PG stores a binary jsonpath; jed
   stores the normalized text — exactly as regex keeps its pattern; a path is small). A value is held
-  and stored as that text and is not compiled when read: every evaluation compiles its path and
+  and stored as that text. Every evaluation compiles its path and
   charges for it (§7), as it does for a path from a literal or a runtime cast. Every producer yields
   canonical text — the literal and the runtime cast through `jsonpath_in`, and a value from the host
   (a bind parameter or a host function's result), which is read through `jsonpath_in` before it is
-  used or stored (`42601` for a malformed one). The decoder checks a stored text's UTF-8 as it
-  does a `text` value's (`XX001`) and nothing more. A `jsonpath` is **not keyable** (`0A000` as a
+  used or stored (`42601` for a malformed one). After validating UTF-8, the decoder parses
+  the stored text once to check syntax and the 256-level nesting limit (§8). A malformed or
+  over-depth body is `XX001`. This structural check discards the program and preserves the
+  stored bytes. Evaluation still compiles under the session's casing table. A `jsonpath` is **not keyable** (`0A000` as a
   primary-key, unique or index key, like `float`/`json`) and **not comparable** (`42883`; PG ships
   no btree opclass for it): no `=`, `ORDER BY`, `GROUP BY`, `DISTINCT` or set-operation
   de-duplication over it — only whole-value `IS [NOT] NULL`. Its statistics are a `json` column's

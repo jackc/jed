@@ -39,6 +39,7 @@ import {
   type EngineCodec,
   engineCodecNamed,
   hostCodecError,
+  validateStoredJsonPath,
   type InlineValueKind,
   type ClockLiteral,
   type ZoneInput,
@@ -2313,6 +2314,7 @@ export function storedHostValue(e: HostTypeEntry, body: Uint8Array): Value {
   } catch {
     throw engineError("data_corrupted", `non-UTF-8 ${e.name} value`);
   }
+  if (e.valueKind === "jsonpath") validateStoredJsonPath(text);
   return { kind: e.valueKind, text } as Value;
 }
 

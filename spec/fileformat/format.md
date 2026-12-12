@@ -265,7 +265,8 @@ type `jsonpath` — declared directly, through a domain, by `CREATE TABLE AS`, a
 values, where through v74 a column was `0A000` and the others held only `NULL`. A `jsonpath` value
 is the path's **canonical text** (`jsonpath_out`'s output), stored by its class `varbytes` exactly as
 a `json` value is (`0x00` present ‖ `u16` byte length ‖ UTF-8; the leaf-only tag `0x05` inline; the
-large-value overflow + LZ4 path); a non-UTF-8 text is `XX001`. It is not keyable, so it is never a
+large-value overflow + LZ4 path). A non-UTF-8, malformed or over-depth stored path is `XX001`
+([../design/jsonpath.md](../design/jsonpath.md) §1). It is not keyable, so it is never a
 key column, a key image, a GIN term or a statistics distribution. No other byte changes: a file with
 no `jsonpath` value is byte-identical to v74 apart from the version byte and the meta CRC, and the
 new `jsonpath_table` golden pins a `jsonpath` column, a `jsonpath[]` column and a composite field of

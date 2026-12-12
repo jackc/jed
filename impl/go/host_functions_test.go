@@ -2970,6 +2970,11 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	if _, err := storedHostValue(jpe, "\xff"); err == nil || err.(*EngineError).Message != "non-UTF-8 jsonpath value" {
 		t.Fatalf("jsonpath: a non-UTF-8 stored body: %v", err)
 	}
+	for _, body := range []string{"$[", "$" + strings.Repeat(" + 1", 257)} {
+		if _, err := storedHostValue(jpe, body); err == nil || err.(*EngineError).Code() != "XX001" || err.(*EngineError).Message != "invalid stored jsonpath value" {
+			t.Fatalf("jsonpath: invalid stored body: %v", err)
+		}
+	}
 	// jsonb has no scalar member either: its values stay inline (ValJSONB), held and stored as the jsonb
 	// class's tree through that class's carrier, and it is comparable by its entry's rule.
 	jbe := jsonbHostType

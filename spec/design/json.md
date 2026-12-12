@@ -470,7 +470,8 @@ compiled, rendered, and evaluated. The compiler counts nesting the way the SQL p
 `&&` / `||` or binary arithmetic step, each unary operator, and each subscript list. It checks the
 count against the same `MAX_JSON_DEPTH = 256` and raises `54001`, for the path's canonical text as
 well as its source ([jsonpath.md](jsonpath.md) §8). Every `jsonpath` value is canonical text from
-the compiler, a stored one included (jsonpath.md §1), so the compiler is its only producer. Evaluating a path walks its steps **iteratively**, not
+the compiler. The decoder parses stored text under the same limit, reporting malformed or
+over-depth bodies as `XX001` ([jsonpath.md §1](jsonpath.md)). Evaluating a path walks its steps **iteratively**, not
 recursively by document depth, so a deep document needs no extra guard there.
 
 **Why `256`, and why a fixed number.** PostgreSQL bounds JSON nesting only through
@@ -493,7 +494,8 @@ generated parser's stack runs out.
 units and fires the same way under any `max_cost`. The `54001` message is
 `json nesting depth exceeds the maximum of 256` (documents and constructor results) or
 `jsonpath nesting depth exceeds the maximum of 256` (path literals). The `XX001` message is
-`jsonb nesting depth exceeds the maximum of 256`.
+`jsonb nesting depth exceeds the maximum of 256` for a document and `invalid stored jsonpath value`
+for a malformed or over-depth path.
 
 **Neighbouring recursive text inputs (checked with this gate).**
 - **`array_in`** (`'{{{…}}}'::i32[]`) parses the brace tree recursively *before* checking

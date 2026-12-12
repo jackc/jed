@@ -1246,6 +1246,16 @@ function compileLikeRegex(
   return compileRegexMode(p, { nlStop: !dotAll, dotAll, nlAnchor: (flags & REGEX_M) !== 0 });
 }
 
+// Parse the stored canonical text once with the nesting guard (jsonpath.md §1).
+export function validateStoredJsonPath(text: string): void {
+  try {
+    new Parser(text, undefined).compile();
+  } catch (e) {
+    if (!(e instanceof EngineError)) throw e;
+    throw engineError("data_corrupted", "invalid stored jsonpath value");
+  }
+}
+
 // compile compiles a jsonpath source string. Malformed → `42601`; a valid-PG but unsupported
 // construct → `0A000`. prop is the handle environment's casing table (undefined ⇒ ASCII).
 export function compile(src: string, prop: PropertyTable | undefined): JsonPath {

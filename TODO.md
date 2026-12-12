@@ -80,9 +80,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     `0x`/`0o`/`0b` integers in jsonpath text ([jsonpath.md §2](spec/design/jsonpath.md)).
   - [ ] _decide (maintainer):_ `JSON_TABLE` explicit `PLAN` — PostgreSQL 17/18 reject it (`42601`),
     so there is no PostgreSQL behavior to follow.
-  - [ ] _follow-on:_ check the nesting limit when decoding a stored `jsonpath` (`XX001` on a
-    malformed body). The decoder currently validates only UTF-8 in the stored canonical text
-    ([jsonpath.md §1](spec/design/jsonpath.md), [json.md §6.4](spec/design/json.md)).
 - [x] **Composite types.** → [composite.md](spec/design/composite.md)
   - [ ] _follow-on:_ an array-of-composite field as a key, and a composite foreign key (`0A000`).
   - [ ] _follow-on:_ comparing an anonymous record with a composite of dissimilar field types:

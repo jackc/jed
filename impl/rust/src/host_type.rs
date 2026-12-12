@@ -3456,6 +3456,9 @@ pub(crate) fn stored_host_value(e: &HostEntry, body: Vec<u8>) -> Result<Value> {
                 format!("non-UTF-8 {} value", e.name),
             )
         })?;
+        if k == InlineKind::JsonPath {
+            crate::jsonpath::JsonPath::validate_stored(&s)?;
+        }
         return Ok(k.string_value(s));
     }
     Ok(host_value_of(e, body))
@@ -5942,6 +5945,11 @@ mod tests {
         let err = stored_host_value(jpe, vec![0xff]).unwrap_err();
         assert_eq!(err.code(), "XX001");
         assert_eq!(err.message, "non-UTF-8 jsonpath value");
+        for body in ["$[".to_string(), format!("${}", " + 1".repeat(257))] {
+            let err = stored_host_value(jpe, body.into_bytes()).unwrap_err();
+            assert_eq!(err.code(), "XX001");
+            assert_eq!(err.message, "invalid stored jsonpath value");
+        }
         // A host may claim jsonb's class (§7 step 6c item 6d), and varbytes.
         assert!(crate::layout::class_info(LayoutClass::Jsonb).host);
         assert_eq!(

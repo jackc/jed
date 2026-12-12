@@ -3,8 +3,8 @@
 # composite field hold jsonpath values, each stored as the path's canonical text (jsonpath_out's
 # output: `$.a` is `$."a"`, `lax` omitted, `strict` kept), exactly as a json value's text is stored.
 # A string literal, a runtime text::jsonpath cast and a stored path are all read through jsonpath_in
-# (42601 for a malformed one). A stored path is not compiled on read: every evaluation compiles it, as
-# a literal's or a cast's is (§7). A jsonpath is not keyable (a primary key is 0A000 — a ledgered
+# (42601 for a malformed one). Reading checks syntax and nesting (XX001 for corruption).
+# Every evaluation compiles the path (§7). A jsonpath is not keyable (a primary key is 0A000 — a ledgered
 # divergence: PostgreSQL has no btree operator class for it, 42704) and not comparable (42883 for =,
 # ORDER BY, GROUP BY, DISTINCT, UNION de-duplication). Output matches the postgres:18 oracle.
 # Format: ../../../design/conformance.md.

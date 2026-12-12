@@ -189,6 +189,7 @@ let jsonbInputHook: ((text: string) => JsonNode) | null = null;
 let jsonbOutputHook: ((v: JsonNode) => string) | null = null;
 let jsonpathInputHook: ((text: string) => string) | null = null;
 let jsonpathSessionHook: SessionInput | null = null;
+let jsonpathStoredHook: ((text: string) => void) | null = null;
 
 export function setJsonHooks(
   jsonInput: (text: string) => void,
@@ -196,12 +197,18 @@ export function setJsonHooks(
   jsonbOutput: (v: JsonNode) => string,
   jsonpathInput: (text: string) => string,
   jsonpathSession: SessionInput,
+  jsonpathStored: (text: string) => void,
 ): void {
   jsonInputHook = jsonInput;
   jsonbInputHook = jsonbInput;
   jsonbOutputHook = jsonbOutput;
   jsonpathInputHook = jsonpathInput;
   jsonpathSessionHook = jsonpathSession;
+  jsonpathStoredHook = jsonpathStored;
+}
+
+export function validateStoredJsonPath(text: string): void {
+  jsonpathStoredHook!(text);
 }
 
 // ---- the inline value forms -------------------------------------------------------------------

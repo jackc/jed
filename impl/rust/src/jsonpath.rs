@@ -273,6 +273,13 @@ impl JsonPath {
         Ok(path)
     }
 
+    /// Validate the stored canonical text once, with the parser's nesting guard (jsonpath.md §1).
+    pub(crate) fn validate_stored(src: &str) -> Result<()> {
+        Self::parse(src, None)
+            .map(|_| ())
+            .map_err(|_| EngineError::new(SqlState::DataCorrupted, "invalid stored jsonpath value"))
+    }
+
     /// Parse a jsonpath source string (see [`JsonPath::compile`]).
     fn parse(src: &str, casing: Option<&PropertyTable>) -> Result<JsonPath> {
         let mut p = Parser {

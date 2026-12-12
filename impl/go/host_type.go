@@ -1726,6 +1726,12 @@ func storedHostValue(e *hostTypeEntry, body string) (Value, error) {
 	if e.stringInput != nil && !utf8.ValidString(body) {
 		return Value{}, newError(DataCorrupted, "non-UTF-8 "+e.name+" value")
 	}
+	// Parse the stored canonical text once with the nesting guard (jsonpath.md §1).
+	if e.valueKind == ValJSONPath {
+		if _, err := parseJsonPath(body, nil); err != nil {
+			return Value{}, newError(DataCorrupted, "invalid stored jsonpath value")
+		}
+	}
 	return hostValueOf(e, body), nil
 }
 
