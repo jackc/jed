@@ -38,6 +38,7 @@
 
 use crate::error::{EngineError, Result, SqlState};
 use crate::executor::HostContext;
+use crate::host_aggregate::host_kind_conflict;
 use crate::host_type::{DeclaredType, HostTypeRegistry, SigType};
 use crate::types::ScalarType;
 use crate::value::Value;
@@ -917,7 +918,7 @@ impl HostFunction {
         self.set.is_none() && self.window.is_none()
     }
 
-    /// The one-kind-per-name kind of the function (builtin-registration.md D10).
+    /// The function's kind (builtin-registration.md D10).
     pub(crate) fn func_kind(&self) -> crate::executor::FuncKind {
         if self.set.is_some() {
             crate::executor::FuncKind::SetReturning
@@ -1869,9 +1870,8 @@ impl ExtensionRegistry {
     /// Register a host scalar function. Errors on a **negative cost** or size cost, or an empty
     /// component identity (`22023`), an unknown type or family name (`42704`), a generic result the
     /// slots cannot decide (`42P13`, extensibility.md §4.2.6), a lane or engine kernel with a
-    /// generic signature or a lane kernel over a type with no lane form (`22023`), a name a
-    /// built-in or host function of another kind has (an aggregate, window or set-returning
-    /// function, `42723`), or a second function with an **identical `(name, arg_types)`
+    /// generic signature or a lane kernel over a type with no lane form (`22023`), a conflicting
+    /// function kind (D10, `42723`), or a second function with an **identical `(name, arg_types)`
     /// signature** after canonicalization (`family:text` is `text`, `T[][]` is `T[]`; `42723` —
     /// signature-level, not name-level: a host may overload a name across argument types, a
     /// built-in function's included, §4.2). A signature that shadows a built-in is accepted but
@@ -1942,22 +1942,32 @@ impl ExtensionRegistry {
         // (executor/host_window.rs).
         crate::executor::resolve_host_set(&self.hosts, &mut f)?;
         crate::executor::resolve_host_window(&mut f)?;
-        // One kind per name (builtin-registration.md D10): whether a call is an aggregate, window
-        // or set-returning function is decided from its name alone (extensibility.md §4.2.3).
-        self.check_name_kind("host function", &f.name, f.func_kind())?;
+        self.check_builtin_name_kind("host function", &f.name, f.func_kind())?;
+        for &id in self.aggregates_named(&f.name) {
+            let a = &self.aggregates[id];
+            if a.conflicts_with(&f) {
+                return Err(host_kind_conflict("host function", &f.name, a.kind()));
+            }
+        }
         let slots = crate::executor::signature_slot_names(&f);
-        if self
-            .functions_named(&f.name)
-            .iter()
-            .any(|&id| crate::executor::signature_slot_names(&self.functions[id]) == slots)
-        {
-            return Err(EngineError::new(
-                SqlState::DuplicateFunction,
-                format!(
-                    "host function {} already registered with this signature",
-                    f.name
-                ),
-            ));
+        for &id in self.functions_named(&f.name) {
+            let other = &self.functions[id];
+            if other.func_kind() != f.func_kind() {
+                return Err(host_kind_conflict(
+                    "host function",
+                    &f.name,
+                    other.func_kind(),
+                ));
+            }
+            if crate::executor::signature_slot_names(other) == slots {
+                return Err(EngineError::new(
+                    SqlState::DuplicateFunction,
+                    format!(
+                        "host function {} already registered with this signature",
+                        f.name
+                    ),
+                ));
+            }
         }
         // A concrete function's types, which every call of it shares (extensibility.md §4.2.8).
         if f.generic.is_none() {
@@ -2160,13 +2170,6 @@ impl ExtensionRegistry {
         self.functions_named(name)
             .iter()
             .any(|&id| self.functions[id].window.is_some())
-    }
-
-    /// The kind of the first registered function of this name (builtin-registration.md D10).
-    pub(crate) fn function_kind(&self, name: &str) -> Option<crate::executor::FuncKind> {
-        self.functions_named(name)
-            .first()
-            .map(|&id| self.functions[id].func_kind())
     }
 
     /// Resolve `(name, arg_types)` to a host-function **id** (a stable index into this frozen

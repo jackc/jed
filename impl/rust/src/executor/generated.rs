@@ -47,7 +47,7 @@ pub(crate) fn reject_generated_structure(
                 "window functions are not allowed in column generation expressions",
             ));
         }
-        if is_aggregate_call(name, hosts) {
+        if is_aggregate_expr(e, hosts) {
             return Err(EngineError::new(
                 SqlState::GroupingError,
                 "aggregate functions are not allowed in column generation expressions",

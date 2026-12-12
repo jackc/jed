@@ -35,7 +35,7 @@ func rejectGeneratedStructure(e exprNode, hosts *hostRegistry) error {
 		if fc.Over != nil || fc.OverName != "" {
 			return newError(WindowingError, "window functions are not allowed in column generation expressions")
 		}
-		if isAggregateCall(fc.Name, hosts) {
+		if isAggregateCall(fc, hosts) {
 			return newError(GroupingError, "aggregate functions are not allowed in column generation expressions")
 		}
 		if hosts.reservedTier().isSetReturningName(fc.Name) {

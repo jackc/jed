@@ -1,0 +1,175 @@
+# Preloaded host scalars and plain aggregates at disjoint arities (builtin-registration.md D10).
+# The layouts extension registers ord_sum(ord64) as an aggregate and ord_sum(ord64, ord64)
+# as an immutable scalar. PostgreSQL has no layouts extension. The comparable row queries
+# use bigint with int8pl as the binary function and the unary aggregate's transition.
+# requires: host.types, host.aggregates, host.engine_kernels, host.scalar_aggregate_overloads, host.persisted_deps, host.call_notation, ddl.create_table, ddl.primary_key, ddl.generated_column, ddl.column_default_expr, ddl.check, ddl.secondary_index, ddl.index_expr, ddl.create_function, ddl.create_aggregate, ddl.create_aggregate_kernel, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.update, query.select, query.select_no_from, query.order_by, query.where_eq, query.is_null, query.group_by, query.group_by_expr, query.ordered_set_aggregate, query.having, query.aggregates, query.aggregate_distinct, query.aggregate_filter, query.aggregate_order_by, query.window, query.window_aggregate, query.index_expr, cast.explicit, cast.string_literal, types.i32, types.i64
+# load-extension: layouts
+
+statement ok
+CREATE TABLE pairs (
+  id i32 PRIMARY KEY, g i32, a ord64, b ord64 DEFAULT ord_sum('#1'::ord64, '#2'::ord64),
+  total ord64 GENERATED ALWAYS AS (ord_sum(a, b)) STORED,
+  CHECK (ord_sum(a, b) > '#0')
+)
+
+statement ok
+INSERT INTO pairs (id, g, a, b) VALUES
+  (1, 1, '#2', '#4'), (2, 1, '#2', '#5'), (3, 2, NULL, '#6')
+
+statement ok
+INSERT INTO pairs (id, g, a) VALUES (4, 2, '#8')
+
+statement error 23514
+INSERT INTO pairs (id, g, a, b) VALUES (5, 2, '#1', '#-1')
+
+statement ok
+CREATE INDEX pair_totals ON pairs (ord_sum(a, b))
+
+# A scalar call never groups the query, even in a filter or a stored expression.
+query ITT nosort
+SELECT id, ord_sum(a, b), total FROM pairs ORDER BY id
+----
+1
+#6
+#6
+2
+#7
+#7
+3
+NULL
+NULL
+4
+#11
+#11
+
+query I nosort
+SELECT id FROM pairs WHERE ord_sum(a, b) = '#7'
+----
+2
+
+# The two kinds can be nested in either direction. Only the unary calls aggregate.
+query ITTT nosort
+SELECT g, ord_sum(ord_sum(a, b)), ord_sum(ord_sum(a), ord_sum(b)),
+       ord_sum(DISTINCT a) FILTER (WHERE ord_sum(a, b) IS NOT NULL)
+FROM pairs GROUP BY g HAVING ord_sum(a) > '#0' ORDER BY g
+----
+1
+#13
+#13
+#2
+2
+#11
+#17
+#8
+
+# In-call ordering and the window definition contribute no arguments.
+query T nosort
+SELECT ord_sum(a ORDER BY id) FROM pairs
+----
+#12
+
+query ITT nosort
+SELECT id, ord_sum(ord_sum(a, b)) OVER (ORDER BY id), ord_sum(ord_sum(a) OVER (ORDER BY id), b)
+FROM pairs ORDER BY id
+----
+1
+#6
+#6
+2
+#13
+#9
+3
+#13
+#10
+4
+#24
+#15
+
+# A scalar still runs per input row. An aggregate produces a single NULL on empty input.
+query T nosort
+SELECT ord_sum(a, b) FROM pairs WHERE id > 10
+----
+
+query T nosort
+SELECT ord_sum(ord_sum(a, b)) FROM pairs WHERE id > 10
+----
+NULL
+
+query TT nosort
+SELECT ord_sum('#4'), ord_sum('#4', '#5')
+----
+#4
+#9
+
+statement ok
+UPDATE pairs SET b = '#3' WHERE id = 2
+
+query TI nosort
+SELECT ord_sum(a, b), count(*) FROM pairs WHERE ord_sum(a, b) = '#5' GROUP BY ord_sum(a, b)
+----
+#5
+1
+
+# A scalar cannot hide a real aggregate or make an ungrouped column legal.
+statement error 42803
+SELECT id FROM pairs WHERE ord_sum(ord_sum(a), b) > '#0'
+
+statement error 42803
+SELECT ord_sum(ord_sum(a, ord_sum(b))) FROM pairs
+
+statement error 42803
+SELECT ord_sum(a, ord_sum(b)) FROM pairs
+
+statement error 42803
+CREATE TABLE bad_check (v ord64 CHECK (ord_sum(v) > '#0'))
+
+statement error 42803
+CREATE TABLE bad_default (v ord64 DEFAULT ord_sum('#1'::ord64))
+
+statement error 42803
+CREATE TABLE bad_generated (v ord64, t ord64 GENERATED ALWAYS AS (ord_sum(v)) STORED)
+
+statement error 42803
+CREATE INDEX bad_index ON pairs (ord_sum(a))
+
+# Modifiers cannot force the binary overload down the aggregate or window paths.
+statement error 42809
+SELECT ord_sum(DISTINCT a, b) FROM pairs
+
+statement error 42809
+SELECT ord_sum(a, b ORDER BY id) FROM pairs
+
+statement error 42809
+SELECT ord_sum(a, b) FILTER (WHERE id > 1) FROM pairs
+
+statement error 42883
+SELECT ord_sum(a, b) OVER () FROM pairs
+
+statement error 42883
+SELECT ord_sum(*) FROM pairs
+
+statement error 42883
+SELECT ord_sum(a, b, b) FROM pairs
+
+statement error 42883
+SELECT ord_sum(VARIADIC a) FROM pairs
+
+statement error 42883
+SELECT ord_sum(VARIADIC a) OVER () FROM pairs
+
+statement error 42883
+SELECT ord_sum(x => a) FROM pairs
+
+statement error 42883
+SELECT ord_sum(x => a) OVER () FROM pairs
+
+# A WITHIN GROUP key is an argument. At total arity one the matching aggregate is plain.
+statement error 42809
+SELECT ord_sum() WITHIN GROUP (ORDER BY a) FROM pairs
+
+# Only preloaded registrations can share a name this way.
+statement error 42723
+CREATE FUNCTION ord_sum(i64) RETURNS i64 LANGUAGE internal AS 'int64_abs'
+
+statement error 42723
+CREATE AGGREGATE ord_sum(*) (KERNEL = 'star_count')

@@ -956,6 +956,8 @@ func engineKernelFunctions() []kernelFunction {
 		// A family slot and a promoted result over a row kernel offered once its rows registered
 		// through the public path (builtin-registration.md §7 step 6c item 3).
 		{name: "magnitude", args: []string{"family:float"}, result: "promoted", kernel: "float_abs"},
+		// The unary ord_sum is the aggregate. Its binary counterpart adds two values.
+		{name: "ord_sum", args: o64, result: "ord64", kernel: "int64_add"},
 	}
 }
 
@@ -985,7 +987,7 @@ func componentOf(name string, args []string) string {
 // boolean/flag casts, the implicit label → text cast, the wide chain's and twin16's kernel casts, `ord64 + i64`,
 // `ord64 <-> ord64`,
 // `ord64 ^ ord64`, `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six
-// lane-kernel functions, the six aggregates, the seven context functions, the thirteen
+// lane-kernel functions, the six aggregates, the seven context functions, the fourteen
 // engine-kernel functions, the seven engine-kernel aggregates, the four operators, the thirteen generic-signature functions
 // (signatureFunctions), the nine call-notation functions (notationFunctions) and the five typed
 // functions (typedFunctions) to b, then the kernels, prefix operators, aggregate extras, set

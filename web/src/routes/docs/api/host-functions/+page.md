@@ -281,12 +281,19 @@ step declares that it is **order-dependent**. Give such an aggregate an `ORDER B
 or a window's `ORDER BY`, to fix the order. The step may also take lanes, as a lane kernel does (in
 Go, `NewHostLaneAggregate`).
 
-An aggregate's name must be new or a built-in plain aggregate's. Registering one under any other
-built-in function's name or a host function's name is `42723`, and so is registering a host
-function under a host aggregate's name. A name has one kind: a host function may not take a
-built-in aggregate's, window function's or set-returning function's name either (`42723`). A host
-aggregate whose result type is `text` carries its arguments' collation, as a function's does. A state or result value of the wrong type is caught as a host function's result
-is (`22000`, `22003`). Like built-in aggregates, a host aggregate cannot appear in `WHERE`, a
+A **host scalar and a plain host aggregate can share a name** when they accept different
+argument counts. In the example below, `tags('sale-', tag)` prefixes one value and the outer
+`tags(… ORDER BY tag)` collects the results for a region. Only the outer call groups rows.
+The same scalar can be used in `WHERE` or a `CHECK`.
+
+jed checks every argument count that the scalar accepts, including defaults and variadic
+calls. Overlap fails with `42723` in either registration order, even when the argument types
+differ. For example, a two-argument scalar with a default for the second argument would
+conflict with a one-argument aggregate. Built-in names, SQL definitions, window functions,
+set-returning functions and ordered-set aggregates keep one kind per name.
+
+A host aggregate whose result type is `text` carries its arguments' collation. A state or result
+value of the wrong type raises `22000` or `22003`. A host aggregate cannot appear in `WHERE`, a
 `CHECK`, a `DEFAULT`, an index expression or a generated column, so it never becomes part of a
 stored dependency.
 
@@ -640,8 +647,8 @@ A function whose result type is `text` carries its arguments' collation, as a bu
 Registration itself rejects these mistakes up front: a **negative cost** or an **empty
 `component_id`** (the empty identity is reserved for jed's own functions) is `22023`, an **unknown
 type name** is `42704` (Go and TypeScript name argument types by string), and a **second function
-with an identical `(name, arg-types)` signature**, or a name that is an aggregate's or a window
-function's (`count`, `rank`), is `42723`; so is a scalar function under a set-returning function's
+with an identical `(name, arg-types)` signature**, or a scalar taking the name of a built-in aggregate or window
+function (`count`, `rank`), is `42723`, as is a scalar function under a set-returning function's
 name (`generate_series`) or the reverse. A host window function may take a built-in window
 function's name (`row_number(i64)`), as a set function may take a set-returning one's.
 

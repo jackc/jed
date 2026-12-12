@@ -768,11 +768,10 @@ so.
 ### 3.8 Consistency fixes, independent of everything else
 
 1. A host function under a built-in aggregate's or window function's name, and a host aggregate or
-   window function under a scalar or set-returning function's name, is `42723` at registration
+   window function under a built-in scalar or set-returning function's name, is `42723` at registration
    (D10). A host overload of the same kind under a name a dedicated resolver owns (`lower(host_type)`)
    is reachable: when the resolver declines, resolution falls through to the registry's later
-   overloads, as for any name (D1). *Built 2026-12-09*: one kind per name, built-in or host
-   ([extensibility.md §4.2](extensibility.md)); a resolver-owned name tries the resolver as written,
+   overloads, as for any name (D1). A resolver-owned name tries the resolver as written,
    then the host functions, then the resolver over host arguments converted by their implicit casts
    — a built-in operator's order (extensibility.md §4.2.2), which leaves every existing call as it
    resolved.
@@ -811,7 +810,8 @@ grew out of §8 item 6, was decided later the same day, with its sub-questions s
   3. **Unknown arguments.** The earliest component with a candidate decides the call alone,
      `42725` included: today's "built-in rows decide", stated by component.
   4. **Duplicates.** A later identical signature is `42723`, as is a later registration of another
-     kind under a name (D10); a later cast over a pair that has one is `42710`.
+     kind under a name outside D10's disjoint-arity exception. A later cast over a pair that has
+     one is `42710`.
   5. **Cast ownership**, PostgreSQL's rule (`CREATE CAST` requires owning the source or target
      type): a cast is registered only by the component that owns its source or target type. It
      replaces today's `0A000` for an implicit cast between two built-in types and is stricter: a host
@@ -996,19 +996,25 @@ grew out of §8 item 6, was decided later the same day, with its sub-questions s
   unknown-argument call first, is D1's. Rejected: keeping two algorithms (a host overload set could
   never behave as a built-in one), and taking PostgreSQL's preferred types for every category now
   (a behavior change of its own; §8 item 4).
-- **D10. Aggregate and function names — decided 2026-12-09: one kind per name, fixed by its first
-  registration.** A name's kind (aggregate, window function, set-returning function or other
-  function) is set by the first registration under it, and `registerBuiltins` runs first, so every
-  built-in name keeps its kind. A later registration of another kind under the name is `42723`, in
-  both directions: today a host aggregate under a built-in function's name is `42723` but a host
-  function under a built-in aggregate's or window function's name is accepted and can never be
-  called (§1 finding 5). Overloads of the same kind stay open to every registrant (`sum(ord64)`).
-  Aggregate detection stays syntactic, before argument resolution, reading the name's kind from the
-  registry instead of the built-in name lists (extensibility.md §4.2.3). jed's catalog has no name
-  of two kinds, so no SQL changes. Rejected: PostgreSQL's type-based detection (a name may be an
-  aggregate for some argument types and a function for others), which would resolve every call
-  before deciding whether a query is grouped and restructure resolution and grouping in three cores
-  for no case jed or PostgreSQL's own catalog has.
+- **D10. Aggregate and function names — amended 2026-12-12.** The reserved tier fixes the
+  kind of each built-in name. Otherwise the first registration fixes it, with one exception.
+  A preloaded host scalar and a preloaded plain aggregate may share a name if their callable
+  argument counts are disjoint. This supports a binary operation over two values and the unary
+  fold of that operation over a group. The count is available before argument typing, when
+  grouping and the places that forbid aggregates already need to know the kind.
+  - Check every opposite-kind pair, in either registration order and across components.
+    Count all forms the scalar accepts, including defaults, expanded variadics and the explicit
+    `VARIADIC` form. Overlap is `42723` even for distinct types. Ordered-set, window and
+    set-returning functions retain one kind per name, as do SQL definitions (D12).
+  - For a shared name, a call is an aggregate at a preloaded aggregate's argument count and
+    follows scalar resolution otherwise. Count `*` as zero, include `WITHIN GROUP` keys in
+    the argument list and exclude ordinary aggregate `ORDER BY`, `DISTINCT`, `FILTER` and
+    `OVER`. Each kind keeps its own call syntax. In particular, named arguments and
+    `VARIADIC` cannot reach a shared-name aggregate, even with `OVER` (`42883`). At such a
+    name an aggregate stored in the file cannot change the preloaded arity decision on reopen.
+  - Same-kind overloads retain their type matching and component ranking. PostgreSQL also
+    resolves kinds by argument type. jed keeps this restriction to preserve syntactic aggregate
+    detection in every expression context ([extensibility.md §4.2.3](extensibility.md)).
 - **D11. New operator symbols — decided 2026-12-09: PostgreSQL's generic operator lexing.** Today
   the lexer knows a fixed set of operator tokens, so a host may overload only a symbol jed already
   has; a new one (`<<=` and `>>=` for `inet`, host-types.md §6.1) is an engine release, and a

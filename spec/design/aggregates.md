@@ -109,10 +109,10 @@ still emits (`COUNT` → `0`, the others → `NULL`), exactly the empty-table ca
 
 ## 5. Function-call syntax (see [grammar.md](grammar.md) §17 for the full rule)
 
-`function_call ::= identifier "(" "DISTINCT"? ( "*" | expr ) ")"`. Only the five aggregate names
-resolve; an unknown name is **`42883`**. `COUNT(*)` is the row counter. Aggregate names are **not
-reserved** — a one-token lookahead (bare identifier immediately followed by `(`) distinguishes
-`count(*)` the aggregate from `count` the column, byte-identically across cores.
+The parser distinguishes a call from a column by the opening parenthesis. Aggregate names
+are unreserved. A call's kind is known before its arguments are typed. For a host scalar and
+plain aggregate sharing a name, the argument count determines the kind
+([extensibility.md §4.2.3](extensibility.md)). An unknown name is **`42883`**.
 
 ### `f(*)` — the star argument
 

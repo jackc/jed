@@ -227,7 +227,7 @@ func remapSetInfo(info *hostSetInfo, sig func(hostSigType) hostSigType) *hostSet
 	return &cp
 }
 
-// funcKind is the one-kind-per-name kind of the entry (builtin-registration.md D10).
+// funcKind is the kind of the entry (builtin-registration.md D10).
 func (f *hostFuncEntry) funcKind() funcKind {
 	switch {
 	case f.set != nil:

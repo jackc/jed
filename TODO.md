@@ -551,6 +551,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 
 ### Host extensions
 
+- [x] Allow preloaded host scalars and plain aggregates to share a name at disjoint argument
+  counts ([builtin-registration.md D10](spec/design/builtin-registration.md)).
+
 - [ ] **Built-ins as registrations** — jed's types, functions, operators and casts registered
   through the public API by a generated `registerBuiltins`, precedence by component order.
   → [builtin-registration.md](spec/design/builtin-registration.md) (**decided**, being built;

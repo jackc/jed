@@ -17,7 +17,7 @@
 //! collatable host result (builtin-registration.md §3.8, §3.3 item 8) — declared planner facts on
 //! `ord_value` and `flag_value` (builtin-registration.md §3.3 item 1) — and seven functions over the
 //! kernel context, non-strict registration and size-scaled cost (builtin-registration.md §3.2 items
-//! 1–2, §3.1 item 3; extensibility.md §4.2.4) — and thirteen functions naming engine kernels instead
+//! 1–2, §3.1 item 3; extensibility.md §4.2.4) — and fourteen functions naming engine kernels instead
 //! of callbacks, four of them bound to operators (builtin-registration.md §3.2 item 5, D3;
 //! extensibility.md §4.2.5) — and generic signatures (§3.1 items 1–2, extensibility.md §4.2.6) and
 //! call notation: named parameters, defaults and VARIADIC (§3.1 item 4, extensibility.md §4.2.7) —
@@ -836,7 +836,8 @@ struct KernelFunction {
 /// The functions naming engine kernels (extensibility.md §4.2.5), registered in this order after
 /// the context functions: the integer kernels over ord64, ord16 and i64, three text kernels over
 /// text, `ord_plus_restated`, int64_add restating the kernel's facts, and `magnitude`, float_abs over
-/// the float family with a promoted result. `ord_plus`, `ord_minus`, `ord_quot` and
+/// the float family with a promoted result. Last is the binary scalar `ord_sum` beside the unary
+/// aggregate of the same name (D10). `ord_plus`, `ord_minus`, `ord_quot` and
 /// `ord16_plus` also back the operators `ord64 + ord64`, `ord64 - ord64`, `ord64 / ord64` and
 /// `ord16 + ord16` ([`register`]).
 fn engine_kernel_functions() -> Vec<KernelFunction> {
@@ -867,6 +868,7 @@ fn engine_kernel_functions() -> Vec<KernelFunction> {
         // A family slot and a promoted result over a row kernel offered once its rows registered
         // through the public path (builtin-registration.md §7 step 6c item 3).
         f("magnitude", &["family:float"], "promoted", "float_abs"),
+        f("ord_sum", &o64, "ord64", "int64_add"),
     ]
 }
 
@@ -902,7 +904,7 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the
 /// wide chain's and twin16's kernel casts, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
 /// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates, the seven
-/// context functions, the thirteen engine-kernel functions, the seven engine-kernel aggregates
+/// context functions, the fourteen engine-kernel functions, the seven engine-kernel aggregates
 /// ([`engine_kernel_aggregates`]), the four operators, the thirteen
 /// generic-signature functions ([`signature_functions`]), the nine call-notation functions
 /// ([`notation_functions`]) and the five typed functions ([`typed_functions`]) to `b`, then the

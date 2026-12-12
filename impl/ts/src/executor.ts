@@ -53754,13 +53754,11 @@ export function windowsHaveAggregate(
   return windows.some(([, wd]) => windowDefHasAggregate(wd, hosts));
 }
 
-// isAggregateCall reports whether a call of name is an aggregate call in an environment with host
-// registry hosts: a built-in aggregate's name or a host aggregate's (extensibility.md §4.2.3).
-// Every syntactic aggregate check goes through it.
-export function isAggregateCall(name: string, hosts: HostFunctions | null): boolean {
-  return (
-    isAggregateName(reservedTierOf(hosts), name) || (hosts !== null && hosts.isAggregate(name))
-  );
+// The parts of a call needed to decide its kind before resolving its argument types (D10).
+export type CallKindArgs = { name: string; args: Expr[]; withinGroup?: OrderKey[] | null };
+
+export function isAggregateCall(e: CallKindArgs, hosts: HostFunctions | null): boolean {
+  return isAggregateName(reservedTierOf(hosts), e.name) || (hosts?.isHostAggregateCall(e) ?? false);
 }
 
 // isAggregateName reports whether name (exact) is a built-in aggregate of reserved tier t: a
@@ -53810,7 +53808,7 @@ export function exprHasAggregate(e: Expr, hosts: HostFunctions | null): boolean 
       // A hypothetical-set name with a WITHIN GROUP clause (`rank(x) WITHIN GROUP (…)`) is an
       // aggregate (aggregates.md §19).
       return (
-        (e.over == null && e.overName == null && isAggregateCall(e.name, hosts)) ||
+        (e.over == null && e.overName == null && isAggregateCall(e, hosts)) ||
         (e.withinGroup != null && isHypotheticalSetName(e.name)) ||
         e.args.some((x) => exprHasAggregate(x, hosts)) ||
         (e.over != null && windowDefHasAggregate(e.over, hosts))
@@ -54242,7 +54240,7 @@ export function rejectCheckStructure(e: Expr, hosts: HostFunctions | null): void
     case "param":
       throw engineError("undefined_parameter", "there is no parameter $" + e.index.toString());
     case "funcCall":
-      if (isAggregateCall(e.name, hosts)) {
+      if (isAggregateCall(e, hosts)) {
         throw engineError(
           "grouping_error",
           "aggregate functions are not allowed in check constraints",
@@ -54340,7 +54338,7 @@ export function rejectDefaultStructure(e: Expr, hosts: HostFunctions | null): vo
     case "param":
       throw engineError("undefined_parameter", "there is no parameter $" + e.index.toString());
     case "funcCall":
-      if (isAggregateCall(e.name, hosts)) {
+      if (isAggregateCall(e, hosts)) {
         throw engineError(
           "grouping_error",
           "aggregate functions are not allowed in DEFAULT expressions",
@@ -55921,7 +55919,7 @@ function resolveWindowCallWith(
 ): { node: RExpr; type: ResolvedType } {
   // `f(*)` calls a window function of no arguments (PostgreSQL); on a name that is neither a window
   // function nor an aggregate it is the scalar call's error (starNotAggregate).
-  if (e.star && !host && !isAggregateCall(e.name, hostRegistryOf(scope))) {
+  if (e.star && !host && !isAggregateCall(e, hostRegistryOf(scope))) {
     if (!reservedOf(scope).isWindowOnlyName(e.name)) throw starNotAggregate(scope, e.name, params);
     return resolveWindowCallWith(scope, { ...e, star: false }, ag, params, host);
   }
@@ -55984,7 +55982,7 @@ function resolveWindowCallWith(
     const r = resolveWindowRowCall(scope, e, row, sub, params, wargs);
     plan = r.plan;
     result = r.result;
-  } else if (isAggregateCall(lname, hostRegistryOf(scope))) {
+  } else if (isAggregateCall(e, hostRegistryOf(scope))) {
     // An aggregate used as a window function (S3): reuse the aggregate overload resolution to get the
     // plan + result type; applyWindowStage folds it over the default frame (running with a window
     // ORDER BY, whole-partition without — spec/design/window.md §6). The operand → args[0].
@@ -56730,8 +56728,7 @@ export function resolveFuncCall(
   mode: FuncCallMode = "call",
 ): { node: RExpr; type: ResolvedType } {
   const lname = e.name;
-  // A host aggregate's name is an aggregate's here too (extensibility.md §4.2.3).
-  const isAgg = mode === "call" && isAggregateCall(lname, hostRegistryOf(scope));
+  const isAgg = mode === "call" && isAggregateCall(e, hostRegistryOf(scope));
   if (mode === "call") {
     // `f(*)` on a function that is not an aggregate is a call of f() (PostgreSQL; aggregates.md
     // §3): 42883 or 42809 before any modifier check, as PostgreSQL looks the name up first.

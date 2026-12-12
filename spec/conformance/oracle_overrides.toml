@@ -2279,7 +2279,7 @@ reason = "jed: an operator names its function by text (format.md *Operator entry
 [[override]]
 file = "ddl/create_aggregate_jed.test"
 sql = "CREATE AGGREGATE add8(i64) (SFUNC = add8, STYPE = i64)"
-reason = "jed: one kind per name (builtin-registration.md D10): an aggregate may not take a function's name, whatever its argument types (42723). PostgreSQL allows an aggregate add8(bigint) beside a function add8(bigint, bigint)."
+reason = "jed: SQL definitions keep one kind per name (builtin-registration.md D10, D12). CREATE AGGREGATE cannot take a scalar function's name (42723). PostgreSQL allows an aggregate add8(bigint) beside a function add8(bigint, bigint)."
 
 [[override]]
 file = "ddl/create_aggregate_jed.test"

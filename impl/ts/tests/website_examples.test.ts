@@ -85,7 +85,9 @@ const cases: Record<string, Example> = {
     output: ["item: x item/x tag: y 1,2,3 a,b", "host call notation verified"],
   },
   "host-function-lanes": { output: ["host function lanes verified"] },
-  "host-aggregates": { output: ["north 25 [gift]", "south 4 [bulk]", "host aggregates verified"] },
+  "host-aggregates": {
+    output: ["north 25 [sale-gift]", "south 4 [sale-bulk]", "host aggregates verified"],
+  },
   "host-aggregate-extras": {
     output: ["1 5 1 4", "2 5 1 4", "3 7 1 4", "4 8 1 4", "host aggregate extras verified"],
   },
@@ -422,10 +424,10 @@ const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts",
 try {
   await db.execute("CREATE TABLE sale (id i32 PRIMARY KEY, region text, qty i64, tag text)");
   await db.execute("INSERT INTO sale VALUES (1, 'north', 3, 'gift'), (2, 'north', 4, NULL), (3, 'south', 2, 'bulk'), (4, 'south', NULL, 'gift')");
-  const rows = await db.all("SELECT region, sum_sq(qty) AS sq, tags(tag ORDER BY tag) FILTER (WHERE qty IS NOT NULL) AS tags FROM sale GROUP BY region ORDER BY region");
+  const rows = await db.all("SELECT region, sum_sq(qty) AS sq, tags(tags('sale-', tag) ORDER BY tag) FILTER (WHERE qty IS NOT NULL) AS tags FROM sale GROUP BY region ORDER BY region");
   for (const r of rows) console.log(\`\${r.region} \${r.sq} \${r.tags}\`);
   assert.deepEqual(rows, [
-    { region: "north", sq: 25n, tags: "[gift]" }, { region: "south", sq: 4n, tags: "[bulk]" },
+    { region: "north", sq: 25n, tags: "[sale-gift]" }, { region: "south", sq: 4n, tags: "[sale-bulk]" },
   ]);
   assert.equal((await db.get("SELECT sum_sq(qty) AS sq FROM sale WHERE id > 100")).sq, 0n);
   console.log("host aggregates verified");

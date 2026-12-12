@@ -828,6 +828,7 @@ var supportedCapabilities = []string{
 	// Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
 	"host.lane_kernels",
 	"host.aggregates",
+	"host.scalar_aggregate_overloads",
 	// Graded host casts and kernel casts (builtin-registration.md §3.5 items 2–3, D9).
 	"host.cast_grading",
 	// A host function's json, jsonb or jsonpath parameter (host-types.md §2.2).

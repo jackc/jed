@@ -302,9 +302,10 @@ operator only syntactically (call form vs. infix), but differs from an **aggrega
 projection/`HAVING` over a group (§8, [aggregates.md](aggregates.md)); a scalar function
 maps its argument values to one value **per row** and is therefore legal **anywhere an
 expression is** — projection, `WHERE`, `JOIN ON`. The shared `function_call` grammar
-([grammar.md](grammar.md) §17) is disambiguated at resolve time: an aggregate name collects
-into the aggregate context; a scalar-function name resolves to an ordinary per-row
-expression node in the current context; any other name is `42883` (`undefined_function`).
+([grammar.md](grammar.md) §17) is disambiguated at resolve time. For a shared host name,
+the argument count selects the kind ([extensibility.md §4.2.3](extensibility.md)). An aggregate
+call collects into the aggregate context and a scalar call resolves to a per-row expression
+node in the current context. An unknown name is `42883` (`undefined_function`).
 Built-in function names are lowercase and match the **folded** name byte-exactly
 ([grammar.md §3](grammar.md)): `LOWER(x)` and `"lower"(x)` resolve, `"LOWER"(x)` is `42883`, as
 PostgreSQL.

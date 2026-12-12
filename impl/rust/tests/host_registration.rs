@@ -1,5 +1,5 @@
 //! Registration rules of builtin-registration.md §7 step 0 that are host-API surface (CLAUDE.md §7):
-//! one kind per function name (D10) and the reserved empty component (D5). The resolution, EXPLAIN
+//! function kinds and callable arities (D10) and the reserved empty component (D5). The resolution, EXPLAIN
 //! and collation halves are in the corpus (types/host_consistency_jed.test); the plan-time-constant
 //! rule is a unit test beside `rexpr_available`. Mirrors impl/go/host_registration_test.go.
 
@@ -34,7 +34,7 @@ fn keep(name: &str) -> HostAggregate {
 
 /// A host scalar function may take a built-in scalar function's name (an overload), never an
 /// aggregate's, an ordered-set aggregate's, a window function's or a set-returning function's
-/// (42723); and one kind per name holds between host registrations too.
+/// (42723). A host aggregate also excludes a scalar at the same arity.
 #[test]
 fn host_function_name_kind() {
     let cases = [
@@ -76,12 +76,103 @@ fn host_function_name_kind() {
         let got = code_of(Environment::builder().register_aggregate(keep(name)));
         assert_eq!(got, want, "register_aggregate({name})");
     }
-    // Between host registrations: the first fixes the kind, so a host function under a host
-    // aggregate's name is 42723 (and the other way, host_aggregate.rs).
+    // Distinct types at the same arity still conflict (and the other way, host_aggregate.rs).
     let b = Environment::builder()
         .register_aggregate(keep("acc"))
         .expect("register acc");
     assert_eq!(code_of(b.register_function(echo("acc", "text"))), "42723");
+}
+
+/// Every scalar call form must be disjoint from every aggregate arity, independent of
+/// registration order and component precedence.
+#[test]
+fn host_scalar_aggregate_arities() {
+    let scalar =
+        |args: Vec<&str>| HostFunction::new("acc", args, "i64", Box::new(|_, _| Ok(Value::Int(0))));
+    let pair = || {
+        HostAggregate::new(
+            "acc",
+            vec!["i64", "i64"],
+            "i64",
+            "i64",
+            Box::new(|_, state, _| Ok(state.clone())),
+        )
+    };
+    for aggregate_first in [false, true] {
+        for (f, a, want) in [
+            (scalar(vec!["i64", "i64"]), keep("acc"), ""),
+            (
+                scalar(vec!["i64", "i64"]).defaults(vec![Value::Int(0)]),
+                keep("acc"),
+                "42723",
+            ),
+            (
+                scalar(vec!["i64"]).defaults(vec![Value::Int(0)]),
+                HostAggregate::engine_kernel("acc", Vec::<&str>::new(), "i64", "star_count"),
+                "42723",
+            ),
+            (scalar(vec!["i64", "i64[]"]).variadic(), keep("acc"), ""),
+            (scalar(vec!["i64[]"]).variadic(), pair(), "42723"),
+            (scalar(vec!["i64", "i64[]"]).variadic(), pair(), "42723"),
+            (
+                scalar(vec!["i64", "i64"]),
+                HostAggregate::ordered_set(
+                    "acc",
+                    Vec::<&str>::new(),
+                    vec!["i64"],
+                    "i64",
+                    "i64",
+                    Box::new(|_, state, _| Ok(state.clone())),
+                ),
+                "42723",
+            ),
+            (
+                HostFunction::window(
+                    "acc",
+                    Vec::<&str>::new(),
+                    "i64",
+                    Box::new(|_| Ok(Value::Int(0))),
+                ),
+                keep("acc"),
+                "42723",
+            ),
+            (
+                HostFunction::set_returning(
+                    "acc",
+                    Vec::<&str>::new(),
+                    "i64",
+                    Box::new(|_, _| Ok(None)),
+                ),
+                keep("acc"),
+                "42723",
+            ),
+        ] {
+            let function =
+                |b: EnvironmentBuilder| b.component("test/f", |b| b.register_function(f));
+            let aggregate =
+                |b: EnvironmentBuilder| b.component("test/a", |b| b.register_aggregate(a));
+            let b = Environment::builder();
+            let got = if aggregate_first {
+                function(aggregate(b).unwrap())
+            } else {
+                aggregate(function(b).unwrap())
+            };
+            assert_eq!(code_of(got), want, "aggregate first = {aggregate_first}");
+        }
+    }
+
+    // A late scalar must be checked against more than the first aggregate.
+    let b = Environment::builder()
+        .register_aggregate(keep("acc"))
+        .unwrap()
+        .register_aggregate(pair())
+        .unwrap()
+        .register_function(scalar(vec!["i64", "i64", "i64"]))
+        .unwrap();
+    assert_eq!(
+        code_of(b.register_function(scalar(vec!["text", "text"]))),
+        "42723"
+    );
 }
 
 /// The empty component identity is reserved for jed's own registrations, so a host function or

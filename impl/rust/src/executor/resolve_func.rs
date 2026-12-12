@@ -74,8 +74,7 @@ pub(crate) fn resolve_func_call(
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
     let lname = name.to_string();
-    // A host aggregate's name is an aggregate's here too (extensibility.md §4.2.3).
-    let is_agg = is_aggregate_call(&lname, host_registry(scope));
+    let is_agg = is_aggregate_call(&lname, args.len(), host_registry(scope));
     // `f(*)` on a function that is not an aggregate is a call of f() (PostgreSQL; aggregates.md §5):
     // 42883 or 42809 before any modifier check, as PostgreSQL looks the name up first.
     if star && !is_agg {
@@ -7016,6 +7015,19 @@ fn resolve_special_call(
     else {
         return None;
     };
+    // On a shared name only the scalar can declare parameter names or VARIADIC. Check
+    // before OVER and WITHIN GROUP take their own resolution paths (D10).
+    if (*variadic || arg_names.is_some())
+        && host_registry(scope).shared_aggregate_name(name)
+        && is_aggregate_expr(e, host_registry(scope))
+    {
+        if let Err(e) = reject_named(name, arg_names.as_deref().map(Vec::as_slice)) {
+            return Some(Err(e));
+        }
+        if *variadic {
+            return Some(Err(no_func_overload(name)));
+        }
+    }
     // A hypothetical-set aggregate (rank/dense_rank/percent_rank/cume_dist — aggregates.md
     // §19) is one of these window-function names used WITH a WITHIN GROUP clause; that clause
     // routes it here instead of the window path. OVER + WITHIN GROUP together is 0A000.
@@ -7136,7 +7148,7 @@ fn resolve_special_call(
         // frame rows for which the filter is TRUE; a pure (non-aggregate) window function with
         // FILTER is PG's own 0A000 ("FILTER is not implemented for non-aggregate window
         // functions"). The filter is threaded into the WindowSpec and applied in the window stage.
-        if filter.is_some() && !is_aggregate_call(name, host_registry(scope)) {
+        if filter.is_some() && !is_aggregate_call(name, args.len(), host_registry(scope)) {
             return Some(Err(EngineError::new(
                 SqlState::FeatureNotSupported,
                 "FILTER is not implemented for non-aggregate window functions",

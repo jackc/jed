@@ -1,5 +1,5 @@
 # Host functions naming engine kernels (spec/design/builtin-registration.md §2, §3.2 item 5, D2,
-# D3; extensibility.md §4.2.5), through the `layouts` test extension's thirteen kernel functions
+# D3; extensibility.md §4.2.5), through thirteen kernel functions in the `layouts` test extension
 # (host-types.md §11.1): ord_plus, ord_minus, ord_quot, ord_negate and ord_magnitude (int64_add,
 # int64_sub, int64_div, int64_neg, int64_abs over ord64), ord16_plus (int16_add over ord16), i64_plus
 # (int64_add over i64), ord_from_sum (int64_add from two i64 to an ord64), shout, glue and clip

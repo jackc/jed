@@ -180,8 +180,9 @@ impl EnvironmentBuilder {
     /// across argument types, a built-in function's name included. Errors on a **negative cost** or
     /// an empty component identity (`22023`, the empty identity is reserved for jed's own
     /// registrations), an unknown argument or result type name (`42704`), a second function with an
-    /// **identical `(name, arg_types)` signature** (`42723`), or a name that is a built-in or host
-    /// aggregate's, a built-in window function's or a built-in set-returning function's (`42723`).
+    /// **identical `(name, arg_types)` signature** (`42723`), or a conflicting function kind
+    /// (`42723`). On a host-only name a scalar and a plain aggregate may coexist if they accept
+    /// disjoint argument counts, including calls using defaults and variadic arguments.
     /// A function naming an engine kernel ([`HostFunction::engine_kernel`]) also fails on an unknown
     /// kernel (`42883`) and on a signature, a declared fact or a declared cost the kernel does not
     /// allow (`22023`). A signature that shadows a built-in is accepted but never reached (built-ins
@@ -211,12 +212,12 @@ impl EnvironmentBuilder {
     /// Register a host aggregate (spec/design/extensibility.md §4.2.3), callable from SQL by its name
     /// wherever a built-in aggregate may be called. A name may be overloaded across argument types.
     /// Fails with `42704` for an unknown argument, state or result type; `22023` for a negative cost,
-    /// no argument types, a lane step over a type with no lane form, no final function when the
-    /// state type is not the result type, no initial state when the first argument type is not the
-    /// state type, an initial state that is NULL or not of the state type, or an empty component
+    /// a lane step over no arguments or a type with no lane form, no final function when the
+    /// state type is not the result type, a strict aggregate with no initial state and no first
+    /// argument of the state type, an initial state that is NULL or not of the state type, or an empty component
     /// identity (reserved for jed's own registrations); and `42723` when an aggregate with the same
-    /// name and argument types is already registered or a built-in or host function of another kind
-    /// (a scalar, set-returning or window function, or an ordered-set aggregate) has the name.
+    /// name and argument types is already registered or a function kind conflicts. A plain aggregate
+    /// can share a host-only name with a scalar as described in [`register_function`](Self::register_function).
     pub fn register_aggregate(mut self, a: crate::host_aggregate::HostAggregate) -> Result<Self> {
         Arc::make_mut(&mut self.contents.functions).register_aggregate(a)?;
         Ok(self)

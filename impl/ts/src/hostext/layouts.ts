@@ -13,7 +13,7 @@
 // names dedicated resolvers own and a collatable host result (builtin-registration.md §3.8, §3.3
 // item 8) — declared planner facts on ord_value and flag_value (builtin-registration.md §3.3
 // item 1) — seven functions over the kernel context, non-strict registration and size-scaled
-// cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4) — thirteen
+// cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4) — fourteen
 // functions naming engine kernels instead of callbacks, four of them bound to operators
 // (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5) — seven aggregates naming
 // engine aggregate kernels (builtin-registration.md §8 item 12 (a)) — thirteen functions with
@@ -963,8 +963,9 @@ function engineKernelAggregates(): KernelFn[] {
 
 // engineKernelFunctions name engine kernels (extensibility.md §4.2.5), registered in this order after
 // the context functions: the integer kernels over ord64, ord16 and i64, three text kernels over text,
-// ord_plus_restated, int64_add restating the kernel's facts, and magnitude, float_abs over a float
-// family slot with a promoted result. ord_plus, ord_minus, ord_quot and ord16_plus also
+// ord_plus_restated, int64_add restating the kernel's facts, magnitude, float_abs over a float
+// family slot with a promoted result, and a binary scalar overload of the ord_sum aggregate.
+// ord_plus, ord_minus, ord_quot and ord16_plus also
 // back the operators `ord64 + ord64`, `ord64 - ord64`, `ord64 / ord64` and `ord16 + ord16`
 // (registerLayouts).
 function engineKernelFunctions(): KernelFn[] {
@@ -985,6 +986,7 @@ function engineKernelFunctions(): KernelFn[] {
     // A family slot and a promoted result over a row kernel offered once its rows registered
     // through the public path (builtin-registration.md §7 step 6c item 3).
     { name: "magnitude", args: ["family:float"], result: "promoted", kernel: "float_abs" },
+    { name: "ord_sum", args: o64, result: "ord64", kernel: "int64_add" },
   ];
 }
 

@@ -1,6 +1,6 @@
 //! Host aggregates (spec/design/extensibility.md §4.2.3, layout-classes.md §13.6 step 6b) — the
-//! host seams the corpus cannot see: every registration error, 42723 both ways between host
-//! functions and host aggregates, that a lane step folds as the same row step does (rows, cost and
+//! host seams the corpus cannot see: every registration error, shared names on reopen,
+//! that a lane step folds as the same row step does (rows, cost and
 //! errors), that a grouped host aggregate gives the same rows and cost when its group table spills,
 //! and that `order_dependent` and the declared cost are recorded. Mirrors
 //! impl/go/host_aggregate_test.go.
@@ -310,7 +310,7 @@ fn host_aggregate_registration_errors() {
         "ok"
     );
 
-    // 42723 both ways between host functions and host aggregates.
+    // 42723 both ways between a scalar and an aggregate of the same arity.
     let both = || {
         HostFunction::new(
             "both",
@@ -424,6 +424,83 @@ fn host_lane_aggregate_matches_row_aggregate() {
 /// A process-unique temp path (tests in parallel processes must not share one).
 fn tmp(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{}-{name}", std::process::id()))
+}
+
+/// A database's binary aggregate predates the shared name in its new environment. It
+/// cannot change a call of the preloaded binary scalar into an aggregate on reopen.
+#[test]
+fn host_scalar_aggregate_reopen() {
+    let path = tmp("host_scalar_aggregate.jed");
+    let _ = std::fs::remove_file(&path);
+    let db = Database::create(&path, CreateOptions::default()).unwrap();
+    db.session(SessionOptions::default())
+        .query_outcome(
+            "CREATE AGGREGATE mix(text, text) (KERNEL = 'text_string_agg')",
+            &[],
+        )
+        .unwrap();
+    db.close().unwrap();
+
+    let join = || -> jed::HostKernel {
+        Box::new(|_, args| {
+            Ok(Value::Text(
+                args.iter().map(Value::render).collect::<Vec<_>>().join("|"),
+            ))
+        })
+    };
+    let environment = Environment::builder()
+        .register_aggregate(sum_sq_row("mix"))
+        .unwrap()
+        .register_aggregate(HostAggregate::engine_kernel(
+            "mix",
+            Vec::<&str>::new(),
+            "i64",
+            "star_count",
+        ))
+        .unwrap()
+        .register_function(
+            HostFunction::new("mix", vec!["text", "text", "text"], "text", join())
+                .param_names(&["x", "y", "z"])
+                .defaults(vec![Value::Text("z".into())]),
+        )
+        .unwrap()
+        .register_function(
+            HostFunction::new("mix", vec!["i64", "i64[]"], "text", join()).variadic(),
+        )
+        .unwrap()
+        .build();
+    let db = Database::open_with_options(
+        &path,
+        OpenOptions {
+            environment,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut s = db.session(SessionOptions::default());
+    let text = |v: &str| Value::Text(v.into());
+    assert_eq!(
+        run(&mut s, "SELECT mix('a'::text, 'b'::text), mix(2), mix(*)").0,
+        vec![vec![text("a|b|z"), Value::Int(4), Value::Int(1)]]
+    );
+    assert_eq!(
+        run(&mut s, "SELECT mix(y => 'b', x => 'a'), mix(1, 2, 3, 4)").0,
+        vec![vec![text("a|b|z"), text("1|{2,3,4}")]]
+    );
+    for sql in [
+        "SELECT mix(VARIADIC 2)",
+        "SELECT mix(VARIADIC 2) OVER ()",
+        "SELECT mix(x => 2) OVER ()",
+    ] {
+        assert_eq!(
+            s.query_outcome(sql, &[]).unwrap_err().code(),
+            "42883",
+            "{sql}"
+        );
+    }
+    drop(s);
+    db.close().unwrap();
+    let _ = std::fs::remove_file(&path);
 }
 
 /// Run a query, returning `(rows, cost)`.

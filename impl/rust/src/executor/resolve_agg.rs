@@ -1953,7 +1953,10 @@ pub(crate) fn route_host_ordered_set(
     params: &mut ParamTypes,
 ) -> Option<Result<(RExpr, ResolvedType)>> {
     let reg = host_registry(scope);
-    if !reg.is_ordered_set_aggregate(name) && !(within_group.is_some() && reg.is_aggregate(name)) {
+    if !reg.is_ordered_set_aggregate(name)
+        && !within_group
+            .is_some_and(|keys| reg.is_host_aggregate_call(name, args.len() + keys.len()))
+    {
         return None;
     }
     Some(resolve_host_ordered_set(
@@ -2885,15 +2888,23 @@ pub(crate) fn no_agg_overload(func: &str) -> EngineError {
     .hinted(error_hint::FUNCTION_NO_MATCH)
 }
 
-/// Whether a call of `name` is an aggregate call in an environment with host registry `hosts`: a
-/// built-in aggregate's name or a host aggregate's (extensibility.md §4.2.3). Every syntactic
-/// aggregate check goes through it; free when no host aggregate is registered.
-pub(crate) fn is_aggregate_call(name: &str, hosts: &crate::extension::ExtensionRegistry) -> bool {
-    hosts.reserved_tier().is_aggregate_name(name) || hosts.is_aggregate(name)
+/// Syntactic aggregate detection counts WITHIN GROUP keys as arguments and `*` as zero.
+/// An ordinary in-aggregate ORDER BY, DISTINCT, OVER and FILTER leave the arity unchanged.
+pub(crate) fn is_aggregate_expr(e: &Expr, hosts: &crate::extension::ExtensionRegistry) -> bool {
+    matches!(e, Expr::FuncCall { name, args, within_group, .. }
+        if is_aggregate_call(name, args.len() + within_group.as_deref().map_or(0, Vec::len), hosts))
 }
 
-/// The kind of a function name (builtin-registration.md D10): every registration under a name is
-/// of the kind the first one fixed, and jed's own names come first.
+/// A preloaded scalar and aggregate sharing a name are distinguished by arity before typing.
+pub(crate) fn is_aggregate_call(
+    name: &str,
+    arity: usize,
+    hosts: &crate::extension::ExtensionRegistry,
+) -> bool {
+    hosts.reserved_tier().is_aggregate_name(name) || hosts.is_host_aggregate_call(name, arity)
+}
+
+/// The kind of a function registration (builtin-registration.md D10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FuncKind {
     /// A scalar function, a dedicated resolver's included.
@@ -3087,7 +3098,8 @@ fn resolve_window_spec(
     let lname = name.to_string();
     // `f(*)` calls a window function of no arguments (PostgreSQL); on a name that is neither a
     // window function nor an aggregate it is the scalar call's error (star_not_aggregate).
-    let star = if star && host.is_none() && !is_aggregate_call(&lname, host_registry(scope)) {
+    let is_agg = is_aggregate_call(&lname, args.len(), host_registry(scope));
+    let star = if star && host.is_none() && !is_agg {
         if !reserved_of(scope).is_window_only_name(&lname) {
             return Err(star_not_aggregate(scope, &lname, params));
         }
@@ -3117,7 +3129,7 @@ fn resolve_window_spec(
         // A catalog window function (window.md §4): its arguments typed by the row's shape, then the
         // kernel of the call form bound (builtin-registration.md §7 step 6c item 1 (c)).
         resolve_window_row_call(scope, &lname, args, star, w, sub, params, &mut wargs)?
-    } else if is_aggregate_call(&lname, host_registry(scope)) {
+    } else if is_agg {
         // An aggregate used as a window function (S3): reuse the aggregate overload resolution to
         // get the plan + result type; apply_window_stage folds it over the default frame (running
         // with a window ORDER BY, whole-partition without — spec/design/window.md §6).

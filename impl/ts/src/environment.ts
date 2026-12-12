@@ -484,9 +484,9 @@ export class EnvironmentBuilder {
   // may be overloaded across argument types, a built-in function's name included. 22023 on a negative
   // cost, an empty component identity (reserved for jed's own registrations), not exactly one kernel,
   // or an engine kernel whose contract or facts the spec does not meet; 42883 on an unknown engine
-  // kernel; 42704 on an unknown type, 42723
-  // on a duplicate (name, argTypes) signature or a name that is a built-in or host aggregate's, a
-  // built-in window function's or a built-in set-returning function's.
+  // kernel; 42704 on an unknown type, 42723 on a duplicate (name, argTypes) signature or a name
+  // conflicting with another kind. A host scalar and plain aggregate may share a non-built-in
+  // name at disjoint argument counts, including defaulted and variadic calls.
   registerFunction(spec: HostFunctionSpec): this {
     const entry = newHostFunction(
       this.contents.functions,
@@ -507,8 +507,8 @@ export class EnvironmentBuilder {
   // form, no final when the state type is not the result type, no initial state when the first
   // argument type is not the state type, an initial state that is NULL or not of the state type, or an
   // empty component identity; 42723 when an aggregate with the same name and argument types is already
-  // registered or a built-in or host function of another kind (a scalar, set-returning or window
-  // function, or an ordered-set aggregate) has the name. An aggregate naming an engine aggregate
+  // registered or the name conflicts with another kind (see registerFunction).
+  // An aggregate naming an engine aggregate
   // kernel (spec.engineKernel) is checked against the kernel's contract and facts instead
   // (HostAggregateSpec.engineKernel lists its errors).
   registerAggregate(spec: HostAggregateSpec): this {

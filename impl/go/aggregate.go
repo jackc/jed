@@ -1721,10 +1721,8 @@ func exprHasAggregate(e exprNode, hosts *hostRegistry) bool {
 	case exprFuncCall:
 		// An aggregate name carrying OVER (inline or a named-window reference) is a WINDOW
 		// function, not a bare aggregate (so a `sum(x) OVER ()` / `sum(x) OVER w` query is a window
-		// query, not an aggregate query). Mirrors Rust: (over.is_none() && over_name.is_none() &&
-		// is_aggregate_name(name)) || any arg has an aggregate. (Detection runs before the
-		// OVER-name desugar.)
-		if e.FuncCall.Over == nil && e.FuncCall.OverName == "" && isAggregateCall(e.FuncCall.Name, hosts) {
+		// query, not an aggregate query). Detection runs before the OVER-name desugar.
+		if e.FuncCall.Over == nil && e.FuncCall.OverName == "" && isAggregateCall(e.FuncCall, hosts) {
 			return true
 		}
 		// A hypothetical-set name with a WITHIN GROUP clause (`rank(x) WITHIN GROUP (…)`) is an

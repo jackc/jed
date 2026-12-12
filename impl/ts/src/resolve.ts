@@ -39,6 +39,7 @@ import {
   resolvedToScalar,
   containsTimestamptz,
   rejectDefaultStructure,
+  rejectNamed,
   resolvedTypeEqual,
   resolvedTypeOf,
   resolvedTypeOfCol,
@@ -1897,6 +1898,18 @@ function resolveFuncCallExpr(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
+  // A scalar overload's call notation cannot apply to the aggregate. Check before OVER
+  // and WITHIN GROUP take their own resolution paths (D10).
+  const reg = hostRegistryOf(scope);
+  if (
+    (e.variadic || e.argNames.length > 0) &&
+    reg !== null &&
+    reg.hasMixedKinds(e.name) &&
+    reg.isHostAggregateCall(e)
+  ) {
+    rejectNamed(e.name, e.argNames);
+    if (e.variadic) throw noFuncOverload(e.name);
+  }
   // A hypothetical-set aggregate (rank/dense_rank/percent_rank/cume_dist — aggregates.md §19) is
   // one of these window-function names used WITH a WITHIN GROUP clause; that clause routes it here
   // instead of the window path. OVER + WITHIN GROUP together is 0A000.
@@ -1945,15 +1958,12 @@ function resolveFuncCallExpr(
   // A host ordered-set aggregate's name, or WITHIN GROUP on a host aggregate's name
   // (extensibility.md §4.2.11): PostgreSQL's ordered-set call rules, OVER and a missing WITHIN
   // GROUP included.
-  {
-    const reg = hostRegistryOf(scope);
-    if (
-      reg !== null &&
-      (reg.isOrderedSetAggregate(e.name) ||
-        (e.withinGroup !== undefined && e.withinGroup !== null && reg.isAggregate(e.name)))
-    ) {
-      return resolveHostOrderedSet(scope, e, ag, params);
-    }
+  if (
+    reg !== null &&
+    (reg.isOrderedSetAggregate(e.name) ||
+      (e.withinGroup !== undefined && e.withinGroup !== null && reg.isHostAggregateCall(e)))
+  ) {
+    return resolveHostOrderedSet(scope, e, ag, params);
   }
   // WITHIN GROUP on a non-ordered-set function (an ordinary aggregate or a scalar function) is
   // 42883 — PG models it as a missing overload (`sum(numeric, numeric) does not exist`).
@@ -1996,11 +2006,7 @@ function resolveFuncCallExpr(
     // rows for which the filter is TRUE; a pure (non-aggregate) window function with FILTER is
     // PG's own 0A000 ("FILTER is not implemented for non-aggregate window functions"). The filter
     // is threaded into the WindowSpec and applied in the window stage.
-    if (
-      e.filter !== undefined &&
-      e.filter !== null &&
-      !isAggregateCall(e.name, hostRegistryOf(scope))
-    ) {
+    if (e.filter !== undefined && e.filter !== null && !isAggregateCall(e, reg)) {
       throw engineError(
         "feature_not_supported",
         "FILTER is not implemented for non-aggregate window functions",

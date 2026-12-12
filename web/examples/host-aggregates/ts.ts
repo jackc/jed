@@ -36,6 +36,14 @@ export function configure(builder: EnvironmentBuilder): void {
     final: (_ctx, state) => textValue(`[${(state as { kind: 'text'; text: string }).text}]`),
     orderDependent: true
   });
+
+  // tags(prefix, tag) runs once per row. The unary tags above collects the results.
+  builder.registerFunction({
+    name: 'tags',
+    argTypes: ['text', 'text'],
+    result: 'text',
+    engineKernel: 'text_concat'
+  });
 }
 
 // In a separate Node application module:
@@ -45,7 +53,7 @@ export function configure(builder: EnvironmentBuilder): void {
 // await db.execute('CREATE TABLE sale (id i32 PRIMARY KEY, region text, qty i64, tag text)');
 // await db.execute(`INSERT INTO sale VALUES
 //   (1, 'north', 3, 'gift'), (2, 'north', 4, NULL), (3, 'south', 2, 'bulk'), (4, 'south', NULL, 'gift')`);
-// await db.all(`SELECT region, sum_sq(qty) AS sq, tags(tag ORDER BY tag) FILTER (WHERE qty IS NOT NULL) AS tags
+// await db.all(`SELECT region, sum_sq(qty) AS sq, tags(tags('sale-', tag) ORDER BY tag) FILTER (WHERE qty IS NOT NULL) AS tags
 //   FROM sale GROUP BY region ORDER BY region`);
-// // [{ region: 'north', sq: 25n, tags: '[gift]' }, { region: 'south', sq: 4n, tags: '[bulk]' }]
+// // [{ region: 'north', sq: 25n, tags: '[sale-gift]' }, { region: 'south', sq: 4n, tags: '[sale-bulk]' }]
 // await db.close();

@@ -59,7 +59,7 @@ export function rejectGeneratedStructure(e: Expr, hosts: HostFunctions | null): 
           "window functions are not allowed in column generation expressions",
         );
       }
-      if (isAggregateCall(e.name, hosts)) {
+      if (isAggregateCall(e, hosts)) {
         throw engineError(
           "grouping_error",
           "aggregate functions are not allowed in column generation expressions",

@@ -121,7 +121,7 @@ func TestHostAggregateRegistrationErrors(t *testing.T) {
 		t.Fatalf("overload: %v", err)
 	}
 
-	// 42723 both ways between host functions and host aggregates.
+	// A scalar and an aggregate taking the same argument count conflict in both orders.
 	fn := NewHostFunction("both", []string{"i64"}, "i64", func(_ *HostContext, args []Value) (Value, error) { return args[0], nil })
 	b = NewEnvironmentBuilder()
 	if err := b.RegisterFunction(fn); err != nil {

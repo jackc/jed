@@ -62,6 +62,13 @@ func main() {
 		log.Fatal(err)
 	}
 
+	// tags(prefix, tag) runs once per row. The unary tags above collects the results.
+	err = builder.RegisterFunction(jed.NewEngineKernelFunction(
+		"tags", []string{"text", "text"}, "text", "text_concat"))
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: builder.Build()})
 	if err != nil {
 		log.Fatal(err)
@@ -74,7 +81,7 @@ func main() {
 		(1, 'north', 3, 'gift'), (2, 'north', 4, NULL), (3, 'south', 2, 'bulk'), (4, 'south', NULL, 'gift')`)
 
 	rows, err := db.Query(ctx, `
-		SELECT region, sum_sq(qty), tags(tag ORDER BY tag) FILTER (WHERE qty IS NOT NULL)
+		SELECT region, sum_sq(qty), tags(tags('sale-', tag) ORDER BY tag) FILTER (WHERE qty IS NOT NULL)
 		FROM sale GROUP BY region ORDER BY region`)
 	if err != nil {
 		log.Fatal(err)
@@ -82,8 +89,8 @@ func main() {
 	defer rows.Close()
 	for rows.Next() {
 		r := rows.Row()
-		// north 25 [gift]
-		// south 4 [bulk]
+		// north 25 [sale-gift]
+		// south 4 [sale-bulk]
 		fmt.Printf("%s %s %s\n", r[0], r[1], r[2])
 	}
 	if err := rows.Err(); err != nil {

@@ -23,8 +23,8 @@ pub(crate) fn reject_check_structure(e: &Expr, hosts: &ExtensionRegistry) -> Res
             SqlState::UndefinedParameter,
             format!("there is no parameter ${n}"),
         )),
-        Expr::FuncCall { name, args, .. } => {
-            if is_aggregate_call(name, hosts) {
+        Expr::FuncCall { args, .. } => {
+            if is_aggregate_expr(e, hosts) {
                 return Err(EngineError::new(
                     SqlState::GroupingError,
                     "aggregate functions are not allowed in check constraints",
@@ -160,8 +160,8 @@ pub(crate) fn reject_default_structure(e: &Expr, hosts: &ExtensionRegistry) -> R
             SqlState::UndefinedParameter,
             format!("there is no parameter ${n}"),
         )),
-        Expr::FuncCall { name, args, .. } => {
-            if is_aggregate_call(name, hosts) {
+        Expr::FuncCall { args, .. } => {
+            if is_aggregate_expr(e, hosts) {
                 return Err(EngineError::new(
                     SqlState::GroupingError,
                     "aggregate functions are not allowed in DEFAULT expressions",

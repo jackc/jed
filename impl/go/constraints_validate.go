@@ -24,7 +24,7 @@ func rejectCheckStructure(e exprNode, hosts *hostRegistry) error {
 		return newError(UndefinedParameter,
 			"there is no parameter $"+strconv.FormatUint(e.Param, 10))
 	case exprFuncCall:
-		if isAggregateCall(e.FuncCall.Name, hosts) {
+		if isAggregateCall(e.FuncCall, hosts) {
 			return newError(GroupingError,
 				"aggregate functions are not allowed in check constraints")
 		}
@@ -208,7 +208,7 @@ func rejectDefaultStructure(e exprNode, hosts *hostRegistry) error {
 		return newError(UndefinedParameter,
 			"there is no parameter $"+strconv.FormatUint(e.Param, 10))
 	case exprFuncCall:
-		if isAggregateCall(e.FuncCall.Name, hosts) {
+		if isAggregateCall(e.FuncCall, hosts) {
 			return newError(GroupingError,
 				"aggregate functions are not allowed in DEFAULT expressions")
 		}

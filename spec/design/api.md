@@ -1654,9 +1654,10 @@ synchronous core that the worker configures.
   weight, cost.md §6 design (a)). There is no cross-core declaration (extensibility.md §10 is design,
   not built). Registration errors: a negative cost or an empty component identity is `22023`; an
   unknown type name is `42704` (Go/TS, which name types by string); a second function with an
-  **identical** `(name, arg-types)` signature, or a name of another kind (a built-in or host
-  aggregate's, a window function's, a set-returning function's), is `42723` (signature-level — a
-  host may overload a name across argument types).
+  **identical** `(name, arg-types)` signature or a conflicting kind is `42723`. Overloads can
+  differ by argument type. A scalar and a plain aggregate registered under a host-only name
+  must accept disjoint argument counts, including defaulted and variadic forms
+  ([extensibility.md §4.2](extensibility.md)).
 - **Batch kernels.** A function may instead carry a **batch kernel** — column-major arguments
   (`args[j][i]` is argument `j` of row `i`, never NULL) in, one appended result per row out; on
   error, the count of results appended is the failing row (extensibility.md §4.2.1). Where the
@@ -1792,8 +1793,8 @@ A host **aggregate** (`RegisterAggregate` / `register_aggregate` / `registerAggr
 PostgreSQL's `CREATE AGGREGATE`, strict by default: argument, state and result types, an optional
 initial state, a row or lane step `(state, args) → state` and an optional final `state → result`,
 each step charged the declared cost. It is called wherever a built-in aggregate may be (grouped,
-`FILTER`, `DISTINCT`, an in-aggregate `ORDER BY`, `OVER`); its name is fresh or a built-in plain
-aggregate's. It may also be non-strict (`WithStrict(false)`),
+`FILTER`, `DISTINCT`, an in-aggregate `ORDER BY`, `OVER`). It may overload a plain aggregate
+or share a host scalar's name at disjoint argument counts. It may also be non-strict (`WithStrict(false)`),
 over no arguments (called `name(*)`), polymorphic, stable or volatile (`WithVolatility`, so its
 step and final read the input collation and the session through their context), declared to keep
 its inputs (`KeepsInputs()`, charged to query memory) and given a moving implementation for sliding

@@ -161,19 +161,32 @@ func (b *EnvironmentBuilder) LoadTimeZoneData(data []byte) error {
 // overloaded across argument types, a built-in function's name included. It fails with SQLSTATE
 // 22023 for a negative cost or an empty component identity (reserved for jed's own registrations),
 // 42704 for an unknown argument or result type name, and 42723 when a function with the same name
-// and argument types is already registered or the name is a built-in or host aggregate's, a
-// built-in window function's or a built-in set-returning function's. A function with the same
-// signature as a built-in is accepted but never called: the built-in wins.
+// and argument types is already registered or the name has another kind. A host scalar and
+// a plain host aggregate may share a non-built-in name if they accept disjoint argument counts,
+// including defaults and variadic forms. A function with the same signature as a built-in is
+// accepted but never called: the built-in wins.
 func (b *EnvironmentBuilder) RegisterFunction(f *HostFunction) error {
 	entry, err := b.resolveHostFunction(f)
 	if err != nil {
 		return err
 	}
-	if err := b.checkNameKind("host function", entry.name, entry.funcKind()); err != nil {
+	if err := b.checkBuiltinNameKind("host function", entry.name, entry.funcKind()); err != nil {
 		return err
 	}
+	for i := range b.aggregates {
+		if a := &b.aggregates[i]; a.conflictsWith(&entry) {
+			return hostKindConflict("host function", entry.name, a.kind())
+		}
+	}
 	for i := range b.functions {
-		if b.functions[i].name == entry.name && sameSlots(b.functions[i].signatureSlots(), entry.signatureSlots()) {
+		other := &b.functions[i]
+		if other.name != entry.name {
+			continue
+		}
+		if k := other.funcKind(); k != entry.funcKind() {
+			return hostKindConflict("host function", entry.name, k)
+		}
+		if sameSlots(other.signatureSlots(), entry.signatureSlots()) {
 			return newError(DuplicateFunction, "host function "+f.name+" already registered with this signature")
 		}
 	}

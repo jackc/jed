@@ -1,7 +1,7 @@
 package jed
 
 // Registration rules of builtin-registration.md §7 step 0 that are host-API surface (CLAUDE.md §7):
-// one kind per function name (D10), the reserved empty component (D5), and the volatility rule of a
+// function kinds by name and arity (D10), the reserved empty component (D5), and the volatility rule of a
 // host call as a plan-time constant (§3.3 item 2). The resolution, EXPLAIN and collation halves are
 // in the corpus (types/host_consistency_jed.test).
 
@@ -15,7 +15,7 @@ import (
 
 // TestHostFunctionNameKind: a host scalar function may take a built-in scalar function's name (an
 // overload), never an aggregate's, an ordered-set aggregate's, a window function's or a
-// set-returning function's (42723); and one kind per name holds between host registrations too.
+// set-returning function's (42723), even at a different arity.
 func TestHostFunctionNameKind(t *testing.T) {
 	t.Parallel()
 	kernel := func(_ *HostContext, args []Value) (Value, error) { return args[0], nil }
@@ -48,7 +48,7 @@ func TestHostFunctionNameKind(t *testing.T) {
 		})
 	}
 	step := func(_ *HostContext, state Value, args []Value) (Value, error) { return state, nil }
-	// A host aggregate may overload a built-in plain aggregate, never take another kind's name.
+	// A host aggregate may overload a built-in plain aggregate, never a different built-in kind.
 	for _, c := range []struct {
 		name string
 		code string
@@ -70,14 +70,85 @@ func TestHostFunctionNameKind(t *testing.T) {
 			t.Fatalf("RegisterAggregate(%s): got %q (%v), want %q", c.name, got, err, c.code)
 		}
 	}
-	// Between host registrations: the first fixes the kind, so a host function under a host
-	// aggregate's name is 42723 (and the other way, TestHostAggregateRegistrationErrors).
-	b := NewEnvironmentBuilder()
-	if err := b.RegisterAggregate(NewHostAggregate("acc", []string{"i64"}, "i64", "i64", step)); err != nil {
+}
+
+// Host scalar and aggregate overloads check all callable arities in either registration
+// order, including across components.
+func TestHostScalarAggregateArities(t *testing.T) {
+	t.Parallel()
+	step := func(_ *HostContext, state Value, _ []Value) (Value, error) { return state, nil }
+	agg := func(args ...string) *HostAggregate {
+		return NewHostAggregate("f", args, "i64", "i64", step).WithInitial(IntValue(0))
+	}
+	scalar := func(args ...string) *HostFunction { return NewHostFunction("f", args, "text", joinKernel) }
+	for _, c := range []struct {
+		name string
+		f    *HostFunction
+		a    *HostAggregate
+		code string
+	}{
+		{"disjoint", scalar("i64", "i64"), agg("i64"), ""},
+		{"default", scalar("i64", "i64").WithDefaults(IntValue(1)), agg("text"), "42723"},
+		{"all defaults", scalar("i64").WithDefaults(IntValue(1)), agg(), "42723"},
+		{"variadic spread", scalar("i64[]").WithVariadic(), agg("i64", "i64"), "42723"},
+		{"variadic array", scalar("i64[]").WithVariadic(), agg("i64[]"), "42723"},
+		{"below variadic", scalar("i64", "i64[]").WithVariadic(), agg("i64"), ""},
+		{"ordered set", scalar(), NewHostOrderedSetAggregate("f", nil, []string{"i64"}, "i64", "i64", step), "42723"},
+		{"window", NewHostWindowFunction("f", nil, "i64", func(*HostContext, *HostWindow) (Value, error) { return IntValue(0), nil }), agg("i64"), "42723"},
+		{"set", NewHostSetFunction("f", nil, "i64", func(*HostContext, []Value) (HostRows, error) { return nil, nil }), agg("i64"), "42723"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for _, aggregateFirst := range []bool{false, true} {
+				b := NewEnvironmentBuilder()
+				first := func(b *EnvironmentBuilder) error { return b.RegisterFunction(c.f) }
+				second := func(b *EnvironmentBuilder) error { return b.RegisterAggregate(c.a) }
+				if aggregateFirst {
+					first, second = second, first
+				}
+				if err := b.Component("one", first); err != nil {
+					t.Fatal(err)
+				}
+				if err := b.Component("two", second); errCodeOf(err) != c.code {
+					t.Fatalf("aggregate first %v: got %v, want %q", aggregateFirst, err, c.code)
+				}
+			}
+		})
+	}
+}
+
+// A database can have been created before its environment gained the overloaded name.
+// The file's binary aggregate must not change how the preloaded binary scalar is classified.
+func TestHostScalarAggregateReopen(t *testing.T) {
+	t.Parallel()
+	db := dbExt(t, goldenEnv(), "CREATE AGGREGATE mix(text, text) (KERNEL = 'text_string_agg')")
+	image, err := db.toImage(goldenPageSize, 1)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := b.RegisterFunction(NewHostFunction("acc", []string{"text"}, "text", kernel)); errCodeOf(err) != "42723" {
-		t.Fatalf("function over a host aggregate: got %v, want 42723", err)
+	b := aggEnv(t, sumSqRow("mix"), NewEngineKernelAggregate("mix", nil, "i64", "star_count")).ToBuilder()
+	if err := b.RegisterFunction(NewHostFunction("mix", []string{"text", "text", "text"}, "text", joinKernel).
+		WithParamNames("x", "y", "z").WithDefaults(TextValue("z"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RegisterFunction(NewHostFunction("mix", []string{"i64", "i64[]"}, "text", joinKernel).WithVariadic()); err != nil {
+		t.Fatal(err)
+	}
+	e, err := loadEngine(image, b.Build())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ sql, want string }{
+		{"SELECT mix('a'::text, 'b'::text), mix(2), mix(*)", "a|b|z|4|1"},
+		{"SELECT mix(y => 'b', x => 'a'), mix(1, 2, 3, 4)", "a|b|z|1|{2,3,4}"},
+	} {
+		if got := queryJoinedInternal(t, e, c.sql); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.sql, got, c.want)
+		}
+	}
+	for _, sql := range []string{"SELECT mix(VARIADIC 2)", "SELECT mix(VARIADIC 2) OVER ()", "SELECT mix(x => 2) OVER ()"} {
+		if code := paramErrCode(t, e, sql); code != "42883" {
+			t.Errorf("%s: got %s, want 42883", sql, code)
+		}
 	}
 }
 

@@ -380,18 +380,31 @@ func (h *hostAggEntry) argResolved() []resolvedType {
 // moving implementation), or an empty component identity (reserved for jed's own registrations);
 // and 42723 when an aggregate with the same name and argument types is already registered or a
 // built-in or host function of another kind (a scalar, set-returning or window function, or an
-// ordered-set aggregate) has the name.
+// ordered-set aggregate) has the name. A plain host aggregate may share a non-built-in
+// name with a host scalar when they accept disjoint argument counts (see [EnvironmentBuilder.RegisterFunction]).
 func (b *EnvironmentBuilder) RegisterAggregate(a *HostAggregate) error {
 	entry, err := b.resolveHostAggregate(a)
 	if err != nil {
 		return err
 	}
-	if err := b.checkNameKind("host aggregate", entry.name, entry.kind()); err != nil {
+	if err := b.checkBuiltinNameKind("host aggregate", entry.name, entry.kind()); err != nil {
 		return err
 	}
 	for i := range b.aggregates {
-		if b.aggregates[i].name == entry.name && sameAggSig(&b.aggregates[i], &entry) {
+		other := &b.aggregates[i]
+		if other.name != entry.name {
+			continue
+		}
+		if k := other.kind(); k != entry.kind() {
+			return hostKindConflict("host aggregate", entry.name, k)
+		}
+		if sameAggSig(other, &entry) {
 			return newError(DuplicateFunction, "host aggregate "+a.name+" already registered with this signature")
+		}
+	}
+	for i := range b.functions {
+		if f := &b.functions[i]; entry.conflictsWith(f) {
+			return hostKindConflict("host aggregate", entry.name, f.funcKind())
 		}
 	}
 	entry.component = b.noteComponent()
@@ -742,8 +755,7 @@ func (h *hostAggEntry) bindCall(reg *hostRegistry, ctys []resolvedType, result r
 	return &c, nil
 }
 
-// funcKind is the kind of a function name (builtin-registration.md D10): every registration under a
-// name is of the kind the first one fixed, and jed's own names come first.
+// funcKind is the kind of a function registration (builtin-registration.md D10).
 type funcKind int
 
 const (
@@ -792,38 +804,21 @@ func (t *reservedTier) kind(name string) funcKind {
 	return funcKindNone
 }
 
-// nameKind is the kind of name in the builder: a built-in name's, else the kind of the host
-// registration that took it first (a host function's or a host aggregate's).
-func (b *EnvironmentBuilder) nameKind(name string) (funcKind, bool) {
-	if k := b.reservedTier().kind(name); k != funcKindNone {
-		return k, true
-	}
-	for i := range b.aggregates {
-		if b.aggregates[i].name == name {
-			return b.aggregates[i].kind(), false
-		}
-	}
-	for i := range b.functions {
-		if b.functions[i].name == name {
-			return b.functions[i].funcKind(), false
-		}
-	}
-	return funcKindNone, false
+// conflictsWith allows a host-only scalar and plain aggregate to share a name if every
+// call's kind is determined by its argument count, including defaulted and variadic calls.
+func (a *hostAggEntry) conflictsWith(f *hostFuncEntry) bool {
+	return a.name == f.name && (a.orderedSet || !f.scalar() || f.takesArgCount(len(a.argTypes)))
 }
 
-// checkNameKind is the one-kind-per-name rule at registration (builtin-registration.md D10): what (a
-// "host function" or a "host aggregate") registers a name of kind want, 42723 when a built-in or an
-// earlier host registration fixed the name as another kind.
-func (b *EnvironmentBuilder) checkNameKind(what, name string, want funcKind) error {
-	k, builtin := b.nameKind(name)
-	if k == funcKindNone || k == want {
-		return nil
+func hostKindConflict(what, name string, k funcKind) error {
+	return newError(DuplicateFunction, what+" "+name+": a host "+k.describe()+" has this name")
+}
+
+func (b *EnvironmentBuilder) checkBuiltinNameKind(what, name string, want funcKind) error {
+	if k := b.reservedTier().kind(name); k != funcKindNone && k != want {
+		return newError(DuplicateFunction, what+" "+name+": a built-in "+k.describe()+" has this name")
 	}
-	origin := "a host "
-	if builtin {
-		origin = "a built-in "
-	}
-	return newError(DuplicateFunction, what+" "+name+": "+origin+k.describe()+" has this name")
+	return nil
 }
 
 // checkComponentID rejects the reserved empty component identity (builtin-registration.md D5, §3.6
@@ -1076,8 +1071,7 @@ func (h *hostAggEntry) fresh() (Value, bool) {
 	return NullValue(), !h.stepStrict
 }
 
-// isAggregate reports whether a host aggregate of this name is registered — the classification gate
-// beside the built-in aggregate names (isAggregateCall). nil-safe, and free when none is registered.
+// isAggregate checks the name alone for SQL definitions (D12). Calls use isAggregateCall.
 func (r *hostRegistry) isAggregate(name string) bool {
 	if r == nil {
 		return false
@@ -1085,8 +1079,8 @@ func (r *hostRegistry) isAggregate(name string) bool {
 	return len(r.aggregatesNamed(name)) > 0
 }
 
-// isOrderedSetAggregate reports whether name is a host ordered-set aggregate's (one kind per name,
-// D10, so every overload of it is one). nil-safe.
+// isOrderedSetAggregate reports whether name is a host ordered-set aggregate's. Every overload
+// of an ordered-set name is one (D10). nil-safe.
 func (r *hostRegistry) isOrderedSetAggregate(name string) bool {
 	if r == nil {
 		return false
@@ -1115,9 +1109,36 @@ func (r *hostRegistry) aggregateOverloads(name string, arity int) []int {
 // aggregate returns the registered aggregate at id.
 func (r *hostRegistry) aggregate(id int) *hostAggEntry { return &r.aggregates[id] }
 
-// isAggregateCall reports whether a call of name is an aggregate call in an environment with host
-// registry hosts: a built-in aggregate's name or a host aggregate's (extensibility.md §4.2.3). Every
-// syntactic aggregate check goes through it.
-func isAggregateCall(name string, hosts *hostRegistry) bool {
-	return hosts.reservedTier().isAggregateName(name) || hosts.isAggregate(name)
+// isAggregateCall classifies by name except for a host scalar and aggregate sharing a name.
+// Registration ensures the latter can be disambiguated by arity before grouping is resolved.
+func isAggregateCall(fc *funcCallExpr, hosts *hostRegistry) bool {
+	return hosts.reservedTier().isAggregateName(fc.Name) || hosts.isHostAggregateCall(fc)
+}
+
+// Only preloaded pairs share a name by arity. A database's definitions follow the
+// environment's registrations in each index.
+func (r *hostRegistry) sharedAggregateName(name string) bool {
+	aggs, fns := r.aggregatesNamed(name), r.functionsNamed(name)
+	return len(aggs) > 0 && aggs[0] < r.aggFileBase && len(fns) > 0 && fns[0] < r.fileBase
+}
+
+func (r *hostRegistry) isHostAggregateCall(fc *funcCallExpr) bool {
+	aggs := r.aggregatesNamed(fc.Name)
+	if len(aggs) == 0 {
+		return false
+	}
+	if !r.sharedAggregateName(fc.Name) {
+		return true
+	}
+	// As in resolveHostOrderedSet, WITHIN GROUP keys count as arguments. Star has none.
+	arity := len(fc.Args) + len(fc.WithinGroup)
+	for _, id := range aggs {
+		if id >= r.aggFileBase {
+			break // A file aggregate cannot redirect a preloaded scalar call on reopen.
+		}
+		if len(r.aggregates[id].argTypes) == arity {
+			return true
+		}
+	}
+	return false
 }

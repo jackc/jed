@@ -1503,26 +1503,21 @@ scalar-function semantics in [functions.md](functions.md) §9; this section is t
 and the disambiguation, the established grammar.md/semantics split (§15 does the same for
 joins).
 
-**Aggregate and scalar names resolve.** A function name resolves to one of the five
-aggregates — `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`
-([../functions/catalog.toml](../functions/catalog.toml), `kind = "aggregate"`) — or to a
-scalar function — `abs`, `round` (`kind = "function"`, [functions.md](functions.md) §9).
-Any other name is **`42883`** (`undefined_function`,
-[../errors/registry.toml](../errors/registry.toml)), resolved like an unknown type name
-(§6). The two kinds are syntactically identical and disambiguated at **resolve** time: an
-aggregate folds a set of rows and is constrained to projection/`HAVING` contexts (an
-aggregate in `WHERE` / a `JOIN ON` / a `GROUP BY` key, or nested in another aggregate, is
-`42803`); a scalar function maps values **per row** and is legal **anywhere an expression
-is**.
+**Aggregate and scalar calls.** Resolution distinguishes the two kinds before typing the
+arguments. The registered name selects the kind, with one exception. When a preloaded host
+scalar and plain aggregate share a name, the call's argument count selects the kind
+([extensibility.md §4.2.3](extensibility.md)). An unknown name is **`42883`**
+(`undefined_function`). An aggregate folds a set of rows. Calling one in `WHERE`, a
+`JOIN ON`, a `GROUP BY` key or another aggregate raises `42803`. A scalar function maps
+values per row and can appear in those positions.
 
 **The argument(s).** `COUNT(*)` is the row counter — `*` stands for *no argument*, so `f(*)` is
 `f()` and takes only an aggregate or window function of no arguments; on any other name it is
 `42883` (no zero-argument form) or `42809` (one that is not an aggregate) — [aggregates.md](aggregates.md)
 §5 "`f(*)`". Otherwise a call takes a
-**comma-separated list of general expressions**: each aggregate takes exactly **one**
-(`SUM(a + 1)`, `MIN(t.c)`, `COUNT(expr)`) — a second argument matches no aggregate overload
-and is `42883`; `abs` takes **one** (`abs(a - b)`); `round` takes **one or two**
-(`round(x)`, `round(x, 2)`). **`DISTINCT` inside the parens** (`COUNT(DISTINCT x)`) folds
+**comma-separated list of general expressions**. The overload determines how many arguments
+it accepts. For example, `SUM(a + 1)` and `abs(a - b)` take one, `string_agg(s, ',')` takes two
+and `round` takes one or two. **`DISTINCT` inside the parens** (`COUNT(DISTINCT x)`) folds
 only the distinct argument values ([aggregates.md](aggregates.md) §5): the parser accepts a
 leading `DISTINCT` (an argument is required, `DISTINCT )` is `42601`; it may not combine with
 `*`, `DISTINCT *` is `42601`), and the resolver rejects it on a non-aggregate (`42809`) or a

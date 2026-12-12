@@ -1,4 +1,4 @@
-use jed::{Database, Environment, HostAggregate, MemoryOptions, Value};
+use jed::{Database, Environment, HostAggregate, HostFunction, MemoryOptions, Value};
 
 fn main() -> jed::Result<()> {
     let env = Environment::builder()
@@ -44,6 +44,13 @@ fn main() -> jed::Result<()> {
             }))
             .order_dependent(),
         )?
+        // tags(prefix, tag) runs once per row. The unary tags above collects the results.
+        .register_function(HostFunction::engine_kernel(
+            "tags",
+            vec!["text", "text"],
+            "text",
+            "text_concat",
+        ))?
         .build();
 
     let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
@@ -55,12 +62,12 @@ fn main() -> jed::Result<()> {
         &[],
     )?;
 
-    let sql = "SELECT region, sum_sq(qty), tags(tag ORDER BY tag) FILTER (WHERE qty IS NOT NULL) \
+    let sql = "SELECT region, sum_sq(qty), tags(tags('sale-', tag) ORDER BY tag) FILTER (WHERE qty IS NOT NULL) \
                FROM sale GROUP BY region ORDER BY region";
     for row in db.query(sql, &[])? {
         let row = row?;
-        // north 25 [gift]
-        // south 4 [bulk]
+        // north 25 [sale-gift]
+        // south 4 [sale-bulk]
         println!("{} {} {}", row[0].render(), row[1].render(), row[2].render());
     }
 

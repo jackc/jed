@@ -117,8 +117,8 @@ export type HostOrderedSetFinal = (ctx: HostContext, state: Value, direct: Value
 // state.
 //
 // A host aggregate may share a built-in aggregate's name (sum over a host type); when both have the
-// same argument types, the built-in is called. It may not share any other built-in function's name or
-// a host function's.
+// same argument types, the built-in is called. A plain host aggregate and a host scalar may
+// share a non-built-in name when the argument counts they accept are disjoint.
 //
 // Instead of a state and a step, an aggregate may name one of jed's aggregate kernels (engineKernel,
 // below): `{ name: "total", args: ["money"], result: "decimal", engineKernel: "int64_sum" }` sums an
@@ -309,6 +309,15 @@ export class HostAggEntry {
   // aggregate's.
   funcKind(): FuncKind {
     return this.orderedSet ? "orderedSet" : "aggregate";
+  }
+
+  // Only plain aggregates and scalar functions with disjoint callable arities may share
+  // a host name (D10). takesArgCount includes defaults and variadic expansion.
+  conflictsWith(f: HostFuncEntry): boolean {
+    return (
+      this.name === f.name &&
+      (this.orderedSet || !f.scalar() || f.takesArgCount(this.argTypes.length))
+    );
   }
 
   // aggregatedTypes is the aggregate's aggregated arguments' signature types: every argument's, or an
@@ -893,24 +902,30 @@ function resolveAggregateSignature(
 // no arguments), an initial state that is NULL or not of the state type, an incomplete or
 // inconsistent moving implementation, or an empty component identity (reserved for jed's own
 // registrations); and 42723 when an aggregate with the same name and argument types is already
-// registered or a built-in or host function of another kind (a scalar, set-returning or window
-// function, or an ordered-set aggregate) has the name.
+// registered or the name conflicts with another kind (D10).
 export function newHostAggregate(
   existing: readonly HostAggEntry[],
-  functions: readonly KindedFunction[],
+  functions: readonly HostFuncEntry[],
   types: readonly HostTypeEntry[],
   spec: HostAggregateSpec,
   reserved: ReservedTier,
 ): HostAggEntry {
   const entry = resolveHostAggregate(types, spec);
-  checkNameKind("host aggregate", spec.name, entry.funcKind(), existing, functions, reserved);
+  checkBuiltinNameKind("host aggregate", entry.name, entry.funcKind(), reserved);
   for (const a of existing) {
-    if (a.name === entry.name && sameAggSig(a, entry)) {
+    if (a.name !== entry.name) continue;
+    if (a.funcKind() !== entry.funcKind()) {
+      throw hostKindConflict("host aggregate", entry.name, a.funcKind());
+    }
+    if (sameAggSig(a, entry)) {
       throw engineError(
         "duplicate_function",
         `host aggregate ${spec.name} already registered with this signature`,
       );
     }
+  }
+  for (const f of functions) {
+    if (entry.conflictsWith(f)) throw hostKindConflict("host aggregate", entry.name, f.funcKind());
   }
   return entry;
 }
@@ -1225,8 +1240,7 @@ function resolveHostAggregate(
   return ordered(entry);
 }
 
-// FuncKind is the kind of a function name (builtin-registration.md D10): every registration under a
-// name is of the kind the first one fixed, and jed's own names come first. "none" when no function
+// FuncKind is a function registration's kind (builtin-registration.md D10). "none" when no function
 // has the name; "scalar" includes a dedicated resolver's; "window" the hypothetical-set names.
 export type FuncKind = "none" | "scalar" | "aggregate" | "orderedSet" | "window" | "setReturning";
 
@@ -1260,44 +1274,25 @@ export function builtinFuncKind(t: ReservedTier, name: string): FuncKind {
   return "none";
 }
 
-// nameKind is the kind of name among the registrations so far: a built-in name's, else the kind of
-// the host registration that took it first (a host aggregate's or a host function's).
-function nameKind(
-  name: string,
-  hostAggregates: readonly KindedFunction[],
-  hostFunctions: readonly KindedFunction[],
-  reserved: ReservedTier,
-): { kind: FuncKind; builtin: boolean } {
-  const k = builtinFuncKind(reserved, name);
-  if (k !== "none") return { kind: k, builtin: true };
-  const a = hostAggregates.find((g) => g.name === name);
-  if (a !== undefined) return { kind: a.funcKind(), builtin: false };
-  const f = hostFunctions.find((g) => g.name === name);
-  if (f !== undefined) return { kind: f.funcKind(), builtin: false };
-  return { kind: "none", builtin: false };
+export function hostKindConflict(what: string, name: string, kind: FuncKind): EngineError {
+  return engineError(
+    "duplicate_function",
+    `${what} ${name}: a host ${describeFuncKind(kind)} has this name`,
+  );
 }
 
-// KindedFunction is a registered host function as the one-kind-per-name rule reads it: its name
-// and its kind (HostFuncEntry).
-export type KindedFunction = { readonly name: string; funcKind(): FuncKind };
-
-// checkNameKind is the one-kind-per-name rule at registration (builtin-registration.md D10): what (a
-// "host function" or a "host aggregate") registers a name of kind want, 42723 when a built-in or an
-// earlier host registration fixed the name as another kind. reserved is the builder's reserved tier.
-export function checkNameKind(
+// The reserved tier fixes the kind of every built-in name regardless of arity (D10).
+export function checkBuiltinNameKind(
   what: string,
   name: string,
   want: FuncKind,
-  hostAggregates: readonly KindedFunction[],
-  hostFunctions: readonly KindedFunction[],
   reserved: ReservedTier,
 ): void {
-  const { kind, builtin } = nameKind(name, hostAggregates, hostFunctions, reserved);
+  const kind = builtinFuncKind(reserved, name);
   if (kind === "none" || kind === want) return;
-  const origin = builtin ? "a built-in " : "a host ";
   throw engineError(
     "duplicate_function",
-    `${what} ${name}: ${origin}${describeFuncKind(kind)} has this name`,
+    `${what} ${name}: a built-in ${describeFuncKind(kind)} has this name`,
   );
 }
 

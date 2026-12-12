@@ -16,9 +16,12 @@ import {
   EnvironmentBuilder,
   type HostAggregateSpec,
   type HostContext,
+  type HostKernel,
   HostLaneError,
 } from "../src/lib.ts";
+import { toImage } from "../src/format.ts";
 import type { Session } from "../src/shared.ts";
+import { Engine, execute, loadEngine } from "../src/tooling.ts";
 import { intValue, nullValue, render, textValue, type Value } from "../src/value.ts";
 import { queryOutcome } from "./util.ts";
 
@@ -247,7 +250,7 @@ test("host aggregate registration errors", () => {
   );
   b.registerAggregate({ name: "agg", args: ["text"], state: "text", result: "text", step });
 
-  // 42723 both ways between host functions and host aggregates.
+  // A scalar and an aggregate taking the same argument count conflict in both orders.
   const fn = {
     name: "both",
     argTypes: ["i64"],
@@ -265,6 +268,60 @@ test("host aggregate registration errors", () => {
     codeOf(() => b2.registerFunction(fn)),
     "42723",
   );
+});
+
+// A file created before the host added scalar overloads already has a binary aggregate.
+// It cannot redirect the preloaded scalar's defaulted and variadic calls.
+test("host scalar and aggregate overloads on reopen", () => {
+  const base = aggEnv(sumSqRow("mix"), {
+    name: "mix",
+    args: [],
+    result: "i64",
+    engineKernel: "star_count",
+  });
+  const db = new Engine(base);
+  execute(db, "CREATE AGGREGATE mix(text, text) (KERNEL = 'text_string_agg')");
+  const b = base.toBuilder();
+  const joinKernel: HostKernel = (_ctx, args) => textValue(args.map(show).join("|"));
+  b.registerFunction({
+    name: "mix",
+    argTypes: ["text", "text", "text"],
+    result: "text",
+    paramNames: ["x", "y", "z"],
+    defaults: [textValue("z")],
+    kernel: joinKernel,
+  });
+  b.registerFunction({
+    name: "mix",
+    argTypes: ["i64", "i64[]"],
+    result: "text",
+    variadic: true,
+    kernel: joinKernel,
+  });
+  const e = loadEngine(toImage(db, 4096, 1n), b.build());
+  for (const [sql, want] of [
+    ["SELECT mix('a'::text, 'b'::text), mix(2), mix(*)", ["a|b|z", "4", "1"]],
+    ["SELECT mix(y => 'b', x => 'a'), mix(1, 2, 3, 4)", ["a|b|z", "1|{2,3,4}"]],
+  ] as const) {
+    const result = execute(e, sql);
+    assert.equal(result.kind, "query");
+    assert.deepEqual(
+      result.rows.map((row) => row.map(show)),
+      [want],
+      sql,
+    );
+  }
+  for (const sql of [
+    "SELECT mix(VARIADIC 2)",
+    "SELECT mix(VARIADIC 2) OVER ()",
+    "SELECT mix(x => 2) OVER ()",
+  ]) {
+    assert.equal(
+      codeOf(() => execute(e, sql)),
+      "42883",
+      sql,
+    );
+  }
 });
 
 test("host aggregate flags are recorded", () => {

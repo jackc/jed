@@ -12,7 +12,7 @@ use crate::executor::{
     AggSession, FuncKind, GenResultRule, GenSlot, GenericSig, HostCallTypes, HostContext,
     HostInputColl, ResolvedType,
 };
-use crate::extension::{Lane, LaneError, LaneForm, Volatility};
+use crate::extension::{HostFunction, Lane, LaneError, LaneForm, Volatility};
 use crate::host_type::{DeclaredType, HostEntry, SigType};
 use crate::types::ScalarType;
 use crate::value::Value;
@@ -387,6 +387,12 @@ impl HostAggregate {
         }
     }
 
+    /// Only a scalar and a plain aggregate can share a host name, and only when argument
+    /// count alone distinguishes them, including calls with defaults or a variadic tail.
+    pub(crate) fn conflicts_with(&self, f: &HostFunction) -> bool {
+        self.ordered_set || !f.scalar() || f.takes_arg_count(self.arg_types.len())
+    }
+
     /// How many aggregated arguments the step takes: every argument, or an ordered-set aggregate's
     /// after its direct ones.
     pub(crate) fn aggregated_count(&self) -> usize {
@@ -624,22 +630,30 @@ impl crate::extension::ExtensionRegistry {
     /// aggregate when the first argument type is not the state type (or it has no arguments), an
     /// initial state that is NULL or not of the state type, an incomplete or inconsistent moving
     /// implementation, or an empty component identity (reserved for jed's own registrations);
-    /// `42723` for a name and argument types already a host aggregate's, or a name a built-in or
-    /// host function of another kind (a scalar, set-returning or window function, or an ordered-set
-    /// aggregate) has.
+    /// `42723` for a duplicate aggregate signature or a conflicting function kind (D10).
     pub(crate) fn register_aggregate(&mut self, mut a: HostAggregate) -> Result<()> {
         self.resolve_host_aggregate(&mut a)?;
-        let dup = |msg: String| Err(EngineError::new(SqlState::DuplicateFunction, msg));
-        self.check_name_kind("host aggregate", &a.name, a.kind())?;
-        if self
-            .aggregates_named(&a.name)
-            .iter()
-            .any(|&id| same_agg_sig(&self.aggregates[id], &a))
-        {
-            return dup(format!(
-                "host aggregate {} already registered with this signature",
-                a.name
-            ));
+        self.check_builtin_name_kind("host aggregate", &a.name, a.kind())?;
+        for &id in self.aggregates_named(&a.name) {
+            let other = &self.aggregates[id];
+            if other.kind() != a.kind() {
+                return Err(host_kind_conflict("host aggregate", &a.name, other.kind()));
+            }
+            if same_agg_sig(other, &a) {
+                return Err(EngineError::new(
+                    SqlState::DuplicateFunction,
+                    format!(
+                        "host aggregate {} already registered with this signature",
+                        a.name
+                    ),
+                ));
+            }
+        }
+        for &id in self.functions_named(&a.name) {
+            let f = &self.functions[id];
+            if a.conflicts_with(f) {
+                return Err(host_kind_conflict("host aggregate", &a.name, f.func_kind()));
+            }
         }
         a.component = self.hosts.note_component();
         self.push_aggregate(Arc::new(a));
@@ -1153,40 +1167,51 @@ impl crate::extension::ExtensionRegistry {
         Ok(())
     }
 
-    /// The kind of `name` in this registry: a built-in name's (`true`), else the kind of the host
-    /// registration that took it first (a host function's or a host aggregate's).
-    pub(crate) fn name_kind(&self, name: &str) -> Option<(FuncKind, bool)> {
-        if let Some(k) = self.reserved_tier().kind(name) {
-            return Some((k, true));
+    /// A built-in name always keeps its kind (builtin-registration.md D10).
+    pub(crate) fn check_builtin_name_kind(
+        &self,
+        what: &str,
+        name: &str,
+        want: FuncKind,
+    ) -> Result<()> {
+        if let Some(k) = self.reserved_tier().kind(name)
+            && k != want
+        {
+            return Err(EngineError::new(
+                SqlState::DuplicateFunction,
+                format!("{what} {name}: a built-in {} has this name", k.describe()),
+            ));
         }
-        if let Some(&id) = self.aggregates_named(name).first() {
-            return Some((self.aggregates[id].kind(), false));
-        }
-        self.function_kind(name).map(|k| (k, false))
+        Ok(())
     }
 
-    /// The one-kind-per-name rule at registration (builtin-registration.md D10): `what` (a "host
-    /// function" or a "host aggregate") registers a name of kind `want`; `42723` when a built-in or
-    /// an earlier host registration fixed the name as another kind.
-    pub(crate) fn check_name_kind(&self, what: &str, name: &str, want: FuncKind) -> Result<()> {
-        match self.name_kind(name) {
-            Some((k, builtin)) if k != want => {
-                let origin = if builtin { "a built-in" } else { "a host" };
-                Err(EngineError::new(
-                    SqlState::DuplicateFunction,
-                    format!("{what} {name}: {origin} {} has this name", k.describe()),
-                ))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// Whether a host aggregate of this name is registered — the classification gate beside the
-    /// built-in aggregate names ([`is_aggregate_call`](crate::executor::is_aggregate_call)). Free
-    /// when none is registered.
+    /// DDL tests the whole name, even when preloaded scalars and aggregates share it.
     #[inline]
     pub(crate) fn is_aggregate(&self, name: &str) -> bool {
         !self.aggregates_named(name).is_empty()
+    }
+
+    /// A shared name has both kinds in the environment. File definitions always follow
+    /// preloaded registrations in each name index and cannot establish a shared name.
+    pub(crate) fn shared_aggregate_name(&self, name: &str) -> bool {
+        self.aggregates_named(name)
+            .first()
+            .is_some_and(|&id| self.aggregates[id].def.is_none())
+            && self
+                .functions_named(name)
+                .first()
+                .is_some_and(|&id| !self.is_file_tier(id))
+    }
+
+    /// Only a preloaded aggregate's arity can select the aggregate path on a shared name.
+    pub(crate) fn is_host_aggregate_call(&self, name: &str, arity: usize) -> bool {
+        let aggs = self.aggregates_named(name);
+        !aggs.is_empty()
+            && (!self.shared_aggregate_name(name)
+                || aggs.iter().any(|&id| {
+                    let a = &self.aggregates[id];
+                    a.def.is_none() && a.arg_types.len() == arity
+                }))
     }
 
     /// Whether `name` is a host ordered-set aggregate's (one kind per name, D10, so every overload
@@ -1278,6 +1303,13 @@ impl crate::extension::ExtensionRegistry {
         }
         Ok(Arc::new(call))
     }
+}
+
+pub(crate) fn host_kind_conflict(what: &str, name: &str, kind: FuncKind) -> EngineError {
+    EngineError::new(
+        SqlState::DuplicateFunction,
+        format!("{what} {name}: a host {} has this name", kind.describe()),
+    )
 }
 
 /// Two aggregates of one signature (the duplicate-registration check): their slots when generic,

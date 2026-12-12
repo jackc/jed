@@ -1,5 +1,5 @@
 // Registration rules of builtin-registration.md §7 step 0 that are host-API surface (CLAUDE.md §7):
-// one kind per function name (D10), the reserved empty component (D5), and the volatility rule of a
+// function kinds by name and arity (D10), the reserved empty component (D5), and the volatility rule of a
 // host call as a plan-time constant (§3.3 item 2). The resolution, EXPLAIN and collation halves are
 // in the corpus (types/host_consistency_jed.test). Mirrors impl/go/host_registration_test.go.
 
@@ -19,7 +19,7 @@ import { isAggregateName, rexprIsConstant, type RExpr } from "../src/executor.ts
 import { builtinFuncKind } from "../src/host_aggregate.ts";
 import { hostCallNode } from "../src/host_resolve.ts";
 import { builtinTier } from "../src/reserved_tier.ts";
-import type { Value } from "../src/value.ts";
+import { intValue, type Value } from "../src/value.ts";
 
 function codeOf(fn: () => unknown): string {
   try {
@@ -50,7 +50,7 @@ function agg(name: string, extra: Partial<HostAggregateSpec> = {}): HostAggregat
 
 // A host scalar function may take a built-in scalar function's name (an overload), never an
 // aggregate's, an ordered-set aggregate's, a window function's or a set-returning function's
-// (42723); and one kind per name holds between host registrations too.
+// (42723), even at a different arity.
 test("host function name kind", () => {
   const cases: [string, string][] = [
     ["count", "42723"], // a built-in aggregate
@@ -97,14 +97,40 @@ test("host function name kind", () => {
       `registerAggregate(${name})`,
     );
   }
-  // Between host registrations: the first fixes the kind, so a host function under a host
-  // aggregate's name is 42723 (and the other way, host_aggregate.test.ts).
-  const b = new EnvironmentBuilder().registerAggregate(agg("acc"));
-  assert.equal(
-    codeOf(() => b.registerFunction(fn("acc", { argTypes: ["text"], result: "text" }))),
-    "42723",
-    "function over a host aggregate",
-  );
+});
+
+test("host scalar and aggregate callable arities across components in both orders", () => {
+  const aggregate = (...args: string[]) => agg("f", { args, initial: intValue(0n) });
+  const binary = fn("f", { argTypes: ["i64", "i64"] });
+  const variadic = fn("f", { argTypes: ["i64[]"], variadic: true });
+  const zero = { name: "f", argTypes: [], result: "i64" };
+  const cases: [string, HostFunctionSpec, HostAggregateSpec, string][] = [
+    ["disjoint", binary, aggregate("i64"), ""],
+    ["different types", fn("f"), aggregate("text"), "42723"],
+    ["default", { ...binary, defaults: [intValue(1n)] }, aggregate("text"), "42723"],
+    ["all defaults", fn("f", { defaults: [intValue(1n)] }), aggregate(), "42723"],
+    ["variadic spread", variadic, aggregate("i64", "i64"), "42723"],
+    ["variadic array", variadic, aggregate("i64[]"), "42723"],
+    ["below variadic", { ...variadic, argTypes: ["i64", "i64[]"] }, aggregate("i64"), ""],
+    ["ordered set", binary, agg("f", { orderedSet: true }), "42723"],
+    ["window", { ...zero, windowKernel: () => intValue(0n) }, aggregate("i64"), "42723"],
+    ["set", { ...zero, setKernel: () => null }, aggregate("i64"), "42723"],
+  ];
+  for (const [what, f, a, code] of cases) {
+    const scalar = (b: EnvironmentBuilder) => b.registerFunction(f);
+    const fold = (b: EnvironmentBuilder) => b.registerAggregate(a);
+    for (const [first, second] of [
+      [scalar, fold],
+      [fold, scalar],
+    ] as const) {
+      const b = new EnvironmentBuilder().component("one", first);
+      assert.equal(
+        codeOf(() => b.component("two", second)),
+        code,
+        what,
+      );
+    }
+  }
 });
 
 // jed's own catalog gives no name two kinds (D10), and every name a built-in data list holds has a

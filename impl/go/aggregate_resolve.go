@@ -1104,7 +1104,7 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 	}
 	// `f(*)` calls a window function of no arguments (PostgreSQL); on a name that is neither a window
 	// function nor an aggregate it is the scalar call's error (starNotAggregate).
-	if fc.Star && !host && !isAggregateCall(name, hostRegistryOf(s)) {
+	if fc.Star && !host && !isAggregateCall(fc, hostRegistryOf(s)) {
 		if !reservedOf(s).isWindowOnlyName(name) {
 			return nil, resolvedType{}, starNotAggregate(s, name, params)
 		}
@@ -1133,7 +1133,7 @@ func resolveWindowCallWith(s *scope, fc *funcCallExpr, filter *exprNode, ag *agg
 		if plan, result, wargs, err = resolveWindowRowCall(s, fc, reservedOf(s).windowRows(name)[0], sub, params); err != nil {
 			return nil, resolvedType{}, err
 		}
-	case isAggregateCall(name, hostRegistryOf(s)):
+	case isAggregateCall(fc, hostRegistryOf(s)):
 		// An aggregate used as a window function (S3): reuse the aggregate overload resolution to
 		// get the plan + result type; applyWindowStage folds it over the default frame (running
 		// with a window ORDER BY, whole-partition without — spec/design/window.md §6).

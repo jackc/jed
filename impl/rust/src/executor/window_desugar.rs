@@ -63,7 +63,7 @@ pub(crate) fn expr_has_aggregate(e: &Expr, hosts: &ExtensionRegistry) -> bool {
             // aggregate INSIDE its inline window definition's keys (`rank() OVER (ORDER BY sum(x))`)
             // does — those keys resolve against the grouped row (§5.1). A hypothetical-set name with a
             // WITHIN GROUP clause (`rank(x) WITHIN GROUP (…)`) is an aggregate (aggregates.md §19).
-            (over.is_none() && over_name.is_none() && is_aggregate_call(name, hosts))
+            (over.is_none() && over_name.is_none() && is_aggregate_expr(e, hosts))
                 || (within_group.is_some() && is_hypothetical_set_name(name))
                 || args.iter().any(|x| expr_has_aggregate(x, hosts))
                 || over

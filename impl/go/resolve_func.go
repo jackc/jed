@@ -2655,8 +2655,7 @@ func binaryOpSymbol(op binaryOp) string {
 // that declares parameter names (make_interval); on every other function it is 42883.
 func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	name := fc.Name
-	// A host aggregate's name is an aggregate's here too (extensibility.md §4.2.3).
-	isAgg := isAggregateCall(name, hostRegistryOf(s))
+	isAgg := isAggregateCall(fc, hostRegistryOf(s))
 	// `f(*)` on a function that is not an aggregate is a call of f() (PostgreSQL; aggregates.md §5):
 	// 42883 or 42809 before any modifier check, as PostgreSQL looks the name up first.
 	if fc.Star && !isAgg {

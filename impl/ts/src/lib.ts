@@ -1153,6 +1153,8 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "host.lane_kernels",
   // Host aggregates (extensibility.md §4.2.3).
   "host.aggregates",
+  // Host scalars and plain aggregates at disjoint arities (builtin-registration.md D10).
+  "host.scalar_aggregate_overloads",
   // Graded host casts and kernel casts (builtin-registration.md §3.5 items 2–3, D9).
   "host.cast_grading",
   // A host function's json, jsonb or jsonpath parameter (host-types.md §2.2).

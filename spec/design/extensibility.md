@@ -346,12 +346,15 @@ must carry:
   the resolver's own error is raised. This is a built-in operator's order (§4.2.2 steps 1–4), so
   `lower(icase_value)` reaches a host `lower(icase)` and `lower(text_value)` stays the built-in's.
   A host function with a built-in's exact signature is still never called.
-- **One kind per name** ([builtin-registration.md](builtin-registration.md) D10). A name's kind —
-  aggregate, ordered-set aggregate, window function, set-returning function, or other (scalar)
-  function — is fixed by jed's own registration under it, else by the first host registration. A
-  host scalar function under a built-in aggregate's, window function's or set-returning function's
-  name is `42723` at registration, as is a host function under a host aggregate's name (and the
-  reverse, §4.2.3). The built-in kinds are shared data: catalog.toml's `[[aggregate]]`, `[[window]]`
+- **Function kinds** ([builtin-registration.md](builtin-registration.md) D10). The reserved tier
+  fixes the kind of a built-in name. For other names the first registration fixes the kind,
+  with one exception. A host scalar and a plain host aggregate can share a name at **disjoint
+  argument counts**. For example, `ord_sum(a,b)` adds two values in one row and `ord_sum(a)`
+  sums a group. The builder checks all registrations of that name in both directions, including
+  defaults and both variadic forms (§4.2.7). Any overlap is `42723`, even for different argument
+  types. Window functions, set-returning functions and ordered-set aggregates keep their own
+  names. Database definitions retain the one-kind rule (D12).
+  The built-in kinds are shared data: catalog.toml's `[[aggregate]]`, `[[window]]`
   and `[[set_returning]]` rows, its `hand_resolved_set_returning` list (the hand-resolved
   set-returning functions), the ordered-set aggregates and the `json[b]_object_agg` family; every
   other name in its function rows, the range constructors and `hand_resolved_functions` is scalar.
@@ -806,9 +809,9 @@ change.
 A host may register an **aggregate**: PostgreSQL's `CREATE AGGREGATE`, registered in code, strict
 unless declared otherwise. It is called wherever a built-in aggregate may be: a plain or grouped
 query, grouping sets, `HAVING`, `FILTER`, `DISTINCT`, an in-aggregate `ORDER BY`, and `OVER` (a
-window aggregate). `WITHIN GROUP` belongs to the ordered-set aggregates: on a host aggregate it is
-`42883`, as on a built-in plain aggregate (PostgreSQL reports a missing overload with the ordering
-column as an extra argument).
+window aggregate). With `WITHIN GROUP`, the ordering keys count as additional arguments.
+A matching plain host aggregate raises `42809`. A missing aggregate overload raises `42883`
+(§4.2.11).
 
 **What it declares.**
 
@@ -874,19 +877,24 @@ or not of the state type `22023` (no initial state is how a NULL one is declared
 implementation, a missing step or inverse, a moving state type that is not the result type without
 a moving final, the strict first-argument rule against the moving state type, or a moving initial
 value NULL or not of it `22023` (an unknown moving state type `42704`); `42723` for a name and argument
-types already a host aggregate's, or a name of another kind (§4.2 *One kind per name*): any built-in
-function's other than a plain aggregate's, or a host function's (and a later host function named as
-a host aggregate is `42723` too); an empty component identity `22023` (§4.2 *The reserved
-component*). The built-in names are shared data: the catalog's scalar, set-returning and window
+types already a host aggregate's or a conflicting kind (§4.2 *Function kinds*). An empty
+component identity is `22023` (§4.2 *The reserved component*). The built-in names are shared
+data: the catalog's scalar, set-returning and window
 functions, the range constructors, and the names [catalog.toml](../functions/catalog.toml) lists in
 `hand_resolved_functions` (dedicated resolvers such as `timezone` and `jsonb_set`, the ordered-set
 and hypothetical-set aggregates, `grouping`, the FROM-only functions such as `json_to_record`). A
 host aggregate whose declared result is collatable carries its arguments' collation
-([collation.md §1](collation.md)). Whether a call is an aggregate is decided from its
-name before its arguments are resolved (every core's aggregate detection is syntactic), so the
-names of aggregates and other functions do not overlap. PostgreSQL lets them overlap with different
-argument types; jed restricts the host API, not SQL. A host aggregate may overload a built-in aggregate's name
-(`sum(ord64)`), and the built-in wins an exact signature, as for functions.
+([collation.md §1](collation.md)). A host aggregate may overload a built-in name such as
+`sum(ord64)`, and the built-in wins an exact signature, as for functions.
+
+**Classification.** Every context determines aggregate calls before typing arguments. For a
+name shared by preloaded scalars and plain aggregates, use the aggregate at its registered
+argument counts and resolve other calls as scalars. Count `*` as zero and include any
+`WITHIN GROUP` keys. Ordinary `ORDER BY` keys and `FILTER` conditions contribute no arguments.
+An `OVER` clause keeps the same classification. Aggregate-only modifiers on a scalar have
+their usual errors. A scalar's argument names or variadic declaration never enable named
+or `VARIADIC` notation on the aggregate. The same rule applies in stored expressions, so a
+scalar remains eligible wherever its volatility and dependencies permit it.
 
 **Resolution** is a host function's (§4.2), with the built-in aggregate's reserved registrations as
 the first tier ([builtin-registration.md](builtin-registration.md) §8 item 20 (a), built

@@ -3220,11 +3220,20 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			}
 			return r, t, err
 		}
+		// A scalar overload's call notation cannot apply to the aggregate. Check before
+		// OVER and WITHIN GROUP bypass resolveFuncCall's checks.
+		reg, fc := hostRegistryOf(s), e.FuncCall
+		if (fc.Variadic || namedCall(fc.ArgNames)) && reg.sharedAggregateName(fc.Name) && reg.isHostAggregateCall(fc) {
+			if err := rejectNamed(fc.Name, fc.ArgNames); err != nil {
+				return nil, resolvedType{}, err
+			}
+			return nil, resolvedType{}, noFuncOverload(fc.Name)
+		}
 		// A host ordered-set aggregate's name, or WITHIN GROUP on a host aggregate's name
 		// (extensibility.md §4.2.11): PostgreSQL's ordered-set call rules, OVER and a missing WITHIN
 		// GROUP included.
-		if reg := hostRegistryOf(s); reg.isOrderedSetAggregate(e.FuncCall.Name) || (e.FuncCall.WithinGroup != nil && reg.isAggregate(e.FuncCall.Name)) {
-			return resolveHostOrderedSet(s, e.FuncCall, ag, params)
+		if reg.isOrderedSetAggregate(fc.Name) || (fc.WithinGroup != nil && reg.isHostAggregateCall(fc)) {
+			return resolveHostOrderedSet(s, fc, ag, params)
 		}
 		// WITHIN GROUP on a non-ordered-set function (an ordinary aggregate or a scalar function) is
 		// 42883 — PG models it as a missing overload (`sum(numeric, numeric) does not exist`).
@@ -3263,7 +3272,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			// frame rows for which the filter is TRUE; a pure (non-aggregate) window function with
 			// FILTER is PG's own 0A000 ("FILTER is not implemented for non-aggregate window
 			// functions"). The filter is threaded into the windowSpec and applied in the window stage.
-			if e.FuncCall.Filter != nil && !isAggregateCall(e.FuncCall.Name, hostRegistryOf(s)) {
+			if fc.Filter != nil && !isAggregateCall(fc, reg) {
 				return nil, resolvedType{}, newError(FeatureNotSupported,
 					"FILTER is not implemented for non-aggregate window functions")
 			}

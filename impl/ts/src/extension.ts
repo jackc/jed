@@ -34,11 +34,11 @@ import { type EngineError, engineError } from "./errors.ts";
 import { HostContext, sizeCharge } from "./host_context.ts";
 import type { Meter } from "./cost.ts";
 import {
+  checkBuiltinNameKind,
   checkComponentId,
-  checkNameKind,
   type FuncKind,
   type HostAggEntry,
-  type KindedFunction,
+  hostKindConflict,
 } from "./host_aggregate.ts";
 import {
   type HostColumn,
@@ -102,7 +102,7 @@ import { FILE_TIER_RANK } from "./component_order.ts";
 import type { HostPrepare } from "./host_prepare.ts";
 import { describeType, type HostCallInfo } from "./host_typeinfo.ts";
 import { callEngineKernel, sigResolved } from "./host_resolve.ts";
-import { type ResolvedType, resolvedTypeEqual } from "./executor.ts";
+import { type CallKindArgs, type ResolvedType, resolvedTypeEqual } from "./executor.ts";
 import {
   type HostResultRule,
   type HostSlot,
@@ -447,7 +447,7 @@ export class HostFuncEntry {
     return this.set === null && this.window === null;
   }
 
-  // funcKind is the one-kind-per-name kind of the entry (builtin-registration.md D10).
+  // funcKind is the entry's registration kind (builtin-registration.md D10).
   funcKind(): FuncKind {
     if (this.set !== null) return "setReturning";
     if (this.window !== null) return "window";
@@ -857,9 +857,8 @@ export function coerceSigArg(t: HostSig, v: Value): Value {
 // empty component identity (reserved for jed's own registrations) or not exactly one of kernel /
 // batchKernel / laneKernel (22023), an unknown argument/result type (42704), a lane kernel over a
 // type with no lane form (22023), or a second function with an identical (name, argTypes) signature
-// or a name of another kind — a built-in or host aggregate's, a built-in window or set-returning
-// function's (42723 — signature-level otherwise: a host may overload a name across argument types, a
-// built-in function's name included, §4.2). A signature that shadows a built-in is accepted but never
+// or a name conflicting with another kind (42723, D10). A host may overload a name across argument types, a
+// built-in function's name included (§4.2). A signature that shadows a built-in is accepted but never
 // reached (built-ins win). seeding marks jed's own registrations (reserved_functions.ts), which may
 // name a kernel not offered to a host; engineSet one of them returning a set whose rows the
 // set-returning engine kernel spec names produces (reserved_set_functions.ts, builtin-registration.md
@@ -868,7 +867,7 @@ export function newHostFunction(
   existing: readonly HostFuncEntry[],
   types: readonly HostTypeEntry[],
   spec: HostFunctionSpec,
-  aggregates: readonly KindedFunction[],
+  aggregates: readonly HostAggEntry[],
   reserved: ReservedTier,
   seeding = false,
   engineSet = false,
@@ -937,17 +936,6 @@ export function newHostFunction(
   }
   // A window function's kernel (host_window.ts).
   const window = resolveHostWindow(spec);
-  const kind: FuncKind = set !== null ? "setReturning" : window !== null ? "window" : "scalar";
-  // One kind per name (builtin-registration.md D10): no host function under a built-in or host
-  // name of another kind — an aggregate's, a window function's, a set-returning function's or a
-  // scalar function's.
-  checkNameKind("host function", name, kind, aggregates, existing, reserved);
-  for (const g of existing)
-    if (g.name === name && sameSignature(g, { slots: sig.slots, argTypes }))
-      throw engineError(
-        "duplicate_function",
-        `host function ${name} already registered with this signature`,
-      );
   const entry = new HostFuncEntry(
     name,
     spec,
@@ -965,6 +953,21 @@ export function newHostFunction(
   );
   entry.set = set;
   entry.window = window;
+  const kind = entry.funcKind();
+  checkBuiltinNameKind("host function", name, kind, reserved);
+  for (const a of aggregates) {
+    if (a.conflictsWith(entry)) throw hostKindConflict("host function", name, a.funcKind());
+  }
+  for (const g of existing) {
+    if (g.name !== name) continue;
+    if (g.funcKind() !== kind) throw hostKindConflict("host function", name, g.funcKind());
+    if (sameSignature(g, entry)) {
+      throw engineError(
+        "duplicate_function",
+        `host function ${name} already registered with this signature`,
+      );
+    }
+  }
   return entry;
 }
 
@@ -1152,10 +1155,31 @@ export class HostFunctions {
     return this.operatorsFor(symbol).some((o) => sigCollatable(this.functionAt(o.fn).result));
   }
 
-  // isAggregate reports whether a host aggregate of this name is registered — the classification
-  // gate beside the built-in aggregate names (isAggregateCall).
+  // DDL checks the name independently of the call's argument count (D12).
   isAggregate(name: string): boolean {
     return this.aggregatesNamed(name).length > 0;
+  }
+
+  // Only a preloaded scalar and a preloaded plain aggregate may share a name (D10).
+  hasMixedKinds(name: string): boolean {
+    const agg = this.aggregatesNamed(name)[0];
+    const fn = this.functionsNamed(name)[0];
+    return agg !== undefined && agg < this.aggFileBase && fn !== undefined && fn < this.fileBase;
+  }
+
+  // Classify shared names by arity before grouping. On reopen a database's own aggregate
+  // definition cannot redirect a call to a preloaded scalar.
+  isHostAggregateCall(e: CallKindArgs): boolean {
+    const ids = this.aggregatesNamed(e.name);
+    if (ids.length === 0) return false;
+    if (!this.hasMixedKinds(e.name)) return true;
+    // Star has no arguments. WITHIN GROUP contributes its keys, unlike ordinary ORDER BY.
+    const arity = e.args.length + (e.withinGroup?.length ?? 0);
+    for (const id of ids) {
+      if (id >= this.aggFileBase) break;
+      if (this.aggregates[id]!.argTypes.length === arity) return true;
+    }
+    return false;
   }
 
   // isOrderedSetAggregate reports whether name is a host ordered-set aggregate's (one kind per name,
