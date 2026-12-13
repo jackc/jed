@@ -46,25 +46,26 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// octets(pair) keeps two bytes, octets(quad) keeps four.
+	// Add the field widths. octets(pair,1,quad) keeps the first seven bytes.
 	octets := jed.NewHostCodecType("octets", "example.com/tag", "bytea_io").WithTextTypmod(
 		func(mods []string) (int32, error) {
-			if len(mods) == 1 {
-				switch mods[0] {
+			var total int
+			for _, m := range mods {
+				switch m {
 				case "pair":
-					return 2, nil
+					m = "2"
 				case "quad":
-					return 4, nil
+					m = "4"
 				}
+				n, err := strconv.Atoi(m)
+				if err != nil || n < 1 || n > 255-total {
+					return 0, errors.New("expected positive byte widths totaling at most 255")
+				}
+				total += n
 			}
-			return 0, errors.New("expected pair or quad")
+			return int32(total), nil
 		},
-		func(n int32) string {
-			if n == 2 {
-				return "(pair)"
-			}
-			return "(quad)"
-		},
+		func(n int32) string { return fmt.Sprintf("(%d)", n) },
 		func(b []byte, n int32, _ bool) ([]byte, error) { return b[:min(len(b), int(n))], nil },
 	)
 	if err := builder.RegisterType(octets); err != nil {
@@ -91,14 +92,15 @@ func main() {
 		log.Fatalf("expected 22001, got %v", err)
 	}
 	// An explicit cast cuts instead, and jed_columns names the type with its modifier.
-	row, err := db.Query(ctx, "SELECT 'a-much-too-long-tag'::tag(6), (SELECT type FROM jed_columns WHERE table_name = 'post' AND name = 'tags')")
+	row, err := db.Query(ctx, `SELECT 'a-much-too-long-tag'::tag(6), octets(pair,1,quad) 'abcdefgh',
+		(SELECT type FROM jed_columns WHERE table_name = 'post' AND name = 'tags')`)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer row.Close()
 	for row.Next() {
 		r := row.Row()
-		fmt.Printf("%s %s\n", r[0], r[1]) // a-much tag(12)[]
+		fmt.Println(r[0], r[1], r[2]) // a-much \x61626364656667 tag(12)[]
 	}
 	if err := row.Err(); err != nil {
 		log.Fatal(err)

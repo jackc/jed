@@ -308,18 +308,7 @@ fn bind_host_class_codec(c: &mut EngineCodec) {
 /// [`crate::executor::validate_decimal_typmod`] reads them (`1 … 1000`, a scale of `−1000 … 1000`),
 /// packed as a type reference packs `decimal`'s (`p << 16 | s` as an `i16`), never negative.
 pub(crate) fn decimal_host_typmod_in(mods: &[i64]) -> Result<i32> {
-    if mods.len() > 2 {
-        return Err(EngineError::new(
-            SqlState::SyntaxError,
-            "a numeric type takes at most a precision and a scale",
-        ));
-    }
-    let tm = crate::ast::TypeMod {
-        precision: mods.first().copied(),
-        scale: mods.get(1).copied(),
-        ..Default::default()
-    };
-    let d = crate::executor::validate_decimal_typmod(&tm)?;
+    let d = crate::executor::validate_decimal_typmod(mods)?;
     Ok((DECIMAL_TYPMOD.pack)((Some(d), None, None)))
 }
 
@@ -534,7 +523,10 @@ fn bind_codec_code(c: &mut EngineCodec) {
 /// The precision rule's declared typmod (`time(p)`, `timestamp(p)`): `0..6`.
 fn decl_precision_typmod(tm: &crate::ast::TypeMod) -> Result<crate::executor::Typmod> {
     Ok(crate::executor::Typmod {
-        temporal: Some(crate::executor::validate_temporal_typmod(tm)?),
+        temporal: Some(crate::executor::validate_temporal_typmod(
+            &tm.integer_args()?,
+            tm.interval_fields,
+        )?),
         ..crate::executor::Typmod::NONE
     })
 }
@@ -542,12 +534,7 @@ fn decl_precision_typmod(tm: &crate::ast::TypeMod) -> Result<crate::executor::Ty
 /// The precision rule as a host `typmod_in`: the written modifiers as [`decl_precision_typmod`]
 /// reads them, its precision the typmod.
 fn precision_typmod_in(mods: &[i64]) -> Result<i32> {
-    let tm = crate::ast::TypeMod {
-        precision: mods.first().copied(),
-        scale: mods.get(1).copied(),
-        ..Default::default()
-    };
-    let t = crate::executor::validate_temporal_typmod(&tm)?;
+    let t = crate::executor::validate_temporal_typmod(mods, 0)?;
     Ok(i32::from(
         t.precision
             .unwrap_or(crate::timestamp::MAX_TIMESTAMP_PRECISION),

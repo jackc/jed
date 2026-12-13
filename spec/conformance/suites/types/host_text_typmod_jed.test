@@ -109,3 +109,29 @@ SELECT val FROM renamed
 
 statement error 42601
 SELECT 'abc'::record(point)
+
+# Names in later slots retain their quoting and case in all three forms.
+# Rewriting a stored expression must leave modifier names alone.
+statement ok
+CREATE TABLE axes (axis shape(point,-12,"Case",axis), CHECK (axis = 'a'::shape(Point,-012,"Case",AXIS) AND axis = shape(point,-12,"Case",axis) 'a' AND axis = CAST('a' AS shape(point,-12,"Case",axis))))
+
+statement ok
+ALTER TABLE axes RENAME COLUMN axis TO val
+
+statement ok
+INSERT INTO axes VALUES ('a')
+
+statement error 23514
+INSERT INTO axes VALUES ('b')
+
+query TT nosort
+SELECT val, shape(point,-12,"Case",axis) 'abc' FROM axes
+----
+\x61
+\x6162
+
+statement error 22023
+SELECT 'abc'::shape(point,-12,Case,axis)
+
+statement error 42601
+SELECT 'abc'::shape(point,-12,'Case',axis)

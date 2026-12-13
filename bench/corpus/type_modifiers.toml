@@ -1,0 +1,19 @@
+# Reopen for each query so that both the built-in and the registered
+# modifiers are parsed and resolved. Keep the SQL usable on the baseline.
+warmup = 25
+samples = 151
+extension = "layouts"
+setup = [
+  "CREATE TABLE items (id i32 PRIMARY KEY, n numeric(9,2), v bounded(10))",
+  "INSERT INTO items VALUES (1,1000,'abcdef')",
+  "CREATE TABLE notes (id i32 PRIMARY KEY)"
+]
+probe = "SELECT n::numeric(10,3)::numeric(9,2)::i64 + length(v::bounded(5)::text::varchar(4)::bounded(3)::text) FROM items"
+unrelated = "INSERT INTO notes VALUES (7)"
+edit = "UPDATE items SET n = numeric(8,2) '123.45', v = bounded(4) 'abcdef' WHERE id = 1"
+check = "SELECT id FROM notes WHERE id = 7 AND (SELECT v FROM items WHERE n = 123.45) = bounded(4) 'abcd'"
+insert = "INSERT INTO items VALUES (2,2000,'uvwxyz')"
+delete = "DELETE FROM items WHERE id = 1"
+ordered_insert = "INSERT INTO items VALUES (3,3000,'mnopqr')"
+ordered_check = "SELECT id FROM items WHERE v = 'mnopqr'::bounded(6)"
+answer = "1003,7,2003,3"

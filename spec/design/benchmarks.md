@@ -68,6 +68,18 @@ On 2026-12-13, median reopen and query times in milliseconds before
 Rust 1.106 → 1.011 and TypeScript 3.309 → 3.307. Both runs used seven warmups
 and 21 samples, with the same answers and matching files across cores.
 
+Use `JED_GIST_WORKLOAD=bench/corpus/type_modifiers.toml` to measure a fresh
+plan with numeric, varchar and registered length modifiers. On 2026-12-13
+the median reopen and query times in milliseconds before (`44ea78479`) and
+after generalizing argument lists were Go 0.112 → 0.160, Rust 0.082 → 0.083
+and TypeScript 0.292 → 0.301. Both runs used 25 warmups and 151 samples
+with `GOMAXPROCS=4`. All answers and file images matched. Go's second open
+in the same workload fell from 0.136 to 0.066 ms. Reversing run order
+reproduced both shifts. With `GOGC=500`, Go's first open and query took
+0.095 → 0.092 ms. Running the same one-shot query on an open in-memory Go
+database took 45.33 → 45.28 µs and 359 allocations per query in both
+builds (median of five runs).
+
 Set `JED_GIST_WORKLOAD=bench/corpus/gist_cast_probe.toml` to measure resolution
 of fourteen nested casts to i64 in the projection of a one-row lookup with
 the `layouts` extension loaded. Reopening forces a fresh plan. On 2026-12-12,

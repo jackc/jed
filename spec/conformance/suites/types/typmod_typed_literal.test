@@ -3,7 +3,7 @@
 # ')' Sconst` and `func_name '(' func_arg_list ')' Sconst`, each exactly CAST('…' AS type(mod)) over
 # the string literal. The name stays usable as a function name: `f(1)` followed by anything but a
 # string is a call. All rows oracle-checked against PostgreSQL.
-# requires: query.select_no_from, cast.explicit, cast.string_literal, types.i32, types.text, types.decimal, types.timestamp, types.interval, types.interval_qualifier, types.timestamp_precision, types.varchar_length
+# requires: query.select_no_from, cast.explicit, cast.string_literal, types.i32, types.text, types.decimal, types.timestamp, types.interval, types.interval_qualifier, types.timestamp_precision, types.varchar_length, expr.greatest_least
 
 # --- interval(p): the precision rounds the seconds ------------------------------------------------
 query TTT nosort
@@ -64,3 +64,19 @@ query I nosort
 SELECT abs(-3)
 ----
 3
+
+# Built-in readers still enforce their own arity.
+statement error 42601
+SELECT numeric(10,2,3) '1.25'
+
+statement error 42601
+SELECT 'abc'::varchar(1,2,3)
+
+statement error 54000
+SELECT numeric(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33) '1'
+
+# An ordinary function call is independent of the type modifier limit.
+query I nosort
+SELECT greatest(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33)
+----
+33

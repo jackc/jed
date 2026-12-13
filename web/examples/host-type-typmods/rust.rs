@@ -35,14 +35,27 @@ fn main() -> jed::Result<()> {
             Ok(text.as_bytes()[..end].to_vec())
         },
     );
-    // octets(pair) keeps two bytes, octets(quad) keeps four.
+    // Add the field widths. octets(pair,1,quad) keeps the first seven bytes.
     let octets = HostType::new_codec("octets", "example.com/tag", "bytea_io").with_text_typmod(
-        |mods| match mods {
-            [m] if m == "pair" => Ok(2),
-            [m] if m == "quad" => Ok(4),
-            _ => Err(EngineError::new(SqlState::InvalidParameterValue, "expected pair or quad")),
+        |mods| {
+            let mut total = 0;
+            for m in mods {
+                let n = match m.as_str() {
+                    "pair" => 2,
+                    "quad" => 4,
+                    _ => m.parse::<i32>().unwrap_or(0),
+                };
+                if n < 1 || n > 255 - total {
+                    return Err(EngineError::new(
+                        SqlState::InvalidParameterValue,
+                        "expected positive byte widths totaling at most 255",
+                    ));
+                }
+                total += n;
+            }
+            Ok(total)
         },
-        |n| if n == 2 { "(pair)" } else { "(quad)" }.to_string(),
+        |n| format!("({n})"),
         |body, n, _| Ok(body[..body.len().min(n as usize)].to_vec()),
     );
     let env = Environment::builder().register_type(tag)?.register_type(octets)?.build();
@@ -58,11 +71,13 @@ fn main() -> jed::Result<()> {
     assert_eq!(err.state, SqlState::StringDataRightTruncation);
     // An explicit cast cuts instead, and jed_columns names the type with its modifier.
     for row in db.query(
-        "SELECT 'a-much-too-long-tag'::tag(6), (SELECT type FROM jed_columns WHERE table_name = 'post' AND name = 'tags')",
+        "SELECT 'a-much-too-long-tag'::tag(6), octets(pair,1,quad) 'abcdefgh',
+            (SELECT type FROM jed_columns WHERE table_name = 'post' AND name = 'tags')",
         &[],
     )? {
         let row = row?;
-        println!("{} {}", row[0].render(), row[1].render()); // a-much tag(12)[]
+        // a-much \x61626364656667 tag(12)[]
+        println!("{} {} {}", row[0].render(), row[1].render(), row[2].render());
     }
 
     Ok(())

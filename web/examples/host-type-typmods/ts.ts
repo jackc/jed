@@ -38,18 +38,28 @@ export function configure(builder: EnvironmentBuilder): void {
       }
     }
   });
-  // octets(pair) keeps two bytes, octets(quad) keeps four.
+  // Add the field widths. octets(pair,1,quad) keeps the first seven bytes.
   builder.registerType({
     name: 'octets',
     componentId: 'example.com/tag',
     codec: 'bytea_io',
     typmod: {
       textIn(mods: string[]) {
-        if (mods.length === 1 && mods[0] === 'pair') return 2;
-        if (mods.length === 1 && mods[0] === 'quad') return 4;
-        throw new EngineError('invalid_parameter_value', 'expected pair or quad');
+        let total = 0;
+        for (const m of mods) {
+          const width = m === 'pair' ? '2' : m === 'quad' ? '4' : m;
+          const n = /^\+?[0-9]+$/.test(width) ? Number(width) : 0;
+          if (n < 1 || n > 255 - total) {
+            throw new EngineError(
+              'invalid_parameter_value',
+              'expected positive byte widths totaling at most 255'
+            );
+          }
+          total += n;
+        }
+        return total;
       },
-      out: (n: number) => (n === 2 ? '(pair)' : '(quad)'),
+      out: (n: number) => `(${n})`,
       apply: (body: Uint8Array, n: number) => body.slice(0, n)
     }
   });
@@ -72,7 +82,8 @@ export function configure(builder: EnvironmentBuilder): void {
 // }
 // // An explicit cast cuts instead, and jed_columns names the type with its modifier.
 // const r = await db.get(
-//   "SELECT 'a-much-too-long-tag'::tag(6) AS cut, (SELECT type FROM jed_columns WHERE table_name = 'post' AND name = 'tags') AS type"
+//   `SELECT 'a-much-too-long-tag'::tag(6) AS cut, octets(pair,1,quad) 'abcdefgh'::text AS prefix,
+//      (SELECT type FROM jed_columns WHERE table_name = 'post' AND name = 'tags') AS type`
 // );
-// console.log(`${r.cut} ${r.type}`); // a-much tag(12)[]
+// console.log(r.cut, r.prefix, r.type); // a-much \x61626364656667 tag(12)[]
 // await db.close();

@@ -715,7 +715,7 @@ impl HostType {
         self
     }
 
-    /// Like [`HostType::with_typmod`], with one or two identifier or integer modifiers.
+    /// Like [`HostType::with_typmod`], with 1 through 32 identifier or integer modifiers.
     /// The reader sees the arguments as text ([`HostTextTypmodIn`]).
     pub fn with_text_typmod(
         mut self,

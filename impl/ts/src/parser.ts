@@ -99,6 +99,7 @@ import type { Token, TokenKind } from "./token.ts";
 
 const I64_MIN = -9223372036854775808n;
 const I64_MAX = 9223372036854775807n;
+const MAX_TYPE_MODIFIERS = 32; // grammar.md §6
 
 // INTERVAL_FIELDS are the six interval field words a qualifier is built from (interval.md §6.1).
 const INTERVAL_FIELDS = ["year", "month", "day", "hour", "minute", "second"];
@@ -2182,36 +2183,39 @@ class Parser {
     return isArray;
   }
 
-  // One or two integers or host modifier identifiers (host-types.md §2.5).
+  // Keep all arguments in order for the type's reader (host-types.md §2.5).
   private parseTypeMod(typeName: string): TypeMod | null {
     if (this.peek().kind !== "lparen") return null;
     this.advance();
-    const tm: TypeMod = { precision: null, scale: null, intervalFields: 0 };
+    const args: TypeMod["args"] = [];
     const builtin = builtinTypeName(typeName);
-    const argument = (i: 0 | 1): bigint | null => {
-      if (builtin || !isIdentKind(this.peek().kind)) {
-        const n = this.expectSignedTypmodInt();
+    for (;;) {
+      let arg: bigint | string;
+      if (!builtin && isIdentKind(this.peek().kind)) {
+        this.modifierNames?.add(this.pos);
+        arg = this.expectIdentifier();
+      } else {
+        arg = this.expectSignedTypmodInt();
         // The lexer accepts a magnitude of 2^63 so -2^63 is representable.
-        if (!builtin && n > I64_MAX) {
+        if (!builtin && arg > I64_MAX) {
           throw engineError(
             "numeric_value_out_of_range",
             "value out of range: type modifier exceeds the maximum signed 64-bit value",
           );
         }
-        return n;
       }
-      tm.identifiers ??= [null, null];
-      this.modifierNames?.add(this.pos);
-      tm.identifiers[i] = this.expectIdentifier();
-      return null;
-    };
-    tm.precision = argument(0);
-    if (this.peek().kind === "comma") {
+      if (args.length === MAX_TYPE_MODIFIERS) {
+        throw engineError(
+          "program_limit_exceeded",
+          `too many type modifiers (maximum ${MAX_TYPE_MODIFIERS})`,
+        );
+      }
+      args.push(arg);
+      if (this.peek().kind !== "comma") break;
       this.advance();
-      tm.scale = argument(1);
     }
     this.expect("rparen");
-    return tm;
+    return { args, intervalFields: 0 };
   }
 
   // parseTypeModFor parses the type modifier after baseType: for `interval`, a field qualifier
@@ -2282,13 +2286,13 @@ class Parser {
     }
     const q = intervalQualifierByName(name);
     if (q === null) throw engineError("syntax_error", `invalid interval qualifier: ${name}`);
-    let precision: bigint | null = null;
+    const args: bigint[] = [];
     if (q.least === "second" && this.peek().kind === "lparen") {
       this.advance(); // "("
-      precision = this.expectTypmodInt();
+      args.push(this.expectTypmodInt());
       this.expect("rparen");
     }
-    return { precision, scale: null, intervalFields: q.code };
+    return { args, intervalFields: q.code };
   }
 
   private expectTypmodInt(): bigint {
@@ -7347,11 +7351,8 @@ class Parser {
       this.tokens[this.pos + 1]?.kind === "str"
     )
       return this.parseTypedLiteral();
-    // A typed string literal with a type modifier, `type(p[, s]) '…'` (grammar.md §36) —
-    // PostgreSQL's `ConstInterval '(' Iconst ')' Sconst` and `func_name '(' func_arg_list ')' Sconst`:
-    // `INTERVAL(2) '1.2345'`, `NUMERIC(5,2) '1.239'`, `TIMESTAMP(1) '…'`, `VARCHAR(2) 'abc'`. It is
-    // CAST('…' AS type(p[, s])) over a string-literal operand. Recognized by the lookahead word `(`
-    // integer [`,` integer] `)` string, so `f(1)` followed by anything else stays a function call.
+    // Type modifiers in a typed literal, e.g. `NUMERIC(5,2) '1.239'`, follow the same rules
+    // as those in a cast (grammar.md §36).
     if (this.atTypmodLiteral()) return this.parseTypmodLiteral();
     // `char varying 'x'` / `nchar varying 'x'` / `national char[acter] varying 'x'` — varchar typed
     // literals (bpchar.md §1), read by expectTypeName.
@@ -7612,9 +7613,8 @@ class Parser {
     return { kind: "typedLiteral", typeName, text: t.str!, loc, typeLoc };
   }
 
-  // atTypmodLiteral reports whether a `type(p[, s]) '…'` typed literal starts at the cursor: a
-  // type-naming word, `(`, one or two modifiers, `)`, then a string (grammar.md §36). A reserved word
-  // is excluded, as for `type '…'`.
+  // The string after a modifier list distinguishes a typed literal from a call (grammar.md §36).
+  // Check the count only in parseTypeMod so a long function call stays a call.
   private atTypmodLiteral(): boolean {
     if (!isIdentKind(this.peek().kind) || isReservedWord(this.peek())) return false;
     const kw = this.peekKeyword();
@@ -7632,7 +7632,7 @@ class Parser {
     if (kind(1) !== "lparen") return false;
     let i = argAt(2);
     if (i < 0) return false;
-    if (kind(i) === "comma") {
+    while (kind(i) === "comma") {
       i = argAt(i + 1);
       if (i < 0) return false;
     }
@@ -7654,8 +7654,7 @@ class Parser {
     return !hasIdentifier || !builtinTypeName(identName(this.peek())!);
   }
 
-  // parseTypmodLiteral parses a `type(p[, s]) '…'` typed literal (a parsePrimary arm) into
-  // CAST('…' AS type(p[, s])).
+  // parseTypmodLiteral turns `type(args) '…'` into CAST('…' AS type(args)).
   private parseTypmodLiteral(): Expr {
     const typeLoc = this.here();
     const isChar = this.peekCharKeyword() === 1;
@@ -9211,7 +9210,7 @@ export function recursiveViewWrapper(name: string, cols: string[]): [Token[], To
 const CHAR_KW = "\u0000char";
 
 // CHAR_DEFAULT_MOD is `char` / `character` without a length: `char(1)` (bpchar.md §1).
-const CHAR_DEFAULT_MOD: TypeMod = { precision: 1n, scale: null, intervalFields: 0 };
+const CHAR_DEFAULT_MOD: TypeMod = { args: [1n], intervalFields: 0 };
 
 // bpcharName is a type name from expectTypeName at a position that takes no type modifier: the
 // character keyword marker becomes the unbounded `bpchar`.

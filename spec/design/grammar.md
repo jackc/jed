@@ -359,11 +359,17 @@ grow ([types.md](types.md)) without touching the grammar, and a misspelled type 
 clean structured error instead of a parse failure. The accepted names are listed as an
 informative comment beside the `type_name` rule.
 
-An optional parenthesized **type modifier** follows a type name. Built-in types take
-one or two integer arguments, for example `numeric(p,s)` (§14), `varchar(n)`
-([types.md](types.md) §15) or `timestamp(p)` ([timestamp.md](timestamp.md) §8).
-A host type may opt into identifier arguments too ([host-types.md §2.5](host-types.md)).
-An empty list or a third argument raises `42601`. Resolution rejects modifiers on types
+An optional parenthesized **type modifier** follows a type name. Declarations, casts and
+typed literals use the same ordered list of 1 through 32 arguments. An empty list or a
+missing argument raises `42601`. The 33rd argument raises `54000` to bound work per type
+use, including host callback input. This limit applies only to type modifiers.
+Each type's reader checks arity and argument kinds. Built-in types still take one or two
+integers, for example `numeric(p,s)` (§14), `varchar(n)` ([types.md](types.md) §15) or
+`timestamp(p)` ([timestamp.md](timestamp.md) §8). Excess arguments within the list
+limit raise `42601`. This keeps jed's existing arity error for `numeric(10,2,3)`
+even though PostgreSQL reports `22023`. Above 32 the shared list limit takes precedence.
+A text reader can accept identifiers in any position ([host-types.md §2.5](host-types.md)).
+Resolution rejects modifiers on types
 that take none, such as `i32(5)`. The one type whose modifier is not parenthesized is `interval`: after it the
 parser reads PostgreSQL's `opt_interval` — one of the thirteen field qualifiers (`YEAR`,
 `DAY TO SECOND`, …, shared data in [datetime_units.toml](../types/datetime_units.toml)), with an
@@ -3105,14 +3111,14 @@ is a simple `CASE` over the string `'x'`, and `NOT 'x'`, `ARRAY 'x'` or `DISTINC
 word as itself, then the string (each then answers as its own construct does). A quoted identifier
 (`"case" 'x'`) is a name, not the keyword, so it still heads one (`42704`, no type `case`).
 
-**With a type modifier — `type(p[, s]) '…'`.** A parenthesized integer modifier may sit between the
-name and the string: `INTERVAL(2) '1.2345'` (`00:00:01.23`), `NUMERIC(5,2) '1.239'` (`1.24`),
+**With a type modifier — `type(args…) '…'`.** A parenthesized modifier list (§6) may sit
+between the name and the string, as in `INTERVAL(2) '1.2345'` (`00:00:01.23`), `NUMERIC(5,2) '1.239'` (`1.24`),
 `TIMESTAMP(1) '…'`, `VARCHAR(2) 'abc'` (`ab`). This is PostgreSQL's `ConstInterval '(' Iconst ')'
-Sconst` and `func_name '(' func_arg_list ')' Sconst`, and it **is** `CAST('…' AS type(p[, s]))` —
+Sconst` and `func_name '(' func_arg_list ')' Sconst`, and it **is** `CAST('…' AS type(args…))` —
 the parsers desugar it to that `Cast` node, so the modifier is validated exactly as a cast target's
 (`22023` out of range, `42601` for a second interval modifier, `0A000` on a type that takes none)
 and an interval precision above 6 is reduced to 6. It is recognized by the lookahead name `(`
-modifier [`,` modifier] `)` string. A modifier is an optionally negated integer. A non-built-in
+modifier { `,` modifier } `)` string. A modifier is an optionally negated integer. A non-built-in
 type name also allows a bare or quoted identifier here and in declarations and casts.
 Only opted-in host types accept these names at resolution ([host-types.md §2.5](host-types.md)).
 Without the trailing string the parser still recognizes function calls, so `abs(-3)` is

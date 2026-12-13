@@ -15,35 +15,40 @@ import (
 
 // modifierText spells the parsed arguments for a host callback or for persisted SQL text.
 func (tm *typeMod) modifierText(quoteNames bool) []string {
-	var out []string
-	for i, n := range [2]*int64{tm.Precision, tm.Scale} {
-		if n != nil {
-			out = append(out, strconv.FormatInt(*n, 10))
-		} else if s := tm.Identifiers[i]; s != "" {
-			if quoteNames {
-				s = quoteIdentifier(s)
-			}
-			out = append(out, s)
+	out := make([]string, len(tm.Args))
+	for i, arg := range tm.Args {
+		switch {
+		case arg.Identifier == "":
+			out[i] = strconv.FormatInt(arg.Integer, 10)
+		case quoteNames:
+			out[i] = quoteIdentifier(arg.Identifier)
+		default:
+			out[i] = arg.Identifier
 		}
 	}
 	return out
 }
 
-// integerTypmodReader preserves the integer-only grammar of existing host type modifiers.
+// integerArgs is the argument check shared by built-in and registered integer readers.
+func (tm *typeMod) integerArgs() ([]int64, error) {
+	mods := make([]int64, len(tm.Args))
+	for i, arg := range tm.Args {
+		if arg.Identifier != "" {
+			return nil, newError(SyntaxError, "expected an integer type modifier")
+		}
+		mods[i] = arg.Integer
+	}
+	return mods, nil
+}
+
 func integerTypmodReader(in HostTypmodIn) func(*typeMod) (int32, error) {
 	if in == nil {
 		return nil
 	}
 	return func(tm *typeMod) (int32, error) {
-		if tm.Identifiers != [2]string{} {
-			return 0, newError(SyntaxError, "expected an integer type modifier")
-		}
-		var mods []int64
-		if tm.Precision != nil {
-			mods = append(mods, *tm.Precision)
-		}
-		if tm.Scale != nil {
-			mods = append(mods, *tm.Scale)
+		mods, err := tm.integerArgs()
+		if err != nil {
+			return 0, err
 		}
 		return in(mods)
 	}

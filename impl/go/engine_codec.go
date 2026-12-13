@@ -112,14 +112,7 @@ type engineCodec struct {
 // precisionTypmodIn is the precision rule as a host typmod_in: the written modifiers as
 // declPrecisionTypmod reads them, its precision the typmod.
 func precisionTypmodIn(mods []int64) (int32, error) {
-	var tm typeMod
-	if len(mods) > 0 {
-		tm.Precision = &mods[0]
-	}
-	if len(mods) > 1 {
-		tm.Scale = &mods[1]
-	}
-	t, err := validateTemporalTypmod(&tm)
+	t, err := validateTemporalTypmod(mods, 0)
 	if err != nil {
 		return 0, err
 	}
@@ -145,17 +138,7 @@ func timePrecisionTypmodApply(v int64, tm int32, _ bool) (int64, error) {
 // modifiers as validateDecimalTypmod reads them (1 … 1000, a scale of −1000 … 1000), packed as a
 // type reference packs decimal's (p << 16 | s as an i16), which is never negative.
 func decimalHostTypmodIn(mods []int64) (int32, error) {
-	var tm typeMod
-	if len(mods) > 0 {
-		tm.Precision = &mods[0]
-	}
-	if len(mods) > 1 {
-		tm.Scale = &mods[1]
-	}
-	if len(mods) > 2 {
-		return 0, newError(SyntaxError, "a numeric type takes at most a precision and a scale")
-	}
-	d, err := validateDecimalTypmod(&tm)
+	d, err := validateDecimalTypmod(mods)
 	if err != nil {
 		return 0, err
 	}
@@ -265,7 +248,11 @@ func bindHostClassCodec(c *engineCodec) {
 // declPrecisionTypmod is the precision rule's declared typmod (time(p), timestamp(p)): 0..6; the
 // interval rule's too (its qualifier and precision, interval.md §6.1).
 func declPrecisionTypmod(tm *typeMod) (typmod, error) {
-	t, err := validateTemporalTypmod(tm)
+	args, err := tm.integerArgs()
+	if err != nil {
+		return typmod{}, err
+	}
+	t, err := validateTemporalTypmod(args, tm.IntervalFields)
 	if err != nil {
 		return typmod{}, err
 	}

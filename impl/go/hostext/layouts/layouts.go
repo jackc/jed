@@ -2,7 +2,7 @@
 // one host type of each class a host may claim besides varbytes — ord16, ord32 and ord64 (the
 // integer classes) and hex3, hex8 and hex16 (bytes(n)) — two varbytes types of the other kinds
 // (icase, a custom key; opaque, not comparable), label, a varbytes type of the string category with
-// an implicit cast to text (§2.4, §5.2, §5.3), and two types with a type modifier (§2.5) — bounded
+// an implicit cast to text (§2.4, §5.2, §5.3), and types with modifiers (§2.5) — bounded and widths
 // (varbytes, a length) and step64 (int64, a step), flag (the bool class), and tag and scaled, whose
 // class follows their typmod (layout-classes.md §13.7 7i) — with a few functions,
 // casts and an operator, so the corpus can exercise every class's bytes, keys and plans, a host
@@ -64,6 +64,9 @@ var (
 	// bounds its length in characters — an explicit cast truncates, a store raises 22001.
 	bounded = jed.NewHostType("bounded", ComponentID, textInput, textOutput).
 		WithTypmod(boundedTypmodIn, parenTypmodOut, boundedApply)
+	// widths folds a list of signed adjustments into one stored character limit.
+	widths = jed.NewHostType("widths", ComponentID, textInput, textOutput).
+		WithTypmod(widthsTypmodIn, parenTypmodOut, boundedApply)
 	// step64 is an int64 whose typmod n (1 … 1000000) rounds a value toward zero to a multiple of n
 	// in every context.
 	step64 = jed.NewHostIntType("step64", ComponentID, jed.HostInt64, ordInput, ordOutput).
@@ -338,12 +341,30 @@ func boundedTypmodIn(mods []int64) (int32, error) {
 	return oneModifier(mods, 1, 1000, "length for type bounded must be between 1 and 1000")
 }
 
+func widthsTypmodIn(mods []int64) (int32, error) {
+	var total int64
+	for _, n := range mods {
+		if n < -1000 || n > 1000 {
+			return 0, errors.New("invalid width")
+		}
+		total += n
+	}
+	if total < 1 || total > 1000 {
+		return 0, errors.New("invalid total width")
+	}
+	return int32(total), nil
+}
+
 func rawbytesTypmodIn(mods []int64) (int32, error) {
 	return oneModifier(mods, 1, 1000, "length for type rawbytes must be between 1 and 1000")
 }
 
 func shapeTypmodIn(mods []string) (int32, error) {
+	if len(mods) != 1 && len(mods) != 2 && len(mods) != 4 {
+		return 0, &jed.EngineError{State: jed.SyntaxError, Message: "invalid number of type modifiers for type shape"}
+	}
 	if slices.Equal(mods, []string{"point", "-12"}) || slices.Equal(mods, []string{"point", "-9223372036854775808"}) ||
+		slices.Equal(mods, []string{"point", "-12", "Case", "axis"}) ||
 		slices.Equal(mods, []string{"123"}) || slices.Equal(mods, []string{"1", "Case"}) {
 		return 2, nil
 	}
@@ -998,7 +1019,7 @@ func componentOf(name string, args []string) string {
 func Register(b *jed.EnvironmentBuilder) error { return b.Component(ComponentID, register) }
 
 func register(b *jed.EnvironmentBuilder) error {
-	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, wide16, wide32, wide64, isodate, rawbytes, shape, twin16, isots, isotstz, ticks, zstamp, celsius, kelvin, money2, lapse, doc, tod} {
+	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, wide16, wide32, wide64, isodate, rawbytes, shape, widths, twin16, isots, isotstz, ticks, zstamp, celsius, kelvin, money2, lapse, doc, tod} {
 		if err := b.RegisterType(t); err != nil {
 			return err
 		}

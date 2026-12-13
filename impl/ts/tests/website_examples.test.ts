@@ -264,8 +264,13 @@ try {
   await db.execute("INSERT INTO post VALUES (1, '{sql,embedded}')");
   await assert.rejects(db.execute("INSERT INTO post VALUES (2, '{a-much-too-long-tag}')"),
     (e) => e instanceof EngineError && e.code() === "22001");
-  const r = await db.get("SELECT 'a-much-too-long-tag'::tag(6) AS cut, (SELECT type FROM jed_columns WHERE table_name = 'post' AND name = 'tags') AS type");
+  const r = await db.get(\`SELECT 'a-much-too-long-tag'::tag(6) AS cut, octets(pair,1,quad) 'abcdefgh'::text AS prefix,
+    (SELECT type FROM jed_columns WHERE table_name = 'post' AND name = 'tags') AS type\`);
   assert.equal(\`\${r.cut} \${r.type}\`, "a-much tag(12)[]");
+  assert.equal(r.prefix, "\\\\x61626364656667");
+  await db.execute("CREATE TABLE packet (header octets(pair,1,quad))");
+  const col = await db.get("SELECT type FROM jed_columns WHERE table_name = 'packet' AND name = 'header'");
+  assert.equal(col.type, "octets(7)");
   console.log("host type typmods verified");
 } finally {
   await db.close();

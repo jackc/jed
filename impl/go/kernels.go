@@ -1669,16 +1669,13 @@ func fieldCastTarget(f compositeField) (string, *typeMod) {
 	var tm *typeMod
 	switch {
 	case f.Decimal != nil && f.Decimal.Precision > 0:
-		prec, scale := int64(f.Decimal.Precision), int64(f.Decimal.Scale)
-		tm = &typeMod{Precision: &prec, Scale: &scale}
+		tm = integerTypeMod(int64(f.Decimal.Precision), int64(f.Decimal.Scale))
 	case f.VarcharLen != nil:
-		n := int64(*f.VarcharLen)
-		tm = &typeMod{Precision: &n}
+		tm = integerTypeMod(int64(*f.VarcharLen))
 	case f.Temporal != nil:
 		tm = &typeMod{IntervalFields: f.Temporal.Fields}
 		if f.Temporal.Precision != noTemporalPrecision {
-			p := int64(f.Temporal.Precision)
-			tm.Precision = &p
+			tm.Args = []typeModArg{{Integer: int64(f.Temporal.Precision)}}
 		}
 	case hostTypmodOf(f.Type) != nil:
 		// A host typmod is spelled back as read: typmod_in cannot be run backwards (host-types.md §2.5).

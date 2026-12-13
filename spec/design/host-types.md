@@ -469,8 +469,10 @@ A type may take PostgreSQL's **type modifier** (typmod) — `bounded(3)`, as `va
 registering three functions together ([layout-classes.md §13.5](layout-classes.md)):
 
 - **`typmod_in`** — the modifiers → a typmod: a non-negative `i32`, or an error. By default,
-  these are the integer constants written in parentheses after the name — one or two, as the grammar's
-  `type_name` takes for every type (a third is `42601`) — passed as `i64`s, a sign included. It is
+  these are the integer constants written in parentheses after the name, passed in order
+  as signed `i64`s. All types share the same list syntax ([grammar.md §6](grammar.md)).
+  The list holds 1 through 32 arguments, so a type can describe several independent
+  parameters and pack them into one stored modifier. A 33rd argument is `54000`. It is
   the host's to reject a count or value it does not take (as PostgreSQL's `varchar(-1)` is the
   type's own `22023`); its jed error is raised as is, any other error (a Go `error` that is not a
   jed error, a TS throw of a non-jed value; Rust's signature returns only jed errors) as `22023`
@@ -498,12 +500,12 @@ reader in place of the integer reader. Go uses `WithTextTypmod(in, out, apply)` 
 in place of `typmod.in`. The output and apply routines, class rules and stored non-negative
 `i32` are unchanged. A codec without a modifier can supply the type's I/O as above.
 
-In a declaration, cast or typed literal, each of the one or two arguments may then be a
+In a declaration, cast or typed literal, each argument may then be a
 bare identifier (folded as usual), a quoted identifier (case preserved), or an integer
 with optional minus (canonical decimal text). A host modifier integer must fit a
 signed 64-bit value. The token magnitude 2⁶³ is valid with a minus, and raises
-`22003` without one before the host reader runs. String literals, expressions and a third
-argument fail with `42601`. The host validates the sequence, including the meaning of each
+`22003` without one before the host reader runs. String literals and expressions
+fail with `42601`. The host validates the sequence, including the meaning of each
 name. Preserve identifier quoting when rendering parsed SQL for later resolution.
 A modifier identifier is never a column reference, including during a column rename. Built-ins
 and integer readers still reject identifier arguments with `42601`. A type without a modifier
@@ -1504,7 +1506,8 @@ among them is `42725`; `inet` registers likewise under `jed.example/inet`.
 | `wide16`, `wide32`, `wide64` | `int16`, `int32`, `int64` | as the `ord` types |
 | `twin16` | `int16` | as the `ord` types |
 | `isodate` | `int32` | `date`'s, through the `date_io` type codec (§2) |
-| `shape` | `varbytes` | Test of text modifiers over `bytea_io`. The sequences `["point","-12"]`, `["point","-9223372036854775808"]`, `["123"]` and `["1","Case"]` map to 2 (otherwise `22023`). Render as `(point,-12)` and apply the same byte limit as `rawbytes(2)`. |
+| `shape` | `varbytes` | Test of text modifiers over `bytea_io`. The sequences `["point","-12"]`, `["point","-9223372036854775808"]`, `["123"]`, `["1","Case"]` and `["point","-12","Case","axis"]` map to 2. Other counts than 1, 2 or 4 raise `42601`, other values raise `22023`. Render as `(point,-12)` and apply the same byte limit as `rawbytes(2)`. |
+| `widths` | `varbytes` | Like `bounded`, with a list of signed adjustments. Each argument must be in −1000 … 1000 and their sum must be in 1 … 1000 (otherwise `22023`). The sum is the character limit, rendered as a single argument. |
 | `rawbytes` | `varbytes` | `bytea_io` (§2), with an optional host byte limit `(n)`, 1 … 1000. Explicit casts truncate the decoded body. Oversize stores raise `22001`. |
 | `hex3`, `hex8`, `hex16` | `bytes(3)`, `bytes(8)`, `bytes(16)` | exactly `2n` hex digits, either case; output in lowercase |
 | `flag` | `bool` | exactly `yes` (true) or `no` (false); output the same |

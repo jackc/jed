@@ -658,13 +658,14 @@ alter_sequence_option ::= sequence_option | "RESTART" ("WITH"? signed_integer)?
  * after a trailing SECOND — or a bare precision, never both (interval_typmod;
  * ../design/interval.md §6.1). type_name appears in a column_def and in CAST(expr AS type_name). */
 type_name      ::= base_type array_suffix?
-base_type      ::= type_word ("(" typmod_arg ("," typmod_arg)? ")")?
+base_type      ::= type_word typmod_list?
                  | ("timestamp" | "time") "(" integer ")" time_zone_words
                  | "interval" interval_typmod?
 /* Sizes are documentation only, an unsigned integer through 2147483647 (array.md §1). */
 array_suffix   ::= ("[" integer? "]")+ | "ARRAY" ("[" integer "]")?
-/* Identifier arguments are for opt-in host modifiers (host-types.md §2.5).
- * Built-in names keep the integer-only syntax. */
+/* At most 32 arguments (54000). The type checks its arity. Only a text reader
+ * accepts identifier arguments (host-types.md §2.5). */
+typmod_list    ::= "(" typmod_arg ("," typmod_arg)* ")"
 typmod_arg     ::= "-"? integer | identifier
 /* The thirteen SQL interval qualifiers (../types/datetime_units.toml interval_qualifier), bare
  * words only; any other TO pairing, or a precision after a field other than a trailing SECOND, is
@@ -1593,10 +1594,8 @@ primary        ::= number
  * (../design/types.md §5). The string is coerced to the type at resolve time (22P02 malformed /
  * 22003 out of range / the type's own parse codes; 42704 if the type name is unknown), before any
  * scan. The leading word stays non-reserved (§3): the form is recognized ONLY when the next token
- * is a string — a ONE-token lookahead, a §8 determinism surface — so "timestamp"/"interval"/etc.
- * remain usable as column / function names otherwise. The type name is a bare identifier (NO
- * typmod here: a "(" after the name breaks the lookahead, so `NUMERIC(10,2) '…'` is not a typed
- * literal — typmod rides only on CAST). For the native-syntax types (integer/decimal/boolean) the
+ * after the name or its modifier list is a string, so "timestamp"/"interval"/etc.
+ * remain usable as column / function names otherwise. For the native-syntax types (integer/decimal/boolean) the
  * coercion is PostgreSQL's input function (pg_strtoint* / numeric_in / boolin, including the 0x/0o/0b
  * and `_` forms), except that a decimal takes no NaN/Infinity (a documented §36 divergence). An
  * INTERVAL literal may take a trailing field qualifier — `INTERVAL '1' DAY`, `INTERVAL '1 2:03' DAY
@@ -1605,12 +1604,12 @@ primary        ::= number
  * (../design/interval.md §6.1). A parenthesized integer type modifier may sit between the name and the
  * string — `INTERVAL(2) '1.2345'`, `NUMERIC(5,2) '1.239'`, `TIMESTAMP(1) '…'`, `VARCHAR(2) 'abc'` —
  * PostgreSQL's `ConstInterval '(' Iconst ')' Sconst` / `func_name '(' func_arg_list ')' Sconst`,
- * which is `CAST('…' AS type(p[, s]))`. It is recognized by the lookahead name "(" integer
- * ["," integer] ")" string, so a call `f(1)` followed by anything else stays a call; no interval
+ * which is `CAST('…' AS type(p[, s]))`. The lookahead is name typmod_list string,
+ * so a call `f(1)` followed by anything else stays a call; no interval
  * qualifier follows the precision form (`INTERVAL(2) '1' DAY` is 42601, as in PostgreSQL). */
 typed_literal  ::= type_word string
                  | "interval" string interval_field_q
-                 | type_word "(" typmod_arg ( "," typmod_arg )? ")" string
+                 | type_word typmod_list string
                  | ("timestamp" | "time") "(" integer ")" time_zone_words string
 
 /* A bind parameter — "$" followed by a 1-based decimal index ($1, $2, …). A parameter

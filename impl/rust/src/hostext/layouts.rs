@@ -2,8 +2,8 @@
 //! each class a host may claim besides `varbytes` — `ord16`, `ord32` and `ord64` (the integer
 //! classes) and `hex3`, `hex8` and `hex16` (`bytes(n)`) — two `varbytes` types of the other kinds
 //! (`icase`, a custom key; `opaque`, not comparable — §2.3), `label`, a `varbytes` type of the
-//! string category with an implicit cast to `text` (§2.4, §5.2, §5.3), and two types with a type
-//! modifier (§2.5) — `bounded` (`varbytes`, a length) and `step64` (`int64`, a step) — `flag`
+//! string category with an implicit cast to `text` (§2.4, §5.2, §5.3), and types with modifiers
+//! (§2.5) — `bounded` and `widths` (`varbytes`, a length) and `step64` (`int64`, a step) — `flag`
 //! (the `bool` class), and `tag` and `scaled`, whose class follows their typmod (layout-classes.md
 //! §13.7 7i) — `wide16`, `wide32` and `wide64`, a widening chain joined by graded implicit kernel
 //! casts (builtin-registration.md §3.5 items 2–3, D9) — `isodate` and `rawbytes`, which name the
@@ -136,6 +136,20 @@ fn bounded_typmod_in(mods: &[i64]) -> Result<i32> {
         1000,
         "length for type bounded must be between 1 and 1000",
     )
+}
+
+/// `widths` adds signed adjustments to form one character limit.
+fn widths_typmod_in(mods: &[i64]) -> Result<i32> {
+    if mods.iter().all(|v| (-1000..=1000).contains(v)) {
+        let n = mods.iter().sum::<i64>();
+        if (1..=1000).contains(&n) {
+            return Ok(n as i32);
+        }
+    }
+    Err(EngineError::new(
+        SqlState::InvalidParameterValue,
+        "invalid type modifier for type widths",
+    ))
 }
 
 /// `step64`'s typmod: its step, 1 … 1000000.
@@ -1069,6 +1083,13 @@ fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             bounded_apply,
         ),
     );
+    types.push(
+        HostType::new("widths", COMPONENT_ID, text_input, text_output).with_typmod(
+            widths_typmod_in,
+            paren_typmod_out,
+            bounded_apply,
+        ),
+    );
     // step64 is an int64 whose typmod n (1 … 1000000) rounds a value toward zero to a multiple of n
     // in every context.
     let step64 = HostType::new_int(
@@ -1181,10 +1202,17 @@ fn register_all(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     types.push(
         HostType::new_codec("shape", COMPONENT_ID, "bytea_io").with_text_typmod(
             |mods| {
+                if !matches!(mods.len(), 1 | 2 | 4) {
+                    return Err(EngineError::new(
+                        SqlState::SyntaxError,
+                        "invalid number of type modifiers for type shape",
+                    ));
+                }
                 if mods == ["point", "-12"]
                     || mods == ["point", "-9223372036854775808"]
                     || mods == ["123"]
                     || mods == ["1", "Case"]
+                    || mods == ["point", "-12", "Case", "axis"]
                 {
                     Ok(2)
                 } else {

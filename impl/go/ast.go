@@ -904,25 +904,32 @@ const (
 	generatedVirtual
 )
 
-// TypeMod is a parsed type modifier: a precision and an optional scale, as written
-// (numeric(p) → Scale nil, numeric(p,s) → Scale set). The values are the raw lexed magnitudes;
-// range validation (1..=1000, 0..=p; else 22023) is at resolve. An interval type name may instead
-// carry a field qualifier (`interval DAY TO SECOND(3)` — spec/design/interval.md §6.1):
-// IntervalFields is its datetime_units.toml code and Precision the optional `SECOND(p)`. Only an
-// interval qualifier or a host identifier can occupy the precision position without an integer.
+// A typeModArg is an integer unless Identifier is set. The lexer rejects empty names.
+type typeModArg struct {
+	Integer    int64
+	Identifier string
+}
+
+// typeMod holds a type's written arguments in SQL order (grammar.md §6).
+// The type reader checks their number and meaning at resolution.
 type typeMod struct {
-	// Signed: a numeric typmod may carry a leading '-' (grammar.md §14); a negative value on any
-	// other built-in type is refused at resolve (42601).
-	Precision *int64
-	Scale     *int64
-	// Identifiers holds a host modifier's identifier wherever the corresponding integer is nil.
-	Identifiers [2]string
+	Args []typeModArg
 	// IntervalFields is the interval field qualifier's code (1..=13), or 0 for none.
+	// For a qualifier, Args holds only the optional SECOND(p) precision.
 	IntervalFields uint8
 	// HostTypmod is a host type's typmod already read (host-types.md §2.5): the modifier a resolved
 	// type spells back as (typeTarget, a domain's base) when typmod_in cannot be run backwards. Never
 	// set by the parser.
 	HostTypmod *int32
+}
+
+// integerTypeMod builds a list for an implicit length or a resolved type.
+func integerTypeMod(ns ...int64) *typeMod {
+	args := make([]typeModArg, len(ns))
+	for i, n := range ns {
+		args[i].Integer = n
+	}
+	return &typeMod{Args: args}
 }
 
 // Insert is an INSERT ... [(col, ..)] whose rows come from DEFAULT VALUES, a VALUES list (each

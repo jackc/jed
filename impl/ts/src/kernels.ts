@@ -31,7 +31,8 @@ import {
   bpcharCastToLen,
   typeError,
 } from "./store.ts";
-import type { Expr, SrcLoc, TypeMod } from "./ast.ts";
+import type { Expr, SrcLoc } from "./ast.ts";
+import { typeTarget } from "./domain.ts";
 import type { AggCtx, RExpr, ResolvedType } from "./executor.ts";
 import { EngineError, atPosition, engineError, positionedAt } from "./errors.ts";
 import {
@@ -93,7 +94,7 @@ import {
 } from "./host_resolve.ts";
 import { checkTextEncoding, radixDigitValue } from "./lexer.ts";
 import { hasEquality } from "./layout.ts";
-import type { ColType, Column, CompositeField, CompositeType } from "./catalog.ts";
+import type { ColType, Column, CompositeType } from "./catalog.ts";
 import { hostColType } from "./catalog.ts";
 import {
   finalizeRange,
@@ -906,7 +907,7 @@ export function resolveRowToComposite(
     const item = items[i]!;
     const f = ct.fields[i]!;
     if (mode === "explicit") {
-      const [typeName, typeMod] = fieldCastTarget(f);
+      const { typeName, typeMod } = typeTarget(f.type, f.decimal, f.varcharLen, f.temporal);
       const cast: Expr = { kind: "cast", inner: item, typeName, typeMod };
       nodes.push(resolve(scope, cast, null, ag, params).node);
       continue;
@@ -941,38 +942,6 @@ export function resolveRowToComposite(
   }
   const type = resolvedTypeOfCol({ kind: "composite", name: ct.name }, scope.catalog);
   return { node: { kind: "row", fields: nodes }, type };
-}
-
-// fieldCastTarget is the cast target (type name + modifier) naming a composite field's declared
-// type — the cast an explicit ROW(…)::type cast applies to that field: a scalar's canonical name
-// (with its numeric(p,s), varchar(n), or timestamp/interval modifier), a composite's name, an array's T[], a range's
-// name.
-function fieldCastTarget(f: CompositeField): [string, TypeMod | null] {
-  let typeMod: TypeMod | null = null;
-  if (f.decimal !== null && f.decimal.precision > 0) {
-    typeMod = {
-      precision: BigInt(f.decimal.precision),
-      scale: BigInt(f.decimal.scale),
-      intervalFields: 0,
-    };
-  } else if (f.varcharLen !== null) {
-    typeMod = { precision: BigInt(f.varcharLen), scale: null, intervalFields: 0 };
-  } else if (f.temporal !== null) {
-    typeMod = {
-      precision: f.temporal.precision === null ? null : BigInt(f.temporal.precision),
-      scale: null,
-      intervalFields: f.temporal.fields,
-    };
-  } else if (hostTypmodOf(f.type) !== null) {
-    // A host typmod is spelled back as read: typmod_in cannot be run backwards (host-types.md §2.5).
-    typeMod = {
-      precision: null,
-      scale: null,
-      intervalFields: 0,
-      hostTypmod: hostTypmodOf(f.type)!,
-    };
-  }
-  return [typeCanonicalName(f.type), typeMod];
 }
 
 // resolveContainerDefault is resolveContainerAssignTy for a DEFAULT or a generation expression.

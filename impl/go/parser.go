@@ -2393,36 +2393,39 @@ func (p *parser) consumeArrayBrackets() (bool, error) {
 	return isArray, nil
 }
 
-// typeModArg reads one integer or identifier into its corresponding representation.
-func (p *parser) typeModArg(name string) (*int64, string, error) {
+const maxTypeModifiers = 32
+
+func (p *parser) typeModArg(name string) (typeModArg, error) {
 	if isIdentKind(p.peek().Kind) && !builtinTypeName(name) {
 		if p.modifierNames != nil {
 			p.modifierNames[p.pos] = true
 		}
-		return nil, p.advance().Word, nil
+		return typeModArg{Identifier: p.advance().Word}, nil
 	}
 	n, err := p.expectSignedTypmodInt(name)
-	return &n, "", err
+	return typeModArg{Integer: n}, err
 }
 
-// parseTypeMod reads one or two modifiers. A host type may also take identifiers (§2.5).
+// parseTypeMod reads the same bounded list for declarations, casts and typed literals.
 func (p *parser) parseTypeMod(name string) (*typeMod, error) {
 	if p.peek().Kind != tokLParen {
 		return nil, nil
 	}
 	p.advance() // '('
 	var tm typeMod
-	var err error
-	tm.Precision, tm.Identifiers[0], err = p.typeModArg(name)
-	if err != nil {
-		return nil, err
-	}
-	if p.peek().Kind == tokComma {
-		p.advance()
-		tm.Scale, tm.Identifiers[1], err = p.typeModArg(name)
+	for {
+		arg, err := p.typeModArg(name)
 		if err != nil {
 			return nil, err
 		}
+		if len(tm.Args) == maxTypeModifiers {
+			return nil, newError(ProgramLimitExceeded, "too many type modifiers (maximum 32)")
+		}
+		tm.Args = append(tm.Args, arg)
+		if p.peek().Kind != tokComma {
+			break
+		}
+		p.advance()
 	}
 	if err := p.expect(tokRParen); err != nil {
 		return nil, err
@@ -2445,8 +2448,7 @@ func (p *parser) parseTypeModFor(baseType *string) (*typeMod, error) {
 			return nil, err
 		}
 		if tm == nil {
-			one := int64(1)
-			tm = &typeMod{Precision: &one}
+			tm = integerTypeMod(1)
 		}
 		return tm, nil
 	}
@@ -2595,7 +2597,7 @@ func (p *parser) parseIntervalQualifier() (*typeMod, error) {
 	if !ok {
 		return nil, newError(SyntaxError, "invalid interval qualifier: "+name)
 	}
-	var precision *int64
+	tm := &typeMod{IntervalFields: q.code}
 	if q.least == "second" && p.peek().Kind == tokLParen {
 		p.advance() // '('
 		v, err := p.expectTypmodInt()
@@ -2605,9 +2607,9 @@ func (p *parser) parseIntervalQualifier() (*typeMod, error) {
 		if err := p.expect(tokRParen); err != nil {
 			return nil, err
 		}
-		precision = &v
+		tm.Args = []typeModArg{{Integer: v}}
 	}
-	return &typeMod{Precision: precision, IntervalFields: q.code}, nil
+	return tm, nil
 }
 
 func (p *parser) expectTypmodInt() (int64, error) {
@@ -8503,11 +8505,10 @@ func (p *parser) parsePrimary() (exprNode, error) {
 		}
 		return exprNode{Kind: exprTypedLiteral, TypeLitName: name, TypeLitText: t.Word, TypeLitPos: typePos, Pos: pos}, nil
 	}
-	// A typed string literal with a type modifier, `type(p[, s]) '…'` (grammar.md §36) —
+	// A typed string literal with a type modifier, `type(args…) '…'` (grammar.md §36) —
 	// PostgreSQL's `ConstInterval '(' Iconst ')' Sconst` and `func_name '(' func_arg_list ')' Sconst`:
 	// `INTERVAL(2) '1.2345'`, `NUMERIC(5,2) '1.239'`, `TIMESTAMP(1) '…'`, `VARCHAR(2) 'abc'`. It is
-	// CAST('…' AS type(p[, s])) over a string-literal operand. Recognized by the lookahead word `(`
-	// one or two modifiers, `)`, string. A host type may take identifier modifiers.
+	// CAST('…' AS type(args…)) over a string-literal operand.
 	if n := p.typmodLiteralLookahead(); n > 0 {
 		typePos := p.here()
 		isChar := p.peekCharKeyword() == 1
@@ -9489,9 +9490,9 @@ func (p *parser) peekKeywordAt(offset int) string {
 	return ""
 }
 
-// typmodLiteralLookahead reports the token count of a `type(p[, s]) '…'` typed literal starting at
-// the cursor (a type-naming word, `(`, one or two modifiers, `)`, a string), or 0 if there is none
-// (grammar.md §36). A reserved word is excluded, as for `type '…'`.
+// typmodLiteralLookahead reports the token count of a `type(args…) '…'` typed literal, or
+// zero if there is none (grammar.md §36). Only parseTypeMod enforces the argument limit,
+// once the trailing string distinguishes a typed literal from an ordinary function call.
 func (p *parser) typmodLiteralLookahead() int {
 	t0 := p.peek()
 	if !isIdentKind(t0.Kind) || isReservedWord(t0) {
@@ -9518,7 +9519,7 @@ func (p *parser) typmodLiteralLookahead() int {
 	if i == 0 {
 		return 0
 	}
-	if p.peekKindAt(i) == tokComma {
+	for p.peekKindAt(i) == tokComma {
 		if i = argAt(i + 1); i == 0 {
 			return 0
 		}

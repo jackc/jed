@@ -16,8 +16,8 @@ use crate::ast::{
     JsonPassing, JsonPredicateKind, JsonTable, JsonWrapper, JtColumn, Literal, OnConflict,
     OrderKey, Overriding, QueryExpr, RefAction, Reindex, ReindexKind, ReturningClause, SavepointOp,
     Select, SelectItem, SelectItems, SeqOptions, SetOp, SetOpKind, SrcPos, StarPos, Statement,
-    SubscriptSpec, TableRef, TableRefPos, TypeFieldDef, TypeMod, UnaryOp, UniqueDef, Update,
-    WindowDef, WithExpr, WithQuery,
+    SubscriptSpec, TableRef, TableRefPos, TypeFieldDef, TypeMod, TypeModArg, UnaryOp, UniqueDef,
+    Update, WindowDef, WithExpr, WithQuery,
 };
 use crate::ast::{CheckOption, FrameBound, FrameExclusion, FrameMode, WindowFrame, WindowOrderKey};
 use crate::ast::{CycleClause, RefreshMatView, RowCount, SearchClause, ViewEdit, ViewOption};
@@ -2145,9 +2145,8 @@ impl Parser {
         Ok(is_array)
     }
 
-    /// Whether a `type(p[, s]) '…'` typed literal starts at the cursor: a type-naming word, `(`,
-    /// one or two modifiers, `)`, then a string (grammar.md §36). A reserved word is excluded, as
-    /// for `type '…'`.
+    /// Whether a name, modifier list and string form a typed literal (grammar.md §36).
+    /// A reserved word is excluded, as for `type '…'`.
     fn at_typmod_literal(&self) -> bool {
         let tok = |i: usize| self.tokens.get(self.pos + i);
         let (Token::Word(name) | Token::QuotedIdent(name)) = self.peek() else {
@@ -2174,19 +2173,26 @@ impl Parser {
     }
 
     fn parse_type_mod(&mut self, name: &str) -> Result<Option<TypeMod>> {
+        const MAX_TYPE_MODIFIERS: usize = 32;
         if !matches!(self.peek(), Token::LParen) {
             return Ok(None);
         }
         self.bump(); // '('
         let mut tm = TypeMod::default();
-        for (i, slot) in [&mut tm.precision, &mut tm.scale].into_iter().enumerate() {
-            if is_ident(self.peek()) && accepts_typmod_identifiers(name) {
-                let ids = tm.identifiers.get_or_insert_with(Default::default);
-                ids[i] = Some(self.expect_identifier()?);
+        loop {
+            let arg = if is_ident(self.peek()) && accepts_typmod_identifiers(name) {
+                TypeModArg::Identifier(self.expect_identifier()?)
             } else {
-                *slot = Some(self.expect_signed_typmod_int(name)?);
+                TypeModArg::Integer(self.expect_signed_typmod_int(name)?)
+            };
+            if tm.args.len() == MAX_TYPE_MODIFIERS {
+                return Err(EngineError::new(
+                    SqlState::ProgramLimitExceeded,
+                    format!("too many type modifiers (maximum {MAX_TYPE_MODIFIERS})"),
+                ));
             }
-            if i != 0 || !matches!(self.peek(), Token::Comma) {
+            tm.args.push(arg);
+            if !matches!(self.peek(), Token::Comma) {
                 break;
             }
             self.bump();
@@ -2206,7 +2212,8 @@ impl Parser {
         if base_type == CHAR_KW {
             *base_type = "bpchar".to_string();
             return Ok(Some(
-                self.parse_type_mod(base_type)?.unwrap_or(CHAR_DEFAULT_MOD),
+                self.parse_type_mod(base_type)?
+                    .unwrap_or_else(|| TypeMod::from_integers([1])),
             ));
         }
         if base_type == "interval"
@@ -2285,10 +2292,8 @@ impl Parser {
             None
         };
         Ok(Some(TypeMod {
-            precision,
-            scale: None,
             interval_fields: q.code,
-            ..Default::default()
+            ..TypeMod::from_integers(precision)
         }))
     }
 
@@ -8939,8 +8944,9 @@ pub fn render_tokens(tokens: &[Token]) -> String {
     parts.join(" ")
 }
 
-/// Look ahead for a type name followed by one or two modifier arguments. Return the
-/// closing parenthesis index and whether an argument is an identifier.
+/// Return the closing parenthesis index and whether any argument is an identifier.
+/// Look through the whole list. Only a confirmed type use has an argument limit,
+/// and even a long list can be an ordinary function call.
 fn modifier_list(tokens: &[Token]) -> Option<(usize, bool)> {
     if !matches!(tokens.get(1), Some(Token::LParen)) || !is_ident(tokens.first()?) {
         return None;
@@ -8956,7 +8962,7 @@ fn modifier_list(tokens: &[Token]) -> Option<(usize, bool)> {
         _ => None,
     };
     let mut i = arg_end(2)?;
-    if matches!(tokens.get(i), Some(Token::Comma)) {
+    while matches!(tokens.get(i), Some(Token::Comma)) {
         i = arg_end(i + 1)?;
     }
     matches!(tokens.get(i), Some(Token::RParen)).then_some((i, identifier))
@@ -9687,15 +9693,6 @@ pub(crate) fn recursive_view_wrapper(name: &str, cols: &[String]) -> (Vec<Token>
 /// which no SQL text can contain (types.md §11), so no identifier can collide with it;
 /// `parse_type_mod_for` turns it into `bpchar` with the default length 1.
 const CHAR_KW: &str = "\u{0}char";
-
-/// `char` / `character` without a length: `char(1)` (bpchar.md §1).
-const CHAR_DEFAULT_MOD: TypeMod = TypeMod {
-    precision: Some(1),
-    scale: None,
-    interval_fields: 0,
-    identifiers: None,
-    host_typmod: None,
-};
 
 /// A type name from `expect_type_name` at a position that takes no type modifier: the character
 /// keyword marker becomes the unbounded `bpchar`.

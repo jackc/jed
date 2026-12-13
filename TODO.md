@@ -429,7 +429,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ check implicit host casts in `jsonb || S`, `jsonb @> S`, `jsonb - S`,
     ordered-set and hypothetical-set aggregates and `json_object_agg`. Check resolution time
     for deeply nested host operators such as `((o + 1) + 1) …`.
-  - [ ] _follow-on:_ allow a third type modifier, align TS validation of the apply routine with
+  - [x] [Type modifier lists](spec/design/host-types.md#25-type-modifiers) of up to 32 arguments.
+  - [ ] _follow-on:_ align TS validation of the apply routine with
     Go and Rust at registration, and revisit reapplying a typmod on store (one `operator_eval`).
 - [x] **Built-in scalar types as preloaded host types.** → [layout-classes.md §13](spec/design/layout-classes.md)
   - [ ] _follow-on:_ widen equality and order predicates on stored bytes (§3).

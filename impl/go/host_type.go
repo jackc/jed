@@ -219,12 +219,12 @@ type HostClassRule func(typmod int32) HostClass
 // a type that has one.
 func (t *HostType) WithClassRule(rule HostClassRule) *HostType { t.classRule = rule; return t }
 
-// HostTypmodIn turns the integer modifiers written after a type's name (`bounded(3)`: [3]) into its
-// typmod, a non-negative int32, or fails (spec/design/host-types.md §2.5). A returned *EngineError
+// HostTypmodIn checks 1 through 32 signed integers in SQL order and packs them into a
+// non-negative int32 typmod (spec/design/host-types.md §2.5). A returned *EngineError
 // is raised as is; any other error as SQLSTATE 22023. It must be a pure function of mods.
 type HostTypmodIn func(mods []int64) (int32, error)
 
-// HostTextTypmodIn receives a bytes-class type's one or two identifier or integer modifiers.
+// HostTextTypmodIn receives a bytes-class type's identifier or integer modifiers in order.
 // Unquoted identifiers are folded and integers are formatted in decimal. Its result and error
 // contract are those of [HostTypmodIn].
 type HostTextTypmodIn func(mods []string) (int32, error)

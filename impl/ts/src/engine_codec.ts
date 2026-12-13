@@ -410,11 +410,7 @@ export interface EngineCodec {
 // precisionTypmodIn is the precision rule as a host typmod_in: the written modifiers as the declared
 // precision rule reads them (declPrecisionHook), its precision the typmod.
 function precisionTypmodIn(mods: bigint[]): number {
-  const tm = declPrecisionHook!({
-    precision: mods.length > 0 ? mods[0]! : null,
-    scale: mods.length > 1 ? mods[1]! : null,
-    intervalFields: 0,
-  });
+  const tm = declPrecisionHook!({ args: mods, intervalFields: 0 });
   return tm.temporal?.precision ?? MAX_TIMESTAMP_PRECISION;
 }
 
@@ -441,14 +437,7 @@ const TIME_PRECISION_HOST_TYPMOD: HostEntryTypmod = {
 // modifiers as validateDecimalTypmod reads them, packed as a type reference packs decimal's (p << 16 |
 // s as an i16), which is never negative.
 function decimalHostTypmodIn(mods: bigint[]): number {
-  if (mods.length > 2) {
-    throw engineError("syntax_error", "a numeric type takes at most a precision and a scale");
-  }
-  const d = decimalTypmodHook!({
-    precision: mods.length > 0 ? mods[0]! : null,
-    scale: mods.length > 1 ? mods[1]! : null,
-    intervalFields: 0,
-  });
+  const d = decimalTypmodHook!({ args: mods, intervalFields: 0 });
   return DECIMAL_TYPMOD.pack({ decimal: d, varcharLen: null, temporal: null });
 }
 

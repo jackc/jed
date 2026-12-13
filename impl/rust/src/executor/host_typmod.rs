@@ -54,16 +54,7 @@ pub(crate) fn host_typmod_in(e: &HostTypeEntry, tm: &Option<TypeMod>) -> Result<
         return Ok(Some(h));
     }
     let v = match &fns.input {
-        HostTypmodReader::Integer(input) => {
-            if tm.identifiers.is_some() {
-                return Err(EngineError::new(
-                    SqlState::SyntaxError,
-                    "expected an integer type modifier",
-                ));
-            }
-            let mods: Vec<i64> = tm.precision.into_iter().chain(tm.scale).collect();
-            input(&mods)?
-        }
+        HostTypmodReader::Integer(input) => input(&tm.integer_args()?)?,
         HostTypmodReader::Text(input) => input(&tm.modifier_text(false))?,
     };
     if v < 0 {

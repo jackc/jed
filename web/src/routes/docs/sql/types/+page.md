@@ -996,6 +996,11 @@ GiST operator class — on the environment it opens the database with. They are 
 built-in types. See [Host types](../../api/host-types/); each core ships PostgreSQL's `inet` and
 `cidr` as an example.
 
+Declarations, casts and typed literals accept the same type modifiers.
+Each type defines how many arguments it takes, up to 32. For example, `numeric(8,2)` takes
+a precision and scale. A host type can also accept identifiers, as in the
+[`octets(pair,1,quad)` example](../../api/host-types/#type-modifiers).
+
 <span id="domains"></span>
 
 ## Domains

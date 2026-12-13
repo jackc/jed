@@ -2,9 +2,9 @@
 // each class a host may claim besides varbytes — ord16, ord32 and ord64 (the integer classes) and
 // hex3, hex8 and hex16 (bytes(n)) — two varbytes types of the other kinds (icase, a custom key;
 // opaque, not comparable, §2.3), label, a varbytes type of the string category with an implicit cast
-// to text (§2.4, §5.2, §5.3), and two types with a type modifier (§2.5) — bounded (varbytes, a length)
-// and step64 (int64, a step), flag (the bool class), and tag and scaled, whose class follows their
-// typmod (layout-classes.md §13.7 7i) — with a few functions, casts and an operator,
+// to text (§2.4, §5.2, §5.3), and types with modifiers (§2.5) — bounded and widths (varbytes, a
+// length) and step64 (int64, a step), flag (the bool class), and tag and scaled, whose class
+// follows their typmod (layout-classes.md §13.7 7i) — with a few functions, casts and an operator,
 // so the corpus can exercise every class's bytes, keys and plans, a host type's unification with a
 // built-in one, and typmods — three functions over the json types, so a preloaded type is a host
 // function's parameter (host-types.md §2.2) — six functions with lane kernels (extensibility.md
@@ -162,6 +162,15 @@ function boundedTypmodIn(mods: bigint[]): number {
   return oneModifier(mods, 1n, 1000n, "length for type bounded must be between 1 and 1000");
 }
 
+// Pack a list of signed adjustments into one character limit.
+function widthsTypmodIn(mods: bigint[]): number {
+  const n = mods.reduce((sum, arg) => sum + arg, 0n);
+  if (n < 1n || n > 1000n || mods.some((arg) => arg < -1000n || arg > 1000n)) {
+    throw new EngineError("invalid_parameter_value", "invalid type modifier for type widths");
+  }
+  return Number(n);
+}
+
 function rawbytesApply(body: Uint8Array, n: number, explicit: boolean): Uint8Array {
   if (body.length <= n) return body;
   if (!explicit) {
@@ -171,12 +180,20 @@ function rawbytesApply(body: Uint8Array, n: number, explicit: boolean): Uint8Arr
 }
 
 function shapeTypmodIn(mods: string[]): number {
+  if (mods.length !== 1 && mods.length !== 2 && mods.length !== 4) {
+    throw new EngineError("syntax_error", "invalid number of type modifiers for type shape");
+  }
   if (
     (mods.length === 2 &&
       mods[0] === "point" &&
       (mods[1] === "-12" || mods[1] === "-9223372036854775808")) ||
     (mods.length === 1 && mods[0] === "123") ||
-    (mods.length === 2 && mods[0] === "1" && mods[1] === "Case")
+    (mods.length === 2 && mods[0] === "1" && mods[1] === "Case") ||
+    (mods.length === 4 &&
+      mods[0] === "point" &&
+      mods[1] === "-12" &&
+      mods[2] === "Case" &&
+      mods[3] === "axis")
   ) {
     return 2;
   }
@@ -1390,6 +1407,13 @@ function register(b: EnvironmentBuilder): void {
     input: textInput,
     output: textOutput,
     typmod: { in: boundedTypmodIn, out: parenTypmodOut, apply: boundedApply },
+  });
+  b.registerType({
+    name: "widths",
+    componentId: LAYOUTS_COMPONENT_ID,
+    input: textInput,
+    output: textOutput,
+    typmod: { in: widthsTypmodIn, out: parenTypmodOut, apply: boundedApply },
   });
   // step64 is an int64 whose typmod n (1 … 1000000) rounds a value toward zero to a multiple of n in
   // every context.

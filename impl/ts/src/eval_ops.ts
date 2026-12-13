@@ -98,7 +98,7 @@ import {
 } from "./types.ts";
 import { Decimal, MAX_PRECISION } from "./decimal.ts";
 import type { Expr, OrderKey, QueryExpr, SelectItem, SetOpKind, TypeMod } from "./ast.ts";
-import { forEachGroupExpr } from "./ast.ts";
+import { forEachGroupExpr, integerModifiers } from "./ast.ts";
 export function evalArrayFunc(func: ArrayFuncName, vals: Value[], m: Meter): Value {
   switch (func) {
     case "array_ndims": {
@@ -1560,11 +1560,11 @@ export function validateVarcharTypmod(tm: TypeMod): number {
 // validateLengthTypmod validates a length type modifier for varchar or char (kind names it in the
 // message, as PostgreSQL does): 1 <= n <= 10485760, else 22023; a second modifier is 42601.
 export function validateLengthTypmod(tm: TypeMod, kind: string): number {
-  rejectNegativeTypmod(tm);
-  if (tm.scale !== null) {
+  const args = unsignedModifiers(tm);
+  if (args.length !== 1) {
     throw engineError("syntax_error", `${kind} takes exactly one type modifier (a length)`);
   }
-  const n = tm.precision ?? 0n;
+  const n = args[0]!;
   if (n < 1n) {
     throw engineError("invalid_parameter_value", `length for type ${kind} must be at least 1`);
   }
@@ -1584,14 +1584,15 @@ export function validateLengthTypmod(tm: TypeMod, kind: string): number {
 // Iconst ')' / interval productions take no sign). The parser attaches a field qualifier only to
 // `interval`.
 export function validateTemporalTypmod(tm: TypeMod): TemporalTypmod {
-  rejectNegativeTypmod(tm);
-  if (tm.scale !== null) {
+  const args = unsignedModifiers(tm);
+  if (args.length > 1) {
     throw engineError("syntax_error", "a timestamp or interval takes at most one precision");
   }
+  const precision = args[0];
   const max = BigInt(MAX_TIMESTAMP_PRECISION);
   return {
     fields: tm.intervalFields,
-    precision: tm.precision === null ? null : Number(tm.precision < max ? tm.precision : max),
+    precision: precision === undefined ? null : Number(precision < max ? precision : max),
   };
 }
 
@@ -1603,27 +1604,32 @@ setDeclPrecisionHook((tm) => ({
   temporal: validateTemporalTypmod(tm),
 }));
 
-// rejectNegativeTypmod: a negative modifier is the numeric typmod's alone (grammar.md §14); on any
-// other type it is the syntax error PostgreSQL's unsigned Iconst productions raise.
-function rejectNegativeTypmod(tm: TypeMod): void {
-  if ((tm.precision !== null && tm.precision < 0n) || (tm.scale !== null && tm.scale < 0n)) {
+// The length and temporal rules follow PostgreSQL's unsigned Iconst grammar (§14).
+function unsignedModifiers(tm: TypeMod): readonly bigint[] {
+  const args = integerModifiers(tm);
+  if (args.some((arg) => arg < 0n)) {
     throw engineError("syntax_error", 'syntax error at or near "-"');
   }
+  return args;
 }
 
 // validateDecimalTypmod validates a decimal numeric(p[,s]) type modifier: 1 <= p <= 1000 and
 // -1000 <= s <= 1000, independently (PostgreSQL 15+); else trap 22023 with PostgreSQL's message
 // (spec/design/decimal.md §2). numeric(p) means scale 0.
 export function validateDecimalTypmod(tm: TypeMod): DecimalTypmod {
+  const args = integerModifiers(tm);
+  if (args.length > 2) {
+    throw engineError("syntax_error", "a numeric type takes at most a precision and a scale");
+  }
   const max = BigInt(MAX_PRECISION);
-  const p = tm.precision ?? 0n;
+  const p = args[0] ?? 0n;
   if (p < 1n || p > max) {
     throw engineError(
       "invalid_parameter_value",
       `NUMERIC precision ${p} must be between 1 and ${MAX_PRECISION}`,
     );
   }
-  const s = tm.scale ?? 0n;
+  const s = args[1] ?? 0n;
   if (s < -max || s > max) {
     throw engineError(
       "invalid_parameter_value",

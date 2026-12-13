@@ -1506,7 +1506,7 @@ pub(crate) fn resolve_type_and_typmod(
                 Ok((
                     ty,
                     Typmod {
-                        decimal: Some(validate_decimal_typmod(tm)?),
+                        decimal: Some(validate_decimal_typmod(&tm.integer_args()?)?),
                         ..Typmod::NONE
                     },
                 ))
@@ -1528,7 +1528,10 @@ pub(crate) fn resolve_type_and_typmod(
                 Ok((
                     ty,
                     Typmod {
-                        temporal: Some(validate_temporal_typmod(tm)?),
+                        temporal: Some(validate_temporal_typmod(
+                            &tm.integer_args()?,
+                            tm.interval_fields,
+                        )?),
                         ..Typmod::NONE
                     },
                 ))
@@ -1597,14 +1600,15 @@ pub(crate) fn validate_varchar_typmod(tm: &TypeMod) -> Result<u32> {
 /// Validate a length type modifier for `varchar` or `char` (`kind` names it in the message, as
 /// PostgreSQL does): `1 <= n <= 10485760`, else 22023; a second modifier is 42601.
 pub(crate) fn validate_length_typmod(tm: &TypeMod, kind: &str) -> Result<u32> {
-    reject_negative_typmod(tm)?;
-    if tm.scale.is_some() {
+    let mods = tm.integer_args()?;
+    reject_negative_typmod(&mods)?;
+    if mods.len() > 1 {
         return Err(EngineError::new(
             SqlState::SyntaxError,
             format!("{kind} takes exactly one type modifier (a length)"),
         ));
     }
-    let n = tm.precision.unwrap_or(0);
+    let n = mods.first().copied().unwrap_or(0);
     if n < 1 {
         return Err(EngineError::new(
             SqlState::InvalidParameterValue,
@@ -1625,26 +1629,26 @@ pub(crate) fn validate_length_typmod(tm: &TypeMod, kind: &str) -> Result<u32> {
 /// jed has no warning channel). A second modifier (`timestamp(3, 1)`) is 42601, as is a negative
 /// precision (PostgreSQL's dedicated `TIMESTAMP '(' Iconst ')'` / interval productions take no sign).
 /// The parser attaches a field qualifier only to `interval`.
-pub(crate) fn validate_temporal_typmod(tm: &TypeMod) -> Result<TemporalTypmod> {
-    reject_negative_typmod(tm)?;
-    if tm.scale.is_some() {
+pub(crate) fn validate_temporal_typmod(mods: &[i64], fields: u8) -> Result<TemporalTypmod> {
+    reject_negative_typmod(mods)?;
+    if mods.len() > 1 {
         return Err(EngineError::new(
             SqlState::SyntaxError,
             "a timestamp or interval takes at most one precision".to_string(),
         ));
     }
     Ok(TemporalTypmod {
-        fields: tm.interval_fields,
-        precision: tm
-            .precision
-            .map(|p| p.min(i64::from(crate::timestamp::MAX_TIMESTAMP_PRECISION)) as u8),
+        fields,
+        precision: mods
+            .first()
+            .map(|&p| p.min(i64::from(crate::timestamp::MAX_TIMESTAMP_PRECISION)) as u8),
     })
 }
 
 /// A negative modifier is the `numeric` typmod's alone (grammar.md §14): on any other type it is
 /// the syntax error PostgreSQL's unsigned `Iconst` productions raise.
-fn reject_negative_typmod(tm: &TypeMod) -> Result<()> {
-    if tm.precision.is_some_and(|v| v < 0) || tm.scale.is_some_and(|v| v < 0) {
+fn reject_negative_typmod(mods: &[i64]) -> Result<()> {
+    if mods.iter().any(|&v| v < 0) {
         return Err(EngineError::new(
             SqlState::SyntaxError,
             "syntax error at or near \"-\"".to_string(),
@@ -1656,16 +1660,22 @@ fn reject_negative_typmod(tm: &TypeMod) -> Result<()> {
 /// Validate a decimal `numeric(p[,s])` type modifier: `1 <= p <= 1000` and
 /// `-1000 <= s <= 1000`, independently (PostgreSQL 15+); else trap 22023 with PostgreSQL's
 /// message (spec/design/decimal.md §2). `numeric(p)` means scale 0.
-pub(crate) fn validate_decimal_typmod(tm: &TypeMod) -> Result<DecimalTypmod> {
+pub(crate) fn validate_decimal_typmod(mods: &[i64]) -> Result<DecimalTypmod> {
+    if mods.len() > 2 {
+        return Err(EngineError::new(
+            SqlState::SyntaxError,
+            "a numeric type takes at most a precision and a scale",
+        ));
+    }
     let max = i64::from(MAX_PRECISION);
-    let p = tm.precision.unwrap_or(0);
+    let p = mods.first().copied().unwrap_or(0);
     if !(1..=max).contains(&p) {
         return Err(EngineError::new(
             SqlState::InvalidParameterValue,
             format!("NUMERIC precision {p} must be between 1 and {max}"),
         ));
     }
-    let s = tm.scale.unwrap_or(0);
+    let s = mods.get(1).copied().unwrap_or(0);
     if !(-max..=max).contains(&s) {
         return Err(EngineError::new(
             SqlState::InvalidParameterValue,

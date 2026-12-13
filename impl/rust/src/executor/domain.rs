@@ -33,20 +33,14 @@ pub(crate) fn type_target(
     temporal: Option<TemporalTypmod>,
 ) -> (String, Option<TypeMod>) {
     let type_mod = match (decimal, varchar_len, temporal) {
-        (Some(t), _, _) if t.precision > 0 => Some(TypeMod {
-            precision: Some(i64::from(t.precision)),
-            scale: Some(i64::from(t.scale)),
-            ..Default::default()
-        }),
-        (_, Some(n), _) => Some(TypeMod {
-            precision: Some(i64::from(n)),
-            ..Default::default()
-        }),
+        (Some(t), _, _) if t.precision > 0 => Some(TypeMod::from_integers([
+            i64::from(t.precision),
+            i64::from(t.scale),
+        ])),
+        (_, Some(n), _) => Some(TypeMod::from_integers([i64::from(n)])),
         (_, _, Some(t)) => Some(TypeMod {
-            precision: t.precision.map(i64::from),
-            scale: None,
             interval_fields: t.fields,
-            ..Default::default()
+            ..TypeMod::from_integers(t.precision.map(i64::from))
         }),
         // A host typmod is spelled back as read: typmod_in cannot be run backwards
         // (host-types.md §2.5).

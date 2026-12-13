@@ -9,6 +9,7 @@
 // fit; with no context it defaults to i64 (spec/design/types.md §6). A boolean literal
 // is expression-only this slice (it cannot be stored).
 import type { Decimal } from "./decimal.ts";
+import { engineError } from "./errors.ts";
 import type { FkKeyedTarget } from "./executor.ts";
 import type { OnCommitAction } from "./catalog.ts";
 import { intervalQualifier } from "./interval.ts";
@@ -25,45 +26,41 @@ export type Literal =
   // constant that adapts to context; caps are checked at resolve (grammar.md §14, decimal.md §6).
   | { kind: "decimal"; dec: Decimal };
 
-// TypeMod is a parsed type modifier: a precision and an optional scale, as written
-// (numeric(p) → scale null, numeric(p,s) → scale set). The values are the raw lexed magnitudes;
-// range validation (1..=1000, 0..=p; else 22023) is at resolve. An `interval` type name may instead
-// carry a field qualifier (`interval DAY TO SECOND(3)` — spec/design/interval.md §6.1):
-// intervalFields is its datetime_units.toml code (0 for none) and precision the optional
-// `SECOND(p)`. A host modifier may instead have an identifier in place of either integer.
+// TypeMod keeps the arguments in SQL order. Integers include their sign, and strings are
+// identifiers. Each type's reader validates the list (grammar.md §6, host-types.md §2.5).
+// intervalFields is an interval qualifier's datetime_units.toml code (0 for none).
+// A qualified interval has just the optional SECOND(p) precision in args.
 // hostTypmod is a host type's typmod already read (host-types.md §2.5): the modifier a
 // resolved type spells back as (typeTarget, a composite field, a domain's base) when typmod_in cannot
 // be run backwards. Never set by the parser.
 export type TypeMod = {
-  precision: bigint | null;
-  scale: bigint | null;
+  args: (bigint | string)[];
   intervalFields: number;
-  identifiers?: [string | null, string | null];
   hostTypmod?: number;
 };
 
+// The same integer-only argument check serves built-in and registered readers.
+export function integerModifiers(tm: TypeMod): readonly bigint[] {
+  if (!tm.args.every((arg) => typeof arg === "bigint")) {
+    throw engineError("syntax_error", "expected an integer type modifier");
+  }
+  return tm.args;
+}
+
 // modifierText spells the arguments for a host reader or for persisted SQL.
 export function modifierText(tm: TypeMod, quoteNames: boolean): string[] {
-  const out: string[] = [];
-  for (const [i, n] of [tm.precision, tm.scale].entries()) {
-    const name = tm.identifiers?.[i];
-    if (n !== null) out.push(n.toString());
-    else if (name != null) out.push(quoteNames ? quoteIdentifier(name) : name);
-  }
-  return out;
+  return tm.args.map((arg) =>
+    typeof arg === "bigint" ? arg.toString() : quoteNames ? quoteIdentifier(arg) : arg,
+  );
 }
 
 // renderTypeMod renders a type modifier as SQL text after its type name, in persisted-token
-// spacing: `(p)`, `(p, s)`, ` day to second (3)`.
+// spacing: `(p)`, `(p, s)`, `(11, 5, -1, 1)`, ` day to second (3)`.
 export function renderTypeMod(tm: TypeMod): string {
-  if (tm.identifiers) return `(${modifierText(tm, true).join(", ")})`;
-  let prec = "";
-  if (tm.precision !== null) {
-    prec = tm.scale !== null ? `(${tm.precision}, ${tm.scale})` : `(${tm.precision})`;
-  }
+  const args = tm.args.length === 0 ? "" : `(${modifierText(tm, true).join(", ")})`;
   const q = intervalQualifier(tm.intervalFields);
-  if (q === null) return prec;
-  return prec === "" ? ` ${q.name}` : ` ${q.name} ${prec}`;
+  if (q === null) return args;
+  return args === "" ? ` ${q.name}` : ` ${q.name} ${args}`;
 }
 
 // UnaryOp: arithmetic negation `-x`, logical negation `NOT x`, or a prefix generic operator

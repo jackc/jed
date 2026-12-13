@@ -91,12 +91,12 @@ export type HostBoolInput = (text: string) => boolean;
 // HostBoolOutput renders a bool-class host type's value as text. It must be a pure function of v.
 export type HostBoolOutput = (v: boolean) => string;
 
-// HostTypmodIn turns the integer modifiers written after a type's name (`bounded(3)`: [3n]) into its
-// typmod, a non-negative int32 (spec/design/host-types.md §2.5); it throws to fail. A thrown
+// HostTypmodIn validates 1 through 32 signed integer arguments in SQL order and packs them
+// into a non-negative int32 (spec/design/host-types.md §2.5). It throws to fail. A thrown
 // EngineError is raised as is; anything else is SQLSTATE 22023. It must be a pure function of mods.
 export type HostTypmodIn = (mods: bigint[]) => number;
 
-// A bytes-class type can read identifiers as well as integers. Integers arrive in decimal form.
+// A bytes-class type can read identifiers in any position. Integers arrive in decimal form.
 export type HostTextTypmodIn = (mods: string[]) => number;
 
 type HostTypmodReader =

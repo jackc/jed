@@ -1035,20 +1035,19 @@ pub enum GeneratedKind {
     Virtual,
 }
 
-/// A parsed type modifier: a precision and an optional scale, as written
-/// (`numeric(p)` → `scale = None`, `numeric(p,s)` → `scale = Some(s)`). The values are the
-/// raw lexed magnitudes; range validation (1..=1000, 0..=p; else 22023) is at resolve. An
-/// `interval` type name may instead carry a field qualifier (`interval DAY TO SECOND(3)` —
-/// spec/design/interval.md §6.1): `interval_fields` is its datetime_units.toml code and
-/// `precision` the optional `SECOND(p)`. A host modifier may contain identifiers.
+/// Preserve the distinction between an integer and a name such as `"123"`
+/// until the type reads its arguments (host-types.md §2.5).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TypeModArg {
+    Integer(i64),
+    Identifier(String),
+}
+
+/// A type's modifier arguments in SQL order (grammar.md §6). An interval
+/// qualifier can stand alone or have a single precision after SECOND.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct TypeMod {
-    /// Signed: a `numeric` typmod may carry a leading `-` (grammar.md §14); a negative value on any
-    /// other type is refused at resolve (42601).
-    pub precision: Option<i64>,
-    pub scale: Option<i64>,
-    /// Host identifiers in place of the corresponding integer (host-types.md §2.5).
-    pub identifiers: Option<Box<[Option<String>; 2]>>,
+    pub args: Vec<TypeModArg>,
     /// The interval field qualifier's code (1..=13), or 0 for none.
     pub interval_fields: u8,
     /// A host type's typmod already read (spec/design/host-types.md §2.5): the modifier a resolved
@@ -1058,27 +1057,43 @@ pub struct TypeMod {
 }
 
 impl TypeMod {
-    /// A host modifier's arguments in SQL order. Only stored SQL quotes identifiers.
-    pub(crate) fn modifier_text(&self, quote: bool) -> Vec<String> {
-        let mut out = Vec::new();
-        for (i, value) in [self.precision, self.scale].into_iter().enumerate() {
-            if let Some(n) = value {
-                out.push(n.to_string());
-            } else if let Some(name) = self.identifiers.as_ref().and_then(|ids| ids[i].as_ref()) {
-                out.push(if quote {
-                    crate::parser::quote_identifier(name)
-                } else {
-                    name.clone()
-                });
-            }
+    pub(crate) fn from_integers(args: impl IntoIterator<Item = i64>) -> Self {
+        Self {
+            args: args.into_iter().map(TypeModArg::Integer).collect(),
+            ..Default::default()
         }
-        out
+    }
+
+    /// Built-in and registered integer readers share this conversion.
+    pub(crate) fn integer_args(&self) -> crate::error::Result<Vec<i64>> {
+        self.args
+            .iter()
+            .map(|arg| match arg {
+                TypeModArg::Integer(n) => Ok(*n),
+                TypeModArg::Identifier(_) => Err(crate::error::EngineError::new(
+                    crate::error::SqlState::SyntaxError,
+                    "expected an integer type modifier",
+                )),
+            })
+            .collect()
+    }
+
+    /// Only stored SQL quotes identifiers.
+    pub(crate) fn modifier_text(&self, quote: bool) -> Vec<String> {
+        self.args
+            .iter()
+            .map(|arg| match arg {
+                TypeModArg::Integer(n) => n.to_string(),
+                TypeModArg::Identifier(name) if quote => crate::parser::quote_identifier(name),
+                TypeModArg::Identifier(name) => name.clone(),
+            })
+            .collect()
     }
 
     /// The modifier as SQL text after its type name, in persisted-token spacing: `(p)`,
     /// `(p, s)`, ` day to second (3)`.
     pub fn render(&self) -> String {
-        let prec = if self.precision.is_none() && self.identifiers.is_none() {
+        let prec = if self.args.is_empty() {
             String::new()
         } else {
             format!("({})", self.modifier_text(true).join(", "))
