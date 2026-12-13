@@ -1,11 +1,29 @@
 # Ruby experiment refresh, December 12, 2026
 
-This partial refresh targets `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`
-(format v91, 1,055 corpus files). The [December 8 report](PARITY_UPDATE_2026-12-08.md)
+This refresh targets `d2ba131fb81233097f52e990f197be703a02fb75`
+(format v91, 1,061 corpus files). The [December 8 report](PARITY_UPDATE_2026-12-08.md)
 describes the earlier v75 baseline. The experiment remains opt-in. The historical
 performance measurements and dependency list are unchanged.
 
-## Changes
+## Follow-up at d2ba131fb
+
+- Added host type layouts, codecs, scalar signatures and call notation, including
+  polymorphic, prepared, variadic and defaulted arguments.
+- Implemented set-returning functions, window accessors, and strict, non-strict,
+  polymorphic, ordered-set and moving aggregate transitions. The existing query
+  memory and cost accounts track retained inputs and partition caches.
+- Added cast DDL and bound SQL definitions to the session registry. Stored
+  expressions resolve against the recorded signatures in their original roles.
+  Reopening a file checks each concrete host type in these signatures.
+- The 40 focused function, operator, cast, aggregate and binding suites passed
+  1,374 records in memory. The first plain reopen run passed 1,261 of 1,262
+  records in the 39 disk-eligible suites. One built-in generated expression
+  acquired a new overload after a column type change. After preserving empty
+  dependency lists on import, the four affected binding suites passed all
+  141 records on disk. The five host API suites passed, including changed
+  argument and result identities, fallback, REINDEX and a second reopen.
+
+## Earlier changes at 75c6c26fe
 
 - Regenerated the function catalog and coercions from the shared specification.
   Updated operator tokenization, overload resolution, folding, assignment to

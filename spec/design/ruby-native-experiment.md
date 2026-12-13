@@ -67,8 +67,9 @@ default 1 GiB worker cap. It preserves experimental status and the historical
 benchmark evidence.
 
 The [December 12 refresh](../../impl/ruby-native/PARITY_UPDATE_2026-12-12.md)
-targets `75c6c26fe` and format v91. It adds persisted SQL definitions, selected
-kernel bindings, host type and planner changes, and updated fixture checks. The
+targets `d2ba131fb` and format v91. It includes SQL definitions for scalar,
+set-returning and window functions, operators, aggregates and casts. Binding of
+stored expressions and host type identities follows [extensibility.md §8](extensibility.md). The
 report distinguishes the passing selections from the outstanding SQL and storage
 gaps. The experiment remains frozen and the previous measurements are historical.
 

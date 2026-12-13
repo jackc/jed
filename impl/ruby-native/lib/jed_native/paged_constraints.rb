@@ -29,8 +29,8 @@ module JedNative
         verify_host_dependencies(index[:host_deps], "index #{index[:name]}")
         next unless index[:unique]
         elements = index[:elements] || index[:columns].map { |name| { expr: { kind: :column, name: name } } }
-        expressions = elements.map { |element| compile(element[:expr], columns) }
-        predicate = compile_source_order_filter(index[:where], columns)
+        expressions = elements.map { |element| compile_bound(element[:expr], columns, index[:host_deps]) }
+        predicate = compile_bound_predicate(index, columns)
         paged_unique_state(rows, primary: false) do |row|
           next if predicate && evaluate(predicate, row) != true
           expressions.map { |expression| evaluate(expression, row) }

@@ -301,7 +301,7 @@ module JedNative
     def mutation_checks(t)
       scope = table_columns(t)
       t[:constraints].select { |c| c[:kind] == :check }.sort_by { |c| c[:name].to_s.b }.map do |check|
-        fold_constants(compile_boolean_value(check[:expr], scope))
+        with_stored_bindings(check[:host_deps]) { fold_constants(compile_boolean_value(check[:expr], scope)) }
       end
     end
 
@@ -365,7 +365,7 @@ module JedNative
       t[:indexes].select { |index| index[:unique] && !conflict[:constraint] }.each do |index|
         elements = index[:elements] || index[:columns].map { |n| { expr: { kind: :column, name: n } } }
         names = elements.map { |element| element[:expr][:name] if element[:expr][:kind] == :column }
-        arbiters << { name: index[:name], kind: :unique, columns: names, elements: elements, where: index[:where] }
+        arbiters << { name: index[:name], kind: :unique, columns: names, elements: elements, where: index[:where], host_deps: index[:host_deps] }
       end
       if conflict[:constraint]
         arbiters.select! { |arbiter| arbiter[:name] == conflict[:constraint] }
@@ -387,11 +387,11 @@ module JedNative
         arbiters.select! do |arbiter|
           next false unless decorations_match && arbiter[:kind] != :exclude && arbiter[:columns]&.compact&.uniq&.sort == names
           keys = arbiter[:elements].each_with_index.filter_map do |element, position|
-            compile(element[:expr], scope) unless arbiter[:columns][position]
+            compile_bound(element[:expr], scope, arbiter[:host_deps]) unless arbiter[:columns][position]
           end
           next false unless expressions.all? { |expression| keys.any? { |key| same_key_expression?(expression[:expr], key) && conflict_decorations_hold?(expression, key) } }
           next false unless keys.all? { |key| expressions.any? { |expression| same_key_expression?(expression[:expr], key) } }
-          !arbiter[:where] || partial_predicate_implied?(compile(arbiter[:where], scope), premise ? conjunctions(premise) : [])
+          !arbiter[:where] || partial_predicate_implied?(compile_bound(arbiter[:where], scope, arbiter[:host_deps]), premise ? conjunctions(premise) : [])
         end
         raise Error.new('42P10', 'there is no unique or exclusion constraint matching the ON CONFLICT specification') if arbiters.empty?
         arbiters.sort_by! { |arbiter| [arbiter[:kind] == :primary_key ? 0 : 1, arbiter[:name].b] }
@@ -399,8 +399,8 @@ module JedNative
         raise Error.new('42601', 'DO UPDATE requires a conflict target')
       end
       arbiters.map do |arbiter|
-        arbiter.merge(expressions: arbiter[:elements].map { |element| compile(element[:expr], scope) },
-                      predicate: compile_source_order_filter(arbiter[:where], scope))
+        arbiter.merge(expressions: arbiter[:elements].map { |element| compile_bound(element[:expr], scope, arbiter[:host_deps]) },
+                      predicate: compile_bound_predicate(arbiter, scope))
       end
     end
 

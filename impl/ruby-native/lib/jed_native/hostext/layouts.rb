@@ -12,6 +12,7 @@ require_relative 'layout_functions'
 require_relative 'layout_signatures'
 require_relative 'layout_windows'
 require_relative 'layout_sets'
+require_relative 'layout_aggregates'
 
 module JedNative
   module HostExt
@@ -291,6 +292,20 @@ module JedNative
                    ->(a, b) { Types.compare(a, b).positive? ? a : b } if args.size == 2 && args.uniq.size == 1 && slot[:enum] == %w[sad ok happy]
                  when "prefix_all"
                    ->(p, xs) { p + xs.to_s } if args == %w[text text[]]
+                 when "nn_sum"
+                   result, strict = 'i64', false
+                   ->(a, b) { Types.check_integer(a.to_i + b.to_i) } if args == %w[i64 i64]
+                 when "sum_mark3"
+                   result, strict = 'i64', false
+                   ->(a, b, c) { Types.check_integer(a + b + (c || 1000)) if a && b } if args == %w[i64 i64 i64]
+                 when "array_append"
+                   result, strict = args.first, false
+                   if args.size == 2 && (args == %w[anycompatiblearray anycompatible] || args.first == "#{args.last}[]")
+                     ->(a, b) { ArrayValue.new(a.to_a + [b], element_type: args.last) }
+                   end
+                 when "array_first"
+                   result = args.first == 'anycompatiblearray' ? 'anycompatible' : args.first.delete_suffix('[]')
+                   ->(a) { a.first } if args.size == 1
                  when "versioned"
                    result = 'i64'
                    ->(v) { v } if args == ['i64']
@@ -326,7 +341,7 @@ module JedNative
       end
 
       def register(env)
-        kernels = %w[label_of pair_text twice int_sum echo later describe prefix_all versioned].to_h { |name| ["#{COMPONENT_ID}.#{name}", method(:bind_kernel)] }
+        kernels = %w[label_of pair_text twice int_sum echo later describe prefix_all versioned nn_sum array_append array_first sum_mark3].to_h { |name| ["#{COMPONENT_ID}.#{name}", method(:bind_kernel)] }
         env = env.with(host: env.host.with(kernels: env.host.kernels.merge(kernels)))
         env = register_sets(register_windows(register_widths(register_codecs(env))))
         [%w[ord16 int16], %w[ord32 int32], %w[ord64 int64], %w[band64 int64]].each do |name, cls|
@@ -403,6 +418,7 @@ module JedNative
         end
         aggregates.each { |aggregate| env = env.register_aggregate(aggregate) }
         env = register_signatures(register_kernel_aggregates(register_context_functions(env)))
+        env = register_transition_aggregates(env)
         env.register_function(name: 'ord_sum', args: %w[ord64 ord64], returns: 'ord64',
                               component_id: COMPONENT_ID, cross_core: true, volatility: :immutable) do |a, b|
           HostValue.int('ord64', a.int + b.int)

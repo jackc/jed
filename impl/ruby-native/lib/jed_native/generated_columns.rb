@@ -107,7 +107,7 @@ module JedNative
       ordinals = ordinals.reject { |index| t[:columns][index][:virtual] }
       return [] if ordinals.empty?
       scope = table_columns(t)
-      ordinals.map { |ordinal| [ordinal, compile(t[:columns][ordinal][:generated], scope)] }
+      ordinals.map { |ordinal| [ordinal, compile_bound(t[:columns][ordinal][:generated], scope, t[:columns][ordinal][:generated_deps] || [])] }
     end
 
     def compute_generated(t, row, plan)
@@ -417,7 +417,7 @@ module JedNative
             type = Types.normalize(action[:type])
             check_virtual_column_type(column[:name], type) if column[:virtual]
             definition = { name: table[:name], columns: columns, constraints: [] }
-            expression = compile(column[:generated], table_columns(definition))
+            expression = compile_bound(column[:generated], table_columns(definition), column[:generated_deps] || [])
             unless generation_assignable?(expression, type)
               raise Error.new('42804', "generation expression for column \"#{column[:name]}\" cannot be cast automatically to type #{action[:type]}")
             end

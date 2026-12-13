@@ -436,7 +436,7 @@ module JedNative
         end
         stored[:checks].each do |check|
           constraints << { kind: :check, name: check[:name], storage_check: check,
-                           host_deps: check[:host_deps],
+                           host_deps: check[:host_deps] || [],
                            expr: parse_stored_expression(check[:expr], "check constraint #{check[:name].inspect} of table #{stored[:name].inspect}") }
         end
         stored[:fks].each do |fk|
@@ -527,8 +527,10 @@ module JedNative
                 end
       result = { name: column[:name], type: column[:type], nullable: !column[:not_null], primary_key: !!column[:pk],
                  type_mod: modifier, default: default, identity: column[:identity], collation: column[:collation], checks: [] }
-      result[:generated] = generated if generated
-      result[:generated_deps] = column[:generated_deps] if column[:generated_deps]
+      if generated
+        result[:generated] = generated
+        result[:generated_deps] = column[:generated_deps] || [] unless column[:virtual]
+      end
       result[:virtual] = true if generated && column[:virtual]
       result
     end
@@ -544,7 +546,7 @@ module JedNative
       predicate = index[:predicate] ? parse_stored_expression(index[:predicate], "index #{index[:name].inspect} of table #{table[:name].inspect}") : nil
       unparsed = opaque_definition?(predicate) || elements.any? { |element| opaque_definition?(element[:expr]) }
       { kind: :create_index, name: index[:name], table: table[:name], method: index[:kind], unique: index[:unique], storage_index: index, unparsed: unparsed,
-        host_deps: index[:host_deps], opclass_deps: index[:opclass_deps],
+        host_deps: index[:host_deps] || [], opclass_deps: index[:opclass_deps],
         storage_gist_profile: index[:gist_profile],
         elements: elements, columns: elements.map { |element| element[:expr][:name] }, storage_tree_profile: index[:tree_profile],
         where: predicate }

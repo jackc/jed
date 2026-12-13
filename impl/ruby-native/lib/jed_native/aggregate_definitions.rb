@@ -6,17 +6,28 @@ module JedNative
       name = identifier
       expect('(')
       args = []
+      direct = nil
+      unsupported('old-style aggregate') if at?('basetype')
       unless accept('*')
         loop do
-          raise Error.new('42P13', 'ordered-set kernel aggregate') if at?('order')
+          if accept('order')
+            expect('by')
+            direct = args.length
+          end
+          unsupported('variadic aggregate') if at?('variadic')
           args << type_name.first
-          raise Error.new('42P13', 'ordered-set kernel aggregate') if at?('order')
+          next if !direct && at?('order')
           break unless accept(',')
         end
       end
       expect(')')
-      { name: name, args: args }
+      { name: name, args: args, direct: direct }
     end
+
+    AGG_OPTIONS = { 'sfunc' => :step, 'stype' => :state, 'finalfunc' => :final, 'initcond' => :initial,
+                    'msfunc' => :moving_step, 'minvfunc' => :inverse, 'mstype' => :moving_state,
+                    'mfinalfunc' => :moving_final, 'minitcond' => :moving_initial, 'combinefunc' => :combine,
+                    'kernel' => :kernel, 'finalfunc_extra' => :extra, 'hypothetical' => :hypothetical }.freeze
 
     def create_aggregate_statement(replace)
       unsupported('OR REPLACE AGGREGATE') if replace
@@ -24,20 +35,41 @@ module JedNative
       expect('(')
       attrs = {}
       separated do
-        key = identifier
-        unsupported('PARALLEL') if key == 'parallel'
+        attr = identifier
+        unsupported(attr) if %w[parallel serialfunc deserialfunc sortop finalfunc_modify mfinalfunc_modify mfinalfunc_extra].include?(attr)
+        key = AGG_OPTIONS[attr] || syntax('unknown aggregate option')
         syntax('duplicate aggregate option') if attrs.key?(key)
-        unless %w[finalfunc_extra hypothetical mfinalfunc_extra].include?(key)
-          expect('=')
-          attrs[key] = current.kind == :string ? advance.value : identifier
-        else
+        if %i[extra hypothetical].include?(key)
           attrs[key] = true
+        else
+          expect('=')
+          attrs[key] = if %i[state moving_state].include?(key)
+                         type_name.first
+                       elsif current.kind == :string
+                         advance.value
+                       else
+                         identifier
+                       end
         end
       end
       expect(')')
-      unsupported('transition aggregate') unless attrs['kernel']
-      raise Error.new('42P13', 'KERNEL specifies the whole aggregate') if attrs.size > 1
-      target.merge(kind: :create_aggregate, kernel: attrs['kernel'])
+      if attrs[:kernel]
+        raise Error.new('42P13', 'KERNEL specifies the whole aggregate') if attrs.size > 1 || target[:direct]
+      else
+        raise Error.new('42P13', 'expected SFUNC and STYPE') unless attrs[:step] && attrs[:state]
+        moving = %i[moving_step inverse moving_state moving_final moving_initial].any? { |key| attrs.key?(key) }
+        if moving
+          unsupported('moving implementation for ordered or polymorphic aggregate') if target[:direct] || target[:args].any? { |t| t.start_with?('any') }
+          raise Error.new('42P13', 'incomplete moving aggregate') unless attrs[:moving_state] && attrs[:moving_step] && attrs[:inverse]
+        end
+        if attrs[:hypothetical]
+          n = target[:direct]
+          unless n && n.positive? && target[:args].take(n) == target[:args].drop(n)
+            raise Error.new('42P13', 'invalid hypothetical arguments')
+          end
+        end
+      end
+      target.merge(attrs).merge(kind: :create_aggregate)
     end
 
     def drop_aggregate_statement
@@ -55,7 +87,23 @@ module JedNative
       name, args, kernel = defn.values_at(:name, :args, :kernel)
       bytes = length16(name) + name.b + u16(args.size)
       args.each { |type| bytes << length16(type) << type.b }
-      bytes << u16(0) << u16(0) << u16(0) << 128 << length16(kernel) << kernel.b
+      if kernel
+        bytes << u16(0) << u16(0) << u16(0) << 128 << length16(kernel) << kernel.b
+      else
+        write = ->(key) { value = defn[key].to_s.b; bytes << length16(value) << value }
+        initial = ->(key) { value = defn[key].b; bytes << u32(value.bytesize) << value }
+        %i[step state final].each(&write)
+        flags = 0
+        %i[initial moving_step moving_initial combine direct hypothetical extra].each_with_index do |key, i|
+          flags |= 1 << i if defn[key]
+        end
+        bytes << flags
+        initial.call(:initial) if defn[:initial]
+        %i[moving_step inverse moving_state moving_final].each(&write) if defn[:moving_step]
+        initial.call(:moving_initial) if defn[:moving_initial]
+        write.call(:combine) if defn[:combine]
+        bytes << u16(defn[:direct]) if defn[:direct]
+      end
       decode_definition(CAT_AGGREGATE, "#{name}(#{args.join(',')})", bytes)
     end
   end
@@ -66,11 +114,12 @@ module JedNative
   module AggregateDefinitions
     KernelAggregate = Struct.new(:name, :args, :result, :builtin, :key, keyword_init: true)
 
-    def kernel_aggregates
-      (@stored_definitions || []).select { |d| d[:group] == FileFormat::CAT_AGGREGATE && d[:kernel] }
+    def aggregate_definitions
+      (@stored_definitions || []).select { |d| d[:group] == FileFormat::CAT_AGGREGATE }
     end
 
     def bind_kernel_aggregate(defn, registry)
+      return bind_transition_aggregate(defn, registry) unless defn[:kernel]
       facts = FunctionCatalog::KERNELS.fetch(defn[:kernel]) { raise Error.new('42883', 'unknown aggregate kernel') }
       builtin = facts['builtin']
       raise Error.new('22023', 'expected an aggregate kernel') unless facts['aggregate']
@@ -95,7 +144,7 @@ module JedNative
       return registry if !@stored_definitions || @stored_definitions.empty?
       return @aggregate_registry if @aggregate_defs.equal?(@stored_definitions) && @aggregate_parent.equal?(registry)
       aggregates = registry.aggregates
-      kernel_aggregates.each do |entry|
+      aggregate_definitions.each do |entry|
         begin
           aggregate = bind_kernel_aggregate(entry, registry)
         rescue Error
@@ -158,7 +207,8 @@ module JedNative
     end
 
     def aggregate_catalog_rows
-      kernel_aggregates.sort_by { |d| d[:key].b }.map do |d|
+      aggregate_definitions.sort_by { |d| d[:key].b }.map do |d|
+        next transition_catalog_row(d) unless d[:kernel]
         args = d[:args].empty? ? '*' : d[:args].join(', ')
         sql = "CREATE AGGREGATE #{catalog_identifier(d[:name])}(#{args}) (KERNEL = #{SQLRender.string(d[:kernel])})"
         [d[:name], args, nil, nil, nil, nil, d[:kernel], sql]
@@ -168,24 +218,38 @@ module JedNative
     def change_aggregate(stmt)
       defs = @stored_definitions || []
       if stmt[:kind] == :create_aggregate
-        stmt[:args].each do |type|
+        (stmt[:args] + [stmt[:state], stmt[:moving_state]].compact).each do |type|
+          type = type.delete_suffix('[]')
+          next if %w[anycompatible anycompatiblearray anyenum anyrange].include?(type)
           next if %w[any anyelement anyarray].include?(type) || TypeDirectory.preloaded?(type) || host_registry.type?(type) ||
                   domain_type(type) || enum_type(type) || @types.key?(type)
           raise Error.new('42704', "unknown aggregate argument type #{type}")
         end
         name, args = stmt.values_at(:name, :args)
+        if aggregate_definitions.any? { |d| d[:name] == name && d[:direct].nil? != stmt[:direct].nil? }
+          raise Error.new('42723', 'aggregate kind conflict')
+        end
         if defs.any? { |d| [FileFormat::CAT_FUNCTION, FileFormat::CAT_AGGREGATE].include?(d[:group]) && d[:name] == name && d[:args] == args } ||
            builtin_function_signature?(name, args) || host_function_name?(name) ||
            host_registry.aggregates.fetch(name, []).any? { |entry| entry.args == args }
           raise Error.new('42723', 'aggregate already exists')
         end
         entry = FileFormat.new.aggregate_entry(stmt)
-        bind_kernel_aggregate(entry, host_registry)
+        bound = bind_kernel_aggregate(entry, host_registry)
+        if bound.is_a?(TransitionAggregate) && bound.initial && domain_erase(entry[:state])
+          domain_check(bound.initial, entry[:state])
+        end
         @stored_definitions = defs + [entry]
       else
         targets = stmt[:targets].filter_map do |target|
-          entry = kernel_aggregates.find { |d| d[:name] == target[:name] && d[:args] == target[:args] }
-          raise Error.new('42883', 'aggregate does not exist') unless entry || stmt[:if_exists]
+          entry = aggregate_definitions.find { |d| d[:name] == target[:name] && d[:args] == target[:args] }
+          unless entry
+            raise Error.new('42809', 'not an aggregate') if function_definition(target, skip: true)
+            if Functions.aggregate?(target[:name])
+              raise Error.new('2BP01', 'cannot drop preloaded aggregate')
+            end
+            raise Error.new('42883', 'aggregate does not exist') unless stmt[:if_exists]
+          end
           entry
         end
         views = targets.flat_map { |d| function_view_dependencies(d) }.uniq

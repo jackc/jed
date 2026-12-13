@@ -96,7 +96,7 @@ module JedNative
 
     def bind_operator(defn, registry)
       name = defn[:name]
-      left, right = defn[:args]
+      left, right = defn[:args].map { |t| @tables.key?(t) ? 'record' : domain_param_type(t) }
       functions = host_functions_named(defn[:function])
       env = (@environment || Environment.new).with(host: registry, functions: functions)
       if left.empty?
@@ -172,7 +172,7 @@ module JedNative
       if stmt[:kind] == :create_operator
         stmt[:args].reject(&:empty?).each do |type|
           base = type.delete_suffix('[]')
-          next if TypeDirectory.preloaded?(base) || host_registry.type?(base) || @types.key?(base) || enum_type(base) || domain_type(base) || Types::RANGES.key?(base)
+          next if @tables.key?(base) || TypeDirectory.preloaded?(base) || host_registry.type?(base) || @types.key?(base) || enum_type(base) || domain_type(base) || Types::RANGES.key?(base)
           raise Error.new('0A000', 'polymorphic operator type') if base.start_with?('any')
           raise Error.new('42704', "unknown type #{base}")
         end

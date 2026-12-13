@@ -392,6 +392,11 @@ module JedNative
             values
           end
         end
+        if frame[:start][:kind] != :unbounded && (impl = expression.extra[:host_aggregate]).is_a?(TransitionAggregate) && impl.moving && moving_transition_allowed?(expression)
+          sliding = {} if !expression.extra[:filter_expr] && (!frame[:exclude] || frame[:exclude] == :no_others)
+          expression = expression.dup
+          expression.extra = expression.extra.merge(host_aggregate: impl.moving)
+        end
         synthetic_args = args.each_with_index.map { |arg, index| Expression.new(kind: :column, type: arg.type, value: index) }
         aggregate_expr = Expression.new(kind: :call, type: expression.type, value: name, args: synthetic_args,
                                        extra: expression.extra.merge(over: nil, filter_expr: nil))
@@ -437,7 +442,9 @@ module JedNative
                       cached_values[target]
                     end
                   else
-                    if incremental
+                    if sliding
+                      slide_transition(aggregate_expr, sliding, indices, values_at)
+                    elsif incremental
                       low = indices.first || 0
                       high = indices.empty? ? low : indices.last + 1
                       reset = low < previous_low || high < previous_high || (low != previous_low && name != 'count')

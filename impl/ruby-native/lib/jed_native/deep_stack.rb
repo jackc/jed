@@ -14,7 +14,7 @@ module JedNative
       depth = @native_source_depth || 0
       if depth >= SOURCE_STACK_SLICE
         @native_source_depth = 0
-        return Fiber.new { source_relation(source) }.resume
+        return HostRegistry.on_new_stack { source_relation(source) }
       end
       @native_source_depth = depth + 1
       super
@@ -26,7 +26,7 @@ module JedNative
       depth = @native_compile_depth || 0
       if depth >= STACK_SLICE
         @native_compile_depth = 0
-        expression = Fiber.new { compile(node, columns) }.resume
+        expression = HostRegistry.on_new_stack { compile(node, columns) }
         # The child stack's depth-zero ensure resets the flag. Propagate its
         # need for sliced evaluation back to the complete outer expression.
         @native_deep_compilation = true
@@ -45,7 +45,7 @@ module JedNative
       depth = @native_constant_depth || 0
       if depth >= STACK_SLICE
         @native_constant_depth = 0
-        return Fiber.new { constant_expression?(expression) }.resume
+        return HostRegistry.on_new_stack { constant_expression?(expression) }
       end
       @native_constant_depth = depth + 1
       super
@@ -57,7 +57,7 @@ module JedNative
       depth = @native_predicate_estimate_depth || 0
       if depth >= STACK_SLICE
         @native_predicate_estimate_depth = 0
-        return Fiber.new { estimate_predicate(rows, expression) }.resume
+        return HostRegistry.on_new_stack { estimate_predicate(rows, expression) }
       end
       # A flat IN list becomes a long OR tree without deep SQL nesting.
       # Keep all estimator layers and their table/parameter context in order.
@@ -71,7 +71,7 @@ module JedNative
       depth = @native_expression_work_depth || 0
       if depth >= STACK_SLICE
         @native_expression_work_depth = 0
-        return Fiber.new { expression_work(expression) }.resume
+        return HostRegistry.on_new_stack { expression_work(expression) }
       end
       @native_expression_work_depth = depth + 1
       super
@@ -83,7 +83,7 @@ module JedNative
       depth = @native_pushdown_depth || 0
       if depth >= STACK_SLICE
         @native_pushdown_depth = 0
-        return Fiber.new { pushdown_safe?(expression) }.resume
+        return HostRegistry.on_new_stack { pushdown_safe?(expression) }
       end
       @native_pushdown_depth = depth + 1
       super
@@ -95,7 +95,7 @@ module JedNative
       depth = @native_interval_shape_depth || 0
       if depth >= STACK_SLICE
         @native_interval_shape_depth = 0
-        return Fiber.new { symbolic_interval_shape(expression, names) }.resume
+        return HostRegistry.on_new_stack { symbolic_interval_shape(expression, names) }
       end
       @native_interval_shape_depth = depth + 1
       super
@@ -107,7 +107,7 @@ module JedNative
       depth = @native_interval_reduce_depth || 0
       if depth >= STACK_SLICE
         @native_interval_reduce_depth = 0
-        return Fiber.new { reduce_intervals(expression, key, encoder) }.resume
+        return HostRegistry.on_new_stack { reduce_intervals(expression, key, encoder) }
       end
       @native_interval_reduce_depth = depth + 1
       super
@@ -120,7 +120,7 @@ module JedNative
       depth = @native_evaluation_depth
       if depth && depth >= STACK_SLICE
         @native_evaluation_depth = 0
-        return Fiber.new { evaluate(expression, row, group) }.resume
+        return HostRegistry.on_new_stack { evaluate(expression, row, group) }
       end
       @native_evaluation_depth = (depth || 0) + 1
       begin

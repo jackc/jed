@@ -111,11 +111,11 @@ module JedNative
         raise Error.new('42710', 'cast already exists') if existing.any? || registered_cast(source, target)
         name = stmt[:function]
         candidates = host_functions_named(name)
-        candidates = candidates.select { |fn| fn.args == stmt[:signature] } if stmt[:signature]
+        candidates = candidates.select { |fn| (fn.is_a?(InternalFunction) ? fn.definition[:args] : fn.args) == stmt[:signature] } if stmt[:signature]
         if candidates.empty? && !function_definition({ name: name, args: stmt[:signature] }, skip: true)
           raise Error.new('42883', 'function does not exist')
         end
-        unless source != target && candidates.any? { |fn| fn.args == [source] && fn.result == target }
+        unless source != target && candidates.any? { |fn| (fn.is_a?(InternalFunction) ? fn.definition[:args] : fn.args) == [source] && fn.result == target }
           raise Error.new('42P17', 'invalid cast function')
         end
         @stored_definitions = (@stored_definitions || []) + [FileFormat.new.cast_entry(stmt)]

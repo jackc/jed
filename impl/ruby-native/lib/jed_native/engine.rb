@@ -413,7 +413,7 @@ module JedNative
             seen[key] = true
           end
         when :check
-          expr = compile(constraint[:expr], cols)
+          expr = compile_bound(constraint[:expr], cols, constraint[:host_deps])
           raise Error.new('42804', 'CHECK must be boolean') unless %w[boolean unknown].include?(expr.type)
           rows.each { |row| raise Error.new('23514', 'check constraint violation') if evaluate(expr, row) == false }
         when :foreign_key
@@ -456,8 +456,8 @@ module JedNative
       t[:indexes].each do |index|
         next unless index[:unique]
         elements = index[:elements] || index[:columns].map { |name| { expr: { kind: :column, name: name } } }
-        expressions = elements.map { |e| compile(e[:expr], cols) }
-        predicate = compile_source_order_filter(index[:where], cols)
+        expressions = elements.map { |e| compile_bound(e[:expr], cols, index[:host_deps]) }
+        predicate = compile_bound_predicate(index, cols)
         seen = {}
         rows.each do |row|
           next if predicate && evaluate(predicate, row) != true

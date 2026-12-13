@@ -614,7 +614,7 @@ module JedNative
       fallback = node[:expr][:kind] == :cast || host_subquery_node?(node[:expr]) ? node.merge(expr: { kind: :resolved_expression, expression: operand }) : node
       source_name, source_array = host_cast_types(operand.type)
       source_host = host_type(source_name)
-      if !target_host && !source_host
+      if !target_host && !source_host && !registered_cast(source_name, target_name)
         return fallback
       end
       if target_host && node[:type_mod]
@@ -652,7 +652,7 @@ module JedNative
         end
         return Expression.new(kind: :cast, type: target, args: [operand], extra: node)
       end
-      return Expression.new(kind: :cast, type: Types.normalize(node[:type]), args: [operand], extra: node) if text_target
+      return Expression.new(kind: :cast, type: Types.normalize(node[:type]), args: [operand], extra: node.merge(host_output: true)) if text_target
       raise Error.new('42846', "cannot cast type #{operand.type} to #{target}")
     end
 
@@ -798,7 +798,7 @@ module JedNative
       expression = yield(node.merge(name: 'count', args: [first]))
       expression.value = name
       expression.type = aggregate.result
-      expression.args = converted if converted.length > 1
+      expression.args = converted
       expression.extra = (expression.extra || {}).merge(host_aggregate: aggregate)
       expression.extra[:aggregate_cache_id] = node.object_id if expression.extra.key?(:aggregate_cache_id)
       expression.extra[:window_id] = node.object_id if expression.extra.key?(:window_id)

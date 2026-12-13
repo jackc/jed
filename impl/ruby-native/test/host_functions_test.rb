@@ -110,6 +110,39 @@ module NativeHostFunctionTests
       error('42883') { core.execute('insert into t values(3,5)') }
       core.close
     end
+    # The SQL column and the callback's own version stay fixed. Only the
+    # concrete type of the callback's result or argument changes on reopen.
+    Dir.mktmpdir('ruby-host-signatures') do |directory|
+      calls = []
+      env_for = lambda do |version|
+        type = JedNative::HostType.new('token', 'test/token', version: version, layout: 'int64',
+          input: ->(text) { calls << text; Integer(text) }, output: ->(lane) { lane.to_s })
+        JedNative::Environment.new.register_type(type)
+          .register_function(name: 'wrap_id', args: ['i64'], returns: 'token', volatility: :immutable,
+                             component_id: 'test/wrap') { |id| type.value(id + version) }
+          .register_function(name: 'token_ok', args: ['token'], returns: 'boolean', volatility: :immutable,
+                             component_id: 'test/check') { |v| v.int > 0 }
+      end
+      path = File.join(directory, 'database.jed')
+      core = JedNative.create(path, environment: env_for.call(1))
+      core.execute_script("create table r(id i64 primary key); insert into r values(1); create index idx on r(wrap_id(id));
+                           create table a(id i64 primary key, check(token_ok('7')))")
+      core.close
+      changed = env_for.call(2)
+      core = JedNative.open(path, environment: changed)
+      calls.clear
+      error('XX002') { core.execute('insert into a values(1)') }
+      assert(calls.empty?, 'stale argument must be rejected before input')
+      error('XX002') { core.execute('insert into r values(2)') }
+      assert(core.execute("select id from r where wrap_id(id) = '3'::token").rows == [[1]], 'stale result skips index')
+      core.execute('reindex index idx')
+      core.execute('insert into r values(2)')
+      core.close
+      core = JedNative.open(path, environment: changed)
+      core.execute('insert into r values(3)')
+      assert(core.execute('select count(*) from r').rows == [[3]], 'rebuilt signature survives reopen')
+      core.close
+    end
     Dir.mktmpdir('ruby-host-schema') do |directory|
       path = File.join(directory, 'database.jed')
       env = base.register_function(name: 'lim', args: ['i32'], returns: 'i32', component_id: 'test/lim32') { |v| v }

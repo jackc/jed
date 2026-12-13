@@ -162,6 +162,15 @@ module JedNative
         end
       elsif TEXT_CALLS.key?(name)
         evaluate = ->(*args) { Functions.call(TEXT_CALLS.fetch(name), args, arg_types: defn[:args]) }
+      elsif %w[interval_add float_mul decimal_add boolean_eq].include?(name)
+        op = { 'float_mul' => '*', 'boolean_eq' => '=' }.fetch(name, '+')
+        evaluate = ->(a, b) { Types.binary(op, a, b, type: target) }
+      elsif %w[interval_neg float_neg decimal_neg].include?(name)
+        evaluate = ->(a) { Types.unary('-', a, type: target) }
+      elsif name == 'boolean_not'
+        evaluate = ->(a) { !a }
+      elsif name == 'decimal_abs'
+        evaluate = ->(a) { a.abs }
       elsif name == 'text_concat'
         evaluate = ->(a, b) { a + b }
       elsif name == 'time_sub'
@@ -261,7 +270,7 @@ module JedNative
 
     def host_functions_named(name)
       additions = internal_functions[name] if @stored_definitions && !@stored_definitions.empty?
-      additions ? super + additions : super
+      additions ? (super + additions).uniq(&:args) : super
     end
 
     def compile(node, columns)
@@ -333,6 +342,9 @@ module JedNative
           (!target[:args] || defn[:args] == target[:args])
       end
       raise Error.new('42725', 'function name is ambiguous') if defs.size > 1
+      if defs.empty? && !skip && aggregate_definitions.any? { |d| d[:name] == target[:name] && (!target[:args] || target[:args] == d[:args]) }
+        raise Error.new('42809', 'routine is an aggregate')
+      end
       raise Error.new('42883', 'function does not exist') if defs.empty? && !skip
       defs.first
     end
@@ -349,6 +361,7 @@ module JedNative
         if other[:group] == FileFormat::CAT_OPERATOR
           next other[:function] == defn[:name] && other[:args].reject(&:empty?) == defn[:args]
         end
+        next aggregate_depends_on?(other, defn) if other[:group] == FileFormat::CAT_AGGREGATE
         [other[:function], other[:step], other[:final], other[:moving_step], other[:moving_final],
          other[:inverse], other[:combine]].include?(defn[:name])
       end
@@ -399,8 +412,12 @@ module JedNative
             end
           elsif @target[:group] == FileFormat::CAT_AGGREGATE && node[:kind] == :call && node[:name] == @target[:name]
             args = (node[:args] || []).reject { |a| a[:kind] == :star }
-            entry = @engine.kernel_aggregate_for(node[:name], args.map { |a| expression(a, scope) })
-            @matched = entry && entry.key == @target[:key]
+            if @target[:kernel]
+              entry = @engine.kernel_aggregate_for(node[:name], args.map { |a| expression(a, scope) })
+              @matched = entry && entry.key == @target[:key]
+            else
+              @matched = true
+            end
           elsif node[:kind] == :call && node[:name] == @target[:name] && @target[:returns].to_i.positive?
             @matched = true
           elsif node[:kind] == :call && node[:name] == @target[:name]
@@ -494,8 +511,7 @@ module JedNative
           raise Error.new('42704', "unknown type #{type}")
         end
         existing = function_definition(stmt, skip: true)
-        if (existing && !stmt[:replace]) || Functions.aggregate?(stmt[:name]) ||
-           (!existing && host_functions_named(stmt[:name]).any? { |f| f.args == stmt[:args] })
+        if (existing && !stmt[:replace]) || Functions.aggregate?(stmt[:name])
           raise Error.new('42723', 'function already exists')
         end
         if existing && (stmt[:returns] == 3) != (existing[:returns] == 3)
@@ -558,6 +574,12 @@ module JedNative
           operators = operator_definitions.select do |op|
             targets.any? { |fn| fn[:name] == op[:function] && fn[:args] == op[:args].reject(&:empty?) }
           end
+          dependent = aggregate_definitions.select do |d|
+            targets.any? { |fn| aggregate_depends_on?(d, fn) }
+          end
+          unless dependent.empty?
+            change_aggregate(kind: :drop_aggregate, targets: dependent, cascade: true)
+          end
           drop_bound_operators(operators, true)
           drop_bound_casts(cast_definitions.select do |cast|
             targets.any? { |fn| fn[:name] == cast[:function] && fn[:args] == cast[:args].take(1) }
@@ -573,10 +595,10 @@ module JedNative
         @stored_definitions = defs - targets
       when :alter_function
         old = function_definition(stmt[:target])
+        check_routine_kind(old.merge(name: stmt[:new_name]))
         check_function_dependents(old, altering: true)
         raise Error.new('0A000', 'view depends on function') unless function_view_dependencies(old).empty?
         replacement = old.merge(name: stmt[:new_name])
-        check_routine_kind(replacement)
         raise Error.new('42723', 'function already exists') if function_definition(replacement, skip: true)
         @stored_definitions = (defs - [old]) + [FileFormat.new.function_entry(replacement)]
       end
@@ -591,6 +613,7 @@ module JedNative
     def check_routine_kind(stmt)
       name = stmt[:name]
       kind = routine_kind(stmt)
+      raise Error.new('42723', 'name belongs to an aggregate') if aggregate_definitions.any? { |d| d[:name] == name }
       conflict = (@stored_definitions || []).any? do |d|
         d[:group] == FileFormat::CAT_FUNCTION && d[:name] == name && routine_kind(d) != kind
       end

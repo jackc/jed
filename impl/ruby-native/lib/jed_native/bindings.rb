@@ -236,7 +236,7 @@ module JedNative
       # independently of the SQL nesting limit while preserving scope order.
       if stack_depth >= METADATA_STACK_SLICE
         @metadata_depth = 0
-        return Fiber.new { statement(node, outer, targets) }.resume
+        return HostRegistry.on_new_stack { statement(node, outer, targets) }
       end
       @metadata_depth = stack_depth + 1
       previous_depth = @scope_depth
@@ -354,7 +354,7 @@ module JedNative
       stack_depth = @metadata_depth || 0
       if stack_depth >= METADATA_STACK_SLICE
         @metadata_depth = 0
-        return Fiber.new { input_columns(node, outer) }.resume
+        return HostRegistry.on_new_stack { input_columns(node, outer) }
       end
       @metadata_depth = stack_depth + 1
       scope = []
@@ -421,7 +421,7 @@ module JedNative
       depth = @expression_depth || 0
       if depth >= 12
         @expression_depth = 0
-        return Fiber.new { expression(node, scope, wanted) }.resume
+        return HostRegistry.on_new_stack { expression(node, scope, wanted) }
       end
       @expression_depth = depth + 1
       return resolve_expression(node, scope, wanted) unless @expression_types && node.is_a?(Hash)

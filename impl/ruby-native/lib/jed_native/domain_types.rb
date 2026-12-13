@@ -298,7 +298,7 @@ module JedNative
       if @native_domain_plan_depth > MAX_PLAN_DEPTH
         raise Error.new('54001', "domain check plans nest more than #{MAX_PLAN_DEPTH} levels deep")
       end
-      without_outer_scope { compile(check[:expr], domain_value_scope(domain)) }
+      without_outer_scope { compile_bound(check[:expr], domain_value_scope(domain), check[:host_deps]) }
     ensure
       @native_domain_plan_depth -= 1
     end

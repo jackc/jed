@@ -96,7 +96,7 @@ module JedNative
       end
       rewritten = virtual_rebind(info[:expr], info[:names], bind)
       target = depth ? [] : scope
-      expression = virtual_coerce(compile(rewritten, target), info)
+      expression = virtual_coerce(compile_bound(rewritten, target, []), info)
       return expression unless virtual_nullable?(entry) && !null_propagating?(info[:expr])
       guard = info[:guard]
       unless guard && siblings[guard]

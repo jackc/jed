@@ -411,3 +411,8 @@ JedNative::Engine.prepend(JedNative::HostSets)
 JedNative::ParameterBindings.prepend(JedNative::SetBindings)
 require_relative 'jed_native/cast_definitions'
 JedNative::Engine.prepend(JedNative::CastDefinitions)
+require_relative 'jed_native/stored_bindings'
+JedNative::Engine.prepend(JedNative::StoredBindings)
+require_relative 'jed_native/transition_aggregates'
+JedNative::Engine.prepend(JedNative::TransitionAggregates)
+JedNative::ParameterBindings.prepend(JedNative::TransitionBindings)

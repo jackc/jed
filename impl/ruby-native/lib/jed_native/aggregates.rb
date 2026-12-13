@@ -530,6 +530,8 @@ module JedNative
       owner = @query_memory && @query_memory_aggregate_owner
       if owner
         retains_values = name.match?(/\A(?:array_agg|string_agg|jsonb?_agg|jsonb?_object_agg)/)
+        transition = expression.extra[:host_aggregate]
+        retains_values ||= transition.is_a?(TransitionAggregate) && transition.retains
         retained_types = expression.args.map(&:type) if retains_values
         strict = name.end_with?('_strict')
       end
@@ -541,7 +543,7 @@ module JedNative
         values = argument_kernel ? argument_kernel.call(self, row, @params) : expression.args.map { |arg| arg.kind == :star ? 1 : evaluate(arg, row) }
         charge if extra_charge
         if ordered
-          keys = orderings.map { |compiled, _| evaluate(compiled, row) }
+          keys = extra[:direct_args] ? values : orderings.map { |compiled, _| evaluate(compiled, row) }
           charge_sort_keys(keys)
         end
         charge_hash_key(values.first) if distinct
@@ -559,6 +561,7 @@ module JedNative
             seen[values] = true
           end
           retained = retains_values
+          retained &&= values.none?(&:nil?) if transition.is_a?(TransitionAggregate) && transition.step.strict
           retained &&= !values.first.nil? if name == 'string_agg'
           retained &&= !values.last.nil? if strict
           query_memory_add(owner, query_memory_key_bytes(values, retained_types)) if retained

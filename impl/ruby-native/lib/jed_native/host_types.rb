@@ -353,6 +353,11 @@ module JedNative
 
     def self.engine = Thread.current[:jed_native_host_engine]
 
+    def self.on_new_stack(&block)
+      registry, owner = current, engine
+      Fiber.new { with_current(registry, owner, &block) }.resume
+    end
+
     def self.with_current(registry, engine = self.engine)
       previous_engine = self.engine
       Thread.current[:jed_native_host_engine] = engine
@@ -381,7 +386,7 @@ module JedNative
     attr_reader :storage_type
     def initialize(type)
       @storage_type = type
-      super(type.host[:name])
+      super(type.end_with?('[]') ? "#{type.host[:name]}[]" : type.host[:name])
       freeze
     end
   end

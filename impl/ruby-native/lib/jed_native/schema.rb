@@ -179,6 +179,7 @@ module JedNative
             raise Error.new('42703', 'column does not exist') unless index
             column = t[:columns][index]
             column[:generated] = action[:expr]
+            column[:generated_deps] = host_dependencies(compile(action[:expr], table_columns(t)), check: true) unless column[:virtual]
             if column[:virtual]
               # Catalog-only; a NOT NULL column checks every row (§6.3).
               check_virtual_not_null(t, index)
@@ -282,8 +283,8 @@ module JedNative
           next if t[:constraints].any? { |constraint| constraint[:kind] == :unique && constraint[:name] == index[:name] }
           charge(1 + t[:rows].length) unless t[:rows].empty?
           columns = table_columns(t)
-          expressions = (index[:elements] || []).map { |element| compile(element[:expr], columns) }
-          predicate = compile_source_order_filter(index[:where], columns)
+          expressions = (index[:elements] || []).map { |element| compile_bound(element[:expr], columns, index[:host_deps]) }
+          predicate = compile_bound_predicate(index, columns)
           t[:rows].each do |row|
             next if predicate && evaluate(predicate, row) != true
             expressions.each { |expression| evaluate(expression, row) }

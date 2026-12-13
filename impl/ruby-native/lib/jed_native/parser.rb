@@ -1756,6 +1756,7 @@ module JedNative
     def alter_statement
       expect('alter')
       unsupported('ALTER OPERATOR') if at?('operator')
+      unsupported('ALTER AGGREGATE') if at?('aggregate')
       return alter_function_statement if accept('function')
       object = identifier
       if object == 'materialized'

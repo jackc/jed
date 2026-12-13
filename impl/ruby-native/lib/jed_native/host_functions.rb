@@ -378,6 +378,15 @@ module JedNative
     def verify_host_dependencies(dependencies, object)
       (dependencies || []).each do |dependency|
         types = dependency[:arg_types]
+        (types + [dependency[:result]]).each do |type|
+          next unless type.is_a?(HostSignatureName)
+          stored = type.storage_type.host
+          current = host_registry.type(stored[:name])
+          mask = TypeDirectory::HOST_KIND_CUSTOM_KEY | TypeDirectory::HOST_KIND_NOT_COMPARABLE
+          unless current && HostStorageValues.same_identity?(current, stored) && current.kind_flags == (stored[:ident][:flags] & mask)
+            raise Error.new('XX002', "#{object} host type #{type} changed")
+          end
+        end
         if dependency[:origin] == 1
           function = internal_functions.fetch(dependency[:name], []).find { |fn| fn.definition[:args] == types }
           raise Error.new('XX002', 'SQL function binding is unavailable') unless function
@@ -465,11 +474,11 @@ module JedNative
       table[:columns].each do |column|
         next unless column[:generated] && !column[:virtual] && !column[:generated_deps]
         deps = host_dependencies(compile(column[:generated], scope), check: true)
-        column[:generated_deps] = deps unless deps.empty?
+        column[:generated_deps] = deps
       end
       selected.each do |constraint|
         next unless constraint[:kind] == :check
-        dependencies = host_dependencies(compile(constraint[:expr], scope), check: true)
+        dependencies = host_dependencies(compile_bound(constraint[:expr], scope, constraint[:host_deps]), check: true)
         if constraint.key?(:host_deps) && !@host_alter_checks&.dig(:retype)
           verify_host_dependencies(constraint[:host_deps], "check #{constraint[:name]}")
         else
@@ -485,7 +494,7 @@ module JedNative
       table[:constraints].each do |constraint|
         next unless constraint[:kind] == :check
         verify_host_dependencies(constraint[:host_deps], "check #{constraint[:name]}")
-        actual = host_dependencies(compile(constraint[:expr], scope), check: true)
+        actual = host_dependencies(compile_bound(constraint[:expr], scope, constraint[:host_deps]), check: true)
         if constraint[:host_deps] && actual != constraint[:host_deps]
           raise Error.new('XX002', 'CHECK resolved host dependency changed')
         end
@@ -546,7 +555,7 @@ module JedNative
     def reindex(statement)
       reindex_targets(statement).each do |stored, indexes|
         replacements = indexes.to_h do |index|
-          [index[:name], index.merge(host_deps: index_host_dependencies(index, table_columns(stored)))]
+          [index[:name], index.merge(host_deps: with_stored_bindings(index[:host_deps]) { index_host_dependencies(index, table_columns(stored)) })]
         end
         @tables[stored[:name]] = stored.merge(indexes: stored[:indexes].map { |index| replacements[index[:name]] || index })
       end
