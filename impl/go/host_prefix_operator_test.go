@@ -67,9 +67,9 @@ func TestHostPrefixOperatorRegistration(t *testing.T) {
 			t.Errorf("%s %s(%s): got %q, want %q", c.op.symbol, c.op.function, c.op.right, got, c.want)
 		}
 	}
-	text, _ := b.sigType("text")
-	tilde := b.operators[b.hostOperatorIndex("~", hostSigType{}, text, true)]
-	bang := b.operators[b.hostOperatorIndex("!!", hostSigType{}, text, true)]
+	text, _ := b.operandSlot("text")
+	tilde := b.operators[b.hostOperatorIndex("~", hostSlot{}, text, true)]
+	bang := b.operators[b.hostOperatorIndex("!!", hostSlot{}, text, true)]
 	if tilde.negator != "!!" || bang.negator != "~" || !tilde.prefix || bang.selectivity != SelectivityMatching {
 		t.Errorf("negator link: ~ %+v, !! %+v", tilde, bang)
 	}

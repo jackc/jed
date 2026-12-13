@@ -50,7 +50,7 @@ import {
   resolveKernelAggregate,
 } from "./host_aggregate.ts";
 import type { HostContext } from "./host_context.ts";
-import { hostCallNode, sigOfResolved, sigResolved } from "./host_resolve.ts";
+import { hostCallNode, operandOfResolved, sigOfResolved, sigResolved } from "./host_resolve.ts";
 import {
   checkGenericResult,
   concreteScalar,
@@ -70,7 +70,6 @@ import {
   type OperatorSelectivity,
   parseTypeInput,
   sameSig,
-  sigEqual,
   sigIsHost,
   sigName,
 } from "./host_type.ts";
@@ -296,6 +295,12 @@ export function defTypeSig(t: DefType): HostSig | null {
 // sigOrNone is t's signature type, or NO_SIG for a type that has none.
 function sigOrNone(t: DefType): HostSig {
   return defTypeSig(t) ?? NO_SIG;
+}
+
+// Keep array elements for operator matching without equating a domain with its base.
+function operatorOperand(t: DefType | null) {
+  if (t === null || t.b.domain !== "" || t.b.table !== "") return NO_SIG;
+  return operandOfResolved(t.b.rt) ?? NO_SIG;
 }
 
 // defTypeOf binds a stored spelling (null when it no longer resolves, or names a pseudo-type).
@@ -545,8 +550,7 @@ export function bindDefinitions(
 }
 
 // operatorIndex is the index in ops of the binary (or, with prefix, prefix) operator symbol over
-// (left, right), or -1: a database's operator by its types' spellings, a preloaded one by signature
-// types (which a database type, an array or a domain never matches).
+// (left, right), or -1. Compare canonical names including fixed array slots.
 export function operatorIndex(
   ops: readonly HostOperatorEntry[],
   symbol: string,
@@ -554,8 +558,6 @@ export function operatorIndex(
   right: DefType | null,
   prefix: boolean,
 ): number {
-  const ls = left !== null ? defTypeSig(left) : null;
-  const rs = right !== null ? defTypeSig(right) : null;
   for (let i = 0; i < ops.length; i++) {
     const o = ops[i]!;
     if (o.symbol !== symbol || (o.prefix === true) !== prefix) continue;
@@ -565,12 +567,7 @@ export function operatorIndex(
       }
       continue;
     }
-    if (
-      rs !== null &&
-      (prefix || ls !== null) &&
-      (prefix || sigEqual(o.left, ls!)) &&
-      sigEqual(o.right, rs)
-    ) {
+    if ((prefix || sigName(o.left) === left?.sp) && sigName(o.right) === right?.sp) {
       return i;
     }
   }
@@ -595,8 +592,8 @@ function bindOperators(snap: Snapshot, reg: HostFunctions): HostOperatorEntry[] 
     if (operatorIndex(ops, d.name, left, right, prefix) >= 0) continue; // a preloaded one masks it (D1)
     ops.push({
       symbol: d.name,
-      left: left !== null ? sigOrNone(left) : NO_SIG,
-      right: sigOrNone(right),
+      left: operatorOperand(left),
+      right: operatorOperand(right),
       fn,
       commutator: "",
       negator: "",

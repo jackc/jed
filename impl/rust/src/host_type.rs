@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::decimal::Decimal;
 use crate::error::{EngineError, Result};
-use crate::executor::Typmod;
+use crate::executor::{GenSlot, Typmod};
 use crate::interval::Interval;
 use crate::json::JsonNode;
 use crate::layout_gen::LayoutClass;
@@ -1716,7 +1716,7 @@ pub(crate) fn host_gist_class(c: LayoutClass) -> bool {
 pub(crate) struct GistOrdering {
     pub(crate) symbol: String,
     pub(crate) func: usize,
-    pub(crate) right: SigType,
+    pub(crate) right: GenSlot,
     pub(crate) prepare: HostGistOrderPrepare,
 }
 
@@ -1726,7 +1726,7 @@ pub struct HostGistEntry {
     /// The opclass's identity, recorded by a GiST index over it (builtin-registration.md §7 step 7c).
     pub(crate) component_id: String,
     pub(crate) version: u32,
-    pub(crate) ops: Vec<(String, SigType)>,
+    pub(crate) ops: Vec<(String, GenSlot)>,
     /// Frozen function id and indexed argument position. Never persisted.
     pub(crate) predicates: BTreeMap<(usize, usize), HostGistPrepare>,
     pub(crate) ordering: Vec<GistOrdering>,
@@ -1744,7 +1744,7 @@ impl HostGistEntry {
     }
 
     /// Whether the opclass serves `col symbol right`.
-    pub(crate) fn accelerates(&self, symbol: &str, right: &SigType) -> bool {
+    pub(crate) fn accelerates(&self, symbol: &str, right: &GenSlot) -> bool {
         self.ops.iter().any(|(s, r)| s == symbol && r == right)
     }
 
@@ -1797,14 +1797,14 @@ pub struct HostGinEntry {
     /// The opclass's identity, recorded by a GIN index over it.
     pub(crate) component_id: String,
     pub(crate) version: u32,
-    pub(crate) ops: Vec<(String, SigType)>,
+    pub(crate) ops: Vec<(String, GenSlot)>,
     pub(crate) extract_value: HostGinExtractValue,
     pub(crate) extract_query: HostGinExtractQuery,
 }
 
 impl HostGinEntry {
     /// The position of (`symbol`, `right`) in the opclass's operator list.
-    pub(crate) fn op_index(&self, symbol: &str, right: &SigType) -> Option<usize> {
+    pub(crate) fn op_index(&self, symbol: &str, right: &GenSlot) -> Option<usize> {
         self.ops.iter().position(|(s, r)| s == symbol && r == right)
     }
 }
@@ -3968,15 +3968,13 @@ impl HostCastEntry {
 #[derive(Clone, Debug)]
 pub(crate) struct HostOperatorEntry {
     pub(crate) symbol: String,
-    pub(crate) left: SigType,
-    pub(crate) right: SigType,
+    pub(crate) left: GenSlot,
+    pub(crate) right: GenSlot,
     pub(crate) func: usize,
     pub(crate) commutator: Option<String>,
     pub(crate) negator: Option<String>,
     pub(crate) selectivity: Selectivity,
-    /// A prefix operator (no left operand, `left` the placeholder): a database's CREATE OPERATOR
-    /// without LEFTARG (builtin-registration.md D12 item 7); the host API registers binary operators
-    /// only.
+    /// A prefix operator (no left operand, `left` the placeholder).
     pub(crate) prefix: bool,
     /// The database's operator definition this entry binds (executor/opdef.rs), `None` for a
     /// preloaded one.
@@ -3993,9 +3991,6 @@ pub(crate) struct HostOperatorEntry {
     /// A reserved comparison or pattern operator closed to SQL definitions (D8).
     /// A host predicate with its own operand type is a separate registration.
     pub(crate) closed: bool,
-    /// A reserved polymorphic operator's operand pseudo-types (left, right; `""` for a concrete
-    /// operand), whose `left` and `right` are then the placeholder.
-    pub(crate) slots: [&'static str; 2],
 }
 
 impl HostOperatorEntry {
@@ -4016,7 +4011,12 @@ impl HostOperatorEntry {
     /// Whether the operator's operands are concrete types (not a polymorphic operator's
     /// pseudo-types).
     pub(crate) fn concrete(&self) -> bool {
-        self.slots == ["", ""]
+        !self.left.polymorphic() && !self.right.polymorphic()
+    }
+
+    /// The pseudo-types a reserved operator's polymorphic binding expects.
+    pub(crate) fn polymorphic_slots(&self) -> [&'static str; 2] {
+        [self.left.kind, self.right.kind].map(crate::executor::polymorphic_slot_name)
     }
 }
 
@@ -4599,6 +4599,18 @@ impl HostTypeRegistry {
         ))
     }
 
+    /// Operator declarations and index strategies share the function slot reader.
+    pub(crate) fn operator_slot(&self, name: &str) -> Result<GenSlot> {
+        let sl = crate::executor::parse_host_slot(self, &DeclaredType::Named(name.into()))?;
+        if sl.operator_type() {
+            return Ok(sl);
+        }
+        Err(EngineError::new(
+            SqlState::UndefinedObject,
+            format!("type \"{name}\" does not exist"),
+        ))
+    }
+
     /// Resolve a declared type.
     pub(crate) fn declared(&self, d: &DeclaredType) -> Result<SigType> {
         match d {
@@ -4694,25 +4706,23 @@ impl HostTypeRegistry {
         };
         let mut ops = Vec::with_capacity(op.operators.len());
         for o in &op.operators {
-            let right = self.sig_type(&o.right)?;
+            let right = self.operator_slot(&o.right)?;
             if o.symbol == "=" {
                 // The type's own equality (D8, not an overload): listed over (type, type), on a
                 // type that has one (builtin-registration.md §7 step 7d).
-                if right.host_name() != Some(e.name.as_str()) || !e.comparable() {
+                if right.sig.host_name() != Some(e.name.as_str()) || !e.comparable() {
                     return Err(EngineError::new(
                         SqlState::UndefinedFunction,
-                        format!(
-                            "operator does not exist: {} = {}",
-                            e.name,
-                            right.canonical_name()
-                        ),
+                        format!("operator does not exist: {} = {}", e.name, right.name()),
                     ));
                 }
                 ops.push((o.symbol.clone(), right));
                 continue;
             }
             let found = self.operators.iter().any(|ho| {
-                ho.symbol == o.symbol && ho.left.host_name() == Some(&e.name) && ho.right == right
+                ho.symbol == o.symbol
+                    && ho.left.sig.host_name() == Some(&e.name)
+                    && ho.right == right
             });
             if !found {
                 return Err(EngineError::new(
@@ -4721,7 +4731,7 @@ impl HostTypeRegistry {
                         "operator does not exist: {} {} {}",
                         e.name,
                         o.symbol,
-                        right.canonical_name()
+                        right.name()
                     ),
                 ));
             }
@@ -4781,9 +4791,9 @@ impl HostTypeRegistry {
         }
         let mut ordering: Vec<GistOrdering> = Vec::new();
         for o in op.ordering {
-            let right = self.sig_type(&o.right)?;
+            let right = self.operator_slot(&o.right)?;
             let Some(ho) = self.operators_for(&o.symbol).find(|ho| {
-                !ho.reserved && ho.left.host_name() == Some(type_name) && ho.right == right
+                !ho.reserved && ho.left.sig.host_name() == Some(type_name) && ho.right == right
             }) else {
                 return Err(EngineError::new(
                     SqlState::UndefinedFunction,
@@ -4791,7 +4801,7 @@ impl HostTypeRegistry {
                         "operator does not exist: {} {} {}",
                         e.name,
                         o.symbol,
-                        right.canonical_name()
+                        right.name()
                     ),
                 ));
             };
@@ -4925,9 +4935,11 @@ impl HostTypeRegistry {
         };
         let mut ops = Vec::with_capacity(op.operators.len());
         for o in &op.operators {
-            let right = self.sig_type(&o.right)?;
+            let right = self.operator_slot(&o.right)?;
             let found = self.operators.iter().any(|ho| {
-                ho.symbol == o.symbol && ho.left.host_name() == Some(&e.name) && ho.right == right
+                ho.symbol == o.symbol
+                    && ho.left.sig.host_name() == Some(&e.name)
+                    && ho.right == right
             });
             if !found {
                 return Err(EngineError::new(
@@ -4936,7 +4948,7 @@ impl HostTypeRegistry {
                         "operator does not exist: {} {} {}",
                         e.name,
                         o.symbol,
-                        right.canonical_name()
+                        right.name()
                     ),
                 ));
             }
@@ -5044,7 +5056,7 @@ impl HostTypeRegistry {
     }
 
     /// The index of the prefix host operator `symbol` over `(right)` in `operators`.
-    pub(crate) fn prefix_operator_index(&self, symbol: &str, right: &SigType) -> Option<usize> {
+    pub(crate) fn prefix_operator_index(&self, symbol: &str, right: &GenSlot) -> Option<usize> {
         self.operators_spelled(symbol).iter().copied().find(|&i| {
             let o = &self.operators[i];
             o.prefix && o.right == *right
@@ -5055,8 +5067,8 @@ impl HostTypeRegistry {
     pub(crate) fn operator_index(
         &self,
         symbol: &str,
-        left: &SigType,
-        right: &SigType,
+        left: &GenSlot,
+        right: &GenSlot,
     ) -> Option<usize> {
         self.operators_spelled(symbol).iter().copied().find(|&i| {
             let o = &self.operators[i];

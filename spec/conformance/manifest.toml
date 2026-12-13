@@ -1206,7 +1206,7 @@ description = "Host-registered scalar types (spec/design/host-types.md §2–§5
 
 [[capability]]
 id = "host.operators"
-description = "Host operators (spec/design/host-types.md §6, extensibility.md §4.2.2): a host overloads an existing binary operator symbol (including << <<= >> >>= && + -) over typed operands with a registered host function. Resolution follows PostgreSQL: an exact (L,R) match wins, an unknown operand (literal, NULL or parameter) assumes the other side's type, then implicit host casts; more than one candidate is 42725, none 42883. A host comparison between two host types applies the one implicit direction. Charged as the function's declared cost. Builds on host.types."
+description = "Host operators (spec/design/host-types.md §6, extensibility.md §4.2.2): a host overloads an existing binary operator symbol (including << <<= >> >>= && + -) over typed operands with a registered host function. Prefix and binary operators support fixed scalar and array operands and results. Resolution follows PostgreSQL: an exact (L,R) match wins, an unknown operand (literal, NULL or parameter) assumes the other side's type, then implicit host casts; more than one candidate is 42725, none 42883. A host comparison between two host types applies the one implicit direction. Charged as the function's declared cost. Builds on host.types."
 
 [[capability]]
 id = "host.infix_predicates"

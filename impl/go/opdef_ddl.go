@@ -1231,7 +1231,7 @@ func builtinOperatorAcceptsDef(sym string, l, r defType) bool {
 	ls, lok := l.sig()
 	rs, rok := r.sig()
 	if lok && rok {
-		return builtinOperatorAccepts(symbolBinaryOperator(sym), ls, rs)
+		return builtinOperatorAccepts(symbolBinaryOperator(sym), hostSlot{sig: ls}, hostSlot{sig: rs})
 	}
 	return sym == "||" && (l.rt().kind == rtArray || r.rt().kind == rtArray)
 }

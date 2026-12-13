@@ -1275,7 +1275,7 @@ type hostGinEntry struct {
 }
 
 // opIndex is the position of (symbol, right) in the opclass's operator list, or -1.
-func (g *hostGinEntry) opIndex(symbol string, right hostSigType) int {
+func (g *hostGinEntry) opIndex(symbol string, right hostSlot) int {
 	if g == nil {
 		return -1
 	}
@@ -1290,21 +1290,21 @@ func (g *hostGinEntry) opIndex(symbol string, right hostSigType) int {
 // hostGistOp is one (symbol, right type) pair a host opclass accelerates.
 type hostGistOp struct {
 	symbol string
-	right  hostSigType
+	right  hostSlot
 }
 
 // equalType gives the argument type of the opclass's own equality strategy, when listed.
 func (g *hostGistEntry) equalType() (hostSigType, bool) {
 	for _, op := range g.ops {
 		if op.symbol == "=" {
-			return op.right, true
+			return op.right.sig, true
 		}
 	}
 	return noSig, false
 }
 
 // accelerates reports whether the opclass serves `col symbol right`.
-func (g *hostGistEntry) accelerates(symbol string, right hostSigType) bool {
+func (g *hostGistEntry) accelerates(symbol string, right hostSlot) bool {
 	if g == nil {
 		return false
 	}
@@ -2598,7 +2598,7 @@ func (r *hostRegistry) catalogCast(from, to resolvedType, ctx CastContext) *host
 // when it has none, and its estimator selectivity class.
 type hostOperatorEntry struct {
 	symbol      string
-	left, right hostSigType
+	left, right hostSlot
 	fn          int
 	commutator  string
 	negator     string
@@ -2618,9 +2618,6 @@ type hostOperatorEntry struct {
 	// closed marks a reserved comparison or pattern operator (D8). Only the
 	// host predicate exception can add other signatures to a closed symbol.
 	closed bool
-	// slots names a reserved polymorphic operator's operand pseudo-types (left, right; "" for a
-	// concrete operand), whose left and right are then noSig.
-	slots [2]string
 }
 
 // isHostTypeName reports whether name is a valid host type name: a lowercase identifier of at most
@@ -2909,19 +2906,12 @@ func (b *EnvironmentBuilder) RegisterGinOpclass(typeName string, op *HostGinOpcl
 		g.version = e.version
 	}
 	for _, o := range op.Operators {
-		right, err := b.sigType(o.Right)
+		right, err := b.operandSlot(o.Right)
 		if err != nil {
 			return err
 		}
-		found := false
-		for _, ho := range b.operators {
-			if ho.symbol == o.Symbol && ho.left.host == e && ho.right.equal(right) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", e.name, o.Symbol, right.CanonicalName()))
+		if b.hostOperatorIndex(o.Symbol, hostSlot{sig: hostSig(e)}, right, false) < 0 {
+			return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", e.name, o.Symbol, right.name()))
 		}
 		g.ops = append(g.ops, hostGistOp{symbol: o.Symbol, right: right})
 	}
@@ -2957,41 +2947,34 @@ func (b *EnvironmentBuilder) resolveGist(e *hostTypeEntry, op *HostGistOpclass) 
 		g.version = e.version
 	}
 	for _, o := range op.Operators {
-		right, err := b.sigType(o.Right)
+		right, err := b.operandSlot(o.Right)
 		if err != nil {
 			return nil, err
 		}
 		if o.Symbol == "=" {
 			// The type's own equality (D8, not an overload): listed over (type, type), on a type that
 			// has one (builtin-registration.md §7 step 7d).
-			if right.host != e || !e.comparable() {
-				return nil, newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s = %s", e.name, right.CanonicalName()))
+			if right.sig.host != e || !e.comparable() {
+				return nil, newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s = %s", e.name, right.name()))
 			}
 			g.ops = append(g.ops, hostGistOp{symbol: o.Symbol, right: right})
 			continue
 		}
-		found := false
-		for _, ho := range b.operators {
-			if ho.symbol == o.Symbol && ho.left.host == e && ho.right.equal(right) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", e.name, o.Symbol, right.CanonicalName()))
+		if b.hostOperatorIndex(o.Symbol, hostSlot{sig: hostSig(e)}, right, false) < 0 {
+			return nil, newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", e.name, o.Symbol, right.name()))
 		}
 		g.ops = append(g.ops, hostGistOp{symbol: o.Symbol, right: right})
 	}
 	for _, p := range op.PredicateBounds {
-		args := make([]hostSigType, len(p.Args))
+		args := make([]hostSlot, len(p.Args))
 		for i, t := range p.Args {
 			var err error
-			args[i], err = b.sigType(t)
+			args[i].sig, err = b.sigType(t)
 			if err != nil {
 				return nil, err
 			}
 		}
-		id := b.operatorFunction(p.Name, nil, args)
+		id := b.operatorFunction(p.Name, args...)
 		if id < 0 {
 			return nil, newError(UndefinedFunction, "GiST predicate function does not exist: "+p.Name+"("+strings.Join(p.Args, ", ")+")")
 		}
@@ -3010,7 +2993,7 @@ func (b *EnvironmentBuilder) resolveGist(e *hostTypeEntry, op *HostGistOpclass) 
 		}
 		for _, pos := range p.IndexedArgs {
 			key := hostGistPredicateKey{function: id, indexedArg: pos}
-			if pos < 0 || pos >= len(args) || args[pos].host != e || g.predicates[key] != nil {
+			if pos < 0 || pos >= len(args) || args[pos].sig.host != e || g.predicates[key] != nil {
 				return nil, newError(InvalidParameterValue, "invalid or repeated GiST predicate key position")
 			}
 			g.predicates[key] = &hostGistPredicate{indexedArg: pos, prepare: p.Prepare}
@@ -3305,23 +3288,23 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 		return newError(FeatureNotSupported, fmt.Sprintf("operator %s cannot be overloaded", symbol))
 	}
 	op := symbolBinaryOperator(symbol)
-	l, err := b.operandSig(o.left)
+	l, err := b.operandSlot(o.left)
 	if err != nil {
 		return err
 	}
-	r, err := b.operandSig(o.right)
+	r, err := b.operandSlot(o.right)
 	if err != nil {
 		return err
 	}
-	if predicate && !l.isHost() && !r.isHost() {
+	if predicate && !l.sig.isHost() && !r.sig.isHost() {
 		return newError(FeatureNotSupported, fmt.Sprintf("operator %s cannot be overloaded", symbol))
 	}
-	fn := b.operatorFunction(o.function, []string{o.left, o.right}, []hostSigType{l, r})
+	fn := b.operatorFunction(o.function, l, r)
 	if fn < 0 {
-		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s, %s) does not exist", o.function, l.CanonicalName(), r.CanonicalName()))
+		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s, %s) does not exist", o.function, l.name(), r.name()))
 	}
 	if !b.seeding && (b.hostOperatorIndex(symbol, l, r, false) >= 0 || builtinOperatorAccepts(op, l, r)) {
-		return newError(DuplicateFunction, fmt.Sprintf("operator %s(%s, %s) already exists", symbol, l.CanonicalName(), r.CanonicalName()))
+		return newError(DuplicateFunction, fmt.Sprintf("operator %s(%s, %s) already exists", symbol, l.name(), r.name()))
 	}
 	if o.selectivity < SelectivityOpaque || o.selectivity > SelectivityMatching {
 		return newError(InvalidParameterValue, fmt.Sprintf("operator %s: unknown selectivity class %d", symbol, int(o.selectivity)))
@@ -3341,8 +3324,7 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 			return newError(InvalidFunctionDefinition, "only boolean operators can have restriction selectivity")
 		}
 	}
-	entry := hostOperatorEntry{symbol: symbol, left: l, right: r, fn: fn, selectivity: o.selectivity, closed: closed}
-	b.markReservedOperator(&entry, o.left, o.right)
+	entry := hostOperatorEntry{symbol: symbol, left: l, right: r, fn: fn, selectivity: o.selectivity, closed: closed, reserved: b.seeding}
 	// The commutator and negator are validated before anything is recorded, so a failed registration
 	// changes nothing (PostgreSQL's link fill-in, pg_operator.c OperatorUpd, without shell operators).
 	com, neg := -1, -1
@@ -3350,7 +3332,7 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 		self := o.commutator == symbol && l.equal(r)
 		if !self {
 			if com = b.hostOperatorIndex(o.commutator, r, l, false); com < 0 {
-				return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", r.CanonicalName(), o.commutator, l.CanonicalName()))
+				return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", r.name(), o.commutator, l.name()))
 			}
 			if c := b.operators[com].commutator; c != "" {
 				return newError(InvalidFunctionDefinition, fmt.Sprintf("commutator operator %s is already the commutator of operator %s", o.commutator, c))
@@ -3363,7 +3345,7 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 			return newError(InvalidFunctionDefinition, "operator cannot be its own negator")
 		}
 		if neg = b.hostOperatorIndex(o.negator, l, r, false); neg < 0 {
-			return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", l.CanonicalName(), o.negator, r.CanonicalName()))
+			return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", l.name(), o.negator, r.name()))
 		}
 		if !boolResult(b.operators[neg].fn) {
 			return newError(InvalidFunctionDefinition, "only boolean operators can have negators")
@@ -3386,7 +3368,7 @@ func (b *EnvironmentBuilder) RegisterOperator(o *HostOperator) error {
 
 // hostOperatorIndex is the index of the host operator symbol over (left, right) in b.operators — the
 // prefix operator over (right) when prefix — or -1.
-func (b *EnvironmentBuilder) hostOperatorIndex(symbol string, left, right hostSigType, prefix bool) int {
+func (b *EnvironmentBuilder) hostOperatorIndex(symbol string, left, right hostSlot, prefix bool) int {
 	for i := range b.operators {
 		o := &b.operators[i]
 		if o.symbol == symbol && o.prefix == prefix && (prefix || o.left.equal(left)) && o.right.equal(right) {
@@ -3427,16 +3409,16 @@ func (b *EnvironmentBuilder) registerPrefixOperator(o *HostOperator) error {
 	if !prefixSymbol(symbol) {
 		return newError(FeatureNotSupported, fmt.Sprintf("a prefix operator %s is not supported: the grammar parses no prefix form of %s", symbol, symbol))
 	}
-	r, err := b.operandSig(o.right)
+	r, err := b.operandSlot(o.right)
 	if err != nil {
 		return err
 	}
-	fn := b.operatorFunction(o.function, []string{o.right}, []hostSigType{r})
+	fn := b.operatorFunction(o.function, r)
 	if fn < 0 {
-		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", o.function, r.CanonicalName()))
+		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", o.function, r.name()))
 	}
-	if !b.seeding && (b.hostOperatorIndex(symbol, hostSigType{}, r, true) >= 0 || builtinPrefixAccepts(symbol, r.resolved())) {
-		return newError(DuplicateFunction, fmt.Sprintf("operator %s(NONE, %s) already exists", symbol, r.CanonicalName()))
+	if !b.seeding && (b.hostOperatorIndex(symbol, hostSlot{}, r, true) >= 0 || builtinPrefixAccepts(symbol, slotType(r))) {
+		return newError(DuplicateFunction, fmt.Sprintf("operator %s(NONE, %s) already exists", symbol, r.name()))
 	}
 	if o.selectivity < SelectivityOpaque || o.selectivity > SelectivityMatching {
 		return newError(InvalidParameterValue, fmt.Sprintf("operator %s: unknown selectivity class %d", symbol, int(o.selectivity)))
@@ -3456,15 +3438,14 @@ func (b *EnvironmentBuilder) registerPrefixOperator(o *HostOperator) error {
 			return newError(InvalidFunctionDefinition, "only boolean operators can have restriction selectivity")
 		}
 	}
-	entry := hostOperatorEntry{symbol: symbol, right: r, fn: fn, selectivity: o.selectivity, prefix: true}
-	b.markReservedOperator(&entry, "", o.right)
+	entry := hostOperatorEntry{symbol: symbol, right: r, fn: fn, selectivity: o.selectivity, prefix: true, reserved: b.seeding}
 	neg := -1
 	if o.negator != "" {
 		if o.negator == symbol {
 			return newError(InvalidFunctionDefinition, "operator cannot be its own negator")
 		}
-		if neg = b.hostOperatorIndex(o.negator, hostSigType{}, r, true); neg < 0 {
-			return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s", o.negator, r.CanonicalName()))
+		if neg = b.hostOperatorIndex(o.negator, hostSlot{}, r, true); neg < 0 {
+			return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s", o.negator, r.name()))
 		}
 		if !boolResult(b.operators[neg].fn) {
 			return newError(InvalidFunctionDefinition, "only boolean operators can have negators")

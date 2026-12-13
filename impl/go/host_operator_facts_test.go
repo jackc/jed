@@ -11,6 +11,59 @@ import (
 	"testing"
 )
 
+// The API can register several operators with one symbol. Bind to the exact
+// declared function, including array element types, even after freezing.
+func TestFixedArrayOperators(t *testing.T) {
+	t.Parallel()
+	b := NewEnvironmentBuilder()
+	custom := NewHostType("token", "test/token", func(s string) ([]byte, error) { return []byte(s), nil },
+		func(body []byte) string { return string(body) })
+	if err := b.RegisterType(custom); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []*HostFunction{
+		NewHostFunction("pick", []string{"text[]", "text[]"}, "text[]", identityKernel),
+		NewHostFunction("pick", []string{"text[]", "text"}, "text",
+			func(_ *HostContext, a []Value) (Value, error) { return a[1], nil }),
+		NewHostFunction("unchanged", []string{"i32[]"}, "i32[]", identityKernel),
+		NewHostFunction("derived", []string{"text[]"}, "same_as_input", identityKernel),
+		NewHostFunction("poly", []string{"anyarray"}, "anyarray", identityKernel),
+		NewHostFunction("both", []string{"token[]", "token[]"}, "token[]", identityKernel),
+		NewHostFunction("prepend", []string{"token", "token[]"}, "token", identityKernel),
+	} {
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, op := range []*HostOperator{
+		NewHostOperator("##", "pick", "text[]", "text"),
+		NewHostOperator("##", "pick", "text[]", "text[][]"),
+		NewHostPrefixOperator("!!", "unchanged", "integer[]"),
+	} {
+		if err := b.RegisterOperator(op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantCode(t, b.RegisterOperator(NewHostOperator("##", "pick", "text[]", "text[]")), "42723")
+	wantCode(t, b.RegisterOperator(NewHostOperator("&&", "pick", "text[]", "text[]")), "42723")
+	wantCode(t, b.RegisterOperator(NewHostOperator("&&", "both", "token[]", "token[]")), "42723")
+	wantCode(t, b.RegisterOperator(NewHostOperator("||", "prepend", "token", "token[]")), "42723")
+	wantCode(t, b.RegisterOperator(NewHostPrefixOperator("!!", "unchanged", "i64[]")), "42883")
+	wantCode(t, b.RegisterOperator(NewHostPrefixOperator("!!", "derived", "text[]")), "42883")
+	wantCode(t, b.RegisterOperator(NewHostPrefixOperator("!!", "poly", "text[]")), "42883")
+	s := dbExt(t, b.Build().ToBuilder().Build())
+	for _, c := range []struct{ sql, want string }{
+		{"SELECT !! ARRAY[1,2]", "{1,2}"},
+		{"SELECT ARRAY['a'] ## 'b'::text", "b"},
+		{"SELECT ARRAY['a'] ## '{b}'", "{a}"},
+		{"SELECT '{b}' ## ARRAY['a']", "{b}"},
+	} {
+		if got := oneVal(t, s, c.sql).String(); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.sql, got, c.want)
+		}
+	}
+}
+
 func TestHostOperatorFactsRegistration(t *testing.T) {
 	t.Parallel()
 	b := NewEnvironmentBuilder()
@@ -36,8 +89,8 @@ func TestHostOperatorFactsRegistration(t *testing.T) {
 		return ""
 	}
 	entry := func(sym, l, r string) *hostOperatorEntry {
-		lt, _ := b.sigType(l)
-		rt, _ := b.sigType(r)
+		lt, _ := b.operandSlot(l)
+		rt, _ := b.operandSlot(r)
 		if i := b.hostOperatorIndex(sym, lt, rt, false); i >= 0 {
 			return &b.operators[i]
 		}
@@ -108,8 +161,8 @@ func TestHostOperatorFactsRegistration(t *testing.T) {
 	}
 	// The facts survive Build and are what the planner reads.
 	env := b.Build()
-	lt, _ := b.sigType("text")
-	rt, _ := b.sigType("i64")
+	lt, _ := b.operandSlot("text")
+	rt, _ := b.operandSlot("i64")
 	fn := b.operators[b.hostOperatorIndex("#@#", lt, rt, false)].fn
 	if o := env.hosts.operatorOf("#@#", fn); o == nil || o.negator != "#!#" || o.selectivity != SelectivityMatching {
 		t.Errorf("built registry: operatorOf(#@#) = %+v", o)

@@ -1,0 +1,143 @@
+# Fixed array operands and results (extensibility.md §4.2.2). The layouts
+# extension supplies these operators. Disk mode reopens between records.
+# requires: host.types, host.operators, host.operator_facts, host.prefix_operators, host.generic_signatures, host.persisted_generic_deps, host.gin_opclass, host.int_gist_opclass, ddl.create_table, ddl.primary_key, ddl.check, ddl.gin_index, ddl.gist_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.select_no_from, query.order_by, query.explain, query.set_returning, query.gin_scan, query.gist_scan, query.where_eq, types.array, types.text, types.i32, types.i64, types.boolean, cast.explicit, cast.string_literal
+# load-extension: layouts
+
+statement ok
+CREATE TABLE items (id i32 PRIMARY KEY, w wordset, b band64)
+
+statement ok
+INSERT INTO items VALUES (1,'red,blue,red','#15'), (2,'blue','#22'), (3,'','#-1'), (4,NULL,NULL)
+
+# Prefix operator with a fixed array result. Preserve order, duplicates, empty and NULL.
+query ITT nosort
+SELECT id, %% w, wordset_words(w) FROM items ORDER BY id
+----
+1
+{red,blue,red}
+{red,blue,red}
+2
+{blue}
+{blue}
+3
+{}
+{}
+4
+NULL
+NULL
+
+query ITT nosort
+SELECT id, w ?| ARRAY[NULL,'red'], ARRAY['red',NULL] |? w FROM items ORDER BY id
+----
+1
+true
+true
+2
+false
+false
+3
+false
+false
+4
+NULL
+NULL
+
+# Scalar overload, exact array, widened array, array literal and strict NULL.
+query TTTTT nosort
+SELECT b ~= 1, b ~= ARRAY[1,2]::i64[], b ~= ARRAY[1,2], b ~= '{1,2}'::i64[], b ~= NULL::i64[] FROM items WHERE id = 1
+----
+true
+true
+true
+true
+NULL
+
+query TTT nosort
+SELECT w ?| '{}', w ?| ARRAY[NULL::text], w ?| NULL::text[] FROM items WHERE id = 1
+----
+false
+false
+NULL
+
+query I nosort
+SELECT id FROM items WHERE w ?| (%% w) ORDER BY id
+----
+1
+2
+
+statement ok
+INSERT INTO items SELECT i, 'green'::wordset, band64(i*10) FROM generate_series(100,500) AS s(i)
+
+statement ok
+CREATE INDEX by_word ON items USING gin (w)
+
+statement ok
+CREATE INDEX by_band ON items USING gist (b)
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM items WHERE w ?| ARRAY['red']
+----
+0
+Filter
+conjuncts=1
+1
+Scan items
+GIN bound: using by_word; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM items WHERE ARRAY['red'] |? w
+----
+0
+Filter
+conjuncts=1
+1
+Scan items
+GIN bound: using by_word; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM items WHERE b ~= '{1,2}'::i64[]
+----
+0
+Filter
+conjuncts=1
+1
+Scan items
+GiST bound: using by_band; touched=2
+
+query I nosort
+SELECT id FROM items WHERE b ~= ARRAY[1,-1,NULL] ORDER BY id
+----
+1
+3
+
+query I nosort
+SELECT id FROM items WHERE ARRAY['blue'] |? w ORDER BY id
+----
+1
+2
+
+statement ok
+UPDATE items SET b = '#33' WHERE w ?| ARRAY['red', NULL]
+
+statement ok
+DELETE FROM items WHERE b ~= '{2,4}'::i64[]
+
+query I nosort
+SELECT id FROM items WHERE b ~= ARRAY[2,3] ORDER BY id
+----
+1
+
+query I nosort
+SELECT id FROM items WHERE w ?| ARRAY['blue'] ORDER BY id
+----
+1
+
+# A stored operator must rebind to its signature and role, even under another operator.
+statement ok
+CREATE TABLE checked (w wordset, CHECK (w ?| (%% w)))
+
+statement ok
+INSERT INTO checked VALUES ('red,green')
+
+statement error 23514
+INSERT INTO checked VALUES ('')

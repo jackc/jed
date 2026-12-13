@@ -30,7 +30,14 @@ On the same environment builder, a host also registers:
   a **coercion cost** (default 10): when a call could reach two overloads through implicit casts,
   the cheaper conversion wins, so a widening chain declared at 1 per step resolves to the nearer
   type instead of being ambiguous. Registering a pair that already has a cast is `42710`.
-- **Operators**: binary operators over the host's types, each bound to a registered host function.
+- **Operators** bind a binary or prefix symbol to a registered host function.
+  Each operand and the result can be a scalar or an array with a fixed element
+  type. Use the same type names as the function registration, including the
+  brackets in `text[]` or `inet[]`. The operator uses the function's conversions,
+  NULL handling and result checks. For example, an `i32[]` argument can widen
+  to `i64[]`. A polymorphic declaration such as `anyarray` still requires a
+  [named function call](../host-functions/#generic-signatures).
+
   The symbol is one of jed's existing operators (`&&`, `<<`, `+`, `||`, …) or any new one that reads
   as a single operator token (`<<=`, `>>=`, `<->`, `#`, up to 63 characters; see
   the operator tokens section of the Querying page). A new symbol parses at the
@@ -131,6 +138,11 @@ On the same environment builder, a host also registers:
   `"everything"` in TypeScript) — any of them, all of them, or
   everything (the index cannot narrow the query). jed sorts and deduplicates the terms and rechecks
   every candidate with the operator. The opclass is recorded with the index like a GiST one.
+
+For both GiST and GIN, a scalar key can take an array as a search argument.
+For example, a dictionary type might register `?|` to test for any of several
+keys. Declare `text[]` as the right operand in both the operator and the
+operator class. A `text` entry would select a different overload.
 
 Like functions, types are part of the immutable `Environment`, never written to the file. The file
 records each type's name, component identity, version and layout class where it is used.
@@ -263,8 +275,11 @@ It registers the two types with PostgreSQL's input and output rules, the network
 (`masklen`, `network`, `broadcast`, `host`, `netmask`, `set_masklen`, `inet_merge`, `abbrev`, …),
 the casts, the operators `<<` `<<=` `>>` `>>=` `&&` and inet arithmetic, and the `inet_ops` GiST
 operator class. The example below binds infix `~` to `inet_same_family` so two addresses
-match if both are IPv4 or both are IPv6. It also adds a second class for gateway addresses.
-Its illustrative
+match if both are IPv4 or both are IPv6. It also binds `->` to
+`gateway_peers(inet, inet[])`. The expression `gateway -> candidates` returns
+an `inet[]` of addresses in the gateway's family, skipping NULL elements.
+
+The example adds a second class for gateway addresses. Its illustrative
 `<->` operator counts positions where the encoded bytes differ, including missing bytes.
 A mismatch in the common prefix of a subtree contributes to every distance below it.
 The class uses that count as its lower bound.

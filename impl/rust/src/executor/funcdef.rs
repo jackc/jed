@@ -544,13 +544,7 @@ impl FuncBoundType {
         if let Some(k) = self.pseudo {
             return GenSlot::of_kind(k);
         }
-        if let Some(sig) = sig_of_resolved(&self.rt) {
-            return GenSlot::exact(sig);
-        }
-        GenSlot {
-            ctype: Some(self.rt.clone()),
-            ..GenSlot::of_kind(GenSlotKind::Exact)
-        }
+        GenSlot::of_resolved(&self.rt)
     }
 }
 

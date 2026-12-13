@@ -168,6 +168,8 @@
 #              `Q OP' (addr + 0)` full-scans. On band64, compare = and ~= before indexing, with
 #              the named equality-only class, then with both the named and default classes. Compare a
 #              lossy predicate and an outer-row-dependent LEFT JOIN to the unindexed answers.
+#   host_array_ops — GIN wordset ?| text[] (also commuted) and GiST band64 ~= i64[] versus the
+#              named functions that implement those operators and a direct membership model.
 #   host_key — an inet PRIMARY KEY, secondary B-tree index and composite-PK member seek as a bytea
 #              key does (indexes.md §5.1): `k = c`, ranges, BETWEEN, IN, `= ANY (ARRAY[…])`, a
 #              composite tuple set and an index-nested-loop join; the same predicates over `k + 0`
@@ -763,6 +765,10 @@ GIST_HOST_REQ = %w[host.gist_predicates types.f32 types.f64 query.gist_index_nes
                    query.host_gist_index_nested_loop query.qualified_column query.join_left host.types host.operators host.gist_opclass host.int_gist_opclass host.named_gist_opclass
                    ddl.create_table ddl.primary_key ddl.gist_index query.gist_scan dml.insert dml.insert_multi_row
                    query.select query.order_by query.where_eq types.i32 types.i64 cast.explicit cast.string_literal].freeze
+HOST_ARRAY_OPS_REQ = %w[host.types host.operators host.generic_signatures host.gin_opclass host.int_gist_opclass
+                        ddl.create_table ddl.primary_key ddl.gin_index ddl.gist_index dml.insert dml.insert_multi_row
+                        query.select query.order_by query.gin_scan query.gist_scan types.i32 types.i64 types.text
+                        types.array cast.explicit cast.string_literal].freeze
 HOST_KEY_REQ = %w[host.types host.operators host.key_bounds ddl.create_table ddl.primary_key
                   ddl.index_expr query.index_expr func.abs expr.arithmetic
                   ddl.composite_primary_key ddl.secondary_index dml.insert dml.insert_multi_row
@@ -4503,6 +4509,46 @@ def gen_gist_host(seed)
   out.join("\n") + "\n"
 end
 
+# --- fixed array probes on scalar host keys (extensibility.md §4.2.2) ----------------------------
+def gen_host_array_ops(seed)
+  rng = Random.new(seed)
+  out = header(seed, HOST_ARRAY_OPS_REQ, "host array operators vs named function scans")
+  out.insert(-2, "# load-extension: layouts")
+  # The first two terms agree for the 128 bytes GIN stores. Only one should survive recheck.
+  prefix = "x" * 128
+  rows = [[1, ["#{prefix}a"], -1], [2, ["#{prefix}b"], 0], [3, nil, nil], [4, [], 10]]
+  (5..300).each do |id|
+    rows << [id, ["w#{id}", "g#{rng.rand(20)}"], rng.rand(-100..99)]
+  end
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s wordset, v band64)")
+  stmt(out, "INSERT INTO t VALUES " + rows.map do |id, words, v|
+    "(#{id}, #{words ? "'#{words.join(',')}'" : 'NULL'}, #{v ? "'##{v}'" : 'NULL'})"
+  end.join(", "))
+  stmt(out, "CREATE INDEX t_s ON t USING gin (s wordset_ops)")
+  stmt(out, "CREATE INDEX t_v ON t USING gist (v band_ops)")
+
+  array = ->(xs, type) { "'{#{xs.map { |x| x || 'NULL' }.join(',')}}'::#{type}[]" }
+  word = "w#{rng.rand(5..300)}"
+  [[word, nil, word, "g#{rng.rand(20)}", "#{prefix}a"], [], [nil]].each do |keys|
+    probe = array.call(keys, "text")
+    exp = rows.filter_map { |id, words, _| id.to_s if words && words.intersect?(keys) }
+    ["s ?| #{probe}", "#{probe} |? s", "wordset_any(s, #{probe})"].each do |pred|
+      q(out, "I", "SELECT id FROM t WHERE #{pred} ORDER BY id", exp)
+    end
+  end
+  # The array overload takes i64[] even when the probe needs element widening.
+  band = rng.rand(0..9)
+  [[-1, nil, band, band], [], [nil]].each do |bands|
+    probe = array.call(bands, "i64")
+    narrow = array.call(bands, "i32")
+    exp = rows.filter_map { |id, _, v| id.to_s if v && bands.include?(v / 10) }
+    ["v ~= #{probe}", "v ~= #{narrow}", "band_has(v, #{probe})"].each do |pred|
+      q(out, "I", "SELECT id FROM t WHERE #{pred} ORDER BY id", exp)
+    end
+  end
+  out.join("\n") + "\n"
+end
+
 # --- the inet model of host_key / host_span (host-types.md §11) -----------------------------------
 # An inet value is [family_bits (32|128), int address, masklen]. Its body orders as PostgreSQL's
 # network_cmp: family, then the network (the address masked to masklen), then masklen, then the
@@ -8216,6 +8262,7 @@ SCENARIOS = {
   "gist_partial" => method(:gen_gist_partial),
   "gist_multicol" => method(:gen_gist_multicol),
   "gist_host" => method(:gen_gist_host),
+  "host_array_ops" => method(:gen_host_array_ops),
   "gist_nearest" => method(:gen_gist_nearest),
   "host_srf_stream" => method(:gen_host_srf_stream),
   "host_key" => method(:gen_host_key),

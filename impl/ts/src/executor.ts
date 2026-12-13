@@ -42621,18 +42621,18 @@ function ginMatchOperand(
       !filter.strict ||
       filter.volatile ||
       filter.args.length !== 2 ||
-      filter.argTypes.length !== 2
+      filter.operator === null
     )
       return null;
     const a = filter.args[0]!;
     const b = filter.args[1]!;
+    const o = filter.operator;
     if (isColumnRef(a, colGlobal) && queryOK(b)) {
-      const i = opclass.opIndex(filter.name, filter.argTypes[1]!);
+      const i = opclass.opIndex(filter.name, o.right);
       if (i >= 0) return { strategy: `host${i}`, query: b };
     }
-    const o = filter.operator;
-    if (o !== null && o.commutator !== "" && isColumnRef(b, colGlobal) && queryOK(a)) {
-      const i = opclass.opIndex(o.commutator, filter.argTypes[0]!);
+    if (o.commutator !== "" && isColumnRef(b, colGlobal) && queryOK(a)) {
+      const i = opclass.opIndex(o.commutator, o.left);
       if (i >= 0) return { strategy: `host${i}`, query: a };
     }
     return null;

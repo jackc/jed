@@ -712,6 +712,10 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   **host_key** — compare seeks on `inet` keys and on the nested expression
   `abs(masklen(a))` with full scans using `+ 0`. Check equality and range results
   against the generated IPv4 and IPv6 data before and after updates and deletes.
+  **host_array_ops** — compare GIN probes on `wordset ?| text[]` (both operand
+  orders) and GiST probes on `band64 ~= i64[]` with named function scans and
+  generated membership sets. Include empty arrays, repeated and NULL elements,
+  widened integer elements and two words with the same GIN term prefix.
   **gist_nearest** — host distance ordering with ties, filters and OFFSET over arbitrary
   keys is compared with the same function under a blocking sort, including omitted keys
   and exact NULL distances at the end of a window. Both are checked against a direct model.

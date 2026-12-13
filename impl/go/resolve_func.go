@@ -1122,8 +1122,9 @@ func resolveConcat(s *scope, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) 
 		return nil, resolvedType{}, err
 	}
 	if elem != nil {
-		rl = coerceCompatibleArg(rl, lt, ch.op.slots[0], *elem)
-		rr = coerceCompatibleArg(rr, rt, ch.op.slots[1], *elem)
+		slots := ch.op.polymorphicSlots()
+		rl = coerceCompatibleArg(rl, lt, slots[0], *elem)
+		rr = coerceCompatibleArg(rr, rt, slots[1], *elem)
 	}
 	node, _ := bindReservedOperator(ch, rl, rr)
 	return node, result, nil

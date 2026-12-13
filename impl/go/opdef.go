@@ -350,14 +350,16 @@ func (t defType) rt() resolvedType { return t.b.rt }
 // sig is the type as a signature type: ok only for a built-in scalar or host type that is not a
 // domain (a database type, an array or a range has none).
 func (t defType) sig() (hostSigType, bool) {
+	sl := t.operatorSlot()
+	return sl.sig, sl.concreteScalar() && sl.sig != noSig
+}
+
+// Keep a domain or a table row distinct from its underlying value type.
+func (t defType) operatorSlot() hostSlot {
 	if t.b.domain != "" || t.b.table != "" {
-		return hostSigType{}, false
+		return hostSlot{sig: noSig}
 	}
-	sl := t.b.slot()
-	if !sl.concreteScalar() {
-		return hostSigType{}, false
-	}
-	return sl.sig, true
+	return t.b.slot()
 }
 
 // same reports two definition types naming one type.
@@ -595,11 +597,9 @@ func (s *snapshot) bindDefinitions(r *hostRegistry) {
 }
 
 // operatorIndex is the index in ops of the binary (or, with prefix, prefix) operator symbol over
-// (left, right), or -1: a database's operator by its types' spellings, a preloaded one by signature
-// types (which a database type, an array or a domain never matches).
+// (left, right), or -1. Both tiers use canonical names including array elements.
+// Compare database types by spelling so a domain remains distinct from its base.
 func operatorIndex(ops []hostOperatorEntry, symbol string, left, right defType, prefix bool) int {
-	ls, lok := left.sig()
-	rs, rok := right.sig()
 	for i := range ops {
 		o := &ops[i]
 		if o.symbol != symbol || o.prefix != prefix {
@@ -611,7 +611,7 @@ func operatorIndex(ops []hostOperatorEntry, symbol string, left, right defType, 
 			}
 			continue
 		}
-		if rok && (prefix || lok) && (prefix || o.left.equal(ls)) && o.right.equal(rs) {
+		if (prefix || o.left.name() == left.sp) && o.right.name() == right.sp {
 			return i
 		}
 	}
@@ -650,9 +650,9 @@ func (s *snapshot) bindOperators(r *hostRegistry) {
 		if operatorIndex(ops, d.Name, left, right, d.prefix()) >= 0 {
 			continue // a preloaded operator of the same symbol and types masks it (D1)
 		}
-		e := hostOperatorEntry{symbol: d.Name, right: sigOrNone(right), fn: fn, selectivity: d.Restrict, prefix: d.prefix(), def: d}
+		e := hostOperatorEntry{symbol: d.Name, right: right.operatorSlot(), fn: fn, selectivity: d.Restrict, prefix: d.prefix(), def: d}
 		if !d.prefix() {
-			e.left = sigOrNone(left)
+			e.left = left.operatorSlot()
 		}
 		ops = append(ops, e)
 		types = append(types, [2]defType{left, right})

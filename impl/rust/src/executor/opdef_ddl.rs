@@ -267,7 +267,7 @@ fn plan_cell(v: &Value) -> String {
 /// (array concatenation); nothing else over a database type, an array or a range.
 fn builtin_operator_accepts_def(sym: &str, l: &DefType, r: &DefType) -> bool {
     if let (Some(ls), Some(rs)) = (l.sig(), r.sig()) {
-        return builtin_operator_accepts(sym, &ls, &rs);
+        return builtin_operator_accepts(None, sym, &GenSlot::exact(ls), &GenSlot::exact(rs));
     }
     sym == "||"
         && (matches!(l.rt(), ResolvedType::Array(_)) || matches!(r.rt(), ResolvedType::Array(_)))

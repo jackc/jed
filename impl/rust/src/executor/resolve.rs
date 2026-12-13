@@ -1803,7 +1803,7 @@ pub(crate) fn resolve_concat(
     let regs = tier.operator_registrations();
     let result = poly_result_type("anycompatiblearray", &elem)?;
     if let Some(e) = &elem {
-        let [lslot, rslot] = regs.ops[ch.id].slots;
+        let [lslot, rslot] = regs.ops[ch.id].polymorphic_slots();
         rl = coerce_compatible_arg(rl, &tys[0], lslot, e);
         rr = coerce_compatible_arg(rr, &tys[1], rslot, e);
     }

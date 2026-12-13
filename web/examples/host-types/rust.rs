@@ -1,5 +1,5 @@
 use jed::{
-    Database, Environment, HostFunction, HostGistOpclass, HostGistOperator, HostGistOrder,
+    ArrayVal, Database, Environment, HostFunction, HostGistOpclass, HostGistOperator, HostGistOrder,
     HostGistPredicate, HostOperator, MemoryOptions, Value, Volatility,
 };
 use std::sync::Arc;
@@ -22,6 +22,23 @@ fn main() -> jed::Result<()> {
     let env = builder.component(jed::hostext::inet::COMPONENT_ID, |b| {
         let family = HostOperator::new("~", "inet_same_family", "inet", "inet").commutator("~");
         let b = b.register_operator(family)?;
+        // Keep addresses in the gateway's family. The first byte identifies IPv4 or IPv6.
+        let peers = HostFunction::new(
+            "gateway_peers",
+            vec!["inet", "inet[]"],
+            "inet[]",
+            Box::new(|_, args| {
+                let family = args[0].host_body().unwrap()[0];
+                let Value::Array(candidates) = &args[1] else { unreachable!() };
+                let matches = candidates.elements.iter()
+                    .filter(|addr| addr.host_body().is_some_and(|body| body[0] == family))
+                    .cloned()
+                    .collect();
+                Ok(Value::Array(ArrayVal::one_dim(matches)))
+            }),
+        ).volatility(Volatility::Immutable);
+        let b = b.register_function(peers)?
+            .register_operator(HostOperator::new("->", "gateway_peers", "inet", "inet[]"))?;
         let distance = HostFunction::new(
             "gateway_distance",
             vec!["inet", "inet"],
@@ -90,6 +107,11 @@ fn main() -> jed::Result<()> {
     // A clean report can still list indexes that the host could not check.
     let report = db.integrity_check("main", &Default::default())?;
     assert!(report.ok() && report.skipped.is_empty());
+
+    // The -> result is an inet[] so we can take the first matching address.
+    let sql = "SELECT host((gateway -> '{::1,NULL,10.1.0.1}'::inet[])[1]) AS peer FROM route WHERE id = 1";
+    let peer: Option<String> = db.query_row(sql, (), |row| row.get(0))?;
+    assert_eq!(peer.as_deref(), Some("10.1.0.1"));
 
     // GiST checks the exact distance before returning the nearest gateway.
     let sql = "SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1";

@@ -42,31 +42,37 @@ func registerReservedOperators(b *EnvironmentBuilder) {
 	}
 }
 
-// operandSig is an operator registration's operand type named name: a registered type, or — only
-// while jed's own registrations seed — a polymorphic pseudo-type, as noSig (its function's slot
-// carries it).
-func (b *EnvironmentBuilder) operandSig(name string) (hostSigType, error) {
-	if b.seeding && isPolymorphicTypeName(name) {
-		return noSig, nil
-	}
-	return b.sigType(name)
+// Operators use the same slots as named functions. A fixed array has a
+// concrete element type, even though calling it uses the generic machinery.
+func (sl hostSlot) operatorType() bool {
+	return sl.kind == slotExact && (sl.ctype == nil || sl.ctype.kind == rtArray)
 }
 
-// operatorFunction is the index of the scalar function an operator registration names: name taking
-// exactly sigs (a concrete signature), or — while seeding — the function of name whose declared
-// argument types are names (a polymorphic one); -1 when none.
-func (b *EnvironmentBuilder) operatorFunction(name string, names []string, sigs []hostSigType) int {
+func (b *EnvironmentBuilder) operandSlot(name string) (hostSlot, error) {
+	sl, err := b.parseHostSlot(name)
+	if err != nil {
+		return hostSlot{}, err
+	}
+	if !sl.operatorType() && !(b.seeding && sl.polymorphic()) {
+		return hostSlot{}, newError(UndefinedObject, fmt.Sprintf("type %q does not exist", name))
+	}
+	return sl, nil
+}
+
+// operatorFunction requires the declared parameter slots in order and a
+// fixed result. Only the reserved tier can bind polymorphic operators.
+func (b *EnvironmentBuilder) operatorFunction(name string, slots ...hostSlot) int {
 	for i := range b.functions {
 		f := &b.functions[i]
-		if f.name != name || !f.scalar() {
+		if f.name != name || !f.scalar() || len(f.argTypes) != len(slots) {
 			continue
 		}
-		if !f.generic() && sameSig(f.argTypes, sigs) {
+		if !b.seeding && f.generic() && (f.rule.kind != resultFixed || !f.rule.fixed.operatorType()) {
+			continue
+		}
+		if sameSlots(f.signatureSlots(), slots) {
 			return i
 		}
-	}
-	if b.seeding {
-		return b.namedFunction(name, names)
 	}
 	return -1
 }
@@ -91,18 +97,10 @@ func (b *EnvironmentBuilder) namedFunction(name string, names []string) int {
 	return -1
 }
 
-// markReservedOperator marks an operator registered while jed's own registrations seed as reserved
-// (its function id the reserved tier's) and records its polymorphic operands.
-func (b *EnvironmentBuilder) markReservedOperator(e *hostOperatorEntry, left, right string) {
-	if !b.seeding {
-		return
-	}
-	e.reserved = true
-	for i, n := range []string{left, right} {
-		if isPolymorphicTypeName(n) {
-			e.slots[i] = n
-		}
-	}
+// The reserved resolver matches pseudo-types by the same slots that
+// identify the function. A fixed operand contributes no pseudo-type.
+func (o *hostOperatorEntry) polymorphicSlots() [2]string {
+	return [2]string{polymorphicSlotName(o.left.kind), polymorphicSlotName(o.right.kind)}
 }
 
 // registerOperators registers the reserved component's operators (registerReservedOperators) through
@@ -247,7 +245,7 @@ func bindReservedOperator(ch operatorChoice, rl, rr *rExpr) (*rExpr, resolvedTyp
 func (t *reservedTier) polymorphicOperator(symbol, f0, f1 string, a, b resolvedType) operatorChoice {
 	ops, fns := t.operatorRegistrations()
 	for _, id := range t.operatorsSpelled(symbol) {
-		if o := &ops[id]; !o.prefix && o.slots == [2]string{f0, f1} {
+		if o := &ops[id]; !o.prefix && o.polymorphicSlots() == [2]string{f0, f1} {
 			return operatorChoice{id: id, op: o, fn: &fns[o.fn], at: [2]resolvedType{a, b}}
 		}
 	}
@@ -261,10 +259,11 @@ func (t *reservedTier) concatOperator(tys []resolvedType) (operatorChoice, *reso
 	ops, fns := t.operatorRegistrations()
 	for _, id := range t.operatorsSpelled("||") {
 		o := &ops[id]
-		if o.prefix || o.slots == ([2]string{}) {
+		if o.prefix || o.left.concreteScalar() && o.right.concreteScalar() {
 			continue
 		}
-		if elem, ok := matchPoly(o.slots[:], tys); ok {
+		slots := o.polymorphicSlots()
+		if elem, ok := matchPoly(slots[:], tys); ok {
 			return operatorChoice{op: o, fn: &fns[o.fn], at: [2]resolvedType{tys[0], tys[1]}}, elem, true
 		}
 	}
@@ -280,7 +279,7 @@ func (t *reservedTier) prefixOperatorFor(symbol string, ty resolvedType) (operat
 		return operatorChoice{}, false
 	}
 	for _, id := range t.operatorsSpelled(symbol) {
-		if o := &ops[id]; o.prefix && own.equal(o.right) {
+		if o := &ops[id]; o.prefix && own.equal(o.right.sig) {
 			return operatorChoice{op: o, fn: &fns[o.fn], at: [2]resolvedType{ty}}, true
 		}
 	}
@@ -328,7 +327,7 @@ func (t *reservedTier) matchBinaryOperator(symbol string, lt, rt resolvedType) (
 	if m == operatorMatched {
 		memo.id, memo.cost = ch.id, ch.cost
 		memo.asWritten = resolvedTypeEqual(ch.at[0], lt) && resolvedTypeEqual(ch.at[1], rt)
-		if !memo.asWritten && (!resolvedTypeEqual(ch.at[0], ch.op.left.resolved()) || !resolvedTypeEqual(ch.at[1], ch.op.right.resolved())) {
+		if !memo.asWritten && (!resolvedTypeEqual(ch.at[0], slotType(ch.op.left)) || !resolvedTypeEqual(ch.at[1], slotType(ch.op.right))) {
 			// An answer the memo cannot restate: not memoized.
 			return ch, m
 		}
@@ -390,7 +389,7 @@ func (m operatorMemo) choice(t *reservedTier, lt, rt resolvedType) (operatorChoi
 	o := &ops[m.id]
 	at := [2]resolvedType{lt, rt}
 	if !m.asWritten {
-		at = [2]resolvedType{o.left.resolved(), o.right.resolved()}
+		at = [2]resolvedType{slotType(o.left), slotType(o.right)}
 	}
 	return operatorChoice{id: m.id, cost: m.cost, op: o, fn: &fns[o.fn], at: at}, operatorMatched
 }
@@ -434,14 +433,14 @@ func (t *reservedTier) matchBinaryOperatorUncached(symbol string, lt, rt resolve
 	best, bestExact, found, tied := 0, 0, -1, false
 	for _, id := range ids {
 		o := &ops[id]
-		if o.prefix || o.slots != ([2]string{}) {
+		if o.prefix || !o.left.concreteScalar() || !o.right.concreteScalar() {
 			continue
 		}
-		cost, exactCount, ok := operandCoercion(lt, o.left)
+		cost, exactCount, ok := operandCoercion(lt, o.left.sig)
 		if !ok {
 			continue
 		}
-		c2, e2, ok := operandCoercion(rt, o.right)
+		c2, e2, ok := operandCoercion(rt, o.right.sig)
 		if !ok {
 			continue
 		}
@@ -461,7 +460,7 @@ func (t *reservedTier) matchBinaryOperatorUncached(symbol string, lt, rt resolve
 		return operatorChoice{}, operatorAmbiguous
 	}
 	o := &ops[found]
-	ch := choice(found, o.left.resolved(), o.right.resolved())
+	ch := choice(found, slotType(o.left), slotType(o.right))
 	ch.cost = best
 	return ch, operatorMatched
 }
@@ -469,12 +468,12 @@ func (t *reservedTier) matchBinaryOperatorUncached(symbol string, lt, rt resolve
 // operandsExactly reports whether operator o takes operands of types a and b as they are, and the
 // types it runs them at: its concrete operand types, or a polymorphic operator's bound ones.
 func operandsExactly(o *hostOperatorEntry, a, b resolvedType) (resolvedType, resolvedType, bool) {
-	if o.slots == ([2]string{}) {
+	if o.left.concreteScalar() && o.right.concreteScalar() {
 		as, aok := sigOfResolved(a)
 		bs, bok := sigOfResolved(b)
-		return a, b, aok && bok && as.equal(o.left) && bs.equal(o.right)
+		return a, b, aok && bok && as.equal(o.left.sig) && bs.equal(o.right.sig)
 	}
-	if o.slots == [2]string{"anyrange", "anyrange"} && a.kind == rtRange && resolvedTypeEqual(a, b) {
+	if o.left.kind == slotAnyRange && o.right.kind == slotAnyRange && a.kind == rtRange && resolvedTypeEqual(a, b) {
 		return a, b, true
 	}
 	return resolvedType{}, resolvedType{}, false

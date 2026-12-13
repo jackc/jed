@@ -41,7 +41,7 @@ const FAMILY_SLOT_PREFIX: &str = "family:";
 const SAME_AS_INPUT_RULE: &str = "same_as_input";
 
 /// One declared argument slot of a generic host function.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct GenSlot {
     pub(crate) kind: GenSlotKind,
     /// `Exact` with no `ctype`: the scalar or host type; the placeholder ([`no_sig`]) otherwise.
@@ -52,6 +52,12 @@ pub(crate) struct GenSlot {
     pub(crate) family: &'static str,
 }
 
+impl std::fmt::Debug for GenSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name())
+    }
+}
+
 impl GenSlot {
     pub(crate) fn exact(sig: SigType) -> GenSlot {
         GenSlot {
@@ -59,6 +65,17 @@ impl GenSlot {
             sig,
             ctype: None,
             family: "",
+        }
+    }
+
+    /// The exact signature slot for a resolved scalar, container or database type.
+    pub(crate) fn of_resolved(t: &ResolvedType) -> GenSlot {
+        if let Some(sig) = sig_of_resolved(t) {
+            return Self::exact(sig);
+        }
+        GenSlot {
+            ctype: Some(t.clone()),
+            ..Self::of_kind(GenSlotKind::Exact)
         }
     }
 
@@ -98,6 +115,12 @@ impl GenSlot {
     /// A slot naming one scalar or host type (no container, family or polymorphism).
     pub(crate) fn concrete_scalar(&self) -> bool {
         self.kind == GenSlotKind::Exact && self.ctype.is_none()
+    }
+
+    /// An environment operator can name a fixed scalar or array slot. Its
+    /// full type is known at registration, including the array's element.
+    pub(crate) fn operator_type(&self) -> bool {
+        self.kind == GenSlotKind::Exact && matches!(self.ctype, None | Some(ResolvedType::Array(_)))
     }
 
     /// The slot's canonical spelling, for messages and the duplicate-signature check.

@@ -240,11 +240,7 @@ func (t funcBoundType) slot() hostSlot {
 	if t.pseudo {
 		return hostSlot{kind: t.poly}
 	}
-	if sig, ok := sigOfResolved(t.rt); ok {
-		return hostSlot{kind: slotExact, sig: sig}
-	}
-	rt := t.rt
-	return hostSlot{kind: slotExact, ctype: &rt}
+	return slotOfResolved(t.rt)
 }
 
 // funcTypeSpelling is the stored spelling of a declared type: the canonical name of a built-in

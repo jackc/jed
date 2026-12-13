@@ -863,7 +863,7 @@ func (db *engine) hostExclusionElement(ty dataType, operator, className string) 
 		}
 	}
 	g := e.gistNamed(className)
-	if !g.accelerates(operator, sig) {
+	if !g.accelerates(operator, hostSlot{sig: sig}) {
 		family := ""
 		if g != nil {
 			family = g.name
@@ -876,7 +876,7 @@ func (db *engine) hostExclusionElement(ty dataType, operator, className string) 
 
 // hostExclusionOperator is the registered binary host operator symbol over (e, e), nil when none.
 func (db *engine) hostExclusionOperator(e *hostTypeEntry, symbol string) *hostOperatorEntry {
-	sig := hostSig(e)
+	sig := hostSlot{sig: hostSig(e)}
 	for _, o := range db.hostRegistry().operatorsFor(symbol) {
 		if o.left.equal(sig) && o.right.equal(sig) {
 			return o

@@ -180,6 +180,7 @@ try {
   assert.ok(report.ok);
   assert.deepEqual(report.skipped, []);
   assert.deepEqual(await db.all("SELECT gateway ~ '::1'::inet AS ipv6, 'abc' ~ '^a' AS matches FROM route WHERE id = 1"), [{ ipv6: false, matches: true }]);
+  assert.deepEqual(await db.get("SELECT host((gateway -> '{::1,NULL,10.1.0.1}'::inet[])[1]) AS peer FROM route WHERE id = 1"), { peer: "10.1.0.1" });
   assert.deepEqual(await db.all("SELECT id FROM route WHERE gateway = '10.1.0.1'::inet"), [{ id: 2n }]);
   assert.deepEqual(await db.all("SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1"), [{ id: 2n }]);
   assert.deepEqual(await db.all("SELECT id FROM route WHERE masklen(net) = 24"), [{ id: 3n }]);

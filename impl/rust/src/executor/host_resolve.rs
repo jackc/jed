@@ -176,14 +176,15 @@ pub(crate) fn host_operator_entry(
     Box::new(entry.unwrap_or_else(|| {
         let f = registry.function(id);
         let prefix = f.arg_types.len() == 1;
+        let slots = signature_slots(f);
         crate::host_type::HostOperatorEntry {
             symbol: label.to_string(),
             left: if prefix {
-                no_sig()
+                GenSlot::exact(no_sig())
             } else {
-                f.arg_types[0].clone()
+                slots[0].clone()
             },
-            right: f.arg_types[f.arg_types.len() - 1].clone(),
+            right: slots[slots.len() - 1].clone(),
             func: id,
             commutator: None,
             negator: None,
@@ -193,7 +194,6 @@ pub(crate) fn host_operator_entry(
             component: 0,
             reserved: false,
             closed: false,
-            slots: ["", ""],
         }
     }))
 }
@@ -527,38 +527,23 @@ fn resolve_host_operator_call(
     // first assumed to have the other operand's type, and an exact match on that wins before any
     // implicit coercion is considered — PostgreSQL's exact-match step (host-types.md §6.2).
     let literals = bare_string_literals(&args);
-    let is_lit = |i: usize| literals.as_ref().is_some_and(|l| l[i]);
-    for i in 0..2 {
-        let lit = is_lit(i);
-        if !lit && !matches!(tys[i], ResolvedType::Null) {
-            continue;
-        }
-        let Some(known) = sig_of_resolved(&tys[1 - i]) else {
-            continue;
-        };
-        if is_lit(1 - i) || matches!(tys[1 - i], ResolvedType::Null) {
-            continue;
-        }
-        let pair = [known.clone(), known.clone()];
-        for &id in &ids {
-            if registry.function(id).arg_types != pair {
-                continue;
-            }
-            let t = adopt_host_slot(scope, &args[i], lit, &known, &mut rargs[i], agg, params)?;
-            tys[i] = t;
-            note_host_call(params, registry, id);
-            note_view_call(scope, params, registry, id, sym, true);
-            let rargs = coerce_domain_arg_list(scope, registry.function(id), rargs, params)?;
-            return Ok(Some(host_call_node(
-                registry,
-                id,
-                sym,
-                rargs,
-                HostCallRole::Operator,
-            )));
-        }
-    }
-    let forms = operator_forms(registry, registry.hosts.operators_for(sym));
+    let unknown =
+        |i: usize| literals.as_ref().is_some_and(|l| l[i]) || matches!(tys[i], ResolvedType::Null);
+    let same_type = if unknown(0) != unknown(1) {
+        let known = GenSlot::of_resolved(if unknown(0) { &tys[1] } else { &tys[0] });
+        registry
+            .hosts
+            .operators_for(sym)
+            .find(|o| o.left == known && o.right == known)
+    } else {
+        None
+    };
+    // Let ordinary function binding adopt the unknown in that operator's
+    // exact slot, including array literals and array-valued parameters.
+    let forms = match same_type {
+        Some(o) => operator_forms(registry, std::iter::once(o)),
+        None => operator_forms(registry, registry.hosts.operators_for(sym)),
+    };
     if let Some(r) = resolve_coerced_call_with(
         scope, sym, &args, &forms, true, &mut rargs, &tys, agg, params,
     )? {
@@ -569,7 +554,11 @@ fn resolve_host_operator_call(
             scope, sym, &args, &forms, rargs, &tys, &literals, true, agg, params,
         );
         // The unknown-argument pass: no cost to rank (OPERATOR_UNKNOWN_PASS).
-        params.operator_cost = OPERATOR_UNKNOWN_PASS;
+        params.operator_cost = if same_type.is_some() {
+            0
+        } else {
+            OPERATOR_UNKNOWN_PASS
+        };
         return r;
     }
     Ok(None)
@@ -1357,7 +1346,12 @@ const BINARY_OPS: &[BinaryOp] = &[
 /// Whether the built-in resolution of the binary operator spelled `symbol` accepts operands of
 /// types `left` and `right` (extensibility.md §4.2.2: a registration it would always shadow is
 /// 42723). It runs the built-in resolution over two typed NULLs.
-pub(crate) fn builtin_operator_accepts(symbol: &str, left: &SigType, right: &SigType) -> bool {
+pub(crate) fn builtin_operator_accepts(
+    registry: Option<&ExtensionRegistry>,
+    symbol: &str,
+    left: &GenSlot,
+    right: &GenSlot,
+) -> bool {
     let Some(op) = BINARY_OPS
         .iter()
         .copied()
@@ -1365,27 +1359,38 @@ pub(crate) fn builtin_operator_accepts(symbol: &str, left: &SigType, right: &Sig
     else {
         return false;
     };
-    if left.is_host() || right.is_host() {
-        // The built-ins accept a host operand only in `||` beside text (host-types.md §3).
+    if left.concrete_scalar()
+        && right.concrete_scalar()
+        && (left.sig.is_host() || right.sig.is_host())
+    {
+        // Among scalar pairs the built-ins accept a host operand only in `||` beside text.
         if op != BinaryOp::Concat {
             return false;
         }
-        let other = if left.is_host() { right } else { left };
+        let other = if left.sig.is_host() {
+            &right.sig
+        } else {
+            &left.sig
+        };
         return !other.is_host() && other.scalar().is_text_like();
     }
-    let typed = |t: &SigType| Expr::Cast {
+    let typed = |t: &GenSlot| Expr::Cast {
         inner: Box::new(Expr::Literal(Literal::Null, SrcPos::NONE)),
-        type_name: t.canonical_name(),
+        type_name: t.name(),
         type_mod: None,
         pos: SrcPos::NONE,
         cast_pos: SrcPos::NONE,
         type_pos: SrcPos::NONE,
         noop: Default::default(),
     };
-    let engine = Engine::new();
-    let scope = Scope::empty(&engine);
+    let mut engine = Engine::new();
+    if let Some(reg) = registry
+        && !reg.hosts.types.is_empty()
+    {
+        engine.set_environment(crate::Environment::with_host_types(&reg.hosts));
+    }
     resolve_builtin_binary(
-        &scope,
+        &Scope::empty(&engine),
         op,
         &typed(left),
         &typed(right),
@@ -2696,7 +2701,7 @@ pub(crate) fn gist_host_match<'e>(
                 return Some(GistOperand::Operator {
                     query: &args[1],
                     symbol: name,
-                    slot: Some(&op.right),
+                    slot: Some(&op.right.sig),
                 });
             }
             // The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the
@@ -2710,7 +2715,7 @@ pub(crate) fn gist_host_match<'e>(
                     Some(GistOperand::Operator {
                         query: &args[0],
                         symbol: c,
-                        slot: Some(&op.left),
+                        slot: Some(&op.left.sig),
                     })
                 }
                 _ => None,

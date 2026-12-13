@@ -73,6 +73,107 @@ fn want_code(r: jed::Result<EnvironmentBuilder>, code: &str) -> EngineError {
     }
 }
 
+#[test]
+fn host_array_operator_registration() {
+    // Two array signatures occupy distinct overloads, even though their scalar
+    // placeholders are identical. Array dimensions do not change the type.
+    let mut b = Environment::builder();
+    for ty in ["integer[]", "text[]"] {
+        b = b
+            .register_function(HostFunction::new("keep", vec![ty, ty], ty, identity()))
+            .unwrap()
+            .register_operator(HostOperator::new("##", "keep", ty, ty))
+            .unwrap();
+    }
+    for (sym, left, right, code) in [
+        ("##", "i32[][]", "i32[]", "42723"),
+        ("##", "text[]", "i32[]", "42883"),
+        ("##", "text", "text[]", "42883"),
+        ("##", "missing[]", "text[]", "42704"),
+        ("||", "text[]", "text[]", "42723"),
+        ("@>", "text[]", "text[]", "42723"),
+    ] {
+        want_code(
+            b.clone()
+                .register_operator(HostOperator::new(sym, "keep", left, right)),
+            code,
+        );
+    }
+    for (input, result) in [("anyarray", "anyarray"), ("text[]", "same_as_input")] {
+        let generic = b
+            .clone()
+            .register_function(HostFunction::new("gen", vec![input], result, identity()))
+            .unwrap();
+        want_code(
+            generic.register_operator(HostOperator::prefix("!!", "gen", "text[]")),
+            "42883",
+        );
+    }
+    let custom = b
+        .clone()
+        .register_type(HostType::new_int(
+            "stamp",
+            "test/stamp",
+            HostIntClass::Int64,
+            |s| {
+                s.parse()
+                    .map_err(|_| EngineError::new(SqlState::InvalidTextRepresentation, "bad"))
+            },
+            |v| v.to_string(),
+        ))
+        .unwrap()
+        .register_function(HostFunction::new(
+            "keep",
+            vec!["stamp[]", "stamp[]"],
+            "stamp[]",
+            identity(),
+        ))
+        .unwrap();
+    want_code(
+        custom.register_operator(HostOperator::new("@>", "keep", "stamp[]", "stamp[]")),
+        "42723",
+    );
+    // With one unknown, an exact same-type signature wins over a mixed one.
+    for (left, right) in [("i32[]", "text"), ("text", "i32[]")] {
+        b = b
+            .register_function(HostFunction::new(
+                "mixed",
+                vec![left, right],
+                "text",
+                Box::new(|_, _| Ok(Value::Text("mixed".into()))),
+            ))
+            .unwrap()
+            .register_operator(HostOperator::new("##", "mixed", left, right))
+            .unwrap();
+    }
+    let b = b
+        .register_function(HostFunction::new(
+            "take",
+            vec!["text[]"],
+            "text[]",
+            identity(),
+        ))
+        .unwrap()
+        .register_operator(HostOperator::prefix("!!", "take", "text[][]"))
+        .unwrap();
+    let mut db = db_ext(b.build());
+    assert_eq!(one_val(&mut db, "SELECT !! ARRAY['v']"), "{v}");
+    assert_eq!(one_val(&mut db, "SELECT ARRAY[42] ## ARRAY[77]"), "{42}");
+    assert_eq!(one_val(&mut db, "SELECT ARRAY['a'] ## ARRAY['b']"), "{a}");
+    assert_eq!(one_val(&mut db, "SELECT ARRAY[42] ## '{7}'::text"), "mixed");
+    assert_eq!(one_val(&mut db, "SELECT ARRAY[42] ## '{7}'"), "{42}");
+    assert_eq!(one_val(&mut db, "SELECT '{7}' ## ARRAY[42]"), "{7}");
+    assert_eq!(one_val(&mut db, "SELECT ARRAY[42] ## NULL"), "NULL");
+    assert_eq!(
+        one_val_p(
+            &mut db,
+            "SELECT $1 ## ARRAY[42]",
+            &[Value::Array(ArrayVal::one_dim(vec![Value::Int(7)]))]
+        ),
+        "{7}"
+    );
+}
+
 // A signature the slots cannot decide, or a name no type or family spells, is rejected at
 // registration.
 #[test]

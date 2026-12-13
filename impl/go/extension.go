@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"unicode/utf8"
 )
@@ -1213,19 +1214,28 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 		}
 		return t
 	}
+	freezeOps := func(ops []hostGistOp) []hostGistOp {
+		out := slices.Clone(ops)
+		for i := range out {
+			out[i].right = remapSlot(out[i].right, sig)
+		}
+		return out
+	}
 	freezeGist := func(src *hostGistEntry) *hostGistEntry {
 		if src == nil {
 			return nil
 		}
 		g := *src
-		g.ops = make([]hostGistOp, len(src.ops))
-		for i, op := range src.ops {
-			g.ops[i] = hostGistOp{symbol: op.symbol, right: sig(op.right)}
-		}
+		g.ops = freezeOps(src.ops)
 		return &g
 	}
 	for _, c := range r.types {
 		c.gist = freezeGist(c.gist)
+		if c.gin != nil {
+			g := *c.gin
+			g.ops = freezeOps(g.ops)
+			c.gin = &g
+		}
 		for i, g := range c.namedGist {
 			c.namedGist[i] = freezeGist(g)
 		}
@@ -1263,7 +1273,7 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 	}
 	r.fileBase = len(r.functions)
 	for _, o := range b.operators {
-		o.left, o.right = sig(o.left), sig(o.right)
+		o.left, o.right = remapSlot(o.left, sig), remapSlot(o.right, sig)
 		r.operators = append(r.operators, o)
 	}
 	r.aggregates = make([]hostAggEntry, len(b.aggregates))

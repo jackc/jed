@@ -27,13 +27,13 @@ type gistOrderEntry struct {
 
 func (b *EnvironmentBuilder) resolveGistOrdering(e *hostTypeEntry, g *hostGistEntry, orders []HostGistOrder) error {
 	for _, o := range orders {
-		right, err := b.sigType(o.Right)
+		right, err := b.operandSlot(o.Right)
 		if err != nil {
 			return err
 		}
-		i := b.hostOperatorIndex(o.Symbol, hostSig(e), right, false)
+		i := b.hostOperatorIndex(o.Symbol, hostSlot{sig: hostSig(e)}, right, false)
 		if i < 0 || b.operators[i].reserved {
-			return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", e.name, o.Symbol, right.CanonicalName()))
+			return newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", e.name, o.Symbol, right.name()))
 		}
 		id := b.operators[i].fn
 		f := &b.functions[id]
@@ -47,6 +47,7 @@ func (b *EnvironmentBuilder) resolveGistOrdering(e *hostTypeEntry, g *hostGistEn
 		if o.Prepare == nil {
 			return newError(InvalidParameterValue, "GiST ordering requires prepare")
 		}
+		o.Right = right.name()
 		g.ordering = append(g.ordering, gistOrderEntry{o, id})
 	}
 	return nil
@@ -106,7 +107,7 @@ func (db *engine) ruleGistNearest(p *selectPlan, rels []scopeRel) {
 				if i == 0 && (o.Symbol != expr.cText || o.fn != expr.index) {
 					continue
 				}
-				if i == 1 && (o.Symbol != expr.hostOperator.commutator || !db.hostRegistry().functions[o.fn].argTypes[1].equal(expr.hostArgs[0])) {
+				if i == 1 && (o.Symbol != expr.hostOperator.commutator || o.Right != expr.hostOperator.left.name()) {
 					continue
 				}
 				p.phys.nearest = &gistNearestPlan{name: idx.Name, k: *p.phys.topK, probeArg: 1 - i, order: o.HostGistOrder}

@@ -1244,6 +1244,35 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 			return err
 		}
 	}
+	// A scalar or array probe uses the same interval test at leaves and branches.
+	hasBand := func(q jed.Value, lo, hi int64) bool {
+		if q.Kind() != jed.ValArray {
+			band := intArg(q)
+			return lo <= band && band <= hi
+		}
+		var a jed.ArrayVal
+		_ = q.Scan(&a)
+		for _, v := range a.Elements {
+			if !v.IsNull() {
+				if band := intArg(v); lo <= band && band <= hi {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	sig := []string{"band64", "i64[]"}
+	anyBand := jed.NewHostFunction("band_has", sig, "boolean", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		v, _ := args[0].HostInt()
+		band := bandOf(v)
+		return jed.BoolValue(hasBand(args[1], band, band)), nil
+	}).WithVolatility(jed.VolatilityImmutable).WithComponentID(componentOf("band_has", sig))
+	if err := b.RegisterFunction(anyBand); err != nil {
+		return err
+	}
+	if err := b.RegisterOperator(jed.NewHostOperator("~=", "band_has", "band64", "i64[]")); err != nil {
+		return err
+	}
 	// A NULL-accepting strategy and a volatile commuted call exercise probe eligibility.
 	orNull := jed.NewHostFunction("band_or_null", []string{"band64", "i64"}, "boolean",
 		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
@@ -1324,6 +1353,7 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 		// EXCLUDE … (b WITH =) take the opclass.
 		Operators: []jed.HostGistOperator{
 			{Symbol: "~=", Right: "i64"},
+			{Symbol: "~=", Right: "i64[]"},
 			{Symbol: "~", Right: "i64"},
 			{Symbol: "~~", Right: "i64"},
 			{Symbol: "~#", Right: "i64"},
@@ -1372,8 +1402,7 @@ func registerBand(b *jed.EnvironmentBuilder) error {
 				v, _ := q.HostInt()
 				return bandKey(bound[:8]) <= v && v <= bandKey(bound[8:])
 			}
-			band := intArg(q)
-			return bandOf(bandKey(bound[:8])) <= band && band <= bandOf(bandKey(bound[8:]))
+			return hasBand(q, bandOf(bandKey(bound[:8])), bandOf(bandKey(bound[8:])))
 		},
 	}); err != nil {
 		return err
@@ -1473,6 +1502,56 @@ func registerWordset(b *jed.EnvironmentBuilder) error {
 			return err
 		}
 	}
+	terms := func(q jed.Value) [][]byte {
+		var a jed.ArrayVal
+		_ = q.Scan(&a)
+		var out [][]byte
+		for _, v := range a.Elements {
+			if !v.IsNull() && v.String() != "" {
+				out = append(out, []byte(v.String()))
+			}
+		}
+		return out
+	}
+	for i, name := range []string{"wordset_any", "wordset_any_rev"} {
+		sig := []string{"wordset", "text[]"}
+		if i == 1 {
+			sig[0], sig[1] = sig[1], sig[0]
+		}
+		f := jed.NewHostFunction(name, sig, "boolean", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			words := wordsOf(args[i].HostBody())
+			for _, term := range terms(args[1-i]) {
+				if has(words, term) {
+					return jed.BoolValue(true), nil
+				}
+			}
+			return jed.BoolValue(false), nil
+		}).WithVolatility(jed.VolatilityImmutable).WithComponentID(componentOf(name, sig))
+		if err := b.RegisterFunction(f); err != nil {
+			return err
+		}
+	}
+	if err := b.RegisterOperator(jed.NewHostOperator("?|", "wordset_any", "wordset", "text[]")); err != nil {
+		return err
+	}
+	if err := b.RegisterOperator(jed.NewHostOperator("|?", "wordset_any_rev", "text[]", "wordset").WithCommutator("?|")); err != nil {
+		return err
+	}
+	sig := []string{"wordset"}
+	tokens := jed.NewHostFunction("wordset_words", sig, "text[]", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		words := wordsOf(args[0].HostBody())
+		out := make([]jed.Value, len(words))
+		for i, w := range words {
+			out[i] = jed.TextValue(string(w))
+		}
+		return jed.ArrayValue(out), nil
+	}).WithVolatility(jed.VolatilityImmutable).WithComponentID(componentOf("wordset_words", sig))
+	if err := b.RegisterFunction(tokens); err != nil {
+		return err
+	}
+	if err := b.RegisterOperator(jed.NewHostPrefixOperator("%%", "wordset_words", "wordset")); err != nil {
+		return err
+	}
 	return b.RegisterGinOpclass("wordset", &jed.HostGinOpclass{
 		Name: "wordset_ops",
 		Operators: []jed.HostGistOperator{
@@ -1480,9 +1559,13 @@ func registerWordset(b *jed.EnvironmentBuilder) error {
 			{Symbol: "&&", Right: "wordset"},
 			{Symbol: "&#", Right: "wordset"},
 			{Symbol: "&%", Right: "wordset"},
+			{Symbol: "?|", Right: "text[]"},
 		},
 		ExtractValue: wordsOf,
 		ExtractQuery: func(symbol string, q jed.Value) ([][]byte, jed.GinSearchMode) {
+			if symbol == "?|" {
+				return terms(q), jed.GinSearchAny
+			}
 			if symbol == "@>" {
 				return wordsOf(q.HostBody()), jed.GinSearchAll
 			}

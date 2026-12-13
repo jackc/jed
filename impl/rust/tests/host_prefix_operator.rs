@@ -66,7 +66,7 @@ fn host_prefix_operator_registration() {
         };
         assert_eq!(got, want, "{label}");
     }
-    let text = reg.hosts.sig_type("text").unwrap();
+    let text = reg.hosts.operator_slot("text").unwrap();
     let tilde = &reg.hosts.operators[reg.hosts.prefix_operator_index("~", &text).unwrap()];
     let bang = &reg.hosts.operators[reg.hosts.prefix_operator_index("!!", &text).unwrap()];
     assert_eq!(tilde.negator.as_deref(), Some("!!"));

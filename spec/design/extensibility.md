@@ -693,6 +693,18 @@ identity. A resolved `a && b` is the call node
 type-checked (§4.2 checked result), and recorded as a dependency (§7/§7.1/§8.1) exactly as the
 call is. The function stays callable by its own name too, as PostgreSQL's operator functions are.
 
+**Fixed arrays.** An environment operator binds a function whose argument and result
+slots each name a fixed scalar or array type (§4.2.6). Use the function's declared
+slots for both prefix and binary operators. An array of a known element type is
+concrete even when the implementation uses the generic function machinery to
+evaluate it. Compare the full type, including the element, with the usual array
+canonicalization (`T[][]` denotes `T[]`). Preserve the operator's role and symbol
+through coercion and evaluation. Existing reserved-operator precedence, duplicate
+checks and unknown-operand rules apply. A GIN or GiST strategy over a scalar key
+and an array probe requires that exact right-hand type after commutation and
+coercion. This does not grant a host operator class on the array itself.
+The function dependency representation (§8.0) and SQL `CREATE OPERATOR` are unchanged.
+
 The operator itself may declare PostgreSQL's operator-level planner facts
 ([builtin-registration.md §3.3 items 5, 6](builtin-registration.md)): a **commutator**, which lets
 an index bound serve `const OP col` as `col COM const`; a **negator**; and a **selectivity class**
@@ -1204,8 +1216,9 @@ result (`22023` otherwise): a family slot meets the kernel's contract when the c
 every member, the result rule when the contract's result admits every type the rule can give, and
 the call binds the kernel at its argument and result types
 ([builtin-registration.md](builtin-registration.md) §7 step 6c item 3). The six pseudo-type names are reserved: `RegisterType` under one
-is `42710`. A registered cast or a host operator binds a concrete function only (`42883` when only
-a generic one has the name).
+is `42710`. A registered cast still binds only a concrete scalar function. A host
+operator may also bind fixed array slots (§4.2.2). A family, a polymorphic slot
+or a result that depends on the call remains ineligible (`42883`).
 
 **Binding** extends the coercion pass of [arg-coercion.md](arg-coercion.md) §4: a generic function is
 a candidate beside the built-in rows and the concrete host functions, never matched in the exact

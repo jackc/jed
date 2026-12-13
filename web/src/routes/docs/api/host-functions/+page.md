@@ -440,8 +440,13 @@ generic overload both fit a call equally well, the one whose parameters more of 
 exactly wins. A generic function may back an index, a `CHECK`, a stored generated column or a domain
 check under the same rules as any other (below): the file records it by its parameter spellings
 (`family:integer`, `anyelement`, `i64[]`) and result rule, so a reopen matches it only against a
-function registered with the same ones, and each call still binds its types per row. It cannot bind
-an operator or cast, or be a lane kernel; an engine kernel takes family parameters only, as above.
+function registered with the same ones, and each call still binds its types per row.
+
+A [host operator](../host-types/) can bind a function whose arguments and result
+are all fixed scalar or array types. For example, `inet[]` fixes the element type
+at registration, while `anyarray` leaves it to the call. Casts and lane kernels
+require concrete scalar types. Engine kernels also accept family parameters as
+described above.
 
 <CodeTabs topic="host-generic-functions" />
 

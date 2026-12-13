@@ -37,7 +37,7 @@
 // has no such declaration.
 
 use crate::error::{EngineError, Result, SqlState};
-use crate::executor::HostContext;
+use crate::executor::{GenSlot, HostContext};
 use crate::host_aggregate::host_kind_conflict;
 use crate::host_type::{DeclaredType, HostTypeRegistry, SigType};
 use crate::types::ScalarType;
@@ -2737,36 +2737,36 @@ impl ExtensionRegistry {
                 format!("operator {symbol} cannot be overloaded"),
             ));
         }
-        let l = self.operand_sig(&o.left)?;
-        let r = self.operand_sig(&o.right)?;
-        if predicate && !l.is_host() && !r.is_host() {
+        let l = self.operand_slot(&o.left)?;
+        let r = self.operand_slot(&o.right)?;
+        let host_operand = |slot: &GenSlot| slot.concrete_scalar() && slot.sig.is_host();
+        if predicate && !host_operand(&l) && !host_operand(&r) {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
                 format!("operator {symbol} cannot be overloaded"),
             ));
         }
-        let sig = [l.clone(), r.clone()];
-        let Some(func) = self.operator_function(&o.function, &[&o.left, &o.right], &sig) else {
+        let Some(func) = self.operator_function(&o.function, &[l.clone(), r.clone()]) else {
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
                 format!(
                     "function {}({}, {}) does not exist",
                     o.function,
-                    l.canonical_name(),
-                    r.canonical_name()
+                    l.name(),
+                    r.name()
                 ),
             ));
         };
         if !self.seeding
             && (self.hosts.operator_index(symbol, &l, &r).is_some()
-                || crate::executor::builtin_operator_accepts(symbol, &l, &r))
+                || crate::executor::builtin_operator_accepts(Some(self), symbol, &l, &r))
         {
             return Err(EngineError::new(
                 SqlState::DuplicateFunction,
                 format!(
                     "operator {symbol}({}, {}) already exists",
-                    l.canonical_name(),
-                    r.canonical_name()
+                    l.name(),
+                    r.name()
                 ),
             ));
         }
@@ -2795,11 +2795,7 @@ impl ExtensionRegistry {
                 let Some(i) = self.hosts.operator_index(c, &r, &l) else {
                     return Err(EngineError::new(
                         SqlState::UndefinedFunction,
-                        format!(
-                            "operator does not exist: {} {c} {}",
-                            r.canonical_name(),
-                            l.canonical_name()
-                        ),
+                        format!("operator does not exist: {} {c} {}", r.name(), l.name()),
                     ));
                 };
                 if let Some(prior) = &self.hosts.operators[i].commutator {
@@ -2818,11 +2814,7 @@ impl ExtensionRegistry {
             let Some(i) = self.hosts.operator_index(n, &l, &r) else {
                 return Err(EngineError::new(
                     SqlState::UndefinedFunction,
-                    format!(
-                        "operator does not exist: {} {n} {}",
-                        l.canonical_name(),
-                        r.canonical_name()
-                    ),
+                    format!("operator does not exist: {} {n} {}", l.name(), r.name()),
                 ));
             };
             if !bool_result(self.hosts.operators[i].func) {
@@ -2842,7 +2834,6 @@ impl ExtensionRegistry {
             self.hosts.operators[i].negator = Some(symbol.to_string());
         }
         let component = self.operator_component();
-        let slots = self.operator_slots(&o.left, &o.right);
         self.hosts
             .push_operator(crate::host_type::HostOperatorEntry {
                 symbol: symbol.to_string(),
@@ -2857,36 +2848,33 @@ impl ExtensionRegistry {
                 component,
                 reserved: self.seeding,
                 closed,
-                slots,
             });
         Ok(())
     }
 
-    /// An operator registration's operand type named `name`: a registered type, or — only while
-    /// jed's own registrations seed — a polymorphic pseudo-type, as the placeholder (its function's
-    /// slot carries it).
-    fn operand_sig(&self, name: &str) -> Result<SigType> {
-        if self.seeding && crate::executor::is_polymorphic_type_name(name) {
-            return Ok(crate::executor::no_sig());
+    /// Only the reserved operators can declare polymorphic operands.
+    fn operand_slot(&self, name: &str) -> Result<GenSlot> {
+        if self.seeding {
+            return crate::executor::parse_host_slot(
+                &self.hosts,
+                &DeclaredType::Named(name.into()),
+            );
         }
-        self.hosts.sig_type(name)
+        self.hosts.operator_slot(name)
     }
 
-    /// The id of the scalar function an operator registration names: `name` taking exactly `sig`
-    /// (a concrete signature), or — while seeding — the function of `name` whose declared argument
-    /// types are spelled `names` (a polymorphic one).
-    fn operator_function(&self, name: &str, names: &[&str], sig: &[SigType]) -> Option<usize> {
-        let ids = self.functions_named(name);
-        if let Some(&id) = ids.iter().find(|&&id| {
+    /// Match the actual declared slots, including fixed containers. The scalar
+    /// signature alone represents every array argument with the same placeholder.
+    fn operator_function(&self, name: &str, slots: &[GenSlot]) -> Option<usize> {
+        self.functions_named(name).iter().copied().find(|&id| {
             let f = &self.functions[id];
-            f.scalar() && f.generic.is_none() && f.signature_matches(sig)
-        }) {
-            return Some(id);
-        }
-        if !self.seeding {
-            return None;
-        }
-        self.named_function(name, names)
+            if !f.scalar() || crate::executor::signature_slots(f).as_ref() != slots {
+                return false;
+            }
+            self.seeding || f.generic.as_ref().is_none_or(|g| {
+                matches!(&g.rule, crate::executor::GenResultRule::Fixed(sl) if sl.operator_type())
+            })
+        })
     }
 
     /// The id of the registry's scalar function `name` whose declared argument types are spelled
@@ -2910,18 +2898,6 @@ impl ExtensionRegistry {
             return 0;
         }
         self.hosts.note_component()
-    }
-
-    /// A reserved polymorphic operator's operand pseudo-types (`""` for a concrete operand).
-    fn operator_slots(&self, left: &str, right: &str) -> [&'static str; 2] {
-        let slot = |n: &str| {
-            if !self.seeding {
-                return "";
-            }
-            crate::executor::polymorphic_slot_kind(n)
-                .map_or("", crate::executor::polymorphic_slot_name)
-        };
-        [slot(left), slot(right)]
     }
 
     /// Register one of jed's operators while the reserved tier seeds (`RESERVED_OPERATOR_ROWS`):
@@ -2966,31 +2942,23 @@ impl ExtensionRegistry {
                 ),
             ));
         }
-        let r = self.operand_sig(&o.right)?;
-        let sig = [r.clone()];
-        let Some(func) = self.operator_function(&o.function, &[&o.right], &sig) else {
+        let r = self.operand_slot(&o.right)?;
+        let Some(func) = self.operator_function(&o.function, std::slice::from_ref(&r)) else {
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
-                format!(
-                    "function {}({}) does not exist",
-                    o.function,
-                    r.canonical_name()
-                ),
+                format!("function {}({}) does not exist", o.function, r.name()),
             ));
         };
         if !self.seeding
             && (self.hosts.prefix_operator_index(symbol, &r).is_some()
                 || crate::host_type::builtin_prefix_accepts(
                     symbol,
-                    &crate::executor::sig_resolved(self, &r),
+                    &crate::executor::slot_type(&self.hosts, &r),
                 ))
         {
             return Err(EngineError::new(
                 SqlState::DuplicateFunction,
-                format!(
-                    "operator {symbol}(NONE, {}) already exists",
-                    r.canonical_name()
-                ),
+                format!("operator {symbol}(NONE, {}) already exists", r.name()),
             ));
         }
         let invalid = |msg: String| EngineError::new(SqlState::InvalidFunctionDefinition, msg);
@@ -3017,7 +2985,7 @@ impl ExtensionRegistry {
             let Some(i) = self.hosts.prefix_operator_index(n, &r) else {
                 return Err(EngineError::new(
                     SqlState::UndefinedFunction,
-                    format!("operator does not exist: {n} {}", r.canonical_name()),
+                    format!("operator does not exist: {n} {}", r.name()),
                 ));
             };
             if !bool_result(self.hosts.operators[i].func) {
@@ -3034,11 +3002,10 @@ impl ExtensionRegistry {
             self.hosts.operators[i].negator = Some(symbol.to_string());
         }
         let component = self.operator_component();
-        let slots = self.operator_slots("", &o.right);
         self.hosts
             .push_operator(crate::host_type::HostOperatorEntry {
                 symbol: symbol.to_string(),
-                left: crate::executor::no_sig(),
+                left: GenSlot::exact(crate::executor::no_sig()),
                 right: r,
                 func,
                 commutator: None,
@@ -3049,7 +3016,6 @@ impl ExtensionRegistry {
                 component,
                 reserved: self.seeding,
                 closed: false,
-                slots,
             });
         Ok(())
     }

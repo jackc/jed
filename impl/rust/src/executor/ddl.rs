@@ -829,7 +829,7 @@ impl Engine {
             }
         }
         let g = e.gist_named(class_name);
-        if !g.is_some_and(|g| g.accelerates(operator, &sig)) {
+        if !g.is_some_and(|g| g.accelerates(operator, &GenSlot::exact(sig.clone()))) {
             let family = g.map(|g| g.name.as_str()).unwrap_or("");
             return Err(EngineError::new(
                 SqlState::WrongObjectType,
@@ -971,7 +971,7 @@ impl Engine {
         self.host_registry()
             .hosts
             .operators_for(symbol)
-            .find(|o| o.left == *sig && o.right == *sig)
+            .find(|o| o.left.sig == *sig && o.right.sig == *sig)
     }
 
     /// Collect the host-function dependencies of an exclusion's host operators

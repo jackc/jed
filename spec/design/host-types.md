@@ -946,6 +946,10 @@ ineligible for the columnar lanes' attempt, as a reconciling cast does.
 
 Built as decided in [extensibility.md §4.2.2](extensibility.md): `register_operator` binds an existing binary symbol to a registered host
 function of exactly that two-argument signature, for operand types the built-in operators reject.
+Both prefix and binary registrations can use the same fixed array slots as a
+named function, including its result. For example, `text[]` and `i64[]` select
+different overloads. Array rank and lower bounds belong to the value. A probe
+matches a GIN or GiST strategy by the declared operand type after coercion.
 The registration errors, symbol restrictions and resolution rule are as written there.
 The ranked overloads and restricted infix host predicates are shared data
 (`overloadable_operators` and `host_predicate_operators` in [../functions/catalog.toml](../functions/catalog.toml)).
@@ -1573,6 +1577,16 @@ See `query/host_gist_predicate_jed.test`.
 
 The test extension also registers `~` and `~~` as infix aliases of
 `band_has(band64, i64)` with the same GiST strategy as `~=` in `band_ops`.
+
+**Array operators** ([extensibility.md §4.2.2](extensibility.md)). The `layouts`
+fixture overloads `band_has` and `~=` with an `i64[]` right operand. A value
+matches any non-NULL band in the array. The GiST strategy admits a bound if
+any such band lies between its endpoint bands. The `wordset` GIN class adds
+`?| (wordset, text[])` via `wordset_any`, with commutator `|? (text[], wordset)`
+via `wordset_any_rev`. It searches for any nonempty, non-NULL word. The prefix
+`%% wordset` calls `wordset_words`, returning the nonempty words as `text[]` in
+input order, duplicates included. All four functions are strict and immutable.
+See `types/host_array_operators_jed.test` for the shared cases.
 
 The strict, immutable, nontrapping `band_distance(band64, band64)` function implements
 the self-commuting `<^>` operator. It returns the absolute difference after conversion

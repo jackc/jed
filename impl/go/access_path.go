@@ -2120,7 +2120,8 @@ func ginMatchOperand(filter *rExpr, colGlobal int, opclass ginOpclass, queryOK f
 	if g := opclass.host; g != nil {
 		// A host GIN opclass (builtin-registration.md §7 step 7e): `col SYM q` over an operator it
 		// lists, or `q SYM' col` for the commutator SYM' of one.
-		if filter.kind != reHostFunc || !filter.hostOp || len(filter.sargs) != 2 || len(filter.hostArgs) != 2 {
+		o := filter.hostOperator
+		if filter.kind != reHostFunc || !filter.hostOp || o == nil || len(filter.sargs) != 2 {
 			return 0, nil, false
 		}
 		// GIN skips NULL inputs and calls on rejected rows. Check the actual
@@ -2129,12 +2130,12 @@ func ginMatchOperand(filter *rExpr, colGlobal int, opclass ginOpclass, queryOK f
 			return 0, nil, false
 		}
 		if isColumn(filter.sargs[0], colGlobal) && queryOK(filter.sargs[1]) {
-			if i := g.opIndex(filter.cText, filter.hostArgs[1]); i >= 0 {
+			if i := g.opIndex(filter.cText, o.right); i >= 0 {
 				return ginHostBase + ginStrategy(i), filter.sargs[1], true
 			}
 		}
-		if o := filter.hostOperator; o != nil && o.commutator != "" && isColumn(filter.sargs[1], colGlobal) && queryOK(filter.sargs[0]) {
-			if i := g.opIndex(o.commutator, filter.hostArgs[0]); i >= 0 {
+		if o.commutator != "" && isColumn(filter.sargs[1], colGlobal) && queryOK(filter.sargs[0]) {
+			if i := g.opIndex(o.commutator, o.left); i >= 0 {
 				return ginHostBase + ginStrategy(i), filter.sargs[0], true
 			}
 		}
@@ -3834,7 +3835,7 @@ func (db *engine) gistBoundRows(scope *string, tableName string, gb *gistBoundPl
 				test := p.prepare(p.indexedArg, coerceSigRow(queries[i].hostArgs, inputs))
 				gq[i] = gistQuery{hostTest: test, any: test == nil}
 			} else {
-				query, _ := coerceSigArg(c.probe.right, qv)
+				query, _ := coerceSigArg(c.probe.right.sig, qv)
 				gq[i] = gistQuery{hostSym: c.probe.symbol, hostQ: query}
 			}
 			allAny = false

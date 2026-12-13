@@ -79,6 +79,7 @@ import {
   type CastContext,
   type HostCastEntry,
   type HostOperatorEntry,
+  type HostOperand,
   type HostSig,
   type HostTypeEntry,
   type HostLayout,
@@ -837,7 +838,7 @@ export class HostFuncEntry {
 
 // coerceSigArg converts v to declared type t as a host function's argument is converted — shared by
 // host functions and host aggregates (extensibility.md §4.2.3).
-export function coerceSigArg(t: HostSig, v: Value): Value {
+export function coerceSigArg(t: HostOperand, v: Value): Value {
   if (sigIsHost(t)) {
     if (t.preloaded()) {
       // A uuid or bytea argument (a preloaded type with no scalar member, builtin-registration.md

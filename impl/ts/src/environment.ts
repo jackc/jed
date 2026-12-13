@@ -193,6 +193,14 @@ function emptyContents(): Contents {
   };
 }
 
+// Registration tests the reserved operators on typed NULLs. Array casts must
+// see their element types, without exposing any host cast or operator.
+export function operatorProbeEnvironment(types: readonly HostTypeEntry[]): Environment {
+  const c = emptyContents();
+  c.hosts.types = types.filter((t) => !t.preloaded());
+  return new Environment(c);
+}
+
 function compareNames(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }

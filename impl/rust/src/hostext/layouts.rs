@@ -1535,6 +1535,14 @@ fn words_of(body: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+fn probe_words(q: &Value) -> impl Iterator<Item = &[u8]> {
+    let Value::Array(a) = q else { unreachable!() };
+    a.elements.iter().filter_map(|word| match word {
+        Value::Text(s) if !s.is_empty() => Some(s.as_bytes()),
+        _ => None,
+    })
+}
+
 /// `wordset` is a varbytes type whose value is a set of words, written comma-separated
 /// (`'red,blue'`), with a GIN operator class of its own (builtin-registration.md §7 step 7e):
 /// `a @> b` holds when every word of b is in a, `a && b` when they share a word, and `wordset_ops`
@@ -1595,6 +1603,48 @@ fn register_wordset(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             HostOperator::new(symbol, name, "wordset", "wordset").commutator(symbol),
         )?;
     }
+    // The same fixed arrays serve ordinary calls, both operator orders and GIN.
+    for (name, signature, index) in [
+        ("wordset_any", ["wordset", "text[]"], 0),
+        ("wordset_any_rev", ["text[]", "wordset"], 1),
+    ] {
+        b = b.register_function(
+            HostFunction::new(
+                name,
+                signature.to_vec(),
+                "boolean",
+                Box::new(move |_ctx, args| {
+                    let keys = words(&args[index]);
+                    Ok(Value::Bool(
+                        probe_words(&args[1 - index]).any(|p| keys.iter().any(|k| k == p)),
+                    ))
+                }),
+            )
+            .volatility(Volatility::Immutable)
+            .component_id(component_of(name, &signature)),
+        )?;
+    }
+    b = b.register_operator(HostOperator::new("?|", "wordset_any", "wordset", "text[]"))?;
+    b = b.register_operator(
+        HostOperator::new("|?", "wordset_any_rev", "text[]", "wordset").commutator("?|"),
+    )?;
+    b = b.register_function(
+        HostFunction::new(
+            "wordset_words",
+            vec!["wordset"],
+            "text[]",
+            Box::new(move |_ctx, args| {
+                let tokens = words(&args[0])
+                    .into_iter()
+                    .map(|w| Value::Text(String::from_utf8(w).expect("wordset text")))
+                    .collect();
+                Ok(Value::Array(crate::ArrayVal::one_dim(tokens)))
+            }),
+        )
+        .volatility(Volatility::Immutable)
+        .component_id(component_of("wordset_words", &["wordset"])),
+    )?;
+    b = b.register_operator(HostOperator::prefix("%%", "wordset_words", "wordset"))?;
     b.register_gin_opclass(
         "wordset",
         crate::HostGinOpclass {
@@ -1616,9 +1666,19 @@ fn register_wordset(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                     symbol: "&%".to_string(),
                     right: "wordset".to_string(),
                 },
+                crate::HostGistOperator {
+                    symbol: "?|".to_string(),
+                    right: "text[]".to_string(),
+                },
             ],
             extract_value: Some(std::sync::Arc::new(words_of)),
             extract_query: Some(std::sync::Arc::new(|symbol: &str, q: &Value| {
+                if symbol == "?|" {
+                    return (
+                        probe_words(q).map(<[u8]>::to_vec).collect(),
+                        crate::GinSearchMode::Any,
+                    );
+                }
                 let terms = words_of(q.host_body().unwrap_or_default());
                 if symbol == "@>" {
                     (terms, crate::GinSearchMode::All)
@@ -1644,6 +1704,15 @@ fn band_key(k: &[u8]) -> i64 {
     (u64::from_be_bytes(b) ^ (1 << 63)) as i64
 }
 
+fn band_in(lo: i64, hi: i64, q: &Value) -> bool {
+    let range = band_of(lo)..=band_of(hi);
+    let member = |v: &Value| matches!(v, Value::Int(n) if range.contains(n));
+    match q {
+        Value::Array(a) => a.elements.iter().any(member),
+        _ => member(q),
+    }
+}
+
 /// Register `band64`, an int64-class type (`#n`, as ord64) with a GiST operator class of its own
 /// (builtin-registration.md §7 step 7c), last: `v ~= q` holds when v lies in band q,
 /// `floor(v / 10) = q`, and `band_ops` bounds a subtree by the `[min, max]` of its values, whose
@@ -1660,19 +1729,21 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     );
     let h = band64.handle();
     b = b.register_type(band64)?;
-    b = b.register_function(
-        HostFunction::new(
-            "band_has",
-            vec!["band64", "i64"],
-            "boolean",
-            Box::new(|_ctx, args| {
-                let v = args[0].as_host_int().unwrap_or_default();
-                Ok(Value::Bool(band_of(v) == int_arg(&args[1])))
-            }),
-        )
-        .volatility(Volatility::Immutable)
-        .component_id(component_of("band_has", &["band64", "i64"])),
-    )?;
+    for rhs in ["i64", "i64[]"] {
+        b = b.register_function(
+            HostFunction::new(
+                "band_has",
+                vec!["band64", rhs],
+                "boolean",
+                Box::new(|_ctx, args| {
+                    let v = args[0].as_host_int().unwrap_or_default();
+                    Ok(Value::Bool(band_in(v, v, &args[1])))
+                }),
+            )
+            .volatility(Volatility::Immutable)
+            .component_id(component_of("band_has", &["band64", rhs])),
+        )?;
+    }
     b = b.register_function(
         HostFunction::new(
             "band64",
@@ -1692,6 +1763,7 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     for symbol in ["~=", "~", "~~"] {
         b = b.register_operator(HostOperator::new(symbol, "band_has", "band64", "i64"))?;
     }
+    b = b.register_operator(HostOperator::new("~=", "band_has", "band64", "i64[]"))?;
     // A NULL-accepting strategy and a volatile commuted call exercise probe eligibility.
     b = b.register_function(
         HostFunction::new(
@@ -1830,6 +1902,10 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                     right: "i64".to_string(),
                 },
                 crate::HostGistOperator {
+                    symbol: "~=".to_string(),
+                    right: "i64[]".to_string(),
+                },
+                crate::HostGistOperator {
                     symbol: "~".to_string(),
                     right: "i64".to_string(),
                 },
@@ -1860,8 +1936,7 @@ fn register_band(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                         let v = q.as_host_int().unwrap_or_default();
                         return band_key(&bound[..8]) <= v && v <= band_key(&bound[8..]);
                     }
-                    let band = int_arg(q);
-                    band_of(band_key(&bound[..8])) <= band && band <= band_of(band_key(&bound[8..]))
+                    band_in(band_key(&bound[..8]), band_key(&bound[8..]), q)
                 },
             )),
             component_id: String::new(),

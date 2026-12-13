@@ -1,6 +1,6 @@
 // inet-extension.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import { float64Value, type EnvironmentBuilder } from 'jed-ts/browser/worker';
+import { arrayValue, float64Value, type EnvironmentBuilder } from 'jed-ts/browser/worker';
 import { INET_COMPONENT_ID, registerInet } from 'jed-ts/hostext/inet';
 
 // This illustrative distance counts mismatched bytes in the encoded addresses.
@@ -29,6 +29,28 @@ export function configure(builder: EnvironmentBuilder): void {
       left: 'inet',
       right: 'inet',
       commutator: '~'
+    });
+    // Keep addresses in the gateway's family. The first byte identifies IPv4 or IPv6.
+    b.registerFunction({
+      name: 'gateway_peers',
+      argTypes: ['inet', 'inet[]'],
+      result: 'inet[]',
+      volatility: 'immutable',
+      kernel(_, [gateway, candidates]) {
+        if (gateway?.kind !== 'host' || !gateway.body || candidates?.kind !== 'array') {
+          throw new Error('expected an inet and an inet[]');
+        }
+        const family = gateway.body[0];
+        return arrayValue(
+          candidates.elements.filter((addr) => addr.kind === 'host' && addr.body?.[0] === family)
+        );
+      }
+    });
+    b.registerOperator({
+      symbol: '->',
+      function: 'gateway_peers',
+      left: 'inet',
+      right: 'inet[]'
     });
     b.registerFunction({
       name: 'gateway_distance',
@@ -112,6 +134,12 @@ export function configure(builder: EnvironmentBuilder): void {
 // // A clean report can still list indexes that the host could not check.
 // const report = await db.integrityCheck('main');
 // if (!report.ok || report.skipped.length) throw new Error(JSON.stringify(report));
+//
+// // The -> result is an inet[] so we can take the first matching address.
+// const row = await db.get(
+//   "SELECT host((gateway -> '{::1,NULL,10.1.0.1}'::inet[])[1]) AS peer FROM route WHERE id = 1"
+// );
+// console.log(row.peer); // 10.1.0.1
 //
 // // GiST checks the exact distance before returning the nearest gateway.
 // const nearest = await db.all("SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1");

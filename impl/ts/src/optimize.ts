@@ -48,7 +48,7 @@ import {
   selectLegacyScanCandidate,
 } from "./executor.ts";
 import { JOIN_DP_LIMIT } from "./estimator_constants.ts";
-import { BYTEA_HOST, layoutGistScalar, layoutInClass, sigEqual } from "./host_type.ts";
+import { BYTEA_HOST, layoutGistScalar, layoutInClass, sigName } from "./host_type.ts";
 import { hasEquality } from "./layout.ts";
 import { accessPredicate, pushedFilter, pushdownSafe, whereContradiction } from "./rewrite.ts";
 import type { Snapshot } from "./snapshot.ts";
@@ -1444,8 +1444,7 @@ function ruleGistNearest(plan: SelectPlan, rels: ScopeRel[], snap: Snapshot, eng
           if (order.symbol !== expr.name || order.fn !== expr.id) continue;
         } else {
           if (order.symbol !== expr.operator.commutator) continue;
-          const commuted = eng.hostRegistry()!.functionAt(order.fn);
-          if (!sigEqual(commuted.argTypes[1]!, expr.argTypes[0]!)) continue;
+          if (order.right !== sigName(expr.operator.left)) continue;
         }
         plan.phys.nearest = { name: idx.name, probeArg: 1 - i, prepare: order.prepare };
         plan.phys.topK = null;

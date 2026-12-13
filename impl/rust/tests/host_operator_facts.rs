@@ -16,8 +16,8 @@ fn entry<'a>(
     l: &str,
     r: &str,
 ) -> Option<&'a crate::host_type::HostOperatorEntry> {
-    let lt = reg.hosts.sig_type(l).unwrap();
-    let rt = reg.hosts.sig_type(r).unwrap();
+    let lt = reg.hosts.operator_slot(l).unwrap();
+    let rt = reg.hosts.operator_slot(r).unwrap();
     reg.hosts
         .operator_index(sym, &lt, &rt)
         .map(|i| &reg.hosts.operators[i])

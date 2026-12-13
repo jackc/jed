@@ -1739,6 +1739,20 @@ function registerBand(b: EnvironmentBuilder): void {
   for (const symbol of ["~=", "~", "~~"]) {
     b.registerOperator({ symbol, function: "band_has", left: "band64", right: "i64" });
   }
+  const hasBand = (q: Value, lo: bigint, hi: bigint): boolean =>
+    q.kind === "array" && q.elements.some((v) => v.kind === "int" && lo <= v.int && v.int <= hi);
+  b.registerFunction({
+    name: "band_has",
+    argTypes: ["band64", "i64[]"],
+    result: "bool",
+    kernel: (_ctx, args) => {
+      const band = bandOf(hostIntArg(args[0]!));
+      return boolValue(hasBand(args[1]!, band, band));
+    },
+    volatility: "immutable",
+    componentId: componentOf("band_has", ["band64", "i64[]"]),
+  });
+  b.registerOperator({ symbol: "~=", function: "band_has", left: "band64", right: "i64[]" });
   // A NULL-accepting strategy and a volatile commuted call exercise probe eligibility.
   b.registerFunction({
     name: "band_or_null",
@@ -1862,6 +1876,7 @@ function registerBand(b: EnvironmentBuilder): void {
     // EXCLUDE … (b WITH =) take the opclass.
     operators: [
       { symbol: "~=", right: "i64" },
+      { symbol: "~=", right: "i64[]" },
       { symbol: "~", right: "i64" },
       { symbol: "~~", right: "i64" },
       { symbol: "~#", right: "i64" },
@@ -1889,10 +1904,11 @@ function registerBand(b: EnvironmentBuilder): void {
         const v = hostIntArg(q);
         return bandKey(bound.subarray(0, 8)) <= v && v <= bandKey(bound.subarray(8));
       }
+      const lo = bandOf(bandKey(bound.subarray(0, 8)));
+      const hi = bandOf(bandKey(bound.subarray(8)));
+      if (q.kind === "array") return hasBand(q, lo, hi);
       const band = intArg(q);
-      return (
-        bandOf(bandKey(bound.subarray(0, 8))) <= band && band <= bandOf(bandKey(bound.subarray(8)))
-      );
+      return lo <= band && band <= hi;
     },
   });
   // A deliberately different encoding for the same column. Only leaves narrow the search.
@@ -1982,6 +1998,50 @@ function registerWordset(b: EnvironmentBuilder): void {
       commutator: symbol,
     });
   }
+  const terms = (q: Value): Uint8Array[] => {
+    const out: Uint8Array[] = [];
+    if (q.kind === "array") {
+      for (const v of q.elements) {
+        if (v.kind === "text" && v.text !== "") out.push(textInput(v.text));
+      }
+    }
+    return out;
+  };
+  for (const [symbol, name, reverse] of [
+    ["?|", "wordset_any", false],
+    ["|?", "wordset_any_rev", true],
+  ] as const) {
+    const left = reverse ? "text[]" : "wordset";
+    const right = reverse ? "wordset" : "text[]";
+    b.registerFunction({
+      name,
+      argTypes: [left, right],
+      result: "bool",
+      kernel: (_ctx, args) => {
+        const words = wordsOf(hostBody(args[reverse ? 1 : 0]!));
+        return boolValue(terms(args[reverse ? 0 : 1]!).some((w) => hasWord(words, w)));
+      },
+      volatility: "immutable",
+      componentId: componentOf(name, [left, right]),
+    });
+    b.registerOperator({
+      symbol,
+      function: name,
+      left,
+      right,
+      commutator: reverse ? "?|" : undefined,
+    });
+  }
+  b.registerFunction({
+    name: "wordset_words",
+    argTypes: ["wordset"],
+    result: "text[]",
+    kernel: (_ctx, args) =>
+      arrayValue(wordsOf(hostBody(args[0]!)).map((w) => textValue(textOutput(w)))),
+    volatility: "immutable",
+    componentId: componentOf("wordset_words", ["wordset"]),
+  });
+  b.registerOperator({ symbol: "%%", function: "wordset_words", right: "wordset", prefix: true });
   b.registerGinOpclass("wordset", {
     name: "wordset_ops",
     operators: [
@@ -1989,10 +2049,11 @@ function registerWordset(b: EnvironmentBuilder): void {
       { symbol: "&&", right: "wordset" },
       { symbol: "&#", right: "wordset" },
       { symbol: "&%", right: "wordset" },
+      { symbol: "?|", right: "text[]" },
     ],
     extractValue: wordsOf,
     extractQuery: (symbol, q) => ({
-      terms: wordsOf(hostBody(q)),
+      terms: symbol === "?|" ? terms(q) : wordsOf(hostBody(q)),
       mode: symbol === "@>" ? "all" : "any",
     }),
   });

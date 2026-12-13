@@ -108,7 +108,7 @@ impl Engine {
                     name: resolved.name,
                     k,
                     probe,
-                    slot: order.right.clone(),
+                    slot: order.right.sig.clone(),
                     prepare: order.prepare.clone(),
                 });
             }

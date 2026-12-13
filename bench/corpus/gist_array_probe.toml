@@ -1,0 +1,21 @@
+# One matching band and one absent band. The named call uses the same
+# kernel and forces a scan for comparison with the registered GiST strategy.
+warmup = 3
+samples = 11
+extension = "layouts"
+setup = [
+  "CREATE TABLE points (id i32 PRIMARY KEY, v band64)",
+  "INSERT INTO points SELECT i, band64(i * 10) FROM generate_series(1, 2000) AS s(i)",
+  "CREATE INDEX points_v ON points USING gist(v)",
+  "CREATE TABLE notes (id i32 PRIMARY KEY)"
+]
+probe = "SELECT id FROM points WHERE v ~= '{1000,5000}'::i64[]"
+fallback_probe = "SELECT id FROM points WHERE band_has(v, '{1000,5000}'::i64[])"
+unrelated = "INSERT INTO notes VALUES (7)"
+edit = "UPDATE points SET v = '#20010' WHERE id = 1000"
+check = "SELECT id FROM notes WHERE id = 7 AND (SELECT id FROM points WHERE v ~= '{2001}'::i64[]) = 1000 AND NOT EXISTS (SELECT 1 FROM points WHERE v ~= '{1000}'::i64[])"
+insert = "INSERT INTO points VALUES (2001, '#10000')"
+delete = "DELETE FROM points WHERE id = 1000"
+ordered_insert = "INSERT INTO points VALUES (2001, '#20010')"
+ordered_check = "SELECT id FROM points WHERE v ~= '{2001}'::i64[] AND (SELECT id FROM points WHERE v ~= '{2000}'::i64[]) = 2000"
+answer = "1000,7,2001,2001"

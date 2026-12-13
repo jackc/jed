@@ -49,6 +49,65 @@ function errCode(s: Session, sql: string, ...params: Value[]): string {
   return errOf(() => queryOutcome(s, sql, params)).code();
 }
 
+test("operator registration binds the function's fixed array slots", () => {
+  const b = Environment.builder();
+  b.registerFunction(fn("arr", ["i32[]"], "i32[]"));
+  b.registerFunction(fn("arr", ["text[]"], "text[]"));
+  const prefix = (right: string) =>
+    b.registerOperator({ symbol: "%%", function: "arr", right, prefix: true });
+  prefix("integer[][]");
+  prefix("text[]");
+  assert.equal(errOf(() => prefix("i32[]")).code(), "42723");
+  assert.equal(errOf(() => prefix("i64[]")).code(), "42883");
+  assert.equal(errOf(() => prefix("absent[]")).code(), "42704");
+  b.registerFunction(fn("poly", ["anyarray"], "anyarray"));
+  b.registerFunction(fn("derived", ["text[]"], "same_as_input"));
+  for (const name of ["poly", "derived"]) {
+    assert.equal(
+      errOf(() =>
+        b.registerOperator({ symbol: "!!", function: name, right: "text[]", prefix: true }),
+      ).code(),
+      "42883",
+    );
+  }
+  // PostgreSQL's unknown operand rule picks the same-type pair before a
+  // bare string would resolve to text. Both sides may be arrays.
+  for (const right of ["text", "text[]"]) {
+    b.registerFunction(fn("pick_right", ["text[]", right], right, (_ctx, args) => args[1]!));
+    b.registerOperator({ symbol: "##", function: "pick_right", left: "text[]", right });
+  }
+  const s = dbExt(b);
+  assert.equal(oneVal(s, "SELECT %% ARRAY[1,2]"), "{1,2}");
+  assert.equal(oneVal(s, "SELECT %% ARRAY['b','c']"), "{b,c}");
+  assert.equal(oneVal(s, "SELECT cardinality(ARRAY['a'] ## '{b,c}')"), "2");
+  assert.equal(oneVal(s, "SELECT ARRAY['a'] ## $1", arrayValue([textValue("c")])), "{c}");
+  assert.equal(oneVal(s, "SELECT ARRAY['a'] ## 'hello'::text"), "hello");
+});
+
+test("reserved array operators cannot be shadowed, including over registered elements", () => {
+  const b = Environment.builder();
+  b.registerType({
+    name: "meter",
+    class: "int64",
+    componentId: "test/meter",
+    input: (text: string) => BigInt(text),
+    output: (n: bigint) => String(n),
+  });
+  for (const [symbol, left, right] of [
+    ["&&", "integer[]", "i32[]"],
+    ["?|", "jsonb", "text[]"],
+    ["@>", "meter[]", "meter[]"],
+    ["||", "meter", "meter[]"],
+  ]) {
+    b.registerFunction(fn("reserved", [left, right], "boolean"));
+    assert.equal(
+      errOf(() => b.registerOperator({ symbol, function: "reserved", left, right })).code(),
+      "42723",
+      `${left} ${symbol} ${right}`,
+    );
+  }
+});
+
 // A signature the slots cannot decide, or a name no type or family spells, is rejected at
 // registration.
 test("generic signature registration errors", () => {

@@ -476,6 +476,17 @@ impl Environment {
         &self.0.functions
     }
 
+    /// The type catalog alone for probing a built-in operator at registration.
+    /// An array cast looks up its element in the snapshot's environment.
+    pub(crate) fn with_host_types(hosts: &crate::host_type::HostTypeRegistry) -> Self {
+        let mut b = Self::builder();
+        Arc::make_mut(&mut b.contents.functions)
+            .hosts
+            .types
+            .clone_from(&hosts.types);
+        b.build()
+    }
+
     /// The host scalar functions as their shared registry (a database's view of it with its
     /// function definitions is cached against this, executor/funcdef.rs).
     pub(crate) fn functions_arc(&self) -> &Arc<ExtensionRegistry> {

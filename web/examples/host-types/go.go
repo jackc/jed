@@ -39,6 +39,28 @@ func main() {
 		if err := b.RegisterOperator(family); err != nil {
 			return err
 		}
+		// Keep addresses in the gateway's family. The first byte identifies IPv4 or IPv6.
+		peers := jed.NewHostFunction("gateway_peers", []string{"inet", "inet[]"}, "inet[]",
+			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+				family := args[0].HostBody()[0]
+				var candidates jed.ArrayVal
+				if err := args[1].Scan(&candidates); err != nil {
+					return jed.Value{}, err
+				}
+				var matches []jed.Value
+				for _, addr := range candidates.Elements {
+					if !addr.IsNull() && addr.HostBody()[0] == family {
+						matches = append(matches, addr)
+					}
+				}
+				return jed.ArrayValue(matches), nil
+			}).WithVolatility(jed.VolatilityImmutable)
+		if err := b.RegisterFunction(peers); err != nil {
+			return err
+		}
+		if err := b.RegisterOperator(jed.NewHostOperator("->", "gateway_peers", "inet", "inet[]")); err != nil {
+			return err
+		}
 		distance := jed.NewHostFunction("gateway_distance", []string{"inet", "inet"}, "f64",
 			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 				a, q := args[0].HostBody(), args[1].HostBody()
@@ -114,9 +136,17 @@ func main() {
 		log.Fatalf("integrity check: %+v", report)
 	}
 
+	// The -> result is an inet[] so we can take the first matching address.
+	var peer string
+	sql := "SELECT host((gateway -> '{::1,NULL,10.1.0.1}'::inet[])[1]) AS peer FROM route WHERE id = 1"
+	if err := db.QueryRow(ctx, sql).Scan(&peer); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(peer) // 10.1.0.1
+
 	// GiST checks the exact distance before returning the nearest gateway.
 	var nearest int32
-	sql := "SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1"
+	sql = "SELECT id FROM route ORDER BY gateway <-> '10.1.0.1'::inet, id LIMIT 1"
 	if err := db.QueryRow(ctx, sql).Scan(&nearest); err != nil {
 		log.Fatal(err)
 	}

@@ -63,6 +63,7 @@ import type { Typmod } from "./resolve.ts";
 import type { JsonNode } from "./json.ts";
 import type { InputZone, ZoneRef } from "./timezone.ts";
 import type { HostFuncEntry } from "./extension.ts";
+import type { HostSlot } from "./host_signature.ts";
 import type { HostContext } from "./host_context.ts";
 import { builtinTier, type ReservedTier } from "./reserved_tier.ts";
 
@@ -1821,13 +1822,20 @@ export function placeholderEntry(
 // bytea: builtin-registration.md §3.6 item 5).
 export type HostSig = ScalarType | HostTypeEntry;
 
-export function sigIsHost(t: HostSig): t is HostTypeEntry {
+// Operators keep the full declared type. A fixed container's key is its function
+// slot's canonical spelling. Its values are already converted by the call binder.
+export type HostOperand = HostSig | `${string}[]`;
+export function arrayOperand(t: HostOperand): t is `${string}[]` {
+  return typeof t === "string" && t.endsWith("[]");
+}
+
+export function sigIsHost(t: HostOperand): t is HostTypeEntry {
   return typeof t !== "string";
 }
 
 // sigIsRegistered reports a host-registered type: a host signature type that is no built-in (a
 // scalarless built-in's entry answers as the built-in type it is).
-export function sigIsRegistered(t: HostSig): t is HostTypeEntry {
+export function sigIsRegistered(t: HostOperand): t is HostTypeEntry {
   return typeof t !== "string" && !t.preloaded();
 }
 
@@ -1840,7 +1848,7 @@ export function sigNodeScalar(t: HostSig): ScalarType | null {
   return null;
 }
 
-export function sigEqual(a: HostSig, b: HostSig): boolean {
+export function sigEqual(a: HostOperand, b: HostOperand): boolean {
   if (typeof a === "string" || typeof b === "string") return a === b;
   return a.name === b.name;
 }
@@ -1850,12 +1858,12 @@ export function sameSig(a: readonly HostSig[], b: readonly HostSig[]): boolean {
 }
 
 // sigName is the type's name for messages and EXPLAIN.
-export function sigName(t: HostSig): string {
+export function sigName(t: HostOperand): string {
   return typeof t === "string" ? t : t.name;
 }
 
 // hostGistOp is one (symbol, right type) pair a host opclass accelerates.
-export type HostGistOp = { symbol: string; right: HostSig };
+export type HostGistOp = { symbol: string; right: HostOperand };
 
 // The environment preserves function IDs when freezing, as for host casts and operators.
 // Only the prepare callbacks are retained. No host entry from a builder is captured.
@@ -1863,6 +1871,7 @@ type GistPredicateMap = ReadonlyMap<number, ReadonlyMap<number, HostGistPredicat
 
 type GistOrder = {
   readonly symbol: string;
+  readonly right: string;
   readonly fn: number;
   readonly prepare: HostGistOrder["prepare"];
 };
@@ -1907,12 +1916,12 @@ export class HostGistEntry {
   }
 
   // accelerates reports whether the opclass serves `col symbol right`.
-  accelerates(symbol: string, right: HostSig): boolean {
+  accelerates(symbol: string, right: HostOperand): boolean {
     return this.ops.some((op) => op.symbol === symbol && sigEqual(op.right, right));
   }
 
   // The declared operand type of the class's own equality, when listed.
-  equalType(): HostSig | undefined {
+  equalType(): HostOperand | undefined {
     return this.ops.find((op) => op.symbol === "=")?.right;
   }
 
@@ -1956,7 +1965,7 @@ export class HostGinEntry {
   }
 
   // opIndex is the position of (symbol, right) in the opclass's operator list, or -1.
-  opIndex(symbol: string, right: HostSig): number {
+  opIndex(symbol: string, right: HostOperand): number {
     return this.ops.findIndex((op) => op.symbol === symbol && sigEqual(op.right, right));
   }
 }
@@ -1998,8 +2007,8 @@ export type HostCastEntry = {
 // none, and its estimator selectivity class.
 export type HostOperatorEntry = {
   symbol: string;
-  left: HostSig;
-  right: HostSig;
+  left: HostOperand;
+  right: HostOperand;
   fn: number;
   commutator: string;
   negator: string;
@@ -2998,8 +3007,8 @@ const NONE_LEFT = "" as ScalarType;
 
 // builtinPrefixAccepts reports whether a built-in prefix operator accepts an operand of type t:
 // unary minus over the numeric families and interval, the only built-in prefix operator.
-export function builtinPrefixAccepts(symbol: string, t: HostSig): boolean {
-  if (symbol !== "-" || typeof t !== "string") return false;
+export function builtinPrefixAccepts(symbol: string, t: HostOperand): boolean {
+  if (symbol !== "-" || typeof t !== "string" || arrayOperand(t)) return false;
   return isInteger(t) || isDecimal(t) || isFloat(t) || isInterval(t);
 }
 
@@ -3020,30 +3029,44 @@ export type HostRegistration = {
   reserved?: ReservedTier;
 };
 
-// builtinOperatorAcceptsHook runs the built-in resolution of a binary symbol over two typed NULLs of
-// built-in types (set by host_resolve.ts, which owns the resolver).
-let builtinOperatorAcceptsHook:
-  | ((symbol: string, left: HostSig, right: HostSig) => boolean)
-  | null = null;
+// The resolver owns container signatures and the probe of the built-in
+// operator set. Avoid importing it while the preloaded types initialize.
+type OperatorHooks = {
+  accepts(
+    symbol: string,
+    left: HostOperand,
+    right: HostOperand,
+    types: readonly HostTypeEntry[],
+  ): boolean;
+  operand(types: readonly HostTypeEntry[], name: string): HostOperand;
+  slotName(slot: HostSlot): string;
+};
+let operatorHooks: OperatorHooks;
 
-export function setBuiltinOperatorAcceptsHook(
-  f: (symbol: string, left: HostSig, right: HostSig) => boolean,
-): void {
-  builtinOperatorAcceptsHook = f;
+export function setOperatorHooks(hooks: OperatorHooks): void {
+  operatorHooks = hooks;
 }
 
 // builtinOperatorAccepts reports whether the built-in resolution of symbol accepts operands of types
 // left and right (extensibility.md §4.2.2: a registration it would always shadow is 42723).
-export function builtinOperatorAccepts(symbol: string, left: HostSig, right: HostSig): boolean {
-  if (sigIsRegistered(left) || sigIsRegistered(right)) {
+export function builtinOperatorAccepts(
+  symbol: string,
+  left: HostOperand,
+  right: HostOperand,
+  types: readonly HostTypeEntry[] = [],
+): boolean {
+  if (
+    !arrayOperand(left) &&
+    !arrayOperand(right) &&
+    (sigIsRegistered(left) || sigIsRegistered(right))
+  ) {
     // The built-ins accept a host operand only in `||` beside text (host-types.md §3).
     if (symbol !== "||") return false;
     const other = sigIsRegistered(left) ? right : left;
     return !sigIsHost(other) && (other === "text" || other === "bpchar");
   }
-  if (builtinOperatorAcceptsHook === null) return false;
   try {
-    return builtinOperatorAcceptsHook(symbol, left, right);
+    return operatorHooks.accepts(symbol, left, right, types);
   } catch {
     return false;
   }
@@ -3701,7 +3724,7 @@ export function registerHostGistOpclass(
   }
   const ops: HostGistOp[] = [];
   for (const o of op.operators ?? []) {
-    const right = sigType(reg.types, o.right);
+    const right = operandSig(reg, o.right);
     if (o.symbol === "=") {
       // The type's own equality (D8, not an overload): listed over (type, type), on a type that has
       // one (builtin-registration.md §7 step 7d).
@@ -3751,7 +3774,7 @@ function resolveGistOrdering(
 ): GistOrder[] {
   const result: GistOrder[] = [];
   for (const o of ordering) {
-    const right = sigType(reg.types, o.right);
+    const right = operandSig(reg, o.right);
     const op = reg.operators[hostOperatorIndex(reg, o.symbol, type, right)];
     if (op === undefined || op.reserved) {
       throw engineError(
@@ -3781,7 +3804,7 @@ function resolveGistOrdering(
     if (typeof o.prepare !== "function") {
       throw engineError("invalid_parameter_value", "GiST ordering requires prepare");
     }
-    result.push({ symbol: op.symbol, fn: op.fn, prepare: o.prepare });
+    result.push({ symbol: op.symbol, right: sigName(right), fn: op.fn, prepare: o.prepare });
   }
   return result;
 }
@@ -3890,7 +3913,7 @@ export function registerHostGinOpclass(
   }
   const ops: HostGistOp[] = [];
   for (const o of op.operators ?? []) {
-    const right = sigType(reg.types, o.right);
+    const right = operandSig(reg, o.right);
     const found = reg.operators.some(
       (ho) => ho.symbol === o.symbol && ho.left === e && sigEqual(ho.right, right),
     );
@@ -3922,7 +3945,7 @@ export function hostGistClass(cls: LayoutClass | undefined): boolean {
 
 // A host function as registration needs it: its name, argument types and result.
 // ekernel is set (non-null) on a function naming an engine kernel (HostFuncEntry.ekernel); slots on
-// a generic one (HostFuncEntry.slots, extensibility.md §4.2.6), which no cast or operator binds.
+// a generic one (HostFuncEntry.slots, extensibility.md §4.2.6), which no registered cast binds.
 type FnSig = {
   name: string;
   argTypes: readonly HostSig[];
@@ -3933,7 +3956,7 @@ type FnSig = {
   scalar?: () => boolean;
 };
 
-// concreteFn reports a function a cast or operator may bind: a scalar one (neither set-returning nor
+// concreteFn reports a function a cast may bind: a scalar one (neither set-returning nor
 // a window function) of concrete scalar types.
 function concreteFn(f: FnSig): boolean {
   return (f.slots ?? null) === null && (f.scalar === undefined || f.scalar());
@@ -4055,7 +4078,7 @@ export function registerHostCast<F extends FnSig>(
 // `overloadable_operators`). The two restricted infix predicates require a host type (D8).
 export function registerHostOperator(
   reg: HostRegistration,
-  functions: readonly FnSig[],
+  functions: readonly HostFuncEntry[],
   overloadable: readonly string[],
   lexing: OperatorLexing,
   o: HostOperatorSpec,
@@ -4091,7 +4114,7 @@ export function registerHostOperator(
   }
   if (
     !seeding &&
-    (hostOperatorIndex(reg, symbol, l, r) >= 0 || builtinOperatorAccepts(symbol, l, r))
+    (hostOperatorIndex(reg, symbol, l, r) >= 0 || builtinOperatorAccepts(symbol, l, r, reg.types))
   ) {
     throw engineError(
       "duplicate_function",
@@ -4192,7 +4215,7 @@ export function registerHostOperator(
 // the same operand) and a selectivity class need a boolean result, as for a binary operator.
 function registerHostPrefixOperator(
   reg: HostRegistration,
-  functions: readonly FnSig[],
+  functions: readonly HostFuncEntry[],
   lexing: OperatorLexing,
   o: HostOperatorSpec,
   seeding: boolean,
@@ -4280,41 +4303,51 @@ function registerHostPrefixOperator(
 // operandSig is an operator registration's operand type named name: a registered type, or — only
 // while jed's own registrations seed — a polymorphic pseudo-type, as NONE_LEFT (its function's slot
 // carries it).
-function operandSig(reg: HostRegistration, name: string, seeding: boolean): HostSig {
+function operandSig(reg: HostRegistration, name: string, seeding = false): HostOperand {
   if (seeding && POLYMORPHIC_TYPE_NAMES.includes(name)) return NONE_LEFT;
-  return sigType(reg.types, name);
+  return operatorHooks.operand(reg.types, name);
 }
 
 // operatorFunction is the index of the scalar function an operator registration names: name taking
 // exactly sigs (a concrete signature), or — while seeding — the function of name whose declared
 // argument types are spelled names (a polymorphic one included); -1 when none.
 function operatorFunction(
-  functions: readonly FnSig[],
+  functions: readonly HostFuncEntry[],
   name: string,
   names: readonly string[],
-  sigs: readonly HostSig[],
+  sigs: readonly HostOperand[],
   seeding: boolean,
 ): number {
-  const fn = functions.findIndex(
-    (f) => f.name === name && concreteFn(f) && sameSig(f.argTypes, sigs),
+  // Fixed array slots go through the same declared signature lookup as scalars.
+  // Only the reserved tier can name a polymorphic function.
+  const id = namedFunction(
+    functions,
+    name,
+    sigs.map((s, i) => (s === NONE_LEFT ? names[i]! : sigName(s))),
   );
-  if (fn >= 0 || !seeding) return fn;
-  return namedFunction(functions, name, names);
+  if (id < 0 || seeding) return id;
+  const r = functions[id]!.rule;
+  return r === null ||
+    (r.kind === "fixed" &&
+      r.fixed.kind === "exact" &&
+      (r.fixed.ctype === null || r.fixed.ctype.kind === "array"))
+    ? id
+    : -1;
 }
 
 // namedFunction is the index of the scalar function of name whose declared argument types are
 // spelled names — a polymorphic slot by its pseudo-type, any other by its type's name — or -1.
 export function namedFunction(
-  functions: readonly FnSig[],
+  functions: readonly HostFuncEntry[],
   name: string,
   names: readonly string[],
 ): number {
   return functions.findIndex((f) => {
     if (f.name !== name || f.argTypes.length !== names.length) return false;
-    if (f.scalar !== undefined && !f.scalar()) return false;
+    if (!f.scalar()) return false;
     for (let i = 0; i < names.length; i++) {
-      const sl = f.slots?.[i] as { kind: string; sig: HostSig } | undefined;
-      const n = sl === undefined || sl.kind === "exact" ? sigName(f.argTypes[i]!) : sl.kind;
+      const sl = f.slots?.[i];
+      const n = sl === undefined ? sigName(f.argTypes[i]!) : operatorHooks.slotName(sl);
       if (n !== names[i]) return false;
     }
     return true;
@@ -4342,8 +4375,8 @@ function markReservedOperator(
 export function hostOperatorIndex(
   reg: HostRegistration,
   symbol: string,
-  left: HostSig,
-  right: HostSig,
+  left: HostOperand,
+  right: HostOperand,
   prefix = false,
 ): number {
   return reg.operators.findIndex(
@@ -4356,7 +4389,9 @@ export function hostOperatorIndex(
 }
 
 // remapSig re-points a host signature type through an entry map (freezing / thawing a registry).
-export function remapSig(t: HostSig, remap: Map<HostTypeEntry, HostTypeEntry>): HostSig {
+export function remapSig(t: HostSig, remap: Map<HostTypeEntry, HostTypeEntry>): HostSig;
+export function remapSig(t: HostOperand, remap: Map<HostTypeEntry, HostTypeEntry>): HostOperand;
+export function remapSig(t: HostOperand, remap: Map<HostTypeEntry, HostTypeEntry>): HostOperand {
   if (typeof t === "string") return t;
   return remap.get(t) ?? t;
 }

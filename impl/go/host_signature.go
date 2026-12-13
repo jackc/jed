@@ -331,13 +331,32 @@ func remapSlot(sl hostSlot, sig func(hostSigType) hostSigType) hostSlot {
 	return sl
 }
 
+// slotOfResolved is the exact signature slot of a known expression type.
+func slotOfResolved(t resolvedType) hostSlot {
+	if sig, ok := sigOfResolved(t); ok {
+		return hostSlot{kind: slotExact, sig: sig}
+	}
+	return hostSlot{kind: slotExact, ctype: &t}
+}
+
+// equal compares fixed types by their full identity, including array elements.
+func (sl hostSlot) equal(other hostSlot) bool {
+	if sl.ctype != nil || other.ctype != nil {
+		return sl.ctype != nil && other.ctype != nil && resolvedTypeEqual(*sl.ctype, *other.ctype)
+	}
+	if sl.concreteScalar() && other.concreteScalar() {
+		return sl.sig.equal(other.sig)
+	}
+	return sl.name() == other.name()
+}
+
 // sameSlots reports two generic signatures equal slot by slot (the duplicate-signature check).
 func sameSlots(a, b []hostSlot) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if a[i].name() != b[i].name() {
+		if !a[i].equal(b[i]) {
 			return false
 		}
 	}

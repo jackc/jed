@@ -52,7 +52,7 @@ func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bo
 		for i, t := range fn.argTypes {
 			args[i] = t.resolved()
 		}
-		return genericHostCallNode(reg, id, label, rargs, fn.argTypes, args, result)
+		return genericHostCallNode(reg, id, label, rargs, fn.argTypes, args, result, op)
 	}
 	node := &rExpr{
 		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: fn.result.scalar, hostOp: op, hostArgs: fn.argTypes,
@@ -68,13 +68,13 @@ func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bo
 // one call: argSigs are the per-call types its arguments convert to, argTypes the types its kernel
 // receives them as (HostContext.ArgType), and result the type its rule decided, which the kernel's
 // result is checked against.
-func genericHostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, argSigs []hostSigType, argTypes []resolvedType, result resolvedType) (*rExpr, resolvedType) {
+func genericHostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, argSigs []hostSigType, argTypes []resolvedType, result resolvedType, op bool) (*rExpr, resolvedType) {
 	fn := reg.function(id)
 	if fn.ekernel != nil {
 		// A generic function naming an engine kernel (family slots, builtin-registration.md §7 step
 		// 6c item 3) is the built-in node running the kernel at the call's types.
 		sig, _ := sigOfResolved(result)
-		return engineKernelNode(fn, id, label, rargs, argTypes, sig, false), result
+		return engineKernelNode(fn, id, label, rargs, argTypes, sig, op), result
 	}
 	scalar := scalarNone
 	if sig, ok := sigOfResolved(result); ok && sig.host == nil {
@@ -82,9 +82,12 @@ func genericHostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr
 	}
 	res := result
 	node := &rExpr{
-		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: scalar, hostArgs: argSigs, hostRes: &res,
+		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: scalar, hostOp: op, hostArgs: argSigs, hostRes: &res,
 		hostVolatile: fn.volatility == VolatilityVolatile, trap: hostTrapClass(fn), hostCost: fn.cost,
 		hostInfo: callInfoOf(argTypes, result), hostFn: fn,
+	}
+	if op {
+		node.hostOperator = reg.operatorOf(label, id)
 	}
 	return node, result
 }
@@ -129,7 +132,7 @@ func noteHostCall(params *paramTypes, reg *hostRegistry, id int) {
 func hostCastNode(reg *hostRegistry, c *hostCastEntry, arg *rExpr) *rExpr {
 	if c.dstRT != nil {
 		fn := reg.function(c.fn)
-		n, _ := genericHostCallNode(reg, c.fn, fn.name, []*rExpr{arg}, fn.argTypes, []resolvedType{*c.srcRT}, *c.dstRT)
+		n, _ := genericHostCallNode(reg, c.fn, fn.name, []*rExpr{arg}, fn.argTypes, []resolvedType{*c.srcRT}, *c.dstRT, false)
 		n.hostCast = true
 		return n
 	}
@@ -395,31 +398,22 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 	// first assumed to have the other operand's type, and an exact match on that wins before any
 	// implicit coercion is considered — PostgreSQL's exact-match step (host-types.md §6.2).
 	literals := bareStringLiterals(fc.Args)
-	for i := 0; i < 2; i++ {
-		lit := literals != nil && literals[i]
-		if !lit && tys[i].kind != rtNull {
-			continue
+	unknown := func(i int) bool { return (literals != nil && literals[i]) || tys[i].kind == rtNull }
+	sameType := false
+	if unknown(0) != unknown(1) {
+		known := tys[0]
+		if unknown(0) {
+			known = tys[1]
 		}
-		known, ok := sigOfResolved(tys[1-i])
-		if !ok || (literals != nil && literals[1-i]) || tys[1-i].kind == rtNull {
-			continue
-		}
-		for _, id := range ids {
-			if !sameSig(reg.function(id).argTypes, []hostSigType{known, known}) {
-				continue
+		slot := slotOfResolved(known)
+		// Restrict normal call binding to the exact pair. It adopts the
+		// unknown as a scalar or an array, including a parameter.
+		for j, o := range ops {
+			if o.left.equal(slot) && o.right.equal(slot) {
+				forms = forms[j : j+1]
+				sameType = true
+				break
 			}
-			t, err := adoptHostSlot(s, *fc.Args[i], lit, known, &rargs[i], ag, params)
-			if err != nil {
-				return nil, resolvedType{}, false, err
-			}
-			tys[i] = t
-			noteHostCall(params, reg, id)
-			noteViewCall(s, params, reg, id, sym, true)
-			if err := coerceDomainArgs(s, reg.function(id), rargs, params); err != nil {
-				return nil, resolvedType{}, false, err
-			}
-			r, rt := hostCallNode(reg, id, sym, rargs, true)
-			return r, rt, true, completeHostCall(s, params, r, fc.Args)
 		}
 	}
 	if r, t, ok, err := resolveCoercedCallWith(s, fc, forms, true, rargs, tys, ag, params); err != nil || ok {
@@ -428,7 +422,9 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 	if literals != nil {
 		r, t, ok, err := resolveHostLiteralCall(s, fc, forms, rargs, tys, literals, true, ag, params)
 		// The unknown-argument pass: no cost to rank (operatorUnknownPass).
-		params.operatorCost = operatorUnknownPass
+		if !sameType {
+			params.operatorCost = operatorUnknownPass
+		}
 		return r, t, ok, err
 	}
 	return nil, resolvedType{}, false, nil
@@ -943,30 +939,27 @@ func overloadableOperator(op binaryOp) bool {
 // builtinOperatorAccepts reports whether the built-in resolution of op accepts operands of types
 // left and right (extensibility.md §4.2.2: a registration it would always shadow is 42723). It runs
 // the built-in resolution over two typed NULLs.
-func builtinOperatorAccepts(op binaryOp, left, right hostSigType) bool {
+func builtinOperatorAccepts(op binaryOp, left, right hostSlot) bool {
 	if op == opGeneric {
-		return false // no built-in operator uses a generic symbol
+		return false
 	}
-	if left.isHost() || right.isHost() {
-		// The built-ins accept a host operand only in `||` beside text (host-types.md §3).
-		if op != opConcat {
-			return false
+	typed := func(t hostSlot) exprNode {
+		return exprNode{Kind: exprCast, Cast: &castExpr{Inner: exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalNull}}, TypeName: t.name()}}
+	}
+	// Make the registered type names available to the casts, without any
+	// host functions, operators or implicit casts influencing the answer.
+	env := NewEnvironment()
+	for _, sl := range []hostSlot{left, right} {
+		t := slotType(sl)
+		if t.kind == rtArray {
+			t = *t.elem
 		}
-		other := left
-		if left.isHost() {
-			other = right
+		if isHostRegistered(t) {
+			env.hosts.typesByName[t.host.name] = t.host
 		}
-		return !other.isHost() && other.scalar.IsTextLike()
 	}
-	// A preloaded type (bytea, uuid) is named by its own name: its sig holds no scalar.
-	typed := func(t hostSigType) exprNode {
-		return exprNode{Kind: exprCast, Cast: &castExpr{Inner: exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalNull}}, TypeName: t.CanonicalName()}}
-	}
-	b := &binaryExpr{Op: op, Lhs: typed(left), Rhs: typed(right)}
-	// Resolve against an empty database: the operands name built-in types only (a host type
-	// returned above), so no catalog object can change the answer, but resolution reads the
-	// catalog (types, enums) and needs one to read.
-	_, _, err := resolveBuiltinBinary(emptyScope(newEngine()), b, nil, &paramTypes{})
+	expr := &binaryExpr{Op: op, Lhs: typed(left), Rhs: typed(right)}
+	_, _, err := resolveBuiltinBinary(emptyScope(newEngineIn(env)), expr, nil, &paramTypes{})
 	return err == nil
 }
 
@@ -1667,7 +1660,7 @@ func gistRangeOperandSafe(e *rExpr) bool {
 // and indexed argument. The plan stores the strategy and recovers its operands on execution.
 type hostGistProbe struct {
 	symbol    string
-	right     hostSigType
+	right     hostSlot
 	predicate *hostGistPredicate
 }
 
@@ -1741,14 +1734,15 @@ func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry, siblings colum
 			return nil, hostGistProbe{}, false
 		}
 		if key.matches(filter.lhs) && queryOK(filter.rhs) {
-			return filter.rhs, hostGistProbe{symbol: "=", right: right}, true
+			return filter.rhs, hostGistProbe{symbol: "=", right: hostSlot{sig: right}}, true
 		}
 		if key.matches(filter.rhs) && queryOK(filter.lhs) {
-			return filter.lhs, hostGistProbe{symbol: "=", right: right}, true
+			return filter.lhs, hostGistProbe{symbol: "=", right: hostSlot{sig: right}}, true
 		}
 		return nil, hostGistProbe{}, false
 	}
-	if filter.kind != reHostFunc || !filter.hostOp || len(filter.sargs) != 2 || len(filter.hostArgs) != 2 {
+	o := filter.hostOperator
+	if filter.kind != reHostFunc || !filter.hostOp || o == nil || len(filter.sargs) != 2 {
 		return nil, hostGistProbe{}, false
 	}
 	// GiST skips NULL keys and probes, and can skip calls on rejected rows.
@@ -1757,14 +1751,14 @@ func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry, siblings colum
 		return nil, hostGistProbe{}, false
 	}
 	if key.matches(filter.sargs[0]) && queryOK(filter.sargs[1]) &&
-		g.accelerates(filter.cText, filter.hostArgs[1]) {
-		return filter.sargs[1], hostGistProbe{symbol: filter.cText, right: filter.hostArgs[1]}, true
+		g.accelerates(filter.cText, o.right) {
+		return filter.sargs[1], hostGistProbe{symbol: filter.cText, right: o.right}, true
 	}
 	// The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the opclass is
 	// asked for it with Q's type as its right operand.
-	if o := filter.hostOperator; o != nil && o.commutator != "" && key.matches(filter.sargs[1]) &&
-		queryOK(filter.sargs[0]) && g.accelerates(o.commutator, filter.hostArgs[0]) {
-		return filter.sargs[0], hostGistProbe{symbol: o.commutator, right: filter.hostArgs[0]}, true
+	if o.commutator != "" && key.matches(filter.sargs[1]) &&
+		queryOK(filter.sargs[0]) && g.accelerates(o.commutator, o.left) {
+		return filter.sargs[0], hostGistProbe{symbol: o.commutator, right: o.left}, true
 	}
 	return nil, hostGistProbe{}, false
 }

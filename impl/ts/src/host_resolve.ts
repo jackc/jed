@@ -14,7 +14,7 @@ import {
   type Table,
 } from "./catalog.ts";
 import { Meter } from "./cost.ts";
-import { Environment } from "./environment.ts";
+import { Environment, operatorProbeEnvironment } from "./environment.ts";
 import { EngineError, atPosition, engineError } from "./errors.ts";
 import { evalRangeCtor, exprLocation, resolveTypeAndTypmod } from "./eval_ops.ts";
 import { applyFloatConv, evalExpr } from "./eval.ts";
@@ -56,7 +56,9 @@ import {
   parseTypeInputIn,
   preloadedNamed,
   sameSig,
-  setBuiltinOperatorAcceptsHook,
+  type HostOperand,
+  arrayOperand,
+  setOperatorHooks,
   sigEqual,
   sigIsHost,
   sigNodeScalar,
@@ -84,7 +86,7 @@ import { COSTS } from "./costs.ts";
 import { NEG_INFINITY, POS_INFINITY } from "./timestamp.ts";
 import { constArgValue, prepareHostCall } from "./host_prepare.ts";
 import { callInfoOf } from "./host_typeinfo.ts";
-import { genericResult, NO_SIG } from "./host_signature.ts";
+import { parseHostSlot, genericResult, NO_SIG, slotName } from "./host_signature.ts";
 import { coerceDomainArgs, funcKey, funcTypeSpelling } from "./funcdef.ts";
 import { defTypeOf, operKey } from "./opdef.ts";
 import {
@@ -181,6 +183,11 @@ export function sigOfResolved(t: ResolvedType): HostSig | null {
     default:
       return resolvedToScalar(t);
   }
+}
+
+// The canonical operand key of an operator includes an array's element type.
+export function operandOfResolved(t: ResolvedType): HostOperand | null {
+  return t.kind === "array" ? `${rtName(t.elem)}[]` : sigOfResolved(t);
 }
 
 // sigResolved is a signature type as a resolved expression type.
@@ -695,27 +702,14 @@ function resolveHostOperatorCall(
   // first assumed to have the other operand's type, and an exact match on that wins before any
   // implicit coercion is considered — PostgreSQL's exact-match step (host-types.md §6.2).
   const literals = bareStringLiterals(args);
-  for (let i = 0; i < 2; i++) {
-    const lit = literals !== null && literals[i]!;
-    if (!lit && tys[i]!.kind !== "null") continue;
-    const known = sigOfResolved(tys[1 - i]!);
-    if (known === null || literals?.[1 - i] || tys[1 - i]!.kind === "null") {
-      continue;
-    }
-    for (const id of ids) {
-      if (!sameSig(reg.functionAt(id).argTypes, [known, known])) continue;
-      const r = adoptHostSlot(scope, args[i]!, lit, known, rargs[i]!, ag, params);
-      rargs[i] = r.node;
-      tys[i] = r.type;
-      noteHostCall(params, reg, id);
-      noteViewCall(scope, params, reg, id, sym, true);
-      coerceDomainArgs(scope, reg.functionAt(id), rargs, params);
-      const call = hostCallNode(reg, id, sym, rargs, true);
-      completeHostCall(scope, params, call.node, args);
-      return call;
-    }
-  }
-  const forms = operatorForms(reg, ops);
+  const unknown = (i: number) => literals?.[i] === true || tys[i]!.kind === "null";
+  const known = unknown(0) !== unknown(1) ? operandOfResolved(tys[unknown(0) ? 1 : 0]!) : null;
+  // Let ordinary call binding adopt the unknown at the exact scalar or array type.
+  const pair =
+    known === null
+      ? undefined
+      : ops.find((o) => sigEqual(o.left, known) && sigEqual(o.right, known));
+  const forms = operatorForms(reg, pair === undefined ? ops : [pair]);
   const coerced = resolveCoercedHostCall(scope, sym, forms, true, args, rargs, tys, ag, params);
   if (coerced !== null) return coerced;
   if (literals !== null) {
@@ -732,7 +726,7 @@ function resolveHostOperatorCall(
       params,
     );
     // The unknown-argument pass: no cost to rank (OPERATOR_UNKNOWN_PASS).
-    params.operatorCost = OPERATOR_UNKNOWN_PASS;
+    params.operatorCost = pair === undefined ? OPERATOR_UNKNOWN_PASS : 0;
     return r;
   }
   return null;
@@ -1396,25 +1390,40 @@ let probeEngine: Engine | null = null;
 // builtinOperatorAccepts (registered with host_type.ts) runs the built-in resolution of a symbol
 // over two typed NULLs of built-in types (extensibility.md §4.2.2: a registration it would always
 // shadow is 42723).
-setBuiltinOperatorAcceptsHook((symbol: string, left: HostSig, right: HostSig): boolean => {
-  const op = OVERLOADABLE_BINARY_OPS.find((o) => binaryOpSymbol(o) === symbol);
-  if (op === undefined) return false;
-  probeEngine ??= new Engine(new Environment());
-  const scope = new Scope([], probeEngine, null, true);
-  // A built-in with no scalar member (uuid, bytea) is named by its own name.
-  const typed = (st: HostSig): Expr => ({
-    kind: "cast",
-    inner: { kind: "literal", literal: { kind: "null" } },
-    typeName: sigName(st),
-    typeMod: null,
-  });
-  const ag: AggCtx = { collecting: false, groupKeys: [], specs: [] };
-  try {
-    resolveBuiltinBinary(scope, op, typed(left), typed(right), ag, new ParamTypes());
-    return true;
-  } catch {
-    return false;
-  }
+setOperatorHooks({
+  slotName,
+  operand(types, name) {
+    const slot = parseHostSlot(types, name);
+    if (slot.kind === "exact") {
+      if (slot.ctype === null) return slot.sig;
+      if (slot.ctype.kind === "array") return `${rtName(slot.ctype.elem)}[]`;
+    }
+    throw engineError("undefined_object", `type ${JSON.stringify(name)} does not exist`);
+  },
+  accepts(symbol, left, right, types) {
+    const op = OVERLOADABLE_BINARY_OPS.find((o) => binaryOpSymbol(o) === symbol);
+    if (op === undefined) return false;
+    probeEngine ??= new Engine(new Environment());
+    const engine =
+      arrayOperand(left) || arrayOperand(right)
+        ? new Engine(operatorProbeEnvironment(types))
+        : probeEngine;
+    const scope = new Scope([], engine, null, true);
+    // A built-in with no scalar member (uuid, bytea) is named by its own name.
+    const typed = (st: HostOperand): Expr => ({
+      kind: "cast",
+      inner: { kind: "literal", literal: { kind: "null" } },
+      typeName: sigName(st),
+      typeMod: null,
+    });
+    const ag: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+    try {
+      resolveBuiltinBinary(scope, op, typed(left), typed(right), ag, new ParamTypes());
+      return true;
+    } catch {
+      return false;
+    }
+  },
 });
 
 // ---- casts -----------------------------------------------------------------------------------
@@ -2527,7 +2536,7 @@ function gistRangeOperandSafe(e: RExpr): boolean {
 
 // The plan retains the strategy and resolved signature, never an evaluated probe.
 export type HostGistProbe =
-  | { symbol: string; type: HostSig }
+  | { symbol: string; type: HostOperand }
   | { id: number; prepare: HostGistPredicate["prepare"]; indexedArg: number; types: HostSig[] };
 
 export function sameHostGistProbe(a: HostGistProbe, b: HostGistProbe): boolean {
@@ -2606,24 +2615,23 @@ export function gistHostMatch(
     filter.strict &&
     !filter.volatile &&
     filter.args.length === 2 &&
-    filter.argTypes.length === 2
+    filter.operator !== null
   ) {
     const a = filter.args[0]!;
     const b = filter.args[1]!;
-    if (keyMatches(key, a) && queryOK(b) && g.accelerates(filter.name, filter.argTypes[1]!)) {
-      return { query: b, probe: { symbol: filter.name, type: filter.argTypes[1]! } };
+    const o = filter.operator;
+    if (keyMatches(key, a) && queryOK(b) && g.accelerates(filter.name, o.right)) {
+      return { query: b, probe: { symbol: filter.name, type: o.right } };
     }
     // The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the opclass is
     // asked for it with Q's type as its right operand.
-    const o = filter.operator;
     if (
-      o !== null &&
       o.commutator !== "" &&
       keyMatches(key, b) &&
       queryOK(a) &&
-      g.accelerates(o.commutator, filter.argTypes[0]!)
+      g.accelerates(o.commutator, o.left)
     ) {
-      return { query: a, probe: { symbol: o.commutator, type: filter.argTypes[0]! } };
+      return { query: a, probe: { symbol: o.commutator, type: o.left } };
     }
   }
   return null;

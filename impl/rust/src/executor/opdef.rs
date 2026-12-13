@@ -418,6 +418,15 @@ impl DefType {
     fn sig_or_none(&self) -> SigType {
         self.sig().unwrap_or_else(no_sig)
     }
+
+    /// A domain or table row must not match an environment operator on
+    /// its underlying value type.
+    fn operator_slot(&self) -> GenSlot {
+        if self.b.domain.is_some() || self.b.table.is_some() {
+            return GenSlot::exact(no_sig());
+        }
+        self.b.slot()
+    }
 }
 
 /// Whether two definition types are the same type: a pseudo-type by its spelling, a concrete type
@@ -699,9 +708,8 @@ impl Snapshot {
 // ---- binding into the database's registry view ------------------------------------------------------
 
 /// The index in `ops` of the binary (or, with `prefix`, prefix) operator `symbol` over (`left`,
-/// `right`): a database's operator by its types' spellings, a preloaded one by signature types
-/// (which a database type, an array or a domain never matches). `left` is ignored for a prefix
-/// operator.
+/// `right`): a database's operator by its types' spellings, a preloaded one by its declared
+/// slots. `left` is ignored for a prefix operator.
 pub(crate) fn operator_index(
     ops: &[HostOperatorEntry],
     symbol: &str,
@@ -709,8 +717,8 @@ pub(crate) fn operator_index(
     right: &DefType,
     prefix: bool,
 ) -> Option<usize> {
-    let ls = left.and_then(DefType::sig);
-    let rs = right.sig();
+    let ls = left.map(DefType::operator_slot);
+    let rs = right.operator_slot();
     ops.iter().position(|o| {
         if o.symbol != symbol || o.prefix != prefix {
             return false;
@@ -718,10 +726,7 @@ pub(crate) fn operator_index(
         if let Some(d) = &o.def {
             return (prefix || left.is_some_and(|l| d.left == l.sp)) && d.right == right.sp;
         }
-        match &rs {
-            Some(rs) => (prefix || ls.as_ref().is_some_and(|ls| o.left == *ls)) && o.right == *rs,
-            None => false,
-        }
+        (prefix || ls.as_ref() == Some(&o.left)) && o.right == rs
     })
 }
 
@@ -954,8 +959,10 @@ impl Snapshot {
             }
             ops.push(HostOperatorEntry {
                 symbol: d.name.clone(),
-                left: left.as_ref().map_or_else(no_sig, DefType::sig_or_none),
-                right: right.sig_or_none(),
+                left: left
+                    .as_ref()
+                    .map_or_else(|| GenSlot::exact(no_sig()), DefType::operator_slot),
+                right: right.operator_slot(),
                 func,
                 commutator: None,
                 negator: None,
@@ -965,7 +972,6 @@ impl Snapshot {
                 component: 0,
                 reserved: false,
                 closed: false,
-                slots: ["", ""],
             });
             types.push((left, right));
         }

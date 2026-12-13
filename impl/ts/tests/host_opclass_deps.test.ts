@@ -386,7 +386,36 @@ test("GiST distance ordering validates the exact overload and prepares the conve
     state("22023"),
   );
   assert.throws(() => add(order, order), state("22023"));
-  add(order);
+  // Commuted probes must pick the callback of the declared array element type.
+  const prepared: string[] = [];
+  const arrayOrder = (right: string): HostGistOrder => {
+    for (const [i, argTypes] of [
+      ["band", right],
+      [right, "band"],
+    ].entries()) {
+      b.registerFunction({
+        ...distance,
+        argTypes,
+        kernel: (_ctx, args) => float64Value(Number(intOf(args[i]!))),
+      });
+      b.registerOperator({
+        symbol: "<->",
+        function: distance.name,
+        left: argTypes[0]!,
+        right: argTypes[1]!,
+        commutator: i === 1 ? "<->" : undefined,
+      });
+    }
+    return {
+      symbol: "<->",
+      right,
+      prepare: () => {
+        prepared.push(right);
+        return () => NaN;
+      },
+    };
+  };
+  add(order, arrayOrder("text[]"), arrayOrder("i64[]"));
   const env = b.build().toBuilder().build();
   const path = createFile("distance_gist.jed", env, [
     "CREATE TABLE b (id i64 PRIMARY KEY, v band)",
@@ -398,6 +427,8 @@ test("GiST distance ordering validates the exact overload and prepares the conve
     assert.deepEqual(ints(db, "SELECT id FROM b ORDER BY v <-> 9::f32 LIMIT 2"), [9n, 8n]);
     assert.deepEqual(ints(db, "SELECT id FROM b ORDER BY v <-> NULL::f64 LIMIT 1"), [1n]);
     assert.deepEqual(probes, [9]);
+    assert.deepEqual(ints(db, "SELECT id FROM b ORDER BY '{3}'::i64[] <-> v LIMIT 1"), [1n]);
+    assert.deepEqual(prepared, ["i64[]"]);
   } finally {
     db.close();
   }

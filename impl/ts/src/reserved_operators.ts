@@ -28,11 +28,11 @@ import {
   resolvedTypeEqual,
 } from "./executor.ts";
 import { type HostFuncEntry, newHostFunction } from "./extension.ts";
-import { reservedOf, sigOfResolved, sigResolved } from "./host_resolve.ts";
+import { operandOfResolved, reservedOf, sigOfResolved, sigResolved } from "./host_resolve.ts";
 import {
   type HostOperatorEntry,
   type HostRegistration,
-  type HostSig,
+  type HostOperand,
   namedFunction,
   registerHostOperator,
   sigEqual,
@@ -204,8 +204,8 @@ export function matchBinaryOperator(
     const asWritten = resolvedTypeEqual(ch.at[0]!, lt) && resolvedTypeEqual(ch.at[1]!, rt);
     if (
       !asWritten &&
-      (!resolvedTypeEqual(ch.at[0]!, sigResolved(ch.op.left)) ||
-        !resolvedTypeEqual(ch.at[1]!, sigResolved(ch.op.right)))
+      (!resolvedTypeEqual(ch.at[0]!, declaredType(ch.fn, 0)) ||
+        !resolvedTypeEqual(ch.at[1]!, declaredType(ch.fn, 1)))
     ) {
       return ch; // an answer the memo cannot restate: not memoized
     }
@@ -241,6 +241,15 @@ function memoSig(ty: ResolvedType): string | null {
   return s.preloaded() ? s.name : null;
 }
 
+// The function's declared slots carry the concrete operand types.
+function declaredType(fn: HostFuncEntry, i: number): ResolvedType {
+  return fn.slots?.[i]?.ctype ?? sigResolved(fn.argTypes[i]!);
+}
+
+function declaredOperands(fn: HostFuncEntry): ResolvedType[] {
+  return [declaredType(fn, 0), declaredType(fn, 1)];
+}
+
 // memoChoice restates memoized answer m over the operands lt and rt.
 function memoChoice(
   t: ReservedTier,
@@ -251,7 +260,7 @@ function memoChoice(
   if (m.match === "none") return null;
   if (m.match === "ambiguous") return AMBIGUOUS_OPERATOR;
   const o = t.ops![m.id]!;
-  const at = m.asWritten ? [lt, rt] : [sigResolved(o.left), sigResolved(o.right)];
+  const at = m.asWritten ? [lt, rt] : declaredOperands(t.opFns![o.fn]!);
   return choiceOf(t, m.id, at, m.cost);
 }
 
@@ -307,7 +316,7 @@ export function matchBinaryOperatorUncached(
   if (found < 0) return null;
   if (tied) return AMBIGUOUS_OPERATOR;
   const o = ops[found]!;
-  return choiceOf(t, found, [sigResolved(o.left), sigResolved(o.right)], best);
+  return choiceOf(t, found, declaredOperands(t.opFns![o.fn]!), best);
 }
 
 // operandsExactly is the types operator o runs operands of types a and b at when it takes them as
@@ -318,9 +327,9 @@ function operandsExactly(
   b: ResolvedType,
 ): ResolvedType[] | null {
   if (o.slots === undefined) {
-    const as = sigOfResolved(a);
+    const as = operandOfResolved(a);
     if (as === null || !sigEqual(as, o.left)) return null;
-    const bs = sigOfResolved(b);
+    const bs = operandOfResolved(b);
     if (bs === null || !sigEqual(bs, o.right)) return null;
     return [a, b];
   }
@@ -339,9 +348,9 @@ function operandsExactly(
 // implicit cast (arg-coercion.md §3): the cost doubled, plus one when the operand is taken as
 // written; an unknown operand ("null") reaches any type at no cost. -1 when no implicit cast reaches
 // it.
-function operandCoercion(ty: ResolvedType, to: HostSig): number {
+function operandCoercion(ty: ResolvedType, to: HostOperand): number {
   if (ty.kind === "null") return 0;
-  const own = sigOfResolved(ty);
+  const own = operandOfResolved(ty);
   if (own === null) return -1;
   if (sigEqual(own, to)) return 1;
   if (sigIsRegistered(own) || sigIsRegistered(to)) return -1;
@@ -356,7 +365,7 @@ export function prefixOperatorFor(
   symbol: string,
   ty: ResolvedType,
 ): OperatorChoice | null {
-  const own = sigOfResolved(ty);
+  const own = operandOfResolved(ty);
   if (own === null) return null;
   for (const id of operatorsSpelled(t, symbol)) {
     const o = t.ops![id]!;
@@ -427,7 +436,7 @@ export function bindReservedOperator(
     result = sigNodeScalar(fn.result);
     type = sigResolved(fn.result);
   } else if (fn.rule !== null && fn.rule.kind === "fixed") {
-    type = sigResolved(fn.rule.fixed.sig);
+    type = fn.rule.fixed.ctype ?? sigResolved(fn.rule.fixed.sig);
   }
   return { node: bindOperator(ch.rk, rl, rr, result, elem, null, null), type };
 }

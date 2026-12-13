@@ -107,20 +107,17 @@ impl ReservedOperators {
             let kernel = f
                 .ekernel
                 .expect("a reserved operator's function names a kernel");
-            let resolved = |t: &SigType, slot: &str| {
-                if slot.is_empty() {
-                    builtin_sig_resolved(t)
+            let resolved = |slot: &GenSlot| {
+                if slot.concrete_scalar() {
+                    builtin_sig_resolved(&slot.sig)
                 } else {
                     ResolvedType::Null
                 }
             };
             let at = if o.prefix {
-                [ResolvedType::Null, resolved(&o.right, o.slots[1])]
+                [ResolvedType::Null, resolved(&o.right)]
             } else {
-                [
-                    resolved(&o.left, o.slots[0]),
-                    resolved(&o.right, o.slots[1]),
-                ]
+                [resolved(&o.left), resolved(&o.right)]
             };
             let result = match &f.generic {
                 None => Some(builtin_sig_resolved(&f.result)),
@@ -302,10 +299,10 @@ impl ReservedOperators {
             if o.prefix || !o.concrete() {
                 continue;
             }
-            let Some((c1, e1)) = operand_coercion(lt, &o.left) else {
+            let Some((c1, e1)) = operand_coercion(lt, &o.left.sig) else {
                 continue;
             };
-            let Some((c2, e2)) = operand_coercion(rt, &o.right) else {
+            let Some((c2, e2)) = operand_coercion(rt, &o.right.sig) else {
                 continue;
             };
             let (cost, exact) = (c1 + c2, e1 + e2);
@@ -340,9 +337,12 @@ fn operands_exactly(
 ) -> Option<[ResolvedType; 2]> {
     if o.concrete() {
         let (sa, sb) = (sig_of_resolved(a)?, sig_of_resolved(b)?);
-        return (sa == o.left && sb == o.right).then(|| [a.clone(), b.clone()]);
+        return (sa == o.left.sig && sb == o.right.sig).then(|| [a.clone(), b.clone()]);
     }
-    if o.slots == ["anyrange", "anyrange"] && matches!(a, ResolvedType::Range(_)) && a == b {
+    if o.polymorphic_slots() == ["anyrange", "anyrange"]
+        && matches!(a, ResolvedType::Range(_))
+        && a == b
+    {
         return Some([a.clone(), b.clone()]);
     }
     None
@@ -406,7 +406,7 @@ impl ReservedTier {
             .copied()
             .find(|&id| {
                 let o = &regs.ops[id];
-                o.prefix && o.right == own
+                o.prefix && o.right.sig == own
             })
             .map(|id| OperatorChoice {
                 id,
@@ -430,7 +430,7 @@ impl ReservedTier {
             .and_then(|(_, ids)| {
                 ids.iter()
                     .copied()
-                    .find(|&id| !regs.ops[id].prefix && regs.ops[id].slots == slots)
+                    .find(|&id| !regs.ops[id].prefix && regs.ops[id].polymorphic_slots() == slots)
             })
             .map(|id| OperatorChoice {
                 id,
@@ -454,7 +454,7 @@ impl ReservedTier {
             if o.prefix || o.concrete() {
                 return None;
             }
-            match_poly(&o.slots, tys).map(|elem| {
+            match_poly(&o.polymorphic_slots(), tys).map(|elem| {
                 (
                     OperatorChoice {
                         id,

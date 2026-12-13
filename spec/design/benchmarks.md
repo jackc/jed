@@ -50,6 +50,15 @@ from 0.620 to 0.183 in Go, 0.615 to 0.143 in Rust and 3.399 to 0.707 in
 TypeScript. The baseline was `d2ba131fb`, which scanned the table. Both runs
 used three warmups and eleven samples and checked the same result and mutations.
 
+Use `JED_GIST_WORKLOAD=bench/corpus/gist_array_probe.toml` for an `i64[]`
+probe on the `layouts` extension's GiST index over 2,000 `band64` rows.
+One of two bands matches one row. Set `JED_GIST_FALLBACK=1` to call the
+same function by name and scan the table. On 2026-12-13, median reopen plus
+lookup in milliseconds (scan → indexed operator) was Go 0.350 → 0.204,
+Rust 0.377 → 0.200 and TypeScript 0.910 → 0.686. Both runs used the same
+build with three warmups and eleven samples. The driver checks matching
+answers and identical database images across cores after mutations.
+
 Set `JED_GIST_WORKLOAD=bench/corpus/gist_cast_probe.toml` to measure resolution
 of fourteen nested casts to i64 in the projection of a one-row lookup with
 the `layouts` extension loaded. Reopening forces a fresh plan. On 2026-12-12,
