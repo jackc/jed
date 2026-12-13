@@ -2,7 +2,7 @@ namespace Jed;
 
 internal static class JsonSql
 {
-    internal static Resolved Resolve(Expression expression)
+    internal static Resolved Resolve(Expression expression, TypeSpec? column = null)
     {
         var spec = expression.Json!; var name = expression.Text;
         if (expression.Op == "is_json")
@@ -12,7 +12,7 @@ internal static class JsonSql
             return new("is_json", SqlType.Boolean, default, [predicateInput], Json: spec);
         }
         var query = name is "json_value" or "json_query" or "json_exists";
-        var target = SqlTypes.ParseSpec(spec.Returning ?? (name == "json_exists" ? "boolean" : name == "json_query" ? "jsonb" : name == "json" ? "json" : "text"));
+        var target = column ?? SqlTypes.ParseSpec(spec.Returning ?? (name == "json_exists" ? "boolean" : name == "json_query" ? "jsonb" : name == "json" ? "json" : "text"));
         if (name == "json_query" && target.Type.Kind is not (SqlKind.Json or SqlKind.Jsonb)) throw Errors.Unsupported("JSON_QUERY non-JSON return type");
         if (name == "json" && target.Type.Kind is not (SqlKind.Json or SqlKind.Jsonb)) throw Errors.Type("invalid JSON return type");
         if (name == "json_serialize" && target.Type.Kind is not (SqlKind.Text or SqlKind.Bytea)) throw Errors.Type("invalid JSON serialization type");
@@ -71,7 +71,7 @@ internal static class JsonSql
         var outcome = Execute(expression, args, meter);
         return outcome.DefaultIndex < 0 ? outcome.Value : DefaultValue(await Jed.Evaluate.ExprAsync(expression.Args[outcome.DefaultIndex], meter, row: row).ConfigureAwait(false), expression, meter);
     }
-    private readonly record struct Outcome(SqlValue Value, int DefaultIndex = -1);
+    private readonly record struct Outcome(SqlValue Value, int DefaultIndex = -1, bool Fallback = false);
     private static Outcome Execute(Resolved expression, SqlValue[] args, Meter meter)
     {
         var spec = expression.Json!; var name = expression.Text;
@@ -107,10 +107,26 @@ internal static class JsonSql
         }
         return Query(expression, document, args[1].AsJsonpath(), bindings.ToArray(), args.Length - 2, meter);
     }
-    internal static SqlValue Column(Resolved expression, SqlJsonNode document, SqlJsonPath path, JsonPathBinding[] bindings, int baseCount, Meter meter)
+    internal static SqlValue Column(Resolved expression, TypeSpec target, SqlJsonNode document, SqlJsonPath path, JsonPathBinding[] bindings, int baseCount, Meter meter)
     {
         var outcome = Query(expression, document, path, bindings, baseCount, meter, false);
-        return outcome.DefaultIndex < 0 ? outcome.Value : DefaultValue(Jed.Evaluate.Expr(expression.Args[outcome.DefaultIndex], meter), expression, meter);
+        SqlValue Convert(SqlValue value) => expression.Text == "json_exists" && target.Type != SqlType.Boolean
+            ? value.IsNull ? SqlValue.Null(target.Type) : SqlValue.Integer(value.AsBoolean() ? 1 : 0, target.Type) : value;
+        // json-table.md §3: a conversion failure can take ON ERROR once. A
+        // failing behavior value itself is a type error, with no further retry.
+        if (!outcome.Fallback)
+        {
+            var item = Convert(outcome.Value);
+            try { target.Plan?.Apply(item, meter); return item; }
+            catch (SqlException error) when (error.SqlState is SqlStates.CheckViolation or SqlStates.NotNullViolation)
+            { outcome = Behavior(expression, true, error); }
+        }
+        var result = Convert(outcome.DefaultIndex < 0 ? outcome.Value
+            : DefaultValue(Jed.Evaluate.Expr(expression.Args[outcome.DefaultIndex], meter), expression, meter));
+        try { target.Plan?.Apply(result, meter); }
+        catch (SqlException error) when (error.SqlState is SqlStates.CheckViolation or SqlStates.NotNullViolation)
+        { throw Errors.Type("could not coerce JSON behavior expression: " + error.Message); }
+        return result;
     }
     private static Outcome Query(Resolved expression, SqlJsonNode document, SqlJsonPath path, JsonPathBinding[] bindings, int baseCount, Meter meter, bool chargeItems = true)
     {
@@ -126,7 +142,7 @@ internal static class JsonSql
                 var result = expression.Type == SqlType.Json ? SqlValue.Json(wrapped.ToString()) : wrapped;
                 Jed.Evaluate.Growth(expression.Args.Take(spec.MainCount(name)).ToArray(), result, meter); return new(result);
             }
-            if (items.Count == 0) return Behavior(expression, false, new("22035", "no SQL/JSON item"));
+            if (items.Count == 0) return Behavior(expression, false, new("22035", "no SQL/JSON item")) with { Fallback = true };
             if (items.Count != 1) throw new SqlException("22034", "more than one SQL/JSON item");
             var node = items[0];
             if (name == "json_query") return new(expression.Type == SqlType.Json ? SqlValue.Json(node.ToString()) : SqlValue.Jsonb(node));
@@ -134,7 +150,7 @@ internal static class JsonSql
             try { return new(Jed.Resolve.ApplyModifier(JsonRecord.Convert(node, expression.Type, meter.Temporal), expression.Target!)); }
             catch (SqlException error) when (error.SqlState is not ("22007" or "22008") && error.SqlState.StartsWith("22", StringComparison.Ordinal)) { throw new SqlException("2203A", error.Message); }
         }
-        catch (SqlException error) when (error.SqlState != "22035" && error.SqlState.StartsWith("22", StringComparison.Ordinal)) { return Behavior(expression, true, error); }
+        catch (SqlException error) when (error.SqlState != "22035" && error.SqlState.StartsWith("22", StringComparison.Ordinal)) { return Behavior(expression, true, error) with { Fallback = true }; }
     }
     private static Outcome Behavior(Resolved expression, bool error, SqlException cause)
     {

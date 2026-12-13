@@ -41,7 +41,7 @@ struct SQLCorpusFile {
         "names", "types", "cost", "params", "seed", "clock", "clock_advance", "timezone", "set",
         "max_cost", "lifetime_max_cost", "max_sql_length", "max_scalar_bytes", "max_query_memory_bytes",
         "max_storage_bytes", "max_temp_storage_bytes", "work_mem", "default_privileges", "grant", "revoke",
-        "allow_ddl", "allow_temp_ddl",
+        "allow_ddl", "allow_temp_ddl", "allow_host_kernels",
     ]
     static let fileDirectives: Set<String> = ["requires", "load-collation", "load-timezone", "fixture", "skip", "format", "attach", "load-extension"]
     static let actions: Set<String> = ["upgrade-collations"]
@@ -444,6 +444,7 @@ final class SQLCorpusRunner {
         options.maxTemporaryStorageBytes = try Self.integer("max_temp_storage_bytes", in: directives) ?? 0
         options.workMemoryBytes = try Self.integer("work_mem", in: directives) ?? accounting.workMemory ?? options.workMemoryBytes
         if let value = Self.last("default_privileges", in: directives) { options.defaultPrivileges = try Self.privileges(value) }
+        if let value = try Self.boolean("allow_host_kernels", in: directives) { options.allowHostKernels = value }
         if let value = try Self.boolean("allow_ddl", in: directives) { options.allowDDL = value }
         options.allowTemporaryDDL = try Self.boolean("allow_temp_ddl", in: directives)
         session.settings.options = options

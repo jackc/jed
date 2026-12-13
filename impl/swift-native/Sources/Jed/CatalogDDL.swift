@@ -6,6 +6,7 @@ internal enum CatalogDDL {
         do {
             let command: String
             switch statement {
+            case .definition(let action): command = action.command
             case .createType: command = "CREATE TYPE"
             case .alterType: command = "ALTER TYPE"
             case .createTable: command = "CREATE TABLE"
@@ -25,6 +26,7 @@ internal enum CatalogDDL {
             var work = snapshot
             if settings.targetDomain == DomainNames.temporary, let main = settings.domains?.snapshots[DomainNames.main] { try work.borrow(main) }
             switch statement {
+            case .definition(let action): try DefinitionDDL.execute(action, source: source, snapshot: &work, settings: settings)
             case .createType(let definition):
                 // PostgreSQL's DefineCompositeType passes no parse state: its
                 // errors carry no position (error-fields.md §10.2).
@@ -50,6 +52,7 @@ internal enum CatalogDDL {
             case .drop(let definition): try drop(definition, snapshot: &work, settings: settings)
             default: break
             }
+            try DefinitionDDL.checkTypeChange(statement, before: snapshot, after: &work, settings: settings)
             snapshot = work
             return CommandTag(command: command, rowsAffected: 0, cost: meter.accrued)
         } catch let error as JedError { throw error.inDatabase(settings.targetDomain) }

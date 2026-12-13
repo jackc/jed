@@ -9,13 +9,36 @@ final class HostCasts {
 
     static HostRegistry registry(ScalarPlan.Resolver resolver) {
         CostMeter meter = resolver.meter();
-        if (meter != null && meter.environment() != null) return meter.environment().hosts();
+        if (meter != null && meter.environment() != null) {
+            if (meter.routines.isEmpty()) return meter.environment().hosts();
+            if (meter.routineRegistry == null) {
+                meter.routineRegistry = meter.environment().hosts().copy();
+                SqlBindings.install(meter.routineRegistry, resolver);
+            }
+            if (resolver.routinePins == null) return meter.routineRegistry;
+            if (resolver.pinnedRegistry == null) {
+                var pinned = meter.routineRegistry.copy(); var base = meter.environment().hosts();
+                pinned.operators.removeIf(o -> !base.operators.contains(o) && !allows(resolver.routinePins, o.function(), o.symbol()));
+                pinned.prefixes.removeIf(o -> !base.prefixes.contains(o) && !allows(resolver.routinePins, o.function(), o.symbol()));
+                pinned.casts.removeIf(c -> !base.casts.contains(c) && !allows(resolver.routinePins, c.function(), "::"));
+                resolver.pinnedRegistry = pinned;
+            }
+            return resolver.pinnedRegistry;
+        }
         // A persisted expression resolved as a file opens: the opening environment's casts.
         Environment opening = TypeDirectory.OPENING.get();
         if (opening == null) opening = HostTypes.CURRENT.get();
         return opening == null ? null : opening.hosts();
     }
 
+    private static boolean allows(List<HostDependencies.Dependency> deps, HostFunction fn, String role) {
+        for (var dep : deps) {
+            if (!dep.name().equals(fn.name()) || !dep.roles().contains(role)) continue;
+            if (dep.origin() == 0 && dep.arguments().equals(fn.arguments())) return true;
+            if (dep.origin() == 1 && dep.spellings().subList(0,dep.arguments().size()).equals(fn.arguments().stream().map(SqlType::declared).toList())) return true;
+        }
+        return false;
+    }
     /** The registered cast from {@code source} to {@code target} usable in {@code context} (or a wider one), ignoring typmods; null for none. */
     static HostRegistry.Cast find(HostRegistry registry, SqlType source, SqlType target, HostRegistry.CastContext context) {
         if (registry == null) return null;
@@ -101,6 +124,10 @@ final class HostCasts {
     /** One value through a registered cast's function, charged its declared cost; then the target's typmod. */
     static SqlValue apply(HostRegistry.Cast cast, SqlValue value, SqlType target, boolean explicit, CostMeter meter) {
         if (value.isNull()) return SqlValue.nullValue(target);
+        if (cast.function().kernel() instanceof SqlBindings.Bound || cast.function().kernel() instanceof EngineKernel || cast.function().kernel() instanceof HostFunction.Contextual) {
+            SqlValue converted = new HostFunctions.Call(cast.function(), List.of(ScalarPlan.constant(value))).run(meter);
+            return typmod(converted, target, explicit, meter);
+        }
         if (meter != null) { meter.charge(cast.function().cost()); meter.guard(); }
         HostFunctions.Batch batch = HostFunctions.invoke(cast.function(), List.of(List.of(value)), 1);
         if (batch.error() != null) throw batch.error();

@@ -227,7 +227,7 @@ module JedNative
         when :call
           name = node[:name].to_s.downcase
           raise Error.new('42P20', 'window functions are not allowed in column generation expressions') if node[:over]
-          raise Error.new('42803', 'aggregate functions are not allowed in column generation expressions') if Functions.aggregate?(name)
+          raise Error.new('42803', 'aggregate functions are not allowed in column generation expressions') if Functions.aggregate_call?(node)
           raise Error.new('0A000', 'set-returning functions are not allowed in column generation expressions') if SET_RETURNING.include?(name)
         when :srf
           raise Error.new('0A000', 'set-returning functions are not allowed in column generation expressions')
@@ -258,7 +258,6 @@ module JedNative
         when Array then pending.concat(item)
         when Hash then pending.concat(item.values)
         when Expression
-          raise Error.new('0A000', 'host functions in generation expressions are not supported') if item.kind == :host_call
           if item.kind == :call && item.value == 'timezone'
             zone = item.args.first
             fixed = zone && zone.kind == :literal && zone.value.is_a?(String) && zone.value.strip.match?(FIXED_ZONE)
@@ -279,7 +278,7 @@ module JedNative
         case item
         when Array then pending.concat(item)
         when Expression
-          if item.kind == :host_call
+          if %i[host_call host_cast].include?(item.kind)
             raise Error.new('0A000', 'generation expression uses user-defined function')
           end
           # A cast to a domain compiles to its base under a domain check.

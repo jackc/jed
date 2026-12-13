@@ -1,5 +1,5 @@
 {
-  "baseline": "75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8",
+  "baseline": "f923bb69e57540f50d301033f521203c963cc263",
   "scope": "171 frozen spec/fileformat/fixtures images; excludes separate 37 integrity finding images",
   "classes": {
     "ordinary_writable": 109,

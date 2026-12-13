@@ -3,7 +3,7 @@
 # — below the window — when every column it references is a bare PARTITION BY key of every window
 # function in that body: it keeps or drops whole partitions, so each window sees the same partitions.
 # A conjunct over any other column, a window without PARTITION BY, or an expression partition key
-# keeps it outside. A CTE inlined at its reference — named exactly once by a query part, not
+# keeps it outside. A CTE inlined at its reference — named once by a query or write, not
 # MATERIALIZED, uncorrelated, non-recursive — is planned at that reference like a derived table, so
 # its body takes the same pushdown; a CTE referenced twice (materialized, or NOT MATERIALIZED) or
 # marked MATERIALIZED does not. The rows are PostgreSQL's; the `# cost:` pins are jed's cross-core
@@ -482,9 +482,8 @@ WITH q AS (SELECT id, v FROM t), i AS (INSERT INTO w SELECT id, v FROM t WHERE i
 2
 20
 
-# A query CTE read from a data-modifying CTE body is never expanded (that part is planned when it
-# runs): its definition runs in place.
-# cost: 41
+# A query CTE read from a data-modifying CTE body is expanded when the INSERT is planned.
+# cost: 8
 query II rowsort
 WITH q AS (SELECT id, v FROM t), i AS (INSERT INTO w SELECT id, v FROM q WHERE q.id = 3 RETURNING id) SELECT i.id, 0 FROM i
 ----

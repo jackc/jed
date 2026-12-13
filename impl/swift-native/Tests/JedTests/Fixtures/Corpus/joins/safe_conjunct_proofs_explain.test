@@ -2,7 +2,7 @@
 # division, regular expression, or datetime render moves onto its relation's scan
 # (`filter:conjuncts=N`); an unproven one stays in the join's residual Filter. A costed hash join
 # admits any gate-safe residual ON conjunct. This rendering is jed-specific and not oracle-imported.
-# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.qualified_column, query.join_inner, query.join_pushdown, query.hash_join, query.where_pushdown, query.on_pushdown, query.safe_conjunct_gate, query.explain, expr.arithmetic, expr.regex_match, cast.explicit, cast.scalar_text, types.i32, types.text, types.date
+# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.qualified_column, query.join_inner, query.join_pushdown, query.hash_join, query.where_pushdown, query.on_pushdown, query.safe_conjunct_gate, query.explain, expr.arithmetic, expr.regex_match, expr.similar_to, func.regexp_like, cast.explicit, cast.scalar_text, types.i32, types.text, types.date
 
 statement ok
 CREATE TABLE a (id i32 PRIMARY KEY, s text, k i32, dt date)
@@ -148,6 +148,59 @@ Scan a
 Index-nested-loop PK bound: id = join; touched=2
 8
 16
+
+# All three proofs read their bindings. The scan gets all three predicates.
+# params: '', 'a%', '#', 2
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE regexp_like(a.s, '^a', $1) AND a.s SIMILAR TO $2 ESCAPE $3 AND substr(a.s, 1, $4) = 'ab'
+----
+0
+Nested Loop
+inner; on:conjuncts=1
+1
+Scan a
+Full scan; touched=2; filter:conjuncts=3
+1
+Scan b
+Full scan; touched=2
+
+# A forbidden flag, invalid escape and negative length stay in the residual.
+# params: 'g', 'a%', '##', -1
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE regexp_like(a.s, '^a', $1) AND a.s SIMILAR TO $2 ESCAPE $3 AND substr(a.s, 1, $4) = 'ab'
+----
+0
+Filter
+conjuncts=3
+1
+Nested Loop
+inner; on:conjuncts=1
+2
+Scan a
+Full scan; touched=2
+2
+Scan b
+Full scan; touched=2
+
+# Only the precompiled i pattern and the omitted length can move. The other
+# i pattern needs the Environment, the SIMILAR translation fails to compile,
+# and repeat can exceed the scalar-memory allowance even with a safe pattern.
+# params: '[Z-a]', '('
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE regexp_like(a.s, '^AB', 'i') AND substr(a.s, 1) = 'ab' AND regexp_like(a.s, $1, 'i') AND a.s SIMILAR TO $2 ESCAPE '#' AND regexp_like(repeat(a.s, 100), 'x')
+----
+0
+Filter
+conjuncts=3
+1
+Nested Loop
+inner; on:conjuncts=1
+2
+Scan a
+Full scan; touched=2; filter:conjuncts=2
+2
+Scan b
+Full scan; touched=2
 
 statement ok
 CREATE TABLE ha (id i32 PRIMARY KEY, k i32, v i32)

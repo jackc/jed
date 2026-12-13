@@ -123,6 +123,9 @@ module JedNative
       args = (node[:args] || []).reject { |arg| arg[:kind] == :star }
       compiled = args.map { |arg| compile(arg, columns) }
       entry = kernel_aggregate_for(node[:name], compiled.map(&:type))
+      if entry && args.empty? && (node[:args] || []).empty? && !node[:star]
+        raise Error.new('42809', 'zero-argument aggregate requires star')
+      end
       unless entry
         return super if entries.any? { |candidate| !candidate.is_a?(KernelAggregate) }
         raise Error.new('42883', "aggregate #{node[:name]} does not exist")
@@ -172,7 +175,7 @@ module JedNative
         end
         name, args = stmt.values_at(:name, :args)
         if defs.any? { |d| [FileFormat::CAT_FUNCTION, FileFormat::CAT_AGGREGATE].include?(d[:group]) && d[:name] == name && d[:args] == args } ||
-           builtin_function_signature?(name, args) || host_functions_named(name).any? { |fn| fn.args == args } ||
+           builtin_function_signature?(name, args) || host_function_name?(name) ||
            host_registry.aggregates.fetch(name, []).any? { |entry| entry.args == args }
           raise Error.new('42723', 'aggregate already exists')
         end

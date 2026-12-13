@@ -113,6 +113,7 @@ module JedNative
       when :merge then merge(stmt)
       when :truncate then truncate(stmt)
       when :create_aggregate, :drop_aggregate then change_aggregate(stmt)
+      when :create_cast, :drop_cast then change_cast(stmt)
       when :create_operator, :drop_operator then change_operator(stmt)
       when :create_function, :alter_function, :drop_function then change_function(stmt)
       when :create_index then create_index(stmt)
@@ -310,7 +311,9 @@ module JedNative
         compile_filter(stmt[:where], scope)
       end
       updated = t.merge(indexes: t[:indexes] + [stmt])
-      validate_rows(updated, updated[:rows])
+      # Building an index validates its keys. A session-dependent CHECK may
+      # have been satisfied under a different session when the row was written.
+      validate_rows(updated.merge(constraints: []), updated[:rows])
       @tables[t[:name]] = updated
       @dirty = true
       Result.new
@@ -1032,7 +1035,7 @@ module JedNative
         case name
         when 'generate_series'
           types = compiled.map(&:type)
-          raise Error.new('42883', 'function generate_series does not exist for float arguments') if types.any? { |type| %w[f32 f64].include?(type) }
+          raise Error.new('42883', 'function generate_series does not exist for float arguments') if types.any? { |type| %w[f32 f64].include?(type) || host_scalar_type?(type) }
           numeric = types.include?('decimal')
           first, last, step = numeric ? args.map { |value| value.nil? ? nil : cast_value(value, 'decimal') } : args
           step = (numeric ? cast_value(1, 'decimal') : 1) if args.length < 3
@@ -1070,7 +1073,7 @@ module JedNative
           query_memory_attach(rel, memory_owner) if @query_memory
         else
           raise Error.new('42809', 'window function in FROM') if WindowExecution::WINDOW_ARITIES.key?(name)
-          raise Error.new('42803', 'aggregate in FROM') if Functions.aggregate?(name)
+          raise Error.new('42803', 'aggregate in FROM') if Functions.aggregate_call?(call)
           expression = compile(call, [])
           raise Error.new('42P10', 'too many column aliases') if (source[:columns] || source[:column_aliases] || []).length > 1
           value = evaluate(expression, [])
@@ -1342,7 +1345,7 @@ module JedNative
           return columns.count { |column| column[:name] == node[:name] && (node[:table] ? column[:table] == node[:table] : !column[:qualified_only]) } == 1
         end
         if node[:kind] == :call
-          return false if Functions.aggregate?(node[:name]) || FunctionCatalog::VOLATILITY.fetch(node[:name], []).any? { |_, volatility| volatility != 'immutable' }
+          return false if Functions.aggregate_call?(node) || FunctionCatalog::VOLATILITY.fetch(node[:name], []).any? { |_, volatility| volatility != 'immutable' }
         end
         node.each_value.all? { |child| local_filter?(child, columns) }
       else true
@@ -1545,7 +1548,8 @@ module JedNative
         values = text_input ? Types.split_container(value[1...-1]) : value
         raise Error.new('42846', "cannot cast to #{type}") unless values.is_a?(Array) && values.length == fields.length
         values = fields.each_with_index.map do |field, i|
-          input = text_input ? cast_value(values[i], field[:type]) : values[i]
+          under_modifier = text_input && host_column_typmod(field) && host_type(field[:type].delete_suffix('[]'))&.typmod_input
+          input = text_input && !under_modifier ? cast_value(values[i], field[:type]) : values[i]
           assign(input, field)
         end
         CompositeValue.new(values, type_name: type, field_names: fields.map { |f| f[:name] })
@@ -1675,7 +1679,7 @@ module JedNative
 
     def contains_aggregate?(node)
       return false unless node.is_a?(Hash)
-      return true if node[:kind] == :call && Functions.aggregate?(node[:name]) && !node[:over]
+      return true if node[:kind] == :call && Functions.aggregate_call?(node) && !node[:over]
       node.values.any? { |v| v.is_a?(Array) ? v.any? { |e| contains_aggregate?(e) } : contains_aggregate?(v) }
     end
 

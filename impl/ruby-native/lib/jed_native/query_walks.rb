@@ -13,7 +13,7 @@ module JedNative
       elsif value.is_a?(Hash)
         kind = value[:kind]
         return false if kind == :subquery || kind == :exists || kind == :array_query
-        return true if kind == :call && Functions.aggregate?(value[:name]) && !value[:over]
+        return true if kind == :call && Functions.aggregate_call?(value) && !value[:over]
         value.each_value do |child|
           return true if (child.is_a?(Hash) || child.is_a?(Array)) && local_aggregate?(child)
         end
@@ -24,7 +24,7 @@ module JedNative
     def contains_aggregate?(node)
       return super if @native_query_walks_disabled
       return false unless node.is_a?(Hash)
-      return true if node[:kind] == :call && Functions.aggregate?(node[:name]) && !node[:over]
+      return true if node[:kind] == :call && Functions.aggregate_call?(node) && !node[:over]
       node.each_value do |child|
         if child.is_a?(Array)
           child.each { |item| return true if item.is_a?(Hash) && contains_aggregate?(item) }

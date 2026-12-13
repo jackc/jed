@@ -243,16 +243,7 @@ internal static class GroupExecution
         }
         if (aggregate.Name == "array_agg")
         {
-            if (aggregate.Argument!.Type.Kind == SqlKind.Array)
-            {
-                if (value.IsNull) throw new SqlException(SqlStates.NullValueNotAllowed, "cannot accumulate null arrays");
-                var array = value.AsArray(); if (array.Rank == 0) throw new SqlException(SqlStates.ArraySubscriptError, "cannot accumulate empty arrays");
-                if (fold.Collected.Count != 0)
-                {
-                    var first = fold.Collected[0].AsArray();
-                    if (!array.Dimensions.SequenceEqual(first.Dimensions) || !array.LowerBounds.SequenceEqual(first.LowerBounds)) throw new SqlException(SqlStates.ArraySubscriptError, "array dimensions must match");
-                }
-            }
+            ValidateArrayInput(aggregate.Argument!.Type, fold.Collected, value);
             fold.Collected.Add(value); fold.Count++;
             if (meter.Memory.Enabled) fold.Retain(MemorySize.ValueBytes(value), meter);
             return;
@@ -331,9 +322,28 @@ internal static class GroupExecution
     private static SqlValue ArrayResult(AggregatePlan aggregate, Fold fold)
     {
         if (fold.Collected.Count == 0) return SqlValue.Null(aggregate.Type);
-        if (aggregate.Argument!.Type.Kind != SqlKind.Array) return SqlValue.Array(new(aggregate.Type.Element!, fold.Collected.Select(value => value.IsNull ? SqlValue.Null(aggregate.Type.Element!) : value)));
-        var first = fold.Collected[0].AsArray();
-        return SqlValue.Array(new(first.ElementType, fold.Collected.SelectMany(value => value.AsArray().Values), new[] { fold.Collected.Count }.Concat(first.Dimensions), new[] { 1 }.Concat(first.LowerBounds)));
+        return CollectArray(aggregate.Type, aggregate.Argument!.Type, fold.Collected);
+    }
+    // array.md §1: ARRAY(query) and array_agg stack with identical shape checks.
+    internal static void ValidateArrayInput(SqlType input, List<SqlValue> values, SqlValue value)
+    {
+        if (input.Kind == SqlKind.Array)
+        {
+            if (value.IsNull) throw new SqlException(SqlStates.NullValueNotAllowed, "cannot accumulate null arrays");
+            var array = value.AsArray(); if (array.Rank == 0) throw new SqlException(SqlStates.ArraySubscriptError, "cannot accumulate empty arrays");
+            if (array.Rank >= 6) throw new SqlException(SqlStates.ProgramLimitExceeded, "array exceeds maximum dimensions");
+            if (values.Count != 0)
+            {
+                var first = values[0].AsArray();
+                if (!array.Dimensions.SequenceEqual(first.Dimensions) || !array.LowerBounds.SequenceEqual(first.LowerBounds)) throw new SqlException(SqlStates.ArraySubscriptError, "array dimensions must match");
+            }
+        }
+    }
+    internal static SqlValue CollectArray(SqlType result, SqlType input, List<SqlValue> values)
+    {
+        if (values.Count == 0 || input.Kind != SqlKind.Array) return SqlValue.Array(new(result.Element!, values.Select(value => value.IsNull ? SqlValue.Null(result.Element!) : value)));
+        var first = values[0].AsArray();
+        return SqlValue.Array(new(first.ElementType, values.SelectMany(value => value.AsArray().Values), new[] { values.Count }.Concat(first.Dimensions), new[] { 1 }.Concat(first.LowerBounds)));
     }
     private static int CompareInput(SortPlan[] order, Input a, Input b)
     {

@@ -54,7 +54,7 @@ internal sealed class DomainPlan
             for (var i = levels.Count - 1; i >= 0; i--)
                 foreach (var check in levels[i].Checks.OrderBy(check => check.Name, Utf8NameComparer.Instance))
                 {
-                    HostDependencies.Verify(check.HostDependencies, context?.Environment ?? catalog.BoundEnvironment);
+                    HostDependencies.Verify(check.HostDependencies, context?.Environment ?? catalog.BoundEnvironment, catalog);
                     var expression = Compile(check.Expression, type, catalog, context);
                     if (expression is not null) HostDependencies.VerifyResolved(check.HostDependencies, expression);
                     compiled.Add((check.Name, expression));

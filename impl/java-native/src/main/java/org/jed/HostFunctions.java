@@ -29,6 +29,8 @@ final class HostFunctions {
             if (score == best) tied.add(candidate);
         }
         if (tied.isEmpty() || builtinScore(syntax, arguments) <= best) return null;
+        if (best > 0 && resolver.environment() != null && resolver.environment().readRoot != null
+                && SqlFunctions.resolve(syntax, resolver) != null) return null;
         if (tied.size() > 1) tied = narrow(tied, unknown);
         if (tied.size() != 1) throw new SqlException("42725", "ambiguous host function: " + syntax.name());
         HostFunction selected = tied.getFirst();
@@ -51,8 +53,14 @@ final class HostFunctions {
         final java.util.IdentityHashMap<List<SqlValue>, HostBatch.Outcome> prefetched = new java.util.IdentityHashMap<>();
         final HostFunction function;
         final List<ScalarPlan.Expression> arguments;
-        Call(HostFunction function, List<ScalarPlan.Expression> arguments) { this.function = function; this.arguments = List.copyOf(arguments); }
+        final ScalarPlan.Expression compiled;
+        Call(HostFunction function, List<ScalarPlan.Expression> arguments) {
+            this.function = function; this.arguments = List.copyOf(arguments);
+            compiled = function.kernel() instanceof SqlBindings.Bound bound ? bound.compile(arguments, function.result())
+                : function.kernel() instanceof EngineKernel engine ? EngineKernel.bind(engine.fact(), arguments, function.result()) : null;
+        }
         @Override public SqlValue run(CostMeter meter) {
+            if (compiled != null) return compiled.run(meter);
             meter.charge(function.cost()); meter.guard();
             HostBatch.Outcome cached = frame == null ? null : prefetched.get(frame.values);
             if (cached != null) { if (cached.error() != null) throw cached.error(); return checked(function, cached.value()); }
@@ -61,6 +69,13 @@ final class HostFunctions {
             for (int i = 0; i < arguments.size(); i++) { SqlValue value = arguments.get(i).run(meter); anyNull |= value.isNull(); values.add(value); }
             if (anyNull && function.strict()) return SqlValue.nullValue(function.result());
             for (int i = 0; i < arguments.size(); i++) columns.add(List.of(SqlCasts.cast(values.get(i), function.arguments().get(i), meter)));
+            if (function.kernel() instanceof HostFunction.Contextual kernel) {
+                var context = new HostFunction.Context(meter, function.volatility());
+                try { return checked(function, kernel.callback().apply(context, columns.stream().map(List::getFirst).toList())); }
+                catch (SqlException e) { throw e; }
+                catch (RuntimeException failure) { throw new SqlException("38000", "host function " + function.name() + " failed"); }
+                finally { context.close(); }
+            }
             Batch result = invoke(function, List.copyOf(columns), 1);
             if (result.error() != null && result.values().isEmpty()) throw result.error();
             return checked(function, result.values().getFirst());
@@ -153,7 +168,7 @@ final class HostFunctions {
         return false;
     }
     static int conversion(SqlType from, SqlType to, String origin, HostRegistry registry) {
-        if (from.kind() == SqlType.Kind.HOST || to.kind() == SqlType.Kind.HOST) {
+        if (from.kind() == SqlType.Kind.HOST || to.kind() == SqlType.Kind.HOST || from.isComposite() || to.isComposite() || from.kind() == SqlType.Kind.ENUM || to.kind() == SqlType.Kind.ENUM) {
             if (HostCasts.base(from).equals(HostCasts.base(to))) return 0;
             return HostCasts.find(registry, from, to, HostRegistry.CastContext.IMPLICIT) != null ? 10 : Integer.MAX_VALUE;
         }

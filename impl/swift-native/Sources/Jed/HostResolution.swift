@@ -252,6 +252,9 @@ extension ExpressionResolver {
             for i in 0..<2 {
                 let slot = i == 0 ? entry.left : entry.right
                 args[i] = try HostCoercion.convert(args[i], syntax: syntax[i], to: slot) { try self.resolve($0, expected: $1) }
+                if slot.domain != nil && args[i].type?.domain != slot.domain, let plan = try domainPlan(slot) {
+                    args[i] = ResolvedExpression(type: slot, node: .domainCheck(args[i], plan), position: args[i].position)
+                }
             }
             guard let signature = hostFunctions.first(where: { $0.id == entry.function }) else {
                 throw JedError("42883", "host function is unavailable")

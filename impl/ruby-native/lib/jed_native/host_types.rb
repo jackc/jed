@@ -9,7 +9,9 @@ module JedNative
   class HostType
     CLASS_CODES = { 'varbytes' => TypeDirectory::CLASS_VARBYTES, 'bool' => TypeDirectory::CLASS_BOOL,
                     'int16' => TypeDirectory::CLASS_INT16, 'int32' => TypeDirectory::CLASS_INT32,
-                    'int64' => TypeDirectory::CLASS_INT64 }.freeze
+                    'int64' => TypeDirectory::CLASS_INT64, 'float32' => TypeDirectory::CLASS_FLOAT32,
+                    'float64' => TypeDirectory::CLASS_FLOAT64, 'decimal' => TypeDirectory::CLASS_DECIMAL,
+                    'interval' => TypeDirectory::CLASS_INTERVAL, 'jsonb' => TypeDirectory::CLASS_JSONB }.freeze
     INT_RANGES = { TypeDirectory::CLASS_INT16 => [-32_768, 32_767], TypeDirectory::CLASS_INT32 => [-(1 << 31), (1 << 31) - 1],
                    TypeDirectory::CLASS_INT64 => [-(1 << 63), (1 << 63) - 1] }.freeze
     INT_NAMES = { TypeDirectory::CLASS_INT16 => 'i16', TypeDirectory::CLASS_INT32 => 'i32', TypeDirectory::CLASS_INT64 => 'i64' }.freeze
@@ -17,21 +19,27 @@ module JedNative
     attr_reader :name, :component_id, :version, :cls, :width, :input, :output, :category, :preferred,
                 :key, :typmod_in, :typmod_out, :typmod_apply, :class_rule, :gist
 
-    # layout: "varbytes" (default), "bool", "int16", "int32", "int64" or "bytes(n)".
+    # Layouts are the named classes above or bytes(n).
     # typmod: { in:, out:, apply:, class_of: } (class_of optional, returning a layout string).
     def initialize(name, component_id, input:, output:, version: 0, layout: 'varbytes', category: 'U',
-                   preferred: false, key: nil, comparable: true, typmod: nil, gist: nil, stored_range: nil)
+                   preferred: false, key: nil, comparable: true, typmod: nil, gist: nil, stored_range: nil,
+                   codec: nil, session_read: nil)
       @name = String(name).dup.freeze
       @component_id = String(component_id).dup.freeze
       @version = version
       @cls, @width = HostType.parse_layout(layout)
       @input, @output = input, output
+      @codec, @session_read = codec, session_read
       @category, @preferred = category, !!preferred
       @key = key
       @comparable = comparable
       if typmod
         @typmod_in, @typmod_out, @typmod_apply = typmod[:in], typmod[:out], typmod[:apply]
         @class_rule = typmod[:class_of]
+        @typmod_input, @text_modifiers = typmod[:input], typmod[:text]
+        if (form != :bytes && @text_modifiers) || (!%i[bytes int].include?(form) && (@typmod_input || @class_rule))
+          raise Error.new('22023', 'invalid modifier for layout')
+        end
       end
       if stored_range && (!INT_RANGES.key?(@cls) || !stored_range.is_a?(Range) ||
                           ![stored_range.begin, stored_range.end].all? { |n| n.is_a?(Integer) && n.between?(*INT_RANGES[@cls]) } ||
@@ -70,8 +78,18 @@ module JedNative
     def custom_key? = !@key.nil?
     def typmod? = !@typmod_in.nil?
     def form = HostType.form_of(@cls)
-    def self.form_of(cls) = INT_RANGES.key?(cls) ? :int : (cls == TypeDirectory::CLASS_BOOL ? :bool : :bytes)
-    def fixed_key_width?(cls = @cls) = cls != TypeDirectory::CLASS_VARBYTES
+    def self.form_of(cls)
+      return :int if INT_RANGES.key?(cls)
+      case cls
+      when TypeDirectory::CLASS_BOOL then :bool
+      when TypeDirectory::CLASS_FLOAT32, TypeDirectory::CLASS_FLOAT64 then :float
+      when TypeDirectory::CLASS_DECIMAL then :decimal
+      when TypeDirectory::CLASS_INTERVAL then :interval
+      when TypeDirectory::CLASS_JSONB then :jsonb
+      else :bytes
+      end
+    end
+    def fixed_key_width?(cls = @cls) = ![TypeDirectory::CLASS_VARBYTES, TypeDirectory::CLASS_DECIMAL, TypeDirectory::CLASS_JSONB].include?(cls)
 
     # kind flags of the directory entry: custom key 0x07, not comparable 0x18.
     def kind_flags
@@ -82,7 +100,7 @@ module JedNative
 
     def identity
       { name: @name, component: @component_id, version: @version, cls: @cls, width: @width,
-        flags: kind_flags | (@gist ? TypeDirectory::HOST_FLAG_GIST : 0) }
+        flags: kind_flags | (@gist ? TypeDirectory::HOST_FLAG_GIST : 0) | (@codec == 'decimal_io' ? 0x80 : 0) }
     end
 
     # The class of a use with typmod (−1: none): rule(typmod) for a class-rule type.
@@ -107,6 +125,9 @@ module JedNative
         raise Error.new('22000', "a value of host type #{@name} must be built from an integer") unless lane.is_a?(Integer)
         lo, hi = INT_RANGES[cls]
         raise Error.new('22003', "value out of range for type #{typmod_name || @name}") unless lane.between?(lo, hi) && (!@stored_range || @stored_range.cover?(lane))
+      when :float, :decimal, :interval, :jsonb
+        expected = { float: Float, decimal: Decimal, interval: IntervalValue, jsonb: JsonValue }.fetch(form)
+        raise Error.new('22000', "invalid #{form} lane for #{@name}") unless lane.is_a?(expected)
       when :bool
         raise Error.new('22000', "a value of host type #{@name} must be built from a boolean") unless lane == true || lane == false
       else
@@ -119,10 +140,10 @@ module JedNative
     end
 
     # text → value (the type's input). A host error that is a jed error stands; any other is 22P02.
-    def parse(text)
+    def parse(text, typmod = nil)
       text = text.to_s
       lane = begin
-        @input.call(text)
+        typmod && @typmod_input ? @typmod_input.call(text, typmod) : @input.call(text)
       rescue Error
         raise
       rescue StandardError
@@ -196,11 +217,11 @@ module JedNative
         raise Error.new('42883', "could not identify an ordering operator for type #{@type_name}")
       end
       a, b = @sort_key, other.sort_key
-      return a <=> b if a.class == b.class
+      return Types.compare(a, b) if a.class == b.class
       nil
     end
 
-    def ==(other) = other.is_a?(HostValue) && other.type_name == @type_name && other.sort_key == @sort_key
+    def ==(other) = other.is_a?(HostValue) && other.type_name == @type_name && Types.compare(other.sort_key, @sort_key).zero?
 
     def self.reconcile(left, right)
       registry = HostRegistry.current
@@ -221,7 +242,7 @@ module JedNative
       if @key_type && !@key_type.comparable?
         raise Error.new('42883', "could not identify an equality operator for type #{@type_name}")
       end
-      [@type_name, @sort_key].hash
+      [@type_name, @sort_key.is_a?(Float) && @sort_key.nan? ? :nan : @sort_key].hash
     end
     def to_s = @host_type ? @host_type.render(@lane) : (@lane.is_a?(String) ? @lane.unpack1('H*') : @lane.to_s)
     def inspect = "#<HostValue #{@type_name} #{@lane.inspect}>"
@@ -283,8 +304,10 @@ module JedNative
   # The host part of an Environment: every registered type, cast, operator, GiST opclass and
   # aggregate. Immutable; each registration builds a new registry.
   class HostRegistry
-    attr_reader :types, :casts, :operators, :aggregates, :prefixes, :kernels
-    def initialize(types: {}, casts: {}, operators: {}, aggregates: {}, prefixes: {}, kernels: {})
+    attr_reader :types, :casts, :operators, :aggregates, :prefixes, :kernels, :signatures, :windows, :sets
+    def initialize(types: {}, casts: {}, operators: {}, aggregates: {}, prefixes: {}, kernels: {}, signatures: {}, windows: {}, sets: {})
+      @windows, @sets = windows.freeze, sets.freeze
+      @signatures = signatures.freeze
       @kernels = kernels.freeze
       @prefixes = prefixes.freeze
       @types, @casts, @operators, @aggregates = types.freeze, casts.freeze, operators.freeze, aggregates.freeze
@@ -294,11 +317,12 @@ module JedNative
     EMPTY = new
 
     def with(**changes)
-      HostRegistry.new(kernels: changes.fetch(:kernels, @kernels), types: changes.fetch(:types, @types), casts: changes.fetch(:casts, @casts),
+      HostRegistry.new(windows: changes.fetch(:windows, @windows), sets: changes.fetch(:sets, @sets),
+                       signatures: changes.fetch(:signatures, @signatures), kernels: changes.fetch(:kernels, @kernels), types: changes.fetch(:types, @types), casts: changes.fetch(:casts, @casts),
                        operators: changes.fetch(:operators, @operators), prefixes: changes.fetch(:prefixes, @prefixes), aggregates: changes.fetch(:aggregates, @aggregates))
     end
 
-    def empty? = @types.empty? && @casts.empty? && @operators.empty? && @prefixes.empty? && @aggregates.empty?
+    def empty? = @windows.empty? && @sets.empty? && @signatures.empty? && @types.empty? && @casts.empty? && @operators.empty? && @prefixes.empty? && @aggregates.empty?
 
     # The stand-in of a type string (a host type, or an array of one, with an optional typmod), or nil.
     def stand_in(type, typmod = nil)
@@ -327,12 +351,17 @@ module JedNative
     # The registry of the statement running on this thread (Types-level casts and parses need it).
     def self.current = Thread.current[:jed_native_host_registry] || EMPTY
 
-    def self.with_current(registry)
+    def self.engine = Thread.current[:jed_native_host_engine]
+
+    def self.with_current(registry, engine = self.engine)
+      previous_engine = self.engine
+      Thread.current[:jed_native_host_engine] = engine
       previous = Thread.current[:jed_native_host_registry]
       Thread.current[:jed_native_host_registry] = registry
       yield
     ensure
       Thread.current[:jed_native_host_registry] = previous
+      Thread.current[:jed_native_host_engine] = previous_engine
     end
   end
 
@@ -364,6 +393,11 @@ module JedNative
       value = new(type)
       value.instance_variable_set(:@host, host)
       value.freeze
+    end
+
+    def storage_modifier
+      return {} unless self == 'decimal' && @host[:ident][:flags].anybits?(0x80) && @host[:typmod]
+      TypeDirectory.unpack_typmod('decimal', @host[:typmod]).slice(:precision, :scale)
     end
 
     def self.array_of(elem) = elem.is_a?(HostStandIn) ? make("#{elem}[]", elem.host) : "#{elem}[]"
@@ -405,6 +439,7 @@ module JedNative
     def self.to_storage(stand_in, value)
       lane = value.lane
       case stand_in.to_s
+      when 'decimal', 'interval', 'jsonb' then Types.storage_value(stand_in.to_s, lane)
       when 'bytea' then Bytea.new(lane)
       when 'boolean' then lane
       when 'uuid'
@@ -430,9 +465,12 @@ module JedNative
         w = { 'i16' => 2, 'i32' => 4, 'i64' => 8 }[stand_in.to_s]
         u = raw + (1 << (8 * w - 1))
         [u].pack(w == 2 ? 'n' : (w == 4 ? 'N' : 'Q>'))
+      when 'decimal', 'interval', 'jsonb' then Types.from_storage_value(stand_in.to_s, raw)
       when 'boolean' then raw
       else raw.is_a?(String) ? raw.b : raw
       end
     end
   end
 end
+
+require_relative 'host_codecs'

@@ -28,6 +28,7 @@ final class PlanEstimate {
         if (syntax instanceof SqlParser.Cast cast && cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null") && cast.target().dimensions() > 0) return 0;
         // ROW(...)::type resolves to one row node with per-field casts (composite.md §8): the cast adds no operation.
         long count = syntax instanceof SqlParser.Collate || syntax instanceof SqlParser.Cast rowCast && DefaultExpression.unwrap(rowCast.value()) instanceof SqlParser.RowConstructor ? 0 : syntax instanceof SqlParser.Between ? 3 : 1;
+        count = declaredCost(syntax, count);
         if (syntax instanceof SqlParser.In in && in.query() == null) count = Math.max(1, 2L * in.values().size() - 1) + (in.negated() ? 1 : 0);
         if (syntax instanceof SqlParser.Quantified value && value.array() instanceof SqlParser.ArrayConstructor array) count = add(count, array.values().size());
         if (syntax instanceof SqlParser.Quantified value && value.query() == null && value.array() instanceof SqlParser.StoredValue stored && stored.value().type().kind() == SqlType.Kind.ARRAY)
@@ -43,6 +44,7 @@ final class PlanEstimate {
         if (syntax instanceof SqlParser.Cast cast && cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null") && cast.target().dimensions() > 0) return 0;
         // ROW(...)::type resolves to one row node with per-field casts (composite.md §8): the cast adds no operation.
         long count = syntax instanceof SqlParser.Collate || syntax instanceof SqlParser.Cast rowCast && DefaultExpression.unwrap(rowCast.value()) instanceof SqlParser.RowConstructor ? 0 : syntax instanceof SqlParser.Between ? 3 : 1;
+        count = declaredCost(syntax, count);
         if (syntax instanceof SqlParser.In in && in.query() == null) count = Math.max(1, 2L * in.values().size() - 1) + (in.negated() ? 1 : 0);
         if (syntax instanceof SqlParser.Quantified q && q.query() == null) {
             Long length = q.array() instanceof SqlParser.ArrayConstructor array ? (long)array.values().size() : null;
@@ -123,6 +125,13 @@ final class PlanEstimate {
     static long rows(SqlParser.Expr syntax, long n, List<String> uniqueColumns) {
         return orderedRows(syntax, n, uniqueColumns);
     }
+    static long declaredCost(SqlParser.Expr syntax, long fallback) {
+        var env = HostTypes.CURRENT.get();
+        if (env != null && syntax instanceof SqlParser.Call call) {
+            for (var fn : env.functions()) if (fn.name().equals(call.name()) && fn.arguments().size() == call.args().size()) return fn.cost();
+        }
+        return fallback;
+    }
     private static long orderedRows(SqlParser.Expr syntax, long n, List<String> uniqueColumns) {
         if (syntax == null || n == 0) return n; syntax = DefaultExpression.unwrap(syntax);
         if (syntax instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD) return literal.text().equals("true") ? n : 0;
@@ -132,6 +141,13 @@ final class PlanEstimate {
         }
         if (syntax instanceof SqlParser.Unary unary && unary.op().equals("not")) return n - orderedRows(unary.value(), n, uniqueColumns);
         if (syntax instanceof SqlParser.Binary binary) {
+            var meter = SqlAggregates.CURRENT.get();
+            if (meter != null) {
+                var registry = meter.routineRegistry == null ? meter.environment().hosts() : meter.routineRegistry;
+                for (var op : registry.operators) if (op.restrict() != 0 && op.symbol().equals(binary.op())
+                        && (binary.left() instanceof SqlParser.Name || op.commutator() != null && binary.right() instanceof SqlParser.Name))
+                    return scale(n, op.restrict() == 1 ? EstimatorFacts.MATCH : EstimatorFacts.MATCHING);
+            }
             if (binary.op().equals("or")) return Math.min(n, add(orderedRows(binary.left(), n, uniqueColumns), orderedRows(binary.right(), n, uniqueColumns)));
             if (binary.op().equals("and")) {
                 List<SqlParser.Expr> terms = FilterRules.terms(syntax); List<SqlParser.Expr> consumed = new ArrayList<>(); long count = n;

@@ -9,6 +9,9 @@ module JedNative
       when 'inet'
         require_relative 'hostext/inet'
         Inet.register(environment)
+      when 'tiers'
+        require_relative 'hostext/tiers'
+        Tiers.register(environment)
       when 'layouts'
         require_relative 'hostext/layouts'
         Layouts.register(environment)

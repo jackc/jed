@@ -399,4 +399,15 @@ JedNative::Engine.prepend(JedNative::OperatorDefinitions)
 require_relative 'jed_native/aggregate_definitions'
 JedNative::Engine.prepend(JedNative::AggregateDefinitions)
 JedNative::ParameterBindings.prepend(JedNative::KernelAggregateBindings)
+require_relative 'jed_native/host_signatures'
+JedNative::Engine.prepend(JedNative::HostSignatures)
+JedNative::ParameterBindings.prepend(JedNative::SignatureBindings)
 JedNative::Engine.prepend(JedNative::StarArguments)
+require_relative 'jed_native/host_windows'
+JedNative::Engine.prepend(JedNative::HostWindows)
+JedNative::ParameterBindings.prepend(JedNative::WindowBindings)
+require_relative 'jed_native/host_sets'
+JedNative::Engine.prepend(JedNative::HostSets)
+JedNative::ParameterBindings.prepend(JedNative::SetBindings)
+require_relative 'jed_native/cast_definitions'
+JedNative::Engine.prepend(JedNative::CastDefinitions)

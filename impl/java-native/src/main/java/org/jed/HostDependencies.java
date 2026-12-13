@@ -39,6 +39,8 @@ final class HostDependencies {
         return order != 0 ? order : Integer.compare(a.origin(), b.origin());
     }
     static void verify(SqlParser.StoredExpression expression, ScalarPlan.Resolver resolver, boolean index) {
+        resolver.pinned(expression.dependencies());
+        HostCasts.registry(resolver);
         require(expression.dependencies(), resolver.meter());
         if (!expression.dependencies().equals(collect(expression, resolver, index)))
             throw new SqlException("XX002", "persisted function binding changed");
@@ -96,6 +98,11 @@ final class HostDependencies {
             if (resolved == null || !(resolved.eval() instanceof HostFunctions.Call host)) return;
             function = host.function;
         }
+        if (function.kernel() instanceof SqlBindings.Bound body) {
+            if (index && function.volatility() != HostFunction.Volatility.IMMUTABLE) throw new SqlException("42P17", "index function must be immutable");
+            add(dependencies, new SqlFunctions.Call(body.fn(), body.fact(), null).dependency(role));
+            return;
+        }
         if (function.componentId() == null || function.componentId().isEmpty() || index && function.volatility() != HostFunction.Volatility.IMMUTABLE)
             throw new SqlException("42P17", "persisted host function must declare a component identity" + (index ? " and be immutable" : ""));
         if (SqlText.encodedLength(function.name()) > 65535 || SqlText.encodedLength(function.componentId()) > 65535 || function.arguments().size() > 65535) throw new SqlException("54000", "host dependency metadata too large");
@@ -135,7 +142,7 @@ final class HostDependencies {
             if (dependency.origin() == 1 && SqlFunctions.current(dependency, meter)) continue;
             if (!dependency.concrete()) return false;
             HostFunction current = environment.exactFunction(dependency.name(), dependency.arguments());
-            if (current == null || !same(dependency, current, environment.hosts())) return false;
+            if (current == null || !same(dependency, current, meter.routineRegistry == null ? environment.hosts() : meter.routineRegistry)) return false;
         }
         return true;
     }
@@ -146,7 +153,7 @@ final class HostDependencies {
             if (!dependency.concrete()) throw new SqlException("XX002", "persisted routine is unavailable: " + dependency.name());
             HostFunction current = environment.exactFunction(dependency.name(), dependency.arguments());
             if (current == null) throw new SqlException("42883", "missing host function: " + dependency.name());
-            if (!same(dependency, current, environment.hosts())) throw new SqlException("XX002", "persisted host function component/version differs: " + dependency.name());
+            if (!same(dependency, current, meter.routineRegistry == null ? environment.hosts() : meter.routineRegistry)) throw new SqlException("XX002", "persisted host function component/version differs: " + dependency.name());
         }
     }
     private static boolean same(Dependency dependency, HostFunction function, HostRegistry registry) {

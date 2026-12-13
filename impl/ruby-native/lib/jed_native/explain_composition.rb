@@ -293,7 +293,7 @@ module JedNative
           copy
         end
         outputs = outputs.map { |expression| replace.call(expression) }
-        node = plan_node('Window', "funcs=#{windows.length}", node.rows, node.cost + node.rows * windows.length, [node], :window)
+        node = plan_node('Window', "funcs=#{windows.length}", node.rows, node.cost + node.rows * windows.sum { |w| 1 + (w.extra[:host_window]&.cost || 0) }, [node], :window)
       end
       projection_work = outputs.sum { |expression| expression_work(expression) }
       distinct_on = statement[:distinct_on] && plan_distinct_on_keys(statement, projections, outputs, scope)

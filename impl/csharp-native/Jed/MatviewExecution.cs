@@ -41,7 +41,7 @@ internal static partial class StatementExecution
         foreach (var column in query.Columns) if (CollationRules.Collatable(column.Type)) CollationRules.Require(column.Collation);
         if ((create.Columns?.Length ?? 0) > query.Columns.Length) throw Errors.Syntax("too many column names were specified");
         var columns = query.Columns.Select((column, i) => new CatalogColumn(create.Columns is { } names && i < names.Length ? names[i] : column.Name,
-            QueryColumnType(create.Query, column, i, pending.Catalog))).ToArray();
+            QueryColumnType(create.Query, column, i, pending.Catalog) with { Domain = null, Plan = null })).ToArray();
         for (var i = 0; i < columns.Length; i++)
         {
             columns[i] = columns[i] with { IntervalFields = columns[i].Type.IntervalFields };

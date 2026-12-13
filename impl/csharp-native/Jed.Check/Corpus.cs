@@ -13,7 +13,7 @@ internal static partial class Corpus
         "requires", "cost", "types", "names", "max_cost", "lifetime_max_cost", "params", "fixture", "skip",
         "load-collation", "load-timezone", "load-extension", "upgrade-collations", "timezone", "attach",
         "max_scalar_bytes", "max_query_memory_bytes", "max_sql_length", "max_storage_bytes", "max_temp_storage_bytes",
-        "default_privileges", "grant", "revoke", "allow_ddl", "allow_temp_ddl", "work_mem", "set", "seed", "clock", "clock_advance"
+        "default_privileges", "grant", "revoke", "allow_ddl", "allow_host_kernels", "allow_temp_ddl", "work_mem", "set", "seed", "clock", "clock_advance"
     };
     internal static List<CorpusRecord> Parse(string file)
     {
@@ -35,7 +35,7 @@ internal static partial class Corpus
                     { i++; continue; } // Backend declarations select the applicable host; no SQL records are omitted.
                     if (key != "requires" && DirectiveNames.Contains(key))
                     {
-                        if (key is not ("cost" or "types" or "names" or "max_cost" or "lifetime_max_cost" or "clock" or "clock_advance" or "seed" or "timezone" or "max_scalar_bytes" or "max_sql_length" or "params" or "upgrade-collations" or "allow_ddl" or "allow_temp_ddl" or "max_temp_storage_bytes" or "max_query_memory_bytes" or "max_storage_bytes" or "default_privileges" or "grant" or "revoke" or "set" or "work_mem"))
+                        if (key is not ("cost" or "types" or "names" or "max_cost" or "lifetime_max_cost" or "clock" or "clock_advance" or "seed" or "timezone" or "max_scalar_bytes" or "max_sql_length" or "params" or "upgrade-collations" or "allow_ddl" or "allow_host_kernels" or "allow_temp_ddl" or "max_temp_storage_bytes" or "max_query_memory_bytes" or "max_storage_bytes" or "default_privileges" or "grant" or "revoke" or "set" or "work_mem"))
                             throw new InvalidDataException($"{file}:{i + 1}: unsupported harness directive {key}");
                         if (key is "grant" or "revoke" or "max_storage_bytes" && pending.TryGetValue(key, out var previous)) pending[key] = previous + "\n" + match.Groups[2].Value;
                         else if (!pending.TryAdd(key, match.Groups[2].Value)) throw new InvalidDataException($"duplicate directive {key}");
@@ -233,6 +233,7 @@ internal static partial class Corpus
             if (pair.Length != 2) throw new InvalidDataException("invalid variable directive");
             session.SetVar(pair[0].Trim(), pair[1].Trim());
         }
+        session.SetAllowHostKernels(!record.Directives.TryGetValue("allow_host_kernels", out var kernels) || kernels == "on");
         session.SetAllowDdl(!record.Directives.TryGetValue("allow_ddl", out var ddl) || ddl == "on");
         session.SetAllowTempDdl(record.Directives.TryGetValue("allow_temp_ddl", out var tempDdl) ? tempDdl == "on" : ddl != "off");
         session.SetTempStorageLimit(record.Directives.TryGetValue("max_temp_storage_bytes", out var tempLimit) ? long.Parse(tempLimit, CultureInfo.InvariantCulture) : 1024L * 1024 * 1024);

@@ -13,6 +13,7 @@ final class WithPlan implements QueryPlan {
     }
     public List<String> names() { return body.names(); }
     public List<SqlType> types() { return body.types(); }
+    public List<SqlType> declaredTypes() { return body.declaredTypes(); }
     public List<CollationDerivation> collations() { return body.collations(); }
     private final PlanMetrics metrics = new PlanMetrics();
     public void requireAnalyze() { body.requireAnalyze(); for (var cte : syntax.ctes()) environment.cte(cte.name()).requireAnalyze(); }

@@ -292,7 +292,7 @@ internal struct AggregateQueryPlan {
                 let result = ResolvedExpression(type: plan.resultType, node: .column(slot), position: position, collation: derivation)
                 resolvedCalls[occurrence] = result; return result
             }
-            if call.star && call.name.description != "count" { throw JedError("42883", "aggregate takes an argument") }
+            if call.star && call.name.description != "count" && !AggregatePlan.isHostAggregate(call.name.description) { throw JedError("42883", "aggregate takes an argument") }
             let collector = resolver.resolveAggregate
             let rewrite = resolver.rewriteResolved
             let windowCollector = resolver.resolveWindow
@@ -303,6 +303,7 @@ internal struct AggregateQueryPlan {
             resolver.groupedColumns = nil
             defer { resolver.resolveAggregate = collector; resolver.rewriteResolved = rewrite; resolver.resolveWindow = windowCollector; resolver.groupedColumns = grouped }
             var arguments = try call.arguments.map { try resolver.resolve($0.value) }
+            try AggregatePlan.adaptArguments(call, &arguments, resolver: resolver)
             // The two string_agg slots adopt unknown string/NULL operands only
             // after an exact family match has failed (aggregates.md §23).
             if call.name.description == "string_agg", arguments.count == 2 {

@@ -62,6 +62,13 @@ final class SetPlan implements QueryPlan {
     @Override public List<CollationDerivation> collations() { return List.copyOf(collations); }
     @Override public List<String> names() { return left.names(); }
     @Override public List<SqlType> types() { return List.copyOf(types); }
+    @Override public List<SqlType> declaredTypes() {
+        var output = new ArrayList<>(types);
+        var a = left.declaredTypes(); var b = right.declaredTypes();
+        for (int i = 0; i < types.size(); i++)
+            if (a.get(i).hasDomain() && a.get(i).declared().equals(b.get(i).declared())) output.set(i, a.get(i));
+        return List.copyOf(output);
+    }
     private List<SqlValue> convert(Row row, CostMeter meter, List<ScalarPlan.Expression> adapted) {
         List<SqlValue> values = new ArrayList<>();
         for (int c = 0; c < types.size(); c++) {

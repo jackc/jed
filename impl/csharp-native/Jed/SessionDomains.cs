@@ -4,6 +4,8 @@ public sealed partial class Session
 {
     private long tempStorageLimit;
     private bool allowDdl;
+    private bool allowHostKernels;
+    public void SetAllowHostKernels(bool allowed) { using var operation = Enter(); allowHostKernels = allowed; }
     private bool allowTempDdl;
     public void SetTempStorageLimit(long maximum)
     {
@@ -14,6 +16,8 @@ public sealed partial class Session
     private void CheckDdl(StatementSyntax statement, bool temporary)
     {
         if (statement is SelectSyntax or InsertSyntax or UpdateSyntax or DeleteSyntax or MergeSyntax or WithStatementSyntax or TransactionSyntax) return;
+        if (!allowHostKernels && statement is DefinitionSyntax { Operation: "create", Definition: CatalogFunction f } && f.Kernel.Contains('.'))
+            throw new SqlException(SqlStates.InsufficientPrivilege, "host kernels are not allowed");
         if (!(temporary && statement is not (AnalyzeSyntax or ReindexSyntax) ? allowTempDdl : allowDdl)) throw new SqlException(SqlStates.InsufficientPrivilege, "DDL is not allowed");
     }
     private Database? temporaryDatabase;

@@ -51,7 +51,7 @@ public sealed partial class Session : IAsyncDisposable
         unicodeData = options.UnicodeData ?? environment.UnicodeData;
         this.options = options; defaultPrivileges = options.DefaultPrivileges;
         if (options.MaxTempStorageBytes < 0 || options.TempBuffers < 0) throw new ArgumentOutOfRangeException(nameof(options));
-        tempStorageLimit = options.MaxTempStorageBytes; allowDdl = options.AllowDdl; allowTempDdl = options.AllowTempDdl ?? options.AllowDdl;
+        tempStorageLimit = options.MaxTempStorageBytes; allowDdl = options.AllowDdl; allowHostKernels = options.AllowHostKernels; allowTempDdl = options.AllowTempDdl ?? options.AllowDdl;
         LifetimeMaxCost = options.LifetimeMaxCost; MaxQueryMemoryBytes = Math.Max(0, options.MaxQueryMemoryBytes);
     }
 

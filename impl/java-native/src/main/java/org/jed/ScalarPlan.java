@@ -7,7 +7,10 @@ import java.util.List;
 final class ScalarPlan implements QueryPlan {
     interface Eval { SqlValue run(CostMeter meter); }
     /** {@code folded}: a fold-domain constant (a literal or a plan-time fold, never a parameter), whose implicit coercions fold too. */
-    record Expression(SqlType type, Eval eval, boolean constant, CollationDerivation collation, boolean folded) {
+    record Expression(SqlType type, Eval eval, boolean constant, CollationDerivation collation, boolean folded, SqlType declaredType) {
+        Expression(SqlType type, Eval eval, boolean constant, CollationDerivation collation, boolean folded) {
+            this(type.erased(), eval, constant, collation, folded, type);
+        }
         Expression(SqlType type, Eval eval, boolean constant, CollationDerivation collation) { this(type, eval, constant, collation, false); }
         Expression(SqlType type, Eval eval, boolean constant) { this(type, eval, constant, CollationDerivation.NONE); }
         Expression(SqlType type, Eval eval) { this(type, eval, false); }
@@ -43,13 +46,16 @@ final class ScalarPlan implements QueryPlan {
     }
     /** A virtual generated column's expansion source: its table, catalog name, generation expression, and declared type. */
     record Virtual(String table, String column, SqlParser.StoredExpression expression, SqlType type) {}
-    record Binding(List<String> qualifier, String name, SqlType type, boolean qualifiedOnly, boolean scalarFunction, CollationDerivation collation, WholeField whole) {
+    record Binding(List<String> qualifier, String name, SqlType type, boolean qualifiedOnly, boolean scalarFunction, CollationDerivation collation, WholeField whole, SqlType declaredType) {
+        Binding(List<String> qualifier, String name, SqlType type, boolean qualifiedOnly, boolean scalarFunction, CollationDerivation collation, WholeField whole) {
+            this(qualifier, name, type.erased(), qualifiedOnly, scalarFunction, collation, whole, type);
+        }
         Binding(List<String> qualifier, String name, SqlType type, boolean qualifiedOnly, boolean scalarFunction, CollationDerivation collation) { this(qualifier, name, type, qualifiedOnly, scalarFunction, collation, new WholeField(name, false, false, !qualifiedOnly)); }
-        Binding catalog(String fieldName, boolean notNull) { return new Binding(qualifier, name, type, qualifiedOnly, scalarFunction, collation, new WholeField(fieldName, notNull, whole.nullable(), whole.allowed(), whole.relation(), whole.virtual())); }
-        Binding extendNulls(boolean nullable) { return new Binding(qualifier, name, type, qualifiedOnly, scalarFunction, collation, new WholeField(whole.name(), whole.notNull(), nullable || whole.nullable(), whole.allowed(), whole.relation(), whole.virtual())); }
-        Binding hidden(boolean hidden) { return new Binding(qualifier, name, type, hidden, scalarFunction, collation, whole); }
-        Binding wholeAllowed(boolean allowed) { return new Binding(qualifier, name, type, qualifiedOnly, scalarFunction, collation, new WholeField(whole.name(), whole.notNull(), whole.nullable(), allowed, whole.relation(), whole.virtual())); }
-        Binding relation(Object relation, Virtual virtual) { return new Binding(qualifier, name, type, qualifiedOnly, scalarFunction, collation, new WholeField(whole.name(), whole.notNull(), whole.nullable(), whole.allowed(), relation, virtual)); }
+        Binding catalog(String fieldName, boolean notNull) { return new Binding(qualifier, name, declaredType, qualifiedOnly, scalarFunction, collation, new WholeField(fieldName, notNull, whole.nullable(), whole.allowed(), whole.relation(), whole.virtual())); }
+        Binding extendNulls(boolean nullable) { return new Binding(qualifier, name, declaredType, qualifiedOnly, scalarFunction, collation, new WholeField(whole.name(), whole.notNull(), nullable || whole.nullable(), whole.allowed(), whole.relation(), whole.virtual())); }
+        Binding hidden(boolean hidden) { return new Binding(qualifier, name, declaredType, hidden, scalarFunction, collation, whole); }
+        Binding wholeAllowed(boolean allowed) { return new Binding(qualifier, name, declaredType, qualifiedOnly, scalarFunction, collation, new WholeField(whole.name(), whole.notNull(), whole.nullable(), allowed, whole.relation(), whole.virtual())); }
+        Binding relation(Object relation, Virtual virtual) { return new Binding(qualifier, name, declaredType, qualifiedOnly, scalarFunction, collation, new WholeField(whole.name(), whole.notNull(), whole.nullable(), whole.allowed(), relation, virtual)); }
         boolean virtual() { return whole.virtual() != null; }
         Binding(List<String> qualifier, String name, SqlType type, boolean qualifiedOnly, boolean scalarFunction) { this(qualifier, name, type, qualifiedOnly, scalarFunction, CollationDerivation.NONE); }
         Binding(List<String> qualifier, String name, SqlType type) { this(qualifier, name, type, false, false); }
@@ -78,6 +84,7 @@ final class ScalarPlan implements QueryPlan {
     @Override public List<String> names() { return names; }
     @Override public List<CollationDerivation> collations() { return projections.stream().map(Expression::collation).toList(); }
     @Override public List<SqlType> types() { return projections.stream().map(Expression::type).toList(); }
+    @Override public List<SqlType> declaredTypes() { return projections.stream().map(Expression::declaredType).toList(); }
 
     static ScalarPlan resolve(SqlParser.Select syntax, SqlValue[] args) {
         return resolve(syntax, args, null);
@@ -241,7 +248,8 @@ final class ScalarPlan implements QueryPlan {
         Resolver schemaFunctions(List<HostFunction> functions) { schemaFunctions = List.copyOf(functions); return this; }
         List<HostFunction> hostFunctions() { return schemaFunctions != null ? schemaFunctions : meter() == null ? List.of() : meter().environment().functions(); }
         List<HostDependencies.Dependency> routinePins;
-        Resolver pinned(List<HostDependencies.Dependency> pins) { routinePins = pins; return this; }
+        HostRegistry pinnedRegistry;
+        Resolver pinned(List<HostDependencies.Dependency> pins) { routinePins = pins; pinnedRegistry = null; return this; }
         Resolver persisted() { persistedCollations = true; return this; }
         boolean persistedCollations() { return persistedCollations; }
         CostMeter meter() { return environment == null ? null : environment.meter(); }
@@ -322,7 +330,7 @@ final class ScalarPlan implements QueryPlan {
                 for (Resolver scope = this; scope != null; scope = scope.outer) before.add(scope.referenceUsage());
                 Expression result = resolveInner(syntax, context);
                 boolean folded = result.folded || (syntax instanceof SqlParser.Literal || syntax instanceof SqlParser.StoredValue) && result.constant && ConstantFolding.foldable(result);
-                result = new Expression(result.type, result.eval, (result.constant || constantSyntax(syntax, constants)) && immutableHostCalls(syntax), CollationDerivation.derive(syntax, result.type, this, result.collation), folded);
+                result = new Expression(result.declaredType, result.eval, (result.constant || constantSyntax(syntax, constants)) && immutableHostCalls(syntax), CollationDerivation.derive(syntax, result.type, this, result.collation), folded);
                 boolean[] local = new boolean[before.size()], inherited = new boolean[before.size()];
                 int index = 0;
                 for (Resolver scope = this; scope != null; scope = scope.outer, index++) {
@@ -344,6 +352,7 @@ final class ScalarPlan implements QueryPlan {
             inner.kernelInputs = inputs;
             List<SqlParser.Expr> slots = new ArrayList<>();
             for (int i = 0; i < inputs.size(); i++) slots.add(new SqlParser.ColumnSlot(i));
+            if (fact.builtin().equals("not")) return inner.unary(new SqlParser.Unary("not", slots.getFirst()));
             for (var op : OperatorCatalog.FACTS) {
                 if (!op.name().equals(fact.builtin()) || op.arity() != slots.size() || op.symbol().isEmpty()) continue;
                 return slots.size() == 1 ? inner.unary(new SqlParser.Unary(op.symbol(), slots.getFirst()))
@@ -380,6 +389,10 @@ final class ScalarPlan implements QueryPlan {
                     Expression refolded = ConstantFolding.refold(stored, context, this, meter());
                     // An f32 constant meets an f64 context through the widening §3.7 folds.
                     return refolded.type() == SqlType.F32 && context == SqlType.F64 && refolded.constant() ? ConstantFolding.coerced(refolded, SqlType.F64) : refolded;
+                }
+                if (stored.origin() instanceof SqlParser.Cast cast) {
+                    SqlType declared = declaredType(cast.target());
+                    if (declared.hasDomain()) return new Expression(declared, ignored -> stored.value(), true);
                 }
                 return constant(stored.value());
             }
@@ -434,7 +447,7 @@ final class ScalarPlan implements QueryPlan {
                 if (plan == null) return base;
                 // A cast to a domain is one more node (one operator_eval), then the plan (domain.md §3).
                 boolean domainCast = declared.hasDomain();
-                return new Expression(base.type, meter -> { SqlValue value = base.run(meter); if (domainCast) meter.operation(); plan.apply(value, meter); return value; }, false, base.collation());
+                return new Expression(declared, meter -> { SqlValue value = base.run(meter); if (domainCast) meter.operation(); plan.apply(value, meter); return value; }, false, base.collation());
             }
             if (syntax instanceof SqlParser.Unary unary) return unary(unary);
             if (syntax instanceof SqlParser.Binary binary) return binary(binary, false);
@@ -518,7 +531,7 @@ final class ScalarPlan implements QueryPlan {
                         Binding binding = bindings.get(i);
                         if (!binding.whole().allowed() || !binding.qualifier().equals(name.parts())) continue;
                         if (binding.scalarFunction()) { markTouched(i); int column = i; return new Expression(binding.type(), ignored -> frame.values.get(column), false, binding.collation()); }
-                        positions.add(i); fields.add(new SqlType.Field(binding.whole().name(), binding.type()));
+                        positions.add(i); fields.add(new SqlType.Field(binding.whole().name(), binding.declaredType()));
                         if (binding.virtual()) virtuals.put(i, virtualExpansion(i));
                         nullable |= binding.whole().nullable(); if (sentinel < 0 && binding.whole().notNull()) sentinel = i;
                     }
@@ -568,7 +581,7 @@ final class ScalarPlan implements QueryPlan {
             markTouched(index);
             Binding binding = bindings.get(index);
             if (binding.virtual()) return virtualExpansion(index);
-            return new Expression(binding.type, ignored -> frame.values.get(index), false, binding.collation());
+            return new Expression(binding.declaredType, ignored -> frame.values.get(index), false, binding.collation());
         }
         /**
          * A virtual column's expansion (generated-columns.md §5.1–§5.3): its generation expression over the same
@@ -590,7 +603,7 @@ final class ScalarPlan implements QueryPlan {
             }
             boolean nullable = binding.whole().nullable() && !nullPropagating(virtual.expression().expression());
             if (nullable && guard < 0) throw new SqlException("0A000", "cannot read virtual generated column \"" + virtual.column() + "\" of a relation an outer join may NULL-extend");
-            Resolver body = new Resolver(arguments, scope, frame, environment, null);
+            Resolver body = new Resolver(arguments, scope, frame, environment, null).pinned(virtual.expression().dependencies());
             body.touchObserver = this::markTouched;
             SqlType type = virtual.type();
             Expression bare = body.resolve(virtual.expression(), type.isComposite() ? null : type);
@@ -787,7 +800,7 @@ final class ScalarPlan implements QueryPlan {
             String op = syntax.op();
             if ((op.equals("-") || op.equals("+")) && unknownOperand(syntax.value())) throw new SqlException("42725", "operator is not unique: " + op + " unknown");
             Expression operand = resolve(syntax.value(), op.equals("not") ? SqlType.BOOLEAN : null);
-            if (SqlParser.prefixOperator(op) || op.equals("-") && operand.type.kind() == SqlType.Kind.HOST) {
+            if (SqlParser.prefixOperator(op) || op.equals("-") && !operand.type.isNumeric() && operand.type.kind() != SqlType.Kind.INTERVAL) {
                 Expression host = HostOperators.prefix(syntax, operand, this);
                 if (host != null) return host;
                 throw new SqlException("42883", "operator does not exist: " + op + " " + operand.type);
@@ -1195,7 +1208,7 @@ final class ScalarPlan implements QueryPlan {
             throw new SqlException("42809", name + " is not an aggregate function");
         }
         private Expression call(SqlParser.Call syntax) {
-            if (syntax.star() && AggregatePlan.aggregateName(syntax.name()))
+            if (syntax.star() && AggregatePlan.aggregateCall(syntax))
                 throw new SqlException("42803", "aggregate is not allowed in this context");
             checkScalarStar(syntax);
             Expression host = HostFunctions.resolve(syntax, this); if (host != null) { HostFunctions.Call node = (HostFunctions.Call)host.eval(); node.frame = frame; hostCalls.computeIfAbsent(syntax, ignored -> new ArrayList<>()).add(node); return host; }
@@ -1257,7 +1270,7 @@ final class ScalarPlan implements QueryPlan {
                     return value.isNull() ? SqlValue.nullValue(SqlType.DECIMAL) : TemporalFunctions.extract(field.text(), value, false, meter);
                 });
             }
-            if (AggregatePlan.aggregateName(syntax.name())) throw new SqlException("42803", "aggregate is not allowed in this context");
+            if (AggregatePlan.aggregateCall(syntax)) throw new SqlException("42803", "aggregate is not allowed in this context");
             if (syntax.distinct() || syntax.star() || !syntax.order().isEmpty() || syntax.filter() != null) {
                 throw new SqlException("42809", "aggregate decoration on scalar function");
             }

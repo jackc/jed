@@ -7,6 +7,7 @@ interface RelationPlan extends QueryPlan {
     record FunctionalKey(List<Integer> determinant, List<Integer> dependent) {}
     default List<FunctionalKey> functionalKeys() { return List.of(); }
     List<ScalarPlan.Binding> bindings();
+    @Override default List<SqlType> declaredTypes() { return bindings().stream().map(ScalarPlan.Binding::declaredType).toList(); }
     @Override default List<CollationDerivation> collations() { return bindings().stream().map(ScalarPlan.Binding::collation).toList(); }
     void touch(boolean[] columns);
     default boolean baseIsland() { return false; }

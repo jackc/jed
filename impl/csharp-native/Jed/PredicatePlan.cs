@@ -53,20 +53,27 @@ internal static class PredicatePlan
             return true;
         }
         // planner.md §3.5: a regex traps only when its pattern fails to compile.
-        if (expression.Op == "regex" && Value(expression.Args[0]))
+        if (expression.Op == "regex" || expression.Regex?.Name == "regexp_like")
         {
-            if (expression.Regex?.Program is not null) return true;
-            if (expression.Args[1] is not { Op: "constant", ParameterUnbound: false } literal) return false;
-            if (literal.Constant.IsNull) return true;
-            if (expression.Regex is null || expression.Regex.Flags.Contains('i')) return false;
-            try { _ = RegexProgram.Compile(literal.Constant.AsText(), expression.Regex.Flags, null); return true; } catch (SqlException) { return false; }
+            if (!Value(expression.Args[0])) return false;
+            if (expression.Regex is not { } regex) return false;
+            if (expression.Args.Skip(1).Any(arg => arg.Op != "constant" || arg.ParameterUnbound)) return false;
+            if (expression.Args.Skip(1).Any(arg => arg.Constant.IsNull)) return true;
+            var flags = regex.FlagsIndex < 0 ? regex.Flags : expression.Args[regex.FlagsIndex].Constant.AsText();
+            if (flags.Any(flag => flag != 'i')) return false;
+            if (regex.Program is not null) return true;
+            if (flags.Length != 0) return false;
+            try { _ = RegexProgram.Compile(expression.Args[1].Constant.AsText(), flags, null); return true; }
+            catch (SqlException) { return false; }
         }
         if (expression.Op == "similar" && Value(expression.Args[0]))
         {
             if (expression.Similar?.Pattern is not null) return true;
-            if (expression.Args.Length != 2 || expression.Args[1] is not { Op: "constant", ParameterUnbound: false } literal) return false;
-            if (literal.Constant.IsNull) return true;
-            try { _ = SimilarPattern.Compile(SimilarPattern.Translate(literal.Constant.AsText(), "\\"), false); return true; } catch (SqlException) { return false; }
+            if (expression.Args.Skip(1).Any(arg => arg.Op != "constant" || arg.ParameterUnbound)) return false;
+            if (expression.Args.Skip(1).Any(arg => arg.Constant.IsNull)) return true;
+            var escape = expression.Args.Length == 3 ? expression.Args[2].Constant.AsText() : @"\";
+            try { _ = SimilarPattern.Compile(SimilarPattern.Translate(expression.Args[1].Constant.AsText(), escape), false); return true; }
+            catch (SqlException) { return false; }
         }
         return expression.Type == SqlType.Boolean && Value(expression);
     }
@@ -80,6 +87,11 @@ internal static class PredicatePlan
         if (expression.Op is "/" or "%" && expression.Type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 && expression.Args.Length == 2 &&
             expression.Args[1] is { Op: "constant", ParameterUnbound: false } divisor && Value(expression.Args[0]))
             return divisor.Constant.IsNull || divisor.Constant.AsInteger() is not (0 or -1);
+        if (expression.Op == "call" && expression.Text is "substr" or "substring" && expression.Regex is null && expression.Similar is null
+            && expression.Args.Length is 2 or 3 && expression.Args[1].Type.IsInteger() && expression.Args.All(Value))
+            return expression.Args.Length == 2 || expression.Args[2] is { Op: "constant", ParameterUnbound: false } length
+                && (length.Constant.IsNull || length.Constant.AsInteger() >= 0);
+        if (expression.Regex?.Name == "regexp_like") return Safe(expression);
         if (expression.Op is "cast" or "promote")
             return expression.Target?.Precision is null && (expression.Op == "promote" && expression.Type == expression.Args[0].Type || PlannerFacts.SafeCasts.Contains((expression.Args[0].Type, expression.Type))) && Value(expression.Args[0]);
         return expression.Function is { } function && PlannerFacts.SafeFunctions.Contains(function.Name, StringComparer.Ordinal) && expression.Args.All(Value);

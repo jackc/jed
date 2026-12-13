@@ -9,6 +9,7 @@ module JedNative
     CATALOG_COLUMNS = {
       'jed_aggregates' => %w[name arguments transition_function state_type final_function initial_condition kernel definition].map { |name| [name, 'text'] },
       'jed_operators' => %w[name left_type right_type function commutator negator restrict definition].map { |name| [name, 'text'] },
+      'jed_casts' => %w[source target function context definition].map { |name| [name, 'text'] },
       'jed_functions' => %w[name arguments result kernel definition].map { |name| [name, 'text'] },
       'jed_tables' => [['name', 'text']],
       'jed_columns' => [['table_name', 'text'], ['name', 'text'], ['ordinal', 'i32'], ['type', 'text'], ['not_null', 'boolean'], ['pk_ordinal', 'i32'], ['column_default', 'text'], ['identity_generation', 'text'], ['generation_expression', 'text'], ['generation_kind', 'text']],
@@ -99,6 +100,7 @@ module JedNative
       case name
       when 'jed_aggregates' then scope == 'main' ? aggregate_catalog_rows : []
       when 'jed_operators' then scope == 'main' ? operator_catalog_rows : []
+      when 'jed_casts' then scope == 'main' ? cast_catalog_rows : []
       when 'jed_functions' then scope == 'main' ? function_catalog_rows : []
       when 'jed_tables' then tables.reject { |table| table[:matview] }.map { |table| [table[:name]] }
       when 'jed_matviews'

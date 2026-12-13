@@ -132,7 +132,11 @@ public struct HostFunction: Sendable {
     internal private(set) var boundKernel: ScalarKernel?
     /// Present only when the implementation came from this catalog. SQL
     /// signatures use declared spelling, even for concrete builtin types.
+    internal private(set) var typedKernel: HostScalarKernel?
+    internal private(set) var declaredArguments: [SQLText]?
     internal var sqlDefinition: CatalogDefinition?
+    public var parameterNames: [SQLText?] = []
+    public var defaults: [SQLText?] = []
     internal var storedArguments: [CatalogSignatureSlot] {
         sqlDefinition?.arguments.map(CatalogSignatureSlot.spelling) ?? argumentTypes.map(CatalogSignatureSlot.init)
     }
@@ -222,11 +226,18 @@ public struct HostFunction: Sendable {
             }
             do { return try ContainerCasts.store(value, to: TypeDescriptor(.scalar(result))) }
             catch { throw JedError("22000", "host function returned a value outside its declared type") }
-        default: throw JedError("22000", "host function returned a value outside its declared type")
+        case .enumType(let type):
+            if case .enumValue(let member) = value,
+               type.labels.contains(where: { $0.sortKey == member.sortKey && $0.label == member.label }) { return value }
+            throw JedError("22000", "host returned an invalid enum")
+        default:
+            do { return try ContainerCasts.store(value, to: TypeDescriptor(resultType)) }
+            catch { throw JedError("22000", "host function returned a value outside its declared type") }
         }
     }
     internal func evaluate(_ values: [SQLValue]) throws -> SQLValue {
-        guard values.count == arguments.count else { throw JedError("22000", "host function argument count mismatch") }
+        if typedKernel != nil { return try evaluateTyped(values, types: argumentTypes) }
+        guard values.count == argumentTypes.count else { throw JedError("22000", "host function argument count mismatch") }
         if values.contains(where: \.isNull) { return .null }
         if let kernel { return try validateResult(kernel(values)) }
         guard let batchKernel else { throw JedError("22023", "host function has no kernel") }
@@ -268,7 +279,12 @@ public final class Environment: Sendable {
     internal var signatures: [HostFunctionSignature] {
         functions.enumerated().map { index, function in
             HostFunctionSignature(id: UInt64(index), name: function.name, arguments: function.argumentTypes,
-                                  result: function.resultType, cost: function.cost, volatility: function.volatility.rawValue)
+                                  result: function.resultType, cost: function.cost,
+                                  nullBehavior: function.typedKernel?.strict == false ? "called" : "propagates",
+                                  volatility: function.volatility.rawValue,
+                                  declared: function.declaredArguments, variadic: function.sqlDefinition?.variadic ?? false,
+                                  parameterNames: function.sqlDefinition?.parameterNames ?? function.parameterNames,
+                                  defaults: function.sqlDefinition?.defaults ?? function.defaults)
         }
     }
     internal func call(_ id: UInt64, arguments: [SQLValue]) throws -> SQLValue {
@@ -304,14 +320,17 @@ public struct EnvironmentBuilder {
     public mutating func register(_ function: HostFunction) throws {
         var function = function
         try function.resolveNames(hosts)
-        let implementations = [function.kernel != nil, function.batchKernel != nil, function.boundKernel != nil]
+        let implementations = [function.kernel != nil, function.batchKernel != nil, function.boundKernel != nil, function.typedKernel != nil]
         guard function.cost >= 0, implementations.filter({ $0 }).count == 1 else {
             throw JedError("22023", "host function requires a nonnegative cost and exactly one kernel")
         }
-        guard !hosts.aggregates.contains(where: { $0.name == function.name.description }) else {
+        guard !hosts.aggregates.contains(where: { $0.name == function.name.description }),
+              !hosts.engineAggregates.contains(where: { $0.name == function.name.description }) else {
             throw JedError("42723", "function \(function.name) already exists as a host aggregate")
         }
-        guard !functions.contains(where: { $0.name == function.name && $0.argumentTypes == function.argumentTypes }) else {
+        if let other = functions.first(where: { $0.name == function.name && $0.argumentTypes == function.argumentTypes
+            && $0.declaredArguments == function.declaredArguments }) {
+            if function.sqlDefinition != nil && other.sqlDefinition == nil { return }
             throw JedError("42723", "host function signature already exists")
         }
         functions.append(function)
@@ -350,6 +369,45 @@ public struct EnvironmentBuilder {
             result: host.resultType, cost: host.cost, volatility: host.volatility.rawValue)
         hosts.prefixOperators[symbol, default: []].append(signature)
     }
+    public mutating func registerKernelAggregate(name: String, arguments: [String], kernel: String) throws {
+        let alias = try EngineAggregate(name: name, arguments: arguments, kernel: kernel, hosts: hosts)
+        guard !hosts.engineAggregates.contains(where: { $0.name == name && $0.arguments == arguments }),
+              !hosts.aggregates.contains(where: { $0.name == name && $0.argumentNames == arguments }),
+              !functions.contains(where: { $0.name.description == name }),
+              !GeneratedSpec.functions.contains(where: { $0.name == name && $0.kind != "aggregate" }) else {
+            throw JedError("42723", "function already exists with the same argument types")
+        }
+        hosts.engineAggregates.append(alias)
+    }
+
+    mutating func registerSQLAggregate(_ entry: CatalogDefinition) throws {
+        let name = entry.name.description, args = entry.arguments
+        if entry.flags == 128 {
+            return try registerKernelAggregate(name: name, arguments: args.map(\.description), kernel: entry.implementation.description)
+        }
+        guard let state = entry.attributes["stype"], entry.directCount == nil else {
+            throw JedError("42883", "aggregate state unavailable")
+        }
+        func support(_ attribute: String, _ args: [SQLText]) throws -> HostFunction? {
+            guard let name = entry.attributes[attribute] else { return nil }
+            guard let function = functions.first(where: { $0.name == name && $0.storedArguments.map(\.name) == args })
+                else { throw JedError("42883", "aggregate support function unavailable") }
+            return function
+        }
+        guard let step = try support("sfunc", [state] + args) else { throw JedError("42883", "aggregate step unavailable") }
+        let final = try support("finalfunc", [state])
+        var aggregate = HostAggregate(name: name, arguments: args.map(\.description), state: state.description,
+                                      result: final?.resultType.name ?? state.description,
+                                      step: { try step.evaluate([$0] + $1) })
+        aggregate.transitionFunction = step
+        aggregate.finalFunction = final
+        aggregate.cost = step.cost
+        if let initial = entry.attributes["initcond"], let type = hosts.resolveSlot(state.description) {
+            aggregate.initial = try ContainerText.input(initial, to: type)
+        }
+        try registerAggregate(aggregate)
+    }
+
     /// A host aggregate (extensibility.md §4.2.3).
     public mutating func registerAggregate(_ aggregate: HostAggregate) throws {
         var aggregate = aggregate
@@ -360,16 +418,16 @@ public struct EnvironmentBuilder {
         aggregate.argumentTypes = try aggregate.argumentNames.map(slot)
         aggregate.stateType = try slot(aggregate.stateName)
         aggregate.resultType = try slot(aggregate.resultName)
-        guard aggregate.cost >= 0, !aggregate.argumentTypes.isEmpty else { throw JedError("22023", "host aggregate \(aggregate.name): invalid declaration") }
+        guard aggregate.cost >= 0, !aggregate.argumentTypes.isEmpty || aggregate.initial != nil else { throw JedError("22023", "host aggregate \(aggregate.name): invalid declaration") }
         if aggregate.laneStep != nil {
             for type in aggregate.argumentTypes where HostLaneForm(type) == nil {
                 throw JedError("22023", "host aggregate \(aggregate.name): a lane step cannot take type \(type.name)")
             }
         }
-        if aggregate.final == nil, aggregate.stateType != aggregate.resultType {
+        if aggregate.final == nil, aggregate.finalFunction == nil, aggregate.stateType != aggregate.resultType {
             throw JedError("22023", "host aggregate \(aggregate.name): without a final function the state type must be the result type")
         }
-        if aggregate.initial == nil, aggregate.argumentTypes[0] != aggregate.stateType {
+        if aggregate.initial == nil, aggregate.transitionFunction?.typedKernel?.strict != false, aggregate.argumentTypes.first != aggregate.stateType {
             throw JedError("22023", "host aggregate \(aggregate.name): without an initial state the first argument must be of the state type")
         }
         if let initial = aggregate.initial {
@@ -394,4 +452,36 @@ public struct EnvironmentBuilder {
         }
     }
     public func build() -> Environment { Environment(self) }
+}
+
+extension EnvironmentBuilder {
+    public mutating func registerKernel(_ kernel: HostScalarKernel) throws {
+        guard kernel.cost >= 0, !kernel.name.isEmpty else { throw JedError("22023", "invalid host kernel") }
+        guard hosts.scalarKernels[kernel.name] == nil && GeneratedSpec.kernels[kernel.name] == nil else {
+            throw JedError("42723", "kernel already registered")
+        }
+        hosts.scalarKernels[kernel.name] = kernel
+    }
+}
+
+extension HostFunction {
+    init(name: SQLText, arguments: [SQLType], result: SQLType, declared: [SQLText], kernel: HostScalarKernel) {
+        self.init(name: name, arguments: [], result: .bytea, cost: kernel.cost,
+                  volatility: kernel.volatility, crossCore: true,
+                  componentID: SQLText(validatedUTF8: Array(kernel.name.utf8)), semanticVersion: kernel.version)
+        self.argumentTypes = arguments; self.resultType = result
+        self.declaredArguments = declared; self.typedKernel = kernel
+    }
+
+    func evaluateTyped(_ values: [SQLValue], types: [SQLType]) throws -> SQLValue {
+        guard let typedKernel, values.count == argumentTypes.count, types.count == argumentTypes.count else {
+            throw JedError("22000", "invalid host function invocation")
+        }
+        if typedKernel.strict && values.contains(where: \.isNull) { return .null }
+        return try validateResult(typedKernel.evaluate(types, values))
+    }
+}
+
+extension EnvironmentBuilder {
+    mutating func useSignatureTypes(_ types: TypeNamespace) { hosts.signatureTypes = types }
 }

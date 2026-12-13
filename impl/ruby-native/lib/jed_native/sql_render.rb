@@ -19,6 +19,7 @@ module JedNative
       base = identifier(base) unless base.match?(/\A[a-z][a-z_0-9]*\z/)
       if modifier
         values = modifier.is_a?(Hash) ? [modifier[:precision], modifier[:scale]].compact : Array(modifier)
+        values = values.map { |v| v.is_a?(String) ? identifier(v) : v }
         base += " ( #{values.join(' , ')} )" unless values.empty?
       end
       base + (array ? ' [ ]' : '')

@@ -28,7 +28,7 @@ internal static class RegexResolve
     private static RegexCall Descriptor(string name, Resolved[] args, int flagsIndex, string flags, UnicodeData? unicode)
     {
         if (flagsIndex >= args.Length) flagsIndex = -1;
-        var constantFlags = flagsIndex < 0 || args[flagsIndex].Op == "constant" && !args[flagsIndex].Constant.IsNull;
+        var constantFlags = flagsIndex < 0 || args[flagsIndex].Op == "constant" && args[flagsIndex].ParameterIndex == 0 && !args[flagsIndex].Constant.IsNull;
         if (constantFlags && flagsIndex >= 0) flags = args[flagsIndex].Constant.AsText();
         RegexProgram? program = null;
         if (constantFlags)

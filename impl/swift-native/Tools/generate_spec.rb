@@ -14,7 +14,7 @@ require "fileutils"
 
 module SwiftSpecGenerator
   ROOT = File.expand_path("../../..", __dir__)
-  BASELINE = "75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8"
+  BASELINE = "f923bb69e57540f50d301033f521203c963cc263"
   INPUTS = %w[
     spec/integrity/findings.toml
     spec/types/scalars.toml
@@ -81,7 +81,7 @@ module SwiftSpecGenerator
   )
   abort "cannot list frozen conformance corpus: #{corpus_error}" unless corpus_status.success?
   CORPUS_INPUTS = corpus_listing.lines.map(&:strip).select { |path| path.end_with?(".test") }.sort.freeze
-  abort "frozen corpus inventory changed" unless CORPUS_INPUTS.length == 1055 &&
+  abort "frozen corpus inventory changed" unless CORPUS_INPUTS.length == 1061 &&
     CORPUS_INPUTS.count { |path| path.include?("/concurrency/") } == 8
 
   process_listing, process_error, process_status = Open3.capture3(
@@ -211,6 +211,7 @@ module SwiftSpecGenerator
       struct KernelSlot: Sendable {
           let classes: [String]
           let types: [String]
+          let polymorphic: String?
       }
 
       struct KernelSpecFact: Sendable {
@@ -219,6 +220,11 @@ module SwiftSpecGenerator
           let result: KernelSlot
           let traps: Bool
           let preservesEquality: Bool
+          let offered: Bool
+          let strict: Bool
+          let cost: String
+          let volatility: String
+          let builtin: String
       }
 
       struct RangeSpecFact: Equatable, Sendable {
@@ -266,19 +272,22 @@ module SwiftSpecGenerator
     text << "    static let functions: [FunctionSpecFact] = [#{groups.each_index.map { |i| "functionGroup#{i}" }.join(', ')}].flatMap { $0 }\n"
     text << "    static let overloadableOperators: [String] = #{strings(catalog.fetch('overloadable_operators'))}\n"
     text << "    static let hostPredicateOperators: [String] = #{strings(catalog.fetch('host_predicate_operators'))}\n"
-    # Concrete scalar kernels whose operator cost and null behavior the Swift
-    # scalar binder supports. Evaluation remains hand-written.
-    kernels = documents.fetch("spec/functions/kernels.toml").fetch("kernel").select do |row|
-      row["cost"] == "operator_eval" && row["strict"] && row["volatility"] == "immutable" &&
-        row["args"].is_a?(Array) && row["result"].is_a?(Hash) &&
-        [*row["args"], row["result"]].all? { |slot| slot["classes"] || slot["types"] }
-    end
+    # Membership, signatures and facts are shared. Each evaluator remains handwritten.
+    kernels = documents.fetch("spec/functions/kernels.toml").fetch("kernel")
     slot = lambda do |fact|
-      ".init(classes: #{strings(fact.fetch('classes', []))}, types: #{strings(fact.fetch('types', []))})"
+      poly = fact.key?("polymorphic") ? swift_string(fact.fetch("polymorphic")) : "nil"
+      ".init(classes: #{strings(fact.fetch('classes', []))}, types: #{strings(fact.fetch('types', []))}, polymorphic: #{poly})"
     end
-    text << array("scalarKernels", "KernelSpecFact", kernels) do |row|
-      ".init(name: #{swift_string(row.fetch('name'))}, arguments: [#{row.fetch('args').map(&slot).join(', ')}], result: #{slot.call(row.fetch('result'))}, traps: #{row.fetch('traps')}, preservesEquality: #{row.fetch('preserves_equality')})"
+    groups = kernels.each_slice(48).to_a
+    groups.each_with_index do |group, index|
+      text << array("kernelGroup#{index}", "KernelSpecFact", group) do |row|
+        ".init(name: #{swift_string(row.fetch('name'))}, arguments: [#{row.fetch('args').map(&slot).join(', ')}], " \
+        "result: #{slot.call(row.fetch('result', {}))}, traps: #{row.fetch('traps')}, preservesEquality: #{row.fetch('preserves_equality')}, " \
+        "offered: #{row.fetch('host', true)}, strict: #{row.fetch('strict')}, cost: #{swift_string(row.fetch('cost'))}, " \
+        "volatility: #{swift_string(row.fetch('volatility'))}, builtin: #{swift_string(row.dig('builtin', 0, 'name') || '')})"
+      end
     end
+    text << "    static let kernels = Dictionary(uniqueKeysWithValues: [#{groups.each_index.map { |i| "kernelGroup#{i}" }.join(', ')}].flatMap { $0 }.map { ($0.name, $0) })\n"
     text << array("ranges", "RangeSpecFact", ranges) do |row|
       ".init(id: #{swift_string(row.fetch('id'))}, element: #{swift_string(row.fetch('element'))}, aliases: #{strings(row.fetch('aliases'))}, discrete: #{row.fetch('discrete')})"
     end

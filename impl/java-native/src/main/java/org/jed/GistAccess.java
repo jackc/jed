@@ -52,23 +52,30 @@ final class GistAccess {
             if (!(term instanceof SqlParser.Binary binary)) continue;
             if (opclass != null && !binary.op().equals("=")) {
                 // host-types.md §7.2: `col SYMBOL q`, resolved to one of the opclass's host operators, col uncast.
-                if (!IndexAccess.normalize(binary.left(), names, alias).equals(expected)) continue;
+                boolean reverse = !IndexAccess.normalize(binary.left(), names, alias).equals(expected);
+                if (reverse && !IndexAccess.normalize(binary.right(), names, alias).equals(expected)) continue;
                 ScalarPlan.Expression resolved;
                 try { resolved = constants.resolve(binary, null); }
                 catch (SqlException failure) { if (List.of("42703", "42P01", "42883", "42804", "42725").contains(failure.sqlState())) continue; throw failure; }
                 if (!(resolved.eval() instanceof HostFunctions.Call call) || call.function.arguments().size() != 2) continue;
                 if (!call.function.strict() || call.function.volatility() != HostFunction.Volatility.IMMUTABLE) continue;
-                SqlType left = call.function.arguments().get(0), right = call.function.arguments().get(1);
-                if (left.kind() != SqlType.Kind.HOST || !left.hostType().equals(key.type().hostType()) || call.arguments.get(0).eval() instanceof HostCasts.CastEval) continue;
-                if (!opclass.accelerates(binary.op(), TypeDirectory.name(right))) continue;
-                ScalarPlan.Expression operand;
-                try { operand = constants.resolve(binary.right(), right); }
-                catch (SqlException failure) { if (List.of("42703", "42P01").contains(failure.sqlState())) continue; throw failure; }
-                if (!operand.constant() && !(binary.right() instanceof SqlParser.Name)) continue;
-                if (!evaluate && GinAccess.subquery(binary.right())) return new Component(null, binary.op());
+                int column = reverse ? 1 : 0;
+                SqlType left = call.function.arguments().get(column), right = call.function.arguments().get(1 - column);
+                if (left.kind() != SqlType.Kind.HOST || !left.hostType().equals(key.type().hostType()) || call.arguments.get(column).eval() instanceof HostCasts.CastEval) continue;
+                String symbol = binary.op();
+                if (reverse) {
+                    symbol = null;
+                    for (var op : HostCasts.registry(constants).operators)
+                        if (op.symbol().equals(binary.op()) && op.function() == call.function) { symbol = op.commutator(); break; }
+                }
+                if (symbol == null || !opclass.accelerates(symbol, TypeDirectory.name(right))) continue;
+                var syntax = reverse ? binary.left() : binary.right();
+                ScalarPlan.Expression operand = call.arguments.get(1 - column);
+                if (!operand.constant() && !(syntax instanceof SqlParser.Name)) continue;
+                if (!evaluate && GinAccess.subquery(syntax)) return new Component(null, symbol);
                 SqlValue query = meter.unmetered(() -> operand.run(meter));
                 if (!query.isNull() && !HostCasts.base(query.type()).equals(HostCasts.base(right))) query = SqlCasts.cast(query, right, meter);
-                return new Component(query, binary.op());
+                return new Component(query, symbol);
             }
             if (opclass != null && !opclass.accelerates("=", TypeDirectory.name(key.type()))) continue;
             String strategy = binary.op(); SqlParser.Expr operand;

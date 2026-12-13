@@ -1,0 +1,42 @@
+# Zone-independent constant comparisons and differences (planner.md §3.7).
+# requires: query.constant_folding, harness.params, ddl.create_table, ddl.primary_key, dml.insert, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.where_contradiction, query.is_distinct_from, expr.arithmetic, expr.case, cast.operator, types.i32, types.timestamptz, types.interval, resource.cost_metering
+
+statement ok
+CREATE TABLE ev (id i32 PRIMARY KEY)
+
+statement ok
+INSERT INTO ev VALUES (1)
+
+# The two sides of the daylight-saving gap are an hour apart. Comparing and
+# subtracting resolved instants needs no zone and charges only the produced row.
+# cost: 1
+query BBT nosort
+SELECT timestamptz '2024-03-10 01:30:00-05' < timestamptz '2024-03-10 03:30:00-04', timestamptz '2024-03-10 01:30:00-05' IS DISTINCT FROM timestamptz '2024-03-10 06:30:00+00', timestamptz '2024-03-10 03:30:00-04' - timestamptz '2024-03-10 01:30:00-05'
+----
+true
+false
+01:00:00
+
+# An instant pair can make a filter contradictory, avoiding the scan.
+# cost: 0
+query I nosort
+SELECT id FROM ev WHERE timestamptz '2024-01-01 00:00:00+00' <> timestamptz '2024-01-01 05:30:00+05:30'
+----
+
+# A bound operand still charges at execution.
+# params: '2024-03-10 01:30:00-05'
+# cost: 2
+query T nosort
+SELECT timestamptz '2024-03-10 03:30:00-04' - $1::timestamptz
+----
+01:00:00
+
+# A failed fold must leave the error in its branch.
+query T nosort
+SELECT CASE WHEN false THEN timestamptz 'infinity' - timestamptz 'infinity' ELSE interval '1 hour' END
+----
+01:00:00
+
+# An undefined difference must still raise when reached.
+statement error 22008
+SELECT timestamptz 'infinity' - timestamptz 'infinity'

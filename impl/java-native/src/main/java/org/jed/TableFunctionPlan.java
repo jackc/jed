@@ -12,6 +12,7 @@ final class TableFunctionPlan implements RelationPlan {
     private final List<ScalarPlan.Binding> bindings;
     private final SqlType type;
     private final boolean record;
+    private final List<DomainChecks.Plan> checks = new ArrayList<>();
     private final boolean json, each, keys, path;
     private final boolean regex;
     private final ScalarPlan.Expression scalar;
@@ -35,7 +36,7 @@ final class TableFunctionPlan implements RelationPlan {
         if (fact == null) {
             if (SetReturningCatalog.FACTS.stream().anyMatch(row -> row.name().equals(function)))
                 throw new SqlException("42883", "table function argument count does not match");
-            if (AggregatePlan.aggregateName(function)) throw new SqlException("42803", "aggregate function is not allowed in FROM");
+            if (AggregatePlan.aggregateCall(callMetadata)) throw new SqlException("42803", "aggregate function is not allowed in FROM");
             scalar = environment.resolver().resolve(callMetadata, null);
             type = scalar.type();
             json = each = keys = record = false;
@@ -53,11 +54,8 @@ final class TableFunctionPlan implements RelationPlan {
         var declared = new ArrayList<SqlType>(); var unique = new java.util.HashSet<String>();
         for (SqlParser.Column column : syntax.definitions()) {
             if (!unique.add(column.name())) throw new SqlException("42701", "duplicate column name in definition list");
-            SqlType definition = resolver.type(column.type());
-            // A domain, or a composite with domain-typed fields, in a column-definition list is a follow-on (domain.md §4).
-            SqlType named = definition.kind() == SqlType.Kind.ARRAY ? definition.element() : definition;
-            if (resolver.declaredType(column.type()).hasDomain() || named.isComposite() && named.fields().stream().anyMatch(field -> field.declaredType().hasDomain()))
-                throw new SqlException("0A000", "a domain in a column definition list is not supported yet");
+            SqlType definition = resolver.declaredType(column.type());
+            checks.add(DomainChecks.plan(definition, environment));
             declared.add(definition);
         }
         if (regex) { regexInvocation = RegexFunctions.invocation(syntax.call(), resolver); type = regexInvocation.type; }
@@ -88,7 +86,7 @@ final class TableFunctionPlan implements RelationPlan {
         if (record != !declared.isEmpty()) throw new SqlException("42601", record ? "record-returning function requires a column definition list" : "column definition list requires a record-returning function");
         if (record) {
             if (type.fields().size() != declared.size()) throw SqlException.typeMismatch("function return row and query-specified return row do not match");
-            for (int i = 0; i < declared.size(); i++) if (!binaryCompatible(type.fields().get(i).type(), declared.get(i))) throw SqlException.typeMismatch("function return row and query-specified return row do not match");
+            for (int i = 0; i < declared.size(); i++) if (!binaryCompatible(type.fields().get(i).type(), declared.get(i).erased())) throw SqlException.typeMismatch("function return row and query-specified return row do not match");
         }
         if (syntax.columns().size() > (each ? 2 : 1)) throw new SqlException("42P10", "too many table-function column aliases");
         String label = syntax.alias() == null ? function : syntax.alias();
@@ -228,7 +226,12 @@ final class TableFunctionPlan implements RelationPlan {
         meter.guard(); meter.charge(Costs.GENERATED_ROW); meter.guard();
         if (!record) return new Row(names(), List.of(value));
         var fields = new ArrayList<SqlValue>();
-        for (int i = 0; i < bindings.size(); i++) fields.add(value.isNull() ? SqlValue.nullValue(bindings.get(i).type()) : binaryCoerce(value.asComposite().get(i), bindings.get(i).type()));
+        for (int i = 0; i < bindings.size(); i++) {
+            SqlType fieldType = bindings.get(i).type();
+            SqlValue field = value.isNull() ? SqlValue.nullValue(fieldType) : binaryCoerce(value.asComposite().get(i), fieldType);
+            if (checks.get(i) != null) checks.get(i).apply(field, meter);
+            fields.add(field);
+        }
         return new Row(names(), fields);
     }
     private static Decimal promote(SqlValue value) { return value.type().isInteger() ? Decimal.of(value.asInteger()) : value.asDecimal(); }

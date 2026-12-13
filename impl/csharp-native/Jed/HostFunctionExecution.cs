@@ -5,6 +5,8 @@ internal static class HostFunctionExecution
     internal static SqlValue Call(Resolved expression, SqlValue[] arguments, Meter meter, SqlValue[]? row)
     {
         var function = expression.HostFunction!;
+        if (function.ArgumentDomains?.Value is { } domains)
+            for (var i = 0; i < arguments.Length; i++) domains[i]?.Apply(arguments[i], meter);
         if (function.Strict && arguments.Any(value => value.IsNull)) return SqlValue.Null(expression.Type);
         if (function.SizeCost != 0)
         {

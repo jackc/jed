@@ -296,8 +296,19 @@ public final class Layouts {
 
     private static int utf8Length(String s) { return s.getBytes(StandardCharsets.UTF_8).length; }
 
+    private void engine(Environment.Builder builder, String name, String kernel, String result, String... args) {
+        builder.registerFunction(HostFunction.engine(name, typesOf(args), typeOf(result), kernel)
+            .component(componentOf(name, args), 0));
+    }
+
     private List<Function> functions() {
         List<Function> fs = new ArrayList<>();
+        fs.add(new Function("lower", a("icase"), "icase", args -> icase.value(icaseKey(args.getFirst().hostBody()))));
+        fs.add(new Function("mod", a("ord64", "ord64"), "ord64", args -> {
+            long divisor = args.get(1).hostInt();
+            if (divisor == 0) throw new SqlException("22012", "division by zero");
+            return ord64.intValue(args.getFirst().hostInt() % divisor);
+        }));
         HostType[] ords = {ord16, ord32, ord64};
         for (HostType t : ords) {
             String name = t.name();
@@ -330,10 +341,6 @@ public final class Layouts {
         }));
         fs.add(new Function("ord_neg", a("ord64"), "ord64", args -> {
             try { return ord64.intValue(Math.negateExact(args.getFirst().hostInt())); }
-            catch (ArithmeticException overflow) { throw new SqlException("22003", "ord64 out of range"); }
-        }));
-        fs.add(new Function("ord_minus", a("ord64", "ord64"), "ord64", args -> {
-            try { return ord64.intValue(Math.subtractExact(args.get(0).hostInt(), args.get(1).hostInt())); }
             catch (ArithmeticException overflow) { throw new SqlException("22003", "ord64 out of range"); }
         }));
         fs.add(new Function("hex_not", a("hex8"), "hex8", args -> {
@@ -573,6 +580,7 @@ public final class Layouts {
             b.registerType(t);
         }
         registerWordset(b);
+        LayoutKernels.register(b);
         b.registerType(HostType.codec("isodate", COMPONENT_ID, SqlType.DATE));
         b.registerType(HostType.codec("isots", COMPONENT_ID, SqlType.TIMESTAMP));
         b.registerType(HostType.codec("isotstz", COMPONENT_ID, SqlType.TIMESTAMPTZ));
@@ -592,10 +600,63 @@ public final class Layouts {
         for (Function f : functions()) {
             b.registerFunction(HostFunction.scalar(f.name, typesOf(f.args), typeOf(f.result), f.kernel)
                 .strict(!f.name.equals("band_or_null"))
+                .plannerFacts(!List.of("ord_value", "flag_value").contains(f.name), f.name.equals("ord_value"))
                 .volatility(f.name.equals("band_volatile") ? HostFunction.Volatility.VOLATILE : HostFunction.Volatility.IMMUTABLE)
                 .crossCore(true)
                 .component(componentOf(f.name, f.args), 0));
         }
+        b.registerFunction(HostFunction.scalar("ord_or_zero", List.of(ord64.type()), ord64.type(),
+            args -> args.getFirst().isNull() ? ord64.intValue(0) : args.getFirst()).strict(false)
+            .volatility(HostFunction.Volatility.IMMUTABLE).component(componentOf("ord_or_zero", a("ord64")), 0).crossCore(true));
+        b.registerFunction(HostFunction.contextual("ctx_burn", List.of(SqlType.I64), SqlType.I64, (ctx, args) -> {
+            long n = args.getFirst().asInteger();
+            for (long i = 0; i < n; i++) ctx.charge(1);
+            return args.getFirst();
+        }).volatility(HostFunction.Volatility.IMMUTABLE).component(componentOf("ctx_burn", a("i64")), 0).crossCore(true));
+        b.registerFunction(HostFunction.contextual("ctx_reserve", List.of(SqlType.I64), SqlType.I64, (ctx, args) -> {
+            ctx.reserveScalar(args.getFirst().asInteger()); return args.getFirst();
+        }).volatility(HostFunction.Volatility.IMMUTABLE).component(componentOf("ctx_reserve", a("i64")), 0).crossCore(true));
+        b.registerFunction(HostFunction.contextual("random_i64", List.of(), SqlType.I64, (ctx, args) -> {
+            byte[] random = new byte[8]; ctx.random(random); return i64(ByteBuffer.wrap(random).getLong());
+        }).component(componentOf("random_i64", a()), 0).crossCore(true));
+        for (String name : List.of("zone_offset", "zone_offset_immutable")) {
+            b.registerFunction(HostFunction.contextual(name, List.of(SqlType.TIMESTAMPTZ), SqlType.I64,
+                (ctx, args) -> i64(ctx.timeZoneOffset(args.getFirst().asTimestamp())))
+                .volatility(name.equals("zone_offset") ? HostFunction.Volatility.STABLE : HostFunction.Volatility.IMMUTABLE)
+                .component(componentOf(name, a("timestamptz")), 0).crossCore(true));
+        }
+        b.registerFunction(HostFunction.contextual("sized_len", List.of(SqlType.TEXT), SqlType.I64, (ctx, args) -> {
+            int bytes = utf8Length(args.getFirst().asText()); ctx.charge(bytes); return i64(bytes);
+        }).volatility(HostFunction.Volatility.IMMUTABLE).component(componentOf("sized_len", a("text")), 0).crossCore(true));
+        b.registerFunction(HostFunction.scalar("ord_near", List.of(ord64.type(), ord64.type()), SqlType.BOOLEAN, args -> {
+            long x = args.getFirst().hostInt(), y = args.getLast().hostInt();
+            return SqlValue.ofBoolean(x == y || x < y && x + 1 == y || y < x && y + 1 == x);
+        }).volatility(HostFunction.Volatility.IMMUTABLE).component(componentOf("ord_near", a("ord64","ord64")), 0).crossCore(true));
+        b.registerOperator("##", "ord_near", "ord64", "ord64", "##", "match");
+        b.registerFunction(HostFunction.scalar("ord_heavy", List.of(ord64.type()), SqlType.I64, args -> i64(args.getFirst().hostInt()))
+            .volatility(HostFunction.Volatility.IMMUTABLE).cost(25).plannerFacts(false, true).component(componentOf("ord_heavy", a("ord64")), 0).crossCore(true));
+        b.registerAggregate(HostAggregate.of("count_rows", List.of(), SqlType.I64, SqlType.I64,
+            (state, args) -> i64(state.asInteger() + 1)).initial(i64(0)).component(COMPONENT_ID, 0));
+        b.registerAggregate(HostAggregate.of("nn_count", List.of(SqlType.I64), SqlType.I64, SqlType.I64,
+            (state, args) -> i64(state.asInteger() + 1)).initial(i64(0)).strict(false).component(COMPONENT_ID, 0));
+        engine(b, "ord_plus", "int64_add", "ord64", "ord64", "ord64");
+        engine(b, "ord_minus", "int64_sub", "ord64", "ord64", "ord64");
+        engine(b, "ord_quot", "int64_div", "ord64", "ord64", "ord64");
+        engine(b, "ord_negate", "int64_neg", "ord64", "ord64");
+        engine(b, "ord_magnitude", "int64_abs", "ord64", "ord64");
+        engine(b, "ord16_plus", "int16_add", "ord16", "ord16", "ord16");
+        engine(b, "i64_plus", "int64_add", "i64", "i64", "i64");
+        engine(b, "ord_from_sum", "int64_add", "ord64", "i64", "i64");
+        engine(b, "shout", "text_upper", "text", "text");
+        engine(b, "glue", "text_concat", "text", "text", "text");
+        engine(b, "clip", "text_btrim", "text", "text");
+        engine(b, "ord_plus_restated", "int64_add", "ord64", "ord64", "ord64");
+        engine(b, "magnitude", "float_abs", "f32", "f32");
+        engine(b, "magnitude", "float_abs", "f64", "f64");
+        engine(b, "ord_sum", "int64_add", "ord64", "ord64", "ord64");
+        b.registerOperator("+", "ord_plus", "ord64", "ord64", "+");
+        b.registerOperator("+", "ord16_plus", "ord16", "ord16", "+");
+        b.registerOperator("/", "ord_quot", "ord64", "ord64");
         b.registerCast("i64", "ord64", "ord64", "assignment");
         b.registerCast("ord64", "i64", "ord_value", "explicit");
         b.registerCast("label", "text", "label_text", "implicit");
@@ -620,6 +681,13 @@ public final class Layouts {
                 .component(componentOf(f.name, f.args), 0));
         }
         for (HostAggregate agg : aggregates()) b.registerAggregate(agg);
+        b.registerEngineAggregate("ksum", List.of("ord64"), "int64_sum");
+        b.registerEngineAggregate("kspread", List.of("ord64"), "integer_var_pop");
+        b.registerEngineAggregate("kcount", List.of(), "star_count");
+        b.registerEngineAggregate("kcount", List.of("any"), "any_count");
+        b.registerEngineAggregate("kmin", List.of("anyelement"), "any_min");
+        b.registerEngineAggregate("kgather", List.of("anyelement"), "any_array_agg");
+        b.registerEngineAggregate("kglue", List.of("text", "text"), "text_string_agg");
         b.registerCast("i64", "band64", "band64", "assignment");
         for (String symbol : List.of("~=", "~", "~~")) b.registerOperator(symbol, "band_has", "band64", "i64");
         b.registerOperator("~#", "band_or_null", "band64", "i64");

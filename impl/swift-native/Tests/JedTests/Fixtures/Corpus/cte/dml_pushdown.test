@@ -1,0 +1,196 @@
+# A single reference from a write expands a query CTE like a SELECT reference (planner.md §3.4).
+# Parameter typing, RETURNING schema resolution and estimates must not consume its expansion.
+# requires: harness.params, ddl.create_table, ddl.primary_key, ddl.sequence, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, dml.merge, dml.returning, dml.with_clause, query.select, query.select_star, query.where_eq, query.order_by, query.column_alias, query.qualified_column, query.cross_join, query.cte, query.cte_recursive, query.union, query.cte_data_modifying, query.derived_table, query.subquery_scalar, query.subquery_in, query.aggregates, query.aggregate_filter, query.aggregate_order_by, query.ordered_set_aggregate, query.distinct_on, query.order_by_expr, query.window, query.window_ranking, query.window_named, query.window_expr_keys, query.point_lookup, query.derived_pushdown, types.i32, types.i64, types.jsonb, types.jsonpath, func.json_table, func.json_builders, resource.cost_metering
+
+statement ok
+CREATE TABLE src (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO src VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60)
+
+statement ok
+CREATE TABLE dst (id i32 PRIMARY KEY, v i32)
+
+# The primary's predicate can move through both CTEs.
+# cost: 7
+query II nosort
+WITH c AS (SELECT id, v FROM src), d AS (SELECT * FROM c)
+INSERT INTO dst SELECT id, v FROM d WHERE id = 2 RETURNING id, v
+----
+2
+20
+
+# A statement-wide parameter still bounds a point read in an assignment.
+# cost: 8
+# params: 3
+query II nosort
+WITH c AS (SELECT id, v FROM src)
+UPDATE dst SET v = (SELECT v FROM c WHERE id = $1) RETURNING id, v
+----
+2
+30
+
+# MERGE uses an ordinary derived source query.
+# cost: 10
+query II nosort
+WITH c AS (SELECT id, v FROM src)
+MERGE INTO dst USING (SELECT id, v FROM c WHERE id = 2) AS s ON dst.id = s.id
+WHEN MATCHED THEN UPDATE SET v = s.v RETURNING dst.id, dst.v
+----
+2
+20
+
+# A writable CTE resolves this RETURNING subquery once for metadata before planning the write.
+# cost: 8
+query II nosort
+WITH c AS (SELECT id, v FROM src),
+  ins AS (INSERT INTO dst VALUES (4, 0) RETURNING id, (SELECT v FROM c WHERE id = 4) AS x)
+SELECT id, x FROM ins
+----
+4
+40
+
+# A CTE explicitly marked MATERIALIZED remains a buffer.
+# cost: 30
+query II nosort
+WITH c AS MATERIALIZED (SELECT id, v FROM src)
+UPDATE dst SET v = (SELECT v FROM c WHERE id = 4) WHERE id = 4 RETURNING id, v
+----
+4
+40
+
+# A reference from the INSERT plus a reference from the primary still means two.
+# cost: 40
+query II nosort
+WITH c AS (SELECT id, v FROM src),
+  ins AS (INSERT INTO dst SELECT id, v FROM c WHERE id = 1 RETURNING id)
+SELECT id, v FROM c WHERE id = 6
+----
+6
+60
+
+# cost: 10
+query II nosort
+WITH c AS (SELECT id, v FROM src)
+DELETE FROM dst WHERE id IN (SELECT id FROM c WHERE id = 2) RETURNING id, v
+----
+2
+20
+
+# cost: 5
+query II nosort
+SELECT * FROM dst ORDER BY id
+----
+1
+10
+4
+40
+
+# A forward reference plus a direct reference makes c a shared buffer.
+# Moving c.id = 3 into a reference-local body would lose the filter at execution.
+query II nosort
+WITH RECURSIVE d AS (SELECT id FROM c WHERE id = 2), c AS (SELECT id, v FROM src)
+INSERT INTO dst SELECT c.id, c.v FROM c CROSS JOIN d WHERE c.id = 3 RETURNING id, v
+----
+3
+30
+
+# The resolved reference in the aggregate filter also fixes c's mode before INSERT plans.
+query II nosort
+WITH c AS (SELECT id, v FROM src),
+  d AS (SELECT count(*) FILTER (WHERE (SELECT id FROM c WHERE id = 2) = 2) AS n FROM src)
+INSERT INTO dst SELECT c.id, c.v FROM c CROSS JOIN d WHERE c.id = 5 RETURNING id, v
+----
+5
+50
+
+# A forward reference is the only use of c. The primary can push through both bodies.
+# cost: 7
+query II nosort
+WITH RECURSIVE d AS (SELECT * FROM c), c AS (SELECT id, v FROM src)
+INSERT INTO dst SELECT id, v FROM d WHERE id = 6 RETURNING id, v
+----
+6
+60
+
+# Both references are in the write itself. Each statement shares one sequence read across
+# the direct reference and the subquery tucked into a clause outside a function's arguments.
+statement ok
+CREATE SEQUENCE ticks
+
+statement ok
+CREATE TABLE seen (val i64, n i64)
+
+query II nosort
+WITH c AS (SELECT nextval('ticks') AS v)
+INSERT INTO seen SELECT c.v, (SELECT count(*) FILTER (WHERE (SELECT v FROM c) = 1) FROM src)
+FROM c RETURNING val, n
+----
+1
+6
+
+query II nosort
+WITH c AS (SELECT nextval('ticks') AS v)
+INSERT INTO seen SELECT c.v, (SELECT count(id ORDER BY (SELECT v FROM c)) FROM src)
+FROM c RETURNING val, n
+----
+2
+6
+
+query II nosort
+WITH c AS (SELECT nextval('ticks') AS v)
+INSERT INTO seen SELECT v, v FROM c ORDER BY (SELECT v FROM c) RETURNING val, n
+----
+3
+3
+
+query II nosort
+WITH c AS (SELECT nextval('ticks') AS v)
+INSERT INTO seen SELECT v, row_number() OVER (PARTITION BY (SELECT v FROM c)) FROM c
+RETURNING val, n
+----
+4
+1
+
+query II nosort
+WITH c AS (SELECT nextval('ticks') AS v)
+INSERT INTO seen SELECT v, row_number() OVER w FROM c WINDOW w AS (ORDER BY (SELECT v FROM c))
+RETURNING val, n
+----
+5
+1
+
+query II nosort
+WITH c AS (SELECT nextval('ticks') AS v)
+INSERT INTO seen SELECT v, (SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY (SELECT v FROM c)) FROM src)
+FROM c RETURNING val, n
+----
+6
+6
+
+query II nosort
+WITH c AS (SELECT nextval('ticks') AS v)
+INSERT INTO seen SELECT DISTINCT ON ((SELECT v FROM c)) v, v FROM c RETURNING val, n
+----
+7
+7
+
+query II nosort
+WITH c AS (SELECT nextval('ticks') AS v)
+INSERT INTO seen SELECT v, jt.x FROM c CROSS JOIN
+JSON_TABLE((SELECT jsonb_build_array(v) FROM c), '$[*]' COLUMNS (x i64 PATH '$')) AS jt
+RETURNING val, n
+----
+8
+8
+
+query I nosort
+SELECT nextval('ticks')
+----
+9
+
+# The dependency walk and recursion checks see the same expression slots. A recursive
+# self-reference in an ORDER BY subquery is illegal even in a write's source.
+statement error 42P19
+WITH RECURSIVE c(v) AS (SELECT 1 UNION ALL (SELECT 2 ORDER BY (SELECT v FROM c)))
+INSERT INTO seen SELECT v, v FROM c

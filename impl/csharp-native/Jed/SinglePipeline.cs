@@ -5,8 +5,7 @@ internal sealed record SinglePipeline(AccessPlan Access, SelectPlan Plan, bool O
     internal static SinglePipeline Select(CatalogTable table, StorageTree tree, SelectPlan plan, QueryStorage storage, Meter meter)
     {
         var simple = plan.Group is null && plan.Windows is null && (!plan.Distinct || plan.DistinctOnCount != 0);
-        // planner.md §4: a DISTINCT ON plans as if it had no LIMIT/OFFSET.
-        var limited = plan.Limit is not null && plan.DistinctOnCount == 0;
+        var limited = plan.Limit is not null;
         if (!simple)
         {
             var original = AccessPlan.Select(table, tree, plan.Filter, storage, meter);
@@ -41,13 +40,16 @@ internal sealed record SinglePipeline(AccessPlan Access, SelectPlan Plan, bool O
             access = access with { Streaming = streaming };
             if ((access.Btree is not null || access.IndexSet is not null) && (indexOrder || streaming)) access = access with { Ordered = true };
             var matched = Math.Min(access.EstimatedRows, Estimate.Rows(table, storage.Catalog, plan.Filter));
+            var groups = plan.DistinctOnCount == 0 ? matched : ExplainPlanning.Groups(matched,
+                order.Take(plan.DistinctOnCount).Select(key => key.Expression), table, storage.Catalog);
             var pulled = access.EstimatedRows;
             if (streaming)
             {
                 var needed = plan.Limit == 0 ? 0 : Estimate.Add(plan.Offset, plan.Limit!.Value);
-                pulled = Estimate.LimitPull(pulled, matched, needed, plan.Filter is not null);
+                pulled = plan.DistinctOnCount == 0 ? Estimate.LimitPull(pulled, matched, needed, plan.Filter is not null)
+                    : Estimate.DistinctPull(pulled, matched, groups, needed, plan.Filter is not null);
             }
-            var output = Math.Max(0, matched - plan.Offset);
+            var output = Math.Max(0, groups - plan.Offset);
             if (plan.Limit is { } limit) output = Math.Min(output, limit);
             var pages = access.EstimatedPages;
             if (streaming && access.Kind is AccessKind.Full or AccessKind.Primary or AccessKind.PrimaryIntervals && pulled != 0)

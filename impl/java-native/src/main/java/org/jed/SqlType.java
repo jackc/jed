@@ -115,6 +115,11 @@ public final class SqlType {
         return new SqlType(Kind.DOMAIN, -1, -1, -1, null, name, List.of(), null, null, null);
     }
     EnumLabels labels() { return labels; }
+    public List<String> enumLabels() {
+        if (kind != Kind.ENUM) throw SqlException.typeMismatch("expected an enum");
+        return labels.labels.stream().map(Object::toString).toList();
+    }
+    public String domainName() { return domain; }
     DomainDefinition definition() { return definition; }
     /** The outermost domain of a Direct domain use, or null. */
     String domain() { return domain; }

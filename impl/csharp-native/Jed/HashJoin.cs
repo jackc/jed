@@ -27,9 +27,19 @@ internal sealed record HashJoinPlan(int[] Left, int[] Right, SqlType[] Types)
         if (left.Count == 0) return null;
         return new(left.ToArray(), right.ToArray(), types.ToArray());
     }
-    internal static long Work(long a, long b, SqlType[] types, Resolved? residual, long minimumCandidates = 0)
+    // estimator.md §7.2: only a single base table can establish a
+    // uniqueness cap. A joined prefix can contain repeated keys.
+    internal long Matches(PreparedRelation left, PreparedRelation right, Resolved? predicate)
     {
-        var pairs = Estimate.Multiply(a, b); var candidates = Math.Max(minimumCandidates, Estimate.Rows(pairs, residual));
+        static bool Unique(PreparedRelation input, int[] keys) => input.BaseAccess?.Table.PrimaryKey is { Length: > 0 } primary
+            && primary.All(keys.Contains);
+        var rows = Estimate.JoinRows(left, right, predicate);
+        if (Unique(left, Left)) rows = Math.Min(rows, right.EstimatedRows ?? right.Plan?.EstimatedRows ?? long.MaxValue);
+        if (Unique(right, Right)) rows = Math.Min(rows, left.EstimatedRows ?? left.Plan?.EstimatedRows ?? long.MaxValue);
+        return rows;
+    }
+    internal static long Work(long a, long b, SqlType[] types, Resolved? residual, long candidates)
+    {
         var nodes = residual is null ? 0 : PredicatePlan.Nodes(residual); long width = 0;
         foreach (var type in types) width = Estimate.Add(width, type.Kind switch
         {

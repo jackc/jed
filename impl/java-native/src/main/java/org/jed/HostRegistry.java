@@ -12,7 +12,8 @@ import java.util.Map;
 final class HostRegistry {
     enum CastContext { EXPLICIT, ASSIGNMENT, IMPLICIT }
     record Cast(SqlType source, SqlType target, HostFunction function, CastContext context) { }
-    record Operator(String symbol, HostFunction function, SqlType left, SqlType right, String commutator) {
+    record Operator(String symbol, HostFunction function, SqlType left, SqlType right, String commutator, int restrict) {
+        Operator(String symbol, HostFunction function, SqlType left, SqlType right, String commutator) { this(symbol, function, left, right, commutator, 0); }
         Operator(String symbol, HostFunction function, SqlType left, SqlType right) { this(symbol, function, left, right, null); }
     }
 
@@ -21,20 +22,22 @@ final class HostRegistry {
     final List<Operator> operators = new ArrayList<>();
     final List<Operator> prefixes = new ArrayList<>();
 
+    final Map<String,HostKernel> kernels = new LinkedHashMap<>();
+    final List<RoutineCatalog.Aggregate> kernelAggregates = new ArrayList<>();
     final List<HostAggregate> aggregates = new ArrayList<>();
 
     HostRegistry copy() {
-        HostRegistry r = new HostRegistry(); r.types.putAll(types); r.casts.addAll(casts); r.operators.addAll(operators); r.prefixes.addAll(prefixes); r.aggregates.addAll(aggregates); return r;
+        HostRegistry r = new HostRegistry(); r.types.putAll(types); r.casts.addAll(casts); r.operators.addAll(operators); r.prefixes.addAll(prefixes); r.aggregates.addAll(aggregates); r.kernelAggregates.addAll(kernelAggregates); r.kernels.putAll(kernels); return r;
     }
 
     void registerAggregate(List<HostFunction> functions, HostAggregate aggregate) {
-        if (aggregate.arguments().isEmpty() || aggregate.cost() < 0) throw new SqlException("22023", "host aggregate " + aggregate.name() + ": invalid arguments or cost");
+        if (aggregate.cost() < 0) throw new SqlException("22023", "host aggregate " + aggregate.name() + ": invalid arguments or cost");
         if (aggregate.laneStep() != null) for (SqlType t : aggregate.arguments()) HostLane.form(t);
         if (aggregate.finalFn() == null && !aggregate.stateType().equals(aggregate.result())) throw new SqlException("22023", "host aggregate " + aggregate.name() + ": without a final function the state type must be the result type");
-        if (aggregate.initialState() == null && !aggregate.arguments().getFirst().equals(aggregate.stateType())) throw new SqlException("22023", "host aggregate " + aggregate.name() + ": without an initial state the first argument must be of the state type");
+        if (aggregate.strict() && aggregate.initialState() == null && (aggregate.arguments().isEmpty() || !aggregate.arguments().getFirst().equals(aggregate.stateType()))) throw new SqlException("22023", "host aggregate " + aggregate.name() + ": without an initial state the first argument must be of the state type");
         if (aggregate.initialState() != null && (aggregate.initialState().isNull() || !aggregate.initialState().type().equals(aggregate.stateType()))) throw new SqlException("22023", "host aggregate " + aggregate.name() + ": invalid initial state");
         for (HostAggregate a : aggregates) if (a.name().equals(aggregate.name()) && a.arguments().equals(aggregate.arguments())) throw new SqlException("42723", "host aggregate " + aggregate.name() + " already exists");
-        for (HostFunction f : functions) if (f.name().equals(aggregate.name())) throw new SqlException("42723", "a host function is named " + aggregate.name());
+        for (HostFunction f : functions) if (f.name().equals(aggregate.name()) && f.arguments().size() == aggregate.arguments().size()) throw new SqlException("42723", "a host function is named " + aggregate.name());
         aggregates.add(aggregate);
     }
     boolean isEmpty() { return types.isEmpty() && casts.isEmpty() && operators.isEmpty(); }

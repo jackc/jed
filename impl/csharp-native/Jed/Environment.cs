@@ -85,7 +85,7 @@ internal sealed class HostComponents
     {
         (int, int) Rank((T Item, int Score) candidate)
         {
-            var component = owner[candidate.Item];
+            var component = owner.GetValueOrDefault(candidate.Item, int.MaxValue);
             return unknown ? (component, candidate.Score) : (candidate.Score, component);
         }
         var best = candidates.Min(Rank);

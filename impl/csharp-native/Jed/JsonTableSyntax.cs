@@ -1,8 +1,17 @@
 namespace Jed;
 
 internal sealed record JsonTableColumn(string Name, string Kind, string Path, JsonSqlSpec Spec, JsonTableColumn[] Children);
-internal sealed record JsonTableSpec(JsonTableColumn[] Columns, string? PathName = null, JsonTablePlan? Plan = null);
-internal sealed record JsonTableColumnPlan(string Kind, int Slot, SqlJsonPath Path, Resolved? Value, JsonTableColumnPlan[] Children);
+internal sealed record JsonTableSpec(JsonTableColumn[] Columns, string? PathName = null, JsonTablePlan? Plan = null)
+{
+    internal IEnumerable<JsonTableColumn> Outputs() => Flatten(Columns);
+    private static IEnumerable<JsonTableColumn> Flatten(JsonTableColumn[] columns)
+    {
+        foreach (var column in columns)
+            if (column.Kind == "nested") { foreach (var child in Flatten(column.Children)) yield return child; }
+            else yield return column;
+    }
+}
+internal sealed record JsonTableColumnPlan(string Kind, int Slot, SqlJsonPath Path, Resolved? Value, JsonTableColumnPlan[] Children, TypeSpec? Target = null);
 internal sealed record JsonTablePlan(JsonTableColumnPlan[] Columns, SqlType[] Types);
 
 internal sealed partial class Parser

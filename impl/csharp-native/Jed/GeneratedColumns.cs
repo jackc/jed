@@ -143,7 +143,7 @@ internal static partial class StatementExecution
         foreach (var ordinal in columns)
         {
             var column = table.Columns[ordinal];
-            row[ordinal] = Assign(StoredExpression(column.Generated!), column.Type, bound, row, meter, catalog);
+            row[ordinal] = Assign(StoredExpression(column.Generated!), column.Type, bound, row, meter, HostDependencies.Restrict(catalog, column.GeneratedDependencies));
         }
     }
 

@@ -19,7 +19,7 @@ module JedNative
       end
       return super unless node && node[:kind] == :call
       name = node[:name]
-      if Functions.aggregate?(name) && !node[:over] && !(node[:args] || []).all? { |arg| window_nodes(arg).empty? }
+      if Functions.aggregate_call?(node) && !node[:over] && !(node[:args] || []).all? { |arg| window_nodes(arg).empty? }
         raise Error.new('42803', 'aggregate arguments cannot contain window functions')
       end
       if WINDOW_ARITIES.key?(name) && !node[:within_group] && !WINDOW_ARITIES[name].cover?((node[:args] || []).length) &&
@@ -30,13 +30,13 @@ module JedNative
         raise Error.new('42809', "window function #{name} requires OVER")
       end
       return super unless node[:over]
-      unless WINDOW_ARITIES.key?(name) || Functions.aggregate?(name)
+      unless WINDOW_ARITIES.key?(name) || Functions.aggregate_call?(node)
         compile(node.except(:over), columns)
         raise Error.new('42809', "#{name} is not a window function or aggregate")
       end
       raise Error.new('0A000', 'DISTINCT window aggregates are not supported') if node[:distinct]
       raise Error.new('0A000', 'ordered window aggregate arguments are not supported') if node[:order_by] && !node[:order_by].empty?
-      if node[:filter] && !Functions.aggregate?(name)
+      if node[:filter] && !Functions.aggregate_call?(node)
         raise Error.new('0A000', 'FILTER is only valid for aggregate window functions')
       end
       node[:args].each do |arg|
@@ -182,6 +182,7 @@ module JedNative
       definitions = {}
       (statement[:windows] || {}).each { |name, spec| definitions[name] = resolve_window_spec(spec, definitions) }
       nodes.each do |node|
+        return nil if window_candidates(node)
         return nil if %w[lead percent_rank cume_dist ntile].include?(node[:name])
         spec = resolve_window_spec(node[:over], definitions)
         return nil unless spec[:partition_by].empty?
@@ -211,7 +212,7 @@ module JedNative
         value.each { |child| validate_window_grouping(child, grouping, columns) }
       elsif value.is_a?(Hash)
         return if %i[subquery exists array_query].include?(value[:kind])
-        return if value[:kind] == :call && Functions.aggregate?(value[:name]) && !value[:over]
+        return if value[:kind] == :call && Functions.aggregate_call?(value) && !value[:over]
         return if grouping.any? { |key| key == value }
         if value[:kind] == :column
           expression = compile(value, columns)
@@ -265,6 +266,12 @@ module JedNative
         key = partition_exprs.map { |expression| evaluate(expression, row, group) }
         order = order_exprs.map { |expression| evaluate(expression, row, group) }
         if @query_memory
+          [partition_exprs, order_exprs].zip([key, order]).each do |exprs, values|
+            exprs.each_with_index do |expr, i|
+              next if expr.kind == :column
+              query_memory_add(@query_memory_window_partition_owner, LogicalMemory.value_bytes(values[i], expr.type))
+            end
+          end
           query_memory_add(@query_memory_window_partition_owner, MemorySchedule::ENTRY + query_memory_key_bytes(key)) unless partitions.key?(key)
           query_memory_add(@query_memory_window_partition_owner, query_memory_collation_bytes(order, @query_memory_window_partition_owner))
         end
@@ -586,6 +593,8 @@ module JedNative
         position
       end
     end
+
+    public :window_frame_indices, :window_frame_edge
   end
 
   Engine.prepend(WindowExecution)

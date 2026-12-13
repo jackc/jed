@@ -312,7 +312,7 @@ internal final class ExpressionResolver {
             let value = try child(0, source, expected: op == "not" ? boolean : expected)
             if op == "not" { try requireBoolean(value); return result(boolean, .unary(op, value)) }
             if let hosts = HostScope.registry?.prefixOperators[op],
-               op != "-" || TypeRules.hostInvolved(value.type?.type) {
+               op != "-" || TypeRules.hostInvolved(value.type?.type) || hosts.contains(where: { $0.arguments.first == value.type?.type }) {
                 let call = SQLCall(name: try SQLText(op), arguments: [SQLArgument(value: source)])
                 var function = try FunctionResolver.resolve(call, hosts: hosts) { try self.resolve($0, expected: $1) }
                 function.hostOperator = true
@@ -639,6 +639,16 @@ internal final class ExpressionResolver {
                 }
                 guard let retried = try? resolveFunction(hosted), converted else { throw error }
                 function = retried
+            }
+            if let id = function.hostID, let environment = HostScope.environment, id < environment.functions.count,
+               let definition = environment.functions[Int(id)].sqlDefinition {
+                for (index, slot) in definition.arguments.enumerated() where composites.domains[slot] != nil || slot.description.hasSuffix("[]") {
+                    let type = try DefinitionDDL.descriptor(slot, composites)
+                    if let plan = try domainPlan(type) {
+                        let argument = function.arguments[index]
+                        function.arguments[index] = ResolvedExpression(type: type, node: .domainCheck(argument, plan), position: argument.position)
+                    }
+                }
             }
             function.regex = try ResolvedRegexFunction.prepare(function, unicode: unicode)
             try checkFunction?(call.name)
@@ -1022,7 +1032,10 @@ internal final class ExpressionResolver {
                TypeRules.scalarComparison(x, y) == "promote-to-float" {
                 type = TypeDescriptor(.scalar(.f64))
             } else {
-                type = TypeDescriptor(try TypeRules.common(a.type?.type, b.type?.type) ?? .scalar(.text))
+                do { type = TypeDescriptor(try TypeRules.common(a.type?.type, b.type?.type) ?? .scalar(.text)) }
+                catch let error as JedError where error.code == "42804" && operation == "=" {
+                    throw JedError("42883", "no equality operator for these operands")
+                }
             }
         }
         if !promoteValues { return (a, b, type) }

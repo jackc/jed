@@ -59,7 +59,7 @@ final class HostOperators {
                 if (cast != null) operands.set(i, HostCasts.call(operands.get(i), cast, slot, false));
             }
         }
-        return new ScalarPlan.Expression(selected.function().result(), new HostFunctions.Call(selected.function(), operands));
+        return bound(selected, operands, resolver);
     }
     static ScalarPlan.Expression prefix(SqlParser.Unary syntax, ScalarPlan.Expression operand, ScalarPlan.Resolver resolver) {
         HostRegistry registry = HostCasts.registry(resolver);
@@ -83,7 +83,25 @@ final class HostOperators {
             var cast = HostCasts.find(registry, operand.type(), selected.right(), HostRegistry.CastContext.IMPLICIT);
             if (cast != null) operand = HostCasts.call(operand, cast, selected.right(), false);
         }
-        return new ScalarPlan.Expression(selected.function().result(), new HostFunctions.Call(selected.function(), List.of(operand)));
+        return bound(selected, List.of(operand), resolver);
+    }
+    private static ScalarPlan.Expression bound(HostRegistry.Operator op, List<ScalarPlan.Expression> args, ScalarPlan.Resolver resolver) {
+        var env = resolver.environment();
+        if (env != null && env.selectedFunctions != null)
+            env.selectedFunctions.add(RoutineCatalog.signature(op.symbol(), List.of(op.left() == null ? "" : op.left().declared(), op.right().declared())));
+        if (env != null && op.function().kernel() instanceof SqlBindings.Bound) {
+            var checked = new ArrayList<ScalarPlan.Expression>();
+            for (int i = 0; i < args.size(); i++) {
+                var type = op.function().arguments().get(i);
+                var plan = DomainChecks.plan(type, env);
+                var arg = args.get(i);
+                checked.add(plan == null ? arg : new ScalarPlan.Expression(type, meter -> {
+                    var value = arg.run(meter); plan.apply(value, meter); return value;
+                }));
+            }
+            args = checked;
+        }
+        return new ScalarPlan.Expression(op.function().result(), new HostFunctions.Call(op.function(), args));
     }
     private static boolean isNull(SqlParser.Expr expr) {
         return expr instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null");

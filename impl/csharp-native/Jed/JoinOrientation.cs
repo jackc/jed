@@ -23,7 +23,7 @@ internal static class JoinOrientation
         var work = Estimate.Add(innerCost, Estimate.Multiply(Estimate.Multiply(outerRows, innerRows), on is null ? 0 : PredicatePlan.Nodes(on)));
         work = Estimate.Add(work, filtered);
         var hash = HashJoinPlan.Select(authored, outer.Columns.Length, kind, outerRows, innerRows, on, costed: true);
-        if (hash is not null) work = Math.Min(work, Estimate.Add(filtered, Estimate.Add(innerCost, HashJoinPlan.Work(outerRows, innerRows, hash.Types, on))));
+        if (hash is not null) work = Math.Min(work, Estimate.Add(filtered, Estimate.Add(innerCost, HashJoinPlan.Work(outerRows, innerRows, hash.Types, on, hash.Matches(outer, inner, on)))));
         var inl = IndexNestedLoop.Select(inner, outer.Columns.Length, kind, residual);
         if (inl is not null) work = Math.Min(work, Estimate.Add(inl.EstimateWork(outerRows, on, meter),
             Estimate.Multiply(inl.EstimateRows(outerRows, on, meter), where is null ? 0 : PredicatePlan.Nodes(where))));

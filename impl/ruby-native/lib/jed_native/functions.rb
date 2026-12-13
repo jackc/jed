@@ -49,7 +49,7 @@ module JedNative
         end
       end
       first = arg_types.first || 'unknown'
-      return first == 'bytea' ? 'bytea' : 'text' if %w[substr substring overlay].include?(name)
+      return first == 'bytea' ? 'bytea' : 'text' if %w[substr substring overlay string_agg].include?(name)
       return Types::RANGES.fetch(first, 'text') if %w[lower upper].include?(name) && Types::RANGES.key?(first)
       return 'i64' if INTEGER_RESULTS.include?(name)
       return 'text' if TEXT_RESULTS.include?(name)

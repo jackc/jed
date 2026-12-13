@@ -20,7 +20,8 @@ final class HostAggregates {
 
     /** Resolves a call against the host aggregates of its name and arity, by a host function's rules; 42883 for none. */
     static Resolved resolve(SqlParser.Call call, ScalarPlan.Resolver input, List<HostAggregate> candidates) {
-        if (call.star() || call.withinGroup()) throw new SqlException("42883", "function " + call.name() + " does not exist");
+        if (call.withinGroup() || call.args().stream().anyMatch(arg ->
+                arg instanceof SqlParser.NamedArgument || arg instanceof SqlParser.Unary unary && unary.op().equals("variadic"))) throw new SqlException("42883", "function " + call.name() + " does not exist");
         List<ScalarPlan.Expression> arguments = new ArrayList<>();
         for (SqlParser.Expr arg : call.args()) arguments.add(input.resolve(arg, null));
         HostRegistry registry = HostCasts.registry(input);
@@ -38,6 +39,7 @@ final class HostAggregates {
             if (score < best) { best = score; selected = candidate; }
         }
         if (selected == null) throw new SqlException("42883", "function " + call.name() + " does not exist");
+        if (arguments.isEmpty() && !call.star()) throw new SqlException("42809", "aggregate requires *");
         for (int i = 0; i < arguments.size(); i++) {
             SqlType slot = selected.arguments().get(i), from = arguments.get(i).type();
             if (unknown[i]) arguments.set(i, input.resolve(call.args().get(i), slot));
@@ -52,7 +54,8 @@ final class HostAggregates {
         List<ScalarPlan.Expression> args = List.copyOf(arguments);
         boolean constant = args.stream().allMatch(ScalarPlan.Expression::constant);
         ScalarPlan.Expression operand;
-        if (args.size() == 1) {
+        if (args.isEmpty()) operand = null;
+        else if (args.size() == 1) {
             ScalarPlan.Expression only = args.getFirst(); SqlType slot = aggregate.arguments().getFirst();
             operand = new ScalarPlan.Expression(slot, meter -> coerce(only.run(meter), slot, meter), constant);
         } else {
@@ -76,10 +79,12 @@ final class HostAggregates {
 
     /** One row's fold (extensibility.md §4.2.3 "Folding"); returns the new state, {@code started} in started[0]. */
     static SqlValue fold(HostAggregate aggregate, SqlValue state, boolean[] started, SqlValue operand, CostMeter meter) {
-        List<SqlValue> args = aggregate.arguments().size() == 1 ? List.of(operand) : operand.asComposite();
-        for (SqlValue arg : args) if (arg.isNull()) return state;
-        if (!started[0]) { started[0] = true; return args.getFirst(); }
-        if (state.isNull()) return state;
+        List<SqlValue> args = aggregate.arguments().isEmpty() ? List.of() : aggregate.arguments().size() == 1 ? List.of(operand) : operand.asComposite();
+        if (aggregate.strict()) {
+            for (SqlValue arg : args) if (arg.isNull()) return state;
+            if (!started[0]) { started[0] = true; return args.getFirst(); }
+            if (state.isNull()) return state;
+        } else started[0] = true;
         meter.charge(aggregate.cost()); meter.guard();
         SqlValue next;
         try {
@@ -99,7 +104,7 @@ final class HostAggregates {
     }
     /** The result from the final state: NULL for a NULL state, else final(state) checked, or the state. */
     static SqlValue finish(HostAggregate aggregate, SqlValue state) {
-        if (state == null || state.isNull()) return SqlValue.nullValue(aggregate.result());
+        if (state == null || state.isNull() && aggregate.strictFinal()) return SqlValue.nullValue(aggregate.result());
         if (aggregate.finalFn() == null) return state;
         SqlValue out;
         try { out = aggregate.finalFn().finish(state); }

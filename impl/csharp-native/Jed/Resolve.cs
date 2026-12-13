@@ -47,7 +47,7 @@ internal sealed record BoundColumn(string Name, SqlType Type, string? Qualifier 
 
 internal static partial class Resolve
 {
-    private static Resolved Constant(SqlValue value) => new("constant", value.Type, value, []);
+    internal static Resolved Constant(SqlValue value) => new("constant", value.Type, value, []);
     private static Resolved Node(string op, SqlType type, params Resolved[] args) => new(op, type, default, args);
     private static bool BareLeaves(Expression expression) => expression.Op is not ("array" or "row") ||
         expression.Args.All(arg => arg.Op is "integer" or "decimal" or "text" or "null" or "parameter" || arg.Op is "array" or "row" && BareLeaves(arg));
@@ -187,7 +187,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         if (expression.Op == "prefix" || Lexer.GenericOperator(expression.Op))
         {
             var bound = expression with { Args = expression.Args.Select(arg => Bind(arg, columns)).ToArray() };
-            if (expression.Context?.Environment?.Hosts.Operators.Any(op => op.Symbol == (expression.Op == "prefix" ? expression.Text : expression.Op)) != true)
+            if (HostRegistryOf(expression).Operators.Any(op => op.Symbol == (expression.Op == "prefix" ? expression.Text : expression.Op)) != true)
                 _ = Expr(bound);
             return bound;
         }
@@ -219,7 +219,21 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         expression.Op == "and" && expression.Args.Any(EmptyFilter);
 
     internal static Resolved Expr(Expression expression, SqlType? hint = null)
-        => CollationRules.Derive(ExprCore(expression, hint));
+    {
+        if (expression.Declarations is not null || HostRegistry.Current.Value?.Overlay == true && expression.Context is not null)
+            HostRegistry.Current.Value = HostRegistryOf(expression);
+        var result = CollationRules.Derive(ExprCore(expression, hint));
+        if (expression.Context?.DefinitionUses is { } used && expression.Declarations is { } declarations)
+        {
+            if (result.HostOperator is { } symbol && result.HostFunction is { } function)
+                foreach (var op in declarations.Definitions.OfType<CatalogOperator>().Where(item => item.Symbol == symbol && item.Function == function.Name &&
+                    DefinitionRegistry.OperandTypes(item).Select(type => declarations.ParseType(type).Type).SequenceEqual(function.Arguments))) used.Add(op.Key);
+            if (result.HostCast && result.HostFunction is { } cast)
+                foreach (var item in declarations.Definitions.OfType<CatalogCast>().Where(item => item.Function == cast.Name &&
+                    declarations.ParseType(item.Source).Type == cast.Arguments[0] && declarations.ParseType(item.Target).Type == cast.Result)) used.Add(item.Key);
+        }
+        return result;
+    }
     private static Resolved ExprCore(Expression expression, SqlType? hint)
     {
         hint ??= SqlType.Unknown;
@@ -339,7 +353,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 if (OperatorUnknown(expression.Args[0]))
                     throw new SqlException(SqlStates.AmbiguousFunction, $"operator is not unique: {(expression.Op == "neg" ? "-" : "+")} unknown");
                 var inner = Expr(expression.Args[0], hint);
-                if (expression.Op == "neg" && inner.Type.IsHost) return HostOperatorResolve.Prefix(expression, "-", inner);
+                if (expression.Op == "neg" && (inner.Type.IsHost || HostRegistryOf(expression).Operators.Any(op => op.Symbol == "-" && op.Left == SqlType.Unknown && op.Right == inner.Type))) return HostOperatorResolve.Prefix(expression, "-", inner);
                 if (!inner.Type.IsNumeric() && inner.Type != SqlType.Interval && inner.Type != SqlType.Unknown) throw new SqlException(SqlStates.UndefinedFunction, "unary arithmetic requires numeric input");
                 return expression.Op == "pos" ? inner : Node("neg", inner.Type, inner);
             }
@@ -814,7 +828,9 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             throw new SqlException(SqlStates.StringDataRightTruncation, "value exceeds varchar length");
     }
     internal static bool HasModifier(TypeSpec spec) => spec.Precision is not null || spec.Scale is not null || spec.Length is not null || spec.IntervalFields != 0 || spec.Typmod is not null;
-    internal static HostRegistry HostRegistryOf(Expression expression) => expression.Context?.Environment?.Hosts ?? HostRegistry.Current.Value ?? HostRegistry.Empty;
+    internal static HostRegistry HostRegistryOf(Expression expression) => expression.Declarations is not null
+        ? DefinitionRegistry.Registry(expression.Declarations, expression.Context?.Environment ?? expression.Declarations.BoundEnvironment)
+        : expression.Context?.Environment?.Hosts ?? HostRegistry.Current.Value ?? HostRegistry.Empty;
     // Separate so the element lambda's closure is not allocated on every scalar ApplyModifier.
     private static SqlValue ApplyElementModifier(SqlArray array, TypeSpec spec, bool explicitCast)
     {

@@ -55,7 +55,6 @@ internal static class ExplainPlanning
     }
     internal static PreparedRelation Function(PreparedRelation relation, string name, Resolved[] arguments, Meter meter)
     {
-        if (meter.Explain is null) return relation;
         var rows = relation.EstimatedRows ?? PlannerFacts.SrfRows;
         static Resolved Promoted(Resolved argument) => argument.Op == "promote" && argument.Type == SqlType.Decimal && argument.Args[0] is { Op: "constant", ParameterUnbound: false } constant
             ? new Resolved("constant", SqlType.Decimal, constant.Constant.IsNull ? SqlValue.Null(SqlType.Decimal) : SqlValue.Decimal(ExactDecimal.FromInt64(constant.Constant.AsInteger())), []) : argument;
@@ -84,6 +83,8 @@ internal static class ExplainPlanning
                     (long)Int128.Min(long.MaxValue, ((Int128)finish - start) / step + 1);
             }
         }
+        relation = relation with { EstimatedRows = rows };
+        if (meter.Explain is null) return relation;
         return Attach(relation, new("SRF " + name, "-", rows, Estimate.Add(rows, Expressions(arguments))), meter);
     }
     private static long? Unscaled(ExactDecimal value, int scale)
@@ -107,13 +108,16 @@ internal static class ExplainPlanning
     }
     internal static PreparedRelation Set(PreparedRelation relation, PreparedRelation left, PreparedRelation right, string operation, bool all, Meter meter)
     {
+        var leftRows = left.EstimatedRows ?? PlannerFacts.SrfRows;
+        var rightRows = right.EstimatedRows ?? PlannerFacts.SrfRows;
+        var rows = Estimate.Add(leftRows, rightRows);
+        if (!all) rows = Groups(rows, relation.Columns.Length);
+        if (operation == "intersect") rows = Math.Min(rows, Math.Min(leftRows, rightRows));
+        if (operation == "except") rows = Math.Min(rows, Estimate.Fraction(leftRows, "opaque"));
+        relation = relation with { EstimatedRows = rows };
         if (meter.Explain is null) return relation;
         var a = left.Plan ?? throw new InvalidOperationException("missing left set plan");
         var b = right.Plan ?? throw new InvalidOperationException("missing right set plan");
-        var rows = Estimate.Add(a.EstimatedRows, b.EstimatedRows);
-        if (!all) rows = Groups(rows, relation.Columns.Length);
-        if (operation == "intersect") rows = Math.Min(rows, Math.Min(a.EstimatedRows, b.EstimatedRows));
-        if (operation == "except") rows = Math.Min(rows, Estimate.Fraction(a.EstimatedRows, "opaque"));
         return Attach(relation, new(operation switch { "union" => "Union", "intersect" => "Intersect", _ => "Except" },
             all ? "all" : "distinct", rows, Estimate.Add(a.EstimatedCost, b.EstimatedCost), a, b), meter);
     }
@@ -124,11 +128,12 @@ internal static class ExplainPlanning
         var a = left.Plan ?? throw new InvalidOperationException("missing left join plan");
         var b = right.Plan ?? throw new InvalidOperationException("missing right join plan");
         var product = Estimate.Multiply(a.EstimatedRows, b.EstimatedRows);
-        var rows = Estimate.JoinRows(left, right, predicate);
+        var matches = hash?.Matches(left, right, predicate) ?? Estimate.JoinRows(left, right, predicate);
+        var rows = matches;
         if (kind is "left" or "full") rows = Math.Max(rows, a.EstimatedRows);
         if (kind is "right" or "full") rows = Math.Max(rows, b.EstimatedRows);
         var work = Estimate.Multiply(product, predicate is null ? 0 : Expressions([predicate]));
-        if (hash is not null) work = HashJoinPlan.Work(a.EstimatedRows, b.EstimatedRows, hash.Types, predicate, rows);
+        if (hash is not null) work = HashJoinPlan.Work(a.EstimatedRows, b.EstimatedRows, hash.Types, predicate, matches);
         if (inl is not null)
         {
             b = new(b.Label, b.Detail, b.EstimatedRows, b.EstimatedCost, b.Children.ToArray())
@@ -184,13 +189,15 @@ internal static class ExplainPlanning
         long count = 1; for (var i = 0; i < keys; i++) count = Estimate.Multiply(count, PlannerFacts.DistinctValues);
         return Math.Min(rows, count);
     }
-    private static long Groups(long rows, IEnumerable<Resolved> keys, ExplainNode input)
+    private static long Groups(long rows, IEnumerable<Resolved> keys, ExplainNode input) =>
+        Groups(rows, keys, input.Table, input.Catalog);
+    internal static long Groups(long rows, IEnumerable<Resolved> keys, CatalogTable? table, Catalog? catalog)
     {
         long count = 1;
         foreach (var key in keys)
         {
             long distinct = PlannerFacts.DistinctValues;
-            if (input.Table is { } table && input.Catalog is { } catalog && key.Op == "column" &&
+            if (table is not null && catalog is not null && key.Op == "column" &&
                 (uint)key.Slot < table.Columns.Length && ColumnStatistics.DistributionEligible(key.Type) &&
                 StatisticsView.Find(catalog, table, key.Slot) is { } facts)
                 distinct = Estimate.Add(facts.DistinctValues, facts.NullRows > 0 ? 1 : 0);
@@ -271,14 +278,21 @@ internal static class ExplainPlanning
     internal static ExplainStages Select(SelectPlan plan, ExplainNode input, Meter meter)
     {
         var node = input; ExplainNode? filter = null, aggregate = null, window = null, sort = null, distinct = null, limit = null;
-        if (plan.Limit is { } bounded && plan.Group is null && !plan.Distinct && plan.Order is not { Length: > 0 } &&
+        long? deliveredGroups = null;
+        if (plan.Limit is { } bounded && plan.Group is null && (!plan.Distinct || plan.StreamDistinctOn is not null) && plan.Order is not { Length: > 0 } &&
             (plan.Windows is null || plan.WindowPrefix) && input.Access is { } access && input.EstimatedRows != 0)
         {
-            var needed = Estimate.Add(plan.Offset, bounded);
+            var needed = bounded == 0 ? 0 : Estimate.Add(plan.Offset, bounded);
             var output = plan.Filter is null ? input.EstimatedRows : input.Table is { } table && input.Catalog is { } catalog
                 ? Estimate.Rows(table, catalog, plan.Filter) : Estimate.Rows(input.LogicalRows, plan.Filter);
-            var pulled = Estimate.LimitPull(input.EstimatedRows, Math.Min(output, input.EstimatedRows), needed, plan.Filter is not null);
-            if (bounded == 0) pulled = 0;
+            var survivors = Math.Min(output, input.EstimatedRows);
+            var pulled = Estimate.LimitPull(input.EstimatedRows, survivors, needed, plan.Filter is not null);
+            if (plan.StreamDistinctOn is { } keys)
+            {
+                var groups = Groups(survivors, keys.Select(key => key.Expression), input);
+                deliveredGroups = Math.Min(needed, groups);
+                pulled = Estimate.DistinctPull(input.EstimatedRows, survivors, groups, needed, plan.Filter is not null);
+            }
             var pages = pulled == 0 ? 0 : access.Kind is AccessKind.Full or AccessKind.Primary or AccessKind.PrimaryIntervals
                 ? Math.Min(access.EstimatedPages, Math.Max(input.ScanHeight, pulled))
                 : access is { Kind: AccessKind.Btree, Ordered: true, Btree: { Predicate: null } walk }
@@ -336,7 +350,7 @@ internal static class ExplainPlanning
                 Estimate.Multiply(node.EstimatedRows, Expressions(order.Select(key => key.Expression)))), node);
         }
         if (plan.DistinctOnCount != 0)
-            distinct = node = new("Distinct", "on=" + plan.DistinctOnCount, Groups(node.EstimatedRows, (plan.StreamDistinctOn ?? plan.Order ?? []).Take(plan.DistinctOnCount).Select(key => key.Expression), input), node.EstimatedCost, node);
+            distinct = node = new("Distinct", "on=" + plan.DistinctOnCount, deliveredGroups ?? Groups(node.EstimatedRows, (plan.StreamDistinctOn ?? plan.Order ?? []).Take(plan.DistinctOnCount).Select(key => key.Expression), input), node.EstimatedCost, node);
         if (plan.Limit is not null || plan.Offset != 0)
         {
             var rows = Math.Max(0, node.EstimatedRows - plan.Offset);

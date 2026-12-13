@@ -93,7 +93,7 @@ internal final class StatementPrivileges {
                 for name in nested.functions { function(name) }
             }
         case .createView(let value): ddl = true; temporary = value.temporary || value.name.database?.description == "temp"
-        case .createType, .alterType, .createDomain, .alterDomain, .createSequence, .alterSequence, .createIndex, .alterTable, .alterView, .drop: ddl = true
+        case .definition, .createType, .alterType, .createDomain, .alterDomain, .createSequence, .alterSequence, .createIndex, .alterTable, .alterView, .drop: ddl = true
         case .analyze(let name, _): ddl = true; need(name, .select)
         case .reindex(let value):
             ddl = true

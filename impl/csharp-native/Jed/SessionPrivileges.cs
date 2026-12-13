@@ -29,7 +29,7 @@ public sealed partial class Session
     {
         using var operation = Enter(); defaultPrivileges = options.DefaultPrivileges;
         tableGrants.Clear(); tableRevokes.Clear(); functionRevokes.Clear();
-        allowDdl = options.AllowDdl; allowTempDdl = options.AllowTempDdl ?? options.AllowDdl;
+        allowDdl = options.AllowDdl; allowHostKernels = options.AllowHostKernels; allowTempDdl = options.AllowTempDdl ?? options.AllowDdl;
     }
     private void CheckPrivileges(StatementSyntax statement, Catalog catalog)
     {

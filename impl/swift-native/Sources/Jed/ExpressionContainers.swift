@@ -90,8 +90,9 @@ extension ExpressionResolver {
         if op == "||" {
             let name = leftArray && (rightArray || b.type == nil) || rightArray && a.type == nil ? "array_cat" : leftArray ? "array_append" : "array_prepend"
             let call = SQLCall(name: SQLText(validatedUTF8: Array(name.utf8)), arguments: [SQLArgument(value: left), SQLArgument(value: right)])
-            guard let resolved = try ContainerFunctionResolver.resolve(call, originals: [a, b],
+            guard var resolved = try ContainerFunctionResolver.resolve(call, originals: [a, b],
                 resolve: callArguments(call, operands: [lhs, rhs])) else { throw JedError("XX000", "array concatenation catalog entry missing") }
+            resolved.arrayOperator = true
             return ResolvedExpression(type: resolved.resultType, node: .call(resolved), position: position,
                 collation: try ExpressionCollation.combine(resolved.arguments, storage: storageCollation))
         }

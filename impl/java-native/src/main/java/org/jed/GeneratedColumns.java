@@ -167,7 +167,7 @@ final class GeneratedColumns {
         if (expression instanceof SqlParser.Parameter parameter) throw new SqlException("42P02", "there is no parameter $" + parameter.index());
         if (expression instanceof SqlParser.Window) throw new SqlException("42P20", "window functions are not allowed in column generation expressions");
         if (expression instanceof SqlParser.Call call) {
-            if (AggregatePlan.aggregateName(call.name())) throw new SqlException("42803", "aggregate functions are not allowed in column generation expressions");
+            if (AggregatePlan.aggregateCall(call)) throw new SqlException("42803", "aggregate functions are not allowed in column generation expressions");
             if (SET_RETURNING.contains(call.name())) throw new SqlException("0A000", "set-returning functions are not allowed in column generation expressions");
         }
         for (SqlParser.Expr child : DefaultExpression.children(expression)) structure(child);

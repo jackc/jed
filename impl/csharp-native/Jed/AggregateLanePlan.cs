@@ -23,7 +23,7 @@ internal static class AggregateLanePlan
             // Folded exact/promoted scalar points retain membership bookkeeping;
             // ordinary folded values have no state to rewind (cost.md §6.1).
             var scalar = left.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Unknown);
-            var points = scalar && left == right || AccessConstant.NumericFamilies(left, right);
+            var points = scalar && left == right || left.IsFloat() && right.IsFloat() || AccessConstant.NumericFamilies(left, right);
             return !points && DiscardSafe(expression.Args[0]);
         }
         // cost.md §6.1: a lazy uncorrelated subquery with a discard-safe body; an attempt
@@ -33,7 +33,7 @@ internal static class AggregateLanePlan
         {
             var left = expression.Args[0].Type; var right = lazy.RowType;
             var scalar = left.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Unknown);
-            var points = scalar && left == right || AccessConstant.NumericFamilies(left, right);
+            var points = scalar && left == right || left.IsFloat() && right.IsFloat() || AccessConstant.NumericFamilies(left, right);
             return !points && DiscardSafe(expression.Args[0]);
         }
         if (expression.HostFunction is not null || expression.Subquery is not null || expression.Outer is not null ||

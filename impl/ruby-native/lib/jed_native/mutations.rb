@@ -265,6 +265,14 @@ module JedNative
         else
           expr = fold_constants(compile(node, scope))
         end
+        if targets.size == 1 && expr.kind == :literal && expr.value.is_a?(String)
+          column = t[:columns][targets.first]
+          host = host_type(column[:type].delete_suffix('[]'))
+          if host&.typmod_input && (mod = host_column_typmod(column))
+            value = read_host_text(expr.value, host, mod, column[:type].end_with?('[]'))
+            expr = Expression.new(kind: :literal, value: value, type: column[:type])
+          end
+        end
         [targets, expr]
       end
     end

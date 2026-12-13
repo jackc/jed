@@ -71,7 +71,7 @@ final class NestedSelectPlan implements QueryPlan {
             var columns = new ArrayList<ScalarPlan.Binding>();
             for (int i = 0; i < input.types().size(); i++) {
                 String name = i < layer.aliases().size() ? layer.aliases().get(i) : input.names().get(i);
-                ScalarPlan.Binding column = new ScalarPlan.Binding(layer.qualifier(), name, input.types().get(i), false, false, input.collations().get(i).asColumn());
+                ScalarPlan.Binding column = new ScalarPlan.Binding(layer.qualifier(), name, input.declaredTypes().get(i), false, false, input.collations().get(i).asColumn());
                 if (layer.view() != null) column = column.catalog(layer.view().columns().get(i).name(), false);
                 columns.add(column);
             }
@@ -80,6 +80,7 @@ final class NestedSelectPlan implements QueryPlan {
         public List<ScalarPlan.Binding> bindings() { return bindings; }
         public List<String> names() { return bindings.stream().map(ScalarPlan.Binding::name).toList(); }
         public List<SqlType> types() { return input.types(); }
+        public List<SqlType> declaredTypes() { return input.declaredTypes(); }
         public List<CollationDerivation> collations() { return bindings.stream().map(ScalarPlan.Binding::collation).toList(); }
         public void touch(boolean[] mask) { if (layer.view() != null) layer.environment().viewColumns(layer.view(), mask); }
         public boolean projectedResult() { return true; }
@@ -92,6 +93,7 @@ final class NestedSelectPlan implements QueryPlan {
     }
     public List<String> names() { return result.names(); }
     public List<SqlType> types() { return result.types(); }
+    public List<SqlType> declaredTypes() { return result.declaredTypes(); }
     public List<CollationDerivation> collations() { return result.collations(); }
     public Row next(CostMeter meter) {
         if (!initialized) {

@@ -89,8 +89,11 @@ internal sealed partial class Parser
         }
         var recursiveView = Eat("recursive");
         if (Eat("view")) return CreateView(replaceView, temporary, recursiveView);
+        if (Eat("function")) return DefineFunction(replaceView);
         if (recursiveView) throw Errors.Syntax("expected VIEW after RECURSIVE");
         if (replaceView) throw Errors.Syntax("expected VIEW");
+        if (Eat("operator")) return DefineOperator();
+        if (Eat("cast")) return CastDefinition(false);
         if (Eat("sequence")) return CreateSequence();
         if (Eat("domain")) return CreateDomain();
         if (Eat("type"))
@@ -342,6 +345,8 @@ internal sealed partial class Parser
     }
     private StatementSyntax AlterDefinition()
     {
+        if (Eat("operator")) throw Errors.Unsupported("ALTER OPERATOR");
+        if (Eat("function")) return ChangeFunction(false);
         if (Eat("domain")) return AlterDomain();
         if (Eat("type"))
         {

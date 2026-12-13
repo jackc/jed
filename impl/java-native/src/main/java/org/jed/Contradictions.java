@@ -83,6 +83,7 @@ final class Contradictions {
             public List<FunctionalKey> functionalKeys() { return source.functionalKeys(); }
             public List<String> names() { return source.names(); }
             public List<SqlType> types() { return source.types(); }
+            public List<SqlType> declaredTypes() { return source.declaredTypes(); }
             public void touch(boolean[] columns) { source.touch(columns); }
             public boolean orderedBy(List<SqlParser.Order> order) { return source.orderedBy(order); }
             public boolean push(SqlParser.Expr expression) { return false; }

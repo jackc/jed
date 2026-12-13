@@ -5,7 +5,7 @@ namespace Jed;
 /// <summary>JSON_TABLE default-plan row expansion: parent outer joins and sibling unions.</summary>
 internal static class JsonTable
 {
-    internal static Resolved Resolve(Expression expression, out BoundColumn[] columns)
+    internal static Resolved Resolve(Expression expression, Catalog catalog, out BoundColumn[] columns)
     {
         var spec = expression.Json!; var table = spec.Table!;
         var header = JsonSql.Resolve(expression with { Op = "json_sql", Text = "json_query", Args = expression.Args.Take(spec.MainCount("json_table")).ToArray(), Json = spec with { Table = null } });
@@ -17,7 +17,7 @@ internal static class JsonTable
             {
                 var path = SqlJsonPath.Parse(column.Path);
                 if (column.Kind == "nested") { result.Add(new("nested", -1, path, null, Level(column.Children))); continue; }
-                var target = SqlTypes.ParseSpec(column.Spec.Returning!); var slot = output.Count;
+                var target = catalog.CastType(column.Spec.Returning!, expression.Context); var slot = output.Count;
                 if (target.Type.Kind is SqlKind.Composite or SqlKind.Array) throw Errors.Unsupported("container JSON_TABLE column");
                 output.Add(new(column.Name, target.Type));
                 if (column.Kind == "ordinality") { result.Add(new("ordinality", slot, path, null, [])); continue; }
@@ -27,8 +27,8 @@ internal static class JsonTable
                 var behavior = column.Spec with { Returning = kind == "exists" ? "boolean" : column.Spec.Returning, EmptyIndex = -1, ErrorIndex = -1 };
                 if (column.Spec.EmptyIndex >= 0) { behavior = behavior with { EmptyIndex = args.Count }; args.Add(expression.Args[column.Spec.EmptyIndex]); }
                 if (column.Spec.ErrorIndex >= 0) { behavior = behavior with { ErrorIndex = args.Count }; args.Add(expression.Args[column.Spec.ErrorIndex]); }
-                var value = JsonSql.Resolve(new("json_sql", "json_" + kind, args.ToArray(), Json: behavior));
-                result.Add(new(kind, slot, path, value, []));
+                var value = JsonSql.Resolve(new("json_sql", "json_" + kind, args.ToArray(), Json: behavior), kind == "exists" ? null : target with { Domain = null, Plan = null });
+                result.Add(new(kind, slot, path, value, [], target));
             }
             return result.ToArray();
         }
@@ -65,9 +65,7 @@ internal static class JsonTable
             {
                 if (column.Kind == "nested") continue;
                 if (column.Kind == "ordinality") { row[column.Slot] = SqlValue.Integer(ordinal); continue; }
-                var value = JsonSql.Column(column.Value!, item, column.Path, bindings, baseCount, meter);
-                row[column.Slot] = column.Kind == "exists" && types[column.Slot] != SqlType.Boolean
-                    ? value.IsNull ? SqlValue.Null(types[column.Slot]) : SqlValue.Integer(value.AsBoolean() ? 1 : 0, types[column.Slot]) : value;
+                row[column.Slot] = JsonSql.Column(column.Value!, column.Target!, item, column.Path, bindings, baseCount, meter);
             }
             var nested = false;
             foreach (var column in columns)

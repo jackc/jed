@@ -8,7 +8,7 @@ final class LikePatterns {
     private LikePatterns() {}
     static ScalarPlan.Expression binary(SqlParser.Binary syntax, ScalarPlan.Resolver resolver) {
         if (!Set.of("like", "not like", "ilike", "not ilike").contains(syntax.op())) return null;
-        ScalarPlan.Expression left = ScalarPlan.paddedText(resolver.resolve(syntax.left(), SqlType.TEXT)), right = ScalarPlan.stripped(resolver.resolve(syntax.right(), SqlType.TEXT));
+        ScalarPlan.Expression left = ScalarPlan.paddedText(RegexFunctions.text(syntax.left(), resolver)), right = ScalarPlan.stripped(RegexFunctions.text(syntax.right(), resolver));
         if (left.type().kind() != SqlType.Kind.TEXT || right.type().kind() != SqlType.Kind.TEXT) throw new SqlException("42883", "LIKE requires text operands");
         return new ScalarPlan.Expression(SqlType.BOOLEAN, meter -> {
             meter.operation(); SqlValue a = left.run(meter), b = right.run(meter); if (a.isNull() || b.isNull()) return SqlValue.nullValue(SqlType.BOOLEAN);
@@ -20,7 +20,7 @@ final class LikePatterns {
     static ScalarPlan.Expression resolve(SqlParser.Call call, ScalarPlan.Resolver resolver) {
         if (!call.name().equals("like_escape")) return null;
         if (call.args().size() != 2) throw new SqlException("42883", "like_escape requires two arguments");
-        var pattern = resolver.resolve(call.args().get(0), SqlType.TEXT); var escape = resolver.resolve(call.args().get(1), SqlType.TEXT);
+        var pattern = RegexFunctions.text(call.args().get(0), resolver); var escape = RegexFunctions.text(call.args().get(1), resolver);
         if (pattern.type().kind() != SqlType.Kind.TEXT || escape.type().kind() != SqlType.Kind.TEXT) throw new SqlException("42883", "like_escape requires text arguments");
         return new ScalarPlan.Expression(SqlType.TEXT, meter -> {
             meter.operation(); SqlValue p = pattern.run(meter), e = escape.run(meter); if (p.isNull() || e.isNull()) return SqlValue.nullValue(SqlType.TEXT);

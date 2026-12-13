@@ -226,6 +226,7 @@ internal indirect enum SQLStatement: Sendable {
     case query(SQLQuery), with(SQLWith, SQLStatement)
     case createTable(SQLCreateTable), alterTable(SQLAlterTable)
     case createIndex(SQLCreateIndex), createType(SQLCreateType), alterType(SQLAlterType)
+    case definition(SQLDefinition)
     case createDomain(SQLCreateDomain), alterDomain(SQLAlterDomain)
     case createSequence(SQLCreateSequence), alterSequence(SQLAlterSequence)
     case createView(SQLCreateView), alterView(SQLAlterView)

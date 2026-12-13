@@ -25,7 +25,7 @@ internal static partial class HostOperatorResolve
     internal static Resolved Prefix(Expression expression, string symbol, Resolved? argument)
     {
         var syntax = expression.Args[0];
-        var candidates = (expression.Context?.Environment?.Hosts.Operators ?? [])
+        var candidates = Resolve.HostRegistryOf(expression).Operators
             .Where(op => op.Symbol == symbol && op.Left == SqlType.Unknown)
             .Select(op => (Operator: op, Cost: Cost(syntax, argument, op.Right)))
             .Where(item => item.Cost is not null).Select(item => (item.Operator, item.Cost!.Value)).ToList();
@@ -45,7 +45,7 @@ internal static partial class HostOperatorResolve
         var generic = Lexer.GenericOperator(expression.Op);
         var predicate = FunctionCatalog.HostPredicates.Contains(expression.Op);
         if (expression.Args.Length != 2 || !generic && !predicate && !FunctionCatalog.OverloadableOperators.Contains(expression.Op)) return null;
-        var operators = expression.Context?.Environment?.Hosts.Operators.Where(op => op.Symbol == expression.Op && op.Left != SqlType.Unknown).ToArray() ?? [];
+        var operators = Resolve.HostRegistryOf(expression).Operators.Where(op => op.Symbol == expression.Op && op.Left != SqlType.Unknown).ToArray();
         if (operators.Length == 0)
         {
             if (generic || expression.Op == "~~") throw NoOperator(expression, Resolve.Expr(expression.Args[0]), Resolve.Expr(expression.Args[1]));

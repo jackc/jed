@@ -27,7 +27,7 @@ final class SimilarFunctions {
     }
     static ScalarPlan.Expression binary(SqlParser.Binary syntax,ScalarPlan.Resolver resolver) {
         if (!syntax.op().equals("similar") && !syntax.op().equals("not similar")) return null;
-        var left=ScalarPlan.paddedText(resolver.resolve(syntax.left(),SqlType.TEXT)); SqlParser.Call translation=(SqlParser.Call)syntax.right(); var pattern=ScalarPlan.stripped(resolver.resolve(translation.args().get(0),SqlType.TEXT)); var escape=translation.args().size()==1 ? ScalarPlan.constant(SqlValue.ofText("\\")) : resolver.resolve(translation.args().get(1),SqlType.TEXT);
+        var left=ScalarPlan.paddedText(RegexFunctions.text(syntax.left(), resolver)); SqlParser.Call translation=(SqlParser.Call)syntax.right(); var pattern=ScalarPlan.stripped(RegexFunctions.text(translation.args().get(0), resolver)); var escape=translation.args().size()==1 ? ScalarPlan.constant(SqlValue.ofText("\\")) : RegexFunctions.text(translation.args().get(1), resolver);
         if(left.type().kind()!=SqlType.Kind.TEXT || pattern.type().kind()!=SqlType.Kind.TEXT || escape.type().kind()!=SqlType.Kind.TEXT) throw new SqlException("42883","SIMILAR TO operands must be text");
         String p=literal(translation.args().get(0)), e=translation.args().size()==1?"\\":literal(translation.args().get(1)); Translation constant=p!=null && e!=null?translate(p,e):null;
         RegexFunctions.ProgramSite site=new RegexFunctions.ProgramSite(syntax,constant==null?null:constant.text,"s",pattern.constant()&&escape.constant()&&RegexFunctions.parameterFree(translation),false);
@@ -35,12 +35,12 @@ final class SimilarFunctions {
     }
     static ScalarPlan.Expression resolve(SqlParser.Call syntax,ScalarPlan.Resolver resolver) {
         if(syntax.name().equals("similar_to_escape")) {
-            if(syntax.args().size()<1||syntax.args().size()>2) throw missing(); var p=resolver.resolve(syntax.args().get(0),SqlType.TEXT); var e=syntax.args().size()==1?ScalarPlan.constant(SqlValue.ofText("\\")):resolver.resolve(syntax.args().get(1),SqlType.TEXT); if(p.type().kind()!=SqlType.Kind.TEXT || e.type().kind()!=SqlType.Kind.TEXT) throw missing();
+            if(syntax.args().size()<1||syntax.args().size()>2) throw missing(); var p=RegexFunctions.text(syntax.args().get(0), resolver); var e=syntax.args().size()==1?ScalarPlan.constant(SqlValue.ofText("\\")):RegexFunctions.text(syntax.args().get(1), resolver); if(p.type().kind()!=SqlType.Kind.TEXT || e.type().kind()!=SqlType.Kind.TEXT) throw missing();
             return new ScalarPlan.Expression(SqlType.TEXT,meter->{meter.operation();SqlValue pv=p.run(meter),ev=e.run(meter);if(pv.isNull()||ev.isNull())return SqlValue.nullValue(SqlType.TEXT);String text=translate(pv.asText(),ev.asText()).text;if(!p.constant()||!e.constant())meter.scalarInput(SqlText.encodedLength(text));return SqlValue.ofText(text);},p.constant()&&e.constant());
         }
         if(!syntax.name().equals("substring")||syntax.args().size()!=3)return null;
-        var second=resolver.resolve(syntax.args().get(1),SqlType.TEXT); if(second.type().isInteger())return null;
-        var source=resolver.resolve(syntax.args().get(0),SqlType.TEXT);var escape=resolver.resolve(syntax.args().get(2),SqlType.TEXT);if(source.type().kind()!=SqlType.Kind.TEXT||second.type().kind()!=SqlType.Kind.TEXT||escape.type().kind()!=SqlType.Kind.TEXT)throw missing();
+        var second=RegexFunctions.text(syntax.args().get(1), resolver); if(second.type().isInteger())return null;
+        var source=RegexFunctions.text(syntax.args().get(0), resolver);var escape=RegexFunctions.text(syntax.args().get(2), resolver);if(source.type().kind()!=SqlType.Kind.TEXT||second.type().kind()!=SqlType.Kind.TEXT||escape.type().kind()!=SqlType.Kind.TEXT)throw missing();
         for(SqlParser.Expr arg:syntax.args()) if(arg instanceof SqlParser.Literal literal && literal.text().equalsIgnoreCase("null") && literal.kind()==Lexer.Kind.WORD)return ScalarPlan.constant(SqlValue.nullValue(SqlType.TEXT));
         String p=literal(syntax.args().get(1)),e=literal(syntax.args().get(2)); SlicePrograms initial=p!=null&&e!=null?new SlicePrograms(translate(p,e)):null; boolean fixed=second.constant()&&escape.constant(); final SlicePrograms[] cached={initial};
         return new ScalarPlan.Expression(SqlType.TEXT,meter->{meter.operation();SqlValue s=source.run(meter),pv=second.run(meter),ev=escape.run(meter);if(pv.isNull()||ev.isNull())return SqlValue.nullValue(SqlType.TEXT);SlicePrograms programs=cached[0];if(programs==null||!fixed){Translation t=translate(pv.asText(),ev.asText());if(!fixed)meter.scalarInput(SqlText.encodedLength(t.text));programs=new SlicePrograms(t);if(fixed)cached[0]=programs;}if(s.isNull())return SqlValue.nullValue(SqlType.TEXT);programs.charge(meter,fixed);String result=programs.search(s.asText(),meter);return result==null?SqlValue.nullValue(SqlType.TEXT):SqlValue.ofText(result);},source.constant()&&fixed);

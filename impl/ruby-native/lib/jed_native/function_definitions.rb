@@ -126,7 +126,8 @@ module JedNative
       if (binder = registry.kernels[name])
         signature = definition[:args].map do |type|
           { type: type, enum: engine.enum_type(type)&.labels&.map(&:first),
-            fields: engine.storage_type_registry[type], domain: engine.domain_type(type) }
+            fields: engine.storage_type_registry[type] || engine.routine_table_fields(type), domain: engine.domain_type(type),
+            component: registry.type(type)&.component_id, table: !engine.routine_table_fields(type).nil? }
         end
         return binder.call(definition, defn, signature)
       end
@@ -181,12 +182,14 @@ module JedNative
   module FunctionDefinitions
     # The catalog array is replaced, never mutated. Compiled calls belong to
     # this engine and are rebuilt after a rollback or a change of environment.
+    def routine_table_fields(name) = @tables.dig(name, :columns)
+
     def internal_functions
       return {} if !@stored_definitions || @stored_definitions.empty?
       if !@bound_definitions.equal?(@stored_definitions) || !@bound_environment.equal?(@environment)
         bound = {}
         @stored_definitions.each do |definition|
-          next unless definition[:group] == FileFormat::CAT_FUNCTION
+          next unless definition[:group] == FileFormat::CAT_FUNCTION && definition[:returns].zero?
           begin
             function = InternalFunction.bind(definition, @environment&.host || HostRegistry::EMPTY, self)
           rescue Error
@@ -209,6 +212,53 @@ module JedNative
       @bound_functions
     end
 
+    def definitions_for_type(name)
+      (@stored_definitions || []).select do |d|
+        (d[:args] + [d[:result], d[:state]] + Array(d[:columns]).map(&:last)).compact.any? do |type|
+          type.delete_suffix('[]') == name
+        end
+      end
+    end
+
+    def dispatch(statement)
+      return super if !@stored_definitions || @stored_definitions.empty?
+      case statement[:kind]
+      when :drop_type, :drop_domain, :drop_table
+        deps = (statement[:names] || [statement[:name]]).flat_map { |name| definitions_for_type(name) }
+        if deps.any?
+          raise Error.new('2BP01', 'type used in a definition') unless statement[:cascade]
+          cascade_definition_views(deps.flat_map { |d| function_view_dependencies(d) }.uniq)
+          @stored_definitions = @stored_definitions - deps
+        end
+      when :alter_table, :alter_type
+        deps = definitions_for_type(statement[:name])
+        if deps.any?
+          raise Error.new('0A000', 'table row type is in use') if statement[:action] == :rename
+          structural = statement[:kind] == :alter_type || statement[:action] == :rename_column ||
+            Array(statement[:actions]).any? { |a| %i[set_type drop_column add_column].include?(a[:kind]) }
+          if structural && deps.any? { |d| %w[pair_text later label_of].include?(d[:kernel].to_s.split('.').last) }
+            raise Error.new('2BP01', 'kernel requires the current type shape')
+          end
+          @stored_definitions = @stored_definitions.dup
+        end
+      end
+      super
+    end
+
+    def special_function(node)
+      return unless @stored_definitions && !@stored_definitions.empty?
+      internal_functions.fetch(node[:name], []).find do |fn|
+        fn.args.any? { |t| t.start_with?('any') } || fn.definition[:params].last&.dig(:variadic)
+      end
+    end
+
+    def special_function_arguments(node, fn, inputs)
+      d = fn.definition
+      sig = HostSignature.new(fn.name, args: fn.args, returns: fn.result, component_id: fn.component_id,
+                              variadic: d[:params].last&.dig(:variadic), strict: fn.strict, &fn.kernel)
+      bind_host_signature(node, inputs, [sig])
+    end
+
     def host_functions_named(name)
       additions = internal_functions[name] if @stored_definitions && !@stored_definitions.empty?
       additions ? super + additions : super
@@ -220,6 +270,16 @@ module JedNative
       raise Error.new('54001', 'function expansion too deep') if @definition_depth >= 64
       @definition_depth += 1
       begin
+        if (fn = special_function(node))
+          inputs = node[:args].map { |arg| compile(arg, columns) }
+          sig, ordered, targets, result, spread = special_function_arguments(node, fn, inputs)
+          args = convert_signature_arguments(sig, ordered, targets, spread)
+          if fn.args.any? { |t| t.start_with?('any') }
+            bound = fn.definition.merge(args: args.map(&:type), result: result)
+            fn = InternalFunction.bind(bound, host_registry, self)
+          end
+          return Expression.new(kind: :host_call, value: fn, type: result, args: args)
+        end
         expanded = expand_function_arguments(node) { |arg| compile(arg, columns) }
         compile_host_function_call(expanded, columns) || super(expanded, columns)
       ensure
@@ -230,6 +290,7 @@ module JedNative
     def expand_function_arguments(node)
       return node unless node[:kind] == :call && @stored_definitions && !@stored_definitions.empty?
       supplied = node[:args] || []
+      return node if WindowExecution::WINDOW_ARITIES[node[:name]]&.cover?(supplied.length)
       names = node[:arg_names] || []
       candidates = @stored_definitions.select do |d|
         d[:group] == FileFormat::CAT_FUNCTION && d[:name] == node[:name] && d[:args].size >= supplied.size
@@ -308,9 +369,21 @@ module JedNative
         @matched
       end
 
+      def relation(source, outer)
+        if @target[:group] == FileFormat::CAT_FUNCTION && [1, 2].include?(@target[:returns]) &&
+           source[:kind] == :function && source.dig(:expr, :name) == @target[:name]
+          @matched = true
+        end
+        super
+      end
+
       def resolve_expression(node, scope, wanted = nil)
         if node.is_a?(Hash) && !@matched
-          if @target[:group] == FileFormat::CAT_OPERATOR
+          if @target[:group] == FileFormat::CAT_CAST
+            if node[:kind] == :cast && node[:type] == @target[:args].last
+              @matched = expression(node[:expr], scope) == @target[:args].first
+            end
+          elsif @target[:group] == FileFormat::CAT_OPERATOR
             if %i[binary unary].include?(node[:kind]) && node[:op] == @target[:name]
               args = node[:kind] == :unary ? [node[:expr]] : [node[:left], node[:right]]
               operands = args.map { |arg| binding_operand(arg, scope) }
@@ -328,6 +401,8 @@ module JedNative
             args = (node[:args] || []).reject { |a| a[:kind] == :star }
             entry = @engine.kernel_aggregate_for(node[:name], args.map { |a| expression(a, scope) })
             @matched = entry && entry.key == @target[:key]
+          elsif node[:kind] == :call && node[:name] == @target[:name] && @target[:returns].to_i.positive?
+            @matched = true
           elsif node[:kind] == :call && node[:name] == @target[:name]
             expanded = @engine.expand_function_arguments(node) { |arg| binding_operand(arg, scope) }
             operands = expanded[:args].map { |arg| binding_operand(arg, scope) }
@@ -351,7 +426,9 @@ module JedNative
         next unless view[:query]
         candidates = false
         visit_view_nodes(view[:query]) do |node|
-          candidates ||= if defn[:group] == FileFormat::CAT_OPERATOR
+          candidates ||= if defn[:group] == FileFormat::CAT_CAST
+                           node[:kind] == :cast && node[:type] == defn[:args].last
+                         elsif defn[:group] == FileFormat::CAT_OPERATOR
                            %i[binary unary].include?(node[:kind]) && node[:op] == defn[:name]
                          else
                            node[:kind] == :call && node[:name] == defn[:name]
@@ -403,7 +480,16 @@ module JedNative
         if !@allow_host_kernels && host_registry.kernels.key?(stmt[:kernel])
           raise Error.new('42501', 'binding host kernels is not permitted')
         end
-        (stmt[:args] + [stmt[:result]]).each do |type|
+        if stmt[:columns]
+          stmt = stmt.merge(columns: stmt[:columns].map { |column| column.values_at(:name, :type) })
+        end
+        (stmt[:args] + [stmt[:result]] + Array(stmt[:columns]).map(&:last)).each do |type|
+          next if type.empty? || %w[anyelement anyarray anyenum anyrange anycompatible anycompatiblearray any record].include?(type)
+          if type.end_with?('[]') && @tables.key?(type.delete_suffix('[]'))
+            raise Error.new('0A000', 'array of table row types')
+          end
+          type = type.delete_suffix('[]')
+          next if @tables.key?(type)
           next if TypeDirectory.preloaded?(type) || host_registry.type?(type) || @types.key?(type) || enum_type(type) || domain_type(type) || Types::RANGES.key?(type)
           raise Error.new('42704', "unknown type #{type}")
         end
@@ -412,7 +498,23 @@ module JedNative
            (!existing && host_functions_named(stmt[:name]).any? { |f| f.args == stmt[:args] })
           raise Error.new('42723', 'function already exists')
         end
+        if existing && (stmt[:returns] == 3) != (existing[:returns] == 3)
+          raise Error.new('42809', 'cannot change routine kind')
+        end
+        if existing && (existing[:returns] != stmt[:returns] || existing[:columns] != stmt[:columns])
+          raise Error.new('42P13', 'cannot change function result')
+        end
+        if stmt[:columns] && stmt[:columns].map(&:first).uniq.size != stmt[:columns].size
+          raise Error.new('42P13', 'duplicate table column')
+        end
+        if stmt[:returns] == 1 && @types.key?(stmt[:result])
+          raise Error.new('0A000', 'named composite set result')
+        end
+        check_routine_kind(stmt)
         if existing
+          if existing[:params].map { |p| p[:variadic] } != stmt[:params].map { |p| p[:variadic] }
+            check_function_dependents(existing)
+          end
           if existing[:params].zip(stmt[:params]).any? { |old, param| old.values_at(:name, :default) != param.values_at(:name, :default) }
             check_function_dependents(existing)
           end
@@ -422,6 +524,10 @@ module JedNative
             end
           end
           raise Error.new('42P13', 'cannot change result') if existing[:result] != stmt[:result]
+        end
+        if stmt[:params][0...-1].any? { |p| p[:variadic] } ||
+           (stmt[:result].start_with?('any') && !stmt[:args].any? { |t| t.start_with?('any') })
+          raise Error.new('42P13', 'invalid variadic or polymorphic parameter')
         end
         seen_default = false
         names = {}
@@ -437,7 +543,14 @@ module JedNative
             raise Error.new('42P13', 'required parameter after a default')
           end
         end
-        InternalFunction.bind(stmt, host_registry, self)
+        kernel = host_registry.kernels[stmt[:kernel]]
+        if kernel.respond_to?(:validate_definition)
+          kernel.validate_definition(stmt)
+        elsif stmt[:returns].nonzero? && kernel
+          raise Error.new('22023', 'expected a scalar definition')
+        else
+          InternalFunction.bind(stmt, host_registry, self)
+        end
         @stored_definitions = (defs - [existing]) + [FileFormat.new.function_entry(stmt)]
       when :drop_function
         targets = stmt[:targets].filter_map { |t| function_definition(t, skip: stmt[:if_exists]) }
@@ -446,6 +559,9 @@ module JedNative
             targets.any? { |fn| fn[:name] == op[:function] && fn[:args] == op[:args].reject(&:empty?) }
           end
           drop_bound_operators(operators, true)
+          drop_bound_casts(cast_definitions.select do |cast|
+            targets.any? { |fn| fn[:name] == cast[:function] && fn[:args] == cast[:args].take(1) }
+          end, true)
           defs = @stored_definitions || []
         end
         targets.each { |d| check_function_dependents(d, altering: stmt[:cascade]) }
@@ -460,11 +576,28 @@ module JedNative
         check_function_dependents(old, altering: true)
         raise Error.new('0A000', 'view depends on function') unless function_view_dependencies(old).empty?
         replacement = old.merge(name: stmt[:new_name])
+        check_routine_kind(replacement)
         raise Error.new('42723', 'function already exists') if function_definition(replacement, skip: true)
         @stored_definitions = (defs - [old]) + [FileFormat.new.function_entry(replacement)]
       end
       @dirty = true
       Result.new
+    end
+
+    def routine_kind(stmt)
+      %i[scalar set set window].fetch(stmt[:returns])
+    end
+
+    def check_routine_kind(stmt)
+      name = stmt[:name]
+      kind = routine_kind(stmt)
+      conflict = (@stored_definitions || []).any? do |d|
+        d[:group] == FileFormat::CAT_FUNCTION && d[:name] == name && routine_kind(d) != kind
+      end
+      conflict ||= kind != :window && (WindowExecution::WINDOW_ARITIES.key?(name) || host_registry.windows.key?(name))
+      conflict ||= kind != :set && (GeneratedColumns::SET_RETURNING.include?(name) || host_registry.sets.key?(name))
+      conflict ||= kind != :scalar && (FunctionCatalog::SIGNATURES.key?(name) || host_function_name?(name))
+      raise Error.new('42723', 'incompatible routine kind') if conflict
     end
 
     def validate_function_default(param)
@@ -474,7 +607,7 @@ module JedNative
         item = stack.pop
         if item.is_a?(Hash)
           raise Error.new('0A000', 'column or subquery in function default') if %i[column subquery].include?(item[:kind])
-          raise Error.new('42803', 'aggregate in function default') if item[:kind] == :call && Functions.aggregate?(item[:name])
+          raise Error.new('42803', 'aggregate in function default') if item[:kind] == :call && Functions.aggregate_call?(item)
           stack.concat(item.values)
         elsif item.is_a?(Array)
           stack.concat(item)

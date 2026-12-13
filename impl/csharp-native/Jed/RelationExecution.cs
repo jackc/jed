@@ -162,16 +162,15 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                 var definitions = function.Definitions?.Select(field =>
                 {
                     var spec = catalog.ParseType(field.TypeName);
-                    if (spec.Domain is not null) throw Errors.Unsupported("domain in a column definition list");
-                    return new SqlField(field.Name, spec.Type, Precision: spec.Precision, Scale: spec.Scale, Length: spec.Length, IntervalFields: spec.IntervalFields) { Typmod = spec.Typmod };
+                    return new SqlField(field.Name, spec.Type, Precision: spec.Precision, Scale: spec.Scale, Length: spec.Length, IntervalFields: spec.IntervalFields) { Typmod = spec.Typmod, Domain = spec.Domain };
                 }).ToArray();
-                if (JsonSetFunctions.TryResolve(function.Function with { Args = expressions }, out var jsonFunction, out var jsonColumns, definitions))
+                if (JsonSetFunctions.TryResolve(function.Function with { Args = expressions }, catalog, out var jsonFunction, out var jsonColumns, definitions))
                 {
                     var name = function.Function.Text;
                     if (jsonColumns.Length == 1 && !name.Contains("record", StringComparison.Ordinal) && name != "json_table") jsonColumns[0] = jsonColumns[0] with { ScalarRelation = true };
                     if (jsonColumns.Length == 1 && (name.EndsWith("object_keys", StringComparison.Ordinal) || name.StartsWith("jsonb_path_query", StringComparison.Ordinal)))
                         jsonColumns[0] = jsonColumns[0] with { Name = function.Alias ?? name };
-                    return ExplainPlanning.Function(Finish(Alias(jsonColumns, function.Alias ?? name, function.ColumnAliases), JsonSetFunctions.Rows(jsonFunction, meter, cancellationToken), cells, jsonFunction.Args, frame), name, [jsonFunction], meter);
+                    return ExplainPlanning.Function(Finish(Alias(jsonColumns, function.Alias ?? name, function.ColumnAliases), JsonSetFunctions.Rows(jsonFunction, meter, catalog, cancellationToken), cells, jsonFunction.Args, frame), name, [jsonFunction], meter);
                 }
                 if (function.Function.Text == "unnest")
                 {
@@ -179,7 +178,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                     var fields = OpenSetFunctions.Columns(array, definitions);
                     var outputs = fields is null ? [new BoundColumn(function.Alias ?? "unnest", array.Type.Element!, Collation: array.Collation, ScalarRelation: true)] :
                         fields.Select(field => new BoundColumn(field.Name, field.Type)).ToArray();
-                    return ExplainPlanning.Function(Finish(Alias(outputs, function.Alias ?? "unnest", function.ColumnAliases), OpenSetFunctions.Rows(array, meter, cancellationToken, fields), cells, [array], frame), "unnest", [array], meter);
+                    return ExplainPlanning.Function(Finish(Alias(outputs, function.Alias ?? "unnest", function.ColumnAliases), OpenSetFunctions.Rows(array, meter, catalog, cancellationToken, fields), cells, [array], frame), "unnest", [array], meter);
                 }
                 if (function.Function.Text is "regexp_matches" or "regexp_split_to_table")
                 {
@@ -272,7 +271,13 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                     {
                         var slots = PredicatePlan.Slots(item);
                         if (slots.Count != 0 && PredicatePlan.Safe(item) && slots.All(slot => slot < left.Columns.Length && !left.Columns[slot].NullExtended) && SameSource(left.Columns, slots) && join.Kind is "inner" or "right") leftFilters.Add(item);
-                        else if (slots.Count != 0 && !lateral && PredicatePlan.Safe(item) && slots.All(slot => slot >= left.Columns.Length && !right.Columns[slot - left.Columns.Length].NullExtended) && SameSource(right.Columns, slots.Select(slot => slot - left.Columns.Length)) && join.Kind is "inner" or "left") rightFilters.Add(PredicatePlan.Shift(item, -left.Columns.Length));
+                        else if (slots.Count != 0 && PredicatePlan.Safe(item) && slots.All(slot => slot >= left.Columns.Length && !right.Columns[slot - left.Columns.Length].NullExtended) && SameSource(right.Columns, slots.Select(slot => slot - left.Columns.Length)) && join.Kind is "inner" or "left")
+                        {
+                            var local = PredicatePlan.Shift(item, -left.Columns.Length);
+                            if (!lateral) rightFilters.Add(local);
+                            else if (right.PushFilter?.Invoke(local) is { Residual: null } pushed) right = pushed.Relation;
+                            else residual.Add(item);
+                        }
                         else residual.Add(item);
                     }
                     if (leftFilters.Count != 0) left = PredicatePlan.Filter(left, PredicatePlan.Order(PredicatePlan.Combine(leftFilters))!, meter, cancellationToken);
@@ -335,13 +340,15 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                         }
                     }
                     var inl = lateral ? null : IndexNestedLoop.Select(b, a.Columns.Length, join.Kind, PredicatePlan.Combine(new[] { on, where }.OfType<Resolved>()));
-                    var hash = !lateral && join.Left is not JoinedRelation && join.Right is not JoinedRelation ? HashJoinPlan.Select(authored, a.Columns.Length, join.Kind, a.EstimatedRows, b.EstimatedRows, on) : null;
-                    if ((join.Kind is "inner" or "cross" || fixedPrefix) && a.BaseAccess is not null && a.EstimatedRows is { } outerCount && b.EstimatedRows is { } innerCount && b.BaseAccess is { } innerBase)
+                    var costed = inl is not null || (join.Kind is "inner" or "cross" || fixedPrefix) && a.BaseAccess is not null;
+                    var hash = !lateral && (inl is not null || join.Left is not JoinedRelation && join.Right is not JoinedRelation)
+                        ? HashJoinPlan.Select(authored, a.Columns.Length, join.Kind, a.EstimatedRows, b.EstimatedRows, on, costed) : null;
+                    if (costed && a.EstimatedRows is { } outerCount && b.EstimatedRows is { } innerCount && b.BaseAccess is { } innerBase)
                     {
                         var fullCost = AccessPlan.Select(innerBase.Table, innerBase.Tree, innerBase.Filter, innerBase.Storage, meter).EstimatedCost;
                         var filterWork = Estimate.Multiply(Estimate.JoinRows(a, b, on), where is null ? 0 : PredicatePlan.Nodes(where));
                         var loopCost = Estimate.Add(filterWork, Estimate.Add(fullCost, Estimate.Multiply(Estimate.Multiply(outerCount, innerCount), on is null ? 0 : PredicatePlan.Nodes(on))));
-                        var hashCost = hash is null ? long.MaxValue : Estimate.Add(filterWork, Estimate.Add(fullCost, HashJoinPlan.Work(outerCount, innerCount, hash.Types, on)));
+                        var hashCost = hash is null ? long.MaxValue : Estimate.Add(filterWork, Estimate.Add(fullCost, HashJoinPlan.Work(outerCount, innerCount, hash.Types, on, hash.Matches(a, b, on))));
                         var indexCost = inl is null ? long.MaxValue : Estimate.Add(inl.EstimateWork(outerCount, on, meter),
                             Estimate.Multiply(inl.EstimateRows(outerCount, on, meter), where is null ? 0 : PredicatePlan.Nodes(where)));
                         if (inl is not null && indexCost <= loopCost && indexCost <= hashCost) hash = null;
@@ -370,7 +377,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                         on is null ? [] : [on], frame, Merge(a.Dependencies, b.Dependencies).Where(dependency => dependency != lateralFrame).ToArray(), CombineConstants(a, b));
                     ExplainPlanning.ScanFilterSlots(a.Plan, a.BaseAccess?.Filter, reversed ? b.Columns.Length : 0, meter);
                     ExplainPlanning.ScanFilterSlots(b.Plan, b.BaseAccess?.Filter, reversed ? 0 : a.Columns.Length, meter);
-                    var estimated = inl is null ? Estimate.JoinRows(a, b, on) : inl.EstimateRows(a.EstimatedRows ?? PlannerFacts.SrfRows, on, meter);
+                    var estimated = inl is null ? hash?.Matches(a, b, on) ?? Estimate.JoinRows(a, b, on) : inl.EstimateRows(a.EstimatedRows ?? PlannerFacts.SrfRows, on, meter);
                     if (join.Kind is "left" or "full") estimated = Math.Max(estimated, a.EstimatedRows ?? PlannerFacts.SrfRows);
                     if (join.Kind is "right" or "full") estimated = Math.Max(estimated, b.EstimatedRows ?? PlannerFacts.SrfRows);
                     prepared = ExplainPlanning.Join(prepared with { EstimatedRows = estimated }, a, b, join.Kind, on, hash, inl, meter, lateral);
@@ -391,6 +398,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                     retained = prepared with { WithQuery = queryPlan => Build(a, b, on, where, touched, reversed, queryPlan), Bounded = Bounded, CrossChain = chain, MemoryOutput = spill is null, BoundedOutput = spill is not null, WithTouched = mask => touched is not null && touched.SetEquals(mask) ? retained! : Build(a, b, on, where, mask, reversed, parentPlan), PushFilter = filter =>
                     {
                         var leftFilters = new List<Resolved>(); var rightFilters = new List<Resolved>(); var residual = new List<Resolved>();
+                        var lateralRight = b;
                         foreach (var item in PredicatePlan.Conjuncts(filter))
                         {
                             var input = InputPredicate(item);
@@ -398,11 +406,17 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                             { residual.Add(item); continue; }
                             var slots = PredicatePlan.Slots(input);
                             if (slots.Count != 0 && PredicatePlan.Safe(input) && slots.All(slot => slot < a.Columns.Length) && join.Kind is "inner" or "cross" or "left") leftFilters.Add(input);
-                            else if (slots.Count != 0 && !lateral && PredicatePlan.Safe(input) && slots.All(slot => slot >= a.Columns.Length) && join.Kind is "inner" or "cross" or "right") rightFilters.Add(PredicatePlan.Shift(input, -a.Columns.Length));
+                            else if (slots.Count != 0 && PredicatePlan.Safe(input) && slots.All(slot => slot >= a.Columns.Length) && join.Kind is "inner" or "cross" or "right")
+                            {
+                                var local = PredicatePlan.Shift(input, -a.Columns.Length);
+                                if (!lateral) rightFilters.Add(local);
+                                else if (lateralRight.PushFilter?.Invoke(local) is { Residual: null } pushed) lateralRight = pushed.Relation;
+                                else residual.Add(item);
+                            }
                             else residual.Add(item);
                         }
                         var nextLeft = leftFilters.Count == 0 ? a : PredicatePlan.Filter(a, PredicatePlan.Order(PredicatePlan.Combine(leftFilters))!, meter, cancellationToken);
-                        var nextRight = rightFilters.Count == 0 ? b : PredicatePlan.Filter(b, PredicatePlan.Order(PredicatePlan.Combine(rightFilters))!, meter, cancellationToken);
+                        var nextRight = rightFilters.Count == 0 ? lateralRight : PredicatePlan.Filter(b, PredicatePlan.Order(PredicatePlan.Combine(rightFilters))!, meter, cancellationToken);
                         return (Build(nextLeft, nextRight, on, PredicatePlan.Combine(residual.Select(InputPredicate)), touched, reversed, parentPlan), PredicatePlan.Combine(residual));
                     } };
                     return retained;
@@ -465,7 +479,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                 {
                     var materialized = references > 0 && (recursive || definition.Materialized == true || definition.Materialized is null && references > 1);
                     var inlined = references > 0 && !materialized;
-                    ctePlans.Add((new("CTE " + definition.Name, materialized ? "materialized" : "inlined",
+                    ctePlans.Add((new("CTE " + definition.Name, recursive ? "materialized; recursive" : materialized ? "materialized" : "inlined",
                         definitionPlan.EstimatedRows, materialized ? definitionPlan.EstimatedCost : 0, inlined ? [] : [definitionPlan]), materialized));
                     body = body with { Cte = new(definition.Name, materialized, definitionPlan) };
                 }
@@ -777,6 +791,11 @@ private static async IAsyncEnumerable<SqlValue[]> GroupRows(IAsyncEnumerable<Sql
         var leftRows = new List<SqlValue[]>(); var rightRows = new List<SqlValue[]>();
         await foreach (var row in left.Rows.WithCancellation(cancellationToken).ConfigureAwait(false)) leftRows.Add(await leftMemory.TakeAsync(row, left.MemoryOutput, leftTouched).ConfigureAwait(false));
         if (lateral is null && inl is null) await foreach (var row in right.Rows.WithCancellation(cancellationToken).ConfigureAwait(false)) rightRows.Add(await rightMemory.TakeAsync(row, right.MemoryOutput, rightTouched).ConfigureAwait(false));
+        // A fixed hash chain's earlier join checkpoints include the
+        // materialization of later build inputs, before their hash work.
+        if (meter.Explain?.Analyze == true && hashPlan is not null && right.Plan is { } build)
+            for (var prefix = left.Plan; prefix is { Label: "Hash Join", Children.Count: > 0 }; prefix = prefix.Children[0])
+                prefix.Attribute(build.ActualCost);
         using var hash = hashPlan is null ? null : await HashJoinTable.Build(hashPlan, rightRows, meter).ConfigureAwait(false);
         var matchedRight = new bool[rightRows.Count];
         SqlValue[] Output(SqlValue[] a, SqlValue[] b)
@@ -795,6 +814,10 @@ private static async IAsyncEnumerable<SqlValue[]> GroupRows(IAsyncEnumerable<Sql
                 lateral.Assign(a); rightMemory.Dispose(); rightRows.Clear();
                 if (right.Initialize is { } initialize) await initialize().ConfigureAwait(false);
                 await foreach (var row in right.Rows.WithCancellation(cancellationToken).ConfigureAwait(false)) rightRows.Add(await rightMemory.TakeAsync(row, right.MemoryOutput, rightTouched).ConfigureAwait(false));
+                // explain.md §3: the wrapper accumulates every invocation,
+                // descendants expose their first invocation only.
+                if (right.Plan is { } wrapper && meter.Explain?.Analyze == true)
+                    foreach (var child in wrapper.Children) child.CaptureFirst();
                 matchedRight = new bool[rightRows.Count];
             }
 if (inl is not null)

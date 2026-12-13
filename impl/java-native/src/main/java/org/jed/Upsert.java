@@ -243,7 +243,7 @@ final class Upsert implements AutoCloseable {
         if (expression instanceof SqlParser.Parameter) throw new SqlException("42P02", "parameter in conflict predicate");
         if (expression instanceof SqlParser.Window) throw new SqlException("42P20", "window in conflict predicate");
         if (expression instanceof SqlParser.Subquery || expression instanceof SqlParser.Exists || expression instanceof SqlParser.In in && in.query() != null) throw new SqlException("0A000", "subquery in conflict predicate");
-        if (expression instanceof SqlParser.Call call && AggregatePlan.aggregateName(call.name())) throw new SqlException("42803", "aggregate in conflict predicate");
+        if (expression instanceof SqlParser.Call call && AggregatePlan.aggregateCall(call)) throw new SqlException("42803", "aggregate in conflict predicate");
         for (SqlParser.Expr child : DefaultExpression.children(expression)) predicateStructure(child);
     }
     private long affectedRows;

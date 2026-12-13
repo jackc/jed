@@ -25,7 +25,13 @@ module JedNative
         end
         expression = Expression.new(kind: :literal, type: 'text', value: node[:value], extra: node)
         next projection unless context_assignable?(expression, target)
-        value = cast_value(node[:value], target, source_type: 'text')
+        mod = host_column_typmod(stored[:columns][indices[index]])
+        host = host_type(target.delete_suffix('[]'))
+        value = if mod && host&.typmod_input
+                  read_host_text(node[:value], host, mod, target.end_with?('[]'))
+                else
+                  cast_value(node[:value], target, source_type: 'text')
+                end
         metadata[index] = metadata[index].merge(type: target)
         changed = true
         projection.merge(expr: { kind: :literal, type: target, value: value })

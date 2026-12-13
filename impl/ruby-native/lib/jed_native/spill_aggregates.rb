@@ -4,7 +4,7 @@ module JedNative
   module SpillAggregates
     private
 
-    def spill_aggregate_supported?(node) = Functions.aggregate?(node[:name])
+    def spill_aggregate_supported?(node) = Functions.aggregate_call?(node)
 
     def spill_accumulator(expression)
       name = expression.value

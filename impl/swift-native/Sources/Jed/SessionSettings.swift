@@ -19,6 +19,7 @@ public struct SessionOptions: Sendable {
     public var workMemoryBytes: Int64 = 256 * 1024 * 1024
     public var defaultPrivileges: PrivilegeSet = .allTables
     public var allowDDL = true
+    public var allowHostKernels = true
     public var allowTemporaryDDL: Bool?
     public var temporaryBufferBytes: Int64 = 32 * 1024 * 1024
     public var maxTemporaryStorageBytes: Int64 = 1024 * 1024 * 1024
@@ -128,7 +129,10 @@ internal struct SessionSettings {
     @inline(__always) private mutating func unique() {
         if !isKnownUniquelyReferenced(&storage) { storage = storage.copy() }
     }
-    var environment: Environment { storage.environment }
+    var environment: Environment {
+        get { storage.environment }
+        set { unique(); storage.environment = newValue }
+    }
     var clocks: ClockState { storage.clocks }
     var domains: QueryDomains? {
         get { storage.domains }

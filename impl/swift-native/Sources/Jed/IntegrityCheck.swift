@@ -49,7 +49,7 @@ internal final class IntegrityChecker {
          pager: Pager, environment: Environment, options: IntegrityCheckOptions,
          cancellation: CancellationToken?, checkRole: @escaping () throws -> Void) {
         self.database = database; self.snapshot = snapshot; self.generation = generation
-        self.pager = pager; self.environment = environment.binding(snapshot.catalog); self.options = options
+        self.pager = pager; self.environment = environment.binding(snapshot.catalog, types: snapshot.types); self.options = options
         self.cancellation = cancellation; self.checkRole = checkRole
         reached = [UInt8](repeating: 0, count: (Int(generation.selected.meta.pageCount) + 7) / 8)
         protected = generation.selected.protectedPages

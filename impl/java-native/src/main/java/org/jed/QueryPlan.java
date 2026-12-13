@@ -6,6 +6,8 @@ import java.util.List;
 interface QueryPlan extends AutoCloseable {
     List<String> names();
     List<SqlType> types();
+    /** Output declarations for views and CTAS. Evaluation, storage and host rows use erased types. */
+    default List<SqlType> declaredTypes() { return types(); }
     default List<CollationDerivation> collations() { return java.util.Collections.nCopies(types().size(), CollationDerivation.NONE); }
     Row next(CostMeter meter);
     default void collect(RowSpool target, CostMeter meter) { Row row; while ((row = next(meter)) != null) target.append(row.values()); }
@@ -16,6 +18,7 @@ interface QueryPlan extends AutoCloseable {
         return new QueryPlan() {
             public List<String> names() { return source.names(); }
             public List<SqlType> types() { return source.types(); }
+            public List<SqlType> declaredTypes() { return source.declaredTypes(); }
             public List<CollationDerivation> collations() { return source.collations(); }
             public long affectedRows() { return count; }
             public Row next(CostMeter meter) { return source.next(meter); }

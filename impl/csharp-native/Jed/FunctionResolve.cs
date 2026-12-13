@@ -29,7 +29,8 @@ internal static class FunctionResolve
             Resolved value;
             try { value = Resolve.Expr(expression.Args[i]); }
             catch (SqlException) { continue; }
-            if (!value.Type.IsHost || value.Type.Host!.Registry is not { } registry) continue;
+            if (!value.Type.IsHost) continue;
+            var registry = Resolve.HostRegistryOf(expression);
             var casts = registry.Casts.Where(cast => cast.Source == value.Type && !cast.Target.IsHost && cast.Context == HostCastContext.Implicit).ToArray();
             if (casts.Length != 1) continue;
             args ??= (Expression[])expression.Args.Clone();

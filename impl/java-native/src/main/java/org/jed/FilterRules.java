@@ -73,10 +73,12 @@ final class FilterRules {
             SqlType from = resolver.resolve(cast.value(), null).type(), to = resolver.type(cast.target());
             if (to.kind() == SqlType.Kind.DECIMAL && to.precision() >= 0) return false;
             String source = from.kind().name().toLowerCase(java.util.Locale.ROOT), target = to.kind().name().toLowerCase(java.util.Locale.ROOT);
+            var host = HostCasts.find(HostCasts.registry(resolver), from, to, HostRegistry.CastContext.EXPLICIT);
+            if (host != null) return safeHost(host.function());
             return CastCatalog.FACTS.stream().anyMatch(fact -> fact.from().equals(source) && fact.to().equals(target) && !fact.traps());
         }
         if (expression instanceof SqlParser.Call call) return !call.distinct() && !call.star() && call.filter() == null && call.order().isEmpty()
-            && FunctionCatalog.FACTS.stream().anyMatch(fact -> fact.name().equals(call.name()) && !fact.traps()) && call.args().stream().allMatch(value -> safe(value, resolver));
+            && (hostFact(call, resolver, false) || FunctionCatalog.FACTS.stream().anyMatch(fact -> fact.name().equals(call.name()) && !fact.traps())) && call.args().stream().allMatch(value -> safe(value, resolver));
         return false;
     }
     /** A plan-time literal (a literal, or a parameter read through the custom-plan frame), else null. */
@@ -131,14 +133,24 @@ final class FilterRules {
         for (int i = 0; i < text.length(); i++) if (text.charAt(i) == '\\' && ++i == text.length()) return false;
         return true;
     }
+    private static boolean safeHost(HostFunction fn) {
+        return fn.volatility() == HostFunction.Volatility.IMMUTABLE && !fn.traps();
+    }
+    private static boolean hostFact(SqlParser.Call call, ScalarPlan.Resolver resolver, boolean equality) {
+        if (resolver == null) return false;
+        var resolved = HostFunctions.resolve(call, resolver);
+        return resolved != null && resolved.eval() instanceof HostFunctions.Call host && safeHost(host.function)
+            && (!equality || host.function.preservesEquality());
+    }
     static boolean preservesEquality(SqlParser.Expr expression, ScalarPlan.Resolver resolver) {
         if (expression == null) return true;
         if (expression instanceof SqlParser.Cast cast) {
             String source = resolver.resolve(cast.value(), null).type().kind().name().toLowerCase(java.util.Locale.ROOT);
             String target = resolver.type(cast.target()).kind().name().toLowerCase(java.util.Locale.ROOT);
-            if (!CastCatalog.FACTS.stream().anyMatch(fact -> fact.from().equals(source) && fact.to().equals(target) && fact.preservesEquality())) return false;
+            var host = HostCasts.find(HostCasts.registry(resolver), resolver.resolve(cast.value(), null).type(), resolver.type(cast.target()), HostRegistry.CastContext.EXPLICIT);
+            if (host != null ? !host.function().preservesEquality() : !CastCatalog.FACTS.stream().anyMatch(fact -> fact.from().equals(source) && fact.to().equals(target) && fact.preservesEquality())) return false;
         }
-        if (expression instanceof SqlParser.Call call && !FunctionCatalog.FACTS.stream().anyMatch(fact -> fact.name().equals(call.name()) && fact.preservesEquality())) return false;
+        if (expression instanceof SqlParser.Call call && !hostFact(call, resolver, true) && !FunctionCatalog.FACTS.stream().anyMatch(fact -> fact.name().equals(call.name()) && fact.preservesEquality())) return false;
         for (SqlParser.Expr child : DefaultExpression.children(expression)) if (!preservesEquality(child, resolver)) return false;
         return true;
     }
@@ -196,7 +208,7 @@ final class FilterRules {
             return cost;
         }
         if (expression instanceof SqlParser.Between between) return 3 + (between.negated() ? 1 : 0) + 2 * nodes(between.subject(), environment) + nodes(between.lower(), environment) + nodes(between.upper(), environment);
-        long count = 1;
+        long count = PlanEstimate.declaredCost(expression, 1);
         // A quantified comparison counts one node per element it compares when the elements are known (planner.md §3.0).
         if (expression instanceof SqlParser.Quantified quantified && quantified.query() == null) count += knownLength(quantified.array(), environment);
         for (SqlParser.Expr child : DefaultExpression.children(expression)) count += nodes(child, environment);

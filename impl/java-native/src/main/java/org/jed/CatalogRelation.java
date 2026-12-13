@@ -10,7 +10,7 @@ import java.util.stream.Stream;
 
 /** Read-only catalog rows generated from a pinned database domain, without storage reads. */
 final class CatalogRelation implements RelationPlan {
-    private static final Set<String> NAMES = Set.of("jed_functions", "jed_tables", "jed_columns", "jed_indexes", "jed_constraints", "jed_sequences", "jed_types", "jed_type_fields", "jed_views", "jed_statistics", "jed_matviews");
+    private static final Set<String> NAMES = Set.of("jed_operators", "jed_casts", "jed_aggregates", "jed_functions", "jed_tables", "jed_columns", "jed_indexes", "jed_constraints", "jed_sequences", "jed_types", "jed_type_fields", "jed_views", "jed_statistics", "jed_matviews");
     private static final SqlType TEXTS = SqlType.array(SqlType.TEXT), BOOLS = SqlType.array(SqlType.BOOLEAN);
     private record Field(String name, SqlType type, boolean required) {}
     private final String name, domain;
@@ -50,6 +50,8 @@ final class CatalogRelation implements RelationPlan {
             case "jed_sequences" -> snapshot.sequences().size();
             case "jed_types" -> snapshot.types().size();
             case "jed_type_fields" -> typesByName().mapToLong(t -> t.fields().size()).sum();
+            case "jed_operators", "jed_casts" -> SqlBindings.rows(snapshot, name).count();
+            case "jed_aggregates" -> SqlAggregates.definitions(snapshot).count();
             case "jed_functions" -> SqlFunctions.definitions(snapshot).count();
             case "jed_views" -> views().count();
             case "jed_matviews" -> matviews().count();
@@ -77,6 +79,8 @@ final class CatalogRelation implements RelationPlan {
             case "jed_sequences" -> sorted(snapshot.sequences()).map(sequence -> List.of(text(sequence.name()), integer(sequence.start()), integer(sequence.minimum()), integer(sequence.maximum()), integer(sequence.increment()), bool(sequence.cycle()), integer(sequence.cache()), sequence.called() ? integer(sequence.last()) : SqlValue.nullValue(SqlType.I64), text(sequence.owner()), text(sequence.owner() == null ? null : snapshot.tables().get(sequence.owner()).columns().get(sequence.ownerColumn()).name())));
             case "jed_types" -> sorted(snapshot.types()).map(type -> List.of(text(type.name()), text(type.kind().name().toLowerCase(java.util.Locale.ROOT))));
             case "jed_type_fields" -> typesByName().flatMap(type -> java.util.stream.IntStream.range(0, type.fields().size()).mapToObj(i -> { SqlType.Field field = type.fields().get(i); return List.of(text(type.name()), text(field.name()), ordinal(i + 1), text(field.declaredType().declared()), bool(field.notNull())); }));
+            case "jed_operators", "jed_casts" -> SqlBindings.rows(snapshot, name);
+            case "jed_aggregates" -> SqlAggregates.rows(snapshot);
             case "jed_functions" -> SqlFunctions.rows(snapshot);
             case "jed_views" -> views().map(view -> List.of(text(view.name()), text(view.definition()), strings(view.columns().stream().map(Engine.ViewColumn::name).toList()), text(switch(view.checkOption()) { case 0 -> "NONE"; case 1 -> "LOCAL"; case 2 -> "CASCADED"; default -> throw new IllegalStateException("view check option"); }), bool((view.flags() & 1) != 0), bool((view.flags() & 2) != 0)));
             case "jed_statistics" -> tables().flatMap(table -> table.statistics().entrySet().stream().map(entry -> {
@@ -94,8 +98,8 @@ final class CatalogRelation implements RelationPlan {
     }
     private Stream<List<SqlValue>> viewColumns(Engine.View view) {
         List<SqlType> types;
-        try (QueryPlan plan = environment.viewScope(view.name()).plan(view.query())) { types = plan.types(); }
-        return java.util.stream.IntStream.range(0, view.columns().size()).mapToObj(i -> { Engine.ViewColumn column = view.columns().get(i); return List.of(text(view.name()), text(column.name()), ordinal(i + 1), text(types.get(i) == SqlType.UNKNOWN ? "text" : types.get(i).toString()), bool(false), SqlValue.nullValue(SqlType.I32), text(column.defaultText()), text(null), text(null), text(null)); });
+        try (QueryPlan plan = environment.viewScope(view.name()).plan(view.query())) { types = plan.declaredTypes(); }
+        return java.util.stream.IntStream.range(0, view.columns().size()).mapToObj(i -> { Engine.ViewColumn column = view.columns().get(i); return List.of(text(view.name()), text(column.name()), ordinal(i + 1), text(types.get(i) == SqlType.UNKNOWN ? "text" : types.get(i).declared()), bool(false), SqlValue.nullValue(SqlType.I32), text(column.defaultText()), text(null), text(null), text(null)); });
     }
     private Stream<List<SqlValue>> constraints(Engine.Table table) {
         Stream<List<SqlValue>> checks = table.checks().stream().sorted(Comparator.comparing(Engine.Check::name, SqlText::compare)).map(check -> constraint(check.name(), table.name(), "check", null, check.expression().text(), null, null, null, null));
@@ -142,6 +146,20 @@ final class CatalogRelation implements RelationPlan {
             case "jed_sequences" -> { names = new String[]{"name","start_value","min_value","max_value","increment_by","cycle","cache_size","last_value","owned_by_table","owned_by_column"}; types = new SqlType[]{SqlType.TEXT,SqlType.I64,SqlType.I64,SqlType.I64,SqlType.I64,SqlType.BOOLEAN,SqlType.I64,SqlType.I64,SqlType.TEXT,SqlType.TEXT}; nullable = Set.of("last_value","owned_by_table","owned_by_column"); }
             case "jed_types" -> { names = new String[]{"name","kind"}; types = new SqlType[]{SqlType.TEXT,SqlType.TEXT}; nullable = Set.of(); }
             case "jed_type_fields" -> { names = new String[]{"type_name","name","ordinal","type","not_null"}; types = new SqlType[]{SqlType.TEXT,SqlType.TEXT,SqlType.I32,SqlType.TEXT,SqlType.BOOLEAN}; nullable = Set.of(); }
+            case "jed_operators" -> {
+                names = new String[]{"name","left_type","right_type","function","commutator","negator","restrict","definition"};
+                types = new SqlType[names.length]; java.util.Arrays.fill(types, SqlType.TEXT);
+                nullable = Set.of("left_type","commutator","negator");
+            }
+            case "jed_casts" -> {
+                names = new String[]{"source","target","function","context","definition"};
+                types = new SqlType[names.length]; java.util.Arrays.fill(types, SqlType.TEXT); nullable = Set.of();
+            }
+            case "jed_aggregates" -> {
+                names = new String[]{"name","arguments","transition_function","state_type","final_function","initial_condition","kernel","definition"};
+                types = new SqlType[names.length]; java.util.Arrays.fill(types, SqlType.TEXT);
+                nullable = Set.of("transition_function","state_type","final_function","initial_condition","kernel");
+            }
             case "jed_functions" -> { names = new String[]{"name","arguments","result","kernel","definition"}; types = new SqlType[]{SqlType.TEXT,SqlType.TEXT,SqlType.TEXT,SqlType.TEXT,SqlType.TEXT}; nullable = Set.of(); }
             case "jed_views" -> { names = new String[]{"name","definition","columns","check_option","security_barrier","security_invoker"}; types = new SqlType[]{SqlType.TEXT,SqlType.TEXT,TEXTS,SqlType.TEXT,SqlType.BOOLEAN,SqlType.BOOLEAN}; nullable = Set.of(); }
             case "jed_statistics" -> { names = new String[]{"table_name","column_name","analyzed_rows","is_stale","null_count","distinct_count","sample_rows","average_width","mcv_count","histogram_count","term_count"}; types = new SqlType[]{SqlType.TEXT,SqlType.TEXT,SqlType.I64,SqlType.BOOLEAN,SqlType.I64,SqlType.I64,SqlType.I64,SqlType.I64,SqlType.I32,SqlType.I32,SqlType.I32}; nullable = Set.of("distinct_count","average_width","term_count"); }

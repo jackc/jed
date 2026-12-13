@@ -19,6 +19,10 @@ extension Session {
         get { settings.privileges.defaults }
         set { settings.privileges.defaults = newValue; settings.options.defaultPrivileges = newValue }
     }
+    public var allowHostKernels: Bool {
+        get { settings.options.allowHostKernels }
+        set { settings.options.allowHostKernels = newValue }
+    }
     public var allowDDL: Bool {
         get { settings.options.allowDDL }
         set { settings.options.allowDDL = newValue }

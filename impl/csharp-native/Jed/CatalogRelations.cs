@@ -4,7 +4,7 @@ namespace Jed;
 
 internal static class CatalogRelations
 {
-    internal static bool IsCatalogName(string name) => DatabaseDomains.Name(name).Local is "jed_tables" or "jed_columns" or "jed_indexes" or "jed_constraints" or "jed_sequences" or "jed_types" or "jed_type_fields" or "jed_views" or "jed_matviews" or "jed_statistics";
+    internal static bool IsCatalogName(string name) => DatabaseDomains.Name(name).Local is "jed_operators" or "jed_casts" or "jed_functions" or "jed_tables" or "jed_columns" or "jed_indexes" or "jed_constraints" or "jed_sequences" or "jed_types" or "jed_type_fields" or "jed_views" or "jed_matviews" or "jed_statistics";
     internal static PreparedRelation Prepare(TableRelation relation, Database database, DatabaseSnapshot snapshot, PendingDatabase? pending,
         Catalog catalog, Meter meter, CancellationToken token)
     {
@@ -22,6 +22,9 @@ internal static class CatalogRelations
         var texts = SqlType.Array(text); var bools = SqlType.Array(boolean);
         var columns = name switch
         {
+            "jed_operators" => Schema(("name", text, false), ("left_type", text, true), ("right_type", text, false), ("function", text, false), ("commutator", text, true), ("negator", text, true), ("restrict", text, false), ("definition", text, false)),
+            "jed_casts" => Schema(("source", text, false), ("target", text, false), ("function", text, false), ("context", text, false), ("definition", text, false)),
+            "jed_functions" => Schema(("name", text, false), ("arguments", text, false), ("result", text, false), ("kernel", text, false), ("definition", text, false)),
             "jed_tables" => Schema(("name", text, false)),
             "jed_columns" => Schema(("table_name", text, false), ("name", text, false), ("ordinal", integer, false), ("type", text, false), ("not_null", boolean, false), ("pk_ordinal", integer, true), ("column_default", text, true), ("identity_generation", text, true), ("generation_expression", text, true), ("generation_kind", text, true)),
             "jed_indexes" => Schema(("name", text, false), ("table_name", text, false), ("columns", texts, false), ("is_unique", boolean, false), ("method", text, false), ("predicate", text, true), ("descending", bools, false), ("nulls_first", bools, false)),
@@ -87,6 +90,23 @@ internal static class CatalogRelations
         var tables = catalog.Tables.OrderBy(table => table.Name, Utf8NameComparer.Instance);
         switch (name)
         {
+            case "jed_operators":
+                foreach (var op in catalog.Definitions.OfType<CatalogOperator>().OrderBy(item => item.Key, Utf8NameComparer.Instance))
+                    yield return [T(op.Symbol), T(op.Left.Length == 0 ? null : op.Left), T(op.Right), T(op.Function),
+                        T(op.Commutator.Length == 0 ? null : op.Commutator), T(op.Negator.Length == 0 ? null : op.Negator),
+                        T(DefinitionRegistry.Restrict(op.Restrict)), T(DefinitionRegistry.Render(op))];
+                break;
+            case "jed_casts":
+                foreach (var cast in catalog.Definitions.OfType<CatalogCast>().OrderBy(item => item.Key, Utf8NameComparer.Instance))
+                    yield return [T(cast.Source), T(cast.Target), T(cast.Function), T(cast.Context switch { 1 => "assignment", 2 => "implicit", _ => "explicit" }), T(DefinitionRegistry.Render(cast))];
+                break;
+            case "jed_functions":
+                foreach (var function in catalog.Definitions.OfType<CatalogFunction>().OrderBy(item => item.Key, Utf8NameComparer.Instance))
+                {
+                    var rendered = DefinitionFunctions.Render(function);
+                    yield return [T(function.Name), T(rendered.Arguments), T(rendered.Result), T(function.Kernel), T(rendered.Definition)];
+                }
+                break;
             case "jed_tables": foreach (var table in tables) if (!(catalog.Views ?? []).Any(view => view.Materialized && view.Name == table.Name)) yield return [T(table.Name)]; break;
             case "jed_columns":
                 foreach (var table in tables)

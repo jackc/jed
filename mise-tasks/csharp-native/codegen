@@ -34,6 +34,17 @@ known_names = types.flat_map { |t| [t.fetch("id"), *t.fetch("aliases")] }.uniq.m
 casts = TomlRB.load_file(File.join(spec, "types/casts.toml")).fetch("cast").select { |c| ids.include?(c.fetch("from")) && ids.include?(c.fetch("to")) }
 pairs = casts.map { |c| "        (SqlType.#{pascal.call(c.fetch('from'))}, SqlType.#{pascal.call(c.fetch('to'))})," }
 array = ->(values) { "[#{values.map { |v| quote.call(v) }.join(', ')}]" }
+kernel_slot = lambda do |slot|
+  "new(#{array.call(slot.fetch('types', []))}, #{array.call(slot.fetch('classes', []))}, #{quote.call(slot.fetch('polymorphic', ''))})"
+end
+kernel_facts = kernels.fetch("kernel").filter_map do |kernel|
+  next unless kernel.fetch("host", true)
+  args = kernel.fetch("args").map(&kernel_slot).join(", ")
+  builtin = kernel.fetch("builtin").first&.fetch("name") || "cast"
+  properties = %w[strict traps preserves_equality aggregate variadic keeps_inputs].map { |key| kernel.fetch(key, false) }
+  "        new(#{quote.call(kernel.fetch('name'))}, #{quote.call(builtin)}, [#{args}], #{kernel_slot.call(kernel.fetch('result'))}, FunctionVolatility.#{kernel.fetch('volatility').capitalize}, #{properties.join(', ')}, #{kernel.key?('result_byte_cost')}),"
+end
+kernel_classes = types.map { |t| "        [SqlType.#{pascal.call(t.fetch('id'))}] = #{quote.call(t.fetch('class'))}," }
 catalog = TomlRB.load_file(File.join(spec, "functions/catalog.toml"))
 functions = catalog.fetch("operator").select { |o| o.fetch("kind") == "function" }
 overloadable = catalog.fetch("overloadable_operators")
@@ -50,6 +61,19 @@ end
 qualifier_rows = datetime.fetch("interval_qualifier").map { |entry| "        (#{entry.fetch('code')}, #{quote.call(entry.fetch('name'))}, #{quote.call(entry.fetch('least'))}, #{entry.fetch('mm_ss', false)})," }
 datetime_tables << "    internal static readonly (byte Code, string Name, string Least, bool MinuteSecond)[] Qualifiers =\n    [\n#{qualifier_rows.join("\n")}\n    ];"
 outputs = {
+  "EngineCatalog.g.cs" => header + <<~CS,
+    internal static class EngineCatalog
+    {
+        internal static readonly Dictionary<SqlType, string> Layouts = new()
+        {
+    #{kernel_classes.join("\n")}
+        };
+        internal static readonly EngineKernel[] Kernels =
+        [
+    #{kernel_facts.join("\n")}
+        ];
+    }
+  CS
   "CodecCatalog.g.cs" => header + "internal static class CodecCatalog\n{\n    internal static readonly EngineCodec[] Host =\n    [\n#{codecs.join("\n")}\n    ];\n}\n",
   "DatetimeUnits.g.cs" => header + "internal static class DatetimeUnits\n{\n    internal const int TokenMaxLength = #{datetime.fetch('token_max_len')};\n#{datetime_tables.join("\n")}\n}\n",
   "FunctionCatalog.g.cs" => header + "internal static class FunctionCatalog\n{\n    internal static readonly string[] OverloadableOperators = #{array.call(overloadable)};\n    internal static readonly string[] HostPredicates = #{array.call(predicates)};\n    internal static readonly string[] HandResolved = #{array.call(hand_resolved)};\n    internal static readonly FunctionFact[] Facts =\n    [\n#{function_facts.join("\n")}\n    ];\n}\n",

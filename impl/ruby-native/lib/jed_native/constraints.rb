@@ -231,7 +231,7 @@ module JedNative
         when :param then raise Error.new('42P02', 'parameter in schema expression')
         when :call
           raise Error.new('42P20', "window function in #{context}") if node[:over]
-          raise Error.new('42803', "aggregate in #{context}") if Functions.aggregate?(node[:name])
+          raise Error.new('42803', "aggregate in #{context}") if Functions.aggregate_call?(node)
         end
         node.each_value { |child| schema_expression_structure(child, context) }
       end

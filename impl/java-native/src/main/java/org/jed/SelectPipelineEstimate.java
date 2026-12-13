@@ -110,12 +110,12 @@ final class SelectPipelineEstimate {
         return key;
     }
     private static SqlParser.Expr staged(SqlParser.Expr expression) {
-        return WindowSyntax.map(expression, node -> node instanceof SqlParser.Window || node instanceof SqlParser.Call call && AggregatePlan.aggregateName(call.name()) ? new SqlParser.ColumnSlot(0) : node);
+        return WindowSyntax.map(expression, node -> node instanceof SqlParser.Window || node instanceof SqlParser.Call call && AggregatePlan.aggregateCall(call) ? new SqlParser.ColumnSlot(0) : node);
     }
     private static void collect(SqlParser.Expr expression, LinkedHashSet<SqlParser.Call> aggregates, LinkedHashSet<SqlParser.Window> windows) {
         if (expression == null) return;
         if (expression instanceof SqlParser.Window window) { windows.add(window); collect(window.function().filter(), aggregates, windows); for (SqlParser.Expr argument : window.function().args()) collect(argument, aggregates, windows); return; }
-        if (expression instanceof SqlParser.Call call && AggregatePlan.aggregateName(call.name())) { aggregates.add(call); return; }
+        if (expression instanceof SqlParser.Call call && AggregatePlan.aggregateCall(call)) { aggregates.add(call); return; }
         for (SqlParser.Expr child : DefaultExpression.children(expression)) collect(child, aggregates, windows);
     }
     private static long stageWork(SqlParser.Expr expression, long rows, ScalarPlan.Resolver resolver, QueryEnvironment environment) {

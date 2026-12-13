@@ -242,6 +242,8 @@ public struct HostAggregate: Sendable {
     public var cost: Int64 = 1
     public var componentID: String?
     internal var argumentTypes: [SQLType] = []
+    internal var transitionFunction: HostFunction?
+    internal var finalFunction: HostFunction?
     internal var stateType: SQLType = .scalar(.bytea)
     internal var resultType: SQLType = .scalar(.bytea)
 

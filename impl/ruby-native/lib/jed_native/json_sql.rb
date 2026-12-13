@@ -79,7 +79,7 @@ module JedNative
         when :subquery, :exists, :array_query then raise Error.new('0A000', 'DEFAULT cannot contain subqueries')
         when :param then raise Error.new('42P02', 'DEFAULT cannot contain parameters')
         when :call
-          raise Error.new('42803', 'DEFAULT cannot contain aggregate or window calls') if Functions.aggregate?(node[:name]) || node[:over]
+          raise Error.new('42803', 'DEFAULT cannot contain aggregate or window calls') if Functions.aggregate_call?(node) || node[:over]
         end
         node.each_value { |child| json_validate_default_nodes(child) }
       when Array then node.each { |child| json_validate_default_nodes(child) }

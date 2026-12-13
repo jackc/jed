@@ -33,6 +33,9 @@ internal sealed partial class Parser
         if (Eat("alter")) return AlterDefinition();
         if (Eat("drop"))
         {
+            if (Eat("operator")) return DropOperator();
+            if (Eat("cast")) return CastDefinition(true);
+            if (Eat("function")) return ChangeFunction(true);
             if (Eat("view")) return DropView();
             if (Is("materialized") && Peek().Text == "view") { Take(); Take(); return DropView() with { Materialized = true }; }
             if (Eat("sequence")) return DropSequence();

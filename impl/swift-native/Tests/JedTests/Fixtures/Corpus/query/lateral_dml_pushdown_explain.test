@@ -1,0 +1,125 @@
+# Plan, estimate and attribution pins for predicate pushdown (planner.md §3.2–3.4, explain.md §5).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.with_clause, dml.insert_select, dml.returning, query.cte, query.cte_data_modifying, query.select, query.qualified_column, query.where_eq, query.order_by, query.join_left, query.lateral, query.derived_table, query.derived_pushdown, query.on_pushdown, query.point_lookup, query.explain, query.explain_analyze, null.three_valued, types.i32, resource.cost_metering
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32)
+
+statement ok
+CREATE TABLE u (id i32 PRIMARY KEY, w i32)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30), (4, 1, 40), (5, 2, NULL), (6, 3, 60), (7, 1, 70), (8, 2, 80)
+
+statement ok
+INSERT INTO u VALUES (1, 10), (2, NULL), (3, 30)
+
+statement ok
+CREATE TABLE w (id i32 PRIMARY KEY, x i32)
+
+# The right side probes one key per left row. Only the first invocation appears inside d.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT u.id, d.id FROM u LEFT JOIN LATERAL (SELECT id FROM t WHERE k = u.id) d ON d.id = 5 ORDER BY u.id
+----
+0
+Analyze
+cost=21 rows=3
+3
+25
+21
+1
+Sort
+keys=1
+3
+25
+21
+2
+Nested Loop
+left
+3
+22
+18
+3
+Scan u
+Full scan; touched=1
+3
+4
+4
+3
+Subquery d
+-
+3
+18
+14
+4
+Filter
+conjuncts=2
+3
+18
+4
+5
+Scan t
+PK bound: id = 5; touched=2
+3
+6
+2
+
+# The definition of c has no body. Its plan appears once, under the INSERT's CTE Scan.
+query ITTIII nosort
+EXPLAIN ANALYZE WITH c AS (SELECT id, v FROM t),
+  i AS (INSERT INTO w SELECT id, v FROM c WHERE id = 3 RETURNING id)
+SELECT id FROM i
+----
+0
+Analyze
+cost=8 rows=1
+1
+7
+8
+1
+WITH
+ctes=2
+1
+7
+8
+2
+CTE c
+inlined
+8
+0
+0
+2
+CTE i
+materialized
+1
+5
+6
+3
+Insert w
+-
+1
+5
+6
+4
+CTE Scan c
+-
+1
+5
+5
+5
+Filter
+conjuncts=1
+1
+4
+4
+6
+Scan t
+PK bound: id = 3; touched=2
+1
+2
+2
+2
+CTE Scan i
+-
+1
+2
+2

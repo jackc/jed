@@ -20,6 +20,21 @@ public final class HostAggregate {
     private SqlValue initial;
     private Final finalFunction;
     private boolean orderDependent;
+    private boolean strict = true, strictFinal = true;
+    private HostAggregate moving;
+    private Step inverse;
+    public HostAggregate strict(boolean value) { strict = value; strictFinal = value; return this; }
+    public HostAggregate strictFinal(boolean value) { strictFinal = value; return this; }
+    public boolean strict() { return strict; }
+    public boolean strictFinal() { return strictFinal; }
+    public HostAggregate moving(HostAggregate implementation, Step inverseStep) {
+        if (!arguments.equals(implementation.arguments) || !result.equals(implementation.result))
+            throw new SqlException("22023", "moving implementation signature mismatch");
+        implementation.inverse = Objects.requireNonNull(inverseStep);
+        moving = implementation; return this;
+    }
+    HostAggregate moving() { return moving; }
+    Step inverse() { return inverse; }
     private long cost = 1;
     private String componentId;
     private long version;

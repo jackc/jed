@@ -18,6 +18,7 @@ final class FilteredRelation implements RelationPlan {
     public List<ScalarPlan.Binding> bindings() { return source.bindings(); }
     public List<String> names() { return source.names(); }
     public List<SqlType> types() { return source.types(); }
+    public List<SqlType> declaredTypes() { return source.declaredTypes(); }
     public boolean projectedResult() { return source.projectedResult(); }
     public boolean orderedBy(List<SqlParser.Order> order) { return source.orderedBy(order); }
     public List<FunctionalKey> functionalKeys() { return source.functionalKeys(); }

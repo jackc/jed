@@ -83,7 +83,9 @@ internal sealed class CteBuffer(PreparedRelation source, Meter meter)
             TableRelation named => named.Name == name ? 1 : 0,
             DerivedRelation derived => References(derived.Query, name),
             GroupedRelation group => Source(group.Source),
-            JoinedRelation join => Source(join.Left) + Source(join.Right),
+            JoinedRelation join => Source(join.Left) + Source(join.Right) + ExpressionReferences(join.On),
+            FunctionRelation function => ExpressionReferences(function.Function),
+            ValuesRelation values => values.Values.Sum(row => row.Sum(ExpressionReferences)),
             SetRelation set => References(set.Left, name) + References(set.Right, name),
             _ => 0
         };
@@ -95,8 +97,39 @@ internal sealed class CteBuffer(PreparedRelation source, Meter meter)
             if (local.Name == name) shadowed = true;
         }
         if (shadowed) return definitions;
-        int ExpressionReferences(Expression expression) => (expression.Query is null ? 0 : References(expression.Query, name)) + expression.Args.Sum(ExpressionReferences) + (expression.Predicate is null ? 0 : ExpressionReferences(expression.Predicate));
-        return Source(query.Relation) + query.Items.Sum(item => ExpressionReferences(item.Expression)) + (query.Filter is null ? 0 : ExpressionReferences(query.Filter)) + (query.Order ?? []).Sum(order => ExpressionReferences(order.Expression)) + definitions;
+        int ExpressionReferences(Expression? expression) => expression is null ? 0 : ReferencesInExpression(expression, name);
+        return Source(query.Relation) + Clauses(query).Sum(ExpressionReferences) + definitions;
+    }
+    internal static int ReferencesInExpression(Expression expression, string name) =>
+        (expression.Query is null ? 0 : References(expression.Query, name)) +
+        Children(expression).Sum(child => ReferencesInExpression(child, name));
+    internal static IEnumerable<Expression> Clauses(SelectSyntax query)
+    {
+        foreach (var item in query.Items) yield return item.Expression;
+        if (query.Filter is { } filter) yield return filter;
+        if (query.Having is { } having) yield return having;
+        foreach (var expression in query.DistinctOn ?? []) yield return expression;
+        foreach (var expression in query.GroupBy ?? []) yield return expression;
+        foreach (var key in query.Order ?? []) yield return key.Expression;
+        foreach (var window in query.Windows?.Values.AsEnumerable() ?? [])
+            foreach (var expression in Window(window)) yield return expression;
+        if (query.LimitExpression is { } limit) yield return limit;
+        if (query.OffsetExpression is { } offset) yield return offset;
+    }
+    internal static IEnumerable<Expression> Children(Expression expression)
+    {
+        foreach (var child in expression.Args) yield return child;
+        if (expression.Predicate is { } predicate) yield return predicate;
+        foreach (var key in expression.AggregateOrder ?? []) yield return key.Expression;
+        if (expression.Window is { } window)
+            foreach (var child in Window(window)) yield return child;
+    }
+    private static IEnumerable<Expression> Window(WindowSyntax window)
+    {
+        foreach (var expression in window.Partition) yield return expression;
+        foreach (var key in window.Order) yield return key.Expression;
+        if (window.Frame?.Start.Offset is { } start) yield return start;
+        if (window.Frame?.End.Offset is { } end) yield return end;
     }
 }
 

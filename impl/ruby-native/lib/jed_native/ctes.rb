@@ -643,7 +643,7 @@ module JedNative
       case node
       when Array then node.any? { |child| recursive_term_aggregate?(child) }
       when Hash
-        return true if node[:kind] == :call && Functions.aggregate?(node[:name]) && !node[:over]
+        return true if node[:kind] == :call && Functions.aggregate_call?(node) && !node[:over]
         node.any? { |key, child| key != :query && recursive_term_aggregate?(child) }
       else false
       end

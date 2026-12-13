@@ -24,7 +24,7 @@ internal static class SimilarFunctions
     private static SimilarCall Descriptor(Resolved[] arguments, bool substring)
     {
         SimilarPattern? compiled = null;
-        if (arguments.Skip(1).All(argument => argument.Op == "constant" && !argument.Constant.IsNull))
+        if (arguments.Skip(1).All(argument => argument.Op == "constant" && argument.ParameterIndex == 0 && !argument.Constant.IsNull))
             compiled = SimilarPattern.Compile(SimilarPattern.Translate(arguments[1].Constant.AsText(), arguments.Length == 3 ? arguments[2].Constant.AsText() : "\\"), substring);
         return new(substring, compiled);
     }

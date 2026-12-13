@@ -194,7 +194,7 @@ final class ConstantFolding {
 
     /** One node whose operands are already folded. */
     private SqlParser.Expr fold(SqlParser.Expr rebuilt) {
-        if (admitted(rebuilt) && operandsConstant(rebuilt)) {
+        if (admitted(rebuilt) && (operandsConstant(rebuilt) || instantPair(rebuilt))) {
             SqlParser.Expr value = evaluate(rebuilt);
             if (value != null) return value;
         }
@@ -462,6 +462,22 @@ final class ConstantFolding {
     }
     private static boolean coalesce(SqlParser.Call call) {
         return call.name().equals("coalesce") && !call.distinct() && !call.star() && call.order().isEmpty() && call.filter() == null && !call.withinGroup();
+    }
+
+    /** Resolved instant literals admit UTC comparisons and differences only (planner.md §3.7). */
+    private boolean instantPair(SqlParser.Expr expression) {
+        if (!(expression instanceof SqlParser.Binary binary)
+            || !(binary.op().equals("-") || BOOLEAN_BINARY.contains(binary.op()))) return false;
+        return instant(binary.left()) && instant(binary.right());
+    }
+    private boolean instant(SqlParser.Expr expression) {
+        if (expression instanceof SqlParser.StoredValue stored) return stored.value().type().kind() == SqlType.Kind.TIMESTAMPTZ;
+        if (!(expression instanceof SqlParser.Cast cast && cast.value() instanceof SqlParser.Literal literal
+                && literal.kind() == Lexer.Kind.STRING && !clockWord(literal.text()))) return false;
+        try {
+            SqlType target = environment.resolver().declaredType(cast.target());
+            return target.kind() == SqlType.Kind.TIMESTAMPTZ && !target.hasDomain();
+        } catch (SqlException unavailable) { return false; }
     }
 
     private static boolean operandsConstant(SqlParser.Expr expression) {

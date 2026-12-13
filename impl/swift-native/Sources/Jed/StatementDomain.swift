@@ -31,7 +31,7 @@ internal enum StatementDomain {
         case .refreshMaterializedView: append(DomainNames.main)
         case .createView(let value): append(try ViewDomain.created(value, domains: domains))
         case .createType(let value): try created(value.name)
-        case .alterType, .alterDomain: append(DomainNames.main)
+        case .definition, .alterType, .alterDomain: append(DomainNames.main)
         case .createDomain(let value): try created(value.name)
         case .createSequence(let value): try created(value.name)
         case .createIndex(let value): try existing(value.table)

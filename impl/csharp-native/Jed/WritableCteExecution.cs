@@ -17,6 +17,7 @@ internal static class WritableCteExecution
     {
         var read = pending.Catalog.Scope is { } domains
             ? DomainExecution.ReadPending(domains.Fork(), domains.Items.FirstOrDefault(domain => ReferenceEquals(domain.Pending, pending))?.Name ?? "main") : pending.Fork();
+        if (recursive) definitions = RecursiveExecution.DependencyOrder(definitions);
         var scope = new QueryScope(); var context = new StatementContext(read, scope);
         var steps = new List<Func<ValueTask>>(); var releases = new List<Action>(); var inference = new Parameters();
         var explanations = new List<(ExplainNode Node, bool Executed)>();
@@ -56,15 +57,13 @@ internal static class WritableCteExecution
                     body = body with { Rows = buffer.Read(token), MemoryOutput = true };
                 }
             }
-            var mutationReference = primary is not SelectSyntax && References(primary, definition.Name) > 0 ||
-                definitions.Any(later => later.Mutation is { } mutation && References(mutation, definition.Name) > 0);
-            if (materialized || references != 1 || mutationReference) body = body with { PushFilter = null, BaseAccess = null };
+            if (materialized || references != 1) body = body with { PushFilter = null, BaseAccess = null };
             if (meter.Explain is not null && body.Plan is { } definitionPlan)
             {
                 var inlined = references > 0 && !materialized;
                 explanations.Add((new("CTE " + definition.Name, materialized ? "materialized" : "inlined",
-                    definitionPlan.EstimatedRows, inlined ? 0 : definitionPlan.EstimatedCost, definitionPlan), materialized));
-                body = body with { Cte = new(definition.Name, materialized, definitionPlan, DefinitionVisible: true) };
+                    definitionPlan.EstimatedRows, inlined ? 0 : definitionPlan.EstimatedCost, inlined ? [] : [definitionPlan]), materialized));
+                body = body with { Cte = new(definition.Name, materialized, definitionPlan) };
             }
             body = body with { Columns = RelationExecution.Alias(body.Columns, definition.Name, definition.Columns) };
             var nextScope = new QueryScope(scope); nextScope.Add(definition.Name, body); scope = nextScope;
@@ -133,8 +132,7 @@ internal static class WritableCteExecution
     }
     private static int References(StatementSyntax statement, string name)
     {
-        int ExpressionReferences(Expression expression) => expression.Args.Sum(ExpressionReferences) +
-            (expression.Predicate is null ? 0 : ExpressionReferences(expression.Predicate)) + (expression.Query is null ? 0 : CteBuffer.References(expression.Query, name));
+        int ExpressionReferences(Expression expression) => CteBuffer.ReferencesInExpression(expression, name);
         int ReturningReferences(SelectItem[] items) => items.Sum(item => ExpressionReferences(item.Expression));
         return statement switch
         {

@@ -32,8 +32,13 @@ internal static class ConstantFold
             if (args is not null) expression = expression with { Args = args };
         }
         if (expression.Op == "json_sql") return JsonDefaults(expression);
-        if (!Admitted(expression)) return expression;
-        if (expression.Args.All(Operand) && !ClockCast(expression) && Evaluate(expression) is { } value
+        // planner.md §3.7: these operators only read UTC microseconds, even
+        // though conversion and rendering of instants may consult the session.
+        var instants = expression.Op is "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" or "distinct" or "not_distinct" or "-"
+            && expression.Args.Length == 2 && expression.Args.All(arg => arg.Type == SqlType.Timestamptz &&
+                arg is { Op: "constant", ParameterIndex: 0, ParameterUnbound: false, BoundSource: false });
+        if (!instants && !Admitted(expression)) return expression;
+        if ((instants || expression.Args.All(Operand)) && !ClockCast(expression) && Evaluate(expression) is { } value
             && (expression.Function is null && expression.Op is not ("host" or "||") || OpenValue.PayloadBytes(value) <= MaxCallBytes))
             return new Resolved("constant", expression.Type, value, [], Collation: expression.Collation);
         return PruneArms(Connective(expression));

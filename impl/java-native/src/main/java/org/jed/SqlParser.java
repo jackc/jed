@@ -11,7 +11,15 @@ import java.util.HashMap;
 
 /** Syntax only: no value evaluation or host-dependent coercion during parsing. */
 final class SqlParser {
-    sealed interface Statement permits CreateFunction, DropFunction, RenameFunction, Analyze, Merge, Reindex, CreateSequence, AlterSequence, DropSequence, Select, Values, CreateTable, DropTable, CreateView, DropView, CreateType, DropType, CreateEnum, AlterType, Insert, Update, Delete, Transaction, CreateIndex, DropIndex, AlterTable, Explain, SetOperation, QueryTail, With, RefreshMatview, CreateDomain, AlterDomain, DropDomain {}
+    sealed interface Statement permits CreateOperator, DropOperators, CreateCast, DropCast, CreateAggregate, DropAggregate, CreateFunction, DropFunction, RenameFunction, Analyze, Merge, Reindex, CreateSequence, AlterSequence, DropSequence, Select, Values, CreateTable, DropTable, CreateView, DropView, CreateType, DropType, CreateEnum, AlterType, Insert, Update, Delete, Transaction, CreateIndex, DropIndex, AlterTable, Explain, SetOperation, QueryTail, With, RefreshMatview, CreateDomain, AlterDomain, DropDomain {}
+    record OperatorTarget(String symbol, TypeName left, TypeName right) {}
+    record CreateOperator(OperatorTarget target, String function, String commutator, String negator, String restrict) implements Statement {}
+    record DropOperators(List<OperatorTarget> targets, boolean ifExists, boolean cascade) implements Statement {}
+    record CreateCast(TypeName source, TypeName target, FunctionTarget function, int context) implements Statement {}
+    record DropCast(TypeName source, TypeName target, boolean ifExists, boolean cascade) implements Statement {}
+    record AggregateTarget(String name, List<TypeName> arguments, int direct) {}
+    record CreateAggregate(AggregateTarget target, Map<String,String> options, Map<String,TypeName> types) implements Statement {}
+    record DropAggregate(List<AggregateTarget> targets, boolean ifExists, boolean cascade) implements Statement {}
     record FunctionParameter(String name, TypeName type, StoredExpression defaultValue, boolean variadic) {}
     record FunctionTarget(String name, List<FunctionParameter> parameters) {}
     record CreateFunction(String name, List<FunctionParameter> parameters, TypeName result, int form, String kernel, boolean replace,
@@ -768,6 +776,15 @@ final class SqlParser {
         boolean recursive = take("recursive");
         if (take("view")) return createView(temporary, replace, recursive);
         if (recursive) throw syntax("expected VIEW after RECURSIVE");
+        if (!temporary && !replace && take("operator")) return createOperator();
+        if (!temporary && !replace && take("cast")) {
+            expect("("); TypeName source = typeName(); expect("as"); TypeName target = typeName(); expect(")");
+            if (is("without") || is("with") && ahead(1, "inout")) throw new SqlException("0A000", "only function casts are supported");
+            expect("with"); expect("function"); var function = functionTarget(); int context = 0;
+            if (take("as")) { if (take("implicit")) context = 2; else { expect("assignment"); context = 1; } }
+            return new CreateCast(source, target, function, context);
+        }
+        if (!temporary && take("aggregate")) return createAggregate(replace);
         if (!temporary && take("function")) return createFunction(replace);
         if (replace) throw syntax("expected VIEW or FUNCTION after OR REPLACE");
         if (take("table")) return createTable(temporary);
@@ -821,6 +838,76 @@ final class SqlParser {
             expect(")");
         }
         return List.copyOf(parameters);
+    }
+    private String operatorSymbol() {
+        String symbol = peek().text();
+        if (peek().kind() != Lexer.Kind.SYMBOL || !Lexer.operatorSymbol(symbol)) throw syntax("expected operator symbol");
+        at++; return symbol;
+    }
+    private CreateOperator createOperator() {
+        if (is("class") || is("family")) throw new SqlException("0A000", "operator classes are not supported");
+        String symbol = operatorSymbol(); expect("(");
+        TypeName left = null, right = null;
+        String function = null, commutator = "", negator = "", restrict = "opaque";
+        var seen = new java.util.HashSet<String>();
+        do {
+            String key = identifier();
+            if (key.equals("procedure")) key = "function";
+            if (!seen.add(key)) throw syntax("duplicate operator option");
+            if (List.of("hashes", "merges", "join").contains(key)) throw new SqlException("0A000", "unsupported operator option: " + key);
+            expect("=");
+            switch (key) {
+                case "leftarg" -> left = typeName();
+                case "rightarg" -> right = typeName();
+                case "function" -> function = identifier();
+                case "commutator" -> commutator = operatorSymbol();
+                case "negator" -> negator = operatorSymbol();
+                case "restrict" -> restrict = identifier();
+                default -> throw syntax("unknown operator option");
+            }
+        } while (take(","));
+        expect(")");
+        return new CreateOperator(new OperatorTarget(symbol, left, right), function, commutator, negator, restrict);
+    }
+    private AggregateTarget aggregateTarget() {
+        String name = identifier(); expect("(");
+        if (is("basetype") && ahead(1, "=")) throw new SqlException("0A000", "obsolete BASETYPE is not supported");
+        var args = new ArrayList<TypeName>(); int direct = -1;
+        if (!take("*")) {
+            while (true) {
+                if (take("order")) {
+                    if (direct >= 0) throw syntax("duplicate ORDER BY");
+                    expect("by"); direct = args.size();
+                }
+                args.add(typeName());
+                if (is("order")) continue;
+                if (!take(",")) break;
+            }
+        }
+        expect(")");
+        return new AggregateTarget(name, List.copyOf(args), direct);
+    }
+    private Statement createAggregate(boolean replace) {
+        if (replace) throw new SqlException("0A000", "cannot replace aggregates");
+        var target = aggregateTarget(); expect("(");
+        var options = new HashMap<String,String>(); var types = new HashMap<String,TypeName>();
+        do {
+            String key = identifier();
+            if (options.containsKey(key)) throw syntax("duplicate aggregate option");
+            if (key.equals("hypothetical") || key.equals("finalfunc_extra")) { options.put(key, "true"); continue; }
+            expect("=");
+            switch (key) {
+                case "stype", "mstype" -> { TypeName type = typeName(); types.put(key, type); options.put(key, type.name()); }
+                case "sfunc", "finalfunc", "msfunc", "mfinalfunc", "minvfunc", "combinefunc" -> options.put(key, identifier());
+                case "initcond", "minitcond" -> options.put(key, stringLiteral());
+                case "kernel" -> options.put(key, peek().kind() == Lexer.Kind.STRING ? stringLiteral() : identifier());
+                case "parallel", "serialfunc", "deserialfunc", "sortop", "sspace", "msspace", "finalfunc_modify", "mfinalfunc_modify" ->
+                    throw new SqlException("0A000", "unsupported aggregate option: " + key);
+                default -> throw syntax("unknown aggregate option: " + key);
+            }
+        } while (take(","));
+        expect(")");
+        return new CreateAggregate(target, Map.copyOf(options), Map.copyOf(types));
     }
     private Statement createFunction(boolean replace) {
         String name = identifier();
@@ -1125,6 +1212,30 @@ final class SqlParser {
         expect("default"); return "set_default";
     }
     private Statement drop() {
+        if (take("operator")) {
+            boolean exists = ifExists();
+            var targets = new ArrayList<OperatorTarget>();
+            do {
+                String symbol = operatorSymbol(); expect("("); TypeName left = take("none") ? null : typeName();
+                expect(","); TypeName right = typeName(); expect(")");
+                targets.add(new OperatorTarget(symbol, left, right));
+            } while (take(","));
+            boolean cascade = take("cascade"); if (!cascade) take("restrict");
+            return new DropOperators(List.copyOf(targets), exists, cascade);
+        }
+        if (take("cast")) {
+            boolean exists = ifExists();
+            expect("("); TypeName source = typeName(); expect("as"); TypeName target = typeName(); expect(")");
+            boolean cascade = take("cascade"); if (!cascade) take("restrict");
+            return new DropCast(source, target, exists, cascade);
+        }
+        if (take("aggregate")) {
+            boolean exists = ifExists();
+            var targets = new ArrayList<AggregateTarget>();
+            do { targets.add(aggregateTarget()); } while (take(","));
+            boolean cascade = take("cascade"); if (!cascade) take("restrict");
+            return new DropAggregate(List.copyOf(targets), exists, cascade);
+        }
         if (take("function")) {
             boolean exists = ifExists();
             List<FunctionTarget> targets = new ArrayList<>();
@@ -1308,6 +1419,8 @@ final class SqlParser {
     }
     private String stringLiteral() { if (peek().kind() != Lexer.Kind.STRING) throw syntax("expected a string literal"); return tokens.get(at++).text(); }
     private Statement alter() {
+        if (take("operator")) throw new SqlException("0A000", "ALTER OPERATOR is not supported");
+        if (take("aggregate")) throw new SqlException("0A000", "ALTER AGGREGATE is not supported");
         if (take("function")) {
             FunctionTarget target = functionTarget();
             if (is("set")) throw new SqlException("0A000", "function schema changes are not supported");

@@ -7,7 +7,9 @@ require "open3"
 module SwiftNativeTasks
   ROOT = File.expand_path("../../..", __dir__)
   PACKAGE = File.join(ROOT, "impl/swift-native")
-  BUILD = File.join(PACKAGE, ".build")
+  # An independent scratch directory allows an isolated verification run to
+  # retain its executable and pinned fixtures while a subsequent build runs.
+  BUILD = File.expand_path(ENV.fetch("JED_SWIFT_BUILD_PATH", ".build"), PACKAGE)
 
   module_function
 

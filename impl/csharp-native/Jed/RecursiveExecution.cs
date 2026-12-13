@@ -23,7 +23,8 @@ internal static class RecursiveExecution
         var working = new WorkingRows(meter);
         var stepScope = new QueryScope(scope);
         var workingColumns = decoration?.Columns.Select((column, index) => column with { RecursiveHidden = index >= columns.Length }).ToArray() ?? columns;
-        stepScope.Add(definition.Name, new(workingColumns, working.Read(cancellationToken), MemoryOutput: true));
+        stepScope.Add(definition.Name, new(workingColumns, working.Read(cancellationToken), MemoryOutput: true,
+            Plan: meter.Explain is null ? null : new("CTE Scan " + definition.Name, "-", 0, 0)));
         var stepQuery = set.Right;
         if (decoration is not null)
         {
@@ -62,7 +63,7 @@ internal static class RecursiveExecution
         }
         var outputColumns = decoration?.Columns ?? columns;
         return new(outputColumns, Run(anchor, step, working, columns, set.All, meter, cancellationToken, decoration),
-            Dependencies: (anchor.Dependencies ?? []).Concat(step.Dependencies ?? []).Distinct().ToArray(), InitializeConstants: Constants, MemoryOutput: true);
+            Dependencies: (anchor.Dependencies ?? []).Concat(step.Dependencies ?? []).Distinct().ToArray(), InitializeConstants: Constants, MemoryOutput: true, EstimatedRows: anchor.EstimatedRows, Plan: anchor.Plan);
     }
     private sealed class WorkingRows(Meter meter)
     {
@@ -175,12 +176,9 @@ internal static class RecursiveExecution
                 Query(operation.Left, left); Query(operation.Right, right);
                 return;
             }
-            foreach (var item in query.Items) Expression(item.Expression);
+            foreach (var item in CteBuffer.Clauses(query)) Expression(item);
             if (query.Relation is null && query.Table == name) Reference(context, query);
             Relation(query.Relation, context, query);
-            if (query.Filter is { } filter) Expression(filter);
-            foreach (var key in query.GroupBy ?? []) Expression(key);
-            if (query.Having is { } having) Expression(having);
         }
         void Relation(RelationSyntax? source, Context context, SelectSyntax owner)
         {
@@ -206,9 +204,7 @@ internal static class RecursiveExecution
         void Expression(Expression expression)
         {
             if (expression.Query is { } nested) Query(nested, Context.Subquery);
-            foreach (var child in expression.Args) Expression(child);
-            if (expression.Predicate is { } predicate) Expression(predicate);
-            foreach (var key in expression.AggregateOrder ?? []) Expression(key.Expression);
+            foreach (var child in CteBuffer.Children(expression)) Expression(child);
         }
         void Reference(Context context, SelectSyntax owner)
         {

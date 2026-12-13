@@ -20,9 +20,12 @@ extension SQLParser {
         if queryOrDMLOnly { throw syntax("expected a query or data-modifying statement") }
         switch keyword {
         case "create": return try create()
+        case "drop" where SQLDefinition.Kind(rawValue: word(1)) != nil: return try dropDefinition(SQLDefinition.Kind(rawValue: word(1))!)
         case "drop": return .drop(try drop())
         case "alter":
             advance()
+            if eat("function") { return try renameFunction() }
+            if ["operator", "aggregate"].contains(word()) { throw error("0A000", "unsupported ALTER operation") }
             if eat("table") { return .alterTable(try alterTable()) }
             if eat("view") { return .alterView(try alterView()) }
             if word() == "materialized" && word(1) == "view" { advance(); advance(); return .alterView(try alterMaterializedView()) }
@@ -162,6 +165,7 @@ extension SQLParser {
             return .createSequence(SQLCreateSequence(name: name, ifNotExists: skip, options: try sequenceOptions()))
         }
         let replace = eat("or"); if replace { try expect("replace") }
+        if let kind = SQLDefinition.Kind(rawValue: word()) { return try createDefinition(kind, replace: replace) }
         let temporary = eat("temp") || eat("temporary")
         if word() == "materialized" && word(1) == "view" {
             if replace || temporary { throw syntax("syntax error at or near \"materialized\"") }
@@ -174,7 +178,6 @@ extension SQLParser {
             if word() == "materialized" { throw error("0A000", "materialized views cannot be unlogged") }
             throw error("0A000", "UNLOGGED tables are not supported")
         }
-        if word() == "operator" { throw error("0A000", "CREATE OPERATOR is not supported") }
         if replace || recursive { throw syntax("expected keyword 'view'") }
         try expect("table")
         let skip = try ifNotExists(); let name = try qualifiedName()

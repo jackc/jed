@@ -85,7 +85,17 @@ final class AggregatePlan implements QueryPlan {
 
     private static boolean objectFold(String name) { return name.startsWith("json_object_agg") || name.startsWith("jsonb_object_agg"); }
     static boolean collectionFold(String name) { return name.equals("string_agg") || objectFold(name) || name.equals("array_agg") || name.equals("json_agg") || name.equals("jsonb_agg") || name.equals("json_agg_strict") || name.equals("jsonb_agg_strict"); }
-    static boolean aggregateName(String name) { return NAMES.contains(name) || OrderedSet.NAMES.contains(name) || !HostAggregates.named(name).isEmpty(); }
+    /** Shared preloaded names are classified before binding, using callable arity (D10). */
+    static boolean aggregateCall(SqlParser.Call call) {
+        if (NAMES.contains(call.name()) || OrderedSet.NAMES.contains(call.name())) return true;
+        List<HostAggregate> hosts = HostAggregates.named(call.name());
+        if (hosts.isEmpty()) return SqlAggregates.named(call.name());
+        int arity = call.args().size() + (call.withinGroup() ? call.order().size() : 0);
+        for (HostAggregate host : hosts) if (host.arguments().size() == arity) return true;
+        return HostTypes.CURRENT.get().functions().stream().noneMatch(f -> f.name().equals(call.name()));
+    }
+
+    static boolean aggregateName(String name) { return NAMES.contains(name) || OrderedSet.NAMES.contains(name) || !HostAggregates.named(name).isEmpty() || SqlAggregates.named(name); }
     static boolean needed(SqlParser.Select query) {
         return !query.group().isEmpty() || query.items().stream().anyMatch(item -> contains(item.expression())) || query.having() != null
             || query.order().stream().anyMatch(item -> contains(item.expression())) || query.distinctOn().stream().anyMatch(AggregatePlan::contains);
@@ -93,7 +103,7 @@ final class AggregatePlan implements QueryPlan {
     static boolean contains(SqlParser.Expr expression) {
         if (expression == null) return false;
         if (expression instanceof SqlParser.Window window) return window.function().args().stream().anyMatch(AggregatePlan::contains) || contains(window.function().filter()) || window.spec() != null && (window.spec().partition().stream().anyMatch(AggregatePlan::contains) || window.spec().order().stream().anyMatch(order -> contains(order.expression())));
-        if (expression instanceof SqlParser.Call call) return (aggregateName(call.name()) || call.withinGroup() || call.name().equals("grouping")) || call.args().stream().anyMatch(AggregatePlan::contains);
+        if (expression instanceof SqlParser.Call call) return (aggregateCall(call) || call.withinGroup() || call.name().equals("grouping")) || call.args().stream().anyMatch(AggregatePlan::contains);
         if (expression instanceof SqlParser.Extrema extrema) return extrema.args().stream().anyMatch(AggregatePlan::contains);
         if (expression instanceof SqlParser.Binary binary) return contains(binary.left()) || contains(binary.right());
         if (expression instanceof SqlParser.Unary unary) return contains(unary.value());
@@ -360,7 +370,7 @@ final class AggregatePlan implements QueryPlan {
                     var combined = new ArrayList<>(call.args());
                     for (var orderKey : call.order()) combined.add(orderKey.expression());
                     var plain = new SqlParser.Call(call.name(), combined);
-                    if (aggregateName(call.name())) {
+                    if (aggregateCall(plain)) {
                         try { resolve(plain, input); }
                         catch (SqlException failure) {
                             if (!failure.sqlState().equals("42883") || HostFunctions.resolve(plain, input) == null) throw failure;
@@ -375,7 +385,7 @@ final class AggregatePlan implements QueryPlan {
                 Fold fold = OrderedSet.resolve(call, input, resolver(arguments, bindings, outputFrame), direct);
                 int index = folds.size(); folds.add(fold); foldMetadata.add(call); return new SqlParser.Name(List.of("$aggregate" + index));
             }
-            if (NAMES.contains(call.name()) || !HostAggregates.named(call.name()).isEmpty()) {
+            if (aggregateCall(call)) {
                 int index = folds.size(); folds.add(resolve(call, input)); foldMetadata.add(call);
                 return new SqlParser.Name(List.of("$aggregate" + index));
             }
@@ -401,12 +411,28 @@ final class AggregatePlan implements QueryPlan {
     /** extensibility.md §4.2.3: the built-in aggregates first, then the host aggregates of the name. */
     static Fold resolve(SqlParser.Call call, ScalarPlan.Resolver input) {
         List<HostAggregate> hosts = HostAggregates.named(call.name());
+        if (SqlAggregates.named(call.name())) {
+            var selection = SqlAggregates.bind(call, input);
+            if (selection != null) {
+                if (selection.kernel() == null) hosts = List.of(selection.host());
+                else {
+                    String builtin = selection.kernel().builtin();
+                    if (builtin.equals("count_star")) builtin = "count";
+                    var alias = new SqlParser.Call(builtin, call.args(), call.distinct(), call.star(), call.order(), call.filter(), call.withinGroup());
+                    return resolve(alias, input, null, selection.kernel());
+                }
+            } else if (!NAMES.contains(call.name()) && hosts.isEmpty())
+                throw new SqlException("42883", "aggregate does not exist: " + call.name());
+        }
         if (hosts.isEmpty()) return resolve(call, input, null);
         if (!NAMES.contains(call.name())) return resolve(call, input, hosts);
         try { return resolve(call, input, null); }
         catch (SqlException failure) { if (!failure.sqlState().equals("42883") || call.withinGroup()) throw failure; return resolve(call, input, hosts); }
     }
     private static Fold resolve(SqlParser.Call call, ScalarPlan.Resolver input, List<HostAggregate> hosts) {
+        return resolve(call, input, hosts, null);
+    }
+    private static Fold resolve(SqlParser.Call call, ScalarPlan.Resolver input, List<HostAggregate> hosts, KernelCatalog.Fact kernel) {
         if (call.args().stream().anyMatch(WindowSyntax::contains) || WindowSyntax.contains(call.filter())) throw new SqlException("42803", "aggregate cannot contain a window function");
         if (call.args().stream().anyMatch(AggregatePlan::contains) || contains(call.filter())) throw new SqlException("42803", "nested aggregate");
         if (hosts == null && call.name().equals("count") && !call.star() && call.args().isEmpty())
@@ -425,7 +451,8 @@ final class AggregatePlan implements QueryPlan {
         } else if (call.name().equals("string_agg")) {
             ScalarPlan.Expression value = input.resolve(call.args().get(0), null);
             SqlType family = value.type() == SqlType.BYTEA ? SqlType.BYTEA : SqlType.TEXT;
-            value = ScalarPlan.stripped(input.resolve(call.args().get(0), family)); ScalarPlan.Expression delimiter = ScalarPlan.stripped(input.resolve(call.args().get(1), family));
+            value = ScalarPlan.stripped(family == SqlType.TEXT ? RegexFunctions.text(call.args().get(0), input) : input.resolve(call.args().get(0), family));
+            ScalarPlan.Expression delimiter = ScalarPlan.stripped(family == SqlType.TEXT ? RegexFunctions.text(call.args().get(1), input) : input.resolve(call.args().get(1), family));
             if (value.type() != family && value.type() != SqlType.UNKNOWN || delimiter.type() != family && delimiter.type() != SqlType.UNKNOWN) throw new SqlException("42883", "string_agg argument families do not match");
             SqlType tuple = SqlType.record(List.of(new SqlType.Field("value", family), new SqlType.Field("delimiter", family)));
             ScalarPlan.Expression first = value;
@@ -443,6 +470,8 @@ final class AggregatePlan implements QueryPlan {
                 throw new SqlException("42725", "function is not unique: " + call.name() + "(unknown)");
             operand = input.resolve(arg, List.of("bool_and", "bool_or", "every").contains(call.name()) ? SqlType.BOOLEAN : null);
         }
+        if (kernel != null && operand != null && kernel.args().size() == 1 && kernel.args().getFirst().layout())
+            operand = EngineKernel.input(operand);
         ScalarPlan.Expression filter = booleanExpression(input, call.filter());
         List<ScalarPlan.Expression> orderKeys = new ArrayList<>();
         for (SqlParser.Order key : call.order()) {
@@ -455,7 +484,7 @@ final class AggregatePlan implements QueryPlan {
         }
         if (input.outerOnlySince(usage)) throw new SqlException("42803", "outer-level aggregate is not supported");
         SqlType type = operand == null ? SqlType.I64 : operand.type();
-        if (call.distinct() && type == SqlType.JSON) throw new SqlException("42883", "json has no equality operator");
+        if ((call.distinct() || call.name().equals("min") || call.name().equals("max")) && type == SqlType.JSON) throw new SqlException("42883", "json has no equality operator");
         if (call.distinct() && !HostTypes.comparable(type)) throw new SqlException("42883", "could not identify an equality operator for type " + type);
         SqlType result = host != null ? host.aggregate().result() : switch (call.name()) {
             case "count", "regr_count" -> SqlType.I64;
@@ -536,17 +565,18 @@ final class AggregatePlan implements QueryPlan {
     }
     private static long aggregateInputWork(SqlParser.Expr expression) {
         if (expression == null) return 0;
-        if (expression instanceof SqlParser.Call call && aggregateName(call.name())) { long work = PlanEstimate.operations(call.filter()); for (SqlParser.Expr arg : call.args()) work = PlanEstimate.add(work, PlanEstimate.operations(arg)); for (SqlParser.Order order : call.order()) work = PlanEstimate.add(work, PlanEstimate.operations(order.expression())); return work; }
+        if (expression instanceof SqlParser.Call call && aggregateCall(call)) { long work = PlanEstimate.operations(call.filter()); for (SqlParser.Expr arg : call.args()) work = PlanEstimate.add(work, PlanEstimate.operations(arg)); for (SqlParser.Order order : call.order()) work = PlanEstimate.add(work, PlanEstimate.operations(order.expression())); return work; }
         long work = 0; for (SqlParser.Expr child : DefaultExpression.children(expression)) work = PlanEstimate.add(work, aggregateInputWork(child)); return work;
     }
     private static long aggregateOutputWork(SqlParser.Expr expression) {
-        if (expression == null || expression instanceof SqlParser.Call call && aggregateName(call.name())) return 0;
+        if (expression == null || expression instanceof SqlParser.Call call && aggregateCall(call)) return 0;
         long all = PlanEstimate.operations(expression), input = 0;
         for (SqlParser.Expr child : DefaultExpression.children(expression)) input = PlanEstimate.add(input, PlanEstimate.operations(child) - aggregateOutputWork(child));
         return Math.max(0, all - input);
     }
     @Override public List<String> names() { return List.copyOf(labels); }
     @Override public List<SqlType> types() { return projections.stream().map(ScalarPlan.Expression::type).toList(); }
+    @Override public List<SqlType> declaredTypes() { return projections.stream().map(ScalarPlan.Expression::declaredType).toList(); }
     @Override public List<CollationDerivation> collations() { return projections.stream().map(ScalarPlan.Expression::collation).toList(); }
     static CollationDerivation foldCollation(Fold fold) { return fold.input != null && CollationDerivation.collatable(fold.type) ? fold.input.collation() : CollationDerivation.NONE; }
     @Override public Row next(CostMeter meter) {
@@ -615,7 +645,7 @@ final class AggregatePlan implements QueryPlan {
             if (!(in.subject() instanceof SqlParser.RowConstructor) && QueryEnvironment.pointCapable(subject, element)) return false;
         }
         if (syntax instanceof SqlParser.Call call) {
-            if (!aggregateName(call.name()) && !Set.of("coalesce", "nullif").contains(call.name())) {
+            if (!aggregateCall(call) && !Set.of("coalesce", "nullif").contains(call.name())) {
                 if (call.name().startsWith("regexp") || call.name().startsWith("json") || call.name().startsWith("array") || call.name().startsWith("range")) return false;
                 boolean found = false;
                 for (FunctionCatalog.Fact fact : FunctionCatalog.FACTS) if (fact.name().equals(call.name())) {
@@ -626,7 +656,7 @@ final class AggregatePlan implements QueryPlan {
         } else if (syntax instanceof SqlParser.Binary binary) {
             if (!Set.of("+", "-", "*", "/", "%", "^", "=", "<>", "!=", "<", "<=", ">", ">=", "and", "or", "like", "not like", "ilike", "not ilike", "is distinct from", "is not distinct from", "at time zone").contains(binary.op().toLowerCase(java.util.Locale.ROOT))) return false;
         } else if (!(syntax instanceof SqlParser.Literal || syntax instanceof SqlParser.Name || syntax instanceof SqlParser.ColumnSlot || syntax instanceof SqlParser.Parameter || syntax instanceof SqlParser.StoredValue || syntax instanceof SqlParser.Unary || syntax instanceof SqlParser.Cast || syntax instanceof SqlParser.Conditional || syntax instanceof SqlParser.Extrema || syntax instanceof SqlParser.In || syntax instanceof SqlParser.Between || syntax instanceof SqlParser.Collate)) return false;
-        if (!(syntax instanceof SqlParser.Call call && aggregateName(call.name()))) {
+        if (!(syntax instanceof SqlParser.Call call && aggregateCall(call))) {
             SqlType type;
             // Subtrees matching a GROUP BY key are typed by the key, not resolved again (cost.md "Subqueries").
             SqlParser.Expr whole = syntax; boolean[] replaced = {false};
@@ -828,7 +858,7 @@ final class AggregatePlan implements QueryPlan {
                 if (!passes(fold.filter, meter)) continue;
                 meter.charge(Costs.AGGREGATE_ACCUMULATE); meter.guard();
                 SqlValue value = fold.input == null ? null : fold.input.run(meter);
-                if (value != null && value.isNull() && !collectionFold(fold.name) && !(fold.orderedSet != null && fold.orderedSet.hypothetical)) continue;
+                if (value != null && value.isNull() && (fold.host == null || fold.host.strict()) && !collectionFold(fold.name) && !(fold.orderedSet != null && fold.orderedSet.hypothetical)) continue;
                 List<SqlValue> order = new ArrayList<>();
                 if (fold.orderedSet != null) {
                     order.addAll(fold.orderedSet.sortedRow(value, meter));

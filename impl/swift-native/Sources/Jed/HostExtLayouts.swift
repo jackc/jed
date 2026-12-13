@@ -385,6 +385,7 @@ public enum JedLayoutsExtension {
                 volatility: .immutable, crossCore: true, componentID: componentOf(name, arguments), laneKernel: kernel))
         }
         for aggregate in aggregates() { try builder.registerAggregate(aggregate) }
+        try registerDefinitions(&builder)
     }
 }
 

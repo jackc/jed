@@ -77,12 +77,12 @@ internal static partial class StatementExecution
             var members = candidate.Primary ? table.PrimaryKey : candidate.Index!.Keys.Where(key => key.Expression is null).Select(key => key.Column).ToArray();
             if (!SameColumns(columns.Distinct(), members)) continue;
             var keys = candidate.Primary ? [] : candidate.Index!.Keys.Where(key => key.Expression is not null)
-                .Select(key => ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(key.Expression!), catalog, meter.Temporal), Columns(table))))!).ToArray();
+                .Select(key => ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(key.Expression!), HostDependencies.Restrict(catalog, candidate.Index!.HostDependencies), meter.Temporal), Columns(table))))!).ToArray();
             if (!expressions.All(element => keys.Any(key => Resolve.Equivalent(key, element.Expression))) ||
                 !keys.All(key => expressions.Any(element => Resolve.Equivalent(key, element.Expression)))) continue;
             if (candidate.Index?.Predicate is { } text)
             {
-                if (predicate is null || !PredicateImplies(predicate, ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(text), catalog, meter.Temporal), Columns(table))))!)) continue;
+                if (predicate is null || !PredicateImplies(predicate, ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(text), HostDependencies.Restrict(catalog, candidate.Index!.HostDependencies), meter.Temporal), Columns(table))))!)) continue;
             }
             arbiters.Add(candidate);
         }

@@ -136,7 +136,7 @@ module JedNative
             raise Error.new('42803', 'GROUPING arguments must be grouping expressions') unless value[:args].all? { |arg| keys.include?(arg) }
             next
           end
-          if value[:kind] == :call && Functions.aggregate?(value[:name]) && !value[:over]
+          if value[:kind] == :call && Functions.aggregate_call?(value) && !value[:over]
             value[:args].each { |arg| validator.call(arg) } if value[:within_group]
             next
           end
@@ -288,7 +288,7 @@ module JedNative
       return value.any? { |child| local_aggregate?(child) } if value.is_a?(Array)
       return false unless value.is_a?(Hash)
       return false if %i[subquery exists array_query].include?(value[:kind])
-      return true if value[:kind] == :call && Functions.aggregate?(value[:name]) && !value[:over]
+      return true if value[:kind] == :call && Functions.aggregate_call?(value) && !value[:over]
       value.values.any? { |child| local_aggregate?(child) }
     end
 
@@ -297,7 +297,7 @@ module JedNative
         value.each { |child| projection_aggregates(child, result) }
       elsif value.is_a?(Hash)
         return result if %i[subquery exists array_query].include?(value[:kind])
-        if value[:kind] == :call && Functions.aggregate?(value[:name]) && !value[:over]
+        if value[:kind] == :call && Functions.aggregate_call?(value) && !value[:over]
           result << value
         else
           value.each { |key, child| projection_aggregates(child, result) unless %i[with query].include?(key) }
@@ -315,7 +315,7 @@ module JedNative
         raise Error.new('42803', 'GROUPING cannot refer to outer grouping columns') if arguments.any? { |argument| argument.kind == :outer }
         return Expression.new(kind: :grouping, type: 'i32', args: arguments)
       end
-      is_aggregate = Functions.aggregate?(name)
+      is_aggregate = Functions.aggregate_call?(node)
       raise Error.new('42809', 'DISTINCT is only valid for aggregate functions') if node[:distinct] && !is_aggregate
       if node[:order_by] && !node[:order_by].empty? && !is_aggregate
         raise Error.new('42809', 'ORDER BY is only valid for aggregate functions')
@@ -361,7 +361,10 @@ module JedNative
       elsif name == 'string_agg'
         # a bpchar argument takes the text slot through the stripping cast (bpchar.md §7)
         expression.args = expression.args.map { |arg| Types.base(arg.type) == 'bpchar' ? Expression.new(kind: :cast, type: 'text', args: [arg]) : arg }
-        types = types.map { |type| type == 'bpchar' ? 'text' : type }
+        expression.args = expression.args.map do |arg|
+          registered_cast(arg.type, 'text')&.context == :implicit ? host_unify_conversion(arg, 'text') : arg
+        end
+        types = expression.args.map { |arg| Types.base(arg.type) }
         if types.first == 'bytea' && expression.args[1].extra.is_a?(Hash) && expression.args[1].extra[:untyped]
           expression.args[1].type = 'bytea'
           expression.args[1].value = cast_value(expression.args[1].value, 'bytea')
@@ -866,6 +869,9 @@ module JedNative
     end
 
     def validate_star_argument(name)
+      if window_candidates({ name: name, args: [] })&.last&.any? { |sig| sig.args.empty? }
+        raise Error.new('42809', "window function #{name} requires OVER")
+      end
       if (arity = WindowExecution::WINDOW_ARITIES[name]) && arity.cover?(0)
         raise Error.new('42809', "window function #{name} requires OVER")
       end

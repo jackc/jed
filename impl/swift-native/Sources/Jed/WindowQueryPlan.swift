@@ -254,8 +254,9 @@ internal final class WindowQueryBuilder {
         default:
             // A scalar overload may match. Resolve it before reporting the invalid OVER clause.
             guard aggregate else { return nil }
-            if call.star && name != "count" { throw JedError("42883", "window function takes an argument") }
+            if call.star && name != "count" && !AggregatePlan.isHostAggregate(name) { throw JedError("42883", "window function takes an argument") }
             for index in call.arguments.indices { arguments.append(try argument(index)) }
+            try AggregatePlan.adaptArguments(call, &arguments, resolver: resolver)
             if name == "string_agg", arguments.count == 2 {
                 func unknown(_ syntax: SQLExpression) -> Bool {
                     switch syntax.kind { case .null, .string, .parameter: true; case .parenthesized(let child): unknown(child); default: false }

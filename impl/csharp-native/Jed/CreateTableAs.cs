@@ -88,7 +88,8 @@ internal static partial class StatementExecution
         await foreach (var sourceRow in query.Rows.WithCancellation(token).ConfigureAwait(false))
         {
             var row = sourceRow.ToArray();
-            for (var i = 0; i < row.Length; i++) row[i] = Resolve.ApplyModifier(Resolve.Cast(row[i], columns[i].Type.Type), columns[i].Type);
+            for (var i = 0; i < row.Length; i++) row[i] = DomainPlan.Apply(columns[i].Type,
+                Resolve.ApplyModifier(Resolve.Cast(row[i], columns[i].Type.Type), columns[i].Type, explicitCast: false), meter, pending.Catalog);
             tree = await tree.UpsertAsync(tree.PrepareRecord(table.EncodeRow(row, count), meter), token).ConfigureAwait(false); count = checked(count + 1);
         }
         Put(pending, table with { RowCount = count }, tree); return new([], [], count);

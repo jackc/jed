@@ -24,16 +24,19 @@ internal static class OpenSetFunctions
     private static bool FieldMatches(SqlType source, SqlType target) => source == target || source.IsInteger() && target.IsInteger() ||
         source.Kind == SqlKind.Array && target.Kind == SqlKind.Array && FieldMatches(source.Element!, target.Element!);
 
-    internal static async IAsyncEnumerable<SqlValue[]> Rows(Resolved array, Meter meter, [EnumeratorCancellation] CancellationToken cancellation, SqlField[]? definitions = null)
+    internal static async IAsyncEnumerable<SqlValue[]> Rows(Resolved array, Meter meter, Catalog catalog, [EnumeratorCancellation] CancellationToken cancellation, SqlField[]? definitions = null)
     {
         var value = await Evaluate.ExprAsync(array, meter).ConfigureAwait(false); if (value.IsNull) yield break;
         foreach (var element in value.AsArray().Values)
         {
             meter.Charge(Costs.GeneratedRow); meter.Checkpoint(cancellation);
             if (definitions is null) { yield return [element]; continue; }
-            if (element.IsNull) { yield return definitions.Select(field => SqlValue.Null(field.Type)).ToArray(); continue; }
-            var fields = element.AsComposite().Fields;
-            yield return definitions.Select((field, index) => Jed.Resolve.ApplyModifier(TemporalText.Cast(fields[index], field.Type, meter), field.Spec)).ToArray();
+            yield return definitions.Select((field, index) =>
+            {
+                var item = element.IsNull ? SqlValue.Null(field.Type)
+                    : Jed.Resolve.ApplyModifier(TemporalText.Cast(element.AsComposite().Fields[index], field.Type, meter), field.Spec);
+                return DomainPlan.Apply(field.Spec with { Domain = field.Domain }, item, meter, catalog);
+            }).ToArray();
         }
     }
 }

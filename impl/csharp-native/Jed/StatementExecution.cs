@@ -92,6 +92,7 @@ internal static partial class StatementExecution
         }
         switch (statement)
         {
+            case DefinitionSyntax definition: return Define(database, pending, definition, meter, cancellationToken);
             case WithStatementSyntax wrapped:
                 return await WritableCteExecution.Prepare(database, pending, wrapped.Definitions, wrapped.Recursive, wrapped.Body, meter, cancellationToken).Run().ConfigureAwait(false);
             case ReindexSyntax reindex: return await Reindex(database, pending, reindex, meter, cancellationToken).ConfigureAwait(false);
@@ -516,8 +517,8 @@ internal static partial class StatementExecution
         }
         foreach (var check in table.Checks ?? [])
         {
-            var expression = ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(check.Expression), catalog, meter.Temporal), Columns(table))))!;
-            HostDependencies.Verify(check.HostDependencies, meter.Temporal.Environment);
+            var expression = ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(check.Expression), HostDependencies.Restrict(catalog, check.HostDependencies), meter.Temporal), Columns(table))))!;
+            HostDependencies.Verify(check.HostDependencies, meter.Temporal.Environment, catalog);
             HostDependencies.VerifyResolved(check.HostDependencies, expression);
             var result = Evaluate.Expr(expression, meter, row: row);
             if (!result.IsNull && !result.AsBoolean()) throw new SqlException(SqlStates.CheckViolation, $"check failed: {check.Name}");

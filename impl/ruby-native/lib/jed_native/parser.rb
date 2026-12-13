@@ -997,19 +997,22 @@ module JedNative
     # type ( int [, int] ) 'string' is CAST('string' AS type(p[, s]))
     # (grammar.md §36); anything else after name( is a function call.
     def typmod_literal?(name = nil)
-      return false unless token(1).kind == :integer
+      unless token(1).kind == :integer
+        return false unless identifier_token?(1) || at?('-', 1)
+      end
       if at?(')', 2) && %w[timestamp time].include?(name) && (at?('with', 3) || at?('without', 3))
         # TIMESTAMP(p) WITH|WITHOUT TIME ZONE 'string' (grammar.md §36)
         return at?('time', 4) && at?('zone', 5) && token(6).kind == :string
       end
-      return token(3).kind == :string if at?(')', 2)
-      at?(',', 2) && token(3).kind == :integer && at?(')', 4) && token(5).kind == :string
+      offset = at?('-', 1) ? 3 : 2
+      offset += at?('-', offset + 1) ? 3 : 2 if at?(',', offset)
+      at?(')', offset) && token(offset + 1).kind == :string
     end
 
     def typmod_literal(name)
       expect('(')
-      precision = advance.value
-      scale = accept(',') ? advance.value : nil
+      precision = modifier_argument(name)
+      scale = accept(',') ? modifier_argument(name) : nil
       expect(')')
       if %w[timestamp time].include?(name) && (at?('with') || at?('without'))
         zone = advance.value
@@ -1214,8 +1217,8 @@ module JedNative
       end
       modifier = nil
       if accept('(')
-        precision = typmod_integer
-        scale = accept(',') ? typmod_integer : nil
+        precision = modifier_argument(name)
+        scale = accept(',') ? modifier_argument(name) : nil
         expect(')')
         syntax('bpchar takes one type modifier') if name == 'bpchar' && scale
         modifier = { precision: precision, scale: scale }
@@ -1272,6 +1275,13 @@ module JedNative
 
     # A type modifier argument: an integer, optionally with a leading '-' (grammar.md §14); a '+'
     # is not a simple constant.
+    def modifier_argument(name)
+      if identifier_token? && !TYPE_ALIASES.key?(name) && !Types::BUILTIN_NAMES.include?(name) && name != 'record'
+        return identifier
+      end
+      Types.check_integer(typmod_integer)
+    end
+
     def typmod_integer
       syntax('type modifiers must be simple constants or identifiers') if at?('+')
       signed_integer
@@ -1293,6 +1303,7 @@ module JedNative
         replace = true
       end
       return create_aggregate_statement(replace) if accept('aggregate')
+      return cast_statement(false) if !replace && accept('cast')
       return create_operator_statement if !replace && accept('operator')
       return create_function_statement(replace) if accept('function')
       temporary = accept('temp') || accept('temporary')
@@ -1546,7 +1557,7 @@ module JedNative
       when Array then node.any? { |child| plain_aggregate_call?(child) }
       when Hash
         return false if %i[subquery exists array_query].include?(node[:kind]) || node[:query]
-        return true if node[:kind] == :call && !node[:over] && Functions.aggregate?(node[:name].to_s.downcase)
+        return true if node[:kind] == :call && !node[:over] && Functions.aggregate_call?(node)
         node.each_value.any? { |child| plain_aggregate_call?(child) }
       else false
       end
@@ -1723,6 +1734,7 @@ module JedNative
       expect('drop')
       return drop_aggregate_statement if accept('aggregate')
       return drop_operator_statement if accept('operator')
+      return cast_statement(true) if accept('cast')
       return drop_function_statement if accept('function')
       object = identifier
       if object == 'materialized'

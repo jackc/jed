@@ -133,7 +133,12 @@ final class WindowPlan implements RelationPlan {
         if (!call.order().isEmpty()) throw new SqlException("0A000", "aggregate ORDER BY in a window is not supported");
         Group group = validate(definition);
         var arguments = new ArrayList<ScalarPlan.Expression>(); AggregatePlan.Fold fold = null; SqlType type;
-        if (AggregatePlan.aggregateName(call.name()) && !List.of("rank", "dense_rank", "percent_rank", "cume_dist").contains(call.name())) { fold = AggregatePlan.resolve(call, resolver); type = fold.type(); }
+        if (AggregatePlan.aggregateCall(call) && !List.of("rank", "dense_rank", "percent_rank", "cume_dist").contains(call.name())) {
+            fold = AggregatePlan.resolve(call, resolver); type = fold.type();
+            if (fold.host() != null && fold.host().moving() != null && definition.frame() != null
+                    && !definition.frame().start().kind().equals("unbounded_preceding"))
+                fold = new AggregatePlan.Fold(fold.name(), fold.input(), fold.filter(), type, false, List.of(), List.of(), null, fold.host().moving());
+        }
         else {
             WindowCatalog.Fact fact = lookup(call);
             if (fact == null) {
@@ -311,7 +316,7 @@ final class WindowPlan implements RelationPlan {
                             frame.values = rows.get(partition.get(j));
                             SqlValue filter = spec.fold.filter() == null ? SqlValue.ofBoolean(true) : spec.fold.filter().run(meter);
                             accepted[j] = !filter.isNull() && filter.asBoolean();
-                            if (accepted[j]) { operandCache[j] = spec.fold.input() == null ? SqlValue.ofInteger(1) : spec.fold.input().run(meter); accepted[j] = !operandCache[j].isNull() || AggregatePlan.collectionFold(spec.fold.name()); long bytes = cacheOperands ? MemoryAccount.value(operandCache[j]) : 0; reserve(bytes); cacheBytes += bytes; }
+                            if (accepted[j]) { operandCache[j] = spec.fold.input() == null ? SqlValue.ofInteger(1) : spec.fold.input().run(meter); accepted[j] = !operandCache[j].isNull() || spec.fold.host() != null && !spec.fold.host().strict() || AggregatePlan.collectionFold(spec.fold.name()); long bytes = cacheOperands ? MemoryAccount.value(operandCache[j]) : 0; reserve(bytes); cacheBytes += bytes; }
                             visited[j] = true;
                         }
                         if (accepted[j]) { state.add(operandCache[j], meter); long bytes = state.retainedBytes(); if (bytes > stateBytes) reserve(bytes - stateBytes); else release(stateBytes - bytes); stateBytes = bytes; }

@@ -107,13 +107,13 @@ internal static partial class StatementExecution
         foreach (var key in index.Keys)
             if (key.Opclass is { } pin && (index.Kind != 2 || CatalogOpclass.Resolve(pin.Type, pin.Name) != pin))
                 throw new SqlException(SqlStates.CollationVersionMismatch, "stored operator class unavailable or changed");
-        if (index.HostDependencies is null && !(catalog.BoundEnvironment?.Functions.Count > 0)) return;
-        HostDependencies.Verify(index.HostDependencies, catalog.BoundEnvironment);
+        if (index.HostDependencies is null && catalog.Definitions.Length == 0 && !(catalog.BoundEnvironment?.Functions.Count > 0)) return;
+        HostDependencies.Verify(index.HostDependencies, catalog.BoundEnvironment, catalog);
         var table = catalog.Tables.FirstOrDefault(table => (table.Indexes ?? []).Any(candidate => candidate.Name == index.Name));
         if (table is null) return;
         var resolved = index.Keys.Where(key => key.Expression is not null).Select(key => key.Expression!)
             .Concat(index.Predicate is null ? [] : new[] { index.Predicate })
-            .Select(text => Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(text), catalog), Columns(table))))
+            .Select(text => Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(text), HostDependencies.Restrict(catalog, index.HostDependencies)), Columns(table))))
             .Concat(ExclusionDependencies(table, index)).ToArray();
         HostDependencies.VerifyResolved(index.HostDependencies, resolved);
         foreach (var expression in resolved) ValidateIndexDependencies(expression);

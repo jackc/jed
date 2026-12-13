@@ -25,6 +25,12 @@ internal sealed class SubqueryCell(PreparedRelation source, string mode, OuterFr
     }
     internal IReadOnlyList<int> ReferencedSlots => referencedSlots;
     internal SqlType RowType { get; } = !rowValued && source.Columns.Length == 1 ? source.Columns[0].Type : SqlType.Record(source.Columns.Select((column, index) => new SqlField($"f{index + 1}", column.Type)));
+    internal SqlType ResultType => mode switch
+    {
+        "array" => SqlType.Array(RowType == SqlType.Unknown ? SqlType.Text : RowType),
+        "exists" => SqlType.Boolean,
+        _ => RowType
+    };
     internal SqlValue Value { get; private set; }
     internal List<SqlValue> Values { get; } = [];
     internal OuterFrame[] Dependencies => source.Dependencies ?? [];
@@ -83,10 +89,12 @@ internal sealed class SubqueryCell(PreparedRelation source, string mode, OuterFr
                 var bytes = MemorySize.RowBytes(row); if (!source.MemoryOutput) meter.Memory.Reserve(bytes);
                 heldBytes = Meter.Add(heldBytes, bytes);
             }
+            if (mode == "array") GroupExecution.ValidateArrayInput(RowType, Values, row[0]);
             Values.Add(!rowValued && row.Length == 1 ? row[0] : SqlValue.Composite(new(RowType, row)));
         }
         if (mode == "scalar" && Values.Count > 1) throw new SqlException(SqlStates.CardinalityViolation, "scalar subquery returned more than one row");
-        Value = mode == "exists" ? SqlValue.Boolean(Values.Count > 0) : Values.Count == 0 ? SqlValue.Null(RowType) : Values[0];
+        Value = mode == "array" ? GroupExecution.CollectArray(ResultType, RowType, Values)
+            : mode == "exists" ? SqlValue.Boolean(Values.Count > 0) : Values.Count == 0 ? SqlValue.Null(RowType) : Values[0];
     }
 }
 
@@ -117,7 +125,7 @@ internal static class SubqueryExecution
     {
         static bool Scalar(SqlType type) => type.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Unknown);
         static bool Numeric(SqlType type) => type.IsInteger() || type == SqlType.Decimal;
-        return Scalar(left) && Scalar(right) && (left.Kind == right.Kind || Numeric(left) && Numeric(right) && !(left == SqlType.Decimal && right == SqlType.Decimal));
+        return Scalar(left) && Scalar(right) && (left.Kind == right.Kind || left.IsFloat() && right.IsFloat() || Numeric(left) && Numeric(right) && !(left == SqlType.Decimal && right == SqlType.Decimal));
     }
     internal static Expression Bind(Expression expression, OuterFrame frame, Database database, DatabaseSnapshot snapshot, PendingDatabase? pending,
         Catalog catalog, Meter meter, CancellationToken cancellationToken, QueryScope? scope, List<SubqueryCell> cells)
@@ -130,9 +138,9 @@ internal static class SubqueryExecution
             var rowValued = expression.Text.StartsWith("row:", StringComparison.Ordinal);
             var arity = rowValued ? int.Parse(expression.Text[4..], System.Globalization.CultureInfo.InvariantCulture) : 1;
             if (expression.Op != "exists" && source.Columns.Length != arity) throw Errors.Syntax("subquery column count does not match operand");
-            var mode = expression.Op == "exists" ? "exists" : expression.Op == "subquery_set" ? "set" : "scalar";
+            var mode = expression.Op == "array_subquery" ? "array" : expression.Op == "exists" ? "exists" : expression.Op == "subquery_set" ? "set" : "scalar";
             var cell = new SubqueryCell(source, mode, frame, referenced.ToArray(), meter, rowValued) { AttemptSafe = AttemptSafety.Safe(body) }; cells.Add(cell);
-            return expression with { Op = "initplan", Binding = new(cell.IsCorrelated ? "correlated" : "initplan", mode == "exists" ? SqlType.Boolean : cell.RowType, default, [],
+            return expression with { Op = "initplan", Binding = new(cell.IsCorrelated ? "correlated" : "initplan", cell.ResultType, default, [],
                 Text: expression.Text.StartsWith("query:", StringComparison.Ordinal) ? expression.Text : "", Subquery: cell,
                 Collation: mode != "exists" && !rowValued && source.Columns.Length == 1 ? source.Columns[0].Collation?.Implicit() : null), Query = null };
         }

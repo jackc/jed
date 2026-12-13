@@ -115,6 +115,7 @@ final class ProjectionPlan implements QueryPlan {
     @Override public List<String> names() { return List.copyOf(names); }
     @Override public List<CollationDerivation> collations() { return projections.stream().map(ScalarPlan.Expression::collation).toList(); }
     @Override public List<SqlType> types() { return projections.stream().map(ScalarPlan.Expression::type).toList(); }
+    @Override public List<SqlType> declaredTypes() { return projections.stream().map(ScalarPlan.Expression::declaredType).toList(); }
     void prepareInput(CostMeter meter) { if (!started) { long before = meter.cost(); try { initialize(meter); } finally { metrics.total(before, meter); } } }
     private void initialize(CostMeter meter) {
         started = true; remaining = bound(limit, meter, Long.MAX_VALUE, "2201W"); skip = bound(offset, meter, 0, "2201X");

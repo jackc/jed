@@ -215,9 +215,10 @@ public final class Session {
     private let readPin: DomainReadBundle?
     private var closed = false
     private var scoped = false
+    private var boundRevision: StorageRevision?
     internal init(database: Database, options: SessionOptions, readOnly: Bool) throws {
         self.database = database
-        let environment = database.environment.binding(database.core.routingSnapshot.catalog)
+        let environment = database.environment
         settings = SessionSettings(environment: environment, options: options)
         settings.scratchFileHost = database.scratchFileHost
         readPin = try readOnly ? database.domains.read(main: database) : nil
@@ -408,6 +409,13 @@ public final class Session {
     public func queryPrepared(_ prepared: PreparedStatement, parameters: [SQLValue] = [],
                               cancellation: CancellationToken? = nil) throws -> Rows {
         try checkOpen()
+        let main = transaction?.working.snapshots[DomainNames.main] ?? readPin?.domains.snapshots[DomainNames.main] ?? database.core.routingSnapshot
+        if boundRevision !== main.catalogRevision {
+            settings.environment = HostScope.with(database.environment) {
+                database.environment.binding(main.catalog, types: main.types)
+            }
+            boundRevision = main.catalogRevision
+        }
         let environment = settings.environment
         let rows = try HostScope.with(environment) {
             try queryPreparedScoped(prepared, parameters: parameters, cancellation: cancellation)

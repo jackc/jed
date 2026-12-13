@@ -3,11 +3,15 @@
 internal struct HostFunctionSignature: Sendable {
     let id: UInt64
     let name: SQLText
-    let arguments: [SQLType]
+    var arguments: [SQLType]
     let result: SQLType
     var cost: Int64 = 1
     var nullBehavior: String = "propagates"
     var volatility: String = "volatile"
+    var declared: [SQLText]?
+    var variadic = false
+    var parameterNames: [SQLText?] = []
+    var defaults: [SQLText?] = []
 }
 
 internal struct ResolvedFunction {
@@ -23,6 +27,7 @@ internal struct ResolvedFunction {
     var variadicArray = false
     /// A host operator's call renders as `(l SYMBOL r)` (host-types.md §6).
     var hostOperator = false
+    var arrayOperator = false
     var hostCast = false
     var regex: ResolvedRegexFunction?
     var name: String { metadata.name }
@@ -67,13 +72,30 @@ internal enum FunctionResolver {
         if let specialized = try special(call, resolve: resolve) { return specialized }
         let rows = GeneratedSpec.functions.filter { $0.kind == "function" && $0.name.utf8.elementsEqual(call.name.utf8) }
         try validateNotation(call)
+        if let host = hosts.first(where: { $0.name == call.name && $0.variadic && !$0.arguments.isEmpty }),
+           call.arguments.count >= host.arguments.count {
+            let final = host.arguments.count - 1
+            var packed = call
+            if call.arguments.last?.variadic == true {
+                packed.arguments[packed.arguments.count - 1].variadic = false
+            } else {
+                guard !call.arguments[final...].contains(where: { $0.name != nil }) else {
+                    throw JedError("42883", "variadic parameter requires VARIADIC in named notation")
+                }
+                var array = call.arguments[final].value
+                array.kind = .array(call.arguments[final...].map(\.value))
+                packed.arguments = Array(call.arguments.prefix(final)) + [SQLArgument(value: array)]
+            }
+            let original = try packed.arguments.map { try resolve($0.value, nil) }
+            return try finish(packed, hosts: hosts, rows: rows, original: original, resolve: resolve)
+        }
         let original = try call.arguments.map { try resolve($0.value, nil) }
         return try finish(call, hosts: hosts, rows: rows, original: original, resolve: resolve)
     }
 
     private static func finish(_ call: SQLCall, hosts: [HostFunctionSignature], rows: [FunctionSpecFact],
                                original: [ResolvedExpression], resolve: Resolve) throws -> ResolvedFunction {
-        let hostRows = hosts.filter { $0.name == call.name && $0.arguments.count == original.count }
+        let hostRows = hosts.filter { $0.name == call.name && $0.arguments.count >= original.count }
         var placements: [(FunctionSpecFact, Placement)] = []
         for row in rows {
             if let placed = try place(call, row: row) { placements.append((row, placed)) }
@@ -111,21 +133,47 @@ internal enum FunctionResolver {
             return result
         }
         func hostsMatching(coercing: Bool) -> [Candidate] {
-            guard call.arguments.allSatisfy({ $0.name == nil && !$0.variadic }) else { return [] }
+            guard !call.arguments.contains(where: \.variadic) else { return [] }
             let matched = hostRows.compactMap { host -> Candidate? in
+                var host = host
                 var score = 0
+                if let declared = host.declared {
+                    for index in declared.indices where declared[index].description == "anyelement" {
+                        guard original.indices.contains(index), let type = original[index].type?.type else { return nil }
+                        host.arguments[index] = type
+                        score += 1
+                    }
+                }
+                var source = [Int?](repeating: nil, count: host.arguments.count)
+                for (i, argument) in call.arguments.enumerated() {
+                    let slot: Int
+                    if let name = argument.name {
+                        guard let found = host.parameterNames.firstIndex(of: name) else { return nil }
+                        slot = found
+                    } else { slot = i }
+                    guard source.indices.contains(slot), source[slot] == nil else { return nil }
+                    source[slot] = i
+                }
+                var expressions = [SQLExpression]()
                 for (index, target) in host.arguments.enumerated() {
-                    let syntax = call.arguments[index].value
+                    guard let i = source[index] else {
+                        guard host.defaults.indices.contains(index), let text = host.defaults[index],
+                              let value = try? SQLParser(utf8: text.utf8).parseExpressionOnly() else { return nil }
+                        expressions.append(value)
+                        continue
+                    }
+                    let syntax = call.arguments[i].value
+                    expressions.append(syntax)
                     // An unknown argument (a bare string, NULL or an untyped
                     // parameter) fills any slot (host-types.md §6.2).
-                    if original[index].type == nil || HostCoercion.unknown(syntax, target: target) { continue }
-                    let sourceType = original[index].type!.type
+                    if original[i].type == nil || HostCoercion.unknown(syntax, target: target) { continue }
+                    let sourceType = original[i].type!.type
                     if sourceType == target { continue }
                     guard coercing else { return nil }
                     if case .scalar(let source) = sourceType, case .scalar(let scalarTarget) = target {
                         let literal = numericLiteral(syntax)
                         guard let cost = TypeRules.argumentCoercion(from: source, to: scalarTarget, literal: literal),
-                              literalFits(original[index], target: scalarTarget, literal: literal) else { return nil }
+                              literalFits(original[i], target: scalarTarget, literal: literal) else { return nil }
                         score += cost
                     } else if HostScope.registry?.implicitCast(from: sourceType, to: target) != nil {
                         score += 10
@@ -134,12 +182,14 @@ internal enum FunctionResolver {
                 let fact = FunctionSpecFact(category: "host", name: call.name.description, kind: "function", metadata: [
                     "result": .text(host.result.name), "null": .text(host.nullBehavior), "cost": .integer(host.cost), "volatility": .text(host.volatility)])
                 let families = host.arguments.map { type -> String in if case .scalar(let s) = type { TypeRules.family(s) } else { "host" } }
-                let placed = Placement(syntax: call.arguments.map(\.value), source: original.indices.map { Optional($0) }, families: families)
+                let placed = Placement(syntax: expressions, source: source, families: families)
                 let targets = host.arguments.map { type -> ScalarType? in if case .scalar(let s) = type { s } else { nil } }
                 return Candidate(fact: fact, placement: placed, targets: targets, score: score, host: host)
             }
             return HostCoercion.narrow(matched, syntax: call.arguments.map(\.value), original: original,
-                                       slots: { $0.host!.arguments })
+                                       slots: { candidate in
+                original.indices.map { candidate.host!.arguments[candidate.placement.source.firstIndex(of: $0)!] }
+            })
         }
         let selected: Candidate
         var adoptingParameterContext = false
@@ -173,7 +223,9 @@ internal enum FunctionResolver {
         if let host = selected.host, host.arguments.contains(where: { if case .scalar = $0 { false } else { true } })
             || { if case .scalar = host.result { false } else { true } }() {
             for (index, slot) in host.arguments.enumerated() {
-                arguments.append(try HostCoercion.convert(original[index], syntax: call.arguments[index].value, to: TypeDescriptor(slot), resolve: resolve))
+                let syntax = selected.placement.syntax[index]
+                let value = try selected.placement.source[index].map { original[$0] } ?? resolve(syntax, TypeDescriptor(slot))
+                arguments.append(try HostCoercion.convert(value, syntax: syntax, to: TypeDescriptor(slot), resolve: resolve))
             }
             return ResolvedFunction(metadata: selected.fact, arguments: arguments, resultType: TypeDescriptor(host.result),
                                     evaluationOrder: Array(arguments.indices), constantArguments: arguments.map(isConstant),

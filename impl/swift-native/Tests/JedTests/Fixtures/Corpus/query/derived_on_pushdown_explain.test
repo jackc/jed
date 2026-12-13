@@ -215,7 +215,7 @@ EXPLAIN (VERBOSE) SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k AND b.id = 1
 Hash Join
 left; keys=1; on=(#1 = #4); output=[#0, #3]
 4
-68
+41
 1
 Scan a
 Full scan; touched=2

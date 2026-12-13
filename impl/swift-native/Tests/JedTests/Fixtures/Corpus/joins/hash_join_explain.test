@@ -45,7 +45,7 @@ EXPLAIN SELECT l.id, r.id FROM hx_l l LEFT JOIN hx_r r ON l.k = r.k AND l.v = r.
 Hash Join
 left; keys=2; on:conjuncts=2
 2
-78
+59
 1
 Scan hx_l
 Full scan; touched=3

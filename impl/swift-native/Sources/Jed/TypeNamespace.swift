@@ -2,6 +2,7 @@
 /// one shared namespace. Subscripting reads the composite types, which most
 /// callers want; enum and domain types are separate maps.
 internal struct TypeNamespace: Sendable, ExpressibleByDictionaryLiteral {
+    var rows: [SQLText: [TypeField]] = [:]
     var composites: [SQLText: CompositeType]
     var enums: [SQLText: EnumType] = [:]
     var domains: [SQLText: DomainType] = [:]

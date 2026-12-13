@@ -4,6 +4,14 @@ internal static partial class Estimate
 {
     internal static long Add(long a, long b) => a > long.MaxValue - b ? long.MaxValue : a + b;
     internal static long Multiply(long a, long b) => b != 0 && a > long.MaxValue / b ? long.MaxValue : a * b;
+    // estimator.md §8.3: pass the first row of the requested key run
+    // through the usual filtered prefix estimate. A missing run exhausts the scan.
+    internal static long DistinctPull(long rows, long survivors, long groups, long needed, bool filtered)
+    {
+        if (needed == 0) return 0;
+        if (needed > groups) return rows;
+        return LimitPull(rows, survivors, Add(1, Scale(needed - 1, survivors, groups)), filtered);
+    }
     // estimator.md §8.3: the rows a stream pulls to emit T of S survivors spread over N rows.
     internal static long LimitPull(long rows, long survivors, long needed, bool filtered)
     {

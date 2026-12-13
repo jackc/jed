@@ -50,14 +50,14 @@ internal static partial class StatementExecution
             {
                 var expression = key.Expression is { } text ? StoredExpression(text) : new Expression("name", table.Columns[key.Column].Name, []);
                 ValidateStoredExpression(expression, immutable: true);
-                var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(expression, pending.Catalog, meter.Temporal), Columns(table)));
+                var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(expression, HostDependencies.Restrict(pending.Catalog, index.HostDependencies), meter.Temporal), Columns(table)));
                 ValidateIndexDependencies(resolved); PinExpressionCollations(pending, resolved, meter); dependencies.Add(resolved);
                 if (index.Kind == 0) Keyable(resolved.Type); else if (index.Kind == 1) GinIndex.ValidateType(resolved.Type); else GistBounds.ValidateType(resolved.Type);
             }
             if (index.Predicate is { } predicate)
             {
                 var expression = StoredExpression(predicate); ValidateStoredExpression(expression, immutable: true);
-                var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(expression, pending.Catalog, meter.Temporal), Columns(table)));
+                var resolved = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(expression, HostDependencies.Restrict(pending.Catalog, index.HostDependencies), meter.Temporal), Columns(table)));
                 if (!resolved.Type.IsBooleanContext()) throw Errors.Type("index predicate requires boolean");
                 ValidateIndexDependencies(resolved); PinExpressionCollations(pending, resolved, meter); dependencies.Add(resolved);
             }

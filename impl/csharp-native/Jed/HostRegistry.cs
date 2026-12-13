@@ -11,16 +11,19 @@ internal sealed class HostRegistry
     internal IReadOnlyList<HostCast> Casts { get; }
     internal IReadOnlyList<HostOperator> Operators { get; }
     private readonly Dictionary<string, HostType> byName;
-    internal HostRegistry(IEnumerable<HostType> types, IEnumerable<HostCast> casts, IEnumerable<HostOperator> operators)
+    internal HostRegistry(IEnumerable<HostType> types, IEnumerable<HostCast> casts, IEnumerable<HostOperator> operators, bool overlay = false)
     {
         Types = types.ToArray(); Casts = casts.ToArray(); Operators = operators.ToArray();
         byName = Types.ToDictionary(type => type.Name, StringComparer.Ordinal);
-        foreach (var type in Types) type.Registry = this;
+        Overlay = overlay;
+        if (!overlay) foreach (var type in Types) type.Registry = this;
     }
     /// <summary>The registry reaching a pair through either side's host type.</summary>
     // The registry of the statement running on this flow (casts between two built-in types, §5.2).
     internal static readonly AsyncLocal<HostRegistry?> Current = new();
-    internal static HostRegistry For(SqlType source, SqlType target) => source.Host?.Registry ?? target.Host?.Registry ?? Current.Value ?? Empty;
+    internal bool Overlay { get; }
+    internal static HostRegistry For(SqlType source, SqlType target) => Current.Value is { Overlay: true } current ? current
+        : source.Host?.Registry ?? target.Host?.Registry ?? Current.Value ?? Empty;
     internal static HostCast? Find(SqlType source, SqlType target, HostCastContext context) => For(source, target).Cast(source, target, context);
     internal bool IsEmpty => Types.Count == 0 && Casts.Count == 0 && Operators.Count == 0;
     internal HostType? Find(string name) => byName.GetValueOrDefault(name);

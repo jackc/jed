@@ -7,6 +7,12 @@
 #
 #   env = JedNative::HostExt::Layouts.register(env)
 
+require_relative 'layout_codecs'
+require_relative 'layout_functions'
+require_relative 'layout_signatures'
+require_relative 'layout_windows'
+require_relative 'layout_sets'
+
 module JedNative
   module HostExt
     module Layouts
@@ -161,6 +167,7 @@ module JedNative
           value.is_a?(Hash) || value.is_a?(Array) ? value.length : 0
         end)
         add.call("path_size", ["jsonpath"], "i64", ->(a) { a.to_s.bytesize })
+        scalar_overloads(add)
         fs
       end
 
@@ -260,7 +267,33 @@ module JedNative
         cost = 1
         volatility = 'immutable'
         result = 'text'
+        strict = true
         kernel = case name.delete_prefix("#{COMPONENT_ID}.")
+                 when "describe"
+                   strict = false
+                   if args.size == 1
+                     type = slot[:table] ? 'record' : args.first
+                     description = if slot[:enum]
+                                     "#{type}{#{slot[:enum].join(',')}}"
+                                   elsif slot[:component]
+                                     "#{type}@#{slot[:component]}"
+                                   elsif slot[:fields].is_a?(Array)
+                                     "#{type}(#{slot[:fields].map { |f| "#{f[:name]} #{f[:type]}" }.join(', ')})"
+                                   elsif type.end_with?('[]')
+                                     "#{type}<#{type.delete_suffix('[]')}>"
+                                   else
+                                     type
+                                   end
+                     ->(_) { description }
+                   end
+                 when "later"
+                   result = args.first
+                   ->(a, b) { Types.compare(a, b).positive? ? a : b } if args.size == 2 && args.uniq.size == 1 && slot[:enum] == %w[sad ok happy]
+                 when "prefix_all"
+                   ->(p, xs) { p + xs.to_s } if args == %w[text text[]]
+                 when "versioned"
+                   result = 'i64'
+                   ->(v) { v } if args == ['i64']
                  when "label_of"
                    ->(v) { "label:#{v}" } if slot && slot[:enum] == %w[sad ok happy] && args.size == 1
                  when "pair_text"
@@ -279,27 +312,23 @@ module JedNative
                    cost = 3
                    ->(v) { v } if args == ['text']
                  end
-        unless kernel && resolved[:result] == result && definition[:returns].zero? && definition[:params].none? { |p| p[:variadic] }
+        unless kernel && resolved[:result] == result && definition[:returns].zero? && (!definition[:params].last&.dig(:variadic) || args.last.end_with?('[]'))
           raise Error.new('22023', "signature does not match kernel #{name}")
         end
-        facts = { 'cost' => cost, 'volatility' => volatility, 'strict' => true, 'traps' => false }
+        facts = { 'cost' => cost, 'volatility' => volatility, 'strict' => strict, 'traps' => false }
         definition.fetch(:options, {}).each do |key, value|
           raise Error.new('22023', "option #{key} does not match kernel") unless value == facts[key]
         end
         raise Error.new('XX002', 'kernel version changed') unless definition[:version].zero?
+        args = args.each_with_index.map { |t, i| signature[i][:table] ? 'record' : t }
         InternalFunction.new(definition[:name], definition: definition, args: args, returns: result, component_id: name,
-                             volatility: volatility.to_sym, cost: cost, cross_core: true, &kernel)
+                             volatility: volatility.to_sym, cost: cost, strict: strict, cross_core: true, &kernel)
       end
 
       def register(env)
-        kernels = %w[label_of pair_text twice int_sum echo].to_h { |name| ["#{COMPONENT_ID}.#{name}", method(:bind_kernel)] }
+        kernels = %w[label_of pair_text twice int_sum echo later describe prefix_all versioned].to_h { |name| ["#{COMPONENT_ID}.#{name}", method(:bind_kernel)] }
         env = env.with(host: env.host.with(kernels: env.host.kernels.merge(kernels)))
-        env = env.register_type(JedNative::HostType.new(
-          "tod", COMPONENT_ID, layout: "int64", stored_range: 0..TimeValue::DAY,
-          input: ->(text) { TimeValue.parse(text).micros }, output: ->(v) { TimeValue.new(v).to_s },
-          typmod: { in: ->(m) { one_modifier(m, 0, 6, "time precision must be between 0 and 6") },
-                    out: ->(t) { paren_typmod_out(t) }, apply: ->(v, precision, _) { TimeValue.round(v, precision) } }
-        ))
+        env = register_sets(register_windows(register_widths(register_codecs(env))))
         [%w[ord16 int16], %w[ord32 int32], %w[ord64 int64], %w[band64 int64]].each do |name, cls|
           env = env.register_type(JedNative::HostType.new(name, COMPONENT_ID, layout: cls,
                                                           input: ->(t) { ord_input(t) }, output: ->(v) { ord_output(v) }))
@@ -373,7 +402,11 @@ module JedNative
                                       volatility: :immutable, cross_core: true, component_id: component_of(f.name, f.args))
         end
         aggregates.each { |aggregate| env = env.register_aggregate(aggregate) }
-        env
+        env = register_signatures(register_kernel_aggregates(register_context_functions(env)))
+        env.register_function(name: 'ord_sum', args: %w[ord64 ord64], returns: 'ord64',
+                              component_id: COMPONENT_ID, cross_core: true, volatility: :immutable) do |a, b|
+          HostValue.int('ord64', a.int + b.int)
+        end
       end
     end
   end

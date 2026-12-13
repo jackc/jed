@@ -5,6 +5,18 @@ internal struct SystemRelationPlan {
         case tables = "jed_tables", columns = "jed_columns", indexes = "jed_indexes"
         case constraints = "jed_constraints", statistics = "jed_statistics", sequences = "jed_sequences"
         case types = "jed_types", fields = "jed_type_fields", views = "jed_views", matviews = "jed_matviews"
+        case functions = "jed_functions", operators = "jed_operators"
+        case aggregates = "jed_aggregates", casts = "jed_casts"
+
+        var definitionGroup: UInt8? {
+            switch self {
+            case .functions: 11
+            case .operators: 12
+            case .aggregates: 13
+            case .casts: 14
+            default: nil
+            }
+        }
     }
     let kind: Kind
     let snapshot: DomainSnapshot
@@ -41,6 +53,12 @@ internal struct SystemRelationPlan {
         case .sequences: definition = [("name", text), ("start_value", i64), ("min_value", i64), ("max_value", i64),
             ("increment_by", i64), ("cycle", bool), ("cache_size", i64), ("last_value", i64),
             ("owned_by_table", text), ("owned_by_column", text)]
+        case .functions: definition = ["name", "arguments", "result", "kernel", "definition"].map { ($0, text) }
+        case .operators: definition = ["name", "left_type", "right_type", "function", "commutator", "negator",
+            "restrict", "definition"].map { ($0, text) }
+        case .aggregates: definition = ["name", "arguments", "transition_function", "state_type", "final_function",
+            "initial_condition", "kernel", "definition"].map { ($0, text) }
+        case .casts: definition = ["source", "target", "function", "context", "definition"].map { ($0, text) }
         case .types: definition = [("name", text), ("kind", text)]
         case .fields: definition = [("type_name", text), ("name", text), ("ordinal", i32), ("type", text), ("not_null", bool)]
         case .views: definition = [("name", text), ("definition", text), ("columns", .array(text)), ("check_option", text),
@@ -152,8 +170,14 @@ internal struct SystemRelationPlan {
                     .integer(sequence.increment), .boolean(sequence.cycle), .integer(sequence.cache), sequence.called ? .integer(sequence.last) : .null,
                     optional(owner?.table), optional(column)])
             }
+        case .functions, .operators, .aggregates, .casts:
+            guard sourceDomain == DomainNames.main else { return }
+            for entry in catalog.definitions where entry.group == kind.definitionGroup { try row(entry.displayRow) }
         case .types:
-            for type in catalog.composites.sorted(by: { $0.name < $1.name }) { try row([.text(type.name), Self.text("composite")]) }
+            var names = catalog.composites.map { ($0.name, "composite") }
+            names += catalog.enums.map { ($0.name, "enum") }
+            names += catalog.domains.map { ($0.name, "domain") }
+            for (name, kind) in names.sorted(by: { $0.0 < $1.0 }) { try row([.text(name), Self.text(kind)]) }
         case .fields:
             for type in catalog.composites.sorted(by: { $0.name < $1.name }) {
                 for (index, field) in type.fields.enumerated() {

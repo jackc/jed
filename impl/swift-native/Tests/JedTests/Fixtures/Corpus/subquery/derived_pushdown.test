@@ -8,7 +8,7 @@
 # body with LIMIT or a window function is never pushed into: the answer would change. Grouped bodies
 # and set operations are covered in depth by subquery/grouped_setop_pushdown.test. The rows are PostgreSQL's; the `# cost:` pins are jed's cross-core
 # contract. All units weigh 1.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_star, query.column_alias, query.table_alias, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.qualified_column, query.join_inner, query.join_left, query.cross_join, query.limit, query.distinct, query.aggregates, query.group_by, query.window, query.window_ranking, query.union, query.values, query.cte, query.lateral, query.set_returning, query.derived_table, query.join_pushdown, query.hash_join, query.index_nested_loop, query.where_pushdown, query.derived_pushdown, query.on_pushdown, query.is_null, expr.arithmetic, null.three_valued, types.i32, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_star, query.column_alias, query.table_alias, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.qualified_column, query.join_inner, query.join_left, query.join_right, query.whole_row, query.cross_join, query.limit, query.distinct, query.aggregates, query.group_by, query.window, query.window_ranking, query.union, query.values, query.cte, query.lateral, query.set_returning, query.derived_table, query.join_pushdown, query.hash_join, query.index_nested_loop, query.where_pushdown, query.derived_pushdown, query.on_pushdown, query.is_null, expr.arithmetic, null.three_valued, types.i32, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32)
@@ -237,8 +237,8 @@ NULL
 3
 30
 
-# A LATERAL derived table is re-produced per left row; its conjunct stays after the join.
-# cost: 104
+# A LATERAL derived table is re-produced per left row. Each invocation uses the pushed id bound.
+# cost: 52
 query II nosort
 SELECT u.id, l.id FROM u, LATERAL (SELECT t.id FROM t WHERE t.k = u.id) l WHERE l.id > 8 ORDER BY u.id, l.id
 ----
@@ -248,6 +248,72 @@ SELECT u.id, l.id FROM u, LATERAL (SELECT t.id FROM t WHERE t.k = u.id) l WHERE 
 11
 3
 9
+
+# Both prefix relations are in scope when the body is planned again. Only id is a local output.
+# cost: 62
+query III nosort
+SELECT a.id, b.id, d.id FROM u a CROSS JOIN u b CROSS JOIN LATERAL
+  (SELECT id FROM t WHERE k = a.id AND v > b.w) d WHERE d.id = 4 ORDER BY a.id, b.id
+----
+1
+1
+4
+1
+3
+4
+
+# LEFT JOIN can push a predicate on the right side from ON, preserving unmatched left rows.
+# cost: 21
+query II nosort
+SELECT u.id, d.id FROM u LEFT JOIN LATERAL (SELECT id FROM t WHERE k = u.id) d ON d.id = 5 ORDER BY u.id
+----
+1
+NULL
+2
+5
+3
+NULL
+
+# The same predicate in WHERE must run after NULL extension.
+# cost: 102
+query II nosort
+SELECT u.id, d.id FROM u LEFT JOIN LATERAL (SELECT id FROM t WHERE k = u.id) d ON true WHERE d.id = 5 ORDER BY u.id
+----
+2
+5
+
+# LIMIT applies per left row before the outer filter, so the second matching id is excluded.
+# cost: 25
+query II nosort
+SELECT u.id, d.id FROM u CROSS JOIN LATERAL (SELECT id FROM t WHERE k = u.id ORDER BY id LIMIT 1) d WHERE d.id = 5
+----
+
+# Pushing into a correlated UNION ALL must supply the prefix to each arm.
+# cost: 26
+query II nosort
+SELECT u.id, d.id FROM u CROSS JOIN LATERAL
+  (SELECT id FROM t WHERE k = u.id UNION ALL SELECT id FROM t WHERE id = u.id) d
+WHERE d.id = 2 ORDER BY u.id
+----
+2
+2
+2
+2
+
+# A later RIGHT JOIN cannot make the earlier whole-row reference to l nullable at the
+# point where d sees it. l has no declared NOT NULL column and needs no presence test.
+# cost: 23
+query II nosort
+SELECT r.id, d.id FROM (VALUES (1), (2)) AS l(x)
+JOIN LATERAL (SELECT t.id, l AS p FROM t WHERE t.k = l.x) AS d ON d.id = 1
+RIGHT JOIN u r ON r.id = d.id ORDER BY r.id
+----
+1
+1
+2
+NULL
+3
+NULL
 
 # Moving the conjunct can skip a body expression error: only t(5)'s row is projected, so the
 # division by zero at id = 3 is never evaluated (PostgreSQL pushes the qual the same way).

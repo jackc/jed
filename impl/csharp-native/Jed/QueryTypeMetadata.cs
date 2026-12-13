@@ -44,17 +44,20 @@ internal static partial class StatementExecution
         }
         TypeSpec? ExpressionType(Expression expression, TypeColumn[] columns)
         {
-            if (expression.Op == "cast") return (expression.Type ?? catalog.ParseType(expression.Text)) with { Domain = null, Plan = null };
+            static TypeSpec? Base(TypeSpec? spec) => spec is null ? null : spec with { Domain = null, Plan = null };
+            if (expression.Op == "array_subquery" && expression.Query is { } body && Base(Nested(body).FirstOrDefault()?.Type) is { } input)
+                return input with { Type = SqlType.Array(input.Type) };
+            if (expression.Op == "cast") return (expression.Type ?? catalog.ParseType(expression.Text)) with { Plan = null };
             // array.md §13: a subscript keeps the array's typmod; ARRAY[…] has the one every element has.
             if (expression.Op == "subscript")
             {
-                var source = ExpressionType(expression.Args[0], columns);
+                var source = Base(ExpressionType(expression.Args[0], columns));
                 if (source is null || source.Type.Kind != SqlKind.Array) return null;
                 return expression.Args.Skip(1).Any(item => item.Op == "slice") ? source : source with { Type = source.Type.Element! };
             }
             if (expression.Op == "array" && expression.Args.Length != 0)
             {
-                var element = Common(expression.Args.Select(item => ExpressionType(item, columns)));
+                var element = Common(expression.Args.Select(item => Base(ExpressionType(item, columns))));
                 if (element is null) return null;
                 return element.Type.Kind == SqlKind.Array ? element : element with { Type = SqlType.Array(element.Type) };
             }
@@ -64,18 +67,18 @@ internal static partial class StatementExecution
                 var matches = columns.Where(column => column.Name == name && (label is null || column.Qualifier == label)).ToArray();
                 return matches.Length == 1 ? matches[0].Type : null;
             }
-            if (expression.Op == "collate") return ExpressionType(expression.Args[0], columns);
-            if (expression.Op == "case") return Common(expression.Args.Where((_, index) => index % 2 == 1 || index == expression.Args.Length - 1).Select(item => ExpressionType(item, columns)));
+            if (expression.Op == "collate") return Base(ExpressionType(expression.Args[0], columns));
+            if (expression.Op == "case") return Common(expression.Args.Where((_, index) => index % 2 == 1 || index == expression.Args.Length - 1).Select(item => Base(ExpressionType(item, columns))));
             if (expression.Op == "call" && expression.Text is "coalesce" or "greatest" or "least")
-                return Common(expression.Args.Select(item => ExpressionType(item, columns)));
+                return Common(expression.Args.Select(item => Base(ExpressionType(item, columns))));
             if (expression.Op == "call" && expression.Text == "nullif")
             {
                 var first = ExpressionType(expression.Args[0], columns); var second = ExpressionType(expression.Args[1], columns);
-                return first?.Type.IsInteger() == true && second?.Type == SqlType.Decimal ? null : first;
+                return first?.Type.IsInteger() == true && second?.Type == SqlType.Decimal ? null : Base(first);
             }
-            if (expression.Op == "subquery" && expression.Query is { } scalar) return Nested(scalar).FirstOrDefault()?.Type;
+            if (expression.Op == "subquery" && expression.Query is { } scalar) return Base(Nested(scalar).FirstOrDefault()?.Type);
             if (expression.Op == "field" && ExpressionType(expression.Args[0], columns)?.Type.Fields.FirstOrDefault(field => field.Name == expression.Text) is { } field)
-                return field.Spec;
+                return field.Spec with { Domain = field.Domain };
             return null;
         }
         TypeColumn[] Source(RelationSyntax? relation)
@@ -88,7 +91,7 @@ internal static partial class StatementExecution
                     var local = DatabaseDomains.Name(named.Name).Local;
                     var home = catalog.Scope?.Resolve(named.Name).Catalog ?? catalog;
                     if (home.Tables.FirstOrDefault(table => table.Name == local) is { } table)
-                        return Alias(table.Columns.Select(column => new TypeColumn(column.Name, null, column.Type with { Domain = null, Plan = null })).ToArray(), named.Alias ?? local, named.ColumnAliases);
+                        return Alias(table.Columns.Select(column => new TypeColumn(column.Name, null, column.Type with { Plan = null })).ToArray(), named.Alias ?? local, named.ColumnAliases);
                     if ((home.Views ?? []).FirstOrDefault(view => view.Name == local && !view.Materialized) is { } view)
                     {
                         var columns = QueryTypeColumns(ViewQuery(view), home, depth: depth + 1);
@@ -113,6 +116,8 @@ internal static partial class StatementExecution
                 case ValuesRelation values:
                     return values.Values.Length == 0 ? [] : values.Values[0].Select((_, index) => new TypeColumn($"column{index + 1}", null,
                         Common(values.Values.Select(row => index < row.Length ? ExpressionType(row[index], []) : null)))).ToArray();
+                case FunctionRelation { Function.Json.Table: { } tableSpec } function:
+                    return Alias(tableSpec.Outputs().Select(column => new TypeColumn(column.Name, null, catalog.ParseType(column.Spec.Returning!))).ToArray(), function.Alias, function.ColumnAliases);
                 case FunctionRelation { Definitions: { } definitions } function:
                     return definitions.Select(column => new TypeColumn(column.Name, function.Alias, catalog.ParseType(column.TypeName))).ToArray();
                 case SetRelation set:
@@ -140,7 +145,7 @@ internal static partial class StatementExecution
             }
             if (expression.Op == "field_star" && ExpressionType(expression.Args[0], input)?.Type.Fields is { } fields)
             {
-                result.AddRange(fields.Select(field => new TypeColumn(field.Name, null, field.Spec)));
+                result.AddRange(fields.Select(field => new TypeColumn(field.Name, null, field.Spec with { Domain = field.Domain })));
                 continue;
             }
             var type = ExpressionType(expression, input);

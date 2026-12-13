@@ -48,6 +48,7 @@ final class GroupedWindow {
                 public List<ScalarPlan.Binding> bindings() { return bindings; }
                 public List<String> names() { return source.names(); }
                 public List<SqlType> types() { return source.types(); }
+                public List<SqlType> declaredTypes() { return source.declaredTypes(); }
                 public List<FunctionalKey> functionalKeys() { return source instanceof RelationPlan relation ? relation.functionalKeys() : List.of(); }
                 public void touch(boolean[] mask) { }
                 public Row next(CostMeter meter) { throw new IllegalStateException("validation shape cannot execute"); }

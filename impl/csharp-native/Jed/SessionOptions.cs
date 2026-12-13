@@ -5,6 +5,7 @@ public sealed record SessionOptions
 {
     public TablePrivileges DefaultPrivileges { get; init; } = TablePrivileges.All;
     public bool AllowDdl { get; init; } = true;
+    public bool AllowHostKernels { get; init; } = true;
     public bool? AllowTempDdl { get; init; }
     public long MaxQueryMemoryBytes { get; init; }
     public long LifetimeMaxCost { get; init; }
@@ -28,6 +29,7 @@ internal sealed class TemporalContext(Func<long> clock, string zone, TimeZoneDat
 {
     private readonly ClockState clocks = clocks ?? new(new TxClock());
     internal DatabaseEnvironment? Environment { get; } = environment;
+    internal HashSet<string>? DefinitionUses { get; set; }
     internal UnicodeData? Unicode { get; } = unicode;
     internal TimeZoneData? Data => data;
     internal bool UsesSessionZone { get; private set; }

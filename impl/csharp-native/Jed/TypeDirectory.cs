@@ -67,7 +67,11 @@ internal sealed class TypeDirectory
     private void CollectDependencies(CatalogHostDependency[]? dependencies)
     {
         foreach (var dependency in dependencies ?? [])
-            foreach (var type in dependency.Arguments.Append(dependency.Result)) if (type != SqlType.Unknown) Add(type, -1);
+            for (var i = 0; i <= dependency.Arguments.Length; i++)
+            {
+                var type = i == dependency.Arguments.Length ? dependency.Result : dependency.Arguments[i];
+                if (dependency.Spellings?[i] is null && type != SqlType.Unknown) Add(type, -1);
+            }
     }
     private void Collect(TypeSpec spec, byte intervalFields)
     {

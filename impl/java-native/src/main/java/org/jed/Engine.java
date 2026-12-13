@@ -239,7 +239,8 @@ final class Engine {
     QueryPlan prepare(SqlParser.Statement statement, SqlValue[] args, CostMeter meter, int parameterCount) {
         try (var tracking = org.jed.storage.PendingBytes.tracking(session.maxQueryMemoryBytes() != 0)) {
             Environment prior = HostTypes.CURRENT.get(); HostTypes.CURRENT.set(meter.environment());
-            try { return prepareTracked(statement, args, meter, parameterCount); } finally { HostTypes.CURRENT.set(prior); }
+            CostMeter outer = SqlAggregates.CURRENT.get(); SqlAggregates.CURRENT.set(meter);
+            try { return prepareTracked(statement, args, meter, parameterCount); } finally { HostTypes.CURRENT.set(prior); SqlAggregates.CURRENT.set(outer); }
         }
     }
     private QueryPlan prepareTracked(SqlParser.Statement statement, SqlValue[] args, CostMeter meter, int parameterCount) {
@@ -259,12 +260,13 @@ final class Engine {
             pin = writes ? null : explicit ? database.pin(session, working) : database.pinSnapshot(session);
             Snapshot snapshot = pin == null ? explicit ? working : database.snapshot(session) : pin.snapshot();
             meter.pendingBytes(PendingMemory.bytes(snapshot));
+            meter.routines = snapshot.routines();
             ViewLimits.check(statement, snapshot.views());
             ParameterBindings.bind(statement, snapshot, args, parameterCount, meter);
             environment = new QueryEnvironment((query, scope) -> read(query, snapshot, args, scope), args, meter);
             environment.readRoot = snapshot;
             environment.namedTypes(snapshot.types());
-            meter.routines = snapshot.routines();
+            if (!meter.routines.isEmpty()) HostCasts.registry(environment.resolver());
             meter.collations(snapshot.collations());
             environment.sequences(new Sequences(snapshot, sequenceHistory));
             session.privileges().check(statement, snapshot, environment);
@@ -432,6 +434,11 @@ final class Engine {
                 changed = Reindex.run(command, snapshot, environment, storageDatabase(), session.workMem());
             }
             else if (statement instanceof SqlParser.AlterTable alter) changed = alter(alter, snapshot, args, environment);
+            else if (statement instanceof SqlParser.CreateOperator || statement instanceof SqlParser.DropOperators
+                    || statement instanceof SqlParser.CreateCast || statement instanceof SqlParser.DropCast)
+                changed = SqlBindings.apply(statement, snapshot, environment, this);
+            else if (statement instanceof SqlParser.CreateAggregate create) changed = SqlAggregates.create(create, snapshot, environment);
+            else if (statement instanceof SqlParser.DropAggregate drop) changed = SqlAggregates.drop(drop, snapshot, environment, this);
             else if (statement instanceof SqlParser.CreateFunction create) changed = SqlFunctions.create(create, snapshot, environment);
             else if (statement instanceof SqlParser.DropFunction drop) changed = SqlFunctions.drop(drop, snapshot, environment, this);
             else if (statement instanceof SqlParser.RenameFunction rename) changed = SqlFunctions.rename(rename, snapshot, environment);
@@ -848,7 +855,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             for (int i = 0; i < query.types().size(); i++) {
                 String column = i < command.columnNames().size() ? command.columnNames().get(i) : query.names().get(i);
                 if (columns.stream().anyMatch(c -> c.name().equals(column))) throw new SqlException("42701", "duplicate column: " + column);
-                SqlType type = query.types().get(i);
+                SqlType type = query.declaredTypes().get(i);
                 if (type == SqlType.UNKNOWN) type = SqlType.TEXT;
                 String collation = "C";
                 if (CollationDerivation.collatable(type)) {
@@ -1273,6 +1280,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             var rebound = new ArrayList<Check>();
             var checkResolver = environment.resolver(table.bindings(null), new ScalarPlan.Frame());
             for (Check check : table.checks()) {
+                checkResolver.pinned(check.hostDependencies());
                 checkResolver.resolve(check.expression(), SqlType.BOOLEAN);
                 rebound.add(new Check(check.name(), check.expression(), HostDependencies.collect(check.expression(), checkResolver, false)));
             }
@@ -1521,7 +1529,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         SqlParser stored = new SqlParser(command.definition()); SqlParser.Statement bodySyntax = stored.parseStatement();
         List<ViewColumn> columns = new ArrayList<>(); List<SqlType> types;
         try (QueryPlan body = read(bodySyntax, snapshot, new SqlValue[0], scope)) {
-            types = List.copyOf(body.types());
+            types = List.copyOf(body.declaredTypes());
             int flags = viewFlags(command.options());
             if (command.checkOption() != 0 && (flags & 12) != 0) throw new SqlException("22023", "check option specified more than once");
             int checkOption = command.checkOption() != 0 ? command.checkOption() : (flags & 4) != 0 ? 1 : (flags & 8) != 0 ? 2 : 0;
@@ -1542,10 +1550,10 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 if (previous == null || previous.materialized()) throw new SqlException("42809", "relation is not a view: " + name);
                 if (columns.size() < previous.columns().size()) throw new SqlException("42P16", "cannot drop view columns");
                 List<SqlType> previousTypes = null; List<CollationDerivation> previousCollations = null;
-                try (QueryPlan old = read(previous.query(), snapshot, new SqlValue[0], environment.viewScope(name))) { previousTypes = List.copyOf(old.types()); previousCollations = List.copyOf(old.collations()); }
+                try (QueryPlan old = read(previous.query(), snapshot, new SqlValue[0], environment.viewScope(name))) { previousTypes = List.copyOf(old.declaredTypes()); previousCollations = List.copyOf(old.collations()); }
                 catch (SqlException ignored) { /* A broken definition can be repaired. */ }
                 for (int i = 0; i < previous.columns().size(); i++) {
-                    if (!columns.get(i).name().equals(previous.columns().get(i).name()) || previousTypes != null && !types.get(i).equals(previousTypes.get(i))) throw new SqlException("42P16", "cannot change existing view columns");
+                    if (!columns.get(i).name().equals(previous.columns().get(i).name()) || previousTypes != null && !types.get(i).declared().equals(previousTypes.get(i).declared())) throw new SqlException("42P16", "cannot change existing view columns");
                     if (previousCollations != null && CollationDerivation.collatable(types.get(i))) {
                         CollationDerivation before = previousCollations.get(i), after = body.collations().get(i);
                         String a = before.conflict() ? null : before.name() == null ? CollationCompatibility.defaultName(snapshot) : before.name();
@@ -2376,7 +2384,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             QueryPlan source = read(tail.query(), snapshot, args, environment);
             try {
                 List<ScalarPlan.Binding> bindings = new ArrayList<>();
-                for (int c = 0; c < source.types().size(); c++) bindings.add(new ScalarPlan.Binding(List.of(), source.names().get(c), source.types().get(c), false, false, source.collations().get(c).asColumn()));
+                for (int c = 0; c < source.types().size(); c++) bindings.add(new ScalarPlan.Binding(List.of(), source.names().get(c), source.declaredTypes().get(c), false, false, source.collations().get(c).asColumn()));
                 SqlParser.Select wrapper = new SqlParser.Select(List.of(new SqlParser.Item(new SqlParser.Star(List.of()), null)), null, tail.order(), tail.limit(), tail.offset(), false);
                 return environment.wrap(new ProjectionPlan(wrapper, source, bindings, environment, database.scratchDirectory(), session.workMem(), false));
             } catch (RuntimeException | Error failure) { source.close(); throw failure; }
@@ -2441,6 +2449,17 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             public PlanNode actualPlan(boolean verbose) { PlanNode node = explain(verbose); PlanNode leaf = new PlanNode("Values", "rows=" + rows.size(), rows.size(), actual, List.of(), "buffered"); return wrapperNeeded ? new PlanNode(node.label(), node.detail(), node.rows(), actual, List.of(leaf), node.lane()) : leaf; }
             public List<String> names() { return List.copyOf(names); }
             public List<SqlType> types() { return List.copyOf(types); }
+            public List<SqlType> declaredTypes() {
+                var declared = new ArrayList<>(types);
+                for (int i = 0; i < width; i++) {
+                    SqlType first = rows.getFirst().get(i).declaredType();
+                    if (!first.hasDomain()) continue;
+                    boolean same = true;
+                    for (var row : rows) if (!row.get(i).declaredType().declared().equals(first.declared())) { same = false; break; }
+                    if (same) declared.set(i, first);
+                }
+                return List.copyOf(declared);
+            }
             public List<CollationDerivation> collations() { return List.copyOf(collations); }
             public PlanNode explain(boolean verbose) {
                 long work = rows.size(); for (List<SqlParser.Expr> row : values.rows()) for (SqlParser.Expr cell : row) work = PlanEstimate.add(work, PlanEstimate.operations(cell));
@@ -2462,7 +2481,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         };
         if (!wrapperNeeded) return relation;
         List<ScalarPlan.Binding> bindings = new ArrayList<>();
-        for (int c = 0; c < width; c++) bindings.add(new ScalarPlan.Binding(List.of("*VALUES*"), names.get(c), types.get(c), false, false, collations.get(c).asColumn()));
+        for (int c = 0; c < width; c++) bindings.add(new ScalarPlan.Binding(List.of("*VALUES*"), names.get(c), relation.declaredTypes().get(c), false, false, collations.get(c).asColumn()));
         SqlParser.Select wrapper = new SqlParser.Select(List.of(new SqlParser.Item(new SqlParser.Star(List.of()), null)), null, values.order(), values.limit(), values.offset(), false);
         return new ProjectionPlan(wrapper, relation, bindings, environment, database.scratchDirectory(), session.workMem());
     }
@@ -2649,7 +2668,15 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         return new QueryPlan() {
             public List<String> names() { return plan.names(); }
             public List<SqlType> types() { return plan.types(); }
-            public Row next(CostMeter meter) { pin.check(); return plan.next(meter); }
+            public List<SqlType> declaredTypes() { return plan.declaredTypes(); }
+            public Row next(CostMeter meter) {
+                pin.check();
+                // Derived relations are replanned lazily, under this statement's catalog.
+                var previous = HostTypes.CURRENT.get(); var outer = SqlAggregates.CURRENT.get();
+                HostTypes.CURRENT.set(meter.environment()); SqlAggregates.CURRENT.set(meter);
+                try { return plan.next(meter); }
+                finally { HostTypes.CURRENT.set(previous); SqlAggregates.CURRENT.set(outer); }
+            }
             public void close() { try { plan.close(); } finally { try { environment.close(); } finally { pin.close(); } } }
         };
     }

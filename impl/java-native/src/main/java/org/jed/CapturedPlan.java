@@ -11,6 +11,7 @@ final class CapturedPlan implements QueryPlan {
     }
     public List<String> names() { return result.names(); }
     public List<SqlType> types() { return result.types(); }
+    public List<SqlType> declaredTypes() { return result.declaredTypes(); }
     public List<CollationDerivation> collations() { return result.collations(); }
     public long affectedRows() { return result.affectedRows(); }
     public void requireAnalyze() {}

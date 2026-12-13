@@ -4,6 +4,25 @@ internal static class HostFunctionResolve
 {
     internal static Resolved Call(Expression expression, Func<Expression, Resolved> builtin)
     {
+        if (expression.Declarations is { } catalog)
+        {
+            var definitions = catalog.Definitions.OfType<CatalogFunction>().Where(function => function.Name == expression.Text && function.Returns == 0)
+                .Select(function => DefinitionFunctions.Bind(catalog, function)).ToArray();
+            if (definitions.Length != 0 && HostNotation.TryCall(expression, definitions) is { } call)
+            {
+                if (FunctionCatalog.Facts.Any(fact => fact.Name == expression.Text))
+                {
+                    try
+                    {
+                        var builtinMatch = builtin(expression);
+                        var inputValues = expression.Args.Select(arg => Resolve.Expr(arg)).ToArray();
+                        if (ScoreBuiltin(expression, inputValues, builtinMatch) == 0) return builtinMatch;
+                    }
+                    catch (SqlException error) when (error.SqlState is SqlStates.UndefinedFunction or SqlStates.DatatypeMismatch) { }
+                }
+                return call;
+            }
+        }
         var functions = expression.Context?.Environment?.Functions.Where(function =>
             function.Name == expression.Text && function.Arguments.Count == expression.Args.Length).ToArray() ?? [];
         if (functions.Length == 0 || expression.Args.Any(argument => argument.Op is "named" or "variadic")) return builtin(expression);

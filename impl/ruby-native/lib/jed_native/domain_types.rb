@@ -294,6 +294,7 @@ module JedNative
 
     def compile_domain_check(domain, check)
       @native_domain_plan_depth = (@native_domain_plan_depth || 0) + 1
+      verify_host_dependencies(check[:host_deps], "domain #{domain[:name]}")
       if @native_domain_plan_depth > MAX_PLAN_DEPTH
         raise Error.new('54001', "domain check plans nest more than #{MAX_PLAN_DEPTH} levels deep")
       end
@@ -355,7 +356,7 @@ module JedNative
         names << check_name unless check[:name]
         domain[:checks] << { name: check_name, expr: check[:expr], not_valid: false }
       end
-      domain[:checks].each { |check| validate_domain_check(domain, check[:expr]) }
+      domain[:checks].each { |check| check[:host_deps] = validate_domain_check(domain, check[:expr]) }
       if statement[:default]
         validate_domain_default(domain, statement[:default])
         domain[:default] = statement[:default]
@@ -385,11 +386,11 @@ module JedNative
         when :param then raise Error.new('42P02', 'there is no parameter in a domain check')
         when :call
           raise Error.new('42P20', 'window functions are not allowed in check constraints') if child[:over]
-          raise Error.new('42803', 'aggregate functions are not allowed in check constraints') if Functions.aggregate?(child[:name].to_s.downcase)
+          raise Error.new('42803', 'aggregate functions are not allowed in check constraints') if Functions.aggregate_call?(child)
         end
       end
       expression = without_outer_scope { compile(node, domain_value_scope(domain)) }
-      return if %w[boolean unknown null].include?(expression.type)
+      return host_dependencies(expression, check: true) if %w[boolean unknown null].include?(expression.type)
 
       raise Error.new('42804', 'argument of CHECK must be type boolean')
     end
@@ -457,12 +458,12 @@ module JedNative
           raise Error.new('42710', "constraint \"#{check_name}\" for domain \"#{name}\" already exists")
         end
         check_name ||= choose_domain_check_name(name, taken)
-        validate_domain_check(domain, statement[:expr])
+        deps = validate_domain_check(domain, statement[:expr])
         unless statement[:not_valid]
           refuse_domain_container_uses(name)
           scan_domain_check(domain, name, statement[:expr])
         end
-        domain[:checks] << { name: check_name, expr: statement[:expr], not_valid: statement[:not_valid] }
+        domain[:checks] << { name: check_name, expr: statement[:expr], not_valid: statement[:not_valid], host_deps: deps }
       when :validate_constraint
         check = domain[:checks].find { |item| item[:name] == statement[:constraint] }
         unless check

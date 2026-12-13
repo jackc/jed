@@ -35,19 +35,34 @@ final class SqlFunctions {
     private static SqlException invalid(String message) { return new SqlException("42P13", message); }
     private static SqlException duplicate(String key) { return new SqlException("42723", "function already exists: " + key); }
     private static SqlException dependent(String key) { return new SqlException("2BP01", "dependent objects use " + key); }
-    private static KernelCatalog.Fact kernel(String name) {
+    static KernelCatalog.Fact kernel(String name) {
         for (var fact : KernelCatalog.FACTS) if (fact.name().equals(name)) return fact;
         return null;
     }
+    static final Set<String> POLY = Set.of("any", "anyelement", "anycompatible", "anycompatiblearray", "anyarray", "anyenum", "anyrange");
+    static String declaration(SqlParser.TypeName syntax, ScalarPlan.Resolver resolver) {
+        if (POLY.contains(syntax.name()) || syntax.name().equals("record")) return syntax.name();
+        if (resolver.environment() != null && resolver.environment().readRoot != null
+                && resolver.environment().readRoot.tables().containsKey(syntax.name())) {
+            if (syntax.dimensions() > 0) throw new SqlException("0A000", "arrays of table row types are unsupported");
+            return syntax.name();
+        }
+        return resolver.declaredType(syntax).declared();
+    }
     static SqlType type(String spelling, ScalarPlan.Resolver resolver) {
+        if (POLY.contains(spelling)) return SqlType.UNKNOWN;
+        if (resolver.environment() != null && resolver.environment().readRoot != null) {
+            var table = resolver.environment().readRoot.tables().get(spelling);
+            if (table != null) return SqlType.record(table.columns().stream().map(c -> new SqlType.Field(c.name(), c.type())).toList());
+        }
         boolean array = spelling.endsWith("[]");
         return resolver.declaredType(new SqlParser.TypeName(array ? spelling.substring(0, spelling.length()-2) : spelling, -1, -1, array ? 1 : 0));
     }
-    private static boolean meets(KernelCatalog.Slot slot, SqlType use) {
+    static boolean meets(KernelCatalog.Slot slot, SqlType use) {
         SqlType type = use.erased().withoutModifiers();
         if (!slot.layout()) return slot.names().contains(type.toString());
+        if (type.isHost()) return slot.names().contains(type.hostStorageClass().id());
         if (!TypeDirectory.scalar(type) || type.kind() == SqlType.Kind.ENUM) return false;
-        if (type.isHost()) throw new SqlException("0A000", "host layout kernel adapters are not available");
         return slot.names().contains(TypeDirectory.preloaded(TypeDirectory.name(type)).layoutClass());
     }
     private static void checkContract(Function fn, KernelCatalog.Fact kernel, ScalarPlan.Resolver resolver) {
@@ -59,7 +74,7 @@ final class SqlFunctions {
                 throw new SqlException("22023", "kernel parameter type mismatch");
         }
     }
-    private static boolean names(Object syntax, String name) {
+    static boolean names(Object syntax, String name) {
         if (syntax == null) return false;
         if (syntax instanceof List<?> list) return list.stream().anyMatch(child -> names(child, name));
         if (syntax instanceof SqlParser.Call call && call.name().equals(name)) return true;
@@ -86,10 +101,12 @@ final class SqlFunctions {
         var resolver = environment.resolver();
         var params = new ArrayList<Parameter>();
         for (var p : command.parameters()) {
-            SqlType declared = resolver.declaredType(p.type());
-            params.add(new Parameter(p.name(), declared.declared(), p.defaultValue() == null ? null : p.defaultValue().text(), p.variadic()));
+            String declared = declaration(p.type(), resolver);
+            params.add(new Parameter(p.name(), declared, p.defaultValue() == null ? null : p.defaultValue().text(), p.variadic()));
         }
-        String result = resolver.declaredType(command.result()).declared();
+        String result = declaration(command.result(), resolver);
+        if (POLY.contains(result) && params.stream().noneMatch(p -> POLY.contains(p.type())))
+            throw invalid("polymorphic output needs a polymorphic input");
         Function fn = new Function(command.name(), params, result, command.form(), List.of(), command.kernel(), 0);
         Function old = definitions(snapshot).filter(f -> f.key().equals(fn.key())).findFirst().orElse(null);
         if (old != null) {
@@ -106,13 +123,18 @@ final class SqlFunctions {
         Set<String> names = new HashSet<>();
         for (var p : params) {
             if (p.name() != null && !names.add(p.name())) throw invalid("duplicate parameter name");
-            if (p.variadic()) throw new SqlException("0A000", "variadic SQL definitions are not supported");
+            if (p.variadic() && (p != params.getLast() || !(p.type().endsWith("[]") || p.type().equals("anyarray") || p.type().equals("anycompatiblearray"))))
+                throw invalid("VARIADIC needs a final array parameter");
             if (p.defaultText() != null) defaults = true;
             else if (defaults) throw invalid("non-default parameter follows a default");
         }
         var fact = kernel(fn.kernel());
-        if (fact == null) throw missing(fn.kernel());
-        checkContract(fn, fact, resolver);
+        if (fact == null) {
+            var host = environment.meter().environment().hosts().kernels.get(fn.kernel());
+            if (host == null) throw missing(fn.kernel());
+            host.validate(fn, resolver);
+            fact = host.fact();
+        } else checkContract(fn, fact, resolver);
         if (command.volatility() != null && !command.volatility().equals(fact.volatility())
             || command.strict() != null && command.strict() != fact.strict()
             || command.leakproof() != null && command.leakproof() == fact.traps() || command.cost())
@@ -132,6 +154,8 @@ final class SqlFunctions {
         var candidates = definitions(snapshot).filter(f -> f.name().equals(target.name()) && (key == null || f.key().equals(key))).toList();
         if (candidates.size() > 1) throw new SqlException("42725", "ambiguous function: " + target.name());
         if (!candidates.isEmpty()) return candidates.getFirst();
+        if (SqlAggregates.definitions(snapshot).anyMatch(a -> a.name().equals(target.name()) && (key == null || a.key().equals(key))))
+            throw new SqlException("42809", "not a function: " + target.name());
         if (ifExists) return null;
         throw missing(target.name());
     }
@@ -185,6 +209,13 @@ final class SqlFunctions {
         var views = new ArrayList<String>();
         for (int i = 0; i < dropping.size(); i++) {
             var fn = dropping.get(i);
+            var bindingUsers = SqlBindings.users(snapshot, fn);
+            if (!bindingUsers.isEmpty()) {
+                if (!cascade) throw dependent(fn.key());
+                snapshot = SqlBindings.remove(bindingUsers, snapshot, true, engine, environment);
+            }
+            var users = SqlAggregates.definitions(snapshot).filter(a -> SqlAggregates.uses(a, fn)).toList();
+            if (!users.isEmpty()) snapshot = SqlAggregates.remove(users, snapshot, cascade, engine, environment, true);
             if (stored(snapshot, fn)) {
                 if (cascade) throw new SqlException("0A000", "cannot cascade into stored expressions");
                 throw dependent(fn.key());
@@ -205,9 +236,10 @@ final class SqlFunctions {
     }
     static Engine.Snapshot rename(SqlParser.RenameFunction command, Engine.Snapshot snapshot, QueryEnvironment environment) {
         var old = target(command.target(), snapshot, environment, false);
+        if (AggregatePlan.aggregateName(command.name())) throw duplicate(command.name());
         var fn = new Function(command.name(), old.parameters(), old.result(), old.returns(), old.fields(), old.kernel(), old.version());
         if (definitions(snapshot).anyMatch(f -> f.key().equals(fn.key()))) throw duplicate(fn.key());
-        if (stored(snapshot, old) || definitions(snapshot).anyMatch(user -> mentions(user, old.name()))
+        if (stored(snapshot, old) || !SqlBindings.users(snapshot, old).isEmpty() || definitions(snapshot).anyMatch(user -> mentions(user, old.name()))
                 || snapshot.views().values().stream().anyMatch(v -> viewDefaultUses(old, v) || names(v.query(), old.name())))
             throw new SqlException("0A000", "cannot rename a function with stored uses");
         var definitions = new ArrayList<>(snapshot.routines());
@@ -226,10 +258,22 @@ final class SqlFunctions {
     static boolean current(HostDependencies.Dependency dep, CostMeter meter) {
         return meter != null && meter.routines.stream().anyMatch(definition -> definition instanceof Function fn
             && bound(List.of(dep), fn) && fn.result().equals(dep.spellings().getLast()) && fn.kernel().equals(dep.componentId())
-            && fn.version() == dep.semanticVersion() && fn.version() == 0 && kernel(fn.kernel()) != null);
+            && fn.version() == dep.semanticVersion() && fn.version() == 0 && (kernel(fn.kernel()) != null || meter.environment().hosts().kernels.containsKey(fn.kernel())));
     }
     private record Candidate(Function fn, List<SqlParser.Expr> args, int score) {}
     private static Candidate match(Function fn, SqlParser.Call call, ScalarPlan.Resolver resolver) {
+        boolean variadic = !fn.parameters().isEmpty() && fn.parameters().getLast().variadic();
+        if (variadic) {
+            int fixed = fn.parameters().size() - 1;
+            if (call.args().size() <= fixed || call.args().stream().anyMatch(SqlParser.NamedArgument.class::isInstance)) return null;
+            var values = new ArrayList<>(call.args().subList(0, fixed));
+            var tail = call.args().subList(fixed, call.args().size());
+            if (tail.getLast() instanceof SqlParser.Unary spread && spread.op().equals("variadic")) {
+                if (tail.size() != 1) return null;
+                values.add(spread.value());
+            } else values.add(new SqlParser.ArrayConstructor(tail, null));
+            call = new SqlParser.Call(call.name(), values);
+        }
         if (fn.parameters().size() < call.args().size()) return null;
         var args = new ArrayList<SqlParser.Expr>(Collections.nCopies(fn.parameters().size(), null));
         int score = 0;
@@ -243,6 +287,7 @@ final class SqlFunctions {
                 arg = named.value();
             }
             if (args.set(index, arg) != null) return null;
+            if (POLY.contains(fn.parameters().get(index).type())) { score += 100; continue; }
             if (HostFunctions.unknownSlot(arg)) continue;
             var target = type(fn.parameters().get(index).type(), resolver).erased();
             int cost = HostFunctions.conversion(resolver.resolve(arg, null).type(), target, HostFunctions.origin(arg), HostCasts.registry(resolver));
@@ -278,9 +323,12 @@ final class SqlFunctions {
         if (env.selectedFunctions != null) env.selectedFunctions.add(fn.key());
         SqlType result = type(fn.result(), resolver).erased();
         var kernel = kernel(fn.kernel());
-        if (kernel == null || fn.version() != 0 || !kernel.available())
+        var host = env.meter().environment().hosts().kernels.get(fn.kernel());
+        if (kernel == null && host != null) {
+            host.validate(fn, resolver); kernel = host.fact();
+        } else if (kernel == null || fn.version() != 0 || !kernel.available())
             return new ScalarPlan.Expression(result, meter -> { throw unavailable(fn.kernel()); });
-        checkContract(fn, kernel, resolver);
+        else checkContract(fn, kernel, resolver);
         List<ScalarPlan.Expression> inputs = new ArrayList<>();
         for (int i = 0; i < fn.parameters().size(); i++) {
             Parameter parameter = fn.parameters().get(i);
@@ -294,9 +342,18 @@ final class SqlFunctions {
                     env.meter().privileges().checkDefault(value, env);
                     inputs.add(Engine.assignment(env.resolver(), value, target));
                 } finally { env.meter().routineDepth--; }
-            } else inputs.add(Engine.assignment(resolver, arg, target));
+            } else if (POLY.contains(parameter.type())) {
+                var input = resolver.resolve(arg, null);
+                if (input.type() == SqlType.UNKNOWN || HostFunctions.unknownSlot(arg)) throw SqlException.typeMismatch("could not determine polymorphic type");
+                inputs.add(input);
+            } else if (target.kind() == SqlType.Kind.RECORD) inputs.add(resolver.resolve(arg, null));
+            else inputs.add(Engine.assignment(resolver, arg, target));
         }
-        ScalarPlan.Expression body = resolver.kernel(kernel, inputs, result);
+        if (result == SqlType.UNKNOWN) {
+            var first = inputs.getFirst().type();
+            result = fn.result().endsWith("array") || first.kind() != SqlType.Kind.ARRAY ? first : first.element();
+        }
+        ScalarPlan.Expression body = host == null ? EngineKernel.bind(kernel, inputs, result) : host.bind(inputs, result);
         if (!body.type().equals(result)) throw new SqlException("0A000", "kernel result layout is not supported");
         return new ScalarPlan.Expression(result, new Call(fn, kernel, body), body.constant(), body.collation());
     }

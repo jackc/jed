@@ -1,6 +1,6 @@
 namespace Jed;
 
-internal sealed record Expression(string Op, string Text, Expression[] Args, int Height = 0, Resolved? Binding = null, Expression? Predicate = null, TypeSpec? Type = null, SelectSyntax? Query = null, TemporalContext? Context = null, ParameterSlot? Parameter = null, OrderSyntax[]? AggregateOrder = null, WindowSyntax? Window = null, JsonSqlSpec? Json = null);
+internal sealed record Expression(string Op, string Text, Expression[] Args, int Height = 0, Resolved? Binding = null, Expression? Predicate = null, TypeSpec? Type = null, SelectSyntax? Query = null, TemporalContext? Context = null, ParameterSlot? Parameter = null, OrderSyntax[]? AggregateOrder = null, WindowSyntax? Window = null, JsonSqlSpec? Json = null, Catalog? Declarations = null);
 internal sealed record SelectItem(Expression Expression, string? Alias);
 internal sealed record OrderSyntax(Expression Expression, bool Descending, bool? NullsFirst)
 {
@@ -262,7 +262,16 @@ internal sealed partial class Parser
         {
             Expect("("); nesting++; Depth(nesting); left = Node("exists", "") with { Query = Select() }; Expect(")"); nesting--;
         }
-        else if (Eat("array")) left = ArrayExpression();
+        else if (Eat("array"))
+        {
+            if (Eat("("))
+            {
+                nesting++; Depth(nesting);
+                left = Node("array_subquery", "") with { Query = Select() };
+                Expect(")"); nesting--;
+            }
+            else left = ArrayExpression();
+        }
         else if (Is("[")) left = ArrayExpression();
         else if (Eat("cast"))
         {

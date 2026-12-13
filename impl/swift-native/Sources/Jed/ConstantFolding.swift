@@ -169,6 +169,13 @@ internal enum ConstantFolding {
             if function.hostID != nil {
                 return HostScope.environment != nil && function.metadata.metadata["volatility"] == .text("immutable")
             }
+            // Regex execution remains charged against the statement limit. An
+            // array operator keeps its execution semantics even when resolved
+            // through the same function as an immutable array call.
+            if function.arrayOperator || function.name.hasPrefix("regexp_")
+                || function.name == "substring" && function.arguments.count >= 2
+                   && function.arguments[1].type?.type == .scalar(.text) { return false }
+            if ["div", "gcd", "lcm", "width_bucket"].contains(function.name) { return true }
             // A failed immutable call stays in the plan. The movement
             // classification (traps) is independent of folding (§3.7).
             return function.metadata.metadata["volatility"] == .text("immutable")
@@ -187,12 +194,20 @@ internal enum ConstantFolding {
         case .unary(_, let source), .isNull(let source, _): return constant(source)
         case .pattern(let pattern): return constant(pattern.subject) && constant(pattern.pattern)
         case .call(let function): return function.arguments.allSatisfy(constant)
-        case .binary(_, let a, let b, _), .distinct(let a, let b, _, _): return constant(a) && constant(b)
+        case .binary(let op, let a, let b, _):
+            if ["-", "=", "<>", "<", "<=", ">", ">="].contains(op) && instants(a, b) { return true }
+            return constant(a) && constant(b)
+        case .distinct(let a, let b, _, _): return instants(a, b) || (constant(a) && constant(b))
         case .conditional(let arms, let fallback):
             return arms.allSatisfy { constant($0.0) && constant($0.1) } && (fallback.map(constant) ?? true)
         case .coalesce(let children), .extreme(let children, _), .array(let children, _): return children.allSatisfy(constant)
         default: return false
         }
+    }
+
+    private static func instants(_ a: ResolvedExpression, _ b: ResolvedExpression) -> Bool {
+        guard case .constant(.timestamptz) = a.node, case .constant(.timestamptz) = b.node else { return false }
+        return true
     }
 
     /// A constant of the fold domain. An implicit conversion of one is

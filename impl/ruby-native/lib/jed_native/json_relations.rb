@@ -37,6 +37,7 @@ module JedNative
         return super
       end
       arguments = node[:args].map { |arg| compile(arg, []) }
+      raise Error.new('42883', 'invalid JSON argument') if host_scalar_type?(arguments.last&.type)
       columns = json_relation_columns(source, arguments)
       values = arguments.map { |arg| evaluate(arg, []) }
       document = values.last

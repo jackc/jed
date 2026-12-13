@@ -30,6 +30,11 @@ internal enum ScalarFunctions {
         }
         if function.nullBehavior == "propagates" && values.contains(where: \.isNull) { return .null }
         if let id = function.hostID {
+            if id < environment.hostFunctions.count, environment.hostFunctions[Int(id)].typedKernel != nil {
+                try context.meter.poll()
+                let types = function.arguments.map { $0.type?.type ?? .scalar(.text) }
+                return try environment.hostFunctions[Int(id)].evaluateTyped(values, types: types)
+            }
             if id < environment.hostFunctions.count, let kernel = environment.hostFunctions[Int(id)].boundKernel {
                 return try kernel.evaluate(values, context: context, environment: environment,
                                            constant: function.constantArguments.allSatisfy { $0 })

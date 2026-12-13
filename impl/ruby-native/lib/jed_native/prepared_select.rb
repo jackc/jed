@@ -94,7 +94,7 @@ module JedNative
       source = statement[:from]&.first
       stored = source && table(source[:name])
       types = @native_binding_types || @params.map { |value| Types.infer(value) }
-      context = [@types, @environment, timezone, default_collation]
+      context = [@types, @enums, @domains, @stored_definitions, @environment, timezone, default_collation]
       @native_select_plans ||= {}.compare_by_identity
       plan = @native_select_plans[statement]
       unless plan && plan.table.equal?(stored) && plan.parameter_types == types && plan.context == context
@@ -252,7 +252,7 @@ module JedNative
     # No subquery, outer scope, aggregate or clock-dependent expression is retained.
     def resolved_read_plan(statement, stored)
       reusable = @outer.empty? && @ctes.empty?
-      context = [@types, @environment, timezone, default_collation, @native_binding_types]
+      context = [@types, @enums, @domains, @stored_definitions, @environment, timezone, default_collation, @native_binding_types]
       @native_read_plans ||= {}.compare_by_identity
       plan = reusable && @native_read_plans[statement]
       unless plan && plan.table.equal?(stored) && plan.context == context

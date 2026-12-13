@@ -81,7 +81,9 @@ module JedNative
         values = text == '()' && fields.empty? ? [] : Types.split_container(text[1...-1])
         raise Error.new('22P02', 'record field count differs') unless fields.length == values.length
         values = fields.each_with_index.map do |field, index|
-          if values[index] && field[:type_mod] && %w[text[] bpchar[]].include?(field[:type])
+          if values[index] && host_column_typmod(field) && host_type(field[:type].delete_suffix('[]'))&.typmod_input
+            assign(values[index], field)
+          elsif values[index] && field[:type_mod] && %w[text[] bpchar[]].include?(field[:type])
             element = field.merge(type: field[:type].delete_suffix('[]'), nullable: true)
             Types.parse_array(values[index], element[:type]) { |token| assign(cast_value(token, element[:type]), element) }
           else

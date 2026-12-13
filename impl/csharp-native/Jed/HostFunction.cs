@@ -9,6 +9,7 @@ public readonly ref struct HostCallContext
 {
     private readonly Meter meter;
     private readonly FunctionVolatility volatility;
+    internal Meter Meter => meter;
     internal HostCallContext(Meter meter, FunctionVolatility volatility) { this.meter = meter; this.volatility = volatility; }
     public void Charge(long units) { meter.Charge(units); meter.Guard(); }
     public void ReserveScalar(long bytes) => meter.ScalarReserve(bytes);
@@ -32,6 +33,9 @@ public delegate SqlValue HostContextKernel(HostCallContext context, IReadOnlyLis
 public sealed class HostFunction
 {
     public string Name { get; }
+    internal CatalogFunction? Definition { get; init; }
+    internal Lazy<DomainPlan?[]>? ArgumentDomains { get; init; }
+    internal CatalogParameter[]? Parameters { get; init; }
     public IReadOnlyList<SqlType> Arguments { get; }
     public SqlType Result { get; }
     public FunctionVolatility Volatility { get; init; } = FunctionVolatility.Volatile;

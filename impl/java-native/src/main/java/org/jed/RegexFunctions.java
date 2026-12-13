@@ -8,7 +8,7 @@ import java.util.Set;
 final class RegexFunctions {
     private RegexFunctions() {}
     static final Set<String> NAMES = Set.of("regexp_like", "regexp_count", "regexp_instr", "regexp_substr", "regexp_match", "regexp_replace", "regexp_split_to_array", "regexp_matches", "regexp_split_to_table");
-    private static ScalarPlan.Expression text(SqlParser.Expr syntax, ScalarPlan.Resolver resolver) {
+    static ScalarPlan.Expression text(SqlParser.Expr syntax, ScalarPlan.Resolver resolver) {
         var expression = resolver.resolve(syntax, SqlType.TEXT);
         var cast = HostCasts.find(HostCasts.registry(resolver), expression.type(), SqlType.TEXT, HostRegistry.CastContext.IMPLICIT);
         return cast == null ? expression : HostCasts.call(expression, cast, SqlType.TEXT, false);
@@ -24,7 +24,7 @@ final class RegexFunctions {
     static ScalarPlan.Expression resolve(SqlParser.Call call, ScalarPlan.Resolver resolver) {
         String name = call.name();
         ScalarPlan.Expression similar = SimilarFunctions.resolve(call,resolver); if (similar != null) return similar;
-        if (name.equals("substring") && call.args().size() == 2) { ScalarPlan.Expression second = resolver.resolve(call.args().get(1),SqlType.TEXT); if (second.type().kind() != SqlType.Kind.TEXT && second.type() != SqlType.UNKNOWN) return null; }
+        if (name.equals("substring") && call.args().size() == 2) { ScalarPlan.Expression second = text(call.args().get(1), resolver); if (second.type().kind() != SqlType.Kind.TEXT && second.type() != SqlType.UNKNOWN) return null; }
         else if (!NAMES.contains(name) || name.equals("regexp_matches") || name.equals("regexp_split_to_table")) return null;
         Invocation invocation = invocation(call,resolver);
         return new ScalarPlan.Expression(invocation.type,meter -> invocation.evaluate(meter),invocation.constant);
@@ -35,7 +35,7 @@ final class RegexFunctions {
         if (count < (name.equals("regexp_replace") ? 3 : 2) || count > max) throw missing();
         int flagIndex = switch (name) { case "regexp_replace" -> 3; case "regexp_count" -> 3; case "regexp_substr" -> 4; case "regexp_instr" -> 5; case "substring" -> -1; default -> 2; };
         ArrayList<ScalarPlan.Expression> arguments = new ArrayList<>();
-        for (int i = 0; i < count; i++) { boolean text = i < 2 || i == flagIndex || name.equals("regexp_replace"); var expression = ScalarPlan.stripped(resolver.resolve(call.args().get(i),text ? SqlType.TEXT : SqlType.I32)); if (text ? expression.type().kind() != SqlType.Kind.TEXT : !expression.type().isInteger()) throw missing(); arguments.add(expression); }
+        for (int i = 0; i < count; i++) { boolean text = i < 2 || i == flagIndex || name.equals("regexp_replace"); var expression = ScalarPlan.stripped(text ? text(call.args().get(i), resolver) : resolver.resolve(call.args().get(i), SqlType.I32)); if (text ? expression.type().kind() != SqlType.Kind.TEXT : !expression.type().isInteger()) throw missing(); arguments.add(expression); }
         String flags = flagIndex < 0 || flagIndex >= count ? "" : literal(call.args().get(flagIndex));
         boolean fixed = arguments.get(1).constant() && parameterFree(call.args().get(1)) && (flagIndex < 0 || flagIndex >= count || arguments.get(flagIndex).constant());
         ProgramSite site = new ProgramSite(call, null,flags,fixed,false);

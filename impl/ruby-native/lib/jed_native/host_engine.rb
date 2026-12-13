@@ -118,7 +118,8 @@ module JedNative
       return column if registry.types.empty?
       mod = column[:type_mod] || column[:typmod]
       stand_in = registry.stand_in(type, mod.is_a?(Hash) ? mod[:host] : nil)
-      stand_in ? column.merge(type: stand_in, type_mod: nil, typmod: nil) : column
+      return column unless stand_in
+      column.merge(type: stand_in, type_mod: nil, typmod: nil).merge(stand_in.storage_modifier)
     end
 
     def host_codec_table(table)
@@ -287,7 +288,8 @@ module JedNative
     def run(statement, params = [])
       registry = host_registry
       return super if registry.empty? && HostRegistry.current.equal?(registry)
-      HostRegistry.with_current(registry) { super }
+      @host_prepared = nil
+      HostRegistry.with_current(registry, self) { super }
     end
 
     # Storage work outside a statement (a commit's persist, an image) encodes host values through
@@ -295,7 +297,7 @@ module JedNative
     def with_host_registry(&block)
       registry = host_registry
       return yield if HostRegistry.current.equal?(registry)
-      HostRegistry.with_current(registry, &block)
+      HostRegistry.with_current(registry, self, &block)
     end
 
     def persist = with_host_registry { super }
@@ -321,7 +323,10 @@ module JedNative
       return modifier[:host] if modifier.is_a?(Hash) && modifier.key?(:host)
       mods = modifier.is_a?(Hash) ? [modifier[:precision], modifier[:scale]].compact : Array(modifier).compact
       typmod = begin
-        host.typmod_in.call(mods)
+        if mods.any? { |m| m.is_a?(String) } && !host.text_modifiers
+          raise Error.new('42601', 'expected integer type modifier')
+        end
+        host.typmod_in.call(host.text_modifiers ? mods.map(&:to_s) : mods)
       rescue Error
         raise
       rescue StandardError
@@ -427,7 +432,12 @@ module JedNative
     def statistics_interpolating?(type)
       host = host_type(type.to_s)
       return super unless host
-      host.form == :int
+      %i[int decimal].include?(host.form)
+    end
+
+    def statistics_bucket_offset(type, low, value, high, scale)
+      return super unless host_type(type)&.form == :decimal
+      super('decimal', low, value, high, scale)
     end
 
     # A default is checked against the column's typmod when applied, not when it is shown.
@@ -482,11 +492,12 @@ module JedNative
         rebuilt = host_quantified_conversion(node, columns)
         return super(rebuilt, columns) if rebuilt
       when :cast
+        return super if domain_type(node[:type].to_s.delete_suffix('[]'))
         resolved = compile_host_cast(node, columns)
         return resolved if resolved.is_a?(Expression)
         return super(resolved, columns)
       when :call
-        if host_aggregate_name?(node[:name])
+        if host_aggregate_name?(node[:name]) && Functions.aggregate_call?(node)
           return compile_host_aggregate(node, columns) { |call| super(call, columns) }
         end
         if host_function_name?(node[:name])
@@ -509,7 +520,7 @@ module JedNative
                               args: adopt_host_slots([arg], function.args), extra: { operator: op })
       when :binary
         op = node[:op].to_s.downcase
-        return super unless HostTypeRegistration::OVERLOADABLE_OPERATORS.include?(op) ||
+        return super unless host_text_operator?(op) || HostTypeRegistration::OVERLOADABLE_OPERATORS.include?(op) ||
                             COMPARISON_OPERATORS.include?(op) || !registry.operators_for(op).empty?
         left, right = compile(node[:left], columns), compile(node[:right], columns)
         resolved = compile_host_operator(op, left, right)
@@ -560,7 +571,18 @@ module JedNative
         raise unless error.sqlstate == '42883'
         converted = false
         args = resolved.each_with_index.map do |arg, i|
-          cast = compiled[i] && implicit.find { |candidate| candidate.source == compiled[i].type }
+          candidates = compiled[i] ? implicit.select { |candidate| candidate.source == compiled[i].type } : []
+          if candidates.length > 1
+            slots = FunctionCatalog::SIGNATURES.fetch(node[:name], []).map { |signature| signature[0][i] }
+            typed = candidates.select do |candidate|
+              slots.include?(candidate.target) ||
+                (%w[abs to_char].include?(node[:name]) && slots.include?(Functions.family(candidate.target)))
+            end
+            raise Error.new('42725', 'ambiguous implicit cast') if typed.length > 1
+            raise error unless typed.length == 1
+            candidates = typed
+          end
+          cast = candidates.first
           next arg unless cast
           converted = true
           { kind: :resolved_expression, expression: host_unify_conversion(compiled[i], cast.target) }
@@ -597,6 +619,10 @@ module JedNative
       end
       if target_host && node[:type_mod]
         typmod = host_resolve_typmod(target_host, node[:type_mod])
+        if target_host.typmod_input && STRING_TYPES.include?(source_name) && !source_array
+          return Expression.new(kind: :host_typmod_input, type: Types.normalize(node[:type]), value: target_host,
+                                args: [operand], extra: { typmod: typmod, array: target_array })
+        end
         inner = compile_host_cast(node.merge(type_mod: nil, expr: { kind: :resolved_expression, expression: operand }), columns)
         inner = compile(inner, columns) unless inner.is_a?(Expression)
         return inner if host_expression_typmod(inner, columns) == typmod
@@ -658,14 +684,23 @@ module JedNative
         end
         host_cast_call(function, value)
       when :host_call
-        bind_host_result(expression.value, super)
+        value = bind_host_result(expression.value, super)
+        return value unless collatable_type?(expression.type)
+        CollationRules.wrap(value, expression.instance_variable_get(:@native_collation))
+      when :host_typmod_input
+        charge(2)
+        text = evaluate(expression.args.first, row, group)
+        return nil if text.nil?
+        return read_host_text(text, expression.value, expression.extra[:typmod], expression.extra[:array])
       when :host_typmod
         host_apply_typmod(evaluate(expression.args[0], row, group), expression.value, expression.extra[:typmod], true)
       when :cast
         return super unless expression.extra.is_a?(Hash) && expression.extra[:host_output]
         # anynonarray || text renders the host value through its output, not a registered cast.
         value = evaluate(expression.args[0], row, group)
-        value.is_a?(HostValue) ? value.to_s : super
+        return super unless value.is_a?(HostValue)
+        charge
+        render_value(value, expression.args.first.type, meter: true)
       when :binary
         if HOST_VARLEN_COMPARISONS.include?(expression.value) && expression.args.any? { |arg| host_scalar_type?(arg.type) }
           charge
@@ -712,7 +747,7 @@ module JedNative
 
     def host_assignable_implicit?(source, target)
       cast = registered_cast(source, target)
-      cast && cast.context == :implicit
+      cast && cast.context == :implicit || FunctionCatalog::ARG_COERCIONS.key?([source, target])
     end
 
     # A host aggregate call compiles as a built-in count over its arguments (every clause count takes:
@@ -721,7 +756,12 @@ module JedNative
     def compile_host_aggregate(node, columns)
       name = node[:name].to_s.downcase
       args = node[:args] || []
+      if node[:variadic] || !Array(node[:arg_names]).empty?
+        raise Error.new('42883', "function #{name} does not exist")
+      end
       if node[:within_group]
+        raise Error.new('42809', 'not an ordered-set aggregate') if host_registry.aggregates[name].any? { |e| e.args.size == args.size + node[:within_group].size } ||
+          host_function_name?(name)
         raise Error.new('42883', "function #{name} does not exist")
       end
       if args.empty? || args.any? { |arg| arg.is_a?(Hash) && arg[:kind] == :star }
@@ -748,6 +788,8 @@ module JedNative
         elsif expression.type == want then expression
         elsif %w[unknown null].include?(expression.type)
           expression.kind == :literal ? Expression.new(kind: :literal, type: want, value: expression.value.nil? ? nil : cast_value(expression.value, want, source_type: 'text'), extra: { kind: :literal }) : expression
+        elsif FunctionCatalog::ARG_COERCIONS.key?([expression.type, want])
+          Expression.new(kind: :cast, type: want, args: [expression])
         else host_unify_conversion(expression, want)
         end
       end
@@ -980,8 +1022,11 @@ module JedNative
         scored = scored.select { |_, total| total.zero? }
         return nil if scored.empty?
       end
+      exact = scored.select { |candidate, _| candidate_args(candidate) == arguments.map(&:type) }
+      scored = exact unless exact.empty?
       minimum = scored.map(&:last).min
       kept = scored.select { |_, total| total == minimum }.map(&:first)
+      kept = first_component(kept)
       return kept.first if kept.length == 1
       raise Error.new('42725', "function #{name} is not unique") if unknown.empty?
       kept = narrow_by_category(name, kept, unknown)
@@ -990,7 +1035,12 @@ module JedNative
 
     def candidate_args(candidate) = candidate.respond_to?(:args) ? candidate.args : [candidate.left, candidate.right]
 
+    def first_component(kept)
+      kept.group_by { |op| (op.respond_to?(:function) ? op.function : op).component }.values.first
+    end
+
     def narrow_by_category(name, kept, unknown)
+      kept = first_component(kept)
       unknown.each do |index|
         slots = kept.map { |candidate| candidate_args(candidate)[index] }
         categories = slots.map { |slot| type_category(slot)[0] }
@@ -1039,7 +1089,10 @@ module JedNative
       function = select_host_candidate(node[:name], functions, arguments, kinds)
       return nil unless function
       arguments = adopt_host_slots(arguments, function.args)
-      Expression.new(kind: :host_call, type: function.result, value: function, args: arguments)
+      result = Expression.new(kind: :host_call, type: function.result, value: function, args: arguments)
+      label = CollationRules.combine(arguments.map { |arg| arg.instance_variable_get(:@native_collation) })
+      result.instance_variable_set(:@native_collation, label) if label
+      result
     end
 
     # EXCLUDE and its integrity check compare stored values with the same
@@ -1052,6 +1105,10 @@ module JedNative
     end
 
     # A binary operator over a host type, or one the built-in operators reject.
+    def host_text_operator?(op)
+      op.include?('like') || op.include?('similar') || %w[~ ~* !~ !~* ~~ ~~* !~~ !~~*].include?(op)
+    end
+
     def compile_host_operator(op, left, right)
       left_host, right_host = host_involved?(left.type.to_s), host_involved?(right.type.to_s)
       return compile_host_comparison(op, left, right) if COMPARISON_OPERATORS.include?(op)
@@ -1065,6 +1122,15 @@ module JedNative
       unless operator
         # anynonarray || text renders the host value by its output (host-types.md §4).
         return host_text_concatenation(left, right) if op == '||' && host_text_concatenable?(left, right)
+        if op == '||' || host_text_operator?(op)
+          pair = [left, right].map do |value|
+            registered_cast(value.type, 'text')&.context == :implicit ? host_unify_conversion(value, 'text') : value
+          end
+          if pair != [left, right]
+            return host_text_concatenation(*pair) if op == '||' && host_text_concatenable?(*pair)
+            return pair
+          end
+        end
         # The array operators over arrays of a host type are the built-in ones.
         if %w[@> <@ && ||].include?(op) && [left, right].any? { |operand| operand.type.to_s.end_with?('[]') }
           if %i[string].include?(host_argument_kind(right)) && left.type.to_s.end_with?('[]')
@@ -1176,7 +1242,16 @@ module JedNative
       return nil unless left_host || right_host
       return nil if %w[unknown null].include?(lt) || %w[unknown null].include?(rt)
       kinds = [host_argument_kind(left), host_argument_kind(right)]
-      return nil if kinds.include?(:string)
+      if kinds.include?(:string)
+        host, literal = left_host ? [left_host, right] : [right_host, left]
+        if host.session_read&.call(literal.value.to_s)
+          literal.extra = literal.extra.merge(session_input: true)
+          literal.value = host.parse(literal.value)
+          literal.type = host.name
+          return [left, right]
+        end
+        return nil
+      end
       to_right = registered_cast(lt, rt)
       to_left = registered_cast(rt, lt)
       to_right = nil unless to_right&.context == :implicit
@@ -1344,7 +1419,37 @@ module JedNative
     end
 
     # An implicit conversion of a value to a host type (a set-operation column, a recursive term).
+    def timezone_type?(type)
+      host_type(type)&.session_read || super
+    end
+
+    def type_contains_timestamptz?(type, seen = {})
+      host_type(type)&.codec == 'timestamptz_io' || super
+    end
+
+    def validate_index_dependencies(expression)
+      reject_index_dependency if expression.kind == :literal && expression.extra&.dig(:session_input)
+      if expression.kind == :cast && expression.type == 'text' && expression.args.first.kind == :row
+        reject_index_dependency if json_zoned_argument?(expression.args.first)
+      end
+      if expression.kind == :cast && (read = host_type(expression.type)&.session_read)
+        source = expression.args.first
+        reject_index_dependency if source.type == 'text' && (source.kind != :literal || source.value && read.call(source.value))
+      end
+      super
+    end
+
+    def render_value(value, type = nil, meter: false)
+      if value.is_a?(HostValue) && value.host_type&.codec == 'timestamptz_io'
+        return render_value(Types.from_storage_value('timestamptz', value.lane), 'timestamptz', meter: meter)
+      end
+      super
+    end
+
     def cast_value(value, type, source_type: nil)
+      if type == 'text' && value.is_a?(HostValue) && value.host_type&.codec == 'timestamptz_io'
+        return render_value(value, source_type, meter: true)
+      end
       if (value.is_a?(HostValue) || value.is_a?(ArrayValue)) && (host_involved?(type.to_s) || value.is_a?(HostValue) && registered_cast(value.type_name, type.to_s))
         converted = host_convert_value(value, type)
         return converted unless converted.equal?(NOT_CONVERTED)
@@ -1534,6 +1639,7 @@ module JedNative
       result = super(exported.merge(type: stand_in, type_mod: nil, typmod: nil), composite: composite)
       result[:type] = stand_in
       result[:host] = stand_in.host
+      result.merge!(stand_in.storage_modifier)
       if constant
         # A constant default is written in its class's value codec (format.md v70, host-types.md §8).
         value = constant[0]
@@ -1598,11 +1704,11 @@ module JedNative
     end
 
     def attach_storage(storage = nil, **options)
-      HostRegistry.with_current(host_registry) { super }
+      HostRegistry.with_current(host_registry, self) { super }
     end
 
     def import_storage(state)
-      HostRegistry.with_current(host_registry) do
+      HostRegistry.with_current(host_registry, self) do
         super
       end
     end
@@ -1697,7 +1803,7 @@ module JedNative
 
     def host_incomparable?(type)
       host = host_type(type.to_s.sub(/(\[\])+\z/, ''))
-      host && !host.comparable?
+      host && (!host.comparable? || host.form == :jsonb)
     end
 
     # A not-comparable type has no B-tree key: a primary key, UNIQUE or B-tree index over it is
@@ -1746,7 +1852,7 @@ module JedNative
       Array(statement[:columns]).each do |name|
         column = stored[:columns].find { |candidate| candidate[:name] == name }
         next unless column && host_incomparable?(column[:type])
-        if statement[:method].to_s == 'gin'
+        if statement[:method].to_s == 'gin' && column[:type].to_s.end_with?('[]')
           raise Error.new('42883', "type #{column[:type]} has no equality for a GIN index")
         end
         raise Error.new('0A000', "type #{column[:type]} has no key: it cannot be indexed")
@@ -1760,6 +1866,7 @@ module JedNative
       host = host_type(base)
       return super unless host
       raise Error.new('42883', "could not identify an equality operator for type #{host.name}") unless host.comparable?
+      raise Error.new('0A000', "unsupported index on #{type}") if host.form == :jsonb || (method == 'gist' && host.form == :decimal)
       if method == 'gin'
         raise Error.new('42704', "#{type} has no GIN operator class") unless type.to_s.end_with?('[]')
         return
@@ -1789,30 +1896,6 @@ module JedNative
       end
     end
 
-    # A host function call in a domain check or default is 0A000 (domain.md §1).
-    def validate_domain_check(domain, node)
-      super
-      host_refuse_domain_call(node, domain_value_scope(domain), 'check')
-    end
-
-    def validate_domain_default(domain, node)
-      super
-      host_refuse_domain_call(node, [], 'default')
-    end
-
-    def host_refuse_domain_call(node, scope, where)
-      return if host_registry.empty? && @environment&.functions.to_a.empty?
-      expression = without_outer_scope { compile(node, scope) }
-      found = false
-      walk = lambda do |e|
-        return unless e.is_a?(Expression)
-        found ||= %i[host_call host_cast].include?(e.kind) || (e.kind == :call && e.value.is_a?(HostFunction))
-        Array(e.args).each { |arg| walk.call(arg) }
-      end
-      walk.call(expression)
-      raise Error.new('0A000', "a host function in a domain #{where} is not supported") if found
-    end
-
     # A host value in JSON is a string of its output (host-types.md §4).
     def json_image_text(value, type, expression = nil, pretty: false)
       return JsonValue.escape(value.to_s) if value.is_a?(HostValue)
@@ -1825,7 +1908,17 @@ module JedNative
       super
     end
 
+    def read_host_text(text, host, typmod, array)
+      return host.parse(text, typmod) unless array
+      Types.parse_array(text, host.name) { |part| host.parse(part, typmod) }
+    end
+
     def assign(value, column, source = nil)
+      if value.is_a?(String) && (mod = host_column_typmod(column)) &&
+         (input_host = host_type(column[:type].to_s.delete_suffix('[]')))&.typmod_input
+        value = read_host_text(value, input_host, mod, column[:type].end_with?('[]'))
+        source = Expression.new(kind: :source, type: column[:type])
+      end
       if source && (target = column[:type]).is_a?(String) && host_assignable?(Types.normalize(source.type).to_s, target)
         value = host_assign_value(value, Types.normalize(source.type).to_s, target) unless value.nil?
         source = Expression.new(kind: :source, type: target)
@@ -1885,10 +1978,15 @@ module JedNative
     def fold_admitted?(expression)
       case expression.kind
       when :host_call, :host_cast then expression.value.volatility == :immutable
-      when :host_typmod then true
+      when :host_typmod, :host_typmod_input then true
+      when :binary
+        return false if expression.value == '||' && expression.args.any? { |arg| host_type(arg.type)&.codec == 'timestamptz_io' }
+        super
       when :cast
         type, source = expression.type.to_s, expression.args&.first&.type.to_s
         if host_involved?(type) || host_involved?(source)
+          return false if host_type(source)&.codec == 'timestamptz_io' && type == 'text'
+          return false if (read = host_type(type)&.session_read) && source == 'text' && read.call(expression.args.first.value.to_s)
           return !type.end_with?(']') && !source.end_with?(']')
         end
         super
@@ -1914,6 +2012,19 @@ JedNative::Engine.prepend(JedNative::HostEngine)
 module JedNative
   # A host aggregate's name is an aggregate's wherever the current environment registers it.
   module HostAggregateNames
+    # The SQL call's arity disambiguates a scalar from a preloaded
+    # aggregate sharing its name, before grouping or clause checks.
+    def aggregate_call?(node)
+      name = node[:name]
+      return false unless aggregate?(name)
+      entries = HostRegistry.current.aggregates[name]
+      return true unless entries && !entries.empty?
+      count = (node[:args] || []).count { |a| a[:kind] != :star } + Array(node[:within_group]).size
+      return true if node[:within_group] || entries.any? { |entry| entry.args.length == count }
+      engine = HostRegistry.engine
+      !engine || !engine.host_functions_named(name).any? { |entry| entry.args.size == count }
+    end
+
     def aggregate?(name)
       super || begin
         aggregates = HostRegistry.current.aggregates
@@ -1988,20 +2099,33 @@ module JedNative
             end
           end
         end
+        if !host && host_param?(node[:left]) && host_param?(node[:right]) && !@engine.builtin_operator_symbol?(op)
+          operator = @engine.resolve_host_operator(op, operators, left, right)
+          if operator
+            constrain(node[:left], operator.left)
+            constrain(node[:right], operator.right)
+            return operator.function.result
+          end
+        end
         unless host
           begin
             return super
           rescue Error
             operator = @engine.resolve_host_operator(op, operators, left, right)
             raise unless operator
+            constrain(node[:left], operator.left) if host_param?(node[:left])
+            constrain(node[:right], operator.right) if host_param?(node[:right])
             return operator.function.result
           end
         end
         operator = @engine.resolve_host_operator(op, operators, left, right)
+        if !operator && @engine.host_text_operator?(op) && [left, right].any? { |arg| @engine.registered_cast(arg.type, 'text')&.context == :implicit }
+          return 'boolean'
+        end
         raise Error.new('42883', "operator does not exist: #{left.type} #{op} #{right.type}") unless operator
         operator.function.result
       when :call
-        if @engine.host_aggregate_name?(node[:name]) && !(node[:args] || []).empty?
+        if @engine.host_aggregate_name?(node[:name]) && Functions.aggregate_call?(node) && !(node[:args] || []).empty?
           types = (node[:args] || []).map { |arg| arg.is_a?(Hash) && arg[:kind] == :star ? nil : expression(arg, scope) }
           unless types.include?(nil)
             builtin = begin

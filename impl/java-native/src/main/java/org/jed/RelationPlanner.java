@@ -42,7 +42,7 @@ final class RelationPlanner {
         if (syntax instanceof SqlParser.TableFunction function) {
             QueryEnvironment scope = environment.lateralPrefix() == null ? environment : environment.child(environment.lateralPrefix());
             if (function.call().star()) {
-                if (AggregatePlan.aggregateName(function.call().name())) throw new SqlException("42803", "aggregate in FROM");
+                if (AggregatePlan.aggregateCall(function.call())) throw new SqlException("42803", "aggregate in FROM");
                 scope.resolver().checkScalarStar(function.call());
             }
             RelationPlan source = JsonRecordPlan.recognized(function.call().name()) ? new JsonRecordPlan(function, scope) : new TableFunctionPlan(function, scope);
@@ -175,6 +175,7 @@ final class RelationPlanner {
                         public List<ScalarPlan.Binding> bindings() { return bindings; }
                         public List<String> names() { return source.names(); }
                         public List<SqlType> types() { return source.types(); }
+                        public List<SqlType> declaredTypes() { return source.declaredTypes(); }
                         public Row next(CostMeter meter) { return source.next(meter); }
                         public PlanNode explain(boolean verbose) { return source.explain(verbose); }
                         public void requireAnalyze() { source.requireAnalyze(); }
@@ -201,7 +202,7 @@ final class RelationPlanner {
         try {
             if (aliases.size() > input.types().size()) throw new SqlException("42P10", "too many relation column aliases");
             List<ScalarPlan.Binding> bindings = new ArrayList<>();
-            for (int c = 0; c < input.types().size(); c++) bindings.add(new ScalarPlan.Binding(qualifier, c < aliases.size() ? aliases.get(c) : input.names().get(c), input.types().get(c), false, false, input.collations().get(c).asColumn()));
+            for (int c = 0; c < input.types().size(); c++) bindings.add(new ScalarPlan.Binding(qualifier, c < aliases.size() ? aliases.get(c) : input.names().get(c), input.declaredTypes().get(c), false, false, input.collations().get(c).asColumn()));
             return new RelationPlan() {
                 private QueryPlan current = input;
                 private SqlParser.Statement body = relationBody;
@@ -233,6 +234,7 @@ final class RelationPlanner {
                 public List<ScalarPlan.Binding> bindings() { return List.copyOf(bindings); }
                 public List<String> names() { return bindings.stream().map(ScalarPlan.Binding::name).toList(); }
                 public List<SqlType> types() { return input.types(); }
+                public List<SqlType> declaredTypes() { return input.declaredTypes(); }
                 public void touch(boolean[] mask) { if (input instanceof RecursivePlan.Working working) working.touch(mask); }
                 public boolean projectedResult() { return relationBody != null; }
                 public void collect(RowSpool target, CostMeter meter) {
@@ -379,6 +381,7 @@ final class RelationPlanner {
             public List<FunctionalKey> functionalKeys() { return input.functionalKeys(); }
             public List<String> names() { return input.names(); }
             public List<SqlType> types() { return input.types(); }
+            public List<SqlType> declaredTypes() { return input.declaredTypes(); }
             public void touch(boolean[] columns) { input.touch(columns); }
             public boolean orderedBy(List<SqlParser.Order> order) { return input.orderedBy(order); }
             public boolean push(SqlParser.Expr predicate) { return input.push(predicate); }
@@ -404,6 +407,7 @@ final class RelationPlanner {
             public List<ScalarPlan.Binding> bindings() { return input.bindings(); }
             public List<String> names() { return input.names(); }
             public List<SqlType> types() { return input.types(); }
+            public List<SqlType> declaredTypes() { return input.declaredTypes(); }
             public void touch(boolean[] columns) { boolean[] full = new boolean[columns.length]; java.util.Arrays.fill(full, true); input.touch(full); }
             public Row next(CostMeter meter) { Row row = input.next(meter); if (row != null) { meter.charge(Costs.ROW_PRODUCED); meter.guard(); emitted++; } return row; }
             public void close() { input.close(); }
@@ -420,7 +424,7 @@ final class RelationPlanner {
         if (group.columns().size() > visible.size()) { source.close(); throw new SqlException("42P10", "too many relation column aliases"); }
         for (int i = 0; i < visible.size(); i++) {
             var original = source.bindings().get(visible.get(i));
-            bindings.add(new ScalarPlan.Binding(List.of(group.alias()), i < group.columns().size() ? group.columns().get(i) : original.name(), original.type(), false, false, original.collation().asColumn()));
+            bindings.add(new ScalarPlan.Binding(List.of(group.alias()), i < group.columns().size() ? group.columns().get(i) : original.name(), original.declaredType(), false, false, original.collation().asColumn()));
         }
         List<ScalarPlan.Binding> result = List.copyOf(bindings);
         return new RelationPlan() {

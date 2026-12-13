@@ -97,7 +97,15 @@ module JedNative
         call = source[:expr] || source[:call] || source
         args = (call[:args] || []).map { |arg| plan_compile(arg, []) }
         count = 1000
-        if call[:name] == 'generate_series'
+        if (candidates = set_candidates(call))
+          sig, = bind_host_signature(call, args, candidates)
+          count = sig.rows
+          if stream_set?(statement) && statement[:limit] && !statement[:where]
+            limit = plan_constant(plan_compile(statement[:limit], []))
+            offset = statement[:offset] && plan_constant(plan_compile(statement[:offset], []))
+            count = [count, limit + offset.to_i].min if limit
+          end
+        elsif call[:name] == 'generate_series'
           first, last, step = args.map { |arg| plan_constant(arg) }
           step ||= 1
           values = [first, last, step]
@@ -118,7 +126,7 @@ module JedNative
             count = 0
           end
         end
-        work = args.sum { |arg| expression_work(arg) } + (call[:name] == 'generate_series' ? 0 : 1)
+        work = args.sum { |arg| expression_work(arg) } + (sig ? count * sig.cost : (call[:name] == 'generate_series' ? 0 : 1))
         plan_node("SRF #{call[:name]}", '-', count, count + work)
       when :table
         name = source[:name]

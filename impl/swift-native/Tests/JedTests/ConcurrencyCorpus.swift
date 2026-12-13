@@ -5,7 +5,7 @@ import Foundation
 /// records. It never rewrites SQL or changes a schedule's expected values.
 struct ConcurrencyCorpusFile {
     enum Operation {
-        case open(String, writable: Bool, blocks: Bool)
+        case open(String, mode: String, blocks: Bool)
         case record(String, SQLCorpusFile.Record)
         case end(String, String)
         case expect(String, UInt64)
@@ -62,13 +62,13 @@ struct ConcurrencyCorpusFile {
             let operation: Operation
             switch first {
             case "open":
-                guard (3...4).contains(words.count), words[2] == "read" || words[2] == "write",
+                guard (3...4).contains(words.count), ["read", "write", "autocommit"].contains(words[2]),
                       words.count == 3 || words[3] == "blocks" else {
-                    throw SQLCorpusError("line \(line): expected open <session> read|write [blocks]")
+                    throw SQLCorpusError("line \(line): expected open <session> read|write|autocommit [blocks]")
                 }
                 let blocks = words.count == 4
                 guard !blocks || words[2] == "write" else { throw SQLCorpusError("line \(line): only writers can block") }
-                operation = .open(words[1], writable: words[2] == "write", blocks: blocks)
+                operation = .open(words[1], mode: words[2], blocks: blocks)
             case "commit", "rollback", "close":
                 guard words.count == 2 else { throw SQLCorpusError("line \(line): expected \(first) <session>") }
                 operation = .end(words[1], first)
@@ -149,13 +149,15 @@ final class ConcurrencyCorpusRunner {
             report.steps += 1
             do {
                 switch step.operation {
-                case .open(let name, let writable, let blocks):
+                case .open(let name, let mode, let blocks):
                     guard sessions[name] == nil, blocked != name else { throw SQLCorpusError("session \(name) is already open") }
                     if blocks {
                         guard holder != nil else { throw SQLCorpusError("blocked writer \(name) has no gate holder") }
                         guard blocked == nil else { throw SQLCorpusError("a writer is already queued") }
                         blocked = name
-                    } else if writable {
+                    } else if mode == "autocommit" {
+                        sessions[name] = OpenSession(session: try database.session(), writable: false)
+                    } else if mode == "write" {
                         guard holder == nil else { throw SQLCorpusError("writer gate is held; schedule must use blocks") }
                         sessions[name] = OpenSession(session: try database.writeSession(), writable: true)
                         holder = name

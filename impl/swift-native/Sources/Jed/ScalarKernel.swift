@@ -3,7 +3,7 @@
 /// function. Unsupported binders are rejected even when present in the data.
 internal struct ScalarKernel: Sendable {
     private enum Operation: Sendable {
-        case integer(String, ScalarType), text(String), floatAbsolute
+        case integer(String, ScalarType), text(String), floatAbsolute, arithmetic(String), negate, absolute, boolean
     }
     private let operation: Operation
     private let result: SQLType
@@ -11,7 +11,8 @@ internal struct ScalarKernel: Sendable {
 
     init(_ name: String, function: HostFunction) throws {
         let error = JedError("22023", "invalid engine kernel registration: \(name)")
-        guard let fact = GeneratedSpec.scalarKernels.first(where: { $0.name == name }),
+        guard let fact = GeneratedSpec.kernels[name], fact.offered, fact.cost == "operator_eval",
+              fact.strict, fact.volatility == "immutable",
               function.cost == GeneratedSpec.costs.first(where: { $0.id == "operator_eval" })?.weight,
               function.volatility == .immutable, function.crossCore,
               function.argumentTypes.count == fact.arguments.count,
@@ -20,11 +21,18 @@ internal struct ScalarKernel: Sendable {
         self.fact = fact
         result = function.resultType
         switch name {
-        case "text_upper", "text_lower", "text_btrim", "text_ltrim", "text_rtrim", "text_concat":
+        case "text_upper", "text_lower", "text_btrim", "text_ltrim", "text_rtrim", "text_concat", "text_length":
             operation = .text(String(name.dropFirst(5)))
         case "float_abs":
             guard function.argumentTypes.first == result else { throw error }
             operation = .floatAbsolute
+        case "time_sub", "decimal_sub", "float_sub", "interval_sub": operation = .arithmetic("-")
+        case "decimal_add", "float_add", "interval_add": operation = .arithmetic("+")
+        case "decimal_mul", "float_mul": operation = .arithmetic("*")
+        case "decimal_div", "float_div": operation = .arithmetic("/")
+        case "decimal_neg", "float_neg", "interval_neg": operation = .negate
+        case "decimal_abs": operation = .absolute
+        case "boolean_eq", "boolean_not": operation = .boolean
         default:
             let parts = name.split(separator: "_")
             guard let lane = fact.result.classes.first, let code = LayoutClass.code(lane),
@@ -39,6 +47,23 @@ internal struct ScalarKernel: Sendable {
     func evaluate(_ values: [SQLValue], context: ExpressionContext,
                   environment: ScalarFunctions.Environment, constant: Bool) throws -> SQLValue {
         switch operation {
+        case .arithmetic(let op):
+            return try context.arithmetic(op, values[0], values[1], type: TypeDescriptor(result), constant: constant)
+        case .negate:
+            switch values[0] {
+            case .decimal(let n): return .decimal(n.negated())
+            case .f32, .f64: return try FloatFunctions.unary(op: "-", value: values[0])
+            case .interval(let n): return .interval(try TemporalFunctions.negate(n))
+            default: throw JedError("42804", "invalid negation operand")
+            }
+        case .absolute:
+            guard case .decimal(let n) = values[0] else { throw JedError("42804", "decimal argument required") }
+            return .decimal(n.absolute())
+        case .boolean:
+            guard case .boolean(let a) = values[0] else { throw JedError("42804", "boolean argument required") }
+            if values.count == 1 { return .boolean(!a) }
+            guard case .boolean(let b) = values[1] else { throw JedError("42804", "boolean argument required") }
+            return .boolean(a == b)
         case .floatAbsolute:
             return try FloatFunctions.call(name: "abs", args: values, meter: context.meter)
         case .text(let name):
@@ -46,6 +71,7 @@ internal struct ScalarKernel: Sendable {
             switch name {
             case "upper": return .text(environment.unicode.upper(text))
             case "lower": return .text(environment.unicode.lower(text))
+            case "length": return .integer(Int64(text.scalarCount))
             case "concat":
                 return try context.arithmetic("||", values[0], values[1], type: TypeDescriptor(result), constant: constant)
             default:
@@ -80,7 +106,7 @@ internal struct ScalarKernel: Sendable {
     }
 }
 
-private extension KernelSlot {
+internal extension KernelSlot {
     func admits(_ type: SQLType) -> Bool {
         switch type {
         case .host(let host): return classes.contains(host.layoutClass.description)

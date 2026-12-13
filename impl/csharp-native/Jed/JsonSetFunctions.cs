@@ -5,9 +5,9 @@ namespace Jed;
 /// <summary>Native JSON set-returning kernels; the query layer supplies relation binding.</summary>
 internal static class JsonSetFunctions
 {
-    internal static bool TryResolve(Expression expression, out Resolved result, out BoundColumn[] columns, SqlField[]? definitions = null)
+    internal static bool TryResolve(Expression expression, Catalog catalog, out Resolved result, out BoundColumn[] columns, SqlField[]? definitions = null)
     {
-        if (expression.Op == "json_table") { result = JsonTable.Resolve(expression, out columns); return true; }
+        if (expression.Op == "json_table") { result = JsonTable.Resolve(expression, catalog, out columns); return true; }
         if (JsonRecord.TryResolve(expression, definitions, out result, out columns)) return true;
         result = null!; columns = []; var name = expression.Text; var binary = name.StartsWith("jsonb", StringComparison.Ordinal);
         if (name is "jsonb_path_query" or "jsonb_path_query_tz")
@@ -25,7 +25,7 @@ internal static class JsonSetFunctions
         result = new("json_srf", type, default, [argument], name);
         columns = stem.StartsWith("each", StringComparison.Ordinal) ? [new("key", SqlType.Text), new("value", type)] : [new(stem == "object_keys" ? name : "value", type)]; return true;
     }
-    internal static async IAsyncEnumerable<SqlValue[]> Rows(Resolved call, Meter meter, [EnumeratorCancellation] CancellationToken cancellationToken)
+    internal static async IAsyncEnumerable<SqlValue[]> Rows(Resolved call, Meter meter, Catalog catalog, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         if (call.Op == "json_table")
         {
@@ -36,7 +36,7 @@ internal static class JsonSetFunctions
         for (var i = 0; i < args.Length; i++) args[i] = await Evaluate.ExprAsync(call.Args[i], meter).ConfigureAwait(false);
         if (call.Op == "json_record")
         {
-            foreach (var row in JsonRecord.Rows(call, args, meter.Temporal))
+            foreach (var row in JsonRecord.Rows(call, args, meter, catalog))
             {
                 meter.Checkpoint(cancellationToken); meter.Charge(Costs.GeneratedRow); meter.Guard(); yield return row;
             }

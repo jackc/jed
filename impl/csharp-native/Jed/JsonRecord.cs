@@ -28,7 +28,7 @@ internal static class JsonRecord
         result = new("json_record", recordType, default, args.ToArray(), name);
         columns = recordType.Fields.Select(field => new BoundColumn(field.Name, field.Type)).ToArray(); return true;
     }
-    internal static IEnumerable<SqlValue[]> Rows(Resolved call, SqlValue[] args, TemporalContext context)
+    internal static IEnumerable<SqlValue[]> Rows(Resolved call, SqlValue[] args, Meter meter, Catalog catalog)
     {
         var input = args[^1]; var basis = args.Length == 2 ? args[0] : SqlValue.Null(call.Type); var set = call.Text.EndsWith("recordset", StringComparison.Ordinal);
         if (input.IsNull)
@@ -41,24 +41,28 @@ internal static class JsonRecord
         if (!set)
         {
             if (raw && node.Kind == SqlJsonKind.Object) node = JsonInput.Parse(node.Verbatim, canonical: false);
-            yield return Fields(node, call.Type, basis, context, raw); yield break;
+            yield return Fields(node, call.Type, basis, meter.Temporal, raw, meter, catalog); yield break;
         }
         if (node.Kind != SqlJsonKind.Array) throw new SqlException("22023", "recordset requires an array of objects");
         foreach (var row in node.Elements)
         {
             var decoded = raw && row.Kind != SqlJsonKind.Array ? JsonInput.Parse(row.Verbatim, canonical: false) : row;
-            yield return Fields(decoded, call.Type, basis, context, raw);
+            yield return Fields(decoded, call.Type, basis, meter.Temporal, raw, meter, catalog);
         }
     }
-    private static SqlValue[] Fields(SqlJsonNode node, SqlType type, SqlValue basis, TemporalContext context, bool raw)
+    private static SqlValue[] Fields(SqlJsonNode node, SqlType type, SqlValue basis, TemporalContext context, bool raw, Meter? meter = null, Catalog? catalog = null)
     {
         if (node.Kind != SqlJsonKind.Object) throw new SqlException("22023", "record requires an object");
         var members = new Dictionary<string, SqlJsonNode>(StringComparer.Ordinal); foreach (var member in node.Members) members[member.Key] = member.Value;
         var values = basis.IsNull ? type.Fields.Select(field => SqlValue.Null(field.Type)).ToArray() : basis.AsComposite().Fields.ToArray();
         for (var i = 0; i < values.Length; i++)
         {
-            var field = type.Fields[i]; if (!members.TryGetValue(field.Name, out var member)) continue;
-            values[i] = Resolve.ApplyModifier(Convert(member, field.Type, context, values[i], raw), field.Spec);
+            var field = type.Fields[i];
+            if (members.TryGetValue(field.Name, out var member))
+                values[i] = Resolve.ApplyModifier(Convert(member, field.Type, context, values[i], raw), field.Spec);
+            else if (!basis.IsNull) continue;
+            if (meter is not null && catalog is not null)
+                DomainPlan.Apply(field.Spec with { Domain = field.Domain }, values[i], meter, catalog);
             if (field.NotNull && values[i].IsNull) throw new SqlException("23502", "null composite field");
         }
         return values;

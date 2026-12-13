@@ -483,7 +483,10 @@ internal final class ExplainTree {
         case .constraints: return Int64(image.tables.reduce(0) { $0 + $1.checks.count + $1.foreignKeys.count + $1.exclusions.count + $1.indexes.filter { $0.unique && $0.isConstraint }.count })
         case .statistics: return Int64(image.statistics.count)
         case .sequences: return Int64(image.sequences.count)
-        case .types: return Int64(image.composites.count)
+        case .types: return Int64(image.composites.count + image.enums.count + image.domains.count)
+        case .functions, .operators, .aggregates, .casts:
+            guard plan.sourceDomain == DomainNames.main else { return 0 }
+            return Int64(image.definitions.filter { $0.group == plan.kind.definitionGroup }.count)
         case .fields: return Int64(image.composites.reduce(0) { $0 + $1.fields.count })
         case .views: return Int64(image.views.filter { !$0.materialized }.count)
         case .matviews: return Int64(image.views.filter(\.materialized).count)

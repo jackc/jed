@@ -3,16 +3,45 @@
 module JedNative
   # Registered Ruby code is an explicit host boundary. SQL can call these
   # functions, but cannot register code or obtain arbitrary Ruby dispatch.
+  class HostCallContext
+    def initialize(engine, volatility)
+      @engine, @volatility = engine, volatility
+    end
+
+    def charge = @engine.charge
+
+    def reserve(bytes)
+      raise Error.new('22023', 'invalid reservation') if bytes.negative?
+      @engine.consume_scalar_bytes(bytes)
+    end
+
+    def timezone_offset(instant)
+      raise Error.new('38004', 'immutable function cannot read session state') if @volatility == :immutable
+      charge
+      @engine.timezone_at(instant.micros).first
+    end
+
+    def random(count)
+      raise Error.new('38004', 'random input requires volatile function') unless @volatility == :volatile
+      @engine.host_random(count)
+    end
+  end
+
   class HostFunction
+    attr_reader :strict, :component, :context, :size_cost
     attr_reader :name, :args, :result, :cost, :volatility, :cross_core,
                 :component_id, :semantic_version, :kernel, :batch_kernel, :result_bounds, :lane_kernel
     def initialize(name, args:, returns:, cost: 1, volatility: :volatile,
                    cross_core: false, component_id: nil, semantic_version: 0,
-                   kernel: nil, batch_kernel: nil, lane_kernel: nil, &block)
+                   kernel: nil, batch_kernel: nil, lane_kernel: nil, strict: true, component: nil,
+                   context: false, size_cost: 0, registration: nil, &block)
+      @registration = registration
+      @strict, @component, @context, @size_cost = strict, component&.dup&.freeze, context, size_cost
+      raise Error.new('22023', 'invalid size cost') unless size_cost.is_a?(Integer) && size_cost >= 0
       @name = String(name).dup.freeze
       @args = args.map { |type| Types.normalize(type).freeze }.freeze
       @result = Types.normalize(returns).freeze
-      unless (@args + [@result]).all? { |type| TypeDirectory.preloaded?(type) || type.match?(/\A[a-z_][a-z0-9_]*\z/) && !Types::BUILTIN_NAMES.include?(type) }
+      unless registration || is_a?(InternalFunction) || (@args + [@result]).all? { |type| TypeDirectory.preloaded?(type) || type.match?(/\A[a-z_][a-z0-9_]*\z/) && !Types::BUILTIN_NAMES.include?(type) }
         raise Error.new('42704', 'host functions require existing scalar types')
       end
       raise Error.new('22023', 'host function cost must be nonnegative') unless cost.is_a?(Integer) && cost >= 0
@@ -28,12 +57,16 @@ module JedNative
       freeze
     end
     def dependency
+      return @registration.dependency if @registration
       { name: @name, arg_types: @args,
         result: @result, component_id: @component_id,
         semantic_version: @semantic_version }
     end
     def call(arguments)
       arguments = arguments.map { |value| HostValues.copy(value) }
+      if @kernel && @context
+        return @kernel.call(HostCallContext.new(HostRegistry.engine, @volatility), *arguments)
+      end
       return @kernel.call(*arguments) if @kernel
       return call_lane(arguments) if @lane_kernel
       out = []
@@ -81,7 +114,7 @@ module JedNative
     end
 
     def call_one(argument)
-      return call([argument]) unless @kernel
+      return call([argument]) unless @kernel && !@context
       @kernel.call(HostValues.copy(argument))
     end
   end
@@ -104,7 +137,7 @@ module JedNative
 
   module HostFunctionBindings
     def function(node, scope, wanted)
-      return super unless @engine.host_function_name?(node[:name])
+      return super unless @engine.host_function_name?(node[:name]) && !Functions.aggregate_call?(node)
       node = @engine.expand_function_arguments(node) { |arg| binding_operand(arg, scope) }
       types = (node[:args] || []).map { |arg| expression(arg, scope) }
       return super if @engine.builtin_function_signature?(node[:name], types)
@@ -145,6 +178,12 @@ module JedNative
       end
       @native_host_functions.fetch(name, NO_HOST_FUNCTIONS)
     end
+    def host_random(count)
+      raise Error.new('22023', 'invalid random byte count') unless count.is_a?(Integer) && count.between?(0, 65_536)
+      bytes = @environment.random.bytes(count)
+      raise Error.new('58000', 'random source returned wrong byte count') unless bytes.bytesize == count
+      bytes
+    end
     def host_function_name?(name) = !host_functions_named(name).empty?
     def builtin_function_name?(name)
       FunctionCatalog::SIGNATURES.key?(name) || Functions.aggregate?(name) ||
@@ -153,6 +192,7 @@ module JedNative
            mode percentile_cont percentile_disc timezone date_trunc mod div gcd lcm width_bucket json_object_agg jsonb_object_agg].include?(name)
     end
     def builtin_function_signature?(name, types)
+      return true if %w[mod div gcd lcm].include?(name) && types.all? { |type| Types::INTEGER_BITS.key?(type) || type == 'decimal' }
       !!Functions.resolve_signature(name, types)
     rescue Error => error
       raise unless error.sqlstate == '42883'
@@ -173,6 +213,7 @@ module JedNative
           index += 1
         end
         next unless matches
+        next if candidate && entry.component != candidate.component
         raise Error.new('42725', "function #{name} is ambiguous") if candidate
         candidate = entry
       end
@@ -187,6 +228,7 @@ module JedNative
         end
         return resolved
       end
+      return super if Functions.aggregate_call?(node)
       arguments = (node[:args] || []).map { |arg| compile(arg, columns) }
       return super if builtin_function_signature?(node[:name], arguments.map(&:type))
       begin
@@ -218,19 +260,21 @@ module JedNative
       if value.equal?(HostBatches::MISSING_OUTCOME)
         if expression.args.length == 1
           argument = evaluate(expression.args[0], row, group)
-          if function.is_a?(InternalFunction) && domain_type(function.definition[:args].first)
-            domain_check_direct(argument, function.definition[:args].first)
+          if function.is_a?(InternalFunction) && domain_erase(function.definition[:args].first)
+            domain_check(argument, function.definition[:args].first)
           end
-          return nil if argument.nil?
+          return nil if function.strict && argument.nil?
+          charge(function.size_cost * argument.bytesize) if function.size_cost.positive? && argument
           value = function.call_one(argument)
         else
           values = expression.args.map { |argument| evaluate(argument, row, group) }
           if function.is_a?(InternalFunction)
             function.definition[:args].each_with_index do |t, i|
-              domain_check_direct(values[i], t) if domain_type(t)
+              domain_check(values[i], t) if domain_erase(t)
             end
           end
-          return nil if values.any?(&:nil?)
+          return nil if function.strict && values.any?(&:nil?)
+          charge(function.size_cost * values.compact.sum(&:bytesize)) if function.size_cost.positive?
           value = function.call(values)
         end
       end

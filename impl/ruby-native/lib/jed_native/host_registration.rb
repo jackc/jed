@@ -70,6 +70,24 @@ module JedNative
       with(host: @host.with(casts: @host.casts.merge([source, target] => cast)))
     end
 
+    def register_kernel_cast(source, target, kernel, context = :explicit, cost: nil)
+      source, target = Types.normalize(source), Types.normalize(target)
+      slots = [source, target].map do |type|
+        host = @host.type(type)
+        host ? HostType.layout_name(host.cls, host.width) : FunctionCatalog::KERNEL_CLASSES[type]
+      end
+      unless slots.all? { |slot| %w[int16 int32 int64].include?(slot) } && kernel == slots.join('_to_')
+        raise Error.new('22023', 'integer conversion kernel does not match cast')
+      end
+      target_type = @host.type(target)
+      fn = HostFunction.new(kernel, args: [source], returns: target, volatility: :immutable, cross_core: true,
+                            component_id: kernel) do |v|
+        n = v.is_a?(HostValue) ? v.int : v
+        target_type ? target_type.value(target_type.check_lane(n)) : Types.check_integer(n, target)
+      end
+      with(functions: @functions + [fn]).register_cast(source, target, kernel, context, cost: cost).with(functions: @functions)
+    end
+
     def register_operator(symbol, function_name, left, right, commutator: nil, negator: nil, restrict: :opaque)
       symbol = symbol.to_s
       left, right = Types.normalize(left), Types.normalize(right)

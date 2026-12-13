@@ -23,9 +23,20 @@ public final class Environment {
     public Builder toBuilder() { Builder builder = new Builder(); builder.functions.addAll(functions); builder.hosts = hosts.copy(); builder.unicode.addAll(unicode); builder.timeZones.addAll(timeZones); builder.random = random; builder.clock = clock; builder.keyEntropy = keyEntropy; return builder; }
     public static final class Builder {
         private final List<HostFunction> functions = new ArrayList<>();
+        public Builder registerKernel(HostKernel kernel) {
+            if (hosts.kernels.putIfAbsent(kernel.name(), kernel) != null)
+                throw new SqlException("42723", "duplicate kernel name " + kernel.name());
+            return this;
+        }
         public Builder registerFunction(HostFunction function) {
             java.util.Objects.requireNonNull(function);
             for (HostFunction prior : functions) if (prior.name().equals(function.name()) && prior.arguments().equals(function.arguments())) throw new SqlException("42723", "duplicate host function signature: " + function.name());
+            for (var aggregate : hosts.kernelAggregates)
+                if (aggregate.name().equals(function.name()) && function.arguments().size() == aggregate.args().size())
+                    throw new SqlException("42723", "a host aggregate has the same name and arity: " + function.name());
+            for (HostAggregate aggregate : hosts.aggregates)
+                if (aggregate.name().equals(function.name()) && function.arguments().size() == aggregate.arguments().size())
+                    throw new SqlException("42723", "a host aggregate has the same name and arity: " + function.name());
             functions.add(function); return this;
         }
         private HostRegistry hosts = new HostRegistry();
@@ -41,6 +52,23 @@ public final class Environment {
         public Builder registerOperator(String symbol, String function, String left, String right) { return registerOperator(symbol, function, left, right, null); }
         public Builder registerOperator(String symbol, String function, String left, String right, String commutator) {
             hosts.registerOperator(functions, symbol, function, left, right, commutator); return this; }
+        public Builder registerOperator(String symbol, String function, String left, String right, String commutator, String restrict) {
+            int selectivity = List.of("opaque", "match", "matching").indexOf(restrict);
+            if (selectivity < 0) throw new SqlException("22023", "unknown restriction class");
+            hosts.registerOperator(functions, symbol, function, left, right, commutator);
+            var op = hosts.operators.removeLast();
+            if (op.function().result() != SqlType.BOOLEAN) throw new SqlException("42P13", "restriction requires boolean result");
+            hosts.operators.add(new HostRegistry.Operator(symbol, op.function(), op.left(), op.right(), commutator, selectivity));
+            return this;
+        }
+        /** Register a plain aggregate implemented by an engine kernel. */
+        public Builder registerEngineAggregate(String name, List<String> arguments, String kernel) {
+            var aggregate = SqlAggregates.engine(name, arguments, kernel, hosts::named);
+            if (hosts.kernelAggregates.stream().anyMatch(a -> a.key().equals(aggregate.key()))
+                    || functions.stream().anyMatch(f -> f.name().equals(name) && f.arguments().size() == arguments.size()))
+                throw new SqlException("42723", "duplicate aggregate signature: " + aggregate.key());
+            hosts.kernelAggregates.add(aggregate); return this;
+        }
         /** Registers a host aggregate (extensibility.md §4.2.3). */
         public Builder registerAggregate(HostAggregate aggregate) { hosts.registerAggregate(functions, java.util.Objects.requireNonNull(aggregate)); return this; }
         public Builder registerGinOpclass(String type, HostGinOpclass opclass) { hosts.registerGinOpclass(type, java.util.Objects.requireNonNull(opclass)); return this; }

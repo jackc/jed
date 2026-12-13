@@ -106,7 +106,16 @@ internal static partial class StatementExecution
                 }
                 case DerivedRelation derived: Query(derived.Query, [], ctes); break;
                 case SetRelation set: Query(set.Left, scope, ctes); Query(set.Right, scope, ctes); break;
-                case FunctionRelation function: Expr(function.Function, scope, ctes); break;
+                case FunctionRelation function:
+                    Expr(function.Function, scope, ctes);
+                    foreach (var text in (function.Definitions ?? []).Select(field => field.TypeName)
+                        .Concat(function.Function.Json?.Table?.Outputs().Select(field => field.Spec.Returning!) ?? []))
+                    {
+                        var spec = catalog.ParseType(text);
+                        if (spec.Domain is { } use) Add(3, use.Name);
+                        Type(spec.Type);
+                    }
+                    break;
                 case ValuesRelation values: foreach (var row in values.Values) foreach (var value in row) Expr(value, scope, ctes); break;
                 case GroupedRelation group: Relation(group.Source, scope, ctes); break;
                 case JoinedRelation join:

@@ -1,0 +1,533 @@
+# Fixed-order join selection and hash cardinalities (estimator.md §7.2, §9.2, §10.1).
+# requires: ddl.create_table, ddl.primary_key, ddl.composite_primary_key, dml.insert, dml.insert_select, query.select, query.qualified_column, query.aggregates, query.derived_table, query.cte, query.cte_recursive, query.cte_nested, query.union, query.values, query.set_returning, query.join_inner, query.join_left, query.logical_connectives, query.comparison_order, query.where_eq, query.hash_join, query.index_nested_loop, query.explain, query.explain_analyze, expr.arithmetic, cast.operator, types.i32, types.i64, resource.cost_metering
+
+statement ok
+CREATE TABLE pk_o (id bigint PRIMARY KEY, k bigint)
+
+statement ok
+CREATE TABLE pk_i (id bigint PRIMARY KEY, v bigint)
+
+statement ok
+INSERT INTO pk_o SELECT g, g % 3750 + 1 FROM generate_series(1, 7500) AS g
+
+statement ok
+INSERT INTO pk_i SELECT g, g * 3 FROM generate_series(1, 3000) AS g
+
+# A multi-leaf build beats repeated point descents. The PK caps the default 112,500 pairs at 7,500.
+# The 1,500 unmatched probes still deliver rows, with no entry check or ON evaluation at runtime.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*), max(i.v) FROM pk_o o LEFT JOIN pk_i i ON i.id = o.k
+----
+0
+Analyze
+cost=187509 rows=1
+1
+207009
+187509
+1
+Aggregate
+groups=0 aggs=2
+1
+207009
+187509
+2
+Hash Join
+left; keys=1; on:conjuncts=1
+7500
+192008
+172508
+3
+Scan pk_o
+Full scan; touched=1
+7500
+7505
+7505
+3
+Scan pk_i
+Full scan; touched=2
+3000
+3003
+3003
+
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*), max(i.v) FROM pk_o o JOIN pk_i i ON i.id = o.k
+----
+0
+Analyze
+cost=184509 rows=1
+1
+207009
+184509
+1
+Aggregate
+groups=0 aggs=2
+1
+207009
+184509
+2
+Hash Join
+inner; keys=1; on:conjuncts=1
+7500
+192008
+172508
+3
+Scan pk_o
+Full scan; touched=1
+7500
+7505
+7505
+3
+Scan pk_i
+Full scan; touched=2
+3000
+3003
+3003
+
+# Derived, materialized CTE and UNION ALL inputs stay on the physical left.
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM (SELECT k FROM pk_o) d JOIN pk_i i ON i.id = d.k
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+207009
+1
+Hash Join
+inner; keys=1; on:conjuncts=1
+7500
+199508
+2
+Subquery d
+-
+7500
+15005
+3
+Scan pk_o
+Full scan; touched=1
+7500
+15005
+2
+Scan pk_i
+Full scan; touched=1
+3000
+3003
+
+query ITTII nosort
+EXPLAIN WITH c AS MATERIALIZED (SELECT k FROM pk_o) SELECT count(*) FROM c JOIN pk_i i ON i.id = c.k
+----
+0
+WITH
+ctes=1
+1
+214509
+1
+CTE c
+materialized
+7500
+15005
+2
+Scan pk_o
+Full scan; touched=1
+7500
+15005
+1
+Aggregate
+groups=0 aggs=1
+1
+199504
+2
+Hash Join
+inner; keys=1; on:conjuncts=1
+7500
+192003
+3
+CTE Scan c
+-
+7500
+7500
+3
+Scan pk_i
+Full scan; touched=1
+3000
+3003
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM (SELECT k FROM pk_o UNION ALL SELECT k FROM pk_o) d JOIN pk_i i ON i.id = d.k
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+387014
+1
+Hash Join
+inner; keys=1; on:conjuncts=1
+15000
+372013
+2
+Subquery d
+-
+15000
+30010
+3
+Union
+all
+15000
+30010
+4
+Scan pk_o
+Full scan; touched=1
+7500
+15005
+4
+Scan pk_o
+Full scan; touched=1
+7500
+15005
+2
+Scan pk_i
+Full scan; touched=1
+3000
+3003
+
+# Two VALUES rows still favor a probe, including a miss.
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM (VALUES (1::bigint),(3001::bigint)) d(k) LEFT JOIN pk_i i ON i.id = d.k
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+79
+1
+Nested Loop
+left; on:conjuncts=1
+2
+76
+2
+Subquery d
+-
+2
+4
+3
+Values
+rows=2
+2
+4
+2
+Scan pk_i
+Index-nested-loop PK bound: id = join; touched=1
+2
+70
+
+# Both LEFT edges have a fixed position. Neither has to use a per-row probe.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT count(*), max(i.v) FROM pk_o o LEFT JOIN pk_i i ON i.id = o.k LEFT JOIN pk_i j ON j.id = i.id
+----
+0
+Analyze
+cost=342012 rows=1
+1
+391512
+342012
+1
+Aggregate
+groups=0 aggs=2
+1
+391512
+342012
+2
+Hash Join
+left; keys=1; on:conjuncts=1
+7500
+376511
+327011
+3
+Hash Join
+left; keys=1; on:conjuncts=1
+7500
+192008
+175511
+4
+Scan pk_o
+Full scan; touched=1
+7500
+7505
+7505
+4
+Scan pk_i
+Full scan; touched=2
+3000
+3003
+3003
+3
+Scan pk_i
+Full scan; touched=1
+3000
+3003
+3003
+
+# An ordinary constant seek plus a nested loop beats two sibling seeks.
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM (VALUES (1::bigint), (2::bigint)) d(k) JOIN pk_i i ON i.id = d.k WHERE i.id = 1
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+44
+1
+Nested Loop
+inner; on:conjuncts=1
+1
+42
+2
+Subquery d
+-
+2
+4
+3
+Values
+rows=2
+2
+4
+2
+Scan pk_i
+PK bound: id = 1; touched=1; filter:conjuncts=1
+1
+36
+
+# The division can raise an error, so hashing may not skip ON evaluations.
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM pk_o o LEFT JOIN pk_i i ON i.id = o.k AND 20 / o.id > 0
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+307506
+1
+Nested Loop
+left; on:conjuncts=2
+7500
+300005
+2
+Scan pk_o
+Full scan; touched=2
+7500
+7505
+2
+Scan pk_i
+Index-nested-loop PK bound: id = join; touched=1
+7500
+262500
+
+statement ok
+CREATE TABLE multi_i (region bigint, code bigint, PRIMARY KEY(region, code))
+
+statement ok
+INSERT INTO multi_i SELECT g % 10, g FROM generate_series(1, 3000) AS g
+
+# A single member of a composite PK proves no cap. The full key works in either order.
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM pk_o o LEFT JOIN multi_i m ON m.code = o.k
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+1669512
+1
+Hash Join
+left; keys=1; on:conjuncts=1
+112500
+1557011
+2
+Scan pk_o
+Full scan; touched=1
+7500
+7505
+2
+Scan multi_i
+Full scan; touched=1
+3000
+3006
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM pk_o o LEFT JOIN multi_i m ON m.code = o.k AND m.region = o.id
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+201213
+1
+Hash Join
+left; keys=2; on:conjuncts=2
+7500
+193712
+2
+Scan pk_o
+Full scan; touched=2
+7500
+7505
+2
+Scan multi_i
+Full scan; touched=2
+3000
+3006
+
+# An integer series cannot hash against a bigint key. Equal-width keys can.
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM generate_series(1, 7500) AS s(k) JOIN pk_i i ON i.id = s.k
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+285001
+1
+Nested Loop
+inner; on:conjuncts=1
+7500
+277500
+2
+SRF generate_series
+-
+7500
+7500
+2
+Scan pk_i
+Index-nested-loop PK bound: id = join; touched=1
+7500
+262500
+
+statement ok
+CREATE TABLE pk_small (id integer PRIMARY KEY, v bigint)
+
+statement ok
+INSERT INTO pk_small SELECT g, g * 3 FROM generate_series(1, 3000) AS g
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM generate_series(1, 7500) AS s(k) JOIN pk_small i ON i.id = s.k
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+127504
+1
+Hash Join
+inner; keys=1; on:conjuncts=1
+7500
+120003
+2
+SRF generate_series
+-
+7500
+7500
+2
+Scan pk_small
+Full scan; touched=1
+3000
+3003
+
+# Use the visible seed and preserve local materialization work under an inherited CTE.
+query ITTII nosort
+EXPLAIN WITH RECURSIVE c(k) AS (SELECT k FROM pk_o UNION ALL SELECT k FROM c WHERE false) SELECT count(*) FROM c LEFT JOIN pk_i i ON i.id = c.k
+----
+0
+WITH
+ctes=1
+1
+214509
+1
+CTE c
+materialized; recursive
+7500
+15005
+2
+Scan pk_o
+Full scan; touched=1
+7500
+15005
+1
+Aggregate
+groups=0 aggs=1
+1
+199504
+2
+Hash Join
+left; keys=1; on:conjuncts=1
+7500
+192003
+3
+CTE Scan c
+-
+7500
+7500
+3
+Scan pk_i
+Full scan; touched=1
+3000
+3003
+
+query ITTII nosort
+EXPLAIN WITH c AS MATERIALIZED (SELECT k FROM pk_o) SELECT count(*) FROM (WITH d AS MATERIALIZED (SELECT k FROM c) SELECT k FROM d) s LEFT JOIN pk_i i ON i.id = s.k
+----
+0
+WITH
+ctes=1
+1
+237009
+1
+CTE c
+materialized
+7500
+15005
+2
+Scan pk_o
+Full scan; touched=1
+7500
+15005
+1
+Aggregate
+groups=0 aggs=1
+1
+222004
+2
+Hash Join
+left; keys=1; on:conjuncts=1
+7500
+214503
+3
+Subquery s
+-
+7500
+30000
+4
+WITH
+ctes=1
+7500
+30000
+5
+CTE d
+materialized
+7500
+15000
+6
+CTE Scan c
+-
+7500
+15000
+5
+CTE Scan d
+-
+7500
+15000
+3
+Scan pk_i
+Full scan; touched=1
+3000
+3003

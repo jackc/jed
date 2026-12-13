@@ -1,7 +1,7 @@
 # Native Swift experiment
 
 The 2026-12-12 refresh pins the experiment to
-`75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`, including format **v91**, **1,055 SQL files**,
+`f923bb69e57540f50d301033f521203c963cc263`, including format **v91**, **1,061 SQL files**,
 **171 database fixtures**, **33 saved simulation regressions**, 22 generated profiles and
 35 process scenarios. The Swift implementation covers part of this target. See
 [VERIFICATION.md](VERIFICATION.md) for the Linux checks and outstanding gaps, and

@@ -72,7 +72,7 @@ module JedNative
     def host_registry
       return super if !@stored_definitions || @stored_definitions.empty?
       unless @operator_defs.equal?(@stored_definitions) && @operator_env.equal?(@environment)
-        registry = super
+        registry = bind_casts(super)
         operator_definitions.each do |defn|
           begin
             registry = bind_operator(defn, registry)

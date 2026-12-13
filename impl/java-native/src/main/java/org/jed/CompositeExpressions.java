@@ -51,7 +51,7 @@ final class CompositeExpressions {
         if (!base.type().isComposite()) throw new SqlException("42809", "field selection requires composite type");
         for (int i = 0; i < base.type().fields().size(); i++) if (base.type().fields().get(i).name().equals(access.name())) {
             int index = i; SqlType type = base.type().fields().get(i).type();
-            return new ScalarPlan.Expression(type, meter -> { meter.operation(); SqlValue value = base.run(meter); return value.isNull() ? SqlValue.nullValue(type) : value.asComposite().get(index); }, base.constant());
+            return new ScalarPlan.Expression(base.type().fields().get(index).declaredType(), meter -> { meter.operation(); SqlValue value = base.run(meter); return value.isNull() ? SqlValue.nullValue(type) : value.asComposite().get(index); }, base.constant());
         }
         throw new SqlException("42703", "field does not exist: " + access.name());
     }

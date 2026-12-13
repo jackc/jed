@@ -91,7 +91,7 @@ final class IndexDependencies {
             if (expression instanceof SqlParser.Subquery || expression instanceof SqlParser.Exists || expression instanceof SqlParser.In in && in.query() != null
                     || expression instanceof SqlParser.ArrayConstructor array && array.query() != null || expression instanceof SqlParser.Quantified quantified && quantified.query() != null)
                 throw new SqlException("0A000", "subquery in index expression");
-            if (expression instanceof SqlParser.Call call && AggregatePlan.aggregateName(call.name())) throw new SqlException("42803", "aggregate in index expression");
+            if (expression instanceof SqlParser.Call call && AggregatePlan.aggregateCall(call)) throw new SqlException("42803", "aggregate in index expression");
             for (SqlParser.Expr child : DefaultExpression.children(expression)) visit(child);
             if (expression instanceof SqlParser.Cast cast) cast(cast);
             else if (expression instanceof SqlParser.Call call) call(call);

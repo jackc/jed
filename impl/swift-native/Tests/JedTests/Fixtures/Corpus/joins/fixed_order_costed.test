@@ -1,0 +1,104 @@
+# Rows for the fixed-order plans in query/cost_plan_join_fixed_explain.test.
+# One fifth of the probes miss the inner PK. Keep duplicate probes and null-extended rows.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, ddl.index_partial, query.index_expr, query.index_partial, expr.coalesce, query.is_null, dml.insert, dml.insert_select, query.select, query.qualified_column, query.aggregates, query.derived_table, query.cte, query.cte_recursive, query.cte_nested, query.union, query.values, query.set_returning, query.join_inner, query.join_left, query.logical_connectives, query.comparison_order, query.where_eq, query.hash_join, query.index_nested_loop, expr.arithmetic, cast.operator, types.i32, types.i64, null.three_valued
+
+statement ok
+CREATE TABLE pk_o (id bigint PRIMARY KEY, k bigint)
+
+statement ok
+CREATE TABLE pk_i (id bigint PRIMARY KEY, v bigint)
+
+statement ok
+INSERT INTO pk_o SELECT g, g % 3750 + 1 FROM generate_series(1, 7500) AS g
+
+statement ok
+INSERT INTO pk_i SELECT g, g * 3 FROM generate_series(1, 3000) AS g
+
+query III nosort
+SELECT count(*), count(i.v), max(i.v) FROM pk_o o LEFT JOIN pk_i i ON i.id = o.k
+----
+7500
+6000
+9000
+
+query III nosort
+SELECT count(*), count(i.v), max(i.v) FROM pk_o o LEFT JOIN pk_i i ON i.id = o.k AND i.v <= 300
+----
+7500
+200
+300
+
+query III nosort
+SELECT count(*), count(j.v), max(j.v) FROM pk_o o LEFT JOIN pk_i i ON i.id = o.k LEFT JOIN pk_i j ON j.id = i.id
+----
+7500
+6000
+9000
+
+query I nosort
+SELECT count(*) FROM (SELECT k FROM pk_o) d JOIN pk_i i ON i.id = d.k
+----
+6000
+
+query I nosort
+WITH c AS MATERIALIZED (SELECT k FROM pk_o) SELECT count(*) FROM c JOIN pk_i i ON i.id = c.k
+----
+6000
+
+query I nosort
+SELECT count(*) FROM (SELECT k FROM pk_o UNION ALL SELECT k FROM pk_o) d JOIN pk_i i ON i.id = d.k
+----
+12000
+
+query II nosort
+SELECT count(*), count(i.v) FROM (VALUES (1::bigint), (3001::bigint), (NULL::bigint)) d(k) LEFT JOIN pk_i i ON i.id = d.k
+----
+3
+1
+
+query I nosort
+SELECT count(*) FROM (VALUES (1::bigint), (2::bigint)) d(k) JOIN pk_i i ON i.id = d.k WHERE i.id = 1
+----
+1
+
+statement ok
+CREATE TABLE pk_small (id integer PRIMARY KEY, v bigint)
+
+statement ok
+INSERT INTO pk_small SELECT g, g * 3 FROM generate_series(1, 3000) AS g
+
+query II nosort
+SELECT count(*), count(i.v) FROM generate_series(1, 7500) AS s(k) LEFT JOIN pk_small i ON i.id = s.k
+----
+7500
+3000
+
+# A rejected real match must never become a surviving null-extended row.
+statement ok
+CREATE INDEX pk_i_zero ON pk_i ((coalesce(v, 0)))
+
+query I nosort
+SELECT count(*) FROM pk_o o LEFT JOIN pk_i i ON i.id = o.k WHERE coalesce(i.v, 0) = 0
+----
+1500
+
+# A pushed ON key and a WHERE that accepts NULL cannot jointly justify a partial scan.
+statement ok
+CREATE INDEX pk_i_partial ON pk_i (v) WHERE id IS NULL
+
+query I nosort
+SELECT count(*) FROM pk_o o LEFT JOIN pk_i i ON i.id = o.k AND i.v = 3 WHERE i.id IS NULL
+----
+7498
+
+# The recursive edge has no estimate, but later consumers can use the seed.
+query I nosort
+WITH RECURSIVE c(k) AS (SELECT k FROM pk_o UNION ALL SELECT k FROM c WHERE false) SELECT count(*) FROM c LEFT JOIN pk_i i ON i.id = c.k
+----
+7500
+
+# A nested materialization can read a binding from the enclosing query.
+query I nosort
+WITH c AS MATERIALIZED (SELECT k FROM pk_o) SELECT count(*) FROM (WITH d AS MATERIALIZED (SELECT k FROM c) SELECT k FROM d) s LEFT JOIN pk_i i ON i.id = s.k
+----
+7500

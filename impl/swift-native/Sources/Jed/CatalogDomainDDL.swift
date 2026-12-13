@@ -10,7 +10,7 @@ internal extension CatalogDDL {
                                    context: context, meter: meter, requireWritable: requireWritable)
         }
         switch statement {
-        case .createType, .alterType, .createDomain, .alterDomain, .createTable, .createIndex, .createSequence, .createView, .alterView, .alterSequence, .alterTable: break
+        case .definition, .createType, .alterType, .createDomain, .alterDomain, .createTable, .createIndex, .createSequence, .createView, .alterView, .alterSequence, .alterTable: break
         default: return nil
         }
         let owner = settings.targetDomain

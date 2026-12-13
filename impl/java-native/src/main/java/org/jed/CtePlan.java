@@ -10,7 +10,7 @@ final class CtePlan implements AutoCloseable {
     private QueryPlan metadata;
     private boolean referenced, executed;
     private final List<String> names;
-    private final List<SqlType> types;
+    private final List<SqlType> types, declared;
     private final List<CollationDerivation> collations;
     private final boolean materialized;
     private RowSpool rows;
@@ -26,7 +26,7 @@ final class CtePlan implements AutoCloseable {
     boolean correlated() { return correlated; }
     CtePlan(Supplier<QueryPlan> factory, List<String> aliases, boolean materialized) {
         this.factory = factory; this.materialized = materialized; prepared = factory.get(); metadata = prepared;
-        types = prepared.types(); collations = prepared.collations();
+        types = prepared.types(); declared = prepared.declaredTypes(); collations = prepared.collations();
         if (aliases.size() > types.size()) { prepared.close(); throw new SqlException("42P10", "too many CTE column aliases"); }
         java.util.ArrayList<String> names = new java.util.ArrayList<>(prepared.names());
         for (int c = 0; c < aliases.size(); c++) names.set(c, aliases.get(c));
@@ -34,7 +34,7 @@ final class CtePlan implements AutoCloseable {
     }
     CtePlan(Supplier<QueryPlan> factory, List<String> names, List<SqlType> types) { this(factory, names, types, java.util.Collections.nCopies(types.size(), CollationDerivation.NONE)); }
     CtePlan(Supplier<QueryPlan> factory, List<String> names, List<SqlType> types, List<CollationDerivation> collations) {
-        this.factory = factory; this.names = List.copyOf(names); this.types = List.copyOf(types); this.collations = List.copyOf(collations); materialized = false;
+        this.factory = factory; this.names = List.copyOf(names); this.types = List.copyOf(types); this.declared = this.types; this.collations = List.copyOf(collations); materialized = false;
     }
     PlanNode definition(String name, boolean verbose) {
         PlanNode body = metadata.explain(verbose);
@@ -59,6 +59,7 @@ final class CtePlan implements AutoCloseable {
 
                 public List<String> names() { return names; }
                 public List<SqlType> types() { return types; }
+            public List<SqlType> declaredTypes() { return declared; }
                 public List<CollationDerivation> collations() { return collations; }
                 public PlanNode explain(boolean verbose) { return plan.explain(verbose); }
                 public void requireAnalyze() { plan.requireAnalyze(); }
@@ -75,6 +76,7 @@ final class CtePlan implements AutoCloseable {
             public PlanNode explain(boolean verbose) { PlanNode body = metadata.explain(verbose); return new PlanNode("CTE materialization", "", body.rows(), PlanEstimate.mul(body.rows(), Costs.CTE_SCAN_ROW), List.of(), "deferred"); }
             public List<String> names() { return names; }
             public List<SqlType> types() { return types; }
+            public List<SqlType> declaredTypes() { return declared; }
                 public List<CollationDerivation> collations() { return collations; }
             public Row next(CostMeter meter) {
                 if (cursor == null) {

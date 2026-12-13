@@ -70,7 +70,7 @@ final class TableQueryPlan implements QueryPlan {
         for (int c = 0; c < table.columns().size(); c++) {
             Engine.Column column = table.columns().get(c);
             String name = c < source.columns().size() ? source.columns().get(c) : column.name(); columnNames.add(name);
-            bindings.add(new ScalarPlan.Binding(List.of(alias), name, column.type(), false, false, CollationDerivation.collatable(column.type()) ? CollationDerivation.implicit(column.collation()) : CollationDerivation.NONE).catalog(column.name(), column.notNull()));
+            bindings.add(new ScalarPlan.Binding(List.of(alias), name, column.declaredType(), false, false, CollationDerivation.collatable(column.type()) ? CollationDerivation.implicit(column.collation()) : CollationDerivation.NONE).catalog(column.name(), column.notNull()));
         }
         bindings = new ArrayList<>(table.relation(bindings));
         sourceNames = List.copyOf(columnNames); bindingMetadata = List.copyOf(bindings);
@@ -270,6 +270,7 @@ final class TableQueryPlan implements QueryPlan {
     @Override public List<String> names() { return List.copyOf(labels); }
     @Override public List<CollationDerivation> collations() { return projections.stream().map(ScalarPlan.Expression::collation).toList(); }
     @Override public List<SqlType> types() { return projections.stream().map(ScalarPlan.Expression::type).toList(); }
+    @Override public List<SqlType> declaredTypes() { return projections.stream().map(ScalarPlan.Expression::declaredType).toList(); }
     @Override public Row next(CostMeter meter) {
         long before = meter.cost();
         try { return nextMeasured(meter); } finally { metrics.total(before, meter); }

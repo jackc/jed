@@ -67,7 +67,7 @@ internal static partial class StatementExecution
             if (((key.Options & 2) != 0) != descending) presence ^= 1;
             if (presence == 1) continue;
             if (presence != 0) throw StorageFormat.Corrupt("invalid secondary key presence tag");
-            var resolved = key.Expression is { } expression ? Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(expression), catalog, new TemporalContext(static () => throw new InvalidOperationException("stored index cannot read clock"), "UTC", data: catalog.BoundTimeZones, unicode: catalog.BoundUnicode, environment: catalog.BoundEnvironment)), Columns(table))) : null;
+            var resolved = key.Expression is { } expression ? Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(expression), HostDependencies.Restrict(catalog, index.HostDependencies), new TemporalContext(static () => throw new InvalidOperationException("stored index cannot read clock"), "UTC", data: catalog.BoundTimeZones, unicode: catalog.BoundUnicode, environment: catalog.BoundEnvironment)), Columns(table))) : null;
             var type = resolved?.Type ?? table.Columns[key.Column].Type.Type;
             // host-types.md §8: a column key is in its use's class (rule(typmod)).
             if (resolved is null && type.Host is { CustomKey: null } && HostCarrier.UseClass(table.Columns[key.Column].Type) is var use && use != type.Host.Class)
@@ -82,11 +82,11 @@ internal static partial class StatementExecution
         if (index.Kind == 2) return GistRecord(table, index, record, values, meter, catalog);
         if (index.Kind != 0) throw Errors.Unsupported("non-B-tree index maintenance");
         using var unmetered = meter.SuppressCost();
-        if (index.Predicate is { } predicate && !QueryExecution.Keeps(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(predicate), catalog, meter.Temporal), Columns(table))), values, meter)) return null;
+        if (index.Predicate is { } predicate && !QueryExecution.Keeps(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(predicate), HostDependencies.Restrict(catalog, index.HostDependencies), meter.Temporal), Columns(table))), values, meter)) return null;
         var writer = new WireWriter(); var hasNull = false;
         foreach (var key in index.Keys)
         {
-            var resolved = key.Expression is { } expression ? Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(expression), catalog, meter.Temporal), Columns(table))) : null;
+            var resolved = key.Expression is { } expression ? Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(expression), HostDependencies.Restrict(catalog, index.HostDependencies), meter.Temporal), Columns(table))) : null;
             var value = resolved is null ? values[key.Column] : Evaluate.Expr(resolved, meter, row: values);
             var collation = resolved?.Collation?.Table ?? (key.Expression is null ? table.Columns[key.Column].CollationData : key.CollationData);
             var descending = (key.Options & 1) != 0; var nullsFirst = (key.Options & 2) != 0;

@@ -230,7 +230,7 @@ final class QueryEnvironment implements AutoCloseable {
     }
     long hiddenStageEstimate(SqlParser.Expr expression, long invocations) { return hiddenEstimate(expression, invocations, new IdentityHashMap<>(), true); }
     private long hiddenEstimate(SqlParser.Expr expression, long invocations, IdentityHashMap<Init, Boolean> seen, boolean outputStage) {
-        if (expression == null || outputStage && (expression instanceof SqlParser.Window || expression instanceof SqlParser.Call call && AggregatePlan.aggregateName(call.name()))) return 0;
+        if (expression == null || outputStage && (expression instanceof SqlParser.Window || expression instanceof SqlParser.Call call && AggregatePlan.aggregateCall(call))) return 0;
         SqlParser.Expr resolved = expression;
         while (shared.estimateOrigins.containsKey(resolved)) resolved = shared.estimateOrigins.get(resolved);
         Init init = shared.bySyntax.get(expression);
@@ -472,7 +472,7 @@ final class QueryEnvironment implements AutoCloseable {
                 if (name.startsWith("regexp") || name.contains("similar")) return false;
                 boolean found = false;
                 for (FunctionCatalog.Fact fact : FunctionCatalog.FACTS) if (fact.name().equals(name)) { found = true; if (fact.volatility().equals("volatile")) return false; }
-                if (!found && !AggregatePlan.aggregateName(name) && !java.util.Set.of("coalesce", "nullif", "greatest", "least").contains(name)) return false;
+                if (!found && !AggregatePlan.aggregateCall(call) && !java.util.Set.of("coalesce", "nullif", "greatest", "least").contains(name)) return false;
             }
             if (current instanceof SqlParser.Binary binary && java.util.Set.of("~", "~*", "!~", "!~*", "similar to", "not similar to").contains(binary.op().toLowerCase(java.util.Locale.ROOT))) return false;
             if (current instanceof Record record) {
@@ -492,6 +492,7 @@ final class QueryEnvironment implements AutoCloseable {
             public PlanNode actualPlan(boolean verbose) { PlanNode node = plan.actualPlan(verbose); return node.finish(node.detail(), initializerCost, node.lane()); }
             public List<String> names() { return plan.names(); }
             public List<SqlType> types() { return plan.types(); }
+            public List<SqlType> declaredTypes() { return plan.declaredTypes(); }
             public List<CollationDerivation> collations() { return plan.collations(); }
             public PlanNode explain(boolean verbose) { return plan.explain(verbose); }
             public void collect(RowSpool target, CostMeter meter) { long before = meter.cost(); initialize(meter); initializerCost = PlanEstimate.add(initializerCost, meter.cost() - before); plan.collect(target, meter); }

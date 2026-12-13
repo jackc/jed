@@ -23,6 +23,7 @@ final class CostMeter {
     void collations(java.util.Map<String, Engine.CollationReference> references) { collations = references; }
     java.util.Map<String, Engine.CollationReference> collations() { return collations; }
     Environment environment() { return environment; }
+    HostRegistry routineRegistry;
     java.util.List<RoutineCatalog.Definition> routines = java.util.List.of();
     int routineDepth, expandedDefaults;
     <T> T unmetered(java.util.function.Supplier<T> operation) {

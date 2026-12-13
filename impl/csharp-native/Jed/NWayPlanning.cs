@@ -159,7 +159,9 @@ internal static class NWayPlanning
                     var hash = HashJoinPlan.Select(authored, previous.Slots.Length, kind, previous.Metadata.EstimatedRows, inner.EstimatedRows, on, costed: true);
                     if (hash is not null)
                     {
-                        work = HashJoinPlan.Work(previous.Metadata.EstimatedRows ?? 0, inner.EstimatedRows ?? 0, hash.Types, on);
+                        rows = hash.Matches(previous.Metadata, inner, on);
+                        metadata = metadata with { EstimatedRows = rows };
+                        work = HashJoinPlan.Work(previous.Metadata.EstimatedRows ?? 0, inner.EstimatedRows ?? 0, hash.Types, on, rows);
                         yield return new(sequence, slots, metadata, Estimate.Add(previous.Cost, Estimate.Add(access.EstimatedCost, work)), rows, access, previous, on, hash, Kind: kind, Ordered: previous.Ordered);
                     }
                 }
@@ -231,7 +233,7 @@ internal static class NWayPlanning
                         work = leftRows == 0 ? 0 : Estimate.Scale(state.Cost - previous.Cost, visited, leftRows);
                     else
                     {
-                        work = state.Hash is not null ? HashJoinPlan.Work(visited, rightRows, state.Hash.Types, state.On) :
+                        work = state.Hash is not null ? HashJoinPlan.Work(visited, rightRows, state.Hash.Types, state.On, leftRows == 0 ? 0 : Estimate.Scale(rows, visited, leftRows)) :
                             Estimate.Multiply(Estimate.Multiply(visited, rightRows), state.On is null ? 0 : PredicatePlan.Nodes(state.On));
                         work = Estimate.Add(state.Access.EstimatedCost, work);
                     }

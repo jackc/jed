@@ -376,6 +376,9 @@ internal struct HostOperator: Sendable {
 
 /// The environment's host registry: types by name, casts, operators.
 internal struct HostRegistry: Sendable {
+    var signatureTypes: TypeNamespace = [:]
+    var scalarKernels: [String: HostScalarKernel] = [:]
+    var engineAggregates: [EngineAggregate] = []
     var aggregates: [HostAggregate] = []
     var types: [SQLText: HostTypeReference] = [:]
     var order: [SQLText] = []
@@ -461,6 +464,9 @@ internal struct HostRegistry: Sendable {
         let text = SQLText(validatedUTF8: Array(name.lowercased().utf8))
         if let scalar = TypeRules.scalar(named: text) { return TypeDescriptor(.scalar(scalar)) }
         if let host = types[text] { return TypeDescriptor(.host(host)) }
+        if signatureTypes.contains(name: text) || signatureTypes.rows[text] != nil || name.hasSuffix("[]") {
+            return try? DefinitionDDL.descriptor(text, signatureTypes)
+        }
         return nil
     }
 

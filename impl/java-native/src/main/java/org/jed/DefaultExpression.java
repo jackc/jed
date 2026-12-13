@@ -27,7 +27,7 @@ final class DefaultExpression {
                 || expression instanceof SqlParser.Quantified x && x.query() != null
                 || expression instanceof SqlParser.ArrayConstructor x && x.query() != null)
             throw new SqlException("0A000", "cannot use subquery in DEFAULT expression");
-        if (expression instanceof SqlParser.Call call && AggregatePlan.aggregateName(call.name()))
+        if (expression instanceof SqlParser.Call call && AggregatePlan.aggregateCall(call))
             throw new SqlException("42803", "aggregate functions are not allowed in DEFAULT expressions");
         for (SqlParser.Expr child : children(expression)) if (child != null) validate(child, check);
     }
