@@ -1269,7 +1269,8 @@ module JedNative
           # Several outer columns can share the name of a local slot.
           # Only the scoped binder can decide that ambiguity.
           raise unless error.sqlstate == '42702'
-          query_metadata(source[:query], @outer.flat_map(&:first) + columns)[:correlated]
+          prefix = (@join_group_outer || []).flat_map(&:first)
+          query_metadata(source[:query], @outer.flat_map(&:first) + prefix + columns)[:correlated]
         end
       elsif source[:lateral] || %i[function call srf json_table].include?(source[:kind])
         source_uses_columns?(source[:query] || source[:expr] || source.reject { |key, _| key.to_s.start_with?('native_') }, columns)

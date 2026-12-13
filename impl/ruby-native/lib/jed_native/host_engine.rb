@@ -233,9 +233,13 @@ module JedNative
       if value.is_a?(HostValue) && value.key_type&.custom_key? && value.lane.is_a?(String)
         return super(host_codec_type(type), Bytea.new(value.sort_key), collation)
       end
-      if value.is_a?(String) && type.is_a?(String) && !type.is_a?(HostStandIn) &&
-         (host = HostRegistry.current.type(type)) && host.custom_key?
-        return super(host_codec_type(type), Bytea.new(host.key_of(value.b)), collation)
+      if value.is_a?(String) && type.is_a?(String)
+        # Integrity and from-scratch rebuilds receive raw lane bytes and
+        # the file's descriptor, while ordinary probes carry the SQL name.
+        registered = HostRegistry.current.type(type.is_a?(HostStandIn) ? type.host[:name] : type)
+        if registered&.custom_key? && (!type.is_a?(HostStandIn) || HostStorageValues.same_identity?(registered, type.host))
+          return super(host_codec_type(type), Bytea.new(registered.key_of(value.b)), collation)
+        end
       end
       type = host_codec_type(type)
       value = host_codec_value(type, value)

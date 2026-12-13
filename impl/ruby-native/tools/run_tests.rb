@@ -6,6 +6,11 @@ require_relative 'bounded_process'
 
 # Each host test owns its process: test-only prepends and retained VM stacks
 # must not change another test's semantics or resource allowance.
+# Each glibc arena can reserve 64 MiB of virtual space, even for the
+# short-lived service threads in a single file. Keep the worker under its
+# address-space limit on large hosts without raising either memory limit.
+ENV['MALLOC_ARENA_MAX'] ||= '2' if RUBY_PLATFORM.include?('linux')
+
 failures = []
 paths = Dir[File.expand_path('../test/*_test.rb', __dir__)].sort
 if ENV['JED_NATIVE_TEST_FILES']

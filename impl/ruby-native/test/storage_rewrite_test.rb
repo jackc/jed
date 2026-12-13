@@ -11,10 +11,13 @@ module RubyRewriteTest
   def self.run
     fixtures = File.expand_path('../../../spec/fileformat/fixtures', __dir__)
     count = 0
-    Dir[File.join(fixtures, '*_table.jed')].sort.each do |path|
+    images = Dir[File.join(fixtures, '*_table.jed')] +
+             %w[empty_db.jed one_table_empty.jed tall_tree.jed collation_skew_twin.jed encrypted_empty_db.jed
+                encrypted_catalog.jed multiway_split.jed].map { |name| File.join(fixtures, name) }
+    images.sort.each do |path|
       name = File.basename(path)
-      # host_inet and host_layouts need their extensions registered (the SQL-replay check covers them).
-      next if name.match?(/collation|expr_index|partial_index|timezone_index|hostfunc_index|exclude_followon|host_inet|host_layouts|rekey/)
+      # Rekey uses the operation-specific stream in encryption_test.rb.
+      next if name == 'encrypted_rekey_index_table.jed'
       bytes = File.binread(path)
       page_size = bytes.byteslice(8, 4).unpack1('N') # the header's page size (format.md)
       codec = JedNative::FileFormat.new

@@ -296,7 +296,11 @@ module JedNative
 
         column = "column #{t[:columns][ci][:name]}"
         begin
-          @codec.decode_value(type, raw, 0, overflow_fetch).first
+          value = @codec.decode_value(type, raw, 0, overflow_fetch).first
+          # A registered integer-class host type may narrow the stored range
+          # beyond its lane's width, e.g. time_io (format.md v83).
+          Types.from_storage_value(type, value) if type.is_a?(HostStandIn)
+          value
         rescue Reach => e
           add(e.kind, object: t[:name], page: e.page, key: key, detail: "#{column}: #{e.message}")
           return nil
@@ -415,9 +419,9 @@ module JedNative
       table = engine_table(t[:name])
       index = engine_index(table, ix[:name])
       return 'unparsable_definition' if index && index[:unparsed]
-      return 'missing_host_function' unless (ix[:host_deps] || []).empty? || (index && @engine.send(:host_index_usable?, index))
+      return 'missing_host_function' unless (ix[:host_deps] || []).empty? || (index && @engine.send(:host_index_usable?, index.except(:timezone_deps)))
       return 'missing_host_type' if host_index_underivable?(t, ix)
-      return 'missing_loaded_data' if ix[:timezone_deps]
+      return 'missing_loaded_data' unless @engine.send(:index_timezones_match?, ix[:timezone_deps])
 
       exported = nil
       if expressions

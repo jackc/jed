@@ -353,8 +353,7 @@ require_relative 'jed_native/cursors'
 require_relative 'jed_native/page_service_database'
 require_relative 'jed_native/deep_expressions'
 require_relative 'jed_native/host_functions'
-
-require_relative 'jed_native/deep_stack'
+JedNative::Engine.prepend(JedNative::IndexTimeZones)
 
 require_relative 'jed_native/paged_constraints'
 require_relative 'jed_native/storage_rewrite'
@@ -416,3 +415,7 @@ JedNative::Engine.prepend(JedNative::StoredBindings)
 require_relative 'jed_native/transition_aggregates'
 JedNative::Engine.prepend(JedNative::TransitionAggregates)
 JedNative::ParameterBindings.prepend(JedNative::TransitionBindings)
+
+# Host resolution can compile operands before delegating to the built-in
+# resolver. Count those calls too, so the complete tree gets sliced evaluation.
+require_relative 'jed_native/deep_stack'

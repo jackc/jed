@@ -129,7 +129,12 @@ module JedNative
         raise Error.new('0A000', "a USING or NATURAL join on virtual generated column \"#{name}\" is not supported yet") if left[a.first][:virtual] || right[b.first][:virtual]
         [a.first, b.first]
       end
-      merged = pairs.map { |a, b| left[a].merge(table: nil, type: common_type(left[a][:type], right[b][:type])) }
+      merged = pairs.map do |a, b|
+        left[a].merge(table: nil, type: common_type(left[a][:type], right[b][:type]))
+      rescue Error => error
+        raise unless error.sqlstate == '42804'
+        raise Error.new('42883', 'no equality operator for USING columns')
+      end
       left_keys, right_keys = pairs.transpose
       visible = left.each_index.reject { |index| left_keys.include?(index) }.map { |index| left[index] } +
                 right.each_index.reject { |index| right_keys.include?(index) }.map { |index| right[index] }

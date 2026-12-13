@@ -575,7 +575,11 @@ module JedNative
     def reindex(statement)
       reindex_targets(statement).each do |stored, indexes|
         replacements = indexes.to_h do |index|
-          [index[:name], index.merge(host_deps: with_stored_bindings(index[:host_deps]) { index_host_dependencies(index, table_columns(stored)) })]
+          dependencies = with_stored_bindings(index[:host_deps]) { index_host_dependencies(index, table_columns(stored)) }
+          # Updating the dependency list invalidates the secondary metadata.
+          # Its next refresh must keep the freshly rebuilt tree, even when
+          # every table row is still identical to the imported snapshot.
+          [index[:name], index.except(:storage_tree_profile, :storage_gist_profile).merge(host_deps: dependencies)]
         end
         @tables[stored[:name]] = stored.merge(indexes: stored[:indexes].map { |index| replacements[index[:name]] || index })
       end

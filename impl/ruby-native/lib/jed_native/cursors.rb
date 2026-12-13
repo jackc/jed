@@ -42,11 +42,13 @@ module JedNative
              entry[1][0] == @environment && entry[1][1] == timezone && entry[1][2] == default_collation
         binding = ParameterBindings.new(self, ast)
         binding.resolve
-        previous = @native_binding_types
+        previous, resolving = @native_binding_types, @resolving_cursor_columns
         begin
           @native_binding_types = binding.types
+          @resolving_cursor_columns = true
           columns = query_metadata(ast)[:columns]
         ensure
+          @resolving_cursor_columns = resolving
           @native_binding_types = previous
         end
         @native_cursor_metadata.shift if @native_cursor_metadata.length >= 64

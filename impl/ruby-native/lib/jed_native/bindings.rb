@@ -14,6 +14,7 @@ module JedNative
 
     def initialize(engine, statement)
       @engine, @statement = engine, statement
+      @cursor_metadata = engine.instance_variable_get(:@resolving_cursor_columns)
       @types, @modifiers, @not_null = [], {}, {}
       @count = highest_parameter(statement)
       @ctes = engine.instance_variable_get(:@ctes).transform_values(&:columns)
@@ -229,6 +230,31 @@ module JedNative
       @not_null[index] = true if not_null
     end
 
+    # Once the scalar inputs have a single known scope, use the executor's
+    # overload resolver for cursor columns and predicates. FROM functions,
+    # grouping aliases and correlated queries need the binder's scope rules.
+    def select_expression(node, scope, wanted = nil)
+      if @cursor_metadata && @scope_depth == 1 && @count.zero? && @validate_names &&
+          %i[call unary binary between in].include?(node[:kind]) &&
+          scope.none? { |column| column[:binding_external] } &&
+          @engine.send(:metadata_expression?, node)
+        if wanted == 'boolean'
+          # Predicates contribute no result type. Preserve the binder's
+          # column derivations until the collations of FROM inputs are known.
+          begin
+            return expression(node, scope, wanted)
+          rescue Error => error
+            raise unless %w[42703 42804 42883 42725].include?(error.sqlstate)
+            # Re-resolve an uncertain signature using the scalar overload
+            # rules before reporting a type error.
+          end
+        end
+        @engine.send(:compile, node, scope).type
+      else
+        expression(node, scope, wanted)
+      end
+    end
+
     def statement(node, outer = [], targets = nil)
       stack_depth = @metadata_depth || 0
       return [] unless node
@@ -261,7 +287,7 @@ module JedNative
       when :select
         scope = input_columns(node, outer)
         scope = scope.map { |column| column.merge(binding_scope: @scope_depth) } + outer
-        in_clause(4) { expression(node[:where], scope, 'boolean') } if node[:where]
+        in_clause(4) { select_expression(node[:where], scope, 'boolean') } if node[:where]
         @clause_rank = 2
         output = (node[:columns] || []).each_with_index.flat_map do |projection, output_index|
           expr = projection[:expr]
@@ -272,7 +298,7 @@ module JedNative
             type = expression(expr[:expr], scope)
             @engine.instance_variable_get(:@types)[type] || record_fields(expr[:expr], scope) || raise(Error.new('42809', 'star requires a composite value'))
           else
-            [{ name: projection[:alias] || @engine.expression_name(expr), type: expression(expr, scope), record_fields: record_fields(expr, scope) }]
+            [{ name: projection[:alias] || @engine.expression_name(expr), type: select_expression(expr, scope), record_fields: record_fields(expr, scope) }]
           end
         end
         group_output = output.map { |column| column.merge(binding_scope: @scope_depth - 0.5) }
@@ -788,14 +814,15 @@ module JedNative
     def parameter_binding_schema
       [@tables.map { |name, table| [name, table[:columns].object_id] },
        @types.map { |name, fields| [name, fields.object_id] },
-       @views.map { |name, view| [name, view.object_id] }]
+       @views.map { |name, view| [name, view.object_id] }, @stored_definitions, @enums, @domains]
     end
 
     # A cache hit needs only to validate the saved catalog identities. Building
     # another inventory would allocate one pair for every visible object even
     # when a prepared statement's binding types are unchanged.
     def parameter_binding_schema_current?(schema)
-      tables, types, views = schema
+      tables, types, views, definitions, enums, domains = schema
+      return false unless definitions.equal?(@stored_definitions) && enums.equal?(@enums) && domains.equal?(@domains)
       return false unless tables.length == @tables.length && types.length == @types.length && views.length == @views.length
       tables.all? { |name, identity| (table = @tables[name]) && table[:columns].object_id == identity } &&
         types.all? { |name, identity| (fields = @types[name]) && fields.object_id == identity } &&

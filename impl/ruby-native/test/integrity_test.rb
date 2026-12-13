@@ -90,51 +90,71 @@ module RubyIntegrityTest
   def self.clean_goldens
     environment = golden_environment
     checked = 0
-    unopened = []
     Dir.mktmpdir('jed-ruby-integrity-goldens') do |dir|
       Dir[File.join(GOLDENS, '*.jed')].sort.each do |path|
         name = File.basename(path)
         next if NOT_CLEAN.call(name)
 
-        begin
-          credential = name.start_with?('encrypted_') ? JedNative::Credential.key("\x4A".b * 32) : nil
-          # host_inet_table checks under the inet extension; host_layouts_table opens without the
-          # layouts extension, so icase's custom key is unknown (host-types.md §2.3).
-          golden_env = %w[host_inet_table.jed host_exclude_table.jed].include?(name) ? JedNative::HostExt.load('inet', environment) : environment
-          expected_skips = case name
-                           when 'host_layouts_table.jed' then [%w[s_v missing_host_type]]
-                           when 'host_gin_table.jed' then [%w[t_s missing_host_type]]
-                           when 'hostfunc_generic_index_table.jed' then [%w[t_gen_idx missing_host_function], %w[t_mix_idx missing_host_function]]
-                           when 'unparsable_gist_expression.jed' then [%w[addr_g unparsable_definition]]
-                           else []
-                           end.map { |object, reason| { 'object' => object, 'reason' => reason } }
-          with_copy(path, dir, environment: golden_env, credential: credential) do |database|
-            %i[quick full].each do |level|
-              report = database.integrity_check(level: level, max_findings: 0)
-              assert(report.findings.empty?, "#{name} #{level}: #{contract(report)['findings']}")
-              next if name == 'unparsable_definitions.jed' && level == :full
+        credential = name.start_with?('encrypted_') ? JedNative::Credential.key("\x4A".b * 32) : nil
+        # host_inet_table checks under the inet extension; host_layouts_table opens without the
+        # layouts extension, so icase's custom key is unknown (host-types.md §2.3).
+        golden_env = %w[host_inet_table.jed host_exclude_table.jed].include?(name) ? JedNative::HostExt.load('inet', environment) : environment
+        expected_skips = case name
+                         when 'host_layouts_table.jed' then [%w[s_v missing_host_type]]
+                         when 'host_gin_table.jed' then [%w[t_s missing_host_type]]
+                         when 'hostfunc_generic_index_table.jed' then [%w[t_gen_idx missing_host_function], %w[t_mix_idx missing_host_function]]
+                         when 'unparsable_gist_expression.jed' then [%w[addr_g unparsable_definition]]
+                         else []
+                         end.map { |object, reason| { 'object' => object, 'reason' => reason } }
+        with_copy(path, dir, environment: golden_env, credential: credential) do |database|
+          %i[quick full].each do |level|
+            report = database.integrity_check(level: level, max_findings: 0)
+            assert(report.findings.empty?, "#{name} #{level}: #{contract(report)['findings']}")
+            next if name == 'unparsable_definitions.jed' && level == :full
 
-              skips = contract(report)['skipped']
-              assert(skips == (level == :full ? expected_skips : []), "#{name} #{level} skipped #{skips}")
-            end
-            report = database.integrity_check(max_findings: 0, constraints: true)
-            assert(report.findings.empty?, "#{name} constraints: #{contract(report)['findings']}")
-            next if name == 'unparsable_definitions.jed'
-
-            assert(contract(report)['skipped'] == expected_skips, "#{name} constraints skipped #{contract(report)['skipped']}")
+            skips = contract(report)['skipped']
+            assert(skips == (level == :full ? expected_skips : []), "#{name} #{level} skipped #{skips}")
           end
-        rescue JedNative::Error => e
-          # Files this experimental core does not open (pinned time-zone index data).
-          raise unless e.sqlstate == 'XX002'
+          report = database.integrity_check(max_findings: 0, constraints: true)
+          assert(report.findings.empty?, "#{name} constraints: #{contract(report)['findings']}")
+          next if name == 'unparsable_definitions.jed'
 
-          unopened << name
-          next
+          assert(contract(report)['skipped'] == expected_skips, "#{name} constraints skipped #{contract(report)['skipped']}")
         end
         checked += 1
       end
     end
-    assert(checked > 80, "only #{checked} goldens checked")
-    [checked, unopened]
+    checked
+  end
+
+  # The open-time SQL cases exercise catalog/root failures. Leaves are
+  # demand-read, and an integrity walk must report any damage there.
+  def self.malformed_goldens
+    rejected = checked = 0
+    environment = JedNative::HostExt.load('layouts', golden_environment)
+    Dir.mktmpdir('jed-ruby-malformed') do |dir|
+      Dir[File.join(GOLDENS, '*.jed')].sort.each do |path|
+        name = File.basename(path)
+        next unless name.start_with?('malformed_') || name == 'cow_invalid_free_list.jed'
+
+        if name.start_with?('malformed_binding_', 'malformed_gist_expression_') ||
+           %w[cow_invalid_free_list.jed malformed_decimal_scale.jed malformed_fk_type.jed malformed_generated_flags.jed
+              malformed_interior_cycle.jed malformed_missing_type.jed malformed_virtual_flags.jed].include?(name)
+          error('XX001') { with_copy(path, dir, environment: environment) { raise "opened damaged catalog #{name}" } }
+          rejected += 1
+          next
+        end
+
+        with_copy(path, dir, environment: environment) do |database|
+          %i[quick full].each do |level|
+            report = database.integrity_check(level: level, max_findings: 0)
+            assert(!report.ok? && report.findings.any?, "undetected #{name} damage at #{level}")
+          end
+          checked += 1
+        end
+      end
+    end
+    [rejected, checked]
   end
 
   # The definition-level skips (§3.5) need this binary's parser and an environment, which the
@@ -159,6 +179,13 @@ module RubyIntegrityTest
         with_copy(File.join(GOLDENS, 'hostfunc_index_table.jed'), dir, environment: environment) do |database|
           report = database.integrity_check
           assert(report.findings.empty? && skips.call(report) == [%w[t_geo_idx missing_host_function]], "hostfunc: #{skips.call(report)}")
+        end
+      end
+      layouts = JedNative::HostExt.load('layouts', golden_environment)
+      %w[host_class_lanes_table.jed host_layouts_table.jed host_gin_table.jed].each do |name|
+        with_copy(File.join(GOLDENS, name), dir, environment: layouts) do |database|
+          full = database.integrity_check(constraints: true)
+          assert(full.ok? && full.skipped.empty?, "#{name} with layouts: #{contract(full)}")
         end
       end
       with_copy(File.join(GOLDENS, 'collation_skew_corrupt.jed'), dir, environment: golden_environment) do |database|
@@ -241,8 +268,11 @@ module RubyIntegrityTest
     puts 'ruby-native integrity: registry passed'
     runs = fixtures
     puts "ruby-native integrity: #{runs} fixture runs passed"
-    checked, unopened = clean_goldens
-    puts "ruby-native integrity: #{checked} clean goldens passed#{unopened.empty? ? '' : " (not opened: #{unopened.join(', ')})"}"
+    clean = clean_goldens
+    rejected, damaged = malformed_goldens
+    # collation_skew_corrupt is exercised separately in definition_skips.
+    assert(clean + rejected + damaged + 1 == Dir[File.join(GOLDENS, '*.jed')].length, 'missing golden coverage')
+    puts "ruby-native integrity: #{clean} clean goldens, #{rejected} rejected at open, #{damaged} detected by integrity"
     definition_skips
     puts 'ruby-native integrity: definition skips passed'
     host_surface

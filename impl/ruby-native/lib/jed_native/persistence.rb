@@ -371,6 +371,7 @@ module JedNative
       result = { name: index[:name], cols: cols, unique: !!index[:unique], kind: index[:method] || 'btree', orders: orders }
       result[:host_deps] = index[:host_deps] if index[:host_deps]
       result[:opclass_deps] = index[:opclass_deps] if index[:opclass_deps]
+      result[:timezone_deps] = index[:timezone_deps] if index[:timezone_deps]
       if index[:where]
         reject_stateful_index(index[:where])
         predicate = compile_source_order_filter(index[:where], scope)
@@ -538,8 +539,6 @@ module JedNative
     end
 
     def import_index(table, index)
-      raise Error.new('XX002', 'index requires unavailable pinned timezone data') if index[:timezone_deps]
-
       elements = index[:cols].each_with_index.map do |column, position|
         expression = column.is_a?(Hash) ? parse_stored_expression(column[:expr], "index #{index[:name].inspect} of table #{table[:name].inspect}") : { kind: :column, name: table[:columns][column][:name] }
         desc, first = FileFormat::ORDER_SYMBOLS.fetch(index[:orders]&.at(position) || :asc)
@@ -548,7 +547,7 @@ module JedNative
       predicate = index[:predicate] ? parse_stored_expression(index[:predicate], "index #{index[:name].inspect} of table #{table[:name].inspect}") : nil
       unparsed = opaque_definition?(predicate) || elements.any? { |element| opaque_definition?(element[:expr]) }
       { kind: :create_index, name: index[:name], table: table[:name], method: index[:kind], unique: index[:unique], storage_index: index, unparsed: unparsed,
-        host_deps: index[:host_deps] || [], opclass_deps: index[:opclass_deps],
+        host_deps: index[:host_deps] || [], opclass_deps: index[:opclass_deps], timezone_deps: index[:timezone_deps],
         storage_gist_profile: index[:gist_profile],
         elements: elements, columns: elements.map { |element| element[:expr][:name] }, storage_tree_profile: index[:tree_profile],
         where: predicate }

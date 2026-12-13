@@ -68,6 +68,23 @@ module JedNative
         input_sources = sources + [inner]
         scopes = input_sources.map { |source| spill_source_columns(source) }
       end
+      # A fully fixed prefix keeps authored slots in the spill lane. Use
+      # the same access identities (and profile nodes) as the in-memory lane.
+      fixed_plan = @explain_runtime_plans && @explain_nway_plans&.[](statement.object_id)
+      if !fixed_plan && joins.all? { |edge| %i[left left_outer].include?(edge[:kind]) } && nway_join_shape?(sources, joins)
+        fixed_plan = nway_join_plan(sources, joins, where, statement)
+      end
+      if fixed_plan && fixed_plan[:order] == input_sources.each_index.to_a && sources.length == 1
+        input_sources = fixed_plan[:sources].each_with_index.map do |source, position|
+          source.merge(native_access_plan: fixed_plan[:accesses][position])
+        end
+        joins = joins.each_with_index.map do |edge, i|
+          step = fixed_plan[:steps][i]
+          edge.merge(relation: input_sources[i + 1].merge(native_join_algorithm: step[:algorithm]))
+        end
+      else
+        fixed_plan = nil
+      end
       index_plan = if physical_plan
         physical_plan[:index]
       elsif sources.length == 1 && joins.length == 1
@@ -78,8 +95,9 @@ module JedNative
       if lane_groups
         rows, key_expressions = spill_group_lane(sources.first, scope, nodes.first, aggregates, predicate, contradiction, owners, statement)
       else
+        from_start = @cost
         inputs = input_sources.each_with_index.map do |source, index|
-          next nil if index_plan && index == 1
+          next nil if index_plan && index == 1 || fixed_plan && index.positive? && fixed_plan[:steps][index - 1][:index]
           contradiction ? spill_owner(owners, RowSpool) : spill_source(source, scopes[index], statement, owners)
         end
         rows = inputs.first || spill_owner(owners, RowSpool)
@@ -88,11 +106,15 @@ module JedNative
         input_sources.drop(1).each_with_index do |_, relative|
           index = relative + 1
           join = index < sources.length ? { kind: :cross } : joins[index - sources.length]
-          rows = if index_plan
-            spill_index_join(rows, index_plan, left_columns, scopes[index], join, owners)
+          step = fixed_plan && fixed_plan[:steps][relative]
+          bound = step ? step[:index] : index_plan
+          rows = if bound
+            spill_index_join(rows, bound, left_columns, scopes[index], join, owners)
           else
             spill_join(rows, inputs[index], left_columns, scopes[index], join, owners)
           end
+          profile = step ? step[:node] : physical_plan&.dig(:node)
+          profile.actual = @cost - from_start if profile
           left_columns += scopes[index]
         end
         if physical_plan && physical_plan[:reverse]
@@ -780,7 +802,7 @@ module JedNative
       end
     end
 
-    def spill_rewrite(expression, keys, aggregates)
+    def spill_rewrite_node(expression, keys, aggregates)
       signature = aggregate_expression_key(expression)
       index = keys.index { |key| aggregate_expression_key(key) == signature }
       replacement = aggregates.index do |aggregate|
@@ -792,9 +814,7 @@ module JedNative
       end
       index = keys.length + replacement if index.nil? && replacement
       return Expression.new(kind: :column, type: expression.type, value: index) if index
-      copy = expression.dup
-      copy.args = expression.args.map { |argument| argument.is_a?(Expression) ? spill_rewrite(argument, keys, aggregates) : argument } if expression.args
-      copy
+      expression.dup
     end
   end
   Engine.prepend(SpillSelect)

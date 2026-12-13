@@ -314,7 +314,7 @@ module JedNative
       end
       types = @native_binding_types || []
       return unless types.all? { |type| SCALAR_TYPES.include?(type) && !@types.key?(type) }
-      context = [@types, @environment, timezone, default_collation, types]
+      context = read_plan_context << types
       @native_join_resolution_plans ||= {}.compare_by_identity
       entry = @native_join_resolution_plans[statement]
       unless entry && entry.context == context && entry.tables.length == tables.length &&

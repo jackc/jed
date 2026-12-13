@@ -52,7 +52,7 @@ module RubyStorageTest
       begin
         image = File.binread(path)
         golden_codec(name, image).decode_image(image)
-      rescue StandardError => exception
+      rescue RuntimeError, JedNative::Error => exception
         failures << "#{name}: #{exception.message}" unless REJECTED.include?(name)
         next
       end
@@ -76,23 +76,27 @@ module RubyStorageTest
     end
   end
 
-  def self.golden_encode
-    count = 0
-    Dir[File.join(FIXTURES, '*_table.jed')].sort.each do |path|
-      name = File.basename(path)
-      # A partial or expression index needs an evaluator, and a custom-key host index the host's key
-      # code over engine values: those goldens are checked by replaying their SQL instead.
-      # Rebuilding these access methods additionally requires the SQL or extension evaluator.
-      next if %w[gist_expression_table.jed hostfunc_generic_index_table.jed host_exclude_table.jed host_gin_table.jed].include?(name)
-      next if name.match?(/collation|expr_index|partial_index|timezone_index|hostfunc_index|exclude_followon|gist_followon|host_inet|host_layouts|rekey/)
+  # From-scratch images, plus dedicated SQL edit and rekey tests for
+  # multiway_split and encrypted_rekey_index_table with their own history.
+  REBUILD = (Dir[File.join(FIXTURES, '*_table.jed')].map { |file| File.basename(file) } -
+             %w[encrypted_rekey_index_table.jed] +
+             %w[empty_db.jed one_table_empty.jed tall_tree.jed collation_skew_twin.jed encrypted_empty_db.jed encrypted_catalog.jed]).sort.freeze
 
-      golden_encode_one(name, path)
-      count += 1
+  def self.golden_encode
+    failures = []
+    root = File.expand_path('../..', FIXTURES)
+    environment = JedNative::Environment.new.load_unicode_data(File.binread(File.join(root, 'collation', 'fixtures', 'unicode.jucd')))
+    environment = JedNative::HostExt.load('layouts', JedNative::HostExt.load('inet', environment))
+    REBUILD.each do |name|
+      path = File.join(FIXTURES, name)
+      JedNative::HostRegistry.with_current(environment.host) { golden_encode_one(name, path, environment) }
+    rescue StandardError, NotImplementedError => e
+      failures << "#{name}: #{e.message}"
     end
-    assert(count == 91, "expected 91 byte comparisons, got #{count}")
+    raise failures.join("\n") unless failures.empty?
   end
 
-  def self.golden_encode_one(name, path)
+  def self.golden_encode_one(name, path, environment)
     expected = File.binread(path)
     state = golden_codec(name, expected).decode_image(expected)
     # An encrypted golden re-encodes under a fresh key block from the goldens' seeded stream.
@@ -100,8 +104,28 @@ module RubyStorageTest
               key = JedNative::Credential.key("\x4A".b * 32)
               JedNative::FileFormat.new(crypto: JedNative::PageCodec.create(key, nil, JedNative::SeededRandom.new(0x4A454442)))
             else
-              JedNative::FileFormat.new
+              JedNative::FileFormat.new(collation_key: ->(name, value) { environment.collations.fetch(name).sort_key(value) })
             end
+    database = nil
+    # Use the normal catalog binder to supply evaluators. Preserve the
+    # decoded descriptors and rebuild the entries from the table rows.
+    state[:tables].each do |table|
+      next if table[:rows].empty?
+      table[:indexes].each do |index|
+        next unless index[:predicate] || index[:cols].any?(Hash)
+        database ||= JedNative.from_image(expected, environment: environment)
+        source = database.engine.export_storage[:tables].find { |entry| entry[:name] == table[:name] }
+        resolved = source[:indexes].find { |entry| entry[:name] == index[:name] }
+        index[:where] = resolved[:where]
+        index[:cols].each_with_index do |column, ordinal|
+          next unless column.is_a?(Hash)
+          # A GiST descriptor stores its result type. B-tree expressions
+          # obtain that type only when resolved against the environment.
+          column[:type] ||= resolved[:cols][ordinal][:type]
+          column[:evaluate] = resolved[:cols][ordinal][:evaluate]
+        end
+      end
+    end
     # The compact fixture's index existed before its rows and was inserted in table-key order.
     # Preserve that authored index shape while independently re-encoding every page.
     if name == 'compact_leaf_table.jed'
@@ -115,6 +139,8 @@ module RubyStorageTest
     actual = codec.build_image(state[:types], state[:sequences], state[:tables], page_size,
                                state[:collations], definitions: state.fetch(:definitions, []), views: state[:views])
     assert(expected == actual, "encoded bytes differ from #{File.basename(path)}")
+  ensure
+    database&.close
   end
 
   def self.durable_recovery
@@ -369,7 +395,7 @@ module RubyStorageTest
       public_send(name)
       puts "ruby-native storage: #{name} passed"
     end
-    puts "ruby-native storage: #{tests.length} tests passed (141 shared images, 91 byte-exact encodes)"
+    puts "ruby-native storage: #{tests.length} tests passed (141 shared images, #{REBUILD.length} byte-exact encodes)"
   end
 
   def self.temporal_containers_reopen

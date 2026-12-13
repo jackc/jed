@@ -29,8 +29,12 @@ module JedNative
       query_source_columns(source, @ctes.transform_values(&:columns), @outer.flat_map(&:first), ParameterBindings.new(self, source))
     end
 
-    def spill_rewrite(expression, keys, aggregates)
-      result = super
+    # A resolved operand may appear both in args and in the metadata for
+    # the same cast. Rewrite it once, preserving the shared expression.
+    def spill_rewrite(expression, keys, aggregates, rewritten = {}.compare_by_identity)
+      return rewritten[expression] if rewritten.key?(expression)
+      result = spill_rewrite_node(expression, keys, aggregates)
+      rewritten[expression] = result
       if result.kind == :column && expression.kind != :column
         %i[@native_collation @record_fields].each do |name|
           result.instance_variable_set(name, expression.instance_variable_get(name)) if expression.instance_variable_defined?(name)
@@ -39,9 +43,9 @@ module JedNative
         result.instance_variable_set(:@native_collation, expression.instance_variable_get(:@native_collation))
       end
       if result.kind != :column && expression.extra
-        result.extra = spill_rewrite_metadata(expression.extra, keys, aggregates)
+        result.extra = spill_rewrite_metadata(expression.extra, keys, aggregates, rewritten)
       end
-      result.args = spill_rewrite_metadata(expression.args, keys, aggregates) if result.kind != :column && expression.args
+      result.args = spill_rewrite_metadata(expression.args, keys, aggregates, rewritten) if result.kind != :column && expression.args
       if result.kind != :column && expression.extra.is_a?(Hash) && expression.extra[:scope]
         mapping = expression.extra[:scope].each_index.map do |ordinal|
           keys.index { |key| key.kind == :column && key.value == ordinal }
@@ -52,11 +56,11 @@ module JedNative
       result
     end
 
-    def spill_rewrite_metadata(value, keys, aggregates)
+    def spill_rewrite_metadata(value, keys, aggregates, rewritten)
       case value
-      when Expression then spill_rewrite(value, keys, aggregates)
-      when Array then value.map { |item| spill_rewrite_metadata(item, keys, aggregates) }
-      when Hash then value.transform_values { |item| spill_rewrite_metadata(item, keys, aggregates) }
+      when Expression then spill_rewrite(value, keys, aggregates, rewritten)
+      when Array then value.map { |item| spill_rewrite_metadata(item, keys, aggregates, rewritten) }
+      when Hash then value.transform_values { |item| spill_rewrite_metadata(item, keys, aggregates, rewritten) }
       else value
       end
     end

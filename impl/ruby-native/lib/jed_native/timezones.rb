@@ -228,4 +228,86 @@ module JedNative
     end
   end
   Engine.prepend(TimeZones)
+
+  # The exact loaded names, including aliases, identify stored keys
+  # (index-dependencies.md). Capture the calls before constant folding.
+  module IndexTimeZones
+    def index_timezones_match?(deps)
+      return true unless deps
+      loaded = @environment&.timezones || {}
+      return false if deps[:dynamic] && deps[:zones].size != loaded.size
+
+      deps[:zones].all? do |pin|
+        zone = loaded[pin[:name]]
+        zone && zone.version == pin[:version] && zone.checksum == pin[:checksum]
+      end
+    end
+
+    def verify_index_bindings(index)
+      super
+      unless index_timezones_match?(index[:timezone_deps])
+        raise Error.new('XX002', "time zone data changed for index #{index[:name]}")
+      end
+    end
+
+    def create_index(statement)
+      super(statement.merge(timezone_deps: index_timezones(statement)))
+    end
+
+    def reindex(statement)
+      reindex_targets(statement).each do |stored, targets|
+        next unless targets.any? { |index| index[:timezone_deps] }
+        indexes = stored[:indexes].map do |index|
+          next index unless index[:timezone_deps] && targets.include?(index)
+          index.merge(timezone_deps: index_timezones(index))
+        end
+        @tables[stored[:name]] = stored.merge(indexes: indexes)
+      end
+      super
+    end
+
+    private
+
+    def index_timezones(index)
+      nodes = Array(index[:elements]).map { |element| element[:expr] } + [index[:where]].compact
+      dynamic = false
+      zones = {}
+      until nodes.empty?
+        node = nodes.pop
+        if node.is_a?(Array)
+          nodes.concat(node)
+          next
+        end
+        next unless node.is_a?(Hash)
+        nodes.concat(node.values)
+        next unless node[:kind] == :call
+        zone = case node[:name]
+               when 'timezone' then node[:args][0]
+               when 'date_trunc' then node[:args][2]
+               when 'make_timestamptz' then node[:args][6]
+               end
+        next unless zone
+        zone = zone[:expr] if zone[:kind] == :cast && zone[:type] == 'text'
+        if zone[:kind] != :literal
+          dynamic = true
+          next
+        end
+        name = zone[:value]
+        next unless name.is_a?(String)
+        resolved = resolve_timezone(name)
+        next if resolved.is_a?(TimeZoneData::Fixed)
+        key = @environment.timezones.key?(name) ? name : @environment.timezones.keys.find { |key| key.casecmp?(name) }
+        zones[key] = resolved
+      end
+      return nil if !dynamic && zones.empty?
+      zones = @environment&.timezones || {} if dynamic
+      raise Error.new('54000', 'too many index time zones') if zones.size > 65535
+      pins = zones.sort_by { |name, _| name.b }.map do |name, zone|
+        raise Error.new('42P17', 'time zone data has no version') if zone.version.empty?
+        raise Error.new('54000', 'oversized time zone dependency') if name.bytesize > 65535 || zone.version.bytesize > 65535
+        { name: name, version: zone.version, checksum: zone.checksum }
+      end
+      { dynamic: dynamic, zones: pins }
+    end
+  end
 end

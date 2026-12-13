@@ -74,7 +74,14 @@ The refresh also adds host operator classes for [GiST](gist.md) and [GIN](gin.md
 and incremental GiST edits with savepoint and memory accounting. GiST reads
 children on demand and supports nearest-neighbor traversal. The planner compares
 fixed join alternatives under [the shared cost rules](estimator.md#10-join-search-and-its-deterministic-bound).
-The report records the tested selections and earlier gaps. The experiment remains frozen and the previous measurements are historical.
+[Time-zone dependencies](index-dependencies.md) are checked when an index is
+used, and the [integrity checker](integrity-check.md) covers all 171 format
+fixtures plus the 76 shared integrity reports.
+Both Ruby host APIs passed every eligible file in memory, plain reopen and
+encrypted reopen modes. The encrypted cost and EXPLAIN transcripts matched
+Go. The report records the source revisions, focused reruns, all 81 host
+test files and the three-core process matrix. The experiment remains frozen
+and the previous measurements are historical.
 
 The cleaned integration history retains the implementation, opt-in tooling and
 readable reports. Generated evidence and run-specific drivers remain on the

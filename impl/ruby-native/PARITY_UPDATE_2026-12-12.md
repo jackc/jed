@@ -43,6 +43,101 @@ The updated lateral, join and index scope selection passed all 286 records in
 11 files in memory. Session refresh preserves temporary tables that hide a
 permanent table with the same name.
 
+Cursor column resolution now uses the scalar overload rules for unambiguous
+single-scope expressions. Prepared statements invalidate saved bindings on
+routine, domain and enum changes. A suspended cursor keeps the definition it
+opened with. Scalar cursors execute under the session's host registry. Deep
+host expressions use the existing stack guard. When spilling, aggregate
+rewriting visits shared operands once and fixed joins retain the planner's
+access choices and actual costs. REINDEX discards imported tree metadata
+when replacing stored host dependencies.
+
+### Complete SQL and host verification
+
+Ruby 4.0.7 ran in interpreter mode on Linux x86-64 with automatic expression
+compilation. Each run selected all 1,061 files. The only exclusions were the
+shared storage-mode directives and the memory-only concurrency schedules.
+Every eligible record passed with zero unsupported files, timeouts or worker
+memory failures.
+
+| Mode | Eligible files | Excluded | `execute` records | `query` records |
+|---|---:|---:|---:|---:|
+| Memory | 1,058 | 3 | 31,122 | 31,122 |
+| Plain reopen | 923 | 138 | 28,292 | 28,292 |
+| Encrypted reopen | 922 | 139 | 28,257 | 28,257 |
+
+The Ruby memory counts include schedule controls and assertions. In each
+encrypted run the ordered cost and EXPLAIN events within every file matched
+the Go transcript at the same semantic revision (3,867 events in 496 files).
+The comparison used the TSV emitted by the pinned Go actor of
+`csharp-native:conformance-peer`.
+
+The complete `query` runs used Ruby source digest prefix `90f88e687d59`.
+The `execute` runs used `fb2957ceeacc` in memory and `d01aa290c952` on
+disk. Every shard verified that its source digest remained unchanged.
+After the final custom-key and prepared-plan changes, the 115 files loading
+the layouts extension or time-zone data or declaring functions, operators,
+aggregates or casts were rerun on `6016bf989c77`. Both APIs passed 4,319
+records in memory and 4,220 in each reopen mode. This verification used
+the interpreter only. Earlier YJIT and ZJIT measurements retain their
+original scope.
+
+Use `mise run ruby-native:conformance` with `JED_NATIVE_QUERY_API=execute`
+or `query`, `JED_NATIVE_STORAGE=memory` or `disk`, and
+`JED_NATIVE_ENCRYPTED=1` for the encrypted disk pass. The runs used
+`JED_NATIVE_FILE_TIMEOUT=1200` with the default 1 GiB worker cap.
+`JED_NATIVE_SHARD=i/n` used each zero-based index with four shards for
+memory and all query runs, five for the execute reopen runs. Set
+`JED_CONFORMANCE_TRANSCRIPT` to a distinct output path per encrypted shard.
+
+`mise run ruby-native:test` passed all 81 host files at the default worker
+limits, including a prepared statement held across function replacement
+in both memory and file databases. The Linux test launcher now defaults
+to two glibc malloc arenas to limit address-space reservations made by
+short-lived service threads. Explicit allocator settings take precedence.
+
+### Process and byte comparisons
+
+The command `JED_PROCESS_CORES=ruby-native,go,rust mise run ruby-native:process`
+passed all 315 cases across 35 scenarios and nine pairings. The
+`mise run ruby-native:go-byte-parity` histories produced byte-identical
+Ruby and Go files. They cover 27 pages for `many_tables`, 74 for
+`deep_table`, 13 for `root_leaf_chains` and 91 for `catalog_deep`.
+Regeneration with `mise run ruby-native:codegen` left the catalog and
+schedule unchanged.
+
+### File format and integrity at d2ba131fb
+
+Ruby 4.0.7 on Linux x86-64 checked all 171 format v91 images through
+the host API. All 139 clean images passed QUICK, FULL and constraint
+checks, including `timezone_index_table.jed`. The 19 malformed files
+with catalog or root damage failed at open with `XX001`. Both levels
+reported damage for the other 12 malformed files. The collation-skew
+fixture was checked separately for the expected `missing_loaded_data`
+skip. All 76 reports across 37 integrity fixtures matched exactly.
+
+The storage checks compared 112 from-scratch encodes and 113 physical
+rewrites byte for byte. The extra rewrite covers the multiway split,
+whose original edit sequence is verified separately. A separate rekey
+test reproduced the encrypted rekey fixture. With the layouts extension
+loaded, the checker validates the host time range and derives custom keys
+from decoded values. The time-zone checks cover exact static and dynamic
+dependencies, alias skew, skipped indexes, refused writes and REINDEX
+including rollback.
+
+The opt-in host selection used `mise run ruby-native:test` with
+`JED_NATIVE_TEST_FILES` set to the storage, storage refresh, storage
+rewrite, time-zone, integrity, encryption, host type and GiST storage
+test files. Seven passed with default limits. The encryption worker
+hit its 512 MiB memory limit, then all nine encryption checks passed
+in isolation with `JED_NATIVE_MEMORY_BYTES=1073741824` and
+`JED_NATIVE_ADDRESS_SPACE_BYTES=2147483648`.
+
+On source `fb2957ceeacc`, `mise run ruby-native:conformance storage/malformed`
+passed all 40 records in 30 files. The `ddl/index_dependencies.test`
+selection passed 51 records in each of memory, plain and encrypted
+file modes with exclusive locking.
+
 ## Earlier changes at 75c6c26fe
 
 - Regenerated the function catalog and coercions from the shared specification.
@@ -131,8 +226,8 @@ query/statistics_time
 that lost the host operator class name on reopen. The storage tests read
 141 shared images and check 91 byte-exact encodes.
 The rewrite tests compare 96 fixtures. Integrity checks covered 76 fixture
-runs and 138 clean images. The engine cannot open `timezone_index_table.jed`
-without the pinned time-zone data. All nine encryption checks passed on rerun
+runs and 138 clean images. That build excluded `timezone_index_table.jed`
+from the clean checks. The current results above include it. All nine encryption checks passed on rerun
 after a worker allocation failure during an earlier run.
 
 ## Gaps recorded before the follow-up

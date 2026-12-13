@@ -216,6 +216,17 @@ module NativePreparedCacheTests
     assert(reader.execute_prepared(view, 'seven').rows == [['seven']], 'eager binding retained old view')
     error('42804') { reader.execute_prepared(view, 7) }
 
+    # Keep both the host statement and a suspended cursor across a
+    # replacement. Each resolves against its own publication.
+    writer.execute("CREATE FUNCTION calc(a i64, b i64) RETURNS i64 LANGUAGE internal AS 'int64_add'")
+    scalar = reader.prepare('SELECT calc(8, 3)')
+    assert(reader.query_prepared(scalar).rows == [[11]], 'initial scalar definition')
+    suspended = reader.query_prepared(scalar)
+    writer.execute("CREATE OR REPLACE FUNCTION calc(a i64, b i64) RETURNS i64 LANGUAGE internal AS 'int64_sub'")
+    assert(suspended.rows == [[11]], 'replaced function changed a suspended cursor')
+    assert(reader.query_prepared(scalar).rows == [[5]], 'cached cursor retained old function')
+    assert(reader.execute_prepared(scalar).rows == [[5]], 'cached eager plan retained old function')
+
     writer.execute('CREATE TYPE eager_pair AS (x i32)')
     composite = reader.prepare('SELECT $1::eager_pair')
     assert(reader.execute_prepared(composite, [5]).rows == [[[5]]], 'initial eager composite binding')

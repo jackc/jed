@@ -706,7 +706,7 @@ module JedNative
           elsif minimum <= 65 && at?('at') && at?('time', 1) && at?('zone', 2)
             @index += 3
             right = expression(66)
-            left = { kind: :call, name: 'timezone', args: [right, left] }
+            left = { kind: :call, name: 'timezone', args: [right, left], at_time_zone: true }
           else
             op = current.kind == :word || current.kind == :symbol ? current.value : nil
             precedence = PRECEDENCE[op]

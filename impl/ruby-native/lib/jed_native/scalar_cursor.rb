@@ -79,7 +79,7 @@ module JedNative
       end
       statement = cursor_plan.ast
       types = @native_binding_types
-      context = [@types, @environment, timezone, default_collation]
+      context = read_plan_context
       plan = @native_select_plans[statement]
       unless plan && plan.table.nil? && plan.parameter_types == types && plan.context == context
         plan = resolve_select_plan(statement, nil, nil, types)
@@ -214,7 +214,7 @@ module JedNative
         storage.send(:ensure_open)
         raise Error.new('08006', 'transaction belongs to an earlier page-service role') unless storage.service_generation == generation
       end
-      values = @engine.scalar_cursor_values(@plan)
+      values = @engine.with_host_registry { @engine.scalar_cursor_values(@plan) }
       return finish unless values
       @columns, @column_types = @plan.names.map(&:dup), @plan.types.map(&:dup)
       Row.new(values.map { |value| HostValues.copy(value) }, @plan.names)
