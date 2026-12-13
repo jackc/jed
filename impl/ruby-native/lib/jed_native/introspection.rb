@@ -163,7 +163,11 @@ module JedNative
            sequence[:called] ? sequence[:value] : nil, owner, owner && @tables[owner]&.dig(:columns, ordinal, :name)]
         end
       when 'jed_types'
-        scope != 'main' ? [] : @types.keys.sort_by(&:b).map { |type| [type, 'composite'] }
+        return [] unless scope == 'main'
+        kinds = @types.keys.to_h { |type| [type, 'composite'] }
+        @domains.each_key { |type| kinds[type] = 'domain' }
+        @enums.each_key { |type| kinds[type] = 'enum' }
+        kinds.sort_by { |type, _| type.b }
       when 'jed_type_fields'
         scope != 'main' ? [] : @types.sort_by { |type, _| type.b }.flat_map do |type, fields|
           fields.each_with_index.map { |column, index| [type, column[:name], index + 1, introspection_type(column), column[:nullable] == false] }
@@ -216,6 +220,7 @@ module JedNative
       catalog_constraints(table).each do |constraint|
         next unless %i[unique exclude].include?(constraint[:kind]) && !indexes.any? { |index| index[:name] == constraint[:name] }
         indexes << { name: constraint[:name], columns: constraint[:columns], elements: constraint[:elements],
+                     host_deps: constraint[:host_deps], opclass_deps: constraint[:opclass_deps],
                      unique: constraint[:kind] == :unique, method: constraint[:method] || 'btree', where: constraint[:where] }
       end
       indexes.sort_by { |index| index[:name].b }

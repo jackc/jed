@@ -240,6 +240,10 @@ module JedNative
       value = plan_constant(expression)
       return value if value.nil? || value == :unknown
       return value if expression.type == type
+      if value.is_a?(Float) && %w[f32 f64].include?(type)
+        return :unsupported if normalize_scan_bound(type, value) == :unmatchable
+        return value
+      end
       if Types::INTEGER_BITS.key?(type)
         value = value.to_i if value.is_a?(Decimal) && value == value.trunc
         return nil unless value.is_a?(Integer)

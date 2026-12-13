@@ -56,7 +56,7 @@ module JedNative
       return super unless (grouped || windows) && joins.empty? && (sources.empty? || sources.length == 1 && sources[0][:kind] == :table && @tables.key?(sources[0][:name]) && !@ctes.key?(sources[0][:name]))
       source = sources.first
       stored = source && @tables.fetch(source[:name])
-      scope = stored ? table_columns(stored, source[:alias] || source[:name]) : []
+      scope = stored ? scan_source_columns(stored, source) : []
       predicate = statement[:where] && plan_filter(statement[:where], scope)
       node = stored ? plan_scan(stored, predicate, statement) : plan_node('Result', '-', 1, 0, [], :scan)
       if windows && stored && statement[:limit]

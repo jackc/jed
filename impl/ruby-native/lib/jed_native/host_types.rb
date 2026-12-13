@@ -249,10 +249,28 @@ module JedNative
     def bytesize = @lane.is_a?(String) ? @lane.bytesize : (@form == :bool ? 1 : 8)
   end
 
+  # Host terms are raw bytes. The codec owns framing and truncation (§7.4).
+  class HostGinOpclass
+    attr_reader :name, :operators, :extract_value, :extract_query, :component_id, :version
+
+    def initialize(name:, operators:, extract_value:, extract_query:, component_id: nil, version: nil)
+      @name = name.to_s.dup.freeze
+      @operators = operators.map { |symbol, right| [symbol.to_s.freeze, Types.normalize(right).freeze].freeze }.freeze
+      @extract_value, @extract_query = extract_value, extract_query
+      @component_id, @version = component_id&.dup&.freeze, version
+      freeze
+    end
+
+    def binding(type)
+      { type: type.name, name: @name, component: @component_id || type.component_id, version: @version || type.version }
+    end
+  end
+
   # A GiST operator class of a host type (§7).
   class HostGistOpclass
-    attr_reader :name, :operators, :leaf_key, :union, :consistent
-    def initialize(name:, operators:, union:, consistent:, leaf_key: nil)
+    attr_reader :name, :operators, :leaf_key, :union, :consistent, :canonical_union, :ordering, :predicates
+    def initialize(name:, operators:, union:, consistent:, leaf_key: nil, canonical_union: false, predicates: {}, ordering: {})
+      @canonical_union, @predicates, @ordering = canonical_union, predicates.freeze, ordering.freeze
       @name = name.to_s.dup.freeze
       @operators = operators.map { |symbol, right| [symbol.to_s.freeze, Types.normalize(right).freeze].freeze }.freeze
       @leaf_key, @union, @consistent = leaf_key, union, consistent
@@ -304,8 +322,10 @@ module JedNative
   # The host part of an Environment: every registered type, cast, operator, GiST opclass and
   # aggregate. Immutable; each registration builds a new registry.
   class HostRegistry
-    attr_reader :types, :casts, :operators, :aggregates, :prefixes, :kernels, :signatures, :windows, :sets
-    def initialize(types: {}, casts: {}, operators: {}, aggregates: {}, prefixes: {}, kernels: {}, signatures: {}, windows: {}, sets: {})
+    attr_reader :gin, :named_gist, :types, :casts, :operators, :aggregates, :prefixes, :kernels, :signatures, :windows, :sets
+    def initialize(types: {}, casts: {}, operators: {}, aggregates: {}, prefixes: {}, kernels: {}, signatures: {}, windows: {}, sets: {}, named_gist: {}, gin: {})
+      @gin = gin.freeze
+      @named_gist = named_gist.freeze
       @windows, @sets = windows.freeze, sets.freeze
       @signatures = signatures.freeze
       @kernels = kernels.freeze
@@ -317,7 +337,7 @@ module JedNative
     EMPTY = new
 
     def with(**changes)
-      HostRegistry.new(windows: changes.fetch(:windows, @windows), sets: changes.fetch(:sets, @sets),
+      HostRegistry.new(gin: changes.fetch(:gin, @gin), named_gist: changes.fetch(:named_gist, @named_gist), windows: changes.fetch(:windows, @windows), sets: changes.fetch(:sets, @sets),
                        signatures: changes.fetch(:signatures, @signatures), kernels: changes.fetch(:kernels, @kernels), types: changes.fetch(:types, @types), casts: changes.fetch(:casts, @casts),
                        operators: changes.fetch(:operators, @operators), prefixes: changes.fetch(:prefixes, @prefixes), aggregates: changes.fetch(:aggregates, @aggregates))
     end
@@ -337,6 +357,11 @@ module JedNative
     end
     def type(name) = @types[name]
     def type?(name) = @types.key?(name)
+    def gist_class(type, name = nil)
+      default = @types[type]&.gist
+      !name || name == default&.name ? default : @named_gist[[type, name]]
+    end
+
     def cast(source, target) = @casts[[source, target]]
 
     # A value through a registered cast's function, bound to the cast's target type (uncharged).

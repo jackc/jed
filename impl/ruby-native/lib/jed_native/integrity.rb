@@ -389,7 +389,13 @@ module JedNative
     # An index whose entries this environment cannot derive (host-types.md §9): a GiST index over a
     # host type without its opclass, or a key over a custom-key host type whose key code is absent.
     def host_index_underivable?(t, ix)
-      return true if ix[:kind] == 'gin' && ix[:opclass_deps]&.any?
+      if ix[:kind] == 'gin'
+        registry = HostRegistry.current
+        return true if Array(ix[:opclass_deps]).any? do |dep|
+          type = registry.type(dep[:type])
+          !type || registry.gin[dep[:type]]&.binding(type) != dep
+        end
+      end
       if ix[:kind] == 'gist'
         return true if @codec.gist_opclasses_for(t, ix).any? { |op| op[:kind] == :host && op[:opclass].nil? }
       end
@@ -478,7 +484,9 @@ module JedNative
 
           tag = ix[:cols].size > 1 ? [pos].pack('C') : ''.b
           type = t[:columns][ci][:type]
-          col_terms = if type == 'jsonb'
+          col_terms = if @codec.gin_host_class(type)
+                        @codec.gin_host_prefixes(type, v)
+                      elsif type == 'jsonb'
                         @codec.gin_jsonb_terms(v)
                       else
                         @codec.gin_array_prefixes(@codec.array_elem(type), v.is_a?(Hash) ? v[:elements] : v)

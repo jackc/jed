@@ -69,7 +69,9 @@ benchmark evidence.
 The [December 12 refresh](../../impl/ruby-native/PARITY_UPDATE_2026-12-12.md)
 targets `d2ba131fb` and format v91. It includes SQL definitions for scalar,
 set-returning and window functions, operators, aggregates and casts. Binding of
-stored expressions and host type identities follows [extensibility.md §8](extensibility.md). The
+stored expressions and host type identities follows [extensibility.md §8](extensibility.md).
+The refresh also adds host operator classes for [GiST](gist.md) and [GIN](gin.md)
+and incremental GiST edits with savepoint and memory accounting. The
 report distinguishes the passing selections from the outstanding SQL and storage
 gaps. The experiment remains frozen and the previous measurements are historical.
 

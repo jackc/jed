@@ -31,11 +31,16 @@ module JedNative
       case body[:kind]
       when :set_operation, :setop
         left, right = view_query_columns(body[:left], ctes, outer), view_query_columns(body[:right], ctes, outer)
-        columns.each_with_index.map { |column, index| column.merge(type_mod: common_query_modifier([left[index]&.dig(:type_mod), right[index]&.dig(:type_mod)])) }
+        columns.each_with_index.map do |column, index|
+          inputs = [left[index], right[index]]
+          column.merge(type_mod: common_query_modifier(inputs.map { |c| c&.dig(:type_mod) }),
+                       domain: common_query_modifier(inputs.map { |c| c&.dig(:domain) }))
+        end
       when :values
         columns.each_with_index.map do |column, index|
           mods = body[:rows].map { |row| query_expression_modifier(row[index], outer, ctes, analyzer) }
-          column.merge(type_mod: common_query_modifier(mods))
+          domains = body[:rows].map { |row| query_expression_domain(row[index], outer, analyzer) }
+          column.merge(type_mod: common_query_modifier(mods), domain: common_query_modifier(domains))
         end
       when :select, :insert, :update, :delete
         scope = query_input_columns(body, ctes, outer, analyzer)
@@ -45,11 +50,11 @@ module JedNative
           expr = item[:expr]
           if expr[:kind] == :star
             scope.select { |column| !column[:star_hidden] && (expr[:table] ? column[:table] == expr[:table] : !column[:qualified_only]) }.map do |column|
-              { expr: { kind: :column, name: column[:name], table: column[:table] }, modifier: column[:type_mod] }
+              { expr: { kind: :column, name: column[:name], table: column[:table] }, modifier: column[:type_mod], domain: column[:domain] }
             end
           elsif expr[:kind] == :field_star
             type = analyzer.send(:expression, expr[:expr], scope)
-            (@types[type] || []).map { |field| { expr: { kind: :field, expr: expr[:expr], name: field[:name] }, modifier: field[:type_mod] } }
+            (@types[type] || []).map { |field| { expr: { kind: :field, expr: expr[:expr], name: field[:name] }, modifier: field[:type_mod], domain: field[:domain] } }
           else
             [item]
           end
@@ -57,7 +62,8 @@ module JedNative
         columns.each_with_index.map do |column, index|
           item = expanded[index]
           modifier = item && (item.key?(:modifier) ? item[:modifier] : query_expression_modifier(item[:expr], scope, ctes, analyzer))
-          column.merge(type_mod: modifier)
+          domain = item && (item.key?(:domain) ? item[:domain] : query_expression_domain(item[:expr], scope, analyzer))
+          column.merge(type_mod: modifier, domain: domain)
         end
       else columns
       end
@@ -157,12 +163,24 @@ module JedNative
       values.empty? || values.any? { |value| value != values.first } ? nil : values.first
     end
 
+    def query_expression_domain(expression, scope, analyzer)
+      return if @domains.empty? || !expression
+      case expression[:kind]
+      when :column
+        scope.find { |column| column[:name] == expression[:name] && (expression[:table] ? column[:table] == expression[:table] : !column[:qualified_only]) }&.dig(:domain)
+      when :cast then domain_erase(expression[:type])&.at(2)
+      when :field
+        type = analyzer.send(:expression, expression[:expr], scope)
+        @types[type]&.find { |field| field[:name] == expression[:name] }&.dig(:domain)
+      end
+    end
+
     def query_expression_modifier(expression, scope, ctes, analyzer)
       return nil unless expression
       case expression[:kind]
       when :column
         scope.find { |column| column[:name] == expression[:name] && (expression[:table] ? column[:table] == expression[:table] : !column[:qualified_only]) }&.dig(:type_mod)
-      when :cast then expression[:type_mod]
+      when :cast then domain_erase(expression[:type])&.at(1) || expression[:type_mod]
       when :collate, :subscript then query_expression_modifier(expression[:expr], scope, ctes, analyzer)
       when :array
         args = expression[:args] || []

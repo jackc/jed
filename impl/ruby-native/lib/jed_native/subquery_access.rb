@@ -33,7 +33,7 @@ module JedNative
       label = left.instance_variable_get(:@native_collation)
       return false if !data[:quantified] && label && label.name != 'C'
       type = data[:element_type]
-      !type || type == left.type || Types::INTEGER_BITS.key?(left.type) && (Types::INTEGER_BITS.key?(type) || type == 'decimal') || left.type == 'decimal' && Types::INTEGER_BITS.key?(type)
+      !type || point_source_types?(left.type, type)
     end
 
     def expression_work(expression)

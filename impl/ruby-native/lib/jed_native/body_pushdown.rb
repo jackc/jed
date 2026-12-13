@@ -24,7 +24,8 @@ module JedNative
       terms.each do |term|
         resolved = compile(term, columns)
         equality_preserved = expression_nodes(resolved).none? do |expression|
-          expression.kind == :cast && FunctionCatalog::EQUALITY_LOSSY_CASTS.include?([expression.args.first.type, expression.type])
+          expression.kind == :cast && FunctionCatalog::EQUALITY_LOSSY_CASTS.include?([expression.args.first.type, expression.type]) ||
+            %i[host_call host_cast].include?(expression.kind) && !expression.value.preserves_equality
         end
         indexed = body_output_slots(term, columns)
         if indexed && (label = resolved.instance_variable_get(:@native_collation)) && label.name

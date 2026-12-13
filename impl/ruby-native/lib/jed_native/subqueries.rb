@@ -69,6 +69,8 @@ module JedNative
       when :row_query_compare
         charge
         left, right = expression.args.map { |argument| evaluate(argument, row, group) }
+        a, b = expression.args
+        left, right = comparison_fields(left, right, a.args.map(&:type), b.extra[:field_types])
         compare_sql_rows(expression.value, left, right)
       when :quantified
         charge
@@ -78,8 +80,9 @@ module JedNative
         unknown = false
         values.each do |right|
           charge
-          scalar_work(expression.extra[:op], left, right) if left.is_a?(Decimal) || right.is_a?(Decimal)
-          value = Types.binary(expression.extra[:op], left, right, type: 'boolean')
+          a, b = comparison_values(left, right, expression.args.first.type, expression.args.last.type.delete_suffix('[]'))
+          scalar_work(expression.extra[:op], a, b) if a.is_a?(Decimal) || b.is_a?(Decimal)
+          value = Types.binary(expression.extra[:op], a, b, type: 'boolean')
           return !all if value == !all
           unknown ||= value.nil?
         end
@@ -105,8 +108,15 @@ module JedNative
         choices.each do |values|
           charge
           right = data[:row_value] ? values : values.first
-          scalar_work(data[:op], left, right) if !data[:row_value] && (left.is_a?(Decimal) || right.is_a?(Decimal))
-          value = data[:row_value] ? compare_sql_rows(data[:op], left, right) : Types.binary(data[:op], left, right, type: 'boolean')
+          operand = expression.args.first
+          value = if data[:row_value]
+            a, b = comparison_fields(left, right, operand.args.map(&:type), data[:field_types])
+            compare_sql_rows(data[:op], a, b)
+          else
+            a, b = comparison_values(left, right, operand.type, data[:element_type])
+            scalar_work(data[:op], a, b) if a.is_a?(Decimal) || b.is_a?(Decimal)
+            Types.binary(data[:op], a, b, type: 'boolean')
+          end
           unknown ||= value.nil?
           if all
             return false if value == false
@@ -144,11 +154,11 @@ module JedNative
       type += '[]' if kind == :array_query && !type.end_with?('[]')
       if metadata[:correlated] || nested_with_subquery?
         Expression.new(kind: :query_value, type: type, value: query,
-                       extra: { scope: columns, query_kind: kind, row_value: !!row_fields, negated: node[:negated] })
+                       extra: { scope: columns, query_kind: kind, row_value: !!row_fields, field_types: metadata[:columns].map { |col| col[:type] }, negated: node[:negated] })
       else
         # An initplan: run at most once per statement, on first use.
         Expression.new(kind: :initplan, type: type, value: query,
-                       extra: { query_kind: kind, row_value: !!row_fields, negated: node[:negated] })
+                       extra: { query_kind: kind, row_value: !!row_fields, field_types: metadata[:columns].map { |col| col[:type] }, negated: node[:negated] })
       end
     end
 
@@ -226,7 +236,7 @@ module JedNative
       deferred = !metadata[:correlated]
       rows = nil
       Expression.new(kind: :query_membership, type: 'boolean', value: query, args: [left],
-                     extra: { scope: columns, correlated: metadata[:correlated], rows: rows, row_value: row_value,
+                     extra: { scope: columns, correlated: metadata[:correlated], rows: rows, row_value: row_value, field_types: metadata[:columns].map { |col| col[:type] },
                               native_unfolded: deferred, element_type: metadata[:columns].first[:type],
                               quantified: quantified, quantifier: quantified ? node[:quantifier] : 'any',
                               op: quantified ? node[:op] : '=', negated: node[:negated] })

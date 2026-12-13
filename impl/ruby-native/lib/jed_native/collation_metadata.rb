@@ -116,8 +116,10 @@ module JedNative
         column && column_collation(column)
       when :collate then collation_label(node[:name], explicit: true)
       when :cast
-        return nil unless collatable_type?(Types.normalize(node[:type]))
+        erased = domain_erase(node[:type])
+        return nil unless collatable_type?(erased ? erased[0] : Types.normalize(node[:type]))
         label = query_expression_collation(node[:expr], scope, ctes, analyzer)
+        return collation_label(erased[3]) if erased && erased[3] && !label&.explicit
         label = nil if label&.none && node[:type_mod]
         label || collation_label(default_collation, default: true)
       when :subquery, :array_query

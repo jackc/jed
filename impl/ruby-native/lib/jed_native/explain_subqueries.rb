@@ -58,7 +58,7 @@ module JedNative
       # An uncorrelated one is an initplan, marked but never run by EXPLAIN.
       initplan = !metadata[:correlated] && !nested_with_subquery?
       Expression.new(kind: initplan ? :initplan : :query_value, type: type, value: query,
-                     extra: { scope: columns, query_kind: kind, row_value: !!row_fields,
+                     extra: { scope: columns, query_kind: kind, row_value: !!row_fields, field_types: metadata[:columns].map { |col| col[:type] },
                               negated: node[:negated], correlated: metadata[:correlated],
                               native_subplan: body, subquery_origin: true })
     end
@@ -80,7 +80,7 @@ module JedNative
       end
       body = plan_subquery_body(node, query, columns, metadata[:correlated])
       Expression.new(kind: :query_membership, type: 'boolean', value: query, args: [left],
-                     extra: { scope: columns, correlated: metadata[:correlated], rows: nil, row_value: row_value,
+                     extra: { scope: columns, correlated: metadata[:correlated], rows: nil, row_value: row_value, field_types: metadata[:columns].map { |col| col[:type] },
                               quantified: quantified, quantifier: quantified ? node[:quantifier] : 'any',
                               op: quantified ? node[:op] : '=', negated: node[:negated],
                               native_subplan: body, subquery_origin: true })

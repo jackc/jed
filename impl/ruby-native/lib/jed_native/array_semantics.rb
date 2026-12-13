@@ -40,6 +40,15 @@ module JedNative
             validate_record_fields(left, record_field_types(record)) if record.kind == :row
           end
         end
+        if %w[f32 f64].include?(left.type) && right.kind == :array && float_crossing?(left.type, element.type) &&
+           right.args.all? { |arg| arg.kind == :literal && arg.extra&.dig(:untyped) }
+          right.args = right.args.map { |arg| widen_float(arg) }
+          right.type = 'f64[]'
+          element.type = 'f64'
+        end
+        if %w[f32 f64].include?(element.type) && float_crossing?(left.type, element.type)
+          left = widen_float(left)
+        end
         begin
           contextual_binary(node[:op], left, element)
           validate_comparison(left, element)
@@ -55,7 +64,7 @@ module JedNative
         left.type = expression.type if %w[null unknown].include?(left.type)
         right.type = expression.type if %w[null unknown].include?(right.type)
         name = left.type.end_with?('[]') ? (right.type.end_with?('[]') ? 'array_cat' : 'array_append') : 'array_prepend'
-        expression.kind, expression.value, expression.extra = :call, name, {}
+        expression.kind, expression.value, expression.extra = :call, name, { array_operator: true }
       end
       unknown_polymorphic_arguments(expression) if expression.kind == :call && node[:kind] == :call
       expression
@@ -103,9 +112,9 @@ module JedNative
             value.value, value.type = cast_value(value.value, target), target
           end
           next unless value.kind == :array
-          # For @> / <@ / && the element hint comes from the left operand
-          # (array-functions.md §10.2): only a right-hand ARRAY[...] adapts.
-          next if operator != '||' && value.equal?(left) && sibling.equal?(right)
+          # Strict array containment takes identical element types. Only
+          # concatenation supplies a numeric element context.
+          next if operator != '||' && (value.equal?(left) || value.args.any? { |arg| arg.kind == :literal && arg.value.is_a?(Numeric) })
           # Untyped literal (and NULL) elements adapt to the sibling's element
           # type alongside elements already of that type (`ARRAY[o.k, 99]`).
           adapts = lambda { |child| child.kind == :literal && (child.value.nil? && %w[null unknown].include?(child.type) || child.extra&.dig(:untyped) && literal_adapts?(child, target)) }

@@ -28,7 +28,6 @@ module JedNative
         return nil if values.compact.empty?
         candidates = gist_candidates(stored, name, values, strategies)
         return nil unless candidates
-        charge(candidates[:pages] + candidates[:descents])
         ordinals = candidates[:ordinals]
       else
         names = bound[:arm_names] || Array.new(arms.length, name)
@@ -61,7 +60,15 @@ module JedNative
         metadata = indexes[name]
         next unless partial_predicate_implied?(metadata[:predicate], terms)
         arms = metadata[:expressions].each_with_index.filter_map do |key, position|
-          match = terms.filter_map { |term| auxiliary_term(term, key, metadata[:kind]) }.first
+          match = terms.filter_map do |term|
+            op = metadata[:opclasses]&.[](position)
+            if op && op[:kind] == :host
+              next unless terms.all? { |other| other.equal?(term) || gist_safe_neighbor?(other) }
+              host_gist_term(term, key, op[:opclass])
+            else
+              auxiliary_term(term, key, metadata[:kind])
+            end
+          end.first
           [position, *match] if match
         end
         combined = false
@@ -178,7 +185,36 @@ module JedNative
       stored[:native_primary_entries].to_h { |key, ordinal| [ordinal, key] }
     end
 
+    # A lossy host probe must not suppress a trap elsewhere, even for
+    # rows with NULL keys (host-types.md §7.2).
+    def gist_safe_neighbor?(term)
+      return true if pushdown_safe?(term)
+      return false unless term.kind == :binary && %w[&& @> <@].include?(term.value)
+      term.args.all? do |arg|
+        next false unless Types::RANGES.key?(arg.type)
+        next true if pushdown_safe?(arg)
+        next false unless arg.kind == :call && Types.normalize(arg.value) == arg.type
+        next false unless arg.args.all? { |value| value.kind == :literal }
+        next false if arg.args.take(2).any? { |value| value.value.is_a?(String) }
+        Functions.call(arg.value, arg.args.map(&:value)).is_a?(RangeValue)
+      end
+    rescue Error
+      false
+    end
+
     def auxiliary_term(term, key, kind)
+      if kind == 'gin' && (op = host_registry.gin[key.type])
+        return unless term.kind == :host_call && term.value.strict && term.value.volatility != :volatile
+        left, right = term.args
+        symbol = term.extra&.dig(:operator)
+        return unless right && symbol
+        if same_key_expression?(key, right)
+          left, right = right, left
+          symbol = term.extra[:commutator]
+        end
+        return unless same_key_expression?(key, left) && op.operators.include?([symbol, right.type]) && scan_constant?(right)
+        return [symbol, right]
+      end
       if term.kind == :quantified && kind == 'gin' && term.extra[:op] == '=' && term.extra[:quantifier] != 'all'
         left, right = term.args
         return ['any', left] if same_key_expression?(key, right) && scan_constant?(left)
@@ -198,6 +234,12 @@ module JedNative
           return nil
         elsif same_key_expression?(key, right) && scan_constant?(left) && !same_key_expression?(key, left)
           return ['<@', left]
+        end
+      end
+      if kind == 'gist' && Types::RANGES.key?(key.type) && %w[&& <@].include?(operator)
+        left, right = term.args
+        if same_key_expression?(key, right) && Types::RANGES.key?(left.type) && scan_constant?(left)
+          return [operator == '<@' ? '@>' : '&&', left]
         end
       end
       allowed = if kind == 'gist'
@@ -234,6 +276,9 @@ module JedNative
       when Array then value.all? { |child| scan_constant_tree?(child) }
       when Expression
         return true if value.kind == :initplan || value.kind == :outer
+        if %i[host_cast host_call].include?(value.kind)
+          return value.value.volatility != :volatile && scan_constant_tree?(value.args)
+        end
         # UPDATE / DELETE mark the WHERE uncorrelated subqueries before
         # choosing the target access path: one is a constant operand (cost.md
         # "Subqueries", estimator.md §9.3). A SELECT plans before that pass.
@@ -266,6 +311,11 @@ module JedNative
     # Term extraction is unmetered, but a subquery first run there still
     # charges the statement (cost.md "Subqueries").
     def scan_constant_value(expression)
+      if expression.kind == :gist_probe
+        values = expression.args.map { |arg| scan_constant_value(arg) }
+        return values unless values.any?(&:nil?)
+        return nil
+      end
       cost, lifetime, maximum, lifetime_maximum = @cost, @lifetime_cost, @max_cost, @lifetime_max_cost
       spent = @native_initplan_spent || 0
       @max_cost, @lifetime_max_cost = 0, 0
@@ -285,6 +335,13 @@ module JedNative
       return [[], :all] if value.nil?
       metadata = stored[:native_auxiliary_indexes][name]
       type = metadata[:types][position]
+      if (op = host_registry.gin[type])
+        codec = stored[:native_auxiliary_codec]
+        raw, mode = op.extract_query.call(operator, codec.gin_host_body(value.type_name, value))
+        return nil if mode == :everything || (mode == :all && raw.empty?)
+        prefix = metadata[:columns].length > 1 ? [position].pack('C') : ''.b
+        return [codec.gin_host_terms(raw).map { |term| prefix + term }, mode]
+      end
       mode = %w[&& ?|].include?(operator) ? :any : :all
       if type == 'jsonb'
         if operator == '@>'

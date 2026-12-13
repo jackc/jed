@@ -439,7 +439,7 @@ module JedNative
             raise Error.new('23503', 'foreign key violation') unless matches
           end
         when :exclude
-          predicate = compile_source_order_filter(constraint[:where], cols)
+          predicate = compile_bound_predicate(constraint, cols)
           elements = constraint[:elements].map { |e| [compile(e[:expr], cols), e[:op]] }
           keys = rows.filter_map do |row|
             next if predicate && evaluate(predicate, row) != true

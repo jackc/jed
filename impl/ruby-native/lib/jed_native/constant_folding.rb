@@ -184,7 +184,7 @@ module JedNative
         expression.value == '||' && %w[text bytea].include?(expression.type) ||
           FOLD_ARITHMETIC.include?(expression.value) || FOLD_COMPARISONS.include?(expression.value) ||
           FOLD_LIKE.include?(expression.value) || expression.value == 'and' || expression.value == 'or'
-      when :case, :array then true
+      when :case, :array, :width_bucket_array then true
       when :call then FOLD_CALLS.include?(expression.value) || fold_safe_function?(expression)
       else false
       end
@@ -194,7 +194,7 @@ module JedNative
     # still fold if evaluation succeeds without reserving scalar memory.
     def fold_safe_function?(expression)
       name = expression.value
-      return false if expression.extra&.dig(:over) || expression.extra&.dig(:filter_expr)
+      return false if expression.extra&.dig(:over) || expression.extra&.dig(:filter_expr) || expression.extra&.dig(:array_operator)
       return false if name.start_with?('regexp_') || %w[similar_to_escape timezone extract nullif].include?(name)
       return true if %w[div gcd lcm width_bucket num_nulls num_nonnulls].include?(name)
       return expression.args.none? { |a| a.type == 'timestamptz' } if name == 'date_trunc'

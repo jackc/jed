@@ -158,22 +158,22 @@ module JedNative
         charge(items.length) unless source_text
         if spec[:kind] == :json_exists
           value = !items.empty?
-          return spec[:type] == 'boolean' ? value : cast_value(value, spec[:type])
+          return json_column_value(spec, spec[:type] == 'boolean' ? value : cast_value(value, spec[:type]))
         end
         if spec[:kind] == :json_query && (spec[:wrapper] == :unconditional || spec[:wrapper] == :conditional && items.length != 1)
           charge(JsonValue.payload(items)) unless constant
-          return json_result_value(items, spec[:type])
+          return json_column_value(spec, json_result_value(items, spec[:type]))
         end
         empty = items.empty?
         unless empty
           raise Error.new('22034', 'JSON path returned more than one item') if items.length > 1
           if spec[:kind] == :json_query
-            return json_result_value(items[0], spec[:type])
+            return json_column_value(spec, json_result_value(items[0], spec[:type]))
           end
-          return json_scalar_value(items[0], spec[:type], spec[:type_mod])
+          return json_column_value(spec, json_scalar_value(items[0], spec[:type], spec[:type_mod]))
         end
       rescue Error => error
-        raise unless error.sqlstate.start_with?('22')
+        raise unless error.sqlstate.start_with?('22') || spec[:domain] && %w[23514 23502].include?(error.sqlstate)
         return json_behavior(spec[:on_error], spec, row, group, error)
       end
       json_behavior(spec[:on_empty], spec, row, group, Error.new('22035', 'JSON path returned no items')) if empty
@@ -204,9 +204,22 @@ module JedNative
       raise Error.new('2203A', error.message)
     end
 
+    def json_column_value(spec, value)
+      domain_check(value, spec[:domain]) if spec[:domain]
+      value
+    end
+
     def json_behavior(behavior, spec, row, group, error)
+      raise error if behavior[:kind] == :error
+      value = json_behavior_value(behavior, spec, row, group)
+      json_column_value(spec, value)
+    rescue Error => failure
+      raise if behavior[:kind] == :error || !spec[:domain] || !%w[23502 23514].include?(failure.sqlstate)
+      raise Error.new('42804', failure.message)
+    end
+
+    def json_behavior_value(behavior, spec, row, group)
       case behavior[:kind]
-      when :error then raise error
       when :null, :unknown then nil
       when :true, :false
         value = behavior[:kind] == :true
@@ -232,7 +245,12 @@ module JedNative
 
     def json_table_columns(nodes)
       nodes.flat_map do |node|
-        node[:kind] == :nested ? json_table_columns(node[:columns]) : [{ name: node[:name], type: node[:kind] == :ordinality ? 'i64' : Types.normalize(node[:type]) }]
+        if node[:kind] == :nested
+          json_table_columns(node[:columns])
+        else
+          type = node[:kind] == :ordinality ? 'i64' : Types.normalize(node[:type])
+          [erase_domain_member(node.slice(:name, :type_mod, :domain).merge(type: type))]
+        end
       end
     end
 
@@ -244,6 +262,7 @@ module JedNative
           node.merge(program: JsonPathValue.parse(node[:path]), columns: compile_json_table_columns(node[:columns]))
         when :ordinality then node
         else
+          node = erase_domain_member(node)
           type = Types.normalize(node[:type])
           query = %w[json jsonb].include?(type) || node[:format_json]
           if !query && (node[:wrapper] != :without || node[:keep_quotes] == false)

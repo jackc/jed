@@ -33,7 +33,7 @@ module JedNative
       primary = stored[:native_primary_metadata]
       return :blocking unless primary && primary[:types].all? { |type| FileFormat::STORAGE_WIDTH.key?(type) }
       source = statement[:from].first
-      scope = table_columns(stored, source[:alias] || source[:name])
+      scope = scan_source_columns(stored, source)
       projections = expand_stars(statement[:columns], scope)
       # Every index key matches its element's declared order (the forward
       # walk) or every one inverts it (the backward walk, indexes.md §11.1);

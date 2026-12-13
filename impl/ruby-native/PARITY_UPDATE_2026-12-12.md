@@ -22,6 +22,13 @@ performance measurements and dependency list are unchanged.
   dependency lists on import, the four affected binding suites passed all
   141 records on disk. The five host API suites passed, including changed
   argument and result identities, fallback, REINDEX and a second reopen.
+- Added host GiST and GIN operator classes, partial exclusion predicates and
+  incremental GiST edits with savepoint, cost and memory accounting. Updated
+  domain propagation, array folding, mixed-width comparisons and planner facts.
+  The 20 focused expression and planner suites passed 706 records each in
+  memory and on disk. Eight GiST editing suites passed 125 records in memory
+  and 88 on disk. Those suites plus two host GIN suites passed 121 records
+  with encrypted storage. All 81 host test files passed.
 
 ## Earlier changes at 75c6c26fe
 

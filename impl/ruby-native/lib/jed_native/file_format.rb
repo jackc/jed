@@ -904,26 +904,32 @@ module JedNative
       end
     end
 
-    def read_opclass_deps(buf, pos, columns, cols, kind, present)
-      raise "operator class bindings on a B-tree" if present && kind.zero?
-      return [[], pos] if kind.zero?
-      keys = cols.filter_map do |col|
+    # The catalog may place a table before its domains. Check binding order
+    # against the erased key types once all domain declarations are available.
+    def validate_opclass_keys(columns, index)
+      return if index[:kind] == 'btree'
+      keys = index[:cols].filter_map do |col|
         type = index_key_type(columns, col)
         next unless type.is_a?(HostStandIn) && !type.end_with?("[]")
-        next unless kind == 1 || (kind == 2 && type.host[:ident][:flags].anybits?(TypeDirectory::HOST_FLAG_GIST))
+        next unless index[:kind] == 'gin' || type.host[:ident][:flags].anybits?(TypeDirectory::HOST_FLAG_GIST)
         type.host[:name]
       end
-      raise "missing operator class bindings" unless present || keys.empty?
+      raise 'invalid operator class bindings' unless keys == Array(index[:opclass_deps]).map { |dep| dep[:type] }
+    end
+
+    def read_opclass_deps(buf, pos, cols, kind, present)
+      raise "operator class bindings on a B-tree" if present && kind.zero?
+      return [[], pos] if kind.zero?
       return [[], pos] unless present
       raw, pos = take(buf, pos, 2)
       count = raw.unpack1("n")
-      raise "invalid operator class count" if count.zero? || count != keys.size
-      deps = keys.map do |key|
+      raise "invalid operator class count" if count.zero? || count > cols.size
+      deps = Array.new(count) do
         type, slot, pos = read_plain_type_ref(buf, pos, "operator class")
         name, pos = take_str(buf, pos)
         component, pos = take_str(buf, pos)
         raw, pos = take(buf, pos, 4)
-        raise "invalid operator class" if name.empty? || component.empty? || slot[:name] != key || slot[:preloaded]
+        raise "invalid operator class" if name.empty? || component.empty? || slot[:preloaded]
         { type: HostSignatureName.new(type), name: name, component: component, version: raw.unpack1("N") }
       end
       [deps, pos]
@@ -1740,12 +1746,15 @@ module JedNative
       ix[:cols].each_with_index do |ci, pos|
         col_type = table[:columns][ci][:type]
         elem_type = array_elem(col_type)
-        raise "a GIN index column must be an array or jsonb" unless elem_type || col_type == "jsonb"
+        host_class = gin_host_class(col_type)
+        raise "missing GIN opclass" unless elem_type || col_type == "jsonb" || host_class
         tag = ix[:cols].size > 1 ? [pos].pack("C") : "".b
         table_entries(table).each do |storage_key, row|
           av = row[ci]
           next if av.nil? # a NULL array / document yields no terms
-          terms = if col_type == "jsonb"
+          terms = if host_class
+                    gin_host_prefixes(col_type, av)
+                  elsif col_type == "jsonb"
                     gin_jsonb_terms(av)
                   else
                     elems = av.is_a?(Hash) ? av[:elements] : av
@@ -2066,7 +2075,11 @@ module JedNative
         original[:children].each_with_index do |(cover, child), i|
           # Opaque host covers have no general containment operation.
           next unless ops.each_with_index.all? do |op, k|
-            op[:kind] == :host || gist_comp_union(op, cover[k], bound[k]) == cover[k]
+            if op[:kind] == :host
+              !op[:opclass]&.canonical_union || cover[k].empty? || gist_comp_union(op, cover[k], bound[k]) == cover[k]
+            else
+              gist_comp_union(op, cover[k], bound[k]) == cover[k]
+            end
           end
           replacement = gist_remove_path(ops, child, bound, key, &visit)
           next if child.equal?(replacement)
@@ -3876,7 +3889,7 @@ module JedNative
           end
           raise "index key options are all default" if orders.all? { |o| o == :asc }
         end
-        opclass_deps, pos = read_opclass_deps(buf, pos, columns, cols, kind, fb.getbyte(0).anybits?(64))
+        opclass_deps, pos = read_opclass_deps(buf, pos, cols, kind, fb.getbyte(0).anybits?(64))
         indexes << { name: iname, cols: cols, unique: (fb.getbyte(0) & 1) != 0, constraint: (fb.getbyte(0) & 0b10_0000) != 0, orders: orders,
                      kind: { 1 => "gin", 2 => "gist" }.fetch(kb.getbyte(0), "btree"),
                      root_page: index_root, predicate: predicate, host_deps: host_deps, timezone_deps: timezone_deps }
@@ -5037,6 +5050,9 @@ module JedNative
 
       check_type_directory!(slots)
       erase_decoded_domains(types, tables)
+      tables.each do |table|
+        table[:indexes].each { |index| validate_opclass_keys(table[:columns], index) }
+      end
       # Every table definition has exactly one state entry, and the reverse.
       unless tables.map { |t| t[:name].b }.sort == states.keys.sort
         raise "table definitions and table state entries do not pair"

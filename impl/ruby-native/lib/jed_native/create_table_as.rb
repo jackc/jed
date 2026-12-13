@@ -43,7 +43,7 @@ module JedNative
       raise Error.new('42P16', 'ON COMMIT requires a temporary table') if statement[:on_commit] && !statement[:temporary]
       columns = columns.each_with_index.map do |column, index|
         { name: names[index] || column[:name], type: column[:type] == 'unknown' ? 'text' : Types.normalize(column[:type]),
-          type_mod: column[:type_mod], collation: column[:collation], nullable: true }
+          type_mod: column[:type_mod], domain: column[:domain], collation: column[:collation], nullable: true }
       end
       raise Error.new('42701', 'duplicate column') unless columns.map { |column| column[:name] }.uniq.length == columns.length
       raise Error.new('42P16', 'anonymous record columns cannot be stored') if columns.any? { |column| %w[record record[]].include?(column[:type]) }
@@ -52,6 +52,10 @@ module JedNative
       super(statement.merge(query: nil, columns: columns))
       if relation
         rows = relation.rows
+        columns.each_with_index do |column, index|
+          next unless column[:domain]
+          rows.each { |row| domain_check(row[index], column[:domain]) }
+        end
         @tables[name] = @tables.fetch(name).merge(rows: rows, rowids: (1..rows.length).to_a, next_rowid: rows.length + 1)
       end
       @cte_working_tables = @tables if @cte_working_tables

@@ -143,6 +143,19 @@ module JedNative
             raise Error.new('0A000', 'type has no ordered keys') if %w[json jsonpath].include?(type)
           else
             auxiliary_type_gate('gist', type)
+            if host_gist_opclass_of(type)
+              opclass = host_registry.gist_class(type, element[:opclass])
+              raise Error.new('42704', 'unknown GiST operator class') unless opclass
+              unless opclass.operators.include?([element[:op], type])
+                raise Error.new('42883', 'missing exclusion operator')
+              end
+              if element[:op] != '='
+                op = host_registry.operators_for(element[:op]).find { |entry| entry.left == type && entry.right == type }
+                raise Error.new('42809', 'exclusion operator must commute with itself') unless op && op.commutator == element[:op]
+                element[:host_type] = type
+              end
+              next
+            end
             # A non-range's && has no opclass (42704); an operator other than && and = is 0A000.
             raise Error.new('0A000', "exclusion constraint operator #{element[:op]} is not supported yet") unless %w[&& =].include?(element[:op])
             raise Error.new('42704', "data type #{type} has no default operator class for access method gist that accepts operator &&") if element[:op] == '&&' && !Types::RANGES.key?(type)
@@ -261,6 +274,9 @@ module JedNative
             node = element[:expr]
             type = compile(node, table_columns(table.merge(columns: columns))).type
             if %w[gin gist].include?(index[:method])
+              if node[:kind] != :column && type != compile_bound(node, table_columns(table), index[:host_deps]).type
+                raise Error.new('0A000', 'cannot change the result type of an index expression')
+              end
               auxiliary_type_gate(index[:method], type)
             elsif %w[json jsonpath].include?(type)
               raise Error.new('0A000', 'type has no ordered keys')

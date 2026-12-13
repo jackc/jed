@@ -66,6 +66,12 @@ module JedNative
       [candidate[:pipeline_cost], candidate[:provably_empty] ? 0 : 1, ACCESS_RANK.fetch(candidate[:kind]), candidate[:name].to_s.b]
     end
 
+    def scan_source_columns(stored, source)
+      columns = table_columns(stored, source[:alias] || source[:name])
+      return columns unless source[:columns]
+      columns.each_with_index.map { |col, i| col.merge(name: source[:columns][i] || col[:name]) }
+    end
+
     def scan_access_candidates(stored, predicate)
       candidates = [{ kind: :full, terms: [] }]
       return candidates unless predicate && stored[:collation_skew].to_a.empty?
@@ -116,7 +122,7 @@ module JedNative
       return :blocking if directions.first && (secondary || orders.length < keys.length)
       return :blocking if secondary && metadata[:orders].any? { |descending, nulls_first| descending || nulls_first }
       source = statement[:from].first
-      scope = table_columns(stored, source[:alias] || source[:name])
+      scope = scan_source_columns(stored, source)
       projections = expand_stars(statement[:columns], scope)
       valid = orders.take(keys.length).each_with_index.all? do |order, i|
         node = order[:expr]
@@ -326,7 +332,7 @@ module JedNative
         return nil unless expression.extra[:op] == '=' && expression.extra[:quantifier] != 'all' && same_key_expression?(key, expression.args[0])
         source = expression.args[1]
         exact = source.type == key.type + '[]'
-        # The float pair is an array-only promotion (cost.md §3 "OR / IN-list").
+        # A float point must be exactly representable at the key's width.
         float_pair = [key.type, source.type.delete_suffix('[]')].sort == %w[f32 f64]
         permitted = exact || float_pair || Types::INTEGER_BITS.key?(key.type) && (Types::INTEGER_BITS.key?(source.type.delete_suffix('[]')) || source.type == 'decimal[]') || key.type == 'decimal' && Types::INTEGER_BITS.key?(source.type.delete_suffix('[]'))
         return nil unless permitted

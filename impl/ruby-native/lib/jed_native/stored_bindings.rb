@@ -43,12 +43,62 @@ module JedNative
       functions.select { |fn| @stored_binding_scope.last.call(fn, '') }
     end
 
+    def gist_bindings(index, types)
+      return index[:opclass_deps] if index[:opclass_deps]
+      types.each_with_index.filter_map do |type, i|
+        host = host_type(type)
+        next unless host&.gist
+        opclass = host_registry.gist_class(type, index[:elements]&.dig(i, :opclass))
+        raise Error.new('42704', 'unknown GiST operator class') unless opclass
+        { type: type, name: opclass.name, component: host.component_id, version: host.version }
+      end
+    end
+
+    def rebind_index_types(original, table)
+      old_scope = table_columns(original)
+      scope = table_columns(table)
+      keys = table[:indexes] + table[:constraints].select { |c| c[:kind] == :exclude }
+      keys.each do |index|
+        if index[:method] == 'gist'
+          deps = Array(index[:opclass_deps]).dup
+          elements = index[:elements].map do |element|
+            node = element[:expr]
+            type = compile(node, scope).type
+            next element unless node[:kind] == :column && old_scope.any? { |c| c[:name] == node[:name] }
+            source = compile(node, old_scope).type
+            default = host_registry.gist_class(source)
+            name = (deps.shift[:name] if default && !deps.empty?) || element[:opclass]
+            name = nil if default && name == default.name
+            op = host_registry.gist_class(type, name)
+            raise Error.new('42704', 'unknown GiST operator class') if name && !op
+            if op && element[:op] && !op.operators.include?([element[:op], type])
+              raise Error.new('42809', 'unsupported GiST exclusion operator')
+            end
+            element.merge(opclass: name)
+          end
+          index[:elements] = elements
+          index.delete(:opclass_deps)
+        end
+        index[:host_deps] = index_host_dependencies(index, scope)
+      end
+    end
+
     def secondary_metadata(table, index)
       with_stored_bindings(index[:host_deps]) { super }
     end
 
     def export_index(table, index)
-      with_stored_bindings(index[:host_deps]) { super }
+      result = with_stored_bindings(index[:host_deps]) { super }
+      if index[:method] == 'gist' && !result[:opclass_deps]
+        types = result[:cols].map { |col| col.is_a?(Hash) ? col[:type] : table[:columns][col][:type] }
+        result[:opclass_deps] = gist_bindings(index, types)
+      elsif index[:method] == 'gin' && !result[:opclass_deps]
+        result[:opclass_deps] = result[:cols].filter_map do |col|
+          type = table[:columns][col][:type]
+          host_registry.gin[type]&.binding(host_type(type))
+        end
+      end
+      result
     end
 
     def compile_bound(node, columns, deps)

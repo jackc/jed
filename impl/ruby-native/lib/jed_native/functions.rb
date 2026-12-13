@@ -103,7 +103,12 @@ module JedNative
     end
     def call(name, args, context: nil, arg_types: nil)
       name = name.to_s.downcase
-      resolve_signature(name, arg_types || args.map { |v| Types.infer(v) })
+      types = arg_types || args.map { |v| Types.infer(v) }
+      if %w[div gcd lcm].include?(name)
+        return_type(name, types)
+      else
+        resolve_signature(name, types)
+      end
       return nil if !NULL_TOLERANT.include?(name) && args.any?(&:nil?)
       a, b, c, d = args
       case name

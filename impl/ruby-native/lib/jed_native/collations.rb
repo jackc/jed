@@ -158,7 +158,8 @@ module JedNative
         end
         children = expression.extra[:aggregate_order].map(&:first) if expression.kind == :call && expression.extra&.dig(:within_group)
         children = children.compact
-        label = CollationRules.combine(children.map { |child| child.instance_variable_get(:@native_collation) })
+        label = expression.instance_variable_get(:@native_collation) if expression.kind == :domain_check
+        label ||= CollationRules.combine(children.map { |child| child.instance_variable_get(:@native_collation) })
         label ||= CollationRules.label(expression.value) if expression.kind == :literal
         label ||= collation_label(default_collation, default: true) if expression.kind == :literal && collatable_type?(expression.type)
       end

@@ -70,6 +70,16 @@ module JedNative
           access[bound_target] << term if bound_target && !inputs[bound_target][:lateral] && !nullable[bound_target]
         end
       end
+      # A local access predicate normally omits other relations' terms.
+      # Check them before permitting a host GiST probe to prune this input.
+      if inputs.size > 1 && inputs.any? { |s| host_gist_source?(s) }
+        all_terms = (joins.map { |j| j[:on] } + [predicate]).compact.flat_map { |node| ast_conjunctions(node) }
+        unsafe = all_terms.reject { |term| metadata_expression?(term) && gist_safe_neighbor?(compile(term, scope)) }
+        inputs.each_with_index do |source, index|
+          next unless host_gist_source?(source)
+          access[index].select! { |term| unsafe.all? { |other| term.equal?(other) } || !unsafe.include?(term) }
+        end
+      end
       inputs = inputs.each_with_index.map do |source, index|
         source, remaining = push_into_body(source, pushed[index], scopes[index])
         if inputs.length == 1
@@ -123,6 +133,12 @@ module JedNative
 
     private
 
+    def host_gist_source?(source)
+      source[:kind] == :table && @tables.dig(source[:name], :native_auxiliary_indexes)&.any? do |_, metadata|
+        metadata[:opclasses]&.any? { |op| op[:kind] == :host }
+      end
+    end
+
     def pushdown_column_nodes(node)
       case node
       when Hash then node[:kind] == :column ? [node] : node.values.flat_map { |child| pushdown_column_nodes(child) }
@@ -167,7 +183,7 @@ module JedNative
         !node[:query] && pushdown_syntax?(node[:expr] || node[:left]) && (node[:values] || node[:list] || []).all? { |child| pushdown_syntax?(child) }
       when :between
         [node[:expr], node[:low] || node[:lower], node[:high] || node[:upper]].all? { |child| pushdown_syntax?(child) }
-      when :call then FunctionCatalog::SAFE_FUNCTIONS.key?(node[:name]) && (node[:args] || []).all? { |child| pushdown_syntax?(child) }
+      when :call then (FunctionCatalog::SAFE_FUNCTIONS.key?(node[:name]) || host_function_name?(node[:name]) || %w[substr substring regexp_like].include?(node[:name])) && (node[:args] || []).all? { |child| pushdown_syntax?(child) }
       else false
       end
     end
@@ -178,7 +194,13 @@ module JedNative
       when :column, :literal, :param then true
       when :cast
         FunctionCatalog::SAFE_CASTS.include?([args.first.type, expression.type]) && pushdown_safe?(args.first)
+      when :host_cast, :host_call
+        expression.value.traps == false && expression.value.volatility != :volatile && args.all? { |arg| pushdown_safe?(arg) }
       when :call
+        if %w[substr substring].include?(expression.value)
+          length = plan_constant(args.last) if args.size == 3
+          return (length.nil? || length.is_a?(Integer) && length >= 0) && args.all? { |arg| pushdown_safe?(arg) }
+        end
         signatures = FunctionCatalog::SAFE_FUNCTIONS[expression.value] || []
         signatures.any? { |families| families.length == args.length && families.zip(args).all? { |family, arg| family == arg.type || family == Functions.family(arg.type) || family == 'anyrange' && Types::RANGES.key?(arg.type) } } && args.all? { |arg| pushdown_safe?(arg) }
       when :unary
@@ -198,8 +220,10 @@ module JedNative
           return false if label && label.name != 'C'
         end
         args.all? { |arg| pushdown_safe?(arg) }
+      when :regex_function
+        expression.value == 'regexp_like' && args.all? { |arg| pushdown_safe?(arg) } && pushdown_regex_pattern?(expression)
       when :regex_operator
-        args.all? { |arg| pushdown_safe?(arg) } && pushdown_regex_pattern?(expression)
+        pushdown_safe?(args.first) && pushdown_regex_pattern?(expression)
       else false
       end
     end
@@ -223,9 +247,18 @@ module JedNative
     # Environment's casing table).
     def pushdown_regex_pattern?(expression)
       return true if expression.extra[:program]
-      pattern = plan_constant(expression.args[1])
-      return true if pattern.nil?
-      return false unless pattern.is_a?(String) && expression.extra[:flags] != 'i'
+      operand = expression.args[1]
+      if expression.extra[:similar] && operand.kind == :call && operand.value == 'similar_to_escape'
+        pattern, escape = operand.args.map { |arg| plan_constant(arg) }
+        return false if pattern == :unknown || escape == :unknown
+        return true if pattern.nil?
+        Similar.compile(Similar.translate(pattern, escape))
+        return true
+      end
+      pattern = plan_constant(operand)
+      flags = expression.kind == :regex_function && expression.args[2] ? plan_constant(expression.args[2]) : expression.extra[:flags] || ''
+      return true if pattern.nil? || flags.nil?
+      return false unless pattern.is_a?(String) && flags == ''
       expression.extra[:similar] ? Similar.compile(pattern) : RegexProgram.new(pattern)
       true
     rescue Error

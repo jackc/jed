@@ -138,8 +138,12 @@ module JedNative
         # The erased cast compiles from the top, so a host base type's cast (and typmod) applies.
         inner = compile(node.merge(type: erased[0], type_mod: erased[1]), columns)
         domain_plan(erased[2].delete_suffix('[]'))
-        return Expression.new(kind: :domain_check, type: inner.type, value: erased[2], args: [inner],
-                              extra: { charge: inner.kind != :cast, type_mod: inner.extra.is_a?(Hash) ? inner.extra[:type_mod] : nil })
+        result = Expression.new(kind: :domain_check, type: inner.type, value: erased[2], args: [inner],
+                                extra: { charge: inner.kind != :cast, type_mod: erased[1] })
+        label = inner.instance_variable_get(:@native_collation)
+        label = collation_label(erased[3]) if erased[3] && !label&.explicit
+        result.instance_variable_set(:@native_collation, label) if label
+        return result
       end
       expression = super
       if node[:kind] == :cast && expression.kind != :domain_check && !@domains.empty? && composite_has_domains?(expression.type)
@@ -154,7 +158,8 @@ module JedNative
         charge if expression.extra[:charge]
         value = evaluate(expression.args[0], row, group)
         domain_check(value, expression.value)
-        return value
+        label = expression.instance_variable_get(:@native_collation)
+        return label ? CollationRules.wrap(value, label) : value
       end
       super
     end

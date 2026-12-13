@@ -84,7 +84,7 @@ module JedNative
         return nil unless expression.extra[:op] == '=' && expression.extra[:quantifier] != 'all' && same_key_expression?(key, expression.args[0])
         source = expression.args[1]
         exact = source.type == key.type + '[]'
-        # The float pair is an array-only promotion (cost.md §3 "OR / IN-list").
+        # A float point must be exactly representable at the key's width.
         float_pair = [key.type, source.type.delete_suffix('[]')].sort == %w[f32 f64]
         permitted = exact || float_pair || Types::INTEGER_BITS.key?(key.type) && (Types::INTEGER_BITS.key?(source.type.delete_suffix('[]')) || source.type == 'decimal[]') || key.type == 'decimal' && Types::INTEGER_BITS.key?(source.type.delete_suffix('[]'))
         return nil unless permitted

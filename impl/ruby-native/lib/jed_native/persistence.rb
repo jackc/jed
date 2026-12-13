@@ -294,12 +294,12 @@ module JedNative
                    ref_table: parent[:name], ref: remote.map { |column| column_ordinal(parent, column) }, actions: actions }
         when :exclude
           elements = constraint[:elements] || []
-          unless elements.all? { |element| element[:expr][:kind] == :column && %w[= &&].include?(element[:op]) }
+          unless elements.all? { |element| element[:expr][:kind] == :column && (element[:host_type] || %w[= &&].include?(element[:op])) }
             raise Error.new('0A000', 'file exclusion keys require columns and supported operator classes')
           end
           name = constraint[:name] || "#{table[:name]}_#{elements.map { |element| element[:expr][:name] }.join('_')}_excl"
           unless indexes.any? { |index| index[:name] == name }
-            indexes << export_index(table, { name: name, method: constraint[:method] || 'gist', elements: elements, where: constraint[:where] })
+            indexes << export_index(table, constraint.merge(name: name, method: constraint[:method] || 'gist'))
           end
           exclusions << { name: name, index: name, elements: elements.map { |element| [column_ordinal(table, element[:expr][:name]), element[:op], element[:host_type]].compact } }
         end
@@ -451,6 +451,7 @@ module JedNative
           backing = indexes.find { |index| index[:name] == exclusion[:index] }
           raise Error.new('XX001', 'exclusion constraint has no backing index') unless backing
           constraints << { kind: :exclude, name: exclusion[:name], method: backing[:method], where: backing[:where],
+                           host_deps: backing[:host_deps], opclass_deps: backing[:opclass_deps],
                            elements: exclusion[:elements].map { |ordinal, operator, host_type| { expr: { kind: :column, name: columns[ordinal][:name] }, op: operator, host_type: host_type } } }
         end
         indexes.each do |index|

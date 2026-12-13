@@ -158,18 +158,43 @@ module JedNative
       nil
     end
 
+    def gin_host_class(type)
+      return if type.end_with?('[]')
+      HostRegistry.current.gin[type.is_a?(HostStandIn) ? type.host[:name] : type]
+    end
+
+    def gin_host_body(type, value)
+      lane = value.is_a?(HostValue) ? value.lane : value
+      lane.is_a?(String) ? lane.b : key_body(type, lane)
+    end
+
+    def gin_host_terms(terms)
+      terms.map { |term| enc_terminated(term.b.byteslice(0, 128)) }.uniq.sort
+    end
+
+    def gin_host_prefixes(type, value)
+      op = gin_host_class(type)
+      raise Error.new('XX002', 'missing GIN operator class') unless op
+      gin_host_terms(op.extract_value.call(gin_host_body(type, value)))
+    end
+
     def gist_opclasses_for(table, ix)
       ops = super
+      deps = Array(ix[:opclass_deps]).dup
       ix[:cols].each_with_index do |ci, k|
         host = host_gist_column_type(index_key_type(table[:columns], ci))
-        ops[k] = { kind: :host, opclass: host == :missing ? nil : host.gist } if host
+        next unless host
+        dep = deps.shift
+        opclass = HostRegistry.current.gist_class(host.name, dep && dep[:name]) unless host == :missing
+        ops[k] = { kind: :host, opclass: opclass, type: index_key_type(table[:columns], ci) }
       end
       ops
     end
 
     def gist_comp_leaf(op, v)
       return super unless op[:kind] == :host
-      lane = v.is_a?(HostValue) ? v.lane : v.to_s.b
+      lane = v.is_a?(HostValue) ? v.lane : v
+      lane = lane.is_a?(String) ? lane.b : key_body(op[:type], lane)
       opclass = op[:opclass]
       bound = opclass&.leaf_key ? opclass.leaf_key.call(lane).b : lane.b
       if bound.bytesize > 1024
@@ -695,6 +720,9 @@ module JedNative
       when :host_typmod
         host_apply_typmod(evaluate(expression.args[0], row, group), expression.value, expression.extra[:typmod], true)
       when :cast
+        if expression.extra.is_a?(Hash) && expression.extra[:host_argument]
+          return cast_value(evaluate(expression.args.first, row, group), expression.type, source_type: expression.args.first.type)
+        end
         return super unless expression.extra.is_a?(Hash) && expression.extra[:host_output]
         # anynonarray || text renders the host value through its output, not a registered cast.
         value = evaluate(expression.args[0], row, group)
@@ -923,6 +951,9 @@ module JedNative
     end
 
     def expression_work(expression)
+      if expression.is_a?(Expression) && expression.kind == :cast && expression.extra.is_a?(Hash) && expression.extra[:host_argument]
+        return expression_work(expression.args.first)
+      end
       return super unless expression.is_a?(Expression) && expression.kind == :host_cast
       expression.value.cost + expression_work(expression.args[0])
     end
@@ -1073,7 +1104,8 @@ module JedNative
         if (cast = registered_cast(argument.type, slot))
           next host_cast_expression(cast, argument, slot, false, nil)
         end
-        Expression.new(kind: :cast, type: slot, args: [argument], extra: { kind: :cast, type: slot, implicit: true })
+        # Built-in widening into a host slot is part of argument binding.
+        Expression.new(kind: :cast, type: slot, args: [argument], extra: { kind: :cast, type: slot, implicit: true, host_argument: true })
       end
     end
 
@@ -1163,7 +1195,22 @@ module JedNative
     # lists with `col` its uncast left operand and `q` a constant or parameter.
     # The other direction requires a registered commutator on the swapped types.
     def host_gist_term(term, key, opclass)
-      return nil unless term.kind == :host_call && (symbol = term.extra&.dig(:operator))
+      if term.kind == :binary && term.value == '=' && opclass.operators.include?(['=', key.type])
+        a, b = term.args
+        a, b = b, a if same_key_expression?(key, b)
+        return ['=', b] if same_key_expression?(key, a) && scan_constant?(b)
+      end
+      return nil unless term.kind == :host_call && term.value.strict && term.value.volatility == :immutable
+      if (positions = opclass.predicates[term.value.name])
+        pos = positions.find { |i| same_key_expression?(key, term.args[i]) }
+        if pos
+          probes = term.args.each_with_index.filter_map { |e, i| e unless i == pos }
+          if probes.all? { |e| scan_constant?(e) }
+            return [term.value.name, probes.size == 1 ? probes.first : Expression.new(kind: :gist_probe, type: 'record', args: probes)]
+          end
+        end
+      end
+      return nil unless (symbol = term.extra&.dig(:operator))
       left, right = term.args
       return nil unless left && right
       if same_key_expression?(key, right) && scan_constant?(left)
@@ -1823,28 +1870,18 @@ module JedNative
       end
     end
 
-    # EXCLUDE over a host type's GiST operator class is a follow-on (host-types.md §4, §7.2).
-    def validate_definition(table, *rest, **options)
-      (table[:constraints] || []).each do |constraint|
-        next unless constraint[:kind] == :exclude && constraint[:method].to_s == 'gist'
-        constraint[:elements].each do |element|
-          next unless element[:expr][:kind] == :column
-          column = table[:columns].find { |candidate| candidate[:name] == element[:expr][:name] }
-          if column && host_gist_opclass_of(column[:type])
-            raise Error.new('0A000', "EXCLUDE with a host operator on #{column[:type]} is not supported")
-          end
-        end
-      end
-      super
-    end
-
     def host_refuse_incomparable_index(statement)
       stored = @tables[statement[:table]] || @tables[statement[:table].to_s.sub(/\Amain\./, '')]
       Array(statement[:elements]).each do |element|
         next unless (name = element[:opclass])
         method = statement[:method].to_s
         column = stored.is_a?(Hash) && element[:expr][:kind] == :column && stored[:columns]&.find { |candidate| candidate[:name] == element[:expr][:name] }
-        opclass = column && method == 'gist' ? host_gist_opclass_of(column[:type]) : nil
+        if stored && method == 'gist'
+          type = column ? column[:type] : compile(element[:expr], table_columns(stored)).type
+          opclass = host_registry.gist_class(type, name)
+        elsif column && method == 'gin'
+          opclass = host_registry.gin[column[:type]]
+        end
         next if opclass && opclass.name == name
         raise Error.new('42704', "operator class \"#{name}\" does not exist for access method \"#{method}\"")
       end
@@ -1868,6 +1905,7 @@ module JedNative
       raise Error.new('42883', "could not identify an equality operator for type #{host.name}") unless host.comparable?
       raise Error.new('0A000', "unsupported index on #{type}") if host.form == :jsonb || (method == 'gist' && host.form == :decimal)
       if method == 'gin'
+        return if host_registry.gin.key?(type)
         raise Error.new('42704', "#{type} has no GIN operator class") unless type.to_s.end_with?('[]')
         return
       end

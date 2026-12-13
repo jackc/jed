@@ -63,6 +63,7 @@ module JedNative
       if type == 'record'
         raise Error.new('42601', 'record-returning unnest requires column definitions') unless definitions
         raise Error.new('42701', 'duplicate column definition') unless definitions.map { |field| field[:name] }.uniq.length == definitions.length
+        definitions = definitions.map { |field| erase_domain_member(field) }
         definitions.each { |field| validate_type(field[:type], field[:type_mod]) }
         raise Error.new('42804', 'record field count does not match its definition') unless fields && fields.length == definitions.length
         definitions.zip(fields).each do |declared, actual|
@@ -155,7 +156,7 @@ module JedNative
       (values || []).each do |value|
         charge
         row = if spread
-                value.nil? ? Array.new(columns.length) : columns.each_with_index.map { |column, i| assign(value[i], column) }
+                columns.each_with_index.map { |column, i| assign(value && value[i], column) }
               else [value]
               end
         query_memory_add_row(owner, row) if @query_memory

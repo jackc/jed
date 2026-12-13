@@ -40,7 +40,7 @@ module JedNative
         if metadata[:kind] == 'gist'
           @cost, @lifetime_cost, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
           begin
-            updated = pending_gist_tree(base, metadata, changes, codec)
+            updated = @staged_gist&.[](metadata) || pending_gist_tree(base, metadata, changes, codec)
           ensure
             cost, lifetime = @cost, @lifetime_cost
             @max_cost = @lifetime_max_cost = 0
@@ -114,15 +114,24 @@ module JedNative
       tree
     end
 
-    def pending_gist_tree(table, metadata, changes, codec)
-      operations = metadata[:opclasses]
-      tree = metadata[:tree]
-      edits = changes.filter_map do |before, after, old_key, key|
+    def gist_entry_changes(codec, operations, metadata, changes)
+      # Projection costs belong to the write, not the maintenance walk.
+      cost, lifetime, maximum, lifetime_maximum = @cost, @lifetime_cost, @max_cost, @lifetime_max_cost
+      @max_cost = @lifetime_max_cost = 0
+      changes.filter_map do |before, after, old_key, key|
         old = gist_row_bound(codec, operations, metadata, before)
         bound = gist_row_bound(codec, operations, metadata, after)
         next if old_key == key && old == bound
         [old, old_key, bound, key]
       end
+    ensure
+      @cost, @lifetime_cost, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
+    end
+
+    def pending_gist_tree(table, metadata, changes, codec)
+      operations = metadata[:opclasses]
+      tree = metadata[:tree]
+      edits = gist_entry_changes(codec, operations, metadata, changes)
       if tree.nil?
         entries = edits.filter_map { |_, _, bound, key| [bound, key] if bound }
         tree = codec.gist_build(operations, entries) unless entries.empty?

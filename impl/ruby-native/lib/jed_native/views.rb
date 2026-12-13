@@ -71,7 +71,7 @@ module JedNative
       view[:sequence_dependencies], view[:type_dependencies] = view_catalog_dependencies(frozen_query, schema)
       if (old = @views[name]) && statement[:replace]
         previous = view_schema(old)
-        if schema.length < previous.length || previous.each_with_index.any? { |column, index| column[:name] != schema[index][:name] || column[:type] != schema[index][:type] || column[:type_mod] != schema[index][:type_mod] || column[:collation] != schema[index][:collation] }
+        if schema.length < previous.length || previous.each_with_index.any? { |column, index| column[:name] != schema[index][:name] || column[:type] != schema[index][:type] || column[:type_mod] != schema[index][:type_mod] || column[:domain] != schema[index][:domain] || column[:collation] != schema[index][:collation] }
           raise Error.new('42P16', 'cannot change existing view columns')
         end
         if view_reaches?(dependencies.keys, name)
@@ -136,7 +136,7 @@ module JedNative
     end
 
     def table_columns(table, name = table[:name])
-      super.each_with_index.map { |column, index| column.merge(type_mod: table[:columns][index][:type_mod]) }
+      super.each_with_index.map { |column, index| column.merge(type_mod: table[:columns][index][:type_mod], domain: table[:columns][index][:domain]) }
     end
 
     def drop_view(statement)
@@ -626,7 +626,8 @@ module JedNative
       end
       schema.each { |column| add_type.call(column[:type]) }
       visit_view_nodes(query) do |node|
-        add_type.call(node[:type]) if node[:kind] == :cast
+        add_type.call(node[:type]) if node[:kind] == :cast || node[:type] && node[:name]
+        Array(node[:definitions]).each { |definition| add_type.call(definition[:type]) } if node[:kind] == :function
         if node[:kind] == :call && %w[nextval currval setval].include?(node[:name]) && node[:args]&.first&.dig(:kind) == :literal
           name = node[:args].first[:value]
           sequences << name unless sequences.include?(name)

@@ -362,6 +362,7 @@ module JedNative
         end
         next unless same_key_expression?(key, left) && %i[literal param outer].include?(right.kind)
         compatible = key.type == right.type || %w[null unknown].include?(right.type) || Types::INTEGER_BITS.key?(key.type) && Types::INTEGER_BITS.key?(right.type)
+        compatible ||= [key.type, right.type].sort == %w[f32 f64]
         compatible ||= right.kind == :outer && (Types::INTEGER_BITS.key?(key.type) && right.type == 'decimal' || key.type == 'decimal' && Types::INTEGER_BITS.key?(right.type))
         next unless compatible
         [operator, right]

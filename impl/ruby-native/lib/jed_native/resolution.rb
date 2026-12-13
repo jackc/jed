@@ -100,9 +100,13 @@ module JedNative
       when :call
         if expression.value == 'nullif'
           validate_comparison(*expression.args)
+          if float_crossing?(*expression.args.map(&:type))
+            expression.args = expression.args.map { |arg| widen_float(arg) }
+          end
           expression.type = expression.args.first.type
         elsif expression.type == 'f64' && !Functions.aggregate?(expression.value)
-          expression.args = expression.args.map { |arg| widen_float(arg) }
+          common = %w[greatest least coalesce].include?(expression.value)
+          expression.args = expression.args.map { |arg| common || arg.type == 'f32' ? widen_float(arg) : arg }
         end
       when :case
         operand, branches = expression.args
@@ -144,9 +148,9 @@ module JedNative
         value = evaluate(operand, row, group)
         branches.each do |condition, result|
           charge
-          charge if [operand.type, condition.type].sort == %w[f32 f64]
           test = evaluate(condition, row, group)
-          if !value.nil? && !test.nil? && Types.compare(value, test).zero?
+          a, b = comparison_values(value, test, operand.type, condition.type)
+          if !a.nil? && !b.nil? && Types.compare(a, b).zero?
             return cast_value(evaluate(result, row, group), expression.type)
           end
         end
@@ -155,6 +159,10 @@ module JedNative
       if expression.kind == :binary && COMPARISONS.include?(expression.value) && expression.args.all? { |arg| arg.type == 'record' }
         charge
         left, right = expression.args.map { |arg| evaluate(arg, row, group) }
+        a, b = expression.args
+        if a.kind == :row && b.kind == :row
+          left, right = comparison_fields(left, right, a.args.map(&:type), b.args.map(&:type))
+        end
         return compare_sql_rows(expression.value, left, right)
       end
       super
@@ -174,6 +182,30 @@ module JedNative
       else
         value
       end
+    end
+
+    # Inside row constructors and membership nodes the conversion is
+    # uncharged. Convert every field before short-circuiting (float.md §6).
+    def float_crossing?(a, b)
+      %w[f32 f64].include?(a) && (Types::INTEGER_BITS.key?(b) || b == 'decimal') ||
+        %w[f32 f64].include?(b) && (Types::INTEGER_BITS.key?(a) || a == 'decimal')
+    end
+
+    def comparison_values(left, right, a, b)
+      return [left, right] unless float_crossing?(a, b)
+      [cast_value(left, 'f64', source_type: a), cast_value(right, 'f64', source_type: b)]
+    end
+
+    def comparison_fields(left, right, a, b)
+      return [left, right] unless left && right && a && b
+      copied = false
+      a.each_index do |i|
+        next unless float_crossing?(a[i], b[i])
+        left, right = left.dup, right.dup unless copied
+        copied = true
+        left[i], right[i] = comparison_values(left[i], right[i], a[i], b[i])
+      end
+      [left, right]
     end
 
     def float_argument(arg, target)
@@ -214,7 +246,15 @@ module JedNative
       if left.type == 'record' && right.type == 'record'
         if left.kind == :row && right.kind == :row
           raise Error.new('42601', 'row comparison widths differ') unless left.args.length == right.args.length
-          left.args.zip(right.args).each { |a, b| validate_comparison(a, b) }
+          left.args.zip(right.args).each do |a, b|
+            if a.kind == :row && b.kind == :row
+              validate_record_fields(a, record_field_types(b))
+              next
+            end
+            enum_adapt_literals([a], b.type) if a.kind == :literal && a.extra&.dig(:untyped)
+            enum_adapt_literals([b], a.type) if b.kind == :literal && b.extra&.dig(:untyped)
+            validate_comparison(a, b)
+          end
         end
       else
         begin

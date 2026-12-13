@@ -87,7 +87,7 @@ module JedNative
             NETWORK_OPS.each { |symbol, _| operators << [symbol, right] }
           end
           env = env.register_gist_opclass(t, JedNative::HostGistOpclass.new(
-                                               name: "inet_ops", operators: operators,
+                                               name: "inet_ops", operators: operators, canonical_union: true,
                                                leaf_key: ->(body) { leaf_key(body) },
                                                union: ->(x, y) { union(x, y) },
                                                consistent: ->(bound, symbol, query) { consistent(bound, symbol, query) }

@@ -267,6 +267,7 @@ module JedNative
           end
         end
       end
+      rebind_index_types(original, t) if retype
       validate_definition(t)
       constraints = if stmt[:action]
                       []
@@ -320,7 +321,7 @@ module JedNative
       columns = table_columns(table)
       constraints.each do |constraint|
         if constraint[:kind] == :exclude
-          predicate = compile_source_order_filter(constraint[:where], columns)
+          predicate = compile_bound_predicate(constraint, columns)
           elements = constraint[:elements].map { |element| [compile(element[:expr], columns), element[:op]] }
           keys = []
           table[:rows].each do |row|

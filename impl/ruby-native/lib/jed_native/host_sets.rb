@@ -57,6 +57,7 @@ module JedNative
                 else
                   [{ name: label, type: result, function_label: label }]
                 end
+      columns = columns.map { |col| erase_domain_member(col) }
       raise Error.new('42P10', 'too many function aliases') if Array(source[:columns]).length > columns.length
       columns.each_with_index.map { |col, i| col.merge(name: source[:columns]&.[](i) || col[:name], table: label) }
     end
@@ -78,6 +79,7 @@ module JedNative
         charge(sig.cost)
         raise Error.new('22000', 'incorrect set row width') unless row.size == columns.size
         row.each_with_index do |value, i|
+          domain_check(value, columns[i][:domain]) if columns[i][:domain]
           next if value.nil?
           type = columns[i][:type]
           if Types::INTEGER_BITS.key?(type)

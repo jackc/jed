@@ -1475,9 +1475,10 @@ module JedNative
                  expect('(')
                  elements = separated do
                    expr = expression
+                   opclass = identifier if identifier_token? && !at?('with')
                    expect('with')
                    op = advance.value
-                   { expr: expr, op: op }
+                   { expr: expr, op: op, opclass: opclass }
                  end
                  expect(')')
                  predicate = nil

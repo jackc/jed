@@ -7,9 +7,12 @@ module JedNative
     def json_relation_columns(source, arguments = nil)
       name = source[:expr][:name]
       type = name.start_with?('jsonb_') ? 'jsonb' : 'json'
+      if source[:definitions] && !name.include?('_to_record')
+        raise Error.new('42601', 'only a record function accepts a column definition list')
+      end
       if name.include?('_to_record')
         raise Error.new('42601', 'record function requires a column definition list') unless source[:definitions]
-        columns = source[:definitions]
+        columns = source[:definitions].map { |column| erase_domain_member(column) }
       elsif name.include?('_populate_record')
         arguments ||= source[:expr][:args].map { |arg| compile(arg, []) }
         columns = @types[arguments[0].type]
@@ -26,7 +29,7 @@ module JedNative
       end
       raise Error.new('42701', 'duplicate record column') unless columns.map { |column| column[:name] }.uniq.length == columns.length
       raise Error.new('42P10', 'too many table function column aliases') if (source[:columns] || []).length > columns.length
-      columns.each_with_index.map { |column, i| column.merge(name: source[:columns]&.[](i) || column[:name], table: source[:alias] || name) }
+      columns.each_with_index.map { |column, i| column.merge(json_field: column[:name], name: source[:columns]&.[](i) || column[:name], table: source[:alias] || name) }
     end
 
     def source_relation(source)
@@ -64,11 +67,13 @@ module JedNative
             end
           end
           rows << columns.each_with_index.map do |column, index|
-            key = source[:definitions]&.[](index)&.dig(:name) || column[:name]
+            key = column[:json_field]
             if !data.key?(key) && name.include?('_populate_') && values[0]
               values[0][index]
             else
-              json_record_field(data[key], column)
+              value = json_record_field(data[key], column)
+              domain_check(value, column[:domain]) if column[:domain]
+              value
             end
           end
         end

@@ -12,6 +12,8 @@ require_relative 'layout_functions'
 require_relative 'layout_signatures'
 require_relative 'layout_windows'
 require_relative 'layout_sets'
+require_relative 'layout_gist'
+require_relative 'layout_gin'
 require_relative 'layout_aggregates'
 
 module JedNative
@@ -388,6 +390,7 @@ module JedNative
                                 ))
         functions.each do |f|
           env = env.register_function(name: f.name, args: f.args, returns: f.result, kernel: f.kernel,
+                                      traps: !%w[ord_value flag_value].include?(f.name), preserves_equality: f.name == 'ord_value',
                                       volatility: :immutable, cross_core: true, component_id: component_of(f.name, f.args))
         end
         env = env.register_function(name: "ord_heavy", args: ["ord64"], returns: "i64", kernel: ->(a) { host_int(a) },
@@ -418,7 +421,7 @@ module JedNative
         end
         aggregates.each { |aggregate| env = env.register_aggregate(aggregate) }
         env = register_signatures(register_kernel_aggregates(register_context_functions(env)))
-        env = register_transition_aggregates(env)
+        env = register_wordset(register_band_gist(register_transition_aggregates(env)))
         env.register_function(name: 'ord_sum', args: %w[ord64 ord64], returns: 'ord64',
                               component_id: COMPONENT_ID, cross_core: true, volatility: :immutable) do |a, b|
           HostValue.int('ord64', a.int + b.int)

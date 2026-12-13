@@ -160,22 +160,45 @@ module JedNative
       with(host: @host.with(aggregates: @host.aggregates.merge(name => (existing + [aggregate]).freeze)))
     end
 
-    def register_gist_opclass(type_name, opclass)
+    def register_gin_opclass(type_name, opclass)
+      type = @host.type(Types.normalize(type_name))
+      raise Error.new('42704', 'unknown host type') unless type
+      raise Error.new('42710', 'duplicate GIN operator class') if @host.gin.key?(type.name)
+      raise Error.new('42602', 'a GIN operator class needs a name') if opclass.name.empty?
+      raise Error.new('0A000', 'unsupported host GIN layout') unless %i[bytes int bool].include?(type.form)
+      unless opclass.extract_value && opclass.extract_query && !opclass.component_id&.empty? &&
+             (opclass.version.nil? || opclass.version.is_a?(Integer) && opclass.version.between?(0, 0xffff_ffff))
+        raise Error.new('22023', 'invalid GIN class routines or identity')
+      end
+      opclass.operators.each do |symbol, right|
+        next if @host.operators_for(symbol).any? { |op| op.left == type.name && op.right == right }
+        raise Error.new('42883', "operator #{symbol}(#{type.name}, #{right}) does not exist")
+      end
+      with(host: @host.with(gin: @host.gin.merge(type.name => opclass)))
+    end
+
+    def register_named_gist_opclass(type_name, opclass)
+      register_gist_opclass(type_name, opclass, named: true)
+    end
+
+    def register_gist_opclass(type_name, opclass, named: false)
       type = @host.type(Types.normalize(type_name))
       raise Error.new('42704', "type \"#{type_name}\" does not exist") unless type
-      raise Error.new('42710', "type #{type.name} already has a GiST operator class") if type.gist
+      raise Error.new('22023', 'missing default GiST operator class') if named && !type.gist
+      raise Error.new('42710', 'duplicate GiST operator class') if @host.gist_class(type.name, named ? opclass.name : nil)
       raise Error.new('42602', 'a GiST operator class needs a name') if opclass.name.empty?
       raise Error.new('22023', 'a GiST operator class needs union and consistent') unless opclass.union && opclass.consistent
-      if type.form != :bytes
-        raise Error.new('0A000', "a GiST operator class on host type #{type.name} of an integer or bool class is not supported")
-      end
       if type.class_rule
         raise Error.new('22023', "host type #{type.name}: a type with a class rule takes no GiST operator class")
       end
       opclass.operators.each do |symbol, right|
+        next if symbol == '=' && type.name == right && type.comparable?
         unless @host.operators_for(symbol).any? { |op| op.left == type.name && op.right == right }
           raise Error.new('42883', "operator #{symbol}(#{type.name}, #{right}) does not exist")
         end
+      end
+      if named
+        return with(host: @host.with(named_gist: @host.named_gist.merge([type.name, opclass.name] => opclass)))
       end
       with(host: @host.with(types: @host.types.merge(type.name => type.with_gist(opclass))))
     end

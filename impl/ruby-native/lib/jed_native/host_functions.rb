@@ -29,12 +29,13 @@ module JedNative
 
   class HostFunction
     attr_reader :strict, :component, :context, :size_cost
-    attr_reader :name, :args, :result, :cost, :volatility, :cross_core,
+    attr_reader :traps, :preserves_equality, :name, :args, :result, :cost, :volatility, :cross_core,
                 :component_id, :semantic_version, :kernel, :batch_kernel, :result_bounds, :lane_kernel
     def initialize(name, args:, returns:, cost: 1, volatility: :volatile,
                    cross_core: false, component_id: nil, semantic_version: 0,
                    kernel: nil, batch_kernel: nil, lane_kernel: nil, strict: true, component: nil,
-                   context: false, size_cost: 0, registration: nil, &block)
+                   context: false, size_cost: 0, registration: nil, traps: true, preserves_equality: false, &block)
+      @traps, @preserves_equality = traps, preserves_equality
       @registration = registration
       @strict, @component, @context, @size_cost = strict, component&.dup&.freeze, context, size_cost
       raise Error.new('22023', 'invalid size cost') unless size_cost.is_a?(Integer) && size_cost >= 0
@@ -139,7 +140,7 @@ module JedNative
     def function(node, scope, wanted)
       return super unless @engine.host_function_name?(node[:name]) && !Functions.aggregate_call?(node)
       node = @engine.expand_function_arguments(node) { |arg| binding_operand(arg, scope) }
-      types = (node[:args] || []).map { |arg| expression(arg, scope) }
+      types = (node[:args] || []).map { |arg| expression(arg, scope) || 'unknown' }
       return super if @engine.builtin_function_signature?(node[:name], types)
       begin
         entry = @engine.resolve_host_function(node[:name], types)
@@ -373,6 +374,14 @@ module JedNative
         validate_index_dependencies(expression)
         host_dependencies(expression)
       end
+      (index[:elements] || []).each do |element|
+        type = element[:host_type]
+        next unless type
+        symbol = element[:op]
+        op = host_registry.operators_for(symbol).find { |entry| entry.left == type && entry.right == type }
+        raise Error.new('42883', 'missing exclusion operator') unless op
+        dependencies << op.function.dependency.merge(roles: [symbol])
+      end
       merge_host_dependencies(dependencies)
     end
     def verify_host_dependencies(dependencies, object)
@@ -413,7 +422,11 @@ module JedNative
       verify_host_dependencies(index[:host_deps] || index.dig(:storage_index, :host_deps), "index #{index[:name]}")
       (index[:opclass_deps] || []).each do |dep|
         type = host_registry.type(dep[:type])
-        unless index[:method] == 'gist' && type&.gist&.name == dep[:name] && type.component_id == dep[:component] && type.version == dep[:version]
+        if index[:method] == 'gin'
+          op = host_registry.gin[dep[:type]]
+          next if type && op && op.binding(type) == dep
+        end
+        unless index[:method] == 'gist' && host_registry.gist_class(dep[:type], dep[:name]) && type.component_id == dep[:component] && type.version == dep[:version]
           raise Error.new('XX002', "index #{index[:name]} operator class is unavailable")
         end
       end
@@ -477,6 +490,10 @@ module JedNative
         column[:generated_deps] = deps
       end
       selected.each do |constraint|
+        if constraint[:kind] == :exclude
+          constraint[:host_deps] ||= index_host_dependencies(constraint, scope)
+          next
+        end
         next unless constraint[:kind] == :check
         dependencies = host_dependencies(compile_bound(constraint[:expr], scope, constraint[:host_deps]), check: true)
         if constraint.key?(:host_deps) && !@host_alter_checks&.dig(:retype)
@@ -505,6 +522,9 @@ module JedNative
     def dispatch(statement)
       if %i[insert update delete merge].include?(statement[:kind]) && (stored = @tables[statement[:table]])
         if statement[:kind] != :delete
+          stored[:constraints].each do |constraint|
+            verify_host_dependencies(constraint[:host_deps], "exclusion #{constraint[:name]}") if constraint[:kind] == :exclude
+          end
           stored[:columns].each do |column|
             verify_host_dependencies(column[:generated_deps], "column #{column[:name]}") if column[:generated_deps]
           end

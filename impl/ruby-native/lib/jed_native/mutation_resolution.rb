@@ -20,6 +20,7 @@ module JedNative
         node = projection[:expr]
         next projection unless index < indices.length && projection_string_adapts?(query, projection, index)
         target = stored[:columns][indices[index]][:type]
+        next projection if %w[json jsonb jsonpath].include?(target)
         if target == 'date' && DateClock::OFFSETS.key?(node[:value].strip.downcase)
           raise Error.new('22007', 'clock-relative date data requires an explicit cast')
         end

@@ -148,7 +148,7 @@ module JedNative
     end
 
     def paged_validate_exclusion(rows, constraint, columns)
-      predicate = compile_source_order_filter(constraint[:where], columns)
+      predicate = compile_bound_predicate(constraint, columns)
       elements = constraint[:elements].map { |element| [compile(element[:expr], columns), element[:op]] }
       keys = RowSpool.new(self)
       rows.each do |row|

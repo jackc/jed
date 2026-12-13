@@ -66,6 +66,9 @@ module JedNative
       if expression.kind == :array && target.end_with?('[]')
         return expression.args.all? { |child| context_assignable?(child, child.type.end_with?('[]') ? target : target.delete_suffix('[]')) }
       end
+      if source.end_with?('[]') && target.end_with?('[]')
+        source, target = source.delete_suffix('[]'), target.delete_suffix('[]')
+      end
       %w[implicit assignment].include?(FunctionCatalog::CAST_MODES[[source, target]])
     end
 

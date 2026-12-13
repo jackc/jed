@@ -26,6 +26,13 @@ module JedNative
       end
       original_on = source[:native_original_on] || on
       where = source[:native_join_where] if %i[inner cross].include?(kind)
+      if %i[left left_outer].include?(kind) && host_gist_source?(source) && source[:native_join_where]
+        # On a nullable input the WHERE can establish a partial predicate
+        # when it rejects a NULL extension.
+        where = join_conjunctions(ast_conjunctions(source[:native_join_where]).select do |term|
+          term[:kind] == :column && columns.any? { |col| col[:name] == term[:name] && (!term[:table] || col[:table] == term[:table]) }
+        end)
+      end
       nodes = [original_on, where, source[:native_access_predicate]].compact.flat_map { |node| ast_conjunctions(node) }
       nodes.uniq!
       nodes.select! do |node|

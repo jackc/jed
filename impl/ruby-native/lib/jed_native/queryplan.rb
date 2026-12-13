@@ -253,7 +253,7 @@ module JedNative
         raise Error.new('0A000', 'catalog/view EXPLAIN requires relation plan frames') if introspection_relation?(source[:name]) || plain_view?(source[:name]) || @ctes.key?(source[:name])
         table(source[:name])
       end
-      columns = stored ? table_columns(stored, source[:alias] || source[:name]) : []
+      columns = stored ? scan_source_columns(stored, source) : []
       projections = expand_stars(statement[:columns], columns)
       outputs = projections.map { |projection| fold_constants(plan_compile(projection[:expr], columns)) }
       predicate = statement[:where] && plan_filter(statement[:where], columns)

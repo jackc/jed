@@ -265,7 +265,9 @@ module JedNative
       type = metadata[:types].fetch(key_position)
       codec = table.fetch(:native_auxiliary_codec)
       stored = statistics_value(type, value)
-      terms = if type == 'jsonb'
+      terms = if codec.gin_host_class(type)
+                codec.gin_host_prefixes(type, value)
+              elsif type == 'jsonb'
                 codec.gin_jsonb_terms(stored)
               else
                 elements = stored.is_a?(Hash) ? stored[:elements] : stored
@@ -318,17 +320,23 @@ module JedNative
           end
         end
       end
+      visited = query_memory_owner
       visit = lambda do |node|
+        charge(CostSchedule::PAGE_READ)
+        query_memory_add(visited, MemorySchedule::ENTRY + 4) if @query_memory
         pages += 1
         if node[:leaf]
           node[:entries].each { |bound, key| keys << key if matches.call(bound, true) }
         else
+          charge(CostSchedule::GIST_DESCENT)
           descents += 1
           node[:children].each { |bound, child| visit.call(child) if matches.call(bound, false) }
         end
       end
       visit.call(metadata[:tree]) if metadata[:tree]
       { ordinals: keys.sort.map { |key| metadata[:row_positions].fetch(key) }, pages: pages, descents: descents }
+    ensure
+      query_memory_release(visited) if visited
     end
 
     def tree_page_count(root, lower = nil, upper = nil)
@@ -470,12 +478,21 @@ module JedNative
                          runs: runs.transform_values(&:freeze).freeze)
         else
           shape = { columns: table[:columns] }
-          ops = codec.gist_opclasses_for(shape, cols: gist_key_descriptors(details))
+          ops = codec.gist_opclasses_for(shape, cols: gist_key_descriptors(details), opclass_deps: gist_bindings(definition, details[:types]))
           table[:rows].each do |row|
             bound = gist_row_bound(codec, ops, details, row)
             entries << [bound, row_keys.fetch(row.object_id)] if bound
           end
-          tree = entries.empty? ? nil : codec.gist_build(ops, entries)
+          prior = !fresh && table.dig(:native_auxiliary_indexes, definition[:name])
+          tree = if prior && (edited = @staged_gist&.[](prior))
+            edited[:tree]
+          elsif prior && prior[:definition] == definition && prior[:entries] == entries
+            # A metadata refresh (including after rollback) preserves the
+            # physical edit history and the committed page identities.
+            prior[:tree]
+          elsif !entries.empty?
+            codec.gist_build(ops, entries)
+          end
           count, height = 0, 0
           freeze_node = lambda do |node, depth|
             count += 1
