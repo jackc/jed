@@ -324,6 +324,8 @@ func TestCancellationBatchCheckpoints(t *testing.T) {
 		}
 	}
 	for _, sql := range []string{
+		"SELECT count(*) FROM t",
+		"SELECT count(*), sum(wide) FROM t",
 		"SELECT sum(v), count(*) FROM t",
 		"SELECT v FROM t",
 		"SELECT v, count(*) FROM t GROUP BY v",

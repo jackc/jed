@@ -2185,6 +2185,17 @@ seed = 4203
 expect_rows_per_iter = 1
 
 [[bench]]
+name = "full_scan_count"
+description = "Count 1M rows without reading any value columns"
+dataset = "large"
+kind = "query"
+sql = "SELECT count(*) FROM orders"
+warmup = 3
+iterations = 23
+seed = 4239
+expect_rows_per_iter = 1
+
+[[bench]]
 name = "full_scan_minmax"
 description = "Full-table MIN/MAX over 1M rows — exercises the Go core's vectorized integer fold (batch.go); a whole-table aggregate on every engine"
 dataset = "large"

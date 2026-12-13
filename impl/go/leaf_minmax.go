@@ -5,10 +5,13 @@ import "encoding/binary"
 // minMaxColumn runs after vectorizedAggEligible and the operand bounds checks.
 // Only one column with class order may feed the whole fold. In particular a
 // stored-value validator must see every input, even one between the extrema.
-func minMaxColumn(specs []aggSpec, types []colType) (int, bool) {
+func minMaxColumn(plan *selectPlan, types []colType) (int, bool) {
+	if plan.filter != nil {
+		return 0, false
+	}
 	col := -1
-	for i := range specs {
-		s := &specs[i]
+	for i := range plan.aggSpecs {
+		s := &plan.aggSpecs[i]
 		if (s.plan != planMin && s.plan != planMax) || s.operand == nil || s.operand.kind != reColumn {
 			return 0, false
 		}

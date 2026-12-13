@@ -83,6 +83,11 @@ func TestLeafRange32Ceilings(t *testing.T) {
 		"INSERT INTO r VALUES (2002, NULL), (2003, 2147483647)",
 	})
 	for _, sql := range []string{
+		"SELECT count(*), count(*) FROM r",
+		"SELECT count(v) FROM r",
+		"SELECT sum(v) FROM r",
+		"SELECT count(*), count(v), sum(v), sum(v) FROM r",
+		"SELECT count(id), sum(v) FROM r",
 		"SELECT count(*) FROM r WHERE v >= 0",
 		"SELECT sum(v) FROM r WHERE 0 > v",
 		"SELECT count(v), sum(v) FROM r WHERE v <> 0",
@@ -91,5 +96,6 @@ func TestLeafRange32Ceilings(t *testing.T) {
 	} {
 		laneSweepMaxCost(t, s, sql, 503)
 	}
+	laneSweepLifetime(t, s, "SELECT count(*), sum(v) FROM r", 1021)
 	laneSweepLifetime(t, s, "SELECT count(*), sum(v) FROM r WHERE v > 0", 1021)
 }

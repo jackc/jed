@@ -24,7 +24,7 @@ rows, K=100, cross-engine checksum equality, and the scan-dominated timing/memor
 canonical record for the `bench/` subsystem.
 
 **Go packed integer folds.** `mise run bench:go-leaves` builds the default scalar
-and opt-in SIMD executables, prepares the jed datasets and compares the three
+and opt-in SIMD executables, prepares the jed datasets and compares the four
 `full_scan_` queries and `index_range_nonselective` with the standard checksum and
 diff reporter. Each reads one million rows from `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -62,6 +62,23 @@ Combining the predicate and aggregate in the scalar loop sped up both filtered
 scans by about 26×. SIMD cut another 37% from COUNT plus SUM and 25% from COUNT
 alone. The planner chose a full scan for `index_range_nonselective`. Unfiltered
 COUNT plus SUM still used the record callback.
+
+**Unfiltered counts and sums (2026-12-13).** Same machine, toolchain, CPU
+pinning and median of three means in milliseconds, again reversing the
+order for the second run. The baseline was the default build of `f1e484ae8`.
+All answer checksums matched.
+
+| Query | Baseline | Scalar leaf | SIMD leaf (AVX2) |
+|---|---:|---:|---:|
+| `full_scan_agg` | 16.060 | 0.840 | 0.614 |
+| `full_scan_count` | 9.923 | 0.186 | 0.187 |
+| `full_scan_minmax` | 1.111 | 1.071 | 0.745 |
+| `full_scan_agg_filter` | 1.415 | 1.374 | 0.858 |
+| `index_range_nonselective` | 1.206 | 1.265 | 0.964 |
+
+The scalar loop made unfiltered COUNT plus SUM 19× faster. SIMD cut the
+remaining time by 27%. COUNT(*) alone uses batch lengths in both builds.
+It still visits the same tree pages and checks cancellation every 256 rows.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

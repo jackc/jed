@@ -1,4 +1,4 @@
-# Filtered folds over wide signed values. 1 page + 67 reads + 67 comparisons
+# Folds over wide signed values. 1 page + 67 reads + 67 comparisons when filtered
 # + one charge per surviving row per aggregate + 1 row produced.
 # requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.set_returning, query.select, query.aggregates, types.i32, expr.arithmetic, query.where_eq, query.comparison_order, resource.cost_metering, harness.params
 
@@ -7,6 +7,21 @@ CREATE TABLE samples (id i32 PRIMARY KEY, v i32)
 
 statement ok
 INSERT INTO samples SELECT g, (g - 34) * 50000001 FROM generate_series(1, 67) AS g
+
+# All rows count. A nonempty sum can be zero.
+# cost: 270
+query III nosort
+SELECT count(*), count(v), sum(v) FROM samples
+----
+67
+67
+0
+
+# cost: 136
+query I nosort
+SELECT count(*) FROM samples
+----
+67
 
 # cost: 235
 query III nosort
@@ -48,6 +63,14 @@ SELECT count(*) FROM samples WHERE v = 50000001
 # A NULL slot must never pass the filter or contribute to the sum.
 statement ok
 INSERT INTO samples VALUES (68, NULL)
+
+# cost: 274
+query III nosort
+SELECT count(*), count(v), sum(v) FROM samples
+----
+68
+67
+0
 
 # cost: 206
 query II nosort

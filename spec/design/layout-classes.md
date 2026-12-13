@@ -439,6 +439,14 @@ of int32. Otherwise resume per-record execution at the start of that batch,
 preserving the first overflow even if later rows would cancel it. Keep the same
 fallback for NULLs, compressed regions and unrecognized comparisons.
 
+**Go experiment — unfiltered count and sum.** Without a predicate, the
+number of rows in each batch is already known. For `COUNT(*)` alone, add
+that length without touching any columns. Keep the tree walk and split at
+the same global checkpoints. For `COUNT(column)` or `SUM(column)` over one
+dense int32 region without NULLs, use the same length for the count and
+the sum's bias correction. Skip the comparison and mask entirely. Keep the
+filtered fold's prefix overflow check and per-record fallback.
+
 ### 7.7 Verification
 
 - Every vector kernel has a scalar twin, and a per-core battery runs each lane-eligible statement

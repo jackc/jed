@@ -4,9 +4,13 @@ package jed
 
 import "simd"
 
-// leafMinMax32 keeps two vector accumulators, folding their lanes just once.
 // Reshape groups bytes low-first. Exchanging bytes in each halfword and then
 // the halfwords restores the page's big-endian order without an unsafe cast.
+func loadLeaf32(body []byte) simd.Uint32s {
+	return simd.LoadUint8s(body).ReshapeToUint16s().RotateAllLeft(8).ReshapeToUint32s().RotateAllLeft(16)
+}
+
+// leafMinMax32 keeps two vector accumulators, folding their lanes just once.
 func leafMinMax32(body []byte) (uint32, uint32) {
 	var lanes [16]uint32
 	var hi simd.Uint32s
@@ -17,7 +21,7 @@ func leafMinMax32(body []byte) (uint32, uint32) {
 	}
 	lo := simd.BroadcastUint32s(^uint32(0))
 	for len(body) >= stride {
-		x := simd.LoadUint8s(body).ReshapeToUint16s().RotateAllLeft(8).ReshapeToUint32s().RotateAllLeft(16)
+		x := loadLeaf32(body)
 		lo = lo.Min(x)
 		hi = hi.Max(x)
 		body = body[stride:]

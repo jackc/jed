@@ -231,6 +231,7 @@
 #              by-construction rows (and never raise 22012).
 #   leaf_minmax — bare integer extrema agree with expression operands over the same packed leaves.
 #   leaf_range — filtered counts and sums agree with a comparison over an arithmetic expression.
+#   leaf_sum — unfiltered counts and sums agree with expression aggregates across mixed leaves.
 #   constant_folding — an expression whose operands are all literals folds to a constant at plan time
 #              (planner.md §3.7); the same expression with every literal bound as a parameter is
 #              evaluated per row. Random arithmetic / CASE / COALESCE / NULL trees compared with a
@@ -427,6 +428,7 @@ CORES = {
 DISK_SCENARIOS = {
   "leaf_minmax" => [{}],
   "leaf_range" => [{}],
+  "leaf_sum" => [{}],
   "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }],
   "topk" => [{}],
   "distinct_on_order" => [{}],
@@ -6746,7 +6748,7 @@ def seed_leaf_integers(seed, description, extra = [])
     rows = ids.map { |i| "(#{i}, #{values[i] || 'NULL'})" }
     stmt(out, "INSERT INTO t VALUES #{rows.join(', ')}")
   end
-  [out, values.compact]
+  [out, values.compact, values.length]
 end
 
 def gen_leaf_minmax(seed)
@@ -6754,6 +6756,17 @@ def gen_leaf_minmax(seed)
   extrema = values.minmax.map(&:to_s)
   %w[v v+0].each do |arg|
     q(out, "II", "SELECT min(#{arg}), max(#{arg}) FROM t", extrema)
+  end
+  out.join("\n") + "\n"
+end
+
+def gen_leaf_sum(seed)
+  out, values, rows = seed_leaf_integers(seed, "packed integer COUNT and SUM")
+  # COUNT(1) forces an expression operand and includes rows with a NULL v.
+  ["*", "1"].each { |arg| q(out, "I", "SELECT count(#{arg}) FROM t", [rows.to_s]) }
+  expected = [rows.to_s, values.length.to_s, values.sum.to_s]
+  ["v", "v + 0"].each do |arg|
+    q(out, "III", "SELECT count(*), count(#{arg}), sum(#{arg}) FROM t", expected)
   end
   out.join("\n") + "\n"
 end
@@ -8327,6 +8340,7 @@ SCENARIOS = {
   "where_pushdown" => method(:gen_where_pushdown),
   "leaf_minmax" => method(:gen_leaf_minmax),
   "leaf_range" => method(:gen_leaf_range),
+  "leaf_sum" => method(:gen_leaf_sum),
   "constant_folding" => method(:gen_constant_folding),
   "contradiction" => method(:gen_contradiction),
   "conjunct_order" => method(:gen_conjunct_order),

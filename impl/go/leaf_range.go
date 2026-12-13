@@ -13,10 +13,39 @@ type rangeFold32 struct {
 	sum         bool
 }
 
-// compileRangeFold32 runs after vectorizedAggEligible. Bind the comparison
-// once per execution, since the same plan can run with different parameters.
+// compileRangeFold32 runs after vectorizedAggEligible and operand bounds checks.
+// A column of -1 means only COUNT(*) with no filter, so no region is needed.
 func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, rangeFold32, bool) {
-	e := plan.filter
+	c := -1
+	f := rangeFold32{span: math.MaxUint32}
+	if plan.filter != nil {
+		var ok bool
+		c, f, ok = compileComparison32(plan.filter, types, env)
+		if !ok {
+			return 0, rangeFold32{}, false
+		}
+	}
+	for i := range plan.aggSpecs {
+		s := &plan.aggSpecs[i]
+		switch s.plan {
+		case planCountStar:
+			continue
+		case planCount, planSumInt:
+			if s.operand.kind != reColumn || c >= 0 && s.operand.index != c {
+				return 0, rangeFold32{}, false
+			}
+			c = s.operand.index
+			f.sum = f.sum || s.plan == planSumInt
+		default:
+			return 0, rangeFold32{}, false
+		}
+	}
+	return c, f, c < 0 || leafInt32Type(&types[c])
+}
+
+// Bind the comparison once per execution, since the same plan can run with
+// different parameters.
+func compileComparison32(e *rExpr, types []colType, env *evalEnv) (int, rangeFold32, bool) {
 	if e.kind != reCompare || e.collation != nil {
 		return 0, rangeFold32{}, false
 	}
@@ -25,7 +54,7 @@ func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, r
 		col, other, op = other, col, flipCompare(op)
 	}
 	c := col.index
-	if col.kind != reColumn || c < 0 || c >= len(types) || !leafInt32Type(&types[c]) || !types[c].Scalar.usesClassEquality() {
+	if col.kind != reColumn || c < 0 || c >= len(types) || !types[c].Scalar.usesClassEquality() {
 		return 0, rangeFold32{}, false
 	}
 	switch other.kind {
@@ -51,20 +80,6 @@ func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, r
 		return 0, rangeFold32{}, false
 	}
 	f.charge = operatorCost(e.op.catalogName()) + charge
-	for i := range plan.aggSpecs {
-		s := &plan.aggSpecs[i]
-		switch s.plan {
-		case planCountStar:
-			continue
-		case planCount, planSumInt:
-			if s.operand.kind != reColumn || s.operand.index != c {
-				return 0, rangeFold32{}, false
-			}
-			f.sum = f.sum || s.plan == planSumInt
-		default:
-			return 0, rangeFold32{}, false
-		}
-	}
 	return c, f, true
 }
 
@@ -93,7 +108,7 @@ func rangePredicate32(op binaryOp, k uint32) (rangeFold32, bool) {
 // where a later value would have canceled a transient overflow.
 func (f rangeFold32) fold(body []byte, accs []*acc, m *costMeter) (int, bool) {
 	n := int64(len(body) / 4)
-	if m.pendingTrips(n * f.charge) {
+	if f.charge != 0 && m.pendingTrips(n*f.charge) {
 		return 0, false
 	}
 	if f.sum {
@@ -104,7 +119,9 @@ func (f rangeFold32) fold(body []byte, accs []*acc, m *costMeter) (int, bool) {
 		}
 	}
 	count, sum := leafRange32(body, f)
-	m.Charge(n * f.charge)
+	if f.charge != 0 {
+		m.Charge(n * f.charge)
+	}
 	if count != 0 {
 		for _, a := range accs {
 			if a.plan == planSumInt {
@@ -119,6 +136,17 @@ func (f rangeFold32) fold(body []byte, accs []*acc, m *costMeter) (int, bool) {
 }
 
 func scalarRange32(body []byte, f rangeFold32) (count int, sum int64) {
+	if f.span == math.MaxUint32 {
+		count = len(body) / 4
+		if f.sum {
+			for len(body) >= 4 {
+				sum += int64(binary.BigEndian.Uint32(body))
+				body = body[4:]
+			}
+			sum -= int64(count) << 31
+		}
+		return count, sum
+	}
 	for len(body) >= 4 {
 		x := binary.BigEndian.Uint32(body)
 		match := 0
