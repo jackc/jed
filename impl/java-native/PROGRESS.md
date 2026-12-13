@@ -2,7 +2,8 @@
 
 ## 2026-12-12 — refresh to master `d2ba131fb` (format v91)
 
-The 1,061-file SQL inventories passed in all three storage modes on Java 25.
+All 14 stable acceptance gates passed on one Java 25 build, including the
+1,061-file SQL inventories in all three storage modes.
 This refresh adds host signatures, kernel declarations, function, operator,
 cast and aggregate DDL, stored dependency checks, ordered and moving
 aggregates, host set and window callbacks, host GIN and GiST planning,

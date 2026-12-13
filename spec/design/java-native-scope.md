@@ -13,7 +13,7 @@ for the identities and scope of the reported runs.
 | Integrity | All 76 reports from 37 shared images plus memory and cancellation checks |
 | Processes | All 35 scenarios across the 16 Java, Go, Rust and Node pairings |
 | Concurrency | 12,000 Java snapshot checks and 4,000 Go checks |
-| Faults | 33 saved traces with a focused rerun, four review traces and the generated profiles recorded in VERIFICATION.md |
+| Faults | 33 saved traces, 66 generated traces and four review traces on the same Java 25 build |
 
 ## Historical acceptance at format v75
 

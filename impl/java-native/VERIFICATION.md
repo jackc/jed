@@ -7,6 +7,17 @@ These are opt-in checks on Linux x86-64, using Temurin 25.0.5+8. Counts
 below apply to this revision. Each source digest identifies the Java
 implementation, tests, toolchain manifest, semantic pin and task adapters.
 
+### Acceptance on one stable build
+
+`mise run java-native:acceptance --variants stable --jobs 1` passed **14/14
+gates** on source `d1e69a608d91531b1eb7a335ab30d83b3c49ebfa22e1d6fd4dce93a9177b395c`.
+The captured Java 25 build repeated the host suite and all three SQL
+inventories below. It passed 560 process cases, 16,000 snapshot checks
+(checksum `f3e75496a3111181`), 33 exact saved simulations and 66 generated
+traces across 22 profiles and seeds 1–3 (57 exact comparisons and nine
+intrinsic checks). Both planner review runs passed all 23 records. All four
+review simulations passed. The comparison JDKs ran the host checks only.
+
 ### SQL and host verification
 
 On source `d1e69a608d91531b1eb7a335ab30d83b3c49ebfa22e1d6fd4dce93a9177b395c`,
@@ -39,7 +50,7 @@ checks (12,000 Java and 4,000 Go), checksum `f3e75496a3111181`. The
 additional Java review workload passed all 23 records in memory and
 plain files, and four complete review simulations matched the frozen peer.
 
-### Process and simulation verification
+### Earlier process and simulation runs during the refresh
 
 `mise run java-native:process --cores java-native,go,rust,node` passed
 all 35 scenarios in all 16 pairings, 560 cases, on source
@@ -63,9 +74,8 @@ replayed against the complete peer transcripts and images.
 - The final SQL build passed `ddl-churn` seed 3 after correcting the
   cost of constant arrays with typed NULL elements.
 
-These checks were performed across the source revisions listed above.
-The previous 14-gate single-build acceptance result and benchmark numbers
-remain specific to their earlier revisions.
+The final acceptance run above repeated these checks on one build.
+Benchmark numbers remain specific to the earlier measured revisions.
 
 ## Incremental refresh to master 75c6c26fe (2026-12-12)
 

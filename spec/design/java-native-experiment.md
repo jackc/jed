@@ -40,8 +40,8 @@ On one source the stable variant passes:
 - all 14 acceptance gates, including 544 mixed-core process cases and 26 saved plus 66 generated
   simulation traces.
 
-The Java core still has no integrity check (integrity-check.md); it is out of this experiment's
-verified surface. Counts are in `impl/java-native/PROGRESS.md` and `VERIFICATION.md`.
+At v75 the Java core lacked an integrity check. Counts are in
+`impl/java-native/PROGRESS.md` and `VERIFICATION.md`.
 Benchmarks were not rerun. The experiment stays frozen and opt-in.
 
 A follow-up refresh to `6788ec9b6` (two commits) ported 756a8a587: flat `ARRAY[…]` elements unify by COALESCE's rule, and an f32 element or COALESCE argument beside an f64 pays the ordinary widening cast. All three SQL inventories and all 14
@@ -103,9 +103,10 @@ findings, skips and counts. The host suite checks the 76 reports of all 37
 shared fixtures. Of 1,061 files attempted per mode, all applicable files
 passed. There were 1,058 in memory, 923 in plain files and 922 in encrypted
 files. The process checks cover 560 cases across 16 language pairings.
-The 33 saved and 66 generated simulations passed across successive builds
-including focused replays after fixes. [Verification](../../impl/java-native/VERIFICATION.md) records the
-exact scope, source identities and additional host and simulation checks.
+All 14 acceptance gates passed on one Java 25 build, including 33 saved
+and 66 generated simulations. [Verification](../../impl/java-native/VERIFICATION.md)
+records source identities, earlier focused replays and host checks on
+both comparison JDKs.
 Java retains the limits of 32 nested defaults and 4,096 default expansions
 per statement meter. The earlier benchmark results cover their recorded
 revisions only.
@@ -113,9 +114,8 @@ revisions only.
 ## Baseline and lifecycle
 
 `impl/java-native` is an independent handwritten Java engine. Its current
-specification target is the v91 revision above. The last full stable acceptance
-was at `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`, format v75. The language-neutral
-specification and corpus are canonical. Full baseline parity remains the goal.
+specification target and latest stable acceptance result are at the v91
+revision above. The language-neutral specification and corpus are canonical.
 
 Only explicit `java-native:*` mise tasks install, build, generate, verify or
 benchmark Java. Default setup, tests and CI do not depend on Java. The scope is
