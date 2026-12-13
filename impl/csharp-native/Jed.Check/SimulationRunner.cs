@@ -48,6 +48,7 @@ internal sealed partial class SimulationRunner
             IdleTransactionMilliseconds = 0, IdleSessionMilliseconds = 0, ShutdownGraceMilliseconds = 1000,
             Synchronous = trace.Synchronous == "off" ? Synchronous.Off : Synchronous.On,
             FlushIntervalMilliseconds = trace.FlushIntervalMilliseconds, Clock = () => clock, EnableIdleFlush = false,
+            VerifyLiveForTesting = trace.VerifyLive,
             CacheBytes = trace.CacheBytes == 0 ? 256L * 1024 * 1024 : trace.CacheBytes,
             Environment = environment, Entropy = count => new byte[count], ScratchEntropy = new SeededRandomSource(trace.Seed).Fill,
             ScratchEncryption = trace.Encrypted ? ScratchEncryption.On : ScratchEncryption.Auto, Credential = key < 0 ? null : keys[key] };

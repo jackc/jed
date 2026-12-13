@@ -4,7 +4,7 @@ internal sealed record SimulationStep(int Index, int Line, string Operation, str
 
 internal sealed record SimulationTrace(string Name, ulong Seed, int PageSize, long CacheBytes, long Clock,
     int Sector, string Synchronous, long FlushIntervalMilliseconds, long WorkMemory, long TempBuffers,
-    long MaxQueryMemory, long MaxStorage, bool Encrypted, bool Service, SimulationStep[] Steps)
+    long MaxQueryMemory, long MaxStorage, bool Encrypted, bool Service, bool VerifyLive, SimulationStep[] Steps)
 {
     internal static SimulationTrace Read(string path)
     {
@@ -58,7 +58,8 @@ internal sealed record SimulationTrace(string Name, ulong Seed, int PageSize, lo
         return new(Path.GetFileName(path), settings.TryGetValue("seed", out var seed) ? ulong.Parse(seed, CultureInfo.InvariantCulture) : 1,
             pageSize, Number("cache_bytes", 0), Number("clock", 1700000000000000), sector, synchronous,
             Number("flush_interval_ms", 0), Number("work_mem", 0), Number("temp_buffers", 0), Number("max_query_memory_bytes", 0),
-            Number("max_storage_bytes", 0), Number("encrypted", 0) == 1, settings.GetValueOrDefault("processes") == "service", steps.ToArray());
+            Number("max_storage_bytes", 0), Number("encrypted", 0) == 1, settings.GetValueOrDefault("processes") == "service",
+            Number("verify_live", 0) == 1, steps.ToArray());
 
         InvalidDataException Invalid(int line, string message) => new($"{path}:{line + 1}: {message}");
     }

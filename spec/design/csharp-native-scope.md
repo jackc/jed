@@ -20,6 +20,10 @@ The [verification record](../../impl/csharp-native/VERIFICATION.md) covers the
 - Expression and planner updates include domains and records, ARRAY subqueries, typed
   literals, constant folding, bounded character assignments, ordered DISTINCT ON and
   fixed join costing.
+- With [`verify_live: 1`](simulation-testing.md), the simulator checks the planned
+  live-page count before publication. It walks the new pages over the transaction's
+  pinned snapshot. A revoked page client can therefore observe `25P03` while reading
+  an unchanged page before sending its commit.
 
 The following sections record previous revisions.
 
@@ -38,14 +42,10 @@ the same day.
 | Unavailable host types | A file whose type directory names a host type the handle has not registered, or registered differently, opens (host-types.md §9). Each such entry binds a placeholder that keeps the recorded identity and is written back unchanged. A reference to its column, or a `*` that expands one, is `XX002` naming the reason. So is any write, `CREATE INDEX`, `REINDEX` or `ALTER TABLE` of its table, except an ALTER that only drops such columns. A GiST tree over it is rebuilt from its leaves with empty interior bounds. A later handle with the type registered rebuilds the tree, treating an empty bound as covering. Custom-key `ANALYZE` facts are read without their keys | Per-core `host-unavailable` checks mirroring Rust's `inet_reopen_verdict`, `host_type_version_mismatch`, `host_type_layout_mismatch`, `host_type_on_attached_file` and Go's typmod case, plus a custom-key facts case |
 | Large values | Chains kept by `ON CONFLICT DO UPDATE`, by an `ALTER TABLE` rewrite, and by a committed root leaf re-read as written (large-values.md §15.2) | `backup.process.toml` image counts; host suite |
 | Host API | Change notifications: `data_version`, the commit hook and `CommitEvent` (change-notifications.md), page-service protocol v2 (`commit_end` table sets, `watch_commits`, `commit_notice`, check C, the 256-notice fold), a `hello` answered only after a client commit's finish (README §3.1) | Per-core `change-notifications` checks mirroring Rust's; process corpus (`change_notifications.process.toml`); every saved simulation regression |
-| Simulator | `revoke [commit]`, `verify_live` (accepted; C# has no live-page walk), the commit-event oracle, the stale-key host reopen, inet/layouts in every opening, the reconnect-past-maintenance commit oracle, notices written by the publishing thread in connection-id order | Saved regressions exact against pinned Go |
+| Simulator | `revoke [commit]`, `verify_live` (header only), the commit-event oracle, the stale-key host reopen, inet/layouts in every opening, the reconnect-past-maintenance commit oracle, notices written by the publishing thread in connection-id order | Saved regressions exact against pinned Go |
 
-Not ported, with the reason each is still open:
-
-- **The integrity check's `missing_host_type` skip.** The C# core has no integrity-check API, so
-  §9's integrity clause has nothing to attach to.
-- **`verify_live`.** The C# core has no reachability walk inside a commit, so the header is
-  accepted and ignored. `service-revoked-commit-read.sim` still matches Go exactly.
+This build lacked the integrity check's `missing_host_type` skip and accepted
+`verify_live` without walking the pages. The December 12 refresh implements both.
 
 ## Sync to master (2026-12-01)
 

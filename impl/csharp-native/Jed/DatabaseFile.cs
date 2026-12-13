@@ -20,6 +20,7 @@ public record DatabaseFileOptions
     internal IFileRoleHost? RoleHost { get; init; }
     internal IScratchDeviceHost? ScratchDevices { get; init; }
     internal bool EnableIdleFlush { get; init; } = true;
+    internal bool VerifyLiveForTesting { get; init; }
     public Synchronous Synchronous { get; init; } = Synchronous.On;
     public long FlushIntervalMilliseconds { get; init; } = 1000;
     /// <summary>Host clock in Unix microseconds, also used by sessions without a clock override.</summary>
@@ -623,17 +624,22 @@ public sealed partial class Database
     }
     private sealed class PublicationLease(SemaphoreSlim semaphore) : IDisposable
     { public void Dispose() => semaphore.Release(); }
-    private async ValueTask<IDisposable?> CommitFileOrMemoryAsync(PendingDatabase pending, StorageCommitPlan plan, CancellationToken token)
+    private async ValueTask<IDisposable?> CommitFileOrMemoryAsync(PreparedCommit prepared, CancellationToken token)
     {
+        var (pending, _, plan, liveCheck) = prepared;
         if (fileState is null) { await committer.CommitAsync(plan, token).ConfigureAwait(false); return null; }
         var state = fileState; await state.Publication.WaitAsync(token).ConfigureAwait(false); var publicationHeld = true;
         try
         {
             CheckPendingRole(pending);
+            if (pending.FileWrite is not null && Interlocked.Exchange(ref ClientCommitPlannedForTesting, null) is { } planned)
+                await planned().ConfigureAwait(false);
+            // Simulation can revoke the writer after planning. A walk over the
+            // planned pages and pinned snapshot may observe it before any commit frame.
+            if (liveCheck is not null) await liveCheck.ReachableAsync(token).ConfigureAwait(false);
             if (pending.FileWrite is { } remote)
             {
                 var endWritten = false;
-                if (Interlocked.Exchange(ref ClientCommitPlannedForTesting, null) is { } planned) await planned().ConfigureAwait(false);
                 try
                 {
                     await remote.Connection.CommitAsync(plan, token, () => endWritten = true, pending.TableSet ?? CommitTableSet.Unknown,

@@ -32,7 +32,7 @@ public sealed partial class Database
         {
             var durable = plans.FirstOrDefault(item => !item.Domain.Database.ephemeral);
             if (durable.Domain is not null)
-                publication = await durable.Domain.Database.CommitFileOrMemoryAsync(durable.Prepared.Pending, durable.Prepared.Plan, cancellationToken).ConfigureAwait(false);
+                publication = await durable.Domain.Database.CommitFileOrMemoryAsync(durable.Prepared, cancellationToken).ConfigureAwait(false);
             // No cancellation or fallible storage work after the durable point. Events: main
             // first, then the attachments by name (bytewise).
             foreach (var item in plans.Where(item => item.Domain.Name != "temp").OrderBy(item => item.Domain.Name == "main" ? 0 : 1).ThenBy(item => item.Domain.Name, Utf8NameComparer.Instance))

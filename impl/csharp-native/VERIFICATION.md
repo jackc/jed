@@ -25,6 +25,15 @@ the pinned Go peer. All 3,867 cost and EXPLAIN events matched.
 - `csharp-native:simulation-sweep --regress` matched all 33 saved traces exactly.
   The generated sweep passed all 22 profiles, 19 exact and three intrinsic checks.
 
+After implementing `verify_live`, the Release build with source SHA-256
+`f384140c3c414b49caa7e3b8b0cbde09437242eda9f6fc40fda84d0e2031728f`
+passed the 67 default checks and the incremental-reclaim, integrity, maintenance
+and rekey cases. The repeat sweep matched Go exactly on all 33 saved traces.
+With `JED_SIM_DIAGNOSTICS=1`, both `service-revoked-commit-read.sim` runs
+showed `25P03` in `ReadPagesAsync`
+during the reachability walk. Local copies of `gist-service-backups.sim` and
+`encryption-service-promote-after-rekey.sim` with `verify_live: 1` also matched Go.
+
 These results apply to the default Linux JIT actor. The historical NativeAOT,
 Runtime Async and benchmark results below were not rerun for this revision.
 

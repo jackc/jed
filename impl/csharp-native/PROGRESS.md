@@ -10,6 +10,8 @@ incremental GiST writes, planner costing and expression typing.
 
 The public integrity operation and its fixture runner exercise damaged and healthy
 images. A generated DDL trace also caught a bounded character conversion during ALTER.
+The simulator now honors `verify_live` for owner and page-client commits by comparing
+the plan's live count with a walk of the proposed snapshot before publication.
 See [scope](../../spec/design/csharp-native-scope.md) and [verification](VERIFICATION.md)
 for the checks run against the frozen target.
 
@@ -53,10 +55,8 @@ Fixed along the way:
 - An assigned NULL stored through a host cast is charged the cast's call, as Go charges it.
 - ANALYZE skips virtual columns.
 
-Still open: the integrity check's `missing_host_type` skip (C# has no integrity-check API) and
-the `verify_live` walk. Both are listed with reasons in
-[csharp-native-scope.md](../../spec/design/csharp-native-scope.md); the counts are in
-[VERIFICATION.md](VERIFICATION.md).
+The integrity check's `missing_host_type` skip and the `verify_live` walk were
+outstanding in this build. Both landed in the December 12 refresh.
 
 ## Authorized sync to master — 2026-12-01
 

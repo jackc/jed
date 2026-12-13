@@ -246,7 +246,7 @@ public sealed partial class Database : IAsyncDisposable
             }
             else
             {
-                using var publication = await CommitFileOrMemoryAsync(pending, prepared.Plan, cancellationToken).ConfigureAwait(false);
+                using var publication = await CommitFileOrMemoryAsync(prepared, cancellationToken).ConfigureAwait(false);
                 QueueCommitEvent(pending, prepared.Plan.Meta.TransactionId);
                 if (pending.FileWrite?.ResolvedAfterRoleChange != true) AdoptPreparedCommit(prepared);
             }
@@ -288,7 +288,7 @@ public sealed partial class Database : IAsyncDisposable
         }
         else _ = await PrepareCommitAsync(pending, name, cancellationToken).ConfigureAwait(false);
     }
-    private sealed record PreparedCommit(PendingDatabase Pending, Catalog Catalog, StorageCommitPlan Plan);
+    private sealed record PreparedCommit(PendingDatabase Pending, Catalog Catalog, StorageCommitPlan Plan, StorageSnapshotCopy? LiveCheck);
     private async ValueTask<PreparedCommit> PrepareCommitAsync(PendingDatabase pending, string name, CancellationToken cancellationToken, bool compacted = false, bool durability = false)
     {
         CheckPendingRole(pending);
@@ -432,7 +432,11 @@ public sealed partial class Database : IAsyncDisposable
                 if (!repair) throw new SqlException(SqlStates.StorageLimitExceeded, $"storage of database \"{name}\" exceeded the limit of {MaxStorageBytes} bytes");
             }
         }
-        return new(pending, catalog, plan with { DeadlineMicroseconds = deadline });
+        var liveCheck = durability && fileState?.Options.VerifyLiveForTesting == true
+            ? new StorageSnapshotCopy(allocation.ReadView(pending.Before.Pager ?? pager),
+                new DatabaseSnapshot(catalog, plan.Meta) { Encrypted = plan.Encrypted })
+            : null;
+        return new(pending, catalog, plan with { DeadlineMicroseconds = deadline }, liveCheck);
     }
     private void AdoptPreparedCommit(PreparedCommit prepared)
     {

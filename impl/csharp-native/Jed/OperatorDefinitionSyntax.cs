@@ -76,4 +76,3 @@ internal sealed partial class Parser
         return new("create", new CatalogCast(source, target, function, context), FunctionTypes: types);
     }
 }
-
