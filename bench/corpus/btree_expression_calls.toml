@@ -1,0 +1,20 @@
+# A built-in inside an extension call. Use the file and mutation checks of
+# bench:gist with a B-tree to measure one selective lookup on each reopen.
+warmup = 3
+samples = 11
+extension = "layouts"
+setup = [
+  "CREATE TABLE points (id i32 PRIMARY KEY, v i64)",
+  "INSERT INTO points SELECT i, -i FROM generate_series(1, 2000) AS s(i)",
+  "CREATE INDEX points_v ON points (band64(abs(v)))",
+  "CREATE TABLE notes (id i32 PRIMARY KEY)"
+]
+probe = "SELECT id FROM points WHERE band64(abs(v)) = '#1000'::band64"
+unrelated = "INSERT INTO notes VALUES (7)"
+edit = "UPDATE points SET v = -2001 WHERE id = 2000"
+check = "SELECT id FROM notes WHERE id = 7 AND (SELECT id FROM points WHERE band64(abs(v)) = '#2001'::band64) = 2000"
+insert = "INSERT INTO points VALUES (2001, -1000)"
+delete = "DELETE FROM points WHERE id = 1000"
+ordered_insert = "INSERT INTO points VALUES (2001, -2001)"
+ordered_check = "SELECT id FROM points WHERE band64(abs(v)) = '#2001'::band64 AND (SELECT id FROM points WHERE band64(abs(v)) = '#2000'::band64) = 2000"
+answer = "1000,7,2001,2001"

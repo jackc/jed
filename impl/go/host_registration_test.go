@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -242,6 +243,26 @@ func TestHostCallPlanTimeConstantByVolatility(t *testing.T) {
 		if rexprIsConstant(col) {
 			t.Errorf("volatility %d over a column: constant, want not", c.v)
 		}
+	}
+}
+
+// Independent builds of a snapshot's function registry copy the entries but
+// preserve ids. The chosen index must be independent of which copy a reader got.
+func TestIndexCallAcrossRegistryCopies(t *testing.T) {
+	t.Parallel()
+	b := NewEnvironmentBuilder()
+	kernel := func(_ *HostContext, args []Value) (Value, error) { return args[0], nil }
+	fn := NewHostFunction("hf", []string{"i64"}, "i64", kernel)
+	if err := b.RegisterFunction(fn.WithVolatility(VolatilityImmutable).WithComponentID("test/hf")); err != nil {
+		t.Fatal(err)
+	}
+	reg := b.Build().hosts
+	other := *reg
+	other.functions = slices.Clone(reg.functions)
+	key, _ := hostCallNode(reg, 0, "hf", []*rExpr{{kind: reColumn, index: 0}}, false)
+	operand, _ := hostCallNode(&other, 0, "hf", []*rExpr{{kind: reColumn, index: 2}}, false)
+	if !exprMatch(key, 2).matches(operand) {
+		t.Fatal("same function and column did not match across registry copies")
 	}
 }
 

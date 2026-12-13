@@ -30,7 +30,7 @@ import {
   type FuncCallArgs,
   type RExpr,
   type KeyMatch,
-  gistKeyMatches,
+  keyMatches,
   estimatorLiteral,
   type ResolvedType,
   resolveCoercedHostCall,
@@ -2569,7 +2569,7 @@ export function gistHostMatch(
     if (!positions || call.args.length !== call.argTypes.length) return null;
     for (const [i, arg] of call.args.entries()) {
       const prepare = positions.get(i);
-      if (!prepare || !gistKeyMatches(key, arg)) continue;
+      if (!prepare || !keyMatches(key, arg)) continue;
       const fields = call.args.filter((_, j) => j !== i);
       // A parameterized bound can include literal operands, but at least one operand
       // must come from the current outer row. Skip a purely constant conjunct.
@@ -2590,10 +2590,10 @@ export function gistHostMatch(
     if (type === undefined) return null;
     const l = filter.lhs;
     const r = filter.rhs;
-    if (gistKeyMatches(key, l) && queryOK(r)) {
+    if (keyMatches(key, l) && queryOK(r)) {
       return { query: r, probe: { symbol: "=", type } };
     }
-    if (gistKeyMatches(key, r) && queryOK(l)) {
+    if (keyMatches(key, r) && queryOK(l)) {
       return { query: l, probe: { symbol: "=", type } };
     }
     return null;
@@ -2610,7 +2610,7 @@ export function gistHostMatch(
   ) {
     const a = filter.args[0]!;
     const b = filter.args[1]!;
-    if (gistKeyMatches(key, a) && queryOK(b) && g.accelerates(filter.name, filter.argTypes[1]!)) {
+    if (keyMatches(key, a) && queryOK(b) && g.accelerates(filter.name, filter.argTypes[1]!)) {
       return { query: b, probe: { symbol: filter.name, type: filter.argTypes[1]! } };
     }
     // The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the opclass is
@@ -2619,7 +2619,7 @@ export function gistHostMatch(
     if (
       o !== null &&
       o.commutator !== "" &&
-      gistKeyMatches(key, b) &&
+      keyMatches(key, b) &&
       queryOK(a) &&
       g.accelerates(o.commutator, filter.argTypes[0]!)
     ) {

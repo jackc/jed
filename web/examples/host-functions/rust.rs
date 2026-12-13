@@ -84,9 +84,9 @@ fn main() -> jed::Result<()> {
     // REINDEX keeps the selected discount overload if a closer match is added.
     db.execute("REINDEX INDEX sale_price", &[])?;
 
-    // Call it by name from SQL, exactly like a built-in.
+    // Filter at the indexed 10% discount, then quote a 15% promotion.
     let sql = "SELECT shout(name), discount(price_cents, 15) AS sale, with_tax(price_cents) AS total \
-               FROM product ORDER BY id";
+               FROM product WHERE discount(price_cents, 10) <= 1200 ORDER BY id";
     for row in db.query(sql, &[])? {
         let row = row?; // a read can fail part-way; each row is a Result
         // MUG -> 1063 / 1350, NOTEBOOK -> 340 / 432

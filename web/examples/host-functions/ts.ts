@@ -68,6 +68,10 @@ export function configure(builder: EnvironmentBuilder): void {
 //   extensionModule: new URL('./discount.ts', import.meta.url).href
 // });
 // await db.get('SELECT discount(1250, 15) AS sale'); // { sale: 1063n }
+// await db.execute('CREATE TABLE product (id i32 PRIMARY KEY, price_cents i64)');
+// await db.execute('INSERT INTO product VALUES (1, 1250), (2, 400)');
+// await db.execute('CREATE INDEX sale_price ON product (discount(price_cents, 10))');
+// await db.get('SELECT id FROM product WHERE discount(price_cents, 10) = 360'); // { id: 2n }
 // await db.close();
 //
 // In database-worker.ts for the browser:

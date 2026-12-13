@@ -696,6 +696,11 @@ choose it while the index keeps the original built-in square root. Checks and ge
 columns also keep their original overloads. The planner uses an expression index only
 when the query matches its resolved expression.
 
+For example, an index on `discount(price_cents, 10)` can serve
+`WHERE discount(price_cents, 10) = 360`. Changing the discount to `15` changes
+the expression. The same rule applies when a built-in wraps a host call or a
+host call wraps a built-in.
+
 To identify the implementation on reopen, an index-backing function declares two more things.
 
 - **`component_id`** — a stable string naming the *implementation* (e.g. `"com.example/geo_hash"`),

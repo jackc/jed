@@ -1,0 +1,41 @@
+# A host function inside a built-in. The B-tree must follow changes in mask length.
+# requires: host.types, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.is_null, query.where_eq, query.comparison_order, query.index_expr, query.index_range, query.order_by, query.set_returning, query.table_column_alias, func.abs, cast.explicit, cast.string_literal, types.i32
+# load-extension: inet
+
+statement ok
+CREATE TABLE networks (id integer PRIMARY KEY, addr inet)
+
+statement ok
+INSERT INTO networks SELECT i, '10.0.0.0/8'::inet FROM generate_series(1, 500) i
+
+statement ok
+INSERT INTO networks VALUES (501, '192.0.2.1/24'), (502, '2001:db8::1/64'), (503, NULL)
+
+statement ok
+CREATE INDEX by_length ON networks (abs(masklen(addr)))
+
+query I nosort
+SELECT n FROM networks AS t(n, ip) WHERE 24 = abs(masklen(ip))
+----
+501
+
+statement ok
+UPDATE networks SET addr = set_masklen(addr, 24) WHERE abs(masklen(addr)) = 64
+
+query I nosort
+SELECT id FROM networks WHERE abs(masklen(addr)) >= 24 ORDER BY id
+----
+501
+502
+
+statement ok
+DELETE FROM networks WHERE abs(masklen(addr)) = 24
+
+query I nosort
+SELECT id FROM networks WHERE abs(masklen(addr)) = 24
+----
+
+query I nosort
+SELECT id FROM networks WHERE addr IS NULL
+----
+503

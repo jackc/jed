@@ -29,12 +29,12 @@ import {
   detectINLBound,
   estimateScanCandidates,
   fkTypesEqual,
-  gistKeyMatches,
   gistProbeKeys,
   inventoryScanCandidates,
   inventorySingleRelationCandidates,
   inventoryINLCandidates,
   hostGistWhereSafe,
+  keyMatches,
   needsEagerScan,
   orderSatisfiedByIndex,
   orderSatisfiedByIndexes,
@@ -1436,7 +1436,7 @@ function ruleGistNearest(plan: SelectPlan, rels: ScopeRel[], snap: Snapshot, eng
     const host = type.gistClass(key.gistName);
     if (!host?.ordering.length || type.unavailable !== "") continue;
     for (const [i, arg] of expr.args.entries()) {
-      if (!gistKeyMatches(key.key, arg)) continue;
+      if (!keyMatches(key.key, arg)) continue;
       const probe = expr.args[1 - i]!;
       if (probe.kind !== "outerColumn" && !(rexprIsConstant(probe) && nonTrapping(probe))) continue;
       for (const order of host.ordering) {

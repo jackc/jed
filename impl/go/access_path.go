@@ -2276,35 +2276,6 @@ func (db *engine) buildGistBoundForIndex(filter *rExpr, idx indexDef, rel scopeR
 	return &gistBoundPlan{nameKey: idx.Name, comps: comps}
 }
 
-// gistMatches extends ordinary index-expression matching to range constructors
-// and concrete host calls. Check the binding, not only the function's SQL name.
-func (k keyMatch) gistMatches(x *rExpr) bool {
-	if k.expr == nil {
-		return k.matches(x)
-	}
-	return gistExprEqual(x, k.expr, k.offset)
-}
-
-func gistExprEqual(a, b *rExpr, offset int) bool {
-	if a == nil || b == nil || a.kind != b.kind || (a.kind != reHostFunc && a.kind != reRangeCtor) {
-		return rexprEqShifted(a, b, offset)
-	}
-	if a.kind == reRangeCtor {
-		if a.relem != b.relem {
-			return false
-		}
-	} else {
-		if a.hostFn == nil || a.hostFn != b.hostFn || a.hostRes != nil || b.hostRes != nil ||
-			a.hostVolatile || b.hostVolatile || a.hostCallSigs != nil || b.hostCallSigs != nil ||
-			a.hostStrict(a.hostFn) != b.hostStrict(b.hostFn) || a.hostOp != b.hostOp || a.cText != b.cText ||
-			!slices.EqualFunc(a.hostArgs, b.hostArgs, hostSigType.equal) ||
-			(a.hostColl == nil) != (b.hostColl == nil) || (a.hostColl != nil && *a.hostColl != *b.hostColl) {
-			return false
-		}
-	}
-	return slices.EqualFunc(a.sargs, b.sargs, func(x, y *rExpr) bool { return gistExprEqual(x, y, offset) })
-}
-
 // gistScalarMatch finds the first WHERE AND-chain conjunct a GiST scalar `=` opclass on key
 // accelerates (spec/design/gist.md §6): `col = Q` where Q is a constant (re-evaluable per scan).
 // Equality is commutative (the column may be either operand). <> and the inequalities are not
@@ -2331,10 +2302,10 @@ func gistScalarMatchOperand(filter *rExpr, key keyMatch, queryOK func(*rExpr) bo
 		return gistScalarMatchOperand(filter.rhs, key, queryOK)
 	}
 	if filter.kind == reCompare && filter.op == opEq {
-		if key.gistMatches(filter.lhs) && queryOK(filter.rhs) {
+		if key.matches(filter.lhs) && queryOK(filter.rhs) {
 			return gistEqual, filter.rhs, true
 		}
-		if key.gistMatches(filter.rhs) && queryOK(filter.lhs) {
+		if key.matches(filter.rhs) && queryOK(filter.lhs) {
 			return gistEqual, filter.lhs, true
 		}
 	}
@@ -2404,12 +2375,12 @@ func gistMatchOperand(filter *rExpr, key keyMatch, queryOK func(*rExpr) bool) (g
 		// builtin-registration.md §3.3 item 6).
 		if op, ok := rangeOpOperator(filter.rop); ok {
 			a, b := filter.sargs[0], filter.sargs[1]
-			if key.gistMatches(a) && queryOK(b) {
+			if key.matches(a) && queryOK(b) {
 				if s, ok := gistRangeStrategy(op); ok {
 					return s, b, true
 				}
 			}
-			if c, ok := commutatorOf(op); ok && key.gistMatches(b) && queryOK(a) {
+			if c, ok := commutatorOf(op); ok && key.matches(b) && queryOK(a) {
 				if s, ok := gistRangeStrategy(c); ok {
 					return s, a, true
 				}
@@ -4068,7 +4039,7 @@ func (k keyMatch) matches(x *rExpr) bool {
 	if k.expr == nil {
 		return x.kind == reColumn && x.index == k.col
 	}
-	return rexprEqShifted(x, k.expr, k.offset)
+	return exprComparison{offset: k.offset, indexKey: true}.equal(x, k.expr)
 }
 
 // castElemHost is a reCast's target entry when it names one (a cast into a preloaded type with no
@@ -4080,37 +4051,42 @@ func castElemHost(e *rExpr) *hostTypeEntry {
 	return e.castElem.Host
 }
 
-// rexprEqShifted is a SOUND-if-incomplete structural equality for index-expression matching
-// (spec/design/indexes.md §5): does the WHERE conjunct operand a (GLOBAL column indices) equal the
-// resolved index key expression b (table-local Column(i), matched as Column(i + offset))? Covers
-// the common index-expression shapes; any unrecognized / typmod-bearing shape returns false — a
-// missed bound is always sound (a full scan + residual filter), matching PostgreSQL's syntactic
-// (not semantic) index-expression matching.
+// B-tree and GiST compare resolved keys using the same structural walk
+// (indexes.md §5.1). The implication prover, estimator and conflict inference
+// retain their narrower set of recognized shapes.
+type exprComparison struct {
+	offset   int // shift a stored column into the query's scope
+	indexKey bool
+}
+
 func rexprEqShifted(a, b *rExpr, offset int) bool {
+	return exprComparison{offset: offset}.equal(a, b)
+}
+
+func (m exprComparison) equal(a, b *rExpr) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if (a.kind == reOr || a.kind == reInList) && (b.kind == reOr || b.kind == reInList) {
-		// A reInList is its left-deep OR chain (cost.md §7f), so OR nodes and lists compare by their
-		// left spines: the same disjuncts in the same order. For two reOr nodes this is the pairwise
-		// rule, unrolled.
-		sa, sb := orSpine(a), orSpine(b)
-		if len(sa) != len(sb) {
-			return false
-		}
-		for i := range sa {
-			if !rexprEqShifted(sa[i], sb[i], offset) {
-				return false
-			}
-		}
-		return true
+	// Use the same call role as the persisted binding, including for a
+	// registration lowered to a built-in operation by an engine kernel.
+	if m.indexKey && callRole(a) != callRole(b) {
+		return false
 	}
-	if a.kind != b.kind || !kregEqual(a.kreg, b.kreg) {
+	// An IN list is its left-deep OR chain (cost.md §7f). Only a key
+	// comparison also needs the registration of the OR itself.
+	orPair := (a.kind == reOr || a.kind == reInList) && (b.kind == reOr || b.kind == reInList)
+	if (m.indexKey || !orPair) && !kregEqual(a.kreg, b.kreg) {
+		return false
+	}
+	if orPair {
+		return slices.EqualFunc(m.orSpine(a), m.orSpine(b), m.equal)
+	}
+	if a.kind != b.kind {
 		return false
 	}
 	switch a.kind {
 	case reColumn:
-		return a.index == b.index+offset
+		return a.index == b.index+m.offset
 	case reConstInt:
 		return a.cInt == b.cInt
 	case reConstBool:
@@ -4119,73 +4095,51 @@ func rexprEqShifted(a, b *rExpr, offset int) bool {
 		return a.cText == b.cText
 	case reConstNull:
 		return true
+	// Each call representation identifies the operation. All of them
+	// compare their ordered arguments below, including nested calls.
 	case reScalarFunc:
-		if a.sfunc != b.sfunc || len(a.sargs) != len(b.sargs) {
+		if a.sfunc != b.sfunc || m.indexKey && a.result != b.result {
 			return false
 		}
-		for i := range a.sargs {
-			if !rexprEqShifted(a.sargs[i], b.sargs[i], offset) {
-				return false
-			}
+	case reHostFunc:
+		// The registration id fixes the concrete signature and strictness
+		// across copies of a snapshot's registry (a cast is always strict).
+		// Generic and rewritten calls carry additional per-call types.
+		if !m.indexKey || a.hostFn == nil || b.hostFn == nil || a.index != b.index ||
+			a.hostRes != nil || b.hostRes != nil || a.hostCallSigs != nil || b.hostCallSigs != nil ||
+			a.hostVolatile || b.hostVolatile ||
+			(a.hostColl == nil) != (b.hostColl == nil) || a.hostColl != nil && *a.hostColl != *b.hostColl {
+			return false
 		}
-		return true
+	case reRangeCtor:
+		if !m.indexKey || a.relem != b.relem {
+			return false
+		}
 	case reCoalesce:
-		// COALESCE(a, b, …) is a legal (immutable-iff-args-are) index expression (grammar.md
-		// §51), so an index on COALESCE(x, 0) must match the same spelling in a query.
-		if a.caseDecimal != b.caseDecimal || len(a.sargs) != len(b.sargs) {
+		if a.caseDecimal != b.caseDecimal {
 			return false
 		}
-		for i := range a.sargs {
-			if !rexprEqShifted(a.sargs[i], b.sargs[i], offset) {
-				return false
-			}
-		}
-		return true
 	case reNullIf:
-		// NULLIF(a, b) is likewise a legal index expression (grammar.md §58).
-		if a.caseDecimal != b.caseDecimal || a.nullifWidenFloat != b.nullifWidenFloat || len(a.sargs) != len(b.sargs) {
+		if a.caseDecimal != b.caseDecimal || a.nullifWidenFloat != b.nullifWidenFloat {
 			return false
 		}
-		for i := range a.sargs {
-			if !rexprEqShifted(a.sargs[i], b.sargs[i], offset) {
-				return false
-			}
-		}
-		return true
 	case reGreatestLeast:
-		// GREATEST/LEAST(a, b, …) is likewise a legal index expression (grammar.md §52); a
-		// GREATEST index must not match a LEAST query (the `greatest` discriminant is compared),
-		// nor an index built under a different text collation (collationsEqual — a collation-X
-		// index must not answer a collation-Y query).
-		if a.greatest != b.greatest || a.caseDecimal != b.caseDecimal ||
-			!collationsEqual(a.collation, b.collation) || len(a.sargs) != len(b.sargs) {
+		if a.greatest != b.greatest || a.caseDecimal != b.caseDecimal || !collationsEqual(a.collation, b.collation) {
 			return false
 		}
-		for i := range a.sargs {
-			if !rexprEqShifted(a.sargs[i], b.sargs[i], offset) {
-				return false
-			}
-		}
-		return true
 	case reArith:
 		return a.op == b.op &&
-			rexprEqShifted(a.lhs, b.lhs, offset) &&
-			rexprEqShifted(a.rhs, b.rhs, offset)
+			m.equal(a.lhs, b.lhs) &&
+			m.equal(a.rhs, b.rhs)
 	case reCast:
 		// A scalar cast, no typmod / varchar(n) (those would change the value's byte form).
 		return a.typmod == nil && b.typmod == nil && a.varchar == nil && b.varchar == nil && a.temporal == nil && b.temporal == nil &&
-			a.result == b.result && castElemHost(a) == castElemHost(b) && rexprEqShifted(a.operand, b.operand, offset)
-	case reNeg:
-		return rexprEqShifted(a.operand, b.operand, offset)
-	case reNot:
-		return rexprEqShifted(a.operand, b.operand, offset)
+			a.result == b.result && castElemHost(a) == castElemHost(b) && m.equal(a.operand, b.operand)
+	case reNeg, reNot:
+		return m.equal(a.operand, b.operand)
 	case reCasing:
-		// lower(x)/upper(x) (spec/design/collation.md §16) resolve to a dedicated reCasing node —
-		// NOT reScalarFunc — so an index on lower(email) (the headline expression-index shape)
-		// matches ONLY if this arm is present. The fold is deterministic (the handle Environment's casing
-		// regime, identical at index-build and query-eval), so the match is sound: same direction
-		// + a matching argument.
-		return a.casingUpper == b.casingUpper && rexprEqShifted(a.operand, b.operand, offset)
+		// lower and upper carry their direction on a dedicated node.
+		return a.casingUpper == b.casingUpper && m.equal(a.operand, b.operand)
 	case reCompare:
 		// A comparison (status = 'active', amt > 0) is the canonical partial-index predicate shape
 		// (indexes.md §9): same operator + same derived collation + structurally-equal operands.
@@ -4194,22 +4148,24 @@ func rexprEqShifted(a, b *rExpr, offset int) bool {
 		// expression derives by the storage rule, §1 "Function results").
 		return a.op == b.op &&
 			(a.op == opEq || a.op == opNe || collationsEqual(a.collation, b.collation)) &&
-			rexprEqShifted(a.lhs, b.lhs, offset) && rexprEqShifted(a.rhs, b.rhs, offset)
+			m.equal(a.lhs, b.lhs) && m.equal(a.rhs, b.rhs)
 	case reAnd:
-		return rexprEqShifted(a.lhs, b.lhs, offset) && rexprEqShifted(a.rhs, b.rhs, offset)
+		return m.equal(a.lhs, b.lhs) && m.equal(a.rhs, b.rhs)
 	case reIsNull:
-		return a.negated == b.negated && rexprEqShifted(a.operand, b.operand, offset)
+		return a.negated == b.negated && m.equal(a.operand, b.operand)
 	default:
 		return false
 	}
+	return slices.EqualFunc(a.sargs, b.sargs, m.equal)
 }
 
 // orSpine is the disjuncts of an OR's left spine in order — a reInList's operands are its own
 // left-deep chain's — with the leftmost being no OR. A right operand stays whole.
-func orSpine(e *rExpr) []*rExpr {
+func (m exprComparison) orSpine(e *rExpr) []*rExpr {
 	var rights []*rExpr
 	node := e
-	for {
+	// Keep a nested registered OR intact so its binding is checked too.
+	for node == e || !m.indexKey || node.kreg == nil {
 		if node.kind == reOr {
 			rights = append(rights, node.rhs)
 			node = node.lhs

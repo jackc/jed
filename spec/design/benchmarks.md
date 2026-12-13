@@ -42,6 +42,14 @@ Set `JED_GIST_WORKLOAD=bench/corpus/gist_expression.toml` to repeat the same mut
 and lookups with a functional key `(v + 1)`. Each probe and verification query uses
 the corresponding shifted value. Both workloads have the same expected row IDs.
 
+Use `JED_GIST_WORKLOAD=bench/corpus/btree_expression_calls.toml` with the same
+driver to measure a **B-tree** lookup on `band64(abs(v))`. The outer call is
+registered by the layouts extension. With one matching row out of 2,000, the
+median reopen plus lookup (`gist_open_probe`, milliseconds, 2026-12-13) went
+from 0.620 to 0.183 in Go, 0.615 to 0.143 in Rust and 3.399 to 0.707 in
+TypeScript. The baseline was `d2ba131fb`, which scanned the table. Both runs
+used three warmups and eleven samples and checked the same result and mutations.
+
 Set `JED_GIST_WORKLOAD=bench/corpus/gist_cast_probe.toml` to measure resolution
 of fourteen nested casts to i64 in the projection of a one-row lookup with
 the `layouts` extension loaded. Reopening forces a fresh plan. On 2026-12-12,

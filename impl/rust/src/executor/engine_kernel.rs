@@ -1706,12 +1706,14 @@ impl RExpr {
     }
 }
 
-/// Whether two nodes' kernel bindings are the same registration (or both absent), so an index
-/// expression over one host function's kernel call never matches another's.
-pub(crate) fn kreg_equal(a: &RExpr, b: &RExpr) -> bool {
+/// An index key also distinguishes a named call, a cast and each operator symbol
+/// that uses the same registration (indexes.md §5.1).
+pub(crate) fn kreg_equal(a: &RExpr, b: &RExpr, index_key: bool) -> bool {
     match (a.kreg(), b.kreg()) {
         (None, None) => true,
-        (Some(x), Some(y)) => x.func == y.func,
+        (Some(x), Some(y)) => {
+            x.func == y.func && (!index_key || x.role == y.role && x.label == y.label)
+        }
         _ => false,
     }
 }

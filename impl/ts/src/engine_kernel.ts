@@ -1393,11 +1393,18 @@ export function kregOf(e: RExpr): KernelBinding | undefined {
   return (e as { kreg?: KernelBinding }).kreg;
 }
 
-// kregEqual reports whether two nodes' kernel bindings are the same registration (or both absent),
-// so an index expression over one host function's kernel call never matches another's.
-export function kregEqual(a: KernelBinding | undefined, b: KernelBinding | undefined): boolean {
+// An index key also distinguishes a named call, a cast and each operator symbol
+// that uses the same registration (indexes.md §5.1).
+export function kregEqual(
+  a: KernelBinding | undefined,
+  b: KernelBinding | undefined,
+  indexKey: boolean,
+): boolean {
   if (a === undefined || b === undefined) return a === b;
-  return a.fn === b.fn;
+  return (
+    a.fn === b.fn &&
+    (!indexKey || (a.op === b.op && a.label === b.label && a.viaCast === b.viaCast))
+  );
 }
 
 // classCarrier is the built-in integer scalar an integer layout class computes at.

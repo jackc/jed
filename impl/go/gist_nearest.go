@@ -99,7 +99,7 @@ func (db *engine) ruleGistNearest(p *selectPlan, rels []scopeRel) {
 			key = exprMatch(k.Expr, rel.offset)
 		}
 		for i, arg := range expr.sargs {
-			if !key.gistMatches(arg) || !gistNearestProbe(expr.sargs[1-i]) {
+			if !key.matches(arg) || !gistNearestProbe(expr.sargs[1-i]) {
 				continue
 			}
 			for _, o := range g.ordering {

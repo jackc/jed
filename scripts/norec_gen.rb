@@ -173,8 +173,8 @@
 #              composite tuple set and an index-nested-loop join; the same predicates over `k + 0`
 #              (inet + i64, a host operator the bound detector does not see through) full-scan. Mixed
 #              IPv4/IPv6 keys with varied masks over filler rows; an UPDATE and a DELETE move rows
-#              across the predicates. Expected rows by construction (the body's byte order,
-#              host-types.md §11).
+#              across the predicates. A B-tree on abs(masklen(a)) checks nested built-in and
+#              extension calls against the original mask lengths (host-types.md §11).
 #   host_span — the columnar lanes' stored-byte atom over a host column (packed-leaf.md Track A4):
 #              `a = k` / `a <> k` (either operand order) against `a + 0` the span compiler leaves to
 #              the evaluator, over NULLs and IPv4/IPv6 bodies. Same counts and rows.
@@ -764,6 +764,7 @@ GIST_HOST_REQ = %w[host.gist_predicates types.f32 types.f64 query.gist_index_nes
                    ddl.create_table ddl.primary_key ddl.gist_index query.gist_scan dml.insert dml.insert_multi_row
                    query.select query.order_by query.where_eq types.i32 types.i64 cast.explicit cast.string_literal].freeze
 HOST_KEY_REQ = %w[host.types host.operators host.key_bounds ddl.create_table ddl.primary_key
+                  ddl.index_expr query.index_expr func.abs expr.arithmetic
                   ddl.composite_primary_key ddl.secondary_index dml.insert dml.insert_multi_row
                   dml.insert_select dml.update dml.delete query.select query.where_eq
                   query.comparison_order query.order_by query.qualified_column query.join_inner
@@ -4556,6 +4557,7 @@ def gen_host_key(seed)
   stmt(out, "INSERT INTO t VALUES #{rows.map { |id, k, a, _g| "(#{host_inet_lit(k)}, #{id}, #{a ? host_inet_lit(a) : 'NULL'})" }.join(', ')}")
   filler(out, "t", "('172.16.' || (g / 256)::text || '.' || (g % 256)::text)::inet, #{FILLER_BASE} + g, NULL::inet")
   stmt(out, "CREATE INDEX t_a ON t (a)")
+  stmt(out, "CREATE INDEX t_mask ON t (abs(masklen(a)))")
   stmt(out, "CREATE TABLE c (g i32, k inet, id i32, PRIMARY KEY (g, k))")
   stmt(out, "INSERT INTO c SELECT id % 3, k, id FROM t")
 
@@ -4593,6 +4595,12 @@ def gen_host_key(seed)
     av = domain.sample(random: rng)
     pair.call("a = #{host_inet_text(av)} (index)", "a = #{host_inet_lit(av)}", "a + 0 = #{host_inet_lit(av)}",
               sorted_ids.call(rows.select { |r| eq.call(r[2], av) }))
+    # The mask in the inet model is nonnegative. NULL addresses satisfy neither predicate.
+    bits = av.last
+    pair.call("mask length (expression index)", "abs(masklen(a)) = #{bits}", "abs(masklen(a)) + 0 = #{bits}",
+              sorted_ids.call(rows.select { |r| r[2]&.last == bits }))
+    pair.call("mask length (commuted range)", "#{bits} <= abs(masklen(a))", "#{bits} <= abs(masklen(a)) + 0",
+              sorted_ids.call(rows.select { |r| r[2] && r[2].last >= bits }))
     alo, ahi = domain.sample(2, random: rng).sort { |x, y| cmp.call(x, y) }
     pair.call("a >= #{host_inet_text(alo)} AND a <= #{host_inet_text(ahi)} (index range)",
               "a >= #{host_inet_lit(alo)} AND a <= #{host_inet_lit(ahi)}",

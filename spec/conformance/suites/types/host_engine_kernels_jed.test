@@ -269,7 +269,19 @@ conjuncts=1
 Scan ki
 Index bound: using ki_a; touched=2
 
-# ... and not another registration's call of the same kernel.
+# The named call uses the very same registration as the + operator.
+# Its role in the stored expression is different.
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM ki WHERE ord_plus(a, a) = '#20'
+----
+0
+Filter
+conjuncts=1
+1
+Scan ki
+Full scan; touched=2
+
+# Another registration of the same kernel also cannot match.
 query ITT nosort
 EXPLAIN (COSTS FALSE) SELECT id FROM ki WHERE ord_plus_restated(a, a) = '#20'
 ----

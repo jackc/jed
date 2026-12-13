@@ -100,9 +100,10 @@ func main() {
 	// REINDEX keeps the selected discount overload if a closer match is added.
 	mustExec(db, "REINDEX INDEX sale_price")
 
-	// Call it by name from SQL, exactly like a built-in.
+	// Filter at the indexed 10% discount, then quote a 15% promotion.
 	rows, err := db.Query(ctx,
-		"SELECT shout(name), discount(price_cents, 15) AS sale, with_tax(price_cents) AS total FROM product ORDER BY id")
+		"SELECT shout(name), discount(price_cents, 15) AS sale, with_tax(price_cents) AS total "+
+			"FROM product WHERE discount(price_cents, 10) <= 1200 ORDER BY id")
 	if err != nil {
 		log.Fatal(err)
 	}

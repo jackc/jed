@@ -463,12 +463,9 @@ columns. A candidate on the nullable side of an outer join must preserve NULL-ex
 rows. An expression may turn a NULL input into a non-NULL value, so skip functional
 indexes on the nullable side for a WHERE probe. An ON probe can still use them (§6.1).
 
-For a range constructor match the subtype and each argument, including the bounds flags.
-For an ordinary concrete host call require the same registration, effective strictness,
-operator, signature and input collation. Compare their arguments recursively. Generic
-bindings and calls with rewritten argument lists do not match. For other nodes use
-the B-tree structural matcher. Keep the comparison against the original catalog columns
-even under a FROM alias list.
+Use the shared [index key comparison](indexes.md) (§5.1), including its rules for
+scalar calls and range constructors. Keep the comparison against the original catalog
+columns even under a FROM alias list.
 
 Persist the result type with each GiST expression (format v90). This lets the storage layer
 decode bounds without resolving SQL or invoking an unavailable function. On re-resolution,

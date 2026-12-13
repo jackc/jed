@@ -286,6 +286,12 @@ function call like `lower(email)`, or a parenthesized expression like `(a + b)`.
 a query whose `WHERE` uses that **same expression**: `WHERE lower(email) = …` seeks an index on
 `lower(email)`. An index may mix column and expression keys — `CREATE INDEX ON t (kind, lower(name))`.
 
+B-tree and GiST indexes match built-in and [host functions](../../api/host-functions/#backing-an-index)
+by the same rule, including nested calls. For example, with the `inet` extension loaded,
+an index on `abs(masklen(addr))` can serve `WHERE abs(masklen(addr)) = 24`.
+Each call must resolve to the same overload with matching arguments. A cast and a named
+call remain distinct even when they use the same function.
+
 The canonical use is **case-insensitive uniqueness**: a `UNIQUE` index on `lower(email)` forbids two
 rows whose emails differ only in case. Insert a second row with `'ADA@EXAMPLE.COM'` below to see the
 `23505` unique violation, then run the case-insensitive lookup:

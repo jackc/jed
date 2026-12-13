@@ -322,6 +322,18 @@ key operand on either side, `BETWEEN` desugared):
   `a + b` does not — this is PostgreSQL's syntactic index-expression matching, not a
   semantic prover). The comparison is on the **resolved** expression tree, so bind-param /
   correlated `const-source` operands on the *other* side are gated by the ordinary rule.
+  B-tree and GiST use **one recursive key comparison**. At any depth, match a concrete
+  scalar call by the resolved operation and its arguments in order, whether supplied by
+  jed or an extension. Require the same binding (including the overload, input and result
+  types), call role (named call, operator with its symbol, or registered cast), effective
+  strictness and input collation. Sharing an implementation or a SQL name is insufficient.
+  For example, an index on `abs(masklen(addr))` can match the same expression with
+  `addr` qualified by a table alias. Compare column references in that table's scope.
+  A range constructor also requires the same subtype and bounds arguments. A callback
+  carrying a per-call generic signature or a rewritten argument list, or any unsupported
+  expression shape, gives no match.
+  These rules identify keys for access paths. They do not extend the partial-index
+  implication prover (§9), conflict inference or estimator equivalences.
 - While element `kᵢ` has an **equality** conjunct `kᵢ = const-source`, consume it into the
   **equality prefix** and advance. (Several equalities on one element must agree at exec
   time; a co-present range on a prefix element stays purely residual.)

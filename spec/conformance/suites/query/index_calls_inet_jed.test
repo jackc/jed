@@ -1,0 +1,76 @@
+# Resolved calls as index keys (indexes.md §5.1). jed-specific EXPLAIN.
+# requires: host.types, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, dml.insert, dml.insert_select, query.select, query.explain, query.where_eq, query.index_expr, query.set_returning, types.i32, cast.explicit, cast.string_literal, func.abs, query.qualified_column, query.table_column_alias, ddl.gist_index, ddl.gist_index_expr, ddl.gist_scalar_index, query.gist_scalar_scan
+# load-extension: inet
+
+statement ok
+CREATE TABLE sites (id i32 PRIMARY KEY, addr inet)
+
+statement ok
+INSERT INTO sites SELECT i, '10.2.3.4/16'::inet FROM generate_series(1, 499) i
+
+statement ok
+INSERT INTO sites VALUES (500, '10.2.3.4/24')
+
+statement ok
+CREATE INDEX prefix_length ON sites (masklen(addr))
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM sites WHERE masklen(addr) = 24
+----
+0
+Filter
+conjuncts=1
+1
+Scan sites
+Index bound: using prefix_length; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM sites WHERE family(addr) = 2
+----
+0
+Filter
+conjuncts=1
+1
+Scan sites
+Full scan; touched=2
+
+# Built-in around a registration. An alias changes the spelling of the input.
+statement ok
+CREATE INDEX nested ON sites (abs(masklen(addr)))
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT s.n FROM sites AS s(n, a) WHERE 24 = abs(masklen(s.a))
+----
+0
+Filter
+conjuncts=1
+1
+Scan sites
+Index bound: using nested; touched=2
+
+query I nosort
+SELECT s.n FROM sites AS s(n, a) WHERE 24 = abs(masklen(s.a))
+----
+500
+
+# The same nested expression must also work as a GiST key.
+statement ok
+DROP INDEX nested
+
+statement ok
+CREATE INDEX nested_gist ON sites USING gist (abs(masklen(addr)))
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM sites WHERE abs(masklen(addr)) = 24
+----
+0
+Filter
+conjuncts=1
+1
+Scan sites
+GiST bound: using nested_gist; touched=2
+
+query I nosort
+SELECT id FROM sites WHERE abs(masklen(addr)) = 24
+----
+500

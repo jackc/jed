@@ -1,0 +1,92 @@
+# The layouts registrations expose the same function in several roles.
+# Preserve every binding in the expression, even below another call.
+# requires: host.types, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, dml.insert, dml.insert_select, query.select, query.explain, query.where_eq, query.index_expr, query.set_returning, types.i32, cast.explicit, cast.string_literal, host.operators, host.int_gist_opclass, host.key_bounds, func.abs, types.i64, types.boolean, expr.arithmetic
+# load-extension: layouts
+
+statement ok
+CREATE TABLE points (id i32 PRIMARY KEY, v i64)
+
+statement ok
+INSERT INTO points SELECT i, -i FROM generate_series(1, 500) i
+
+statement ok
+CREATE INDEX by_band ON points (band64(abs(v)))
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM points WHERE band64(abs(v)) = '#17'::band64
+----
+0
+Filter
+conjuncts=1
+1
+Scan points
+Index bound: using by_band; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM points WHERE abs(v)::band64 = '#17'::band64
+----
+0
+Filter
+conjuncts=1
+1
+Scan points
+Full scan; touched=2
+
+query I nosort
+SELECT id FROM points WHERE band64(abs(v)) = '#17'::band64
+----
+17
+
+# A cast inside an operator, with a literal argument.
+statement ok
+CREATE INDEX in_band ON points (((abs(v)::band64) ~= 1))
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM points WHERE (abs(v)::band64 ~= 1) = true
+----
+0
+Filter
+conjuncts=1
+1
+Scan points
+Index bound: using in_band; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM points WHERE (abs(v)::band64 ~= 2) = true
+----
+0
+Filter
+conjuncts=1
+1
+Scan points
+Full scan; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM points WHERE (abs(v)::band64 ~ 1) = true
+----
+0
+Filter
+conjuncts=1
+1
+Scan points
+Full scan; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM points WHERE band_has(abs(v)::band64, 1) = true
+----
+0
+Filter
+conjuncts=1
+1
+Scan points
+Full scan; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM points WHERE (band64(abs(v)) ~= 1) = true
+----
+0
+Filter
+conjuncts=1
+1
+Scan points
+Full scan; touched=2

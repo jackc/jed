@@ -57,63 +57,10 @@ pub(crate) enum GistKey {
 impl GistKey {
     pub(crate) fn matches(&self, operand: &RExpr) -> bool {
         match self {
-            Self::Column(col) => is_column(operand, *col),
-            Self::Expr(expr, offset) => gist_expr_matches(operand, expr, *offset),
+            Self::Column(col) => KeyMatch::Column(*col),
+            Self::Expr(expr, offset) => KeyMatch::Expr(expr, *offset),
         }
-    }
-}
-
-/// Match the same concrete host registration or range constructor, including
-/// its bounds argument. Other shapes follow the B-tree structural matcher.
-fn gist_expr_matches(a: &RExpr, b: &RExpr, offset: usize) -> bool {
-    let args_match = |xs: &[RExpr], ys: &[RExpr]| {
-        xs.len() == ys.len()
-            && xs
-                .iter()
-                .zip(ys)
-                .all(|(x, y)| gist_expr_matches(x, y, offset))
-    };
-    match (a, b) {
-        (RExpr::RangeCtor { elem: ea, args: aa }, RExpr::RangeCtor { elem: eb, args: ab }) => {
-            ea == eb && args_match(aa, ab)
-        }
-        (
-            RExpr::HostFunc {
-                id: ia,
-                name: na,
-                args: aa,
-                result: ra,
-                strict: sa,
-                coll: ca,
-                op: oa,
-                generic: None,
-                call_sigs: None,
-                volatile: false,
-                ..
-            },
-            RExpr::HostFunc {
-                id: ib,
-                name: nb,
-                args: ab,
-                result: rb,
-                strict: sb,
-                coll: cb,
-                op: ob,
-                generic: None,
-                call_sigs: None,
-                volatile: false,
-                ..
-            },
-        ) => {
-            ia == ib
-                && na == nb
-                && ra == rb
-                && sa == sb
-                && ca == cb
-                && oa.is_some() == ob.is_some()
-                && args_match(aa, ab)
-        }
-        _ => rexpr_eq_shifted(a, b, offset),
+        .matches(operand)
     }
 }
 
@@ -7592,25 +7539,29 @@ pub(crate) enum KeyMatch<'a> {
 impl KeyMatch<'_> {
     fn matches(&self, x: &RExpr) -> bool {
         match self {
-            KeyMatch::Column(idx) => matches!(x, RExpr::Column(i) if *i == *idx),
-            KeyMatch::Expr(e, offset) => rexpr_eq_shifted(x, e, *offset),
+            KeyMatch::Column(idx) => is_column(x, *idx),
+            KeyMatch::Expr(e, offset) => expr_matches_shifted(x, e, *offset, true),
         }
     }
 }
 
-/// A SOUND-if-incomplete structural equality for index-expression matching (spec/design/indexes.md
-/// §5): does the WHERE conjunct operand `a` (GLOBAL column indices) equal the resolved index key
-/// expression `b` (table-local `Column(i)`, matched as `Column(i + offset)`)? Covers the common
-/// index-expression shapes; any unrecognized / typmod-bearing shape returns `false` — a missed
-/// bound is always sound (a full scan + residual filter), matching PostgreSQL's syntactic (not
-/// semantic) index-expression matching.
+/// Structural equality for implication, conflict inference and estimation. Only key matching
+/// admits concrete callback calls and range constructors (indexes.md §5.1).
 pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
+    expr_matches_shifted(a, b, offset, false)
+}
+
+/// Compare the query operand to a resolved expression in table-local coordinates. B-tree and
+/// GiST keys share the same comparison at every depth. An unsupported shape gives no match.
+fn expr_matches_shifted(a: &RExpr, b: &RExpr, offset: usize, index_key: bool) -> bool {
     use RExpr::*;
-    // A host registration's engine-kernel call matches only the same registration's
-    // (engine_kernel.rs), never the built-in's nor another registration's.
-    if !kreg_equal(a, b) {
+    if !kreg_equal(a, b, index_key) {
         return false;
     }
+    let same = |x: &RExpr, y: &RExpr| expr_matches_shifted(x, y, offset, index_key);
+    let same_args = |xs: &[RExpr], ys: &[RExpr]| {
+        xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same(x, y))
+    };
     match (a, b) {
         (Column(x), Column(y)) => *x == *y + offset,
         (ConstInt(x), ConstInt(y)) => x == y,
@@ -7619,18 +7570,61 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
         (ConstNull, ConstNull) => true,
         (
             ScalarFunc {
-                func: fa, args: aa, ..
+                func: fa,
+                args: aa,
+                result: ra,
+                ..
             },
             ScalarFunc {
-                func: fb, args: ab, ..
+                func: fb,
+                args: ab,
+                result: rb,
+                ..
             },
-        ) => {
-            fa == fb
-                && aa.len() == ab.len()
-                && aa
-                    .iter()
-                    .zip(ab)
-                    .all(|(x, y)| rexpr_eq_shifted(x, y, offset))
+        ) => fa == fb && (!index_key || ra == rb) && same_args(aa, ab),
+        // A concrete callback's frozen id pins the overload and its input types. Its role,
+        // effective strictness and input collation belong to the individual call.
+        (
+            HostFunc {
+                id: ia,
+                name: na,
+                args: aa,
+                result: ra,
+                strict: sa,
+                coll: ca,
+                op: oa,
+                cast: xa,
+                generic: None,
+                call_sigs: None,
+                volatile: false,
+                ..
+            },
+            HostFunc {
+                id: ib,
+                name: nb,
+                args: ab,
+                result: rb,
+                strict: sb,
+                coll: cb,
+                op: ob,
+                cast: xb,
+                generic: None,
+                call_sigs: None,
+                volatile: false,
+                ..
+            },
+        ) if index_key => {
+            ia == ib
+                && na == nb
+                && ra == rb
+                && sa == sb
+                && ca == cb
+                && xa == xb
+                && oa.as_ref().map(|op| &op.symbol) == ob.as_ref().map(|op| &op.symbol)
+                && same_args(aa, ab)
+        }
+        (RangeCtor { elem: ea, args: aa }, RangeCtor { elem: eb, args: ab }) if index_key => {
+            ea == eb && same_args(aa, ab)
         }
         // COALESCE(a, b, …) is a legal (immutable-iff-args-are) index expression (grammar.md
         // §51), so an index on COALESCE(x, 0) must match the same spelling in a query.
@@ -7643,14 +7637,7 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
                 args: ab,
                 coerce_decimal: db,
             },
-        ) => {
-            da == db
-                && aa.len() == ab.len()
-                && aa
-                    .iter()
-                    .zip(ab)
-                    .all(|(x, y)| rexpr_eq_shifted(x, y, offset))
-        }
+        ) => da == db && same_args(aa, ab),
         // NULLIF(a, b) is likewise a legal index expression (grammar.md §58).
         (
             NullIf {
@@ -7663,15 +7650,7 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
                 coerce_decimal: db,
                 widen_float: wb,
             },
-        ) => {
-            da == db
-                && wa == wb
-                && aa.len() == ab.len()
-                && aa
-                    .iter()
-                    .zip(ab)
-                    .all(|(x, y)| rexpr_eq_shifted(x, y, offset))
-        }
+        ) => da == db && wa == wb && same_args(aa, ab),
         // GREATEST/LEAST(a, b, …) is likewise a legal index expression (grammar.md §52); a
         // GREATEST index must not match a LEAST query (the `greatest` discriminant is compared),
         // nor an index built under a different text collation (compared by name — a collation-X
@@ -7693,11 +7672,7 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
             ga == gb
                 && da == db
                 && ca.as_ref().map(|c| &c.name) == cb.as_ref().map(|c| &c.name)
-                && aa.len() == ab.len()
-                && aa
-                    .iter()
-                    .zip(ab)
-                    .all(|(x, y)| rexpr_eq_shifted(x, y, offset))
+                && same_args(aa, ab)
         }
         (
             Arith {
@@ -7712,7 +7687,7 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
                 rhs: rb,
                 ..
             },
-        ) => oa == ob && rexpr_eq_shifted(la, lb, offset) && rexpr_eq_shifted(ra, rb, offset),
+        ) => oa == ob && same(la, lb) && same(ra, rb),
         (
             Cast {
                 inner: ia,
@@ -7733,12 +7708,10 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
                 ..
             },
         ) => {
-            ta == tb
-                && ea.as_ref().map(|e| &e.name) == eb.as_ref().map(|e| &e.name)
-                && rexpr_eq_shifted(ia, ib, offset)
+            ta == tb && ea.as_ref().map(|e| &e.name) == eb.as_ref().map(|e| &e.name) && same(ia, ib)
         }
-        (Neg { operand: x, .. }, Neg { operand: y, .. }) => rexpr_eq_shifted(x, y, offset),
-        (Not(x, _), Not(y, _)) => rexpr_eq_shifted(x, y, offset),
+        (Neg { operand: x, .. }, Neg { operand: y, .. }) => same(x, y),
+        (Not(x, _), Not(y, _)) => same(x, y),
         // A comparison (`status = 'active'`, `amt > 0`) is the canonical partial-index predicate
         // shape (indexes.md §9): same operator + same derived collation + structurally-equal operands.
         (
@@ -7763,22 +7736,16 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
             oa == ob
                 && (matches!(oa, CmpOp::Eq | CmpOp::Ne)
                     || ca.as_ref().map(|c| c.name.as_str()) == cb.as_ref().map(|c| c.name.as_str()))
-                && rexpr_eq_shifted(la, lb, offset)
-                && rexpr_eq_shifted(ra, rb, offset)
+                && same(la, lb)
+                && same(ra, rb)
         }
-        (And(la, ra, _), And(lb, rb, _)) => {
-            rexpr_eq_shifted(la, lb, offset) && rexpr_eq_shifted(ra, rb, offset)
-        }
+        (And(la, ra, _), And(lb, rb, _)) => same(la, lb) && same(ra, rb),
         // An `InList` is its left-deep OR chain (cost.md §7f), so OR nodes and lists compare by
         // their left spines: the same disjuncts in the same order. For two `Or` nodes this is the
         // pairwise rule, unrolled.
         (Or(..) | InList(_), Or(..) | InList(_)) => {
-            let (sa, sb) = (or_spine(a), or_spine(b));
-            sa.len() == sb.len()
-                && sa
-                    .iter()
-                    .zip(&sb)
-                    .all(|(x, y)| rexpr_eq_shifted(x, y, offset))
+            let (sa, sb) = (or_spine(a, index_key), or_spine(b, index_key));
+            sa.len() == sb.len() && sa.iter().zip(&sb).all(|(x, y)| same(x, y))
         }
         (
             IsNull {
@@ -7791,7 +7758,7 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
                 negated: nb,
                 ..
             },
-        ) => na == nb && rexpr_eq_shifted(x, y, offset),
+        ) => na == nb && same(x, y),
         // `lower(x)` / `upper(x)` (spec/design/collation.md §16) resolve to a dedicated `Casing`
         // node — NOT `ScalarFunc` — so an index on `lower(email)` (the headline expression-index
         // shape) matches ONLY if this arm is present. The fold is deterministic (engine-global
@@ -7804,18 +7771,19 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
             Casing {
                 upper: ub, arg: ab, ..
             },
-        ) => ua == ub && rexpr_eq_shifted(aa, ab, offset),
+        ) => ua == ub && same(aa, ab),
         _ => false,
     }
 }
 
 /// The disjuncts of an OR's left spine in order — an `InList`'s operands are its own left-deep
-/// chain's — with the leftmost being no OR. A right operand stays whole.
-fn or_spine(e: &RExpr) -> Vec<&RExpr> {
+/// chain's. Keep a nested registered OR whole so key comparison checks its binding.
+fn or_spine(e: &RExpr, index_key: bool) -> Vec<&RExpr> {
     let mut rights = Vec::new();
     let mut node = e;
     loop {
         match node {
+            RExpr::Or(_, _, Some(_)) if index_key && !rights.is_empty() => break,
             RExpr::Or(l, r, _) => {
                 rights.push(r.as_ref());
                 node = l;

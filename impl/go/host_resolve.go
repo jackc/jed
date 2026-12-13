@@ -1704,7 +1704,7 @@ func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry, siblings colum
 	if filter.kind == reHostFunc && !filter.hostOp && len(filter.sargs) == len(filter.hostArgs) {
 		for i, arg := range filter.sargs {
 			p := g.predicates[hostGistPredicateKey{function: filter.index, indexedArg: i}]
-			if p == nil || !key.gistMatches(arg) {
+			if p == nil || !key.matches(arg) {
 				continue
 			}
 			// A row holds the other arguments in SQL order. Preserve their
@@ -1740,10 +1740,10 @@ func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry, siblings colum
 		if !ok {
 			return nil, hostGistProbe{}, false
 		}
-		if key.gistMatches(filter.lhs) && queryOK(filter.rhs) {
+		if key.matches(filter.lhs) && queryOK(filter.rhs) {
 			return filter.rhs, hostGistProbe{symbol: "=", right: right}, true
 		}
-		if key.gistMatches(filter.rhs) && queryOK(filter.lhs) {
+		if key.matches(filter.rhs) && queryOK(filter.lhs) {
 			return filter.lhs, hostGistProbe{symbol: "=", right: right}, true
 		}
 		return nil, hostGistProbe{}, false
@@ -1756,13 +1756,13 @@ func gistHostMatch(filter *rExpr, key keyMatch, g *hostGistEntry, siblings colum
 	if filter.hostFn == nil || !filter.hostFn.strict || filter.hostVolatile {
 		return nil, hostGistProbe{}, false
 	}
-	if key.gistMatches(filter.sargs[0]) && queryOK(filter.sargs[1]) &&
+	if key.matches(filter.sargs[0]) && queryOK(filter.sargs[1]) &&
 		g.accelerates(filter.cText, filter.hostArgs[1]) {
 		return filter.sargs[1], hostGistProbe{symbol: filter.cText, right: filter.hostArgs[1]}, true
 	}
 	// The commutator of `Q SYMBOL col` is registered over (col's type, Q's type), so the opclass is
 	// asked for it with Q's type as its right operand.
-	if o := filter.hostOperator; o != nil && o.commutator != "" && key.gistMatches(filter.sargs[1]) &&
+	if o := filter.hostOperator; o != nil && o.commutator != "" && key.matches(filter.sargs[1]) &&
 		queryOK(filter.sargs[0]) && g.accelerates(o.commutator, filter.hostArgs[0]) {
 		return filter.sargs[0], hostGistProbe{symbol: o.commutator, right: filter.hostArgs[0]}, true
 	}

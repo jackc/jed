@@ -42798,44 +42798,6 @@ export function buildGistBoundForIndex(
   return { nameKey: idx.name, comps };
 }
 
-// GiST also recognizes concrete host calls and built-in range constructors (§5.3).
-// Compare registration and call semantics before descending through the arguments.
-export function gistKeyMatches(key: KeyMatch, operand: RExpr): boolean {
-  if (key.kind === "column") return isColumnRef(operand, key.index);
-  return gistExprMatches(operand, key.expr, key.offset);
-}
-
-function gistExprMatches(a: RExpr, b: RExpr, offset: number): boolean {
-  if (a.kind === "hostFunc" && b.kind === "hostFunc") {
-    return (
-      a.id === b.id &&
-      a.name === b.name &&
-      !a.volatile &&
-      !b.volatile &&
-      a.res === undefined &&
-      b.res === undefined &&
-      a.callSigs === undefined &&
-      b.callSigs === undefined &&
-      a.strict === b.strict &&
-      a.op === b.op &&
-      a.coll?.name === b.coll?.name &&
-      a.coll?.indeterminate === b.coll?.indeterminate &&
-      sigEqual(a.result, b.result) &&
-      sameSig(a.argTypes, b.argTypes) &&
-      a.args.length === b.args.length &&
-      a.args.every((arg, i) => gistExprMatches(arg, b.args[i]!, offset))
-    );
-  }
-  if (a.kind === "rangeCtor" && b.kind === "rangeCtor") {
-    return (
-      a.elem === b.elem &&
-      a.args.length === b.args.length &&
-      a.args.every((arg, i) => gistExprMatches(arg, b.args[i]!, offset))
-    );
-  }
-  return rexprEqShifted(a, b, offset);
-}
-
 // gistScalarMatch finds the first WHERE AND-chain conjunct a GiST scalar `=` opclass on key
 // accelerates (spec/design/gist.md §6): `col = Q` where Q is a constant (re-evaluable per scan).
 // Equality is commutative (the column may be either operand). <> and the inequalities are not
@@ -42869,8 +42831,8 @@ function gistScalarMatchOperand(
     );
   }
   if (filter.kind === "compare" && filter.op === "eq") {
-    if (gistKeyMatches(key, filter.lhs) && queryOK(filter.rhs)) return { query: filter.rhs };
-    if (gistKeyMatches(key, filter.rhs) && queryOK(filter.lhs)) return { query: filter.lhs };
+    if (keyMatches(key, filter.lhs) && queryOK(filter.rhs)) return { query: filter.rhs };
+    if (keyMatches(key, filter.rhs) && queryOK(filter.lhs)) return { query: filter.lhs };
   }
   return null;
 }
@@ -42948,12 +42910,12 @@ function gistMatchOperand(
     if (op !== null) {
       const a = filter.args[0]!;
       const b = filter.args[1]!;
-      if (gistKeyMatches(key, a) && queryOK(b)) {
+      if (keyMatches(key, a) && queryOK(b)) {
         const s = gistRangeStrategy(op);
         if (s !== null) return { strategy: s, query: b };
       }
       const c = commutatorOf(op);
-      if (c !== null && gistKeyMatches(key, b) && queryOK(a)) {
+      if (c !== null && keyMatches(key, b) && queryOK(a)) {
         const s = gistRangeStrategy(c);
         if (s !== null) return { strategy: s, query: a };
       }
@@ -46090,10 +46052,23 @@ export type KeyMatch =
   | { kind: "column"; index: number }
   | { kind: "expr"; expr: RExpr; offset: number };
 
-// keyMatches reports whether the WHERE operand x is the bound's key operand.
+// B-tree and GiST match keys in the same table scope (indexes.md §5.1).
 export function keyMatches(km: KeyMatch, x: RExpr): boolean {
-  if (km.kind === "column") return x.kind === "column" && x.index === km.index;
-  return rexprEqShifted(x, km.expr, km.offset);
+  if (km.kind === "column") return isColumnRef(x, km.index);
+  return rexprEqShifted(x, km.expr, km.offset, true);
+}
+
+function rexprArgsEqShifted(
+  a: readonly RExpr[],
+  b: readonly RExpr[],
+  offset: number,
+  indexKey: boolean,
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!rexprEqShifted(a[i]!, b[i]!, offset, indexKey)) return false;
+  }
+  return true;
 }
 
 // rexprEqShifted is a SOUND-if-incomplete structural equality for index-expression matching
@@ -46101,10 +46076,11 @@ export function keyMatches(km: KeyMatch, x: RExpr): boolean {
 // resolved index key expression `b` (table-local Column(i), matched as Column(i + offset))? Covers the
 // common index-expression shapes; any unrecognized / typmod-bearing shape returns false — a missed
 // bound is always sound (a full scan + residual filter), matching PostgreSQL's syntactic (not semantic)
-// index-expression matching.
-export function rexprEqShifted(a: RExpr, b: RExpr, offset: number): boolean {
+// index-expression matching. Only access paths opt into matching registered calls and
+// range constructors. Keep implication, conflict inference and estimator equality unchanged.
+export function rexprEqShifted(a: RExpr, b: RExpr, offset: number, indexKey = false): boolean {
   // An engine kernel's call matches only the same registration's call (engine_kernel.ts).
-  if (!kregEqual(kregOf(a), kregOf(b))) return false;
+  if (!kregEqual(kregOf(a), kregOf(b), indexKey)) return false;
   switch (a.kind) {
     case "column":
       return b.kind === "column" && a.index === b.index + offset;
@@ -46120,8 +46096,36 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number): boolean {
       return (
         b.kind === "scalarFunc" &&
         a.func === b.func &&
-        a.args.length === b.args.length &&
-        a.args.every((x, i) => rexprEqShifted(x, b.args[i]!, offset))
+        (!indexKey || a.result === b.result) &&
+        rexprArgsEqShifted(a.args, b.args, offset, indexKey)
+      );
+    case "hostFunc":
+      return (
+        indexKey &&
+        b.kind === "hostFunc" &&
+        a.id === b.id &&
+        a.name === b.name &&
+        !a.volatile &&
+        !b.volatile &&
+        a.res === undefined &&
+        b.res === undefined &&
+        a.callSigs === undefined &&
+        b.callSigs === undefined &&
+        a.strict === b.strict &&
+        a.op === b.op &&
+        a.viaCast === b.viaCast &&
+        a.coll?.name === b.coll?.name &&
+        a.coll?.indeterminate === b.coll?.indeterminate &&
+        sigEqual(a.result, b.result) &&
+        (a.argTypes === b.argTypes || sameSig(a.argTypes, b.argTypes)) &&
+        rexprArgsEqShifted(a.args, b.args, offset, indexKey)
+      );
+    case "rangeCtor":
+      return (
+        indexKey &&
+        b.kind === "rangeCtor" &&
+        a.elem === b.elem &&
+        rexprArgsEqShifted(a.args, b.args, offset, indexKey)
       );
     // COALESCE(a, b, …) is a legal (immutable-iff-args-are) index expression (grammar.md §51),
     // so an index on COALESCE(x, 0) must match the same spelling in a query.
@@ -46129,8 +46133,7 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number): boolean {
       return (
         b.kind === "coalesce" &&
         a.coerceDecimal === b.coerceDecimal &&
-        a.args.length === b.args.length &&
-        a.args.every((x, i) => rexprEqShifted(x, b.args[i]!, offset))
+        rexprArgsEqShifted(a.args, b.args, offset, indexKey)
       );
     // GREATEST/LEAST(a, b, …) is likewise a legal index expression (grammar.md §52); a GREATEST
     // index must not match a LEAST query (the `greatest` discriminant is compared), nor an index
@@ -46141,8 +46144,7 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number): boolean {
         b.kind === "nullIf" &&
         a.coerceDecimal === b.coerceDecimal &&
         a.widenFloat === b.widenFloat &&
-        a.args.length === b.args.length &&
-        a.args.every((x, i) => rexprEqShifted(x, b.args[i]!, offset))
+        rexprArgsEqShifted(a.args, b.args, offset, indexKey)
       );
     case "greatestLeast":
       return (
@@ -46150,15 +46152,14 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number): boolean {
         a.greatest === b.greatest &&
         a.coerceDecimal === b.coerceDecimal &&
         (a.collation?.name ?? null) === (b.collation?.name ?? null) &&
-        a.args.length === b.args.length &&
-        a.args.every((x, i) => rexprEqShifted(x, b.args[i]!, offset))
+        rexprArgsEqShifted(a.args, b.args, offset, indexKey)
       );
     case "arith":
       return (
         b.kind === "arith" &&
         a.op === b.op &&
-        rexprEqShifted(a.lhs, b.lhs, offset) &&
-        rexprEqShifted(a.rhs, b.rhs, offset)
+        rexprEqShifted(a.lhs, b.lhs, offset, indexKey) &&
+        rexprEqShifted(a.rhs, b.rhs, offset, indexKey)
       );
     case "cast":
       return (
@@ -46171,19 +46172,21 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number): boolean {
         b.varcharLen === null &&
         a.temporal === null &&
         b.temporal === null &&
-        rexprEqShifted(a.operand, b.operand, offset)
+        rexprEqShifted(a.operand, b.operand, offset, indexKey)
       );
     case "neg":
-      return b.kind === "neg" && rexprEqShifted(a.operand, b.operand, offset);
+      return b.kind === "neg" && rexprEqShifted(a.operand, b.operand, offset, indexKey);
     case "not":
-      return b.kind === "not" && rexprEqShifted(a.operand, b.operand, offset);
+      return b.kind === "not" && rexprEqShifted(a.operand, b.operand, offset, indexKey);
     case "casing":
       // lower(x)/upper(x) (spec/design/collation.md §16) resolve to a dedicated "casing" node —
       // NOT "scalarFunc" — so an index on lower(email) (the headline expression-index shape)
       // matches ONLY if this arm is present. The fold is deterministic (the handle environment's casing
       // regime, identical at index-build and query-eval), so the match is sound: same direction
       // + a matching argument.
-      return b.kind === "casing" && a.upper === b.upper && rexprEqShifted(a.arg, b.arg, offset);
+      return (
+        b.kind === "casing" && a.upper === b.upper && rexprEqShifted(a.arg, b.arg, offset, indexKey)
+      );
     case "compare":
       // A comparison (status = 'active', amt > 0) is the canonical partial-index predicate shape
       // (indexes.md §9): same operator + same derived collation + structurally-equal operands. =/<>
@@ -46196,14 +46199,14 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number): boolean {
         (a.op === "eq" ||
           a.op === "ne" ||
           (a.collation?.name ?? null) === (b.collation?.name ?? null)) &&
-        rexprEqShifted(a.lhs, b.lhs, offset) &&
-        rexprEqShifted(a.rhs, b.rhs, offset)
+        rexprEqShifted(a.lhs, b.lhs, offset, indexKey) &&
+        rexprEqShifted(a.rhs, b.rhs, offset, indexKey)
       );
     case "and":
       return (
         b.kind === "and" &&
-        rexprEqShifted(a.lhs, b.lhs, offset) &&
-        rexprEqShifted(a.rhs, b.rhs, offset)
+        rexprEqShifted(a.lhs, b.lhs, offset, indexKey) &&
+        rexprEqShifted(a.rhs, b.rhs, offset, indexKey)
       );
     // An `inList` is its left-deep OR chain (cost.md §7f), so OR nodes and lists compare by their
     // left spines: the same disjuncts in the same order. For two `or` nodes this is the pairwise
@@ -46211,15 +46214,13 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number): boolean {
     case "or":
     case "inList": {
       if (b.kind !== "or" && b.kind !== "inList") return false;
-      const sa = orSpine(a);
-      const sb = orSpine(b);
-      return sa.length === sb.length && sa.every((x, i) => rexprEqShifted(x, sb[i]!, offset));
+      return rexprArgsEqShifted(orSpine(a, indexKey), orSpine(b, indexKey), offset, indexKey);
     }
     case "isNull":
       return (
         b.kind === "isNull" &&
         a.negated === b.negated &&
-        rexprEqShifted(a.operand, b.operand, offset)
+        rexprEqShifted(a.operand, b.operand, offset, indexKey)
       );
     default:
       return false;
@@ -46227,12 +46228,13 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number): boolean {
 }
 
 // orSpine is the disjuncts of an OR's left spine in order — an `inList`'s operands are its own
-// left-deep chain's — with the leftmost being no OR. A right operand stays whole.
-function orSpine(e: RExpr): RExpr[] {
+// left-deep chain's. Keep each nested registered OR whole so key matching checks its binding.
+function orSpine(e: RExpr, indexKey: boolean): RExpr[] {
   const rights: RExpr[] = [];
   let node = e;
   for (;;) {
     if (node.kind === "or") {
+      if (indexKey && node !== e && kregOf(node) !== undefined) break;
       rights.push(node.rhs);
       node = node.lhs;
     } else if (node.kind === "inList") {
