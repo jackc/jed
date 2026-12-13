@@ -230,6 +230,18 @@ module JedNative
             temporary = previous.select { |_, value| value.is_a?(Hash) && value[:temporary] }
             shared = @engine.instance_variable_get(name)
             copy = %i[@types @enums @domains].include?(name) ? (shared || {}).dup : shared.transform_values(&:dup)
+            if name == :@tables
+              # Another writer can publish a table whose name is already
+              # private here. Keep both roots and route main.t explicitly.
+              collisions = temporary.keys & copy.keys
+              if collisions.any? || previous.any? { |_, table| table[:shadowed_main] }
+                destination.instance_variable_set(:@native_domain_routes, nil)
+              end
+              collisions.each do |local|
+                slot = Domains.main_slot(local)
+                copy[slot] = copy.delete(local).merge(name: slot, local_name: local, shadowed_main: true)
+              end
+            end
             destination.instance_variable_set(name, copy.merge(temporary))
           end
           attachments = @engine.instance_variable_get(:@attachments).transform_values(&:dup)
@@ -283,6 +295,13 @@ module JedNative
         CATALOGS.each do |name|
           values = child.engine.instance_variable_get(name)
           values = values.reject { |_, value| value.is_a?(Hash) && value[:temporary] }
+          if name == :@tables
+            values = values.to_h do |key, table|
+              next [key, table] unless table[:shadowed_main]
+              local = table[:local_name]
+              [local, table.except(:shadowed_main).merge(name: local)]
+            end
+          end
           @engine.instance_variable_set(name, %i[@types @enums @domains].include?(name) ? values.dup : values.transform_values(&:dup))
         end
         STORAGE.each { |name| @engine.instance_variable_set(name, child.engine.instance_variable_get(name)) }

@@ -19,7 +19,8 @@ functions.each do |name, entries|
   values = entries.map { |entry| [entry.fetch('arg_families'), entry.fetch('volatility')] }
   lines << "      #{name.inspect} => #{values.inspect},"
 end
-lines.concat(["    }.freeze", "", "    ARGUMENTS = {"])
+sets = catalog.fetch('set_returning').map { |row| row.fetch('name') } | catalog.fetch('hand_resolved_set_returning')
+lines.concat(["    }.freeze", "", "    SET_RETURNING = #{sets.sort.inspect}.freeze", "", "    ARGUMENTS = {"])
 functions.each do |name, entries|
   named = entries.select { |entry| entry['arg_names'] }
   next if named.empty?

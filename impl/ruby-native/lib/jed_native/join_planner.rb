@@ -7,10 +7,43 @@ module JedNative
   module JoinPlanner
     JOIN_RANK = { index: 0, hash: 1, nested: 2 }.freeze
 
+    # A complete primary key proves uniqueness for a single base input.
+    # An already joined prefix can duplicate its component keys.
+    def hash_match_count(matches, keys, outer, inner, left_rows, right_rows)
+      [outer, inner].each_with_index do |source, side|
+        next unless source && source[:kind] == :table && !@ctes.key?(source[:name])
+        pk = @tables.dig(source[:name], :native_primary_metadata, :columns)
+        next if !pk || pk.empty? || !(pk - keys.map { |key| key[side] }).empty?
+        matches = [matches, side.zero? ? right_rows : left_rows].min
+      end
+      matches
+    end
+
+    # Cost only matched bucket entries before adding preserved outer rows.
+    # At a fixed edge the staged probe competes with ordinary scans without
+    # introducing another join order (estimator.md §10.1).
+    def fixed_join_choice(outer, inner, left, right, scan_cost, on, keys, index, matches)
+      work = expression_work(on)
+      alternatives = []
+      if keys
+        bytes = keys.sum { |_, _, type| FileFormat::STORAGE_WIDTH.fetch(type, 1) }
+        checks = hash_match_count(matches, keys, outer, inner, left, right)
+        cost = scan_cost + (left + right) * bytes + checks * (bytes + 4 * keys.size + work)
+        alternatives << [cost, :hash, checks]
+      end
+      alternatives << [scan_cost + left * right * work, :nested, matches] if !keys || index
+      if index
+        scan = index[:access]
+        cost = scan[:scan_cost] + scan[:scan_rows] * expression_work(index[:filter]) + scan[:output_rows] * work
+        alternatives << [left * cost, :index, left * scan[:output_rows]]
+      end
+      alternatives.min_by { |cost, algorithm, _| [[cost, QueryPlans::MAX_ESTIMATE].min, JOIN_RANK.fetch(algorithm)] }
+    end
+
     def materialize_from(sources, joins, predicate = nil)
       plan = @explain_runtime_plans && @explain_join_plans&.[](@native_scan_statement&.object_id)
-      return super unless plan || two_base_join?(sources, joins)
-      plan ||= two_base_join_plan(sources.first, joins.first, predicate, @native_scan_statement)
+      plan ||= base_join_plan(sources, joins, predicate, @native_scan_statement)
+      return super unless plan
       left = source_relation(plan[:outer])
       inner = plan[:inner].merge(native_join_algorithm: plan[:algorithm], native_index_plan: plan[:index])
       if plan[:ordered]
@@ -30,8 +63,17 @@ module JedNative
       [result, plan[:ordered] ? nil : predicate]
     end
 
+    def base_join_plan(sources, joins, predicate, statement)
+      return unless two_base_join?(sources, joins)
+      if %i[inner cross].include?(joins.first[:kind])
+        two_base_join_plan(sources.first, joins.first, predicate, statement)
+      else
+        fixed_join_plan(sources.first, joins.first, predicate)
+      end
+    end
+
     def two_base_join?(sources, joins)
-      return false unless sources.length == 1 && joins.length == 1 && %i[inner cross].include?(joins.first[:kind])
+      return false unless sources.length == 1 && joins.length == 1
       return false if joins.first[:using] || joins.first[:natural]
       [sources.first, joins.first[:relation]].all? do |source|
         source && source[:kind] == :table && !source[:lateral] && @tables.key?(source[:name]) && !@ctes.key?(source[:name])
@@ -82,9 +124,13 @@ module JedNative
         candidates << base.merge(algorithm: :nested, cost: nested)
         if (keys = hash_join_keys(gate, scopes[outer_index].length, costed: true))
           bytes = keys.sum { |_, _, type| FileFormat::STORAGE_WIDTH.fetch(type, 1) }
-          matches = estimate_join_rows(visited, on, scope, sources)
-          cost = common + (inner_rows + starts) * bytes + matches * (bytes + 4 * keys.length + expression_work(on))
-          candidates << base.merge(algorithm: :hash, cost: cost, keys: keys)
+          matches = hash_match_count(estimate_join_rows(visited, on, scope, sources), keys, outer, inner, starts, inner_rows)
+          total = hash_match_count(joined_rows, keys, outer, inner, outer_rows, inner_rows)
+          output = estimate_join_rows(total, filter, scope, sources)
+          delivered = ordered ? [output, target].min : output
+          cost = scans.sum { |scan| scan[:pipeline_cost] } + total * residual_work + delivered +
+            (inner_rows + starts) * bytes + matches * (bytes + 4 * keys.length + expression_work(on))
+          candidates << base.merge(algorithm: :hash, cost: cost, keys: keys, join_rows: matches, rows: output, output_count: delivered)
         end
         metadata = Relation.new(columns: scopes[outer_index], rows: [])
         (join_index_plan(metadata, base[:inner], edge[:kind], edge[:on], nil, choose: false, all: true) || []).each do |index|
@@ -95,7 +141,8 @@ module JedNative
           # The access estimate already accounts for the sibling join bound.
           # ON still runs for every candidate, without a second selectivity fold.
           inl_joined = inl_pairs
-          inl_output = estimate_predicate(inl_joined, inl_where)
+          logical = scans[outer_index][:logical_rows] * scans[inner_index][:logical_rows]
+          inl_output = [inl_joined, estimate_predicate(logical, inl_where)].min
           inl_starts = if ordered && target.zero?
             0
           elsif ordered && inl_output > target

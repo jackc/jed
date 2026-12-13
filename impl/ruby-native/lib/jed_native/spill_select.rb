@@ -60,8 +60,8 @@ module JedNative
         return spill_stream_aggregate(sources.first, expressions, columns, aggregates, predicate, contradiction, offset, limit)
       end
       physical_plan = @explain_runtime_plans && @explain_join_plans&.[](statement.object_id)
-      if physical_plan || two_base_join?(sources, joins)
-        physical_plan ||= two_base_join_plan(sources.first, joins.first, where, statement)
+      physical_plan ||= base_join_plan(sources, joins, where, statement)
+      if physical_plan
         sources = [physical_plan[:outer]]
         inner = physical_plan[:inner].merge(native_join_algorithm: physical_plan[:algorithm], native_index_plan: physical_plan[:index])
         joins = [joins.first.merge(relation: inner)]
@@ -364,8 +364,8 @@ module JedNative
       return false if joins.empty?
       from = statement[:from] || []
       rewritten = rewrite_join_inputs(from, joins, statement[:where]) || [from, joins, statement[:where]]
-      if two_base_join?(rewritten[0], rewritten[1])
-        return two_base_join_plan(rewritten[0].first, rewritten[1].first, rewritten[2], statement)[:algorithm] == :hash
+      if (plan = base_join_plan(*rewritten, statement))
+        return plan[:algorithm] == :hash
       end
       return false unless from.length == 1 && joins.length == 1
       left = spill_source_columns(from.first)
@@ -637,7 +637,7 @@ module JedNative
             charge
             if aggregate.extra[:within_group]
               values = aggregate.extra[:aggregate_order].map { |argument, _| evaluate(argument, row) }
-              next if !AggregateExecution::HYPOTHETICAL.include?(aggregate.value) && values.first.nil?
+              next if !aggregate.extra[:host_aggregate] && !AggregateExecution::HYPOTHETICAL.include?(aggregate.value) && values.first.nil?
               values[0] = values[0].to_f if aggregate.value == 'percentile_cont' && !values[0].is_a?(IntervalValue)
               charge_sort_keys(values)
               collections.push(state[0] * aggregates.length + index, values)
@@ -667,8 +667,13 @@ module JedNative
           values.concat(aggregates.each_with_index.map do |aggregate, index|
             if aggregate.extra[:within_group]
               aggregate = aggregate.dup
-              aggregate.args = aggregate.args.map do |argument|
+              direct = (aggregate.extra[:direct_args] || aggregate.args).map do |argument|
                 Expression.new(kind: :literal, type: argument.type, value: evaluate(spill_rewrite(argument, keys, []), values))
+              end
+              if aggregate.extra[:host_aggregate]
+                aggregate.extra = aggregate.extra.merge(direct_args: direct)
+              else
+                aggregate.args = direct
               end
             end
             spill_finalize(aggregate, state[index + 1], collections, state[0] * aggregates.length + index)

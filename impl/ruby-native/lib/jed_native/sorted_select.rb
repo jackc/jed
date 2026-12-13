@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative 'gist_nearest'
+
 module JedNative
   # A single-relation sort owns source rows. An ordinary LIMIT keeps a max
   # heap; collated ordering selects survivors before decorating retained rows.
@@ -15,21 +17,7 @@ module JedNative
       access = scan_access_plan(stored, predicate, statement)
       return super unless access[:order] == :blocking
       orders = statement[:order_by]
-      keys = orders.map do |order|
-        node = order[:expr]
-        if node[:kind] == :literal && node[:value].is_a?(Integer)
-          raise Error.new('42P10', 'ORDER BY position out of range') unless node[:value].between?(1, expressions.length)
-          expressions[node[:value] - 1]
-        elsif node[:kind] == :column && !node[:table] && (index = columns.index { |column| column[:name] == node[:name] })
-          matches = columns.each_index.select { |ordinal| columns[ordinal][:name] == node[:name] }
-          if matches.map { |ordinal| projections[ordinal][:expr] }.uniq.length > 1
-            raise Error.new('42702', 'ORDER BY name is ambiguous')
-          end
-          expressions[index]
-        else
-          fold_constants(compile(node, scope))
-        end
-      end
+      keys = sorted_order_keys(orders, expressions, columns, projections, scope)
       keys.each { |expression| ensure_comparable_type(expression.type) }
       kernels = native_compiled_kernels(resolved, predicate, expressions, keys, orders: orders)
       predicate_kernel, projection_kernel, key_kernel = kernels&.predicate, kernels&.projection, kernels&.keys
@@ -42,6 +30,8 @@ module JedNative
       previous = [@native_stream_scan, @native_scan_columns]
       @native_stream_scan = true
       @native_scan_columns = scan_column_inventory(statement)
+      nearest = gist_nearest_path(stored, access, orders, keys, predicate, limit, offset)
+      return gist_nearest_select(stored, nearest, resolved, limit, offset) if nearest
       scan_start = @cost if @explain_profile_frames
       input = execute_scan_access(stored, predicate, access)
       unless input
@@ -170,6 +160,24 @@ module JedNative
     end
 
     private
+
+    def sorted_order_keys(orders, expressions, columns, projections, scope)
+      orders.map do |order|
+        node = order[:expr]
+        if node[:kind] == :literal && node[:value].is_a?(Integer)
+          raise Error.new('42P10', 'ORDER BY position out of range') unless node[:value].between?(1, expressions.length)
+          expressions[node[:value] - 1]
+        elsif node[:kind] == :column && !node[:table] && (index = columns.index { |column| column[:name] == node[:name] })
+          matches = columns.each_index.select { |ordinal| columns[ordinal][:name] == node[:name] }
+          if matches.map { |ordinal| projections[ordinal][:expr] }.uniq.length > 1
+            raise Error.new('42702', 'ORDER BY name is ambiguous')
+          end
+          expressions[index]
+        else
+          fold_constants(compile(node, scope))
+        end
+      end
+    end
 
     def sorted_select_shape?(statement)
       return false unless statement[:kind] == :select && !(statement[:order_by] || []).empty?

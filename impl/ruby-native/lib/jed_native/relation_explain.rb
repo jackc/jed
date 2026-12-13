@@ -65,7 +65,7 @@ module JedNative
           ensure
             @outer = previous
           end
-          node = plan_relation_join(node, right, source, edge, prefix, current, statement)
+          node = plan_relation_join(node, right, source, edge, prefix, current, statement, sources.first)
           prefix += current
         end
       end
@@ -165,7 +165,7 @@ module JedNative
 
     private
 
-    def plan_relation_join(left, right, source, edge, prefix, columns, statement)
+    def plan_relation_join(left, right, source, edge, prefix, columns, statement, outer = nil)
       scope = prefix + columns
       on = edge[:on] && plan_filter(edge[:on], scope)
       original = source[:native_original_on] || edge[:on]
@@ -173,28 +173,24 @@ module JedNative
       kind = edge[:kind]
       lateral = lateral_source_dependency?(source, prefix)
       index = !lateral && join_index_plan(Relation.new(columns: prefix, rows: []), source, kind, edge[:on], edge[:using], choose: false)
-      keys = !index && !lateral && %i[inner left left_outer].include?(kind) && hash_join_keys(gate, prefix.length)
+      keys = !lateral && %i[inner left left_outer].include?(kind) && hash_join_keys(gate, prefix.length, costed: !!index)
       left_rows, right_rows = left.rows, right.rows
+      outer = nil unless statement[:from].length == 1 && left.equal?(outer&.dig(:native_scan_profile))
+      matches = estimate_predicate(left_rows * right_rows, on)
+      work, algorithm, rows = fixed_join_choice(outer, source, left_rows, right_rows, right.cost, on, keys, index, matches)
+      keys = nil unless algorithm == :hash
+      index = nil unless algorithm == :index
       if index
         right = plan_scan(index[:stored], index[:predicate], statement, index[:access])
         right.detail = 'Index-nested-loop ' + right.detail.gsub(/outer\([^)]*\)/, 'join')
-      end
-      if index || lateral
         scale_relation_plan(right, left_rows)
-        pairs = right.rows
-      else
-        pairs = left_rows * right_rows
+      elsif lateral
+        scale_relation_plan(right, left_rows)
+        work = right.cost + right.rows * expression_work(on)
       end
-      rows = index ? pairs : estimate_predicate(pairs, on)
       rows = [rows, left_rows].max if %i[left left_outer full full_outer].include?(kind)
       rows = [rows, right_rows].max if %i[right right_outer full full_outer].include?(kind)
-      cost = left.cost + right.cost
-      if keys
-        bytes = keys.sum { |_, _, type| FileFormat::STORAGE_WIDTH.fetch(type, 1) }
-        cost += (left_rows + right_rows) * bytes + rows * (bytes + keys.length * 4 + expression_work(on))
-      else
-        cost += pairs * expression_work(on)
-      end
+      cost = left.cost + work
       detail = kind.to_s.sub('_outer', '')
       detail += "; keys=#{keys.length}" if keys
       detail += @explain_options[:verbose] ? "; on=#{plan_expression(on)}" : "; on:conjuncts=#{conjunctions(on).length}" if on

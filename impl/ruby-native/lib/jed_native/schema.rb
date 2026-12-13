@@ -231,6 +231,12 @@ module JedNative
               retype = true
               expr = action[:using] ? compile(action[:using], table_columns(t)) : nil
               old_type = column[:type]
+              # A literal time default has already been rounded at the old
+              # precision. ALTER converts that stored value just like a row.
+              if old_type == 'time' && column[:type_mod] && column.dig(:default, :kind) == :literal && column[:default][:value]
+                value = explicit_modifier(cast_value(column[:default][:value], old_type), old_type, column[:type_mod])
+                column[:default] = column[:default].merge(value: value.to_s)
+              end
               column[:type] = Types.normalize(action[:type])
               column[:type_mod] = action[:type_mod]
               if action.key?(:domain)

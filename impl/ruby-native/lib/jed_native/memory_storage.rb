@@ -53,14 +53,14 @@ module JedNative
       @pages.merge!(plan.pages.pages)
       @page_count, @free = plan.pages.page_count, plan.allocator.remaining
       @root = plan.root
-      @live_pages, @last_written = plan.live_pages, plan.pages.pages.keys
+      @live_pages, @last_written = plan.all_live_pages, plan.pages.pages.keys
       @page_ids, @overflow_ids = plan.adopt, plan.overflow_ids
       @catalog = { tree: plan.catalog_tree, entries: plan.catalog_entries }
       @state = state
       @version += 1
       unlisted = @page_count - @free.length
       if reuse_allowed? && unlisted > FreeListPlan::COMPACT_MIN_PAGES && unlisted > FreeListPlan::COMPACT_GROWTH * @live_at_compaction
-        reached = @live_pages | @last_written.to_set
+        reached = @live_pages.to_set | @last_written.to_set
         @free = (2...@page_count).reject { |page| reached.include?(page) }
         @live_at_compaction = reached.length
       end

@@ -76,6 +76,10 @@ module JedNative
       return arg_types.reduce('unknown') { |a, b| Types.promote(a, b) } if %w[coalesce greatest least].include?(name)
       first
     end
+    def series_type(types)
+      return 'decimal' if types.include?('decimal')
+      types.select { |type| Types::INTEGER_BITS.key?(type) }.max_by { |type| Types::INTEGER_BITS[type] } || 'i64'
+    end
     def family(type)
       type = Types.base(type)
       return 'integer' if Types::INTEGER_BITS.key?(type)

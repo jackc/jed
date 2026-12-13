@@ -30,7 +30,11 @@ class NativeCorpus
             raise 'writer did not block' unless db.writer_held?
             waiting << name
           else
-            handles[name] = mode == 'read' ? db.read_session : db.write_session
+            handles[name] = case mode
+            when 'read' then db.read_session
+            when 'autocommit' then db.session
+            else db.write_session
+            end
           end
         when 'commit', 'rollback', 'close'
           handle = handles.fetch(words[1])

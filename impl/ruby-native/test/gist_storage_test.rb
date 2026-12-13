@@ -5,7 +5,7 @@ require_relative '../lib/jed_native'
 
 module RubyGistStorageTest
   module NoPublicationDecode
-    def read_gist_tree(...)
+    def decode_gist_node(...)
       raise 'publication decoded its own GiST tree' if Thread.current[:jed_gist_publication_test]
       super
     end

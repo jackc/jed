@@ -6,7 +6,7 @@ module JedNative
   module OrderedIndexes
     def scan_access_plan(stored, predicate, statement = nil)
       selected = super
-      return selected unless statement && statement[:limit] && !statement[:distinct_on] && !(statement[:order_by] || []).empty? && streaming_select_shape?(statement)
+      return selected unless statement && statement[:limit] && streaming_select_shape?(statement) && !stream_order_by(statement).to_a.empty?
       return selected unless stored[:collation_skew].to_a.empty?
       candidates = [selected]
       terms = predicate ? conjunctions(predicate) : []

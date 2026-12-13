@@ -268,7 +268,8 @@ module JedNative
         if @query_memory
           [partition_exprs, order_exprs].zip([key, order]).each do |exprs, values|
             exprs.each_with_index do |expr, i|
-              next if expr.kind == :column
+              # A COLLATE label on a slot reuses that slot's value.
+              next if expr.kind == :column || expr.kind == :collate && expr.args.first.kind == :column
               query_memory_add(@query_memory_window_partition_owner, LogicalMemory.value_bytes(values[i], expr.type))
             end
           end

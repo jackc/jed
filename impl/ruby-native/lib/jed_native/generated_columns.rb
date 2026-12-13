@@ -6,10 +6,7 @@ module JedNative
   # computed after the base row is built and before NOT NULL and CHECK, and an
   # UPDATE recomputes it exactly when a column it references is a SET target.
   module GeneratedColumns
-    SET_RETURNING = %w[generate_series unnest regexp_matches regexp_split_to_table json_array_elements
-                       jsonb_array_elements json_array_elements_text jsonb_array_elements_text json_each
-                       jsonb_each json_each_text jsonb_each_text json_object_keys jsonb_object_keys
-                       jsonb_path_query json_populate_recordset jsonb_populate_recordset].freeze
+    SET_RETURNING = FunctionCatalog::SET_RETURNING
     FIXED_ZONE = /\A(?:utc|gmt|z|[+-]\d{1,2}(?::?\d{2})?)\z/i
     FK_UPDATE_WRITES = %i[cascade set_null set_default].freeze
     FK_DELETE_WRITES = %i[set_null set_default].freeze

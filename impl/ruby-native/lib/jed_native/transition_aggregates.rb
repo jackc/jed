@@ -205,7 +205,10 @@ module JedNative
     def host_fold_aggregate(expression, group)
       agg = expression.extra[:host_aggregate]
       return super unless agg.is_a?(TransitionAggregate)
-      rows = aggregate_inputs(expression, group)
+      fold_transition_rows(expression, group, agg, aggregate_inputs(expression, group))
+    end
+
+    def fold_transition_rows(expression, group, agg, rows)
       state = agg.initial
       started = !state.nil?
       rows.each do |values|

@@ -25,6 +25,7 @@ module JedNative
   # Encoding is a preparation step: neither the file nor a node's committed page
   # identity changes until every page and manifest has been validated and synced.
   class CommitPlan
+    attr_reader :previous_live_pages, :new_gist_pages, :retained_gist
     attr_reader :pages, :root, :live, :allocator, :assignments, :live_pages, :overflow_ids, :table_catalog, :remap,
                 :catalog_tree, :catalog_entries, :catalog_grew
 
@@ -43,6 +44,9 @@ module JedNative
       @page_ids, @next_page_ids = page_ids, {}.compare_by_identity
       @old_overflow_ids, @overflow_ids = overflow_ids, {}.compare_by_identity
       @live_pages = Set.new
+      @new_gist_pages = Set.new
+      @retained_gist = {}
+      @disk = !previous.nil?
       @capacity = codec.payload_capacity(page_size)
       @body, @assignments, @live = {}, [], 0
       catalog ||= previous && previous[:catalog_tree] ? { tree: previous[:catalog_tree], entries: previous[:catalog_entries] } : nil
@@ -85,6 +89,12 @@ module JedNative
       @catalog_tree = edit_catalog(catalog, records, force_page)
       plan_catalog(catalog && catalog[:tree]) if previous
       @root = write_tree(@catalog_tree)
+      if previous && !@retained_gist.empty?
+        @previous_live_pages = previous.fetch(:live_pages).except_gist(@retained_gist)
+        shared = previous[:meta].fetch(:live) - @previous_live_pages.size
+        raise Error.new('XX001', 'invalid GiST live count') if shared < @retained_gist.size
+        @live += shared
+      end
       @pages = PageBuffer.new(page_size, @allocator.high_water, compact: true)
       @body.each { |page, descriptor| @codec.write_descriptor(@pages, @page_size, page, descriptor) }
       @remap = (codec.remap || {}).select { |(parent, _), (page, _)| @live_pages.include?(parent) && @live_pages.include?(page) } unless @fold
@@ -102,26 +112,10 @@ module JedNative
       @next_page_ids
     end
 
-    # Publication reuses the already validated bounds and leaf entries. Only
-    # routing nodes need their newly assigned physical page identity; decoding
-    # all freshly encoded pages would duplicate the entire index inventory.
-    def published_gist(node, operations)
-      count = height = 0
-      visit = lambda do |current, depth|
-        next nil unless current
-        count += 1
-        height = [height, depth].max
-        page = @next_page_ids[current] || @page_ids[current] || current[:page]
-        raise Error.new('XX001', 'GiST node has no committed page') unless page
-        if current[:leaf]
-          current[:page] == page ? current : current.merge(page: page)
-        else
-          children = current[:children].map { |bound, child| [bound, visit.call(child, depth + 1)] }
-          current.merge(page: page, children: children)
-        end
-      end
-      tree = visit.call(node, 1)
-      { tree: tree, node_count: count, height: height, opclasses: operations }
+    # Full free-list rebuilds also need the pages below retained roots.
+    def all_live_pages
+      return @live_pages if @retained_gist.empty?
+      DeferredLivePages.new(@live_pages, [], @retained_gist.values)
     end
 
     private
@@ -372,7 +366,11 @@ module JedNative
     def write_gist(node, operations)
       return 0 unless node
       if (page = @page_ids[node] || node[:page])
-        @live += remember_tree(node, gist: true)
+        if @disk
+          retain_gist(page, node)
+        else
+          @live += remember_tree(node, gist: true)
+        end
         return page
       end
       payload = +''.b
@@ -395,13 +393,23 @@ module JedNative
       @assignments << [node, page]
       @next_page_ids[node] = page
       @live_pages.add(page)
+      @new_gist_pages.add(page)
       @codec.page_out(@body, @page_size, page, kind, count, payload)
       @live += 1
       page
     end
 
+    def retain_gist(page, node)
+      raise Error.new('XX001', 'GiST indexes share a page') if @retained_gist.key?(page)
+      @retained_gist[page] = node
+    end
+
     def remember_tree(node, gist: false)
       page = @page_ids[node] || node[:page]
+      if gist && node.is_a?(PagedGistNode)
+        retain_gist(page, node)
+        return 0
+      end
       @next_page_ids[node] = page if page
       @live_pages.add(page) if page
       children = gist ? (node[:leaf] ? [] : node[:children].map(&:last)) : node[:children]

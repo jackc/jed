@@ -260,6 +260,18 @@ module JedNative
       raise Error.new('42804', 'WHERE requires boolean') if predicate && !%w[boolean unknown].include?(predicate.type)
       node = stored ? plan_scan(stored, predicate, statement) : plan_node('Result', '-', 1, 0, [], :scan)
       streaming_order = node.access ? node.access[:order] : :blocking
+      distinct_groups = node.access && node.access[:distinct_groups]
+      if streaming_order == :blocking && stored && statement[:limit] && stored[:native_auxiliary_indexes]&.any? && sorted_select_shape?(statement)
+        orders = statement[:order_by]
+        limit = plan_constant(plan_compile(statement[:limit], []))
+        offset = statement[:offset] ? plan_constant(plan_compile(statement[:offset], [])) : 0
+        output_columns = projections.map { |item| { name: item[:alias] || expression_name(item[:expr]) } }
+        keys = sorted_order_keys(orders, outputs, output_columns, projections, columns)
+        if (nearest = gist_nearest_path(stored, node.access, orders, keys, predicate, limit, offset))
+          streaming_order = :nearest
+          estimate_gist_nearest(node, nearest, stored, predicate, limit + offset)
+        end
+      end
       if %i[forward reverse].include?(streaming_order)
         node.detail += if %i[secondary secondary_interval].include?(node.access[:kind])
           "; ordered: index order: #{node.access[:name]}"
@@ -299,16 +311,16 @@ module JedNative
       distinct_on = statement[:distinct_on] && plan_distinct_on_keys(statement, projections, outputs, columns)
       node = plan_node('Distinct', '-', estimate_distinct_rows(node.rows, outputs), node.cost, [node], :distinct) if statement[:distinct] && !distinct_on
       orders = statement[:order_by] || []
-      unless (orders.empty? && !distinct_on) || %i[forward reverse].include?(streaming_order)
+      unless (orders.empty? && !distinct_on) || %i[forward reverse nearest].include?(streaming_order)
         order_work = orders.sum do |order|
           expression = order[:expr]
           projection = expression[:kind] == :literal && expression[:value].is_a?(Integer) || expression[:kind] == :column && !expression[:table] && projections.any? { |item| (item[:alias] || expression_name(item[:expr])) == expression[:name] }
-          projection ? 0 : expression_work(plan_compile(expression, columns))
+          projection ? 0 : expression_work(fold_constants(plan_compile(expression, columns)))
         end
         order_work += distinct_on[:work] if distinct_on
         node = plan_node('Sort', "keys=#{orders.length + (distinct_on ? distinct_on[:appended] : 0)}", node.rows, node.cost + order_work * node.rows, [node], :sort)
       end
-      node = plan_node('Distinct', "on=#{distinct_on[:keys].length}", estimate_distinct_rows(node.rows, distinct_on[:keys]), node.cost, [node], :distinct) if distinct_on
+      node = plan_node('Distinct', "on=#{distinct_on[:keys].length}", distinct_groups || estimate_distinct_rows(node.rows, distinct_on[:keys]), node.cost, [node], :distinct) if distinct_on
       if statement[:limit] || statement[:offset]
         limit = statement[:limit] && plan_constant(plan_compile(statement[:limit], []))
         offset = statement[:offset] ? plan_constant(plan_compile(statement[:offset], [])) : 0

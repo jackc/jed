@@ -13,6 +13,7 @@ module JedNative
     ORDERED = %w[mode percentile_cont percentile_disc].freeze
     HYPOTHETICAL = %w[rank dense_rank percent_rank cume_dist].freeze
     MOMENTS = %w[var_pop var_samp variance stddev_pop stddev_samp stddev].freeze
+    OVERLOADED_UNARY = (%w[sum avg bit_and bit_or bit_xor array_agg] + MOMENTS).freeze
     PAIRS = %w[covar_pop covar_samp corr regr_count regr_avgx regr_avgy regr_sxx regr_syy regr_sxy regr_slope regr_intercept regr_r2].freeze
     NUMERIC = %w[i16 i32 i64 decimal f32 f64 unknown null].freeze
 
@@ -337,7 +338,7 @@ module JedNative
       return super unless is_aggregate && !HYPOTHETICAL.include?(name)
       args = node[:args] || []
       raise Error.new('42803', 'aggregate FILTER cannot contain aggregate functions') if local_aggregate?(node[:filter])
-      if args.length == 1 && (%w[sum avg bit_and bit_or bit_xor array_agg] + MOMENTS).include?(name) &&
+      if args.length == 1 && OVERLOADED_UNARY.include?(name) &&
          (args.first[:kind] == :param || args.first[:kind] == :literal && args.first[:value].nil?)
         raise Error.new('42725', "function #{name}(unknown) is not unique")
       end

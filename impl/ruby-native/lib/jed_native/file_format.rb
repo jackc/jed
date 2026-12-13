@@ -2101,7 +2101,7 @@ module JedNative
       raise Error.new('XX001', 'missing GiST entry') if node.equal?(root)
       while node && !node[:leaf] && node[:children].size == 1
         node = node[:children].first[1]
-        visit.call(node) { nil }
+        visit.call(node, :promotion) { nil }
       end
       node
     end
@@ -4848,6 +4848,7 @@ module JedNative
       types, sequences, collations, views = decoded.values_at(:types, :sequences, :collations, :views)
       statistics, statistics_expected = decoded.values_at(:statistics, :expected)
       tables = []
+      gist_roots = Set.new
       decoded[:tables].each do |entry|
         entry[:columns] = leaf_columns(entry[:columns], entry[:pk])
         entry[:columns].each { |c| c[:tree_fixed_key] = tree_fixed_key?(entry) }
@@ -4856,7 +4857,7 @@ module JedNative
           entry[:indexes].each do |index|
             if index[:kind] == 'gist'
               operations = gist_opclasses_for(entry, index)
-              index[:gist_profile] = read_gist_tree(image, ps, index[:root_page], operations)
+              index[:gist_profile] = PagedGistNode.profile(pool, index[:root_page], operations)
             else
               index_rows = PagedRows.new(pool, index[:root_page], [], nil)
               index[:tree_profile] = index_rows.profile
@@ -4871,6 +4872,7 @@ module JedNative
         raise "persisted row_count does not match decoded rows" unless entry[:row_count] == rows.length
         entry[:indexes].each do |ix|
           if ix[:kind] == "gist"
+            raise "GiST indexes share a root" unless ix[:root_page].zero? || gist_roots.add?(ix[:root_page])
             read_gist_keys(image, ps, ix[:root_page])
           else
             ix[:tree_profile] = {}
@@ -5058,7 +5060,6 @@ module JedNative
         raise "table definitions and table state entries do not pair"
       end
 
-      gist_roots = Set.new
       tables.each do |t|
         st = states.fetch(t[:name].b)
         (root, row_count), pos = read_state_head(st, 0)
@@ -5066,9 +5067,6 @@ module JedNative
           rb, pos = take(st, pos, 4)
           ix[:root_page] = rb.unpack1("N")
           pos = read_pointer_tag(st, pos, ix[:root_page])
-          if ix[:kind] == "gist" && !ix[:root_page].zero? && !gist_roots.add?(ix[:root_page])
-            raise "GiST indexes share a root"
-          end
         end
         raise "a table state entry has the wrong length" unless pos == st.bytesize
 

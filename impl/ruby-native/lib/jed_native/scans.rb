@@ -146,6 +146,13 @@ module JedNative
           value = normalize_scan_bound(key.type, value)
           return [] if value == :unmatchable
           return [] if scan_term_bound(key.type, '=', value) == :empty
+          # Multiple point bounds (including a LATERAL parameter and a
+          # pushed constant) must agree before the descent is charged.
+          comparisons.each do |other_op, other|
+            next unless other_op == '=' && !other.equal?(source)
+            candidate = normalize_scan_bound(key.type, evaluate(other, []))
+            return [] if candidate.nil? || candidate == :unmatchable || !Types.compare(value, candidate).zero?
+          end
           if (bits = Types::INTEGER_BITS[key.type]) && !value.between?(-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
             return []
           end

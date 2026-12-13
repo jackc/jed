@@ -311,7 +311,8 @@ module JedNative
         row.each_with_index.map { |value, index| storage_value(columns[index][:type], value) }
         end
       end
-      result = { name: table[:name], columns: columns, rows: rows, pk_order: pk_order,
+      table_name = table[:shadowed_main] ? table[:local_name] : table[:name]
+      result = { name: table_name, columns: columns, rows: rows, pk_order: pk_order,
                  checks: checks.sort_by { |check| check[:name].b }, indexes: indexes.sort_by { |index| index[:name].b },
                  fks: fks.sort_by { |fk| fk[:name].b }, exclusions: exclusions.sort_by { |exclusion| exclusion[:name].b } }
       result[:physical_tree] = table[:native_primary_tree] if table.key?(:native_primary_tree)

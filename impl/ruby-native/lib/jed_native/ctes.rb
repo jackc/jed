@@ -103,17 +103,15 @@ module JedNative
           next
         end
         references = cte_reference_count(primary, cte[:name])
-        read_from_mutation = %i[insert update delete merge].include?(primary[:kind]) && references.positive?
         items.drop(ordinal + 1).each do |later|
-          count = cte_reference_count(later[:query], cte[:name])
-          references += count
-          read_from_mutation ||= %i[insert update delete merge].include?(later[:query][:kind]) && count.positive?
+          references += cte_reference_count(later[:query], cte[:name])
         end
         modifying = %i[insert update delete merge].include?(body[:kind])
         if modifying && !body[:returning] && references.positive?
           raise Error.new('0A000', 'data-modifying CTE has no RETURNING clause')
         end
-        columns = query_metadata(body, @outer.flat_map(&:first))[:columns]
+        metadata = query_metadata(body, @outer.flat_map(&:first))
+        columns = metadata[:columns]
         if cte[:columns] && cte[:columns].length > columns.length
           raise Error.new('42P10', 'too many CTE column names')
         end
@@ -132,7 +130,7 @@ module JedNative
           explain_cte_definition(cte[:name], definition_start) if respond_to?(:explain_cte_definition)
         else
           @ctes[cte[:name]] = CTEBinding.new(columns: columns, query: body, ctes: declaration, outer: @outer.dup,
-                                           native_body_pushable: references == 1 && !read_from_mutation && !@cte_mutation)
+                                           native_body_pushable: references == 1 && !metadata[:correlated])
         end
       end
     end
@@ -278,6 +276,9 @@ module JedNative
         end
         return recursion_walk_query(walk, query.reject { |key, _| %i[with recursive].include?(key) }, context, inner)
       end
+      # These clauses can contain sublinks on SELECT and set-operation
+      # nodes. Validate them before entering the recursive work loop.
+      %i[order_by distinct_on windows limit offset].each { |key| recursion_walk_expr(walk, query[key]) }
       if SET_OPERATION_KINDS.include?(query[:kind])
         left, right =
           if context == :ok && query[:op] == 'intersect' && query[:all] then %i[intersect intersect]

@@ -214,7 +214,7 @@ module JedNative
 
         slot = (@durability_floor_slot || @meta[:slot] || (@meta[:txid] & 1)) ^ 1
         pending = @durability_pending
-        old_live = @snapshot.fetch(:live_pages).to_set
+        old_live = plan.previous_live_pages || @snapshot.fetch(:live_pages).to_set
         retired = old_live - plan.live_pages
         unless @snapshot[:foreign_commit]
           retired.merge(@meta[:manifest_pages] || [])
@@ -223,7 +223,7 @@ module JedNative
           # Those pages are leaks recovered by the shared backstop threshold. The catalog tree (v56)
           # is one more B-tree in the orphan walk, so its replaced nodes are listed.
           visit_gist = lambda do |node|
-            next unless node
+            next if !node || plan.retained_gist.key?(node[:page])
             retired.delete(node[:page])
             node[:children].each { |_, child| visit_gist.call(child) } unless node[:leaf]
           end
@@ -411,9 +411,6 @@ module JedNative
       pool = LeafPool.new(reader, image, @page_size, image.cache_pages)
       previous = @snapshot.fetch(:tables, []).to_h { |table| [table[:name], table] }
       physical = snapshot.fetch(:tables, []).to_h { |table| [table[:name], table[:physical_tree]] }
-      gist_trees = snapshot.fetch(:tables, []).to_h do |table|
-        [table[:name], table.fetch(:indexes, []).select { |index| index.key?(:physical_gist) }.to_h { |index| [index[:name], index[:physical_gist]] }]
-      end
       tables = plan.table_catalog.map do |entry|
         old = previous[entry[:name]]
         rows = if old && old[:root_data_page] == entry[:root_data_page] && old[:columns] == entry[:columns] && old[:rows].is_a?(PagedRows) && old[:rows].tree.equal?(physical[entry[:name]])
@@ -432,22 +429,18 @@ module JedNative
                end
         entry[:indexes].each do |index|
           prior = old && old[:indexes].find { |item| item[:name] == index[:name] && item[:root_page] == index[:root_page] }
-          if prior && (prior[:tree_profile] || prior[:gist_profile]) && plan.remap == (@meta[:remap] || {})
-            index[:tree_profile], index[:gist_profile] = prior.values_at(:tree_profile, :gist_profile)
-          elsif index[:kind] == 'gist'
+          if index[:kind] == 'gist'
             operations = reader.gist_opclasses_for(entry, index)
-            index[:gist_profile] = if gist_trees[entry[:name]].key?(index[:name])
-              plan.published_gist(gist_trees[entry[:name]][index[:name]], operations)
-            else
-              reader.read_gist_tree(image, @page_size, index[:root_page], operations)
-            end
+            index[:gist_profile] = PagedGistNode.profile(pool, index[:root_page], operations)
+          elsif prior && prior[:tree_profile] && plan.remap == (@meta[:remap] || {})
+            index[:tree_profile] = prior[:tree_profile]
           else
             index[:tree_profile] = PagedRows.new(pool, index[:root_page], [], nil).profile
           end
         end
         entry.merge(pk_order: entry[:pk], rows: rows, storage_keys: rows.keys, tree_profile: rows.profile)
       end
-      snapshot.merge(tables: tables, meta: @meta, free_pages: @free_pages, live_pages: plan.live_pages, catalog_tree: PagedRows.new(LeafPool.new(reader, image, @page_size, FileFormat::CATALOG_POOL_LEAVES, private_cache: true), plan.root, FileFormat::CATALOG_COLS, nil).tree, catalog_entries: plan.catalog_entries, foreign_commit: false)
+      snapshot.merge(tables: tables, meta: @meta, free_pages: @free_pages, live_pages: DeferredLivePages.new(plan.live_pages - plan.new_gist_pages, tables), catalog_tree: PagedRows.new(LeafPool.new(reader, image, @page_size, FileFormat::CATALOG_POOL_LEAVES, private_cache: true), plan.root, FileFormat::CATALOG_COLS, nil).tree, catalog_entries: plan.catalog_entries, foreign_commit: false)
     end
 
     def reclamation_due?

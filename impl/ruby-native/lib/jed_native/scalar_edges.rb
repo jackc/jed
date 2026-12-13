@@ -102,8 +102,7 @@ module JedNative
         type = 'decimal' if Types::INTEGER_BITS.key?(type) && types[1] == 'decimal'
         return known?(type) ? type : 'text'
       elsif node[:name] == 'generate_series'
-        node[:args].each { |argument| expression(argument, scope, 'i64') }
-        return 'i64'
+        return Functions.series_type(node[:args].map { |argument| expression(argument, scope, 'i64') })
       end
       result = super
       %w[coalesce greatest least].include?(node[:name]) && !known?(result) ? 'text' : result

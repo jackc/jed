@@ -19,11 +19,7 @@ module JedNative
       plan_filter(statement[:where], original_scope) if statement[:where]
       plan_filter(edges.first[:on], original_scope) if edges.first[:on]
       sources, edges, filter = rewrite_join_inputs(sources, edges, statement[:where]) || [sources, edges, statement[:where]]
-      plan = if two_base_join?(sources, edges)
-        two_base_join_plan(sources.first, edges.first, filter, statement)
-      else
-        fixed_join_plan(sources.first, edges.first, filter)
-      end
+      plan = base_join_plan(sources, edges, filter, statement)
       inputs = [plan[:outer], plan[:inner]]
       scans = inputs.each_with_index.map do |source, index|
         stored = @tables.fetch(source[:name])
@@ -69,7 +65,13 @@ module JedNative
       if plan[:filter]
         expression = plan[:filter]
         detail = @explain_options[:verbose] ? "filter=#{plan_expression(plan_filter(filter, original_scope))}" : "conjuncts=#{conjunctions(expression).length}"
-        rows = plan[:scope] ? estimate_join_rows(node.rows, expression, plan[:scope], plan[:sources]) : estimate_predicate(node.rows, expression)
+        rows = if plan[:index] && plan[:scope]
+          plan[:rows]
+        elsif plan[:scope]
+          estimate_join_rows(node.rows, expression, plan[:scope], plan[:sources])
+        else
+          estimate_predicate(node.rows, expression)
+        end
         node = plan_node('Filter', detail, rows, node.cost + node.rows * expression_work(expression), [node], :filter)
       end
       projections = expand_stars(statement[:columns], original_scope)
@@ -115,31 +117,20 @@ module JedNative
       gate = second[:native_original_on] ? plan_filter(second[:native_original_on], scope) : on
       filter = where && plan_filter(where, scope)
       left, right = scans.map { |scan| scan[:output_rows] }
-      pairs = left * right
-      rows = estimate_predicate(pairs, on)
+      matches = estimate_join_rows(left * right, on, scope, [first, second])
       kind = edge[:kind]
-      rows = [rows, left].max if %i[left left_outer full full_outer].include?(kind)
-      rows = [rows, right].max if %i[right right_outer full full_outer].include?(kind)
-      algorithm, keys, index = :nested, nil, nil
-      work = pairs * expression_work(on)
       if %i[left left_outer].include?(kind)
         index = join_index_plan(Relation.new(columns: scopes[0], rows: []), second, kind, edge[:on], nil, choose: false)
-        if index
-          algorithm = :index
-          rows = [left, left * index[:access][:output_rows]].max
-          work = left * (index[:access][:scan_cost] + index[:access][:scan_rows] * expression_work(index[:filter]) + index[:access][:output_rows] * expression_work(on)) - scans[1][:pipeline_cost]
-        elsif (keys = hash_join_keys(gate, scopes[0].length))
-          algorithm = :hash
-          bytes = keys.sum { |_, _, type| FileFormat::STORAGE_WIDTH.fetch(type, 1) }
-          matches = keys.reduce(pairs) { |count, _| (count + 199) / 200 }
-          matches = [matches, left].max
-          work = (left + right) * bytes + matches * (bytes + keys.length * 4 + expression_work(on))
-        end
+        keys = hash_join_keys(gate, scopes[0].length, costed: !!index)
       end
+      work, algorithm, rows = fixed_join_choice(first, second, left, right, scans[1][:pipeline_cost], on, keys, index, matches)
+      index = nil unless algorithm == :index
+      rows = [rows, left].max if %i[left left_outer full full_outer].include?(kind)
+      rows = [rows, right].max if %i[right right_outer full full_outer].include?(kind)
       output = estimate_predicate(rows, filter)
       { outer: first, inner: second, algorithm: algorithm, keys: keys, index: index, scans: scans,
         on: on, filter: filter, rows: output, join_rows: rows, output_count: output,
-        cost: scans.sum { |scan| scan[:pipeline_cost] } + work + rows * expression_work(filter) + output }
+        cost: scans.first[:pipeline_cost] + work + rows * expression_work(filter) + output }
     end
   end
   Engine.prepend(JoinExplain)

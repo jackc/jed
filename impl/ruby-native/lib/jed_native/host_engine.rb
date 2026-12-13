@@ -747,10 +747,12 @@ module JedNative
     # GREATEST/LEAST meter theirs (cost.md "Aggregate folds").
     # --- host aggregates (extensibility.md §4.2.3) ------------------------------------------------------
 
-    # The spilling aggregation knows the built-in accumulators only: a statement naming a host
-    # aggregate (or a built-in name a host aggregate overloads) folds through the evaluated path.
+    # Host ordered sets stream the sorted spool through the same transition
+    # as resident groups. Other host aggregates use the evaluated path.
     def spill_aggregate_supported?(node)
-      return false if host_aggregate_name?(node[:name])
+      if host_aggregate_name?(node[:name])
+        return node[:within_group] && host_registry.aggregates[node[:name]].any? { |agg| agg.is_a?(TransitionAggregate) && agg.direct }
+      end
       super
     end
     private :spill_aggregate_supported?

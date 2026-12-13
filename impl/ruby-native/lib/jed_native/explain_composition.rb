@@ -188,7 +188,7 @@ module JedNative
     def plan_with(statement)
       original_ctes = @ctes
       @ctes = @ctes.dup
-      items = statement[:with]
+      items = cte_planning_order(statement)
       main_statement = statement.reject { |key, _| %i[with recursive].include?(key) }
       definitions, contribution = [], 0
       @explain_cte_definitions[statement.object_id] = {}
@@ -202,32 +202,30 @@ module JedNative
           seed.instance_variable_set(:@native_plan_rows, 0)
           @ctes[name] = seed
         end
-        columns = query_metadata(body, @outer.flat_map(&:first))[:columns]
+        metadata = query_metadata(body, @outer.flat_map(&:first))
+        columns = metadata[:columns]
         columns = columns.each_with_index.map { |column, ordinal| column.merge(name: cte[:columns]&.[](ordinal) || column[:name]) }
         count = cte_reference_count(main_statement, name)
-        mutation_reader = %i[insert update delete merge].include?(main_statement[:kind]) && count.positive?
         items.drop(index + 1).each do |later|
-          uses = cte_reference_count(later[:query], name)
-          count += uses
-          mutation_reader ||= %i[insert update delete merge].include?(later[:query][:kind]) && uses.positive?
+          count += cte_reference_count(later[:query], name)
         end
         modifying = %i[insert update delete merge].include?(body[:kind])
         materialized = recursive || modifying || cte[:materialized] == true || cte[:materialized].nil? && count > 1
         declaration = @ctes.dup
-        child = build_query_plan(body)
-        inline = !materialized && count.positive? && !mutation_reader
+        child = build_query_plan(recursive ? body[:left] : body)
+        inline = !materialized && count.positive?
         binding = CTEs::CTEBinding.new(columns: columns, rows: [], query: materialized ? nil : body, ctes: declaration, outer: @outer.dup,
-                                       native_body_pushable: !materialized && count == 1 && !mutation_reader)
+                                       native_body_pushable: !materialized && count == 1 && !metadata[:correlated])
         binding.instance_variable_set(:@native_plan_rows, child.rows)
         binding.instance_variable_set(:@native_plan_inline, inline)
         @ctes[name] = binding
         cost = materialized && (count.positive? || modifying) ? child.cost : 0
-        definition = plan_node("CTE #{name}", materialized ? 'materialized' : 'inlined', child.rows, cost, inline ? [] : [child])
+        mode = recursive ? 'materialized; recursive' : materialized ? 'materialized' : 'inlined'
+        definition = plan_node("CTE #{name}", mode, child.rows, cost, inline ? [] : [child])
         definition.actual = 0
         @explain_cte_definitions[statement.object_id][name] = definition
         definitions << definition
         contribution += cost
-        contribution += child.cost * count if mutation_reader && !materialized
       end
       main = build_query_plan(main_statement)
       @explain_rewritten_from[statement.object_id] = @explain_rewritten_from[main_statement.object_id] if @explain_rewritten_from&.key?(main_statement.object_id)
@@ -307,7 +305,7 @@ module JedNative
         work = orders.sum do |order|
           expression = order[:expr]
           output = expression[:kind] == :literal && expression[:value].is_a?(Integer) || expression[:kind] == :column && !expression[:table] && projections.any? { |projection| (projection[:alias] || expression_name(projection[:expr])) == expression[:name] }
-          output ? 0 : expression_work(plan_compile(expression, scope))
+          output ? 0 : expression_work(fold_constants(plan_compile(expression, scope)))
         end
         work += distinct_on[:work] if distinct_on
         detail = "keys=#{orders.length + (distinct_on ? distinct_on[:appended] : 0)}"

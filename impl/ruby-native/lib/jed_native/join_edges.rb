@@ -101,7 +101,12 @@ module JedNative
         end
         conditions.unshift(rewrite_using_references(edge[:on], layout + right)) if edge[:on]
         unless pairs.empty?
-          merged = pairs.map { |li, ri| layout[li].merge(table: nil, type: common_type(layout[li][:type], right[ri][:type])) }
+          merged = pairs.map do |li, ri|
+            layout[li].merge(table: nil, type: common_type(layout[li][:type], right[ri][:type]))
+          rescue Error => error
+            raise unless error.sqlstate == '42804'
+            raise Error.new('42883', 'no equality operator for USING columns')
+          end
           li, ri = pairs.transpose
           visible = layout.each_index.reject { |i| li.include?(i) }.map { |i| layout[i] } + right.each_index.reject { |i| ri.include?(i) }.map { |i| right[i] }
           hidden = pairs.flat_map { |l, r| [layout[l], right[r]].map { |column| column.merge(qualified_only: true) } }

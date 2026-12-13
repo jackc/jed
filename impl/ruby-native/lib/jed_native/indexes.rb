@@ -127,6 +127,12 @@ module JedNative
         tree = if stored[:storage_tree_profile] && stored[:storage_tree_rows].equal?(stored[:rows])
           codec.tree_from_profile(stored[:storage_tree_profile], pairs)
         else
+          # Scans use sorted storage keys, but page splits follow the
+          # writer's row order, as they do for paged inserts.
+          if !ordinals.empty? && !entries.each_cons(2).all? { |left, right| left.last < right.last }
+            slots = entries.to_h
+            pairs.sort_by! { |key, _| slots.fetch(key) }
+          end
           codec.patch_tree(stored[:native_primary_tree], pairs, cap)
         end
         profile = compact_tree_profile(tree).merge(scan_units: scan_units.freeze)
@@ -321,10 +327,13 @@ module JedNative
         end
       end
       visited = query_memory_owner
+      seen = Set.new
       visit = lambda do |node|
         charge(CostSchedule::PAGE_READ)
         query_memory_add(visited, MemorySchedule::ENTRY + 4) if @query_memory
         pages += 1
+        raise Error.new('XX001', 'GiST page reached twice') if node[:page] && !seen.add?(node[:page])
+        node = node.load if node.is_a?(PagedGistNode)
         if node[:leaf]
           node[:entries].each { |bound, key| keys << key if matches.call(bound, true) }
         else

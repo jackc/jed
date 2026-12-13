@@ -184,7 +184,7 @@ module JedNative
         expression.value == '||' && %w[text bytea].include?(expression.type) ||
           FOLD_ARITHMETIC.include?(expression.value) || FOLD_COMPARISONS.include?(expression.value) ||
           FOLD_LIKE.include?(expression.value) || expression.value == 'and' || expression.value == 'or'
-      when :case, :array, :width_bucket_array then true
+      when :case, :array, :width_bucket_array, :variadic_count, :datetime_format, :number_format then true
       when :call then FOLD_CALLS.include?(expression.value) || fold_safe_function?(expression)
       else false
       end
@@ -201,10 +201,26 @@ module JedNative
       rows = FunctionCatalog::VOLATILITY[name]
       return false unless rows
       matching = rows.select { |families, _| families.length == expression.args.length }
+      resolved = matching.select do |families, _|
+        families.zip(expression.args).all? do |family, arg|
+          family == arg.type || family == Functions.family(arg.type) || family.start_with?('any')
+        end
+      end
+      matching = resolved unless resolved.empty?
       (matching.empty? ? rows : matching).all? { |_, volatility| volatility == 'immutable' }
     end
 
     def fold_operands_constant?(expression)
+      if expression.kind == :binary && (expression.value == '-' || FOLD_COMPARISONS.include?(expression.value))
+        # Resolved instants compare and subtract as UTC microseconds. A cast
+        # that still needs a session zone cannot enter this exception.
+        return true if expression.args.all? do |arg|
+          arg.kind == :literal && arg.type == 'timestamptz' && !arg.extra&.dig(:subquery_origin)
+        end
+      end
+      if expression.kind == :width_bucket_array
+        return expression.args.all? { |arg| fold_constant?(arg.kind == :collate ? arg.args.first : arg) }
+      end
       if expression.kind == :cast
         source = expression.args.first
         return false if %w[text unknown].include?(source&.type.to_s) && FOLD_CLOCK_TARGETS.include?(expression.type.to_s)
@@ -245,7 +261,7 @@ module JedNative
       @lifetime_max_cost = 0
       value = evaluate(expression, nil)
       return nil unless @scalar_bytes.zero? && fold_value?(value, expression.type)
-      call = %i[host_call host_cast].include?(expression.kind) || expression.kind == :binary && expression.value == '||' ||
+      call = %i[host_call host_cast datetime_format number_format].include?(expression.kind) || expression.kind == :binary && expression.value == '||' ||
              expression.kind == :call && fold_safe_function?(expression)
       return nil if call &&
                     LogicalMemory.payload(value, expression.type) > FOLD_MAX_CALL_BYTES

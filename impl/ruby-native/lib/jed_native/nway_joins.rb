@@ -8,6 +8,9 @@ module JedNative
       plan = @explain_runtime_plans && @explain_nway_plans&.[](@native_scan_statement&.object_id)
       return super unless plan || nway_join_shape?(sources, joins)
       plan ||= nway_join_plan(sources, joins, predicate, @native_scan_statement)
+      # Every ordinary base scan runs before the first join. ANALYZE
+      # checkpoints include all work completed by the end of each step.
+      from_start = @cost
       bases = {}
       plan[:order].each_with_index do |ordinal, position|
         next if position.positive? && plan[:steps][position - 1][:algorithm] == :index
@@ -23,13 +26,8 @@ module JedNative
         if plan[:ordered] && index == plan[:steps].length - 1
           source[:native_join_window] = { target: plan[:target], filter: predicate && compile_filter(predicate, relation.columns + plan[:scopes][ordinal]) }
         end
-        start = @cost
         relation = join(relation, source, step[:kind], nil, nil)
-        if step[:node]
-          prefix_cost = index.zero? ? plan[:sources][plan[:order].first][:native_scan_profile].actual : plan[:steps][index - 1][:node].actual
-          input_cost = step[:algorithm] == :index ? 0 : plan[:sources][ordinal][:native_scan_profile].actual
-          step[:node].actual = prefix_cost + input_cost + @cost - start
-        end
+        step[:node].actual = @cost - from_start if step[:node]
       end
       physical = plan[:order].flat_map { |ordinal| (plan[:offsets][ordinal]...(plan[:offsets][ordinal] + plan[:scopes][ordinal].length)).to_a }
       inverse = physical.each_with_index.to_h
@@ -177,7 +175,6 @@ module JedNative
         algorithms.unshift(:hash) if keys && (!fixed || %i[left left_outer].include?(kind))
         algorithms.map { |algorithm| [access, algorithm, nil] }
       end
-      choices = [] if fixed && !indexes.empty?
       indexes.each { |index| choices << [index[:access], :index, index] }
       choices.map do |access, algorithm, bound|
         pairs = [state[:rows] * access[:output_rows], QueryPlans::MAX_ESTIMATE].min
@@ -189,10 +186,17 @@ module JedNative
             logical = estimate_join_rows(logical, expression, scope, context[:sources])
           end
         end
+        if algorithm == :hash
+          outer = context[:sources][state[:order].first] if state[:order].size == 1
+          inner = context[:sources][ordinal]
+          rows = hash_match_count(rows, keys, outer, inner, state[:rows], access[:output_rows])
+          logical = hash_match_count(logical, keys, outer, inner, state[:logical], access[:logical_rows])
+        end
+        matches = rows
         rows, logical = [rows, state[:rows]].max, [logical, state[:logical]].max if %i[left left_outer full full_outer].include?(kind)
         rows, logical = [rows, access[:output_rows]].max, [logical, access[:logical_rows] || access[:output_rows]].max if %i[right right_outer full full_outer].include?(kind)
         step = { algorithm: algorithm, index: bound, keys: keys, kind: kind, ons: ons, gates: gates,
-                 work: expressions.sum { |expression| expression_work(expression) }, input_rows: state[:rows], rows: rows, logical: logical, pairs: pairs,
+                 work: expressions.sum { |expression| expression_work(expression) }, input_rows: state[:rows], rows: rows, logical: logical, pairs: pairs, matches: matches,
                  prefix_cost: state[:cost], access: access }
         step[:cost] = nway_step_cost(step, state[:rows], rows)
         { order: state[:order] + [ordinal], mask: mask, accesses: state[:accesses] + [access], steps: state[:steps] + [step],
@@ -206,7 +210,7 @@ module JedNative
         step[:prefix_cost] + starts * (access[:pipeline_cost] + access[:output_rows] * step[:work])
       elsif step[:algorithm] == :hash
         bytes = step[:keys].sum { |_, _, type| FileFormat::STORAGE_WIDTH.fetch(type, 1) }
-        step[:prefix_cost] + access[:pipeline_cost] + (access[:output_rows] + starts) * bytes + delivered * (bytes + step[:keys].length * 4 + step[:work])
+        step[:prefix_cost] + access[:pipeline_cost] + (access[:output_rows] + starts) * bytes + [delivered, step[:matches]].min * (bytes + step[:keys].length * 4 + step[:work])
       else
         step[:prefix_cost] + access[:pipeline_cost] + starts * access[:output_rows] * step[:work]
       end.clamp(0, QueryPlans::MAX_ESTIMATE)

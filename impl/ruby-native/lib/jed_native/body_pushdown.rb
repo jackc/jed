@@ -19,7 +19,7 @@ module JedNative
         binding = @ctes[source[:name]]
         binding.respond_to?(:query) ? (binding.query if cte_body_pushable?(source[:name])) : plain_view(source[:name])&.dig(:query)
       end
-      return [source, terms] unless query && !source[:lateral]
+      return [source, terms] unless query
       remaining = []
       terms.each do |term|
         resolved = compile(term, columns)

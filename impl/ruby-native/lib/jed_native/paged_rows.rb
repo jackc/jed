@@ -3,12 +3,19 @@
 module JedNative
   class DeferredLivePages
     include Enumerable
-    def initialize(known, tables)
-      @known, @tables = known, tables
+    def initialize(known, tables, roots = [])
+      @known, @tables, @roots = known, tables, roots
     end
     def each
       return enum_for(:each) unless block_given?
+      except_gist({}).each { |page| yield page }
+    end
+
+    # Retirement walks only replaced paths. The old generation's live count
+    # includes every page below a retained reference, even on a cold pager.
+    def except_gist(retained)
       reached = @known.dup
+      seen = Set.new
       walk = lambda do |node|
         next unless node
         reached.add(node[:page])
@@ -17,9 +24,13 @@ module JedNative
       end
       walk_gist = lambda do |node|
         next unless node
-        reached.add(node[:page])
+        page = node[:page]
+        raise Error.new('XX001', 'GiST page reached twice') unless seen.add?(page)
+        next if retained.key?(page)
+        raise Error.new('XX001', 'GiST page has multiple owners') unless reached.add?(page)
         node[:children].each { |_, child| walk_gist.call(child) } unless node[:leaf]
       end
+      @roots.each { |node| walk_gist.call(node) }
       @tables.each do |table|
         walk.call(table[:rows].tree) if table[:rows].is_a?(PagedRows)
         table[:indexes].each do |index|
@@ -27,7 +38,7 @@ module JedNative
           walk_gist.call(index[:gist_profile][:tree]) if index[:gist_profile]
         end
       end
-      reached.each { |page| yield page }
+      reached
     end
   end
 

@@ -395,11 +395,26 @@ module JedNative
       work = access[:kind] == :gin ? rows : access[:kind] == :gist ? pages : 0
       original_rows = rows
       order = scan_candidate_order(statement, stored, access)
-      # A DISTINCT ON plan is chosen without its LIMIT/OFFSET (planner.md §4).
-      limit = statement && !statement[:distinct_on] && statement[:limit] && plan_constant(plan_compile(statement[:limit], []))
+      limit = statement && statement[:limit] && plan_constant(plan_compile(statement[:limit], []))
       offset = statement && statement[:offset] ? plan_constant(plan_compile(statement[:offset], [])) || 0 : 0
       if order != :blocking && limit.is_a?(Integer)
         target = [limit + offset, 0].max
+        if statement[:distinct_on]
+          # estimator.md §8.3 prices the first row of the last requested run.
+          scope = scan_source_columns(stored, statement[:from].first)
+          keys = stream_distinct_on_keys(statement, scope, expand_stars(statement[:columns], scope))
+          survivors = [rows, estimate_predicate(count, predicate)].min
+          groups = estimate_distinct_rows(survivors, keys || [])
+          target = limit.zero? ? 0 : [target, QueryPlans::MAX_ESTIMATE].min
+          access[:distinct_groups] = [target, groups].min
+          target = if target > groups
+            survivors + 1
+          elsif target.positive?
+            1 + ((target - 1) * survivors + groups - 1) / groups
+          else
+            0
+          end
+        end
         cap = required_scan_input(predicate, target, rows, count)
         rows = [rows, cap].min
         if %i[full primary primary_interval].include?(access[:kind]) && rows < original_rows

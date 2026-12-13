@@ -190,7 +190,8 @@ module JedNative
     def spill_finalize_ordered(expression, collections, owner)
       name = expression.value
       orders = expression.extra[:aggregate_order]
-      direct = expression.args.map { |argument| evaluate(argument, []) }
+      host = expression.extra[:host_aggregate]
+      direct = expression.args.map { |argument| evaluate(argument, []) } unless host
       compare = lambda do |left, right|
         result = 0
         orders.each_with_index do |(_, order), index|
@@ -219,6 +220,7 @@ module JedNative
       end
       sorter = ExternalSorter.new(self, &compare)
       collections.each(owner) { |row| sorter.push(row) }
+      return fold_transition_rows(expression, [], host, sorter) if host
       if name == 'mode'
         winner, previous, count, best = nil, nil, 0, 0
         sorter.each do |row|

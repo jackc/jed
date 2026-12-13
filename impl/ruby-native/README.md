@@ -7,8 +7,8 @@ dependencies; all database algorithms remain Ruby. The existing `impl/ruby` pack
 remains the Rust binding.
 
 **This frozen experiment is not a supported core.** The
-[December 12 refresh](PARITY_UPDATE_2026-12-12.md) targets `75c6c26fe` and format
-v91 with partial SQL and host coverage. The [experiment report](REPORT.md)
+[December 12 refresh](PARITY_UPDATE_2026-12-12.md) targets `d2ba131fb` and format
+v91 and records the current SQL and host verification. The [experiment report](REPORT.md)
 records conformance, interoperability, resource limits and benchmark measurements.
 The [final benchmark summary](FINAL_BENCHMARKS.md) records the experiment's endpoint.
 Raw evidence and run-specific drivers remain on the [original archive branch](../../bench/ruby-native/ARCHIVE.md);

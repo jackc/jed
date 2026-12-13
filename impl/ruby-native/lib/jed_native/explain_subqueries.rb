@@ -56,7 +56,7 @@ module JedNative
       type += '[]' if kind == :array_query
       body = plan_subquery_body(node, query, columns, metadata[:correlated])
       # An uncorrelated one is an initplan, marked but never run by EXPLAIN.
-      initplan = !metadata[:correlated] && !nested_with_subquery?
+      initplan = !metadata[:correlated] && !nested_with_subquery?(query)
       Expression.new(kind: initplan ? :initplan : :query_value, type: type, value: query,
                      extra: { scope: columns, query_kind: kind, row_value: !!row_fields, field_types: metadata[:columns].map { |col| col[:type] },
                               negated: node[:negated], correlated: metadata[:correlated],

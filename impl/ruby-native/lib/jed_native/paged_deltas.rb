@@ -139,7 +139,8 @@ module JedNative
         capacity = storage_capacity(table)
         edit = lambda do |action, bound, key|
           visited = query_memory_owner
-          tree = codec.public_send(action, operations, tree, bound, key) do |node, &work|
+          seen = Set.new
+          tree = codec.public_send(action, operations, tree, bound, key) do |node, phase, &work|
             charge(CostSchedule::PAGE_READ)
             frame = query_memory_owner
             begin
@@ -147,6 +148,7 @@ module JedNative
                 query_memory_add(frame, capacity)
                 query_memory_add(visited, MemorySchedule::ENTRY + 4)
               end
+              raise Error.new('XX001', 'GiST page reached twice') if phase != :promotion && node[:page] && !seen.add?(node[:page])
               charge(CostSchedule::GIST_DESCENT) unless node[:leaf]
               work.call
             ensure
@@ -165,7 +167,7 @@ module JedNative
       end
       count = height = 0
       walk = lambda do |node, depth|
-        next unless node
+        next if !node || node.is_a?(PagedGistNode)
         count += 1
         height = [height, depth].max
         node[:children].each { |_, child| walk.call(child, depth + 1) } unless node[:leaf]

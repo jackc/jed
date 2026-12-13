@@ -23,10 +23,36 @@ module JedNative
     alias [] fetch
   end
 
+  # A reference belongs to one snapshot. The bounded cache owns the decoded
+  # page. Child references do not fault in pruned branches.
+  class PagedGistNode
+    def self.profile(pool, root, operations)
+      { tree: root.zero? ? nil : new(pool, root, operations), opclasses: operations }
+    end
+
+    def initialize(pool, page, operations, depth = 0)
+      @pool, @page, @operations, @depth = pool, page, operations, depth
+    end
+
+    def [](key) = key == :page ? @page : load[key]
+
+    def load
+      raise Error.new('XX001', 'GiST tree too deep') if @depth >= IntegrityCheck::MAX_TREE_DEPTH
+      @pool.decoded_cache.fetch([:gist, @page, @operations.object_id, @depth]) do
+        @pool.codec.decode_gist_node(@pool.page(@page), @operations) do |child|
+          raise Error.new('XX001', 'invalid GiST child') if child < @pool.codec.first_body
+          PagedGistNode.new(@pool, child, @operations, @depth + 1)
+        end.merge(page: @page, opclasses: @operations)
+      end
+    rescue Error
+      raise
+    rescue StandardError => e
+      raise Error.new('XX001', e.message)
+    end
+  end
+
   module GistReader
-    def read_gist_tree(image, page_size, root, operations)
-      seen = Set.new
-      count = height = 0
+    def decode_gist_node(raw, operations)
       decode_bound = lambda do |bytes|
         next bytes unless operations
         offset = 0
@@ -49,33 +75,24 @@ module JedNative
         raise Error.new('XX001', 'trailing GiST bound bytes') unless offset == bytes.bytesize
         bound
       end
-      walk = lambda do |page, depth|
-        next nil if page.zero?
-        raise Error.new('XX001', 'GiST page reached twice') unless seen.add?(page)
-        count += 1
-        height = [height, depth].max
-        raw = read_page(image, page_size, page)
-        raise Error.new('XX001', 'invalid GiST fanout') unless raw[:item_count].between?(1, FileFormat::GIST_FANOUT)
-        leaf = raw[:type] == FileFormat::PAGE_GIST_LEAF
-        raise Error.new('XX001', 'expected a GiST page') unless leaf || raw[:type] == FileFormat::PAGE_GIST_INTERIOR
-        offset = 0
-        entries = Array.new(raw[:item_count]) do
+      raise Error.new('XX001', 'invalid GiST fanout') unless raw[:item_count].between?(1, FileFormat::GIST_FANOUT)
+      leaf = raw[:type] == FileFormat::PAGE_GIST_LEAF
+      raise Error.new('XX001', 'expected a GiST page') unless leaf || raw[:type] == FileFormat::PAGE_GIST_INTERIOR
+      offset = 0
+      entries = Array.new(raw[:item_count]) do
+        length, offset = take(raw[:payload], offset, 2)
+        bytes, offset = take(raw[:payload], offset, length.unpack1('n'))
+        bound = decode_bound.call(bytes)
+        if leaf
           length, offset = take(raw[:payload], offset, 2)
-          bytes, offset = take(raw[:payload], offset, length.unpack1('n'))
-          bound = decode_bound.call(bytes)
-          if leaf
-            length, offset = take(raw[:payload], offset, 2)
-            key, offset = take(raw[:payload], offset, length.unpack1('n'))
-            [bound, key]
-          else
-            child, offset = take(raw[:payload], offset, 4)
-            [bound, walk.call(child.unpack1('N'), depth + 1)]
-          end
+          key, offset = take(raw[:payload], offset, length.unpack1('n'))
+          [bound, key]
+        else
+          child, offset = take(raw[:payload], offset, 4)
+          [bound, yield(child.unpack1('N'))]
         end
-        { page: page, leaf: leaf, leaf ? :entries : :children => entries }
       end
-      tree = walk.call(root, 1)
-      { tree: tree, node_count: count, height: height, opclasses: operations }
+      { leaf: leaf, leaf ? :entries : :children => entries }
     end
   end
   FileFormat.include(GistReader)

@@ -377,6 +377,8 @@ module JedNative
       "jsonb_path_query_first_tz" => [[["jsonb", "jsonpath", "jsonb", "boolean"], "stable"]],
     }.freeze
 
+    SET_RETURNING = ["generate_series", "generate_subscripts", "json_array_elements", "json_array_elements_text", "json_each", "json_each_text", "json_object_keys", "json_populate_recordset", "json_to_recordset", "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_each", "jsonb_each_text", "jsonb_object_keys", "jsonb_path_query", "jsonb_path_query_tz", "jsonb_populate_recordset", "jsonb_to_recordset", "regexp_matches", "regexp_split_to_table", "string_to_table", "unnest"].freeze
+
     ARGUMENTS = {
       "make_interval" => [[["years", "months", "weeks", "days", "hours", "mins", "secs"], ["integer", "integer", "integer", "integer", "integer", "integer", "float"], ["0", "0", "0", "0", "0", "0", "0"]]],
       "make_timestamp" => [[["year", "month", "mday", "hour", "min", "sec"], ["integer", "integer", "integer", "integer", "integer", "float"], []]],

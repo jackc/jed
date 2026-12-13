@@ -30,6 +30,19 @@ performance measurements and dependency list are unchanged.
   and 88 on disk. Those suites plus two host GIN suites passed 121 records
   with encrypted storage. All 81 host test files passed.
 
+The subsequent pass added lazy GiST child references, path retirement, and
+best-first nearest-neighbor scans with a lower-bound queue. The 24 encrypted
+edit suites passed 480 records and the encrypted distance suites passed 45.
+Ordered-set transitions now consume the external sorter in spill mode.
+The 22 expression and folding suites passed 606 records in memory and 590
+after file reopen.
+
+The planner now compares fixed join alternatives, caps key matches ahead of
+outer row preservation, and keeps logical cardinalities for residual filters.
+The updated lateral, join and index scope selection passed all 286 records in
+11 files in memory. Session refresh preserves temporary tables that hide a
+permanent table with the same name.
+
 ## Earlier changes at 75c6c26fe
 
 - Regenerated the function catalog and coercions from the shared specification.
@@ -122,7 +135,7 @@ runs and 138 clean images. The engine cannot open `timezone_index_table.jed`
 without the pinned time-zone data. All nine encryption checks passed on rerun
 after a worker allocation failure during an earlier run.
 
-## Remaining gaps
+## Gaps recorded before the follow-up
 
 The earlier four-shard memory run at `690fcb62e` covered 1,042 files. It
 recorded 28,765 passing records out of 30,568, with 1,807 failure events
@@ -130,9 +143,9 @@ including file-level errors, three skipped files and three timeouts. It
 predates the final operator, aggregate, binding and storage changes. It used
 `JED_NATIVE_SHARD=0/4` through `3/4` and `JED_NATIVE_FILE_TIMEOUT=90`.
 
-The wider `types/create_function_kernels_jed` suite still failed in both
+The wider `types/create_function_kernels_jed` suite failed in both
 memory and disk runs (40/82 and 41/82 records passed). Generic, variadic,
 set-returning and window kernels, transition aggregates, SQL-defined casts
-and some host extensions remain incomplete. GiST edit costs, GIN and GiST
-access paths, and resource accounting still differ on parts of the corpus.
+and some host extensions were then incomplete. GiST edit costs, GIN and GiST
+access paths, and resource accounting also differed on parts of the corpus.
 There was no complete rerun across all files, both host APIs or JIT modes.

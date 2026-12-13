@@ -5,6 +5,8 @@ module JedNative
   # catalog keys include the owning attachment. SQL identifiers cannot contain
   # NUL, so this internal key cannot collide with an authored identifier.
   module Domains
+    def self.main_slot(name) = "\u0002main\0#{name}"
+
     def initialize(**options)
       @attachments = {}
       super
@@ -305,6 +307,7 @@ module JedNative
         raise Error.new('42P01', "database #{database} is not attached")
       end
       return unless relation
+      return if database == 'main' && @tables.key?(Domains.main_slot(name))
       object = @tables[name] || @views[name]
       if object && !!object[:temporary] != (database == 'temp')
         raise Error.new('42P01', "relation #{database}.#{name} does not exist")
@@ -325,6 +328,10 @@ module JedNative
                      %w[main temp].include?(database) && !introspection_relation?(local_name)
           validate_domain_qualification(database, local_name, relation)
           checks << [database, local_name, relation]
+          if relation && database == 'main' && @tables.key?(slot = Domains.main_slot(local_name))
+            routed[name_key] = slot
+            routed[:alias] ||= local_name if %i[table insert update delete merge].include?(kind)
+          end
           if kind == :create_table || kind == :create_view
             if routed[:temporary] && database != 'temp'
               raise Error.new('42601', 'TEMP conflicts with the database qualifier')

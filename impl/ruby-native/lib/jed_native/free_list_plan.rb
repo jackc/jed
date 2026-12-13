@@ -22,12 +22,12 @@ module JedNative
       compact = reclaim && rebuild
       @compacted = compact || !orphan_set.empty?
       candidates = if compact
-        reached = commit.live_pages | @pages.pages.keys.to_set | pending.keys.to_set
+        reached = commit.all_live_pages.to_set | @pages.pages.keys.to_set | pending.keys.to_set
         (codec.first_body...high).reject { |page| reached.include?(page) }
       else
         listed
       end
-      @live_at_compaction = compact ? commit.live_pages.length : previous_live
+      @live_at_compaction = compact ? commit.live : previous_live
       if truncate
         safe_set = safe.to_set
         high -= 1 while high > codec.first_body + 1 && safe_set.include?(high - 1)

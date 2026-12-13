@@ -547,7 +547,7 @@ module JedNative
           escape = expression(node[:escape], scope, 'text')
           raise Error.new('42883', 'LIKE ESCAPE requires text') if known?(escape) && escape != 'text'
         end
-        raise Error.new('42804', "#{op} requires #{target}") if types.any? { |type| known?(type) && type != target && !(target == 'text' && type == 'bpchar') }
+        raise Error.new(target == 'text' ? '42883' : '42804', "#{op} requires #{target}") if types.any? { |type| known?(type) && type != target && !(target == 'text' && type == 'bpchar') }
         return 'boolean'
       end
       lt, rt = expression(left, scope), expression(right, scope)
@@ -627,7 +627,7 @@ module JedNative
       # type reads it (types.md §5 "At a common-type site").
       bare = nodes.each_index.select { |i| nodes[i][:kind] == :literal && nodes[i][:untyped] && nodes[i][:value].is_a?(String) }
       unless bare.empty? || bare.length == nodes.length
-        chosen = types.each_index.reject { |i| bare.include?(i) }.map { |i| types[i] }.reduce(UNKNOWN) { |a, b| common(a, b) }
+        chosen = types.each_index.reject { |i| bare.include?(i) }.map { |i| types[i] }.reduce(wanted || UNKNOWN) { |a, b| common(a, b) }
         bare.each { |i| types[i] = chosen } if known?(chosen) && @engine.site_literal_target?(chosen)
       end
       type = types.reduce(wanted || UNKNOWN) { |a, b| common(a, b) }
@@ -664,11 +664,15 @@ module JedNative
       end
       types = args.map { |arg| expression(arg, scope) }
       args.each_with_index { |arg, index| types[index] = UNKNOWN if typed_later?(arg) }
+      if @final && args.length == 1 && args.first[:kind] == :param && !known?(types.first) &&
+         AggregateExecution::OVERLOADED_UNARY.include?(name)
+        raise Error.new('42725', "function #{name}(unknown) is not unique")
+      end
       if (dedicated = DEDICATED_ARGUMENTS[name])
         args.each_with_index do |arg, index|
           slot = dedicated[[index, dedicated.length - 1].min]
           types[index] = expression(arg, scope, slot) if arg[:kind] == :param && !known?(types[index])
-          if JsonPathFunctions.function?(name) && arg[:kind] == :literal && arg[:untyped] && arg[:value].is_a?(String)
+          if arg[:kind] == :literal && arg[:untyped] && arg[:value].is_a?(String)
             types[index] = slot
           end
         end

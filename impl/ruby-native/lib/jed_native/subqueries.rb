@@ -20,7 +20,7 @@ module JedNative
       nested = statement.is_a?(Hash) && !(statement[:with] || statement[:ctes] || []).empty? &&
                @native_top_statement && !statement.equal?(@native_top_statement)
       previous = @native_nested_with
-      @native_nested_with = true if nested
+      @native_nested_with = Array(previous) | (statement[:with] || statement[:ctes]).map { |cte| cte[:name] } if nested
       super
     ensure
       @native_nested_with = previous
@@ -152,7 +152,7 @@ module JedNative
              end
       type = 'text' if type == 'unknown'
       type += '[]' if kind == :array_query && !type.end_with?('[]')
-      if metadata[:correlated] || nested_with_subquery?
+      if metadata[:correlated] || nested_with_subquery?(query)
         Expression.new(kind: :query_value, type: type, value: query,
                        extra: { scope: columns, query_kind: kind, row_value: !!row_fields, field_types: metadata[:columns].map { |col| col[:type] }, negated: node[:negated] })
       else
@@ -162,9 +162,11 @@ module JedNative
       end
     end
 
-    # A nested WITH node's subqueries run each time evaluated (cost.md
-    # "Where an uncorrelated subquery is not folded").
-    def nested_with_subquery? = !!@native_nested_with
+    # A local WITH binding can change on each invocation. Independent
+    # subqueries still use the statement cache, including shadowing WITHs.
+    def nested_with_subquery?(query)
+      @native_nested_with&.any? { |name| cte_reference_count(query, name).positive? }
+    end
 
     def initplan_value(expression)
       query = expression.value

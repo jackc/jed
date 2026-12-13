@@ -1056,7 +1056,7 @@ module JedNative
               first = numeric ? Types.binary('+', first, step, type: 'decimal') : first + step
             end
           end
-          rel = Relation.new(columns: [{ name: name, type: numeric ? 'decimal' : 'i64' }], rows: rows)
+          rel = Relation.new(columns: [{ name: name, type: Functions.series_type(types) }], rows: rows)
           query_memory_attach(rel, memory_owner) if @query_memory
         when 'unnest'
           raise Error.new('42883', 'unnest requires an array') if args.empty?
@@ -1162,7 +1162,7 @@ module JedNative
       memory_owner = query_memory_owner if @query_memory
       memory_mask = query_memory_mask(columns) if @query_memory
       hash_gate = source[:native_original_on] ? compile_filter(source[:native_original_on], columns) : predicate
-      hash_table = hash_join_table(left, right, predicate, kind, gate: hash_gate, force: source[:native_join_algorithm] == :hash || source[:native_fixed_hash], costed: source[:native_join_algorithm] == :hash) unless lateral || index_plan || source[:native_wide_outer] || source[:native_join_algorithm] == :nested
+      hash_table = hash_join_table(left, right, predicate, kind, gate: hash_gate, force: source[:native_join_algorithm] == :hash || source[:native_fixed_hash], costed: source[:native_join_algorithm] == :hash) unless lateral || index_plan || (source[:native_wide_outer] && !source[:native_join_algorithm]) || source[:native_join_algorithm] == :nested
       window = source[:native_join_window]
       compile_predicates = !@native_compilation_disabled && !@native_join_compilation_disabled
       if compile_predicates && !@native_compilation_immediate && !lateral && left.rows.instance_of?(Array)
@@ -1262,6 +1262,15 @@ module JedNative
     def lateral_source_dependency?(source, columns)
       if source[:kind] == :join_group
         (source[:from] + source[:joins].map { |item| item[:relation] }).any? { |item| lateral_source_dependency?(item, columns) }
+      elsif source[:lateral] && source[:query]
+        begin
+          source_uses_columns?(source[:query], columns)
+        rescue Error => error
+          # Several outer columns can share the name of a local slot.
+          # Only the scoped binder can decide that ambiguity.
+          raise unless error.sqlstate == '42702'
+          query_metadata(source[:query], @outer.flat_map(&:first) + columns)[:correlated]
+        end
       elsif source[:lateral] || %i[function call srf json_table].include?(source[:kind])
         source_uses_columns?(source[:query] || source[:expr] || source.reject { |key, _| key.to_s.start_with?('native_') }, columns)
       else

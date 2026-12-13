@@ -25,19 +25,38 @@ module JedNative
       scopes.each { |columns| offsets << offset; offset += columns.length }
       nullable = Array.new(inputs.length, false)
       pushed, access = Array.new(inputs.length) { [] }, Array.new(inputs.length) { [] }
+      # A dependent input has no separate scan filter. Only remove its
+      # predicate if the body accepts it with this exact left prefix.
+      push_lateral = lambda do |target, term|
+        source = inputs[target]
+        next true unless source[:lateral]
+        next false unless source[:query]
+        previous = @outer
+        begin
+          prefix = scopes.take(target).flatten
+          @outer = @outer + [[prefix, Array.new(prefix.length)]]
+          revised, remaining = push_into_body(source, [term], scopes[target])
+          next false unless remaining.empty?
+          inputs[target] = revised
+          true
+        ensure
+          @outer = previous
+        end
+      end
       rewritten = joins.each_with_index.map do |item, index|
         right = sources.length + index
         residual = []
         (item[:on] ? ast_conjunctions(item[:on]) : []).each do |term|
           target = pushdown_target(term, scope, offsets, scopes)
-          movable = target && !inputs[target][:lateral] && !nullable[target] &&
+          movable = target && !nullable[target] &&
             case item[:kind]
             when :inner then target <= right
             when :left, :left_outer then target == right
             when :right, :right_outer then target < right
             else false
             end
-          if movable
+          if movable && push_lateral.call(target, term)
+            next if inputs[target][:lateral]
             pushed[target] << term
             access[target] << term
           else
@@ -58,7 +77,8 @@ module JedNative
       residual = []
       (predicate ? ast_conjunctions(predicate) : []).each do |term|
         target = pushdown_target(term, scope, offsets, scopes)
-        if target && !inputs[target][:lateral] && !nullable[target]
+        if target && !nullable[target] && push_lateral.call(target, term)
+          next if inputs[target][:lateral]
           pushed[target] << term
           access[target] << term
         else
