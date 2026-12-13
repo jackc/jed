@@ -273,7 +273,7 @@ intervalSet sibling cs col t =
       NCall "=any" [x, arr] | isKey x && arraySource arr -> Just arr
       NInSub _ x arr | isKey x && subOk arr -> Just arr
       _ -> Nothing
-    subOk arr = maybe False (\et -> tKind et == tKind t || (isInteger et && isInteger t) || (isInteger et && tKind t == KDecimal) || (tKind et == KDecimal && isInteger t)) (tElement (exType arr))
+    subOk arr = maybe False (\et -> tKind et == tKind t || (isInteger et && isInteger t) || (isInteger et && tKind t == KDecimal) || (tKind et == KDecimal && isInteger t) || (isFloat et && isFloat t)) (tElement (exType arr))
     isKey = col
     -- a constant array, an outer or sibling column, or (exact element type only) an ARRAY[…] of
     -- constant key sources
@@ -290,7 +290,7 @@ intervalSet sibling cs col t =
           NParam _ _ -> True
           NConst -> True
           _ -> False
-        elemOk = maybe False (\et -> tKind et == tKind t || (isInteger et && isInteger t) || (isInteger et && tKind t == KDecimal) || (tKind et == KDecimal && isInteger t) || (isFloat et && isFloat t)) (tElement (exType arr))
+        elemOk = subOk arr
     reduce e = case exNode e of
       NOr l r -> (++) <$> reduce l <*> reduce r
       NIn _ comps -> concat <$> mapM reduce comps

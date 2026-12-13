@@ -10,6 +10,7 @@ module Jed.Patterns
   , likeMatch
   , compileFor
   , foldText
+  , similarEscape
   ) where
 
 import Control.Exception (catch, throwIO)

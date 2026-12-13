@@ -595,8 +595,11 @@ parameter' r i context typed
         Just t | tKind t == KInterval && tKind (vType v0) == KText -> castValue Nothing v0 t
         Just t | tKind t == KBytea && tKind (vType v0) == KText -> castValue Nothing v0 t
         Just t | tKind t == KJsonpath && tKind (vType v0) == KText -> castValue Nothing v0 t
+        -- A text instant without an offset uses the resolving session's
+        -- zone at binding, just as a literal of the same type does.
+        Just t | tKind t == KTimestamptz, DText s <- vDatum v0 -> literalValue (rMeter r) s t
         -- a text-form value binds through the context type's input function
-        Just t | tKind (vType v0) == KText && tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KJson, KEnum] && not (isNull v0) -> castValue Nothing v0 t
+        Just t | tKind (vType v0) == KText && tKind t `elem` [KUuid, KDate, KTimestamp, KTime, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KJson, KEnum] && not (isNull v0) -> castValue Nothing v0 t
         Just t | tKind t == KEnum && isNull v0 && tKind (vType v0) `elem` [KText, KUnknown] -> pure (nullOf t)
         -- a host-typed slot binds a text value through the type's input (host-types.md §6.2)
         Just t | isHost t && tKind (vType v0) `elem` [KText, KUnknown] -> if isNull v0 then pure (nullOf t) else castValue Nothing v0 t
@@ -914,7 +917,7 @@ castTo' r value target =
     _ -> do
       let needsCtx = case value of ArrayCtor vs Nothing -> tKind target == KArray && arrayNeedsContext vs; _ -> False
           inputContext
-            | isInteger target || isNullLit value || needsCtx || (isParamSyntax value && tKind target `elem` [KText, KBytea, KArray, KRange, KComposite]) = Just target
+            | isInteger target || isNullLit value || needsCtx || (isParamSyntax value && tKind target `elem` [KText, KBytea, KArray, KRange, KComposite, KTimestamptz]) = Just target
             | otherwise = Nothing
       operand <- resolve r value inputContext
       if hasHostTypmod target then hostTypmodCast r value operand target else castFrom r value operand target
@@ -946,7 +949,7 @@ castFrom r value operand target =
         else
           -- a parameter already of the target type is a leaf: no cast node (cost.md §3)
           -- text → text with no varchar length is the identity too (types.md §5)
-          if (tKind target `elem` [KRange, KArray] || (tKind target == KText && tMaxLength target < 0) || (isParamSyntax value && tKind target `elem` [KText, KBytea, KComposite])) && exType operand == target
+          if (tKind target `elem` [KRange, KArray] || (tKind target == KText && tMaxLength target < 0) || (isParamSyntax value && tKind target `elem` [KText, KBytea, KComposite, KTimestamptz])) && exType operand == target
             then pure operand
             else do
               let from = exType operand
@@ -1189,7 +1192,7 @@ binary r op a0 b0 filterCtx
       -- folded constant TRUE conjuncts are dropped and FALSE ones decide (planner.md §3.7), then
       -- the chain is cost-ordered (planner.md §3.0)
       keys <- forM (zip3 [0 :: Int ..] terms exprs) $ \(i, t, e) -> do
-        corr <- exprCorrelated r t
+        let corr = exprCorrelated e
         n <- case exFolded e of
           Just _ -> pure 0
           Nothing -> exprNodesIO r (virtualSyntax r t)
@@ -2323,7 +2326,7 @@ immutableCall n args
   | "regexp_" `isPrefixOf` n || n `elem` ["similar_to_escape", "extract", "timezone", "nullif"] = False
   | n `elem` ["like", "not like", "ilike", "not ilike", "div", "gcd", "lcm", "width_bucket", "num_nulls", "num_nonnulls"] = True
   | n == "||" = all ((`elem` [KText, KBytea]) . tKind . exType) args
-  | n == "date_trunc" = all ((/= KTimestamptz) . tKind . exType) args
+  | n `elem` ["date_trunc", "to_char"] = all ((/= KTimestamptz) . tKind . exType) args
   | otherwise =
       let fs = MS.findWithDefault [] n immutableRows
           matching = filter ((== length args) . ffArity) fs
@@ -2432,7 +2435,14 @@ foldExpression env e = do
             _ -> False
           operandOk v = inFoldDomain v && not (tKind (vType v) == KArray && bpcharIn v)
           resultOk v = inFoldDomain v && (not (bpcharIn v) || literalCast)
-          allConst = all (maybe False operandOk . exFolded) operands
+          -- Comparing or subtracting resolved instants uses only UTC microseconds
+          -- (planner.md §3.7). A calendar shift or render still needs the zone.
+          instantPair = case exNode x of
+            NCompare _ l r -> instants l r
+            NAdmitted k [l, r] -> (k `elem` ["distinct", "notdistinct"] || (k == "arith" && tKind (exType x) == KInterval)) && instants l r
+            _ -> False
+          instants l r = all ((== KTimestamptz) . tKind . exType) [l, r]
+          allConst = all (maybe False (\v -> instantPair || operandOk v) . exFolded) operands
       folded <-
         if allConst
           then do
@@ -2585,12 +2595,19 @@ foldsToConstant = \case
   ArrayCtor es Nothing -> all foldsToConstant es
   _ -> False
 
-exprCorrelated :: Resolver -> Expr -> IO Bool
-exprCorrelated _ e = pure (go e)
-  where
-    go x = case x of
-      Subquery _ -> True
-      Exists _ -> True
-      In _ _ (Just _) _ -> True
-      Quantified _ _ _ _ (Just _) -> True
-      _ -> any go (children x)
+-- The ordering key in planner.md §3.0 uses actual correlation, which
+-- is only known after resolution. An initplan and an outer column by
+-- itself are both ordinary operands for this purpose.
+exprCorrelated :: Expression -> Bool
+exprCorrelated e = case exNode e of
+  NSub correlated _ xs -> correlated || any exprCorrelated xs
+  NInSub _ s _ -> exprCorrelated s
+  NNotInSub _ s _ -> exprCorrelated s
+  NCall _ xs -> any exprCorrelated xs
+  NAdmitted _ xs -> any exprCorrelated xs
+  NCompare _ l r -> exprCorrelated l || exprCorrelated r
+  NAnd l r -> exprCorrelated l || exprCorrelated r
+  NOr l r -> exprCorrelated l || exprCorrelated r
+  NIn s xs -> any exprCorrelated (s : xs)
+  NChain xs -> any exprCorrelated xs
+  _ -> False

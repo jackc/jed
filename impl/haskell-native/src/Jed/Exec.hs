@@ -96,7 +96,7 @@ executeStatement pages committed tx hooksFor meter stmt args = case stmt of
     hist <- readIORef (txSeqHistory tx)
     seqs <- newIORef ((newSeqState hist) {ssReadOnly = isJust working && readOnly})
     ran <- newIORef []
-    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] [] Nothing False Nothing False ran False False
+    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] [] Nothing False Nothing ran False False
     -- the statement's account opens holding the transaction's pending writes; after it succeeds
     -- they alone must fit the budget (memory.md §7.3)
     openPending meter (snapshotPending base)
@@ -250,7 +250,8 @@ withStatementE mode ctx0 base recursive ctes primary = do
   deferRef <- newIORef []
   let ownsDefer = any (dmlBody . cteBody) ctes && isNothing (qcFkDefer ctx0)
       ctx1 = if ownsDefer then ctx0 {qcFkDefer = Just deferRef} else ctx0
-  (ctx, working, partsRev) <- foldM step (ctx1, base, []) (zip [0 :: Int ..] ctes)
+  ordered <- if recursive then either throwIO pure (recursiveCteOrder ctes) else pure (zip [0 :: Int ..] ctes)
+  (ctx, working, partsRev) <- foldM step (ctx1, base, []) ordered
   let m = qcMeter ctx
       dry = mode == Just True
       explaining = isJust mode
@@ -277,13 +278,13 @@ withStatementE mode ctx0 base recursive ctes primary = do
   when (ownsDefer && not dry) $ do
     queue <- reverse <$> readIORef deferRef
     mapM_ ($ snd out) queue
-  let parts = reverse partsRev
+  let parts = map snd (sortOn fst partsRev)
       defNode c = case M.lookup (cteName c) (qcCtes ctx) of
         Just d -> do
           b <- plExplain (cdPlan d)
-          let mat = cdMaterialized d
+          let mat = cdMaterialized d || cdRecursive d
               be = enEst b
-          pure (ENode ("CTE " ++ cteName c) (if mat then "materialized" else "inlined") (Est (eRows be) (eLogical be) (if mat then eUnits be else noUnits)) [b | not (cdRefs d == 1 && isJust (cdInline d))], if mat && cdRefs d > 0 then eUnits be else noUnits)
+          pure (ENode ("CTE " ++ cteName c) (if cdRecursive d then "materialized; recursive" else if mat then "materialized" else "inlined") (Est (eRows be) (eLogical be) (if mat then eUnits be else noUnits)) [b | not (cdRefs d == 1 && isJust (cdInline d))], if mat && cdRefs d > 0 then eUnits be else noUnits)
         Nothing -> Nothing
       partNode (c, Just dn) = Just ((ENode ("CTE " ++ cteName c) "materialized" (enEst dn) [dn]) {enProbe = Nothing}, eUnits (enEst dn))
       partNode (c, Nothing) = defNode c
@@ -302,7 +303,8 @@ withStatementE mode ctx0 base recursive ctes primary = do
       SDelete {} -> delete c w st
       SMerge {} -> merge c w st
       _ -> throwIO (featureNotSupported "statement is not implemented yet")
-    refsAfter i name = sum (map (refsInStatement name) (map cteBody (drop (i + 1) ctes) ++ [primary]))
+    refsAfter i name = refsInStatement name primary
+      + sum [refsInStatement name (cteBody other) | (j, other) <- zip [0 ..] ctes, if recursive then j /= i else j > i]
     step (c, w, acc) (i, cte)
       | isDml (cteBody cte) = do
           let m = qcMeter c
@@ -327,14 +329,11 @@ withStatementE mode ctx0 base recursive ctes primary = do
           when (length (cteColumns cte) > length names0 && hasReturning) $ throwIO (sqlError "42P10" ("WITH query \"" ++ cteName cte ++ "\" has " ++ show (length names0) ++ " columns available but " ++ show (length (cteColumns cte)) ++ " columns specified"))
           rowsRef <- newIORef (Just (if dry then [] else erRows res))
           let colls = returningColls w (cteBody cte) (length (erTypes res))
-              def = CteDef names (erTypes res) colls rowsRef (Plan names (erTypes res) colls (\_ _ -> pure ()) node False) (refsAfter i (cteName cte)) True Nothing 0
-          pure (c {qcCtes = M.insert (cteName cte) def (qcCtes c)}, if dry then w else w', (cte, Just (fromMaybe (ENode "" "" emptyEst []) node)) : acc)
+              def = CteDef names (erTypes res) colls rowsRef (Plan names (erTypes res) colls (\_ _ -> pure ()) node False) (refsAfter i (cteName cte)) True Nothing False False 0
+          pure (c {qcCtes = M.insert (cteName cte) def (qcCtes c)}, if dry then w else w', (i, (cte, Just (fromMaybe (ENode "" "" emptyEst []) node))) : acc)
       | otherwise = do
           c' <- addCteFor recursive c cte (refsAfter i (cteName cte))
-          -- a CTE a data-modifying part references is materialized, never inlined (explain.md §5)
-          let dmlRefs = sum [refsInStatement (cteName cte) b | b <- map cteBody (drop (i + 1) ctes) ++ [primary], isDml b]
-              c'' = if dmlRefs > 0 then c' {qcCtes = M.adjust (\d -> d {cdInline = Nothing}) (cteName cte) (qcCtes c')} else c'
-          pure (c'', w, (cte, Nothing) : acc)
+          pure (c', w, (i, (cte, Nothing)) : acc)
 
 newDmlProbes :: IO DmlProbes
 newDmlProbes = DmlProbes <$> newProbe <*> newProbe <*> newProbe <*> newProbe <*> newIORef Nothing
@@ -571,14 +570,24 @@ writableWith = \case
 
 -- | Pre-order rows with each node's inclusive actual cost: its own probe plus its children's.
 flattenActual :: Int -> ENode -> IO [(Int, ENode, Int64)]
-flattenActual d n = do
-  kids <- mapM (flattenActual (d + 1)) (enKids n)
-  own0 <- maybe (pure 0) readIORef (enProbe n)
-  extra <- mapM readIORef (enExtra n)
-  let own = foldl satAdd own0 extra
-  let direct = [a | ((dd, _, a) : _) <- [k | k <- kids, not (null k)], dd == d + 1]
-      total = foldl satAdd own direct
-  pure ((d, n, total) : concat kids)
+flattenActual depth root = snd <$> visit 0 depth root
+  where
+    -- The checkpoint at each join includes the independent inputs of
+    -- later steps (cost_plan_join_fixed_explain.test). Carry that work
+    -- down the left spine for display only. Each parent still counts
+    -- the corresponding scan exactly once.
+    visit ahead d n = do
+      kids <- case (enPreloadedInner n, enKids n) of
+        (Just ready, [outer, inner]) -> do
+          right <- visit 0 (d + 1) inner
+          left <- visit (if ready then satAdd ahead (fst right) else ahead) (d + 1) outer
+          pure [left, right]
+        _ -> mapM (visit 0 (d + 1)) (enKids n)
+      own <- maybe (pure 0) readIORef (enProbe n)
+      extra <- mapM readIORef (enExtra n)
+      let total = foldl satAdd own (extra ++ map fst kids)
+          actual = if isJust (enPreloadedInner n) then satAdd total ahead else total
+      pure (total, (d, n, actual) : concatMap snd kids)
 
 -- | The statement-wide execution lane (explain.md §4): a write is buffered; a top-level WITH or
 -- set operation is deferred; a bounded pull scan streams; everything else is buffered.

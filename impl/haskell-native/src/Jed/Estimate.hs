@@ -43,7 +43,7 @@ module Jed.Estimate
   , Est (..)
   , emptyEst
   , estCost
-  , ENode (ENodeP, ENode, enLabel, enDetail, enEst, enKids, enProbe, enVerbose, enExtra, enOutput)
+  , ENode (ENodeP, ENode, enLabel, enDetail, enEst, enKids, enProbe, enVerbose, enExtra, enOutput, enPreloadedInner)
   , leafNode
   , requiredInput
   , orderStatistic
@@ -906,13 +906,14 @@ data ENode = ENodeP
   , enProbe :: Maybe (IORef Int64) -- ^ EXPLAIN ANALYZE: the node's exclusive actual cost (explain.md §3)
   , enVerbose :: Maybe String -- ^ the VERBOSE detail, when it differs (explain.md §5)
   , enExtra :: [IORef Int64] -- ^ further probes whose work this node owns (a top node's stage)
+  , enPreloadedInner :: Maybe Bool -- ^ join checkpoint: was the inner materialized before the first step?
   , enOutput :: Maybe String -- ^ a SELECT root's VERBOSE `output=[…]` (rendered for the outermost only)
   }
 
 pattern ENode :: String -> String -> Est -> [ENode] -> ENode
-pattern ENode l d e k <- ENodeP l d e k _ _ _ _
+pattern ENode l d e k <- ENodeP l d e k _ _ _ _ _
   where
-    ENode l d e k = ENodeP l d e k Nothing Nothing [] Nothing
+    ENode l d e k = ENodeP l d e k Nothing Nothing [] Nothing Nothing
 {-# COMPLETE ENode #-}
 
 leafNode :: String -> String -> Est -> ENode

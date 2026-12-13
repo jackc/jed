@@ -21,9 +21,42 @@ evaluation is the one property no current core has.
   page service — then an independent review. Evaluator findings settle before storage builds on
   them.
 
+### Partial refresh to d2ba131fb, 2026-12-12
+
+The target is `d2ba131fb81233097f52e990f197be703a02fb75`, format v91 with
+1,061 SQL files. The experiment intentionally remains an in-memory engine with
+a read-only fixture loader. It does not install stored host functions or
+implement the persisted-signature checks for concrete host argument and
+result types introduced at this revision.
+
+The planner now costs alternatives to fixed-order index probes, caps hash
+matches when a complete primary key proves uniqueness and protects
+NULL-extended rows from unsafe expression and partial-index scans. It can
+push predicates into eligible LATERAL bodies and single-use query CTEs in
+writes. Reference counting covers recursive dependencies, nested scopes,
+window definitions, JSON_TABLE inputs and RETURNING expressions. The refresh
+also covers constant comparisons and differences of instants, text predicate
+safety and mixed-width floating-point key sets.
+
+The join executor materializes independent inputs before starting the join
+steps. The ANALYZE cost at a step includes work already done for later
+inputs, counted once in the parent. The filter sorter now uses the resolved
+subquery's correlation status, correcting [finding 60](../../impl/haskell-native/FINDINGS.md).
+Array subqueries and array aggregates share the [shape and lower-bound
+checks](aggregates.md#23-general-purpose-aggregates). Row-valued comparison and IN subqueries
+report `42883` for an incomparable pair.
+
+`mise run haskell-native:codegen --check` passed. In memory,
+`mise run haskell-native:conformance --match` passed all 475 records in the
+18 SQL files changed since `75c6c26fe`. A wider selection also passed all
+2,754 records in 122 files. The selections overlap. The wider run covered
+CTEs, joins, parameters and subqueries, plus targeted EXPLAIN, expression,
+array aggregate and join memory suites. These checks cover the implemented
+subset only.
+
 ### Partial refresh to 75c6c26fe, 2026-12-12
 
-The requested refresh targets `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`
+The previous refresh targeted `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`
 (format v91, 1,055 SQL files). Haskell remains an opt-in experiment. The engine runs in memory
 and can read shared fixtures. It still lacks a durable v91 writer.
 

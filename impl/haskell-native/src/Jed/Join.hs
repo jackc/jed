@@ -24,7 +24,7 @@ import Data.IORef
 import qualified Data.IntSet as IS
 import Data.Int (Int64)
 import Jed.Payload (entryBytes, rowBytesMasked)
-import Data.List (sortBy, sortOn)
+import Data.List (minimumBy, sortBy, sortOn)
 import Jed.Verbose (andChainSpell, filterSpell)
 import qualified Data.Map.Strict as M
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
@@ -37,7 +37,8 @@ import Jed.Casts (kindId, throwR)
 import Jed.Catalog
 import Jed.Encoding (encodeKey, fixedWidth, valueWidth)
 import Jed.Estimate
-import Jed.Regex (compileRegex, defaultMode)
+import Jed.Patterns (similarEscape)
+import Jed.Regex (compileRegex, defaultMode, foldPattern, Mode (..))
 import Jed.Expr hiding (cName)
 import Jed.Gen.Costs
 import Jed.Gen.Functions (FunctionFact (..), functionFacts)
@@ -68,6 +69,7 @@ data LeafIn = LeafIn
 data EdgeIn = EdgeIn
   { eiKind :: String
   , eiOn :: Maybe Expression
+  , eiMovedWhole :: Bool -- ^ all authored conjuncts are already in a derived body
   , eiHashBlocked :: Bool -- ^ an ON conjunct moved into a derived body is not hash-safe
   }
 
@@ -121,16 +123,34 @@ valueSafe e = case (exFolded e, exNode e) of
   (_, NColumn _) -> True
   (_, NParam _ _) -> True
   (_, NConst) -> True
+  (_, NCall n os) | n `elem` ["substr", "substring"] -> case os of
+    [s, i] -> sliceSafe s i
+    [s, i, len] -> sliceSafe s i && isInteger (exType len) && maybe False (\v -> isNull v || intOf v >= 0) (planLiteral len)
+    _ -> False
+  (_, NCall "regexp_like" (s : p : flags)) -> valueSafe s && provenRegexpLike p flags
   (_, NCall n os) -> n `elem` nonTrappingFunctions && all valueSafe os
   (_, NAdmitted "cast" [x]) -> castSafe (exType x) (exType e) && valueSafe x
   -- an integer / or % by a plan-time literal that is NULL or outside {0, -1} (planner.md §3.5)
   (_, NAdmitted k [x, d]) | k `elem` ["arith/", "arith%"] -> valueSafe x && maybe False divisorOk (planLiteral d)
   _ -> False
   where
+    sliceSafe s i = tKind (exType s) `elem` [KText, KBytea] && isInteger (exType i) && valueSafe s && valueSafe i
     divisorOk v = isNull v || (let i = toInteger (intOf v) in i /= 0 && i /= -1)
     -- only a cast pair the catalog classifies traps = false (functions.md §15); an identity cast
     -- has no row
     castSafe from to = any (\(f, t, _, traps, _) -> not traps && f == kindId (tKind from) && t == kindId (tKind to)) castFacts
+
+-- A case-insensitive pattern needs the precompiled program. A parameter
+-- can prove only a case-sensitive match. Never run the match in the proof.
+provenRegexpLike :: Expression -> [Expression] -> Bool
+provenRegexpLike p fs = case (planLiteral p, traverse planLiteral fs) of
+  (Just patternValue, Just flags)
+    | any isNull (patternValue : flags) -> True
+    | all (== 'i') options && (null options || all (isJust . exFolded) (p : fs)) ->
+        let patternText = textOf patternValue
+         in either (const False) (const True) (compileRegex defaultMode (if null options then patternText else foldPattern patternText))
+    where options = concatMap textOf flags
+  _ -> False
 
 pushSafe :: Expression -> Bool
 pushSafe e = case exFolded e of
@@ -154,6 +174,13 @@ pushSafe e = case exFolded e of
   where
     provenRegex op p = case (exFolded p, exNode p) of
       (Just _, _) -> True
+      (_, NCall "similar_to_escape" args) | op `elem` ["similar", "not similar"] ->
+        case traverse planLiteral args of
+          Just (pat : esc)
+            | any isNull (pat : esc) -> True
+            | otherwise -> either (const False) (const True)
+                (similarEscape (textOf pat) (textOf <$> listToMaybe esc) >>= compileRegex defaultMode {mDotAll = True})
+          _ -> False
       (_, NParam _ v) | op `elem` ["~", "!~"], not (isUnboundParam v) ->
         isNull v || either (const False) (const True) (compileRegex defaultMode (textOf v))
       _ -> False
@@ -269,15 +296,27 @@ prepareJoin (leafProbes, stepProbes) ins predsPer edges frame wh =
                 Just i | n >= 2 && not contradiction && pushSafe c && not (lateralAt i) && not (extended i) -> Just i
                 _ -> Nothing
         ]
-      pushedFor i = costOrder ([c | ons <- onPush, (c, Just t) <- ons, t == i] ++ [c | (c, Just t) <- wherePush, t == i])
+      pushedOn i = [c | ons <- onPush, (c, Just t) <- ons, t == i]
+      pushedFor i = costOrder (pushedOn i ++ [c | (c, Just t) <- wherePush, t == i])
+      -- On a NULL-extended input an expression bound may accept the
+      -- unmatched row after discarding a real match. A partial scan that
+      -- uses pushed ON terms must prove its predicate from ON alone (§9.3).
+      ordinaryIndexes l
+        | extended i && isJust wh =
+            [ (ix, p) | (ix, p) <- lPreds l
+                      , all ((>= 0) . ikColumn) (take 1 (ixKeys ix))
+                      , null (pushedOn i) || partialImplied (pushedOn i) p ]
+        | otherwise = lPreds l
+        where i = lOrd l
       -- an ON nothing was pushed out of stays the resolved expression, so EXPLAIN (VERBOSE) prints
       -- its written tree when the cost sort left it in order (planner.md §3.0)
       residualOn k
+        | eiMovedWhole (edges !! k) = Nothing
         | all (isNothing . snd) (onPush !! k), Just o <- eiOn (edges !! k) = Just o
         | otherwise = andChain [c | (c, Nothing) <- onPush !! k]
       residualWhere =
         if any (isJust . snd) wherePush then andChain [c | (c, Nothing) <- wherePush] else wh
-      accessPred i = andChain' (maybe [] conjunctsOf wh ++ [c | ons <- onPush, (c, Just t) <- ons, t == i])
+      accessPred i = andChain' (maybe [] conjunctsOf wh ++ pushedOn i)
       andChain' [] = Nothing
       andChain' xs = Just ((constExpr (vBool True)) {exNode = NChain xs, exFolded = Nothing})
       leaves =
@@ -285,7 +324,7 @@ prepareJoin (leafProbes, stepProbes) ins predsPer edges frame wh =
             { lPushed = pushedFor (lOrd l)
             , lAccessPred = accessPred (lOrd l)
             , lInventory = case liBase (lIn l) of
-                Just t -> inventory (lOff l) t (lPreds l) False (const False) (accessPred (lOrd l))
+                Just t -> inventory (lOff l) t (ordinaryIndexes l) False (const False) (accessPred (lOrd l))
                 Nothing -> []
             }
         | l <- leaves0
@@ -474,7 +513,21 @@ treeEstimate env tch st topN = go (length (sOrder st))
           fullLogical0 = if bound then fullPairs else satMulE (eLogical outerE) (eLogical innerPer)
           ons = [c | i <- stOns step, Just c <- [evResOnFull i]]
           applyOn rows = foldl (\r c -> estSel (predSel c) r) rows ons
-          (fullRows1, fullLogical1) = if bound then (fullPairs, fullLogical0) else (applyOn fullPairs, applyOn fullLogical0)
+          -- Hash keys covering a complete primary key prove at most
+          -- one match per opposite row (estimator.md §7.2). A prefix of
+          -- two or more relations can already contain duplicates.
+          covers l slots = case liBase (lIn l) of
+            Just table | not (null (tblPrimaryKey table)) ->
+              all (\c -> lOff l + c `elem` slots) (tblPrimaryKey table)
+            _ -> False
+          oneInner = covers innerLeaf [i | (_, i, _) <- stKeys step]
+          oneOuter = k == 2 && covers (leaves !! head (sOrder st)) [i | (i, _, _) <- stKeys step]
+          matches population pairs
+            | bound = pairs
+            | stAlg step == AlgHash = minimum (applyOn pairs : [population outerE | oneInner] ++ [population innerPer | oneOuter])
+            | otherwise = applyOn pairs
+          fullRows1 = matches eRows fullPairs
+          fullLogical1 = matches eLogical fullLogical0
           kinds = [eiKind (evEdges env !! i) | i <- stOns step]
           stepKind
             | any (`elem` ["left", "right", "full"]) kinds = head [x | x <- kinds, x `elem` ["left", "right", "full"]]
@@ -511,8 +564,10 @@ treeEstimate env tch st topN = go (length (sOrder st))
                   buildBytes = foldl satAddE 0 (map fst ws)
                   probeBytes = foldl satAddE 0 (map snd ws)
                   framed = foldl satAddE 0 [satAddE 4 (min a b) | (a, b) <- ws]
-                  extra = satAddE (satMulE (eRows innerPer) buildBytes) (satAddE (satMulE outerCalls probeBytes) (satMulE delivered framed))
-               in (addUnits rootUnits0 noUnits {uOther = extra}, delivered)
+                  -- Unmatched probes add a LEFT row but verify no entry.
+                  matched = if outerCalls < eRows outerE then ceilMulDiv outerCalls fullRows1 (eRows outerE) else fullRows1
+                  extra = satAddE (satMulE (eRows innerPer) buildBytes) (satAddE (satMulE outerCalls probeBytes) (satMulE matched framed))
+               in (addUnits rootUnits0 noUnits {uOther = extra}, matched)
             _ -> (rootUnits0, visited)
           onNodes = foldl satAddE 0 (map opNodes resOns)
           resOns = [c | i <- stOns step, Just c <- [evResOn env !! i]]
@@ -527,7 +582,7 @@ treeEstimate env tch st topN = go (length (sOrder st))
           keysNote = if stAlg step == AlgHash then "; keys=" ++ show (length (stKeys step)) else ""
           detail = stepKind ++ keysNote ++ (if null resOns then "" else "; on:conjuncts=" ++ show (sum (map (length . conjunctsOf) resOns)))
           vdetail = stepKind ++ keysNote ++ (if null resOns then "" else "; on=" ++ filterSpell resOns)
-       in (rootE, (ENode label detail rootE [outerN, innerNode]) {enProbe = Just (evStepProbes env !! (k - 1)), enVerbose = Just vdetail})
+       in (rootE, (ENode label detail rootE [outerN, innerNode]) {enProbe = Just (evStepProbes env !! (k - 1)), enPreloadedInner = Just (not (bound || lateral)), enVerbose = Just vdetail})
     -- selectivity uses the residual ON (estimator.md §8.3)
     evResOnFull i = evResOn env !! i
 
@@ -703,17 +758,36 @@ choose env sh orderKeys tch =
          in case inlRule of
               Just c -> Access c True (o - 1)
               Nothing -> Access (if isBaseLeaf l || isJust (liBase (lIn l)) then legacyCandidate (lInventory l) else fullCandidate) False (-1)
-      -- the fixed authored-order plan
-      fixedSteps =
-        [ let acc = legacyAccess o
-              hk = if n == 2 && eiKind (evEdges env !! 0) `elem` ["inner", "left"] && isJust (eiOn (evEdges env !! 0)) && not (acINL acc) && not (any (liLateral . lIn) ls) then hashKeysStaged env [0] 1 [0] else Nothing
-           in Step (if acINL acc then AlgINL else maybe AlgNested (const AlgHash) hk) [o - 1 | isJust (eiOn (evEdges env !! (o - 1)))] (fromMaybe [] hk)
-        | o <- [1 .. n - 1]
-        ]
-      fixedState = State [0 .. n - 1] (map legacyAccess [0 .. n - 1]) fixedSteps emptyEst False
+      -- A fixed edge keeps the prefix and the authored ON. When the
+      -- staged rule finds a sibling probe, compare that exact probe with
+      -- ordinary accesses over the same input (estimator.md §9.2, §10.1).
+      fixedChoices p o =
+        let acc = legacyAccess o
+            edge = evEdges env !! (o - 1)
+            ons = [o - 1 | isJust (eiOn edge)]
+            append access alg ks = p {sOrder = sOrder p ++ [o], sAccess = sAccess p ++ [access],
+                                      sSteps = sSteps p ++ [Step alg ons ks], sOrdered = False}
+            stagedHash = if n == 2 && eiKind edge `elem` ["inner", "left"] && not (any (liLateral . lIn) ls)
+                         then hashKeysStaged env [0] 1 ons else Nothing
+            hk = hashKeys env (sOrder p) o ons
+            ordinary = [append (Access c False (-1)) alg ks
+                       | c <- lInventory (ls !! o)
+                       , (alg, ks) <- [(AlgHash, keys) | Just keys <- [hk]] ++ [(AlgNested, [])]]
+         in if acINL acc
+              then append acc AlgINL [] : ordinary
+              else [append acc (maybe AlgNested (const AlgHash) stagedHash) (fromMaybe [] stagedHash)]
+      stepFixed Nothing o = refresh env tch (State [o] [legacyAccess o] [] emptyEst False)
+      stepFixed (Just p) o = minimumBy (comparing stateCost <> compareState) (map (refresh env tch) (fixedChoices p o))
+      fixedState = foldl (\p o -> stepFixed (Just p) o) (stepFixed Nothing 0) [1 .. n - 1]
+      fixedPair =
+        let drivers = case lInventory (head ls) of
+              [] -> [fullCandidate]
+              cs -> cs
+         in pickMin (sortBy compareState (concat [fixedChoices (initial 0 c) 1 | c <- drivers]))
       allBaseInner = all isBaseLeaf ls && all (\e -> eiKind e `elem` ["inner", "cross"]) (evEdges env)
       selected
         | n == 2 && allBaseInner = twoRelation
+        | n == 2 && acINL (legacyAccess 1) && not (liLateral (lIn (head ls))) = fixedPair
         | n >= 3 && any isIsland (segments env) = nway
         | otherwise = fixedState
       isIsland = either (const False) (const True)
@@ -749,11 +823,6 @@ choose env sh orderKeys tch =
       -- §10: segments, DP per island through eight relations, greedy above
       nway =
         let segs = segments env
-            stepFixed mprefix o =
-              let acc = legacyAccess o
-               in case mprefix of
-                    Nothing -> refresh env tch (State [o] [acc] [] emptyEst False)
-                    Just p -> refresh env tch p {sOrder = sOrder p ++ [o], sAccess = sAccess p ++ [acc], sSteps = sSteps p ++ [Step (if acINL acc then AlgINL else AlgNested) [o - 1] []], sOrdered = False}
             run mprefix [] = mprefix
             run mprefix (Left o : rest) = run (Just (stepFixed mprefix o)) rest
             run mprefix (Right island : rest) = case searchIsland mprefix island of
@@ -910,28 +979,32 @@ execute env st pkOrdered zeroWindow m sink = do
             c <- atStage m caller (sink (assemble env p))
             unless c (writeIORef stopRef True)
             pure c
+  -- Independent inputs are materialized before any join runs. A
+  -- lateral right side of RIGHT/FULL cannot read its left side (42P10).
+  inputs <- forM (zip3 (tail (sOrder st)) (tail (sAccess st)) (sSteps st)) $ \(inner, access, step) -> do
+    let leaf = ls !! inner
+        kinds = [eiKind (evEdges env !! i) | i <- stOns step]
+        outerKind = case [x | x <- kinds, x `elem` ["left", "right", "full"]] of
+          (x : _) -> x
+          [] -> "inner"
+        perOuter = acINL access || (liLateral (lIn leaf) && outerKind `notElem` ["right", "full"])
+    rows <- if perOuter then pure [] else produceLeaf env m leaf access
+    when mem $ forM_ rows $ \r -> do
+      let bytes = relBytes env leaf r
+      admitBytes m "join relation row" bytes
+      modifyIORef' relHeld (+ bytes)
+    pure (inner, access, step, outerKind, perOuter, rows)
   let stepLoop acc [] = pure acc
-      stepLoop acc ((k, (inner, access, step)) : rest) = atStage m (Just (evStepProbes env !! k)) $ do
+      stepLoop acc ((k, (inner, access, step, outerKind, perOuter, innerRows)) : rest) = atStage m (Just (evStepProbes env !! k)) $ do
         let leaf = ls !! inner
             final = k == n - 1 && pkOrdered
             ons = [c | i <- stOns step, Just c <- [evResOn env !! i]]
-            kinds = [eiKind (evEdges env !! i) | i <- stOns step]
-            outerKind = case [x | x <- kinds, x `elem` ["left", "right", "full"]] of
-              (x : _) -> x
-              [] -> "inner"
         when (final && zeroWindow) $ writeIORef stopRef True
         out <- newIORef []
         let push p = if final then emitFinal p else do
               when mem $ admitBytes m "join combined row" (combinedBytes env (assemble env p))
               modifyIORef' out (p :)
               pure True
-        -- a RIGHT/FULL lateral inner cannot read its left side (42P10): it is constant per
-        -- evaluation of this join, materialized once
-        let perOuter = acINL access || (liLateral (lIn leaf) && outerKind `notElem` ["right", "full"])
-        innerRows <- if perOuter then pure [] else produceLeaf env m leaf access
-        when (mem && not perOuter) $ forM_ innerRows $ \r -> do
-          admitBytes m "join relation row" (relBytes env leaf r)
-          modifyIORef' relHeld (+ relBytes env leaf r)
         matchedInner <- newIORef IS.empty
         hashTable <- case stAlg step of
           AlgHash -> Just <$> buildHash m (stKeys step) env inner innerRows
@@ -988,7 +1061,7 @@ execute env st pkOrdered zeroWindow m sink = do
           when (k > 1) $ releaseBytes m "join step input" (sum (map (combinedBytes env . assemble env) acc))
           releaseBytes m "hash build entries" hashHeld
         stepLoop rows rest
-  final <- stepLoop start (zip [1 ..] (zip3 (tail (sOrder st)) (tail (sAccess st)) (sSteps st)))
+  final <- stepLoop start (zip [1 ..] inputs)
   -- every materialized relation is released after the join phase; the output buffer once emitted
   when mem $ readIORef relHeld >>= releaseBytes m "join relations"
   if n == 1 || not pkOrdered

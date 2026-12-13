@@ -13,6 +13,7 @@ module Jed.Query
   , mainDomain
   , addCteFor
   , refsInStatement
+  , recursiveCteOrder
   , CteDef (..)
   , runPlan
   , collectPlan
@@ -52,7 +53,7 @@ import Jed.Zone (utcZone)
 import Jed.Render (renderValue, renderJson, quoteJsonString)
 import qualified Data.Map.Strict as M
 import qualified Data.IntMap.Strict as IM
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Jed.Ast
 import Jed.AstUtil
 import Jed.Casts
@@ -151,7 +152,6 @@ data QCtx = QCtx
   , qcFkDefer :: Maybe (IORef [Snapshot -> IO ()]) -- ^ a data-modifying WITH's foreign-key checks, settled at its end (writable-cte.md §7)
   , qcInView :: Bool -- ^ planning a view body (a reference here is not one written outside any view, views.md §4.1)
   , qcCatalogBase :: Maybe Snapshot -- ^ a catalog relation's whole snapshot, when qcSnapshot is one domain (a view body plans against it)
-  , qcPerRowSubqueries :: Bool -- ^ planning a derived-table body: its uncorrelated subqueries run with the body, per row, not folded first (cost.md §3)
   , qcRan :: IORef [IO ()] -- ^ the uncorrelated subqueries run so far, newest first: each entry forgets its result (a discarded lane attempt, cost.md §6.1)
   , qcShapeOnly :: Bool -- ^ analysis only: a data-modifying statement stops once its RETURNING shape is known ('ReturningShape')
   , qcNested :: Bool -- ^ planning a body or subquery: a WITH here is a nested WITH node (cte.md §7)
@@ -215,11 +215,10 @@ markKeyBound ctx root = mapM_ (\arr -> registerInit ctx (\m -> () <$ exRun arr m
         , pointCapable et (exType s) ->
             [arr]
       _ -> []
-    -- both scalars, and the same type or both in the integer and decimal family without both being
-    -- decimal (memory.md §5.4 "Folded membership lists")
+    -- A folded membership list can also cross float widths (memory.md §5.4).
     pointCapable a b =
       scalarKind a && scalarKind b
-        && (tKind a == tKind b || (intOrDec a && intOrDec b && not (tKind a == KDecimal && tKind b == KDecimal)))
+        && (tKind a == tKind b || (isFloat a && isFloat b) || (intOrDec a && intOrDec b && not (tKind a == KDecimal && tKind b == KDecimal)))
     intOrDec t = isInteger t || tKind t == KDecimal
     scalarKind t = tKind t `elem` [KBool, KI16, KI32, KI64, KF32, KF64, KText, KDecimal, KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval]
 
@@ -238,6 +237,8 @@ data CteDef = CteDef
   , cdRefs :: Int
   , cdMaterialized :: Bool -- ^ cte.md §3: buffered once, each reference scans the buffer
   , cdInline :: Maybe (Statement, [(Name, IORef (Maybe [[Value]]))]) -- ^ an inlinable body and the CTEs visible at its definition (planner.md §3.4)
+  , cdRecursive :: Bool -- ^ use the seed estimate for references outside the recursive term
+  , cdLocal :: Bool -- ^ this buffer belongs to a nested WITH and can change between evaluations
   , cdStarHidden :: Int -- ^ trailing columns `*` skips (recursive-cte.md §9)
   }
 
@@ -260,14 +261,12 @@ planStatement ctx stmt = case stmt of
     _ -> planTail ctx inner ords lim off
   SWith recursive ctes body -> do
     forM_ (zip [0 :: Int ..] ctes) $ \(i, c) -> when (cteName c `elem` map cteName (take i ctes)) $ throwIO (sqlError "42712" ("WITH query name \"" ++ cteName c ++ "\" specified more than once"))
-    -- inside a nested WITH node an uncorrelated subquery runs per evaluation (cost.md §3)
-    let ctxW = if qcNested ctx then ctx {qcPerRowSubqueries = True} else ctx
     -- a RECURSIVE list is planned in dependency order; a cycle is mutual recursion (recursive-cte.md §3)
     ordered <- if recursive then either throwIO pure (recursiveCteOrder ctes) else pure (zip [0 :: Int ..] ctes)
     let refsOf i cte
           | recursive = sum (map (refsInStatement (cteName cte)) ([cteBody c | (j, c) <- zip [0 :: Int ..] ctes, j /= i] ++ [body]))
           | otherwise = sum (map (refsInStatement (cteName cte)) (map cteBody (drop (i + 1) ctes) ++ [body]))
-    ctx' <- foldM (\c (i, cte) -> addCte recursive c cte (refsOf i cte)) ctxW ordered
+    ctx' <- foldM (\c (i, cte) -> addCte recursive c cte (refsOf i cte)) ctx ordered
     p <- planStatement ctx' body
     -- a materialized buffer belongs to one execution of the owning query (a correlated nested
     -- WITH runs again per outer row)
@@ -277,13 +276,13 @@ planStatement ctx stmt = case stmt of
         -- primary; a materialized referenced body contributes once to the root
         cteNode (c, d) = do
           b <- plExplain (cdPlan d)
-          let mat = cdMaterialized d
+          let mat = cdMaterialized d || cdRecursive d
               be = enEst b
-          pure (ENode ("CTE " ++ cteName c) (if mat then "materialized" else "inlined") (Est (eRows be) (eLogical be) (if mat then eUnits be else noUnits)) [b | not (cdRefs d == 1 && isJust (cdInline d))])
+          pure (ENode ("CTE " ++ cteName c) (if cdRecursive d then "materialized; recursive" else if mat then "materialized" else "inlined") (Est (eRows be) (eLogical be) (if mat then eUnits be else noUnits)) [b | not (cdRefs d == 1 && isJust (cdInline d))])
         withNode = do
           pn <- plExplain p
           ds <- mapM cteNode defs
-          let extra = foldl addUnits noUnits [eUnits (enEst b) | (_, d) <- defs, cdMaterialized d, cdRefs d > 0, Just b <- [plExplain (cdPlan d)]]
+          let extra = foldl addUnits noUnits [eUnits (enEst b) | (_, d) <- defs, cdMaterialized d || cdRecursive d, cdRefs d > 0, Just b <- [plExplain (cdPlan d)]]
               pe = enEst pn
           pure (ENode "WITH" ("ctes=" ++ show (length ctes)) (Est (eRows pe) (eLogical pe) (addUnits (eUnits pe) extra)) (ds ++ [pn]))
     -- cleared after the run, not before: an initplan reading the buffer runs ahead of the primary
@@ -296,7 +295,12 @@ recursiveCteOrder :: [Cte] -> Either SqlError [(Int, Cte)]
 recursiveCteOrder ctes = go (zip [0 :: Int ..] ctes) []
   where
     names = map cteName ctes
-    depsOf (i, c) = [j | (j, n) <- zip [0 ..] names, j /= i, refsInStatement n (cteBody c) > 0]
+    -- Writes still execute in lexical order (writable-cte.md §3). A query
+    -- CTE may need to move ahead of a write which references it.
+    writes = not . isQueryStatement . cteBody
+    depsOf (i, c) =
+      [ j | (j, n) <- zip [0 ..] names, j /= i
+          , refsInStatement n (cteBody c) > 0 || (j < i && writes c && writes (ctes !! j)) ]
     go [] _ = Right []
     go remaining placed =
       case break (\x -> all (`elem` placed) (depsOf x)) remaining of
@@ -333,7 +337,7 @@ addCte recursive ctx cte refs
               then Just (cteBody cte, [(n, cdRows d) | (n, d) <- M.toList (qcCtes ctx)])
               else Nothing
       when (isNothing inline) $ readIORef inits >>= \is -> modifyIORef' (qcInits ctx) (++ is)
-      pure ctx {qcCtes = M.insert (cteName cte) (CteDef names (plTypes p) (plColls p) rows p refs materialized inline 0) (qcCtes ctx)}
+      pure ctx {qcCtes = M.insert (cteName cte) (CteDef names (plTypes p) (plColls p) rows p refs materialized inline False (qcNested ctx) 0) (qcCtes ctx)}
 
 -- | A recursive CTE (recursive-cte.md): anchor UNION [ALL] recursive term, materialized by the
 -- working-table fixpoint; the self-reference scans the working table.
@@ -401,7 +405,7 @@ addRecursiveCte ctx cte = do
               when c (go rest)
         go rows) Nothing False
   selfRows <- newIORef Nothing
-  let selfDef = CteDef allNames allTypes allColls selfRows selfPlan 1 False Nothing (length addedNames)
+  let selfDef = CteDef allNames allTypes allColls selfRows selfPlan 1 False Nothing False True (length addedNames)
       -- the recursive term carries the self-reference's added columns as hidden trailing outputs
       recSt' = if null addedNames then recSt else withCarried recSt
       withCarried st = case st of
@@ -489,8 +493,8 @@ addRecursiveCte ctx cte = do
               c <- sink row
               when c (go rest)
         go result
-      plan = Plan allNames allTypes allColls run Nothing False
-  pure ctx {qcCtes = M.insert name (CteDef allNames allTypes allColls rows plan 2 False Nothing 0) (qcCtes ctx)}
+      plan = Plan allNames allTypes allColls run (plExplain anchor) False
+  pure ctx {qcCtes = M.insert name (CteDef allNames allTypes allColls rows plan 2 False Nothing True (qcNested ctx) 0) (qcCtes ctx)}
   where
     -- each row is a cost-ceiling check point; CYCLE drops a row whose parent closed a cycle, then
     -- the added columns are computed from the row's own columns (and its parent's)
@@ -691,27 +695,38 @@ checkFrom name f = case f of
 refsInStatement :: Name -> Statement -> Int
 refsInStatement name st = case st of
   SSelect sel -> sum (map fromRefs (selFrom sel)) + exprsRefs (selectExprs sel)
-  SValues rows _ _ _ -> exprsRefs (concat rows)
+  SValues rows ords l o -> exprsRefs (concat rows ++ map oExpr ords ++ maybeToList l ++ maybeToList o)
   SSetOp a b _ _ -> refsInStatement name a + refsInStatement name b
   SQueryTail b ords l o -> refsInStatement name b + exprsRefs (map oExpr ords ++ maybeToList l ++ maybeToList o)
   SWith rec ctes body
-    -- a shadowing definition's own non-recursive body still reads the outer name
+    -- A recursive list binds all its names together. A shadowing
+    -- non-recursive definition still reads the outer name in its own body.
+    | rec && name `elem` map cteName ctes -> 0
     | name `elem` map cteName ctes ->
         let (before, shadow) = break ((== name) . cteName) ctes
-         in sum [refsInStatement name (cteBody c) | c <- before ++ [c | not rec, c <- take 1 shadow]]
+         in sum [refsInStatement name (cteBody c) | c <- before ++ take 1 shadow]
     | otherwise -> sum (map (refsInStatement name . cteBody) ctes) + refsInStatement name body
   SInsert {} -> maybe 0 (refsInStatement name) (insQuery st) + exprsRefs (concat (insRows st))
-  SUpdate {} -> sum (map fromRefs (updFrom st)) + exprsRefs (maybeToList (updWhere st) ++ map snd (updAssignments st))
-  SDelete {} -> sum (map fromRefs (delUsing st)) + exprsRefs (maybeToList (delWhere st))
+    + maybe 0 conflictRefs (insConflict st) + returningRefs (insReturning st)
+  SUpdate {} -> sum (map fromRefs (updFrom st)) + exprsRefs (maybeToList (updWhere st) ++ map snd (updAssignments st)) + returningRefs (updReturning st)
+  SDelete {} -> sum (map fromRefs (delUsing st)) + exprsRefs (maybeToList (delWhere st)) + returningRefs (delReturning st)
+  SMerge {} -> fromRefs (mrgSource st) + exprRefs (mrgOn st) + returningRefs (mrgReturning st)
+    + sum [exprsRefs (maybeToList (mwCondition w) ++ map snd (mwAssignments w) ++ mwValues w) | w <- mrgWhens st]
   _ -> 0
   where
+    returningRefs = maybe 0 (exprsRefs . map itemExpr . retItems)
+    conflictRefs c = exprsRefs ([x | (x, _, _, _) <- cfColumns c] ++ maybeToList (cfPredicate c) ++ map snd (cfAssignments c) ++ maybeToList (cfWhere c))
+    windowExpressions w = wsPartition w ++ map oExpr (wsOrder w)
+      ++ [x | frame <- maybeToList (wsFrame w), bound <- [wfStart frame, wfEnd frame], x <- maybeToList (fbOffset bound)]
+    jsonInputs col = [x | action <- [jcOnEmpty col, jcOnError col], x <- maybeToList (action >>= jbValue)]
+      ++ concatMap jsonInputs (jcChildren col)
     fromRefs f = case f of
       FTable qn _ _ -> if length qn == 1 && last qn == name then 1 else 0
       FJoin l r _ on _ _ -> fromRefs l + fromRefs r + exprsRefs (maybeToList on)
       FDerived b _ _ _ -> refsInStatement name b
-      FFunction fc _ _ _ _ -> exprsRefs (fArgs fc)
+      FFunction fc _ _ _ _ -> exprRefs (Call fc)
       FGrouped inner _ _ -> fromRefs inner
-      FJsonTable _ -> 0
+      FJsonTable jt -> exprsRefs (jtContext jt : map jpValue (jtPassing jt) ++ concatMap jsonInputs (jtColumns jt))
     exprsRefs = sum . map exprRefs
     exprRefs e = case e of
       Subquery b -> refsInStatement name b
@@ -719,8 +734,12 @@ refsInStatement name st = case st of
       In x vs (Just b) _ -> exprRefs x + exprsRefs vs + refsInStatement name b
       Quantified _ x _ a (Just b) -> exprRefs x + maybe 0 exprRefs a + refsInStatement name b
       ArrayCtor vs (Just b) -> exprsRefs vs + refsInStatement name b
+      WindowCall _ (Just w) _ -> exprsRefs (children e ++ windowExpressions w)
+      Stored _ x -> exprRefs x
       _ -> exprsRefs (children e)
-    selectExprs sel = map itemExpr (selItems sel) ++ maybeToList (selWhere sel) ++ selGroup sel ++ maybeToList (selHaving sel) ++ map oExpr (selOrder sel)
+    selectExprs sel = map itemExpr (selItems sel) ++ maybeToList (selWhere sel) ++ selGroup sel
+      ++ maybeToList (selHaving sel) ++ map oExpr (selOrder sel) ++ selDistinctOn sel
+      ++ concatMap (windowExpressions . snd) (selWindows sel) ++ maybeToList (selLimit sel) ++ maybeToList (selOffset sel)
 
 -- | A query with ORDER BY / LIMIT / OFFSET over an arbitrary inner query (a parenthesized one).
 planTail :: QCtx -> Statement -> [Order] -> Maybe Expr -> Maybe Expr -> IO Plan
@@ -938,6 +957,11 @@ fieldSelect r base name = do
 unfoldedArray :: SqlType -> Expression
 unfoldedArray t = (mkExpr t (\_ -> pure (nullOf t))) {exNode = NCall "$unfolded" []}
 
+-- Nested WITH bindings are local to a run of their owning body. Keep
+-- independent subqueries eligible for first-use folding (cte.md §7).
+readsLocalCte :: QCtx -> Statement -> Bool
+readsLocalCte ctx st = any (\(name, d) -> cdLocal d && refsInStatement name st > 0) (M.toList (qcCtes ctx))
+
 -- | ARRAY(subquery): the single column over every row (uncorrelated: an initplan).
 arraySubquery :: QCtx -> Resolver -> Statement -> IO Expression
 arraySubquery ctx r st = do
@@ -948,21 +972,52 @@ arraySubquery ctx r st = do
   let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
-  let perRowOnly = not trulyCorrelated && qcPerRowSubqueries ctx
+  let perRowOnly = not trulyCorrelated && readsLocalCte ctx st
       correlated = trulyCorrelated || perRowOnly
   when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery must return only one column")
-  let t = tArray (head (plTypes p))
-      build rows = vArray t (if null rows then arrayEmpty else arrayVector (map head rows))
+  let item = head (plTypes p)
+      t = tArray (if tKind item == KUnknown then tText else item)
+      coll = if null (plColls p) then collNone else collAsColumn (head (plColls p))
+      subNode = NSub trulyCorrelated (maybe 0 (estCost . enEst) (plExplain p)) []
+      build [] = pure (vArray t arrayEmpty)
+      build rows
+        | tKind item == KArray = do
+            let values = map head rows
+            checkArrayInput Nothing (head values)
+            mapM_ (checkArrayInput (Just (head values))) (tail values)
+            pure (stackArrayValues t values)
+        | otherwise = pure (vArray t (arrayVector (map head rows)))
   if correlated
-    then pure . mkExpr t $ \m -> do
+    then pure . (\e -> e {exColl = coll, exNode = subNode}) . mkExpr t $ \m -> do
       rows <- collectPlan p m
-      operation m
-      -- a correlated subquery's result is released once used (memory.md §5.3)
+      result <- build rows
       releaseRows m "subquery result" rows
-      pure (build rows)
+      operation m
+      pure result
     else do
-      once <- initOnce ctx (\m -> build <$> collectPlan p m)
-      pure (mkConst t once)
+      once <- initOnce ctx (\m -> collectPlan p m >>= build)
+      pure (mkConst t once) {exColl = coll, exNode = subNode}
+
+-- ARRAY(query) and array_agg(anyarray) share the ordered shape
+-- checks in aggregates.md §23. The outer dimension is always one-based.
+checkArrayInput :: Maybe Value -> Value -> IO ()
+checkArrayInput first v
+  | isNull v = throwIO (sqlError "22004" "cannot accumulate null arrays")
+  | Just ref <- first =
+      let a = arrOf ref
+       in unless (arrDims a == dims && arrLower a == arrLower (arrOf v)) $
+            throwIO (sqlError "2202E" "cannot accumulate arrays of different dimensionality")
+  | null dims = throwIO (sqlError "2202E" "cannot accumulate empty arrays")
+  | length dims >= 6 = throwIO (sqlError "54000" "number of array dimensions exceeds the maximum allowed")
+  | otherwise = pure ()
+  where
+    dims = arrDims (arrOf v)
+
+stackArrayValues :: SqlType -> [Value] -> Value
+stackArrayValues t [] = vArray t arrayEmpty
+stackArrayValues t vs@(v : _) =
+  let a = arrOf v
+   in vArray t (SqlArr (length vs : arrDims a) (1 : arrLower a) (concatMap (arrElems . arrOf) vs))
 
 -- | x op ANY/ALL(SELECT …) (array-functions.md §11.6): the same fold over the result rows.
 quantSubquery :: QCtx -> Resolver -> String -> Expr -> String -> Statement -> IO Expression
@@ -974,7 +1029,7 @@ quantSubquery ctx r op lhs quant st = do
   let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
-  let perRowOnly = not trulyCorrelated && qcPerRowSubqueries ctx
+  let perRowOnly = not trulyCorrelated && readsLocalCte ctx st
       correlated = trulyCorrelated || perRowOnly
   when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery has too many columns")
   x <- resolve r lhs (Just (head (plTypes p)))
@@ -1022,7 +1077,7 @@ rowBody ctx r lhs st = do
   let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
-  let perRowOnly = not trulyCorrelated && qcPerRowSubqueries ctx
+  let perRowOnly = not trulyCorrelated && readsLocalCte ctx st
       correlated = trulyCorrelated || perRowOnly
   when (length (plTypes p) < n) $ throwIO (sqlError "42601" "subquery has too few columns")
   when (length (plTypes p) > n) $ throwIO (sqlError "42601" "subquery has too many columns")
@@ -1043,7 +1098,7 @@ rowBodyRows ctx p correlated
 rowComparison :: QCtx -> Resolver -> String -> Expr -> Statement -> IO Expression
 rowComparison ctx r op0 lhs st = do
   (p, correlated, x) <- rowBody ctx r lhs st
-  either (\_ -> throwIO (typeMismatch ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op0 ++ " record"))) pure (compatible (exType x) (bodyRecord p))
+  either (\_ -> throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op0 ++ " record"))) pure (compatible (exType x) (bodyRecord p))
   rowsOf <- rowBodyRows ctx p correlated
   let op = if op0 == "!=" then "<>" else op0
   pure . (\e -> e {exNode = NSub correlated (maybe 0 (estCost . enEst) (plExplain p)) [x]}) . mkExpr tBool $ \m -> do
@@ -1060,7 +1115,7 @@ rowComparison ctx r op0 lhs st = do
 rowMembership :: QCtx -> Resolver -> Expr -> Statement -> Bool -> IO Expression
 rowMembership ctx r lhs st neg = do
   (p, correlated, x) <- rowBody ctx r lhs st
-  either (\_ -> throwIO (typeMismatch ("operator does not exist: " ++ typeName (exType x) ++ " = record"))) pure (compatible (exType x) (bodyRecord p))
+  either (\_ -> throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " = record"))) pure (compatible (exType x) (bodyRecord p))
   rowsOf <- rowBodyRows ctx p correlated
   pure . (\e -> e {exNode = NSub correlated (maybe 0 (estCost . enEst) (plExplain p)) [x]}) . mkExpr tBool $ \m -> do
     operation m
@@ -1107,7 +1162,7 @@ subqueryExpr ctx r st isExists = do
   let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
-  let perRowOnly = not trulyCorrelated && qcPerRowSubqueries ctx
+  let perRowOnly = not trulyCorrelated && readsLocalCte ctx st
       correlated = trulyCorrelated || perRowOnly
   unless isExists $ when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery must return only one column")
   let t = if isExists then tBool else head (plTypes p)
@@ -1139,7 +1194,7 @@ membershipExpr ctx r subj st neg = do
   let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
-  let perRowOnly = not trulyCorrelated && qcPerRowSubqueries ctx
+  let perRowOnly = not trulyCorrelated && readsLocalCte ctx st
       correlated = trulyCorrelated || perRowOnly
   when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery has too many columns")
   s <- resolve r subj (Just (head (plTypes p)))
@@ -1426,10 +1481,10 @@ planFrom ctx from = case from of
     -- a bare VALUES body is the Values relation itself: no projection of its own (cost.md §3)
     (run, node) <- case st of
       SValues rows [] Nothing Nothing -> do
-        (_, _, r) <- planValuesRel ctx rows
+        (_, _, ops, r) <- planValuesRel ctx rows
         probe <- newProbe
         let k = fromIntegral (length rows)
-        pure (staged (Just probe) r, Just ((leafNode "Values" ("rows=" ++ show k) (Est k k noUnits {uProduced = k})) {enProbe = Just probe}))
+        pure (staged (Just probe) r, Just ((leafNode "Values" ("rows=" ++ show k) (Est k k noUnits {uProduced = k, uOps = ops})) {enProbe = Just probe}))
       _ -> pure (plRun p, plExplain p)
     -- a converted view reference keeps the view's own column names as its whole-row fields
     let wholeNames = case viewBody >>= \vn -> M.lookup vn (snViews (qcSnapshot ctx)) of
@@ -2529,6 +2584,7 @@ planMultiFrom ctx frame froms edgeSyn = do
           Stored mk x | mk == movedOnMarker -> [x]
           _ -> []
         moved = maybe [] movedOf on
+        movedWhole = not (null moved) && length moved == maybe 0 (length . conjuncts) on
     -- the conjuncts moved into a body keep the hash-join gate's view of the authored ON
     rMoved <- newResolver (qcArgs ctx) prefixBindings frame (qcOuter ctx) (queryHooks ctx) Nothing
     movedSafe <- fmap and . forM moved $ \x -> (hashSafeConjunct <$> resolveFoldedPredicate rMoved x) `catch` \(_ :: SqlError) -> pure False
@@ -2540,7 +2596,7 @@ planMultiFrom ctx frame froms edgeSyn = do
     mapM_ (markKeyBound ctx) cond
     tc <- touched r0
     modifyIORef' onTouched (IS.union tc)
-    pure (EdgeIn (if kind == "inner" && isNothing cond then "cross" else kind) cond (not movedSafe))
+    pure (EdgeIn (if kind == "inner" && isNothing cond then "cross" else kind) cond movedWhole (not movedSafe))
   let offs = scanl (+) 0 (map length leafBindings)
   preds <- forM (zip rels offs) $ \(rl, off) -> case relTable rl of
     Just (t, _) -> resolveIndexPredicatesAt off (queryHooks ctx) t
@@ -3451,7 +3507,10 @@ accumulate' :: Meter -> AggSpec -> AggState -> Value -> Maybe Value -> (SqlType 
 accumulate' m spec st v extra firstFold = case agName spec of
   n | n `elem` jsonAggregates -> pure st {asList = asList st ++ [v], asSeen = asSeen st ++ [fromMaybe (nullOf tUnknown) extra]}
   "count" -> pure st {asCount = asCount st + (if isNull v then 0 else 1)}
-  "array_agg" -> pure st {asList = asList st ++ [v]}
+  "array_agg" -> do
+    when (maybe False (\a -> tKind (exType a) == KArray) (agArg spec)) $
+      checkArrayInput (listToMaybe (asList st)) v
+    pure st {asList = asList st ++ [v]}
   _ | isNull v -> pure st
   -- a host aggregate's strict transition (extensibility.md §4.2.3 "Folding")
   n | Just h <- hostAggOf m n ->
@@ -3494,7 +3553,6 @@ accumulate' m spec st v extra firstFold = case agName spec of
   n | n `elem` ["bool_and", "every"] -> pure st {asValue = Just (vBool (boolOf v && maybe True boolOf (asValue st)))}
   "bool_or" -> pure st {asValue = Just (vBool (boolOf v || maybe False boolOf (asValue st)))}
   "string_agg" -> pure st {asList = asList st ++ [v], asSeen = asSeen st ++ [fromMaybe (nullOf tText) extra]}
-  "array_agg" -> pure st {asList = asList st ++ [v]}
   n | n `elem` bitAggs -> do
     let op = case n of
           "bit_and" -> (.&.)
@@ -3746,14 +3804,8 @@ finalizeAgg spec st = case agName spec of
           else pure (vText (concat (zipWith (\i v -> (if i == 0 then "" else textOf' (asSeen st !! i)) ++ textOf v) [0 :: Int ..] (asList st))))
   "array_agg"
     | null (asList st) -> pure (nullOf (agType spec))
-    | maybe False (\a -> tKind (exType a) == KArray) (agArg spec) -> do
-        -- array inputs stack into one more dimension (PostgreSQL's array_agg(anyarray))
-        when (any isNull (asList st)) $ throwIO (sqlError "22004" "cannot accumulate null arrays")
-        let arrs = [a | v <- asList st, DArray a <- [vDatum v]]
-            dims0 = arrDims (head arrs)
-        when (null dims0) $ throwIO (sqlError "2202E" "cannot accumulate empty arrays")
-        when (any (\a -> arrDims a /= dims0) arrs) $ throwIO (sqlError "2202E" "cannot accumulate arrays of different dimensionality")
-        pure (vArray (agType spec) (SqlArr (length arrs : dims0) (1 : arrLower (head arrs)) (concatMap arrElems arrs)))
+    | maybe False (\a -> tKind (exType a) == KArray) (agArg spec) ->
+        pure (stackArrayValues (agType spec) (asList st))
     | otherwise -> pure (vArray (agType spec) (arrayVector (asList st)))
   n | n `elem` statOne -> case asStat st of
     SNone -> pure nul
@@ -4474,7 +4526,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
 -- VALUES and set operations ------------------------------------------------------------------------
 
 -- | A VALUES relation: each row's expressions, typed by set-operation unification.
-planValuesRel :: QCtx -> [[Expr]] -> IO ([SqlType], [Coll], Meter -> ([Value] -> IO Bool) -> IO ())
+planValuesRel :: QCtx -> [[Expr]] -> IO ([SqlType], [Coll], Int64, Meter -> ([Value] -> IO Bool) -> IO ())
 planValuesRel ctx rows = do
   let width = length (head rows)
   forM_ rows $ \row -> when (length row /= width) $ throwIO (syntaxError "VALUES lists must all be the same length")
@@ -4523,15 +4575,15 @@ planValuesRel ctx rows = do
     case merged of
       Right m -> pure (if cConflict m then collAsColumn m else m)
       Left e -> throwIO e
-  pure (types, colls, run)
+  pure (types, colls, sum (map opNodes (concat exprs)), run)
 
 planValuesQuery :: QCtx -> [[Expr]] -> [Order] -> Maybe Expr -> Maybe Expr -> IO Plan
 planValuesQuery ctx rows ords lim off = do
-  (types, colls, run) <- planValuesRel ctx rows
+  (types, colls, ops, run) <- planValuesRel ctx rows
   let names = ["column" ++ show i | i <- [1 .. length types]]
       sel = Select [Item (Star []) Nothing] Nothing ords lim off False [] [] Nothing [] [] False
       k = fromIntegral (length rows)
-      vEst = Est k k noUnits {uProduced = k}
+      vEst = Est k k noUnits {uProduced = k, uOps = ops}
       vNode = ENode "Subquery *VALUES*" "-" vEst [leafNode "Values" ("rows=" ++ show k) vEst]
       rel = Rel [(binding ["*VALUES*"] n t) {bColl = c} | (n, t, c) <- zip3 names types colls] run Nothing ["*VALUES*"] (Just vNode) IS.empty
   frame <- newFrame
@@ -5465,7 +5517,7 @@ pushOnIntoBodies ctx sel = do
         owner <- ownerOf c
         case owner of
           Nothing -> pure Nothing
-          Just l -> case [f | f@(FDerived _ (Just l') _ False) <- side, l' == l] of
+          Just l -> case [f | f@(FDerived _ (Just l') _ _) <- side, l' == l] of
             [d] -> do
               (s', moved) <- pushIntoBodies0 ctx (Select [Item (Star []) Nothing] Nothing [] Nothing Nothing False [] [] Nothing [] [] False) {selFrom = [d], selWhere = Just c}
               case (selFrom s', moved, selWhere s') of
@@ -5500,7 +5552,7 @@ pushOnIntoBodies ctx sel = do
                 -- nothing moved: the ON stays as written (EXPLAIN prints its written tree)
                 (_, []) | not (null residual) -> on
                 ([], []) -> Lit LWord "true"
-                ([], _) -> foldl1 (Binary "and") (Lit LWord "true" : kept')
+                ([], _) -> foldl1 (Binary "and") kept'
                 _ -> foldl1 (Binary "and") kept'
           case joinedRev of
             FJoin l2 r2 _ _ _ _ -> pure (FJoin l2 r2 kind (Just onExpr) u n)
@@ -5639,7 +5691,9 @@ pushIntoBodies0 ctx sel = case selWhere sel of
                       fmap (\mp -> (f, mp)) (pushableMapping f [nm | (_, nm) <- refs])
                 _ -> Nothing
     isDerived f = case f of
-      FDerived _ _ _ lat -> not lat
+      -- Only body pushdown is legal for correlated LATERAL. Plan the
+      -- rewritten syntax below the original dependency fence.
+      FDerived {} -> True
       _ -> False
     owner infos (q, nm) = case q of
       Just qual -> case [(f, l) | (f, Just l, _) <- infos, l == qual] of
@@ -5693,6 +5747,7 @@ pushIntoBodies0 ctx sel = case selWhere sel of
       (Just l, Just ns) -> Just [Item (ColName [l, n]) Nothing | n <- ns]
       _ -> Nothing
     outputNamesPure f = case f of
+      FTable [n] _ cols | Just d <- M.lookup n (qcCtes ctx) -> Just (cols ++ drop (length cols) (cdNames d))
       FTable qn _ cols -> case lookupTable (qcSnapshot ctx) (last qn) of
         Just t -> Just (cols ++ drop (length cols) (map colName (tblColumns t)))
         Nothing -> Nothing
@@ -6200,11 +6255,11 @@ discardSafe e
   where
     safeAdmitted = ["cast", "neg", "not", "arith", "arith/", "arith%", "isnull", "isnotnull", "distinct", "notdistinct", "case", "coalesce", "greatest", "nullif", "like", "notlike"]
     unsafeCalls = ["uuidv4", "gen_random_uuid", "uuidv7", "clock_timestamp", "nextval", "currval", "setval", "lastval", "similar", "not similar", "substring", "regexp_replace", "regexp_match", "regexp_matches", "regexp_split_to_array", "regexp_split_to_table", "regexp_count", "regexp_instr", "regexp_like", "regexp_substr"]
-    -- the same type, or both in the integer and decimal family; a NULL-typed side never (memory.md §5.4)
+    -- The key point families include both float widths (memory.md §5.4).
     samePointType et st =
       let numeric t = isInteger t || tKind t == KDecimal
           untyped t = tKind t == KUnknown
-       in not (untyped et || untyped st) && (tKind et == tKind st || (numeric et && numeric st))
+       in not (untyped et || untyped st) && (tKind et == tKind st || (numeric et && numeric st) || (isFloat et && isFloat st))
     scalarType t = tKind t `elem` [KBool, KI16, KI32, KI64, KF32, KF64, KText, KDecimal, KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KInterval, KUnknown]
 
 -- | The context a recursive CTE's reference is met in (recursive-cte.md §6, PostgreSQL's
