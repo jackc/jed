@@ -179,6 +179,8 @@ final class RecursivePlan implements QueryPlan {
             RowSpool kept = next; next = null; return kept;
         } finally { if (held != 0) account.release(held); term.close(); if (next != null) next.close(); }
     }
+    // The recursive edge contributes no estimated work. Only the seed is visible (estimator.md §7).
+    @Override public PlanNode explain(boolean verbose) { return anchor.explain(verbose); }
     @Override public List<String> names() { return names; }
     @Override public List<SqlType> types() { return types; }
     @Override public List<CollationDerivation> collations() { return collations; }

@@ -52,6 +52,9 @@ final class MemoryDomain implements AutoCloseable {
     }
     Engine.Snapshot snapshot() { return snapshot; }
     long storageBytes() { return high * pageSize; }
+    IntegrityCheck.Images integrityImages() {
+        return new IntegrityCheck.Images(pager, high, new PagePointer(catalogTree.rootPage(), catalogTree.rootTag()), null, free.clone(), null);
+    }
     int pageSize() { return pageSize; }
     AutoCloseable pin(Engine.Snapshot value) {
         synchronized (pins) { pins.merge(value, 1, Integer::sum); }

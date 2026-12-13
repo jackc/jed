@@ -11,7 +11,15 @@ import java.util.Map;
  */
 final class HostRegistry {
     enum CastContext { EXPLICIT, ASSIGNMENT, IMPLICIT }
-    record Cast(SqlType source, SqlType target, HostFunction function, CastContext context) { }
+    record Cast(SqlType source, SqlType target, HostFunction function, CastContext context, int cost) {
+        Cast(SqlType source, SqlType target, HostFunction function, CastContext context) { this(source, target, function, context, 10); }
+    }
+    final Map<String, Integer> components = new LinkedHashMap<>();
+    final Map<Object, Integer> ranks = new java.util.IdentityHashMap<>();
+    int rank(Object entry) { return ranks.getOrDefault(entry, Integer.MAX_VALUE); }
+    void place(Object entry, String component) {
+        ranks.put(entry, components.computeIfAbsent(component, ignored -> components.size()));
+    }
     record Operator(String symbol, HostFunction function, SqlType left, SqlType right, String commutator, int restrict) {
         Operator(String symbol, HostFunction function, SqlType left, SqlType right, String commutator) { this(symbol, function, left, right, commutator, 0); }
         Operator(String symbol, HostFunction function, SqlType left, SqlType right) { this(symbol, function, left, right, null); }
@@ -22,12 +30,20 @@ final class HostRegistry {
     final List<Operator> operators = new ArrayList<>();
     final List<Operator> prefixes = new ArrayList<>();
 
+    final Map<String, List<HostSignature>> signatures = new LinkedHashMap<>();
     final Map<String,HostKernel> kernels = new LinkedHashMap<>();
     final List<RoutineCatalog.Aggregate> kernelAggregates = new ArrayList<>();
+    final Map<String, java.util.function.Function<SqlType,HostAggregate>> polymorphicAggregates = new LinkedHashMap<>();
+    final Map<String, HostSet> setKernels = new LinkedHashMap<>();
+    final List<RoutineCatalog.Function> sets = new ArrayList<>();
+    final Map<RoutineCatalog.Function, HostSet> setFunctions = new LinkedHashMap<>();
+    final Map<String, HostWindow> windowKernels = new LinkedHashMap<>();
+    final List<RoutineCatalog.Function> windows = new ArrayList<>();
+    final List<HostOrderedSet> ordered = new ArrayList<>();
     final List<HostAggregate> aggregates = new ArrayList<>();
 
     HostRegistry copy() {
-        HostRegistry r = new HostRegistry(); r.types.putAll(types); r.casts.addAll(casts); r.operators.addAll(operators); r.prefixes.addAll(prefixes); r.aggregates.addAll(aggregates); r.kernelAggregates.addAll(kernelAggregates); r.kernels.putAll(kernels); return r;
+        HostRegistry r = new HostRegistry(); signatures.forEach((name,list) -> r.signatures.put(name,new ArrayList<>(list))); r.components.putAll(components); r.ranks.putAll(ranks); r.types.putAll(types); r.casts.addAll(casts); r.operators.addAll(operators); r.prefixes.addAll(prefixes); r.aggregates.addAll(aggregates); r.ordered.addAll(ordered); r.windows.addAll(windows); r.sets.addAll(sets); r.setFunctions.putAll(setFunctions); r.setKernels.putAll(setKernels); r.windowKernels.putAll(windowKernels); r.polymorphicAggregates.putAll(polymorphicAggregates); r.kernelAggregates.addAll(kernelAggregates); r.kernels.putAll(kernels); return r;
     }
 
     void registerAggregate(List<HostFunction> functions, HostAggregate aggregate) {

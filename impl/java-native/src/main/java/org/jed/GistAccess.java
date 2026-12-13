@@ -2,6 +2,8 @@ package org.jed;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.ArrayList;
+import java.util.function.Predicate;
 
 /** GiST bounds (one component per key column), behind primary and ordered bounds and before GIN. */
 final class GistAccess {
@@ -10,8 +12,10 @@ final class GistAccess {
      * {@code @>} query in a multi-column bound, gist.md §5.2); a {@code null} query is an operand deferred
      * to first use at plan time.
      */
-    record Bound(Engine.Index index, List<SqlValue> queries, List<String> strategies) {}
-    private record Component(SqlValue query, String strategy) {}
+    record Bound(Engine.Index index, List<SqlValue> queries, List<String> strategies, List<Predicate<byte[]>> tests) {}
+    private record Component(SqlValue query, String strategy, Predicate<byte[]> test) {
+        Component(SqlValue query, String strategy) { this(query, strategy, null); }
+    }
     private GistAccess() {}
     static Bound find(Engine.Table table, List<String> names, String alias, SqlParser.Expr predicate, ScalarPlan.Resolver constants, CostMeter meter) {
         return find(table, names, alias, predicate, constants, meter, true);
@@ -28,18 +32,19 @@ final class GistAccess {
                 || !HostDependencies.matches(index.hostDependencies(), meter)
                 || !HostDependencies.inferred(index, table, constants.queryEnvironment())) continue;
             boolean multi = index.keys().size() > 1;
+            var tests = new ArrayList<Predicate<byte[]>>();
             java.util.ArrayList<SqlValue> queries = new java.util.ArrayList<>(); java.util.ArrayList<String> strategies = new java.util.ArrayList<>();
             for (Engine.IndexKey key : index.keys()) {
                 Component component = component(table, key, names, alias, predicate, constants, meter, evaluate, multi);
                 if (component == null) break;
-                queries.add(component.query()); strategies.add(component.strategy());
+                queries.add(component.query()); strategies.add(component.strategy()); tests.add(component.test());
             }
             if (queries.size() != index.keys().size()) continue;
             // A partial index holds only its qualifying rows: it serves only a WHERE implying its predicate (gist.md §5.1).
             if (!admits(table, index, names, alias, predicate, constants, meter)) continue;
             // A bound with no constrained column left falls back to the full scan.
             if (strategies.stream().allMatch("any"::equals)) continue;
-            return new Bound(index, java.util.Collections.unmodifiableList(queries), List.copyOf(strategies));
+            return new Bound(index, java.util.Collections.unmodifiableList(queries), List.copyOf(strategies), java.util.Collections.unmodifiableList(tests));
         }
         return null;
     }
@@ -48,35 +53,22 @@ final class GistAccess {
         SqlParser.Expr expected = normalizedKey(table, key);
         boolean range = key.type().kind() == SqlType.Kind.RANGE;
         HostGistOpclass opclass = GistTree.opclass(key);
+        var local = constants;
+        if (opclass != null && constants.queryEnvironment() != null) {
+            var bindings = new ArrayList<ScalarPlan.Binding>();
+            for (int i = 0; i < names.size(); i++) bindings.add(new ScalarPlan.Binding(List.of(alias == null ? table.name() : alias), names.get(i), table.columns().get(i).type()));
+            local = constants.queryEnvironment().resolver(bindings, new ScalarPlan.Frame());
+        }
         for (SqlParser.Expr term : FilterRules.terms(predicate)) {
-            if (!(term instanceof SqlParser.Binary binary)) continue;
-            if (opclass != null && !binary.op().equals("=")) {
-                // host-types.md §7.2: `col SYMBOL q`, resolved to one of the opclass's host operators, col uncast.
-                boolean reverse = !IndexAccess.normalize(binary.left(), names, alias).equals(expected);
-                if (reverse && !IndexAccess.normalize(binary.right(), names, alias).equals(expected)) continue;
-                ScalarPlan.Expression resolved;
-                try { resolved = constants.resolve(binary, null); }
-                catch (SqlException failure) { if (List.of("42703", "42P01", "42883", "42804", "42725").contains(failure.sqlState())) continue; throw failure; }
-                if (!(resolved.eval() instanceof HostFunctions.Call call) || call.function.arguments().size() != 2) continue;
-                if (!call.function.strict() || call.function.volatility() != HostFunction.Volatility.IMMUTABLE) continue;
-                int column = reverse ? 1 : 0;
-                SqlType left = call.function.arguments().get(column), right = call.function.arguments().get(1 - column);
-                if (left.kind() != SqlType.Kind.HOST || !left.hostType().equals(key.type().hostType()) || call.arguments.get(column).eval() instanceof HostCasts.CastEval) continue;
-                String symbol = binary.op();
-                if (reverse) {
-                    symbol = null;
-                    for (var op : HostCasts.registry(constants).operators)
-                        if (op.symbol().equals(binary.op()) && op.function() == call.function) { symbol = op.commutator(); break; }
+            if (opclass != null) {
+                if (!safeOthers(predicate, term, local)) continue;
+                if (!(term instanceof SqlParser.Binary b && b.op().equals("="))) {
+                    var found = hostComponent(opclass, key, expected, names, alias, term, local, meter, evaluate, null);
+                    if (found != null) return found;
+                    continue;
                 }
-                if (symbol == null || !opclass.accelerates(symbol, TypeDirectory.name(right))) continue;
-                var syntax = reverse ? binary.left() : binary.right();
-                ScalarPlan.Expression operand = call.arguments.get(1 - column);
-                if (!operand.constant() && !(syntax instanceof SqlParser.Name)) continue;
-                if (!evaluate && GinAccess.subquery(syntax)) return new Component(null, symbol);
-                SqlValue query = meter.unmetered(() -> operand.run(meter));
-                if (!query.isNull() && !HostCasts.base(query.type()).equals(HostCasts.base(right))) query = SqlCasts.cast(query, right, meter);
-                return new Component(query, symbol);
             }
+            if (!(term instanceof SqlParser.Binary binary)) continue;
             if (opclass != null && !opclass.accelerates("=", TypeDirectory.name(key.type()))) continue;
             String strategy = binary.op(); SqlParser.Expr operand;
             if (IndexAccess.normalize(binary.left(), names, alias).equals(expected)) operand = binary.right();
@@ -93,6 +85,90 @@ final class GistAccess {
             if (range && !query.isNull() && query.asRange().isEmpty() && strategy.equals("@>")) { if (multi) return new Component(query, "any"); continue; }
             if (!query.isNull() && !query.type().equals(key.type())) { try { query = SqlCasts.cast(query, key.type()); } catch (SqlException failure) { if (failure.sqlState().equals("22003")) continue; throw failure; } }
             return new Component(query, strategy);
+        }
+        return null;
+    }
+    static boolean safeOthers(SqlParser.Expr predicate, SqlParser.Expr selected, ScalarPlan.Resolver local) {
+        for (var term : FilterRules.terms(predicate)) if (term != selected) {
+            try {
+                if (FilterRules.safe(term, local)) continue;
+                if (term instanceof SqlParser.Binary b && List.of("&&", "@>", "<@").contains(b.op())
+                        && safeRange(b.left(), local) && safeRange(b.right(), local)) continue;
+            } catch (SqlException failure) { return false; }
+            return false;
+        }
+        return true;
+    }
+    private static boolean safeRange(SqlParser.Expr arg, ScalarPlan.Resolver resolver) {
+        var value = resolver.resolve(arg, null);
+        if (value.type().kind() != SqlType.Kind.RANGE) return false;
+        if (FilterRules.safe(arg, resolver)) return true;
+        if (!(arg instanceof SqlParser.Call call) || call.args().stream().anyMatch(a -> !(a instanceof SqlParser.Literal literal)
+                || literal.kind() == Lexer.Kind.STRING)) return false;
+        resolver.meter().unmetered(() -> value.run(resolver.meter()));
+        return true;
+    }
+    static boolean sibling(Engine.Table table, Engine.IndexKey key, List<String> names, String alias, SqlParser.Expr term,
+                           ScalarPlan.Resolver resolver, List<ScalarPlan.Binding> outer) {
+        return hostComponent(GistTree.opclass(key), key, normalizedKey(table, key), names, alias, term,
+                resolver, resolver.meter(), false, outer) != null;
+    }
+    private static Component hostComponent(HostGistOpclass opclass, Engine.IndexKey key, SqlParser.Expr expected,
+                                           List<String> names, String alias, SqlParser.Expr term, ScalarPlan.Resolver local,
+                                           CostMeter meter, boolean evaluate, List<ScalarPlan.Binding> outer) {
+        List<SqlParser.Expr> syntax;
+        if (term instanceof SqlParser.Call fn) syntax = fn.args();
+        else if (term instanceof SqlParser.Binary b) syntax = List.of(b.left(), b.right());
+        else return null;
+        ScalarPlan.Expression resolved;
+        try { resolved = local.resolve(term, null); }
+        catch (SqlException failure) { return null; }
+        if (!(resolved.eval() instanceof HostFunctions.Call call) || call.function.arguments().size() != syntax.size()
+                || !call.function.strict() || call.function.volatility() != HostFunction.Volatility.IMMUTABLE) return null;
+        var types = call.function.arguments();
+        for (int column = 0; column < syntax.size(); column++) {
+            if (!IndexAccess.normalize(syntax.get(column), names, alias).equals(expected)
+                    || types.get(column).kind() != SqlType.Kind.HOST || !types.get(column).hostType().equals(key.type().hostType())
+                    || call.arguments.get(column).eval() instanceof HostCasts.CastEval) continue;
+            HostGistOpclass.Prepare prepare = null;
+            String symbol;
+            if (term instanceof SqlParser.Binary b) {
+                symbol = b.op();
+                if (column == 1) {
+                    symbol = null;
+                    for (var op : HostCasts.registry(local).operators) if (op.symbol().equals(b.op()) && op.function() == call.function) {
+                        symbol = op.commutator(); break;
+                    }
+                }
+                if (symbol == null || !opclass.accelerates(symbol, TypeDirectory.name(types.get(1 - column)))) continue;
+            } else {
+                symbol = call.function.name();
+                for (var predicate : opclass.predicates()) if (predicate.position() == column && predicate.function().equals(symbol)
+                        && predicate.arguments().equals(types.stream().map(TypeDirectory::name).toList())) {
+                    prepare = predicate.prepare(); break;
+                }
+                if (prepare == null) continue;
+            }
+            boolean sawOuter = false, supported = true;
+            for (int i = 0; i < syntax.size(); i++) if (i != column) {
+                var arg = syntax.get(i);
+                if (arg instanceof SqlParser.Name) {
+                    if (outer != null ? !FilterRules.belongs(arg, outer) : FilterRules.belongs(arg, local.metadataBindings())) { supported = false; break; }
+                    sawOuter = true;
+                } else if (!call.arguments.get(i).constant()) { supported = false; break; }
+            }
+            if (!supported || outer != null && !sawOuter) continue;
+            if (!evaluate) return new Component(null, symbol);
+            var values = new ArrayList<SqlValue>();
+            for (int i = 0; i < syntax.size(); i++) if (i != column) {
+                int index = i;
+                var value = meter.unmetered(() -> SqlCasts.cast(call.arguments.get(index).run(meter), types.get(index), meter));
+                if (value.isNull()) return new Component(value, symbol);
+                values.add(value);
+            }
+            if (prepare == null) return new Component(values.getFirst(), symbol);
+            Predicate<byte[]> test = prepare.prepare(column, List.copyOf(values));
+            return new Component(values.isEmpty() ? SqlValue.ofBoolean(true) : values.getFirst(), symbol, test == null ? bound -> true : test);
         }
         return null;
     }
@@ -115,7 +191,7 @@ final class GistAccess {
                 if (query.isNull() || query.type().kind() == SqlType.Kind.RANGE && query.asRange().isEmpty()) return candidates; }
             Engine.Index index = bound.index(); GistTree tree = index.gist();
             if (tree == null) tree = GistTree.build(index.keys(), index.entries(), null);
-            tree.search(bound.queries(), bound.strategies(), meter, candidates::add); return candidates;
+            tree.search(bound.queries(), bound.strategies(), bound.tests(), meter, candidates::add); return candidates;
         } catch (IOException | RuntimeException failure) { candidates.close(); throw failure; }
     }
 }

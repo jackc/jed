@@ -67,7 +67,7 @@ final class LayoutKernels {
         b.registerKernel(new HostKernel(PREFIX + "prefix_all", IMMUTABLE, true, false, 1,
             (a, r) -> a.equals(List.of(SqlType.TEXT, SqlType.array(SqlType.TEXT))) && r == SqlType.TEXT,
             (a, r) -> SqlValue.ofText(a.getFirst().asText() + a.getLast())));
-        b.registerKernel(new HostKernel(PREFIX + "echo", STABLE, true, false, 1,
+        b.registerKernel(new HostKernel(PREFIX + "echo", STABLE, true, false, 3,
             (a, r) -> a.equals(List.of(SqlType.TEXT)) && r == SqlType.TEXT, (a, r) -> a.getFirst()));
         b.registerKernel(new HostKernel(PREFIX + "versioned", IMMUTABLE, true, false, 1,
             (a, r) -> a.equals(List.of(SqlType.I64)) && r == SqlType.I64, (a, r) -> a.getFirst()));
@@ -77,7 +77,7 @@ final class LayoutKernels {
                 var items = new ArrayList<SqlValue>();
                 if (!a.getFirst().isNull()) items.addAll(a.getFirst().asArray().elements());
                 items.add(a.getLast()); return SqlValue.ofArray(r, SqlArray.vector(items));
-            }));
+            }, true));
         b.registerKernel(new HostKernel(PREFIX + "array_first", IMMUTABLE, true, false, 1,
             (a, r) -> a.size() == 1 && (r == SqlType.UNKNOWN || a.getFirst().kind() == SqlType.Kind.ARRAY && a.getFirst().element().equals(r)),
             (a, r) -> a.getFirst().asArray().size() == 0 ? SqlValue.nullValue(r) : a.getFirst().asArray().element(0)));

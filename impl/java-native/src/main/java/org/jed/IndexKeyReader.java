@@ -7,11 +7,15 @@ import java.util.List;
 final class IndexKeyReader {
     private IndexKeyReader() {}
     static byte[] primaryKey(byte[] entry, List<Engine.IndexKey> keys) {
+        return primaryKey(entry, keys, false);
+    }
+    static byte[] primaryKey(byte[] entry, List<Engine.IndexKey> keys, boolean rejectNulls) {
         Reader in = new Reader(entry);
         for (Engine.IndexKey key : keys) {
             in.mask = key.descending() ? 255 : 0;
             int tag = in.byteValue(); if (key.nullsFirst() != key.descending()) tag ^= 1;
             if (tag != 0 && tag != 1) throw invalid();
+            if (tag == 1 && rejectNulls) return null;
             if (tag == 0) in.value(key.type(), !key.collation().equals("C"), 0);
         }
         if (in.at == entry.length) throw invalid();

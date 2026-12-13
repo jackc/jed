@@ -1,5 +1,16 @@
 # Java experiment progress
 
+## 2026-12-12 — refresh to master `d2ba131fb` (format v91)
+
+The 1,061-file SQL inventories passed in all three storage modes on Java 25.
+This refresh adds host signatures, kernel declarations, function, operator,
+cast and aggregate DDL, stored dependency checks, ordered and moving
+aggregates, host set and window callbacks, host GIN and GiST planning,
+nearest-neighbor retrieval, DISTINCT ON streaming, recursive CTE and join
+estimates. The new integrity API checks a pinned generation, table and
+index pages, derived entries, free space and optional constraints. See
+[verification](VERIFICATION.md) for measured coverage by source revision.
+
 ## 2026-12-12 — incremental refresh to master `75c6c26fe` (format v91)
 
 Regenerated all 19 catalogs. The storage decoder validates JSONPath syntax

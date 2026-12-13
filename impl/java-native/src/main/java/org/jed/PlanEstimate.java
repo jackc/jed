@@ -85,9 +85,25 @@ final class PlanEstimate {
         for (SqlParser.Expr child : DefaultExpression.children(syntax)) n = add(n, hostWork(child, constants));
         return n;
     }
+    static boolean textSlots(SqlParser.Binary b) {
+        return List.of("similar", "not similar", "||", "like", "not like", "ilike", "not ilike", "~", "~*", "!~", "!~*").contains(b.op());
+    }
+    static HostRegistry.Cast textSlotCast(SqlType type, ScalarPlan.Resolver resolver) {
+        return !type.isHost() ? null : HostCasts.find(HostCasts.registry(resolver), type, SqlType.TEXT, HostRegistry.CastContext.IMPLICIT);
+    }
     /** The registered-cast calls a unifying expression or a built-in call's slot adds (host-types.md §5.2), one node each. */
     private static long hostConversions(SqlParser.Expr syntax, ScalarPlan.Resolver constants) {
         try {
+            if (syntax instanceof SqlParser.Binary b && textSlots(b)) {
+                var a = constants.resolve(b.left(), null).type();
+                var c = constants.resolve(b.right(), null).type();
+                if (!a.isHost() && !c.isHost()) return 0;
+                if (b.op().equals("||") && (a.isString() || c.isString())) return 1;
+                long n = (textSlotCast(a, constants) == null ? 0 : 1) + (textSlotCast(c, constants) == null ? 0 : 1);
+                if (n > 0 && b.right() instanceof SqlParser.Call translation && translation.name().equals("similar_to_escape")
+                        && translation.args().stream().allMatch(SqlParser.Literal.class::isInstance)) return n - 1;
+                return n;
+            }
             List<SqlParser.Expr> inputs;
             if (syntax instanceof SqlParser.Call call && !call.name().equals("coalesce")) {
                 SqlParser.Call converted = constants.hostConverted(call);

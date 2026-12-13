@@ -242,7 +242,8 @@ final class StoredRow implements PersistentTree.Record {
             byte[] content = in.raw(in.remaining());
             return new Cell(type, null, 0, content, 0, content.length, content.length, null, 0);
         }
-        SqlValue value() {
+        SqlValue value() { return value(false); }
+        SqlValue value(boolean inspect) {
             if (immediate != null) return immediate;
             byte[] bytes = stored;
             try {
@@ -256,13 +257,13 @@ final class StoredRow implements PersistentTree.Record {
                     bytes = out.toByteArray();
                 }
                 if (compressed()) bytes = Lz4.decompress(bytes, rawLength, rawLength);
-                if (type.kind() == SqlType.Kind.TEXT) return SqlValue.ofText(type, SqlText.decode(bytes));
+                if (type.kind() == SqlType.Kind.TEXT) return inspect ? SqlValue.ofText(SqlText.decode(bytes)).relabel(type) : SqlValue.ofText(type, SqlText.decode(bytes));
                 if (type.kind() == SqlType.Kind.BPCHAR) return SqlValue.ofBpcharStored(type, SqlText.decode(bytes));
                 if (type.kind() == SqlType.Kind.JSON) return SqlValue.ofJson(SqlText.decode(bytes));
                 if (type.kind() == SqlType.Kind.JSONPATH) return SqlValue.ofJsonPath(JsonPath.stored(bytes));
                 if (type.kind() == SqlType.Kind.BYTEA) return SqlValue.ofBytes(bytes);
                 if (shortText(type)) return SqlValue.ofHostBytes(type, bytes);
-                Encoding.Reader input = new Encoding.Reader(bytes); SqlValue result = Encoding.readBody(input, type); input.end(); return result;
+                Encoding.Reader input = new Encoding.Reader(bytes, inspect); SqlValue result = Encoding.readBody(input, type); input.end(); return result;
             } catch (IOException failure) { throw Engine.storageError(failure); }
             catch (SqlException failure) {
                 if (failure.sqlState().equals("0A000") || failure.sqlState().equals("XX001")) throw failure;

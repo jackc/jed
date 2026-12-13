@@ -413,7 +413,7 @@ final class ScalarPlan implements QueryPlan {
                     case DECIMAL -> constant(context != null && context.isFloat()
                         ? SqlCasts.cast(SqlValue.ofDecimal(Decimal.parse(literal.text())), context)
                         : SqlValue.ofDecimal(Decimal.parse(literal.text())));
-                    case STRING -> context != null && context.kind() == SqlType.Kind.HOST ? constant(HostTypes.input(literal.text(), context.hostBase(), false, meter()))
+                    case STRING -> context != null && context.kind() == SqlType.Kind.HOST ? constant(HostTypes.input(literal.text(), context.hostType().readsTypmod() ? context : context.hostBase(), false, meter()))
                         : context == SqlType.DATE && Temporal.clockDate(literal.text()) ? Temporal.dateLiteral(literal.text())
                         : context != null && context.kind() == SqlType.Kind.BPCHAR ? constant(SqlValue.ofBpcharStored(SqlType.BPCHAR, literal.text())) : constant(context != null && switch (context.kind()) {
                         case BYTEA, UUID, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, JSONPATH, ARRAY, RANGE, COMPOSITE, ENUM -> true;
@@ -485,7 +485,7 @@ final class ScalarPlan implements QueryPlan {
                     if (!call.args().isEmpty()) throw new SqlException("42883", "merge_action() takes no arguments");
                     return environment.mergeAction;
                 }
-                if (WindowPlan.lookup(call) != null) throw new SqlException("42809", "window function requires OVER");
+                if (WindowPlan.lookup(call) != null || HostWindow.bind(call, this) != null) throw new SqlException("42809", "window function requires OVER");
                 return call(call);
             }
             if (syntax instanceof SqlParser.Conditional conditional) return conditional(conditional, context);
@@ -1203,6 +1203,9 @@ final class ScalarPlan implements QueryPlan {
             boolean zero = FunctionCatalog.FACTS.stream().anyMatch(f -> f.name().equals(name) && f.arity() == f.defaults().size())
                 || hostFunctions().stream().anyMatch(f -> f.name().equals(name) && f.arguments().isEmpty())
                 || WindowCatalog.FACTS.stream().anyMatch(f -> f.name().equals(name) && f.arguments().equals("none"))
+                || meter() != null && (meter().environment().hosts().windows.stream().anyMatch(f -> f.name().equals(name) && f.parameters().isEmpty())
+                    || meter().routines.stream().anyMatch(d -> d instanceof RoutineCatalog.Function f && f.name().equals(name)
+                            && f.parameters().stream().allMatch(p -> p.defaultText() != null)))
                 || List.of("json_build_array", "jsonb_build_array", "json_build_object", "jsonb_build_object").contains(name);
             if (!zero) throw new SqlException("42883", "function " + name + "() does not exist");
             throw new SqlException("42809", name + " is not an aggregate function");
@@ -1211,7 +1214,8 @@ final class ScalarPlan implements QueryPlan {
             if (syntax.star() && AggregatePlan.aggregateCall(syntax))
                 throw new SqlException("42803", "aggregate is not allowed in this context");
             checkScalarStar(syntax);
-            Expression host = HostFunctions.resolve(syntax, this); if (host != null) { HostFunctions.Call node = (HostFunctions.Call)host.eval(); node.frame = frame; hostCalls.computeIfAbsent(syntax, ignored -> new ArrayList<>()).add(node); return host; }
+            Expression host = HostFunctions.resolve(syntax, this); if (host != null && host.eval() instanceof HostSignature.Call) return host;
+            if (host != null) { HostFunctions.Call node = (HostFunctions.Call)host.eval(); node.frame = frame; hostCalls.computeIfAbsent(syntax, ignored -> new ArrayList<>()).add(node); return host; }
             Expression sql = SqlFunctions.resolve(syntax, this);
             if (sql != null) return sql;
             Expression setting = SessionVariables.resolve(syntax, this); if (setting != null) return setting;
@@ -1232,7 +1236,17 @@ final class ScalarPlan implements QueryPlan {
         }
         /** The call with its host arguments implicitly cast, when only that form resolves (EXPLAIN shows the casts). */
         SqlParser.Call hostConverted(SqlParser.Call syntax) {
-            if (hostFunctions().stream().anyMatch(function -> function.name().equals(syntax.name()))) return null;
+            if (hostFunctions().stream().anyMatch(function -> function.name().equals(syntax.name()))) {
+                var host = HostFunctions.resolve(syntax, this);
+                if (host != null && host.eval() instanceof HostFunctions.Call call) {
+                    var args = new ArrayList<>(syntax.args()); boolean changed = false;
+                    for (int i = 0; i < args.size(); i++) if (call.arguments.get(i).eval() instanceof HostCasts.CastEval cast && !cast.explicit()) {
+                        args.set(i, new SqlParser.Cast(args.get(i), new SqlParser.TypeName(cast.target().toString(), -1, -1, 0)));
+                        changed = true;
+                    }
+                    return changed ? new SqlParser.Call(syntax.name(), args) : null;
+                }
+            }
             SqlParser.Call converted = implicitlyCast(syntax);
             if (converted == null) return null;
             try { if (meter() == null) normalizedCall(NamedFunctions.normalize(syntax)); else meter().unmetered(() -> normalizedCall(NamedFunctions.normalize(syntax))); return null; }
@@ -1247,6 +1261,24 @@ final class ScalarPlan implements QueryPlan {
                 HostRegistry.Cast only = null; int count = 0;
                 if (type != null && type.kind() == SqlType.Kind.HOST)
                     for (HostRegistry.Cast cast : registry.casts) if (cast.context() == HostRegistry.CastContext.IMPLICIT && cast.source().equals(type.hostBase()) && cast.target().kind() != SqlType.Kind.HOST) { only = cast; count++; }
+                if (count > 1) {
+                    // One family slot admits no ambiguous conversion. Distinct physical
+                    // kernel contracts contribute competing concrete overloads.
+                    int position = args.size();
+                    int lowest = Integer.MAX_VALUE, matches = 0;
+                    for (var fact : KernelCatalog.FACTS) {
+                        if (!fact.builtin().equals(syntax.name()) || fact.args().size() != syntax.args().size()) continue;
+                        var slot = fact.args().get(position);
+                        var options = registry.casts.stream().filter(c -> c.context() == HostRegistry.CastContext.IMPLICIT
+                            && c.source().equals(type.hostBase()) && !c.target().isHost() && SqlFunctions.meets(slot, c.target())).toList();
+                        if (options.size() != 1) continue;
+                        var option = options.getFirst();
+                        if (option.cost() < lowest) { lowest = option.cost(); matches = 0; only = option; }
+                        if (option.cost() == lowest) matches++;
+                    }
+                    if (matches > 1) throw new SqlException("42725", "ambiguous implicit cast for " + syntax.name());
+                    count = matches;
+                }
                 if (count == 1) { args.add(new SqlParser.Cast(arg, new SqlParser.TypeName(only.target().toString(), -1, -1, 0))); changed = true; }
                 else args.add(arg);
             }

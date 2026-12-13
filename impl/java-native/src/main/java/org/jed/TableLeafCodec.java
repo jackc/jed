@@ -121,7 +121,11 @@ final class TableLeafCodec implements LeafCodec {
         static Region measured(int size) { return new Region(null, size); }
         static Region encoded(byte[] bytes) { return new Region(bytes, bytes.length); }
     }
+    byte[] canonicalPayload(List<PersistentTree.Entry> records) { return layout(records, false, false).bytes(); }
     private Region layout(List<PersistentTree.Entry> records, boolean sizing) {
+        return layout(records, sizing, true);
+    }
+    private Region layout(List<PersistentTree.Entry> records, boolean sizing, boolean requireOrder) {
         int count = records.size();
         if (count == 0) throw new IllegalArgumentException("empty committed leaf");
         byte[][] keys = new byte[count][];
@@ -129,12 +133,17 @@ final class TableLeafCodec implements LeafCodec {
         for (int i = 0; i < count; i++) {
             keys[i] = records.get(i).key();
             if (keys[i].length == 0 || fixedKeyWidth != 0 && keys[i].length != fixedKeyWidth) throw new IllegalArgumentException("invalid key width");
-            if (i > 0 && Arrays.compareUnsigned(keys[i - 1], keys[i]) >= 0) throw new IllegalArgumentException("unordered leaf");
+            if (requireOrder && i > 0 && Arrays.compareUnsigned(keys[i - 1], keys[i]) >= 0) throw new IllegalArgumentException("unordered leaf");
             rows.add(StoredRow.of(records.get(i), types));
         }
         int prefix = 0;
         byte[] first = keys[0], last = keys[count - 1];
         while (prefix < Math.min(65535, Math.min(first.length, last.length)) && first[prefix] == last[prefix]) prefix++;
+        if (!requireOrder) for (byte[] key : keys) {
+            int length = 0;
+            while (length < prefix && length < key.length && first[length] == key[length]) length++;
+            prefix = length;
+        }
         if (count < 2 || (long) count * prefix <= prefix + 2L) prefix = 0;
         int headSize = 1 + (fixedKeyWidth == 0 ? 2 * count : 2) + (prefix == 0 ? 0 : prefix + 2);
         for (byte[] key : keys) headSize += key.length - prefix;
@@ -172,7 +181,9 @@ final class TableLeafCodec implements LeafCodec {
                     Encoding.Sink body = new Encoding.Sink();
                     if (HostTypes.layoutKind(type) == SqlType.Kind.DECIMAL) {
                         SqlType numeric = HostTypes.decimalType(type);
-                        Decimal decimal = (type.isHost() ? value.codecValue() : value).asDecimal().constrain(numeric.precision(), numeric.scale());
+                        Decimal decimal = (type.isHost() ? value.codecValue() : value).asDecimal();
+                        // An integrity check compares the stored slot before applying its typmod.
+                        if (requireOrder) decimal = decimal.constrain(numeric.precision(), numeric.scale());
                         java.math.BigInteger unscaled = new java.math.BigInteger((decimal.negative() ? "-" : "") + decimal.coefficientDigits());
                         if (numeric.scale() < 0) unscaled = unscaled.divide(java.math.BigInteger.TEN.pow(-numeric.scale()));
                         body.raw(slot(unscaled, width));
@@ -403,6 +414,10 @@ final class TableLeafCodec implements LeafCodec {
     }
 
     @Override public List<PersistentTree.Entry> decode(ByteBuffer payload, int count) throws IOException {
+        return decode(payload, count, true);
+    }
+    // Integrity checks report disorder separately so the rest of a readable leaf is checked.
+    List<PersistentTree.Entry> decode(ByteBuffer payload, int count, boolean requireOrder) throws IOException {
         try {
             if (count <= 0 || count > payload.remaining()) throw Encoding.corrupt("invalid leaf count");
             byte[] bytes = new byte[payload.remaining()]; payload.duplicate().get(bytes);
@@ -425,7 +440,7 @@ final class TableLeafCodec implements LeafCodec {
                 int start = i == 0 ? 0 : ends[i - 1];
                 keys[i] = Arrays.copyOf(prefix, prefix.length + ends[i] - start);
                 System.arraycopy(blob, start, keys[i], prefix.length, ends[i] - start);
-                if (i > 0 && Arrays.compareUnsigned(keys[i - 1], keys[i]) >= 0) throw Encoding.corrupt("unordered leaf keys");
+                if (requireOrder && i > 0 && Arrays.compareUnsigned(keys[i - 1], keys[i]) >= 0) throw Encoding.corrupt("unordered leaf keys");
             }
             int[] columns = new int[types.size() + 1];
             for (int c = 0; c < columns.length; c++) columns[c] = in.u16();
@@ -439,9 +454,9 @@ final class TableLeafCodec implements LeafCodec {
                     for (int i = 0; i < count; i++) {
                         int end = keyOffsets[c] + Encoding.fixedWidth(types.get(c));
                         if (end > keys[i].length) throw Encoding.corrupt("truncated elided key");
-                        rows[i][c] = StoredRow.Cell.plain(Encoding.readBody(new Encoding.Reader(Arrays.copyOfRange(keys[i], keyOffsets[c], end)), types.get(c)));
+                        rows[i][c] = StoredRow.Cell.plain(Encoding.readBody(new Encoding.Reader(Arrays.copyOfRange(keys[i], keyOffsets[c], end), !requireOrder), types.get(c)));
                     }
-                } else decodeRegion(region, types.get(c), rows, c);
+                } else decodeRegion(region, types.get(c), rows, c, !requireOrder);
             }
             for (int i = columns[types.size()]; i < bytes.length; i++) if (bytes[i] != 0) throw Encoding.corrupt("nonzero leaf tail");
             List<PersistentTree.Entry> entries = new ArrayList<>(count);
@@ -453,7 +468,7 @@ final class TableLeafCodec implements LeafCodec {
         }
     }
 
-    private void decodeRegion(byte[] region, SqlType type, StoredRow.Cell[][] rows, int column) {
+    private void decodeRegion(byte[] region, SqlType type, StoredRow.Cell[][] rows, int column, boolean inspect) {
         Encoding.Reader in = new Encoding.Reader(region);
         int kind = in.u8(), count = rows.length, width = Encoding.fixedWidth(type);
         if (kind == 7) {
@@ -505,7 +520,7 @@ final class TableLeafCodec implements LeafCodec {
                     SqlValue decimal = SqlValue.ofDecimal(Decimal.parse(coefficient.toString() + "e" + (-HostTypes.decimalType(type).scale())));
                     rows[i][column] = StoredRow.Cell.plain(type.isHost() ? SqlValue.fromCodec(type, decimal) : decimal);
                 } else if (type.kind() == SqlType.Kind.TIME || type.isHost() && type.hostType().codec() == SqlType.TIME) rows[i][column] = StoredRow.Cell.deferredFixed(type, body);
-                else rows[i][column] = StoredRow.Cell.plain(Encoding.readBody(new Encoding.Reader(body), type));
+                else rows[i][column] = StoredRow.Cell.plain(Encoding.readBody(new Encoding.Reader(body, inspect), type));
             }
         } else if (kind == 4 && type.kind() == SqlType.Kind.ARRAY && integerClass(type.element())) {
             byte[] counts = in.raw(count); int elementWidth = Encoding.fixedWidth(type.element());

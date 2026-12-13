@@ -438,6 +438,28 @@ public final class Database implements AutoCloseable {
             }
         }
     }
+    public IntegrityReport integrityCheck(String name) { return integrityCheck(name, new IntegrityCheckOptions()); }
+    public IntegrityReport integrityCheck(String name, IntegrityCheckOptions options) {
+        return integrityCheck(name, options, new Cancellation());
+    }
+    public IntegrityReport integrityCheck(String name, IntegrityCheckOptions options, Cancellation cancellation) {
+        Database target;
+        synchronized (this) { target = namedDatabase(name); }
+        try (Session session = target.session()) {
+            IntegrityCheck.Images images;
+            Pin pin;
+            // Take the committed roots and the storage generation under the same publication
+            // lock, then retain only a reader pin while walking the pages.
+            synchronized (publicationLock) { synchronized (target) {
+                pin = target.pinSnapshot();
+                try { images = target.file == null ? target.memory.integrityImages() : target.file.integrityImages(); }
+                catch (RuntimeException | Error failure) { pin.close(); throw failure; }
+            } }
+            try (pin) {
+                return new IntegrityCheck(name, options, cancellation, pin.snapshot(), images).run(session);
+            } catch (java.io.IOException failure) { throw target.pageError(failure); }
+        }
+    }
     public void compact(String name) {
         synchronized (publicationLock) { synchronized (this) {
             Database target = namedDatabase(name); requireWritable(name);

@@ -1,8 +1,19 @@
 # Java experiment scope and host matrix
 
-The current opt-in target is `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`, format v91.
+The current opt-in target is `d2ba131fb81233097f52e990f197be703a02fb75`, format v91.
 See [the charter](java-native-experiment.md) and [verification evidence](../../impl/java-native/VERIFICATION.md)
-for the partial refresh and its limits.
+for the identities and scope of the reported runs.
+
+## Stable Java 25 refresh at format v91
+
+| Area | Verified scope |
+| --- | --- |
+| SQL, errors, costs and plans | 1,061 files attempted per mode, all applicable files passed. Memory 1,058, plain 923, encrypted 922 |
+| Storage | 111 exact images, 83 catalog and tree checks, 315 encrypted body pages, 28 plaintext recovery fixtures |
+| Integrity | All 76 reports from 37 shared images plus memory and cancellation checks |
+| Processes | All 35 scenarios across the 16 Java, Go, Rust and Node pairings |
+| Concurrency | 12,000 Java snapshot checks and 4,000 Go checks |
+| Faults | 33 saved traces with a focused rerun, four review traces and the generated profiles recorded in VERIFICATION.md |
 
 ## Historical acceptance at format v75
 

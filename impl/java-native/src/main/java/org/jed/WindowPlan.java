@@ -10,7 +10,7 @@ final class WindowPlan implements RelationPlan {
     private record Keys(List<SqlParser.Expr> partition, List<SqlParser.Order> order) {}
     private record Group(Keys syntax, List<ScalarPlan.Expression> partition, List<ScalarPlan.Expression> order) {}
     private record Spec(SqlParser.Window syntax, Group group, SqlType type, List<ScalarPlan.Expression> args,
-                        AggregatePlan.Fold fold, ScalarPlan.Expression lower, ScalarPlan.Expression upper) {}
+                        AggregatePlan.Fold fold, ScalarPlan.Expression lower, ScalarPlan.Expression upper, HostWindow host) {}
     private final QueryPlan source;
     private final PlanMetrics metrics = new PlanMetrics();
     public void requireAnalyze() { source.requireAnalyze(); }
@@ -74,6 +74,7 @@ final class WindowPlan implements RelationPlan {
         if (whereSyntax != null) node = node.wrap("Filter", verbose ? "filter=" + new ExplainExpression(bindings, resolver, environment.meter()).print(TableExplanation.orderedPredicate(whereSyntax, environment)) : "conjuncts=" + FilterRules.terms(whereSyntax).size(), PlanEstimate.rows(whereSyntax, node.rows(), List.of()), PlanEstimate.mul(node.rows(), PlanEstimate.operations(whereSyntax)));
         long work = specs.size() * Costs.WINDOW_RESULT;
         for (Spec spec : specs) {
+            if (spec.host != null) work = PlanEstimate.add(work, spec.host.cost());
             work = PlanEstimate.add(work, PlanEstimate.operations(spec.syntax.function().filter()));
             for (SqlParser.Expr argument : spec.syntax.function().args()) work = PlanEstimate.add(work, PlanEstimate.operations(argument));
         }
@@ -85,7 +86,7 @@ final class WindowPlan implements RelationPlan {
     }
     private static boolean prefixSafe(Spec spec, TableRelation table) {
         SqlParser.WindowSpec definition = spec.syntax.spec();
-        if (!definition.partition().isEmpty() || !table.orderedBy(definition.order(), false)) return false;
+        if (spec.host != null || !definition.partition().isEmpty() || !table.orderedBy(definition.order(), false)) return false;
         String function = spec.syntax.function().name();
         if (List.of("row_number", "rank", "dense_rank", "lag").contains(function)) return true;
         if (List.of("lead", "percent_rank", "cume_dist", "ntile").contains(function)) return false;
@@ -120,10 +121,20 @@ final class WindowPlan implements RelationPlan {
                 case "value_n" -> count == 2;
                 default -> count >= 1 && count <= 3;
             };
+            if (!valid && HostWindow.named(call.name(), SqlAggregates.CURRENT.get())) return null;
             if (!valid) throw new SqlException("42883", "window function argument count does not match");
             return fact;
         }
         return null;
+    }
+    private boolean canMove(SqlParser.Expr syntax) {
+        if (syntax == null) return true;
+        if (GinAccess.subquery(syntax)) return false;
+        if (syntax instanceof SqlParser.Call call) {
+            if (FunctionCatalog.FACTS.stream().anyMatch(f -> f.name().equals(call.name()) && f.volatility().equals("volatile"))) return false;
+            if (resolver.hostFunctions().stream().anyMatch(f -> f.name().equals(call.name()) && f.volatility() == HostFunction.Volatility.VOLATILE)) return false;
+        }
+        return DefaultExpression.children(syntax).stream().allMatch(this::canMove);
     }
     private Spec resolve(SqlParser.Window syntax) {
         SqlParser.Call call = syntax.function(); SqlParser.WindowSpec definition = syntax.spec();
@@ -132,15 +143,24 @@ final class WindowPlan implements RelationPlan {
         if (call.distinct()) throw new SqlException("0A000", "DISTINCT window aggregate is not supported");
         if (!call.order().isEmpty()) throw new SqlException("0A000", "aggregate ORDER BY in a window is not supported");
         Group group = validate(definition);
-        var arguments = new ArrayList<ScalarPlan.Expression>(); AggregatePlan.Fold fold = null; SqlType type;
+        var arguments = new ArrayList<ScalarPlan.Expression>(); AggregatePlan.Fold fold = null; SqlType type; HostWindow host = null;
         if (AggregatePlan.aggregateCall(call) && !List.of("rank", "dense_rank", "percent_rank", "cume_dist").contains(call.name())) {
             fold = AggregatePlan.resolve(call, resolver); type = fold.type();
             if (fold.host() != null && fold.host().moving() != null && definition.frame() != null
-                    && !definition.frame().start().kind().equals("unbounded_preceding"))
+                    && !definition.frame().start().kind().equals("unbounded_preceding")
+                    && call.args().stream().allMatch(this::canMove) && canMove(call.filter()))
                 fold = new AggregatePlan.Fold(fold.name(), fold.input(), fold.filter(), type, false, List.of(), List.of(), null, fold.host().moving());
         }
         else {
             WindowCatalog.Fact fact = lookup(call);
+            var binding = fact == null ? HostWindow.bind(call, resolver) : null;
+            if (binding != null) {
+                if (call.filter() != null) throw new SqlException("0A000", "FILTER requires an aggregate function");
+                host = binding.function();
+                arguments.addAll(binding.arguments());
+                type = binding.result();
+                return new Spec(syntax, group, type, arguments, null, bound(definition, true), bound(definition, false), host);
+            }
             if (fact == null) {
                 resolver.resolve(call, null);
                 throw new SqlException("42809", "OVER requires a window or aggregate function");
@@ -156,7 +176,7 @@ final class WindowPlan implements RelationPlan {
             }
             type = fact.result().equals("same_as_input") ? arguments.getFirst().type() : SqlType.named(fact.result());
         }
-        return new Spec(syntax, group, type, arguments, fold, bound(definition, true), bound(definition, false));
+        return new Spec(syntax, group, type, arguments, fold, bound(definition, true), bound(definition, false), null);
     }
     private Group validate(SqlParser.WindowSpec spec) {
         if (spec.partition().stream().anyMatch(WindowSyntax::contains) || spec.order().stream().anyMatch(o -> WindowSyntax.contains(o.expression()))) throw new SqlException("42P20", "window function in window key");
@@ -227,7 +247,12 @@ final class WindowPlan implements RelationPlan {
             for (int i = 0; i < rows.size(); i++) {
                 frame.values = rows.get(i); List<SqlValue> keys = new ArrayList<>();
                 for (int k = 0; k < group.partition.size(); k++) { ScalarPlan.Expression key = group.partition.get(k); SqlValue value = key.run(meter);
-                    if (!(group.syntax.partition.get(k) instanceof SqlParser.Name || group.syntax.partition.get(k) instanceof SqlParser.ColumnSlot)) for (int repeat = 1; repeat < specs.stream().filter(s -> s.group == group).count(); repeat++) key.run(meter); meter.charge(MemoryAccount.payload(value) * Costs.HASH_KEY); meter.guard(); keys.add(value); }
+                    if (!(group.syntax.partition.get(k) instanceof SqlParser.Name || group.syntax.partition.get(k) instanceof SqlParser.ColumnSlot)) {
+                        for (int repeat = 1; repeat < specs.stream().filter(s -> s.group == group).count(); repeat++) key.run(meter);
+                        long bytes = MemoryAccount.value(value); reserve(bytes); keyBytes += bytes;
+                    }
+                    meter.charge(MemoryAccount.payload(value) * Costs.HASH_KEY); meter.guard(); keys.add(value);
+                }
                 List<Integer> partition = partitions.get(keys);
                 if (partition == null) { long bytes = MemorySchedule.ENTRY; for (SqlValue key : keys) bytes += MemoryAccount.value(key); reserve(bytes); partitionBytes += bytes; partition = new ArrayList<>(); partitions.put(List.copyOf(keys), partition); }
                 partition.add(i); List<SqlValue> order = new ArrayList<>();
@@ -260,6 +285,10 @@ final class WindowPlan implements RelationPlan {
         for (int i = 0; i < n;) {
             int end = i + 1; while (end < n && compare(order.get(partition.get(i)), order.get(partition.get(end)), spec.group.syntax.order) == 0) end++;
             starts.add(i); for (int j = i; j < end; j++) { loPeer[j] = i; hiPeer[j] = end; groupId[j] = starts.size() - 1; } i = end;
+        }
+        if (spec.host != null) {
+            evaluateHost(spec, partition, order, meter, loPeer, hiPeer, groupId, starts);
+            return;
         }
         SqlValue lower = offset(spec.lower, meter), upper = offset(spec.upper, meter);
         List<SqlValue> cache = new ArrayList<>(); long cacheBytes = 0;
@@ -304,14 +333,24 @@ final class WindowPlan implements RelationPlan {
                     // rebuilds each row's frame, as the other cores do.
                     boolean whole = spec.syntax.spec().frame() == null;
                     boolean sliding = (spec.fold.filter() == null || whole) && (spec.syntax.spec().frame() == null || spec.syntax.spec().frame().exclude().equals("none"));
-                    boolean retain = sliding && state != null && hi >= previousHi && (lo == previousLo || name.equals("count") && lo >= previousLo);
+                    boolean moving = spec.fold.host() != null && spec.fold.host().inverse() != null;
+                    boolean retain = sliding && state != null && hi >= previousHi && (lo == previousLo || (moving || name.equals("count")) && lo >= previousLo);
+                    if (retain && lo > previousLo) for (int j = previousLo; j < Math.min(lo, previousHi); j++) {
+                        meter.charge(Costs.WINDOW_FRAME_STEP); meter.guard();
+                        if (!accepted[j]) continue;
+                        state.count--;
+                        if (moving) {
+                            if (state.count == 0) { retain = false; break; }
+                            state.hostState = HostAggregates.inverse(spec.fold.host(), state.hostState, operandCache[j], meter);
+                            if (state.hostState.isNull()) { retain = false; break; }
+                        }
+                    }
                     if (!retain) { if (state != null) release(stateBytes); state = new AggregatePlan.State(spec.fold); stateBytes = state.retainedBytes(); reserve(stateBytes); previousHi = lo; }
-                    else if (lo > previousLo) for (int j = previousLo; j < Math.min(lo, previousHi); j++) { meter.charge(Costs.WINDOW_FRAME_STEP); meter.guard(); if (accepted[j]) state.count--; }
                     int begin = retain ? Math.max(lo, previousHi) : lo;
                     for (int j = begin; j < hi; j++) {
                         if (excluded(spec, i, j, loPeer, hiPeer)) continue;
                         meter.charge(Costs.WINDOW_FRAME_STEP); meter.guard();
-                        if (!visited[j] || spec.fold.filter() != null && !whole) {
+                        if (!visited[j] || !moving && spec.fold.filter() != null && !whole) {
                             if (visited[j] && operandCache[j] != null) { long bytes = cacheOperands ? MemoryAccount.value(operandCache[j]) : 0; release(bytes); cacheBytes -= bytes; operandCache[j] = null; }
                             frame.values = rows.get(partition.get(j));
                             SqlValue filter = spec.fold.filter() == null ? SqlValue.ofBoolean(true) : spec.fold.filter().run(meter);
@@ -327,6 +366,108 @@ final class WindowPlan implements RelationPlan {
             meter.charge(Costs.WINDOW_RESULT); meter.guard(); computed.add(result);
         }
         if (state != null) release(stateBytes); release(cacheBytes);
+        store(partition, computed, output);
+    }
+    private void evaluateHost(Spec spec, List<Integer> partition, List<List<SqlValue>> order, CostMeter meter,
+                              int[] loPeer, int[] hiPeer, int[] groupId, List<Integer> starts) {
+        int n = partition.size();
+        class Access implements HostWindow.Access {
+            int at;
+            boolean active;
+            SqlException failure;
+            Object state;
+            HostWindow.Bounds bounds;
+            SqlValue lower, upper;
+            boolean haveOffsets;
+            long cacheBytes;
+            final SqlValue[][] cache = new SqlValue[spec.args.size()][n];
+            private void check(boolean valid) {
+                if (!active || !valid) throw failure = new SqlException("22023", "invalid host window read");
+            }
+            public int size() { check(true); return n; }
+            public int position() { check(true); return at; }
+            public HostWindow.Bounds peerGroup() { check(true); return new HostWindow.Bounds(loPeer[at], hiPeer[at]); }
+            public boolean peers(int a, int b) {
+                check(a >= 0 && b >= 0 && a < n && b < n);
+                return groupId[a] == groupId[b];
+            }
+            public Object state() { check(true); return state; }
+            public void state(Object value) { check(true); state = value; }
+            public HostWindow.Bounds frameBounds() {
+                check(true);
+                if (!spec.host.frameSensitive()) throw failure = new SqlException("0A000", "host window cannot read the frame");
+                if (bounds == null) {
+                    if (!haveOffsets) {
+                        lower = offset(spec.lower, meter); upper = offset(spec.upper, meter); haveOffsets = true;
+                    }
+                    int lo = frameBound(spec, true, at, n, loPeer, hiPeer, groupId, starts, order, partition, lower);
+                    int hi = frameBound(spec, false, at, n, loPeer, hiPeer, groupId, starts, order, partition, upper);
+                    bounds = new HostWindow.Bounds(lo, Math.max(lo, hi));
+                }
+                return bounds;
+            }
+            public SqlValue current(int arg) { return partition(arg, 0, HostWindow.Seek.CURRENT); }
+            public SqlValue partition(int arg, long delta, HostWindow.Seek seek) {
+                check(seek != null);
+                int origin = switch (seek) { case CURRENT -> at; case HEAD -> 0; case TAIL -> n - 1; };
+                return read(arg, delta < -origin || delta >= n - origin ? -1 : origin + (int)delta);
+            }
+            public SqlValue frame(int arg, long delta, HostWindow.Seek seek) {
+                check(seek != null && seek != HostWindow.Seek.CURRENT);
+                var b = frameBounds();
+                int lo = b.start(), hi = b.end();
+                boolean head = seek == HostWindow.Seek.HEAD;
+                if (delta < lo - hi || delta > hi - lo || (head ? delta < 0 : delta > 0)) return read(arg, -1);
+                int i = head ? lo + (int)delta : hi - 1 + (int)delta;
+                var frameDef = spec.syntax.spec().frame();
+                if (frameDef != null) {
+                    int a = Math.max(lo, loPeer[at]), z = Math.min(hi, hiPeer[at]);
+                    // Jump over excluded rows, preserving the current row for EXCLUDE TIES.
+                    if (frameDef.exclude().equals("current")) {
+                        if (at >= lo && at < hi && (head ? i >= at : i <= at)) i += head ? 1 : -1;
+                    } else if (a < z && !frameDef.exclude().equals("none") && (head ? i >= a : i < z)) {
+                        boolean keep = frameDef.exclude().equals("ties") && at >= a && at < z;
+                        if (keep && i == (head ? a : z - 1)) i = at;
+                        else i += (head ? 1 : -1) * (z - a - (keep ? 1 : 0));
+                    }
+                }
+                return read(arg, i >= lo && i < hi ? i : -1);
+            }
+            private SqlValue read(int arg, int index) {
+                check(arg >= 0 && arg < cache.length);
+                var expression = spec.args.get(arg);
+                if (index == -1) return SqlValue.nullValue(expression.type());
+                try {
+                    meter.charge(Costs.WINDOW_FRAME_STEP); meter.guard();
+                    if (cache[arg][index] == null) {
+                        frame.values = rows.get(partition.get(index));
+                        var value = expression.run(meter);
+                        long bytes = MemoryAccount.value(value);
+                        reserve(bytes); cacheBytes += bytes;
+                        cache[arg][index] = value;
+                    }
+                    return cache[arg][index];
+                } catch (SqlException e) { throw failure = e; }
+            }
+        }
+        var access = new Access();
+        List<SqlValue> computed = new ArrayList<>();
+        try {
+            for (int i = 0; i < n; i++) {
+                meter.charge(Costs.WINDOW_RESULT); meter.charge(spec.host.cost()); meter.guard();
+                frame.values = rows.get(partition.get(i));
+                access.at = i; access.active = true; access.bounds = null;
+                SqlValue value;
+                try { value = spec.host.callback().evaluate(access); }
+                finally { access.active = false; }
+                meter.guard();
+                if (access.failure != null) throw access.failure;
+                computed.add(HostFunctions.checked(spec.type, value));
+            }
+        } finally { release(access.cacheBytes); }
+        store(partition, computed, source.types().size() + specs.indexOf(spec));
+    }
+    private void store(List<Integer> partition, List<SqlValue> computed, int output) {
         for (int i = 0; i < computed.size(); i++) {
             SqlValue result = computed.get(i); reserve(MemoryAccount.value(result));
             List<SqlValue> row = rows.get(partition.get(i)); while (row.size() <= output) row.add(null); row.set(output, result);

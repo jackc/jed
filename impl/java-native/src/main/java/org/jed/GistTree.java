@@ -228,7 +228,27 @@ final class GistTree {
             } finally { if (meter != null) meter.memory().release(payload); }
         }
     }
-    private static boolean couldContain(List<Component> cover, List<Component> leaf) {
+    record CheckedNode(boolean leaf, List<Entry> entries) {}
+    CheckedNode inspect(Pager pager, PagePointer pointer, long high) throws IOException {
+        var node = read(pager, pointer, high, keyDefs, new HashSet<>());
+        return new CheckedNode(node.leaf, node.entries);
+    }
+    static PagePointer childPointer(Entry entry) { return entry.child.reference.pointer; }
+    boolean containsEntry(byte[] key) {
+        var in = new Encoding.Reader(key);
+        var query = decode(keyDefs, in);
+        return containsEntry(root, query, in.raw(in.remaining()), 0);
+    }
+    private boolean containsEntry(Node ref, List<Component> query, byte[] key, int depth) {
+        Node node = load(ref, new HashSet<>(), depth);
+        for (Entry entry : node.entries) {
+            if (node.leaf) {
+                if (Arrays.equals(entry.key, key) && Arrays.equals(encode(keyDefs, entry.bound), encode(keyDefs, query))) return true;
+            } else if (couldContain(entry.bound, query) && containsEntry(entry.child, query, key, depth + 1)) return true;
+        }
+        return false;
+    }
+    static boolean couldContain(List<Component> cover, List<Component> leaf) {
         for (int i = 0; i < cover.size(); i++) {
             Component parent = cover.get(i), value = leaf.get(i);
             if (parent.range != null && !parent.range.contains(value.range)) return false;
@@ -293,14 +313,61 @@ final class GistTree {
         }
         return List.copyOf(result);
     }
+    interface Nearest {
+        double cutoff();
+        void visit(byte[] key) throws IOException;
+    }
+    /** Open a page only when its lower bound reaches the front of the queue (gist.md §6.2). */
+    void nearest(java.util.function.ToDoubleFunction<byte[]> distance, CostMeter meter, Nearest candidates) throws IOException {
+        if (empty()) return;
+        record Item(double distance, Node node, byte[] key, int depth, long serial) {
+            long bytes() { return MemorySchedule.ENTRY + (key == null ? 0 : key.length); }
+        }
+        var frontier = new java.util.PriorityQueue<Item>((a, b) -> {
+            int cmp = Double.compare(a.distance, b.distance);
+            if (cmp != 0) return cmp;
+            if (a.node != null) return b.node == null ? -1 : Long.compare(a.serial, b.serial);
+            return b.node != null ? 1 : Arrays.compareUnsigned(a.key, b.key);
+        });
+        long serial = 0, bytes = 0;
+        try (Edit visits = new Edit(meter, 0)) {
+            meter.memory().reserve(MemorySchedule.ENTRY); bytes += MemorySchedule.ENTRY;
+            frontier.add(new Item(Double.NEGATIVE_INFINITY, root, null, 0, serial++));
+            while (!frontier.isEmpty() && Double.compare(frontier.peek().distance, candidates.cutoff()) <= 0) {
+                meter.guard();
+                var item = frontier.remove();
+                bytes -= item.bytes(); meter.memory().release(item.bytes());
+                if (item.node == null) { candidates.visit(item.key); continue; }
+                var node = visits.enter(item.node, item.depth);
+                for (var entry : node.entries) {
+                    byte[] bound = entry.bound.getFirst().host;
+                    double lower = Double.NEGATIVE_INFINITY;
+                    if (node.leaf || bound.length != 0) {
+                        meter.charge(Costs.OPERATOR_EVAL);
+                        if (distance != null) {
+                            double value = distance.applyAsDouble(bound.clone());
+                            if (!Double.isNaN(value)) lower = value == 0 ? 0 : value;
+                        }
+                    }
+                    var next = new Item(lower, entry.child, node.leaf ? entry.key : null, item.depth + 1, serial++);
+                    meter.memory().reserve(next.bytes()); bytes += next.bytes(); frontier.add(next);
+                }
+                meter.guard();
+            }
+        } finally { meter.memory().release(bytes); }
+    }
     /** Charges the complete conservative descent before yielding storage-ordered candidates. */
     void search(List<SqlValue> query, List<String> strategies, CostMeter meter, Consumer<byte[]> candidate) {
+        search(query, strategies, java.util.Collections.nCopies(query.size(), null), meter, candidate);
+    }
+    void search(List<SqlValue> query, List<String> strategies, List<java.util.function.Predicate<byte[]>> tests,
+                CostMeter meter, Consumer<byte[]> candidate) {
         if (empty()) return;
         try (Edit visits = new Edit(meter, 0)) {
-            search(root, query, strategies, visits, candidate, 0);
+            search(root, query, strategies, tests, visits, candidate, 0);
         }
     }
-    private void search(Node ref, List<SqlValue> query, List<String> strategies, Edit visits, Consumer<byte[]> candidate, int depth) {
+    private void search(Node ref, List<SqlValue> query, List<String> strategies, List<java.util.function.Predicate<byte[]>> tests, Edit visits, Consumer<byte[]> candidate, int depth) {
         Node node = visits.enter(ref, depth);
         for (Entry entry : node.entries) {
             boolean matches = true;
@@ -309,11 +376,11 @@ final class GistTree {
                 if (value.isNull()) { matches = false; break; }
                 if (bound.range != null) {
                     SqlRange range = value.asRange(); matches = node.leaf && strategy.equals("@>") ? bound.range.contains(range) : bound.range.overlaps(range);
-                } else if (bound.host != null) matches = !node.leaf && bound.host.length == 0 || consistent(bound, strategy, value);
+                } else if (bound.host != null) matches = !node.leaf && bound.host.length == 0 || (tests.get(i) != null ? tests.get(i).test(bound.host.clone()) : consistent(bound, strategy, value));
                 else { byte[] key = Encoding.key(value); matches = node.leaf ? Arrays.equals(bound.minimum, key) : Arrays.compareUnsigned(bound.minimum, key) <= 0 && Arrays.compareUnsigned(key, bound.maximum) <= 0; }
                 if (!matches) break;
             }
-            if (matches) { if (node.leaf) candidate.accept(entry.key); else search(entry.child, query, strategies, visits, candidate, depth + 1); }
+            if (matches) { if (node.leaf) candidate.accept(entry.key); else search(entry.child, query, strategies, tests, visits, candidate, depth + 1); }
         }
     }
     private static boolean consistent(Component bound, String symbol, SqlValue query) {
@@ -324,9 +391,13 @@ final class GistTree {
     boolean conflicts(byte[] leafKey, List<String> strategies) { return conflicts(leafKey, strategies, true); }
     boolean conflicts(byte[] leafKey, List<String> strategies, boolean ignoreSelf) {
         Encoding.Reader in = new Encoding.Reader(leafKey); List<Component> query = decode(keyDefs, in); byte[] ignored = in.raw(in.remaining());
-        return conflicts(root, query, strategies, ignoreSelf ? ignored : null, new HashSet<>(), 0);
+        return conflicts(root, query, strategies, ignoreSelf ? ignored : null, false, new HashSet<>(), 0);
     }
-    private boolean conflicts(Node ref, List<Component> query, List<String> strategies, byte[] ignored, Set<Long> pages, int depth) {
+    boolean earlierConflict(byte[] leafKey, List<String> strategies) {
+        var in = new Encoding.Reader(leafKey); var query = decode(keyDefs, in);
+        return conflicts(root, query, strategies, in.raw(in.remaining()), true, new HashSet<>(), 0);
+    }
+    private boolean conflicts(Node ref, List<Component> query, List<String> strategies, byte[] ignored, boolean earlier, Set<Long> pages, int depth) {
         Node node = load(ref, pages, depth);
         for (Entry entry : node.entries) {
             boolean matches = true;
@@ -336,7 +407,8 @@ final class GistTree {
                 else matches = node.leaf ? Arrays.equals(bound.minimum, value.minimum) : Arrays.compareUnsigned(bound.minimum, value.minimum) <= 0 && Arrays.compareUnsigned(value.minimum, bound.maximum) <= 0;
                 if (!matches) break;
             }
-            if (matches && (node.leaf ? !Arrays.equals(entry.key, ignored) : conflicts(entry.child, query, strategies, ignored, pages, depth + 1))) return true;
+            if (matches && (node.leaf ? (earlier ? Arrays.compareUnsigned(entry.key, ignored) < 0 : !Arrays.equals(entry.key, ignored))
+                    : conflicts(entry.child, query, strategies, ignored, earlier, pages, depth + 1))) return true;
         }
         return false;
     }

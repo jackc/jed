@@ -42,6 +42,25 @@ public final class HostType {
     @FunctionalInterface public interface BoolInput { boolean parse(String text); }
     @FunctionalInterface public interface BoolOutput { String render(boolean value); }
     @FunctionalInterface public interface Key { byte[] key(byte[] body); }
+    @FunctionalInterface public interface TextTypmodIn { int apply(List<String> modifiers); }
+    @FunctionalInterface public interface TypmodIntInput { long parse(String text, int typmod); }
+    @FunctionalInterface public interface SessionIntInput { long parse(InputContext context, String text); }
+    public static final class InputContext {
+        private CostMeter meter;
+        private boolean closed;
+        private InputContext(CostMeter meter) { this.meter = meter; }
+        private CostMeter session() {
+            if (closed) throw new SqlException("38004", "host input context closed");
+            if (meter == null || meter.immutableInput()) throw new SqlException("42P17", "host input reads the session");
+            return meter;
+        }
+        public long transactionTime() { return session().transactionTime(); }
+        public int timeZoneOffset(long micros) {
+            var m = session(); m.charge(Costs.TIMEZONE); m.guard(); return m.zone().offsetAt(micros).seconds();
+        }
+        public String collation() { session(); return "C"; }
+        private void close() { closed = true; meter = null; }
+    }
     @FunctionalInterface public interface TypmodIn { int apply(long[] modifiers); }
     @FunctionalInterface public interface TypmodOut { String render(int typmod); }
     @FunctionalInterface public interface BytesApply { byte[] apply(byte[] body, int typmod, boolean explicit); }
@@ -64,6 +83,7 @@ public final class HostType {
     private boolean notComparable;
     private char category = 'U';
     private boolean preferred;
+    private TextTypmodIn textTypmod; private TypmodIntInput inputWithTypmod; private SessionIntInput sessionInput;
     private TypmodIn typmodIn; private TypmodOut typmodOut; private BytesApply bytesApply; private IntApply intApply;
     private ClassRule classRule;
     private String error;
@@ -159,6 +179,18 @@ public final class HostType {
         if (!hostClass.bytesLane()) error = "host type " + name + ": an integer-class type takes the integer typmod form";
         typmodIn = in; typmodOut = out; bytesApply = apply; return this;
     }
+    public HostType withTextTypmod(TextTypmodIn in, TypmodOut out, BytesApply apply) {
+        mutable(); textTypmod = Objects.requireNonNull(in);
+        return withTypmod(values -> in.apply(java.util.Arrays.stream(values).mapToObj(Long::toString).toList()), out, apply);
+    }
+    public HostType withIntTypmodInput(TypmodIntInput reader) {
+        mutable(); inputWithTypmod = Objects.requireNonNull(reader); return this;
+    }
+    public HostType withSessionIntInput(SessionIntInput reader) {
+        mutable(); sessionInput = Objects.requireNonNull(reader); return this;
+    }
+    boolean readsTypmod() { return inputWithTypmod != null; }
+    boolean readsSession() { return sessionInput != null; }
     public HostType withIntTypmod(TypmodIn in, TypmodOut out, IntApply apply) {
         mutable();
         if (!hostClass.integer()) error = "host type " + name + ": a bytes-class type takes the bytes typmod form";
@@ -200,6 +232,8 @@ public final class HostType {
         if (componentId.isEmpty()) throw new SqlException("22023", "host type " + name + ": an empty component id");
         if (error != null) throw new SqlException("22023", error);
         if (category < 0x20 || category > 0x7E) throw new SqlException("22023", "host type " + name + ": invalid category");
+        if (inputWithTypmod != null && (intInput == null || typmodIn == null) || sessionInput != null && intInput == null)
+            throw new SqlException("22023", "invalid input callback");
         if (hostClass.isBool() && typmodIn != null) throw new SqlException("22023", "host type " + name + ": a bool class takes no type modifier");
         if ((key != null || notComparable) && !hostClass.isVarbytes()) throw new SqlException("22023", "host type " + name + ": a custom key or a non-comparable type needs the varbytes class");
         if (key != null && notComparable) throw new SqlException("22023", "host type " + name + ": a custom key and not comparable together");
@@ -246,6 +280,12 @@ public final class HostType {
         try {
             if (codec != null) return SqlValue.fromCodec(use, SqlCasts.cast(SqlValue.ofText(decodeText.apply(text)), codec, meter));
             if (bytesInput != null) { byte[] b = bytesInput.parse(text); if (b == null) throw new IllegalStateException(); result = SqlValue.ofHostBytes(use, b); }
+            else if (inputWithTypmod != null && use.hostTypmod() >= 0) result = SqlValue.ofHostIntUnchecked(use, inputWithTypmod.parse(text, use.hostTypmod()));
+            else if (sessionInput != null) {
+                var context = new InputContext(meter);
+                try { result = SqlValue.ofHostIntUnchecked(use, sessionInput.parse(context, text)); }
+                finally { context.close(); }
+            }
             else if (intInput != null) result = SqlValue.ofHostIntUnchecked(use, intInput.parse(text));
             else result = SqlValue.ofHostBool(use, boolInput.parse(text));
         } catch (SqlException failure) { throw failure; }
@@ -272,6 +312,15 @@ public final class HostType {
             if (n != c.width()) throw new SqlException("22000", "a value of host type " + name + " must be " + c.width() + " bytes, not " + n);
         }
         return value;
+    }
+    int typmodIn(List<String> parts) {
+        if (textTypmod != null) {
+            int result = textTypmod.apply(parts);
+            if (result < 0) throw new SqlException("22023", "invalid host type modifier");
+            useClass(result); return result;
+        }
+        try { return typmodIn(parts.stream().mapToLong(Long::parseLong).toArray()); }
+        catch (NumberFormatException invalid) { throw new SqlException("42601", "expected integer type modifier"); }
     }
     int typmodIn(long[] modifiers) {
         if (codecTypmod()) {

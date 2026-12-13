@@ -175,6 +175,10 @@ public final class SqlValue {
     }
     public SqlRange asRange() { require(SqlType.Kind.RANGE); return (SqlRange) payload; }
 
+    // Storage inspection must preserve invalid NULLs until the column constraint pass.
+    static SqlValue inspectComposite(SqlType type, java.util.List<SqlValue> fields) {
+        return new SqlValue(type, false, 0, java.util.List.copyOf(fields));
+    }
     public static SqlValue ofComposite(SqlType type, java.util.List<SqlValue> fields) {
         if (!type.isComposite() || type.fields().size() != fields.size()) throw SqlException.typeMismatch("composite field count mismatch");
         for (int i = 0; i < fields.size(); i++) {

@@ -1,8 +1,75 @@
 # Java experiment verification
 
+## Refresh to master d2ba131fb (2026-12-12)
+
+The current semantic revision is `d2ba131fb81233097f52e990f197be703a02fb75`, format v91.
+These are opt-in checks on Linux x86-64, using Temurin 25.0.5+8. Counts
+below apply to this revision. Each source digest identifies the Java
+implementation, tests, toolchain manifest, semantic pin and task adapters.
+
+### SQL and host verification
+
+On source `d1e69a608d91531b1eb7a335ab30d83b3c49ebfa22e1d6fd4dce93a9177b395c`,
+`mise run java-native:conformance --all` attempted the complete 1,061-file
+inventory in each mode. Mode exclusions come from the shared corpus.
+
+| Mode | Files passed | Inapplicable | Failed | Records passed |
+| --- | ---: | ---: | ---: | ---: |
+| Memory | 1,058 | 3 | 0 | 31,028 |
+| Plain files, `--disk` | 923 | 138 | 0 | 28,292 |
+| Encrypted files, `--encrypted` | 922 | 139 | 0 | 28,257 |
+
+The encrypted run used the pinned Go peer to verify cost and EXPLAIN
+records. `mise run java-native:codegen --check` verified 20 catalogs,
+including the integrity findings and skip reasons. `mise run java-native:check`
+passed the host and storage checks, including 111 byte-exact images,
+83 catalog and tree checks, 315 exact encrypted pages across six images,
+28 plaintext recovery cases and 76 integrity reports across 37 shared
+images. Integrity checks also cover a memory database and cancellation.
+Host dependency tests include changes to argument and result types of
+persisted function signatures.
+
+Both comparison builds of that source, OpenJDK 28 EA24 and its Valhalla
+value-class variant, passed `mise run java-native:check`. The complete SQL
+inventories above used stable Java 25.
+
+Source `712737540bde3871f141045e188311be1d4fcc8c17757dc6feef02a6905fbc54`
+passed `mise run java-native:stress` with 16,000 snapshot
+checks (12,000 Java and 4,000 Go), checksum `f3e75496a3111181`. The
+additional Java review workload passed all 23 records in memory and
+plain files, and four complete review simulations matched the frozen peer.
+
+### Process and simulation verification
+
+`mise run java-native:process --cores java-native,go,rust,node` passed
+all 35 scenarios in all 16 pairings, 560 cases, on source
+`2f6911ce829beed24ea586673e3ca52bf026a6f4160fba1f503bb5d3cd5af8ca`.
+The process task now compares its scenario list directly to the pinned
+tree. It used existing offline dependencies with a matching Node lock.
+
+The saved simulation sweep on source
+`e44b4afeb5b58f708e4efc37b18a7ef146116dd13c8a7ae47b6e8ef19e273151`
+matched 32 of 33 traces before the index expression delimiter fix. The remaining `gist-expressions.sim` matched
+the complete peer transcript and image hashes on source
+`3b8417f16c021f3479c8898a5cd28c36a6598563b85d16d4f2071f91671b6fea`.
+The generated sweep across 22 profiles and seeds 1 to 3 passed 62 of 66
+traces on the process build. The four mismatches were corrected and
+replayed against the complete peer transcripts and images.
+
+- Source `5a8a62e3aef5fcceeb1c341d2bf7b6c40009c1d58b2270f63b91a3458b6c1213`
+  passed `encryption-replay` seed 3 and `ddl-churn` seeds 1 and 2 after
+  fixes to index expression spelling, generic function identity,
+  retention of unaffected index stores and time assignment.
+- The final SQL build passed `ddl-churn` seed 3 after correcting the
+  cost of constant arrays with typed NULL elements.
+
+These checks were performed across the source revisions listed above.
+The previous 14-gate single-build acceptance result and benchmark numbers
+remain specific to their earlier revisions.
+
 ## Incremental refresh to master 75c6c26fe (2026-12-12)
 
-The current pin is `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`, format v91,
+That pin was `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`, format v91,
 with 1,055 SQL files. Stable Java 25 source digest
 `b14875e13c07c0b0a86234934ce7edf4f3c270cf00aaafd959612dc5f30188b9`
 was used for these checks. `mise run java-native:codegen --check` verified

@@ -452,7 +452,7 @@ final class QueryEnvironment implements AutoCloseable {
     /** Values that could be the column's key points (memory.md §5.4 "Folded membership lists"). */
     static boolean pointCapable(SqlType subject, SqlType element) {
         boolean numeric = (subject.isInteger() || subject.kind() == SqlType.Kind.DECIMAL) && (element.isInteger() || element.kind() == SqlType.Kind.DECIMAL);
-        if (numeric) return true;
+        if (numeric || subject.isFloat() && element.isFloat()) return true;
         return subject.kind() == element.kind() && !java.util.Set.of(SqlType.Kind.ARRAY, SqlType.Kind.COMPOSITE, SqlType.Kind.RANGE, SqlType.Kind.UNKNOWN, SqlType.Kind.RECORD).contains(subject.kind());
     }
     /** Starts a lane attempt's record of the initplans it runs; {@link #discardAttempt} forgets them. */

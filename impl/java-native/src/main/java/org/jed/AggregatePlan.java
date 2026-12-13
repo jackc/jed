@@ -363,8 +363,9 @@ final class AggregatePlan implements QueryPlan {
                 }
                 int index = groupingResults.size(); groupingResults.add(positions); return new SqlParser.Name(List.of("$grouping" + index));
             }
-            if (call.withinGroup() || OrderedSet.NAMES.contains(call.name())) {
-                if (!OrderedSet.NAMES.contains(call.name())) {
+            boolean hostOrdered = HostOrderedSet.named(call.name(), input.meter());
+            if (call.withinGroup() || OrderedSet.NAMES.contains(call.name()) || hostOrdered) {
+                if (!OrderedSet.NAMES.contains(call.name()) && !hostOrdered) {
                     // WITHIN GROUP appends order keys to the direct arguments for
                     // overload lookup. Only a matching ordinary call is 42809.
                     var combined = new ArrayList<>(call.args());
@@ -378,11 +379,14 @@ final class AggregatePlan implements QueryPlan {
                     } else input.resolve(plain, null);
                     throw new SqlException("42809", call.name() + " is not an ordered-set aggregate");
                 }
-                OrderedSet.validate(call);
+                if (!hostOrdered) OrderedSet.validate(call);
                 if (call.args().stream().anyMatch(AggregatePlan::contains) || contains(call.filter()) || call.args().stream().anyMatch(WindowSyntax::contains)) throw new SqlException("42803", "nested ordered-set aggregate");
                 List<ScalarPlan.Binding> bindings = new ArrayList<>(); for (int i = 0; i < grouping.size(); i++) bindings.add(groupBinding(i));
-                List<SqlParser.Expr> direct = call.args().stream().map(arg -> rewrite(arg, input)).toList();
-                Fold fold = OrderedSet.resolve(call, input, resolver(arguments, bindings, outputFrame), direct);
+                List<SqlParser.Expr> direct = call.withinGroup()
+                        ? call.args().stream().map(arg -> rewrite(arg, input)).toList() : List.of();
+                var grouped = resolver(arguments, bindings, outputFrame);
+                Fold fold = hostOrdered ? HostOrderedSet.resolve(call, input, grouped, direct)
+                        : OrderedSet.resolve(call, input, grouped, direct);
                 int index = folds.size(); folds.add(fold); foldMetadata.add(call); return new SqlParser.Name(List.of("$aggregate" + index));
             }
             if (aggregateCall(call)) {
@@ -858,7 +862,7 @@ final class AggregatePlan implements QueryPlan {
                 if (!passes(fold.filter, meter)) continue;
                 meter.charge(Costs.AGGREGATE_ACCUMULATE); meter.guard();
                 SqlValue value = fold.input == null ? null : fold.input.run(meter);
-                if (value != null && value.isNull() && (fold.host == null || fold.host.strict()) && !collectionFold(fold.name) && !(fold.orderedSet != null && fold.orderedSet.hypothetical)) continue;
+                if (value != null && value.isNull() && (fold.host == null || fold.host.strict()) && !collectionFold(fold.name) && !(fold.orderedSet != null && fold.orderedSet.keepNulls())) continue;
                 List<SqlValue> order = new ArrayList<>();
                 if (fold.orderedSet != null) {
                     order.addAll(fold.orderedSet.sortedRow(value, meter));
@@ -914,7 +918,7 @@ final class AggregatePlan implements QueryPlan {
         for (int i = 0; i < group.states.size(); i++) {
             State state = group.states.get(i); int fold = i;
             if (!state.fold.order.isEmpty()) state.ordered = new State.Ordered() {
-                public void add(long index, List<SqlValue> row) { collections.put(ordinal, fold, index, row, state.fold.orderedSet == null || state.fold.orderedSet.hypothetical); }
+                public void add(long index, List<SqlValue> row) { collections.put(ordinal, fold, index, row, state.fold.orderedSet == null || state.fold.orderedSet.keepNulls()); }
                 public List<SqlValue> get(long index) { return collections.get(ordinal, fold, index); }
             };
             else if (collectionFold(state.fold.name)) state.collection = new State.Collection() {
@@ -938,7 +942,7 @@ final class AggregatePlan implements QueryPlan {
         })) {
             for (long i = 0; i < state.count; i++) sorter.append(state.ordered.get(i));
             if (state.fold.orderedSet != null) {
-                try (RowSpool.Cursor cursor = sorter.finish()) { return state.fold.orderedSet.finish(cursor, state.count, meter); }
+                try (RowSpool.Cursor cursor = sorter.finish()) { return state.fold.orderedSet.finish(cursor, state.count, meter, collections.bounded()); }
             }
             State folded = new State(state.fold.unordered());
             if (collectionFold(folded.fold.name)) folded.collection = new State.Collection() {
@@ -1019,7 +1023,13 @@ final class AggregatePlan implements QueryPlan {
             try { count = Math.incrementExact(count); }
             catch (ArithmeticException error) { throw SqlException.numericOverflow(); }
             if (!fold.order.isEmpty()) { List<SqlValue> row = new ArrayList<>(keys); if (fold.orderedSet == null) row.add(value); ordered.add(count - 1, row); return; }
-            if (fold.host != null) { hostState = HostAggregates.fold(fold.host, hostState, hostStarted, value, meter); return; }
+            if (fold.host != null) {
+                hostState = HostAggregates.fold(fold.host, hostState, hostStarted, value, meter);
+                if (fold.host.inverse() != null && hostState.isNull()) throw new SqlException("22004", "moving-aggregate transition function must not return null");
+                if (fold.host.keepsInputs() && value != null) retainedLogicalBytes = MemoryAccount.add(retainedLogicalBytes,
+                    fold.host.arguments().size() > 1 ? MemoryAccount.payload(value) : MemoryAccount.value(value));
+                return;
+            }
             if (statistics != null) { statistics.add(value, count, meter); return; }
             long inputBytes = value == null ? 0 : objectFold(fold.name) || fold.name.equals("string_agg") ? MemoryAccount.payload(value) : MemoryAccount.value(value);
             if (collectionFold(fold.name)) collectionSeen = true;
@@ -1101,7 +1111,7 @@ final class AggregatePlan implements QueryPlan {
             if (collectionFold(fold.name)) { int size = in.readInt(); if (size < -1) throw new IOException("invalid aggregate state"); for (int i = 0; i < size; i++) retained.add(SpillRows.read(in, 1).getFirst()); }
             if (fold.host != null) { hostState = SpillRows.read(in, 1).getFirst(); hostStarted[0] = in.readBoolean(); }
         }
-        long retainedBytes() { if (collectionFold(fold.name)) return retainedLogicalBytes; long bytes = 0; for (SqlValue value : retained) bytes = MemoryAccount.add(bytes, MemoryAccount.value(value)); return bytes; }
+        long retainedBytes() { if (fold.host != null || collectionFold(fold.name)) return retainedLogicalBytes; long bytes = 0; for (SqlValue value : retained) bytes = MemoryAccount.add(bytes, MemoryAccount.value(value)); return bytes; }
         long collectionPayload(SqlValue image) {
             if (fold.name.equals("string_agg")) return MemoryAccount.payload(image);
             if (objectFold(fold.name)) return MemoryAccount.add(MemoryAccount.value(image.asComposite().getFirst()), jsonInputBytes(image.asComposite().get(1)));
@@ -1132,7 +1142,7 @@ final class AggregatePlan implements QueryPlan {
         }
         private static long decimalBytes(Decimal value) { return value.isZero() ? 0 : ((value.precision() + 3L) / 4) * MemorySchedule.DECIMAL_GROUP; }
         SqlValue finish() {
-            if (fold.host != null) return HostAggregates.finish(fold.host, hostState);
+            if (fold.host != null) return HostAggregates.finish(fold.host, hostState, fold.input);
             if (statistics != null) return statistics.finish(count);
             if (fold.name.equals("count")) return SqlValue.ofInteger(count);
             if (count == 0 && !(collectionSeen && fold.name.startsWith("json"))) return SqlValue.nullValue(fold.type);

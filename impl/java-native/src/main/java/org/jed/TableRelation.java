@@ -70,6 +70,11 @@ final class TableRelation implements RelationPlan {
     private final PlanMetrics metrics = new PlanMetrics();
     public void requireAnalyze() {}
     public PlanNode actualPlan(boolean verbose) { return metrics.render(explain(verbose)); }
+    /** Identity of exactly one base input. A joined prefix can duplicate either key. */
+    static final class Reference {
+        final int[] primaryKey;
+        Reference(int[] primaryKey) { this.primaryKey = primaryKey; }
+    }
     TableRelation(Engine.Table table, SqlParser.Table syntax, SqlParser.Expr predicate, SqlValue[] args, QueryEnvironment environment) {
         this.frame = new ScalarPlan.Frame();
         this.table = table; this.syntax = syntax; hostAttachment = DomainRouting.hostAttachment(syntax.name()); this.predicate = predicate; this.args = args; this.environment = environment;
@@ -145,6 +150,9 @@ final class TableRelation implements RelationPlan {
         result.selectedAccess = new AccessCandidate(probeKind(candidate), candidate.index(), candidate.kind().equals("PK") && !candidate.keys().isEmpty() ? FilterRules.and(accessFilter(), condition) : candidate.access(), 0, 0, 0);
         return result;
     }
+    boolean hostGist() {
+        return table.indexes().stream().anyMatch(i -> i.kind() == 2 && i.keys().stream().anyMatch(k -> GistTree.opclass(k) != null));
+    }
     boolean constantGinBound() {
         try { return GinEstimate.select(table, names(), syntax.alias() == null ? table.name() : syntax.alias(), accessFilter(), resolver, environment.meter(), Long.MAX_VALUE) != null; }
         catch (IOException failure) { throw Engine.storageError(failure); }
@@ -197,6 +205,22 @@ final class TableRelation implements RelationPlan {
             SqlParser.Expr expected = GistAccess.normalizedKey(table, key);
             String alias = syntax.alias() == null ? table.name() : syntax.alias();
             boolean range = key.type().kind() == SqlType.Kind.RANGE;
+            var host = GistTree.opclass(key);
+            if (host != null) {
+                var joined = new ArrayList<>(outer); joined.addAll(bindings);
+                var scope = environment.resolver(joined, new ScalarPlan.Frame());
+                for (var term : FilterRules.terms(condition)) {
+                    if (!GistAccess.safeOthers(condition, term, scope)) continue;
+                    if (term instanceof SqlParser.Binary b && b.op().equals("=") && host.accelerates("=", TypeDirectory.name(key.type()))) {
+                        var other = IndexAccess.normalize(b.left(), names(), alias).equals(expected) ? b.right()
+                            : IndexAccess.normalize(b.right(), names(), alias).equals(expected) ? b.left() : null;
+                        if (outer.stream().anyMatch(candidate -> namesBinding(other, candidate) && candidate.type().equals(key.type())))
+                            candidates.add(new Probe("GiST", index, List.of(), term));
+                    } else if (GistAccess.sibling(table, key, names(), alias, term, scope, outer))
+                        candidates.add(new Probe("GiST", index, List.of(), term));
+                }
+                continue;
+            }
             for (SqlParser.Expr term : FilterRules.terms(condition)) if (term instanceof SqlParser.Binary binary) {
                 SqlParser.Expr other = IndexAccess.normalize(binary.left(), names(), alias).equals(expected) && (range ? List.of("&&", "@>").contains(binary.op()) : binary.op().equals("=")) ? binary.right()
                     : IndexAccess.normalize(binary.right(), names(), alias).equals(expected) && (range ? List.of("&&", "<@").contains(binary.op()) : binary.op().equals("=")) ? binary.left() : null;
@@ -278,8 +302,11 @@ final class TableRelation implements RelationPlan {
                     cost = PlanEstimate.add(pages, PlanEstimate.mul(rows, 2 + Costs.INDEX_FETCH + facts.height()));
                 } else {
                     var tree = table.rows().structuralFacts();
-                    EstimatorFacts.Fraction fraction = candidate.index().keys().getFirst().type().kind() == SqlType.Kind.RANGE ? EstimatorFacts.MATCHING : EstimatorFacts.EQUALITY;
+                    EstimatorFacts.Fraction fraction = candidate.index().keys().getFirst().type().kind() == SqlType.Kind.RANGE || GistTree.opclass(candidate.index().keys().getFirst()) != null ? EstimatorFacts.MATCHING : EstimatorFacts.EQUALITY;
                     rows = PlanEstimate.scale(table.rows().size(), fraction);
+                    if (candidate.index().predicate() != null && GistTree.opclass(candidate.index().keys().getFirst()) != null)
+                        rows = IndexAccess.partialRows(candidate.index(), GistAccess.normalizedKey(table, candidate.index().keys().getFirst()),
+                            names(), syntax.alias() == null ? table.name() : syntax.alias(), table, rows, statistics());
                     long pages = rows == 0 ? 0 : Math.min(tree.nodeCount(), Math.max(tree.height(), PlanEstimate.scale(tree.nodeCount(), fraction)));
                     long descents = pages;
                     cost = PlanEstimate.add(PlanEstimate.add(pages, descents), PlanEstimate.mul(rows, 1 + Costs.INDEX_FETCH + facts.height()));

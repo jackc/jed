@@ -16,6 +16,26 @@ public final class HostGistOpclass {
     @FunctionalInterface public interface Union { byte[] union(byte[] a, byte[] b); }
     @FunctionalInterface public interface Consistent { boolean consistent(byte[] bound, String symbol, SqlValue query); }
 
+    /** The indexed argument is omitted from the values supplied to prepare. */
+    @FunctionalInterface public interface Prepare {
+        java.util.function.Predicate<byte[]> prepare(int position, List<SqlValue> values);
+    }
+    public record Predicate(String function, List<String> arguments, int position, Prepare prepare) {
+        public Predicate {
+            arguments = List.copyOf(arguments); Objects.requireNonNull(prepare);
+            if (position < 0 || position >= arguments.size()) throw new SqlException("22023", "invalid GiST predicate position");
+        }
+    }
+    @FunctionalInterface public interface Distance {
+        java.util.function.ToDoubleFunction<byte[]> prepare(SqlValue value);
+    }
+    public record Ordering(String symbol, String right, Distance distance) {}
+    private List<Predicate> predicates = List.of();
+    private List<Ordering> ordering = List.of();
+    public HostGistOpclass predicates(Predicate... entries) { predicates = List.of(entries); return this; }
+    public HostGistOpclass orderings(Ordering... entries) { ordering = List.of(entries); return this; }
+    public List<Predicate> predicates() { return predicates; }
+    public List<Ordering> orderings() { return ordering; }
     private final String name;
     private final List<Operator> operators;
     private final LeafKey leafKey;

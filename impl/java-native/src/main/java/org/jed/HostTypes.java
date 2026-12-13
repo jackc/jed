@@ -37,6 +37,7 @@ final class HostTypes {
         if (name.intervalFields() != 0) throw new SqlException("42601", "syntax error at or near type modifier");
         if (name.precision() == -1 && name.modifiers() <= 0) return host.type();
         if (!host.hasTypmod()) throw new SqlException("0A000", "a type modifier is not supported for type " + host.name());
+        if (!name.modifierText().isEmpty()) return SqlType.host(host, host.typmodIn(name.modifierText()));
         long[] mods = name.modifiers() == 2 ? new long[] {name.precision(), name.scale()} : new long[] {name.precision()};
         return SqlType.host(host, host.typmodIn(mods));
     }
@@ -49,6 +50,7 @@ final class HostTypes {
     }
     static SqlValue input(String text, SqlType use, boolean explicit, CostMeter meter) {
         HostType host = use.hostType();
+        if (host.readsTypmod()) return host.input(text, use, meter);
         SqlValue value = host.input(text, use.hostBase(), meter);
         return host.applyTypmod(value, use, explicit);
     }

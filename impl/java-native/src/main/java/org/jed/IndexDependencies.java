@@ -15,6 +15,7 @@ final class IndexDependencies {
     }
     private static SqlException dependent() { return new SqlException("42P17", "index expression depends on session or mutable state"); }
     static void validateLiteral(String text, SqlType target) {
+        if (target.isHost() && target.hostType().readsSession()) HostTypes.input(text, target, true);
         if ((target.kind() == SqlType.Kind.TIMESTAMPTZ || target.isHost() && containsZone(target)) && !Temporal.explicitTimestamp(text)) throw dependent();
         if (target.kind() == SqlType.Kind.DATE && List.of("today", "tomorrow", "yesterday", "now").contains(TimeZoneData.fold(text.strip()))) throw dependent();
     }
@@ -107,7 +108,7 @@ final class IndexDependencies {
             SqlType fromScalar = from.kind() == SqlType.Kind.ARRAY ? from.element() : from, toScalar = to.kind() == SqlType.Kind.ARRAY ? to.element() : to;
             boolean literal = DefaultExpression.unwrap(cast.value()) instanceof SqlParser.Literal;
             if ((fromScalar.kind() == SqlType.Kind.ENUM || toScalar.kind() == SqlType.Kind.ENUM) && !fromScalar.equals(toScalar) && !literal) throw dependent();
-            if (from.kind() == SqlType.Kind.TEXT && (containsZone(to) || to.kind() == SqlType.Kind.DATE || to.kind() == SqlType.Kind.TIMESTAMP || to.kind() == SqlType.Kind.INTERVAL)) {
+            if (from.kind() == SqlType.Kind.TEXT && (containsZone(to) || to.isHost() && to.hostType().readsSession() || to.kind() == SqlType.Kind.DATE || to.kind() == SqlType.Kind.TIMESTAMP || to.kind() == SqlType.Kind.INTERVAL)) {
                 SqlValue value = constant(cast.value());
                 if (value == null) throw dependent();
                 if (!value.isNull()) meter.immutableInput(() -> SqlCasts.literal(value.asText(), to, meter));

@@ -19,7 +19,17 @@ public final class HostAggregate {
     private final LaneStep laneStep;
     private SqlValue initial;
     private Final finalFunction;
-    private boolean orderDependent;
+    private Step orderedFinal;
+    public HostAggregate orderedFinal(Step function) { orderedFinal = Objects.requireNonNull(function); return this; }
+    Step orderedFinal() { return orderedFinal; }
+    private boolean orderDependent, keepsInputs;
+    private java.util.function.BiFunction<SqlValue,String,SqlValue> collationFinal;
+    public HostAggregate keepsInputs(boolean value) { keepsInputs = value; return this; }
+    boolean keepsInputs() { return keepsInputs; }
+    public HostAggregate collationFinal(java.util.function.BiFunction<SqlValue,String,SqlValue> function) {
+        collationFinal = Objects.requireNonNull(function); return this;
+    }
+    java.util.function.BiFunction<SqlValue,String,SqlValue> collationFinal() { return collationFinal; }
     private boolean strict = true, strictFinal = true;
     private HostAggregate moving;
     private Step inverse;

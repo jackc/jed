@@ -23,7 +23,7 @@ final class SqlParser {
     record FunctionParameter(String name, TypeName type, StoredExpression defaultValue, boolean variadic) {}
     record FunctionTarget(String name, List<FunctionParameter> parameters) {}
     record CreateFunction(String name, List<FunctionParameter> parameters, TypeName result, int form, String kernel, boolean replace,
-                          String volatility, Boolean strict, Boolean leakproof, boolean cost) implements Statement {}
+                          String volatility, Boolean strict, Boolean leakproof, Integer cost, Integer rows, List<FunctionParameter> fields) implements Statement {}
     record DropFunction(List<FunctionTarget> targets, boolean ifExists, boolean cascade) implements Statement {}
     record RenameFunction(FunctionTarget target, String name) implements Statement {}
     record Analyze(Name table, List<String> columns) implements Statement { Analyze { columns = List.copyOf(columns); } }
@@ -109,10 +109,13 @@ final class SqlParser {
         Extrema map(java.util.function.Function<Expr, Expr> rewrite) { return new Extrema(kind, args.stream().map(rewrite).toList()); }
     }
     /** {@code modifiers} counts the parenthesized type modifiers written (0, 1 or 2), −1 when unknown. */
-    record TypeName(String name, int precision, int scale, int dimensions, int intervalFields, int modifiers) {
+    record TypeName(String name, int precision, int scale, int dimensions, int intervalFields, int modifiers, List<String> modifierText) {
+        TypeName(String name, int precision, int scale, int dimensions, int intervalFields, int modifiers) {
+            this(name, precision, scale, dimensions, intervalFields, modifiers, List.of());
+        }
         TypeName(String name, int precision, int scale, int dimensions, int intervalFields) { this(name, precision, scale, dimensions, intervalFields, precision == -1 ? 0 : -1); }
         TypeName(String name, int precision, int scale, int dimensions) { this(name, precision, scale, dimensions, 0); }
-        TypeName withDimensions(int count) { return new TypeName(name, precision, scale, count, intervalFields, modifiers); }
+        TypeName withDimensions(int count) { return new TypeName(name, precision, scale, count, intervalFields, modifiers, modifierText); }
     }
     record Item(Expr expression, String alias) {}
     record Order(Expr expression, boolean descending, Boolean nullsFirst) {}
@@ -914,14 +917,17 @@ final class SqlParser {
         List<FunctionParameter> parameters = functionParameters();
         String kernel = null, volatility = null;
         Boolean strict = null, leakproof = null;
-        boolean language = false, cost = false;
+        boolean language = false; Integer cost = null, rows = null;
         TypeName result = null;
+        List<FunctionParameter> fields = List.of();
         int form = 0;
         if (is("returns") && !ahead(1, "null")) {
             at++;
             if (take("setof")) form = 1;
-            if (is("table")) throw new SqlException("0A000", "table functions are not supported");
-            result = typeName();
+            if (is("table") && form == 0) {
+                at++; form = 2;
+                fields = functionParameters();
+            } else result = typeName();
         }
         while (true) {
             if (take("language")) {
@@ -944,17 +950,21 @@ final class SqlParser {
                 if (leakproof != null) throw syntax("duplicate leakproof option");
                 leakproof = !take("not"); expect("leakproof");
             } else if (take("cost")) {
-                if (cost) throw syntax("duplicate function cost");
-                typeNumber(); cost = true;
+                if (cost != null) throw syntax("duplicate function cost");
+                cost = typeNumber();
+            } else if (take("rows")) {
+                if (rows != null) throw syntax("duplicate ROWS option");
+                rows = typeNumber();
             } else if (take("window")) {
-                if (form != 0) throw syntax("invalid WINDOW option");
+                if (form == 3) throw syntax("duplicate WINDOW option");
+                if (form != 0) throw new SqlException("42P13", "window function cannot return a set");
                 form = 3;
             } else if (take("security")) throw new SqlException("0A000", "function security options are not supported");
             else if (is("return")) throw syntax("SQL function bodies are not supported");
             else break;
         }
-        if (!language || kernel == null || result == null) throw new SqlException("42P13", "function requires result, language and body");
-        return new CreateFunction(name, parameters, result, form, kernel, replace, volatility, strict, leakproof, cost);
+        if (!language || kernel == null || result == null && form != 2) throw new SqlException("42P13", "function requires result, language and body");
+        return new CreateFunction(name, parameters, result, form, kernel, replace, volatility, strict, leakproof, cost, rows, fields);
     }
     private FunctionTarget functionTarget() {
         String name = identifier();
@@ -1406,7 +1416,16 @@ final class SqlParser {
         do {
             int start = at; Expr expression = expression(0);
             if (!(expression instanceof Name) && !(expression instanceof Call) && !tokens.get(start).is("(")) throw syntax("index expression must be parenthesized");
-            expression = new StoredExpression(SqlTokens.render(tokens.subList(start, at)), expression, start);
+            // The mandatory delimiter of a general index expression is not part of its body.
+            boolean wrapped = tokens.get(start).is("(") && tokens.get(at-1).is(")");
+            if (wrapped) {
+                for (int i = start, depth = 0; i < at-1; i++) {
+                    if (tokens.get(i).is("(")) depth++;
+                    else if (tokens.get(i).is(")") && --depth == 0) { wrapped = false; break; }
+                }
+            }
+            int first = wrapped ? start+1 : start;
+            expression = new StoredExpression(SqlTokens.render(tokens.subList(first, wrapped ? at-1 : at)), expression, first);
             String opclass = null;
             if ((peek().kind() == Lexer.Kind.WORD || peek().kind() == Lexer.Kind.NAME) && !is("asc") && !is("desc") && !is("nulls")) opclass = identifier();
             boolean explicitDirection = is("desc") || is("asc"); boolean descending = take("desc"); if (!descending) take("asc");
@@ -1820,17 +1839,20 @@ final class SqlParser {
                 Call call = new Call(name, args, distinct, star, order, filter, withinGroup);
                 // A typed literal with type modifiers, name(m[, m]) 'text' (PostgreSQL's func_name '(' … ')' Sconst).
                 if (peek().kind() == Lexer.Kind.STRING && !distinct && !star && order.isEmpty() && filter == null && !withinGroup && !args.isEmpty() && args.size() <= 2) {
-                    int[] mods = new int[args.size()]; boolean constants = true;
+                    var parts = new ArrayList<String>();
+                    boolean constants = true;
                     for (int i = 0; i < args.size(); i++) {
                         Expr arg = args.get(i); boolean negative = false;
                         if (arg instanceof Unary unary && unary.op().equals("-")) { negative = true; arg = unary.value(); }
                         if (arg instanceof Literal literal && literal.kind() == Lexer.Kind.INTEGER) {
-                            try { mods[i] = Integer.parseInt((negative ? "-" : "") + literal.text()); } catch (NumberFormatException e) { throw new SqlException("22003", "type modifier out of range"); }
+                            parts.add(modifierNumber((negative ? "-" : "") + literal.text()));
+                        } else if (arg instanceof Name field && field.parts().size() == 1 && !negative) {
+                            parts.add(field.parts().getFirst()); nameTokens.remove(field);
                         } else constants = false;
                     }
                     if (constants) {
                         Lexer.Token value = tokens.get(at++);
-                        return new Cast(new Literal(value.kind(), value.text()), new TypeName(name, mods[0], mods.length == 2 ? mods[1] : 0, 0, 0, mods.length));
+                        return new Cast(new Literal(value.kind(), value.text()), modifiedType(name, parts));
                     }
                 }
                 if (take("over")) {
@@ -1896,17 +1918,23 @@ final class SqlParser {
         boolean blankPadded = bare && (name.equals("char") || name.equals("character") || name.equals("nchar"));
         if (blankPadded) name = "bpchar";
         int precision = -1, scale = -1, modifiers = 0;
+        List<String> modifierText = List.of();
         if (take("(")) {
-            precision = typeNumber();
+            var parts = new ArrayList<String>();
+            parts.add(typeModifier());
+            if (take(",")) parts.add(typeModifier());
+            var type = modifiedType(name, parts);
+            modifierText = type.modifierText();
+            precision = type.precision();
+            scale = type.scale();
             if (name.equals("bpchar")) {
                 SqlType.bpchar(precision);
-                if (is(",")) throw syntax("type modifier for char accepts one length");
+                if (parts.size() > 1) throw syntax("type modifier for char accepts one length");
             }
             if (precision < 0 && List.of("timestamp", "timestamptz", "interval", "time").contains(name)) throw syntax("temporal precision must be non-negative");
             if (precision < 0 && bare && List.of("decimal", "numeric", "dec").contains(name)) throw new SqlException("22023", "NUMERIC precision " + precision + " must be between 1 and 1000");
-            boolean second = take(","); modifiers = second ? 2 : 1;
+            boolean second = parts.size() == 2; modifiers = parts.size();
             if (second && (name.equals("timestamp") || name.equals("timestamptz") || name.equals("interval") || name.equals("time"))) throw syntax("temporal type accepts only one precision modifier");
-            scale = second ? typeNumber() : 0;
             expect(")");
         }
         if (bare && name.equals("timestamp") && (is("with") || is("without"))) {
@@ -1922,14 +1950,14 @@ final class SqlParser {
             if (with) throw new SqlException("0A000", "time with time zone is not supported");
         }
         if (blankPadded && precision == -1) precision = 1;
-        TypeName result = new TypeName(name, precision, scale, 0, 0, modifiers);
+        TypeName result = new TypeName(name, precision, scale, 0, 0, modifiers, modifierText);
         if (name.equals("interval")) result = intervalQualifier(result);
         int dimensions = 0;
         if (take("array")) {
             dimensions = 1;
             if (take("[")) { arrayBound(); expect("]"); }
         } else while (take("[")) { if (!is("]")) arrayBound(); expect("]"); dimensions++; }
-        return new TypeName(name, result.precision(), result.scale(), dimensions, result.intervalFields(), result.modifiers());
+        return result.withDimensions(dimensions);
     }
     // A declared length is documentation only (array.md §1).
     private void arrayBound() {
@@ -2050,6 +2078,30 @@ final class SqlParser {
         return new TypeName(type.name(), precision, type.scale(), type.dimensions(), qualifier.code());
     }
 
+    private static String modifierNumber(String number) {
+        try { return Long.toString(Long.parseLong(number)); }
+        catch (NumberFormatException overflow) { throw new SqlException("22003", "type modifier out of range"); }
+    }
+    private String typeModifier() {
+        if (peek().kind() == Lexer.Kind.WORD || peek().kind() == Lexer.Kind.NAME) return identifier();
+        boolean negative = take("-");
+        if (peek().kind() != Lexer.Kind.INTEGER) throw syntax("expected type modifier");
+        return modifierNumber((negative ? "-" : "") + tokens.get(at++).text());
+    }
+    private static TypeName modifiedType(String name, List<String> parts) {
+        boolean builtIn = HostType.builtinName(name) || name.equals("record");
+        int first = 0, second = 0;
+        try {
+            first = Integer.parseInt(parts.getFirst());
+            if (parts.size() == 2) second = Integer.parseInt(parts.getLast());
+        } catch (NumberFormatException error) {
+            if (builtIn) {
+                if (parts.stream().anyMatch(p -> !p.isEmpty() && Character.isLetter(p.charAt(0)))) throw syntax("expected integer type modifier");
+                throw new SqlException("22003", "type modifier out of range");
+            }
+        }
+        return new TypeName(name, first, second, 0, 0, parts.size(), builtIn ? List.of() : List.copyOf(parts));
+    }
     private int typeNumber() {
         boolean negative = take("-");
         if (peek().kind() != Lexer.Kind.INTEGER) throw syntax("expected type modifier");

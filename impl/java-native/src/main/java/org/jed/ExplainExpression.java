@@ -74,6 +74,24 @@ final class ExplainExpression {
         }
         if (expression instanceof SqlParser.Binary binary) {
             String left = print(binary.left()), right = print(binary.right());
+            if ((binary.op().equals("similar") || binary.op().equals("not similar")) && binary.right() instanceof SqlParser.Call translation
+                    && translation.args().size() == 1 && translation.args().getFirst() instanceof SqlParser.Literal literal) {
+                var cast = PlanEstimate.textSlotCast(resolver.resolve(binary.left(), null).type(), resolver);
+                if (cast != null) left = cast.function().name() + "(" + left + ")";
+                return "(" + left + (binary.op().equals("similar") ? " ~ " : " !~ ") + quote(SimilarFunctions.translate(literal.text(), "\\").text()) + ")";
+            }
+            if (PlanEstimate.textSlots(binary)) {
+                var a = resolver.resolve(binary.left(), null).type(); var b = resolver.resolve(binary.right(), null).type();
+                if (!binary.op().equals("||") || !a.isString() && !b.isString()) {
+                    var l = PlanEstimate.textSlotCast(a, resolver); var r = PlanEstimate.textSlotCast(b, resolver);
+                    if (l != null) left = l.function().name() + "(" + left + ")";
+                    if (r != null) right = r.function().name() + "(" + right + ")";
+                    if (binary.op().equals("||") && (l != null || r != null)) {
+                        if (a.isNumeric()) left = quote(left);
+                        if (b.isNumeric()) right = quote(right);
+                    }
+                }
+            }
             if (binary.op().equals("||")) {
                 SqlType a = resolver.resolve(binary.left(), null).type(), b = resolver.resolve(binary.right(), null).type();
                 if (a.kind() == SqlType.Kind.TEXT && b.kind() != SqlType.Kind.TEXT) right = "cast(" + right + " as text)";

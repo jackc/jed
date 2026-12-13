@@ -17,6 +17,22 @@ states = TomlRB.load_file(File.join(spec, "errors/registry.toml")).fetch("error"
   "    public static final String #{constant.call(entry.fetch('name'))} = #{quote.call(entry.fetch('code'))};"
 end
 outputs = {}
+integrity = TomlRB.load_file(File.join(spec, "integrity/findings.toml"))
+kinds = integrity.fetch("finding").map { _1.fetch("kind") } + integrity.fetch("skip").map { _1.fetch("reason") }
+fields = kinds.map { |kind| "    static final String #{constant.call(kind)} = #{quote.call(kind)};" }
+descriptions = integrity.fetch("finding").map { |entry| "            case #{constant.call(entry.fetch('kind'))} -> #{quote.call(entry.fetch('description'))};" }
+outputs["IntegrityFacts.java"] = header + <<~JAVA
+  final class IntegrityFacts {
+      private IntegrityFacts() {}
+  #{fields.join("\n")}
+      static String detail(String kind) {
+          return switch (kind) {
+  #{descriptions.join("\n")}
+              default -> throw new IllegalArgumentException(kind);
+          };
+      }
+  }
+JAVA
 outputs["Costs.java"] = header + "public final class Costs {\n    private Costs() {}\n#{costs.join("\n")}\n}\n"
 outputs["SqlStates.java"] = header + "public final class SqlStates {\n    private SqlStates() {}\n#{states.join("\n")}\n}\n"
 %w[memory limits reclamation].each do |table|
@@ -127,14 +143,14 @@ kernel_facts = kernels.map do |entry|
   result = entry.key?("result") ? slot.call(entry.fetch("result")) : "null"
   kind = %w[aggregate window set_returning].find { entry[_1] } || "scalar"
   builtin = entry.fetch("builtin").first&.fetch("name") || ""
-  "        new Fact(#{quote.call(entry.fetch('name'))}, #{quote.call(builtin)}, #{quote.call(kind)}, #{entry.fetch('host', true)}, #{quote.call(entry.fetch('volatility'))}, #{entry.fetch('strict')}, #{entry.fetch('traps')}, java.util.List.of(#{arguments}), #{result})"
+  "        new Fact(#{quote.call(entry.fetch('name'))}, #{quote.call(builtin)}, #{quote.call(kind)}, #{entry.fetch('host', true)}, #{quote.call(entry.fetch('volatility'))}, #{entry.fetch('strict')}, #{entry.fetch('traps')}, #{entry.fetch('keeps_inputs',false)}, java.util.List.of(#{arguments}), #{result})"
 end
 outputs["KernelCatalog.java"] = header + <<~JAVA
   final class KernelCatalog {
       private KernelCatalog() {}
       record Slot(boolean layout, java.util.List<String> names) {}
       record Fact(String name, String builtin, String kind, boolean available, String volatility, boolean strict,
-                  boolean traps, java.util.List<Slot> args, Slot result) {}
+                  boolean traps, boolean keepsInputs, java.util.List<Slot> args, Slot result) {}
       static final java.util.List<Fact> FACTS = java.util.List.of(
   #{kernel_facts.join(",\n")}
       );

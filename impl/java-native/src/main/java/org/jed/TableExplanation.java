@@ -34,6 +34,10 @@ final class TableExplanation {
     }
     /** {@code storageOnly}: the plan reads in storage order (a LIMIT-pulled scan beat every secondary index). */
     static PlanNode describe(SqlParser.Select query, Engine.Table table, List<String> names, String alias, List<SqlParser.Expr> projections, List<ScalarPlan.Binding> bindings, ScalarPlan.Resolver resolver, CostMeter meter, boolean sort, boolean distinct, boolean reverse, boolean verbose, boolean emit, boolean allowPartialFull, DistinctOn distinctOn, Engine.Index orderedIndex, boolean forceFull, boolean storageOnly) {
+        return describe(query, table, names, alias, projections, bindings, resolver, meter, sort, distinct, reverse, verbose,
+            emit, allowPartialFull, distinctOn, orderedIndex, forceFull, storageOnly, null);
+    }
+    static PlanNode describe(SqlParser.Select query, Engine.Table table, List<String> names, String alias, List<SqlParser.Expr> projections, List<ScalarPlan.Binding> bindings, ScalarPlan.Resolver resolver, CostMeter meter, boolean sort, boolean distinct, boolean reverse, boolean verbose, boolean emit, boolean allowPartialFull, DistinctOn distinctOn, Engine.Index orderedIndex, boolean forceFull, boolean storageOnly, String nearest) {
         try {
             // A virtual column is its expansion to the planner (generated-columns.md §5.1).
             SqlParser.Expr expandedWhere = resolver.expandSyntax(query.where());
@@ -74,15 +78,23 @@ final class TableExplanation {
                 detail = "PK interval set: " + String.join(", ", keySet.columns()) + "; intervals=" + keySet.intervals() + (keySet.arrays() == 0 ? "" : "; arrays=" + keySet.arrays());
                 scanRows = keySet.rows(); pages = keySet.pages(); extra = 0; incumbent = keySet.cost(); bounded = true; rank = 4; pointFetches = keySet.fetches();
             }
+            long offset = boundEstimate(query.offset(), 0, resolver, meter), limit = boundEstimate(query.limit(), Long.MAX_VALUE, resolver, meter);
+            long requested = limit == 0 ? 0 : PlanEstimate.add(offset, limit);
+            long groupCount = -1;
             if (orderedIndex != null) {
                 IndexAccess.Selection orderedBound = IndexAccess.select(table, names, alias, query.where(), meter, orderedIndex, resolver, allowPartialFull);
                 detail = orderedBound == null ? "Full scan" : indexDetail(orderedBound, names);
-                // A DISTINCT ON walk is estimated without its LIMIT (planner.md §4).
-                long wanted = distinctOn != null ? Long.MAX_VALUE : PlanEstimate.add(boundEstimate(query.limit(), Long.MAX_VALUE, resolver, meter), boundEstimate(query.offset(), 0, resolver, meter));
+                long wanted = requested;
                 // The walk's prefix cap is taken within the bound's estimated rows (estimator.md).
                 long maximum = orderedBound == null ? n : orderedBound.rows();
                 SqlParser.Expr walkFilter = query.where() == null ? null : FilterRules.ordered(query.where(), resolver.queryEnvironment());
-                long consumed = PlanEstimate.pulled(wanted, maximum, statistics.rows(walkFilter, n, unique));
+                long estimated = statistics.rows(walkFilter, n, unique);
+                if (distinctOn != null) {
+                    long survivors = Math.min(maximum, estimated);
+                    groupCount = Math.min(requested, statistics.groups(distinctOn.keys, survivors));
+                    wanted = distinctOn.survivors(statistics, survivors, requested);
+                }
+                long consumed = PlanEstimate.pulled(wanted, maximum, estimated);
                 scanRows = consumed;
                 // An unbounded walk reads the index pages its pulled rows span (estimator.md: clamped to [height, nodes]).
                 org.jed.storage.PersistentTree.StructuralFacts indexFacts = orderedIndex.entries().structuralFacts();
@@ -90,17 +102,21 @@ final class TableExplanation {
                 pages = PlanEstimate.add(indexPages, PlanEstimate.mul(scanRows, facts.height())); extra = 0; pointFetches = 0;
             }
             int touched = 0; boolean[] columns = resolver.touched(); for (int c = 0; c < Math.min(columns.length, table.columns().size()); c++) if (columns[c]) touched++;
+            if (nearest != null) detail = "GiST nearest: using " + nearest;
             if (touched != 0) detail += "; touched=" + touched;
-            if (!query.order().isEmpty() && !sort) detail += orderedIndex == null ? "; ordered: pk ordered" + (reverse ? " (reverse)" : "") : "; ordered: index order: " + orderedIndex.name() + (reverse ? " (reverse)" : "");
+            if (nearest == null && !query.order().isEmpty() && !sort) detail += orderedIndex == null ? "; ordered: pk ordered" + (reverse ? " (reverse)" : "") : "; ordered: index order: " + orderedIndex.name() + (reverse ? " (reverse)" : "");
             boolean contradiction = resolver.provenContradiction(query.where());
             long filtered = Math.min(scanRows, statistics.rows(query.where(), n, unique));
             if (contradiction) { scanRows = 0; filtered = 0; pages = 0; extra = 0; pointFetches = 0; }
-            long offset = boundEstimate(query.offset(), 0, resolver, meter), limit = boundEstimate(query.limit(), Long.MAX_VALUE, resolver, meter);
-            if (!sort && !distinct && distinctOn == null && orderedIndex == null && limit != Long.MAX_VALUE) {
+            if (!sort && !distinct && orderedIndex == null && limit != Long.MAX_VALUE) {
                 // A streaming OFFSET + LIMIT prefix caps the scan at the least input count, within the
                 // candidate's estimated rows, whose filter estimate reaches it (estimator.md); an
                 // index-fetching candidate drops the capped rows' fetch pages and fetches.
-                long wanted = PlanEstimate.add(offset, limit), cap;
+                long wanted = requested, cap;
+                if (distinctOn != null) {
+                    groupCount = Math.min(requested, statistics.groups(distinctOn.keys, filtered));
+                    wanted = distinctOn.survivors(statistics, filtered, requested);
+                }
                 SqlParser.Expr filter = query.where() == null ? null : FilterRules.ordered(query.where(), resolver.queryEnvironment());
                 if (query.where() == null) cap = Math.min(scanRows, wanted);
                 else if (wanted == 0) cap = 0;
@@ -113,6 +129,11 @@ final class TableExplanation {
                 scanRows = cap;
             }
             if (scanRows == 0) pages = 0;
+            if (nearest != null) {
+                long perRow = Costs.INDEX_FETCH;
+                for (var order : query.order()) perRow = PlanEstimate.add(perRow, PlanEstimate.operations(order.expression()));
+                extra = PlanEstimate.add(extra, PlanEstimate.mul(scanRows, perRow));
+            }
             boolean fetches = orderedIndex != null || rank == 1 || rank == 2 || rank == 3 || rank == 5;
             PlanNode node = new PlanNode("Scan " + table.name(), detail, scanRows, PlanEstimate.add(PlanEstimate.add(extra, PlanEstimate.mul(pointFetches, Costs.INDEX_FETCH)), PlanEstimate.add(pages, PlanEstimate.mul(scanRows, fetches ? Costs.STORAGE_ROW_READ + Costs.INDEX_FETCH : Costs.STORAGE_ROW_READ))), List.of(), "streaming");
             if (query.where() != null) node = node.wrap("Filter", (verbose ? "filter=" + printer.print(orderedPredicate(query.where(), resolver.queryEnvironment())) : "conjuncts=" + PlanEstimate.conjuncts(query.where())) + (contradiction ? "; contradiction" : ""), Math.min(filtered, scanRows), PlanEstimate.add(PlanEstimate.mul(scanRows, PlanEstimate.operations(query.where(), resolver, meter)), resolver.queryEnvironment() == null ? 0 : resolver.queryEnvironment().hiddenEstimate(query.where(), scanRows)));
@@ -124,7 +145,7 @@ final class TableExplanation {
                 if (!distinct && distinctOn == null && limit != Long.MAX_VALUE && (limit == 0 || offset <= Long.MAX_VALUE - limit)) sortDetail += ", top-k=" + (limit == 0 ? 0 : PlanEstimate.add(offset, limit));
                 node = node.wrap("Sort", sortDetail, node.rows(), PlanEstimate.mul(node.rows(), operations));
             }
-            if (distinctOn != null) node = node.wrap("Distinct", "on=" + distinctOn.keys.size(), statistics.groups(distinctOn.keys, node.rows()), 0);
+            if (distinctOn != null) node = node.wrap("Distinct", "on=" + distinctOn.keys.size(), groupCount >= 0 ? groupCount : statistics.groups(distinctOn.keys, node.rows()), 0);
             if (query.limit() != null || query.offset() != null) {
                 String limits = (limit == Long.MAX_VALUE ? "" : "limit=" + limit) + (query.offset() == null ? "" : (limit == Long.MAX_VALUE ? "" : " ") + "offset=" + offset);
                 if (!limits.isEmpty()) node = node.wrap("Limit", limits, Math.min(limit, Math.max(0, node.rows() - offset)), 0);

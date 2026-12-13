@@ -28,6 +28,8 @@ final class TableQueryPlan implements QueryPlan {
     private final Path scratch;
     private final boolean reverse;
     private boolean sort;
+    private final GistNearest nearest;
+    private GistNearest.Results nearestRows;
     private int[] streamKeys;
     private final Engine.Index orderedIndex;
     private final boolean storageOrder;
@@ -177,6 +179,8 @@ final class TableQueryPlan implements QueryPlan {
             for (int key : streamKeys) if (key < 0) { sort = true; break; }
         }
         if (sort) streamKeys = null;
+        nearest = sort && !distinct && distinctOn == null && !hostAttachment && environment != null && limit != null
+            ? GistNearest.choose(query, table, sourceNames, alias, orderedSyntax, orderKeys, resolver, environment.meter()) : null;
         if (environment != null) environment.viewTable(table, resolver.touched());
     }
     private int column(SqlParser.Expr expression, List<String> columnNames) {
@@ -190,7 +194,9 @@ final class TableQueryPlan implements QueryPlan {
         if (wanted == 0) return 0;
         // A filter's selectivity folds its conjuncts in their §3.0 evaluation order (estimator.md §7.1).
         predicate = predicate == null ? null : FilterRules.ordered(predicate, environment.resolver().queryEnvironment());
-        return PlanEstimate.pulled(wanted, maximum, statistics.rows(predicate, table.rows().size(), unique));
+        long estimated = statistics.rows(predicate, table.rows().size(), unique);
+        if (distinctOn != null) wanted = distinctOn.survivors(statistics, Math.min(maximum, estimated), wanted);
+        return PlanEstimate.pulled(wanted, maximum, estimated);
     }
     private Engine.Index orderIndex(List<SqlParser.Expr> syntax) {
         for (int key : table.primaryKey()) if (table.columns().get(key).type().kind() == SqlType.Kind.DECIMAL || Encoding.fixedWidth(table.columns().get(key).type()) == 0) return null;
@@ -232,7 +238,7 @@ final class TableQueryPlan implements QueryPlan {
         try {
             ScalarPlan.Resolver constants = environment.resolver().excludeLocal(sourceNames, sourceAlias);
             long n = table.rows().size(); var facts = table.rows().structuralFacts();
-            long wanted = distinctOn != null ? Long.MAX_VALUE : PlanEstimate.add(TableExplanation.boundEstimate(querySyntax.limit(), Long.MAX_VALUE, constants, environment.meter()), TableExplanation.boundEstimate(querySyntax.offset(), 0, constants, environment.meter()));
+            long wanted = PlanEstimate.add(TableExplanation.boundEstimate(querySyntax.limit(), Long.MAX_VALUE, constants, environment.meter()), TableExplanation.boundEstimate(querySyntax.offset(), 0, constants, environment.meter()));
             long scans;
             long operations = PlanEstimate.operations(predicateSyntax, constants, environment.meter());
             IndexAccess.Selection existing = IndexAccess.select(table, sourceNames, sourceAlias, predicateSyntax, environment.meter(), null, constants);
@@ -246,7 +252,7 @@ final class TableQueryPlan implements QueryPlan {
             KeySetEstimate.Selection keys = KeySetEstimate.primary(table, sourceNames, sourceAlias, predicateSyntax, constants, environment.meter());
             if (keys != null) blocking = Math.min(blocking, keys.cost());
             IndexAccess.Selection bound = IndexAccess.select(table, sourceNames, sourceAlias, predicateSyntax, environment.meter(), index, constants);
-            if (bound == null && (limit == null || distinctOn != null)) return Long.MAX_VALUE;
+            if (bound == null && limit == null) return Long.MAX_VALUE;
             long pages;
             // A streaming OFFSET + LIMIT prefix caps the walk at the least input count, within the
             // bound's estimated rows (the table for an unbounded walk), whose filter estimate reaches
@@ -265,7 +271,8 @@ final class TableQueryPlan implements QueryPlan {
         catch (SqlException unsupported) { if (unsupported.sqlState().equals("0A000")) return Long.MAX_VALUE; throw unsupported; }
     }
     @Override public PlanNode explain(boolean verbose) {
-        return TableExplanation.describe(querySyntax, table, sourceNames, sourceAlias, projectedSyntaxMetadata, bindingMetadata, resolver, environment.meter(), sort, distinct, reverse, verbose, true, true, distinctOn, orderedIndex, hostAttachment, storageOrder);
+        return TableExplanation.describe(querySyntax, table, sourceNames, sourceAlias, projectedSyntaxMetadata, bindingMetadata, resolver, environment.meter(), sort && nearest == null, distinct, reverse, verbose,
+            true, true, distinctOn, orderedIndex, hostAttachment || nearest != null, storageOrder, nearest == null ? null : nearest.index().name());
     }
     @Override public List<String> names() { return List.copyOf(labels); }
     @Override public List<CollationDerivation> collations() { return projections.stream().map(ScalarPlan.Expression::collation).toList(); }
@@ -285,17 +292,31 @@ final class TableQueryPlan implements QueryPlan {
         try {
             if (!started) {
                 started = true; remaining = bound(limit, meter, Long.MAX_VALUE, "2201W"); skip = bound(offset, meter, 0, "2201X");
-                long scanBefore = meter.cost();
-                scan = new TableScan(table, sourceAlias, sourceNames, hostAttachment ? null : predicateSyntax, arguments, meter, resolver.touched(), environment, reverse, orderedIndex, storageOrder);
-                metrics.add("Scan", scanBefore, meter);
-                // A bound windows the deduplicated result, not the projected input. Finish
-                // the blocking lane first so a later projection failure cannot be hidden.
-                streamingDistinct = distinct && orders.isEmpty() && limit == null && offset == null && scratch != null && workMem > 0;
-                if (streamingDistinct) seen = new DistinctState(scratch, workMem, meter.memory());
-                else if (distinct && scratch == null && sort) { eagerDistinct = true; buildEagerDistinct(meter); }
-                else if (sort) buildSort(meter);
-                else if (distinct) seen = new DistinctState(scratch, workMem, meter.memory());
-                else if (!sort && orders.isEmpty() && limit == null && offset == null && projectedSyntaxMetadata.stream().allMatch(item -> item instanceof SqlParser.Name || item instanceof SqlParser.ColumnSlot)) gatherColumns(meter);
+                if (nearest != null) {
+                    nearestRows = nearest.search(table, resolver.touched(), frame, orderKeys.getFirst(), remaining, skip,
+                        () -> matches(meter), () -> new TableScan(table, sourceAlias, sourceNames, null, arguments, meter,
+                            resolver.touched(), environment), meter, metrics);
+                    skip = 0;
+                } else {
+                    long scanBefore = meter.cost();
+                    scan = new TableScan(table, sourceAlias, sourceNames, hostAttachment ? null : predicateSyntax, arguments, meter, resolver.touched(), environment, reverse, orderedIndex, storageOrder);
+                    metrics.add("Scan", scanBefore, meter);
+                    // A bound windows the deduplicated result, not the projected input. Finish
+                    // the blocking lane first so a later projection failure cannot be hidden.
+                    streamingDistinct = distinct && orders.isEmpty() && limit == null && offset == null && scratch != null && workMem > 0;
+                    if (streamingDistinct) seen = new DistinctState(scratch, workMem, meter.memory());
+                    else if (distinct && scratch == null && sort) { eagerDistinct = true; buildEagerDistinct(meter); }
+                    else if (sort) buildSort(meter);
+                    else if (distinct) seen = new DistinctState(scratch, workMem, meter.memory());
+                    else if (!sort && orders.isEmpty() && limit == null && offset == null && projectedSyntaxMetadata.stream().allMatch(item -> item instanceof SqlParser.Name || item instanceof SqlParser.ColumnSlot)) gatherColumns(meter);
+                }
+            }
+            if (nearestRows != null) {
+                var next = nearestRows.next();
+                if (next == null) return null;
+                frame.values = next;
+                meter.charge(Costs.ROW_PRODUCED); meter.guard();
+                return new Row(labels, projections.stream().map(p -> p.run(meter)).toList());
             }
             if (gathered != null) {
                 if (gatheredAt == gathered.size()) return null;
@@ -518,7 +539,7 @@ final class TableQueryPlan implements QueryPlan {
         } finally { metrics.add("Sort", before, meter); }
     }
     private boolean matches(CostMeter meter) { long before = meter.cost(); try { if (where == null) return true; SqlValue value = where.run(meter); return !value.isNull() && value.asBoolean(); } finally { metrics.add("Filter", before, meter); } }
-    @Override public void close() { if (gatheredAccount != null) { gatheredAccount.release(gatheredBytes); gatheredBytes = 0; gathered.clear(); } if (hostWindow != null) hostWindow.close(); if (scan != null) scan.close(); if (sorted != null) sorted.close(); if (sorter != null) sorter.close(); if (residentSort != null) residentSort.close(); if (seen != null) seen.close(); if (distinctRows != null) distinctRows.close(); }
+    @Override public void close() { if (nearestRows != null) nearestRows.close(); if (gatheredAccount != null) { gatheredAccount.release(gatheredBytes); gatheredBytes = 0; gathered.clear(); } if (hostWindow != null) hostWindow.close(); if (scan != null) scan.close(); if (sorted != null) sorted.close(); if (sorter != null) sorter.close(); if (residentSort != null) residentSort.close(); if (seen != null) seen.close(); if (distinctRows != null) distinctRows.close(); }
     private static long bound(ScalarPlan.Expression expression, CostMeter meter, long fallback, String state) {
         if (expression == null) return fallback; SqlValue value = expression.run(meter); if (value.isNull()) return fallback;
         long number = value.asInteger(); if (number < 0) throw new SqlException(state, "negative row bound"); return number;

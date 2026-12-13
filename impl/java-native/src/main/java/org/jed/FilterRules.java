@@ -71,6 +71,10 @@ final class FilterRules {
         if (expression instanceof SqlParser.Cast cast) {
             if (resolver == null || !safe(cast.value(), resolver)) return false;
             SqlType from = resolver.resolve(cast.value(), null).type(), to = resolver.type(cast.target());
+            if (to.isHost() && cast.value() instanceof SqlParser.Literal) {
+                try { resolver.meter().unmetered(() -> resolver.resolve(cast, null).run(resolver.meter())); return true; }
+                catch (SqlException error) { return false; }
+            }
             if (to.kind() == SqlType.Kind.DECIMAL && to.precision() >= 0) return false;
             String source = from.kind().name().toLowerCase(java.util.Locale.ROOT), target = to.kind().name().toLowerCase(java.util.Locale.ROOT);
             var host = HostCasts.find(HostCasts.registry(resolver), from, to, HostRegistry.CastContext.EXPLICIT);
@@ -78,7 +82,7 @@ final class FilterRules {
             return CastCatalog.FACTS.stream().anyMatch(fact -> fact.from().equals(source) && fact.to().equals(target) && !fact.traps());
         }
         if (expression instanceof SqlParser.Call call) return !call.distinct() && !call.star() && call.filter() == null && call.order().isEmpty()
-            && (hostFact(call, resolver, false) || FunctionCatalog.FACTS.stream().anyMatch(fact -> fact.name().equals(call.name()) && !fact.traps())) && call.args().stream().allMatch(value -> safe(value, resolver));
+            && (provenCall(call, resolver) || hostFact(call, resolver, false) || FunctionCatalog.FACTS.stream().anyMatch(fact -> fact.name().equals(call.name()) && !fact.traps())) && call.args().stream().allMatch(value -> safe(value, resolver));
         return false;
     }
     /** A plan-time literal (a literal, or a parameter read through the custom-plan frame), else null. */
@@ -120,6 +124,29 @@ final class FilterRules {
             return true;
         } catch (SqlException failure) { return false; }
     }
+    /** Function-specific non-trapping proofs (planner.md §3.5). */
+    private static boolean provenCall(SqlParser.Call call, ScalarPlan.Resolver resolver) {
+        var args = call.args();
+        if (resolver == null || args.size() < 2 || args.size() > 3) return false;
+        if (call.name().equals("substr") || call.name().equals("substring")) {
+            var type = resolver.resolve(args.getFirst(), null).type();
+            if (type.kind() != SqlType.Kind.TEXT && type != SqlType.BYTEA) return false;
+            if (!resolver.resolve(args.get(1), null).type().isInteger()) return false;
+            if (args.size() == 2) return true;
+            var length = planLiteral(args.getLast(), resolver);
+            return length != null && (length.isNull() || length.type().isInteger() && length.asInteger() >= 0);
+        }
+        if (!call.name().equals("regexp_like")) return false;
+        var flags = args.size() == 3 ? planLiteral(args.getLast(), resolver) : SqlValue.ofText("");
+        if (flags == null) return false;
+        if (flags.isNull()) return true;
+        var pattern = planLiteral(args.get(1), resolver);
+        if (pattern != null && pattern.isNull()) return true;
+        if (flags.type().kind() != SqlType.Kind.TEXT || !flags.asText().chars().allMatch(c -> c == 'i')) return false;
+        if (!flags.asText().isEmpty() && (!(args.get(1) instanceof SqlParser.Literal)
+                || !(args.getLast() instanceof SqlParser.Literal))) return false;
+        return provenRegex(new SqlParser.Binary(flags.asText().isEmpty() ? "~" : "~*", args.getFirst(), args.get(1)), resolver);
+    }
     private static boolean provenPattern(SqlParser.Expr expression, ScalarPlan.Resolver resolver) {
         SqlValue pattern;
         if (expression instanceof SqlParser.Parameter parameter) pattern = resolver == null ? null : resolver.planParameter(parameter.index());
@@ -150,11 +177,12 @@ final class FilterRules {
             var host = HostCasts.find(HostCasts.registry(resolver), resolver.resolve(cast.value(), null).type(), resolver.type(cast.target()), HostRegistry.CastContext.EXPLICIT);
             if (host != null ? !host.function().preservesEquality() : !CastCatalog.FACTS.stream().anyMatch(fact -> fact.from().equals(source) && fact.to().equals(target) && fact.preservesEquality())) return false;
         }
-        if (expression instanceof SqlParser.Call call && !hostFact(call, resolver, true) && !FunctionCatalog.FACTS.stream().anyMatch(fact -> fact.name().equals(call.name()) && fact.preservesEquality())) return false;
+        if (expression instanceof SqlParser.Call call && !provenCall(call, resolver) && !hostFact(call, resolver, true) && !FunctionCatalog.FACTS.stream().anyMatch(fact -> fact.name().equals(call.name()) && fact.preservesEquality())) return false;
         for (SqlParser.Expr child : DefaultExpression.children(expression)) if (!preservesEquality(child, resolver)) return false;
         return true;
     }
     static boolean nullRejecting(SqlParser.Expr expression) {
+        if (expression instanceof SqlParser.Name) return true;
         if (expression instanceof SqlParser.Binary binary) {
             if (binary.op().equals("and")) return nullRejecting(binary.left()) || nullRejecting(binary.right());
             if (binary.op().equals("or")) return nullRejecting(binary.left()) && nullRejecting(binary.right());

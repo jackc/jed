@@ -30,6 +30,23 @@ public final class GinPostingRuns {
         return out.toByteArray();
     }
 
+    /** Count the run tail without assuming a term length (integrity-check.md §3.2). */
+    public static int count(byte[] run) throws CorruptStorageException {
+        int end = run.length - 2;
+        if (end < 2) throw corrupt();
+        int[] at = {end - PageFormat.u16(run, end)};
+        if (at[0] < 2) throw corrupt();
+        int count = 1;
+        while (at[0] < end) {
+            int start = at[0], shared = varint(run, at, end);
+            if (at[0] - start > 3) throw corrupt();
+            start = at[0]; int suffix = varint(run, at, end);
+            if (at[0] - start > 3 || shared + suffix <= 0 || suffix > end - at[0]) throw corrupt();
+            at[0] += suffix; count++;
+        }
+        return count;
+    }
+
     public static List<byte[]> decode(byte[] run, byte[] term) throws CorruptStorageException {
         if (run.length < term.length + 3 || !startsWith(run,term)) throw corrupt();
         int size = (run[run.length-2]&255)*256 + (run[run.length-1]&255);
@@ -50,6 +67,12 @@ public final class GinPostingRuns {
         return List.copyOf(keys);
     }
 
+    public static boolean contains(PersistentTree tree, byte[] term, byte[] key) throws IOException {
+        try (var cursor = tree.cursor(join(term, key), true, after(term), false)) {
+            var entry = cursor.next();
+            return entry != null && decode(entry.key(), term).stream().anyMatch(candidate -> Arrays.equals(candidate, key));
+        } catch (CorruptStorageException malformed) { return false; }
+    }
     public static PersistentTree insert(PersistentTree tree, byte[] term, byte[] key) throws IOException {
         if (key.length==0) throw new IllegalArgumentException("empty posting key");
         byte[] search=join(term,key), upper=after(term); PersistentTree.Entry next;

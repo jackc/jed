@@ -31,7 +31,8 @@ module JavaPeerActors
         files = [actor, File.join(directory, "Cargo.lock")]
       else
         directory = File.join(root, "impl/ts")
-        installed = File.join(JavaNativeTasks::ROOT, "impl/ts")
+        # Reuse an existing install in another worktree only against the pinned lock.
+        installed = File.expand_path(ENV.fetch("JED_JAVA_PEER_NODE_ROOT", File.join(JavaNativeTasks::ROOT, "impl/ts")))
         abort "Installed Node lock differs from frozen peer" unless File.binread(File.join(directory, "package-lock.json")) == File.binread(File.join(installed, "package-lock.json"))
         modules = File.join(installed, "node_modules")
         abort "Existing approved Node dependencies are unavailable" unless File.directory?(modules)

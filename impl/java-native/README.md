@@ -1,11 +1,10 @@
 # Native Java experiment
 
 This independent, handwritten Java core targets the specification at
-`75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`, format v91. The refresh is partial.
-The Java 25 host checks cover 111 exact shared images. SQL-defined routines,
-some host registration features and host-specific planner behavior remain
-incomplete. See [current verification](VERIFICATION.md) for counts and limits.
-The last full stable acceptance was at `6788ec9b6`, format v75.
+`d2ba131fb81233097f52e990f197be703a02fb75`, format v91. Stable Java 25 passed
+the applicable SQL corpus in memory and in plain and encrypted files, the
+host checks, 111 shared image comparisons and 76 integrity reports. See
+[current verification](VERIFICATION.md) for source identities, counts and limits.
 
 Java remains experimental and opt-in. No normal test, benchmark, setup or CI
 task depends on Java.
@@ -54,14 +53,16 @@ all other values, types and errors remain checked against the corpus. Missing,
 changed or incomplete peer evidence fails the run. `--actor directory` replays
 a verified immutable actor instead of rebuilding.
 
-The process task runs all selected owner/client pairings against the 32 frozen
+The process task runs all selected owner/client pairings against the 35 frozen
 page-service scenarios. Optional Go, Rust and Node peers are exported from the
 same baseline and built using existing offline dependency caches. Node requires
-the installed repository packages to match the frozen package lock. An evidence
+an existing installation with the frozen package lock. Set
+`JED_JAVA_PEER_NODE_ROOT` to the `impl/ts` directory of another worktree to
+reuse its installation. An evidence
 directory preserves actor identities and final file images for byte comparison.
 
 The acceptance task freezes one source for all three Java variants and runs the
-SQL inventories, host checks, threaded stress, mixed processes, 19 saved fault
+SQL inventories, host checks, threaded stress, mixed processes, 33 saved fault
 traces, 66 generated traces and persisted review regressions. Its report retains
 each gate's result and log hash. Parallel acceptance runs provide correctness
 evidence; run performance measurements separately on an otherwise idle host.
@@ -92,6 +93,10 @@ try (Database db = Database.create(Path.of("example.jed"), FileOptions.defaults(
     }
 }
 ```
+
+Use `db.integrityCheck("main")` for a full structural and index agreement check.
+`IntegrityCheckOptions` also selects quick checks, constraint evaluation and
+a finding limit. Inspect both `findings()` and `skipped()` in the report.
 
 Use `Database.open` for an existing file and `Database.memory` for a memory
 database. The classpath distribution requires the generated `jed.jar` and the

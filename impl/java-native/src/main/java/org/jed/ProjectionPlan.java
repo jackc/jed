@@ -79,7 +79,8 @@ final class ProjectionPlan implements QueryPlan {
         }
         orderElided = !order.isEmpty() && !distinct && distinctOn == null && source instanceof RelationPlan relation && relation.orderedBy(resolvedOrder)
             && (!(source instanceof JoinPlan || source instanceof LateralJoinPlan || source instanceof ReorderedRelation) || query.limit() != null);
-        streaming = orderElided && (source instanceof JoinPlan || source instanceof LateralJoinPlan || source instanceof ReorderedRelation);
+        streaming = orderElided && (source instanceof JoinPlan || source instanceof LateralJoinPlan || source instanceof ReorderedRelation)
+            || source instanceof FilteredRelation filtered && filtered.streamsHostSet() && !distinct && distinctOn == null && order.isEmpty();
         ScalarPlan.Resolver constants = environment.resolver();
         limit = query.limit() == null ? null : constants.resolve(query.limit(), SqlType.I64);
         offset = query.offset() == null ? null : constants.resolve(query.offset(), SqlType.I64);
@@ -102,6 +103,9 @@ final class ProjectionPlan implements QueryPlan {
         if (querySyntax.where() != null) node = node.wrap("Filter", (verbose ? "filter=" + printer.print(TableExplanation.orderedPredicate(querySyntax.where(), environmentMetadata)) : "conjuncts=" + FilterRules.terms(querySyntax.where()).size()) + (environmentMetadata.contradiction(querySyntax.where()) ? "; contradiction" : ""), filterRows(TableExplanation.orderedPredicate(querySyntax.where(), environmentMetadata), node.rows()), actual ? metrics.phase("Filter") : PlanEstimate.mul(node.rows(), PlanEstimate.operations(querySyntax.where())));
         if (distinct) node = node.wrap("Distinct", "", PlanEstimate.groups(node.rows(), projections.size()), actual ? metrics.phase("Distinct") : 0);
         long take = TableExplanation.boundEstimate(querySyntax.limit(), Long.MAX_VALUE, resolverMetadata, environmentMetadata.meter()), skip = TableExplanation.boundEstimate(querySyntax.offset(), 0, resolverMetadata, environmentMetadata.meter());
+        if (!actual && source instanceof FilteredRelation filtered && filtered.streamedSet() != null && take != Long.MAX_VALUE
+                && !distinct && distinctOn == null && order.isEmpty() && querySyntax.where() == null)
+            node = filtered.streamedSet().estimate(PlanEstimate.add(take, skip));
         if (!order.isEmpty() && !orderElided) {
             long work = 0; for (SqlParser.Order item : order) work = PlanEstimate.add(work, PlanEstimate.operations(item.expression()));
             node = node.wrap("Sort", "keys=" + order.size() + (take == Long.MAX_VALUE || !produce || distinct || distinctOn != null ? "" : ", top-k=" + PlanEstimate.add(take, skip)), node.rows(), actual ? metrics.phase("Sort") : PlanEstimate.mul(node.rows(), work));

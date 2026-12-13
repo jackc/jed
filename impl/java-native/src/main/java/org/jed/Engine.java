@@ -92,7 +92,7 @@ final class Engine {
         boolean hasVirtual() { return columns.stream().anyMatch(Column::isVirtual); }
         /** Marks {@code bindings} (this table's columns, in order) as one relation instance, with its virtual columns' expansions. */
         List<ScalarPlan.Binding> relation(List<ScalarPlan.Binding> bindings) {
-            Object relation = new Object(); List<ScalarPlan.Binding> result = new ArrayList<>(bindings.size());
+            Object relation = new TableRelation.Reference(primaryKey); List<ScalarPlan.Binding> result = new ArrayList<>(bindings.size());
             for (int c = 0; c < bindings.size(); c++) { Column column = columns.get(c); result.add(bindings.get(c).relation(relation, column.isVirtual() ? new ScalarPlan.Virtual(name, column.name, column.generated, column.type) : null)); }
             return result;
         }
@@ -448,7 +448,11 @@ final class Engine {
             else if (statement instanceof SqlParser.CreateDomain create) changed = DomainDdl.create(create, snapshot, environment);
             else if (statement instanceof SqlParser.AlterDomain alter) changed = DomainDdl.withTemp(ddlTemp, () -> DomainDdl.alter(alter, snapshot, environment));
             else if (statement instanceof SqlParser.DropDomain drop) changed = DomainDdl.withTemp(ddlTemp, () -> DomainDdl.drop(drop.names(), drop.ifExists(), drop.cascade(), true, snapshot, this));
-            else if (statement instanceof SqlParser.AlterType alter) changed = EnumDdl.alter(alter, snapshot);
+            else if (statement instanceof SqlParser.AlterType alter) {
+                changed = EnumDdl.alter(alter, snapshot);
+                var typeName = name(alter.name());
+                SqlFunctions.verifyShape(changed, typeName, changed.types().get(typeName), environment);
+            }
             else if (statement instanceof SqlParser.DropTable drop) changed = drop(drop, snapshot);
 
             else if (statement instanceof SqlParser.Insert insert) {
@@ -487,7 +491,9 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         }
         QueryEnvironment scope = environment.fork(); Snapshot pending = snapshot;
         java.util.Set<String> names = new java.util.HashSet<>();
-        for (int i = 0; i < with.ctes().size(); i++) {
+        List<Integer> order = with.recursive() ? recursiveOrder(with.ctes()) : java.util.stream.IntStream.range(0, with.ctes().size()).boxed().toList();
+        for (int position = 0; position < order.size(); position++) {
+            int i = order.get(position);
             SqlParser.Cte cte = with.ctes().get(i);
             if (!names.add(cte.name())) throw new SqlException("42712", "duplicate CTE name");
             SearchCycle.requireRecursive(cte, with.recursive());
@@ -504,13 +510,13 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     continue;
                 }
                 int references = CteReferences.count(with.body(), cte.name());
-                boolean readReference = references != 0 && !writes(with.body());
-                for (int j = i + 1; j < with.ctes().size(); j++) {
+                for (int later = position + 1; later < order.size(); later++) {
+                    int j = order.get(later);
                     SqlParser.Statement body = with.ctes().get(j).body(); int count = CteReferences.count(body, cte.name());
-                    references += count; if (count != 0 && !writes(body)) readReference = true;
+                    references += count;
                 }
                 boolean materialized = writes(cte.body()) || "materialized".equals(cte.materialization()) || references > 1 && !"not_materialized".equals(cte.materialization());
-                CtePlan definition = new CtePlan(() -> read(cte.body(), snapshot, args, bodyScope), cte.columns(), materialized).correlated(bodyScope.correlated).inline(references == 1 && readReference ? cte.body() : null, bodyScope);
+                CtePlan definition = new CtePlan(() -> read(cte.body(), snapshot, args, bodyScope), cte.columns(), materialized).correlated(bodyScope.correlated).inline(references == 1 ? cte.body() : null, bodyScope);
                 scope.cte(cte.name(), definition);
                 if (materialized) definition.eager(meter);
             }
@@ -976,6 +982,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                     if (action.action().equals("rename_column")) snapshot = ViewRenames.apply(snapshot, table.name(), table.name(), action.name(), action.newName(), columns.stream().map(c -> c.name().equals(action.newName()) ? action.name() : c.name()).toList());
                 }
                 case "rename_table" -> {
+                    if (SqlFunctions.usesType(snapshot, table.name())) throw unsupported("cannot rename a table used by a function signature");
                     if (relationTaken(snapshot, action.newName())) throw new SqlException("42P07", "relation already exists: " + action.newName());
                     for (Sequence sequence : snapshot.sequences().values()) if (table.name().equals(sequence.owner())) snapshot = snapshot.putSequence(new Sequence(sequence.name(), sequence.increment(), sequence.minimum(), sequence.maximum(), sequence.start(), sequence.cache(), sequence.last(), sequence.cycle(), sequence.called(), action.newName(), sequence.ownerColumn()));
                     List<Check> renamed = new ArrayList<>();
@@ -1111,7 +1118,9 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                         StoredDefinitions.require(old.generated(), "generation expression of column \"" + old.name() + "\" of table \"" + table.name() + "\"");
                         List<Column> retyped = new ArrayList<>(columns); retyped.set(index, old.withType(type));
                         Table shape = new Table(table.name(), retyped, new int[0], List.of(), table.rows(), table.nextRowId());
-                        try { assignment(environment.resolver(shape.rawBindings(null), new ScalarPlan.Frame()), old.generated(), type); }
+                        var generatedResolver = environment.resolver(shape.rawBindings(null), new ScalarPlan.Frame()).persisted();
+                        HostDependencies.verify(old.generated(), generatedResolver, true);
+                        try { assignment(generatedResolver, old.generated(), type); }
                         catch (SqlException failure) { if (failure.sqlState().equals("42804")) throw new SqlException("42804", "generation expression for column " + old.name() + " cannot be cast automatically to type " + type); throw failure; }
                     }
                     ScalarPlan.Frame frame = new ScalarPlan.Frame(); ScalarPlan.Resolver resolver = environment.resolver(table.bindings(null), frame);
@@ -1272,6 +1281,10 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 }
                 default -> throw unsupported("ALTER TABLE " + action.action());
             }
+            if (SqlFunctions.usesType(snapshot, table.name())) {
+                var fields = table.columns().stream().map(column -> new SqlType.Field(column.name(), column.type())).toList();
+                SqlFunctions.verifyShape(snapshot, table.name(), SqlType.record(fields), environment);
+            }
             snapshot = ForeignKeys.validateKeys(snapshot.drop(name).put(table), table.name(), action.action().endsWith("_cascade"));
             table = table.withForeignKeys(snapshot.tables().get(table.name()).foreignKeys());
         }
@@ -1327,9 +1340,13 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             }
             List<Index> rebuiltIndexes = new ArrayList<>();
             Table finalTable = table;
-            boolean preserveIndexEntries = command.actions().stream().allMatch(action -> action.action().equals("add_column"));
+            // Surviving stores are unchanged when a non-key column is added or removed.
+            // Ordinals may shift. Check tree identity to distinguish a new index reusing a name.
+            boolean preserveIndexEntries = command.actions().stream().allMatch(action ->
+                    java.util.Set.of("add_column", "drop_column", "drop_column_cascade", "add_constraint").contains(action.action()))
+                    && original.primaryKey().length == table.primaryKey().length;
             for (Index index : table.indexes()) {
-                if (preserveIndexEntries && Arrays.equals(original.primaryKey(), table.primaryKey()) && original.indexes().stream().anyMatch(existing -> existing.name().equals(index.name()))) { rebuiltIndexes.add(index); continue; }
+                if (preserveIndexEntries && original.indexes().stream().anyMatch(existing -> existing.entries() == index.entries())) { rebuiltIndexes.add(index); continue; }
                 try {
                     rebuiltIndexes.add(environment.meter().unmetered(() -> {
                         try { return Indexes.build(index, finalTable, args, environment, storageDatabase(), session.workMem()); }
@@ -1339,7 +1356,8 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             }
             table = table.withIndexes(rebuiltIndexes);
             ForeignKeys.validateAlter(original, table, snapshot.put(table), environment, rewriteRows);
-            if (!preserveIndexEntries) Exclusions.validateAlter(table, environment);
+            if (!preserveIndexEntries || command.actions().stream().anyMatch(action -> action.action().equals("add_constraint")))
+                Exclusions.validateAlter(table, environment);
         }
         for (SqlParser.AlterAction action : command.actions()) if (action.action().equals("type"))
             for (View view : snapshot.views().values()) for (ViewDependency dep : view.dependencies())
@@ -1918,6 +1936,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         java.util.Set<String> dropped = new java.util.HashSet<>();
         for (SqlParser.Name syntax : command.names()) {
             String name = name(syntax); if (!dropped.add(name)) continue;
+            if (snapshot.tables().containsKey(name)) snapshot = SqlFunctions.dropTypes(List.of(name), snapshot, command.cascade(), this);
             for (Table child : new ArrayList<>(snapshot.tables().values())) if (!command.names().stream().anyMatch(n -> name(n).equals(child.name()))) {
                 List<ForeignKey> retained = child.foreignKeys().stream().filter(key -> !key.parent().equals(name)).toList();
                 if (retained.size() != child.foreignKeys().size()) { if (!command.cascade()) throw new SqlException("2BP01", "table has foreign key dependents"); snapshot = snapshot.put(child.withForeignKeys(retained)); }
@@ -2274,14 +2293,13 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 continue;
             }
             int references = CteReferences.count(with.body(), cte.name());
-            boolean readReference = references != 0 && !writes(with.body());
             for (int later = position + 1; later < order.size(); later++) {
                 SqlParser.Statement body = with.ctes().get(order.get(later)).body(); int count = CteReferences.count(body, cte.name());
-                references += count; if (count != 0 && !writes(body)) readReference = true;
+                references += count;
             }
             boolean materialized = writes(cte.body()) || "materialized".equals(cte.materialization()) || references > 1 && !"not_materialized".equals(cte.materialization());
             QueryEnvironment bodyScope = scope.body();
-            scope.cte(cte.name(), new CtePlan(() -> read(cte.body(), snapshot, args, bodyScope), cte.columns(), materialized).correlated(bodyScope.correlated).inline(references == 1 && readReference ? cte.body() : null, bodyScope));
+            scope.cte(cte.name(), new CtePlan(() -> read(cte.body(), snapshot, args, bodyScope), cte.columns(), materialized).correlated(bodyScope.correlated).inline(references == 1 ? cte.body() : null, bodyScope));
         }
         return scope;
     }
@@ -2548,7 +2566,8 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         boolean bpcharArray = target.kind() == SqlType.Kind.ARRAY && target.element().kind() == SqlType.Kind.BPCHAR;
         if (bpcharArray && context != null) context = target.withoutModifiers();
         // An array typmod applies after the value is built, as an assignment coercion (array.md §13).
-        if (target.kind() == SqlType.Kind.ARRAY && !unmodified(target.element()).equals(target.element())) context = SqlType.array(unmodified(target.element()));
+        if (target.kind() == SqlType.Kind.ARRAY && !unmodified(target.element()).equals(target.element())
+                && !(target.element().isHost() && target.element().hostType().readsTypmod())) context = SqlType.array(unmodified(target.element()));
         if (unwrapped instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING && (target.isInteger() || target.kind() == SqlType.Kind.DECIMAL || target == SqlType.BOOLEAN))
             throw SqlException.typeMismatch("text literal cannot be assigned to " + target);
         ScalarPlan.Expression source = unwrapped instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING && target.isFloat()
@@ -2594,7 +2613,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
     /** An element type without its typmod. */
     static SqlType unmodified(SqlType type) {
         return switch (type.kind()) {
-            case DECIMAL -> SqlType.DECIMAL; case TEXT -> type.name() == null ? SqlType.TEXT : type; case TIMESTAMP -> SqlType.TIMESTAMP; case TIMESTAMPTZ -> SqlType.TIMESTAMPTZ; case INTERVAL -> SqlType.INTERVAL;
+            case DECIMAL -> SqlType.DECIMAL; case TEXT -> type.name() == null ? SqlType.TEXT : type; case TIMESTAMP -> SqlType.TIMESTAMP; case TIMESTAMPTZ -> SqlType.TIMESTAMPTZ; case TIME -> SqlType.TIME; case INTERVAL -> SqlType.INTERVAL;
             case HOST -> type.hostBase();
             default -> type;
         };
@@ -2603,7 +2622,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
     private static boolean sameElement(SqlType source, SqlType target) {
         if (source.equals(target)) return true;
         if (source.kind() == SqlType.Kind.HOST && target.kind() == SqlType.Kind.HOST) return source.hostType().equals(target.hostType());
-        return source.kind() == target.kind() && switch (source.kind()) { case DECIMAL, TEXT, TIMESTAMP, TIMESTAMPTZ, INTERVAL -> true; default -> false; };
+        return unmodified(source).equals(unmodified(target));
     }
     static SqlParser.Expr defaultOf(Column column) {
         if (column.defaultValue != null) return column.defaultValue;

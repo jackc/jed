@@ -32,7 +32,8 @@ final class HostOperators {
             unknown[i] = HostFunctions.unknownArgument(syntaxes.get(i)) || syntaxes.get(i) instanceof SqlParser.Parameter || isNull(syntaxes.get(i));
             operands.add(unknown[i] ? null : resolver.resolve(syntaxes.get(i), null));
         }
-        int best = Integer.MAX_VALUE; List<HostRegistry.Operator> tied = new ArrayList<>();
+        boolean hasUnknown = syntaxes.stream().anyMatch(arg -> HostFunctions.unknownSlot(arg) && !HostFunctions.unknownArgument(arg));
+        int best = Integer.MAX_VALUE, tier = Integer.MAX_VALUE; List<HostRegistry.Operator> tied = new ArrayList<>();
         for (HostRegistry.Operator candidate : registry.operators) {
             if (!candidate.symbol().equals(syntax.op())) continue;
             int score = 0;
@@ -43,8 +44,11 @@ final class HostOperators {
                 score += cost;
             }
             if (score == Integer.MAX_VALUE) continue;
-            if (score < best) { best = score; tied.clear(); }
-            if (score == best) tied.add(candidate);
+            int rank = registry.rank(candidate);
+            if (hasUnknown ? rank < tier || rank == tier && score < best : score < best || score == best && rank < tier) {
+                best = score; tier = rank; tied.clear();
+            }
+            if (score == best && rank == tier) tied.add(candidate);
         }
         if (tied.isEmpty()) return null;
         if (tied.size() > 1) tied = HostFunctions.narrow(tied, unknown, (o, i) -> i == 0 ? o.left() : o.right());

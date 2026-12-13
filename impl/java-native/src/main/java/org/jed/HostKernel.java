@@ -6,7 +6,10 @@ import java.util.Objects;
 
 /** A named callback whose declared contract is checked when binding LANGUAGE internal. */
 public record HostKernel(String name, HostFunction.Volatility volatility, boolean strict, boolean traps, long cost,
-                         Contract contract, Body body) {
+                         Contract contract, Body body, boolean keepsInputs) {
+    public HostKernel(String name, HostFunction.Volatility volatility, boolean strict, boolean traps, long cost, Contract contract, Body body) {
+        this(name, volatility, strict, traps, cost, contract, body, false);
+    }
     @FunctionalInterface public interface Contract { boolean accepts(List<SqlType> arguments, SqlType result); }
     @FunctionalInterface public interface Body { SqlValue call(List<SqlValue> arguments, SqlType result); }
     public HostKernel {
@@ -15,7 +18,7 @@ public record HostKernel(String name, HostFunction.Volatility volatility, boolea
     }
     KernelCatalog.Fact fact() {
         return new KernelCatalog.Fact(name, "", "scalar", true, volatility.name().toLowerCase(java.util.Locale.ROOT),
-            strict, traps, List.of(), new KernelCatalog.Slot(false, List.of()));
+            strict, traps, keepsInputs, List.of(), new KernelCatalog.Slot(false, List.of()));
     }
     void validate(RoutineCatalog.Function fn, ScalarPlan.Resolver resolver) {
         var args = fn.parameters().stream().map(p -> SqlFunctions.type(p.type(), resolver)).toList();

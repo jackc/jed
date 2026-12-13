@@ -202,8 +202,8 @@ final class Encoding {
                     yield SqlValue.ofEnum(type, label);
                 }
                 case DATE -> SqlValue.ofDate((int) in.signed(4));
-                case TIMESTAMP, TIMESTAMPTZ -> SqlValue.ofTimestamp(type, in.signed(8));
-                case INTERVAL -> SqlValue.ofInterval(type, new SqlInterval((int) in.unsigned(4), (int) in.unsigned(4), in.unsigned(8)));
+                case TIMESTAMP, TIMESTAMPTZ -> SqlValue.ofTimestamp(in.inspect ? SqlType.TIMESTAMP : type, in.signed(8)).relabel(type);
+                case INTERVAL -> SqlValue.ofInterval(in.inspect ? SqlType.INTERVAL : type, new SqlInterval((int) in.unsigned(4), (int) in.unsigned(4), in.unsigned(8))).relabel(type);
                 case F32 -> SqlValue.ofFloat(type, Float.intBitsToFloat((int) in.unsigned(4)));
                 case F64 -> SqlValue.ofFloat(type, Double.longBitsToDouble(in.unsigned(8)));
                 case JSONPATH -> SqlValue.ofJsonPath(JsonPath.stored(in.sized()));
@@ -223,7 +223,7 @@ final class Encoding {
                     if (count % 8 != 0 && (bitmap[bitmap.length - 1] & ((1 << (8 - count % 8)) - 1)) != 0) throw corrupt("nonzero record bitmap padding");
                     var fields = new java.util.ArrayList<SqlValue>();
                     for (int i = 0; i < count; i++) { SqlType fieldType = type.fields().get(i).type(); fields.add((bitmap[i / 8] & (0x80 >>> (i % 8))) != 0 ? SqlValue.nullValue(fieldType) : readBody(in, fieldType)); }
-                    yield SqlValue.ofComposite(type, fields);
+                    yield in.inspect ? SqlValue.inspectComposite(type, fields) : SqlValue.ofComposite(type, fields);
                 }
                 case ARRAY -> {
                     int dimensions = in.u8(), flags = in.u8();
@@ -308,7 +308,9 @@ final class Encoding {
     static final class Reader {
         private final byte[] bytes;
         private int at;
-        Reader(byte[] bytes) { this.bytes = bytes; }
+        private final boolean inspect;
+        Reader(byte[] bytes) { this(bytes, false); }
+        Reader(byte[] bytes, boolean inspect) { this.bytes = bytes; this.inspect = inspect; }
         int position() { return at; }
         int remaining() { return bytes.length - at; }
         int u8() { need(1); return bytes[at++] & 255; }

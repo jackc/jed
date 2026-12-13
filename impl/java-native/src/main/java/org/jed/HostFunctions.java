@@ -8,25 +8,29 @@ final class HostFunctions {
     private HostFunctions() {}
     static ScalarPlan.Expression resolve(SqlParser.Call syntax, ScalarPlan.Resolver resolver) {
         CostMeter meter = resolver.meter();
-        if (resolver.hostFunctions().stream().noneMatch(function -> function.name().equals(syntax.name()))) return null;
+        if (resolver.hostFunctions().stream().noneMatch(function -> function.name().equals(syntax.name()))) return HostSignature.resolve(syntax, resolver);
         if (syntax.distinct() || syntax.star() || syntax.filter() != null || !syntax.order().isEmpty()) return null;
         var arguments = new ArrayList<ScalarPlan.Expression>();
         for (SqlParser.Expr arg : syntax.args()) { if (arg instanceof SqlParser.NamedArgument) return null; arguments.add(resolver.resolve(arg, null)); }
         HostRegistry registry = HostCasts.registry(resolver);
         boolean[] unknown = new boolean[arguments.size()];
         for (int i = 0; i < arguments.size(); i++) unknown[i] = unknownSlot(syntax.args().get(i));
-        int best = Integer.MAX_VALUE; List<HostFunction> tied = new ArrayList<>();
+        boolean hasUnknown = syntax.args().stream().anyMatch(arg -> unknownSlot(arg) && !unknownArgument(arg));
+        int best = Integer.MAX_VALUE, tier = Integer.MAX_VALUE; List<HostFunction> tied = new ArrayList<>();
         for (HostFunction candidate : resolver.hostFunctions()) {
             if (!candidate.name().equals(syntax.name()) || candidate.arguments().size() != arguments.size()) continue;
             int score = 0;
             for (int i = 0; i < arguments.size(); i++) {
                 SqlType slot = candidate.arguments().get(i);
-                int cost = unknown[i] ? 0 : conversion(arguments.get(i).type(), slot, origin(syntax.args().get(i)), registry);
+                int cost = unknown[i] ? (unknownArgument(syntax.args().get(i)) && slot.kind() != SqlType.Kind.TEXT ? 1 : 0) : conversion(arguments.get(i).type(), slot, origin(syntax.args().get(i)), registry);
                 if (cost == Integer.MAX_VALUE) { score = cost; break; } score += cost;
             }
             if (score == Integer.MAX_VALUE) continue;
-            if (score < best) { best = score; tied.clear(); }
-            if (score == best) tied.add(candidate);
+            int rank = registry == null ? 0 : registry.rank(candidate);
+            if (hasUnknown ? rank < tier || rank == tier && score < best : score < best || score == best && rank < tier) {
+                best = score; tier = rank; tied.clear();
+            }
+            if (score == best && rank == tier) tied.add(candidate);
         }
         if (tied.isEmpty() || builtinScore(syntax, arguments) <= best) return null;
         if (best > 0 && resolver.environment() != null && resolver.environment().readRoot != null
@@ -92,7 +96,9 @@ final class HostFunctions {
         return new Batch(java.util.Collections.unmodifiableList(new ArrayList<>(output)), error);
     }
     static SqlValue checked(HostFunction function, SqlValue value) {
-        SqlType type = function.result();
+        return checked(function.result(), value);
+    }
+    static SqlValue checked(SqlType type, SqlValue value) {
         if (value == null) throw new SqlException("22000", "host function returned a null Java reference");
         if (value.isNull()) return SqlValue.nullValue(type);
         if (type.isInteger() && value.type().isInteger()) return SqlValue.ofInteger(type, value.asInteger());
@@ -170,7 +176,8 @@ final class HostFunctions {
     static int conversion(SqlType from, SqlType to, String origin, HostRegistry registry) {
         if (from.kind() == SqlType.Kind.HOST || to.kind() == SqlType.Kind.HOST || from.isComposite() || to.isComposite() || from.kind() == SqlType.Kind.ENUM || to.kind() == SqlType.Kind.ENUM) {
             if (HostCasts.base(from).equals(HostCasts.base(to))) return 0;
-            return HostCasts.find(registry, from, to, HostRegistry.CastContext.IMPLICIT) != null ? 10 : Integer.MAX_VALUE;
+            var cast = HostCasts.find(registry, from, to, HostRegistry.CastContext.IMPLICIT);
+            return cast == null ? Integer.MAX_VALUE : cast.cost();
         }
         if (from == SqlType.UNKNOWN) return Integer.MAX_VALUE;
         if (from.kind() == to.kind()) return 0;

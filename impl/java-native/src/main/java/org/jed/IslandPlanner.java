@@ -102,10 +102,16 @@ final class IslandPlanner {
         Namespace namespace = namespace(syntax, new int[]{0, 0});
         logical = List.copyOf(namespace.bindings()); origins = List.copyOf(namespace.origins()); pushed = new ArrayList<>();
         if (filter != null) environment.resolver(logical, new ScalarPlan.Frame()).predicate(filter);
+        boolean safeOn = true;
+        if (tables.stream().anyMatch(t -> t != null && t.hostGist())) {
+            var onResolver = environment.resolver(raw, new ScalarPlan.Frame());
+            for (var clause : clauses) if (!GistAccess.safeOthers(clause.expression(), null, onResolver)) safeOn = false;
+        }
         SqlParser.Expr rest = null, bounds = null;
         for (SqlParser.Expr authored : FilterRules.terms(filter)) {
             SqlParser.Expr term = qualify(authored, logical, origins, raw); boolean moved = false;
             for (int i = 0; i < tables.size(); i++) if (!hasSlot(term) && FilterRules.belongs(term, input(i).bindings())) {
+                if (!safeOn && tables.get(i) != null && tables.get(i).hostGist()) break;
                 if (input(i).pushInJoin(term)) moved = true;
                 else if (tables.get(i) != null && FilterRules.accessHint(term)) tables.get(i).accessWhere(term);
                 break;
@@ -270,7 +276,7 @@ final class IslandPlanner {
         for (int i = 0; i < physical.length; i++) physical[i] = rawToPhysical[origins.get(i)];
         ReorderedRelation remapped = new ReorderedRelation(result, logical, physical, pushed);
         State selected = winner;
-        remapped.filterRows((expression, count) -> statistics.rows(qualify(expression, logical, origins, raw), count));
+        remapped.filterRows((expression, count) -> statistics.rows(qualify(expression, logical, origins, raw), selected.logicalRows()));
         return remapped.orderedEstimate(selected.ordered(), node -> prefixPlan(selected, node));
     }
     private RelationPlan input(int index) { return index == 0 && fixed != null ? fixed : tables.get(index); }
@@ -294,14 +300,22 @@ final class IslandPlanner {
             var full = table.accessEstimate(access, false); long pairs = PlanEstimate.mul(state.rows(), full.rows());
             long rows = statistics.rows(on, pairs), cost = PlanEstimate.add(state.cost(), full.cost());
             result.add(extension(state, relation, join, null, access, 2, PlanEstimate.add(cost, onWork(on, pairs)), rows, logicalRows));
-            if (JoinPlan.hashCandidate(join, state.bindings(), right, hashResolver(state.bindings(), right))) result.add(extension(state, relation, join, null, access, 1, PlanEstimate.add(cost, JoinPlan.hashWork(join, state.bindings(), right, state.rows(), full.rows(), statistics)), rows, logicalRows));
+            if (JoinPlan.hashCandidate(join, state.bindings(), right, hashResolver(state.bindings(), right))) {
+                long matches = JoinPlan.hashRows(join, state.bindings(), right, state.rows(), full.rows(), rows);
+                long logicalMatches = JoinPlan.hashRows(join, state.bindings(), right, state.logicalRows(), table.logicalRows(), logicalRows);
+                result.add(extension(state, relation, join, null, access, 1,
+                    PlanEstimate.add(cost, JoinPlan.hashWork(join, state.bindings(), right, state.rows(), full.rows(), statistics)), matches, logicalMatches));
+            }
         }
         SqlParser.Expr bounds = FilterRules.and(on, availableAccess(mask));
         for (TableRelation.Probe probe : table.probeOptions(bounds, state.bindings())) {
             var estimate = table.probeEstimate(probe); long pairs = PlanEstimate.mul(state.rows(), estimate.rows());
             int kind = switch (probe.kind()) { case "Index" -> IndexAccess.interval(probe.access()) ? AccessCandidate.INDEX_SET : AccessCandidate.BTREE; case "GiST" -> AccessCandidate.GIST; case "GIN" -> AccessCandidate.GIN; case "PK interval" -> AccessCandidate.PK_SET; default -> AccessCandidate.PK; };
             AccessCandidate access = new AccessCandidate(kind, probe.index(), probe.access(), estimate.rows(), 0, 0);
-            result.add(extension(state, relation, join, probe, access, 0, PlanEstimate.add(state.cost(), PlanEstimate.add(PlanEstimate.mul(state.rows(), estimate.cost()), onWork(on, pairs))), pairs, pairs));
+            // A two-input bound narrows the physical scan. The residual filter is estimated
+            // over the full logical inputs and capped by the rows delivered (estimator.md §8).
+            long population = tables.size() == 2 ? PlanEstimate.mul(state.logicalRows(), table.logicalRows()) : pairs;
+            result.add(extension(state, relation, join, probe, access, 0, PlanEstimate.add(state.cost(), PlanEstimate.add(PlanEstimate.mul(state.rows(), estimate.cost()), onWork(on, pairs))), pairs, population));
         }
         return result;
     }

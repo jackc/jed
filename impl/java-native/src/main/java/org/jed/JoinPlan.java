@@ -20,7 +20,11 @@ final class JoinPlan implements RelationPlan {
     public void requireAnalyze() { left.requireAnalyze(); right.requireAnalyze(); }
     public PlanNode actualPlan(boolean verbose) {
         PlanNode node = explain(verbose);
-        return new PlanNode(node.label(), node.detail(), node.rows(), metrics.total(), List.of(left.actualPlan(verbose), right.actualPlan(verbose)), node.lane());
+        PlanNode prefix = left.actualPlan(verbose), inner = right.actualPlan(verbose);
+        // The fixed join's left checkpoint includes the scans already opened for the entire prefix.
+        if (left instanceof JoinPlan && right instanceof TableRelation)
+            prefix = prefix.finish(prefix.detail(), inner.cost(), prefix.lane());
+        return new PlanNode(node.label(), node.detail(), node.rows(), metrics.total(), List.of(prefix, inner), node.lane());
     }
     private final List<ScalarPlan.Binding> leftBindings, rightBindings, bindings;
     private final List<SqlType> leftTypes, rightTypes;
@@ -181,7 +185,7 @@ final class JoinPlan implements RelationPlan {
             List<String> names = syntax.natural() ? left.stream().filter(binding -> !binding.qualifiedOnly() && right.stream().anyMatch(r -> !r.qualifiedOnly() && r.name().equals(binding.name()))).map(ScalarPlan.Binding::name).distinct().toList() : syntax.using();
             for (String name : names) keys.add(new Pair(named(left, name), named(right, name)));
         } else hashKeys(syntax.on(), both, left.size(), keys, true);
-        return hashWork(leftRows, rightRows, syntax.on(), keys, left, syntax.kind().equals("left"), statistics == null ? null : statistics.rows(hashPredicate(keys, left, right), PlanEstimate.mul(leftRows, rightRows)));
+        return hashWork(leftRows, rightRows, syntax.on(), keys, left, right, statistics == null ? null : statistics.rows(hashPredicate(keys, left, right), PlanEstimate.mul(leftRows, rightRows)));
     }
     private static SqlParser.Expr hashPredicate(List<Pair> keys, List<ScalarPlan.Binding> left, List<ScalarPlan.Binding> right) {
         SqlParser.Expr result = null;
@@ -192,13 +196,33 @@ final class JoinPlan implements RelationPlan {
         if (binding.qualifier().isEmpty()) return new SqlParser.ColumnSlot(index);
         List<String> parts = new ArrayList<>(binding.qualifier()); parts.add(binding.name()); return new SqlParser.Name(parts);
     }
-    private static long hashWork(long leftRows, long rightRows, SqlParser.Expr condition, List<Pair> keys, List<ScalarPlan.Binding> left, boolean preserveLeft, Long estimatedCandidates) {
+    private static boolean unique(List<ScalarPlan.Binding> bindings, List<Pair> keys, boolean left) {
+        if (bindings.isEmpty() || !(bindings.getFirst().whole().relation() instanceof TableRelation.Reference ref)
+                || ref.primaryKey.length == 0 || bindings.stream().anyMatch(b -> b.whole().relation() != ref)) return false;
+        for (int column : ref.primaryKey) if (keys.stream().noneMatch(p -> (left ? p.left : p.right) == column)) return false;
+        return true;
+    }
+    private static long cap(long matches, List<Pair> keys, List<ScalarPlan.Binding> left, List<ScalarPlan.Binding> right,
+                            long leftRows, long rightRows) {
+        if (unique(left, keys, true)) matches = Math.min(matches, rightRows);
+        if (unique(right, keys, false)) matches = Math.min(matches, leftRows);
+        return matches;
+    }
+    static long hashRows(SqlParser.Join syntax, List<ScalarPlan.Binding> left, List<ScalarPlan.Binding> right,
+                         long leftRows, long rightRows, long rows) {
+        var both = new ArrayList<>(left); both.addAll(right);
+        var keys = new ArrayList<Pair>();
+        hashKeys(syntax.on(), both, left.size(), keys, true);
+        return cap(rows, keys, left, right, leftRows, rightRows);
+    }
+    private static long hashWork(long leftRows, long rightRows, SqlParser.Expr condition, List<Pair> keys, List<ScalarPlan.Binding> left,
+                                 List<ScalarPlan.Binding> right, Long estimatedCandidates) {
         long width = 0;
         for (Pair key : keys) width = PlanEstimate.add(width, Math.max(EstimatorFacts.DEFAULT_VARIABLE_KEY_BYTES, left.get(key.left).type().kind() == SqlType.Kind.DECIMAL ? 0 : Encoding.fixedWidth(left.get(key.left).type())));
         long candidates = PlanEstimate.mul(leftRows, rightRows);
         if (estimatedCandidates != null) candidates = estimatedCandidates;
         else for (int i = 0; i < keys.size(); i++) candidates = PlanEstimate.scale(candidates, EstimatorFacts.EQUALITY);
-        if (preserveLeft) candidates = Math.max(candidates, leftRows);
+        candidates = cap(candidates, keys, left, right, leftRows, rightRows);
         long build = PlanEstimate.mul(rightRows, PlanEstimate.mul(width, Costs.HASH_BUILD));
         long probe = PlanEstimate.add(PlanEstimate.mul(leftRows, width), PlanEstimate.mul(candidates, PlanEstimate.add(width, keys.size() * 4L)));
         return PlanEstimate.add(build, PlanEstimate.add(PlanEstimate.mul(probe, Costs.HASH_PROBE), PlanEstimate.mul(candidates, PlanEstimate.operations(condition))));
@@ -277,6 +301,7 @@ final class JoinPlan implements RelationPlan {
                 rows = StatisticsEstimate.scale(rows, b.rows(), Math.max(1, r.statistics().population()));
             }
         }
+        if (hash) rows = cap(rows, hashKeys, leftBindings, rightBindings, a.rows(), b.rows());
         if (kind.equals("left")) rows = Math.max(rows, a.rows());
         if (kind.equals("right")) rows = Math.max(rows, b.rows());
         if (kind.equals("full")) rows = Math.max(rows, Math.max(a.rows(), b.rows()));
@@ -285,7 +310,7 @@ final class JoinPlan implements RelationPlan {
             List<ScalarPlan.Binding> raw = new ArrayList<>(leftBindings); raw.addAll(rightBindings);
             detail += verbose ? "; on=" + new ExplainExpression(raw, resolverMetadata, environmentMetadata.meter()).print(onMetadata) : "; on:conjuncts=" + FilterRules.terms(onMetadata).size();
         }
-        long work = hash ? hashWork(a.rows(), b.rows(), onMetadata, hashKeys, leftBindings, kind.equals("left"), statistics == null ? null : statistics.rows(hashPredicate(hashKeys, leftBindings, rightBindings), candidates)) : PlanEstimate.mul(candidates, PlanEstimate.operations(onMetadata));
+        long work = hash ? hashWork(a.rows(), b.rows(), onMetadata, hashKeys, leftBindings, rightBindings, statistics == null ? null : statistics.rows(hashPredicate(hashKeys, leftBindings, rightBindings), candidates)) : PlanEstimate.mul(candidates, PlanEstimate.operations(onMetadata));
         if (environmentMetadata != null) work = PlanEstimate.add(work, environmentMetadata.hiddenEstimate(onMetadata, candidates));
         return new PlanNode(hash ? "Hash Join" : "Nested Loop", detail, rows, PlanEstimate.add(PlanEstimate.add(a.cost(), b.cost()), work), verbose ? List.of(PlanSlots.shift(a, merged.size()), PlanSlots.shift(b, merged.size() + leftBindings.size())) : List.of(a, b), "buffered");
     }

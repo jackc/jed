@@ -162,6 +162,12 @@ public final class Pager implements AutoCloseable {
     }
 
     /** Uncached physical read for meta/recovery; codecs sit above the raw byte seam. */
+    /** Integrity checks must observe damage to catalog pages even when a cached copy is sound. */
+    public Page inspectBody(long index, byte[] expectedTag) throws IOException {
+        byte[] bytes = readRaw(index);
+        byte[] decoded = codec.openBody(index, bytes, expectedTag);
+        return new Page(decoded, PageFormat.parseBody(decoded, !codec.encrypted()), codec.bodyTag(bytes));
+    }
     public byte[] readRaw(long index) throws IOException {
         checkPageIndex(index);
         ensureOpen();

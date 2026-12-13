@@ -38,7 +38,7 @@ final class LateralJoinPlan implements RelationPlan {
 
     LateralJoinPlan(RelationPlan left, Function<QueryEnvironment, RelationPlan> factory, SqlParser.Join syntax,
                     SqlValue[] args, QueryEnvironment environment, Path scratch, long workMem) {
-        this.left = left; this.factory = factory; this.syntax = syntax; this.args = args;
+        this.left = left; this.factory = factory; this.args = args;
         this.environment = environment; this.scratch = scratch; this.workMem = workMem;
         ScalarPlan.Resolver localScope = environment.resolver(left.bindings(), frame);
         if (syntax.kind().equals("right") || syntax.kind().equals("full")) localScope.forbidLocal();
@@ -48,6 +48,20 @@ final class LateralJoinPlan implements RelationPlan {
             Set<List<String>> qualifiers = new HashSet<>();
             for (var binding : left.bindings()) if (!binding.qualifier().isEmpty()) qualifiers.add(binding.qualifier());
             for (var binding : right.bindings()) if (!binding.qualifier().isEmpty() && qualifiers.contains(binding.qualifier())) throw new SqlException("42712", "duplicate relation name");
+            if (syntax.right() instanceof SqlParser.Derived && syntax.on() != null
+                    && (syntax.kind().equals("inner") || syntax.kind().equals("left"))) {
+                var all = new ArrayList<>(left.bindings()); all.addAll(right.bindings());
+                var gate = environment.resolver(all, new ScalarPlan.Frame());
+                gate.predicate(syntax.on());
+                SqlParser.Expr residual = null;
+                for (var term : FilterRules.terms(syntax.on())) {
+                    if (FilterRules.belongs(term, right.bindings()) && FilterRules.safe(term, gate) && right.pushInJoin(term))
+                        rightFilters.add(term);
+                    else residual = FilterRules.and(residual, term);
+                }
+                syntax = new SqlParser.Join(syntax.left(), syntax.right(), syntax.kind(), residual, syntax.using(), syntax.natural());
+            }
+            this.syntax = syntax;
             dependencies = localScope.touched();
             boolean dependent = false; for (boolean dependency : dependencies) dependent |= dependency;
             if (!syntax.kind().equals("right") && !syntax.kind().equals("full")) for (boolean dependency : scope.touched()) dependent |= dependency;
@@ -131,7 +145,7 @@ final class LateralJoinPlan implements RelationPlan {
         if (independent != null) return independent.push(predicate);
         if (!FilterRules.safe(predicate, environment.resolver(bindings(), new ScalarPlan.Frame()))) return false;
         if (FilterRules.belongs(predicate, left.bindings()) && left.push(predicate)) return true;
-        if ((syntax.kind().equals("inner") || syntax.kind().equals("cross")) && explainRight != null && FilterRules.belongs(predicate, explainRight.bindings()) && explainRight.pushScan(predicate)) {
+        if ((syntax.kind().equals("inner") || syntax.kind().equals("cross")) && explainRight != null && FilterRules.belongs(predicate, explainRight.bindings()) && explainRight.pushInJoin(predicate)) {
             rightFilters.add(predicate); return true;
         }
         return false;
@@ -170,7 +184,7 @@ final class LateralJoinPlan implements RelationPlan {
             boolean reusableProbe = explainRight instanceof TableRelation table && table.reusableProbe();
             RelationPlan right = reusableProbe ? ((TableRelation)explainRight).probeExecution() : factory.apply(environment.childLateral(scope));
             try {
-                for (SqlParser.Expr filter : reusableProbe ? List.<SqlParser.Expr>of() : rightFilters) if (!right.pushScan(filter)) throw new IllegalStateException("accepted lateral filter was rejected by execution plan");
+                for (SqlParser.Expr filter : reusableProbe ? List.<SqlParser.Expr>of() : rightFilters) if (!right.pushInJoin(filter)) throw new IllegalStateException("accepted lateral filter was rejected by execution plan");
                 if (measured) right.requireAnalyze();
                 currentRight = right;
                 Shape one = new Shape(left.bindings(), values);

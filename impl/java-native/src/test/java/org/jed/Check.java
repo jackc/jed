@@ -21,6 +21,7 @@ public final class Check {
             }
             case "check" -> {
                 if (args.length > 2) throw new IllegalArgumentException("check accepts an optional frozen spec directory");
+                IntegrityCheckTest.run(Path.of(args.length == 2 ? args[1] : "spec"));
                 SimulationRoleHostTest.main(new String[0]);
                 SessionVariablesTest.main(new String[0]);
                 HostFunctionsTest.main(new String[0]);

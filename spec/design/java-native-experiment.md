@@ -73,7 +73,7 @@ for scalars and arrays. [View dependencies](views.md) use the current scalar
 overload on DROP FUNCTION. The combined view overload suite remains blocked
 on SQL aggregate and operator definitions.
 
-**Current target, 2026-12-12.** Java 25 targets master
+**Incremental refresh, 2026-12-12.** Java 25 previously targeted master
 `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`, format v91. Stored
 [JSONPath](jsonpath.md) bodies are checked for syntax and depth at decode,
 with the original bytes preserved and evaluation charged separately. This
@@ -87,19 +87,28 @@ outputs and record declarations, ordered DISTINCT ON limits and sharing a
 name between host scalar and aggregate functions at disjoint arities.
 The complete 1,055-file inventory has not been rerun.
 
-The SQL and host surface remains incomplete. Java lacks SQL-defined aggregate,
-operator and cast DDL and execution. Function definitions still lack host
-kernel adapters, polymorphic and variadic signatures, set and window results,
-and some coercion, overload and dependency cases. The Java resolver limits
-nested defaults to 32 levels and 4,096 expansions per statement meter.
-Its host API still lacks parts of the newer polymorphic,
-kernel, aggregate, ordered-set, window, set-returning, context and typmod
-registrations. Planner gaps include host predicate and nearest-neighbor GiST
-paths, operator facts and host join estimates. Some host coercion,
-error and cost cases still differ. The integrity check remains absent.
-See [the dated verification results](../../impl/java-native/VERIFICATION.md)
-for the SQL inventory and untested modes. The earlier acceptance and timing
-results apply only to their recorded revisions.
+**Current target, 2026-12-12.** Java 25 targets master
+`d2ba131fb81233097f52e990f197be703a02fb75`, format v91. The SQL and host
+registration work covers internal functions and kernels, named and polymorphic
+arguments, casts and operators, aggregates, ordered sets, windows and set
+results. Stored overloads check concrete host signature identities, including
+result-only types, when a database reopens. The refresh also includes
+GiST expression and nearest-neighbor paths, host GIN classes, revised join
+estimates, streaming DISTINCT ON and recursive CTE planning.
+
+`Database.integrityCheck` follows [integrity-check.md](integrity-check.md).
+It walks a pinned database or attachment one page at a time, checks index
+agreement under FULL, optionally evaluates declared constraints and reports
+findings, skips and counts. The host suite checks the 76 reports of all 37
+shared fixtures. Of 1,061 files attempted per mode, all applicable files
+passed. There were 1,058 in memory, 923 in plain files and 922 in encrypted
+files. The process checks cover 560 cases across 16 language pairings.
+The 33 saved and 66 generated simulations passed across successive builds
+including focused replays after fixes. [Verification](../../impl/java-native/VERIFICATION.md) records the
+exact scope, source identities and additional host and simulation checks.
+Java retains the limits of 32 nested defaults and 4,096 default expansions
+per statement meter. The earlier benchmark results cover their recorded
+revisions only.
 
 ## Baseline and lifecycle
 
@@ -278,4 +287,4 @@ handles protect scratch automatically. Data-key rotation re-encodes rows into
 the target page layout through bounded authenticated scratch. These additions
 remain opt-in experiment APIs and do not establish production delivery or
 promotion. Exact acceptance checkpoints are recorded in the experiment's
-verification ledger; saved simulation acceptance remains incomplete.
+verification ledger.

@@ -443,7 +443,7 @@ final class ConstantFolding {
 
     private boolean admitted(SqlParser.Expr expression) {
         // planner.md §3.7: immutable host functions and operators fold too; evaluate() checks the volatility.
-        if (expression instanceof SqlParser.Call call && plainCall(call) && environment.resolver().hostFunctions().stream().anyMatch(f -> f.name().equals(call.name()))) return true;
+        if (expression instanceof SqlParser.Call call && plainCall(call) && (environment.meter().environment().hosts().signatures.containsKey(call.name()) || environment.resolver().hostFunctions().stream().anyMatch(f -> f.name().equals(call.name())))) return true;
         if (expression instanceof SqlParser.Binary binary && HostOperators.registered(binary.op(), environment.resolver())) return true;
         return switch (expression) {
             case SqlParser.Unary unary -> UNARY.contains(unary.op()) || SqlParser.prefixOperator(unary.op());
@@ -541,7 +541,11 @@ final class ConstantFolding {
                 && (resolved.type().kind() == SqlType.Kind.ARRAY && !ScalarPlan.bareString(cast.value())
                     || cast.value() instanceof SqlParser.StoredValue operand && operand.value().type().kind() == SqlType.Kind.ARRAY)) return null;
             if (!resolved.collation().equals(CollationDerivation.NONE)) return null;
-            if (!nullCast && !(resolved.type().kind() == SqlType.Kind.ARRAY ? scalar(resolved.type().element()) : scalar(resolved.type()))) return null;
+            // NULL is in the fold domain regardless of its type, including every
+            // element of a one-level array made entirely from typed NULLs.
+            boolean nullElements = expression instanceof SqlParser.ArrayConstructor array
+                    && !array.values().isEmpty() && array.values().stream().allMatch(ConstantFolding::nullConstant);
+            if (!nullCast && !nullElements && !(resolved.type().kind() == SqlType.Kind.ARRAY ? scalar(resolved.type().element()) : scalar(resolved.type()))) return null;
             CostMeter meter = CostMeter.folding(base, LIMIT);
             SqlValue value = resolved.run(meter);
             if (meter.ceilingReached() || meter.scalarReserved() || !domain(value)) return null;
@@ -584,9 +588,8 @@ final class ConstantFolding {
         if (value.isNull()) return true;
         SqlType type = value.type();
         if (type.kind() == SqlType.Kind.ARRAY) {
-            if (!scalar(type.element())) return false;
-            if (value.isNull()) return true;
-            for (SqlValue element : value.asArray().elements()) if (element.type().kind() == SqlType.Kind.ARRAY || !scalar(element.type())) return false;
+            if (value.asArray().elements().isEmpty()) return scalar(type.element());
+            for (SqlValue element : value.asArray().elements()) if (!element.isNull() && !scalar(element.type())) return false;
             return true;
         }
         return scalar(type);

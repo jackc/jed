@@ -208,9 +208,11 @@ final class CatalogCodec {
         statistics.finish(tables);
         Engine.Snapshot snapshot = new Engine.Snapshot(tables, types == null ? resolveDefinitions(rawTypes, enums, rawDomains) : types, views, sequences, meta.txid(), collations);
         List<RoutineCatalog.Definition> definitions = new ArrayList<>();
+        var signatureTypes = new java.util.TreeMap<>(snapshot.types());
+        for (var table : snapshot.tables().values()) signatureTypes.putIfAbsent(table.name(), SqlType.record(List.of()));
         for (var stored : routines) {
             var key = CatalogTree.split(stored.getKey());
-            definitions.add(RoutineCatalog.read(key.group(), text(key.name()), stored.getValue(), snapshot.types()));
+            definitions.add(RoutineCatalog.read(key.group(), text(key.name()), stored.getValue(), signatureTypes));
         }
         snapshot = snapshot.withRoutines(definitions);
         for (Engine.Sequence sequence : sequences.values()) {

@@ -12,6 +12,7 @@ public final class HostDependenciesTest {
     }
     public static void main(String[] args) throws Exception {
         alterRepins();
+        signatureTypes();
         Path directory = Files.createTempDirectory("jed-host-dependencies-"); Path path = directory.resolve("data.jed");
         Environment original = Environment.builder().registerFunction(function("host_key", 1, 0)).registerFunction(function("host_check", 1, 0))
             .registerFunction(function("host_default", 1, 0)).registerFunction(HostFunction.scalar("unversioned", List.of(SqlType.I64), SqlType.I64, values -> values.getFirst())).build();
@@ -47,6 +48,43 @@ public final class HostDependenciesTest {
             try (Database database = Database.openExclusive(path, 2048, changed); Session session = database.session()) { execute(session, "INSERT INTO indexed VALUES (4,40)"); execute(session, "INSERT INTO checked VALUES (4,40)"); }
         } finally { try (var paths = Files.walk(directory)) { for (Path item : paths.sorted(java.util.Comparator.reverseOrder()).toList()) Files.deleteIfExists(item); } }
         System.out.println("HostDependenciesTest: persisted pins, missing/changed registry, fallback, REINDEX, checks and lazy defaults passed");
+    }
+    private static Environment signatureRegistry(long typeVersion) {
+        var type = HostType.integer("key_type", "test/identity", HostType.HostClass.int64(), Long::parseLong, Long::toString)
+            .withVersion(typeVersion);
+        return Environment.builder().registerType(type)
+            .registerFunction(HostFunction.scalar("to_key", List.of(SqlType.I64), type.type(),
+                values -> type.intValue(values.getFirst().asInteger() + typeVersion))
+                .volatility(HostFunction.Volatility.IMMUTABLE).component("test/to_key", 1))
+            .registerFunction(HostFunction.scalar("from_key", List.of(type.type()), SqlType.I64,
+                values -> SqlValue.ofInteger(values.getFirst().hostInt()))
+                .volatility(HostFunction.Volatility.IMMUTABLE).component("test/from_key", 1)).build();
+    }
+    private static void signatureTypes() throws Exception {
+        Path directory = Files.createTempDirectory("jed-signature-"); Path path = directory.resolve("data.jed");
+        try {
+            try (Database db = Database.createExclusive(path, 1024, 2048, signatureRegistry(0)); Session s = db.session()) {
+                execute(s, "CREATE TABLE t (id i64 PRIMARY KEY, v i64)");
+                execute(s, "INSERT INTO t VALUES (1, 10), (2, 20)");
+                execute(s, "CREATE INDEX key_idx ON t ((to_key(v)))");
+                execute(s, "CREATE TABLE guarded (id i64 PRIMARY KEY CHECK (from_key('1') > 0))");
+            }
+            try (Database db = Database.openExclusive(path, 2048, signatureRegistry(1)); Session s = db.session()) {
+                try (Rows rows = s.query("SELECT id FROM t WHERE to_key(v) = '11'::key_type")) {
+                    check(rows.next().values().getFirst().asInteger() == 1, "stale result type index used");
+                }
+                expect("XX002", () -> execute(s, "INSERT INTO t VALUES (3, 30)"));
+                expect("XX002", () -> execute(s, "INSERT INTO guarded VALUES (1)"));
+                execute(s, "DROP TABLE guarded");
+                execute(s, "REINDEX INDEX key_idx");
+                execute(s, "INSERT INTO t VALUES (3, 30)");
+            }
+            try (Database db = Database.openExclusive(path, 2048, signatureRegistry(1)); Session s = db.session()) {
+                execute(s, "INSERT INTO t VALUES (4, 40)");
+            }
+        } finally {
+            try (var paths = Files.walk(directory)) { for (Path item : paths.sorted(java.util.Comparator.reverseOrder()).toList()) Files.deleteIfExists(item); }
+        }
     }
     private static void alterRepins() {
         Environment environment = Environment.builder().registerFunction(function("typed_guard", 1, 0))

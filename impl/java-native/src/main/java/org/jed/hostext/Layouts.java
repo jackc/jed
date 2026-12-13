@@ -34,9 +34,13 @@ public final class Layouts {
 
     // Fresh per registration: a HostType is mutable until registered and must not be shared across
     // environments.
-    private final HostType ord16, ord32, ord64, band64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled;
+    private final HostType wide16, wide32, wide64, twin16, ord16, ord32, ord64, band64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled;
 
     private Layouts() {
+        wide16 = HostType.integer("wide16", COMPONENT_ID, HostType.HostClass.int16(), Layouts::ordInput, Layouts::ordOutput);
+        wide32 = HostType.integer("wide32", COMPONENT_ID, HostType.HostClass.int32(), Layouts::ordInput, Layouts::ordOutput);
+        wide64 = HostType.integer("wide64", COMPONENT_ID, HostType.HostClass.int64(), Layouts::ordInput, Layouts::ordOutput);
+        twin16 = HostType.integer("twin16", COMPONENT_ID, HostType.HostClass.int16(), Layouts::ordInput, Layouts::ordOutput);
         ord16 = HostType.integer("ord16", COMPONENT_ID, HostType.HostClass.int16(), Layouts::ordInput, Layouts::ordOutput);
         ord32 = HostType.integer("ord32", COMPONENT_ID, HostType.HostClass.int32(), Layouts::ordInput, Layouts::ordOutput);
         ord64 = HostType.integer("ord64", COMPONENT_ID, HostType.HostClass.int64(), Layouts::ordInput, Layouts::ordOutput);
@@ -256,6 +260,10 @@ public final class Layouts {
             case "json" -> SqlType.JSON;
             case "jsonb" -> SqlType.JSONB;
             case "jsonpath" -> SqlType.JSONPATH;
+            case "wide16" -> wide16.type();
+            case "wide32" -> wide32.type();
+            case "wide64" -> wide64.type();
+            case "twin16" -> twin16.type();
             case "ord16" -> ord16.type();
             case "ord32" -> ord32.type();
             case "ord64" -> ord64.type();
@@ -367,11 +375,11 @@ public final class Layouts {
         // construction.
         fs.add(new Function("flag_from_int", a("i64"), "flag", args -> flag.intValue(args.get(0).asInteger())));
         fs.add(new Function("ord_from_bool", a("bool"), "ord64", args -> ord64.boolValue(args.get(0).asBoolean())));
-        // bool_to_decimal and i16_to_bool back the casts between two built-in types (host-types.md
-        // §11.1): boolean → decimal explicit and i16 → boolean assignment.
-        fs.add(new Function("bool_to_decimal", a("bool"), "decimal", args ->
-            SqlValue.ofDecimal(Decimal.parse(args.get(0).asBoolean() ? "1" : "0"))));
-        fs.add(new Function("i16_to_bool", a("i16"), "bool", args -> SqlValue.ofBoolean(args.get(0).asInteger() != 0)));
+        for (String name : List.of("wide32", "wide64")) {
+            String other = name.equals("wide32") ? "wide64" : "wide32";
+            fs.add(new Function("widest", a(name), "text", args -> SqlValue.ofText(name)));
+            fs.add(new Function("rung", a(name, other), "text", args -> SqlValue.ofText(name + "," + other)));
+        }
         // json_size, jsonb_count and path_size take the json types (host-types.md §2.2, §11.1).
         // A json value's text, as stored: its length in bytes.
         fs.add(new Function("json_size", a("json"), "i64", args -> i64(utf8Length(args.get(0).asJson()))));
@@ -575,12 +583,55 @@ public final class Layouts {
         b.registerGinOpclass("wordset", new HostGinOpclass("wordset_ops", operators, Layouts::words,
             (symbol, query) -> new HostGinOpclass.Query(words(query.hostBody()), symbol.equals("@>") ? HostGinOpclass.Mode.ALL : HostGinOpclass.Mode.ANY)));
     }
+    private static long seconds(String value) {
+        int start = value.startsWith("-") ? 1 : 0;
+        if (start == value.length()) throw new SqlException("22P02", "expected seconds");
+        for (int i = start; i < value.length(); i++)
+            if (value.charAt(i) < '0' || value.charAt(i) > '9') throw new SqlException("22P02", "expected seconds");
+        try { return Long.parseLong(value); }
+        catch (NumberFormatException overflow) { throw new SqlException("22003", "seconds out of range"); }
+    }
+    private static long stamp(HostType.InputContext context, String text) {
+        if (text.equals("now")) return Math.floorDiv(context.transactionTime(), 1_000_000L);
+        if (text.endsWith(" coll")) { context.collation(); return seconds(text.substring(0, text.length() - 5)); }
+        if (!text.endsWith(" local")) return seconds(text);
+        long local = seconds(text.substring(0, text.length() - 6));
+        try {
+            int first = context.timeZoneOffset(Math.multiplyExact(local, 1_000_000L));
+            return local - context.timeZoneOffset(Math.multiplyExact(local - first, 1_000_000L));
+        } catch (ArithmeticException overflow) { throw new SqlException("22003", "instant out of range"); }
+    }
     private void registerOn(Environment.Builder b) {
-        for (HostType t : new HostType[] {ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, band64}) {
+        for (HostType t : new HostType[] {wide16, wide32, wide64, twin16, ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled, band64}) {
             b.registerType(t);
         }
+        b.registerType(HostType.integer("ticks", COMPONENT_ID, HostType.HostClass.int64(), Layouts::seconds, n -> n + "s")
+            .withIntTypmod(mods -> {
+                if (mods.length != 1 || mods[0] < 1 || mods[0] > 86400)
+                    throw new SqlException("22023", "unit for type ticks must be between 1 and 86400");
+                return (int)mods[0];
+            }, Layouts::parenTypmodOut, (value, unit, explicit) -> value / unit * unit)
+            .withIntTypmodInput((text, unit) -> {
+                try { return Math.multiplyExact(seconds(text), unit); }
+                catch (ArithmeticException overflow) { throw new SqlException("22003", "value out of range for type ticks"); }
+            }));
+        b.registerType(HostType.integer("zstamp", COMPONENT_ID, HostType.HostClass.int64(), Layouts::seconds, n -> "@" + n)
+            .withSessionIntInput(Layouts::stamp));
+        b.registerType(HostType.codec("shape", COMPONENT_ID, SqlType.BYTEA).withTextTypmod(modifiers -> {
+            if (modifiers.equals(List.of("point","-12")) || modifiers.equals(List.of("point", Long.toString(Long.MIN_VALUE)))
+                    || modifiers.equals(List.of("123")) || modifiers.equals(List.of("1","Case"))) return 2;
+            throw new SqlException("22023", "invalid shape modifier");
+        }, n -> "(point,-12)", (body, n, explicit) -> {
+            if (body.length <= n) return body;
+            if (!explicit) throw new SqlException("22001", "value too long for type shape");
+            return Arrays.copyOf(body, n);
+        }));
         registerWordset(b);
         LayoutKernels.register(b);
+        LayoutSignatures.register(b);
+        LayoutWindows.register(b);
+        LayoutSets.register(b);
+        LayoutOrderedSets.register(b);
         b.registerType(HostType.codec("isodate", COMPONENT_ID, SqlType.DATE));
         b.registerType(HostType.codec("isots", COMPONENT_ID, SqlType.TIMESTAMP));
         b.registerType(HostType.codec("isotstz", COMPONENT_ID, SqlType.TIMESTAMPTZ));
@@ -600,7 +651,7 @@ public final class Layouts {
         for (Function f : functions()) {
             b.registerFunction(HostFunction.scalar(f.name, typesOf(f.args), typeOf(f.result), f.kernel)
                 .strict(!f.name.equals("band_or_null"))
-                .plannerFacts(!List.of("ord_value", "flag_value").contains(f.name), f.name.equals("ord_value"))
+                .plannerFacts(!List.of("ord_value", "flag_value", "band64", "band_near", "band_has", "band_lt", "band_distance", "band_nullable_distance").contains(f.name), f.name.equals("ord_value"))
                 .volatility(f.name.equals("band_volatile") ? HostFunction.Volatility.VOLATILE : HostFunction.Volatility.IMMUTABLE)
                 .crossCore(true)
                 .component(componentOf(f.name, f.args), 0));
@@ -635,8 +686,29 @@ public final class Layouts {
         b.registerOperator("##", "ord_near", "ord64", "ord64", "##", "match");
         b.registerFunction(HostFunction.scalar("ord_heavy", List.of(ord64.type()), SqlType.I64, args -> i64(args.getFirst().hostInt()))
             .volatility(HostFunction.Volatility.IMMUTABLE).cost(25).plannerFacts(false, true).component(componentOf("ord_heavy", a("ord64")), 0).crossCore(true));
-        b.registerAggregate(HostAggregate.of("count_rows", List.of(), SqlType.I64, SqlType.I64,
-            (state, args) -> i64(state.asInteger() + 1)).initial(i64(0)).component(COMPONENT_ID, 0));
+        HostAggregate.Step sum = (state, args) -> i64(ordSum(state.asInteger(), args.getFirst().asInteger()));
+        HostAggregate.Step count = (state, args) -> i64(state.asInteger() + 1);
+        HostAggregate.Step subtract = (state, args) -> i64(state.asInteger() - args.getFirst().asInteger());
+        b.registerAggregate(row("win_sum", a("i64"), "i64", "i64", sum)
+            .moving(row("win_sum", a("i64"), "i64", "i64", sum), (state, args) ->
+                args.getFirst().asInteger() == 3 ? SqlValue.nullValue(SqlType.I64) : subtract.step(state, args)));
+        b.registerAggregate(row("count_rows", a(), "i64", "i64", count).initial(i64(0))
+            .moving(row("count_rows", a(), "i64", "i64", count).initial(i64(0)), (state,args) -> i64(state.asInteger() - 1)));
+        b.registerCompatibleAggregate("collect", type -> {
+            var array = SqlType.array(type);
+            return HostAggregate.of("collect", List.of(type), array, array, (state,args) -> {
+                var items = new ArrayList<SqlValue>();
+                if (!state.isNull()) items.addAll(state.asArray().elements());
+                items.add(args.getFirst()); return SqlValue.ofArray(array, org.jed.SqlArray.vector(items));
+            }).strict(false).keepsInputs(true).orderDependent().component(COMPONENT_ID, 0);
+        });
+        b.registerAggregate(row("coll_of", a("text"), "text", "text", (state,args) -> state)
+            .collationFinal((state,collation) -> SqlValue.ofText(collation)));
+        b.registerAggregate(row("coll_of_imm", a("text"), "text", "text", (state,args) -> state)
+            .collationFinal((state,collation) -> { throw new SqlException("38004", "immutable aggregate cannot read collation"); }));
+        b.registerAggregate(row("null_moving", a("i64"), "i64", "i64", sum)
+            .moving(row("null_moving", a("i64"), "i64", "i64", (state,args) -> args.getFirst().asInteger() < 0
+                ? SqlValue.nullValue(SqlType.I64) : sum.step(state,args)), subtract));
         b.registerAggregate(HostAggregate.of("nn_count", List.of(SqlType.I64), SqlType.I64, SqlType.I64,
             (state, args) -> i64(state.asInteger() + 1)).initial(i64(0)).strict(false).component(COMPONENT_ID, 0));
         engine(b, "ord_plus", "int64_add", "ord64", "ord64", "ord64");
@@ -672,8 +744,12 @@ public final class Layouts {
         b.registerCast("step64", "i64", "step_value", "explicit");
         b.registerCast("bool", "flag", "flag", "assignment");
         b.registerCast("flag", "bool", "flag_value", "explicit");
-        b.registerCast("bool", "decimal", "bool_to_decimal", "explicit");
-        b.registerCast("i16", "bool", "i16_to_bool", "assignment");
+        b.registerKernelCast("wide16", "wide32", "int16_to_int32", "implicit", 1);
+        b.registerKernelCast("wide32", "wide64", "int32_to_int64", "implicit", 1);
+        b.registerKernelCast("wide16", "wide64", "int16_to_int64", "implicit", 2);
+        b.registerKernelCast("wide64", "wide16", "int64_to_int16", "assignment", 10);
+        b.registerKernelCast("twin16", "i32", "int16_to_int32", "implicit", 10);
+        b.registerKernelCast("twin16", "i64", "int16_to_int64", "implicit", 10);
         for (LaneFunction f : laneFunctions()) {
             b.registerFunction(HostFunction.lane(f.name, typesOf(f.args), typeOf(f.result), f.kernel)
                 .volatility(HostFunction.Volatility.IMMUTABLE)
@@ -692,12 +768,28 @@ public final class Layouts {
         for (String symbol : List.of("~=", "~", "~~")) b.registerOperator(symbol, "band_has", "band64", "i64");
         b.registerOperator("~#", "band_or_null", "band64", "i64");
         b.registerOperator("~%", "band_volatile", "i64", "band64");
-        b.registerOperator("<^>", "band_distance", "band64", "band64");
-        b.registerOperator("<#>", "band_nullable_distance", "band64", "band64");
+        b.registerOperator("<^>", "band_distance", "band64", "band64", "<^>");
+        b.registerOperator("<#>", "band_nullable_distance", "band64", "band64", "<#>");
         var equality = new HostGistOpclass.Operator("=", "band64");
         var strategies = new ArrayList<HostGistOpclass.Operator>();
         strategies.add(equality);
         for (String symbol : List.of("~=", "~", "~~", "~#")) strategies.add(new HostGistOpclass.Operator(symbol, "i64"));
+        HostGistOpclass.Prepare near = (position, values) -> {
+            double q = values.getFirst().hostInt(), r = values.getLast().asFloat();
+            return bound -> {
+                var bytes = ByteBuffer.wrap(bound);
+                double lo = bytes.getLong() ^ Long.MIN_VALUE, hi = bytes.getLong() ^ Long.MIN_VALUE;
+                return lo - q <= r + 1 && q - hi <= r + 1;
+            };
+        };
+        HostGistOpclass.Distance distance = value -> {
+            double q = value.hostInt();
+            return bound -> {
+                var bytes = ByteBuffer.wrap(bound);
+                double lo = bytes.getLong() ^ Long.MIN_VALUE, hi = bytes.getLong() ^ Long.MIN_VALUE;
+                return Math.max(0, Math.max(lo - q, q - hi));
+            };
+        };
         b.registerGistOpclass("band64", new HostGistOpclass("band_ops", strategies,
             key -> ByteBuffer.allocate(16).put(key).put(key).array(),
             (left, right) -> ByteBuffer.allocate(16)
@@ -708,10 +800,17 @@ public final class Layouts {
                 long lo = bytes.getLong() ^ Long.MIN_VALUE, hi = bytes.getLong() ^ Long.MIN_VALUE;
                 if (symbol.equals("=")) return lo <= value.hostInt() && value.hostInt() <= hi;
                 return Math.floorDiv(lo, 10) <= value.asInteger() && value.asInteger() <= Math.floorDiv(hi, 10);
-            }, true));
+            }, true).predicates(
+                new HostGistOpclass.Predicate("band_near", List.of("band64", "band64", "f64"), 0, near),
+                new HostGistOpclass.Predicate("band_near", List.of("band64", "band64", "f64"), 1, near),
+                new HostGistOpclass.Predicate("band_lt", List.of("band64", "band64"), 0, (position, values) ->
+                    bound -> (ByteBuffer.wrap(bound).getLong() ^ Long.MIN_VALUE) < values.getFirst().hostInt()))
+              .orderings(new HostGistOpclass.Ordering("<^>", "band64", distance),
+                         new HostGistOpclass.Ordering("<#>", "band64", distance)));
         b.registerGistOpclass("band64", new HostGistOpclass("band_eq_ops", List.of(equality),
             key -> ByteBuffer.allocate(9).put((byte)1).put(key).array(),
             (left, right) -> new byte[]{0},
-            (bound, symbol, value) -> bound[0] == 0 || (ByteBuffer.wrap(bound).getLong(1) ^ Long.MIN_VALUE) == value.hostInt()));
+            (bound, symbol, value) -> bound[0] == 0 || (ByteBuffer.wrap(bound).getLong(1) ^ Long.MIN_VALUE) == value.hostInt())
+                .orderings(new HostGistOpclass.Ordering("<^>", "band64", value -> null)));
     }
 }

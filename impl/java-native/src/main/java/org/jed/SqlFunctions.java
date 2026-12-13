@@ -95,23 +95,51 @@ final class SqlFunctions {
         }
         return false;
     }
+    private static int kind(int form) { return form == 2 ? 1 : form; }
+    private static void checkKind(Function fn, Engine.Snapshot snapshot, QueryEnvironment env) {
+        var name = fn.name();
+        int form = kind(fn.returns());
+        if (AggregatePlan.aggregateName(name)
+                || form != 3 && (HostWindow.named(name, env.meter()) || WindowCatalog.FACTS.stream().anyMatch(f -> f.name().equals(name)))
+                || form != 1 && (SetReturningCatalog.FACTS.stream().anyMatch(f -> f.name().equals(name))
+                        || env.meter().environment().hosts().sets.stream().anyMatch(f -> f.name().equals(name)))
+                || form != 0 && (FunctionCatalog.FACTS.stream().anyMatch(f -> f.name().equals(name))
+                        || env.resolver().hostFunctions().stream().anyMatch(f -> f.name().equals(name)))
+                || definitions(snapshot).anyMatch(f -> f.name().equals(name) && kind(f.returns()) != form))
+            throw duplicate(name);
+    }
     static Engine.Snapshot create(SqlParser.CreateFunction command, Engine.Snapshot snapshot, QueryEnvironment environment) {
-        if (AggregatePlan.aggregateName(command.name()) || WindowCatalog.FACTS.stream().anyMatch(f -> f.name().equals(command.name())))
-            throw duplicate(command.name());
         var resolver = environment.resolver();
         var params = new ArrayList<Parameter>();
         for (var p : command.parameters()) {
             String declared = declaration(p.type(), resolver);
             params.add(new Parameter(p.name(), declared, p.defaultValue() == null ? null : p.defaultValue().text(), p.variadic()));
         }
-        String result = declaration(command.result(), resolver);
+        String result = command.form() == 2 ? "" : declaration(command.result(), resolver);
+        var fields = new ArrayList<Field>();
+        if (command.form() == 2) {
+            var seen = new HashSet<String>();
+            if (command.fields().isEmpty()) throw invalid("empty function column list");
+            for (var field : command.fields()) {
+                if (field.name() == null || !seen.add(field.name()) || field.variadic() || field.defaultValue() != null)
+                    throw invalid("invalid function column");
+                String type = declaration(field.type(), resolver);
+                if (POLY.contains(type)) throw new SqlException("0A000", "polymorphic TABLE column");
+                fields.add(new Field(field.name(), type));
+            }
+        }
+        if (command.form() == 1 && !result.equals("record") && !POLY.contains(result)
+                && type(result, resolver).kind() == SqlType.Kind.COMPOSITE)
+            throw new SqlException("0A000", "named composite set result");
         if (POLY.contains(result) && params.stream().noneMatch(p -> POLY.contains(p.type())))
             throw invalid("polymorphic output needs a polymorphic input");
-        Function fn = new Function(command.name(), params, result, command.form(), List.of(), command.kernel(), 0);
+        Function fn = new Function(command.name(), params, result, command.form(), fields, command.kernel(), 0);
         Function old = definitions(snapshot).filter(f -> f.key().equals(fn.key())).findFirst().orElse(null);
         if (old != null) {
             if (!command.replace()) throw duplicate(fn.key());
-            if (!old.result().equals(result) || old.returns() != fn.returns()) throw invalid("cannot change function result");
+            if (old.returns() != fn.returns() && (old.returns() == 3 || fn.returns() == 3))
+                throw new SqlException("42809", "cannot change routine kind");
+            if (!old.result().equals(result) || !old.fields().equals(fields) || old.returns() != fn.returns()) throw invalid("cannot change function result");
             for (int i = 0; i < params.size(); i++) {
                 var previous = old.parameters().get(i);
                 if (previous.name() != null && !previous.name().equals(params.get(i).name())
@@ -119,6 +147,7 @@ final class SqlFunctions {
             }
             if (!params.equals(old.parameters()) && stored(snapshot, old)) throw dependent(fn.key());
         }
+        checkKind(fn, snapshot, environment);
         boolean defaults = false;
         Set<String> names = new HashSet<>();
         for (var p : params) {
@@ -128,17 +157,26 @@ final class SqlFunctions {
             if (p.defaultText() != null) defaults = true;
             else if (defaults) throw invalid("non-default parameter follows a default");
         }
-        var fact = kernel(fn.kernel());
-        if (fact == null) {
-            var host = environment.meter().environment().hosts().kernels.get(fn.kernel());
-            if (host == null) throw missing(fn.kernel());
-            host.validate(fn, resolver);
-            fact = host.fact();
-        } else checkContract(fn, fact, resolver);
-        if (command.volatility() != null && !command.volatility().equals(fact.volatility())
-            || command.strict() != null && command.strict() != fact.strict()
-            || command.leakproof() != null && command.leakproof() == fact.traps() || command.cost())
-            throw new SqlException("22023", "function facts differ from kernel");
+        var hosts = environment.meter().environment().hosts();
+        var window = hosts.windowKernels.get(fn.kernel());
+        var set = hosts.setKernels.get(fn.kernel());
+        if (window != null) window.validate(fn, command);
+        else if (set != null) set.validate(fn, command);
+        else {
+            if (command.rows() != null || fn.returns() == 3) throw new SqlException("22023", "invalid kernel kind");
+            var fact = kernel(fn.kernel());
+            long cost = 1;
+            if (fact == null) {
+                var host = environment.meter().environment().hosts().kernels.get(fn.kernel());
+                if (host == null) throw missing(fn.kernel());
+                host.validate(fn, resolver);
+                fact = host.fact(); cost = host.cost();
+            } else checkContract(fn, fact, resolver);
+            if (command.volatility() != null && !command.volatility().equals(fact.volatility())
+                || command.strict() != null && command.strict() != fact.strict()
+                || command.leakproof() != null && command.leakproof() == fact.traps() || command.cost() != null && command.cost() != cost)
+                throw new SqlException("22023", "function facts differ from kernel");
+        }
         for (var p : command.parameters()) if (p.defaultValue() != null) {
             DefaultExpression.validate(p.defaultValue());
             Engine.assignment(resolver, p.defaultValue().expression(), resolver.declaredType(p.type()));
@@ -167,6 +205,23 @@ final class SqlFunctions {
     private static boolean mentions(Function user, String name) {
         for (var param : user.parameters()) if (param.defaultText() != null && names(defaultValue(param), name)) return true;
         return false;
+    }
+    static void verifyShape(Engine.Snapshot snapshot, String name, SqlType replacement, QueryEnvironment environment) {
+        if (!usesType(snapshot, name)) return;
+        var resolver = environment.resolver();
+        for (var fn : definitions(snapshot).toList()) {
+            if (!name.equals(fn.result()) && fn.parameters().stream().noneMatch(p -> name.equals(p.type()))) continue;
+            var kernel = environment.meter().environment().hosts().kernels.get(fn.kernel());
+            if (kernel == null) continue;
+            var args = fn.parameters().stream().map(p -> name.equals(p.type()) ? replacement : type(p.type(), resolver)).toList();
+            var result = name.equals(fn.result()) ? replacement : type(fn.result(), resolver);
+            if (!kernel.contract().accepts(args, result)) throw dependent(fn.key());
+        }
+    }
+    static boolean usesType(Engine.Snapshot snapshot, String type) {
+        return definitions(snapshot).anyMatch(fn -> type.equals(fn.result())
+            || fn.parameters().stream().anyMatch(p -> type.equals(p.type()))
+            || fn.fields().stream().anyMatch(f -> type.equals(f.type())));
     }
     static Engine.Snapshot dropTypes(List<String> types, Engine.Snapshot snapshot, boolean cascade, Engine engine) {
         var signatures = new HashSet<>(types);
@@ -238,6 +293,7 @@ final class SqlFunctions {
         var old = target(command.target(), snapshot, environment, false);
         if (AggregatePlan.aggregateName(command.name())) throw duplicate(command.name());
         var fn = new Function(command.name(), old.parameters(), old.result(), old.returns(), old.fields(), old.kernel(), old.version());
+        checkKind(fn, snapshot, environment);
         if (definitions(snapshot).anyMatch(f -> f.key().equals(fn.key()))) throw duplicate(fn.key());
         if (stored(snapshot, old) || !SqlBindings.users(snapshot, old).isEmpty() || definitions(snapshot).anyMatch(user -> mentions(user, old.name()))
                 || snapshot.views().values().stream().anyMatch(v -> viewDefaultUses(old, v) || names(v.query(), old.name())))
@@ -258,9 +314,60 @@ final class SqlFunctions {
     static boolean current(HostDependencies.Dependency dep, CostMeter meter) {
         return meter != null && meter.routines.stream().anyMatch(definition -> definition instanceof Function fn
             && bound(List.of(dep), fn) && fn.result().equals(dep.spellings().getLast()) && fn.kernel().equals(dep.componentId())
-            && fn.version() == dep.semanticVersion() && fn.version() == 0 && (kernel(fn.kernel()) != null || meter.environment().hosts().kernels.containsKey(fn.kernel())));
+            && fn.version() == dep.semanticVersion() && fn.version() == 0 && (kernel(fn.kernel()) != null || meter.environment().hosts().kernels.containsKey(fn.kernel()) || meter.environment().hosts().windowKernels.containsKey(fn.kernel()) || meter.environment().hosts().setKernels.containsKey(fn.kernel())));
     }
-    private record Candidate(Function fn, List<SqlParser.Expr> args, int score) {}
+    static Function hostSignature(String name, List<String> slots, String result, int form, String kernel, List<String> names, List<String> defaults) {
+        int n = slots.size(), start = n - defaults.size();
+        if (start < 0 || !names.isEmpty() && names.size() != n) throw new SqlException("22023", "invalid function signature");
+        var params = new ArrayList<Parameter>();
+        for (int i = 0; i < n; i++)
+            params.add(new Parameter(names.isEmpty() ? null : names.get(i), slots.get(i), i < start ? null : defaults.get(i - start), false));
+        return new Function(name, params, result, form, List.of(), kernel, 0);
+    }
+    static Candidate nonScalar(SqlParser.Call syntax, ScalarPlan.Resolver resolver, List<Function> registered, int form) {
+        var functions = new ArrayList<>(registered);
+        for (var d : resolver.meter().routines) if (d instanceof Function fn && kind(fn.returns()) == form) functions.add(fn);
+        Candidate best = null;
+        boolean tie = false;
+        for (var fn : functions) {
+            if (!fn.name().equals(syntax.name())) continue;
+            var candidate = match(fn, syntax, resolver);
+            if (candidate == null) continue;
+            if (best == null || candidate.score() < best.score()) { best = candidate; tie = false; }
+            else if (candidate.score() == best.score() && !registered.contains(best.fn())) tie = true;
+        }
+        if (tie) throw new SqlException("42725", "ambiguous function: " + syntax.name());
+        var env = resolver.environment();
+        if (best != null && !registered.contains(best.fn()) && env != null && env.selectedFunctions != null)
+            env.selectedFunctions.add(best.fn().key());
+        return best;
+    }
+    static List<ScalarPlan.Expression> inputs(Candidate best, ScalarPlan.Resolver resolver) {
+        var fn = best.fn();
+        var env = resolver.environment();
+        List<ScalarPlan.Expression> inputs = new ArrayList<>();
+        for (int i = 0; i < fn.parameters().size(); i++) {
+            Parameter parameter = fn.parameters().get(i);
+            SqlParser.Expr arg = best.args().get(i);
+            SqlType target = type(parameter.type(), resolver);
+            if (arg == null) {
+                if (env.meter().routineDepth >= 32 || ++env.meter().expandedDefaults > 4096) throw new SqlException("54001", "function defaults nested too deeply");
+                env.meter().routineDepth++;
+                try {
+                    var value = defaultValue(parameter);
+                    env.meter().privileges().checkDefault(value, env);
+                    inputs.add(Engine.assignment(env.resolver(), value, target));
+                } finally { env.meter().routineDepth--; }
+            } else if (POLY.contains(parameter.type())) {
+                var input = resolver.resolve(arg, null);
+                if (input.type() == SqlType.UNKNOWN || HostFunctions.unknownSlot(arg)) throw SqlException.typeMismatch("could not determine polymorphic type");
+                inputs.add(input);
+            } else if (target.kind() == SqlType.Kind.RECORD) inputs.add(resolver.resolve(arg, null));
+            else inputs.add(Engine.assignment(resolver, arg, target));
+        }
+        return List.copyOf(inputs);
+    }
+    record Candidate(Function fn, List<SqlParser.Expr> args, int score) {}
     private static Candidate match(Function fn, SqlParser.Call call, ScalarPlan.Resolver resolver) {
         boolean variadic = !fn.parameters().isEmpty() && fn.parameters().getLast().variadic();
         if (variadic) {
@@ -297,6 +404,15 @@ final class SqlFunctions {
         for (int i = 0; i < args.size(); i++) if (args.get(i) == null && fn.parameters().get(i).defaultText() == null) return null;
         return new Candidate(fn, args, score);
     }
+    static boolean cheaper(SqlParser.Call call, ScalarPlan.Resolver resolver, int hostCost) {
+        var env = resolver.environment();
+        if (env == null || env.readRoot == null) return false;
+        for (var d : env.readRoot.routines()) if (d instanceof Function fn && fn.returns() == 0 && fn.name().equals(call.name())) {
+            var candidate = match(fn, call, resolver);
+            if (candidate != null && candidate.score() < hostCost) return true;
+        }
+        return false;
+    }
     static ScalarPlan.Expression resolve(SqlParser.Call syntax, ScalarPlan.Resolver resolver) {
         var env = resolver.environment();
         if (env == null || env.readRoot == null || env.readRoot.routines().isEmpty()) return null;
@@ -329,26 +445,7 @@ final class SqlFunctions {
         } else if (kernel == null || fn.version() != 0 || !kernel.available())
             return new ScalarPlan.Expression(result, meter -> { throw unavailable(fn.kernel()); });
         else checkContract(fn, kernel, resolver);
-        List<ScalarPlan.Expression> inputs = new ArrayList<>();
-        for (int i = 0; i < fn.parameters().size(); i++) {
-            Parameter parameter = fn.parameters().get(i);
-            SqlParser.Expr arg = best.args().get(i);
-            SqlType target = type(parameter.type(), resolver);
-            if (arg == null) {
-                if (env.meter().routineDepth >= 32 || ++env.meter().expandedDefaults > 4096) throw new SqlException("54001", "function defaults nested too deeply");
-                env.meter().routineDepth++;
-                try {
-                    var value = defaultValue(parameter);
-                    env.meter().privileges().checkDefault(value, env);
-                    inputs.add(Engine.assignment(env.resolver(), value, target));
-                } finally { env.meter().routineDepth--; }
-            } else if (POLY.contains(parameter.type())) {
-                var input = resolver.resolve(arg, null);
-                if (input.type() == SqlType.UNKNOWN || HostFunctions.unknownSlot(arg)) throw SqlException.typeMismatch("could not determine polymorphic type");
-                inputs.add(input);
-            } else if (target.kind() == SqlType.Kind.RECORD) inputs.add(resolver.resolve(arg, null));
-            else inputs.add(Engine.assignment(resolver, arg, target));
-        }
+        var inputs = inputs(best, resolver);
         if (result == SqlType.UNKNOWN) {
             var first = inputs.getFirst().type();
             result = fn.result().endsWith("array") || first.kind() != SqlType.Kind.ARRAY ? first : first.element();

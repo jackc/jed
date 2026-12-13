@@ -45,7 +45,8 @@ final class RelationPlanner {
                 if (AggregatePlan.aggregateCall(function.call())) throw new SqlException("42803", "aggregate in FROM");
                 scope.resolver().checkScalarStar(function.call());
             }
-            RelationPlan source = JsonRecordPlan.recognized(function.call().name()) ? new JsonRecordPlan(function, scope) : new TableFunctionPlan(function, scope);
+            RelationPlan source = HostSetPlan.bind(function, scope);
+            if (source == null) source = JsonRecordPlan.recognized(function.call().name()) ? new JsonRecordPlan(function, scope) : new TableFunctionPlan(function, scope);
             return new FilteredRelation(source, scope);
         }
         if (syntax instanceof SqlParser.Join join) {
@@ -68,6 +69,8 @@ final class RelationPlanner {
                     ScalarPlan.Resolver filterResolver = environment.resolver(output, new ScalarPlan.Frame());
                     filterResolver.predicate(filter);
                     for (SqlParser.Expr term : FilterRules.terms(filter)) {
+                        if (join.on() != null && (left instanceof TableRelation lt && lt.hostGist() || right instanceof TableRelation rt && rt.hostGist())
+                                && !GistAccess.safeOthers(join.on(), null, filterResolver)) continue;
                         boolean safe = FilterRules.safe(term, filterResolver);
                         if (FilterRules.accessHint(term) && (!(join.kind().equals("right") || join.kind().equals("full")) || FilterRules.nullRejecting(term)) && (!safe || join.kind().equals("right") || join.kind().equals("full")) && left instanceof TableRelation table && FilterRules.belongs(term, left.bindings())) table.accessWhere(term);
                         if (FilterRules.accessHint(term) && (!(join.kind().equals("left") || join.kind().equals("full")) || FilterRules.nullRejecting(term)) && (!safe || join.kind().equals("left") || join.kind().equals("full")) && right instanceof TableRelation table && FilterRules.belongs(term, right.bindings())) table.accessWhere(term);
@@ -76,7 +79,8 @@ final class RelationPlanner {
                             || (join.kind().equals("inner") || join.kind().equals("cross") || join.kind().equals("right")) && FilterRules.belongs(term, right.bindings()) && right.pushInJoin(term)) pushedWhere.add(term);
                     }
                 }
-                boolean hashGate = (!join.kind().equals("left") || select == null || select.from().stream().mapToInt(RelationPlanner::inputCount).sum() == 2) && JoinPlan.hashEligible(join, left.bindings(), right.bindings());
+                boolean hashGate = JoinPlan.hashEligible(join, left.bindings(), right.bindings());
+                Boolean fixedHash = null;
                 if (join.on() != null) {
                     List<ScalarPlan.Binding> all = new ArrayList<>(left.bindings()); all.addAll(right.bindings());
                     ScalarPlan.Resolver onResolver = environment.resolver(all, new ScalarPlan.Frame());
@@ -129,19 +133,23 @@ final class RelationPlanner {
                             PlanNode probe = table.probeEstimate(candidate); long operation = PlanEstimate.operations(JoinPlan.condition(join, left.bindings(), right.bindings()));
                             long repeated = PlanEstimate.mul(outer.rows(), PlanEstimate.add(probe.cost(), PlanEstimate.mul(probe.rows(), operation)));
                             long materialized = PlanEstimate.add(full.cost(), PlanEstimate.mul(PlanEstimate.mul(outer.rows(), full.rows()), operation));
-                            if (hashGate && JoinPlan.hashEligible(join, left.bindings(), right.bindings())) materialized = Math.min(materialized, PlanEstimate.add(full.cost(), JoinPlan.hashWork(join, left.bindings(), right.bindings(), outer.rows(), full.rows())));
-                            if (left.baseIsland() && table.baseIsland()) {
-                                repeated = finishJoinEstimate(repeated, PlanEstimate.mul(outer.rows(), probe.rows()), residualWhere);
-                                materialized = finishJoinEstimate(materialized, PlanEstimate.rows(JoinPlan.condition(join, left.bindings(), right.bindings()), PlanEstimate.mul(outer.rows(), full.rows()), List.of()), residualWhere);
+                            if (hashGate && JoinPlan.hashEligible(join, left.bindings(), right.bindings())) {
+                                long hashCost = PlanEstimate.add(full.cost(), JoinPlan.hashWork(join, left.bindings(), right.bindings(), outer.rows(), full.rows()));
+                                fixedHash = hashCost <= materialized;
+                                materialized = Math.min(materialized, hashCost);
                             }
-                            if (join.kind().equals("left") || repeated <= materialized) {
+                            if (repeated <= materialized) {
                                 SqlParser.Join selected = join; table.close();
                                 return new LateralJoinPlan(left, scope -> table.probe(scope, accessCondition, candidate), selected, args, environment, scratch, workMem).prePushed(pushedWhere);
                             }
                         }
                     }
                 }
-                boolean hash = hashGate && JoinPlan.hashEligible(join, left.bindings(), right.bindings());
+                // The staged LEFT hash is a two-input rule. A fixed step that had an INL
+                // alternative uses its costed choice even inside a longer chain (planner.md §5).
+                boolean stagedHash = !join.kind().equals("left") || select == null
+                    || select.from().stream().mapToInt(RelationPlanner::inputCount).sum() == 2;
+                boolean hash = fixedHash == null ? stagedHash && hashGate && JoinPlan.hashEligible(join, left.bindings(), right.bindings()) : fixedHash;
                 if (hash && join.kind().equals("inner") && left.baseIsland() && right.baseIsland() && !(select != null && Contradictions.proven(select.where(), args))) try {
                     PlanNode outer = left.explain(false), inner = right.explain(false);
                     long joinOperations = PlanEstimate.operations(join.on());

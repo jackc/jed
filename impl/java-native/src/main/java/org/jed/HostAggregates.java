@@ -57,7 +57,7 @@ final class HostAggregates {
         if (args.isEmpty()) operand = null;
         else if (args.size() == 1) {
             ScalarPlan.Expression only = args.getFirst(); SqlType slot = aggregate.arguments().getFirst();
-            operand = new ScalarPlan.Expression(slot, meter -> coerce(only.run(meter), slot, meter), constant);
+            operand = new ScalarPlan.Expression(slot, meter -> coerce(only.run(meter), slot, meter), constant, only.collation());
         } else {
             List<SqlType.Field> fields = new ArrayList<>();
             for (int i = 0; i < args.size(); i++) fields.add(new SqlType.Field("a" + i, aggregate.arguments().get(i)));
@@ -80,6 +80,9 @@ final class HostAggregates {
     /** One row's fold (extensibility.md §4.2.3 "Folding"); returns the new state, {@code started} in started[0]. */
     static SqlValue fold(HostAggregate aggregate, SqlValue state, boolean[] started, SqlValue operand, CostMeter meter) {
         List<SqlValue> args = aggregate.arguments().isEmpty() ? List.of() : aggregate.arguments().size() == 1 ? List.of(operand) : operand.asComposite();
+        return foldArguments(aggregate, state, started, args, meter);
+    }
+    static SqlValue foldArguments(HostAggregate aggregate, SqlValue state, boolean[] started, List<SqlValue> args, CostMeter meter) {
         if (aggregate.strict()) {
             for (SqlValue arg : args) if (arg.isNull()) return state;
             if (!started[0]) { started[0] = true; return args.getFirst(); }
@@ -103,11 +106,19 @@ final class HostAggregates {
         return checked(next, aggregate.stateType(), "host aggregate " + aggregate.name() + " returned a state not of its declared state type " + aggregate.stateType());
     }
     /** The result from the final state: NULL for a NULL state, else final(state) checked, or the state. */
-    static SqlValue finish(HostAggregate aggregate, SqlValue state) {
+    static SqlValue inverse(HostAggregate aggregate, SqlValue state, SqlValue operand, CostMeter meter) {
+        var args = aggregate.arguments().isEmpty() ? List.<SqlValue>of() : aggregate.arguments().size() == 1 ? List.of(operand) : operand.asComposite();
+        meter.charge(aggregate.cost()); meter.guard();
+        try {
+            return checked(aggregate.inverse().step(state, args), aggregate.stateType(), "invalid inverse aggregate result");
+        } catch (SqlException failure) { throw failure; }
+        catch (RuntimeException failure) { throw new SqlException("38000", "host aggregate inverse failed"); }
+    }
+    static SqlValue finish(HostAggregate aggregate, SqlValue state, ScalarPlan.Expression input) {
         if (state == null || state.isNull() && aggregate.strictFinal()) return SqlValue.nullValue(aggregate.result());
-        if (aggregate.finalFn() == null) return state;
+        if (aggregate.finalFn() == null && aggregate.collationFinal() == null) return state;
         SqlValue out;
-        try { out = aggregate.finalFn().finish(state); }
+        try { out = aggregate.collationFinal() == null ? aggregate.finalFn().finish(state) : aggregate.collationFinal().apply(state, input.collation().require()); }
         catch (SqlException failure) { throw failure; }
         catch (RuntimeException failure) { throw new SqlException("38000", "host aggregate " + aggregate.name() + " failed: " + failure.getClass().getSimpleName() + ": " + failure.getMessage()); }
         return checked(out, aggregate.result(), "host aggregate " + aggregate.name() + " returned a value not matching its declared result type " + aggregate.result());

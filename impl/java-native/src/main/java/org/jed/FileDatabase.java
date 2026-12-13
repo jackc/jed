@@ -231,6 +231,17 @@ final class FileDatabase implements AutoCloseable {
     record BackupLease(Engine.Snapshot snapshot, Pager pager, PlaintextRecovery.Selected selected, byte[] keyBlock, AutoCloseable release) implements AutoCloseable {
         public void close() throws IOException { closeLease(release); }
     }
+    synchronized IntegrityCheck.Images integrityImages() {
+        var selected = committer.current(); var meta = selected.meta();
+        return new IntegrityCheck.Images(pager, meta.pageCount(), new PagePointer(meta.root(), meta.rootTag()), selected, null, this);
+    }
+    synchronized int keyBlockMismatch() throws IOException {
+        if (encryption == null || remote != null) return 0;
+        try {
+            var current = KeyBlock.select(pager.readRaw(2), pager.readRaw(3));
+            return java.util.Arrays.equals(current.bytes(), keyBlock.bytes()) ? 0 : current.slot();
+        } catch (SqlException invalid) { return 2; }
+    }
     synchronized BackupLease backupLease() throws IOException {
         var lease = readLease();
         try { return new BackupLease(lease.snapshot(), pager, committer.current(), currentKeyBlock(), lease.release()); }

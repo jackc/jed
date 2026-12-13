@@ -14,9 +14,12 @@ final class OrderedSet {
     final boolean hypothetical;
     final List<ScalarPlan.Expression> keyExpressions;
     final boolean decorated;
-    private OrderedSet(String name, List<ScalarPlan.Expression> direct, List<SqlParser.Order> order, SqlType result, List<ScalarPlan.Expression> keys) {
+    private final HostAggregate host;
+    boolean keepNulls() { return host != null || hypothetical; }
+    private OrderedSet(String name, List<ScalarPlan.Expression> direct, List<SqlParser.Order> order, SqlType result, List<ScalarPlan.Expression> keys, HostAggregate host) {
+        this.host = host;
         this.name = name; this.direct = direct; this.order = order; this.result = result;
-        keyExpressions = List.copyOf(keys); decorated = keys.stream().anyMatch(key -> !CollationDerivation.sortType(key).equals(key.type()));
+        keyExpressions = List.copyOf(keys); decorated = host != null || keys.stream().anyMatch(key -> !CollationDerivation.sortType(key).equals(key.type()));
         hypothetical = !name.equals("mode") && !name.startsWith("percentile_");
     }
     static void validate(SqlParser.Call call) {
@@ -55,7 +58,11 @@ final class OrderedSet {
         if (filter != null && filter.type() != SqlType.BOOLEAN) throw SqlException.typeMismatch("aggregate filter requires boolean");
         SqlType type = hypothetical ? call.name().equals("rank") || call.name().equals("dense_rank") ? SqlType.I64 : SqlType.F64 : keys.getFirst().type();
         if (!hypothetical && !direct.isEmpty() && direct.getFirst().type().kind() == SqlType.Kind.ARRAY) type = SqlType.array(type);
-        OrderedSet specification = new OrderedSet(call.name(), direct, call.order(), type, keys);
+        return fold(call, direct, keys, type, filter, null);
+    }
+    static AggregatePlan.Fold fold(SqlParser.Call call, List<ScalarPlan.Expression> direct, List<ScalarPlan.Expression> keys,
+                                   SqlType type, ScalarPlan.Expression filter, HostAggregate host) {
+        OrderedSet specification = new OrderedSet(call.name(), direct, call.order(), type, keys, host);
         SqlType tuple = SqlType.record(java.util.stream.IntStream.range(0, keys.size()).mapToObj(i -> new SqlType.Field("f" + i, keys.get(i).type())).toList());
         ScalarPlan.Expression operand = keys.size() == 1 ? keys.getFirst() : new ScalarPlan.Expression(tuple, meter -> SqlValue.ofComposite(tuple, keys.stream().map(key -> key.run(meter)).toList()), false);
         return new AggregatePlan.Fold(call.name(), operand, filter, type, false, call.order(), keys, specification);
@@ -74,7 +81,8 @@ final class OrderedSet {
         return types;
     }
     private List<SqlValue> originals(List<SqlValue> row) { return row == null || !decorated ? row : row.subList(order.size(), row.size()); }
-    SqlValue finish(RowSpool.Cursor cursor, long count, CostMeter meter) {
+    SqlValue finish(RowSpool.Cursor cursor, long count, CostMeter meter, boolean bounded) {
+        if (host != null) return finishHost(cursor, meter, bounded);
         List<SqlValue> values = meter.unmetered(() -> direct.stream().map(value -> value.run(meter)).toList());
         if (hypothetical) return rank(cursor, count, values, meter);
         SqlValue fraction = values.isEmpty() ? null : values.getFirst();
@@ -111,6 +119,28 @@ final class OrderedSet {
             else output.add(SqlValue.ofFloat(SqlType.F64, lows[i].asFloat() + ((positions[i] - lower[i]) * (highs[i].asFloat() - lows[i].asFloat()))));
         }
         return result.kind() == SqlType.Kind.ARRAY ? SqlValue.ofArray(result, new SqlArray(fraction.asArray().dims(), fraction.asArray().lowerBounds(), output)) : output.getFirst();
+    }
+    private SqlValue finishHost(RowSpool.Cursor cursor, CostMeter meter, boolean bounded) {
+        long retained = 0;
+        var state = host.initialState() == null ? SqlValue.nullValue(host.stateType()) : host.initialState();
+        boolean[] started = {host.initialState() != null};
+        try {
+            List<SqlValue> row;
+            while ((row = originals(cursor.next())) != null) {
+                if (host.strict() && row.stream().anyMatch(SqlValue::isNull)) continue;
+                if (host.keepsInputs() && !bounded) for (var value : row) {
+                    long bytes = MemoryAccount.value(value); meter.memory().reserve(bytes); retained += bytes;
+                }
+                state = HostAggregates.foldArguments(host, state, started, row, meter);
+            }
+            var values = meter.unmetered(() -> direct.stream().map(value -> value.run(meter)).toList());
+            if (host.orderedFinal() == null) return state;
+            if (host.strictFinal() && (state.isNull() || values.stream().anyMatch(SqlValue::isNull)))
+                return SqlValue.nullValue(result);
+            return HostFunctions.checked(result, host.orderedFinal().step(state, values));
+        } catch (SqlException error) { throw error; }
+        catch (RuntimeException error) { throw new SqlException("38000", "host ordered-set aggregate " + name + " failed"); }
+        finally { meter.memory().release(retained); }
     }
     private SqlValue rank(RowSpool.Cursor cursor, long count, List<SqlValue> hypotheticalRow, CostMeter meter) {
         long before = 0, through = 0, distinct = 0; List<SqlValue> row, previous = null;

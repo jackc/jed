@@ -5,6 +5,13 @@ import java.util.List;
 
 /** DISTINCT ON shares the effective sort keys and keeps only the previous key tuple. */
 final class DistinctOn {
+    /** First row of the requested group under the estimator's uniform run model. */
+    long survivors(StatisticsEstimate stats, long survivors, long requested) {
+        if (requested == 0) return 0;
+        long groups = stats.groups(keys, survivors);
+        if (requested > groups) return Long.MAX_VALUE;
+        return PlanEstimate.add(1, StatisticsEstimate.scale(survivors, requested - 1, groups));
+    }
     private final int prefix;
     private List<SqlValue> previous;
     final List<SqlParser.Order> order;

@@ -92,7 +92,8 @@ final class Indexes {
             }
             if (index.predicate() != null) validateExpression(index.predicate(), resolver);
             if (index.predicate() != null && resolver.resolve(index.predicate(), SqlType.BOOLEAN).type() != SqlType.BOOLEAN) throw SqlException.typeMismatch("index predicate must be boolean");
-            result.add(new Engine.Index(index.name(), keys, index.unique(), index.constraint(), index.predicate(), index.kind(), index.entries(), index.timezoneDependencies(), index.gist(), index.hostDependencies()));
+            result.add(new Engine.Index(index.name(), keys, index.unique(), index.constraint(), index.predicate(), index.kind(),
+                index.entries(), index.timezoneDependencies(), index.gist(), HostDependencies.forIndex(index, table, environment, resolver)));
         }
         return result;
     }

@@ -73,6 +73,11 @@ final class RecursionWalk {
         expression(select.where());
         for (SqlParser.Expr group : select.group()) expression(group);
         expression(select.having());
+        for (SqlParser.Expr distinct : select.distinctOn()) expression(distinct);
+        for (var window : select.windows())
+            if (CteReferences.window(window.spec(), name) != 0) throw error(Context.SUBLINK);
+        for (SqlParser.Order order : select.order()) expression(order.expression());
+        expression(select.limit()); expression(select.offset());
     }
 
     private void from(SqlParser.From from, Context context, SqlParser.Select owner) {

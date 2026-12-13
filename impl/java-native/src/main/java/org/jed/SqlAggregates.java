@@ -20,6 +20,8 @@ final class SqlAggregates {
     }
     static boolean named(String name) {
         var env = HostTypes.CURRENT.get();
+        if (env != null && env.hosts().ordered.stream().anyMatch(a -> a.name().equals(name))) return true;
+        if (env != null && env.hosts().polymorphicAggregates.containsKey(name)) return true;
         if (env != null) for (var a : env.hosts().kernelAggregates) if (a.name().equals(name)) return true;
         var meter = CURRENT.get();
         if (meter != null) for (var d : meter.routines) if (d instanceof Aggregate a && a.name().equals(name)) return true;
@@ -57,7 +59,10 @@ final class SqlAggregates {
         var resolver = env.resolver();
         List<String> args = target.arguments().stream().map(t -> type(t, resolver)).toList();
         String key = RoutineCatalog.signature(name, args);
-        if (definitions(snapshot).anyMatch(a -> a.key().equals(key))) throw duplicate(key);
+        if (definitions(snapshot).anyMatch(a -> a.key().equals(key)
+                || a.name().equals(name) && (a.direct() >= 0) != (target.direct() >= 0))) throw duplicate(key);
+        if (target.direct() < 0 && (OrderedSet.NAMES.contains(name) || HostOrderedSet.named(name, env.meter()))
+                || target.direct() >= 0 && !HostAggregates.named(name).isEmpty()) throw duplicate(name);
         var options = command.options();
         Aggregate agg;
         if (options.containsKey("kernel")) {
@@ -68,6 +73,12 @@ final class SqlAggregates {
             String state = type(command.types().get("stype"), resolver);
             boolean moving = options.containsKey("msfunc") || options.containsKey("minvfunc") || options.containsKey("mstype")
                 || options.containsKey("mfinalfunc") || options.containsKey("minitcond");
+            if (moving && target.direct() >= 0) throw new SqlException("0A000", "moving ordered-set aggregate");
+            if (options.containsKey("hypothetical")) {
+                int split = target.direct(), n = args.size() - split;
+                if (split < n || !args.subList(split - n, split).equals(args.subList(split, args.size())))
+                    throw invalid("hypothetical direct arguments must match aggregated arguments");
+            }
             if (moving && (!options.containsKey("msfunc") || !options.containsKey("minvfunc") || !options.containsKey("mstype") || target.direct() >= 0))
                 throw invalid("incomplete moving aggregate");
             int flags = (options.containsKey("initcond") ? 1 : 0) | (moving ? 2 : 0) | (options.containsKey("minitcond") ? 4 : 0)
@@ -94,7 +105,7 @@ final class SqlAggregates {
         return snapshot.withRoutines(routines);
     }
 
-    private record Callback(SqlType result, boolean strict, Function<List<SqlValue>,SqlValue> eval) {}
+    private record Callback(SqlType result, boolean strict, boolean keepsInputs, Function<List<SqlValue>,SqlValue> eval) {}
     private static Callback callback(String name, List<SqlType> args, ScalarPlan.Resolver resolver) {
         var meter = resolver.meter();
         List<ScalarPlan.Expression> inputs = new ArrayList<>();
@@ -104,13 +115,13 @@ final class SqlAggregates {
         }
         HostFunction host = meter.environment().exactFunction(name, args);
         ScalarPlan.Expression call;
-        boolean strict;
+        boolean strict, keepsInputs = false;
         if (host != null) {
             strict = host.strict();
             call = new ScalarPlan.Expression(host.result(), new HostFunctions.Call(host, inputs));
         } else if (meter.environment().hosts().kernels.containsKey(name)) {
             var kernel = meter.environment().hosts().kernels.get(name);
-            strict = kernel.strict();
+            strict = kernel.strict(); keepsInputs = kernel.keepsInputs();
             call = kernel.bind(inputs, args.getFirst());
         } else {
             var fn = SqlFunctions.definitions(resolver.environment().readRoot).filter(f -> f.name().equals(name) && f.returns() == 0
@@ -122,35 +133,51 @@ final class SqlAggregates {
             var callback = meter.environment().hosts().kernels.get(fn.kernel());
             SqlType result = SqlFunctions.type(fn.result(), resolver);
             if (result == SqlType.UNKNOWN) result = fn.result().endsWith("array") ? args.getFirst() : args.getFirst().element();
+            keepsInputs = callback != null ? callback.keepsInputs() : kernel != null && kernel.keepsInputs();
             strict = callback != null ? callback.strict() : kernel == null || kernel.strict();
             if (callback != null) call = callback.bind(inputs, result);
             else if (kernel == null || !kernel.available()) throw new SqlException("XX002", "unavailable kernel " + fn.kernel());
             else call = EngineKernel.bind(kernel, inputs, result);
         }
-        return new Callback(call.type(), strict, values -> {
+        return new Callback(call.type(), strict, keepsInputs, values -> {
             frame.values = values;
             try { return call.run(meter); } finally { frame.values = List.of(); }
         });
     }
-    private static HostAggregate callbacks(Aggregate a, ScalarPlan.Resolver resolver, SqlType element) {
+    static HostAggregate callbacks(Aggregate a, ScalarPlan.Resolver resolver, SqlType element) {
         var args = a.args().stream().map(s -> PSEUDO.contains(s) ? element : SqlFunctions.type(s, resolver)).toList();
         SqlType state = PSEUDO.contains(a.state()) ? a.state().endsWith("array") ? SqlType.array(element) : element : SqlFunctions.type(a.state(), resolver);
-        var stepArgs = new ArrayList<SqlType>(); stepArgs.add(state); stepArgs.addAll(args);
+        int split = Math.max(a.direct(), 0);
+        var parameters = args.subList(split, args.size());
+        var stepArgs = new ArrayList<SqlType>(); stepArgs.add(state); stepArgs.addAll(parameters);
         Callback step = callback(a.step(), stepArgs, resolver);
         if (!step.result().equals(state)) throw new SqlException("42804", "aggregate transition type mismatch");
-        Callback finish = a.finish().isEmpty() ? null : callback(a.finish(), List.of(state), resolver);
-        var aggregate = HostAggregate.of(a.name(), args, state, finish == null ? state : finish.result(), (value, operands) -> {
+        boolean extra = (a.flags() & 64) != 0;
+        var finalArgs = new ArrayList<SqlType>(); finalArgs.add(state);
+        finalArgs.addAll(extra ? args : args.subList(0, split));
+        Callback finish = a.finish().isEmpty() ? null : callback(a.finish(), finalArgs, resolver);
+        if (extra && finish != null && finish.strict()) throw invalid("FINALFUNC_EXTRA cannot use a strict final function");
+        var aggregate = HostAggregate.of(a.name(), parameters, state, finish == null ? state : finish.result(), (value, operands) -> {
             var values = new ArrayList<SqlValue>(); values.add(value); values.addAll(operands);
             return step.eval().apply(values);
-        }).cost(0).strict(step.strict()).strictFinal(finish == null || finish.strict());
+        }).cost(0).keepsInputs(step.keepsInputs()).strict(step.strict()).strictFinal(finish == null || finish.strict());
         if (a.initial() != null) {
             var initial = SqlCasts.literal(a.initial(), state.erased(), resolver.meter());
             var plan = DomainChecks.plan(state, resolver.environment());
             if (plan != null) plan.apply(initial, resolver.meter());
             aggregate.initial(initial);
         }
-        else if (step.strict() && (args.isEmpty() || !args.getFirst().equals(state))) throw invalid("must not omit initial value");
-        if (finish != null) aggregate.finalFunction(value -> finish.eval().apply(List.of(value)));
+        else if (step.strict() && (parameters.isEmpty() || !args.getFirst().equals(state) || !parameters.getFirst().equals(state)))
+            throw invalid("must not omit initial value");
+        if (finish != null) {
+            HostAggregate.Step finalCall = (value, direct) -> {
+                var values = new ArrayList<SqlValue>(); values.add(value); values.addAll(direct);
+                if (extra) for (var type : parameters) values.add(SqlValue.nullValue(type));
+                return finish.eval().apply(values);
+            };
+            if (a.direct() >= 0) aggregate.orderedFinal(finalCall);
+            else aggregate.finalFunction(value -> finalCall.step(value, List.of()));
+        }
         if (a.combine() != null && !callback(a.combine(), List.of(state, state), resolver).result().equals(state))
             throw new SqlException("42804", "combine result mismatch");
         if (a.movingStep() != null) {
@@ -174,6 +201,12 @@ final class SqlAggregates {
     static Selection bind(SqlParser.Call call, ScalarPlan.Resolver input) {
         var meter = input.meter();
         if (meter == null) return null;
+        var binder = meter.environment().hosts().polymorphicAggregates.get(call.name());
+        if (binder != null && call.args().size() == 1 && !call.star()) {
+            var arg = input.resolve(call.args().getFirst(), null).type();
+            var host = binder.apply(arg == SqlType.UNKNOWN ? SqlType.TEXT : arg);
+            return new Selection(null, host);
+        }
         var candidates = new ArrayList<>(meter.environment().hosts().kernelAggregates);
         for (var definition : meter.routines) if (definition instanceof Aggregate a) candidates.add(a);
         Aggregate selected = null; int best = Integer.MAX_VALUE; boolean tie = false;
@@ -255,11 +288,14 @@ final class SqlAggregates {
     static Stream<List<SqlValue>> rows(Engine.Snapshot snapshot) {
         return definitions(snapshot).sorted(Comparator.comparing(Aggregate::key, SqlText::compare)).map(a -> {
             String args = a.args().isEmpty() ? "*" : String.join(", ", a.args());
+            if (a.direct() >= 0) args = (a.direct() == 0 ? "" : String.join(", ", a.args().subList(0, a.direct())) + " ")
+                    + "ORDER BY " + String.join(", ", a.args().subList(a.direct(), a.args().size()));
             var options = new ArrayList<String>();
             if (a.kernel() != null) options.add("KERNEL = " + TextQuotes.literal(a.kernel()));
             else {
                 options.add("SFUNC = " + TextQuotes.identifier(a.step())); options.add("STYPE = " + a.state());
                 if (!a.finish().isEmpty()) options.add("FINALFUNC = " + TextQuotes.identifier(a.finish()));
+                if ((a.flags() & 64) != 0) options.add("FINALFUNC_EXTRA");
                 if (a.initial() != null) options.add("INITCOND = " + TextQuotes.literal(a.initial()));
                 if (a.movingStep() != null) {
                     options.add("MSFUNC = " + TextQuotes.identifier(a.movingStep()));
@@ -268,6 +304,7 @@ final class SqlAggregates {
                     if (!a.movingFinish().isEmpty()) options.add("MFINALFUNC = " + TextQuotes.identifier(a.movingFinish()));
                     if (a.movingInitial() != null) options.add("MINITCOND = " + TextQuotes.literal(a.movingInitial()));
                 }
+                if ((a.flags() & 32) != 0) options.add("HYPOTHETICAL");
                 if (a.combine() != null) options.add("COMBINEFUNC = " + TextQuotes.identifier(a.combine()));
             }
             String sql = "CREATE AGGREGATE " + TextQuotes.identifier(a.name()) + "(" + args + ") (" + String.join(", ", options) + ")";

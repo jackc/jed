@@ -15,6 +15,8 @@ final class FilteredRelation implements RelationPlan {
     FilteredRelation(RelationPlan source, QueryEnvironment environment) {
         this.source = source; this.environment = environment; resolver = environment.resolver(source.bindings(), frame);
     }
+    boolean streamsHostSet() { return source instanceof HostSetPlan; }
+    HostSetPlan streamedSet() { return predicate == null && source instanceof HostSetPlan set ? set : null; }
     public List<ScalarPlan.Binding> bindings() { return source.bindings(); }
     public List<String> names() { return source.names(); }
     public List<SqlType> types() { return source.types(); }

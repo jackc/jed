@@ -140,6 +140,13 @@ final class StatisticsEstimate {
         Fact booleanFact = fact(expression);
         if (booleanFact != null && booleanFact.definition.type().equals(SqlType.BOOLEAN)) return scale(n, equality(booleanFact, SqlValue.ofBoolean(true)), population);
         Long gin = GinEstimate.logical(table, names, alias, expression, constants, meter);
+        if (expression instanceof SqlParser.Binary binary && constants != null && HostCasts.registry(constants) != null
+                && List.of("~", "~*", "!~", "!~*").contains(binary.op())) {
+            try {
+                var resolved = constants.resolve(binary, null);
+                if (resolved.eval() instanceof HostFunctions.Call) return PlanEstimate.scale(n, EstimatorFacts.OPAQUE);
+            } catch (SqlException ignored) { /* Unknown local bindings fall back to the ordinary estimate. */ }
+        }
         return gin == null ? PlanEstimate.rows(expression, n, unique) : scale(n, gin, population);
     }
     /**

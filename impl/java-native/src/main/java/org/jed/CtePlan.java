@@ -39,7 +39,7 @@ final class CtePlan implements AutoCloseable {
     PlanNode definition(String name, boolean verbose) {
         PlanNode body = metadata.explain(verbose);
         boolean inlined = !materialized;
-        return new PlanNode("CTE " + name, inlined ? "inlined" : "materialized", body.rows(), inlined ? 0 : body.cost(), inlined && inlineBody != null && referenced ? List.of() : List.of(body), "deferred");
+        return new PlanNode("CTE " + name, inlined ? "inlined" : metadata instanceof RecursivePlan ? "materialized; recursive" : "materialized", body.rows(), inlined ? 0 : body.cost(), inlined && inlineBody != null && referenced ? List.of() : List.of(body), "deferred");
     }
     void requireAnalyze() { if (materialized && referenced) metadata.requireAnalyze(); }
     PlanNode actualDefinition(String name, boolean verbose) {

@@ -160,7 +160,7 @@ final class KeyIntervals {
         return canonical(result);
     }
     private List<Interval> pointValue(SqlValue value) { return pointValue(value, false); }
-    /** {@code arrayForm}: the float pair is an array-only promotion (cost.md §3 "OR / IN-list"). */
+    /** {@code arrayForm}: the float pair is an array or folded-membership promotion (cost.md §3 "OR / IN-list"). */
     private List<Interval> pointValue(SqlValue value, boolean arrayForm) {
         if (value.isNull()) return List.of();
         if (arrayForm && value.type().isFloat() && type.isFloat() && value.type().kind() != type.kind()) {
@@ -186,7 +186,7 @@ final class KeyIntervals {
             List<SqlValue> row;
             while ((row = cursor.next()) != null) {
                 SqlValue value = row.getFirst();
-                List<Interval> points = pointValue(value); if (points == null) return null; result.addAll(points);
+                List<Interval> points = pointValue(value, true); if (points == null) return null; result.addAll(points);
             }
         }
         return canonical(result);

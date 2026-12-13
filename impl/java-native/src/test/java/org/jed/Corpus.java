@@ -213,6 +213,7 @@ final class Corpus {
         for (String name : names) switch (name) {
             case "inet" -> org.jed.hostext.Inet.register(builder);
             case "layouts" -> org.jed.hostext.Layouts.register(builder);
+            case "tiers" -> org.jed.hostext.Tiers.register(builder);
             default -> fail("unknown extension " + name);
         }
         return builder.build();

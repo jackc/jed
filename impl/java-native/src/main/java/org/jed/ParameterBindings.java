@@ -39,6 +39,7 @@ final class ParameterBindings {
     static SqlValue value(SqlValue value, SqlType target, CostMeter meter) {
         // An array typmod is an assignment coercion at the slot, not a parameter conversion (array.md §13).
         if (target.kind() == SqlType.Kind.ARRAY) target = SqlType.array(Engine.unmodified(target.element()));
+        if (target.isHost()) target = target.hostBase();
         if (value.isNull()) return SqlValue.nullValue(target);
         if (value.type().kind() == SqlType.Kind.TEXT && target.kind() == SqlType.Kind.RANGE) return SqlCasts.literal(value.asText(), target, meter);
         SqlType source = value.type();
@@ -215,6 +216,17 @@ final class ParameterBindings {
                 if (binary.right() instanceof SqlParser.Parameter) expr(binary.right(), scope, SqlType.TEXT);
                 return SqlType.TEXT;
             }
+            if (binary.left() instanceof SqlParser.Parameter && binary.right() instanceof SqlParser.Parameter && SqlParser.genericOperator(binary.op())) {
+                var registry = meter.environment().hosts();
+                var ops = registry.operators.stream().filter(o -> o.symbol().equals(binary.op())).toList();
+                int rank = ops.stream().mapToInt(registry::rank).min().orElse(Integer.MAX_VALUE);
+                var first = ops.stream().filter(o -> registry.rank(o) == rank).toList();
+                if (first.size() == 1) {
+                    var op = first.getFirst();
+                    expr(binary.left(), scope, op.left()); expr(binary.right(), scope, op.right());
+                    return op.function().result();
+                }
+            }
             if (a == SqlType.UNKNOWN && b == SqlType.UNKNOWN || binary.left() instanceof SqlParser.Parameter && binary.right() instanceof SqlParser.Parameter) a = b = SqlType.I64;
             if (binary.left() instanceof SqlParser.Parameter) a = expr(binary.left(), scope, b == SqlType.UNKNOWN ? a : b);
             if (binary.right() instanceof SqlParser.Parameter) b = expr(binary.right(), scope, a == SqlType.UNKNOWN ? b : a);
@@ -278,6 +290,9 @@ final class ParameterBindings {
             if (hints == null) hints = ScalarFunctions.parameterHints(call.name(), probes, origins);
             if (hints == null && origins.contains("unknown")) {
                 var hosts = meter.environment().functions().stream().filter(function -> function.name().equals(call.name()) && function.arguments().size() == arguments.size()).toList();
+                var registry = meter.environment().hosts();
+                int rank = hosts.stream().mapToInt(registry::rank).min().orElse(Integer.MAX_VALUE);
+                hosts = hosts.stream().filter(fn -> registry.rank(fn) == rank).toList();
                 if (hosts.size() == 1) hints = hosts.getFirst().arguments();
                 else if (hosts.size() > 1) throw new SqlException("42725", "host function parameter is ambiguous: " + call.name());
             }

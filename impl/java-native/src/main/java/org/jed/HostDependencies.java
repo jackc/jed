@@ -73,7 +73,7 @@ final class HostDependencies {
             SqlType from = resolver.resolve(cast.value(), null).type(), to = resolver.declaredType(cast.target());
             if (from.kind() == SqlType.Kind.ARRAY && to.kind() == SqlType.Kind.ARRAY) { from = from.element(); to = to.element(); }
             var selected = HostCasts.find(registry, from, to, HostRegistry.CastContext.EXPLICIT);
-            if (selected == null) return;
+            if (selected == null || selected.function().kernel() instanceof EngineKernel && selected.function().componentId() == null) return;
             function = selected.function(); role = "::";
         } else {
             ScalarPlan.Expression resolved;
@@ -85,6 +85,12 @@ final class HostDependencies {
                 role = unary.op();
             } else if (expression instanceof SqlParser.Call call) {
                 resolved = HostFunctions.resolve(call, resolver);
+                if (resolved != null && resolved.eval() instanceof HostSignature.Call sig) {
+                    var dependency = sig.signature().dependency(sig.registry());
+                    if (dependency.componentId() == null || dependency.componentId().isEmpty())
+                        throw new SqlException("42P17", "persisted host function must declare a component identity");
+                    add(dependencies, dependency); return;
+                }
                 if (resolved == null) {
                     resolved = SqlFunctions.resolve(call, resolver);
                     if (resolved != null && resolved.eval() instanceof SqlFunctions.Call sql) {
@@ -136,10 +142,29 @@ final class HostDependencies {
         if (index.kind() == 1 && !dependencies.isEmpty()) throw new SqlException("42P17", "index method cannot persist host dependencies");
         return List.copyOf(dependencies);
     }
+    // Overloads compare type names. A persisted signature also pins the concrete
+    // positions' directory identities, including types used by no column.
+    private static boolean available(SqlType type, Environment environment) {
+        if (!type.isHost()) return true;
+        HostType current = environment.hostType(type.name());
+        return current != null && TypeDirectory.hostIdentity(current).equals(TypeDirectory.hostIdentity(type.hostType()));
+    }
+    static boolean available(Dependency dep, Environment environment) {
+        for (int i = 0; i < dep.arguments().size(); i++)
+            if (dep.spellings().get(i).isEmpty() && !available(dep.arguments().get(i), environment)) return false;
+        return !dep.spellings().getLast().isEmpty() || available(dep.result(), environment);
+    }
+    private static boolean generic(Dependency dep, Environment env) {
+        var registry = env.hosts();
+        return registry.signatures.getOrDefault(dep.name(), List.of()).stream()
+            .anyMatch(s -> dep.equals(s.dependency(registry)));
+    }
     static boolean matches(List<Dependency> dependencies, CostMeter meter) {
         Environment environment = meter.environment();
         for (Dependency dependency : dependencies) {
             if (dependency.origin() == 1 && SqlFunctions.current(dependency, meter)) continue;
+            if (!available(dependency, environment)) return false;
+            if (generic(dependency, environment)) continue;
             if (!dependency.concrete()) return false;
             HostFunction current = environment.exactFunction(dependency.name(), dependency.arguments());
             if (current == null || !same(dependency, current, meter.routineRegistry == null ? environment.hosts() : meter.routineRegistry)) return false;
@@ -150,6 +175,8 @@ final class HostDependencies {
         Environment environment = meter.environment();
         for (Dependency dependency : dependencies) {
             if (dependency.origin() == 1 && SqlFunctions.current(dependency, meter)) continue;
+            if (!available(dependency, environment)) throw new SqlException("XX002", "persisted signature type changed: " + dependency.name());
+            if (generic(dependency, environment)) continue;
             if (!dependency.concrete()) throw new SqlException("XX002", "persisted routine is unavailable: " + dependency.name());
             HostFunction current = environment.exactFunction(dependency.name(), dependency.arguments());
             if (current == null) throw new SqlException("42883", "missing host function: " + dependency.name());

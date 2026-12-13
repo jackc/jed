@@ -6,7 +6,7 @@ final class CteReferences {
     static int count(SqlParser.Statement statement, String name) {
         if (statement instanceof SqlParser.Select s) return s.from().stream().mapToInt(f -> from(f, name)).sum()
             + s.items().stream().mapToInt(i -> expr(i.expression(), name)).sum() + expr(s.where(), name) + expr(s.having(), name)
-            + s.group().stream().mapToInt(e -> expr(e, name)).sum() + s.order().stream().mapToInt(o -> expr(o.expression(), name)).sum() + expr(s.limit(), name) + expr(s.offset(), name) + s.windows().stream().mapToInt(w -> window(w.spec(), name)).sum();
+            + s.distinctOn().stream().mapToInt(e -> expr(e, name)).sum() + s.group().stream().mapToInt(e -> expr(e, name)).sum() + s.order().stream().mapToInt(o -> expr(o.expression(), name)).sum() + expr(s.limit(), name) + expr(s.offset(), name) + s.windows().stream().mapToInt(w -> window(w.spec(), name)).sum();
         if (statement instanceof SqlParser.Values v) return v.rows().stream().flatMap(java.util.Collection::stream).mapToInt(e -> expr(e, name)).sum()
             + v.order().stream().mapToInt(o -> expr(o.expression(), name)).sum() + expr(v.limit(), name) + expr(v.offset(), name);
         if (statement instanceof SqlParser.SetOperation s) return count(s.left(), name) + count(s.right(), name);
@@ -37,7 +37,7 @@ final class CteReferences {
         return (column.onEmpty() == null ? 0 : expr(column.onEmpty().value(), name)) + (column.onError() == null ? 0 : expr(column.onError().value(), name))
             + column.children().stream().mapToInt(child -> jsonColumn(child, name)).sum();
     }
-    private static int window(SqlParser.WindowSpec spec, String name) {
+    static int window(SqlParser.WindowSpec spec, String name) {
         if (spec == null) return 0;
         return spec.partition().stream().mapToInt(e -> expr(e, name)).sum() + spec.order().stream().mapToInt(o -> expr(o.expression(), name)).sum()
             + (spec.frame() == null ? 0 : expr(spec.frame().start().offset(), name) + expr(spec.frame().end().offset(), name));

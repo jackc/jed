@@ -83,8 +83,8 @@ final class SqlBindings {
             if (t.left() == null ? !SqlParser.prefixOperator(symbol) && !symbol.equals("-")
                     : !SqlParser.genericOperator(symbol) && !FunctionCatalog.OVERLOADABLE_OPERATORS.contains(symbol)) throw unsupported();
             String lhs = spelling(t.left(), resolver), rhs = spelling(t.right(), resolver);
-            var left = t.left() == null ? null : resolver.declaredType(t.left());
-            var right = resolver.declaredType(t.right());
+            var left = t.left() == null ? null : SqlFunctions.type(lhs, resolver);
+            var right = SqlFunctions.type(rhs, resolver);
             if (exists(registry, symbol, left, right)) throw duplicate(symbol);
             var fn = lookup(create.function(), left == null ? List.of(right) : List.of(left, right), resolver);
             int restrict = RESTRICT.indexOf(create.restrict());
@@ -116,6 +116,7 @@ final class SqlBindings {
             HostFunction host;
             try { host = lookup(f.name(), args, resolver); }
             catch (SqlException e) {
+                if (SqlFunctions.definitions(snapshot).anyMatch(h -> h.name().equals(f.name()) && h.returns() != 0)) throw invalidCast();
                 if (f.parameters() == null && (resolver.hostFunctions().stream().anyMatch(h -> h.name().equals(f.name()))
                         || SqlFunctions.definitions(snapshot).anyMatch(h -> h.name().equals(f.name())))) throw invalidCast();
                 throw e;

@@ -60,6 +60,7 @@ public final class OverflowChain {
         private boolean closed;
         private byte[] tag;
         private Cursor(Pager pager, long first, long length, long highWater, byte[] tag) { this.pager = pager; next = first; remaining = length; this.highWater = highWater; this.tag = tag == null ? null : tag.clone(); }
+        public long nextPage() { return next; }
         public long lastPage() { return lastPage; }
         public ByteBuffer next() throws IOException {
             if (closed || remaining == 0) return null;
