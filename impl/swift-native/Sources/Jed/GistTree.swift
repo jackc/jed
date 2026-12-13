@@ -16,6 +16,21 @@ internal struct GistEntry: Sendable {
 /// Every node is immutable after construction. Cached union and minimum row key
 /// make sibling ordering independent of allocation and avoid recursive sort work.
 internal final class GistNode: Sendable {
+    /// A clean child holds only its original page and its parent slot's
+    /// bound. Loading it never changes this node or a pinned reader.
+    let reference: GistPageSource?
+    let predecessor: GistPageSource?
+    init(reference: GistPageSource, bound: [GistBound] = []) {
+        self.reference = reference; self.bound = bound; predecessor = nil
+        entries = []; children = []; height = 0; nodeCount = 0; recordCount = 0; minimumStorageKey = []
+    }
+    /// Page load leaves the covering bound exactly as its parent stored
+    /// it. A read or image copy must not invoke the host union routine.
+    init(loaded entries: [GistEntry], children: [GistNode], bound: [GistBound], source: GistPageSource) {
+        reference = nil; predecessor = source
+        self.bound = bound; self.entries = entries; self.children = children
+        minimumStorageKey = []; height = 0; nodeCount = 1; recordCount = entries.count
+    }
     let entries: [GistEntry]
     let children: [GistNode]
     let bound: [GistBound]
@@ -26,7 +41,8 @@ internal final class GistNode: Sendable {
     var isLeaf: Bool { children.isEmpty }
     var entryCount: Int { isLeaf ? entries.count : children.count }
 
-    init(entries: [GistEntry], opclasses: [GistOpclass]) throws {
+    init(entries: [GistEntry], opclasses: [GistOpclass], predecessor: GistPageSource? = nil) throws {
+        reference = nil; self.predecessor = predecessor
         guard let first = entries.first else { throw JedError.corruption("empty GiST leaf") }
         self.entries = entries; children = []; height = 1; nodeCount = 1; recordCount = entries.count
         var union = first.bound, minimum = first.storageKey
@@ -39,6 +55,7 @@ internal final class GistNode: Sendable {
     /// A stored node kept as read: its children's bounds are the page's
     /// (an unavailable own-GiST type, host-types.md §9).
     init(children: [GistNode], bounds: [[GistBound]]) throws {
+        reference = nil; predecessor = nil
         guard let first = children.first, children.count == bounds.count, children.allSatisfy({ $0.height == first.height }) else {
             throw JedError.corruption("empty or unbalanced GiST interior")
         }
@@ -50,11 +67,13 @@ internal final class GistNode: Sendable {
         minimumStorageKey = self.children.map(\.minimumStorageKey).min { $0.lexicographicallyPrecedes($1) }!
     }
     private init(copying node: GistNode, bound: [GistBound]) {
+        reference = node.reference; predecessor = node.predecessor
         entries = node.entries; children = node.children; height = node.height; nodeCount = node.nodeCount
         recordCount = node.recordCount; minimumStorageKey = node.minimumStorageKey; self.bound = bound
     }
-    init(children: [GistNode], opclasses: [GistOpclass]) throws {
-        guard let first = children.first, children.allSatisfy({ $0.height == first.height }) else {
+    init(children: [GistNode], opclasses: [GistOpclass], predecessor: GistPageSource? = nil) throws {
+        reference = nil; self.predecessor = predecessor
+        guard let first = children.first else {
             throw JedError.corruption("empty or unbalanced GiST interior")
         }
         entries = []; self.children = children; height = first.height + 1
@@ -97,8 +116,8 @@ internal struct GistTree: Sendable {
         return order == 0 ? a.minimumStorageKey.lexicographicallyPrecedes(b.minimumStorageKey) : order < 0
     }
 
-    /// Canonical whole-tree rebuild is the supported GiST storage contract.
-    /// The caller supplies the final statement's leaf set, after all mutations.
+    /// CREATE, REINDEX, and an index empty at statement start bulk build
+    /// in bound order. A nonempty tree instead edits paths in DML order.
     static func build(opclasses: [GistOpclass], leafKeys: [[UInt8]]) throws -> GistTree {
         try build(opclasses: opclasses, entries: leafKeys.map { try GistEntry.decode($0, opclasses: opclasses) })
     }
@@ -170,7 +189,7 @@ internal struct GistTree: Sendable {
             switch (opclasses[index].isRange, queries[index], strategies[index]) {
             case (true, .range(let range), .contains): unconstrained[index] = range.isEmpty
             case (true, .range(let range), .overlaps): impossible = impossible || range.isEmpty
-            case (false, .host, .host): break
+            case (false, .host, .host), (false, .test, .host): break
             case (false, .scalar(let key), .equal):
                 _ = try opclasses[index].matches(.scalar(min: key, max: key), query: queries[index], strategy: .equal, leaf: true)
             default: throw JedError("0A000", "GiST strategy does not match its operator class")
@@ -190,10 +209,16 @@ internal struct GistTree: Sendable {
             }
             return true
         }
-        if let source { return try source.search(ops: opclasses, meter: meter, matches: matches) }
-        guard let root else { return GistSearchResult(storageKeys: [], nodesVisited: 1, interiorsVisited: 0, requiresFullScan: false) }
-        func visit(_ node: GistNode) throws {
+        let visitSet = GistVisit(meter: meter)
+        defer { visitSet.release() }
+        guard let root = start else {
+            try visitSet.enter()
+            return GistSearchResult(storageKeys: [], nodesVisited: 1, interiorsVisited: 0, requiresFullScan: false)
+        }
+        func visit(_ target: GistNode, depth: Int) throws {
             try meter?.pollStep()
+            try visitSet.enter()
+            let node = try visitSet.load(target, ops: opclasses, depth: depth)
             nodes += 1
             if node.isLeaf {
                 for entry in node.entries {
@@ -204,14 +229,15 @@ internal struct GistTree: Sendable {
                 interiors += 1
                 for child in node.children {
                     try meter?.pollStep()
-                    if try matches(child.bound, leaf: false) { try visit(child) }
+                    if try matches(child.bound, leaf: false) { try visit(child, depth: depth + 1) }
                 }
             }
         }
-        try visit(root)
+        try visit(root, depth: 1)
         // The executor point-fetches in primary/storage-key order. Sorting is
         // independent of physical page identifiers and does not alter visit cost.
         keys.sort { $0.lexicographicallyPrecedes($1) }
+        for i in keys.indices where i > 0 && keys[i] == keys[i - 1] { throw JedError.corruption("duplicate GiST storage key") }
         return GistSearchResult(storageKeys: keys, nodesVisited: nodes, interiorsVisited: interiors, requiresFullScan: false)
     }
 }

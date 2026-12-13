@@ -78,6 +78,8 @@ internal enum ResolutionDiagnostics {
                 position = syntax.position
                 hint = error.code == "42725" ? ErrorHints.ambiguousFunction : ErrorHints.function
             }
+        case .binary where error.code == "42725", .unary where error.code == "42725":
+            position = syntax.position; hint = ErrorHints.ambiguousOperator
         case .binary(let op, let left, let right) where operatorError && op != "and" && op != "or":
             position = syntax.position
             hint = op == "at time zone" ? ErrorHints.function

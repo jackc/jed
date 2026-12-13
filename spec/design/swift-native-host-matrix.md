@@ -2,16 +2,23 @@
 
 ## Authorized refresh (2026-12-12)
 
-The pinned target is `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8` (v91).
-See [verification](../../impl/swift-native/VERIFICATION.md) for measured coverage.
-Host registration now covers prefix operators and symbolic infix predicates.
-The layouts extension uses Swift carrier values for float32, float64, decimal,
-interval and jsonb and validates stored time values. The new
+The v91 target is `d2ba131fb81233097f52e990f197be703a02fb75`. The
+[verification log](../../impl/swift-native/VERIFICATION.md) records the Linux
+host, SQL, process, simulation and file checks for this revision.
+
+Host registration includes polymorphic signatures and named arguments,
+scalar contexts, volatile and strict functions, engine kernels, ordered and
+moving aggregates, window functions and set-returning kernels. The layouts
+extension covers float32, float64, decimal, interval and jsonb. The
 `SQLHostValue.Payload.scalar` case carries a `SQLValue`, so the payload enum
-no longer derives `Equatable`. The `engineKernel` form of `HostFunction` binds
-concrete integer arithmetic, selected text operations and float absolute value.
-The broader host kernel, aggregate, window, set-returning and index API
-additions remain incomplete.
+no longer derives `Equatable`.
+
+The index APIs cover host GIN extraction, GiST expression keys, exclusions,
+nearest-neighbor search and named operator classes. Reopening a stored
+expression checks the underlying host type and the recorded signature and
+roles. A process that acquires a newer snapshot sees the routines from that
+snapshot. The opt-in runners check both directions of page service and file
+interchange with Rust, Go and TypeScript.
 
 ### Earlier refresh (2026-12-08)
 

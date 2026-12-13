@@ -311,7 +311,11 @@ extension CatalogDDL {
                     guard let syntax = table.columns[ordinal].generated?.parsed else { throw JedError("XX003", "stored generation expression cannot be parsed") }
                     let coercion = try resolver(snapshot: snapshot, settings: settings, context: context, table: table)
                     coercion.expandsVirtual = false
-                    do { _ = try AssignmentValues.resolve(syntax, to: newType, resolver: coercion) }
+                    do {
+                        _ = try StoredExpressionDependencies.bound(table.columns[ordinal].generated?.hosts) {
+                            try AssignmentValues.resolve(syntax, to: newType, resolver: coercion)
+                        }
+                    }
                     catch let error as JedError where error.code == "42804" {
                         throw JedError("42804", "generation expression for column \"\(name)\" cannot be cast automatically to type \(newType.type.name)")
                     }
@@ -339,7 +343,14 @@ extension CatalogDDL {
                 throw JedError("0A000", "cannot alter type of a column used by a view")
             }
         }
-        if !changedTypes.isEmpty { try AlterColumnType.validateEndState(table: table, changed: changedTypes, image: image, snapshot: snapshot) }
+        if !changedTypes.isEmpty {
+            try AlterColumnType.refreshGistClasses(table: &table, original: original, changed: changedTypes,
+                                                   snapshot: snapshot, environment: settings.environment)
+            try AlterColumnType.validateEndState(table: table, changed: changedTypes, image: image, snapshot: snapshot)
+            try AlterColumnType.readmitExpressions(table: &table, changed: changedViewColumns,
+                                                  snapshot: snapshot, settings: settings, context: context)
+            image.tables[position] = table
+        }
         let rekey = table.primaryKey.count != original.primaryKey.count || table.primaryKey.enumerated().contains { position, ordinal in
             guard case .original(let old) = sources[ordinal] else { return true }
             return old != original.primaryKey[position] || changedTypes.contains(ordinal)
@@ -362,6 +373,10 @@ extension CatalogDDL {
         context.sequences?.synchronizeDefinitions(from: image, domain: settings.targetDomain)
         var actionSnapshot = snapshot
         try actionSnapshot.updateCatalog(image, schemaChanged: false)
+        // Routine signatures constrain the final row type. Reject a shape
+        // change before reading or materializing any rows for the rewrite.
+        try DefinitionDDL.checkTypeChange(.alterTable(definition), before: snapshot, after: &actionSnapshot,
+                                           settings: settings)
         let rewritten: (rows: [AlterRowRewrite.Row], nextID: Int64)?
         if rewriting {
             rewritten = try AlterRowRewrite.materialize(table: table, steps: steps, original: originalStore, originalPrimaryKey: original.primaryKey,

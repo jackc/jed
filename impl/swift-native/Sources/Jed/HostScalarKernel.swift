@@ -39,6 +39,7 @@ public struct HostScalarKernel: Sendable {
     public let strict: Bool
     public let leakproof: Bool
     public let evaluate: Evaluate
+    public var keepsInputs = false
 
     public init(name: String, version: UInt32 = 0, arguments: [Slot], result: String,
                 volatility: HostFunction.Volatility = .immutable, cost: Int64 = 1, strict: Bool = true,
@@ -51,6 +52,17 @@ public struct HostScalarKernel: Sendable {
     func bind(name: SQLText, slots: [SQLText], output: SQLText, types: TypeNamespace) throws -> HostFunction {
         let invalid = JedError("22023", "signature does not match host kernel")
         guard arguments.count == slots.count, result == output.description || result == "anyelement" && output == slots.first else { throw invalid }
+        if slots.contains(where: { DefinitionDDL.pseudo.contains($0.description) }) {
+            for (slot, spelling) in zip(arguments, slots) {
+                switch slot {
+                case .anyElement where spelling.description == "anyelement": break
+                case .type(let name) where name == spelling.description: break
+                default: throw invalid
+                }
+            }
+            return HostFunction(name: name.description, signature: HostSignature(slots.map(\.description), result: output.description),
+                componentID: self.name, semanticVersion: version, cost: cost, volatility: volatility, strict: strict, evaluate: evaluate)
+        }
         let parameters = try zip(arguments, slots).map { rule, spelling -> SQLType in
             if DefinitionDDL.pseudo.contains(spelling.description) {
                 guard case .anyElement = rule, spelling.description == "anyelement" else { throw invalid }

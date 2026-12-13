@@ -48,8 +48,28 @@ extension ExpressionResolver {
                 return try resolver.resolve(syntax, expected: expected, operands: children)
             }
             if let resolved { return resolved }
-            let value = try resolver.resolve(syntax)
-            resolved = value
+            // A chain of ordinary scalar calls can reach the parser nesting
+            // limit. Follow its first fixed-context argument iteratively, then
+            // resolve inside out. Keep later arguments lazy and leave special
+            // scopes, modifiers and named argument placement to their binders.
+            var chain: [(Operand, [Operand])] = []
+            var current = self
+            while case .call(let call) = current.syntax.kind,
+                  !call.star && !call.distinct && call.orderBy.isEmpty && call.withinGroup.isEmpty,
+                  call.filter == nil && call.over == nil && call.overName == nil,
+                  call.arguments.allSatisfy({ $0.name == nil && !$0.variadic }),
+                  case .call = call.arguments.first?.value.kind,
+                  !AggregateQueryPlan.isAggregate(call), call.name.description != "merge_action" {
+                let arguments = call.arguments.map { Operand($0.value, resolver: resolver) }
+                chain.append((current, arguments))
+                current = arguments[0]
+            }
+            var value = try resolver.resolve(current.syntax)
+            current.resolved = value
+            for (outer, arguments) in chain.reversed() {
+                value = try resolver.resolve(outer.syntax, operands: arguments)
+                outer.resolved = value
+            }
             return value
         }
 

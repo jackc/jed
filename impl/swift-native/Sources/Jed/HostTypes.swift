@@ -121,6 +121,8 @@ public struct HostTypmod: Sendable {
     public let input: @Sendable ([Int64]) throws -> Int32
     public let output: @Sendable (Int32) -> String
     public let apply: Apply
+    public var textInput: (@Sendable ([String]) throws -> Int32)?
+    public var valueInput: (@Sendable (String, Int32) throws -> SQLHostValue.Payload)?
     public var classRule: (@Sendable (Int32) -> HostLayoutClass?)?
     public init(input: @escaping @Sendable ([Int64]) throws -> Int32, output: @escaping @Sendable (Int32) -> String,
                 apply: Apply, classRule: (@Sendable (Int32) -> HostLayoutClass?)? = nil) {
@@ -136,7 +138,35 @@ public struct HostGistOpclass: Sendable {
         public init(symbol: String, right: String) { self.symbol = symbol; self.right = right }
     }
     public let name: String
+    public struct Predicate: Sendable {
+        public typealias Test = @Sendable ([UInt8]) -> Bool
+        public let name: String
+        public let arguments: [String]
+        public let indexedArguments: [Int]
+        public let prepare: @Sendable (Int, [SQLValue]) -> Test?
+        internal var function: UInt64?
+        public init(name: String, arguments: [String], indexedArguments: [Int],
+                    prepare: @escaping @Sendable (Int, [SQLValue]) -> Test?) {
+            self.name = name; self.arguments = arguments; self.indexedArguments = indexedArguments
+            self.prepare = prepare
+        }
+    }
+    public struct Ordering: Sendable {
+        public typealias Bound = @Sendable ([UInt8]) -> Double
+        public let symbol: String
+        public let right: String
+        public let prepare: @Sendable (SQLValue) -> Bound?
+        internal var function: UInt64?
+        public init(symbol: String, right: String, prepare: @escaping @Sendable (SQLValue) -> Bound?) {
+            self.symbol = symbol; self.right = right; self.prepare = prepare
+        }
+    }
     public let operators: [Operator]
+    public var predicateBounds: [Predicate] = []
+    public var ordering: [Ordering] = []
+    public var canonicalUnion = false
+    public var componentID: SQLText?
+    public var version: UInt32?
     public let leafKey: (@Sendable ([UInt8]) -> [UInt8])?
     public let union: @Sendable ([UInt8], [UInt8]) -> [UInt8]
     public let consistent: @Sendable ([UInt8], String, SQLValue) -> Bool
@@ -174,6 +204,8 @@ public struct HostType: Sendable {
     public var category: Character = "U"
     public var preferred = false
     public var typmod: HostTypmod?
+    public var sessionInput: (@Sendable (String, HostInputContext) throws -> SQLHostValue.Payload)?
+    internal var codec: ScalarType?
     var timeIO = false
     var decimalIO = false
 
@@ -236,13 +268,22 @@ public final class HostTypeReference: @unchecked Sendable, Hashable, CustomStrin
     internal let category: UInt8
     internal let preferred: Bool
     internal let typmod: HostTypmod?
+    internal let sessionInput: (@Sendable (String, HostInputContext) throws -> SQLHostValue.Payload)?
+    internal let codec: ScalarType?
+    var stableInput: Bool { sessionInput != nil || codec == .timestamptz }
     internal let timeIO: Bool
     private let hasDecimalIO: Bool
     var decimalIO: Bool { recordedEntry.map { $0.flags & 0x80 != 0 } ?? hasDecimalIO }
     /// Why a reference resolved from a file is unavailable (host-types.md §9).
     internal let unavailableReason: String?
     /// Set during registration only (an opclass is registered after the type).
+    internal fileprivate(set) var gin: HostGinOpclass?
     internal fileprivate(set) var gist: HostGistOpclass?
+    fileprivate var namedGist: [String: HostGistOpclass] = [:]
+    func gistClass(_ name: SQLText?) -> HostGistOpclass? {
+        guard let name, name.description != gist?.name, gist?.placeholder != true else { return gist }
+        return namedGist[name.description]
+    }
     /// An unavailable reference's directory entry as read, kept by later
     /// commits, and its pairs' classes for decoding its uses (format.md).
     internal var recordedEntry: TypeDirectory.Entry?
@@ -253,12 +294,14 @@ public final class HostTypeReference: @unchecked Sendable, Hashable, CustomStrin
         componentID = SQLText(validatedUTF8: Array(type.componentID.utf8)); version = type.version
         layoutClass = type.layoutClass; registeredClass = type.layoutClass; input = type.input; output = type.output; kind = type.kind
         category = type.category.asciiValue ?? 85; preferred = type.preferred; typmod = type.typmod
+        sessionInput = type.sessionInput; codec = type.codec
         unavailableReason = nil; timeIO = type.timeIO; hasDecimalIO = type.decimalIO
     }
     init(placeholder name: String, layoutClass: HostLayoutClass = .varbytes, unavailable: String? = nil, ownGist: Bool = false) {
         self.name = name; sqlName = SQLText(validatedUTF8: Array(name.utf8)); registered = false
         componentID = SQLText(validatedUTF8: []); version = 0; self.layoutClass = layoutClass; registeredClass = layoutClass; input = nil; output = nil
         kind = .classOrder; category = 85; preferred = false; typmod = nil; unavailableReason = unavailable
+        sessionInput = nil; codec = nil
         timeIO = false; hasDecimalIO = false
         // An unavailable type keeps its GiST bound codec through an opclass with
         // no routines (host-types.md §9); nothing writes or probes through it.
@@ -267,7 +310,8 @@ public final class HostTypeReference: @unchecked Sendable, Hashable, CustomStrin
     fileprivate init(copying other: HostTypeReference) {
         name = other.name; sqlName = other.sqlName; registered = other.registered; componentID = other.componentID
         version = other.version; layoutClass = other.layoutClass; registeredClass = other.registeredClass; input = other.input; output = other.output
-        kind = other.kind; category = other.category; preferred = other.preferred; typmod = other.typmod; gist = other.gist
+        kind = other.kind; category = other.category; preferred = other.preferred; typmod = other.typmod; gin = other.gin; gist = other.gist; namedGist = other.namedGist
+        sessionInput = other.sessionInput; codec = other.codec
         unavailableReason = other.unavailableReason; timeIO = other.timeIO; hasDecimalIO = other.hasDecimalIO
         recordedEntry = other.recordedEntry; recordedPairs = other.recordedPairs
     }
@@ -359,11 +403,24 @@ public enum HostCastContext: String, Sendable { case explicit, assignment, impli
 internal struct HostCast: Sendable {
     let source: TypeDescriptor
     let target: TypeDescriptor
-    let function: UInt64
+    let function: UInt64?
     let context: HostCastContext
     let name: SQLText
     let cost: Int64
     let volatility: String
+    var coercionCost = 10
+    var kernel: ScalarKernel?
+
+    func run(_ value: SQLValue, call: (UInt64, [SQLValue]) throws -> SQLValue) throws -> SQLValue {
+        if let kernel { return try kernel.integerCast(value) }
+        guard let function else { throw JedError("55000", "cast function is unavailable") }
+        return try call(function, [value])
+    }
+}
+
+/// Estimate attached to the predicate spelling, never its backing function.
+public enum HostSelectivity: String, Sendable {
+    case opaque, match, matching
 }
 
 internal struct HostOperator: Sendable {
@@ -372,11 +429,17 @@ internal struct HostOperator: Sendable {
     let left: TypeDescriptor
     let right: TypeDescriptor
     var commutator: String?
+    var negator: String?
+    var selectivity: HostSelectivity = .opaque
 }
 
 /// The environment's host registry: types by name, casts, operators.
 internal struct HostRegistry: Sendable {
     var signatureTypes: TypeNamespace = [:]
+    var setKernels: [String: HostSetKernel] = [:]
+    var setFunctions: [SQLText: [HostSetFunction]] = [:]
+    var windowKernels: [String: HostWindowKernel] = [:]
+    var windowFunctions: [SQLText: [HostWindowFunction]] = [:]
     var scalarKernels: [String: HostScalarKernel] = [:]
     var engineAggregates: [EngineAggregate] = []
     var aggregates: [HostAggregate] = []
@@ -443,9 +506,26 @@ internal struct HostRegistry: Sendable {
         return reference
     }
 
-    mutating func registerGist(_ typeName: String, _ opclass: HostGistOpclass, operatorExists: (String, TypeDescriptor, TypeDescriptor) -> Bool) throws {
+    mutating func registerGin(_ typeName: String, _ opclass: HostGinOpclass) throws {
         guard let reference = type(named: typeName) else { throw JedError("42704", "type does not exist: \(typeName)") }
-        guard reference.gist == nil else { throw JedError("42710", "type \(typeName) already has a GiST operator class") }
+        guard reference.gin == nil else { throw JedError("42710", "type \(typeName) already has a GIN operator class") }
+        guard !opclass.name.isEmpty else { throw JedError("42602", "a GIN operator class needs a name") }
+        _ = try SQLText(opclass.name)
+        guard reference.layoutClass.lane != .scalar else { throw JedError("0A000", "unsupported GIN layout class") }
+        guard reference.typmod?.classRule == nil else { throw JedError("22023", "a type with a class rule takes no GIN operator class") }
+        for op in opclass.operators {
+            guard let right = resolveSlot(op.right),
+                  operators.contains(where: { $0.symbol == op.symbol && $0.left.type == .host(reference) && $0.right.type == right.type }) else {
+                throw JedError("42883", "operator does not exist: \(typeName) \(op.symbol) \(op.right)")
+            }
+        }
+        reference.gin = opclass
+    }
+
+    mutating func registerGist(_ typeName: String, _ opclass: HostGistOpclass, named: Bool, operatorExists: (String, TypeDescriptor, TypeDescriptor) -> Bool) throws {
+        guard let reference = type(named: typeName) else { throw JedError("42704", "type does not exist: \(typeName)") }
+        if named && reference.gist == nil { throw JedError("42704", "type has no default GiST operator class") }
+        guard reference.gistClass(try SQLText(opclass.name)) == nil, named || reference.gist == nil else { throw JedError("42710", "type \(typeName) already has a GiST operator class") }
         guard !opclass.name.isEmpty else { throw JedError("42602", "a GiST operator class needs a name") }
         if reference.typmod?.classRule != nil {
             throw JedError("22023", "host type \(typeName): a type with a class rule takes no GiST operator class")
@@ -456,7 +536,8 @@ internal struct HostRegistry: Sendable {
                 throw JedError("42883", "operator does not exist: \(typeName) \(op.symbol) \(op.right)")
             }
         }
-        reference.gist = opclass
+        if named { reference.namedGist[opclass.name] = opclass }
+        else { reference.gist = opclass }
     }
 
     /// A signature slot by name: a preloaded scalar or a registered host type.
@@ -464,6 +545,10 @@ internal struct HostRegistry: Sendable {
         let text = SQLText(validatedUTF8: Array(name.lowercased().utf8))
         if let scalar = TypeRules.scalar(named: text) { return TypeDescriptor(.scalar(scalar)) }
         if let host = types[text] { return TypeDescriptor(.host(host)) }
+        if let range = GeneratedSpec.ranges.first(where: { $0.id == name || $0.aliases.contains(name) }),
+           let scalar = TypeRules.scalar(named: SQLText(validatedUTF8: Array(range.element.utf8))) {
+            return TypeDescriptor(.range(.scalar(scalar)))
+        }
         if signatureTypes.contains(name: text) || signatureTypes.rows[text] != nil || name.hasSuffix("[]") {
             return try? DefinitionDDL.descriptor(text, signatureTypes)
         }
@@ -549,9 +634,22 @@ extension HostTypeReference {
         }
     }
     /// The type's input: text to a value, `22P02` for a non-jed host error.
-    func parse(_ text: SQLText) throws -> SQLValue {
+    func parse(_ text: SQLText, typmod: Int32? = nil, context: ScalarCasts.Context = .init()) throws -> SQLValue {
         try checkAvailable()
         do {
+            if let typmod, let input = self.typmod?.valueInput {
+                return try admit(SQLHostValue(type: self, payload: input(text.description, typmod)), as: useClass(typmod: typmod))
+            }
+            if let sessionInput {
+                let call = HostInputContext(context)
+                defer { call.end() }
+                return try admit(SQLHostValue(type: self, payload: sessionInput(text.description, call)))
+            }
+            if codec == .timestamptz {
+                guard case .timestamptz(let instant) = try ScalarCasts.input(text, to: TypeDescriptor(.scalar(.timestamptz)), context: context)
+                else { throw JedError("XX000", "unexpected timestamp input") }
+                return value(integer: instant)
+            }
             let payload: SQLHostValue.Payload
             switch input {
             case .bytes(let input)?: payload = .bytes(try input(text.description))

@@ -17,8 +17,14 @@ internal final class CTEExecution {
         parent = context.ctes; self.context = context
         self.bindings = Dictionary(uniqueKeysWithValues: bindings.map { (ObjectIdentifier($0), $0) })
     }
+    func local(_ id: ObjectIdentifier) -> Bool {
+        if bindings[id] != nil { return context.nestedBlock || context.nestedWith }
+        return parent?.local(id) ?? false
+    }
     func bodyContext() -> ExpressionContext {
-        var current = context; current.ctes = self; current.subqueries = SubqueryExecution()
+        // Independent initplans live across invocations of a nested WITH.
+        // Nodes reading a changing local binding bypass that cache.
+        var current = context; current.ctes = self
         // Any WITH but the statement's own leading one is a nested WITH node.
         if context.nestedBlock || context.nestedWith { current.nestedWith = true; current.eagerSubqueries = false }
         return current

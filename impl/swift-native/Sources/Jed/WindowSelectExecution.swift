@@ -91,7 +91,7 @@ internal final class WindowSelectExecution {
         let keys = plan.scan.keys
         guard !keys.isEmpty else { return nil }
         for call in window.calls {
-            guard call.partition.isEmpty, !call.order.isEmpty,
+            guard call.host == nil, call.partition.isEmpty, !call.order.isEmpty,
                   !plan.descending || call.order.count >= keys.count else { return nil }
             for index in 0..<min(keys.count, call.order.count) {
                 guard call.order[index].slot == keys[index], call.order[index].descending == plan.descending,
@@ -242,6 +242,10 @@ internal final class WindowSelectExecution {
             guard let filter = call.filter else { return true }
             if case .boolean(true) = try current(position).evaluate(filter) { return true }; return false
         }
+        if let host = call.host {
+            return try host.evaluate(call, ordered: ordered, peers: peers, meter: meter, current: current, bounds: bounds,
+                                     reserve: reserve, release: release, results: &results)
+        }
         switch call.name {
         case "row_number", "rank", "dense_rank", "percent_rank", "cume_dist":
             for position in 0..<size {
@@ -328,27 +332,37 @@ internal final class WindowSelectExecution {
                 try reserve(amount); bytes = saturatingAdd(bytes, amount); cache[position] = values; return values
             }
             let refold = call.filter != nil || call.frame!.exclusion != "no others"
-            var state = aggregate.makeState(context: context)
+            let moving = aggregate.movingVariant(call)
+            let selected = moving ?? aggregate
+            var state = selected.makeState(context: context)
             defer { state.close() }
             var previous = 0..<0
-            let removable = aggregate.name == "count" || aggregate.name == "count_star"
+            let removable = moving != nil || aggregate.name == "count" || aggregate.name == "count_star"
             for position in 0..<size {
                 let range = try bounds(position)
                 if refold {
-                    state.close(); state = aggregate.makeState(context: context)
+                    state.close(); state = selected.makeState(context: context)
                     for at in range where !peers.excludes(position, candidate: at, frame: call.frame) {
                         meter.charge(1)
                         if try filter(at) { try state.fold(cached(at)) }
                     }
                 } else if (!removable && range.lowerBound > previous.lowerBound) || range.lowerBound < previous.lowerBound || range.upperBound < previous.upperBound {
-                    state.close(); state = aggregate.makeState(context: context)
+                    state.close(); state = selected.makeState(context: context)
                     for at in range { meter.charge(1); try state.fold(cached(at)) }
                 } else {
                     let removeEnd = min(range.lowerBound, previous.upperBound)
+                    var addStart = max(previous.upperBound, range.lowerBound)
                     if previous.lowerBound < removeEnd {
-                        for at in previous.lowerBound..<removeEnd { meter.charge(1); try state.unfold(cached(at)) }
+                        for at in previous.lowerBound..<removeEnd {
+                            meter.charge(1)
+                            if moving == nil { try state.unfold(cached(at)) }
+                            else if try !state.removeHost(cached(at)) {
+                                state.close(); state = selected.makeState(context: context)
+                                addStart = range.lowerBound
+                                break
+                            }
+                        }
                     }
-                    let addStart = max(previous.upperBound, range.lowerBound)
                     if addStart < range.upperBound {
                         for at in addStart..<range.upperBound { meter.charge(1); try state.fold(cached(at)) }
                     }

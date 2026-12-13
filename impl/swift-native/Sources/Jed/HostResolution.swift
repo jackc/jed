@@ -39,7 +39,10 @@ extension HostRegistry {
     func operators(_ symbol: String) -> [HostOperator] { operators.filter { $0.symbol == symbol } }
 
     mutating func registerCast(source: String, target: String, function name: String, context: HostCastContext,
-                               functions: [HostFunction]) throws {
+                               functions: [HostFunction], coercionCost: Int? = nil) throws {
+        if let cost = coercionCost, context != .implicit || cost < 1 || cost > Int(Int32.max) {
+            throw JedError("22023", "invalid cast coercion cost")
+        }
         guard let sourceType = resolveSlot(source) else { throw JedError("42704", "type does not exist: \(source)") }
         guard let targetType = resolveSlot(target) else { throw JedError("42704", "type does not exist: \(target)") }
         guard sourceType.type != targetType.type else { throw JedError("42P17", "source and target types are the same") }
@@ -58,11 +61,13 @@ extension HostRegistry {
         }
         let function = functions[index]
         casts.append(HostCast(source: sourceType, target: targetType, function: UInt64(index), context: context,
-                              name: function.name, cost: function.cost, volatility: function.volatility.rawValue))
+                              name: function.name, cost: function.cost, volatility: function.volatility.rawValue,
+                              coercionCost: coercionCost ?? 10))
     }
 
     mutating func registerOperator(symbol: String, function name: String, left: String, right: String,
-                                   functions: [HostFunction], commutator: String? = nil) throws {
+                                   functions: [HostFunction], commutator: String? = nil, negator: String? = nil,
+                                   selectivity: HostSelectivity = .opaque, shells: Bool = false) throws {
         guard SQLLexer.isOperator(symbol), symbol != "=>" else { throw JedError("42601", "invalid operator symbol") }
         let predicate = GeneratedSpec.hostPredicateOperators.contains(symbol)
         guard predicate || Self.overloadable.contains(symbol) || Self.genericOperator(symbol) else {
@@ -85,12 +90,34 @@ extension HostRegistry {
         guard !operators.contains(where: { $0.symbol == symbol && $0.left.type == leftType.type && $0.right.type == rightType.type }) else {
             throw JedError("42723", "operator \(symbol)(\(left), \(right)) already exists")
         }
-        if let commutator, commutator != symbol || leftType.type != rightType.type {
-            guard operators.contains(where: { $0.symbol == commutator && $0.left.type == rightType.type && $0.right.type == leftType.type }) else {
-                throw JedError("42883", "commutator does not exist")
-            }
+        if (negator != nil || selectivity != .opaque) && functions[index].resultType != .scalar(.boolean) {
+            throw JedError("42P13", "operator fact requires boolean result")
         }
-        operators.append(HostOperator(symbol: symbol, function: UInt64(index), left: leftType, right: rightType, commutator: commutator))
+        if negator == symbol { throw JedError("42P13", "operator cannot be its own negator") }
+        // Check both partners before changing either one. A failed
+        // registration must leave the builder reusable.
+        var reverse: Int?, opposite: Int?
+        if let commutator, commutator != symbol || leftType.type != rightType.type {
+            reverse = operators.firstIndex { $0.symbol == commutator && $0.left.type == rightType.type && $0.right.type == leftType.type }
+            if let reverse, let other = operators[reverse].commutator, other != symbol {
+                throw JedError("42P13", "commutator is already linked")
+            }
+            if reverse == nil && !shells { throw JedError("42883", "commutator does not exist") }
+        }
+        if let negator {
+            opposite = operators.firstIndex { $0.symbol == negator && $0.left.type == leftType.type && $0.right.type == rightType.type }
+            if let opposite {
+                let partner = operators[opposite]
+                guard functions[Int(partner.function)].resultType == .scalar(.boolean),
+                      partner.negator == nil || partner.negator == symbol else {
+                    throw JedError("42P13", "invalid operator negator")
+                }
+            } else if !shells { throw JedError("42883", "negator does not exist") }
+        }
+        if let reverse { operators[reverse].commutator = symbol }
+        if let opposite { operators[opposite].negator = symbol }
+        operators.append(HostOperator(symbol: symbol, function: UInt64(index), left: leftType, right: rightType,
+                                      commutator: commutator, negator: negator, selectivity: selectivity))
     }
 
     static func genericOperator(_ symbol: String) -> Bool {
@@ -197,6 +224,34 @@ internal enum HostCoercion {
         }
         return castCall(argument, cast)
     }
+    static func into(_ argument: ResolvedExpression, _ target: SQLType) -> ResolvedExpression {
+        guard let source = argument.type?.type, case .host = source,
+              let cast = HostScope.registry?.implicitCast(from: source, to: target) else { return argument }
+        return castCall(argument, cast)
+    }
+
+    /// A family slot cannot pick between two of its members. Separate
+    /// per-type kernels compete at their registered coercion costs.
+    static func builtinCast(_ registry: HostRegistry, source: SQLType, name: String, slot: Int) throws -> HostCast? {
+        let choices = registry.casts.filter { cast in
+            guard cast.context == .implicit, cast.source.type == source else { return false }
+            if case .scalar = cast.target.type { return true }
+            return false
+        }
+        guard choices.count > 1 else { return choices.first }
+        var fitting: [HostCast] = []
+        for kernel in GeneratedSpec.kernels.values where kernel.builtin == name && kernel.arguments.indices.contains(slot) {
+            let matches = choices.filter { kernel.arguments[slot].admits($0.target.type) }
+            if matches.count == 1, !fitting.contains(where: { $0.target.type == matches[0].target.type }) {
+                fitting.append(matches[0])
+            }
+        }
+        guard let best = fitting.map(\.coercionCost).min() else { return nil }
+        let winners = fitting.filter { $0.coercionCost == best }
+        guard winners.count == 1 else { throw JedError("42725", "function is not unique: \(name)") }
+        return winners[0]
+    }
+
     static func isLiteral(_ syntax: SQLExpression) -> Bool {
         switch syntax.kind {
         case .string, .null: true
@@ -207,12 +262,13 @@ internal enum HostCoercion {
 
     /// A registered cast is a call of its function (host-types.md §5.2).
     static func castCall(_ argument: ResolvedExpression, _ cast: HostCast) -> ResolvedExpression {
+        ViewRoutineUsage.current?.selected(14, cast.source.type.name, [cast.target.type.name])
         let fact = FunctionSpecFact(category: "host", name: cast.name.description, kind: "function", metadata: [
             "result": .text(cast.target.type.name), "null": .text("propagates"), "cost": .integer(cast.cost),
             "volatility": .text(cast.volatility)])
         let function = ResolvedFunction(metadata: fact, arguments: [argument], resultType: cast.target,
                                         evaluationOrder: [0], constantArguments: [FunctionResolver.isConstant(argument)],
-                                        hostID: cast.function, hostCallIdentity: HostCallIdentity(), hostCast: true)
+                                        hostID: cast.function, hostCallIdentity: HostCallIdentity(), hostCast: true, castKernel: cast.kernel)
         return ResolvedExpression(type: cast.target, node: .call(function), position: argument.position)
     }
 }
@@ -247,6 +303,11 @@ extension ExpressionResolver {
         let operators = registry.operators(op), syntax = [lhs.syntax, rhs.syntax]
         let unknown = syntax.map { HostCoercion.unknown($0, target: .scalar(.text)) }
         var args = try [lhs.resolve(), rhs.resolve()]
+        func earliest(_ entries: [HostOperator]) -> [HostOperator] {
+            func rank(_ entry: HostOperator) -> Int { hostFunctions.first(where: { $0.id == entry.function })?.componentPriority ?? 0 }
+            guard let priority = entries.map(rank).min() else { return [] }
+            return entries.filter { rank($0) == priority }
+        }
         func typeOf(_ i: Int) -> SQLType? { unknown[i] ? nil : args[i].type?.type }
         func call(_ entry: HostOperator) throws -> ResolvedExpression {
             for i in 0..<2 {
@@ -265,7 +326,9 @@ extension ExpressionResolver {
             var function = ResolvedFunction(metadata: fact, arguments: args, resultType: TypeDescriptor(signature.result),
                                             evaluationOrder: [0, 1], constantArguments: args.map(FunctionResolver.isConstant),
                                             hostID: entry.function, hostCallIdentity: HostCallIdentity())
+            ViewRoutineUsage.current?.selected(12, op, [entry.left.type.name, entry.right.type.name])
             function.hostOperator = true
+            function.selectivity = entry.selectivity
             return ResolvedExpression(type: function.resultType, node: .call(function), position: position)
         }
         // Exact.
@@ -278,13 +341,13 @@ extension ExpressionResolver {
         // Every operand unknown: the symbol's built-in operators are candidates
         // too, as PostgreSQL's set holds them (host-types.md §6.2).
         if unknown.allSatisfy({ $0 }) {
-            let fitting = operators.filter { entry in
+            let fitting = earliest(operators.filter { entry in
                 [entry.left.type, entry.right.type].allSatisfy { slot in
                     if case .host = slot { return true }
                     if case .scalar = slot { return true }
                     return false
                 }
-            }
+            })
             guard !fitting.isEmpty else { return nil }
             var rows = fitting.map { [HostRegistry.category($0.left.type), HostRegistry.category($0.right.type)] }
             rows += HostCoercion.builtinOperatorSlots(op)
@@ -305,13 +368,13 @@ extension ExpressionResolver {
                 if case .scalar(let s) = source, case .scalar(let t) = slot,
                    let cost = TypeRules.argumentCoercion(from: s, to: t, literal: FunctionResolver.numericLiteral(syntax[i])) {
                     score += cost
-                } else if registry.implicitCast(from: source, to: slot) != nil { score += 10 }
+                } else if let cast = registry.implicitCast(from: source, to: slot) { score += cast.coercionCost }
                 else { fits = false; break }
             }
             if fits { scored.append((entry, score)) }
         }
         guard let best = scored.map(\.1).min() else { return nil }
-        var candidates = scored.filter { $0.1 == best }.map(\.0)
+        var candidates = earliest(scored.filter { $0.1 == best }.map(\.0))
         if candidates.count > 1 {
             candidates = HostCoercion.narrow(candidates, syntax: syntax, original: args.enumerated().map { unknown[$0.offset] ? ResolvedExpression(type: nil, node: .constant(.null), position: 0) : $0.element },
                                              slots: { [$0.left.type, $0.right.type] })

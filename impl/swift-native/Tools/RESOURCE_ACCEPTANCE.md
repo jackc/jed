@@ -1,6 +1,14 @@
 # Swift resource acceptance audit
 
-The authorized 2026-12-08 refresh targets `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`
+The v91 checks cover the 1,061-file SQL inventory. Their accounting includes
+the additional costed N-way driver and intermediate rows for fixed joins
+with a staged probe. Lateral body filters release rejected rows before the
+outer join. Row-signature checks run before an ALTER TABLE rewrite.
+See [verification](../VERIFICATION.md) for current measurements.
+
+## Earlier checks
+
+The authorized 2026-12-08 refresh targeted `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`
 (v75, 922 SQL files, 144 database fixtures, 26 saved simulations). See
 [current verification](../VERIFICATION.md) for its results and actor provenance.
 The investigation and measurements below retain their original baseline.

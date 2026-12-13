@@ -39,6 +39,7 @@ internal struct ExpressionColumn {
 internal final class VirtualColumn {
     let name: SQLText
     let syntax: SQLExpression?
+    let hosts: [CatalogHostDependency]
     let target: TypeDescriptor
     /// The relation's columns under their catalog names (same row indices).
     let siblings: [ExpressionColumn]
@@ -47,7 +48,8 @@ internal final class VirtualColumn {
     /// The column's row index when attached; a relation that later shifts
     /// its row (a join side) shifts every sibling by the same delta.
     let baseIndex: Int
-    init(name: SQLText, syntax: SQLExpression?, target: TypeDescriptor, siblings: [ExpressionColumn], presence: Int?, baseIndex: Int) {
+    init(name: SQLText, syntax: SQLExpression?, hosts: [CatalogHostDependency], target: TypeDescriptor, siblings: [ExpressionColumn], presence: Int?, baseIndex: Int) {
+        self.hosts = hosts
         self.name = name; self.syntax = syntax; self.target = target; self.siblings = siblings; self.presence = presence; self.baseIndex = baseIndex
     }
     /// The relation's columns with each virtual one's expansion attached.
@@ -59,7 +61,7 @@ internal final class VirtualColumn {
         let presence = table.columns.indices.first { table.columns[$0].notNull && !table.columns[$0].generatedVirtual }.map { columns[$0].index }
         var output = columns
         for (ordinal, column) in table.columns.enumerated() where column.generatedVirtual && ordinal < output.count {
-            output[ordinal].virtual = VirtualColumn(name: column.name, syntax: column.generated?.parsed,
+            output[ordinal].virtual = VirtualColumn(name: column.name, syntax: column.generated?.parsed, hosts: column.generated?.hosts ?? [],
                 target: columns[ordinal].type, siblings: siblings, presence: presence, baseIndex: columns[ordinal].index)
         }
         return output
@@ -152,7 +154,7 @@ internal final class ExpressionResolver {
         switch syntax.kind {
         case .null, .number, .string, .boolean, .parameter, .column, .currentTimestamp, .currentDate, .typedString:
             return try resolveAtom(syntax, expected: expected, operands: operands)
-        case .scalarQuery, .exists, .memberQuery, .quantifiedQuery:
+        case .scalarQuery, .arrayQuery, .exists, .memberQuery, .quantifiedQuery:
             return try resolveQuery(syntax, expected: expected, operands: operands)
         case .parenthesized, .collate, .cast, .unary, .isNull, .isJSON, .pattern, .extract, .json:
             return try resolveWrapper(syntax, expected: expected, operands: operands)
@@ -207,7 +209,7 @@ internal final class ExpressionResolver {
             if var expected, adaptsString(to: expected.type) {
                 // An unknown literal adopts the type, not its typmod: a store
                 // applies that (host-types.md §2.5).
-                expected.hostTypmod = nil
+                if !expected.readsHostTypmod { expected.hostTypmod = nil }
                 // A host typmod nested in a container is the store's to apply.
                 return try literalInput(text, type: expected, position: syntax.position, explicit: !TypeRules.hostInvolved(expected.type))
             }
@@ -275,6 +277,7 @@ internal final class ExpressionResolver {
 
     private func resolveQuery(_ syntax: SQLExpression, expected: TypeDescriptor?, operands: [Operand]?) throws -> ResolvedExpression {
         switch syntax.kind {
+        case .arrayQuery(let query): return try subqueryExpression(query, kind: .array, position: syntax.position)
         case .scalarQuery(let query): return try subqueryExpression(query, kind: .scalar, position: syntax.position)
         case .exists(let query): return try subqueryExpression(query, kind: .exists, position: syntax.position)
         case .memberQuery(let left, let query, let negated):
@@ -315,6 +318,9 @@ internal final class ExpressionResolver {
                op != "-" || TypeRules.hostInvolved(value.type?.type) || hosts.contains(where: { $0.arguments.first == value.type?.type }) {
                 let call = SQLCall(name: try SQLText(op), arguments: [SQLArgument(value: source)])
                 var function = try FunctionResolver.resolve(call, hosts: hosts) { try self.resolve($0, expected: $1) }
+                if let selected = hosts.first(where: { $0.id == function.hostID }) {
+                    ViewRoutineUsage.current?.selected(12, op, [""] + selected.arguments.map(\.name))
+                }
                 function.hostOperator = true
                 return result(function.resultType, .call(function))
             }
@@ -348,13 +354,19 @@ internal final class ExpressionResolver {
                let query = scalarSubquery(right) {
                 let b = try subqueryExpression(query, kind: .scalar, rowArity: arity, position: right.position)
                 let a = try resolve(left, expected: b.type)
-                try TypeRules.comparable(a.type?.type, b.type?.type)
+                do { try TypeRules.comparable(a.type?.type, b.type?.type) }
+                catch let error as JedError where error.code == "42804" {
+                    throw JedError("42883", "row comparison operator does not exist")
+                }
                 return result(boolean, .binary(op, a, b, a.type ?? b.type ?? TypeDescriptor(.scalar(.text))))
             }
             if op == "at time zone" {
                 let call = SQLCall(name: SQLText(validatedUTF8: Array("timezone".utf8)),
                     arguments: [SQLArgument(value: right), SQLArgument(value: left)])
-                let function = try FunctionResolver.resolve(call) { try self.resolve($0, expected: $1) }
+                let function = try FunctionResolver.resolve(call) { syntax, expected in
+                    let value = try self.resolve(syntax, expected: expected)
+                    return expected.map { HostCoercion.into(value, $0.type) } ?? value
+                }
                 return result(function.resultType, .call(function))
             }
             if ["~", "~*", "!~", "!~*"].contains(op) {
@@ -396,7 +408,7 @@ internal final class ExpressionResolver {
                 if x && y { throw JedError("42725", "operator is not unique: unknown \(op) unknown") }
                 if op == "+", x || y {
                     let anchored = try (x ? rhs : lhs).resolve().type?.type
-                    if anchored == .scalar(.date) || anchored == .scalar(.time) {
+                    if anchored == .scalar(.date) || anchored == .scalar(.time) && !FunctionResolver.bareString(x ? left : right) {
                         throw JedError("42725", "operator is not unique: +")
                     }
                 }
@@ -419,6 +431,7 @@ internal final class ExpressionResolver {
             }
             if ["=", "<>", "<", ">", "<=", ">="].contains(op) {
                 if let (x, y) = reconcileHost(a, b) { a = x; b = y; type = x.type ?? type }
+                try recordComparison(left, right, a.type?.type, b.type?.type)
                 try TypeRules.comparable(a.type?.type, b.type?.type)
                 return result(boolean, .binary(op, a, b, type))
             }
@@ -443,7 +456,9 @@ internal final class ExpressionResolver {
         let boolean = TypeDescriptor(.scalar(.boolean))
         switch syntax.kind {
         case .isDistinct(let left, let right, let negated):
-            let (a, b, type) = try pair(left, right, operation: "="); try TypeRules.comparable(a.type?.type, b.type?.type)
+            let (a, b, type) = try pair(left, right, operation: "=")
+            try recordComparison(left, right, a.type?.type, b.type?.type)
+            try TypeRules.comparable(a.type?.type, b.type?.type)
             return result(boolean, .distinct(a, b, type, negated))
         case .between(let source, let lower, let upper, let negated):
             let low = SQLExpression(kind: .binary(">=", source, lower), span: syntax.span, position: syntax.position)
@@ -544,7 +559,13 @@ internal final class ExpressionResolver {
             let hints = expected.flatMap { TypeRules.fields($0.type) }
             let children = try fields.enumerated().map { index, syntax -> ResolvedExpression in
                 let value = try child(index, syntax)
-                if value.type == nil, let hints, hints.count == fields.count { return try child(index, syntax, expected: hints[index].descriptor) }
+                if let hints, hints.count == fields.count {
+                    if value.type == nil { return try child(index, syntax, expected: hints[index].descriptor) }
+                    if case .record = expected?.type, case .enumType = hints[index].descriptor.type,
+                       FunctionResolver.bareString(syntax) {
+                        return try child(index, syntax, expected: hints[index].descriptor)
+                    }
+                }
                 return value
             }
             let types = children.enumerated().map { index, child in TypeField(name: SQLText(validatedUTF8: Array("f\(index + 1)".utf8)), descriptor: child.type ?? TypeDescriptor(.scalar(.text))) }
@@ -594,7 +615,7 @@ internal final class ExpressionResolver {
                 return result(TypeDescriptor(.scalar(.text)), .column(slot))
             }
             if let window = try resolveWindow?(call, syntax.position) { return window }
-            if !call.withinGroup.isEmpty, !AggregateOrderedSet.ordered.contains(call.name.description),
+            if !call.withinGroup.isEmpty, !AggregatePlan.isHostAggregate(call), !AggregateOrderedSet.ordered.contains(call.name.description),
                !AggregateOrderedSet.hypothetical.contains(call.name.description) {
                 // Ordinary overload lookup sees the direct arguments followed by
                 // the ordered inputs. A match is the wrong kind of function.
@@ -612,14 +633,19 @@ internal final class ExpressionResolver {
                 var plain = call; plain.star = false; plain.filter = nil; plain.over = nil; plain.overName = nil
                 let invocation = SQLExpression(kind: .call(plain), span: syntax.span, position: syntax.position)
                 _ = try resolveCall(invocation, expected: expected, operands: operands)
-                if !call.star { throw JedError("42809", "\(call.name) is not a window function") }
+                if !call.star { throw JedError("42809", "\(call.name) is not a window function").at(syntax.position) }
                 throw JedError("42809", "\(call.name)(*) specified, but \(call.name) is not an aggregate function")
             }
-            let arguments = callArguments(call)
+            let arguments = callArguments(call, operands: operands)
+            let hostFunctions = StoredExpressionDependencies.functions(self.hostFunctions)
             func resolveFunction(_ arguments: @escaping FunctionResolver.Resolve) throws -> ResolvedFunction {
-                try JsonFunctionResolver.resolve(call, resolve: arguments)
-                    ?? ContainerFunctionResolver.resolve(call, resolve: arguments)
-                    ?? FunctionResolver.resolve(call, hosts: hostFunctions, resolve: arguments)
+                if let resolved = try JsonFunctionResolver.resolve(call, resolve: arguments) { return resolved }
+                do {
+                    if let resolved = try ContainerFunctionResolver.resolve(call, resolve: arguments) { return resolved }
+                } catch let error as JedError where error.code == "42883" && hostFunctions.contains(where: { $0.name == call.name }) {
+                    // A function with a different arity can share a built-in container name.
+                }
+                return try FunctionResolver.resolve(call, hosts: hostFunctions, resolve: arguments)
             }
             var function: ResolvedFunction
             do { function = try resolveFunction(arguments) }
@@ -630,18 +656,20 @@ internal final class ExpressionResolver {
                 var converted = false
                 let hosted: FunctionResolver.Resolve = { syntax, expected in
                     let value = try arguments(syntax, expected)
-                    func builtinTarget(_ cast: HostCast) -> Bool { if case .scalar = cast.target.type { return true }; return false }
-                    guard case .host? = value.type?.type, let source = value.type?.type,
-                          let cast = registry.casts.first(where: { $0.context == .implicit && $0.source.type == source && builtinTarget($0) })
+                    guard let source = value.type?.type, case .host = source,
+                          let slot = call.arguments.firstIndex(where: { $0.value.span == syntax.span }),
+                          let cast = try HostCoercion.builtinCast(registry, source: source, name: call.name.description, slot: slot)
                     else { return value }
                     converted = true
                     return HostCoercion.castCall(value, cast)
                 }
-                guard let retried = try? resolveFunction(hosted), converted else { throw error }
-                function = retried
+                do { function = try resolveFunction(hosted) }
+                catch let failure as JedError where failure.code != "42725" { throw error }
+                guard converted else { throw error }
             }
             if let id = function.hostID, let environment = HostScope.environment, id < environment.functions.count,
                let definition = environment.functions[Int(id)].sqlDefinition {
+                ViewRoutineUsage.current?.selected(11, definition.name.description, definition.arguments.map(\.description))
                 for (index, slot) in definition.arguments.enumerated() where composites.domains[slot] != nil || slot.description.hasSuffix("[]") {
                     let type = try DefinitionDDL.descriptor(slot, composites)
                     if let plan = try domainPlan(type) {
@@ -662,7 +690,13 @@ internal final class ExpressionResolver {
     private func explicitCast(_ source: SQLExpression, to type: TypeDescriptor) throws -> ResolvedExpression {
         let base = try explicitCastBase(source, to: type)
         guard DomainChecks.involved(type), let plan = try domainPlan(type) else { return base }
-        return ResolvedExpression(type: type, node: .domainCheck(base, plan), position: base.position)
+        var cast = ResolvedExpression(type: type, node: .domainCheck(base, plan), position: base.position)
+        if let collation = type.collation {
+            let input = try ExpressionCollation.derive(base, storage: storageCollation)
+            if case .explicit = input { cast.collation = input }
+            else { cast.collation = .implicit(collation) }
+        }
+        return cast
     }
     private func explicitCastBase(_ source: SQLExpression, to type: TypeDescriptor) throws -> ResolvedExpression {
         if case .parenthesized(let child) = source.kind { return try explicitCastBase(child, to: type) }
@@ -672,7 +706,7 @@ internal final class ExpressionResolver {
         if let text = stringLiteral(source) {
             // A host target written with a typmod reads the literal by the type's
             // input, then applies typmod_apply as a run-time cast (host-types.md §2.5).
-            if case .host = type.type, type.hostTypmod != nil {
+            if case .host = type.type, type.hostTypmod != nil, !type.readsHostTypmod {
                 var untyped = type; untyped.hostTypmod = nil
                 let base = try literalInput(text, type: untyped, position: source.position)
                 return result(type, .cast(base, type, .explicit))
@@ -692,6 +726,8 @@ internal final class ExpressionResolver {
         }
         let hint: TypeDescriptor?
         if FunctionResolver.bareParameter(source) {
+            hint = type
+        } else if case .array(let fields) = source.kind, fields.isEmpty, case .array = type.type {
             hint = type
         } else {
             // A cast's target constrains a bare parameter, not its runtime
@@ -759,8 +795,11 @@ internal final class ExpressionResolver {
                 return call
             }
             // Element-wise over arrays (host-types.md §5.1).
-            if case .array(let a) = from, case .array(let b) = type.type, a != b, registry.cast(from: a, to: b) != nil {
-                return ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+            if case .array(let a) = from, case .array(let b) = type.type, a != b, let cast = registry.cast(from: a, to: b) {
+                var value = ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+                ViewRoutineUsage.current?.selected(14, a.name, [b.name])
+                value.elementCast = cast.function
+                return value
             }
             return nil
         }
@@ -782,12 +821,18 @@ internal final class ExpressionResolver {
         let textual: (SQLType) -> Bool = { $0 == .scalar(.text) || $0 == .scalar(.bpchar) }
         switch (from, type.type) {
         case (.host, let target) where textual(target):
-            return ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+            var value = ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+            value.usesTypeIO = true
+            return value
         case (let source, .host) where textual(source):
-            return ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+            var value = ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+            value.usesTypeIO = true
+            return value
         case (.array(let a), .array(let b)) where (textual(a) && { if case .host = b { true } else { false } }())
                                                || (textual(b) && { if case .host = a { true } else { false } }()):
-            return ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+            var value = ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
+            value.usesTypeIO = true
+            return value
         case (.array(let a), .array(let b)) where a == b:
             if let typmod = type.hostTypmod, child.type?.hostTypmod != typmod {
                 return ResolvedExpression(type: type, node: .cast(child, type, .explicit), position: child.position)
@@ -917,7 +962,9 @@ internal final class ExpressionResolver {
         // The expansion's own column reads stay referenced: a scan must
         // read every column the expansion reads.
         defer { columns = savedColumns; groupedColumns = savedGrouped; rewriteResolved = savedRewrite; outerScopes = savedOuter }
-        var expression = try AssignmentValues.resolve(syntax, to: virtual.target, resolver: self)
+        var expression = try StoredExpressionDependencies.bound(virtual.hosts) {
+            try AssignmentValues.resolve(syntax, to: virtual.target, resolver: self)
+        }
         let target = virtual.target
         if expression.type?.type != target.type || target.decimal != nil || target.textLimit != nil || target.temporal != nil
             || target.hostTypmod != nil {
@@ -960,6 +1007,30 @@ internal final class ExpressionResolver {
         case .record: false
         }
     }
+    /// Composite comparison and array ANY/ALL compare records as stored
+    /// (composite.md §5). Only the outer pair of row constructors can use
+    /// cross-type scalar operators or adapt an unknown literal.
+    func recordComparison(_ left: SQLExpression, _ right: SQLExpression?, _ a: SQLType?, _ b: SQLType?) throws {
+        guard let a, let b, let l = TypeRules.fields(a), let r = TypeRules.fields(b) else { return }
+        guard l.count == r.count else { throw JedError("42804", "cannot compare rows of different sizes").hinted(nil) }
+        func fields(_ value: SQLExpression?) -> [SQLExpression]? {
+            switch value?.kind {
+            case .parenthesized(let child): return fields(child)
+            case .row(let children): return children
+            default: return nil
+            }
+        }
+        let x = fields(left), y = fields(right)
+        for i in l.indices {
+            let lt = l[i].descriptor.type, rt = r[i].descriptor.type
+            if x != nil && y != nil && TypeRules.fields(lt) == nil && TypeRules.fields(rt) == nil { continue }
+            guard lt == rt, x.map({ !FunctionResolver.bareString($0[i]) }) ?? true,
+                  y.map({ !FunctionResolver.bareString($0[i]) }) ?? true else {
+                throw JedError("42804", "cannot compare dissimilar column types")
+            }
+        }
+    }
+
     private func pair(_ left: SQLExpression, _ right: SQLExpression, floatCast: Bool = true, operation: String? = nil,
                       promoteValues: Bool = true, operands: (Operand, Operand)? = nil) throws -> (ResolvedExpression, ResolvedExpression, TypeDescriptor) {
         let lhs = operands?.0 ?? Operand(left, resolver: self), rhs = operands?.1 ?? Operand(right, resolver: self)
@@ -977,10 +1048,13 @@ internal final class ExpressionResolver {
                 return nil
             }
             if (operation == "*" || operation == "/") && sibling?.type == .scalar(.interval) {
-                return TypeDescriptor(.scalar(.f64))
+                // Interval scaling casts a numeric factor to f64. Retain the
+                // cast so an out-of-range literal fails at evaluation if the
+                // constant folder cannot fold it (interval.md §5).
+                return FunctionResolver.numericLiteral(literal) == nil ? TypeDescriptor(.scalar(.f64)) : nil
             }
             if operation == "+", HostCoercion.unknown(literal, target: .scalar(.text)),
-               sibling?.type == .scalar(.timestamp) || sibling?.type == .scalar(.timestamptz) { return TypeDescriptor(.scalar(.interval)) }
+               sibling?.type == .scalar(.timestamp) || sibling?.type == .scalar(.timestamptz) || sibling?.type == .scalar(.time) { return TypeDescriptor(.scalar(.interval)) }
             return sibling
         }
         if FunctionResolver.bareParameter(left) && FunctionResolver.bareParameter(right) {
@@ -1014,7 +1088,9 @@ internal final class ExpressionResolver {
         }
         let type: TypeDescriptor
         if let l = a.type, let r = b.type, TypeRules.fields(l.type) != nil && TypeRules.fields(r.type) != nil {
-            try TypeRules.comparable(l.type, r.type); type = l
+            // A row-size or field mismatch is 42804. Let the operator apply
+            // the record rules outside the scalar overload fallback.
+            type = l
         } else {
             // The pair belongs to its enclosing operator. A mismatch is at
             // that operator, unlike a CASE/COALESCE common-type failure.
@@ -1099,6 +1175,11 @@ internal final class ExpressionResolver {
         }
         // A bpchar side is stripped to text (bpchar.md §7).
         let bpchar = SQLType.scalar(.bpchar)
+        if let leftType = a.type?.type, let rightType = b.type?.type,
+           ![text.type, bpchar].contains(leftType), ![text.type, bpchar].contains(rightType) {
+            a = HostCoercion.into(a, text.type)
+            b = HostCoercion.into(b, text.type)
+        }
         guard a.type == nil || b.type == nil || a.type?.type == text.type || b.type?.type == text.type
                 || a.type?.type == bpchar || b.type?.type == bpchar else {
             throw JedError("42883", "operator does not exist for concatenation operands")

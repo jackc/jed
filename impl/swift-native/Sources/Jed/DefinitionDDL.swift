@@ -62,7 +62,7 @@ internal enum DefinitionDDL {
             do { args = try (signature.parameters ?? []).map { try spelling($0.type, types) } }
             catch let error as JedError where error.code == "42704" && action.ifExists { continue }
             if action.dropping || action.rename != nil {
-                try change(action, signature, args, image: &image, environment: settings.environment)
+                try change(action, signature, args, image: &image, snapshot: snapshot, settings: settings)
                 continue
             }
             let entry: CatalogDefinition
@@ -76,12 +76,12 @@ internal enum DefinitionDDL {
                 }
                 entry = try function(action, signature, args, source: source, snapshot: snapshot, prior: prior, settings: settings)
                 if let prior {
-                    if prior.implementation != entry.implementation || prior.defaults != entry.defaults {
-                        try requireUnused(prior, image: &image, cascade: false, altering: true)
+                    if prior.defaults != entry.defaults || prior.parameterNames != entry.parameterNames || prior.variadic != entry.variadic {
+                        try requireUnused(prior, image: &image, snapshot: snapshot, settings: settings, cascade: false, altering: false)
                     }
                     image.definitions.removeAll { $0.group == group && $0.key == entry.key }
                 }
-            case .operator: entry = try createOperator(action, name: name, snapshot: snapshot, settings: settings)
+            case .operator: entry = try createOperator(action, name: name, snapshot: snapshot, image: &image, settings: settings)
             case .cast: entry = try createCast(action, args: args, snapshot: snapshot, settings: settings)
             case .aggregate: entry = try aggregate(action, signature, args, snapshot: snapshot, settings: settings)
             }
@@ -114,12 +114,37 @@ internal enum DefinitionDDL {
         if let rows = attrs["rows"] {
             guard [1, 2].contains(action.returns), (Int64(rows.description) ?? 0) > 0 else { throw JedError("22023", "invalid ROWS") }
         }
-        if let output, pseudo.contains(output.description), !args.contains(where: { pseudo.contains($0.description) }) {
+        if let output, output.description != "record", pseudo.contains(output.description), !args.contains(where: { pseudo.contains($0.description) }) {
             throw JedError("42P13", "a polymorphic result requires a polymorphic input")
         }
+        let set = settings.environment.hosts.setKernels[kernel.description]
+        let setResult = [1, 2].contains(action.returns)
+        let existingSet = settings.environment.hosts.setFunctions[signature.name] != nil ||
+            GeneratedSpec.functions.contains(where: { $0.name == signature.name.description && $0.kind == "set_returning" })
+        if !setResult && existingSet || setResult && (settings.environment.functions.contains(where: { $0.name == signature.name })
+            || GeneratedSpec.functions.contains(where: { $0.name == signature.name.description && $0.kind != "set_returning" })) {
+            throw JedError("42723", "function kind already exists")
+        }
+        let window = settings.environment.hosts.windowKernels[kernel.description]
+        let existingWindow = settings.environment.hosts.windowFunctions[signature.name] != nil
+        let existingScalar = settings.environment.functions.contains { $0.name == signature.name }
+        if action.returns == 3 && (existingScalar || GeneratedSpec.functions.contains(where: {
+            $0.name == signature.name.description && $0.kind != "window"
+        })) || action.returns != 3 && existingWindow { throw JedError("42723", "function kind already exists") }
         let host = settings.environment.hosts.scalarKernels[kernel.description]
         let expected: [String: String]
-        if let host {
+        if let set {
+            guard settings.options.allowHostKernels else { throw JedError("42501", "host kernels are not permitted in this session") }
+            guard setResult else { throw JedError("22023", "wrong kernel kind") }
+            expected = ["volatility": "immutable", "strict": String(set.strict), "leakproof": "false",
+                        "cost": String(set.cost), "rows": String(set.rows)]
+        } else if let window {
+            guard settings.options.allowHostKernels else { throw JedError("42501", "host kernels are not permitted in this session") }
+            guard action.returns == 3, args.map(\.description) == window.arguments, output?.description == window.result else {
+                throw JedError("22023", "invalid window kernel signature")
+            }
+            expected = ["volatility": "immutable", "strict": "true", "leakproof": "false", "cost": String(window.cost)]
+        } else if let host {
             guard settings.options.allowHostKernels else { throw JedError("42501", "host kernels are not permitted in this session") }
             guard action.returns == 0 else { throw JedError("22023", "wrong kernel kind") }
             expected = ["volatility": host.volatility.rawValue, "strict": String(host.strict),
@@ -161,10 +186,20 @@ internal enum DefinitionDDL {
         try writer.field(output); writer.byte(action.returns)
         if action.returns == 2 {
             try writer.count(action.columns.count)
-            for column in action.columns { try writer.field(column.name); try writer.field(spelling(column.type, snapshot.types)) }
+            for column in action.columns {
+                guard let name = column.name, seenNames.insert(name).inserted else { throw JedError("42P13", "duplicate result column name") }
+                try writer.field(column.name); try writer.field(spelling(column.type, snapshot.types))
+            }
         }
         try writer.field(kernel); writer.version(host?.version ?? 0)
         let result = try writer.entry(11, name: signature.name, arguments: args)
+        if let prior, !prior.columns.elementsEqual(result.columns, by: { $0.0 == $1.0 && $0.1 == $1.1 }) {
+            throw JedError("42P13", "cannot change return type")
+        }
+        if action.returns == 1, let output, snapshot.types.composites[output] != nil {
+            throw JedError("0A000", "a set of composite values requires RETURNS TABLE")
+        }
+        if let set, !set.matches(result) { throw JedError("22023", "set result shape disagrees with kernel") }
         if action.returns == 0 {
             var builder = settings.environment.toBuilder()
             let function = try result.scalar(snapshot.types.signatures(snapshot.catalog), hosts: settings.environment.hosts)
@@ -174,9 +209,38 @@ internal enum DefinitionDDL {
         return result
     }
 
+    /// An unresolved SQL link stores only the symbol (builtin-registration.md
+    /// §3.3). On creation of either partner, rewrite the existing relation in
+    /// both directions. Dropping one clears only that exact signature.
+    static func relink(_ definition: CatalogDefinition, fact: String, target: SQLText?) throws -> CatalogDefinition {
+        var attributes = definition.attributes
+        attributes[fact] = target
+        var writer = Writer()
+        for field in [definition.name, definition.arguments[0], definition.arguments[1], definition.implementation,
+                      attributes["commutator"], attributes["negator"]] { try writer.field(field) }
+        writer.byte(definition.flags)
+        return try writer.entry(12, name: definition.name, arguments: definition.arguments)
+    }
+
+    static func unlink(_ definition: CatalogDefinition, image: inout CatalogImage) throws {
+        guard definition.group == 12 else { return }
+        for i in image.definitions.indices where image.definitions[i].group == 12 {
+            for fact in ["commutator", "negator"] {
+                let other = image.definitions[i]
+                let slots = fact == "negator" ? definition.arguments : Array(definition.arguments.reversed())
+                if other.arguments == slots && other.attributes[fact] == definition.name {
+                    image.definitions[i] = try relink(other, fact: fact, target: nil)
+                }
+            }
+        }
+    }
+
     static func createOperator(_ action: SQLDefinition, name: SQLText, snapshot: DomainSnapshot,
-                               settings: SessionSettings) throws -> CatalogDefinition {
-        let attrs = action.attributes
+                               image: inout CatalogImage, settings: SessionSettings) throws -> CatalogDefinition {
+        var attrs = action.attributes
+        if action.types["leftarg"] != nil && GeneratedSpec.hostPredicateOperators.contains(name.description) {
+            throw JedError("0A000", "predicate operators are closed to SQL definitions")
+        }
         guard let function = attrs["function"], let rightSyntax = action.types["rightarg"] else { throw JedError("42P13", "operator requires a function and right argument") }
         let types = snapshot.types.signatures(snapshot.catalog)
         let right = try spelling(rightSyntax, types, concrete: true)
@@ -184,6 +248,21 @@ internal enum DefinitionDDL {
         guard let grading = ["opaque", "match", "matching"].firstIndex(of: attrs["restrict"]?.description ?? "opaque") else {
             throw JedError("22023", "invalid operator selectivity")
         }
+        for fact in ["commutator", "negator"] {
+            let slots = fact == "negator" ? [left, right] : [right, left]
+            for i in image.definitions.indices where image.definitions[i].group == 12 && image.definitions[i].arguments == slots {
+                let partner = image.definitions[i]
+                if partner.attributes[fact] == name {
+                    if let current = attrs[fact], current != partner.name { throw JedError("42P13", "conflicting operator links") }
+                    attrs[fact] = partner.name
+                }
+                if attrs[fact] == partner.name {
+                    if let current = partner.attributes[fact], current != name { throw JedError("42P13", "operator is already linked") }
+                    image.definitions[i] = try relink(partner, fact: fact, target: name)
+                }
+            }
+        }
+        if attrs["negator"] == name { throw JedError("42P13", "operator cannot be its own negator") }
         if left == empty && attrs["commutator"] != nil { throw JedError("42P13", "a prefix operator cannot have a commutator") }
         var builder = settings.environment.toBuilder()
         builder.useSignatureTypes(types)
@@ -195,8 +274,9 @@ internal enum DefinitionDDL {
         if left == empty {
             try builder.registerPrefixOperator(symbol: name.description, function: function.description, operand: right.description)
         } else {
-            try builder.registerOperator(symbol: name.description, function: function.description,
-                                         left: left.description, right: right.description, commutator: attrs["commutator"]?.description)
+            try builder.catalogOperator(symbol: name.description, function: function.description,
+                                        left: left.description, right: right.description, commutator: attrs["commutator"]?.description,
+                                        negator: attrs["negator"]?.description, grading: UInt8(grading))
             if HostRegistry.overloadable.contains(name.description), TypeRules.scalar(named: left) != nil,
                TypeRules.scalar(named: right) != nil { throw JedError("42723", "operator already exists") }
         }
@@ -219,6 +299,9 @@ internal enum DefinitionDDL {
         if settings.environment.hosts.cast(from: slots[0], to: slots[1]) != nil { throw JedError("42710", "cast already exists") }
         guard let function = action.attributes["function"] else { throw JedError("42P17", "missing cast function") }
         let operand = try action.types["function"].map { try TypeRules.resolve($0, composites: snapshot.types).type }
+        if settings.environment.hosts.windowFunctions[function] != nil {
+            throw JedError("42P17", "cast function cannot be a window function")
+        }
         let candidates = settings.environment.functions.filter { $0.name == function && (operand == nil || $0.argumentTypes == [operand!]) }
         guard !candidates.isEmpty else { throw JedError("42883", "cast function does not exist") }
         guard slots[0] != slots[1], candidates.contains(where: { $0.argumentTypes == [slots[0]] && $0.resultType == slots[1] }) else {
@@ -234,7 +317,8 @@ internal enum DefinitionDDL {
 
 extension DefinitionDDL {
     static func change(_ action: SQLDefinition, _ signature: SQLDefinition.Signature, _ args: [SQLText],
-                       image: inout CatalogImage, environment: Environment) throws {
+                       image: inout CatalogImage, snapshot: DomainSnapshot, settings: SessionSettings) throws {
+        let environment = settings.environment
         let name = action.kind == .cast ? args[0] : signature.name
         let slots = action.kind == .cast ? [args[1]] : signature.prefix ? [empty] + args : args
         let matches = image.definitions.filter {
@@ -247,12 +331,14 @@ extension DefinitionDDL {
                     $0.name == name && (signature.parameters == nil || $0.arguments == slots) }) {
                     throw JedError("42809", "wrong routine kind")
                 }
-                if action.kind == .aggregate && (environment.hosts.aggregates.contains(where: { $0.name == name.description }) ||
+                if action.kind == .aggregate && (AggregateQueryPlan.names.contains(name.description) ||
+                    environment.hosts.aggregates.contains(where: { $0.name == name.description }) ||
                     environment.hosts.engineAggregates.contains(where: { $0.name == name.description })) {
                     throw JedError("2BP01", "cannot remove an environment aggregate")
                 }
-                if GeneratedSpec.functions.contains(where: { $0.name == name.description && $0.kind == action.kind.rawValue }) ||
-                    environment.functions.contains(where: { $0.name == name && $0.sqlDefinition == nil }) {
+                if environment.functions.contains(where: {
+                    $0.name == name && $0.sqlDefinition == nil && (signature.parameters == nil || $0.storedArguments.map(\.name) == slots)
+                }) {
                     throw JedError("2BP01", "cannot remove an environment routine")
                 }
             }
@@ -271,7 +357,17 @@ extension DefinitionDDL {
         if let rename = action.rename, image.definitions.contains(where: { $0.group == 13 && $0.name == rename }) {
             throw JedError("42723", "definition already exists")
         }
-        try requireUnused(found, image: &image, cascade: action.cascade, altering: action.rename != nil)
+        if let rename = action.rename, [1, 2].contains(found.returns),
+           environment.functions.contains(where: { $0.name == rename }) ||
+                GeneratedSpec.functions.contains(where: { $0.name == rename.description && $0.kind != "set_returning" }) {
+            throw JedError("42723", "a scalar already uses this name")
+        }
+        if let rename = action.rename, found.returns == 3 && (environment.functions.contains(where: { $0.name == rename })
+            || GeneratedSpec.functions.contains(where: { $0.name == rename.description && $0.kind != "window" })) {
+            throw JedError("42723", "a scalar already uses this name")
+        }
+        try requireUnused(found, image: &image, snapshot: snapshot, settings: settings, cascade: action.cascade, altering: action.rename != nil)
+        try unlink(found, image: &image)
         image.definitions.removeAll { $0.group == found.group && $0.key == found.key }
         if let rename = action.rename {
             guard !image.definitions.contains(where: { $0.name == rename && ($0.group == 13 || $0.group == 11 && $0.arguments == found.arguments) }),
@@ -283,7 +379,8 @@ extension DefinitionDDL {
         }
     }
 
-    static func requireUnused(_ entry: CatalogDefinition, image: inout CatalogImage, cascade: Bool, altering: Bool) throws {
+    static func requireUnused(_ entry: CatalogDefinition, image: inout CatalogImage, snapshot: DomainSnapshot,
+                              settings: SessionSettings, cascade: Bool, altering: Bool) throws {
         let dependencies = image.definitions.filter { other in
             guard entry.group == 11 else { return false }
             switch other.group {
@@ -313,21 +410,14 @@ extension DefinitionDDL {
             throw JedError(cascade || altering ? "0A000" : "2BP01", "a stored expression depends on this definition")
         }
         for other in dependencies {
-            try requireUnused(other, image: &image, cascade: true, altering: false)
+            try requireUnused(other, image: &image, snapshot: snapshot, settings: settings, cascade: true, altering: false)
+            try unlink(other, image: &image)
             image.definitions.removeAll { $0.group == other.group && $0.key == other.key }
         }
         var views = Set<SQLText>()
         for view in image.views {
-            let tokens = try SQLLexer(utf8: view.definition.utf8).tokenize()
-            for (index, token) in tokens.dropLast().enumerated() {
-                switch token.kind {
-                case .word(let name, _) where (entry.group == 11 || entry.group == 13) && name == entry.name:
-                    if case .symbol("(") = tokens[index + 1].kind { views.insert(view.name) }
-                case .symbol(let symbol) where entry.group == 12 && symbol == entry.name.description: views.insert(view.name)
-                case .word(let name, _) where entry.group == 14 && name == entry.arguments[0]:
-                    if index > 0, case .word(let previous, _) = tokens[index - 1].kind, previous.description == "as" { views.insert(view.name) }
-                default: break
-                }
+            if try ViewRoutineUsage(entry).depends(view, snapshot: snapshot, settings: settings) {
+                views.insert(view.name)
             }
         }
         guard !views.isEmpty else { return }
@@ -346,10 +436,14 @@ extension DefinitionDDL {
                           snapshot: DomainSnapshot, settings: SessionSettings) throws -> CatalogDefinition {
         let name = signature.name
         guard !snapshot.catalog.definitions.contains(where: { $0.group == 11 && $0.name == name }),
+              !settings.environment.functions.contains(where: { $0.name == name }),
               !GeneratedSpec.functions.contains(where: { $0.name == name.description && $0.kind != "aggregate" }),
               !settings.environment.hosts.aggregates.contains(where: { $0.name == name.description && $0.argumentNames == args.map(\.description) }) else {
             throw JedError("42723", "name is already a function")
         }
+        if snapshot.catalog.definitions.contains(where: {
+            $0.group == 13 && $0.name == name && ($0.directCount == nil) != (signature.direct == nil)
+        }) { throw JedError("42723", "aggregate kind conflict") }
         var attrs = action.attributes
         for (key, value) in action.types { attrs[key] = try spelling(value, snapshot.types) }
         var writer = Writer()
@@ -376,6 +470,12 @@ extension DefinitionDDL {
             }
             let moving = attrs.keys.contains { $0.hasPrefix("m") }
             let direct = signature.direct ?? 0
+            if args.contains(where: { $0.description == "any" }) {
+                throw JedError("0A000", "unsupported aggregate input")
+            }
+            let poly = args.contains(where: { pseudo.contains($0.description) })
+            if pseudo.contains(state.description) && !poly { throw JedError("42P13", "cannot determine transition data type") }
+            if poly && moving { throw JedError("0A000", "moving polymorphic aggregate") }
             if moving && signature.direct != nil { throw JedError("0A000", "ordered-set aggregate cannot have moving state") }
             if moving && (attrs["msfunc"] == nil || attrs["minvfunc"] == nil || attrs["mstype"] == nil) {
                 throw JedError("42P13", "missing moving aggregate function or state type")
@@ -390,13 +490,21 @@ extension DefinitionDDL {
                 guard let found = settings.environment.functions.first(where: {
                     $0.name == function && $0.storedArguments.map(\.name) == parameters
                 }) else { throw JedError("42883", "aggregate support function does not exist: \(function)") }
+                if key == "finalfunc", attrs["finalfunc_extra"] != nil, found.typedKernel?.strict != false {
+                    throw JedError("42P13", "FINALFUNC_EXTRA requires a non-strict final function")
+                }
+                if key == "minvfunc", let name = attrs["msfunc"],
+                   let step = settings.environment.functions.first(where: { $0.name == name && $0.storedArguments.map(\.name) == parameters }),
+                   (step.typedKernel?.strict != false) != (found.typedKernel?.strict != false) {
+                    throw JedError("42P13", "moving step and inverse must agree on strictness")
+                }
                 if let result, found.storedResult.name != result { throw JedError("42804", "incorrect support function result") }
             }
             try require("sfunc", [state] + aggregated, result: state)
-            if attrs["initcond"] == nil, aggregated.first != state,
+            if attrs["initcond"] == nil, args.first != state,
                let support = settings.environment.functions.first(where: { $0.name == transition && $0.storedArguments.map(\.name) == [state] + aggregated }),
                support.typedKernel?.strict != false {
-                throw JedError("42P13", "strict transition without initial condition requires matching input type")
+                throw JedError("42P13", "must not omit initial value when transition function is strict and transition type is not compatible with input type")
             }
             try require("finalfunc", [state] + (attrs["finalfunc_extra"] == nil ? Array(args.prefix(direct)) : args))
             try require("combinefunc", [state, state], result: state)
@@ -404,6 +512,7 @@ extension DefinitionDDL {
                 try require("msfunc", [mstate] + aggregated, result: mstate)
                 try require("minvfunc", [mstate] + aggregated, result: mstate)
                 try require("mfinalfunc", [mstate])
+                if let text = attrs["minitcond"] { _ = try ContainerText.input(text, to: descriptor(mstate, snapshot.types)) }
             }
             if let text = attrs["initcond"], !pseudo.contains(state.description) {
                 let type = try descriptor(state, snapshot.types)

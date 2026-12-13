@@ -12,6 +12,33 @@ internal enum PushdownSafety {
             return value(source) && cast(source.type, target, fact: "traps") == false
         case .domainCheck: return false
         case .call(let function):
+            if let id = function.hostID, let environment = HostScope.environment, id < environment.functions.count {
+                let host = environment.functions[Int(id)]
+                return !host.traps && host.volatility != .volatile && function.arguments.allSatisfy(value)
+            }
+            if function.hostID == nil && (function.name == "substr" || function.name == "substring"),
+               function.arguments.count >= 2, integer(function.arguments[1].type), function.arguments.allSatisfy(value) {
+                if function.arguments.count == 2 { return true }
+                switch literal(function.arguments[2], parameters: parameters, planningProbe: planningProbe) {
+                case .null: return true
+                case .integer(let length): return length >= 0
+                default: return false
+                }
+            }
+            if function.hostID == nil && function.name == "regexp_like", function.arguments.allSatisfy(value) {
+                let args = function.arguments
+                var insensitive = false
+                if args.count == 3 {
+                    guard let flags = literal(args[2], parameters: parameters, planningProbe: planningProbe) else { return false }
+                    if flags.isNull { return true }
+                    guard case .text(let text) = flags, text.utf8.allSatisfy({ $0 == 105 }) else { return false }
+                    insensitive = !text.utf8.isEmpty
+                }
+                guard let pattern = literal(args[1], parameters: parameters, planningProbe: planningProbe) else { return false }
+                if pattern.isNull || function.regex?.program != nil { return true }
+                guard !insensitive, case .text(let text) = pattern else { return false }
+                return (try? RegexProgram.compile(pattern: text, options: RegexOptions(ignoreCase: false))) != nil
+            }
             return function.hostID == nil && !FunctionResolver.strings(function.metadata.metadata, "arg_families").contains(where: { $0.hasPrefix("any") })
                 && function.metadata.metadata["traps"] == .boolean(false)
                 && function.arguments.allSatisfy(value)
@@ -65,6 +92,21 @@ internal enum PushdownSafety {
                 // when compiled at resolve, or for a case-sensitive plan-time
                 // literal that is NULL or compiles.
                 if pattern.program != nil { return true }
+                if pattern.similar, case .call(let translation) = pattern.pattern.node,
+                   translation.hostID == nil, translation.name == "similar_to_escape" {
+                    let values = translation.arguments.compactMap {
+                        literal($0, parameters: parameters, planningProbe: planningProbe)
+                    }
+                    guard values.count == translation.arguments.count else { return false }
+                    if values.contains(where: { $0.isNull }) { return true }
+                    let text = values.compactMap { value -> SQLText? in
+                        if case .text(let input) = value { return input }
+                        return nil
+                    }
+                    guard text.count == values.count,
+                          let result = try? Similar.translate(text[0], escape: text.count == 2 ? text[1] : nil) else { return false }
+                    return (try? RegexProgram.compile(pattern: result.text, options: RegexOptions(ignoreCase: false, dotAll: true))) != nil
+                }
                 guard !pattern.insensitive,
                       let input = literal(pattern.pattern, parameters: parameters, planningProbe: planningProbe) else { return false }
                 if input.isNull { return true }
@@ -97,7 +139,10 @@ internal enum PushdownSafety {
             case .cast(let source, let target, _), .convert(let source, let target):
                 if cast(source.type, target, fact: "preserves_equality") == false { preserves = false }
             case .call(let call):
-                if call.metadata.metadata["preserves_equality"] == .boolean(false) { preserves = false }
+                if let id = call.hostID {
+                    guard let environment = HostScope.environment, id < environment.functions.count,
+                          environment.functions[Int(id)].preservesEquality else { preserves = false; return }
+                } else if call.metadata.metadata["preserves_equality"] == .boolean(false) { preserves = false }
             default: break
             }
         }

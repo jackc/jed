@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 # The experiment's explicit task launcher. No default repository task imports it.
+require "digest"
 require "fileutils"
 require "open3"
 
@@ -13,6 +14,24 @@ module SwiftNativeTasks
 
   module_function
 
+  # Keep SwiftPM's input files stable while a separate test run is editing the
+  # package. Use a distinct BUILD per concurrent invocation. The set of paths
+  # determines the directory, so removing a file never leaves a stale source.
+  def snapshot
+    inputs = Dir.chdir(PACKAGE) do
+      Dir.glob(["Package.swift", "Package.resolved", "{Examples,Sources,Tests,Vendor}/**/*"]).select { |file| File.file?(file) }
+    end
+    directory = File.join(BUILD, "sources", Digest::SHA256.hexdigest(inputs.join("\0"))[0, 16])
+    inputs.each do |path|
+      source = File.join(PACKAGE, path)
+      target = File.join(directory, path)
+      next if File.file?(target) && FileUtils.compare_file(source, target)
+      FileUtils.mkdir_p(File.dirname(target))
+      FileUtils.cp(source, target, preserve: true)
+    end
+    directory
+  end
+
   def command(operation, configuration: nil, extra: [])
     unless configuration.nil? || %w[debug release].include?(configuration)
       abort "configuration must be debug or release"
@@ -24,7 +43,8 @@ module SwiftNativeTasks
       "CLANG_MODULE_CACHE_PATH" => File.join(BUILD, "clang-modules"),
       "SWIFTPM_MODULECACHE_OVERRIDE" => File.join(BUILD, "swift-modules")
     }
-    command = ["swift", operation, "--package-path", PACKAGE,
+    package = ENV["JED_SWIFT_SNAPSHOT"] == "1" ? snapshot : PACKAGE
+    command = ["swift", operation, "--package-path", package,
                "--cache-path", File.join(BUILD, "cache"),
                "--config-path", File.join(BUILD, "config"),
                "--security-path", File.join(BUILD, "security"),

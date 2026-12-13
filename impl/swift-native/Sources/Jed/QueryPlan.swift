@@ -32,6 +32,7 @@ internal struct SelectPlan {
         var profileIdentity: QueryProfileIdentity
         var profilesRoot: Bool
         var accessCandidates: [ScanCandidate]?
+        var gistNearest: GistNearest?
         var chosenAccess: ScanCandidate?
         var chosenJoin: JoinAccessPlan?
         var chosenNWay: NWayAccessPlan?
@@ -76,6 +77,7 @@ internal struct SelectPlan {
         func copy() -> Storage {
             let copied = Storage(columns: columns, projections: projections, predicate: predicate, store: store, touched: touched, parameters: parameters, limit: limit, offset: offset, offsetPresent: offsetPresent, order: order, orderedByScan: orderedByScan, descending: descending, scan: scan, aggregation: aggregation, compound: compound, relation: relation, productionCharge: productionCharge, distinct: distinct, window: window, withQuery: withQuery, materializeSource: materializeSource, distinctOn: distinctOn, sourceDomain: sourceDomain, sourceSnapshot: sourceSnapshot, sourceTable: sourceTable, profileIdentity: profileIdentity, profilesRoot: profilesRoot, accessCandidates: accessCandidates, chosenAccess: chosenAccess, chosenJoin: chosenJoin, chosenNWay: chosenNWay, completePredicate: completePredicate)
             copied.adoptedLiteralBytes = adoptedLiteralBytes
+            copied.gistNearest = gistNearest
             return copied
         }
     }
@@ -192,6 +194,10 @@ internal struct SelectPlan {
     var accessCandidates: [ScanCandidate]? {
         get { storage.accessCandidates }
         _modify { unique(); yield &storage.accessCandidates }
+    }
+    var gistNearest: GistNearest? {
+        get { storage.gistNearest }
+        _modify { unique(); yield &storage.gistNearest }
     }
     var chosenAccess: ScanCandidate? {
         get { storage.chosenAccess }
@@ -485,7 +491,8 @@ internal struct SelectPlan {
             let context = StatementServices(settings: settings, meter: CostMeter()).context()
             plan.accessCandidates = try AccessInventory.resolve(table: table, store: store, snapshot: owner, domain: domain,
                 predicate: predicate, base: plan.scan, settings: settings, context: context,
-                orderOnly: plan.limit != nil && aggregation == nil && distinctOn == nil ? order : [])
+                orderOnly: plan.limit != nil && aggregation == nil && window == nil ? order : [])
+            plan.gistNearest = GistNearest.resolve(plan, settings: settings, context: context)
         }
         return plan
     }
@@ -628,7 +635,7 @@ internal final class SelectExecution {
     private func initializeSubqueries() throws {
         if !initializedSubqueries {
             // A WITH or set-operation body sets up its own blocks.
-            if context.eagerSubqueries, plan.withQuery == nil, plan.compound == nil {
+            if plan.withQuery == nil, plan.compound == nil {
                 try context.profile(plan.profileIdentity, .folded) {
                     if preparedRequirements?.needsEagerSubqueryPreparation ?? true {
                         try context.subqueries.prepare(plan.predicate.map { [$0] } ?? [], context: context)
@@ -929,8 +936,9 @@ internal enum ScanCost {
 }
 
 internal extension SelectPlan {
-    /// Unlimited single-table scans stream computed projections unless host
-    /// kernels need the established buffered batch schedule (memory.md §5.4).
+    /// Engine kernels use the same streaming lane whether preloaded or
+    /// registered. Only a host callback needs the buffered batch schedule
+    /// (memory.md §5.4, extensibility.md §4.2.1).
     var streamsComputedProjection: Bool {
         guard store != nil, relation == nil, aggregation == nil, window == nil,
               !distinct, distinctOn == nil, order.isEmpty,
@@ -938,7 +946,8 @@ internal extension SelectPlan {
         var callsHost = false
         StoredExpressionDependencies.walk(projections + (predicate.map { [$0] } ?? [])) { expression in
             switch expression.node {
-            case .call(let call) where call.hostID != nil: callsHost = true
+            case .call(let call):
+                if Self.callsHostCallback(call.hostID) { callsHost = true }
             // An element-wise array cast by a registered cast function calls
             // that function per element (host-types.md §5.2).
             case .cast(let child, let target, _), .convert(let child, let target):
@@ -949,9 +958,15 @@ internal extension SelectPlan {
         return !callsHost
     }
 
+    private static func callsHostCallback(_ id: UInt64?) -> Bool {
+        guard let id else { return false }
+        guard let environment = HostScope.environment, id < environment.functions.count else { return true }
+        return environment.functions[Int(id)].boundKernel == nil
+    }
+
     private static func registeredElementCast(from source: SQLType?, to target: SQLType) -> Bool {
         guard case .array(let old) = source, case .array(let new) = target, old != new,
               let registry = HostScope.registry else { return false }
-        return registry.cast(from: old, to: new) != nil
+        return callsHostCallback(registry.cast(from: old, to: new)?.function)
     }
 }

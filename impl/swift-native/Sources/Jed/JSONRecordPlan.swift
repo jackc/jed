@@ -77,15 +77,18 @@ internal enum JSONRecordPlan {
                 }
                 for (index, field) in fields.enumerated() {
                     let value = try JSONFunctions.field(object, key: field.name, constant: true, meter: context.meter)
-                    if value.isNull { continue }
-                    if case .json(let source) = value, case .scalar(let scalar) = field.descriptor.type {
+                    if value.isNull {
+                        // A missing member leaves a non-NULL base row alone.
+                        if populate && !values[0].isNull { continue }
+                        result[index] = .null
+                    } else if case .json(let source) = value, case .scalar(let scalar) = field.descriptor.type {
                         result[index] = try sourceMember(source, scalar: scalar, descriptor: field.descriptor, context: context)
-                        continue
+                    } else {
+                        let node = try JSONFunctions.node(value)
+                        if case .null = node { result[index] = .null }
+                        else { result[index] = try ResolvedJSONExpression.coerce(node, to: field.descriptor, context: context) }
                     }
-                    let node = try JSONFunctions.node(value)
-                    if case .null = node { result[index] = .null }
-                    else if field.descriptor.type == .scalar(.json), case .json = value { result[index] = value }
-                    else { result[index] = try ResolvedJSONExpression.coerce(node, to: field.descriptor, context: context) }
+                    try plan.recordDomains[index]?.apply(result[index], context: context)
                 }
             }
             try visit(result)

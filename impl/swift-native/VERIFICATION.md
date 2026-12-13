@@ -1,8 +1,110 @@
 # Swift experiment verification
 
-## Partial v91 refresh (2026-12-12)
+## Authorized v91 refresh (2026-12-12)
 
-The current target is `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`, with input fingerprint
+The input revision is `d2ba131fb81233097f52e990f197be703a02fb75`. The
+`swift-native:codegen --check` task verified the pinned Git sources and
+fingerprint `c794c7ac642ba0eef9ea8e2de48e3f978925ed8ade8c4e9715c6dee0887d248b`.
+The snapshot has 1,061 SQL suites including eight concurrency schedules,
+171 database images, 35 process scenarios, 33 saved simulation regressions
+and 22 simulation profiles.
+
+### SQL results
+
+The Linux x86-64 Swift 6.4.2 release build passed the following runs.
+File counts exclude only the shared storage-mode directives. Every selected
+file completed without blocked files, failed assertions or aborted scenarios.
+
+| Mode | Files passed | Exclusions | Records | Result cells | Cost | Names | Types | Host actions |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Automatic | 1,061 | 0 | 31,061 | 56,513 | 2,968 | 1,214 | 522 | 20 |
+| Memory | 1,058 | 3 | 31,010 | 56,437 | 2,968 | 1,214 | 522 | 20 |
+| Disk | 923 | 138 | 28,292 | 55,015 | 2,939 | 1,214 | 514 | 2 |
+| Encrypted disk | 922 | 139 | 28,257 | 55,012 | 2,939 | 1,214 | 514 | 2 |
+
+In addition to disk exclusions, `resource/storage_file.test` skips encryption
+because its page limit assumes a plaintext layout. The encrypted comparison
+with Rust, Go and TypeScript passed all 113,028 records across the four cores.
+All 3,867 cost and EXPLAIN outputs per core matched. The captured release
+XCTest actor had SHA-256
+`1f3d98d4919aa7d2fcba4a6792cd7a32b9a19e0248da59ac0cee6a021cd6589e`.
+
+```
+mise run swift-native:codegen --check
+mise run swift-native:test -c release --all-sql --filter SQLCorpusBoundaryTests
+mise run swift-native:test -c release --all-sql --sql-mode memory --no-build
+mise run swift-native:test -c release --all-sql --sql-mode disk --no-build
+mise run swift-native:encrypted -c release --no-build
+```
+
+### Additional checks
+
+- The default debug `swift-native:test` run passed all 585 XCTest cases,
+  covering the public host API, catalog and file behavior, key and value
+  encodings, integrity checks and the SQL adapter.
+  Public integrity checks ran over 171 images (152 opened, 19 required
+  `XX001` at open) plus 76 pinned reports from the separate integrity fixtures.
+  This run included 608 structured error cases (185 detail, 423 position
+  and hint) and 343 SQL files (10,030 records). The complete release SQL
+  results appear above.
+- `swift-native:check-smoke --no-build` passed 76 integrity reports and
+  11 CLI boundary probes with access to local page-service sockets.
+- `swift-native:examples` passed the in-memory, durable reopen and
+  cancellation examples. Cancellation returned `57014` and the session
+  remained usable.
+- With `JED_PROCESS_CORES=swift-native,rust,go,node`, `swift-native:process`
+  passed all 560 ordered pairings (35 scenarios × 16 core pairs), including
+  cross-process catalog changes. A separate `JED_PROCESS_FILTER=stream` run
+  with `--pages-owner rust` passed plaintext and encrypted Swift clients.
+- `swift-native:sim:sweep -c release --no-build --regress` passed all 33
+  saved simulations across Swift, Rust, Go and TypeScript, including GiST
+  page-service backups. All 99 transcript comparisons and 185 independent
+  image checks passed. A release run with `--seeds 1` exercised all 22
+  profiles at their canonical lengths, passing 57 transcript comparisons
+  and 861 independent image checks. The additional debug run with
+  `--seeds 1..2 --steps 120` passed 123 transcript comparisons and 569
+  image checks across 44 traces. The shared runner's per-core exceptions
+  apply to I/O fault and corruption traces.
+- `swift-native:service -c release --no-build --jobs 6` passed the full
+  matrix in both directions with all three peers (169,752 records). Each of
+  six pairs completed 923 files and 28,292 records. Of those, 28,186 ran
+  through an actual page client and 106 used canonical fixture-local access.
+- `swift-native:stress -c release --cores swift --no-swift-build` passed 8,000
+  snapshot checks across memory and disk. The threaded stress check ran
+  only in Swift.
+- `swift-native:spill --temp -c release --no-build` passed all 37 selected files
+  (1,497 records) with a one-byte TEMP budget.
+- `swift-native:query-memory -c release --no-build` passed 30,892 memory,
+  28,292 disk and 28,292 forced-spill records per core across Swift, Go,
+  Rust and TypeScript. Each mode ran separately with `--cores swift,go` and
+  `--cores swift,rust,ts`. The Swift measurements were byte-identical
+  between groups. All runs used the default 1 TiB active query budget.
+  Forced spill set `work_mem` to 256 bytes. The comparison covers sequential
+  records subject to the shared mode exclusions. Peak query memory and
+  committed storage matched, with the shared `#fixture` exception comparing
+  peaks alone because Go opens the fixture as a file.
+- `swift-native:interop --no-build --jobs 6` passed all 3,843 required phases. The 516
+  cases cover the 171 images with each peer plus generated cases for Rust,
+  Go and TypeScript. The two writer orders produced identical committed bytes
+  after each writable phase. Both mutation orders for the operator table and
+  opaque GiST fixtures were also rechecked after refining their annotations.
+- `swift-native:parser-audit` checked 30,943 SQL entries across the 1,061
+  suites. It parsed 30,519 and returned 424 expected errors with no unexpected
+  rejections. This parser-only count excludes non-SQL schedule steps.
+- The encrypted, service, interchange, query-memory and stress adapters passed
+  their respective `--check-adapter` checks.
+
+Builds used isolated `JED_SWIFT_BUILD_PATH` directories and
+`JED_SWIFT_SNAPSHOT=1` while the package was being edited. The test runner
+captures standalone XCTest binaries and fixture hashes for explicit SQL runs
+with `--no-build`. TypeScript checks used ignored local links to an existing
+`@noble/hashes` installation and `jed_lock.node` binding from the main
+checkout. No Apple builds or performance measurements were made.
+The earlier results below retain their original source revisions and scopes.
+
+## Earlier v91 checkpoint at 75c6c26fe (2026-12-12)
+
+The target was `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`, with input fingerprint
 `96d5fa0c4273a0a67407b8e2b5f1194a7014dc4f6f8fd2eea8a7ea6b171caf80`.
 The pinned inventory now contains 1,055 SQL files, 171 database images,
 33 saved simulation regressions, 22 profiles and 35 process scenarios.

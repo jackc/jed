@@ -19,6 +19,16 @@ internal struct CatalogDefinition: Sendable {
     private(set) var flags: UInt8 = 0
     private(set) var directCount: Int?
 
+    var typeSpellings: [SQLText] {
+        var slots = arguments.filter { !$0.utf8.isEmpty }
+        if group == 14 { slots.append(name) } // source of a cast
+        if let result { slots.append(result) }
+        slots += columns.map(\.1)
+        if let state = attributes["stype"] { slots.append(state) }
+        if let movingState = attributes["mstype"] { slots.append(movingState) }
+        return slots
+    }
+
     init(group: UInt8, key: SQLText, body: [UInt8]) throws {
         var reader = ByteReader(body)
         let invalid = JedError.corruption("invalid SQL definition entry")
@@ -155,6 +165,18 @@ extension Environment {
                 continue
             }
         }
+        for definition in image.definitions where definition.group == 11 && [1, 2].contains(definition.returns) {
+            guard let kernel = hosts.setKernels[definition.implementation.description], definition.version == 0,
+                  kernel.matches(definition) else { continue }
+            try? builder.registerSetFunction(name: definition.name.description, kernel: kernel,
+                labels: definition.parameterNames.map { $0?.description }, defaults: definition.defaults.map { $0?.description })
+        }
+        for definition in image.definitions where definition.group == 11 && definition.returns == 3 {
+            guard let kernel = hosts.windowKernels[definition.implementation.description], definition.version == 0,
+                  kernel.arguments == definition.arguments.map(\.description), kernel.result == definition.result?.description else { continue }
+            try? builder.registerWindowFunction(name: definition.name.description, kernel: kernel,
+                labels: definition.parameterNames.map { $0?.description }, defaults: definition.defaults.map { $0?.description })
+        }
         for definition in image.definitions where definition.group == 12 {
             let arguments = definition.arguments.filter { !$0.utf8.isEmpty }
             do {
@@ -162,8 +184,10 @@ extension Environment {
                     try builder.registerPrefixOperator(symbol: definition.name.description,
                         function: definition.implementation.description, operand: arguments[0].description)
                 } else {
-                    try builder.registerOperator(symbol: definition.name.description,
-                        function: definition.implementation.description, left: arguments[0].description, right: arguments[1].description)
+                    try builder.catalogOperator(symbol: definition.name.description,
+                        function: definition.implementation.description, left: arguments[0].description, right: arguments[1].description,
+                        commutator: definition.attributes["commutator"]?.description,
+                        negator: definition.attributes["negator"]?.description, grading: definition.flags)
                 }
             } catch {
                 continue

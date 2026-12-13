@@ -67,10 +67,12 @@ internal final class StorageDomain: Sendable {
 
     static func remote(pager: Pager, pool: NodePool, catalogID: UInt64, readOnly: Bool,
                        environment: Environment, structuralOnly: Bool = false) throws -> StorageDomain {
-        let initial = try loadSnapshot(pager: pager, pool: pool, selected: pager.selected, kind: .file,
-            catalogID: catalogID, collatedKey: { try environment.unicode.key($0, collation: $1) },
-            collationVerdict: { if structuralOnly { return false }; return try CatalogEnvironment.verdict($0, environment: environment) },
-            validateCatalog: { if !structuralOnly { try CatalogEnvironment.validate($0, environment: environment) } })
+        let initial = try HostScope.with(structuralOnly ? nil : environment) {
+            try loadSnapshot(pager: pager, pool: pool, selected: pager.selected, kind: .file,
+                catalogID: catalogID, collatedKey: { try environment.unicode.key($0, collation: $1) },
+                collationVerdict: { if structuralOnly { return false }; return try CatalogEnvironment.verdict($0, environment: environment) },
+                validateCatalog: { if !structuralOnly { try CatalogEnvironment.validate($0, environment: environment) } })
+        }
         return StorageDomain(pager: pager, pool: pool, kind: .file, readOnly: readOnly, initial: initial)
     }
 
@@ -179,11 +181,15 @@ internal final class StorageDomain: Sendable {
         if !force, current.snapshot.txid == selected.meta.txid { return current.snapshot }
         let loaded: DomainStorageState
         if let environment {
-            loaded = try Self.loadSnapshot(pager: pager, pool: pool, selected: selected, kind: kind,
-                catalogID: current.snapshot.catalogID,
-                collatedKey: { try environment.unicode.key($0, collation: $1) },
-                collationVerdict: { try CatalogEnvironment.verdict($0, environment: environment) },
-                validateCatalog: { try CatalogEnvironment.validate($0, environment: environment) })
+            // Backups and reader pins can refresh a serving handle outside a
+            // statement. Resolve the type directory under the handle's registry.
+            loaded = try HostScope.with(environment) {
+                try Self.loadSnapshot(pager: pager, pool: pool, selected: selected, kind: kind,
+                    catalogID: current.snapshot.catalogID,
+                    collatedKey: { try environment.unicode.key($0, collation: $1) },
+                    collationVerdict: { try CatalogEnvironment.verdict($0, environment: environment) },
+                    validateCatalog: { try CatalogEnvironment.validate($0, environment: environment) })
+            }
         } else {
             loaded = try Self.loadSnapshot(pager: pager, pool: pool, selected: selected, kind: kind,
                 catalogID: current.snapshot.catalogID, collatedKey: nil,
@@ -249,20 +255,10 @@ internal final class StorageDomain: Sendable {
     }
 
     private func context(_ working: DomainSnapshot, policy: DomainCommitPolicy, synchronous: Bool = true) throws -> (DomainStorageState, PagerAllocationState, DomainBodyLayout, UInt32)? {
-        var previous = state.withLock { $0 }
+        let previous = state.withLock { $0 }
         guard working.identity === previous.snapshot.identity, working.txid == previous.snapshot.txid,
               previous.snapshot.txid < UInt64.max else { throw JedError("55006", "working snapshot belongs to an obsolete generation") }
         guard working.hasChanges(comparedTo: previous.snapshot) else { return nil }
-        if previous.gistPages.isEmpty {
-            var seen: Set<UInt32> = []
-            for name in previous.snapshot.gistTrees.keys.sorted() {
-                guard let source = previous.snapshot.gistTrees[name]?.source else { continue }
-                for page in try source.references() {
-                    guard seen.insert(page).inserted else { throw JedError.corruption("shared GiST page") }
-                    previous.gistPages.append(page)
-                }
-            }
-        }
         guard !readOnly else { throw JedError("25006", "database is read only") }
         let reuse = policy.oldestPinnedVersion >= previous.freeGeneration
         var free = try pager.allocationSnapshot(reuseAllowed: reuse)
@@ -281,7 +277,8 @@ internal final class StorageDomain: Sendable {
         if try !DomainCommitPlanner.admit(layout: layout, live: live, previous: current, pageCount: free.highWater, kind: kind, policy: policy),
            kind == .memory, policy.canCompactCommitted, policy.oldestPinnedVersion >= previous.snapshot.txid {
             var reached = try PageReachability.collect(previous.snapshot, catalogPages: [],
-                gistPages: previous.gistPages, pageCount: free.highWater, read: pager.readBody)
+                gistPages: Array(try previous.snapshot.gistPages(pageCount: free.highWater, read: pager.readBody)),
+                pageCount: free.highWater, read: pager.readBody)
             reached.formUnion(previous.lastWritten)
             let rebuilt = (pager.codec.firstBodyPage..<free.highWater).filter { !reached.contains($0) }
             if rebuilt.count > free.persistedFree.count {
@@ -355,7 +352,7 @@ internal final class StorageDomain: Sendable {
                 keptChains: body.keptChains, pageCount: free.highWater)
             listed.subtract(layout.deferral.retained); listed.subtract(layout.catalogRetained)
             if previous.reclaim.known {
-                listed.formUnion(Set(previous.gistPages).subtracting(body.gistPages))
+                listed.formUnion(try previous.snapshot.retiredGistPages(retaining: body.gistPages, pageCount: free.highWater))
                 listed.formUnion(pager.selected.chain)
             }
             listed.formUnion(previous.freeChain)
@@ -367,7 +364,8 @@ internal final class StorageDomain: Sendable {
         }
         var reached: Set<UInt32>?
         if reclaim || verifyLiveCount {
-            reached = try PageReachability.collect(body.snapshot, catalogPages: [], gistPages: body.gistPages,
+            let gist = try body.snapshot.gistPages(pageCount: body.allocation.highWater, read: read)
+            reached = try PageReachability.collect(body.snapshot, catalogPages: [], gistPages: Array(gist),
                 pageCount: body.allocation.highWater, read: read)
             if verifyLiveCount, reached!.count != Int(live) { throw JedError.corruption("live-page delta disagrees with reachability") }
         }

@@ -63,6 +63,30 @@ internal enum SQLLexicalBoundary {
 /// Handwritten scanner for grammar.ebnf's lexical layer. Admission limits on
 /// the complete statement belong to the parser/session, before constructing it.
 internal struct SQLLexer {
+    /// Lexer-admitted SQL integer spellings (including radix and separators).
+    /// Type input from text uses its separate, narrower input grammar.
+    static func unsignedLiteral(_ spelling: String) throws -> UInt64 {
+        let bytes = Array(spelling.utf8).filter { $0 != 95 }
+        var radix: UInt64 = 10, offset = 0
+        if bytes.count > 2, bytes[0] == 48 {
+            switch bytes[1] | 32 {
+            case 120: radix = 16; offset = 2
+            case 111: radix = 8; offset = 2
+            case 98: radix = 2; offset = 2
+            default: break
+            }
+        }
+        var result: UInt64 = 0
+        for byte in bytes.dropFirst(offset) {
+            let digit = byte >= 48 && byte <= 57 ? UInt64(byte - 48) : byte | 32 >= 97 && byte | 32 <= 102 ? UInt64((byte | 32) - 87) : UInt64.max
+            guard digit < radix else { throw JedError("42601", "invalid integer literal") }
+            let product = result.multipliedReportingOverflow(by: radix), sum = product.partialValue.addingReportingOverflow(digit)
+            guard !product.overflow, !sum.overflow else { throw JedError("22003", "integer literal out of range") }
+            result = sum.partialValue
+        }
+        return result
+    }
+
     private let bytes: [UInt8]
     private static let maximumIdentifierBytes = 63
     private static let maximumParameter = 65_535

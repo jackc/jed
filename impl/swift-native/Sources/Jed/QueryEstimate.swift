@@ -48,6 +48,8 @@ internal enum QueryEstimate {
             return fraction("opaque", rows: input)
         case .isNull(_, let negated):
             let count = fraction("null_test", rows: input); return negated ? input - count : count
+        case .call(let function) where function.hostOperator:
+            return fraction(function.selectivity.rawValue, rows: input)
         case .column: return fraction("boolean", rows: input)
         default: return fraction("opaque", rows: input)
         }

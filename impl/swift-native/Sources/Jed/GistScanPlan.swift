@@ -8,6 +8,11 @@ internal struct GistScanPlan {
         let opclass: GistOpclass
         let operand: ResolvedExpression
         let strategy: GistStrategy
+        var additional: [ResolvedExpression] = []
+        var predicate: HostGistOpclass.Predicate?
+        var position = 0
+        var conjunct = 0
+        var operands: [ResolvedExpression] { [operand] + additional }
     }
     let index: CatalogIndex
     let tree: GistTree
@@ -46,21 +51,27 @@ internal struct GistScanPlan {
     /// index also needs the WHERE to imply its predicate (gist.md §5.1/§5.2).
     /// `partial` is the resolved index predicate, `implied` the prover.
     static func resolve(index: CatalogIndex, tree: GistTree, predicate: ResolvedExpression?,
-                        types: [TypeDescriptor], allowOuter: Bool = false, subqueryOperands: Bool = false,
+                        keys: [ResolvedExpression], allowOuter: Bool = false, subqueryOperands: Bool = false,
                         partial: ResolvedExpression? = nil, implied: (ResolvedExpression) -> Bool = { _ in false }) -> GistScanPlan? {
         guard index.kind == 2, !index.keys.isEmpty, !allowOuter || index.keys.count == 1 else { return nil }
         var components: [Component] = []
-        for key in index.keys {
-            guard case .column(let column) = key, types.indices.contains(column),
-                  let opclass = try? GistOpclass(type: types[column]),
-                  let component = match(column: column, opclass: opclass, predicate: predicate,
+        let terms = QueryEstimate.conjuncts(predicate)
+        guard keys.count == tree.opclasses.count else { return nil }
+        for (key, opclass) in zip(keys, tree.opclasses) {
+            guard let component = match(key: key, opclass: opclass, terms: terms,
                                         allowOuter: allowOuter, subqueryOperands: subqueryOperands) else { return nil }
             components.append(component)
+        }
+        if components.contains(where: { $0.opclass.isHost }) {
+            for (ordinal, term) in terms.enumerated() where !components.contains(where: { $0.conjunct == ordinal }) {
+                guard safe(term, outer: allowOuter) else { return nil }
+            }
         }
         var conjuncts: [ResolvedExpression] = []
         if index.predicate != nil {
             guard let partial, implied(partial) else { return nil }
-            let keyColumns = Set(components.map(\.column))
+            var keyColumns = Set<Int>()
+            StoredExpressionDependencies.walk(keys) { if case .column(let column) = $0.node { keyColumns.insert(column) } }
             conjuncts = QueryEstimate.conjuncts(partial).filter { conjunct in
                 var found = false
                 StoredExpressionDependencies.walk([conjunct]) { if case .column(let ordinal) = $0.node, keyColumns.contains(ordinal) { found = true } }
@@ -72,43 +83,74 @@ internal struct GistScanPlan {
         return plan
     }
 
-    private static func match(column: Int, opclass: GistOpclass, predicate: ResolvedExpression?,
+    static func safe(_ term: ResolvedExpression, outer: Bool = false) -> Bool {
+        if case .rangeOperation(let symbol, let a, let b, _) = term.node, ["&&", "@>", "<@"].contains(symbol) {
+            return PushdownSafety.value(a, outer: outer) && PushdownSafety.value(b, outer: outer)
+        }
+        return PushdownSafety.predicate(term, outer: outer)
+    }
+
+    private static func sibling(_ value: ResolvedExpression) -> Bool {
+        if case .outerColumn(let reference) = value.node { return reference.depth == 1 }
+        if case .convert(let child, _) = value.node { return sibling(child) }
+        return false
+    }
+
+    static func commutator(_ function: ResolvedFunction) -> String? {
+        HostScope.registry?.operators(function.name).first(where: { $0.function == function.hostID })?.commutator
+    }
+
+    private static func match(key: ResolvedExpression, opclass: GistOpclass, terms: [ResolvedExpression],
                               allowOuter: Bool, subqueryOperands: Bool) -> Component? {
+        let column: Int
+        if case .column(let ordinal) = key.node { column = ordinal } else { column = -1 }
         func isKey(_ expression: ResolvedExpression) -> Bool {
-            if case .column(let ordinal) = representationOperand(expression).node { return ordinal == column }; return false
+            ExpressionIdentity.sameIndexKey(key, expression) || ExpressionIdentity.sameIndexKey(key, representationOperand(expression))
         }
         func isSource(_ expression: ResolvedExpression) -> Bool {
-            if allowOuter { if case .outerColumn = representationOperand(expression).node { return true }; return false }
+            if allowOuter { return sibling(expression) }
             return FunctionResolver.isConstant(expression, subqueries: subqueryOperands)
         }
-        func result(_ source: ResolvedExpression, _ strategy: GistStrategy) -> Component? {
-            guard isSource(source) else { return nil }
-            // Range-element containment has no scan strategy in this slice.
-            if opclass.isRange, source.type?.type != opclass.type.type { return nil }
-            return Component(column: column, opclass: opclass, operand: source, strategy: strategy)
-        }
-        for conjunct in QueryEstimate.conjuncts(predicate) {
+        for (ordinal, conjunct) in terms.enumerated() {
+            func result(_ source: ResolvedExpression, _ strategy: GistStrategy) -> Component? {
+                guard isSource(source) else { return nil }
+                if opclass.isRange, source.type?.type != opclass.type.type { return nil }
+                return Component(column: column, opclass: opclass, operand: source, strategy: strategy, conjunct: ordinal)
+            }
             switch conjunct.node {
             case .rangeOperation(let operation, let a, let b, _) where opclass.isRange:
                 if operation == "&&" {
                     if isKey(a), let plan = result(b, .overlaps) { return plan }
                     if isKey(b), let plan = result(a, .overlaps) { return plan }
                 } else if operation == "@>", isKey(a), let plan = result(b, .contains) { return plan }
-            case .call(let function) where opclass.isHost && function.hostOperator && function.arguments.count == 2:
-                // `col SYMBOL q`, col uncast, over a listed (symbol, right type) (host-types.md §7.2).
-                guard case .column(let ordinal) = function.arguments[0].node, ordinal == column,
-                      function.arguments[0].type?.type == opclass.type.type,
-                      let right = function.arguments[1].type?.type.name,
-                      opclass.host!.operators.contains(where: { $0.symbol == function.name && $0.right == right }),
-                      isSource(function.arguments[1]) else { continue }
-                return Component(column: column, opclass: opclass, operand: function.arguments[1], strategy: .host(function.name))
-            case .binary("=", let a, let b, _) where opclass.isHost:
-                guard opclass.host?.operators.contains(where: { $0.symbol == "=" && $0.right == opclass.type.type.name }) == true else { continue }
-                if isKey(a), let plan = result(b, .host("=")) { return plan }
-                if isKey(b), let plan = result(a, .host("=")) { return plan }
-            case .binary("=", let a, let b, _) where !opclass.isRange && !opclass.isHost:
-                if isKey(a), let plan = result(b, .equal) { return plan }
-                if isKey(b), let plan = result(a, .equal) { return plan }
+                else if operation == "<@", isKey(b), let plan = result(a, .contains) { return plan }
+            case .call(let function) where opclass.isHost:
+                guard let host = opclass.host, function.nullBehavior == "propagates",
+                      FunctionResolver.text(function.metadata.metadata, "volatility") != "volatile" else { continue }
+                if function.hostOperator, function.arguments.count == 2 {
+                    for i in 0...1 where isKey(function.arguments[i]) {
+                        let source = function.arguments[1-i]
+                        guard let symbol = i == 0 ? function.name : commutator(function),
+                              host.operators.contains(where: { $0.symbol == symbol && $0.right == source.type?.type.name }),
+                              let plan = result(source, .host(symbol)) else { continue }
+                        return plan
+                    }
+                } else if !function.hostOperator {
+                    for i in function.arguments.indices where isKey(function.arguments[i]) {
+                        guard let entry = host.predicateBounds.first(where: { $0.function == function.hostID && $0.indexedArguments.contains(i) }) else { continue }
+                        var operands = function.arguments
+                        operands.remove(at: i)
+                        guard let first = operands.first, !allowOuter || operands.contains(where: sibling),
+                              operands.allSatisfy({ allowOuter && sibling($0) || FunctionResolver.isConstant($0) && PushdownSafety.value($0) }) else { continue }
+                        return Component(column: column, opclass: opclass, operand: first, strategy: .host(function.name),
+                            additional: Array(operands.dropFirst()), predicate: entry, position: i, conjunct: ordinal)
+                    }
+                }
+            case .binary("=", let a, let b, _) where !opclass.isRange:
+                if let host = opclass.host, !host.operators.contains(where: { $0.symbol == "=" && $0.right == opclass.type.type.name }) { continue }
+                let strategy: GistStrategy = opclass.isHost ? .host("=") : .equal
+                if isKey(a), let plan = result(b, strategy) { return plan }
+                if isKey(b), let plan = result(a, strategy) { return plan }
             default: break
             }
         }
@@ -134,8 +176,13 @@ internal struct GistScanPlan {
         unmetered.outerRows = context.outerRows
         unmetered.functions = context.functions
         unmetered.collatedKey = context.collatedKey
-        try context.subqueries.foldReached([operand], context: context)
+        try context.subqueries.foldReached(component.operands, context: context)
         unmetered.subqueries = context.subqueries
+        if let predicate = component.predicate {
+            let values = try component.operands.map { try unmetered.evaluate($0) }
+            if values.contains(where: \.isNull) { return nil }
+            return .test(predicate.prepare(component.position, values))
+        }
         let value = try unmetered.evaluate(operand)
         // A wider integer probe outside the key type cannot equal any row.
         // Do not narrow it with a value cast (or wrap its key bytes).

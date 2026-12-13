@@ -123,14 +123,14 @@ internal enum CatalogExpressionPolicy {
             switch expression.kind {
             case .column where isDefault: throw JedError("0A000", "cannot use column reference in DEFAULT expression")
             case .parameter(let index): throw JedError("42P02", "there is no parameter $\(index)")
-            case .scalarQuery, .exists, .memberQuery, .quantifiedQuery:
+            case .scalarQuery, .arrayQuery, .exists, .memberQuery, .quantifiedQuery:
                 throw JedError("0A000", isDefault ? "cannot use subquery in DEFAULT expression" : "cannot use subquery in check constraint")
             case .call(let call):
                 if call.over != nil || call.overName != nil {
                     throw JedError("42P20", isDefault ? "window functions are not allowed in DEFAULT expressions" : "window functions are not allowed in check constraints")
                 }
                 if GeneratedSpec.functions.contains(where: { $0.name == call.name.description && $0.kind == "aggregate" })
-                    || AggregatePlan.isHostAggregate(call.name.description) {
+                    || AggregatePlan.isHostAggregate(call) {
                     throw JedError("42803", isDefault ? "aggregate functions are not allowed in DEFAULT expressions" : "aggregate functions are not allowed in check constraints")
                 }
             default: break

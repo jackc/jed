@@ -29,6 +29,7 @@ internal struct StoredIndexPlan {
     let ordered: OrderedIndexPlan
     let opclasses: [GistOpclass]?
     let ginOpclasses: [GinOpclass]?
+    var editMeter: CostMeter?
     var touched: [Int] { ordered.touched }
 
     static func resolve(table: CatalogTable, index: CatalogIndex, snapshot: DomainSnapshot,
@@ -51,8 +52,8 @@ internal struct StoredIndexPlan {
             }
         } else { gin = nil }
         let plan = try OrderedIndexPlan.resolve(table: table, index: ordinary, snapshot: snapshot,
-            settings: settings, context: context, orderedKeys: gin == nil)
-        return StoredIndexPlan(index: index, ordered: plan, opclasses: ops, ginOpclasses: gin)
+            settings: settings, context: context, orderedKeys: index.kind == 0)
+        return StoredIndexPlan(index: index, ordered: plan, opclasses: ops, ginOpclasses: gin, editMeter: context.meter)
     }
     func prefix(_ value: @escaping (Int) throws -> SQLValue) throws -> OrderedIndexPlan.Prefix? {
         guard ginOpclasses == nil else { return nil }
@@ -85,11 +86,13 @@ internal struct StoredIndexPlan {
         try row(value, storageKey: storageKey).entries
     }
     func insert(_ entry: Entry, into store: inout TableStore, netStaging: Bool) throws {
-        if ginOpclasses != nil { try store.editGIN(term: entry.term, key: entry.storageKey, insert: true, netStaging: netStaging) }
+        if store.gistEdit != nil { try store.editGist(entry.bytes, insert: true, meter: editMeter, net: netStaging) }
+        else if ginOpclasses != nil { try store.editGIN(term: entry.term, key: entry.storageKey, insert: true, netStaging: netStaging) }
         else { try store.put(PackedRecord(key: entry.bytes, cells: []), netStaging: netStaging) }
     }
     func remove(_ entry: Entry, from store: inout TableStore, netStaging: Bool) throws {
-        if ginOpclasses != nil { try store.editGIN(term: entry.term, key: entry.storageKey, insert: false, netStaging: netStaging) }
+        if store.gistEdit != nil { try store.editGist(entry.bytes, insert: false, meter: editMeter, net: netStaging) }
+        else if ginOpclasses != nil { try store.editGIN(term: entry.term, key: entry.storageKey, insert: false, netStaging: netStaging) }
         else { try store.remove(entry.bytes) }
     }
     func apply(_ changes: [Change], to store: inout TableStore, twoPass: Bool, netStaging: Bool) throws {
@@ -133,6 +136,13 @@ internal struct StoredIndexPlan {
     }
     func rebuild(_ store: TableStore, snapshot: inout DomainSnapshot) throws {
         guard let ops = opclasses else { return }
+        var pending = store
+        pending.finishGist()
+        snapshot.setIndexStore(index.name, pending)
+        if let edited = store.gistEdit {
+            snapshot.setGistTree(index.name, edited)
+            return
+        }
         var cursor = store.cursor(); defer { cursor.close() }
         var keys: [[UInt8]] = []
         while let record = try cursor.next() { keys.append(record.key) }

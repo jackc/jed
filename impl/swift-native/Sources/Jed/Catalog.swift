@@ -213,15 +213,28 @@ internal struct CatalogIndex: Sendable {
     var opclasses: [OpclassDependency] = []
 
     func gistOpclasses(_ rowTypes: [TypeDescriptor]) throws -> [GistOpclass] {
-        var descriptors = expressionTypes.makeIterator()
+        var descriptors = expressionTypes.makeIterator(), dependencies = opclasses.makeIterator()
+        func resolve(_ type: TypeDescriptor) throws -> GistOpclass {
+            if case .host(let reference) = type.type, reference.gist != nil {
+                guard let dependency = dependencies.next(), dependency.type == reference else {
+                    throw JedError.corruption("missing GiST operator class")
+                }
+                var op = try GistOpclass(type: type)
+                // Stale indexes retain the same opaque bound codec. Admission
+                // checks the recorded identity before invoking any routines.
+                if let named = reference.gistClass(dependency.name) { op.host = named }
+                return op
+            }
+            return try GistOpclass(type: type)
+        }
         return try keys.map { key in
             switch key {
             case .column(let ordinal):
                 guard rowTypes.indices.contains(ordinal) else { throw JedError.corruption("invalid GiST column") }
-                return try GistOpclass(type: rowTypes[ordinal])
+                return try resolve(rowTypes[ordinal])
             case .expression:
                 guard let type = descriptors.next() else { throw JedError.corruption("missing GiST expression descriptor") }
-                return try GistOpclass(type: CatalogTypeUse(type).resolve([:]))
+                return try resolve(CatalogTypeUse(type).resolve([:]))
             }
         }
     }

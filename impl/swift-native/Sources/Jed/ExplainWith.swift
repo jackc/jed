@@ -9,17 +9,9 @@ internal final class ExplainWithPlan {
     init(_ plan: WritableCTEPlan, snapshot: DomainSnapshot, settings: SessionSettings,
          context: ExpressionContext) throws {
         self.plan = plan; self.profileIdentity = QueryProfileIdentity()
-        // Early WITH resolution counts DML syntax to choose execution modes.
-        // Only references already resolved in query bodies move a definition's
-        // display subtree beneath its reference; late DML references do not.
-        var references = Dictionary(uniqueKeysWithValues: plan.bindings.map { (ObjectIdentifier($0), $0.references) })
-        let mutationStatements = plan.bindings.compactMap(\.mutation) + (WritableCTEPlan.isMutation(plan.body) ? [plan.body] : [])
-        for statement in mutationStatements {
-            for (name, count) in CTEReferenceCounts.count(statement) {
-                if let binding = plan.visibleBindings[name] { references[ObjectIdentifier(binding), default: 0] -= count }
-            }
-        }
-        inlineAtReference = Set(references.filter { $0.value > 0 }.map(\.key))
+        // Single-use DML readers own their expanded plan, including any
+        // predicate moved into it during mutation preparation.
+        inlineAtReference = Set(plan.bindings.filter { $0.references > 0 }.map(ObjectIdentifier.init))
         let domains = QueryDomains.statement(snapshot: snapshot, settings: settings)
         var visible: [SQLText: CTEBinding] = [:], prepared: [ObjectIdentifier: MutationExecutor.Preparation] = [:]
         func resolve(_ statement: SQLStatement, visible: [SQLText: CTEBinding]) throws -> MutationExecutor.Preparation {

@@ -53,7 +53,7 @@ internal struct ExclusionValidation {
         for ordinal in ops.indices {
             if try !ops[ordinal].matches(a.bounds[ordinal], query: b.queries[ordinal], strategy: strategies[ordinal], leaf: true) { return false }
             if case .host = strategies[ordinal] {
-                if let op = try definition.elements[ordinal].hostOperator(settings.environment) {
+                if let op = try definition.elements[ordinal].hostOperator(settings.environment, selected: ops[ordinal].host) {
                     let result = try settings.environment.functions[Int(op.function)].evaluate([a.values[ordinal], b.values[ordinal]])
                     guard case .boolean(true) = result else { return false }
                 } else if try ValueComparison.total(a.values[ordinal], b.values[ordinal], type: ops[ordinal].type) != 0 { return false }

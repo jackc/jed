@@ -1,9 +1,27 @@
-/// Opening preserves stored definitions and stale index pins. Only an entirely
-/// absent referenced collation prevents opening; dependency skew is enforced at
-/// the operation that would use or maintain the affected object.
+/// Opening preserves stored definitions and stale index pins. Collations and
+/// type spellings must resolve before open. Kernel availability and version
+/// skew are checked at the operation using the affected object.
 internal enum CatalogEnvironment {
     static func validate(_ image: CatalogImage, environment: Environment) throws {
         for pin in image.collations.sorted(by: { $0.name < $1.name }) { _ = try verdict(pin, environment: environment) }
+        guard !image.definitions.isEmpty else { return }
+        // SQL definitions store names, not directory indexes. A referenced
+        // host type can therefore be supplied solely by the opening environment.
+        var names = Set(try TypeDirectory.build(image).entries.map(\.name))
+        names.formUnion(image.enums.map(\.name))
+        names.formUnion(image.domains.map(\.name))
+        names.formUnion(image.composites.map(\.name))
+        names.formUnion(image.tables.map(\.name))
+        for definition in image.definitions {
+            for spelling in definition.typeSpellings {
+                let base = spelling.description.hasSuffix("[]") ? try SQLText(String(spelling.description.dropLast(2))) : spelling
+                guard names.contains(base) || environment.hosts.type(base) != nil ||
+                      TypeRules.scalar(named: base) != nil || GeneratedSpec.ranges.contains(where: { $0.id == base.description }) ||
+                      DefinitionDDL.pseudo.contains(base.description) else {
+                    throw JedError.corruption("definition \(definition.key) names a type the file does not hold: \(spelling)")
+                }
+            }
+        }
     }
 
     /// False is a readable but stale pin. Missing loaded data is the stronger
@@ -43,16 +61,26 @@ internal enum CatalogEnvironment {
         }
     }
 
+    static func opclassesMatch(_ index: CatalogIndex, environment: Environment) -> Bool {
+        guard index.kind != 0 else { return true }
+        return index.opclasses.allSatisfy { dependency in
+            guard let host = environment.hosts.type(dependency.type.sqlName) else { return false }
+            if index.kind == 1 {
+                guard let op = host.gin, op.name == dependency.name.description else { return false }
+                return dependency.component == (op.componentID ?? host.componentID) && dependency.version == (op.version ?? host.version)
+            }
+            guard let op = host.gistClass(dependency.name) else { return false }
+            return dependency.component == (op.componentID ?? host.componentID) && dependency.version == (op.version ?? host.version)
+        }
+    }
+
     static func checkIndex(_ index: CatalogIndex, table: CatalogTable, image: CatalogImage, environment: Environment,
                            borrowedTypes: TypeNamespace = [:], rowTypes: [TypeDescriptor]? = nil) throws {
         try IndexDependencies.validateZones(index, environment: environment)
-        for dependency in index.opclasses {
-            guard index.kind == 2, let host = environment.hosts.type(dependency.type.sqlName),
-                  let opclass = host.gist, opclass.name == dependency.name.description,
-                  host.componentID == dependency.component, host.version == dependency.version else {
-                throw JedError("XX002", "stored operator class does not match the environment")
-            }
+        guard opclassesMatch(index, environment: environment) else {
+            throw JedError("XX002", "stored operator class does not match the environment")
         }
+        try StoredExpressionDependencies.validateTypes(index.hosts, environment: environment)
         // Resolve only definition metadata; this never evaluates a stored row or
         // calls a host kernel. Fresh nominal IDs cannot escape this check.
         let types = try image.resolvedTypes(catalogID: 0, borrowedTypes: borrowedTypes)
@@ -70,14 +98,14 @@ internal enum CatalogEnvironment {
                 try checkCollation(columns[ordinal].type.collation, image: image, environment: environment)
             case .expression(let definition):
                 guard let syntax = definition.parsed else { throw JedError("XX003", "stored index expression cannot be parsed") }
-                let expression = try resolver.resolve(syntax)
+                let expression = try StoredExpressionDependencies.bound(index.hosts) { try resolver.resolve(syntax) }
                 try checkCollation(ExpressionCollation.derive(expression, storage: true).orderingName(), image: image, environment: environment)
                 expressions.append(expression)
             }
         }
         if let definition = index.predicate {
             guard let syntax = definition.parsed else { throw JedError("XX003", "stored index predicate cannot be parsed") }
-            expressions.append(try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean))))
+            expressions.append(try StoredExpressionDependencies.bound(index.hosts) { try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean))) })
         }
         try StoredExpressionDependencies.walk(expressions) { expression in
             try checkCollation(expression.collation?.name, image: image, environment: environment)

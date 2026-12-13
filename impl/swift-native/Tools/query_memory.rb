@@ -8,7 +8,7 @@ require "tmpdir"
 
 # An opt-in acceptance adapter. No engine or shared default task depends on it.
 module SwiftQueryMemory
-  BASELINE = "f923bb69e57540f50d301033f521203c963cc263"
+  BASELINE = "d2ba131fb81233097f52e990f197be703a02fb75"
   CORPUS = File.join(SwiftNativeTasks::PACKAGE, "Tests/JedTests/Fixtures/Corpus")
   LIVE = File.join(SwiftNativeTasks::ROOT, "spec/conformance/suites")
   MODES = %w[memory disk disk-spill].freeze

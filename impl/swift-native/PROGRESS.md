@@ -1,9 +1,41 @@
 # Swift experiment progress
 
-## Partial v91 refresh (2026-12-12)
+## Authorized v91 refresh (2026-12-12)
+
+The experiment pins `d2ba131fb81233097f52e990f197be703a02fb75`.
+[Verification](VERIFICATION.md) records the complete SQL run and explicit
+storage modes, current host and storage checks and the scope of each matrix.
+
+- Implement SQL definitions for scalar, set and window functions, operators,
+  aggregates and casts. Bind them in a private host environment at the statement
+  snapshot. Check type spellings at open and concrete host signatures before
+  invoking a persisted expression. Preserve dependency roles through overloads,
+  folding, schema changes and concurrent catalog publication.
+- Extend the host API for polymorphic signatures, codecs, strictness and trap
+  facts, execution context, ordered and moving aggregates, and set and window
+  output. Cover host GIN term classes and GiST operator classes with generated
+  fixtures, reopen and rekey checks.
+- Implement GiST path edits and savepoint restoration, lazy branch traversal,
+  expression and exclusion keys, nearest ordering, bound rechecks and
+  shape-preserving image rewrites. Preserve opaque index expressions during
+  unrelated writes.
+- Resolve scalar FROM calls and ARRAY subqueries, domain checks on expanded
+  JSON rows and SQL routine results, named record comparisons, mixed float
+  estimates, correlated subqueries and CTE folds. Update fixed-order join
+  estimates, lateral plans, DISTINCT ON pushdown and cost charges.
+- Have every snapshot refresh bind the handle's host registry. Backup and
+  page-client refreshes retain their GiST classes and use the same scan costs.
+  Store the layouts extension's scalar component identity with its full
+  argument signature.
+- Account for the full-width driver of a costed N-way join even when only
+  a fixed step has a staged index probe. Admit safe predicates into a
+  parenthesized lateral body before joining. Validate a routine's table-row
+  shape before allocating an ALTER rewrite buffer.
+
+## Earlier v91 checkpoint at 75c6c26fe (2026-12-12)
 
 The target moved from v75 to `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`.
-[Verification](VERIFICATION.md) records the current scope and outstanding failures.
+[Verification](VERIFICATION.md) records the scope and failures at that checkpoint.
 
 - Read and preserve the four SQL definition catalog groups, type-directory flags,
   stored signature slots and roles, expression-key descriptors and host opclass
@@ -36,7 +68,7 @@ The target moved from v75 to `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`.
   argument lists before reporting an invalid modifier.
 
 SQL routine creation, family and polymorphic signatures, set, aggregate and
-window coverage remain incomplete.
+window coverage were incomplete at this checkpoint.
 
 ## Authorized v75 refresh (2026-12-08)
 

@@ -31,11 +31,13 @@ extension CatalogDDL {
             || definition.predicate.map({ GeneratedColumns.readsVirtual($0, table: table) }) == true {
             throw GeneratedColumns.virtualUse("indexes")
         }
+        var priorClasses = (replacing?.opclasses ?? []).makeIterator()
+        var classes: [CatalogIndex.OpclassDependency] = []
         for key in definition.keys {
             let expression = unwrapped(key.expression)
             if kind == 1, key.indexExpression { throw JedError("0A000", "an expression key on a \(method) index is not supported yet") }
             try CatalogExpressionPolicy.validate(expression, isDefault: false)
-            let resolved = try resolver.resolve(expression)
+            let resolved = try StoredExpressionDependencies.bound(replacing?.hosts) { try resolver.resolve(expression) }
             var part: SQLText
             if case .column(let ordinal) = resolved.node, !key.indexExpression {
                 keys.append(.column(ordinal)); part = table.columns[ordinal].name
@@ -46,11 +48,19 @@ extension CatalogDDL {
             }
             _ = try IndexDependencies.resolve([resolved], environment: settings.environment)
             guard let type = resolved.type else { throw JedError("42P18", "could not determine index expression type") }
-            if let name = key.opclass {
-                // Only the default opclass's own name is accepted (host-types.md §7.3).
-                var accepted = false
-                if kind == 2, case .host(let reference) = type.type, reference.gist?.name == name.description { accepted = true }
-                guard accepted else { throw JedError("42704", "operator class \"\(name)\" does not exist for access method \"\(method)\"") }
+            if kind == 1, case .host(let reference) = type.type, let op = reference.gin {
+                guard key.opclass == nil || key.opclass?.description == op.name else {
+                    throw JedError("42704", "operator class does not exist for access method gin")
+                }
+                classes.append(.init(type: reference, name: try SQLText(op.name), component: op.componentID ?? reference.componentID,
+                                     version: op.version ?? reference.version))
+            } else if kind == 2, case .host(let reference) = type.type, reference.gist != nil {
+                let name = key.opclass ?? priorClasses.next()?.name
+                guard let op = reference.gistClass(name) else { throw JedError("42704", "operator class does not exist for access method gist") }
+                classes.append(.init(type: reference, name: try SQLText(op.name), component: op.componentID ?? reference.componentID,
+                                     version: op.version ?? reference.version))
+            } else if let name = key.opclass {
+                throw JedError("42704", "operator class \"\(name)\" does not exist for access method \"\(method)\"")
             }
             if kind != 0 {
                 if kind == 1 { _ = try GinOpclass(type: type) }
@@ -81,7 +91,7 @@ extension CatalogDDL {
         if let syntax = definition.predicate {
             guard kind != 1 else { throw JedError("0A000", "a partial (WHERE) \(method) index is not supported yet") }
             try CatalogExpressionPolicy.validate(syntax, isDefault: false)
-            let resolved = try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean)))
+            let resolved = try StoredExpressionDependencies.bound(replacing?.hosts) { try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean))) }
             guard resolved.type == nil || resolved.type?.type == .scalar(.boolean) else { throw JedError("42804", "argument of WHERE must be boolean").at(syntax.expressionLocation) }
             expressions.append(resolved); predicate = try CatalogSQL.expression(syntax, source: source)
         }
@@ -109,12 +119,9 @@ extension CatalogDDL {
                     default: throw JedError("42704", "unsupported GiST key type")
                     }
                 }
-                if case .host(let host) = type.type, let opclass = host.gist {
-                    index.opclasses.append(.init(type: host, name: try SQLText(opclass.name),
-                                                  component: host.componentID, version: host.version))
-                }
             }
         }
+        index.opclasses = classes
         index.hosts = dependencies.hosts; index.dynamicZones = dependencies.dynamicZones; index.zones = dependencies.zones
         if let replacing {
             index.isConstraint = replacing.isConstraint

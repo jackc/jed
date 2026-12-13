@@ -64,12 +64,24 @@ fn run() -> Result<()> {
             .load_time_zone_data(&std::fs::read(PathBuf::from(&a[2]).join("tzdata.jtz"))?)?;
     }
     if a[5] == "full" {
+        builder = builder.register_type(jed::HostType::new_int(
+            "cents", "jed.test/cents", jed::HostIntClass::Int64,
+            |text: &str| text.parse::<i64>().map_err(|_|
+                EngineError::new(SqlState::InvalidTextRepresentation, "invalid cents")),
+            |n: i64| n.to_string(),
+        ))?.register_function(
+            HostFunction::new("cent_val", vec!["cents"], "i64",
+                Box::new(|_, args| args[0].as_host_int().map(Value::Int).ok_or_else(||
+                    EngineError::new(SqlState::DatatypeMismatch, "expected cents"))))
+                .volatility(Volatility::Immutable)
+                .component_id("jed.test/cent_val"),
+        )?;
         builder = builder.register_function(
             HostFunction::new(
                 "geo_hash",
                 vec![ScalarType::Int64],
                 ScalarType::Int64,
-                Box::new(|v| {
+                Box::new(|_, v| {
                     let Value::Int(n) = v[0] else {
                         return Err(EngineError::new(
                             SqlState::DatatypeMismatch,
@@ -82,10 +94,31 @@ fn run() -> Result<()> {
                 }),
             )
             .volatility(Volatility::Immutable)
-            .cross_core(true)
             .component_id("com.example/geo_hash")
             .semantic_version(1),
         )?;
+        for function in [
+            HostFunction::new("gen_hash", vec!["family:integer"], "same_as_input",
+                Box::new(|_, args| match args[0] {
+                    Value::Int(n) => n.checked_mul(10).map(Value::Int).ok_or_else(||
+                        EngineError::new(SqlState::NumericValueOutOfRange, "host overflow")),
+                    _ => Err(EngineError::new(SqlState::DatatypeMismatch, "expected integer")),
+                })),
+            HostFunction::new("gen_first", vec!["anyarray"], "anyelement",
+                Box::new(|_, args| match &args[0] {
+                    Value::Array(a) => Ok(a.elements.first().cloned().unwrap_or(Value::Null)),
+                    _ => Err(EngineError::new(SqlState::DatatypeMismatch, "expected array")),
+                })),
+            HostFunction::new("gen_mix", vec!["family:integer", "i64"], "i64",
+                Box::new(|_, args| match (&args[0], &args[1]) {
+                    (Value::Int(a), Value::Int(b)) => a.checked_add(*b).map(Value::Int).ok_or_else(||
+                        EngineError::new(SqlState::NumericValueOutOfRange, "host overflow")),
+                    _ => Err(EngineError::new(SqlState::DatatypeMismatch, "expected integers")),
+                })),
+        ] {
+            builder = builder.register_function(function.volatility(Volatility::Immutable)
+                .component_id("com.example/gen").semantic_version(1))?;
+        }
         // The example extensions the host-type fixtures need (host-types.md §11).
         builder = jed::hostext::inet::register(builder)?;
         builder = jed::hostext::layouts::register(builder)?;

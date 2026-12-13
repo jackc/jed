@@ -68,13 +68,27 @@ internal enum RelationPushdown {
             let columns = PushdownSafety.columns(term)
             guard state.kind != "full", !columns.isEmpty,
                   PushdownSafety.predicate(term, parameters: work.parameters, planningProbe: work.planningProbe), let target = state.inputs.first(where: { item in
-                guard !item.nullable, item.plan.lateralColumns.isEmpty,
+                guard !item.nullable,
                       columns.allSatisfy({ $0 >= item.offset && $0 < item.offset + item.plan.columns.count }) else { return false }
                 guard let kind = state.kind else { return true }
                 let onRight = item.offset >= state.leftCount
                 return kind == "inner" || kind == "cross" || kind == "left" && onRight || kind == "right" && !onRight
             }) else { state.residual.append(term); continue }
             let local = map(term) { $0 - target.offset }
+            // Keep the original correlated slots on every arm of the body.
+            // A dependent input has no independent scan filter.
+            if case .lateralDerived(let body, let settings) = target.plan.body,
+               BodyPushdown.admits(body, columns: PushdownSafety.columns(local), matchingSafe: PushdownSafety.preservesEquality(local)) {
+                let result = PushdownValue(body)
+                work.append { work in
+                    target.plan.body = .lateralDerived(result.value, settings)
+                    enqueueTerms(state, work: work)
+                }
+                BodyPushdown.enqueue(local, to: body, settings: settings, work: work, result: result)
+                return
+            }
+            // A parenthesized join is a derived body with its own lateral
+            // fence. Its outputs can still accept a safe body predicate.
             if case .derived(let body, let settings) = target.plan.body,
                BodyPushdown.admits(body, columns: PushdownSafety.columns(local), matchingSafe: PushdownSafety.preservesEquality(local)) {
                 let result = PushdownValue(body)
@@ -85,6 +99,7 @@ internal enum RelationPushdown {
                 BodyPushdown.enqueue(local, to: body, settings: settings, work: work, result: result)
                 return
             }
+            guard target.plan.lateralColumns.isEmpty else { state.residual.append(term); continue }
             if case .cte(let reference) = target.plan.body, let body = reference.inlinePlan,
                BodyPushdown.admits(body, columns: PushdownSafety.columns(local), matchingSafe: PushdownSafety.preservesEquality(local)) {
                 let result = PushdownValue(body)

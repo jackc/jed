@@ -24,7 +24,9 @@ final class ExpressionBoundaryTests: XCTestCase {
         let resolver = ExpressionResolver()
         let array = ExpressionResolver.Operand(try SQLParser("ARRAY[$1, 1]").parseExpressionOnly(), resolver: resolver)
         let narrow = TypeDescriptor(.array(.scalar(.i16))), wide = TypeDescriptor(.array(.scalar(.i64)))
-        XCTAssertEqual(try array.resolve(expected: narrow).type, narrow)
+        // The i16 hint can constrain the parameter, but the i32 literal
+        // still widens the array expression to i32[] (types.md §5).
+        XCTAssertEqual(try array.resolve(expected: narrow).type, TypeDescriptor(.array(.scalar(.i32))))
         XCTAssertEqual(try array.resolve(expected: wide).type, wide)
         XCTAssertEqual(resolver.parameters[1]?.type, .scalar(.i64))
         XCTAssertThrowsError(try array.resolve(expected: TypeDescriptor(.array(.scalar(.text))))) {
@@ -105,7 +107,7 @@ final class ExpressionBoundaryTests: XCTestCase {
         for sql in ["COALESCE($1, 1)", "CASE WHEN true THEN $1 ELSE 1 END", "GREATEST($1, 1)"] {
             let resolver = ExpressionResolver()
             _ = try resolver.resolve(SQLParser(sql).parseExpressionOnly())
-            XCTAssertEqual(resolver.parameters[1]?.type, .scalar(.i64))
+            XCTAssertEqual(resolver.parameters[1]?.type, .scalar(.i32))
             XCTAssertThrowsError(try resolver.resolve(SQLParser("$1::text").parseExpressionOnly())) { error in
                 XCTAssertEqual((error as? JedError)?.code, "42804")
             }
@@ -146,6 +148,7 @@ final class ExpressionBoundaryTests: XCTestCase {
                     switch name {
                     case "inet": try JedInetExtension.register(&fileBuilder)
                     case "layouts": try JedLayoutsExtension.register(&fileBuilder)
+                    case "tiers": try JedTiersExtension.register(&fileBuilder)
                     default: XCTFail("unknown extension \(name) in \(file.lastPathComponent)")
                     }
                 }

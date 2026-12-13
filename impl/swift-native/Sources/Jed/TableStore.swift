@@ -4,6 +4,18 @@ internal final class StorageRevision: Sendable {}
 /// A store owns a packed tree and only the accounting metadata of pending
 /// versions. Statement, savepoint, and cursor copies share immutable tree nodes.
 internal struct TableStore: Sendable {
+    /// Statement-private GiST path. No flat leaf shadow on an incremental edit.
+    var gistEdit: GistTree?
+    mutating func editGist(_ key: [UInt8], insert: Bool, meter: CostMeter?, net: Bool) throws {
+        guard let current = gistEdit else { throw JedError.corruption("missing GiST edit root") }
+        gistEdit = try current.edit(key, inserting: insert, capacity: tree.codec.capacity, meter: meter)
+        if insert { stage(key, bytes: Int64(key.count), net: net) } else { unstage(key) }
+        revision = StorageRevision()
+    }
+    mutating func finishGist() {
+        gistEdit = nil
+        tree = BPlusTree(codec: tree.codec, types: [])
+    }
     /// Stored fields live in one copy-on-write box, so passing this value
     /// around costs one retain instead of a field-by-field copy.
     private final class Storage: @unchecked Sendable {

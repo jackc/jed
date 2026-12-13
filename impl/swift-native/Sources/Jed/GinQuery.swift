@@ -44,7 +44,8 @@ internal indirect enum GinQueryTree: Sendable {
     }
 }
 
-internal enum GinStrategy: Sendable {
+internal enum GinStrategy: Sendable, Equatable {
+    case host(String)
     case contains, contained, overlaps, member, equal
     case jsonContains, jsonHasKey, jsonHasAnyKey, jsonHasAllKeys
 }
@@ -54,7 +55,13 @@ internal extension GinOpclass {
     func query(_ value: SQLValue, strategy: GinStrategy) throws -> GinQuery {
         if value.isNull { return .empty }
         var terms: [[UInt8]] = [], any = false
-        if isJSON {
+        if case .host(let symbol) = strategy, let host {
+            let extracted = host.extractQuery(symbol, value)
+            if extracted.mode == .everything { return .fullScan }
+            any = extracted.mode == .any
+            terms = Self.hostTerms(extracted.terms)
+            if terms.isEmpty { return any ? .empty : .fullScan }
+        } else if isJSON {
             switch (strategy, value) {
             case (.jsonContains, .jsonb(let document)):
                 terms = try GinTerms.jsonIndex(document)

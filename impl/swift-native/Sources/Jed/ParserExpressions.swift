@@ -124,7 +124,14 @@ extension SQLParser {
                 advance(); return expressionNode(.number("-" + raw), from: start)
             }
             try deepen(); defer { depth -= 1 }
-            return expressionNode(.unary("-", try unaryExpression()), from: start)
+            let operand = try unaryExpression()
+            var folded = operand
+            while case .parenthesized(let child) = folded.kind { folded = child }
+            if case .number(let raw) = folded.kind {
+                let number = raw.hasPrefix("-") ? String(raw.dropFirst()) : "-" + raw
+                return expressionNode(.number(number), from: start)
+            }
+            return expressionNode(.unary("-", operand), from: start)
         }
         return try postfixExpression()
     }
@@ -190,6 +197,10 @@ extension SQLParser {
         if keyword == "row" && symbol("(", 1) {
             advance(); advance(); return expressionNode(.row(try expressionList(close: ")", allowEmpty: true)), from: start)
         }
+        if keyword == "array" && symbol("(", 1) && queryStart(at: cursor + 2) {
+            advance(); advance(); let body = try nestedQuery(); try expectSymbol(")")
+            return expressionNode(.arrayQuery(body), from: start)
+        }
         if keyword == "array" && symbol("[", 1) {
             advance(); advance(); return expressionNode(.array(try expressionList(close: "]", allowEmpty: true)), from: start)
         }
@@ -249,9 +260,7 @@ extension SQLParser {
             if isChar { name = SQLText(validatedUTF8: Array("bpchar".utf8)) }
             var type = SQLTypeSyntax(name: name, span: span(start))
             try expectSymbol("(")
-            type.modifiers.append(try integerSpelling(signed: true))
-            if eatSymbol(",") { type.modifiers.append(try integerSpelling(signed: true)) }
-            try expectSymbol(")")
+            try typeModifiers(&type)
             if ["time", "timestamp"].contains(name.description), let suffix = timestampZoneSuffix() {
                 type.name = SQLText(validatedUTF8: Array((name.description + " " + suffix).utf8))
             }

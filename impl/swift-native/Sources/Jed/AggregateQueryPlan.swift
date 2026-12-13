@@ -97,7 +97,7 @@ internal struct AggregateQueryPlan {
         .union(["json_object_agg", "jsonb_object_agg", "json_object_agg_unique", "jsonb_object_agg_unique",
                 "mode", "percentile_disc", "percentile_cont", "grouping"])
     static func isAggregate(_ call: SQLCall) -> Bool {
-        names.contains(call.name.description) || AggregatePlan.isHostAggregate(call.name.description) || (!call.withinGroup.isEmpty && ["rank", "dense_rank", "percent_rank", "cume_dist"].contains(call.name.description))
+        names.contains(call.name.description) || AggregatePlan.isHostAggregate(call) || (!call.withinGroup.isEmpty && ["rank", "dense_rank", "percent_rank", "cume_dist"].contains(call.name.description))
     }
     static func containsAggregate(_ expression: SQLExpression) -> Bool {
         var work = [expression]
@@ -235,10 +235,17 @@ internal struct AggregateQueryPlan {
             guard call.arguments.allSatisfy({ $0.name == nil && !$0.variadic }) else { throw JedError("42883", "aggregate named or variadic arguments are not supported") }
             if !call.withinGroup.isEmpty {
                 let name = call.name.description, hypothetical = AggregateOrderedSet.hypothetical.contains(call.name.description)
-                guard hypothetical || AggregateOrderedSet.ordered.contains(name) else { throw JedError("42883", "aggregate does not exist: \(name)") }
+                let registered = HostScope.registry?.aggregates.filter {
+                    $0.name == name && $0.argumentTypes.count == call.arguments.count + call.withinGroup.count
+                } ?? []
+                let host = registered.first { $0.directCount == call.arguments.count }
+                if host == nil && registered.contains(where: { $0.directCount == nil }) {
+                    throw JedError("42809", "WITHIN GROUP requires an ordered-set aggregate")
+                }
+                guard host != nil || hypothetical || AggregateOrderedSet.ordered.contains(name) else { throw JedError("42883", "aggregate does not exist: \(name)") }
                 guard !call.distinct else { throw JedError("42601", "DISTINCT is not allowed with ordered-set aggregates") }
-                guard !call.star || name == "mode", call.orderBy.isEmpty,
-                      hypothetical ? !call.arguments.isEmpty && call.arguments.count == call.withinGroup.count : call.withinGroup.count == 1 else {
+                guard !call.star || name == "mode" || host?.directCount == 0, call.orderBy.isEmpty,
+                      host != nil || (hypothetical ? !call.arguments.isEmpty && call.arguments.count == call.withinGroup.count : call.withinGroup.count == 1) else {
                     throw JedError("42883", "aggregate does not exist: \(name)")
                 }
                 let collector = resolver.resolveAggregate, rewrite = resolver.rewriteResolved, windowCollector = resolver.resolveWindow
@@ -251,7 +258,10 @@ internal struct AggregateQueryPlan {
                 for (index, term) in call.withinGroup.enumerated() {
                     resolver.rewriteResolved = nil
                     resolver.groupedColumns = nil
-                    let expression = try resolver.resolve(term.expression)
+                    var expression = try resolver.resolve(term.expression)
+                    if let host {
+                        expression = try host.coerce(term.expression, value: expression, index: call.arguments.count + index, resolver: resolver)
+                    }
                     var type = expression.type ?? TypeDescriptor(.scalar(.text))
                     type.collation = try ExpressionCollation.derive(expression).orderingName()
                     try ResolutionDiagnostics.comparable(type.type, at: term.expression.expressionLocation, ordering: true)
@@ -269,11 +279,14 @@ internal struct AggregateQueryPlan {
                     }
                 }
                 if !hypothetical {
-                    guard call.arguments.count == (name == "mode" ? 0 : 1) else { throw JedError("42883", "aggregate does not exist: \(name)") }
+                    guard host != nil || call.arguments.count == (name == "mode" ? 0 : 1) else { throw JedError("42883", "aggregate does not exist: \(name)") }
                     resolver.rewriteResolved = rewrite
                     resolver.groupedColumns = grouped
-                    for argument in call.arguments {
-                        let value = try resolver.resolve(argument.value, expected: TypeDescriptor(.scalar(.f64)))
+                    for (index, argument) in call.arguments.enumerated() {
+                        let value: ResolvedExpression
+                        if let host {
+                            value = try host.coerce(argument.value, value: resolver.resolve(argument.value), index: index, resolver: resolver)
+                        } else { value = try resolver.resolve(argument.value, expected: TypeDescriptor(.scalar(.f64))) }
                         try validate(value); direct.append(value)
                     }
                 }
@@ -283,16 +296,25 @@ internal struct AggregateQueryPlan {
                 if let type = filter?.type, type.type != .scalar(.boolean) { throw JedError("42804", "FILTER requires a boolean expression").at(filter?.location ?? 0) }
                 let types = arguments.enumerated().map { $0.element.type ?? ordering[$0.offset].type }
                 let directTypes = direct.enumerated().map { $0.element.type ?? (hypothetical ? types[$0.offset] : TypeDescriptor(.scalar(.f64))) }
-                let plan = try AggregatePlan.resolve(name: name, inputTypes: types, withinGroup: ordering, directTypes: directTypes)
+                let plan: AggregatePlan
+                var order: [ResolvedOrderTerm] = []
+                if let host, let bound = try host.bind((directTypes + types).map(\.type)) {
+                    plan = AggregatePlan(host: bound, withinGroup: ordering)
+                    order = zip(arguments, ordering).map { expression, key in
+                        ResolvedOrderTerm(expression: expression, type: key.type, descending: key.descending, nullsFirst: key.nullsFirst)
+                    }
+                } else {
+                    plan = try AggregatePlan.resolve(name: name, inputTypes: types, withinGroup: ordering, directTypes: directTypes)
+                }
                 try AggregateScope.rejectOuterOnly(arguments + (filter.map { [$0] } ?? []), position: position)
                 try resolver.checkFunction?(call.name)
                 let slot = width + calls.count
-                calls.append(ResolvedAggregateCall(plan: plan, arguments: arguments, direct: direct, filter: filter, distinct: false, order: []))
+                calls.append(ResolvedAggregateCall(plan: plan, arguments: arguments, direct: direct, filter: filter, distinct: false, order: order))
                 let derivation = ExpressionCollation.collatable(plan.resultType.type) ? try ExpressionCollation.combine(arguments) : CollationDerivation.none
                 let result = ResolvedExpression(type: plan.resultType, node: .column(slot), position: position, collation: derivation)
                 resolvedCalls[occurrence] = result; return result
             }
-            if call.star && call.name.description != "count" && !AggregatePlan.isHostAggregate(call.name.description) { throw JedError("42883", "aggregate takes an argument") }
+            if call.star && call.name.description != "count" && !AggregatePlan.isHostAggregate(call) { throw JedError("42883", "aggregate takes an argument") }
             let collector = resolver.resolveAggregate
             let rewrite = resolver.rewriteResolved
             let windowCollector = resolver.resolveWindow
@@ -318,11 +340,11 @@ internal struct AggregateQueryPlan {
                     }
                 }
             }
-            if call.name.description == "string_agg" { arguments = arguments.map(ExpressionResolver.strippedBpchar) }
+            if call.name.description == "string_agg" { arguments = arguments.map { HostCoercion.into(ExpressionResolver.strippedBpchar($0), .scalar(.text)) } }
             if call.name.description == "array_agg", arguments.first?.type == nil { throw JedError("42725", "aggregate input type is ambiguous") }
             var types = arguments.map { $0.type ?? TypeDescriptor(.scalar(.text)) }
             if call.distinct { for argument in arguments { try equalityType(argument) } }
-            if ["min", "max"].contains(call.name.description), !arguments.isEmpty {
+            if (["min", "max"].contains(call.name.description) || AggregatePlan.isHostAggregate(call)), !arguments.isEmpty {
                 types[0].collation = try ExpressionCollation.derive(arguments[0]).comparisonName()
             }
             let plan: AggregatePlan
@@ -334,7 +356,13 @@ internal struct AggregateQueryPlan {
                 plan = hosted; arguments = converted
             }
             let order = try call.orderBy.map { term -> ResolvedOrderTerm in
-                let expression = try resolver.resolve(term.expression)
+                var expression = try resolver.resolve(term.expression)
+                // DISTINCT compares the post-coercion input. A repeated
+                // operand in ORDER BY refers to that same input slot.
+                if call.distinct, let converted = arguments.first(where: { value in
+                    guard case .call(let function) = value.node, function.hostCast, let input = function.arguments.first else { return false }
+                    return ExpressionIdentity.same(input, expression)
+                }) { expression = converted }
                 if call.distinct, !arguments.contains(where: { ExpressionIdentity.same($0, expression) }) {
                     throw JedError("42P10", "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list")
                 }

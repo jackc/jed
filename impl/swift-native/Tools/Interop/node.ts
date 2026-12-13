@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-const { createDatabase, openDatabase, EnvironmentBuilder, EngineError, attachFile, intValue, insecureSeededKeyEntropy } = await import(process.env["JED_INTEROP_TS_TOOLING"]!);
+const { createDatabase, openDatabase, EnvironmentBuilder, EngineError, attachFile, intValue, nullValue, insecureSeededKeyEntropy } = await import(process.env["JED_INTEROP_TS_TOOLING"]!);
 const { registerInet } = await import(new URL("hostext/inet.ts", new URL(".", "file://" + process.env["JED_INTEROP_TS_TOOLING"]!)).href);
 const { registerLayouts } = await import(new URL("hostext/layouts.ts", new URL(".", "file://" + process.env["JED_INTEROP_TS_TOOLING"]!)).href);
 const args=process.argv.slice(2);
@@ -22,9 +22,22 @@ async function run(){
  const [action,path,fixtures,kind,encoded,mode]=args as [string,string,string,string,string,string];
  const builder=new EnvironmentBuilder();
  if(mode!=="empty"){builder.loadUnicodeData(new Uint8Array(readFileSync(join(fixtures,"unicode.jucd"))));builder.loadTimeZoneData(new Uint8Array(readFileSync(join(fixtures,"tzdata.jtz"))));}
- if(mode==="full")builder.registerFunction({name:"geo_hash",argTypes:["i64"],result:"i64",cost:1n,volatility:"immutable",crossCore:true,componentId:"com.example/geo_hash",semanticVersion:1,kernel:(v)=>{
+ if(mode==="full")builder.registerFunction({name:"geo_hash",argTypes:["i64"],result:"i64",cost:1n,volatility:"immutable",componentId:"com.example/geo_hash",semanticVersion:1,kernel:(_,v)=>{
    if(v[0]?.kind!=="int")throw Error("expected host integer");return intValue(v[0].int*10n);
  }});
+ if(mode==="full"){
+   builder.registerType({name:"cents",componentId:"jed.test/cents",class:"int64",
+     input:(s:string)=>BigInt(s),output:(n:bigint)=>n.toString()});
+   builder.registerFunction({name:"cent_val",argTypes:["cents"],result:"i64",
+     componentId:"jed.test/cent_val",volatility:"immutable",kernel:(_,v)=>intValue(v[0].int)});
+   const generic={componentId:"com.example/gen",semanticVersion:1,cost:1n,volatility:"immutable"};
+   builder.registerFunction({...generic,name:"gen_hash",argTypes:["family:integer"],result:"same_as_input",
+     kernel:(_,v)=>intValue(v[0].int*10n)});
+   builder.registerFunction({...generic,name:"gen_first",argTypes:["anyarray"],result:"anyelement",
+     kernel:(_,v)=>v[0].elements[0]??nullValue()});
+   builder.registerFunction({...generic,name:"gen_mix",argTypes:["family:integer","i64"],result:"i64",
+     kernel:(_,v)=>intValue(v[0].int+v[1].int)});
+ }
  // The example extensions the host-type fixtures need (host-types.md §11).
  if(mode==="full"){registerInet(builder);registerLayouts(builder);}
  const environment=insecureSeededKeyEntropy(builder,0x4a454442n).build();

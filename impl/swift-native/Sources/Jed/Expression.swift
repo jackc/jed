@@ -12,6 +12,8 @@ internal struct ResolvedExpression {
         var collation: CollationDerivation?
         var rowPresence: Int?
         var nonimmutable: Bool
+        var elementCast: UInt64?
+        var usesTypeIO = false
         init(type: TypeDescriptor?, node: Node, position: Int, location: Int,
              collation: CollationDerivation?, nonimmutable: Bool, rowPresence: Int?) {
             self.type = type; self.node = node; self.position = position; self.location = location
@@ -23,11 +25,21 @@ internal struct ResolvedExpression {
          collation: CollationDerivation? = nil, nonimmutable: Bool = false, rowPresence: Int? = nil) {
         storage = Storage(type: type, node: node, position: position, location: location,
                           collation: collation, nonimmutable: nonimmutable, rowPresence: rowPresence)
+        // Unification and quantified predicates may implicitly convert a
+        // complete array. Persist the element function just as for an
+        // explicit cast, even though the evaluator uses a conversion node.
+        if case .convert(let child, let target) = node, case .array(let a) = child.type?.type,
+           case .array(let b) = target.type, a != b,
+           let cast = HostScope.registry?.implicitCast(from: a, to: b) {
+            storage.elementCast = cast.function
+            ViewRoutineUsage.current?.selected(14, a.name, [b.name])
+        }
     }
     private mutating func unique() -> Storage {
         if !isKnownUniquelyReferenced(&storage) {
             let copy = Storage(type: storage.type, node: storage.node, position: storage.position,
                 location: storage.location, collation: storage.collation, nonimmutable: storage.nonimmutable, rowPresence: storage.rowPresence)
+            copy.elementCast = storage.elementCast; copy.usesTypeIO = storage.usesTypeIO
             storage = copy
         }
         return storage
@@ -56,6 +68,16 @@ internal struct ResolvedExpression {
     }
     /// Input folding can consume session state without retaining an operation
     /// node (notably offsetless timestamptz inside a container text literal).
+    // A cast to or from text may be resolved through type I/O. A newly
+    // registered cast must not change that choice on a persisted expression.
+    var usesTypeIO: Bool {
+        get { storage.usesTypeIO }
+        set { unique().usesTypeIO = newValue }
+    }
+    var elementCast: UInt64? {
+        get { storage.elementCast }
+        set { unique().elementCast = newValue }
+    }
     var nonimmutable: Bool {
         get { storage.nonimmutable }
         set { unique().nonimmutable = newValue }
@@ -350,7 +372,8 @@ internal struct ExpressionContext {
         case .cast(let source, let target, let mode):
             let value = try evaluate(source)
             guard let sourceType = source.type else { return .null }
-            return try ContainerCasts.cast(value, from: sourceType, to: target, mode: mode, context: scalar, growth: !FunctionResolver.isConstant(source, subqueries: eagerSubqueries))
+            return try ContainerCasts.cast(value, from: sourceType, to: target, mode: mode, context: scalar, typeIO: expression.usesTypeIO,
+                                           growth: !FunctionResolver.isConstant(source, subqueries: eagerSubqueries))
         case .unary(let op, let source):
             let value = try evaluate(source)
             if value.isNull { return .null }
@@ -610,7 +633,7 @@ internal struct ExpressionContext {
             // A unifying or reconciling implicit cast is a charged call (host-types.md §5.3).
             guard let call = functions.hostCall else { throw JedError("55000", "host function is unavailable") }
             meter.charge(cast.cost); try meter.guardCost()
-            return try ContainerCasts.store(try call(cast.function, [value]), to: target, explicit: false, context: scalar)
+            return try ContainerCasts.store(try cast.run(value, call: call), to: target, explicit: false, context: scalar)
         }
         if case .scalar(let source) = source, case .scalar = target.type {
             return try ScalarCasts.cast(value, from: source, to: target, mode: .implicitCast, context: scalar)

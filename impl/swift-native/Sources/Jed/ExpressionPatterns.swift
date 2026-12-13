@@ -70,6 +70,7 @@ internal final class ResolvedPattern {
 }
 
 internal final class PatternExecution {
+    var hostPrepared: [ObjectIdentifier: (HostCallIdentity, HostKernelContext.Kernel)] = [:]
     final class State {
         // Retain the owner as well as its identity, preventing identity reuse.
         let owner: ResolvedPattern
@@ -96,7 +97,7 @@ extension ExpressionResolver {
                            escape: SQLExpression? = nil, negated: Bool = false, position: Int,
                            operands: (Operand, Operand)? = nil) throws -> ResolvedExpression {
         let text = TypeDescriptor(.scalar(.text)), boolean = TypeDescriptor(.scalar(.boolean))
-        func operand(_ syntax: SQLExpression, cache: Operand? = nil, code: String = "42883", subject: Bool = false) throws -> ResolvedExpression {
+        func operand(_ syntax: SQLExpression, cache: Operand? = nil, code: String = "42883", subject: Bool = false, escapeArgument: Bool = false) throws -> ResolvedExpression {
             let value = try cache?.resolve(expected: text) ?? resolve(syntax, expected: text)
             if value.type?.type == .scalar(.bpchar) {
                 // A bpchar subject matches its padded value through a charged
@@ -107,7 +108,7 @@ extension ExpressionResolver {
             if let source = value.type, let cast = HostScope.registry?.implicitCast(from: source.type, to: text.type) {
                 return HostCoercion.castCall(value, cast)
             }
-            guard value.type == nil || value.type?.type == text.type else { throw JedError(code, "pattern operands must be text").hinted(code == "42883" ? ErrorHints.function : ErrorHints.operatorBinary) }
+            guard value.type == nil || value.type?.type == text.type else { throw JedError(code, "pattern operands must be text").hinted(escapeArgument ? ErrorHints.function : ErrorHints.operatorBinary) }
             return value
         }
         let subject = try operand(source, cache: operands?.0, subject: true)
@@ -115,7 +116,7 @@ extension ExpressionResolver {
         let like = operation == "like" || operation == "ilike", similar = operation == "similar"
         if similar || escape != nil {
             var arguments = [pattern]
-            if let escape { arguments.append(try operand(escape, code: "42883")) }
+            if let escape { arguments.append(try operand(escape, escapeArgument: true)) }
             if similar, arguments.allSatisfy({ if case .constant(.text) = $0.node { true } else { false } }) {
                 let values = arguments.map { expression -> SQLText in if case .constant(.text(let text)) = expression.node { return text }; preconditionFailure() }
                 pattern = ResolvedExpression(type: text, node: .constant(.text(try Similar.translate(values[0], escape: values.count > 1 ? values[1] : nil).text)), position: syntax.position)

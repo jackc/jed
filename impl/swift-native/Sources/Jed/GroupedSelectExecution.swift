@@ -171,12 +171,12 @@ internal final class GroupedSelectExecution {
                 // Multi-argument aggregates use one logical ROW operand.
                 if call.arguments.count > 1 && call.plan.withinGroup.isEmpty { meter.charge(1); try meter.step() }
                 let arguments = try call.arguments.map { try current.evaluate($0) }
-                let ordered = try group.ordering[ordinal]?.tuple(arguments: arguments, current: current)
+                let ordered = try group.ordering[ordinal]?.tuple(arguments: arguments, current: current, withinGroup: !call.plan.withinGroup.isEmpty)
                 if call.distinct {
                     let operand = arguments.count == 1 ? arguments[0] : .composite(arguments)
                     let payload = MemorySizes.payload(operand)
                     if payload > 0 { meter.charge(payload); try meter.guardCost() }
-                    let keepsNull = ["array_agg", "json_agg", "jsonb_agg", "json_agg_strict", "jsonb_agg_strict"].contains(call.plan.name)
+                    let keepsNull = call.plan.host?.strict == false || ["array_agg", "json_agg", "jsonb_agg", "json_agg_strict", "jsonb_agg_strict"].contains(call.plan.name)
                     if operand.isNull && !keepsNull { continue }
                     let key = try ValueEqualityKey.encode([operand])
                     if group.seen[ordinal].contains(key) { continue }

@@ -21,6 +21,9 @@ internal enum TypeRules {
         if ["timetz", "time with time zone"].contains(syntax.name.description) {
             throw JedError("0A000", "type time with time zone is not supported")
         }
+        if !syntax.namedModifiers.isEmpty, scalar(named: syntax.name) != nil || syntax.name.description == "record" {
+            throw JedError("42601", "expected an integer type modifier")
+        }
         if let scalar = scalar(named: syntax.name) { result = TypeDescriptor(.scalar(scalar)) }
         else if let host = HostScope.type(syntax.name) {
             // Host types resolve after the built-ins and before the
@@ -30,8 +33,16 @@ internal enum TypeRules {
                 guard let typmod = host.typmod, syntax.intervalFields.isEmpty else {
                     throw JedError("0A000", "a type modifier is not supported for type \(host.name)")
                 }
-                let modifiers = try syntax.modifiers.map(signedLiteral)
-                let packed = try typmod.input(modifiers)
+                let packed: Int32
+                if let read = typmod.textInput {
+                    let names = try syntax.modifiers.enumerated().map { i, text in
+                        syntax.namedModifiers.contains(i) ? text : String(try signedLiteral(text))
+                    }
+                    packed = try read(names)
+                } else {
+                    guard syntax.namedModifiers.isEmpty else { throw JedError("42601", "expected an integer type modifier") }
+                    packed = try typmod.input(syntax.modifiers.map(signedLiteral))
+                }
                 guard packed >= 0 else { throw JedError("22023", "host type \(host.name): a typmod must be non-negative") }
                 result = TypeDescriptor(.host(host.forUse(typmod: packed)))
                 result.hostTypmod = packed
@@ -93,7 +104,12 @@ internal enum TypeRules {
     private static func finishArray(_ element: TypeDescriptor, _ syntax: SQLTypeSyntax) throws -> TypeDescriptor {
         guard syntax.arrayDimensions != 0 else { return element }
         _ = try ValueCodec.arrayElement(element.type)
+        return arrayDescriptor(element)
+    }
+
+    static func arrayDescriptor(_ element: TypeDescriptor) -> TypeDescriptor {
         var result = TypeDescriptor(.array(element.type))
+        result.collation = element.collation
         result.decimal = element.decimal; result.textLimit = element.textLimit; result.temporal = element.temporal
         result.hostTypmod = element.hostTypmod
         if case .direct(let name) = element.domain { result.domain = .element(name) }
@@ -102,6 +118,7 @@ internal enum TypeRules {
     static func signedLiteral(_ spelling: String) throws -> Int64 {
         if spelling.hasPrefix("-") {
             let magnitude = try unsignedLiteral(String(spelling.dropFirst()))
+            if magnitude == Int64.min.magnitude { return .min }
             guard magnitude <= UInt64(Int64.max) else { throw JedError("22003", "integer literal out of range") }
             return -Int64(magnitude)
         }
@@ -110,28 +127,8 @@ internal enum TypeRules {
         return Int64(magnitude)
     }
 
-    /// Lexer-admitted SQL integer spellings (including radix and separators).
-    /// Type input from text uses its separate, narrower input grammar.
     static func unsignedLiteral(_ spelling: String) throws -> UInt64 {
-        let bytes = Array(spelling.utf8).filter { $0 != 95 }
-        var radix: UInt64 = 10, offset = 0
-        if bytes.count > 2, bytes[0] == 48 {
-            switch bytes[1] | 32 {
-            case 120: radix = 16; offset = 2
-            case 111: radix = 8; offset = 2
-            case 98: radix = 2; offset = 2
-            default: break
-            }
-        }
-        var result: UInt64 = 0
-        for byte in bytes.dropFirst(offset) {
-            let digit = byte >= 48 && byte <= 57 ? UInt64(byte - 48) : byte | 32 >= 97 && byte | 32 <= 102 ? UInt64((byte | 32) - 87) : UInt64.max
-            guard digit < radix else { throw JedError("42601", "invalid integer literal") }
-            let product = result.multipliedReportingOverflow(by: radix), sum = product.partialValue.addingReportingOverflow(digit)
-            guard !product.overflow, !sum.overflow else { throw JedError("22003", "integer literal out of range") }
-            result = sum.partialValue
-        }
-        return result
+        try SQLLexer.unsignedLiteral(spelling)
     }
     /// An enum, or an array of one (enum.md §2: such casts are 42846).
     static func involvesEnum(_ type: SQLType) -> Bool {

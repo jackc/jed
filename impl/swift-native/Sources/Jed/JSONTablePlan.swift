@@ -4,7 +4,7 @@
 internal final class JSONTablePlan {
     indirect enum Column {
         case ordinality(Int)
-        case value(Int, TypeDescriptor, SQLText, exists: Bool, wrapper: String?,
+        case value(Int, TypeDescriptor, DomainCheckPlan?, SQLText, exists: Bool, wrapper: String?,
                    empty: ResolvedJSONExpression.Behavior?, failure: ResolvedJSONExpression.Behavior?)
         case nested(SQLText, [Column])
     }
@@ -79,7 +79,7 @@ internal final class JSONTablePlan {
                     let empty = try resolver.jsonBehavior(onEmpty, returning: type, exists: exists)
                     let failure = try resolver.jsonBehavior(onError, returning: type, exists: exists)
                     expressions += [empty?.value, failure?.value].compactMap { $0 }
-                    result.append(.value(columns.count, type, compiled, exists: exists, wrapper: wrapper, empty: empty, failure: failure))
+                    result.append(.value(columns.count, type, try resolver.domainPlan(type), compiled, exists: exists, wrapper: wrapper, empty: empty, failure: failure))
                     columns.append(ExpressionColumn(name: name, qualifier: qualifier, type: type, index: columns.count))
                 case .nested(let path, _, let children): result.append(.nested(try compile(path), try build(children)))
                 }
@@ -115,14 +115,14 @@ internal final class JSONTablePlan {
                     switch column {
                     case .ordinality(let index): row[index] = .integer(Int64(ordinal + 1))
                     case .nested(let path, let child): children.append((path, child))
-                    case .value(let index, let type, let path, let exists, let wrapper, let empty, let failure):
+                    case .value(let index, let type, let domain, let path, let exists, let wrapper, let empty, let failure):
                         let structural = type.type == .scalar(.json) || type.type == .scalar(.jsonb)
                         let query = ResolvedJSONExpression(name: exists ? "json_exists" : structural ? "json_query" : "json_value",
                             context: ResolvedExpression(type: TypeDescriptor(.scalar(.jsonb)), node: .column(0), position: 0),
                             path: ResolvedExpression(type: TypeDescriptor(.scalar(.jsonpath)), node: .constant(.jsonpath(path)), position: 0),
                             result: type, passing: frozen, wrapper: wrapper, uniqueKeys: false, onEmpty: empty, onError: failure)
                         var current = context; current.column = { _ in .jsonb(item) }
-                        let value = try query.evaluate(context: current, chargePathResults: false)
+                        let value = try query.evaluate(context: current, chargePathResults: false, domain: domain)
                         if exists, !value.isNull {
                             guard case .boolean(let truth) = value else { throw JedError("XX000", "JSON_TABLE EXISTS returned a non-boolean") }
                             if case .scalar(let scalar) = type.type, scalar.integerWidth != nil { row[index] = .integer(truth ? 1 : 0) }

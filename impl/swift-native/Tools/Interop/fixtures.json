@@ -1,14 +1,15 @@
 {
-  "baseline": "f923bb69e57540f50d301033f521203c963cc263",
+  "baseline": "d2ba131fb81233097f52e990f197be703a02fb75",
   "scope": "171 frozen spec/fileformat/fixtures images; excludes separate 37 integrity finding images",
   "classes": {
-    "ordinary_writable": 109,
+    "ordinary_writable": 108,
     "skewed_collation": 1,
     "writable_recovery": 22,
     "expected_open_error": 19,
     "encrypted_writable": 7,
     "lazy_corruption": 12,
-    "unparsable_definitions": 1
+    "unparsable_definitions": 1,
+    "unparsable_gist_expression": 1
   },
   "fixtures": [
     {
@@ -4264,7 +4265,10 @@
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
-      "environment": [],
+      "environment": [
+        "cents",
+        "cent_val"
+      ],
       "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
       "sources": [
         "spec/fileformat/verify.rb"
@@ -4911,13 +4915,13 @@
     {
       "file": "unparsable_gist_expression.jed",
       "sha256": "25ee8f4be9ea56af31deddf24e4977bb99298a0edd9a797b771a49913a5ae4cc",
-      "class": "ordinary_writable",
+      "class": "unparsable_gist_expression",
       "open": "success",
       "sidecar_mutation": true,
       "environment": [
         "inet"
       ],
-      "verification": "Preserve opaque expression text, inet type, inet_ops and leaf pages on unrelated catalog writes.",
+      "verification": "Require XX003 for UPDATE and REINDEX. Preserve opaque expression text, inet type, inet_ops and leaf pages on unrelated catalog writes.",
       "sources": [
         "spec/fileformat/verify.rb",
         "spec/conformance/suites/storage/unparsable_gist_expression.test"

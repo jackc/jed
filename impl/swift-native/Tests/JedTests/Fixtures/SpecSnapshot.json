@@ -1,8 +1,8 @@
 {
-  "baseline": "f923bb69e57540f50d301033f521203c963cc263",
-  "fingerprint": "9082bd0acdd241116b5bbb63f587c79b8b86b0d51699da7f4341dfe695fe8eaf",
+  "baseline": "d2ba131fb81233097f52e990f197be703a02fb75",
+  "fingerprint": "c794c7ac642ba0eef9ea8e2de48e3f978925ed8ade8c4e9715c6dee0887d248b",
   "source_hashes": {
-    "spec/integrity/findings.toml": "b4c32341b4c61985c8f2e074985b2b79b2af0b5dd5aaf37d27a5af78789653fd",
+    "spec/integrity/findings.toml": "85523f67af6c040e00dff064efa70d319ecc98de476ca5ba9c116ebc4afcb03b",
     "spec/types/scalars.toml": "240b1198323cbcb0d03816dd38e91695d1f33bcc923e218b8f74679a788161b9",
     "spec/types/ranges.toml": "9209b33203992b39dbf2a05fc4eeb9ae7dcd56f347b80a2cc1f39c3995309aa4",
     "spec/types/compare.toml": "a246852f9e21532f92d70eb7bb72e7a937276dd315f62e1c659ebcceb9501088",
@@ -51,6 +51,7 @@
     "spec/collation/vectors/sortkey.toml": "a2a8dfe8780341fab00f792d0b7cfc6f37c7934c4237e2a68f66511a5c0344eb",
     "spec/errors/detail_cases.txt": "9d696a9105ada28d4e7c724d5b7fb4cc8391dee20bde859fee10366edf5d8fb3",
     "spec/errors/position_cases.txt": "528d9c1d56e287a36127e5ad6d670867b6921797a78f93e0bd4895b9135263ae",
+    "spec/conformance/storage/gist_dependencies.tsv": "c65a110294121528a330bac0e53659ae0a717b83a580957b6f236c11a1162485",
     "spec/fileformat/fixtures/array_composite_table.jed": "1b9408ff2975ec0e9bc6d9d3da6e3e3826271ba2ac8211c3cd13eb2cc3f7fde7",
     "spec/fileformat/fixtures/array_pk_table.jed": "71dd8786df9e14a5615653e4573677751cbe6226a722c5a043e3f90401b2529c",
     "spec/fileformat/fixtures/array_table.jed": "b6de5f1482c4455d4082483160d3c07b728ca2dda91db8bc29c5a4aae5da314c",
@@ -1828,11 +1829,11 @@
         },
         {
           "reason": "missing_host_function",
-          "description": "An expression names a host function the environment does not register."
+          "description": "An expression needs a host function the environment does not provide at the recorded signature, component and version."
         },
         {
           "reason": "missing_host_type",
-          "description": "A GiST index is over a host type whose operator class the environment does not provide (unregistered, or registered at another component or version), so its entries cannot be derived."
+          "description": "An index needs a host type, key or operator class the environment does not provide at its recorded identity."
         },
         {
           "reason": "missing_loaded_data",

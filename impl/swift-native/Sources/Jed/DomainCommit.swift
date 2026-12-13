@@ -99,7 +99,7 @@ internal struct DomainBodyWrite {
 /// tree/chain primitives. A dry layout draws no entropy and performs no writes.
 internal enum DomainCommitPlanner {
     static func layout(_ snapshot: DomainSnapshot, highWater: UInt32, free: [UInt32], deferral: InteriorDeferral = InteriorDeferral(),
-                       mustWrite: Bool = false) throws -> DomainBodyLayout {
+                       mustWrite: Bool = false, rewriteGist: Bool = false) throws -> DomainBodyLayout {
         let codec = snapshot.pool.codec, slab = codec.capacity - (codec.reservedBytes == 0 ? 0 : 16)
         var allocation = try PageAllocator(highWater: highWater, free: free, firstBody: codec.firstBodyPage)
         var written: Set<UInt32> = [], kept: Set<UInt32> = [], chains: Set<UInt32> = [], gistPages: [UInt32] = []
@@ -130,22 +130,18 @@ internal enum DomainCommitPlanner {
             if let origin = node.origin, deferral.retained.contains(origin.index) { return origin }
             return try allocate()
         }
-        func gist(_ node: GistNode, ops: [GistOpclass]) throws -> PageReference {
-            var bytes = 0
-            if node.isLeaf {
-                for entry in node.entries {
-                    let bound = try GistTuple.encode(entry.bound, ops: ops)
-                    guard bound.count <= UInt16.max, entry.storageKey.count <= UInt16.max else { throw JedError.corruption("oversized GiST entry") }
-                    bytes += 4 + bound.count + entry.storageKey.count
-                }
-            } else {
-                for child in node.children {
-                    _ = try gist(child, ops: ops)
-                    bytes += 2 + (try GistTuple.encode(child.bound, ops: ops)).count + 4 + zero.tag.count
-                }
+        let gistVisit = GistVisit(meter: nil)
+        func gist(_ target: GistNode, ops: [GistOpclass], depth: Int) throws -> PageReference {
+            if !rewriteGist, let source = target.reference {
+                gistPages.append(source.root.index)
+                return source.root
             }
-            guard node.entryCount > 0, node.entryCount <= GistTree.fanout, bytes <= codec.capacity else {
-                throw JedError.corruption("GiST node exceeds page capacity")
+            let node = try gistVisit.load(target, ops: ops, depth: depth)
+            let children = try node.children.map { try gist($0, ops: ops, depth: depth + 1) }
+            let payload = try node.payload(ops: ops, children: children, capacity: codec.capacity)
+            if !rewriteGist, let previous = try node.reusable(payload) {
+                gistPages.append(previous.root.index)
+                return previous.root
             }
             let reference = try allocate(); gistPages.append(reference.index); return reference
         }
@@ -170,13 +166,8 @@ internal enum DomainCommitPlanner {
                     throw JedError.corruption("missing or duplicate index store")
                 }
                 if index.kind == 2 {
-                    guard let value = snapshot.gistTrees[index.name], Int64(value.count) == store.count else { throw JedError.corruption("GiST leaf store disagrees with canonical tree") }
-                    if let source = value.source {
-                        table.indexes[ordinal].root = source.root
-                        gistPages.append(contentsOf: try source.references())
-                    } else {
-                        table.indexes[ordinal].root = try value.root.map { try gist($0, ops: value.opclasses) } ?? zero
-                    }
+                    guard let value = snapshot.gistTrees[index.name] else { throw JedError.corruption("missing GiST tree") }
+                    table.indexes[ordinal].root = try value.start.map { try gist($0, ops: value.opclasses, depth: 1) } ?? zero
                 } else {
                     guard store.tree.pool === snapshot.pool else { throw JedError.corruption("index store belongs to another storage domain") }
                     table.indexes[ordinal].root = try store.tree.root.map { try visitTree($0, source: store.tree) } ?? zero
@@ -224,10 +215,11 @@ internal enum DomainCommitPlanner {
                 if table.indexes[ordinal].kind == 2 {
                     if let source = snapshot.gistTrees[name]?.source {
                         table.indexes[ordinal].root = source.root
-                        gistPages.append(contentsOf: try source.references())
+                        gistPages.append(source.root.index)
                         continue
                     }
-                    let result = try snapshot.gistTrees[name]!.serialize(allocator: &allocation, codec: codec, entropy: entropy)
+                    let result = try snapshot.gistTrees[name]!.serialize(allocator: &allocation, codec: codec, entropy: entropy,
+                        retain: { source in gistPages.append(source.root.index) })
                     pages.append(contentsOf: result.pages); gistPages.append(contentsOf: result.pages.map(\.index))
                     table.indexes[ordinal].root = result.root
                     indexes[name]!.clearPending()
@@ -248,6 +240,15 @@ internal enum DomainCommitPlanner {
         guard snapshot.txid < UInt64.max else { throw JedError.corruption("transaction id exhausted") }
         cleaned.finishCommit(txid: snapshot.txid + 1, catalog: image, tables: tables, indexes: indexes,
             catalogTree: written.tree, catalogEntries: catalog.entries)
+        if let pager = snapshot.pool.pager {
+            for table in image.tables {
+                for index in table.indexes where index.kind == 2 && index.root.index != 0 {
+                    guard let current = snapshot.gistTrees[index.name] else { throw JedError.corruption("missing GiST tree") }
+                    let source = GistPageSource(root: index.root, pageCount: allocation.highWater, pager: pager)
+                    cleaned.setGistTree(index.name, GistTree(opclasses: current.opclasses, root: nil, source: source))
+                }
+            }
+        }
         return DomainBodyWrite(snapshot: cleaned, root: written.root, allocation: allocation, pages: pages,
             catalogPages: written.pages.map(\.index), gistPages: gistPages, kept: kept, keptChains: chains, remaps: remaps)
     }
@@ -256,7 +257,8 @@ internal enum DomainCommitPlanner {
         let orphaned = try PageReachability.orphaned(previous.snapshot, kept: layout.kept,
             keptChains: layout.keptChains, pageCount: pageCount)
         let before = UInt64(previous.livePages) + UInt64(layout.written.count)
-        let removed = UInt64(Set(previous.gistPages).subtracting(layout.gistPages).count) + orphaned - UInt64(layout.deferral.retained.count + layout.catalogRetained.count)
+        let retired = try previous.snapshot.retiredGistPages(retaining: layout.gistPages, pageCount: pageCount)
+        let removed = UInt64(retired.count) + orphaned - UInt64(layout.deferral.retained.count + layout.catalogRetained.count)
         guard removed <= before, before - removed <= UInt32.max else { throw JedError.corruption("live page count out of range") }
         return UInt32(before - removed)
     }

@@ -213,7 +213,7 @@ internal final class StatementPrivileges {
                 for key in call.orderBy { expression(key.expression, locals: locals) }
                 if let value = call.over { window(value, locals: locals) }
                 continue
-            case .scalarQuery(let value), .exists(let value): query(value, locals: locals)
+            case .scalarQuery(let value), .arrayQuery(let value), .exists(let value): query(value, locals: locals)
             case .memberQuery(let left, let value, _), .quantifiedQuery(_, let left, _, let value):
                 expression(left, locals: locals); query(value, locals: locals)
             default: break
@@ -246,7 +246,7 @@ internal final class StatementPrivileges {
         guard let value else { return false }
         var pending = [value]
         while let value = pending.popLast() {
-            switch value.kind { case .column, .scalarQuery, .exists, .memberQuery, .quantifiedQuery: return true; default: break }
+            switch value.kind { case .column, .scalarQuery, .arrayQuery, .exists, .memberQuery, .quantifiedQuery: return true; default: break }
             pending += CatalogExpressionPolicy.children(value)
         }
         return false

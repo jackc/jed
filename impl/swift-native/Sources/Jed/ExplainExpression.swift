@@ -102,12 +102,12 @@ internal enum ExplainExpression {
             case .pattern(let pattern):
                 let op: String
                 if pattern.like { op = (pattern.negated ? "not " : "") + (pattern.insensitive ? "ilike" : "like") }
-                else if pattern.similar { op = pattern.negated ? "not similar to" : "similar to" }
                 else { op = (pattern.negated ? "!" : "") + "~" + (pattern.insensitive ? "*" : "") }
                 pieces = binary(op, pattern.subject, pattern.pattern)
             case .subquery(let query):
                 switch query.kind {
                 case .scalar: pieces = [.text("(subquery)")]
+                case .array: pieces = [.text("array(subquery)")]
                 case .exists: pieces = [.text("exists(subquery)")]
                 case .membership(let op, let all, let negated, let membership, let operand):
                     pieces = [.text("("), .node(operand), .text(membership ? (negated ? " not in (subquery))" : " in (subquery))") : " \(op) \(all ? "all" : "any")(subquery))")]

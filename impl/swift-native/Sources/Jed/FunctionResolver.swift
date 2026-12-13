@@ -8,6 +8,8 @@ internal struct HostFunctionSignature: Sendable {
     var cost: Int64 = 1
     var nullBehavior: String = "propagates"
     var volatility: String = "volatile"
+    var generic: HostSignature?
+    var componentPriority: Int = 0
     var declared: [SQLText]?
     var variadic = false
     var parameterNames: [SQLText?] = []
@@ -27,8 +29,10 @@ internal struct ResolvedFunction {
     var variadicArray = false
     /// A host operator's call renders as `(l SYMBOL r)` (host-types.md §6).
     var hostOperator = false
+    var selectivity: HostSelectivity = .opaque
     var arrayOperator = false
     var hostCast = false
+    var castKernel: ScalarKernel?
     var regex: ResolvedRegexFunction?
     var name: String { metadata.name }
     var nullBehavior: String { FunctionResolver.text(metadata.metadata, "null") ?? "propagates" }
@@ -69,9 +73,14 @@ internal enum FunctionResolver {
               call.filter == nil, call.over == nil, call.overName == nil else {
             throw JedError("42809", "aggregate or window modifiers require an aggregate or window function")
         }
-        if let specialized = try special(call, resolve: resolve) { return specialized }
+        do {
+            if let specialized = try special(call, resolve: resolve) { return specialized }
+        } catch let error as JedError where error.code == "42883" && hosts.contains(where: { $0.name == call.name }) {
+            // A dedicated built-in resolver can decline a host signature.
+        }
         let rows = GeneratedSpec.functions.filter { $0.kind == "function" && $0.name.utf8.elementsEqual(call.name.utf8) }
         try validateNotation(call)
+        if let result = try generic(call, hosts: hosts, resolve: resolve) { return result }
         if let host = hosts.first(where: { $0.name == call.name && $0.variadic && !$0.arguments.isEmpty }),
            call.arguments.count >= host.arguments.count {
             let final = host.arguments.count - 1
@@ -84,6 +93,7 @@ internal enum FunctionResolver {
                 }
                 var array = call.arguments[final].value
                 array.kind = .array(call.arguments[final...].map(\.value))
+                array.span = SQLSourceSpan(byteStart: 0, byteEnd: 0, position: array.position)
                 packed.arguments = Array(call.arguments.prefix(final)) + [SQLArgument(value: array)]
             }
             let original = try packed.arguments.map { try resolve($0.value, nil) }
@@ -95,7 +105,7 @@ internal enum FunctionResolver {
 
     private static func finish(_ call: SQLCall, hosts: [HostFunctionSignature], rows: [FunctionSpecFact],
                                original: [ResolvedExpression], resolve: Resolve) throws -> ResolvedFunction {
-        let hostRows = hosts.filter { $0.name == call.name && $0.arguments.count >= original.count }
+        let hostRows = hosts.filter { $0.name == call.name && $0.generic == nil && $0.arguments.count >= original.count }
         var placements: [(FunctionSpecFact, Placement)] = []
         for row in rows {
             if let placed = try place(call, row: row) { placements.append((row, placed)) }
@@ -164,6 +174,7 @@ internal enum FunctionResolver {
                     }
                     let syntax = call.arguments[i].value
                     expressions.append(syntax)
+                    if bareString(syntax), case .scalar(let scalar) = target, scalar.integerWidth != nil { return nil }
                     // An unknown argument (a bare string, NULL or an untyped
                     // parameter) fills any slot (host-types.md §6.2).
                     if original[i].type == nil || HostCoercion.unknown(syntax, target: target) { continue }
@@ -175,8 +186,8 @@ internal enum FunctionResolver {
                         guard let cost = TypeRules.argumentCoercion(from: source, to: scalarTarget, literal: literal),
                               literalFits(original[i], target: scalarTarget, literal: literal) else { return nil }
                         score += cost
-                    } else if HostScope.registry?.implicitCast(from: sourceType, to: target) != nil {
-                        score += 10
+                    } else if let cast = HostScope.registry?.implicitCast(from: sourceType, to: target) {
+                        score += cast.coercionCost
                     } else { return nil }
                 }
                 let fact = FunctionSpecFact(category: "host", name: call.name.description, kind: "function", metadata: [
@@ -186,7 +197,12 @@ internal enum FunctionResolver {
                 let targets = host.arguments.map { type -> ScalarType? in if case .scalar(let s) = type { s } else { nil } }
                 return Candidate(fact: fact, placement: placed, targets: targets, score: score, host: host)
             }
-            return HostCoercion.narrow(matched, syntax: call.arguments.map(\.value), original: original,
+            var ranked = matched
+            if let priority = matched.compactMap({ $0.host?.componentPriority }).min(),
+               original.contains(where: { $0.type == nil }) {
+                ranked = matched.filter { $0.host?.componentPriority == priority }
+            }
+            return HostCoercion.narrow(ranked, syntax: call.arguments.map(\.value), original: original,
                                        slots: { candidate in
                 original.indices.map { candidate.host!.arguments[candidate.placement.source.firstIndex(of: $0)!] }
             })
@@ -241,7 +257,10 @@ internal enum FunctionResolver {
             else { argument = try resolve(syntax, target.map { TypeDescriptor(.scalar($0)) }) }
             if let target, argument.type?.type != .scalar(target) {
                 let descriptor = TypeDescriptor(.scalar(target))
-                if argument.type?.type == .scalar(.bpchar) && target == .text {
+                if let source = argument.type?.type, case .host = source,
+                   let cast = HostScope.registry?.implicitCast(from: source, to: descriptor.type) {
+                    argument = HostCoercion.castCall(argument, cast)
+                } else if argument.type?.type == .scalar(.bpchar) && target == .text {
                     // The bpchar -> text strip is an ordinary charged cast (bpchar.md §11).
                     argument = ResolvedExpression(type: descriptor, node: .cast(argument, descriptor, .implicitCast), position: argument.position)
                 } else {
@@ -343,7 +362,13 @@ internal enum FunctionResolver {
             guard case .scalar(let scalar) = arguments[3].type?.type, scalar.integerWidth != nil else { throw JedError("42883", "width_bucket count must be an integer") }
             result = TypeDescriptor(.scalar(.i32))
         } else { result = target }
-        let metadata = FunctionSpecFact(category: "special", name: name, kind: "function", metadata: ["result": .text(result.type.name), "null": .text("propagates"), "volatility": .text("immutable")])
+        let metadata = GeneratedSpec.functions.first { $0.kind == "function" && $0.name == name
+            && strings($0.metadata, "arg_families") == arguments.map { argument in
+                guard case .scalar(let scalar) = argument.type?.type else { return "" }
+                return TypeRules.family(scalar)
+            }
+        } ?? FunctionSpecFact(category: "special", name: name, kind: "function", metadata: ["result": .text(result.type.name),
+            "null": .text("propagates"), "volatility": .text("immutable")])
         return ResolvedFunction(metadata: metadata, arguments: arguments, resultType: result, evaluationOrder: Array(arguments.indices), constantArguments: arguments.map(isConstant))
     }
     private static let stringFamilies: Set<String> = ["text", "any", "bytea", "uuid", "date", "timestamp", "timestamptz", "interval", "json", "jsonb", "jsonpath"]
@@ -351,6 +376,9 @@ internal enum FunctionResolver {
         let minimum = all.map(\.score).min()!
         var candidates = all.filter { $0.score == minimum }
         if candidates.contains(where: { $0.host == nil }) { candidates.removeAll { $0.host != nil } }
+        if let priority = candidates.compactMap({ $0.host?.componentPriority }).min() {
+            candidates.removeAll { $0.host?.componentPriority != priority }
+        }
         if candidates.count == 1 { return candidates[0] }
         // Candidates may differ in trailing defaults. Examine each supplied
         // unknown at its normalized slot, never depend on catalog iteration order.
@@ -392,6 +420,10 @@ internal enum FunctionResolver {
             // string builders permit an empty variadic tail.
             if ["num_nulls", "num_nonnulls", "concat"].contains(row.name) && call.arguments.isEmpty { return nil }
             if row.name == "concat_ws" && call.arguments.count < 2 { return nil }
+            if call.arguments.count < families.count && GeneratedSpec.functions.contains(where: {
+                $0.name == row.name && $0.kind == row.kind && $0.metadata["variadic"] != .boolean(true)
+                    && $0.metadata["arity"] == .integer(Int64(call.arguments.count))
+            }) { return nil }
             if call.arguments.contains(where: \.variadic), call.arguments.count != families.count { return nil }
             let expanded = call.arguments.indices.map { families[min($0, families.count - 1)] }
             return Placement(syntax: call.arguments.map(\.value), source: call.arguments.indices.map { Optional($0) }, families: expanded)
@@ -475,7 +507,7 @@ internal enum FunctionResolver {
         case .subscriptValue(let child, let indices): return isConstant(child) && indices.allSatisfy { ($0.lower.map(isConstant) ?? true) && ($0.upper.map(isConstant) ?? true) }
         case .conditional(let arms, let fallback): return arms.allSatisfy { isConstant($0.0) && isConstant($0.1) } && (fallback.map(isConstant) ?? true)
         case .call(let function):
-            return function.hostID == nil && text(function.metadata.metadata, "volatility") != "volatile" && !["now", "current_date", "current_setting", "localtimestamp", "localtime", "current_timestamp"].contains(function.name) && function.arguments.allSatisfy(isConstant)
+            return text(function.metadata.metadata, "volatility") != "volatile" && !["now", "current_date", "current_setting", "localtimestamp", "localtime", "current_timestamp"].contains(function.name) && function.arguments.allSatisfy(isConstant)
         default: return false
         }
     }

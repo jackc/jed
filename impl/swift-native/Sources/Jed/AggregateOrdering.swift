@@ -8,10 +8,12 @@ internal final class AggregateOrdering {
     private var reserved: Int64 = 0
     init(order: [ResolvedOrderTerm], context: ExpressionContext) { self.order = order; self.context = context }
 
-    func tuple(arguments: [SQLValue], current: ExpressionContext) throws -> [SQLValue] {
+    func tuple(arguments: [SQLValue], current: ExpressionContext, withinGroup: Bool = false) throws -> [SQLValue] {
         var result: [SQLValue] = []
-        for term in order {
-            let value = try current.evaluate(term.expression)
+        for (index, term) in order.enumerated() {
+            // WITHIN GROUP takes the sort keys themselves as the fold
+            // operands. A volatile key is evaluated once per input.
+            let value = withinGroup ? arguments[index] : try current.evaluate(term.expression)
             if let name = term.type.collation, name.description != "C", !value.isNull, ExpressionCollation.collatable(term.type.type) {
                 let units: Int64
                 switch value {

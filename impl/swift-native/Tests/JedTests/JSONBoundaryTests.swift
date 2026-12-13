@@ -260,7 +260,12 @@ private final class JSONPathCorpusAdapter {
         switch input { case .text(let text), .json(let text), .jsonpath(let text): source = text
         case .jsonb(let value): source = try SQLJSON.render(value)
         default: throw JedError("42846", "unsupported cast in kernel adapter") }
-        if type == "jsonpath" { return .jsonpath(try JSONPathProgram.compile(source, regexCompiler: JSONPathFunctions.regex).text) }
+        if type == "jsonpath" {
+            switch input {
+            case .text, .jsonpath: return .jsonpath(try JSONPathProgram.compile(source, regexCompiler: JSONPathFunctions.regex).text)
+            default: throw JedError("42846", "cannot cast JSON values to jsonpath")
+            }
+        }
         return try SQLJSON.parse(text: source, preserveText: type == "json")
     }
     func canonicalPath(_ value: SQLValue) throws -> SQLText {

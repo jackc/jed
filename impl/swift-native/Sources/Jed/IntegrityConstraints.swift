@@ -179,7 +179,7 @@ extension IntegrityChecker {
         resolver.hostFunctions = environment.signatures; resolver.unicode = environment.unicode
         resolver.resolveAggregate = AggregateQueryPlan.forbidden
         let expression: ResolvedExpression
-        do { expression = try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean))) }
+        do { expression = try StoredExpressionDependencies.bound(definition.hosts) { try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean))) } }
         catch let error as JedError {
             switch error.code {
             case "XX003": return (nil, "unparsable_definition")

@@ -3,7 +3,7 @@
 /// function. Unsupported binders are rejected even when present in the data.
 internal struct ScalarKernel: Sendable {
     private enum Operation: Sendable {
-        case integer(String, ScalarType), text(String), floatAbsolute, arithmetic(String), negate, absolute, boolean
+        case integer(String, ScalarType), integerCast, integerCompare(String), text(String), floatAbsolute, arithmetic(String), negate, absolute, boolean
     }
     private let operation: Operation
     private let result: SQLType
@@ -33,8 +33,14 @@ internal struct ScalarKernel: Sendable {
         case "decimal_neg", "float_neg", "interval_neg": operation = .negate
         case "decimal_abs": operation = .absolute
         case "boolean_eq", "boolean_not": operation = .boolean
+        case "integer_eq", "integer_ne", "integer_lt", "integer_le", "integer_gt", "integer_ge":
+            operation = .integerCompare(name)
         default:
             let parts = name.split(separator: "_")
+            if parts.count == 3, parts[1] == "to", parts[0].hasPrefix("int"), parts[2].hasPrefix("int") {
+                operation = .integerCast
+                return
+            }
             guard let lane = fact.result.classes.first, let code = LayoutClass.code(lane),
                   let width = HostLayoutClass.decode(code: code, width: nil)?.carrier,
                   ["int16", "int32", "int64"].contains(lane),
@@ -44,9 +50,42 @@ internal struct ScalarKernel: Sendable {
         }
     }
 
+    func integerCast(_ value: SQLValue) throws -> SQLValue {
+        if value.isNull { return .null }
+        let number: Int64
+        switch value {
+        case .integer(let n): number = n
+        case .host(let h):
+            guard let n = h.integer else { throw JedError("42804", "integer argument required") }
+            number = n
+        default: throw JedError("42804", "integer argument required")
+        }
+        if case .host(let host) = result {
+            return try host.admit(SQLHostValue(type: host, payload: .integer(number)))
+        }
+        return try HostFunction.check(.integer(number), type: result)
+    }
+
     func evaluate(_ values: [SQLValue], context: ExpressionContext,
                   environment: ScalarFunctions.Environment, constant: Bool) throws -> SQLValue {
+        guard values.count == fact.arguments.count else { throw JedError("42883", "incorrect engine kernel arity") }
+        func operand(_ value: SQLValue) throws -> Int64 {
+            if case .integer(let integer) = value { return integer }
+            if case .host(let host) = value, let integer = host.integer { return integer }
+            throw JedError("42804", "integer argument required")
+        }
         switch operation {
+        case .integerCompare(let name):
+            let left = try operand(values[0]), right = try operand(values[1])
+            switch name {
+            case "integer_eq": return .boolean(left == right)
+            case "integer_ne": return .boolean(left != right)
+            case "integer_lt": return .boolean(left < right)
+            case "integer_le": return .boolean(left <= right)
+            case "integer_gt": return .boolean(left > right)
+            default: return .boolean(left >= right)
+            }
+        case .integerCast: return try integerCast(values[0])
         case .arithmetic(let op):
             return try context.arithmetic(op, values[0], values[1], type: TypeDescriptor(result), constant: constant)
         case .negate:
@@ -82,11 +121,6 @@ internal struct ScalarKernel: Sendable {
                 })
             }
         case .integer(let name, let width):
-            func operand(_ value: SQLValue) throws -> Int64 {
-                if case .integer(let integer) = value { return integer }
-                if case .host(let host) = value, let integer = host.integer { return integer }
-                throw JedError("42804", "integer argument required")
-            }
             let x = try operand(values[0])
             let value: SQLValue
             do {

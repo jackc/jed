@@ -1,33 +1,40 @@
 # Native Swift core experiment
 
 Approved 2026-11-05. The explicitly authorized 2026-12-12 refresh targets
-`f923bb69e57540f50d301033f521203c963cc263` (format v91). Its snapshot contains
+`d2ba131fb81233097f52e990f197be703a02fb75` (format v91). Its snapshot contains
 1,061 SQL files, 171 database fixtures, 33 saved simulation regressions, 22 generated
 profiles and 35 process scenarios. [Verification](../../impl/swift-native/VERIFICATION.md)
 distinguishes the target inventory from the results so far. Historical
 [benchmarks](../../impl/swift-native/BENCHMARKS.md) retain their original actors.
 
-Swift reads the new catalog groups for SQL definitions and preserves those entries on
-unrelated writes. The v91 bindings retain the function origin, spelling slots and ordered
-roles. Generated columns, domain checks and index expressions carry dependencies.
-Host classes now include float32, float64, interval, decimal and jsonb. The decimal
-codec flag and typmod determine fixed-width decimal slots. The lexer recognizes general
-operator tokens, and host registration supports prefix operators and infix predicates.
-The concrete scalar binder checks signatures against [kernel facts](../functions/kernels.toml).
-It supports integer arithmetic, float absolute value and selected text operations.
-The current snapshot covers character-length assignment in [ALTER](alter.md) and
-shared parameter inference for writable [EXPLAIN](explain.md) plans.
-Stored [jsonpath](jsonpath.md) text receives a structural parse before use.
-Swift also accepts [array size annotations](array.md) and applies the
-[constant folding](planner.md) call limit to text and bytea concatenations.
-For [window functions](window.md), Swift checks arity before requiring OVER.
-Ordinary [WITHIN GROUP](aggregates.md) lookup includes the ordering inputs.
-Mixed-width probes and interval scaling follow [cost.md](cost.md) and [interval.md](interval.md).
-Reopened catalogs bind supported concrete SQL scalar definitions and operators in
-a private environment for SQL and integrity checks. GiST probes visit matching
-stored branches and unrelated commits retain the original root. Index edits still
-use the resident rebuild path. Routine DDL and the wider SQL routine surface,
-access methods and cost accounting remain incomplete.
+Swift runs the complete pinned SQL corpus, including the eight concurrency
+schedules. The v91 catalog stores SQL function, operator, aggregate and cast
+definitions. Each statement binds them against the catalog of its actual read
+or write snapshot. A stored expression records its callable's origin, declared
+signature and ordered roles. Resolution verifies the underlying host type as
+well as the component and semantic version before folding. A spelling-only
+type reference can resolve against the opening host environment. See
+[host types](host-types.md), [extensibility](extensibility.md) and the
+[file format](../fileformat/format.md).
+
+The host API binds scalar, set, aggregate and window kernels using generated
+[signature facts](../functions/kernels.toml). This includes polymorphic and
+variadic arguments, direct and moving aggregate inputs, session context and
+metered output. Host layouts include float32, float64, interval, decimal and
+jsonb. The catalog preserves generated-column, domain, CHECK, view and index
+dependencies through schema changes and reloads. GIN supports host term
+extraction and REINDEX. GiST uses path edits with copy-on-write pages, named
+operator classes, expression keys, nearest-neighbor order and bound rechecks.
+Rebuilding and rekeying preserve GiST shape.
+
+The SQL changes cover array subqueries, row and record comparisons, domain
+checks on JSON and function results, input typing and stored jsonpath validation.
+The planner accounts for fixed-order joins, nullable-side predicate pushdown,
+DISTINCT ON, lateral references and subquery folding. Mixed-width comparisons,
+statistics and memory charges follow [estimator.md](estimator.md),
+[cost.md](cost.md) and [memory.md](memory.md).
+
+### Earlier refreshes
 
 The 2026-12-08 refresh implements format v57–v75 (enum types, domains, array typmods,
 `bpchar`, wide decimal slots, virtual generated columns, materialized views, the GIN and GiST
@@ -73,8 +80,8 @@ capabilities and fixtures. The [host/tool matrix](swift-native-host-matrix.md) i
 embedding APIs, cursor and accounting boundaries, test adapters, process tests,
 simulation and interchange. Together they are the completion checklist. Future TODO
 features remain unsupported. Missing implementation is a failure, never a silent skip
-or a changed expected answer. The current file contract is v56, including encryption
-and relaxed durability; historical milestone descriptions do not narrow this target.
+or a changed expected answer. The current file contract is v91, including encryption
+and relaxed durability. Earlier milestones retain their original scope.
 
 Completion requires all applicable shared suites and byte fixtures, bidirectional
 plain/encrypted interchange, host/resource/failure/recovery/cancellation tests,

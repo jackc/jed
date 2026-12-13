@@ -31,7 +31,7 @@ extension DefinitionDDL {
             let targets = drop.names.map(\.name)
             for definition in image.definitions where targets.contains(where: definition.mentions) {
                 guard drop.cascade else { throw JedError("2BP01", "a routine depends on the type") }
-                try requireUnused(definition, image: &image, cascade: true, altering: false)
+                try requireUnused(definition, image: &image, snapshot: before, settings: settings, cascade: true, altering: false)
                 image.definitions.removeAll { $0.group == definition.group && $0.key == definition.key }
             }
             if image.definitions.count != after.catalog.definitions.count {

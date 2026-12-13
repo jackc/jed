@@ -81,50 +81,71 @@ internal extension GistTree {
     }
 
     func serialize(allocator: inout PageAllocator, codec: any PageCodec,
-                   entropy: KeyEntropy? = nil) throws -> GistWrite {
+                   entropy: KeyEntropy? = nil, retain: ((GistPageSource) throws -> Void)? = nil) throws -> GistWrite {
         var pages: [StoredPage] = []
-        let root = try writeImage(allocator: &allocator, codec: codec, entropy: entropy) { pages.append($0) }
+        let root = try writeImage(allocator: &allocator, codec: codec, entropy: entropy, retain: retain) { pages.append($0) }
         return GistWrite(root: root, pages: pages)
     }
 
-    func writeImage(allocator: inout PageAllocator, codec: any PageCodec,
-                    entropy: KeyEntropy? = nil, sink: (StoredPage) throws -> Void) throws -> PageReference {
-        if let source {
-            return try source.materialized(ops: opclasses).writeImage(allocator: &allocator, codec: codec, entropy: entropy, sink: sink)
-        }
-        guard let root else { return PageSealer.nullReference(codec) }
+    func writeImage(allocator: inout PageAllocator, codec: any PageCodec, entropy: KeyEntropy? = nil,
+                    retain: ((GistPageSource) throws -> Void)? = nil,
+                    sink: (StoredPage) throws -> Void) throws -> PageReference {
+        guard let root = start else { return PageSealer.nullReference(codec) }
         var working = allocator
-        func appendBound(_ bound: [GistBound], to writer: inout ByteWriter) throws {
-            let bytes = try GistTuple.encode(bound, ops: opclasses)
-            guard bytes.count <= UInt16.max else { throw JedError.corruption("GiST bound exceeds wire length") }
-            writer.u16(UInt16(bytes.count)); writer.append(bytes)
-        }
-        func visit(_ node: GistNode) throws -> PageReference {
-            guard node.entryCount > 0, node.entryCount <= Self.fanout else { throw JedError.corruption("invalid GiST fanout") }
-            var writer = ByteWriter()
-            if node.isLeaf {
-                for entry in node.entries {
-                    guard entry.storageKey.count <= UInt16.max else { throw JedError.corruption("GiST storage key exceeds wire length") }
-                    try appendBound(entry.bound, to: &writer)
-                    writer.u16(UInt16(entry.storageKey.count)); writer.append(entry.storageKey)
-                }
-            } else {
-                var references: [PageReference] = []
-                for child in node.children { references.append(try visit(child)) }
-                for (child, reference) in zip(node.children, references) {
-                    try appendBound(child.bound, to: &writer)
-                    writer.u32(reference.index); writer.append(reference.tag)
-                }
+        let visitSet = GistVisit(meter: nil)
+        func visit(_ target: GistNode, depth: Int) throws -> PageReference {
+            if let retain, let source = target.reference {
+                try retain(source)
+                return source.root
             }
-            guard writer.bytes.count <= codec.capacity else { throw JedError.corruption("GiST node exceeds page capacity") }
+            let node = try visitSet.load(target, ops: opclasses, depth: depth)
+            let children = try node.children.map { try visit($0, depth: depth + 1) }
+            let payload = try node.payload(ops: opclasses, children: children, capacity: codec.capacity)
+            if let retain, let predecessor = try node.reusable(payload) {
+                try retain(predecessor)
+                return predecessor.root
+            }
             let index = try working.allocate()
             let sealed = try PageSealer.seal(codec: codec, index: index, type: node.isLeaf ? 5 : 6,
-                count: UInt32(node.entryCount), payload: writer.bytes, entropy: entropy)
+                count: UInt32(node.entryCount), payload: payload, entropy: entropy)
             try sink(sealed.page)
             return sealed.reference
         }
-        let reference = try visit(root)
+        let reference = try visit(root, depth: 1)
         allocator = working
         return reference
+    }
+}
+
+extension GistNode {
+    func payload(ops: [GistOpclass], children references: [PageReference], capacity: Int) throws -> [UInt8] {
+        guard (1...GistTree.fanout).contains(entryCount), children.count == references.count else {
+            throw JedError.corruption("invalid GiST fanout")
+        }
+        var writer = ByteWriter()
+        func append(_ bound: [GistBound]) throws {
+            let bytes = try GistTuple.encode(bound, ops: ops)
+            guard bytes.count <= UInt16.max else { throw JedError.corruption("GiST bound exceeds wire length") }
+            writer.u16(UInt16(bytes.count)); writer.append(bytes)
+        }
+        for entry in entries {
+            guard entry.storageKey.count <= UInt16.max else { throw JedError.corruption("GiST storage key exceeds wire length") }
+            try append(entry.bound)
+            writer.u16(UInt16(entry.storageKey.count)); writer.append(entry.storageKey)
+        }
+        for (child, reference) in zip(children, references) {
+            try append(child.bound)
+            writer.u32(reference.index); writer.append(reference.tag)
+        }
+        guard writer.bytes.count <= capacity else { throw JedError.corruption("GiST node exceeds page capacity") }
+        return writer.bytes
+    }
+
+    func reusable(_ payload: [UInt8]) throws -> GistPageSource? {
+        guard let predecessor else { return nil }
+        let original = try predecessor.pager.readBody(predecessor.root)
+        guard original[0] == (isLeaf ? 5 : 6), Int(try PageEnvelope.readU32(original, at: 4)) == entryCount,
+              original.dropFirst(16).prefix(payload.count).elementsEqual(payload) else { return nil }
+        return predecessor
     }
 }

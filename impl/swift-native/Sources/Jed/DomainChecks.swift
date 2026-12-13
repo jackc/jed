@@ -118,9 +118,12 @@ extension ExpressionResolver {
         guard domainPlanDepth < DomainChecks.maximumDepth else {
             throw JedError("54001", "domain check plans nest more than \(DomainChecks.maximumDepth) levels deep")
         }
+        if let environment = HostScope.environment {
+            try StoredExpressionDependencies.validateTypes(check.expression.hosts, environment: environment)
+        }
         let child = domainScope(domain)
         child.domainPlanDepth = domainPlanDepth + 1
-        let resolved = try child.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean)))
+        let resolved = try StoredExpressionDependencies.bound(check.expression.hosts) { try child.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean))) }
         if let environment = HostScope.environment {
             try StoredExpressionDependencies.validateHosts(check.expression.hosts, expressions: [resolved], environment: environment)
         }

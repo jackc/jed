@@ -109,7 +109,7 @@ internal enum BodyPushdown {
             plan.accessCandidates = try AccessInventory.resolve(table: table, store: store, snapshot: snapshot,
                 domain: domain, predicate: plan.predicate, base: plan.scan, settings: settings,
                 context: StatementServices(settings: settings, meter: CostMeter()).context(),
-                orderOnly: plan.limit != nil && plan.aggregation == nil && plan.distinctOn == nil ? plan.order : [])
+                orderOnly: plan.limit != nil && plan.aggregation == nil && plan.window == nil ? plan.order : [])
         }
         plan.chosenAccess = nil; plan.chosenJoin = nil; plan.chosenNWay = nil
         return plan

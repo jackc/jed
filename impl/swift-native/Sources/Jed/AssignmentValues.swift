@@ -41,7 +41,7 @@ internal enum AssignmentValues {
                     // Element modifiers apply when the row is stored, as for
                     // any assigned value: a too-long element fails at run time.
                     var parsed = target
-                    if target.domain == nil, case .array = target.type { parsed = TypeDescriptor(target.type) }
+                    if target.domain == nil, !target.readsHostTypmod, case .array = target.type { parsed = TypeDescriptor(target.type) }
                     let value = try ContainerText.input(text, to: parsed, explicit: false, context: resolver.scalar)
                     var expression = LiteralExpression.make(value, type: parsed, position: syntax.position)
                     expression.location = syntax.expressionLocation
@@ -53,6 +53,7 @@ internal enum AssignmentValues {
         // Modifiers are checked by store, not an explicit literal cast (which
         // would silently truncate a varchar before assignment can reject it).
         var hint = TypeDescriptor(target.type)
+        if case .string = syntax.kind, target.readsHostTypmod { hint.hostTypmod = target.hostTypmod }
         // Interval qualifiers affect the interpretation of an assigned string
         // itself ("2:03" MINUTE TO SECOND), before ordinary storage rounding.
         if case .string = syntax.kind, target.type == .scalar(.interval) { hint.temporal = target.temporal }

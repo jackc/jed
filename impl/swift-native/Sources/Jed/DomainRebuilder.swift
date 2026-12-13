@@ -1,7 +1,7 @@
 /// Layout migration rebuilds record disposition and insertion shape while
 /// retaining at most one decoded row plus the current staged-write batch.
-/// Interior metadata and canonical GiST trees retain their existing resident
-/// contract. This internal primitive does not expose a page-size change API.
+/// GiST pages remain on the pinned source until the final image writer
+/// remaps their references and authentication tags for the destination.
 internal enum DomainRebuilder {
     static func rebuild(_ source: DomainSnapshot, scratch: inout ScratchDomain,
                         stageBytes: Int64) throws -> DomainSnapshot {
@@ -31,6 +31,7 @@ internal enum DomainRebuilder {
         for isIndex in [false, true] {
             let stores = isIndex ? source.indexes : source.tables
             for name in stores.keys.sorted() {
+                if isIndex && source.gistTrees[name] != nil { continue }
                 var cursor = stores[name]!.cursor()
                 while let record = try cursor.next() {
                     var destination = (isIndex ? target.indexes[name] : target.tables[name])!
@@ -49,17 +50,13 @@ internal enum DomainRebuilder {
         try scratch.stage(&target)
         for table in source.catalog.tables {
             for index in table.indexes where index.kind == 2 {
-                let rowTypes = try target.tableTypes(table)
-                let ops = try index.gistOpclasses(rowTypes)
-                guard let store = target.indexes[index.name] else { throw JedError.corruption("missing GiST rebuild store") }
-                var cursor = store.cursor(), keys: [[UInt8]] = []
-                while let record = try cursor.next() { keys.append(record.key) }
-                target.setGistTree(index.name, try GistTree.build(opclasses: ops, leafKeys: keys))
+                guard let tree = source.gistTrees[index.name] else { throw JedError.corruption("missing GiST rebuild root") }
+                target.setGistTree(index.name, tree)
             }
         }
         // Full catalog/target layout validation still precedes final image
         // entropy and output. Scratch bytes may be discarded on any refusal.
-        _ = try DomainCommitPlanner.layout(target, highWater: scratch.pager.selected.meta.pageCount, free: [])
+        _ = try DomainCommitPlanner.layout(target, highWater: scratch.pager.selected.meta.pageCount, free: [], rewriteGist: true)
         return target
     }
 }

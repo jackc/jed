@@ -73,25 +73,35 @@ internal struct AggregatePlan {
             kernel: AggregateKernel.resolve(name: name, result: resultType.type, ordered: !withinGroup.isEmpty),
             stateShape: AggregateStateShape(name: name, result: resultType.type))
     }
-    private init(host: HostAggregate) {
+    init(host: HostAggregate, withinGroup: [AggregateOrder] = []) {
+        ViewRoutineUsage.current?.selected(13, host.name, host.argumentNames)
         let metadata = FunctionSpecFact(category: "host", name: host.name, kind: "aggregate", metadata: [
             "cost": .integer(host.cost), "order_dependent": .boolean(host.orderDependent)])
-        storage = Storage(metadata: metadata, name: host.name, inputTypes: host.argumentTypes.map { TypeDescriptor($0) },
-            directTypes: [], withinGroup: [], resultType: TypeDescriptor(host.resultType), star: false,
+        let direct = host.directCount ?? 0
+        storage = Storage(metadata: metadata, name: host.name, inputTypes: host.argumentTypes.dropFirst(direct).map { TypeDescriptor($0) },
+            directTypes: host.argumentTypes.prefix(direct).map { TypeDescriptor($0) }, withinGroup: withinGroup,
+            resultType: TypeDescriptor(host.resultType), star: false,
             kernel: .host(host), stateShape: .host)
     }
     var host: HostAggregate? { if case .host(let host) = kernel { return host }; return nil }
 
     /// A host aggregate of `name` over the argument types (§4.2.3 resolution:
     /// an exact match, then unknown arguments), after the built-ins.
-    static func resolveHost(name: String, inputTypes: [TypeDescriptor?]) -> Self? {
+    static func resolveHost(name: String, inputTypes: [TypeDescriptor?]) throws -> Self? {
         guard let registry = HostScope.registry else { return nil }
         let candidates = registry.aggregates.filter { $0.name == name && $0.argumentTypes.count == inputTypes.count }
-        if let exact = candidates.first(where: { zip($0.argumentTypes, inputTypes).allSatisfy { $0 == $1?.type } }) {
-            return Self(host: exact)
+        if let exact = candidates.first(where: { !$0.polymorphic && zip($0.argumentTypes, inputTypes).allSatisfy { $0 == $1?.type } }) {
+            if exact.directCount != nil { throw JedError("42809", "ordered-set aggregate requires WITHIN GROUP") }
+            var bound = exact; bound.inputCollation = inputTypes.first.flatMap { $0?.collation }
+            return Self(host: bound)
+        }
+        for candidate in candidates where candidate.polymorphic && candidate.directCount == nil {
+            if let bound = try candidate.bind(inputTypes.map { $0?.type ?? .scalar(.text) }) { return Self(host: bound) }
         }
         let loose = candidates.filter { zip($0.argumentTypes, inputTypes).allSatisfy { $1 == nil || $0 == $1?.type } }
-        return loose.count == 1 ? Self(host: loose[0]) : nil
+        guard loose.count == 1 else { return nil }
+        guard loose[0].directCount == nil else { throw JedError("42809", "ordered-set aggregate requires WITHIN GROUP") }
+        return Self(host: loose[0])
     }
     /// The coercion pass over host aggregates: unknown arguments adopt the
     /// slot, others coerce by the built-in numeric rule or an implicit cast.
@@ -112,10 +122,18 @@ internal struct AggregatePlan {
         }
         guard candidates.count == 1 else { return nil }
         let chosen = candidates[0]
+        guard chosen.directCount == nil else { throw JedError("42809", "ordered-set aggregate requires WITHIN GROUP") }
         let converted = try zip(chosen.argumentTypes, zip(arguments, syntax)).map { slot, pair in
             try HostCoercion.convert(pair.0, syntax: pair.1, to: TypeDescriptor(slot), resolve: resolve)
         }
         return (Self(host: chosen), converted)
+    }
+    static func isHostAggregate(_ call: SQLCall) -> Bool {
+        guard let hosts = HostScope.registry else { return false }
+        let arity = call.arguments.count + call.withinGroup.count
+        let name = call.name.description
+        return hosts.aggregates.contains { $0.name == name && $0.argumentTypes.count == arity }
+            || hosts.engineAggregates.contains { $0.name == name && $0.arguments.count == arity }
     }
     static func isHostAggregate(_ name: String) -> Bool {
         guard let hosts = HostScope.registry else { return false }
@@ -205,13 +223,14 @@ internal struct AggregatePlan {
             let families = FunctionResolver.strings(row.metadata, "arg_families")
             return !star && families.count == inputTypes.count && zip(families, inputTypes).allSatisfy { accepts($0, $1.type) }
         }) else {
-            if let host = resolveHost(name: name, inputTypes: inputTypes) {
+            if let host = try resolveHost(name: name, inputTypes: inputTypes) {
                 if !star && inputTypes.isEmpty { throw JedError("42809", "use (*) to call a parameterless aggregate") }
                 return host
             }
             if let aliases = HostScope.registry?.engineAggregates {
                 for alias in aliases where alias.name == name && alias.fact.builtin != name {
                     guard let lowered = alias.match(inputTypes) else { continue }
+                    ViewRoutineUsage.current?.selected(13, alias.name, alias.arguments)
                     let builtin = alias.fact.builtin == "count_star" ? "count" : alias.fact.builtin
                     guard builtin != name else { continue }
                     return try resolve(name: builtin, inputTypes: lowered, star: star)
@@ -345,14 +364,18 @@ internal final class AggregateState {
     private var current: SQLValue = .null
     /// A host aggregate's state has been set (an initial state, or the first row).
     private var started = false
+    private var acceptedRows = 0
+    private var retainedBytes: Int64 = 0
+    private let bounded: Bool
     private var float = AggregateFloatSum()
     private var moments = AggregateFloatMoments()
     private var collection: AggregateCollection?
     private var orderedSet: AggregateOrderedSet?
 
     init(plan: AggregatePlan, context: ExpressionContext, bounded: Bool = false) {
+        self.bounded = bounded
         self.plan = plan; meter = context.meter; collatedKey = context.collatedKey
-        supportContext = plan.host?.transitionFunction == nil ? nil : context
+        supportContext = plan.host == nil ? nil : context
         shape = plan.stateShape
         kernel = plan.kernel; inputWidth = plan.inputTypes.count
         if case .host(let host) = kernel, let initial = host.initial { current = initial; started = true }
@@ -461,7 +484,7 @@ internal final class AggregateState {
         try collection?.drainRetained(visit)
         try orderedSet?.drainRetained(visit)
     }
-    func close() { closed = true; current = .null; collection?.close(); collection = nil; orderedSet?.close(); orderedSet = nil }
+    func close() { meter.resources.query.release(retainedBytes); retainedBytes = 0; closed = true; current = .null; collection?.close(); collection = nil; orderedSet?.close(); orderedSet = nil }
     deinit { close() }
     private func increment() throws {
         guard count < Int64.max else { throw JedError("22003", "aggregate count out of range") }; count += 1
@@ -521,8 +544,13 @@ internal final class AggregateState {
     /// uncharged; a NULL state stays NULL; otherwise the declared cost is
     /// charged, with a guard, before the step, whose state is checked.
     private func foldHost(_ host: HostAggregate, _ values: [SQLValue]) throws {
-        if host.transitionFunction?.typedKernel?.strict != false {
-            if values.contains(where: \.isNull) { return }
+        if host.strict && values.contains(where: \.isNull) { return }
+        if host.keepsInputs && !bounded {
+            let bytes = values.reduce(Int64(0)) { saturatingAdd($0, MemorySizes.value($1)) }
+            try meter.reserveQuery(bytes); retainedBytes = saturatingAdd(retainedBytes, bytes)
+        }
+        acceptedRows += 1
+        if host.strict {
             if !started {
                 guard let first = values.first else { throw JedError("42P13", "missing initial condition") }
                 started = true; current = first; return
@@ -531,10 +559,32 @@ internal final class AggregateState {
         } else { started = true }
         meter.charge(host.cost); try meter.guardCost()
         if let function = host.transitionFunction, let supportContext {
-            current = try function.evaluateSupport([current] + values, in: supportContext)
+            if function.generic != nil {
+                current = try function.evaluateTyped([current] + values, types: [host.stateType] + host.argumentTypes, output: host.stateType)
+            } else { current = try function.evaluateSupport([current] + values, in: supportContext) }
         } else {
             current = try HostFunction.check(try host.call(current, values), type: host.stateType)
         }
+        if host.sliding && current.isNull { throw JedError("22004", "moving-aggregate transition function must not return null") }
+    }
+
+    /// A NULL inverse asks for a restart of the whole current frame.
+    func removeHost(_ values: [SQLValue]) throws -> Bool {
+        guard case .host(let host) = kernel, let supportContext else { throw JedError("XX000", "missing inverse") }
+        if host.strict && values.contains(where: \.isNull) { return true }
+        guard acceptedRows > 0 else { throw JedError("XX000", "moving aggregate underflow") }
+        acceptedRows -= 1
+        if acceptedRows == 0 {
+            current = host.initial ?? .null; started = host.initial != nil
+            return true
+        }
+        meter.charge(host.inverseFunction?.cost ?? host.cost); try meter.guardCost()
+        if let function = host.inverseFunction {
+            current = try function.evaluateSupport([current] + values, in: supportContext)
+        } else if let inverse = host.inverse {
+            current = try HostFunction.check(inverse(current, values), type: host.stateType)
+        }
+        return !current.isNull
     }
 
     /// All scalar entry forms share these transitions and their existing
@@ -606,13 +656,25 @@ internal final class AggregateState {
     func finish(direct: [SQLValue] = []) throws -> SQLValue {
         guard !closed else { throw JedError("55000", "aggregate state is closed") }
         if let orderedSet { return try orderedSet.finish(direct: direct) }
-        guard direct.isEmpty else { throw JedError("XX000", "ordinary aggregate has direct arguments") }
+        guard (plan.host?.directCount ?? 0) == direct.count else { throw JedError("XX000", "ordinary aggregate has direct arguments") }
         if let collection { return try collection.finish() }
         if case .host(let host) = kernel {
+            if let final = host.orderedFinal {
+                return try HostFunction.check(final(current, direct), type: host.resultType)
+            }
             if current.isNull && host.finalFunction?.typedKernel?.strict != false { return .null }
             if let function = host.finalFunction, let supportContext {
                 meter.charge(function.cost); try meter.guardCost()
-                return try function.evaluateSupport([current], in: supportContext)
+                let values = [current] + direct + (host.finalExtra ? Array(repeating: SQLValue.null, count: plan.inputTypes.count) : [])
+                if function.generic != nil {
+                    return try function.evaluateTyped(values, types: [host.stateType] + host.argumentTypes.prefix(values.count - 1), output: host.resultType)
+                }
+                if function.typedKernel?.strict != false && values.contains(where: \.isNull) { return .null }
+                return try function.evaluateSupport(values, in: supportContext)
+            }
+            if let final = host.collationFinal {
+                guard host.volatility != .immutable else { throw JedError("38004", "immutable aggregate cannot read collation") }
+                return try HostFunction.check(final(current, host.inputCollation?.description ?? "C"), type: host.resultType)
             }
             guard let final = host.final else { return current }
             return try HostFunction.check(try final(current), type: host.resultType)

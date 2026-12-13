@@ -1,6 +1,17 @@
 # Frozen file interchange acceptance (V10)
 
-The authorized 2026-12-08 refresh targets `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`
+The authorized 2026-12-12 refresh pins `d2ba131fb81233097f52e990f197be703a02fb75`
+(v91). The matrix covers 171 images and requires 3,843 phases across Rust, Go
+and TypeScript. The actors register host GIN, generic functions and the
+`cents` type used only by spelling in the operator image. The unparseable
+GiST expression must reject table updates and REINDEX with `XX003`, while
+unrelated writes preserve its SQL and keys. Run
+`mise run swift-native:interop --jobs 6` to exercise independent pairs in
+parallel. See [verification](../VERIFICATION.md) for current evidence.
+
+## Earlier matrices
+
+The authorized 2026-12-08 refresh targeted `6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f`
 (v75, 922 SQL files, 144 database fixtures, 26 saved simulations). See
 [current verification](../VERIFICATION.md) for its results and actor provenance.
 The investigation and measurements below retain their original baseline.

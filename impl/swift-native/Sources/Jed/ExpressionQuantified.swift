@@ -43,6 +43,7 @@ extension ExpressionResolver {
             default: break
             }
         }
+        try recordComparison(operand, nil, value.type?.type, element)
         do { try TypeRules.comparable(value.type?.type, element) }
         catch { throw JedError("42883", "ANY/ALL comparison operator does not exist") }
         // A row compared with a composite element compares field by field as

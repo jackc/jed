@@ -18,7 +18,7 @@ internal struct SubqueryPlanKey: Hashable {
 /// Query bodies keep their own lexical scopes, but share parameter inference
 /// with the containing statement. No row values participate in resolution.
 internal final class ResolvedSubquery {
-    enum Kind { case scalar, exists, membership(String, Bool, Bool, Bool, ResolvedExpression) }
+    enum Kind { case scalar, array, exists, membership(String, Bool, Bool, Bool, ResolvedExpression) }
     let plan: SelectPlan
     let settings: SessionSettings
     let kind: Kind
@@ -26,6 +26,10 @@ internal final class ResolvedSubquery {
     let rowArity: Int?
     let outerReferences: Set<OuterColumnReference>
     var correlated: Bool { !outerReferences.isEmpty }
+    var inheritedCTEs: [ObjectIdentifier] = []
+    func repeated(in context: ExpressionContext) -> Bool {
+        correlated || inheritedCTEs.contains { context.ctes?.local($0) == true }
+    }
     /// The written subquery, for structural matching of a key's copies
     /// (cost.md "Subqueries", aggregates.md §15).
     var syntax: SQLQuery?
@@ -127,6 +131,7 @@ extension ExpressionResolver {
         let label: String
         switch kind {
         case .scalar: label = "scalar"
+        case .array: label = "array"
         case .exists: label = "exists"
         case .membership(let op, let all, let negated, let member, _): label = "\(op)/\(all)/\(negated)/\(member)"
         }
@@ -143,6 +148,7 @@ extension ExpressionResolver {
         child.nameHintFrames = nameHintFrames
         child.parameters = parameters; child.parameterUses = parameterUses
         child.viewExpansion = viewExpansion
+        let inherited = cteBindings.values.map { ($0, $0.uses) }
         child.cteBindings = cteBindings
         child.cteExpansionEnabled = cteExpansionEnabled
         let plan = try SelectPlan.resolve(query, snapshot: scope.snapshot, settings: scope.settings,
@@ -162,10 +168,19 @@ extension ExpressionResolver {
                 outputType = TypeDescriptor(.record(plan.columns.enumerated().map { ordinal, column in
                     TypeField(name: SQLText(validatedUTF8: Array("f\(ordinal + 1)".utf8)), descriptor: column.type ?? TypeDescriptor(.scalar(.text)))
                 }))
+            } else if case .array = kind {
+                let element = plan.columns[0].type ?? TypeDescriptor(.scalar(.text))
+                if case .array = element.type { outputType = element }
+                else { outputType = TypeRules.arrayDescriptor(element) }
             } else { outputType = plan.columns[0].type }
         }
         let value = ResolvedSubquery(plan: plan, settings: scope.settings, kind: kind, type: outputType,
             rowArity: rowArity, outerReferences: child.outerReferences)
+        // Count actual bindings used anywhere in the body, including
+        // nested SELECTs but excluding names shadowed by its own WITH.
+        value.inheritedCTEs = inherited.compactMap { binding, before in
+            binding.uses == before ? nil : ObjectIdentifier(binding)
+        }
         value.syntax = query
         subqueryPlans[key] = value
         return subqueryNode(value, position: position)
@@ -174,7 +189,11 @@ extension ExpressionResolver {
     private func subqueryNode(_ query: ResolvedSubquery, position: Int) -> ResolvedExpression {
         let type: TypeDescriptor?
         if case .membership = query.kind { type = TypeDescriptor(.scalar(.boolean)) } else { type = query.type }
-        let collation = if case .scalar = query.kind, query.rowArity == nil { query.plan.projections.first?.collation?.asColumn } else { nil as CollationDerivation? }
+        let collation: CollationDerivation?
+        switch query.kind {
+        case .scalar, .array: collation = query.rowArity == nil ? query.plan.projections.first?.collation?.asColumn : nil
+        default: collation = nil
+        }
         return ResolvedExpression(type: type, node: .subquery(query), position: position, collation: collation)
     }
 
@@ -189,9 +208,8 @@ extension ExpressionResolver {
         do {
             try TypeRules.comparable(left.type?.type, body.type?.type)
             comparison = rowArity == nil ? try TypeRules.common(left.type?.type, body.type?.type) : left.type?.type
-        } catch {
-            if !membership { throw JedError("42883", "ANY/ALL comparison operator does not exist") }
-            throw error
+        } catch let error as JedError where error.code == "42804" || error.code == "42846" {
+            throw JedError("42883", "subquery comparison operator does not exist")
         }
         var type = comparison.map(TypeDescriptor.init)
         if ExpressionCollation.collatable(comparison) { type?.collation = try demandCollation([left, body]) }
@@ -203,6 +221,7 @@ extension ExpressionResolver {
             resolved = ResolvedSubquery(plan: source.plan, settings: source.settings,
                 kind: .membership(operation, all, negated, membership, left), type: type,
                 rowArity: rowArity, outerReferences: source.outerReferences)
+            resolved.inheritedCTEs = source.inheritedCTEs
             resolved.syntax = query
             subqueryPlans[key] = resolved
         }

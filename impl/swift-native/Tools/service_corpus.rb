@@ -181,6 +181,8 @@ module SwiftServiceCorpus
   def run
     return check_adapter if ENV["usage_check_adapter"] == "true"
     selected = pairs(ENV.fetch("usage_pairs", PAIRS.join(",")))
+    jobs = Integer(ENV.fetch("usage_jobs", "1"), 10)
+    raise "jobs must be between 1 and #{PAIRS.length}" unless (1..PAIRS.length).cover?(jobs)
     configuration = ENV.fetch("usage_configuration", "debug")
     raise "configuration must be debug or release" unless %w[debug release].include?(configuration)
     all = SwiftQueryMemory.inventory
@@ -206,8 +208,7 @@ module SwiftServiceCorpus
     snapshot, captures, clients, owners = actors(output, configuration, selected, ENV["usage_no_build"] == "true", ENV["usage_no_swift_build"] == "true")
     raise "supported source/runtime inputs changed while building actors" unless source_hashes == sources
     File.write(File.join(output, "source-hashes.json"), JSON.pretty_generate(sources) + "\n")
-    failures = []; runs = []
-    selected.each do |pair|
+    run_pair = lambda do |pair|
       verify_captures(snapshot, captures, sources)
       client, owner = pair.split(":")
       stem = pair.tr(":", "-"); log = File.join(output, stem + ".log")
@@ -237,8 +238,15 @@ module SwiftServiceCorpus
       measured = SwiftQueryMemory.read_table(ledger, core: client, expected: wanted, frozen: files.keys.to_set, extras: extras, failures: local)
       done = completed(completion, client: client, wanted: eligible.keys, extras: extras, failures: local)
       roles = check_roles(log, client: client, counts: counts, extra_counts: extra_counts, failures: local)
-      failures.concat(local.map { "#{pair}: #{_1}" })
-      runs << { pair: pair, passed: !!passed, completed_files: done.length, records: measured.length, roles: roles, failures: local }
+      { pair: pair, passed: !!passed, completed_files: done.length, records: measured.length, roles: roles, failures: local }
+    end
+    # Each pair starts its own owner and client and uses separate scratch
+    # files. Collect results in request order for reproducible reports.
+    runs = selected.each_slice(jobs).flat_map do |batch|
+      batch.map { |pair| Thread.new(pair, &run_pair) }.map(&:value)
+    end
+    failures = runs.flat_map do |result|
+      result[:failures].map { |message| "#{result[:pair]}: #{message}" }
     end
     report = { baseline: SwiftQueryMemory::BASELINE, swift_actor: snapshot, actors: captures, pairs: selected,
       files: eligible.keys.sort, records: wanted.length, expected_roles: counts,

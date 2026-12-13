@@ -17,6 +17,9 @@ internal final class RelationPlan {
         case .join: .join
         }
     }
+    // EXPLAIN and execution may price the same access independently.
+    // The appended input owns the identity across both searches.
+    let joinStepIdentity = QueryProfileIdentity()
     var body: Body
     let columns: [ExpressionColumn]
     let functionalDependencies: [(primaryKey: [Int], columns: [Int])]
@@ -161,8 +164,10 @@ internal final class RelationPlan {
                     isolated.cteExpansionEnabled = resolver.cteExpansionEnabled
                     let plan = try resolver.viewExpansion.withBody(view.name, referenceDepth: input.parserDepth,
                         offset: input.span.byteStart, bodyDepth: parsed.depth) {
-                        try SelectPlan.resolve(parsed.query, snapshot: owner, settings: inner, scalar: resolver.scalar,
-                                               using: isolated, finalizeParameters: false)
+                        try ViewRoutineUsage.$current.withValue(nil) {
+                            try SelectPlan.resolve(parsed.query, snapshot: owner, settings: inner, scalar: resolver.scalar,
+                                                   using: isolated, finalizeParameters: false)
+                        }
                     }
                     guard plan.columns.count == view.columns.count else { throw JedError("XX003", "stored view output changed") }
                     let columns = plan.columns.enumerated().map { ExpressionColumn(name: view.columns[$0.offset].name,
@@ -323,7 +328,10 @@ internal final class RelationPlan {
                             ? .implicit(column.type.collation ?? SQLText(validatedUTF8: [67])) : nil))
                 }
                 let x = expression(lhs), y = expression(rhs, offset: left.columns.count)
-                try TypeRules.comparable(x.type?.type, y.type?.type)
+                do { try TypeRules.comparable(x.type?.type, y.type?.type) }
+                catch let error as JedError where error.code == "42804" {
+                    throw JedError("42883", "operator does not exist for USING columns")
+                }
                 let common = try TypeRules.common(x.type?.type, y.type?.type)
                 var type = TypeDescriptor(common ?? .scalar(.text))
                 if ExpressionCollation.collatable(common) { type.collation = try ExpressionCollation.combine([x, y]).orderingName() }
@@ -474,7 +482,7 @@ internal final class RelationExecution {
             row.enumerated().map { touched.contains($0.offset) ? $0.element : .null }
         }
         var rows: [[SQLValue]] = []
-        let admitsAsGenerated = function.function.name == "generate_series" || function.function.name == "unnest"
+        let admitsAsGenerated = function.hostSet != nil || function.function.name == "generate_series" || function.function.name == "unnest"
         try function.produce(context: context) { row in
             let value = masked(row)
             if admitsAsGenerated { try reserve(value) }
@@ -772,6 +780,7 @@ internal final class SelectInput {
     private var physicalCursor: AccessCursor?
     private var pointFeed: PointFeed?
     private var directCursor = false
+    private var setStream: HostSetStream?
     private var relation: RelationExecution?
     private var joined: JoinAccessExecution?
     private var nway: NWayAccessExecution?
@@ -799,6 +808,10 @@ internal final class SelectInput {
             }
             if plan.chosenNWay != nil { nway = NWayAccessExecution(plan: plan, context: context, projected: false) }
             else if plan.chosenJoin != nil { joined = JoinAccessExecution(plan: plan, context: context, projected: false) }
+            else if let source = plan.relation, case .function(let function) = source.body, function.hostSet != nil,
+                    plan.aggregation == nil, plan.window == nil, !plan.distinct, plan.distinctOn == nil, plan.order.isEmpty {
+                setStream = try function.openSet(context: context)
+            }
             else if let source = plan.relation { relation = RelationExecution(plan: source, context: context, touched: Set(plan.touched)) }
             else {
                 let access = try plan.chosenAccess?.bind(context) ?? plan.scan.bind(context); empty = access.isEmpty
@@ -869,6 +882,7 @@ internal final class SelectInput {
         defer { context.executionProfile?.add(plan.profileIdentity, .source, context.meter.accrued - before) }
         if let nway { return try nway.next(retaining: retaining) }
         if let joined { return try joined.next(retaining: retaining) }
+        if let setStream { return try setStream.next() }
         if let relation { return try relation.next(retaining: retaining) }
         if empty { return nil }
         if buffered != nil {
@@ -972,7 +986,7 @@ internal final class SelectInput {
     }
     func close() {
         pointFeed = nil
-        cursor?.close(); cursor = nil; physicalCursor?.close(); physicalCursor = nil; relation?.close(); relation = nil; joined?.close(); joined = nil; nway?.close(); nway = nil; buffered = nil
+        cursor?.close(); cursor = nil; physicalCursor?.close(); physicalCursor = nil; setStream?.close(); setStream = nil; relation?.close(); relation = nil; joined?.close(); joined = nil; nway?.close(); nway = nil; buffered = nil
         context.meter.resources.query.release(bufferedBytes); bufferedBytes = 0
         context.meter.resources.query.release(virtualBytes); virtualBytes = 0
     }

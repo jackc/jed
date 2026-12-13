@@ -9,7 +9,7 @@ require "tmpdir"
 
 # Opt-in public-host interchange. No engine or default task imports this file.
 module SwiftInterchange
-  BASELINE = "f923bb69e57540f50d301033f521203c963cc263"
+  BASELINE = "d2ba131fb81233097f52e990f197be703a02fb75"
   FIXTURES = File.join(SwiftNativeTasks::PACKAGE, "Tests/JedTests/Fixtures")
   TOOLS = File.join(SwiftNativeTasks::PACKAGE, "Tools/Interop")
   PEERS = %w[rust go ts].freeze
@@ -80,6 +80,7 @@ module SwiftInterchange
              elsif LAZY.key?(name) then "lazy-corruption"
              elsif name == "collation_skew_corrupt" then "skew-repair"
              elsif name == "unparsable_definitions" then "opaque-definitions"
+             elsif name == "unparsable_gist_expression" then "opaque-gist"
              elsif name.start_with?("cow_", "torn_meta_") then "recovery"
              else "ordinary" end
       { name: name, path: file, source: path, sha256: hash, kind: kind,
@@ -96,6 +97,7 @@ module SwiftInterchange
     evidence = JSON.parse(File.read(File.join(TOOLS, "fixtures.json")))
     raise "applicability baseline differs" unless evidence.fetch("baseline") == BASELINE
     annotated = evidence.fetch("fixtures")
+    raise "applicability class counts differ" unless annotated.map { _1.fetch("class") }.tally == evidence.fetch("classes")
     raise "applicability names differ" unless annotated.map { _1.fetch("file") }.sort == entries.map { _1[:name] + ".jed" }.sort
     entries.each do |entry|
       details = annotated.find { _1.fetch("file") == entry[:name] + ".jed" }
@@ -103,6 +105,8 @@ module SwiftInterchange
       raise "applicability mutation differs" unless details.fetch("sidecar_mutation") == entry[:mutation]
       if entry[:kind] == "opaque-definitions"
         raise "opaque fixture schema differs" unless details.fetch("base_columns") == OPAQUE_COLUMNS
+      elsif entry[:kind] == "opaque-gist"
+        raise "opaque GiST applicability differs" unless details.fetch("class") == "unparsable_gist_expression"
       end
       entry[:applicability] = details
     end
@@ -308,6 +312,13 @@ module SwiftInterchange
   end
 
   def self_update(actor, entry)
+    # The stored GiST expression cannot be compiled by this generation.
+    # Preserve its keys while mutating the independent probe table below.
+    if entry[:kind] == "opaque-gist"
+      actor.execute("UPDATE t SET addr=addr", error: "XX003")
+      actor.execute("REINDEX INDEX addr_g", error: "XX003")
+      return
+    end
     # Unknown CHECK/index SQL blocks its owning objects. Exercise the two
     # documented writable original tables without repairing stored SQL.
     if entry[:kind] == "opaque-definitions"
@@ -650,6 +661,8 @@ module SwiftInterchange
     configuration = ENV.fetch("usage_configuration", "debug")
     raise "configuration must be debug or release" unless %w[debug release].include?(configuration)
     peers = ENV.fetch("usage_peers", PEERS.join(",")).split(",", -1)
+    jobs = Integer(ENV.fetch("usage_jobs", "1"), 10)
+    raise "jobs must be between 1 and 8" unless (1..8).cover?(jobs)
     raise "peers must be unique rust,go,ts names" unless !peers.empty? && peers.uniq == peers && (peers - PEERS).empty?
     all_entries = inventory
     filter = ENV["usage_filter"]
@@ -671,21 +684,34 @@ module SwiftInterchange
     identity = source_identity
     actor_commands = commands(output, peers, configuration, ENV["usage_no_build"] == "true", ENV["usage_skip_swift_build"] == "true")
     records = {}; failures = []; completed = []
-    entries.each do |entry|
-      peers.each do |peer|
-        label = "#{entry[:name]}/#{peer}"
-        begin
-          run_fixture(entry, peer, actor_commands, output, records)
-          completed << label
-          puts "PASS #{label}"
-        rescue StandardError => error
-          failures << "#{label}: #{error.class}: #{error.message}"
-          warn "FAIL #{failures.last}"
-        ensure
-          $stdout.flush
-          File.write(File.join(output, "progress.json"), JSON.pretty_generate({completed: completed, records: records.values, failures: failures}) + "\n")
+    # Each pair works on its own image copies. Merge in inventory order so
+    # progress and failure reports are stable at every concurrency setting.
+    entries.product(peers).each_slice(jobs) do |pairs|
+      workers = pairs.map do |entry, peer|
+        Thread.new do
+          local = {}
+          error = nil
+          begin
+            run_fixture(entry, peer, actor_commands, output, local)
+          rescue StandardError => e
+            error = "#{e.class}: #{e.message}"
+          end
+          ["#{entry[:name]}/#{peer}", local, error]
         end
       end
+      workers.each do |worker|
+        label, local, error = worker.value
+        records.merge!(local) { |key| raise "duplicate interchange phase #{key.inspect}" }
+        if error
+          failures << "#{label}: #{error}"
+          warn "FAIL #{failures.last}"
+        else
+          completed << label
+          puts "PASS #{label}"
+        end
+      end
+      $stdout.flush
+      File.write(File.join(output, "progress.json"), JSON.pretty_generate({completed: completed, records: records.values, failures: failures}) + "\n")
     end
     if generated
       peers.each do |peer|

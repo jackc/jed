@@ -2,6 +2,13 @@
 /// population. Pushed-filter and physical-access rows scale that same fraction;
 /// they do not rescale the NDV once again at the join edge.
 internal struct JoinCardinality {
+    /// A complete key on either single base bounds bucket matches by the
+    /// opposite population. A joined prefix can repeat even a complete key.
+    static func coversKey(_ input: RelationPlan, _ columns: [Int]) -> Bool {
+        guard case .base = input.body, let key = input.baseTable?.primaryKey, !key.isEmpty else { return false }
+        return key.allSatisfy(columns.contains)
+    }
+
     private struct Input {
         let offset: Int
         let width: Int

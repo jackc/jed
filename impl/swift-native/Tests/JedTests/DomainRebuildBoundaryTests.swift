@@ -62,25 +62,20 @@ final class DomainRebuildBoundaryTests: XCTestCase {
         }
     }
 
-    func testRekeyGoldenIndependentOfSourceShapeAndScratchStages() throws {
-        let original = try open("encrypted_index_table").committed
-        var plainScratch = try scratch(PlainPageCodec(pageSize: 1024))
-        var descending = try DomainRebuilder.rebuild(original, scratch: &plainScratch, stageBytes: 512)
-        for index in [false, true] {
-            let source = index ? descending.indexes : descending.tables
-            for name in source.keys {
-                let old = source[name]!
-                var cursor = old.cursor(descending: true)
-                var rebuilt = TableStore(tree: BPlusTree(codec: plainScratch.pool.codec, types: old.tree.types,
-                    pool: plainScratch.pool), nextRowID: old.nextRowID)
-                while let record = try cursor.next() {
-                    let values = try record.cells.indices.map { RecordInput.value(try record.materialize(column: $0, type: old.tree.types[$0], pager: plainScratch.pager)) }
-                    try rebuilt.put(RecordDisposition.plan(key: record.key, values: values,
-                        types: old.tree.types, codec: plainScratch.pool.codec), netStaging: true)
-                }
-                if index { descending.setIndexStore(name, rebuilt) } else { descending.setTableStore(name, rebuilt) }
-            }
+    func testRekeyGoldenPreservesGiSTShapeAcrossScratchStages() throws {
+        // The golden retains the GiST splits made by descending single-row
+        // inserts. Reversing just the B+ trees cannot reproduce that shape.
+        let db = try Database(pageSize: 1024)
+        defer { try? db.close() }
+        try db.execute("CREATE TABLE t (a i32 PRIMARY KEY, v i64, r i32range)")
+        try db.execute("CREATE INDEX t_r ON t USING gist (r)")
+        try db.execute("CREATE INDEX t_v ON t (v)")
+        for a in stride(from: 150, through: 1, by: -1) {
+            try db.execute("INSERT INTO t VALUES (\(a), \(a * 3), i32range(\(a), \(a + 5)))")
         }
+        let source = db.core.pinLatest()
+        defer { source.close() }
+        let descending = source.snapshot
         let expected = try fixture("encrypted_rekey_index_table")
         for budget in [Int64(256), 65_536] {
             let device = RebuildDevice()

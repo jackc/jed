@@ -26,7 +26,12 @@ final class ExpressionRegexBoundaryTests: XCTestCase {
 
     func testLiteralPreparationAndDynamicFlagErrorsRetainTheirPhases() throws {
         let resolver = ExpressionResolver()
-        XCTAssertThrowsError(try resolver.resolve(SQLParser("regexp_count(NULL,'[',0)").parseExpressionOnly())) {
+        // Invalid literal patterns are deferred until the first non-NULL
+        // invocation. STRICT short-circuiting never compiles the pattern.
+        let skipped = try resolver.resolve(SQLParser("regexp_count(NULL,'[',0)").parseExpressionOnly())
+        XCTAssertTrue(try ExpressionContext(meter: CostMeter()).evaluate(skipped).isNull)
+        let reached = try resolver.resolve(SQLParser("regexp_count('x','[',1)").parseExpressionOnly())
+        XCTAssertThrowsError(try ExpressionContext(meter: CostMeter()).evaluate(reached)) {
             XCTAssertEqual(($0 as? JedError)?.code, "2201B")
         }
         let dynamic = ExpressionResolver(columns: [ExpressionColumn(name: try SQLText("f"), qualifier: nil,

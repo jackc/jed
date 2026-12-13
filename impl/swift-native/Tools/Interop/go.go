@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/jed/impl/go/hostext/layouts"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -85,7 +86,21 @@ func run() error {
 		}
 	}
 	if a[5] == "full" {
-		f := jed.NewHostFunction("geo_hash", []string{"i64"}, "i64", func(v []jed.Value) (jed.Value, error) {
+		if err := b.RegisterType(jed.NewHostIntType("cents", "jed.test/cents", jed.HostInt64,
+			func(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) },
+			func(v int64) string { return strconv.FormatInt(v, 10) })); err != nil {
+			return err
+		}
+		if err := b.RegisterFunction(jed.NewHostFunction("cent_val", []string{"cents"}, "i64", func(_ *jed.HostContext, v []jed.Value) (jed.Value, error) {
+			n, ok := v[0].HostInt()
+			if !ok {
+				return jed.Value{}, fmt.Errorf("expected cents")
+			}
+			return jed.IntValue(n), nil
+		}).WithVolatility(jed.VolatilityImmutable).WithComponentID("jed.test/cent_val")); err != nil {
+			return err
+		}
+		f := jed.NewHostFunction("geo_hash", []string{"i64"}, "i64", func(_ *jed.HostContext, v []jed.Value) (jed.Value, error) {
 			var n int64
 			if e := v[0].Scan(&n); e != nil {
 				return jed.Value{}, e
@@ -94,9 +109,39 @@ func run() error {
 				return jed.Value{}, fmt.Errorf("host overflow")
 			}
 			return jed.IntValue(n * 10), nil
-		}).WithVolatility(jed.VolatilityImmutable).WithCrossCore(true).WithComponentID("com.example/geo_hash").WithSemanticVersion(1)
+		}).WithVolatility(jed.VolatilityImmutable).WithComponentID("com.example/geo_hash").WithSemanticVersion(1)
 		if e := b.RegisterFunction(f); e != nil {
 			return e
+		}
+		for _, generic := range []*jed.HostFunction{
+			jed.NewHostFunction("gen_hash", []string{"family:integer"}, "same_as_input", func(_ *jed.HostContext, v []jed.Value) (jed.Value, error) {
+				var n int64
+				if err := v[0].Scan(&n); err != nil {
+					return jed.Value{}, err
+				}
+				return jed.IntValue(n * 10), nil
+			}),
+			jed.NewHostFunction("gen_first", []string{"anyarray"}, "anyelement", func(_ *jed.HostContext, v []jed.Value) (jed.Value, error) {
+				var a jed.ArrayVal
+				if err := v[0].Scan(&a); err != nil || len(a.Elements) == 0 {
+					return jed.NullValue(), err
+				}
+				return a.Elements[0], nil
+			}),
+			jed.NewHostFunction("gen_mix", []string{"family:integer", "i64"}, "i64", func(_ *jed.HostContext, v []jed.Value) (jed.Value, error) {
+				var a, b int64
+				if err := v[0].Scan(&a); err != nil {
+					return jed.Value{}, err
+				}
+				if err := v[1].Scan(&b); err != nil {
+					return jed.Value{}, err
+				}
+				return jed.IntValue(a + b), nil
+			}),
+		} {
+			if err := b.RegisterFunction(generic.WithVolatility(jed.VolatilityImmutable).WithComponentID("com.example/gen").WithSemanticVersion(1)); err != nil {
+				return err
+			}
 		}
 		// The example extensions the host-type fixtures need (host-types.md §11).
 		if e := inet.Register(b); e != nil {

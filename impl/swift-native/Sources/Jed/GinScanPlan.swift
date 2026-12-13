@@ -25,10 +25,14 @@ internal struct GinPredicate {
             }
             return FunctionResolver.isConstant(expression, subqueries: subqueryOperands, outer: true)
         }
-        func result(_ key: ResolvedExpression, _ value: ResolvedExpression, operation: String, member: Bool = false) -> GinPredicate? {
+        func result(_ key: ResolvedExpression, _ value: ResolvedExpression, operation: String, member: Bool = false, hostCall: Bool = false) -> GinPredicate? {
             guard let ordinal = column(key), source(value), let opclass = try? GinOpclass(type: types[ordinal]) else { return nil }
             let strategy: GinStrategy?, path: Bool?
-            if opclass.isJSON {
+            if let host = opclass.host {
+                guard hostCall, host.operators.contains(where: { $0.symbol == operation && $0.right == value.type?.type.name }) else { return nil }
+                path = nil; strategy = .host(operation)
+            } else if hostCall { return nil }
+            else if opclass.isJSON {
                 switch operation {
                 case "@>": strategy = .jsonContains; path = nil
                 case "?": strategy = .jsonHasKey; path = nil
@@ -52,11 +56,19 @@ internal struct GinPredicate {
                 }
             }
             return GinPredicate(column: ordinal, opclass: opclass, operand: value, strategy: strategy,
-                pathMatch: path, isArrayEquality: !opclass.isJSON && !member && operation == "=")
+                pathMatch: path, isArrayEquality: strategy == .equal)
         }
         switch expression.node {
         case .quantified("=", false, let value, let key, _): return result(key, value, operation: "=", member: true)
         case .binary("=", let a, let b, _): return result(a, b, operation: "=") ?? result(b, a, operation: "=")
+        case .call(let call) where call.hostOperator && call.arguments.count == 2:
+            // Test the invoked operator before commuting it (host-types.md §7.4).
+            guard call.nullBehavior == "propagates",
+                  FunctionResolver.text(call.metadata.metadata, "volatility") != "volatile" else { return nil }
+            let a = call.arguments[0], b = call.arguments[1]
+            if let bound = result(a, b, operation: call.name, hostCall: true) { return bound }
+            guard let symbol = GistScanPlan.commutator(call) else { return nil }
+            return result(b, a, operation: symbol, hostCall: true)
         case .call(let call) where call.hostID == nil && call.arguments.count == 2:
             let a = call.arguments[0], b = call.arguments[1]
             if call.name == "<@", a.type?.type == .scalar(.jsonb) { return result(b, a, operation: "@>") }

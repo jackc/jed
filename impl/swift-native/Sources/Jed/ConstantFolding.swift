@@ -149,7 +149,9 @@ internal enum ConstantFolding {
         case .cast(let source, let target, _):
             // A host typmod coercion is host code under the purity rule (host-types.md §2.5, §10).
             if case .host = target.type, target.hostTypmod != nil, source.type?.type == target.type { return HostScope.environment != nil }
-            // A host type's I/O casts are immutable (host-types.md §5.1).
+            if case .host(let host) = target.type, host.stableInput { return false }
+            if IndexDependencies.containsInstant(source.type?.type), target.type == .scalar(.text) { return false }
+            // A pure host type's I/O casts are immutable (host-types.md §5.1).
             if case .host = target.type { return source.type == nil || source.type?.type == .scalar(.text) || source.type?.type == .scalar(.bpchar) }
             if case .host = source.type?.type { return target.type == .scalar(.text) }
             // Scalar to scalar only: array and composite casts are not folded.
@@ -226,7 +228,8 @@ internal enum ConstantFolding {
     /// arrays of those.
     static func inDomain(_ value: SQLValue) -> Bool {
         switch value {
-        case .null, .integer, .boolean, .text, .decimal, .bytea, .uuid, .f32, .f64, .date, .timestamp, .interval, .host: return true
+        case .host(let value): return value.type.codec != .timestamptz
+        case .null, .integer, .boolean, .text, .decimal, .bytea, .uuid, .f32, .f64, .date, .timestamp, .interval: return true
         case .array(let array):
             return array.elements.allSatisfy {
                 if case .array = $0 { return false }

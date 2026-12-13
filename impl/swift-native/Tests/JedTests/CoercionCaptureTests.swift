@@ -8,7 +8,7 @@ final class CoercionCaptureTests: XCTestCase {
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         let documents = try XCTUnwrap(root["documents"] as? [String: [String: Any]])
         let rows = try XCTUnwrap(documents["spec/functions/coercion_snapshot.toml"]?["selects"] as? [String: String])
-        XCTAssertEqual(rows.count, 246)
+        XCTAssertEqual(rows.count, 426)
         for signature in rows.keys.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
             do {
                 let open = try XCTUnwrap(signature.firstIndex(of: "("))

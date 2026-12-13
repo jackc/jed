@@ -410,19 +410,24 @@ public final class Session {
                               cancellation: CancellationToken? = nil) throws -> Rows {
         try checkOpen()
         let main = transaction?.working.snapshots[DomainNames.main] ?? readPin?.domains.snapshots[DomainNames.main] ?? database.core.routingSnapshot
+        let rows = try withBindings(main) {
+            try queryPreparedScoped(prepared, parameters: parameters, cancellation: cancellation)
+        }
+        rows.environment = settings.environment
+        do { try deliverCommitEvents() } catch { rows.close(); throw error }
+        return rows
+    }
+    /// Admission starts from routing metadata. The real reader or writer
+    /// can acquire a newer catalog from the page-service owner. Bind again
+    /// to that exact revision before resolving or executing the statement.
+    private func withBindings<T>(_ main: DomainSnapshot, _ body: () throws -> T) rethrows -> T {
         if boundRevision !== main.catalogRevision {
             settings.environment = HostScope.with(database.environment) {
                 database.environment.binding(main.catalog, types: main.types)
             }
             boundRevision = main.catalogRevision
         }
-        let environment = settings.environment
-        let rows = try HostScope.with(environment) {
-            try queryPreparedScoped(prepared, parameters: parameters, cancellation: cancellation)
-        }
-        rows.environment = environment
-        do { try deliverCommitEvents() } catch { rows.close(); throw error }
-        return rows
+        return try HostScope.with(settings.environment, body)
     }
     private func queryPreparedScoped(_ prepared: PreparedStatement, parameters: [SQLValue],
                                      cancellation: CancellationToken?) throws -> Rows {
@@ -471,45 +476,47 @@ public final class Session {
                 }
                 let pin = try readBundle()
                 do {
-                    // A cached single-row key read needs no plan, context or
-                    // lane. Authorization still comes first, as it does below.
-                    if prepared.selectCache?.point != nil, !StatementPrivileges.unrestricted(settings) {
-                        var admission = settings; admission.domains = pin.domains; admission.planningParameters = parameters
-                        try StatementPrivileges.check(statement, snapshot: try pin.domains.snapshot(DomainNames.main), settings: admission)
-                    }
-                    if prepared.selectCache?.point != nil { try MaterializedViews.requirePopulated(statement, domains: pin.domains) }
-                    if let (point, bound) = try prepared.pointRead(core: database.core.planIdentity, domains: pin.domains,
-                           supplied: parameters, timeZone: settings.timeZone),
-                       let cursor = try point.open(domains: pin.domains, bound: bound, meter: meter) {
-                        prepared.selectCacheHits += 1; prepared.pointReads += 1
-                        let active = transaction
-                        let rows = Rows(columns: point.columns, meter: meter, guardCostOnPull: false,
-                                        pull: { try pin.checkRole(); return try cursor.next() },
-                                        release: { cursor.close(); pin.close() }, failure: { _ in active?.failed = true })
+                    return try withBindings(pin.domains.snapshot(DomainNames.main)) {
+                        // A cached single-row key read needs no plan, context or
+                        // lane. Authorization still comes first, as it does below.
+                        if prepared.selectCache?.point != nil, !StatementPrivileges.unrestricted(settings) {
+                            var admission = settings; admission.domains = pin.domains; admission.planningParameters = parameters
+                            try StatementPrivileges.check(statement, snapshot: try pin.domains.snapshot(DomainNames.main), settings: admission)
+                        }
+                        if prepared.selectCache?.point != nil { try MaterializedViews.requirePopulated(statement, domains: pin.domains) }
+                        if let (point, bound) = try prepared.pointRead(core: database.core.planIdentity, domains: pin.domains,
+                               supplied: parameters, timeZone: settings.timeZone),
+                           let cursor = try point.open(domains: pin.domains, bound: bound, meter: meter) {
+                            prepared.selectCacheHits += 1; prepared.pointReads += 1
+                            let active = transaction
+                            let rows = Rows(columns: point.columns, meter: meter, guardCostOnPull: false,
+                                            pull: { try pin.checkRole(); return try cursor.next() },
+                                            release: { cursor.close(); pin.close() }, failure: { _ in active?.failed = true })
+                            return active?.own(rows) ?? rows
+                        }
+                        var planning = settings; planning.domains = pin.domains; planning.planningParameters = parameters
+                        let snapshot = try pin.domains.snapshot(DomainNames.main)
+                        try StatementPrivileges.check(statement, snapshot: snapshot, settings: planning)
+                        try MaterializedViews.requirePopulated(statement, domains: pin.domains)
+                        let services = StatementServices(settings: planning, meter: meter)
+                        var context = services.context()
+                        let committed = transaction?.writer?.initial ?? transaction?.pin?.domains ?? pin.domains
+                        let (plan, admittedParameters, requirements) = try prepared.select(query, snapshot: snapshot, settings: planning, context: context,
+                            supplied: parameters, core: database.core.planIdentity, committed: committed)
+                        if requirements?.mutatesSequences ?? SequenceExecution.mutates(plan.expressions) {
+                            pin.close()
+                            return try writeQuery(query, parameters: parameters, meter: meter, cancellation: cancellation)
+                        }
+                        let sequences = SequenceExecution(domains: pin.domains, history: sequenceHistory, meter: meter, writable: false)
+                        sequences.install(into: &context)
+                        context.parameters = try admittedParameters ?? ParameterBinding.bind(parameters, types: plan.parameters, timezone: settings.timeZone)
+                        let execution = SelectExecution(plan: plan, context: context, preparedRequirements: requirements), active = transaction
+                        try execution.openCursor()
+                        let rows = Rows(columns: plan.columns, meter: meter, guardCostOnPull: false,
+                                        pull: { try pin.checkRole(); return try execution.next() },
+                                        release: { execution.close(); pin.close() }, failure: { _ in active?.failed = true })
                         return active?.own(rows) ?? rows
                     }
-                    var planning = settings; planning.domains = pin.domains; planning.planningParameters = parameters
-                    let snapshot = try pin.domains.snapshot(DomainNames.main)
-                    try StatementPrivileges.check(statement, snapshot: snapshot, settings: planning)
-                    try MaterializedViews.requirePopulated(statement, domains: pin.domains)
-                    let services = StatementServices(settings: planning, meter: meter)
-                    var context = services.context()
-                    let committed = transaction?.writer?.initial ?? transaction?.pin?.domains ?? pin.domains
-                    let (plan, admittedParameters, requirements) = try prepared.select(query, snapshot: snapshot, settings: planning, context: context,
-                        supplied: parameters, core: database.core.planIdentity, committed: committed)
-                    if requirements?.mutatesSequences ?? SequenceExecution.mutates(plan.expressions) {
-                        pin.close()
-                        return try writeQuery(query, parameters: parameters, meter: meter, cancellation: cancellation)
-                    }
-                    let sequences = SequenceExecution(domains: pin.domains, history: sequenceHistory, meter: meter, writable: false)
-                    sequences.install(into: &context)
-                    context.parameters = try admittedParameters ?? ParameterBinding.bind(parameters, types: plan.parameters, timezone: settings.timeZone)
-                    let execution = SelectExecution(plan: plan, context: context, preparedRequirements: requirements), active = transaction
-                    try execution.openCursor()
-                    let rows = Rows(columns: plan.columns, meter: meter, guardCostOnPull: false,
-                                    pull: { try pin.checkRole(); return try execution.next() },
-                                    release: { execution.close(); pin.close() }, failure: { _ in active?.failed = true })
-                    return active?.own(rows) ?? rows
                 } catch { pin.close(); throw error }
             default: return try write(statement, source: text, parameters: parameters, meter: meter,
                                       cancellation: cancellation, prepared: prepared)
@@ -535,41 +542,43 @@ public final class Session {
                          meter: CostMeter, cancellation: CancellationToken?) throws -> Rows {
         let pin = try readBundle(), active = transaction
         do {
-            var planning = settings; planning.domains = pin.domains
-            let snapshot = try pin.domains.snapshot(DomainNames.main)
-            try StatementPrivileges.check(statement, snapshot: snapshot, settings: planning)
-            if options.analyze, MaterializedViews.gated(statement) { try MaterializedViews.requirePopulated(statement, domains: pin.domains) }
-            let services = StatementServices(settings: planning, meter: meter)
-            let plan = try ExplainPlan.resolve(options, statement: statement, source: source, snapshot: snapshot,
-                settings: planning, context: services.context(), parameters: parameters)
-            if options.analyze && plan.writes {
-                pin.close()
-                return try explainWriting(options, statement: statement, source: source, parameters: parameters,
-                    meter: meter, cancellation: cancellation)
+            return try withBindings(pin.domains.snapshot(DomainNames.main)) {
+                var planning = settings; planning.domains = pin.domains
+                let snapshot = try pin.domains.snapshot(DomainNames.main)
+                try StatementPrivileges.check(statement, snapshot: snapshot, settings: planning)
+                if options.analyze, MaterializedViews.gated(statement) { try MaterializedViews.requirePopulated(statement, domains: pin.domains) }
+                let services = StatementServices(settings: planning, meter: meter)
+                let plan = try ExplainPlan.resolve(options, statement: statement, source: source, snapshot: snapshot,
+                    settings: planning, context: services.context(), parameters: parameters)
+                if options.analyze && plan.writes {
+                    pin.close()
+                    return try explainWriting(options, statement: statement, source: source, parameters: parameters,
+                        meter: meter, cancellation: cancellation)
+                }
+                var cost: Int64 = 0, count: Int64 = 0
+                var analyzedSubqueries: SubqueryExecution?
+                // Folded constants belong to the whole EXPLAIN statement, so
+                // their rows overlap display-row construction after ANALYZE.
+                defer { withExtendedLifetime(analyzedSubqueries) {} }
+                if options.analyze {
+                    let inner = CostMeter(limit: meter.limit, lifetime: meter.lifetime,
+                        resources: meter.resources, cancellation: meter.cancellation)
+                    let executionServices = StatementServices(settings: planning, meter: inner)
+                    var context = executionServices.context(), working = pin.domains
+                    analyzedSubqueries = context.subqueries
+                    let sequences = SequenceExecution(domains: working, targetDomain: plan.targetDomain,
+                        history: sequenceHistory, meter: inner, writable: false)
+                    sequences.install(into: &context)
+                    count = try plan.analyze(working: &working, settings: planning, context: context,
+                        requireWritable: { _ in throw JedError("25006", "cannot write in a read-only transaction") }, checkRole: pin.checkRole)
+                    try inner.checkpoint(); cost = inner.accrued
+                }
+                let result = try plan.render(meter: meter, analyzedCost: cost, analyzedRows: count)
+                let rows = Rows(columns: result.columns, meter: meter, command: "EXPLAIN", guardCostOnPull: false,
+                    pull: { try pin.checkRole(); return result.next() }, release: { result.close(); pin.close() },
+                    failure: { _ in active?.failed = true })
+                return active?.own(rows) ?? rows
             }
-            var cost: Int64 = 0, count: Int64 = 0
-            var analyzedSubqueries: SubqueryExecution?
-            // Folded constants belong to the whole EXPLAIN statement, so
-            // their rows overlap display-row construction after ANALYZE.
-            defer { withExtendedLifetime(analyzedSubqueries) {} }
-            if options.analyze {
-                let inner = CostMeter(limit: meter.limit, lifetime: meter.lifetime,
-                    resources: meter.resources, cancellation: meter.cancellation)
-                let executionServices = StatementServices(settings: planning, meter: inner)
-                var context = executionServices.context(), working = pin.domains
-                analyzedSubqueries = context.subqueries
-                let sequences = SequenceExecution(domains: working, targetDomain: plan.targetDomain,
-                    history: sequenceHistory, meter: inner, writable: false)
-                sequences.install(into: &context)
-                count = try plan.analyze(working: &working, settings: planning, context: context,
-                    requireWritable: { _ in throw JedError("25006", "cannot write in a read-only transaction") }, checkRole: pin.checkRole)
-                try inner.checkpoint(); cost = inner.accrued
-            }
-            let result = try plan.render(meter: meter, analyzedCost: cost, analyzedRows: count)
-            let rows = Rows(columns: result.columns, meter: meter, command: "EXPLAIN", guardCostOnPull: false,
-                pull: { try pin.checkRole(); return result.next() }, release: { result.close(); pin.close() },
-                failure: { _ in active?.failed = true })
-            return active?.own(rows) ?? rows
         } catch { pin.close(); throw error }
     }
     private func explainWriting(_ options: SQLExplain, statement: SQLStatement, source: SQLText, parameters: [SQLValue],
@@ -584,33 +593,35 @@ public final class Session {
         let sequenceWrites = StatementSequenceWrites.requiresSharedWriter(statement, domains: admissionDomains, settings: admission)
         let frame = try writeFrame(shared: sequenceWrites || targets.contains { $0 != DomainNames.temporary }, cancellation: cancellation)
         defer { if active == nil { frame.close() } }
-        var working = frame.working, planning = settings
-        if var temp = working.snapshots[DomainNames.temporary], let main = working.snapshots[DomainNames.main] {
-            try temp.borrowTypes(from: main); working.snapshots[DomainNames.temporary] = temp
+        return try withBindings(frame.working.snapshot(DomainNames.main)) {
+            var working = frame.working, planning = settings
+            if var temp = working.snapshots[DomainNames.temporary], let main = working.snapshots[DomainNames.main] {
+                try temp.borrowTypes(from: main); working.snapshots[DomainNames.temporary] = temp
+            }
+            planning.domains = working
+            let snapshot = try working.snapshot(DomainNames.main)
+            try StatementPrivileges.check(statement, snapshot: snapshot, settings: planning)
+            let services = StatementServices(settings: planning, meter: meter)
+            let plan = try ExplainPlan.resolve(options, statement: statement, source: source, snapshot: snapshot,
+                settings: planning, context: services.context(), parameters: parameters)
+            let inner = CostMeter(limit: meter.limit, lifetime: meter.lifetime,
+                resources: meter.resources, cancellation: meter.cancellation)
+            let executionServices = StatementServices(settings: planning, meter: inner)
+            var context = executionServices.context()
+            defer { withExtendedLifetime(context.subqueries) {} }
+            let sequences = SequenceExecution(domains: working, targetDomain: plan.targetDomain, history: sequenceHistory,
+                meter: inner, writable: true, writableDomains: frame.writableDomains)
+            sequences.install(into: &context)
+            let count = try plan.analyze(working: &working, settings: planning, context: context,
+                requireWritable: frame.requireWritable, checkRole: frame.checkRole)
+            try inner.checkpoint()
+            try sequences.apply(to: &working)
+            let result = try plan.render(meter: meter, analyzedCost: inner.accrued, analyzedRows: count)
+            try finishWrite(working, statement: statement, frame: frame, active: active, meter: meter, guardCost: false)
+            sequenceHistory = sequences.history
+            let rows = result.cursor(guardCostOnPull: false, failure: { _ in active?.failed = true })
+            return active?.own(rows) ?? rows
         }
-        planning.domains = working
-        let snapshot = try working.snapshot(DomainNames.main)
-        try StatementPrivileges.check(statement, snapshot: snapshot, settings: planning)
-        let services = StatementServices(settings: planning, meter: meter)
-        let plan = try ExplainPlan.resolve(options, statement: statement, source: source, snapshot: snapshot,
-            settings: planning, context: services.context(), parameters: parameters)
-        let inner = CostMeter(limit: meter.limit, lifetime: meter.lifetime,
-            resources: meter.resources, cancellation: meter.cancellation)
-        let executionServices = StatementServices(settings: planning, meter: inner)
-        var context = executionServices.context()
-        defer { withExtendedLifetime(context.subqueries) {} }
-        let sequences = SequenceExecution(domains: working, targetDomain: plan.targetDomain, history: sequenceHistory,
-            meter: inner, writable: true, writableDomains: frame.writableDomains)
-        sequences.install(into: &context)
-        let count = try plan.analyze(working: &working, settings: planning, context: context,
-            requireWritable: frame.requireWritable, checkRole: frame.checkRole)
-        try inner.checkpoint()
-        try sequences.apply(to: &working)
-        let result = try plan.render(meter: meter, analyzedCost: inner.accrued, analyzedRows: count)
-        try finishWrite(working, statement: statement, frame: frame, active: active, meter: meter, guardCost: false)
-        sequenceHistory = sequences.history
-        let rows = result.cursor(guardCostOnPull: false, failure: { _ in active?.failed = true })
-        return active?.own(rows) ?? rows
     }
     private func writeQuery(_ query: SQLQuery, parameters: [SQLValue], meter: CostMeter,
                             cancellation: CancellationToken?) throws -> Rows {
@@ -625,26 +636,28 @@ public final class Session {
         if shared, let active { try active.requireWritable(DomainNames.main) }
         let frame = try writeFrame(shared: shared, cancellation: cancellation)
         defer { if active == nil { frame.close() } }
-        var working = frame.working
-        let snapshot = try working.snapshot(DomainNames.main)
-        var planning = settings; planning.domains = working; planning.planningParameters = parameters
-        let services = StatementServices(settings: planning, meter: meter)
-        var context = services.context()
-        let plan = try SelectPlan.resolve(query, snapshot: snapshot, settings: planning, scalar: context.scalar)
-        context.parameters = try ParameterBinding.bind(parameters, types: plan.parameters, timezone: settings.timeZone)
-        let sequences = SequenceExecution(domains: working, history: sequenceHistory, meter: meter,
-            writable: true, writableDomains: frame.writableDomains)
-        sequences.install(into: &context)
-        let execution = SelectExecution(plan: plan, context: context)
-        defer { execution.close() }
-        let result = MutationResult(command: "SELECT", columns: plan.columns, meter: meter)
-        while let row = try execution.next() { try result.append(row); result.affected += 1 }
-        execution.close()
-        try sequences.apply(to: &working)
-        try finishWrite(working, statement: .query(query), frame: frame, active: active, meter: meter)
-        sequenceHistory = sequences.history
-        let rows = result.cursor(failure: { _ in active?.failed = true })
-        return active?.own(rows) ?? rows
+        return try withBindings(frame.working.snapshot(DomainNames.main)) {
+            var working = frame.working
+            let snapshot = try working.snapshot(DomainNames.main)
+            var planning = settings; planning.domains = working; planning.planningParameters = parameters
+            let services = StatementServices(settings: planning, meter: meter)
+            var context = services.context()
+            let plan = try SelectPlan.resolve(query, snapshot: snapshot, settings: planning, scalar: context.scalar)
+            context.parameters = try ParameterBinding.bind(parameters, types: plan.parameters, timezone: settings.timeZone)
+            let sequences = SequenceExecution(domains: working, history: sequenceHistory, meter: meter,
+                writable: true, writableDomains: frame.writableDomains)
+            sequences.install(into: &context)
+            let execution = SelectExecution(plan: plan, context: context)
+            defer { execution.close() }
+            let result = MutationResult(command: "SELECT", columns: plan.columns, meter: meter)
+            while let row = try execution.next() { try result.append(row); result.affected += 1 }
+            execution.close()
+            try sequences.apply(to: &working)
+            try finishWrite(working, statement: .query(query), frame: frame, active: active, meter: meter)
+            sequenceHistory = sequences.history
+            let rows = result.cursor(failure: { _ in active?.failed = true })
+            return active?.own(rows) ?? rows
+        }
     }
     private func write(_ statement: SQLStatement, source: SQLText, parameters: [SQLValue],
                        meter: CostMeter, cancellation: CancellationToken?, prepared: PreparedStatement? = nil) throws -> Rows {
@@ -666,6 +679,13 @@ public final class Session {
             || StatementSequenceWrites.requiresSharedWriter(statement, domains: admissionDomains, settings: admission)
         let frame = try writeFrame(shared: shared, cancellation: cancellation)
         defer { if active == nil { frame.close() } }
+        return try withBindings(frame.working.snapshot(DomainNames.main)) {
+            try executeWrite(statement, source: source, parameters: parameters, meter: meter,
+                             prepared: prepared, frame: frame, active: active)
+        }
+    }
+    private func executeWrite(_ statement: SQLStatement, source: SQLText, parameters: [SQLValue], meter: CostMeter,
+                              prepared: PreparedStatement?, frame: SessionTransaction, active: SessionTransaction?) throws -> Rows {
         var working = frame.working
         if var temp = working.snapshots[DomainNames.temporary], let main = working.snapshots[DomainNames.main] {
             try temp.borrowTypes(from: main); working.snapshots[DomainNames.temporary] = temp

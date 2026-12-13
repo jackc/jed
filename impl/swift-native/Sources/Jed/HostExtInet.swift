@@ -24,10 +24,12 @@ public enum JedInetExtension {
                                                     ("inet", "text", "text", .explicit), ("cidr", "text", "text", .explicit)] {
             try builder.registerCast(source: source, target: target, function: function, context: context)
         }
+        let reversed = ["<<": ">>", ">>": "<<", "<<=": ">>=", ">>=": "<<=", "&&": "&&"]
         for (left, right) in [("inet", "inet"), ("cidr", "inet"), ("inet", "cidr"), ("cidr", "cidr")] {
             for (symbol, function) in networkOperators {
+                let later = left == right ? !symbol.hasPrefix("<") : left == "inet"
                 try builder.registerOperator(symbol: symbol, function: function, left: left, right: right,
-                                             commutator: left == right && symbol == "&&" ? symbol : nil)
+                                             commutator: later ? reversed[symbol] : nil)
             }
         }
         for (symbol, function, left, right) in [("+", "inetpl", "inet", "i64"), ("+", "int8pl_inet", "i64", "inet"),
@@ -39,8 +41,9 @@ public enum JedInetExtension {
             for right in ["inet", "cidr"] {
                 for (symbol, _) in networkOperators { operators.append(.init(symbol: symbol, right: right)) }
             }
-            try builder.registerGistOpclass(type: type, HostGistOpclass(name: "inet_ops", operators: operators,
-                leafKey: leafKey, union: union, consistent: consistent))
+            var op = HostGistOpclass(name: "inet_ops", operators: operators, leafKey: leafKey, union: union, consistent: consistent)
+            op.canonicalUnion = true
+            try builder.registerGistOpclass(type: type, op)
         }
     }
 

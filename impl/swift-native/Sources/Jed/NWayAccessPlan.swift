@@ -16,6 +16,7 @@ internal struct NWayAccessPlan {
         let original: ResolvedExpression?
         let residual: ResolvedExpression?
         let dependencies: Set<Int>
+        var stagedProbe = false
     }
     struct Key { let outer: Int; let inner: Int; let type: TypeDescriptor }
     enum Algorithm {
@@ -27,7 +28,8 @@ internal struct NWayAccessPlan {
         let input: Int
         let onIndices: [Int]
         let algorithm: Algorithm
-        let identity = QueryProfileIdentity()
+        let driver: Int?
+        let identity: QueryProfileIdentity
     }
     struct State {
         let order: [Int]
@@ -67,7 +69,9 @@ internal struct NWayAccessPlan {
             edges.append(Edge(owner: owner, kind: kind, original: on, residual: relation.effectiveOn, dependencies: dependencies))
         }
         flatten(source)
-        guard inputs.count >= 3 else { return nil }
+        // A derived/CTE/SRF driver with a staged probe is also a fixed
+        // prefix. Reuse the same access inventory, estimates and execution.
+        guard inputs.count >= 3 || inputs.count == 2 && !inputs[0].movable && inputs[1].movable else { return nil }
         // Every non-base input and every outer edge is a fixed authored step.
         // The next INNER/CROSS base run may still form an independent island.
         var segments: [[Int]] = [], ordinal = 0
@@ -83,19 +87,20 @@ internal struct NWayAccessPlan {
         // A fully fenced chain still owns fixed physical steps, even when no
         // adjacent pair is eligible for cost-based reordering.
         let model = Self.model(source, parameters: parameters, context: context)
-        let estimateTree = ExplainTree(options: SQLExplain(), parameters: parameters, context: context,
-                                       useUnregisteredCTEPlans: false)
+        let estimateTree = ExplainTree(options: SQLExplain(), parameters: parameters, context: context)
         var ordinary: [[ScanCandidate]] = []
-        for input in inputs {
+        for (ordinal, input) in inputs.enumerated() {
             if case .base = input.source.body {
                 let predicate = QueryEstimate.and(QueryEstimate.conjuncts(plan.completePredicate).compactMap {
                     RelationAccess.local($0, offset: input.offset, width: input.source.columns.count, earlier: 0..<0)
                 })
-                ordinary.append(try RelationAccess.inventory(input.source, predicate: predicate, context: context))
+                let nullable = ordinal > 0 && ["left", "full"].contains(edges[ordinal - 1].kind)
+                    || edges.dropFirst(ordinal).contains { ["right", "full"].contains($0.kind) }
+                let safe = nullable ? QueryEstimate.and(QueryEstimate.conjuncts(predicate).filter(PredicateImplication.rejectsNull)) : predicate
+                ordinary.append(try RelationAccess.inventory(input.source, predicate: safe, context: context))
             } else { ordinary.append([]) }
         }
-        // Preserve the pre-search fixed choices. A fixed step never acquires
-        // a hash alternative merely because an adjacent island was reordered.
+        // Stage exactly the authored probe before pricing fixed steps.
         var legacy: [Access] = []
         for ordinal in inputs.indices {
             let input = inputs[ordinal]
@@ -103,10 +108,14 @@ internal struct NWayAccessPlan {
             if ordinal > 0, input.movable, ["inner", "cross", "left"].contains(edges[ordinal - 1].kind) {
                 let candidates = try RelationAccess.indexedInventory(input.source, on: edges[ordinal - 1].original,
                     whereFilter: plan.completePredicate, offset: input.offset, earlier: Set(0..<input.offset), context: context)
-                if let first = candidates.first { access = Access(candidate: first, indexed: true, onIndex: ordinal - 1) }
+                if let first = candidates.first {
+                    access = Access(candidate: first, indexed: true, onIndex: ordinal - 1)
+                    edges[ordinal - 1].stagedProbe = true
+                }
             }
             legacy.append(access)
         }
+        if inputs.count == 2 && !legacy[1].indexed { return nil }
         func inputEstimate(_ ordinal: Int, _ access: Access) throws -> PlanEstimate {
             try Self.inputEstimate(inputs[ordinal], access: access, parameters: parameters, context: context, tree: estimateTree)
         }
@@ -125,7 +134,8 @@ internal struct NWayAccessPlan {
         }
         func append(_ state: State, input ordinal: Int, access: Access,
                     onIndices: [Int], algorithm: Algorithm, fixed: Bool = false) throws -> State {
-            let step = Step(input: ordinal, onIndices: onIndices, algorithm: algorithm)
+            let step = Step(input: ordinal, onIndices: onIndices, algorithm: algorithm,
+                            driver: state.order.count == 1 ? state.order.first : nil, identity: inputs[ordinal].source.joinStepIdentity)
             let inner = try inputEstimate(ordinal, access)
             let total = try Self.stepEstimate(outer: state.estimate, inner: inner, step: step,
                 indexed: access.indexed, inputs: inputs, edges: edges, model: model,
@@ -237,8 +247,26 @@ internal struct NWayAccessPlan {
             } else {
                 let ordinal = segment[0], access = legacy[ordinal]
                 if let prefix = state {
-                    state = try append(prefix, input: ordinal, access: access, onIndices: [ordinal - 1],
+                    let on = [ordinal - 1]
+                    var chosen = try append(prefix, input: ordinal, access: access, onIndices: on,
                         algorithm: access.indexed ? .indexed : .nested, fixed: true)
+                    if access.indexed {
+                        let scan = Access(candidate: RelationAccess.legacy(ordinary[ordinal]), indexed: false, onIndex: ordinal - 1)
+                        var algorithms: [Algorithm] = [.nested]
+                        if let keys = hashKeys(on, input: ordinal, prefix: Set(prefix.order), inputs: inputs,
+                                               edges: edges, parameters: parameters, planningProbe: context.planningProbe) {
+                            algorithms.append(.hash(keys))
+                        }
+                        for algorithm in algorithms {
+                            let alternative = try append(prefix, input: ordinal, access: scan, onIndices: on,
+                                                         algorithm: algorithm, fixed: true)
+                            if alternative.estimate.cost < chosen.estimate.cost ||
+                                alternative.estimate.cost == chosen.estimate.cost && less(alternative, chosen) {
+                                chosen = alternative
+                            }
+                        }
+                    }
+                    state = chosen
                 } else {
                     state = State(order: [ordinal], access: [access], steps: [],
                         estimate: try inputEstimate(ordinal, access), ordered: false)
@@ -249,9 +277,11 @@ internal struct NWayAccessPlan {
         return Self(source: source, inputs: inputs, edges: edges, winner: state)
     }
 
-    /// Canonical fixed chains retain prefix-width rows. A physical search
-    /// installs full-width row slots only when at least one island is movable.
+    /// A staged probe prices a fixed N-way step even when the eventual
+    /// winner is a scan. Like a movable island it owns a full-width driver
+    /// and intermediate buffers (estimator.md §10.1, memory.md §5.1).
     var hasCostedIsland: Bool {
+        if inputs.count >= 3 && edges.contains(where: \.stagedProbe) { return true }
         var length = 0
         for ordinal in inputs.indices {
             if inputs[ordinal].movable && (ordinal == 0 || ["inner", "cross"].contains(edges[ordinal - 1].kind)) {
@@ -316,6 +346,18 @@ internal struct NWayAccessPlan {
                 logical = try model.rows(edges[index].residual, input: logical)
             }
         }
+        if case .hash(let keys) = step.algorithm {
+            if JoinCardinality.coversKey(inputs[step.input].source, keys.map(\.inner)) {
+                rows = min(rows, outer.rows); logical = min(logical, outer.logicalRows)
+            }
+            if let driver = step.driver {
+                let input = inputs[driver]
+                if JoinCardinality.coversKey(input.source, keys.map({ $0.outer - input.offset })) {
+                    rows = min(rows, inner.rows); logical = min(logical, inner.logicalRows)
+                }
+            }
+        }
+        let matches = rows
         let kind = stepKind(step, edges: edges)
         if kind == "left" || kind == "full" {
             rows = max(rows, outer.rows); logical = max(logical, outer.logicalRows)
@@ -348,8 +390,8 @@ internal struct NWayAccessPlan {
                 framed = saturatingAdd(framed, saturatingAdd(4, min(left, right)))
             }
             cost = saturatingAdd(cost, saturatingAdd(QueryEstimate.multiply(inner.rows, build),
-                saturatingAdd(QueryEstimate.multiply(calls, probe), QueryEstimate.multiply(rows, framed))))
-            work = rows
+                saturatingAdd(QueryEstimate.multiply(calls, probe), QueryEstimate.multiply(min(matches, rows), framed))))
+            work = min(matches, rows)
         }
         let tree = ExplainTree(options: SQLExplain(), parameters: parameters, context: context)
         cost = saturatingAdd(cost, try tree.expressionCost(step.onIndices.compactMap { edges[$0].residual }, rows: work))

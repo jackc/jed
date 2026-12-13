@@ -2,8 +2,11 @@
 /// relation producer charges generated rows before admitting their buffers.
 internal final class TableFunctionPlan {
     let function: ResolvedFunction
+    var hostSet: HostSetKernel?
+    var scalarFunction = false
     let columns: [ExpressionColumn]
     let recordFields: [TypeField]?
+    private(set) var recordDomains: [DomainCheckPlan?] = []
     var expressions: [ResolvedExpression] { function.arguments }
     /// The frozen touched-set collector also visits the first FROM function at
     /// depth one. Without a preceding sibling frame, those ordinals belong to
@@ -32,12 +35,18 @@ internal final class TableFunctionPlan {
         self.function = function; self.columns = columns; self.recordFields = recordFields
     }
     static func resolve(_ input: SQLFrom, syntax: SQLExpression, resolver: ExpressionResolver) throws -> TableFunctionPlan {
-        do { return try resolveFunction(input, syntax: syntax, resolver: resolver) }
-        catch let error as JedError { throw ResolutionDiagnostics.locate(error, syntax: syntax) }
+        do {
+            let plan = try resolveFunction(input, syntax: syntax, resolver: resolver)
+            if let fields = plan.recordFields {
+                plan.recordDomains = try fields.map { try resolver.domainPlan($0.descriptor) }
+            }
+            return plan
+        } catch let error as JedError { throw ResolutionDiagnostics.locate(error, syntax: syntax) }
     }
     private static func resolveFunction(_ input: SQLFrom, syntax: SQLExpression, resolver: ExpressionResolver) throws -> TableFunctionPlan {
         guard case .call(let call) = syntax.kind else { throw JedError("42883", "FROM function does not exist") }
         let name = call.name.description
+        if HostScope.registry?.windowFunctions[call.name] != nil { throw JedError("42809", "window function requires an OVER clause") }
         if call.star {
             if name == "count" { throw JedError("42803", "aggregate functions are not allowed in FROM") }
             _ = try resolver.resolve(syntax)
@@ -45,11 +54,28 @@ internal final class TableFunctionPlan {
         guard !call.star, !call.distinct, call.orderBy.isEmpty, call.withinGroup.isEmpty,
               call.filter == nil, call.over == nil, call.overName == nil,
               call.arguments.allSatisfy({ !$0.variadic }) else { throw JedError("42883", "invalid table function arguments") }
+        if let hosted = HostScope.registry?.setFunctions[call.name],
+           let match = hosted.first(where: { $0.kernel.arguments.count == call.arguments.count })
+            ?? hosted.first(where: { $0.kernel.arguments.count > call.arguments.count }) {
+            return try match.plan(input, call: call, resolver: resolver)
+        }
         if JSONRecordPlan.names.contains(name) { return try JSONRecordPlan.resolve(input, call: call, resolver: resolver) }
+        if !input.columnDefinitions.isEmpty && GeneratedSpec.handResolvedSetReturning.contains(name) {
+            throw JedError("42601", "column definition list requires record")
+        }
         let path = name == "jsonb_path_query" || name == "jsonb_path_query_tz"
         let facts = GeneratedSpec.functions.filter { $0.kind == "set_returning" && $0.name == (path ? "jsonb_path_query" : name) }
         guard var fact = facts.first(where: { path || FunctionResolver.strings($0.metadata, "arg_families").count == call.arguments.count }) else {
-            throw JedError("42883", "table function does not exist: \(call.name)")
+            guard facts.isEmpty else { throw JedError("42883", "table function does not exist: \(call.name)") }
+            if AggregateQueryPlan.isAggregate(call) { throw JedError("42803", "aggregate functions are not allowed in FROM") }
+            let value = try resolver.resolve(syntax)
+            guard case .call(let function) = value.node, let type = value.type else { throw JedError("42883", "no scalar function") }
+            guard input.columnDefinitions.isEmpty else { throw JedError("42601", "column definition list requires record") }
+            let name = input.alias ?? call.name
+            let column = ExpressionColumn(name: name, qualifier: name, type: type, index: 0, collation: value.collation, scalarFunction: true)
+            let plan = TableFunctionPlan(function: function, columns: [column], recordFields: nil)
+            plan.scalarFunction = true
+            return plan
         }
         if !path, call.arguments.contains(where: { $0.name != nil }) { throw JedError("42883", "named arguments are not supported by this table function") }
         var arguments: [ResolvedExpression], resultType: TypeDescriptor
@@ -89,7 +115,7 @@ internal final class TableFunctionPlan {
             arguments = try call.arguments.enumerated().map { index, argument in
                 guard let scalar = FunctionResolver.familyType(families[index]) else { throw JedError("XX000", "unknown table function family") }
                 let target = TypeDescriptor(.scalar(scalar))
-                let value = try resolver.resolve(argument.value, expected: target)
+                let value = HostCoercion.into(try resolver.resolve(argument.value, expected: target), target.type)
                 guard value.type?.type == nil || value.type?.type == target.type else { throw JedError("42883", "table function argument has incompatible type") }
                 return value
             }
@@ -147,6 +173,19 @@ internal final class TableFunctionPlan {
         }
     }
     func produce(context: ExpressionContext, visit: ([SQLValue]) throws -> Void) throws {
+        if scalarFunction {
+            let expression = ResolvedExpression(type: function.resultType, node: .call(function), position: 0)
+            let value = try context.evaluate(expression)
+            try context.meter.step(); context.meter.charge(1)
+            try visit([value])
+            return
+        }
+        if hostSet != nil {
+            let stream = try openSet(context: context)
+            defer { stream.close() }
+            while let row = try stream.next() { try visit(row) }
+            return
+        }
         let meter = context.meter, name = function.name
         let kernel = name.hasPrefix("regexp_")
         if kernel { meter.charge(1); try meter.step() }
@@ -192,11 +231,16 @@ internal final class TableFunctionPlan {
             guard case .array(let array) = values[0] else { throw JedError("42804", "unnest argument must be an array") }
             for element in array.elements {
                 if let fields = recordFields {
-                    if element.isNull { try emit(Array(repeating: .null, count: fields.count)) }
+                    if element.isNull {
+                        for domain in recordDomains { try domain?.apply(.null, context: context) }
+                        try emit(Array(repeating: .null, count: fields.count))
+                    }
                     else {
                         guard case .composite(let row) = element else { throw JedError("42804", "record array element is invalid") }
                         let converted = try row.enumerated().map { index, value in
-                            try ContainerCasts.store(value, to: fields[index].descriptor, context: context.scalar)
+                            let assigned = try ContainerCasts.store(value, to: fields[index].descriptor, context: context.scalar)
+                            try recordDomains[index]?.apply(assigned, context: context)
+                            return assigned
                         }
                         try emit(converted)
                     }

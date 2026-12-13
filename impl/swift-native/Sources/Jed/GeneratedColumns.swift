@@ -10,14 +10,14 @@ internal enum GeneratedColumns {
         while let expression = pending.popLast() {
             switch expression.kind {
             case .parameter(let index): throw JedError("42P02", "there is no parameter $\(index)")
-            case .scalarQuery, .exists, .memberQuery, .quantifiedQuery:
+            case .scalarQuery, .arrayQuery, .exists, .memberQuery, .quantifiedQuery:
                 throw JedError("0A000", "cannot use subquery in column generation expression")
             case .call(let call):
                 if call.over != nil || call.overName != nil {
                     throw JedError("42P20", "window functions are not allowed in column generation expressions")
                 }
                 let name = call.name.description
-                if GeneratedSpec.functions.contains(where: { $0.name == name && $0.kind == "aggregate" }) {
+                if AggregatePlan.isHostAggregate(call) || GeneratedSpec.functions.contains(where: { $0.name == name && $0.kind == "aggregate" }) {
                     throw JedError("42803", "aggregate functions are not allowed in column generation expressions")
                 }
                 if GeneratedSpec.functions.contains(where: { $0.name == name && $0.kind == "set_returning" }) {
@@ -135,11 +135,14 @@ internal enum GeneratedColumns {
         defer { resolver.expandsVirtual = saveExpands }
         for (column, definition) in relation.table.columns.enumerated() {
             guard let generated = definition.generated, !definition.generatedVirtual else { continue }
+            if let environment = HostScope.environment {
+                try StoredExpressionDependencies.validateTypes(generated.hosts, environment: environment)
+            }
             guard let syntax = generated.parsed else {
                 output.append(Plan(column: column, expression: nil, references: [])); continue
             }
             resolver.referencedColumns = []
-            let expression = try AssignmentValues.resolve(syntax, to: relation.types[column], resolver: resolver)
+            let expression = try StoredExpressionDependencies.bound(generated.hosts) { try AssignmentValues.resolve(syntax, to: relation.types[column], resolver: resolver) }
             if let environment = HostScope.environment {
                 try StoredExpressionDependencies.validateHosts(generated.hosts, expressions: [expression], environment: environment)
             }

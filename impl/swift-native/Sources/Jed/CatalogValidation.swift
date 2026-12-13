@@ -78,7 +78,7 @@ internal extension CatalogImage {
             }
             // The writer's rule (AnalyzeExecution.collect): a column is term-eligible
             // exactly when a GIN opclass admits it, enum and range elements included.
-            let termEligible = (try? GinOpclass(type: type)) != nil
+            let termEligible = GinOpclass.forStatistics(type) != nil
             guard stats.distributionEligible == distribution, stats.termEligible == termEligible else {
                 throw JedError.corruption("statistics eligibility disagrees with column type")
             }

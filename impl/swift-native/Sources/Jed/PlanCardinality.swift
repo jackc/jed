@@ -163,6 +163,12 @@ internal struct PlanCardinality {
             var found: Int64 = 0
             for element in elements {
                 if isNull(element) { if all { return 0 }; continue }
+                // A promoted array member that no stored value can equal
+                // contributes no rows, unlike an inexact scalar bound.
+                // Only inspect literal elements here. A parameter in ARRAY[$1]
+                // is assumed to fit until statistics demand a value (§6.1).
+                if let type = value.type, case .constant(let literal) = element.node,
+                   Self.statisticValue(literal, type: type) == nil { continue }
                 let equality = ResolvedExpression(type: TypeDescriptor(.scalar(.boolean)), node: .binary("=", value, element, value.type ?? TypeDescriptor(.scalar(.text))), position: 0)
                 found = min(input, saturatingAdd(found, try rows(equality, input: input)))
             }
@@ -175,6 +181,8 @@ internal struct PlanCardinality {
             _ = value
             let found = min(input, QueryEstimate.multiply(QueryEstimate.fraction("equality", rows: input), Self.constant("default_array_elements")))
             return negated ? input - found : found
+        case .call(let function) where function.hostOperator:
+            return QueryEstimate.fraction(function.selectivity.rawValue, rows: input)
         case .column:
             if let slot = column(predicate), let count = try statistical(Comparison(slot: slot, operation: "=",
                 value: ResolvedExpression(type: predicate.type, node: .constant(.boolean(true)), position: 0),
@@ -325,6 +333,13 @@ internal struct PlanCardinality {
     private static func matches(_ order: Int, _ operation: String) -> Bool {
         switch operation { case "=": order == 0; case "<>", "!=": order != 0; case "<": order < 0; case "<=": order <= 0; case ">": order > 0; case ">=": order >= 0; default: false }
     }
+    /// An indexed float comparison may mix widths, but its MCV and
+    /// histogram probes must use an exact column value (statistics.md §6).
+    /// An inexact scalar falls back to structural selectivity.
+    private static func statisticValue(_ value: SQLValue, type: TypeDescriptor) -> SQLValue? {
+        guard case .scalar(let lane) = type.type, TypeRules.family(lane) == "float" else { return value }
+        return IntervalPlan.pointValue(value, type: type)
+    }
     private func statisticalRange(_ lower: Comparison, _ upper: Comparison, input: Int64) throws -> Int64? {
         if let population = statisticsPopulation, population > 0 {
             var original = self; original.statisticsPopulation = nil
@@ -336,6 +351,7 @@ internal struct PlanCardinality {
               let lo = known(lower.value), let hi = known(upper.value), !lo.isNull, !hi.isNull,
               let table, let snapshot else { return nil }
         let type = try snapshot.tableTypes(table)[lower.slot]
+        guard let lo = Self.statisticValue(lo, type: type), let hi = Self.statisticValue(hi, type: type) else { return nil }
         let nonnull = input - min(input, QueryEstimate.scale(input, numerator: facts.nulls, denominator: facts.analyzed))
         var mass: Int64 = 0, matched: Int64 = 0
         for entry in facts.mcv {
@@ -387,6 +403,7 @@ internal struct PlanCardinality {
             if ["<>", "!="].contains(comparison.operation) { return nonnull - QueryEstimate.scale(nonnull, numerator: 1, denominator: max(1, ndv)) }
             return nil
         }
+        guard let value = Self.statisticValue(value, type: storedType) else { return nil }
         var mass: Int64 = 0, match: Int64 = 0, equality: Int64?
         for entry in facts.mcv {
             let count = min(nonnull - mass, QueryEstimate.scale(input, numerator: Int64(entry.frequency), denominator: max(1, Int64(facts.sampleRows))))

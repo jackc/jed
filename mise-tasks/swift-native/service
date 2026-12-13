@@ -6,6 +6,7 @@
 #USAGE flag "--no-swift-build" help="Capture existing Swift actors; build fresh supported peer actors without SwiftPM"
 #USAGE flag "--filter <filter>" help="Nonempty diagnostic frozen corpus path substring; omitted means full disk corpus"
 #USAGE flag "--pairs <pairs>" default="swift:rust,swift:go,swift:ts,rust:swift,go:swift,ts:swift" help="Exact client:owner pairs; subsets are diagnostic only"
+#USAGE flag "--jobs <jobs>" default="1" help="Run up to this many independent client/owner pairs concurrently (1–6)"
 #USAGE flag "--output <path>" help="Empty evidence directory; defaults to retained unique /tmp directory"
 #USAGE flag "--check-adapter" help="Validate pairing, fixture classification and role evidence without builds or cores"
 

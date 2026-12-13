@@ -12,6 +12,7 @@ internal struct ResolvedWindow {
     let partition: [Int]
     let order: [WindowOrder]
     let frame: WindowFrame?
+    var host: BoundHostWindow?
 }
 internal struct WindowQueryPlan {
     static let keyBase = 1 << 27
@@ -83,6 +84,9 @@ internal final class WindowQueryBuilder {
     }
     static func forbidden(_ call: SQLCall, _ position: Int) throws -> ResolvedExpression? {
         if call.over != nil || call.overName != nil { throw JedError("42P20", "window functions are not allowed here").at(position) }
+        if HostScope.registry?.windowFunctions[call.name] != nil {
+            throw JedError("42809", "window function requires an OVER clause").at(position)
+        }
         if call.withinGroup.isEmpty, let arity = arities[call.name.description] {
             if !arity.contains(call.arguments.count) {
                 if AggregateOrderedSet.hypothetical.contains(call.name.description) {
@@ -204,9 +208,11 @@ internal final class WindowQueryBuilder {
         guard !call.distinct, call.orderBy.isEmpty, call.withinGroup.isEmpty else {
             throw JedError("0A000", "DISTINCT, aggregate ORDER BY, and ordered-set OVER are not supported")
         }
-        let aggregate = AggregateQueryPlan.names.contains(name) || AggregatePlan.isHostAggregate(name)
+        let aggregate = AggregateQueryPlan.names.contains(name) || AggregatePlan.isHostAggregate(call)
         if call.filter != nil && !aggregate { throw JedError("0A000", "FILTER is not implemented for non-aggregate window functions") }
-        guard call.arguments.allSatisfy({ $0.name == nil && !$0.variadic }) else { throw JedError("42883", "named window arguments are not supported") }
+        let hosted = HostScope.registry?.windowFunctions[call.name]
+        guard hosted != nil || call.arguments.allSatisfy({ $0.name == nil && !$0.variadic }) else { throw JedError("42883", "named window arguments are not supported") }
+        if aggregate, call.arguments.contains(where: \.variadic) { throw JedError("42883", "invalid aggregate call") }
         let previous = resolver.resolveWindow
         resolver.resolveWindow = Self.forbidden
         defer { resolver.resolveWindow = previous }
@@ -221,7 +227,16 @@ internal final class WindowQueryBuilder {
         }
         var arguments: [ResolvedExpression] = [], plan: AggregatePlan?
         let type: TypeDescriptor?
-        switch name {
+        var host: BoundHostWindow?
+        if let hosted, Self.arities[name]?.contains(call.arguments.count) != true {
+            guard let function = hosted.first(where: { $0.kernel.arguments.count == call.arguments.count })
+                    ?? hosted.first(where: { $0.kernel.arguments.count > call.arguments.count }) else {
+                throw JedError("42883", "no matching window function")
+            }
+            let bound = try function.resolve(call, resolver: resolver)
+            for expression in bound.arguments { try validateGrouped?(expression) }
+            arguments = bound.arguments; type = bound.result; host = bound
+        } else { switch name {
         case "row_number", "rank", "dense_rank", "percent_rank", "cume_dist":
             guard call.arguments.isEmpty else { throw JedError("42883", "window ranking function takes no arguments") }
             type = TypeDescriptor(.scalar(name == "percent_rank" || name == "cume_dist" ? .f64 : .i64))
@@ -254,7 +269,7 @@ internal final class WindowQueryBuilder {
         default:
             // A scalar overload may match. Resolve it before reporting the invalid OVER clause.
             guard aggregate else { return nil }
-            if call.star && name != "count" && !AggregatePlan.isHostAggregate(name) { throw JedError("42883", "window function takes an argument") }
+            if call.star && name != "count" && !AggregatePlan.isHostAggregate(call) { throw JedError("42883", "window function takes an argument") }
             for index in call.arguments.indices { arguments.append(try argument(index)) }
             try AggregatePlan.adaptArguments(call, &arguments, resolver: resolver)
             if name == "string_agg", arguments.count == 2 {
@@ -265,13 +280,13 @@ internal final class WindowQueryBuilder {
                 let family: SQLType = concrete.contains(.scalar(.bytea)) ? .scalar(.bytea) : .scalar(.text)
                 for index in arguments.indices where unknown(call.arguments[index].value) { arguments[index] = try argument(index, expected: TypeDescriptor(family)) }
             }
-            if name == "string_agg" { arguments = arguments.map(ExpressionResolver.strippedBpchar) }
+            if name == "string_agg" { arguments = arguments.map { HostCoercion.into(ExpressionResolver.strippedBpchar($0), .scalar(.text)) } }
             if name == "array_agg", arguments.first?.type == nil { throw JedError("42725", "aggregate input type is ambiguous") }
             var types = arguments.map { $0.type ?? TypeDescriptor(.scalar(.text)) }
             if ["min", "max"].contains(name), !types.isEmpty { types[0].collation = try ExpressionCollation.derive(arguments[0]).comparisonName() }
             plan = try AggregatePlan.resolve(name: name, inputTypes: types, star: call.star)
             type = plan!.resultType
-        }
+        } }
         let definition: SQLWindow
         if let name = call.overName {
             guard let found = definitions.first(where: { $0.0 == name })?.1 else { throw JedError("42704", "window does not exist: \(name)") }
@@ -290,7 +305,7 @@ internal final class WindowQueryBuilder {
             try validateGrouped?(filter)
         }
         try resolver.checkFunction?(call.name)
-        let incoming = ResolvedWindow(name: name, arguments: arguments, aggregate: plan, filter: filter, partition: partition, order: order, frame: frame)
+        let incoming = ResolvedWindow(name: name, arguments: arguments, aggregate: plan, filter: filter, partition: partition, order: order, frame: frame, host: host)
         let existing = try reuseResults ? calls.firstIndex(where: { try equivalent($0, incoming) }) : nil
         let result = ResolvedExpression(type: type, node: .column(WindowQueryPlan.resultBase + (existing ?? calls.count)), position: position,
             collation: type.map { ExpressionCollation.collatable($0.type) } == true ? try ExpressionCollation.combine(arguments) : CollationDerivation.none)

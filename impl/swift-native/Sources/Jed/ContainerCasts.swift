@@ -3,7 +3,7 @@
 internal enum ContainerCasts {
     static func cast(_ value: SQLValue, from source: TypeDescriptor, to target: TypeDescriptor,
                      mode: TypeRules.CastMode = .explicit, context: ScalarCasts.Context = .init(),
-                     growth: Bool = true) throws -> SQLValue {
+                     typeIO: Bool = false, growth: Bool = true) throws -> SQLValue {
         if case .scalar(let scalar) = source.type, case .scalar(let new) = target.type {
             // A registered cast between two built-in types jed has no cast for
             // (layout-classes.md §13.9).
@@ -12,7 +12,12 @@ internal enum ContainerCasts {
             return try ScalarCasts.cast(value, from: scalar, to: target, mode: mode, context: context)
         }
         if source.type == target.type { return try store(value, to: target, explicit: mode == .explicit, context: context) }
-        if let output = try registeredCast(value, from: source, to: target, mode: mode, context: context) { return output }
+        if mode == .implicitCast, case .host = source.type, target.type == .scalar(.text) {
+            // The text concatenation fallback requests the type's output,
+            // whereas a registered conversion is an explicit call node.
+            return try hostCast(value, from: source, to: target, context: context) ?? .null
+        }
+        if !typeIO, let output = try registeredCast(value, from: source, to: target, mode: mode, context: context) { return output }
         if let output = try hostCast(value, from: source, to: target, context: context) { return output }
         if let output = try enumCast(value, from: source, to: target, mode: mode, context: context) { return output }
         if case .range = source.type { throw JedError("0A000", "runtime casts from ranges are not supported") }
@@ -67,7 +72,7 @@ internal enum ContainerCasts {
             if value.isNull { return .null }
             guard let call = context.hostCall else { throw JedError("55000", "host function is unavailable") }
             context.meter?.charge(cast.cost); try context.meter?.guardCost()
-            let result = try call(cast.function, [value])
+            let result = try cast.run(value, call: call)
             return try store(result, to: target, explicit: mode == .explicit, context: context)
         }
         if case .array(let old) = source.type, case .array(let new) = target.type,
@@ -79,7 +84,7 @@ internal enum ContainerCasts {
             for item in array.elements {
                 if item.isNull { values.append(.null); continue }
                 context.meter?.charge(cast.cost); try context.meter?.guardCost()
-                values.append(try store(try call(cast.function, [item]), to: element, explicit: mode == .explicit, context: context))
+                values.append(try store(try cast.run(item, call: call), to: element, explicit: mode == .explicit, context: context))
             }
             return .array(try SQLArray(dimensions: array.dimensions, lowerBounds: array.lowerBounds, elements: values))
         }
@@ -95,7 +100,7 @@ internal enum ContainerCasts {
             switch value {
             case .null: return .null
             case .text(let text), .bpchar(let text):
-                let parsed = try type.parse(text)
+                let parsed = try type.parse(text, typmod: target.hostTypmod, context: context)
                 if let typmod = target.hostTypmod, case .host(let host) = parsed {
                     // The typmod_apply call charges one operator_eval beside the cast node (host-types.md §2.5).
                     context.meter?.charge(1); try context.meter?.guardCost()
@@ -106,7 +111,7 @@ internal enum ContainerCasts {
             }
         case (.host, .scalar(let scalar)) where scalar == .text || scalar == .bpchar:
             guard case .host(let host) = value else { return value.isNull ? .null : nil }
-            let text = SQLText(validatedUTF8: Array(host.text.utf8))
+            let text = try host.render(context: context)
             return try ScalarCasts.applyTypmod(scalar == .bpchar ? .bpchar(text) : .text(text), descriptor: target, explicit: true)
         case (.array(let old), .array(let new)):
             switch (old, new) {

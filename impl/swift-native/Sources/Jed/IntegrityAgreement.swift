@@ -7,9 +7,12 @@ internal extension IntegrityChecker {
             if case .expression(let definition) = key, definition.parsed == nil { return (nil, "unparsable_definition") }
         }
         if let predicate = index.predicate, predicate.parsed == nil { return (nil, "unparsable_definition") }
-        do { try StoredExpressionDependencies.validateHosts(index.hosts, environment: environment) }
+        do { try StoredExpressionDependencies.validateHosts(index.hosts, environment: environment, checkTypes: false) }
         catch let error as JedError where error.code == "XX002" { return (nil, "missing_host_function") }
+        do { try StoredExpressionDependencies.validateTypes(index.hosts, environment: environment) }
+        catch let error as JedError where error.code == "XX002" { return (nil, "missing_host_type") }
         if try missingHostType(table, index: index) { return (nil, "missing_host_type") }
+        if !CatalogEnvironment.opclassesMatch(index, environment: environment) { return (nil, "missing_host_type") }
         do { try IndexDependencies.validateZones(index, environment: environment) }
         catch let error as JedError where error.code == "XX002" { return (nil, "missing_loaded_data") }
         do {

@@ -29,11 +29,11 @@ internal enum ScalarFunctions {
             return try context.patterns.similarSubstring(function, values: values, meter: context.meter)
         }
         if function.nullBehavior == "propagates" && values.contains(where: \.isNull) { return .null }
+        if let cast = function.castKernel { return try cast.integerCast(values[0]) }
         if let id = function.hostID {
             if id < environment.hostFunctions.count, environment.hostFunctions[Int(id)].typedKernel != nil {
                 try context.meter.poll()
-                let types = function.arguments.map { $0.type?.type ?? .scalar(.text) }
-                return try environment.hostFunctions[Int(id)].evaluateTyped(values, types: types)
+                return try environment.hostFunctions[Int(id)].invoke(function, values: values, context: context)
             }
             if id < environment.hostFunctions.count, let kernel = environment.hostFunctions[Int(id)].boundKernel {
                 return try kernel.evaluate(values, context: context, environment: environment,

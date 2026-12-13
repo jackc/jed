@@ -19,7 +19,7 @@ internal enum ContainerText {
         case .enumType(let type):
             return try type.input(text)
         case .host(let type):
-            let parsed = try type.parse(text)
+            let parsed = try type.parse(text, typmod: descriptor.hostTypmod, context: context)
             if explicit, let typmod = descriptor.hostTypmod, case .host(let host) = parsed {
                 return try type.applyTypmod(host, typmod: typmod, explicit: true)
             }
@@ -96,7 +96,7 @@ internal enum ContainerText {
         }
         switch (value, type.type) {
         case (.enumValue(let value), .enumType): return value.label
-        case (.host(let value), .host): return SQLText(validatedUTF8: Array(value.text.utf8))
+        case (.host(let value), .host): return try value.render(context: context)
         case (.array(let array), .array(let element)):
             if array.elements.isEmpty { return SQLText(validatedUTF8: [123, 125]) }
             let elementType = elementDescriptor(type, element: element)

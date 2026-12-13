@@ -14,7 +14,7 @@ require "fileutils"
 
 module SwiftSpecGenerator
   ROOT = File.expand_path("../../..", __dir__)
-  BASELINE = "f923bb69e57540f50d301033f521203c963cc263"
+  BASELINE = "d2ba131fb81233097f52e990f197be703a02fb75"
   INPUTS = %w[
     spec/integrity/findings.toml
     spec/types/scalars.toml
@@ -64,7 +64,7 @@ module SwiftSpecGenerator
     spec/collation/vectors/compiler.toml
     spec/collation/vectors/sortkey.toml
   ].freeze
-  TEXT_INPUTS = %w[spec/errors/detail_cases.txt spec/errors/position_cases.txt].freeze
+  TEXT_INPUTS = %w[spec/errors/detail_cases.txt spec/errors/position_cases.txt spec/conformance/storage/gist_dependencies.tsv].freeze
   fixture_listing, fixture_error, fixture_status = Open3.capture3(
     "git", "ls-tree", "-r", "--name-only", BASELINE, "spec/fileformat/fixtures", chdir: ROOT
   )
@@ -271,8 +271,13 @@ module SwiftSpecGenerator
     end
     text << "    static let functions: [FunctionSpecFact] = [#{groups.each_index.map { |i| "functionGroup#{i}" }.join(', ')}].flatMap { $0 }\n"
     text << "    static let overloadableOperators: [String] = #{strings(catalog.fetch('overloadable_operators'))}\n"
+    text << "    static let handResolvedSetReturning: [String] = #{strings(catalog.fetch('hand_resolved_set_returning'))}\n"
     text << "    static let hostPredicateOperators: [String] = #{strings(catalog.fetch('host_predicate_operators'))}\n"
     # Membership, signatures and facts are shared. Each evaluator remains handwritten.
+    codecs = documents.fetch("spec/functions/kernels.toml").fetch("codec").select { |row| row.fetch("host") }
+    text << "    static let hostCodecs: [String: String] = [\n"
+    codecs.each { |row| text << "        #{swift_string(row.fetch('name'))}: #{swift_string(row.fetch('type'))},\n" }
+    text << "    ]\n"
     kernels = documents.fetch("spec/functions/kernels.toml").fetch("kernel")
     slot = lambda do |fact|
       poly = fact.key?("polymorphic") ? swift_string(fact.fetch("polymorphic")) : "nil"

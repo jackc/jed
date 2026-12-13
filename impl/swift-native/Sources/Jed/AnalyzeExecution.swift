@@ -86,7 +86,7 @@ internal enum AnalyzeExecution {
     }
     private static func collect(table: SQLText, column: Int, type: TypeDescriptor, store: TableStore,
                                 context: ExpressionContext) throws -> CatalogStatistics {
-        let meter = context.meter, distribution = eligible(type.type), opclass = try? GinOpclass(type: type)
+        let meter = context.meter, distribution = eligible(type.type), opclass = GinOpclass.forStatistics(type)
         var result = CatalogStatistics(table: table, column: column, stale: false,
             distributionEligible: distribution, termEligible: opclass != nil, analyzed: 0, nulls: 0,
             widthSum: 0, distinct: 0, sampleRows: 0, sampleNonnull: 0)

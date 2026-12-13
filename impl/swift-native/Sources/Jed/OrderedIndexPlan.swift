@@ -11,9 +11,11 @@ internal struct OrderedIndexPlan {
 
     static func resolve(table: CatalogTable, index: CatalogIndex, snapshot: DomainSnapshot,
                         settings: SessionSettings, context: ExpressionContext,
-                        orderedKeys: Bool = true) throws -> OrderedIndexPlan {
+                        orderedKeys: Bool = true, readmit: Bool = false) throws -> OrderedIndexPlan {
+        var index = index
         guard index.kind == 0 else { throw JedError("0A000", "inverted and GiST index maintenance is not yet connected") }
         try IndexDependencies.validateZones(index, environment: settings.environment)
+        try StoredExpressionDependencies.validateTypes(index.hosts, environment: settings.environment)
         let rowTypes = try snapshot.tableTypes(table)
         let columns = table.columns.enumerated().map {
             ExpressionColumn(name: $0.element.name, qualifier: table.name, type: rowTypes[$0.offset], index: $0.offset)
@@ -29,7 +31,7 @@ internal struct OrderedIndexPlan {
                     collation: ExpressionCollation.collatable(columns[index].type.type) ? .implicit(columns[index].type.collation ?? SQLText(validatedUTF8: [67])) : nil)
             case .expression(let definition):
                 guard let syntax = definition.parsed else { throw JedError("XX003", "stored index expression cannot be parsed") }
-                return try resolver.resolve(syntax)
+                return try StoredExpressionDependencies.bound(readmit ? nil : index.hosts) { try resolver.resolve(syntax) }
             }
         }
         let types = try keys.map { key -> TypeDescriptor in
@@ -42,10 +44,19 @@ internal struct OrderedIndexPlan {
         }
         let predicate = try index.predicate.map { definition in
             guard let syntax = definition.parsed else { throw JedError("XX003", "stored index predicate cannot be parsed") }
-            return try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean)))
+            return try StoredExpressionDependencies.bound(readmit ? nil : index.hosts) { try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean))) }
         }
-        try StoredExpressionDependencies.validateHosts(index.hosts, expressions: keys + (predicate.map { [$0] } ?? []), environment: settings.environment,
-            operators: table.exclusionOperators(index.name, environment: settings.environment))
+        let expressions = keys + (predicate.map { [$0] } ?? [])
+        let operators = try table.exclusionOperators(index.name, environment: settings.environment)
+        if readmit {
+            let facts = try IndexDependencies.resolve(expressions, environment: settings.environment)
+            index.hosts = operators.isEmpty ? facts.hosts : try StoredExpressionDependencies.hosts(
+                expressions, environment: settings.environment, immutable: true, operators: operators)
+            index.zones = facts.zones; index.dynamicZones = facts.dynamicZones
+        } else {
+            try StoredExpressionDependencies.validateHosts(index.hosts, expressions: expressions,
+                environment: settings.environment, operators: operators)
+        }
         let meter = CostMeter(resources: context.meter.resources, cancellation: context.meter.cancellation)
         var unmetered = ExpressionContext(meter: meter, timezone: context.scalar.timezone)
         unmetered.scalar = context.scalar; unmetered.scalar.meter = meter

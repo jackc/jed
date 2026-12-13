@@ -72,7 +72,7 @@ internal enum CollationMigration {
                 }
                 let columns = index.keys.map { if case .column(let column) = $0 { return column }; return -1 }
                 let gin = try index.kind == 1 ? columns.map { try GinOpclass(type: types[$0]) } : []
-                let gist = try index.kind == 2 ? columns.map { try GistOpclass(type: types[$0]) } : []
+                let gist = try index.kind == 2 ? index.gistOpclasses(types) : []
                 func indexKeys(_ record: PackedRecord) throws -> [[UInt8]] {
                     let row = try values(record), key = try storageKey(record, row)
                     switch index.kind {
@@ -131,8 +131,8 @@ internal enum CollationMigration {
                 if index.kind == 2 {
                     var keys: [[UInt8]] = [], leaves = final.cursor(); defer { leaves.close() }
                     while let record = try leaves.next() { keys.append(record.key) }
-                    // GiST retains its resident R-tree under the supported
-                    // storage contract; table rows remain streamed above.
+                    final.finishGist()
+                    working.setIndexStore(index.name, final)
                     working.setGistTree(index.name, try GistTree.build(opclasses: gist, leafKeys: keys))
                 }
             }

@@ -16,6 +16,7 @@ internal struct SQLName: Sendable, Equatable {
 internal struct SQLTypeSyntax: Sendable {
     var name: SQLText
     var modifiers: [String] = []
+    var namedModifiers: Set<Int> = []
     var arrayDimensions = 0
     var intervalFields: [String] = []
     var span: SQLSourceSpan
@@ -45,7 +46,7 @@ internal struct SQLExpression: Sendable {
         case collate(SQLExpression, SQLText)
         case field(SQLExpression, SQLText?), subscripted(SQLExpression, [SQLSubscript])
         case row([SQLExpression]), array([SQLExpression]), parenthesized(SQLExpression)
-        case scalarQuery(SQLQuery), exists(SQLQuery)
+        case scalarQuery(SQLQuery), arrayQuery(SQLQuery), exists(SQLQuery)
         case isNull(SQLExpression, negated: Bool)
         case isDistinct(SQLExpression, SQLExpression, negated: Bool)
         case isJSON(SQLExpression, kind: String, unique: Bool, negated: Bool)

@@ -3,6 +3,7 @@
 #MISE description="Explicit opt-in: test the native Swift experiment's host and invariant surface"
 #USAGE flag "-c --configuration <configuration>" default="debug" help="debug or release"
 #USAGE flag "--filter <filter>" help="Swift test name filter"
+#USAGE flag "--no-build" help="Run the selected SQL corpus with a snapshot of the existing XCTest executable and resources"
 #USAGE flag "--all-sql" help="Attempt all frozen SQL files, including unconnected surfaces"
 #USAGE flag "--sql-file <path>" help="Run one exact frozen SQL file for diagnosis"
 #USAGE flag "--sql-files <paths>" help="Run comma-separated exact frozen SQL filenames"
@@ -33,5 +34,17 @@ if ENV["usage_trace_sql"] == "true"
   ENV["JED_SWIFT_SQL_TRACE_PATH"] ||= File.join(SwiftNativeTasks::BUILD, "sql-progress.log")
   FileUtils.mkdir_p(File.dirname(ENV.fetch("JED_SWIFT_SQL_TRACE_PATH")))
   File.write(ENV.fetch("JED_SWIFT_SQL_TRACE_PATH"), "")
+end
+if ENV["usage_no_build"] == "true"
+  abort "--no-build requires explicit SQL selection without --filter" unless extra.empty? && (single || multiple || ENV["JED_SWIFT_ALL_SQL"] == "1")
+  require_relative "../../impl/swift-native/Tools/query_memory"
+  require "tmpdir"
+  Dir.mktmpdir("jed-swift-sql-") do |output|
+    actor = SwiftQueryMemory.capture_actor(ENV.fetch("usage_configuration", "debug"), output)
+    passed = system(actor.fetch(:executable), actor.fetch(:selector), chdir: SwiftNativeTasks::PACKAGE)
+    status = $?&.exitstatus
+    SwiftQueryMemory.verify_actor(actor)
+    exit(passed ? 0 : (status || 1))
+  end
 end
 SwiftNativeTasks.run("test", configuration: ENV.fetch("usage_configuration", "debug"), extra: extra)

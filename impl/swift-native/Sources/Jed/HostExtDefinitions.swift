@@ -12,12 +12,27 @@ extension JedLayoutsExtension {
     }
 
     static func registerDefinitions(_ builder: inout EnvironmentBuilder) throws {
+        try registerSignatures(&builder)
+        try registerWindows(&builder)
+        try registerSets(&builder)
+        try builder.register(HostFunction(name: "ord_sum", argumentTypes: ["ord64", "ord64"], resultType: "ord64",
+                                          engineKernel: "int64_add", componentID: componentOf("ord_sum", ["ord64", "ord64"])))
+        guard let ord = builder.hostType(named: "ord64") else { throw JedError("42704", "missing ord64") }
+        let zero = HostScalarKernel(name: componentOf("ord_or_zero", ["ord64"]), arguments: [.type("ord64")],
+                                    result: "ord64", strict: false) { _, values in
+            values[0].isNull ? .host(typeName: "ord64", integer: 0) : values[0]
+        }
+        try builder.register(HostFunction(name: try SQLText("ord_or_zero"), arguments: [.host(ord)], result: .host(ord),
+                                         declared: [try SQLText("ord64")], kernel: zero))
+        try registerAggregateExtras(&builder)
+        try registerOrderedSets(&builder)
         let prefix = componentID + "."
         let describe = HostScalarKernel(name: prefix + "describe", arguments: [.anyElement], result: "text",
                                         strict: false) { types, _ in .text(try SQLText(Self.describe(types[0]))) }
         try builder.registerKernel(describe)
-        try builder.register(HostFunction(name: try SQLText("describe"), arguments: [.scalar(.text)],
-            result: .scalar(.text), declared: [try SQLText("anyelement")], kernel: describe))
+        try builder.register(HostFunction(name: "describe", signature: .init(["anyelement"], result: "text"),
+            componentID: describe.name, strict: false, evaluate: describe.evaluate))
+        try registerContext(&builder)
         try builder.registerKernel(HostScalarKernel(name: prefix + "int_sum", arguments: [.integer, .integer],
             result: "i64") { _, args in .integer(try ordSum(integer(args[0]), integer(args[1]))) })
         try builder.registerKernel(HostScalarKernel(name: prefix + "later", arguments: [

@@ -83,7 +83,7 @@ internal enum BlockingAggregate {
         // every row; a state that retains inputs is still made per row.
         let calls = aggregate.calls
         let hypothetical = calls.map { AggregateOrderedSet.hypothetical.contains($0.plan.name) && !$0.plan.withinGroup.isEmpty }
-        let keepsNull = calls.map { ["array_agg", "json_agg", "jsonb_agg", "json_agg_strict", "jsonb_agg_strict"].contains($0.plan.name) }
+        let keepsNull = calls.map { $0.plan.host?.strict == false || ["array_agg", "json_agg", "jsonb_agg", "json_agg_strict", "jsonb_agg_strict"].contains($0.plan.name) }
         let scratch: [AggregateState?] = calls.map { call in
             guard call.order.isEmpty else { return nil }
             let state = AggregateState(plan: call.plan, context: context, bounded: true)
@@ -128,7 +128,7 @@ internal enum BlockingAggregate {
                     let arguments = try call.arguments.map { try current.evaluate($0) }
                     let ordered: [SQLValue]?
                     if call.order.isEmpty { ordered = nil }
-                    else { ordered = try AggregateOrdering(order: call.order, context: context).tuple(arguments: arguments, current: current) }
+                    else { ordered = try AggregateOrdering(order: call.order, context: context).tuple(arguments: arguments, current: current, withinGroup: !call.plan.withinGroup.isEmpty) }
                     if call.distinct {
                         let operand = arguments.count == 1 ? arguments[0] : .composite(arguments)
                         if operand.isNull && !keepsNull[ordinal] { continue }

@@ -45,7 +45,7 @@ internal final class ExplainTree {
                 let inline = !binding.buffers && binding.references > 0
                 let contribution = binding.buffers && binding.references > 0 ? child.cost : 0
                 cost = saturatingAdd(cost, contribution)
-                let definition = ExplainNode("CTE " + binding.name.description, [binding.buffers ? "materialized" : "inlined"],
+                let definition = ExplainNode("CTE " + binding.name.description, [binding.recursive != nil ? "materialized; recursive" : binding.buffers ? "materialized" : "inlined"],
                     rows: child.rows, cost: contribution, children: inline ? [] : [child])
                 let profile = context.executionProfile
                 definition.actual = { profile?.value(binding, .total) ?? 0 }
@@ -87,9 +87,34 @@ internal final class ExplainTree {
         mark(node, plan, .source)
         let contradiction = try plan.scan.hasKnownContradiction(parameters: parameters, collatedKey: context.collatedKey, planningProbe: context.planningProbe)
         if contradiction { zero(node) }
+        if !contradiction, let limit = plan.limit, let relation = plan.relation,
+           case .function(let function) = relation.body, let host = function.hostSet,
+           plan.predicate == nil, plan.aggregation == nil, plan.window == nil,
+           !plan.distinct, plan.distinctOn == nil, plan.order.isEmpty {
+            let count = min(node.rows, saturatingAdd(limit, plan.offset))
+            node.rows = count
+            node.cost = saturatingAdd(QueryEstimate.multiply(count, saturatingAdd(1, host.cost)),
+                                      try expressionCost(function.expressions, rows: 1))
+        }
+        let nearest = try override == nil ? GistNearest.selected(plan, parameters: parameters, context: context) : nil
+        var deliveredGroups: Int64?
         if let limit = plan.limit, plan.relation == nil, plan.aggregation == nil,
-           !plan.distinct, plan.distinctOn == nil, plan.order.isEmpty || plan.orderedByScan {
-            let target = saturatingAdd(limit, plan.offset)
+           !plan.distinct, plan.order.isEmpty || plan.orderedByScan || nearest != nil {
+            var target = saturatingAdd(limit, plan.offset)
+            if let distinct = plan.distinctOn {
+                // Price the first survivor of the requested run, before
+                // truncating the input. See estimator.md §8.3.
+                var population = model
+                population.statisticsPopulation = population.table?.rowCount
+                let survivors = min(node.rows, try population.rows(plan.predicate, input: node.logicalRows))
+                let groups = population.distinct(Array(plan.order.prefix(distinct.count)).map(\.expression), input: survivors)
+                if limit == 0 { target = 0 }
+                deliveredGroups = min(target, groups)
+                if target > groups { target = node.rows }
+                else if target > 0 {
+                    target = saturatingAdd(1, QueryEstimate.scale(target - 1, numerator: survivors, denominator: groups))
+                }
+            }
             let pulled = try SelectEstimate.requiredInput(model: model, predicate: plan.predicate,
                 target: target, maximum: node.rows, logical: node.logicalRows)
             if pulled < node.rows {
@@ -102,6 +127,11 @@ internal final class ExplainTree {
                 node.cost = saturatingAdd(QueryEstimate.multiply(pulled, perRow), prefix.pages(pulling: pulled))
                 node.cost = saturatingAdd(node.cost, QueryEstimate.multiply(min(pulled, prefix.pointDescents), ScanCost.indexFetchWeight))
             }
+        }
+        if let nearest {
+            node.attributes = ["GiST nearest: using " + nearest.index.description, "touched=\(plan.touched.count)"]
+            node.cost = saturatingAdd(node.cost, QueryEstimate.multiply(node.rows, ScanCost.indexFetchWeight))
+            node.cost = saturatingAdd(node.cost, try expressionCost(plan.order.map(\.expression), rows: node.rows))
         }
         if plan.orderedByScan, !plan.order.isEmpty {
             if let index = plan.chosenAccess?.orderedDefinition?.index.name {
@@ -145,7 +175,8 @@ internal final class ExplainTree {
         }
         if let window = plan.window {
             let expressions = window.keys + window.calls.flatMap { $0.arguments + ($0.filter.map { [$0] } ?? []) }
-            let cost = saturatingAdd(node.cost, saturatingAdd(QueryEstimate.multiply(node.rows, Int64(window.calls.count)),
+            let perRow = window.calls.reduce(Int64(window.calls.count)) { saturatingAdd($0, $1.host?.kernel.cost ?? 0) }
+            let cost = saturatingAdd(node.cost, saturatingAdd(QueryEstimate.multiply(node.rows, perRow),
                 try expressionCost(expressions, rows: node.rows)))
             node = ExplainNode("Window", ["funcs=\(window.calls.count)"], rows: node.rows, cost: cost, children: [node])
             mark(node, plan, .window)
@@ -157,7 +188,7 @@ internal final class ExplainTree {
             node = ExplainNode("Distinct", rows: count, cost: cost, children: [node])
             mark(node, plan, .distinct)
         }
-        if !plan.order.isEmpty && !plan.orderedByScan {
+        if !plan.order.isEmpty && !plan.orderedByScan && nearest == nil {
             let keys = plan.order.map(\.expression)
             let cost = saturatingAdd(node.cost, try expressionCost(keys, rows: node.rows))
             var detail = "keys=\(plan.order.count)"
@@ -170,7 +201,7 @@ internal final class ExplainTree {
             mark(node, plan, .sort)
         }
         if let distinct = plan.distinctOn {
-            let count = model.distinct(Array(plan.order.prefix(distinct.count)).map(\.expression), input: node.rows)
+            let count = deliveredGroups ?? model.distinct(Array(plan.order.prefix(distinct.count)).map(\.expression), input: node.rows)
             node = ExplainNode("Distinct", ["on=\(distinct.count)"], rows: count, cost: node.cost, children: [node])
             mark(node, plan, .distinct)
         }
@@ -252,9 +283,10 @@ internal final class ExplainTree {
                     children: binding.buffers || inlineReferences[ObjectIdentifier(binding)] == false ? [] : [child])
             }
         case .function(let function):
-            let count = series(function) ?? PlanCardinality.constant("default_srf_rows")
+            let count = function.scalarFunction ? 1 : function.hostSet?.rows ?? series(function) ?? PlanCardinality.constant("default_srf_rows")
             let call = function.function
-            let overhead: Int64 = ["generate_series", "unnest"].contains(call.name) ? 0 : 1
+            let overhead: Int64 = function.hostSet.map { QueryEstimate.multiply(count, $0.cost) }
+                ?? (["generate_series", "unnest"].contains(call.name) ? 0 : 1)
             node = ExplainNode("SRF " + call.name, rows: count, cost: saturatingAdd(count,
                 saturatingAdd(overhead, try expressionCost(function.expressions, rows: 1))))
         case .jsonTable:

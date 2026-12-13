@@ -1,4 +1,45 @@
 internal enum AlterColumnType {
+    /// Type-changing an input can select a different overload. Recheck its
+    /// volatility and refresh dependencies even when the table has no rows.
+    /// Expressions with unchanged inputs keep their original bindings.
+    static func readmitExpressions(table: inout CatalogTable, changed: Set<SQLText>, snapshot: DomainSnapshot,
+                                   settings: SessionSettings, context: ExpressionContext) throws {
+        let name = table.name
+        func affected(_ definition: CatalogExpression) throws -> Bool {
+            try changed.contains { try AlterColumnDDL.uses(definition, column: $0, table: name) }
+        }
+        for i in table.checks.indices where try affected(table.checks[i].expression) {
+            guard let syntax = table.checks[i].expression.parsed else { throw JedError("XX003", "stored check expression cannot be parsed") }
+            let resolver = try CatalogDDL.resolver(snapshot: snapshot, settings: settings, context: context, table: table)
+            let value = try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean)))
+            table.checks[i].hosts = try StoredExpressionDependencies.hosts([value], environment: settings.environment)
+        }
+        for i in table.indexes.indices where table.indexes[i].kind != 1 {
+            let index = table.indexes[i]
+            var definitions = index.keys.compactMap { key -> CatalogExpression? in
+                if case .expression(let definition) = key { return definition }
+                return nil
+            }
+            if let predicate = index.predicate { definitions.append(predicate) }
+            guard try definitions.contains(where: affected) else { continue }
+            var ordinary = index
+            ordinary.kind = 0
+            let definition = try OrderedIndexPlan.resolve(table: table, index: ordinary, snapshot: snapshot,
+                settings: settings, context: context, orderedKeys: index.kind == 0, readmit: true)
+            if index.kind == 2 {
+                var stored = index.expressionTypes.makeIterator()
+                for (key, descriptor) in zip(index.keys, definition.types) {
+                    guard case .expression = key else { continue }
+                    guard let type = stored.next(), try CatalogTypeUse(type).resolve([:]).type == descriptor.type else {
+                        throw JedError("0A000", "cannot change the result type of a GiST expression key")
+                    }
+                }
+            }
+            table.indexes[i] = definition.index
+            table.indexes[i].kind = index.kind
+        }
+    }
+
     static func apply(_ ordinal: Int, target syntax: SQLTypeSyntax, using: SQLExpression?, table: inout CatalogTable,
                       image: inout CatalogImage, source: SQLText, snapshot: DomainSnapshot, settings: SessionSettings,
                       context: ExpressionContext, preparationCost: inout Int64) throws -> ResolvedExpression {
@@ -94,6 +135,48 @@ internal enum AlterColumnType {
             throw JedError("22023", "sequence values are outside the new identity type bounds")
         }
         return result
+    }
+    /// A default follows the destination type. A nondefault must still
+    /// exist under its recorded name, even on a repeated key (host-types §7.3).
+    static func refreshGistClasses(table: inout CatalogTable, original: CatalogTable, changed: Set<Int>,
+                                   snapshot: DomainSnapshot, environment: Environment) throws {
+        let oldTypes = try original.columns.map { try $0.type.resolve(snapshot.types) }
+        for i in table.indexes.indices where table.indexes[i].kind == 1 {
+            let index = table.indexes[i]
+            let columns = GinScanPlan.keyColumns(index)
+            guard columns.contains(where: changed.contains) else { continue }
+            var dependencies: [CatalogIndex.OpclassDependency] = []
+            for column in columns {
+                let target = try table.columns[column].type.resolve(snapshot.types)
+                if case .host(let host) = target.type, let op = host.gin {
+                    dependencies.append(.init(type: host, name: try SQLText(op.name), component: op.componentID ?? host.componentID,
+                                              version: op.version ?? host.version))
+                }
+            }
+            table.indexes[i].opclasses = dependencies
+        }
+        for i in table.indexes.indices where table.indexes[i].kind == 2 {
+            let index = table.indexes[i]
+            guard index.keys.contains(where: { if case .column(let col) = $0 { return changed.contains(col) }; return false }),
+                  let old = original.indexes.first(where: { $0.name == index.name }) else { continue }
+            let previous = try old.gistOpclasses(oldTypes)
+            var dependencies: [CatalogIndex.OpclassDependency] = []
+            for (k, key) in index.keys.enumerated() {
+                var target = previous[k].type
+                if case .column(let column) = key { target = try table.columns[column].type.resolve(snapshot.types) }
+                var name: SQLText?
+                if case .host(let source) = previous[k].type.type,
+                   let selected = previous[k].host?.name, selected != source.gist?.name {
+                    name = try SQLText(selected)
+                }
+                if case .host(let host) = target.type, let op = host.gistClass(name) {
+                    dependencies.append(.init(type: host, name: try SQLText(op.name), component: op.componentID ?? host.componentID,
+                                              version: op.version ?? host.version))
+                } else if name != nil { throw JedError("42704", "GiST operator class unavailable on destination type") }
+            }
+            table.indexes[i].opclasses = dependencies
+            _ = try table.exclusionOperators(index.name, environment: environment)
+        }
     }
     static func validateEndState(table: CatalogTable, changed: Set<Int>, image: CatalogImage,
                                  snapshot: DomainSnapshot) throws {

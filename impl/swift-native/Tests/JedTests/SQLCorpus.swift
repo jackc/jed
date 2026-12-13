@@ -199,6 +199,7 @@ final class SQLCorpusRunner {
                 switch directive.value.trimmingCharacters(in: .whitespaces) {
                 case "inet": try JedInetExtension.register(&builder)
                 case "layouts": try JedLayoutsExtension.register(&builder)
+                case "tiers": try JedTiersExtension.register(&builder)
                 default: throw SQLCorpusError("line \(directive.line): unknown extension \(directive.value)")
                 }
             case "skip":

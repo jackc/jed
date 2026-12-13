@@ -123,6 +123,10 @@ public struct HostFunction: Sendable {
     private var argumentNames: [String]?
     private var resultName: String?
     public var cost: Int64
+    /// A host may promise a total operation on its valid typed inputs. Without
+    /// this promise the planner must keep a call behind preceding filters.
+    public var traps = true
+    public var preservesEquality = false
     public var volatility: Volatility
     public var crossCore: Bool
     public var componentID: SQLText?
@@ -132,16 +136,23 @@ public struct HostFunction: Sendable {
     internal private(set) var boundKernel: ScalarKernel?
     /// Present only when the implementation came from this catalog. SQL
     /// signatures use declared spelling, even for concrete builtin types.
+    internal private(set) var generic: HostSignature?
+    public var componentPriority = 0
+    internal var contextKernel: HostKernelContext.Kernel?
+    internal var prepareKernel: HostKernelContext.Prepare?
+    public var sizeCost: Int64 = 0
     internal private(set) var typedKernel: HostScalarKernel?
     internal private(set) var declaredArguments: [SQLText]?
     internal var sqlDefinition: CatalogDefinition?
     public var parameterNames: [SQLText?] = []
     public var defaults: [SQLText?] = []
     internal var storedArguments: [CatalogSignatureSlot] {
-        sqlDefinition?.arguments.map(CatalogSignatureSlot.spelling) ?? argumentTypes.map(CatalogSignatureSlot.init)
+        if let generic { return zip(generic.arguments, argumentTypes).map(HostSignature.stored) }
+        return sqlDefinition?.arguments.map(CatalogSignatureSlot.spelling) ?? argumentTypes.map(CatalogSignatureSlot.init)
     }
     internal var storedResult: CatalogSignatureSlot {
-        sqlDefinition?.result.map(CatalogSignatureSlot.spelling) ?? CatalogSignatureSlot(resultType)
+        if let generic { return HostSignature.stored(generic.result, resultType) }
+        return sqlDefinition?.result.map(CatalogSignatureSlot.spelling) ?? CatalogSignatureSlot(resultType)
     }
     public private(set) var batchKernel: BatchKernel?
     public let laneKernel: LaneKernel?
@@ -282,7 +293,7 @@ public final class Environment: Sendable {
                                   result: function.resultType, cost: function.cost,
                                   nullBehavior: function.typedKernel?.strict == false ? "called" : "propagates",
                                   volatility: function.volatility.rawValue,
-                                  declared: function.declaredArguments, variadic: function.sqlDefinition?.variadic ?? false,
+                                  generic: function.generic, componentPriority: function.componentPriority, declared: function.declaredArguments, variadic: function.sqlDefinition?.variadic ?? false,
                                   parameterNames: function.sqlDefinition?.parameterNames ?? function.parameterNames,
                                   defaults: function.sqlDefinition?.defaults ?? function.defaults)
         }
@@ -320,11 +331,16 @@ public struct EnvironmentBuilder {
     public mutating func register(_ function: HostFunction) throws {
         var function = function
         try function.resolveNames(hosts)
+        if let signature = function.generic, signature.variadic {
+            guard let tail = signature.arguments.last, tail == "any" || tail == "anyarray" ||
+                tail == "anycompatiblearray" || tail.hasSuffix("[]") else { throw JedError("42P13", "invalid variadic slot") }
+        }
         let implementations = [function.kernel != nil, function.batchKernel != nil, function.boundKernel != nil, function.typedKernel != nil]
-        guard function.cost >= 0, implementations.filter({ $0 }).count == 1 else {
+        guard function.cost >= 0, function.sizeCost >= 0, function.prepareKernel == nil || function.contextKernel != nil, implementations.filter({ $0 }).count == 1 else {
             throw JedError("22023", "host function requires a nonnegative cost and exactly one kernel")
         }
-        guard !hosts.aggregates.contains(where: { $0.name == function.name.description }),
+        guard !hosts.aggregates.contains(where: { $0.name == function.name.description &&
+                  ($0.argumentTypes.count == function.argumentTypes.count || function.sqlDefinition != nil) }),
               !hosts.engineAggregates.contains(where: { $0.name == function.name.description }) else {
             throw JedError("42723", "function \(function.name) already exists as a host aggregate")
         }
@@ -341,12 +357,41 @@ public struct EnvironmentBuilder {
     }
     public func hostType(named name: String) -> HostTypeReference? { hosts.type(named: name) }
     /// Registers a cast backed by a registered one-argument function (host-types.md §5.2).
-    public mutating func registerCast(source: String, target: String, function: String, context: HostCastContext) throws {
-        try hosts.registerCast(source: source.lowercased(), target: target.lowercased(), function: function, context: context, functions: functions)
+    public mutating func registerCast(source: String, target: String, function: String, context: HostCastContext,
+                                      coercionCost: Int? = nil) throws {
+        try hosts.registerCast(source: source.lowercased(), target: target.lowercased(), function: function,
+                               context: context, functions: functions, coercionCost: coercionCost)
+    }
+    public mutating func registerKernelCast(source: String, target: String, kernel: String, context: HostCastContext,
+                                            coercionCost: Int? = nil) throws {
+        var function = HostFunction(name: kernel, argumentTypes: [source], resultType: target,
+                                    engineKernel: kernel, componentID: "jed")
+        try function.resolveNames(hosts)
+        guard let implementation = function.boundKernel, kernel.contains("_to_") else {
+            throw JedError("22023", "invalid cast kernel")
+        }
+        try hosts.registerCast(source: source, target: target, function: kernel, context: context,
+                               functions: [function], coercionCost: coercionCost)
+        let registration = hosts.casts.removeLast()
+        hosts.casts.append(HostCast(source: registration.source, target: registration.target, function: nil,
+                                  context: context, name: registration.name, cost: registration.cost,
+                                  volatility: registration.volatility, coercionCost: registration.coercionCost, kernel: implementation))
     }
     /// Binds a binary symbol to a registered two-argument function (host-types.md §6).
-    public mutating func registerOperator(symbol: String, function: String, left: String, right: String, commutator: String? = nil) throws {
-        try hosts.registerOperator(symbol: symbol, function: function, left: left.lowercased(), right: right.lowercased(), functions: functions, commutator: commutator)
+    public mutating func registerOperator(symbol: String, function: String, left: String, right: String,
+                                          commutator: String? = nil, negator: String? = nil,
+                                          selectivity: HostSelectivity = .opaque) throws {
+        try hosts.registerOperator(symbol: symbol, function: function, left: left.lowercased(), right: right.lowercased(),
+                                   functions: functions, commutator: commutator, negator: negator, selectivity: selectivity)
+    }
+    /// SQL operators may name a not-yet-defined partner. The link is inert
+    /// until replay finds a real, matching signature.
+    mutating func catalogOperator(symbol: String, function: String, left: String, right: String,
+                                  commutator: String?, negator: String?, grading: UInt8) throws {
+        let selectivity: HostSelectivity = grading == 1 ? .match : grading == 2 ? .matching : .opaque
+        try hosts.registerOperator(symbol: symbol, function: function, left: left, right: right,
+                                   functions: functions, commutator: commutator, negator: negator,
+                                   selectivity: selectivity, shells: true)
     }
     /// A prefix symbol has a separate overload set from its infix form.
     public mutating func registerPrefixOperator(symbol: String, function: String, operand: String) throws {
@@ -385,7 +430,7 @@ public struct EnvironmentBuilder {
         if entry.flags == 128 {
             return try registerKernelAggregate(name: name, arguments: args.map(\.description), kernel: entry.implementation.description)
         }
-        guard let state = entry.attributes["stype"], entry.directCount == nil else {
+        guard let state = entry.attributes["stype"] else {
             throw JedError("42883", "aggregate state unavailable")
         }
         func support(_ attribute: String, _ args: [SQLText]) throws -> HostFunction? {
@@ -394,16 +439,35 @@ public struct EnvironmentBuilder {
                 else { throw JedError("42883", "aggregate support function unavailable") }
             return function
         }
-        guard let step = try support("sfunc", [state] + args) else { throw JedError("42883", "aggregate step unavailable") }
-        let final = try support("finalfunc", [state])
+        let directCount = entry.directCount ?? 0
+        let direct = Array(args.prefix(directCount)), inputs = Array(args.dropFirst(directCount))
+        let extra = entry.flags & 64 != 0
+        guard let step = try support("sfunc", [state] + inputs) else { throw JedError("42883", "aggregate step unavailable") }
+        let final = try support("finalfunc", [state] + (extra ? args : direct))
         var aggregate = HostAggregate(name: name, arguments: args.map(\.description), state: state.description,
-                                      result: final?.resultType.name ?? state.description,
+                                      result: final?.storedResult.name.description ?? state.description,
                                       step: { try step.evaluate([$0] + $1) })
         aggregate.transitionFunction = step
+        aggregate.strict = step.typedKernel?.strict != false
         aggregate.finalFunction = final
+        aggregate.directCount = entry.directCount
+        aggregate.finalExtra = extra
+        aggregate.keepsInputs = step.engineKernel == "text_concat" ||
+            step.sqlDefinition.flatMap { hosts.scalarKernels[$0.implementation.description] }?.keepsInputs == true
         aggregate.cost = step.cost
-        if let initial = entry.attributes["initcond"], let type = hosts.resolveSlot(state.description) {
-            aggregate.initial = try ContainerText.input(initial, to: type)
+        if let initial = entry.attributes["initcond"] {
+            if let type = hosts.resolveSlot(state.description) { aggregate.initial = try ContainerText.input(initial, to: type) }
+            else { aggregate.pendingInitial = initial }
+        }
+        if let mstate = entry.attributes["mstype"], let type = hosts.resolveSlot(mstate.description),
+           let step = try support("msfunc", [mstate] + inputs), let inverse = try support("minvfunc", [mstate] + inputs) {
+            let final = try support("mfinalfunc", [mstate])
+            let initial = try entry.attributes["minitcond"].map { try ContainerText.input($0, to: type) }
+            var moving = HostMovingAggregate(initial: initial, step: { try step.evaluate([$0] + $1) },
+                                             inverse: { try inverse.evaluate([$0] + $1) })
+            moving.stepFunction = step; moving.inverseFunction = inverse; moving.finalFunction = final
+            moving.type = type.type
+            aggregate.moving = moving
         }
         try registerAggregate(aggregate)
     }
@@ -415,19 +479,25 @@ public struct EnvironmentBuilder {
             guard let found = hosts.resolveSlot(name) else { throw JedError("42704", "type does not exist: \(name)") }
             return found.type
         }
-        aggregate.argumentTypes = try aggregate.argumentNames.map(slot)
-        aggregate.stateType = try slot(aggregate.stateName)
-        aggregate.resultType = try slot(aggregate.resultName)
+        func parameter(_ name: String) throws -> SQLType {
+            HostSignature.dynamic(name) ? .scalar(.text) : try slot(name)
+        }
+        aggregate.argumentTypes = try aggregate.argumentNames.map(parameter)
+        aggregate.stateType = try parameter(aggregate.stateName)
+        aggregate.resultType = try parameter(aggregate.resultName)
         guard aggregate.cost >= 0, !aggregate.argumentTypes.isEmpty || aggregate.initial != nil else { throw JedError("22023", "host aggregate \(aggregate.name): invalid declaration") }
         if aggregate.laneStep != nil {
             for type in aggregate.argumentTypes where HostLaneForm(type) == nil {
                 throw JedError("22023", "host aggregate \(aggregate.name): a lane step cannot take type \(type.name)")
             }
         }
-        if aggregate.final == nil, aggregate.finalFunction == nil, aggregate.stateType != aggregate.resultType {
+        if let direct = aggregate.directCount, !(0..<aggregate.argumentTypes.count).contains(direct) {
+            throw JedError("42P13", "invalid number of ordered-set direct arguments")
+        }
+        if aggregate.final == nil, aggregate.orderedFinal == nil, aggregate.finalFunction == nil, aggregate.stateType != aggregate.resultType {
             throw JedError("22023", "host aggregate \(aggregate.name): without a final function the state type must be the result type")
         }
-        if aggregate.initial == nil, aggregate.transitionFunction?.typedKernel?.strict != false, aggregate.argumentTypes.first != aggregate.stateType {
+        if aggregate.initial == nil, aggregate.pendingInitial == nil, aggregate.strict, aggregate.argumentTypes.dropFirst(aggregate.directCount ?? 0).first != aggregate.stateType {
             throw JedError("22023", "host aggregate \(aggregate.name): without an initial state the first argument must be of the state type")
         }
         if let initial = aggregate.initial {
@@ -436,18 +506,68 @@ public struct EnvironmentBuilder {
             }
             aggregate.initial = checked
         }
-        let names = aggregate.argumentTypes.map(\.name)
-        if hosts.aggregates.contains(where: { $0.name == aggregate.name && $0.argumentTypes.map(\.name) == names })
-            || functions.contains(where: { $0.name.description == aggregate.name })
+        let names = aggregate.argumentNames
+        if hosts.aggregates.contains(where: { $0.name == aggregate.name && $0.argumentNames == names })
+            || functions.contains(where: { $0.name.description == aggregate.name && $0.argumentTypes.count == aggregate.argumentTypes.count })
             || (GeneratedSpec.functions.contains { $0.name == aggregate.name && $0.kind != "aggregate" }
                 && !GeneratedSpec.functions.contains { $0.name == aggregate.name && $0.kind == "aggregate" }) {
             throw JedError("42723", "function \(aggregate.name) already exists with the same argument types")
         }
         hosts.aggregates.append(aggregate)
     }
+    public mutating func registerGinOpclass(type: String, _ opclass: HostGinOpclass) throws {
+        try hosts.registerGin(type.lowercased(), opclass)
+    }
+
     public mutating func registerGistOpclass(type: String, _ opclass: HostGistOpclass) throws {
+        try registerGist(type: type, opclass, named: false)
+    }
+    public mutating func registerNamedGistOpclass(type: String, _ opclass: HostGistOpclass) throws {
+        try registerGist(type: type, opclass, named: true)
+    }
+    private mutating func registerGist(type: String, _ input: HostGistOpclass, named: Bool) throws {
+        guard let reference = hosts.type(named: type.lowercased()) else { throw JedError("42704", "unknown GiST type") }
+        var opclass = input
         let operators = hosts.operators
-        try hosts.registerGist(type.lowercased(), opclass) { symbol, left, right in
+        func validate(_ id: Int, result: ScalarType) throws {
+            let function = functions[id]
+            guard function.componentID == reference.componentID else {
+                throw JedError("42501", "GiST function must belong to the indexed type's component")
+            }
+            guard function.volatility == .immutable, function.typedKernel?.strict != false,
+                  function.generic == nil, function.resultType == .scalar(result) else {
+                throw JedError("22023", "invalid GiST support function")
+            }
+        }
+        var seen: [Int: Set<Int>] = [:]
+        for i in opclass.predicateBounds.indices {
+            let entry = opclass.predicateBounds[i]
+            let arguments = entry.arguments.compactMap { hosts.resolveSlot($0)?.type }
+            guard arguments.count == entry.arguments.count,
+                  let id = functions.firstIndex(where: { $0.name.description == entry.name && $0.argumentTypes == arguments }) else {
+                throw JedError("42883", "GiST predicate function does not exist")
+            }
+            try validate(id, result: .boolean)
+            guard !entry.indexedArguments.isEmpty else { throw JedError("22023", "missing GiST predicate position") }
+            for position in entry.indexedArguments {
+                guard arguments.indices.contains(position), arguments[position] == .host(reference),
+                      seen[id, default: []].insert(position).inserted else { throw JedError("22023", "invalid GiST predicate position") }
+            }
+            opclass.predicateBounds[i].function = UInt64(id)
+        }
+        for i in opclass.ordering.indices {
+            let entry = opclass.ordering[i]
+            guard let right = hosts.resolveSlot(entry.right),
+                  let op = operators.first(where: { $0.symbol == entry.symbol && $0.left.type == .host(reference) && $0.right.type == right.type }) else {
+                throw JedError("42883", "GiST ordering operator does not exist")
+            }
+            try validate(Int(op.function), result: .f64)
+            guard !opclass.ordering.prefix(i).contains(where: { $0.symbol == entry.symbol && $0.function == op.function }) else {
+                throw JedError("22023", "duplicate GiST ordering operator")
+            }
+            opclass.ordering[i].function = op.function
+        }
+        try hosts.registerGist(type.lowercased(), opclass, named: named) { symbol, left, right in
             operators.contains { $0.symbol == symbol && $0.left.type == left.type && $0.right.type == right.type }
         }
     }
@@ -473,15 +593,84 @@ extension HostFunction {
         self.declaredArguments = declared; self.typedKernel = kernel
     }
 
-    func evaluateTyped(_ values: [SQLValue], types: [SQLType]) throws -> SQLValue {
-        guard let typedKernel, values.count == argumentTypes.count, types.count == argumentTypes.count else {
+    func evaluateTyped(_ values: [SQLValue], types: [SQLType], output: SQLType? = nil) throws -> SQLValue {
+        guard let typedKernel, types.count == values.count,
+              values.count == argumentTypes.count || generic?.variadic == true else {
             throw JedError("22000", "invalid host function invocation")
         }
         if typedKernel.strict && values.contains(where: \.isNull) { return .null }
-        return try validateResult(typedKernel.evaluate(types, values))
+        return try Self.check(typedKernel.evaluate(types, values), type: output ?? resultType)
     }
 }
 
 extension EnvironmentBuilder {
     mutating func useSignatureTypes(_ types: TypeNamespace) { hosts.signatureTypes = types }
+}
+
+extension EnvironmentBuilder {
+    public mutating func registerWindowKernel(name: String, kernel: HostWindowKernel) throws {
+        guard !name.isEmpty, kernel.cost >= 0 else { throw JedError("22023", "invalid window kernel") }
+        guard hosts.windowKernels[name] == nil, hosts.scalarKernels[name] == nil, GeneratedSpec.kernels[name] == nil else {
+            throw JedError("42723", "kernel name is already in use")
+        }
+        hosts.windowKernels[name] = kernel
+    }
+
+    public mutating func registerWindowFunction(name: String, kernel: HostWindowKernel, labels: [String?] = [],
+                                                defaults: [String?] = []) throws {
+        let name = try SQLText(name)
+        guard kernel.cost >= 0, !name.utf8.isEmpty else { throw JedError("22023", "invalid window declaration") }
+        guard labels.isEmpty || labels.count == kernel.arguments.count,
+              defaults.isEmpty || defaults.count == kernel.arguments.count else { throw JedError("42P13", "bad window parameters") }
+        guard !functions.contains(where: { $0.name == name }),
+              hosts.windowFunctions[name]?.contains(where: { $0.kernel.arguments == kernel.arguments }) != true else {
+            throw JedError("42723", "function name and arguments are already in use")
+        }
+        let registered = HostWindowFunction(name: name, kernel: kernel, labels: try labels.map { try $0.map { try SQLText($0) } },
+                                            defaults: try defaults.map { try $0.map { try SQLText($0) } })
+        hosts.windowFunctions[name, default: []].append(registered)
+    }
+}
+
+extension EnvironmentBuilder {
+    public mutating func registerSetKernel(name: String, kernel: HostSetKernel) throws {
+        guard !name.isEmpty, kernel.rows > 0, kernel.cost >= 0, kernel.prepareCost >= 0 else {
+            throw JedError("22023", "invalid set kernel")
+        }
+        guard hosts.setKernels[name] == nil, hosts.windowKernels[name] == nil,
+              hosts.scalarKernels[name] == nil, GeneratedSpec.kernels[name] == nil else {
+            throw JedError("42723", "kernel name is already in use")
+        }
+        hosts.setKernels[name] = kernel
+    }
+    public mutating func registerSetFunction(name: String, kernel: HostSetKernel, labels: [String?] = [],
+                                            defaults: [String?] = []) throws {
+        let name = try SQLText(name)
+        guard kernel.cost >= 0, kernel.rows > 0, kernel.prepareCost >= 0, !name.utf8.isEmpty else {
+            throw JedError("22023", "invalid set function")
+        }
+        guard labels.isEmpty || labels.count == kernel.arguments.count,
+              defaults.isEmpty || defaults.count == kernel.arguments.count else { throw JedError("42P13", "bad set parameters") }
+        guard !functions.contains(where: { $0.name == name }), hosts.windowFunctions[name] == nil,
+              hosts.setFunctions[name]?.contains(where: { $0.kernel.arguments == kernel.arguments }) != true else {
+            throw JedError("42723", "function name and arguments are already in use")
+        }
+        let registered = HostSetFunction(kernel: kernel, labels: try labels.map { try $0.map { try SQLText($0) } },
+                                        defaults: try defaults.map { try $0.map { try SQLText($0) } })
+        hosts.setFunctions[name, default: []].append(registered)
+    }
+}
+
+extension HostFunction {
+    public init(name: String, signature: HostSignature, componentID: String, semanticVersion: UInt32 = 0,
+                cost: Int64 = 1, volatility: Volatility = .immutable, strict: Bool = true,
+                evaluate: @escaping HostScalarKernel.Evaluate) {
+        self.init(name: name, argumentTypes: signature.arguments.map { HostSignature.dynamic($0) ? "text" : $0 },
+                  resultType: HostSignature.dynamic(signature.result) ? "text" : signature.result,
+                  cost: cost, volatility: volatility, crossCore: true, componentID: componentID, semanticVersion: semanticVersion)
+        self.generic = signature
+        self.declaredArguments = signature.arguments.map { SQLText(validatedUTF8: Array($0.utf8)) }
+        self.typedKernel = HostScalarKernel(name: componentID, arguments: [], result: signature.result,
+                                           volatility: volatility, cost: cost, strict: strict, evaluate: evaluate)
+    }
 }

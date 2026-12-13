@@ -11,7 +11,7 @@ internal extension IntegrityChecker {
     }
     func gistItems(_ bytes: [UInt8], ops: [GistOpclass]) throws -> [IntegrityGistItem] {
         let count = Int(try PageEnvelope.readU32(bytes, at: 4)), leaf = bytes[0] == 5
-        guard count <= (bytes.count - 16) / 2 else { throw JedError.corruption("GiST count overruns page") }
+        guard (1...GistTree.fanout).contains(count), count <= (bytes.count - 16) / 2 else { throw JedError.corruption("GiST count overruns page") }
         var reader = ByteReader(bytes[16...]), result: [IntegrityGistItem] = []
         for _ in 0..<count {
             let size = Int(try reader.u16()), raw = Array(try reader.take(size))
@@ -26,8 +26,13 @@ internal extension IntegrityChecker {
         return result
     }
     func gistContains(_ outer: [GistBound], _ inner: [GistBound], ops: [GistOpclass]) throws -> Bool {
-        let union = try GistTuple.union(outer, inner, ops: ops)
-        return try GistTuple.compare(union, outer, ops: ops) == 0
+        // Bounds supplied by extensions are opaque. Even a canonical-union
+        // declaration permits pruning during edits only (host-types §7.1).
+        for i in ops.indices where !ops[i].isHost {
+            let merged = try ops[i].union(outer[i], inner[i])
+            if try ops[i].compare(merged, outer[i]) != 0 { return false }
+        }
+        return true
     }
     func walkGist(root: PageReference?, table: CatalogTable, index: CatalogIndex) throws -> IntegrityTreeResult {
         guard let root else { return IntegrityTreeResult(unreadable: true) }

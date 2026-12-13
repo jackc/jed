@@ -140,7 +140,7 @@ internal enum ViewDefinition {
                 var pending = expressions
                 while let expression = pending.popLast() {
                     switch expression.kind {
-                    case .scalarQuery(let child), .exists(let child):
+                    case .scalarQuery(let child), .arrayQuery(let child), .exists(let child):
                         sourceScopes[QueryIdentity(child)] = [preceding] + outers
                     case .memberQuery(let left, let child, _), .quantifiedQuery(_, let left, _, let child):
                         sourceScopes[QueryIdentity(child)] = [preceding] + outers
@@ -412,7 +412,7 @@ internal enum ViewSyntax {
         func expression(_ value: SQLExpression) throws {
             try visitExpression(value)
             switch value.kind {
-            case .scalarQuery(let value), .exists(let value): try query(value)
+            case .scalarQuery(let value), .arrayQuery(let value), .exists(let value): try query(value)
             case .memberQuery(let left, let value, _), .quantifiedQuery(_, let left, _, let value):
                 try expression(left); try query(value)
             case .call(let call):

@@ -9,6 +9,7 @@ internal enum IndexDependencies {
     static func containsInstant(_ type: SQLType?) -> Bool {
         switch type {
         case .scalar(.timestamptz): true
+        case .host(let host): host.codec == .timestamptz
         case .array(let element), .range(let element): containsInstant(element)
         case .composite(let value): value.fields.contains { containsInstant($0.descriptor.type) }
         case .record(let fields): fields.contains { containsInstant($0.descriptor.type) }
@@ -41,6 +42,7 @@ internal enum IndexDependencies {
             case .call(let call) where ["localtime", "localtimestamp"].contains(call.name): throw nonimmutable()
             case .cast(let source, let target, _), .convert(let source, let target):
                 let from = source.type?.type, to = target.type
+                if from == .scalar(.text), case .host(let host) = to, host.stableInput { throw nonimmutable() }
                 if from == .scalar(.text) && ([.scalar(.date), .scalar(.timestamp), .scalar(.interval), .scalar(.time)].contains(to) || containsInstant(to)) { throw nonimmutable() }
                 if to == .scalar(.text) && containsInstant(from) { throw nonimmutable() }
                 // enum.md §6: the text <-> enum casts (and their arrays) are stable.
@@ -52,6 +54,8 @@ internal enum IndexDependencies {
                 if let from, enumBase(from) != enumBase(to) { throw nonimmutable() }
                 if from == .scalar(.timestamptz) && [.scalar(.date), .scalar(.timestamp), .scalar(.time)].contains(to)
                     || to == .scalar(.timestamptz) && [.scalar(.date), .scalar(.timestamp)].contains(from) { throw nonimmutable() }
+            case .binary("||", let a, let b, _) where containsInstant(a.type?.type) || containsInstant(b.type?.type):
+                throw nonimmutable()
             case .binary(let op, let a, let b, _) where ["+", "-"].contains(op):
                 if a.type?.type == .scalar(.timestamptz) && b.type?.type == .scalar(.interval)
                     || b.type?.type == .scalar(.timestamptz) && a.type?.type == .scalar(.interval) {

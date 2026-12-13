@@ -8,7 +8,7 @@ internal enum GistBound: Sendable {
 }
 
 internal enum GistStrategy: Sendable, Equatable { case overlaps, contains, equal, host(String) }
-internal enum GistQuery: Sendable { case range(SQLRange), scalar([UInt8]), host(SQLValue) }
+internal enum GistQuery: Sendable { case range(SQLRange), scalar([UInt8]), host(SQLValue), test(HostGistOpclass.Predicate.Test?) }
 
 internal struct GistOpclass: Sendable {
     let type: TypeDescriptor
@@ -19,10 +19,11 @@ internal struct GistOpclass: Sendable {
     var isHost: Bool { host != nil }
     static let maximumHostBound = 1024
 
-    init(type: TypeDescriptor) throws {
+    init(type: TypeDescriptor, name: SQLText? = nil) throws {
         self.type = type
         if case .host(let reference) = type.type {
-            if let gist = reference.gist { host = gist; scalarWidth = nil; return }
+            if let gist = reference.gistClass(name) { host = gist; scalarWidth = nil; return }
+            if name != nil { throw JedError("42704", "no such GiST operator class") }
             // A class type takes the scalar `=` opclass of its class (host-types.md §4).
             switch reference.useClass(typmod: type.hostTypmod) {
             case .int16: scalarWidth = 2
@@ -74,6 +75,15 @@ internal struct GistOpclass: Sendable {
 
     func query(_ value: SQLValue) throws -> GistQuery? {
         if host != nil { return value.isNull ? nil : .host(value) }
+        var value = value
+        switch (type.type, value) {
+        case (.scalar(.f32), .f64(let bits)):
+            let number = Double(bitPattern: bits), narrow = Float(number)
+            guard number.isNaN || Double(narrow) == number else { return nil }
+            value = .f32(narrow.bitPattern)
+        case (.scalar(.f64), .f32(let bits)): value = .f64(Double(Float(bitPattern: bits)).bitPattern)
+        default: break
+        }
         // A probe its use's class cannot hold matches nothing (layout-classes.md §13.7 7i item 6).
         guard case .probe = IntervalPlan.useProbe(value, operation: "=", type: type) else { return nil }
         guard let bound = try leafBound(value) else { return nil }
@@ -219,6 +229,9 @@ internal struct GistOpclass: Sendable {
             if !leaf { return try overlaps(bound, query) }
             if query.isEmpty { return true }; if bound.isEmpty { return false }
             return try boundCompare(bound, query, lower: true) <= 0 && boundCompare(bound, query, lower: false) >= 0
+        case (.host(let bound), .test(let test), .host):
+            if bound.isEmpty && !leaf { return true }
+            return test?(bound) ?? true
         case (.host(let bound), .host(let query), .host(let symbol)):
             guard let host else { throw JedError.corruption("GiST bound kind mismatch") }
             if bound.isEmpty && !leaf { return true }

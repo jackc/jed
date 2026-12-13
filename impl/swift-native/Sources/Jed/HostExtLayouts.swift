@@ -81,15 +81,16 @@ public enum JedLayoutsExtension {
     }
     static func flagOutput(_ value: Bool) -> String { value ? "yes" : "no" }
 
-    static func types() -> [HostType] {
+    static func types() throws -> [HostType] {
         let c = componentID
         let ord: (String, HostLayoutClass) -> HostType = { HostType.integer(name: $0, componentID: c, layoutClass: $1, input: ordInput, output: ordOutput) }
         let hex: (String, Int) -> HostType = { HostType.bytes(name: $0, componentID: c, width: $1, input: hexInput($1), output: hexOutput) }
         let text: (String) -> HostType = { HostType(name: $0, componentID: c, input: textInput, output: textOutput) }
         return [
             ord("ord16", .int16), ord("ord32", .int32), ord("ord64", .int64), ord("band64", .int64),
+            ord("wide16", .int16), ord("wide32", .int32), ord("wide64", .int64), ord("twin16", .int16),
             hex("hex3", 3), hex("hex8", 8), hex("hex16", 16),
-            text("icase").withKey(icaseKey),
+            text("icase").withKey(icaseKey), text("wordset"),
             text("opaque").notComparable(),
             text("label").withCategory("S"),
             text("bounded").withTypmod(HostTypmod(
@@ -105,56 +106,72 @@ public enum JedLayoutsExtension {
             ord("scaled", .int64).withTypmod(HostTypmod(
                 input: { try oneModifier($0, 1, 18, "precision for type scaled must be between 1 and 18") },
                 output: parenTypmodOut, apply: .integer(scaledApply), classRule: scaledClass)),
-        ] + classTypes()
+        ] + (try classTypes())
     }
 
-    static func classTypes() -> [HostType] {
+    static func classTypes() throws -> [HostType] {
         let c = componentID
-        let precision: @Sendable ([Int64]) throws -> Int32 = {
-            guard $0.count == 1 else { throw JedError("42601", "invalid time type modifier") }
-            return try oneModifier($0, 0, 6, "precision must be between 0 and 6")
-        }
         let celsius = HostType.scalar(name: "celsius", componentID: c, layoutClass: .float64,
             input: { try FloatText.parse(SQLText($0.hasSuffix("C") ? String($0.dropLast()) : $0), type: .f64) },
             output: { ((try? FloatText.render($0).description) ?? "") + "C" })
-        let kelvin = HostType.scalar(name: "kelvin", componentID: c, layoutClass: .float32,
-            input: { try FloatText.parse(SQLText($0), type: .f32) }, output: { (try? FloatText.render($0).description) ?? "" })
-        var money = HostType.scalar(name: "money2", componentID: c, layoutClass: .decimal,
-            input: { .decimal(try SQLDecimal.parse($0)) },
-            output: { if case .decimal(let value) = $0 { value.description } else { "" } })
-        money.decimalIO = true
-        money.typmod = HostTypmod(input: { values in
-            guard values.count == 1 || values.count == 2 else { throw JedError("42601", "invalid decimal type modifier") }
-            let mod = try DecimalTypmod(precision: Int(values[0]), scale: values.count == 2 ? Int(values[1]) : 0)
-            return Int32(mod.precision << 16) | Int32(UInt16(truncatingIfNeeded: mod.scale))
-        }, output: { "(\($0 >> 16),\(Int16(truncatingIfNeeded: $0)))" }, apply: .scalar({ value, packed, _ in
-            guard case .decimal(let number) = value, let modifier = HostTypeReference.decimalModifier(packed) else {
-                throw JedError("22023", "invalid decimal type modifier")
+        let codecs = [("kelvin", "float32_io"), ("money2", "decimal_io"), ("lapse", "interval_io"),
+                      ("doc", "jsonb_io"), ("tod", "time_io"), ("isodate", "date_io"),
+                      ("isots", "timestamp_io"), ("isotstz", "timestamptz_io")]
+        var types = try codecs.map { try HostType.codec(name: $0, componentID: c, codec: $1) }
+        let limit: HostTypmod.Apply = .bytes { bytes, length, explicit in
+            if bytes.count <= length { return bytes }
+            guard explicit else { throw JedError("22001", "value too long for host byte limit") }
+            return Array(bytes.prefix(Int(length)))
+        }
+        let raw = HostTypmod(input: { try oneModifier($0, 1, 1000, "length for type rawbytes must be between 1 and 1000") },
+                             output: parenTypmodOut, apply: limit)
+        types.append(try HostType.codec(name: "rawbytes", componentID: c, codec: "bytea_io").withTypmod(raw))
+        var shape = HostTypmod(input: { _ in throw JedError("22023", "invalid shape modifier") },
+                               output: { _ in "(point,-12)" }, apply: limit)
+        shape.textInput = { names in
+            guard [["point", "-12"], ["point", String(Int64.min)], ["123"], ["1", "Case"]].contains(names) else {
+                throw JedError("22023", "invalid shape modifier")
             }
-            return .decimal(try number.coerced(precision: modifier.precision, scale: modifier.scale))
-        }))
-        var lapse = HostType.scalar(name: "lapse", componentID: c, layoutClass: .interval,
-            input: { try Temporal.parse(text: SQLText($0), type: .interval) },
-            output: { (try? Temporal.render($0).description) ?? "" })
-        lapse.typmod = HostTypmod(input: precision, output: parenTypmodOut, apply: .scalar({ value, p, _ in
-            guard case .interval(let interval) = value, let precision = UInt8(exactly: p) else {
-                throw JedError("22023", "invalid interval type modifier")
+            return 2
+        }
+        types.append(try HostType.codec(name: "shape", componentID: c, codec: "bytea_io").withTypmod(shape))
+        var ticks = HostTypmod(input: { try oneModifier($0, 1, 86400, "unit for type ticks must be between 1 and 86400") },
+                                output: parenTypmodOut, apply: .integer { n, unit, _ in
+            guard unit > 0 else { throw JedError("22023", "invalid unit") }
+            return n - n % Int64(unit)
+        })
+        ticks.valueInput = { text, unit in
+            let (n, overflow) = try seconds(text, "ticks").multipliedReportingOverflow(by: Int64(unit))
+            guard !overflow else { throw JedError("22003", "value out of range for type ticks") }
+            return .integer(n)
+        }
+        types.append(HostType.integer(name: "ticks", componentID: c, layoutClass: .int64,
+            input: { try seconds($0, "ticks") }, output: { "\($0)s" }).withTypmod(ticks))
+        var stamp = HostType.integer(name: "zstamp", componentID: c, layoutClass: .int64,
+                                     input: { try seconds($0, "zstamp") }, output: { "@\($0)" })
+        stamp.sessionInput = { text, call in
+            if text == "now" { return .integer(Temporal.floorDiv(try call.transactionTime(), 1_000_000)) }
+            if text.hasSuffix(" coll") {
+                _ = try call.collation()
+                return .integer(try seconds(String(text.dropLast(5)), "zstamp"))
             }
-            return .interval(try IntervalParser.adjust(interval, typmod: TemporalTypmod(precision: precision)))
-        }))
-        let doc = HostType.scalar(name: "doc", componentID: c, layoutClass: .jsonb,
-            input: { try SQLJSON.parse(text: SQLText($0)) },
-            output: { if case .jsonb(let value) = $0 { (try? SQLJSON.render(value).description) ?? "" } else { "" } })
-        var tod = HostType.integer(name: "tod", componentID: c, layoutClass: .int64, input: {
-            guard case .time(let time) = try Temporal.parse(text: SQLText($0), type: .time) else { throw InputError() }
-            return time
-        }, output: { (try? Temporal.render(.time($0)).description) ?? "" })
-        tod.timeIO = true
-        tod.typmod = HostTypmod(input: precision, output: parenTypmodOut, apply: .integer({ value, p, _ in
-            guard (0...6).contains(p) else { throw JedError("22023", "invalid time type modifier") }
-            return Temporal.roundedTime(value, precision: UInt8(p))
-        }))
-        return [celsius, kelvin, money, lapse, doc, tod]
+            guard text.hasSuffix(" local") else { return .integer(try seconds(text, "zstamp")) }
+            let n = try seconds(String(text.dropLast(6)), "zstamp")
+            let (micros, overflow) = n.multipliedReportingOverflow(by: 1_000_000)
+            guard !overflow else { throw JedError("22003", "value out of range for type zstamp") }
+            let first = Int64(try call.timeZoneOffset(at: micros))
+            let (at, outside) = micros.subtractingReportingOverflow(first * 1_000_000)
+            guard !outside else { throw JedError("22003", "value out of range for type zstamp") }
+            return .integer(n - Int64(try call.timeZoneOffset(at: at)))
+        }
+        return types + [celsius, stamp]
+    }
+
+    private static func seconds(_ text: String, _ type: String) throws -> Int64 {
+        let digits = text.utf8.dropFirst(text.hasPrefix("-") ? 1 : 0)
+        guard !digits.isEmpty, digits.allSatisfy({ (48...57).contains($0) }) else { throw InputError() }
+        guard let n = Int64(text) else { throw JedError("22003", "value out of range for type \(type)") }
+        return n
     }
 
     static func componentOf(_ name: String, _ arguments: [String]) -> String {
@@ -191,6 +208,10 @@ public enum JedLayoutsExtension {
             add(name, ["i64"], name) { .host(typeName: name, integer: integer($0[0])) }
             add("ord_value", [name], "i64") { .integer(integer($0[0])) }
         }
+        add("ord_near", ["ord64", "ord64"], "bool") { args in
+            let delta = integer(args[0]).subtractingReportingOverflow(integer(args[1]))
+            return .boolean(!delta.overflow && delta.partialValue.magnitude <= 1)
+        }
         add("ord_add", ["ord64", "i64"], "ord64") { args in
             let sum = integer(args[0]).addingReportingOverflow(integer(args[1]))
             guard !sum.overflow else { throw JedError("22003", "ord64 out of range") }
@@ -199,6 +220,23 @@ public enum JedLayoutsExtension {
         for name in ["hex3", "hex8", "hex16"] {
             add(name, ["bytea"], name) { .host(typeName: name, body: body($0[0])) }
             add("hex_bytes", [name], "bytea") { .bytea(body($0[0])) }
+        }
+        for slots in [["wide32"], ["wide64"], ["wide32", "wide64"], ["wide64", "wide32"]] {
+            add(slots.count == 1 ? "widest" : "rung", slots, "text") { _ in
+                .text(try SQLText(slots.joined(separator: ",")))
+            }
+        }
+        add("lower", ["icase"], "icase") { args in
+            .host(typeName: "icase", body: icaseKey(body(args[0])))
+        }
+        add("mod", ["ord64", "ord64"], "ord64") { args in
+            let divisor = integer(args[1])
+            guard divisor != 0 else { throw JedError("22012", "division by zero") }
+            return .host(typeName: "ord64", integer: divisor == -1 ? 0 : integer(args[0]) % divisor)
+        }
+        add("twice", ["text"], "text") { args in
+            guard case .text(let text) = args[0] else { throw JedError("42804", "expected text") }
+            return .text(try SQLText(utf8: text.utf8 + text.utf8))
         }
         add("label_text", ["label"], "text") { .text(SQLText(validatedUTF8: body($0[0]))) }
         add("step64", ["i64"], "step64") { .host(typeName: "step64", integer: integer($0[0])) }
@@ -301,45 +339,119 @@ public enum JedLayoutsExtension {
         value / 10 - (value % 10 < 0 ? 1 : 0)
     }
 
+    private static func bandNumber(_ key: ArraySlice<UInt8>) -> Int64 {
+        Int64(bitPattern: key.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) } ^ (1 << 63))
+    }
+    private static func bandRadius(_ value: SQLValue) -> Double {
+        switch value {
+        case .f64(let bits): return Double(bitPattern: bits)
+        case .f32(let bits): return Double(Float(bitPattern: bits))
+        default: return .nan
+        }
+    }
     private static func bandClass() -> HostGistOpclass {
-        HostGistOpclass(name: "band_ops", operators: ["~=", "~", "~~"].map { .init(symbol: $0, right: "i64") } + [.init(symbol: "=", right: "band64")],
+        var result = HostGistOpclass(name: "band_ops", operators: ["~=", "~", "~~", "~#"].map { .init(symbol: $0, right: "i64") } + [.init(symbol: "=", right: "band64")],
             leafKey: { $0 + $0 }, union: { a, b in
                 let lower = a.prefix(8).lexicographicallyPrecedes(b.prefix(8)) ? a : b
                 let upper = a.suffix(8).lexicographicallyPrecedes(b.suffix(8)) ? b : a
                 return Array(lower.prefix(8)) + upper.suffix(8)
             }, consistent: { bytes, symbol, query in
                 guard bytes.count == 16 else { return true }
-                func decode(_ key: ArraySlice<UInt8>) -> Int64 {
-                    Int64(bitPattern: key.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) } ^ (1 << 63))
-                }
                 if symbol == "=", case .host(let value) = query, let n = value.integer {
-                    return decode(bytes.prefix(8)) <= n && n <= decode(bytes.suffix(8))
+                    return bandNumber(bytes.prefix(8)) <= n && n <= bandNumber(bytes.suffix(8))
                 }
                 guard case .integer(let n) = query else { return true }
-                return band(decode(bytes.prefix(8))) <= n && n <= band(decode(bytes.suffix(8)))
+                return band(bandNumber(bytes.prefix(8))) <= n && n <= band(bandNumber(bytes.suffix(8)))
             })
+        result.canonicalUnion = true
+        result.predicateBounds = [
+            .init(name: "band_near", arguments: ["band64", "band64", "f64"], indexedArguments: [0, 1]) { _, arguments in
+                let q = Double(integer(arguments[0])), radius = bandRadius(arguments[1]) + 1
+                return { bytes in
+                    guard bytes.count == 16 else { return true }
+                    return Double(bandNumber(bytes.prefix(8))) - q <= radius && q - Double(bandNumber(bytes.suffix(8))) <= radius
+                }
+            },
+            .init(name: "band_lt", arguments: ["band64", "band64"], indexedArguments: [0]) { _, arguments in
+                let q = integer(arguments[0])
+                return { bytes in bytes.count != 16 || bandNumber(bytes.prefix(8)) < q }
+            }
+        ]
+        result.ordering = ["<^>", "<#>"].map { symbol in
+            .init(symbol: symbol, right: "band64") { query in
+                let n = Double(integer(query))
+                return { bytes in
+                    guard bytes.count == 16 else { return -.infinity }
+                    return max(0, Double(bandNumber(bytes.prefix(8))) - n, n - Double(bandNumber(bytes.suffix(8))))
+                }
+            }
+        }
+        return result
+    }
+
+    private static func bandEqualityClass() -> HostGistOpclass {
+        var result = HostGistOpclass(name: "band_eq_ops", operators: [.init(symbol: "=", right: "band64")],
+            leafKey: { [1] + $0 }, union: { _, _ in [0] }, consistent: { bytes, _, query in
+                bytes.count != 9 || bandNumber(bytes.suffix(8)) == integer(query)
+            })
+        result.ordering = [.init(symbol: "<^>", right: "band64") { _ in nil }]
+        return result
+    }
+
+    private static func words(_ bytes: [UInt8]) -> [[UInt8]] {
+        bytes.split(separator: 44).map { Array($0) }
+    }
+
+    private static func registerWordset(_ builder: inout EnvironmentBuilder) throws {
+        guard let type = builder.hostType(named: "wordset") else { throw JedError("42704", "missing wordset") }
+        let names = ["wordset", "wordset"]
+        var operators: [HostGinOpclass.Operator] = []
+        for (symbol, function) in [("@>", "wordset_contains"), ("&&", "wordset_overlap"),
+                                   ("&#", "wordset_or_null"), ("&%", "wordset_volatile")] {
+            let support = HostScalarKernel(name: componentOf(function, names), arguments: [.type("wordset"), .type("wordset")],
+                                           result: "bool", volatility: symbol == "&%" ? .volatile : .immutable,
+                                           strict: symbol != "&#") { _, args in
+                if args[0].isNull || args[1].isNull { return .boolean(true) }
+                let left = Set(words(body(args[0]))), right = words(body(args[1]))
+                return .boolean(symbol == "@>" ? right.allSatisfy(left.contains) : right.contains(where: left.contains))
+            }
+            try builder.register(HostFunction(name: try SQLText(function), arguments: [.host(type), .host(type)],
+                                              result: .scalar(.boolean), declared: try names.map { try SQLText($0) }, kernel: support))
+            try builder.registerOperator(symbol: symbol, function: function, left: "wordset", right: "wordset",
+                                         commutator: symbol == "@>" ? nil : symbol)
+            operators.append(.init(symbol: symbol, right: "wordset"))
+        }
+        try builder.registerGinOpclass(type: "wordset", HostGinOpclass(name: "wordset_ops", operators: operators,
+            extractValue: words, extractQuery: { symbol, query in
+                (words(body(query)), symbol == "@>" ? .all : .any)
+            }))
     }
 
     /// Register the layouts corpus extension through the public environment API.
     public static func register(_ builder: inout EnvironmentBuilder) throws {
-        for type in types() { try builder.register(type) }
+        for type in try types() { try builder.register(type) }
+        try registerWordset(&builder)
         for (name, arguments, result, kernel) in functions() {
-            try builder.register(HostFunction(name: name, argumentTypes: arguments, resultType: result,
-                volatility: .immutable, crossCore: true, componentID: componentOf(name, arguments), kernel: kernel))
+            var function = HostFunction(name: name, argumentTypes: arguments, resultType: result,
+                volatility: .immutable, crossCore: true, componentID: componentOf(name, arguments), kernel: kernel)
+            function.traps = !["ord_value", "flag_value", "band64"].contains(name)
+            function.preservesEquality = name == "ord_value"
+            try builder.register(function)
         }
         for (source, target, function, context) in [
             ("i64", "ord64", "ord64", HostCastContext.assignment), ("ord64", "i64", "ord_value", .explicit),
             ("label", "text", "label_text", .implicit)] {
             try builder.registerCast(source: source, target: target, function: function, context: context)
         }
+        for (from, to, kernel, cost) in [("wide16", "wide32", "int16_to_int32", 1),
+            ("wide32", "wide64", "int32_to_int64", 1), ("wide16", "wide64", "int16_to_int64", 2),
+            ("twin16", "i32", "int16_to_int32", 10), ("twin16", "i64", "int16_to_int64", 10)] {
+            try builder.registerKernelCast(source: from, target: to, kernel: kernel, context: .implicit, coercionCost: cost)
+        }
+        try builder.registerKernelCast(source: "wide64", target: "wide16", kernel: "int64_to_int16", context: .assignment)
+        try builder.registerOperator(symbol: "##", function: "ord_near", left: "ord64", right: "ord64",
+                                     commutator: "##", selectivity: .match)
         try builder.registerOperator(symbol: "+", function: "ord_add", left: "ord64", right: "i64")
-        try builder.register(HostFunction(name: "random_i64", argumentTypes: [], resultType: "i64",
-            volatility: .volatile, componentID: componentID, kernel: { _ in
-                guard let source = HostScope.environment?.randomSource else { throw JedError("55000", "missing random source") }
-                let bytes = try source.bytes(count: 8)
-                guard bytes.count == 8 else { throw JedError("22000", "wrong random byte count") }
-                return .integer(Int64(bitPattern: bytes.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }))
-            }))
         for (name, arguments, result, kernel) in [
             ("ord_plus", ["ord64", "ord64"], "ord64", "int64_add"),
             ("ord_minus", ["ord64", "ord64"], "ord64", "int64_sub"),
@@ -356,12 +468,14 @@ public enum JedLayoutsExtension {
             ("magnitude", ["f32"], "f32", "float_abs"),
             ("magnitude", ["f64"], "f64", "float_abs"),
         ] {
+            let identity = componentOf(name, name == "magnitude" ? ["family:float"] : arguments)
             try builder.register(HostFunction(name: name, argumentTypes: arguments, resultType: result,
-                                              engineKernel: kernel, componentID: componentID))
+                                              engineKernel: kernel, componentID: identity))
         }
         for (symbol, function, type) in [("+", "ord_plus", "ord64"), ("-", "ord_minus", "ord64"),
                                           ("/", "ord_quot", "ord64"), ("+", "ord16_plus", "ord16")] {
-            try builder.registerOperator(symbol: symbol, function: function, left: type, right: type)
+            try builder.registerOperator(symbol: symbol, function: function, left: type, right: type,
+                                         commutator: symbol == "+" ? symbol : nil)
         }
         for symbol in ["<->", "^"] {
             try builder.registerOperator(symbol: symbol, function: "ord_distance", left: "ord64", right: "ord64")
@@ -374,7 +488,41 @@ public enum JedLayoutsExtension {
         for symbol in ["~=", "~", "~~"] {
             try builder.registerOperator(symbol: symbol, function: "band_has", left: "band64", right: "i64")
         }
+        guard let bandType = builder.hostType(named: "band64") else { throw JedError("42704", "missing band64") }
+        let nullableBand = HostScalarKernel(name: componentID + ".band_or_null", arguments: [.type("band64"), .type("i64")],
+                                            result: "bool", strict: false) { _, args in
+            .boolean(args[0].isNull || args[1].isNull || band(integer(args[0])) == integer(args[1]))
+        }
+        try builder.register(HostFunction(name: try SQLText("band_or_null"), arguments: [.host(bandType), .scalar(.i64)],
+                                         result: .scalar(.boolean), declared: [try SQLText("band64"), try SQLText("i64")], kernel: nullableBand))
+        try builder.registerOperator(symbol: "~#", function: "band_or_null", left: "band64", right: "i64")
+        try builder.register(HostFunction(name: "band_volatile", argumentTypes: ["i64", "band64"], resultType: "bool",
+            volatility: .volatile, crossCore: true, componentID: componentID, kernel: { args in
+                .boolean(band(integer(args[1])) == integer(args[0]))
+            }))
+        try builder.registerOperator(symbol: "~%", function: "band_volatile", left: "i64", right: "band64", commutator: "~=")
+        var near = HostFunction(name: "band_near", argumentTypes: ["band64", "band64", "f64"], resultType: "bool",
+            volatility: .immutable, crossCore: true, componentID: componentID, kernel: { args in
+                .boolean(abs(Double(integer(args[0])) - Double(integer(args[1]))) <= bandRadius(args[2]))
+            })
+        near.traps = false
+        try builder.register(near)
+        let less = HostFunction(name: "band_lt", argumentTypes: ["band64", "band64"], resultType: "bool",
+            engineKernel: "integer_lt", componentID: componentID)
+        try builder.register(less)
+        for (symbol, function, nullable) in [("<^>", "band_distance", false), ("<#>", "band_nullable_distance", true)] {
+            var distance = HostFunction(name: function, argumentTypes: ["band64", "band64"], resultType: "f64",
+                volatility: .immutable, crossCore: true, componentID: componentID, kernel: { args in
+                    let a = integer(args[0]), b = integer(args[1])
+                    if nullable && (a == 0 || b == 0) { return .null }
+                    return .f64(abs(Double(a) - Double(b)).bitPattern)
+                })
+            distance.traps = false
+            try builder.register(distance)
+            try builder.registerOperator(symbol: symbol, function: function, left: "band64", right: "band64", commutator: symbol)
+        }
         try builder.registerGistOpclass(type: "band64", bandClass())
+        try builder.registerNamedGistOpclass(type: "band64", bandEqualityClass())
         for (source, target, function, context) in [
             ("i64", "step64", "step64", HostCastContext.assignment), ("step64", "i64", "step_value", .explicit),
             ("bool", "flag", "flag", .assignment), ("flag", "bool", "flag_value", .explicit)] {

@@ -59,14 +59,7 @@ internal final class AggregateCollection {
         if name == "array_agg" {
             let value = arguments[0]
             if case .array = plan.inputTypes[0].type {
-                guard case .array(let array) = value else { throw JedError("22004", "cannot accumulate null arrays") }
-                if let dimensions {
-                    guard dimensions == array.dimensions && lowerBounds == array.lowerBounds else { throw JedError("2202E", "cannot accumulate arrays of different dimensionality") }
-                } else {
-                    guard !array.elements.isEmpty else { throw JedError("2202E", "cannot accumulate empty arrays") }
-                    guard array.dimensions.count < 6 else { throw JedError("54000", "number of array dimensions exceeds the maximum allowed") }
-                    dimensions = array.dimensions; lowerBounds = array.lowerBounds
-                }
+                _ = try SQLArray.stack(value, dimensions: &dimensions, lowerBounds: &lowerBounds)
             }
             seen = true; try retain(arguments, measured: arguments); return
         }
@@ -144,4 +137,21 @@ internal final class AggregateCollection {
     }
     func close() { values = []; keys = []; unique = []; context.meter.resources.query.release(reserved); reserved = 0 }
     deinit { close() }
+}
+
+
+extension SQLArray {
+    /// Stacking array-valued rows adds exactly one outer dimension. Both
+    /// ARRAY(query) and array_agg use the same shape and lower-bound rules.
+    static func stack(_ value: SQLValue, dimensions: inout [Int]?, lowerBounds: inout [Int32]) throws -> SQLArray {
+        guard case .array(let array) = value else { throw JedError("22004", "cannot accumulate null arrays") }
+        if let dimensions {
+            guard dimensions == array.dimensions && lowerBounds == array.lowerBounds else { throw JedError("2202E", "cannot accumulate arrays of different dimensionality") }
+        } else {
+            guard !array.elements.isEmpty else { throw JedError("2202E", "cannot accumulate empty arrays") }
+            guard array.dimensions.count < 6 else { throw JedError("54000", "number of array dimensions exceeds the maximum allowed") }
+            dimensions = array.dimensions; lowerBounds = array.lowerBounds
+        }
+        return array
+    }
 }

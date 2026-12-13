@@ -24,7 +24,8 @@ internal extension GinOpclass {
             }
             throw JedError.corruption("unterminated GIN term")
         }
-        guard let element else {
+        if host != nil { return try terminated(start, nil) }
+        guard elementType != nil else {
             let flag = bytes[start], kind = flag & ~0x10
             guard [UInt8(1), 2, 3, 4, 5].contains(kind), flag & ~0x1f == 0 else {
                 throw JedError.corruption("unknown JSON GIN term flag")

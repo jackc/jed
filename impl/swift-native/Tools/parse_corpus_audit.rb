@@ -10,7 +10,7 @@ baseline = SwiftSpecGenerator::BASELINE
 package = File.join(root, "impl/swift-native")
 build = File.join(package, ".build/parser-audit")
 FileUtils.mkdir_p(File.join(build, "module-cache"))
-sources = %w[Error Text Lexer GeneratedSpec SQLSyntax Parser ParserExpressions ParserStatements].map do |name|
+sources = %w[Error Text Lexer GeneratedSpec SQLSyntax Parser ParserDefinitions ParserExpressions ParserStatements].map do |name|
   File.join(package, "Sources/Jed/#{name}.swift")
 end
 executable = File.join(build, "parser-audit")

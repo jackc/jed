@@ -151,8 +151,11 @@ internal enum MutationExecutor {
         resolver.columns = relation.columns(physical: true); resolver.referencedColumns = []
         defer { resolver.columns = old; resolver.referencedColumns = references }
         return try relation.table.checks.map {
+            try StoredExpressionDependencies.validateTypes($0.hosts, environment: environment)
             guard let syntax = $0.expression.parsed else { throw JedError("XX003", "stored check expression cannot be parsed") }
-            let expression = try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean)))
+            let expression = try StoredExpressionDependencies.bound($0.hosts, environment: environment) {
+                try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean)))
+            }
             try StoredExpressionDependencies.validateHosts($0.hosts, expressions: [expression], environment: environment)
             guard expression.type == nil || expression.type?.type == .scalar(.boolean) else { throw JedError("42804", "CHECK requires a boolean expression") }
             // A CHECK folds like any other expression (planner.md §3.7).

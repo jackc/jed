@@ -92,6 +92,15 @@ internal final class OrderedSelectExecution {
     }
     private func prepareBody() throws {
         let meter = context.meter
+        if let nearest = try GistNearest.selected(plan, parameters: context.parameters, context: context) {
+            try context.profile(plan.profileIdentity, .source, excluding: [.filter]) {
+                try nearest.gather(plan, context: context) { row in
+                    try reserve(MemorySizes.row(row))
+                    entries.append(Entry(row: row, keys: [], ordinal: entries.count))
+                }
+            }
+            return
+        }
         let streamable: Bool
         if let candidate = plan.chosenAccess {
             switch candidate.path { case .primary, .full: streamable = true; default: streamable = false }

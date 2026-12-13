@@ -71,7 +71,7 @@ internal struct ScanCandidate {
         switch path {
         case .primary(let bound): expressions = bound.accessPredicate.map { [$0] } ?? []
         case .ordered(let bound, _): expressions = bound.terms.flatMap { $0.map(\.source) }
-        case .gist(let bound): expressions = bound.components.map(\.operand)
+        case .gist(let bound): expressions = bound.components.flatMap(\.operands)
         case .gin(let bound): expressions = bound.arms.map(\.operand)
         case .full, .primaryIntervals, .orderedIntervals: expressions = []
         }
@@ -269,21 +269,19 @@ internal enum AccessInventory {
         }
         for index in table.indexes.filter({ $0.kind == 2 }).sorted(by: { $0.name < $1.name }) {
             guard let tree = snapshot.gistTrees[index.name] else { continue }
-            var partial: ResolvedExpression?
+            let definition: OrderedIndexPlan
             do {
                 try CatalogEnvironment.checkIndex(index, table: table, image: snapshot.catalog, environment: settings.environment,
                     borrowedTypes: snapshot.borrowedTypes, rowTypes: store.tree.types)
-                if index.predicate != nil {
-                    var ordinary = index; ordinary.kind = 0
-                    partial = try OrderedIndexPlan.resolve(table: table, index: ordinary, snapshot: snapshot,
-                        settings: settings, context: context, orderedKeys: false).predicate
-                }
+                var ordinary = index; ordinary.kind = 0
+                definition = try OrderedIndexPlan.resolve(table: table, index: ordinary, snapshot: snapshot,
+                    settings: settings, context: context, orderedKeys: false)
             } catch { continue }
             // A partial GiST index serves a read only when the WHERE implies its
             // predicate (gist.md §5.1); an INL sibling also passes the join rule.
             guard let plan = GistScanPlan.resolve(index: index, tree: tree, predicate: predicate,
-                    types: store.tree.types, allowOuter: allowOuter, subqueryOperands: subqueryOperands,
-                    partial: partial, implied: { required in
+                    keys: definition.keys, allowOuter: allowOuter, subqueryOperands: subqueryOperands,
+                    partial: definition.predicate, implied: { required in
                         PredicateImplication.implies(predicate.map { [$0] } ?? [], predicate: required, parameter: {
                             PlanningProbe.parameter($0, parameters: settings.planningParameters, probe: settings.planningProbe)
                         })

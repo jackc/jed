@@ -22,6 +22,7 @@ final class IntegrityBoundaryTests: XCTestCase {
     }
     private func environment(inet: Bool = false) throws -> Environment {
         var builder = Environment.builder()
+        try builder.register(HostType.centsFixture)
         try builder.loadUnicodeData(fixture("unicode", ext: "jucd"))
         try builder.loadTimeZoneData(fixture("tzdata", ext: "jtz"))
         if inet { try JedInetExtension.register(&builder) }

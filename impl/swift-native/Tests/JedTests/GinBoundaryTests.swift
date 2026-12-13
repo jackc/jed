@@ -165,14 +165,17 @@ final class GinBoundaryTests: XCTestCase {
 
     func testFrozenGINIndexPagesRebuildExactlyIncludingEncryption() throws {
         let names = ["gin_array_table", "gin_decimal_bytea_table", "gin_float_table", "gin_multi_table", "gin_uuid_table",
-                     "gin_text_table", "gin_interval_table", "gin_jsonb_table", "encrypted_index_table"]
+                     "gin_text_table", "gin_interval_table", "gin_jsonb_table", "encrypted_index_table", "host_gin_table"]
         var checked = 0
         for name in names {
             let url = try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: "jed", subdirectory: "Fixtures"))
             let bytes = [UInt8](try Data(contentsOf: url)), store = MemoryBlockStore(), encrypted = name.hasPrefix("encrypted_")
             try store.write(at: 0, bytes: bytes)
             let pager = try Pager.open(store: store, credential: encrypted ? .hostKey([UInt8](repeating: 0x4a, count: 32)) : nil)
-            let catalog = try CatalogTree.read(pager: pager)
+            var builder = Environment.builder()
+            if name == "host_gin_table" { try JedLayoutsExtension.register(&builder) }
+            let environment = builder.build()
+            let catalog = try HostScope.with(environment) { try CatalogTree.read(pager: pager) }
             let image = try CatalogImage.collect(catalog.entries, catalogID: 1), types = try image.resolvedTypes(catalogID: 1)
             for table in image.tables {
                 for definition in table.indexes where definition.kind == 1 {
@@ -197,7 +200,7 @@ final class GinBoundaryTests: XCTestCase {
                     if let root = source.root { try visit(root) }
                     let snapshot = try DomainSnapshot(catalogID: 1, txid: 0, catalog: image, pool: pool,
                         tables: [:], indexes: [:], gistTrees: [:])
-                    let settings = SessionSettings(environment: Environment.builder().build(), options: SessionOptions())
+                    let settings = SessionSettings(environment: environment, options: SessionOptions())
                     let plan = try StoredIndexPlan.resolve(table: table, index: definition, snapshot: snapshot,
                         settings: settings, context: ExpressionContext(meter: CostMeter()))
                     let rebuilt = try plan.build(postings.map {
@@ -219,7 +222,7 @@ final class GinBoundaryTests: XCTestCase {
                 }
             }
         }
-        XCTAssertGreaterThanOrEqual(checked, 9)
+        XCTAssertGreaterThanOrEqual(checked, 10)
     }
 
     func testTermCanonicalizationAndQueryDegeneracies() throws {

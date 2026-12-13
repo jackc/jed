@@ -50,6 +50,7 @@ internal enum BlockingAggregateFinalizer {
             }
             return try finish(inner, call: call, direct: direct, collections: folded, owner: 0, context: context, ordered: false)
         }
+        if call.plan.host != nil { return try state.finish(direct: direct) }
         if !call.plan.withinGroup.isEmpty {
             if AggregateOrderedSet.hypothetical.contains(call.plan.name) {
                 return try hypothetical(call.plan, direct: direct, collections: collections, owner: owner, context: context)

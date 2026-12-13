@@ -20,7 +20,7 @@ internal enum DomainImage {
         if codec.reservedBytes != 0, entropy == nil { throw JedError("58030", "encrypted image requires key entropy") }
         // This checks catalog lengths, references and independent store layouts
         // without sealing or emitting bytes, so metadata refusal is atomic.
-        _ = try DomainCommitPlanner.layout(snapshot, highWater: codec.firstBodyPage, free: [])
+        _ = try DomainCommitPlanner.layout(snapshot, highWater: codec.firstBodyPage, free: [], rewriteGist: true)
         if let keyBlock {
             let bytes = try keyBlock.encode(pageSize: codec.pageSize)
             try sink(StoredPage(index: 2, bytes: bytes)); try sink(StoredPage(index: 3, bytes: bytes))

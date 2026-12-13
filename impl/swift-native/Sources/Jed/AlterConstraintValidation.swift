@@ -21,7 +21,9 @@ internal final class AlterConstraintValidation {
             let check = table.checks[ordinal]
             guard let syntax = check.expression.parsed else { throw JedError("XX003", "stored check expression cannot be parsed") }
             let resolver = try CatalogDDL.resolver(snapshot: snapshot, settings: settings, context: context, table: table)
-            let expression = try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean)))
+            let expression = try StoredExpressionDependencies.bound(check.hosts) {
+                try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean)))
+            }
             table.checks[ordinal].hosts = try StoredExpressionDependencies.hosts([expression], environment: settings.environment)
             checks.append((check.name, expression))
         }

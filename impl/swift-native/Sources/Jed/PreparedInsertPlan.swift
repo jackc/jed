@@ -24,7 +24,7 @@ internal struct PreparedInsertPlan {
             var ordered = definition; ordered.kind = 0
             let plan = OrderedIndexPlan(index: ordered, keys: keys, types: types, predicate: predicate,
                 touched: touched, context: unmetered)
-            return StoredIndexPlan(index: definition, ordered: plan, opclasses: opclasses, ginOpclasses: ginOpclasses)
+            return StoredIndexPlan(index: definition, ordered: plan, opclasses: opclasses, ginOpclasses: ginOpclasses, editMeter: context.meter)
         }
     }
     let signature: PreparedSchemaSignature

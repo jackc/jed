@@ -48,7 +48,9 @@ internal enum ColumnarExecution {
             if call.plan.name == "count_star" { return call.arguments.isEmpty }
             guard call.arguments.count == 1, discardSafe(call.arguments[0], foldedSubqueries: context.eagerSubqueries) else { return false }
             if ["count", "min", "max"].contains(call.plan.name) { return true }
-            guard let type = call.arguments[0].type?.type else { return false }
+            // Engine aliases bind a host integer class to the accumulator's
+            // carrier. Inspect that bound slot just as the fold does.
+            guard let type = call.plan.inputTypes.first?.type else { return false }
             return ["sum", "avg"].contains(call.plan.name) && [.scalar(.i16), .scalar(.i32), .scalar(.i64), .scalar(.decimal), .scalar(.f32), .scalar(.f64)].contains(type)
         }
     }
@@ -103,8 +105,8 @@ internal enum ColumnarExecution {
             case .scalar: return true
             case .membership(_, _, _, _, let operand):
                 // A folded list that is a key's point source keeps the eager
-                // path: the same type, or both of the integer and decimal
-                // family (memory.md §5.4). A NULL-typed side never is one.
+                // path: the same type, either pair of float widths, or both of
+                // the integer/decimal family (memory.md §5.4).
                 guard let column = query.plan.columns.first?.type?.type else { return discardSafe(operand, foldedSubqueries: true) }
                 if let left = operand.type?.type {
                     func numeric(_ type: SQLType) -> Bool {
@@ -112,9 +114,11 @@ internal enum ColumnarExecution {
                         return false
                     }
                     guard left != column, !(numeric(left) && numeric(column)) else { return false }
+                    if case .scalar(let a) = left, case .scalar(let b) = column,
+                       TypeRules.family(a) == "float" && TypeRules.family(b) == "float" { return false }
                 }
                 return discardSafe(operand, foldedSubqueries: true)
-            case .exists: return false
+            case .exists, .array: return false
             }
         default: return false
         }

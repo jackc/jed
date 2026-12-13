@@ -2,13 +2,17 @@
 
 ## Authorized refresh (2026-12-12)
 
-The pinned target is `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8` (v91).
-See [verification](../../impl/swift-native/VERIFICATION.md) for measured coverage.
-The new catalog entries, GiST key descriptors and stored-expression bindings follow
-[format.md](../fileformat/format.md). The experiment retains function, aggregate,
-operator and cast definitions as catalog data. Reopened concrete scalar kernels and
-their operators execute in SQL and integrity scans. The wider SQL routine surface,
-GiST maintenance and costing, and overload resolution remain incomplete.
+The v91 target is `d2ba131fb81233097f52e990f197be703a02fb75`. All 1,061 SQL
+suites passed. See [verification](../../impl/swift-native/VERIFICATION.md)
+for mode-specific eligibility, record counts and independent storage checks.
+
+The [v91 catalog](../fileformat/format.md) stores SQL definitions and exact
+bindings for computed expressions. Statements rebind functions, operators,
+casts and aggregates against the acquired catalog. DDL dependency checks
+include row signatures, overloads and operators used through views. The
+planner prices staged probes in fixed join order and respects LATERAL
+boundaries during predicate pushdown. GiST maintenance uses copy-on-write
+path edits, preserving keys and tree shape during image rewrites.
 
 ### Earlier refresh (2026-12-08)
 

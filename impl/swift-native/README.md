@@ -1,10 +1,11 @@
 # Native Swift experiment
 
 The 2026-12-12 refresh pins the experiment to
-`f923bb69e57540f50d301033f521203c963cc263`, including format **v91**, **1,061 SQL files**,
+`d2ba131fb81233097f52e990f197be703a02fb75`, including format **v91**, **1,061 SQL files**,
 **171 database fixtures**, **33 saved simulation regressions**, 22 generated profiles and
-35 process scenarios. The Swift implementation covers part of this target. See
-[VERIFICATION.md](VERIFICATION.md) for the Linux checks and outstanding gaps, and
+35 process scenarios. All 1,061 suites passed in automatic mode. Explicit memory,
+disk and encrypted runs passed every eligible suite. See
+[VERIFICATION.md](VERIFICATION.md) for Linux results and coverage boundaries, and
 [PROGRESS.md](PROGRESS.md) for implementation history.
 
 [BENCHMARKS.md](BENCHMARKS.md) preserves the older actors' measurements. Those
@@ -35,7 +36,10 @@ mise run swift-native:encrypted
 mise run swift-native:service
 mise run swift-native:check -- --format json example.jed
 mise run swift-native:sim:regress
-mise run swift-native:test --all-sql --filter 'SQLCorpusBoundary|PostbaselineSQL'
+mise run swift-native:test -c release --all-sql --filter SQLCorpusBoundaryTests
+mise run swift-native:test -c release --all-sql --sql-mode memory --no-build
+mise run swift-native:test -c release --all-sql --sql-mode disk --no-build
+mise run swift-native:encrypted -c release --cores swift --no-build
 mise run swift-native:build --configuration release
 mise run swift-native:unicode -- --help
 ```
@@ -45,6 +49,14 @@ include Swift. Generated metadata is pinned to the recorded baseline Git blobs;
 updating supported cores does not refresh this frozen snapshot. Further work
 requires explicit authorization; promotion and production delivery remain
 separate decisions. Apple platforms remain unverified.
+
+Set `JED_SWIFT_BUILD_PATH` to isolate an opt-in build directory. Set
+`JED_SWIFT_SNAPSHOT=1` to compile a copy of the sources while editing the package.
+With an explicit SQL selection, `swift-native:test --no-build` copies the existing
+XCTest executable and resources into a temporary directory and verifies their
+hashes before and after execution. Rebuild after changing sources or fixtures.
+The `--jobs` option for `swift-native:interop` and `swift-native:service`
+runs independent pairs concurrently and preserves inventory order in reports.
 
 The runnable [embedding examples](Examples/main.swift) import only public `Jed`
 APIs. `mise run swift-native:examples` runs memory, durable-file and cancellation
@@ -56,7 +68,7 @@ transaction, typed row access and explicit cursor cleanup.
 `--all-sql` runs every frozen SQL file through the same session/cursor adapter;
 unhandled directives are reported as failures. The ordinary host test run retains a
 smaller SQL integration set. Concurrency-format files
-route to the shared schedule adapter. `swift-native:concurrency` executes all seven frozen
+route to the shared schedule adapter. `swift-native:concurrency` executes all eight frozen
 schedules in stepped-sequential mode, checking pinned snapshots, writer handoffs,
 version changes, and reader watermarks; it does not claim threaded race coverage.
 Later shared corrections run separately and do not alter the frozen corpus fingerprint.
@@ -72,12 +84,11 @@ performance from the debug correctness run.
 files; `--temp` selects forced TEMP spilling with memory main and real native
 scratch. `swift-native:query-memory` compares every sequential record's exact
 peak and committed-main storage across Swift/Rust/Go/TS in memory, disk and
-disk-spill modes. Filters are diagnostic subsets; see
-[current verification](VERIFICATION.md) for the refreshed 245,756-measurement
-comparison; [resource acceptance evidence](Tools/RESOURCE_ACCEPTANCE.md) preserves
-the original baseline investigation.
+disk-spill modes. Filters and narrower core lists give diagnostic subsets.
+See [verification](VERIFICATION.md) for current results. The original
+[resource acceptance evidence](Tools/RESOURCE_ACCEPTANCE.md) is historical.
 
-`swift-native:interop` exercises all 123 frozen images with Swift and each
+`swift-native:interop` exercises all 171 frozen images with Swift and each
 supported core in both writer orders, plus generated plaintext/key/passphrase
 and attachment cases. Corruption and recovery fixtures have explicit probes;
 missing phases fail. See [interchange acceptance](Tools/INTERCHANGE_PLAN.md).

@@ -145,18 +145,30 @@ internal final class SQLParser {
         }
         return negative ? "-" + raw : raw
     }
-    /// The token count of a `type(p[, s]) '…'` typed literal at the cursor
-    /// (a word, `(`, one or two integers, `)`, a string), or nil (grammar.md §36).
+    /// Type modifiers are integer literals or identifiers. The target type
+    /// decides whether it accepts names (host-types.md §2.5).
+    func typeModifiers(_ type: inout SQLTypeSyntax) throws {
+        repeat {
+            if case .word(let name, _) = peek().kind {
+                type.namedModifiers.insert(type.modifiers.count)
+                type.modifiers.append(name.description)
+                advance()
+            } else { type.modifiers.append(try integerSpelling()) }
+        } while type.modifiers.count < 2 && eatSymbol(",")
+        try expectSymbol(")")
+    }
     func typmodLiteralLookahead() -> Int? {
-        func integer(_ offset: Int) -> Bool {
-            if case .number(let raw) = peek(offset).kind { return Self.isInteger(raw) }
-            return false
-        }
-        guard isIdentifier(), symbol("(", 1), integer(2) else { return nil }
-        var index = 3
-        if symbol(",", index) {
-            guard integer(index + 1) else { return nil }
-            index += 2
+        guard isIdentifier(), symbol("(", 1) else { return nil }
+        var index = 2
+        for slot in 0..<2 {
+            if case .word = peek(index).kind { index += 1 }
+            else {
+                if symbol("-", index) { index += 1 }
+                guard case .number(let raw) = peek(index).kind, Self.isInteger(raw) else { return nil }
+                index += 1
+            }
+            if slot > 0 || !symbol(",", index) { break }
+            index += 1
         }
         guard symbol(")", index) else { return nil }
         if ["with", "without"].contains(word(index + 1)), word(index + 2) == "time", word(index + 3) == "zone",
@@ -214,9 +226,7 @@ internal final class SQLParser {
         }
         var result = SQLTypeSyntax(name: name, span: span(start))
         if eatSymbol("(") {
-            result.modifiers.append(try integerSpelling(signed: true))
-            if eatSymbol(",") { result.modifiers.append(try integerSpelling(signed: true)) }
-            try expectSymbol(")")
+            try typeModifiers(&result)
         } else if name.utf8 == Array("interval".utf8) {
             try intervalQualifier(&result)
         }
@@ -234,7 +244,7 @@ internal final class SQLParser {
         while eatSymbol("[") {
             if standard || !symbol("]") {
                 let raw = try integerSpelling(signed: false)
-                guard let size = try? TypeRules.unsignedLiteral(raw), size <= UInt64(Int32.max) else {
+                guard let size = try? SQLLexer.unsignedLiteral(raw), size <= UInt64(Int32.max) else {
                     throw syntax("invalid array size")
                 }
             }

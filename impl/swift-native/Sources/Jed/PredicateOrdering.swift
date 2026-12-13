@@ -14,6 +14,7 @@ internal enum PredicateOrdering {
             switch item.node {
             case .constant, .column, .outerColumn, .parameter, .convert, .dateInput, .currentDate, .currentTimestamp:
                 own = 0
+            case .call(let function) where function.hostID != nil: own = function.cost
             case .inList(let items): own = Int64(items.count - 1)
             case .quantified(_, _, _, let array, _):
                 if case .array(let value) = known.known(array) { own = saturatingAdd(own, Int64(value.elements.count)) }

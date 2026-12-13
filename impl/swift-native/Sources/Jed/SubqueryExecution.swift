@@ -57,14 +57,13 @@ internal final class SubqueryExecution {
     /// caller's (statement) meter — for a site that then evaluates them with
     /// an unmetered scratch meter (an ordered-set direct argument).
     func foldReached(_ expressions: [ResolvedExpression], context: ExpressionContext) throws {
-        guard context.eagerSubqueries else { return }
         try fold(expressions, context: context)
     }
     private func fold(_ expressions: [ResolvedExpression], context: ExpressionContext) throws {
         var pending = Array(expressions.reversed())
         while let expression = pending.popLast() {
             if case .subquery(let query) = expression.node {
-                if !query.correlated, folded[ObjectIdentifier(query)] == nil {
+                if !query.repeated(in: context), folded[ObjectIdentifier(query)] == nil {
                     let result = try execute(query, context: context)
                     if case .scalar = query.kind, result.rows.count > 1 { throw JedError("21000", "more than one row returned by a subquery used as an expression") }
                     folded[ObjectIdentifier(query)] = result
@@ -97,11 +96,29 @@ internal final class SubqueryExecution {
         let execution = SelectExecution(plan: plan, context: current)
         defer { execution.close() }
         var rows: [[SQLValue]] = [], bytes: Int64 = 0
+        // ARRAY(query) owns the same inner-row reservations as any other
+        // subquery. Assemble the final value as rows arrive, so no second
+        // full copy of the projected rows is retained alongside the array.
+        var elements: [SQLValue] = [], dimensions: [Int]?, lower: [Int32] = [], count = 0
         do {
             while let row = try execution.next() {
                 let charge = MemorySizes.row(row)
                 try current.meter.reserveQuery(charge)
-                bytes = saturatingAdd(bytes, charge); rows.append(row)
+                bytes = saturatingAdd(bytes, charge)
+                if case .array = query.kind {
+                    count += 1
+                    if case .array = plan.columns[0].type?.type {
+                        let slice = try SQLArray.stack(row[0], dimensions: &dimensions, lowerBounds: &lower)
+                        elements.append(contentsOf: slice.elements)
+                    } else { elements.append(row[0]) }
+                } else { rows.append(row) }
+            }
+            if case .array = query.kind {
+                let array: SQLArray
+                if let dimensions {
+                    array = try SQLArray(dimensions: [count] + dimensions, lowerBounds: [1] + lower, elements: elements)
+                } else { array = try SQLArray(elements: elements) }
+                rows = [[.array(array)]]
             }
         } catch { context.meter.resources.query.release(bytes); throw error }
         if query.correlated || runtime { context.meter.charge(current.meter.accrued) }
@@ -110,8 +127,7 @@ internal final class SubqueryExecution {
 
     func evaluate(_ query: ResolvedSubquery, context: ExpressionContext) throws -> SQLValue {
         let result: Result
-        let runtime = query.correlated || (!context.eagerSubqueries
-            && folded[ObjectIdentifier(query)] == nil)
+        let runtime = query.repeated(in: context)
         if runtime {
             context.meter.charge(1); try context.meter.step()
             result = try execute(query, context: context, runtime: true)
@@ -128,6 +144,7 @@ internal final class SubqueryExecution {
             guard result.rows.count <= 1 else { throw JedError("21000", "more than one row returned by a subquery used as an expression") }
             guard let row = result.rows.first else { return .null }
             return query.rowArity == nil ? row[0] : .composite(row)
+        case .array: return result.rows[0][0]
         case .exists: return .boolean(!result.rows.isEmpty)
         case .membership(let operation, let all, let negated, let membership, let operand):
             let rows = result.rows

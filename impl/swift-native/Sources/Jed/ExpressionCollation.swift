@@ -98,7 +98,7 @@ internal enum ExpressionCollation {
         case .nullif(let a, let b, _): return try combine([a, b], storage: storage)
         case .subscriptValue(let array, _): return try combine([array], storage: storage)
         case .call(let function):
-            let carries = GeneratedSpec.functions.contains { row in
+            let carries = function.hostID != nil || GeneratedSpec.functions.contains { row in
                 row.kind == "function" && row.name == function.name && ["text", "anyarray", "anycompatiblearray", "text[]"].contains(FunctionResolver.text(row.metadata, "result") ?? "")
             }
             return carries ? try combine(function.arguments, storage: storage) : .none

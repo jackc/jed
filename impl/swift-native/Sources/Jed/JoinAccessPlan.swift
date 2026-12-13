@@ -28,26 +28,40 @@ internal struct JoinAccessPlan {
         guard let relation = plan.relation, case .join(let left, let right, let kind, let predicate) = relation.body,
               ["inner", "cross", "left"].contains(kind), left.lateralColumns.isEmpty, right.lateralColumns.isEmpty,
               case .base = left.body, case .base = right.body else { return nil }
+        let safeOn = QueryEstimate.conjuncts(predicate).allSatisfy { GistScanPlan.safe($0) }
+        func allowed(_ candidate: ScanCandidate, nullable: Bool = false) -> Bool {
+            guard let gist = candidate.gist else { return true }
+            if nullable && !gist.index.expressionTypes.isEmpty { return false }
+            return safeOn || !gist.components.contains { $0.opclass.isHost }
+        }
         if kind == "left" {
-            // An outer edge is a fixed authored step: retain the established
-            // ordinary input preference and first admitted INL path. It does
-            // not enter the inner-join cost search or receive its order credit.
+            // A staged probe competes with both ordinary algorithms at
+            // this exact edge. Neither orientation nor order can change.
             func ordinary(_ input: RelationPlan, offset: Int) throws -> ScanCandidate? {
                 let local = QueryEstimate.and(QueryEstimate.conjuncts(plan.completePredicate).compactMap {
                     RelationAccess.local($0, offset: offset, width: input.columns.count, earlier: 0..<0)
                 })
-                return RelationAccess.legacy(try RelationAccess.inventory(input, predicate: local, context: context))
+                // WHERE is evaluated after NULL extension. A nullable-side
+                // access may use a local term only if it rejects that extension.
+                let safe = offset == 0 ? local : QueryEstimate.and(QueryEstimate.conjuncts(local).filter(PredicateImplication.rejectsNull))
+                return RelationAccess.legacy(try RelationAccess.inventory(input, predicate: safe, context: context)
+                    .filter { allowed($0, nullable: offset != 0) })
             }
             guard let outer = try ordinary(left, offset: 0),
                   let ordinaryInner = try ordinary(right, offset: left.columns.count) else { return nil }
             let indexed = try RelationAccess.indexedInventory(right, on: predicate, whereFilter: plan.completePredicate,
                 offset: left.columns.count, earlier: Set(0..<left.columns.count), context: context).first
-            let algorithm: Algorithm
-            if indexed != nil { algorithm = .indexed }
-            else if let keys = hashKeys(predicate, left: left, right: right, swapped: false) { algorithm = .hash(keys) }
-            else { algorithm = .nested }
-            return [JoinAccessPlan(left: left, right: right, kind: kind, predicate: relation.effectiveOn, swapped: false,
-                outerAccess: outer, innerAccess: indexed ?? ordinaryInner, algorithm: algorithm)]
+            func choice(_ inner: ScanCandidate, _ algorithm: Algorithm) -> Self {
+                Self(left: left, right: right, kind: kind, predicate: relation.effectiveOn, swapped: false,
+                    outerAccess: outer, innerAccess: inner, algorithm: algorithm)
+            }
+            let keys = hashKeys(predicate, left: left, right: right, swapped: false,
+                                costed: indexed == nil ? nil : (parameters, context.planningProbe))
+            guard let indexed else { return [choice(ordinaryInner, keys.map(Algorithm.hash) ?? .nested)] }
+            var alternatives = [choice(indexed, .indexed)]
+            if let keys { alternatives.append(choice(ordinaryInner, .hash(keys))) }
+            alternatives.append(choice(ordinaryInner, .nested))
+            return alternatives.sorted { $0.innerAccess.accessRank < $1.innerAccess.accessRank }
         }
         var result: [JoinAccessPlan] = []
         for swapped in [false, true] {
@@ -55,10 +69,10 @@ internal struct JoinAccessPlan {
             let outerOffset = swapped ? left.columns.count : 0, innerOffset = swapped ? 0 : left.columns.count
             let ordinaryOuter = try RelationAccess.inventory(outer, predicate: QueryEstimate.and(QueryEstimate.conjuncts(plan.completePredicate).compactMap {
                 RelationAccess.local($0, offset: outerOffset, width: outer.columns.count, earlier: 0..<0)
-            }), context: context)
+            }), context: context).filter { allowed($0) }
             let ordinaryInner = try RelationAccess.inventory(inner, predicate: QueryEstimate.and(QueryEstimate.conjuncts(plan.completePredicate).compactMap {
                 RelationAccess.local($0, offset: innerOffset, width: inner.columns.count, earlier: 0..<0)
-            }), context: context)
+            }), context: context).filter { allowed($0) }
             let mapped = (QueryEstimate.conjuncts(predicate) + QueryEstimate.conjuncts(plan.completePredicate)).compactMap {
                 RelationAccess.local($0, offset: innerOffset, width: inner.columns.count,
                     earlier: outerOffset..<(outerOffset + outer.columns.count))
@@ -106,10 +120,19 @@ internal struct JoinAccessPlan {
         let b = try RelationAccess.estimate(innerAccess, relation: inner, indexed: indexed, parameters: parameters, context: context)
         let model = JoinCardinality(left: left, right: right, parameters: parameters, collatedKey: context.collatedKey, planningProbe: context.planningProbe)
         let pairs = QueryEstimate.multiply(a.rows, b.rows)
-        let matchedRows = try indexed ? pairs : model.rows(predicate, input: pairs)
+        func matches(_ pairs: Int64, outerRows: Int64, innerRows: Int64) throws -> Int64 {
+            if indexed { return pairs }
+            var rows = try model.rows(predicate, input: pairs)
+            if case .hash(let keys) = algorithm {
+                if JoinCardinality.coversKey(outer, keys.map(\.outer)) { rows = min(rows, innerRows) }
+                if JoinCardinality.coversKey(self.inner, keys.map(\.inner)) { rows = min(rows, outerRows) }
+            }
+            return rows
+        }
+        let matchedRows = try matches(pairs, outerRows: a.rows, innerRows: b.rows)
         let fullRows = kind == "left" ? max(a.rows, matchedRows) : matchedRows
         let logicalPairs = QueryEstimate.multiply(a.logicalRows, b.logicalRows)
-        let matchedLogical = try indexed ? logicalPairs : model.rows(predicate, input: logicalPairs)
+        let matchedLogical = try matches(logicalPairs, outerRows: a.logicalRows, innerRows: b.logicalRows)
         let logical = kind == "left" ? max(a.logicalRows, matchedLogical) : matchedLogical
         var calls = a.rows, rows = fullRows
         if providesOrder(plan), let limit = plan.limit {
@@ -141,9 +164,8 @@ internal struct JoinAccessPlan {
                 build = saturatingAdd(build, right); probe = saturatingAdd(probe, left)
                 framed = saturatingAdd(framed, saturatingAdd(4, min(left, right)))
             }
-            // Frozen outer-join estimates include the LEFT row floor in hash
-            // verification and ON work; runtime still skips ON for NULL extension.
-            let matched = rows
+            // NULL-extended rows do not check a hash entry or evaluate ON.
+            let matched = min(rows, matchedRows)
             cost = saturatingAdd(cost, saturatingAdd(QueryEstimate.multiply(b.rows, build),
                 saturatingAdd(QueryEstimate.multiply(calls, probe), QueryEstimate.multiply(matched, framed))))
             invocations = matched

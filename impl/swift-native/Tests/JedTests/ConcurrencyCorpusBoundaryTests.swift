@@ -7,7 +7,7 @@ final class ConcurrencyCorpusBoundaryTests: XCTestCase {
         let root = try XCTUnwrap(Bundle.module.resourceURL?.appendingPathComponent("Fixtures/Corpus/concurrency"))
         let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "test" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        XCTAssertEqual(files.count, 7, "the frozen baseline has seven complete schedules")
+        XCTAssertEqual(files.count, 8, "the frozen baseline has eight complete schedules")
         var steps = 0, records = 0, assertions = 0, handoffs = 0, completed = 0
         for file in files {
             SQLCorpusTrace.write("Concurrency file begin: \(file.lastPathComponent)")

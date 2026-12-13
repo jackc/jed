@@ -239,6 +239,22 @@ public struct HostAggregate: Sendable {
     public var initial: SQLValue?
     public var final: Final?
     public var orderDependent = false
+    public var strict = true
+    public var keepsInputs = false
+    public var moving: HostMovingAggregate?
+    public var volatility: HostFunction.Volatility = .immutable
+    public var collationFinal: (@Sendable (SQLValue, String) throws -> SQLValue)?
+    internal var pendingInitial: SQLText?
+    internal var finalExtra = false
+    public var directCount: Int?
+    public var orderedFinal: (@Sendable (SQLValue, [SQLValue]) throws -> SQLValue)?
+    internal var inputCollation: SQLText?
+    internal var movingStep: HostAggregate.Step?
+    internal var inverse: HostAggregate.Step?
+    internal var inverseFunction: HostFunction?
+    internal var sliding: Bool { inverse != nil || inverseFunction != nil }
+    internal var polymorphic: Bool { argumentNames.contains(where: HostSignature.dynamic) }
+
     public var cost: Int64 = 1
     public var componentID: String?
     internal var argumentTypes: [SQLType] = []
@@ -261,7 +277,7 @@ public struct HostAggregate: Sendable {
 
     /// One step over one row (every site passes one row, §4.2.3).
     internal func call(_ state: SQLValue, _ values: [SQLValue]) throws -> SQLValue {
-        if let step { return try step(state, values) }
+        if let step = movingStep ?? step { return try step(state, values) }
         guard let laneStep else { throw JedError("22023", "host aggregate has no step") }
         let lanes = try zip(argumentTypes, values).map { type, value -> HostLane in
             guard let form = HostLaneForm(type) else { throw JedError("22023", "host aggregate \(name): a lane step cannot take type \(type.name)") }

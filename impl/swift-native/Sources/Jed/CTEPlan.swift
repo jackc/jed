@@ -16,6 +16,9 @@ internal final class CTEBinding {
     let settings: SessionSettings
     let materialized: Bool?
     var references = 0
+    // Expansion can restore the use count when replacing a reference by
+    // its body. The monotone resolution count still records dependencies.
+    private(set) var uses = 0
     var expansion: CTEReferenceExpansion?
     var expanded = false
     var resolvingSelf = false
@@ -24,9 +27,10 @@ internal final class CTEBinding {
         guard mutationSchema?.noReturning != true else {
             throw JedError("0A000", "WITH query \(name) does not have a RETURNING clause")
         }
+        uses += 1
         if !resolvingSelf { references += 1 }
         var result = CTEReference(binding: self, selfReference: resolvingSelf)
-        if !resolvingSelf, resolver.cteExpansionEnabled, !expanded, let expansion {
+        if !resolvingSelf, resolver.cteExpansionEnabled, let expansion {
             expanded = true
             result.inlinePlan = try expansion.resolve(using: resolver)
         }
@@ -81,7 +85,6 @@ internal final class WithQueryPlan {
     static func resolveBindings(_ clause: SQLWith, snapshot: DomainSnapshot, settings: SessionSettings,
                                 scalar: ScalarCasts.Context, using resolver: ExpressionResolver,
                                 mutationContext: ExpressionContext? = nil, primary: SQLStatement? = nil) throws -> [CTEBinding] {
-        let candidates = CTEReferenceCounts.expansionCandidates(clause, primary: primary)
         var names: Set<SQLText> = [], bindings: [CTEBinding] = []
         for syntax in clause.bindings {
             guard names.insert(syntax.name).inserted else { throw JedError("42712", "WITH query name specified more than once: \(syntax.name)") }
@@ -89,7 +92,9 @@ internal final class WithQueryPlan {
         // A RECURSIVE list is planned (and materialized) in dependency order
         // (recursive-cte.md §3).
         let order = clause.recursive ? try RecursiveCTEPlan.order(clause.bindings) : Array(clause.bindings.indices)
-        for syntax in order.map({ clause.bindings[$0] }) {
+        let ordered = order.map { clause.bindings[$0] }
+        let candidates = CTEReferenceCounts.expansionCandidates(ordered, primary: primary)
+        for syntax in ordered {
             var child = ExpressionResolver(composites: snapshot.types, scalar: scalar)
             child.cteBindings = resolver.cteBindings
             child.cteExpansionEnabled = resolver.cteExpansionEnabled

@@ -51,6 +51,39 @@ import Foundation
                     guard !result.overflow else { throw JedError("22003", "host integer overflow") }
                     return .integer(result.partialValue)
                 }))
+            // The cast and aggregate in operator_table.jed name the type by spelling.
+            try builder.register(HostType.integer(name: "cents", componentID: "jed.test/cents", layoutClass: .int64,
+                input: { guard let n = Int64($0) else { throw JedError("22P02", "invalid cents") }; return n },
+                output: { String($0) }))
+            try builder.register(HostFunction(name: "cent_val", signature: .init(["cents"], result: "i64"),
+                componentID: "jed.test/cent_val", semanticVersion: 1) { _, values in
+                guard case .host(let host) = values[0], let n = host.integer else {
+                    throw JedError("42804", "expected cents")
+                }
+                return .integer(n)
+            })
+            // Generic slots are stored by spelling in hostfunc_generic_index_table.jed.
+            try builder.register(HostFunction(name: "gen_hash", signature: .init(["family:integer"], result: "same_as_input"),
+                componentID: "com.example/gen", semanticVersion: 1) { _, values in
+                guard case .integer(let n) = values[0] else { throw JedError("42804", "expected integer") }
+                let product = n.multipliedReportingOverflow(by: 10)
+                guard !product.overflow else { throw JedError("22003", "host integer overflow") }
+                return .integer(product.partialValue)
+            })
+            try builder.register(HostFunction(name: "gen_first", signature: .init(["anyarray"], result: "anyelement"),
+                componentID: "com.example/gen", semanticVersion: 1) { _, values in
+                guard case .array(let array) = values[0] else { throw JedError("42804", "expected array") }
+                return array.elements.first ?? .null
+            })
+            try builder.register(HostFunction(name: "gen_mix", signature: .init(["family:integer", "i64"], result: "i64"),
+                componentID: "com.example/gen", semanticVersion: 1) { _, values in
+                guard case .integer(let a) = values[0], case .integer(let b) = values[1] else {
+                    throw JedError("42804", "expected integers")
+                }
+                let sum = a.addingReportingOverflow(b)
+                guard !sum.overflow else { throw JedError("22003", "host integer overflow") }
+                return .integer(sum.partialValue)
+            })
             // The example extensions the host-type fixtures need (host-types.md §11).
             try JedInetExtension.register(&builder)
             try JedLayoutsExtension.register(&builder)

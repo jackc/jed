@@ -41,7 +41,7 @@ extension CatalogDDL {
             if kind == 2, resolved.contains(where: { $0.column == column }) { throw JedError("42701", "column \(name) appears twice in exclusion constraint") }
             let type = try table.columns[column].type.resolve(snapshot.types)
             if let name = element.opclass {
-                guard kind == 2, case .host(let host) = type.type, host.gist?.name == name.description else {
+                guard kind == 2, case .host(let host) = type.type, host.gistClass(name) != nil else {
                     throw JedError("42704", "operator class does not exist for this type and access method")
                 }
             }
@@ -51,10 +51,10 @@ extension CatalogDDL {
                 guard element.op == "=" else { throw JedError("42809", "operator \(element.op) is not a commutative member of the btree operator family") }
                 strategy = 1
             } else {
-                if case .host(let reference) = type.type, let opclass = reference.gist {
+                if case .host(let reference) = type.type, let opclass = reference.gistClass(element.opclass) {
                     let key = CatalogExclusion.Element(column: column, strategy: 2, symbol: try SQLText(element.op), operand: reference)
-                    if let op = try key.hostOperator(settings.environment) { operators.append(op) }
-                    opclasses.append(.init(type: reference, name: try SQLText(opclass.name), component: reference.componentID, version: reference.version))
+                    if let op = try key.hostOperator(settings.environment, selected: opclass) { operators.append(op) }
+                    opclasses.append(.init(type: reference, name: try SQLText(opclass.name), component: opclass.componentID ?? reference.componentID, version: opclass.version ?? reference.version))
                     resolved.append(key)
                     continue
                 }
@@ -93,12 +93,12 @@ extension CatalogExclusion.Element {
         if let symbol { return .host(symbol.description) }
         return strategy == 0 ? .overlaps : .equal
     }
-    func hostOperator(_ environment: Environment) throws -> HostOperator? {
+    func hostOperator(_ environment: Environment, selected: HostGistOpclass? = nil) throws -> HostOperator? {
         guard let operand, let symbol = symbol?.description else { return nil }
         try operand.checkAvailable()
         let entry = environment.hosts.operators(symbol).first { $0.left.type == .host(operand) && $0.right.type == .host(operand) }
         guard symbol == "=" || entry != nil else { throw JedError("42883", "exclusion operator does not exist") }
-        guard operand.gist?.operators.contains(where: { $0.symbol == symbol && $0.right == operand.name }) == true,
+        guard (selected ?? operand.gist)?.operators.contains(where: { $0.symbol == symbol && $0.right == operand.name }) == true,
               symbol == "=" || entry?.commutator == symbol else {
             throw JedError("42809", "exclusion operator is not a commutative member of the GiST operator class")
         }
@@ -112,6 +112,10 @@ extension CatalogExclusion.Element {
 extension CatalogTable {
     func exclusionOperators(_ index: SQLText, environment: Environment) throws -> [HostOperator] {
         guard let exclusion = exclusions.first(where: { $0.index == index }) else { return [] }
-        return try exclusion.elements.compactMap { try $0.hostOperator(environment) }
+        var classes = (indexes.first { $0.name == index }?.opclasses ?? []).makeIterator()
+        return try exclusion.elements.compactMap { element in
+            let selected = element.operand?.gistClass(classes.next()?.name)
+            return try element.hostOperator(environment, selected: selected)
+        }
     }
 }

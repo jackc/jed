@@ -127,7 +127,7 @@ extension ExpressionResolver {
             switch syntax.kind {
             case .column: throw JedError("42804", "DEFAULT expression must not contain column references")
             case .parameter: throw JedError("42P02", "there is no parameter in DEFAULT expression")
-            case .scalarQuery, .exists: throw JedError("0A000", "cannot use subquery in DEFAULT expression")
+            case .scalarQuery, .arrayQuery, .exists: throw JedError("0A000", "cannot use subquery in DEFAULT expression")
             case .call(let call):
                 if call.over != nil || call.overName != nil || call.filter != nil || GeneratedSpec.functions.contains(where: { $0.name == call.name.description && $0.kind == "aggregate" }) { throw JedError("42803", "aggregate functions are not allowed in DEFAULT") }
                 for argument in call.arguments { try inspect(argument.value) }
@@ -193,7 +193,23 @@ internal struct ResolvedJSONExpression {
         FunctionResolver.isConstant(context) && (path.map(FunctionResolver.isConstant) ?? true) && passing.allSatisfy { FunctionResolver.isConstant($0.value) }
     }
 
-    func evaluate(context execution: ExpressionContext, chargePathResults: Bool = true) throws -> SQLValue {
+    func evaluate(context execution: ExpressionContext, chargePathResults: Bool = true,
+                  domain: DomainCheckPlan? = nil) throws -> SQLValue {
+        func checked(_ value: SQLValue) throws -> SQLValue {
+            if let domain {
+                if case .boolean(let truth) = value, case .scalar(let scalar) = result.type, scalar.integerWidth != nil {
+                    try domain.apply(.integer(truth ? 1 : 0), context: execution)
+                } else { try domain.apply(value, context: execution) }
+            }
+            return value
+        }
+        func fallback(_ clause: Behavior?, empty: Bool, cause: JedError) throws -> SQLValue {
+            let value = try behavior(clause, empty: empty, error: cause, execution: execution)
+            do { return try checked(value) }
+            catch let error as JedError where error.code == "23502" || error.code == "23514" {
+                throw JedError("42804", "could not coerce SQL/JSON behavior to the declared type").detailed(error.message)
+            }
+        }
         let value = try execution.evaluate(context)
         if name == "json" {
             if value.isNull { return .null }
@@ -235,7 +251,7 @@ internal struct ResolvedJSONExpression {
                 if name == "json_exists" && !program.strict { break }
             }
             if chargePathResults { execution.meter.charge(produced); try execution.meter.guardCost() }
-            if name == "json_exists" { return .boolean(first != nil) }
+            if name == "json_exists" { return try checked(.boolean(first != nil)) }
             if count == 0 { computed = nil }
             else if name == "json_value" {
                 guard count == 1 else { throw JedError("22034", "JSON path expression must return a single item") }
@@ -250,12 +266,12 @@ internal struct ResolvedJSONExpression {
                 let image: SQLValue = result.type == .scalar(.json) ? .json(try SQLJSON.render(node)) : .jsonb(node)
                 computed = wrapped ? try JSONFunctions.chargeGrowth(image, constant: inputsConstant, meter: execution.meter) : image
             }
+            if let computed { return try checked(computed) }
         } catch let error as JedError {
-            guard error.code.hasPrefix("22") else { throw error }
-            return try behavior(onError, empty: false, error: error, execution: execution)
+            guard error.code.hasPrefix("22") || error.code == "23502" || error.code == "23514" else { throw error }
+            return try fallback(onError, empty: false, cause: error)
         }
-        if let computed { return computed }
-        return try behavior(onEmpty, empty: true, error: JedError("22035", "no SQL/JSON item"), execution: execution)
+        return try fallback(onEmpty, empty: true, cause: JedError("22035", "no SQL/JSON item"))
     }
 
     private func behavior(_ behavior: Behavior?, empty: Bool, error: JedError, execution: ExpressionContext) throws -> SQLValue {

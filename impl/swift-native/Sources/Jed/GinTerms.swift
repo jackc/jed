@@ -63,14 +63,44 @@ internal enum GinTerms {
     }
 }
 
+/// Host GIN support routines (host-types.md §7.4). The query routine
+/// receives the operator symbol and its resolved right-hand SQL operand.
+public struct HostGinOpclass: Sendable {
+    public typealias Operator = HostGistOpclass.Operator
+    public enum SearchMode: Sendable { case any, all, everything }
+    public let name: String
+    public let operators: [Operator]
+    public var componentID: SQLText?
+    public var version: UInt32?
+    public let extractValue: @Sendable ([UInt8]) -> [[UInt8]]
+    public let extractQuery: @Sendable (String, SQLValue) -> (terms: [[UInt8]], mode: SearchMode)
+
+    public init(name: String, operators: [Operator],
+                extractValue: @escaping @Sendable ([UInt8]) -> [[UInt8]],
+                extractQuery: @escaping @Sendable (String, SQLValue) -> (terms: [[UInt8]], mode: SearchMode)) {
+        self.name = name; self.operators = operators
+        self.extractValue = extractValue; self.extractQuery = extractQuery
+    }
+}
+
 internal struct GinOpclass: Sendable {
-    /// The array element type; nil for `jsonb_ops`.
+    let type: TypeDescriptor
+    private(set) var host: HostGinOpclass?
+    static func hostTerms(_ terms: [[UInt8]]) -> [[UInt8]] {
+        GinTerms.distinct(terms.map { GinTerms.terminated($0.prefix(GinTerms.maximumContentBytes)) })
+    }
+    static func forStatistics(_ type: TypeDescriptor) -> GinOpclass? {
+        guard let op = try? GinOpclass(type: type), op.host == nil else { return nil }
+        return op
+    }
+    /// The array element type; nil for JSON and host classes.
     let elementType: SQLType?
     /// The element when it is a scalar.
     let element: ScalarType?
-    var isJSON: Bool { elementType == nil }
+    var isJSON: Bool { elementType == nil && host == nil }
 
     init(type: TypeDescriptor) throws {
+        self.type = type
         switch type.type {
         case .scalar(.jsonb): elementType = nil; element = nil
         case .array(let elementType):
@@ -92,6 +122,8 @@ internal struct GinOpclass: Sendable {
             default: throw JedError("0A000", "GIN array element type is not supported")
             }
             self.elementType = elementType
+        case .host(let reference) where reference.gin != nil:
+            host = reference.gin; elementType = nil; element = nil
         case .host(let host) where host.layoutClass == .jsonb:
             throw JedError("0A000", "GIN jsonb_ops over a host class is unsupported")
         default: throw JedError("42704", "type \(type.type.name) has no default GIN operator class")
@@ -162,6 +194,13 @@ internal struct GinOpclass: Sendable {
     }
     func indexTerms(_ value: SQLValue) throws -> [[UInt8]] {
         if value.isNull { return [] }
+        if let host {
+            guard case .host(let hosted) = value else { throw JedError("42804", "GIN host value has wrong type") }
+            let body: [UInt8]
+            if case .bytes(let bytes) = hosted.payload { body = bytes }
+            else { body = try KeyEncoding.encode(value, type: type) }
+            return Self.hostTerms(host.extractValue(body))
+        }
         if isJSON {
             guard case .jsonb(let document) = value else { throw JedError("42804", "GIN value does not match jsonb operator class") }
             return try GinTerms.jsonIndex(document)
@@ -174,7 +213,7 @@ internal struct GinOpclass: Sendable {
     /// array element term behind the category byte 0x00, and the empty item
     /// 0x02 for an array with no element at all. jsonb terms carry no category.
     func postingPrefixes(_ value: SQLValue) throws -> [[UInt8]] {
-        if isJSON { return try indexTerms(value) }
+        if isJSON || host != nil { return try indexTerms(value) }
         if case .array(let array) = value, array.elements.isEmpty { return [GinTerms.emptyItem] }
         return try indexTerms(value).map { [0x00] + $0 }
     }

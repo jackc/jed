@@ -32,7 +32,9 @@ internal enum CatalogDDL {
                 // errors carry no position (error-fields.md §10.2).
                 do { try createType(definition, snapshot: &work, settings: settings) }
                 catch let error as JedError { var unplaced = error; unplaced.position = nil; throw unplaced.at(0) }
-            case .alterType(let definition): try alterType(definition, snapshot: &work, settings: settings)
+            case .alterType(let definition):
+                try alterType(definition, snapshot: &work, settings: settings)
+                try DefinitionDDL.checkTypeChange(statement, before: snapshot, after: &work, settings: settings)
             case .createDomain(let definition):
                 try DomainTypeDDL.create(definition, source: source, snapshot: &work, settings: settings, context: context)
             case .alterDomain(let definition):
@@ -49,10 +51,11 @@ internal enum CatalogDDL {
             case .drop(let definition) where definition.object == "index": try dropIndexes(definition, snapshot: &work, settings: settings)
             case .drop(let definition) where definition.object == "sequence": try dropSequences(definition, snapshot: &work, settings: settings)
             case .drop(let definition) where definition.object == "view": try dropViews(definition, snapshot: &work, settings: settings)
-            case .drop(let definition): try drop(definition, snapshot: &work, settings: settings)
+            case .drop(let definition):
+                try drop(definition, snapshot: &work, settings: settings)
+                try DefinitionDDL.checkTypeChange(statement, before: snapshot, after: &work, settings: settings)
             default: break
             }
-            try DefinitionDDL.checkTypeChange(statement, before: snapshot, after: &work, settings: settings)
             snapshot = work
             return CommandTag(command: command, rowsAffected: 0, cost: meter.accrued)
         } catch let error as JedError { throw error.inDatabase(settings.targetDomain) }
@@ -405,6 +408,11 @@ internal enum CatalogDDL {
         if case .range = target.type { throw JedError("0A000", "range columns support only DEFAULT NULL") }
         let resolved = try AssignmentValues.resolve(expression, to: target, resolver: resolver, assignmentPosition: 0)
         switch target.type {
+        case .host(let host) where host.stableInput:
+            if case .string = literal.kind {
+                return .constant(try AssignmentValues.store(context.evaluate(resolved), expression: resolved, to: target, context: context))
+            }
+            return .expression(try CatalogSQL.expression(expression, source: source))
         case .composite, .enumType, .host: return .expression(try CatalogSQL.expression(expression, source: source))
         default: break
         }

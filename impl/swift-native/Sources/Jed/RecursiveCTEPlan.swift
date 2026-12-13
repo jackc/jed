@@ -206,7 +206,7 @@ internal struct RecursiveCTEPlan {
     static func count(_ expression: SQLExpression, name: SQLText) -> Int {
         let nested: Int
         switch expression.kind {
-        case .scalarQuery(let query), .exists(let query): nested = count(query, name: name)
+        case .scalarQuery(let query), .arrayQuery(let query), .exists(let query): nested = count(query, name: name)
         case .memberQuery(let child, let query, _), .quantifiedQuery(_, let child, _, let query):
             return count(child, name: name) + count(query, name: name)
         default: nested = 0

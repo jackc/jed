@@ -15,8 +15,9 @@ extension SelectPlan {
                 var plan = self; plan.chosenJoin = candidate
                 plan.orderedByScan = candidate.providesOrder(plan); plan.descending = false
                 let source = try candidate.estimate(plan: plan, parameters: parameters, context: context).total
-                let total = try SelectEstimate.estimate(plan: plan, source: source, parameters: parameters, context: context)
-                if winner == nil || total.cost < best { winner = plan; best = total.cost }
+                let cost = try candidate.kind == "left" ? source.cost :
+                    SelectEstimate.estimate(plan: plan, source: source, parameters: parameters, context: context).cost
+                if winner == nil || cost < best { winner = plan; best = cost }
             }
             return winner ?? self
         }
