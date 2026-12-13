@@ -23,6 +23,28 @@ is the permanent blocking-sort top-k lane: one million fixed
 rows, K=100, cross-engine checksum equality, and the scan-dominated timing/memory payoff. This document is the
 canonical record for the `bench/` subsystem.
 
+**Go packed integer extrema (2026-12-13).** `mise run bench:go-minmax` builds the
+default scalar and opt-in SIMD executables, prepares the jed datasets and compares
+the three `full_scan_` queries with the standard checksum and diff reporter. The
+MIN/MAX query reads one million `amount` values from `large.orders`. See
+[layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
+for eligibility. The other two queries exercise the existing record callback.
+
+Median of three runs of each binary's mean milliseconds per query on Linux amd64,
+Core Ultra 9 285K, pinned to CPU 0, Go 1.27.4, `CGO_ENABLED=0`. The original
+binary was built from `f9fef5e5d`. All answer checksums matched.
+
+| Query | Original | Scalar leaf | SIMD leaf (AVX2) |
+|---|---:|---:|---:|
+| `full_scan_minmax` | 28.867 | 1.153 | 0.880 |
+| `full_scan_agg` | 16.621 | 16.750 | 16.922 |
+| `full_scan_agg_filter` | 36.447 | 36.875 | 36.761 |
+
+Reading both extrema together and decoding only the winning values gave most
+of the improvement. SIMD reduced the remaining time by 24%. The first SIMD
+build took 1.651 ms before adding the amd64 AVX cleanup and scalar fallback
+for emulation. The control queries stayed within the 5% noise threshold.
+
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with
 2,000 distinct integer keys and an empty recovery manifest. Each iteration starts

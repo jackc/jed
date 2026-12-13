@@ -318,12 +318,12 @@ func TestCancellationBatchCheckpoints(t *testing.T) {
 	db := memDB()
 	defer db.Close()
 	bg := context.Background()
-	for _, sql := range []string{"CREATE TABLE t (id i32 PRIMARY KEY, v i32)", "INSERT INTO t SELECT i, i % 7 FROM generate_series(1, 20000) AS g(i)"} {
+	for _, sql := range []string{"CREATE TABLE t (id i32 PRIMARY KEY, v i32, wide i32)", "INSERT INTO t SELECT i, i % 7, i * 10000 FROM generate_series(1, 20000) AS g(i)"} {
 		if _, err := db.Exec(bg, sql); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, sql := range []string{"SELECT sum(v), count(*) FROM t", "SELECT v FROM t", "SELECT v, count(*) FROM t GROUP BY v"} {
+	for _, sql := range []string{"SELECT sum(v), count(*) FROM t", "SELECT v FROM t", "SELECT v, count(*) FROM t GROUP BY v", "SELECT min(wide), max(wide) FROM t"} {
 		t.Run(sql, func(t *testing.T) {
 			s := mustSession(db, SessionOptions{})
 			defer s.Close()

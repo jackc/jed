@@ -1,0 +1,32 @@
+# Unfiltered extrema over a dense signed column, with both signs and an odd tail.
+# Each query reads one page. Every aggregate charges every row, including NULLs.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.set_returning, query.select, query.aggregates, types.i32, expr.arithmetic, resource.cost_metering
+
+statement ok
+CREATE TABLE extremes (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO extremes SELECT g, (g - 34) * 50000001 FROM generate_series(1, 67) AS g
+
+# cost: 203
+query II nosort
+SELECT max(v), min(v) FROM extremes
+----
+1650000033
+-1650000033
+
+# cost: 136
+query I nosort
+SELECT min(v) FROM extremes
+----
+-1650000033
+
+statement ok
+INSERT INTO extremes VALUES (68, NULL)
+
+# cost: 206
+query II nosort
+SELECT min(v), max(v) FROM extremes
+----
+-1650000033
+1650000033

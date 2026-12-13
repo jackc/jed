@@ -442,7 +442,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     Rust `uuid_range_scan` and `json_float_render`, Go `decimal_group_by`, `decimal_order_by_limit`,
     `bytea_functions`, `uuid_pk_lookup` and `bool_point_lookup`, and `cold_open_pk*` across cores
     ([benchmarks.md](spec/design/benchmarks.md)).
-  - [ ] Decide how each core will implement SIMD column kernels (§14 item 4).
+  - [ ] Decide how each core will implement SIMD column kernels (§14 item 4). Go has a
+    scalar leaf fold and opt-in standard library SIMD for int32 MIN/MAX (§7.6). Revisit
+    default enablement when Go's API stabilizes.
 
 ---
 

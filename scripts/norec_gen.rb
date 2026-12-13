@@ -229,6 +229,7 @@
 #              as written guard-first. WHERE, a three-conjunct chain with a NULL-bearing guard, an
 #              INNER ON, HAVING, and a guard pushed into a derived body must all match
 #              by-construction rows (and never raise 22012).
+#   leaf_minmax — bare integer extrema agree with expression operands over the same packed leaves.
 #   constant_folding — an expression whose operands are all literals folds to a constant at plan time
 #              (planner.md §3.7); the same expression with every literal bound as a parameter is
 #              evaluated per row. Random arithmetic / CASE / COALESCE / NULL trees compared with a
@@ -423,6 +424,7 @@ CORES = {
 # Scenarios whose optimization runs only on a file-backed database. Their files also run in the disk
 # mode. Grouped folds also run with a tiny work_mem to force every spill-capable structure to spill.
 DISK_SCENARIOS = {
+  "leaf_minmax" => [{}],
   "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }],
   "topk" => [{}],
   "distinct_on_order" => [{}],
@@ -6727,6 +6729,29 @@ def gen_where_pushdown(seed)
   out.join("\n") + "\n"
 end
 
+# A wide spread keeps the first leaves dense. The last rows have a narrow range
+# and include NULLs, exercising fallback within the same scan. Adding zero
+# forces the ordinary expression fold without changing order or NULLs.
+def gen_leaf_minmax(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.aggregates types.i32 expr.arithmetic]
+  out = header(seed, req, "packed integer MIN/MAX")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)")
+  values = Array.new(rng.rand(1600..2000)) { rng.rand(-900_000_000..900_000_000) }
+  values.concat(Array.new(1100) { rng.rand(5).zero? ? nil : rng.rand(-30..30) })
+  values[-1] = seed.even? ? 1_000_000_000 : -1_000_000_000
+  values.each_index.each_slice(400) do |ids|
+    rows = ids.map { |i| "(#{i}, #{values[i] || 'NULL'})" }
+    stmt(out, "INSERT INTO t VALUES #{rows.join(', ')}")
+  end
+  extrema = values.compact.minmax.map(&:to_s)
+  %w[v v+0].each do |arg|
+    q(out, "II", "SELECT min(#{arg}), max(#{arg}) FROM t", extrema)
+  end
+  out.join("\n") + "\n"
+end
+
 # --- scenario: plan-time constant folding ------------------------------------------------------
 # `opt` spells each constant expression with literals, which fold at plan time (planner.md §3.7);
 # `ref` binds every literal as a parameter (`$k::i32`), which is never folded and so is evaluated
@@ -8279,6 +8304,7 @@ SCENARIOS = {
   "paren_lateral" => method(:gen_paren_lateral),
   "right_lateral" => method(:gen_right_lateral),
   "where_pushdown" => method(:gen_where_pushdown),
+  "leaf_minmax" => method(:gen_leaf_minmax),
   "constant_folding" => method(:gen_constant_folding),
   "contradiction" => method(:gen_contradiction),
   "conjunct_order" => method(:gen_conjunct_order),

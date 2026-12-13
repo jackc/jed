@@ -407,12 +407,25 @@ rules:
 | Rust | loops written so the compiler vectorizes them | none; safe code, no dependency; results depend on the compiler |
 | Rust | `core::arch` intrinsics | the core has no `unsafe` today; CLAUDE.md §13 requires a justification |
 | Rust | a SIMD crate | a new dependency; CLAUDE.md §14 clause 2, with confirmation |
-| Go | the standard library's SIMD package, if stable at the time | check its status when the work starts |
+| Go | scalar leaf kernels and an opt-in experiment with the portable standard library `simd` package (below) | pure Go, no dependency |
 | Go | hand-written assembly | not cgo, but outside "pure Go" in spirit; needs a decision |
 | TypeScript | none in JavaScript | typed arrays help the JIT but there are no vector instructions; WebAssembly SIMD is reachable only through the Rust→WASM build ([cores.md §5](cores.md)) |
 
 Because results, cost and errors are fixed by §7.3, cores may differ here freely, and a core with
 no SIMD is fully conforming.
+
+**Go experiment — integer extrema.** Compare the existing per-record walk with a scalar
+leaf fold and the same fold built with Go 1.27's `GOEXPERIMENT=simd` (`goexperiment.simd`).
+The first kernel covers ungrouped, unfiltered MIN and/or MAX of one bare int32-class
+column with class order and no stored-value validation. It reads a packed, plain region
+without NULLs once for both extrema. Unsigned order of the big-endian sign-flipped
+words is value order. Decode only the extrema, then merge through the ordinary accumulators.
+Other leaves in the same walk can use the per-record fold. Split at the existing 256-row
+checkpoints, retaining the same page visits, row and aggregate charges, and cancellation
+prefix. The default build uses the scalar leaf fold. The experiment uses portable
+`simd` for the arithmetic, with `simd/archsimd.ClearAVXUpperBits` on AVX-capable
+amd64 to avoid a transition penalty on return to SSE. Emulated SIMD and short runs
+use the scalar twin. No plan, SQL or format change.
 
 ### 7.7 Verification
 
@@ -1399,9 +1412,9 @@ Taken with the approval of 2026-12-06. Items 2 and 4 are still open.
      the `R` tolerance; `k` and the ordinal rule become pins;
    - use the latitude the `float-sum-order` ledger entry already withholds, and let cores differ
      in the low bits. Gives up the cross-core identity that holds in practice today.
-4. **SIMD routes per core — open** (§7.6): the `unsafe` and dependency questions for Rust, and
-   the assembly question for Go. Each needs explicit confirmation before any code
-   (CLAUDE.md §13, §14).
+4. **SIMD routes per core — partly open** (§7.6). Go uses standard library intrinsics
+   in an opt-in build. Revisit default enablement when the API stabilizes. Rust's
+   `unsafe` and dependency questions remain open (CLAUDE.md §13, §14).
 5. **Which classes a host may claim first — decided.** `varbytes`, `bytes(n)`, `int*`, `bool`.
    `float*`, `decimal` and `interval` follow when a host type needs one. *Revised 2026-12-11 (C1,
    [builtin-registration.md §7](builtin-registration.md) step 6c item 6, sub-step 6d; built in every

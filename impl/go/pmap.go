@@ -1270,6 +1270,15 @@ func (m *pMap) rangeEntriesCounted(b keyBound, src leafSource) ([][]byte, []stor
 // does and returns (rowCount, nodeCount), so the caller charges the identical page_read /
 // storage_row_read. Errors preserve the partial counts for cancellation accounting.
 func (m *pMap) foldScan(b keyBound, src leafSource, visit func(n *pnode, i int) error) (rowCount, nodes int, err error) {
+	return m.foldScanWithLeaf(b, src, nil, visit)
+}
+
+// A leaf fold consumes a prefix of [first, last) and reports how many records it
+// visited. Returning zero declines the leaf. The usual record callback covers
+// any remainder, with the same tree walk and page accounting on either path.
+type leafFold func(n *pnode, first, last int) (int, error)
+
+func (m *pMap) foldScanWithLeaf(b keyBound, src leafSource, leaf leafFold, visit func(n *pnode, i int) error) (rowCount, nodes int, err error) {
 	// The same read-ahead hints as scanRange, so a page client fetches a lane's leaves in batches
 	// (page-service.md §5.3).
 	ahead := &leafReadAhead{window: 1}
@@ -1278,6 +1287,14 @@ func (m *pMap) foldScan(b keyBound, src leafSource, visit func(n *pnode, i int) 
 		nodes++
 		if n.isLeaf() {
 			ef, el := b.entryWindow(n)
+			if leaf != nil && ef < el {
+				count, e := leaf(n, ef, el)
+				rowCount += count
+				if e != nil {
+					return e
+				}
+				ef += count
+			}
 			for i := ef; i < el; i++ {
 				rowCount++
 				if e := visit(n, i); e != nil {

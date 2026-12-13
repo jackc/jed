@@ -647,19 +647,55 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			return a.fold(v, meter)
 		}
-		var werr error
-		rowCount, nodes, werr = store.rows.foldScan(b, store.leafSrc(), func(n *pnode, i int) error {
-			if visited&255 == 0 {
-				if err := meter.Checkpoint(); err != nil {
-					return err
+		checkpoint := func() error {
+			if err := meter.Checkpoint(); err != nil {
+				return err
+			}
+			// Under a ceiling this fold is an attempt (cost.md §6.1): once the cost it has earned
+			// but not yet charged would trip, the caller discards the attempt and its error.
+			pending := costs.StorageRowRead*int64(visited) + costs.PageRead*int64(unitPages) +
+				costs.ValueDecompress*int64(unitSlabs) + costs.AggregateAccumulate*int64(nsurv)*int64(len(plan.aggSpecs))
+			if meter.pendingTrips(pending) {
+				return newError(CostLimitExceeded, "the columnar fold reached the cost limit")
+			}
+			return nil
+		}
+		var leaf leafFold
+		if !grouped && span == nil && !spillable {
+			if col, ok := minMaxColumn(plan.aggSpecs, store.colTypes); ok {
+				leaf = func(n *pnode, first, last int) (int, error) {
+					if n.packed == nil {
+						return 0, nil
+					}
+					r := &n.packed.dirs.regions[col]
+					if r.width != 4 || r.body == nil || !zeroBytes(r.bitmap) {
+						return 0, nil
+					}
+					// Split at the same global checkpoints as the record callback, including
+					// when a previous leaf used the fallback or ended partway through a batch.
+					for i := first; i < last; {
+						if visited&255 == 0 {
+							if err := checkpoint(); err != nil {
+								return i - first, err
+							}
+						}
+						end := min(last, i+256-(visited&255))
+						if err := foldMinMax32(r.body[i*4:end*4], &store.colTypes[col], accs, meter); err != nil {
+							return i - first, err
+						}
+						visited += end - i
+						nsurv += end - i
+						i = end
+					}
+					return last - first, nil
 				}
-				// Under a ceiling this fold is an attempt (cost.md §6.1): once the cost it has earned
-				// but not yet charged would trip, the statement cannot complete, so stop within this
-				// batch. The caller discards the attempt and its error.
-				pending := costs.StorageRowRead*int64(visited) + costs.PageRead*int64(unitPages) +
-					costs.ValueDecompress*int64(unitSlabs) + costs.AggregateAccumulate*int64(nsurv)*int64(len(plan.aggSpecs))
-				if meter.pendingTrips(pending) {
-					return newError(CostLimitExceeded, "the columnar fold reached the cost limit")
+			}
+		}
+		var werr error
+		rowCount, nodes, werr = store.rows.foldScanWithLeaf(b, store.leafSrc(), leaf, func(n *pnode, i int) error {
+			if visited&255 == 0 {
+				if err := checkpoint(); err != nil {
+					return err
 				}
 			}
 			visited++
