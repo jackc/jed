@@ -8,7 +8,7 @@
 # extremes. Also array_cat's compatibility rule compares the inner LOWER BOUNDS as well as the inner
 # lengths (2202E on a mismatch), and the lower-dimensional operand's outer lower bound is irrelevant.
 # Oracle-pinned vs postgres:18. Format: ../../../design/conformance.md.
-# requires: query.select, types.array, types.array_multidim, types.i32, func.array, resource.cost_metering
+# requires: query.select, query.subquery_array, types.array, types.array_multidim, types.i32, func.array, func.array_agg, resource.cost_metering
 
 # --- literal dimension prefixes ---
 
@@ -111,6 +111,20 @@ SELECT array_prepend(0, '[2147483645:2147483646]={1,2}'::i32[])
 
 statement error 22003
 SELECT array_append(array_prepend(0, '[2147483645:2147483646]={1,2}'::i32[]), 9)
+
+# A second prepend would overflow the last subscript. Stacking the first
+# result rechecks the exclusive upper bound, including inner dimensions.
+statement error 54000
+SELECT array_prepend(0, array_prepend(0, '[2147483645:2147483646]={1,2}'::i32[]))
+
+statement error 54000
+SELECT ARRAY[array_prepend(0, '[2147483645:2147483646]={1,2}'::i32[])]
+
+statement error 54000
+SELECT ARRAY(SELECT array_prepend(0, '[2147483645:2147483646]={1,2}'::i32[]))
+
+statement error 54000
+SELECT array_agg(array_prepend(0, '[2147483645:2147483646]={1,2}'::i32[]))
 
 # --- growth: array_cat / array || array ---
 

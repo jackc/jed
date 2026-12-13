@@ -74,6 +74,7 @@ import { overflow } from "./store.ts";
 import { sameStoredType } from "./type_directory.ts";
 import { ALL_SCALAR_TYPES, inRange, type ScalarType } from "./types.ts";
 import type { Value } from "./value.ts";
+import { checkArrayShape } from "./array_shape.ts";
 
 // HostSlotKind is what one declared argument slot of a generic host function admits: "exact" one
 // concrete type (sig, a scalar or host type, when ctype is null, else ctype, an array or range type);
@@ -1235,6 +1236,7 @@ export function checkValueOf(v: Value, t: ResolvedType): Value | null {
   switch (t.kind) {
     case "array": {
       if (v.kind !== "array") return null;
+      checkArrayShape(v.dims, v.lbounds, v.elements.length, "existing");
       let elems: Value[] | null = null;
       for (let i = 0; i < v.elements.length; i++) {
         const el = v.elements[i]!;

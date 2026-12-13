@@ -11,7 +11,7 @@
 
 use crate::date;
 use crate::decimal::Decimal;
-use crate::error::Result as EngineResult;
+use crate::error::{EngineError, Result as EngineResult, SqlState};
 use crate::interval::{self, Interval};
 use crate::json::{self, JsonNode};
 use crate::timestamp;
@@ -397,6 +397,29 @@ pub struct ArrayVal {
 }
 
 impl ArrayVal {
+    /// Build an array from its lengths, lower bounds and flattened row-major values.
+    /// Use three empty vectors for the empty array. Each nonempty dimension has a
+    /// positive length and one lower bound. Mismatched shapes return `2202E` and
+    /// dimension, size or subscript limits return `54000`. The receiving SQL type
+    /// determines how the elements are checked.
+    pub fn try_new(
+        dims: Vec<usize>,
+        lbounds: Vec<i32>,
+        elements: Vec<Value>,
+    ) -> EngineResult<ArrayVal> {
+        check_array_shape(&dims, &lbounds, elements.len(), false)?;
+        Ok(Self {
+            dims,
+            lbounds,
+            elements,
+        })
+    }
+
+    /// Validate a host value, including one returned by SQL's array_prepend.
+    pub(crate) fn check_shape(&self) -> EngineResult<()> {
+        check_array_shape(&self.dims, &self.lbounds, self.elements.len(), true)
+    }
+
     /// The empty array `{}` (`ndim = 0`).
     pub fn empty() -> ArrayVal {
         ArrayVal {
@@ -424,29 +447,77 @@ impl ArrayVal {
     }
 
     /// The per-dimension upper bound `lb + len - 1` for dimension `d`, computed in i64 so an array
-    /// whose bounds were never validated cannot wrap (every value the engine builds satisfies
-    /// [`check_array_bounds`], so the result is always within the i32 domain).
+    /// whose upper bound is the last i32 subscript does not wrap.
     pub fn ubound(&self, d: usize) -> i64 {
         self.lbounds[d] as i64 + self.dims[d] as i64 - 1
     }
 }
 
-/// PostgreSQL's `MaxArraySize` (`MaxAllocSize / sizeof(Datum)` = 134217727): the number quoted by
-/// the "array size exceeds the maximum allowed" message when a declared dimension's length
-/// overflows (spec/design/array.md §7).
-pub const ARRAY_MAX_SIZE: i64 = 134_217_727;
+/// PostgreSQL's MAXDIM and MaxArraySize (spec/design/array.md §4).
+pub(crate) const ARRAY_MAXDIM: usize = 6;
+const ARRAY_MAX_SIZE: usize = 134_217_727;
 
-/// PostgreSQL's `ArrayCheckBounds` (spec/design/array.md §4): every dimension's `lb + len` must fit
-/// in an i32, so an array's last subscript is at most `i32::MAX - 1` and subscript arithmetic can
-/// never overflow. Every value-producing path that can grow a dimension or set a lower bound
-/// (`array_in`, `array_append`/`array_prepend`, `array_cat`) runs it; a violation is `54000`
-/// "array lower bound is too large: <lb>" (PG's message, the offending lower bound).
-pub fn check_array_bounds(dims: &[usize], lbounds: &[i32]) -> EngineResult<()> {
-    for (d, len) in dims.iter().enumerate() {
-        if lbounds[d] as i64 + *len as i64 > i32::MAX as i64 {
-            return Err(crate::error::EngineError::new(
-                crate::error::SqlState::ProgramLimitExceeded,
-                format!("array lower bound is too large: {}", lbounds[d]),
+pub(crate) fn check_array_rank(rank: usize) -> EngineResult<()> {
+    if rank > ARRAY_MAXDIM {
+        return Err(EngineError::new(
+            SqlState::ProgramLimitExceeded,
+            format!(
+                "number of array dimensions ({rank}) exceeds the maximum allowed ({ARRAY_MAXDIM})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_array_size(count: usize) -> EngineResult<()> {
+    if count > ARRAY_MAX_SIZE {
+        return Err(array_size_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn array_size_error() -> EngineError {
+    EngineError::new(
+        SqlState::ProgramLimitExceeded,
+        format!("array size exceeds the maximum allowed ({ARRAY_MAX_SIZE})"),
+    )
+}
+
+/// Shared shape check for new arrays and existing values (array.md §4). PostgreSQL
+/// checks the exclusive upper bound when setting bounds, appending or concatenating.
+/// A prepend readjusts the lower bound afterward, so its last subscript can be i32::MAX.
+pub(crate) fn check_array_shape(
+    dims: &[usize],
+    lbounds: &[i32],
+    count: usize,
+    allow_last_subscript: bool,
+) -> EngineResult<()> {
+    check_array_rank(dims.len())?;
+    if dims.len() != lbounds.len() {
+        return Err(EngineError::new(
+            SqlState::ArraySubscriptError,
+            "array dimensions and lower bounds do not match",
+        ));
+    }
+    let expected = if dims.is_empty() {
+        Some(0)
+    } else {
+        dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d))
+    };
+    if dims.contains(&0) || expected != Some(count) {
+        return Err(EngineError::new(
+            SqlState::ArraySubscriptError,
+            "array dimensions and element count do not match",
+        ));
+    }
+    check_array_size(count)?;
+    // Every length is now at most ARRAY_MAX_SIZE, even for arbitrary host input.
+    let limit = i64::from(i32::MAX) + i64::from(allow_last_subscript);
+    for (&len, &lb) in dims.iter().zip(lbounds) {
+        if i64::from(lb) + len as i64 > limit {
+            return Err(EngineError::new(
+                SqlState::ProgramLimitExceeded,
+                format!("array lower bound is too large: {lb}"),
             ));
         }
     }
@@ -1557,9 +1628,6 @@ pub struct ParsedArray<T> {
     pub elements: Vec<T>,
 }
 
-/// The PostgreSQL maximum array dimensionality (`MAXDIM`).
-const ARRAY_MAXDIM: usize = 6;
-
 /// A malformed array literal: `22P02` `malformed array literal: "{input}"` with PostgreSQL's
 /// `array_in` Detail (spec/design/error-fields.md §9.9.2), or none (`detail` = `None`, jed's
 /// seventh-dimension divergence, §9.7).
@@ -1596,7 +1664,6 @@ pub fn parse_array_literal<T>(
     input: &str,
     convert: &mut dyn FnMut(Option<String>) -> EngineResult<T>,
 ) -> EngineResult<ParsedArray<T>> {
-    use crate::error::{EngineError, SqlState};
     let b = input.as_bytes();
     let mut p = 0usize;
 
@@ -1644,7 +1711,7 @@ pub fn parse_array_literal<T>(
         }
         p += 1;
         // PG ReadArrayDimensions, in its order: an inverted bound, an upper bound of exactly
-        // i32::MAX (disallowed so `lb + len` stays computable — `check_array_bounds`), then a
+        // i32::MAX (disallowed so `lb + len` stays computable — `check_array_shape`), then a
         // dimension length that overflows an i32.
         if ub < lb {
             return Err(EngineError::new(
@@ -1660,10 +1727,7 @@ pub fn parse_array_literal<T>(
         }
         let len = ub as i64 - lb as i64 + 1;
         if len > i32::MAX as i64 {
-            return Err(EngineError::new(
-                SqlState::ProgramLimitExceeded,
-                format!("array size exceeds the maximum allowed ({ARRAY_MAX_SIZE})"),
-            ));
+            return Err(array_size_error());
         }
         dim[ndim] = len;
         lbound[ndim] = lb;
@@ -1794,6 +1858,7 @@ pub fn parse_array_literal<T>(
     }
     let dims: Vec<usize> = dim[..ndim].iter().map(|&d| d as usize).collect();
     let lbounds: Vec<i32> = lbound[..ndim].to_vec();
+    check_array_shape(&dims, &lbounds, elements.len(), false)?;
     Ok(ParsedArray {
         dims,
         lbounds,

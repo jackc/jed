@@ -1246,6 +1246,9 @@ func checkValueOf(v Value, t resolvedType) (out Value, changed, ok bool, err err
 			return v, false, false, nil
 		}
 		a := v.arrayVal()
+		if err := checkArrayShape(a.Dims, a.Lbounds, len(a.Elements), arrayExistingUpper); err != nil {
+			return v, false, false, err
+		}
 		var elems []Value
 		for i, el := range a.Elements {
 			c, ch, ok, err := checkValueOf(el, *t.elem)

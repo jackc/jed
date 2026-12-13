@@ -1248,7 +1248,8 @@ func bindParamsWithLabels(supplied []Value, types []colType, labels []string, iz
 	return bound, nil
 }
 
-// checkHostParam checks a supplied text parameter as PostgreSQL checks a text-format parameter's
+// checkHostParam checks array shapes and text throughout a supplied value.
+// Text is checked as PostgreSQL checks a text-format parameter's
 // encoding: a text value with an invalid UTF-8 sequence or a NUL byte is 22021 (types.md §11), so no
 // such value is ever compared, stored, or rendered. The ergonomic binder (toValue) checks a Go string
 // the same way; this covers a Value a host builds itself.
@@ -1258,7 +1259,11 @@ func checkHostParam(v Value) error {
 		_, err := decodeUTF8Text(v.str())
 		return err
 	case ValArray:
-		for _, element := range v.arrayVal().Elements {
+		a := v.arrayVal()
+		if err := checkArrayShape(a.Dims, a.Lbounds, len(a.Elements), arrayExistingUpper); err != nil {
+			return err
+		}
+		for _, element := range a.Elements {
 			if err := checkHostParam(element); err != nil {
 				return err
 			}

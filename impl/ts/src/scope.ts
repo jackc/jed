@@ -130,6 +130,7 @@ import { cteBodyAsQuery, cteBodyIsDataModifying, forEachGroupExpr } from "./ast.
 import { outputColumnLocation, rangeElemCoerce, requireSetopEquality } from "./eval_ops.ts";
 import { type SetopConvert, unifySetopArms } from "./host_unify.ts";
 import type { Value } from "./value.ts";
+import { checkArrayShape } from "./array_shape.ts";
 import { bpcharTrim, copyParamValue, render, renderFloatPg } from "./value.ts";
 import {
   coerceForStore,
@@ -2255,7 +2256,7 @@ export function bindParams(
   // §2.2), so what is stored shares nothing with the caller's.
   // A json, jsonb or jsonpath value (at any depth) is read through its type's input (api.md §5).
   return types.map((ty, i) => {
-    checkHostParamText(supplied[i]!);
+    checkHostParam(supplied[i]!);
     const v = readHostJsonParam(copyParamValue(supplied[i]!), iz);
     return ty.kind === "scalar" && ty.host === undefined
       ? storeValue(v, ty.scalar, null, null, null, false, labels[i]!, iz)
@@ -2263,21 +2264,22 @@ export function bindParams(
   });
 }
 
-function checkHostParamText(v: Value): void {
+function checkHostParam(v: Value): void {
   switch (v.kind) {
     case "text":
     case "bpchar":
       checkTextEncoding(v.text);
       break;
     case "array":
-      for (const element of v.elements) checkHostParamText(element);
+      checkArrayShape(v.dims, v.lbounds, v.elements.length, "existing");
+      for (const element of v.elements) checkHostParam(element);
       break;
     case "composite":
-      for (const field of v.fields) checkHostParamText(field);
+      for (const field of v.fields) checkHostParam(field);
       break;
     case "range":
-      if (v.lower !== null) checkHostParamText(v.lower);
-      if (v.upper !== null) checkHostParamText(v.upper);
+      if (v.lower !== null) checkHostParam(v.lower);
+      if (v.upper !== null) checkHostParam(v.upper);
       break;
   }
 }

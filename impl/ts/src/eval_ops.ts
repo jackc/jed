@@ -14,13 +14,19 @@ import type {
   RangeSetOpName,
   ResolvedType,
 } from "./executor.ts";
-import type { Value } from "./value.ts";
+import type { ArrayShape, Value } from "./value.ts";
+import {
+  ARRAY_MAX_SIZE,
+  arraySizeError,
+  checkArrayRank,
+  checkArrayShape,
+  sameArrayShape,
+} from "./array_shape.ts";
 import {
   arrayNdim,
   arrayUbound,
   arrayValue,
   boolValue,
-  checkArrayBounds,
   decimalValue,
   emptyArray,
   float64Value,
@@ -565,7 +571,8 @@ export function arrayExtend(arr: Value, elem: Value, atEnd: boolean): Value {
   }
   const lbounds = [...arr.lbounds];
   const dims = [n + 1];
-  if (atEnd) checkArrayBounds(dims, lbounds);
+  if (!atEnd && lb + n > 2147483647) throw arraySizeError();
+  checkArrayShape(dims, lbounds, arr.elements.length + 1, atEnd ? "new" : "existing");
   const elements = atEnd ? [...arr.elements, elem] : [elem, ...arr.elements];
   return { kind: "array", dims, lbounds, elements };
 }
@@ -589,7 +596,6 @@ export function arrayCatValues(a: Value, b: Value): Value {
     engineError("array_subscript_error", "cannot concatenate incompatible arrays");
   const eqInts = (x: number[], y: number[]): boolean =>
     x.length === y.length && x.every((v, i) => v === y[i]);
-  const elements = [...a.elements, ...b.elements];
   const na = a.dims.length;
   const nb = b.dims.length;
   let dims: number[];
@@ -618,7 +624,26 @@ export function arrayCatValues(a: Value, b: Value): Value {
   } else {
     throw mismatch();
   }
-  checkArrayBounds(dims, lbounds);
+  checkArrayShape(dims, lbounds, a.elements.length + b.elements.length, "new");
+  return { kind: "array", dims, lbounds, elements: [...a.elements, ...b.elements] };
+}
+
+// ARRAY[...], ARRAY(query) and array_agg have matched nonempty inputs.
+// Check the new shape before flattening, preserving the inner lower bounds.
+export function stackArrays(arrays: ArrayShape[]): Value {
+  const first = arrays[0]!;
+  checkArrayRank(first.dims.length + 1);
+  if (first.elements.length > ARRAY_MAX_SIZE / arrays.length) throw arraySizeError();
+  const dims = [arrays.length, ...first.dims];
+  const lbounds = [1, ...first.lbounds];
+  const count = arrays.length * first.elements.length;
+  checkArrayShape(dims, lbounds, count, "new");
+  const elements = new Array<Value>(count);
+  let i = 0;
+  // A subarray may exceed the runtime's maximum argument count.
+  for (const a of arrays) {
+    for (const element of a.elements) elements[i++] = element;
+  }
   return { kind: "array", dims, lbounds, elements };
 }
 
@@ -628,27 +653,17 @@ export function arrayCatValues(a: Value, b: Value): Value {
 // empty array (PG: ARRAY['{}'::int[]] → {}).
 export function buildNestedArray(subs: Value[]): Value {
   const mismatch = "multidimensional arrays must have array expressions with matching dimensions";
-  const arrs = subs.map((sv) => {
-    if (sv.kind === "array") return sv;
-    if (sv.kind === "null") throw arraySubscriptErr(mismatch);
-    throw typeError("internal: nested array constructor over a non-array");
-  });
-  const eqNum = (a: number[], b: number[]): boolean =>
-    a.length === b.length && a.every((x, i) => x === b[i]);
-  const dims0 = arrs[0]!.dims;
-  const lbounds0 = arrs[0]!.lbounds;
-  for (const a of arrs.slice(1)) {
-    if (!eqNum(a.dims, dims0) || !eqNum(a.lbounds, lbounds0)) throw arraySubscriptErr(mismatch);
+  let first: ArrayShape | undefined;
+  for (const sub of subs) {
+    if (sub.kind === "null") throw arraySubscriptErr(mismatch);
+    if (sub.kind !== "array")
+      throw typeError("internal: nested array constructor over a non-array");
+    if (first === undefined) first = sub;
+    else if (!sameArrayShape(first, sub)) throw arraySubscriptErr(mismatch);
   }
-  if (dims0.length === 0) return emptyArray(); // all sub-arrays empty → empty array
-  const elements: Value[] = [];
-  for (const a of arrs) elements.push(...a.elements);
-  return {
-    kind: "array",
-    dims: [arrs.length, ...dims0],
-    lbounds: [1, ...lbounds0],
-    elements,
-  };
+  return first === undefined || first.dims.length === 0
+    ? emptyArray()
+    : stackArrays(subs as ArrayShape[]);
 }
 
 // evalSubscript evaluates an array subscript `base[..][..]` (spec/design/array.md §6). A NULL array

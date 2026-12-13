@@ -74,6 +74,80 @@ fn want_code(r: jed::Result<EnvironmentBuilder>, code: &str) -> EngineError {
 }
 
 #[test]
+fn checked_array_shape() {
+    let empty = ArrayVal::try_new(vec![], vec![], vec![]).unwrap();
+    assert_eq!(empty, ArrayVal::empty());
+    let a = ArrayVal::try_new(vec![1, 2], vec![-1, 0], vec![Value::Int(7), Value::Null]).unwrap();
+    assert_eq!(Value::Array(a).render(), "[-1:-1][0:1]={{7,NULL}}");
+    let six = ArrayVal::try_new(vec![1; 6], vec![i32::MIN; 6], vec![Value::Null]).unwrap();
+    assert_eq!(six.ndim(), 6);
+    assert!(ArrayVal::try_new(vec![1], vec![i32::MAX - 1], vec![Value::Null]).is_ok());
+
+    for (dims, lbs, n, code) in [
+        (vec![1; 7], vec![], 1, "54000"),
+        (vec![1], vec![], 1, "2202E"),
+        (vec![], vec![0], 0, "2202E"),
+        (vec![], vec![], 1, "2202E"),
+        (vec![0], vec![1], 0, "2202E"),
+        (vec![2, 2], vec![1, 1], 3, "2202E"),
+        (vec![1], vec![1], 2, "2202E"),
+        (vec![usize::MAX, usize::MAX], vec![0, 0], 1, "2202E"),
+        (vec![1], vec![i32::MAX], 1, "54000"),
+    ] {
+        let e = ArrayVal::try_new(dims, lbs, vec![Value::Null; n]).unwrap_err();
+        assert_eq!(e.code(), code, "{}", e.message);
+    }
+    // Exercise the count limit without allocating a huge input.
+    assert!(jed::value::check_array_size(134_217_727).is_ok());
+    assert_eq!(
+        jed::value::check_array_size(134_217_728)
+            .unwrap_err()
+            .code(),
+        "54000"
+    );
+}
+
+#[test]
+fn raw_array_shape_checked_at_host_boundaries() {
+    let malformed = ArrayVal {
+        dims: vec![2],
+        lbounds: vec![1],
+        elements: vec![Value::Int(7)],
+    };
+    let bad = malformed.clone();
+    let mut db = db_ext(register(vec![
+        HostFunction::new(
+            "malformed",
+            vec!["i32"],
+            "i32[]",
+            Box::new(move |_, _| Ok(Value::Array(bad.clone()))),
+        ),
+        HostFunction::new("echo_array", vec!["i32[]"], "i32[]", identity()),
+    ]));
+    let e = err_of_p(&mut db, "SELECT $1::i32[]", &[Value::Array(malformed)]);
+    assert_eq!(e.code(), "2202E");
+    assert_eq!(err_of(&mut db, "SELECT malformed(1)").code(), "2202E");
+
+    // A SQL prepend can reach the last i32 subscript. An existing value of
+    // that shape must still cross both boundaries without modification.
+    let mut last = ArrayVal {
+        dims: vec![2],
+        lbounds: vec![i32::MAX - 1],
+        elements: vec![Value::Int(1), Value::Int(2)],
+    };
+    let sql = "SELECT echo_array($1::i32[])";
+    assert_eq!(
+        one_val_p(&mut db, sql, &[Value::Array(last.clone())]),
+        "[2147483646:2147483647]={1,2}"
+    );
+    last.lbounds[0] = i32::MAX;
+    assert_eq!(
+        err_of_p(&mut db, sql, &[Value::Array(last)]).code(),
+        "54000"
+    );
+}
+
+#[test]
 fn host_array_operator_registration() {
     // Two array signatures occupy distinct overloads, even though their scalar
     // placeholders are identical. Array dimensions do not change the type.

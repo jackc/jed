@@ -1628,23 +1628,50 @@ fn register_wordset(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     b = b.register_operator(
         HostOperator::new("|?", "wordset_any_rev", "text[]", "wordset").commutator("?|"),
     )?;
+    let tokens = move |v: &Value| {
+        words(v)
+            .into_iter()
+            .map(|w| Value::Text(String::from_utf8(w).expect("wordset text")))
+    };
     b = b.register_function(
         HostFunction::new(
             "wordset_words",
             vec!["wordset"],
             "text[]",
             Box::new(move |_ctx, args| {
-                let tokens = words(&args[0])
-                    .into_iter()
-                    .map(|w| Value::Text(String::from_utf8(w).expect("wordset text")))
-                    .collect();
-                Ok(Value::Array(crate::ArrayVal::one_dim(tokens)))
+                Ok(Value::Array(crate::ArrayVal::one_dim(
+                    tokens(&args[0]).collect(),
+                )))
             }),
         )
         .volatility(Volatility::Immutable)
         .component_id(component_of("wordset_words", &["wordset"])),
     )?;
     b = b.register_operator(HostOperator::prefix("%%", "wordset_words", "wordset"))?;
+    b = b.register_function(
+        HostFunction::new(
+            "wordset_matrix",
+            vec!["wordset"],
+            "text[]",
+            Box::new(move |_ctx, args| {
+                let mut words = tokens(&args[0]).peekable();
+                let n = words.len();
+                let mut elements = Vec::with_capacity(2 * n);
+                while let Some(word) = words.next() {
+                    elements.push(word);
+                    elements.push(words.peek().cloned().unwrap_or(Value::Null));
+                }
+                let (dims, lbs) = if n == 0 {
+                    (vec![], vec![])
+                } else {
+                    (vec![n, 2], vec![0, -1])
+                };
+                Ok(Value::Array(crate::ArrayVal::try_new(dims, lbs, elements)?))
+            }),
+        )
+        .volatility(Volatility::Immutable)
+        .component_id(component_of("wordset_matrix", &["wordset"])),
+    )?;
     b.register_gin_opclass(
         "wordset",
         crate::HostGinOpclass {

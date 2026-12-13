@@ -2,6 +2,7 @@ import { runSync, type Steps } from "./execution.ts";
 import { float32FromText } from "./float_input.ts";
 import { decodeUtf8Text } from "./utf8_text.ts";
 import { evalSubscriptSteps } from "./eval_ops.ts";
+import { checkArraySize } from "./array_shape.ts";
 import type {
   EvalEnv,
   FloatConv,
@@ -828,6 +829,7 @@ function evalArrayNode(e: Of<"array">, row: Row, env: EvalEnv, m: Meter): EvalRe
   // An ARRAY[...] constructor — one operator_eval. A `nested` constructor stacks its sub-arrays
   // into one higher dimension (spec/design/array.md §4); otherwise a flat 1-D array.
   m.charge(COSTS.operatorEval);
+  checkArraySize(e.elements.length);
   return evalCallOperands(e, e.elements, row, env, m, applyArray);
 }
 

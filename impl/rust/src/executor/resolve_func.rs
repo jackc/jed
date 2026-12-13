@@ -3035,9 +3035,8 @@ pub(crate) fn bind_params_with_labels(
     }
     let mut bound = Vec::with_capacity(types.len());
     for (i, (v, ty)) in supplied.iter().zip(types).enumerate() {
-        // A host text value is checked as PostgreSQL checks a text-format parameter's encoding: a
-        // NUL byte is 22021 (types.md §11), so no such value is ever compared, stored, or rendered.
-        check_host_param_text(v)?;
+        // Check raw array shapes and text encoding before converting any contained values.
+        check_host_param(v)?;
         // A json, jsonb or jsonpath value (at any depth) is read through its type's input, as a
         // string literal assigned to the type is (api.md §5).
         let v = read_host_json_param(v.clone(), iz.casing())?;
@@ -3054,25 +3053,26 @@ pub(crate) fn bind_params_with_labels(
     Ok(bound)
 }
 
-fn check_host_param_text(v: &Value) -> Result<()> {
+fn check_host_param(v: &Value) -> Result<()> {
     match v {
         Value::Text(s) | Value::Bpchar(s) => crate::lexer::check_text_encoding(s)?,
         Value::Array(a) => {
+            a.check_shape()?;
             for element in &a.elements {
-                check_host_param_text(element)?;
+                check_host_param(element)?;
             }
         }
         Value::Composite(fields) => {
             for field in fields {
-                check_host_param_text(field)?;
+                check_host_param(field)?;
             }
         }
         Value::Range(r) => {
             if let Some(lower) = &r.lower {
-                check_host_param_text(lower)?;
+                check_host_param(lower)?;
             }
             if let Some(upper) = &r.upper {
-                check_host_param_text(upper)?;
+                check_host_param(upper)?;
             }
         }
         _ => {}

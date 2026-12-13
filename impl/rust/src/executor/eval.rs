@@ -89,6 +89,7 @@ impl RExpr {
                 widen_float,
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
+                crate::value::check_array_size(elems.len())?;
                 let mut vals = Vec::with_capacity(elems.len());
                 for e in elems {
                     // A decimal[] constructor widens its integer elements (scale 0), as COALESCE.
@@ -99,11 +100,7 @@ impl RExpr {
                         v => v,
                     });
                 }
-                let out = if *nested {
-                    build_nested_array(vals)?
-                } else {
-                    Value::Array(ArrayVal::one_dim(vals))
-                };
+                let out = build_array_constructor(*nested, vals)?;
                 // A growth kernel (cost.md §8.1), free when every element is constant.
                 if !elems.iter().all(rexpr_is_constant) {
                     charge_output(m, &out)?;

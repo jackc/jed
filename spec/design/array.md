@@ -166,6 +166,27 @@ The on-disk shape (full byte layout in [../fileformat/format.md](../fileformat/f
 
 ## 4. Value codec — the compact body
 
+**Shape validation.** A checked host constructor ([api.md §5](api.md)) and
+the SQL builders use the same shape rules. Check the number of dimensions
+first (at most six, `54000`). Each dimension needs one lower bound and a
+positive integer length. The product must equal the flat row-major element
+count, including NULL elements. The sole empty shape has zero dimensions,
+zero lower bounds and zero elements. A mismatch is `2202E`. Check the product
+without overflow or allocation based on unverified lengths. At most
+134217727 elements are allowed (`54000`). Lower bounds are signed 32-bit
+integers and a newly specified lower bound plus its length must fit in i32
+(`54000`). Reject fractional or non-finite shape components with `2202E`.
+
+When stacking arrays, check the new rank, size and bounds before flattening. Preserve
+the inner bounds and the operation's own rules for NULL, empty and
+mismatched inputs. A raw array parameter or host result must have a valid
+shape too. Existing values can include the last i32 subscript produced by
+`array_prepend` ([array-functions.md §3.2](array-functions.md)). Preserve
+that subscript on round-trip. Stacking creates a new shape, so it checks
+the exclusive upper bound on every dimension, including inner ones (§7).
+Shape validation needs only the dimension metadata and element count.
+Element type checking stays with the receiving parameter or result type.
+
 The design target is **compact**: an array of fixed-width elements pays **zero per-element
 overhead** (no length prefix, no per-element presence tag, no inline element-type tag). This falls
 out of reusing composite's "split the per-type codec into `tag-byte + body`, recurse on the body"
@@ -177,9 +198,7 @@ bodies are self-delimiting by width.
 An array **value body** (after the shared `0x00` present / `0x01` whole-value-NULL presence tag) is:
 
 ```
-ndim   u8        dimension count; 0 = empty array; ≤ 6 (PostgreSQL MAXDIM) — but see §12 (the
-                 limit is enforced on the '{…}' LITERAL path only; the ARRAY[…] constructor is
-                 not yet bounded — a known follow-on)
+ndim   u8        dimension count; 0 = empty array; ≤ 6 (PostgreSQL MAXDIM)
 flags  u8        bit 0 = HAS_NULLS; bits 1–7 reserved, must be 0
 per dimension d in [0, ndim):
    len_d  u32 BE    element count along dimension d (≥ 1)
@@ -546,9 +565,10 @@ corpus lands.
 | Malformed array text literal (`array_in`), incl. non-rectangular `'{{…},{…}}'` / declared-dims mismatch | `22P02` invalid_text_representation |
 | Bad element value inside a literal | that element's own parse error (e.g. `22P02`) |
 | Non-rectangular multidim construction `ARRAY[…]` (mismatched sub-array dims, incl. a NULL sub-array); a `'[l:u]'` literal bound with `u < l` | `2202E` array_subscript_error |
+| Constructing a seventh dimension or exceeding the element count or bounds limits (§4) | `54000` program_limit_exceeded |
 | Malformed string / out-of-range element on the runtime `text → T[]` cast (§7) | `22P02` / `22003` (per row) |
 | Element-wise `array → array` cast (§7) between element types with no cast between them; a non-array source cast to an array | `42846` cannot_coerce |
-| A **composite-element** array `PRIMARY KEY`/index/`UNIQUE`/FK (a key-encodable-*scalar*-element array — `float` included — IS a valid key, §8; the array key admits only scalar elements, so array-of-composite stays deferred even though the bare `composite` container is keyable, encoding.md §2.15); nested array (array-of-array); a composite-element `array → array` cast (the composite cast surface stays deferred, §7); a bind parameter into an array type (`$1::T[]`, §4) | `0A000` feature_not_supported |
+| A **composite-element** array `PRIMARY KEY`/index/`UNIQUE`/FK (a key-encodable-*scalar*-element array — `float` included — IS a valid key, §8; the array key admits only scalar elements, so array-of-composite stays deferred even though the bare `composite` container is keyable, encoding.md §2.15); nested array (array-of-array); a composite-element `array → array` cast (the composite cast surface stays deferred, §7) | `0A000` feature_not_supported |
 | An element outside the array's typmod (§13): `numeric(p,s)` overflow / `varchar(n)` too long on assignment | `22003` / `22001` |
 | An invalid element typmod (`numeric(0)[]`, `varchar(0)[]`, scale > precision) | `22023` invalid_parameter_value |
 | A typmod on an array whose element type takes none (`i32(5)[]`, a composite or enum element) | `0A000` feature_not_supported |
@@ -660,18 +680,12 @@ bump** (an array PK is an existing array column marked as a key). With this, **e
 has landed**; the remaining arms (nested array-of-array, GIN as a *key*, point-lookup pushdown for a
 container key) are out-of-scope / shared deferrals, not array-specific.
 
-**Known gap — the `MAXDIM = 6` bound is enforced only on the literal path.** A `'{{…}}'` **text
-literal** nested beyond 6 dimensions is rejected by `array_in` (`22P02`; pinned in
-`conformance/suites/types/array_multidim.test`, ledgered against PostgreSQL's `54000`). The parser
-rejects the 7th nested brace as soon as it reads it, so even a 200 000-deep literal never recurses
-past seven levels ([json.md §6.4](json.md)). But the
-**`ARRAY[…]` constructor does NOT yet bound dimensionality** — a 7-D constructor currently *builds
-and stores* a 7-D value, in violation of the `ndim ≤ 6` invariant declared in §4. PostgreSQL
-rejects a >6-D constructor with `54000` (`program_limit_exceeded`). Bounding the constructor (and
-any other value-producing path: `array_cat` stacking, `array_append`/`array_prepend`) to `MAXDIM`
-is an open follow-on; until it lands, the on-disk codec's `ndim u8` field can hold `7`+, so a
-malicious or careless query can persist an over-dimension value. (Surfaced 2026-06-18 during the
-conformance test-gap remediation; the literal edge is the only one currently pinned.)
+**Six dimensions.** `ARRAY[…]`, `ARRAY(query)` and `array_agg` reject a
+seventh dimension with `54000`, so constructing a value from valid inputs
+cannot exceed the rank permitted by §4. The text parser rejects the seventh
+nested brace immediately with `22P02` ([json.md §6.4](json.md)). That
+existing difference from PostgreSQL's `54000` is ledgered and pinned in
+`types/array_multidim.test` alongside the constructor cases.
 
 ## 13. Element typmods — `numeric(p,s)[]`, `varchar(n)[]`, `timestamp(p)[]`, `interval(p)[]`
 

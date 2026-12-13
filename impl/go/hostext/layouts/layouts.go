@@ -1552,6 +1552,24 @@ func registerWordset(b *jed.EnvironmentBuilder) error {
 	if err := b.RegisterOperator(jed.NewHostPrefixOperator("%%", "wordset_words", "wordset")); err != nil {
 		return err
 	}
+	matrix := jed.NewHostFunction("wordset_matrix", sig, "text[]", func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+		words := wordsOf(args[0].HostBody())
+		if len(words) == 0 {
+			return (jed.ArrayVal{}).Value()
+		}
+		a := jed.ArrayVal{Dims: []int{len(words), 2}, Lbounds: []int32{0, -1}, Elements: make([]jed.Value, 2*len(words))}
+		for i, w := range words {
+			a.Elements[2*i] = jed.TextValue(string(w))
+			if i > 0 {
+				a.Elements[2*i-1] = a.Elements[2*i]
+			}
+		}
+		a.Elements[len(a.Elements)-1] = jed.NullValue()
+		return a.Value()
+	}).WithVolatility(jed.VolatilityImmutable).WithComponentID(componentOf("wordset_matrix", sig))
+	if err := b.RegisterFunction(matrix); err != nil {
+		return err
+	}
 	return b.RegisterGinOpclass("wordset", &jed.HostGinOpclass{
 		Name: "wordset_ops",
 		Operators: []jed.HostGistOperator{

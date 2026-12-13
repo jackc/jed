@@ -10,6 +10,14 @@ import type { Steps } from "./execution.ts";
 // three-valued domain, ordered false < true.
 
 import type { Cap } from "./cap.ts";
+import {
+  ARRAY_MAXDIM,
+  ARRAY_MAX_SIZE,
+  arraySizeError,
+  checkArrayShape,
+  checkBounds,
+  sameArrayShape,
+} from "./array_shape.ts";
 import type { ColType } from "./catalog.ts";
 import { Decimal, floatShortestExact } from "./decimal.ts";
 import { type Interval, intervalCmp, renderInterval } from "./interval.ts";
@@ -555,8 +563,15 @@ export function compositeValue(fields: Value[]): Value {
 // arrayValue builds a 1-D array value with the default lower bound 1 (spec/design/array.md §2); an
 // empty list is the empty array (ndim 0).
 export function arrayValue(elements: Value[]): Value {
-  if (elements.length === 0) return { kind: "array", dims: [], lbounds: [], elements: [] };
+  if (elements.length === 0) return emptyArray();
   return { kind: "array", dims: [elements.length], lbounds: [1], elements };
+}
+
+// Build a checked array over flat row-major elements (api.md §5). All three
+// input arrays are shared with the value and must be treated as immutable.
+export function arrayValueWithShape(dims: number[], lbounds: number[], elements: Value[]): Value {
+  checkArrayShape(dims, lbounds, elements.length, "new");
+  return { kind: "array", dims, lbounds, elements };
 }
 
 // emptyArray is the empty array `{}` (ndim 0).
@@ -585,28 +600,16 @@ export function arrayNdim(a: { dims: number[] }): number {
   return a.dims.length;
 }
 
-// arrayUbound is the upper bound of dimension d (lb + len - 1). JS numbers do not wrap, and every
-// value the engine builds satisfies checkArrayBounds, so the result is always within the i32 domain.
+// arrayUbound is the inclusive i32 upper bound of dimension d (lb + len - 1).
 export function arrayUbound(a: { dims: number[]; lbounds: number[] }, d: number): number {
   return a.lbounds[d] + a.dims[d] - 1;
 }
 
-// ARRAY_MAX_SIZE is PostgreSQL's MaxArraySize (MaxAllocSize / sizeof(Datum) = 134217727): the number
-// quoted by the "array size exceeds the maximum allowed" message when a declared dimension's length
-// overflows (spec/design/array.md §7).
-export const ARRAY_MAX_SIZE = 134217727;
+export { ARRAY_MAX_SIZE };
 
-// checkArrayBounds is PostgreSQL's ArrayCheckBounds (spec/design/array.md §4): every dimension's
-// `lb + len` must fit in an i32, so an array's last subscript is at most i32::MAX − 1 and subscript
-// arithmetic can never overflow. Every value-producing path that can grow a dimension or set a lower
-// bound (array_in, array_append/array_prepend, array_cat) runs it; a violation is 54000 "array lower
-// bound is too large: <lb>" (PG's message, the offending lower bound).
+// PostgreSQL's ArrayCheckBounds for a new shape (spec/design/array.md §4).
 export function checkArrayBounds(dims: number[], lbounds: number[]): void {
-  for (let d = 0; d < dims.length; d++) {
-    if (lbounds[d]! + dims[d]! > 2147483647) {
-      throw engineError("program_limit_exceeded", `array lower bound is too large: ${lbounds[d]}`);
-    }
-  }
+  checkBounds(dims, lbounds, "new");
 }
 
 // compareBytea compares two byte strings by UNSIGNED byte order (Uint8Array elements are
@@ -1050,10 +1053,6 @@ export interface ParsedArray<V> {
   elements: V[];
 }
 
-// ARRAY_MAXDIM is PostgreSQL's MAXDIM — the most dimensions an array literal may have
-// (spec/design/array.md §7).
-const ARRAY_MAXDIM = 6;
-
 // malformedArray is the 22P02 `malformed array literal: "{input}"` error with PostgreSQL's Detail
 // naming where the scan stopped (spec/design/error-fields.md §9.9.2); undefined leaves no Detail
 // (jed's seventh-dimension case).
@@ -1123,10 +1122,7 @@ export function parseArrayLiteral<V>(
       throw engineError("program_limit_exceeded", "array upper bound is too large: 2147483647");
     }
     if (ub - lb + 1 > 2147483647) {
-      throw engineError(
-        "program_limit_exceeded",
-        `array size exceeds the maximum allowed (${ARRAY_MAX_SIZE})`,
-      );
+      throw arraySizeError();
     }
     lbounds.push(lb);
     dims.push(ub - lb + 1);
@@ -1212,6 +1208,7 @@ export function parseArrayLiteral<V>(
   const outDims = dimLen.slice(0, ndim);
   const outLbounds: number[] = [];
   for (let d = 0; d < ndim; d++) outLbounds.push(d < lbounds.length ? lbounds[d]! : 1);
+  checkArrayShape(outDims, outLbounds, elements.length, "new");
   return { dims: outDims, lbounds: outLbounds, elements };
 }
 
@@ -1596,15 +1593,11 @@ export function eq3(a: Value, b: Value): ThreeValued {
 // ArrayShape is the structural view of an array value (its shape + flattened elements).
 export type ArrayShape = { dims: number[]; lbounds: number[]; elements: Value[] };
 
-function numArrEqual(a: number[], b: number[]): boolean {
-  return a.length === b.length && a.every((x, i) => x === b[i]);
-}
-
 // arrayEqual is PG array_eq (spec/design/array.md §5): same dimensionality AND lower bounds AND
 // every element pair equal, where two NULL elements are mutually equal (NOT 3VL). So [2:4]={1,2,3}
 // and {1,2,3} are not equal. Always definite.
 function arrayEqual(a: ArrayShape, b: ArrayShape): boolean {
-  if (!numArrEqual(a.dims, b.dims) || !numArrEqual(a.lbounds, b.lbounds)) return false;
+  if (!sameArrayShape(a, b)) return false;
   for (let i = 0; i < a.elements.length; i++) {
     // btree NULL semantics: an element pair is equal iff its total order is 0 — NULL elements are
     // comparable and mutually equal, and a composite element recurses through the composite total

@@ -228,7 +228,8 @@ handles `NULL` itself (PG; oracle-pinned). This is the surface's one genuinely n
   it before readjusting the lower bound back to the input's — but, as in PG, no `ArrayCheckBounds`
   runs after that readjustment, so a prepend may legitimately produce an upper bound of exactly
   `2147483647` (`array_prepend(0, '[2147483645:2147483646]={1,2}')` → `[2147483645:2147483647]=
-  {0,1,2}`, oracle-pinned); an `array_append` to such a value is then `22003`.
+  {0,1,2}`, oracle-pinned). Appending to that result raises `22003`. Prepending
+  again would move the last subscript outside i32 and raises `54000`.
 - `array_cat(a, b)`: identity-aware concatenation. `NULL`/empty acts as the identity (`a` NULL →
   `b`; `b` NULL → `a`; **both NULL → `NULL`**; `a` empty → `b`; `b` empty → `a`). Otherwise it
   concatenates along the **outer** dimension, matching PG `array_cat`'s three cases on

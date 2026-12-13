@@ -59,6 +59,15 @@ Rust 0.377 → 0.200 and TypeScript 0.910 → 0.686. Both runs used the same
 build with three warmups and eleven samples. The driver checks matching
 answers and identical database images across cores after mutations.
 
+Use `JED_GIST_WORKLOAD=bench/corpus/array_shape.toml` with the same file
+driver to measure array construction. The query stacks two copies of a
+two-by-two matrix in each of 2,000 rows and sums one element. The driver
+also verifies a stored matrix with a zero lower bound after an update.
+On 2026-12-13, median reopen and query times in milliseconds before
+(`36b340875`) and after consolidating shape validation were Go 1.317 → 1.244,
+Rust 1.106 → 1.011 and TypeScript 3.309 → 3.307. Both runs used seven warmups
+and 21 samples, with the same answers and matching files across cores.
+
 Set `JED_GIST_WORKLOAD=bench/corpus/gist_cast_probe.toml` to measure resolution
 of fourteen nested casts to i64 in the projection of a one-row lookup with
 the `layouts` extension loaded. Reopening forces a fresh plan. On 2026-12-12,

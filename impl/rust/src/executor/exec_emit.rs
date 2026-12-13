@@ -564,7 +564,8 @@ impl Engine {
         // empty input.
         let fast = !plan.where_contradiction();
         if fast && let Some(nearest) = &plan.phys.nearest {
-            return self.exec_gist_nearest(plan, nearest, &env, meter);
+            // Keep GiST search scratch off the recursive SELECT stack (nested WITH).
+            return outline(|| self.exec_gist_nearest(plan, nearest, &env, meter));
         }
         // A set-returning host call alone in FROM streams (host_srf.rs): its kernel is pulled only as
         // far as the WHERE, OFFSET and LIMIT need.

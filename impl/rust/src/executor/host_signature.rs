@@ -1648,6 +1648,7 @@ pub(crate) fn check_value_of(v: Value, t: &ResolvedType) -> Result<Option<Value>
             let Value::Array(a) = v else {
                 return Ok(None);
             };
+            a.check_shape()?;
             let mut elements = Vec::with_capacity(a.elements.len());
             for el in a.elements {
                 match check_value_of(el, et)? {

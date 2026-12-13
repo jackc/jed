@@ -1227,7 +1227,7 @@ impl Engine {
                 while let Some(mut row) = values.next()? {
                     elems.push(row.remove(0));
                 }
-                Ok(super::aggregate::finalize_array_agg(nested, elems))
+                super::aggregate::finalize_array_agg(nested, elems)
             }
             Acc::JsonAgg {
                 compact,

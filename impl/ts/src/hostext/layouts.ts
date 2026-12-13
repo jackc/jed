@@ -46,6 +46,7 @@ import { type FixedLane, type HostLaneKernel, HostLaneError, type VarLane } from
 import { hostBoolValue, hostIntValue, hostValue } from "../host_type.ts";
 import {
   arrayValue,
+  arrayValueWithShape,
   boolValue,
   byteaValue,
   float32Value,
@@ -2042,6 +2043,19 @@ function registerWordset(b: EnvironmentBuilder): void {
     componentId: componentOf("wordset_words", ["wordset"]),
   });
   b.registerOperator({ symbol: "%%", function: "wordset_words", right: "wordset", prefix: true });
+  b.registerFunction({
+    name: "wordset_matrix",
+    argTypes: ["wordset"],
+    result: "text[]",
+    kernel: (_ctx, args) => {
+      const words = wordsOf(hostBody(args[0]!)).map((w) => textValue(textOutput(w)));
+      if (words.length === 0) return arrayValueWithShape([], [], []);
+      const elements = words.flatMap((word, i) => [word, words[i + 1] ?? nullValue()]);
+      return arrayValueWithShape([words.length, 2], [0, -1], elements);
+    },
+    volatility: "immutable",
+    componentId: componentOf("wordset_matrix", ["wordset"]),
+  });
   b.registerGinOpclass("wordset", {
     name: "wordset_ops",
     operators: [

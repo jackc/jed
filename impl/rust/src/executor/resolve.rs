@@ -102,7 +102,7 @@ pub(crate) fn resolve_builtin_binary(
 /// Resolve an arithmetic operator `+ - * / %`. Its own never-inlined frame, with no locals: it is on
 /// the recursive path of an operator chain (spec/design/cost.md §7.1), so the common shape — no
 /// jsonb `-` peek, no `+` string literal — resolves in [`resolve_arith_plain`]'s small frame and only
-/// the others in [`resolve_arith_peeked`]'s larger one.
+/// the others in their own frames.
 #[inline(never)]
 fn resolve_arith(
     scope: &Scope,
@@ -118,8 +118,11 @@ fn resolve_arith(
         return Err(ambiguous_operator(binary_op_symbol(op), true));
     }
     let is_str = |e: &Expr| matches!(e, Expr::Literal(Literal::Text(_), _));
-    if matches!(op, BinaryOp::Sub) || (matches!(op, BinaryOp::Add) && is_str(lhs) != is_str(rhs)) {
-        return resolve_arith_peeked(scope, op, lhs, rhs, agg, params);
+    if matches!(op, BinaryOp::Sub) {
+        return resolve_subtraction(scope, lhs, rhs, agg, params);
+    }
+    if matches!(op, BinaryOp::Add) && is_str(lhs) != is_str(rhs) {
+        return resolve_literal_add(scope, lhs, rhs, agg, params);
     }
     resolve_arith_plain(scope, op, lhs, rhs, agg, params)
 }
@@ -138,90 +141,73 @@ fn resolve_arith_plain(
     arith_node(op, pair, params)
 }
 
-/// [`resolve_arith`] for jsonb `-` and a `+` string literal, which peek an operand first.
+/// Resolve the left side of a subtraction chain in a small frame (cost.md §7.1).
+/// Its type decides whether this is jsonb deletion or arithmetic. Reuse the
+/// resolved operand so a long chain visits each non-literal only once.
 #[inline(never)]
-fn resolve_arith_peeked(
+fn resolve_subtraction(
     scope: &Scope,
-    op: BinaryOp,
     lhs: &Expr,
     rhs: &Expr,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
-    // jsonb `-` is the delete operator (json-sql-functions.md §1, J6), NOT arithmetic — its
-    // right operand is a key/index/keys, never an arithmetic value. Peek the LHS type; a
-    // jsonb LHS with `-` routes to the delete resolver. (Only `-` has a jsonb meaning; `+ *
-    // / %` over a jsonb operand fall through and 42804 in the numeric path.)
-    //
-    // A non-adaptable LHS resolves with no hint either way, so the peek's resolution is the
-    // operand pair's: resolving it a second time would double the work at every level of a
-    // `a - b - c …` chain (cost.md §7). An adaptable LHS (a literal / `$N`) is a leaf.
-    let mut peeked = None;
-    if matches!(op, BinaryOp::Sub) {
-        let (rl, lt) = resolve(scope, lhs, None, agg, params)?;
+    let (rl, lt) = resolve(scope, lhs, None, agg, params)?;
+    outline(|| {
         if lt.is_jsonb() {
             let r = resolve_jsonb_delete(scope, false, lhs, rhs, rl, agg, params);
-            // Chosen by the operand type alone, at no coercion cost: the cost a nested operator
-            // left while the right operand resolved is not this operator's (resolve_binary).
+            // Selected by type alone, regardless of the right operand's cost.
             params.operator_cost = 0;
             return r;
         }
-        if !is_adaptable_operand(lhs) {
-            peeked = Some((rl, lt));
-        }
+        let pair = if is_adaptable_operand(lhs) {
+            resolve_operator_operands(scope, lhs, rhs, agg, params)?
+        } else {
+            resolve_operator_operands_with_lhs(scope, (rl, lt), rhs, agg, params)?
+        };
+        arith_node(BinaryOp::Sub, pair, params)
+    })
+}
+
+/// A timestamp or time plus a string literal reads that literal as an interval.
+/// Resolve the other operand first and reuse it for ordinary arithmetic.
+#[inline(never)]
+fn resolve_literal_add(
+    scope: &Scope,
+    lhs: &Expr,
+    rhs: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let lit_is_lhs = matches!(lhs, Expr::Literal(Literal::Text(_), _));
+    let (lit, other) = if lit_is_lhs { (lhs, rhs) } else { (rhs, lhs) };
+    if is_adaptable_operand(other) {
+        return resolve_arith_plain(scope, BinaryOp::Add, lhs, rhs, agg, params);
     }
-    // `timestamp[tz] + 'lit'` and `'lit' + timestamp[tz]` (types.md §6): the only `+` over a
-    // timestamp takes an interval, so the string literal adapts to INTERVAL, as PostgreSQL
-    // resolves the unknown literal (`-` keeps the sibling's type: `ts - '2023-01-01'` is a
-    // timestamp difference). The non-literal side resolves first, once: a non-timestamp LHS is
-    // reused as the pair's peeked LHS; a non-timestamp RHS is paired with the literal here.
-    let mut pre = None;
-    let is_str = |e: &Expr| matches!(e, Expr::Literal(Literal::Text(_), _));
-    if matches!(op, BinaryOp::Add) && is_str(lhs) != is_str(rhs) {
-        let lit_is_lhs = is_str(lhs);
-        let (lit, other) = if lit_is_lhs { (lhs, rhs) } else { (rhs, lhs) };
-        if !is_adaptable_operand(other) {
-            let (ro, ot) = resolve(scope, other, None, agg, params)?;
-            if ot.is_timestamptz() || ot.is_timestamp() || ot.is_time() {
-                let (rlit, lit_t) = super::resolve_func::resolve_under(
-                    scope,
-                    lit,
-                    &ResolvedType::interval(),
-                    agg,
-                    params,
-                )?;
-                pre = Some(if lit_is_lhs {
-                    (rlit, lit_t, ro, ot)
-                } else {
-                    (ro, ot, rlit, lit_t)
-                });
-            } else if !lit_is_lhs {
-                peeked = Some((ro, ot));
-            } else if let ResolvedType::Host(h) = &ot
-                && h.inline_scalarless().is_some()
-                && h.select_literal
-            {
-                // A string-native built-in with no scalar member (interval) reads the literal by its
-                // input, as its scalar's context did (builtin-registration.md §3.6 item 5).
-                let (rlit, lit_t) =
-                    super::resolve_func::resolve_under(scope, lit, &ot, agg, params)?;
-                pre = Some((rlit, lit_t, ro, ot));
-            } else {
-                let (rlit, lit_t) = resolve(scope, lit, ctx_of(&ot), agg, params)?;
-                pre = Some((rlit, lit_t, ro, ot));
-            }
+    let (ro, ot) = resolve(scope, other, None, agg, params)?;
+    let pair = if ot.is_timestamptz() || ot.is_timestamp() || ot.is_time() {
+        let (rlit, lit_t) =
+            super::resolve_func::resolve_under(scope, lit, &ResolvedType::interval(), agg, params)?;
+        if lit_is_lhs {
+            (rlit, lit_t, ro, ot)
+        } else {
+            (ro, ot, rlit, lit_t)
         }
-    }
-    // Arithmetic is overloaded across integer and decimal. Resolve the operand pair (a numeric
-    // literal keeps PostgreSQL's type, resolve_operator_operands), then pick the family: both
-    // integer → the integer pair's registration; at least one decimal → decimal arithmetic (the
-    // integer operand widens at eval); a text/boolean operand has no operator, 42883.
-    let (rl, lt, rr, rt) = match (pre, peeked) {
-        (Some(p), _) => p,
-        (None, Some(l)) => resolve_operator_operands_with_lhs(scope, l, rhs, agg, params)?,
-        (None, None) => resolve_operator_operands(scope, lhs, rhs, agg, params)?,
+    } else if !lit_is_lhs {
+        resolve_operator_operands_with_lhs(scope, (ro, ot), rhs, agg, params)?
+    } else {
+        // A string-native built-in without a scalar member reads the literal by its input.
+        let (rlit, lit_t) = if let ResolvedType::Host(h) = &ot
+            && h.inline_scalarless().is_some()
+            && h.select_literal
+        {
+            super::resolve_func::resolve_under(scope, lit, &ot, agg, params)?
+        } else {
+            resolve(scope, lit, ctx_of(&ot), agg, params)?
+        };
+        (rlit, lit_t, ro, ot)
     };
-    arith_node(op, (rl, lt, rr, rt), params)
+    arith_node(BinaryOp::Add, pair, params)
 }
 
 /// The arithmetic node over a resolved operand pair, in its own frame, off the recursive path
@@ -2990,45 +2976,53 @@ pub(crate) fn array_subscript_err(detail: &str) -> EngineError {
     EngineError::new(SqlState::ArraySubscriptError, detail.to_string())
 }
 
-/// Stack the evaluated elements of a **nested** `ARRAY[…]` constructor into a value of one higher
-/// dimension (spec/design/array.md §4). The resolver guarantees every item resolved to an array; a
-/// NULL sub-array or a sub-array of differing shape is a `2202E` ("multidimensional arrays must
-/// have array expressions with matching dimensions"). Stacking empty sub-arrays yields the empty
-/// array (PG: `ARRAY['{}'::int[]]` → `{}`).
-pub(crate) fn build_nested_array(subs: Vec<Value>) -> Result<Value> {
+/// A nested `ARRAY[…]` constructor requires non-NULL arrays of matching shapes.
+/// An empty sub-array is legal only when all the others are empty, too.
+pub(crate) fn build_array_constructor(nested: bool, elems: Vec<Value>) -> Result<Value> {
     const MISMATCH: &str =
         "multidimensional arrays must have array expressions with matching dimensions";
-    let mut arrs = Vec::with_capacity(subs.len());
-    for s in subs {
-        match s {
-            Value::Array(a) => arrs.push(a),
-            Value::Null => return Err(array_subscript_err(MISMATCH)),
-            other => unreachable!("nested array constructor over a non-array: {other:?}"),
-        }
-    }
-    let dims0 = arrs[0].dims.clone();
-    let lbounds0 = arrs[0].lbounds.clone();
-    for a in &arrs[1..] {
-        if a.dims != dims0 || a.lbounds != lbounds0 {
+    if nested {
+        let Some(Value::Array(first)) = elems.first() else {
             return Err(array_subscript_err(MISMATCH));
+        };
+        for v in &elems[1..] {
+            if !matches!(v, Value::Array(a) if a.dims == first.dims && a.lbounds == first.lbounds) {
+                return Err(array_subscript_err(MISMATCH));
+            }
         }
     }
-    if dims0.is_empty() {
-        return Ok(Value::Array(ArrayVal::empty())); // all sub-arrays empty → empty array
+    collect_array(nested, elems).map(Value::Array)
+}
+
+/// Build `ARRAY[…]`, `ARRAY(query)` or `array_agg` after the caller's NULL and
+/// shape matching checks. Check the whole result shape, including the inner
+/// bounds, before flattening (array.md §4).
+pub(crate) fn collect_array(nested: bool, elems: Vec<Value>) -> Result<ArrayVal> {
+    let n = elems.len();
+    if !nested || n == 0 {
+        crate::value::check_array_size(n)?;
+        return Ok(ArrayVal::one_dim(elems));
     }
-    let mut dims = vec![arrs.len()];
-    dims.extend(dims0);
-    let mut lbounds = vec![1i32];
-    lbounds.extend(lbounds0);
-    let mut elements = Vec::new();
-    for a in arrs {
-        elements.extend(a.elements);
+    let mut arrays = elems.into_iter().map(|v| match v {
+        Value::Array(a) => a,
+        _ => unreachable!("a nested array holds only arrays"),
+    });
+    let mut out = arrays.next().unwrap();
+    if out.ndim() == 0 {
+        return Ok(out);
     }
-    Ok(Value::Array(ArrayVal {
-        dims,
-        lbounds,
-        elements,
-    }))
+    crate::value::check_array_rank(out.ndim() + 1)?;
+    let count = n
+        .checked_mul(out.elements.len())
+        .ok_or_else(crate::value::array_size_error)?;
+    out.dims.insert(0, n);
+    out.lbounds.insert(0, 1);
+    crate::value::check_array_shape(&out.dims, &out.lbounds, count, false)?;
+    out.elements.reserve_exact(count - out.elements.len());
+    for a in arrays {
+        out.elements.extend(a.elements);
+    }
+    Ok(out)
 }
 
 /// An evaluated slice bound: omitted (defer to the array's own bound), a NULL bound, or an integer.

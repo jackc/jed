@@ -529,7 +529,7 @@ pub(crate) fn array_extend(arr: &Value, elem: &Value, append: bool) -> Result<Va
             // The new element's subscript must fit in an i32 (PG array_append/array_prepend: 22003
             // — for a prepend that is `lb - 1`, even though PG then readjusts the lower bound back
             // to the input's). An append must also keep the grown dimension's `lb + len` within an
-            // i32 (`check_array_bounds`: 54000); a prepend keeps its lower bound, and PG runs no
+            // i32 (`check_array_shape`: 54000); a prepend keeps its lower bound, and PG runs no
             // bounds check after readjusting it, so `array_prepend(0, '[2147483645:2147483646]=
             // {1,2}')` is `[2147483645:2147483647]={0,1,2}` there and here (array-functions.md
             // §3.2).
@@ -541,11 +541,14 @@ pub(crate) fn array_extend(arr: &Value, elem: &Value, append: bool) -> Result<Va
                 )
                 .with_data_type("i32"));
             }
+            // After one prepend the upper bound may already be the last
+            // i32 subscript. Another prepend would grow beyond that index.
+            if !append && lb + n > i32::MAX as i64 {
+                return Err(crate::value::array_size_error());
+            }
             let lbounds = a.lbounds.clone();
             let dims = vec![a.dims[0] + 1];
-            if append {
-                crate::value::check_array_bounds(&dims, &lbounds)?;
-            }
+            crate::value::check_array_shape(&dims, &lbounds, a.elements.len() + 1, !append)?;
             let mut elements = a.elements.clone();
             if append {
                 elements.push(elem.clone());
@@ -572,7 +575,7 @@ pub(crate) fn array_extend(arr: &Value, elem: &Value, append: bool) -> Result<Va
 /// other's inner ones; any other pairing — or an inner mismatch — is `2202E`. The flattened element
 /// list is always `a ++ b` (row-major, outer-first); the result lower bounds come from the
 /// higher-dim operand (the outer lower bound of the lower-dim operand is irrelevant). The grown
-/// outer dimension must keep `lb + len` within an i32 (`check_array_bounds`: 54000).
+/// outer dimension must keep `lb + len` within an i32 (`check_array_shape`: 54000).
 pub(crate) fn array_cat_values(a: &Value, b: &Value) -> Result<Value> {
     match (a, b) {
         (Value::Null, Value::Null) => return Ok(Value::Null),
@@ -600,8 +603,6 @@ pub(crate) fn array_cat_values(a: &Value, b: &Value) -> Result<Value> {
             "cannot concatenate incompatible arrays",
         )
     };
-    let mut elements = av.elements.clone();
-    elements.extend(bv.elements.iter().cloned());
     let (na, nb) = (av.ndim(), bv.ndim());
     let (mut dims, lbounds) = if na == nb {
         if av.dims[1..] != bv.dims[1..] || av.lbounds[1..] != bv.lbounds[1..] {
@@ -626,7 +627,11 @@ pub(crate) fn array_cat_values(a: &Value, b: &Value) -> Result<Value> {
     if na != nb {
         dims[0] += 1;
     }
-    crate::value::check_array_bounds(&dims, &lbounds)?;
+    let count = av.elements.len() + bv.elements.len();
+    crate::value::check_array_shape(&dims, &lbounds, count, false)?;
+    let mut elements = Vec::with_capacity(count);
+    elements.extend_from_slice(&av.elements);
+    elements.extend_from_slice(&bv.elements);
     Ok(Value::Array(ArrayVal {
         dims,
         lbounds,

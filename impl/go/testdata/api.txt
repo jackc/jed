@@ -774,6 +774,7 @@ method (*Transaction) QueryRow(context.Context, string, ...any) *Row
 method (*Transaction) QueryRowPrepared(context.Context, *PreparedStatement, ...any) *Row
 method (*Transaction) Render(Value) (string, error)
 method (*Transaction) Rollback(context.Context) error
+method (ArrayVal) Value() (Value, error)
 method (AttachSource) WithCredential(*Credential) AttachSource
 method (AttachSource) WithMaxStorageBytes(int64) AttachSource
 method (Credential) Format(fmt.State, rune)

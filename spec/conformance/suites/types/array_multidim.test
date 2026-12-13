@@ -130,11 +130,28 @@ INSERT INTO m VALUES (5, '[3:1]={1}')
 # G21 — a text literal nested beyond MAXDIM (6) is rejected: 7 brace levels overflow the value
 # codec's ndim bound (array.md §4) and array_in reports 22P02. PostgreSQL also rejects >6 dims but
 # raises 54000 (program_limit_exceeded); jed collapses the over-dimension literal to its generic
-# malformed-literal code (oracle_overrides ledger). NOTE: the ARRAY[…] CONSTRUCTOR path does NOT yet
-# enforce this bound (a 7-D constructor currently builds and stores), so only the literal edge is
-# pinned here; bounding the constructor is a known follow-on.
+# malformed-literal code (oracle_overrides ledger).
 statement error 22P02
 SELECT '{{{{{{{1}}}}}}}'::i32[] FROM m WHERE id = 1
+
+# Constructors can stack to six dimensions. Both a literal INSERT and a
+# computed expression must reject the next dimension before flattening.
+statement ok
+INSERT INTO m VALUES (6, ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[1,2]]]]]])
+
+query T nosort
+SELECT g FROM m WHERE id = 6
+----
+{{{{{{1,2}}}}}}
+
+statement error 54000
+INSERT INTO m VALUES (7, ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[1]]]]]]])
+
+statement error 54000
+SELECT ARRAY[g] FROM m WHERE id = 6
+
+statement error 54000
+SELECT ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[1]]]]]]] FROM m WHERE id = 1
 
 # ---- the nested constructor's sub-arrays unify as two array types (array.md §1, types.md §4) ---------
 # Their element types unify by the built-in rule, the result being the unified element type's array:

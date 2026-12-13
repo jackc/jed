@@ -827,9 +827,8 @@ func (a *acc) checkArrayAggInput(v Value) error {
 		if arr.Ndim() == 0 {
 			return newError(ArraySubscriptError, "cannot accumulate empty arrays")
 		}
-		if arr.Ndim()+1 > arrayMaxDim {
-			return newError(ProgramLimitExceeded, fmt.Sprintf(
-				"number of array dimensions (%d) exceeds the maximum allowed (%d)", arr.Ndim()+1, arrayMaxDim))
+		if err := checkArrayRank(arr.Ndim() + 1); err != nil {
+			return err
 		}
 		a.arrDims, a.arrLbounds = arr.Dims, arr.Lbounds
 		return nil
@@ -1114,6 +1113,9 @@ func (a *acc) finalize(m *costMeter) (Value, error) {
 // arraySubquery uses array_agg's shape checks and stacking, with an empty array for zero rows.
 func arraySubquery(plan *queryPlan, rows [][]Value) (Value, error) {
 	nested := plan.columnTypes()[0].kind == rtArray
+	if err := checkArraySize(len(rows)); err != nil {
+		return Value{}, err
+	}
 	elems := make([]Value, len(rows))
 	var shape acc
 	for i, row := range rows {
@@ -1135,6 +1137,9 @@ func arraySubquery(plan *queryPlan, rows [][]Value) (Value, error) {
 // inputs stacked into one more dimension (lower bound 1).
 func finalizeArrayAgg(plan aggPlan, elems []Value) (Value, error) {
 	if plan == planArrayAgg {
+		if err := checkArraySize(len(elems)); err != nil {
+			return Value{}, err
+		}
 		return ArrayValue(append([]Value(nil), elems...)), nil
 	}
 	return buildNestedArray(elems)

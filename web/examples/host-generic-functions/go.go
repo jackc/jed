@@ -22,6 +22,17 @@ func main() {
 			return a.Elements[len(a.Elements)-1], nil
 		}).WithVolatility(jed.VolatilityImmutable)
 
+	// Start each dimension at zero. Scan gives us a private copy of the bounds.
+	zeroBased := jed.NewHostFunction("zero_based", []string{"anyarray"}, "anyarray",
+		func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+			var a jed.ArrayVal
+			if err := args[0].Scan(&a); err != nil {
+				return jed.Value{}, err
+			}
+			clear(a.Lbounds)
+			return a.Value()
+		}).WithVolatility(jed.VolatilityImmutable)
+
 	// halve(family:integer) -> same_as_input: any integer width at no conversion cost, the result of
 	// the argument's own width (an i16 column gives an i16).
 	halve := jed.NewHostFunction("halve", []string{"family:integer"}, "same_as_input",
@@ -43,7 +54,7 @@ func main() {
 			return args[1], nil
 		}).WithVolatility(jed.VolatilityImmutable).WithStrict(false)
 
-	for _, f := range []*jed.HostFunction{lastItem, halve, either} {
+	for _, f := range []*jed.HostFunction{lastItem, zeroBased, halve, either} {
 		if err := builder.RegisterFunction(f); err != nil {
 			log.Fatal(err)
 		}
@@ -56,15 +67,16 @@ func main() {
 	defer db.Close()
 
 	ctx := context.Background()
-	rows, err := db.Query(ctx,
-		"SELECT last_item(ARRAY['a', 'b']), halve(CAST(9 AS i16)), either(NULL, 2.5), either(CAST(1 AS i32), 2.5)")
+	rows, err := db.Query(ctx, `SELECT last_item(ARRAY['a', 'b']), halve(CAST(9 AS i16)),
+		either(NULL, 2.5), either(CAST(1 AS i32), 2.5),
+		(zero_based(ARRAY[ARRAY[1,2], ARRAY[3,4]]))[1][0]`)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		r := rows.Row()
-		fmt.Println(r[0], r[1], r[2], r[3]) // b 4 2.5 1
+		fmt.Println(r[0], r[1], r[2], r[3], r[4]) // b 4 2.5 1 3
 	}
 	if err := rows.Err(); err != nil {
 		log.Fatal(err)

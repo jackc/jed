@@ -77,7 +77,7 @@ const cases: Record<string, Example> = {
   },
   "host-functions": { output: ["host functions verified"] },
   "host-engine-kernels": { output: ["host engine kernels verified"] },
-  "host-generic-functions": { output: ["b 4 2.5 1", "host generic functions verified"] },
+  "host-generic-functions": { output: ["b 4 2.5 1 3", "host generic functions verified"] },
   "host-typed-kernels": {
     output: [
       "mood{sad,ok,happy} | 1::i32 red apple::text ok::mood 2.5::decimal | true",
@@ -392,9 +392,11 @@ try {
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
-  const r = await db.get("SELECT last_item(ARRAY['a', 'b']) AS a, halve(CAST(9 AS i16)) AS b, either(NULL, 2.5) AS c, either(CAST(1 AS i32), 2.5) AS d");
-  console.log(\`\${r.a} \${r.b} \${r.c} \${r.d}\`);
-  assert.deepEqual([r.a, r.b, String(r.c), String(r.d)], ["b", 4n, "2.5", "1"]);
+  const r = await db.get("SELECT last_item(ARRAY['a', 'b']) AS a, halve(CAST(9 AS i16)) AS b, either(NULL, 2.5) AS c, either(CAST(1 AS i32), 2.5) AS d, (zero_based(ARRAY[ARRAY[1,2], ARRAY[3,4]]))[1][0] AS e");
+  console.log(\`\${r.a} \${r.b} \${r.c} \${r.d} \${r.e}\`);
+  assert.deepEqual([r.a, r.b, String(r.c), String(r.d), r.e], ["b", 4n, "2.5", "1", 3n]);
+  assert.deepEqual(await db.get("SELECT zero_based('{{a,NULL},{b,c}}'::text[])::text AS grid, zero_based('{}'::i32[])::text AS empty_grid"),
+    { grid: "[0:1][0:1]={{a,NULL},{b,c}}", empty_grid: "{}" });
   console.log("host generic functions verified");
 } finally {
   await db.close();

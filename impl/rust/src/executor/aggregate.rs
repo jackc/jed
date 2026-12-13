@@ -762,7 +762,7 @@ impl Acc {
                 ..
             } => {
                 if seen {
-                    finalize_array_agg(nested, elems)
+                    finalize_array_agg(nested, elems)?
                 } else {
                     Value::Null
                 }
@@ -999,15 +999,7 @@ fn check_array_agg_input(shape: &mut Option<(Vec<usize>, Vec<i32>)>, value: &Val
                     "cannot accumulate empty arrays",
                 ));
             }
-            if arr.ndim() + 1 > 6 {
-                return Err(EngineError::new(
-                    SqlState::ProgramLimitExceeded,
-                    format!(
-                        "number of array dimensions ({}) exceeds the maximum allowed (6)",
-                        arr.ndim() + 1
-                    ),
-                ));
-            }
+            crate::value::check_array_rank(arr.ndim() + 1)?;
             *shape = Some((arr.dims.clone(), arr.lbounds.clone()));
         }
         Some((dims, lbounds)) => {
@@ -1025,6 +1017,7 @@ fn check_array_agg_input(shape: &mut Option<(Vec<usize>, Vec<i32>)>, value: &Val
 /// ARRAY(query) uses array_agg's shape checks and stacking, with an empty array for zero rows.
 pub(crate) fn array_subquery(plan: &QueryPlan, rows: Vec<Vec<Value>>) -> Result<ArrayVal> {
     let nested = matches!(plan.column_types()[0], ResolvedType::Array(_));
+    crate::value::check_array_size(rows.len())?;
     let mut elems = Vec::with_capacity(rows.len());
     let mut shape = None;
     for row in rows {
@@ -1034,35 +1027,14 @@ pub(crate) fn array_subquery(plan: &QueryPlan, rows: Vec<Vec<Value>>) -> Result<
         }
         elems.push(value);
     }
-    Ok(collect_array(nested, elems))
+    collect_array(nested, elems)
 }
 
 /// array_agg's result over a non-empty group's inputs (aggregates.md §23): a 1-D array of the inputs,
 /// or — over array inputs, whose shapes the fold has already matched — the inputs stacked into one
 /// more dimension (lower bound 1).
-pub(crate) fn finalize_array_agg(nested: bool, elems: Vec<Value>) -> Value {
-    Value::Array(collect_array(nested, elems))
-}
-
-fn collect_array(nested: bool, elems: Vec<Value>) -> ArrayVal {
-    if !nested {
-        return ArrayVal::one_dim(elems);
-    }
-    let n = elems.len();
-    let mut out = ArrayVal::empty();
-    for (i, v) in elems.into_iter().enumerate() {
-        let Value::Array(a) = v else {
-            unreachable!("a nested array_agg holds only arrays")
-        };
-        if i == 0 {
-            out.dims = std::iter::once(n).chain(a.dims.iter().copied()).collect();
-            out.lbounds = std::iter::once(1)
-                .chain(a.lbounds.iter().copied())
-                .collect();
-        }
-        out.elements.extend(a.elements);
-    }
-    out
+pub(crate) fn finalize_array_agg(nested: bool, elems: Vec<Value>) -> Result<Value> {
+    collect_array(nested, elems).map(Value::Array)
 }
 
 /// Join string_agg's non-NULL values in fold order (aggregates.md §23): the first value alone, each

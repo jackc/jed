@@ -448,6 +448,35 @@ at registration, while `anyarray` leaves it to the call. Casts and lane kernels
 require concrete scalar types. Engine kernels also accept family parameters as
 described above.
 
+<span id="checked-arrays"></span>
+
+### Returning arrays with custom bounds
+
+The `zero_based(anyarray)` function below keeps the array's dimensions and elements
+and starts every subscript at zero. For a two-by-two grid holding `1, 2, 3, 4` in
+row-major order, `[1][0]` selects the first element of the second row, `3`.
+
+Use a checked constructor for multidimensional arrays or custom lower bounds.
+
+| Core | Constructor |
+| --- | --- |
+| Go | `(jed.ArrayVal{Dims: dims, Lbounds: bounds, Elements: values}).Value()` returns a value and an error. |
+| Rust | `Value::Array(ArrayVal::try_new(dims, bounds, values)?)` propagates any construction error. |
+| TypeScript | `arrayValueWithShape(dims, bounds, values)` returns a value or throws an `EngineError`. |
+
+Supply the lengths from the outermost dimension to the innermost, one lower bound
+per dimension and a flat list of elements. Each length must be positive and their
+product must equal the element count, including `NULL`s. For an empty array, pass
+three empty lists. An inconsistent shape raises `2202E`.
+
+Arrays can have up to six dimensions and 134,217,727 elements.
+Each lower bound and its sum with the length must fit in a signed 32-bit integer.
+Exceeding these limits raises `54000`.
+
+The constructor checks the shape. When you bind the value to a parameter or
+return it from a function, jed checks its elements against the expected type.
+Treat shared inputs as immutable after construction.
+
 <CodeTabs topic="host-generic-functions" />
 
 <span id="call-notation"></span>

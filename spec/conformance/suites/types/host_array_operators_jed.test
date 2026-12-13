@@ -1,6 +1,6 @@
 # Fixed array operands and results (extensibility.md §4.2.2). The layouts
 # extension supplies these operators. Disk mode reopens between records.
-# requires: host.types, host.operators, host.operator_facts, host.prefix_operators, host.generic_signatures, host.persisted_generic_deps, host.gin_opclass, host.int_gist_opclass, ddl.create_table, ddl.primary_key, ddl.check, ddl.gin_index, ddl.gist_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.select_no_from, query.order_by, query.explain, query.set_returning, query.gin_scan, query.gist_scan, query.where_eq, types.array, types.text, types.i32, types.i64, types.boolean, cast.explicit, cast.string_literal
+# requires: host.types, host.operators, host.operator_facts, host.prefix_operators, host.generic_signatures, host.persisted_generic_deps, host.gin_opclass, host.int_gist_opclass, ddl.create_table, ddl.primary_key, ddl.check, ddl.gin_index, ddl.gist_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.select_no_from, query.order_by, query.explain, query.set_returning, query.gin_scan, query.gist_scan, query.where_eq, types.array, types.array_multidim, expr.array_subscript, types.text, types.i32, types.i64, types.boolean, cast.explicit, cast.string_literal
 # load-extension: layouts
 
 statement ok
@@ -23,6 +23,34 @@ SELECT id, %% w, wordset_words(w) FROM items ORDER BY id
 {}
 {}
 4
+NULL
+NULL
+
+# A host-built matrix keeps both lower bounds and NULL elements. Round-trip
+# the result through a stored column, including the empty array and SQL NULL.
+statement ok
+CREATE TABLE matrices (id i32 PRIMARY KEY, pairs text[])
+
+statement ok
+INSERT INTO matrices SELECT id, wordset_matrix(w) FROM items
+
+query ITTT nosort
+SELECT id, pairs, pairs[0][-1], pairs[0][0] FROM matrices ORDER BY id
+----
+1
+[0:2][-1:0]={{red,blue},{blue,red},{red,NULL}}
+red
+blue
+2
+[0:0][-1:0]={{blue,NULL}}
+blue
+NULL
+3
+{}
+NULL
+NULL
+4
+NULL
 NULL
 NULL
 

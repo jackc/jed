@@ -742,6 +742,9 @@ func materializeInsertValue(iv insertValue, ty colType, bound []Value, iz *input
 			// Only a top-level slot is a general expression; the caller evaluates it.
 			panic("a VALUES expression slot is evaluated by the caller")
 		case iv.IsArray:
+			if err := checkArraySize(len(iv.Array)); err != nil {
+				return Value{}, err
+			}
 			// ARRAY[e, …]: a nested constructor (an element is itself ARRAY[…]) stacks the sub-arrays
 			// into a higher dimension (mirrors the evaluator's buildNestedArray, spec/design/array.md
 			// §4); otherwise each element materializes against the element type into a flat 1-D array.

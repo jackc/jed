@@ -718,6 +718,10 @@ string:
 Declared sizes just document the intended shape. In the example, casting three numbers to
 `i32[2]` keeps all three. A multidimensional declaration like `i32[2][3]` also reports as `i32[]`.
 
+Array values have at most six dimensions. Adding a seventh with `ARRAY[…]`,
+`ARRAY(query)` or `array_agg` raises `54000`. A text literal with seven levels of
+nested braces is malformed array input (`22P02`).
+
 An array casts three ways, all with an explicit `CAST` / `::`. `array → text` renders the `{…}` form
 (`array_out`); `text → T[]` parses the `{…}` form per row (`array_in`); and an `array → array` of a
 different element type casts **each element** through the scalar cast, preserving the array's shape

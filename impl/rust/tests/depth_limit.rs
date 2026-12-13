@@ -162,8 +162,9 @@ fn shapes() -> Vec<Shape> {
         s("parens", |n| {
             format!("SELECT {} FROM t", nest("(", "1", ")", n))
         }),
+        // Stacking empty arrays keeps rank zero, so every accepted level executes.
         s("ARRAY", |n| {
-            format!("SELECT {} FROM t", nest("ARRAY[", "1", "]", n))
+            format!("SELECT {} FROM t", nest("ARRAY[", "'{}'::i32[]", "]", n))
         }),
         s("ROW", |n| {
             format!("SELECT {} FROM t", nest("ROW(", "1", ")", n))

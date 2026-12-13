@@ -2,6 +2,7 @@ package jed
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -293,19 +294,63 @@ func (a *ArrayVal) Ndim() int { return len(a.Dims) }
 // bound plus its length minus 1. It panics if d is out of range.
 func (a *ArrayVal) Ubound(d int) int64 { return int64(a.Lbounds[d]) + int64(a.Dims[d]) - 1 }
 
-// arrayMaxSize is PostgreSQL's MaxArraySize (MaxAllocSize / sizeof(Datum) = 134217727): the number
-// quoted by the "array size exceeds the maximum allowed" message when a declared dimension's length
-// overflows (spec/design/array.md §7).
-const arrayMaxSize = 134217727
+const (
+	arrayMaxDim  = 6
+	arrayMaxSize = 134217727 // PostgreSQL MaxArraySize
 
-// checkArrayBounds is PostgreSQL's ArrayCheckBounds (spec/design/array.md §4): every dimension's
-// `lb + len` must fit in an i32, so an array's last subscript is at most i32::MAX − 1 and subscript
-// arithmetic can never overflow. Every value-producing path that can grow a dimension or set a lower
-// bound (array_in, array_append/array_prepend, array_cat) runs it; a violation is 54000 "array lower
-// bound is too large: <lb>" (PG's message, the offending lower bound).
-func checkArrayBounds(dims []int, lbounds []int32) error {
+	// New bounds must leave room for lb + len. A value inherited from
+	// array_prepend can already use the last i32 subscript (array.md §4).
+	arrayNewUpper      int64 = math.MaxInt32 - 1
+	arrayExistingUpper int64 = math.MaxInt32
+)
+
+func checkArrayRank(rank int) error {
+	if rank > arrayMaxDim {
+		return newError(ProgramLimitExceeded, fmt.Sprintf(
+			"number of array dimensions (%d) exceeds the maximum allowed (%d)", rank, arrayMaxDim))
+	}
+	return nil
+}
+
+func arraySizeError() error {
+	return newError(ProgramLimitExceeded, "array size exceeds the maximum allowed ("+strconv.Itoa(arrayMaxSize)+")")
+}
+
+func checkArraySize(n int) error {
+	if n > arrayMaxSize {
+		return arraySizeError()
+	}
+	return nil
+}
+
+// checkArrayShape validates metadata without multiplying untrusted lengths
+// or walking elements. A nonempty shape must account for every element.
+func checkArrayShape(dims []int, lbounds []int32, n int, maxUpper int64) error {
+	if err := checkArrayRank(len(dims)); err != nil {
+		return err
+	}
+	if len(lbounds) != len(dims) {
+		return arraySubscriptErr("array dimensions and lower bounds do not match")
+	}
+	if len(dims) == 0 && n == 0 {
+		return nil
+	}
+	const mismatch = "array dimensions and element count do not match"
+	remaining := n
+	for _, dim := range dims {
+		if dim <= 0 || remaining%dim != 0 {
+			return arraySubscriptErr(mismatch)
+		}
+		remaining /= dim
+	}
+	if len(dims) == 0 || remaining != 1 {
+		return arraySubscriptErr(mismatch)
+	}
+	if err := checkArraySize(n); err != nil {
+		return err
+	}
 	for d := range dims {
-		if int64(lbounds[d])+int64(dims[d]) > math.MaxInt32 {
+		if int64(lbounds[d])+int64(dims[d])-1 > maxUpper {
 			return newError(ProgramLimitExceeded, "array lower bound is too large: "+strconv.FormatInt(int64(lbounds[d]), 10))
 		}
 	}
@@ -431,7 +476,20 @@ func CompositeValue(fields []Value) Value { return Value{kind: ValComposite, ref
 // afterward.
 func ArrayValue(elems []Value) Value { return Value{kind: ValArray, ref: oneDimArray(elems)} }
 
-// ArrayValueOf builds an array value from an already-shaped ArrayVal (spec/design/array.md §4).
+// Value builds an array with explicit dimensions and lower bounds. It checks
+// the shape, leaving element types to the parameter or function result.
+// The returned Value shares all three slices. Do not modify them afterward.
+func (a ArrayVal) Value() (Value, error) {
+	if err := checkArrayShape(a.Dims, a.Lbounds, len(a.Elements), arrayNewUpper); err != nil {
+		return Value{}, err
+	}
+	if a.Ndim() == 0 {
+		return arrayValueOf(emptyArray()), nil
+	}
+	return arrayValueOf(&a), nil
+}
+
+// arrayValueOf wraps a valid shape, including shape-preserving transformations.
 func arrayValueOf(a *ArrayVal) Value { return Value{kind: ValArray, ref: a} }
 
 // Float32Value returns an f32 Value. -0 and the infinities are kept as given; a NaN is
@@ -1695,9 +1753,6 @@ type parsedArray struct {
 	Lbounds []int32
 }
 
-// arrayMaxDim is the PostgreSQL maximum array dimensionality (`MAXDIM`).
-const arrayMaxDim = 6
-
 // arrayTokenKind is one token of the array_in contents scan (PostgreSQL's ArrayToken).
 type arrayTokenKind int
 
@@ -1791,7 +1846,7 @@ func parseArrayLiteral(input string, convert func(tok *string) error) (*parsedAr
 			return nil, newError(ProgramLimitExceeded, "array upper bound is too large: "+strconv.FormatInt(math.MaxInt32, 10))
 		}
 		if ub-lb+1 > math.MaxInt32 {
-			return nil, newError(ProgramLimitExceeded, "array size exceeds the maximum allowed ("+strconv.Itoa(arrayMaxSize)+")")
+			return nil, arraySizeError()
 		}
 		declLb = append(declLb, int32(lb))
 		declDims = append(declDims, int(ub-lb+1))
@@ -1916,6 +1971,9 @@ func parseArrayLiteral(input string, convert func(tok *string) error) (*parsedAr
 	}
 	if specified {
 		copy(lbounds, declLb)
+	}
+	if err := checkArrayShape(dims, lbounds, nitems, arrayNewUpper); err != nil {
+		return nil, err
 	}
 	return &parsedArray{Dims: dims, Lbounds: lbounds}, nil
 }

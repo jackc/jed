@@ -62,31 +62,36 @@ func arraySubscriptErr(detail string) error { return newError(ArraySubscriptErro
 // empty array (PG: ARRAY['{}'::int[]] → {}).
 func buildNestedArray(subs []Value) (Value, error) {
 	const mismatch = "multidimensional arrays must have array expressions with matching dimensions"
-	arrs := make([]*ArrayVal, len(subs))
-	for i, sv := range subs {
-		switch sv.kind {
-		case ValArray:
-			arrs[i] = sv.arrayVal()
-		case ValNull:
+	var first *ArrayVal
+	for _, sv := range subs {
+		if sv.kind == ValNull {
 			return Value{}, arraySubscriptErr(mismatch)
-		default:
-			panic(fmt.Sprintf("nested array constructor over a non-array: %v", sv.kind))
 		}
-	}
-	dims0, lbounds0 := arrs[0].Dims, arrs[0].Lbounds
-	for _, a := range arrs[1:] {
-		if !intSliceEqual(a.Dims, dims0) || !int32SliceEqual(a.Lbounds, lbounds0) {
+		a := sv.arrayVal()
+		if first == nil {
+			first = a
+		} else if !intSliceEqual(a.Dims, first.Dims) || !int32SliceEqual(a.Lbounds, first.Lbounds) {
 			return Value{}, arraySubscriptErr(mismatch)
 		}
 	}
-	if len(dims0) == 0 {
+	if first == nil || first.Ndim() == 0 {
 		return arrayValueOf(emptyArray()), nil // all sub-arrays empty → empty array
 	}
-	dims := append([]int{len(arrs)}, dims0...)
-	lbounds := append([]int32{1}, lbounds0...)
-	var elements []Value
-	for _, a := range arrs {
-		elements = append(elements, a.Elements...)
+	if err := checkArrayRank(first.Ndim() + 1); err != nil {
+		return Value{}, err
+	}
+	if len(first.Elements) > arrayMaxSize/len(subs) {
+		return Value{}, arraySizeError()
+	}
+	n := len(subs) * len(first.Elements)
+	dims := append([]int{len(subs)}, first.Dims...)
+	lbounds := append([]int32{1}, first.Lbounds...)
+	if err := checkArrayShape(dims, lbounds, n, arrayNewUpper); err != nil {
+		return Value{}, err
+	}
+	elements := make([]Value, 0, n)
+	for _, sub := range subs {
+		elements = append(elements, sub.arrayVal().Elements...)
 	}
 	return arrayValueOf(&ArrayVal{Dims: dims, Lbounds: lbounds, Elements: elements}), nil
 }
@@ -543,7 +548,7 @@ func arrayExtend(arr, elem Value, atEnd bool) (Value, error) {
 	}
 	// The new element's subscript must fit in an i32 (PG array_append/array_prepend: 22003 — for a
 	// prepend that is `lb - 1`, even though PG then readjusts the lower bound back to the input's).
-	// An append must also keep the grown dimension's `lb + len` within an i32 (checkArrayBounds:
+	// An append must also keep the grown dimension's `lb + len` within an i32 (checkArrayShape:
 	// 54000); a prepend keeps its lower bound, and PG runs no bounds check after readjusting it, so
 	// `array_prepend(0, '[2147483645:2147483646]={1,2}')` is `[2147483645:2147483647]={0,1,2}` there
 	// and here (array-functions.md §3.2).
@@ -553,10 +558,15 @@ func arrayExtend(arr, elem Value, atEnd bool) (Value, error) {
 	}
 	lbounds := cloneI32(a.Lbounds)
 	dims := []int{a.Dims[0] + 1}
-	if atEnd {
-		if err := checkArrayBounds(dims, lbounds); err != nil {
-			return Value{}, err
+	maxUpper := arrayNewUpper
+	if !atEnd {
+		if lb+n > math.MaxInt32 {
+			return Value{}, arraySizeError()
 		}
+		maxUpper = arrayExistingUpper
+	}
+	if err := checkArrayShape(dims, lbounds, len(a.Elements)+1, maxUpper); err != nil {
+		return Value{}, err
 	}
 	elements := make([]Value, 0, len(a.Elements)+1)
 	if atEnd {
@@ -576,7 +586,7 @@ func arrayExtend(arr, elem Value, atEnd bool) (Value, error) {
 // equal the other's inner ones; any other pairing — or an inner mismatch — is 2202E. The flattened
 // element list is always a ++ b (row-major, outer-first); the result lower bounds come from the
 // higher-dim operand (the outer lower bound of the lower-dim operand is irrelevant). The grown
-// outer dimension must keep `lb + len` within an i32 (checkArrayBounds: 54000).
+// outer dimension must keep `lb + len` within an i32 (checkArrayShape: 54000).
 func arrayCatValues(a, b Value) (Value, error) {
 	if a.kind == ValNull && b.kind == ValNull {
 		return NullValue(), nil
@@ -595,9 +605,6 @@ func arrayCatValues(a, b Value) (Value, error) {
 		return a, nil
 	}
 	mismatch := func() error { return newError(ArraySubscriptError, "cannot concatenate incompatible arrays") }
-	elements := make([]Value, 0, len(av.Elements)+len(bv.Elements))
-	elements = append(elements, av.Elements...)
-	elements = append(elements, bv.Elements...)
 	na, nb := av.Ndim(), bv.Ndim()
 	var dims []int
 	var lbounds []int32
@@ -623,9 +630,13 @@ func arrayCatValues(a, b Value) (Value, error) {
 	default:
 		return Value{}, mismatch()
 	}
-	if err := checkArrayBounds(dims, lbounds); err != nil {
+	n := len(av.Elements) + len(bv.Elements)
+	if err := checkArrayShape(dims, lbounds, n, arrayNewUpper); err != nil {
 		return Value{}, err
 	}
+	elements := make([]Value, 0, n)
+	elements = append(elements, av.Elements...)
+	elements = append(elements, bv.Elements...)
 	return arrayValueOf(&ArrayVal{Dims: dims, Lbounds: lbounds, Elements: elements}), nil
 }
 
@@ -1551,6 +1562,9 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		// An ARRAY[...] constructor — one operator_eval. A `nested` constructor stacks its
 		// sub-arrays into one higher dimension (spec/design/array.md §4); otherwise a flat 1-D array.
 		m.Charge(costs.OperatorEval)
+		if err := checkArraySize(len(e.sargs)); err != nil {
+			return Value{}, err
+		}
 		elems := make([]Value, len(e.sargs))
 		for i, el := range e.sargs {
 			v, err := el.eval(row, env, m)

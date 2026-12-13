@@ -5,6 +5,7 @@
 // boolean column is accepted as-is; a cross-family value (decimal→int, text→int, etc.) is 42804.
 import { codePointCount } from "./memsize.ts";
 import type { Value } from "./value.ts";
+import { checkArraySize } from "./array_shape.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod } from "./types.ts";
 import { EngineError, engineError, notNullViolation } from "./errors.ts";
 import { ASSIGNMENT_MISMATCH } from "./error_hint.ts";
@@ -684,6 +685,7 @@ export function materializeInsertValue(
   if (ty.kind === "array") {
     switch (iv.kind) {
       case "array": {
+        checkArraySize(iv.elements.length);
         // ARRAY[e, …]: a nested constructor (an element is itself ARRAY[…]) stacks the sub-arrays
         // into a higher dimension (mirrors the evaluator's buildNestedArray, spec/design/array.md
         // §4); otherwise each element materializes against the element type into a flat 1-D array. A

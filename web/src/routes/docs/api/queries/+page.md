@@ -261,6 +261,9 @@ language (a `range`, a `jsonb`, a composite) round-trips losslessly as a `Value`
 layer renders it to its canonical text. Reach for the raw `Value` when you need the engine value
 itself; reach for the native ergonomic form — the recommended default — for everything else.
 
+For an array parameter such as `$1::i32[]`, the [checked array constructors](../host-functions/#checked-arrays)
+let you supply the lengths and lower bounds of every dimension along with the elements.
+
 ## Prepared statements
 
 For a hot statement — a point lookup run thousands of times — jed offers an explicit **prepared

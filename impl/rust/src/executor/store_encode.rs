@@ -1008,24 +1008,19 @@ pub(crate) fn materialize_insert_value(
         },
         ColType::Array(elem) => match iv {
             // ARRAY[e, …]: a nested constructor (an element is itself `ARRAY[…]`) stacks the
-            // sub-arrays into a higher dimension (mirrors the evaluator's `build_nested_array`,
+            // sub-arrays into a higher dimension (the evaluator's `build_array_constructor`,
             // spec/design/array.md §4); otherwise each element materializes against the element type
             // into a flat 1-D array. A scalar mixed with an array sub-element errors 42804 (the
             // scalar materialized against the array type), matching PG.
             InsertValue::Array(elem_ivs) => {
-                if elem_ivs.iter().any(|e| matches!(e, InsertValue::Array(_))) {
-                    let mut subs = Vec::with_capacity(elem_ivs.len());
-                    for eiv in elem_ivs {
-                        subs.push(materialize_insert_value(eiv, ty, bound, iz)?);
-                    }
-                    build_nested_array(subs)
-                } else {
-                    let mut vals = Vec::with_capacity(elem_ivs.len());
-                    for eiv in elem_ivs {
-                        vals.push(materialize_insert_value(eiv, elem, bound, iz)?);
-                    }
-                    Ok(Value::Array(ArrayVal::one_dim(vals)))
+                crate::value::check_array_size(elem_ivs.len())?;
+                let nested = elem_ivs.iter().any(|e| matches!(e, InsertValue::Array(_)));
+                let target = if nested { ty } else { elem.as_ref() };
+                let mut vals = Vec::with_capacity(elem_ivs.len());
+                for eiv in elem_ivs {
+                    vals.push(materialize_insert_value(eiv, target, bound, iz)?);
                 }
+                build_array_constructor(nested, vals)
             }
             // A bare string literal adapts to the array context via `array_in` (the same
             // string-adapts-to-context rule bytea/uuid use — types.md §6; spec/design/array.md §7).

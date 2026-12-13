@@ -1585,7 +1585,11 @@ any such band lies between its endpoint bands. The `wordset` GIN class adds
 `?| (wordset, text[])` via `wordset_any`, with commutator `|? (text[], wordset)`
 via `wordset_any_rev`. It searches for any nonempty, non-NULL word. The prefix
 `%% wordset` calls `wordset_words`, returning the nonempty words as `text[]` in
-input order, duplicates included. All four functions are strict and immutable.
+input order, duplicates included. The function `wordset_matrix(wordset)`
+exercises checked construction of a two-dimensional `text[]`. Each row holds
+a word and its successor, with SQL NULL after the last word. Row and column
+lower bounds are 0 and −1. An empty input produces the empty array.
+All five functions are strict and immutable.
 See `types/host_array_operators_jed.test` for the shared cases.
 
 The strict, immutable, nontrapping `band_distance(band64, band64)` function implements

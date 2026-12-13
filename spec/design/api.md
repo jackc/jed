@@ -911,6 +911,21 @@ is not reported ahead of an earlier parameter's bad value. Supplying the
 wrong number of values is `42601` (a malformed invocation — PG's `08P01` is wire-protocol
 only and the engine has no wire protocol).
 
+**Checked array construction** ([array.md §4](array.md)). Hosts can build
+an array with explicit dimensions, lower bounds and flat row-major elements.
+
+| Core | Constructor |
+|---|---|
+| Go | `(jed.ArrayVal{Dims: dims, Lbounds: lbs, Elements: values}).Value()` returns `(jed.Value, error)` |
+| Rust | `jed::ArrayVal::try_new(dims, lbs, values)` returns a result to wrap in `Value::Array` |
+| TypeScript | `arrayValueWithShape(dims, lbs, values)` returns a `Value` or throws an `EngineError` |
+
+The caller supplies one lower bound for every dimension and three empty
+sequences for an empty array. As with other value constructors, treat any
+shared inputs as immutable after construction. Invalid shapes raise `2202E`
+and rank, size or subscript limits raise `54000`. The one-dimensional helpers
+still use lower bound one and collapse zero elements to the empty array.
+
 A container parameter accepts the matching host value or its text form. An array value has each
 element coerced to the element type, keeping its shape; a range value has each bound coerced to the
 element type and is then canonicalized exactly as a range constructor's result is (a discrete

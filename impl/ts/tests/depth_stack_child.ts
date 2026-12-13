@@ -33,7 +33,8 @@ function s(name: string, shape: (n: number) => string): Shape {
 // The same vectors as impl/rust/tests/depth_limit.rs's shapes().
 export const SHAPES: Shape[] = [
   s("parens", (n) => `SELECT ${nest("(", "1", ")", n)} FROM t`),
-  s("ARRAY", (n) => `SELECT ${nest("ARRAY[", "1", "]", n)} FROM t`),
+  // Stacking empty arrays keeps rank zero, so every accepted level executes.
+  s("ARRAY", (n) => `SELECT ${nest("ARRAY[", "'{}'::i32[]", "]", n)} FROM t`),
   s("ROW", (n) => `SELECT ${nest("ROW(", "1", ")", n)} FROM t`),
   s("NOT", (n) => `SELECT ${"NOT ".repeat(n)}true FROM t`),
   s("unary minus", (n) => `SELECT ${"- ".repeat(n)}1 FROM t`),

@@ -959,7 +959,9 @@ import {
   HOOK_UNNEST,
   HOOK_WIDTH_BUCKET,
 } from "./resolver_hooks.ts";
+import { checkArrayRank, checkArraySize, sameArrayShape } from "./array_shape.ts";
 import {
+  type ArrayShape,
   type CarriedValue,
   type Value,
   copyParamValue,
@@ -1127,6 +1129,7 @@ import {
   arrayElementTypmod,
   scalarForParamHint,
   setopName,
+  stackArrays,
   requireSetopEquality,
   stringLiteralAdaptsTo,
   unifyValuesColumn,
@@ -52843,19 +52846,11 @@ function checkArrayAggInput(a: Pick<Acc, "cur">, v: Value): void {
   if (first === null) {
     if (v.dims.length === 0)
       throw engineError("array_subscript_error", "cannot accumulate empty arrays");
-    if (v.dims.length + 1 > 6)
-      throw engineError(
-        "program_limit_exceeded",
-        `number of array dimensions (${v.dims.length + 1}) exceeds the maximum allowed (6)`,
-      );
+    checkArrayRank(v.dims.length + 1);
     a.cur = v;
     return;
   }
-  const f = first as { dims: number[]; lbounds: number[] };
-  const same =
-    f.dims.length === v.dims.length &&
-    f.dims.every((d, i) => d === v.dims[i] && f.lbounds[i] === v.lbounds[i]);
-  if (!same)
+  if (!sameArrayShape(first as ArrayShape, v))
     throw engineError(
       "array_subscript_error",
       "cannot accumulate arrays of different dimensionality",
@@ -52864,6 +52859,7 @@ function checkArrayAggInput(a: Pick<Acc, "cur">, v: Value): void {
 
 // ARRAY(query) uses array_agg's shape checks and stacking, with an empty array for zero rows.
 export function arraySubquery(plan: QueryPlan, rows: Row[]): Value {
+  checkArraySize(rows.length);
   const elems = rows.map((row) => row[0]!);
   if (plan.columnTypes[0]!.kind !== "array" || elems.length === 0) return arrayValue(elems);
   const shape = { cur: null };
@@ -52875,19 +52871,11 @@ export function arraySubquery(plan: QueryPlan, rows: Row[]): Value {
 // 1-D array of the inputs, or — over array inputs, whose shapes the fold has already matched — the
 // inputs stacked into one more dimension (lower bound 1).
 export function finalizeArrayAgg(plan: AggPlan, elems: Value[]): Value {
-  if (plan === "arrayAgg") return arrayValue(elems.slice());
-  const first = elems[0] as { dims: number[]; lbounds: number[] };
-  const elements: Value[] = [];
-  // A subarray may exceed the runtime's maximum argument count.
-  for (const e of elems) {
-    for (const element of (e as { elements: Value[] }).elements) elements.push(element);
+  if (plan === "arrayAgg") {
+    checkArraySize(elems.length);
+    return arrayValue(elems.slice());
   }
-  return {
-    kind: "array",
-    dims: [elems.length, ...first.dims],
-    lbounds: [1, ...first.lbounds],
-    elements,
-  };
+  return stackArrays(elems as ArrayShape[]);
 }
 
 // MOMENT_STATS gives each one-argument statistical plan (aggregates.md §23; each aggregate kernel's,

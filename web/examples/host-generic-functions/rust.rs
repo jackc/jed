@@ -1,4 +1,4 @@
-use jed::{Database, Environment, HostFunction, MemoryOptions, Value, Volatility};
+use jed::{ArrayVal, Database, Environment, HostFunction, MemoryOptions, Value, Volatility};
 
 fn main() -> jed::Result<()> {
     let env = Environment::builder()
@@ -14,6 +14,25 @@ fn main() -> jed::Result<()> {
                         Value::Array(a) => a.elements.last().cloned().unwrap_or(Value::Null),
                         _ => Value::Null,
                     })
+                }),
+            )
+            .volatility(Volatility::Immutable),
+        )?
+        // Start each dimension at zero, preserving the elements in row-major order.
+        .register_function(
+            HostFunction::new(
+                "zero_based",
+                vec!["anyarray"],
+                "anyarray",
+                Box::new(|_ctx, args: &[Value]| -> jed::Result<Value> {
+                    let Value::Array(a) = &args[0] else {
+                        unreachable!("strict, and an array slot")
+                    };
+                    Ok(Value::Array(ArrayVal::try_new(
+                        a.dims.clone(),
+                        vec![0; a.ndim()],
+                        a.elements.clone(),
+                    )?))
                 }),
             )
             .volatility(Volatility::Immutable),
@@ -57,12 +76,21 @@ fn main() -> jed::Result<()> {
     let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
 
     for row in db.query(
-        "SELECT last_item(ARRAY['a', 'b']), halve(CAST(9 AS i16)), either(NULL, 2.5), either(CAST(1 AS i32), 2.5)",
+        "SELECT last_item(ARRAY['a', 'b']), halve(CAST(9 AS i16)),
+                either(NULL, 2.5), either(CAST(1 AS i32), 2.5),
+                (zero_based(ARRAY[ARRAY[1,2], ARRAY[3,4]]))[1][0]",
         &[],
     )? {
         let row = row?;
-        // b 4 2.5 1
-        println!("{} {} {} {}", row[0].render(), row[1].render(), row[2].render(), row[3].render());
+        // b 4 2.5 1 3
+        println!(
+            "{} {} {} {} {}",
+            row[0].render(),
+            row[1].render(),
+            row[2].render(),
+            row[3].render(),
+            row[4].render()
+        );
     }
     Ok(())
 }

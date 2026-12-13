@@ -1,6 +1,11 @@
 // generic-functions.ts — shared registration code, imported inside the database worker.
 // The public worker entry point is browser-safe and can also be imported on Node.
-import { intValue, nullValue, type EnvironmentBuilder } from 'jed-ts/browser/worker';
+import {
+  arrayValueWithShape,
+  intValue,
+  nullValue,
+  type EnvironmentBuilder
+} from 'jed-ts/browser/worker';
 
 export function configure(builder: EnvironmentBuilder): void {
   // last_item(anyarray) -> anyelement: the last element of an array of any type, returned as that
@@ -15,6 +20,20 @@ export function configure(builder: EnvironmentBuilder): void {
       return a.kind === 'array' && a.elements.length > 0
         ? a.elements[a.elements.length - 1]
         : nullValue();
+    }
+  });
+
+  // Start each dimension at zero, preserving the elements in row-major order.
+  builder.registerFunction({
+    name: 'zero_based',
+    argTypes: ['anyarray'],
+    result: 'anyarray',
+    volatility: 'immutable',
+    kernel: (_ctx, args) => {
+      const a = args[0];
+      if (a.kind !== 'array') return nullValue();
+      const lbounds = a.dims.map(() => 0);
+      return arrayValueWithShape(a.dims, lbounds, a.elements);
     }
   });
 
@@ -46,7 +65,8 @@ export function configure(builder: EnvironmentBuilder): void {
 // });
 // const r = await db.get(
 //   "SELECT last_item(ARRAY['a', 'b']) AS a, halve(CAST(9 AS i16)) AS b, " +
-//     'either(NULL, 2.5) AS c, either(CAST(1 AS i32), 2.5) AS d'
+//     'either(NULL, 2.5) AS c, either(CAST(1 AS i32), 2.5) AS d, ' +
+//     '(zero_based(ARRAY[ARRAY[1,2], ARRAY[3,4]]))[1][0] AS e'
 // );
-// console.log(r.a, r.b, String(r.c), String(r.d)); // b 4n 2.5 1
+// console.log(r.a, r.b, String(r.c), String(r.d), r.e); // b 4n 2.5 1 3n
 // await db.close();
