@@ -23,6 +23,14 @@ failing test the day it is written. Everything below follows from taking that li
 
 ## 1. The principle: a core only earns its place if it can *disagree*
 
+The requested December 12, 2026 refresh targets `d2ba131fb` (file format v91).
+The verification reports for [Ruby](../../impl/ruby-native/PARITY_UPDATE_2026-12-12.md),
+[Swift](../../impl/swift-native/VERIFICATION.md), [C#](../../impl/csharp-native/VERIFICATION.md)
+and [Java](../../impl/java-native/VERIFICATION.md) record SQL, host and storage
+coverage at that revision. [Haskell](haskell-native-experiment.md) remains
+intentionally incomplete. All five experiments remain opt-in. The original
+authorization dates and performance measurements below are historical.
+
 The [native Haskell experiment](haskell-native-experiment.md), authorized 2026-11-17 at
 `b0b51810c` (v55), is the first core chosen to *disagree* rather than to reach a host: its
 non-strict evaluator surfaces spec assumptions about evaluation, error and cost order that every
@@ -41,7 +49,7 @@ first value-object preview does not deliver the complete specialized-generics
 roadmap. Measurements, not that leaning, govern the experiment.
 
 The [native C# experiment](csharp-native-experiment.md), authorized 2026-11-12,
-is in progress under `impl/csharp-native`, with semantic baseline
+began under `impl/csharp-native` with semantic baseline
 `b1a6affca7725e0b07a4f734eddb1c569ef76bcf`. It follows the opt-in experimental
 lifecycle below. It does not expand the supported differential set or select
 production delivery. The C# performance estimates later in this document remain
@@ -55,7 +63,7 @@ feature maintenance obligation. Its recorded coverage applies to the experiment'
 source revision; it does not constitute promotion or a promise of current-feature
 parity. See [ruby-native-experiment.md](ruby-native-experiment.md).
 
-The approved [native Swift experiment](swift-native-experiment.md) is frozen at
+The approved [native Swift experiment](swift-native-experiment.md) was first frozen at
 `3db8fc2d2653475abc5e9d43049254ccd1e92387` against its recorded semantic baseline,
 including Linux storage, encryption and page-service behavior, independently of Ruby's
 coverage. [Linux verification](../../impl/swift-native/VERIFICATION.md) and the
