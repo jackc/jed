@@ -24,9 +24,10 @@ rows, K=100, cross-engine checksum equality, and the scan-dominated timing/memor
 canonical record for the `bench/` subsystem.
 
 **Go packed integer folds.** `mise run bench:go-leaves` builds the default scalar
-and opt-in SIMD executables, prepares the jed datasets and compares the four
+and opt-in SIMD executables, prepares the jed datasets and compares the
 `full_scan_` queries and `index_range_nonselective` with the standard checksum and
-diff reporter. Each reads one million rows from `large.orders`. See
+diff reporter. The five `full_scan_offset_` queries each build a scratch table
+with 100,000 rows. All other queries read one million rows from `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
 for eligibility.
 
@@ -79,6 +80,28 @@ All answer checksums matched.
 The scalar loop made unfiltered COUNT plus SUM 19× faster. SIMD cut the
 remaining time by 27%. COUNT(*) alone uses batch lengths in both builds.
 It still visits the same tree pages and checks cancellation every 256 rows.
+
+**Base plus offsets (2026-12-13).** The five scratch workloads use signed
+int32 values in the range −125 to 125 or −30,000 to 30,000. Each filter
+selects nonnegative values for COUNT and SUM. Times below are **microseconds**
+per 100,000 rows, excluding setup. Same machine, toolchain, CPU pinning and
+median of three means, with the second run reversed. The baseline was the
+default build of `073a1c8f5`. All answer checksums matched.
+
+| Query | Baseline | Scalar offsets | SIMD offsets (AVX2) |
+|---|---:|---:|---:|
+| `full_scan_offset_u8_filter` | 3576.3 | 79.7 | 24.9 |
+| `full_scan_offset_u16_filter` | 3210.6 | 100.2 | 29.6 |
+| `full_scan_offset_u16_sum` | 1525.2 | 49.8 | 19.2 |
+| `full_scan_offset_u8_minmax` | 2675.2 | 70.6 | 26.9 |
+| `full_scan_offset_u16_minmax` | 2920.7 | 74.2 | 27.6 |
+
+Reading offsets directly sped up the default build by 31–45×. SIMD cut a
+further 62–70% from the scalar time. A variable shift in the first filter
+loop caused an AVX to SSE transition on each iteration, taking over 1 ms
+per query. Fixed shifts for the two widths avoided that transition. In a
+separate five-run comparison of each build against its previous version,
+the five control queries over one million rows moved between −4.1% and +3.4%.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

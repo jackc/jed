@@ -9,3 +9,11 @@ func leafMinMax32(body []byte) (uint32, uint32) {
 func leafRange32(body []byte, f rangeFold32) (int, int64) {
 	return scalarRange32(body, f)
 }
+
+func leafOffsetMinMax(body []byte, width int) (uint32, uint32) {
+	return scalarOffsetMinMax(body, width)
+}
+
+func leafOffsetRange(body []byte, width int, f rangeFold32) (int, uint32) {
+	return scalarOffsetRange(body, width, f)
+}

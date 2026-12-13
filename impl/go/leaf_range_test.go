@@ -66,7 +66,8 @@ func TestLeafRange32OverflowFallback(t *testing.T) {
 		count := &acc{plan: planCountStar, count: 13}
 		sum := &acc{plan: planSumInt, sumInt: initial, seen: true}
 		m := newMeter()
-		if n, ok := f.fold(body[:], []*acc{count, sum}, m); ok || n != 0 || count.count != 13 || sum.sumInt != initial || m.Accrued != 0 {
+		run := leafRun32{body: body[:], width: 4, n: 2}
+		if n, ok := f.fold(&run, []*acc{count, sum}, m); ok || n != 0 || count.count != 13 || sum.sumInt != initial || m.Accrued != 0 {
 			t.Fatal("unsafe batch advanced before fallback")
 		}
 		if err := sum.fold(IntValue(int64(x)), m); err == nil {

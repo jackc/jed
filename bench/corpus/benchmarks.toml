@@ -2222,6 +2222,93 @@ gen = "int_uniform"
 min = 0
 max = 99999
 
+# Repeated signed ranges fit in one or two bytes relative to the leaf minimum.
+# Keep the same row count and schema for the filtered and unfiltered scans.
+[[bench]]
+name = "full_scan_offset_u8_filter"
+description = "Filtered count and sum over one-byte offsets"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v) FROM offset_orders WHERE v >= 0"
+warmup = 5
+iterations = 75
+seed = 4381
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS offset_orders",
+  "CREATE TABLE offset_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO offset_orders SELECT g, g * 73 % 251 - 125 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_offset_u16_filter"
+description = "Filtered count and sum over two-byte offsets"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v) FROM offset_orders WHERE v >= 0"
+warmup = 5
+iterations = 75
+seed = 4382
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS offset_orders",
+  "CREATE TABLE offset_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO offset_orders SELECT g, g * 179 % 60001 - 30000 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_offset_u16_sum"
+description = "Unfiltered count and sum over two-byte offsets"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v) FROM offset_orders"
+warmup = 5
+iterations = 75
+seed = 4383
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS offset_orders",
+  "CREATE TABLE offset_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO offset_orders SELECT g, g * 179 % 60001 - 30000 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_offset_u8_minmax"
+description = "Extrema over one-byte offsets"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(v), max(v) FROM offset_orders"
+warmup = 5
+iterations = 75
+seed = 4384
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS offset_orders",
+  "CREATE TABLE offset_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO offset_orders SELECT g, g * 73 % 251 - 125 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_offset_u16_minmax"
+description = "Extrema over two-byte offsets"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(v), max(v) FROM offset_orders"
+warmup = 5
+iterations = 75
+seed = 4385
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS offset_orders",
+  "CREATE TABLE offset_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO offset_orders SELECT g, g * 179 % 60001 - 30000 FROM generate_series(1, 100000) AS g"
+]
+
 # Grouped aggregates over the 1M-row table (benchmarks.md §11). The low-cardinality lane folds every
 # row into 100 groups (an expression key, amount / 1000) and returns all of them; the high-cardinality
 # lane builds ~100k customer groups and a HAVING keeps the ~0.3% busiest, so its cost is the grouping,

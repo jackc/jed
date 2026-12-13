@@ -106,8 +106,8 @@ func rangePredicate32(op binaryOp, k uint32) (rangeFold32, bool) {
 // mutating any accumulator if a guard or any intermediate SUM could trap.
 // The ordinary loop then sees exactly the same prefix, including the case
 // where a later value would have canceled a transient overflow.
-func (f rangeFold32) fold(body []byte, accs []*acc, m *costMeter) (int, bool) {
-	n := int64(len(body) / 4)
+func (f rangeFold32) fold(run *leafRun32, accs []*acc, m *costMeter) (int, bool) {
+	n := int64(run.n)
 	if f.charge != 0 && m.pendingTrips(n*f.charge) {
 		return 0, false
 	}
@@ -118,7 +118,13 @@ func (f rangeFold32) fold(body []byte, accs []*acc, m *costMeter) (int, bool) {
 			}
 		}
 	}
-	count, sum := leafRange32(body, f)
+	var count int
+	var sum int64
+	if run.width == 4 {
+		count, sum = leafRange32(run.body, f)
+	} else {
+		count, sum = run.offsetCountSum(f)
+	}
 	if f.charge != 0 {
 		m.Charge(n * f.charge)
 	}

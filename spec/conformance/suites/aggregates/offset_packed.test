@@ -1,0 +1,72 @@
+# Constant, one-byte and two-byte offsets over 257 rows. Each comparison
+# charges all rows, and each aggregate charges the surviving rows.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.update, query.set_returning, query.select, query.aggregates, types.i32, expr.arithmetic, query.where_eq, query.comparison_order, resource.cost_metering
+
+statement ok
+CREATE TABLE narrow (id i32 PRIMARY KEY, c i32, v i32, w i32)
+
+statement ok
+INSERT INTO narrow SELECT g, -7, g % 101 - 50, (g - 129) * 200 FROM generate_series(1, 257) AS g
+
+# cost: 773
+query II nosort
+SELECT count(c), sum(c) FROM narrow
+----
+257
+-1799
+
+# cost: 516
+query II nosort
+SELECT count(*), sum(c) FROM narrow WHERE c <> -7
+----
+0
+NULL
+
+# cost: 773
+query II nosort
+SELECT min(v), max(v) FROM narrow
+----
+-50
+50
+
+# cost: 774
+query II nosort
+SELECT count(*), sum(w) FROM narrow WHERE w >= 0
+----
+129
+1651200
+
+# Outliers replace the offset at the first and last row of a batch.
+statement ok
+UPDATE narrow SET c = 800000000, v = -900000000, w = 1500000000 WHERE id = 256
+
+statement ok
+UPDATE narrow SET c = -800000000, v = 900000000, w = -1500000000 WHERE id = 257
+
+# cost: 773
+query II nosort
+SELECT min(c), max(c) FROM narrow
+----
+-800000000
+800000000
+
+# cost: 773
+query II nosort
+SELECT count(v), sum(v) FROM narrow
+----
+257
+-1219
+
+# cost: 520
+query II nosort
+SELECT count(*), sum(c) FROM narrow WHERE c <> -7
+----
+2
+0
+
+# cost: 518
+query II nosort
+SELECT count(*), sum(w) FROM narrow WHERE w > 25600
+----
+1
+1500000000

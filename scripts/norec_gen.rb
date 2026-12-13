@@ -232,6 +232,7 @@
 #   leaf_minmax — bare integer extrema agree with expression operands over the same packed leaves.
 #   leaf_range — filtered counts and sums agree with a comparison over an arithmetic expression.
 #   leaf_sum — unfiltered counts and sums agree with expression aggregates across mixed leaves.
+#   leaf_offset — packed integer aggregates agree across constant and narrow runs with outliers.
 #   constant_folding — an expression whose operands are all literals folds to a constant at plan time
 #              (planner.md §3.7); the same expression with every literal bound as a parameter is
 #              evaluated per row. Random arithmetic / CASE / COALESCE / NULL trees compared with a
@@ -429,6 +430,7 @@ DISK_SCENARIOS = {
   "leaf_minmax" => [{}],
   "leaf_range" => [{}],
   "leaf_sum" => [{}],
+  "leaf_offset" => [{}],
   "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }],
   "topk" => [{}],
   "distinct_on_order" => [{}],
@@ -6744,11 +6746,38 @@ def seed_leaf_integers(seed, description, extra = [])
   values = Array.new(rng.rand(1600..2000)) { rng.rand(-900_000_000..900_000_000) }
   values.concat(Array.new(1100) { rng.rand(5).zero? ? nil : rng.rand(-30..30) })
   values[-1] = seed.even? ? 1_000_000_000 : -1_000_000_000
+  insert_leaf_integers(out, values)
+  [out, values.compact, values.length]
+end
+
+def insert_leaf_integers(out, values)
   values.each_index.each_slice(400) do |ids|
     rows = ids.map { |i| "(#{i}, #{values[i] || 'NULL'})" }
     stmt(out, "INSERT INTO t VALUES #{rows.join(', ')}")
   end
-  [out, values.compact, values.length]
+end
+
+def gen_leaf_offset(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.aggregates types.i32 expr.arithmetic query.comparison_order]
+  out = header(seed, req, "base plus offsets with exceptions")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)")
+  values = [0, 125, 30_000].flat_map do |radius|
+    run = Array.new(3000) { rng.rand(-radius..radius) }
+    run[rng.rand(100..1000)] = -2_000_000_000
+    run[rng.rand(2000..2900)] = 2_000_000_000
+    run
+  end
+  insert_leaf_integers(out, values)
+  k = rng.rand(-100..100)
+  matches = values.select { |v| v >= k }
+  ["v", "(v + 0)"].each do |arg|
+    q(out, "II", "SELECT min(#{arg}), max(#{arg}) FROM t", values.minmax.map(&:to_s))
+    q(out, "II", "SELECT count(#{arg}), sum(#{arg}) FROM t", [values.length.to_s, values.sum.to_s])
+    q(out, "II", "SELECT count(*), sum(v) FROM t WHERE #{arg} >= #{k}", [matches.length.to_s, matches.sum.to_s])
+  end
+  out.join("\n") + "\n"
 end
 
 def gen_leaf_minmax(seed)
@@ -8341,6 +8370,7 @@ SCENARIOS = {
   "leaf_minmax" => method(:gen_leaf_minmax),
   "leaf_range" => method(:gen_leaf_range),
   "leaf_sum" => method(:gen_leaf_sum),
+  "leaf_offset" => method(:gen_leaf_offset),
   "constant_folding" => method(:gen_constant_folding),
   "contradiction" => method(:gen_contradiction),
   "conjunct_order" => method(:gen_conjunct_order),

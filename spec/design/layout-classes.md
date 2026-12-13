@@ -447,6 +447,16 @@ dense int32 region without NULLs, use the same length for the count and
 the sum's bias correction. Skip the comparison and mask entirely. Keep the
 filtered fold's prefix overflow check and per-record fallback.
 
+**Go experiment — base plus offsets.** Apply the same int32 folds to
+non-NULL regions of [kinds 1 and 6](../fileformat/format.md#leaf-node-page_type--2).
+The base is common to a run, so find extrema among the unsigned offsets,
+subtract the base from a comparison's lower bound modulo 2³², and add
+the signed base once per match when forming the sum. A zero-width run
+is constant. Split at each kind 6 exception and consume its stored value
+in order, ignoring its placeholder offset. These splits leave the global
+256-row checkpoints unchanged. Keep the same prefix overflow guard and
+decline regions whose base plus offset could exceed the column width.
+
 ### 7.7 Verification
 
 - Every vector kernel has a scalar twin, and a per-core battery runs each lane-eligible statement

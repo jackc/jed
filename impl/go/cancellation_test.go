@@ -327,6 +327,8 @@ func TestCancellationBatchCheckpoints(t *testing.T) {
 		"SELECT count(*) FROM t",
 		"SELECT count(*), sum(wide) FROM t",
 		"SELECT sum(v), count(*) FROM t",
+		"SELECT count(*), sum(v) FROM t WHERE v >= 3",
+		"SELECT min(v), max(v) FROM t",
 		"SELECT v FROM t",
 		"SELECT v, count(*) FROM t GROUP BY v",
 		"SELECT min(wide), max(wide) FROM t",

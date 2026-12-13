@@ -40,8 +40,13 @@ func leafInt32Type(t *colType) bool {
 // foldMinMax32 reads the same sign-flipped unsigned words as the base-plus-
 // offsets codec. Restore the type only for the winners. Integer comparisons
 // charge no size-dependent work, and aggColumnar charges every input row.
-func foldMinMax32(body []byte, ty *colType, accs []*acc, m *costMeter) error {
-	lo, hi := leafMinMax32(body)
+func foldMinMax32(run *leafRun32, ty *colType, accs []*acc, m *costMeter) error {
+	var lo, hi uint32
+	if run.width == 4 {
+		lo, hi = leafMinMax32(run.body)
+	} else {
+		lo, hi = run.offsetMinMax()
+	}
 	for _, a := range accs {
 		u := lo
 		if a.plan == planMax {

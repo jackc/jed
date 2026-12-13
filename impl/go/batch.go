@@ -670,19 +670,19 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			if extrema || countSum {
 				leaf = func(n *pnode, first, last int) (int, error) {
-					var body []byte
+					var region *paxRegion
 					if col >= 0 {
 						if n.packed == nil {
 							return 0, nil
 						}
-						r := &n.packed.dirs.regions[col]
-						if r.width != 4 || r.body == nil || !zeroBytes(r.bitmap) {
+						region = &n.packed.dirs.regions[col]
+						if !region.canFold32() {
 							return 0, nil
 						}
-						body = r.body
 					}
 					// Split at the same global checkpoints as the record callback, including
 					// when a previous leaf used the fallback or ended partway through a batch.
+					var run leafRun32
 					for i := first; i < last; {
 						if visited&255 == 0 {
 							if err := checkpoint(); err != nil {
@@ -690,6 +690,13 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							}
 						}
 						end := min(last, i+256-(visited&255))
+						if region != nil && region.isFOR {
+							run = region.offsetRun32(i, end)
+							end = i + run.n
+						} else if region != nil {
+							run.body = region.body[i*4 : end*4]
+							run.width, run.n = 4, end-i
+						}
 						kept := end - i
 						switch {
 						case col < 0: // COUNT(*) alone needs no column.
@@ -697,12 +704,12 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 								a.count += int64(kept)
 							}
 						case extrema:
-							if err := foldMinMax32(body[i*4:end*4], &store.colTypes[col], accs, meter); err != nil {
+							if err := foldMinMax32(&run, &store.colTypes[col], accs, meter); err != nil {
 								return i - first, err
 							}
 						default:
 							var folded bool
-							kept, folded = selection.fold(body[i*4:end*4], accs, meter)
+							kept, folded = selection.fold(&run, accs, meter)
 							if !folded {
 								return i - first, nil // resume at i with the ordinary record callback
 							}
