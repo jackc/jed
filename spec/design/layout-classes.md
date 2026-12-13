@@ -436,8 +436,8 @@ The sign-flipped words can be summed as unsigned values widened to 64 bits by
 subtracting 2³¹ per match from the total. Before changing state, require enough
 room in each running sum for *every prefix* of the batch even at the extremes
 of int32. Otherwise resume per-record execution at the start of that batch,
-preserving the first overflow even if later rows would cancel it. Keep the same
-fallback for NULLs, compressed regions and unrecognized comparisons.
+preserving the first overflow even if later rows would cancel it. Unrecognized
+comparisons keep the per-record path.
 
 **Go experiment — unfiltered count and sum.** Without a predicate, the
 number of rows in each batch is already known. For `COUNT(*)` alone, add
@@ -448,7 +448,7 @@ the sum's bias correction. Skip the comparison and mask entirely. Keep the
 filtered fold's prefix overflow check and per-record fallback.
 
 **Go experiment — base plus offsets.** Apply the same int32 folds to
-non-NULL regions of [kinds 1 and 6](../fileformat/format.md#leaf-node-page_type--2).
+regions of [kinds 1 and 6](../fileformat/format.md#leaf-node-page_type--2).
 The base is common to a run, so find extrema among the unsigned offsets,
 subtract the base from a comparison's lower bound modulo 2³², and add
 the signed base once per match when forming the sum. A zero-width run
@@ -456,6 +456,17 @@ is constant. Split at each kind 6 exception and consume its stored value
 in order, ignoring its placeholder offset. These splits leave the global
 256-row checkpoints unchanged. Keep the same prefix overflow guard and
 decline regions whose base plus offset could exceed the column width.
+
+**Go experiment — nullable integer columns.** For each run in a nullable
+region, use the MSB-first null bitmap to select present slots in scan order.
+Keep offsets at their stored width. At most 256 slots (1 KiB) of scratch
+space suffice. Counting a column without a predicate needs only the bitmap,
+as does counting repetitions of a constant. Runs with no present values
+leave SUM and extrema unchanged. Without a predicate, every row contributes
+to `COUNT(*)` and each aggregate's cost. With a comparison, every row pays
+for the comparison, but only matching present rows reach the aggregates.
+Even a comparison covering the entire int32 range rejects NULLs. Keep the
+original row positions for cancellation, exception handling and fallback.
 
 ### 7.7 Verification
 

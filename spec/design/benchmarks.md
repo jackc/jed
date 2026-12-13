@@ -26,8 +26,9 @@ canonical record for the `bench/` subsystem.
 **Go packed integer folds.** `mise run bench:go-leaves` builds the default scalar
 and opt-in SIMD executables, prepares the jed datasets and compares the
 `full_scan_` queries and `index_range_nonselective` with the standard checksum and
-diff reporter. The five `full_scan_offset_` queries each build a scratch table
-with 100,000 rows. All other queries read one million rows from `large.orders`. See
+diff reporter. The `full_scan_offset_` and `full_scan_nullable_` queries each
+build a scratch table with 100,000 rows. All other queries read one million
+rows from `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
 for eligibility.
 
@@ -102,6 +103,29 @@ loop caused an AVX to SSE transition on each iteration, taking over 1 ms
 per query. Fixed shifts for the two widths avoided that transition. In a
 separate five-run comparison of each build against its previous version,
 the five control queries over one million rows moved between −4.1% and +3.4%.
+
+**Nullable integer columns (2026-12-13).** The six `full_scan_nullable_`
+queries use a repeating pattern of NULL positions on 100,000 rows. Times
+are microseconds per query, excluding setup. Same machine, toolchain and
+CPU pinning as above. The baseline was the default build of `1e0b8c8b6`.
+We took the median of three means, reversing the build order on the second
+run. All answer checksums matched.
+
+| Query suffix | Approx. NULLs | Baseline | Scalar | SIMD (AVX2) |
+|---|---:|---:|---:|---:|
+| `plain_sparse` | 1% | 3674.5 | 104.1 | 48.5 |
+| `plain_mixed` | 50% | 3459.6 | 135.6 | 110.6 |
+| `offset_sum` | 10% | 2048.2 | 87.6 | 61.7 |
+| `offset_minmax` | 50% | 2213.4 | 107.0 | 90.7 |
+| `count` | 50% | 1292.8 | 22.6 | 23.2 |
+| `offset_filter` | 90% | 2410.5 | 62.0 | 62.2 |
+
+The default build sped up by 21–57×. On the plain filtered scans SIMD
+cut a further 53% with sparse NULLs and 18% with half the rows NULL.
+Both builds count present values directly from the bitmap. At 90% NULLs,
+few values remain per batch and the two builds took about the same time.
+Across five alternating runs, the ten non-NULL controls moved between
+−2.0% and +3.7% relative to the previous version of each build.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

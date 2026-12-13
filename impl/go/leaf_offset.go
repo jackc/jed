@@ -5,7 +5,7 @@ import (
 	"math"
 )
 
-// A leafRun32 borrows up to 256 consecutive non-NULL slots. Width 4 holds
+// A leafRun32 holds up to 256 slots from a page or bitmap selection. Width 4 holds
 // plain sign-flipped words, 1 and 2 hold offsets, and 0 repeats the base.
 type leafRun32 struct {
 	body     []byte
@@ -14,7 +14,7 @@ type leafRun32 struct {
 }
 
 func (r *paxRegion) canFold32() bool {
-	if r.width != 4 || !zeroBytes(r.bitmap) {
+	if r.width != 4 {
 		return false
 	}
 	if !r.isFOR {

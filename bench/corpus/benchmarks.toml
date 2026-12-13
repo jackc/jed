@@ -2309,6 +2309,110 @@ setup_sql = [
   "INSERT INTO offset_orders SELECT g, g * 179 % 60001 - 30000 FROM generate_series(1, 100000) AS g"
 ]
 
+# A fixed pattern spreads NULLs across leaf and batch boundaries. The two
+# plain scans use the same values and predicate at different NULL densities.
+[[bench]]
+name = "full_scan_nullable_plain_sparse"
+description = "Filtered count and sum, plain int32, 1% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v) FROM nullable_orders WHERE v >= 0"
+warmup = 5
+iterations = 75
+seed = 4461
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 10 THEN NULL ELSE (g * 73 % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_nullable_plain_mixed"
+description = "Filtered count and sum, plain int32, 50% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v) FROM nullable_orders WHERE v >= 0"
+warmup = 5
+iterations = 75
+seed = 4462
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 505 THEN NULL ELSE (g * 73 % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_nullable_offset_sum"
+description = "Unfiltered counts and sum, two-byte offsets, 10% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), count(v), sum(v) FROM nullable_orders"
+warmup = 5
+iterations = 75
+seed = 4463
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 101 THEN NULL ELSE g * 179 % 60001 - 30000 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_nullable_offset_minmax"
+description = "Extrema, one-byte offsets, 50% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(v), max(v) FROM nullable_orders"
+warmup = 5
+iterations = 75
+seed = 4464
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 505 THEN NULL ELSE g * 73 % 251 - 125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_nullable_count"
+description = "Count rows and present values, 50% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), count(v) FROM nullable_orders"
+warmup = 5
+iterations = 75
+seed = 4465
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 505 THEN NULL ELSE g * 73 % 251 - 125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_nullable_offset_filter"
+description = "Filtered count and sum, two-byte offsets, 90% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v) FROM nullable_orders WHERE v >= 0"
+warmup = 5
+iterations = 75
+seed = 4466
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 908 THEN NULL ELSE g * 179 % 60001 - 30000 END FROM generate_series(1, 100000) AS g"
+]
+
 # Grouped aggregates over the 1M-row table (benchmarks.md §11). The low-cardinality lane folds every
 # row into 100 groups (an expression key, amount / 1000) and returns all of them; the high-cardinality
 # lane builds ~100k customer groups and a HAVING keeps the ~0.3% busiest, so its cost is the grouping,

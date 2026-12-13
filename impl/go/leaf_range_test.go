@@ -54,7 +54,7 @@ func TestLeafRange32(t *testing.T) {
 // A prefix can overflow even when the net change is zero. No accumulator
 // or charge may advance before the ordinary callback replays the batch.
 func TestLeafRange32OverflowFallback(t *testing.T) {
-	f := rangeFold32{sum: true, span: math.MaxUint32, charge: costs.OperatorEval}
+	f := rangeFold32{sum: true, filtered: true, span: math.MaxUint32, charge: costs.OperatorEval}
 	for _, initial := range []int64{math.MaxInt64, math.MinInt64} {
 		var body [8]byte
 		x := int32(1)
@@ -67,7 +67,7 @@ func TestLeafRange32OverflowFallback(t *testing.T) {
 		sum := &acc{plan: planSumInt, sumInt: initial, seen: true}
 		m := newMeter()
 		run := leafRun32{body: body[:], width: 4, n: 2}
-		if n, ok := f.fold(&run, []*acc{count, sum}, m); ok || n != 0 || count.count != 13 || sum.sumInt != initial || m.Accrued != 0 {
+		if n, ok := f.fold(&run, 2, []*acc{count, sum}, m); ok || n != 0 || count.count != 13 || sum.sumInt != initial || m.Accrued != 0 {
 			t.Fatal("unsafe batch advanced before fallback")
 		}
 		if err := sum.fold(IntValue(int64(x)), m); err == nil {

@@ -50,12 +50,7 @@ func TestLeafOffset32(t *testing.T) {
 					}
 				}
 			}
-			r.bitmap = []byte{128}
-			if r.canFold32() {
-				t.Fatal("nullable region accepted")
-			}
 			if width != 0 {
-				r.bitmap = nil
 				r.forBase = math.MaxUint32
 				if r.canFold32() {
 					t.Fatal("possible overflow accepted")

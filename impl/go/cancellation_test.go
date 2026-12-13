@@ -318,7 +318,10 @@ func TestCancellationBatchCheckpoints(t *testing.T) {
 	db := memDB()
 	defer db.Close()
 	bg := context.Background()
-	for _, sql := range []string{"CREATE TABLE t (id i32 PRIMARY KEY, v i32, wide i32)", "INSERT INTO t SELECT i, i % 7, i * 10000 FROM generate_series(1, 20000) AS g(i)"} {
+	for _, sql := range []string{
+		"CREATE TABLE t (id i32 PRIMARY KEY, v i32, wide i32, sparse i32)",
+		"INSERT INTO t SELECT i, i % 7, i * 10000, CASE WHEN i % 3 = 0 THEN i ELSE NULL END FROM generate_series(1, 20000) AS g(i)",
+	} {
 		if _, err := db.Exec(bg, sql); err != nil {
 			t.Fatal(err)
 		}
@@ -333,6 +336,8 @@ func TestCancellationBatchCheckpoints(t *testing.T) {
 		"SELECT v, count(*) FROM t GROUP BY v",
 		"SELECT min(wide), max(wide) FROM t",
 		"SELECT count(*), sum(wide) FROM t WHERE wide > 4000000",
+		"SELECT count(*), count(sparse), sum(sparse) FROM t",
+		"SELECT count(*), sum(sparse) FROM t WHERE sparse > 5",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			s := mustSession(db, SessionOptions{})

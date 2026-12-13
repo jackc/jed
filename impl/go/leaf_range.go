@@ -11,6 +11,7 @@ type rangeFold32 struct {
 	start, span uint32
 	charge      int64
 	sum         bool
+	filtered    bool // even a full-width comparison rejects NULLs
 }
 
 // compileRangeFold32 runs after vectorizedAggEligible and operand bounds checks.
@@ -80,6 +81,7 @@ func compileComparison32(e *rExpr, types []colType, env *evalEnv) (int, rangeFol
 		return 0, rangeFold32{}, false
 	}
 	f.charge = operatorCost(e.op.catalogName()) + charge
+	f.filtered = true
 	return c, f, true
 }
 
@@ -102,13 +104,14 @@ func rangePredicate32(op binaryOp, k uint32) (rangeFold32, bool) {
 	return rangeFold32{}, false
 }
 
-// fold consumes at most 256 non-NULL slots. Decline before charging or
+// fold consumes the present slots of at most 256 rows. Decline before charging or
 // mutating any accumulator if a guard or any intermediate SUM could trap.
 // The ordinary loop then sees exactly the same prefix, including the case
 // where a later value would have canceled a transient overflow.
-func (f rangeFold32) fold(run *leafRun32, accs []*acc, m *costMeter) (int, bool) {
+func (f rangeFold32) fold(run *leafRun32, rows int, accs []*acc, m *costMeter) (int, bool) {
 	n := int64(run.n)
-	if f.charge != 0 && m.pendingTrips(n*f.charge) {
+	charge := int64(rows) * f.charge
+	if f.filtered && m.pendingTrips(charge) {
 		return 0, false
 	}
 	if f.sum {
@@ -120,25 +123,34 @@ func (f rangeFold32) fold(run *leafRun32, accs []*acc, m *costMeter) (int, bool)
 	}
 	var count int
 	var sum int64
-	if run.width == 4 {
+	if !f.filtered && !f.sum {
+		count = run.n
+	} else if run.width == 4 {
 		count, sum = leafRange32(run.body, f)
 	} else {
 		count, sum = run.offsetCountSum(f)
 	}
-	if f.charge != 0 {
-		m.Charge(n * f.charge)
+	kept := rows
+	if f.filtered {
+		m.Charge(charge)
+		kept = count
 	}
-	if count != 0 {
+	if kept != 0 {
 		for _, a := range accs {
-			if a.plan == planSumInt {
-				a.seen = true
-				a.sumInt += sum
-			} else {
+			switch a.plan {
+			case planCountStar:
+				a.count += int64(kept)
+			case planCount:
 				a.count += int64(count)
+			case planSumInt:
+				if count != 0 {
+					a.seen = true
+					a.sumInt += sum
+				}
 			}
 		}
 	}
-	return count, true
+	return kept, true
 }
 
 func scalarRange32(body []byte, f rangeFold32) (count int, sum int64) {

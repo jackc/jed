@@ -1,0 +1,80 @@
+# 257 rows cross a batch boundary. Every third row is NULL, exercising
+# every position within a bitmap byte. v is plain, w uses one-byte offsets
+# with an exception, and z is entirely NULL.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.update, query.set_returning, query.select, query.aggregates, types.i32, expr.arithmetic, expr.case, query.where_eq, query.comparison_order, resource.cost_metering
+
+statement ok
+CREATE TABLE samples (id i32 PRIMARY KEY, v i32, w i32, z i32)
+
+statement ok
+INSERT INTO samples SELECT g, CASE WHEN g % 3 = 0 THEN NULL ELSE (g - 129) * 10000000 END, CASE WHEN g % 3 = 0 THEN NULL ELSE g % 17 END, NULL FROM generate_series(1, 257) AS g
+
+statement ok
+UPDATE samples SET w = -2000000000 WHERE id = 257
+
+# All 257 rows pay for each aggregate, even when only 172 contribute values.
+# cost: 1030
+query III nosort
+SELECT count(*), count(v), sum(v) FROM samples
+----
+257
+172
+0
+
+# cost: 773
+query II nosort
+SELECT count(*), count(w) FROM samples
+----
+257
+172
+
+# cost: 773
+query II nosort
+SELECT min(v), max(v) FROM samples
+----
+-1280000000
+1280000000
+
+# cost: 773
+query II nosort
+SELECT min(w), max(w) FROM samples
+----
+-2000000000
+16
+
+# A predicate covering the full integer range still excludes NULLs.
+# cost: 860
+query II nosort
+SELECT count(*), sum(v) FROM samples WHERE v <= 2147483647
+----
+172
+0
+
+# cost: 840
+query II nosort
+SELECT count(*), sum(w) FROM samples WHERE w <> 0
+----
+162
+-1999998639
+
+# cost: 1030
+query III nosort
+SELECT count(*), count(z), sum(z) FROM samples
+----
+257
+0
+NULL
+
+# cost: 773
+query II nosort
+SELECT min(z), max(z) FROM samples
+----
+NULL
+NULL
+
+# cost: 516
+query II nosort
+SELECT count(*), sum(z) FROM samples WHERE z >= 0
+----
+0
+NULL

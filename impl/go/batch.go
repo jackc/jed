@@ -669,8 +669,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				col, selection, countSum = compileRangeFold32(plan, store.colTypes, env)
 			}
 			if extrema || countSum {
+				var present [256 * 4]byte
+				needValues := extrema || selection.sum || selection.filtered
 				leaf = func(n *pnode, first, last int) (int, error) {
 					var region *paxRegion
+					var nulls []byte
 					if col >= 0 {
 						if n.packed == nil {
 							return 0, nil
@@ -678,6 +681,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						region = &n.packed.dirs.regions[col]
 						if !region.canFold32() {
 							return 0, nil
+						}
+						if !zeroBytes(region.bitmap) {
+							nulls = region.bitmap
 						}
 					}
 					// Split at the same global checkpoints as the record callback, including
@@ -690,12 +696,18 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							}
 						}
 						end := min(last, i+256-(visited&255))
-						if region != nil && region.isFOR {
+						if !needValues {
+							// COUNT alone only needs nullness, even at a stored exception.
+							run.n = end - i
+						} else if region.isFOR {
 							run = region.offsetRun32(i, end)
 							end = i + run.n
-						} else if region != nil {
+						} else {
 							run.body = region.body[i*4 : end*4]
 							run.width, run.n = 4, end-i
+						}
+						if nulls != nil {
+							run = run.selectPresent(nulls, i, &present)
 						}
 						kept := end - i
 						switch {
@@ -704,12 +716,15 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 								a.count += int64(kept)
 							}
 						case extrema:
+							if run.n == 0 {
+								break
+							}
 							if err := foldMinMax32(&run, &store.colTypes[col], accs, meter); err != nil {
 								return i - first, err
 							}
 						default:
 							var folded bool
-							kept, folded = selection.fold(&run, accs, meter)
+							kept, folded = selection.fold(&run, end-i, accs, meter)
 							if !folded {
 								return i - first, nil // resume at i with the ordinary record callback
 							}
