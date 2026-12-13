@@ -8,6 +8,7 @@ internal sealed class ExplainNode(string label, string detail, long rows, long c
 {
     internal string Label { get; } = label;
     internal string Detail { get; set; } = detail.Length == 0 ? "-" : detail;
+    internal long? SetRowCost { get; init; }
     internal long EstimatedRows { get; set; } = Math.Max(0, rows);
     internal long LogicalRows { get; set; } = Math.Max(0, rows);
     internal long EstimatedCost { get; set; } = Math.Max(0, cost);

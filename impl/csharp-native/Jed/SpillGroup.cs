@@ -119,11 +119,16 @@ internal static class SpillGroup
                         continue;
                     }
                     var value = aggregate.Argument is null ? SqlValue.Integer(1) : await Evaluate.ExprAsync(aggregate.Argument, meter, row: row).ConfigureAwait(false);
-                    if (aggregate.Extra is { Length: > 0 }) { meter.Charge(Costs.OperatorEval); meter.Guard(); }
+                    if (aggregate.Extra is { Length: > 0 } && aggregate.Direct is null) { meter.Charge(Costs.OperatorEval); meter.Guard(); }
                     var extra = aggregate.Extra is { Length: > 0 } extraExpressions ? new SqlValue[extraExpressions.Length] : Array.Empty<SqlValue>();
                     for (var e = 0; e < extra.Length; e++) extra[e] = await Evaluate.ExprAsync(aggregate.Extra![e], meter, row: row).ConfigureAwait(false);
                     var order = aggregate.Order ?? []; var orderKeys = order.Length == 0 ? Array.Empty<SortValue>() : new SortValue[order.Length];
-                    for (var k = 0; k < order.Length; k++) orderKeys[k] = CollationRules.Decorate(await Evaluate.ExprAsync(order[k].Expression, meter, row: row).ConfigureAwait(false), order[k].Expression, meter);
+                    for (var k = 0; k < order.Length; k++)
+                    {
+                        var keyValue = aggregate.Direct is not null ? k == 0 ? value : extra[k - 1] :
+                            await Evaluate.ExprAsync(order[k].Expression, meter, row: row).ConfigureAwait(false);
+                        orderKeys[k] = CollationRules.Decorate(keyValue, order[k].Expression, meter);
+                    }
                     if (aggregate.Distinct)
                     {
                         GroupExecution.ChargeKey(value, meter); foreach (var item in extra) GroupExecution.ChargeKey(item, meter);

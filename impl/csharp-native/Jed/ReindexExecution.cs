@@ -67,7 +67,15 @@ internal static partial class StatementExecution
             if (index.Gist is { } gist) pending.RetiredPages.UnionWith(await gist.PagesAsync(token).ConfigureAwait(false));
             pending.IndexTrees.Remove(index.Name);
             dependencies.AddRange(ExclusionDependencies(table, index));
-            var replacement = PinIndexDependencies(index, dependencies, meter);
+            // Rebind each stored opclass to the current implementation before rebuilding.
+            var keys = index.Keys.Select((key, slot) => index.Kind switch
+            {
+                1 => key with { Opclass = CatalogOpclass.Gin(dependencies[slot].Type) },
+                2 when key.Opclass is { } pin => key with { Opclass = CatalogOpclass.Resolve(dependencies[slot].Type, pin.Name)
+                    ?? throw new SqlException(SqlStates.UndefinedObject, "GiST operator class unavailable") },
+                _ => key
+            }).ToArray();
+            var replacement = PinIndexDependencies(index with { Keys = keys }, dependencies, meter);
             await BuildIndex(database, pending, table, replacement, meter, token).ConfigureAwait(false);
             rebuilt[index.Name] = replacement;
         }

@@ -17,8 +17,8 @@ internal sealed partial class SimulationRunner
             throw;
         }
         var bytes = fs.Image(destination);
-        await using var copy = key < 0 ? await Database.OpenStoreAsync(new MemoryBlockStore(bytes)) :
-            await Database.OpenEncryptedStoreAsync(new MemoryBlockStore(bytes), keys[key].Value, count => new byte[count]);
+        await using var copy = key < 0 ? await Database.OpenStoreAsync(new MemoryBlockStore(bytes), environment: database.Environment) :
+            await Database.OpenEncryptedStoreAsync(new MemoryBlockStore(bytes), keys[key].Value, count => new byte[count], environment: database.Environment);
         await using var session = copy.CreateSession(SessionOptions(fs.Step) with { MaxQueryMemoryBytes = 0 });
         var digest = await SimulationRows.Digest(session, fs);
         var snapshot = form == "compacted" ? copy.Version - 1 : copy.Version;

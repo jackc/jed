@@ -26,7 +26,7 @@ internal sealed partial class StorageLeaf
     private readonly int prefixAt, prefixLength, keyDirectory, keyBlob, keyWidth, columnDirectory;
     internal int Count { get; }
 
-    private StorageLeaf(ReadOnlyMemory<byte> page, StorageLeafSchema schema, bool encrypted, bool? verifyChecksum = null)
+    private StorageLeaf(ReadOnlyMemory<byte> page, StorageLeafSchema schema, bool encrypted, bool? verifyChecksum = null, bool checkOrder = true)
     {
         encodedPage = page;
         this.schema = schema;
@@ -78,12 +78,16 @@ internal sealed partial class StorageLeaf
         for (var row = 0; row < Count; row++)
         {
             var key = StoredKey(row);
-            if (key.Length + prefixLength == 0 || (row != 0 && previous.SequenceCompareTo(key) >= 0))
+            if (key.Length + prefixLength == 0 || (checkOrder && row != 0 && previous.SequenceCompareTo(key) >= 0))
                 throw StorageFormat.Corrupt("leaf keys not strictly increasing");
             previous = key;
         }
         for (var c = 0; c < schema.Columns.Length; c++) ValidateRegion(c);
     }
+
+    // The integrity walk reports unordered keys and continues at the next row.
+    internal static StorageLeaf Inspect(ReadOnlyMemory<byte> page, StorageLeafSchema schema, bool encrypted) =>
+        new(page, schema, encrypted, checkOrder: false);
 
     internal static StorageLeaf Parse(ReadOnlyMemory<byte> page, StorageLeafSchema schema, bool encrypted = false) => new(page, schema, encrypted);
 
@@ -447,10 +451,27 @@ internal sealed partial class StorageLeaf
         return 2L + rows.Count + width + (elements * bits + 7) / 8;
     }
 
-    internal static byte[] EncodePayload(StorageLeafSchema schema, IReadOnlyList<StorageRecord> rows)
+    internal static byte[] EncodePayload(StorageLeafSchema schema, IReadOnlyList<StorageRecord> rows) =>
+        EncodePayload(schema, rows, true);
+
+    // Integrity reports key order separately. Check the encoding of the
+    // records in their original slots even when the order is damaged.
+    internal static bool IsCanonical(StorageLeafSchema schema, IReadOnlyList<StorageRecord> rows, ReadOnlySpan<byte> payload)
+    {
+        var encoded = EncodePayload(schema, rows, false);
+        return payload.StartsWith(encoded) && !payload[encoded.Length..].ContainsAnyExcept((byte)0);
+    }
+
+    private static byte[] EncodePayload(StorageLeafSchema schema, IReadOnlyList<StorageRecord> rows, bool ordered)
     {
         if (rows.Count == 0) throw new ArgumentException("empty tree has no leaf");
         var prefix = SharedPrefix(rows);
+        if (!ordered)
+        {
+            for (var i = 1; i < rows.Count - 1 && prefix != 0; i++)
+                prefix = rows[0].Key.AsSpan(0, prefix).CommonPrefixLength(rows[i].Key);
+            if ((long)rows.Count * prefix <= prefix + 2) prefix = 0;
+        }
         using var stream = new MemoryStream();
         stream.WriteByte((byte)((schema.FixedKeyWidth != 0 ? 1 : 0) | (prefix != 0 ? 2 : 0)));
         if (schema.FixedKeyWidth != 0) PutU16(stream, schema.FixedKeyWidth);
@@ -461,7 +482,7 @@ internal sealed partial class StorageLeaf
             var record = rows[row];
             if (record.Key.Length == 0 || record.Cells.Length != schema.Columns.Length ||
                 (schema.FixedKeyWidth != 0 && record.Key.Length != schema.FixedKeyWidth) ||
-                (row != 0 && rows[row - 1].Key.AsSpan().SequenceCompareTo(record.Key) >= 0))
+                (ordered && row != 0 && rows[row - 1].Key.AsSpan().SequenceCompareTo(record.Key) >= 0))
                 throw new ArgumentException("invalid leaf records");
             total = checked(total + record.Key.Length - prefix);
             if (schema.FixedKeyWidth == 0) PutU16(stream, total);

@@ -151,6 +151,8 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
             }
             case FunctionRelation function:
             {
+                if (function.Function.Context is null)
+                    function = function with { Function = Resolve.BindTypes(function.Function, catalog, meter.Temporal) };
                 if (function.Function.Args is [{ Op: "star" }])
                 {
                     if (AggregateResolve.IsAggregate(function.Function)) throw new SqlException(SqlStates.GroupingError, "aggregate function in FROM");
@@ -164,6 +166,20 @@ var columns = left.Columns.Select((column, index) => column with { Type = Column
                     var spec = catalog.ParseType(field.TypeName);
                     return new SqlField(field.Name, spec.Type, Precision: spec.Precision, Scale: spec.Scale, Length: spec.Length, IntervalFields: spec.IntervalFields) { Typmod = spec.Typmod, Domain = spec.Domain };
                 }).ToArray();
+                if (RoutineCall.ResolveCall(function.Function with { Args = expressions }, false) is { } host)
+                {
+                    var name = function.Function.Text;
+                    var record = host.Routine.Result == "record";
+                    if (record != (definitions is not null)) throw Errors.Syntax("column definitions require a record set");
+                    var scalar = host.Routine.Columns is null && !record;
+                    var fields = definitions ?? host.Routine.Columns?.ToArray() ?? [new SqlField(function.Alias ?? name, host.Result)];
+                    var output = fields.Select(field => new BoundColumn(field.Name, field.Type, ScalarRelation: scalar)).ToArray();
+                    var relation = Finish(Alias(output, function.Alias ?? name, function.ColumnAliases),
+                        HostSetExecution.Rows(host, fields, catalog, meter, cancellationToken), cells, host.Arguments, frame);
+                    return ExplainPlanning.Function(relation with { EstimatedRows = host.Routine.Rows, BoundedOutput = true }, name, host.Arguments, meter, host.Routine.Cost);
+                }
+                if (definitions is not null && function.Function.Text is not ("unnest" or "json_to_record" or "json_to_recordset" or "jsonb_to_record" or "jsonb_to_recordset"))
+                    throw Errors.Syntax("column definition list requires a record-returning function");
                 if (JsonSetFunctions.TryResolve(function.Function with { Args = expressions }, catalog, out var jsonFunction, out var jsonColumns, definitions))
                 {
                     var name = function.Function.Text;
@@ -563,7 +579,7 @@ PreparedRelation Build(SelectPlan requested)
                 inputPlan.Append(pipeline.Access.Ordered ? "ordered: index order: " + pipeline.Access.Index!.Name + (pipeline.Access.Backward ? " (reverse)" : "") : "ordered: pk ordered" + (pipeline.Reverse ? " (reverse)" : ""));
         }
         rows = QueryExecution.DeferredTableSource(source.Table, source.Tree, active, meter, cancellationToken, source.Storage);
-        if (inputPlan is not null) rows = ExplainObservation.Rows(rows, inputPlan, meter, cancellationToken);
+        if (inputPlan is not null && active.Access?.Nearest is null) rows = ExplainObservation.Rows(rows, inputPlan, meter, cancellationToken);
         active = active with { AggregateLane = GroupExecution.Lane(active), ColumnarProjection = active.Group is null && active.Windows is null && !active.Distinct &&
             active.Limit is null && active.Offset == 0 && active.Order is not { Length: > 0 } && active.Projections.All(projection => projection.Expression.Op == "column") };
         active = active with { PackedAggregate = PackedAggregateInput.Create(active, source.Table, source.Tree) };
@@ -597,6 +613,11 @@ PreparedRelation Build(SelectPlan requested)
     {
         inputPlan ??= query.Relation is null ? new ExplainNode("Result", "-", 1, 0) : throw new InvalidOperationException("missing EXPLAIN relation plan");
         active = active with { Observation = ExplainPlanning.Select(active, inputPlan, meter) };
+        if (active.Access?.Nearest is { } nearest)
+        {
+            nearest.Scan = inputPlan;
+            nearest.Filter = active.Observation.Filter;
+        }
         outputPlan = active.Observation.Root;
         if (ctePlans.Count != 0)
         {
@@ -791,11 +812,7 @@ private static async IAsyncEnumerable<SqlValue[]> GroupRows(IAsyncEnumerable<Sql
         var leftRows = new List<SqlValue[]>(); var rightRows = new List<SqlValue[]>();
         await foreach (var row in left.Rows.WithCancellation(cancellationToken).ConfigureAwait(false)) leftRows.Add(await leftMemory.TakeAsync(row, left.MemoryOutput, leftTouched).ConfigureAwait(false));
         if (lateral is null && inl is null) await foreach (var row in right.Rows.WithCancellation(cancellationToken).ConfigureAwait(false)) rightRows.Add(await rightMemory.TakeAsync(row, right.MemoryOutput, rightTouched).ConfigureAwait(false));
-        // A fixed hash chain's earlier join checkpoints include the
-        // materialization of later build inputs, before their hash work.
-        if (meter.Explain?.Analyze == true && hashPlan is not null && right.Plan is { } build)
-            for (var prefix = left.Plan; prefix is { Label: "Hash Join", Children.Count: > 0 }; prefix = prefix.Children[0])
-                prefix.Attribute(build.ActualCost);
+        ExplainPlanning.HashBuildInput(left, right, meter, hashPlan);
         using var hash = hashPlan is null ? null : await HashJoinTable.Build(hashPlan, rightRows, meter).ConfigureAwait(false);
         var matchedRight = new bool[rightRows.Count];
         SqlValue[] Output(SqlValue[] a, SqlValue[] b)

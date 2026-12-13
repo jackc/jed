@@ -2,9 +2,9 @@
 
 An independent, handwritten C# engine experiment targeting **.NET 11** and Linux
 x86-64. The opt-in experiment now targets master
-`75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8` (format **v91**). This refresh is partial.
+`d2ba131fb81233097f52e990f197be703a02fb75` (format **v91**).
 See [scope](../../spec/design/csharp-native-scope.md), [progress](PROGRESS.md)
-and [verification](VERIFICATION.md) for implemented features, test results and known gaps.
+and [verification](VERIFICATION.md) for implemented features, test results and scope.
 
 The historical 2026-12-01 sync implements supported-core revision
 `637bd3e7a701fcc4f571cc24b39ac6198af14d36`, including the `index_fetch` cost unit, histogram

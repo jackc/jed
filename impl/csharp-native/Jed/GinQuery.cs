@@ -25,10 +25,10 @@ internal sealed record GinQueryNode(bool All, byte[][] Terms, GinQueryNode[] Chi
 
 internal static class GinQuery
 {
-    internal static GinQueryNode[]? Match(Resolved filter, int column, SqlType type, Meter? meter = null)
+    internal static GinQueryNode[]? Match(Resolved filter, int column, TypeSpec use, Meter? meter = null)
     {
         var conjuncts = PredicatePlan.Conjuncts(filter).ToArray();
-        foreach (var term in conjuncts) if (Single(term, column, type, meter, out var matched)) return matched is null ? null : [matched];
+        foreach (var term in conjuncts) if (Single(term, column, use, meter, out var matched)) return matched is null ? null : [matched];
         foreach (var term in conjuncts)
         {
             var arms = Disjunction(term); if (arms is null) continue;
@@ -37,7 +37,7 @@ internal static class GinQuery
             {
                 var found = false;
                 foreach (var part in PredicatePlan.Conjuncts(arm))
-                    if (Single(part, column, type, meter, out var match))
+                    if (Single(part, column, use, meter, out var match))
                     { found = true; if (match is null) valid = false; else matches.Add(match); break; }
                 if (!found) valid = false;
                 if (!valid) break;
@@ -47,13 +47,13 @@ internal static class GinQuery
         return null;
     }
     // gin.md §4.4: a column's first accelerable conjunct of the AND-chain, or null.
-    internal static GinQueryNode? FirstSingle(Resolved filter, int column, SqlType type, Meter? meter = null)
+    internal static GinQueryNode? FirstSingle(Resolved filter, int column, TypeSpec use, Meter? meter = null)
     {
-        foreach (var term in PredicatePlan.Conjuncts(filter)) if (Single(term, column, type, meter, out var matched)) return matched;
+        foreach (var term in PredicatePlan.Conjuncts(filter)) if (Single(term, column, use, meter, out var matched)) return matched;
         return null;
     }
     // gin.md §6.3: the arms of the first OR conjunct whose every disjunct holds an accelerable conjunct on the column.
-    internal static GinQueryNode[]? FirstDisjunction(Resolved filter, int column, SqlType type, Meter? meter = null)
+    internal static GinQueryNode[]? FirstDisjunction(Resolved filter, int column, TypeSpec use, Meter? meter = null)
     {
         foreach (var term in PredicatePlan.Conjuncts(filter))
         {
@@ -61,7 +61,7 @@ internal static class GinQuery
             var matches = new List<GinQueryNode>(); var valid = true;
             foreach (var arm in arms)
             {
-                var match = ArmMatch(arm, column, type, meter);
+                var match = ArmMatch(arm, column, use, meter);
                 if (match is null) { valid = false; break; }
                 matches.Add(match);
             }
@@ -70,10 +70,10 @@ internal static class GinQuery
         return null;
     }
     // One disjunct's accelerable conjunct on a column (a disjunct may be an AND that contains one).
-    internal static GinQueryNode? ArmMatch(Resolved arm, int column, SqlType type, Meter? meter = null)
+    internal static GinQueryNode? ArmMatch(Resolved arm, int column, TypeSpec use, Meter? meter = null)
     {
         foreach (var part in PredicatePlan.Conjuncts(arm))
-            if (Single(part, column, type, meter, out var match)) return match;
+            if (Single(part, column, use, meter, out var match)) return match;
         return null;
     }
     internal static IEnumerable<Resolved>? Disjunction(Resolved expression)
@@ -87,13 +87,30 @@ internal static class GinQuery
         }
         return Flatten(expression);
     }
-    private static bool Single(Resolved expression, int column, SqlType type, Meter? meter, out GinQueryNode? result)
+    private static bool Single(Resolved expression, int column, TypeSpec use, Meter? meter, out GinQueryNode? result)
     {
         result = null;
         if (expression.Args.Length != 2) return false;
+        var type = use.Type;
         var operation = expression.Op is "json_binary" or "json_path_binary" or "open_predicate" ? expression.Text : expression.Op;
         var operand = expression.Args[0]; var query = expression.Args[1];
         static Resolved Column(Resolved value) => value.Op == "promote" && value.Type.Kind == SqlKind.Array && value.Type.Element!.IsInteger() ? Column(value.Args[0]) : value;
+        if (type.Host?.GinOpclass is { } gin)
+        {
+            if (expression.OperatorFacts is not { Function: { Strict: true, Volatility: not FunctionVolatility.Volatile } } op) return false;
+            var reversed = operand.Op != "column" || operand.Slot != column;
+            if (reversed) (operand, query) = (query, operand);
+            var symbol = reversed ? op.Commutator : op.Symbol;
+            if (symbol is null || operand.Op != "column" || operand.Slot != column ||
+                !gin.Operators.Any(item => item.Symbol == symbol && item.Right == query.Type)) return false;
+            if (query.ParameterUnbound) { result = new(false, [], [], Unbound: true); return true; }
+            if (query.Op != "constant") return false;
+            if (query.Constant.IsNull) { result = GinQueryNode.Empty; return true; }
+            var extracted = gin.ExtractQuery(symbol, query.Constant);
+            var fallback = extracted.Mode == HostGinMode.Everything || extracted.Mode == HostGinMode.All && extracted.Terms.Count == 0;
+            result = GinQueryNode.Make(extracted.Mode == HostGinMode.All, extracted.Terms.Select(StatisticsTerms.HostTerm)) with { Priced = false, Fallback = fallback };
+            return true;
+        }
         if (expression.Op == "quantified" && expression.Text == "= any") { operation = "member"; (operand, query) = (query, operand); }
         else if (operation == "=" && Column(query).Op == "column" && Column(query).Slot == column || type == SqlType.Jsonb && operation == "<@")
         { (operand, query) = (query, operand); if (operation == "<@") operation = "@>"; }
@@ -114,12 +131,13 @@ internal static class GinQuery
         if (!Value(query, out var value, meter)) return false;
         static bool Planned(Resolved node) => node.Op == "constant" || node.Op is "cast" or "promote" && Planned(node.Args[0]);
         var priced = Planned(query) || query.Op == "array" && query.Text != "nested" && query.Args.All(Planned);
-        var matched = SingleValue(operation, value, type, out result);
+        var matched = SingleValue(operation, value, use, out result);
         if (result is not null && !priced) result = result with { Priced = false };
         return matched;
     }
-    private static bool SingleValue(string operation, SqlValue value, SqlType type, out GinQueryNode? result)
+    private static bool SingleValue(string operation, SqlValue value, TypeSpec use, out GinQueryNode? result)
     {
+        var type = use.Type;
         result = null;
         if (type.Kind == SqlKind.Array)
         {
@@ -138,9 +156,14 @@ internal static class GinQuery
                 try { cast = Resolve.Cast(item, type.Element!); if (Evaluate.Compare(cast, item) != 0) throw Errors.Type("GIN term loses value"); }
                 catch (SqlException)
                 { if (operation is "&&" or "<@") continue; result = GinQueryNode.Empty; return true; }
+                if (!AccessConstant.Fits(cast, use with { Type = type.Element! }))
+                {
+                    if (operation is "&&" or "<@") continue;
+                    result = GinQueryNode.Empty; return true;
+                }
                 converted.Add(cast);
             }
-            var terms = StatisticsTerms.Extract(SqlValue.Array(new(type.Element!, converted))).ToArray();
+            var terms = StatisticsTerms.Extract(SqlValue.Array(new(type.Element!, converted)), use.Typmod).ToArray();
             if (operation == "<@" || operation == "=" && values.Length == 0)
             { result = new(false, terms.Order(StatisticsBytes.Instance).ToArray(), [], WithEmpty: true); return true; }
             if (terms.Length == 0 && operation is "@>" or "=") { result = new(false, [], [], Fallback: true); return true; }

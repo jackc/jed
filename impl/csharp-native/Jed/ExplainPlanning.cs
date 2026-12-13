@@ -53,7 +53,7 @@ internal static class ExplainPlanning
             WithTouched = relation.WithTouched is null ? null : mask => CteReference(relation.WithTouched(mask), definition, meter)
         };
     }
-    internal static PreparedRelation Function(PreparedRelation relation, string name, Resolved[] arguments, Meter meter)
+    internal static PreparedRelation Function(PreparedRelation relation, string name, Resolved[] arguments, Meter meter, long? hostCost = null)
     {
         var rows = relation.EstimatedRows ?? PlannerFacts.SrfRows;
         static Resolved Promoted(Resolved argument) => argument.Op == "promote" && argument.Type == SqlType.Decimal && argument.Args[0] is { Op: "constant", ParameterUnbound: false } constant
@@ -85,7 +85,9 @@ internal static class ExplainPlanning
         }
         relation = relation with { EstimatedRows = rows };
         if (meter.Explain is null) return relation;
-        return Attach(relation, new("SRF " + name, "-", rows, Estimate.Add(rows, Expressions(arguments))), meter);
+        var rowCost = Estimate.Add(1, hostCost ?? 0);
+        return Attach(relation, new ExplainNode("SRF " + name, "-", rows, Estimate.Add(Estimate.Multiply(rows, rowCost), Expressions(arguments)))
+            { SetRowCost = hostCost is null ? null : rowCost }, meter);
     }
     private static long? Unscaled(ExactDecimal value, int scale)
     {
@@ -121,6 +123,15 @@ internal static class ExplainPlanning
         return Attach(relation, new(operation switch { "union" => "Union", "intersect" => "Intersect", _ => "Except" },
             all ? "all" : "distinct", rows, Estimate.Add(a.EstimatedCost, b.EstimatedCost), a, b), meter);
     }
+    // A fixed hash chain's earlier join checkpoints include the
+    // materialization of later build inputs, before their hash work.
+    internal static void HashBuildInput(PreparedRelation left, PreparedRelation right, Meter meter, HashJoinPlan? hash)
+    {
+        if (meter.Explain?.Analyze == true && hash is not null && right.Plan is { } build)
+            for (var prefix = left.Plan; prefix is { Label: "Hash Join", Children.Count: > 0 }; prefix = prefix.Children[0])
+                prefix.Attribute(build.ActualCost);
+    }
+
     internal static PreparedRelation Join(PreparedRelation relation, PreparedRelation left, PreparedRelation right,
         string kind, Resolved? predicate, HashJoinPlan? hash, IndexNestedLoop? inl, Meter meter, bool lateral = false)
     {
@@ -182,7 +193,12 @@ internal static class ExplainPlanning
         var cost = inl is null ? Estimate.Add(Estimate.Add(a.EstimatedCost, b.EstimatedCost), work) : Estimate.Add(a.EstimatedCost, work);
         var detail = kind + (hash is null ? "" : "; keys=" + hash.Types.Length);
         if (predicate is not null) detail += "; " + Predicate(predicate, meter.Explain.Verbose, "on");
-        return Attach(relation, new(hash is null ? "Nested Loop" : "Hash Join", detail, rows, cost, a, b), meter);
+        // INL bounds restrict delivered rows. A residual WHERE estimates its survivors
+        // over the logical population, then caps that estimate at the delivered rows.
+        var logical = inl is { PinnedAccess.Kind: AccessKind.Primary }
+            ? inl.EstimateRows(a.LogicalRows, predicate, meter, logical: true) : rows;
+        if (kind == "left") logical = Math.Max(a.LogicalRows, logical);
+        return Attach(relation, new(hash is null ? "Nested Loop" : "Hash Join", detail, rows, cost, a, b) { LogicalRows = logical }, meter);
     }
     internal static long Groups(long rows, int keys)
     {
@@ -231,6 +247,7 @@ internal static class ExplainPlanning
             AccessKind.IndexIntervals => SetDetail(access, table, filter, catalog),
             AccessKind.Gin => "GIN bound: using " + (access.Gin?.Name ?? access.Index!.Name),
             AccessKind.Gist => "GiST bound: using " + access.Index!.Name,
+            _ when access.Nearest is { } nearest => "GiST nearest: using " + nearest.Index.Name,
             _ => "Full scan"
         };
         var referenced = touched.Count(slot => (uint)slot < table.Columns.Length);
@@ -279,6 +296,12 @@ internal static class ExplainPlanning
     {
         var node = input; ExplainNode? filter = null, aggregate = null, window = null, sort = null, distinct = null, limit = null;
         long? deliveredGroups = null;
+        if (input.SetRowCost is { } setCost && plan.Limit is { } take && plan.Group is null && !plan.Distinct &&
+            plan.Order is not { Length: > 0 } && plan.Windows is null && plan.Filter is null)
+        {
+            input.EstimatedRows = Math.Min(input.EstimatedRows, take == 0 ? 0 : Estimate.Add(take, plan.Offset));
+            input.EstimatedCost = Estimate.Multiply(input.EstimatedRows, setCost);
+        }
         if (plan.Limit is { } bounded && plan.Group is null && (!plan.Distinct || plan.StreamDistinctOn is not null) && plan.Order is not { Length: > 0 } &&
             (plan.Windows is null || plan.WindowPrefix) && input.Access is { } access && input.EstimatedRows != 0)
         {
@@ -299,6 +322,7 @@ internal static class ExplainPlanning
                 ? Math.Min(Math.Max(pulled, walk.Tree.Height), walk.Tree.NodeCount)
                 : access.EstimatedPages;
             var fetch = access.Kind is AccessKind.Btree or AccessKind.IndexIntervals or AccessKind.Gin or AccessKind.Gist ? input.ScanHeight + 1L + Costs.IndexFetch : 1;
+            if (access.Nearest is { } nearest) fetch = Estimate.Add(fetch, Estimate.Add(Costs.IndexFetch, Expressions([nearest.Expression])));
             input.EstimatedRows = pulled;
             input.EstimatedCost = Estimate.Add(Estimate.Add(Estimate.Add(pages, access.EstimatedEntries), (access with { Streaming = true }).FetchCost(pulled)), Estimate.Multiply(pulled, fetch));
         }
@@ -337,7 +361,7 @@ internal static class ExplainPlanning
         }
         if (plan.Windows is { } windows)
             window = node = new("Window", "funcs=" + windows.Plans.Length, node.EstimatedRows,
-                Estimate.Add(node.EstimatedCost, Estimate.Multiply(node.EstimatedRows, windows.Plans.Length)), node);
+                Estimate.Add(node.EstimatedCost, Estimate.Multiply(node.EstimatedRows, windows.Plans.Aggregate(0L, (cost, plan) => Estimate.Add(cost, Estimate.Add(1, plan.Routine?.Cost ?? 0))))), node);
         if (plan.Distinct && plan.DistinctOnCount == 0)
             distinct = node = new("Distinct", "-", Groups(node.EstimatedRows, plan.Projections.Select(projection => projection.Expression), input),
                 Estimate.Add(node.EstimatedCost, Estimate.Multiply(node.EstimatedRows, Expressions(plan.Projections.Select(projection => projection.Expression)))), node);

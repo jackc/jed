@@ -185,6 +185,7 @@ public static class SqlTypes
             if (open >= 0) throw Errors.Syntax("range type does not take a modifier");
             return new(SqlType.Range(range.Element));
         }
+        if (baseName == "record" && open >= 0) throw Errors.Syntax("record does not take a modifier");
         var fact = ScalarCatalog.Facts.FirstOrDefault(f => f.Aliases.Contains(baseName, StringComparer.Ordinal));
         if (fact is null && host?.Invoke(baseName) is { } hostType)
         {
@@ -194,8 +195,22 @@ public static class SqlTypes
             if (parts.Length > 2) throw Errors.Syntax("syntax error at or near \",\"");
             var mods = new long[parts.Length];
             for (var i = 0; i < parts.Length; i++)
-                if (!long.TryParse(parts[i].Trim(), System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out mods[i]))
-                    throw Errors.Syntax("syntax error in type modifier");
+            {
+                var part = parts[i].Trim();
+                if (long.TryParse(part, System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out mods[i]))
+                    parts[i] = mods[i].ToString(System.Globalization.CultureInfo.InvariantCulture);
+                else if (part.Length > 0 && (char.IsAsciiDigit(part[0]) || part[0] is '-' or '+'))
+                    throw Errors.Overflow();
+                else if (hostType.TextTypmodIn is null) throw Errors.Syntax("syntax error in type modifier");
+                else if (part.StartsWith('"')) parts[i] = part.EndsWith('"') && part.Length >= 2 ?
+                    part[1..^1].Replace("\"\"", "\"") : throw new SqlException(SqlStates.InvalidParameterValue, "invalid text modifier");
+            }
+            if (hostType.TextTypmodIn is { } read)
+            {
+                var typmod = read(parts);
+                if (typmod < 0) throw new SqlException(SqlStates.InvalidParameterValue, "negative typmod");
+                return new(hostType.Type) { Typmod = typmod };
+            }
             return new(hostType.Type) { Typmod = HostTypmods.In(hostType, mods) };
         }
         if (fact is null)
@@ -214,7 +229,8 @@ public static class SqlTypes
         var args = name[(open + 1)..^1].Split(',');
         var values = new int[args.Length];
         for (var i = 0; i < args.Length; i++)
-            if (args[i].TrimStart().StartsWith('+')) throw Errors.Syntax("syntax error at or near \"+\"");
+            if (args[i].Length > 0 && !char.IsAsciiDigit(args[i][0]) && args[i][0] is not ('+' or '-')) throw Errors.Syntax("expected type modifier integer");
+            else if (args[i].TrimStart().StartsWith('+')) throw Errors.Syntax("syntax error at or near \"+\"");
             else if (!int.TryParse(args[i], System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out values[i]))
                 throw new SqlException(SqlStates.InvalidParameterValue, "invalid type modifier");
         if (fact.Type == SqlType.Decimal && values.Length is 1 or 2)

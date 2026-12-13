@@ -129,8 +129,8 @@ internal static class CatalogValidation
                     }
                     else
                     {
-                        var reader = new WireReader(item.Value); var value = StoredValues.Decode(ref reader, type); reader.Finish();
-                        if (value.IsNull || !StoredValues.Encode(value).AsSpan().SequenceEqual(item.Value)) throw StorageFormat.Corrupt("noncanonical statistic value");
+                        var reader = new WireReader(item.Value); var value = StoredValues.Decode(ref reader, type, column.Type.Typmod); reader.Finish();
+                        if (value.IsNull || !StoredValues.Encode(value, column.Type.Typmod).AsSpan().SequenceEqual(item.Value)) throw StorageFormat.Corrupt("noncanonical statistic value");
                         key = unkeyed ? item.Value : KeyEncoding.Encode(value, collation: table.Columns[group.Key.Column].CollationData, use: table.Columns[group.Key.Column].Type);
                         if (orderAvailable && key.Length > 128 || kind == 1 && (item.SampleFrequency == 0 || item.SampleFrequency > summary.SampleNonnullRows))
                             throw StorageFormat.Corrupt("invalid statistic distribution value");

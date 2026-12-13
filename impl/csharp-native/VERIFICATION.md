@@ -1,41 +1,32 @@
 # C# experiment — verification history
 
-## Partial refresh on 2026-12-12
+## Refresh on 2026-12-12
 
-The current target is `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8` (format **v91**).
-Source SHA-256 for the default Release JIT build on Linux x86-64 with .NET SDK 11.0.100
-is `3edf3080dff87147afa128d286c2f6afffa5e313507463f94482fe8aeee15c55`.
-`csharp-native:inventory` counted 1,055 SQL files, 35 process scenarios and 33 saved
-simulation regressions. `csharp-native:codegen --check` verified all 15 catalogs.
+The target is `d2ba131fb81233097f52e990f197be703a02fb75` (format **v91**).
+The default Release JIT actor built on Linux x86-64 with .NET SDK 11.0.100
+without warnings or errors. Its source SHA-256 before updating the baseline
+status field was `d9542307395bd9999c8ff5eb979f654f85ab26e2f3d740f6d0b26481d8441bac`.
 
-| Focused SQL run | Selected files | Passing files | Records in passing files | Failed files | Declared mode exclusions |
+| SQL mode | Selected files | Passed | Records | Failed | Declared exclusions |
 |---|---:|---:|---:|---:|---:|
-| Memory | 132 | 106 | 3,781 | 26 | 0 |
-| Reopened plain file | 39 | 37 | 1,164 | 0 | 2 |
-| Reopened encrypted file | 39 | 37 | 1,164 | 0 | 2 |
+| Memory | 1,061 | 1,058 | 31,068 | 0 | 3 |
+| Reopen plain | 1,061 | 923 | 28,292 | 0 | 138 |
+| Reopen encrypted | 1,061 | 922 | 28,257 | 0 | 139 |
 
-The memory run included all 22 files changed since `f4763153c`. Fourteen passed
-(489 records). The eight failures were `ddl/domain_output`, `introspection/domain_output`,
-`json/domain_record`, `query/distinct_on_explain`, `query/distinct_on_streaming`,
-`subquery/array`, `types/domain_record_jed` and `types/host_aggregate_overloads_jed`.
-The other 18 failures involve SQL definitions, host aggregates, host windows and
-GiST nearest-neighbor queries. The last full memory run is recorded under `690fcb62e`.
+Each `mise run csharp-native:conformance --all` selection used the same assembly.
+`csharp-native:conformance-peer` compared all 922 eligible encrypted files against
+the pinned Go peer. All 3,867 cost and EXPLAIN events matched.
 
-The `csharp-native:conformance --match` patterns below select the memory run and
-the reopened runs respectively.
+- `csharp-native:codegen --check` verified 17 catalogs.
+- `csharp-native:test` reported 67 passes including 146 exact plaintext catalog
+  round trips, 164 plaintext recovery cases and seven encrypted images.
+- `csharp-native:test --case integrity` passed all 76 reports for 37 fixtures.
+- `csharp-native:process` passed the 35 C# actor scenarios.
+- `csharp-native:simulation-sweep --regress` matched all 33 saved traces exactly.
+  The generated sweep passed all 22 profiles, 19 exact and three intrinsic checks.
 
-```text
-{*domain*,*aggregate*,*host_context*,*host_gist*,*json_table*,*array*,*character_input*,*jsonpath*,*record*,*composite*,*gin_container*,*window*,*array_bounds*,*enum*,*star_argument*,*domain_cast*,*scalar_from*,ordered_set,domain_cast,domain_output,decimal_cost,star_argument,jed_types,domain_record,json_table_columns,jsonpath_column,distinct_on_explain,distinct_on_streaming,gin_container_elements_explain,scalar_from,array,array_bounds,composite,domain_record_jed,enum,host_aggregate_jed,host_aggregate_overloads_jed,record_comparison}.test
-{jsonpath_column,scalar_from,array_bounds,record_comparison,enum,jed_types,json_table_columns,domain_cast,star_argument,host_aggregate_jed,character_input,statistics_time,explain_dml_params,*host_gist_predicate*,*host_component_order*,*host_gist_join*,*gist_edit*,*gist_exclu*,gist_expression*,*inet_exclu*,*named_gist*,*class_lanes*,*host_context*,host_operator_facts*,host_inet_gist*,*gin_container_elements*,*row_valued*,*implicit_cast_index*}.test
-```
-
-`csharp-native:encoding --prepare-only` refreshed eight fixture inputs and
-`csharp-native:test --no-build` passed. It includes malformed, non-UTF-8 and over-depth
-stored jsonpath checks, byte preservation, 146 exact plaintext catalog round trips and
-164 plaintext recovery cases. `csharp-native:process --no-build` passed 34 of 35 C#
-actor scenarios. Step 2 of `persisted_bindings.process.toml` failed on `CREATE FUNCTION`
-with `42601`. Full SQL runs, encrypted transcript comparison, simulation
-sweeps, NativeAOT, Runtime Async variants and benchmarks were not rerun at this pin.
+These results apply to the default Linux JIT actor. The historical NativeAOT,
+Runtime Async and benchmark results below were not rerun for this revision.
 
 ## Interim verification on 2026-12-12
 

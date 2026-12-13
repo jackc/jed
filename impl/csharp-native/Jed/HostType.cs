@@ -98,6 +98,7 @@ public sealed class HostType
     /// <summary>The registry of the environment that registered this type (its casts).</summary>
     internal HostRegistry? Registry { get; set; }
     // host-types.md §7: the type's default GiST operator class, set at registration.
+    internal HostGinOpclass? GinOpclass { get; set; }
     internal HostGistOpclass? GistOpclass { get; set; }
     internal Dictionary<string, HostGistOpclass> NamedGist { get; } = new(StringComparer.Ordinal);
     internal HostGistOpclass? SelectGist(string? name) => name is null || GistOpclass?.Name == name ? GistOpclass : NamedGist.GetValueOrDefault(name);
@@ -105,6 +106,9 @@ public sealed class HostType
     internal bool IsPreferred { get; private set; }
     internal HostTypeKey? CustomKey { get; private set; }
     internal bool IsNotComparable { get; private set; }
+    internal Func<IReadOnlyList<string>, int>? TextTypmodIn { get; private set; }
+    internal Func<string, int, long>? IntTypmodInput { get; private set; }
+    internal Func<HostInputContext, string, long>? SessionIntInput { get; private set; }
     internal HostTypmodIn? TypmodIn { get; private set; }
     internal HostTypmodOut? TypmodOut { get; private set; }
     internal HostTypmodApply? TypmodApply { get; private set; }
@@ -165,6 +169,21 @@ public sealed class HostType
         TypmodIn = typmodIn; TypmodOut = typmodOut; TypmodApply = apply;
         if (!Class.IsBytes) TypmodFormMismatch = true;
         return this;
+    }
+    public HostType WithTextTypmod(Func<IReadOnlyList<string>, int> read, HostTypmodOut render, HostTypmodApply apply)
+    {
+        TextTypmodIn = read;
+        return WithTypmod(args => read(args.Select(n => n.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToArray()), render, apply);
+    }
+    public HostType WithIntTypmodInput(Func<string, int, long> read)
+    {
+        if (!Class.IsInteger || IntTypmodApply is null) throw new SqlException(SqlStates.InvalidParameterValue, "integer modifier input needs integer typmods");
+        IntTypmodInput = read; return this;
+    }
+    public HostType WithSessionIntInput(Func<HostInputContext, string, long> read)
+    {
+        if (!Class.IsInteger || Codec is not null) throw new SqlException(SqlStates.InvalidParameterValue, "session input needs integer callbacks");
+        SessionIntInput = read; return this;
     }
     public HostType WithIntTypmod(HostTypmodIn typmodIn, HostTypmodOut typmodOut, HostIntTypmodApply apply)
     {
@@ -232,6 +251,8 @@ public sealed class HostType
     internal static readonly Regex ValidName = new("^[a-z_][a-z0-9_]*$", RegexOptions.CultureInvariant);
 }
 
+public delegate double HostGistDistanceBound(ReadOnlySpan<byte> bound);
+public sealed record HostGistOrder(string Symbol, SqlType Right, Func<SqlValue, HostGistDistanceBound?> Prepare);
 public delegate bool HostGistBoundTest(ReadOnlySpan<byte> bound);
 public delegate HostGistBoundTest? HostGistPrepare(int position, IReadOnlyList<SqlValue> probes);
 public sealed record HostGistPredicate(string Name, SqlType[] Arguments, int[] IndexedArguments, HostGistPrepare Prepare);
@@ -244,6 +265,7 @@ public sealed class HostGistOpclass
     public uint Version { get; init; }
     public required IReadOnlyList<(string Symbol, SqlType Right)> Operators { get; init; }
     public IReadOnlyList<HostGistPredicate> PredicateBounds { get; init; } = [];
+    public IReadOnlyList<HostGistOrder> Ordering { get; init; } = [];
     public bool CanonicalUnion { get; init; }
     public Func<byte[], byte[]>? LeafKey { get; init; }
     public required Func<byte[], byte[], byte[]> Union { get; init; }
@@ -260,7 +282,7 @@ public sealed class HostGistOpclass
     internal bool Usable => !ReferenceEquals(this, Missing);
 }
 
-internal sealed record HostCast(SqlType Source, SqlType Target, HostFunction Function, HostCastContext Context);
-public enum HostSelectivity { Opaque, Matching, Equality, Inequality }
+internal sealed record HostCast(SqlType Source, SqlType Target, HostFunction Function, HostCastContext Context, int Cost = 10);
+public enum HostSelectivity { Opaque, Matching, Equality, Inequality, Match }
 internal sealed record HostOperator(string Symbol, HostFunction Function, SqlType Left, SqlType Right,
     string? Commutator = null, HostSelectivity Selectivity = HostSelectivity.Opaque);

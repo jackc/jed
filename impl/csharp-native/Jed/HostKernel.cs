@@ -11,6 +11,7 @@ public sealed record HostKernel(string Name, Func<IReadOnlyList<HostKernelType>,
     public bool Strict { get; init; } = true;
     public bool Traps { get; init; } = true;
     public bool PreservesEquality { get; init; }
+    public bool KeepsInputs { get; init; }
     public long Cost { get; init; } = 1;
     internal HostFunction Bind(CatalogFunction definition, TypeSpec[] parameters, SqlType result, Lazy<DomainPlan?[]>? plans)
     {
@@ -29,6 +30,7 @@ public sealed record HostKernel(string Name, Func<IReadOnlyList<HostKernelType>,
 /// spellings follow the shared function catalog's generic signature rules.</summary>
 public sealed record HostGenericFunction(string Name, IReadOnlyList<string> Arguments, string Result, HostScalarKernel Kernel)
 {
+    public Func<bool, IReadOnlyList<SqlValue?>, HostContextKernel>? Bind { get; init; }
     public required string ComponentId { get; init; }
     public uint SemanticVersion { get; init; }
     public bool Strict { get; init; } = true;
@@ -42,6 +44,15 @@ public sealed partial class DatabaseEnvironmentBuilder
 {
     private readonly Dictionary<string, HostKernel> kernels = new(StringComparer.Ordinal);
     private readonly List<HostGenericFunction> genericFunctions = [];
+    private readonly List<CatalogAggregate> engineAggregates = [];
+    public DatabaseEnvironmentBuilder RegisterEngineAggregate(string name, string[] arguments, string kernel)
+    {
+        var definition = new CatalogAggregate(name, arguments.ToArray(), "", "", "", 128, kernel, null, null, null, null, null);
+        if (engineAggregates.Any(item => item.Key == definition.Key)) throw new SqlException(SqlStates.DuplicateFunction, "aggregate already exists");
+        _ = AggregateDefinitions.ValidateKernel(new Catalog() { BoundEnvironment = Build() }, definition);
+        engineAggregates.Add(definition);
+        return this;
+    }
     public DatabaseEnvironmentBuilder RegisterKernel(HostKernel kernel)
     {
         if (!kernel.Name.Contains('.') || kernel.Cost < 0) throw new SqlException(SqlStates.InvalidParameterValue, "invalid named kernel");

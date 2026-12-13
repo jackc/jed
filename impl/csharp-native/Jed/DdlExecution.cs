@@ -62,7 +62,7 @@ internal static partial class StatementExecution
         // host-types.md §2.5: a host column's default stores through its typmod when it is applied.
         if (column.Type.Type.IsHost && column.Type.Typmod is not null && expression.Op is "integer" or "decimal" or "text" or "boolean")
         {
-            _ = Assign(expression, column.Type with { Domain = null, Typmod = null }, [], [], meter, catalog);
+            _ = Assign(expression, column.Type with { Domain = null, Typmod = OpenInput.HasInputModifier(column.Type) ? column.Type.Typmod : null }, [], [], meter, catalog);
             return column with { Default = null, DefaultExpression = text ?? throw new InvalidOperationException("missing persisted default text") };
         }
         if (expression.Op == "text" && (column.Type.Type.IsNumeric() || column.Type.Type == SqlType.Boolean)) throw Errors.Type("cross-family literal DEFAULT");
@@ -80,6 +80,7 @@ internal static partial class StatementExecution
     {
         // host-types.md §5.2: an assignment-or-implicit registered cast stores into a host column.
         if (source == target || source == SqlType.Unknown) return;
+        if (HostRegistry.Find(source, target, HostCastContext.Assignment) is not null) return;
         if (source.Kind == SqlKind.Array && target.Kind == SqlKind.Array)
         {
             Assignable(source.Element!, target.Element!);
@@ -87,7 +88,6 @@ internal static partial class StatementExecution
         }
         if (source != target && source != SqlType.Unknown && (source.IsHost || target.IsHost))
         {
-            if (HostRegistry.Find(source, target, HostCastContext.Assignment) is not null) return;
             throw Errors.Type($"cannot assign {source.Name()} to {target.Name()}");
         }
         if (source != target && source.Kind == SqlKind.Composite && target.Kind == SqlKind.Composite)
@@ -99,7 +99,7 @@ internal static partial class StatementExecution
             !(source.IsInteger() && (target.IsInteger() || target == SqlType.Decimal)))
             throw Errors.Type($"cannot assign {source.Name()} to {target.Name()}");
     }
-    private static Expression StoredExpression(string text)
+    internal static Expression StoredExpression(string text)
     {
         try { return Parser.ParseExpression(text); }
         catch (SqlException) { throw new SqlException(SqlStates.UnparsableStoredDefinition, "stored expression cannot be parsed"); }

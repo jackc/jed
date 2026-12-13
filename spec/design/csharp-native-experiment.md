@@ -1,10 +1,10 @@
 # Native C# core experiment
 
-## Partial refresh on 2026-12-12
+## Refresh on 2026-12-12
 
-The opt-in C# experiment targets master `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8`,
-**format v91**. The [scope](csharp-native-scope.md) distinguishes implemented
-behavior from remaining work. [Verification](../../impl/csharp-native/VERIFICATION.md)
+The opt-in C# experiment targets master `d2ba131fb81233097f52e990f197be703a02fb75`,
+**format v91**. The [scope](csharp-native-scope.md) describes the SQL, host and
+storage changes. [Verification](../../impl/csharp-native/VERIFICATION.md)
 records this revision's checks. Earlier results apply only to the revisions named below.
 
 ## Previous revisions

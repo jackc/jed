@@ -77,7 +77,7 @@ internal static class PredicatePlan
         }
         return expression.Type == SqlType.Boolean && Value(expression);
     }
-    private static bool Value(Resolved expression)
+    internal static bool Value(Resolved expression)
     {
         if (expression.Op is "column" or "constant") return true;
         if (expression.HostFunction is { } functionHost)

@@ -39,13 +39,20 @@ internal static class HostCasts
     }
     /// <summary>An element-wise array conversion through registered casts, each non-NULL element
     /// charged the cast's cost and guarded before its call (host-types.md §5.2).</summary>
-    internal static SqlValue CastArray(SqlValue value, SqlType target, Meter meter)
+    internal static SqlValue CastArray(SqlValue value, SqlType target, Meter meter, HostFunction? cast = null)
     {
         if (value.IsNull) return SqlValue.Null(target);
         var array = value.AsArray();
         var elements = new List<SqlValue>(array.Values.Count);
         foreach (var element in array.Values)
         {
+            if (cast is not null)
+            {
+                if (element.IsNull) { elements.Add(SqlValue.Null(target.Element!)); continue; }
+                meter.Charge(cast.Cost); meter.Guard();
+                var node = new Resolved("host", cast.Result, default, [Resolve.Constant(element)], cast.Name, HostFunction: cast);
+                elements.Add(HostFunctionExecution.Call(node, [element], meter, null)); continue;
+            }
             var cost = ConversionCost(element, target.Element!);
             if (cost != 0) { meter.Charge(cost); meter.Guard(); }
             elements.Add(Resolve.Cast(element, target.Element!));

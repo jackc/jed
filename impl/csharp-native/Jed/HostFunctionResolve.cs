@@ -7,9 +7,13 @@ internal static class HostFunctionResolve
         if (expression.Declarations is { } catalog)
         {
             var definitions = catalog.Definitions.OfType<CatalogFunction>().Where(function => function.Name == expression.Text && function.Returns == 0)
-                .Select(function => DefinitionFunctions.Bind(catalog, function)).ToArray();
+                .Select(function => DefinitionFunctions.Bind(catalog, function, expression)).ToArray();
             if (definitions.Length != 0 && HostNotation.TryCall(expression, definitions) is { } call)
             {
+                var masked = expression.Context?.Environment?.Functions.FirstOrDefault(item => item.Name == expression.Text &&
+                    call.HostFunction is { } selectedFunction && item.Arguments.SequenceEqual(selectedFunction.Arguments));
+                if (masked is not null)
+                    return call with { HostFunction = masked, Type = masked.Result };
                 if (FunctionCatalog.Facts.Any(fact => fact.Name == expression.Text))
                 {
                     try
@@ -20,11 +24,24 @@ internal static class HostFunctionResolve
                     }
                     catch (SqlException error) when (error.SqlState is SqlStates.UndefinedFunction or SqlStates.DatatypeMismatch) { }
                 }
+                if (call.HostFunction?.Definition is { } selected) expression.Context?.DefinitionUses?.Add(selected.Key);
                 return call;
             }
         }
-        var functions = expression.Context?.Environment?.Functions.Where(function =>
-            function.Name == expression.Text && function.Arguments.Count == expression.Args.Length).ToArray() ?? [];
+        var environment = expression.Context?.Environment;
+        var overloads = environment?.Functions.Where(function => function.Name == expression.Text).ToArray() ?? [];
+        if (overloads.Any(function => function.Parameters is not null))
+            return HostNotation.TryCall(expression, overloads) ?? builtin(expression);
+        var functions = overloads.Where(function => function.Arguments.Count == expression.Args.Length).ToArray();
+        if (environment is { GenericFunctions.Count: > 0 })
+        {
+            foreach (var generic in environment.GenericFunctions)
+            {
+                if (generic.Name != expression.Text) continue;
+                if (functions.Any(function => function.Arguments.SequenceEqual(expression.Args.Select(HostGenericResolve.Operand)))) break;
+                if (HostGenericResolve.Call(expression, generic) is { } call) return call;
+            }
+        }
         if (functions.Length == 0 || expression.Args.Any(argument => argument.Op is "named" or "variadic")) return builtin(expression);
         var operands = expression.Args.Select(argument => Resolve.Expr(argument)).ToArray();
         if (operands.Any(argument => argument.Type == SqlType.Unknown) ||
@@ -78,7 +95,7 @@ internal static class HostFunctionResolve
             for (var i = 0; i < raw.Length && score < int.MaxValue; i++)
             {
                 if (raw[i] is null) continue;
-                var cost = raw[i]!.Type == function.Arguments[i] ? 0 : HostRegistry.Find(raw[i]!.Type, function.Arguments[i], HostCastContext.Implicit) is not null ? 10
+                var cost = raw[i]!.Type == function.Arguments[i] ? 0 : HostRegistry.Find(raw[i]!.Type, function.Arguments[i], HostCastContext.Implicit) is { } cast ? cast.Cost
                     : raw[i]!.Type.IsHost || function.Arguments[i].IsHost ? null : Coercion(expression.Args[i], raw[i]!, function.Arguments[i]);
                 score = cost is null ? int.MaxValue : score + cost.Value;
             }
@@ -111,7 +128,8 @@ internal static class HostFunctionResolve
     internal static int? Coercion(Expression syntax, Resolved value, SqlType target)
     {
         if (value.Type == target) return 0;
-        if (value.Type.IsHost || target.IsHost) return HostRegistry.Find(value.Type, target, HostCastContext.Implicit) is not null ? 10 : null;
+        if (HostRegistry.Find(value.Type, target, HostCastContext.Implicit) is { } implicitCast) return implicitCast.Cost;
+        if (value.Type.IsHost || target.IsHost) return null;
         var literal = syntax.Op == "integer" ? "integer_literal" : syntax.Op == "decimal" ? "decimal_literal" : null;
         var scores = ArgCoercionFacts.Rows.Where(row => row.To == target && (row.From == value.Type.Name() || row.From == literal)).Select(row => row.Cost).ToArray();
         if (scores.Length == 0) return null;

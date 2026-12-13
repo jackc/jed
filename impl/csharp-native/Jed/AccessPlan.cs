@@ -11,6 +11,7 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
     TableScan[]? Ranges = null, SecondaryAccess? Btree = null, GistAccess? Gist = null, GinAccess? Gin = null, bool Ordered = false, bool Streaming = false, IndexSetAccess? IndexSet = null)
 {
     // estimator.md §8.1: the PK point descents this candidate makes, each one index_fetch.
+    internal GistNearest? Nearest { get; init; }
     internal long Fetches { get; init; }
     // indexes.md §11.1: an ordered secondary walk taken backward by tie group.
     internal bool Backward { get; init; }

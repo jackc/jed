@@ -12,8 +12,9 @@ internal static partial class Evaluate
         if (expression.Op == "in_init") return SubqueryExecution.In(expression, meter, row);
         if (expression.Op == "collate") return Expr(expression.Args[0], meter, filter, row);
         if (expression.Op == "domain") return DomainPlan.Coerce(expression, Expr(expression.Args[0], meter, row: row), meter);
+        if (expression.Op == "carrier") return Expr(expression.Args[0], meter, row: row).Retag(expression.Type);
         if (expression.Op == "promote") return TemporalText.Cast(Expr(expression.Args[0], meter, row: row), expression.Type, meter);
-        if (expression.Op == "host_array_cast") return HostCasts.CastArray(Expr(expression.Args[0], meter, row: row), expression.Type, meter);
+        if (expression.Op == "host_array_cast") return HostCasts.CastArray(Expr(expression.Args[0], meter, row: row), expression.Type, meter, expression.HostFunction);
         if (!entered && !(expression.Op == "not" && expression.Text == "predicate")) meter.Charge(expression.Op == "in_list" ? (expression.Args.Length - 2) * Costs.OperatorEval : expression.HostFunction?.Cost ?? expression.Function?.Cost ?? Costs.OperatorEval);
         if (expression.Op == "cast") return Unary(expression, Expr(expression.Args[0], meter, row: row), meter);
         if (expression.Op == "host")
@@ -170,7 +171,10 @@ internal static partial class Evaluate
             case "cast":
                 // host-types.md §5.2: an element-wise registered cast charges each element's call.
                 if (left.Type.Kind == SqlKind.Array && HostCasts.ConversionCost(left, expression.Type, meter.Temporal.Environment?.Hosts) is > 0 and var elementCalls) { meter.Charge(elementCalls); meter.Guard(); }
-                var cast = TemporalText.Cast(left, expression.Type, meter);
+                if (left.Type == SqlType.Text && expression.Target is { Typmod: not null } spec && (spec.Type.IsHost || OpenInput.HasInputModifier(spec)))
+                { meter.Charge(Costs.OperatorEval); meter.Guard(); }
+                var cast = !left.IsNull && left.Type == SqlType.Text && expression.Target is { } target && OpenInput.HasInputModifier(target)
+                    ? OpenInput.Modified(left.AsText(), target, meter.Temporal) : TemporalText.Cast(left, expression.Type, meter);
                 if ((expression.Type == SqlType.Text && (left.Type.Kind == SqlKind.Array || left.Type == SqlType.Bytea || left.Type == SqlType.Jsonb)) || expression.Type == SqlType.Json && left.Type == SqlType.Jsonb || left.Type.Kind == SqlKind.Array && left.Type.Element == SqlType.Bytea && expression.Type.Kind == SqlKind.Array && expression.Type.Element == SqlType.Text)
                     Growth(expression.GrowthOperands ?? expression.Args, cast, meter);
                 if (!left.IsNull && left.Type == SqlType.Text && expression.Type == SqlType.Jsonpath)

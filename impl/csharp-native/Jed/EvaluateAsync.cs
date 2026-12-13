@@ -36,8 +36,9 @@ internal static partial class Evaluate
         if (expression.Op == "domain") return DomainPlan.Coerce(expression, await ExprAsync(expression.Args[0], meter, row: row).ConfigureAwait(false), meter);
         if (expression.Op == "in_init") return await SubqueryExecution.InAsync(expression, meter, row).ConfigureAwait(false);
         if (expression.Op == "initplan") { await expression.Subquery!.EnsureAsync().ConfigureAwait(false); return expression.Subquery.Value; }
+        if (expression.Op is "carrier") return (await ExprAsync(expression.Args[0], meter, row: row).ConfigureAwait(false)).Retag(expression.Type);
         if (expression.Op is "promote") return TemporalText.Cast(await ExprAsync(expression.Args[0], meter, row: row).ConfigureAwait(false), expression.Type, meter);
-        if (expression.Op is "host_array_cast") return HostCasts.CastArray(await ExprAsync(expression.Args[0], meter, row: row).ConfigureAwait(false), expression.Type, meter);
+        if (expression.Op is "host_array_cast") return HostCasts.CastArray(await ExprAsync(expression.Args[0], meter, row: row).ConfigureAwait(false), expression.Type, meter, expression.HostFunction);
         if (expression.Op == "in_list")
         {
             meter.Charge((expression.Args.Length - 2) * Costs.OperatorEval); meter.Guard();

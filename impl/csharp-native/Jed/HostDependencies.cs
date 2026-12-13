@@ -34,6 +34,21 @@ internal static class HostDependencies
                 var entry = new CatalogHostDependency(function.Name, function.Arguments.ToArray(), function.Result, function.ComponentId, function.SemanticVersion ?? 0);
                 if (function.Definition is { } definition)
                     entry = entry with { SqlDefinition = true, Spellings = definition.Parameters.Select(parameter => parameter.Type).Append(definition.Result).ToArray() };
+                else
+                {
+                    // format.md v85 stores the declared slot, not its specialization at this call.
+                    var generic = function.Generic;
+                    var slots = function.Arguments.Append(function.Result).ToArray();
+                    var spellings = new string?[slots.Length];
+                    for (var i = 0; i < slots.Length; i++)
+                    {
+                        var declaration = generic is null ? null : i == slots.Length - 1 ? generic.Result :
+                            generic.Arguments[Math.Min(i, generic.Arguments.Count - 1)];
+                        if (declaration is not null && declaration != slots[i].Name()) spellings[i] = declaration;
+                        else if (slots[i].Kind is SqlKind.Array or SqlKind.Range or SqlKind.Enum or SqlKind.Composite) spellings[i] = slots[i].Name();
+                    }
+                    if (spellings.Any(slot => slot is not null)) entry = entry with { Spellings = spellings };
+                }
                 var role = expression.HostOperator ?? (expression.HostCast ? "::" : "");
                 var index = entries.FindIndex(prior => Order.Instance.Compare(prior, entry) == 0);
                 if (index < 0) entries.Add(entry with { Roles = [role] });
@@ -59,8 +74,19 @@ internal static class HostDependencies
             return order != 0 ? order : left.SqlDefinition.CompareTo(right.SqlDefinition);
         }
     }
-    internal static bool Same(IReadOnlyList<SqlType> left, IReadOnlyList<SqlType> right) =>
-        left.Count == right.Count && left.Zip(right).All(pair => TypeDirectory.NameOf(pair.First) == TypeDirectory.NameOf(pair.Second));
+    // extensibility.md §8.0: overload identity uses names. Implementation
+    // identity also includes the type directory entries of concrete positions.
+    internal static bool SameIdentity(HostType recorded, HostType current) =>
+        recorded.Unavailable is null && current.Unavailable is null &&
+        recorded.ComponentId == current.ComponentId && recorded.Version == current.Version &&
+        recorded.Class == current.Class && recorded.IsNotComparable == current.IsNotComparable &&
+        (recorded.CustomKey is null) == (current.CustomKey is null) &&
+        (recorded.GistOpclass is null && recorded.Gist is null) == (current.GistOpclass is null && current.Gist is null) &&
+        recorded.NumericStorage == current.NumericStorage;
+    private static string Slot(CatalogHostDependency pin, int index) =>
+        pin.Spellings?[index] ?? (index == pin.Arguments.Length ? pin.Result : pin.Arguments[index]).Name();
+    private static bool Arguments(CatalogHostDependency pin, string name, IEnumerable<string> types) =>
+        !pin.SqlDefinition && pin.Name == name && types.SequenceEqual(Enumerable.Range(0, pin.Arguments.Length).Select(i => Slot(pin, i)));
     internal static void Verify(CatalogHostDependency[]? pins, DatabaseEnvironment? environment, Catalog catalog)
     {
         foreach (var pin in pins ?? [])
@@ -72,11 +98,22 @@ internal static class HostDependencies
                     throw new SqlException(SqlStates.CollationVersionMismatch, "stored SQL function is unavailable or changed: " + pin.Name);
                 continue;
             }
-            if (pin.Spellings is not null)
-                throw new SqlException(SqlStates.CollationVersionMismatch, "stored signature is unavailable: " + pin.Name);
-            var function = environment?.Functions.FirstOrDefault(function => function.Name == pin.Name && Same(function.Arguments, pin.Arguments));
+            for (var i = 0; i <= pin.Arguments.Length; i++)
+            {
+                var type = i == pin.Arguments.Length ? pin.Result : pin.Arguments[i];
+                if (pin.Spellings?[i] is null && type.Host is { } host &&
+                    (environment?.FindType(host.Name) is not { } current || !SameIdentity(host, current)))
+                    throw new SqlException(SqlStates.CollationVersionMismatch, "stored signature type unavailable or changed: " + host.Name);
+            }
+            if (environment?.GenericFunctions.FirstOrDefault(generic => Arguments(pin, generic.Name, generic.Arguments)) is { } registration)
+            {
+                if (registration.Result != Slot(pin, pin.Arguments.Length) || registration.ComponentId != pin.Component || registration.SemanticVersion != pin.Version)
+                    throw new SqlException(SqlStates.CollationVersionMismatch, "stored generic function unavailable or changed: " + pin.Name);
+                continue;
+            }
+            var function = environment?.Functions.Concat(environment.Hosts.Casts.Select(cast => cast.Function)).FirstOrDefault(function => Arguments(pin, function.Name, function.Arguments.Select(t => t.Name())));
             if (function is null) throw new SqlException(SqlStates.UndefinedFunction, "stored expression host function is missing: " + pin.Name);
-            if (TypeDirectory.NameOf(function.Result) != TypeDirectory.NameOf(pin.Result) || function.ComponentId != pin.Component || (function.SemanticVersion ?? 0) != pin.Version)
+            if (function.Result.Name() != Slot(pin, pin.Arguments.Length) || function.ComponentId != pin.Component || (function.SemanticVersion ?? 0) != pin.Version)
                 throw new SqlException(SqlStates.CollationVersionMismatch, "stored host function component or version changed: " + pin.Name);
         }
     }
@@ -86,8 +123,8 @@ internal static class HostDependencies
 
     private static bool Matches(HostFunction function, CatalogHostDependency pin) =>
         function.Definition is { } definition ? Matches(definition, pin) && definition.Result == pin.Spellings![^1] :
-        !pin.SqlDefinition && pin.Name == function.Name && Same(pin.Arguments, function.Arguments) &&
-        TypeDirectory.NameOf(pin.Result) == TypeDirectory.NameOf(function.Result);
+        function.Generic is { } generic ? Arguments(pin, generic.Name, generic.Arguments) && generic.Result == Slot(pin, pin.Arguments.Length) :
+        Arguments(pin, function.Name, function.Arguments.Select(t => t.Name())) && function.Result.Name() == Slot(pin, pin.Arguments.Length);
 
     internal static void VerifyResolved(CatalogHostDependency[]? pins, Resolved expression) => VerifyResolved(pins, [expression]);
     internal static void VerifyResolved(CatalogHostDependency[]? pins, IEnumerable<Resolved> expressions)
@@ -124,8 +161,8 @@ internal static partial class StatementExecution
         }
         foreach (var check in table.Checks ?? [])
         {
-            var expression = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(check.Expression), HostDependencies.Restrict(catalog, check.HostDependencies), meter.Temporal), Columns(table)));
             HostDependencies.Verify(check.HostDependencies, meter.Temporal.Environment, catalog);
+            var expression = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(check.Expression), HostDependencies.Restrict(catalog, check.HostDependencies), meter.Temporal), Columns(table)));
             HostDependencies.VerifyResolved(check.HostDependencies, expression);
         }
     }

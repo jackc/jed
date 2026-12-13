@@ -37,7 +37,7 @@ internal sealed class ColumnStatistics(CatalogTable table, int column, Meter met
         if (!value.IsNull)
         {
             if (distribution) { key = KeyEncoding.Encode(value, collation: table.Columns[column].CollationData, use: table.Columns[column].Type); valueWidth = key.Length; }
-            else valueWidth = BodyWidth(value);
+            else valueWidth = BodyWidth(value, table.Columns[column].Type.Typmod);
         }
         meter.Charge(Estimate.Multiply(Costs.StatisticsValue, Math.Max(1, valueWidth))); meter.Checkpoint();
         if (value.IsNull) nulls++;
@@ -53,7 +53,7 @@ internal sealed class ColumnStatistics(CatalogTable table, int column, Meter met
                     if (hashes.Count < StatisticsLimits.KmvHashes || hash < hashes.Max)
                     { hashes.Add(hash); if (hashes.Count > StatisticsLimits.KmvHashes) hashes.Remove(hashes.Max); }
                 }
-                if (key!.Length <= StatisticsLimits.MaxValueBytes && BodyWidth(value) + 1 <= StatisticsLimits.MaxValueBytes) body = StoredValues.Encode(value);
+                if (key!.Length <= StatisticsLimits.MaxValueBytes && BodyWidth(value, table.Columns[column].Type.Typmod) + 1 <= StatisticsLimits.MaxValueBytes) body = StoredValues.Encode(value, table.Columns[column].Type.Typmod);
             }
         }
         var priority = Hash(storageKey);
@@ -64,7 +64,7 @@ internal sealed class ColumnStatistics(CatalogTable table, int column, Meter met
         }
         if (termEligible && !value.IsNull)
         {
-            foreach (var term in StatisticsTerms.Extract(value))
+            foreach (var term in StatisticsTerms.Extract(value, table.Columns[column].Type.Typmod))
             {
                 meter.Charge(Estimate.Multiply(Costs.StatisticsValue, Math.Max(1, term.Length))); meter.Checkpoint();
                 termOccurrences = Estimate.Add(termOccurrences, 1);
@@ -124,13 +124,19 @@ internal sealed class ColumnStatistics(CatalogTable table, int column, Meter met
         return (long)UInt128.Min((UInt128)(rows - nulls), UInt128.Max((UInt128)(StatisticsLimits.KmvHashes + 1), count));
     }
     // Canonical ordinary value body, without its nullable tag or fixed-column compression.
-    internal static long BodyWidth(SqlValue value)
+    internal static long BodyWidth(SqlValue value, int? typmod = null)
     {
         if (value.IsNull) return 0;
-        if (value.Type.IsHost && !value.Type.Host!.Class.IsBytes) value = HostCarrier.Of(value);
+        if (value.Type.Host is { } host)
+        {
+            var layout = HostTypmods.UseClass(host, typmod);
+            if (layout.Kind == HostClassKind.Bytes) return layout.Width;
+            value = HostCarrier.Of(value, layout);
+        }
         switch (value.Type.Kind)
         {
-            case SqlKind.Text: return 2L + TextEncoding.Utf8.GetByteCount(value.AsText());
+            case SqlKind.Text or SqlKind.Bpchar: return 2L + TextEncoding.Utf8.GetByteCount(value.AsText());
+            case SqlKind.Enum: return 1L + value.AsEnum().Key.Length;
             case SqlKind.Json: return 2L + TextEncoding.Utf8.GetByteCount(value.AsJsonText());
             case SqlKind.Jsonpath: return 2L + TextEncoding.Utf8.GetByteCount(value.AsJsonpath().Text);
             case SqlKind.Bytea: return 2L + value.ByteSpan.Length;
@@ -138,10 +144,10 @@ internal sealed class ColumnStatistics(CatalogTable table, int column, Meter met
             case SqlKind.Jsonb: return JsonWidth(value.AsJsonb());
             case SqlKind.Array:
                 var array = value.AsArray(); long bytes = 2L + 8L * array.Rank + (array.Values.Any(item => item.IsNull) ? (array.Count + 7L) / 8 : 0);
-                foreach (var item in array.Values) bytes = Estimate.Add(bytes, BodyWidth(item)); return bytes;
+                foreach (var item in array.Values) bytes = Estimate.Add(bytes, BodyWidth(item, typmod)); return bytes;
             case SqlKind.Composite:
                 var fields = value.AsComposite().Fields; long size = (fields.Count + 7L) / 8;
-                foreach (var field in fields) size = Estimate.Add(size, BodyWidth(field)); return size;
+                for (var i = 0; i < fields.Count; i++) size = Estimate.Add(size, BodyWidth(fields[i], value.Type.Fields[i].Typmod)); return size;
             case SqlKind.Range:
                 var range = value.AsRange(); return 1L + (range.Lower is { } lo ? BodyWidth(lo) : 0) + (range.Upper is { } hi ? BodyWidth(hi) : 0);
             default: return StoredValues.Width(new(value.Type));

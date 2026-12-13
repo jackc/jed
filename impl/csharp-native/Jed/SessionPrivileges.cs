@@ -269,7 +269,10 @@ internal sealed class PrivilegeDiscovery(Catalog catalog, Action<string, TablePr
     {
         if (expression is null) return;
         if (expression.Op is "call" or "call_distinct" or "ordered_aggregate" &&
-            (FunctionCatalog.Facts.Any(fact => fact.Name == expression.Text) || catalog.BoundEnvironment?.Functions.Any(function => function.Name == expression.Text) == true || AggregateResolve.IsAggregate(expression with { Window = null }) ||
+            (catalog.Definitions.Any(item => item is CatalogAggregate ag && ag.Name == expression.Text || item is CatalogFunction fn && fn.Name == expression.Text) ||
+             catalog.BoundEnvironment?.Routines.Values.Any(routine => routine.Name == expression.Text) == true ||
+             catalog.BoundEnvironment?.GenericFunctions.Any(fn => fn.Name == expression.Text) == true ||
+             FunctionCatalog.Facts.Any(fact => fact.Name == expression.Text) || catalog.BoundEnvironment?.Functions.Any(function => function.Name == expression.Text) == true || AggregateResolve.IsAggregate(expression with { Window = null }) ||
              expression.Text is "row_number" or "rank" or "dense_rank" or "percent_rank" or "cume_dist" or "ntile" or "lag" or "lead" or "first_value" or "last_value" or "nth_value")) functionCheck(expression.Text);
         foreach (var argument in expression.Args) Expr(argument, visible, tables, depth);
         Expr(expression.Predicate, visible, tables, depth);

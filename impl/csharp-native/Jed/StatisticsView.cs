@@ -15,8 +15,10 @@ internal sealed class StatisticsView
     internal long[] McvRows { get; }
     internal long HistogramRows { get; }
     internal bool FreshComplete => (Summary.Flags & 1) == 0 && Summary.SampleRows == Summary.AnalyzedRows;
-    private StatisticsView(CatalogStatistic summary, CatalogStatistic[] entries, long population)
+    private readonly int? typmod;
+    private StatisticsView(CatalogStatistic summary, CatalogStatistic[] entries, long population, int? typmod)
     {
+        this.typmod = typmod;
         Summary = summary; Population = population;
         Mcv = entries.Where(item => item.Kind == 1).OrderBy(item => item.ItemOrdinal).ToArray();
         Histogram = entries.Where(item => item.Kind == 2).OrderBy(item => item.ItemOrdinal).ToArray();
@@ -38,10 +40,10 @@ internal sealed class StatisticsView
         if (table.Columns[column].CollationSkew && ColumnStatistics.DistributionEligible(table.Columns[column].Type.Type)) return null;
         var entries = (catalog.Statistics ?? []).Where(item => item.Table == table.Name && item.Column == column).ToArray();
         var summary = entries.FirstOrDefault(item => item.Kind == 0);
-        return summary is null || summary.AnalyzedRows == 0 ? null : new(summary, entries, table.RowCount);
+        return summary is null || summary.AnalyzedRows == 0 ? null : new(summary, entries, table.RowCount, table.Columns[column].Type.Typmod);
     }
-    internal static SqlValue Value(CatalogStatistic item, SqlType type)
-    { var reader = new WireReader(item.Value!); var value = StoredValues.Decode(ref reader, type); reader.Finish(); return value; }
+    internal SqlValue Value(CatalogStatistic item, SqlType type)
+    { var reader = new WireReader(item.Value!); var value = StoredValues.Decode(ref reader, type, typmod); reader.Finish(); return value; }
     internal long TermRows(ReadOnlySpan<byte> term)
     {
         foreach (var item in Terms)

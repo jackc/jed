@@ -5,14 +5,14 @@
 #USAGE flag "--runtime-async" help="Compile with .NET 11 runtime-native async enabled"
 #USAGE flag "--no-build" help="Use the existing assembly without rebuilding"
 #USAGE flag "--assembly <path>" help="Use a captured DLL or NativeAOT executable without rebuilding"
-#USAGE flag "--case <name>" default="test" help="test, catalogs, native-api, query-optimization, packed-overwrite, incremental-reclaim, storage-v53, encoding, maintenance, rekey, or spill-operators"
+#USAGE flag "--case <name>" default="test" help="test, integrity, catalogs, native-api, query-optimization, packed-overwrite, incremental-reclaim, storage-v53, encoding, maintenance, rekey, or spill-operators"
 require_relative "../../impl/csharp-native/Tools/tasks"
 require_relative "../../impl/csharp-native/Tools/encoding"
 configuration = ENV.fetch("usage_configuration", "Release")
 selection = ENV.fetch("usage_case", "test")
-abort "Unknown host case" unless %w[test catalogs native-api query-optimization packed-overwrite incremental-reclaim storage-v53 encoding maintenance rekey spill-operators].include?(selection)
+abort "Unknown host case" unless %w[test integrity catalogs native-api query-optimization packed-overwrite incremental-reclaim storage-v53 encoding maintenance rekey spill-operators].include?(selection)
 arguments = [selection]
-arguments << CSharpNativeTasks::ROOT if %w[test catalogs storage-v53 encoding maintenance rekey].include?(selection)
+arguments << CSharpNativeTasks::ROOT if %w[test integrity catalogs storage-v53 encoding maintenance rekey].include?(selection)
 if ENV["usage_assembly"]
   actor = File.expand_path(ENV.fetch("usage_assembly"))
   abort "Missing actor" unless File.file?(actor)

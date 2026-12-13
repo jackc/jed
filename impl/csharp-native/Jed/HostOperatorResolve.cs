@@ -83,7 +83,7 @@ internal static partial class HostOperatorResolve
     {
         if (value is null) return 0;
         if (value.Type == slot) return 0;
-        if (HostRegistry.Find(value.Type, slot, HostCastContext.Implicit) is not null) return 10;
+        if (HostRegistry.Find(value.Type, slot, HostCastContext.Implicit) is { } cast) return cast.Cost;
         if (value.Type.IsHost || slot.IsHost) return null;
         return HostFunctionResolve.Coercion(syntax, value, slot);
     }

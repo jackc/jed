@@ -301,7 +301,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 var castResult = CastExpression(expression);
                 return castTarget.Plan is null ? castResult : new("domain", castResult.Type, default, [castResult], castTarget.Domain is null ? "" : "labeled", Target: castTarget);
             }
-            case "call": case "call_distinct":
+            case "ordered_aggregate": case "call": case "call_distinct":
                 if (AggregateResolve.IsAggregate(expression)) throw new SqlException(SqlStates.GroupingError, "aggregate outside grouping context");
                 if (expression.Args is [{ Op: "star" }]) FunctionResolve.RejectStar(expression);
                 if (expression.Op == "call_distinct" || expression.Predicate is not null || expression.AggregateOrder is { Length: > 0 }) throw new SqlException(SqlStates.WrongObjectType, "scalar function cannot have aggregate decorations");
@@ -492,6 +492,8 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 if (source.Op == "array" && source.Args.Length != 0 && target.Kind == SqlKind.Array)
                 {
                     var inferred = Expr(source);
+                    if (inferred.Type.Kind == SqlKind.Array && HostRegistryOf(expression).Cast(inferred.Type.Element!, target.Element!) is { } elementCast)
+                        return new Resolved("host_array_cast", target, default, [inferred], HostFunction: elementCast.Function) { HostCast = true };
                     if (inferred.Type == target) return HasModifier(targetSpec) ? new("cast", target, default, [inferred], Target: targetSpec) : inferred;
                 }
                 var constructed = source.Op == "array" && source.Args.Length != 0 && target.Kind == SqlKind.Array && target.Element == SqlType.Text ? Expr(source) : CollationRules.Derive(OpenExpression.Resolve(source, target, explicitCast: true));
@@ -504,6 +506,9 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             // A parameter cast to a non-numeric scalar declares its type and is then the identity.
             if (source.Op == "parameter" && inner.Type == target && target.Kind is SqlKind.Bytea or SqlKind.Uuid or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Interval && targetSpec.Precision is null && targetSpec.Scale is null && targetSpec.Length is null && targetSpec.IntervalFields == 0) return inner;
             // host-types.md §5.2: a registered cast replaces the I/O cast of its pair.
+            if (inner.Type.Kind == SqlKind.Array && target.Kind == SqlKind.Array &&
+                HostRegistryOf(expression).Cast(inner.Type.Element!, target.Element!) is { } arrayCast)
+                return new Resolved("host_array_cast", target, default, [inner], HostFunction: arrayCast.Function) { HostCast = true };
             if (inner.Type != target && HostRegistryOf(expression).Cast(inner.Type, target) is { } hostCast)
                 return HostCasts.Node(hostCast, inner, targetSpec);
             if (!CanCast(inner.Type, target))
@@ -726,7 +731,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
     internal static Resolved LiteralConstant(string text, SqlType target, TemporalContext? context, TypeSpec? modifier = null)
     {
         var local = context?.LiteralContext() ?? new TemporalContext(static () => throw new InvalidOperationException("literal reads clock"), "UTC");
-        var value = TemporalText.Parse(text, target, local);
+        var value = modifier is not null && OpenInput.HasInputModifier(modifier) ? OpenInput.Modified(text, modifier, local) : TemporalText.Parse(text, target, local);
         if (modifier is not null) value = ApplyModifier(value, modifier);
         return Constant(value) with { SessionDependent = local.UsesSessionZone };
     }

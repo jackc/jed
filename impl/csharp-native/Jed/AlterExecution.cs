@@ -11,8 +11,16 @@ internal static partial class StatementExecution
         var lexer = new Lexer(text); var tokens = new List<Token>();
         for (var token = lexer.Next(); token.Kind != TokenKind.End; token = lexer.Next()) tokens.Add(token);
         for (var i = 0; i < tokens.Count; i++)
+        {
+            if (tokens[i].Text == "(" && i > 0 && tokens[i - 1].Kind is TokenKind.Word or TokenKind.QuotedName)
+            {
+                var end = tokens.FindIndex(i + 1, token => token.Text == ")");
+                if (end > i && (i > 1 && tokens[i - 2].Text is "::" or "as" || end + 1 < tokens.Count && tokens[end + 1].Kind == TokenKind.String))
+                { i = end; continue; }
+            }
             if (tokens[i].Kind is TokenKind.Word or TokenKind.QuotedName && tokens[i].Text == before && (i + 1 == tokens.Count || tokens[i + 1].Text != "("))
                 tokens[i] = new(TokenKind.QuotedName, after);
+        }
         return string.Join(' ', tokens.Select(Parser.RenderToken));
     }
     private static SqlValue GeneratedValue(CatalogColumn column, Resolved expression, SqlValue[] row, Meter meter, Catalog catalog)
@@ -353,6 +361,8 @@ internal static partial class StatementExecution
                 {
                     foreach (var column in table.Columns) if (column.DefaultExpression is { } definition) _ = StoredExpression(definition);
                     if (RelationExistsAnywhere(pending.Catalog, action.Name!)) throw new SqlException(SqlStates.DuplicateTable, "relation already exists");
+                    if (pending.Catalog.Definitions.Any(item => DefinitionUsesType(item, table.Name)))
+                        throw Errors.Unsupported("renaming a table used as a signature type");
                     RenameViews(pending, table.Name, action.Name!, 0);
                     var old = table.Name;
                     pending.Catalog = pending.Catalog with { Statistics = pending.Catalog.Statistics?.Select(stat => stat.Table == old ? stat with { Table = action.Name! } : stat).ToArray() };
@@ -400,6 +410,12 @@ internal static partial class StatementExecution
                 {
                     if (keys[k].Expression is not { } sql)
                     {
+                        if (index.Kind == 1)
+                        {
+                            var type = table.Columns[keys[k].Column].Type.Type;
+                            GinIndex.ValidateType(type);
+                            keys[k] = keys[k] with { Opclass = CatalogOpclass.Gin(type) };
+                        }
                         if (index.Kind == 2)
                         {
                             var type = table.Columns[keys[k].Column].Type.Type;
@@ -434,7 +450,7 @@ internal static partial class StatementExecution
                 return PinIndexDependencies(index with { Keys = keys }, dependencies, meter);
             }).ToArray() };
             table = table with { Checks = (table.Checks ?? []).Select(check => check with { HostDependencies = HostDependencies.Collect(
-                [Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(check.Expression), pending.Catalog, meter.Temporal), Columns(table)))], immutable: false) }).ToArray() };
+                [Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(check.Expression), HostDependencies.Restrict(pending.Catalog, check.HostDependencies), meter.Temporal), Columns(table)))], immutable: false) }).ToArray() };
             finalTables = finalTables.Select(candidate => candidate.Name == table.Name ? table : candidate).ToArray();
         }
         pending.Catalog = pending.Catalog with { Tables = finalTables };
@@ -513,6 +529,7 @@ internal static partial class StatementExecution
         var rebuildExistingIndexes = rekeyed || values.Any(value => value.Cast is not null);
         var renamedIndexes = actions.Where(action => action.Operation == "rename_constraint").ToDictionary(action => action.Column!, action => action.Name!, StringComparer.Ordinal);
         Put(pending, table, rewrite ? result : null);
+        CheckTypeDefinitions(pending.Catalog, table.Name);
         if (rowSteps.Any(step => step.Operation is "type" or "drop")) ClearStatistics(pending, table.Name);
         foreach (var index in original.Indexes ?? [])
             if (rebuildExistingIndexes || removedIndexNames.Contains(index.Name) || !renamedIndexes.ContainsKey(index.Name) && !(table.Indexes ?? []).Any(current => current.Name == index.Name))

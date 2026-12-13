@@ -51,6 +51,11 @@ internal static class QueryExecution
         var touched = StorageTouchedColumns.Collect(initialized);
         if (storage is not null)
         {
+            if (plan.Access?.Nearest is { } nearest)
+            {
+                await foreach (var row in nearest.Rows(table, tree, initialized, storage, meter, touched, cancellationToken).ConfigureAwait(false)) yield return row;
+                yield break;
+            }
             var selected = !dynamic && initialized.Access is { } retained ? retained : SinglePipeline.Select(table, tree, initialized, storage, meter).Access;
             if (dynamic && PlanTransform.CorrelatedAccess(plan.Filter) && initialized.Access is { } pinned)
                 selected = AccessPlan.Rebind(pinned, table, tree, initialized.Filter, storage, meter);
@@ -106,6 +111,7 @@ internal static class QueryExecution
         else if (sourceMemory && plan.Group is null && plan.Windows is null) source = inputMemory.Adopt(source, cancellationToken);
         // Correlated values bind storage bounds per outer row, but do not
         // turn a non-key residual into a new statement-wide contradiction.
+        if (plan.Access?.Nearest is not null) plan = plan with { Filter = null, Offset = 0 };
         var correlatedFilter = plan.Filter is not null && ContainsOuter(plan.Filter);
         plan = PlanTransform.InitialValues(plan);
         using var hostScan = meter.HostBatches.BeginScan(plan, !sourceMemory && !eagerInput);

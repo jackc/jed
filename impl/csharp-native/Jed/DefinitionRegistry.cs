@@ -20,14 +20,16 @@ internal static class DefinitionRegistry
                 if (item is CatalogOperator op)
                 {
                     var function = Function(owner, op.Function, OperandTypes(op), environment);
-                    var left = op.Left.Length == 0 ? SqlType.Unknown : owner.ParseType(op.Left).Type;
-                    operators.Add(new(op.Symbol, function, left, owner.ParseType(op.Right).Type, op.Commutator.Length == 0 ? null : op.Commutator,
-                        op.Restrict switch { 1 => HostSelectivity.Equality, 2 => HostSelectivity.Matching, _ => HostSelectivity.Opaque }));
+                    var left = op.Left.Length == 0 ? SqlType.Unknown : DefinitionFunctions.Spec(owner, op.Left).Type;
+                    operators.Add(new(op.Symbol, function, left, DefinitionFunctions.Spec(owner, op.Right).Type, op.Commutator.Length == 0 ? null : op.Commutator,
+                        op.Restrict switch { 1 => HostSelectivity.Match, 2 => HostSelectivity.Matching, _ => HostSelectivity.Opaque }));
                 }
                 if (item is CatalogCast cast)
                 {
+                    if (DefinitionFunctions.Spec(owner, cast.Source).Domain is not null ||
+                        DefinitionFunctions.Spec(owner, cast.Target).Domain is not null) continue;
                     var function = Function(owner, cast.Function, [cast.Source], environment);
-                    casts.Add(new(owner.ParseType(cast.Source).Type, owner.ParseType(cast.Target).Type, function, (HostCastContext)cast.Context));
+                    casts.Add(new(DefinitionFunctions.Spec(owner, cast.Source).Type, DefinitionFunctions.Spec(owner, cast.Target).Type, function, (HostCastContext)cast.Context));
                 }
             }
             return new(registered.Types, casts, operators, overlay: true);

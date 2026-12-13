@@ -10,8 +10,9 @@ internal sealed record GroupPlan(Resolved[] Keys, AggregatePlan[] Aggregates, Re
 internal static class AggregateResolve
 {
     internal static bool IsAggregate(Expression expression) => expression.Window is null && (expression.Op == "ordered_aggregate" || expression.Op is "call" or "call_distinct" &&
-        (IsBuiltinPlainAggregate(expression.Text) || expression.Context?.Environment?.Aggregates.Any(aggregate => aggregate.Name == expression.Text &&
-            aggregate.Arguments.Count == (expression.Args is [{ Op: "star" }] ? 0 : expression.Args.Length)) == true));
+        (IsBuiltinPlainAggregate(expression.Text) || HostAggregateResolve.HasDefinition(expression) ||
+         expression.Context?.Environment?.Aggregates.Any(aggregate => aggregate.Name == expression.Text &&
+            aggregate.Arguments.Count + (aggregate.DirectArguments?.Count ?? 0) == (expression.Args is [{ Op: "star" }] ? 0 : expression.Args.Length)) == true));
     internal static bool IsBuiltinPlainAggregate(string name) => AggregateMoments.Single(name) || AggregateMoments.Pair(name) || AggregateJson.IsJson(name)
         || name is "count" or "sum" or "avg" or "min" or "max" or "bool_and" or "bool_or" or "every" or "array_agg" or "string_agg" or "bit_and" or "bit_or" or "bit_xor";
     private static bool Contains(Expression expression) => IsAggregate(expression) || expression.Op == "call" && expression.Text == "grouping" || expression.Args.Any(Contains) || expression.Window is { } window && (window.Partition.Any(Contains) || window.Order.Any(key => Contains(key.Expression)));
@@ -103,6 +104,13 @@ internal static class AggregateResolve
                     var orders = expression.AggregateOrder ?? [];
                     if (!AggregateOrdered.Known(orderedName))
                     {
+                        if (expression.Args.Any(Contains) || orders.Any(key => Contains(key.Expression))) throw new SqlException(SqlStates.GroupingError, "nested aggregate");
+                        if (HostAggregateResolve.Ordered(expression, Rewrite) is { } hostOrdered)
+                        {
+                            var hostOrderedSlot = keys.Length + groupingCalls.Count + aggregates.Count;
+                            aggregates.Add(hostOrdered);
+                            return new("bound", orderedName, [], Binding: new("column", hostOrdered.Type, default, [], Slot: hostOrderedSlot));
+                        }
                         // WITHIN GROUP lookup combines the direct arguments and order keys.
                         // Missing signatures keep 42883. A matching plain call is 42809.
                         var directArgs = expression.Args.Where(arg => arg.Op != "star");
@@ -157,6 +165,8 @@ internal static class AggregateResolve
                     aggregates.Add(new(orderedName, null, resultType, false, orderedFilter, WithinOrder: within, Direct: direct, Collation: orderedCollation));
                     return new("bound", orderedName, [], Binding: new("column", resultType, default, [], Slot: orderedSlot, Collation: orderedCollation));
                 }
+                if (expression.Args.Any(WindowResolve.Contains)) throw new SqlException(SqlStates.GroupingError, "window inside aggregate");
+                if (HostAggregateResolve.EngineCall(expression) is { } engineCall) expression = engineCall;
                 // extensibility.md §4.2.3: a host aggregate, after the built-in aggregates are tried.
                 if (HostAggregateResolve.Resolve(expression) is { } hostCall)
                 {

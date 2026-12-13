@@ -4,7 +4,7 @@ namespace Jed;
 
 internal static class CatalogRelations
 {
-    internal static bool IsCatalogName(string name) => DatabaseDomains.Name(name).Local is "jed_operators" or "jed_casts" or "jed_functions" or "jed_tables" or "jed_columns" or "jed_indexes" or "jed_constraints" or "jed_sequences" or "jed_types" or "jed_type_fields" or "jed_views" or "jed_matviews" or "jed_statistics";
+    internal static bool IsCatalogName(string name) => DatabaseDomains.Name(name).Local is "jed_aggregates" or "jed_operators" or "jed_casts" or "jed_functions" or "jed_tables" or "jed_columns" or "jed_indexes" or "jed_constraints" or "jed_sequences" or "jed_types" or "jed_type_fields" or "jed_views" or "jed_matviews" or "jed_statistics";
     internal static PreparedRelation Prepare(TableRelation relation, Database database, DatabaseSnapshot snapshot, PendingDatabase? pending,
         Catalog catalog, Meter meter, CancellationToken token)
     {
@@ -24,6 +24,8 @@ internal static class CatalogRelations
         {
             "jed_operators" => Schema(("name", text, false), ("left_type", text, true), ("right_type", text, false), ("function", text, false), ("commutator", text, true), ("negator", text, true), ("restrict", text, false), ("definition", text, false)),
             "jed_casts" => Schema(("source", text, false), ("target", text, false), ("function", text, false), ("context", text, false), ("definition", text, false)),
+            "jed_aggregates" => Schema(("name", text, false), ("arguments", text, false), ("transition_function", text, true), ("state_type", text, true),
+                ("final_function", text, true), ("initial_condition", text, true), ("kernel", text, true), ("definition", text, false)),
             "jed_functions" => Schema(("name", text, false), ("arguments", text, false), ("result", text, false), ("kernel", text, false), ("definition", text, false)),
             "jed_tables" => Schema(("name", text, false)),
             "jed_columns" => Schema(("table_name", text, false), ("name", text, false), ("ordinal", integer, false), ("type", text, false), ("not_null", boolean, false), ("pk_ordinal", integer, true), ("column_default", text, true), ("identity_generation", text, true), ("generation_expression", text, true), ("generation_kind", text, true)),
@@ -99,6 +101,14 @@ internal static class CatalogRelations
             case "jed_casts":
                 foreach (var cast in catalog.Definitions.OfType<CatalogCast>().OrderBy(item => item.Key, Utf8NameComparer.Instance))
                     yield return [T(cast.Source), T(cast.Target), T(cast.Function), T(cast.Context switch { 1 => "assignment", 2 => "implicit", _ => "explicit" }), T(DefinitionRegistry.Render(cast))];
+                break;
+            case "jed_aggregates":
+                foreach (var item in catalog.Definitions.OfType<CatalogAggregate>().OrderBy(item => item.Key, Utf8NameComparer.Instance))
+                {
+                    var rendered = AggregateDefinitions.Render(item);
+                    yield return [T(item.Name), T(rendered.Arguments), T(item.Kernel is null ? item.Transition : null), T(item.Kernel is null ? item.State : null),
+                        T(item.Final == "" ? null : item.Final), T(item.Initial), T(item.Kernel), T(rendered.Definition)];
+                }
                 break;
             case "jed_functions":
                 foreach (var function in catalog.Definitions.OfType<CatalogFunction>().OrderBy(item => item.Key, Utf8NameComparer.Instance))

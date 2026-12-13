@@ -8,6 +8,7 @@ internal static class FunctionResolve
     {
         if (expression.Text is "row_number" or "rank" or "dense_rank" or "percent_rank" or "cume_dist" ||
             FunctionCatalog.Facts.Any(row => row.Name == expression.Text && row.Families.Length == row.Defaults.Length) ||
+            expression.Declarations?.Definitions.OfType<CatalogFunction>().Any(f => f.Name == expression.Text && f.Parameters.Length == 0) == true ||
             expression.Context?.Environment?.Functions.Any(f => f.Name == expression.Text && f.Arguments.Count == 0) == true ||
             expression.Text is "json_build_array" or "json_build_object" or "jsonb_build_array" or "jsonb_build_object")
             throw new SqlException(SqlStates.WrongObjectType, $"{expression.Text} is not an aggregate function");
@@ -32,6 +33,28 @@ internal static class FunctionResolve
             if (!value.Type.IsHost) continue;
             var registry = Resolve.HostRegistryOf(expression);
             var casts = registry.Casts.Where(cast => cast.Source == value.Type && !cast.Target.IsHost && cast.Context == HostCastContext.Implicit).ToArray();
+            if (casts.Length > 1)
+            {
+                var viable = new List<HostCast>();
+                foreach (var cast in casts)
+                {
+                    var probe = (Expression[])(args ?? expression.Args).Clone();
+                    probe[i] = new("bound", "", [], Binding: HostCasts.Node(cast, value));
+                    try
+                    {
+                        var result = Builtin(expression with { Args = probe });
+                        // A family slot admits no implicit cast. Separate public
+                        // kernels for different widths are distinct candidates.
+                        var kernels = EngineCatalog.Kernels.Where(kernel => kernel.Builtin == expression.Text &&
+                            kernel.Arguments.Length == probe.Length && kernel.Arguments[i].Allows(cast.Target)).ToArray();
+                        if (kernels.Length == 0 || kernels.All(kernel => casts.All(other => kernel.Arguments[i].Allows(other.Target)))) continue;
+                        viable.Add(cast);
+                    }
+                    catch (SqlException) { }
+                }
+                casts = viable.Where(cast => cast.Cost == viable.Min(other => other.Cost)).ToArray();
+                if (casts.Length > 1) throw new SqlException(SqlStates.AmbiguousFunction, "ambiguous builtin cast");
+            }
             if (casts.Length != 1) continue;
             args ??= (Expression[])expression.Args.Clone();
             args[i] = new Expression("bound", "", [], Binding: HostCasts.Node(casts[0], value));

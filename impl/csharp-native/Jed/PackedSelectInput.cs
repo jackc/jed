@@ -10,7 +10,7 @@ internal sealed record PackedSelectInput(CatalogTable Table, StorageTree Tree, T
     {
         if (plan.Group is not null || plan.Windows is not null || plan.Distinct || plan.DistinctOnCount != 0 ||
             plan.Order is { Length: > 0 } || plan.BeforeZeroLimit is not null || plan.Observation is not null ||
-            plan.Access is not { Kind: AccessKind.Primary or AccessKind.Full, Ranges: null, IndexSet: null, Btree: null, Gist: null, Gin: null } access ||
+            plan.Access is not { Kind: AccessKind.Primary or AccessKind.Full, Ranges: null, IndexSet: null, Btree: null, Gist: null, Gin: null, Nearest: null } access ||
             tree.HasValueReadUnits() || PlanTransform.DynamicAccess(plan.Filter) ||
             !Resident(plan.Filter) || plan.Projections.Any(projection => !Resident(projection.Expression)) ||
             plan.ColumnarProjection && (plan.Limit is not null || plan.Offset != 0 || plan.Projections.Any(projection => projection.Expression.Op != "column"))) return null;

@@ -2,7 +2,7 @@ namespace Jed;
 
 internal static partial class StatementExecution
 {
-    private sealed record IndexedRecord(StorageRecord Record, byte[] Prefix, bool HasNull);
+    internal sealed record IndexedRecord(StorageRecord Record, byte[] Prefix, bool HasNull);
     private static void Keyable(SqlType type)
     {
         if (type.Kind is SqlKind.Unknown or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath || type.Host is { IsNotComparable: true })
@@ -56,8 +56,11 @@ internal static partial class StatementExecution
             if (prefix[i] != 255) { var end = prefix[..(i + 1)]; end[i]++; return end; }
         return null;
     }
-    internal static byte[] IndexStorageKey(CatalogTable table, CatalogIndex index, ReadOnlySpan<byte> entry, Catalog catalog)
+    internal static byte[] IndexStorageKey(CatalogTable table, CatalogIndex index, ReadOnlySpan<byte> entry, Catalog catalog) =>
+        IndexStorageKey(table, index, entry, catalog, out _);
+    internal static byte[] IndexStorageKey(CatalogTable table, CatalogIndex index, ReadOnlySpan<byte> entry, Catalog catalog, out bool hasNull)
     {
+        hasNull = false;
         var position = 0;
         foreach (var key in index.Keys)
         {
@@ -65,7 +68,7 @@ internal static partial class StatementExecution
             var descending = (key.Options & 1) != 0;
             var presence = (byte)(entry[position++] ^ (descending ? 255 : 0));
             if (((key.Options & 2) != 0) != descending) presence ^= 1;
-            if (presence == 1) continue;
+            if (presence == 1) { hasNull = true; continue; }
             if (presence != 0) throw StorageFormat.Corrupt("invalid secondary key presence tag");
             var resolved = key.Expression is { } expression ? Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(expression), HostDependencies.Restrict(catalog, index.HostDependencies), new TemporalContext(static () => throw new InvalidOperationException("stored index cannot read clock"), "UTC", data: catalog.BoundTimeZones, unicode: catalog.BoundUnicode, environment: catalog.BoundEnvironment)), Columns(table))) : null;
             var type = resolved?.Type ?? table.Columns[key.Column].Type.Type;
@@ -77,7 +80,7 @@ internal static partial class StatementExecution
         if (position >= entry.Length) throw StorageFormat.Corrupt("missing secondary row key");
         return entry[position..].ToArray();
     }
-    private static IndexedRecord? IndexRecord(CatalogTable table, CatalogIndex index, StorageRecord record, SqlValue[] values, Meter meter, Catalog catalog)
+    internal static IndexedRecord? IndexRecord(CatalogTable table, CatalogIndex index, StorageRecord record, SqlValue[] values, Meter meter, Catalog catalog)
     {
         if (index.Kind == 2) return GistRecord(table, index, record, values, meter, catalog);
         if (index.Kind != 0) throw Errors.Unsupported("non-B-tree index maintenance");
@@ -255,7 +258,7 @@ internal static partial class StatementExecution
         if (key.Opclass is not { } opclass) return;
         var column = key.Expression.Op == "name" ? Array.FindIndex(table.Columns, item => item.Name == key.Expression.Text) : -1;
         if (key.Expression.Op == "name" && column < 0) return;
-        if (method == "gist") return;
+        if (method == "gist" || method == "gin" && column >= 0 && CatalogOpclass.Gin(table.Columns[column].Type.Type)?.Name == opclass) return;
         throw new SqlException(SqlStates.UndefinedObject, $"operator class \"{opclass}\" does not exist for access method \"{method}\"");
     }
     private static async ValueTask<StatementResult> DropIndex(Database database, PendingDatabase pending, DropIndexSyntax drop, CancellationToken token, bool constraint = false)
@@ -284,7 +287,7 @@ internal static partial class StatementExecution
         return new([], []);
     }
 
-    private static async ValueTask<bool> ParentContains(Database database, PendingDatabase pending, CatalogTable parent, int[] columns, SqlValue[] values, int[] valueColumns, CancellationToken token, ISet<string>? ignored = null)
+    internal static async ValueTask<bool> ParentContains(Database database, PendingDatabase pending, CatalogTable parent, int[] columns, SqlValue[] values, int[] valueColumns, CancellationToken token, ISet<string>? ignored = null)
     {
         var converted = new Dictionary<int, SqlValue>();
         for (var i = 0; i < columns.Length; i++)

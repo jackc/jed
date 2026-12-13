@@ -25,6 +25,8 @@ internal sealed record CatalogHostDependency(string Name, SqlType[] Arguments, S
 }
 internal sealed record CatalogOpclass(SqlType Type, string Name, string Component, uint Version)
 {
+    internal static CatalogOpclass? Gin(SqlType type) => type.Host is { GinOpclass: { } op } host
+        ? new(type, op.Name, op.ComponentId ?? host.ComponentId, op.Version ?? host.Version) : null;
     internal static CatalogOpclass? Resolve(SqlType type, string? name = null) => type.Host is { } host && host.SelectGist(name) is { Usable: true } op
         ? new(type, op.Name, op.ComponentId ?? host.ComponentId, op.Version) : null;
 }

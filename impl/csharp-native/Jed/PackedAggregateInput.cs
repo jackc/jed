@@ -73,7 +73,7 @@ internal sealed record PackedAggregateInput(CatalogTable Table, StorageTree Tree
         }
         if (filterError is not null) { meter.Refund(folded); throw filterError; }
         var result = new SqlValue[aggregates.Length];
-        for (var index = 0; index < aggregates.Length; index++) result[index] = GroupExecution.Finalize(aggregates[index], folds[index]);
+        for (var index = 0; index < aggregates.Length; index++) result[index] = GroupExecution.Finalize(aggregates[index], folds[index], meter);
         if (plan.Spill is { } spill)
         {
             await using var output = new SpillRowSpool(spill.Host, spill.WorkMem, meter);

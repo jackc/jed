@@ -14,6 +14,7 @@ internal static partial class StatementExecution
         var types = function.Parameters.Select(parameter => parameter.Type);
         return item switch
         {
+            CatalogAggregate aggregate => AggregateDefinitions.Uses(aggregate, function),
             CatalogOperator op => op.Function == function.Name && types.SequenceEqual(DefinitionRegistry.OperandTypes(op)),
             CatalogCast cast => cast.Function == function.Name && types.SequenceEqual([cast.Source]),
             _ => false
@@ -57,8 +58,8 @@ internal static partial class StatementExecution
         var op = new CatalogOperator(syntax.Symbol, OperandType(catalog, syntax.Left), OperandType(catalog, syntax.Right),
             syntax.Function, syntax.Commutator, syntax.Negator, syntax.Restrict);
         var environment = meter.Temporal.Environment;
-        var left = op.Left.Length == 0 ? SqlType.Unknown : catalog.ParseType(op.Left).Type;
-        var right = catalog.ParseType(op.Right).Type;
+        var left = op.Left.Length == 0 ? SqlType.Unknown : DefinitionFunctions.Spec(catalog, op.Left).Type;
+        var right = DefinitionFunctions.Spec(catalog, op.Right).Type;
         var registered = environment?.Hosts.Operators ?? [];
         var system = registered.Any(other => other.Left == left && other.Right == right && other.Symbol == op.Symbol)
             || (left == SqlType.Unknown ? op.Symbol == "-" && (right.IsNumeric() || right == SqlType.Interval)
@@ -79,8 +80,6 @@ internal static partial class StatementExecution
             throw Errors.Unsupported("operator cannot be overloaded");
         if (existing is not null || system) throw new SqlException(SqlStates.DuplicateFunction, "operator already exists");
         var function = DefinitionRegistry.Function(catalog, op.Function, DefinitionRegistry.OperandTypes(op), environment);
-        if (FunctionCatalog.HostPredicates.Contains(op.Symbol) && (!(left.IsHost || right.IsHost) || function.Result != SqlType.Boolean))
-            throw Errors.Unsupported("predicate requires a host operand and boolean result");
         if ((op.Negator.Length != 0 || op.Restrict != 0) && function.Result != SqlType.Boolean ||
             op.Commutator.Length != 0 && left == SqlType.Unknown || op.Negator == op.Symbol)
             throw new SqlException(SqlStates.InvalidFunctionDefinition, "invalid operator facts");
@@ -113,7 +112,7 @@ internal static partial class StatementExecution
     {
         var catalog = pending.Catalog; var environment = meter.Temporal.Environment;
         var cast = new CatalogCast(OperandType(catalog, syntax.Source), OperandType(catalog, syntax.Target), syntax.Function, syntax.Context);
-        var from = catalog.ParseType(cast.Source).Type; var to = catalog.ParseType(cast.Target).Type;
+        var from = DefinitionFunctions.Spec(catalog, cast.Source).Type; var to = DefinitionFunctions.Spec(catalog, cast.Target).Type;
         var existing = definitions.OfType<CatalogCast>().FirstOrDefault(other => other.Key == cast.Key);
         var registered = environment?.Hosts.Cast(from, to);
         if (change.Operation == "drop")
@@ -129,6 +128,8 @@ internal static partial class StatementExecution
         if (!from.IsHost && !to.IsHost && !catalog.HasTypeName(cast.Source) && !catalog.HasTypeName(cast.Target))
             throw new SqlException(SqlStates.InsufficientPrivilege, "cast must own source or target");
         if (existing is not null || registered is not null) throw new SqlException(SqlStates.DuplicateObject, "cast already exists");
+        if (definitions.OfType<CatalogFunction>().Any(item => item.Name == cast.Function && item.Returns != 0 && item.Parameters is [var p] && p.Type == cast.Source))
+            throw new SqlException(SqlStates.InvalidObjectDefinition, "cast requires scalar function");
         var function = DefinitionRegistry.Function(catalog, cast.Function, change.FunctionTypes?.Select(type => OperandType(catalog, type)).ToArray(), environment);
         if (from == to || !function.Signature(cast.Function, [from]) || function.Result != to)
             throw new SqlException(SqlStates.InvalidObjectDefinition, "invalid cast function");

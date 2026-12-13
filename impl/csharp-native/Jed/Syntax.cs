@@ -321,8 +321,8 @@ internal sealed partial class Parser
             else if (Is("(") && TypedLiteralModifierLength() is var modifierLength and > 0)
             {
                 // grammar.md §36: `type(p[, s]) '…'` is CAST('…' AS type(p[, s])).
-                Take(); var modifiers = new List<string> { Take().Text };
-                if (modifierLength == 2) { Take(); modifiers.Add(Take().Text); }
+                Take(); var modifiers = new List<string> { TypeModifier() };
+                if (modifierLength == 2) { Take(); modifiers.Add(TypeModifier()); }
                 Expect(")");
                 if (!quoted && name is "timestamp" or "time") name = ZoneSuffix(name);
                 var literal = Node("text", Take().Text);
@@ -543,11 +543,23 @@ internal sealed partial class Parser
     // The lookahead `(` integer [`,` integer] `)` string; returns the modifier count, or 0.
     private int TypedLiteralModifierLength()
     {
-        if (Peek(1).Kind != TokenKind.Integer) return 0;
-        if (Peek(2).Kind == TokenKind.Symbol && Peek(2).Text == ")") return LiteralAfter(3) ? 1 : 0;
-        if (Peek(2).Kind == TokenKind.Symbol && Peek(2).Text == "," && Peek(3).Kind == TokenKind.Integer &&
-            Peek(4).Kind == TokenKind.Symbol && Peek(4).Text == ")" && LiteralAfter(5)) return 2;
+        var at = 1;
+        for (var i = 1; i <= 2; i++)
+        {
+            if (Peek(at).Kind == TokenKind.Symbol && Peek(at).Text is "+" or "-") at++;
+            if (Peek(at++).Kind is not (TokenKind.Integer or TokenKind.Word or TokenKind.QuotedName)) return 0;
+            if (Peek(at).Text == ")") return LiteralAfter(at + 1) ? i : 0;
+            if (Peek(at++).Text != ",") return 0;
+        }
         return 0;
+    }
+    private string TypeModifier()
+    {
+        if (token.Kind == TokenKind.QuotedName) return "\"" + Take().Text.Replace("\"", "\"\"") + "\"";
+        if (token.Kind == TokenKind.Word) return Take().Text;
+        var sign = Eat("-") ? "-" : Eat("+") ? "+" : "";
+        if (token.Kind != TokenKind.Integer) throw Errors.Syntax("expected type modifier");
+        return sign + Take().Text;
     }
     // time.md §8: `TIMESTAMP(p) WITH TIME ZONE '…'` and `TIME(p) WITHOUT TIME ZONE '…'`.
     private bool LiteralAfter(int at) => Peek(at).Kind == TokenKind.String ||
@@ -591,9 +603,7 @@ internal sealed partial class Parser
             var modifiers = new List<string>();
             do
             {
-                var sign = Eat("-") ? "-" : Eat("+") ? "+" : "";
-                if (token.Kind != TokenKind.Integer) throw Errors.Syntax("expected type modifier integer");
-                modifiers.Add(sign + Take().Text);
+                modifiers.Add(TypeModifier());
             } while (Eat(","));
             Expect(")"); name += "(" + string.Join(',', modifiers) + ")";
         }

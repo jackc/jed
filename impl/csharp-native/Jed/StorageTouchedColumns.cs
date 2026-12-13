@@ -14,6 +14,7 @@ internal static class StorageTouchedColumns
             foreach (var child in node.GrowthOperands ?? []) Visit(child);
         }
         Visit(plan.Filter);
+        Visit(plan.Access?.Nearest?.Expression);
         if (plan.Group is { } group)
         {
             foreach (var key in group.Keys) Visit(key);

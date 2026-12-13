@@ -19,10 +19,10 @@ internal sealed record IndexNestedLoop(BaseRelationAccess Source, Resolved[] Bou
         return expression.Op is "promote" or "float_widen" && arguments is [{ ParameterUnbound: true, BoundSource: true }]
             ? Placeholder() : expression with { Args = arguments };
     }
-    internal long EstimateRows(long outerRows, Resolved? predicate, Meter meter)
+    internal long EstimateRows(long outerRows, Resolved? predicate, Meter meter, bool logical = false)
     {
         var access = PinnedAccess ?? AccessPlan.Select(Source.Table, Source.Tree, GenericPredicate(), Source.Storage, meter);
-        var inner = Estimate.Rows(Source.Table, Source.Storage.Catalog, Source.Filter, access.EstimatedRows);
+        var inner = Estimate.Rows(Source.Table, Source.Storage.Catalog, Source.Filter, logical ? Source.Table.RowCount : access.EstimatedRows);
         var residual = predicate is null ? null : PredicatePlan.Combine(PredicatePlan.Conjuncts(predicate).Where(term => !Bounds.Any(bound => Resolve.Equivalent(bound, term))));
         return Estimate.Rows(Estimate.Multiply(outerRows, inner), residual);
     }
@@ -99,7 +99,7 @@ internal sealed record IndexNestedLoop(BaseRelationAccess Source, Resolved[] Bou
                 if (!(source.Table.Indexes ?? []).Any(index => StatementExecution.IndexDependenciesUsable(index, source.Storage.Catalog) && index.Kind == 1 && index.Keys.Any(key => key.Column == column))) continue;
                 var args = term.Args.ToArray(); args[side] = indexed with { Slot = column };
                 args[1 - side] = query.Op == "column" ? new("constant", query.Type, SqlValue.Null(query.Type), []) : probeGeneric(query);
-                if (GinQuery.Match(term with { Args = args }, column, indexed.Type) is null) continue;
+                if (GinQuery.Match(term with { Args = args }, column, source.Table.Columns[column].Type) is null) continue;
                 if (!terms.Contains(term)) terms.Add(term);
                 sibling = true; break;
             }

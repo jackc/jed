@@ -9,6 +9,7 @@ internal static class WindowPrefix
         if (plan.Windows is null || plan.Group is not null || plan.Distinct || plan.Limit is null) return false;
         foreach (var window in plan.Windows.Plans)
         {
+            if (window.Routine is not null) return false;
             if (window.Partition.Length != 0 || window.Order.Length == 0 || window.Order.Length > table.PrimaryKey.Length) return false;
             for (var i = 0; i < window.Order.Length; i++)
                 if (window.Order[i].Expression.Op != "column" || window.Order[i].Expression.Slot != table.PrimaryKey[i] || window.Order[i].Descending != descending) return false;

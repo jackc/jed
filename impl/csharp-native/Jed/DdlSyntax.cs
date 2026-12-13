@@ -89,6 +89,7 @@ internal sealed partial class Parser
         }
         var recursiveView = Eat("recursive");
         if (Eat("view")) return CreateView(replaceView, temporary, recursiveView);
+        if (Eat("aggregate")) return AggregateDefinition(false, replaceView);
         if (Eat("function")) return DefineFunction(replaceView);
         if (recursiveView) throw Errors.Syntax("expected VIEW after RECURSIVE");
         if (replaceView) throw Errors.Syntax("expected VIEW");
@@ -122,7 +123,10 @@ internal sealed partial class Parser
             Expect("("); var keys = new List<IndexKeySyntax>();
             do
             {
-                var parenthesized = Is("("); var (expression, text) = CapturedExpression();
+                // The outer parentheses delimit an index element. Its persisted
+                // expression starts at the first token inside them.
+                var parenthesized = Eat("("); var (expression, text) = CapturedExpression();
+                if (parenthesized) Expect(")");
                 if (!parenthesized && expression.Op is not ("name" or "call" or "collate")) throw Errors.Syntax("index expression requires parentheses");
                 string? opclass = null;
                 if (token.Kind is TokenKind.Word or TokenKind.QuotedName && !(token.Kind == TokenKind.Word && token.Text is "asc" or "desc" or "nulls")) opclass = Name();
@@ -345,6 +349,7 @@ internal sealed partial class Parser
     }
     private StatementSyntax AlterDefinition()
     {
+        if (Eat("aggregate")) throw Errors.Unsupported("ALTER AGGREGATE");
         if (Eat("operator")) throw Errors.Unsupported("ALTER OPERATOR");
         if (Eat("function")) return ChangeFunction(false);
         if (Eat("domain")) return AlterDomain();

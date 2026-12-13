@@ -31,7 +31,7 @@ internal sealed class SpillAggregateInputs(SpillPolicy policy, Meter meter) : IA
     }
     internal async ValueTask<bool> Distinct(long group, int aggregate, SqlValue value, SqlValue[] extra, AggregatePlan plan, CancellationToken token)
     {
-        if (value.IsNull && plan.Name != "array_agg" && !AggregateJson.IsJson(plan.Name)) return false;
+        if (value.IsNull && plan.Host is null && plan.Name != "array_agg" && !AggregateJson.IsJson(plan.Name)) return false;
         var identity = Key(1, group, aggregate, 0, suffix: GroupExecution.EncodedIdentity(value, extra));
         if (await membership.Contains(identity, token).ConfigureAwait(false)) return false;
         var bytes = !value.IsNull || plan.Name == "array_agg" || AggregateJson.IsJson(plan.Name) ? MemorySize.EntryBytes([SqlValue.Integer(group), SqlValue.Integer(aggregate), value]) : 0;
@@ -169,7 +169,9 @@ internal sealed class SpillAggregateInputs(SpillPolicy policy, Meter meter) : IA
             }
             return plan.Type == SqlType.Text ? SqlValue.Text(text.ToString()) : SqlValue.Bytes(bytes.ToArray());
         }
-        return GroupExecution.Finalize(plan, fold.Finite);
+        if (plan.Host is { } host && plan.Direct is not null)
+            return HostAggregateExecution.Finish(host, fold.Finite.HostState, meter, direct);
+        return GroupExecution.Finalize(plan, fold.Finite, meter);
     }
     private async ValueTask<SqlValue> WithinResult(long group, int aggregate, AggregatePlan plan, SpillFold fold, SqlValue[] direct, CancellationToken token)
     {

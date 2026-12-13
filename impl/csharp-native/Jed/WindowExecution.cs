@@ -44,7 +44,8 @@ internal static class WindowExecution
                     i = end;
                 }
                 using var operandMemory = new QueryInputMemory(meter);
-                var cacheValues = plan.Name is "lag" or "lead" or "first_value" or "last_value" or "nth_value";
+                var hostWindow = plan.Routine is null ? null : new HostWindow(plan, meter, operandMemory, peerStart, peerEnd, indices, rows);
+                var cacheValues = plan.Routine is null && plan.Name is "lag" or "lead" or "first_value" or "last_value" or "nth_value";
                 var cachedValues = cacheValues ? new SqlValue[n] : Array.Empty<SqlValue>();
                 if (cacheValues)
                     for (var i = 0; i < n; i++)
@@ -55,7 +56,7 @@ internal static class WindowExecution
                 var fold = plan.Aggregate is null ? null : new GroupExecution.Fold(plan.Aggregate);
                 try
                 {
-                var previousLow = 0; var previousHigh = 0;
+                var previousLow = 0; var previousHigh = 0; var movingCount = 0;
                 var counted = plan.Aggregate is null ? Array.Empty<bool>() : new bool[n];
                 var valueCache = plan.Aggregate is null ? Array.Empty<SqlValue>() : new SqlValue[n];
                 var extraCache = plan.Aggregate is null ? Array.Empty<SqlValue[]>() : new SqlValue[n][];
@@ -66,7 +67,9 @@ internal static class WindowExecution
                     meter.Checkpoint(cancellationToken); meter.Charge(Costs.WindowResult); meter.Guard();
                     var row = rows[indices[at]]; SqlValue result;
                     async ValueTask<SqlValue> Arg(int slot, int position) => await Evaluate.ExprAsync(plan.Args[slot], meter, row: rows[indices[position]]).ConfigureAwait(false);
-                    if (plan.Name is "row_number" or "rank" or "dense_rank")
+                    if (hostWindow is not null && !plan.Routine!.FrameSensitive)
+                        result = hostWindow.Invoke(at, 0, n, _ => true);
+                    else if (plan.Routine is null && plan.Name is "row_number" or "rank" or "dense_rank")
                         result = SqlValue.Integer(plan.Name == "row_number" ? at + 1 : plan.Name == "rank" ? peerStart[at] + 1 : groupNumber[at] + 1);
                     else if (plan.Name is "percent_rank" or "cume_dist")
                         result = SqlValue.Float(plan.Name == "percent_rank" ? n == 1 ? 0 : (double)peerStart[at] / (n - 1) : (double)peerEnd[at] / n, SqlType.F64);
@@ -81,7 +84,7 @@ internal static class WindowExecution
                             result = SqlValue.Integer(at < boundary ? at / (small + 1) + 1 : small == 0 ? at + 1 : larger + (at - boundary) / small + 1);
                         }
                     }
-                    else if (plan.Name is "lag" or "lead")
+                    else if (plan.Routine is null && plan.Name is "lag" or "lead")
                     {
                         var offset = plan.Args.Length > 1 ? await Arg(1, at).ConfigureAwait(false) : SqlValue.Integer(1);
                         if (offset.IsNull) result = SqlValue.Null(plan.Type);
@@ -135,10 +138,25 @@ internal static class WindowExecution
                         if (high < low) high = low;
                         var exclusion = plan.Frame?.Exclude ?? "none";
                         bool Included(int i) => exclusion switch { "current" => i != at, "group" => i < peerStart[at] || i >= peerEnd[at], "ties" => i == at || i < peerStart[at] || i >= peerEnd[at], _ => true };
-                        if (plan.Aggregate is { } aggregate)
+                        if (hostWindow is not null) result = hostWindow.Invoke(at, low, high, Included);
+                        else if (plan.Aggregate is { } aggregate)
                         {
-                            var reuse = exclusion == "none" && (aggregate.Filter is null || plan.Frame is null) && low >= previousLow && high >= previousHigh && (low == previousLow || aggregate.Name == "count");
-                            if (!reuse) { fold?.Release(meter); fold = new(aggregate); previousHigh = low; }
+                            var moving = aggregate.Host is { Inverse: not null } or { InverseFunction: not null } ? aggregate.Host : null;
+                            var reuse = exclusion == "none" && (aggregate.Filter is null || plan.Frame is null) && low >= previousLow && high >= previousHigh && (low == previousLow || aggregate.Name == "count" || moving is not null);
+                            if (reuse && moving is not null)
+                                for (var i = previousLow; i < Math.Min(low, previousHigh); i++)
+                                {
+                                    meter.Charge(Costs.WindowFrameStep); meter.Guard();
+                                    if (!counted[i]) continue;
+                                    if (--movingCount == 0)
+                                    {
+                                        (fold!.HostState, fold.HostStarted) = HostAggregateExecution.Begin(moving); continue;
+                                    }
+                                    var args = moving.Arguments.Count == 0 ? Array.Empty<SqlValue>() : [valueCache[i], .. extraCache[i]];
+                                    fold!.HostState = HostAggregateExecution.Remove(moving, fold.HostState, args, meter);
+                                    if (fold.HostState.IsNull) { reuse = false; break; }
+                                }
+                            if (!reuse) { fold?.Release(meter); fold = new(aggregate); previousHigh = low; movingCount = 0; }
                             if (reuse && aggregate.Name == "count")
                                 for (var i = previousLow; i < Math.Min(low, previousHigh); i++) { meter.Charge(Costs.WindowFrameStep); meter.Guard(); if (counted[i]) fold!.Count--; }
                             for (var i = Math.Max(previousHigh, low); i < high; i++)
@@ -160,9 +178,15 @@ internal static class WindowExecution
                                     extraCache[i] = operands; cached[i] = true;
                                 }
                                 var value = valueCache[i]; var extra = extraCache[i];
-                                counted[i] = !value.IsNull; GroupExecution.Accumulate(aggregate, fold!, value, meter, extra);
+                                counted[i] = moving is { Strict: false } || !value.IsNull && !extra.Any(item => item.IsNull);
+                                GroupExecution.Accumulate(aggregate, fold!, value, meter, extra);
+                                if (moving is not null && counted[i])
+                                {
+                                    movingCount++;
+                                    if (fold!.HostState.IsNull) throw new SqlException("22004", "moving transition returned NULL");
+                                }
                             }
-                            previousLow = low; previousHigh = high; result = GroupExecution.Finalize(aggregate, fold!);
+                            previousLow = low; previousHigh = high; result = GroupExecution.Finalize(aggregate, fold!, meter);
                         }
                         else
                         {
@@ -223,7 +247,12 @@ internal static class WindowExecution
         for (var i = 0; i < rows.Count; i++)
         {
             var keys = plan.Partition.Length == 0 ? Array.Empty<SqlValue>() : new SqlValue[plan.Partition.Length];
-            for (var key = 0; key < keys.Length; key++) { keys[key] = await Evaluate.ExprAsync(plan.Partition[key], meter, row: rows[i]).ConfigureAwait(false); GroupExecution.ChargeKey(keys[key], meter); }
+            for (var key = 0; key < keys.Length; key++)
+            {
+                keys[key] = await Evaluate.ExprAsync(plan.Partition[key], meter, row: rows[i]).ConfigureAwait(false);
+                if (plan.Partition[key].Op != "column") memory.ReserveValue(keys[key]);
+                GroupExecution.ChargeKey(keys[key], meter);
+            }
             var identity = GroupExecution.EncodedIdentity(keys);
             if (!lookup.TryGetValue(identity, out var group)) { if (meter.Memory.Enabled) memory.ReserveBytes(MemorySize.EntryBytes(keys)); group = groups.Count; groups.Add([]); lookup.Add(identity, group); }
             groups[group].Add(i);

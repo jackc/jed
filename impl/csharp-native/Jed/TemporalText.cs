@@ -25,7 +25,7 @@ internal static class TemporalText
         // host-types.md §5.1: the I/O casts. H → text/bpchar runs the output; text → H the input.
         if (value.Type.IsHost && target.Kind is SqlKind.Text or SqlKind.Bpchar && !target.IsHost)
             return target == SqlType.Bpchar ? SqlValue.Bpchar(TemporalRender.CastText(value, meter)) : SqlValue.Text(TemporalRender.CastText(value, meter));
-        if (target.Host is { } host && value.Type == SqlType.Text) return host.Codec is { SessionInput: true } codec ? Cast(value, codec.Type, meter).Retag(host.Type) : HostValues.Input(host, value.AsText());
+        if (target.Host is { } host && value.Type == SqlType.Text) return host.Codec is { SessionInput: true } codec ? Cast(value, codec.Type, meter).Retag(host.Type) : HostValues.Input(host, value.AsText(), meter.Temporal);
         if (target == SqlType.Bpchar) return value.Type == SqlType.Bpchar ? value : SqlValue.Bpchar(value.Type == SqlType.Text ? value.AsText() : TemporalRender.CastText(value, meter));
         if (target == SqlType.Text) return SqlValue.Text(TemporalRender.CastText(value, meter));
         if (value.Type == SqlType.Text && target == SqlType.Date) return Date(value.AsText(), meter);

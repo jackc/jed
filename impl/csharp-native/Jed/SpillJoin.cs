@@ -17,6 +17,7 @@ internal static class SpillJoin
         await using var matchedInner = new SpillKeyState(policy.Host, policy.WorkMem, meter);
         await Materialize(left, outer, leftTouched, meter, token).ConfigureAwait(false);
         if (inl is null && lateral is null) await Materialize(right, inner, rightTouched, meter, token).ConfigureAwait(false);
+        ExplainPlanning.HashBuildInput(left, right, meter, hash);
         if (hash is not null)
         {
             var type = SqlType.Record(right.Columns.Select((column, i) => new SqlField("c" + i, column.Type)));

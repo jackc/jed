@@ -12,6 +12,9 @@ quote = ->(value) { JSON.generate(value.to_s) }
 header = "// Generated data from #{CSharpNativeTasks::BASELINE.fetch('semantic_revision')}.\n// Regenerate only with mise run csharp-native:codegen.\nnamespace Jed;\n\n"
 schedule = TomlRB.load_file(File.join(spec, "cost/schedule.toml"))
 costs = schedule.fetch("unit").map { |u| "    internal const long #{pascal.call(u.fetch('id'))} = #{u.fetch('weight')};" }
+integrity = TomlRB.load_file(File.join(spec, "integrity/findings.toml"))
+kinds = integrity.fetch("finding").map { _1.fetch("kind") } + integrity.fetch("skip").map { _1.fetch("reason") }
+findings = kinds.map { |kind| "    public const string #{pascal.call(kind)} = #{quote.call(kind)};" }
 errors = TomlRB.load_file(File.join(spec, "errors/registry.toml")).fetch("error")
 states = errors.map { |e| "    public const string #{pascal.call(e.fetch('name'))} = #{quote.call(e.fetch('code'))};" }
 types = TomlRB.load_file(File.join(spec, "types/scalars.toml")).fetch("type")
@@ -68,6 +71,7 @@ outputs = {
         {
     #{kernel_classes.join("\n")}
         };
+        internal static readonly string[] Unavailable = #{array.call(kernels.fetch("kernel").reject { |k| k.fetch("host", true) }.map { |k| k.fetch("name") })};
         internal static readonly EngineKernel[] Kernels =
         [
     #{kernel_facts.join("\n")}
@@ -79,6 +83,7 @@ outputs = {
   "FunctionCatalog.g.cs" => header + "internal static class FunctionCatalog\n{\n    internal static readonly string[] OverloadableOperators = #{array.call(overloadable)};\n    internal static readonly string[] HostPredicates = #{array.call(predicates)};\n    internal static readonly string[] HandResolved = #{array.call(hand_resolved)};\n    internal static readonly FunctionFact[] Facts =\n    [\n#{function_facts.join("\n")}\n    ];\n}\n",
   "CastCatalog.g.cs" => header + "internal static class CastCatalog\n{\n    internal static readonly (SqlType, SqlType)[] Pairs =\n    [\n#{pairs.join("\n")}\n    ];\n}\n",
   "Costs.g.cs" => header + "internal static class Costs\n{\n#{costs.join("\n")}\n}\n",
+  "IntegrityKinds.g.cs" => header + "public static class IntegrityKinds\n{\n#{findings.join("\n")}\n}\n",
   "SqlStates.g.cs" => header + "public static class SqlStates\n{\n#{states.join("\n")}\n}\n",
   "ScalarCatalog.g.cs" => header + "internal static class ScalarCatalog\n{\n    internal static readonly string[] KnownNames = [#{known_names}];\n    internal static readonly ScalarFact[] Facts =\n    [\n#{facts.join("\n")}\n    ];\n}\n"
 }

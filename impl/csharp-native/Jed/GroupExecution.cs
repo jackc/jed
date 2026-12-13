@@ -142,13 +142,14 @@ internal static class GroupExecution
                         continue;
                     }
                     var value = aggregate.Argument is null ? SqlValue.Integer(1) : await Evaluate.ExprAsync(aggregate.Argument, meter, row: row).ConfigureAwait(false);
-                    if (aggregate.Extra is { Length: > 0 }) { meter.Charge(Costs.OperatorEval); meter.Guard(); }
+                    if (aggregate.Extra is { Length: > 0 } && aggregate.Direct is null) { meter.Charge(Costs.OperatorEval); meter.Guard(); }
                     var extra = aggregate.Extra is { Length: > 0 } extraExpressions ? new SqlValue[extraExpressions.Length] : Array.Empty<SqlValue>();
                     for (var e = 0; e < extra.Length; e++) extra[e] = await Evaluate.ExprAsync(aggregate.Extra![e], meter, row: row).ConfigureAwait(false);
                     var order = aggregate.Order ?? []; var orderKeys = order.Length == 0 ? Array.Empty<SortValue>() : new SortValue[order.Length];
                     for (var k = 0; k < order.Length; k++)
                     {
-                        var keyValue = await Evaluate.ExprAsync(order[k].Expression, meter, row: row).ConfigureAwait(false);
+                        var keyValue = aggregate.Direct is not null ? k == 0 ? value : extra[k - 1] :
+                            await Evaluate.ExprAsync(order[k].Expression, meter, row: row).ConfigureAwait(false);
                         orderKeys[k] = CollationRules.Decorate(keyValue, order[k].Expression, meter);
                     }
                     if (aggregate.Distinct)
@@ -195,7 +196,15 @@ internal static class GroupExecution
                     fold.Buffered.Sort((a, b) => CompareInput(order, a, b));
                     foreach (var input in fold.Buffered) Accumulate(aggregate, fold, input.Value, meter, input.Extra);
                 }
-                row[aggregateStart + i] = Finalize(aggregate, fold);
+                if (aggregate.Host is { } orderedHost && aggregate.Direct is { } parameters)
+                {
+                    var direct = new SqlValue[parameters.Length];
+                    foreach (var argument in parameters) await SubqueryExecution.EnsureLazy(argument).ConfigureAwait(false);
+                    using (meter.SuppressCost())
+                        for (var d = 0; d < direct.Length; d++) direct[d] = await Evaluate.ExprAsync(parameters[d], meter, row: row).ConfigureAwait(false);
+                    row[aggregateStart + i] = HostAggregateExecution.Finish(orderedHost, fold.HostState, meter, direct);
+                }
+                else row[aggregateStart + i] = Finalize(aggregate, fold, meter);
 
             }
             group.Release(meter);
@@ -230,6 +239,11 @@ internal static class GroupExecution
     {
         if (aggregate.Host is { } host)
         {
+            if (meter.Memory.Enabled && host.KeepsInputs && (!host.Strict || !value.IsNull && !(extra ?? []).Any(item => item.IsNull)))
+            {
+                fold.Retain(MemorySize.ValueBytes(value), meter);
+                foreach (var item in extra ?? []) fold.Retain(MemorySize.ValueBytes(item), meter);
+            }
             (fold.HostState, fold.HostStarted) = HostAggregateExecution.Add(host, fold.HostState, fold.HostStarted, host.Arguments.Count == 0 ? [] : [value, .. extra ?? []], meter);
             return;
         }
@@ -301,9 +315,9 @@ internal static class GroupExecution
                 break;
         }
     }
-    internal static SqlValue Finalize(AggregatePlan aggregate, Fold fold)
+    internal static SqlValue Finalize(AggregatePlan aggregate, Fold fold, Meter? meter = null)
     {
-        if (aggregate.Host is { } host) return HostAggregateExecution.Finish(host, fold.HostState);
+        if (aggregate.Host is { } host) return HostAggregateExecution.Finish(host, fold.HostState, meter ?? throw new InvalidOperationException("host finalization needs a meter"), collation: aggregate.Argument?.Collation?.Name);
         if (fold.Moments is { } moments) return moments.Result(aggregate);
         if (fold.Json is { } json) return json.Result(aggregate);
         if (fold.Floating is { } floating) return floating.Result(aggregate, fold.Count);

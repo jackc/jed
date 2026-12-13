@@ -69,7 +69,13 @@ internal sealed record SinglePipeline(AccessPlan Access, SelectPlan Plan, bool O
             var choice = new SinglePipeline(access, active, naturallyOrdered, reverse, cost);
             if (best is null || choice.Cost < best.Cost || choice.Cost == best.Cost && access.ProvablyEmpty && !best.Access.ProvablyEmpty) best = choice;
         }
-        return best!;
+        if (best!.Access.Kind == AccessKind.Full && !best.Ordered &&
+            GistNearest.Select(table, plan, storage.Catalog) is { } nearest)
+        {
+            var access = best.Access with { Nearest = nearest, Streaming = true };
+            return best with { Access = access, Plan = best.Plan with { Access = access, Order = [] } };
+        }
+        return best;
     }
     private static bool FixedKey(SqlType type) => type.Kind is SqlKind.Boolean or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.F32 or SqlKind.F64 or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Uuid or SqlKind.Interval;
     internal static bool IndexOrder(CatalogTable table, CatalogIndex index, SortPlan[] order, Catalog catalog) => IndexWalk(table, index, order, catalog) != 0;

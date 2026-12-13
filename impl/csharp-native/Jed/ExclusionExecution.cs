@@ -70,7 +70,7 @@ internal static partial class StatementExecution
         }
         return true;
     }
-    private static async ValueTask<byte[]?> ExclusionConflict(Database database, PendingDatabase pending, CatalogTable table,
+    internal static async ValueTask<byte[]?> ExclusionConflict(Database database, PendingDatabase pending, CatalogTable table,
         CatalogExclusion exclusion, StorageRecord record, SqlValue[] values, ISet<string> ignored, Meter meter, CancellationToken token)
     {
         var index = (table.Indexes ?? []).First(index => index.Name == exclusion.Index);

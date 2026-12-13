@@ -3,6 +3,8 @@ namespace Jed;
 public delegate SqlValue HostAggregateStep(SqlValue state, IReadOnlyList<SqlValue> arguments);
 public delegate SqlValue HostAggregateLaneStep(SqlValue state, IReadOnlyList<HostLane> arguments);
 public delegate SqlValue HostAggregateFinal(SqlValue state);
+public delegate SqlValue HostOrderedFinal(SqlValue state, IReadOnlyList<SqlValue> direct);
+public delegate SqlValue HostCollationFinal(SqlValue state, string collation);
 
 /// <summary>
 /// A host aggregate (extensibility.md §4.2.3): PostgreSQL's CREATE AGGREGATE with a strict
@@ -18,6 +20,19 @@ public sealed class HostAggregate
     internal HostAggregateLaneStep? LaneStep { get; }
     public SqlValue? Initial { get; init; }
     public HostAggregateFinal? Final { get; init; }
+    public bool Strict { get; init; } = true;
+    public bool KeepsInputs { get; init; }
+    public HostAggregate? Moving { get; init; }
+    public HostAggregateStep? Inverse { get; init; }
+    public IReadOnlyList<SqlType>? DirectArguments { get; init; }
+    public HostOrderedFinal? OrderedFinal { get; init; }
+    public HostCollationFinal? CollationFinal { get; init; }
+    public Func<SqlType, HostAggregate>? Specialize { get; init; }
+    internal HostFunction? InverseFunction { get; init; }
+    internal HostFunction? Transition { get; init; }
+    internal HostFunction? FinalFunction { get; init; }
+    internal CatalogAggregate? Definition { get; init; }
+    internal bool FinalExtra { get; init; }
     public bool OrderDependent { get; init; }
     public long Cost { get; init; } = 1;
     public string? ComponentId { get; init; }
@@ -43,13 +58,13 @@ internal static class HostAggregateRegistration
         foreach (var type in aggregate.Arguments.Append(aggregate.State).Append(aggregate.Result))
             if (type.Host is { } host && !types.Any(t => t.Name == host.Name))
                 throw new SqlException(SqlStates.UndefinedObject, $"type \"{host.Name}\" does not exist");
-        if (aggregate.Cost < 0 || aggregate.Arguments.Count == 0 && aggregate.Initial is null)
+        if (aggregate.Cost < 0 || aggregate.Strict && aggregate.Arguments.Count == 0 && aggregate.Initial is null)
             throw new SqlException(SqlStates.InvalidParameterValue, $"invalid host aggregate {aggregate.Name}");
         if (aggregate.LaneStep is not null && aggregate.Arguments.Any(type => !HostLanes.HasLane(type)))
             throw new SqlException(SqlStates.InvalidParameterValue, $"host aggregate {aggregate.Name}: an argument type has no lane form");
-        if (aggregate.Final is null && aggregate.State != aggregate.Result)
+        if (aggregate.Final is null && aggregate.OrderedFinal is null && aggregate.CollationFinal is null && aggregate.State != aggregate.Result)
             throw new SqlException(SqlStates.InvalidParameterValue, $"host aggregate {aggregate.Name}: without a final function the state type must be the result type");
-        if (aggregate.Initial is null && aggregate.Arguments[0] != aggregate.State)
+        if (aggregate.Strict && aggregate.Initial is null && aggregate.Arguments[0] != aggregate.State)
             throw new SqlException(SqlStates.InvalidParameterValue, $"host aggregate {aggregate.Name}: without an initial state the first argument must be of the state type");
         if (aggregate.Initial is { } initial && (initial.IsNull || initial.Type != aggregate.State))
             throw new SqlException(SqlStates.InvalidParameterValue, $"host aggregate {aggregate.Name}: the initial state must be a non-NULL value of the state type");
@@ -70,14 +85,18 @@ internal static class HostAggregateExecution
 
     internal static (SqlValue State, bool Started) Add(HostAggregate aggregate, SqlValue state, bool started, IReadOnlyList<SqlValue> arguments, Meter meter)
     {
-        foreach (var argument in arguments) if (argument.IsNull) return (state, started);
-        if (!started) return (Check(aggregate.State, arguments[0]), true);
-        if (state.IsNull) return (state, started);
+        if (aggregate.Strict)
+        {
+            foreach (var argument in arguments) if (argument.IsNull) return (state, started);
+            if (!started) return (Check(aggregate.State, arguments[0]), true);
+            if (state.IsNull) return (state, started);
+        }
         meter.Charge(aggregate.Cost); meter.Guard();
         SqlValue next;
         try
         {
-            next = aggregate.Step is { } step ? step(state, arguments)
+            next = aggregate.Transition is { } transition ? Invoke(transition, [state, .. arguments], meter)
+                : aggregate.Step is { } step ? step(state, arguments)
                 : aggregate.LaneStep!(state, arguments.Select((value, index) => HostLanes.Build(aggregate.Arguments[index], [value])).ToArray());
         }
         catch (HostLaneException error) { throw HostFunctionExecution.NormalizeError(error.Error); }
@@ -85,9 +104,34 @@ internal static class HostAggregateExecution
         return (next.IsNull ? SqlValue.Null(aggregate.State) : Check(aggregate.State, next), true);
     }
 
-    internal static SqlValue Finish(HostAggregate aggregate, SqlValue state)
+    internal static SqlValue Remove(HostAggregate aggregate, SqlValue state, SqlValue[] arguments, Meter meter)
     {
-        if (state.IsNull) return SqlValue.Null(aggregate.Result);
+        meter.Charge(aggregate.Cost); meter.Guard();
+        var result = aggregate.InverseFunction is { } inverse ? Invoke(inverse, [state, .. arguments], meter) : aggregate.Inverse!(state, arguments);
+        return result.IsNull ? SqlValue.Null(aggregate.State) : Check(aggregate.State, result);
+    }
+    private static SqlValue Invoke(HostFunction function, SqlValue[] values, Meter meter)
+    {
+        var node = new Resolved("host", function.Result, default, values.Select(Resolve.Constant).ToArray(), function.Name, HostFunction: function);
+        return HostFunctionExecution.Call(node, values, meter, null);
+    }
+    internal static SqlValue Finish(HostAggregate aggregate, SqlValue state, Meter meter, SqlValue[]? direct = null, string? collation = null)
+    {
+        if (aggregate.FinalFunction is { } function)
+        {
+            var values = new List<SqlValue> { state }; values.AddRange(direct ?? []);
+            if (aggregate.FinalExtra) values.AddRange(aggregate.Arguments.Select(type => SqlValue.Null(type)));
+            if (function.Strict && values.Any(value => value.IsNull)) return SqlValue.Null(aggregate.Result);
+            meter.Charge(function.Cost); meter.Guard();
+            return Invoke(function, values.ToArray(), meter);
+        }
+        if (state.IsNull && aggregate.Strict) return SqlValue.Null(aggregate.Result);
+        if (aggregate.OrderedFinal is { } ordered)
+        {
+            if (aggregate.Strict && direct!.Any(item => item.IsNull)) return SqlValue.Null(aggregate.Result);
+            return ordered(state, direct!);
+        }
+        if (aggregate.CollationFinal is { } read) return read(state, collation ?? "C");
         if (aggregate.Final is not { } final) return state;
         SqlValue result;
         try { result = final(state); }

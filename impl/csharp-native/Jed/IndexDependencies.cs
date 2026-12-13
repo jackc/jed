@@ -15,7 +15,7 @@ internal static partial class StatementExecution
         {
             var source = expression.Args[0].Type; var target = expression.Type;
             static bool ContainsZoned(SqlType type) => type == SqlType.Timestamptz || type.Element is { } element && ContainsZoned(element) || type.Fields.Any(field => ContainsZoned(field.Type));
-            if (source == SqlType.Text && (ContainsZoned(target) || ContainsZonedHost(target)))
+            if (source == SqlType.Text && (ContainsZoned(target) || ContainsZonedHost(target) || target.Host?.SessionIntInput is not null))
                 throw new SqlException(SqlStates.InvalidObjectDefinition, "index input reads the session time zone");
             if (source == SqlType.Timestamptz && target.Kind is SqlKind.Date or SqlKind.Timestamp || target == SqlType.Timestamptz && source.Kind is SqlKind.Date or SqlKind.Timestamp)
                 throw new SqlException(SqlStates.InvalidObjectDefinition, "index cast reads the session time zone");
@@ -73,7 +73,7 @@ internal static partial class StatementExecution
         return index with { HostDependencies = hostPins, TimezoneDependencies = pins.Count != 0 || dynamic ? pins.Values.OrderBy(pin => pin.Name, Utf8NameComparer.Instance).ToArray() : null, DynamicTimezone = dynamic };
     }
 
-    private static void ParseIndexDefinitions(CatalogIndex index)
+    internal static void ParseIndexDefinitions(CatalogIndex index)
     {
         foreach (var key in index.Keys) if (key.Expression is { } expression) _ = StoredExpression(expression);
         if (index.Predicate is { } predicate) _ = StoredExpression(predicate);
@@ -102,10 +102,10 @@ internal static partial class StatementExecution
         }
         return true;
     }
-    private static void VerifyIndexHostDependencies(CatalogIndex index, Catalog catalog)
+    internal static void VerifyIndexHostDependencies(CatalogIndex index, Catalog catalog)
     {
         foreach (var key in index.Keys)
-            if (key.Opclass is { } pin && (index.Kind != 2 || CatalogOpclass.Resolve(pin.Type, pin.Name) != pin))
+            if (key.Opclass is { } pin && (index.Kind == 1 ? CatalogOpclass.Gin(pin.Type) != pin : index.Kind != 2 || CatalogOpclass.Resolve(pin.Type, pin.Name) != pin))
                 throw new SqlException(SqlStates.CollationVersionMismatch, "stored operator class unavailable or changed");
         if (index.HostDependencies is null && catalog.Definitions.Length == 0 && !(catalog.BoundEnvironment?.Functions.Count > 0)) return;
         HostDependencies.Verify(index.HostDependencies, catalog.BoundEnvironment, catalog);

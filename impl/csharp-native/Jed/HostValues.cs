@@ -79,7 +79,7 @@ internal static class HostValues
     }
 
     /// <summary>The type's input (host-types.md §2): a jed error as is, any other as 22P02.</summary>
-    internal static SqlValue Input(HostType host, string text, TemporalContext? context = null)
+    internal static SqlValue Input(HostType host, string text, TemporalContext? context = null, int? modifier = null)
     {
         try
         {
@@ -90,6 +90,8 @@ internal static class HostValues
                 HostClassKind.Varbytes or HostClassKind.Bytes => SqlValue.OwnedBytes(host.BytesInput!(text), host.Type),
                 HostClassKind.Bool => SqlValue.HostInline(host.Type, host.BoolInput!(text) ? 1 : 0),
                 HostClassKind.Float32 or HostClassKind.Float64 => host.FloatValue(host.FloatInput!(text)),
+                _ when host.IntTypmodInput is { } read && modifier is { } typmod => SqlValue.HostInline(host.Type, read(text, typmod)),
+                _ when host.SessionIntInput is { } session => SqlValue.HostInline(host.Type, session(new(context), text)),
                 _ => SqlValue.HostInline(host.Type, host.IntInput!(text))
             };
             return CheckClass(host, value, host.Class);

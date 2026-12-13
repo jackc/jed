@@ -56,10 +56,14 @@ internal static class HostGenericResolve
             "anycompatible" or "promoted" => common!, "anycompatiblearray" => SqlType.Array(common!),
             _ => SqlTypes.ParseSpec(slot).Type
         };
+        if (variadic && !spread && slots[^1] == "any" && types[^1]?.Kind != SqlKind.Array)
+            throw Errors.Type("VARIADIC argument must be an array");
         var result = Type(registration.Result, types[0]);
         var typed = new List<Resolved>();
         for (var i = 0; i < syntax.Length; i++)
         {
+            if (Slot(i) == "any" && syntax[i].Op == "parameter" && syntax[i].Parameter?.Type == SqlType.Unknown)
+                throw new SqlException(SqlStates.IndeterminateDatatype, "could not determine parameter type");
             var target = Type(Slot(i), types[i]);
             var value = Resolve.Expr(syntax[i], target);
             if (value.Type != target)
@@ -84,7 +88,9 @@ internal static class HostGenericResolve
         {
             Strict = registration.Strict, Volatility = registration.Volatility, ComponentId = registration.ComponentId,
             SemanticVersion = registration.SemanticVersion, Traps = registration.Traps, Cost = registration.Cost,
-            Generic = registration
+            Generic = registration, CrossCoreDeterministic = true,
+            ContextKernel = registration.Bind?.Invoke(variadic && !spread,
+                arguments.Select(value => value.Op == "constant" ? value.Constant : (SqlValue?)null).ToArray())
         };
         return new("host", result, default, arguments, bound.Name, HostFunction: bound);
     }

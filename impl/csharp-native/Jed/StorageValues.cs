@@ -74,14 +74,14 @@ internal static class StoredValues
     };
     // time.md §5: a reader rejects a decoded time outside 0 ..= 24:00:00.
     internal static SqlValue TimeValue(long micros) => micros is < 0 or > TimeOfDay.Day ? throw StorageFormat.Corrupt("time value out of range") : SqlValue.Time(micros);
-    internal static byte[] Encode(SqlValue value)
+    internal static byte[] Encode(SqlValue value, int? typmod = null)
     {
         if (value.IsNull) return [1];
-        var writer = new WireWriter(); writer.Byte(0); WriteBody(writer, value); return writer.ToArray();
+        var writer = new WireWriter(); writer.Byte(0); WriteBody(writer, value, typmod: typmod); return writer.ToArray();
     }
-    internal static void WriteBody(WireWriter writer, SqlValue value, int depth = 0)
+    internal static void WriteBody(WireWriter writer, SqlValue value, int depth = 0, int? typmod = null)
     {
-        if (value.Type.IsHost) value = HostCarrier.Of(value);
+        if (value.Type.Host is { } host) value = HostCarrier.Of(value, HostTypmods.UseClass(host, typmod));
         if (value.Type.IsInteger()) { writer.Bytes(KeyEncoding.Integer(value.AsInteger(), ScalarWidth(value.Type))); return; }
         switch (value.Type.Kind)
         {
@@ -112,23 +112,26 @@ internal static class StoredValues
                 foreach (var group in groups) writer.U16(group);
                 return;
             }
-            case SqlKind.Array or SqlKind.Composite or SqlKind.Range: OpenCodec.Write(writer, value, depth); return;
+            case SqlKind.Array or SqlKind.Composite or SqlKind.Range: OpenCodec.Write(writer, value, depth, typmod); return;
             case SqlKind.Enum: { var key = value.AsEnum().Key; writer.Byte((byte)key.Length); writer.Bytes(key); return; }
             default: throw Errors.Unsupported($"stored {value.Type.Name()} value");
         }
     }
-    internal static SqlValue Decode(ref WireReader reader, SqlType type)
+    internal static SqlValue Decode(ref WireReader reader, SqlType type, int? typmod = null)
     {
         var tag = reader.Byte();
         if (tag == 1) return SqlValue.Null(type);
         if (tag != 0) throw StorageFormat.Corrupt("invalid inline value tag");
-        return ReadBody(ref reader, type);
+        return ReadBody(ref reader, type, typmod: typmod);
     }
-    internal static SqlValue ReadBody(ref WireReader reader, SqlType type, int depth = 0)
+    internal static SqlValue ReadBody(ref WireReader reader, SqlType type, int depth = 0, int? typmod = null)
     {
         if (type.Host is { } host)
-            return host.Class.Kind == HostClassKind.Bytes ? SqlValue.OwnedBytes(reader.Bytes(host.Class.Width).ToArray(), type)
-                : HostCarrier.Back(host, ReadBody(ref reader, HostCarrier.Type(host.Class), depth));
+        {
+            var layout = HostTypmods.UseClass(host, typmod);
+            return layout.Kind == HostClassKind.Bytes ? SqlValue.OwnedBytes(reader.Bytes(layout.Width).ToArray(), type)
+                : HostCarrier.Back(host, ReadBody(ref reader, HostCarrier.Type(layout), depth));
+        }
         if (type.IsInteger()) return SqlValue.Integer(KeyEncoding.ReadInteger(reader.Bytes(ScalarWidth(type))), type);
         switch (type.Kind)
         {
@@ -157,7 +160,7 @@ internal static class StoredValues
                 for (var i = 0; i < count; i++) groups[i] = reader.U16();
                 return SqlValue.StoredDecimal(ExactDecimal.FromBase10000(flags == 1, scale, groups));
             }
-            case SqlKind.Array or SqlKind.Composite or SqlKind.Range: return OpenCodec.Read(ref reader, type, depth);
+            case SqlKind.Array or SqlKind.Composite or SqlKind.Range: return OpenCodec.Read(ref reader, type, depth, typmod);
             case SqlKind.Enum:
             {
                 var key = reader.Bytes(reader.Byte());
@@ -189,7 +192,7 @@ internal static class StoredValues
                 spec.Type == SqlType.Jsonpath ? value.AsJsonpath().Text : value.AsText());
             return [5, .. content];
         }
-        var encoded = Encode(value);
+        var encoded = Encode(value, spec.Typmod);
         return Width(spec) > 0 ? encoded[1..] : encoded;
     }
     internal static SqlValue FromLeaf(ReadOnlyMemory<byte>? cell, TypeSpec spec)
@@ -211,7 +214,7 @@ internal static class StoredValues
         if (spec.Type.Kind is SqlKind.Text or SqlKind.Bpchar or SqlKind.Bytea or SqlKind.Json && bytes.Length > 0 && bytes[0] == 5)
             return spec.Type == SqlType.Bytea ? SqlValue.OwnedBytes(bytes[1..].ToArray()) : spec.Type == SqlType.Json ? SqlValue.StoredJson(WireReader.Utf8(bytes[1..])) : spec.Type == SqlType.Bpchar ? SqlValue.Bpchar(WireReader.Utf8(bytes[1..])) : SqlValue.Text(WireReader.Utf8(bytes[1..]));
         var reader = new WireReader(bytes);
-        var value = Width(spec) > 0 ? ReadBody(ref reader, spec.Type) : Decode(ref reader, spec.Type);
+        var value = Width(spec) > 0 ? ReadBody(ref reader, spec.Type, typmod: spec.Typmod) : Decode(ref reader, spec.Type, spec.Typmod);
         reader.Finish(); return value;
     }
 }
@@ -300,7 +303,7 @@ internal static class KeyEncoding
                 case SqlKind.Text or SqlKind.Bpchar: if (collation is null) Escape(writer, TextEncoding.Utf8.GetBytes(value.ComparableText())); else writer.Bytes(collation.SortKey(value.ComparableText())); break;
                 case SqlKind.Bytea: Escape(writer, value.ByteSpan); break;
                 case SqlKind.Decimal: writer.Bytes(Decimal(value.AsDecimal())); break;
-                case SqlKind.Array or SqlKind.Composite or SqlKind.Range: OpenCodec.Key(writer, value, collation); break;
+                case SqlKind.Array or SqlKind.Composite or SqlKind.Range: OpenCodec.Key(writer, value, collation, use); break;
                 case SqlKind.Enum: writer.Bytes(value.AsEnum().Key); writer.Byte(0); break;
                 default: throw Errors.Unsupported($"key of type {value.Type.Name()}");
             }

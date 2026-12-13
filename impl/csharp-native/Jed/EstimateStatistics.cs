@@ -188,7 +188,7 @@ internal static partial class Estimate
             {
                 if ((uint)slot >= table.Columns.Length || StatisticsView.Find(catalog, table, slot) is not { } statistics) continue;
                 if (predicate.Op == "open_predicate" && predicate.Text == "=") continue;
-                var arms = GinQuery.Match(predicate, slot, table.Columns[slot].Type.Type);
+                var arms = GinQuery.Match(predicate, slot, table.Columns[slot].Type);
                 if (arms is null || arms.Any(arm => arm.Unbound)) continue;
                 if (arms.Any(arm => arm.WithEmpty)) break;
                 result = arms.Aggregate(0L, (rows, arm) => Math.Min(statistics.NonnullRows, Add(rows, GinAccess.EstimateNode(arm, statistics).Rows))); break;
@@ -229,7 +229,7 @@ internal static partial class Estimate
         if (unknown) return Scale(statistics.NonnullRows, 1, Math.Max(1, statistics.DistinctValues));
         if (value.IsNull) return 0;
         for (var i = 0; i < statistics.Mcv.Length; i++)
-            if (CollationRules.Compare(StatisticsView.Value(statistics.Mcv[i], value.Type), value, derivation) == 0) return statistics.McvRows[i];
+            if (CollationRules.Compare(statistics.Value(statistics.Mcv[i], value.Type), value, derivation) == 0) return statistics.McvRows[i];
         var remaining = Scale(statistics.HistogramRows, 1, Math.Max(1, statistics.DistinctValues - statistics.Mcv.Length));
         return statistics.FreshComplete || statistics.NonnullRows == 0 ? remaining : Math.Max(1, remaining);
     }
@@ -251,7 +251,7 @@ internal static partial class Estimate
         long rows = 0;
         for (var i = 0; i < facts.Mcv.Length; i++)
         {
-            var order = CollationRules.Compare(StatisticsView.Value(facts.Mcv[i], value.Type), value, derivation);
+            var order = CollationRules.Compare(facts.Value(facts.Mcv[i], value.Type), value, derivation);
             if (order < 0 || inclusive && order == 0) rows = Add(rows, facts.McvRows[i]);
         }
         return Math.Min(facts.NonnullRows, Add(rows, HistogramCdf(facts, derivation, value, inclusive)));
@@ -274,7 +274,7 @@ internal static partial class Estimate
         var bounds = facts.Histogram.Length; int below = 0, through = 0;
         foreach (var bound in facts.Histogram)
         {
-            var order = CollationRules.Compare(StatisticsView.Value(bound, value.Type), value, derivation);
+            var order = CollationRules.Compare(facts.Value(bound, value.Type), value, derivation);
             if (order < 0) below++;
             if (order <= 0) through++;
         }
@@ -282,8 +282,8 @@ internal static partial class Estimate
         if (below < through) return inclusive ? (through - 1L) * scale : below * scale;
         if (below == 0) return 0;
         if (below == bounds) return (bounds - 1L) * scale;
-        var offset = BucketOffset(StatisticsView.Value(facts.Histogram[below - 1], value.Type), value,
-            StatisticsView.Value(facts.Histogram[below], value.Type)) ?? scale;
+        var offset = BucketOffset(facts.Value(facts.Histogram[below - 1], value.Type), value,
+            facts.Value(facts.Histogram[below], value.Type)) ?? scale;
         return (below - 1L) * scale + offset;
     }
     private static bool Interpolates(SqlType type) => type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or
@@ -329,7 +329,7 @@ internal static partial class Estimate
         long rows = 0;
         for (var i = 0; i < facts.Mcv.Length; i++)
         {
-            var value = StatisticsView.Value(facts.Mcv[i], lower.Value.Type);
+            var value = facts.Value(facts.Mcv[i], lower.Value.Type);
             var a = CollationRules.Compare(value, lower.Value, derivation); var b = CollationRules.Compare(value, upper.Value, derivation);
             if ((a > 0 || a == 0 && lower.Op == ">=") && (b < 0 || b == 0 && upper.Op == "<=")) rows = Add(rows, facts.McvRows[i]);
         }

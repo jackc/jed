@@ -1,12 +1,12 @@
 namespace Jed;
 
 internal sealed record WindowPlan(string Name, Resolved[] Args, SqlType Type, Resolved[] Partition, SortPlan[] Order,
-    WindowFrameSyntax? Frame, AggregatePlan? Aggregate = null);
+    WindowFrameSyntax? Frame, AggregatePlan? Aggregate = null, HostRoutine? Routine = null);
 internal sealed record WindowStage(int InputWidth, WindowPlan[] Plans);
 
 internal static class WindowResolve
 {
-    private static readonly HashSet<string> Names = new(["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value"], StringComparer.Ordinal);
+    internal static readonly HashSet<string> Names = new(["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value"], StringComparer.Ordinal);
     private static bool ValidArity(string name, int count) => name switch
     {
         "ntile" or "first_value" or "last_value" => count == 1,
@@ -16,7 +16,9 @@ internal static class WindowResolve
     };
     internal static void RequireOver(Expression expression)
     {
-        if (expression.Op != "call" || !Names.Contains(expression.Text)) return;
+        if (expression.Op != "call") return;
+        if (RoutineCall.HasWindow(expression)) throw new SqlException(SqlStates.WrongObjectType, "window function requires OVER");
+        if (!Names.Contains(expression.Text)) return;
         var count = expression.Args.Count(arg => arg.Op != "star");
         if (!ValidArity(expression.Text, count) && !AggregateOrdered.Hypothetical(expression.Text))
             throw new SqlException(SqlStates.UndefinedFunction, "wrong window argument count");
@@ -89,14 +91,16 @@ internal static class WindowResolve
         Expression Rewrite(Expression expression)
         {
             if (expression.Window is not { } window) return expression with { Args = expression.Args.Select(Rewrite).ToArray() };
-            if (expression.Args is [{ Op: "star" }] && !Names.Contains(expression.Text) &&
+            if (expression.Args is [{ Op: "star" }] && !Names.Contains(expression.Text) && !RoutineCall.HasWindow(expression) &&
                 !AggregateResolve.IsAggregate(expression with { Window = null })) FunctionResolve.RejectStar(expression);
             var sourceExpression = Resolve.Bind(expression, columns);
             foreach (var prior in rewritten) if (SyntaxIdentity.Same(sourceExpression, prior.Source)) return prior.Result;
             if (expression.AggregateOrder is { Length: > 0 }) throw Errors.Unsupported("aggregate ORDER BY in window function");
             if (expression.Op == "call_distinct") throw Errors.Unsupported("DISTINCT window aggregate");
-            if (expression.Args.Any(arg => arg.Op is "named" or "variadic")) throw new SqlException(SqlStates.UndefinedFunction, "invalid window arguments");
-            var args = expression.Args.Where(arg => arg.Op != "star").Select(arg => Resolve.Expr(Resolve.Bind(arg, columns))).ToArray();
+            var routine = Names.Contains(expression.Text) && ValidArity(expression.Text, expression.Args.Count(arg => arg.Op != "star")) ? null :
+                RoutineCall.ResolveCall(sourceExpression, true);
+            if (routine is null && expression.Args.Any(arg => arg.Op is "named" or "variadic")) throw new SqlException(SqlStates.UndefinedFunction, "invalid window arguments");
+            var args = routine?.Arguments ?? expression.Args.Where(arg => arg.Op != "star").Select(arg => Resolve.Expr(Resolve.Bind(arg, columns))).ToArray();
             var partition = window.Partition.Select(key => Resolve.Expr(key)).ToArray();
             var order = window.Order.Select(key => new SortPlan(Resolve.Expr(key.Expression), key.Descending, key.NullsFirst ?? key.Descending)).ToArray();
             foreach (var key in partition.Concat(order.Select(key => key.Expression))) { Resolve.RequireOrderable(key.Type); CollationRules.Require(key, true); }
@@ -104,7 +108,12 @@ internal static class WindowResolve
             if (partition.Any(Outer) || order.Any(key => Outer(key.Expression)))
                 throw Errors.Unsupported("correlated window key");
             SqlType type; AggregatePlan? aggregate = null;
-            if (Names.Contains(expression.Text))
+            if (routine is not null)
+            {
+                if (expression.Predicate is not null) throw Errors.Unsupported("FILTER requires an aggregate window");
+                type = routine.Result;
+            }
+            else if (Names.Contains(expression.Text))
             {
                 if (!ValidArity(expression.Text, args.Length)) throw new SqlException(SqlStates.UndefinedFunction, "wrong window argument count");
                 type = expression.Text switch
@@ -133,6 +142,10 @@ internal static class WindowResolve
                 }
                 var prepared = AggregateResolve.Prepare(new([new(call, null)], null, null, 0), columns);
                 aggregate = prepared.Plan!.Aggregates[0]; type = aggregate.Type;
+                static bool Volatile(Resolved node) => node.HostFunction?.Volatility == FunctionVolatility.Volatile ||
+                    node.Function?.Volatility == "volatile" || node.Text == "uuidv4" || node.Args.Any(Volatile);
+                if (aggregate.Host?.Moving is { } moving && window.Frame is { Start.Kind: not "unbounded_preceding", Exclude: "none" } &&
+                    aggregate.Filter is null && !args.Any(Volatile)) aggregate = aggregate with { Host = moving };
             }
             if (window.Frame is { } frame)
             {
@@ -147,7 +160,7 @@ internal static class WindowResolve
                     if (!order[0].Expression.Type.IsNumeric()) throw Errors.Unsupported("RANGE offsets require numeric ordering key");
                 }
             }
-            var slot = width + plans.Count; plans.Add(new(expression.Text, args, type, partition.Select(key => ConstantFold.Fold(key)!).ToArray(), order.Select(key => key with { Expression = ConstantFold.Fold(key.Expression)! }).ToArray(), window.Frame, aggregate));
+            var slot = width + plans.Count; plans.Add(new(expression.Text, args, type, partition.Select(key => ConstantFold.Fold(key)!).ToArray(), order.Select(key => key with { Expression = ConstantFold.Fold(key.Expression)! }).ToArray(), window.Frame, aggregate, routine?.Routine));
             var collation = CollationRules.Collatable(type) ? aggregate?.Collation ?? CollationRules.Merge(args) : null;
             var replacement = new Expression("bound", expression.Text, [], Binding: new("column", type, default, [], Slot: slot, Collation: collation));
             rewritten.Add((sourceExpression, replacement)); return replacement;

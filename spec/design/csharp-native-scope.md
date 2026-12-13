@@ -1,31 +1,25 @@
 # C# experiment scope and acceptance
 
-## Partial refresh on 2026-12-12
+## Refresh on 2026-12-12
 
-The target is `75c6c26feb7ad87d8a5d0203b30035b9d6f80ca8` (format v91, 1,055 SQL files).
-The [verification record](../../impl/csharp-native/VERIFICATION.md) tracks measured coverage.
+The revision is `d2ba131fb81233097f52e990f197be703a02fb75` (format v91).
+The [verification record](../../impl/csharp-native/VERIFICATION.md) covers the
+1,061 SQL files, host, process, integrity and simulation checks for this refresh.
 
-- [Format](../fileformat/format.md) support includes catalog groups 11–14, expression keys,
-  host component identities, stored dependency roles, extended class codes and decimal typmods.
-  A definition can survive catalog rewriting even when execution cannot bind it.
-- [GiST](gist.md) reads committed pages on demand. Updates preserve slot order on ties,
-  meter visits and scratch, and reuse unchanged pages. Bulk construction still stages the
-  tree. Host predicate probes and index nested loops include exact rechecks. Host distance
-  ordering still needs the nearest-neighbor scan, planner and cost model.
-- [Host types](host-types.md) now include engine codecs, integer and named GiST classes,
-  stored range checks, prefix operators, component scopes and call context. The `tiers`
-  extension exercises component order. The `layouts` extension covers a subset of the new
-  registrations. SQL definition DDL and binding, kernel registration, generic signatures,
-  graded host casts, host GIN, ordered-set, window and set-returning functions remain open.
-- Expression work covers numeric literal widths, implicit float conversions, interval scaling,
-  operator lexing, immutable call folding, and regular expression error timing.
-  [ALTER](alter.md) and [composite input](composite.md) apply assignment length checks to
-  character values and array elements. Scalar functions in FROM yield one row, including
-  for NULL results. Array bounds are parsed as annotations. Record comparisons check
-  corresponding field types before GIN planning. Stored [jsonpath](jsonpath.md) bodies
-  preserve the original text after a structural syntax and nesting check.
-- The latest SQL gaps include domain output declarations, domain record fields, ordered
-  DISTINCT ON limit planning and ARRAY subqueries. The full conformance gate remains open.
+- [Format v91](../fileformat/format.md) covers catalog groups 11–14, expression keys,
+  ordered dependency roles, host component identities, layout classes and decimal typmods.
+  [Integrity checks](integrity-check.md) traverse committed trees and report malformed
+  keys, records and page links. Inspection can distinguish noncanonical encodings from
+  out-of-order cells without relaxing the ordering checks on writes.
+- [GiST](gist.md) reads committed pages on demand. Edits preserve slot order on ties,
+  meter visits and scratch and reuse unchanged pages. Host predicate and distance
+  searches include rechecks, nearest ordering and join probes.
+- The [host registry](extensibility.md) supports kernels, operators, GIN and GiST
+  classes, casts, polymorphic functions, aggregates, windows and set-returning functions.
+  SQL definitions bind to stored identities and verify concrete types during reopen.
+- Expression and planner updates include domains and records, ARRAY subqueries, typed
+  literals, constant folding, bounded character assignments, ordered DISTINCT ON and
+  fixed join costing.
 
 The following sections record previous revisions.
 

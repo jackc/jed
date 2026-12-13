@@ -68,7 +68,8 @@ internal sealed partial class Parser
             else if (Eat("as")) { if (kernel is not null) throw Duplicate(); kernel = StringLiteral(); }
             else if (Eat("window"))
             {
-                if (returns != 0) throw Errors.Syntax("invalid WINDOW declaration");
+                if (returns == 3) throw Duplicate();
+                if (returns != 0) throw new SqlException(SqlStates.InvalidFunctionDefinition, "window function cannot return a set");
                 returns = 3;
             }
             else if (Is("immutable") || Is("stable") || Is("volatile"))
@@ -92,7 +93,7 @@ internal sealed partial class Parser
                 traps = Eat("not"); Expect("leakproof");
             }
             else if (Eat("cost")) { if (cost is not null) throw Duplicate(); cost = Count(); }
-            else if (Eat("rows")) { if (rows is not null) throw Duplicate(); rows = Count(); }
+            else if (Eat("rows")) { if (rows is not null) throw Duplicate(); rows = Eat("-") ? -Count() : Count(); }
             else if (Is("security") || Is("parallel") || Is("support") || Is("set")) throw Errors.Unsupported("function option " + token.Text);
             else throw Errors.Syntax("unexpected function option");
         }

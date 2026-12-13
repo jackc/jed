@@ -37,7 +37,7 @@ internal sealed record GinAccess(CatalogIndex Index, StorageTree Tree, int Colum
             for (var slot = 0; slot < index.Keys.Length; slot++)
             {
                 var column = index.Keys[slot].Column;
-                if (GinQuery.FirstSingle(filter, column, table.Columns[column].Type.Type, meter) is { } node) singles.Add((slot, node));
+                if (GinQuery.FirstSingle(filter, column, table.Columns[column].Type, meter) is { } node) singles.Add((slot, node));
             }
             if (singles.Count >= 2)
             {
@@ -61,7 +61,7 @@ internal sealed record GinAccess(CatalogIndex Index, StorageTree Tree, int Colum
             for (var slot = 0; slot < index.Keys.Length; slot++)
             {
                 var column = index.Keys[slot].Column;
-                if (GinQuery.FirstDisjunction(filter, column, table.Columns[column].Type.Type, meter) is not { } nodes) continue;
+                if (GinQuery.FirstDisjunction(filter, column, table.Columns[column].Type, meter) is not { } nodes) continue;
                 var armList = nodes.Select(node => new GinArm(index, tree, column, slot, node)).ToArray();
                 any = true; yield return Build(table, primary, filter, context, armList, nodes.Select(node => Tag(table, index, slot, node)).ToArray());
                 break;
@@ -82,7 +82,7 @@ internal sealed record GinAccess(CatalogIndex Index, StorageTree Tree, int Colum
                     for (var slot = 0; slot < index.Keys.Length && found is null; slot++)
                     {
                         var column = index.Keys[slot].Column;
-                        if (GinQuery.ArmMatch(disjunct, column, table.Columns[column].Type.Type, meter) is { } node)
+                        if (GinQuery.ArmMatch(disjunct, column, table.Columns[column].Type, meter) is { } node)
                             found = new(index, context.Database.IndexTree(index, context.Pending, context.Snapshot), column, slot, node);
                     }
                     if (found is not null) break;

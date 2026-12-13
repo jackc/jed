@@ -91,6 +91,9 @@ internal sealed class TypeDirectory
     {
         var name = NameOf(scalar);
         if (!byName.TryGetValue(name, out var entry)) byName.Add(name, entry = new(name, scalar));
+        else if (entry.Type.Host is { } recorded && scalar.Host is { } hostUse &&
+            !ReferenceEquals(recorded, hostUse) && !HostDependencies.SameIdentity(recorded, hostUse))
+            throw new SqlException(SqlStates.CollationVersionMismatch, "conflicting versions of type " + name);
         // A typmod whose class-rule class is not the entry's class is a pair (layout-classes.md §13.7 7i).
         if (scalar.Host is { Unavailable: not null } placeholder)
         {

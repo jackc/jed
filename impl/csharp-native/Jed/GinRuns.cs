@@ -82,6 +82,27 @@ internal static class GinRuns
         foreach (var run in Split(term, keys.ToArray())) tree = await tree.UpsertAsync(new(run, []), token).ConfigureAwait(false);
         return tree;
     }
+    // Structural checks know only the footer framing, not the term boundary.
+    internal static int PostingCount(ReadOnlySpan<byte> record)
+    {
+        if (record.Length < 4) throw StorageFormat.Corrupt("truncated GIN run");
+        var size = BinaryPrimitives.ReadUInt16BigEndian(record[^2..]);
+        if (size > record.Length - 4) throw StorageFormat.Corrupt("invalid GIN footer");
+        var body = record.Slice(record.Length - size - 2, size);
+        var count = 1;
+        while (!body.IsEmpty)
+        {
+            var before = body.Length;
+            var shared = ReadVarint(ref body);
+            if (before - body.Length > 3) throw StorageFormat.Corrupt("oversize GIN prefix");
+            before = body.Length;
+            var suffix = ReadVarint(ref body);
+            if (before - body.Length > 3 || shared + suffix == 0 || suffix > body.Length)
+                throw StorageFormat.Corrupt("invalid GIN suffix");
+            body = body[suffix..]; count++;
+        }
+        return count;
+    }
     private static void Varint(WireWriter writer, int value)
     { do { var next = (byte)(value & 127); value >>= 7; writer.Byte(value == 0 ? next : (byte)(next | 128)); } while (value != 0); }
     private static int ReadVarint(ref ReadOnlySpan<byte> bytes)

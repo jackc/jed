@@ -106,9 +106,17 @@ internal static partial class StatementExecution
             case AlterSequenceSyntax alter: return AlterSequence(pending, alter, meter);
             case DropSequenceSyntax drop: return DropSequence(pending, drop, meter);
             case CreateTypeSyntax create: return CreateType(pending, create);
-            case DropTypeSyntax drop: return DropTypes(pending, drop);
+            case DropTypeSyntax drop:
+                foreach (var name in new[] { drop.Name }.Concat(drop.More ?? []).Where(pending.Catalog.HasTypeName))
+                    DropTypeDefinitions(database, pending, name, drop.Cascade, meter, cancellationToken);
+                return DropTypes(pending, drop);
             case CreateEnumSyntax create: return CreateEnum(pending, create);
-            case AlterEnumSyntax alter: return AlterEnum(pending, alter);
+            case AlterEnumSyntax alter:
+            {
+                var result = AlterEnum(pending, alter);
+                CheckTypeDefinitions(pending.Catalog, alter.Name);
+                return result;
+            }
             case CreateDomainSyntax create: return CreateDomain(pending, create, meter);
             case AlterDomainSyntax alter: return await AlterDomain(database, pending, alter, meter, cancellationToken).ConfigureAwait(false);
             case CreateTableAsSyntax create: return await CreateTableAs(database, pending, create, meter, cancellationToken, context?.PreparedQuery).ConfigureAwait(false);
@@ -139,6 +147,7 @@ internal static partial class StatementExecution
                 RejectMatviewDrop(pending.Catalog, drop.Name, "table");
                 var table = pending.Catalog.Tables.FirstOrDefault(t => t.Name == drop.Name);
                 if (table is null) { if (RelationExists(pending.Catalog, drop.Name)) throw new SqlException(SqlStates.WrongObjectType, "relation is not a table"); if (!drop.IfExists) throw new SqlException(SqlStates.UndefinedTable, "table does not exist"); return new([], []); }
+                DropTypeDefinitions(database, pending, table.Name, drop.Cascade, meter, cancellationToken);
                 DropDependentViews(pending, table.Name, 0, drop.Cascade);
                 foreach (var owned in (pending.Catalog.Sequences ?? []).Where(sequence => sequence.OwnerTable == table.Name))
                     DropDependentViews(pending, owned.Name, 2, drop.Cascade);
@@ -453,7 +462,8 @@ internal static partial class StatementExecution
     {
         if (expression.Op != "text") return expression;
         SqlValue value;
-        if (type.Type.IsFloat() || type.Type.Kind == SqlKind.Composite) value = Resolve.ParseText(expression.Text, type.Type);
+        if (OpenInput.HasInputModifier(type)) value = OpenInput.Modified(expression.Text, type, expression.Context);
+        else if (type.Type.IsFloat() || type.Type.Kind == SqlKind.Composite) value = OpenInput.Parse(expression.Text, type.Type, context: expression.Context);
         else if (type.Type == SqlType.Interval) value = SqlValue.Interval(IntervalInput.Parse(expression.Text, type.IntervalFields, type.Precision));
         else return expression;
         return new("bound", "", [], Binding: new("constant", value.Type, value, []));

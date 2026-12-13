@@ -5,6 +5,7 @@ internal static class HostFunctionTests
     internal static async Task Run()
     {
         await ComponentScopes();
+        await SignatureTypeChange();
         var calls = 0;
         var builder = DatabaseEnvironment.Builder()
             .RegisterFunction(new("twice", [SqlType.I64], SqlType.I64, values => { calls++; return SqlValue.Integer(values[0].AsInteger() * 2); })
@@ -70,6 +71,39 @@ internal static class HostFunctionTests
         await HostBatchTests.Run();
         Console.WriteLine("PASS host functions: strict scalar dispatch, declared cost, checked results, overloads and stored dependency pins");
     }
+    // A host type can occur only in a persisted signature, with no
+    // corresponding column. Its type-directory identity still protects keys.
+    private static async Task SignatureTypeChange()
+    {
+        static DatabaseEnvironment Registry(uint version)
+        {
+            var type = HostType.Integer("keytype", "example/key", HostClass.Int64,
+                value => long.Parse(value, System.Globalization.CultureInfo.InvariantCulture),
+                value => value.ToString(System.Globalization.CultureInfo.InvariantCulture)).WithVersion(version);
+            return DatabaseEnvironment.Builder().RegisterType(type)
+                .RegisterFunction(new("key_of", [SqlType.I64], type.Type,
+                    values => type.IntValue(values[0].AsInteger() * version))
+                    { Volatility = FunctionVolatility.Immutable, ComponentId = "example/key_of" })
+                .Build();
+        }
+        await using var original = await Database.CreateInMemoryAsync(environment: Registry(1));
+        await using var create = original.CreateSession();
+        await create.ExecuteAsync("CREATE TABLE t(id i64 PRIMARY KEY)");
+        await create.ExecuteAsync("INSERT INTO t VALUES (5)");
+        await create.ExecuteAsync("CREATE INDEX i ON t (key_of(id))");
+        var changed = new DatabaseDeserializeOptions { Environment = Registry(2) };
+        await using var reopened = await Database.DeserializeAsync(await original.SerializeAsync(), changed);
+        await using var session = reopened.CreateSession();
+        const string query = "SELECT id FROM t WHERE key_of(id) = '10'::keytype";
+        Corpus.Equal(5L, (await session.QueryFirstOrDefaultAsync(query))![0].AsInteger(), "skip index with stale result type");
+        await Error("XX002", () => session.ExecuteAsync("INSERT INTO t VALUES(6)"));
+        await session.ExecuteAsync("REINDEX INDEX i");
+        await using var refreshed = await Database.DeserializeAsync(await reopened.SerializeAsync(), changed);
+        await using var writer = refreshed.CreateSession();
+        await writer.ExecuteAsync("INSERT INTO t VALUES(6)");
+        Corpus.Equal(5L, (await writer.QueryFirstOrDefaultAsync(query))![0].AsInteger(), "rebuilt signature survives reopen");
+    }
+
     private static async Task ComponentScopes()
     {
         var builder = DatabaseEnvironment.Builder();

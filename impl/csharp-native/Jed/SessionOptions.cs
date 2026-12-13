@@ -33,6 +33,7 @@ internal sealed class TemporalContext(Func<long> clock, string zone, TimeZoneDat
     internal UnicodeData? Unicode { get; } = unicode;
     internal TimeZoneData? Data => data;
     internal bool UsesSessionZone { get; private set; }
+    internal void MarkSessionRead() => UsesSessionZone = true;
     internal TemporalContext LiteralContext() => new(clock, Zone, data, Unicode, Environment, clocks);
     internal string Zone { get; } = zone;
     // The transaction clock: now(), CURRENT_DATE, LOCALTIME[STAMP], the clock-relative literals, age(x).

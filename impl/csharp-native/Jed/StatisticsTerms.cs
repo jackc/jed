@@ -16,7 +16,7 @@ internal static class StatisticsTerms
         SqlKind.Composite => KeyableComposite(type),
         _ => true
     };
-    internal static IEnumerable<byte[]> Extract(SqlValue value)
+    internal static IEnumerable<byte[]> Extract(SqlValue value, int? typmod = null)
     {
         var terms = new SortedSet<byte[]>(StatisticsBytes.Instance);
         if (value.IsNull) return terms;
@@ -25,7 +25,7 @@ internal static class StatisticsTerms
         {
             if (element.IsNull) continue;
             // host-types.md §4: a host element's term is its class's (or its custom key's) term.
-            var item = element.Type.Host is { } host ? host.CustomKey is { } key ? SqlValue.OwnedBytes(key(element.ByteSpan.ToArray())) : HostCarrier.Of(element) : element;
+            var item = element.Type.Host is { } host ? host.CustomKey is { } key ? SqlValue.OwnedBytes(key(element.ByteSpan.ToArray())) : HostCarrier.Of(element, HostTypmods.UseClass(host, typmod)) : element;
             byte[] term;
             if (item.Type == SqlType.Text) term = Escape(Prefix(TextEncoding.Utf8.GetBytes(item.AsText())));
             else if (item.Type.Kind == SqlKind.Bpchar) term = Escape(Prefix(TextEncoding.Utf8.GetBytes(item.ComparableText())));
@@ -67,6 +67,7 @@ internal static class StatisticsTerms
         if (terms.Count != 1) throw new ArgumentException("GIN scalar term requires one scalar");
         return terms.Min!;
     }
+    internal static byte[] HostTerm(byte[] term) => Escape(Prefix(term));
     private static ReadOnlySpan<byte> Prefix(ReadOnlySpan<byte> bytes) => bytes[..Math.Min(bytes.Length, StatisticsLimits.MaxValueBytes)];
     private static byte[] Escape(ReadOnlySpan<byte> bytes)
     {

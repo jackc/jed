@@ -36,14 +36,24 @@ public sealed class DatabaseEnvironment
     public IClockSource ClockSource { get; }
     public IReadOnlyList<HostFunction> Functions { get; }
     internal HostRegistry Hosts { get; }
+    internal IReadOnlyDictionary<string, HostRoutine> Routines { get; }
+    internal IReadOnlyDictionary<string, HostKernel> Kernels { get; }
+    internal IReadOnlyList<CatalogAggregate> EngineAggregates { get; }
+    internal IReadOnlyList<HostGenericFunction> GenericFunctions { get; }
     internal HostComponents Components { get; }
     internal IReadOnlyDictionary<string, HostGistOpclass> GistOpclasses { get; }
     internal IReadOnlyList<HostAggregate> Aggregates { get; }
     internal Func<IRandomSource> KeyEntropyFactory { get; }
     internal DatabaseEnvironment(UnicodeData? unicode, TimeZoneData? zones, IRandomSource random, IClockSource clock,
         Func<IRandomSource> keyEntropy, IEnumerable<HostFunction> functions, HostRegistry? hosts = null,
-        IReadOnlyDictionary<string, HostGistOpclass>? gist = null, IEnumerable<HostAggregate>? aggregates = null, HostComponents? components = null)
+        IReadOnlyDictionary<string, HostGistOpclass>? gist = null, IEnumerable<HostAggregate>? aggregates = null, HostComponents? components = null,
+        IReadOnlyDictionary<string, HostKernel>? kernels = null, IEnumerable<HostGenericFunction>? genericFunctions = null,
+        IEnumerable<CatalogAggregate>? engineAggregates = null, IReadOnlyDictionary<string, HostRoutine>? routines = null)
     {
+        Routines = new Dictionary<string, HostRoutine>(routines ?? new Dictionary<string, HostRoutine>(), StringComparer.Ordinal);
+        Kernels = new Dictionary<string, HostKernel>(kernels ?? new Dictionary<string, HostKernel>(), StringComparer.Ordinal);
+        EngineAggregates = (engineAggregates ?? []).ToArray();
+        GenericFunctions = (genericFunctions ?? []).ToArray();
         Components = components is null ? new() : new(components);
         UnicodeData = unicode; TimeZones = zones; RandomSource = random; ClockSource = clock;
         KeyEntropyFactory = keyEntropy; Functions = Array.AsReadOnly(functions.ToArray());
@@ -76,7 +86,7 @@ internal sealed class HostComponents
         if (!order.TryGetValue(component, out var rank)) order[component] = rank = order.Count;
         owner[registration] = rank;
     }
-    internal bool Owns(string component, HostType? type) => type is not null &&
+    internal bool Owns(string component, object? type) => type is not null &&
         order.TryGetValue(component, out var rank) && owner.TryGetValue(type, out var actual) && actual == rank;
 
     // Unknown operands consult one component at a time. Typed operands compare the
@@ -93,7 +103,7 @@ internal sealed class HostComponents
     }
 }
 
-public sealed class DatabaseEnvironmentBuilder
+public sealed partial class DatabaseEnvironmentBuilder
 {
     private UnicodeData? unicode;
     private TimeZoneData? zones;
@@ -127,6 +137,10 @@ public sealed class DatabaseEnvironmentBuilder
         types.AddRange(source.Hosts.Types); casts.AddRange(source.Hosts.Casts); operators.AddRange(source.Hosts.Operators);
         foreach (var (name, opclass) in source.GistOpclasses) gist[name] = opclass;
         aggregates.AddRange(source.Aggregates);
+        foreach (var (name, routine) in source.Routines) routines.Add(name, routine);
+        engineAggregates.AddRange(source.EngineAggregates);
+        genericFunctions.AddRange(source.GenericFunctions);
+        foreach (var (name, kernel) in source.Kernels) kernels.Add(name, kernel);
         components = new(source.Components);
     }
     /// <summary>Registers a host type (host-types.md §2), before the functions that name it.</summary>
@@ -137,12 +151,38 @@ public sealed class DatabaseEnvironmentBuilder
         types.Add(type); components.Place(component, type); return this;
     }
     /// <summary>Registers a cast backed by a registered one-argument host function (host-types.md §5.2).</summary>
-    public DatabaseEnvironmentBuilder RegisterCast(string source, string target, string function, HostCastContext context)
+    public DatabaseEnvironmentBuilder RegisterCast(string source, string target, string function, HostCastContext context, int? coercionCost = null)
     {
         var from = HostRegistration.ResolveTypeName(source, types); var to = HostRegistration.ResolveTypeName(target, types);
         if ((from.IsHost || to.IsHost) && !components.Owns(component, from.Host) && !components.Owns(component, to.Host))
             throw new SqlException(SqlStates.InsufficientPrivilege, "a cast must own its source or target type");
-        casts.Add(HostRegistration.Cast(from, to, function, context, functions, casts));
+        casts.Add(HostRegistration.Cast(from, to, function, context, functions, casts) with { Cost = CastCost(context, coercionCost) });
+        components.Place(component, casts[^1]); return this;
+    }
+    private static int CastCost(HostCastContext context, int? cost)
+    {
+        if (cost is not null && (context != HostCastContext.Implicit || cost <= 0))
+            throw new SqlException(SqlStates.InvalidParameterValue, "only implicit casts may carry a positive coercion cost");
+        return cost ?? 10;
+    }
+    /// <summary>Registers a cast directly backed by a public engine kernel.</summary>
+    public DatabaseEnvironmentBuilder RegisterKernelCast(string source, string target, string kernel, HostCastContext context, int? coercionCost = null)
+    {
+        var from = HostRegistration.ResolveTypeName(source, types); var to = HostRegistration.ResolveTypeName(target, types);
+        if (!components.Owns(component, from.Host) && !components.Owns(component, to.Host))
+            throw new SqlException(SqlStates.InsufficientPrivilege, "a cast must own its source or target type");
+        var contract = EngineKernel.Find(kernel);
+        contract.Validate([from], to);
+        if (contract.Builtin != "cast") throw Errors.Unsupported("engine kernel cannot serve as a type conversion");
+        var function = new HostFunction(kernel, [from], to, arguments =>
+        {
+            var value = arguments[0];
+            var carrier = from.IsHost ? HostCarrier.Of(value) : value;
+            var converted = Resolve.Cast(carrier, to.Host is { } host ? HostCarrier.Type(host.Class) : to);
+            return to.IsHost ? converted.Retag(to) : converted;
+        })
+        { Volatility = contract.Volatility, Traps = contract.Traps, ComponentId = kernel, CrossCoreDeterministic = true };
+        casts.Add(HostRegistration.Cast(from, to, kernel, context, [function], casts) with { Cost = CastCost(context, coercionCost) });
         components.Place(component, casts[^1]); return this;
     }
     /// <summary>Binds an overloadable binary symbol to a registered host function (extensibility.md §4.2.2).</summary>
@@ -180,6 +220,18 @@ public sealed class DatabaseEnvironmentBuilder
         foreach (var (symbol, right) in opclass.Operators)
             if (!(symbol == "=" && right == type.Type && type.Comparable) && !operators.Any(op => op.Symbol == symbol && op.Left == type.Type && op.Right == right))
                 throw new SqlException(SqlStates.UndefinedFunction, $"operator {symbol}({type.Name}, {right.Name()}) is not a registered host operator");
+        var ordered = new HashSet<(string, HostFunction)>();
+        foreach (var order in opclass.Ordering)
+        {
+            var operation = operators.FirstOrDefault(op => op.Symbol == order.Symbol && op.Left == type.Type && op.Right == order.Right)
+                ?? throw new SqlException(SqlStates.UndefinedFunction, "unknown GiST distance operator");
+            if (!components.Owns(component, operation.Function))
+                throw new SqlException(SqlStates.InsufficientPrivilege, "a GiST operator class must own its distance function");
+            if (operation.Function is not { Strict: true, Volatility: FunctionVolatility.Immutable } ||
+                operation.Function.Result != SqlType.F64 || operation.Function.Parameters is [.., { Variadic: true }] ||
+                order.Prepare is null || !ordered.Add((operation.Symbol, operation.Function)))
+                throw new SqlException(SqlStates.InvalidParameterValue, "invalid GiST distance operator");
+        }
         var indexed = new HashSet<(HostFunction Function, int Position)>();
         foreach (var predicate in opclass.PredicateBounds)
         {
@@ -227,5 +279,5 @@ public sealed class DatabaseEnvironmentBuilder
     internal DatabaseEnvironmentBuilder WithLoadedData(UnicodeData? unicode, TimeZoneData? zones)
     { this.unicode = unicode; this.zones = zones; return this; }
     public DatabaseEnvironment Build() => new(unicode, zones, random, clock, keyEntropy, functions,
-        new HostRegistry(types, casts, operators), new Dictionary<string, HostGistOpclass>(gist), aggregates, components);
+        new HostRegistry(types, casts, operators), new Dictionary<string, HostGistOpclass>(gist), aggregates, components, kernels, genericFunctions, engineAggregates, routines);
 }

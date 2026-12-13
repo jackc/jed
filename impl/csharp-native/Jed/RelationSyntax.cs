@@ -109,7 +109,7 @@ nesting--;
                 {
                     Expect(")");
                     if (name == "count") throw new SqlException(SqlStates.GroupingError, "aggregate is not allowed in FROM");
-                    FunctionResolve.RejectStar(Node("call", name));
+                    args.Add(Node("star", "*"));
                 }
                 else if (!Eat(")"))
                 {
@@ -140,7 +140,7 @@ nesting--;
             Expect(")");
             if (typed == true)
             {
-                if (source is not FunctionRelation { Function.Text: "unnest" or "json_to_record" or "json_to_recordset" or "jsonb_to_record" or "jsonb_to_recordset" }) throw Errors.Syntax("column definition list requires a record-returning function");
+                if (source is not FunctionRelation) throw Errors.Syntax("column definition list requires a record-returning function");
                 if (fields.Select(field => field.Name).Distinct(StringComparer.Ordinal).Count() != fields.Count) throw new SqlException("42701", "duplicate column name");
                 definitions = fields.ToArray();
             }

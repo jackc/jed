@@ -5,7 +5,7 @@ internal static class GinIndex
     internal static void ValidateType(SqlType type)
     {
         if (type.IsHost && type.Kind == SqlKind.Jsonb) throw Errors.Unsupported("GIN on a host jsonb class");
-        if (StatisticsTerms.Eligible(type)) return;
+        if (type.Host?.GinOpclass is not null || StatisticsTerms.Eligible(type)) return;
         if (type.Kind == SqlKind.Array && type.Element!.Host is { IsNotComparable: true }) throw new SqlException(SqlStates.UndefinedFunction, $"could not identify a comparison function for type {type.Element.Name()}");
         if (type.Kind == SqlKind.Array && type.Element!.Kind == SqlKind.Json) throw new SqlException(SqlStates.UndefinedFunction, "could not identify a comparison function for type json");
         if (type.Kind == SqlKind.Array) throw Errors.Unsupported("GIN array element type");
@@ -16,12 +16,19 @@ internal static class GinIndex
     // or 0x02 alone for the empty item an element-less array carries. jsonb_ops terms are unchanged.
     internal const byte EmptyItem = 0x02;
     internal static byte[] Element(byte[] term) => [0x00, ..term];
-    internal static SortedSet<byte[]> Terms(CatalogIndex index, SqlValue[] values)
+    internal static SortedSet<byte[]> Terms(CatalogTable table, CatalogIndex index, SqlValue[] values)
     {
         var result = new SortedSet<byte[]>(StatisticsBytes.Instance);
         for (var i = 0; i < index.Keys.Length; i++)
         {
             var value = values[index.Keys[i].Column];
+            if (value.Type.Host is { GinOpclass: { } host } type)
+            {
+                if (value.IsNull) continue;
+                var body = type.Class.IsBytes ? value.ByteSpan.ToArray() : KeyEncoding.Encode(HostCarrier.Of(value));
+                foreach (var term in host.ExtractValue(body)) result.Add(Tag(index, i, StatisticsTerms.HostTerm(term)));
+                continue;
+            }
             if (value.Type.Kind != SqlKind.Array)
             {
                 foreach (var term in StatisticsTerms.Extract(value)) result.Add(Tag(index, i, term));
@@ -29,7 +36,7 @@ internal static class GinIndex
             }
             if (value.IsNull) continue;
             if (value.AsArray().Count == 0) { result.Add(Tag(index, i, [EmptyItem])); continue; }
-            foreach (var term in StatisticsTerms.Extract(value)) result.Add(Tag(index, i, Element(term)));
+            foreach (var term in StatisticsTerms.Extract(value, table.Columns[index.Keys[i].Column].Type.Typmod)) result.Add(Tag(index, i, Element(term)));
         }
         return result;
     }
@@ -37,7 +44,7 @@ internal static class GinIndex
 
 internal static partial class StatementExecution
 {
-    private static bool GinIncludes(CatalogTable table, CatalogIndex index, SqlValue[] values, Meter meter, Catalog catalog)
+    internal static bool GinIncludes(CatalogTable table, CatalogIndex index, SqlValue[] values, Meter meter, Catalog catalog)
     {
         using var suppressed = meter.SuppressCost();
         return index.Predicate is null || QueryExecution.Keeps(ResolveIndexPredicate(table, index, catalog), values, meter);
@@ -47,16 +54,16 @@ internal static partial class StatementExecution
     {
         if (!GinIncludes(table, index, values, meter, pending.Catalog)) return;
         var tree = database.IndexTree(index, pending, pending.Before);
-        foreach (var term in GinIndex.Terms(index, values)) tree = await GinRuns.Edit(tree, term, record.Key, true, token).ConfigureAwait(false);
+        foreach (var term in GinIndex.Terms(table, index, values)) tree = await GinRuns.Edit(tree, term, record.Key, true, token).ConfigureAwait(false);
         pending.IndexTrees[index.Name] = tree;
     }
     private static async ValueTask RemoveGin(Database database, PendingDatabase pending, CatalogTable table, CatalogIndex index,
         StorageRecord record, SqlValue[] values, Meter meter, CancellationToken token, SqlValue[]? replacementValues, byte[]? replacementKey)
     {
         if (!GinIncludes(table, index, values, meter, pending.Catalog)) return;
-        var terms = GinIndex.Terms(index, values);
+        var terms = GinIndex.Terms(table, index, values);
         if (replacementValues is not null && record.Key.AsSpan().SequenceEqual(replacementKey) && GinIncludes(table, index, replacementValues, meter, pending.Catalog))
-            terms.ExceptWith(GinIndex.Terms(index, replacementValues));
+            terms.ExceptWith(GinIndex.Terms(table, index, replacementValues));
         var tree = database.IndexTree(index, pending, pending.Before);
         foreach (var term in terms) tree = await GinRuns.Edit(tree, term, record.Key, false, token).ConfigureAwait(false);
         pending.IndexTrees[index.Name] = tree;
@@ -89,7 +96,7 @@ internal static partial class StatementExecution
                 if (cell is not null) values[column] = StoredValues.FromLeaf(cell.AsMemory(), table.Columns[column].Type);
             }
             if (!GinIncludes(table, index, values, meter, pending.Catalog)) continue;
-            foreach (var term in GinIndex.Terms(index, values))
+            foreach (var term in GinIndex.Terms(table, index, values))
             { if (!terms.TryGetValue(term, out var postings)) terms.Add(term, postings = []); postings.Add(record.Key); }
         }
         var tree = database.IndexTree(index with { Root = 0 }, null, pending.Before);
@@ -107,7 +114,7 @@ internal static partial class StatementExecution
             if (resolved.Op != "column") throw Errors.Unsupported("GIN expression index");
             GinIndex.ValidateType(resolved.Type);
             if (key.Ordered || key.Options != 0) throw Errors.Unsupported("GIN ordering options");
-            keys.Add(new(resolved.Slot)); parts.Add(table.Columns[resolved.Slot].Name);
+            keys.Add(new(resolved.Slot) { Opclass = CatalogOpclass.Gin(resolved.Type) }); parts.Add(table.Columns[resolved.Slot].Name);
         }
         if (create.Unique) throw Errors.Unsupported("unique GIN index");
         if (keys.Count > 32) throw new SqlException(SqlStates.TooManyColumns, "index has more than 32 keys");

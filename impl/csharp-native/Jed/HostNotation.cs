@@ -30,7 +30,6 @@ internal static class HostNotation
         var winners = candidates.Where(item => (item.Score, item.Expanded) == best).ToArray();
         if (winners.Length != 1) throw new SqlException(SqlStates.AmbiguousFunction, "function call is ambiguous");
         var selected = winners[0]; var chosen = selected.Function;
-        if (chosen.Definition is { } definition) call.Context?.DefinitionUses?.Add(definition.Key);
         var operands = new Resolved[selected.Arguments.Length];
         if (recursion >= 64) throw new SqlException(SqlStates.ProgramLimitExceeded, "function default nesting limit");
         recursion++;
@@ -47,7 +46,7 @@ internal static class HostNotation
                 var target = chosen.Arguments[i];
                 var value = Resolve.Expr(arg, target);
                 operands[i] = value.Type == target ? value :
-                    HostRegistry.Find(value.Type, target, HostCastContext.Implicit) is { } cast ? HostCasts.Node(cast, value)
+                    Resolve.HostRegistryOf(call).Cast(value.Type, target, HostCastContext.Implicit) is { } cast ? HostCasts.Node(cast, value)
                     : new("promote", target, default, [value]);
             }
         }
@@ -98,8 +97,21 @@ internal static class HostNotation
             if (arg.Op is "null" or "parameter") continue;
             var value = Resolve.Expr(arg);
             if (value.Type == SqlType.Unknown) continue;
-            if (target.Kind == SqlKind.Array && value.Type.Kind == SqlKind.Array && value.Type.Element!.IsInteger() && target.Element!.IsInteger()) continue;
-            var cost = HostFunctionResolve.Coercion(arg, value, target);
+            if (target.Kind == SqlKind.Array && value.Type.Kind == SqlKind.Array && value.Type.Element!.IsInteger() && target.Element!.IsInteger())
+            {
+                if (expanded)
+                {
+                    foreach (var item in arg.Args)
+                    {
+                        if (item.Op == "null") continue;
+                        if (HostFunctionResolve.Coercion(item, Resolve.Expr(item), target.Element!) is not { } itemScore) return null;
+                        score += itemScore;
+                    }
+                }
+                continue;
+            }
+            var cost = Resolve.HostRegistryOf(call).Cast(value.Type, target, HostCastContext.Implicit)?.Cost ??
+                HostFunctionResolve.Coercion(arg, value, target);
             if (cost is null) return null;
             score += cost.Value;
         }

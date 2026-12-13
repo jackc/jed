@@ -33,6 +33,7 @@ public delegate SqlValue HostContextKernel(HostCallContext context, IReadOnlyLis
 public sealed class HostFunction
 {
     public string Name { get; }
+    internal HostGenericFunction? Generic { get; init; }
     internal CatalogFunction? Definition { get; init; }
     internal Lazy<DomainPlan?[]>? ArgumentDomains { get; init; }
     internal CatalogParameter[]? Parameters { get; init; }
@@ -46,7 +47,7 @@ public sealed class HostFunction
     public bool CrossCoreDeterministic { get; init; }
     public long Cost { get; init; } = 1;
     public long SizeCost { get; init; }
-    internal HostContextKernel? ContextKernel { get; }
+    internal HostContextKernel? ContextKernel { get; init; }
     public HostFunction(string name, IEnumerable<SqlType> arguments, SqlType result, HostContextKernel kernel)
         : this(name, arguments, result, _ => throw new SqlException(SqlStates.ReadingSqlDataNotPermitted, "call context unavailable"))
     { ContextKernel = kernel ?? throw new ArgumentNullException(nameof(kernel)); }
@@ -87,8 +88,8 @@ public sealed class HostFunction
     {
         if (Name.Length == 0 || Name.Contains('\0') || Cost < 0 || SizeCost < 0 || !Enum.IsDefined(Volatility))
             throw new SqlException(SqlStates.InvalidParameterValue, "invalid host function declaration");
-        if (Arguments.Append(Result).Any(type => type.Kind is SqlKind.Unknown or SqlKind.Array or SqlKind.Range or SqlKind.Composite))
-            throw new SqlException(SqlStates.InvalidParameterValue, "host functions require exact scalar types");
+        if (Arguments.Append(Result).Any(type => type.Kind == SqlKind.Unknown || type.Identity == "record"))
+            throw new SqlException(SqlStates.InvalidParameterValue, "host functions require exact types");
     }
     internal bool Signature(string name, IReadOnlyList<SqlType> arguments) => Name == name && Arguments.SequenceEqual(arguments);
 }

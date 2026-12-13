@@ -5,6 +5,11 @@ namespace Jed;
 
 internal static class OpenInput
 {
+    internal static bool HasInputModifier(TypeSpec spec) => spec.Typmod is not null &&
+        (spec.Type.Element ?? spec.Type).Host?.IntTypmodInput is not null;
+    internal static SqlValue Modified(string text, TypeSpec spec, TemporalContext? context, int depth = 0) =>
+        spec.Type.Kind == SqlKind.Array ? SqlValue.Array(new ArrayParser(text, spec.Type.Element!, depth, context, spec).Parse())
+            : HostValues.Input(spec.Type.Host!, text, context, spec.Typmod);
     internal static SqlValue Parse(string text, SqlType type, int depth = 0, TemporalContext? context = null)
     {
         if (depth > 32) throw new SqlException(SqlStates.StatementTooComplex, "composite nesting limit exceeded");
@@ -126,6 +131,7 @@ internal static class OpenInput
         {
             var field = type.Fields[i];
             values[i] = tokens[i].Text.Length == 0 && !tokens[i].Quoted ? SqlValue.Null(field.Type)
+                : HasInputModifier(field.Spec) ? Modified(tokens[i].Text, field.Spec, context, depth)
                 : field.Type == SqlType.Interval ? SqlValue.Interval(IntervalInput.Parse(tokens[i].Text, field.IntervalFields, field.Precision))
                 : field.Type.Kind == SqlKind.Array && field.Spec.Length is not null
                     ? SqlValue.Array(new ArrayParser(tokens[i].Text, field.Type.Element!, depth, context, field.Spec).Parse())
@@ -207,7 +213,9 @@ internal static class OpenInput
                 else
                 {
                     var token = ReadToken();
-                    var value = !token.Quoted && token.Text.Equals("NULL", StringComparison.OrdinalIgnoreCase) ? SqlValue.Null(element) : OpenInput.Parse(token.Text, element, compositeDepth, context);
+                    var value = !token.Quoted && token.Text.Equals("NULL", StringComparison.OrdinalIgnoreCase) ? SqlValue.Null(element) :
+                        field is not null && HasInputModifier(field) ? HostValues.Input(element.Host!, token.Text, context, field.Typmod) :
+                        OpenInput.Parse(token.Text, element, compositeDepth, context);
                     // A bad field length precedes any later malformed array element.
                     if (field is not null) Resolve.CheckVarchar(value, field);
                     values.Add(value);
