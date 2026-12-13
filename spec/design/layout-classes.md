@@ -427,6 +427,18 @@ prefix. The default build uses the scalar leaf fold. The experiment uses portabl
 amd64 to avoid a transition penalty on return to SSE. Emulated SIMD and short runs
 use the scalar twin. No plan, SQL or format change.
 
+**Go experiment — filtered count and sum.** On the same dense int32 regions,
+compare a bare column to one integer literal or bound parameter in either order.
+Use the selected positions for ungrouped `COUNT(*)`, `COUNT(column)` and
+`SUM(column)` on that column. Count every comparison for cost and charge each
+aggregate only for matches. A batch with no matches leaves the SUM state unchanged.
+The sign-flipped words can be summed as unsigned values widened to 64 bits by
+subtracting 2³¹ per match from the total. Before changing state, require enough
+room in each running sum for *every prefix* of the batch even at the extremes
+of int32. Otherwise resume per-record execution at the start of that batch,
+preserving the first overflow even if later rows would cancel it. Keep the same
+fallback for NULLs, compressed regions and unrecognized comparisons.
+
 ### 7.7 Verification
 
 - Every vector kernel has a scalar twin, and a per-core battery runs each lane-eligible statement

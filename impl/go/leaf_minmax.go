@@ -17,19 +17,21 @@ func minMaxColumn(specs []aggSpec, types []colType) (int, bool) {
 		}
 		col = s.operand.index
 	}
-	if col < 0 {
-		return 0, false
-	}
-	t := &types[col]
+	return col, col >= 0 && leafInt32Type(&types[col])
+}
+
+// A direct int32 fold may skip decoding only when the class defines the
+// comparison and the codec has no per-value validation.
+func leafInt32Type(t *colType) bool {
 	if t.Composite || t.Elem != nil || t.RangeElem != nil || t.Enum != nil || t.DecSlot != 0 || t.keyAt != 0 {
-		return 0, false
+		return false
 	}
 	layout, ok := t.Scalar.layout()
 	if !ok || layout.class != layoutInt32 || layout.order != ruleClass {
-		return 0, false
+		return false
 	}
 	h := t.Host
-	return col, h == nil || h.comparable() && !h.customKey() && h.storedValid == nil
+	return h == nil || h.comparable() && !h.customKey() && h.storedValid == nil
 }
 
 // foldMinMax32 reads the same sign-flipped unsigned words as the base-plus-

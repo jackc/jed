@@ -34,6 +34,6 @@ func leafMinMax32(body []byte) (uint32, uint32) {
 	for _, x := range lanes[:n] {
 		h = max(h, x)
 	}
-	finishMinMaxVector()
+	finishLeafVector()
 	return l, h
 }

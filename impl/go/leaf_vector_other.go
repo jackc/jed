@@ -2,4 +2,4 @@
 
 package jed
 
-func finishMinMaxVector() {}
+func finishLeafVector() {}

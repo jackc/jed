@@ -661,8 +661,16 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			return nil
 		}
 		var leaf leafFold
-		if !grouped && span == nil && !spillable {
-			if col, ok := minMaxColumn(plan.aggSpecs, store.colTypes); ok {
+		if !grouped && !spillable {
+			var col int
+			var ok bool
+			var selection rangeFold32
+			if span == nil {
+				col, ok = minMaxColumn(plan.aggSpecs, store.colTypes)
+			} else {
+				col, selection, ok = compileRangeFold32(plan, store.colTypes, env)
+			}
+			if ok {
 				leaf = func(n *pnode, first, last int) (int, error) {
 					if n.packed == nil {
 						return 0, nil
@@ -680,11 +688,19 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							}
 						}
 						end := min(last, i+256-(visited&255))
-						if err := foldMinMax32(r.body[i*4:end*4], &store.colTypes[col], accs, meter); err != nil {
+						body := r.body[i*4 : end*4]
+						kept := end - i
+						if span != nil {
+							var folded bool
+							kept, folded = selection.fold(body, accs, meter)
+							if !folded {
+								return i - first, nil // resume at i with the ordinary record callback
+							}
+						} else if err := foldMinMax32(body, &store.colTypes[col], accs, meter); err != nil {
 							return i - first, err
 						}
 						visited += end - i
-						nsurv += end - i
+						nsurv += kept
 						i = end
 					}
 					return last - first, nil

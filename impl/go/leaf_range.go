@@ -1,0 +1,135 @@
+package jed
+
+import (
+	"encoding/binary"
+	"math"
+)
+
+// rangeFold32 selects a single interval of sign-flipped int32 words. The
+// unsigned subtraction x-start wraps, so even <> fits one comparison.
+type rangeFold32 struct {
+	start, span uint32
+	charge      int64
+	sum         bool
+}
+
+// compileRangeFold32 runs after vectorizedAggEligible. Bind the comparison
+// once per execution, since the same plan can run with different parameters.
+func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, rangeFold32, bool) {
+	e := plan.filter
+	if e.kind != reCompare || e.collation != nil {
+		return 0, rangeFold32{}, false
+	}
+	col, other, op := e.lhs, e.rhs, e.op
+	if col.kind != reColumn {
+		col, other, op = other, col, flipCompare(op)
+	}
+	c := col.index
+	if col.kind != reColumn || c < 0 || c >= len(types) || !leafInt32Type(&types[c]) || !types[c].Scalar.usesClassEquality() {
+		return 0, rangeFold32{}, false
+	}
+	switch other.kind {
+	case reConstInt, reConstHost, reParam:
+	default:
+		return 0, rangeFold32{}, false
+	}
+	v, charge, ok := constantOperand(other, env)
+	if !ok || v.num < math.MinInt32 || v.num > math.MaxInt32 {
+		return 0, rangeFold32{}, false
+	}
+	// Only compare values that the evaluator orders by their signed integer.
+	h := types[c].Host
+	switch {
+	case h == nil && v.kind == ValInt:
+	case h != nil && h.valueKind != 0 && v.kind == h.valueKind:
+	case h != nil && v.kind == ValHost && v.hostIsInt() && v.hostType() == h:
+	default:
+		return 0, rangeFold32{}, false
+	}
+	f, ok := rangePredicate32(op, uint32(v.num)^1<<31)
+	if !ok {
+		return 0, rangeFold32{}, false
+	}
+	f.charge = operatorCost(e.op.catalogName()) + charge
+	for i := range plan.aggSpecs {
+		s := &plan.aggSpecs[i]
+		switch s.plan {
+		case planCountStar:
+			continue
+		case planCount, planSumInt:
+			if s.operand.kind != reColumn || s.operand.index != c {
+				return 0, rangeFold32{}, false
+			}
+			f.sum = f.sum || s.plan == planSumInt
+		default:
+			return 0, rangeFold32{}, false
+		}
+	}
+	return c, f, true
+}
+
+func rangePredicate32(op binaryOp, k uint32) (rangeFold32, bool) {
+	const top = math.MaxUint32
+	switch op {
+	case opEq:
+		return rangeFold32{start: k}, true
+	case opNe:
+		return rangeFold32{start: k + 1, span: top - 1}, true
+	case opLt:
+		return rangeFold32{span: k - 1}, k != 0
+	case opLe:
+		return rangeFold32{span: k}, true
+	case opGt:
+		return rangeFold32{start: k + 1, span: top - k - 1}, k != top
+	case opGe:
+		return rangeFold32{start: k, span: top - k}, true
+	}
+	return rangeFold32{}, false
+}
+
+// fold consumes at most 256 non-NULL slots. Decline before charging or
+// mutating any accumulator if a guard or any intermediate SUM could trap.
+// The ordinary loop then sees exactly the same prefix, including the case
+// where a later value would have canceled a transient overflow.
+func (f rangeFold32) fold(body []byte, accs []*acc, m *costMeter) (int, bool) {
+	n := int64(len(body) / 4)
+	if m.pendingTrips(n * f.charge) {
+		return 0, false
+	}
+	if f.sum {
+		for _, a := range accs {
+			if a.plan == planSumInt && (a.sumInt < math.MinInt64-n*math.MinInt32 || a.sumInt > math.MaxInt64-n*math.MaxInt32) {
+				return 0, false
+			}
+		}
+	}
+	count, sum := leafRange32(body, f)
+	m.Charge(n * f.charge)
+	if count != 0 {
+		for _, a := range accs {
+			if a.plan == planSumInt {
+				a.seen = true
+				a.sumInt += sum
+			} else {
+				a.count += int64(count)
+			}
+		}
+	}
+	return count, true
+}
+
+func scalarRange32(body []byte, f rangeFold32) (count int, sum int64) {
+	for len(body) >= 4 {
+		x := binary.BigEndian.Uint32(body)
+		match := 0
+		if x-f.start <= f.span {
+			match = 1
+		}
+		count += match
+		if f.sum {
+			sum += int64(match) * (int64(x) - 1<<31)
+		}
+		body = body[4:]
+	}
+	return count, sum
+}

@@ -759,16 +759,19 @@ arg "[baseline]" help="The results directory to diff against"
 '''
 run = 'ruby scripts/bench_diff.rb ${usage_dir:+"$usage_dir"} ${usage_baseline:+"$usage_baseline"}'
 
-[tasks."bench:go-minmax"]
-description = "Compare Go scalar and SIMD leaf extrema on the full scans, including two controls"
+[tasks."bench:go-leaves"]
+alias = "bench:go-minmax"
+description = "Compare Go scalar and SIMD leaf folds for extrema and filtered COUNT/SUM"
 run = '''
-dir="bench/results/go-minmax/$(date -u +%Y%m%d-%H%M%S)"
+dir="bench/results/go-leaves/$(date -u +%Y%m%d-%H%M%S)"
 mkdir -p "$dir/scalar" "$dir/simd"
 (cd bench/go && CGO_ENABLED=0 GOEXPERIMENT= go build -o bin/ ./cmd/bench-setup ./cmd/bench-jed)
 (cd bench/go && CGO_ENABLED=0 GOEXPERIMENT=simd go build -o bin/bench-jed-simd ./cmd/bench-jed)
 bench/go/bin/bench-setup bench/corpus bench/data --engine jed
 bench/go/bin/bench-jed bench/corpus bench/data "$dir/scalar/go-jed.jsonl" full_scan_
+bench/go/bin/bench-jed bench/corpus bench/data "$dir/scalar/go-count.jsonl" index_range_nonselective
 bench/go/bin/bench-jed-simd bench/corpus bench/data "$dir/simd/go-jed.jsonl" full_scan_
+bench/go/bin/bench-jed-simd bench/corpus bench/data "$dir/simd/go-count.jsonl" index_range_nonselective
 ruby scripts/bench_diff.rb "$dir/simd" "$dir/scalar"
 '''
 

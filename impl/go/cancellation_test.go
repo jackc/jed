@@ -323,7 +323,13 @@ func TestCancellationBatchCheckpoints(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, sql := range []string{"SELECT sum(v), count(*) FROM t", "SELECT v FROM t", "SELECT v, count(*) FROM t GROUP BY v", "SELECT min(wide), max(wide) FROM t"} {
+	for _, sql := range []string{
+		"SELECT sum(v), count(*) FROM t",
+		"SELECT v FROM t",
+		"SELECT v, count(*) FROM t GROUP BY v",
+		"SELECT min(wide), max(wide) FROM t",
+		"SELECT count(*), sum(wide) FROM t WHERE wide > 4000000",
+	} {
 		t.Run(sql, func(t *testing.T) {
 			s := mustSession(db, SessionOptions{})
 			defer s.Close()

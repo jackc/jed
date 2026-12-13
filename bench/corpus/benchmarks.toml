@@ -2197,7 +2197,7 @@ expect_rows_per_iter = 1
 
 [[bench]]
 name = "full_scan_agg_filter"
-description = "Full-table count + sum over 1M rows behind a WHERE filter — the Go core folds the survivors vectorized while the predicate stays scalar (batch.go, Stage 1)"
+description = "Full-table count + sum over 1M rows with a parameterized integer filter, exercising Go's fused comparison and aggregate fold"
 dataset = "large"
 kind = "query"
 sql = "SELECT count(*), sum(amount) FROM orders WHERE amount > $1"
