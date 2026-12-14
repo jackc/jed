@@ -27,8 +27,8 @@ canonical record for the `bench/` subsystem.
 and opt-in SIMD executables, prepares the jed datasets and compares the
 `full_scan_` queries and `index_range_nonselective` with the standard checksum and
 diff reporter. The `full_scan_offset_` and `full_scan_nullable_` queries,
-`full_scan_cross_offsets` and `full_scan_cross_nulls` each build a scratch
-table with 100,000 rows. All other queries read one million rows from
+`full_scan_cross_offsets`, `full_scan_cross_nulls` and `full_scan_cross_count16`
+each build a scratch table with 100,000 rows. All other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
 for eligibility.
@@ -149,6 +149,26 @@ row selection bitmap before summing. SIMD saved 9% on the compressed pair
 and little on the nullable pair (1.6–3.2% in five additional paired runs).
 Across five alternating runs, the 16 single-column controls moved between
 −2.4% and +4.0% relative to the previous version of each build.
+
+**Compressed predicate bitmaps (2026-12-14).** Same machine, toolchain
+and CPU pinning as above. Each build is compared with the corresponding
+build of `f9c111bda`. Times are microseconds per query over 100,000 rows,
+excluding setup. We took the median of five means, reversing the build
+order on alternate runs. All answer checksums matched.
+
+| Query | Scalar before | Scalar after | AVX2 before | AVX2 after |
+|---|---:|---:|---:|---:|
+| `full_scan_cross_offsets` | 363.1 | 211.5 | 341.0 | 127.6 |
+| `full_scan_cross_nulls` | 368.6 | 236.8 | 356.1 | 137.1 |
+| `full_scan_cross_count16` | 292.1 | 112.5 | 296.9 | 55.2 |
+
+The first two queries compare one-byte offsets and sum the selected
+values. The third compares two-byte offsets and computes both counts
+directly from bitmap words. SIMD cut a further 40–51% from the new
+scalar times. The plain SUM and COUNT with SUM controls moved by +0.5% and −1.6%
+in the scalar build and +2.4% and +5.1% in the SIMD build. In 11 more
+alternating SIMD runs of those controls, the median changes were +0.8%
+for SUM and −0.1% for COUNT with SUM.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

@@ -481,6 +481,13 @@ predicate's vector mask directly on the second column. Otherwise combine
 the rejected positions with the second column's NULLs before selecting
 values. Preserve the same checkpoints and running-sum overflow guard.
 
+For a compressed predicate, compare offsets at their stored width after
+intersecting the comparison interval with the offset domain. Preserve
+wraparound for `<>`. Pack matches into a run-relative MSB-first bitmap.
+Replace each exception bit using its full stored word and clear predicate
+NULLs before counting matches. Only then exclude NULL aggregate inputs.
+Neither a placeholder nor a NULL offset can contribute to a result.
+
 ### 7.7 Verification
 
 - Every vector kernel has a scalar twin, and a per-core battery runs each lane-eligible statement

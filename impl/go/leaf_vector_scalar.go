@@ -21,3 +21,7 @@ func leafOffsetRange(body []byte, width int, f rangeFold32) (int, uint32) {
 func leafCrossSum32(filter, values []byte, f rangeFold32) (int, int64) {
 	return scalarCrossSum32(filter, values, f)
 }
+
+func leafOffsetMatches(body []byte, w int, lo, span uint32, match []byte) {
+	scalarOffsetMatches(body, w, lo, span, match)
+}

@@ -66,3 +66,59 @@ func TestLeafCross32Ceilings(t *testing.T) {
 	}
 	laneSweepLifetime(t, s, "SELECT count(*), sum(v) FROM r WHERE k >= 40", 2053)
 }
+
+// Compare run-relative bitmaps with the independent plain-column loop.
+// Vary the start bit and tail length, with exceptions inside and outside
+// the window and with unrelated NULLs in the two columns.
+func TestLeafCrossOffsetBitmap(t *testing.T) {
+	const size = 263
+	rng := rand.New(rand.NewSource(72))
+	for _, w := range []int{0, 1, 2} {
+		limit := uint32(1)<<(8*w) - 1
+		for _, base := range []uint32{0, 1<<31 - limit/2, math.MaxUint32 - limit} {
+			bitmap, nulls := make([]byte, (size+7)/8), make([]byte, (size+7)/8)
+			plain := paxRegion{width: 4, body: make([]byte, size*4), bitmap: bitmap}
+			r := paxRegion{width: 4, bitmap: bitmap, isFOR: true, forBW: w, forBase: uint64(base), forOff: make([]byte, 1+size*w)[1:]}
+			for i := range size {
+				off := rng.Uint32() & limit
+				x := base + off
+				switch i {
+				case 0, 7, 31, 32, 255, 256, 262:
+					x = ^base
+					r.pfRows = binary.BigEndian.AppendUint16(r.pfRows, uint16(i))
+					r.pfBodies = binary.BigEndian.AppendUint32(r.pfBodies, x)
+				default:
+					if i%5 == 0 {
+						bitmap[i/8] |= 0x80 >> (i % 8)
+					}
+					putBEUint(r.forOff[i*w:(i+1)*w], uint64(off))
+				}
+				if i%7 == 0 {
+					nulls[i/8] |= 0x80 >> (i % 8)
+				}
+				binary.BigEndian.PutUint32(plain.body[4*i:], x)
+			}
+			for n := 1; n <= 256; n++ {
+				first := size - n
+				var missing []byte
+				if n%3 != 0 {
+					missing = nulls
+				}
+				for _, k := range []uint32{0, base - 1, base, base + limit/2, base + limit, base + limit + 1, math.MaxUint32} {
+					for _, op := range []binaryOp{opEq, opNe, opLt, opLe, opGt, opGe} {
+						f, ok := rangePredicate32(op, k)
+						if !ok {
+							continue
+						}
+						var got, want [32]byte
+						kept, count := (crossLeaf32{filter: &r}).selectRows(first, n, f, missing, &got)
+						rows, present := (crossLeaf32{filter: &plain}).selectRows(first, n, f, missing, &want)
+						if kept != rows || count != present || got != want {
+							t.Fatalf("w=%d base=%d first=%d n=%d filter=%+v: got %d/%d/%x, want %d/%d/%x", w, base, first, n, f, kept, count, got, rows, present, want)
+						}
+					}
+				}
+			}
+		}
+	}
+}

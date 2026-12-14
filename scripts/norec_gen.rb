@@ -6813,7 +6813,7 @@ end
 def gen_leaf_cross(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
-           query.aggregates types.i32 expr.arithmetic query.where_eq query.comparison_order]
+           query.aggregates types.i32 expr.arithmetic expr.case query.where_eq query.comparison_order]
   out = header(seed, req, "cross-column count and sum")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32)")
   # Vary widths independently. Include matching rows with no aggregate
@@ -6842,6 +6842,13 @@ def gen_leaf_cross(seed)
       q(out, "III", "SELECT count(*), count(v), sum(v) FROM t WHERE #{expr} #{sql} 0", expected)
     end
   end
+  # A threshold beyond the one-byte region can still split a two-byte
+  # region or single out its exceptions. Compare with CASE on every row.
+  bound = rng.rand(256..30_000)
+  matches = rows.select { |k, _| k && k >= bound }
+  expected = [matches.length.to_s, matches.map(&:last).compact.length.to_s]
+  q(out, "II", "SELECT count(*), count(v) FROM t WHERE k >= #{bound}", expected)
+  q(out, "II", "SELECT count(CASE WHEN k >= #{bound} THEN 1 ELSE NULL END), count(CASE WHEN k >= #{bound} THEN v ELSE NULL END) FROM t", expected)
   out.join("\n") + "\n"
 end
 
