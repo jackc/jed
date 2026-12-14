@@ -17,3 +17,7 @@ func leafOffsetMinMax(body []byte, width int) (uint32, uint32) {
 func leafOffsetRange(body []byte, width int, f rangeFold32) (int, uint32) {
 	return scalarOffsetRange(body, width, f)
 }
+
+func leafCrossSum32(filter, values []byte, f rangeFold32) (int, int64) {
+	return scalarCrossSum32(filter, values, f)
+}

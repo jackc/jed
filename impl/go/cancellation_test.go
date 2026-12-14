@@ -338,6 +338,8 @@ func TestCancellationBatchCheckpoints(t *testing.T) {
 		"SELECT count(*), sum(wide) FROM t WHERE wide > 4000000",
 		"SELECT count(*), count(sparse), sum(sparse) FROM t",
 		"SELECT count(*), sum(sparse) FROM t WHERE sparse > 5",
+		"SELECT count(*), sum(sparse) FROM t WHERE wide > 4000000",
+		"SELECT count(*), sum(wide) FROM t WHERE sparse > 5",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			s := mustSession(db, SessionOptions{})

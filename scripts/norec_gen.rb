@@ -234,6 +234,7 @@
 #   leaf_sum — unfiltered counts and sums agree with expression aggregates across mixed leaves.
 #   leaf_offset — packed integer aggregates agree across constant and narrow runs with outliers.
 #   leaf_nullable — nullable packed aggregates agree with expression operands at varying NULL densities.
+#   leaf_cross — a filter selects the same rows for a different aggregate column as its expression form.
 #   constant_folding — an expression whose operands are all literals folds to a constant at plan time
 #              (planner.md §3.7); the same expression with every literal bound as a parameter is
 #              evaluated per row. Random arithmetic / CASE / COALESCE / NULL trees compared with a
@@ -433,6 +434,7 @@ DISK_SCENARIOS = {
   "leaf_sum" => [{}],
   "leaf_offset" => [{}],
   "leaf_nullable" => [{}],
+  "leaf_cross" => [{}],
   "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }],
   "topk" => [{}],
   "distinct_on_order" => [{}],
@@ -6808,6 +6810,41 @@ def gen_leaf_nullable(seed)
   out.join("\n") + "\n"
 end
 
+def gen_leaf_cross(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.aggregates types.i32 expr.arithmetic query.where_eq query.comparison_order]
+  out = header(seed, req, "cross-column count and sum")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32)")
+  # Vary widths independently. Include matching rows with no aggregate
+  # value, and place exceptions in different rows of the narrow regions.
+  wide = 900_000_000
+  rows = [[wide, wide], [120, 30_000], [30_000, 0], [0, wide]].flat_map do |key, val|
+    run = Array.new(1800) do
+      k = rng.rand(-key..key)
+      v = rng.rand(-val..val)
+      k = nil if key != wide && rng.rand(7).zero?
+      v = nil if key != wide && rng.rand(4).zero?
+      [k, v]
+    end
+    run[255, 3] = [[2_000_000_000, nil], [1, -2_000_000_000], [nil, 1_000_000_000]] unless key == wide
+    run
+  end
+  rows.each_index.each_slice(300) do |ids|
+    tuples = ids.map { |i| "(#{i}, #{rows[i][0] || 'NULL'}, #{rows[i][1] || 'NULL'})" }
+    stmt(out, "INSERT INTO t VALUES #{tuples.join(', ')}")
+  end
+  { "=" => :==, "<>" => :!=, "<" => :<, "<=" => :<=, ">" => :>, ">=" => :>= }.each do |sql, op|
+    matches = rows.select { |k, _| k && k.public_send(op, 0) }
+    values = matches.map(&:last).compact
+    expected = [matches.length.to_s, values.length.to_s, values.empty? ? "NULL" : values.sum.to_s]
+    ["k", "(k + 0)"].each do |expr|
+      q(out, "III", "SELECT count(*), count(v), sum(v) FROM t WHERE #{expr} #{sql} 0", expected)
+    end
+  end
+  out.join("\n") + "\n"
+end
+
 def gen_leaf_minmax(seed)
   out, values = seed_leaf_integers(seed, "packed integer MIN/MAX")
   extrema = values.minmax.map(&:to_s)
@@ -8400,6 +8437,7 @@ SCENARIOS = {
   "leaf_sum" => method(:gen_leaf_sum),
   "leaf_offset" => method(:gen_leaf_offset),
   "leaf_nullable" => method(:gen_leaf_nullable),
+  "leaf_cross" => method(:gen_leaf_cross),
   "constant_folding" => method(:gen_constant_folding),
   "contradiction" => method(:gen_contradiction),
   "conjunct_order" => method(:gen_conjunct_order),

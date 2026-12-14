@@ -26,9 +26,10 @@ canonical record for the `bench/` subsystem.
 **Go packed integer folds.** `mise run bench:go-leaves` builds the default scalar
 and opt-in SIMD executables, prepares the jed datasets and compares the
 `full_scan_` queries and `index_range_nonselective` with the standard checksum and
-diff reporter. The `full_scan_offset_` and `full_scan_nullable_` queries each
-build a scratch table with 100,000 rows. All other queries read one million
-rows from `large.orders`. See
+diff reporter. The `full_scan_offset_` and `full_scan_nullable_` queries,
+`full_scan_cross_offsets` and `full_scan_cross_nulls` each build a scratch
+table with 100,000 rows. All other queries read one million rows from
+`large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
 for eligibility.
 
@@ -126,6 +127,28 @@ Both builds count present values directly from the bitmap. At 90% NULLs,
 few values remain per batch and the two builds took about the same time.
 Across five alternating runs, the ten non-NULL controls moved between
 −2.0% and +3.7% relative to the previous version of each build.
+
+**Cross-column filters (2026-12-14).** These queries filter one int32
+column and aggregate another. Same machine, toolchain and CPU pinning as
+above. The baseline was the default build of `b43f57879`. Times are
+milliseconds per query, excluding setup. We took the median of three
+means, reversing the build order on the second run. All answer checksums
+matched.
+
+| Query | Rows | Baseline | Scalar | SIMD (AVX2) |
+|---|---:|---:|---:|---:|
+| `full_scan_cross_sum` | 1,000,000 | 33.209 | 1.535 | 0.985 |
+| `full_scan_cross_count_sum` | 1,000,000 | 36.411 | 1.725 | 1.047 |
+| `full_scan_cross_offsets` | 100,000 | 3.621 | 0.379 | 0.345 |
+| `full_scan_cross_nulls` | 100,000 | 3.869 | 0.369 | 0.366 |
+
+On plain non-NULL columns, batching sped up the default build by 21–22×.
+Applying the SIMD comparison mask directly to the second column cut a
+further 36–39% from scalar time. Compressed and nullable inputs build a
+row selection bitmap before summing. SIMD saved 9% on the compressed pair
+and little on the nullable pair (1.6–3.2% in five additional paired runs).
+Across five alternating runs, the 16 single-column controls moved between
+−2.4% and +4.0% relative to the previous version of each build.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

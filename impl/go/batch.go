@@ -664,16 +664,18 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		if !grouped && !spillable {
 			var selection rangeFold32
 			var countSum bool
+			predicate := -1
 			col, extrema := minMaxColumn(plan, store.colTypes)
 			if !extrema {
-				col, selection, countSum = compileRangeFold32(plan, store.colTypes, env)
+				col, predicate, selection, countSum = compileRangeFold32(plan, store.colTypes, env)
 			}
 			if extrema || countSum {
 				var present [256 * 4]byte
-				needValues := extrema || selection.sum || selection.filtered
+				needValues := extrema || selection.sum || selection.filtered && predicate < 0
 				leaf = func(n *pnode, first, last int) (int, error) {
 					var region *paxRegion
 					var nulls []byte
+					var cross crossLeaf32
 					if col >= 0 {
 						if n.packed == nil {
 							return 0, nil
@@ -684,6 +686,13 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						}
 						if !zeroBytes(region.bitmap) {
 							nulls = region.bitmap
+						}
+						if predicate >= 0 {
+							cross.filter = &n.packed.dirs.regions[predicate]
+							if !cross.filter.canFold32() {
+								return 0, nil
+							}
+							cross.plain = !cross.filter.isFOR && zeroBytes(cross.filter.bitmap) && nulls == nil
 						}
 					}
 					// Split at the same global checkpoints as the record callback, including
@@ -706,7 +715,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							run.body = region.body[i*4 : end*4]
 							run.width, run.n = 4, end-i
 						}
-						if nulls != nil {
+						if nulls != nil && predicate < 0 {
 							run = run.selectPresent(nulls, i, &present)
 						}
 						kept := end - i
@@ -724,7 +733,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							}
 						default:
 							var folded bool
-							kept, folded = selection.fold(&run, end-i, accs, meter)
+							if predicate >= 0 {
+								kept, folded = cross.fold(selection, &run, i, nulls, &present, accs, meter)
+							} else {
+								kept, folded = selection.fold(&run, end-i, accs, meter)
+							}
 							if !folded {
 								return i - first, nil // resume at i with the ordinary record callback
 							}

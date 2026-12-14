@@ -1,0 +1,77 @@
+# The predicate and SUM read distinct columns at the same row positions.
+# Each scan reads one page. Every comparison is charged, and every row
+# passing WHERE earns one charge per aggregate even for a NULL operand.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.update, query.set_returning, query.select, query.aggregates, types.i32, expr.arithmetic, expr.case, query.where_eq, query.comparison_order, resource.cost_metering, harness.params
+
+statement ok
+CREATE TABLE pairs (id i32 PRIMARY KEY, k i32, v i32)
+
+statement ok
+INSERT INTO pairs SELECT g, (g - 65) * 10000000, (66 - g) * 8000000 FROM generate_series(1, 129) AS g
+
+# params: 0
+# cost: 452
+query III nosort
+SELECT count(*), count(v), sum(v) FROM pairs WHERE $1 < k
+----
+64
+64
+-16128000000
+
+# params: 0
+# cost: 325
+query I nosort
+SELECT sum(v) FROM pairs WHERE k >= $1
+----
+-16120000000
+
+statement ok
+CREATE TABLE mixed (id i32 PRIMARY KEY, k i32, v i32)
+
+statement ok
+INSERT INTO mixed SELECT g, CASE WHEN g % 3 = 0 THEN NULL ELSE g % 97 END, CASE WHEN g % 5 = 0 THEN NULL ELSE g - 120 END FROM generate_series(1, 257) AS g
+
+# Exceptions lie in different columns on either side of the batch boundary.
+statement ok
+UPDATE mixed SET k = 1000000000, v = NULL WHERE id = 256
+
+statement ok
+UPDATE mixed SET v = -1000000000 WHERE id = 257
+
+# cost: 1032
+query III nosort
+SELECT count(*), count(v), sum(v) FROM mixed WHERE k >= 0
+----
+172
+137
+-999998980
+
+# cost: 860
+query II nosort
+SELECT count(*), count(v) FROM mixed WHERE k <= 2147483647
+----
+172
+137
+
+# One row matches but its aggregate input is NULL.
+# cost: 519
+query III nosort
+SELECT count(*), count(v), sum(v) FROM mixed WHERE k = 1000000000
+----
+1
+0
+NULL
+
+# cost: 516
+query II nosort
+SELECT count(*), sum(v) FROM mixed WHERE k > 1000000000
+----
+0
+NULL
+
+# cost: 518
+query II nosort
+SELECT count(*), sum(k) FROM mixed WHERE v < -1000
+----
+1
+63

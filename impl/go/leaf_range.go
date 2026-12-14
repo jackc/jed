@@ -15,15 +15,16 @@ type rangeFold32 struct {
 }
 
 // compileRangeFold32 runs after vectorizedAggEligible and operand bounds checks.
-// A column of -1 means only COUNT(*) with no filter, so no region is needed.
-func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, rangeFold32, bool) {
-	c := -1
+// Return the value column and, only for a comparison on a different column,
+// a second column. Unfiltered COUNT(*) needs neither.
+func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, int, rangeFold32, bool) {
+	c, predicate := -1, -1
 	f := rangeFold32{span: math.MaxUint32}
 	if plan.filter != nil {
 		var ok bool
-		c, f, ok = compileComparison32(plan.filter, types, env)
-		if !ok {
-			return 0, rangeFold32{}, false
+		predicate, f, ok = compileComparison32(plan.filter, types, env)
+		if !ok || !leafInt32Type(&types[predicate]) {
+			return 0, 0, rangeFold32{}, false
 		}
 	}
 	for i := range plan.aggSpecs {
@@ -33,15 +34,18 @@ func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, r
 			continue
 		case planCount, planSumInt:
 			if s.operand.kind != reColumn || c >= 0 && s.operand.index != c {
-				return 0, rangeFold32{}, false
+				return 0, 0, rangeFold32{}, false
 			}
 			c = s.operand.index
 			f.sum = f.sum || s.plan == planSumInt
 		default:
-			return 0, rangeFold32{}, false
+			return 0, 0, rangeFold32{}, false
 		}
 	}
-	return c, f, c < 0 || leafInt32Type(&types[c])
+	if c < 0 || c == predicate {
+		return predicate, -1, f, true
+	}
+	return c, predicate, f, leafInt32Type(&types[c])
 }
 
 // Bind the comparison once per execution, since the same plan can run with
@@ -104,22 +108,28 @@ func rangePredicate32(op binaryOp, k uint32) (rangeFold32, bool) {
 	return rangeFold32{}, false
 }
 
-// fold consumes the present slots of at most 256 rows. Decline before charging or
+// canFold checks at most 256 rows. Decline before charging or
 // mutating any accumulator if a guard or any intermediate SUM could trap.
 // The ordinary loop then sees exactly the same prefix, including the case
 // where a later value would have canceled a transient overflow.
-func (f rangeFold32) fold(run *leafRun32, rows int, accs []*acc, m *costMeter) (int, bool) {
-	n := int64(run.n)
-	charge := int64(rows) * f.charge
-	if f.filtered && m.pendingTrips(charge) {
-		return 0, false
+func (f rangeFold32) canFold(rows int, accs []*acc, m *costMeter) bool {
+	n := int64(rows)
+	if f.filtered && m.pendingTrips(n*f.charge) {
+		return false
 	}
 	if f.sum {
 		for _, a := range accs {
 			if a.plan == planSumInt && (a.sumInt < math.MinInt64-n*math.MinInt32 || a.sumInt > math.MaxInt64-n*math.MaxInt32) {
-				return 0, false
+				return false
 			}
 		}
+	}
+	return true
+}
+
+func (f rangeFold32) fold(run *leafRun32, rows int, accs []*acc, m *costMeter) (int, bool) {
+	if !f.canFold(rows, accs, m) {
+		return 0, false
 	}
 	var count int
 	var sum int64
@@ -132,9 +142,15 @@ func (f rangeFold32) fold(run *leafRun32, rows int, accs []*acc, m *costMeter) (
 	}
 	kept := rows
 	if f.filtered {
-		m.Charge(charge)
+		m.Charge(int64(rows) * f.charge)
 		kept = count
 	}
+	addCountsAndSum(accs, kept, count, sum)
+	return kept, true
+}
+
+// kept includes every row passing WHERE. Only count of them have a value.
+func addCountsAndSum(accs []*acc, kept, count int, sum int64) {
 	if kept != 0 {
 		for _, a := range accs {
 			switch a.plan {
@@ -150,7 +166,6 @@ func (f rangeFold32) fold(run *leafRun32, rows int, accs []*acc, m *costMeter) (
 			}
 		}
 	}
-	return kept, true
 }
 
 func scalarRange32(body []byte, f rangeFold32) (count int, sum int64) {

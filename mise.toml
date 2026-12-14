@@ -761,7 +761,7 @@ run = 'ruby scripts/bench_diff.rb ${usage_dir:+"$usage_dir"} ${usage_baseline:+"
 
 [tasks."bench:go-leaves"]
 alias = "bench:go-minmax"
-description = "Compare Go scalar and SIMD extrema and COUNT/SUM on plain, compressed and nullable int32 columns"
+description = "Compare Go scalar and SIMD int32 extrema and COUNT/SUM, including filters on a second column"
 run = '''
 dir="bench/results/go-leaves/$(date -u +%Y%m%d-%H%M%S)"
 mkdir -p "$dir/scalar" "$dir/simd"

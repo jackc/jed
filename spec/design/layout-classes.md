@@ -468,6 +468,19 @@ for the comparison, but only matching present rows reach the aggregates.
 Even a comparison covering the entire int32 range rejects NULLs. Keep the
 original row positions for cancellation, exception handling and fallback.
 
+**Go experiment — filtering a different column.** An ungrouped comparison
+on one int32 column can select rows for `COUNT(*)`, `COUNT(v)` and `SUM(v)`
+on a second int32 column. Require both columns to meet the same decoding
+and validation rules as the single-column folds. A NULL predicate input
+rejects the row. A NULL in `v` leaves the row in the aggregate input and
+only excludes its value from the column count and sum. Use the number of
+matching rows for all aggregate charges. Keep the columns aligned by leaf
+position until the predicate has been applied, including at exceptions
+stored separately in either region. On plain non-NULL runs, use the
+predicate's vector mask directly on the second column. Otherwise combine
+the rejected positions with the second column's NULLs before selecting
+values. Preserve the same checkpoints and running-sum overflow guard.
+
 ### 7.7 Verification
 
 - Every vector kernel has a scalar twin, and a per-core battery runs each lane-eligible statement
