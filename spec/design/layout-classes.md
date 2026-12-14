@@ -468,6 +468,15 @@ for the comparison, but only matching present rows reach the aggregates.
 Even a comparison covering the entire int32 range rejects NULLs. Keep the
 original row positions for cancellation, exception handling and fallback.
 
+For single-column COUNT and SUM, read the present positions from the
+NULL bitmap in run-relative words. Count the set bits and reuse the
+bitmap reduction below for SUM. A comparison can intersect its matching
+positions with the present positions, visit only present values, or
+subtract the contribution of NULL slots from the batch result (§7.3).
+Unfiltered `COUNT(*)` still uses the physical row count. A comparison
+covering the full value range can skip the value test but still pays
+the comparison charge and excludes NULL rows from `COUNT(*)`.
+
 **Go experiment — filtering a different column.** An ungrouped comparison
 on one int32 column can select rows for `COUNT(*)`, `COUNT(v)` and `SUM(v)`
 on a second int32 column. Require both columns to meet the same decoding
@@ -488,7 +497,7 @@ Replace each exception bit using its full stored word and clear predicate
 NULLs before counting matches. Only then exclude NULL aggregate inputs.
 Neither a placeholder nor a NULL offset can contribute to a result.
 
-For a cross-column SUM, apply the final bitmap directly to the value
+For either form of SUM, apply the final bitmap directly to the value
 run. Sparse selections can visit only the set bits. A vector reduction
 can mask out unselected lanes before widening or adding (§7.3). Add the
 signed base once per selected value for offsets and constants, or undo

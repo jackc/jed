@@ -715,9 +715,6 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							run.body = region.body[i*4 : end*4]
 							run.width, run.n = 4, end-i
 						}
-						if nulls != nil && predicate < 0 {
-							run = run.selectPresent(nulls, i, &present)
-						}
 						kept := end - i
 						switch {
 						case col < 0: // COUNT(*) alone needs no column.
@@ -725,6 +722,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 								a.count += int64(kept)
 							}
 						case extrema:
+							if nulls != nil {
+								run = run.selectPresent(nulls, i, &present)
+							}
 							if run.n == 0 {
 								break
 							}
@@ -736,7 +736,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							if predicate >= 0 {
 								kept, folded = cross.fold(selection, &run, i, nulls, accs, meter)
 							} else {
-								kept, folded = selection.fold(&run, end-i, accs, meter)
+								kept, folded = selection.fold(&run, nulls, i, accs, meter)
 							}
 							if !folded {
 								return i - first, nil // resume at i with the ordinary record callback

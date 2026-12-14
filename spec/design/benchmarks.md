@@ -197,6 +197,39 @@ The count-only control moved by −3.1% with AVX2 and +8.1% in the
 scalar build. In 11 more alternating scalar runs of that control the
 median change was +0.9%.
 
+**Single-column NULL bitmaps (2026-12-14).** The `full_scan_nullable_`
+queries below compare each build with its counterpart at `5c1f063bd`.
+Same machine, toolchain and CPU pinning as above. Times are microseconds
+per query over 100,000 rows, excluding setup. We took the median of five
+means, reversing the build order on alternate runs. All checksums matched.
+
+| Query suffix | Approx. NULLs | Scalar before | Scalar after | AVX2 before | AVX2 after |
+|---|---:|---:|---:|---:|---:|
+| `sum_sparse` | 1% | 64.5 | 57.7 | 38.5 | 32.9 |
+| `sum_mixed` | 50% | 116.4 | 104.3 | 103.0 | 41.8 |
+| `sum_few` | 90% | 49.3 | 22.8 | 49.6 | 23.4 |
+| `offset_sum` | 10% | 86.3 | 67.3 | 60.2 | 38.7 |
+| `count` | 50% | 22.7 | 9.8 | 22.8 | 9.9 |
+| `plain_sparse` | 1% | 104.2 | 97.9 | 49.7 | 43.7 |
+| `plain_mixed` | 50% | 135.8 | 80.3 | 110.8 | 48.2 |
+| `offset_mixed` | 50% | 108.0 | 59.3 | 84.6 | 49.1 |
+| `offset_filter` | 90% | 61.9 | 30.7 | 65.8 | 30.6 |
+
+The first five queries have no filter. Both builds count present slots
+in 64-bit bitmap words and use the same scalar loop for sparse selections.
+For the filtered scans with 50% NULLs, the SIMD build intersects the
+comparison and presence masks on plain words or compressed offsets.
+Keeping the non-NULL loop separate avoided a slowdown in an earlier
+prototype. Changes on the three non-NULL controls (`full_scan_agg`,
+`full_scan_agg_filter`, `index_range_nonselective`) and nullable MIN/MAX
+were between −0.9% and +3.5% across both builds.
+
+The seven cross-column controls moved by −2.3% to +4.0% except for
+`full_scan_cross_dense` on AVX2 (+6.1%). Its median was 3.8% slower in
+11 isolated alternating runs. In the same repeats the two builds were
+within 3.5% of each other on nullable `count` and `sum_few`, which both
+use scalar code at these densities.
+
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with
 2,000 distinct integer keys and an empty recovery manifest. Each iteration starts

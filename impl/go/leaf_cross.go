@@ -60,12 +60,7 @@ func (r *leafRun32) selectedSum(match *[32]byte, count int) int64 {
 			_, sum = r.offsetCountSum(all)
 		}
 		if count != r.n {
-			var excluded [32]byte
-			for j := 0; j < r.n; j += 64 {
-				window := uint64(math.MaxUint64) << (64 - min(64, r.n-j))
-				b := binary.BigEndian.Uint64(match[j/8:])
-				binary.BigEndian.PutUint64(excluded[j/8:], window&^b)
-			}
+			excluded := r.excluded(match)
 			sum -= scalarSelectedTotal(r, &excluded, 0) + int64(r.n-count)*base
 		}
 		return sum
@@ -121,14 +116,11 @@ func (c crossLeaf32) selectRows(first, rows int, f rangeFold32, nulls []byte, ma
 	return kept, count
 }
 
-// The predicate's exceptions need not coincide with the aggregate column's.
-func (r *paxRegion) selectOffsets(first, rows int, f rangeFold32, nulls []byte, match *[32]byte) (kept, count int) {
-	w := r.forBW
-	dst := match[:(rows+7)/8]
-	// Intersect the circular uint32 interval with [0, limit]. If the
-	// start is above the limit, only a wrapped low end can match.
+// Intersect the circular uint32 interval with [0, limit]. If the
+// start is above the limit, only a wrapped low end can match.
+func (f rangeFold32) matchOffsets(body []byte, w int, base uint32, dst []byte) {
 	limit := uint32(1)<<(8*w) - 1
-	lo := f.start - uint32(r.forBase)
+	lo := f.start - base
 	hi := lo + f.span
 	if lo <= limit || hi < lo {
 		if lo > limit {
@@ -140,9 +132,15 @@ func (r *paxRegion) selectOffsets(first, rows int, f rangeFold32, nulls []byte, 
 				dst[i] = 0xff
 			}
 		} else {
-			leafOffsetMatches(r.forOff[first*w:(first+rows)*w], w, lo, span, dst)
+			leafOffsetMatches(body, w, lo, span, dst)
 		}
 	}
+}
+
+// The predicate's exceptions need not coincide with the aggregate column's.
+func (r *paxRegion) selectOffsets(first, rows int, f rangeFold32, nulls []byte, match *[32]byte) (kept, count int) {
+	w := r.forBW
+	f.matchOffsets(r.forOff[first*w:(first+rows)*w], w, uint32(r.forBase), match[:(rows+7)/8])
 	for k := 0; k < len(r.pfRows)/2; k++ {
 		j := int(binary.BigEndian.Uint16(r.pfRows[2*k:])) - first
 		if j < 0 || j >= rows {

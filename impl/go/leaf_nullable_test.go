@@ -2,13 +2,15 @@ package jed
 
 import (
 	"bytes"
+	"encoding/binary"
+	"math"
 	"math/rand"
 	"testing"
 )
 
 // Check the bitmap selection independently of the reduction. Random nonzero
-// bytes in NULL slots must never reach any kernel. A second run has no body
-// at all so a count that reads past the bitmap would panic.
+// bytes in NULL slots must never appear in the compacted run. The count
+// has no body at all so a read past the bitmap would panic.
 func TestLeafNullable32Selection(t *testing.T) {
 	rng := rand.New(rand.NewSource(304))
 	var body [264 * 4]byte
@@ -35,9 +37,10 @@ func TestLeafNullable32Selection(t *testing.T) {
 				if run.n != count || !bytes.Equal(run.body, want) {
 					t.Fatalf("width %d, first %d, length %d: got %d present, want %d", w, first, n, run.n, count)
 				}
-				run = leafRun32{n: n}.selectPresent(bitmap[:], first, nil)
-				if run.n != count {
-					t.Fatalf("bitmap count %d, want %d", run.n, count)
+				run = leafRun32{n: n}
+				got, _ := run.nullableCountSum(rangeFold32{span: math.MaxUint32}, bitmap[:], first)
+				if got != count {
+					t.Fatalf("bitmap count %d, want %d", got, count)
 				}
 			}
 		}
@@ -63,4 +66,63 @@ func TestLeafNullable32Ceilings(t *testing.T) {
 		laneSweepMaxCost(t, s, sql, 1331)
 	}
 	laneSweepLifetime(t, s, "SELECT count(*), sum(v) FROM r WHERE v >= 0", 2081)
+}
+
+// Compare the direct reduction against the original compacted words.
+// Arbitrary bytes in NULL slots must cancel even when a dense run uses
+// a correction. End each run at the last slot to exercise bitmap tails.
+func TestLeafNullable32Reduction(t *testing.T) {
+	const size = 263
+	rng := rand.New(rand.NewSource(802))
+	for _, w := range []int{0, 1, 2, 4} {
+		body := make([]byte, 1+size*w)[1:]
+		rng.Read(body)
+		base := uint32(1<<31) - (uint32(1)<<(8*w))/2
+		if w == 4 {
+			base = 0
+		}
+		var words [size * 4]byte
+		for i := range size {
+			slot := body[w*i : w*(i+1)]
+			if i%19 == 0 {
+				clear(slot)
+			} else if i%17 == 0 {
+				putBEUint(slot, math.MaxUint32)
+			}
+			binary.BigEndian.PutUint32(words[4*i:], base+uint32(beUint(slot)))
+		}
+		for _, density := range []int{0, 1, 12, 13, 50, 87, 88, 99, 100} {
+			var nulls [(size + 7) / 8]byte
+			for i := range size {
+				if (i*37)%100 < density {
+					nulls[i/8] |= 0x80 >> (i % 8)
+				}
+			}
+			for n := 1; n <= 256; n++ {
+				first := size - n
+				r := leafRun32{n: n, width: w, base: base, body: body[first*w:]}
+				plain := leafRun32{n: n, width: 4, body: words[first*4:]}
+				var dst [256 * 4]byte
+				compact := plain.selectPresent(nulls[:], first, &dst)
+				for _, op := range []binaryOp{opEq, opNe, opLt, opLe, opGt, opGe} {
+					f, _ := rangePredicate32(op, 1<<31)
+					f.filtered = true
+					for _, sum := range []bool{false, true} {
+						f.sum = sum
+						got, total := r.nullableCountSum(f, nulls[:], first)
+						want, expected := scalarRange32(compact.body, f)
+						if got != want || total != expected {
+							t.Fatalf("w=%d density=%d n=%d filter=%+v got %d/%d want %d/%d", w, density, n, f, got, total, want, expected)
+						}
+					}
+				}
+				all := rangeFold32{span: math.MaxUint32, sum: true}
+				got, total := r.nullableCountSum(all, nulls[:], first)
+				want, expected := scalarRange32(compact.body, all)
+				if got != want || total != expected {
+					t.Fatalf("w=%d density=%d n=%d unfiltered got %d/%d want %d/%d", w, density, n, got, total, want, expected)
+				}
+			}
+		}
+	}
 }

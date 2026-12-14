@@ -6807,6 +6807,11 @@ def gen_leaf_nullable(seed)
       [values.length.to_s, present.length.to_s, present.sum.to_s])
     q(out, "II", "SELECT count(*), sum(v) FROM t WHERE #{arg} >= 0", [matches.length.to_s, matches.sum.to_s])
   end
+  # A full-width comparison keeps every present int32, so its row count
+  # equals the unfiltered column count. Both sums skip the same NULLs.
+  expected = [present.length.to_s, present.sum.to_s]
+  q(out, "II", "SELECT count(*), sum(v) FROM t WHERE v <= 2147483647", expected)
+  q(out, "II", "SELECT count(v), sum(v) FROM t", expected)
   out.join("\n") + "\n"
 end
 

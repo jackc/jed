@@ -446,8 +446,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     scalar leaf fold and opt-in standard library SIMD for int32 MIN/MAX and both filtered
     and unfiltered COUNT/SUM over plain and base-plus-offset regions, including NULLs
     and a filter on a different int32 column. Compressed filters produce selection
-    bitmaps directly from the offsets. Cross-column SUM uses the bitmap without
-    copying selected values (§7.6). Revisit default enablement when Go's API stabilizes.
+    bitmaps directly from the offsets. Single-column and cross-column COUNT/SUM
+    use bitmaps without copying selected values (§7.6). Revisit default enablement
+    when Go's API stabilizes.
 
 ---
 

@@ -127,13 +127,16 @@ func (f rangeFold32) canFold(rows int, accs []*acc, m *costMeter) bool {
 	return true
 }
 
-func (f rangeFold32) fold(run *leafRun32, rows int, accs []*acc, m *costMeter) (int, bool) {
+func (f rangeFold32) fold(run *leafRun32, nulls []byte, first int, accs []*acc, m *costMeter) (int, bool) {
+	rows := run.n
 	if !f.canFold(rows, accs, m) {
 		return 0, false
 	}
 	var count int
 	var sum int64
-	if !f.filtered && !f.sum {
+	if nulls != nil {
+		count, sum = run.nullableCountSum(f, nulls, first)
+	} else if !f.filtered && !f.sum {
 		count = run.n
 	} else if run.width == 4 {
 		count, sum = leafRange32(run.body, f)

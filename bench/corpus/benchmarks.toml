@@ -2413,6 +2413,74 @@ setup_sql = [
   "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 908 THEN NULL ELSE g * 179 % 60001 - 30000 END FROM generate_series(1, 100000) AS g"
 ]
 
+[[bench]]
+name = "full_scan_nullable_sum_sparse"
+description = "Unfiltered plain SUM, 1% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(v) FROM nullable_orders"
+warmup = 5
+iterations = 75
+seed = 4467
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 10 THEN NULL ELSE (g * 73 % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_nullable_sum_mixed"
+description = "Unfiltered plain SUM, 50% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(v) FROM nullable_orders"
+warmup = 5
+iterations = 75
+seed = 4468
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 505 THEN NULL ELSE (g * 73 % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_nullable_sum_few"
+description = "Unfiltered SUM over one-byte offsets, 90% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(v) FROM nullable_orders"
+warmup = 5
+iterations = 75
+seed = 4469
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 908 THEN NULL ELSE g * 73 % 251 - 125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_nullable_offset_mixed"
+description = "Filtered SUM over one-byte offsets, 50% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(v) FROM nullable_orders WHERE v >= 0"
+warmup = 5
+iterations = 75
+seed = 4470
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 505 THEN NULL ELSE g * 73 % 251 - 125 END FROM generate_series(1, 100000) AS g"
+]
+
 # Cross-column aggregates. Choose a wide customer range for a full scan
 # even with the customer_id index. The second query filters on amount.
 [[bench]]
