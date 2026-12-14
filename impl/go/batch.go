@@ -734,7 +734,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						default:
 							var folded bool
 							if predicate >= 0 {
-								kept, folded = cross.fold(selection, &run, i, nulls, &present, accs, meter)
+								kept, folded = cross.fold(selection, &run, i, nulls, accs, meter)
 							} else {
 								kept, folded = selection.fold(&run, end-i, accs, meter)
 							}

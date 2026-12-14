@@ -26,10 +26,10 @@ canonical record for the `bench/` subsystem.
 **Go packed integer folds.** `mise run bench:go-leaves` builds the default scalar
 and opt-in SIMD executables, prepares the jed datasets and compares the
 `full_scan_` queries and `index_range_nonselective` with the standard checksum and
-diff reporter. The `full_scan_offset_` and `full_scan_nullable_` queries,
-`full_scan_cross_offsets`, `full_scan_cross_nulls` and `full_scan_cross_count16`
-each build a scratch table with 100,000 rows. All other queries read one million rows from
-`large.orders`. See
+diff reporter. The `full_scan_offset_`, `full_scan_nullable_` and
+`full_scan_cross_` queries each build a scratch table with 100,000 rows,
+except for `full_scan_cross_sum` and `full_scan_cross_count_sum`. Those
+two and all other queries read one million rows from `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
 for eligibility.
 
@@ -169,6 +169,33 @@ scalar times. The plain SUM and COUNT with SUM controls moved by +0.5% and −1.
 in the scalar build and +2.4% and +5.1% in the SIMD build. In 11 more
 alternating SIMD runs of those controls, the median changes were +0.8%
 for SUM and −0.1% for COUNT with SUM.
+
+**Summing from the selection bitmap (2026-12-14).** Same machine,
+toolchain and CPU pinning as above. Each build is compared with its
+counterpart at `b4003f82f`, which copied selected values before summing.
+Times are microseconds per query over 100,000 rows, excluding setup.
+We took the median of five means, reversing the build order on alternate
+runs. All answer checksums matched.
+
+| Query | Scalar before | Scalar after | AVX2 before | AVX2 after |
+|---|---:|---:|---:|---:|
+| `full_scan_cross_offsets` | 211.6 | 167.9 | 127.5 | 60.0 |
+| `full_scan_cross_nulls` | 238.8 | 182.9 | 139.1 | 68.0 |
+| `full_scan_cross_sparse` | 121.8 | 94.5 | 69.7 | 40.7 |
+| `full_scan_cross_dense` | 125.6 | 113.5 | 60.3 | 47.1 |
+
+The first two queries use vector masks on two-byte offsets and plain
+words respectively. The last two select about 1% and 99% of the same
+one-byte offsets. Walking every selected bit in the dense case took
+200 µs in the first scalar prototype. With at most one rejection per
+eight rows on average, both builds now sum the run and subtract the
+rejected values. With at most one match per eight rows, both visit just
+the selected positions.
+
+The two plain-column controls moved by at most 1.5% in either build.
+The count-only control moved by −3.1% with AVX2 and +8.1% in the
+scalar build. In 11 more alternating scalar runs of that control the
+median change was +0.9%.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

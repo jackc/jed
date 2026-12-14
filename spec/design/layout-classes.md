@@ -488,6 +488,15 @@ Replace each exception bit using its full stored word and clear predicate
 NULLs before counting matches. Only then exclude NULL aggregate inputs.
 Neither a placeholder nor a NULL offset can contribute to a result.
 
+For a cross-column SUM, apply the final bitmap directly to the value
+run. Sparse selections can visit only the set bits. A vector reduction
+can mask out unselected lanes before widening or adding (§7.3). Add the
+signed base once per selected value for offsets and constants, or undo
+the sign flip once per selected plain word. Dense selections can take
+the unfiltered sum and subtract rejected slots within the batch. All
+intermediate totals fit in int64 and only the selected total reaches
+the running sum. No intermediate copy of the selected slots is needed.
+
 ### 7.7 Verification
 
 - Every vector kernel has a scalar twin, and a per-core battery runs each lane-eligible statement

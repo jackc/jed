@@ -13,7 +13,7 @@ type crossLeaf32 struct {
 	plain  bool
 }
 
-func (c crossLeaf32) fold(f rangeFold32, values *leafRun32, first int, nulls []byte, dst *[256 * 4]byte, accs []*acc, m *costMeter) (int, bool) {
+func (c crossLeaf32) fold(f rangeFold32, values *leafRun32, first int, nulls []byte, accs []*acc, m *costMeter) (int, bool) {
 	rows := values.n
 	if !f.canFold(rows, accs, m) {
 		return 0, false
@@ -31,19 +31,10 @@ func (c crossLeaf32) fold(f rangeFold32, values *leafRun32, first int, nulls []b
 	} else {
 		// Mask positions within this run. The value run already stops at
 		// its next exception. The predicate can have exceptions elsewhere.
-		var skip [32]byte
-		kept, count = c.selectRows(first, rows, f, nulls, &skip)
+		var match [32]byte
+		kept, count = c.selectRows(first, rows, f, nulls, &match)
 		if f.sum && count != 0 {
-			selected := *values
-			if count != rows {
-				selected = values.selectPresent(skip[:], 0, dst)
-			}
-			all := rangeFold32{sum: true, span: math.MaxUint32}
-			if selected.width == 4 {
-				_, sum = leafRange32(selected.body, all)
-			} else {
-				_, sum = selected.offsetCountSum(all)
-			}
+			sum = values.selectedSum(&match, count)
 		}
 	}
 	m.Charge(int64(rows) * f.charge)
@@ -51,12 +42,67 @@ func (c crossLeaf32) fold(f rangeFold32, values *leafRun32, first int, nulls []b
 	return kept, true
 }
 
+// All lanes are unsigned. A plain word has an implicit base of zero.
+// The largest possible total for 256 slots fits in 40 bits.
+func (r *leafRun32) selectedSum(match *[32]byte, count int) int64 {
+	base := int64(r.base) - 1<<31
+	if r.width == 0 {
+		return int64(count) * base
+	}
+	// At most one rejection per eight slots on average. The unfiltered
+	// reduction plus a sparse correction avoids scanning every set bit.
+	if (r.n-count)*8 <= r.n {
+		all := rangeFold32{sum: true, span: math.MaxUint32}
+		var sum int64
+		if r.width == 4 {
+			_, sum = leafRange32(r.body, all)
+		} else {
+			_, sum = r.offsetCountSum(all)
+		}
+		if count != r.n {
+			var excluded [32]byte
+			for j := 0; j < r.n; j += 64 {
+				window := uint64(math.MaxUint64) << (64 - min(64, r.n-j))
+				b := binary.BigEndian.Uint64(match[j/8:])
+				binary.BigEndian.PutUint64(excluded[j/8:], window&^b)
+			}
+			sum -= scalarSelectedTotal(r, &excluded, 0) + int64(r.n-count)*base
+		}
+		return sum
+	}
+	return leafSelectedTotal(r, match, count) + int64(count)*base
+}
+
+// Sum only selected slots at or after first. Taking the lowest set bit
+// first visits each word backwards. canFold has checked every prefix.
+func scalarSelectedTotal(r *leafRun32, match *[32]byte, first int) int64 {
+	var total int64
+	for j := first &^ 63; j < r.n; j += 64 {
+		b := binary.BigEndian.Uint64(match[j/8:])
+		if j < first {
+			b &= math.MaxUint64 >> (first - j)
+		}
+		for ; b != 0; b &= b - 1 {
+			i := j + 63 - bits.TrailingZeros64(b)
+			switch r.width {
+			case 1:
+				total += int64(r.body[i])
+			case 2:
+				total += int64(binary.BigEndian.Uint16(r.body[2*i:]))
+			case 4:
+				total += int64(binary.BigEndian.Uint32(r.body[4*i:]))
+			}
+		}
+	}
+	return total
+}
+
 // Return the counts before and after excluding NULL aggregate inputs.
-// Mark both rejected rows and NULL aggregate inputs in skip.
-func (c crossLeaf32) selectRows(first, rows int, f rangeFold32, nulls []byte, skip *[32]byte) (kept, count int) {
+// In the zeroed bitmap set only the bits for present matching values.
+func (c crossLeaf32) selectRows(first, rows int, f rangeFold32, nulls []byte, match *[32]byte) (kept, count int) {
 	r := c.filter
 	if r.isFOR {
-		return r.selectOffsets(first, rows, f, nulls, skip)
+		return r.selectOffsets(first, rows, f, nulls, match)
 	}
 	for j := 0; j < rows; j++ {
 		i := first + j
@@ -67,20 +113,18 @@ func (c crossLeaf32) selectRows(first, rows int, f rangeFold32, nulls []byte, sk
 				kept++
 				if nulls == nil || nulls[i/8]&bit == 0 {
 					count++
-					continue
+					match[j/8] |= 0x80 >> (j % 8)
 				}
 			}
 		}
-		skip[j/8] |= 0x80 >> (j % 8)
 	}
 	return kept, count
 }
 
-// Use skip as a temporary match bitmap. The predicate's exceptions need
-// not coincide with those of the aggregate column.
-func (r *paxRegion) selectOffsets(first, rows int, f rangeFold32, nulls []byte, skip *[32]byte) (kept, count int) {
+// The predicate's exceptions need not coincide with the aggregate column's.
+func (r *paxRegion) selectOffsets(first, rows int, f rangeFold32, nulls []byte, match *[32]byte) (kept, count int) {
 	w := r.forBW
-	match := skip[:(rows+7)/8]
+	dst := match[:(rows+7)/8]
 	// Intersect the circular uint32 interval with [0, limit]. If the
 	// start is above the limit, only a wrapped low end can match.
 	limit := uint32(1)<<(8*w) - 1
@@ -92,11 +136,11 @@ func (r *paxRegion) selectOffsets(first, rows int, f rangeFold32, nulls []byte, 
 		}
 		span := (min(hi, limit) - lo) & limit
 		if span == limit { // Includes matching constant runs.
-			for i := range match {
-				match[i] = 0xff
+			for i := range dst {
+				dst[i] = 0xff
 			}
 		} else {
-			leafOffsetMatches(r.forOff[first*w:(first+rows)*w], w, lo, span, match)
+			leafOffsetMatches(r.forOff[first*w:(first+rows)*w], w, lo, span, dst)
 		}
 	}
 	for k := 0; k < len(r.pfRows)/2; k++ {
@@ -114,14 +158,14 @@ func (r *paxRegion) selectOffsets(first, rows int, f rangeFold32, nulls []byte, 
 	// The scratch bitmap holds four full words, even for a partial run.
 	for j := 0; j < rows; j += 64 {
 		window := uint64(math.MaxUint64) << (64 - min(64, rows-j))
-		b := binary.BigEndian.Uint64(skip[j/8:]) & window
+		b := binary.BigEndian.Uint64(match[j/8:]) & window
 		b &^= leafBitmapWord(r.bitmap, first+j)
 		kept += bits.OnesCount64(b)
 		if nulls != nil {
 			b &^= leafBitmapWord(nulls, first+j)
 		}
 		count += bits.OnesCount64(b)
-		binary.BigEndian.PutUint64(skip[j/8:], window&^b)
+		binary.BigEndian.PutUint64(match[j/8:], b)
 	}
 	return kept, count
 }

@@ -2498,6 +2498,41 @@ setup_sql = [
   "INSERT INTO paired SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g * 7919 % 60001 - 30000 END, CASE WHEN g % 3 = 0 THEN NULL ELSE g % 97 END FROM generate_series(1, 100000) AS g"
 ]
 
+# Complementary filters select about 1% and 99% of the same one-byte values.
+[[bench]]
+name = "full_scan_cross_sparse"
+description = "Sum one-byte offsets with about one match per 100 rows"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(v) FROM paired WHERE k < 2"
+warmup = 5
+iterations = 50
+seed = 4486
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS paired",
+  "CREATE TABLE paired (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO paired SELECT g, g * 73 % 199, g * 179 % 251 - 125 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_cross_dense"
+description = "Sum one-byte offsets with about 99 matches per 100 rows"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(v) FROM paired WHERE k >= 2"
+warmup = 5
+iterations = 50
+seed = 4487
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS paired",
+  "CREATE TABLE paired (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO paired SELECT g, g * 73 % 199, g * 179 % 251 - 125 FROM generate_series(1, 100000) AS g"
+]
+
 # Grouped aggregates over the 1M-row table (benchmarks.md §11). The low-cardinality lane folds every
 # row into 100 groups (an expression key, amount / 1000) and returns all of them; the high-cardinality
 # lane builds ~100k customer groups and a HAVING keeps the ~0.3% busiest, so its cost is the grouping,

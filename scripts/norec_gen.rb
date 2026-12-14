@@ -6819,12 +6819,15 @@ def gen_leaf_cross(seed)
   # Vary widths independently. Include matching rows with no aggregate
   # value, and place exceptions in different rows of the narrow regions.
   wide = 900_000_000
-  rows = [[wide, wide], [120, 30_000], [30_000, 0], [0, wide]].flat_map do |key, val|
+  regions = [[wide, wide, false], [120, 30_000, true], [30_000, 0, true], [0, wide, true], [100, 120, false]]
+  rows = regions.flat_map do |key, val, nullable|
     run = Array.new(1800) do
       k = rng.rand(-key..key)
       v = rng.rand(-val..val)
-      k = nil if key != wide && rng.rand(7).zero?
-      v = nil if key != wide && rng.rand(4).zero?
+      if nullable
+        k = nil if rng.rand(7).zero?
+        v = nil if rng.rand(4).zero?
+      end
       [k, v]
     end
     run[255, 3] = [[2_000_000_000, nil], [1, -2_000_000_000], [nil, 1_000_000_000]] unless key == wide
@@ -6849,6 +6852,14 @@ def gen_leaf_cross(seed)
   expected = [matches.length.to_s, matches.map(&:last).compact.length.to_s]
   q(out, "II", "SELECT count(*), count(v) FROM t WHERE k >= #{bound}", expected)
   q(out, "II", "SELECT count(CASE WHEN k >= #{bound} THEN 1 ELSE NULL END), count(CASE WHEN k >= #{bound} THEN v ELSE NULL END) FROM t", expected)
+  # Complementary sparse and dense selections over one-byte offsets.
+  # CASE also checks that a rejected row cannot contribute to SUM.
+  { "<" => :<, ">=" => :>= }.each do |sql, op|
+    values = rows.filter_map { |k, v| v if k && k.public_send(op, -98) }
+    expected = [values.empty? ? "NULL" : values.sum.to_s]
+    q(out, "I", "SELECT sum(v) FROM t WHERE k #{sql} -98", expected)
+    q(out, "I", "SELECT sum(CASE WHEN k #{sql} -98 THEN v ELSE NULL END) FROM t", expected)
+  end
   out.join("\n") + "\n"
 end
 

@@ -122,3 +122,49 @@ func TestLeafCrossOffsetBitmap(t *testing.T) {
 		}
 	}
 }
+
+// Leave arbitrary data in unselected slots. Neither those bytes nor any
+// bytes beyond the slice may affect the result. Check every bitmap byte
+// in every lane, including sparse and dense tails on unaligned input.
+func TestLeafCrossSelectedSum(t *testing.T) {
+	rng := rand.New(rand.NewSource(204))
+	for _, w := range []int{0, 1, 2, 4} {
+		body := make([]byte, 1+256*w)[1:]
+		rng.Read(body)
+		base := uint32(math.MaxUint32) - (uint32(1)<<(8*w) - 1)
+		var values [256]int64
+		for i := range values {
+			slot := body[i*w : (i+1)*w]
+			if i%17 == 0 {
+				clear(slot)
+			} else if i%19 == 0 {
+				putBEUint(slot, math.MaxUint32)
+			}
+			values[i] = int64(base) + int64(beUint(slot)) - 1<<31
+		}
+		for pattern := range 258 {
+			var match [32]byte
+			count := 0
+			var want int64
+			for i, x := range values {
+				selected := byte(pattern+37*(i/8))&(0x80>>(i%8)) != 0
+				switch pattern {
+				case 256:
+					selected = i%61 == 0
+				case 257:
+					selected = i%61 != 0
+				}
+				if selected {
+					match[i/8] |= 0x80 >> (i % 8)
+					want += x
+					count++
+				}
+				n := i + 1
+				run := leafRun32{n: n, width: w, base: base, body: body[: w*n : w*n]}
+				if got := run.selectedSum(&match, count); got != want {
+					t.Fatalf("width %d, n %d, bitmap %x: got %d, want %d", w, n, match, got, want)
+				}
+			}
+		}
+	}
+}

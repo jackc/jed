@@ -25,3 +25,7 @@ func leafCrossSum32(filter, values []byte, f rangeFold32) (int, int64) {
 func leafOffsetMatches(body []byte, w int, lo, span uint32, match []byte) {
 	scalarOffsetMatches(body, w, lo, span, match)
 }
+
+func leafSelectedTotal(r *leafRun32, match *[32]byte, count int) int64 {
+	return scalarSelectedTotal(r, match, 0)
+}

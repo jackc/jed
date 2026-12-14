@@ -2,7 +2,10 @@
 
 package jed
 
-import "simd"
+import (
+	"encoding/binary"
+	"simd"
+)
 
 // The comparison mask selects the corresponding lanes of the value column.
 func leafCrossSum32(filter, values []byte, f rangeFold32) (int, int64) {
@@ -81,4 +84,60 @@ func leafOffsetMatches(body []byte, w int, lo, span uint32, match []byte) {
 	}
 	finishLeafVector()
 	scalarOffsetMatches(body, w, lo, span, match)
+}
+
+// Each uint32 lane holds one plain value, two halfwords or four bytes.
+// Broadcast the next bitmap bits and test the bit for each lane's low
+// slot. Moving to the next higher slot moves one bit left in the bitmap.
+func leafSelectedTotal(r *leafRun32, match *[32]byte, count int) int64 {
+	var sums simd.Uint32s
+	var wide simd.Uint64s
+	var lanes [16]uint32
+	var totals [8]uint64
+	n := sums.Len()
+	per := 4 / r.width
+	step := n * per
+	if simd.Emulated() || n > len(lanes) || 32%step != 0 || r.n < 2*step || count*8 <= r.n {
+		return scalarSelectedTotal(r, match, 0)
+	}
+	for i := range n {
+		lanes[i] = 1 << (32 - (i+1)*per)
+	}
+	last := simd.LoadUint32s(lanes[:])
+	mask := simd.BroadcastUint32s(1<<(8*r.width) - 1)
+	i := 0
+	for ; i+step <= r.n; i += step {
+		word := binary.BigEndian.Uint32(match[i/32*4:]) << (i % 32)
+		selected := simd.BroadcastUint32s(word)
+		x := loadLeaf32(r.body[i*r.width:])
+		if r.width == 4 {
+			wide = addLeaf32(wide, x.Masked(selected.And(last).Equal(last)))
+			continue
+		}
+		// At most 256 uint16 offsets contribute, so uint32 sums suffice.
+		bit := last
+		for j := 0; j < per; j++ {
+			sums = sums.Add(x.And(mask).Masked(selected.And(bit).Equal(bit)))
+			bit = bit.ShiftAllLeft(1)
+			if r.width == 1 {
+				x = x.ShiftAllRight(8)
+			} else {
+				x = x.ShiftAllRight(16)
+			}
+		}
+	}
+	var total int64
+	if r.width == 4 {
+		wide.Store(totals[:])
+		for _, x := range totals[:n/2] {
+			total += int64(x)
+		}
+	} else {
+		sums.Store(lanes[:])
+		for _, x := range lanes[:n] {
+			total += int64(x)
+		}
+	}
+	finishLeafVector()
+	return total + scalarSelectedTotal(r, match, i)
 }
