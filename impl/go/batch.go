@@ -670,7 +670,6 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				col, predicate, selection, countSum = compileRangeFold32(plan, store.colTypes, env)
 			}
 			if extrema || countSum {
-				var present [256 * 4]byte
 				needValues := extrema || selection.sum || selection.filtered && predicate < 0
 				leaf = func(n *pnode, first, last int) (int, error) {
 					var region *paxRegion
@@ -722,13 +721,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 								a.count += int64(kept)
 							}
 						case extrema:
-							if nulls != nil {
-								run = run.selectPresent(nulls, i, &present)
-							}
-							if run.n == 0 {
-								break
-							}
-							if err := foldMinMax32(&run, &store.colTypes[col], accs, meter); err != nil {
+							if err := foldMinMax32(&run, nulls, i, &store.colTypes[col], accs, meter); err != nil {
 								return i - first, err
 							}
 						default:

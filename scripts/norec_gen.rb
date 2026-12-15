@@ -6787,7 +6787,7 @@ end
 def gen_leaf_nullable(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
-           query.aggregates types.i32 expr.arithmetic query.comparison_order]
+           query.aggregates types.i32 expr.arithmetic query.comparison_order query.is_null]
   out = header(seed, req, "nullable integer folds")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)")
   # Mix plain, compressed, constant and all-NULL stretches in a single scan.
@@ -6807,6 +6807,8 @@ def gen_leaf_nullable(seed)
       [values.length.to_s, present.length.to_s, present.sum.to_s])
     q(out, "II", "SELECT count(*), sum(v) FROM t WHERE #{arg} >= 0", [matches.length.to_s, matches.sum.to_s])
   end
+  # Removing NULL rows explicitly must preserve the unfiltered extrema.
+  q(out, "II", "SELECT min(v), max(v) FROM t WHERE v IS NOT NULL", present.minmax.map(&:to_s))
   # A full-width comparison keeps every present int32, so its row count
   # equals the unfiltered column count. Both sums skip the same NULLs.
   expected = [present.length.to_s, present.sum.to_s]

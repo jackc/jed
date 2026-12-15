@@ -2481,6 +2481,74 @@ setup_sql = [
   "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 505 THEN NULL ELSE g * 73 % 251 - 125 END FROM generate_series(1, 100000) AS g"
 ]
 
+[[bench]]
+name = "full_scan_nullable_minmax_sparse"
+description = "Extrema, plain int32, 1% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(v), max(v) FROM nullable_orders"
+warmup = 5
+iterations = 75
+seed = 4471
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 10 THEN NULL ELSE (g * 73 % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_nullable_minmax_mixed"
+description = "Extrema, plain int32, 50% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(v), max(v) FROM nullable_orders"
+warmup = 5
+iterations = 75
+seed = 4472
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 505 THEN NULL ELSE (g * 73 % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_nullable_minmax_few"
+description = "Extrema, plain int32, 90% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(v), max(v) FROM nullable_orders"
+warmup = 5
+iterations = 75
+seed = 4473
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 908 THEN NULL ELSE (g * 73 % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_nullable_minmax_u16"
+description = "Extrema, two-byte offsets, 50% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(v), max(v) FROM nullable_orders"
+warmup = 5
+iterations = 75
+seed = 4474
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 505 THEN NULL ELSE g * 179 % 60001 - 30000 END FROM generate_series(1, 100000) AS g"
+]
+
 # Cross-column aggregates. Choose a wide customer range for a full scan
 # even with the customer_id index. The second query filters on amount.
 [[bench]]

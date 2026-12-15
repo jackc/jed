@@ -459,14 +459,21 @@ decline regions whose base plus offset could exceed the column width.
 
 **Go experiment — nullable integer columns.** For each run in a nullable
 region, use the MSB-first null bitmap to select present slots in scan order.
-Keep offsets at their stored width. At most 256 slots (1 KiB) of scratch
-space suffice. Counting a column without a predicate needs only the bitmap,
+Keep offsets at their stored width. One 32-byte bitmap covers a run of
+up to 256 slots. Counting a column without a predicate needs only the bitmap,
 as does counting repetitions of a constant. Runs with no present values
 leave SUM and extrema unchanged. Without a predicate, every row contributes
 to `COUNT(*)` and each aggregate's cost. With a comparison, every row pays
 for the comparison, but only matching present rows reach the aggregates.
 Even a comparison covering the entire int32 range rejects NULLs. Keep the
 original row positions for cancellation, exception handling and fallback.
+
+For MIN and MAX, visit the set bits of a sparse selection. With isolated
+NULLs the scalar path reduces the contiguous spans between them. The SIMD
+path can mask lanes directly. A missing lane contributes the largest unsigned
+word to MIN and zero to MAX. Check for an empty selection separately, since
+both endpoints are valid stored words. Restore the base only after reducing
+offsets. A constant run needs only a check for at least one present value.
 
 For single-column COUNT and SUM, read the present positions from the
 NULL bitmap in run-relative words. Count the set bits and reuse the

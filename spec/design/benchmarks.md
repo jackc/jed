@@ -230,6 +230,37 @@ The seven cross-column controls moved by −2.3% to +4.0% except for
 within 3.5% of each other on nullable `count` and `sum_few`, which both
 use scalar code at these densities.
 
+**Nullable MIN/MAX (2026-12-15).** Each build is compared with its
+counterpart at `6cf0caddc`, which copied present values into a 1 KiB
+buffer. Same machine, toolchain and CPU pinning as above. Times are
+microseconds per query over 100,000 rows, excluding setup. For each
+`full_scan_nullable_` query we took the median of five means, reversing
+the build order on alternate runs. All checksums matched.
+
+| Query suffix | Approx. NULLs | Scalar before | Scalar after | AVX2 before | AVX2 after |
+|---|---:|---:|---:|---:|---:|
+| `minmax_sparse` | 1% | 90.5 | 83.9 | 45.7 | 44.8 |
+| `minmax_mixed` | 50% | 132.5 | 76.4 | 112.1 | 49.1 |
+| `minmax_few` | 90% | 66.3 | 33.7 | 65.2 | 34.6 |
+| `minmax_u16` | 50% | 127.2 | 75.0 | 107.4 | 44.0 |
+| `offset_minmax` | 50% | 107.0 | 60.5 | 90.2 | 36.5 |
+
+The first three queries use plain words. With isolated NULLs, scanning
+contiguous spans in the scalar build and skipping masks on full vectors
+in the SIMD build avoided a slowdown. With 90% NULLs both builds visit
+the set bits. The last two queries use two-byte and one-byte offsets
+respectively. Direct masking more than halved AVX2 time on all three
+queries with 50% NULLs.
+
+Across both builds, the three non-NULL extrema controls and nine nullable
+COUNT/SUM controls moved by −2.3% to +3.6% except for scalar `count`
+(+5.8%). In 11 isolated alternating runs its median change was +0.6%.
+
+All 31 checksums matched between the current builds in `bench:go-leaves`.
+That run timed `offset_minmax` at 76.2 µs on AVX2 and 60.3 µs on scalar.
+In 11 isolated alternating runs of the same binaries, AVX2 was faster
+every time, with medians of 36.8 µs on AVX2 and 60.7 µs on scalar.
+
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with
 2,000 distinct integer keys and an empty recovery manifest. Each iteration starts
