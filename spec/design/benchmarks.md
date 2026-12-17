@@ -488,6 +488,38 @@ dispatch and software emulation. In that separate run, default
 dispatch was 1.7× to 5.4× faster on the five dense queries. The
 unrelated `full_scan_logic_empty` took 5.4% longer with default dispatch.
 
+**SIMD hash grouping on int32 keys (2026-12-17).** The `full_scan_group_`
+queries compare the direct index at `77af0d125` with promotion to a
+hash index on the first collision. Times are median microseconds per
+query on 100,000 rows across five runs per binary, reversing the order
+on alternate runs and excluding setup. All queries order by key.
+Go 1.28rc1, Linux amd64, Core Ultra 9 285K, CPU 0, `CGO_ENABLED=0`.
+All 16 before-and-after checksums matched.
+
+| Query suffix | Groups | Before | After | Speedup |
+|---|---:|---:|---:|---:|
+| `sparse` | 64 | 7,732 | 638 | 12.1× |
+| `hash_late` | 512 | 5,145 | 816 | 6.3× |
+| `hash_filtered` | 1,025 | 15,436 | 1,803 | 8.6× |
+| `hash_count` | 8,192 | 7,227 | 3,626 | 2.0× |
+| `hash_many` | 16,384 | 40,577 | 13,948 | 2.9× |
+
+`sparse` maps all keys to one direct slot. `hash_late` introduces
+collisions halfway through the scan. `hash_filtered` combines sparse
+keys, a NULL group and a compound filter over two value columns.
+`hash_count` counts rows by consecutive key. The remaining queries
+include both counts, SUM, MIN and MAX. The gains include keeping
+compact states and fused aggregation after promotion. In a separate
+`mise run bench:go-leaves` run, default dispatch was 1.15× to 6.3×
+faster than software emulation on these queries. All 72 checksums matched.
+
+Among the eleven small and dense controls, `dense_count` took 30.5%
+less time with direct counting of fully selected blocks. The largest
+slowdown was `nullable`, from 317 to 393 µs (24.1%). Across eleven
+isolated alternating runs its medians were 317 and 319 µs (0.7%).
+The other ten controls had no slowdown above 2.0% in the five-run
+comparison.
+
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with
 2,000 distinct integer keys and an empty recovery manifest. Each iteration starts

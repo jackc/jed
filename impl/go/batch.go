@@ -661,7 +661,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			return nil
 		}
-		// The dense index replaces both the map and per-spec accumulators
+		// The packed index replaces both the map and per-spec accumulators
 		// for new groups until the first record callback needs them.
 		registerGroup := func(gi int) {
 			g := &groups[gi]
@@ -690,7 +690,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				}
 				leaf = func(n *pnode, first, last int) (int, error) {
 					p := groupedFold
-					if p == nil || len(groups) > denseKeySlots32+1 || n.packed == nil || !p.eligible(n.packed.dirs.regions) {
+					if p == nil || n.packed == nil || !p.eligible(n.packed.dirs.regions) {
 						return 0, nil
 					}
 					l := n.packed.dirs
@@ -1837,7 +1837,7 @@ func (s *laneGroupSpill) put(key Value, state storedRow) error {
 // laneGroup is one group of the columnar lane's in-memory table.
 type laneGroup struct {
 	key  Value
-	accs []*acc // nil while the dense integer index owns all of this group's state
+	accs []*acc // nil while the packed integer index owns all of this group's state
 }
 
 // laneGroupHandover moves the lane's in-memory groups (in creation order) into the spill structures —

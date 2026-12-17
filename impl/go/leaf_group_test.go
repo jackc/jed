@@ -148,13 +148,18 @@ func TestLeafGroupBudgets(t *testing.T) {
 }
 
 // Promote after several batches, then introduce the last key after the
-// dense table already holds contributions. Rejecting just that entry must
+// index already holds contributions. Rejecting just that entry must
 // preserve every preceding group through the hand-over.
 func TestLeafGroupDenseBudgets(t *testing.T) {
 	t.Parallel()
+	t.Run("direct", func(t *testing.T) { checkIndexedGroupBudgets(t, "g%64-32") })
+	t.Run("hash", func(t *testing.T) { checkIndexedGroupBudgets(t, "(g%64-32)*4096") })
+}
+
+func checkIndexedGroupBudgets(t *testing.T, key string) {
 	s := laneSession(t, "dense.jed", []string{
 		"CREATE TABLE r (id i32 PRIMARY KEY, k i32, v i32, w i32)",
-		"INSERT INTO r SELECT g, CASE WHEN g%11 = 0 THEN NULL WHEN g <= 600 THEN g%4 WHEN g > 1800 THEN 100 ELSE g%64-32 END, CASE WHEN g%3 = 0 OR g%64 = 1 THEN NULL ELSE g-1000 END, (g-1000)*1000000 FROM generate_series(1,2001) AS g",
+		"INSERT INTO r SELECT g, CASE WHEN g%11 = 0 THEN NULL WHEN g <= 600 THEN 0 WHEN g > 1800 THEN 100 ELSE " + key + " END, CASE WHEN g%3 = 0 OR g%64 = 1 THEN NULL ELSE g-1000 END, (g-1000)*1000000 FROM generate_series(1,2001) AS g",
 	})
 	sql := "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM r GROUP BY k ORDER BY k"
 	specs := []aggSpec{{plan: planCountStar}, {plan: planCount}, {plan: planSumInt}, {plan: planMin}, {plan: planMax}}
@@ -194,7 +199,7 @@ func TestLeafGroupDenseOrdinals(t *testing.T) {
 			t.Fatalf("dense batch at %d", start)
 		}
 		for i, key := range p.dense.pending {
-			if key.num != int64(start+i-denseKeySlots32/2) || int(p.dense.ids[i]) != len(groups) {
+			if key.num != int64(start+i-denseKeySlots32/2) || p.dense.ids[i] != len(groups) {
 				t.Fatalf("wrong key or ordinal at %d", start+i)
 			}
 			groups = append(groups, laneGroup{key: key})
@@ -204,16 +209,18 @@ func TestLeafGroupDenseOrdinals(t *testing.T) {
 		}
 	}
 	r.bitmap[0] = 0x80
-	if !p.prepare(l, 0, 256, groups, nil, 0, m) || p.added != 0 || p.dense.ids[0] != 0 {
+	if !p.prepare(l, 0, 256, groups, nil, 0, m) || p.added != 0 || p.dense.ids[0] != 0 || p.dense.hash != nil {
 		t.Fatal("NULL did not reuse its ordinal")
 	}
 	if err := p.accumulate(l, 0, 256, groups, m); err != nil {
 		t.Fatal(err)
 	}
 	l.regions[0].forBase = base + denseKeySlots32
-	if p.prepare(l, 0, 256, groups, nil, 0, m) {
-		t.Fatal("colliding key admitted to dense table")
+	if !p.prepare(l, 0, 256, groups, nil, 0, m) || p.added != 255 || p.dense.hash == nil {
+		t.Fatal("expected promotion after filling every direct slot")
 	}
+	// Simulate a rejected reservation. No provisional group can have
+	// changed the counts or become visible to the record callback.
 	if err := p.materializeDense(groups, func(i int) { groups[i].accs = []*acc{{plan: planCountStar}} }, m); err != nil {
 		t.Fatal(err)
 	}
@@ -225,5 +232,86 @@ func TestLeafGroupDenseOrdinals(t *testing.T) {
 		if got := g.accs[0].count; got != want {
 			t.Fatalf("group %d count %d want %d", i, got, want)
 		}
+	}
+}
+
+// Use more groups than the SIMD index has lanes. The first word is
+// MinInt32 (encoded zero), the last is MaxInt32, and the second pass
+// must find every key, including the overflow map and a late NULL.
+func TestLeafGroupHashOrdinals(t *testing.T) {
+	const size = maxGroupHashSlots32 + 256
+	m := newMeter()
+	r := paxRegion{width: 4, bitmap: make([]byte, 32), body: make([]byte, 1024)}
+	l := &paxLeaf{regions: []paxRegion{r}}
+	p := groupFold32{types: []colType{{Scalar: scalarInt32}}, specs: []aggSpec{{plan: planCountStar}}}
+	groups := make([]laneGroup, 0, size)
+	for pass := 0; pass < 2; pass++ {
+		for start := 0; start < size; start += 256 {
+			clear(r.bitmap)
+			for j := range 256 {
+				i := start + j
+				if pass == 1 {
+					i = size - 1 - i
+				}
+				// Repeated low bits force a collision partway through the
+				// first batch, before any of its ordinals are committed.
+				word := uint32(i%31) + uint32(i/31)*4096
+				if i == size-2 {
+					r.bitmap[j/8] |= 0x80 >> (j % 8)
+				}
+				if i == size-1 {
+					word = math.MaxUint32
+				}
+				binary.BigEndian.PutUint32(r.body[4*j:], word)
+			}
+			if !p.prepare(l, 0, 256, groups, nil, -1, m) || p.dense == nil || p.dense.hash == nil || p.added != 256*(1-pass) {
+				t.Fatalf("pass=%d start=%d added=%d", pass, start, p.added)
+			}
+			for j, id := range p.dense.ids {
+				i := start + j
+				if pass == 1 {
+					i = size - 1 - i
+				}
+				if id != i {
+					t.Fatalf("pass=%d ordinal=%d want %d", pass, id, i)
+				}
+			}
+			for _, key := range p.dense.pending[:p.added] {
+				groups = append(groups, laneGroup{key: key})
+			}
+			if err := p.accumulate(l, 0, 256, groups, m); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if h := p.dense.hash; len(h.words) != maxGroupHashSlots32 || len(h.overflow) == 0 {
+		t.Fatal("expected a bounded vector index with overflow")
+	}
+	for i, count := range p.dense.counts {
+		if count != 2 {
+			t.Fatalf("ordinal=%d count=%d", i, count)
+		}
+	}
+}
+
+// A direct alias can already exist among groups from an unpacked leaf.
+// Include a NULL after the alias and mix existing and new keys.
+func TestLeafGroupHashPrefix(t *testing.T) {
+	groups := make([]laneGroup, 20)
+	for i := range groups {
+		groups[i].key = IntValue(int64(i) * 4096)
+	}
+	groups[19].key = NullValue()
+	r := paxRegion{width: 4, bitmap: []byte{0x40}, body: make([]byte, 20)}
+	for i, x := range []int32{4096, 0, -4096, 0, -4096} {
+		binary.BigEndian.PutUint32(r.body[4*i:], uint32(x)^1<<31)
+	}
+	p := groupFold32{types: []colType{{Scalar: scalarInt32}}}
+	l := &paxLeaf{regions: []paxRegion{r}}
+	if !p.prepare(l, 0, 5, groups, nil, 19, newMeter()) || p.added != 1 || p.dense.hash == nil {
+		t.Fatal("failed to import existing groups")
+	}
+	if got := [5]int(p.dense.ids[:5]); got != [5]int{1, 19, 20, 0, 20} {
+		t.Fatalf("unexpected ordinals %v", got)
 	}
 }

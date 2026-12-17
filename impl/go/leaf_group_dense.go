@@ -8,7 +8,7 @@ import (
 
 // Any interval of this many consecutive int32 keys has distinct low bits,
 // regardless of the leaf base. A full-word check guards against aliases
-// outside that interval. The last slot belongs exclusively to NULL.
+// outside that interval. NULL always has a separate ordinal.
 const denseKeySlots32 = 4096
 
 type denseSlot32 struct {
@@ -23,32 +23,40 @@ type denseColumn32 struct {
 	stats  []leafStats32
 }
 
+// Both the direct and hash indexes produce dense, first-seen ordinals.
+// Promotion changes only key lookup. Compact statistics stay in place.
 type denseGroups32 struct {
+	hash      *groupHash32
 	committed bool
 	scratch   []*acc
-	slots     [denseKeySlots32 + 1]denseSlot32
+	null      int
+	slots     [denseKeySlots32]denseSlot32
 	pending   [256]Value
-	ids       [256]uint16
+	ids       [256]int
 	selected  [4]uint64
 	stars     []int
 	counts    []int64
 	columns   []denseColumn32
 }
 
-func (p *groupFold32) startDense(groups []laneGroup) bool {
-	d := new(denseGroups32)
+func (p *groupFold32) startDense(groups []laneGroup) {
+	d := &denseGroups32{null: -1}
 	p.dense = d
-	for i, g := range groups {
-		word := uint32(g.key.num) ^ 1<<31
-		slot := &d.slots[word&(denseKeySlots32-1)]
-		if g.key.IsNull() {
-			slot = &d.slots[denseKeySlots32]
-			word = 0
+	for i := range groups {
+		key := groups[i].key
+		if key.IsNull() {
+			d.null = i
+			continue
 		}
-		if slot.id != 0 {
-			return false
+		if d.hash == nil {
+			word := uint32(key.num) ^ 1<<31
+			slot := &d.slots[word&(denseKeySlots32-1)]
+			if slot.id != 0 {
+				d.hash = newGroupHash32(groups, nil)
+			} else {
+				*slot = denseSlot32{word: word, id: uint16(i + 1)}
+			}
 		}
-		*slot = denseSlot32{word: word, id: uint16(i + 1)}
 	}
 	byColumn := make(map[int]int)
 	for i, spec := range p.specs {
@@ -67,38 +75,72 @@ func (p *groupFold32) startDense(groups []laneGroup) bool {
 		c.specs = append(c.specs, i)
 		c.values = c.values || spec.plan != planCount
 	}
-	return true
 }
 
 // The first batch exceeding the mask limit reuses its WHERE result. Only
 // provisional slots change here. On any decline the caller drains previously
 // committed statistics and retires the index before the first record.
 func (p *groupFold32) prepareDense(l *paxLeaf, first, end int, groups []laneGroup, selected [4]uint64) bool {
-	if p.dense == nil && !p.startDense(groups) {
-		return false
+	if p.dense == nil {
+		p.startDense(groups)
 	}
 	d := p.dense
-	p.added = 0
+	next := len(groups)
 	r := &l.regions[p.key]
 	var keys [256]uint32
 	r.unpack32(first, end, &keys)
 	d.selected = selected
+	// Grow only from committed entries. Overfull buckets can use the
+	// overflow map until the next batch boundary.
+	if h := d.hash; h != nil && len(h.words) < maxGroupHashSlots32 && len(groups) > len(h.words)*3/4 {
+		d.hash = newGroupHash32(groups, nil)
+	}
 	for j := 0; j < end-first; j += 64 {
 		keep := selected[j/64]
 		missing := bits.Reverse64(leafBitmapWord(r.bitmap, first+j))
+		active := bits.Reverse64(keep)
+		// A populated direct index usually resolves the entire word.
+		// Stop at the first miss, which may promote the remaining rows.
+		if d.hash == nil && missing == 0 && active == math.MaxUint64 {
+			i := j
+			for ; i < j+64; i++ {
+				x := keys[i]
+				slot := &d.slots[x&(denseKeySlots32-1)]
+				if slot.id == 0 || slot.word != x {
+					break
+				}
+				d.ids[i] = int(slot.id) - 1
+			}
+			active <<= i - j
+		}
 		// The on-page bitmap is MSB first. Visit its first survivor
 		// first even when the group is new in the middle of a word.
-		for active := bits.Reverse64(keep); active != 0; active &= active - 1 {
+		for ; active != 0; active &= active - 1 {
 			b := bits.TrailingZeros64(active)
 			i := j + b
 			x := keys[i]
-			slot := &d.slots[x&(denseKeySlots32-1)]
 			null := missing>>b&1 != 0
-			if null {
-				slot = &d.slots[denseKeySlots32]
-				x = 0
+			id := next
+			switch {
+			case null:
+				if d.null < 0 {
+					d.null = next
+				}
+				id = d.null
+			case d.hash != nil:
+				id = d.hash.intern(x, next)
+			default:
+				slot := &d.slots[x&(denseKeySlots32-1)]
+				if slot.id == 0 {
+					*slot = denseSlot32{word: x, id: uint16(next + 1)}
+				} else if slot.word == x {
+					id = int(slot.id) - 1
+				} else {
+					d.hash = newGroupHash32(groups, d.pending[:next-len(groups)])
+					id = d.hash.intern(x, next)
+				}
 			}
-			if slot.id == 0 {
+			if id == next {
 				key := NullValue()
 				if !null {
 					var err error
@@ -107,15 +149,13 @@ func (p *groupFold32) prepareDense(l *paxLeaf, first, end int, groups []laneGrou
 						return false
 					}
 				}
-				d.pending[p.added] = key
-				p.added++
-				*slot = denseSlot32{word: x, id: uint16(len(groups) + p.added)}
-			} else if slot.word != x {
-				return false
+				d.pending[next-len(groups)] = key
+				next++
 			}
-			d.ids[i] = slot.id - 1
+			d.ids[i] = id
 		}
 	}
+	p.added = next - len(groups)
 	return true
 }
 
@@ -129,7 +169,14 @@ func (d *denseGroups32) accumulate(regions []paxRegion, first, end, groups int) 
 			d.counts = append(d.counts, 0)
 		}
 		for j := 0; j < n; j += 64 {
-			for keep := d.selected[j/64]; keep != 0; keep &= keep - 1 {
+			keep := d.selected[j/64]
+			if keep == math.MaxUint64 {
+				for _, id := range d.ids[j : j+64] {
+					d.counts[id]++
+				}
+				continue
+			}
+			for ; keep != 0; keep &= keep - 1 {
 				d.counts[d.ids[j+63-bits.TrailingZeros64(keep)]]++
 			}
 		}

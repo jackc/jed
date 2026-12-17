@@ -237,6 +237,7 @@
 #   leaf_cross — a filter selects the same rows for a different aggregate column as its expression form.
 #   leaf_group — grouped packed folds agree with expression keys across widths and cardinalities.
 #   leaf_dense_group — direct integer grouping agrees with expression keys across a late key collision.
+#   leaf_hash_group — sparse and high-cardinality groups agree across hash growth and NULLs.
 #   constant_folding — an expression whose operands are all literals folds to a constant at plan time
 #              (planner.md §3.7); the same expression with every literal bound as a parameter is
 #              evaluated per row. Random arithmetic / CASE / COALESCE / NULL trees compared with a
@@ -439,6 +440,7 @@ DISK_SCENARIOS = {
   "leaf_cross" => [{}],
   "leaf_group" => [{}],
   "leaf_dense_group" => [{}],
+  "leaf_hash_group" => [{}],
   "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }],
   "topk" => [{}],
   "distinct_on_order" => [{}],
@@ -6911,14 +6913,18 @@ def gen_leaf_cross(seed)
 end
 
 def gen_leaf_group(seed)
-  packed_group_queries(seed, dense: false)
+  packed_group_queries(seed, :small)
 end
 
 def gen_leaf_dense_group(seed)
-  packed_group_queries(seed, dense: true)
+  packed_group_queries(seed, :dense)
 end
 
-def packed_group_queries(seed, dense:)
+def gen_leaf_hash_group(seed)
+  packed_group_queries(seed, :hash)
+end
+
+def packed_group_queries(seed, shape)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.group_by query.group_by_expr query.order_by expr.arithmetic
@@ -6928,9 +6934,19 @@ def packed_group_queries(seed, dense:)
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
   # A small domain first, then new keys after several batch boundaries.
   # Vary the number of groups on both sides of the bitmap limit.
-  width = dense ? 1 : [1, 10_000, 100_000_000].sample(random: rng)
-  domain = (dense ? [17, 64, 256, 513, 4096] : [3, 7, 15, 16, 24])[(seed - 1) % 5]
-  rows = Array.new(1800) do |i|
+  variant = (seed - 1) % 5
+  case shape
+  when :small
+    width = [1, 10_000, 100_000_000].sample(random: rng)
+    domain = [3, 7, 15, 16, 24][variant]
+  when :dense
+    width = 1
+    domain = [17, 64, 256, 513, 4096][variant]
+  when :hash
+    width = [4096, 65_536, 4096, 131_072, 1][variant]
+    domain = [31, 257, 513, 1025, 4097][variant]
+  end
+  rows = Array.new(shape == :hash && width == 1 ? 5500 : 1800) do |i|
     k = rng.rand(9).zero? ? nil : (rng.rand(i < 800 ? 3 : domain) - 10) * width
     v = rng.rand(5).zero? ? nil : rng.rand(-120..120)
     w = rng.rand(7).zero? ? nil : rng.rand(-1_500_000_000..1_500_000_000)
@@ -6938,7 +6954,10 @@ def packed_group_queries(seed, dense:)
   end
   rows[255][2] = -2_000_000_000
   rows[256][2] = 2_000_000_000
-  if dense && seed.even?
+  if shape == :hash && width == 1
+    # Fill the direct index, then revisit a subset after promotion.
+    domain.times { |i| rows[i][1] = i - 10 }
+  elsif shape == :dense && seed.even?
     # A late alias must preserve the dense prefix and start its own group.
     rows[0][1] = -10
     rows[-1][1] = -10 + 4096
@@ -8560,6 +8579,7 @@ SCENARIOS = {
   "leaf_cross" => method(:gen_leaf_cross),
   "leaf_group" => method(:gen_leaf_group),
   "leaf_dense_group" => method(:gen_leaf_dense_group),
+  "leaf_hash_group" => method(:gen_leaf_hash_group),
   "constant_folding" => method(:gen_constant_folding),
   "contradiction" => method(:gen_contradiction),
   "conjunct_order" => method(:gen_conjunct_order),

@@ -472,17 +472,28 @@ assign ordinals in row order. Update each selected slot individually
 so repeated ordinals within a vector accumulate every contribution.
 Each value column reuses the ordinals and excludes its own NULLs.
 
+**Go hash grouping on integer keys.** When two distinct keys map to
+the same direct slot, build a hash index in ordinal order from both
+committed groups and provisional keys in the current batch. Retain
+the selection and all assigned ordinals. Compare a bucket of full
+keys with SIMD, checking occupancy independently so every int32 word
+is usable. A full bucket sends additional keys to an overflow map.
+Keep NULL separate. Grow the bucket array only between batches, up to
+65,536 key slots. Further groups still use the compact fold.
+Index layout, vector width and map iteration order have no effect on
+group order, memory charges or the point of spill.
+
 New groups use compact counts, sums and extrema in place of ordinary
 hash entries and accumulators, with the same memory charges. Merge
 these contributions with any earlier group state at finalization or
 before returning to the record callback, which can spill.
 
-Before advancing either grouped fold, check the running sums, comparison
+Before advancing any grouped fold, check the running sums, comparison
 cost and space for all new entries. For int32 inputs the first 2³²
 rows of a scan cannot overflow an int64 sum, even at an intermediate
-prefix. Beyond that bound a dense fold with SUM defers to record evaluation.
-If keys collide in the direct index, or a batch could spill or fail,
-resume the ordinary fold at its first row.
+prefix. Beyond that bound an indexed fold with SUM defers to record
+evaluation. If a batch could spill or fail, resume the ordinary fold
+at its first row.
 This preserves [the hand-over point](memory.md#661-the-bounded-group-table),
 group order, checkpoints and the cost of a failed statement.
 

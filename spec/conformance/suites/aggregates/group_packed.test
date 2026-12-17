@@ -153,7 +153,7 @@ NULL
 -22154000000
 
 # The last key has the same low bits as zero. Retain the dense prefix
-# when resuming ordinary grouping, and keep the two groups distinct.
+# when switching to hash grouping, and keep the two groups distinct.
 statement ok
 UPDATE dense SET k = 4096 WHERE id = 2049
 
@@ -200,3 +200,51 @@ NULL
 -1189
 846
 -13299000000
+
+# Every non-NULL key has the same low twelve bits. Repeat the keys
+# after growing past 4096 groups. The value masks vary independently.
+statement ok
+CREATE TABLE sparse_groups (id i32 PRIMARY KEY, k i32, v i32, w i32)
+
+statement ok
+INSERT INTO sparse_groups SELECT g, CASE WHEN g % 4098 = 0 THEN NULL ELSE (g % 4098 - 2049) * 4096 END, CASE WHEN g % 7 = 0 OR g % 4098 = 1 THEN NULL ELSE g - 5000 END, CASE WHEN g % 5 = 0 THEN NULL ELSE (g - 6100) * 300000 END FROM generate_series(1, 12294) AS g
+
+query IIIIIIIII nosort
+SELECT k, count(*), count(k), count(v), sum(v), min(v), max(v), sum(w), max(w) FROM sparse_groups WHERE w IS NULL OR w < 0 OR v >= 0 GROUP BY k HAVING k IS NULL OR k = -8388608 OR k = 0 OR k = 8388608 ORDER BY k
+----
+-8388608
+2
+2
+0
+NULL
+NULL
+NULL
+-2430000000
+-600300000
+0
+3
+3
+3
+3441
+-2951
+5245
+-1201200000
+14100000
+8388608
+3
+3
+3
+9585
+-903
+7293
+1257000000
+1857900000
+NULL
+3
+0
+3
+9588
+-902
+7294
+1886400000
+1858200000
