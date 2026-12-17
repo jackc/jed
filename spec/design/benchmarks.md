@@ -33,7 +33,9 @@ diff reporter. The `full_scan_offset_`, `full_scan_nullable_` and
 `full_scan_cross_` queries each build a scratch table with 100,000 rows,
 except for `full_scan_cross_sum` and `full_scan_cross_count_sum`. The
 `full_scan_filtered_minmax_` and `full_scan_mixed_` queries use the same
-scratch size except for the suffixes `plain`, `cross` and `all`.
+scratch size except for the suffixes `plain`, `cross` and `all`. The
+`full_scan_multi_` queries use scratch tables for `cross`, `offsets`
+and `counts`.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -351,6 +353,37 @@ The default and emulated runs of `mise run bench:go-leaves` matched all
 took 9.1% longer with default dispatch than with emulation. Comparing
 the previous and new binaries with default dispatch over 11 alternating
 runs gave 29.4 and 29.8 µs respectively.
+
+**Aggregates across multiple columns (2026-12-17).** These
+`full_scan_multi_` queries compare the per-record fold at `01e0a4e37`
+with one packed scan that shares a selection across columns. Times are
+median microseconds per query over five runs per binary, alternating
+the order and excluding setup. We used Go 1.28rc1 on Linux amd64,
+Core Ultra 9 285K, CPU 0, `CGO_ENABLED=0`. Speedups include eliminating
+per-record evaluation. All checksums matched.
+
+| Query suffix | Rows | Before | After | Speedup |
+|---|---:|---:|---:|---:|
+| `all` | 1,000,000 | 98,960 | 1,818 | 54.4× |
+| `plain` | 1,000,000 | 71,646 | 2,494 | 28.7× |
+| `split` | 1,000,000 | 46,393 | 1,405 | 33.0× |
+| `cross` | 100,000 | 7,183 | 163.5 | 43.9× |
+| `offsets` | 100,000 | 10,969 | 160.4 | 68.4× |
+| `counts` | 100,000 | 4,328 | 61.6 | 70.2× |
+
+`all` and `plain` compute COUNT(*), plus COUNT, SUM, MIN and MAX of
+both order amount and customer ID. The latter filters by amount.
+`split` sums amounts and finds the extrema of customer IDs. The three
+scratch queries use independently nullable columns with one-byte offsets,
+two-byte offsets, plain words and a constant. `cross` and `counts` filter
+three columns by a fourth. `offsets` also aggregates the filter column.
+
+Eight of ten single-column controls stayed within 5%. `full_scan_minmax`
+and `full_scan_mixed_narrow` took 6.2% and 14.6% longer respectively.
+In 11 isolated alternating runs the differences were 2.7% (677.3 to
+695.9 µs) and 0.1% (40.31 to 40.35 µs). A separate run of
+`mise run bench:go-leaves` matched all 50 checksums between default
+dispatch and software emulation.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

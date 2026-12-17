@@ -1,0 +1,181 @@
+package jed
+
+import "math"
+
+// Each column owns its accumulators in projection order. COUNT(*) belongs
+// to the scan, since no column's NULL bitmap can determine its result.
+type multiColumn32 struct {
+	index        int
+	ty           *colType
+	accs         []*acc
+	sum, extrema bool
+}
+
+type multiFold32 struct {
+	selection   rangeFold32
+	predicate   int
+	inputs      []multiColumn32
+	stars, accs []*acc
+}
+
+// compileRangeFold32 has checked all operands. Keep the predicate column
+// first if it also feeds aggregates, so it can supply the selection.
+func newMultiFold32(specs []aggSpec, accs []*acc, types []colType, predicate int, f rangeFold32) *multiFold32 {
+	p := &multiFold32{selection: f, predicate: predicate, accs: accs}
+	byColumn := make(map[int]int)
+	for i, a := range accs {
+		if a.plan == planCountStar {
+			p.stars = append(p.stars, a)
+			continue
+		}
+		c := specs[i].operand.index
+		j, ok := byColumn[c]
+		if !ok {
+			j = len(p.inputs)
+			byColumn[c] = j
+			p.inputs = append(p.inputs, multiColumn32{index: c, ty: &types[c]})
+		}
+		col := &p.inputs[j]
+		col.accs = append(col.accs, a)
+		col.sum = col.sum || a.plan == planSumInt
+		col.extrema = col.extrema || a.plan == planMin || a.plan == planMax
+	}
+	if j, ok := byColumn[predicate]; ok {
+		p.inputs[0], p.inputs[j] = p.inputs[j], p.inputs[0]
+	}
+	return p
+}
+
+func (p *multiFold32) eligible(regions []paxRegion) bool {
+	for i := range p.inputs {
+		if !regions[p.inputs[i].index].canFold32() {
+			return false
+		}
+	}
+	return p.predicate < 0 || regions[p.predicate].canFold32()
+}
+
+func (r *paxRegion) run32(first, end int) leafRun32 {
+	if r.isFOR {
+		return r.offsetRun32(first, end)
+	}
+	return leafRun32{body: r.body[first*4 : end*4], width: 4, n: end - first}
+}
+
+// A zero row count asks the record callback to resume at first. Preflight
+// every sum before charging the comparison or touching even the first input.
+func (p *multiFold32) fold(regions []paxRegion, first, end int, m *costMeter) (int, int, error) {
+	f := p.selection
+	if !f.canFold(end-first, p.accs, m) {
+		return 0, 0, nil
+	}
+	inputs := p.inputs
+	var match [32]byte
+	kept := end - first
+	if f.filtered {
+		r := &regions[p.predicate]
+		if col := &inputs[0]; col.index == p.predicate && (col.sum || col.extrema) {
+			// Only the producer's exceptions split the shared selection.
+			run := r.run32(first, end)
+			end = first + run.n
+			f.sum = col.sum
+			stats := run.sharedStats(r.bitmap, first, f, &match)
+			kept = stats.count
+			if err := col.merge(stats, m); err != nil {
+				return 0, 0, err
+			}
+			inputs = inputs[1:]
+		} else {
+			kept, _ = (crossLeaf32{filter: r}).selectRows(first, end-first, f, nil, &match)
+			if col.index == p.predicate {
+				// COUNT(predicate) equals COUNT(*) after a comparison.
+				addCountsAndSum(col.accs, kept, kept, 0)
+				inputs = inputs[1:]
+			}
+		}
+		m.Charge(int64(end-first) * f.charge)
+	}
+	rows := end - first
+	if kept == 0 {
+		return rows, 0, nil
+	}
+	for _, a := range p.stars {
+		a.count += int64(kept)
+	}
+	var selected *[32]byte
+	if kept != rows {
+		selected = &match
+	}
+	for i := range inputs {
+		col := &inputs[i]
+		if err := col.fold(&regions[col.index], first, end, selected, m); err != nil {
+			return 0, 0, err
+		}
+	}
+	return rows, kept, nil
+}
+
+// A constant predicate run either selects every present row or none.
+// For other widths emit the selection while accumulating the same slots.
+func (r *leafRun32) sharedStats(nulls []byte, first int, f rangeFold32, match *[32]byte) leafStats32 {
+	var stats leafStats32
+	var present [32]byte
+	if n := r.presentBitmap(nulls, first, &present); n != 0 {
+		f.start -= r.base
+		if r.width != 0 {
+			stats = leafShared32(r, &present, match, f)
+		} else if -f.start <= f.span {
+			stats.count = n
+			*match = present
+		}
+		stats.restoreBase(r.base, f.sum)
+	}
+	return stats
+}
+
+// Slice the shared selection at this column's exceptions. The next
+// column starts with the original bits, including this column's NULLs.
+func (c *multiColumn32) fold(r *paxRegion, first, end int, selected *[32]byte, m *costMeter) error {
+	for i := first; i < end; {
+		run := leafRun32{n: end - i}
+		if c.sum || c.extrema {
+			run = r.run32(i, end)
+		}
+		var present [32]byte
+		count := run.selectedBitmap(r.bitmap, i, selected, i-first, &present)
+		if count != 0 {
+			stats := leafStats32{count: count}
+			switch {
+			case run.width == 0:
+				stats.restoreBase(run.base, c.sum)
+			case c.sum && c.extrema:
+				var mask *[32]byte
+				if count != run.n {
+					mask = &present
+				}
+				stats = leafMixed32(&run, nil, mask, rangeFold32{span: math.MaxUint32, sum: true})
+				stats.restoreBase(run.base, true)
+			case c.extrema:
+				stats.lo, stats.hi, _ = run.selectedMinMax(&present, count)
+			case c.sum:
+				stats.sum = run.selectedSum(&present, count)
+			}
+			if err := c.merge(stats, m); err != nil {
+				return err
+			}
+		}
+		i += run.n
+	}
+	return nil
+}
+
+func (c *multiColumn32) merge(s leafStats32, m *costMeter) error {
+	if s.count == 0 {
+		return nil
+	}
+	addCountsAndSum(c.accs, s.count, s.count, s.sum)
+	if c.extrema {
+		return mergeExtrema32(c.ty, c.accs, s.lo, s.hi, m)
+	}
+	return nil
+}

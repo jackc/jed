@@ -663,7 +663,30 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		var leaf leafFold
 		if !grouped && !spillable {
 			col, predicate, selection, ok := compileRangeFold32(plan, store.colTypes, env)
-			if ok {
+			if ok && selection.mode == leafMulti {
+				multi := newMultiFold32(plan.aggSpecs, accs, store.colTypes, predicate, selection)
+				leaf = func(n *pnode, first, last int) (int, error) {
+					if n.packed == nil || !multi.eligible(n.packed.dirs.regions) {
+						return 0, nil
+					}
+					for i := first; i < last; {
+						if visited&255 == 0 {
+							if err := checkpoint(); err != nil {
+								return i - first, err
+							}
+						}
+						end := min(last, i+256-(visited&255))
+						rows, kept, err := multi.fold(n.packed.dirs.regions, i, end, meter)
+						if err != nil || rows == 0 {
+							return i - first, err
+						}
+						nsurv += kept
+						visited += rows
+						i += rows
+					}
+					return last - first, nil
+				}
+			} else if ok {
 				needValues := selection.mode != leafCountSum || selection.sum || selection.filtered && predicate < 0
 				leaf = func(n *pnode, first, last int) (int, error) {
 					var region *paxRegion

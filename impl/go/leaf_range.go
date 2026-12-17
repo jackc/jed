@@ -13,6 +13,7 @@ const (
 	leafCountSum leafAgg32 = iota
 	leafExtrema
 	leafMixed
+	leafMulti
 )
 
 // rangeFold32 selects a single interval of sign-flipped int32 words. The
@@ -46,8 +47,16 @@ func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, i
 			count = true
 			continue
 		case planCount, planSumInt, planMin, planMax:
-			if s.operand == nil || s.operand.kind != reColumn || c >= 0 && s.operand.index != c {
+			if s.operand == nil || s.operand.kind != reColumn {
 				return 0, 0, rangeFold32{}, false
+			}
+			if c != s.operand.index {
+				if !leafInt32Type(&types[s.operand.index]) {
+					return 0, 0, rangeFold32{}, false
+				}
+				if c >= 0 {
+					f.mode = leafMulti
+				}
 			}
 			c = s.operand.index
 			count = count || s.plan == planCount
@@ -56,6 +65,9 @@ func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, i
 		default:
 			return 0, 0, rangeFold32{}, false
 		}
+	}
+	if f.mode == leafMulti {
+		return -1, predicate, f, true
 	}
 	if extrema {
 		f.mode = leafExtrema
@@ -67,7 +79,7 @@ func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, i
 	if c < 0 || c == predicate && f.mode != leafExtrema {
 		return predicate, -1, f, true
 	}
-	return c, predicate, f, leafInt32Type(&types[c])
+	return c, predicate, f, true
 }
 
 // Bind the comparison once per execution, since the same plan can run with

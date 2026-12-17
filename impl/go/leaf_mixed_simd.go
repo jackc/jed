@@ -17,7 +17,7 @@ func leafMixed32(r *leafRun32, filter []byte, selected *[32]byte, f rangeFold32)
 	per := 4 / r.width
 	step := per * n
 	if n > len(lanes) || r.n < step || selected != nil && 32%step != 0 {
-		stats.tail(r, filter, selected, f, 0)
+		stats.tail(r, filter, selected, f, 0, nil)
 		return stats
 	}
 	var last simd.Uint32s
@@ -103,7 +103,7 @@ func leafMixed32(r *leafRun32, filter []byte, selected *[32]byte, f rangeFold32)
 		}
 	}
 	if i != r.n {
-		stats.tail(r, filter, selected, f, i)
+		stats.tail(r, filter, selected, f, i, nil)
 	}
 	return stats
 }

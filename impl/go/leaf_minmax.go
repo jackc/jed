@@ -55,6 +55,11 @@ func (c crossLeaf32) foldMinMax(f rangeFold32, run *leafRun32, nulls []byte, fir
 	if !ok {
 		return kept, true, nil
 	}
+	err := mergeExtrema32(ty, accs, lo, hi, m)
+	return kept, err == nil, err
+}
+
+func mergeExtrema32(ty *colType, accs []*acc, lo, hi uint32, m *costMeter) error {
 	// Restore the column type only for the winners. Integer comparisons
 	// charge no size-dependent work.
 	for _, a := range accs {
@@ -67,13 +72,13 @@ func (c crossLeaf32) foldMinMax(f rangeFold32, run *leafRun32, nulls []byte, fir
 		}
 		v, err := forValue(ty, 4, uint64(u))
 		if err != nil {
-			return 0, false, err
+			return err
 		}
 		if err := a.fold(v, m); err != nil {
-			return 0, false, err
+			return err
 		}
 	}
-	return kept, true, nil
+	return nil
 }
 
 func (r *leafRun32) minMax(nulls []byte, first int) (uint32, uint32, bool) {

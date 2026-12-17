@@ -77,6 +77,7 @@ func checkMixedRun(t *testing.T, run *leafRun32, values []int32, nulls []byte, f
 		var lo, hi int32
 		var sum int64
 		var rows, count int
+		var want [32]byte
 		for i := first; i < len(values); i++ {
 			bit := byte(0x80 >> (i % 8))
 			v := values[i]
@@ -101,10 +102,24 @@ func checkMixedRun(t *testing.T, run *leafRun32, values []int32, nulls []byte, f
 			}
 			count++
 			sum += int64(v)
+			j := i - first
+			want[j/8] |= 0x80 >> (j % 8)
 		}
 		kept, s := c.mixedStats(run, nulls, first, f)
 		if kept != rows || s.count != count || s.sum != sum || count != 0 && (int32(s.lo^1<<31) != lo || int32(s.hi^1<<31) != hi) {
 			t.Fatalf("width=%d n=%d nullable=%t cross=%t filter=%+v: kept=%d stats=%+v, want rows=%d count=%d sum=%d min=%d max=%d", run.width, run.n, nulls != nil, c.filter != nil, f, kept, s, rows, count, sum, lo, hi)
+		}
+		if c.filter == nil && f.filtered {
+			// The producer of a shared selection must return the identical
+			// reduction and the exact physical positions for the next column.
+			var got [32]byte
+			bitmap := nulls
+			if nulls == nil {
+				bitmap = make([]byte, (len(values)+7)/8)
+			}
+			if stats := run.sharedStats(bitmap, first, f, &got); got != want || stats != s {
+				t.Fatalf("width=%d n=%d filter=%+v: got %+v/%x, want %+v/%x", run.width, run.n, f, stats, got, s, want)
+			}
 		}
 	}
 }

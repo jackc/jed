@@ -6851,10 +6851,16 @@ def gen_leaf_cross(seed)
     values = matches.map(&:last).compact
     expected = [matches.length.to_s, values.length.to_s, values.empty? ? "NULL" : values.sum.to_s]
     extrema = values.minmax.map { |v| v.nil? ? "NULL" : v.to_s }
+    keys = matches.map(&:first)
+    key_stats = [keys.length, keys.empty? ? nil : keys.sum, *keys.minmax].map { |v| v.nil? ? "NULL" : v.to_s }
     ["k", "(k + 0)"].each do |expr|
       q(out, "III", "SELECT count(*), count(v), sum(v) FROM t WHERE #{expr} #{sql} 0", expected)
       q(out, "IIIII", "SELECT count(*), count(v), sum(v), min(v), max(v) FROM t WHERE #{expr} #{sql} 0",
         expected + extrema)
+      # The predicate also produces values. An expression forces per-row
+      # evaluation of the same comparison and both sets of aggregates.
+      q(out, "IIIIIIIII", "SELECT count(*), count(v), sum(v), min(v), max(v), count(k), sum(k), min(k), max(k) FROM t WHERE #{expr} #{sql} 0",
+        expected + extrema + key_stats)
     end
     # Nulling rejected values must give the same extrema as excluding the rows.
     q(out, "II", "SELECT min(v), max(v) FROM t WHERE k #{sql} 0", extrema)

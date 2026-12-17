@@ -430,6 +430,17 @@ one run bitmap shared by all aggregates. Preserve the WHERE survivor
 count separately for COUNT(*) and aggregate charges. A batch with no
 present matches contributes no sum or extrema, even if rows survived.
 
+**Go aggregates across columns.** Group the accumulators by input
+column for the duration of one ungrouped scan. Validate every region
+and check every running sum before changing any accumulator in a batch.
+Evaluate a shared comparison once. If its column also supplies values,
+produce the selection bitmap while reducing those values. Keep this
+bitmap unchanged while each other column intersects it with its own
+presence bits. Split compressed runs at their own exceptions and align
+each slice of the selection by physical row position. Count and charge
+WHERE survivors once regardless of how many columns have NULLs. The
+working storage depends on the query and the fixed batch size.
+
 **Go integer extrema.**
 The kernel covers ungrouped MIN and/or MAX of one bare int32-class
 column with class order and no stored-value validation. It reads a packed, plain region

@@ -129,3 +129,75 @@ SELECT count(*), count(v), sum(v), min(v), max(v) FROM mixed WHERE k > 100000000
 NULL
 NULL
 NULL
+
+# Three independently nullable operands. The nearly constant third
+# column has an exception at a different position from both other columns.
+statement ok
+CREATE TABLE trios (id i32 PRIMARY KEY, k i32, v i32, w i32)
+
+statement ok
+INSERT INTO trios SELECT id, k, v, CASE WHEN id = 65 THEN 1000000000 WHEN id % 4 = 0 THEN NULL ELSE 42 END FROM mixed
+
+# cost: 2572
+query IIIIIIIII nosort
+SELECT sum(v), count(k), min(w), count(*), max(v), sum(k), count(w), count(v), sum(w) FROM trios
+----
+-999998470
+172
+42
+257
+134
+1000007479
+193
+205
+1000008064
+
+# One selection for two other operands, including the isolated w exception.
+# params: 40
+# cost: 1160
+query IIIIIII nosort
+SELECT count(*), sum(v), min(w), count(v), max(v), count(w), sum(w) FROM trios WHERE $1 <= k
+----
+92
+-999998852
+42
+72
+134
+69
+1000002856
+
+# The predicate is itself an aggregate operand. Its NULLs are rejected
+# before the other two columns independently exclude their NULLs.
+# cost: 2361
+query IIIIIIIII nosort
+SELECT min(k), sum(v), count(w), max(k), sum(k), min(v), count(*), sum(w), count(k) FROM trios WHERE v <> 0
+----
+0
+-999998470
+154
+96
+5957
+-1000000000
+205
+6468
+137
+
+# cost: 522
+query IIIIII nosort
+SELECT count(v), sum(w), min(k), count(*), max(v), sum(k) FROM trios WHERE k = 1000000000
+----
+0
+NULL
+1000000000
+1
+NULL
+1000000000
+
+# cost: 516
+query IIII nosort
+SELECT count(*), min(w), sum(v), count(k) FROM trios WHERE k > 1000000000
+----
+0
+NULL
+NULL
+0

@@ -9,10 +9,19 @@ import (
 // Convert page-relative NULL bits to run-relative presence bits. Clear
 // the last word's unused bits so a bit walk stays within the run.
 func (r *leafRun32) presentBitmap(nulls []byte, first int, match *[32]byte) int {
+	return r.selectedBitmap(nulls, first, nil, 0, match)
+}
+
+// The shared predicate starts at the batch boundary. A column's run
+// may start later if it follows a stored exception.
+func (r *leafRun32) selectedBitmap(nulls []byte, first int, selected *[32]byte, offset int, match *[32]byte) int {
 	count := 0
 	for j := 0; j < r.n; j += 64 {
 		window := uint64(math.MaxUint64) << (64 - min(64, r.n-j))
 		present := window &^ leafBitmapWord(nulls, first+j)
+		if selected != nil {
+			present &= leafBitmapWord(selected[:], offset+j)
+		}
 		count += bits.OnesCount64(present)
 		binary.BigEndian.PutUint64(match[j/8:], present)
 	}

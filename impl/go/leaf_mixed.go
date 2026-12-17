@@ -49,19 +49,23 @@ func (c crossLeaf32) mixedStats(r *leafRun32, nulls []byte, first int, f rangeFo
 	if f.filtered {
 		kept = stats.count
 	}
-	if stats.count != 0 {
-		stats.lo += r.base
-		stats.hi += r.base
-		if f.sum {
-			stats.sum += int64(stats.count) * (int64(r.base) - 1<<31)
+	stats.restoreBase(r.base, f.sum)
+	return kept, stats
+}
+
+func (s *leafStats32) restoreBase(base uint32, sum bool) {
+	if s.count != 0 {
+		s.lo += base
+		s.hi += base
+		if sum {
+			s.sum += int64(s.count) * (int64(base) - 1<<31)
 		}
 	}
-	return kept, stats
 }
 
 // With a separate plain filter both slices contain whole, non-NULL words.
 // Otherwise compare the loaded value itself, after checking the bitmap.
-func (s *leafStats32) tail(r *leafRun32, filter []byte, selected *[32]byte, f rangeFold32, first int) {
+func (s *leafStats32) tail(r *leafRun32, filter []byte, selected *[32]byte, f rangeFold32, first int, emit *[32]byte) {
 	for i := first; i < r.n; i++ {
 		if selected != nil && selected[i/8]&(0x80>>(i%8)) == 0 {
 			continue
@@ -80,6 +84,9 @@ func (s *leafStats32) tail(r *leafRun32, filter []byte, selected *[32]byte, f ra
 			key = binary.BigEndian.Uint32(filter[4*i:])
 		}
 		if key-f.start <= f.span {
+			if emit != nil {
+				emit[i/8] |= 0x80 >> (i % 8)
+			}
 			s.count++
 			if f.sum {
 				s.sum += int64(x)

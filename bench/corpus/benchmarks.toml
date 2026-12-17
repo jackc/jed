@@ -2433,6 +2433,95 @@ setup_sql = [
   "INSERT INTO offset_orders SELECT g, g * 73 % 251 - 125 FROM generate_series(1, 100000) AS g"
 ]
 
+[[bench]]
+name = "full_scan_multi_all"
+description = "All four aggregates on two order columns"
+dataset = "large"
+kind = "query"
+sql = "SELECT count(*), count(amount), sum(amount), min(amount), max(amount), count(customer_id), sum(customer_id), min(customer_id), max(customer_id) FROM orders"
+warmup = 2
+iterations = 9
+seed = 4441
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "full_scan_multi_plain"
+description = "Order amount comparison shared with customer aggregates"
+dataset = "large"
+kind = "query"
+sql = "SELECT count(*), count(customer_id), sum(customer_id), min(customer_id), max(customer_id), count(amount), sum(amount), min(amount), max(amount) FROM orders WHERE amount > $1"
+warmup = 2
+iterations = 9
+seed = 4442
+expect_rows_per_iter = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 99999
+
+[[bench]]
+name = "full_scan_multi_split"
+description = "Extrema and sum on separate order columns"
+dataset = "large"
+kind = "query"
+sql = "SELECT min(customer_id), sum(amount), max(customer_id) FROM orders"
+warmup = 2
+iterations = 9
+seed = 4443
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "full_scan_multi_cross"
+description = "Three nullable values selected by a fourth column"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v), min(w), count(t), max(v), sum(w), max(t), count(w), sum(t) FROM measures WHERE k >= 0"
+warmup = 5
+iterations = 15
+seed = 4444
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS measures",
+  "CREATE TABLE measures (id integer PRIMARY KEY, k integer, v integer, w integer, t integer)",
+  "INSERT INTO measures SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END, CASE WHEN g % 5 = 0 THEN NULL ELSE g * 179 % 60001 - 30000 END, CASE WHEN g % 3 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END, CASE WHEN g % 11 = 0 THEN NULL ELSE 42 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_multi_offsets"
+description = "Aggregate the compressed predicate and two other nullable columns"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v), min(w), count(k), max(v), sum(k), min(k), count(w), sum(w) FROM measures WHERE k <> 0"
+warmup = 5
+iterations = 15
+seed = 4445
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS measures",
+  "CREATE TABLE measures (id integer PRIMARY KEY, k integer, v integer, w integer, t integer)",
+  "INSERT INTO measures SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END, CASE WHEN g % 5 = 0 THEN NULL ELSE g * 179 % 60001 - 30000 END, CASE WHEN g % 3 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END, CASE WHEN g % 11 = 0 THEN NULL ELSE 42 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_multi_counts"
+description = "Three independent nullable counts selected by a fourth column"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), count(t), count(v), count(w) FROM measures WHERE k >= 0"
+warmup = 5
+iterations = 15
+seed = 4446
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS measures",
+  "CREATE TABLE measures (id integer PRIMARY KEY, k integer, v integer, w integer, t integer)",
+  "INSERT INTO measures SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END, CASE WHEN g % 5 = 0 THEN NULL ELSE g * 179 % 60001 - 30000 END, CASE WHEN g % 3 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END, CASE WHEN g % 11 = 0 THEN NULL ELSE 42 END FROM generate_series(1, 100000) AS g"
+]
+
 # Repeated signed ranges fit in one or two bytes relative to the leaf minimum.
 # Keep the same row count and schema for the filtered and unfiltered scans.
 [[bench]]
