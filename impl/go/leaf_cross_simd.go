@@ -29,6 +29,38 @@ func leafCrossSum32(filter, values []byte, f rangeFold32) (int, int64) {
 	return count + tailCount, sum - int64(count)<<31 + tailSum
 }
 
+// Each matching lane contributes one distinct high bit. Adding the bits
+// packs the comparison into the same MSB-first order as the page bitmap.
+func leafPlainMatches(body []byte, f rangeFold32, match *[32]byte) {
+	var lanes [16]uint32
+	var weights simd.Uint32s
+	n := weights.Len()
+	rows := len(body) / 4
+	i := 0
+	if n <= len(lanes) && 32%n == 0 && rows >= n {
+		for j := range n {
+			lanes[j] = 1 << (31 - j)
+		}
+		weights = simd.LoadUint32s(lanes[:])
+		start, span := simd.BroadcastUint32s(f.start), simd.BroadcastUint32s(f.span)
+		for i+n <= rows {
+			var word uint32
+			at := i / 8
+			for j := 0; j < 32 && i+n <= rows; j += n {
+				keep := loadLeaf32(body[4*i:]).Sub(start).LessEqual(span)
+				word |= weights.Masked(keep).ReduceSum() >> j
+				i += n
+			}
+			binary.BigEndian.PutUint32(match[at:], word)
+		}
+	}
+	for ; i < rows; i++ {
+		if binary.BigEndian.Uint32(body[4*i:])-f.start <= f.span {
+			match[i/8] |= 0x80 >> (i % 8)
+		}
+	}
+}
+
 // Pack eight matches per bitmap byte, first row in the high bit. Reshape
 // puts the first lane in the low bits of each word. Multiplication adds
 // the distinct bit weights in the top byte (or top halfword for four

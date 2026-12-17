@@ -61,13 +61,18 @@ func TestLeafCross32Ceilings(t *testing.T) {
 		"SELECT sum(wide) FROM r WHERE k <> 0",
 		"SELECT count(*), sum(k) FROM r WHERE v <= 2147483647",
 		"SELECT sum(v), sum(wide) FROM r WHERE k = 3",
+		"SELECT min(v), max(v) FROM r WHERE k > 50",
+		"SELECT max(wide), min(wide) FROM r WHERE k <> 0",
+		"SELECT min(k) FROM r WHERE wide < 0",
+		"SELECT min(k), max(v) FROM r WHERE wide >= 0",
 	} {
 		laneSweepMaxCost(t, s, sql, 1351)
 	}
 	laneSweepLifetime(t, s, "SELECT count(*), sum(v) FROM r WHERE k >= 40", 2053)
+	laneSweepLifetime(t, s, "SELECT min(v), max(v) FROM r WHERE k >= 40", 2053)
 }
 
-// Compare run-relative bitmaps with the independent plain-column loop.
+// Compare both plain and compressed bitmaps with a row-by-row selection.
 // Vary the start bit and tail length, with exceptions inside and outside
 // the window and with unrelated NULLs in the two columns.
 func TestLeafCrossOffsetBitmap(t *testing.T) {
@@ -110,11 +115,25 @@ func TestLeafCrossOffsetBitmap(t *testing.T) {
 						if !ok {
 							continue
 						}
-						var got, want [32]byte
-						kept, count := (crossLeaf32{filter: &r}).selectRows(first, n, f, missing, &got)
-						rows, present := (crossLeaf32{filter: &plain}).selectRows(first, n, f, missing, &want)
-						if kept != rows || count != present || got != want {
-							t.Fatalf("w=%d base=%d first=%d n=%d filter=%+v: got %d/%d/%x, want %d/%d/%x", w, base, first, n, f, kept, count, got, rows, present, want)
+						var want [32]byte
+						rows, present := 0, 0
+						for j := range n {
+							i := first + j
+							bit := byte(0x80 >> (i % 8))
+							if bitmap[i/8]&bit == 0 && binary.BigEndian.Uint32(plain.body[4*i:])-f.start <= f.span {
+								rows++
+								if missing == nil || missing[i/8]&bit == 0 {
+									present++
+									want[j/8] |= 0x80 >> (j % 8)
+								}
+							}
+						}
+						for _, region := range []*paxRegion{&r, &plain} {
+							var got [32]byte
+							kept, count := (crossLeaf32{filter: region}).selectRows(first, n, f, missing, &got)
+							if kept != rows || count != present || got != want {
+								t.Fatalf("compressed=%t w=%d base=%d first=%d n=%d filter=%+v: got %d/%d/%x, want %d/%d/%x", region.isFOR, w, base, first, n, f, kept, count, got, rows, present, want)
+							}
 						}
 					}
 				}

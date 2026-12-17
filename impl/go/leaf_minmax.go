@@ -6,27 +6,6 @@ import (
 	"math/bits"
 )
 
-// minMaxColumn runs after vectorizedAggEligible and the operand bounds checks.
-// Only one column with class order may feed the whole fold. In particular a
-// stored-value validator must see every input, even one between the extrema.
-func minMaxColumn(plan *selectPlan, types []colType) (int, bool) {
-	if plan.filter != nil {
-		return 0, false
-	}
-	col := -1
-	for i := range plan.aggSpecs {
-		s := &plan.aggSpecs[i]
-		if (s.plan != planMin && s.plan != planMax) || s.operand == nil || s.operand.kind != reColumn {
-			return 0, false
-		}
-		if col >= 0 && s.operand.index != col {
-			return 0, false
-		}
-		col = s.operand.index
-	}
-	return col, col >= 0 && leafInt32Type(&types[col])
-}
-
 // A direct int32 fold may skip decoding only when the class defines the
 // comparison and the codec has no per-value validation.
 func leafInt32Type(t *colType) bool {
@@ -41,14 +20,32 @@ func leafInt32Type(t *colType) bool {
 	return h == nil || h.comparable() && !h.customKey() && h.storedValid == nil
 }
 
-// foldMinMax32 reads the same sign-flipped unsigned words as the base-plus-
-// offsets codec. Restore the type only for the winners. Integer comparisons
-// charge no size-dependent work, and aggColumnar charges every input row.
-func foldMinMax32(run *leafRun32, nulls []byte, first int, ty *colType, accs []*acc, m *costMeter) error {
-	lo, hi, ok := run.minMax(nulls, first)
-	if !ok {
-		return nil
+// Keep the number of rows passing WHERE separate from the number of
+// non-NULL values. Only the former determines the aggregate charges.
+func (c crossLeaf32) foldMinMax(f rangeFold32, run *leafRun32, nulls []byte, first int, ty *colType, accs []*acc, m *costMeter) (int, error) {
+	kept := run.n
+	var lo, hi uint32
+	var ok bool
+	if !f.filtered {
+		lo, hi, ok = run.minMax(nulls, first)
+	} else {
+		m.Charge(int64(run.n) * f.charge)
+		if c.plain && run.width == 4 {
+			body := c.filter.body[first*4 : (first+run.n)*4]
+			lo, hi, kept = leafFilteredMinMax32(body, run.body, f)
+			ok = kept != 0
+		} else {
+			var match [32]byte
+			var count int
+			kept, count = c.selectRows(first, run.n, f, nulls, &match)
+			lo, hi, ok = run.selectedMinMax(&match, count)
+		}
 	}
+	if !ok {
+		return kept, nil
+	}
+	// Restore the column type only for the winners. Integer comparisons
+	// charge no size-dependent work.
 	for _, a := range accs {
 		u := lo
 		if a.plan == planMax {
@@ -56,35 +53,41 @@ func foldMinMax32(run *leafRun32, nulls []byte, first int, ty *colType, accs []*
 		}
 		v, err := forValue(ty, 4, uint64(u))
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if err := a.fold(v, m); err != nil {
-			return err
+			return 0, err
 		}
 	}
-	return nil
+	return kept, nil
 }
 
 func (r *leafRun32) minMax(nulls []byte, first int) (uint32, uint32, bool) {
-	if nulls != nil {
-		var present [32]byte
-		count := r.presentBitmap(nulls, first, &present)
-		if count == 0 {
-			return 0, 0, false
-		}
-		if count != r.n && r.width != 0 {
-			var lo, hi uint32
-			if count*8 <= r.n {
-				lo, hi = scalarPresentMinMax(r, &present, 0)
-			} else {
-				lo, hi = leafPresentMinMax(r, &present)
-			}
-			// Plain words have an implicit base of zero.
-			return r.base + lo, r.base + hi, true
-		}
+	if nulls == nil {
+		lo, hi := r.denseMinMax()
+		return lo, hi, true
 	}
-	lo, hi := r.denseMinMax()
-	return lo, hi, true
+	var present [32]byte
+	count := r.presentBitmap(nulls, first, &present)
+	return r.selectedMinMax(&present, count)
+}
+
+func (r *leafRun32) selectedMinMax(match *[32]byte, count int) (uint32, uint32, bool) {
+	if count == 0 {
+		return 0, 0, false
+	}
+	if count == r.n || r.width == 0 {
+		lo, hi := r.denseMinMax()
+		return lo, hi, true
+	}
+	var lo, hi uint32
+	if count*8 <= r.n {
+		lo, hi = scalarPresentMinMax(r, match, 0)
+	} else {
+		lo, hi = leafPresentMinMax(r, match)
+	}
+	// Plain words have an implicit base of zero.
+	return r.base + lo, r.base + hi, true
 }
 
 func (r *leafRun32) denseMinMax() (uint32, uint32) {

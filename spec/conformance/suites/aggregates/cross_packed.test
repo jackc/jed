@@ -1,4 +1,4 @@
-# The predicate and SUM read distinct columns at the same row positions.
+# The predicate and aggregates read distinct columns at the same row positions.
 # Each scan reads one page. Every comparison is charged, and every row
 # passing WHERE earns one charge per aggregate even for a NULL operand.
 # requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.update, query.set_returning, query.select, query.aggregates, types.i32, expr.arithmetic, expr.case, query.where_eq, query.comparison_order, resource.cost_metering, harness.params
@@ -24,6 +24,14 @@ query I nosort
 SELECT sum(v) FROM pairs WHERE k >= $1
 ----
 -16120000000
+
+# params: 0
+# cost: 388
+query II nosort
+SELECT min(v), max(v) FROM pairs WHERE $1 < k
+----
+-504000000
+0
 
 statement ok
 CREATE TABLE mixed (id i32 PRIMARY KEY, k i32, v i32)
@@ -75,3 +83,18 @@ SELECT count(*), sum(k) FROM mixed WHERE v < -1000
 ----
 1
 63
+
+# The first exception contributes two charges even though its value is NULL.
+# cost: 518
+query II nosort
+SELECT max(v), min(v) FROM mixed WHERE k = 1000000000
+----
+NULL
+NULL
+
+# cost: 860
+query II nosort
+SELECT min(v), max(v) FROM mixed WHERE k >= 0
+----
+-1000000000
+134

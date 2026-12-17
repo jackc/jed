@@ -11,12 +11,13 @@ type rangeFold32 struct {
 	start, span uint32
 	charge      int64
 	sum         bool
+	extrema     bool // MIN/MAX share one operand and cannot mix with COUNT/SUM
 	filtered    bool // even a full-width comparison rejects NULLs
 }
 
 // compileRangeFold32 runs after vectorizedAggEligible and operand bounds checks.
-// Return the value column and, only for a comparison on a different column,
-// a second column. Unfiltered COUNT(*) needs neither.
+// Return the value column and the predicate column for folds that use a
+// separate selection. Unfiltered COUNT(*) needs neither.
 func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, int, rangeFold32, bool) {
 	c, predicate := -1, -1
 	f := rangeFold32{span: math.MaxUint32}
@@ -29,11 +30,16 @@ func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, i
 	}
 	for i := range plan.aggSpecs {
 		s := &plan.aggSpecs[i]
+		extrema := s.plan == planMin || s.plan == planMax
+		if i > 0 && extrema != f.extrema {
+			return 0, 0, rangeFold32{}, false
+		}
+		f.extrema = extrema
 		switch s.plan {
 		case planCountStar:
 			continue
-		case planCount, planSumInt:
-			if s.operand.kind != reColumn || c >= 0 && s.operand.index != c {
+		case planCount, planSumInt, planMin, planMax:
+			if s.operand == nil || s.operand.kind != reColumn || c >= 0 && s.operand.index != c {
 				return 0, 0, rangeFold32{}, false
 			}
 			c = s.operand.index
@@ -42,7 +48,8 @@ func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, i
 			return 0, 0, rangeFold32{}, false
 		}
 	}
-	if c < 0 || c == predicate {
+	// Filtered extrema use the predicate region even for a shared column.
+	if c < 0 || c == predicate && !f.extrema {
 		return predicate, -1, f, true
 	}
 	return c, predicate, f, leafInt32Type(&types[c])

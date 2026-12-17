@@ -6,7 +6,7 @@ import (
 	"math/bits"
 )
 
-// crossLeaf32 applies a comparison to a separate column at the same row
+// crossLeaf32 applies a comparison to the predicate column at the same row
 // positions. The two NULL bitmaps must never be compacted independently.
 type crossLeaf32 struct {
 	filter *paxRegion
@@ -101,21 +101,21 @@ func scalarSelectedTotal(r *leafRun32, match *[32]byte, first int) int64 {
 func (c crossLeaf32) selectRows(first, rows int, f rangeFold32, nulls []byte, match *[32]byte) (kept, count int) {
 	r := c.filter
 	if r.isFOR {
-		return r.selectOffsets(first, rows, f, nulls, match)
+		r.matchOffsets(first, rows, f, match)
+	} else {
+		leafPlainMatches(r.body[first*4:(first+rows)*4], f, match)
 	}
-	for j := 0; j < rows; j++ {
-		i := first + j
-		bit := byte(0x80 >> (i % 8))
-		if r.bitmap[i/8]&bit == 0 {
-			x := binary.BigEndian.Uint32(r.body[i*4:])
-			if x-f.start <= f.span {
-				kept++
-				if nulls == nil || nulls[i/8]&bit == 0 {
-					count++
-					match[j/8] |= 0x80 >> (j % 8)
-				}
-			}
+	// The scratch bitmap holds four full words, even for a partial run.
+	for j := 0; j < rows; j += 64 {
+		window := uint64(math.MaxUint64) << (64 - min(64, rows-j))
+		b := binary.BigEndian.Uint64(match[j/8:]) & window
+		b &^= leafBitmapWord(r.bitmap, first+j)
+		kept += bits.OnesCount64(b)
+		if nulls != nil {
+			b &^= leafBitmapWord(nulls, first+j)
 		}
+		count += bits.OnesCount64(b)
+		binary.BigEndian.PutUint64(match[j/8:], b)
 	}
 	return kept, count
 }
@@ -142,7 +142,7 @@ func (f rangeFold32) matchOffsets(body []byte, w int, base uint32, dst []byte) {
 }
 
 // The predicate's exceptions need not coincide with the aggregate column's.
-func (r *paxRegion) selectOffsets(first, rows int, f rangeFold32, nulls []byte, match *[32]byte) (kept, count int) {
+func (r *paxRegion) matchOffsets(first, rows int, f rangeFold32, match *[32]byte) {
 	w := r.forBW
 	f.matchOffsets(r.forOff[first*w:(first+rows)*w], w, uint32(r.forBase), match[:(rows+7)/8])
 	for k := 0; k < len(r.pfRows)/2; k++ {
@@ -157,19 +157,6 @@ func (r *paxRegion) selectOffsets(first, rows int, f rangeFold32, nulls []byte, 
 			match[j/8] &^= bit
 		}
 	}
-	// The scratch bitmap holds four full words, even for a partial run.
-	for j := 0; j < rows; j += 64 {
-		window := uint64(math.MaxUint64) << (64 - min(64, rows-j))
-		b := binary.BigEndian.Uint64(match[j/8:]) & window
-		b &^= leafBitmapWord(r.bitmap, first+j)
-		kept += bits.OnesCount64(b)
-		if nulls != nil {
-			b &^= leafBitmapWord(nulls, first+j)
-		}
-		count += bits.OnesCount64(b)
-		binary.BigEndian.PutUint64(match[j/8:], b)
-	}
-	return kept, count
 }
 
 // Read up to 64 MSB-first bits even when a run begins mid-byte or ends

@@ -31,8 +31,10 @@ scalar build with experimental SIMD. The task prepares the jed datasets and comp
 `full_scan_` queries and `index_range_nonselective` with the standard checksum and
 diff reporter. The `full_scan_offset_`, `full_scan_nullable_` and
 `full_scan_cross_` queries each build a scratch table with 100,000 rows,
-except for `full_scan_cross_sum` and `full_scan_cross_count_sum`. Those
-two and all other queries read one million rows from `large.orders`. See
+except for `full_scan_cross_sum` and `full_scan_cross_count_sum`. The
+`full_scan_filtered_minmax_` queries use the same scratch size except
+for `plain` and `cross`. The exceptions and all other queries read one
+million rows from `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
 for eligibility.
 
@@ -293,6 +295,31 @@ Software emulation carries a substantial cost. A separate run of
 on the same CPU took 20.1 ms for `full_scan_agg` and 15.7 ms for
 `full_scan_minmax`. These timings measure Go's emulation on this CPU.
 Performance on machines without SIMD hardware may differ.
+
+**Filtered MIN/MAX (2026-12-17).** These `full_scan_filtered_minmax_`
+queries compare the previous per-record fold at `2c0c5a837` with the
+filtered leaf fold on Go 1.28rc1. Same machine, toolchain and CPU pinning
+as above. Times are median microseconds per query across five runs of
+each binary, reversing the order on alternate runs. Setup is excluded.
+All checksums matched.
+
+| Query suffix | Rows | Before | After | Speedup |
+|---|---:|---:|---:|---:|
+| `plain` | 1,000,000 | 49,058 | 983 | 49.9× |
+| `cross` | 1,000,000 | 53,952 | 1,310 | 41.2× |
+| `offsets` | 100,000 | 4,982 | 66.3 | 75.2× |
+| `nulls` | 100,000 | 4,707 | 74.2 | 63.4× |
+| `nullable` | 100,000 | 4,076 | 71.8 | 56.8× |
+| `narrow` | 100,000 | 4,934 | 56.8 | 86.9× |
+
+The first two queries apply a parameterized comparison on the same
+column or a second column. The other four use selection bitmaps.
+`offsets` compares one-byte offsets and reduces two-byte offsets.
+`nulls` has independent NULL patterns in the two columns. `nullable`
+filters a plain column with 50% NULLs and `narrow` filters one-byte
+offsets. The speedups include avoiding per-record evaluation and
+decoding only the winning values. Unfiltered MIN/MAX, filtered COUNT
+and SUM, and cross-column SUM moved by +1.2%, 0.0% and −3.8% respectively.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

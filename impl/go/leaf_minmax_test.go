@@ -2,6 +2,7 @@ package jed
 
 import (
 	"encoding/binary"
+	"math"
 	"math/rand"
 	"testing"
 )
@@ -32,6 +33,48 @@ func TestLeafMinMax32(t *testing.T) {
 	}
 }
 
+// Compare signed extrema with the vector reduction for every tail length.
+// Both neutral lane values must also work as the only selected value.
+func TestLeafMinMaxFiltered32(t *testing.T) {
+	rng := rand.New(rand.NewSource(782))
+	keys, values := make([]byte, 1025)[1:], make([]byte, 1027)[3:]
+	rng.Read(keys)
+	rng.Read(values)
+	binary.BigEndian.PutUint32(keys, 0)
+	binary.BigEndian.PutUint32(keys[4:], math.MaxUint32)
+	binary.BigEndian.PutUint32(values, math.MaxUint32)
+	binary.BigEndian.PutUint32(values[4:], 0)
+	for _, body := range [][]byte{keys, values} {
+		for _, k := range []uint32{0, 1 << 31, math.MaxUint32} {
+			for _, op := range []binaryOp{opEq, opNe, opLt, opLe, opGt, opGe} {
+				f, ok := rangePredicate32(op, k)
+				if !ok {
+					continue
+				}
+				var lo, hi int32
+				count := 0
+				for i := 0; i < len(body); i += 4 {
+					if binary.BigEndian.Uint32(keys[i:])-f.start <= f.span {
+						v := int32(binary.BigEndian.Uint32(body[i:]) ^ 1<<31)
+						if count == 0 || v < lo {
+							lo = v
+						}
+						if count == 0 || v > hi {
+							hi = v
+						}
+						count++
+					}
+					end := i + 4
+					l, h, n := leafFilteredMinMax32(keys[:end:end], body[:end:end], f)
+					if n != count || n > 0 && (int32(l^1<<31) != lo || int32(h^1<<31) != hi) {
+						t.Fatalf("op=%v k=%d rows=%d got %d/%d count=%d, want %d/%d count=%d", op, k, end/4, int32(l^1<<31), int32(h^1<<31), n, lo, hi, count)
+					}
+				}
+			}
+		}
+	}
+}
+
 // Compare the columnar attempt to forced row execution. Cross both leaf and
 // checkpoint boundaries, with the last (nullable) leaf providing the maximum.
 func TestLeafMinMaxCeilings(t *testing.T) {
@@ -45,8 +88,14 @@ func TestLeafMinMaxCeilings(t *testing.T) {
 		"SELECT min(v) FROM mm",
 		"SELECT max(v) FROM mm",
 		"SELECT max(v), min(v) FROM mm",
+		"SELECT min(v), max(v) FROM mm WHERE 0 <= v",
+		"SELECT min(v) FROM mm WHERE v <> 0",
+		"SELECT max(v) FROM mm WHERE v > 2147483647",
+		"SELECT max(v), min(v) FROM mm WHERE v <= 2147483647",
+		"SELECT min(v), count(*) FROM mm WHERE v < 0",
 	} {
 		laneSweepMaxCost(t, s, sql, 503)
 	}
 	laneSweepLifetime(t, s, "SELECT min(v), max(v) FROM mm", 1021)
+	laneSweepLifetime(t, s, "SELECT min(v), max(v) FROM mm WHERE v >= 0", 1021)
 }

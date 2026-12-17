@@ -35,6 +35,43 @@ func leafMinMax32(body []byte) (uint32, uint32) {
 	return l, h
 }
 
+// Both plain runs are non-NULL. Count the matches for aggregate charges
+// while using the same mask to exclude rejected lanes from both extrema.
+func leafFilteredMinMax32(filter, values []byte, f rangeFold32) (uint32, uint32, int) {
+	l, h, count := uint32(math.MaxUint32), uint32(0), 0
+	var counts, hi simd.Uint32s
+	stride := 4 * counts.Len()
+	if len(filter) >= stride {
+		same := &filter[0] == &values[0]
+		start := simd.BroadcastUint32s(f.start)
+		span := simd.BroadcastUint32s(f.span)
+		one := simd.BroadcastUint32s(1)
+		top := simd.BroadcastUint32s(math.MaxUint32)
+		lo := top
+		for len(filter) >= stride {
+			x := loadLeaf32(filter)
+			keep := x.Sub(start).LessEqual(span)
+			if !same {
+				x = loadLeaf32(values)
+			}
+			counts = counts.Add(one.Masked(keep))
+			lo = lo.Min(x.IfElse(keep, top))
+			hi = hi.Max(x.Masked(keep))
+			filter, values = filter[stride:], values[stride:]
+		}
+		l, h, count = lo.ReduceMin(), hi.ReduceMax(), int(counts.ReduceSum())
+	}
+	for len(filter) >= 4 {
+		if binary.BigEndian.Uint32(filter)-f.start <= f.span {
+			x := binary.BigEndian.Uint32(values)
+			l, h = min(l, x), max(h, x)
+			count++
+		}
+		filter, values = filter[4:], values[4:]
+	}
+	return l, h, count
+}
+
 // Each lane holds one plain word, two halfwords or four bytes. The low
 // slot is the last row of the lane in big-endian storage. Move left in
 // the presence bitmap as we shift the next slot down.

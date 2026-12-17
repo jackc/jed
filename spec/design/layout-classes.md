@@ -420,13 +420,21 @@ leaf kernels run in both cases. Short runs and incomplete vectors can use the
 scalar tail loops. Sparse selections can visit just the selected slots.
 
 **Go integer extrema.**
-The first kernel covers ungrouped, unfiltered MIN and/or MAX of one bare int32-class
+The kernel covers ungrouped MIN and/or MAX of one bare int32-class
 column with class order and no stored-value validation. It reads a packed, plain region
 without NULLs once for both extrema. Unsigned order of the big-endian sign-flipped
 words is value order. Decode only the extrema, then merge through the ordinary accumulators.
 Other leaves in the same walk can use the per-record fold. Split at the existing 256-row
 checkpoints, retaining the same page visits, row and aggregate charges, and cancellation
 prefix. No plan, SQL or format change.
+
+For a single comparison against an integer literal or bound parameter, use
+the same interval and comparison charges as filtered COUNT and SUM. The
+predicate may read the aggregate column or another eligible int32 column.
+On plain non-NULL runs, count matching lanes and mask the extrema in the
+same pass. Otherwise reduce the present values selected by the run bitmap.
+Charge each aggregate for every matching row, including a NULL operand.
+A run with no selected values leaves both extrema unchanged.
 
 **Go filtered count and sum.** On the same dense int32 regions,
 compare a bare column to one integer literal or bound parameter in either order.
@@ -486,10 +494,11 @@ the comparison charge and excludes NULL rows from `COUNT(*)`.
 
 **Go filtering on a different column.** An ungrouped comparison
 on one int32 column can select rows for `COUNT(*)`, `COUNT(v)` and `SUM(v)`
+or for `MIN(v)` and `MAX(v)`
 on a second int32 column. Require both columns to meet the same decoding
 and validation rules as the single-column folds. A NULL predicate input
 rejects the row. A NULL in `v` leaves the row in the aggregate input and
-only excludes its value from the column count and sum. Use the number of
+only excludes its value from the column count, sum and extrema. Use the number of
 matching rows for all aggregate charges. Keep the columns aligned by leaf
 position until the predicate has been applied, including at exceptions
 stored separately in either region. On plain non-NULL runs, use the
@@ -497,7 +506,9 @@ predicate's vector mask directly on the second column. Otherwise combine
 the rejected positions with the second column's NULLs before selecting
 values. Preserve the same checkpoints and running-sum overflow guard.
 
-For a compressed predicate, compare offsets at their stored width after
+For a plain predicate that needs a bitmap, assign a distinct bit to
+each lane and sum the bit weights of matching lanes. For a compressed
+predicate, compare offsets at their stored width after
 intersecting the comparison interval with the offset domain. Preserve
 wraparound for `<>`. Pack matches into a run-relative MSB-first bitmap.
 Replace each exception bit using its full stored word and clear predicate

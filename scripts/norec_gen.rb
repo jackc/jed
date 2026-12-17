@@ -230,7 +230,7 @@
 #              INNER ON, HAVING, and a guard pushed into a derived body must all match
 #              by-construction rows (and never raise 22012).
 #   leaf_minmax — bare integer extrema agree with expression operands over the same packed leaves.
-#   leaf_range — filtered counts and sums agree with a comparison over an arithmetic expression.
+#   leaf_range — filtered counts, sums and extrema agree with a comparison over an arithmetic expression.
 #   leaf_sum — unfiltered counts and sums agree with expression aggregates across mixed leaves.
 #   leaf_offset — packed integer aggregates agree across constant and narrow runs with outliers.
 #   leaf_nullable — nullable packed aggregates agree with expression operands at varying NULL densities.
@@ -6821,7 +6821,7 @@ def gen_leaf_cross(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates types.i32 expr.arithmetic expr.case query.where_eq query.comparison_order]
-  out = header(seed, req, "cross-column count and sum")
+  out = header(seed, req, "cross-column count, sum and extrema")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32)")
   # Vary widths independently. Include matching rows with no aggregate
   # value, and place exceptions in different rows of the narrow regions.
@@ -6851,6 +6851,11 @@ def gen_leaf_cross(seed)
     ["k", "(k + 0)"].each do |expr|
       q(out, "III", "SELECT count(*), count(v), sum(v) FROM t WHERE #{expr} #{sql} 0", expected)
     end
+    # Nulling rejected values must give the same extrema as excluding the rows.
+    extrema = values.minmax.map { |v| v.nil? ? "NULL" : v.to_s }
+    q(out, "II", "SELECT min(v), max(v) FROM t WHERE k #{sql} 0", extrema)
+    arg = "CASE WHEN k #{sql} 0 THEN v ELSE NULL END"
+    q(out, "II", "SELECT min(#{arg}), max(#{arg}) FROM t", extrema)
   end
   # A threshold beyond the one-byte region can still split a two-byte
   # region or single out its exceptions. Compare with CASE on every row.
@@ -6898,8 +6903,10 @@ def gen_leaf_range(seed)
   { "=" => :==, "<>" => :!=, "<" => :<, "<=" => :<=, ">" => :>, ">=" => :>= }.each do |sql, op|
     matches = values.select { |v| v.public_send(op, k) }
     expected = [matches.length.to_s, matches.empty? ? "NULL" : matches.sum.to_s]
+    extrema = matches.minmax.map { |v| v.nil? ? "NULL" : v.to_s }
     ["v", "(v + 0)"].each do |expr|
       q(out, "II", "SELECT count(*), sum(v) FROM t WHERE #{expr} #{sql} #{k}", expected)
+      q(out, "II", "SELECT min(v), max(v) FROM t WHERE #{expr} #{sql} #{k}", extrema)
     end
   end
   out.join("\n") + "\n"

@@ -443,8 +443,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     `bytea_functions`, `uuid_pk_lookup` and `bool_point_lookup`, and `cold_open_pk*` across cores
     ([benchmarks.md](spec/design/benchmarks.md)).
   - [ ] Decide how each core will implement SIMD column kernels (§14 item 4). Go uses
-    standard library SIMD by default for int32 MIN/MAX and both filtered
-    and unfiltered COUNT/SUM over plain and base-plus-offset regions, including NULLs
+    standard library SIMD by default for filtered and unfiltered int32
+    MIN/MAX and COUNT/SUM over plain and base-plus-offset regions, including NULLs
     and a filter on a different int32 column. Compressed filters produce selection
     bitmaps directly from the offsets. All four aggregates read selected slots
     without copying them (§7.6). Go 1.28 handles hardware selection and emulation.

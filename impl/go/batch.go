@@ -662,15 +662,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		}
 		var leaf leafFold
 		if !grouped && !spillable {
-			var selection rangeFold32
-			var countSum bool
-			predicate := -1
-			col, extrema := minMaxColumn(plan, store.colTypes)
-			if !extrema {
-				col, predicate, selection, countSum = compileRangeFold32(plan, store.colTypes, env)
-			}
-			if extrema || countSum {
-				needValues := extrema || selection.sum || selection.filtered && predicate < 0
+			col, predicate, selection, ok := compileRangeFold32(plan, store.colTypes, env)
+			if ok {
+				needValues := selection.extrema || selection.sum || selection.filtered && predicate < 0
 				leaf = func(n *pnode, first, last int) (int, error) {
 					var region *paxRegion
 					var nulls []byte
@@ -720,8 +714,13 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							for _, a := range accs {
 								a.count += int64(kept)
 							}
-						case extrema:
-							if err := foldMinMax32(&run, nulls, i, &store.colTypes[col], accs, meter); err != nil {
+						case selection.extrema:
+							if !selection.canFold(run.n, accs, meter) {
+								return i - first, nil
+							}
+							var err error
+							kept, err = cross.foldMinMax(selection, &run, nulls, i, &store.colTypes[col], accs, meter)
+							if err != nil {
 								return i - first, err
 							}
 						default:

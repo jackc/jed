@@ -2222,6 +2222,106 @@ gen = "int_uniform"
 min = 0
 max = 99999
 
+[[bench]]
+name = "full_scan_filtered_minmax_plain"
+description = "Parameterized extrema on the filtered column"
+dataset = "large"
+kind = "query"
+sql = "SELECT min(amount), max(amount) FROM orders WHERE amount > $1"
+warmup = 1
+iterations = 9
+seed = 4491
+expect_rows_per_iter = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 99999
+
+[[bench]]
+name = "full_scan_filtered_minmax_cross"
+description = "Order amount extrema after filtering customer IDs"
+dataset = "large"
+kind = "query"
+sql = "SELECT min(amount), max(amount) FROM orders WHERE customer_id > $1"
+warmup = 2
+iterations = 9
+seed = 4492
+expect_rows_per_iter = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 10000
+max = 50000
+
+[[bench]]
+name = "full_scan_filtered_minmax_offsets"
+description = "Two-byte extrema after filtering one-byte offsets"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(v), max(v) FROM paired WHERE k >= 0"
+warmup = 5
+iterations = 15
+seed = 4493
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS paired",
+  "CREATE TABLE paired (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO paired SELECT g, g * 73 % 251 - 125, g * 179 % 60001 - 30000 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_filtered_minmax_nulls"
+description = "Extrema with independent predicate and value NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(v), max(v) FROM paired WHERE k >= 0"
+warmup = 5
+iterations = 15
+seed = 4494
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS paired",
+  "CREATE TABLE paired (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO paired SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END, CASE WHEN g % 5 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_filtered_minmax_nullable"
+description = "Plain filtered extrema with 50% NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(v), max(v) FROM nullable_orders WHERE v >= 0"
+warmup = 5
+iterations = 15
+seed = 4495
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS nullable_orders",
+  "CREATE TABLE nullable_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO nullable_orders SELECT g, CASE WHEN g * 7919 % 1009 < 505 THEN NULL ELSE (g * 73 % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_filtered_minmax_narrow"
+description = "Extrema of filtered one-byte offsets"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(v), max(v) FROM offset_orders WHERE v >= 0"
+warmup = 5
+iterations = 15
+seed = 4496
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS offset_orders",
+  "CREATE TABLE offset_orders (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO offset_orders SELECT g, g * 73 % 251 - 125 FROM generate_series(1, 100000) AS g"
+]
+
 # Repeated signed ranges fit in one or two bytes relative to the leaf minimum.
 # Keep the same row count and schema for the filtered and unfiltered scans.
 [[bench]]

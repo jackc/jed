@@ -60,6 +60,22 @@ SELECT count(*) FROM samples WHERE v = 50000001
 ----
 1
 
+# A reversed parameter includes the endpoint in both extrema.
+# params: 0
+# cost: 204
+query II nosort
+SELECT max(v), min(v) FROM samples WHERE $1 >= v
+----
+0
+-1650000033
+
+# cost: 136
+query II nosort
+SELECT min(v), max(v) FROM samples WHERE v > 1650000033
+----
+NULL
+NULL
+
 # A NULL slot must never pass the filter or contribute to the sum.
 statement ok
 INSERT INTO samples VALUES (68, NULL)
@@ -78,3 +94,10 @@ SELECT count(*), sum(v) FROM samples WHERE v >= 0
 ----
 34
 28050000561
+
+# cost: 206
+query II nosort
+SELECT min(v), max(v) FROM samples WHERE v >= 0
+----
+0
+1650000033
