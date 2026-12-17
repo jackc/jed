@@ -443,7 +443,7 @@ working storage depends on the query and the fixed batch size.
 
 **Go selection bitmaps.** Integer comparisons, stored byte comparisons
 and scalar NULL tests produce the same batch of truth values for
-bare-column projections and grouped or ungrouped integer aggregates.
+projections, blocking sorts and grouped or ungrouped integer aggregates.
 For AND, OR and NOT, follow
 the planned expression tree
 and [the filter short-circuit rules](cost.md#3-accrual-rules-the-cross-core-determinism-contract).
@@ -484,6 +484,17 @@ over just the skipped part of a split batch. Bound each advance by the
 next cancellation poll and remaining statement and session budgets.
 Leave the boundary row to the ordinary scan. DISTINCT, host read-ahead
 and predicates that can raise errors keep their existing walks.
+
+For a [blocking sort](spill.md#41-bounded-top-k-before-spill), consume
+the entire bound, including under LIMIT 0. Visit the true positions in
+input order. Every survivor still contributes its sort-key charge. A
+full top-k heap can narrow the bitmap again when every order key has
+zero payload charge and the leading key has class-ordered int32 slots.
+Compare against the worst retained first key at the start of the batch.
+That threshold can only improve. Discard strictly worse keys, respecting
+NULL placement, and leave ties to the full stable comparator. Count all
+WHERE survivors before narrowing, including those that cannot enter
+the heap. Keep the same heap admissions and memory reservations.
 
 An int32 comparison on the leading primary-key member can use the
 leaf's sorted key bytes when the column has no separate region. Find

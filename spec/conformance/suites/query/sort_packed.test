@@ -1,0 +1,68 @@
+# Blocking ORDER BY reads the whole bound before returning the first row.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.is_null, query.order_by, query.order_by_keys, query.order_by_topk, query.limit, query.offset, types.i32, types.text, expr.like, null.three_valued, resource.cost_metering
+
+statement ok
+CREATE TABLE samples (id i32 PRIMARY KEY, k i32, score i32, note text)
+
+statement ok
+INSERT INTO samples VALUES (1,3,4,'bb'),(2,4,NULL,'a'),(3,NULL,2,'東京'),(4,7,4,'xy'),(5,1,10,'b'),(6,3,-1,NULL),(7,9,8,'al'),(8,3,4,'b'),(9,0,9,NULL),(10,4,NULL,'a')
+
+# All ten rows pay the read and comparison. A tie crosses the window.
+# cost: 24
+query II nosort
+SELECT id, score FROM samples WHERE k >= 3 ORDER BY score DESC NULLS LAST, id DESC LIMIT 3 OFFSET 1
+----
+8
+4
+4
+4
+1
+4
+
+# The same input without a bound on the sort.
+# cost: 28
+query I nosort
+SELECT id FROM samples WHERE k >= 3 ORDER BY score DESC NULLS LAST, id DESC
+----
+7
+8
+4
+1
+6
+10
+2
+
+# Every survivor pays for its text key, including three outside the window
+# before it and one after it. The seven keys have nine payload bytes.
+# cost: 33
+query IT nosort
+SELECT id, note FROM samples WHERE k >= 3 ORDER BY note, id LIMIT 3 OFFSET 3
+----
+8
+b
+1
+bb
+4
+xy
+
+# Even an empty output window consumes the whole filter and all keys.
+# cost: 30
+query I nosort
+SELECT id FROM samples WHERE k >= 3 ORDER BY note, id LIMIT 0
+----
+
+query II nosort
+SELECT id, score FROM samples WHERE note LIKE 'a%' OR k IS NULL ORDER BY score ASC NULLS FIRST, id DESC LIMIT 3
+----
+10
+NULL
+2
+NULL
+3
+2
+
+# No survivor incurs sort or output cost.
+# cost: 21
+query I nosort
+SELECT id FROM samples WHERE k > 100 ORDER BY score LIMIT 2
+----

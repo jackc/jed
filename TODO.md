@@ -452,7 +452,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     `C` ordering and LIKE prefixes can feed the same aggregates, with one test per dictionary
     entry and predicate. Filtered bare-column projections use the same
     bitmap to gather surviving rows in scan order. Streaming LIMIT and OFFSET
-    use it to skip rows in either primary-key direction. GROUP BY on a low-cardinality
+    use it to skip rows in either primary-key direction. Blocking sorts use
+    it to filter before decoding, and a full top-k heap can reject batches
+    of worse int32 first keys. GROUP BY on a low-cardinality
     int32 key partitions the selection into group bitmaps. Larger dense
     key sets share a direct index across value columns. Sparse keys and
     larger domains use SIMD hash bucket comparisons (§7.6). Go 1.28

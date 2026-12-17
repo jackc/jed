@@ -37,8 +37,8 @@ scratch size except for the suffixes `plain`, `cross` and `all`. The
 `full_scan_multi_` queries use scratch tables for `cross`, `offsets`
 and `counts`. The `full_scan_logic_` queries use them for `nullable`,
 `nested` and `empty`. All `full_scan_group_`, `full_scan_text_`,
-`full_scan_prefix_`, `full_scan_project_` and `full_scan_stream_` queries use
-100,000-row scratch tables.
+`full_scan_prefix_`, `full_scan_project_`, `full_scan_stream_` and
+`full_scan_sort_` queries use 100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -644,6 +644,41 @@ comparison. Eleven isolated pairs measured −1.9% and +56.4%. The mixed
 control varied widely over its eleven timed iterations. With 30 warmups
 and 251 timed iterations per run across eleven further pairs, its median
 went from 272 to 271 µs, with all pairs within 2.1%.
+
+**Go blocking ORDER BY and top-k (2026-12-17).** Compare `1e9c0d36d`
+with packed WHERE selection and a second bitmap comparison against the
+worst retained first key of a full integer heap. Every scan reads the
+whole bound. The existing `order_by_limit` reads one million orders.
+The other rows below give the suffixes of `full_scan_sort_` on 100,000
+rows. Times are median microseconds per query across five alternating
+pairs of runs, excluding setup. Go 1.28rc1, Linux amd64, Core Ultra 9
+285K, CPU 0, `CGO_ENABLED=0`. All nine checksums matched in every pair.
+
+| Query | Workload | Before | After | Speedup |
+|---|---|---:|---:|---:|
+| `order_by_limit` | Top 100 orders by amount, then id | 32,417 | 957 | 33.9× |
+| `sparse` | Top 20 of 909 qualifying rows | 4,563 | 81 | 56.3× |
+| `dense` | Top 30 of 81,819 matches, skip 10 | 5,536 | 125 | 44.2× |
+| `ties` | Repeated first keys, descending id | 5,142 | 140 | 36.8× |
+| `mixed` | Text prefix, NULL and integer tests | 10,144 | 1,182 | 8.6× |
+| `full` | Sort and return all 909 matches | 4,703 | 277 | 17.0× |
+| `plain` | Unfiltered top 100 | 3,577 | 202 | 17.7× |
+| `replacing` | Every qualifying row improves the heap | 21,902 | 19,189 | 1.14× |
+| `unbounded` | Unfiltered full sort control | 41,134 | 41,055 | 1.00× |
+
+Skipping row decoding and heap offers matters most when few rows can
+improve the heap. With increasing keys sorted descending (`replacing`),
+each candidate still requires a heap operation. A separate comparison
+of the same binary with default SIMD and software emulation measured
+935 versus 13,750 µs for `order_by_limit` (14.7×). All 107 checksums
+matched in `mise run bench:go-leaves`.
+
+Grouping also consumes the shared bitmap words. In five pairs the
+`full_scan_group_` controls `four`, `dense_filtered` and `hash_many`
+were 0.5%, 3.2% and 5.9% slower, respectively. For `hash_many` eleven
+further pairs with ten warmups and 51 timed iterations per run measured
+13,808 versus 13,940 µs (1.0% slower). The separate default SIMD run
+took 5.6% longer than emulation on that control.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

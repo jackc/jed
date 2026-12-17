@@ -170,6 +170,22 @@ func selectedCount(words *[4]uint64) int {
 		bits.OnesCount64(words[2]) + bits.OnesCount64(words[3])
 }
 
+// Word consumers need an explicit set of positions even without a WHERE.
+func (p *leafFilter) selectWords(regions []paxRegion, first, rows int, words *[4]uint64) (int, int64) {
+	var selected [32]byte
+	kept, charge := p.selectRows(regions, first, rows, &selected)
+	if kept != 0 {
+		for j := 0; j < rows; j += 64 {
+			if p.selection.filtered {
+				words[j/64] = binary.BigEndian.Uint64(selected[j/8:])
+			} else {
+				words[j/64] = uint64(math.MaxUint64) << (64 - min(64, rows-j))
+			}
+		}
+	}
+	return kept, charge
+}
+
 // Return the cost separately so grouping can still decline the batch.
 // The caller supplies a zeroed bitmap.
 func (p *leafFilter) selectRows(regions []paxRegion, first, rows int, match *[32]byte) (int, int64) {

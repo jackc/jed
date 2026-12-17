@@ -3081,6 +3081,142 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_sort_sparse"
+description = "Narrow WHERE before a bounded integer sort"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, score FROM parcels WHERE k >= 990 ORDER BY score DESC NULLS LAST, id LIMIT 20"
+warmup = 3
+iterations = 11
+seed = 4610
+expect_rows_per_iter = 20
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, score integer, v integer, status text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, CASE WHEN g % 19 = 0 THEN NULL ELSE (g * 1543) % 100003 - 50000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_sort_dense"
+description = "A full heap rejects most qualifying first keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, score FROM parcels WHERE k >= 100 ORDER BY score DESC NULLS LAST, id LIMIT 20 OFFSET 10"
+warmup = 3
+iterations = 11
+seed = 4611
+expect_rows_per_iter = 20
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, score integer, v integer, status text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, CASE WHEN g % 19 = 0 THEN NULL ELSE (g * 1543) % 100003 - 50000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_sort_ties"
+description = "Repeated first keys with reverse tie-breaking"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, k FROM parcels WHERE score >= 0 ORDER BY k, id DESC LIMIT 50"
+warmup = 3
+iterations = 11
+seed = 4612
+expect_rows_per_iter = 50
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, score integer, v integer, status text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, CASE WHEN g % 19 = 0 THEN NULL ELSE (g * 1543) % 100003 - 50000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_sort_mixed"
+description = "Text prefix and NULL tests before a blocking sort"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, status FROM parcels WHERE (status LIKE 'ship%' OR status IS NULL) AND k > 950 ORDER BY score DESC NULLS LAST, id LIMIT 15"
+warmup = 3
+iterations = 11
+seed = 4613
+expect_rows_per_iter = 15
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, score integer, v integer, status text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, CASE WHEN g % 19 = 0 THEN NULL ELSE (g * 1543) % 100003 - 50000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_sort_full"
+description = "Return the full sorted selection without a heap"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, score FROM parcels WHERE k >= 990 ORDER BY score DESC NULLS LAST, id"
+warmup = 3
+iterations = 11
+seed = 4614
+expect_rows_per_iter = 909
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, score integer, v integer, status text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, CASE WHEN g % 19 = 0 THEN NULL ELSE (g * 1543) % 100003 - 50000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_sort_plain"
+description = "Unfiltered integer top-k"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, score FROM parcels ORDER BY score DESC NULLS LAST, id LIMIT 100"
+warmup = 3
+iterations = 11
+seed = 4615
+expect_rows_per_iter = 100
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, score integer, v integer, status text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, CASE WHEN g % 19 = 0 THEN NULL ELSE (g * 1543) % 100003 - 50000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_sort_replacing"
+description = "Most qualifying rows improve the heap cutoff"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, v FROM parcels WHERE k >= 100 ORDER BY v DESC, id LIMIT 100"
+warmup = 3
+iterations = 11
+seed = 4616
+expect_rows_per_iter = 100
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, score integer, v integer, status text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, CASE WHEN g % 19 = 0 THEN NULL ELSE (g * 1543) % 100003 - 50000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_sort_unbounded"
+description = "Unfiltered full sort control"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, score FROM parcels ORDER BY score DESC NULLS LAST, id"
+warmup = 3
+iterations = 5
+seed = 4617
+expect_rows_per_iter = 100000
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, score integer, v integer, status text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, CASE WHEN g % 19 = 0 THEN NULL ELSE (g * 1543) % 100003 - 50000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_group_count"
 description = "Count rows in four narrow integer groups"
 dataset = "scratch"

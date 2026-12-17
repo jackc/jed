@@ -595,6 +595,10 @@ expanded row vectors.
      (`TopKKeeper::offer`); a row it rejects stays with the scan and is overwritten by the next one.
      Charges are unchanged: the sort-key charge is per survivor, and the heap reserves only what it
      retains (memory.md §6.4), so this item applies under a query-memory budget too.
+     Go can apply the [shared selection bitmap](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
+     before reading the masked row. The same scan feeds the heap, the external sorter
+     and the collated buffer. A full heap can also exclude strictly worse first keys
+     on the packed page. Collation decoration and spill decisions keep their usual order.
   7. **A bounded decimal fits the file-backed top-k heap.** On a file-backed database the heap is
      used only when `k` rows fit `work_mem`, which needed every touched column to be fixed-width; a
      `numeric(p,s)` column now counts too, at its largest logical size (`4 × ⌈p/4⌉` bytes more per

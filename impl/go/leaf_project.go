@@ -47,6 +47,10 @@ func compileLeafProjection(plan *selectPlan, types []colType, unitCols []int, en
 	if !ok {
 		return nil
 	}
+	return filter.withInlineChecks(unitCols)
+}
+
+func (filter leafFilter) withInlineChecks(unitCols []int) *leafProjection {
 	p := &leafProjection{leafFilter: filter}
 	for _, c := range unitCols {
 		if !filter.coversBytes(c) {

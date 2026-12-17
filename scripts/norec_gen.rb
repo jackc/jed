@@ -239,6 +239,7 @@
 #   leaf_dense_group — direct integer grouping agrees with expression keys across a late key collision.
 #   leaf_project — bare column selections agree with expression projections.
 #   leaf_stream — streaming windows agree with a blocking sort over the same key.
+#   leaf_sort — blocking sorts agree with expression keys across heap and spill windows.
 #   leaf_text — text and integer selections vs concatenation before comparison.
 #   leaf_hash_group — sparse and high-cardinality groups agree across hash growth and NULLs.
 #   constant_folding — an expression whose operands are all literals folds to a constant at plan time
@@ -447,6 +448,7 @@ DISK_SCENARIOS = {
   "leaf_text" => [{}],
   "leaf_project" => [{}],
   "leaf_stream" => [{}],
+  "leaf_sort" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }],
   "topk" => [{}],
   "distinct_on_order" => [{}],
@@ -7099,6 +7101,28 @@ def gen_leaf_stream(seed)
   out.join("\n") + "\n"
 end
 
+# A computed first key forces eager key evaluation. The direct form
+# can narrow the heap input using the stored integer slots.
+def gen_leaf_sort(seed)
+  extra = %w[query.order_by query.order_by_keys query.order_by_expr query.order_by_topk
+             query.limit query.offset]
+  out, rows, str = seed_leaf_projections(seed, "packed blocking sort", extra)
+  kept = rows.select { |_, _, _, v| v.nil? || v >= -75 }
+  ascending = kept.sort_by { |i, k, _, _| [k || (1 << 31), -i] }
+  descending = kept.sort_by { |i, k, _, _| [k ? -k : -(1 << 31), i] }
+  text = rows.select { |_, _, s, v| s&.start_with?("東") || v.nil? }
+  text.sort_by! { |i, k, _, _| [k ? -k : (1 << 31), -i] }
+  ["k", "k + 0"].each do |key|
+    base = "SELECT id, k FROM t WHERE v IS NULL OR v >= -75 ORDER BY #{key}"
+    flat = ->(rs) { rs.flat_map { |i, k, _, _| [i, k].map(&str) } }
+    q(out, "II", "#{base} ASC NULLS LAST, id DESC LIMIT 17 OFFSET 9", flat.call(ascending.drop(9).take(17)))
+    q(out, "II", "#{base} DESC NULLS FIRST, id LIMIT 11 OFFSET 64", flat.call(descending.drop(64).take(11)))
+    q(out, "II", "#{base} ASC NULLS LAST, id DESC LIMIT 0", [])
+    q(out, "II", "SELECT id, k FROM t WHERE s LIKE '東%' OR v IS NULL ORDER BY #{key} DESC NULLS LAST, id DESC", flat.call(text))
+  end
+  out.join("\n") + "\n"
+end
+
 def gen_leaf_minmax(seed)
   out, values = seed_leaf_integers(seed, "packed integer MIN/MAX")
   extrema = values.minmax.map(&:to_s)
@@ -8702,6 +8726,7 @@ SCENARIOS = {
   "leaf_text" => method(:gen_leaf_text),
   "leaf_project" => method(:gen_leaf_project),
   "leaf_stream" => method(:gen_leaf_stream),
+  "leaf_sort" => method(:gen_leaf_sort),
   "constant_folding" => method(:gen_constant_folding),
   "contradiction" => method(:gen_contradiction),
   "conjunct_order" => method(:gen_conjunct_order),

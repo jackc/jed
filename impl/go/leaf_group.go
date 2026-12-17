@@ -2,7 +2,6 @@ package jed
 
 import (
 	"encoding/binary"
-	"math"
 	"math/bits"
 )
 
@@ -80,19 +79,11 @@ func (p *groupFold32) prepare(l *paxLeaf, first, end int, groups []laneGroup, in
 	if !f.canFold(rows, nil, m) {
 		return false
 	}
-	var selected [32]byte
+	var survivors [4]uint64
 	p.n, p.added = 0, 0
-	p.kept, p.charge = p.selectRows(l.regions, first, rows, &selected)
+	p.kept, p.charge = p.selectWords(l.regions, first, rows, &survivors)
 	if p.kept == 0 {
 		return true
-	}
-	var survivors [4]uint64
-	for j := 0; j < rows; j += 64 {
-		if f.filtered {
-			survivors[j/64] = binary.BigEndian.Uint64(selected[j/8:])
-		} else {
-			survivors[j/64] = uint64(math.MaxUint64) << (64 - min(64, rows-j))
-		}
 	}
 	if p.dense != nil || len(groups) > maxLeafGroups32 {
 		return p.prepareDense(l, first, end, groups, survivors)

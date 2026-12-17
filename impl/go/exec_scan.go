@@ -1721,11 +1721,10 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 // (the §4/§7 output-laziness follow-on: the output slice is never built and an early exit skips the rows
 // it never pulls). Results + cost under full drain are byte-identical to the eager sort: the same
 // page_read block, storage_row_read per scanned row, filter operator_eval, and row_produced per windowed
-// row accrue — only the sort, which is unmetered (cost.md §3), now spills. Gated (by the caller) to a
+// row accrue, including key charges for every survivor (cost.md §3). Gated (by the caller) to a
 // single table, no join, non-aggregate, non-DISTINCT, with an ORDER BY and no index bound.
 func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costMeter, params []Value) (emitter, error) {
 	profileStart := meter.Accrued
-	var filterWork int64
 	store := db.lkpStoreScoped(plan.rels[0].db, plan.rels[0].tableName)
 
 	// Resolve the scan bound (the PK pushdown, if any) and charge the page_read + value_decompress
@@ -1745,16 +1744,9 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 	}
 	meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(fetches))
 
-	// Build the sorted source in ORDER BY order, deferring the window's row_produced + projection to
-	// the lazy emitter drive (the caller). Two ways to sort, both yielding a `sortedRows` pull iterator
-	// over the survivors:
-	//
-	// A collated ORDER BY cannot use the C-ordered Sorter / spill (collated keys are slice 1e), and
-	// collation is in-memory only this slice — so materialize the survivors and sort them with the
-	// collation-aware decorate sorter (spec/design/collation.md §8), then wrap the sorted slice as an
-	// in-memory `sortedRows`. The metered costs (storage_row_read per scanned row, row_produced per
-	// windowed output) are identical to the Sorter path; the sort itself is unmetered like every sort
-	// (cost.md §3).
+	// One scan feeds all three sort destinations. A collated sort buffers
+	// survivors before decoration, even with a finite window.
+	input := sortInput{store: store, plan: plan, env: env, meter: meter}
 	collated := false
 	for _, k := range plan.order {
 		if k.collation != nil {
@@ -1762,53 +1754,26 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 			break
 		}
 	}
-	var total int64
-	var sorted *sortedRows
-	if collated {
-		var rows []storedRow
-		// The collated survivor buffer is sort state (memory.md §6.4).
-		charge := meter.stateCharge()
-		if !empty {
-			// Read-only SELECT feed: only the touched columns are read, each resolved straight from
-			// its leaf into a row whose untouched slots stay NULL — the form sort state holds
-			// (memory.md §6.1; packed-leaf.md §11 Track A5). A row the filter rejects is reused.
-			var scratch storedRow
-			_, _, err := store.rows.foldScan(b, store.leafSrc(), func(n *pnode, ri int) error {
-				if err := meter.Step(); err != nil {
-					return err
-				}
-				meter.Charge(costs.StorageRowRead)
-				row, err := store.readMasked(n, ri, plan.relMasks[0], scratch)
-				if err != nil {
-					return err
-				}
-				scratch = row
-				keep := true
-				if plan.filter != nil {
-					before := meter.Accrued
-					v, err := plan.filter.evalFilter(row, env, meter)
-					filterWork += meter.Accrued - before
-					if err != nil {
-						return err
-					}
-					keep = v
-				}
-				if keep {
-					if charge.active() {
-						if err := charge.reserve(meter, memRowBytes(row)); err != nil {
-							return err
-						}
-					}
-					rows = append(rows, row)
-					scratch = nil // the buffer keeps the row
-				}
-				return nil
-			})
-			if err != nil {
-				return emitter{}, err
-			}
+	switch {
+	case collated:
+		input.charge = meter.stateCharge()
+	case plan.phys.topK != nil && db.streamingTopKFits(plan, *plan.phys.topK):
+		input.heap = newTopKKeeper(*plan.phys.topK, plan.order, false, meter)
+		input.heap.charge = meter.stateCharge()
+	default:
+		input.sorter = db.newSorterFor(plan.order)
+		defer input.sorter.close()
+	}
+	if !empty {
+		if err := input.scan(b); err != nil {
+			return emitter{}, err
 		}
-		total = int64(len(rows))
+	}
+	total := input.total
+	var sorted *sortedRows
+	switch {
+	case collated:
+		rows, charge := input.buffer, input.charge
 		if plan.phys.topK != nil {
 			// The selection discards rows: release the buffer, re-reserve the kept rows.
 			charge.releaseAll()
@@ -1828,79 +1793,13 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 			return emitter{}, err
 		}
 		sorted = &sortedRows{mem: rows, charge: charge}
-	} else {
-		// Stream the scan → filter → sorter. ORDER BY is blocking, so the scan never short-circuits:
-		// every in-range row is read (charging storage_row_read), its touched columns resolved
-		// (large-values.md §14), the WHERE applied (charging operator_eval), and a survivor pushed into
-		// the sorter, which spills when it exceeds the budget.
-		useTopK := plan.phys.topK != nil && db.streamingTopKFits(plan, *plan.phys.topK)
-		var t *topKKeeper
-		var s *sorter
-		if useTopK {
-			t = newTopKKeeper(*plan.phys.topK, plan.order, false, meter)
-			t.charge = meter.stateCharge()
-		} else {
-			s = db.newSorterFor(plan.order)
-			defer s.close()
-		}
-		var survivorCount int64
-		if !empty {
-			// Read-only SELECT feed: only the touched columns are read, each resolved straight from
-			// its leaf into one reused row whose untouched slots stay NULL — the form sort state
-			// holds (memory.md §6.1; packed-leaf.md §11 Track A5). The sort takes the row only when
-			// it keeps it: the sorter always, the top-k heap when the row enters it.
-			var scratch storedRow
-			_, _, err := store.rows.foldScan(b, store.leafSrc(), func(n *pnode, ri int) error {
-				if err := meter.Step(); err != nil { // enforce the cost ceiling per scanned row (CLAUDE.md §13)
-					return err
-				}
-				meter.Charge(costs.StorageRowRead)
-				row, err := store.readMasked(n, ri, plan.relMasks[0], scratch)
-				if err != nil {
-					return err
-				}
-				scratch = row
-				keep := true
-				if plan.filter != nil {
-					before := meter.Accrued
-					v, err := plan.filter.evalFilter(row, env, meter)
-					filterWork += meter.Accrued - before
-					if err != nil {
-						return err
-					}
-					keep = v
-				}
-				if keep {
-					survivorCount++
-					var pushed error
-					if useTopK {
-						var kept bool
-						if kept, pushed = t.offer(row); kept {
-							scratch = nil
-						}
-					} else if pushed = chargeSortKeys(meter, row, plan.order); pushed == nil {
-						pushed = s.push(row)
-						scratch = nil // the sorter keeps the row
-					}
-					if err := meter.costFirst(pushed); err != nil {
-						return err
-					}
-				}
-				return nil // never stop early — the sort must see every row
-			})
-			if err != nil {
-				return emitter{}, err
-			}
-		}
-		total = survivorCount
-		if useTopK {
-			sorted = &sortedRows{mem: t.finish(), charge: t.charge}
-		} else {
-			var err error
-			sorted, err = s.finish()
-			if err != nil {
-				return emitter{}, err
-			}
+	case input.heap != nil:
+		sorted = &sortedRows{mem: input.heap.finish(), charge: input.heap.charge}
+	default:
+		var err error
+		sorted, err = input.sorter.finish()
+		if err != nil {
+			return emitter{}, err
 		}
 	}
 
@@ -1926,7 +1825,7 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 		}
 	}
 	blockingWork := meter.Accrued - profileStart
-	scanWork := blockingWork - filterWork
+	scanWork := blockingWork - input.filterWork
 	scanNode := selectActualRelNode(plan.rels[0])
 	if selectActualRootNode(plan) != scanNode {
 		db.explainActual.record(scanNode, scanWork)
