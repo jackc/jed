@@ -449,7 +449,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     bitmaps directly from the offsets. All four aggregates can share one scan
     and one selection across multiple value columns. AND, OR and NOT combine
     comparisons and NULL tests in that selection. GROUP BY on a low-cardinality
-    int32 key partitions the selection into group bitmaps (§7.6). Go 1.28
+    int32 key partitions the selection into group bitmaps. Larger dense
+    key sets share a direct index across value columns (§7.6). Go 1.28
     handles hardware selection and emulation.
 
 ---

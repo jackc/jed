@@ -451,6 +451,43 @@ dispatch and software emulation. With emulation, `four`, `wide` and
 `nullable` took 13.8, 14.0 and 9.1 ms respectively, slower than
 the previous per-record fold.
 
+**Dense integer GROUP BY (2026-12-17).** The `full_scan_group_` queries
+compare the 16-mask implementation at `9620d8b46` with the Go direct
+index for larger sets of int32 keys. Each query orders by key and
+reads 100,000 rows. Times are median microseconds per query across five
+runs per binary, reversing the order on alternate runs and excluding
+setup. Go 1.28rc1, Linux amd64, Core Ultra 9 285K, CPU 0, `CGO_ENABLED=0`.
+
+| Query suffix | Groups | Before | After | Speedup |
+|---|---:|---:|---:|---:|
+| `dense_64` | 64 | 7,752 | 368 | 21.0× |
+| `dense_count` | 256 | 2,227 | 249 | 9.0× |
+| `dense_filtered` | 513 | 13,792 | 975 | 14.1× |
+| `many` | 1,024 | 9,683 | 1,107 | 8.7× |
+| `dense_limit` | 4,096 | 16,394 | 3,277 | 5.0× |
+| `sparse` | 64 | 7,819 | 7,945 | 0.98× |
+
+`dense_64` uses shifted negative keys and single-byte value offsets.
+`dense_count` counts rows by key. `dense_filtered` combines a compound
+WHERE, two value columns and a NULL group. `many` and `dense_limit`
+compute COUNT(*), COUNT(v), SUM(v), MIN(v) and MAX(v) on plain values.
+The `sparse` control spaces its keys 65,536 apart so they all map to
+the same slot and the scan resumes per-record grouping.
+
+The gains include SIMD unpacking, reusing the group ordinals for all
+aggregates, and keeping compact states through finalization. Updating
+those states is scalar because several lanes can name the same group.
+All 24 before-and-after checksums matched. The 12 ungrouped `multi_`
+and `logic_` controls stayed within 3.8% of baseline. Among the six
+small-group controls, `count` took 4.2% longer. Visiting selected
+offsets directly for sparse groups helped `wide` and `nullable`,
+which took 5.0% and 6.7% less time.
+
+`mise run bench:go-leaves` matched all 68 checksums between default
+dispatch and software emulation. In that separate run, default
+dispatch was 1.7× to 5.4× faster on the five dense queries. The
+unrelated `full_scan_logic_empty` took 5.4% longer with default dispatch.
+
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with
 2,000 distinct integer keys and an empty recovery manifest. Each iteration starts

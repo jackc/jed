@@ -30,6 +30,7 @@ type groupFold32 struct {
 	// the record callback created on an earlier, unpacked leaf.
 	folds          [maxLeafGroups32]*multiFold32
 	masks          [maxLeafGroups32]groupMask32
+	dense          *denseGroups32
 	n, added, kept int
 	charge         int64
 }
@@ -48,6 +49,12 @@ func (p *groupFold32) eligible(regions []paxRegion) bool {
 
 func (p *groupFold32) accumulate(l *paxLeaf, first, end int, groups []laneGroup, m *costMeter) error {
 	m.Charge(p.charge)
+	if p.dense != nil {
+		if p.kept != 0 {
+			p.dense.accumulate(l.regions, first, end, len(groups))
+		}
+		return nil
+	}
 	for i := range p.n {
 		g := &p.masks[i]
 		a := p.folds[g.index]
@@ -85,17 +92,24 @@ func (p *groupFold32) prepare(l *paxLeaf, first, end int, groups []laneGroup, in
 	if p.kept == 0 {
 		return true
 	}
+	var survivors [4]uint64
+	for j := 0; j < rows; j += 64 {
+		if f.filtered {
+			survivors[j/64] = binary.BigEndian.Uint64(selected[j/8:])
+		} else {
+			survivors[j/64] = uint64(math.MaxUint64) << (64 - min(64, rows-j))
+		}
+	}
+	if p.dense != nil || len(groups) > maxLeafGroups32 {
+		return p.prepareDense(l, first, end, groups, survivors)
+	}
 
 	// The first set bit fixes insertion order. NULL keys form a separate
 	// group even when their placeholder bytes match a real key.
 	r := &l.regions[p.key]
-	var remaining, missing [4]uint64
+	remaining := survivors
+	var missing [4]uint64
 	for j := 0; j < rows; j += 64 {
-		word := uint64(math.MaxUint64) << (64 - min(64, rows-j))
-		if f.filtered {
-			word = binary.BigEndian.Uint64(selected[j/8:])
-		}
-		remaining[j/64] = word
 		missing[j/64] = leafBitmapWord(r.bitmap, first+j)
 	}
 	for at := 0; at < 4; {
@@ -104,7 +118,7 @@ func (p *groupFold32) prepare(l *paxLeaf, first, end int, groups []laneGroup, in
 			continue
 		}
 		if p.n == len(p.masks) {
-			return false
+			return p.prepareDense(l, first, end, groups, survivors)
 		}
 		g := &p.masks[p.n]
 		*g = groupMask32{key: NullValue(), index: nullGI}
@@ -137,7 +151,7 @@ func (p *groupFold32) prepare(l *paxLeaf, first, end int, groups []laneGroup, in
 		if g.index < 0 {
 			p.added++
 			if len(groups)+p.added > maxLeafGroups32 {
-				return false
+				return p.prepareDense(l, first, end, groups, survivors)
 			}
 		} else if f.sum && !f.canFold(g.count, groups[g.index].accs, m) {
 			return false

@@ -31,6 +31,7 @@ func TestLeafGroupMasks(t *testing.T) {
 			case 1:
 				r.forOff[i] = byte(k + 3)
 			case 2:
+				k = (k+3)*3000 - 3
 				binary.BigEndian.PutUint16(r.forOff[2*i:], uint16(k+3))
 			case 4:
 				k *= 600000000
@@ -57,7 +58,12 @@ func TestLeafGroupMasks(t *testing.T) {
 				t.Fatalf("width=%d length=%d declined", width, n)
 			}
 			want := make(map[int64][32]byte)
+			var words [256]uint32
+			r.unpack32(first, size, &words)
 			for i, k := range keys[first:] {
+				if k != missing && int64(words[i])-1<<31 != k {
+					t.Fatalf("width=%d length=%d position=%d unpacked %d want %d", width, n, i, int64(words[i])-1<<31, k)
+				}
 				mask, seen := want[k]
 				if !seen {
 					g := p.masks[len(want)]
@@ -84,8 +90,8 @@ func TestLeafGroupMasks(t *testing.T) {
 	}
 }
 
-// A late key or unsafe sum must decline before the earlier groups or
-// even the WHERE charge advance. An exact fit at the mask limit works.
+// The first key beyond the mask limit promotes the entire batch. An
+// unsafe sum must decline before even the WHERE charge advances.
 func TestLeafGroupPreflight(t *testing.T) {
 	r := paxRegion{width: 4, isFOR: true, forBW: 1, forBase: 1 << 31, forOff: make([]byte, maxLeafGroups32+1), bitmap: make([]byte, 3)}
 	for i := range r.forOff {
@@ -95,9 +101,13 @@ func TestLeafGroupPreflight(t *testing.T) {
 	f := rangeFold32{span: math.MaxUint32, filtered: true, charge: costs.OperatorEval, sum: true}
 	p := groupFold32{types: []colType{{Scalar: scalarInt32}}, leafPlan32: leafPlan32{selection: f, predicate: 0}}
 	m := newMeter()
-	if !p.prepare(l, 0, maxLeafGroups32, nil, nil, -1, m) || p.prepare(l, 0, maxLeafGroups32+1, nil, nil, -1, m) {
-		t.Fatal("incorrect group limit")
+	if !p.prepare(l, 0, maxLeafGroups32, nil, nil, -1, m) || p.dense != nil {
+		t.Fatal("expected group masks at the limit")
 	}
+	if !p.prepare(l, 0, maxLeafGroups32+1, nil, nil, -1, m) || p.dense == nil || p.added != maxLeafGroups32+1 || m.Accrued != 0 {
+		t.Fatal("expected a single provisional dense batch")
+	}
+	p.dense = nil
 	a := &acc{plan: planSumInt, sumInt: math.MaxInt64, seen: true}
 	groups := []laneGroup{{key: IntValue(1), accs: []*acc{a}}}
 	if p.prepare(l, 0, 2, groups, map[int64]int{1: 0}, -1, m) || m.Accrued != 0 || a.sumInt != math.MaxInt64 {
@@ -135,4 +145,85 @@ func TestLeafGroupBudgets(t *testing.T) {
 		laneSweepMaxCost(t, s, q, 1453)
 	}
 	laneSweepLifetime(t, s, "SELECT k, sum(v), count(*), max(w) FROM r WHERE v <> 0 AND w < 0 GROUP BY k ORDER BY k", 2063)
+}
+
+// Promote after several batches, then introduce the last key after the
+// dense table already holds contributions. Rejecting just that entry must
+// preserve every preceding group through the hand-over.
+func TestLeafGroupDenseBudgets(t *testing.T) {
+	t.Parallel()
+	s := laneSession(t, "dense.jed", []string{
+		"CREATE TABLE r (id i32 PRIMARY KEY, k i32, v i32, w i32)",
+		"INSERT INTO r SELECT g, CASE WHEN g%11 = 0 THEN NULL WHEN g <= 600 THEN g%4 WHEN g > 1800 THEN 100 ELSE g%64-32 END, CASE WHEN g%3 = 0 OR g%64 = 1 THEN NULL ELSE g-1000 END, (g-1000)*1000000 FROM generate_series(1,2001) AS g",
+	})
+	sql := "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM r GROUP BY k ORDER BY k"
+	specs := []aggSpec{{plan: planCountStar}, {plan: planCount}, {plan: planSumInt}, {plan: planMin}, {plan: planMax}}
+	entry := int(laneGroupBaseBytes(specs, zoneRef{}))
+	for _, budget := range []int{16 * entry, 66*entry - 1, 66 * entry} {
+		s.setWorkMemRaw(budget)
+		before := s.engine.session.lane.handovers
+		laneCheck(t, s, sql)
+		if spilled := s.engine.session.lane.handovers > before; spilled != (budget < 66*entry) {
+			t.Fatalf("work_mem=%d spill=%v", budget, spilled)
+		}
+	}
+	s.setWorkMemRaw(defaultWorkMem)
+	laneCheckUnderBudgets(t, s, sql)
+	laneCheck(t, s, "SELECT k, count(*) FROM r GROUP BY k ORDER BY k")
+	laneCheck(t, s, "SELECT k, count(k), sum(k), min(k), max(k), count(v), sum(w) FROM r WHERE k >= -30 GROUP BY k ORDER BY k")
+	filtered := "SELECT k, sum(v), count(*), min(w), max(v) FROM r WHERE v < 30 OR k IS NULL OR w > 0 GROUP BY k ORDER BY k"
+	laneSweepMaxCost(t, s, filtered, 1453)
+	laneSweepLifetime(t, s, filtered, 2063)
+}
+
+// Fill every direct slot from different leaf bases, in first-seen order
+// across zero. NULL gets a separate ordinal even when all slots are full.
+func TestLeafGroupDenseOrdinals(t *testing.T) {
+	m := newMeter()
+	r := paxRegion{width: 4, isFOR: true, forBW: 1, forOff: make([]byte, 256), bitmap: make([]byte, 32)}
+	for i := range r.forOff {
+		r.forOff[i] = byte(i)
+	}
+	l := &paxLeaf{regions: []paxRegion{r}}
+	p := groupFold32{types: []colType{{Scalar: scalarInt32}}, specs: []aggSpec{{plan: planCountStar}}}
+	groups := []laneGroup{{key: NullValue(), accs: []*acc{{plan: planCountStar, count: 1}}}}
+	const base = 1<<31 - denseKeySlots32/2
+	for start := 0; start < denseKeySlots32; start += 256 {
+		l.regions[0].forBase = base + uint64(start)
+		if !p.prepare(l, 0, 256, groups, nil, 0, m) || p.dense == nil || p.added != 256 {
+			t.Fatalf("dense batch at %d", start)
+		}
+		for i, key := range p.dense.pending {
+			if key.num != int64(start+i-denseKeySlots32/2) || int(p.dense.ids[i]) != len(groups) {
+				t.Fatalf("wrong key or ordinal at %d", start+i)
+			}
+			groups = append(groups, laneGroup{key: key})
+		}
+		if err := p.accumulate(l, 0, 256, groups, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.bitmap[0] = 0x80
+	if !p.prepare(l, 0, 256, groups, nil, 0, m) || p.added != 0 || p.dense.ids[0] != 0 {
+		t.Fatal("NULL did not reuse its ordinal")
+	}
+	if err := p.accumulate(l, 0, 256, groups, m); err != nil {
+		t.Fatal(err)
+	}
+	l.regions[0].forBase = base + denseKeySlots32
+	if p.prepare(l, 0, 256, groups, nil, 0, m) {
+		t.Fatal("colliding key admitted to dense table")
+	}
+	if err := p.materializeDense(groups, func(i int) { groups[i].accs = []*acc{{plan: planCountStar}} }, m); err != nil {
+		t.Fatal(err)
+	}
+	for i, g := range groups {
+		want := int64(1)
+		if i == 0 || i > denseKeySlots32-255 {
+			want = 2
+		}
+		if got := g.accs[0].count; got != want {
+			t.Fatalf("group %d count %d want %d", i, got, want)
+		}
+	}
 }

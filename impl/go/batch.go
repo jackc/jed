@@ -517,6 +517,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	if !grouped {
 		accs = newAccsForSpecs(plan.aggSpecs, zone)
 	}
+	var groupedFold *groupFold32
 	var groups []laneGroup // grouped == true: one per group, in scan-order-of-first-appearance
 	groupIdx := make(map[int64]int)
 	nullGI := -1
@@ -660,21 +661,25 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			return nil
 		}
-		// Both group paths append in first-survivor order, after accounting
-		// for the new entry on the appropriate memory schedule.
-		addGroup := func(kv Value) int {
-			gi := len(groups)
-			if kv.kind == ValNull {
+		// The dense index replaces both the map and per-spec accumulators
+		// for new groups until the first record callback needs them.
+		registerGroup := func(gi int) {
+			g := &groups[gi]
+			if g.key.kind == ValNull {
 				nullGI = gi
 			} else {
-				groupIdx[kv.num] = gi
+				groupIdx[g.key.num] = gi
 			}
-			groups = append(groups, laneGroup{key: kv, accs: newAccsForSpecs(plan.aggSpecs, zone)})
+			g.accs = newAccsForSpecs(plan.aggSpecs, zone)
+		}
+		addGroup := func(kv Value) int {
+			gi := len(groups)
+			groups = append(groups, laneGroup{key: kv})
 			resident += groupBase
+			registerGroup(gi)
 			return gi
 		}
 		var leaf leafFold
-		var groupedFold *groupFold32
 		if !spillable && (!grouped || keyExpr == nil && leafGroupKey32(&store.colTypes[keyIdx])) {
 			fold, ok := compileRangeFold32(plan, store.colTypes, env)
 			if ok && grouped {
@@ -685,7 +690,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				}
 				leaf = func(n *pnode, first, last int) (int, error) {
 					p := groupedFold
-					if p == nil || len(groups) > maxLeafGroups32 || n.packed == nil || !p.eligible(n.packed.dirs.regions) {
+					if p == nil || len(groups) > denseKeySlots32+1 || n.packed == nil || !p.eligible(n.packed.dirs.regions) {
 						return 0, nil
 					}
 					l := n.packed.dirs
@@ -699,6 +704,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						if !p.prepare(l, i, end, groups, groupIdx, nullGI, meter) {
 							return i - first, nil
 						}
+						// Even 2^32 copies of MinInt32 fit in int64. Bound
+						// every prefix, including rows before the dense fold.
+						if p.dense != nil && p.selection.sum && uint64(visited)+uint64(end-i) > 1<<32 {
+							return i - first, nil
+						}
 						// Fixed-size integer states cannot grow during the fold.
 						// If any new group might force a hand-over, let the record
 						// callback reserve each one at the exact originating row.
@@ -707,10 +717,17 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							if bounded && bytes > budget-resident || !charge.tryReserveDirect(bytes) {
 								return i - first, nil
 							}
-							for j := range p.n {
-								g := &p.masks[j]
-								if g.index < 0 {
-									g.index = addGroup(g.key)
+							if p.dense != nil {
+								for _, key := range p.dense.pending[:p.added] {
+									groups = append(groups, laneGroup{key: key})
+									resident += groupBase
+								}
+							} else {
+								for j := range p.n {
+									g := &p.masks[j]
+									if g.index < 0 {
+										g.index = addGroup(g.key)
+									}
 								}
 							}
 						}
@@ -826,6 +843,15 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		}
 		var werr error
 		rowCount, nodes, werr = store.rows.foldScanWithLeaf(b, store.leafSrc(), leaf, func(n *pnode, i int) error {
+			if groupedFold != nil && groupedFold.dense != nil {
+				// A record can add groups or hand the table over to spill.
+				// Materialize all compact states before either can happen.
+				p := groupedFold
+				groupedFold = nil
+				if err := p.materializeDense(groups, registerGroup, meter); err != nil {
+					return err
+				}
+			}
 			if visited&255 == 0 {
 				if err := checkpoint(); err != nil {
 					return err
@@ -988,7 +1014,13 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	if grouped {
 		out := make([]storedRow, 0, len(groups))
 		for i := range groups {
-			srow, e := finalizeGroup([]Value{groups[i].key}, groups[i].accs)
+			var srow storedRow
+			var e error
+			if groupedFold != nil && groupedFold.dense != nil {
+				srow, e = groupedFold.finalizeDense(i, &groups[i], zone, meter)
+			} else {
+				srow, e = finalizeGroup([]Value{groups[i].key}, groups[i].accs)
+			}
 			if e != nil {
 				return nil, nil, false, e
 			}
@@ -1805,7 +1837,7 @@ func (s *laneGroupSpill) put(key Value, state storedRow) error {
 // laneGroup is one group of the columnar lane's in-memory table.
 type laneGroup struct {
 	key  Value
-	accs []*acc
+	accs []*acc // nil while the dense integer index owns all of this group's state
 }
 
 // laneGroupHandover moves the lane's in-memory groups (in creation order) into the spill structures —

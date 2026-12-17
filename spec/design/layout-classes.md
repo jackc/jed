@@ -463,10 +463,26 @@ equality. Keep NULL keys in one group independently of the value columns'
 NULLs. Each group shares its selection across COUNT, SUM, MIN and MAX.
 Merge into the ordinary group table in order of first appearance.
 
-The Go kernel limits the number of masks to bound repeated comparisons.
-Before advancing any group, check the running sums, comparison cost,
-and space for all new entries. If the batch exceeds the mask limit,
-could spill or could fail, resume the ordinary fold at its first row.
+**Go grouping on dense integer keys.** When a scan exceeds 16 group
+bitmaps, a direct index maps each selected key to its group ordinal.
+Use the low 12 bits of the restored key and verify the full key on
+every hit. Any interval of 4,096 consecutive keys fits, including one
+across zero. NULL has its own slot. Unpack each batch with SIMD and
+assign ordinals in row order. Update each selected slot individually
+so repeated ordinals within a vector accumulate every contribution.
+Each value column reuses the ordinals and excludes its own NULLs.
+
+New groups use compact counts, sums and extrema in place of ordinary
+hash entries and accumulators, with the same memory charges. Merge
+these contributions with any earlier group state at finalization or
+before returning to the record callback, which can spill.
+
+Before advancing either grouped fold, check the running sums, comparison
+cost and space for all new entries. For int32 inputs the first 2³²
+rows of a scan cannot overflow an int64 sum, even at an intermediate
+prefix. Beyond that bound a dense fold with SUM defers to record evaluation.
+If keys collide in the direct index, or a batch could spill or fail,
+resume the ordinary fold at its first row.
 This preserves [the hand-over point](memory.md#661-the-bounded-group-table),
 group order, checkpoints and the cost of a failed statement.
 

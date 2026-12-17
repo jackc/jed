@@ -107,3 +107,96 @@ SELECT k, count(*), sum(k), max(v) FROM buckets WHERE k >= 0 GROUP BY k HAVING c
 query II nosort
 SELECT k, count(*) FROM buckets WHERE k > 1000000000 GROUP BY k ORDER BY k
 ----
+
+# Begin with a small key set, then cross zero with 257 integer keys and
+# NULL. Some groups have only NULL values after selection.
+statement ok
+CREATE TABLE dense (id i32 PRIMARY KEY, k i32, v i32, w i32)
+
+statement ok
+INSERT INTO dense SELECT g, CASE WHEN g % 11 = 0 THEN NULL WHEN g <= 513 THEN g % 4 ELSE g % 257 - 128 END, CASE WHEN g % 257 = 0 OR g % 5 = 0 THEN NULL ELSE g - 1200 END, (g - 1100) * 1000000 FROM generate_series(1, 2049) AS g
+
+query IIIIIIII nosort
+SELECT k, count(*), count(k), count(v), sum(v), min(v), max(v), sum(w) FROM dense WHERE v >= 0 OR w < 0 GROUP BY k HAVING k IS NULL OR k = -128 OR k = 0 OR k = 128 ORDER BY k
+----
+-128
+3
+3
+0
+NULL
+NULL
+NULL
+-987000000
+0
+121
+121
+98
+-88439
+-1196
+727
+-98099000000
+128
+4
+4
+4
+850
+-173
+598
+1250000000
+NULL
+160
+0
+141
+-25804
+-1189
+846
+-22154000000
+
+# The last key has the same low bits as zero. Retain the dense prefix
+# when resuming ordinary grouping, and keep the two groups distinct.
+statement ok
+UPDATE dense SET k = 4096 WHERE id = 2049
+
+query IIIIIIII nosort
+SELECT k, count(*), count(k), count(v), sum(v), min(v), max(v), sum(w) FROM dense GROUP BY k HAVING k IS NULL OR k = -128 OR k = 0 OR k = 128 OR k = 4096 ORDER BY k
+----
+-128
+6
+6
+0
+NULL
+NULL
+NULL
+339000000
+0
+123
+123
+99
+-88483
+-1196
+727
+-97473000000
+128
+4
+4
+4
+850
+-173
+598
+1250000000
+4096
+1
+1
+1
+849
+849
+849
+949000000
+NULL
+186
+0
+149
+-26164
+-1189
+846
+-13299000000

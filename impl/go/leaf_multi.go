@@ -164,7 +164,10 @@ func (c *multiColumn32) fold(r *paxRegion, first, end int, selected *[32]byte, m
 			switch {
 			case run.width == 0:
 				stats.restoreBase(run.base, c.sum)
-			case c.sum && c.extrema && count*8 <= run.n:
+			// Unpacking several offsets per word costs extra shifts
+			// and masks for every group. Visit just the selected slots
+			// sooner for narrow values than for plain words.
+			case c.sum && c.extrema && (count*8 <= run.n || run.width < 4 && count*3 <= run.n):
 				stats = run.sparseStats(&present, count)
 			case c.sum && c.extrema:
 				var mask *[32]byte

@@ -2725,7 +2725,7 @@ setup_sql = [
 
 [[bench]]
 name = "full_scan_group_many"
-description = "High-cardinality control exceeding the grouped bitmap limit"
+description = "Fused aggregates for 1024 dense keys over plain values"
 dataset = "scratch"
 kind = "query"
 sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k ORDER BY k"
@@ -2738,6 +2738,91 @@ setup_sql = [
   "DROP TABLE IF EXISTS grouped_measures",
   "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
   "INSERT INTO grouped_measures SELECT g, g % 1024, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_group_dense_64"
+description = "64 shifted keys and one-byte offsets"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4541
+expect_rows_per_iter = 64
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, g % 64 - 1000000, g * 73 % 251 - 125 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_group_dense_count"
+description = "256 keys spanning zero, COUNT(*) alone"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*) FROM grouped_measures GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4542
+expect_rows_per_iter = 256
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, g % 256 - 128, g FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_group_dense_filtered"
+description = "512 keys and NULL with a compound filter over two inputs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v), sum(w), max(w) FROM grouped_measures WHERE v >= 0 OR w < 0 GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4543
+expect_rows_per_iter = 513
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer, w integer)",
+  "INSERT INTO grouped_measures SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 512 - 256 END, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 179 % 60001 - 30000 END, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_group_dense_limit"
+description = "4096 dense keys spanning zero"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4544
+expect_rows_per_iter = 4096
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, g % 4096 - 2048, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_group_sparse"
+description = "64 widely spaced keys with identical low bits"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4545
+expect_rows_per_iter = 64
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 64 - 32) * 65536, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
 ]
 
 # Repeated signed ranges fit in one or two bytes relative to the leaf minimum.
