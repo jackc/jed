@@ -22,14 +22,25 @@ func leafInt32Type(t *colType) bool {
 
 // Keep the number of rows passing WHERE separate from the number of
 // non-NULL values. Only the former determines the aggregate charges.
-func (c crossLeaf32) foldMinMax(f rangeFold32, run *leafRun32, nulls []byte, first int, ty *colType, accs []*acc, m *costMeter) (int, error) {
+func (c crossLeaf32) foldMinMax(f rangeFold32, run *leafRun32, nulls []byte, first int, ty *colType, accs []*acc, m *costMeter) (int, bool, error) {
+	if !f.canFold(run.n, accs, m) {
+		return 0, false, nil
+	}
 	kept := run.n
 	var lo, hi uint32
 	var ok bool
-	if !f.filtered {
-		lo, hi, ok = run.minMax(nulls, first)
-	} else {
+	if f.filtered {
 		m.Charge(int64(run.n) * f.charge)
+	}
+	switch {
+	case f.mode == leafMixed:
+		var stats leafStats32
+		kept, stats = c.mixedStats(run, nulls, first, f)
+		addCountsAndSum(accs, kept, stats.count, stats.sum)
+		lo, hi, ok = stats.lo, stats.hi, stats.count != 0
+	case !f.filtered:
+		lo, hi, ok = run.minMax(nulls, first)
+	default:
 		if c.plain && run.width == 4 {
 			body := c.filter.body[first*4 : (first+run.n)*4]
 			lo, hi, kept = leafFilteredMinMax32(body, run.body, f)
@@ -42,24 +53,27 @@ func (c crossLeaf32) foldMinMax(f rangeFold32, run *leafRun32, nulls []byte, fir
 		}
 	}
 	if !ok {
-		return kept, nil
+		return kept, true, nil
 	}
 	// Restore the column type only for the winners. Integer comparisons
 	// charge no size-dependent work.
 	for _, a := range accs {
+		if a.plan != planMin && a.plan != planMax {
+			continue
+		}
 		u := lo
 		if a.plan == planMax {
 			u = hi
 		}
 		v, err := forValue(ty, 4, uint64(u))
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if err := a.fold(v, m); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 	}
-	return kept, nil
+	return kept, true, nil
 }
 
 func (r *leafRun32) minMax(nulls []byte, first int) (uint32, uint32, bool) {

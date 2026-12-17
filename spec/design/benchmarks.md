@@ -32,9 +32,10 @@ scalar build with experimental SIMD. The task prepares the jed datasets and comp
 diff reporter. The `full_scan_offset_`, `full_scan_nullable_` and
 `full_scan_cross_` queries each build a scratch table with 100,000 rows,
 except for `full_scan_cross_sum` and `full_scan_cross_count_sum`. The
-`full_scan_filtered_minmax_` queries use the same scratch size except
-for `plain` and `cross`. The exceptions and all other queries read one
-million rows from `large.orders`. See
+`full_scan_filtered_minmax_` and `full_scan_mixed_` queries use the same
+scratch size except for the suffixes `plain`, `cross` and `all`.
+The exceptions and all other queries read one million rows from
+`large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
 for eligibility.
 
@@ -320,6 +321,36 @@ filters a plain column with 50% NULLs and `narrow` filters one-byte
 offsets. The speedups include avoiding per-record evaluation and
 decoding only the winning values. Unfiltered MIN/MAX, filtered COUNT
 and SUM, and cross-column SUM moved by +1.2%, 0.0% and −3.8% respectively.
+
+**Fused COUNT, SUM, MIN and MAX (2026-12-17).** Each `full_scan_mixed_`
+query returns COUNT(*), COUNT(v), SUM(v), MIN(v) and MAX(v). The baseline
+at `6dd448d3c` evaluated this combination per record. The new fold reads
+the packed value column once. The speedups include eliminating per-record
+evaluation. Times are median microseconds per query across five runs of
+each binary on Go 1.28rc1, Linux amd64, Core Ultra 9 285K, CPU 0,
+`CGO_ENABLED=0`. We reversed the order on alternate runs and excluded
+setup. All checksums matched.
+
+| Query suffix | Rows | Before | After | Speedup |
+|---|---:|---:|---:|---:|
+| `all` | 1,000,000 | 54,183 | 1,001 | 54.1× |
+| `plain` | 1,000,000 | 58,269 | 1,248 | 46.7× |
+| `cross` | 1,000,000 | 66,407 | 1,296 | 51.2× |
+| `offsets` | 100,000 | 5,845 | 76.3 | 76.6× |
+| `nulls` | 100,000 | 5,518 | 95.5 | 57.8× |
+| `nullable` | 100,000 | 4,482 | 67.5 | 66.4× |
+| `narrow` | 100,000 | 5,788 | 39.5 | 146.6× |
+
+`all` scans every order amount. `plain` filters by amount and `cross`
+filters by customer ID. The four scratch queries use the layouts from
+the filtered MIN/MAX measurements above. Five existing COUNT/SUM,
+MIN/MAX and cross-column SUM queries stayed within 5% of baseline.
+
+The default and emulated runs of `mise run bench:go-leaves` matched all
+44 checksums. One unrelated query, `full_scan_nullable_offset_filter`,
+took 9.1% longer with default dispatch than with emulation. Comparing
+the previous and new binaries with default dispatch over 11 alternating
+runs gave 29.4 and 29.8 µs respectively.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

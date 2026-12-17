@@ -98,3 +98,34 @@ SELECT min(v), max(v) FROM mixed WHERE k >= 0
 ----
 -1000000000
 134
+
+# Both exceptions survive. Only one contributes to the column aggregates.
+# cost: 1376
+query IIIII nosort
+SELECT count(*), count(v), sum(v), min(v), max(v) FROM mixed WHERE k >= 0
+----
+172
+137
+-999998980
+-1000000000
+134
+
+# cost: 521
+query IIIII nosort
+SELECT count(*), count(v), sum(v), min(v), max(v) FROM mixed WHERE k = 1000000000
+----
+1
+0
+NULL
+NULL
+NULL
+
+# cost: 516
+query IIIII nosort
+SELECT count(*), count(v), sum(v), min(v), max(v) FROM mixed WHERE k > 1000000000
+----
+0
+0
+NULL
+NULL
+NULL

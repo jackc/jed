@@ -6805,6 +6805,8 @@ def gen_leaf_nullable(seed)
     q(out, "II", "SELECT min(#{arg}), max(#{arg}) FROM t", present.minmax.map(&:to_s))
     q(out, "III", "SELECT count(*), count(#{arg}), sum(#{arg}) FROM t",
       [values.length.to_s, present.length.to_s, present.sum.to_s])
+    q(out, "IIIII", "SELECT count(*), count(#{arg}), sum(#{arg}), min(#{arg}), max(#{arg}) FROM t",
+      [values.length, present.length, present.sum, *present.minmax].map(&:to_s))
     q(out, "II", "SELECT count(*), sum(v) FROM t WHERE #{arg} >= 0", [matches.length.to_s, matches.sum.to_s])
   end
   # Removing NULL rows explicitly must preserve the unfiltered extrema.
@@ -6848,11 +6850,13 @@ def gen_leaf_cross(seed)
     matches = rows.select { |k, _| k && k.public_send(op, 0) }
     values = matches.map(&:last).compact
     expected = [matches.length.to_s, values.length.to_s, values.empty? ? "NULL" : values.sum.to_s]
+    extrema = values.minmax.map { |v| v.nil? ? "NULL" : v.to_s }
     ["k", "(k + 0)"].each do |expr|
       q(out, "III", "SELECT count(*), count(v), sum(v) FROM t WHERE #{expr} #{sql} 0", expected)
+      q(out, "IIIII", "SELECT count(*), count(v), sum(v), min(v), max(v) FROM t WHERE #{expr} #{sql} 0",
+        expected + extrema)
     end
     # Nulling rejected values must give the same extrema as excluding the rows.
-    extrema = values.minmax.map { |v| v.nil? ? "NULL" : v.to_s }
     q(out, "II", "SELECT min(v), max(v) FROM t WHERE k #{sql} 0", extrema)
     arg = "CASE WHEN k #{sql} 0 THEN v ELSE NULL END"
     q(out, "II", "SELECT min(#{arg}), max(#{arg}) FROM t", extrema)
@@ -6907,6 +6911,8 @@ def gen_leaf_range(seed)
     ["v", "(v + 0)"].each do |expr|
       q(out, "II", "SELECT count(*), sum(v) FROM t WHERE #{expr} #{sql} #{k}", expected)
       q(out, "II", "SELECT min(v), max(v) FROM t WHERE #{expr} #{sql} #{k}", extrema)
+      q(out, "IIII", "SELECT count(*), sum(v), min(v), max(v) FROM t WHERE #{expr} #{sql} #{k}",
+        expected + extrema)
     end
   end
   out.join("\n") + "\n"

@@ -101,3 +101,24 @@ SELECT min(v), max(v) FROM samples WHERE v >= 0
 ----
 0
 1650000033
+
+# One NULL row earns all five aggregate charges but contributes only to count(*).
+# cost: 410
+query IIIII nosort
+SELECT min(v), count(*), sum(v), max(v), count(v) FROM samples
+----
+-1650000033
+68
+0
+1650000033
+67
+
+# params: 0
+# cost: 274
+query IIII nosort
+SELECT count(*), sum(v), min(v), max(v) FROM samples WHERE $1 <= v
+----
+34
+28050000561
+0
+1650000033

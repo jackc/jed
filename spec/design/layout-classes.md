@@ -419,6 +419,17 @@ provides software emulation when hardware instructions are unavailable. The same
 leaf kernels run in both cases. Short runs and incomplete vectors can use the
 scalar tail loops. Sparse selections can visit just the selected slots.
 
+**Go mixed integer aggregates.** An ungrouped fold over one eligible
+int32 column can combine COUNT, SUM, MIN and MAX, including COUNT(*).
+Check the SUM prefix bound and comparison cost before advancing any
+accumulator. Load the value slots once per run. Use the same selected
+lanes for the column count, sum and both extrema. A comparison on that
+column uses the loaded values directly, including offsets translated
+by the run base. A second predicate column can supply a vector mask or
+one run bitmap shared by all aggregates. Preserve the WHERE survivor
+count separately for COUNT(*) and aggregate charges. A batch with no
+present matches contributes no sum or extrema, even if rows survived.
+
 **Go integer extrema.**
 The kernel covers ungrouped MIN and/or MAX of one bare int32-class
 column with class order and no stored-value validation. It reads a packed, plain region
@@ -493,8 +504,8 @@ covering the full value range can skip the value test but still pays
 the comparison charge and excludes NULL rows from `COUNT(*)`.
 
 **Go filtering on a different column.** An ungrouped comparison
-on one int32 column can select rows for `COUNT(*)`, `COUNT(v)` and `SUM(v)`
-or for `MIN(v)` and `MAX(v)`
+on one int32 column can select rows for any combination of `COUNT(*)`,
+`COUNT(v)`, `SUM(v)`, `MIN(v)` and `MAX(v)`
 on a second int32 column. Require both columns to meet the same decoding
 and validation rules as the single-column folds. A NULL predicate input
 rejects the row. A NULL in `v` leaves the row in the aggregate input and

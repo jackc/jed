@@ -446,8 +446,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     standard library SIMD by default for filtered and unfiltered int32
     MIN/MAX and COUNT/SUM over plain and base-plus-offset regions, including NULLs
     and a filter on a different int32 column. Compressed filters produce selection
-    bitmaps directly from the offsets. All four aggregates read selected slots
-    without copying them (§7.6). Go 1.28 handles hardware selection and emulation.
+    bitmaps directly from the offsets. All four aggregates can share one pass
+    over a value column (§7.6). Go 1.28 handles hardware selection and emulation.
 
 ---
 

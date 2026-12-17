@@ -36,6 +36,15 @@ SELECT count(*), sum(w) FROM narrow WHERE w >= 0
 129
 1651200
 
+# cost: 1032
+query IIII nosort
+SELECT count(w), sum(w), min(w), max(w) FROM narrow WHERE w >= 0
+----
+129
+1651200
+0
+25600
+
 # Outliers replace the offset at the first and last row of a batch.
 statement ok
 UPDATE narrow SET c = 800000000, v = -900000000, w = 1500000000 WHERE id = 256
@@ -70,3 +79,13 @@ SELECT count(*), sum(w) FROM narrow WHERE w > 25600
 ----
 1
 1500000000
+
+# The matching exceptions cancel in the sum but still set both extrema.
+# cost: 524
+query IIII nosort
+SELECT sum(c), max(c), min(c), count(*) FROM narrow WHERE c <> -7
+----
+0
+800000000
+-800000000
+2

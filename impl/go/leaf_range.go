@@ -5,13 +5,23 @@ import (
 	"math"
 )
 
+// One mode field keeps the slice and rangeFold32 arguments to leafRange32
+// within the Go amd64 register budget.
+type leafAgg32 uint8
+
+const (
+	leafCountSum leafAgg32 = iota
+	leafExtrema
+	leafMixed
+)
+
 // rangeFold32 selects a single interval of sign-flipped int32 words. The
 // unsigned subtraction x-start wraps, so even <> fits one comparison.
 type rangeFold32 struct {
 	start, span uint32
 	charge      int64
 	sum         bool
-	extrema     bool // MIN/MAX share one operand and cannot mix with COUNT/SUM
+	mode        leafAgg32
 	filtered    bool // even a full-width comparison rejects NULLs
 }
 
@@ -28,28 +38,33 @@ func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, i
 			return 0, 0, rangeFold32{}, false
 		}
 	}
+	var count, extrema bool
 	for i := range plan.aggSpecs {
 		s := &plan.aggSpecs[i]
-		extrema := s.plan == planMin || s.plan == planMax
-		if i > 0 && extrema != f.extrema {
-			return 0, 0, rangeFold32{}, false
-		}
-		f.extrema = extrema
 		switch s.plan {
 		case planCountStar:
+			count = true
 			continue
 		case planCount, planSumInt, planMin, planMax:
 			if s.operand == nil || s.operand.kind != reColumn || c >= 0 && s.operand.index != c {
 				return 0, 0, rangeFold32{}, false
 			}
 			c = s.operand.index
+			count = count || s.plan == planCount
 			f.sum = f.sum || s.plan == planSumInt
+			extrema = extrema || s.plan == planMin || s.plan == planMax
 		default:
 			return 0, 0, rangeFold32{}, false
 		}
 	}
-	// Filtered extrema use the predicate region even for a shared column.
-	if c < 0 || c == predicate && !f.extrema {
+	if extrema {
+		f.mode = leafExtrema
+		if count || f.sum {
+			f.mode = leafMixed
+		}
+	}
+	// Only standalone extrema use a separate selection on a shared column.
+	if c < 0 || c == predicate && f.mode != leafExtrema {
 		return predicate, -1, f, true
 	}
 	return c, predicate, f, leafInt32Type(&types[c])
