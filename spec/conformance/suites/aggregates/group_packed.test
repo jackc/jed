@@ -1,0 +1,109 @@
+# A single page crossing a batch boundary. The key has a NULL group and
+# an exception at row 256. The value has a different exception at row 257.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, dml.update, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.is_null, query.set_returning, query.aggregates, query.group_by, query.order_by, query.having, types.i32, null.three_valued, expr.arithmetic, expr.case, resource.cost_metering, harness.params
+
+statement ok
+CREATE TABLE buckets (id i32 PRIMARY KEY, k i32, v i32, w i32)
+
+statement ok
+INSERT INTO buckets SELECT g, CASE WHEN g % 5 = 0 THEN NULL ELSE g % 3 - 1 END, CASE WHEN g % 3 = 0 OR g % 7 = 0 THEN NULL ELSE g - 100 END, CASE WHEN g % 4 = 0 THEN NULL ELSE (g - 128) * 10000001 END FROM generate_series(1, 257) AS g
+
+statement ok
+UPDATE buckets SET k = 1000000000 WHERE id = 256
+
+statement ok
+UPDATE buckets SET v = -1000000000 WHERE id = 257
+
+# Seven aggregates per row. Group -1 has no present v inputs.
+# cost: 2062
+query IIIIIIII nosort
+SELECT k, count(*), count(v), sum(v), min(v), max(v), sum(w), count(k) FROM buckets GROUP BY k ORDER BY k
+----
+-1
+68
+0
+NULL
+NULL
+NULL
+-300000030
+68
+0
+68
+58
+1560
+-99
+153
+-270000027
+68
+1
+69
+60
+-999998279
+-1000000000
+154
+1080000108
+69
+1000000000
+1
+1
+156
+156
+156
+NULL
+1
+NULL
+51
+29
+770
+-95
+150
+780000078
+0
+
+# The predicate uses the aggregate column and the key. Only 166 rows
+# reach the NULL test, and 124 reach the accumulators.
+# params: 0
+# cost: 1438
+query IIIII nosort
+SELECT k, count(*), sum(v), min(w), max(w) FROM buckets WHERE v >= $1 OR k IS NULL GROUP BY k ORDER BY k
+----
+0
+35
+2703
+-250000025
+1250000125
+1
+37
+2866
+-270000027
+1260000126
+1000000000
+1
+156
+NULL
+NULL
+NULL
+51
+770
+-1230000123
+1270000127
+
+# The HAVING count is a separate accumulator. Only the two repeated keys pass.
+# cost: 1072
+query IIII nosort
+SELECT k, count(*), sum(k), max(v) FROM buckets WHERE k >= 0 GROUP BY k HAVING count(*) > 1 ORDER BY k
+----
+0
+68
+0
+153
+1
+69
+69
+154
+
+# Empty selection creates no groups, even for COUNT(*).
+# cost: 515
+query II nosort
+SELECT k, count(*) FROM buckets WHERE k > 1000000000 GROUP BY k ORDER BY k
+----

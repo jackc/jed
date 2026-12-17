@@ -3,6 +3,7 @@ package jed
 import (
 	"encoding/binary"
 	"math"
+	"math/bits"
 )
 
 // The vector and tail loops reduce unsigned slots. Restore the base and
@@ -63,6 +64,33 @@ func (s *leafStats32) restoreBase(base uint32, sum bool) {
 	}
 }
 
+// Sparse group masks can skip unselected slots entirely. The prefix
+// overflow check makes the order within each bitmap word immaterial.
+func (r *leafRun32) sparseStats(match *[32]byte, count int) leafStats32 {
+	s := leafStats32{count: count, lo: math.MaxUint32}
+	for j := 0; j < r.n; j += 64 {
+		for b := binary.BigEndian.Uint64(match[j/8:]); b != 0; b &= b - 1 {
+			i := j + 63 - bits.TrailingZeros64(b)
+			x := r.slot(i)
+			s.sum += int64(x)
+			s.lo, s.hi = min(s.lo, x), max(s.hi, x)
+		}
+	}
+	s.restoreBase(r.base, true)
+	return s
+}
+
+func (r *leafRun32) slot(i int) uint32 {
+	switch r.width {
+	case 1:
+		return uint32(r.body[i])
+	case 2:
+		return uint32(binary.BigEndian.Uint16(r.body[2*i:]))
+	default:
+		return binary.BigEndian.Uint32(r.body[4*i:])
+	}
+}
+
 // With a separate plain filter both slices contain whole, non-NULL words.
 // Otherwise compare the loaded value itself, after checking the bitmap.
 func (s *leafStats32) tail(r *leafRun32, filter []byte, selected *[32]byte, f rangeFold32, first int, emit *[32]byte) {
@@ -70,15 +98,7 @@ func (s *leafStats32) tail(r *leafRun32, filter []byte, selected *[32]byte, f ra
 		if selected != nil && selected[i/8]&(0x80>>(i%8)) == 0 {
 			continue
 		}
-		var x uint32
-		switch r.width {
-		case 1:
-			x = uint32(r.body[i])
-		case 2:
-			x = uint32(binary.BigEndian.Uint16(r.body[2*i:]))
-		case 4:
-			x = binary.BigEndian.Uint32(r.body[4*i:])
-		}
+		x := r.slot(i)
 		key := x
 		if filter != nil {
 			key = binary.BigEndian.Uint32(filter[4*i:])

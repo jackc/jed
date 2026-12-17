@@ -448,8 +448,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     and a filter on a different int32 column. Compressed filters produce selection
     bitmaps directly from the offsets. All four aggregates can share one scan
     and one selection across multiple value columns. AND, OR and NOT combine
-    comparisons and NULL tests in that selection (§7.6). Go 1.28 handles
-    hardware selection and emulation.
+    comparisons and NULL tests in that selection. GROUP BY on a low-cardinality
+    int32 key partitions the selection into group bitmaps (§7.6). Go 1.28
+    handles hardware selection and emulation.
 
 ---
 

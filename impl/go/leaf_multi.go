@@ -13,12 +13,13 @@ type multiColumn32 struct {
 
 type multiFold32 struct {
 	leafPlan32
+	producer    *multiColumn32
 	inputs      []multiColumn32
 	stars, accs []*acc
 }
 
-// compileRangeFold32 has checked all operands. Keep the predicate column
-// first if it also feeds aggregates, so it can supply the selection.
+// A single comparison can produce its own aggregates while making
+// the selection. All other columns consume that selection.
 func newMultiFold32(specs []aggSpec, accs []*acc, types []colType, plan leafPlan32) *multiFold32 {
 	p := &multiFold32{leafPlan32: plan, accs: accs}
 	byColumn := make(map[int]int)
@@ -41,6 +42,7 @@ func newMultiFold32(specs []aggSpec, accs []*acc, types []colType, plan leafPlan
 	}
 	if j, ok := byColumn[p.predicate]; ok {
 		p.inputs[0], p.inputs[j] = p.inputs[j], p.inputs[0]
+		p.producer, p.inputs = &p.inputs[0], p.inputs[1:]
 	}
 	return p
 }
@@ -51,6 +53,10 @@ func (p *multiFold32) eligible(regions []paxRegion) bool {
 			return false
 		}
 	}
+	return p.filterEligible(regions)
+}
+
+func (p *leafPlan32) filterEligible(regions []paxRegion) bool {
 	if p.logic != nil {
 		return p.logic.eligible(regions)
 	}
@@ -71,7 +77,6 @@ func (p *multiFold32) fold(regions []paxRegion, first, end int, m *costMeter) (i
 	if !f.canFold(end-first, p.accs, m) {
 		return 0, 0, nil
 	}
-	inputs := p.inputs
 	var match [32]byte
 	kept := end - first
 	if p.logic != nil {
@@ -80,7 +85,7 @@ func (p *multiFold32) fold(regions []paxRegion, first, end int, m *costMeter) (i
 		m.Charge(charge)
 	} else if f.filtered {
 		r := &regions[p.predicate]
-		if col := &inputs[0]; col.index == p.predicate && (col.sum || col.extrema) {
+		if col := p.producer; col != nil && (col.sum || col.extrema) {
 			// Only the producer's exceptions split the shared selection.
 			run := r.run32(first, end)
 			end = first + run.n
@@ -90,13 +95,11 @@ func (p *multiFold32) fold(regions []paxRegion, first, end int, m *costMeter) (i
 			if err := col.merge(stats, m); err != nil {
 				return 0, 0, err
 			}
-			inputs = inputs[1:]
 		} else {
 			kept, _ = (crossLeaf32{filter: r}).selectRows(first, end-first, f, nil, &match)
-			if col.index == p.predicate {
+			if col != nil {
 				// COUNT(predicate) equals COUNT(*) after a comparison.
 				addCountsAndSum(col.accs, kept, kept, 0)
-				inputs = inputs[1:]
 			}
 		}
 		m.Charge(int64(end-first) * f.charge)
@@ -105,20 +108,27 @@ func (p *multiFold32) fold(regions []paxRegion, first, end int, m *costMeter) (i
 	if kept == 0 {
 		return rows, 0, nil
 	}
+	err := p.accumulate(regions, first, end, &match, kept, m)
+	return rows, kept, err
+}
+
+// The same fused reductions accept either all WHERE survivors or the
+// subset belonging to one group. COUNT(*) includes NULL operands.
+func (p *multiFold32) accumulate(regions []paxRegion, first, end int, match *[32]byte, kept int, m *costMeter) error {
 	for _, a := range p.stars {
 		a.count += int64(kept)
 	}
 	var selected *[32]byte
-	if kept != rows {
-		selected = &match
+	if kept != end-first {
+		selected = match
 	}
-	for i := range inputs {
-		col := &inputs[i]
+	for i := range p.inputs {
+		col := &p.inputs[i]
 		if err := col.fold(&regions[col.index], first, end, selected, m); err != nil {
-			return 0, 0, err
+			return err
 		}
 	}
-	return rows, kept, nil
+	return nil
 }
 
 // A constant predicate run either selects every present row or none.
@@ -154,6 +164,8 @@ func (c *multiColumn32) fold(r *paxRegion, first, end int, selected *[32]byte, m
 			switch {
 			case run.width == 0:
 				stats.restoreBase(run.base, c.sum)
+			case c.sum && c.extrema && count*8 <= run.n:
+				stats = run.sparseStats(&present, count)
 			case c.sum && c.extrema:
 				var mask *[32]byte
 				if count != run.n {

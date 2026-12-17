@@ -36,7 +36,8 @@ except for `full_scan_cross_sum` and `full_scan_cross_count_sum`. The
 scratch size except for the suffixes `plain`, `cross` and `all`. The
 `full_scan_multi_` queries use scratch tables for `cross`, `offsets`
 and `counts`. The `full_scan_logic_` queries use them for `nullable`,
-`nested` and `empty`.
+`nested` and `empty`. All `full_scan_group_` queries use 100,000-row
+scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -417,6 +418,38 @@ per-record evaluator. The unrelated `full_scan_nullable_count` took
 10.2% longer with default dispatch than with emulation. Comparing
 the previous and new binaries with default dispatch over 11 isolated
 alternating runs gave 10.49 and 10.56 µs respectively.
+
+**Low-cardinality integer GROUP BY (2026-12-17).** The `full_scan_group_`
+queries compare the per-record grouped fold at `933b33a19` with the Go
+packed int32 group masks. Times are median microseconds per query across
+five runs per binary on 100,000 rows, reversing the order on alternate
+runs and excluding setup. Go 1.28rc1, Linux amd64, Core Ultra 9 285K,
+CPU 0, `CGO_ENABLED=0`. All checksums matched. The nine ungrouped
+aggregate controls stayed within 4.7% of baseline.
+
+| Query suffix | Groups | Before | After | Speedup |
+|---|---:|---:|---:|---:|
+| `count` | 4 | 1,956 | 117 | 16.7× |
+| `four` | 4 | 7,747 | 383 | 20.2× |
+| `sixteen` | 16 | 7,511 | 955 | 7.9× |
+| `wide` | 4 | 7,922 | 371 | 21.3× |
+| `nullable` | 5 | 7,283 | 337 | 21.6× |
+| `filtered` | 8 | 12,772 | 917 | 13.9× |
+| `many` | 1,024 | 9,713 | 9,889 | 0.98× |
+
+All queries order by key. `count` computes COUNT(*) alone. The others
+also compute COUNT(v), SUM(v), MIN(v) and MAX(v). `four` and `sixteen`
+use narrow keys and plain values. `wide` uses widely spaced keys and
+two-byte value offsets. `nullable` varies key and value NULLs independently.
+`filtered` adds SUM(w) and MAX(w) after `WHERE v >= 0 OR w < 0`.
+Speedups include avoiding per-record group lookups and sharing each
+group's selection across aggregates. The `many` control exceeds the
+16-group limit and resumes per-record grouping.
+
+`mise run bench:go-leaves` matched all 63 checksums between default
+dispatch and software emulation. With emulation, `four`, `wide` and
+`nullable` took 13.8, 14.0 and 9.1 ms respectively, slower than
+the previous per-record fold.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

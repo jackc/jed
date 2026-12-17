@@ -2621,6 +2621,125 @@ setup_sql = [
   "INSERT INTO measures SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END, CASE WHEN g % 5 = 0 THEN NULL ELSE g * 179 % 60001 - 30000 END, CASE WHEN g % 3 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END, CASE WHEN g % 11 = 0 THEN NULL ELSE 42 END FROM generate_series(1, 100000) AS g"
 ]
 
+[[bench]]
+name = "full_scan_group_count"
+description = "Count rows in four narrow integer groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*) FROM grouped_measures GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4461
+expect_rows_per_iter = 4
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, g % 4, g FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_group_four"
+description = "Fused aggregates for four groups over plain values"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4462
+expect_rows_per_iter = 4
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, g % 4, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_group_sixteen"
+description = "Fused aggregates for sixteen groups over plain values"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4463
+expect_rows_per_iter = 16
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, g % 16, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_group_wide"
+description = "Four widely separated integer keys and two-byte value offsets"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4464
+expect_rows_per_iter = 4
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 4 - 2) * 1000000000, g * 179 % 60001 - 30000 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_group_nullable"
+description = "Independent NULL key and value positions in five groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4465
+expect_rows_per_iter = 5
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g % 4 END, CASE WHEN g % 5 = 0 THEN NULL ELSE g * 73 % 251 - 125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_group_filtered"
+description = "Compound filter and multiple value columns shared by eight groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v), sum(w), max(w) FROM grouped_measures WHERE v >= 0 OR w < 0 GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4466
+expect_rows_per_iter = 8
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer, w integer)",
+  "INSERT INTO grouped_measures SELECT g, g % 8, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 179 % 60001 - 30000 END, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_group_many"
+description = "High-cardinality control exceeding the grouped bitmap limit"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4467
+expect_rows_per_iter = 1024
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, g % 1024, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
 # Repeated signed ranges fit in one or two bytes relative to the leaf minimum.
 # Keep the same row count and schema for the filtered and unfiltered scans.
 [[bench]]

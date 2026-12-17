@@ -455,6 +455,21 @@ cost headroom for the whole batch before folding, or resume record
 evaluation without modifying the meter or accumulators. An unsupported
 operand keeps the entire predicate on the ordinary path.
 
+**Go grouping on a low-cardinality integer key.** For one bare int32
+key with class equality and fixed-size integer accumulators, partition
+the WHERE survivors of each batch into disjoint bitmaps. Take the first
+remaining row as the next key and compare the packed key slots for
+equality. Keep NULL keys in one group independently of the value columns'
+NULLs. Each group shares its selection across COUNT, SUM, MIN and MAX.
+Merge into the ordinary group table in order of first appearance.
+
+The Go kernel limits the number of masks to bound repeated comparisons.
+Before advancing any group, check the running sums, comparison cost,
+and space for all new entries. If the batch exceeds the mask limit,
+could spill or could fail, resume the ordinary fold at its first row.
+This preserves [the hand-over point](memory.md#661-the-bounded-group-table),
+group order, checkpoints and the cost of a failed statement.
+
 **Go integer extrema.**
 The kernel covers ungrouped MIN and/or MAX of one bare int32-class
 column with class order and no stored-value validation. It reads a packed, plain region

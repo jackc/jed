@@ -660,10 +660,70 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			return nil
 		}
+		// Both group paths append in first-survivor order, after accounting
+		// for the new entry on the appropriate memory schedule.
+		addGroup := func(kv Value) int {
+			gi := len(groups)
+			if kv.kind == ValNull {
+				nullGI = gi
+			} else {
+				groupIdx[kv.num] = gi
+			}
+			groups = append(groups, laneGroup{key: kv, accs: newAccsForSpecs(plan.aggSpecs, zone)})
+			resident += groupBase
+			return gi
+		}
 		var leaf leafFold
-		if !grouped && !spillable {
+		var groupedFold *groupFold32
+		if !spillable && (!grouped || keyExpr == nil && leafGroupKey32(&store.colTypes[keyIdx])) {
 			fold, ok := compileRangeFold32(plan, store.colTypes, env)
-			if ok && fold.selection.mode == leafMulti {
+			if ok && grouped {
+				groupedFold = &groupFold32{leafPlan32: fold, key: keyIdx, types: store.colTypes, specs: plan.aggSpecs}
+				entry := groupBase
+				if !bounded {
+					entry = memEntryBytes([]Value{NullValue()})
+				}
+				leaf = func(n *pnode, first, last int) (int, error) {
+					p := groupedFold
+					if p == nil || len(groups) > maxLeafGroups32 || n.packed == nil || !p.eligible(n.packed.dirs.regions) {
+						return 0, nil
+					}
+					l := n.packed.dirs
+					for i := first; i < last; {
+						if visited&255 == 0 {
+							if err := checkpoint(); err != nil {
+								return i - first, err
+							}
+						}
+						end := min(last, i+256-(visited&255))
+						if !p.prepare(l, i, end, groups, groupIdx, nullGI, meter) {
+							return i - first, nil
+						}
+						// Fixed-size integer states cannot grow during the fold.
+						// If any new group might force a hand-over, let the record
+						// callback reserve each one at the exact originating row.
+						if p.added != 0 {
+							bytes := int64(p.added) * entry
+							if bounded && bytes > budget-resident || !charge.tryReserveDirect(bytes) {
+								return i - first, nil
+							}
+							for j := range p.n {
+								g := &p.masks[j]
+								if g.index < 0 {
+									g.index = addGroup(g.key)
+								}
+							}
+						}
+						if err := p.accumulate(l, i, end, groups, meter); err != nil {
+							return i - first, err
+						}
+						nsurv += p.kept
+						visited += end - i
+						i = end
+					}
+					return last - first, nil
+				}
+			} else if ok && fold.selection.mode == leafMulti {
 				multi := newMultiFold32(plan.aggSpecs, accs, store.colTypes, fold)
 				leaf = func(n *pnode, first, last int) (int, error) {
 					if n.packed == nil || !multi.eligible(n.packed.dirs.regions) {
@@ -852,14 +912,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						return err
 					}
 				}
-				gi = len(groups)
-				if kv.kind == ValNull {
-					nullGI = gi
-				} else {
-					groupIdx[kv.num] = gi
-				}
-				groups = append(groups, laneGroup{key: kv, accs: newAccsForSpecs(plan.aggSpecs, zone)})
-				resident += groupBase
+				gi = addGroup(kv)
 			}
 			a := groups[gi].accs
 			for s := range opRead {
@@ -893,6 +946,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					return e
 				}
 				spilled = sp
+				groupedFold = nil
 				groups, groupIdx, nullGI = nil, nil, -1
 			}
 			return nil

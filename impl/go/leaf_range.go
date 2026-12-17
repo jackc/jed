@@ -79,7 +79,10 @@ func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (leafPl
 			return leafPlan32{}, false
 		}
 	}
-	if f.mode == leafMulti {
+	// A grouped scan needs the WHERE selection before it can fold any
+	// operand, even when the comparison and aggregate use the same column.
+	if f.mode == leafMulti || len(plan.groupKeys) != 0 {
+		f.mode = leafMulti
 		return leafPlan32{column: -1, predicate: predicate, selection: f, logic: logic}, true
 	}
 	if extrema {

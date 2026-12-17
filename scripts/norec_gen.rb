@@ -235,6 +235,7 @@
 #   leaf_offset — packed integer aggregates agree across constant and narrow runs with outliers.
 #   leaf_nullable — nullable packed aggregates agree with expression operands at varying NULL densities.
 #   leaf_cross — a filter selects the same rows for a different aggregate column as its expression form.
+#   leaf_group — grouped packed folds agree with expression keys across widths and cardinalities.
 #   constant_folding — an expression whose operands are all literals folds to a constant at plan time
 #              (planner.md §3.7); the same expression with every literal bound as a parameter is
 #              evaluated per row. Random arithmetic / CASE / COALESCE / NULL trees compared with a
@@ -435,6 +436,7 @@ DISK_SCENARIOS = {
   "leaf_offset" => [{}],
   "leaf_nullable" => [{}],
   "leaf_cross" => [{}],
+  "leaf_group" => [{}],
   "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }],
   "topk" => [{}],
   "distinct_on_order" => [{}],
@@ -6906,6 +6908,44 @@ def gen_leaf_cross(seed)
   out.join("\n") + "\n"
 end
 
+def gen_leaf_group(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.aggregates query.group_by query.group_by_expr query.order_by expr.arithmetic
+           query.comparison_order query.logical_connectives query.is_null types.i32]
+  out = header(seed, req, "packed grouping by column and expression")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32, w i32)")
+  str = ->(v) { v.nil? ? "NULL" : v.to_s }
+  # A small domain first, then new keys after several batch boundaries.
+  # Vary the number of groups on both sides of the bitmap limit.
+  width = [1, 10_000, 100_000_000].sample(random: rng)
+  domain = [3, 7, 15, 16, 24][(seed - 1) % 5]
+  rows = Array.new(1800) do |i|
+    k = rng.rand(9).zero? ? nil : (rng.rand(i < 800 ? 3 : domain) - 10) * width
+    v = rng.rand(5).zero? ? nil : rng.rand(-120..120)
+    w = rng.rand(7).zero? ? nil : rng.rand(-1_500_000_000..1_500_000_000)
+    [i, k, v, w]
+  end
+  rows[255][2] = -2_000_000_000
+  rows[256][2] = 2_000_000_000
+  rows.each_slice(300) do |chunk|
+    tuples = chunk.map { |row| "(#{row.map(&str).join(', ')})" }
+    stmt(out, "INSERT INTO t VALUES #{tuples.join(', ')}")
+  end
+  { "" => rows, " WHERE v >= 0 OR w IS NULL" => rows.select { |_, _, v, w| (v && v >= 0) || !w } }.each do |where, kept|
+    groups = kept.group_by { |row| row[1] }
+    exp = groups.keys.sort_by { |k| k || (1 << 31) }.flat_map do |k|
+      vs = groups[k].map { |r| r[2] }.compact
+      ws = groups[k].map(&:last).compact
+      [k, groups[k].length, vs.length, vs.empty? ? nil : vs.sum, *vs.minmax, ws.empty? ? nil : ws.sum, ws.max].map(&str)
+    end
+    ["k", "k + 0"].each do |key|
+      q(out, "IIIIIIII", "SELECT #{key}, count(*), count(v), sum(v), min(v), max(v), sum(w), max(w) FROM t#{where} GROUP BY #{key} ORDER BY #{key}", exp)
+    end
+  end
+  out.join("\n") + "\n"
+end
+
 def gen_leaf_minmax(seed)
   out, values = seed_leaf_integers(seed, "packed integer MIN/MAX")
   extrema = values.minmax.map(&:to_s)
@@ -8503,6 +8543,7 @@ SCENARIOS = {
   "leaf_offset" => method(:gen_leaf_offset),
   "leaf_nullable" => method(:gen_leaf_nullable),
   "leaf_cross" => method(:gen_leaf_cross),
+  "leaf_group" => method(:gen_leaf_group),
   "constant_folding" => method(:gen_constant_folding),
   "contradiction" => method(:gen_contradiction),
   "conjunct_order" => method(:gen_conjunct_order),
