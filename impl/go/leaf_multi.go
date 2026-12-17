@@ -12,16 +12,15 @@ type multiColumn32 struct {
 }
 
 type multiFold32 struct {
-	selection   rangeFold32
-	predicate   int
+	leafPlan32
 	inputs      []multiColumn32
 	stars, accs []*acc
 }
 
 // compileRangeFold32 has checked all operands. Keep the predicate column
 // first if it also feeds aggregates, so it can supply the selection.
-func newMultiFold32(specs []aggSpec, accs []*acc, types []colType, predicate int, f rangeFold32) *multiFold32 {
-	p := &multiFold32{selection: f, predicate: predicate, accs: accs}
+func newMultiFold32(specs []aggSpec, accs []*acc, types []colType, plan leafPlan32) *multiFold32 {
+	p := &multiFold32{leafPlan32: plan, accs: accs}
 	byColumn := make(map[int]int)
 	for i, a := range accs {
 		if a.plan == planCountStar {
@@ -40,7 +39,7 @@ func newMultiFold32(specs []aggSpec, accs []*acc, types []colType, predicate int
 		col.sum = col.sum || a.plan == planSumInt
 		col.extrema = col.extrema || a.plan == planMin || a.plan == planMax
 	}
-	if j, ok := byColumn[predicate]; ok {
+	if j, ok := byColumn[p.predicate]; ok {
 		p.inputs[0], p.inputs[j] = p.inputs[j], p.inputs[0]
 	}
 	return p
@@ -51,6 +50,9 @@ func (p *multiFold32) eligible(regions []paxRegion) bool {
 		if !regions[p.inputs[i].index].canFold32() {
 			return false
 		}
+	}
+	if p.logic != nil {
+		return p.logic.eligible(regions)
 	}
 	return p.predicate < 0 || regions[p.predicate].canFold32()
 }
@@ -72,7 +74,11 @@ func (p *multiFold32) fold(regions []paxRegion, first, end int, m *costMeter) (i
 	inputs := p.inputs
 	var match [32]byte
 	kept := end - first
-	if f.filtered {
+	if p.logic != nil {
+		var charge int64
+		kept, charge = p.logic.selectRows(regions, first, kept, &match)
+		m.Charge(charge)
+	} else if f.filtered {
 		r := &regions[p.predicate]
 		if col := &inputs[0]; col.index == p.predicate && (col.sum || col.extrema) {
 			// Only the producer's exceptions split the shared selection.

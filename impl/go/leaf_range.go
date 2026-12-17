@@ -26,17 +26,30 @@ type rangeFold32 struct {
 	filtered    bool // even a full-width comparison rejects NULLs
 }
 
+type leafPlan32 struct {
+	column, predicate int // -1 when unused
+	selection         rangeFold32
+	logic             *leafLogic32
+}
+
 // compileRangeFold32 runs after vectorizedAggEligible and operand bounds checks.
-// Return the value column and the predicate column for folds that use a
-// separate selection. Unfiltered COUNT(*) needs neither.
-func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, int, rangeFold32, bool) {
+// A compound predicate uses the shared selection even for a single operand
+// or COUNT(*) alone.
+func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (leafPlan32, bool) {
 	c, predicate := -1, -1
 	f := rangeFold32{span: math.MaxUint32}
-	if plan.filter != nil {
+	var logic *leafLogic32
+	if e := plan.filter; e != nil && e.kind != reCompare {
+		logic = compileLogic32(e, types, env, true, &f.charge)
+		if logic == nil {
+			return leafPlan32{}, false
+		}
+		f.filtered, f.mode = true, leafMulti
+	} else if e != nil {
 		var ok bool
-		predicate, f, ok = compileComparison32(plan.filter, types, env)
+		predicate, f, ok = compileComparison32(e, types, env)
 		if !ok || !leafInt32Type(&types[predicate]) {
-			return 0, 0, rangeFold32{}, false
+			return leafPlan32{}, false
 		}
 	}
 	var count, extrema bool
@@ -48,11 +61,11 @@ func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, i
 			continue
 		case planCount, planSumInt, planMin, planMax:
 			if s.operand == nil || s.operand.kind != reColumn {
-				return 0, 0, rangeFold32{}, false
+				return leafPlan32{}, false
 			}
 			if c != s.operand.index {
 				if !leafInt32Type(&types[s.operand.index]) {
-					return 0, 0, rangeFold32{}, false
+					return leafPlan32{}, false
 				}
 				if c >= 0 {
 					f.mode = leafMulti
@@ -63,11 +76,11 @@ func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, i
 			f.sum = f.sum || s.plan == planSumInt
 			extrema = extrema || s.plan == planMin || s.plan == planMax
 		default:
-			return 0, 0, rangeFold32{}, false
+			return leafPlan32{}, false
 		}
 	}
 	if f.mode == leafMulti {
-		return -1, predicate, f, true
+		return leafPlan32{column: -1, predicate: predicate, selection: f, logic: logic}, true
 	}
 	if extrema {
 		f.mode = leafExtrema
@@ -77,9 +90,9 @@ func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (int, i
 	}
 	// Only standalone extrema use a separate selection on a shared column.
 	if c < 0 || c == predicate && f.mode != leafExtrema {
-		return predicate, -1, f, true
+		return leafPlan32{column: predicate, predicate: -1, selection: f}, true
 	}
-	return c, predicate, f, true
+	return leafPlan32{column: c, predicate: predicate, selection: f}, true
 }
 
 // Bind the comparison once per execution, since the same plan can run with

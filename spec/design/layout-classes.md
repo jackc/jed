@@ -441,6 +441,20 @@ each slice of the selection by physical row position. Count and charge
 WHERE survivors once regardless of how many columns have NULLs. The
 working storage depends on the query and the fixed batch size.
 
+**Go compound filters.** For AND, OR and NOT over eligible int32
+comparisons and scalar NULL tests, follow the planned expression tree
+and [the filter short-circuit rules](cost.md#3-accrual-rules-the-cross-core-determinism-contract).
+Each node receives the positions that reach it and charges only those
+rows. Track true and false positions separately. A reached row in
+neither set is unknown. The top-level AND chain continues only on true,
+an AND in a value context continues on true or unknown, and OR continues
+on false or unknown. NOT swaps the true and false sets. Only the final
+true positions reach the aggregates. Reuse that selection for every
+column, including columns also read by the predicate. Check for enough
+cost headroom for the whole batch before folding, or resume record
+evaluation without modifying the meter or accumulators. An unsupported
+operand keeps the entire predicate on the ordinary path.
+
 **Go integer extrema.**
 The kernel covers ungrouped MIN and/or MAX of one bare int32-class
 column with class order and no stored-value validation. It reads a packed, plain region

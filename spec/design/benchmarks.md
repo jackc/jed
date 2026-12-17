@@ -35,7 +35,8 @@ except for `full_scan_cross_sum` and `full_scan_cross_count_sum`. The
 `full_scan_filtered_minmax_` and `full_scan_mixed_` queries use the same
 scratch size except for the suffixes `plain`, `cross` and `all`. The
 `full_scan_multi_` queries use scratch tables for `cross`, `offsets`
-and `counts`.
+and `counts`. The `full_scan_logic_` queries use them for `nullable`,
+`nested` and `empty`.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -384,6 +385,38 @@ In 11 isolated alternating runs the differences were 2.7% (677.3 to
 695.9 µs) and 0.1% (40.31 to 40.35 µs). A separate run of
 `mise run bench:go-leaves` matched all 50 checksums between default
 dispatch and software emulation.
+
+**Compound WHERE predicates (2026-12-17).** The `full_scan_logic_` queries
+compare the per-record evaluator at `737ec537b` with the shared selection
+bitmap for packed int32 aggregates. Times are median microseconds per
+query across five runs per binary, reversing the order on alternate
+runs and excluding setup. Go 1.28rc1, Linux amd64, Core Ultra 9 285K,
+CPU 0, `CGO_ENABLED=0`. All checksums matched. The nine existing
+aggregate controls stayed within 1.5% of baseline.
+
+| Query suffix | Rows | Before | After | Speedup |
+|---|---:|---:|---:|---:|
+| `range` | 1,000,000 | 47,700 | 1,533 | 31.1× |
+| `and` | 1,000,000 | 72,671 | 3,331 | 21.8× |
+| `or` | 1,000,000 | 79,177 | 3,381 | 23.4× |
+| `nullable` | 100,000 | 8,619 | 184.6 | 46.7× |
+| `nested` | 100,000 | 12,209 | 258.5 | 47.2× |
+| `empty` | 100,000 | 5,187 | 24.2 | 214.2× |
+
+`range` counts orders between two amount bounds. `and` and `or` combine
+amount and customer ID comparisons for four aggregates. `nullable`
+combines comparisons with NULL tests and `nested` uses a negated AND
+inside OR. Speedups include eliminating per-record evaluation. In
+`empty` the first comparison rejects the entire batch, skipping the
+right subtree and aggregate inputs.
+
+`mise run bench:go-leaves` matched all 56 checksums between default
+dispatch and software emulation. On this machine emulating `and` and
+`or` took 102.5 and 100.5 ms respectively, slower than the previous
+per-record evaluator. The unrelated `full_scan_nullable_count` took
+10.2% longer with default dispatch than with emulation. Comparing
+the previous and new binaries with default dispatch over 11 isolated
+alternating runs gave 10.49 and 10.56 µs respectively.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

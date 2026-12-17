@@ -2522,6 +2522,105 @@ setup_sql = [
   "INSERT INTO measures SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END, CASE WHEN g % 5 = 0 THEN NULL ELSE g * 179 % 60001 - 30000 END, CASE WHEN g % 3 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END, CASE WHEN g % 11 = 0 THEN NULL ELSE 42 END FROM generate_series(1, 100000) AS g"
 ]
 
+[[bench]]
+name = "full_scan_logic_range"
+description = "Two comparisons on one column with only a row count"
+dataset = "large"
+kind = "query"
+sql = "SELECT count(*) FROM orders WHERE amount >= $1 AND amount < 80000"
+warmup = 2
+iterations = 9
+seed = 4451
+expect_rows_per_iter = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 10000
+max = 70000
+
+[[bench]]
+name = "full_scan_logic_and"
+description = "AND across order columns shared by four aggregates"
+dataset = "large"
+kind = "query"
+sql = "SELECT count(*), sum(amount), min(customer_id), max(amount) FROM orders WHERE amount > $1 AND customer_id >= 20000"
+warmup = 2
+iterations = 9
+seed = 4452
+expect_rows_per_iter = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 10000
+max = 70000
+
+[[bench]]
+name = "full_scan_logic_or"
+description = "OR across order columns shared by four aggregates"
+dataset = "large"
+kind = "query"
+sql = "SELECT count(*), sum(amount), min(customer_id), max(amount) FROM orders WHERE amount > $1 OR customer_id < 20000"
+warmup = 2
+iterations = 9
+seed = 4453
+expect_rows_per_iter = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 10000
+max = 70000
+
+[[bench]]
+name = "full_scan_logic_nullable"
+description = "Independent NULL tests and comparisons on compressed columns"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), count(w), sum(w), min(w), max(w) FROM measures WHERE (k IS NULL OR k >= 0) AND (v < 0 OR v IS NULL)"
+warmup = 5
+iterations = 15
+seed = 4454
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS measures",
+  "CREATE TABLE measures (id integer PRIMARY KEY, k integer, v integer, w integer, t integer)",
+  "INSERT INTO measures SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END, CASE WHEN g % 5 = 0 THEN NULL ELSE g * 179 % 60001 - 30000 END, CASE WHEN g % 3 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END, CASE WHEN g % 11 = 0 THEN NULL ELSE 42 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_logic_nested"
+description = "Negated three-valued conjunction and a third predicate column"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(k), min(w), max(v), count(t) FROM measures WHERE NOT (k >= 0 AND v <> 0) OR w < 0"
+warmup = 5
+iterations = 15
+seed = 4455
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS measures",
+  "CREATE TABLE measures (id integer PRIMARY KEY, k integer, v integer, w integer, t integer)",
+  "INSERT INTO measures SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END, CASE WHEN g % 5 = 0 THEN NULL ELSE g * 179 % 60001 - 30000 END, CASE WHEN g % 3 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END, CASE WHEN g % 11 = 0 THEN NULL ELSE 42 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_logic_empty"
+description = "An empty left selection skips a complete right subtree"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(w) FROM measures WHERE k > 500 AND (v > 0 OR w IS NULL)"
+warmup = 5
+iterations = 15
+seed = 4456
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS measures",
+  "CREATE TABLE measures (id integer PRIMARY KEY, k integer, v integer, w integer, t integer)",
+  "INSERT INTO measures SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g * 73 % 251 - 125 END, CASE WHEN g % 5 = 0 THEN NULL ELSE g * 179 % 60001 - 30000 END, CASE WHEN g % 3 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END, CASE WHEN g % 11 = 0 THEN NULL ELSE 42 END FROM generate_series(1, 100000) AS g"
+]
+
 # Repeated signed ranges fit in one or two bytes relative to the leaf minimum.
 # Keep the same row count and schema for the filtered and unfiltered scans.
 [[bench]]

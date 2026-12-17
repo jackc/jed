@@ -96,15 +96,21 @@ func scalarSelectedTotal(r *leafRun32, match *[32]byte, first int) int64 {
 	return total
 }
 
-// Return the counts before and after excluding NULL aggregate inputs.
-// In the zeroed bitmap set only the bits for present matching values.
-func (c crossLeaf32) selectRows(first, rows int, f rangeFold32, nulls []byte, match *[32]byte) (kept, count int) {
-	r := c.filter
+// Write raw matches into a zeroed bitmap. The caller applies NULLs
+// according to the surrounding boolean expression.
+func (r *paxRegion) matchRows32(first, rows int, f rangeFold32, match *[32]byte) {
 	if r.isFOR {
 		r.matchOffsets(first, rows, f, match)
 	} else {
 		leafPlainMatches(r.body[first*4:(first+rows)*4], f, match)
 	}
+}
+
+// Return the counts before and after excluding NULL aggregate inputs.
+// In the zeroed bitmap set only the bits for present matching values.
+func (c crossLeaf32) selectRows(first, rows int, f rangeFold32, nulls []byte, match *[32]byte) (kept, count int) {
+	r := c.filter
+	r.matchRows32(first, rows, f, match)
 	// The scratch bitmap holds four full words, even for a partial run.
 	for j := 0; j < rows; j += 64 {
 		window := uint64(math.MaxUint64) << (64 - min(64, rows-j))

@@ -1,0 +1,118 @@
+# All nine combinations of TRUE, FALSE and UNKNOWN. Each scan charges
+# one page, nine reads and one output row, plus the nodes reached and
+# one charge per aggregate per survivor.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.is_null, query.set_returning, query.aggregates, types.i32, null.three_valued, expr.arithmetic, expr.case, expr.parens, resource.cost_metering, harness.params
+
+statement ok
+CREATE TABLE truths (id i32 PRIMARY KEY, p i32, q i32, v i32)
+
+statement ok
+INSERT INTO truths VALUES (1,1,1,1),(2,1,0,2),(3,1,NULL,3),(4,0,1,4),(5,0,0,5),(6,0,NULL,6),(7,NULL,1,7),(8,NULL,0,8),(9,NULL,NULL,9)
+
+# Only three rows reach the second test in a WHERE conjunction.
+# cost: 34
+query II nosort
+SELECT count(*), sum(v) FROM truths WHERE p = 1 AND q = 1
+----
+1
+1
+
+# Both FALSE and UNKNOWN reach the right of OR.
+# cost: 45
+query II nosort
+SELECT count(*), sum(v) FROM truths WHERE p = 1 OR q = 1
+----
+5
+17
+
+# Under NOT, a NULL left input still reaches the right of AND.
+# cost: 54
+query II nosort
+SELECT count(*), sum(v) FROM truths WHERE NOT (p = 1 AND q = 1)
+----
+5
+25
+
+# cost: 45
+query I nosort
+SELECT count(*) FROM truths WHERE NOT (p = 1 OR q = 1)
+----
+1
+
+# The inner AND evaluates q on six rows. The outer OR evaluates v on eight.
+# cost: 68
+query IIII nosort
+SELECT count(*), sum(v), count(p), sum(q) FROM truths WHERE (p = 1 AND q = 1) OR v > 6
+----
+4
+25
+1
+2
+
+# cost: 41
+query II nosort
+SELECT count(*), sum(v) FROM truths WHERE p = 1 AND (q = 1 OR q IS NULL)
+----
+2
+4
+
+# The entire right subtree is skipped for this batch.
+# cost: 29
+query II nosort
+SELECT count(*), sum(v) FROM truths WHERE v < 0 AND (p = 1 OR q IS NOT NULL)
+----
+0
+NULL
+
+# Different NULL patterns, width changes, exceptions at 256 and 257.
+statement ok
+CREATE TABLE samples (id i32 PRIMARY KEY, k i32, v i32, w i32)
+
+statement ok
+INSERT INTO samples SELECT g, CASE WHEN g % 3 = 0 THEN NULL ELSE g % 97 END, CASE WHEN g % 5 = 0 THEN NULL ELSE g - 120 END, CASE WHEN g % 4 = 0 THEN NULL ELSE (g - 127) * 10000001 END FROM generate_series(1, 257) AS g
+
+statement ok
+UPDATE samples SET k = 1000000000 WHERE id = 256
+
+statement ok
+UPDATE samples SET v = -1000000000 WHERE id = 257
+
+# params: 40
+# cost: 1051
+query IIIIII nosort
+SELECT count(*), count(w), sum(k), sum(v), min(w), max(w) FROM samples WHERE $1 <= k AND v < 0
+----
+31
+23
+2088
+-1000001575
+-860000086
+1300000130
+
+# params: 40
+# cost: 1886
+query IIIIII nosort
+SELECT count(*), count(w), sum(k), sum(v), min(w), max(w) FROM samples WHERE $1 <= k OR v < 0
+----
+158
+119
+1000006473
+-1000002901
+-1260000126
+1300000130
+
+query IIIII nosort
+SELECT count(*), count(w), sum(w), min(w), max(w) FROM samples WHERE (k IS NULL OR k >= 40) AND (v < 0 OR w IS NULL)
+----
+91
+47
+-27870002787
+-1240000124
+1300000130
+
+query III nosort
+SELECT count(*), count(v), sum(v) FROM samples WHERE (k < 40 OR k >= 70) AND w IS NOT NULL
+----
+88
+70
+91

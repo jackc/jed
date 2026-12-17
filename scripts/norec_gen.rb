@@ -6822,7 +6822,8 @@ end
 def gen_leaf_cross(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
-           query.aggregates types.i32 expr.arithmetic expr.case query.where_eq query.comparison_order]
+           query.aggregates types.i32 expr.arithmetic expr.case query.where_eq query.comparison_order
+           query.logical_connectives query.is_null expr.parens null.three_valued]
   out = header(seed, req, "cross-column count, sum and extrema")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32)")
   # Vary widths independently. Include matching rows with no aggregate
@@ -6866,6 +6867,26 @@ def gen_leaf_cross(seed)
     q(out, "II", "SELECT min(v), max(v) FROM t WHERE k #{sql} 0", extrema)
     arg = "CASE WHEN k #{sql} 0 THEN v ELSE NULL END"
     q(out, "II", "SELECT min(#{arg}), max(#{arg}) FROM t", extrema)
+  end
+  # Move the predicate into each aggregate operand. WHERE rejects
+  # UNKNOWN, and the corresponding CASE arm substitutes NULL.
+  {
+    "k >= 0 AND v < 0" => ->(k, v) { k && k >= 0 && v && v < 0 },
+    "k < -40 OR k > 40" => ->(k, _) { k && k.abs > 40 },
+    "(k IS NULL OR k >= 0) AND (v < 0 OR v IS NULL)" => ->(k, v) { (!k || k >= 0) && (!v || v < 0) },
+    "NOT (k >= 0 AND v <> 0)" => ->(k, v) { (k && k < 0) || v == 0 },
+    "(v >= 0 AND k < 0) OR k = 0" => ->(k, v) { (v && v >= 0 && k && k < 0) || k == 0 }
+  }.each do |pred, keep|
+    matches = rows.select { |k, v| keep.call(k, v) }
+    keys = matches.map(&:first).compact
+    values = matches.map(&:last).compact
+    expected = [matches.length, values.length, keys.empty? ? nil : keys.sum, *values.minmax]
+      .map { |v| v.nil? ? "NULL" : v.to_s }
+    q(out, "IIIII", "SELECT count(*), count(v), sum(k), min(v), max(v) FROM t WHERE #{pred}", expected)
+    args = %w[1 v k v v].zip(%w[count count sum min max]).map do |col, agg|
+      "#{agg}(CASE WHEN #{pred} THEN #{col} ELSE NULL END)"
+    end
+    q(out, "IIIII", "SELECT #{args.join(', ')} FROM t", expected)
   end
   # A threshold beyond the one-byte region can still split a two-byte
   # region or single out its exceptions. Compare with CASE on every row.

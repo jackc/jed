@@ -1,0 +1,101 @@
+package jed
+
+import (
+	"encoding/binary"
+	"math/rand"
+	"testing"
+)
+
+// Check both the physical selection and the exact number of operator
+// charges against evalFilter, including unaligned page starts and tails.
+func TestLeafLogic32(t *testing.T) {
+	const size = 263
+	rng := rand.New(rand.NewSource(782))
+	types := []colType{{Scalar: scalarInt32}, {Scalar: scalarInt32}}
+	regions := []paxRegion{
+		{width: 4, bitmap: make([]byte, 33), body: make([]byte, 4*size)},
+		{width: 4, bitmap: make([]byte, 33), isFOR: true, forBW: 1, forBase: 1<<31 - 5, forOff: make([]byte, size)},
+	}
+	var rows [size]storedRow
+	for i := range rows {
+		rows[i] = make(storedRow, 2)
+		for c := range regions {
+			v := rng.Intn(11) - 5
+			if c == 0 {
+				binary.BigEndian.PutUint32(regions[c].body[4*i:], uint32(v)^1<<31)
+			} else {
+				regions[c].forOff[i] = byte(v + 5)
+			}
+			rows[i][c] = IntValue(int64(v))
+			if rng.Intn(3) == 0 {
+				regions[c].bitmap[i/8] |= 0x80 >> (i % 8)
+				rows[i][c] = NullValue()
+			}
+		}
+	}
+	ops := []binaryOp{opEq, opNe, opGe, opGt, opLe, opLt}
+	var expr func(int) *rExpr
+	expr = func(depth int) *rExpr {
+		if depth > 0 {
+			switch rng.Intn(6) {
+			case 0, 1:
+				return &rExpr{kind: reAnd, lhs: expr(depth - 1), rhs: expr(depth - 1)}
+			case 2, 3:
+				return &rExpr{kind: reOr, lhs: expr(depth - 1), rhs: expr(depth - 1)}
+			case 4:
+				return &rExpr{kind: reNot, operand: expr(depth - 1)}
+			}
+		}
+		col := &rExpr{kind: reColumn, index: rng.Intn(2)}
+		if rng.Intn(4) == 0 {
+			return &rExpr{kind: reIsNull, operand: col, negated: rng.Intn(2) == 0}
+		}
+		return &rExpr{kind: reCompare, lhs: col, op: ops[rng.Intn(len(ops))], rhs: &rExpr{kind: reConstInt, cInt: int64(rng.Intn(13) - 6)}}
+	}
+	for n := 1; n <= 256; n++ {
+		e := expr(4)
+		var bound int64
+		p := compileLogic32(e, types, nil, true, &bound)
+		if p == nil || !p.eligible(regions) {
+			t.Fatalf("rejected filter at length %d", n)
+		}
+		first := size - n
+		var got, want [32]byte
+		count, charge := p.selectRows(regions, first, n, &got)
+		m := newMeter()
+		kept := 0
+		for i, row := range rows[first:] {
+			pass, err := e.evalFilter(row, nil, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pass {
+				kept++
+				want[i/8] |= 0x80 >> (i % 8)
+			}
+		}
+		if got != want || count != kept || charge != m.Accrued || charge > int64(n)*bound {
+			t.Fatalf("length %d got %d/%x cost %d, want %d/%x cost %d (bound %d)", n, count, got, charge, kept, want, m.Accrued, bound)
+		}
+	}
+}
+
+func TestLeafLogicCeilings(t *testing.T) {
+	t.Parallel()
+	s := laneSession(t, "logic.jed", []string{
+		"CREATE TABLE r (id i32 PRIMARY KEY, k i32, v i32, w i32)",
+		"INSERT INTO r SELECT g, CASE WHEN g%7 = 0 THEN NULL ELSE g%97 END, CASE WHEN g%3 = 0 THEN NULL ELSE g-2000 END, CASE WHEN g%5 = 0 THEN NULL ELSE (g-2000)*1000000 END FROM generate_series(1,4001) AS g",
+		"UPDATE r SET k = 2000000000 WHERE id = 256",
+		"UPDATE r SET v = -2000000000 WHERE id = 257",
+	})
+	for _, sql := range []string{
+		"SELECT count(*) FROM r WHERE k > 20 AND k < 80",
+		"SELECT sum(v), max(v) FROM r WHERE (k IS NULL OR k >= 40) AND (v < 100 OR w IS NOT NULL)",
+		"SELECT sum(w), count(*), max(v), min(k) FROM r WHERE NOT (k = 0 AND w >= 0) OR v = 2",
+		"SELECT count(k), sum(w) FROM r WHERE k = 0 OR 100 / k > 1",
+		"SELECT count(*) FROM r WHERE w IS NULL",
+	} {
+		laneSweepMaxCost(t, s, sql, 1523)
+	}
+	laneSweepLifetime(t, s, "SELECT count(*), sum(k), min(v), max(w) FROM r WHERE k <> 20 AND (v > 0 OR w IS NULL)", 2789)
+}
