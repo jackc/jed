@@ -448,8 +448,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     and a filter on a different int32 column. Compressed filters produce selection
     bitmaps directly from the offsets. All four aggregates can share one scan
     and one selection across multiple value columns. AND, OR and NOT combine
-    comparisons and NULL tests in that selection. Inline text equality and
-    inequality can feed the same aggregates, with one comparison per dictionary
+    comparisons and NULL tests in that selection. Inline text equality,
+    `C` ordering and LIKE prefixes can feed the same aggregates, with one test per dictionary
     entry and predicate. GROUP BY on a low-cardinality
     int32 key partitions the selection into group bitmaps. Larger dense
     key sets share a direct index across value columns. Sparse keys and

@@ -457,9 +457,9 @@ cost headroom for the whole batch before folding, or resume record
 evaluation without modifying the meter or accumulators. An unsupported
 operand keeps the entire predicate on the ordinary path.
 
-For inline text and other eligible varbytes equality and inequality
-tests (`=`, `<>`), reuse the [stored-span rules](packed-leaf.md)
-for constants, byte identity and length charges. A plain region supplies
+For eligible varbytes equality tests (`=`, `<>`), text ordering under
+`C` and text `LIKE` or `NOT LIKE` prefixes, reuse the [stored-span rules](packed-leaf.md)
+for constants, matches and charges. A plain region supplies
 the spans directly. A dictionary can compare each entry once per test
 and leaf, then look up the result and its length charge by row code.
 Charge each reached row, including repeated codes. An empty span is

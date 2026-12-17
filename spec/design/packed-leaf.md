@@ -488,6 +488,14 @@ expanded row vectors.
        `bpchar`, whose equality is custom, nor `json`/`jsonpath`, which have none), `k` a
        constant: equality is byte identity under every collation (collation.md §7), so the atom
        compares the body's bytes (after the `u16` length) with `k`'s bytes (a host constant's body).
+     - Go also compares inline text with a constant under `C` ordering (`<`, `<=`, `>`, `>=`,
+       either operand order). Compare the validated UTF-8 bytes lexicographically. A comparison
+       requiring collation keys stays with the ordinary evaluator.
+     - Go recognizes `col [NOT] LIKE pattern` when the bound text pattern, after any folded
+       `ESCAPE` rewrite, consists of literal characters followed by one or more unescaped
+       percent signs. Remove backslash quoting from the literal prefix once. An empty prefix
+       matches every non-NULL string. Leave other patterns, dangling escapes and `ILIKE` to
+       the matcher so errors still depend on the characters reached (grammar.md §22).
      - `col @> k` / `col <@ k` / `col && k` (either operand order) over an array whose element
        type is one of the above or of an integer class's integer types (`text[]` / `bytea[]` /
        `i16[]` / `i32[]` / `i64[]`; the temporal types of an integer class are layout-classes.md
@@ -501,9 +509,10 @@ expanded row vectors.
      the leaf generic. It is evaluated **once** at compile time with a private meter; its value is
      encoded and its charge is replayed per evaluated row, so a per-row atom charges exactly what the
      evaluator charges for the same subtree: the node's operator charge, the constant's replayed
-     charge, and for `=`/`<>` the data-dependent `varlen_compare × (max(min(W_col, W_k), 1) − 1)`
+     charge, and for equality and ordering the data-dependent `varlen_compare × (max(min(W_col, W_k), 1) − 1)`
      (`W` = code points of text, bytes of bytea or of a host body; nothing extra for a NULL operand) — the code points
-     counted from the UTF-8 bytes. A constant whose value does not fit the column (a NULL `k`, an
+     counted from the UTF-8 bytes. LIKE charges only the operator and its operands.
+     A constant whose value does not fit the column (a NULL `k`, an
      integer outside the element type, an element too long for a `u16` length) keeps the leaf
      generic.
      **Fallback.** An atom evaluates through the ordinary evaluator over the resolved value whenever
@@ -512,7 +521,7 @@ expanded row vectors.
      a malformed array header). So a malformed inline body still surfaces `XX001` through the decoder,
      and results, charges, and errors are those of the evaluator by construction.
   3. **Aggregates.** `COUNT(col)` folds the column's nullness only — no value is decoded; every other
-     eligible aggregate operand resolves its value. Go can also feed the byte equality and NULL
+     eligible aggregate operand resolves its value. Go can also feed byte comparisons, LIKE prefixes and NULL
      atoms into the [shared batch selection](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
      for packed integer aggregates.
   4. **Projection lane — survivors only.** With a `WHERE`, the projection lane now evaluates the span
@@ -530,7 +539,7 @@ expanded row vectors.
   rows **and** cost — plus the `varwidth_span` NoREC relation pairing each atom shape with a spelling
   the span compiler does not recognize (conformance.md §8).
   Deferred follow-ons (none foreclosed): span atoms on the row-path scans that the lanes do not take
-  (an `ORDER BY` / `LIMIT` streaming scan, joins), ordering comparisons, `LIKE 'prefix%'`,
+  (an `ORDER BY` / `LIMIT` streaming scan, joins), text ordering and LIKE prefixes in Rust and TypeScript,
   the GIN-relevant `jsonb` operators and fixed-width comparisons outside the packed integer folds.
 
 - **Track A5 — the lanes widened (2026-11).** *Rows, cost, and bytes are unchanged. Items 2, 3, 5 and

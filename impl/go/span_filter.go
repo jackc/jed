@@ -146,8 +146,10 @@ type spanAtomKind uint8
 const (
 	// atomNullTest: col IS [NOT] NULL over a non-composite column.
 	atomNullTest spanAtomKind = iota
-	// atomBytesEq: col = k / col <> k over text or bytea.
+	// Byte equality, C text ordering, or a literal LIKE prefix.
 	atomBytesEq
+	atomBytesOrder
+	atomLikePrefix
 	// atomArrayOp: array containment / overlap against a constant array.
 	atomArrayOp
 )
@@ -174,9 +176,11 @@ type spanAtom struct {
 	expr    *rExpr
 	col     int
 	kind    spanAtomKind
-	negated bool // atomNullTest, atomBytesEq
-	// atomBytesEq: k is the constant's payload bytes, kWidth its varlen_compare width (code points or
-	// bytes). atomArrayOp: kElems holds the constant's non-NULL element bodies (encoded exactly as
+	negated bool     // atomNullTest, atomBytesEq, atomLikePrefix
+	cmp     binaryOp // atomBytesOrder, normalized to column on the left
+	// k is the constant payload or literal prefix. kWidth is the varlen_compare width
+	// (code points or bytes), zero for LIKE. For atomArrayOp, kElems holds
+	// the constant's non-NULL element bodies (encoded exactly as
 	// stored), kHasNull whether it has a NULL element. base is the operator charge plus the constant
 	// operand's replayed charge.
 	text     bool
@@ -280,7 +284,29 @@ func (a *spanAtom) lengthCost(payload []byte) int64 {
 }
 
 func (a *spanAtom) matchesBytes(payload []byte) bool {
-	return bytes.Equal(payload, a.k) != a.negated
+	// Keep byte equality small enough to inline in both consumers.
+	if a.kind == atomBytesEq {
+		return (string(payload) == string(a.k)) != a.negated
+	}
+	return a.matchesText(payload)
+}
+
+func (a *spanAtom) matchesText(payload []byte) bool {
+	if a.kind == atomLikePrefix {
+		return bytes.HasPrefix(payload, a.k) != a.negated
+	}
+	order := bytes.Compare(payload, a.k)
+	switch a.cmp {
+	case opLt:
+		return order < 0
+	case opLe:
+		return order <= 0
+	case opGt:
+		return order > 0
+	case opGe:
+		return order >= 0
+	}
+	panic("BUG: invalid stored byte comparison")
 }
 
 // evalSpan evaluates on the stored bytes, charging exactly what the evaluator charges for this leaf;
@@ -307,7 +333,7 @@ func (a *spanAtom) evalSpan(n *pnode, i int, m *costMeter) (keep, ok bool, err e
 		m.Charge(a.base)
 		return false, true, nil
 	}
-	if a.kind == atomBytesEq {
+	if a.kind == atomBytesEq || a.kind == atomBytesOrder || a.kind == atomLikePrefix {
 		payload, ok := a.inlineBytes(span)
 		if !ok {
 			return false, false, nil
@@ -316,7 +342,9 @@ func (a *spanAtom) evalSpan(n *pnode, i int, m *costMeter) (keep, ok bool, err e
 			return false, false, err
 		}
 		m.Charge(a.base)
-		m.Charge(a.lengthCost(payload))
+		if a.kind != atomLikePrefix {
+			m.Charge(a.lengthCost(payload))
+		}
 		if err := m.Guard(); err != nil {
 			return false, false, err
 		}
@@ -491,6 +519,33 @@ func constantOperand(e *rExpr, env *evalEnv) (Value, int64, bool) {
 	return v, m.Accrued, true
 }
 
+// The resolver rewrites ESCAPE to the default backslash syntax. Only
+// accept a literal followed by one or more wildcards matching any suffix.
+// In particular, leave a dangling escape to likeMatch: it may never be reached.
+func likePrefix(pattern string) ([]byte, bool) {
+	if len(pattern) == 0 || pattern[len(pattern)-1] != '%' {
+		return nil, false
+	}
+	var prefix []byte
+	escaped, suffix := false, false
+	for _, r := range pattern {
+		switch {
+		case escaped:
+			escaped = false
+		case r == '%':
+			suffix = true
+			continue
+		case suffix || r == '_':
+			return nil, false
+		case r == '\\':
+			escaped = true
+			continue
+		}
+		prefix = utf8.AppendRune(prefix, r)
+	}
+	return prefix, suffix
+}
+
 func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *spanAtom {
 	column := func(x *rExpr) (int, bool) {
 		if x != nil && x.kind == reColumn && x.index >= 0 && x.index < len(mask) && mask[x.index] && x.index < len(colTypes) {
@@ -507,10 +562,29 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 			return nil
 		}
 		return &spanAtom{expr: e, col: col, kind: atomNullTest, negated: e.negated}
-	case reCompare:
-		if e.op != opEq && e.op != opNe {
+	case reLike:
+		col, ok := column(e.lhs)
+		if !ok || e.insensitive || e.collation != nil {
 			return nil
 		}
+		t := colTypes[col]
+		if !isScalar(t) || t.Host != nil || !t.Scalar.IsText() || !t.Scalar.isClass(layoutVarbytes) {
+			return nil
+		}
+		k, charge, ok := constantOperand(e.rhs, env)
+		if !ok || k.kind != ValText {
+			return nil
+		}
+		prefix, ok := likePrefix(k.str())
+		if !ok {
+			return nil
+		}
+		return &spanAtom{
+			expr: e, col: col, kind: atomLikePrefix, text: true, k: prefix,
+			negated: e.negated, base: costs.OperatorEval + charge,
+		}
+	case reCompare:
+		op := e.op
 		col, other := 0, (*rExpr)(nil)
 		if c, ok := column(e.lhs); ok {
 			if _, ok2 := column(e.rhs); ok2 {
@@ -518,15 +592,24 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 			}
 			col, other = c, e.rhs
 		} else if c, ok := column(e.rhs); ok {
-			col, other = c, e.lhs
+			col, other, op = c, e.lhs, flipCompare(op)
 		} else {
 			return nil
 		}
-		// Only a varbytes column using its class's equality has a byte-identity atom; any other
-		// column returns before the constant is evaluated or an atom allocated (this compiles per
-		// execution).
 		t := colTypes[col]
 		builtinVarbytes := isScalar(t) && t.Host == nil && t.Scalar.isClass(layoutVarbytes) && t.Scalar.usesClassEquality()
+		kind := atomBytesEq
+		switch op {
+		case opEq, opNe:
+		case opLt, opLe, opGt, opGe:
+			layout, ok := t.Scalar.layout()
+			if e.collation != nil || !builtinVarbytes || !t.Scalar.IsText() || !ok || layout.order != ruleClass {
+				return nil
+			}
+			kind = atomBytesOrder
+		default:
+			return nil
+		}
 		// A host column's stored bytes are a varbytes body only when its use stores in varbytes, and
 		// its comparison is metered as varbytes only when its type is of that class (layout-classes.md
 		// §13.7 7i items 3, 4): a class rule may make the two differ, and then there is no atom.
@@ -538,7 +621,7 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		if !ok {
 			return nil
 		}
-		a := &spanAtom{expr: e, col: col, kind: atomBytesEq, negated: e.op == opNe, base: operatorCost(e.op.catalogName()) + charge}
+		a := &spanAtom{expr: e, col: col, kind: kind, cmp: op, negated: op == opNe, base: operatorCost(e.op.catalogName()) + charge}
 		switch {
 		// A varbytes type using its class's equality — byte identity (layout-classes.md §3): text (not
 		// bpchar, whose equality is custom; not json, which has none).

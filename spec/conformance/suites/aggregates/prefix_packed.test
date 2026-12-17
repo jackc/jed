@@ -1,0 +1,108 @@
+# Text order and LIKE in integer aggregate selections. The single-page
+# scan and output cost 13 units before predicates and accumulations.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.is_null, query.aggregates, query.group_by, query.order_by, types.i32, types.text, null.three_valued, expr.like, expr.like_escape, expr.ilike, expr.parens, resource.cost_metering, harness.params
+
+statement ok
+CREATE TABLE labels (id i32 PRIMARY KEY, s text, k i32, v i32)
+
+statement ok
+INSERT INTO labels VALUES (1,NULL,1,10),(2,'',2,20),(3,'a',1,30),(4,'ab',2,40),(5,'a%z',1,50),(6,'a_b',2,NULL),(7,'café',1,70),(8,'東',2,80),(9,'東京',1,90),(10,'東京駅',NULL,100),(11,'a\b',1,110)
+
+# Eleven LIKE charges and five accumulations on each of five matches.
+# params: 'a%'
+# cost: 49
+query IIIII nosort
+SELECT count(*), count(v), sum(v), min(v), max(v) FROM labels WHERE s LIKE $1
+----
+5
+4
+230
+30
+110
+
+# Seven operands have at least two code points. '東' has only one.
+# params: '東京'
+# cost: 39
+query IIII nosort
+SELECT count(*), sum(v), min(v), max(v) FROM labels WHERE s >= $1
+----
+2
+190
+90
+100
+
+query II nosort
+SELECT count(*), sum(v) FROM labels WHERE 'a' <= s AND 'b' > s
+----
+5
+230
+
+query II nosort
+SELECT count(*), sum(v) FROM labels WHERE s NOT LIKE 'a%%'
+----
+5
+360
+
+# The empty prefix includes the empty string and excludes NULL.
+# cost: 34
+query I nosort
+SELECT count(*) FROM labels WHERE s LIKE '%'
+----
+10
+
+# Escaped wildcards and backslashes are literal prefix characters.
+query II nosort
+SELECT count(*), sum(v) FROM labels WHERE s LIKE 'a\%%' OR s LIKE 'a\\%'
+----
+2
+160
+
+query II nosort
+SELECT count(*), count(v) FROM labels WHERE s LIKE 'a#_%' ESCAPE '#'
+----
+1
+0
+
+query IIIIII nosort
+SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM labels WHERE (s >= 'a' AND s < 'b') OR s LIKE '東%' GROUP BY k ORDER BY k
+----
+1
+4
+4
+280
+30
+110
+2
+3
+2
+120
+40
+80
+NULL
+1
+1
+100
+100
+100
+
+query II nosort
+SELECT count(*), sum(v) FROM labels WHERE NOT (s > 'café' OR v <= 40) OR s IS NULL
+----
+4
+240
+
+# A wildcard inside the pattern, a case fold and an escaped final %
+# each require the regular matcher.
+query II nosort
+SELECT count(*), sum(v) FROM labels WHERE s LIKE 'a_%' AND s ILIKE 'A%' AND s NOT LIKE 'a\%'
+----
+4
+200
+
+query I nosort
+SELECT count(*) FROM labels WHERE s LIKE 'xyz\'
+----
+0
+
+statement error 22025
+SELECT count(*) FROM labels WHERE s LIKE 'a\'

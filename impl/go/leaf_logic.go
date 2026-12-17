@@ -45,7 +45,7 @@ func compileLeafPredicate(e *rExpr, types []colType, mask []bool, env *evalEnv, 
 		if p.left == nil {
 			return nil
 		}
-	case reIsNull, reCompare:
+	case reIsNull, reCompare, reLike:
 		if e.kind == reCompare {
 			if e.collation != nil {
 				return nil
@@ -68,7 +68,7 @@ func compileLeafPredicate(e *rExpr, types []colType, mask []bool, env *evalEnv, 
 			return nil
 		}
 		p.bytes = &leafBytes{atom: a}
-		if a.kind == atomBytesEq {
+		if a.kind != atomNullTest {
 			p.charge = a.base
 			*bound += costs.VarlenCompare * int64(max(0, a.kWidth-1))
 		}

@@ -70,8 +70,16 @@ func TestLeafLogic(t *testing.T) {
 			return &rExpr{kind: reIsNull, operand: col, negated: rng.Intn(2) == 0}
 		}
 		if col.index >= 2 {
+			if rng.Intn(3) == 0 {
+				patterns := []string{"%", "東%", "東京!%%", "a\x00%", "á%", "missing%"}
+				return &rExpr{kind: reLike, lhs: col, negated: rng.Intn(2) == 0, rhs: &rExpr{kind: reConstText, cText: patterns[rng.Intn(len(patterns))]}}
+			}
 			k := values[1+rng.Intn(len(values)-1)]
-			return &rExpr{kind: reCompare, lhs: col, op: ops[rng.Intn(2)], rhs: &rExpr{kind: reConstText, cText: k.str()}}
+			e := &rExpr{kind: reCompare, lhs: col, op: ops[rng.Intn(len(ops))], rhs: &rExpr{kind: reConstText, cText: k.str()}}
+			if rng.Intn(2) == 0 {
+				e.lhs, e.rhs = e.rhs, e.lhs
+			}
+			return e
 		}
 		return &rExpr{kind: reCompare, lhs: col, op: ops[rng.Intn(len(ops))], rhs: &rExpr{kind: reConstInt, cInt: int64(rng.Intn(13) - 6)}}
 	}

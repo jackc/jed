@@ -2724,6 +2724,108 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_prefix_order"
+description = "C text ordering over repeated statuses"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v), min(v), max(v) FROM shipments WHERE status >= 'shipped'"
+warmup = 3
+iterations = 11
+seed = 4571
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS shipments",
+  "CREATE TABLE shipments (id integer PRIMARY KEY, status text, k integer, v integer, w integer)",
+  "INSERT INTO shipments SELECT g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 3 = 0 THEN 'shipped' WHEN g % 5 = 0 THEN '東京' ELSE 'pending' END, (g % 64) * 4096, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, CASE WHEN g % 13 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_prefix_like"
+description = "Literal prefix over repeated statuses"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v), min(v), max(v) FROM shipments WHERE status LIKE 'ship%'"
+warmup = 3
+iterations = 11
+seed = 4572
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS shipments",
+  "CREATE TABLE shipments (id integer PRIMARY KEY, status text, k integer, v integer, w integer)",
+  "INSERT INTO shipments SELECT g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 3 = 0 THEN 'shipped' WHEN g % 5 = 0 THEN '東京' ELSE 'pending' END, (g % 64) * 4096, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, CASE WHEN g % 13 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_prefix_mixed"
+description = "Reversed lower bound, upper bound, NOT LIKE and integer comparison"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), count(v), sum(v), min(w), max(w) FROM shipments WHERE 'pending' <= status AND status < 't' AND status NOT LIKE 'ship%' AND v > 0"
+warmup = 3
+iterations = 11
+seed = 4573
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS shipments",
+  "CREATE TABLE shipments (id integer PRIMARY KEY, status text, k integer, v integer, w integer)",
+  "INSERT INTO shipments SELECT g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 3 = 0 THEN 'shipped' WHEN g % 5 = 0 THEN '東京' ELSE 'pending' END, (g % 64) * 4096, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, CASE WHEN g % 13 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_prefix_group"
+description = "Unicode prefix or NULL feeding sparse integer groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), sum(v), min(v), max(w) FROM shipments WHERE status LIKE '東%' OR status IS NULL GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4574
+expect_rows_per_iter = 64
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS shipments",
+  "CREATE TABLE shipments (id integer PRIMARY KEY, status text, k integer, v integer, w integer)",
+  "INSERT INTO shipments SELECT g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 3 = 0 THEN 'shipped' WHEN g % 5 = 0 THEN '東京' ELSE 'pending' END, (g % 64) * 4096, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, CASE WHEN g % 13 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_prefix_unique"
+description = "Literal prefix on unique short strings"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v), min(v), max(v) FROM shipments WHERE status LIKE '12%'"
+warmup = 3
+iterations = 11
+seed = 4575
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS shipments",
+  "CREATE TABLE shipments (id integer PRIMARY KEY, status text, k integer, v integer, w integer)",
+  "INSERT INTO shipments SELECT g, g::text, (g % 64) * 4096, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, CASE WHEN g % 13 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_prefix_range"
+description = "Lexicographic interval on unique short strings"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v), min(v), max(v) FROM shipments WHERE status >= '12' AND status < '13'"
+warmup = 3
+iterations = 11
+seed = 4576
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS shipments",
+  "CREATE TABLE shipments (id integer PRIMARY KEY, status text, k integer, v integer, w integer)",
+  "INSERT INTO shipments SELECT g, g::text, (g % 64) * 4096, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, CASE WHEN g % 13 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_group_count"
 description = "Count rows in four narrow integer groups"
 dataset = "scratch"

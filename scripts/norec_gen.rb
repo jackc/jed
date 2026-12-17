@@ -6988,12 +6988,12 @@ def gen_leaf_text(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.group_by query.order_by query.where_eq query.comparison_order
-           query.logical_connectives query.is_null expr.text_concat types.i32 types.text]
+           query.logical_connectives query.is_null expr.text_concat expr.like types.i32 types.text]
   out = header(seed, req, "text selections for integer aggregates")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s text, k i32, v i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
   rows = Array.new(1300) do |id|
-    s = [nil, "", "東京", "café", "a"].sample(random: rng)
+    s = [nil, "", "東", "東京", "東京駅", "café", "a", "abc", "a_x", "a%z"].sample(random: rng)
     s = id.to_s if seed.even? && id.odd?
     k = rng.rand(9).zero? ? nil : rng.rand(seed.odd? ? 5 : 65) * 4096
     v = rng.rand(5).zero? ? nil : rng.rand(-1000..1000)
@@ -7011,9 +7011,22 @@ def gen_leaf_text(seed)
     vs = groups[k].map(&:last).compact
     [k, groups[k].length, vs.length, vs.empty? ? nil : vs.sum, *vs.minmax].map(&str)
   end
+  # Equality at the lower bound, strict upper bound, escaped underscore
+  # and a multibyte prefix. A NULL s reaches the right side of OR.
+  selected = rows.select { |_, s, _, v| s && s >= "a" && s < "b" && !s.start_with?("a_") && v && v > 0 }
+  positive = selected.map(&:last)
+  range_expected = [positive.length, positive.empty? ? nil : positive.sum, *positive.minmax].map(&str)
+  by_key = rows.select { |_, s, _, v| s&.start_with?("東") || v.nil? }.group_by { |r| r[2] }
+  prefix_expected = by_key.keys.sort_by { |k| k || (1 << 31) }.flat_map do |k|
+    amounts = by_key[k].map(&:last).compact
+    [k, by_key[k].length, amounts.empty? ? nil : amounts.sum].map(&str)
+  end
   ["s", "(s || '')"].each do |expr|
     q(out, "IIII", "SELECT count(*), sum(v), min(v), max(v) FROM t WHERE #{expr} = '東京' AND v > 0", expected)
     q(out, "IIIIII", "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM t WHERE 'café' <> #{expr} OR v IS NULL GROUP BY k ORDER BY k", grouped)
+    condition = "'a' <= #{expr} AND #{expr} < 'b' AND #{expr} NOT LIKE 'a\\_%' AND v > 0"
+    q(out, "IIII", "SELECT count(*), sum(v), min(v), max(v) FROM t WHERE #{condition}", range_expected)
+    q(out, "III", "SELECT k, count(*), sum(v) FROM t WHERE #{expr} LIKE '東%' OR v IS NULL GROUP BY k ORDER BY k", prefix_expected)
   end
   out.join("\n") + "\n"
 end

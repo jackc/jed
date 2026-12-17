@@ -36,8 +36,8 @@ except for `full_scan_cross_sum` and `full_scan_cross_count_sum`. The
 scratch size except for the suffixes `plain`, `cross` and `all`. The
 `full_scan_multi_` queries use scratch tables for `cross`, `offsets`
 and `counts`. The `full_scan_logic_` queries use them for `nullable`,
-`nested` and `empty`. All `full_scan_group_` and `full_scan_text_`
-queries use 100,000-row scratch tables.
+`nested` and `empty`. All `full_scan_group_`, `full_scan_text_` and
+`full_scan_prefix_` queries use 100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -551,6 +551,35 @@ The largest slowdown among the twelve integer controls was 7.1% on
 1,232 µs (+2.5%). Of the six controls repeated in isolation, the largest
 slowdown was 3.1% on `logic_range`. The empty selection in `logic_empty`
 took 24.2 versus 23.8 µs.
+
+**Go text ordering and LIKE prefixes (2026-12-17).** The `full_scan_prefix_`
+queries compare `1acc1ace2` with stored text ordering and prefix tests
+feeding the shared bitmap. Each query scans 100,000 rows. Times are
+median microseconds per query across five runs per binary, alternating
+order and excluding setup. Go 1.28rc1, Linux amd64, Core Ultra 9 285K,
+CPU 0, `CGO_ENABLED=0`. All six queries and six existing text controls
+matched checksums on every run.
+
+| Query suffix | Predicate or workload | Before | After | Speedup |
+|---|---|---:|---:|---:|
+| `order` | Repeated status `>= 'shipped'` | 11,867 | 281 | 42.2× |
+| `like` | Repeated status `LIKE 'ship%'` | 10,644 | 277 | 38.5× |
+| `mixed` | Text range, NOT LIKE and integer comparison | 19,937 | 689 | 28.9× |
+| `group` | Unicode prefix or NULL, 64 sparse integer groups | 12,144 | 727 | 16.7× |
+| `unique` | Unique strings matching `LIKE '12%'` | 8,030 | 1,171 | 6.9× |
+| `range` | The same strings in `['12', '13')` | 12,110 | 2,763 | 4.4× |
+
+Text tests operate on UTF-8 bytes in both SIMD modes. The ratios above
+include skipping value construction and reusing dictionary comparisons.
+In a separate `mise run bench:go-leaves` run, default dispatch was 5.7×
+to 8.3× faster than emulation for `mixed`, `group` and `order`. For the
+other three queries the difference was within 4.4%. All 84 checksums matched.
+
+The largest slowdown among the six controls was 5.0% for
+`full_scan_text_unique` (1,291 to 1,355 µs). Its eleven-run isolated
+comparison varied from 7.3% slower in an earlier series to 0.2% faster
+in the final series (1,382 to 1,380 µs). The other two isolated controls,
+`full_scan_text_all` and `full_scan_text_group`, were within 1%.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

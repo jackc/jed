@@ -29,7 +29,10 @@ func TestLeafTextBinding(t *testing.T) {
 			t.Fatalf("stale dictionary, got %d matches", n)
 		}
 	}
-	for _, span := range [][]byte{{0, 0, 3, 'h', 'i'}, {tagInlineBare, 0xff}, {1}, {2}, {3}} {
+	for _, span := range [][]byte{
+		{0}, {0, 0}, {0, 0, 3, 'h', 'i'}, {0, 0, 1, 'h', 'i'},
+		{tagInlineBare, 0xff}, {1}, {2}, {3},
+	} {
 		r.body = span
 		r.ends = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, uint32(len(span))), uint32(len(span)))
 		if fold.bindFilter(l) {
@@ -51,7 +54,53 @@ func TestLeafTextCeilings(t *testing.T) {
 	sql := "SELECT count(*), sum(v), min(v), max(k) FROM r WHERE s = '東京' AND (v > 10 OR v IS NULL)"
 	laneSweepMaxCost(t, s, sql, 653)
 	laneSweepLifetime(t, s, sql, 1231)
+	laneSweepMaxCost(t, s, "SELECT sum(v), min(k), max(v) FROM r WHERE s >= 'café' AND (s NOT LIKE '東%' OR v < 0)", 967)
+	laneSweepLifetime(t, s, "SELECT count(*), sum(v) FROM r WHERE s LIKE 'caf%' OR '東京' <= s", 1231)
 	grouped := "SELECT k, count(v), sum(v), min(v), max(v) FROM r WHERE NOT (s <> 'café' AND v >= 0) OR s IS NULL GROUP BY k ORDER BY k"
 	laneSweepMaxCost(t, s, grouped, 1373)
 	laneCheckUnderBudgets(t, s, grouped)
+}
+
+// Compare the compiled prefix against the ordinary matcher, including
+// literal wildcards and the boundary between escapes and the suffix.
+func TestLeafTextPrefix(t *testing.T) {
+	col := &rExpr{kind: reColumn}
+	types := []colType{{Scalar: scalarText}}
+	bind := func(e *rExpr) *leafPredicate {
+		var bound int64
+		return compileLeafPredicate(e, types, []bool{true}, nil, true, &bound)
+	}
+	like := func(pattern string) *rExpr {
+		return &rExpr{kind: reLike, lhs: col, rhs: &rExpr{kind: reConstText, cText: pattern}}
+	}
+	for _, pattern := range []string{"%", "abc%%", `a\%%`, `a\_%`, `a\\%`, `\東%`, `東\%\_%%`, "😀%"} {
+		e := like(pattern)
+		for _, e.negated = range []bool{false, true} {
+			p := bind(e)
+			if p == nil || p.bytes == nil || p.bytes.atom.kind != atomLikePrefix {
+				t.Fatalf("declined prefix %q", pattern)
+			}
+			for _, s := range []string{"", "a", "abc", "abcd", "a%z", "a_", `a\b`, "東京", "東%_", "😀x"} {
+				want, err := likeMatch(s, pattern)
+				got := p.bytes.compare([]byte(s), false)
+				if err != nil || got.yes != (want != e.negated) || got.no == got.yes || got.extra != 0 {
+					t.Fatalf("prefix %q, subject %q, negated %v: got %+v, matcher %v, %v", pattern, s, e.negated, got, want, err)
+				}
+			}
+		}
+	}
+	for _, pattern := range []string{"", "literal", `a\%`, `a\`, `%\%`, "a_b%", "a%b%", "%_", "a%_%"} {
+		if bind(like(pattern)) != nil {
+			t.Fatalf("accepted non-prefix %q", pattern)
+		}
+	}
+	e := like("A%")
+	e.insensitive = true
+	if bind(e) != nil {
+		t.Fatal("ILIKE requires case folding")
+	}
+	e = &rExpr{kind: reCompare, op: opLt, lhs: col, rhs: &rExpr{kind: reConstText, cText: "z"}, collation: &compiledCollation{}}
+	if bind(e) != nil || compileSpanAtom(e, types, []bool{true}, nil) != nil {
+		t.Fatal("collated ordering requires a sort key")
+	}
 }

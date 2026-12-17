@@ -60,6 +60,8 @@ var varwidthQueries = []string{
 	"SELECT sum(n), min(n), max(n) FROM vt WHERE n >= 0 OR s = 'ñandú'",
 	"SELECT count(*), sum(n) FROM vt WHERE n < 0 AND s <> 'v3'",
 	"SELECT count(*), sum(n) FROM vt WHERE s = 'v3' OR b IS NOT NULL",
+	"SELECT count(*), sum(n) FROM vt WHERE s >= 'v2' AND s NOT LIKE 'v1%'",
+	"SELECT id FROM vt WHERE s LIKE 'v%' AND 'v4' > s",
 	// Array atoms (constant on either side; NULL elements; empty; multidimensional; ints).
 	"SELECT count(*) FROM vt WHERE tags @> '{a}'::text[]",
 	"SELECT count(*) FROM vt WHERE tags @> ARRAY['a']",
@@ -143,6 +145,9 @@ func varwidthCheckAll(t *testing.T, s *Session) {
 	// A bind parameter is a row-independent constant too.
 	varwidthCheck(t, s, "SELECT count(*) FROM vt WHERE s = $1", []Value{TextValue("v4")})
 	varwidthCheck(t, s, "SELECT id FROM vt WHERE s <> $1 AND n = 3", []Value{TextValue("v3")})
+	for _, pattern := range []Value{TextValue("v1%"), TextValue("v_"), TextValue("%"), NullValue()} {
+		varwidthCheck(t, s, "SELECT count(*), sum(n) FROM vt WHERE s LIKE $1 AND $2 <= s", []Value{pattern, TextValue("v10")})
+	}
 }
 
 func TestVarwidthLanesMatchRowPath(t *testing.T) {
