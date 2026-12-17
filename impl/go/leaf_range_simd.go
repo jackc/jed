@@ -1,4 +1,4 @@
-//go:build goexperiment.simd
+//go:build go1.28 && goexperiment.simd
 
 package jed
 

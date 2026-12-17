@@ -1,4 +1,4 @@
-//go:build goexperiment.simd && !amd64
+//go:build go1.28 && goexperiment.simd && !amd64
 
 package jed
 

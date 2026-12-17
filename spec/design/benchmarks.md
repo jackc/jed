@@ -23,7 +23,9 @@ is the permanent blocking-sort top-k lane: one million fixed
 rows, K=100, cross-engine checksum equality, and the scan-dominated timing/memory payoff. This document is the
 canonical record for the `bench/` subsystem.
 
-**Go packed integer folds.** `mise run bench:go-leaves` builds the default scalar
+**Go packed integer folds.** Use the pinned Go 1.28 toolchain for this comparison.
+On Go 1.27 both builds now select the scalar fold. The earlier measurements
+below used Go 1.27's experimental SIMD package. `mise run bench:go-leaves` builds the default scalar
 and opt-in SIMD executables, prepares the jed datasets and compares the
 `full_scan_` queries and `index_range_nonselective` with the standard checksum and
 diff reporter. The `full_scan_offset_`, `full_scan_nullable_` and

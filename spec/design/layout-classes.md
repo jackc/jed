@@ -415,7 +415,9 @@ Because results, cost and errors are fixed by §7.3, cores may differ here freel
 no SIMD is fully conforming.
 
 **Go experiment — integer extrema.** Compare the existing per-record walk with a scalar
-leaf fold and the same fold built with Go 1.27's `GOEXPERIMENT=simd` (`goexperiment.simd`).
+leaf fold and the same fold built with `GOEXPERIMENT=simd` on Go 1.28 or later.
+Only the SIMD files require Go 1.28. Go 1.27 uses the scalar fold even with
+the experiment enabled.
 The first kernel covers ungrouped, unfiltered MIN and/or MAX of one bare int32-class
 column with class order and no stored-value validation. It reads a packed, plain region
 without NULLs once for both extrema. Unsigned order of the big-endian sign-flipped
