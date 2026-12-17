@@ -466,7 +466,11 @@ run = "cargo test --release --manifest-path impl/rust/Cargo.toml"
 [tasks."unit:go"]
 description = "Run the Go core's unit tests"
 dir = "{{config_root}}/impl/go"
-run = ["go test ./...", "go test -tags jedtooling ./cmd/..."]
+run = [
+  "go test ./...",
+  "GODEBUG=simd=0 go test -count=1 -run '^TestLeaf(MinMax|Range|Offset|Nullable|Cross)' .",
+  "go test -tags jedtooling ./cmd/...",
+]
 
 [tasks."unit:ts"]
 description = "Run the TS core's unit tests"
@@ -761,22 +765,20 @@ run = 'ruby scripts/bench_diff.rb ${usage_dir:+"$usage_dir"} ${usage_baseline:+"
 
 [tasks."bench:go-leaves"]
 alias = "bench:go-minmax"
-description = "Compare Go scalar and SIMD int32 extrema and COUNT/SUM, including filters on a second column"
+description = "Compare Go's default and emulated SIMD on int32 extrema and COUNT/SUM"
 run = '''
-if ! (cd impl/go && CGO_ENABLED=0 GOEXPERIMENT=simd go list -json=Imports .) | grep -q '"simd"'; then
-  echo "bench:go-leaves requires Go 1.28 or later to select the SIMD kernels" >&2
-  exit 1
-fi
 dir="bench/results/go-leaves/$(date -u +%Y%m%d-%H%M%S)"
-mkdir -p "$dir/scalar" "$dir/simd"
-(cd bench/go && CGO_ENABLED=0 GOEXPERIMENT= go build -o bin/ ./cmd/bench-setup ./cmd/bench-jed)
-(cd bench/go && CGO_ENABLED=0 GOEXPERIMENT=simd go build -o bin/bench-jed-simd ./cmd/bench-jed)
+mkdir -p "$dir/emulated" "$dir/default"
+(cd bench/go && CGO_ENABLED=0 go build -o bin/ ./cmd/bench-setup ./cmd/bench-jed)
 bench/go/bin/bench-setup bench/corpus bench/data --engine jed
-bench/go/bin/bench-jed bench/corpus bench/data "$dir/scalar/go-jed.jsonl" full_scan_
-bench/go/bin/bench-jed bench/corpus bench/data "$dir/scalar/go-count.jsonl" index_range_nonselective
-bench/go/bin/bench-jed-simd bench/corpus bench/data "$dir/simd/go-jed.jsonl" full_scan_
-bench/go/bin/bench-jed-simd bench/corpus bench/data "$dir/simd/go-count.jsonl" index_range_nonselective
-ruby scripts/bench_diff.rb "$dir/simd" "$dir/scalar"
+for mode in emulated default; do
+  (
+    if [ "$mode" = emulated ]; then export GODEBUG="${GODEBUG:+$GODEBUG,}simd=0"; fi
+    bench/go/bin/bench-jed bench/corpus bench/data "$dir/$mode/go-jed.jsonl" full_scan_
+    bench/go/bin/bench-jed bench/corpus bench/data "$dir/$mode/go-count.jsonl" index_range_nonselective
+  )
+done
+ruby scripts/bench_diff.rb "$dir/default" "$dir/emulated"
 '''
 
 [tasks."bench:spill"]

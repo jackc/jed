@@ -1,5 +1,3 @@
-//go:build go1.28 && goexperiment.simd
-
 package jed
 
 import (
@@ -11,11 +9,9 @@ import (
 func leafCrossSum32(filter, values []byte, f rangeFold32) (int, int64) {
 	var counts simd.Uint32s
 	var sums simd.Uint64s
-	var matches [16]uint32
-	var totals [8]uint64
 	n := counts.Len()
 	stride := 4 * n
-	if simd.Emulated() || n > len(matches) || len(filter) < 2*stride {
+	if sums.Len() > maxLeafSumLanes || len(filter) < 2*stride {
 		return scalarCrossSum32(filter, values, f)
 	}
 	start := simd.BroadcastUint32s(f.start)
@@ -27,17 +23,8 @@ func leafCrossSum32(filter, values []byte, f rangeFold32) (int, int64) {
 		sums = addLeaf32(sums, loadLeaf32(values).Masked(keep))
 		filter, values = filter[stride:], values[stride:]
 	}
-	counts.Store(matches[:])
-	count := 0
-	for _, c := range matches[:n] {
-		count += int(c)
-	}
-	sums.Store(totals[:])
-	var sum int64
-	for _, s := range totals[:n/2] {
-		sum += int64(s)
-	}
-	finishLeafVector()
+	count := int(counts.ReduceSum())
+	sum := sumLeaf64(sums)
 	tailCount, tailSum := scalarCrossSum32(filter, values, f)
 	return count + tailCount, sum - int64(count)<<31 + tailSum
 }
@@ -51,7 +38,7 @@ func leafOffsetMatches(body []byte, w int, lo, span uint32, match []byte) {
 	var v simd.Uint64s
 	n := v.Len()
 	stride := 8 * n
-	if simd.Emulated() || n > len(words) || n%2 != 0 || len(body) < stride {
+	if n > len(words) || n%2 != 0 || len(body) < stride {
 		scalarOffsetMatches(body, w, lo, span, match)
 		return
 	}
@@ -82,22 +69,20 @@ func leafOffsetMatches(body []byte, w int, lo, span uint32, match []byte) {
 			body, match = body[stride:], match[n/2:]
 		}
 	}
-	finishLeafVector()
 	scalarOffsetMatches(body, w, lo, span, match)
 }
 
 // Each uint32 lane holds one plain value, two halfwords or four bytes.
 // Broadcast the next bitmap bits and test the bit for each lane's low
 // slot. Moving to the next higher slot moves one bit left in the bitmap.
-func leafSelectedTotal(r *leafRun32, match *[32]byte, count int) int64 {
+func leafSelectedTotal(r *leafRun32, match *[32]byte) int64 {
 	var sums simd.Uint32s
 	var wide simd.Uint64s
-	var lanes [16]uint32
-	var totals [8]uint64
+	var lanes [2 * maxLeafSumLanes]uint32
 	n := sums.Len()
 	per := 4 / r.width
 	step := n * per
-	if simd.Emulated() || n > len(lanes) || 32%step != 0 || r.n < 2*step || count*8 <= r.n {
+	if n > len(lanes) || 32%step != 0 || r.n < 2*step {
 		return scalarSelectedTotal(r, match, 0)
 	}
 	for i := range n {
@@ -128,16 +113,9 @@ func leafSelectedTotal(r *leafRun32, match *[32]byte, count int) int64 {
 	}
 	var total int64
 	if r.width == 4 {
-		wide.Store(totals[:])
-		for _, x := range totals[:n/2] {
-			total += int64(x)
-		}
+		total = sumLeaf64(wide)
 	} else {
-		sums.Store(lanes[:])
-		for _, x := range lanes[:n] {
-			total += int64(x)
-		}
+		total = int64(sums.ReduceSum())
 	}
-	finishLeafVector()
 	return total + scalarSelectedTotal(r, match, i)
 }

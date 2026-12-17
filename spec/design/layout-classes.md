@@ -407,29 +407,28 @@ rules:
 | Rust | loops written so the compiler vectorizes them | none; safe code, no dependency; results depend on the compiler |
 | Rust | `core::arch` intrinsics | the core has no `unsafe` today; CLAUDE.md §13 requires a justification |
 | Rust | a SIMD crate | a new dependency; CLAUDE.md §14 clause 2, with confirmation |
-| Go | scalar leaf kernels and an opt-in experiment with the portable standard library `simd` package (below) | pure Go, no dependency |
+| Go | portable standard library `simd` package (below) | pure Go, no dependency |
 | Go | hand-written assembly | not cgo, but outside "pure Go" in spirit; needs a decision |
 | TypeScript | none in JavaScript | typed arrays help the JIT but there are no vector instructions; WebAssembly SIMD is reachable only through the Rust→WASM build ([cores.md §5](cores.md)) |
 
 Because results, cost and errors are fixed by §7.3, cores may differ here freely, and a core with
 no SIMD is fully conforming.
 
-**Go experiment — integer extrema.** Compare the existing per-record walk with a scalar
-leaf fold and the same fold built with `GOEXPERIMENT=simd` on Go 1.28 or later.
-Only the SIMD files require Go 1.28. Go 1.27 uses the scalar fold even with
-the experiment enabled.
+**Go integer kernels.** Go 1.28's `simd` package selects the vector width and
+provides software emulation when hardware instructions are unavailable. The same
+leaf kernels run in both cases. Short runs and incomplete vectors can use the
+scalar tail loops. Sparse selections can visit just the selected slots.
+
+**Go integer extrema.**
 The first kernel covers ungrouped, unfiltered MIN and/or MAX of one bare int32-class
 column with class order and no stored-value validation. It reads a packed, plain region
 without NULLs once for both extrema. Unsigned order of the big-endian sign-flipped
 words is value order. Decode only the extrema, then merge through the ordinary accumulators.
 Other leaves in the same walk can use the per-record fold. Split at the existing 256-row
 checkpoints, retaining the same page visits, row and aggregate charges, and cancellation
-prefix. The default build uses the scalar leaf fold. The experiment uses portable
-`simd` for the arithmetic, with `simd/archsimd.ClearAVXUpperBits` on AVX-capable
-amd64 to avoid a transition penalty on return to SSE. Emulated SIMD and short runs
-use the scalar twin. No plan, SQL or format change.
+prefix. No plan, SQL or format change.
 
-**Go experiment — filtered count and sum.** On the same dense int32 regions,
+**Go filtered count and sum.** On the same dense int32 regions,
 compare a bare column to one integer literal or bound parameter in either order.
 Use the selected positions for ungrouped `COUNT(*)`, `COUNT(column)` and
 `SUM(column)` on that column. Count every comparison for cost and charge each
@@ -441,7 +440,7 @@ of int32. Otherwise resume per-record execution at the start of that batch,
 preserving the first overflow even if later rows would cancel it. Unrecognized
 comparisons keep the per-record path.
 
-**Go experiment — unfiltered count and sum.** Without a predicate, the
+**Go unfiltered count and sum.** Without a predicate, the
 number of rows in each batch is already known. For `COUNT(*)` alone, add
 that length without touching any columns. Keep the tree walk and split at
 the same global checkpoints. For `COUNT(column)` or `SUM(column)` over one
@@ -449,7 +448,7 @@ dense int32 region without NULLs, use the same length for the count and
 the sum's bias correction. Skip the comparison and mask entirely. Keep the
 filtered fold's prefix overflow check and per-record fallback.
 
-**Go experiment — base plus offsets.** Apply the same int32 folds to
+**Go base plus offsets.** Apply the same int32 folds to
 regions of [kinds 1 and 6](../fileformat/format.md#leaf-node-page_type--2).
 The base is common to a run, so find extrema among the unsigned offsets,
 subtract the base from a comparison's lower bound modulo 2³², and add
@@ -459,7 +458,7 @@ in order, ignoring its placeholder offset. These splits leave the global
 256-row checkpoints unchanged. Keep the same prefix overflow guard and
 decline regions whose base plus offset could exceed the column width.
 
-**Go experiment — nullable integer columns.** For each run in a nullable
+**Go nullable integer columns.** For each run in a nullable
 region, use the MSB-first null bitmap to select present slots in scan order.
 Keep offsets at their stored width. One 32-byte bitmap covers a run of
 up to 256 slots. Counting a column without a predicate needs only the bitmap,
@@ -470,9 +469,8 @@ for the comparison, but only matching present rows reach the aggregates.
 Even a comparison covering the entire int32 range rejects NULLs. Keep the
 original row positions for cancellation, exception handling and fallback.
 
-For MIN and MAX, visit the set bits of a sparse selection. With isolated
-NULLs the scalar path reduces the contiguous spans between them. The SIMD
-path can mask lanes directly. A missing lane contributes the largest unsigned
+For MIN and MAX, visit the set bits of a sparse selection or mask lanes
+directly. A missing lane contributes the largest unsigned
 word to MIN and zero to MAX. Check for an empty selection separately, since
 both endpoints are valid stored words. Restore the base only after reducing
 offsets. A constant run needs only a check for at least one present value.
@@ -486,7 +484,7 @@ Unfiltered `COUNT(*)` still uses the physical row count. A comparison
 covering the full value range can skip the value test but still pays
 the comparison charge and excludes NULL rows from `COUNT(*)`.
 
-**Go experiment — filtering a different column.** An ungrouped comparison
+**Go filtering on a different column.** An ungrouped comparison
 on one int32 column can select rows for `COUNT(*)`, `COUNT(v)` and `SUM(v)`
 on a second int32 column. Require both columns to meet the same decoding
 and validation rules as the single-column folds. A NULL predicate input
@@ -517,10 +515,12 @@ the running sum. No intermediate copy of the selected slots is needed.
 
 ### 7.7 Verification
 
-- Every vector kernel has a scalar twin, and a per-core battery runs each lane-eligible statement
-  with vector evaluation on and off and compares rows and cost, as the `varwidth_lanes` and
-  `masked_scan` batteries do for the lanes today. This is an internal invariant the corpus cannot
-  express (CLAUDE.md §7); the corpus still exercises the statements.
+- Check every vector kernel against scalar evaluation. A per-core battery runs each
+  lane-eligible statement with vector evaluation on and off and compares rows and cost,
+  as the `varwidth_lanes` and `masked_scan` batteries do. Go uses the ordinary row
+  executor for this comparison and repeats the packed integer tests with SIMD
+  emulation forced. This is an internal invariant the corpus cannot express
+  (CLAUDE.md §7). The corpus still exercises the statements.
 - Kernel edge cases go in shared data so every core runs the same ones: overflow at each width,
   NULL in every position of a vector, lengths that are not a multiple of the vector width,
   regions of every kind, the float special values.
@@ -1500,8 +1500,8 @@ Taken with the approval of 2026-12-06. Items 2 and 4 are still open.
      the `R` tolerance; `k` and the ordinal rule become pins;
    - use the latitude the `float-sum-order` ledger entry already withholds, and let cores differ
      in the low bits. Gives up the cross-core identity that holds in practice today.
-4. **SIMD routes per core — partly open** (§7.6). Go uses standard library intrinsics
-   in an opt-in build. Revisit default enablement when the API stabilizes. Rust's
+4. **SIMD routes per core — partly open** (§7.6). Go uses the standard library's
+   portable SIMD package by default. Rust's
    `unsafe` and dependency questions remain open (CLAUDE.md §13, §14).
 5. **Which classes a host may claim first — decided.** `varbytes`, `bytes(n)`, `int*`, `bool`.
    `float*`, `decimal` and `interval` follow when a host type needs one. *Revised 2026-12-11 (C1,

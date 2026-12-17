@@ -1,5 +1,3 @@
-//go:build go1.28 && goexperiment.simd
-
 package jed
 
 import (
@@ -32,10 +30,9 @@ func leafNullableRange(r *leafRun32, f rangeFold32, match *[32]byte) (int, int64
 func leafNullablePlain(r *leafRun32, f rangeFold32, present *[32]byte) (int, int64) {
 	var counts simd.Uint32s
 	var sums simd.Uint64s
-	var lanes [16]uint32
-	var totals [8]uint64
+	var lanes [2 * maxLeafSumLanes]uint32
 	n := counts.Len()
-	if simd.Emulated() || n > len(lanes) || 32%n != 0 || r.n < 2*n {
+	if n > len(lanes) || 32%n != 0 || r.n < 2*n {
 		return r.scalarNullableRange(f, present, 0)
 	}
 	for i := range n {
@@ -56,20 +53,12 @@ func leafNullablePlain(r *leafRun32, f rangeFold32, present *[32]byte) (int, int
 			sums = addLeaf32(sums, x.Masked(keep))
 		}
 	}
-	counts.Store(lanes[:])
-	count := 0
-	for _, x := range lanes[:n] {
-		count += int(x)
-	}
+	count := int(counts.ReduceSum())
 	var sum int64
 	if f.sum {
-		sums.Store(totals[:])
-		for _, x := range totals[:n/2] {
-			sum += int64(x)
-		}
+		sum = sumLeaf64(sums)
 		sum -= int64(count) << 31
 	}
-	finishLeafVector()
 	tailCount, tailSum := r.scalarNullableRange(f, present, i)
 	return count + tailCount, sum + tailSum
 }

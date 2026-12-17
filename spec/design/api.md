@@ -1254,7 +1254,7 @@ no path around the strict type system**, it only saves the caller from hand-buil
 **Args (native → `Value`).** A type switch with an escape hatch (`Valuer`): `nil`→NULL; `bool`;
 the integer widths (range-checked into `i64`); `f32`/`f64`; `string`→`text`; bytes→`bytea`;
 the host time type→a temporal `Value`; the engine's own `Decimal`/`Interval`/`uuid` types (Go's
-`uuid` is the standard library's `uuid.UUID`, which is why the Go module requires Go 1.27; Go builds
+`uuid` is the standard library's `uuid.UUID`. Go builds
 a `Decimal` from its text form with `ParseDecimal`, keeping the written scale); a list→a
 one-dimensional array, for an array parameter (§5: a Go slice other than `[]byte`, nil binding NULL;
 a JS array; in Rust the `Array(vec![…])` newtype, because a bare `Vec<T>` is a parameter *set* and

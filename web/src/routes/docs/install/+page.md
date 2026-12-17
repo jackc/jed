@@ -21,7 +21,10 @@ browser's origin-private file system (OPFS) — so nothing is sent to a server. 
 
 ## Embed it in Go
 
-**Go 1.27 or later is required.** The Go core is **pure Go** — no cgo, no FFI — so it installs with no native toolchain:
+The Go core is **pure Go** and needs no C toolchain. The v0.3.0 release requires
+Go 1.26 or later. Building the development version requires **Go 1.28 or later**
+for the standard library's SIMD package. It runs SIMD operations in software when
+the CPU lacks hardware support.
 
 ```sh
 go get github.com/jackc/jed/impl/go@v0.3.0

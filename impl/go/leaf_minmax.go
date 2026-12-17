@@ -73,7 +73,12 @@ func (r *leafRun32) minMax(nulls []byte, first int) (uint32, uint32, bool) {
 			return 0, 0, false
 		}
 		if count != r.n && r.width != 0 {
-			lo, hi := leafPresentMinMax(r, &present, count)
+			var lo, hi uint32
+			if count*8 <= r.n {
+				lo, hi = scalarPresentMinMax(r, &present, 0)
+			} else {
+				lo, hi = leafPresentMinMax(r, &present)
+			}
 			// Plain words have an implicit base of zero.
 			return r.base + lo, r.base + hi, true
 		}
@@ -87,38 +92,6 @@ func (r *leafRun32) denseMinMax() (uint32, uint32) {
 		return leafMinMax32(r.body)
 	}
 	return r.offsetMinMax()
-}
-
-func (r *leafRun32) scalarMinMax(present *[32]byte, count int) (uint32, uint32) {
-	if (r.n-count)*32 > r.n {
-		return scalarPresentMinMax(r, present, 0)
-	}
-	// With isolated NULLs, reduce the long stretches between them directly.
-	// Clearing the low bit visits NULLs from the end of the run backwards.
-	lo, hi := uint32(math.MaxUint32), uint32(0)
-	end := r.n
-	add := func(start int) {
-		if start < end {
-			body := r.body[start*r.width : end*r.width]
-			var l, h uint32
-			if r.width == 4 {
-				l, h = scalarMinMax32(body)
-			} else {
-				l, h = scalarOffsetMinMax(body, r.width)
-			}
-			lo, hi = min(lo, l), max(hi, h)
-		}
-	}
-	for j := (r.n - 1) &^ 63; j >= 0; j -= 64 {
-		window := uint64(math.MaxUint64) << (64 - min(64, r.n-j))
-		for b := window &^ binary.BigEndian.Uint64(present[j/8:]); b != 0; b &= b - 1 {
-			i := j + 63 - bits.TrailingZeros64(b)
-			add(i + 1)
-			end = i
-		}
-	}
-	add(0)
-	return lo, hi
 }
 
 // Reduce raw slots at or after first. An empty tail leaves both vector

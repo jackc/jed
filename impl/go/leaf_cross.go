@@ -49,6 +49,10 @@ func (r *leafRun32) selectedSum(match *[32]byte, count int) int64 {
 	if r.width == 0 {
 		return int64(count) * base
 	}
+	// Sparse selections can visit just the set bits before SIMD dispatch.
+	if count*8 <= r.n {
+		return scalarSelectedTotal(r, match, 0) + int64(count)*base
+	}
 	// At most one rejection per eight slots on average. The unfiltered
 	// reduction plus a sparse correction avoids scanning every set bit.
 	if (r.n-count)*8 <= r.n {
@@ -65,7 +69,7 @@ func (r *leafRun32) selectedSum(match *[32]byte, count int) int64 {
 		}
 		return sum
 	}
-	return leafSelectedTotal(r, match, count) + int64(count)*base
+	return leafSelectedTotal(r, match) + int64(count)*base
 }
 
 // Sum only selected slots at or after first. Taking the lowest set bit

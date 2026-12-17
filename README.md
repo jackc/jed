@@ -21,7 +21,8 @@ nothing is sent to a server) and the docs are at **<https://jackc.github.io/jed/
 
 ## Use it from Go
 
-Go 1.27 or later is required. The Go core is pure Go — no cgo, no FFI — so it installs with no native toolchain:
+Building the development version requires Go 1.28 or later. The Go core is pure Go
+and needs no C toolchain.
 
 ```sh
 go get github.com/jackc/jed/impl/go@latest

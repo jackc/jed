@@ -1,3 +1,4 @@
+// Build the development version of jed with Go 1.28 or later.
 package main
 
 import (

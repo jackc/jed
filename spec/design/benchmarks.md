@@ -23,10 +23,11 @@ is the permanent blocking-sort top-k lane: one million fixed
 rows, K=100, cross-engine checksum equality, and the scan-dominated timing/memory payoff. This document is the
 canonical record for the `bench/` subsystem.
 
-**Go packed integer folds.** Use the pinned Go 1.28 toolchain for this comparison.
-On Go 1.27 both builds now select the scalar fold. The earlier measurements
-below used Go 1.27's experimental SIMD package. `mise run bench:go-leaves` builds the default scalar
-and opt-in SIMD executables, prepares the jed datasets and compares the
+**Go packed integer folds.** `mise run bench:go-leaves` builds one Go 1.28
+executable and compares default SIMD dispatch with software emulation
+(`GODEBUG=simd=0`). On machines without supported hardware both runs use
+emulation. The earlier Go 1.27 measurements below compared a dedicated
+scalar build with experimental SIMD. The task prepares the jed datasets and compares the
 `full_scan_` queries and `index_range_nonselective` with the standard checksum and
 diff reporter. The `full_scan_offset_`, `full_scan_nullable_` and
 `full_scan_cross_` queries each build a scratch table with 100,000 rows,
@@ -262,6 +263,36 @@ All 31 checksums matched between the current builds in `bench:go-leaves`.
 That run timed `offset_minmax` at 76.2 µs on AVX2 and 60.3 µs on scalar.
 In 11 isolated alternating runs of the same binaries, AVX2 was faster
 every time, with medians of 36.8 µs on AVX2 and 60.7 µs on scalar.
+
+**Go 1.28 SIMD by default (2026-12-17).** The new default uses the portable
+`simd` package, including its horizontal reductions and software emulation.
+We compared it with both builds of `9e1598729` on Go 1.28rc1, Linux amd64,
+Core Ultra 9 285K, CPU 0, `CGO_ENABLED=0`. Each entry is the median of five
+means in microseconds per query, reversing the order on alternate runs.
+All 31 checksums matched in every comparison.
+
+| Query | Previous default | Previous opt-in SIMD | New default |
+|---|---:|---:|---:|
+| `full_scan_agg` | 759.6 | 573.1 | 574.1 |
+| `full_scan_minmax` | 1060.1 | 764.2 | 685.6 |
+| `full_scan_agg_filter` | 1343.5 | 813.8 | 876.1 |
+| `full_scan_offset_u16_filter` | 96.3 | 26.2 | 23.8 |
+| `full_scan_offset_u16_minmax` | 71.4 | 24.1 | 19.6 |
+| `full_scan_nullable_sum_few` | 20.5 | 21.2 | 19.6 |
+| `full_scan_cross_sum` | 1453.7 | 898.6 | 892.0 |
+
+Relative to the previous default, 27 queries improved by more than 5%
+and four stayed within 5%. Checking for sparse selections before SIMD
+dispatch kept `nullable_sum_few` close to baseline (20.11 vs 20.12 µs in
+11 isolated alternating runs). Compared with the opt-in build, only
+`agg_filter` slowed by more than 5%. The difference reversed in 11
+isolated alternating runs (803.4 vs 768.3 µs).
+
+Software emulation carries a substantial cost. A separate run of
+`mise run bench:go-leaves` matched all 31 checksums. Forcing emulation
+on the same CPU took 20.1 ms for `full_scan_agg` and 15.7 ms for
+`full_scan_minmax`. These timings measure Go's emulation on this CPU.
+Performance on machines without SIMD hardware may differ.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

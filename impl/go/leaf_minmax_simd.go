@@ -1,5 +1,3 @@
-//go:build go1.28 && goexperiment.simd
-
 package jed
 
 import (
@@ -16,11 +14,10 @@ func loadLeaf32(body []byte) simd.Uint32s {
 
 // leafMinMax32 keeps two vector accumulators, folding their lanes just once.
 func leafMinMax32(body []byte) (uint32, uint32) {
-	var lanes [16]uint32
 	var hi simd.Uint32s
 	n := hi.Len()
 	stride := 4 * n
-	if simd.Emulated() || n > len(lanes) || len(body) < 2*stride {
+	if len(body) < 2*stride {
 		return scalarMinMax32(body)
 	}
 	lo := simd.BroadcastUint32s(^uint32(0))
@@ -30,33 +27,25 @@ func leafMinMax32(body []byte) (uint32, uint32) {
 		hi = hi.Max(x)
 		body = body[stride:]
 	}
-	l, h := ^uint32(0), uint32(0)
+	l, h := lo.ReduceMin(), hi.ReduceMax()
 	if len(body) != 0 {
-		l, h = scalarMinMax32(body)
+		a, b := scalarMinMax32(body)
+		l, h = min(l, a), max(h, b)
 	}
-	lo.Store(lanes[:])
-	for _, x := range lanes[:n] {
-		l = min(l, x)
-	}
-	hi.Store(lanes[:])
-	for _, x := range lanes[:n] {
-		h = max(h, x)
-	}
-	finishLeafVector()
 	return l, h
 }
 
 // Each lane holds one plain word, two halfwords or four bytes. The low
 // slot is the last row of the lane in big-endian storage. Move left in
 // the presence bitmap as we shift the next slot down.
-func leafPresentMinMax(r *leafRun32, present *[32]byte, count int) (uint32, uint32) {
+func leafPresentMinMax(r *leafRun32, present *[32]byte) (uint32, uint32) {
 	var lanes [16]uint32
 	var hi simd.Uint32s
 	n := hi.Len()
 	per := 4 / r.width
 	step := n * per
-	if simd.Emulated() || n > len(lanes) || 32%step != 0 || r.n < 2*step || count*8 <= r.n {
-		return r.scalarMinMax(present, count)
+	if n > len(lanes) || 32%step != 0 || r.n < 2*step {
+		return scalarPresentMinMax(r, present, 0)
 	}
 	for i := range n {
 		lanes[i] = 1 << (32 - (i+1)*per)
@@ -101,16 +90,7 @@ func leafPresentMinMax(r *leafRun32, present *[32]byte, count int) (uint32, uint
 			}
 		}
 	}
-	l, h := uint32(math.MaxUint32), uint32(0)
-	lo.Store(lanes[:])
-	for _, x := range lanes[:n] {
-		l = min(l, x)
-	}
-	hi.Store(lanes[:])
-	for _, x := range lanes[:n] {
-		h = max(h, x)
-	}
-	finishLeafVector()
+	l, h := lo.ReduceMin(), hi.ReduceMax()
 	if i != r.n {
 		a, b := scalarPresentMinMax(r, present, i)
 		l, h = min(l, a), max(h, b)
