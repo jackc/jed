@@ -419,6 +419,28 @@ provides software emulation when hardware instructions are unavailable. The same
 leaf kernels run in both cases. Short runs and incomplete vectors can use the
 scalar tail loops. Sparse selections can visit just the selected slots.
 
+**Go 64-bit integer slots.** Use the same selection, projection, sort
+and group machinery for class-ordered int32 and int64 columns in any
+combination. Check class equality for comparisons and grouping and
+retain the ordinary decoder for per-value validation. Form intervals
+modulo the slot width, including the sign flip and wrapped exclusions.
+Restore plain words or zero-extend offsets of 0, 1, 2 or 4 bytes, add
+the base and replace exceptions with full words in a batch of at most
+256 slots. Compare keys and reduce extrema at full width. Column counts
+can use the presence bits alone.
+
+For `SUM(i64)`, visit each present selected value in scan order within
+its group. Apply [decimal addition](aggregates.md) and its work charge
+to every prefix, including prefixes outside the int64 range. Use the
+ordinary fold when a cost or cancellation checkpoint could interrupt
+these additions, or when a bounded group table has a query memory
+limit. Use indexed groups even for few keys when a decimal sum needs
+the actual running accumulator.
+For a bounded table, account for its changing size and decline before
+a batch if the maximum growth could force hand-over. At most 2⁶³
+terms of magnitude at most 2⁶³ need at most 38 decimal digits, or
+ten four-digit groups, at any prefix.
+
 **Go mixed integer aggregates.** An ungrouped fold over one eligible
 int32 column can combine COUNT, SUM, MIN and MAX, including COUNT(*).
 Check the SUM prefix bound and comparison cost before advancing any
@@ -489,21 +511,21 @@ For a [blocking sort](spill.md#41-bounded-top-k-before-spill), consume
 the entire bound, including under LIMIT 0. Visit the true positions in
 input order. Every survivor still contributes its sort-key charge. A
 full top-k heap can narrow the bitmap again when every order key has
-zero payload charge and the leading key has class-ordered int32 slots.
+zero payload charge and the leading key has class-ordered int32 or int64 slots.
 Compare against the worst retained first key at the start of the batch.
 That threshold can only improve. Discard strictly worse keys, respecting
 NULL placement, and leave ties to the full stable comparator. Count all
 WHERE survivors before narrowing, including those that cannot enter
 the heap. Keep the same heap admissions and memory reservations.
 
-An int32 comparison on the leading primary-key member can use the
+An int32 or int64 comparison on the leading primary-key member can use the
 leaf's sorted key bytes when the column has no separate region. Find
 the matching interval by binary search, or the excluded interval for
 `<>`. Intersect with the positions reaching the comparison and charge
 them as usual, even when the scan bound already restricts the key.
 Later key members need not be sorted across the leaf.
 
-**Go grouping on a low-cardinality integer key.** For one bare int32
+**Go grouping on a low-cardinality integer key.** For one bare int32 or int64
 key with class equality and fixed-size integer accumulators, partition
 the WHERE survivors of each batch into disjoint bitmaps. Take the first
 remaining row as the next key and compare the packed key slots for
@@ -524,14 +546,15 @@ Each value column reuses the ordinals and excludes its own NULLs.
 the same direct slot, build a hash index in ordinal order from both
 committed groups and provisional keys in the current batch. Retain
 the selection and all assigned ordinals. Compare a bucket of full
-keys with SIMD, checking occupancy independently so every int32 word
-is usable. A full bucket sends additional keys to an overflow map.
+keys at the column's width with SIMD. Check occupancy independently
+so every key word is usable. A full bucket sends additional keys to an
+overflow map.
 Keep NULL separate. Grow the bucket array only between batches, up to
 65,536 key slots. Further groups still use the compact fold.
 Index layout, vector width and map iteration order have no effect on
 group order, memory charges or the point of spill.
 
-New groups use compact counts, sums and extrema in place of ordinary
+New fixed-size groups use compact counts, sums and extrema in place of ordinary
 hash entries and accumulators, with the same memory charges. Merge
 these contributions with any earlier group state at finalization or
 before returning to the record callback, which can spill.

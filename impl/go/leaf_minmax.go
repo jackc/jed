@@ -6,18 +6,18 @@ import (
 	"math/bits"
 )
 
-// A direct int32 fold may skip decoding only when the class defines the
+// A direct integer fold may skip decoding only when the class defines the
 // comparison and the codec has no per-value validation.
-func leafInt32Type(t *colType) bool {
-	return t.keyAt == 0 && leafInt32Layout(t)
+func leafIntegerType(t *colType) bool {
+	return t.keyAt == 0 && leafIntegerLayout(t)
 }
 
-func leafInt32Layout(t *colType) bool {
+func leafIntegerLayout(t *colType) bool {
 	if t.Composite || t.Elem != nil || t.RangeElem != nil || t.Enum != nil || t.DecSlot != 0 {
 		return false
 	}
 	layout, ok := t.Scalar.layout()
-	if !ok || layout.class != layoutInt32 || layout.order != ruleClass {
+	if !ok || (layout.class != layoutInt32 && layout.class != layoutInt64) || layout.order != ruleClass {
 		return false
 	}
 	h := t.Host
@@ -64,6 +64,10 @@ func (c crossLeaf32) foldMinMax(f rangeFold32, run *leafRun32, nulls []byte, fir
 }
 
 func mergeExtrema32(ty *colType, accs []*acc, lo, hi uint32, m *costMeter) error {
+	return mergeIntegerExtrema(ty, accs, 4, uint64(lo), uint64(hi), m)
+}
+
+func mergeIntegerExtrema(ty *colType, accs []*acc, width int, lo, hi uint64, m *costMeter) error {
 	// Restore the column type only for the winners. Integer comparisons
 	// charge no size-dependent work.
 	for _, a := range accs {
@@ -74,7 +78,7 @@ func mergeExtrema32(ty *colType, accs []*acc, lo, hi uint32, m *costMeter) error
 		if a.plan == planMax {
 			u = hi
 		}
-		v, err := forValue(ty, 4, uint64(u))
+		v, err := forValue(ty, width, u)
 		if err != nil {
 			return err
 		}

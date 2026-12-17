@@ -14,7 +14,11 @@ type leafRun32 struct {
 }
 
 func (r *paxRegion) canFold32() bool {
-	if r.width != 4 {
+	return r.width == 4 && r.canFoldInteger()
+}
+
+func (r *paxRegion) canFoldInteger() bool {
+	if r.width != 4 && r.width != 8 {
 		return false
 	}
 	if !r.isFOR {
@@ -23,7 +27,8 @@ func (r *paxRegion) canFold32() bool {
 	// Parsing checks the extent but doesn't decode each offset. Keep the
 	// ordinary reader if adding the widest possible offset could wrap.
 	maxOffset := uint64(1)<<(8*r.forBW) - 1
-	return r.forBase+maxOffset <= math.MaxUint32
+	top := uint64(1)<<(8*r.width) - 1
+	return r.forBase <= top-maxOffset
 }
 
 // offsetRun32 stops before the next exception. At the exception itself, consume

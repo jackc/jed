@@ -516,7 +516,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	if !grouped {
 		accs = newAccsForSpecs(plan.aggSpecs, zone)
 	}
-	var groupedFold *groupFold32
+	var groupedFold *groupFold
 	var groups []laneGroup // grouped == true: one per group, in scan-order-of-first-appearance
 	groupIdx := make(map[int64]int)
 	nullGI := -1
@@ -679,10 +679,15 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			return gi
 		}
 		var leaf leafFold
-		if !grouped || keyExpr == nil && leafGroupKey32(&store.colTypes[keyIdx]) {
-			fold, ok := compileRangeFold32(plan, store.colTypes, unitCols, env)
+		if !grouped || keyExpr == nil && leafGroupKey(&store.colTypes[keyIdx]) {
+			fold, ok := compileRangeFold(plan, store.colTypes, unitCols, env)
+			// Decimal additions have their own Step and variable-size group
+			// reservations. Preserve their exact order whenever observable.
+			if fold.decimalSums != 0 && (!meter.canBatchCosts() || meter.cancel != nil || bounded && charge.active()) {
+				ok = false
+			}
 			if ok && grouped {
-				groupedFold = &groupFold32{leafFilter: fold.leafFilter, key: keyIdx, types: store.colTypes, specs: plan.aggSpecs}
+				groupedFold = &groupFold{decimalSums: fold.decimalSums, leafFilter: fold.leafFilter, key: keyIdx, types: store.colTypes, specs: plan.aggSpecs}
 				entry := groupBase
 				if !bounded {
 					entry = memEntryBytes([]Value{NullValue()})
@@ -708,9 +713,15 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						if p.dense != nil && p.selection.sum && uint64(visited)+uint64(end-i) > 1<<32 {
 							return i - first, nil
 						}
-						// Fixed-size integer states cannot grow during the fold.
-						// If any new group might force a hand-over, let the record
-						// callback reserve each one at the exact originating row.
+						// Even 2^63 copies of MinInt64 need at most 38 digits.
+						// Leave room for ten four-digit groups per addition so
+						// no intermediate prefix can force a spill in this batch.
+						if bounded && p.decimalSums != 0 {
+							growth := int64(p.kept) * int64(p.decimalSums) * 10 * memoryDecimalGroup
+							if int64(p.added)*entry+growth > budget-resident {
+								return i - first, nil
+							}
+						}
 						if p.added != 0 {
 							bytes := int64(p.added) * entry
 							if bounded && bytes > budget-resident || !charge.tryReserveDirect(bytes) {
@@ -718,8 +729,12 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							}
 							if p.dense != nil {
 								for _, key := range p.dense.pending[:p.added] {
-									groups = append(groups, laneGroup{key: key})
-									resident += groupBase
+									if p.decimalSums != 0 {
+										addGroup(key)
+									} else {
+										groups = append(groups, laneGroup{key: key})
+										resident += groupBase
+									}
 								}
 							} else {
 								for j := range p.n {
@@ -733,6 +748,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						if err := p.accumulate(l, i, end, groups, meter); err != nil {
 							return i - first, err
 						}
+						if bounded && p.decimalSums != 0 && p.kept != 0 {
+							resident += p.dense.growth
+						}
 						nsurv += p.kept
 						visited += end - i
 						i = end
@@ -740,7 +758,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					return last - first, nil
 				}
 			} else if ok && fold.selection.mode == leafMulti {
-				multi := newMultiFold32(plan.aggSpecs, accs, store.colTypes, fold.leafFilter)
+				multi := newMultiFold(plan.aggSpecs, accs, store.colTypes, fold.leafFilter)
 				leaf = func(n *pnode, first, last int) (int, error) {
 					if n.packed == nil || !multi.eligible(n.packed.dirs) {
 						return 0, nil

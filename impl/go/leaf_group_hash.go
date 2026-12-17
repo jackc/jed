@@ -7,43 +7,51 @@ import (
 
 // Limit the SIMD index and the largest rebuild. Overflow entries remain
 // subject to the same group reservations and spill rules as bucket entries.
-const maxGroupHashSlots32 = 1 << 16
+const maxGroupHashSlots = 1 << 16
 
 // Each bucket holds one vector of full key words and a parallel slice of
 // group ordinals. Occupied lanes are a prefix, so even the zero word
-// (MinInt32) can be distinguished from an unused lane.
-type groupHash32 struct {
-	words    []uint32
+// (the minimum integer) can be distinguished from an unused lane.
+type groupHash struct {
+	words32  []uint32
+	words64  []uint64
 	ids      []int
 	used     []int
 	shift    uint
-	overflow map[uint32]int
+	overflow map[uint64]int
 }
 
 // The first collision can occur in the middle of a batch. Rebuild from
 // committed groups and provisional keys in the same ordinal order, so
 // earlier rows in that batch keep their IDs. NULL has its own ordinal.
-func newGroupHash32(groups []laneGroup, pending []Value) *groupHash32 {
-	lanes := (simd.Uint32s{}).Len()
+func newGroupHash(groups []laneGroup, pending []Value, width int) *groupHash {
+	lanes, wordBits := (simd.Uint64s{}).Len(), 64
+	if width == 4 {
+		lanes, wordBits = (simd.Uint32s{}).Len(), 32
+	}
 	buckets := 64
-	for buckets*lanes < maxGroupHashSlots32 && buckets*lanes*3/4 < len(groups)+256 {
+	for buckets*lanes < maxGroupHashSlots && buckets*lanes*3/4 < len(groups)+256 {
 		buckets *= 2
 	}
-	h := &groupHash32{
-		words: make([]uint32, buckets*lanes),
+	h := &groupHash{
 		ids:   make([]int, buckets*lanes),
 		used:  make([]int, buckets),
-		shift: uint(32 - bits.TrailingZeros(uint(buckets))),
+		shift: uint(wordBits - bits.TrailingZeros(uint(buckets))),
+	}
+	if width == 4 {
+		h.words32 = make([]uint32, len(h.ids))
+	} else {
+		h.words64 = make([]uint64, len(h.ids))
 	}
 	for i := range groups {
 		key := groups[i].key
 		if !key.IsNull() {
-			h.intern(uint32(key.num)^1<<31, i)
+			h.intern(integerWord(key.num, width == 8), i)
 		}
 	}
 	for i, key := range pending {
 		if !key.IsNull() {
-			h.intern(uint32(key.num)^1<<31, len(groups)+i)
+			h.intern(integerWord(key.num, width == 8), len(groups)+i)
 		}
 	}
 	return h
@@ -52,17 +60,31 @@ func newGroupHash32(groups []laneGroup, pending []Value) *groupHash32 {
 // Use the high product bits so that keys sharing all twelve direct-index
 // bits still spread across buckets. Bound each lookup to one vector probe
 // and, for a full bucket, one ordinary Go map lookup.
-func (h *groupHash32) intern(word uint32, next int) int {
-	bucket := word * 0x9e3779b9 >> h.shift
-	key := simd.BroadcastUint32s(word)
-	at := int(bucket) * key.Len()
+func (h *groupHash) intern(word uint64, next int) int {
+	var bucket, at, lane, lanes int
+	if h.words32 != nil {
+		bucket = int(uint32(word) * 0x9e3779b9 >> h.shift)
+		key := simd.BroadcastUint32s(uint32(word))
+		lanes = key.Len()
+		at = bucket * lanes
+		lane = simd.LoadUint32s(h.words32[at:]).Equal(key).TrailingZeros()
+	} else {
+		bucket = int(word * 0x9e3779b97f4a7c15 >> h.shift)
+		key := simd.BroadcastUint64s(word)
+		lanes = key.Len()
+		at = bucket * lanes
+		lane = simd.LoadUint64s(h.words64[at:]).Equal(key).TrailingZeros()
+	}
 	n := h.used[bucket]
-	lane := simd.LoadUint32s(h.words[at:]).Equal(key).TrailingZeros()
 	if lane < n {
 		return h.ids[at+lane]
 	}
-	if n < key.Len() {
-		h.words[at+n] = word
+	if n < lanes {
+		if h.words32 != nil {
+			h.words32[at+n] = uint32(word)
+		} else {
+			h.words64[at+n] = word
+		}
 		h.ids[at+n] = next
 		h.used[bucket]++
 		return next
@@ -71,7 +93,7 @@ func (h *groupHash32) intern(word uint32, next int) int {
 		return id
 	}
 	if h.overflow == nil {
-		h.overflow = make(map[uint32]int)
+		h.overflow = make(map[uint64]int)
 	}
 	h.overflow[word] = next
 	return next

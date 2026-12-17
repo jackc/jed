@@ -26,23 +26,24 @@ type rangeFold32 struct {
 	filtered    bool // even a full-width comparison rejects NULLs
 }
 
-type leafPlan32 struct {
-	column int // -1 for folds that consume the selection independently
+type leafPlan struct {
+	decimalSums int
+	column      int // -1 for folds that consume the selection independently
 	leafFilter
 }
 
-// compileRangeFold32 runs after vectorizedAggEligible and operand bounds checks.
+// compileRangeFold runs after vectorizedAggEligible and operand bounds checks.
 // Bind WHERE once. Only a single integer comparison can fuse directly
 // into a value run. Every other test produces a shared selection.
-func compileRangeFold32(plan *selectPlan, types []colType, unitCols []int, env *evalEnv) (leafPlan32, bool) {
+func compileRangeFold(plan *selectPlan, types []colType, unitCols []int, env *evalEnv) (leafPlan, bool) {
 	filter, ok := compileLeafFilter(plan, types, env)
 	if !ok {
-		return leafPlan32{}, false
+		return leafPlan{}, false
 	}
 	// All aggregate operands and group keys here are fixed width.
 	for _, c := range unitCols {
 		if !filter.coversBytes(c) {
-			return leafPlan32{}, false
+			return leafPlan{}, false
 		}
 	}
 	c := -1
@@ -51,21 +52,32 @@ func compileRangeFold32(plan *selectPlan, types []colType, unitCols []int, env *
 		f.mode = leafMulti
 	}
 	var count, extrema bool
+	decimalSums := 0
 	for i := range plan.aggSpecs {
 		s := &plan.aggSpecs[i]
 		switch s.plan {
 		case planCountStar:
 			count = true
 			continue
-		case planCount, planSumInt, planMin, planMax:
+		case planCount, planSumInt, planSumDecimal, planMin, planMax:
 			if s.operand == nil || s.operand.kind != reColumn {
-				return leafPlan32{}, false
+				return leafPlan{}, false
+			}
+			t := &types[s.operand.index]
+			if s.plan == planSumInt && !t.Scalar.isClass(layoutInt32) {
+				return leafPlan{}, false
+			}
+			if s.plan == planSumDecimal {
+				if !t.Scalar.isClass(layoutInt64) {
+					return leafPlan{}, false
+				}
+				decimalSums++
 			}
 			if c != s.operand.index {
-				if !leafInt32Type(&types[s.operand.index]) {
-					return leafPlan32{}, false
+				if !leafIntegerType(t) {
+					return leafPlan{}, false
 				}
-				if c >= 0 {
+				if c >= 0 || t.Scalar.isClass(layoutInt64) {
 					f.mode = leafMulti
 				}
 			}
@@ -74,14 +86,14 @@ func compileRangeFold32(plan *selectPlan, types []colType, unitCols []int, env *
 			f.sum = f.sum || s.plan == planSumInt
 			extrema = extrema || s.plan == planMin || s.plan == planMax
 		default:
-			return leafPlan32{}, false
+			return leafPlan{}, false
 		}
 	}
 	// A grouped scan needs the WHERE selection before it can fold any
 	// operand, even when the comparison and aggregate use the same column.
 	if f.mode == leafMulti || len(plan.groupKeys) != 0 {
 		f.mode = leafMulti
-		return leafPlan32{column: -1, leafFilter: filter}, true
+		return leafPlan{decimalSums: decimalSums, column: -1, leafFilter: filter}, true
 	}
 	if extrema {
 		f.mode = leafExtrema
@@ -93,14 +105,14 @@ func compileRangeFold32(plan *selectPlan, types []colType, unitCols []int, env *
 	if c < 0 || c == filter.predicate && f.mode != leafExtrema {
 		c, filter.predicate = filter.predicate, -1
 	}
-	return leafPlan32{column: c, leafFilter: filter}, true
+	return leafPlan{column: c, leafFilter: filter}, true
 }
 
 // Bind the comparison once per execution, since the same plan can run with
 // different parameters.
-func compileComparison32(e *rExpr, types []colType, env *evalEnv) (int, rangeFold32, bool) {
+func compileIntegerComparison(e *rExpr, types []colType, env *evalEnv) (int, integerTest, bool) {
 	if e.kind != reCompare || e.collation != nil {
-		return 0, rangeFold32{}, false
+		return 0, integerTest{}, false
 	}
 	col, other, op := e.lhs, e.rhs, e.op
 	if col.kind != reColumn {
@@ -108,20 +120,21 @@ func compileComparison32(e *rExpr, types []colType, env *evalEnv) (int, rangeFol
 	}
 	c := col.index
 	if col.kind != reColumn || c < 0 || c >= len(types) {
-		return 0, rangeFold32{}, false
+		return 0, integerTest{}, false
 	}
 	// keyAt is one-based. Only the first key member is sorted on its own.
-	if types[c].keyAt > 1 || !leafInt32Layout(&types[c]) || !types[c].Scalar.usesClassEquality() {
-		return 0, rangeFold32{}, false
+	if types[c].keyAt > 1 || !leafIntegerLayout(&types[c]) || !types[c].Scalar.usesClassEquality() {
+		return 0, integerTest{}, false
 	}
 	switch other.kind {
 	case reConstInt, reConstHost, reParam:
 	default:
-		return 0, rangeFold32{}, false
+		return 0, integerTest{}, false
 	}
 	v, charge, ok := constantOperand(other, env)
-	if !ok || v.num < math.MinInt32 || v.num > math.MaxInt32 {
-		return 0, rangeFold32{}, false
+	wide := types[c].Scalar.isClass(layoutInt64)
+	if !ok || !wide && (v.num < math.MinInt32 || v.num > math.MaxInt32) {
+		return 0, integerTest{}, false
 	}
 	// Only compare values that the evaluator orders by their signed integer.
 	h := types[c].Host
@@ -130,34 +143,51 @@ func compileComparison32(e *rExpr, types []colType, env *evalEnv) (int, rangeFol
 	case h != nil && h.valueKind != 0 && v.kind == h.valueKind:
 	case h != nil && v.kind == ValHost && v.hostIsInt() && v.hostType() == h:
 	default:
-		return 0, rangeFold32{}, false
+		return 0, integerTest{}, false
 	}
-	f, ok := rangePredicate32(op, uint32(v.num)^1<<31)
-	if !ok {
-		return 0, rangeFold32{}, false
-	}
+	f, ok := integerPredicate(op, v.num, wide)
 	f.charge = operatorCost(e.op.catalogName()) + charge
-	f.filtered = true
-	return c, f, true
+	return c, f, ok
 }
 
-func rangePredicate32(op binaryOp, k uint32) (rangeFold32, bool) {
-	const top = math.MaxUint32
+// Work in the slot's unsigned ring. Narrow only at the int32 kernel boundary.
+type integerTest struct {
+	start, span uint64
+	charge      int64
+}
+
+func (t integerTest) narrow() rangeFold32 {
+	return rangeFold32{start: uint32(t.start), span: uint32(t.span), charge: t.charge, filtered: true}
+}
+
+func integerWord(value int64, wide bool) uint64 {
+	if wide {
+		return uint64(value) ^ 1<<63
+	}
+	return uint64(uint32(value) ^ 1<<31)
+}
+
+func integerPredicate(op binaryOp, value int64, wide bool) (integerTest, bool) {
+	k := integerWord(value, wide)
+	top := uint64(math.MaxUint64)
+	if !wide {
+		top = math.MaxUint32
+	}
 	switch op {
 	case opEq:
-		return rangeFold32{start: k}, true
+		return integerTest{start: k}, true
 	case opNe:
-		return rangeFold32{start: k + 1, span: top - 1}, true
+		return integerTest{start: (k + 1) & top, span: top - 1}, true
 	case opLt:
-		return rangeFold32{span: k - 1}, k != 0
+		return integerTest{span: k - 1}, k != 0
 	case opLe:
-		return rangeFold32{span: k}, true
+		return integerTest{span: k}, true
 	case opGt:
-		return rangeFold32{start: k + 1, span: top - k - 1}, k != top
+		return integerTest{start: k + 1, span: top - k - 1}, k != top
 	case opGe:
-		return rangeFold32{start: k, span: top - k}, true
+		return integerTest{start: k, span: top - k}, true
 	}
-	return rangeFold32{}, false
+	return integerTest{}, false
 }
 
 // canFold checks at most 256 rows. Decline before charging or

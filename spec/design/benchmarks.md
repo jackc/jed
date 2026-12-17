@@ -37,8 +37,8 @@ scratch size except for the suffixes `plain`, `cross` and `all`. The
 `full_scan_multi_` queries use scratch tables for `cross`, `offsets`
 and `counts`. The `full_scan_logic_` queries use them for `nullable`,
 `nested` and `empty`. All `full_scan_group_`, `full_scan_text_`,
-`full_scan_prefix_`, `full_scan_project_`, `full_scan_stream_` and
-`full_scan_sort_` queries use 100,000-row scratch tables.
+`full_scan_prefix_`, `full_scan_project_`, `full_scan_stream_`,
+`full_scan_sort_` and `full_scan_wide_` queries use 100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -679,6 +679,38 @@ were 0.5%, 3.2% and 5.9% slower, respectively. For `hash_many` eleven
 further pairs with ten warmups and 51 timed iterations per run measured
 13,808 versus 13,940 µs (1.0% slower). The separate default SIMD run
 took 5.6% longer than emulation on that control.
+
+**Go 64-bit integer kernels (2026-12-17).** Compare `4cb3b46f8` with
+the shared packed paths for int32 and int64. The `full_scan_wide_`
+queries use 100,000 rows with a nullable bigint measure, a narrow range
+of bigint keys above 2³², sparse keys spaced 2³² apart and an int32
+measure. Times are median microseconds per query across five alternating
+pairs, excluding setup. Go 1.28rc1, Linux amd64, Core Ultra 9 285K,
+CPU 0, `CGO_ENABLED=0`. All nine checksums matched in each pair.
+
+| Query | Workload | Before | After | Speedup |
+|---|---|---:|---:|---:|
+| `plain` | Filter, count and extrema on one bigint | 4,885 | 156 | 31.2× |
+| `offset` | Compressed keys, extrema and int32 sum | 5,494 | 195 | 28.1× |
+| `mixed` | Compound predicate over both widths | 7,870 | 360 | 21.9× |
+| `sum` | Exact decimal sum, count and extrema | 6,721 | 1,503 | 4.5× |
+| `dense` | 512 adjacent keys and NULL | 9,039 | 1,036 | 8.7× |
+| `hash` | 512 keys with identical low words | 8,395 | 999 | 8.4× |
+| `topk` | Filter, skip 10, return 20 by descending value | 5,445 | 210 | 25.9× |
+
+`sum` still visits each selected value in scan order for decimal work.
+The other queries can reduce extrema or test keys without constructing
+a value per row. In a separate `mise run bench:go-leaves` comparison,
+all 114 checksums matched. Default SIMD was 5.0× to 31.9× faster than
+software emulation on these seven queries. This compares two executions
+of the same packed code, so the ratios include the cost of emulation.
+
+The existing int32 controls `full_scan_group_dense_filtered` and
+`full_scan_group_hash_many` took 2.7% and 2.3% longer. Eleven further
+alternating pairs with 12 warmups and 101 and 51 timed iterations,
+respectively, measured 1,007 versus 1,025 µs (+1.8%) and 13,296 versus
+13,333 µs (+0.3%). The index probes and compact statistics retain the
+column's word width.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

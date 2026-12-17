@@ -7,51 +7,52 @@ import (
 
 // Each distinct key needs a comparison and up to one reduction per value
 // column. Bound that work and the scratch space independently of table size.
-const maxLeafGroups32 = 16
+const maxLeafGroups = 16
 
-func leafGroupKey32(t *colType) bool {
-	return leafInt32Type(t) && t.Scalar.usesClassEquality()
+func leafGroupKey(t *colType) bool {
+	return leafIntegerType(t) && t.Scalar.usesClassEquality()
 }
 
-type groupMask32 struct {
+type groupMask struct {
 	key   Value
 	index int // -1 for a new group
 	count int
 	match [32]byte
 }
 
-type groupFold32 struct {
+type groupFold struct {
 	leafFilter
-	key   int
-	types []colType
-	specs []aggSpec
+	key         int
+	types       []colType
+	specs       []aggSpec
+	decimalSums int
 	// Bind the existing group accumulators once, including groups that
 	// the record callback created on an earlier, unpacked leaf.
-	folds          [maxLeafGroups32]*multiFold32
-	masks          [maxLeafGroups32]groupMask32
-	dense          *denseGroups32
+	folds          [maxLeafGroups]*multiFold
+	masks          [maxLeafGroups]groupMask
+	dense          *denseGroups
 	n, added, kept int
 	charge         int64
 }
 
-func (p *groupFold32) eligible(l *paxLeaf) bool {
+func (p *groupFold) eligible(l *paxLeaf) bool {
 	regions := l.regions
-	if !regions[p.key].canFold32() || !p.bindFilter(l) {
+	if !regions[p.key].canFoldInteger() || !p.bindFilter(l) {
 		return false
 	}
 	for i := range p.specs {
-		if op := p.specs[i].operand; op != nil && !regions[op.index].canFold32() {
+		if op := p.specs[i].operand; op != nil && !regions[op.index].canFoldInteger() {
 			return false
 		}
 	}
 	return true
 }
 
-func (p *groupFold32) accumulate(l *paxLeaf, first, end int, groups []laneGroup, m *costMeter) error {
+func (p *groupFold) accumulate(l *paxLeaf, first, end int, groups []laneGroup, m *costMeter) error {
 	m.Charge(p.charge)
 	if p.dense != nil {
 		if p.kept != 0 {
-			p.dense.accumulate(l.regions, first, end, len(groups))
+			return p.dense.accumulate(l.regions, first, end, groups, m)
 		}
 		return nil
 	}
@@ -61,7 +62,7 @@ func (p *groupFold32) accumulate(l *paxLeaf, first, end int, groups []laneGroup,
 		if a == nil {
 			// WHERE was applied before partitioning. Even aggregates on
 			// the predicate column must now use the group's own mask.
-			a = newMultiFold32(p.specs, groups[g.index].accs, p.types, leafFilter{predicate: -1})
+			a = newMultiFold(p.specs, groups[g.index].accs, p.types, leafFilter{predicate: -1})
 			p.folds[g.index] = a
 		}
 		if err := a.accumulate(l.regions, first, end, &g.match, g.count, m); err != nil {
@@ -73,7 +74,7 @@ func (p *groupFold32) accumulate(l *paxLeaf, first, end int, groups []laneGroup,
 
 // Prepare a batch without advancing the meter or group table. A decline
 // leaves the first row available for ordinary execution, including spill.
-func (p *groupFold32) prepare(l *paxLeaf, first, end int, groups []laneGroup, index map[int64]int, nullGI int, m *costMeter) bool {
+func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, index map[int64]int, nullGI int, m *costMeter) bool {
 	rows := end - first
 	f := p.selection
 	if !f.canFold(rows, nil, m) {
@@ -85,7 +86,9 @@ func (p *groupFold32) prepare(l *paxLeaf, first, end int, groups []laneGroup, in
 	if p.kept == 0 {
 		return true
 	}
-	if p.dense != nil || len(groups) > maxLeafGroups32 {
+	// Decimal state grows with each prefix. Use ordinals to update the
+	// actual accumulator for every selected row.
+	if p.decimalSums != 0 || p.dense != nil || len(groups) > maxLeafGroups {
 		return p.prepareDense(l, first, end, groups, survivors)
 	}
 
@@ -106,13 +109,13 @@ func (p *groupFold32) prepare(l *paxLeaf, first, end int, groups []laneGroup, in
 			return p.prepareDense(l, first, end, groups, survivors)
 		}
 		g := &p.masks[p.n]
-		*g = groupMask32{key: NullValue(), index: nullGI}
+		*g = groupMask{key: NullValue(), index: nullGI}
 		p.n++
 		row := first + 64*at + bits.LeadingZeros64(remaining[at])
 		null := l.isNull(p.key, row)
 		if !null {
 			x := l.fixedU64(r, row)
-			key, err := forValue(&p.types[p.key], 4, x)
+			key, err := forValue(&p.types[p.key], r.width, x)
 			if err != nil {
 				return false
 			}
@@ -121,7 +124,7 @@ func (p *groupFold32) prepare(l *paxLeaf, first, end int, groups []laneGroup, in
 			if g.index, ok = index[key.num]; !ok {
 				g.index = -1
 			}
-			r.matchRows32(first, rows, rangeFold32{start: uint32(x)}, &g.match)
+			r.matchInteger(first, rows, integerTest{start: x}, &g.match)
 		}
 		for j := range remaining {
 			word := missing[j]
@@ -135,7 +138,7 @@ func (p *groupFold32) prepare(l *paxLeaf, first, end int, groups []laneGroup, in
 		}
 		if g.index < 0 {
 			p.added++
-			if len(groups)+p.added > maxLeafGroups32 {
+			if len(groups)+p.added > maxLeafGroups {
 				return p.prepareDense(l, first, end, groups, survivors)
 			}
 		} else if f.sum && !f.canFold(g.count, groups[g.index].accs, m) {

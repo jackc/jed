@@ -6,41 +6,52 @@ import (
 	"simd"
 )
 
-// Any interval of this many consecutive int32 keys has distinct low bits,
+// Any interval of this many consecutive integer keys has distinct low bits,
 // regardless of the leaf base. A full-word check guards against aliases
 // outside that interval. NULL always has a separate ordinal.
-const denseKeySlots32 = 4096
+const denseKeySlots = 4096
 
-type denseSlot32 struct {
-	word uint32
+type denseSlot struct {
+	word uint64
 	id   uint16 // group ordinal + 1, zero means vacant
 }
 
-type denseColumn32 struct {
-	index  int
-	specs  []int
-	values bool // COUNT alone needs only the NULL bitmap
-	stats  []leafStats32
+type denseColumn struct {
+	index    int
+	specs    []int
+	values   bool // COUNT alone needs only the NULL bitmap
+	stats32  []groupStats[uint32]
+	stats64  []groupStats[uint64]
+	decimals []int
+	width    int
+}
+
+type groupStats[T uint32 | uint64] struct {
+	count  int
+	sum    int64
+	lo, hi T
 }
 
 // Both the direct and hash indexes produce dense, first-seen ordinals.
 // Promotion changes only key lookup. Compact statistics stay in place.
-type denseGroups32 struct {
-	hash      *groupHash32
+type denseGroups struct {
+	hash      *groupHash
 	committed bool
+	growth    int64 // actual change in decimal state bytes this batch
 	scratch   []*acc
 	null      int
-	slots     [denseKeySlots32]denseSlot32
+	slots     [denseKeySlots]denseSlot
 	pending   [256]Value
 	ids       [256]int
 	selected  [4]uint64
 	stars     []int
 	counts    []int64
-	columns   []denseColumn32
+	columns   []denseColumn
 }
 
-func (p *groupFold32) startDense(groups []laneGroup) {
-	d := &denseGroups32{null: -1}
+func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
+	width := regions[p.key].width
+	d := &denseGroups{null: -1}
 	p.dense = d
 	for i := range groups {
 		key := groups[i].key
@@ -49,12 +60,12 @@ func (p *groupFold32) startDense(groups []laneGroup) {
 			continue
 		}
 		if d.hash == nil {
-			word := uint32(key.num) ^ 1<<31
-			slot := &d.slots[word&(denseKeySlots32-1)]
+			word := integerWord(key.num, width == 8)
+			slot := &d.slots[word&(denseKeySlots-1)]
 			if slot.id != 0 {
-				d.hash = newGroupHash32(groups, nil)
+				d.hash = newGroupHash(groups, nil, width)
 			} else {
-				*slot = denseSlot32{word: word, id: uint16(i + 1)}
+				*slot = denseSlot{word: word, id: uint16(i + 1)}
 			}
 		}
 	}
@@ -69,10 +80,14 @@ func (p *groupFold32) startDense(groups []laneGroup) {
 		if !ok {
 			j = len(d.columns)
 			byColumn[index] = j
-			d.columns = append(d.columns, denseColumn32{index: index})
+			d.columns = append(d.columns, denseColumn{index: index, width: regions[index].width})
 		}
 		c := &d.columns[j]
-		c.specs = append(c.specs, i)
+		if spec.plan == planSumDecimal {
+			c.decimals = append(c.decimals, i)
+		} else {
+			c.specs = append(c.specs, i)
+		}
 		c.values = c.values || spec.plan != planCount
 	}
 }
@@ -80,23 +95,35 @@ func (p *groupFold32) startDense(groups []laneGroup) {
 // The first batch exceeding the mask limit reuses its WHERE result. Only
 // provisional slots change here. On any decline the caller drains previously
 // committed statistics and retires the index before the first record.
-func (p *groupFold32) prepareDense(l *paxLeaf, first, end int, groups []laneGroup, selected [4]uint64) bool {
+func (p *groupFold) prepareDense(l *paxLeaf, first, end int, groups []laneGroup, selected [4]uint64) bool {
 	if p.dense == nil {
-		p.startDense(groups)
+		p.startDense(groups, l.regions)
 	}
+	r := &l.regions[p.key]
+	p.dense.selected = selected
+	if r.width == 4 {
+		var keys [256]uint32
+		r.unpack32(first, end, &keys)
+		return assignGroupIDs(p, r, first, groups, keys[:end-first])
+	}
+	var keys [256]uint64
+	r.unpack64(first, end, &keys)
+	return assignGroupIDs(p, r, first, groups, keys[:end-first])
+}
+
+// Probe directly from the unpacked slots at their native width. Only
+// selected positions need a full index word.
+func assignGroupIDs[T uint32 | uint64](p *groupFold, r *paxRegion, first int, groups []laneGroup, keys []T) bool {
 	d := p.dense
 	next := len(groups)
-	r := &l.regions[p.key]
-	var keys [256]uint32
-	r.unpack32(first, end, &keys)
-	d.selected = selected
+	width := r.width
 	// Grow only from committed entries. Overfull buckets can use the
 	// overflow map until the next batch boundary.
-	if h := d.hash; h != nil && len(h.words) < maxGroupHashSlots32 && len(groups) > len(h.words)*3/4 {
-		d.hash = newGroupHash32(groups, nil)
+	if h := d.hash; h != nil && len(h.ids) < maxGroupHashSlots && len(groups) > len(h.ids)*3/4 {
+		d.hash = newGroupHash(groups, nil, width)
 	}
-	for j := 0; j < end-first; j += 64 {
-		keep := selected[j/64]
+	for j := 0; j < len(keys); j += 64 {
+		keep := d.selected[j/64]
 		missing := bits.Reverse64(leafBitmapWord(r.bitmap, first+j))
 		active := bits.Reverse64(keep)
 		// A populated direct index usually resolves the entire word.
@@ -104,8 +131,8 @@ func (p *groupFold32) prepareDense(l *paxLeaf, first, end int, groups []laneGrou
 		if d.hash == nil && missing == 0 && active == math.MaxUint64 {
 			i := j
 			for ; i < j+64; i++ {
-				x := keys[i]
-				slot := &d.slots[x&(denseKeySlots32-1)]
+				x := uint64(keys[i])
+				slot := &d.slots[x&(denseKeySlots-1)]
 				if slot.id == 0 || slot.word != x {
 					break
 				}
@@ -118,7 +145,7 @@ func (p *groupFold32) prepareDense(l *paxLeaf, first, end int, groups []laneGrou
 		for ; active != 0; active &= active - 1 {
 			b := bits.TrailingZeros64(active)
 			i := j + b
-			x := keys[i]
+			x := uint64(keys[i])
 			null := missing>>b&1 != 0
 			id := next
 			switch {
@@ -130,13 +157,13 @@ func (p *groupFold32) prepareDense(l *paxLeaf, first, end int, groups []laneGrou
 			case d.hash != nil:
 				id = d.hash.intern(x, next)
 			default:
-				slot := &d.slots[x&(denseKeySlots32-1)]
+				slot := &d.slots[x&(denseKeySlots-1)]
 				if slot.id == 0 {
-					*slot = denseSlot32{word: x, id: uint16(next + 1)}
+					*slot = denseSlot{word: x, id: uint16(next + 1)}
 				} else if slot.word == x {
 					id = int(slot.id) - 1
 				} else {
-					d.hash = newGroupHash32(groups, d.pending[:next-len(groups)])
+					d.hash = newGroupHash(groups, d.pending[:next-len(groups)], width)
 					id = d.hash.intern(x, next)
 				}
 			}
@@ -144,7 +171,7 @@ func (p *groupFold32) prepareDense(l *paxLeaf, first, end int, groups []laneGrou
 				key := NullValue()
 				if !null {
 					var err error
-					key, err = forValue(&p.types[p.key], 4, uint64(x))
+					key, err = forValue(&p.types[p.key], width, x)
 					if err != nil {
 						return false
 					}
@@ -159,10 +186,11 @@ func (p *groupFold32) prepareDense(l *paxLeaf, first, end int, groups []laneGrou
 	return true
 }
 
-// Scatter in scan order. SIMD lanes may address the same group, so a
-// gather/add/scatter of a whole vector could lose updates.
-func (d *denseGroups32) accumulate(regions []paxRegion, first, end, groups int) {
+// Scatter in scan order. Multiple lanes may address the same group.
+func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []laneGroup, m *costMeter) error {
+	groups := len(table)
 	d.committed = true
+	d.growth = 0
 	n := end - first
 	if len(d.stars) != 0 {
 		for len(d.counts) < groups {
@@ -183,33 +211,67 @@ func (d *denseGroups32) accumulate(regions []paxRegion, first, end, groups int) 
 	}
 	for k := range d.columns {
 		c := &d.columns[k]
-		for len(c.stats) < groups {
-			c.stats = append(c.stats, leafStats32{lo: math.MaxUint32})
-		}
 		r := &regions[c.index]
-		var values [256]uint32
-		if c.values {
-			r.unpack32(first, end, &values)
+		if r.width == 4 {
+			var values [256]uint32
+			if c.values {
+				r.unpack32(first, end, &values)
+			}
+			c.stats32 = scatterInteger(d, c.stats32, groups, c.values, r.bitmap, first, values[:n])
+			continue
 		}
-		for j := 0; j < n; j += 64 {
-			present := d.selected[j/64] &^ leafBitmapWord(r.bitmap, first+j)
-			for active := bits.Reverse64(present); active != 0; active &= active - 1 {
-				i := j + bits.TrailingZeros64(active)
-				s := &c.stats[d.ids[i]]
-				s.count++
-				if c.values {
-					x := values[i]
-					s.sum += int64(x) - 1<<31
-					s.lo, s.hi = min(s.lo, x), max(s.hi, x)
+		var values [256]uint64
+		if c.values {
+			r.unpack64(first, end, &values)
+		}
+		if len(c.specs) != 0 {
+			c.stats64 = scatterInteger(d, c.stats64, groups, c.values, r.bitmap, first, values[:n])
+		}
+		for _, spec := range c.decimals {
+			for j := 0; j < n; j += 64 {
+				present := d.selected[j/64] &^ leafBitmapWord(r.bitmap, first+j)
+				for active := bits.Reverse64(present); active != 0; active &= active - 1 {
+					i := j + bits.TrailingZeros64(active)
+					a := table[d.ids[i]].accs[spec]
+					before := accVariableBytes(a)
+					if err := a.addWide(values[i], m); err != nil {
+						return err
+					}
+					d.growth += accVariableBytes(a) - before
 				}
 			}
 		}
 	}
+	return nil
+}
+
+// Keep decimal addition outside the fixed-size reduction. The word
+// width is a compile-time constant for each loop.
+func scatterInteger[T uint32 | uint64](d *denseGroups, stats []groupStats[T], groups int, needValues bool, nulls []byte, first int, values []T) []groupStats[T] {
+	for len(stats) < groups {
+		stats = append(stats, groupStats[T]{lo: ^T(0)})
+	}
+	for j := 0; j < len(values); j += 64 {
+		present := d.selected[j/64] &^ leafBitmapWord(nulls, first+j)
+		for active := bits.Reverse64(present); active != 0; active &= active - 1 {
+			i := j + bits.TrailingZeros64(active)
+			s := &stats[d.ids[i]]
+			s.count++
+			if needValues {
+				x := values[i]
+				if ^T(0) == math.MaxUint32 {
+					s.sum += int64(x) - 1<<31
+				}
+				s.lo, s.hi = min(s.lo, x), max(s.hi, x)
+			}
+		}
+	}
+	return stats
 }
 
 // Before returning to the record callback only committed groups need
 // materializing. A rejected batch may have additional provisional slots.
-func (p *groupFold32) materializeDense(groups []laneGroup, register func(int), m *costMeter) error {
+func (p *groupFold) materializeDense(groups []laneGroup, register func(int), m *costMeter) error {
 	if !p.dense.committed {
 		return nil
 	}
@@ -225,9 +287,9 @@ func (p *groupFold32) materializeDense(groups []laneGroup, register func(int), m
 	return nil
 }
 
-// Groups created during the dense fold only need full accumulators while
-// emitting one row. Earlier groups retain their ordinary prefix state.
-func (p *groupFold32) finalizeDense(i int, g *laneGroup, zone zoneRef, m *costMeter) (storedRow, error) {
+// Fixed-size groups created during the dense fold share scratch accumulators
+// at emission. Earlier groups and decimal sums keep their own prefix state.
+func (p *groupFold) finalizeDense(i int, g *laneGroup, zone zoneRef, m *costMeter) (storedRow, error) {
 	a := g.accs
 	if a == nil {
 		if p.dense.scratch == nil {
@@ -244,21 +306,30 @@ func (p *groupFold32) finalizeDense(i int, g *laneGroup, zone zoneRef, m *costMe
 	return finalizeGroup([]Value{g.key}, a)
 }
 
-func (p *groupFold32) mergeDense(i int, accs []*acc, m *costMeter) error {
+func (p *groupFold) mergeDense(i int, accs []*acc, m *costMeter) error {
 	d := p.dense
 	for _, j := range d.stars {
 		accs[j].count += d.counts[i]
 	}
 	for k := range d.columns {
 		c := &d.columns[k]
-		s := c.stats[i]
+		if len(c.specs) == 0 {
+			continue
+		}
+		var s groupStats[uint64]
+		if c.width == 4 {
+			a := c.stats32[i]
+			s = groupStats[uint64]{count: a.count, sum: a.sum, lo: uint64(a.lo), hi: uint64(a.hi)}
+		} else {
+			s = c.stats64[i]
+		}
 		if s.count == 0 {
 			continue
 		}
 		for _, j := range c.specs {
 			switch accs[j].plan {
 			case planMin, planMax:
-				if err := mergeExtrema32(&p.types[c.index], accs[j:j+1], s.lo, s.hi, m); err != nil {
+				if err := mergeIntegerExtrema(&p.types[c.index], accs[j:j+1], c.width, s.lo, s.hi, m); err != nil {
 					return err
 				}
 			default:

@@ -95,7 +95,7 @@ func (s *sortInput) bitmapFold() leafFold {
 		return nil
 	}
 	key := s.plan.order[0]
-	prune := s.heap != nil && zeroCostKeys && leafInt32Type(&types[key.idx])
+	prune := s.heap != nil && zeroCostKeys && leafIntegerType(&types[key.idx])
 	if !prune && s.plan.filter == nil {
 		return nil
 	}
@@ -111,7 +111,7 @@ func (s *sortInput) bitmapFold() leafFold {
 		var rank *paxRegion
 		if prune {
 			r := &n.packed.dirs.regions[key.idx]
-			if r.canFold32() {
+			if r.canFoldInteger() {
 				rank = r
 			}
 		}
@@ -195,8 +195,8 @@ func (t *topKKeeper) narrowByFirstKey(r *paxRegion, first, rows int, match *[4]u
 		if key.descending {
 			op = opGe
 		}
-		f, _ := rangePredicate32(op, uint32(root.num)^1<<31)
-		r.matchRows32(first, rows, f, &better)
+		f, _ := integerPredicate(op, root.num, r.width == 8)
+		r.matchInteger(first, rows, f, &better)
 	} else if !key.nullsFirst {
 		return
 	}

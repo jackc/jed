@@ -454,8 +454,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     bitmap to gather surviving rows in scan order. Streaming LIMIT and OFFSET
     use it to skip rows in either primary-key direction. Blocking sorts use
     it to filter before decoding, and a full top-k heap can reject batches
-    of worse int32 first keys. GROUP BY on a low-cardinality
-    int32 key partitions the selection into group bitmaps. Larger dense
+    of worse first keys. The shared kernels accept int32 and int64
+    slots together, including full-width grouping and extrema. SUM(i64)
+    preserves exact decimal prefixes and work charges. A low-cardinality
+    integer GROUP BY key partitions the selection into group bitmaps. Larger dense
     key sets share a direct index across value columns. Sparse keys and
     larger domains use SIMD hash bucket comparisons (§7.6). Go 1.28
     handles hardware selection and emulation.

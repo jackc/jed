@@ -7,6 +7,11 @@ import (
 	"testing"
 )
 
+func rangePredicate32(op binaryOp, k uint32) (rangeFold32, bool) {
+	t, ok := integerPredicate(op, int64(k)-1<<31, false)
+	return t.narrow(), ok
+}
+
 // Use the ordinary signed comparisons as the reference. Exercise all tail
 // lengths, the sign flip, inclusive endpoints and the wrapping <> interval.
 func TestLeafRange32(t *testing.T) {

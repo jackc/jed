@@ -1,0 +1,72 @@
+# Mixed integer widths, decimal prefixes and distinct keys with identical low words.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.aggregates, query.group_by, query.where_eq, query.comparison_order, query.logical_connectives, query.is_null, query.order_by, query.order_by_keys, query.order_by_topk, query.limit, query.offset, types.i32, types.i64, types.decimal, types.text, expr.like, null.three_valued, resource.cost_metering
+
+statement ok
+CREATE TABLE readings (id i64 PRIMARY KEY, k i64, v i64, n i32, tag text)
+
+statement ok
+INSERT INTO readings VALUES (1,1,9223372036854775807,1,'ok'),(2,1,9223372036854775807,2,'ok'),(3,4294967297,-9223372036854775807,NULL,'ok'),(4,4294967297,-9223372036854775808,4,'no'),(5,NULL,4,5,'ok'),(6,NULL,NULL,6,'ok'),(7,-4294967295,NULL,7,NULL)
+
+# The second prefix exceeds i64 before cancellation. The first four
+# additions each charge four extra decimal work units.
+# cost: 67
+# types: i64, i64, decimal, i64, i64, i64
+query IIDIII nosort
+SELECT count(*), count(v), sum(v), min(v), max(v), sum(n) FROM readings
+----
+7
+5
+3
+-9223372036854775808
+9223372036854775807
+25
+
+query IIIDII nosort
+SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM readings GROUP BY k ORDER BY k
+----
+-4294967295
+1
+0
+NULL
+NULL
+NULL
+1
+2
+2
+18446744073709551614
+9223372036854775807
+9223372036854775807
+4294967297
+2
+2
+-18446744073709551615
+-9223372036854775808
+-9223372036854775807
+NULL
+2
+1
+4
+4
+4
+
+query IDII nosort
+SELECT count(*), sum(v), min(n), max(k) FROM readings WHERE (k <> 1 OR k IS NULL) AND tag LIKE 'o%'
+----
+3
+-9223372036854775803
+5
+4294967297
+
+query II nosort
+SELECT id, v FROM readings WHERE v IS NULL OR 4294967296 < v ORDER BY v DESC NULLS LAST, id DESC LIMIT 2 OFFSET 1
+----
+1
+9223372036854775807
+7
+NULL
+
+query I nosort
+SELECT id FROM readings WHERE k >= 4294967296 OR n = 1 ORDER BY id DESC LIMIT 2 OFFSET 1
+----
+3
+1

@@ -239,6 +239,7 @@
 #   leaf_dense_group — direct integer grouping agrees with expression keys across a late key collision.
 #   leaf_project — bare column selections agree with expression projections.
 #   leaf_stream — streaming windows agree with a blocking sort over the same key.
+#   leaf_wide — int64 comparisons, sums, grouping and top-k versus expression operands.
 #   leaf_sort — blocking sorts agree with expression keys across heap and spill windows.
 #   leaf_text — text and integer selections vs concatenation before comparison.
 #   leaf_hash_group — sparse and high-cardinality groups agree across hash growth and NULLs.
@@ -448,6 +449,7 @@ DISK_SCENARIOS = {
   "leaf_text" => [{}],
   "leaf_project" => [{}],
   "leaf_stream" => [{}],
+  "leaf_wide" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_sort" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }],
   "topk" => [{}],
@@ -7103,6 +7105,50 @@ end
 
 # A computed first key forces eager key evaluation. The direct form
 # can narrow the heap input using the stored integer slots.
+# Adding zero preserves every i64, including both endpoints. Force expression
+# evaluation on the filter, aggregate operand, group key and first sort key.
+def gen_leaf_wide(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.aggregates query.group_by query.group_by_expr query.order_by query.order_by_keys
+           query.order_by_topk query.order_by_expr query.limit query.offset query.comparison_order
+           query.logical_connectives query.is_null types.i32 types.i64 types.decimal expr.arithmetic]
+  out = header(seed, req, "mixed integer widths and exact decimal sums")
+  stmt(out, "CREATE TABLE t (id i64 PRIMARY KEY, k i64, v i64, n i32)")
+  str = ->(v) { v.nil? ? "NULL" : v.to_s }
+  stride = seed.even? ? 1 : 1 << 32
+  rows = Array.new(1800) do |i|
+    k = (1 << 38) + rng.rand(i < 600 ? 3 : 79) * stride
+    radius = [0, 100, 30_000, 1_000_000_000, 1 << 61][i / 360]
+    v = (1 << 36) + rng.rand(-radius..radius)
+    [i, rng.rand(11).zero? ? nil : k, rng.rand(7).zero? ? nil : v, rng.rand(-30..30)]
+  end
+  rows[254][2] = rows[255][2] = (1 << 63) - 1
+  rows[256][2] = -(1 << 63)
+  rows.each_slice(300) do |chunk|
+    tuples = chunk.map { |row| "(#{row.map(&str).join(', ')})" }
+    stmt(out, "INSERT INTO t VALUES #{tuples.join(', ')}")
+  end
+  kept = rows.select { |_, k, _, n| k.nil? || k > (1 << 38) && n >= 0 }
+  totals = lambda do |rs|
+    vs = rs.map { |r| r[2] }.compact
+    [rs.length, vs.length, vs.empty? ? nil : vs.sum, *vs.minmax, rs.sum(&:last)].map(&str)
+  end
+  groups = kept.group_by { |r| r[1] }.sort_by { |k, _| k || (1 << 63) }
+  ordered = kept.sort_by { |i, _, v, _| [v ? -v : (1 << 63) + 1, i] }
+  ["", " + 0"].each do |suffix|
+    k, v = ["k", "v"].map { |x| x + suffix }
+    from = "FROM t WHERE #{k} IS NULL OR #{k} > #{1 << 38} AND n >= 0"
+    agg = "count(*), count(#{v}), sum(#{v}), min(#{v}), max(#{v}), sum(n)"
+    q(out, "IIDIII", "SELECT #{agg} #{from}", totals.call(kept))
+    q(out, "IIIDIII", "SELECT #{k}, #{agg} #{from} GROUP BY #{k} ORDER BY #{k}",
+      groups.flat_map { |key, rs| [str.call(key), *totals.call(rs)] })
+    q(out, "II", "SELECT id, v #{from} ORDER BY #{v} DESC NULLS LAST, id LIMIT 13 OFFSET 5",
+      ordered.drop(5).take(13).flat_map { |i, _, x, _| [i, x].map(&str) })
+  end
+  out.join("\n") + "\n"
+end
+
 def gen_leaf_sort(seed)
   extra = %w[query.order_by query.order_by_keys query.order_by_expr query.order_by_topk
              query.limit query.offset]
@@ -8726,6 +8772,7 @@ SCENARIOS = {
   "leaf_text" => method(:gen_leaf_text),
   "leaf_project" => method(:gen_leaf_project),
   "leaf_stream" => method(:gen_leaf_stream),
+  "leaf_wide" => method(:gen_leaf_wide),
   "leaf_sort" => method(:gen_leaf_sort),
   "constant_folding" => method(:gen_constant_folding),
   "contradiction" => method(:gen_contradiction),

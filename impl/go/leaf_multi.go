@@ -4,24 +4,24 @@ import "math"
 
 // Each column owns its accumulators in projection order. COUNT(*) belongs
 // to the scan, since no column's NULL bitmap can determine its result.
-type multiColumn32 struct {
+type multiColumn struct {
 	index        int
 	ty           *colType
 	accs         []*acc
 	sum, extrema bool
 }
 
-type multiFold32 struct {
+type multiFold struct {
 	leafFilter
-	producer    *multiColumn32
-	inputs      []multiColumn32
+	producer    *multiColumn
+	inputs      []multiColumn
 	stars, accs []*acc
 }
 
 // A single comparison can produce its own aggregates while making
 // the selection. All other columns consume that selection.
-func newMultiFold32(specs []aggSpec, accs []*acc, types []colType, plan leafFilter) *multiFold32 {
-	p := &multiFold32{leafFilter: plan, accs: accs}
+func newMultiFold(specs []aggSpec, accs []*acc, types []colType, plan leafFilter) *multiFold {
+	p := &multiFold{leafFilter: plan, accs: accs}
 	byColumn := make(map[int]int)
 	for i, a := range accs {
 		if a.plan == planCountStar {
@@ -33,24 +33,28 @@ func newMultiFold32(specs []aggSpec, accs []*acc, types []colType, plan leafFilt
 		if !ok {
 			j = len(p.inputs)
 			byColumn[c] = j
-			p.inputs = append(p.inputs, multiColumn32{index: c, ty: &types[c]})
+			p.inputs = append(p.inputs, multiColumn{index: c, ty: &types[c]})
 		}
 		col := &p.inputs[j]
 		col.accs = append(col.accs, a)
-		col.sum = col.sum || a.plan == planSumInt
+		col.sum = col.sum || a.plan == planSumInt || a.plan == planSumDecimal
 		col.extrema = col.extrema || a.plan == planMin || a.plan == planMax
 	}
-	if j, ok := byColumn[p.predicate]; ok {
+	producer := p.predicate
+	if test := p.logic; test != nil && test.kind == reCompare && test.bytes == nil && types[test.column].Scalar.isClass(layoutInt64) {
+		producer = test.column
+	}
+	if j, ok := byColumn[producer]; ok {
 		p.inputs[0], p.inputs[j] = p.inputs[j], p.inputs[0]
 		p.producer, p.inputs = &p.inputs[0], p.inputs[1:]
 	}
 	return p
 }
 
-func (p *multiFold32) eligible(l *paxLeaf) bool {
+func (p *multiFold) eligible(l *paxLeaf) bool {
 	regions := l.regions
 	for i := range p.inputs {
-		if !regions[p.inputs[i].index].canFold32() {
+		if !regions[p.inputs[i].index].canFoldInteger() {
 			return false
 		}
 	}
@@ -66,7 +70,7 @@ func (r *paxRegion) run32(first, end int) leafRun32 {
 
 // A zero row count asks the record callback to resume at first. Preflight
 // every sum before charging the comparison or touching even the first input.
-func (p *multiFold32) fold(regions []paxRegion, first, end int, m *costMeter) (int, int, error) {
+func (p *multiFold) fold(regions []paxRegion, first, end int, m *costMeter) (int, int, error) {
 	f := p.selection
 	if !f.canFold(end-first, p.accs, m) {
 		return 0, 0, nil
@@ -74,7 +78,20 @@ func (p *multiFold32) fold(regions []paxRegion, first, end int, m *costMeter) (i
 	var match [32]byte
 	var kept int
 	var charge int64
-	if col := p.producer; col != nil && (col.sum || col.extrema) {
+	switch col := p.producer; {
+	case col != nil && p.logic != nil:
+		// Reuse the restored words for the comparison and all reductions.
+		var values [256]uint64
+		var raw [32]byte
+		r := &regions[col.index]
+		r.unpack64(first, end, &values)
+		matchWide(values[:end-first], p.logic.test, &raw)
+		kept = selectedBitmap(end-first, r.bitmap, first, &raw, 0, &match)
+		charge = int64(end-first) * f.charge
+		if err := col.reduce64(values[:end-first], &match, kept, m); err != nil {
+			return 0, 0, err
+		}
+	case col != nil && (col.sum || col.extrema):
 		// Only the producer's exceptions split the shared selection.
 		r := &regions[p.predicate]
 		run := r.run32(first, end)
@@ -85,7 +102,7 @@ func (p *multiFold32) fold(regions []paxRegion, first, end int, m *costMeter) (i
 		if err := col.merge(stats, m); err != nil {
 			return 0, 0, err
 		}
-	} else {
+	default:
 		kept, charge = p.selectRows(regions, first, end-first, &match)
 		if col != nil {
 			// COUNT(predicate) equals COUNT(*) after a comparison.
@@ -103,7 +120,7 @@ func (p *multiFold32) fold(regions []paxRegion, first, end int, m *costMeter) (i
 
 // The same fused reductions accept either all WHERE survivors or the
 // subset belonging to one group. COUNT(*) includes NULL operands.
-func (p *multiFold32) accumulate(regions []paxRegion, first, end int, match *[32]byte, kept int, m *costMeter) error {
+func (p *multiFold) accumulate(regions []paxRegion, first, end int, match *[32]byte, kept int, m *costMeter) error {
 	for _, a := range p.stars {
 		a.count += int64(kept)
 	}
@@ -140,14 +157,17 @@ func (r *leafRun32) sharedStats(nulls []byte, first int, f rangeFold32, match *[
 
 // Slice the shared selection at this column's exceptions. The next
 // column starts with the original bits, including this column's NULLs.
-func (c *multiColumn32) fold(r *paxRegion, first, end int, selected *[32]byte, m *costMeter) error {
+func (c *multiColumn) fold(r *paxRegion, first, end int, selected *[32]byte, m *costMeter) error {
+	if r.width == 8 {
+		return c.fold64(r, first, end, selected, m)
+	}
 	for i := first; i < end; {
 		run := leafRun32{n: end - i}
 		if c.sum || c.extrema {
 			run = r.run32(i, end)
 		}
 		var present [32]byte
-		count := run.selectedBitmap(r.bitmap, i, selected, i-first, &present)
+		count := selectedBitmap(run.n, r.bitmap, i, selected, i-first, &present)
 		if count != 0 {
 			stats := leafStats32{count: count}
 			switch {
@@ -179,7 +199,7 @@ func (c *multiColumn32) fold(r *paxRegion, first, end int, selected *[32]byte, m
 	return nil
 }
 
-func (c *multiColumn32) merge(s leafStats32, m *costMeter) error {
+func (c *multiColumn) merge(s leafStats32, m *costMeter) error {
 	if s.count == 0 {
 		return nil
 	}

@@ -51,7 +51,7 @@ func TestLeafGroupMasks(t *testing.T) {
 			keys[i] = k
 		}
 		l := &paxLeaf{regions: []paxRegion{r}}
-		p := groupFold32{types: []colType{{Scalar: scalarInt32}}}
+		p := groupFold{types: []colType{{Scalar: scalarInt32}}}
 		for n := 1; n <= 256; n++ {
 			first := size - n
 			if !p.prepare(l, first, size, nil, nil, -1, newMeter()) {
@@ -93,18 +93,18 @@ func TestLeafGroupMasks(t *testing.T) {
 // The first key beyond the mask limit promotes the entire batch. An
 // unsafe sum must decline before even the WHERE charge advances.
 func TestLeafGroupPreflight(t *testing.T) {
-	r := paxRegion{width: 4, isFOR: true, forBW: 1, forBase: 1 << 31, forOff: make([]byte, maxLeafGroups32+1), bitmap: make([]byte, 3)}
+	r := paxRegion{width: 4, isFOR: true, forBW: 1, forBase: 1 << 31, forOff: make([]byte, maxLeafGroups+1), bitmap: make([]byte, 3)}
 	for i := range r.forOff {
 		r.forOff[i] = byte(i)
 	}
 	l := &paxLeaf{regions: []paxRegion{r}}
 	f := rangeFold32{span: math.MaxUint32, filtered: true, charge: costs.OperatorEval, sum: true}
-	p := groupFold32{types: []colType{{Scalar: scalarInt32}}, leafFilter: leafFilter{selection: f, predicate: 0}}
+	p := groupFold{types: []colType{{Scalar: scalarInt32}}, leafFilter: leafFilter{selection: f, predicate: 0}}
 	m := newMeter()
-	if !p.prepare(l, 0, maxLeafGroups32, nil, nil, -1, m) || p.dense != nil {
+	if !p.prepare(l, 0, maxLeafGroups, nil, nil, -1, m) || p.dense != nil {
 		t.Fatal("expected group masks at the limit")
 	}
-	if !p.prepare(l, 0, maxLeafGroups32+1, nil, nil, -1, m) || p.dense == nil || p.added != maxLeafGroups32+1 || m.Accrued != 0 {
+	if !p.prepare(l, 0, maxLeafGroups+1, nil, nil, -1, m) || p.dense == nil || p.added != maxLeafGroups+1 || m.Accrued != 0 {
 		t.Fatal("expected a single provisional dense batch")
 	}
 	p.dense = nil
@@ -190,16 +190,16 @@ func TestLeafGroupDenseOrdinals(t *testing.T) {
 		r.forOff[i] = byte(i)
 	}
 	l := &paxLeaf{regions: []paxRegion{r}}
-	p := groupFold32{types: []colType{{Scalar: scalarInt32}}, specs: []aggSpec{{plan: planCountStar}}}
+	p := groupFold{types: []colType{{Scalar: scalarInt32}}, specs: []aggSpec{{plan: planCountStar}}}
 	groups := []laneGroup{{key: NullValue(), accs: []*acc{{plan: planCountStar, count: 1}}}}
-	const base = 1<<31 - denseKeySlots32/2
-	for start := 0; start < denseKeySlots32; start += 256 {
+	const base = 1<<31 - denseKeySlots/2
+	for start := 0; start < denseKeySlots; start += 256 {
 		l.regions[0].forBase = base + uint64(start)
 		if !p.prepare(l, 0, 256, groups, nil, 0, m) || p.dense == nil || p.added != 256 {
 			t.Fatalf("dense batch at %d", start)
 		}
 		for i, key := range p.dense.pending {
-			if key.num != int64(start+i-denseKeySlots32/2) || p.dense.ids[i] != len(groups) {
+			if key.num != int64(start+i-denseKeySlots/2) || p.dense.ids[i] != len(groups) {
 				t.Fatalf("wrong key or ordinal at %d", start+i)
 			}
 			groups = append(groups, laneGroup{key: key})
@@ -215,7 +215,7 @@ func TestLeafGroupDenseOrdinals(t *testing.T) {
 	if err := p.accumulate(l, 0, 256, groups, m); err != nil {
 		t.Fatal(err)
 	}
-	l.regions[0].forBase = base + denseKeySlots32
+	l.regions[0].forBase = base + denseKeySlots
 	if !p.prepare(l, 0, 256, groups, nil, 0, m) || p.added != 255 || p.dense.hash == nil {
 		t.Fatal("expected promotion after filling every direct slot")
 	}
@@ -226,7 +226,7 @@ func TestLeafGroupDenseOrdinals(t *testing.T) {
 	}
 	for i, g := range groups {
 		want := int64(1)
-		if i == 0 || i > denseKeySlots32-255 {
+		if i == 0 || i > denseKeySlots-255 {
 			want = 2
 		}
 		if got := g.accs[0].count; got != want {
@@ -239,11 +239,11 @@ func TestLeafGroupDenseOrdinals(t *testing.T) {
 // MinInt32 (encoded zero), the last is MaxInt32, and the second pass
 // must find every key, including the overflow map and a late NULL.
 func TestLeafGroupHashOrdinals(t *testing.T) {
-	const size = maxGroupHashSlots32 + 256
+	const size = maxGroupHashSlots + 256
 	m := newMeter()
 	r := paxRegion{width: 4, bitmap: make([]byte, 32), body: make([]byte, 1024)}
 	l := &paxLeaf{regions: []paxRegion{r}}
-	p := groupFold32{types: []colType{{Scalar: scalarInt32}}, specs: []aggSpec{{plan: planCountStar}}}
+	p := groupFold{types: []colType{{Scalar: scalarInt32}}, specs: []aggSpec{{plan: planCountStar}}}
 	groups := make([]laneGroup, 0, size)
 	for pass := 0; pass < 2; pass++ {
 		for start := 0; start < size; start += 256 {
@@ -284,7 +284,7 @@ func TestLeafGroupHashOrdinals(t *testing.T) {
 			}
 		}
 	}
-	if h := p.dense.hash; len(h.words) != maxGroupHashSlots32 || len(h.overflow) == 0 {
+	if h := p.dense.hash; len(h.ids) != maxGroupHashSlots || len(h.overflow) == 0 {
 		t.Fatal("expected a bounded vector index with overflow")
 	}
 	for i, count := range p.dense.counts {
@@ -306,7 +306,7 @@ func TestLeafGroupHashPrefix(t *testing.T) {
 	for i, x := range []int32{4096, 0, -4096, 0, -4096} {
 		binary.BigEndian.PutUint32(r.body[4*i:], uint32(x)^1<<31)
 	}
-	p := groupFold32{types: []colType{{Scalar: scalarInt32}}}
+	p := groupFold{types: []colType{{Scalar: scalarInt32}}}
 	l := &paxLeaf{regions: []paxRegion{r}}
 	if !p.prepare(l, 0, 5, groups, nil, 19, newMeter()) || p.added != 1 || p.dense.hash == nil {
 		t.Fatal("failed to import existing groups")

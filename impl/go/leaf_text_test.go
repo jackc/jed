@@ -9,7 +9,7 @@ func TestLeafTextBinding(t *testing.T) {
 	types := []colType{{Scalar: scalarText}, {Scalar: scalarInt32}}
 	filter := &rExpr{kind: reCompare, op: opEq, lhs: &rExpr{kind: reConstText, cText: "hi"}, rhs: &rExpr{kind: reColumn}}
 	plan := &selectPlan{filter: filter, relMasks: [][]bool{{true, true}}, aggSpecs: []aggSpec{{plan: planSumInt, operand: &rExpr{kind: reColumn, index: 1}}}}
-	fold, ok := compileRangeFold32(plan, types, []int{0}, nil)
+	fold, ok := compileRangeFold(plan, types, []int{0}, nil)
 	if !ok || fold.selection.mode != leafMulti || fold.logic == nil {
 		t.Fatal("text predicate did not feed the shared selection")
 	}
