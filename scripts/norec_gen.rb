@@ -237,6 +237,7 @@
 #   leaf_cross — a filter selects the same rows for a different aggregate column as its expression form.
 #   leaf_group — grouped packed folds agree with expression keys across widths and cardinalities.
 #   leaf_dense_group — direct integer grouping agrees with expression keys across a late key collision.
+#   leaf_text — text and integer selections vs concatenation before comparison.
 #   leaf_hash_group — sparse and high-cardinality groups agree across hash growth and NULLs.
 #   constant_folding — an expression whose operands are all literals folds to a constant at plan time
 #              (planner.md §3.7); the same expression with every literal bound as a parameter is
@@ -441,6 +442,7 @@ DISK_SCENARIOS = {
   "leaf_group" => [{}],
   "leaf_dense_group" => [{}],
   "leaf_hash_group" => [{}],
+  "leaf_text" => [{}],
   "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }],
   "topk" => [{}],
   "distinct_on_order" => [{}],
@@ -6980,6 +6982,42 @@ def packed_group_queries(seed, shape)
   out.join("\n") + "\n"
 end
 
+# Concatenating an empty string preserves NULL and byte identity but forces
+# evaluation of an expression. Check both reductions against the generated rows.
+def gen_leaf_text(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.aggregates query.group_by query.order_by query.where_eq query.comparison_order
+           query.logical_connectives query.is_null expr.text_concat types.i32 types.text]
+  out = header(seed, req, "text selections for integer aggregates")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s text, k i32, v i32)")
+  str = ->(v) { v.nil? ? "NULL" : v.to_s }
+  rows = Array.new(1300) do |id|
+    s = [nil, "", "東京", "café", "a"].sample(random: rng)
+    s = id.to_s if seed.even? && id.odd?
+    k = rng.rand(9).zero? ? nil : rng.rand(seed.odd? ? 5 : 65) * 4096
+    v = rng.rand(5).zero? ? nil : rng.rand(-1000..1000)
+    [id, s, k, v]
+  end
+  rows.each_slice(200) do |chunk|
+    vals = chunk.map { |i, s, k, v| "(#{i}, #{s ? "'#{s}'" : "NULL"}, #{str.call(k)}, #{str.call(v)})" }
+    stmt(out, "INSERT INTO t VALUES #{vals.join(', ')}")
+  end
+  kept = rows.select { |_, s, _, v| s == "東京" && v && v > 0 }
+  vs = kept.map(&:last)
+  expected = [vs.length, vs.empty? ? nil : vs.sum, *vs.minmax].map(&str)
+  groups = rows.select { |_, s, _, v| (s && s != "café") || v.nil? }.group_by { |r| r[2] }
+  grouped = groups.keys.sort_by { |k| k || (1 << 31) }.flat_map do |k|
+    vs = groups[k].map(&:last).compact
+    [k, groups[k].length, vs.length, vs.empty? ? nil : vs.sum, *vs.minmax].map(&str)
+  end
+  ["s", "(s || '')"].each do |expr|
+    q(out, "IIII", "SELECT count(*), sum(v), min(v), max(v) FROM t WHERE #{expr} = '東京' AND v > 0", expected)
+    q(out, "IIIIII", "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM t WHERE 'café' <> #{expr} OR v IS NULL GROUP BY k ORDER BY k", grouped)
+  end
+  out.join("\n") + "\n"
+end
+
 def gen_leaf_minmax(seed)
   out, values = seed_leaf_integers(seed, "packed integer MIN/MAX")
   extrema = values.minmax.map(&:to_s)
@@ -8580,6 +8618,7 @@ SCENARIOS = {
   "leaf_group" => method(:gen_leaf_group),
   "leaf_dense_group" => method(:gen_leaf_dense_group),
   "leaf_hash_group" => method(:gen_leaf_hash_group),
+  "leaf_text" => method(:gen_leaf_text),
   "constant_folding" => method(:gen_constant_folding),
   "contradiction" => method(:gen_contradiction),
   "conjunct_order" => method(:gen_conjunct_order),

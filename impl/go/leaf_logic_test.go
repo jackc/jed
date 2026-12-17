@@ -8,17 +8,31 @@ import (
 
 // Check both the physical selection and the exact number of operator
 // charges against evalFilter, including unaligned page starts and tails.
-func TestLeafLogic32(t *testing.T) {
+func TestLeafLogic(t *testing.T) {
 	const size = 263
 	rng := rand.New(rand.NewSource(782))
-	types := []colType{{Scalar: scalarInt32}, {Scalar: scalarInt32}}
+	types := []colType{{Scalar: scalarInt32}, {Scalar: scalarInt32}, {Scalar: scalarText}, {Scalar: scalarText}}
 	regions := []paxRegion{
 		{width: 4, bitmap: make([]byte, 33), body: make([]byte, 4*size)},
 		{width: 4, bitmap: make([]byte, 33), isFOR: true, forBW: 1, forBase: 1<<31 - 5, forOff: make([]byte, size)},
 	}
+	// Both a dictionary and plain spans, including an empty payload,
+	// a NULL (no span), embedded zeros and multibyte code points.
+	values := []Value{NullValue(), TextValue(""), TextValue("áß"), TextValue("a\x00b"), TextValue("東京!")}
+	var dict, plain paxRegion
+	appendValue := func(r *paxRegion, v Value) {
+		if !v.IsNull() {
+			r.body = append(r.body, tagInlineBare)
+			r.body = append(r.body, v.str()...)
+		}
+		r.ends = binary.BigEndian.AppendUint16(r.ends, uint16(len(r.body)))
+	}
+	for _, v := range values {
+		appendValue(&dict, v)
+	}
 	var rows [size]storedRow
 	for i := range rows {
-		rows[i] = make(storedRow, 2)
+		rows[i] = make(storedRow, len(types))
 		for c := range regions {
 			v := rng.Intn(11) - 5
 			if c == 0 {
@@ -32,7 +46,12 @@ func TestLeafLogic32(t *testing.T) {
 				rows[i][c] = NullValue()
 			}
 		}
+		code := rng.Intn(len(values))
+		dict.codes = append(dict.codes, byte(code))
+		rows[i][2], rows[i][3] = values[code], values[rng.Intn(len(values))]
+		appendValue(&plain, rows[i][3])
 	}
+	regions = append(regions, dict, plain)
 	ops := []binaryOp{opEq, opNe, opGe, opGt, opLe, opLt}
 	var expr func(int) *rExpr
 	expr = func(depth int) *rExpr {
@@ -46,22 +65,27 @@ func TestLeafLogic32(t *testing.T) {
 				return &rExpr{kind: reNot, operand: expr(depth - 1)}
 			}
 		}
-		col := &rExpr{kind: reColumn, index: rng.Intn(2)}
+		col := &rExpr{kind: reColumn, index: rng.Intn(len(types))}
 		if rng.Intn(4) == 0 {
 			return &rExpr{kind: reIsNull, operand: col, negated: rng.Intn(2) == 0}
+		}
+		if col.index >= 2 {
+			k := values[1+rng.Intn(len(values)-1)]
+			return &rExpr{kind: reCompare, lhs: col, op: ops[rng.Intn(2)], rhs: &rExpr{kind: reConstText, cText: k.str()}}
 		}
 		return &rExpr{kind: reCompare, lhs: col, op: ops[rng.Intn(len(ops))], rhs: &rExpr{kind: reConstInt, cInt: int64(rng.Intn(13) - 6)}}
 	}
 	for n := 1; n <= 256; n++ {
 		e := expr(4)
 		var bound int64
-		p := compileLogic32(e, types, nil, true, &bound)
-		if p == nil || !p.eligible(regions) {
+		p := compileLeafPredicate(e, types, []bool{true, true, true, true}, nil, true, &bound)
+		if p == nil || !p.bind(&paxLeaf{regions: regions, dw: 2}) {
 			t.Fatalf("rejected filter at length %d", n)
 		}
 		first := size - n
 		var got, want [32]byte
-		count, charge := p.selectRows(regions, first, n, &got)
+		plan := leafPlan32{logic: p}
+		count, charge := plan.selectRows(regions, first, n, &got)
 		m := newMeter()
 		kept := 0
 		for i, row := range rows[first:] {

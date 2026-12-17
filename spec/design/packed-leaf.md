@@ -512,7 +512,9 @@ expanded row vectors.
      a malformed array header). So a malformed inline body still surfaces `XX001` through the decoder,
      and results, charges, and errors are those of the evaluator by construction.
   3. **Aggregates.** `COUNT(col)` folds the column's nullness only — no value is decoded; every other
-     eligible aggregate operand resolves its value.
+     eligible aggregate operand resolves its value. Go can also feed the byte equality and NULL
+     atoms into the [shared batch selection](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
+     for packed integer aggregates.
   4. **Projection lane — survivors only.** With a `WHERE`, the projection lane now evaluates the span
      filter **during** the tree walk and gathers the projected columns of **surviving** records only
      (no selection vector), so a non-survivor's variable-width values are never decoded. Without a
@@ -528,9 +530,8 @@ expanded row vectors.
   rows **and** cost — plus the `varwidth_span` NoREC relation pairing each atom shape with a spelling
   the span compiler does not recognize (conformance.md §8).
   Deferred follow-ons (none foreclosed): span atoms on the row-path scans that the lanes do not take
-  (an `ORDER BY` / `LIMIT` streaming scan, joins); ordering comparisons, `LIKE 'prefix%'`, and the
-  GIN-relevant `jsonb` operators as atoms; a fixed-width comparison atom (an integer filter is still a
-  generic predicate).
+  (an `ORDER BY` / `LIMIT` streaming scan, joins), ordering comparisons, `LIKE 'prefix%'`,
+  the GIN-relevant `jsonb` operators and fixed-width comparisons outside the packed integer folds.
 
 - **Track A5 — the lanes widened (2026-11).** *Rows, cost, and bytes are unchanged. Items 2, 3, 5 and
   7 change which lane a statement takes, and so what it reserves under a query-memory budget; that

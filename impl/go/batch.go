@@ -680,8 +680,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			return gi
 		}
 		var leaf leafFold
-		if !spillable && (!grouped || keyExpr == nil && leafGroupKey32(&store.colTypes[keyIdx])) {
-			fold, ok := compileRangeFold32(plan, store.colTypes, env)
+		if !grouped || keyExpr == nil && leafGroupKey32(&store.colTypes[keyIdx]) {
+			fold, ok := compileRangeFold32(plan, store.colTypes, unitCols, env)
 			if ok && grouped {
 				groupedFold = &groupFold32{leafPlan32: fold, key: keyIdx, types: store.colTypes, specs: plan.aggSpecs}
 				entry := groupBase
@@ -690,7 +690,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				}
 				leaf = func(n *pnode, first, last int) (int, error) {
 					p := groupedFold
-					if p == nil || n.packed == nil || !p.eligible(n.packed.dirs.regions) {
+					if p == nil || n.packed == nil || !p.eligible(n.packed.dirs) {
 						return 0, nil
 					}
 					l := n.packed.dirs
@@ -743,7 +743,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			} else if ok && fold.selection.mode == leafMulti {
 				multi := newMultiFold32(plan.aggSpecs, accs, store.colTypes, fold)
 				leaf = func(n *pnode, first, last int) (int, error) {
-					if n.packed == nil || !multi.eligible(n.packed.dirs.regions) {
+					if n.packed == nil || !multi.eligible(n.packed.dirs) {
 						return 0, nil
 					}
 					for i := first; i < last; {

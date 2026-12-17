@@ -261,6 +261,28 @@ func (p *spanPred) evalFilter(n *pnode, i int, scratch *scratchRow, env *evalEnv
 	}
 }
 
+// The record evaluator and packed selections use the same validation,
+// equality and width rules. Only valid inline payloads reach the comparison.
+func (a *spanAtom) inlineBytes(span []byte) ([]byte, bool) {
+	payload, ok := inlineStringPayload(span)
+	return payload, ok && (!a.text || utf8.Valid(payload))
+}
+
+func (a *spanAtom) lengthCost(payload []byte) int64 {
+	if a.kWidth <= 1 {
+		return 0
+	}
+	width := len(payload)
+	if a.text {
+		width = utf8.RuneCount(payload)
+	}
+	return costs.VarlenCompare * int64(max(0, min(width, a.kWidth)-1))
+}
+
+func (a *spanAtom) matchesBytes(payload []byte) bool {
+	return bytes.Equal(payload, a.k) != a.negated
+}
+
 // evalSpan evaluates on the stored bytes, charging exactly what the evaluator charges for this leaf;
 // ok=false (charging nothing) when the bytes are not available in place, so the caller evaluates the
 // leaf through the evaluator.
@@ -286,30 +308,19 @@ func (a *spanAtom) evalSpan(n *pnode, i int, m *costMeter) (keep, ok bool, err e
 		return false, true, nil
 	}
 	if a.kind == atomBytesEq {
-		payload, ok := inlineStringPayload(span)
+		payload, ok := a.inlineBytes(span)
 		if !ok {
 			return false, false, nil
-		}
-		width := len(payload)
-		if a.text {
-			if !utf8.Valid(payload) {
-				return false, false, nil
-			}
-			width = utf8.RuneCount(payload)
 		}
 		if err := m.Guard(); err != nil {
 			return false, false, err
 		}
 		m.Charge(a.base)
-		w := min(width, a.kWidth)
-		if w < 1 {
-			w = 1
-		}
-		m.Charge(costs.VarlenCompare * int64(w-1))
+		m.Charge(a.lengthCost(payload))
 		if err := m.Guard(); err != nil {
 			return false, false, err
 		}
-		return bytes.Equal(payload, a.k) != a.negated, true, nil
+		return a.matchesBytes(payload), true, nil
 	}
 	body, inline := inlinePlainBody(span)
 	if !inline {

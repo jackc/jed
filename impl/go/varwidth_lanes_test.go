@@ -56,6 +56,10 @@ var varwidthQueries = []string{
 	`SELECT count(*) FROM vt WHERE b = '\x'::bytea`,
 	`SELECT count(*) FROM vt WHERE b = '\x0000'::bytea`,
 	`SELECT count(*) FROM vt WHERE b <> '\x6100'::bytea`,
+	// Skipped text still contributes compressed and overflow scan units.
+	"SELECT sum(n), min(n), max(n) FROM vt WHERE n >= 0 OR s = 'ñandú'",
+	"SELECT count(*), sum(n) FROM vt WHERE n < 0 AND s <> 'v3'",
+	"SELECT count(*), sum(n) FROM vt WHERE s = 'v3' OR b IS NOT NULL",
 	// Array atoms (constant on either side; NULL elements; empty; multidimensional; ints).
 	"SELECT count(*) FROM vt WHERE tags @> '{a}'::text[]",
 	"SELECT count(*) FROM vt WHERE tags @> ARRAY['a']",

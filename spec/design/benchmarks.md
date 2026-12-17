@@ -36,8 +36,8 @@ except for `full_scan_cross_sum` and `full_scan_cross_count_sum`. The
 scratch size except for the suffixes `plain`, `cross` and `all`. The
 `full_scan_multi_` queries use scratch tables for `cross`, `offsets`
 and `counts`. The `full_scan_logic_` queries use them for `nullable`,
-`nested` and `empty`. All `full_scan_group_` queries use 100,000-row
-scratch tables.
+`nested` and `empty`. All `full_scan_group_` and `full_scan_text_`
+queries use 100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -519,6 +519,38 @@ slowdown was `nullable`, from 317 to 393 µs (24.1%). Across eleven
 isolated alternating runs its medians were 317 and 319 µs (0.7%).
 The other ten controls had no slowdown above 2.0% in the five-run
 comparison.
+
+**Text predicates feeding Go integer aggregates (2026-12-17).**
+The `full_scan_text_` queries compare the record callback at `1369fd11c`
+with shared selection bitmaps. Both versions can compare inline text
+directly. The new version also reuses dictionary comparisons and feeds
+the result to the existing integer folds. Times are median microseconds
+per query over 100,000 rows, excluding setup, across five runs of each
+binary with alternating order. Go 1.28rc1, Linux amd64, Core Ultra 9
+285K, CPU 0, `CGO_ENABLED=0`. All six queries and twelve integer controls
+matched checksums in every run.
+
+| Query suffix | Workload | Before | After | Speedup |
+|---|---|---:|---:|---:|
+| `count` | COUNT(*) by repeated status | 3,579 | 217 | 16.5× |
+| `all` | COUNT, SUM, MIN and MAX by status | 4,752 | 270 | 17.6× |
+| `multi` | Text and integer tests, two value columns | 5,313 | 333 | 16.0× |
+| `nested` | NOT, AND, OR and a text NULL test | 17,436 | 502 | 34.8× |
+| `group` | Text equality, 64 sparse integer groups | 5,493 | 548 | 10.0× |
+| `unique` | Inequality on unique short strings | 7,462 | 1,382 | 5.4× |
+
+These ratios measure the whole execution change. In a separate
+`mise run bench:go-leaves` comparison with software emulation, default
+SIMD dispatch took 7.2% longer on `count` and 3.7% less time on `all`.
+The other four queries ran 2.3× to 7.7× faster with default dispatch.
+All 78 checksums matched. Text comparisons use the stored bytes in
+both modes. Integer comparisons, grouping and reductions can use SIMD.
+
+The largest slowdown among the twelve integer controls was 7.1% on
+`multi_split`. Eleven isolated alternating runs measured 1,202 versus
+1,232 µs (+2.5%). Of the six controls repeated in isolation, the largest
+slowdown was 3.1% on `logic_range`. The empty selection in `logic_empty`
+took 24.2 versus 23.8 µs.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

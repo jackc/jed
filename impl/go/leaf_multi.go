@@ -47,20 +47,14 @@ func newMultiFold32(specs []aggSpec, accs []*acc, types []colType, plan leafPlan
 	return p
 }
 
-func (p *multiFold32) eligible(regions []paxRegion) bool {
+func (p *multiFold32) eligible(l *paxLeaf) bool {
+	regions := l.regions
 	for i := range p.inputs {
 		if !regions[p.inputs[i].index].canFold32() {
 			return false
 		}
 	}
-	return p.filterEligible(regions)
-}
-
-func (p *leafPlan32) filterEligible(regions []paxRegion) bool {
-	if p.logic != nil {
-		return p.logic.eligible(regions)
-	}
-	return p.predicate < 0 || regions[p.predicate].canFold32()
+	return p.bindFilter(l)
 }
 
 func (r *paxRegion) run32(first, end int) leafRun32 {
@@ -78,32 +72,27 @@ func (p *multiFold32) fold(regions []paxRegion, first, end int, m *costMeter) (i
 		return 0, 0, nil
 	}
 	var match [32]byte
-	kept := end - first
-	if p.logic != nil {
-		var charge int64
-		kept, charge = p.logic.selectRows(regions, first, kept, &match)
-		m.Charge(charge)
-	} else if f.filtered {
+	var kept int
+	var charge int64
+	if col := p.producer; col != nil && (col.sum || col.extrema) {
+		// Only the producer's exceptions split the shared selection.
 		r := &regions[p.predicate]
-		if col := p.producer; col != nil && (col.sum || col.extrema) {
-			// Only the producer's exceptions split the shared selection.
-			run := r.run32(first, end)
-			end = first + run.n
-			f.sum = col.sum
-			stats := run.sharedStats(r.bitmap, first, f, &match)
-			kept = stats.count
-			if err := col.merge(stats, m); err != nil {
-				return 0, 0, err
-			}
-		} else {
-			kept, _ = (crossLeaf32{filter: r}).selectRows(first, end-first, f, nil, &match)
-			if col != nil {
-				// COUNT(predicate) equals COUNT(*) after a comparison.
-				addCountsAndSum(col.accs, kept, kept, 0)
-			}
+		run := r.run32(first, end)
+		end = first + run.n
+		f.sum = col.sum
+		stats := run.sharedStats(r.bitmap, first, f, &match)
+		kept, charge = stats.count, int64(run.n)*f.charge
+		if err := col.merge(stats, m); err != nil {
+			return 0, 0, err
 		}
-		m.Charge(int64(end-first) * f.charge)
+	} else {
+		kept, charge = p.selectRows(regions, first, end-first, &match)
+		if col != nil {
+			// COUNT(predicate) equals COUNT(*) after a comparison.
+			addCountsAndSum(col.accs, kept, kept, 0)
+		}
 	}
+	m.Charge(charge)
 	rows := end - first
 	if kept == 0 {
 		return rows, 0, nil

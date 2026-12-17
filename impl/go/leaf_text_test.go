@@ -1,0 +1,57 @@
+package jed
+
+import (
+	"encoding/binary"
+	"testing"
+)
+
+func TestLeafTextBinding(t *testing.T) {
+	types := []colType{{Scalar: scalarText}, {Scalar: scalarInt32}}
+	filter := &rExpr{kind: reCompare, op: opEq, lhs: &rExpr{kind: reConstText, cText: "hi"}, rhs: &rExpr{kind: reColumn}}
+	plan := &selectPlan{filter: filter, relMasks: [][]bool{{true, true}}, aggSpecs: []aggSpec{{plan: planSumInt, operand: &rExpr{kind: reColumn, index: 1}}}}
+	fold, ok := compileRangeFold32(plan, types, []int{0}, nil)
+	if !ok || fold.selection.mode != leafMulti || fold.logic == nil {
+		t.Fatal("text predicate did not feed the shared selection")
+	}
+	l := &paxLeaf{dw: 4, regions: make([]paxRegion, 2)}
+	r := &l.regions[0]
+	// Same codes, different dictionaries on successive pages.
+	r.codes = []byte{0, 1, 0, 1}
+	r.ends = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 5), 5)
+	for i, s := range []string{"hi", "ho"} {
+		r.body = append([]byte{0, 0, 2}, s...)
+		if !fold.bindFilter(l) {
+			t.Fatal("ordinary dictionary declined")
+		}
+		var match [32]byte
+		n, _ := fold.selectRows(l.regions, 0, 4, &match)
+		if n != 2-2*i {
+			t.Fatalf("stale dictionary, got %d matches", n)
+		}
+	}
+	for _, span := range [][]byte{{0, 0, 3, 'h', 'i'}, {tagInlineBare, 0xff}, {1}, {2}, {3}} {
+		r.body = span
+		r.ends = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, uint32(len(span))), uint32(len(span)))
+		if fold.bindFilter(l) {
+			t.Fatalf("accepted unsupported span %x", span)
+		}
+	}
+	r.lazy = &lazyRegion{}
+	if fold.bindFilter(l) {
+		t.Fatal("accepted lazy region")
+	}
+}
+
+func TestLeafTextCeilings(t *testing.T) {
+	t.Parallel()
+	s := laneSession(t, "text.jed", []string{
+		"CREATE TABLE r (id i32 PRIMARY KEY, s text, k i32, v i32)",
+		"INSERT INTO r SELECT g, CASE WHEN g%7 = 0 THEN NULL WHEN g%3 = 0 THEN '東京' ELSE 'café' END, (g%67)*4096, CASE WHEN g%5=0 THEN NULL ELSE g-1000 END FROM generate_series(1,2001) AS g",
+	})
+	sql := "SELECT count(*), sum(v), min(v), max(k) FROM r WHERE s = '東京' AND (v > 10 OR v IS NULL)"
+	laneSweepMaxCost(t, s, sql, 653)
+	laneSweepLifetime(t, s, sql, 1231)
+	grouped := "SELECT k, count(v), sum(v), min(v), max(v) FROM r WHERE NOT (s <> 'café' AND v >= 0) OR s IS NULL GROUP BY k ORDER BY k"
+	laneSweepMaxCost(t, s, grouped, 1373)
+	laneCheckUnderBudgets(t, s, grouped)
+}

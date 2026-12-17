@@ -29,26 +29,31 @@ type rangeFold32 struct {
 type leafPlan32 struct {
 	column, predicate int // -1 when unused
 	selection         rangeFold32
-	logic             *leafLogic32
+	logic             *leafPredicate
 }
 
 // compileRangeFold32 runs after vectorizedAggEligible and operand bounds checks.
-// A compound predicate uses the shared selection even for a single operand
-// or COUNT(*) alone.
-func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (leafPlan32, bool) {
+// Bind WHERE once. Only a single integer comparison can fuse directly
+// into a value run. Every other test produces a shared selection.
+func compileRangeFold32(plan *selectPlan, types []colType, unitCols []int, env *evalEnv) (leafPlan32, bool) {
 	c, predicate := -1, -1
 	f := rangeFold32{span: math.MaxUint32}
-	var logic *leafLogic32
-	if e := plan.filter; e != nil && e.kind != reCompare {
-		logic = compileLogic32(e, types, env, true, &f.charge)
+	var logic *leafPredicate
+	if e := plan.filter; e != nil {
+		logic = compileLeafPredicate(e, types, plan.relMasks[0], env, true, &f.charge)
 		if logic == nil {
 			return leafPlan32{}, false
 		}
-		f.filtered, f.mode = true, leafMulti
-	} else if e != nil {
-		var ok bool
-		predicate, f, ok = compileComparison32(e, types, env)
-		if !ok || !leafInt32Type(&types[predicate]) {
+		if logic.kind == reCompare && logic.bytes == nil {
+			predicate, f, logic = logic.column, logic.test, nil
+		} else {
+			f.filtered, f.mode = true, leafMulti
+		}
+	}
+	// The record callback accounts for every touched column, even if
+	// short circuiting skips its test. Each must be checked at leaf bind.
+	for _, c := range unitCols {
+		if logic == nil || !logic.coversBytes(c) {
 			return leafPlan32{}, false
 		}
 	}
@@ -98,6 +103,13 @@ func compileRangeFold32(plan *selectPlan, types []colType, env *evalEnv) (leafPl
 	return leafPlan32{column: c, predicate: predicate, selection: f}, true
 }
 
+func (p *leafPlan32) bindFilter(l *paxLeaf) bool {
+	if p.logic != nil {
+		return p.logic.bind(l)
+	}
+	return p.predicate < 0 || l.regions[p.predicate].canFold32()
+}
+
 // Bind the comparison once per execution, since the same plan can run with
 // different parameters.
 func compileComparison32(e *rExpr, types []colType, env *evalEnv) (int, rangeFold32, bool) {
@@ -109,7 +121,7 @@ func compileComparison32(e *rExpr, types []colType, env *evalEnv) (int, rangeFol
 		col, other, op = other, col, flipCompare(op)
 	}
 	c := col.index
-	if col.kind != reColumn || c < 0 || c >= len(types) || !types[c].Scalar.usesClassEquality() {
+	if col.kind != reColumn || c < 0 || c >= len(types) || !leafInt32Type(&types[c]) || !types[c].Scalar.usesClassEquality() {
 		return 0, rangeFold32{}, false
 	}
 	switch other.kind {

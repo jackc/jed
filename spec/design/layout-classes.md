@@ -441,8 +441,10 @@ each slice of the selection by physical row position. Count and charge
 WHERE survivors once regardless of how many columns have NULLs. The
 working storage depends on the query and the fixed batch size.
 
-**Go compound filters.** For AND, OR and NOT over eligible int32
-comparisons and scalar NULL tests, follow the planned expression tree
+**Go selection bitmaps.** Integer comparisons, stored byte comparisons
+and scalar NULL tests produce the same batch of truth values for both
+grouped and ungrouped integer aggregates. For AND, OR and NOT, follow
+the planned expression tree
 and [the filter short-circuit rules](cost.md#3-accrual-rules-the-cross-core-determinism-contract).
 Each node receives the positions that reach it and charges only those
 rows. Track true and false positions separately. A reached row in
@@ -454,6 +456,17 @@ column, including columns also read by the predicate. Check for enough
 cost headroom for the whole batch before folding, or resume record
 evaluation without modifying the meter or accumulators. An unsupported
 operand keeps the entire predicate on the ordinary path.
+
+For inline text and other eligible varbytes equality and inequality
+tests (`=`, `<>`), reuse the [stored-span rules](packed-leaf.md)
+for constants, byte identity and length charges. A plain region supplies
+the spans directly. A dictionary can compare each entry once per test
+and leaf, then look up the result and its length charge by row code.
+Charge each reached row, including repeated codes. An empty span is
+NULL and a tagged empty payload is present. Before skipping the record
+callback, prove that every touched variable column has only inline,
+uncompressed spans, including rows skipped by short circuiting. Otherwise
+leave the leaf to the callback for exact storage charges and error order.
 
 **Go grouping on a low-cardinality integer key.** For one bare int32
 key with class equality and fixed-size integer accumulators, partition

@@ -35,8 +35,9 @@ type groupFold32 struct {
 	charge         int64
 }
 
-func (p *groupFold32) eligible(regions []paxRegion) bool {
-	if !regions[p.key].canFold32() || !p.filterEligible(regions) {
+func (p *groupFold32) eligible(l *paxLeaf) bool {
+	regions := l.regions
+	if !regions[p.key].canFold32() || !p.bindFilter(l) {
 		return false
 	}
 	for i := range p.specs {
@@ -80,15 +81,8 @@ func (p *groupFold32) prepare(l *paxLeaf, first, end int, groups []laneGroup, in
 		return false
 	}
 	var selected [32]byte
-	p.n, p.added, p.kept, p.charge = 0, 0, rows, 0
-	switch {
-	case p.logic != nil:
-		p.kept, p.charge = p.logic.selectRows(l.regions, first, rows, &selected)
-	case f.filtered:
-		c := crossLeaf32{filter: &l.regions[p.predicate]}
-		p.kept, _ = c.selectRows(first, rows, f, nil, &selected)
-		p.charge = int64(rows) * f.charge
-	}
+	p.n, p.added = 0, 0
+	p.kept, p.charge = p.selectRows(l.regions, first, rows, &selected)
 	if p.kept == 0 {
 		return true
 	}
