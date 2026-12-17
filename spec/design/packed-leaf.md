@@ -524,11 +524,15 @@ expanded row vectors.
      eligible aggregate operand resolves its value. Go can also feed byte comparisons, LIKE prefixes and NULL
      atoms into the [shared batch selection](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
      for packed integer aggregates.
-  4. **Projection lane — survivors only.** With a `WHERE`, the projection lane now evaluates the span
-     filter **during** the tree walk and gathers the projected columns of **surviving** records only
-     (no selection vector), so a non-survivor's variable-width values are never decoded. Without a
-     `WHERE` every record is gathered, as before. The lane's operator-state reservation (memory.md
-     §6.5) is the `key_bytes` of the gathered survivor values.
+  4. **Projection lane — survivors only.** During the tree walk the projection lane evaluates the
+     filter and gathers the projected columns of surviving records only. Go can reuse the
+     [shared bitmap](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
+     for a bare-column projection. Walk the selected positions in scan order and gather each
+     distinct output column once per survivor. A column used only for output needs no decoding
+     on rejected rows. Its storage charges still apply to every admitted row. Check the stored
+     tags of touched variable columns outside the predicate and leave the leaf to the record
+     callback when inline storage cannot be established. Without a `WHERE` every record is
+     gathered. The reservation (memory.md §6.5) is the `key_bytes` of gathered survivor values.
   The one observable timing consequence is the established lazy-decode one (§8): a malformed body in a
   column a query reads only for nullness (`IS NULL`, `COUNT(col)`), or one a span atom never reaches,
   is not decoded and does not raise — corruption below the page checksum is an engine bug, never user

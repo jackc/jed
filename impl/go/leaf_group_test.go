@@ -99,7 +99,7 @@ func TestLeafGroupPreflight(t *testing.T) {
 	}
 	l := &paxLeaf{regions: []paxRegion{r}}
 	f := rangeFold32{span: math.MaxUint32, filtered: true, charge: costs.OperatorEval, sum: true}
-	p := groupFold32{types: []colType{{Scalar: scalarInt32}}, leafPlan32: leafPlan32{selection: f, predicate: 0}}
+	p := groupFold32{types: []colType{{Scalar: scalarInt32}}, leafFilter: leafFilter{selection: f, predicate: 0}}
 	m := newMeter()
 	if !p.prepare(l, 0, maxLeafGroups32, nil, nil, -1, m) || p.dense != nil {
 		t.Fatal("expected group masks at the limit")

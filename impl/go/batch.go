@@ -35,8 +35,8 @@ package jed
 //     emitColumnar drive charges row_produced per emitted row exactly like the emitProject drive over a
 //     bare-column projection (a zero-cost slot read).
 //   - A3 — FILTER VECTORIZATION (packed-leaf.md §11 Track A3): a WHERE predicate no longer forces the
-//     row path. Both lanes evaluate it inline during foldScan, per record, and fold / gather only the
-//     survivors.
+//     row path. Both lanes evaluate it during the walk in bounded batches or per record,
+//     then fold or gather only survivors.
 //   - A4 — VARIABLE-WIDTH LANES (packed-leaf.md §11 Track A4, span_filter.go): a touched variable-width
 //     column no longer declines the lanes. The WHERE compiles into span atoms evaluated on the stored
 //     bytes (IS [NOT] NULL, text/bytea =/<>, array @>/<@/&&) plus generic predicates the scalar
@@ -60,10 +60,9 @@ package jed
 //     keeps the same rows, not merely the same multiset.
 //
 // Bulk charges preserve the scalar total. Cancellation is polled at batch boundaries (at most 256
-// scan/fold records). Under a cost ceiling or lifetime budget the aggregate lane runs as an attempt
+// scan/fold records). Under a cost ceiling or lifetime budget each lane runs as an attempt
 // that the row path replaces unless it finishes cleanly under every ceiling (cost.md §6.1,
-// execSelectEmit), so a metered query's deterministic abort is still the scalar path's; the
-// projection lane still requires no ceiling (costMeter.canBatchCosts).
+// execSelectEmit), so a metered query's deterministic abort is still the scalar path's.
 //
 // A5 — THE LANES WIDENED (packed-leaf.md §11 Track A5; memory.md §5.4, §6.6.1): SUM/AVG over an
 // integer or decimal fold on the lane through the shared acc.fold (so their running-sum
@@ -683,7 +682,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		if !grouped || keyExpr == nil && leafGroupKey32(&store.colTypes[keyIdx]) {
 			fold, ok := compileRangeFold32(plan, store.colTypes, unitCols, env)
 			if ok && grouped {
-				groupedFold = &groupFold32{leafPlan32: fold, key: keyIdx, types: store.colTypes, specs: plan.aggSpecs}
+				groupedFold = &groupFold32{leafFilter: fold.leafFilter, key: keyIdx, types: store.colTypes, specs: plan.aggSpecs}
 				entry := groupBase
 				if !bounded {
 					entry = memEntryBytes([]Value{NullValue()})
@@ -741,7 +740,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					return last - first, nil
 				}
 			} else if ok && fold.selection.mode == leafMulti {
-				multi := newMultiFold32(plan.aggSpecs, accs, store.colTypes, fold)
+				multi := newMultiFold32(plan.aggSpecs, accs, store.colTypes, fold.leafFilter)
 				leaf = func(n *pnode, first, last int) (int, error) {
 					if n.packed == nil || !multi.eligible(n.packed.dirs) {
 						return 0, nil
@@ -1064,9 +1063,9 @@ const (
 // projection over a single base table with no join / aggregate / window / DISTINCT / ORDER BY / LIMIT /
 // OFFSET and no index/GIN/GiST bound — i.e. a plain `SELECT c0, c3, … FROM t [WHERE …]` whose output is
 // the (optionally filtered) scan-order rows narrowed to a column subset. A residual filter is allowed
-// (A3): projectColumnar applies it over the lanes into a selection vector. Pure plan inspection (charges
+// (A3): projectColumnar filters during the scan. Pure plan inspection (charges
 // nothing), so a bail is free and the general materialize path runs with identical results + cost; the
-// store / paging / spillable / column-range gates live in projectColumnar, which declines to that path.
+// store / paging / column-range gates live in projectColumnar, which declines to that path.
 // LIMIT/OFFSET is excluded deliberately: a LIMIT with no ORDER BY streams with an early exit
 // (streamingScanEligible), which projectColumnar's whole-table gather must not steal.
 func (db *engine) vectorizedProjectEligible(plan *selectPlan) bool {
@@ -1106,8 +1105,8 @@ func (db *engine) vectorizedProjectEligible(plan *selectPlan) bool {
 }
 
 // projectColumnar runs the columnar projection lane for a vectorizedProjectEligible plan (packed-leaf.md
-// §11 Tracks A2–A4): it walks the single base relation's bound once, evaluates any WHERE per record as a
-// span filter (laneFilter — atoms on the stored bytes, generic predicates over a reusable scratch row),
+// §11 Tracks A2–A4): it walks the single base relation's bound once, evaluates WHERE with the shared
+// selection bitmap or the ordinary record filter,
 // gathers the projected columns of the SURVIVING records into dense per-column lanes (never a full-width
 // storedRow; a non-survivor's variable-width values are never decoded), charges the identical scan cost
 // block, and returns an emitColumnar emitter that builds each output row from the lanes on emission.
@@ -1176,24 +1175,52 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 		span = compileLaneFilter(plan.filter, store.colTypes, mask, env)
 	}
 	scratch := newScratchRow(len(mask))
-	reuse := laneReuse(store.colTypes, span != nil)
-	cols := make([][]Value, len(mask))
-	rowCount, nodes, unitPages, unitSlabs, nEmit := 0, 0, 0, 0, 0
+	lanes := projectionLanes{cols: make([][]Value, len(mask)), gather: gatherCols, reuse: laneReuse(store.colTypes, span != nil)}
+	rowCount, nodes, unitPages, unitSlabs := 0, 0, 0, 0
 	visited := 0
 	// Whether the scan stopped on a filter error (for the exact accounting below).
 	filterFailed := false
 	if scan {
-		var err error
-		rowCount, nodes, err = store.rows.foldScan(b, store.leafSrc(), func(n *pnode, i int) error {
-			if visited&255 == 0 {
-				if err := meter.Checkpoint(); err != nil {
-					return err
+		checkpoint := func() error {
+			if err := meter.Checkpoint(); err != nil {
+				return err
+			}
+			// Under a ceiling this gather is an attempt (cost.md §6.1). Stop
+			// within a batch of the pending scan cost reaching the ceiling.
+			pending := costs.StorageRowRead*int64(visited) + costs.PageRead*int64(unitPages) + costs.ValueDecompress*int64(unitSlabs)
+			if meter.pendingTrips(pending) {
+				return newError(CostLimitExceeded, "the columnar gather reached the cost limit")
+			}
+			return nil
+		}
+		var leaf leafFold
+		if p := compileLeafProjection(plan, store.colTypes, unitCols, env); p != nil {
+			leaf = func(n *pnode, first, last int) (int, error) {
+				if !p.bind(n.packed) {
+					return 0, nil
 				}
-				// Under a ceiling this gather is an attempt (cost.md §6.1): stop within a batch of the
-				// cost it has earned but not yet charged reaching the ceiling.
-				pending := costs.StorageRowRead*int64(visited) + costs.PageRead*int64(unitPages) + costs.ValueDecompress*int64(unitSlabs)
-				if meter.pendingTrips(pending) {
-					return newError(CostLimitExceeded, "the columnar gather reached the cost limit")
+				for i := first; i < last; {
+					if visited&255 == 0 {
+						if err := checkpoint(); err != nil {
+							return i - first, err
+						}
+					}
+					end := min(last, i+256-(visited&255))
+					rows, err := p.gatherBatch(n, i, end, &lanes, meter)
+					visited += rows
+					i += rows
+					if err != nil || rows == 0 {
+						return i - first, err
+					}
+				}
+				return last - first, nil
+			}
+		}
+		var err error
+		rowCount, nodes, err = store.rows.foldScanWithLeaf(b, store.leafSrc(), leaf, func(n *pnode, i int) error {
+			if visited&255 == 0 {
+				if err := checkpoint(); err != nil {
+					return err
 				}
 			}
 			visited++
@@ -1212,21 +1239,7 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 					return nil
 				}
 			}
-			for _, c := range gatherCols {
-				var v Value
-				var err error
-				if reuse[c] {
-					v, err = scratch.read(n, i, c)
-				} else {
-					v, err = readLeafColumn(n, i, c)
-				}
-				if err != nil {
-					return err
-				}
-				cols[c] = append(cols[c], v)
-			}
-			nEmit++
-			return nil
+			return lanes.appendRow(n, i, scratch)
 		})
 		if err != nil {
 			if e, ok := err.(*EngineError); ok && e.Code() == "57014" {
@@ -1251,14 +1264,14 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 	charge := meter.stateCharge()
 	if charge.active() {
 		var bytes int64
-		for _, lane := range cols {
+		for _, lane := range lanes.cols {
 			bytes += memKeyBytes(lane)
 		}
 		if err := charge.reserve(meter, bytes); err != nil {
 			return emitter{}, false, err
 		}
 	}
-	return emitter{cols: cols, projCols: projCols, start: 0, end: int64(nEmit), mode: emitColumnar, colCharge: charge}, true, nil
+	return emitter{cols: lanes.cols, projCols: projCols, start: 0, end: int64(lanes.rows), mode: emitColumnar, colCharge: charge}, true, nil
 }
 
 // aggWindowBounds computes the LIMIT/OFFSET [start,end) window over n synthetic rows, mirroring the

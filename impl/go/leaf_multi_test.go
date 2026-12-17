@@ -46,7 +46,7 @@ func TestLeafMultiPreflight(t *testing.T) {
 	}
 	accs := []*acc{{plan: planCountStar, count: 9}, {plan: planSumInt}, {plan: planSumInt, seen: true}}
 	f := rangeFold32{mode: leafMulti, filtered: true, span: math.MaxUint32, sum: true, charge: costs.OperatorEval}
-	p := newMultiFold32(specs, accs, make([]colType, 2), leafPlan32{predicate: 0, selection: f})
+	p := newMultiFold32(specs, accs, make([]colType, 2), leafFilter{predicate: 0, selection: f})
 	r := paxRegion{width: 4, bitmap: []byte{0}, body: []byte{0x80, 0, 0, 1, 0x7f, 0xff, 0xff, 0xff}}
 	for _, initial := range []int64{math.MaxInt64, math.MinInt64, 0} {
 		accs[2].sumInt = initial

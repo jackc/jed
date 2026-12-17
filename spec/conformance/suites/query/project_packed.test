@@ -1,0 +1,84 @@
+# Projections gather each distinct column once and emit every selected
+# occurrence. Filter-only inputs can have different NULLs from the outputs.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.is_null, types.i32, types.text, null.three_valued, expr.like, expr.parens, resource.cost_metering, harness.params
+
+statement ok
+CREATE TABLE samples (id i32 PRIMARY KEY, k i32, s text, v i32, note text)
+
+statement ok
+INSERT INTO samples VALUES (1,3,'abc',10,'red'),(2,NULL,'ab',20,'blue'),(3,7,'東京',NULL,'red'),(4,0,NULL,40,'blue'),(5,9,'apple',50,NULL),(6,7,'abba',60,'red'),(7,-2,'ab',70,NULL),(8,5,'def',80,'green')
+
+# One page, eight reads and eight comparisons, then three emitted rows.
+# params: 7
+# cost: 20
+query ITI rowsort
+SELECT id, note, v FROM samples WHERE k >= $1
+----
+3
+red
+NULL
+5
+NULL
+50
+6
+red
+60
+
+# Four rows reach OR. Two reach the NULL test. Three are emitted.
+# params: 'ab%'
+# cost: 38
+query ITTIT rowsort
+SELECT id, note, s, k, note FROM samples WHERE s LIKE $1 AND (k >= 0 OR k IS NULL)
+----
+1
+red
+abc
+3
+red
+2
+blue
+ab
+NULL
+blue
+6
+red
+abba
+7
+red
+
+# A primary-key interval starts between byte boundaries.
+query ITI rowsort
+SELECT id, s, v FROM samples WHERE id >= 2 AND id < 8 AND NOT (s >= 'b' OR k = 7)
+----
+5
+apple
+50
+7
+ab
+70
+
+# A NULL text value can survive the other branch.
+query ITI rowsort
+SELECT id, s, k FROM samples WHERE s LIKE '東%' OR k = 0
+----
+3
+東京
+7
+4
+NULL
+0
+
+# No right operand is reached and no projected row is charged.
+# cost: 25
+query TT rowsort
+SELECT s, note FROM samples WHERE k > 100 AND s NOT LIKE 'a%'
+----
+
+# Duplicate output rows and duplicate columns must both survive.
+query TT rowsort
+SELECT note, note FROM samples WHERE k = 7
+----
+red
+red
+red
+red

@@ -92,7 +92,7 @@ func TestLeafLogic(t *testing.T) {
 		}
 		first := size - n
 		var got, want [32]byte
-		plan := leafPlan32{logic: p}
+		plan := leafFilter{logic: p}
 		count, charge := plan.selectRows(regions, first, n, &got)
 		m := newMeter()
 		kept := 0

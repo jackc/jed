@@ -1,0 +1,130 @@
+package jed
+
+import (
+	"encoding/binary"
+	"testing"
+)
+
+// The corpus sorts unordered SELECT results. Here check physical order,
+// a declined batch and an output error partway through a selection.
+func TestLeafProjectGather(t *testing.T) {
+	const first, end = 7, 263
+	types := []colType{{Scalar: scalarInt32}, {Scalar: scalarText}}
+	filter := &rExpr{kind: reCompare, op: opGe, lhs: &rExpr{kind: reColumn}, rhs: &rExpr{kind: reConstInt, cInt: 11}}
+	plan := &selectPlan{filter: filter, relMasks: [][]bool{{true, true}}}
+	p := compileLeafProjection(plan, types, []int{1}, nil)
+	k := paxRegion{width: 4, bitmap: make([]byte, (end+7)/8)}
+	var s paxRegion
+	for i := range end {
+		k.body = binary.BigEndian.AppendUint32(k.body, uint32(i)^1<<31)
+		if i%8 == 0 {
+			k.bitmap[i/8] |= 0x80
+		}
+		s.body = append(s.body, tagInlineBare, byte('a'+i%26))
+		s.ends = binary.BigEndian.AppendUint16(s.ends, uint16(len(s.body)))
+	}
+	n := &pnode{packed: &packedLeaf{colTypes: types, dirs: &paxLeaf{dw: 2, regions: []paxRegion{k, s}}}}
+	if p == nil || p.bind(nil) || !p.bind(n.packed) {
+		t.Fatal("expected only the packed leaf to bind")
+	}
+	// An overflow tag on a rejected row must still decline the leaf.
+	s.body[2*8] = tagExternal
+	if p.bind(n.packed) {
+		t.Fatal("ignored storage units on a rejected row")
+	}
+	s.body[2*8] = tagInlineBare
+	s.body[2*8+1] = 0xff // a non-survivor must never be decoded
+	if !p.bind(n.packed) {
+		t.Fatal("declined an inline output column")
+	}
+	g := projectionLanes{cols: make([][]Value, 2), gather: []int{0, 1}}
+	m := newMeterWithLimit(256 * p.selection.charge)
+	if done, err := p.gatherBatch(n, first, end, &g, m); err != nil || done != 0 || m.Accrued != 0 || g.rows != 0 {
+		t.Fatalf("decline advanced the batch: %d rows, %d cost, %v", done, m.Accrued, err)
+	}
+	m = newMeter()
+	if done, err := p.gatherBatch(n, first, end, &g, m); err != nil || done != 256 || m.Accrued != 256*p.selection.charge {
+		t.Fatalf("gather: %d rows, %d cost, %v", done, m.Accrued, err)
+	}
+	j := 0
+	for i := 11; i < end; i++ {
+		if i%8 == 0 {
+			continue
+		}
+		if j >= g.rows || g.cols[0][j].num != int64(i) || g.cols[1][j].str() != string(s.body[2*i+1:2*i+2]) {
+			t.Fatalf("row %d out of order at %d", i, j)
+		}
+		j++
+	}
+	if j != g.rows {
+		t.Fatalf("got %d survivors, want %d", g.rows, j)
+	}
+	const bad = 129
+	s.body[2*bad+1] = 0xff
+	m = newMeter()
+	done, err := p.gatherBatch(n, first, end, &g, m)
+	if err == nil || done != bad-first+1 || m.Accrued != int64(done)*p.selection.charge {
+		t.Fatalf("failed output: %d rows, %d cost, %v", done, m.Accrued, err)
+	}
+}
+
+func TestLeafProjectBudgets(t *testing.T) {
+	t.Parallel()
+	s := laneSession(t, "projection.jed", []string{
+		"CREATE TABLE r (id i32 PRIMARY KEY, k i32, s text, v i32, note text)",
+		"INSERT INTO r SELECT g, CASE WHEN g%7=0 THEN NULL ELSE g%101 END, CASE WHEN g%11=0 THEN NULL WHEN g%3=0 THEN '東京' ELSE 'café' END, CASE WHEN g%5=0 THEN NULL ELSE g-500 END, 'v' || (g%19)::text FROM generate_series(1,1301) g",
+		"UPDATE r SET k = 2000000000 WHERE id = 256",
+		"UPDATE r SET note = repeat('x',30000) WHERE id = 1022",
+	})
+	for _, sql := range []string{
+		"SELECT note, k, v, note FROM r WHERE k >= 90",
+		"SELECT id, s, v, s FROM r WHERE (s LIKE '東%' OR k IS NULL) AND v > 0",
+		"SELECT s FROM r WHERE k < 0",
+		"SELECT note, id, s FROM r WHERE id >= 31 AND id < 1211 AND NOT (s < '東京' AND k = 9)",
+		"SELECT k, note FROM r WHERE k = 0 OR 100 / k > 1",
+	} {
+		laneCheck(t, s, sql)
+		laneSweepMaxCost(t, s, sql, 499)
+		laneCheckUnderBudgets(t, s, sql)
+	}
+	laneSweepLifetime(t, s, "SELECT id, note, v FROM r WHERE k >= 10 AND (s <> '東京' OR k > 90)", 911)
+}
+
+// A composite key may repeat the leading word across a bitmap boundary.
+// Store the first two bytes in the prefix and the rest in each suffix.
+func TestLeafProjectLeadingKey(t *testing.T) {
+	const first, rows = 13, 256
+	types := []colType{{Scalar: scalarInt32, keyAt: 1}}
+	l := &paxLeaf{n: 300, keyLen: 6, keyPrefix: []byte{0x80, 0}, regions: []paxRegion{{width: 4, elided: true}}}
+	for i := range l.n {
+		l.keyBlob = binary.BigEndian.AppendUint16(l.keyBlob, uint16(i/3))
+		l.keyBlob = binary.BigEndian.AppendUint16(l.keyBlob, uint16(i))
+	}
+	for _, op := range []binaryOp{opEq, opNe, opLt, opLe, opGt, opGe} {
+		for _, k := range []int64{-1, 0, 4, 25, 26, 47, 68, 89, 100} {
+			e := &rExpr{kind: reCompare, lhs: &rExpr{kind: reColumn}, op: op, rhs: &rExpr{kind: reConstInt, cInt: k}}
+			plan := &selectPlan{filter: e, relMasks: [][]bool{{true}}}
+			p := compileLeafProjection(plan, types, nil, nil)
+			if p == nil || !p.bind(&packedLeaf{dirs: l, colTypes: types}) {
+				t.Fatalf("leading key declined for %v %d", op, k)
+			}
+			var match, want [32]byte
+			count, charge := p.selectRows(l.regions, first, rows, &match)
+			m := newMeter()
+			n := 0
+			for i := range rows {
+				keep, err := e.evalFilter(storedRow{IntValue(int64((first + i) / 3))}, nil, m)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if keep {
+					want[i/8] |= 0x80 >> (i % 8)
+					n++
+				}
+			}
+			if match != want || count != n || charge != m.Accrued {
+				t.Fatalf("leading key %v %d: got %d/%x cost %d, want %d/%x cost %d", op, k, count, match, charge, n, want, m.Accrued)
+			}
+		}
+	}
+}

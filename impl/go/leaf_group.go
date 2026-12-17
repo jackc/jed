@@ -22,7 +22,7 @@ type groupMask32 struct {
 }
 
 type groupFold32 struct {
-	leafPlan32
+	leafFilter
 	key   int
 	types []colType
 	specs []aggSpec
@@ -62,7 +62,7 @@ func (p *groupFold32) accumulate(l *paxLeaf, first, end int, groups []laneGroup,
 		if a == nil {
 			// WHERE was applied before partitioning. Even aggregates on
 			// the predicate column must now use the group's own mask.
-			a = newMultiFold32(p.specs, groups[g.index].accs, p.types, leafPlan32{predicate: -1})
+			a = newMultiFold32(p.specs, groups[g.index].accs, p.types, leafFilter{predicate: -1})
 			p.folds[g.index] = a
 		}
 		if err := a.accumulate(l.regions, first, end, &g.match, g.count, m); err != nil {

@@ -442,8 +442,9 @@ WHERE survivors once regardless of how many columns have NULLs. The
 working storage depends on the query and the fixed batch size.
 
 **Go selection bitmaps.** Integer comparisons, stored byte comparisons
-and scalar NULL tests produce the same batch of truth values for both
-grouped and ungrouped integer aggregates. For AND, OR and NOT, follow
+and scalar NULL tests produce the same batch of truth values for
+bare-column projections and grouped or ungrouped integer aggregates.
+For AND, OR and NOT, follow
 the planned expression tree
 and [the filter short-circuit rules](cost.md#3-accrual-rules-the-cross-core-determinism-contract).
 Each node receives the positions that reach it and charges only those
@@ -451,7 +452,7 @@ rows. Track true and false positions separately. A reached row in
 neither set is unknown. The top-level AND chain continues only on true,
 an AND in a value context continues on true or unknown, and OR continues
 on false or unknown. NOT swaps the true and false sets. Only the final
-true positions reach the aggregates. Reuse that selection for every
+true positions reach the consumer. Reuse that selection for every
 column, including columns also read by the predicate. Check for enough
 cost headroom for the whole batch before folding, or resume record
 evaluation without modifying the meter or accumulators. An unsupported
@@ -467,6 +468,21 @@ NULL and a tagged empty payload is present. Before skipping the record
 callback, prove that every touched variable column has only inline,
 uncompressed spans, including rows skipped by short circuiting. Otherwise
 leave the leaf to the callback for exact storage charges and error order.
+
+For projections, consume the bitmap within the existing 256-row
+checkpoint window. Gather in increasing physical row order, preserving
+the order of column reads within a row. Keep the ordinary column decoders,
+including NULL handling, independently of the predicate's input types.
+Only the gathered lanes survive the batch. The emitter still charges
+each row on delivery. Streaming LIMIT and ordered scans keep their
+existing early-exit rules.
+
+An int32 comparison on the leading primary-key member can use the
+leaf's sorted key bytes when the column has no separate region. Find
+the matching interval by binary search, or the excluded interval for
+`<>`. Intersect with the positions reaching the comparison and charge
+them as usual, even when the scan bound already restricts the key.
+Later key members need not be sorted across the leaf.
 
 **Go grouping on a low-cardinality integer key.** For one bare int32
 key with class equality and fixed-size integer accumulators, partition

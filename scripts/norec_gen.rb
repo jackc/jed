@@ -237,6 +237,7 @@
 #   leaf_cross — a filter selects the same rows for a different aggregate column as its expression form.
 #   leaf_group — grouped packed folds agree with expression keys across widths and cardinalities.
 #   leaf_dense_group — direct integer grouping agrees with expression keys across a late key collision.
+#   leaf_project — bare column selections agree with expression projections.
 #   leaf_text — text and integer selections vs concatenation before comparison.
 #   leaf_hash_group — sparse and high-cardinality groups agree across hash growth and NULLs.
 #   constant_folding — an expression whose operands are all literals folds to a constant at plan time
@@ -443,6 +444,7 @@ DISK_SCENARIOS = {
   "leaf_dense_group" => [{}],
   "leaf_hash_group" => [{}],
   "leaf_text" => [{}],
+  "leaf_project" => [{}],
   "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }],
   "topk" => [{}],
   "distinct_on_order" => [{}],
@@ -7031,6 +7033,43 @@ def gen_leaf_text(seed)
   out.join("\n") + "\n"
 end
 
+# An expression in the output forces ordinary materialization. Compare both
+# plans to the generated rows, including duplicates and independent NULLs.
+def gen_leaf_project(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.where_eq query.comparison_order query.logical_connectives query.is_null
+           expr.arithmetic expr.like types.i32 types.text]
+  out = header(seed, req, "packed selection for projected columns")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, s text, v i32)")
+  str = ->(v) { v.nil? ? "NULL" : v.to_s }
+  rows = Array.new(1100) do |i|
+    k = rng.rand(7).zero? ? nil : rng.rand(-70..70)
+    s = [nil, "red", "東", "東京", "blue"].sample(random: rng)
+    s = i.to_s if seed.even? && i.odd?
+    [i, k, s, rng.rand(5).zero? ? nil : rng.rand(-100..100)]
+  end
+  rows[255][1] = 2_000_000_000
+  rows[256][1] = -2_000_000_000
+  rows.each_slice(200) do |chunk|
+    vals = chunk.map { |i, k, s, v| "(#{i}, #{str.call(k)}, #{s ? "'#{s}'" : "NULL"}, #{str.call(v)})" }
+    stmt(out, "INSERT INTO t VALUES #{vals.join(', ')}")
+  end
+  {
+    "k >= 64" => rows.select { |_, k, _, _| k && k >= 64 },
+    "id >= 13 AND id < 1051 AND (s LIKE '東%' OR k IS NULL) AND v > 0" =>
+      rows.select { |i, k, s, v| (13...1051).cover?(i) && (s&.start_with?("東") || !k) && v && v > 0 },
+  }.each do |where, kept|
+    expected = kept.map { |i, _, s, v| [i, s, v, s].map(&str) }.sort.flatten
+    ["id", "id + 0"].each do |id|
+      out << "query ITIT rowsort" << "SELECT #{id}, s, v, s FROM t WHERE #{where}" << "----"
+      out.concat(expected)
+      out << ""
+    end
+  end
+  out.join("\n") + "\n"
+end
+
 def gen_leaf_minmax(seed)
   out, values = seed_leaf_integers(seed, "packed integer MIN/MAX")
   extrema = values.minmax.map(&:to_s)
@@ -8632,6 +8671,7 @@ SCENARIOS = {
   "leaf_dense_group" => method(:gen_leaf_dense_group),
   "leaf_hash_group" => method(:gen_leaf_hash_group),
   "leaf_text" => method(:gen_leaf_text),
+  "leaf_project" => method(:gen_leaf_project),
   "constant_folding" => method(:gen_constant_folding),
   "contradiction" => method(:gen_contradiction),
   "conjunct_order" => method(:gen_conjunct_order),

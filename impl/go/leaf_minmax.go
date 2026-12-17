@@ -9,7 +9,11 @@ import (
 // A direct int32 fold may skip decoding only when the class defines the
 // comparison and the codec has no per-value validation.
 func leafInt32Type(t *colType) bool {
-	if t.Composite || t.Elem != nil || t.RangeElem != nil || t.Enum != nil || t.DecSlot != 0 || t.keyAt != 0 {
+	return t.keyAt == 0 && leafInt32Layout(t)
+}
+
+func leafInt32Layout(t *colType) bool {
+	if t.Composite || t.Elem != nil || t.RangeElem != nil || t.Enum != nil || t.DecSlot != 0 {
 		return false
 	}
 	layout, ok := t.Scalar.layout()

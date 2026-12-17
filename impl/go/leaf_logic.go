@@ -4,19 +4,59 @@ import (
 	"encoding/binary"
 	"math"
 	"math/bits"
+	"sort"
 )
+
+// A single integer comparison can also be fused into an aggregate
+// run. Other consumers use selectRows for every supported filter.
+type leafFilter struct {
+	predicate int // integer comparison column, -1 otherwise
+	selection rangeFold32
+	logic     *leafPredicate
+}
+
+func compileLeafFilter(plan *selectPlan, types []colType, env *evalEnv) (leafFilter, bool) {
+	p := leafFilter{predicate: -1, selection: rangeFold32{span: math.MaxUint32}}
+	if plan.filter == nil {
+		return p, true
+	}
+	test := compileLeafPredicate(plan.filter, types, plan.relMasks[0], env, true, &p.selection.charge)
+	if test == nil {
+		return leafFilter{}, false
+	}
+	if test.kind == reCompare && test.bytes == nil && types[test.column].keyAt == 0 {
+		p.predicate, p.selection = test.column, test.test
+	} else {
+		p.logic, p.selection.filtered = test, true
+	}
+	return p, true
+}
+
+func (p *leafFilter) bindFilter(l *paxLeaf) bool {
+	if p.logic != nil {
+		return p.logic.bind(l)
+	}
+	return p.predicate < 0 || l.regions[p.predicate].canFold32()
+}
+
+// A bound byte test proves that its entire column has no scan units,
+// including positions skipped by short circuiting.
+func (p *leafFilter) coversBytes(c int) bool {
+	return p.logic != nil && p.logic.coversBytes(c)
+}
 
 // Keep the planned tree, including the distinction between the top-level
 // WHERE conjunction and an AND whose three-valued result is observable.
 type leafPredicate struct {
-	kind        rExprKind
-	left, right *leafPredicate
-	filterAnd   bool
-	column      int
-	negated     bool
-	test        rangeFold32
-	bytes       *leafBytes
-	charge      int64
+	kind             rExprKind
+	left, right      *leafPredicate
+	filterAnd        bool
+	column           int
+	negated          bool
+	test             rangeFold32
+	keyFirst, keyEnd int // interval on an elided leading key, rebound per leaf
+	bytes            *leafBytes
+	charge           int64
 }
 
 // Only bind total, side-effect-free predicates. The sum of all node costs
@@ -93,7 +133,24 @@ func (p *leafPredicate) bind(l *paxLeaf) bool {
 	if p.bytes != nil {
 		return p.bytes.bind(&l.regions[p.column], l.dw)
 	}
-	return l.regions[p.column].canFold32()
+	r := &l.regions[p.column]
+	if !r.elided {
+		return r.canFold32()
+	}
+	if r.keyAt != 0 || r.width != 4 || p.kind != reCompare {
+		return false
+	}
+	// The leading member's sign-flipped words are sorted, even with
+	// repeated values in a composite key. A wrapped interval excludes
+	// one contiguous run. Search its complement and invert the result.
+	lo, hi := p.test.start, p.test.start+p.test.span
+	p.negated = hi < lo
+	if p.negated {
+		lo, hi = hi+1, lo-1
+	}
+	p.keyFirst = sort.Search(l.n, func(i int) bool { return l.fixedU64(r, i) >= uint64(lo) })
+	p.keyEnd = sort.Search(l.n, func(i int) bool { return l.fixedU64(r, i) > uint64(hi) })
+	return true
 }
 
 // Positions in neither set are UNKNOWN or inactive. Only reached rows
@@ -113,11 +170,9 @@ func selectedCount(words *[4]uint64) int {
 		bits.OnesCount64(words[2]) + bits.OnesCount64(words[3])
 }
 
-// Both grouped and ungrouped folds use this selection unless a single
-// integer test is already producing it while reducing its own values.
 // Return the cost separately so grouping can still decline the batch.
 // The caller supplies a zeroed bitmap.
-func (p *leafPlan32) selectRows(regions []paxRegion, first, rows int, match *[32]byte) (int, int64) {
+func (p *leafFilter) selectRows(regions []paxRegion, first, rows int, match *[32]byte) (int, int64) {
 	if p.logic == nil {
 		if !p.selection.filtered {
 			return rows, 0
@@ -190,11 +245,23 @@ func (p *leafPredicate) eval(b *predicateBatch, active *[4]uint64, count int) le
 
 func (p *leafPredicate) integer(b *predicateBatch, active *[4]uint64) leafTruth {
 	r := &b.regions[p.column]
+	var result leafTruth
+	if r.elided {
+		for i, word := range active {
+			at := b.first + 64*i
+			in := word & (uint64(math.MaxUint64) >> max(0, p.keyFirst-at))
+			in &^= uint64(math.MaxUint64) >> max(0, p.keyEnd-at)
+			if p.negated {
+				in = word &^ in
+			}
+			result.yes[i], result.no[i] = in, word&^in
+		}
+		return result
+	}
 	var match [32]byte
 	if p.kind == reCompare {
 		r.matchRows32(b.first, b.rows, p.test, &match)
 	}
-	var result leafTruth
 	for i, word := range active {
 		if word == 0 {
 			continue

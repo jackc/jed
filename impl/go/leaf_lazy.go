@@ -770,31 +770,36 @@ func (p *packedLeaf) inlineOnly() bool {
 }
 
 func (p *packedLeaf) scanInline() bool {
+	for c := range p.colTypes {
+		if !p.inlineColumn(c) {
+			return false
+		}
+	}
+	return true
+}
+
+// Check the stored forms without decoding bodies. For a dictionary
+// the directory and blob describe entries, for a plain region values.
+func (p *packedLeaf) inlineColumn(c int) bool {
 	l := p.dirs
-	for c, ty := range p.colTypes {
-		r := &l.regions[c]
-		if r.width > 0 {
-			continue
+	r := &l.regions[c]
+	if r.width > 0 {
+		return true
+	}
+	if r.lazy != nil {
+		return r.lazy.kind == regionArr
+	}
+	want := byte(0x00)
+	if stringPayload(p.colTypes[c]) {
+		want = tagInlineBare
+	}
+	lo := uint32(0)
+	for e := 0; e < len(r.ends)/l.dw; e++ {
+		hi := paxDirEnd(r.ends, e, l.dw)
+		if int(hi) > len(r.body) || hi > lo && r.body[lo] != want {
+			return false
 		}
-		if r.lazy != nil {
-			if r.lazy.kind != regionArr {
-				return false
-			}
-			continue
-		}
-		want := byte(0x00)
-		if stringPayload(ty) {
-			want = tagInlineBare
-		}
-		// A dictionary's directory and blob are its entries'; a plain region's are its values'.
-		lo := uint32(0)
-		for e := 0; e < len(r.ends)/l.dw; e++ {
-			hi := paxDirEnd(r.ends, e, l.dw)
-			if int(hi) > len(r.body) || (hi > lo && r.body[lo] != want) {
-				return false
-			}
-			lo = hi
-		}
+		lo = hi
 	}
 	return true
 }

@@ -12,7 +12,7 @@ type multiColumn32 struct {
 }
 
 type multiFold32 struct {
-	leafPlan32
+	leafFilter
 	producer    *multiColumn32
 	inputs      []multiColumn32
 	stars, accs []*acc
@@ -20,8 +20,8 @@ type multiFold32 struct {
 
 // A single comparison can produce its own aggregates while making
 // the selection. All other columns consume that selection.
-func newMultiFold32(specs []aggSpec, accs []*acc, types []colType, plan leafPlan32) *multiFold32 {
-	p := &multiFold32{leafPlan32: plan, accs: accs}
+func newMultiFold32(specs []aggSpec, accs []*acc, types []colType, plan leafFilter) *multiFold32 {
+	p := &multiFold32{leafFilter: plan, accs: accs}
 	byColumn := make(map[int]int)
 	for i, a := range accs {
 		if a.plan == planCountStar {

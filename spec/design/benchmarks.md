@@ -36,8 +36,8 @@ except for `full_scan_cross_sum` and `full_scan_cross_count_sum`. The
 scratch size except for the suffixes `plain`, `cross` and `all`. The
 `full_scan_multi_` queries use scratch tables for `cross`, `offsets`
 and `counts`. The `full_scan_logic_` queries use them for `nullable`,
-`nested` and `empty`. All `full_scan_group_`, `full_scan_text_` and
-`full_scan_prefix_` queries use 100,000-row scratch tables.
+`nested` and `empty`. All `full_scan_group_`, `full_scan_text_`,
+`full_scan_prefix_` and `full_scan_project_` queries use 100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -580,6 +580,36 @@ The largest slowdown among the six controls was 5.0% for
 comparison varied from 7.3% slower in an earlier series to 0.2% faster
 in the final series (1,382 to 1,380 µs). The other two isolated controls,
 `full_scan_text_all` and `full_scan_text_group`, were within 1%.
+
+**Go filtered projections (2026-12-17).** The `full_scan_project_` queries
+compare the record filter at `4be752cf8` with the shared selection bitmap
+on a 100,000-row table. The bounded scan covers 89,968 keys. Times are
+median microseconds per query including output and excluding setup, across
+five alternating pairs of runs on Go 1.28rc1, Linux amd64, Core Ultra 9
+285K, CPU 0, `CGO_ENABLED=0`. All seven projections and twelve aggregate
+controls matched checksums in every pair.
+
+| Query suffix | Predicate or workload | Rows returned | Before | After | Speedup |
+|---|---|---:|---:|---:|---:|
+| `needle` | Integer equality, separate text output | 1 | 3,564 | 26 | 137.3× |
+| `range` | Nullable integer in [990, 995) | 454 | 3,506 | 140 | 25.0× |
+| `text` | Dictionary text `LIKE 'ship%'` | 5,042 | 3,510 | 748 | 4.7× |
+| `mixed` | Prefix, NULL and integer tests, repeated text output | 875 | 9,159 | 237 | 38.6× |
+| `dense` | Nullable integer ≥ 100 | 81,819 | 9,097 | 6,348 | 1.43× |
+| `bounded` | Primary-key range and integer equality | 82 | 7,433 | 173 | 43.0× |
+| `all` | Unfiltered control | 100,000 | 8,022 | 7,944 | 1.01× |
+
+These gains include avoiding per-record filter calls. Gathering and
+emitting survivors still costs time proportional to the result size.
+In a separate `mise run bench:go-leaves` run, all 91 checksums matched.
+Default SIMD was 1.3× to 6.4× faster than emulation for the five filtered
+projections with integer tests. The text-only filter uses byte comparisons
+in both modes and ran 18.3% slower with default dispatch in that run.
+
+The largest aggregate slowdowns were 8.6% for `full_scan_text_count`,
+7.4% for `full_scan_text_multi` and 4.5% for `full_scan_logic_empty`.
+Across eleven further pairs running just those controls, their median
+times changed by +1.5%, −3.3% and −0.4%, respectively.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

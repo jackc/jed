@@ -2826,6 +2826,125 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_project_needle"
+description = "One selected integer row projecting a separate text column"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, note FROM parcels WHERE v = 4242"
+warmup = 3
+iterations = 11
+seed = 4581
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_project_range"
+description = "A narrow interval over nullable compressed integers"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, v FROM parcels WHERE k >= 990 AND k < 995"
+warmup = 3
+iterations = 11
+seed = 4582
+expect_rows_per_iter = 454
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_project_text"
+description = "A dictionary text prefix projecting integer columns"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, k FROM parcels WHERE status LIKE 'ship%'"
+warmup = 3
+iterations = 11
+seed = 4583
+expect_rows_per_iter = 5042
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_project_mixed"
+description = "Mixed tests with a repeated text projection and an independent payload"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, status, note, status FROM parcels WHERE (status LIKE 'ship%' OR status IS NULL) AND k > 950"
+warmup = 3
+iterations = 11
+seed = 4584
+expect_rows_per_iter = 875
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_project_dense"
+description = "Most rows selected from a nullable integer column"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT v FROM parcels WHERE k >= 100"
+warmup = 3
+iterations = 11
+seed = 4585
+expect_rows_per_iter = 81819
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_project_bounded"
+description = "A primary-key slice with a nullable residual filter"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, k, note FROM parcels WHERE id >= 35 AND id < 90003 AND k = 42"
+warmup = 3
+iterations = 11
+seed = 4586
+expect_rows_per_iter = 82
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_project_all"
+description = "Unfiltered projection control"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT v FROM parcels"
+warmup = 3
+iterations = 11
+seed = 4587
+expect_rows_per_iter = 100000
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_group_count"
 description = "Count rows in four narrow integer groups"
 dataset = "scratch"

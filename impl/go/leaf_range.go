@@ -27,35 +27,28 @@ type rangeFold32 struct {
 }
 
 type leafPlan32 struct {
-	column, predicate int // -1 when unused
-	selection         rangeFold32
-	logic             *leafPredicate
+	column int // -1 for folds that consume the selection independently
+	leafFilter
 }
 
 // compileRangeFold32 runs after vectorizedAggEligible and operand bounds checks.
 // Bind WHERE once. Only a single integer comparison can fuse directly
 // into a value run. Every other test produces a shared selection.
 func compileRangeFold32(plan *selectPlan, types []colType, unitCols []int, env *evalEnv) (leafPlan32, bool) {
-	c, predicate := -1, -1
-	f := rangeFold32{span: math.MaxUint32}
-	var logic *leafPredicate
-	if e := plan.filter; e != nil {
-		logic = compileLeafPredicate(e, types, plan.relMasks[0], env, true, &f.charge)
-		if logic == nil {
+	filter, ok := compileLeafFilter(plan, types, env)
+	if !ok {
+		return leafPlan32{}, false
+	}
+	// All aggregate operands and group keys here are fixed width.
+	for _, c := range unitCols {
+		if !filter.coversBytes(c) {
 			return leafPlan32{}, false
-		}
-		if logic.kind == reCompare && logic.bytes == nil {
-			predicate, f, logic = logic.column, logic.test, nil
-		} else {
-			f.filtered, f.mode = true, leafMulti
 		}
 	}
-	// The record callback accounts for every touched column, even if
-	// short circuiting skips its test. Each must be checked at leaf bind.
-	for _, c := range unitCols {
-		if logic == nil || !logic.coversBytes(c) {
-			return leafPlan32{}, false
-		}
+	c := -1
+	f := &filter.selection
+	if filter.logic != nil {
+		f.mode = leafMulti
 	}
 	var count, extrema bool
 	for i := range plan.aggSpecs {
@@ -88,7 +81,7 @@ func compileRangeFold32(plan *selectPlan, types []colType, unitCols []int, env *
 	// operand, even when the comparison and aggregate use the same column.
 	if f.mode == leafMulti || len(plan.groupKeys) != 0 {
 		f.mode = leafMulti
-		return leafPlan32{column: -1, predicate: predicate, selection: f, logic: logic}, true
+		return leafPlan32{column: -1, leafFilter: filter}, true
 	}
 	if extrema {
 		f.mode = leafExtrema
@@ -97,17 +90,10 @@ func compileRangeFold32(plan *selectPlan, types []colType, unitCols []int, env *
 		}
 	}
 	// Only standalone extrema use a separate selection on a shared column.
-	if c < 0 || c == predicate && f.mode != leafExtrema {
-		return leafPlan32{column: predicate, predicate: -1, selection: f}, true
+	if c < 0 || c == filter.predicate && f.mode != leafExtrema {
+		c, filter.predicate = filter.predicate, -1
 	}
-	return leafPlan32{column: c, predicate: predicate, selection: f}, true
-}
-
-func (p *leafPlan32) bindFilter(l *paxLeaf) bool {
-	if p.logic != nil {
-		return p.logic.bind(l)
-	}
-	return p.predicate < 0 || l.regions[p.predicate].canFold32()
+	return leafPlan32{column: c, leafFilter: filter}, true
 }
 
 // Bind the comparison once per execution, since the same plan can run with
@@ -121,7 +107,11 @@ func compileComparison32(e *rExpr, types []colType, env *evalEnv) (int, rangeFol
 		col, other, op = other, col, flipCompare(op)
 	}
 	c := col.index
-	if col.kind != reColumn || c < 0 || c >= len(types) || !leafInt32Type(&types[c]) || !types[c].Scalar.usesClassEquality() {
+	if col.kind != reColumn || c < 0 || c >= len(types) {
+		return 0, rangeFold32{}, false
+	}
+	// keyAt is one-based. Only the first key member is sorted on its own.
+	if types[c].keyAt > 1 || !leafInt32Layout(&types[c]) || !types[c].Scalar.usesClassEquality() {
 		return 0, rangeFold32{}, false
 	}
 	switch other.kind {
