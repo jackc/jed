@@ -37,7 +37,8 @@ scratch size except for the suffixes `plain`, `cross` and `all`. The
 `full_scan_multi_` queries use scratch tables for `cross`, `offsets`
 and `counts`. The `full_scan_logic_` queries use them for `nullable`,
 `nested` and `empty`. All `full_scan_group_`, `full_scan_text_`,
-`full_scan_prefix_` and `full_scan_project_` queries use 100,000-row scratch tables.
+`full_scan_prefix_`, `full_scan_project_` and `full_scan_stream_` queries use
+100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -610,6 +611,39 @@ The largest aggregate slowdowns were 8.6% for `full_scan_text_count`,
 7.4% for `full_scan_text_multi` and 4.5% for `full_scan_logic_empty`.
 Across eleven further pairs running just those controls, their median
 times changed by +1.5%, −3.3% and −0.4%, respectively.
+
+**Go streaming LIMIT and OFFSET (2026-12-17).** The `full_scan_stream_`
+queries compare `b4cbdac7e` with bitmap skipping on a 100,000-row table.
+Each scan stops when it fills the requested window or exhausts the bound.
+Times are median microseconds per query over five alternating pairs of
+runs, excluding setup. Go 1.28rc1, Linux amd64, Core Ultra 9 285K, CPU 0,
+`CGO_ENABLED=0`. All eight queries and seven projection controls matched
+checksums in every pair.
+
+| Query suffix | Window | Rows returned | Before | After | Speedup |
+|---|---|---:|---:|---:|---:|
+| `first` | First row matches, LIMIT 1 | 1 | 0.953 | 0.922 | 1.03× |
+| `sparse` | First match at row 87,421 | 1 | 13,071 | 38.6 | 339× |
+| `offset` | Skip 70,000 qualifying rows | 20 | 13,154 | 50.7 | 260× |
+| `reverse` | Descending key range, skip 710 matches | 12 | 15,472 | 84.5 | 183× |
+| `mixed` | Prefix, NULL and integer tests, skip 700 | 10 | 16,663 | 981 | 17.0× |
+| `tail` | Skip 85 matches, no limit | 6 | 14,902 | 54.4 | 274× |
+| `dense` | Skip three matches, return a large window | 20,000 | 5,123 | 4,859 | 1.05× |
+| `plain` | Unfiltered control, skip 70,000 rows | 20 | 9,640 | 9,557 | 1.01× |
+
+The direct cursor defers bitmap setup until the second input row. The
+largest gains come from skipping row reconstruction for long stretches
+of rejects or offset matches. Returned rows still use the ordinary
+projection. In a separate `mise run bench:go-leaves` run, all 99 checksums
+matched. Default SIMD was 7.2× to 15.0× faster than software emulation
+for `sparse`, `offset`, `reverse` and `tail`, and 1.7× faster for `mixed`.
+
+The two slowest projection controls, `full_scan_project_all` and
+`full_scan_project_mixed`, took 6.5% and 66.4% longer in the initial
+comparison. Eleven isolated pairs measured −1.9% and +56.4%. The mixed
+control varied widely over its eleven timed iterations. With 30 warmups
+and 251 timed iterations per run across eleven further pairs, its median
+went from 272 to 271 µs, with all pairs within 2.1%.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

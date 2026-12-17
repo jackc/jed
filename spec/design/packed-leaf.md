@@ -542,8 +542,10 @@ expanded row vectors.
   (the same session under a `max_cost` it never reaches, which disables the lanes) and must agree on
   rows **and** cost — plus the `varwidth_span` NoREC relation pairing each atom shape with a spelling
   the span compiler does not recognize (conformance.md §8).
-  Deferred follow-ons (none foreclosed): span atoms on the row-path scans that the lanes do not take
-  (an `ORDER BY` / `LIMIT` streaming scan, joins), text ordering and LIKE prefixes in Rust and TypeScript,
+  Go also uses the bitmap to skip rows on forward and reverse
+  [streaming scans](streaming.md) with LIMIT or OFFSET.
+  Deferred follow-ons (none foreclosed): span atoms on joins and other row-path scans,
+  text ordering and LIKE prefixes in Rust and TypeScript,
   the GIN-relevant `jsonb` operators and fixed-width comparisons outside the packed integer folds.
 
 - **Track A5 — the lanes widened (2026-11).** *Rows, cost, and bytes are unchanged. Items 2, 3, 5 and

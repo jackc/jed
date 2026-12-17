@@ -509,6 +509,8 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 				fe, pe := *cur.env, *cur.env
 				fe.hostBatch, pe.hostBatch = ra.filter, ra.project
 				cur.ahead, cur.filterEnv, cur.projectEnv = ra, &fe, &pe
+			} else if cur.scan != nil {
+				cur.trySelection = sp.filter != nil && (sp.limit != nil || sp.offset != nil)
 			}
 		}
 		return &Rows{columnNames: sp.columnNames, columnTypes: resultTypes, cursor: specializeScanCursor(cur)}, true, nil
@@ -563,6 +565,10 @@ type streamingCursor struct {
 	// read-ahead retains rows, point scans have only one row, and outputs always own
 	// separate slices. No scratch is stored on a shared plan or prepared statement.
 	input storedRow
+	// Delay bitmap setup until a second record is needed. A first-row
+	// hit can finish the window or satisfy the only pull from the host.
+	trySelection bool
+	selection    *leafStream
 }
 
 func (c *streamingCursor) nextRow() ([]Value, bool, error) {
@@ -596,6 +602,15 @@ func (c *streamingCursor) nextRow() ([]Value, bool, error) {
 		} else if c.point != nil {
 			row, ok, err = c.point.next()
 		} else {
+			if c.trySelection && c.input != nil {
+				c.trySelection = false
+				c.selection = compileLeafStream(c.plan, c.scan.store, c.env)
+			}
+			if c.selection != nil {
+				if err := c.selection.skip(c.scan.cur, &c.passed, c.offset, c.meter); err != nil {
+					return nil, false, err
+				}
+			}
 			_, row, ok, err = c.scan.cur.nextInto(&c.input)
 		}
 		if err != nil {
@@ -723,6 +738,7 @@ func (c *streamingCursor) costAccrued() int64 { return c.meter.Accrued }
 func (c *streamingCursor) close() {
 	c.done = true
 	c.input = nil
+	c.selection = nil
 	if c.seen != nil {
 		c.seen.close()
 	}
@@ -1250,6 +1266,28 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 				more, err := visitRow(ra.rows[i], false, i)
 				if err != nil || !more {
 					return false, err
+				}
+			}
+		}
+		// Use the same pull position as a direct cursor. Each interval
+		// has its own bitmap, while OFFSET counts across intervals.
+		// ANALYZE keeps visitRow's per-operator attribution.
+		if db.explainActual == nil {
+			if selection := compileLeafStream(plan, store, env); selection != nil {
+				scan := store.storeScan(b, reverse)
+				var input storedRow
+				for {
+					if err := selection.skip(scan.cur, &passed, offset, meter); err != nil {
+						return false, err
+					}
+					_, row, ok, err := scan.cur.nextInto(&input)
+					if err != nil || !ok {
+						return err == nil, err
+					}
+					more, err := visitRow(row, false, -1)
+					if err != nil || !more {
+						return false, err
+					}
 				}
 			}
 		}

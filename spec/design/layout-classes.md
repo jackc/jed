@@ -474,8 +474,16 @@ checkpoint window. Gather in increasing physical row order, preserving
 the order of column reads within a row. Keep the ordinary column decoders,
 including NULL handling, independently of the predicate's input types.
 Only the gathered lanes survive the batch. The emitter still charges
-each row on delivery. Streaming LIMIT and ordered scans keep their
-existing early-exit rules.
+each row on delivery.
+
+For [streaming windows](streaming.md#4-architecture-the-cursor-a-rows-drives), read the bitmap in
+scan direction. Count only true bits toward OFFSET. Skip a whole batch
+when all matches still belong to the offset, otherwise stop before the
+first match due to the caller. Recompute short-circuit and length charges
+over just the skipped part of a split batch. Bound each advance by the
+next cancellation poll and remaining statement and session budgets.
+Leave the boundary row to the ordinary scan. DISTINCT, host read-ahead
+and predicates that can raise errors keep their existing walks.
 
 An int32 comparison on the leading primary-key member can use the
 leaf's sorted key bytes when the column has no separate region. Find

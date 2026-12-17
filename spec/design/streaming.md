@@ -166,6 +166,15 @@ implements it idiomatically; the only contract is results + cost, §6):
   previous ownership. This changes allocation only: plan choice, decode/error visitation, guards,
   and logical memory accounting are unchanged. See the
   [Go allocation investigation](../../bench/go-row-materialization/README.md).
+  On a filtered full or primary-key scan with a `LIMIT` or `OFFSET`, Go can
+  use the [shared selection bitmap](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
+  to advance past rejected rows and the remaining offset. A pull can inspect
+  packed predicate bytes in the current leaf, up to 256 positions at once.
+  It consumes and charges only the prefix before the next requested match
+  in scan order. The ordinary row pipeline handles that match. No output is
+  prefetched. Closing the cursor or filling the limit discards any remaining
+  bits without advancing the scan. The same rule applies within each
+  primary-key interval of a buffered execution.
 - **TS** — `Cursor` wraps a **`function*` generator** (`yield`-per-row makes the pull pipeline
   natural — the one core where streaming is structurally easy); `close()` is **explicit** (and
   `return()`s the generator). The existing `scanSource` generator (today only a cost-metering wrap

@@ -1483,6 +1483,15 @@ func newScanFrame(n *pnode, b keyBound) scanFrame {
 	return scanFrame{node: n, isLeaf: false, lo: cf, hi: cl + 1}
 }
 
+func (fr *scanFrame) take(reverse bool) int {
+	if reverse {
+		fr.hi--
+		return fr.hi
+	}
+	fr.lo++
+	return fr.lo - 1
+}
+
 // rangeCursor is a PULL (stateful) cursor over a pMap's (key, row) pairs within a keyBound, in
 // ascending (reverse=false) or descending (reverse=true) key order — the pull-model equivalent of
 // scanRange / scanRangeRev (the S2 pull B+tree scan cursor, spec/design/streaming.md §3/§5). Where
@@ -1529,6 +1538,32 @@ func (c *rangeCursor) next() (key []byte, row storedRow, ok bool, err error) {
 // A nil destination keeps next's existing ownership contract. Traversal and decode
 // order are identical; in particular no column decode moves past the scan guard.
 func (c *rangeCursor) nextInto(dst *storedRow) (key []byte, row storedRow, ok bool, err error) {
+	fr, err := c.nextLeaf()
+	if err != nil || fr == nil {
+		return nil, nil, false, err
+	}
+	p := fr.take(c.reverse)
+	if dst == nil {
+		row, err = fr.node.rowAt(p)
+	} else if pk, at := fr.node.stored(p); pk != nil {
+		row, err = pk.rowInto(at, *dst)
+	} else {
+		// Decoded leaves belong to the immutable snapshot. Never resolve or
+		// overwrite their shared row in place.
+		row = append((*dst)[:0], fr.node.vals[fr.node.pi(p)]...)
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if dst != nil {
+		*dst = row
+	}
+	return fr.keys.at(fr.node, p, fr.win0, fr.win1, c.reverse), row, true, nil
+}
+
+// nextLeaf positions the cursor at the next nonempty leaf window without
+// consuming a record. The returned frame is valid until the next descent.
+func (c *rangeCursor) nextLeaf() (*scanFrame, error) {
 	for len(c.stack) > 0 {
 		// &c.stack[top] is mutated before any append reslices the stack, so no stale pointer is
 		// used across a reallocation (the loop re-fetches the top each iteration).
@@ -1537,34 +1572,10 @@ func (c *rangeCursor) nextInto(dst *storedRow) (key []byte, row storedRow, ok bo
 			c.stack = c.stack[:len(c.stack)-1]
 			continue
 		}
-		var p int
-		if c.reverse {
-			fr.hi--
-			p = fr.hi
-		} else {
-			p = fr.lo
-			fr.lo++
-		}
 		if fr.isLeaf {
-			var row storedRow
-			var err error
-			if dst == nil {
-				row, err = fr.node.rowAt(p)
-			} else if pk, at := fr.node.stored(p); pk != nil {
-				row, err = pk.rowInto(at, *dst)
-			} else {
-				// Decoded leaves belong to the immutable snapshot. Never resolve or
-				// overwrite their shared row in place.
-				row = append((*dst)[:0], fr.node.vals[fr.node.pi(p)]...)
-			}
-			if err != nil {
-				return nil, nil, false, err
-			}
-			if dst != nil {
-				*dst = row
-			}
-			return fr.keys.at(fr.node, p, fr.win0, fr.win1, c.reverse), row, true, nil
+			return fr, nil
 		}
+		p := fr.take(c.reverse)
 		if fr.hinted == 0 {
 			if c.reverse {
 				lo := fr.lo
@@ -1577,11 +1588,11 @@ func (c *rangeCursor) nextInto(dst *storedRow) (key []byte, row storedRow, ok bo
 		fr.hinted--
 		child, e := resolveChild(fr.node.children[p], c.src)
 		if e != nil {
-			return nil, nil, false, e
+			return nil, e
 		}
 		c.stack = append(c.stack, newScanFrame(child, c.bound))
 	}
-	return nil, nil, false, nil
+	return nil, nil
 }
 
 // insOut is the result of inserting into a subtree: a whole rebuilt node, or a node that overflowed

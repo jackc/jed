@@ -238,6 +238,7 @@
 #   leaf_group — grouped packed folds agree with expression keys across widths and cardinalities.
 #   leaf_dense_group — direct integer grouping agrees with expression keys across a late key collision.
 #   leaf_project — bare column selections agree with expression projections.
+#   leaf_stream — streaming windows agree with a blocking sort over the same key.
 #   leaf_text — text and integer selections vs concatenation before comparison.
 #   leaf_hash_group — sparse and high-cardinality groups agree across hash growth and NULLs.
 #   constant_folding — an expression whose operands are all literals folds to a constant at plan time
@@ -445,6 +446,7 @@ DISK_SCENARIOS = {
   "leaf_hash_group" => [{}],
   "leaf_text" => [{}],
   "leaf_project" => [{}],
+  "leaf_stream" => [{}],
   "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }],
   "topk" => [{}],
   "distinct_on_order" => [{}],
@@ -7033,14 +7035,12 @@ def gen_leaf_text(seed)
   out.join("\n") + "\n"
 end
 
-# An expression in the output forces ordinary materialization. Compare both
-# plans to the generated rows, including duplicates and independent NULLs.
-def gen_leaf_project(seed)
+def seed_leaf_projections(seed, description, extra = [])
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.where_eq query.comparison_order query.logical_connectives query.is_null
            expr.arithmetic expr.like types.i32 types.text]
-  out = header(seed, req, "packed selection for projected columns")
+  out = header(seed, req + extra, description)
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, s text, v i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
   rows = Array.new(1100) do |i|
@@ -7055,6 +7055,13 @@ def gen_leaf_project(seed)
     vals = chunk.map { |i, k, s, v| "(#{i}, #{str.call(k)}, #{s ? "'#{s}'" : "NULL"}, #{str.call(v)})" }
     stmt(out, "INSERT INTO t VALUES #{vals.join(', ')}")
   end
+  [out, rows, str]
+end
+
+# An expression in the output forces ordinary materialization. Compare both
+# plans to the generated rows, including duplicates and independent NULLs.
+def gen_leaf_project(seed)
+  out, rows, str = seed_leaf_projections(seed, "packed selection for projected columns")
   {
     "k >= 64" => rows.select { |_, k, _, _| k && k >= 64 },
     "id >= 13 AND id < 1051 AND (s LIKE '東%' OR k IS NULL) AND v > 0" =>
@@ -7065,6 +7072,28 @@ def gen_leaf_project(seed)
       out << "query ITIT rowsort" << "SELECT #{id}, s, v, s FROM t WHERE #{where}" << "----"
       out.concat(expected)
       out << ""
+    end
+  end
+  out.join("\n") + "\n"
+end
+
+# Adding zero to the order key forces sorting all survivors before slicing.
+def gen_leaf_stream(seed)
+  extra = %w[query.order_by query.order_by_pk_scan query.limit query.offset query.limit_short_circuit
+             query.interval_set query.bounded_limit_streaming]
+  out, rows, str = seed_leaf_projections(seed, "packed streaming windows", extra)
+  {
+    "k >= -35" => rows.select { |_, k, _, _| k && k >= -35 },
+    "id <= 39 OR id >= 1040" => rows.select { |i, _, _, _| i <= 39 || i >= 1040 },
+    "id >= 13 AND id < 1051 AND (s LIKE '東%' OR k IS NULL)" =>
+      rows.select { |i, k, s, _| (13...1051).cover?(i) && (s&.start_with?("東") || !k) },
+  }.each do |where, kept|
+    [["ASC", 63], ["DESC", 257], ["DESC", [0, kept.size - 2].max]].each do |dir, offset|
+      ordered = dir == "ASC" ? kept : kept.reverse
+      expected = ordered.drop(offset).take(9).flat_map { |i, _, s, v| [i, s, v].map(&str) }
+      ["id", "id + 0"].each do |key|
+        q(out, "ITI", "SELECT id, s, v FROM t WHERE #{where} ORDER BY #{key} #{dir} LIMIT 9 OFFSET #{offset}", expected)
+      end
     end
   end
   out.join("\n") + "\n"
@@ -8672,6 +8701,7 @@ SCENARIOS = {
   "leaf_hash_group" => method(:gen_leaf_hash_group),
   "leaf_text" => method(:gen_leaf_text),
   "leaf_project" => method(:gen_leaf_project),
+  "leaf_stream" => method(:gen_leaf_stream),
   "constant_folding" => method(:gen_constant_folding),
   "contradiction" => method(:gen_contradiction),
   "conjunct_order" => method(:gen_conjunct_order),

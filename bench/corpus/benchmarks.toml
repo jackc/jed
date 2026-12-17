@@ -2945,6 +2945,142 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_stream_first"
+description = "First matching row at the start of a packed table"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id FROM parcels WHERE k = 1 ORDER BY id LIMIT 1"
+warmup = 20
+iterations = 1001
+seed = 4591
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_stream_sparse"
+description = "One late match in a forward scan"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id FROM parcels WHERE v = 87421 ORDER BY id LIMIT 1"
+warmup = 3
+iterations = 11
+seed = 4592
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_stream_offset"
+description = "Deep offset in a dense nullable integer selection"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, v FROM parcels WHERE k >= 100 ORDER BY id LIMIT 20 OFFSET 70000"
+warmup = 3
+iterations = 11
+seed = 4593
+expect_rows_per_iter = 20
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_stream_reverse"
+description = "Reverse primary-key slice with a selective residual filter"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, k FROM parcels WHERE id >= 35 AND id < 90003 AND k >= 990 ORDER BY id DESC LIMIT 12 OFFSET 710"
+warmup = 3
+iterations = 11
+seed = 4594
+expect_rows_per_iter = 12
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_stream_mixed"
+description = "Text prefix or NULL with an integer predicate"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, status FROM parcels WHERE (status LIKE 'ship%' OR status IS NULL) AND k > 950 ORDER BY id LIMIT 10 OFFSET 700"
+warmup = 3
+iterations = 11
+seed = 4595
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_stream_tail"
+description = "Offset alone with a short result after a sparse scan"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id FROM parcels WHERE k = 42 ORDER BY id OFFSET 85"
+warmup = 3
+iterations = 11
+seed = 4596
+expect_rows_per_iter = 6
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_stream_dense"
+description = "Many consecutive outputs from a small offset"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id FROM parcels WHERE k >= 100 ORDER BY id LIMIT 20000 OFFSET 3"
+warmup = 3
+iterations = 11
+seed = 4597
+expect_rows_per_iter = 20000
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_stream_plain"
+description = "Unfiltered streaming control"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id FROM parcels ORDER BY id LIMIT 20 OFFSET 70000"
+warmup = 3
+iterations = 11
+seed = 4598
+expect_rows_per_iter = 20
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS parcels",
+  "CREATE TABLE parcels (id integer PRIMARY KEY, k integer, v integer, status text, note text)",
+  "INSERT INTO parcels SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 1000 END, g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 17 = 0 THEN 'shipped' ELSE 'pending' END, 'zone' || (g % 31)::text FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_group_count"
 description = "Count rows in four narrow integer groups"
 dataset = "scratch"
