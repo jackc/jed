@@ -167,24 +167,25 @@ func (p *typedExpressions) compatible(x *typedExpr, result layoutClass) bool {
 	return layoutClasses[class].integer == layoutClasses[result].integer
 }
 
+// The expression loader and owned projection gather share the same proof
+// that the packed payload can be read without a fallible record decoder.
+func (l *paxLeaf) acceptsTyped(column int, class layoutClass) bool {
+	r := &l.regions[column]
+	if class == layoutVarbytes {
+		return inlineTextRegion(r, l.dw)
+	}
+	if r.width != layoutClasses[class].bodyWidth {
+		return false
+	}
+	if layoutClasses[class].integer {
+		return r.elided || r.canFoldInteger()
+	}
+	return r.body != nil && !r.isFOR && !r.elided
+}
+
 func (p *typedExpressions) accepts(l *paxLeaf) bool {
 	for _, in := range p.inputs {
-		r := &l.regions[in.column]
-		class := p.batch.columns[in.expr.slot].class
-		if class == layoutVarbytes {
-			if !inlineTextRegion(r, l.dw) {
-				return false
-			}
-			continue
-		}
-		if r.width != layoutClasses[class].bodyWidth {
-			return false
-		}
-		if layoutClasses[class].integer {
-			if !r.elided && !r.canFoldInteger() {
-				return false
-			}
-		} else if r.body == nil || r.isFOR || r.elided {
+		if !l.acceptsTyped(in.column, p.batch.columns[in.expr.slot].class) {
 			return false
 		}
 	}

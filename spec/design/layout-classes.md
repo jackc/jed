@@ -545,8 +545,12 @@ each reached predicate branch with its input position. A pull advances
 and charges only through the row delivered, including skipped input,
 and converts native slots to SQL values only for the output. A partial
 drain leaves the unused suffix uncharged. When materializing a stream,
-admit each output row individually. Buffered bare projections retain
-the original gather and its memory charge.
+admit each output row individually. A buffered bare projection into an
+owned relation can use the final blocks as gather storage. Reserve the
+gather once per distinct source column after the scan, then admit each
+result row in order, counting repeated outputs separately. Hold the gather
+charge through emission and discard provisional blocks on a rejected
+cost-limited attempt.
 
 An integer comparison bound made from parameters, literals and built-in
 integer arithmetic can be evaluated once per execution. Keep the original
@@ -757,10 +761,11 @@ leave the leaf to the callback for exact storage charges and error order.
 
 For buffered bare projections, consume the bitmap within the existing 256-row
 checkpoint window. Gather in increasing physical row order, preserving
-the order of column reads within a row. Keep the ordinary column decoders,
-including NULL handling, independently of the predicate's input types.
-Only the gathered lanes survive the batch. The emitter still charges
-each row on delivery.
+the order of column reads within a row. A typed destination may load
+validated packed slots directly, copying inline text before leaving the
+page. Otherwise use ordinary column decoders, including NULL handling,
+and write each resolved value into its destination. The emitter still
+charges each row on delivery.
 
 For [streaming windows](streaming.md#4-architecture-the-cursor-a-rows-drives),
 read the bitmap in scan direction. Count only true bits toward OFFSET.

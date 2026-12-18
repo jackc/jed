@@ -493,8 +493,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     owned grouping, indirect sorting and resident two-table hash joins.
     The [executor audit](bench/go-row-materialization/results/2026-12-18/report.md) led to
     [direct predicate comparisons and compact block headers](spec/design/go-typed-execution.md#comparison-throughput-and-retained-blocks).
-    Next, write bare projections directly to owned blocks, keep typed ordering
-    for mixed projections and admit resident CTE inputs to hash joins.
+    [Bare projections](spec/design/go-typed-execution.md#bare-projections-into-owned-blocks)
+    now gather directly into owned blocks. Next, keep typed ordering for
+    mixed projections and admit resident CTE inputs to hash joins.
 
 ---
 

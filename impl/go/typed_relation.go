@@ -248,7 +248,8 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 	case emitTyped:
 		err = em.typed.drain(dest, m, em.end)
 	case emitColumnar:
-		// Keep the gather's reservation until all output rows are admitted.
+		// The gather filled dest directly. Hold its distinct-column charge
+		// until the output rows have been admitted in order.
 		for i := em.start; i < em.end; i++ {
 			if err = m.Step(); err != nil {
 				break
@@ -257,12 +258,10 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 			if err = m.Guard(); err != nil {
 				break
 			}
-			cols, at := dest.appendSlot()
-			for j, c := range em.projCols {
-				cols[j].put(at, em.cols[c][i])
-			}
-			if err = dest.admitLast(m); err != nil {
-				break
+			if m.queryMemoryActive() {
+				if err = m.reserveQuery(dest.sizeAt(int(i), nil)); err != nil {
+					break
+				}
 			}
 		}
 		em.colCharge.releaseAll()

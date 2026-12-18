@@ -1,22 +1,130 @@
 package jed
 
 import (
+	"bytes"
 	"encoding/binary"
+	"math"
 	"math/bits"
 )
 
-// One lane per distinct projected column, in table order. The emitter's
-// projection list handles repeated columns and output order.
+// Gather distinct source columns in table order. The public emitter uses
+// Value lanes. A typed consumer supplies its own destination instead.
 type projectionLanes struct {
 	cols   [][]Value
 	gather []int
 	reuse  []bool
 	rows   int
+	owned  *ownedProjection
+}
+
+// A materialized projection gathers into its final blocks. Read each
+// column once in table order, then copy any aliases from that owned slot.
+type ownedProjection struct {
+	dest       *typedRelation
+	output     []int // table ordinal to one output position
+	aliases    []projectionAlias
+	packedRows int
+}
+
+type projectionAlias struct{ dst, src int }
+
+func (g *projectionLanes) initOwned(dest *typedRelation, projection []int, width int) {
+	o := &ownedProjection{dest: dest, output: make([]int, width)}
+	for j, c := range projection {
+		o.output[c] = j
+	}
+	for j, c := range projection {
+		if o.output[c] != j {
+			o.aliases = append(o.aliases, projectionAlias{j, o.output[c]})
+		}
+	}
+	g.owned = o
+}
+
+func (o *ownedProjection) copyAliases(cols []batchColumn, at int) {
+	for _, alias := range o.aliases {
+		cols[alias.dst].copySlot(at, &cols[alias.src], at)
+	}
+}
+
+// The logical gather reserves distinct source values without row headers.
+// Result admission later counts all output positions, including aliases.
+func (g *projectionLanes) keyBytes() int64 {
+	var total int64
+	if g.owned == nil {
+		for _, lane := range g.cols {
+			total += memKeyBytes(lane)
+		}
+		return total
+	}
+	o := g.owned
+	total = int64(o.dest.n) * int64(len(g.gather)) * memoryValue
+	for _, c := range g.gather {
+		j := o.output[c]
+		if !o.dest.types[j].Scalar.IsText() {
+			continue
+		}
+		for _, b := range o.dest.blocks {
+			for _, span := range b.columns[j].text[:b.rows] {
+				total += int64(len(span))
+			}
+		}
+	}
+	return total
+}
+
+func (g *projectionLanes) accepts(pk *packedLeaf) bool {
+	for _, c := range g.gather {
+		class, ok := typedLayout(&pk.colTypes[c])
+		if !ok || !pk.dirs.acceptsTyped(c, class) {
+			return false
+		}
+	}
+	return true
+}
+
+// Called only after validating the whole leaf. Each slot is filled once,
+// so the new block's zeroed NULL bitmap already denotes present values.
+func (g *projectionLanes) appendPacked(l *paxLeaf, i int) {
+	o := g.owned
+	cols, at := o.dest.appendSlot()
+	for _, c := range g.gather {
+		out := &cols[o.output[c]]
+		r := &l.regions[c]
+		if out.class == layoutVarbytes {
+			out.text[at] = bytes.Clone(tupleText(r, i, l.dw))
+			if out.text[at] != nil {
+				continue
+			}
+		} else if !l.isNull(c, i) {
+			word := l.fixedU64(r, i)
+			switch out.class {
+			case layoutInt16:
+				out.i16[at] = int16(word) ^ math.MinInt16
+			case layoutInt32:
+				out.i32[at] = int32(word) ^ math.MinInt32
+			case layoutInt64:
+				out.i64[at] = int64(word) ^ math.MinInt64
+			case layoutFloat32:
+				out.f32[at] = math.Float32frombits(uint32(word))
+			case layoutFloat64:
+				out.f64[at] = math.Float64frombits(word)
+			}
+			continue
+		}
+		out.nulls[at/8] |= 0x80 >> (at % 8)
+	}
+	o.copyAliases(cols, at)
 }
 
 // Only the record filter can have decoded a projected value into scratch.
 // Bitmap selection works on stored bytes and leaves the scratch row stale.
 func (g *projectionLanes) appendRow(n *pnode, i int, scratch *scratchRow) error {
+	var cols []batchColumn
+	var at int
+	if g.owned != nil {
+		cols, at = g.owned.dest.appendSlot()
+	}
 	for _, c := range g.gather {
 		var v Value
 		var err error
@@ -28,7 +136,14 @@ func (g *projectionLanes) appendRow(n *pnode, i int, scratch *scratchRow) error 
 		if err != nil {
 			return err
 		}
-		g.cols[c] = append(g.cols[c], v)
+		if g.owned != nil {
+			cols[g.owned.output[c]].put(at, v)
+		} else {
+			g.cols[c] = append(g.cols[c], v)
+		}
+	}
+	if g.owned != nil {
+		g.owned.copyAliases(cols, at)
 	}
 	g.rows++
 	return nil
@@ -37,12 +152,10 @@ func (g *projectionLanes) appendRow(n *pnode, i int, scratch *scratchRow) error 
 type leafProjection struct {
 	leafFilter
 	checkInline []int
+	direct      bool // this leaf can write all projected slots without record decoding
 }
 
 func compileLeafProjection(plan *selectPlan, types []colType, unitCols []int, env *evalEnv) *leafProjection {
-	if plan.filter == nil {
-		return nil
-	}
 	filter, ok := compileLeafFilter(plan, types, env)
 	if !ok {
 		return nil
@@ -82,10 +195,22 @@ func (p *leafProjection) gatherBatch(n *pnode, first, end int, g *projectionLane
 		return 0, nil
 	}
 	l := n.packed.dirs
+	if !p.selection.filtered {
+		for i := first; i < end; i++ {
+			g.appendPacked(l, i)
+		}
+		g.owned.packedRows += rows
+		g.rows += rows
+		return rows, nil
+	}
 	var match [32]byte
 	kept, charge, ok := p.selectRows(l, first, rows, &match)
 	if !ok {
 		return 0, nil
+	}
+	if p.direct {
+		g.owned.packedRows += kept
+		g.rows += kept
 	}
 	for j := 0; kept > 0; j += 64 {
 		word := binary.BigEndian.Uint64(match[j/8:])
@@ -93,7 +218,9 @@ func (p *leafProjection) gatherBatch(n *pnode, first, end int, g *projectionLane
 			k := bits.LeadingZeros64(word)
 			word &^= uint64(1) << 63 >> k
 			i := first + j + k
-			if err := g.appendRow(n, i, nil); err != nil {
+			if p.direct {
+				g.appendPacked(l, i)
+			} else if err := g.appendRow(n, i, nil); err != nil {
 				// The ordinary walk stops at the failing value. Recompute
 				// only that prefix's filter cost without reading outputs again.
 				done := i - first + 1

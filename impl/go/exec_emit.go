@@ -35,7 +35,9 @@ const (
 	// (streaming.md §4/§7).
 	emitSorted
 	// emitColumnar: the columnar projection fast path (batch.go projectColumnar, packed-leaf.md §11
-	// Tracks A2–A4). `cols` holds the pre-gathered dense per-column lanes of the surviving records and
+	// Tracks A2–A4). A typed destination already holds the gathered rows and
+	// execRelation only drives their charges. For ordinary output,
+	// `cols` holds the pre-gathered dense per-column lanes of the surviving records and
 	// `projCols` the projection's column indices into them; emission builds output row j as
 	// [cols[projCols[0]][j], …] — a bare-column projection with no full-width storedRow, charging
 	// row_produced per windowed row exactly like emitProject (a bare column ref evaluates to row[index]
@@ -596,7 +598,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// (projectColumnar declines otherwise, falling through to the identical-cost row path).
 	// Cost-neutral by construction.
 	if fast && meter.canBatchCosts() && db.explainActual == nil && db.vectorizedProjectEligible(plan) {
-		em, ok, err := db.projectColumnar(plan, env, meter)
+		em, ok, err := db.projectColumnar(plan, env, meter, dest)
 		if err != nil {
 			return emitter{}, err
 		}
@@ -611,7 +613,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		!db.laneTools().ceilingOff && meter.Guard() == nil && discardSafe(plan.filter) {
 		mark := meter.mark()
 		db.beginAttemptInits()
-		em, ok, err := db.projectColumnar(plan, env, meter)
+		em, ok, err := db.projectColumnar(plan, env, meter, dest)
 		// Cancellation is best effort and reported at once, as on every path.
 		if e, isEngine := err.(*EngineError); isEngine && e.State == QueryCanceled {
 			db.endAttemptInits(false)
@@ -628,7 +630,10 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		if accepted {
 			return em, nil
 		}
-		// A rejected gather's lanes are dropped here; the rewind returns what they reserved.
+		// Drop any provisional output before the ordinary scan reuses dest.
+		if dest != nil {
+			*dest = typedRelation{types: dest.types}
+		}
 		meter.rewind(mark)
 	}
 

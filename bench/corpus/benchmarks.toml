@@ -8938,3 +8938,37 @@ setup_sql = [
   "CREATE TABLE control_compare (id integer PRIMARY KEY, k bigint, v integer)",
   "INSERT INTO control_compare SELECT g, CASE WHEN g%7=0 THEN NULL ELSE (g%101-50)::bigint END, CASE WHEN g%11=0 THEN NULL ELSE g%53-26 END FROM generate_series(1, 100000) AS g"
 ]
+
+[[bench]]
+name = "control_bare_projection"
+description = "Materialize a bare two-column projection for a typed aggregate from the Go executor audit"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM a) SELECT sum(v+1) FROM c WHERE v+1>0"
+warmup = 5
+iterations = 101
+seed = 6037
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a(id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_bare_filtered"
+description = "Gather selected text into a materialized CTE with reordered and repeated columns"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT tag,id,tag AS dup FROM control_bare WHERE v>=0 OR v IS NULL) SELECT count(*),count(dup),min(tag),max(dup),sum(id) FROM c"
+warmup = 3
+iterations = 15
+seed = 6038
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS control_bare",
+  "CREATE TABLE control_bare(id integer PRIMARY KEY, v integer, tag text)",
+  "INSERT INTO control_bare SELECT g,CASE WHEN g%13=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%11=0 THEN NULL WHEN g%3=0 THEN '' ELSE '東京' END FROM generate_series(1,100000) g"
+]

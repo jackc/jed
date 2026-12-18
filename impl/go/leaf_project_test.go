@@ -5,6 +5,36 @@ import (
 	"testing"
 )
 
+// Reusing a page after a gather must leave both copies of each text
+// column intact. Dictionary entries include NULL and present empty text.
+func TestLeafTypedBareOwnership(t *testing.T) {
+	text := colType{Scalar: scalarText}
+	r := paxRegion{
+		ends:  []byte{0, 0, 0, 1, 0, 3},
+		body:  []byte{tagInlineBare, tagInlineBare, 'x'},
+		codes: []byte{2, 0, 1, 2},
+	}
+	pk := &packedLeaf{colTypes: []colType{text}, dirs: &paxLeaf{dw: 2, regions: []paxRegion{r}}}
+	dest := &typedRelation{types: []colType{text, text}}
+	g := projectionLanes{gather: []int{0}}
+	g.initOwned(dest, []int{0, 0}, 1)
+	if !g.accepts(pk) {
+		t.Fatal("declined inline dictionary")
+	}
+	for i := range r.codes {
+		g.appendPacked(pk.dirs, i)
+	}
+	clear(r.body)
+	for _, c := range dest.blocks[0].columns {
+		if string(c.text[0]) != "x" || !c.missing(1) || c.missing(2) || c.text[2] == nil || len(c.text[2]) != 0 || string(c.text[3]) != "x" {
+			t.Fatalf("lost owned spans %q, NULL mask %x", c.text[:4], c.nulls)
+		}
+	}
+	if got := g.keyBytes(); got != 4*memoryValue+2 {
+		t.Fatalf("distinct gather charged %d bytes", got)
+	}
+}
+
 // The corpus sorts unordered SELECT results. Here check physical order,
 // a declined batch and an output error partway through a selection.
 func TestLeafProjectGather(t *testing.T) {

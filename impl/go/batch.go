@@ -1150,10 +1150,9 @@ func (db *engine) vectorizedProjectEligible(plan *selectPlan) bool {
 
 // projectColumnar runs the columnar projection lane for a vectorizedProjectEligible plan (packed-leaf.md
 // §11 Tracks A2–A4): it walks the single base relation's bound once, evaluates WHERE with the shared
-// selection bitmap or the ordinary record filter,
-// gathers the projected columns of the SURVIVING records into dense per-column lanes (never a full-width
-// storedRow; a non-survivor's variable-width values are never decoded), charges the identical scan cost
-// block, and returns an emitColumnar emitter that builds each output row from the lanes on emission.
+// selection bitmap or the ordinary record filter, and gathers survivors into dense lanes.
+// When dest is provided, gather directly into owned blocks. In both cases emission
+// charges each output row after the scan and gather reservation complete.
 // Returns ok=false (declining to the caller's row path) for an in-memory store (its Decoded leaves share
 // rows zero-copy, so a lane gather would only add allocation), or a projection column that is out of
 // range / unmasked (a safety net, never expected — a projected column is touched, hence masked).
@@ -1161,7 +1160,7 @@ func (db *engine) vectorizedProjectEligible(plan *selectPlan) bool {
 // pages) / value_decompress / storage_row_read (× rowCount) / operator_eval (the filter over each scanned
 // record) as the row path, then row_produced per emitted row charged by the emitColumnar drive — exactly
 // the emitProject drive over a bare-column projection.
-func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMeter) (emitter, bool, error) {
+func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMeter, dest *typedRelation) (emitter, bool, error) {
 	rel := &plan.rels[0]
 	store := db.lkpStoreScoped(rel.db, rel.tableName)
 	if store == nil {
@@ -1219,7 +1218,12 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 	point := b.isPoint()
 	var span *laneFilter
 	var scratch *scratchRow
-	lanes := projectionLanes{cols: make([][]Value, len(mask)), gather: gatherCols}
+	lanes := projectionLanes{gather: gatherCols}
+	if dest != nil {
+		lanes.initOwned(dest, projCols, len(mask))
+	} else {
+		lanes.cols = make([][]Value, len(mask))
+	}
 	rowCount, nodes, unitPages, unitSlabs := 0, 0, 0, 0
 	visited := 0
 	// Whether the scan stopped on a filter error (for the exact accounting below).
@@ -1239,12 +1243,17 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 		}
 		var leaf leafFold
 		var p *leafProjection
-		if !point {
+		if !point && (plan.filter != nil || dest != nil) {
 			p = compileLeafProjection(plan, store.colTypes, unitCols, env)
 		}
 		if p != nil {
 			leaf = func(n *pnode, first, last int) (int, error) {
 				if !p.bind(n.packed) {
+					return 0, nil
+				}
+				// A filtered gather can still use the bitmap with ordinary decoders.
+				p.direct = dest != nil && lanes.accepts(n.packed)
+				if !p.direct && !p.selection.filtered {
 					return 0, nil
 				}
 				for i := first; i < last; {
@@ -1277,7 +1286,7 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 				unitPages += p
 				unitSlabs += d
 			}
-			if point && !spillable {
+			if point && !spillable && dest == nil {
 				row, err := store.readMasked(n, i, mask, nil)
 				if err != nil {
 					return err
@@ -1337,13 +1346,12 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 	// and returned when the emission completes.
 	charge := meter.stateCharge()
 	if charge.active() {
-		var bytes int64
-		for _, lane := range lanes.cols {
-			bytes += memKeyBytes(lane)
-		}
-		if err := charge.reserve(meter, bytes); err != nil {
+		if err := charge.reserve(meter, lanes.keyBytes()); err != nil {
 			return emitter{}, false, err
 		}
+	}
+	if dest != nil {
+		db.laneTools().typed.packedProjectionRows += uint64(lanes.owned.packedRows)
 	}
 	return emitter{cols: lanes.cols, projCols: projCols, start: 0, end: int64(lanes.rows), mode: emitColumnar, colCharge: charge}, true, nil
 }

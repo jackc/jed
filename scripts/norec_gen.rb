@@ -7299,6 +7299,14 @@ def gen_leaf_relation(seed)
   counts = [pairs.count { |k, v| k < v }, pairs.count { |k, v| v <= k }].map(&str)
   q(out, "II", "SELECT count(CASE WHEN k<v THEN 1 END),count(CASE WHEN v<=k THEN 1 END) FROM t", counts)
   q(out, "II", "WITH c AS MATERIALIZED (SELECT k::i64 AS n,v FROM t) SELECT (SELECT count(*) FROM c WHERE n<v),(SELECT count(*) FROM c WHERE v<=n)", counts)
+  # A filtered bare producer reorders columns and repeats a nullable text
+  # slot. Check the compacted output against conditional aggregates.
+  selected = rows.select { |_, k, _, v| k.nil? || (v && v >= 0) }
+  tags = selected.filter_map { |_, _, s, _| s }
+  expected = [selected.length, tags.length, *tags.minmax, selected.sum(&:first)].map(&str)
+  pred = "k IS NULL OR v>=0"
+  q(out, "IITTI", "SELECT count(CASE WHEN #{pred} THEN 1 END),count(CASE WHEN #{pred} THEN s END),min(CASE WHEN #{pred} THEN s END),max(CASE WHEN #{pred} THEN s END),sum(CASE WHEN #{pred} THEN id END) FROM t", expected)
+  q(out, "IITTI", "WITH c AS MATERIALIZED (SELECT s,id,s AS dup FROM t WHERE #{pred}) SELECT count(*),count(dup),min(s),max(dup),sum(id) FROM c", expected)
   q(out, "II", "SELECT min(z),max(z) FROM (SELECT z*2 AS z FROM (#{body}) d WHERE z>0) f",
     positive.minmax.map { |v| (2 * v).to_s })
   q(out, "I", "SELECT count(*) FROM t WHERE id IN (#{body})", [products.uniq.count { |v| v.between?(0, rows.length - 1) }.to_s])

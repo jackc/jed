@@ -209,3 +209,44 @@ Text extrema and tiny point lookups moved by +0.1% and +0.5% on repeat.
 Boolean scans (+0.9%) and single-key updates (+1.4%) were slower in all
 six longer pairs with unchanged allocation counts. The cause is unresolved.
 All 162 benchmark comparisons matched on row counts and checksums.
+
+## Bare projections into owned blocks
+
+When a bare projection feeds a typed relation, the final blocks now serve
+as the gather buffer. The audit's 10,000-row producer no longer builds
+20,000 intermediate Value cells. A packed leaf uses the expression
+loader's layout checks. Selected rows copy numeric slots and inline text
+in scan order. Repeated output columns share immutable text payloads.
+A leaf that needs a record decoder can still use the selection bitmap
+and put each resolved value straight into its block. Public result
+cursors keep their existing emission path.
+
+The gather still reserves each distinct source column once after scanning.
+Emission admits every output position, including aliases, in row order.
+A rejected attempt drops its provisional blocks before replay. Tests
+compare exact memory peaks, costs and errors against the ordinary emitter
+and overwrite a source page to check dictionary text ownership.
+
+### Projection measurements
+
+[Paired observations](../../bench/go-row-materialization/results/2026-12-18/bare.tsv)
+compare 1c014c801 with this change on the same Linux amd64 host, Go 1.28rc1,
+CGO disabled, CPU 0. The table shows medians of six alternating pairs
+(`long`), with the same result counts and checksums. All three workloads
+ran faster in every pair. Bytes are cumulative process allocations per
+query, including the harness. Logical query-memory charges are unchanged.
+
+| Materialized producer | Before | After | Time change | Bytes before | Bytes after |
+|---|---:|---:|---:|---:|---:|
+| Audit projection, 10k rows | 0.933 ms | 0.289 ms | −69.0% | 3,109,743 | 167,592 |
+| Mixed-width comparison, 100k rows | 9.663 ms | 2.544 ms | −73.7% | 37,018,471 | 1,488,518 |
+| Filtered text with aliases, 100k inputs | 9.593 ms | 3.700 ms | −61.4% | 22,108,733 | 3,515,163 |
+
+Four alternating pairs of the 20 [Go controls](benchmarks.md#go-execution-controls)
+(`ctrl`) also showed gains of 61–75% for these queries. The short grouped
+pipeline runs showed +9.7%. Six pairs at 400 iterations (`recheck`) measured
++0.5%, close to the +0.1% at 160 iterations. In the same recheck text
+extrema moved +0.4% and updates +0.3%. Decimal SUM measured +2.4%, slower
+in four of six pairs with unchanged allocations. Its cause is unresolved.
+All 146 benchmark comparisons matched. The harness code section grew
+by 3,488 bytes.

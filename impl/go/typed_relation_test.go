@@ -33,6 +33,7 @@ func TestLeafTypedRelation(t *testing.T) {
 				t.Errorf("%s: %d producers, %d readers, wanted at least %d readers", sql, tools.relations-n, tools.readers-r, wantReaders)
 			}
 		}
+		check("WITH c AS MATERIALIZED (SELECT y,x,b,a,p,id,p AS dup FROM r) SELECT id,a,b,x,y,p,dup FROM c ORDER BY id", 1)
 		check("SELECT id,v*3,v+v FROM (SELECT id,p*q AS v FROM r) d WHERE v>0 OFFSET 65", 1)
 		check("SELECT a,b,x+y,-v FROM (SELECT a,b,x,y,x*y AS v FROM r ORDER BY id DESC LIMIT 813 OFFSET 95) d WHERE x*x>y", 1)
 		check("WITH c AS NOT MATERIALIZED (SELECT id,p*q AS v FROM r) SELECT v+id FROM c WHERE v%3=1", 1)
@@ -364,6 +365,56 @@ func TestLeafTypedTextExtremaPeaks(t *testing.T) {
 		got, _ := laneMeteredOutcome(s, direct)
 		if !strings.HasPrefix(got, "cost") || (tools.handovers > h) != tc.spill {
 			t.Errorf("direct scan %+v: %s, %d handovers", tc, got, tools.handovers-h)
+		}
+	}
+}
+
+// Compare direct block gathering to the columnar emitter, including exact
+// logical peaks, failure prefixes and aliases of an owned text payload.
+func TestLeafTypedBareProjection(t *testing.T) {
+	s := laneSession(t, "bare.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,v i32,tag text,note text)",
+		"INSERT INTO r SELECT g,CASE WHEN g%13=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%11=0 THEN NULL WHEN g%3=0 THEN '' ELSE '東京' END,'n' || (g%31)::text FROM generate_series(1,1103) g",
+		"UPDATE r SET note=repeat('a',30000) WHERE id=517",
+	})
+	tools := s.engine.session.lane
+	type result struct {
+		out        string
+		cost, peak int64
+	}
+	run := func(sql string, off bool, mem, cost int64) result {
+		tools.relationsOff = off
+		tools.typed = executionPaths{}
+		s.setMaxQueryMemoryBytesRaw(mem)
+		s.setMaxCostRaw(cost)
+		resetQueryMemoryPeak()
+		out, spent := laneMeteredOutcome(s, sql)
+		return result{out, spent, queryMemoryPeakForTooling()}
+	}
+	for _, tc := range []struct {
+		sql    string
+		packed int
+	}{
+		{"WITH c AS MATERIALIZED (SELECT tag,id,v,tag AS dup FROM r) SELECT id,tag,v,dup FROM c ORDER BY id", 1103},
+		{"WITH c AS MATERIALIZED (SELECT tag,id,tag AS dup FROM r WHERE id>=37 AND id<1037 AND v IS NOT NULL) SELECT count(*),min(tag),max(dup),sum(id) FROM c", 1000 - (1036/13 - 36/13)},
+		{"WITH c AS MATERIALIZED (SELECT note,id,note AS dup FROM r WHERE id>=513 AND id<521) SELECT note,dup FROM c ORDER BY id", -1},
+		{"WITH c AS MATERIALIZED (SELECT id,tag FROM r WHERE abs(v)>10) SELECT count(*),max(tag) FROM c", -1},
+		{"WITH c AS MATERIALIZED (SELECT id,tag FROM r WHERE v>100) SELECT count(*) FROM c", 0},
+	} {
+		const high = 1 << 30
+		base := run(tc.sql, true, high, 0)
+		if !strings.HasPrefix(base.out, "cost ") {
+			t.Fatal(tc.sql, base.out)
+		}
+		for _, limits := range [][2]int64{{high, 0}, {base.peak, 0}, {base.peak - 1, 0}, {high, 700}, {high, base.cost - 1}, {high, base.cost + 1}} {
+			want := run(tc.sql, true, limits[0], limits[1])
+			got := run(tc.sql, false, limits[0], limits[1])
+			if got != want {
+				t.Fatalf("%s limits %v: got %.90s cost %d peak %d, want %.90s cost %d peak %d", tc.sql, limits, got.out, got.cost, got.peak, want.out, want.cost, want.peak)
+			}
+			if limits == [2]int64{high, 0} && tc.packed >= 0 && int(tools.typed.packedProjectionRows) != tc.packed {
+				t.Errorf("%s: gathered %d packed rows, want %d", tc.sql, tools.typed.packedProjectionRows, tc.packed)
+			}
 		}
 	}
 }
