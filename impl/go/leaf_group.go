@@ -2,6 +2,7 @@ package jed
 
 import (
 	"encoding/binary"
+	"math"
 	"math/bits"
 )
 
@@ -10,7 +11,23 @@ import (
 const maxLeafGroups = 16
 
 func leafGroupKey(t *colType) bool {
-	return leafIntegerType(t) && t.Scalar.usesClassEquality()
+	return leafIntegerType(t) && t.Scalar.usesClassEquality() || leafFloatType(t)
+}
+
+// Every key in a scan has the same type. Float equality collapses both
+// zero signs and all NaNs. Keep the original Value on the group itself.
+func laneGroupKey(v Value) int64 {
+	if v.isFloat() {
+		return int64(float64OrderWord(math.Float64bits(v.asF64())))
+	}
+	return v.num
+}
+
+func packedGroupWord(v Value, width int) uint64 {
+	if v.isFloat() {
+		return uint64(laneGroupKey(v))
+	}
+	return integerWord(v.num, width)
 }
 
 type groupMask struct {
@@ -26,6 +43,7 @@ type groupFold struct {
 	types       []colType
 	specs       []aggSpec
 	decimalSums int
+	floatKeys   *[256]uint64 // normalized once before partitioning or promotion
 	// Bind the existing group accumulators once, including groups that
 	// the record callback created on an earlier, unpacked leaf.
 	folds          [maxLeafGroups]*multiFold
@@ -86,6 +104,13 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 	if p.kept == 0 {
 		return true
 	}
+	r := &l.regions[p.key]
+	if leafFloatType(&p.types[p.key]) {
+		if p.floatKeys == nil {
+			p.floatKeys = new([256]uint64)
+		}
+		r.floatWords(first, rows, p.floatKeys)
+	}
 	// Decimal state grows with each prefix. Use ordinals to update the
 	// actual accumulator for every selected row.
 	if p.decimalSums != 0 || p.dense != nil || len(groups) > maxLeafGroups {
@@ -94,7 +119,6 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 
 	// The first set bit fixes insertion order. NULL keys form a separate
 	// group even when their placeholder bytes match a real key.
-	r := &l.regions[p.key]
 	remaining := survivors
 	var missing [4]uint64
 	for j := 0; j < rows; j += 64 {
@@ -114,17 +138,22 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 		row := first + 64*at + bits.LeadingZeros64(remaining[at])
 		null := l.isNull(p.key, row)
 		if !null {
-			x := l.fixedU64(r, row)
-			key, err := forValue(&p.types[p.key], r.width, x)
-			if err != nil {
-				return false
+			if p.floatKeys != nil {
+				g.key = r.floatKey(row)
+				matchWide(p.floatKeys[:rows], wordTest{start: p.floatKeys[row-first]}, &g.match)
+			} else {
+				x := l.fixedU64(r, row)
+				key, err := forValue(&p.types[p.key], r.width, x)
+				if err != nil {
+					return false
+				}
+				g.key = key
+				r.matchInteger(first, rows, wordTest{start: x + uint64(r.bias32())}, &g.match)
 			}
-			g.key = key
 			var ok bool
-			if g.index, ok = index[key.num]; !ok {
+			if g.index, ok = index[laneGroupKey(g.key)]; !ok {
 				g.index = -1
 			}
-			r.matchInteger(first, rows, wordTest{start: x + uint64(r.bias32())}, &g.match)
 		}
 		for j := range remaining {
 			word := missing[j]

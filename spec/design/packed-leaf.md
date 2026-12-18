@@ -377,7 +377,7 @@ expanded row vectors.
   internal, like A1 — results/cost/byte-neutral, no `format_version` bump). Go first; then the **vectorized
   aggregate executor** itself was ported to Rust (`exec_vectorized_agg` / `agg_columnar`) and TS
   (`execVectorizedAgg` / `aggColumnar`) so the AGGREGATE gather rides it there too — the executor is a
-  single-base-table SUM/COUNT/MIN/MAX/AVG (whole-table or single-integer-key GROUP BY) that folds
+  single-base-table SUM/COUNT/MIN/MAX/AVG (whole-table or single-key GROUP BY as in [memory.md](memory.md) §5.4) that folds
   int64-bucketed on the row path (in-memory) or columnar on the file-backed path, reusing each core's
   scalar `Acc`/fold/finalize so the fold is byte-identical (the scalar grouped path already folds through
   the same accumulator). Conformance (in-memory) exercises the row path byte-identically; the file-backed
@@ -672,7 +672,7 @@ expanded row vectors.
 The columnar read-path work is now **complete across all three cores** (2026-07): A1 (touched-column scan
 wiring), the A2 projection feed + aggregate gather, and A3 filter vectorization for both projections and
 aggregates — including the **vectorized aggregate executor** (single-base-table SUM/COUNT/MIN/MAX/AVG,
-whole-table or single-integer-key GROUP BY) that the aggregate gather rides — have all landed in Rust, Go,
+whole-table or single-key GROUP BY as in [memory.md](memory.md) §5.4) that the aggregate gather rides — have all landed in Rust, Go,
 and TS. Deferred follow-ons (none foreclosed): **Nested-value structural memo** (skip re-parsing a single `jsonb`/array/composite value's
 *interior* on repeated access — the narrow residual of §6, not the column-location memo PAX already
 provides); **in-memory databases adopting

@@ -10,12 +10,9 @@ package jed
 //   - Stage 1 — WHOLE-TABLE integer/float aggregate (no GROUP BY): folds a decoded column in a tight
 //     loop (foldAggBatch) instead of building one transient Value per row + dispatching through the
 //     group map.
-//   - Stage 2 — SINGLE INTEGER-KEY GROUP BY: buckets survivors by the raw int64 key into a
-//     map[int64]int (a non-NULL integer's value-canonical distinctRowKey is a bijection on its
-//     int64, so an int64 map yields the SAME buckets as the scalar map[string]int keyed on
-//     distinctRowKey — and NULLs bucket together via a sentinel group), then folds each group's
-//     accumulators through the shared acc.fold (byte-identical acc state, hence finalize).
-//     Float SUM/AVG kernels round out the numeric folds (MIN/MAX were already type-agnostic).
+//   - Stage 2 — SINGLE-KEY GROUP BY: bucket by an integer lane value or a canonical
+//     float word, with a separate NULL group. Each group retains its first surviving
+//     key and folds through the shared accumulators.
 //   - A2 — FOLD DURING THE WALK (packed-leaf.md §11 Track A2): a file-backed aggregate (either stage
 //     above) folds each scanned row's touched columns — read on demand via colAt straight off the
 //     Packed leaves — into its accumulator during ONE tree walk (aggColumnar → pMap.foldScan), NEVER
@@ -102,11 +99,8 @@ func extractIntColumn(rows []storedRow, idx int) colBatch {
 // vectorizedAggEligible reports whether plan is a shape execVectorizedAgg specializes: a
 // single-base-table SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window (a HAVING and an ORDER
 // BY are allowed), over a full or primary-key-bounded scan, that is EITHER whole-table (no GROUP BY)
-// OR grouped by a single integer key — a bare column or one expression (memory.md §5.4). Mostly
-// pure plan inspection — it charges nothing, so a bail is free and the general path runs with
-// identical results + cost; the single-key case additionally reads the group-key column's static
-// type from the table store (a one-time lookup, not per row) to confirm it is a scalar integer (so
-// the int64-keyed bucket is a bijection of distinctRowKey).
+// OR grouped by one integer-class key or bare float column (memory.md §5.4).
+// This plan and column type check charges nothing.
 func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 	if !plan.isAgg {
 		return false
@@ -137,10 +131,7 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 			return false
 		}
 	case 1:
-		// Single-key GROUP BY (Stage 2): the sole master grouping column is this key, its synthetic
-		// slot is 0, and the key is a bare column of an integer layout class (an integer, date, time
-		// or timestamp — so the int64 bucket key is a bijection of the scalar path's distinctRowKey —
-		// see file header).
+		// The sole master grouping column occupies synthetic slot zero.
 		if len(plan.groupKeys) != 1 || plan.groupKeys[0] != gset.keyCols[0] {
 			return false
 		}
@@ -168,7 +159,7 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 			return false
 		}
 		ct := store.colTypes[ord]
-		if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !ct.Scalar.classInteger() {
+		if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !(ct.Scalar.classInteger() || leafFloatType(&ct)) {
 			return false
 		}
 	default:
@@ -352,7 +343,7 @@ func (db *engine) execVectorizedAgg(plan *selectPlan, outer []storedRow, params 
 		}
 		srows = []storedRow{srow}
 	} else {
-		srows, err = db.groupByIntKey(plan, gset, survivors, env, meter)
+		srows, err = db.groupByLaneKey(plan, gset, survivors, env, meter)
 		if err != nil {
 			return emitter{}, err
 		}
@@ -667,7 +658,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			if g.key.kind == ValNull {
 				nullGI = gi
 			} else {
-				groupIdx[g.key.num] = gi
+				groupIdx[laneGroupKey(g.key)] = gi
 			}
 			g.accs = newAccsForSpecs(plan.aggSpecs, zone)
 		}
@@ -900,7 +891,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				foldLive += meter.Accrued - foldStart
 				return nil
 			}
-			// A NULL integer key buckets into one sentinel group (the value-canonical key groups all
+			// A NULL key buckets into one sentinel group (the value-canonical key groups all
 			// NULLs together — matching the scalar path). An expression key is evaluated before the
 			// operands (memory.md §5.4).
 			var kv Value
@@ -920,7 +911,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			if spilled != nil {
 				// Handed over: the per-row step blockingAggregate runs — load the group's state, fold
-				// each aggregate, store it back. An integer key charges no hash work.
+				// each aggregate, store it back. These fixed-width keys charge no hash work.
 				state, e := spilled.state(kv, plan.aggSpecs, zone)
 				if e != nil {
 					return e
@@ -939,7 +930,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			gi, found := nullGI, nullGI >= 0
 			if kv.kind != ValNull {
-				gi, found = groupIdx[kv.num]
+				gi, found = groupIdx[laneGroupKey(kv)]
 			}
 			if !found {
 				if bounded {
@@ -1334,15 +1325,9 @@ func finalizeGroup(keys []Value, accs []*acc) (storedRow, error) {
 	return srow, nil
 }
 
-// groupByIntKey buckets the survivor rows by their single integer group-key column and folds each
-// aggregate per group, returning the finalized synthetic rows [key, agg results…] in
-// scan-order-of-first-appearance. The bucket is a map[int64]int over the raw key (a bijection of the
-// scalar distinctRowKey for a fixed-width integer column) plus one sentinel group for NULL keys
-// (distinctRowKey groups all NULLs together). The fold reuses acc.fold (byte-identical acc state);
-// aggregate_accumulate is charged once per (survivor × spec) in bulk — the identical total to the
-// scalar loop, which charges it unconditionally per row for every non-FILTER spec. The bucketing
-// itself is unmetered (cost.md §3), so the int64 map is a free internal choice.
-func (db *engine) groupByIntKey(plan *selectPlan, gset *groupSetPlan, survivors []storedRow, env *evalEnv, meter *costMeter) ([]storedRow, error) {
+// groupByLaneKey buckets survivors by the same key as the packed scan.
+// Groups finalize in first-appearance order. NULL has its own group.
+func (db *engine) groupByLaneKey(plan *selectPlan, gset *groupSetPlan, survivors []storedRow, env *evalEnv, meter *costMeter) ([]storedRow, error) {
 	keyIdx := gset.keyCols[0]
 	type vgroup struct {
 		key  Value
@@ -1387,14 +1372,15 @@ func (db *engine) groupByIntKey(plan *selectPlan, gset *groupSetPlan, survivors 
 			gi = nullGI
 		} else {
 			var ok bool
-			if gi, ok = index[kv.num]; !ok {
+			k := laneGroupKey(kv)
+			if gi, ok = index[k]; !ok {
 				if charge.active() {
 					if err := charge.reserve(meter, memEntryBytes([]Value{kv})); err != nil {
 						return nil, err
 					}
 				}
 				gi = len(groups)
-				index[kv.num] = gi
+				index[k] = gi
 				groups = append(groups, vgroup{key: kv, accs: newAccsForSpecs(plan.aggSpecs, db.session.timeZone)})
 			}
 		}
@@ -1782,7 +1768,7 @@ func freshGroupState(specs []aggSpec, ordinal int64, zone zoneRef) storedRow {
 	return state
 }
 
-// laneGroupBaseBytes is what one group with an integer (or NULL) key holds in a resident state map
+// laneGroupBaseBytes is what one group with a fixed-width (or NULL) key holds in a resident state map
 // before any fold (memory.md §6.6): ENTRY + key + state.
 func laneGroupBaseBytes(specs []aggSpec, zone zoneRef) int64 {
 	return memMapEntryBytes([]Value{NullValue()}, freshGroupState(specs, 0, zone))

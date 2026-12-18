@@ -1282,7 +1282,7 @@ import {
   SessionState,
   foldAggWholeSteps,
   frameBackwardSafe,
-  groupByIntKeySteps,
+  groupByLaneKeySteps,
   isAttachmentScope,
   operandCol,
   pullStreamingScanEligible,
@@ -33493,12 +33493,7 @@ export class Engine {
   // vectorizedAggEligible reports whether plan is a shape execVectorizedAgg specializes: a single-base-
   // table SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window (a HAVING and an ORDER BY are
   // allowed), over a full or primary-key-bounded scan, that is EITHER whole-table (no GROUP BY) OR
-  // grouped by a single key of an integer layout class — a bare column or one expression (memory.md
-  // §5.4). Mostly pure plan inspection — it charges nothing, so a bail is free and the general path
-  // runs with identical results + cost; the single-key case additionally reads the group-key column's
-  // static type from the table store (a one-time lookup, not per row) to confirm it is a scalar of an
-  // integer class — an integer, date, time or timestamp (so the int64-keyed bucket is a bijection of
-  // the value-canonical group key — groupByIntKey).
+  // grouped by one integer-class key or bare float column (memory.md §5.4).
   private vectorizedAggEligible(plan: SelectPlan): boolean {
     if (!plan.isAgg) return false;
     // One base table, no join.
@@ -33529,8 +33524,7 @@ export class Engine {
       // Whole-table aggregation: the () grand-total group, no master grouping columns.
       if (plan.groupKeys.length !== 0) return false;
     } else if (gset.keyCols.length === 1) {
-      // Single-key GROUP BY: the sole master grouping column is this key, its synthetic slot is 0, and
-      // the key is a bare column of an integer layout class (an integer, date, time or timestamp).
+      // The sole master grouping column occupies synthetic slot zero.
       if (plan.groupKeys.length !== 1 || plan.groupKeys[0] !== gset.keyCols[0]) return false;
       if (gset.slotSrc.length !== 1 || gset.slotSrc[0] !== 0) return false;
       const store = this.lkpStoreScoped(rel.db, rel.tableName);
@@ -33543,7 +33537,7 @@ export class Engine {
         if (!integerLaneResult(plan.groupExprTypes[0]!) || !discardSafe(plan.groupExprs[0]!)) {
           return false;
         }
-      } else if (!store.columnIsIntClass(ord)) {
+      } else if (!store.columnIsGroupKey(ord)) {
         return false;
       }
     } else {
@@ -33638,7 +33632,7 @@ export class Engine {
                 meter,
               ),
             ]
-          : yield* groupByIntKeySteps(
+          : yield* groupByLaneKeySteps(
               plan.aggSpecs,
               gset.keyCols[0]!,
               plan.groupExprs.length === 1 ? plan.groupExprs[0]! : null,
@@ -33762,6 +33756,7 @@ export class Engine {
     // A host key column of an integer class rides the lane as its lane value (host-types.md §3): a
     // key read as a number is re-wrapped as a value of the type.
     const keyType = grouped && keyExpr === null ? store.columnTypes()[keyCol] : undefined;
+    const floatKey = keyType?.kind === "scalar" && isFloat(keyType.scalar);
     const keyHost = keyType !== undefined && keyType.kind === "scalar" ? keyType.host : undefined;
     const keyValue = (x: bigint): Value =>
       keyHost === undefined ? intValue(x) : intEntryValue(keyHost, x);
@@ -33775,7 +33770,7 @@ export class Engine {
     const fresh = (): Acc[] => plan.aggSpecs.map((s) => newAccFromSpec(s, zone));
     const whole: Acc[] = grouped ? [] : fresh();
     let groups: { key: Value; accs: Acc[] }[] = [];
-    let index = new Map<bigint, number>();
+    let index = new Map<bigint | number, number>();
     let indexN = new Map<number, number>();
     let nullGi = -1;
     // On a spill-capable host a grouped fold is bounded (memory.md §6.6.1): the group table is measured
@@ -33969,12 +33964,12 @@ export class Engine {
               if (settle && meter.accrued !== foldStart) foldLive += meter.accrued - foldStart;
               continue;
             }
-            // A NULL integer key buckets into one sentinel group (matching the scalar/lane path). An
+            // A NULL key buckets into one sentinel group (matching the scalar/lane path). An
             // expression key is evaluated before the operands (memory.md §5.4).
             // An integer key is looked up as a number (kn) whenever it is a safe integer, however it
             // was read — in place from a packed leaf (its Value built only for a new group or the
             // spill structures) or as a Value; kn is NaN for a NULL or a larger key, which the
-            // bigint index (or the NULL group) holds. Each key thus lives in exactly one index.
+            // general index (or the NULL group) holds. Float keys always use the general index.
             let kn = Number.NaN;
             let kv: Value | null = null;
             if (keyExpr !== null) {
@@ -33984,6 +33979,9 @@ export class Engine {
               }
               const r = evalExprMaybeSteps(keyExpr, scratch.vals, env, meter);
               kv = isPendingEval(r) ? yield* r : r;
+            } else if (floatKey) {
+              // The integer slot reader uses NaN and infinity as sentinels.
+              kv = colAt(n, i, keyCol);
             } else {
               kn = colNumSlot(n, i, keyCol);
               if (Number.isNaN(kn)) kv = colAt(n, i, keyCol);
@@ -34002,9 +34000,9 @@ export class Engine {
               kn = Number(kv.int);
             if (spilled !== null && kv === null) kv = keyValue(BigInt(kn));
             if (spilled !== null) {
-              const key: Value = laneIntKey(kv!) === null ? nullValue() : kv!;
+              const key: Value = laneGroupKey(kv!) === null ? nullValue() : kv!;
               // Handed over: the per-row step the bounded-spill aggregate runs — load the group's
-              // state, fold each aggregate, store it back. An integer key charges no hash work.
+              // state, fold each aggregate, store it back. Fixed-width keys charge no hash work.
               const k = distinctRowKey([key]);
               const previous = spilled.states.get(k);
               const accs =
@@ -34050,10 +34048,11 @@ export class Engine {
               continue;
             }
             let gi: number;
-            let key: Value | null = kv === null ? null : laneIntKey(kv) === null ? nullValue() : kv;
+            let key: Value | null =
+              kv === null ? null : laneGroupKey(kv) === null ? nullValue() : kv;
             if (!Number.isNaN(kn)) gi = indexN.get(kn) ?? -1;
             else {
-              const ki = laneIntKey(key!);
+              const ki = laneGroupKey(key!);
               gi = ki === null ? nullGi : (index.get(ki) ?? -1);
             }
             if (gi < 0) {
@@ -34067,7 +34066,7 @@ export class Engine {
               gi = groups.length;
               // A safe integer key is always read as a number, a larger one always as a Value, so
               // each key lives in exactly one of the two indexes.
-              const ki = Number.isNaN(kn) ? laneIntKey(key) : null;
+              const ki = Number.isNaN(kn) ? laneGroupKey(key) : null;
               if (!Number.isNaN(kn)) indexN.set(kn, gi);
               else if (ki !== null) index.set(ki, gi);
               else nullGi = gi;
@@ -34145,7 +34144,7 @@ export class Engine {
               charge.releaseAll();
               spilled = this.laneGroupHandover(groups, resources);
               groups = [];
-              index = new Map<bigint, number>();
+              index = new Map<bigint | number, number>();
               indexN = new Map<number, number>();
               nullGi = -1;
             }
@@ -60539,11 +60538,10 @@ function hostLiteralSlots(
   }
 }
 
-// laneIntKey is an integer GROUP BY lane key's lane value: the integer an integer layout class's body
-// is — an integer's, a date's day count, a time's or a timestamp's microseconds (layout-classes.md
-// §3), or an integer-class host value's (host-types.md §3); null for a NULL key. One key column or
-// expression has one type, so the integer is a bijection of the value-canonical group key.
-export function laneIntKey(v: Value): bigint | null {
+// One key type per grouping lane. Map uses SameValueZero for numbers,
+// so both zeros share a bucket, as do all NaNs. Keep the first Value for output.
+export function laneGroupKey(v: Value): bigint | number | null {
+  if (v.kind === "f32" || v.kind === "f64") return v.value;
   switch (v.kind) {
     case "int":
       return v.int;

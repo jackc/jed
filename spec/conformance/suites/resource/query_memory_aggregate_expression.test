@@ -2,7 +2,7 @@
 # A lane attempt keeps its reservations only on success; failure restores the
 # eager path's error precedence (memory.md §5.4, cost.md §6.1).
 # skip: disk — this pins the in-memory group table account
-# requires: query.select, ddl.create_table, dml.insert, dml.insert_multi_row, query.aggregates, query.group_by, types.f64, types.f32, query.subquery_scalar, query.subquery_in, cast.operator, cast.explicit, expr.arithmetic, expr.case, error.overflow_trap, resource.query_memory
+# requires: query.select, ddl.create_table, dml.insert, dml.insert_multi_row, query.aggregates, query.group_by, types.f64, types.f32, cast.string_literal, query.subquery_scalar, query.subquery_in, cast.operator, cast.explicit, expr.arithmetic, expr.case, error.overflow_trap, resource.query_memory
 
 statement ok
 CREATE TABLE lane_expr (id i32 PRIMARY KEY, g i32)
@@ -84,3 +84,33 @@ SELECT g, sum(id::f64) FROM lane_expr WHERE id::f64 NOT IN (SELECT 0::f32) GROUP
 12
 1
 9
+
+# Bare float columns take the same lane. Signed zeros share one entry and
+# all NaNs another. A computed float key still needs the eager input buffer.
+statement ok
+CREATE TABLE float_groups (id i32 PRIMARY KEY, x f32, y f64)
+
+statement ok
+INSERT INTO float_groups VALUES (1,0,0),(2,'-0','NaN'),(3,'NaN','-0'),(4,'NaN','NaN'),(5,0,0),(6,'NaN','NaN')
+
+# max_query_memory_bytes: 192
+query I rowsort
+SELECT count(*) FROM float_groups GROUP BY x
+----
+3
+3
+
+# max_query_memory_bytes: 191
+statement error 54P05
+SELECT count(*) FROM float_groups GROUP BY y
+
+# max_query_memory_bytes: 192
+query I rowsort
+SELECT count(*) FROM float_groups GROUP BY y
+----
+3
+3
+
+# max_query_memory_bytes: 192
+statement error 54P05
+SELECT count(*) FROM float_groups GROUP BY x + 0.0::f32

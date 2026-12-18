@@ -78,30 +78,23 @@ pub(crate) fn fold_agg_whole(
     out
 }
 
-/// The integer GROUP BY lane's bucket key of a group-key value (memory.md §5.4): the integer a value
-/// of an integer layout class carries — an integer, date, time or timestamp (layout-classes.md §3),
-/// or an integer-class host value's lane value (host-types.md §8). `None` for NULL. Within one key
-/// column's type this is a bijection of the value-canonical group key.
+/// One key type per grouping lane. Canonical bits fold signed zeros and NaNs
+/// for lookup. The group itself holds the first surviving value (memory.md §5.4).
 #[inline]
-pub(crate) fn int_lane_key(v: &Value) -> Option<i64> {
+pub(crate) fn group_lane_key(v: &Value) -> Option<i64> {
     match v {
         Value::Int(k) | Value::Time(k) | Value::Timestamp(k) | Value::Timestamptz(k) => Some(*k),
         Value::Date(d) => Some(i64::from(*d)),
+        Value::Float32(f) => Some(i64::from(crate::value::canon_f32_bits(*f))),
+        Value::Float64(f) => Some(crate::value::canon_f64_bits(*f) as i64),
         Value::Host(h) => h.as_int(),
         _ => None,
     }
 }
 
-/// Bucket `nsurv` survivors from `src` by their single integer-class group-key column (an integer,
-/// date, time or timestamp — layout-classes.md §3) and fold each aggregate
-/// per group, returning the finalized synthetic rows `[key, agg_0, …]` in scan-order-of-first-
-/// appearance. The bucket is a `HashMap<i64, usize>` over the raw key (a bijection of the scalar path's
-/// value-canonical group key for a column of an integer layout class) plus one sentinel group for NULL keys
-/// (the value-canonical key groups all NULLs together). The fold reuses [`Acc::fold`] (byte-identical
-/// acc state); `aggregate_accumulate` is charged once per (survivor × spec) in bulk — the identical
-/// total to the scalar loop. The bucketing itself is unmetered (cost.md §3), so the `i64` map is a free
-/// internal choice. The caller has verified the key lane (and each operand lane) is populated.
-pub(crate) fn group_by_int_key(
+/// Fold survivors into groups in first-appearance order with one NULL group.
+/// Charge each survivor and aggregate once, as in the scalar loop.
+pub(crate) fn group_by_lane_key(
     specs: &[AggSpec],
     key_col: usize,
     key_expr: Option<&RExpr>,
@@ -134,7 +127,7 @@ pub(crate) fn group_by_int_key(
         };
         // The bucket is the key's lane value; the group keeps the key value itself (an integer-class
         // host key outputs as its host value, host-types.md §8).
-        let lane = int_lane_key(kv);
+        let lane = group_lane_key(kv);
         let gi = match lane {
             Some(k) => match index.get(&k) {
                 Some(&g) => g,
@@ -154,7 +147,7 @@ pub(crate) fn group_by_int_key(
                     g
                 }
             },
-            // A NULL integer key (the only other case for an integer column) buckets into one sentinel
+            // A NULL key buckets into one sentinel
             // group, exactly as the scalar path groups all NULLs together.
             _ => match null_gi {
                 Some(g) => g,

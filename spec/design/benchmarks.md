@@ -23,7 +23,7 @@ is the permanent blocking-sort top-k lane: one million fixed
 rows, K=100, cross-engine checksum equality, and the scan-dominated timing/memory payoff. This document is the
 canonical record for the `bench/` subsystem.
 
-**Go packed integer folds.** `mise run bench:go-leaves` builds one Go 1.28
+**Go packed numeric folds.** `mise run bench:go-leaves` builds one Go 1.28
 executable and compares default SIMD dispatch with software emulation
 (`GODEBUG=simd=0`). On machines without supported hardware both runs use
 emulation. The earlier Go 1.27 measurements below compared a dedicated
@@ -38,7 +38,8 @@ scratch size except for the suffixes `plain`, `cross` and `all`. The
 and `counts`. The `full_scan_logic_` queries use them for `nullable`,
 `nested` and `empty`. All `full_scan_group_`, `full_scan_text_`,
 `full_scan_prefix_`, `full_scan_project_`, `full_scan_stream_`,
-`full_scan_sort_`, `full_scan_small_`, `full_scan_wide_` and `full_scan_float_` queries use
+`full_scan_sort_`, `full_scan_small_`, `full_scan_wide_`, `full_scan_float_` and
+`full_scan_fgroup_` queries use
 100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
@@ -784,6 +785,35 @@ in the original pairs.
 | `full_scan_prefix_unique` | 151 | 1,174 | 1,182 | 1,198 |
 | `full_scan_project_text` | 151 | 765 | 769 | 761 |
 | `full_scan_nullable_offset_filter` | 3,001 | 31.34 | 31.35 | 31.27 |
+
+**Go floating-point grouping keys (2026-12-17).** Compare `6de490247` with
+the single-key grouping lane for stored float32 and float64 keys.
+The `full_scan_fgroup_` queries group 100,000 rows by exact quarter steps
+and return the key as text for the checksum. All operands have stored
+slots. Times are median microseconds per query over five alternating
+pairs, excluding setup, on Go 1.28rc1, Linux amd64, Core Ultra 9 285K,
+CPU 0, `CGO_ENABLED=0`. All ten checksums matched in every pair.
+
+| Query | Workload | Before | After | Speedup |
+|---|---|---:|---:|---:|
+| `real_four` | Four real keys with integer aggregates | 32,022 | 884 | 36.2× |
+| `double_four` | Four double precision keys with filtered float aggregates | 37,639 | 2,438 | 15.4× |
+| `real_hash` | 97 selected real keys and NULL | 27,275 | 1,337 | 20.4× |
+| `double_hash` | 193 double precision keys and NULL, mixed measures | 58,608 | 2,242 | 26.1× |
+| `real_promote` | Four groups growing to 1,024 halfway through the scan | 28,828 | 2,083 | 13.8× |
+| `double_many` | 8,192 groups ordered by key | 40,369 | 12,320 | 3.3× |
+
+These timings include the switch to the columnar lane and the cost of
+ordering and returning each group. The integer-key controls
+`full_scan_float_four`, `full_scan_float_hash`, `full_scan_group_dense_filtered`
+and `full_scan_small_hash` moved +2.6%, +1.8%, +1.5% and −0.9%.
+
+With the same binary, `mise run bench:go-leaves` matched all 136 checksums.
+The six new cases ran 1.45× to 11.8× faster with hardware SIMD than with
+software emulation. Only `full_scan_prefix_like` ran more than 5% slower
+with hardware in that run. Seven longer runs per configuration with 30
+warmups and 301 iterations gave medians of 264 µs before, 266 µs after
+and 267 µs with emulation.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

@@ -3081,6 +3081,108 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_fgroup_real_four"
+description = "Four real keys with integer aggregates"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT a::text, count(*), sum(v), min(v), max(v) FROM readings GROUP BY a ORDER BY a"
+warmup = 3
+iterations = 11
+seed = 4650
+expect_rows_per_iter = 4
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, a real, b double precision, x real, y double precision, p real, q double precision, v integer)",
+  "INSERT INTO readings SELECT g, (g % 4)::real / 4, (g % 4)::double precision / 4, (CASE WHEN g % 13 = 0 THEN NULL ELSE g % 193 - 96 END)::real / 4, (CASE WHEN g % 11 = 0 THEN NULL ELSE g % 193 - 96 END)::double precision / 4, (CASE WHEN g <= 50000 THEN g % 4 ELSE g % 1024 END)::real / 4, (g % 8192)::double precision / 4, g % 101 - 50 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_fgroup_double_four"
+description = "Four double precision keys with filtered float aggregates"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT b::text, count(*), sum(x)::text, min(x)::text, max(x)::text FROM readings WHERE v >= 0 GROUP BY b ORDER BY b"
+warmup = 3
+iterations = 11
+seed = 4651
+expect_rows_per_iter = 4
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, a real, b double precision, x real, y double precision, p real, q double precision, v integer)",
+  "INSERT INTO readings SELECT g, (g % 4)::real / 4, (g % 4)::double precision / 4, (CASE WHEN g % 13 = 0 THEN NULL ELSE g % 193 - 96 END)::real / 4, (CASE WHEN g % 11 = 0 THEN NULL ELSE g % 193 - 96 END)::double precision / 4, (CASE WHEN g <= 50000 THEN g % 4 ELSE g % 1024 END)::real / 4, (g % 8192)::double precision / 4, g % 101 - 50 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_fgroup_real_hash"
+description = "Nullable real keys with a filter on the key"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT x::text, count(*), sum(v), min(v), max(v) FROM readings WHERE x >= 0.0 OR x IS NULL GROUP BY x ORDER BY x"
+warmup = 3
+iterations = 11
+seed = 4652
+expect_rows_per_iter = 98
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, a real, b double precision, x real, y double precision, p real, q double precision, v integer)",
+  "INSERT INTO readings SELECT g, (g % 4)::real / 4, (g % 4)::double precision / 4, (CASE WHEN g % 13 = 0 THEN NULL ELSE g % 193 - 96 END)::real / 4, (CASE WHEN g % 11 = 0 THEN NULL ELSE g % 193 - 96 END)::double precision / 4, (CASE WHEN g <= 50000 THEN g % 4 ELSE g % 1024 END)::real / 4, (g % 8192)::double precision / 4, g % 101 - 50 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_fgroup_double_hash"
+description = "Nullable double precision keys with mixed measures"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT y::text, count(*), sum(x)::text, min(v), max(v) FROM readings GROUP BY y ORDER BY y"
+warmup = 3
+iterations = 11
+seed = 4653
+expect_rows_per_iter = 194
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, a real, b double precision, x real, y double precision, p real, q double precision, v integer)",
+  "INSERT INTO readings SELECT g, (g % 4)::real / 4, (g % 4)::double precision / 4, (CASE WHEN g % 13 = 0 THEN NULL ELSE g % 193 - 96 END)::real / 4, (CASE WHEN g % 11 = 0 THEN NULL ELSE g % 193 - 96 END)::double precision / 4, (CASE WHEN g <= 50000 THEN g % 4 ELSE g % 1024 END)::real / 4, (g % 8192)::double precision / 4, g % 101 - 50 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_fgroup_real_promote"
+description = "Real keys that grow from four groups into a hash index"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT p::text, count(*), sum(v) FROM readings GROUP BY p ORDER BY p"
+warmup = 3
+iterations = 11
+seed = 4654
+expect_rows_per_iter = 1024
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, a real, b double precision, x real, y double precision, p real, q double precision, v integer)",
+  "INSERT INTO readings SELECT g, (g % 4)::real / 4, (g % 4)::double precision / 4, (CASE WHEN g % 13 = 0 THEN NULL ELSE g % 193 - 96 END)::real / 4, (CASE WHEN g % 11 = 0 THEN NULL ELSE g % 193 - 96 END)::double precision / 4, (CASE WHEN g <= 50000 THEN g % 4 ELSE g % 1024 END)::real / 4, (g % 8192)::double precision / 4, g % 101 - 50 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_fgroup_double_many"
+description = "Double precision keys with thousands of groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT q::text, count(*), sum(v) FROM readings GROUP BY q ORDER BY q"
+warmup = 3
+iterations = 11
+seed = 4655
+expect_rows_per_iter = 8192
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, a real, b double precision, x real, y double precision, p real, q double precision, v integer)",
+  "INSERT INTO readings SELECT g, (g % 4)::real / 4, (g % 4)::double precision / 4, (CASE WHEN g % 13 = 0 THEN NULL ELSE g % 193 - 96 END)::real / 4, (CASE WHEN g % 11 = 0 THEN NULL ELSE g % 193 - 96 END)::double precision / 4, (CASE WHEN g <= 50000 THEN g % 4 ELSE g % 1024 END)::real / 4, (g % 8192)::double precision / 4, g % 101 - 50 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_float_real"
 description = "Real comparison and extrema across both signs"
 dataset = "scratch"

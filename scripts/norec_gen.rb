@@ -241,6 +241,7 @@
 #   leaf_stream — streaming windows agree with a blocking sort over the same key.
 #   leaf_small — int16 key and value columns use the same relations as int64.
 #   leaf_float — stored floats vs computed values in comparisons, groups and top-k.
+#   leaf_float_group — bare float grouping keys vs keys computed by adding zero.
 #   leaf_wide — int64 comparisons, sums, grouping and top-k versus expression operands.
 #   leaf_sort — blocking sorts agree with expression keys across heap and spill windows.
 #   leaf_text — text and integer selections vs concatenation before comparison.
@@ -453,6 +454,7 @@ DISK_SCENARIOS = {
   "leaf_stream" => [{}],
   "leaf_small" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_float" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
+  "leaf_float_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_wide" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_sort" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }],
@@ -7107,6 +7109,42 @@ def gen_leaf_stream(seed)
   out.join("\n") + "\n"
 end
 
+# Quarter steps are exact in both formats. The computed key forces the
+# ordinary grouping path. Both forms must retain the same group members.
+def gen_leaf_float_group(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.aggregates query.group_by query.group_by_expr query.order_by query.order_by_expr
+           query.comparison_order types.i32 types.f32 types.f64 cast.operator expr.arithmetic]
+  out = header(seed, req, "grouping by stored and computed floats")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, x f32, y f64, v i32)")
+  domain = [7, 79, 769].fetch((seed - 1) % 3)
+  rows = Array.new(1800) do |i|
+    keys = Array.new(2) do
+      n = i < 550 ? 5 : domain
+      rng.rand(13).zero? ? nil : (rng.rand(n) - n / 2) * 0.25
+    end
+    [i, *keys, rng.rand(-40..40)]
+  end
+  str = ->(v) { v.nil? ? "NULL" : v.to_s }
+  rows.each_slice(300) do |chunk|
+    tuples = chunk.map { |row| "(#{row.map(&str).join(', ')})" }
+    stmt(out, "INSERT INTO t VALUES #{tuples.join(', ')}")
+  end
+  [%w[x f32 y], %w[y f64 x]].each_with_index do |(k, type, measure), i|
+    groups = rows.select { |r| r[3] >= -20 }.group_by { |r| r[i + 1] }
+    expected = groups.sort_by { |key, _| key || Float::INFINITY }.flat_map do |key, rs|
+      vs = rs.map { |r| r[2 - i] }.compact
+      [key, rs.length, rs.sum(&:last), vs.length, vs.empty? ? nil : vs.sum, *vs.minmax].map(&str)
+    end
+    [k, "#{k} + 0.0::#{type}"].each do |key|
+      agg = "count(*), sum(v), count(#{measure}), sum(#{measure}), min(#{measure}), max(#{measure})"
+      q(out, "RIIIRRR", "SELECT #{key}, #{agg} FROM t WHERE v >= -20 GROUP BY #{key} ORDER BY #{key}", expected)
+    end
+  end
+  out.join("\n") + "\n"
+end
+
 # Keep every partial sum exactly representable at both widths. Adding
 # zero removes the bare-column shape without changing any input.
 def gen_leaf_float(seed)
@@ -8841,6 +8879,7 @@ SCENARIOS = {
   "leaf_stream" => method(:gen_leaf_stream),
   "leaf_small" => method(:gen_leaf_small),
   "leaf_float" => method(:gen_leaf_float),
+  "leaf_float_group" => method(:gen_leaf_float_group),
   "leaf_wide" => method(:gen_leaf_wide),
   "leaf_sort" => method(:gen_leaf_sort),
   "constant_folding" => method(:gen_constant_folding),

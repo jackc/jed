@@ -459,7 +459,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     preserves exact decimal prefixes and work charges. Float32 and float64
     comparisons and extrema share the 64-bit ordering kernels. Float SUM
     and AVG consume the selection in scan order. A low-cardinality
-    integer GROUP BY key partitions the selection into group bitmaps. Larger dense
+    integer or float GROUP BY key partitions the selection into group bitmaps.
+    Float keys share the comparison order words and preserve the first
+    selected representative across lookup changes and spill. Larger dense
     key sets share a direct index across value columns. Sparse keys and
     larger domains use SIMD hash bucket comparisons (§7.6). Go 1.28
     handles hardware selection and emulation.

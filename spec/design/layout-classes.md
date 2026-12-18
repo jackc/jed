@@ -426,10 +426,17 @@ and NaNs for comparisons only. This lets WHERE, top-k cutoffs and extrema
 share the 64-bit integer comparisons without rounding a wider constant.
 Extrema retain the first selected value on ties, including its zero sign.
 SUM and AVG consume selected values in scan order with the existing
-per-add rounding and special-value rules (§7). Integer-key groups keep
-those running totals through promotion to direct or hash lookup. The
-group-key eligibility and memory accounting in [memory.md](memory.md)
-§5.4 stay unchanged.
+per-add rounding and special-value rules (§7). Groups keep those running
+totals through promotion to direct or hash lookup.
+
+**Go float grouping.** For a bare float key admitted by [memory.md](memory.md)
+§5.4, form the same float64 order words once per selected batch. Use them
+for group bitmaps, direct slots and SIMD hash probes. Rebuild indexes
+from the same canonical words when groups move between representations.
+Read the original slot at each group's first selected row for output.
+An unselected zero or NULL placeholder cannot determine the sign of a
+group's key. This uses the same group ordinals, accumulators and bounded
+handover as integer grouping.
 
 **Go integer slot widths.** Use the same selection, projection, sort
 and group machinery for class-ordered int16, int32 and int64 columns in any
@@ -548,7 +555,7 @@ the matching interval by binary search, or the excluded interval for
 them as usual, even when the scan bound already restricts the key.
 Later key members need not be sorted across the leaf.
 
-**Go grouping on a low-cardinality integer key.** For one bare integer
+**Go grouping on a low-cardinality key.** For one bare integer or float
 key with class equality and eligible numeric accumulators, partition
 the WHERE survivors of each batch into disjoint bitmaps. Take the first
 remaining row as the next key and compare the packed key slots for
@@ -556,20 +563,20 @@ equality. Keep NULL keys in one group independently of the value columns'
 NULLs. Each group shares its selection across COUNT, SUM, MIN, MAX and float AVG.
 Merge into the ordinary group table in order of first appearance.
 
-**Go grouping on dense integer keys.** When a scan exceeds 16 group
+**Go grouping on dense keys.** When a scan exceeds 16 group
 bitmaps, a direct index maps each selected key to its group ordinal.
 Use the low 12 bits of the restored key and verify the full key on
-every hit. Any interval of 4,096 consecutive keys fits, including one
-across zero. NULL has its own slot. Unpack each batch with SIMD and
+every hit. Any interval of 4,096 consecutive integer keys fits, including
+one across zero. NULL has its own slot. Unpack each batch with SIMD and
 assign ordinals in row order. Update each selected slot individually
 so repeated ordinals within a vector accumulate every contribution.
 Each value column reuses the ordinals and excludes its own NULLs.
 
-**Go hash grouping on integer keys.** When two distinct keys map to
+**Go hash grouping.** When two distinct keys map to
 the same direct slot, build a hash index in ordinal order from both
 committed groups and provisional keys in the current batch. Retain
-the selection and all assigned ordinals. Compare a bucket of full
-keys at the column's width with SIMD. Check occupancy independently
+the selection and all assigned ordinals. Use SIMD to compare a bucket of
+full keys at the stored integer width or the normalized float width. Check occupancy independently
 so every key word is usable. A full bucket sends additional keys to an
 overflow map.
 Keep NULL separate. Grow the bucket array only between batches, up to
@@ -577,9 +584,9 @@ Keep NULL separate. Grow the bucket array only between batches, up to
 Index layout, vector width and map iteration order have no effect on
 group order, memory charges or the point of spill.
 
-New integer-only groups with fixed-size state use compact counts, sums
-and extrema in place of ordinary
-hash entries and accumulators, with the same memory charges. Merge
+For either key type, new groups with fixed-size integer reductions
+use compact counts, sums and extrema in place of ordinary hash entries
+and accumulators, with the same memory charges. Merge
 these contributions with any earlier group state at finalization or
 before returning to the record callback, which can spill. Groups with
 float reductions retain live accumulators so promotion preserves

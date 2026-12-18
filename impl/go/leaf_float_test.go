@@ -155,3 +155,109 @@ func TestLeafFloatBudgets(t *testing.T) {
 		laneSweepMaxCost(t, s, q, 1673)
 	}
 }
+
+// Start with masks, then promote while the batch contains provisional
+// groups. Rebuild the hash index and look up earlier keys again.
+func TestLeafFloatGroupOrdinals(t *testing.T) {
+	for _, ty := range []scalarType{scalarFloat32, scalarFloat64} {
+		width := ty.classBodyWidth()
+		neg := math.Copysign(0, -1)
+		altNaN := math.Float64frombits(0xfff8000020000000)
+		p := groupFold{types: []colType{{Scalar: ty}}, specs: []aggSpec{{plan: planCountStar}}, leafFilter: leafFilter{predicate: -1}}
+		if !leafGroupKey(&p.types[0]) {
+			t.Fatal("float key declined")
+		}
+		m := newMeter()
+		var groups []laneGroup
+		index := map[int64]int{}
+		r := floatRegion(width, []float64{0, neg, 0, 0, math.NaN(), altNaN, math.Inf(1), math.Inf(-1)})
+		r.bitmap[0] = 0x10
+		l := &paxLeaf{n: 8, regions: []paxRegion{r}}
+		if !p.eligible(l) || !p.prepare(l, 1, 8, nil, index, -1, m) || p.n != 5 || p.dense != nil {
+			t.Fatal("missing group masks")
+		}
+		for i := range p.n {
+			g := &p.masks[i]
+			if g.count != []int{2, 1, 2, 1, 1}[i] {
+				t.Fatalf("mask %d count %d", i, g.count)
+			}
+			g.index = i
+			groups = append(groups, laneGroup{key: g.key, accs: newAccsForSpecs(p.specs, zoneRef{})})
+			if !g.key.IsNull() {
+				index[laneGroupKey(g.key)] = i
+			}
+		}
+		if !math.Signbit(groups[0].key.asF64()) || !groups[1].key.IsNull() || !math.IsNaN(groups[2].key.asF64()) {
+			t.Fatal("wrong first group representatives")
+		}
+		if err := p.accumulate(l, 1, 8, groups, m); err != nil {
+			t.Fatal(err)
+		}
+		for batch := 0; batch < 4; batch++ {
+			values := []float64{99, 0, 0, altNaN, math.Inf(1), math.Inf(-1)}
+			for i := range 240 {
+				values = append(values, float64(240*batch+i+1)/4)
+			}
+			values = append(values, neg, math.NaN(), values[6])
+			r = floatRegion(width, values)
+			r.bitmap[0] = 0x20
+			l = &paxLeaf{n: len(values), regions: []paxRegion{r}}
+			if !p.prepare(l, 1, l.n, groups, index, 1, m) || p.dense == nil || p.dense.hash == nil || p.added != 240 {
+				t.Fatalf("batch %d: expected 240 new groups", batch)
+			}
+			for i, want := range []int{0, 1, 2, 3, 4} {
+				if p.dense.ids[i] != want {
+					t.Fatalf("wrong ordinal %d after promotion", i)
+				}
+			}
+			if p.dense.ids[245] != 0 || p.dense.ids[246] != 2 || p.dense.ids[247] != len(groups) {
+				t.Fatal("repeated key acquired a second ordinal")
+			}
+			for _, key := range p.dense.pending[:p.added] {
+				groups = append(groups, laneGroup{key: key})
+			}
+			if err := p.accumulate(l, 1, l.n, groups, m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := p.materializeDense(groups, func(i int) { groups[i].accs = newAccsForSpecs(p.specs, zoneRef{}) }, m); err != nil {
+			t.Fatal(err)
+		}
+		for i, want := range []int64{10, 5, 10, 5, 5, 2, 1} {
+			if got := groups[i].accs[0].count; got != want {
+				t.Fatalf("group %d count %d, want %d", i, got, want)
+			}
+		}
+	}
+}
+
+func TestLeafFloatGroupBudgets(t *testing.T) {
+	t.Parallel()
+	s := laneSession(t, "float-groups.jed", []string{
+		"CREATE TABLE r (id i32 PRIMARY KEY, x f32, y f64, n i32, b i64)",
+		"INSERT INTO r SELECT g, (CASE WHEN g%17=0 THEN NULL WHEN g<=500 THEN g%3 ELSE g%137 END)::f32, (CASE WHEN g%13=0 THEN NULL WHEN g<=500 THEN g%4 ELSE g%193 END)::f64, g%101-50, g::i64*10000000000 FROM generate_series(1,1607) AS g",
+		"UPDATE r SET x = '-0', y = '-0' WHERE id = 2",
+		"UPDATE r SET x = 'NaN', y = 'Infinity' WHERE id = 256 OR id = 1400",
+		"UPDATE r SET x = '-Infinity', y = 'NaN' WHERE id = 257 OR id = 1401",
+	})
+	for _, q := range []string{
+		"SELECT x,count(*),count(y),sum(n),min(n),max(n) FROM r GROUP BY x ORDER BY x",
+		"SELECT y,count(*),sum(x),avg(x),min(x),max(x) FROM r WHERE n >= -25 GROUP BY y ORDER BY y",
+		"SELECT x,count(*),sum(b),min(x),max(y) FROM r WHERE x IS NULL OR x > 0.1 GROUP BY x ORDER BY x",
+		"SELECT y,count(*),sum(n) FROM r WHERE x >= 0.0 GROUP BY y HAVING count(*) > 1 ORDER BY y DESC LIMIT 7",
+	} {
+		for _, budget := range []int{1, 16384, defaultWorkMem} {
+			s.setWorkMemRaw(budget)
+			laneCheck(t, s, q)
+		}
+		laneCheckUnderBudgets(t, s, q)
+		laneSweepMaxCost(t, s, q, 1735)
+	}
+	for _, budget := range []int{1, 16384, defaultWorkMem} {
+		s.setWorkMemRaw(budget)
+		out, err := queryOutcome(s, "SELECT x,count(*) FROM r WHERE x = 0.0 GROUP BY x", nil)
+		if err != nil || len(out.Rows) != 1 || !math.Signbit(out.Rows[0][0].asF64()) {
+			t.Fatalf("lost first zero sign at work_mem=%d: %v", budget, err)
+		}
+	}
+}

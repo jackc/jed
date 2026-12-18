@@ -51,12 +51,12 @@ func newGroupHash(groups []laneGroup, pending []Value, width int) *groupHash {
 	for i := range groups {
 		key := groups[i].key
 		if !key.IsNull() {
-			h.intern(integerWord(key.num, width), i)
+			h.intern(packedGroupWord(key, width), i)
 		}
 	}
 	for i, key := range pending {
 		if !key.IsNull() {
-			h.intern(integerWord(key.num, width), len(groups)+i)
+			h.intern(packedGroupWord(key, width), len(groups)+i)
 		}
 	}
 	return h

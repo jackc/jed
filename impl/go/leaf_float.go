@@ -66,11 +66,23 @@ func floatOrderWords(values []float64, out *[256]uint64) {
 }
 
 func (r *paxRegion) matchFloat(first, rows int, f wordTest, match *[32]byte) {
-	var values [256]float64
 	var words [256]uint64
-	r.unpackFloats(first, values[:rows])
-	floatOrderWords(values[:rows], &words)
+	r.floatWords(first, rows, &words)
 	matchWide(words[:rows], f, match)
+}
+
+func (r *paxRegion) floatWords(first, rows int, words *[256]uint64) {
+	var values [256]float64
+	r.unpackFloats(first, values[:rows])
+	floatOrderWords(values[:rows], words)
+}
+
+// Recover the representative from the stored IEEE slot before canonicalization.
+func (r *paxRegion) floatKey(row int) Value {
+	if r.width == 4 {
+		return Value{kind: ValFloat32, num: int64(binary.BigEndian.Uint32(r.body[4*row:]))}
+	}
+	return Value{kind: ValFloat64, num: int64(binary.BigEndian.Uint64(r.body[8*row:]))}
 }
 
 // Only zero and NaN lost information in the order transform. Recover

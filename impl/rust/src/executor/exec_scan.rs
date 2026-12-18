@@ -3051,13 +3051,8 @@ impl Engine {
     /// Whether `plan` is a shape [`exec_vectorized_agg`](Engine::exec_vectorized_agg) specializes: a
     /// single-base-table `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` with no `DISTINCT` / `FILTER` / window (a
     /// `HAVING` and an `ORDER BY` are allowed), over a full or primary-key-bounded scan, that is EITHER
-    /// whole-table (no `GROUP BY`) OR grouped by a single integer key — a bare column or one
-    /// expression (memory.md §5.4). Mostly pure plan inspection — it charges nothing, so a bail is
-    /// free and the general path runs with identical results + cost; the single-key case additionally
-    /// reads the group-key column's static type from the table store (a one-time lookup, not per row)
-    /// to confirm it is of an integer layout class, scalar or host (so the int64-keyed bucket,
-    /// over the key's lane value, is a bijection of the value-canonical group key — see
-    /// [`group_by_int_key`]).
+    /// whole-table or grouped by one integer-class key or a bare float column
+    /// (memory.md §5.4). The eligibility check charges nothing.
     pub(crate) fn vectorized_agg_eligible(&self, plan: &SelectPlan) -> bool {
         if !plan.is_agg {
             return false;
@@ -3098,10 +3093,7 @@ impl Engine {
                     return false;
                 }
             }
-            // Single-key GROUP BY: the sole master grouping column is this key, its synthetic slot is
-            // 0, and the key is a bare column of an integer layout class (an integer, date, time or
-            // timestamp — so the int64 bucket key is a bijection of the scalar path's value-canonical
-            // group key).
+            // The sole master grouping column occupies synthetic slot zero.
             1 => {
                 if plan.group_keys.len() != 1 || plan.group_keys[0] != gset.key_cols[0] {
                     return false;
@@ -3124,7 +3116,7 @@ impl Engine {
                     }
                 } else {
                     match store.col_types().get(ord) {
-                        Some(ColType::Scalar(s)) if s.class_integer() => {}
+                        Some(ColType::Scalar(s)) if s.class_integer() || s.is_float() => {}
                         // An integer-class host key: its lane value is the same bijection
                         // (host-types.md §8).
                         Some(ColType::Host(e)) if e.is_int() => {}
@@ -3253,7 +3245,7 @@ impl Engine {
                         meter,
                     )?]
                 } else {
-                    group_by_int_key(
+                    group_by_lane_key(
                         &plan.agg_specs,
                         gset.key_cols[0],
                         plan.group_exprs.first(),
@@ -3581,10 +3573,10 @@ impl Engine {
                 };
                 // The bucket is the key's lane value; the group keeps the key value itself (an
                 // integer-class host key outputs as its host value, host-types.md §8).
-                let key = int_lane_key(&key_value);
+                let key = group_lane_key(&key_value);
                 if let Some(spill) = spilled.as_mut() {
                     // Handed over: the per-row step `blocking_aggregate` runs — load the group's
-                    // state, fold each aggregate, store it back. An integer key charges no hash work.
+                    // state, fold each aggregate, store it back. These keys charge no hash work.
                     let key = if key.is_some() {
                         key_value
                     } else {

@@ -341,19 +341,26 @@ bounded-spill lane) but never on the core.
 **Which aggregates take the columnar aggregate lane.** The choice is part of this
 contract, because it decides what a statement reserves:
 
-- *Shape.* One base table under a full or primary-key-bounded scan; one grouping
-  set that is either `()` (whole-table) or a single key of an integer layout class
-  ([layout-classes.md](layout-classes.md) §3: an integer, `date`, `time`, `timestamp` or
-  `timestamptz`), with no `GROUPING()`. The key is a bare column of such a type, or one
-  grouping expression whose resolved type is one and that is on the safe-to-discard allowlist
-  ([cost.md](cost.md) §6.1) (`GROUP BY amount / 1000`). The choice is made after the
-  uncorrelated pass (cost.md "Subqueries"), so an uncorrelated subquery key such as
+- *Shape.* One base table under a full or primary-key-bounded scan, with one
+  grouping set and no `GROUPING()`. The set is either `()` (whole-table) or
+  a single key. A bare column can have an integer layout class (an integer,
+  `date`, `time`, `timestamp` or `timestamptz`, [layout-classes.md](layout-classes.md) §3)
+  or a float32 or float64 layout with the scalar float carrier. A grouping
+  expression such as `GROUP BY amount / 1000` must resolve to an integer
+  layout class and be on the safe-to-discard allowlist ([cost.md](cost.md) §6.1).
+  The choice is made after the uncorrelated pass (cost.md "Subqueries"), so an uncorrelated subquery key such as
   `GROUP BY (SELECT 1)` is a constant integer key and takes the lane. Every aggregate is one of
   `count(*)`, `count`, `sum`, `avg`, `min`, `max` (`sum`/`avg` over an integer,
   decimal, or float) over a bare column or over an expression on the allowlist that calls no
   host code (an aggregate operand is a host batching site, extensibility.md §4.2.1), with
   no `DISTINCT`, `FILTER`, or in-aggregate `ORDER BY`; no window or `DISTINCT`. A
   `HAVING` and an `ORDER BY` over the result are part of the shape in every form.
+- *Float column key.* A float key has the same fixed size as an integer key
+  and needs no payload charge. This lets all cores apply the same reservation and
+  hand-over schedule. Bucket by [float equality](float.md) §3,
+  including one group for both zeros, one for all NaNs and a separate NULL group.
+  Keep the first surviving key value itself through hand-over, including the sign
+  of a zero. Float expressions and host-wrapped floats keep their existing paths.
 - *Expression key.* Each surviving record evaluates the key expression after its
   `WHERE` and before its aggregates' operands, and buckets by the result; every NULL
   result is one group, as on the row path. The group holds the evaluated value.
@@ -444,7 +451,7 @@ Each is reserved as the entry is inserted and released when its owner completes.
 | Recursive-CTE `UNION` dedup set | `entry_bytes(row)` per kept row, before its result copy is admitted | when the recursive CTE completes |
 | Window partition table, per shared partition/sort group | `entry_bytes(partition key)` per partition, when created | when the window stage completes (after its results are appended) |
 
-A **vectorized** group table (the single-integer-key and whole-table lanes) follows
+A **vectorized** group table (the single-key and whole-table lanes) follows
 the same rule but finalizes every group before admitting any group row, so it
 releases all of its entries after the last group is finalized.
 

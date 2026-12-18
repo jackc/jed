@@ -18,7 +18,7 @@ import {
   exprCallsHostFunction,
   finalizeAcc,
   foldAcc,
-  laneIntKey,
+  laneGroupKey,
   needsEagerScan,
   newAccFromSpec,
 } from "./executor.ts";
@@ -681,19 +681,13 @@ export function* foldAggWholeSteps(
   }
 }
 
-// groupByIntKey buckets `nsurv` survivors from `at` by their single group key of an integer layout
-// class (an integer, date, time or timestamp — laneIntKey) and folds each aggregate per group,
-// returning the finalized synthetic rows [key, agg0, …] in scan-order-of-first-appearance. The bucket
-// is a Map<bigint, number> over the key's integer (a bijection of the scalar path's value-canonical
-// group key for a column of an integer class) plus one sentinel group for NULL keys. The fold reuses foldAcc (byte-identical acc state); aggregateAccumulate is charged once per
-// (survivor × spec) in bulk — the identical total to the scalar loop. The bucketing is unmetered
-// (cost.md §3), so the bigint map is a free internal choice. The caller has verified every needed lane
-// is populated.
-export function groupByIntKey(...args: Parameters<typeof groupByIntKeySteps>): Value[][] {
-  return runSync(groupByIntKeySteps(...args));
+// Fold survivors by a single integer-class key or bare float column.
+// Groups finalize in first-appearance order with a separate NULL group.
+export function groupByLaneKey(...args: Parameters<typeof groupByLaneKeySteps>): Value[][] {
+  return runSync(groupByLaneKeySteps(...args));
 }
 
-export function* groupByIntKeySteps(
+export function* groupByLaneKeySteps(
   specs: AggSpec[],
   keyCol: number,
   keyExpr: RExpr | null,
@@ -705,7 +699,7 @@ export function* groupByIntKeySteps(
   meter: Meter,
 ): Steps<Value[][]> {
   const groups: { key: Value; accs: Acc[] }[] = [];
-  const index = new Map<bigint, number>();
+  const index = new Map<bigint | number, number>();
   let nullGi = -1;
   const opCols = specs.map((spec) => operandCol(spec));
   // The group table's entries (memory.md §6.2): all groups are finalized before any group row is
@@ -725,9 +719,7 @@ export function* groupByIntKeySteps(
         kv = isPendingEval(r) ? yield* r : r;
       }
       let gi: number;
-      // A key of an integer layout class rides the lane as its integer (laneIntKey): an integer, a
-      // date, time or timestamp, or an integer-class host value (host-types.md §3).
-      const ki = laneIntKey(kv);
+      const ki = laneGroupKey(kv);
       if (ki !== null) {
         const g = index.get(ki);
         if (g === undefined) {
@@ -739,7 +731,7 @@ export function* groupByIntKeySteps(
           gi = g;
         }
       } else {
-        // A NULL key (the only other case for an integer-class column) buckets into one sentinel
+        // A NULL key buckets into one sentinel
         // group, exactly as the scalar path groups all NULLs together.
         if (nullGi < 0) {
           if (charge.active()) charge.reserve(meter, entryBytes([nullValue()]));

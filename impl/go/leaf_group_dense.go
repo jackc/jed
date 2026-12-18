@@ -58,8 +58,16 @@ type denseGroups struct {
 	columns   []denseColumn
 }
 
+// Float32 and float64 use the same normalized 64-bit lookup words.
+func (p *groupFold) wordWidth(r *paxRegion) int {
+	if p.floatKeys != nil {
+		return 8
+	}
+	return r.width
+}
+
 func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
-	width := regions[p.key].width
+	width := p.wordWidth(&regions[p.key])
 	d := &denseGroups{null: -1}
 	p.dense = d
 	for i := range groups {
@@ -69,7 +77,7 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 			continue
 		}
 		if d.hash == nil {
-			word := integerWord(key.num, width)
+			word := packedGroupWord(key, width)
 			slot := &d.slots[word&(denseKeySlots-1)]
 			if slot.id != 0 {
 				d.hash = newGroupHash(groups, nil, width)
@@ -111,6 +119,9 @@ func (p *groupFold) prepareDense(l *paxLeaf, first, end int, groups []laneGroup,
 	}
 	r := &l.regions[p.key]
 	p.dense.selected = selected
+	if p.floatKeys != nil {
+		return assignGroupIDs(p, r, first, groups, p.floatKeys[:end-first])
+	}
 	if r.width == 2 {
 		var keys [256]uint16
 		r.unpack16(first, end, &keys)
@@ -131,7 +142,7 @@ func (p *groupFold) prepareDense(l *paxLeaf, first, end int, groups []laneGroup,
 func assignGroupIDs[T groupWord](p *groupFold, r *paxRegion, first int, groups []laneGroup, keys []T) bool {
 	d := p.dense
 	next := len(groups)
-	width := r.width
+	width := p.wordWidth(r)
 	// Grow only from committed entries. Overfull buckets can use the
 	// overflow map until the next batch boundary.
 	if h := d.hash; h != nil && len(h.ids) < maxGroupHashSlots && len(groups) > len(h.ids)*3/4 {
@@ -184,7 +195,9 @@ func assignGroupIDs[T groupWord](p *groupFold, r *paxRegion, first int, groups [
 			}
 			if id == next {
 				key := NullValue()
-				if !null {
+				if !null && p.floatKeys != nil {
+					key = r.floatKey(first + i)
+				} else if !null {
 					var err error
 					key, err = forValue(&p.types[p.key], width, x)
 					if err != nil {
