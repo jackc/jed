@@ -285,6 +285,10 @@ Use an outer `ORDER BY` when it matters which rows you get.
 A `count`, `sum`, `avg`, `min` or `max` can also consume a simple
 derived table or single-use inline CTE as it runs. An inner `LIMIT` restricts
 the rows included in the aggregate. An outer `LIMIT` applies to the result.
+This also works through nested derived tables and single-use inline CTEs.
+Each stage filters its input before applying its own `OFFSET` and `LIMIT`.
+When one stage reaches its limit, the scan stops even if the next stage
+rejects the last row. Use `MATERIALIZED` to finish a CTE before reading it.
 With a simple `GROUP BY`, jed can keep just the groups while scanning and
 spill them if necessary. An error in a grouping key or aggregate expression
 can surface before an error on a later input row.

@@ -238,6 +238,7 @@
 #   leaf_group — grouped packed folds agree with expression keys across widths and cardinalities.
 #   leaf_dense_group — direct integer grouping agrees with expression keys across a late key collision.
 #   leaf_project — bare column selections agree with expression projections.
+#   leaf_pipeline_chain — independent windows across nested filters and projections.
 #   leaf_pipeline_group — inline grouping versus a materialized CASE predicate.
 #   leaf_pipeline_aggregate — streaming reductions versus materialization and CASE.
 #   leaf_pipeline — compare two independent windows with a materialized control.
@@ -468,6 +469,7 @@ DISK_SCENARIOS = {
   "leaf_project" => [{}],
   "leaf_stream" => [{}],
   "leaf_typed" => [{}],
+  "leaf_pipeline_chain" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "4096" }],
   "leaf_pipeline_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "4096" }],
   "leaf_pipeline_aggregate" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_pipeline" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
@@ -7107,6 +7109,37 @@ def gen_leaf_project(seed)
   out.join("\n") + "\n"
 end
 
+# Compare an inline chain to the same windows separated by materialization
+# fences. A CASE predicate keeps the reference filter out of the bitmap path.
+def gen_leaf_pipeline_chain(seed)
+  extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_pk_scan
+             query.limit query.offset query.limit_short_circuit query.aggregates query.group_by expr.case]
+  out, rows, str = seed_leaf_projections(seed, "nested inline windows", extra)
+  [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
+    scan = "SELECT id,(k%47)*v AS z FROM t ORDER BY id #{dir} LIMIT 943 OFFSET 59"
+    first = input.drop(59).take(943).filter_map do |id, k, _, v|
+      z = k && v && k.remainder(47) * v
+      [id, z && z + id] if z.nil? || z > 0
+    end
+    second = first.drop(81).take(381).filter_map do |id, w|
+      [id % 31, w && w * 2] if id % 3 != 0
+    end
+    kept = second.drop(17).take(219).select { |_, v| v.nil? || v > 500 }
+    expected = kept.group_by(&:first).sort.flat_map do |key, group|
+      values = group.map(&:last).compact
+      [key, group.size, values.size, values.empty? ? nil : values.sum, *values.minmax].map(&str)
+    end
+    middle = "SELECT id,z+id AS w FROM a WHERE z IS NULL OR z>0 LIMIT 381 OFFSET 81"
+    last = "SELECT id%31 AS g,w*2 AS v FROM b WHERE id%3<>0 LIMIT 219 OFFSET 17"
+    fold = "SELECT g,count(*),count(v),sum(v),min(v),max(v)"
+    test = "v IS NULL OR v>500"
+    tail = "GROUP BY g ORDER BY g"
+    q(out, "IIIIII", "WITH a AS (#{scan}), b AS (#{middle}) #{fold} FROM (#{last}) c WHERE #{test} #{tail}", expected)
+    q(out, "IIIIII", "WITH a AS MATERIALIZED (#{scan}), b AS MATERIALIZED (#{middle}), c AS MATERIALIZED (#{last}) #{fold} FROM c WHERE CASE WHEN #{test} THEN TRUE ELSE FALSE END #{tail}", expected)
+  end
+  out.join("\n") + "\n"
+end
+
 # Use the same producer window, reverse order and NULLs on both sides
 # of a materialization fence. Include a tuple with a computed key.
 def gen_leaf_pipeline_group(seed)
@@ -9234,6 +9267,7 @@ SCENARIOS = {
   "leaf_project" => method(:gen_leaf_project),
   "leaf_stream" => method(:gen_leaf_stream),
   "leaf_typed" => method(:gen_leaf_typed),
+  "leaf_pipeline_chain" => method(:gen_leaf_pipeline_chain),
   "leaf_pipeline_group" => method(:gen_leaf_pipeline_group),
   "leaf_pipeline_aggregate" => method(:gen_leaf_pipeline_aggregate),
   "leaf_pipeline" => method(:gen_leaf_pipeline),

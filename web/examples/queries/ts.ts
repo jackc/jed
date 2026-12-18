@@ -26,9 +26,9 @@ try {
   );
   console.log('positive balances in the first ten accounts', firstTen?.count);
 
-  // Group positive balances by name within the same ten accounts.
+  // Filter the first ten accounts, then group the survivors by name.
   const grouped = await db.all(
-    'WITH a AS (SELECT name, balance FROM account ORDER BY id LIMIT 10) SELECT name, count(*) AS n FROM a WHERE balance > 0 GROUP BY name ORDER BY name'
+    'WITH sample AS (SELECT name, balance FROM account ORDER BY id LIMIT 10), positive AS (SELECT name FROM sample WHERE balance > 0) SELECT name, count(*) AS n FROM positive GROUP BY name ORDER BY name'
   );
   for (const row of grouped) console.log(row.name, row.n);
 

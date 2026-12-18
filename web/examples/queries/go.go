@@ -64,8 +64,8 @@ func main() {
 	}
 	fmt.Println("positive balances in the first ten accounts", positiveCount)
 
-	// Group positive balances by name within the same ten accounts.
-	const grouped = "WITH a AS (SELECT name, balance FROM account ORDER BY id LIMIT 10) SELECT name, count(*) AS n FROM a WHERE balance > 0 GROUP BY name ORDER BY name"
+	// Filter the first ten accounts, then group the survivors by name.
+	const grouped = "WITH sample AS (SELECT name, balance FROM account ORDER BY id LIMIT 10), positive AS (SELECT name FROM sample WHERE balance > 0) SELECT name, count(*) AS n FROM positive GROUP BY name ORDER BY name"
 	byName, err := db.Query(ctx, grouped)
 	if err != nil {
 		log.Fatal(err)

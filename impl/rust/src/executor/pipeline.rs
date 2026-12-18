@@ -1,4 +1,4 @@
-//! Pull one inline SELECT into a window or aggregate (cost.md §3).
+//! Pull a chain of inline SELECTs into a window or aggregate (cost.md §3).
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
 
@@ -35,15 +35,49 @@ fn aggregate_eligible(plan: &SelectPlan, body: &SelectPlan) -> bool {
         && plan.agg_specs.iter().all(vectorized_spec_eligible)
 }
 
-// The plan remains with the caller. Only the scan position and the two windows
-// survive a pull. No relation rows are retained.
+// The cursor owns positions, never references into its caller's plan.
+// Rebind the borrowed plans once per aggregate drive or external pull.
+#[derive(Default)]
+struct Stage {
+    skip: i64,
+    left: Option<i64>,
+    cost: i64,
+    filter_cost: i64,
+}
+struct Producer<'a> {
+    plan: &'a SelectPlan,
+    frame: Option<usize>,
+    filter: Option<FilterChain<'a>>,
+}
+
+fn producers(mut plan: &SelectPlan) -> Vec<Producer<'_>> {
+    let mut inputs = Vec::new();
+    let mut frame = None;
+    while let Some(QueryPlan::Select(body)) = plan.rels[0].derived.as_deref() {
+        frame = plan.rels[0].cte.or(frame);
+        let filter = if body.rels[0].derived.is_some() {
+            body.post_join_filter()
+        } else {
+            None
+        };
+        inputs.push(Producer {
+            plan: body,
+            frame,
+            filter,
+        });
+        plan = body;
+    }
+    inputs.reverse();
+    inputs
+}
+
 #[derive(Default)]
 pub(crate) struct Pipeline {
     scan: Option<crate::storage::StoreScan>,
     row: Row,
     input: Row,
-    inner_skip: i64,
-    inner_left: Option<i64>,
+    stages: Vec<Stage>,
+    scratch: Row,
     skip: i64,
     left: i64,
     scan_cost: i64,
@@ -63,40 +97,67 @@ impl Pipeline {
         {
             return Ok(None);
         }
-        let rel = &plan.rels[0];
-        let Some(QueryPlan::Select(body)) = rel.derived.as_deref() else {
-            return Ok(None);
-        };
-        if rel.lateral
-            || rel.cte.is_some_and(|i| {
-                env.ctes.modes[i] != CteMode::Inline || env.ctes.bindings[i].refs.get() != 1
-            })
-            || (plan.is_agg && !aggregate_eligible(plan, body))
-            || !simple(plan)
-            || plan.pushed_filter(0).is_some()
-            || body.is_agg
-            || !simple(body)
-            || !body.order.is_empty() && !body.phys.pk_ordered
-            || !matches!(body.phys.rel_bounds[0], None | Some(ScanBound::Pk(_)))
-        {
-            return Ok(None);
+        let mut parent = plan;
+        loop {
+            let rel = &parent.rels[0];
+            let Some(QueryPlan::Select(body)) = rel.derived.as_deref() else {
+                return Ok(None);
+            };
+            if rel.lateral
+                || rel.cte.is_some_and(|i| {
+                    env.ctes.modes[i] != CteMode::Inline || env.ctes.bindings[i].refs.get() != 1
+                })
+                || parent.pushed_filter(0).is_some()
+                || body.is_agg
+                || !simple(body)
+            {
+                return Ok(None);
+            }
+            let base = &body.rels[0];
+            if base.derived.is_none() {
+                if base.srf.is_some()
+                    || base.cte.is_some()
+                    || (!body.order.is_empty() && !body.phys.pk_ordered)
+                    || !matches!(body.phys.rel_bounds[0], None | Some(ScanBound::Pk(_)))
+                {
+                    return Ok(None);
+                }
+                break;
+            }
+            if !body.order.is_empty() {
+                return Ok(None);
+            }
+            parent = body;
         }
-        let base = &body.rels[0];
-        if base.srf.is_some() || base.derived.is_some() || base.cte.is_some() {
+        let inputs = producers(plan);
+        if !simple(plan) || (plan.is_agg && !aggregate_eligible(plan, inputs.last().unwrap().plan))
+        {
             return Ok(None);
         }
         let mut pipe = Box::new(Self {
             left: plan.limit.unwrap_or(0),
             skip: plan.offset.unwrap_or(0),
-            inner_left: body.limit,
-            inner_skip: body.offset.unwrap_or(0),
+            stages: inputs
+                .iter()
+                .map(|input| Stage {
+                    skip: input.plan.offset.unwrap_or(0),
+                    left: input.plan.limit,
+                    ..Stage::default()
+                })
+                .collect(),
             ..Self::default()
         });
         if plan.is_agg || pipe.left > 0 {
+            for (stage, input) in pipe.stages.iter_mut().zip(&inputs).rev() {
+                let start = meter.accrued;
+                env.exec
+                    .run_block_bound_inits(input.plan, env.params, env.ctes, meter)?;
+                stage.cost = meter.accrued - start;
+            }
             let start = meter.accrued;
-            env.exec
-                .run_block_bound_inits(body, env.params, env.ctes, meter)?;
-            let outer = rel.cte.map_or(env.outer, |i| env.ctes.outers[i]);
+            let body = inputs[0].plan;
+            let base = &body.rels[0];
+            let outer = inputs[0].frame.map_or(env.outer, |i| env.ctes.outers[i]);
             let bound = match &body.phys.rel_bounds[0] {
                 Some(ScanBound::Pk(bp)) => build_key_bound(bp, env.params, outer, &[]),
                 _ => Some(KeyBound::unbounded()),
@@ -107,7 +168,7 @@ impl Pipeline {
                 meter.charge_fetch_block(pages, slabs, store.point_fetches(&bound));
                 pipe.scan = Some(store.store_scan(bound, body.phys.pk_reverse));
             }
-            pipe.scan_cost = meter.accrued - start;
+            pipe.scan_cost = pipe.stages[0].cost + meter.accrued - start;
             pipe.producer_cost = pipe.scan_cost;
         }
         Ok(Some(pipe))
@@ -115,7 +176,7 @@ impl Pipeline {
 
     fn next_input(
         &mut self,
-        plan: &SelectPlan,
+        inputs: &[Producer<'_>],
         env: &EvalEnv,
         filter: Option<&FilterChain<'_>>,
         meter: &mut Meter,
@@ -123,15 +184,13 @@ impl Pipeline {
         let Some(scan) = &mut self.scan else {
             return Ok(false);
         };
-        let rel = &plan.rels[0];
-        let Some(QueryPlan::Select(body)) = rel.derived.as_deref() else {
-            unreachable!()
-        };
+        let body = inputs[0].plan;
         let inner = EvalEnv {
-            outer: rel.cte.map_or(env.outer, |i| env.ctes.outers[i]),
+            outer: inputs[0].frame.map_or(env.outer, |i| env.ctes.outers[i]),
             ..*env
         };
-        while self.inner_left != Some(0) {
+        let (leaf, stages) = self.stages.split_first_mut().unwrap();
+        'pull: while leaf.left != Some(0) && stages.iter().all(|s| s.left != Some(0)) {
             if !scan.next_row_into(&mut self.row)? {
                 break;
             }
@@ -145,18 +204,44 @@ impl Pipeline {
                 None => true,
             };
             self.filter_cost += meter.accrued - start - COSTS.storage_row_read;
-            if !pass || self.inner_skip > 0 {
+            if !pass || leaf.skip > 0 {
                 if pass {
-                    self.inner_skip -= 1;
+                    leaf.skip -= 1;
                 }
                 self.producer_cost += meter.accrued - start;
                 continue;
             }
-            if let Some(n) = &mut self.inner_left {
+            if let Some(n) = &mut leaf.left {
                 *n -= 1;
             }
             project_into(body, &self.row, &inner, meter, &mut self.input)?;
             self.producer_cost += meter.accrued - start;
+            for (stage, input) in stages.iter_mut().zip(&inputs[1..]) {
+                let local = EvalEnv {
+                    outer: input.frame.map_or(env.outer, |i| env.ctes.outers[i]),
+                    ..*env
+                };
+                if let Some(f) = &input.filter {
+                    let start = meter.accrued;
+                    let keep = f.eval_filter(&self.input, &local, meter)?;
+                    stage.filter_cost += meter.accrued - start;
+                    if !keep {
+                        continue 'pull;
+                    }
+                }
+                if stage.skip > 0 {
+                    stage.skip -= 1;
+                    continue 'pull;
+                }
+                if let Some(left) = &mut stage.left {
+                    *left -= 1;
+                }
+                let start = meter.accrued;
+                meter.checkpoint()?;
+                project_into(input.plan, &self.input, &local, meter, &mut self.scratch)?;
+                std::mem::swap(&mut self.input, &mut self.scratch);
+                stage.cost += meter.accrued - start;
+            }
             if let Some(f) = filter {
                 let before = meter.accrued;
                 let keep = f.eval_filter(&self.input, env, meter)?;
@@ -176,8 +261,9 @@ impl Pipeline {
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<Option<Row>> {
+        let inputs = producers(plan);
         let filter = plan.post_join_filter();
-        while self.left > 0 && self.next_input(plan, env, filter.as_ref(), meter)? {
+        while self.left > 0 && self.next_input(&inputs, env, filter.as_ref(), meter)? {
             if self.skip > 0 {
                 self.skip -= 1;
                 continue;
@@ -197,11 +283,12 @@ impl Pipeline {
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<Emitter> {
+        let inputs = producers(plan);
         if !plan.group_keys.is_empty() {
             let mut table = super::exec_scan::GroupTable::new(env.exec, plan, meter);
             let filter = plan.post_join_filter();
             let mut keys = Vec::with_capacity(plan.group_keys.len());
-            while self.next_input(plan, env, filter.as_ref(), meter)? {
+            while self.next_input(&inputs, env, filter.as_ref(), meter)? {
                 meter.checkpoint()?;
                 keys.clear();
                 for &col in &plan.group_keys {
@@ -234,7 +321,7 @@ impl Pipeline {
             .map(|s| Acc::from_spec(s, &env.exec.session.time_zone))
             .collect();
         let filter = plan.post_join_filter();
-        while self.next_input(plan, env, filter.as_ref(), meter)? {
+        while self.next_input(&inputs, env, filter.as_ref(), meter)? {
             meter.checkpoint()?;
             for (a, spec) in accs.iter_mut().zip(&plan.agg_specs) {
                 meter.charge(COSTS.aggregate_accumulate);
@@ -258,24 +345,37 @@ impl Pipeline {
     }
 
     pub(crate) fn record(&self, plan: &SelectPlan, profile: &mut ActualCostProfile) {
-        let rel = &plan.rels[0];
-        let Some(QueryPlan::Select(body)) = rel.derived.as_deref() else {
-            unreachable!()
-        };
-        profile.begin_frame();
-        let root = select_actual_root_node(body);
-        let scan = select_actual_rel_node(&body.rels[0]);
-        if root != scan {
-            profile.record(scan, self.scan_cost);
+        let inputs = producers(plan);
+        for _ in &inputs {
+            profile.begin_frame();
         }
-        if body.filter.is_some() && root != "Filter" {
-            profile.record_parent("Filter".into(), self.scan_cost + self.filter_cost);
+        let mut total = self.scan_cost;
+        for (i, (input, stage)) in inputs.iter().zip(&self.stages).enumerate() {
+            let body = input.plan;
+            let root = select_actual_root_node(body);
+            let rel = select_actual_rel_node(&body.rels[0]);
+            if root != rel {
+                profile.record(rel, total);
+            }
+            total += if i == 0 {
+                self.filter_cost
+            } else {
+                stage.filter_cost
+            };
+            if body.has_post_join_filter() && root != "Filter" {
+                profile.record_parent("Filter".into(), total);
+            }
+            total = if i == 0 {
+                self.producer_cost
+            } else {
+                total + stage.cost
+            };
+            profile.record_parent(root, total);
+            profile.end_frame();
         }
-        profile.record_parent(root, self.producer_cost);
-        profile.end_frame();
-        profile.record(select_actual_rel_node(rel), self.producer_cost);
-        if plan.post_join_filter().is_some() {
-            profile.record_parent("Filter".into(), self.producer_cost + self.consumer_filter);
+        profile.record(select_actual_rel_node(&plan.rels[0]), total);
+        if plan.has_post_join_filter() {
+            profile.record_parent("Filter".into(), total + self.consumer_filter);
         }
     }
 }

@@ -125,7 +125,8 @@ An eligible single-reference inline body can feed a
 [finite outer LIMIT](cost.md#limit-across-one-inline-relation),
 a [whole-table aggregate](cost.md#whole-table-aggregation-across-one-inline-relation)
 or [GROUP BY](cost.md#group-by-across-one-inline-relation)
-without a relation buffer.
+without a relation buffer. This includes [chains](cost.md#chains-of-inline-relations)
+of single-use references mixed with derived tables.
 The reference keeps the declaration's outer frame. Multiple references, even with
 `NOT MATERIALIZED`, and materialized bodies keep the existing evaluation rules.
 

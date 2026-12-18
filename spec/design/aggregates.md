@@ -212,6 +212,9 @@ It still produces one group on empty input. The [grouped form](cost.md#group-by-
 instead creates a group at the first surviving row of each key. Producer OFFSET and LIMIT restrict
 the input, while outer OFFSET and LIMIT apply after finalization and HAVING.
 
+A [chain of inline producers](cost.md#chains-of-inline-relations) feeds
+the same fold in scan order after each stage applies its own window.
+
 Aggregation adds one cost unit, `aggregate_accumulate` (weight 1,
 [../cost/schedule.toml](../cost/schedule.toml)), and otherwise reuses the existing units:
 

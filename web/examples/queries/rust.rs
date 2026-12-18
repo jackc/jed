@@ -36,8 +36,8 @@ fn main() -> jed::Result<()> {
         println!("positive balances in the first ten accounts {count}");
     }
 
-    // Group positive balances by name within the same ten accounts.
-    let grouped = "WITH a AS (SELECT name, balance FROM account ORDER BY id LIMIT 10) SELECT name, count(*) AS n FROM a WHERE balance > 0 GROUP BY name ORDER BY name";
+    // Filter the first ten accounts, then group the survivors by name.
+    let grouped = "WITH sample AS (SELECT name, balance FROM account ORDER BY id LIMIT 10), positive AS (SELECT name FROM sample WHERE balance > 0) SELECT name, count(*) AS n FROM positive GROUP BY name ORDER BY name";
     for (name, count) in db.query_map(grouped, (), |r| {
         Ok((r.get::<String>(0)?, r.get::<i64>(1)?))
     })? {

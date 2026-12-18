@@ -157,3 +157,62 @@ Full scan; touched=2; ordered: pk ordered
 4
 5
 5
+
+# The two producer windows include only their own child work.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT sum(w) FROM (SELECT v+1 AS w FROM (SELECT n*2 AS v FROM pipe_t ORDER BY id LIMIT 6) a WHERE v>20 LIMIT 2 OFFSET 1) b WHERE w>50
+----
+0
+Analyze
+cost=30 rows=1
+1
+30
+30
+1
+Aggregate
+groups=0 aggs=1
+1
+30
+30
+2
+Filter
+conjuncts=1
+1
+28
+27
+3
+Subquery b
+-
+1
+27
+25
+4
+Limit
+limit=2 offset=1
+1
+27
+25
+5
+Filter
+conjuncts=1
+2
+25
+21
+6
+Subquery a
+-
+6
+19
+16
+7
+Limit
+limit=6
+6
+19
+16
+8
+Scan pipe_t
+Full scan; touched=2; ordered: pk ordered
+6
+7
+6

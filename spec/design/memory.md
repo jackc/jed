@@ -359,6 +359,12 @@ admitting the synthetic rows. With spill enabled, use §6.6.1 from the
 first group through hand-over, output spool, HAVING and sorting. The
 producer stays at its scan position throughout hand-over.
 
+**Chained inline producers.** Each [intermediate SELECT](cost.md#chains-of-inline-relations)
+uses transient evaluation scratch for the current row or bounded batch.
+No intermediate relation or survivor spool is admitted. A stage can reuse
+its slots when the next stage is done with them. The terminal operator's
+group, spill and output charges are unchanged.
+
 **Which aggregates take the columnar aggregate lane.** The choice is part of this
 contract, because it decides what a statement reserves:
 

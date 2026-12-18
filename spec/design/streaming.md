@@ -152,6 +152,10 @@ Cursor.close()                           # release the pinned snapshot (§5); id
 - **One inline relation feeding GROUP BY** — consume the same input directly
   into the [group table](memory.md#661-the-bounded-group-table). The first
   pull still finishes grouping before emitting rows, including under LIMIT.
+- **Chained inline scans** — the same consumers can pull through
+  [nested filters and projections](cost.md#chains-of-inline-relations).
+  Each window survives pulls independently. An exhausted intermediate
+  LIMIT stops the scan even if the final predicate rejected its last row.
 - **`Buffered`** — every plan with a blocking operator (`ORDER BY` the scan doesn't satisfy,
   `DISTINCT`, aggregate/`GROUP BY`, window, multi-table join, set operation, `VALUES`, a
   materialized CTE). On first `next()` it runs the blocking part to completion into its existing

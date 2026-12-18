@@ -1,0 +1,66 @@
+# Inline chains of filters, windows and projections (cost.md §3).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.subquery_scalar, query.cte, query.table_alias, query.aggregates, query.group_by, query.having, expr.arithmetic, expr.like, types.i32, types.i64, types.text, resource.cost_metering
+
+statement ok
+CREATE TABLE pipe_c (id i32 PRIMARY KEY, x i32, tag text)
+
+statement ok
+INSERT INTO pipe_c VALUES (1,1,'red'),(2,NULL,'rose'),(3,3,'blue'),(4,4,'red'),(5,5,'blue'),(6,6,'red')
+
+# Five scanned rows, three pass the first filter, two reach the fold.
+# cost: 30
+query I nosort
+SELECT sum(w) FROM (SELECT v+1 AS w FROM (SELECT x*2 AS v FROM pipe_c ORDER BY id LIMIT 6) a WHERE v>2 LIMIT 2 OFFSET 1) b WHERE w>5
+----
+20
+
+# A chain of single-use CTEs keeps separate windows.
+# cost: 30
+query I nosort
+WITH a AS (SELECT x*2 AS v FROM pipe_c ORDER BY id LIMIT 6), b AS (SELECT v+1 AS w FROM a WHERE v>2 LIMIT 2 OFFSET 1) SELECT sum(w) FROM b WHERE w>5
+----
+20
+
+# Keys and operands follow the immediate producer's column order.
+query III nosort
+WITH a AS (SELECT id,x*2 AS v FROM pipe_c ORDER BY id DESC LIMIT 5 OFFSET 1), b AS NOT MATERIALIZED (SELECT v+id AS w,id%2 AS k FROM a WHERE id>1 LIMIT 4) SELECT k,count(*),sum(z) FROM (SELECT k,w*2 AS z FROM b WHERE k>=0 OFFSET 1) c GROUP BY k HAVING count(*)>0 ORDER BY k
+----
+0
+2
+24
+1
+1
+18
+
+# Materializing the middle stage yields the same groups.
+query III nosort
+WITH a AS (SELECT id,x*2 AS v FROM pipe_c ORDER BY id DESC LIMIT 5 OFFSET 1), b AS MATERIALIZED (SELECT v+id AS w,id%2 AS k FROM a WHERE id>1 LIMIT 4) SELECT k,count(*),sum(z) FROM (SELECT k,w*2 AS z FROM b WHERE k>=0 OFFSET 1) c GROUP BY k HAVING count(*)>0 ORDER BY k
+----
+0
+2
+24
+1
+1
+18
+
+# The text path shares the same window semantics.
+query TI nosort
+SELECT tag,count(*) FROM (SELECT tag FROM (SELECT tag,id FROM pipe_c ORDER BY id LIMIT 5) a WHERE tag LIKE 'r%' OFFSET 1) b GROUP BY tag ORDER BY tag
+----
+red
+1
+rose
+1
+
+# A stage that needs a sort must finish it before choosing the prefix.
+query I nosort
+SELECT sum(v) FROM (SELECT v FROM (SELECT x*2 AS v FROM pipe_c) a WHERE v>0 ORDER BY v DESC LIMIT 2) b
+----
+22
+
+# Multiple references to the same CTE keep their own readers.
+query II nosort
+WITH a AS (SELECT x*2 AS v FROM pipe_c), b AS (SELECT v+1 AS w FROM a) SELECT (SELECT sum(w) FROM b),(SELECT sum(v) FROM a)
+----
+43
+38

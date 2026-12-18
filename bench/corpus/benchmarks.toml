@@ -3166,6 +3166,57 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_chainpipe_group"
+description = "Group the outputs of two inline CTEs and a derived projection"
+dataset = "scratch"
+kind = "query"
+sql = "WITH a AS (SELECT id,p*q AS v FROM t ORDER BY id LIMIT 95000 OFFSET 903), b AS (SELECT id,v+id AS w FROM a WHERE v>0 LIMIT 38000 OFFSET 391) SELECT k,count(*),sum(z),min(z),max(z) FROM (SELECT id%64 AS k,w*2 AS z FROM b WHERE id%3<>0 OFFSET 17) c GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 64
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_chainpipe_float"
+description = "Reduce three floating-point projections through independent descending scan windows"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),min(z)::text,max(z)::text,sum(z)::text FROM (SELECT w+w AS z FROM (SELECT v+y AS w FROM (SELECT y,x*x+y AS v FROM t ORDER BY id DESC LIMIT 93000 OFFSET 127) a WHERE v>500 LIMIT 67000 OFFSET 153) b WHERE w>100000 OFFSET 400) c WHERE z>500000"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_chainpipe_materialized"
+description = "Group the same outputs with a materialization fence"
+dataset = "scratch"
+kind = "query"
+sql = "WITH a AS (SELECT id,p*q AS v FROM t ORDER BY id LIMIT 95000 OFFSET 903), b AS MATERIALIZED (SELECT id,v+id AS w FROM a WHERE v>0 LIMIT 38000 OFFSET 391) SELECT k,count(*),sum(z),min(z),max(z) FROM (SELECT id%64 AS k,w*2 AS z FROM b WHERE id%3<>0 OFFSET 17) c GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 64
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_relation_inline"
 description = "Inline numeric CTE with mixed width floating point operations"
 dataset = "scratch"

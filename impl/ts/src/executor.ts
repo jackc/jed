@@ -31511,19 +31511,19 @@ export class Engine {
     return { columnNames: plan.columnNames, columnTypes: typeNames(plan.columnTypes) };
   }
 
-  // One consumer over one inline scan (cost.md §3). Keep both windows
+  // One pull scan through inline SELECTs (cost.md §3). Keep all windows
   // independent, and leave the producer suspended while the caller owns a row.
   private *pipelineRows(
     plan: SelectPlan,
-    body: SelectPlan,
+    chain: PipelineChain,
     env: EvalEnv,
     meter: Meter,
     params: Value[],
     group?: StateCharge,
   ): SequenceSteps<Row> {
+    const { scan: body, inner, stages } = chain;
     const rel = plan.rels[0]!;
     const base = body.rels[0]!;
-    const inner = rel.cte === undefined ? env : { ...env, outer: env.ctes.outers[rel.cte]! };
     const filter = postJoinFilter(plan);
     const actual = { scan: 0n, filter: 0n };
     let producer = 0n;
@@ -31531,6 +31531,12 @@ export class Engine {
     let left = plan.limit ?? 0n;
     let skip = plan.offset ?? 0n;
     if (plan.isAgg || left > 0n) {
+      for (let i = stages.length - 1; i >= 0; i--) {
+        const stage = stages[i]!;
+        const before = meter.accrued;
+        yield* this.runBlockBoundInitsSteps(stage.plan, params, env.ctes, meter);
+        stage.cost = meter.accrued - before;
+      }
       const start = meter.accrued;
       yield* this.runBlockBoundInitsSteps(body, params, env.ctes, meter);
       const sb = body.phys.relBounds[0]!;
@@ -31547,19 +31553,38 @@ export class Engine {
         if (group?.active()) group.reserve(meter, entryBytes([]));
         const input = streamRowsSteps(body, inner, meter, store, bound, false, null, actual);
         try {
-          while (plan.isAgg || left > 0n) {
+          pull: while ((plan.isAgg || left > 0n) && stages.every((s) => s.left !== 0n)) {
             const before = meter.accrued;
             const row = yield* input.nextSteps();
             producer += meter.accrued - before;
             if (row.done) break;
+            let current = row.value;
+            for (const stage of stages) {
+              if (stage.filter !== null) {
+                const at = meter.accrued;
+                const pass = yield* evalFilterSteps(stage.filter, current, stage.env, meter);
+                stage.filterCost += meter.accrued - at;
+                if (!pass) continue pull;
+              }
+              if (stage.skip > 0n) {
+                stage.skip--;
+                continue pull;
+              }
+              if (stage.left !== null) stage.left--;
+              const at = meter.accrued;
+              meter.guard();
+              meter.charge(COSTS.rowProduced);
+              current = yield* evalExpressionsSteps(stage.plan.projections, current, stage.env, meter);
+              stage.cost += meter.accrued - at;
+            }
             if (filter !== null) {
               const at = meter.accrued;
-              const pass = yield* evalFilterSteps(filter, row.value, env, meter);
+              const pass = yield* evalFilterSteps(filter, current, env, meter);
               consumerFilter += meter.accrued - at;
               if (!pass) continue;
             }
             if (plan.isAgg) {
-              yield { kind: "item", value: row.value };
+              yield { kind: "item", value: current };
               continue;
             }
             if (skip > 0n) {
@@ -31569,7 +31594,7 @@ export class Engine {
             left--;
             meter.guard();
             meter.charge(COSTS.rowProduced);
-            const value = yield* evalExpressionsSteps(plan.projections, row.value, env, meter);
+            const value = yield* evalExpressionsSteps(plan.projections, current, env, meter);
             yield { kind: "item", value };
           }
         } finally {
@@ -31580,6 +31605,7 @@ export class Engine {
         actual.scan = producer = meter.accrued - start;
       }
     }
+    for (let i = 0; i < stages.length; i++) this.beginExplainActualFrame();
     this.beginExplainActualFrame();
     const root = selectActualRootNode(body);
     const scan = selectActualRelNode(base);
@@ -31588,21 +31614,32 @@ export class Engine {
       this.recordExplainActualParent("Filter", actual.scan + actual.filter);
     this.recordExplainActualParent(root, producer);
     this.endExplainActualFrame();
+    for (const stage of stages) {
+      const node = selectActualRootNode(stage.plan);
+      const source = selectActualRelNode(stage.plan.rels[0]!);
+      if (node !== source) this.recordExplainActual(source, producer);
+      producer += stage.filterCost;
+      if (stage.filter !== null && node !== "Filter")
+        this.recordExplainActualParent("Filter", producer);
+      producer += stage.cost;
+      this.recordExplainActualParent(node, producer);
+      this.endExplainActualFrame();
+    }
     this.recordExplainActual(selectActualRelNode(rel), producer);
     if (filter !== null) this.recordExplainActualParent("Filter", producer + consumerFilter);
   }
 
   private *aggregatePipelineSteps(
     plan: SelectPlan,
-    body: SelectPlan,
+    chain: PipelineChain,
     env: EvalEnv,
     meter: Meter,
     params: Value[],
   ): Steps<Emitter> {
     if (plan.groupKeys.length > 0)
-      return yield* this.groupPipelineSteps(plan, body, env, meter, params);
+      return yield* this.groupPipelineSteps(plan, chain, env, meter, params);
     const group = meter.stateCharge();
-    const input = sequenceSteps(this.pipelineRows(plan, body, env, meter, params, group));
+    const input = sequenceSteps(this.pipelineRows(plan, chain, env, meter, params, group));
     const accs = plan.aggSpecs.map((spec) => newAccFromSpec(spec, this.session.timeZone));
     let result: Row;
     try {
@@ -31630,12 +31667,12 @@ export class Engine {
   // addresses both the resident table and the spill map.
   private *groupPipelineSteps(
     plan: SelectPlan,
-    body: SelectPlan,
+    chain: PipelineChain,
     env: EvalEnv,
     meter: Meter,
     params: Value[],
   ): Steps<Emitter> {
-    const input = sequenceSteps(this.pipelineRows(plan, body, env, meter, params));
+    const input = sequenceSteps(this.pipelineRows(plan, chain, env, meter, params));
     const charge = meter.stateCharge();
     const bounded = this.boundedBlockingEligible(plan);
     const zone = this.session.timeZone;
@@ -31654,7 +31691,7 @@ export class Engine {
         meter.guard();
         const keys: Row = [];
         for (const col of plan.groupKeys) {
-          const j = col - body.columnTypes.length;
+          const j = col - chain.width;
           keys.push(j < 0 ? row.value[col]! : yield* evalExprSteps(plan.groupExprs[j]!, row.value, env, meter));
         }
         chargeHashKeys(meter, keys);
@@ -35732,10 +35769,10 @@ export class Engine {
     // A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
     // over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
     const fast = !whereContradiction(plan);
-    const body = pipelineBody(plan, env);
-    if (body !== null) {
-      if (plan.isAgg) return yield* this.aggregatePipelineSteps(plan, body, env, meter, params);
-      const pipeline = this.pipelineRows(plan, body, env, meter, params);
+    const chain = pipelineChain(plan, env);
+    if (chain !== null) {
+      if (plan.isAgg) return yield* this.aggregatePipelineSteps(plan, chain, env, meter, params);
+      const pipeline = this.pipelineRows(plan, chain, env, meter, params);
       return { mode: "pipeline", pipeline, rows: [], start: 0, end: 0 };
     }
     if (fast && plan.phys.nearest !== null) {
@@ -59869,7 +59906,24 @@ function pipelineBlock(plan: SelectPlan): boolean {
   );
 }
 
-function pipelineBody(plan: SelectPlan, env: EvalEnv): SelectPlan | null {
+type PipelineStage = {
+  plan: SelectPlan;
+  env: EvalEnv;
+  filter: ReturnType<typeof postJoinFilter>;
+  left: bigint | null;
+  skip: bigint;
+  cost: bigint;
+  filterCost: bigint;
+};
+
+type PipelineChain = {
+  scan: SelectPlan;
+  inner: EvalEnv;
+  stages: PipelineStage[];
+  width: number;
+};
+
+function pipelineChain(plan: SelectPlan, env: EvalEnv): PipelineChain | null {
   if (plan.rels.length !== 1 || (!plan.isAgg && (plan.limit === null || plan.order.length > 0)))
     return null;
   const rel = plan.rels[0]!;
@@ -59889,17 +59943,35 @@ function pipelineBody(plan: SelectPlan, env: EvalEnv): SelectPlan | null {
     }) ||
     plan.aggSpecs.length === 0 || !plan.aggSpecs.every(vectorizedSpecEligible)
   )) return null;
-  if (rel.cte !== undefined &&
-      (env.ctes.modes[rel.cte] !== "inline" || env.ctes.bindings[rel.cte]!.refs !== 1))
-    return null;
-  if (!pipelineBlock(plan) || pushedFilter(plan, 0).local !== null || !pipelineBlock(body))
-    return null;
-  const base = body.rels[0]!;
-  const bound = body.phys.relBounds[0]!;
-  if (base.srf !== undefined || base.derived !== undefined || base.cte !== undefined ||
-      (body.order.length > 0 && !body.phys.pkOrdered) || (bound !== null && bound.kind !== "pk"))
-    return null;
-  return body;
+  if (!pipelineBlock(plan)) return null;
+  const stages: PipelineStage[] = [];
+  let parent = plan;
+  let inner = env;
+  for (;;) {
+    const edge = parent.rels[0]!;
+    const child = edge.derived;
+    if (child?.kind !== "select" || child.isAgg || edge.lateral ||
+        pushedFilter(parent, 0).local !== null || !pipelineBlock(child)) return null;
+    if (edge.cte !== undefined) {
+      const i = edge.cte;
+      if (env.ctes.modes[i] !== "inline" || env.ctes.bindings[i]!.refs !== 1) return null;
+      inner = { ...inner, outer: env.ctes.outers[i]! };
+    }
+    const base = child.rels[0]!;
+    if (base.derived === undefined) {
+      const bound = child.phys.relBounds[0]!;
+      if (base.srf !== undefined || base.cte !== undefined ||
+          (child.order.length > 0 && !child.phys.pkOrdered) ||
+          (bound !== null && bound.kind !== "pk")) return null;
+      return { scan: child, inner, stages: stages.reverse(), width: body.columnTypes.length };
+    }
+    if (child.order.length > 0) return null;
+    stages.push({
+      plan: child, env: inner, filter: postJoinFilter(child),
+      left: child.limit, skip: child.offset ?? 0n, cost: 0n, filterCost: 0n,
+    });
+    parent = child;
+  }
 }
 
 // discardSafe reports whether evaluating `e` leaves nothing behind, so a lane attempt that evaluated

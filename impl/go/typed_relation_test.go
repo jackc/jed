@@ -40,7 +40,7 @@ func TestLeafTypedRelation(t *testing.T) {
 		check("WITH d AS MATERIALIZED (SELECT x*x+y AS v FROM r) SELECT sum(v),avg(v),min(v),max(v),count(v) FROM d WHERE v IS NOT NULL", 1)
 		check("WITH c AS MATERIALIZED (SELECT id,p*q AS v FROM r) SELECT (SELECT sum(v) FROM c WHERE v>0),(SELECT count(*) FROM c WHERE v<0)", 2)
 		check("WITH c AS MATERIALIZED (SELECT id,p*q AS v FROM r), f AS MATERIALIZED (SELECT v*2 AS w,id FROM c WHERE v>0) SELECT w+id FROM f WHERE w>20", 2)
-		check("SELECT sum(v) FROM (SELECT z*2 AS v FROM (SELECT p*q AS z FROM r) d WHERE z>0) e", 2)
+		check("WITH e AS MATERIALIZED (SELECT z*2 AS v FROM (SELECT p*q AS z FROM r) d WHERE z>0) SELECT sum(v) FROM e", 2)
 		check("SELECT id, v FROM (SELECT id,p AS v FROM r) d OFFSET 250", 1)
 		check("SELECT 31 IN (SELECT p*q FROM r), EXISTS(SELECT p+q FROM r WHERE p*q>0), (SELECT p*q FROM r LIMIT 1)", 0)
 		check("SELECT 12 = ANY (SELECT p+q FROM r),ARRAY(SELECT p*q FROM r LIMIT 3)", 0)
@@ -159,6 +159,13 @@ func TestLeafTypedPipelineAggregate(t *testing.T) {
 		{"SELECT sum(v),avg(v),min(v),max(v) FROM (SELECT x*x+y AS v FROM r WHERE p>q ORDER BY id DESC LIMIT 535 OFFSET 77) d", "cost"},
 		{"SELECT sum(v),avg(v),min(k),max(k) FROM (SELECT b+id AS v,a AS k FROM r ORDER BY id LIMIT 1025 OFFSET 193) d WHERE k<>2", "cost"},
 		{"SELECT count(*),sum(v+q) FROM (SELECT q,p*q AS v FROM r WHERE p>0 ORDER BY id LIMIT 359 OFFSET 257) d WHERE v IS NULL OR v<>0", "cost"},
+		{"SELECT sum(v) FROM (SELECT z*2 AS v FROM (SELECT p*q AS z FROM r) d WHERE z>0) e", "cost"},
+		{"WITH a AS (SELECT id,p*q AS v FROM r WHERE q>0 ORDER BY id DESC LIMIT 623 OFFSET 23), b AS (SELECT id,v+id AS w FROM a WHERE v IS NULL OR v>0 LIMIT 271 OFFSET 11) SELECT count(*),count(w),sum(w),min(w),max(w) FROM (SELECT w*2 AS w FROM b WHERE id%3<>0 OFFSET 13) d WHERE w>0", "cost"},
+		{"SELECT sum(v),avg(v),min(v),max(v) FROM (SELECT x+y AS v FROM (SELECT x*x AS x,y FROM r ORDER BY id DESC LIMIT 1101) d WHERE y>0 LIMIT 420 OFFSET 56) e WHERE v>25", "cost"},
+		{"SELECT count(*),sum(v) FROM (SELECT id+v AS v FROM (SELECT id,2 AS v FROM r) d OFFSET 300) e WHERE v%2=0", "cost"},
+		{"SELECT count(*) FROM (SELECT id,1/(id-861) AS v FROM (SELECT id FROM r LIMIT 1400) a OFFSET 90) b WHERE id>999", "22012"},
+		{"SELECT sum(w) FROM (SELECT 1/(k-777) AS w FROM (SELECT id+0 AS k FROM r ORDER BY id) a WHERE k>1 LIMIT 712 OFFSET 40) b WHERE w<>0", "cost"},
+		{"SELECT sum(2147483647+(k-615)) FROM (SELECT k,1/(k-617) AS x FROM (SELECT id+0 AS k FROM r ORDER BY id) a LIMIT 1000 OFFSET 5) b WHERE x IS NOT NULL", "22003"},
 		{"SELECT sum(1/(k-617)) FROM (SELECT id+0 AS k FROM r) d", "22012"},
 		{"SELECT sum(k) FROM (SELECT id+0 AS k FROM r) d WHERE 1/(k-617)>0", "22012"},
 		{"SELECT sum(2147483647+(k-615)),min(v) FROM (SELECT id+0 AS k,1/(id-617) AS v FROM r ORDER BY id) d", "22003"},
@@ -197,6 +204,7 @@ func TestLeafTypedPipelineGroup(t *testing.T) {
 		}
 	}
 	for _, sql := range []string{
+		"WITH a AS (SELECT id,p*q AS v FROM r ORDER BY id DESC LIMIT 1105 OFFSET 13), b AS (SELECT id%17 AS k,v+id AS w FROM a WHERE v IS NULL OR v<>0 LIMIT 820 OFFSET 100) SELECT k,count(*),sum(z),min(z),max(z) FROM (SELECT k,w*2 AS z FROM b WHERE w>0 OFFSET 17) c GROUP BY k ORDER BY k",
 		"SELECT k,count(*),count(v),sum(v),min(v),max(v),sum(v+id) FROM (SELECT id,p*4096 AS k,p*q AS v FROM r) d GROUP BY k ORDER BY k",
 		"WITH d AS (SELECT id,p*q AS v FROM r WHERE p>q ORDER BY id DESC LIMIT 891 OFFSET 81) SELECT id%31,count(*),sum(v+id),max(v) FROM d WHERE v>0 GROUP BY id%31 HAVING count(*)>1 ORDER BY 2,1 LIMIT 13 OFFSET 2",
 		"SELECT x,sum(v),avg(v),min(v),max(v) FROM (SELECT x,x*x+y AS v FROM r ORDER BY id DESC) d GROUP BY x ORDER BY x",
@@ -209,7 +217,9 @@ func TestLeafTypedPipelineGroup(t *testing.T) {
 	}
 	check("SELECT sum(1/(k-617)) FROM (SELECT id+0 AS k FROM r) d GROUP BY k%5", "22012", false)
 	check("SELECT sum(2147483647+(k-615)) FROM (SELECT id+0 AS k FROM r) d GROUP BY 1/(k-617)", "22003", false)
+	const chain = "SELECT k,count(*),sum(v),min(v),max(v) FROM (SELECT id/32 AS k,z+id AS v FROM (SELECT id,p*q AS z FROM r ORDER BY id LIMIT 1385 OFFSET 7) d WHERE z IS NULL OR z<>0 LIMIT 931 OFFSET 73) e GROUP BY k ORDER BY k"
 	s.setWorkMemRaw(4096)
+	check(chain, "cost", true)
 	check("SELECT k,count(*),sum(v),min(v),max(v) FROM (SELECT id/32 AS k,p*q AS v FROM r) d GROUP BY k ORDER BY k", "cost", true)
 	// The query account can reject a new group even with ample work memory.
 	s.setWorkMemRaw(defaultWorkMem)

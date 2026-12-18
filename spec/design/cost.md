@@ -1373,6 +1373,39 @@ ordinary grouped HAVING, sort, result window and ANALYZE attribution in
 both resident and spilling execution. No input spool is needed.
 See `subquery/pipeline_group.test` and `subquery/pipeline_group_limits.test`.
 
+### Chains of inline relations
+
+The three rules above compose through any number of single-input filter
+and projection SELECTs. This lets multiple transformations share a scan
+without retaining their intermediate results. Test the entire path from
+the consumer to the base scan after planning. Each edge must be an
+eligible non-lateral derived SELECT or single-reference inline CTE with
+no separate scan-pushed filter. Each intermediate block follows the
+LIMIT producer restrictions except that its input is another such edge
+and it has no ORDER BY. Its LIMIT and OFFSET are optional. Only the
+base scan may supply PK order. A barrier ends eligibility for this
+consumer. Independently eligible subplans can still pipeline.
+
+Open as for one edge. Run block-local bound initializers from the
+outermost producer inward, then charge the scan block once, even for a
+zero intermediate limit. A non-aggregate outer LIMIT 0 skips the entire
+open. Keep the declaring outer frame at each CTE edge. Start each
+producer with its own window. For each projected scan row, visit the
+intermediate blocks from inner to outer. Apply the residual WHERE once,
+skip the block's OFFSET among passing rows, then take the output checkpoint,
+charge `row_produced` and evaluate all projections left to right. Count
+that output against this block's LIMIT even if a later block rejects it.
+Finish the current row through the consumer before pulling another.
+Any exhausted producer stops all further reads. Aggregate result windows
+still apply after finalization.
+
+ANALYZE records a frame per block. Its relation includes the complete
+child cost, Filter adds the local predicate work and the root includes
+the block's projections. A speculative batch commits all window positions
+together with the scan and the folds. On a trap or spill boundary replay
+from the first uncommitted row with every window intact. See
+`subquery/pipeline_chain.test` and `subquery/pipeline_chain_limits.test`.
+
 ### GiST distance ordering
 
 A [nearest scan](gist.md#62-host-distance-ordering-knn) charges for the

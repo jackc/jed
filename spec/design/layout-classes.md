@@ -596,6 +596,14 @@ one ordinal per survivor. Feed the slots directly to the grouped reductions.
 Only new keys and running statistics outlive a batch. Flush compact statistics
 into the ordinary group table before switching to ordered pulls or spilling.
 
+Across a [chain](cost.md#chains-of-inline-relations), bind each typed
+reader to its immediate producer's output slots. Keep the original row
+positions through every filter and projection. Put a descending batch
+in scan order once. Narrow the selection at each stage's WHERE and
+window before computing that stage's projections. A declined batch must
+leave all earlier selections and window counters available for ordered
+replay. The final reader still feeds the same grouped or whole-table fold.
+
 **Go computed aggregate operands.** Reuse the WHERE selection for
 numeric expressions that are safe to evaluate speculatively. A batch
 holds at most 256 positions per operand. Keep result slots

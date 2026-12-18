@@ -477,9 +477,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     expression subqueries and CTEs. Each materialized CTE reader has
     its own selection
     ([layout-classes.md §7.6](spec/design/layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)).
-    All three cores can pull through one derived table or single-use inline CTE
+    All three cores can pull through chains of derived tables and single-use inline CTEs
     under a finite LIMIT over a full or contiguous PK scan ([cost.md](spec/design/cost.md#limit-across-one-inline-relation)).
-    Whole-table aggregates and GROUP BY pull through the same boundary.
+    Whole-table aggregates and GROUP BY consume the same [chains](spec/design/cost.md#chains-of-inline-relations).
     Go passes eligible numeric batches directly to the reductions and
     retains only group state during a grouped scan, with spill hand-over.
     Float addition, subtraction, multiplication and division use the

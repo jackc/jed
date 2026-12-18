@@ -1,10 +1,22 @@
 package jed
 
-// inlinePipeline connects two SELECT windows without retaining the input
-// relation. The child is the same pull scan used by Query, including typed
-// evaluation and bitmap selection. Both operators share the statement meter.
+import "slices"
+
+// A single pull scan feeds the stages in producer order. Each stage
+// owns its window and output scratch until the next pull.
+type pipelineStage struct {
+	plan             *selectPlan
+	env              *evalEnv
+	row              storedRow
+	skip, left       int64 // -1 left means unlimited
+	filterCost, cost int64
+}
+
+// The consumer reads the last stage's output, or the scan itself.
 type inlinePipeline struct {
 	child      streamingCursor
+	stages     []pipelineStage
+	scanRow    storedRow
 	plan       *selectPlan
 	env        *evalEnv
 	skip, left int64
@@ -59,31 +71,57 @@ func pipelineBlock(p *selectPlan) bool {
 }
 
 func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*inlinePipeline, error) {
-	if len(plan.rels) != 1 || !plan.isAgg && (plan.limit == nil || len(plan.order) > 0) {
+	if len(plan.rels) != 1 || plan.rels[0].derived == nil || !plan.isAgg && (plan.limit == nil || len(plan.order) > 0) {
 		return nil, nil
 	}
-	rel := plan.rels[0]
-	if rel.derived == nil || rel.derived.sel == nil || rel.lateral {
-		return nil, nil
-	}
-	body := rel.derived.sel
-	if _, pushed := plan.pushedFilter(0); pushed != nil || !pipelineBlock(plan) || body.isAgg || !pipelineBlock(body) || len(body.order) > 0 && !body.phys.pkOrdered {
-		return nil, nil
-	}
-	base, bound := body.rels[0], body.phys.relBounds[0]
-	if base.srf != nil || base.cte != nil || base.derived != nil || bound != nil && bound.pk == nil {
-		return nil, nil
-	}
-	inner := *env
-	if rel.cte != nil {
-		i := *rel.cte
-		if env.ctes.modes[i] != cteInline || env.ctes.bindings[i].refs != 1 {
+	// Validate every edge before running any initializer or charging the scan.
+	var stages []pipelineStage
+	body, inner := plan, env
+	for {
+		rel := body.rels[0]
+		if rel.derived == nil || rel.derived.sel == nil || rel.lateral {
 			return nil, nil
 		}
-		inner.outer = env.ctes.outers[i]
+		if _, pushed := body.pushedFilter(0); pushed != nil {
+			return nil, nil
+		}
+		if rel.cte != nil {
+			i := *rel.cte
+			if env.ctes.modes[i] != cteInline || env.ctes.bindings[i].refs != 1 {
+				return nil, nil
+			}
+			frame := *inner
+			frame.outer = env.ctes.outers[i]
+			inner = &frame
+		}
+		body = rel.derived.sel
+		if body.isAgg || !pipelineBlock(body) {
+			return nil, nil
+		}
+		if body.rels[0].derived == nil {
+			break
+		}
+		if len(body.order) != 0 {
+			return nil, nil
+		}
+		stage := pipelineStage{plan: body, env: inner, left: -1}
+		if body.limit != nil {
+			stage.left = *body.limit
+		}
+		if body.offset != nil {
+			stage.skip = *body.offset
+		}
+		stages = append(stages, stage)
 	}
-	p := &inlinePipeline{plan: plan, env: env}
-	p.child = streamingCursor{eng: db, plan: body, env: &inner, meter: m, limit: body.limit}
+	base, bound := body.rels[0], body.phys.relBounds[0]
+	if base.srf != nil || base.cte != nil || bound != nil && bound.pk == nil || len(body.order) > 0 && !body.phys.pkOrdered || !pipelineBlock(plan) {
+		return nil, nil
+	}
+	slices.Reverse(stages)
+	p := &inlinePipeline{
+		plan: plan, env: env, stages: stages,
+		child: streamingCursor{eng: db, plan: body, env: inner, meter: m, limit: body.limit},
+	}
 	if !plan.isAgg {
 		p.left = *plan.limit
 		if p.left == 0 {
@@ -95,6 +133,15 @@ func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*i
 	}
 	if body.offset != nil {
 		p.child.offset = *body.offset
+	}
+	for i := len(p.stages) - 1; i >= 0; i-- {
+		stage := &p.stages[i]
+		start := m.Accrued
+		if err := db.runBlockBoundInits(stage.plan, env.params, env.ctes, m); err != nil {
+			return nil, err
+		}
+		stage.cost = m.Accrued - start
+		stage.row = make(storedRow, len(stage.plan.projections))
 	}
 	start := m.Accrued
 	if err := db.runBlockBoundInits(body, env.params, env.ctes, m); err != nil {
@@ -113,7 +160,7 @@ func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*i
 		}
 		m.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(store.pointFetches(b)))
 		p.child.scan = store.storeScan(b, body.phys.pkReverse)
-		p.input = make([]Value, len(body.projections))
+		p.scanRow = make(storedRow, len(body.projections))
 		if db.explainActual != nil {
 			p.child.profile = &p.pipelineCosts
 		} else {
@@ -125,16 +172,72 @@ func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*i
 	return p, nil
 }
 
+// Every projected input consumes at most one position per stage. This
+// also bounds speculative reads by the smallest remaining window.
+func (p *inlinePipeline) demand(n int) int {
+	for i := range p.stages {
+		if left := p.stages[i].left; left >= 0 && left < int64(n) {
+			n = int(left)
+		}
+	}
+	return n
+}
+
+func (s *pipelineStage) project(row storedRow, m *costMeter) (bool, error) {
+	start := m.Accrued
+	if f := s.plan.postJoinFilter(); f != nil {
+		keep, err := f.evalFilter(row, s.env, m)
+		s.filterCost += m.Accrued - start
+		if err != nil || !keep {
+			return false, err
+		}
+	}
+	if s.skip > 0 {
+		s.skip--
+		return false, nil
+	}
+	if s.left > 0 {
+		s.left--
+	}
+	start = m.Accrued
+	if err := m.Step(); err != nil {
+		return false, err
+	}
+	m.Charge(costs.RowProduced)
+	for i, expr := range s.plan.projections {
+		v, err := expr.eval(row, s.env, m)
+		if err != nil {
+			return false, err
+		}
+		s.row[i] = v
+	}
+	s.cost += m.Accrued - start
+	return true, nil
+}
+
 // nextInput leaves the next passing producer row in p.input.
 func (p *inlinePipeline) nextInput() (bool, error) {
 	m := p.child.meter
-	for {
+next:
+	for p.demand(1) > 0 {
 		start := m.Accrued
-		_, ok, err := p.child.nextProjected(p.input)
+		row, ok, err := p.child.nextProjected(p.scanRow)
 		p.producerCost += m.Accrued - start
 		if err != nil || !ok {
 			return false, err
 		}
+		for i := range p.stages {
+			stage := &p.stages[i]
+			keep, err := stage.project(row, m)
+			if err != nil {
+				return false, err
+			}
+			if !keep {
+				continue next
+			}
+			row = stage.row
+		}
+		p.input = row
 		if f := p.plan.postJoinFilter(); f != nil {
 			before := m.Accrued
 			keep, err := f.evalFilter(p.input, p.env, m)
@@ -148,6 +251,7 @@ func (p *inlinePipeline) nextInput() (bool, error) {
 		}
 		return true, nil
 	}
+	return false, nil
 }
 
 func (p *inlinePipeline) next() ([]Value, bool, error) {
@@ -182,19 +286,32 @@ func (p *inlinePipeline) record(profile *actualCostProfile) {
 	if profile == nil {
 		return
 	}
-	body := p.child.plan
+	for range p.stages {
+		profile.beginFrame()
+	}
+	total := p.producerCost
 	profile.beginFrame()
-	root, scan := selectActualRootNode(body), selectActualRelNode(body.rels[0])
-	if root != scan {
-		profile.record(scan, p.scanCost)
+	recordPipelineBlock(profile, p.child.plan, p.scanCost, p.filterCost, total)
+	for i := range p.stages {
+		stage := &p.stages[i]
+		child := total
+		total += stage.filterCost + stage.cost
+		recordPipelineBlock(profile, stage.plan, child, stage.filterCost, total)
 	}
-	if body.filter != nil && root != "Filter" {
-		profile.recordParent("Filter", p.scanCost+p.filterCost)
-	}
-	profile.recordParent(root, p.producerCost)
-	profile.endFrame()
-	profile.record(selectActualRelNode(p.plan.rels[0]), p.producerCost)
+	profile.record(selectActualRelNode(p.plan.rels[0]), total)
 	if p.plan.postJoinFilter() != nil {
-		profile.recordParent("Filter", p.producerCost+p.consumerFilter)
+		profile.recordParent("Filter", total+p.consumerFilter)
 	}
+}
+
+func recordPipelineBlock(profile *actualCostProfile, plan *selectPlan, child, filter, total int64) {
+	root, rel := selectActualRootNode(plan), selectActualRelNode(plan.rels[0])
+	if root != rel {
+		profile.record(rel, child)
+	}
+	if plan.postJoinFilter() != nil && root != "Filter" {
+		profile.recordParent("Filter", child+filter)
+	}
+	profile.recordParent(root, total)
+	profile.endFrame()
 }
