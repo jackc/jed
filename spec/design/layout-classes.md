@@ -556,7 +556,7 @@ its scratch. Keep the resolved output widths. A materialized CTE owns
 one immutable result. Each reference has its own selection and cursor.
 An inline reference still executes its own body in the declaring frame.
 
-Preserve the blocking phases. Finish the producer, then the consumer's
+For buffered results preserve the blocking phases. Finish the producer, then the consumer's
 filter, before evaluating a windowed projection or reducing aggregates.
 Charge the same logical rows, including the copy at each materialized
 CTE reference, and release them at the same points as the row buffers
@@ -575,10 +575,12 @@ spool admits rows individually to preserve its exact peak. A statement
 or lifetime cost ceiling keeps the ordinary parent evaluation. Point
 lookups and windows of at most one row skip batch allocation.
 
-This representation leaves materialization in place. Pipelining a
-single-use body could reduce peak memory and allow early termination.
-That change would need a cross-core decision on the work charged and
-errors visible when a parent stops reading partway through the body.
+For a [pipelined LIMIT](cost.md#limit-across-one-inline-relation), the
+producer can use the streaming typed scan. It hands one projected row
+to the parent and may reuse that row after the parent has filtered and
+projected it. No owned intermediate batches are required. Recheck cost
+headroom after each pull because the parent shares the meter. A failed
+speculative batch replays in scan order only as far as demanded.
 
 **Go computed aggregate operands.** Reuse the WHERE selection for
 numeric expressions that are safe to evaluate speculatively. A batch

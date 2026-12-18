@@ -219,7 +219,10 @@ appended, at:
   `JSON_TABLE`, `jed_*` catalog functions), which are bounded by an existing value
   or the catalog, once produced; each row of a `VALUES` body; each row a
   materialized CTE reference copies from the CTE's buffer; and each prefix row the
-  window-top-N lane collects. A derived table or an
+  window-top-N lane collects. In the single-use LIMIT pipeline
+  ([cost.md](cost.md), “LIMIT across one inline relation”), a producer row is
+  transient scan state. There is no relation buffer or admission for that row.
+  A collecting caller still admits each final output in order. Otherwise a derived table or an
   inline CTE body arrives charged as a projected result and is re-measured under the
   relation mask (the difference is released). Any of these non-base relations with a
   scan-pushed filter ([planner.md](planner.md) §3.2) is reserved exactly as above; the filter

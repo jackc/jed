@@ -275,6 +275,13 @@ the first select-list item), each with optional `ASC` / `DESC` and `NULLS FIRST`
 A `LIMIT` / `OFFSET` count is an integer literal or a bound parameter (`LIMIT $1 OFFSET $2`); a
 NULL count means no limit / no offset, and a negative one is an error (`2201W` / `2201X`), as in
 PostgreSQL.
+
+With a simple scan inside a derived table or a single-use inline CTE, an outer
+`LIMIT` can stop the scan as soon as enough rows pass the outer filter.
+Expressions on later rows may never run, so errors such as division by zero
+on those rows may never surface. A blocking sort can still require all rows.
+Use an outer `ORDER BY` when it matters which rows you get.
+
 Aggregates use PostgreSQL-style widening
 (for example, `sum` over `numeric` returns `numeric`, exact), and accept a leading `DISTINCT`
 (`count(DISTINCT x)`) and a trailing `FILTER (WHERE …)` (`count(*) FILTER (WHERE x > 0)`).

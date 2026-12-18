@@ -11,6 +11,8 @@ import {
   currentAttemptFrames,
   type Steps,
   type StepIterator,
+  sequenceSteps,
+  type SequenceSteps,
 } from "./execution.ts";
 import {
   evalExprMaybeSteps,
@@ -1287,6 +1289,7 @@ import {
   operandCol,
   pullStreamingScanEligible,
   streamingScanEligible,
+  callsHostKernel,
   vectorizedProjectEligible,
   vectorizedSpecEligible,
 } from "./session.ts";
@@ -1410,7 +1413,7 @@ export type SelectResult = {
 //     (positioned past the OFFSET) — emission pulls the next sorted row, charges rowProduced, and
 //     evaluates the projection list per windowed row, [0, end). So the output array is never built and a
 //     caller's early exit skips the projection (and rowProduced) of the rows it never pulls (§4/§7).
-export type EmitMode = "project" | "identity" | "final" | "sorted" | "columnar";
+export type EmitMode = "pipeline" | "project" | "identity" | "final" | "sorted" | "columnar";
 
 // Emitter describes how a SelectPlan's output rows are emitted (spec/design/streaming.md §4, S4): a
 // SELECT runs its blocking part (scan/join/WHERE/window/sort/GROUP BY/DISTINCT) into a buffer, then
@@ -1422,6 +1425,7 @@ export type EmitMode = "project" | "identity" | "final" | "sorted" | "columnar";
 // "final" start/end span the whole result; for "sorted" `sorted` is the streaming-sort output pull
 // iterator (positioned past the OFFSET) and [0, end) is the window.
 export type Emitter = {
+  pipeline?: SequenceSteps<Row>;
   rows: Value[][];
   start: number;
   end: number;
@@ -31507,6 +31511,80 @@ export class Engine {
     return { columnNames: plan.columnNames, columnTypes: typeNames(plan.columnTypes) };
   }
 
+  // One consumer over one inline scan (cost.md §3). Keep both windows
+  // independent, and leave the producer suspended while the caller owns a row.
+  private *pipelineRows(
+    plan: SelectPlan,
+    body: SelectPlan,
+    env: EvalEnv,
+    meter: Meter,
+    params: Value[],
+  ): SequenceSteps<Row> {
+    const rel = plan.rels[0]!;
+    const base = body.rels[0]!;
+    const inner = rel.cte === undefined ? env : { ...env, outer: env.ctes.outers[rel.cte]! };
+    const filter = postJoinFilter(plan);
+    const actual = { scan: 0n, filter: 0n };
+    let producer = 0n;
+    let consumerFilter = 0n;
+    let left = plan.limit!;
+    let skip = plan.offset ?? 0n;
+    if (left > 0n) {
+      const start = meter.accrued;
+      yield* this.runBlockBoundInitsSteps(body, params, env.ctes, meter);
+      const sb = body.phys.relBounds[0]!;
+      const bound = sb?.kind === "pk" ? buildKeyBound(sb.pk, params, inner.outer, []) : unboundedBound();
+      if (bound !== null) {
+        const store = this.relationSnap(base.db, base.tableName).store(base.tableName);
+        const units = yield* store.overlapScanUnitsSteps(bound, body.relMasks[0]!);
+        meter.charge(
+          COSTS.pageRead * BigInt(units.pages) +
+            COSTS.valueDecompress * BigInt(units.slabs) +
+            COSTS.indexFetch * BigInt(store.pointFetches(bound)),
+        );
+        actual.scan = producer = meter.accrued - start;
+        const input = streamRowsSteps(body, inner, meter, store, bound, false, null, actual);
+        try {
+          while (left > 0n) {
+            const before = meter.accrued;
+            const row = yield* input.nextSteps();
+            producer += meter.accrued - before;
+            if (row.done) break;
+            if (filter !== null) {
+              const at = meter.accrued;
+              const pass = yield* evalFilterSteps(filter, row.value, env, meter);
+              consumerFilter += meter.accrued - at;
+              if (!pass) continue;
+            }
+            if (skip > 0n) {
+              skip--;
+              continue;
+            }
+            left--;
+            meter.guard();
+            meter.charge(COSTS.rowProduced);
+            const value = yield* evalExpressionsSteps(plan.projections, row.value, env, meter);
+            yield { kind: "item", value };
+          }
+        } finally {
+          if (input.returnSteps !== undefined) yield* input.returnSteps();
+        }
+      } else {
+        actual.scan = producer = meter.accrued - start;
+      }
+    }
+    this.beginExplainActualFrame();
+    const root = selectActualRootNode(body);
+    const scan = selectActualRelNode(base);
+    if (root !== scan) this.recordExplainActual(scan, actual.scan);
+    if (body.filter !== null && root !== "Filter")
+      this.recordExplainActualParent("Filter", actual.scan + actual.filter);
+    this.recordExplainActualParent(root, producer);
+    this.endExplainActualFrame();
+    this.recordExplainActual(selectActualRelNode(rel), producer);
+    if (filter !== null) this.recordExplainActualParent("Filter", producer + consumerFilter);
+  }
+
   private execStreamingScan(
     plan: SelectPlan,
     env: EvalEnv,
@@ -33203,6 +33281,20 @@ export class Engine {
     env: EvalEnv,
     meter: Meter,
   ): Steps<Value[][]> {
+    if (em.mode === "pipeline") {
+      const input = sequenceSteps(em.pipeline!);
+      const out: Row[] = [];
+      try {
+        for (;;) {
+          const row = yield* input.nextSteps();
+          if (row.done) return out;
+          meter.admitRow(row.value);
+          out.push(row.value);
+        }
+      } finally {
+        if (input.returnSteps !== undefined) yield* input.returnSteps();
+      }
+    }
     if (em.mode === "final") return em.rows;
     if (em.mode === "sorted") {
       // The streaming sort's lazy output: pull every windowed row from the SortedRows iterator, charging
@@ -35473,6 +35565,11 @@ export class Engine {
     // A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
     // over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
     const fast = !whereContradiction(plan);
+    const body = pipelineBody(plan, env);
+    if (body !== null) {
+      const pipeline = this.pipelineRows(plan, body, env, meter, params);
+      return { mode: "pipeline", pipeline, rows: [], start: 0, end: 0 };
+    }
     if (fast && plan.phys.nearest !== null) {
       const start = meter.accrued;
       const rel = plan.rels[0]!;
@@ -59592,6 +59689,34 @@ function accVariableBytes(a: Acc): number {
     default:
       return 0;
   }
+}
+
+function pipelineBlock(plan: SelectPlan): boolean {
+  return (
+    plan.rels.length === 1 && plan.joins.length === 0 && !plan.isAgg && !plan.hasWindow &&
+    !plan.distinct && plan.distinctOn === 0 && plan.phys.nearest === null &&
+    !whereContradiction(plan) &&
+    (plan.filter === null || (discardSafe(plan.filter) && !callsHostKernel(plan.filter))) &&
+    plan.projections.every((p) => discardSafe(p) && !callsHostKernel(p))
+  );
+}
+
+function pipelineBody(plan: SelectPlan, env: EvalEnv): SelectPlan | null {
+  if (plan.limit === null || plan.order.length > 0 || plan.rels.length !== 1) return null;
+  const rel = plan.rels[0]!;
+  const body = rel.derived;
+  if (body?.kind !== "select" || rel.lateral) return null;
+  if (rel.cte !== undefined &&
+      (env.ctes.modes[rel.cte] !== "inline" || env.ctes.bindings[rel.cte]!.refs !== 1))
+    return null;
+  if (!pipelineBlock(plan) || pushedFilter(plan, 0).local !== null || !pipelineBlock(body))
+    return null;
+  const base = body.rels[0]!;
+  const bound = body.phys.relBounds[0]!;
+  if (base.srf !== undefined || base.derived !== undefined || base.cte !== undefined ||
+      (body.order.length > 0 && !body.phys.pkOrdered) || (bound !== null && bound.kind !== "pk"))
+    return null;
+  return body;
 }
 
 // discardSafe reports whether evaluating `e` leaves nothing behind, so a lane attempt that evaluated

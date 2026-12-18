@@ -19,8 +19,9 @@ type emitMode int
 const (
 	// emitProject: the buffer rows are unprojected — emission evaluates the projection list (charging
 	// its operator_evals) plus row_produced per windowed row.
-	emitProject emitMode = iota
-	emitTyped            // project on demand from a reader of immutable numeric batches
+	emitProject  emitMode = iota
+	emitPipeline          // pull through a single inline relation
+	emitTyped             // project on demand from a reader of immutable numeric batches
 	// emitIdentity: the buffer rows are already the projected output (the DISTINCT dedup projected
 	// them up front — the §3 asymmetry), so emission charges only row_produced per windowed row.
 	emitIdentity
@@ -62,6 +63,7 @@ const (
 //     projection, no full-width row) and charges row_produced per row (packed-leaf.md §11 Tracks
 //     A2–A4).
 type emitter struct {
+	pipeline   *inlinePipeline
 	typed      *typedProjection
 	precharged bool         // the limited join projection accrued during blocking work
 	identity   bool         // emitSorted stream already projected by DISTINCT
@@ -309,6 +311,24 @@ func (db *engine) execCostedNWayJoin(plan *selectPlan, env *evalEnv, meter *cost
 // a time instead; both charge the identical units in the identical order, so totals agree (§6).
 func (em emitter) drainEager(db *engine, plan *selectPlan, outer []storedRow, params []Value, ctes cteCtx, rng *stmtRng, meter *costMeter) ([][]Value, error) {
 	switch em.mode {
+	case emitPipeline:
+		defer em.pipeline.child.close()
+		var out [][]Value
+		for {
+			row, ok, err := em.pipeline.next()
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				break
+			}
+			if err := meter.admitRow(row); err != nil {
+				return nil, err
+			}
+			out = append(out, row)
+		}
+		em.pipeline.record(db.explainActual)
+		return out, nil
 	case emitTyped:
 		out := make([][]Value, 0, em.end)
 		for range em.end {
@@ -503,6 +523,9 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
 	// over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
 	fast := !plan.whereContradiction()
+	if pipe, err := db.openPipeline(plan, env, meter); err != nil || pipe != nil {
+		return emitter{mode: emitPipeline, pipeline: pipe}, err
+	}
 	if fast && plan.phys.nearest != nil {
 		return db.execGistNearest(plan, env, meter)
 	}

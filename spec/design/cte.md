@@ -121,6 +121,11 @@ planner.md) §3.4). The decision is made from the static count when the `WITH` i
 always inlined. Its rows are unchanged — it was inlined either way — and its cost changes only by the
 pushdowns its body now takes.
 
+Under a finite outer LIMIT an eligible single-reference inline body can be pulled
+one row at a time ([cost.md](cost.md), “LIMIT across one inline relation”).
+The reference keeps the declaration's outer frame. Multiple references, even with
+`NOT MATERIALIZED`, and materialized bodies keep the existing evaluation rules.
+
 ## 4. Errors
 
 | Condition | Code | Notes |

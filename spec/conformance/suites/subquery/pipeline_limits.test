@@ -1,0 +1,55 @@
+# Pin the two separate result ownership rules and error order of the LIMIT pipeline.
+# These are jed-specific accounting and evaluation checks (cost.md §3, memory.md §5).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, query.union, expr.arithmetic, types.i32, resource.cost_metering, resource.query_memory, resource.cost_limit
+
+statement ok
+CREATE TABLE pipe_t (id i32 PRIMARY KEY, n i32)
+
+statement ok
+INSERT INTO pipe_t VALUES (1, 10), (2, NULL), (3, 30), (4, 40), (5, 50), (6, 60)
+
+# Direct query pulls retain no relation or result buffer, even with an OFFSET.
+# max_query_memory_bytes: 1
+# max_cost: 10
+# cost: 9
+query I nosort
+SELECT id FROM (SELECT id FROM pipe_t ORDER BY id) d LIMIT 2 OFFSET 1
+----
+2
+3
+
+# max_cost: 9
+statement error 54P01
+SELECT id FROM (SELECT id FROM pipe_t ORDER BY id) d LIMIT 2 OFFSET 1
+
+# WITH still collects its two output rows (64 bytes per row).
+# max_query_memory_bytes: 128
+# cost: 9
+query I nosort
+WITH d AS (SELECT id FROM pipe_t ORDER BY id) SELECT id FROM d LIMIT 2 OFFSET 1
+----
+2
+3
+
+# max_query_memory_bytes: 127
+statement error 54P05
+WITH d AS (SELECT id FROM pipe_t ORDER BY id) SELECT id FROM d LIMIT 2 OFFSET 1
+
+# Inner projection precedes outer OFFSET and WHERE, including unused outputs.
+statement error 22012
+SELECT id FROM (SELECT id, 1/(id-1) AS v FROM pipe_t ORDER BY id) d LIMIT 1 OFFSET 1
+
+statement error 22012
+SELECT id FROM (SELECT id, 1/(id-1) AS v FROM pipe_t ORDER BY id LIMIT 3) d WHERE id > 1 LIMIT 1
+
+# Outer error on the first row precedes inner division by zero on the second.
+statement error 22003
+SELECT v+2147483647 FROM (SELECT 1/(2-id) AS v FROM pipe_t ORDER BY id) d LIMIT 2
+
+# A shared body stays outside this rule even when both references are inline.
+statement error 22012
+WITH d AS NOT MATERIALIZED (SELECT 1/(id-4) AS v FROM pipe_t ORDER BY id) (SELECT v FROM d LIMIT 1) UNION ALL (SELECT v FROM d LIMIT 1)
+
+# A materialization fence still evaluates the whole body.
+statement error 22012
+WITH d AS MATERIALIZED (SELECT 1/(id-4) AS v FROM pipe_t ORDER BY id) SELECT v FROM d LIMIT 1

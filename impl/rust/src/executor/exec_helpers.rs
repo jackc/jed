@@ -533,6 +533,7 @@ pub(crate) struct BufferedScan {
 
 /// The lazy emission state of a [`BufferedScan`] (spec/design/streaming.md §4).
 pub(crate) enum BufState {
+    Pipeline(Box<pipeline::Pipeline>),
     Spool {
         rows: crate::spill_buffer::SpoolReader,
         remaining: usize,
@@ -612,6 +613,7 @@ impl crate::cursor::RowStream for BufferedScan {
                 &mut self.meter,
             )?;
             self.state = match emitter {
+                Emitter::Pipeline(pipe) => BufState::Pipeline(pipe),
                 Emitter::Spool {
                     rows,
                     remaining,
@@ -687,6 +689,17 @@ impl crate::cursor::RowStream for BufferedScan {
             };
         }
         match &mut self.state {
+            BufState::Pipeline(pipe) => {
+                let env = EvalEnv {
+                    exec: &self.engine,
+                    params: &self.params,
+                    outer: &[],
+                    rng: &self.rng,
+                    ctes: CteCtx::empty(),
+                    host_batch: None,
+                };
+                pipe.next(&self.plan, &env, &mut self.meter)
+            }
             BufState::Spool {
                 rows,
                 remaining,

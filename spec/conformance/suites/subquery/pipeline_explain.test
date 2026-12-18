@@ -1,0 +1,54 @@
+# Inclusive ANALYZE charges at a pipelined boundary (cost.md §3).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, expr.arithmetic, types.i32, resource.cost_metering, query.explain, query.explain_analyze
+
+statement ok
+CREATE TABLE pipe_t (id i32 PRIMARY KEY, n i32)
+
+statement ok
+INSERT INTO pipe_t VALUES (1, 10), (2, NULL), (3, 30), (4, 40), (5, 50), (6, 60)
+
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT v+1 FROM (SELECT n*2 AS v FROM pipe_t WHERE n>0 ORDER BY id LIMIT 4) d WHERE v>20 LIMIT 1
+----
+0
+Analyze
+cost=15 rows=1
+1
+21
+15
+1
+Limit
+limit=1
+1
+21
+15
+2
+Filter
+conjuncts=1
+1
+19
+13
+3
+Subquery d
+-
+2
+17
+11
+4
+Limit
+limit=4
+2
+17
+11
+5
+Filter
+conjuncts=1
+2
+13
+7
+6
+Scan pipe_t
+Full scan; touched=2; ordered: pk ordered
+6
+7
+4

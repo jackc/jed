@@ -3098,6 +3098,57 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_pipe_derived"
+description = "Short outer window over a computed derived column"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id,v+id FROM (SELECT id,p*q AS v FROM t) d WHERE v>0 LIMIT 100 OFFSET 50"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 100
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_pipe_cte"
+description = "Short outer window over an inline CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH d AS (SELECT id,p*q AS v FROM t) SELECT id,v+id FROM d WHERE v>0 LIMIT 100 OFFSET 50"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 100
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_pipe_materialized"
+description = "Short outer window over a materialized CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH d AS MATERIALIZED (SELECT id,p*q AS v FROM t) SELECT id,v+id FROM d WHERE v>0 LIMIT 100 OFFSET 50"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 100
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_relation_chain"
 description = "Aggregate over two successive numeric derived tables"
 dataset = "scratch"

@@ -798,6 +798,7 @@ function* streamRowsSequence(
     | { kind: "deferred"; key: Uint8Array }
     | { kind: "prefetched"; row: Row | undefined }
     | null,
+  actual?: { scan: bigint; filter: bigint },
 ): SequenceSteps<Value[]> {
   if (empty || sp.limit === 0n) return;
   const offset = sp.offset ?? 0n;
@@ -842,13 +843,17 @@ function* streamRowsSequence(
       if (shouldCooperate()) yield COOPERATE;
       meter.guard(); // enforce the cost ceiling per scanned row (CLAUDE.md §13)
       meter.charge(COSTS.storageRowRead);
+      if (actual) actual.scan += COSTS.storageRowRead;
       // Materialize the touched columns left unfetched by the lazy load (large-values.md §14); the chain
       // reads were already metered in the up-front block (cost.md §3).
       const row = yield* store.resolveColumnsSteps(rawRow, sp.relMasks[0]!);
       if (sp.filter !== null) {
         if (at >= 0) ra!.setRow(ra!.filter, at, env, meter);
+        const before = meter.accrued;
         const passes = evalFilterMaybeSteps(sp.filter, row, filterEnv, meter);
-        if (!(isPendingEval(passes) ? yield* passes : passes)) continue;
+        const keep = isPendingEval(passes) ? yield* passes : passes;
+        if (actual) actual.filter += meter.accrued - before;
+        if (!keep) continue;
       }
       // A row of the previous kept row's ON-key run is dropped unprojected, as after the sort
       // (grammar.md §11.1).
@@ -915,6 +920,7 @@ function* bufferedRowsSequence(
   params: Value[],
 ): SequenceSteps<Value[]> {
   const em = yield* engine.execSelectEmitSteps(plan, env, meter, params);
+  if (em.mode === "pipeline") return yield* em.pipeline!;
   if (em.mode === "final") {
     // Already projected + charged — hand each row out (no further cost); it leaves engine ownership,
     // so its query-memory charge is released (memory.md §5.3).
@@ -1104,6 +1110,6 @@ export function isAttachmentScope(q: string | undefined): boolean {
 
 // callsHostKernel reports whether e calls a host kernel: a preloaded host function's, or a function
 // definition's bound to one (funcdef.ts).
-function callsHostKernel(e: RExpr): boolean {
+export function callsHostKernel(e: RExpr): boolean {
   return exprCallsHostFunction(e) || rexprCallsHostDef(e);
 }

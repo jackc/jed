@@ -48,6 +48,14 @@ func main() {
 	}
 	fmt.Printf("balance = %d\n", balance)
 
+	// A finite outer window can stop a single-use inline scan early.
+	const sample = "WITH a AS (SELECT name, balance FROM account) SELECT name FROM a WHERE balance > 0 LIMIT 1"
+	var name string
+	if err := db.QueryRow(ctx, sample).Scan(&name); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("an account with a positive balance:", name)
+
 	// A LEFT JOIN keeps requests for unknown IDs. Count those with no match.
 	const unmatched = `SELECT count(*) AS missing
 FROM (VALUES ($1::i32), ($2::i32)) AS requested(id)

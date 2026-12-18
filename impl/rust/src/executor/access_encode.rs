@@ -9148,7 +9148,7 @@ fn projects_only_columns(plan: &SelectPlan) -> bool {
 
 /// Whether the plan's projections or WHERE call a host function, by the walk index dependencies use
 /// (`walk_host_calls`).
-fn calls_host_function(plan: &SelectPlan) -> bool {
+pub(crate) fn calls_host_function(plan: &SelectPlan) -> bool {
     plan.filter
         .get()
         .is_some_and(|f| rexpr_calls_host_callback(f) || rexpr_calls_host_def(f))

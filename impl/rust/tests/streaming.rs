@@ -984,3 +984,14 @@ fn database_query_prepared_convenience_streams() {
         ]
     );
 }
+
+#[test]
+fn inline_limit_only_charges_and_evaluates_the_requested_prefix() {
+    let db = seeded(8);
+    let mut s = db.session(SessionOptions::default());
+    let sql = "SELECT v FROM (SELECT 10/(id-2) AS v FROM t ORDER BY id) d LIMIT 3";
+    let mut rows = s.query(sql, &[]).unwrap();
+    assert!(rows.next().unwrap().is_ok());
+    assert_eq!(rows.cost(), 6);
+    assert!(rows.next().unwrap().is_err());
+}

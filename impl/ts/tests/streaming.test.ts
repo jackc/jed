@@ -982,3 +982,17 @@ test("prepared query mid-drain cost abort surfaces", () => {
   cursor.close();
   assert.equal(code, "54P01", "a mid-drain cost abort must surface");
 });
+
+test("inline LIMIT only charges and evaluates the requested prefix", () => {
+  const s = seededKV(8).session();
+  const rows = s.query("SELECT v FROM (SELECT 10/(id-2) AS v FROM t ORDER BY id) d LIMIT 3");
+  try {
+    const it = rows[Symbol.iterator]();
+    assert.deepEqual(it.next().value, [intValue(-10n)]);
+    assert.equal(rows.cost, 6n);
+    assert.throws(() => it.next(), EngineError);
+  } finally {
+    rows.close();
+    s.close();
+  }
+});

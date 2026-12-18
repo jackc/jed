@@ -1286,6 +1286,42 @@ capability.
 `query/limit_offset.test` pins the full/PK cases; `query/bounded_limit_streaming.test` pins ordered
 index, interval-set, GIN, GiST, compatible-order, and blocking-order cases cross-core.
 
+### LIMIT across one inline relation
+
+A finite outer LIMIT can bound the work **inside** a derived table or inline CTE.
+This lets a small prefix avoid both the cost and the memory of a complete intermediate.
+Apply this rule after planning and pushdown, under all of these conditions.
+
+- The consumer is a SELECT with a LIMIT and no ORDER BY. Its sole input is a
+  non-lateral derived SELECT or a single-reference inline CTE planned at the reference
+  ([cte.md §3](cte.md)). There is no separate scan-pushed relation filter. Use the
+  residual WHERE, so a predicate moved into the body runs only there.
+- The producer reads one base table through a full scan or one contiguous primary-key
+  bound. Its optional ORDER BY must be served by primary-key order in either direction.
+  It can have its own WHERE, OFFSET and LIMIT.
+- Neither block has a join, grouping, aggregate, window, DISTINCT (including ON),
+  nearest scan or proven WHERE contradiction. Both blocks' filters and projections
+  must pass the aggregate attempt's discard-safety test and contain no host kernel
+  calls. This keeps volatile effects and batched host calls on their existing paths.
+
+The consumer opens the producer on demand. Outer LIMIT 0 skips producer setup
+including its block-local bound initializers and page block. Earlier planning and
+statement initialization still apply. On open run the producer's bound initializers
+and charge the usual full contiguous scan block, even for an inner LIMIT 0.
+Use one running meter. Each input row takes the streaming scan checkpoint,
+storage charge and WHERE. After the inner OFFSET, charge inner `row_produced` and
+evaluate **all** producer projections in order, even on rows the consumer rejects.
+Apply the residual filter, count passing rows towards the outer OFFSET, then take
+the output checkpoint, charge outer `row_produced` and project. Stop before the next
+read at either limit or on cursor close. There is no `cte_scan_row` or second
+charge for the producer total. Only reached evaluations can raise row errors.
+A consumer error can consequently precede an error in a later producer row.
+
+ANALYZE uses the same pulls. The producer subtree includes only its own work,
+the relation node includes that producer total, the consumer Filter adds its
+predicate work and Limit includes output work. The plan and estimates are unchanged.
+See `subquery/pipeline.test`.
+
 ### GiST distance ordering
 
 A [nearest scan](gist.md#62-host-distance-ordering-knn) charges for the

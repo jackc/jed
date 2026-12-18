@@ -128,7 +128,7 @@ Cursor.close()                           # release the pinned snapshot (§5); id
 ```
 
 `Rows` becomes a thin wrapper that delegates `next()`/`column_names()`/`cost()`/`close()` to its
-`Cursor`. The cursor comes in two shapes, chosen by the plan:
+`Cursor`. The plan determines how the cursor produces rows.
 
 - **`Streaming`** — the non-blocking single-table pipeline (single table, no join, aggregate,
   `DISTINCT`, or window). It holds a **pull B-tree scan cursor** (§5) and runs scan → resolve
@@ -139,6 +139,12 @@ Cursor.close()                           # release the pinned snapshot (§5); id
   projection of bare columns keeps the columnar lane, whose gather is its output
   ([memory.md](memory.md) §5.4). Peak memory is one row (plus the scan's root→leaf path of pinned
   nodes). A caller that stops early faults no further leaves and produces no further rows.
+- **One inline relation under LIMIT** — the SELECT emitter can pull directly from a
+  base scan through a derived table or inline CTE ([cost.md](cost.md), “LIMIT across
+  one inline relation”). Each pull advances both windows until one output is ready
+  or either side ends. The scan position and the two windows survive a pull. This
+  also applies when an enclosing operation drains the emitter. A deferred statement
+  such as WITH retains its usual host cursor boundary.
 - **`Buffered`** — every plan with a blocking operator (`ORDER BY` the scan doesn't satisfy,
   `DISTINCT`, aggregate/`GROUP BY`, window, multi-table join, set operation, `VALUES`, a
   materialized CTE). On first `next()` it runs the blocking part to completion into its existing

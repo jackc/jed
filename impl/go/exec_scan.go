@@ -541,6 +541,7 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 // path — so a fully-drained streaming query observes the same rows + total cost (streaming.md §6),
 // while a caller that stops early reads (and charges) less.
 type streamingCursor struct {
+	profile  *pipelineCosts // ANALYZE only
 	eng      *engine
 	plan     *selectPlan
 	env      *evalEnv
@@ -573,6 +574,12 @@ type streamingCursor struct {
 }
 
 func (c *streamingCursor) nextRow() ([]Value, bool, error) {
+	return c.nextProjected(nil)
+}
+
+// A single inline consumer supplies a reusable projection buffer. Host
+// pulls leave it nil so that each returned row owns its slices.
+func (c *streamingCursor) nextProjected(dst []Value) ([]Value, bool, error) {
 	if c.done {
 		return nil, false, nil
 	}
@@ -615,7 +622,7 @@ func (c *streamingCursor) nextRow() ([]Value, bool, error) {
 						return nil, false, err
 					}
 					c.produced++
-					return c.typed.row(output), true, nil
+					return c.typed.row(output, dst), true, nil
 				}
 			}
 			if c.selection != nil {
@@ -637,6 +644,9 @@ func (c *streamingCursor) nextRow() ([]Value, bool, error) {
 			return nil, false, err
 		}
 		c.meter.Charge(costs.StorageRowRead)
+		if c.profile != nil {
+			c.profile.scanCost += costs.StorageRowRead
+		}
 		// Materialize the touched columns left unfetched by the lazy load (large-values.md §14); the
 		// chain reads were already metered in the up-front block (cost.md §3).
 		if c.point != nil {
@@ -657,11 +667,15 @@ func (c *streamingCursor) nextRow() ([]Value, bool, error) {
 			if at >= 0 {
 				c.ahead.setRow(c.ahead.filter, at, c.env, c.meter)
 			}
+			before := c.meter.Accrued
 			var v bool
 			if k := c.plan.filterKernel(); k != nil {
 				v, err = k.evalFilter(row, filterEnv, c.meter)
 			} else {
 				v, err = c.plan.filter.evalFilter(row, filterEnv, c.meter)
+			}
+			if c.profile != nil {
+				c.profile.filterCost += c.meter.Accrued - before
 			}
 			if err != nil {
 				return nil, false, err
@@ -716,7 +730,10 @@ func (c *streamingCursor) nextRow() ([]Value, bool, error) {
 		if at >= 0 {
 			c.ahead.setRow(c.ahead.project, at, c.env, c.meter)
 		}
-		projected := make([]Value, len(c.plan.projections))
+		projected := dst
+		if projected == nil {
+			projected = make([]Value, len(c.plan.projections))
+		}
 		for i, p := range c.plan.projections {
 			var v Value
 			if k := c.plan.projectionKernel(i); k != nil {
@@ -823,6 +840,8 @@ func (c *bufferedScanCursor) nextRow() ([]Value, bool, error) {
 		}
 	}
 	switch c.em.mode {
+	case emitPipeline:
+		return c.em.pipeline.next()
 	case emitTyped:
 		if c.idx >= c.em.end {
 			c.done = true
@@ -972,6 +991,10 @@ func (c *bufferedScanCursor) costAccrued() int64 { return c.meter.Accrued }
 func (c *bufferedScanCursor) close() {
 	c.done = true
 	c.em.typed = nil
+	if c.em.pipeline != nil {
+		c.em.pipeline.child.close()
+		c.em.pipeline = nil
+	}
 	if c.ran && c.em.mode == emitSorted && c.em.sorted != nil {
 		c.em.sorted.close()
 	}
@@ -1327,7 +1350,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 									cols[j].copySlot(i, &typed.batch.columns[o.expr.slot], at)
 								}
 							} else {
-								projected := typed.row(at)
+								projected := typed.row(at, nil)
 								if err := meter.admitRow(projected); err != nil {
 									return false, err
 								}

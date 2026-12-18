@@ -14,6 +14,12 @@ try {
   const row = await db.get('SELECT balance FROM account WHERE id = $1', 1);
   console.log(`balance = ${row?.balance}`);
 
+  // A finite outer window can stop a single-use inline scan early.
+  const sample = await db.get(
+    'WITH a AS (SELECT name, balance FROM account) SELECT name FROM a WHERE balance > 0 LIMIT 1'
+  );
+  console.log('an account with a positive balance:', sample?.name);
+
   // A LEFT JOIN keeps requests for unknown IDs. Count those with no match.
   const unmatched = `SELECT count(*) AS missing
 FROM (VALUES ($1::i32), ($2::i32)) AS requested(id)

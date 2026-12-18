@@ -132,8 +132,10 @@ func (s *typedScan) prepare(first, rows int, reverse bool, passed int64) bool {
 	return true
 }
 
-func (s *typedScan) row(i int) []Value {
-	row := make([]Value, len(s.output))
+func (s *typedScan) row(i int, row []Value) []Value {
+	if row == nil {
+		row = make([]Value, len(s.output))
+	}
 	for j := range s.output {
 		o := &s.output[j]
 		switch {

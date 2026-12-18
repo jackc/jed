@@ -477,6 +477,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     expression subqueries and CTEs. Each materialized CTE reader has
     its own selection
     ([layout-classes.md §7.6](spec/design/layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)).
+    All three cores can pull through one derived table or single-use inline CTE
+    under a finite LIMIT over a full or contiguous PK scan ([cost.md](spec/design/cost.md#limit-across-one-inline-relation)).
     Float addition, subtraction, multiplication and division use the
     resolved width before the ordered reductions. Go 1.28
     handles hardware selection and emulation.

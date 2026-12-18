@@ -99,6 +99,7 @@ pub(crate) use exec_emit::FkKeyedTarget;
 mod exec_scan;
 mod fold;
 mod hash_join;
+mod pipeline;
 pub(crate) use hash_join::*;
 mod estimate_plan;
 mod execute;
@@ -351,6 +352,7 @@ pub(crate) struct SelectResult {
 /// identical units at the identical sites, so a fully-drained query observes the same rows + total
 /// cost (streaming.md §6).
 pub(crate) enum Emitter {
+    Pipeline(Box<pipeline::Pipeline>),
     Spool {
         rows: crate::spill_buffer::SpoolReader,
         remaining: usize,
@@ -371,7 +373,9 @@ pub(crate) enum Emitter {
     /// A fully-formed result the special input-streaming paths (`exec_streaming_scan` /
     /// `exec_index_order_scan` / `exec_streaming_join`) already projected AND charged `row_produced`
     /// for. Emission just hands the rows out — no further charge.
-    Final { rows: Vec<Vec<Value>> },
+    Final {
+        rows: Vec<Vec<Value>>,
+    },
     /// The streaming external sort's output, yielded **lazily** from the [`SortedRows`] pull iterator
     /// (spec/design/streaming.md §4/§7) — positioned past the `OFFSET`, with `remaining` windowed rows
     /// still to emit. Each emission pulls the next sorted row, charges `row_produced`, and evaluates

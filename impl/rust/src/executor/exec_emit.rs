@@ -563,6 +563,9 @@ impl Engine {
         // runs over an empty FROM (materialize_rel reads nothing), so aggregates still see their
         // empty input.
         let fast = !plan.where_contradiction();
+        if let Some(pipe) = pipeline::Pipeline::open(plan, &env, meter)? {
+            return Ok(Emitter::Pipeline(pipe));
+        }
         if fast && let Some(nearest) = &plan.phys.nearest {
             // Keep GiST search scratch off the recursive SELECT stack (nested WITH).
             return outline(|| self.exec_gist_nearest(plan, nearest, &env, meter));

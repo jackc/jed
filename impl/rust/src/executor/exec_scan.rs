@@ -2581,6 +2581,25 @@ impl Engine {
         // (spec/design/cost.md §7.1).
         outline(|| {
             let out_rows = match emitter {
+                Emitter::Pipeline(mut pipe) => {
+                    let env = EvalEnv {
+                        exec: self,
+                        params,
+                        outer,
+                        rng: &stmt_rng,
+                        ctes,
+                        host_batch: None,
+                    };
+                    let mut out = Vec::new();
+                    while let Some(row) = pipe.next(plan, &env, &mut meter)? {
+                        meter.admit_row(&row)?;
+                        out.push(row);
+                    }
+                    if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
+                        pipe.record(plan, profile);
+                    }
+                    out
+                }
                 Emitter::Spool {
                     mut rows,
                     remaining,

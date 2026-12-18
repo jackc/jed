@@ -238,6 +238,7 @@
 #   leaf_group — grouped packed folds agree with expression keys across widths and cardinalities.
 #   leaf_dense_group — direct integer grouping agrees with expression keys across a late key collision.
 #   leaf_project — bare column selections agree with expression projections.
+#   leaf_pipeline — compare two independent windows with a materialized control.
 #   leaf_relation — numeric results crossing derived, CTE and expression subquery boundaries.
 #   leaf_typed — checked arithmetic and comparisons versus CASE and blocking sorts.
 #   leaf_stream — streaming windows agree with a blocking sort over the same key.
@@ -465,6 +466,7 @@ DISK_SCENARIOS = {
   "leaf_project" => [{}],
   "leaf_stream" => [{}],
   "leaf_typed" => [{}],
+  "leaf_pipeline" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_relation" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_small" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_float" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
@@ -7101,6 +7103,27 @@ def gen_leaf_project(seed)
   out.join("\n") + "\n"
 end
 
+# Keep the predicate above the inner window. Compare each prefix against
+# a CASE predicate over the same rows behind a materialization fence.
+def gen_leaf_pipeline(seed)
+  extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_pk_scan
+             query.limit query.offset query.limit_short_circuit expr.case]
+  out, rows, str = seed_leaf_projections(seed, "two windows across an inline scan", extra)
+  [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
+    body = "SELECT id,(k%47)*v AS z FROM t WHERE id>=10 ORDER BY id #{dir} LIMIT 930 OFFSET 27"
+    window = input.select { |id,| id >= 10 }.drop(27).take(930)
+    expected = window.filter_map do |id, k, _, v|
+      z = k && v && k.remainder(47) * v
+      [id, z + id] if z&.positive?
+    end.drop(67).take(39).flatten.map(&str)
+    suffix = "LIMIT 39 OFFSET 67"
+    q(out, "II", "SELECT id,z+id FROM (#{body}) d WHERE z>0 #{suffix}", expected)
+    q(out, "II", "WITH d AS (#{body}) SELECT id,z+id FROM d WHERE z>0 #{suffix}", expected)
+    q(out, "II", "WITH d AS MATERIALIZED (#{body}) SELECT id,z+id FROM d WHERE CASE WHEN z>0 THEN TRUE ELSE FALSE END #{suffix}", expected)
+  end
+  out.join("\n") + "\n"
+end
+
 # Compare a direct fold with the same expression passed through differently
 # owned buffers. Each reference of the shared result sees a different subset.
 def gen_leaf_relation(seed)
@@ -9153,6 +9176,7 @@ SCENARIOS = {
   "leaf_project" => method(:gen_leaf_project),
   "leaf_stream" => method(:gen_leaf_stream),
   "leaf_typed" => method(:gen_leaf_typed),
+  "leaf_pipeline" => method(:gen_leaf_pipeline),
   "leaf_relation" => method(:gen_leaf_relation),
   "leaf_small" => method(:gen_leaf_small),
   "leaf_float" => method(:gen_leaf_float),

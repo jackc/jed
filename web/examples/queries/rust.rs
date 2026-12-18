@@ -24,6 +24,12 @@ fn main() -> jed::Result<()> {
         db.query_row("SELECT balance FROM account WHERE id = $1", (1,), |row| row.get(0))?;
     println!("balance = {balance:?}");
 
+    // A finite outer window can stop a single-use inline scan early.
+    let sample = "WITH a AS (SELECT name, balance FROM account) SELECT name FROM a WHERE balance > 0 LIMIT 1";
+    if let Some(name) = db.query_row(sample, (), |row| row.get::<String>(0))? {
+        println!("an account with a positive balance: {name}");
+    }
+
     // A LEFT JOIN keeps requests for unknown IDs. Count those with no match.
     let unmatched = "SELECT count(*) AS missing
 FROM (VALUES ($1::i32), ($2::i32)) AS requested(id)

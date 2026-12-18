@@ -1,0 +1,100 @@
+# A finite consumer pulls a single inline relation (cost.md §3).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, expr.arithmetic, expr.like, types.text, types.i32, resource.cost_metering
+
+statement ok
+CREATE TABLE pipe_t (id i32 PRIMARY KEY, n i32)
+
+statement ok
+INSERT INTO pipe_t VALUES (1, 10), (2, NULL), (3, 30), (4, 40), (5, 50), (6, 60)
+
+# Page + three storage reads + three inner outputs + two outer outputs.
+# cost: 9
+query I nosort
+SELECT id FROM (SELECT id FROM pipe_t ORDER BY id) d LIMIT 2 OFFSET 1
+----
+2
+3
+
+# cost: 9
+query I nosort
+WITH d AS (SELECT id FROM pipe_t ORDER BY id) SELECT id FROM d LIMIT 2 OFFSET 1
+----
+2
+3
+
+# Inner OFFSET skips 6. The outer filter sees 5,4,3,2 and skips its first match.
+# cost: 15
+query I nosort
+WITH d AS NOT MATERIALIZED (SELECT n FROM pipe_t ORDER BY id DESC LIMIT 4 OFFSET 1) SELECT n FROM d WHERE n > 30 LIMIT 2 OFFSET 1
+----
+40
+
+# The outer predicate on a computed output must see only the prefix it needs.
+# The division by zero in the next input row is never reached.
+query I nosort
+SELECT v FROM (SELECT 12/(id-4) AS v FROM pipe_t ORDER BY id) d WHERE v < -4 LIMIT 2
+----
+-6
+-12
+
+query I nosort
+WITH d AS NOT MATERIALIZED (SELECT 12/(id-4) AS v FROM pipe_t ORDER BY id) SELECT v FROM d WHERE v < -4 LIMIT 2
+----
+-6
+-12
+
+# A requested row still traps.
+statement error 22012
+SELECT v FROM (SELECT 12/(id-4) AS v FROM pipe_t ORDER BY id) d WHERE v < -4 LIMIT 3
+
+# The outer sort needs every input.
+statement error 22012
+SELECT v FROM (SELECT 12/(id-4) AS v FROM pipe_t ORDER BY id) d ORDER BY v LIMIT 1
+
+# Empty consumer versus empty producer.
+# cost: 0
+query I nosort
+SELECT v FROM (SELECT 1/(id-1) AS v FROM pipe_t ORDER BY id) d LIMIT 0
+----
+
+# cost: 1
+query I nosort
+SELECT id FROM (SELECT id FROM pipe_t ORDER BY id LIMIT 0) d LIMIT 1
+----
+
+# A materialized reference pays all six reads, outputs and CTE scan charges.
+# cost: 20
+query I nosort
+WITH d AS MATERIALIZED (SELECT id FROM pipe_t ORDER BY id) SELECT id FROM d LIMIT 1
+----
+1
+
+# A contiguous bound and two independent windows.
+query I nosort
+SELECT n FROM (SELECT n FROM pipe_t WHERE id >= 2 ORDER BY id DESC LIMIT 3 OFFSET 2) d LIMIT 2 OFFSET 1
+----
+30
+NULL
+
+# A predicate moved into the producer is paid once. The scan stops at id 3.
+# cost: 9
+query I nosort
+SELECT n FROM (SELECT n FROM pipe_t ORDER BY id) d WHERE n > 10 LIMIT 1
+----
+30
+
+# The input can also carry variable-width and NULL values. The producer
+# window keeps the LIKE predicate at the consumer.
+statement ok
+CREATE TABLE pipe_s (id i32 PRIMARY KEY, s text)
+
+statement ok
+INSERT INTO pipe_s VALUES (1, 'red'), (2, NULL), (3, 'rose'), (4, 'green'), (5, 'ruby')
+
+query TI nosort
+WITH d AS (SELECT s,id*2 AS v FROM pipe_s ORDER BY id LIMIT 5) SELECT s,v FROM d WHERE s LIKE 'r%' LIMIT 2 OFFSET 1
+----
+rose
+6
+ruby
+10
