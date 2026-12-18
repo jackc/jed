@@ -2,18 +2,103 @@ package jed
 
 import (
 	"math"
+	"reflect"
 	"testing"
 )
+
+func TestLeafTypedBlockHeader(t *testing.T) {
+	var r typedRelation
+	header := reflect.TypeOf(r.blocks).Elem().Size()
+	if maxSize := 4 * reflect.TypeFor[int]().Size(); header > maxSize {
+		t.Fatalf("retained header uses %d bytes, want at most %d for count and column slice", header, maxSize)
+	}
+}
+
+// The predicate loop compares a pair at one position directly. Check it
+// against the general key comparator with sparse masks and a partial tail.
+func TestLeafTypedComparison(t *testing.T) {
+	for _, tc := range []struct {
+		left, right scalarType
+		a, b        []Value
+	}{
+		{
+			scalarInt16, scalarInt64,
+			[]Value{IntValue(math.MinInt16), IntValue(1), IntValue(0)},
+			[]Value{IntValue(math.MinInt64), IntValue(1), IntValue(math.MaxInt64)},
+		},
+		{
+			scalarInt64, scalarInt32,
+			[]Value{IntValue(-1), IntValue(math.MaxInt64), IntValue(math.MinInt64)},
+			[]Value{IntValue(-1), IntValue(math.MaxInt32), IntValue(0)},
+		},
+		{
+			scalarFloat32, scalarFloat64,
+			[]Value{Float32Value(0), Float32Value(float32(math.NaN())), Float32Value(1)},
+			[]Value{Float64Value(math.Copysign(0, -1)), Float64Value(math.Inf(1)), Float64Value(math.NaN())},
+		},
+		{
+			scalarText, scalarText,
+			[]Value{TextValue(""), TextValue("東京"), TextValue("café")},
+			[]Value{TextValue(""), TextValue("大阪"), TextValue("cat")},
+		},
+	} {
+		block, ok := newTypedBlock([]colType{{Scalar: tc.left}, {Scalar: tc.right}})
+		if !ok {
+			t.Fatal(tc.left, tc.right)
+		}
+		block.rows = typedBatchRows - 11
+		a, b := &block.columns[0], &block.columns[1]
+		var active [4]uint64
+		var charge int64
+		for i := range block.rows {
+			l, r := tc.a[i%3], tc.b[i%3]
+			if i%7 == 0 {
+				l = NullValue()
+			}
+			if i%11 == 0 {
+				r = NullValue()
+			}
+			a.put(i, l)
+			b.put(i, r)
+			if i%5 != 0 {
+				active[i/64] |= 1 << (63 - i%64)
+				if tc.left == scalarText && !a.missing(i) && !b.missing(i) {
+					// Shorter text lengths are 0, 2 and 3 characters.
+					charge += int64(i%3) * costs.VarlenCompare
+				}
+			}
+		}
+		for _, op := range []binaryOp{opEq, opNe, opLt, opLe, opGt, opGe} {
+			var want leafTruth
+			for i := range block.rows {
+				bit := uint64(1) << (63 - i%64)
+				if active[i/64]&bit == 0 || a.missing(i) || b.missing(i) {
+					continue
+				}
+				if typedMatch(op, a.compare(i, b, i)) {
+					want.yes[i/64] |= bit
+				} else {
+					want.no[i/64] |= bit
+				}
+			}
+			p := predicateBatch{native: &typedBatch{typedBlock: block}}
+			x := typedComparison{left: &typedExpr{slot: 0}, right: &typedExpr{slot: 1}, op: op}
+			if got := x.eval(&p, &active, false); p.failed || got != want || p.charge != charge {
+				t.Fatalf("%v %v %v: got %+v charge %d failed %v, want %+v charge %d", tc.left, op, tc.right, got, p.charge, p.failed, want, charge)
+			}
+		}
+	}
+}
 
 // Compare the native reductions with per-slot arithmetic at every tail
 // length. Reuse the buffers with different selections and NULL patterns.
 func TestLeafMultiTypedBatch(t *testing.T) {
 	schema := []colType{{Scalar: scalarInt16}, {Scalar: scalarInt32}, {Scalar: scalarInt64}, {Scalar: scalarFloat32}, {Scalar: scalarFloat64}}
-	b, ok := newTypedBatch(schema)
+	b, ok := newTypedBlock(schema)
 	if !ok {
 		t.Fatal("rejected numeric layouts")
 	}
-	if _, ok := newTypedBatch([]colType{{Scalar: scalarBool}}); ok {
+	if _, ok := newTypedBlock([]colType{{Scalar: scalarBool}}); ok {
 		t.Fatal("accepted unsupported layout")
 	}
 	for j, limit := range []int64{math.MaxInt16, math.MaxInt32} {

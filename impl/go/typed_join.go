@@ -278,7 +278,7 @@ func (s *rowSpool) pushMatch(row storedRow) error {
 // the physical driver is the second relation.
 type typedMatches struct {
 	typedExpressions
-	input typedBatch
+	input typedBlock
 	on    *leafPredicate
 }
 
@@ -291,7 +291,7 @@ func bindMatches(p *selectPlan, env *evalEnv, types []colType, on *rExpr) *typed
 	if x.on == nil {
 		return nil
 	}
-	x.input, _ = newTypedBatch(types)
+	x.input, _ = newTypedBlock(types)
 	return x
 }
 

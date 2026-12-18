@@ -148,7 +148,7 @@ func (r *typedReader) ordered(m *costMeter) (emitter, error) {
 
 // An indirect reader gathers at most one block, borrowing immutable
 // payloads. A failed projection replays against this same logical order.
-func (p *typedProjection) inputBlock() *typedBatch {
+func (p *typedProjection) inputBlock() *typedBlock {
 	if p.order == nil {
 		return &p.source.blocks[p.block]
 	}
@@ -157,7 +157,7 @@ func (p *typedProjection) inputBlock() *typedBatch {
 		return b
 	}
 	if b.columns == nil {
-		*b, _ = newTypedBatch(p.source.types)
+		*b, _ = newTypedBlock(p.source.types)
 	}
 	start := p.block * typedBatchRows
 	b.rows = min(typedBatchRows, len(p.order)-start)

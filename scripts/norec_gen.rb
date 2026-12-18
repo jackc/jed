@@ -7278,7 +7278,7 @@ end
 # owned buffers. Each reference of the shared result sees a different subset.
 def gen_leaf_relation(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.subquery_scalar query.subquery_in
-             query.aggregates query.aggregate_filter expr.case null.three_valued]
+             query.aggregates query.aggregate_filter expr.case null.three_valued cast.explicit types.i64]
   out, rows, str = seed_leaf_projections(seed, "numeric results across operator boundaries", extra)
   products = rows.filter_map { |_, k, _, v| k.remainder(47) * v if k && v }
   positive = products.select(&:positive?)
@@ -7293,6 +7293,12 @@ def gen_leaf_relation(seed)
     q(out, "II", "#{with} SELECT (SELECT count(*) FROM d WHERE z<0),(SELECT sum(z) FROM d WHERE z>0)",
       [products.count(&:negative?), positive.sum].map(&str))
   end
+  # Compare nullable columns across widths. Each reader must see the original
+  # blocks, including the partial tail, regardless of the other reader's mask.
+  pairs = rows.filter_map { |_, k, _, v| [k, v] if k && v }
+  counts = [pairs.count { |k, v| k < v }, pairs.count { |k, v| v <= k }].map(&str)
+  q(out, "II", "SELECT count(CASE WHEN k<v THEN 1 END),count(CASE WHEN v<=k THEN 1 END) FROM t", counts)
+  q(out, "II", "WITH c AS MATERIALIZED (SELECT k::i64 AS n,v FROM t) SELECT (SELECT count(*) FROM c WHERE n<v),(SELECT count(*) FROM c WHERE v<=n)", counts)
   q(out, "II", "SELECT min(z),max(z) FROM (SELECT z*2 AS z FROM (#{body}) d WHERE z>0) f",
     positive.minmax.map { |v| (2 * v).to_s })
   q(out, "I", "SELECT count(*) FROM t WHERE id IN (#{body})", [products.uniq.count { |v| v.between?(0, rows.length - 1) }.to_s])

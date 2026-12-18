@@ -161,3 +161,51 @@ PostgreSQL. The focused NoREC run covered 565 relations across five
 seeds and eight scenarios, with 40 files passing on each core. The
 38 subquery suites agreed across cores on query-memory peaks in both
 storage modes.
+
+## Comparison throughput and retained blocks
+
+The two regressions above are resolved on the audit machine. The predicate
+loop now compares present pairs directly with the same integer, float and
+byte ordering primitives as the general key comparator. Go 1.28rc1 on amd64
+had emitted a call to that comparator per present pair. The compiled numeric
+loop now has no such call. Sorting and NULLIF still use the general comparator.
+An internal test checks the two implementations against each other, including
+NULL masks, mixed widths, signed zero, NaNs and UTF-8 charges.
+
+A retained `typedBlock` holds a row count and column slice, four words
+(32 bytes on amd64). Only an active `typedBatch` needs selection and
+conditional charging state. The old 80-byte header included those fields in
+every block. The logical charges for rows and text and each reader's private
+selection are unchanged.
+
+### Measurements
+
+[Raw results](../../bench/go-row-materialization/results/2026-12-18/compact.tsv)
+record execution order, warmups, iterations and process means. The comparison
+runs (`comp`) used eight balanced rounds on CPU 0 with 20 warmups and 400
+iterations per query. Same machine and toolchain as above. The columns show
+medians for the pre-regression core (`historical`, f2693bd50), the audited
+core (`before`, unchanged at 9e278b79b), the audit's comparison-only build
+(`inline`) and both changes together (`after`).
+
+| Per query | Historical | Before | Comparison only | Both |
+|---|---:|---:|---:|---:|
+| Grouped inline chain, ms | 2.126 | 2.201 | 2.130 | 2.126 |
+| Shared numeric CTE, ms | 2.789 | 2.869 | 2.771 | 2.764 |
+| Shared numeric CTE, bytes allocated | 671,859 | 689,219 | 689,219 | 628,787 |
+
+Both queries beat the audited build in all eight rounds (−3.4% and −3.6%).
+The loop accounts for most of the time recovered. The compact blocks saved
+60,432 allocated bytes per shared query at the same allocation count.
+The 391 occupied headers alone save 18,768 bytes. Cumulative allocations
+also include spare capacity and earlier backing arrays as the slice grows.
+The harness executable's code section shrank by 640 bytes.
+
+Four alternating pairs of `mise run bench:go-controls` (`ctrl`) covered
+18 queries. Six longer pairs (`extra`) rechecked seven controls. The new
+mixed-width shared comparison took 10.179 → 9.567 ms (−6.0%) in the longer
+runs. It still allocates about 37 MB per query with a bare two-column producer.
+Text extrema and tiny point lookups moved by +0.1% and +0.5% on repeat.
+Boolean scans (+0.9%) and single-key updates (+1.4%) were slower in all
+six longer pairs with unchanged allocation counts. The cause is unresolved.
+All 162 benchmark comparisons matched on row counts and checksums.

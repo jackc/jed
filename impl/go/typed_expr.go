@@ -388,11 +388,18 @@ func (x *typedComparison) eval(b *predicateBatch, active *[4]uint64, negated boo
 		present := word &^ (missing | binary.BigEndian.Uint64(rhs.nulls[8*j:]))
 		for live := present; live != 0; live &= live - 1 {
 			i := 64*j + 63 - bits.TrailingZeros64(live)
-			order := a.compare(i, rhs, i)
+			// Keep the same ordering as batchColumn.compare. Go does not
+			// inline that general two-position call in this hot loop.
+			var order int
 			if a.class == layoutVarbytes {
 				l, r := a.text[i], rhs.text[i]
+				order = bytes.Compare(l, r)
 				width := min(utf8.RuneCount(l), utf8.RuneCount(r))
 				b.charge += costs.VarlenCompare * int64(max(0, width-1))
+			} else if layoutClasses[a.class].integer {
+				order = cmp.Compare(a.integer(i), rhs.integer(i))
+			} else {
+				order = floatTotalCmp(a.number(i), rhs.number(i))
 			}
 			if typedMatch(x.op, order) {
 				result.yes[j] |= live & -live

@@ -572,6 +572,13 @@ its scratch. Keep the resolved output widths. A materialized CTE owns
 one immutable result. Each reference has its own selection and cursor.
 An inline reference still executes its own body in the declaring frame.
 
+In Go, retain only the row count and column slice in each block header.
+Selection bits and conditional expression charges belong to the current
+evaluation. A filter may compare present pairs directly in its bitmap
+loop using the same ordering as a key comparison. Widen signed integers
+exactly, use the SQL total order for floats and compare uncollated UTF-8
+bytewise with the usual character-based charge.
+
 For buffered results preserve the blocking phases. Finish the producer, then the consumer's
 filter, before evaluating a windowed projection or reducing aggregates.
 Charge the same logical rows, including the copy at each materialized

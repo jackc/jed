@@ -4,25 +4,30 @@ import "math"
 
 const typedBatchRows = 256
 
-// A typedBatch owns reusable execution scratch. The plan retains the SQL
-// types. All columns share the same physical row positions and selection,
-// even when a consumer further restricts it to one group. Bit 63 is first.
+// A typedBlock describes dense column storage. A relation keeps one
+// header per block and the resolved SQL types once for the whole result.
+type typedBlock struct {
+	rows    int
+	columns []batchColumn
+}
+
+// A typedBatch adds private evaluation scratch. All columns share physical
+// row positions and selection, even when restricted to one group. Bit 63 is first.
 type typedBatch struct {
-	rows     int
+	typedBlock
 	extra    int64                  // reached conditional work in the current evaluation
 	perRow   *[typedBatchRows]int64 // optional for lazy prefix charging
 	selected [typedBatchRows / 64]uint64
-	columns  []batchColumn
 }
 
 // Allocate once for a resolved set of scalar output slots. Admission of
 // operators and SQL types belongs to the caller, separate from storage.
-func newTypedBatch(schema []colType) (typedBatch, bool) {
-	b := typedBatch{columns: make([]batchColumn, len(schema))}
+func newTypedBlock(schema []colType) (typedBlock, bool) {
+	b := typedBlock{columns: make([]batchColumn, len(schema))}
 	for j := range schema {
 		layout, ok := schema[j].Scalar.layout()
 		if !ok || !b.columns[j].init(layout.class) {
-			return typedBatch{}, false
+			return typedBlock{}, false
 		}
 	}
 	return b, true

@@ -17,7 +17,7 @@ type relationBuffer struct {
 
 type typedRelation struct {
 	types  []colType
-	blocks []typedBatch
+	blocks []typedBlock
 	n      int
 }
 
@@ -99,7 +99,7 @@ func (r *typedRelation) measure(mask []bool, selected [][4]uint64) int64 {
 func (r *typedRelation) appendSlot() ([]batchColumn, int) {
 	i := r.n % typedBatchRows
 	if i == 0 {
-		b, _ := newTypedBatch(r.types)
+		b, _ := newTypedBlock(r.types)
 		r.blocks = append(r.blocks, b)
 	}
 	b := &r.blocks[r.n/typedBatchRows]
@@ -146,7 +146,7 @@ func (dst *batchColumn) transfer(at int, src *batchColumn, i int, own bool) {
 	}
 }
 
-func (b *typedBatch) row(i int) storedRow {
+func (b *typedBlock) row(i int) storedRow {
 	row := make(storedRow, len(b.columns))
 	for j := range row {
 		row[j] = b.columns[j].value(i)
@@ -300,7 +300,7 @@ type typedReader struct {
 	env      *evalEnv
 }
 
-func (r *typedExpressions) loadBlock(b *typedBatch) {
+func (r *typedExpressions) loadBlock(b *typedBlock) {
 	r.batch.rows = b.rows
 	r.batch.extra = 0
 	for _, in := range r.inputs {
@@ -467,7 +467,7 @@ type typedProjection struct {
 	replay    bool
 	charges   *[typedBatchRows]int64
 	order     []int
-	gather    typedBatch
+	gather    typedBlock
 }
 
 // Slice the selection after filtering. Defer all projection, including

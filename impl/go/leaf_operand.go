@@ -10,7 +10,7 @@ import (
 type operandBatch struct {
 	*leafExpressions
 	types        []colType
-	batch        typedBatch
+	batch        typedBlock
 	slots        []int // result slot for each general expression
 	pairs        []operandPair32
 	sources      []*operandInput32
@@ -65,7 +65,7 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 		s.operand = &rExpr{kind: reColumn, index: len(types) + j}
 	}
 
-	batch, ok := newTypedBatch(extended[len(types):])
+	batch, ok := newTypedBlock(extended[len(types):])
 	if !ok {
 		return nil, nil, nil
 	}
@@ -164,12 +164,12 @@ func (b *operandBatch) prepare(l *paxLeaf, first, end int, selected [4]uint64, k
 		return 0, false
 	}
 	batch := &b.batch
-	batch.rows, batch.selected = end-first, selected
+	batch.rows = end - first
 	for _, src := range b.sources {
 		l.regions[src.col].unpack32(first, end, &src.words)
 	}
 	for j := range b.pairs {
-		if !b.pairs[j].compute(l.regions, first, end, batch.selected) {
+		if !b.pairs[j].compute(l.regions, first, end, selected) {
 			return 0, false
 		}
 	}
@@ -177,7 +177,7 @@ func (b *operandBatch) prepare(l *paxLeaf, first, end int, selected [4]uint64, k
 		src.load(&l.regions[src.col], first, end)
 	}
 	for j := range b.floatPairs {
-		if !b.floatPairs[j].compute(batch.rows, batch.selected) {
+		if !b.floatPairs[j].compute(batch.rows, selected) {
 			return 0, false
 		}
 	}
@@ -185,7 +185,7 @@ func (b *operandBatch) prepare(l *paxLeaf, first, end int, selected [4]uint64, k
 		b.formulas.load(l, first, batch.rows)
 		for _, root := range b.roots {
 			b.formulas.batch.extra = 0
-			if root.expr.evalInto(&b.formulas.batch, &batch.selected, root.out) == nil {
+			if root.expr.evalInto(&b.formulas.batch, &selected, root.out) == nil {
 				return 0, false
 			}
 			charge += root.copies * b.formulas.batch.extra
@@ -204,7 +204,7 @@ func (b *operandBatch) prepare(l *paxLeaf, first, end int, selected [4]uint64, k
 		clear(batch.columns[j].nulls[:])
 	}
 	for at := 0; at < batch.rows; at += 64 {
-		for active := bits.Reverse64(batch.selected[at/64]); active != 0; active &= active - 1 {
+		for active := bits.Reverse64(selected[at/64]); active != 0; active &= active - 1 {
 			i := at + bits.TrailingZeros64(active)
 			if !b.evaluate(l, first, i, b.types) {
 				return 0, false
