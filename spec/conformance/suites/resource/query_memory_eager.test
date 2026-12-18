@@ -64,6 +64,26 @@ bb
 statement error 54P05
 SELECT v, count(*) FROM t GROUP BY v
 
+# A tuple reserves both key slots and all text bytes. Release the three
+# entries (321) before admitting three group rows (3 * 128 + 33).
+# max_query_memory_bytes: 417
+query TTI rowsort
+SELECT v, pad, count(*) FROM t GROUP BY pad, v
+----
+NULL
+zzzzzzzzzz
+1
+a
+xxxxxxxxxx
+1
+bb
+yyyyyyyyyy
+1
+
+# max_query_memory_bytes: 416
+statement error 54P05
+SELECT v, pad, count(*) FROM t GROUP BY pad, v
+
 # The HAVING aggregate is a third group-row slot: 129 + 130 + 128.
 # max_query_memory_bytes: 387
 query TI nosort

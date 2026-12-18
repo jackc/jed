@@ -555,6 +555,17 @@ the matching interval by binary search, or the excluded interval for
 them as usual, even when the scan bound already restricts the key.
 Later key members need not be sorted across the leaf.
 
+**Go grouping by multiple columns.** Bind the same fixed-width and
+inline text regions as for single keys. Unpack numeric columns in
+batches and build a lookup key only at selected positions. Distinguish
+NULL at each position, delimit text by byte length and normalize floats
+as for single keys. Retain original values for the first occurrence of
+each tuple. A dictionary code is local to one column of one leaf.
+Use the resulting group ordinals for all measures, including COUNT
+of a text component, which contributes only when that component is
+present. The complete tuple follows the same reservation and hand-over
+rules as a single key ([memory.md](memory.md) §5.4).
+
 **Go text grouping.** Validate the whole key region for inline text before
 skipping the record callback, including positions rejected by WHERE.
 Walk the selection in scan order. Look up exact UTF-8 bytes in one

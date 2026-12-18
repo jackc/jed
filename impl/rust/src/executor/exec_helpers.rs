@@ -96,23 +96,33 @@ pub(crate) fn group_lane_key(v: &Value) -> Option<i64> {
 // exact under every collation. Borrow each probe and own only new keys.
 #[derive(Default)]
 pub(crate) struct LaneGroupIndex {
+    tuples: RowIndex,
     words: HashMap<i64, usize>,
     text: HashMap<String, usize>,
     null: Option<usize>,
 }
 
 impl LaneGroupIndex {
-    pub(crate) fn get(&self, key: &Value) -> Option<usize> {
-        match key {
-            Value::Text(s) => self.text.get(s).copied(),
-            _ => match group_lane_key(key) {
-                Some(k) => self.words.get(&k).copied(),
-                None => self.null,
-            },
+    pub(crate) fn get(&self, keys: &[Value], groups: &[(Row, Vec<Acc>)]) -> Option<usize> {
+        if let [key] = keys {
+            match key {
+                Value::Text(s) => self.text.get(s).copied(),
+                _ => match group_lane_key(key) {
+                    Some(k) => self.words.get(&k).copied(),
+                    None => self.null,
+                },
+            }
+        } else {
+            self.tuples
+                .find(self.tuples.hash(keys.iter()), |i| groups[i].0 == keys)
         }
     }
 
-    pub(crate) fn insert(&mut self, key: &Value, group: usize) {
+    pub(crate) fn insert(&mut self, keys: &[Value], group: usize) {
+        let [key] = keys else {
+            self.tuples.insert(self.tuples.hash(keys.iter()), group);
+            return;
+        };
         match key {
             Value::Text(s) => {
                 self.text.insert(s.clone(), group);
@@ -127,11 +137,11 @@ impl LaneGroupIndex {
     }
 }
 
-/// Fold survivors into groups in first-appearance order with one NULL group.
+/// Fold survivors in first-appearance order with positional NULL equality.
 /// Charge each survivor and aggregate once, as in the scalar loop.
 pub(crate) fn group_by_lane_key(
     specs: &[AggSpec],
-    key_col: usize,
+    key_cols: &[usize],
     key_expr: Option<&RExpr>,
     src: &LaneSrc,
     nsurv: usize,
@@ -139,7 +149,7 @@ pub(crate) fn group_by_lane_key(
     env: &EvalEnv,
     meter: &mut Meter,
 ) -> Result<Vec<Vec<Value>>> {
-    let mut groups: Vec<(Value, Vec<Acc>)> = Vec::new();
+    let mut groups: Vec<(Row, Vec<Acc>)> = Vec::new();
     let mut index = LaneGroupIndex::default();
     // The group table's entries (memory.md §6.2): all groups are finalized before any group row is
     // admitted, so the whole table is returned after the last finalize.
@@ -152,26 +162,32 @@ pub(crate) fn group_by_lane_key(
         }
         // An expression key is evaluated over the survivor's row before its operands (memory.md §5.4).
         let evaluated;
-        let kv = match key_expr {
+        let tuple;
+        let keys = match key_expr {
             Some(e) => {
                 evaluated = e.eval(src.row(j), env, meter)?;
-                &evaluated
+                std::slice::from_ref(&evaluated)
             }
-            None => src.at(j, key_col),
+            None if key_cols.len() == 1 => std::slice::from_ref(src.at(j, key_cols[0])),
+            None => {
+                tuple = key_cols
+                    .iter()
+                    .map(|&c| src.at(j, c).clone())
+                    .collect::<Row>();
+                tuple.as_slice()
+            }
         };
-        if matches!(kv, Value::Text(_)) {
-            charge_hash_key(meter, kv)?;
-        }
-        let gi = match index.get(kv) {
+        charge_hash_keys(meter, keys)?;
+        let gi = match index.get(keys, &groups) {
             Some(g) => g,
             None => {
                 if charge.active() {
-                    charge.reserve(meter, crate::memsize::entry_bytes(std::slice::from_ref(kv)))?;
+                    charge.reserve(meter, crate::memsize::entry_bytes(keys))?;
                 }
                 let g = groups.len();
-                index.insert(kv, g);
+                index.insert(keys, g);
                 groups.push((
-                    kv.clone(),
+                    keys.to_vec(),
                     specs.iter().map(|s| Acc::from_spec(s, zone)).collect(),
                 ));
                 g
@@ -187,8 +203,7 @@ pub(crate) fn group_by_lane_key(
     let out = groups
         .into_iter()
         .map(|(key, accs)| {
-            let mut srow: Vec<Value> = Vec::with_capacity(1 + accs.len());
-            srow.push(key);
+            let mut srow = key;
             for a in accs {
                 srow.push(a.finalize(None)?); // no host aggregate takes the columnar lane
             }

@@ -1416,10 +1416,17 @@ fn fresh_group_state(specs: &[AggSpec], ordinal: usize, zone: &crate::timezone::
     state
 }
 
-/// What one group with an integer (or NULL) key holds in a resident state map before any fold
+/// What one group with fixed-width (or NULL) components holds in a resident state map before any fold
 /// (memory.md §6.6): `ENTRY + key + state`.
-pub(crate) fn lane_group_base_bytes(specs: &[AggSpec], zone: &crate::timezone::ZoneRef) -> i64 {
-    crate::memsize::map_entry_bytes(&[Value::Null], &fresh_group_state(specs, 0, zone))
+pub(crate) fn lane_group_base_bytes(
+    specs: &[AggSpec],
+    zone: &crate::timezone::ZoneRef,
+    width: usize,
+) -> i64 {
+    crate::memsize::map_entry_bytes(
+        &vec![Value::Null; width],
+        &fresh_group_state(specs, 0, zone),
+    )
 }
 
 /// The part of an accumulator's packed size that changes as it folds: a decimal sum's digit groups,
@@ -1455,15 +1462,15 @@ impl LaneGroupSpill {
     /// `key`'s state, creating the group (and recording its key for emission) when it is new.
     pub(crate) fn state(
         &mut self,
-        key: &Value,
+        key: &[&Value],
         specs: &[AggSpec],
         zone: &crate::timezone::ZoneRef,
     ) -> Result<Row> {
-        match self.groups.get(&[key])? {
+        match self.groups.get(key)? {
             Some(state) => Ok(state),
             None => {
                 let state = fresh_group_state(specs, self.keys.len(), zone);
-                self.keys.push(vec![key.clone()])?;
+                self.keys.push(key.iter().copied().cloned().collect())?;
                 Ok(state)
             }
         }
@@ -1489,20 +1496,20 @@ impl LaneGroupSpill {
     }
 
     /// Store `key`'s folded `state` back.
-    pub(crate) fn put(&mut self, key: &Value, state: Row) -> Result<()> {
-        self.groups.put(&[key], state)
+    pub(crate) fn put(&mut self, key: &[&Value], state: Row) -> Result<()> {
+        self.groups.put(key, state)
     }
 }
 
 impl Engine {
     /// Whether the columnar lane may run grouped `plan` on a spill-capable host, handing its group
     /// table over to the spill structures when it outgrows `work_mem` or the query-memory account
-    /// turns a reservation away (memory.md §5.4): one grouping set with one key over one file-backed
+    /// turns a reservation away (memory.md §5.4): one nonempty grouping set over one file-backed
     /// base table.
     pub(crate) fn handover_grouped_aggregate(&self, plan: &SelectPlan) -> bool {
         if plan.rels.len() != 1
             || plan.group_sets.len() != 1
-            || plan.group_sets[0].key_cols.len() != 1
+            || plan.group_sets[0].key_cols.is_empty()
         {
             return false;
         }
@@ -1540,7 +1547,7 @@ impl Engine {
     /// what `blocking_aggregate` would hold after folding the same rows.
     pub(crate) fn lane_group_handover(
         &self,
-        groups: Vec<(Value, Vec<Acc>)>,
+        groups: Vec<(Row, Vec<Acc>)>,
     ) -> Result<LaneGroupSpill> {
         LANE_GROUP_HANDOVERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut spill = LaneGroupSpill {
@@ -1550,8 +1557,8 @@ impl Engine {
         for (ordinal, (key, accs)) in groups.into_iter().enumerate() {
             let mut state = vec![Value::Int(ordinal as i64)];
             state.extend(accs.into_iter().map(|acc| Value::Composite(pack_acc(acc))));
-            spill.groups.put(&[&key], state)?;
-            spill.keys.push(vec![key])?;
+            spill.groups.put(&key.iter().collect::<Vec<_>>(), state)?;
+            spill.keys.push(key)?;
         }
         Ok(spill)
     }
@@ -1567,12 +1574,11 @@ impl Engine {
         let zone = &self.session.time_zone;
         let mut output = self.blocking_spool();
         let mut key_scan = keys.into_reader()?;
-        while let Some(mut key) = key_scan.next()? {
+        while let Some(key) = key_scan.next()? {
             let state = groups
-                .get(&[&key[0]])?
+                .get(&key.iter().collect::<Vec<_>>())?
                 .expect("a spooled group key has its state");
-            let mut out: Row = Vec::with_capacity(state.len());
-            out.push(key.swap_remove(0));
+            let mut out = key;
             for (spec, packed) in specs.iter().zip(state.into_iter().skip(1)) {
                 let Value::Composite(packed) = packed else {
                     unreachable!("a group state holds packed accumulators")

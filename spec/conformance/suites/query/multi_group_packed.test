@@ -1,0 +1,270 @@
+# Each key component keeps its own equality, NULL and output position.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.aggregates, query.group_by, query.having, query.order_by, query.order_by_expr, query.comparison_order, query.logical_connectives, query.is_null, query.set_returning, types.i16, types.i32, types.i64, types.f32, types.f64, types.text, null.three_valued, expr.like, expr.text_concat, expr.case, expr.arithmetic, cast.operator, cast.string_literal, resource.cost_metering, resource.key_metering
+
+statement ok
+CREATE TABLE pairs (id i32 PRIMARY KEY, a text, b text, x f32, y f64, v i32)
+
+statement ok
+INSERT INTO pairs VALUES (1,'ab','c','-0',0,3),(2,'a','bc',0,0,1),(3,'ab','c',0,'-0',7),(4,NULL,'',NULL,0,8),(5,'',NULL,0,NULL,9),(6,'','',0,0,NULL),(7,NULL,NULL,NULL,NULL,2),(8,'東京','é','NaN','NaN',4),(9,'東京','é','NaN','NaN',NULL),(10,'東京','é','NaN',0,11)
+
+# One page, ten reads, ten increments, seven groups and 33 UTF-8 bytes.
+# cost: 61
+query I rowsort
+SELECT count(*) FROM pairs GROUP BY a,b
+----
+1
+1
+1
+1
+1
+2
+3
+
+query TTIIIII nosort
+SELECT '[' || a || ']', '[' || b || ']', count(*), count(a), count(b), count(v), sum(v) FROM pairs GROUP BY b,a ORDER BY a,b
+----
+[]
+[]
+1
+1
+1
+0
+NULL
+[]
+NULL
+1
+1
+0
+1
+9
+[a]
+[bc]
+1
+1
+1
+1
+1
+[ab]
+[c]
+2
+2
+2
+2
+10
+[東京]
+[é]
+3
+3
+3
+2
+15
+NULL
+[]
+1
+0
+1
+1
+8
+NULL
+NULL
+1
+0
+0
+1
+2
+
+query RRIII nosort
+SELECT x,y,count(*),min(v),max(v) FROM pairs GROUP BY x,y ORDER BY x,y
+----
+-0
+0
+4
+1
+7
+0
+NULL
+1
+9
+9
+NaN
+0
+1
+11
+11
+NaN
+NaN
+2
+4
+4
+NULL
+0
+1
+8
+8
+NULL
+NULL
+1
+2
+2
+
+query TRIII nosort
+SELECT a,x,count(a),count(x),sum(v) FROM pairs WHERE a LIKE '東%' OR v >= 3 GROUP BY a,x HAVING count(*) > 1 ORDER BY a,x
+----
+ab
+-0
+2
+2
+10
+東京
+NaN
+3
+3
+15
+
+statement ok
+CREATE TABLE runs (id i32 PRIMARY KEY, s text, k i16, n i64, v i32)
+
+statement ok
+INSERT INTO runs SELECT g, CASE WHEN g <= 1200 THEN CASE WHEN g%2=0 THEN '東京' ELSE 'red' END ELSE CASE WHEN g%2=0 THEN 'green' ELSE '東京' END END, (g%3-1)::i16, (g%2)::i64*10000000000, g%37 FROM generate_series(1,2400) AS g
+
+query ITIIIII nosort
+SELECT k,s,n,count(*),sum(v),min(v),max(v) FROM runs WHERE id > 127 AND id <= 2301 GROUP BY n,k,s ORDER BY k,s,n
+----
+-1
+green
+0
+183
+3304
+0
+36
+-1
+red
+10000000000
+179
+3237
+0
+36
+-1
+東京
+0
+179
+3219
+0
+36
+-1
+東京
+10000000000
+184
+3317
+0
+36
+0
+green
+0
+183
+3308
+0
+36
+0
+red
+10000000000
+178
+3196
+0
+36
+0
+東京
+0
+179
+3231
+0
+36
+0
+東京
+10000000000
+184
+3319
+0
+36
+1
+green
+0
+184
+3318
+0
+36
+1
+red
+10000000000
+179
+3225
+0
+36
+1
+東京
+0
+179
+3206
+0
+36
+1
+東京
+10000000000
+183
+3306
+0
+36
+
+# A large key switches the packed scan back to record reads.
+statement ok
+INSERT INTO runs VALUES (2401,repeat('z',20000),1,0,1),(2402,repeat('z',20000),1,0,2),(2403,repeat('z',20000),NULL,0,5),(2404,'東京',1,0,7)
+
+query III nosort
+SELECT count(*),min(id),sum(v) FROM runs GROUP BY s,k,n ORDER BY min(id)
+----
+200
+1
+3568
+201
+2
+3553
+200
+3
+3561
+200
+4
+3576
+200
+5
+3591
+200
+6
+3606
+200
+1201
+3623
+200
+1202
+3638
+200
+1203
+3616
+200
+1204
+3594
+200
+1205
+3609
+200
+1206
+3624
+2
+2401
+3
+1
+2403
+5
+
+query II nosort
+SELECT count(*),sum(v) FROM runs WHERE v < 0 GROUP BY s,k
+----

@@ -50,7 +50,7 @@ import {
 import { HostBatch, ReadAhead, readAheadCap } from "./host_batch.ts";
 import { COSTS, DEFAULT_SCALAR_BYTES } from "./costs.ts";
 import { entryBytes } from "./memsize.ts";
-import { chargeHashKey, chargeHashKeys } from "./key_meter.ts";
+import { chargeHashKeys } from "./key_meter.ts";
 import type { TableStore } from "./storage.ts";
 import type { KeyBound } from "./pmap.ts";
 import type { Notifier, PendingEvent } from "./notify.ts";
@@ -681,15 +681,14 @@ export function* foldAggWholeSteps(
   }
 }
 
-// Fold survivors by a single integer-class key or bare float or text column.
-// Groups finalize in first-appearance order with a separate NULL group.
+// Fold survivors by eligible key columns or a lone expression, in first-appearance order.
 export function groupByLaneKey(...args: Parameters<typeof groupByLaneKeySteps>): Value[][] {
   return runSync(groupByLaneKeySteps(...args));
 }
 
 export function* groupByLaneKeySteps(
   specs: AggSpec[],
-  keyCol: number,
+  keyCols: number[],
   keyExpr: RExpr | null,
   at: LaneAt,
   rowAt: LaneRowAt,
@@ -698,9 +697,8 @@ export function* groupByLaneKeySteps(
   env: EvalEnv,
   meter: Meter,
 ): Steps<Value[][]> {
-  const groups: { key: Value; accs: Acc[] }[] = [];
-  const index = new Map<bigint | number | string, number>();
-  let nullGi = -1;
+  const groups: { keys: Value[]; accs: Acc[] }[] = [];
+  const index = new Map<bigint | number | string | null, number>();
   const opCols = specs.map((spec) => operandCol(spec));
   // The group table's entries (memory.md §6.2): all groups are finalized before any group row is
   // admitted, so the whole table is returned after the last finalize.
@@ -712,34 +710,20 @@ export function* groupByLaneKeySteps(
       if ((j & 255) === 0) meter.guard();
       if (shouldCooperate()) yield COOPERATE;
       // An expression key is evaluated over the survivor's row before its operands (memory.md §5.4).
-      let kv: Value;
-      if (keyExpr === null) kv = at(j, keyCol);
+      let keys: Value[];
+      if (keyExpr === null) keys = keyCols.map((col) => at(j, col));
       else {
         const r = evalExprMaybeSteps(keyExpr, rowAt(j), env, meter);
-        kv = isPendingEval(r) ? yield* r : r;
+        keys = [isPendingEval(r) ? yield* r : r];
       }
-      let gi: number;
-      if (kv.kind === "text") chargeHashKey(meter, kv);
-      const ki = laneGroupKey(kv);
-      if (ki !== null) {
-        const g = index.get(ki);
-        if (g === undefined) {
-          if (charge.active()) charge.reserve(meter, entryBytes([kv]));
-          gi = groups.length;
-          index.set(ki, gi);
-          groups.push({ key: kv, accs: specs.map((s) => newAccFromSpec(s, zone)) });
-        } else {
-          gi = g;
-        }
-      } else {
-        // A NULL key buckets into one sentinel
-        // group, exactly as the scalar path groups all NULLs together.
-        if (nullGi < 0) {
-          if (charge.active()) charge.reserve(meter, entryBytes([nullValue()]));
-          nullGi = groups.length;
-          groups.push({ key: nullValue(), accs: specs.map((s) => newAccFromSpec(s, zone)) });
-        }
-        gi = nullGi;
+      chargeHashKeys(meter, keys);
+      const ki = keys.length === 1 ? laneGroupKey(keys[0]!) : distinctRowKey(keys);
+      let gi = index.get(ki);
+      if (gi === undefined) {
+        if (charge.active()) charge.reserve(meter, entryBytes(keys));
+        gi = groups.length;
+        index.set(ki, gi);
+        groups.push({ keys, accs: specs.map((s) => newAccFromSpec(s, zone)) });
       }
       const accs = groups[gi]!.accs;
       for (let si = 0; si < specs.length; si++) {
@@ -762,7 +746,7 @@ export function* groupByLaneKeySteps(
     const out: Value[][] = [];
     for (const g of groups) {
       if (shouldCooperate()) yield COOPERATE;
-      const srow: Value[] = [g.key];
+      const srow: Value[] = g.keys;
       for (const a of g.accs) srow.push(finalizeAcc(a, meter));
       out.push(srow);
     }

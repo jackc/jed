@@ -3081,6 +3081,108 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_mgroup_pair"
+description = "Two narrow integer columns, 20 groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, n, count(*), count(v), sum(v), min(v), max(w) FROM readings GROUP BY k, n ORDER BY k, n"
+warmup = 3
+iterations = 11
+seed = 4670
+expect_rows_per_iter = 20
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k smallint, n integer, w bigint, v integer)",
+  "INSERT INTO readings SELECT g, (g%4)::smallint, g%5, (g%17)::bigint*10000000000, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_mgroup_wide"
+description = "Different integer widths with a shared filter"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT w, k, n, count(*), sum(v), min(w), max(v) FROM readings WHERE v > 0 GROUP BY w, k, n ORDER BY w, k, n"
+warmup = 3
+iterations = 11
+seed = 4671
+expect_rows_per_iter = 340
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k smallint, n integer, w bigint, v integer)",
+  "INSERT INTO readings SELECT g, (g%4)::smallint, g%5, (g%17)::bigint*10000000000, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_mgroup_text"
+description = "Two nullable text columns including empty text"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT a, b, count(*), count(a), count(b), sum(v), min(v), max(v) FROM readings GROUP BY a, b ORDER BY a, b"
+warmup = 3
+iterations = 11
+seed = 4672
+expect_rows_per_iter = 12
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, a text, b text, v integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%7=0 THEN NULL WHEN g%3=0 THEN '東京' WHEN g%5=0 THEN 'shipped' ELSE 'pending' END, CASE WHEN g%13=0 THEN NULL WHEN g%2=0 THEN '' ELSE 'live' END, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_mgroup_mixed"
+description = "Nullable dictionary, real and integer components with a prefix filter"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT a, x::text, k, count(*), sum(x)::text, min(v), max(w) FROM readings WHERE a LIKE '東%' OR v > 0 GROUP BY a, x, k ORDER BY a, x, k"
+warmup = 3
+iterations = 11
+seed = 4673
+expect_rows_per_iter = 176
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k smallint, w bigint, a text, x real, v integer)",
+  "INSERT INTO readings SELECT g, (g%4)::smallint, (g%17)::bigint*10000000000, CASE WHEN g%7=0 THEN NULL WHEN g%3=0 THEN '東京' WHEN g%5=0 THEN 'shipped' ELSE 'pending' END, (g%11-5)::real, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_mgroup_plain"
+description = "Plain text and a narrow integer with fused measures"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT a, k, count(*), sum(v), min(v), max(w) FROM readings GROUP BY a, k ORDER BY a, k"
+warmup = 3
+iterations = 11
+seed = 4674
+expect_rows_per_iter = 772
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k smallint, w bigint, a text, v integer)",
+  "INSERT INTO readings SELECT g, (g%4)::smallint, (g%17)::bigint*10000000000, 'zone-' || (g%193)::text, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_mgroup_many"
+description = "Thousands of distinct numeric pairs in key order"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, n, count(*), sum(v) FROM readings GROUP BY k, n ORDER BY k, n"
+warmup = 3
+iterations = 11
+seed = 4675
+expect_rows_per_iter = 8188
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k smallint, n integer, v integer)",
+  "INSERT INTO readings SELECT g, (g%4)::smallint, g%2047, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_tgroup_count"
 description = "Text dictionary counts including a separate NULL group"
 dataset = "scratch"

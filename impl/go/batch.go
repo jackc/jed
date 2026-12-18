@@ -10,8 +10,8 @@ package jed
 //   - Stage 1 — WHOLE-TABLE integer/float aggregate (no GROUP BY): folds a decoded column in a tight
 //     loop (foldAggBatch) instead of building one transient Value per row + dispatching through the
 //     group map.
-//   - Stage 2 — SINGLE-KEY GROUP BY: bucket by an integer lane value, a canonical
-//     float word or exact text, with a separate NULL group. Each group retains its first surviving
+//   - Stage 2 — GROUP BY: bucket by tuples of integer lane values, canonical
+//     float words or exact text, with NULL distinct at each position. Each group retains its first surviving
 //     key and folds through the shared accumulators.
 //   - A2 — FOLD DURING THE WALK (packed-leaf.md §11 Track A2): a file-backed aggregate (either stage
 //     above) folds each scanned row's touched columns — read on demand via colAt straight off the
@@ -50,8 +50,8 @@ package jed
 //     the same rExpr.eval (its operator_eval charges + 3VL survivor test). Only the group/fold
 //     machinery is replaced.
 //   - The fold charges aggregate_accumulate once per (survivor × aggregate) exactly like the scalar
-//     loop, in bulk. The bucketing + finalize are UNMETERED in the scalar path too (cost.md §3), so
-//     an int64 map vs a distinctRowKey-string map is a pure internal choice with zero cost impact.
+//     loop, in bulk. Each survivor also owes hash_key for each key payload,
+//     independently of the physical lookup (cost.md §3).
 //   - Group emission order is scan-order-of-first-appearance — IDENTICAL to the scalar insertion
 //     order (both bucket the same post-WHERE rows in scan order) — so even a LIMIT without ORDER BY
 //     keeps the same rows, not merely the same multiset.
@@ -99,7 +99,7 @@ func extractIntColumn(rows []storedRow, idx int) colBatch {
 // vectorizedAggEligible reports whether plan is a shape execVectorizedAgg specializes: a
 // single-base-table SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window (a HAVING and an ORDER
 // BY are allowed), over a full or primary-key-bounded scan, that is EITHER whole-table (no GROUP BY)
-// OR grouped by one integer-class key or a bare float or text column (memory.md §5.4).
+// OR grouped by eligible bare columns or one integer expression (memory.md §5.4).
 // This plan and column type check charges nothing.
 func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 	if !plan.isAgg {
@@ -124,46 +124,34 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 		return false
 	}
 	gset := &plan.groupSets[0]
-	switch len(gset.keyCols) {
-	case 0:
-		// Whole-table aggregation (Stage 1): the () grand-total group, no master grouping columns.
-		if len(plan.groupKeys) != 0 {
-			return false
-		}
-	case 1:
-		// The sole master grouping column occupies synthetic slot zero.
-		if len(plan.groupKeys) != 1 || plan.groupKeys[0] != gset.keyCols[0] {
-			return false
-		}
-		if len(gset.slotSrc) != 1 || gset.slotSrc[0] != 0 {
-			return false
-		}
+	if len(gset.keyCols) != len(plan.groupKeys) || len(gset.slotSrc) != len(gset.keyCols) {
+		return false
+	}
+	if len(gset.keyCols) > 0 {
 		store := db.lkpStoreScoped(rel.db, rel.tableName)
 		if store == nil {
 			return false
 		}
-		if len(plan.groupExprs) == 1 {
-			// An expression key (memory.md §5.4): its synthetic slot follows the table's columns, its
-			// result is of an integer layout class (so the int64 bucket is again a bijection), and it
-			// is safe to discard, since a run that evaluates it is always an attempt (cost.md §6.1).
-			if gset.keyCols[0]-rel.offset != len(store.colTypes) {
+		for i, col := range gset.keyCols {
+			if col != plan.groupKeys[i] || gset.slotSrc[i] != i {
 				return false
 			}
-			if !integerLaneResult(plan.groupExprTypes[0]) || !discardSafe(plan.groupExprs[0]) {
+			ord := col - rel.offset
+			if len(plan.groupExprs) == 1 {
+				// Only a lone, discard-safe integer expression may use a synthetic slot.
+				if len(gset.keyCols) != 1 || ord != len(store.colTypes) || !integerLaneResult(plan.groupExprTypes[0]) || !discardSafe(plan.groupExprs[0]) {
+					return false
+				}
+				continue
+			}
+			if ord < 0 || ord >= len(store.colTypes) {
 				return false
 			}
-			break
+			ct := store.colTypes[ord]
+			if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !(ct.Scalar.classInteger() || leafFloatType(&ct) || leafTextKey(&ct)) {
+				return false
+			}
 		}
-		ord := gset.keyCols[0] - rel.offset
-		if ord < 0 || ord >= len(store.colTypes) {
-			return false
-		}
-		ct := store.colTypes[ord]
-		if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !(ct.Scalar.classInteger() || leafFloatType(&ct) || leafTextKey(&ct)) {
-			return false
-		}
-	default:
-		return false
 	}
 	// No blocking / re-shaping operator beyond the fold (each would add cost the fast path would have
 	// to mirror; deferred). LIMIT/OFFSET is honored below via windowBounds, so it need not bail. An
@@ -214,7 +202,7 @@ func vectorizedSpecEligible(spec *aggSpec) bool {
 
 // execVectorizedAgg runs an aggregateLaneEligible plan and returns its synthetic group rows as an
 // emitProject buffer (emitAggSyntheticRows): one row for a whole-table grand total, or one per group
-// for a single-key GROUP BY. It reuses the scalar scan + WHERE for exact cost + survivor
+// for GROUP BY. It reuses the scalar scan + WHERE for exact cost + survivor
 // determination, folds each aggregate over the survivors with a columnar kernel (whole-table) or
 // per-group through acc.fold (grouped); the emitter drive then produces the output rows (Guard,
 // row_produced, projection eval) under the query's LIMIT/OFFSET window, exactly as for a scalar
@@ -316,10 +304,8 @@ func (db *engine) execVectorizedAgg(plan *selectPlan, outer []storedRow, params 
 		}
 	}
 
-	// Build the synthetic grouped rows [key?, agg results…] in scan-order-of-first-appearance, then
-	// finalize each group's accumulators. Whole-table (no key) folds columnar; a single-key GROUP BY
-	// buckets by int64 and folds per group. Either way finalize + the projection below read the accs
-	// positionally, exactly like the scalar synthetic row.
+	// Build synthetic rows [keys…, aggregate results…] in first-appearance order.
+	// The projection reads each result positionally, as on the row path.
 	var srows []storedRow
 	if len(gset.keyCols) == 0 {
 		accs := newAccsForSpecs(plan.aggSpecs, db.session.timeZone)
@@ -474,8 +460,12 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				keyCols = append(keyCols, c)
 			}
 		}
-	} else if len(gset.keyCols) == 1 && !need(gset.keyCols[0]) {
-		return nil, nil, false, nil
+	} else {
+		for _, col := range gset.keyCols {
+			if !need(col) {
+				return nil, nil, false, nil
+			}
+		}
 	}
 
 	// Determine the scan bound exactly as materializeRel does: a PK-range bound, or the full scan. An
@@ -495,11 +485,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		fetchCost = costs.IndexFetch * int64(store.pointFetches(b))
 	}
 
-	grouped := len(gset.keyCols) == 1
+	grouped := len(gset.keyCols) != 0
 	zone := db.session.timeZone
 
 	// Fold each scanned row's touched columns straight into its accumulator during ONE tree walk — no
-	// per-column lane is materialized, so a whole-table / single-int-key aggregate is O(1) memory
+	// per-column lane is materialized, so an aggregate needs only per-group state
 	// (float.md §7, packed-leaf.md §11). The WHERE compiles once into span atoms over the stored bytes
 	// plus generic predicates over a reusable scratch row (Track A4) — byte-identical survivors +
 	// operator_eval to the row path's evalFilter.
@@ -510,6 +500,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	var groupedFold *groupFold
 	var groups []laneGroup // grouped == true: one per group, in scan-order-of-first-appearance
 	index := newLaneGroupIndex()
+	keys := make([]Value, len(gset.keyCols))
 	keyIdx := 0
 	if grouped {
 		keyIdx = gset.keyCols[0]
@@ -523,7 +514,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	var groupBase int64
 	variable := make([]bool, len(plan.aggSpecs))
 	if bounded {
-		groupBase = laneGroupBaseBytes(plan.aggSpecs, zone)
+		groupBase = laneGroupBaseBytes(plan.aggSpecs, zone) + int64(len(keys)-1)*memoryValue
 		for s := range plan.aggSpecs {
 			variable[s] = accIsVariable(&plan.aggSpecs[s])
 		}
@@ -653,18 +644,25 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		// callback. Decimal and floating-point folds need live accumulators.
 		registerGroup := func(gi int) {
 			g := &groups[gi]
-			index.insert(g.key, gi)
+			index.insert(g.keys(), gi)
 			g.accs = newAccsForSpecs(plan.aggSpecs, zone)
 		}
-		addGroup := func(kv Value) int {
+		addGroup := func(g laneGroup) int {
 			gi := len(groups)
-			groups = append(groups, laneGroup{key: kv})
-			resident += groupBase + textKeySize(kv)
+			groups = append(groups, g)
+			resident += groupBase + g.payload()
 			registerGroup(gi)
 			return gi
 		}
 		var leaf leafFold
-		if !grouped || keyExpr == nil && leafGroupKey(&store.colTypes[keyIdx]) {
+		packed := keyExpr == nil
+		for _, col := range gset.keyCols {
+			if !packed || !leafGroupKey(&store.colTypes[col]) {
+				packed = false
+				break
+			}
+		}
+		if packed {
 			fold, ok := compileRangeFold(plan, store.colTypes, unitCols, env)
 			// Decimal additions have their own Step and variable-size group
 			// reservations. Preserve their exact order whenever observable.
@@ -673,12 +671,14 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			if ok && grouped {
 				groupedFold = &groupFold{decimalSums: fold.decimalSums, leafFilter: fold.leafFilter, key: keyIdx, types: store.colTypes, specs: plan.aggSpecs}
-				if leafTextKey(&store.colTypes[keyIdx]) {
+				if len(keys) > 1 {
+					groupedFold.tuple = newTupleGroups(gset.keyCols, store.colTypes)
+				} else if leafTextKey(&store.colTypes[keyIdx]) {
 					groupedFold.text = &textGroups{}
 				}
 				entry := groupBase
 				if !bounded {
-					entry = memEntryBytes([]Value{NullValue()})
+					entry = memEntryBytes(keys)
 				}
 				leaf = func(n *pnode, first, last int) (int, error) {
 					p := groupedFold
@@ -716,19 +716,23 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 								return i - first, nil
 							}
 							if p.dense != nil {
-								for _, key := range p.dense.pending[:p.added] {
+								for j := range p.added {
+									g := laneGroup{key: p.dense.pending[j]}
+									if p.tuple != nil {
+										g.tuple = p.tuple.pending[j]
+									}
 									if p.decimalSums != 0 || p.dense.liveAccs {
-										addGroup(key)
+										addGroup(g)
 									} else {
-										groups = append(groups, laneGroup{key: key})
-										resident += groupBase + textKeySize(key)
+										groups = append(groups, g)
+										resident += groupBase + g.payload()
 									}
 								}
 							} else {
 								for j := range p.n {
 									g := &p.masks[j]
 									if g.index < 0 {
-										g.index = addGroup(g.key)
+										g.index = addGroup(laneGroup{key: g.key})
 									}
 								}
 							}
@@ -889,33 +893,34 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				foldLive += meter.Accrued - foldStart
 				return nil
 			}
-			// A NULL key buckets into one sentinel group (the value-canonical key groups all
-			// NULLs together — matching the scalar path). An expression key is evaluated before the
-			// operands (memory.md §5.4).
-			var kv Value
-			var e error
+			// Resolve each component in grouping order, before any operands.
 			if keyExpr != nil {
 				for _, c := range keyCols {
-					if e = scratch.ensure(n, i, c); e != nil {
-						return e
+					if err := scratch.ensure(n, i, c); err != nil {
+						return err
 					}
 				}
-				kv, e = keyExpr.eval(scratch.vals, env, meter)
-			} else {
-				kv, e = n.colAtResolved(i, keyIdx)
-			}
-			if e != nil {
-				return e
-			}
-			if kv.kind == ValText {
-				if err := chargeHashKey(meter, kv); err != nil {
+				v, err := keyExpr.eval(scratch.vals, env, meter)
+				if err != nil {
 					return err
 				}
+				keys[0] = v
+			} else {
+				for j, c := range gset.keyCols {
+					v, err := n.colAtResolved(i, c)
+					if err != nil {
+						return err
+					}
+					keys[j] = v
+				}
+			}
+			if err := chargeHashKeys(meter, keys); err != nil {
+				return err
 			}
 			if spilled != nil {
 				// Handed over: the per-row step blockingAggregate runs — load the group's state, fold
 				// each aggregate, store it back.
-				state, e := spilled.state(kv, plan.aggSpecs, zone)
+				state, e := spilled.state(keys, plan.aggSpecs, zone)
 				if e != nil {
 					return e
 				}
@@ -929,21 +934,21 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					}
 				}
 				foldLive += meter.Accrued - foldStart
-				return spilled.put(kv, state)
+				return spilled.groups.put(keys, state)
 			}
-			gi, found := index.lookup(kv)
+			gi, found := index.lookup(keys)
 			if !found {
 				if bounded {
 					// The bounded table reserves what it measures (memory.md §6.6.1).
-					if !charge.tryReserveDirect(groupBase + textKeySize(kv)) {
+					if !charge.tryReserveDirect(groupBase + keyPayload(keys)) {
 						rejected = true
 					}
 				} else if charge.active() {
-					if err := charge.reserve(meter, memEntryBytes([]Value{kv})); err != nil {
+					if err := charge.reserve(meter, memEntryBytes(keys)); err != nil {
 						return err
 					}
 				}
-				gi = addGroup(kv)
+				gi = addGroup(newLaneGroup(keys))
 			}
 			a := groups[gi].accs
 			for s := range opRead {
@@ -1024,7 +1029,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			if groupedFold != nil && groupedFold.dense != nil {
 				srow, e = groupedFold.finalizeDense(i, &groups[i], zone, meter)
 			} else {
-				srow, e = finalizeGroup([]Value{groups[i].key}, groups[i].accs)
+				srow, e = finalizeGroup(groups[i].keys(), groups[i].accs)
 			}
 			if e != nil {
 				return nil, nil, false, e
@@ -1326,18 +1331,26 @@ func finalizeGroup(keys []Value, accs []*acc) (storedRow, error) {
 }
 
 // Keep original key values on the groups. Index only the equality
-// representation of the single key type used by this scan.
+// representation, using the ordinary row key for tuples.
 type laneGroupIndex struct {
-	words map[int64]int
-	text  map[string]int
-	null  int
+	words  map[int64]int
+	text   map[string]int
+	tuples *keyMap[int]
+	null   int
 }
 
 func newLaneGroupIndex() laneGroupIndex {
 	return laneGroupIndex{words: make(map[int64]int), null: -1}
 }
 
-func (idx *laneGroupIndex) lookup(k Value) (int, bool) {
+func (idx *laneGroupIndex) lookup(keys []Value) (int, bool) {
+	if len(keys) > 1 {
+		if idx.tuples == nil {
+			return 0, false
+		}
+		return idx.tuples.get(makeRowKey(keys))
+	}
+	k := keys[0]
 	switch k.kind {
 	case ValNull:
 		return idx.null, idx.null >= 0
@@ -1350,7 +1363,15 @@ func (idx *laneGroupIndex) lookup(k Value) (int, bool) {
 	}
 }
 
-func (idx *laneGroupIndex) insert(k Value, id int) {
+func (idx *laneGroupIndex) insert(keys []Value, id int) {
+	if len(keys) > 1 {
+		if idx.tuples == nil {
+			idx.tuples = newKeyMap[int]()
+		}
+		idx.tuples.set(makeRowKey(keys), id)
+		return
+	}
+	k := keys[0]
 	switch k.kind {
 	case ValNull:
 		idx.null = id
@@ -1365,14 +1386,10 @@ func (idx *laneGroupIndex) insert(k Value, id int) {
 }
 
 // groupByLaneKey buckets survivors by the same key as the packed scan.
-// Groups finalize in first-appearance order. NULL has its own group.
+// Groups finalize in first-appearance order. NULLs match in the same position.
 func (db *engine) groupByLaneKey(plan *selectPlan, gset *groupSetPlan, survivors []storedRow, env *evalEnv, meter *costMeter) ([]storedRow, error) {
-	keyIdx := gset.keyCols[0]
-	type vgroup struct {
-		key  Value
-		accs []*acc
-	}
-	var groups []vgroup
+	keys := make([]Value, len(gset.keyCols))
+	var groups []laneGroup
 	index := newLaneGroupIndex()
 	// The group table's entries (memory.md §6.2): all groups are finalized before any group row is
 	// admitted, so the whole table is returned after the last finalize.
@@ -1386,31 +1403,32 @@ func (db *engine) groupByLaneKey(plan *selectPlan, gset *groupSetPlan, survivors
 				return nil, err
 			}
 		}
-		var kv Value
 		if len(plan.groupExprs) == 1 {
-			// An expression key, evaluated over the survivor's row before its operands (memory.md §5.4).
-			var kerr error
-			if kv, kerr = plan.groupExprs[0].eval(r, env, meter); kerr != nil {
-				return nil, kerr
-			}
-		} else {
-			kv = r[keyIdx]
-		}
-		if kv.kind == ValText {
-			if err := chargeHashKey(meter, kv); err != nil {
+			v, err := plan.groupExprs[0].eval(r, env, meter)
+			if err != nil {
 				return nil, err
 			}
+			keys[0] = v
+		} else {
+			for j, c := range gset.keyCols {
+				keys[j] = r[c]
+			}
 		}
-		gi, found := index.lookup(kv)
+		if err := chargeHashKeys(meter, keys); err != nil {
+			return nil, err
+		}
+		gi, found := index.lookup(keys)
 		if !found {
 			if charge.active() {
-				if err := charge.reserve(meter, memEntryBytes([]Value{kv})); err != nil {
+				if err := charge.reserve(meter, memEntryBytes(keys)); err != nil {
 					return nil, err
 				}
 			}
 			gi = len(groups)
-			index.insert(kv, gi)
-			groups = append(groups, vgroup{key: kv, accs: newAccsForSpecs(plan.aggSpecs, db.session.timeZone)})
+			index.insert(keys, gi)
+			g := newLaneGroup(keys)
+			g.accs = newAccsForSpecs(plan.aggSpecs, db.session.timeZone)
+			groups = append(groups, g)
 		}
 		// Fold each aggregate into this row's group. acc.fold charges nothing for the eligible plans
 		// (COUNT/SUM-int/float/MIN/MAX) — the aggregate_accumulate was charged in bulk above — and a
@@ -1442,7 +1460,7 @@ func (db *engine) groupByLaneKey(plan *selectPlan, gset *groupSetPlan, survivors
 				return nil, err
 			}
 		}
-		srow, ferr := finalizeGroup([]Value{groups[i].key}, groups[i].accs)
+		srow, ferr := finalizeGroup(groups[i].keys(), groups[i].accs)
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -1752,10 +1770,10 @@ func (db *engine) boundedWholeAggregate(plan *selectPlan) bool {
 
 // handoverGroupedAggregate reports whether the columnar lane may run grouped plan on a spill-capable
 // host, handing its group table over to the spill structures when it outgrows work_mem or the
-// query-memory account turns a reservation away (memory.md §5.4): one grouping set with one key over
+// query-memory account turns a reservation away (memory.md §5.4): one nonempty grouping set over
 // one page-backed base table.
 func (db *engine) handoverGroupedAggregate(plan *selectPlan) bool {
-	if len(plan.rels) != 1 || len(plan.groupSets) != 1 || len(plan.groupSets[0].keyCols) != 1 {
+	if len(plan.rels) != 1 || len(plan.groupSets) != 1 || len(plan.groupSets[0].keyCols) == 0 {
 		return false
 	}
 	return db.laneBaseRelPaged(plan)
@@ -1770,10 +1788,8 @@ func (db *engine) laneBaseRelPaged(plan *selectPlan) bool {
 	return store != nil && store.paging != nil
 }
 
-// aggregateLaneEligible is the dispatch gate of the vectorized / columnar aggregate lane (memory.md
-// §5.4): the shape rules, no EXPLAIN ANALYZE profile, a statement the bounded-spill lane would not
-// take (or a whole-table / single-key grouped fold over a page-backed table), and an ORDER BY only on
-// the bounded grouped form, which sorts its groups.
+// On a spill-capable host a grouped fold must be able to hand its table
+// over to spill. Both forms can sort the finalized groups (memory.md §5.4).
 func (db *engine) aggregateLaneEligible(plan *selectPlan) bool {
 	if db.explainActual != nil || !db.vectorizedAggEligible(plan) {
 		return false
@@ -1834,8 +1850,8 @@ type laneGroupSpill struct {
 }
 
 // state returns key's state, creating the group (and recording its key for emission) when it is new.
-func (s *laneGroupSpill) state(key Value, specs []aggSpec, zone zoneRef) (storedRow, error) {
-	state, ok, err := s.groups.get([]Value{key})
+func (s *laneGroupSpill) state(key []Value, specs []aggSpec, zone zoneRef) (storedRow, error) {
+	state, ok, err := s.groups.get(key)
 	if err != nil {
 		return nil, err
 	}
@@ -1843,7 +1859,7 @@ func (s *laneGroupSpill) state(key Value, specs []aggSpec, zone zoneRef) (stored
 		return append(storedRow(nil), state...), nil
 	}
 	state = freshGroupState(specs, s.keys.count, zone)
-	if err := s.keys.push(storedRow{key}); err != nil {
+	if err := s.keys.push(append(storedRow(nil), key...)); err != nil {
 		return nil, err
 	}
 	return state, nil
@@ -1868,15 +1884,40 @@ func laneGroupSpillFold(state storedRow, si int, spec aggSpec, v Value, zone zon
 	return nil
 }
 
-// put stores key's folded state back.
-func (s *laneGroupSpill) put(key Value, state storedRow) error {
-	return s.groups.put([]Value{key}, state)
+// A single key stays inline. Only new tuples outlive the scan scratch.
+type laneGroup struct {
+	key   Value
+	tuple []Value
+	accs  []*acc
 }
 
-// laneGroup is one group of the columnar lane's in-memory table.
-type laneGroup struct {
-	key  Value
-	accs []*acc // nil while the packed integer index owns all of this group's state
+func newLaneGroup(keys []Value) laneGroup {
+	if len(keys) == 1 {
+		return laneGroup{key: keys[0]}
+	}
+	return laneGroup{tuple: append([]Value(nil), keys...)}
+}
+
+func (g *laneGroup) keys() []Value {
+	if g.tuple != nil {
+		return g.tuple
+	}
+	return []Value{g.key}
+}
+
+func keyPayload(keys []Value) int64 {
+	var size int64
+	for _, k := range keys {
+		size += textKeySize(k)
+	}
+	return size
+}
+
+func (g *laneGroup) payload() int64 {
+	if g.tuple != nil {
+		return keyPayload(g.tuple)
+	}
+	return textKeySize(g.key)
 }
 
 // laneGroupHandover moves the lane's in-memory groups (in creation order) into the spill structures —
@@ -1892,17 +1933,17 @@ func (db *engine) laneGroupHandover(groups []laneGroup, own *blockingOwner) (*la
 		for _, a := range g.accs {
 			state = append(state, CompositeValue(blockingAccRow(a)))
 		}
-		if err := spill.groups.put([]Value{g.key}, state); err != nil {
+		if err := spill.groups.put(g.keys(), state); err != nil {
 			return nil, err
 		}
-		if err := spill.keys.push(storedRow{g.key}); err != nil {
+		if err := spill.keys.push(g.keys()); err != nil {
 			return nil, err
 		}
 	}
 	return spill, nil
 }
 
-// laneGroupFinish finalizes a handed-over group table into its synthetic rows [key, agg…], in
+// laneGroupFinish finalizes a handed-over group table into its synthetic rows [keys…, agg…], in
 // group-creation order, as a spool; the map and the key spool are discarded once it is filled.
 func (db *engine) laneGroupFinish(spill *laneGroupSpill, specs []aggSpec, own *blockingOwner) (*rowSpool, error) {
 	zone := db.session.timeZone
@@ -1912,8 +1953,8 @@ func (db *engine) laneGroupFinish(spill *laneGroupSpill, specs []aggSpec, own *b
 		if err != nil {
 			return err
 		}
-		out := make(storedRow, 0, len(state))
-		out = append(out, key[0])
+		out := make(storedRow, 0, len(key)+len(specs))
+		out = append(out, key...)
 		for si := range specs {
 			v, err := blockingAccFromRow(specs[si], *state[si+1].composite(), zone).finalize(nil) // no host aggregate takes the columnar lane
 			if err != nil {

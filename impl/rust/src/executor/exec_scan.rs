@@ -3051,7 +3051,7 @@ impl Engine {
     /// Whether `plan` is a shape [`exec_vectorized_agg`](Engine::exec_vectorized_agg) specializes: a
     /// single-base-table `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` with no `DISTINCT` / `FILTER` / window (a
     /// `HAVING` and an `ORDER BY` are allowed), over a full or primary-key-bounded scan, that is EITHER
-    /// whole-table or grouped by one integer-class key or a bare float or text column
+    /// whole-table or grouped by eligible bare columns or one integer expression
     /// (memory.md §5.4). The eligibility check charges nothing.
     pub(crate) fn vectorized_agg_eligible(&self, plan: &SelectPlan) -> bool {
         if !plan.is_agg {
@@ -3086,29 +3086,19 @@ impl Engine {
             return false;
         }
         let gset = &plan.group_sets[0];
-        match gset.key_cols.len() {
-            // Whole-table aggregation: the () grand-total group, no master grouping columns.
-            0 => {
-                if !plan.group_keys.is_empty() {
+        if plan.group_keys != gset.key_cols || gset.slot_src.len() != gset.key_cols.len() {
+            return false;
+        }
+        if !gset.key_cols.is_empty() {
+            let store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
+            for (i, &col) in gset.key_cols.iter().enumerate() {
+                if gset.slot_src[i] != Some(i) {
                     return false;
                 }
-            }
-            // The sole master grouping column occupies synthetic slot zero.
-            1 => {
-                if plan.group_keys.len() != 1 || plan.group_keys[0] != gset.key_cols[0] {
-                    return false;
-                }
-                if gset.slot_src.len() != 1 || gset.slot_src[0] != Some(0) {
-                    return false;
-                }
-                let store = self.store_scoped(rel.db.as_deref(), &rel.table_name);
-                let ord = gset.key_cols[0].wrapping_sub(rel.offset);
+                let ord = col.wrapping_sub(rel.offset);
                 if let [key_expr] = plan.group_exprs.as_slice() {
-                    // An expression key (memory.md §5.4): its synthetic slot follows the table's
-                    // columns, its result is of an integer layout class (so the i64 bucket is again
-                    // a bijection), and it is safe to discard, since a run that evaluates it is
-                    // always an attempt (cost.md §6.1).
-                    if ord != store.col_types().len()
+                    if gset.key_cols.len() != 1
+                        || ord != store.col_types().len()
                         || !integer_lane_result(&plan.group_expr_types[0])
                         || !discard_safe(key_expr)
                     {
@@ -3118,14 +3108,11 @@ impl Engine {
                     match store.col_types().get(ord) {
                         Some(ColType::Scalar(s))
                             if s.class_integer() || s.is_float() || s.is_text() => {}
-                        // An integer-class host key: its lane value is the same bijection
-                        // (host-types.md §8).
                         Some(ColType::Host(e)) if e.is_int() => {}
                         _ => return false,
                     }
                 }
             }
-            _ => return false,
         }
         // No blocking / re-shaping operator beyond the fold. LIMIT/OFFSET is honored via the window
         // bounds below, so it need not bail. A `HAVING` runs over the finalized groups, as the row
@@ -3248,7 +3235,7 @@ impl Engine {
                 } else {
                     group_by_lane_key(
                         &plan.agg_specs,
-                        gset.key_cols[0],
+                        &gset.key_cols,
                         plan.group_exprs.first(),
                         &src,
                         survivors.len(),
@@ -3367,10 +3354,7 @@ impl Engine {
             }
             None => Vec::new(),
         };
-        if key_expr.is_none()
-            && let Some(&kc) = gset.key_cols.first()
-            && !need(kc)
-        {
+        if key_expr.is_none() && !gset.key_cols.iter().all(|&c| need(c)) {
             return Ok(None);
         }
 
@@ -3392,10 +3376,10 @@ impl Engine {
         };
 
         let grouped = !gset.key_cols.is_empty();
-        let key_col = gset.key_cols.first().copied().unwrap_or(0);
+        let mut keys = Row::with_capacity(gset.key_cols.len());
 
         // Fold each scanned row's touched columns straight into its accumulator during ONE tree walk —
-        // no per-column lane is materialized, so a whole-table / single-int-key aggregate is O(1) memory
+        // no per-column lane is materialized, so an aggregate needs only per-group state
         // (float.md §7, packed-leaf.md §11).
         let mut whole: Vec<Acc> = if grouped {
             Vec::new()
@@ -3405,7 +3389,7 @@ impl Engine {
                 .map(|s| Acc::from_spec(s, &self.session.time_zone))
                 .collect()
         };
-        let mut groups: Vec<(Value, Vec<Acc>)> = Vec::new();
+        let mut groups: Vec<(Row, Vec<Acc>)> = Vec::new();
         let mut index = LaneGroupIndex::default();
         // Charge each resident group for its base, text key bytes and any
         // variable decimal or MIN/MAX state (memory.md §6.6.1). On spill-capable
@@ -3415,7 +3399,7 @@ impl Engine {
         let bounded = grouped && self.blocking_spill_eligible(plan);
         let budget = i64::try_from(self.session.work_mem).unwrap_or(i64::MAX);
         let group_base = if bounded {
-            super::blocking_spill::lane_group_base_bytes(&plan.agg_specs, zone)
+            super::blocking_spill::lane_group_base_bytes(&plan.agg_specs, zone, gset.key_cols.len())
         } else {
             0
         };
@@ -3558,24 +3542,22 @@ impl Engine {
                     fold_live += meter.accrued - fold_start;
                     return Ok(());
                 }
-                // A NULL key buckets into one sentinel group (the value-canonical key groups
-                // all NULLs together — matching the scalar/lane path). An expression key is evaluated
-                // before the operands (memory.md §5.4).
-                let key_value = match key_expr {
-                    Some(e) => {
-                        for &c in &key_reads {
-                            scratch.ensure(node, i, c)?;
-                        }
-                        e.eval(&scratch.vals, env, meter)?
+                // Read keys in grouping order, before any operands.
+                keys.clear();
+                if let Some(e) = key_expr {
+                    for &c in &key_reads {
+                        scratch.ensure(node, i, c)?;
                     }
-                    None => node.col_at_resolved(i, key_col)?,
-                };
-                if matches!(key_value, Value::Text(_)) {
-                    charge_hash_key(meter, &key_value)?;
+                    keys.push(e.eval(&scratch.vals, env, meter)?);
+                } else {
+                    for &c in &gset.key_cols {
+                        keys.push(node.col_at_resolved(i, c)?);
+                    }
                 }
+                charge_hash_keys(meter, &keys)?;
                 if let Some(spill) = spilled.as_mut() {
-                    let key = key_value;
-                    let mut state = spill.state(&key, &plan.agg_specs, zone)?;
+                    let refs: Vec<_> = keys.iter().collect();
+                    let mut state = spill.state(&refs, &plan.agg_specs, zone)?;
                     for (si, read) in operands.iter().enumerate() {
                         let v = operand(*read, &mut scratch, meter)?;
                         super::blocking_spill::LaneGroupSpill::fold(
@@ -3588,25 +3570,23 @@ impl Engine {
                         )?;
                     }
                     fold_live += meter.accrued - fold_start;
-                    return spill.put(&key, state);
+                    return spill.put(&refs, state);
                 }
-                let gi = match index.get(&key_value) {
+                let gi = match index.get(&keys, &groups) {
                     Some(g) => g,
                     None => {
-                        let entry = group_base + crate::memsize::payload_bytes(&key_value);
+                        let entry = group_base
+                            + keys.iter().map(crate::memsize::payload_bytes).sum::<i64>();
                         if bounded {
                             // The bounded table reserves what it measures (memory.md §6.6).
                             rejected |= !charge.try_reserve_direct(entry);
                         } else if charge.active() {
-                            charge.reserve(
-                                meter,
-                                crate::memsize::entry_bytes(std::slice::from_ref(&key_value)),
-                            )?;
+                            charge.reserve(meter, crate::memsize::entry_bytes(&keys))?;
                         }
                         let g = groups.len();
-                        index.insert(&key_value, g);
+                        index.insert(&keys, g);
                         groups.push((
-                            key_value,
+                            std::mem::take(&mut keys),
                             plan.agg_specs
                                 .iter()
                                 .map(|s| Acc::from_spec(s, zone))
@@ -3701,8 +3681,7 @@ impl Engine {
             groups
                 .into_iter()
                 .map(|(key, accs)| {
-                    let mut srow = Vec::with_capacity(1 + accs.len());
-                    srow.push(key);
+                    let mut srow = key;
                     for a in accs {
                         srow.push(a.finalize(None)?); // no host aggregate takes the columnar lane
                     }

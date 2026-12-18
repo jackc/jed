@@ -39,7 +39,7 @@ and `counts`. The `full_scan_logic_` queries use them for `nullable`,
 `nested` and `empty`. All `full_scan_group_`, `full_scan_text_`,
 `full_scan_prefix_`, `full_scan_project_`, `full_scan_stream_`,
 `full_scan_sort_`, `full_scan_small_`, `full_scan_wide_`, `full_scan_float_`,
-`full_scan_fgroup_` and `full_scan_tgroup_` queries use 100,000-row scratch tables.
+`full_scan_fgroup_`, `full_scan_tgroup_` and `full_scan_mgroup_` queries use 100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -849,6 +849,43 @@ following medians in microseconds.
 | `full_scan_logic_empty` | 4,001 | 24.87 | 24.32 | 23.97 |
 | `full_scan_prefix_like` | 301 | 266.04 | 265.98 | 266.13 |
 | `full_scan_stream_first` | 50,001 | 1.519 | 1.548 | 1.538 |
+
+**Go multi-column grouping (2026-12-18).** Compare `45bea621b` with the
+grouped lane for tuples of stored columns. Each `full_scan_mgroup_` query
+groups 100,000 rows and orders the result by all key columns. Times are
+median microseconds per query over five alternating pairs, excluding setup,
+on Go 1.28rc1, Linux amd64, Core Ultra 9 285K, CPU 0, `CGO_ENABLED=0`.
+All ten checksums matched in every pair.
+
+| Query | Workload | Before | After | Speedup | Hardware vs emulated |
+|---|---|---:|---:|---:|---:|
+| `pair` | 20 smallint and integer pairs | 30,240 | 2,502 | 12.1× | 2.75× |
+| `wide` | 340 filtered groups using all three integer widths | 25,189 | 2,126 | 11.8× | 4.44× |
+| `text` | 12 pairs of nullable dictionary keys | 41,204 | 2,269 | 18.2× | 1.17× |
+| `mixed` | 176 text, real and smallint groups with a prefix or numeric filter | 61,610 | 3,143 | 19.6× | 3.98× |
+| `plain` | 772 plain text and smallint pairs | 39,551 | 3,996 | 9.9× | 1.81× |
+| `many` | 8,188 numeric pairs with COUNT and SUM | 32,007 | 9,408 | 3.4× | 1.17× |
+
+The before-and-after comparison includes eliminating input materialization
+and sharing one group lookup across all measures. The last column compares
+the same binary in `mise run bench:go-leaves` with hardware SIMD and with
+software emulation. All 148 checksums matched. Selection, numeric key
+unpacking and numeric reductions can use SIMD. Tuple encoding and exact
+lookup use ordinary Go operations.
+
+The single-key controls `full_scan_fgroup_real_four`,
+`full_scan_group_dense_filtered`, `full_scan_small_hash` and
+`full_scan_tgroup_four` moved −0.8%, −0.4%, +4.2% and +1.9%. Seven
+longer runs of the float and smallint controls with 30 warmups and 151
+iterations moved +3.8% and +0.2%, respectively. Three other workloads
+took over 5% longer with hardware than emulation in the short run.
+Seven longer runs with ten warmups gave these medians in microseconds.
+
+| Query | Iterations | Before | After | Emulated |
+|---|---:|---:|---:|---:|
+| `full_scan_stream_dense` | 31 | 4,610 | 4,613 | 4,780 |
+| `full_scan_stream_plain` | 21 | 9,168 | 9,218 | 9,262 |
+| `full_scan_tgroup_count` | 501 | 230 | 228 | 232 |
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

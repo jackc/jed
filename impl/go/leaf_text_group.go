@@ -36,11 +36,11 @@ type textOrdinal struct {
 
 // Every row owes storage units, even one rejected by WHERE. Leave
 // compressed or external keys to the record callback.
-func (t *textGroups) bind(r *paxRegion, dw int) bool {
+func inlineTextRegion(r *paxRegion, dw int) bool {
 	if r.lazy != nil || r.width != 0 {
 		return false
 	}
-	t.dw = dw
+
 	n := len(r.ends) / dw
 	lo := uint32(0)
 	for i := range n {
@@ -53,7 +53,16 @@ func (t *textGroups) bind(r *paxRegion, dw int) bool {
 		}
 		lo = hi
 	}
+	return true
+}
+
+func (t *textGroups) bind(r *paxRegion, dw int) bool {
+	if !inlineTextRegion(r, dw) {
+		return false
+	}
+	t.dw = dw
 	if r.codes != nil {
+		n := len(r.ends) / dw
 		if cap(t.dict) < n {
 			t.dict = make([]textOrdinal, n)
 		}
@@ -95,14 +104,25 @@ func (p *groupFold) prepareText(l *paxLeaf, first, end int, groups []laneGroup, 
 	}
 }
 
-func (p *groupFold) internText(r *paxRegion, i, base int) textOrdinal {
-	t, d := p.text, p.dense
+// The region was checked at bind. A zero-length span is NULL.
+// Empty text has an inline tag and a non-nil, zero-length payload.
+func groupTextAt(r *paxRegion, i, dw int) []byte {
 	lo := uint32(0)
 	if i > 0 {
-		lo = paxDirEnd(r.ends, i-1, t.dw)
+		lo = paxDirEnd(r.ends, i-1, dw)
 	}
-	hi := paxDirEnd(r.ends, i, t.dw)
+	hi := paxDirEnd(r.ends, i, dw)
 	if lo == hi {
+		return nil
+	}
+	payload, _ := inlineStringPayload(r.body[lo:hi])
+	return payload
+}
+
+func (p *groupFold) internText(r *paxRegion, i, base int) textOrdinal {
+	t, d := p.text, p.dense
+	payload := groupTextAt(r, i, t.dw)
+	if payload == nil {
 		if d.null < 0 {
 			d.null = base + p.added
 			d.pending[p.added] = NullValue()
@@ -110,7 +130,7 @@ func (p *groupFold) internText(r *paxRegion, i, base int) textOrdinal {
 		}
 		return textOrdinal{id: d.null + 1}
 	}
-	payload, _ := inlineStringPayload(r.body[lo:hi]) // checked at bind
+
 	id, ok := t.index[string(payload)]
 	if !ok {
 		key := string(payload)

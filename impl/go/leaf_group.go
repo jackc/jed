@@ -53,11 +53,16 @@ type groupFold struct {
 	dense          *denseGroups
 	n, added, kept int
 	charge         int64
+	tuple          *tupleGroups
 }
 
 func (p *groupFold) eligible(l *paxLeaf) bool {
 	regions := l.regions
-	if p.text != nil {
+	if p.tuple != nil {
+		if !p.tuple.bind(l) {
+			return false
+		}
+	} else if p.text != nil {
 		if !p.text.bind(&regions[p.key], l.dw) {
 			return false
 		}
@@ -68,7 +73,7 @@ func (p *groupFold) eligible(l *paxLeaf) bool {
 		return false
 	}
 	for i := range p.specs {
-		if op := p.specs[i].operand; op != nil && op.index != p.key && !regions[op.index].canFoldInteger() {
+		if op := p.specs[i].operand; op != nil && !regions[op.index].canFoldInteger() && !leafTextKey(&p.types[op.index]) {
 			return false
 		}
 	}
@@ -114,8 +119,14 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 	if p.kept == 0 {
 		return true
 	}
-	if p.text != nil {
-		p.prepareText(l, first, end, groups, survivors)
+	if p.tuple != nil || p.text != nil {
+		if p.tuple != nil {
+			if !p.prepareTuple(l, first, end, groups, survivors) {
+				return false
+			}
+		} else {
+			p.prepareText(l, first, end, groups, survivors)
+		}
 		p.charge += p.hashCharge
 		return !m.pendingTrips(p.charge)
 	}
@@ -153,9 +164,11 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 		row := first + 64*at + bits.LeadingZeros64(remaining[at])
 		null := l.isNull(p.key, row)
 		if !null {
+			var lookup int64
 			if p.floatKeys != nil {
-				g.key = r.floatKey(row)
-				matchWide(p.floatKeys[:rows], wordTest{start: p.floatKeys[row-first]}, &g.match)
+				word := p.floatKeys[row-first]
+				lookup = int64(word)
+				matchWide(p.floatKeys[:rows], wordTest{start: word}, &g.match)
 			} else {
 				x := l.fixedU64(r, row)
 				key, err := forValue(&p.types[p.key], r.width, x)
@@ -163,11 +176,16 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 					return false
 				}
 				g.key = key
+				lookup = key.num
 				r.matchInteger(first, rows, wordTest{start: x + uint64(r.bias32())}, &g.match)
 			}
 			var ok bool
-			if g.index, ok = index[laneGroupKey(g.key)]; !ok {
+			if g.index, ok = index[lookup]; !ok {
 				g.index = -1
+				if p.floatKeys != nil {
+					// Only a newly selected group needs the original IEEE slot.
+					g.key = r.floatKey(row)
+				}
 			}
 		}
 		for j := range remaining {

@@ -342,9 +342,9 @@ bounded-spill lane) but never on the core.
 contract, because it decides what a statement reserves:
 
 - *Shape.* One base table under a full or primary-key-bounded scan, with one
-  grouping set and no `GROUPING()`. The set is either `()` (whole-table) or
-  a single key. A bare column qualifies if it has an integer layout class
-  (an integer, `date`, `time`, `timestamp` or `timestamptz`,
+  grouping set and no `GROUPING()`. The set is `()` (whole-table),
+  one or more bare columns, or a single expression. A bare column qualifies
+  if it has an integer layout class (an integer, `date`, `time`, `timestamp` or `timestamptz`,
   [layout-classes.md](layout-classes.md) §3), a float32 or float64 layout
   with the scalar float carrier, or the scalar text carrier. A grouping
   expression such as `GROUP BY amount / 1000` must resolve to an integer
@@ -356,6 +356,13 @@ contract, because it decides what a statement reserves:
   host code (an aggregate operand is a host batching site, extensibility.md §4.2.1), with
   no `DISTINCT`, `FILTER`, or in-aggregate `ORDER BY`; no window or `DISTINCT`. A
   `HAVING` and an `ORDER BY` over the result are part of the shape in every form.
+- *Multiple columns.* Use the same lane for a tuple of qualifying bare
+  columns in grouping order. Compare each position by its own equality,
+  including NULL equal to NULL. Keep the entire first surviving tuple
+  for output and spill. Reserve one entry per distinct tuple, with one
+  value slot per component and each component’s payload (§6.1). Charge
+  hash work for each survivor in key order. A tuple containing an
+  expression stays on the ordinary path.
 - *Float column key.* A float key has the same fixed size as an integer key
   and needs no payload charge. This lets all cores apply the same reservation and
   hand-over schedule. Bucket by [float equality](float.md) §3,
@@ -461,7 +468,7 @@ Each is reserved as the entry is inserted and released when its owner completes.
 | Recursive-CTE `UNION` dedup set | `entry_bytes(row)` per kept row, before its result copy is admitted | when the recursive CTE completes |
 | Window partition table, per shared partition/sort group | `entry_bytes(partition key)` per partition, when created | when the window stage completes (after its results are appended) |
 
-A **vectorized** group table (the single-key and whole-table lanes) follows
+A **vectorized** group table (the grouped and whole-table lanes) follows
 the same rule but finalizes every group before admitting any group row, so it
 releases all of its entries after the last group is finalized.
 

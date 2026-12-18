@@ -16,6 +16,8 @@ type denseSlot struct {
 	id   uint16 // group ordinal + 1, zero means vacant
 }
 
+type groupCount struct{ spec, slot int } // slot is -1 for COUNT(*)
+
 type denseColumn struct {
 	index    int
 	specs    []int
@@ -53,7 +55,7 @@ type denseGroups struct {
 	pending   [256]Value
 	ids       [256]int
 	selected  [4]uint64
-	stars     []int
+	stars     []groupCount
 	counts    []int64
 	columns   []denseColumn
 }
@@ -71,6 +73,10 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 	d := &denseGroups{null: -1}
 	p.dense = d
 	for i := range groups {
+		if p.tuple != nil {
+			p.tuple.seed(groups[i].tuple, i, regions)
+			continue
+		}
 		key := groups[i].key
 		if key.IsNull() {
 			d.null = i
@@ -90,8 +96,15 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 	}
 	byColumn := make(map[int]int)
 	for i, spec := range p.specs {
-		if spec.plan == planCountStar || p.text != nil && spec.plan == planCount && spec.operand.index == p.key {
-			d.stars = append(d.stars, i)
+		if spec.plan == planCountStar || spec.plan == planCount && leafTextKey(&p.types[spec.operand.index]) {
+			slot := -1
+			if spec.plan == planCount {
+				slot = 0
+				if p.tuple != nil {
+					slot = p.tuple.slot(spec.operand.index)
+				}
+			}
+			d.stars = append(d.stars, groupCount{spec: i, slot: slot})
 			continue
 		}
 		index := spec.operand.index
@@ -325,7 +338,7 @@ func (p *groupFold) materializeDense(groups []laneGroup, register func(int), m *
 		if g.accs == nil {
 			register(i)
 		}
-		if err := p.mergeDense(i, g.accs, m); err != nil {
+		if err := p.mergeDense(i, g, g.accs, m); err != nil {
 			return err
 		}
 	}
@@ -345,17 +358,17 @@ func (p *groupFold) finalizeDense(i int, g *laneGroup, zone zoneRef, m *costMete
 			*x = acc{plan: x.plan, collation: x.collation}
 		}
 	}
-	if err := p.mergeDense(i, a, m); err != nil {
+	if err := p.mergeDense(i, g, a, m); err != nil {
 		return nil, err
 	}
-	return finalizeGroup([]Value{g.key}, a)
+	return finalizeGroup(g.keys(), a)
 }
 
-func (p *groupFold) mergeDense(i int, accs []*acc, m *costMeter) error {
+func (p *groupFold) mergeDense(i int, g *laneGroup, accs []*acc, m *costMeter) error {
 	d := p.dense
 	for _, j := range d.stars {
-		if i != d.null || accs[j].plan == planCountStar {
-			accs[j].count += d.counts[i]
+		if j.slot < 0 || !g.keys()[j.slot].IsNull() {
+			accs[j.spec].count += d.counts[i]
 		}
 	}
 	for k := range d.columns {

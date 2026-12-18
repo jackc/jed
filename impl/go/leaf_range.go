@@ -3,6 +3,7 @@ package jed
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 )
 
 // One mode field keeps the slice and rangeFold32 arguments to leafRange32
@@ -40,13 +41,10 @@ func compileRangeFold(plan *selectPlan, types []colType, unitCols []int, env *ev
 	if !ok {
 		return leafPlan{}, false
 	}
-	// A text key validates its own spans before the first batch.
-	textKey := -1
-	if len(plan.groupKeys) == 1 && leafTextKey(&types[plan.groupKeys[0]]) {
-		textKey = plan.groupKeys[0]
-	}
+	// Text keys validate their own spans before the first batch.
+	isTextKey := func(c int) bool { return slices.Contains(plan.groupKeys, c) && leafTextKey(&types[c]) }
 	for _, c := range unitCols {
-		if c != textKey && !filter.coversBytes(c) {
+		if !filter.coversBytes(c) && !isTextKey(c) {
 			return leafPlan{}, false
 		}
 	}
@@ -68,7 +66,7 @@ func compileRangeFold(plan *selectPlan, types []colType, unitCols []int, env *ev
 			if s.operand == nil || s.operand.kind != reColumn {
 				return leafPlan{}, false
 			}
-			if s.plan == planCount && s.operand.index == textKey {
+			if s.plan == planCount && isTextKey(s.operand.index) {
 				continue
 			}
 			t := &types[s.operand.index]

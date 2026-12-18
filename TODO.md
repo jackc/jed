@@ -465,7 +465,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     key sets share a direct index across value columns. Sparse keys and
     larger domains use SIMD hash bucket comparisons. Plain and dictionary
     text keys share the indexed group reductions, with one lookup per
-    reached dictionary code per leaf (§7.6). Go 1.28
+    reached dictionary code per leaf. Multiple bare columns can mix
+    these key layouts and share one group ordinal per survivor (§7.6). Go 1.28
     handles hardware selection and emulation.
 
 ---

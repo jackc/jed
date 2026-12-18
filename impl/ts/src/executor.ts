@@ -33493,7 +33493,7 @@ export class Engine {
   // vectorizedAggEligible reports whether plan is a shape execVectorizedAgg specializes: a single-base-
   // table SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window (a HAVING and an ORDER BY are
   // allowed), over a full or primary-key-bounded scan, that is EITHER whole-table (no GROUP BY) OR
-  // grouped by one integer-class key or bare float or text column (memory.md §5.4).
+  // grouped by eligible bare columns or one integer expression (memory.md §5.4).
   private vectorizedAggEligible(plan: SelectPlan): boolean {
     if (!plan.isAgg) return false;
     // One base table, no join.
@@ -33520,28 +33520,22 @@ export class Engine {
       return false;
     }
     const gset = plan.groupSets[0]!;
-    if (gset.keyCols.length === 0) {
-      // Whole-table aggregation: the () grand-total group, no master grouping columns.
-      if (plan.groupKeys.length !== 0) return false;
-    } else if (gset.keyCols.length === 1) {
-      // The sole master grouping column occupies synthetic slot zero.
-      if (plan.groupKeys.length !== 1 || plan.groupKeys[0] !== gset.keyCols[0]) return false;
-      if (gset.slotSrc.length !== 1 || gset.slotSrc[0] !== 0) return false;
+    if (gset.keyCols.length !== plan.groupKeys.length || gset.slotSrc.length !== gset.keyCols.length)
+      return false;
+    if (gset.keyCols.length > 0) {
       const store = this.lkpStoreScoped(rel.db, rel.tableName);
-      const ord = gset.keyCols[0]! - rel.offset;
-      if (plan.groupExprs.length === 1) {
-        // An expression key (memory.md §5.4): its synthetic slot follows the table's columns, its
-        // result is of an integer layout class (so the bigint bucket is again a bijection), and it is
-        // safe to discard, since a run that evaluates it is always an attempt (cost.md §6.1).
-        if (ord !== store.columnTypes().length) return false;
-        if (!integerLaneResult(plan.groupExprTypes[0]!) || !discardSafe(plan.groupExprs[0]!)) {
+      for (let i = 0; i < gset.keyCols.length; i++) {
+        const col = gset.keyCols[i]!;
+        if (plan.groupKeys[i] !== col || gset.slotSrc[i] !== i) return false;
+        const ord = col - rel.offset;
+        if (plan.groupExprs.length === 1) {
+          if (gset.keyCols.length !== 1 || ord !== store.columnTypes().length) return false;
+          if (!integerLaneResult(plan.groupExprTypes[0]!) || !discardSafe(plan.groupExprs[0]!))
+            return false;
+        } else if (!store.columnIsGroupKey(ord)) {
           return false;
         }
-      } else if (!store.columnIsGroupKey(ord)) {
-        return false;
       }
-    } else {
-      return false;
     }
     // No blocking / re-shaping operator beyond the fold. LIMIT/OFFSET is honored via the window bounds
     // below, so it need not bail. An ORDER BY is the caller's to admit: only the bounded grouped lane
@@ -33634,7 +33628,7 @@ export class Engine {
             ]
           : yield* groupByLaneKeySteps(
               plan.aggSpecs,
-              gset.keyCols[0]!,
+              gset.keyCols,
               plan.groupExprs.length === 1 ? plan.groupExprs[0]! : null,
               at,
               rowAt,
@@ -33734,7 +33728,7 @@ export class Engine {
         if (!need(c)) return null;
         keyReads.push(c);
       }
-    } else if (gset.keyCols.length === 1 && !need(gset.keyCols[0]!)) {
+    } else if (!gset.keyCols.every(need)) {
       return null;
     }
 
@@ -33751,7 +33745,7 @@ export class Engine {
     // A PK point bound is a point descent: one index_fetch with the block (cost.md §3).
     const fetchCost = doScan ? COSTS.indexFetch * BigInt(store.pointFetches(b)) : 0n;
 
-    const grouped = gset.keyCols.length === 1;
+    const grouped = gset.keyCols.length !== 0;
     const keyCol = grouped ? gset.keyCols[0]! : 0;
     // A host key column of an integer class rides the lane as its lane value (host-types.md §3): a
     // key read as a number is re-wrapped as a value of the type.
@@ -33763,14 +33757,14 @@ export class Engine {
       keyHost === undefined ? intValue(x) : intEntryValue(keyHost, x);
 
     // Fold each scanned row's touched columns straight into its accumulator during ONE tree walk — no
-    // per-column lane is materialized, so a whole-table / single-int-key aggregate is O(1) memory
+    // per-column lane is materialized, so an aggregate needs only per-group state
     // (float.md §7, packed-leaf.md §11). The WHERE compiles once into span atoms over the stored bytes
     // plus generic predicates over a reusable scratch row (Track A4) — byte-identical survivors +
     // operator_eval to the row path's evalFilter.
     const zone = this.session.timeZone;
     const fresh = (): Acc[] => plan.aggSpecs.map((s) => newAccFromSpec(s, zone));
     const whole: Acc[] = grouped ? [] : fresh();
-    let groups: { key: Value; accs: Acc[] }[] = [];
+    let groups: { keys: Value[]; accs: Acc[] }[] = [];
     let index = new Map<bigint | number | string, number>();
     let indexN = new Map<number, number>();
     let nullGi = -1;
@@ -33781,7 +33775,7 @@ export class Engine {
     const bounded = grouped && this.boundedBlockingEligible(plan);
     const budget = this.session.workMem;
     const groupBase = bounded
-      ? MEMORY_ENTRY + keyBytes([nullValue()]) + packedStateBytes(fresh())
+      ? MEMORY_ENTRY + packedStateBytes(fresh())
       : 0;
     const variable = plan.aggSpecs.map((spec) => bounded && accIsVariable(spec));
     let resident = 0;
@@ -33972,7 +33966,14 @@ export class Engine {
             // general index (or the NULL group) holds. Text and floats use the general index.
             let kn = Number.NaN;
             let kv: Value | null = null;
-            if (keyExpr !== null) {
+            let tuple: Value[] | null = null;
+            if (gset.keyCols.length > 1) {
+              tuple = [];
+              for (const c of gset.keyCols) {
+                tuple.push(colAtNow(n, i, c) ?? (yield* readLeafColumnSteps(n, i, c)));
+              }
+              chargeHashKeys(meter, tuple);
+            } else if (keyExpr !== null) {
               for (let x = 0; x < keyReads.length; x++) {
                 const c = keyReads[x]!;
                 if (!scratch.ensureNow(n, i, c)) yield* scratch.ensureSteps(n, i, c);
@@ -33999,18 +34000,17 @@ export class Engine {
               kv.int >= -MAX_SAFE_BIGINT
             )
               kn = Number(kv.int);
-            if (spilled !== null && kv === null) kv = keyValue(BigInt(kn));
             if (spilled !== null) {
-              const key: Value = laneGroupKey(kv!) === null ? nullValue() : kv!;
+              const keys = tuple ?? [kv ?? keyValue(BigInt(kn))];
               // Handed over: the per-row step the bounded-spill aggregate runs — load the group's
-              // state, fold each aggregate, store it back. Fixed-width keys charge no hash work.
-              const k = distinctRowKey([key]);
+              // state, fold each aggregate, store it back.
+              const k = distinctRowKey(keys);
               const previous = spilled.states.get(k);
               const accs =
                 previous === undefined
                   ? fresh()
                   : decodeBlockingAccs(previous, plan.aggSpecs, zone).accs;
-              if (previous === undefined) spilled.order.push([key]);
+              if (previous === undefined) spilled.order.push(keys);
               for (let s = 0; s < plan.aggSpecs.length; s++) {
                 if (shouldCooperate()) yield COOPERATE;
                 const k = opKind[s]!;
@@ -34042,37 +34042,31 @@ export class Engine {
               spilled.states.set(
                 k,
                 encodeBlockingAccs([], accs),
-                previous === undefined ? keyBytes([key]) : 0,
+                previous === undefined ? keyBytes(keys) : 0,
                 packedStateBytes(accs),
               );
               if (settle && meter.accrued !== foldStart) foldLive += meter.accrued - foldStart;
               continue;
             }
-            let gi: number;
-            let key: Value | null =
-              kv === null ? null : laneGroupKey(kv) === null ? nullValue() : kv;
-            if (!Number.isNaN(kn)) gi = indexN.get(kn) ?? -1;
-            else {
-              const ki = laneGroupKey(key!);
-              gi = ki === null ? nullGi : (index.get(ki) ?? -1);
-            }
+            // A scan uses either tuple keys or single keys, so the two string
+            // encodings cannot collide. Preserve the safe integer shortcut.
+            const ki = tuple !== null ? distinctRowKey(tuple) : kv === null ? null : laneGroupKey(kv);
+            let gi = !Number.isNaN(kn)
+              ? (indexN.get(kn) ?? -1)
+              : ki === null ? nullGi : (index.get(ki) ?? -1);
             if (gi < 0) {
-              if (key === null) key = keyValue(BigInt(kn));
-              const entry = groupBase + (key.kind === "text" ? utf8Length(key.text) : 0);
+              const keys = tuple ?? [kv ?? keyValue(BigInt(kn))];
+              const entry = groupBase + keyBytes(keys);
               if (bounded) {
-                // The bounded table reserves what it measures (memory.md §6.6.1).
                 if (!charge.tryReserveDirect(entry)) rejected = true;
               } else if (charge.active()) {
-                charge.reserve(meter, entryBytes([key]));
+                charge.reserve(meter, entryBytes(keys));
               }
               gi = groups.length;
-              // A safe integer key is always read as a number, a larger one always as a Value, so
-              // each key lives in exactly one of the two indexes.
-              const ki = Number.isNaN(kn) ? laneGroupKey(key) : null;
               if (!Number.isNaN(kn)) indexN.set(kn, gi);
               else if (ki !== null) index.set(ki, gi);
               else nullGi = gi;
-              groups.push({ key, accs: fresh() });
+              groups.push({ keys, accs: fresh() });
               resident += entry;
             }
             const accs = groups[gi]!.accs;
@@ -34216,14 +34210,14 @@ export class Engine {
             plan.aggSpecs,
             zone,
           );
-          output.push([keys[0]!, ...state.accs.map((a) => finalizeAcc(a))]);
+          output.push([...keys, ...state.accs.map((a) => finalizeAcc(a))]);
         }
         handed.states.close();
         handed.order.close();
         return { kind: "spool", rows: output, resources };
       }
       const srows = grouped
-        ? groups.map(({ key, accs }) => [key, ...accs.map((a) => finalizeAcc(a))])
+        ? groups.map(({ keys, accs }) => [...keys, ...accs.map((a) => finalizeAcc(a))])
         : [whole.map((a) => finalizeAcc(a))];
       charge.releaseAll();
       if (bounded) {
@@ -34248,7 +34242,7 @@ export class Engine {
   // §6.6.1): each group's state is put in the keyed state map, then its key row is pushed to the key
   // spool.
   private laneGroupHandover(
-    groups: { key: Value; accs: Acc[] }[],
+    groups: { keys: Value[]; accs: Acc[] }[],
     resources: { close(): void }[],
   ): { states: SpillMap; order: RowSpool } {
     laneGroupHandovers.count++;
@@ -34260,12 +34254,12 @@ export class Engine {
     resources.push(order);
     for (const g of groups) {
       states.set(
-        distinctRowKey([g.key]),
+        distinctRowKey(g.keys),
         encodeBlockingAccs([], g.accs),
-        keyBytes([g.key]),
+        keyBytes(g.keys),
         packedStateBytes(g.accs),
       );
-      order.push([g.key]);
+      order.push(g.keys);
     }
     return { states, order };
   }
@@ -34363,12 +34357,12 @@ export class Engine {
   // handoverGroupedAggregate reports whether the columnar lane may run a grouped plan on a
   // spill-capable host, handing its group table over to the spill structures when it outgrows
   // work_mem or the query-memory account turns a reservation away (memory.md §5.4): one grouping set
-  // with one key over one file-backed base table.
+  // with at least one key over one file-backed base table.
   private handoverGroupedAggregate(plan: SelectPlan): boolean {
     if (
       plan.rels.length !== 1 ||
       plan.groupSets.length !== 1 ||
-      plan.groupSets[0]!.keyCols.length !== 1
+      plan.groupSets[0]!.keyCols.length === 0
     )
       return false;
     const rel = plan.rels[0]!;
