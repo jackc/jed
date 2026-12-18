@@ -1,0 +1,70 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Replay the pinned Go executor transition study in a private build directory"
+#USAGE arg "[mode]" default="trace" help="trace, compare or profile"
+
+require_relative "../../scripts/lib/tasks"
+require "json"
+require "tmpdir"
+
+# The runner, corpus, and probe sites are pinned together. Never edit the working core.
+MODE = ARGV.first || ENV["usage_mode"] || "trace"
+abort "expected trace, compare or profile" unless %w[trace compare profile].include?(MODE)
+HEAD_REV = "e7d2a8ad54470792ce6c7de7f471b00c1c8d0972"
+BASE_REV = "f2693bd50a74f97e1cdd60ae0e4f24ffc5bb7ac4"
+CPU = Integer(ENV.fetch("JED_AUDIT_CPU", "0"))
+HOME_DIR = File.join(Tasks::ROOT, "bench/go-row-materialization")
+FileUtils.mkdir_p([File.join(Tasks::ROOT, "bench/results"), File.join(Tasks::ROOT, ".dev")])
+OUT = Dir.mktmpdir("go-audit-", File.join(Tasks::ROOT, "bench/results"))
+WORK = Dir.mktmpdir("go-audit-", File.join(Tasks::ROOT, ".dev"))
+CORPUS = File.join(WORK, "bench/corpus")
+PAIR = %w[full_scan_chainpipe_group full_scan_relation_shared].freeze
+puts "Evidence in #{OUT}, scratch builds in #{WORK}"
+
+def unpack(revision, *dirs)
+  archive = File.join(WORK, "sources.tar")
+  Tasks.sh("git", "archive", "--output=#{archive}", revision, *dirs)
+  Tasks.sh("tar", "-xf", archive, "-C", WORK)
+end
+
+def build(label)
+  Tasks.sh("go", "build", "-o", File.join(WORK, label), "./cmd/bench-jed",
+    chdir: File.join(WORK, "bench/go"), env: {"CGO_ENABLED" => "0"})
+end
+
+def bench(label, run, names, env = {})
+  dir = File.join(OUT, run)
+  Dir.mkdir(dir)
+  path = File.join(dir, "go.jsonl")
+  Tasks.sh("taskset", "-c", CPU.to_s, File.join(WORK, label), CORPUS, WORK, path, names.join(","),
+    env: env.merge("JED_BENCH_ALLOCS" => "1"))
+  rows = File.readlines(path).map { |l| JSON.parse(l) }
+  abort "unexpected cases" unless rows.map { |r| r["bench"] }.sort == names.sort
+  rows.to_h { |r| [r["bench"], [r["checksum"], r["rows_total"]]] }
+end
+
+def edit(path)
+  file = File.join(WORK, path)
+  File.write(file, yield(File.read(file)))
+end
+
+def insert(source, pattern, text)
+  abort "expected one site for #{pattern}" unless source.scan(pattern).size == 1
+  source.sub!(pattern) { |match| text + "\n" + match }
+end
+
+def iterations(names, warmup, count)
+  edit("bench/corpus/benchmarks.toml") do |s|
+    s.split(/(?=^\[\[bench\]\]$)/).map do |block|
+      if names.include?(block[/^name = "([^"]+)"/, 1])
+        abort "expected scratch" unless block.include?('dataset = "scratch"')
+        block.sub!(/^warmup = \d+$/, "warmup = #{warmup}") or abort "missing warmup"
+        block.sub!(/^iterations = \d+$/, "iterations = #{count}") or abort "missing iterations"
+      end
+      block
+    end.join
+  end
+end
+
+unpack(HEAD_REV, "bench/go", "bench/corpus")
+require File.join(HOME_DIR, "audit_#{MODE}")

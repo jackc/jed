@@ -1,5 +1,12 @@
 # Go scan row allocation
 
+The [December 2026 executor audit](results/2026-12-18/report.md)
+extends this investigation to typed batches, materialization, joins,
+ordering and spill. Its [reproduction steps](results/2026-12-18/report.md#reproduction-and-scope)
+use an isolated copy of the measured Go revisions.
+
+## Original streaming cursor study
+
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached
 checkout before creating `codex/go-row-materialization`. Reference investigation:
 `c8101fb0c96136eafbae603791f04c51c66c365c`,

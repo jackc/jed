@@ -491,6 +491,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     The [Go execution review](spec/design/go-typed-execution.md) covers the
     controls, path diagnostics, conditional expressions, numeric casts,
     owned grouping, indirect sorting and resident two-table hash joins.
+    The [executor audit](bench/go-row-materialization/results/2026-12-18/report.md) profiles
+    the remaining regressions. Next, restore comparison throughput,
+    write bare projections directly to owned blocks, keep typed ordering
+    for mixed projections and admit resident CTE inputs to hash joins.
 
 ---
 

@@ -150,8 +150,9 @@ warmups and 400 iterations each measured the numeric grouped pipeline at
 (+2.5%). All eight checksum comparisons matched. Group allocations stayed
 flat. The shared CTE used four fewer allocations but about 17 KiB more
 per query. The conditional sum also used 15 more allocations despite its
-lower time. Keep these controls in future comparisons. The measurements
-do not isolate a cause for the two remaining slowdowns.
+lower time. Keep these controls in future comparisons. The [subsequent executor audit](../../bench/go-row-materialization/results/2026-12-18/report.md)
+isolates the comparison loop and the cost of retained batch headers.
+It also traces 43 workloads and ranks the remaining conversions.
 
 The Go unit suite includes the affected tests under SIMD emulation.
 All three cores passed 1,089 in-memory and 954 disk conformance suites

@@ -4176,3 +4176,9 @@ sizes. JED_BENCH_ALLOCS=1 samples Go runtime counters outside the measured
 loop. The optional allocs_per_op and bytes_per_op include parameter and
 checksum work and process background allocations, excluding warmup and
 setup. See the [execution review](go-typed-execution.md) for the baseline.
+
+The [Go executor audit](../../bench/go-row-materialization/results/2026-12-18/report.md)
+includes paired timings, CPU and allocation profiles, a comparison-loop
+experiment and counts of representation changes. Reproduce the pinned
+study with `mise run experiment:go-executor-audit` and one of `compare`,
+`profile` or `trace`. Each mode runs in an isolated build directory.
