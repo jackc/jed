@@ -227,37 +227,7 @@ func (db *engine) execVectorizedAgg(plan *selectPlan, outer []storedRow, params 
 			// A grouped fold on a spill-capable host: its groups are a spool, handed over or not —
 			// filtered and sorted by the bounded-spill lane's own HAVING and ORDER BY stages and emitted
 			// under the LIMIT/OFFSET window exactly as that lane emits its own.
-			if plan.having != nil {
-				if spool, err = db.blockingHaving(plan, spool, env, meter, own); err != nil {
-					return emitter{}, meter.costFirst(err)
-				}
-			}
-			if len(plan.order) > 0 {
-				if spool, err = db.blockingOrder(plan, spool, env, meter, own); err != nil {
-					return emitter{}, meter.costFirst(err)
-				}
-			}
-			total := spool.count
-			start := int64(0)
-			if plan.offset != nil {
-				start = min(*plan.offset, total)
-			}
-			count := total - start
-			if plan.limit != nil {
-				count = min(count, *plan.limit)
-			}
-			sorted, err := spool.output()
-			if err != nil {
-				return emitter{}, err
-			}
-			escaped = spool
-			for i := int64(0); i < start; i++ {
-				if _, _, err := sorted.next(); err != nil {
-					sorted.close()
-					return emitter{}, err
-				}
-			}
-			return emitter{sorted: sorted, mode: emitSorted, end: count}, nil
+			return db.emitGroupSpool(plan, spool, env, meter, own, &escaped)
 		}
 		if ok {
 			// The fold's group table is operator state; the group rows are a row buffer (memory.md §5.4).
@@ -337,6 +307,49 @@ func (db *engine) execVectorizedAgg(plan *selectPlan, outer []storedRow, params 
 	}
 	releaseRowsMasked(meter, survivors, mask)
 	return orderAggSyntheticRows(plan, srows, env, meter)
+}
+
+// emitGroupSpool transfers the finalized output to the cursor, leaving
+// all intermediate spools with the blocking owner.
+func (db *engine) emitGroupSpool(plan *selectPlan, spool *rowSpool, env *evalEnv, meter *costMeter, own *blockingOwner, escaped **rowSpool) (emitter, error) {
+	var err error
+	if plan.having != nil {
+		if spool, err = db.blockingHaving(plan, spool, env, meter, own); err != nil {
+			return emitter{}, meter.costFirst(err)
+		}
+	}
+	if db.explainActual != nil && selectActualRootNode(plan) != "Aggregate" {
+		db.explainActual.recordParent("Aggregate", meter.Accrued)
+	}
+	if len(plan.order) > 0 {
+		if spool, err = db.blockingOrder(plan, spool, env, meter, own); err != nil {
+			return emitter{}, meter.costFirst(err)
+		}
+		if db.explainActual != nil && selectActualRootNode(plan) != "Sort" {
+			db.explainActual.recordParent("Sort", meter.Accrued)
+		}
+	}
+	total := spool.count
+	start := int64(0)
+	if plan.offset != nil {
+		start = min(*plan.offset, total)
+	}
+	count := total - start
+	if plan.limit != nil {
+		count = min(count, *plan.limit)
+	}
+	sorted, err := spool.output()
+	if err != nil {
+		return emitter{}, err
+	}
+	*escaped = spool
+	for i := int64(0); i < start; i++ {
+		if _, _, err := sorted.next(); err != nil {
+			sorted.close()
+			return emitter{}, err
+		}
+	}
+	return emitter{sorted: sorted, mode: emitSorted, end: count}, nil
 }
 
 // admitAggRows admits the finalized synthetic group rows of a vectorized aggregate as a row buffer

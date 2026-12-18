@@ -122,8 +122,9 @@ Such a CTE is always inlined. Its cost reflects any predicates pushed into
 the body and the work the consumer demands.
 
 An eligible single-reference inline body can feed a
-[finite outer LIMIT](cost.md#limit-across-one-inline-relation) or a
-[whole-table aggregate](cost.md#whole-table-aggregation-across-one-inline-relation)
+[finite outer LIMIT](cost.md#limit-across-one-inline-relation),
+a [whole-table aggregate](cost.md#whole-table-aggregation-across-one-inline-relation)
+or [GROUP BY](cost.md#group-by-across-one-inline-relation)
 without a relation buffer.
 The reference keeps the declaration's outer frame. Multiple references, even with
 `NOT MATERIALIZED`, and materialized bodies keep the existing evaluation rules.

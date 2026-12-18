@@ -160,9 +160,20 @@ func (p *groupFold) prepareDense(l *paxLeaf, first, end int, groups []laneGroup,
 // Probe directly from the unpacked slots at their native width. Only
 // selected positions need a full index word.
 func assignGroupIDs[T groupWord](p *groupFold, r *paxRegion, first int, groups []laneGroup, keys []T) bool {
+	width := p.wordWidth(r)
+	return assignGroupOrdinals(p, r.bitmap, first, width, groups, keys, func(i int, x uint64) (Value, error) {
+		if p.floatKeys != nil {
+			return r.floatKey(first + i), nil
+		}
+		return forValue(&p.types[p.key], width, x)
+	})
+}
+
+// Packed and typed inputs use the same index. Recover a SQL representative
+// only when a key first appears, before float normalization loses its sign.
+func assignGroupOrdinals[T groupWord](p *groupFold, nulls []byte, first, width int, groups []laneGroup, keys []T, keyAt func(int, uint64) (Value, error)) bool {
 	d := p.dense
 	next := len(groups)
-	width := p.wordWidth(r)
 	// Grow only from committed entries. Overfull buckets can use the
 	// overflow map until the next batch boundary.
 	if h := d.hash; h != nil && len(h.ids) < maxGroupHashSlots && len(groups) > len(h.ids)*3/4 {
@@ -170,7 +181,7 @@ func assignGroupIDs[T groupWord](p *groupFold, r *paxRegion, first int, groups [
 	}
 	for j := 0; j < len(keys); j += 64 {
 		keep := d.selected[j/64]
-		missing := bits.Reverse64(leafBitmapWord(r.bitmap, first+j))
+		missing := bits.Reverse64(leafBitmapWord(nulls, first+j))
 		active := bits.Reverse64(keep)
 		// A populated direct index usually resolves the entire word.
 		// Stop at the first miss, which may promote the remaining rows.
@@ -215,11 +226,9 @@ func assignGroupIDs[T groupWord](p *groupFold, r *paxRegion, first int, groups [
 			}
 			if id == next {
 				key := NullValue()
-				if !null && p.floatKeys != nil {
-					key = r.floatKey(first + i)
-				} else if !null {
+				if !null {
 					var err error
-					key, err = forValue(&p.types[p.key], width, x)
+					key, err = keyAt(i, x)
 					if err != nil {
 						return false
 					}

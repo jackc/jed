@@ -234,7 +234,7 @@ func (r *typedReader) loadBlock(b *typedBatch) {
 // Only single-input consumers with no intervening reorder can read the
 // incoming ordinal directly. Pushed predicates in the body already ran.
 func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedReader, error) {
-	if db.explainActual != nil || db.laneTools().relationsOff || !m.canBatchCosts() || len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow || p.distinct || p.distinctOn != 0 || len(p.order) != 0 || p.whereContradiction() {
+	if len(p.groupKeys) != 0 || db.explainActual != nil || db.laneTools().relationsOff || !m.canBatchCosts() || len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow || p.distinct || p.distinctOn != 0 || len(p.order) != 0 || p.whereContradiction() {
 		return nil, nil
 	}
 	rel := p.rels[0]
@@ -479,11 +479,10 @@ func (p *typedProjection) drain(dest *typedRelation, m *costMeter, n int64) erro
 	return nil
 }
 
-// Restrict the reduction to one group with fixed-size state. The
-// executor still creates, accounts for and finalizes that group.
+// The caller owns the group table. Bind the same operands for each reduction.
 func (r *typedReader) bindAggregates(types []colType) bool {
 	p := r.plan
-	if len(p.groupSets) != 1 || len(p.groupSets[0].keyCols) != 0 || len(p.groupExprs) != 0 || len(p.aggSpecs) > maxTypedSlots {
+	if len(p.groupSets) != 1 || len(p.aggSpecs) > maxTypedSlots {
 		return false
 	}
 	r.operands = make([]colType, len(p.aggSpecs))

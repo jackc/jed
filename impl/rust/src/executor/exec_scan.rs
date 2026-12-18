@@ -3165,41 +3165,7 @@ impl Engine {
         // the row path. Declines (None) to the row path below for an in-memory store or a spillable
         // touched column. Cost-neutral by construction (agg_columnar charges the identical scan block).
         let srows = match self.agg_columnar(plan, gset, env, meter)? {
-            Some(LaneGroups::Rows(srows)) => {
-                // The fold's group table is operator state (memory.md §6.2); the group rows are a row buffer.
-                for r in &srows {
-                    meter.admit_row(r)?;
-                }
-                srows
-            }
-            // A grouped fold on a spill-capable host: its groups are a spool, handed over or not —
-            // sorted by the bounded-spill lane's own `ORDER BY` stage and emitted under the
-            // LIMIT/OFFSET window exactly as that lane emits its own.
-            Some(LaneGroups::Spool(mut rows)) => {
-                if plan.having.is_some() {
-                    let kept = self.blocking_having(plan, rows, env, meter);
-                    rows = meter.cost_first(kept)?;
-                }
-                if !plan.order.is_empty() {
-                    let sorted = self.blocking_order(plan, rows, env, meter);
-                    rows = meter.cost_first(sorted)?;
-                }
-                let len = rows.len();
-                let start = plan.offset.unwrap_or(0).min(len as i64) as usize;
-                let remaining = plan
-                    .limit
-                    .map_or(len - start, |n| n.min((len - start) as i64) as usize);
-                let mut rows = rows.into_reader()?;
-                for _ in 0..start {
-                    rows.next()?;
-                }
-                return Ok(Emitter::Spool {
-                    rows,
-                    remaining,
-                    mode: EmitMode::Project,
-                    charged: false,
-                });
-            }
+            Some(result) => return self.emit_lane_groups(plan, result, env, meter),
             // The lane declined a grouped fold on a spill-capable host: the bounded-spill lane, never
             // the unbounded row path below.
             None if !gset.key_cols.is_empty() && self.blocking_spill_eligible(plan) => {
@@ -3266,6 +3232,54 @@ impl Engine {
         };
 
         self.order_aggregate_rows(plan, srows, env, meter)
+    }
+
+    pub(crate) fn emit_lane_groups(
+        &self,
+        plan: &SelectPlan,
+        result: LaneGroups,
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<Emitter> {
+        match result {
+            LaneGroups::Rows(srows) => {
+                // The fold's group table is operator state (memory.md §6.2); the group rows are a row buffer.
+                for r in &srows {
+                    meter.admit_row(r)?;
+                }
+                self.order_aggregate_rows(plan, srows, env, meter)
+            }
+            // A grouped fold on a spill-capable host: its groups are a spool, handed over or not —
+            // sorted by the bounded-spill lane's own `ORDER BY` stage and emitted under the
+            // LIMIT/OFFSET window exactly as that lane emits its own.
+            LaneGroups::Spool(mut rows) => {
+                if plan.having.is_some() {
+                    let kept = self.blocking_having(plan, rows, env, meter);
+                    rows = meter.cost_first(kept)?;
+                }
+                self.record_actual_parent(plan, "Aggregate", meter.accrued);
+                if !plan.order.is_empty() {
+                    let sorted = self.blocking_order(plan, rows, env, meter);
+                    rows = meter.cost_first(sorted)?;
+                    self.record_actual_parent(plan, "Sort", meter.accrued);
+                }
+                let len = rows.len();
+                let start = plan.offset.unwrap_or(0).min(len as i64) as usize;
+                let remaining = plan
+                    .limit
+                    .map_or(len - start, |n| n.min((len - start) as i64) as usize);
+                let mut rows = rows.into_reader()?;
+                for _ in 0..start {
+                    rows.next()?;
+                }
+                Ok(Emitter::Spool {
+                    rows,
+                    remaining,
+                    mode: EmitMode::Project,
+                    charged: false,
+                })
+            }
+        }
     }
 
     pub(crate) fn order_aggregate_rows(
@@ -3413,28 +3427,7 @@ impl Engine {
                 .map(|s| Acc::from_spec(s, &self.session.time_zone))
                 .collect()
         };
-        let mut groups: Vec<(Row, Vec<Acc>)> = Vec::new();
-        let mut index = LaneGroupIndex::default();
-        // Charge each resident group for its base, text key bytes and any
-        // variable decimal or MIN/MAX state (memory.md §6.6.1). On spill-capable
-        // hosts, exceeding work_mem or failing a reservation hands the table
-        // and the rest of the scan to the spill structures.
-        let zone = &self.session.time_zone;
-        let bounded = grouped && self.blocking_spill_eligible(plan);
-        let budget = i64::try_from(self.session.work_mem).unwrap_or(i64::MAX);
-        let group_base = if bounded {
-            super::blocking_spill::lane_group_base_bytes(&plan.agg_specs, zone, gset.key_cols.len())
-        } else {
-            0
-        };
-        let variable: Vec<bool> = plan
-            .agg_specs
-            .iter()
-            .map(|s| bounded && super::blocking_spill::acc_is_variable(s))
-            .collect();
-        let mut resident = 0i64;
-        let mut rejected = false;
-        let mut spilled: Option<super::blocking_spill::LaneGroupSpill> = None;
+        let mut table = grouped.then(|| GroupTable::new(self, plan, meter));
         // The WHERE compiles once into span atoms over the stored bytes plus generic predicates over a
         // reusable masked scratch row (Track A4) — byte-identical survivors + operator_eval to the row
         // path's eval_filter over a masked row.
@@ -3582,73 +3575,10 @@ impl Engine {
                         )?);
                     }
                 }
-                charge_hash_keys(meter, &keys)?;
-                if let Some(spill) = spilled.as_mut() {
-                    let refs: Vec<_> = keys.iter().collect();
-                    let mut state = spill.state(&refs, &plan.agg_specs, zone)?;
-                    for (si, read) in operands.iter().enumerate() {
-                        let v = operand(*read, &mut scratch, meter)?;
-                        super::blocking_spill::LaneGroupSpill::fold(
-                            &mut state,
-                            si,
-                            &plan.agg_specs[si],
-                            v,
-                            zone,
-                            meter,
-                        )?;
-                    }
-                    fold_live += meter.accrued - fold_start;
-                    return spill.put(&refs, state);
-                }
-                let gi = match index.get(&keys, &groups) {
-                    Some(g) => g,
-                    None => {
-                        let entry = group_base
-                            + keys.iter().map(crate::memsize::payload_bytes).sum::<i64>();
-                        if bounded {
-                            // The bounded table reserves what it measures (memory.md §6.6).
-                            rejected |= !charge.try_reserve_direct(entry);
-                        } else if charge.active() {
-                            charge.reserve(meter, crate::memsize::entry_bytes(&keys))?;
-                        }
-                        let g = groups.len();
-                        index.insert(&keys, g);
-                        groups.push((
-                            std::mem::take(&mut keys),
-                            plan.agg_specs
-                                .iter()
-                                .map(|s| Acc::from_spec(s, zone))
-                                .collect(),
-                        ));
-                        resident += entry;
-                        g
-                    }
-                };
-                let accs = &mut groups[gi].1;
-                for (si, read) in operands.iter().enumerate() {
-                    let v = operand(*read, &mut scratch, meter)?;
-                    if variable[si] {
-                        let before = super::blocking_spill::acc_variable_bytes(&accs[si]);
-                        accs[si].fold(v, meter)?;
-                        let delta = super::blocking_spill::acc_variable_bytes(&accs[si]) - before;
-                        resident += delta;
-                        if delta > 0 {
-                            rejected |= !charge.try_reserve_direct(delta);
-                        } else if delta < 0 {
-                            charge.release(-delta);
-                        }
-                    } else {
-                        accs[si].fold(v, meter)?;
-                    }
-                }
+                table.as_mut().unwrap().fold(&mut keys, meter, |si, m| {
+                    operand(operands[si], &mut scratch, m)
+                })?;
                 fold_live += meter.accrued - fold_start;
-                // Past `work_mem`, or once the account turns a reservation away, the table hands
-                // over like any spill structure: its whole charge is returned first.
-                if bounded && (resident > budget || rejected) {
-                    charge.release_all();
-                    spilled = Some(self.lane_group_handover(std::mem::take(&mut groups))?);
-                    index = LaneGroupIndex::default();
-                }
                 Ok(())
             };
             let (rows, pages, result) = store.fold_scan_masked(&b, &mut visit);
@@ -3700,41 +3630,163 @@ impl Engine {
         );
         meter.charge(COSTS.aggregate_accumulate * nsurv as i64 * plan.agg_specs.len() as i64);
 
-        if let Some(spill) = spilled {
-            return Ok(Some(LaneGroups::Spool(
-                self.lane_group_finish(spill, &plan.agg_specs)?,
-            )));
+        if let Some(table) = table {
+            return table.finish().map(Some);
         }
-        let srows = if grouped {
-            groups
-                .into_iter()
-                .map(|(key, accs)| {
-                    let mut srow = key;
-                    for a in accs {
-                        srow.push(a.finalize(None)?); // no host aggregate takes the columnar lane
-                    }
-                    Ok(srow)
-                })
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            vec![
-                whole
-                    .into_iter()
-                    .map(|a| a.finalize(None)) // no host aggregate takes the columnar lane
-                    .collect::<Result<Vec<_>>>()?,
-            ]
-        };
+        let row = whole
+            .into_iter()
+            .map(|a| a.finalize(None))
+            .collect::<Result<Row>>()?;
         charge.release_all();
-        if bounded {
-            // On a spill-capable host the groups leave as a spool, like the bounded-spill lane's own
-            // (memory.md §5.4): it spills where a row buffer would fail.
-            let mut spool = self.blocking_group_spool();
-            for r in srows {
-                spool.push(r)?;
-            }
-            return Ok(Some(LaneGroups::Spool(spool)));
+        Ok(Some(LaneGroups::Rows(vec![row])))
+    }
+}
+
+/// Shared by leaf scans and inline producers. Only the operand reader differs.
+/// The table owns the group charge until finalization or hand-over.
+pub(crate) struct GroupTable<'a> {
+    db: &'a Engine,
+    plan: &'a SelectPlan,
+    groups: Vec<(Row, Vec<Acc>)>,
+    index: LaneGroupIndex,
+    charge: crate::cost::StateCharge,
+    bounded: bool,
+    base: i64,
+    resident: i64,
+    spilled: Option<super::blocking_spill::LaneGroupSpill>,
+}
+impl<'a> GroupTable<'a> {
+    pub(crate) fn new(db: &'a Engine, plan: &'a SelectPlan, meter: &Meter) -> Self {
+        let bounded = db.blocking_spill_eligible(plan);
+        let base = if bounded {
+            super::blocking_spill::lane_group_base_bytes(
+                &plan.agg_specs,
+                &db.session.time_zone,
+                plan.group_keys.len(),
+            )
+        } else {
+            0
+        };
+        Self {
+            db,
+            plan,
+            groups: Vec::new(),
+            index: LaneGroupIndex::default(),
+            charge: meter.state_charge(),
+            bounded,
+            base,
+            resident: 0,
+            spilled: None,
         }
-        Ok(Some(LaneGroups::Rows(srows)))
+    }
+    pub(crate) fn fold(
+        &mut self,
+        keys: &mut Row,
+        meter: &mut Meter,
+        mut operand: impl FnMut(usize, &mut Meter) -> Result<Value>,
+    ) -> Result<()> {
+        let plan = self.plan;
+        let zone = &self.db.session.time_zone;
+        let mut rejected = false;
+        let budget = i64::try_from(self.db.session.work_mem).unwrap_or(i64::MAX);
+        charge_hash_keys(meter, keys.iter())?;
+        if let Some(spill) = self.spilled.as_mut() {
+            let refs: Vec<_> = keys.iter().collect();
+            let mut state = spill.state(&refs, &plan.agg_specs, zone)?;
+            for si in 0..plan.agg_specs.len() {
+                let v = operand(si, meter)?;
+                super::blocking_spill::LaneGroupSpill::fold(
+                    &mut state,
+                    si,
+                    &plan.agg_specs[si],
+                    v,
+                    zone,
+                    meter,
+                )?;
+            }
+
+            return spill.put(&refs, state);
+        }
+        let gi = match self.index.get(keys, &self.groups) {
+            Some(g) => g,
+            None => {
+                let entry = self.base + keys.iter().map(crate::memsize::payload_bytes).sum::<i64>();
+                if self.bounded {
+                    // The bounded table reserves what it measures (memory.md §6.6).
+                    rejected |= !self.charge.try_reserve_direct(entry);
+                } else if self.charge.active() {
+                    self.charge
+                        .reserve(meter, crate::memsize::entry_bytes(keys))?;
+                }
+                let g = self.groups.len();
+                self.index.insert(keys, g);
+                self.groups.push((
+                    std::mem::take(keys),
+                    plan.agg_specs
+                        .iter()
+                        .map(|s| Acc::from_spec(s, zone))
+                        .collect(),
+                ));
+                self.resident += entry;
+                g
+            }
+        };
+        let accs = &mut self.groups[gi].1;
+        for si in 0..plan.agg_specs.len() {
+            let v = operand(si, meter)?;
+            if self.bounded && super::blocking_spill::acc_is_variable(&plan.agg_specs[si]) {
+                let before = super::blocking_spill::acc_variable_bytes(&accs[si]);
+                accs[si].fold(v, meter)?;
+                let delta = super::blocking_spill::acc_variable_bytes(&accs[si]) - before;
+                self.resident += delta;
+                if delta > 0 {
+                    rejected |= !self.charge.try_reserve_direct(delta);
+                } else if delta < 0 {
+                    self.charge.release(-delta);
+                }
+            } else {
+                accs[si].fold(v, meter)?;
+            }
+        }
+
+        // Past `work_mem`, or once the account turns a reservation away, the table hands
+        // over like any spill structure: its whole charge is returned first.
+        if self.bounded && (self.resident > budget || rejected) {
+            self.charge.release_all();
+            self.spilled = Some(
+                self.db
+                    .lane_group_handover(std::mem::take(&mut self.groups))?,
+            );
+            self.index = LaneGroupIndex::default();
+        }
+
+        Ok(())
+    }
+    pub(crate) fn finish(mut self) -> Result<LaneGroups> {
+        if let Some(spill) = self.spilled {
+            return Ok(LaneGroups::Spool(
+                self.db.lane_group_finish(spill, &self.plan.agg_specs)?,
+            ));
+        }
+        let rows = self
+            .groups
+            .into_iter()
+            .map(|(mut keys, accs)| {
+                for a in accs {
+                    keys.push(a.finalize(None)?);
+                }
+                Ok(keys)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.charge.release_all();
+        if self.bounded {
+            let mut spool = self.db.blocking_group_spool();
+            for row in rows {
+                spool.push(row)?;
+            }
+            return Ok(LaneGroups::Spool(spool));
+        }
+        Ok(LaneGroups::Rows(rows))
     }
 }
 

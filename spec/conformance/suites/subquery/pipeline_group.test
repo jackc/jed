@@ -1,0 +1,84 @@
+# Group state survives the producer window (cost.md §3).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.derived_table, query.cte, query.table_alias, query.aggregates, query.group_by, query.group_by_expr, query.having, expr.arithmetic, types.i32, types.i64, types.decimal, types.f64, types.text, resource.cost_metering
+
+statement ok
+CREATE TABLE pipe_g (id i32 PRIMARY KEY, k i32, x i32, s text)
+
+statement ok
+INSERT INTO pipe_g VALUES (1, 1, 3, 'red'), (2, 2, NULL, 'blue'), (3, 1, 7, NULL), (4, 2, 4, 'blue'), (5, NULL, 2, 'red'), (6, 1, 9, 'red')
+
+# 1 page, 6 reads, 6 products, 6 inner outputs, 30 folds, 3 results.
+# cost: 52
+query IIIIII nosort
+SELECT k,count(*),count(v),sum(v),min(v),max(v) FROM (SELECT k,x*2 AS v FROM pipe_g) d GROUP BY k ORDER BY k
+----
+1
+3
+3
+38
+6
+18
+2
+2
+1
+8
+8
+8
+NULL
+1
+1
+4
+4
+4
+
+# The outer predicate sees ids 5,4,3,2 and drops 5.
+query IIID nosort
+WITH d AS (SELECT id,k,x*2 AS v FROM pipe_g ORDER BY id DESC LIMIT 4 OFFSET 1) SELECT k,count(*),sum(v+id),avg(v) FROM d WHERE id<5 GROUP BY k HAVING count(v)>0 ORDER BY k LIMIT 1 OFFSET 1
+----
+2
+2
+12
+8.0000000000000000
+
+query TIII nosort
+WITH d AS NOT MATERIALIZED (SELECT id,s,x FROM pipe_g WHERE id>=2) SELECT s,id%2,count(*),sum(x) FROM d GROUP BY s,id%2 ORDER BY s,id%2
+----
+blue
+0
+2
+4
+red
+0
+1
+9
+red
+1
+1
+2
+NULL
+1
+1
+7
+
+query II nosort
+SELECT k,count(*) FROM (SELECT k FROM pipe_g LIMIT 0) d GROUP BY k
+----
+
+query II nosort
+SELECT k,count(*) FROM (SELECT k FROM pipe_g) d GROUP BY k HAVING count(*)>8
+----
+
+# Reverse input order changes the rounded sum.
+statement ok
+CREATE TABLE pipe_gf (id i32 PRIMARY KEY, k f64, x f64)
+
+statement ok
+INSERT INTO pipe_gf VALUES (1, 1, 10000000000000000), (2, 1, -10000000000000000), (3, 1, 1), (4, NULL, 5)
+
+query RR nosort
+SELECT k,sum(v) FROM (SELECT k,x AS v FROM pipe_gf ORDER BY id DESC LIMIT 4) d GROUP BY k ORDER BY k
+----
+1
+0
+NULL
+5

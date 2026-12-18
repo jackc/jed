@@ -31599,6 +31599,8 @@ export class Engine {
     meter: Meter,
     params: Value[],
   ): Steps<Emitter> {
+    if (plan.groupKeys.length > 0)
+      return yield* this.groupPipelineSteps(plan, body, env, meter, params);
     const group = meter.stateCharge();
     const input = sequenceSteps(this.pipelineRows(plan, body, env, meter, params, group));
     const accs = plan.aggSpecs.map((spec) => newAccFromSpec(spec, this.session.timeZone));
@@ -31622,6 +31624,99 @@ export class Engine {
     }
     meter.admitRow(result);
     return yield* this.orderAggregateRowsSteps(plan, [result], env, meter);
+  }
+
+  // Keep only first-seen tuples and running states. The same key encoding
+  // addresses both the resident table and the spill map.
+  private *groupPipelineSteps(
+    plan: SelectPlan,
+    body: SelectPlan,
+    env: EvalEnv,
+    meter: Meter,
+    params: Value[],
+  ): Steps<Emitter> {
+    const input = sequenceSteps(this.pipelineRows(plan, body, env, meter, params));
+    const charge = meter.stateCharge();
+    const bounded = this.boundedBlockingEligible(plan);
+    const zone = this.session.timeZone;
+    const fresh = () => plan.aggSpecs.map((s) => newAccFromSpec(s, zone));
+    const base = bounded ? MEMORY_ENTRY + packedStateBytes(fresh()) : 0;
+    const resources: { close(): void }[] = [];
+    let spilled: { states: SpillMap; order: RowSpool } | null = null;
+    const index = new Map<string, Acc[]>();
+    const groups: { keys: Row; accs: Acc[] }[] = [];
+    let resident = 0;
+    let result: LaneGroups;
+    try {
+      for (;;) {
+        const row = yield* input.nextSteps();
+        if (row.done) break;
+        meter.guard();
+        const keys: Row = [];
+        for (const col of plan.groupKeys) {
+          const j = col - body.columnTypes.length;
+          keys.push(j < 0 ? row.value[col]! : yield* evalExprSteps(plan.groupExprs[j]!, row.value, env, meter));
+        }
+        chargeHashKeys(meter, keys);
+        const key = distinctRowKey(keys);
+        let rejected = false;
+        let first = false;
+        let accs: Acc[];
+        if (spilled !== null) {
+          const state = spilled.states.get(key);
+          first = state === undefined;
+          accs = state === undefined ? fresh() : decodeBlockingAccs(state, plan.aggSpecs, zone).accs;
+          if (first) spilled.order.push(keys);
+        } else {
+          const existing = index.get(key);
+          if (existing === undefined) {
+            if (bounded) {
+              const bytes = base + keyBytes(keys);
+              rejected = !charge.tryReserveDirect(bytes);
+              resident += bytes;
+            } else if (charge.active()) charge.reserve(meter, entryBytes(keys));
+            accs = fresh();
+            index.set(key, accs);
+            groups.push({ keys, accs });
+          } else accs = existing;
+        }
+        for (let i = 0; i < accs.length; i++) {
+          if (shouldCooperate()) yield COOPERATE;
+          meter.charge(COSTS.aggregateAccumulate);
+          const spec = plan.aggSpecs[i]!;
+          const v = spec.operand === null ? nullValue() : yield* evalExprSteps(spec.operand, row.value, env, meter);
+          const a = accs[i]!;
+          const variable = bounded && spilled === null && accIsVariable(spec);
+          const before = variable ? accVariableBytes(a) : 0;
+          foldAcc(a, v, meter);
+          if (variable) {
+            const delta = accVariableBytes(a) - before;
+            resident += delta;
+            if (delta > 0 && !charge.tryReserveDirect(delta)) rejected = true;
+            if (delta < 0) charge.release(-delta);
+          }
+        }
+        if (spilled !== null) {
+          spilled.states.set(key, encodeBlockingAccs([], accs), first ? keyBytes(keys) : 0, packedStateBytes(accs));
+        } else if (bounded && (resident > this.session.workMem || rejected)) {
+          charge.releaseAll();
+          spilled = this.laneGroupHandover(groups, resources);
+          groups.length = 0;
+          index.clear();
+        }
+      }
+      result = yield* this.finishLaneGroupsSteps(plan, groups, spilled, bounded, charge, resources);
+    } catch (error) {
+      for (const resource of resources) resource.close();
+      throw error;
+    } finally {
+      charge.releaseAll();
+      if (input.returnSteps !== undefined) yield* input.returnSteps();
+    }
+    if (result.kind === "spool")
+      return yield* this.laneSpoolEmitterSteps(plan, result.rows, result.resources, env, meter);
+    for (const row of result.rows) meter.admitRow(row);
+    return yield* this.orderAggregateRowsSteps(plan, result.rows, env, meter);
   }
 
   private execStreamingScan(
@@ -33922,11 +34017,6 @@ export class Engine {
     let rejected = false;
     let spilled: { states: SpillMap; order: RowSpool } | null = null;
     const resources: { close(): void }[] = [];
-    const laneSpool = (): RowSpool => {
-      const out = new RowSpool(budget, this.spillSink!, new StateCharge(this.session.queryAccount));
-      resources.push(out);
-      return out;
-    };
     const span =
       plan.filter === null ? null : compileLaneFilter(plan.filter, store.columnTypes(), mask, env);
     const scratch = new ScratchRow(mask.length);
@@ -34341,44 +34431,65 @@ export class Engine {
       );
       meter.charge(COSTS.aggregateAccumulate * BigInt(nsurv) * BigInt(plan.aggSpecs.length));
 
-      // The compiler cannot see the walk's closure assign `spilled`.
-      const handed = spilled as { states: SpillMap; order: RowSpool } | null;
-      if (handed !== null) {
-        // Finalize the handed-over group table into its synthetic rows [key, agg…], in group-creation
-        // order — the bounded-spill aggregate's own emission, with the map and key spool still held.
-        const output = laneSpool();
-        for (const keys of handed.order) {
-          if (shouldCooperate()) yield COOPERATE;
-          const state = decodeBlockingAccs(
-            handed.states.get(distinctRowKey(keys))!,
-            plan.aggSpecs,
-            zone,
-          );
-          output.push([...keys, ...state.accs.map((a) => finalizeAcc(a))]);
-        }
-        handed.states.close();
-        handed.order.close();
-        return { kind: "spool", rows: output, resources };
-      }
-      const srows = grouped
-        ? groups.map(({ keys, accs }) => [...keys, ...accs.map((a) => finalizeAcc(a))])
-        : [whole.map((a) => finalizeAcc(a))];
+      if (grouped)
+        return yield* this.finishLaneGroupsSteps(plan, groups, spilled, bounded, charge, resources);
+      const rows = [whole.map((a) => finalizeAcc(a))];
       charge.releaseAll();
-      if (bounded) {
-        // On a spill-capable host the groups leave as a spool, like the bounded-spill lane's own
-        // (memory.md §6.6.1): it spills where a row buffer would fail.
-        const output = laneSpool();
-        for (const r of srows) {
-          if (shouldCooperate()) yield COOPERATE;
-          output.push(r);
-        }
-        return { kind: "spool", rows: output, resources };
-      }
-      return { kind: "rows", rows: srows };
+      return { kind: "rows", rows };
     } catch (error) {
       for (const resource of resources) resource.close();
       throw error;
     }
+  }
+
+  private *finishLaneGroupsSteps(
+    plan: SelectPlan,
+    groups: { keys: Value[]; accs: Acc[] }[],
+    handed: { states: SpillMap; order: RowSpool } | null,
+    bounded: boolean,
+    charge: StateCharge,
+    resources: { close(): void }[],
+  ): Steps<LaneGroups> {
+    const zone = this.session.timeZone;
+    const laneSpool = (): RowSpool => {
+      const out = new RowSpool(this.session.workMem, this.spillSink!, new StateCharge(this.session.queryAccount));
+      resources.push(out);
+      return out;
+    };
+    if (handed !== null) {
+      // Finalize the handed-over group table into its synthetic rows [key, agg…], in group-creation
+      // order — the bounded-spill aggregate's own emission, with the map and key spool still held.
+      const output = laneSpool();
+      for (const keys of handed.order) {
+        if (shouldCooperate()) yield COOPERATE;
+        const state = decodeBlockingAccs(
+          handed.states.get(distinctRowKey(keys))!,
+          plan.aggSpecs,
+          zone,
+        );
+        output.push([...keys, ...state.accs.map((a) => finalizeAcc(a))]);
+      }
+      handed.states.close();
+      handed.order.close();
+      return { kind: "spool", rows: output, resources };
+    }
+    const srows: Row[] = [];
+    for (const { keys, accs } of groups) {
+      if (shouldCooperate()) yield COOPERATE;
+      srows.push([...keys, ...accs.map((a) => finalizeAcc(a))]);
+    }
+    charge.releaseAll();
+    if (bounded) {
+      // On a spill-capable host the groups leave as a spool, like the bounded-spill lane's own
+      // (memory.md §6.6.1): it spills where a row buffer would fail.
+      const output = laneSpool();
+      for (const r of srows) {
+        if (shouldCooperate()) yield COOPERATE;
+        output.push(r);
+      }
+      return { kind: "spool", rows: output, resources };
+    }
+    return { kind: "rows", rows: srows };
   }
 
   // laneGroupHandover moves the lane's in-memory groups (in creation order) into the spill structures
@@ -34441,8 +34552,12 @@ export class Engine {
         rows.close();
         rows = filtered;
       }
+      if (selectActualRootNode(plan) !== "Aggregate")
+        this.recordExplainActualParent("Aggregate", meter.accrued);
       if (plan.order.length > 0) {
         rows = yield* this.blockingOrderSteps(plan, rows, env, meter, spool, resources);
+        if (selectActualRootNode(plan) !== "Sort")
+          this.recordExplainActualParent("Sort", meter.accrued);
       }
       const total = BigInt(rows.length);
       const start = (plan.offset ?? 0n) < total ? (plan.offset ?? 0n) : total;
@@ -59761,8 +59876,17 @@ function pipelineBody(plan: SelectPlan, env: EvalEnv): SelectPlan | null {
   const body = rel.derived;
   if (body?.kind !== "select" || body.isAgg || rel.lateral) return null;
   if (plan.isAgg && (
-    plan.groupSets.length !== 1 || plan.groupSets[0]!.keyCols.length !== 0 ||
-    plan.groupKeys.length !== 0 || plan.groupingSpecs.length !== 0 ||
+    plan.groupSets.length !== 1 || plan.groupingSpecs.length !== 0 ||
+    plan.groupSets[0]!.keyCols.length !== plan.groupKeys.length ||
+    plan.groupSets[0]!.slotSrc.length !== plan.groupKeys.length ||
+    !plan.groupKeys.every((col, i) => {
+      const set = plan.groupSets[0]!;
+      if (set.keyCols[i] !== col || set.slotSrc[i] !== i) return false;
+      const j = col - body.columnTypes.length;
+      return j < 0 ? groupLaneResult(body.columnTypes[col]!) :
+        j < plan.groupExprs.length && groupLaneResult(plan.groupExprTypes[j]!) &&
+          discardSafe(plan.groupExprs[j]!);
+    }) ||
     plan.aggSpecs.length === 0 || !plan.aggSpecs.every(vectorizedSpecEligible)
   )) return null;
   if (rel.cte !== undefined &&

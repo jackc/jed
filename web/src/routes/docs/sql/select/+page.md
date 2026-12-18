@@ -282,10 +282,12 @@ Expressions on later rows may never run, so errors such as division by zero
 on those rows may never surface. A blocking sort can still require all rows.
 Use an outer `ORDER BY` when it matters which rows you get.
 
-A whole-table `count`, `sum`, `avg`, `min` or `max` can also consume a simple
+A `count`, `sum`, `avg`, `min` or `max` can also consume a simple
 derived table or single-use inline CTE as it runs. An inner `LIMIT` restricts
 the rows included in the aggregate. An outer `LIMIT` applies to the result.
-An error in an aggregate expression can surface before an error on a later input row.
+With a simple `GROUP BY`, jed can keep just the groups while scanning and
+spill them if necessary. An error in a grouping key or aggregate expression
+can surface before an error on a later input row.
 
 Aggregates use PostgreSQL-style widening
 (for example, `sum` over `numeric` returns `numeric`, exact), and accept a leading `DISTINCT`

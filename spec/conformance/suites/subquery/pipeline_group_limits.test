@@ -1,0 +1,41 @@
+# Resident group state, replay order and the materialization fence.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.order_by_pk_scan, query.limit, query.derived_table, query.cte, query.table_alias, query.aggregates, query.group_by, query.group_by_expr, expr.arithmetic, types.i32, resource.cost_metering, resource.cost_limit, resource.query_memory, error.overflow_trap
+
+statement ok
+CREATE TABLE pipe_g (id i32 PRIMARY KEY, x i32)
+
+statement ok
+INSERT INTO pipe_g VALUES (1, 3), (2, NULL), (3, 7), (4, 4), (5, 2), (6, 9)
+
+# Two groups fit without keeping the six projected rows.
+# max_query_memory_bytes: 256
+# max_cost: 34
+# cost: 33
+query II nosort
+SELECT k,sum(v) FROM (SELECT id%2 AS k,x+1 AS v FROM pipe_g) d GROUP BY k ORDER BY k
+----
+0
+15
+1
+15
+
+# max_cost: 33
+statement error 54P01
+SELECT k,sum(v) FROM (SELECT id%2 AS k,x+1 AS v FROM pipe_g) d GROUP BY k ORDER BY k
+
+# No empty group is reserved.
+# max_query_memory_bytes: 1
+query II nosort
+SELECT k,count(*) FROM (SELECT x AS k FROM pipe_g LIMIT 0) d GROUP BY k
+----
+
+# A key error on the first row precedes a later producer error.
+statement error 22003
+SELECT count(*) FROM (SELECT 1/(2-id) AS k FROM pipe_g ORDER BY id) d GROUP BY k+2147483647
+
+# A fold error on the first row also precedes a later producer error.
+statement error 22003
+SELECT sum(k+2147483647) FROM (SELECT 1/(2-id) AS k FROM pipe_g ORDER BY id) d GROUP BY k LIMIT 0
+
+statement error 22012
+WITH d AS MATERIALIZED (SELECT 1/(2-id) AS k FROM pipe_g ORDER BY id) SELECT sum(k+2147483647) FROM d GROUP BY k

@@ -350,6 +350,15 @@ including with cost ceilings, small work memory and ANALYZE. No input rows
 enter a relation buffer, gather or spill spool. The normal HAVING and result
 ownership rules apply from the synthetic row onwards.
 
+**One inline relation feeding GROUP BY.** The [grouped pipeline](cost.md#group-by-across-one-inline-relation)
+retains only group state during the fold. There is no empty entry, relation
+buffer or survivor spool. Use the key and state measures below, including
+with ceilings and ANALYZE. Reserve each new group before folding its first
+row. Without spill, release all entries after finalization and before
+admitting the synthetic rows. With spill enabled, use §6.6.1 from the
+first group through hand-over, output spool, HAVING and sorting. The
+producer stays at its scan position throughout hand-over.
+
 **Which aggregates take the columnar aggregate lane.** The choice is part of this
 contract, because it decides what a statement reserves:
 

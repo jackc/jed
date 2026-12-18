@@ -1,4 +1,4 @@
-//! Pull one inline SELECT into a window or whole-table aggregate (cost.md §3).
+//! Pull one inline SELECT into a window or aggregate (cost.md §3).
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
 
@@ -15,10 +15,21 @@ fn simple(plan: &SelectPlan) -> bool {
         && !calls_host_function(plan)
 }
 
-fn whole_aggregate(plan: &SelectPlan) -> bool {
+fn aggregate_eligible(plan: &SelectPlan, body: &SelectPlan) -> bool {
     plan.group_sets.len() == 1
-        && plan.group_sets[0].key_cols.is_empty()
-        && plan.group_keys.is_empty()
+        && plan.group_sets[0].key_cols == plan.group_keys
+        && plan.group_sets[0].slot_src.len() == plan.group_keys.len()
+        && plan.group_keys.iter().enumerate().all(|(i, &col)| {
+            if plan.group_sets[0].slot_src[i] != Some(i) {
+                return false;
+            }
+            if let Some(t) = body.column_types.get(col) {
+                return group_lane_result(t);
+            }
+            let j = col - body.column_types.len();
+            plan.group_expr_types.get(j).is_some_and(group_lane_result)
+                && discard_safe(&plan.group_exprs[j])
+        })
         && plan.grouping_specs.is_empty()
         && !plan.agg_specs.is_empty()
         && plan.agg_specs.iter().all(vectorized_spec_eligible)
@@ -60,7 +71,7 @@ impl Pipeline {
             || rel.cte.is_some_and(|i| {
                 env.ctes.modes[i] != CteMode::Inline || env.ctes.bindings[i].refs.get() != 1
             })
-            || (plan.is_agg && !whole_aggregate(plan))
+            || (plan.is_agg && !aggregate_eligible(plan, body))
             || !simple(plan)
             || plan.pushed_filter(0).is_some()
             || body.is_agg
@@ -186,6 +197,33 @@ impl Pipeline {
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<Emitter> {
+        if !plan.group_keys.is_empty() {
+            let mut table = super::exec_scan::GroupTable::new(env.exec, plan, meter);
+            let filter = plan.post_join_filter();
+            let mut keys = Vec::with_capacity(plan.group_keys.len());
+            while self.next_input(plan, env, filter.as_ref(), meter)? {
+                meter.checkpoint()?;
+                keys.clear();
+                for &col in &plan.group_keys {
+                    keys.push(if col < self.input.len() {
+                        self.input[col].clone()
+                    } else {
+                        plan.group_exprs[col - self.input.len()].eval(&self.input, env, meter)?
+                    });
+                }
+                table.fold(&mut keys, meter, |i, m| {
+                    m.charge(COSTS.aggregate_accumulate);
+                    match &plan.agg_specs[i].operand {
+                        None => Ok(Value::Null),
+                        Some(expr) => expr.eval(&self.input, env, m),
+                    }
+                })?;
+            }
+            if let Some(profile) = env.exec.explain_actual.borrow_mut().as_mut() {
+                self.record(plan, profile);
+            }
+            return env.exec.emit_lane_groups(plan, table.finish()?, env, meter);
+        }
         let mut charge = meter.state_charge();
         if charge.active() {
             charge.reserve(meter, crate::memsize::entry_bytes(&[]))?;

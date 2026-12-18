@@ -208,7 +208,8 @@ catalog's `null = "aggregate"` discipline ([functions.md](functions.md) §8). NU
 
 An eligible whole-table reduction over a single-use inline relation folds
 each row as it passes WHERE ([cost.md](cost.md#whole-table-aggregation-across-one-inline-relation)).
-It still produces one group on empty input. Producer OFFSET and LIMIT restrict
+It still produces one group on empty input. The [grouped form](cost.md#group-by-across-one-inline-relation)
+instead creates a group at the first surviving row of each key. Producer OFFSET and LIMIT restrict
 the input, while outer OFFSET and LIMIT apply after finalization and HAVING.
 
 Aggregation adds one cost unit, `aggregate_accumulate` (weight 1,

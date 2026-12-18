@@ -176,3 +176,43 @@ func TestLeafTypedPipelineAggregate(t *testing.T) {
 		}
 	}
 }
+
+// Compare typed grouping with ordered pulls, including a spill that
+// forces previously committed compact statistics into the row table.
+func TestLeafTypedPipelineGroup(t *testing.T) {
+	s := relationSession(t, "typed_groups.jed")
+	tools := s.engine.session.lane
+	check := func(sql, prefix string, spill bool) {
+		t.Helper()
+		n, b, h := tools.relations, tools.pipelineBatches, tools.handovers
+		got, cost := laneMeteredOutcome(s, sql)
+		if tools.pipelineBatches-b < 2 || tools.relations != n || (tools.handovers > h) != spill {
+			t.Errorf("%s: %d batches, %d owned relations, %d handovers", sql, tools.pipelineBatches-b, tools.relations-n, tools.handovers-h)
+		}
+		tools.relationsOff = true
+		want, wcost := laneMeteredOutcome(s, sql)
+		tools.relationsOff = false
+		if got != want || cost != wcost || !strings.HasPrefix(got, prefix) {
+			t.Errorf("%s: got %.250s (%d), want %.250s (%d)", sql, got, cost, want, wcost)
+		}
+	}
+	for _, sql := range []string{
+		"SELECT k,count(*),count(v),sum(v),min(v),max(v),sum(v+id) FROM (SELECT id,p*4096 AS k,p*q AS v FROM r) d GROUP BY k ORDER BY k",
+		"WITH d AS (SELECT id,p*q AS v FROM r WHERE p>q ORDER BY id DESC LIMIT 891 OFFSET 81) SELECT id%31,count(*),sum(v+id),max(v) FROM d WHERE v>0 GROUP BY id%31 HAVING count(*)>1 ORDER BY 2,1 LIMIT 13 OFFSET 2",
+		"SELECT x,sum(v),avg(v),min(v),max(v) FROM (SELECT x,x*x+y AS v FROM r ORDER BY id DESC) d GROUP BY x ORDER BY x",
+		"SELECT p,x,count(*),sum(y),avg(y) FROM (SELECT p,x,y FROM r ORDER BY id DESC LIMIT 936 OFFSET 97) d GROUP BY p,x ORDER BY p,x",
+		"SELECT a,p%4,sum(b),avg(q),min(q),max(b) FROM (SELECT a,p,q,b+id AS b FROM r) d GROUP BY a,p%4 ORDER BY a,p%4",
+		"SELECT k,count(*),sum(a),min(a),max(a) FROM (SELECT a,b AS k FROM r) d GROUP BY k ORDER BY k LIMIT 3",
+		"SELECT a,count(*),count(p),sum(p) FROM (SELECT a,p FROM r) d GROUP BY a",
+	} {
+		check(sql, "cost", false)
+	}
+	check("SELECT sum(1/(k-617)) FROM (SELECT id+0 AS k FROM r) d GROUP BY k%5", "22012", false)
+	check("SELECT sum(2147483647+(k-615)) FROM (SELECT id+0 AS k FROM r) d GROUP BY 1/(k-617)", "22003", false)
+	s.setWorkMemRaw(4096)
+	check("SELECT k,count(*),sum(v),min(v),max(v) FROM (SELECT id/32 AS k,p*q AS v FROM r) d GROUP BY k ORDER BY k", "cost", true)
+	// The query account can reject a new group even with ample work memory.
+	s.setWorkMemRaw(defaultWorkMem)
+	s.setMaxQueryMemoryBytesRaw(4096)
+	check("SELECT k,count(*),sum(v),min(v),max(v) FROM (SELECT id/32 AS k,p*q AS v FROM r) d GROUP BY k ORDER BY k", "cost", true)
+}

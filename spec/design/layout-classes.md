@@ -590,6 +590,12 @@ Preserve scan order for floating-point sums and tied extrema. Only commit
 the scan position and charges after all speculative expressions succeed.
 A row pull at the same position handles unsupported layouts and traps.
 
+For [pipelined GROUP BY](cost.md#group-by-across-one-inline-relation),
+evaluate keys and operands on the same selection. The group index assigns
+one ordinal per survivor. Feed the slots directly to the grouped reductions.
+Only new keys and running statistics outlive a batch. Flush compact statistics
+into the ordinary group table before switching to ordered pulls or spilling.
+
 **Go computed aggregate operands.** Reuse the WHERE selection for
 numeric expressions that are safe to evaluate speculatively. A batch
 holds at most 256 positions per operand. Keep result slots

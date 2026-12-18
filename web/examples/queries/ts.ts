@@ -26,6 +26,12 @@ try {
   );
   console.log('positive balances in the first ten accounts', firstTen?.count);
 
+  // Group positive balances by name within the same ten accounts.
+  const grouped = await db.all(
+    'WITH a AS (SELECT name, balance FROM account ORDER BY id LIMIT 10) SELECT name, count(*) AS n FROM a WHERE balance > 0 GROUP BY name ORDER BY name'
+  );
+  for (const row of grouped) console.log(row.name, row.n);
+
   // A LEFT JOIN keeps requests for unknown IDs. Count those with no match.
   const unmatched = `SELECT count(*) AS missing
 FROM (VALUES ($1::i32), ($2::i32)) AS requested(id)

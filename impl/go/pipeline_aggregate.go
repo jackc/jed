@@ -6,6 +6,9 @@ import "math"
 // before reading input, then trade it for its synthetic result row.
 func (p *inlinePipeline) aggregate() (emitter, error) {
 	defer p.child.close()
+	if len(p.plan.groupKeys) > 0 {
+		return p.grouped()
+	}
 	m := p.child.meter
 	db := p.env.exec
 	state := m.stateCharge()
@@ -14,7 +17,7 @@ func (p *inlinePipeline) aggregate() (emitter, error) {
 		return emitter{}, err
 	}
 	accs := newAccsForSpecs(p.plan.aggSpecs, db.session.timeZone)
-	if err := p.foldBatches(accs); err != nil {
+	if err := p.foldBatches(accs, nil); err != nil {
 		return emitter{}, err
 	}
 	// Resume at the first uncommitted record. This is also the complete
@@ -66,7 +69,7 @@ func foldPipelineRow(plan *selectPlan, accs []*acc, row storedRow, env *evalEnv,
 
 // Prepare both sides before advancing the leaf cursor. A speculative
 // expression trap leaves this window untouched for ordered row pulls.
-func (p *inlinePipeline) foldBatches(accs []*acc) error {
+func (p *inlinePipeline) foldBatches(accs []*acc, groups *pipelineGroups) error {
 	c := &p.child
 	m := c.meter
 	if c.done || c.profile != nil || !m.canBatchCosts() || c.eng.laneTools().relationsOff || c.scan.store.paging == nil {
@@ -82,6 +85,9 @@ func (p *inlinePipeline) foldBatches(accs []*acc) error {
 	}
 	scan := compileTypedScan(c.plan, c.scan.store, c.env, c.offset)
 	if scan == nil {
+		return nil
+	}
+	if groups != nil && !groups.bind(r, types) {
 		return nil
 	}
 	cur := c.scan.cur
@@ -136,9 +142,16 @@ func (p *inlinePipeline) foldBatches(accs []*acc) error {
 				}
 				filterCost = b.charge
 			}
+			if groups != nil && !groups.evaluateKeys(r, &active) {
+				return nil
+			}
 			if !r.evaluate(&active) {
 				return nil
 			}
+		}
+		kept := selectedCount(&active)
+		if groups != nil && kept != 0 && !groups.prepare(r, active, kept) {
+			return nil
 		}
 		charge := int64(n)*costs.StorageRowRead + produced*(costs.RowProduced+scan.projectCost) + filterCost
 		for _, cost := range scan.charges[:n] {
@@ -156,8 +169,13 @@ func (p *inlinePipeline) foldBatches(accs []*acc) error {
 			fr.lo += n
 		}
 		c.eng.laneTools().pipelineBatches++
-		if kept := selectedCount(&active); kept != 0 {
-			if err := r.reduceBatch(accs, &active, kept, m); err != nil {
+		if kept != 0 {
+			if groups != nil {
+				err = groups.accumulate(r, kept)
+			} else {
+				err = r.reduceBatch(accs, &active, kept, m)
+			}
+			if err != nil {
 				return err
 			}
 		}

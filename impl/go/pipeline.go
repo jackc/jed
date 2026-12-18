@@ -23,8 +23,25 @@ func pipelineBlock(p *selectPlan) bool {
 		return false
 	}
 	if p.isAgg {
-		if len(p.groupSets) != 1 || len(p.groupSets[0].keyCols) != 0 || len(p.groupKeys) != 0 || len(p.groupingSpecs) != 0 || len(p.aggSpecs) == 0 {
+		if len(p.groupSets) != 1 || len(p.groupingSpecs) != 0 || len(p.aggSpecs) == 0 {
 			return false
+		}
+		set := &p.groupSets[0]
+		if len(set.keyCols) != len(p.groupKeys) || len(set.slotSrc) != len(p.groupKeys) {
+			return false
+		}
+		for i, col := range p.groupKeys {
+			if col != set.keyCols[i] || set.slotSrc[i] != i {
+				return false
+			}
+			types := p.rels[0].derived.sel.columnTypes
+			if col < len(types) {
+				if !groupLaneResult(types[col]) {
+					return false
+				}
+			} else if j := col - len(types); j >= len(p.groupExprs) || !groupLaneResult(p.groupExprTypes[j]) || !discardSafe(p.groupExprs[j]) {
+				return false
+			}
 		}
 		for i := range p.aggSpecs {
 			if !vectorizedSpecEligible(&p.aggSpecs[i]) {

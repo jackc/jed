@@ -1351,6 +1351,28 @@ row. ANALYZE attributes producer and filter work as above. Aggregate includes
 the folds, finalization and HAVING. No intermediate result or spool is charged.
 See `subquery/pipeline_aggregate.test` and `subquery/pipeline_aggregate_limits.test`.
 
+### GROUP BY across one inline relation
+
+Use the [inline aggregate](#whole-table-aggregation-across-one-inline-relation)
+rules with one nonempty grouping set in synthetic key order, no `GROUPING()`
+and the columnar key eligibility of [memory.md §5.4](memory.md). Check
+bare keys against the producer's resolved output types. This avoids retaining
+an entire scan when only the groups need to survive.
+
+Start with no groups. At each survivor's fold checkpoint evaluate key
+expressions in grouping order, charge hash work on the tuple, then find or
+reserve the group before the first operand. Fold in aggregate order and
+complete any hand-over before pulling again. This fixes the precedence of
+key, reservation and operand errors relative to later inputs. A speculative
+batch must also preserve the first key representative, each group's input
+order and the reservation sequence. Resume ordered pulls at the first
+uncommitted row if the batch could cross a spill or error boundary.
+
+Finalize groups in creation order. Empty input gives zero groups. Use the
+ordinary grouped HAVING, sort, result window and ANALYZE attribution in
+both resident and spilling execution. No input spool is needed.
+See `subquery/pipeline_group.test` and `subquery/pipeline_group_limits.test`.
+
 ### GiST distance ordering
 
 A [nearest scan](gist.md#62-host-distance-ordering-knn) charges for the

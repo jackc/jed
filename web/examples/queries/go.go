@@ -64,6 +64,23 @@ func main() {
 	}
 	fmt.Println("positive balances in the first ten accounts", positiveCount)
 
+	// Group positive balances by name within the same ten accounts.
+	const grouped = "WITH a AS (SELECT name, balance FROM account ORDER BY id LIMIT 10) SELECT name, count(*) AS n FROM a WHERE balance > 0 GROUP BY name ORDER BY name"
+	byName, err := db.Query(ctx, grouped)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for byName.Next() {
+		var n int64
+		if err := byName.Scan(&name, &n); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(name, n)
+	}
+	if err := byName.Err(); err != nil {
+		log.Fatal(err)
+	}
+
 	// A LEFT JOIN keeps requests for unknown IDs. Count those with no match.
 	const unmatched = `SELECT count(*) AS missing
 FROM (VALUES ($1::i32), ($2::i32)) AS requested(id)

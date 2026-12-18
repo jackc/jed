@@ -149,6 +149,9 @@ Cursor.close()                           # release the pinned snapshot (§5); id
   the producer through its own window, updating one group as rows pass the outer
   filter ([cost.md](cost.md#whole-table-aggregation-across-one-inline-relation)).
   Only the synthetic group row needs buffering for HAVING and output.
+- **One inline relation feeding GROUP BY** — consume the same input directly
+  into the [group table](memory.md#661-the-bounded-group-table). The first
+  pull still finishes grouping before emitting rows, including under LIMIT.
 - **`Buffered`** — every plan with a blocking operator (`ORDER BY` the scan doesn't satisfy,
   `DISTINCT`, aggregate/`GROUP BY`, window, multi-table join, set operation, `VALUES`, a
   materialized CTE). On first `next()` it runs the blocking part to completion into its existing
