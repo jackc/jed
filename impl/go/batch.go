@@ -803,7 +803,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							if !cross.filter.canFold32() {
 								return 0, nil
 							}
-							cross.plain = !cross.filter.isFOR && zeroBytes(cross.filter.bitmap) && nulls == nil
+							cross.plain = cross.filter.width == 4 && !cross.filter.isFOR && zeroBytes(cross.filter.bitmap) && nulls == nil
 						}
 					}
 					// Split at the same global checkpoints as the record callback, including
@@ -819,12 +819,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						if !needValues {
 							// COUNT alone only needs nullness, even at a stored exception.
 							run.n = end - i
-						} else if region.isFOR {
-							run = region.offsetRun32(i, end)
-							end = i + run.n
 						} else {
-							run.body = region.body[i*4 : end*4]
-							run.width, run.n = 4, end-i
+							run = region.run32(i, end)
+							end = i + run.n
 						}
 						kept := end - i
 						switch {

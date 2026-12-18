@@ -13,12 +13,21 @@ type leafRun32 struct {
 	width, n int
 }
 
+// An int16 slot is a two-byte offset from MinInt16. Translate the
+// base once, so every int32 kernel sees the same sign-flipped domain.
+func (r *paxRegion) bias32() uint32 {
+	if r.width == 2 {
+		return 1<<31 - 1<<15
+	}
+	return 0
+}
+
 func (r *paxRegion) canFold32() bool {
-	return r.width == 4 && r.canFoldInteger()
+	return r.width <= 4 && r.canFoldInteger()
 }
 
 func (r *paxRegion) canFoldInteger() bool {
-	if r.width != 4 && r.width != 8 {
+	if r.width != 2 && r.width != 4 && r.width != 8 {
 		return false
 	}
 	if !r.isFOR {
@@ -31,13 +40,20 @@ func (r *paxRegion) canFoldInteger() bool {
 	return r.forBase <= top-maxOffset
 }
 
+func (r *paxRegion) exception32(k int) uint32 {
+	if r.width == 2 {
+		return uint32(binary.BigEndian.Uint16(r.pfBodies[2*k:]))
+	}
+	return binary.BigEndian.Uint32(r.pfBodies[4*k:])
+}
+
 // offsetRun32 stops before the next exception. At the exception itself, consume
 // its stored word as a constant run and never fold the placeholder offset.
 func (r *paxRegion) offsetRun32(first, end int) leafRun32 {
 	for k := 0; k < len(r.pfRows)/2; k++ {
 		at := int(binary.BigEndian.Uint16(r.pfRows[2*k:]))
 		if at == first {
-			return leafRun32{base: binary.BigEndian.Uint32(r.pfBodies[4*k:]), n: 1}
+			return leafRun32{base: r.bias32() + r.exception32(k), n: 1}
 		}
 		if at > first {
 			end = min(end, at)
@@ -45,7 +61,7 @@ func (r *paxRegion) offsetRun32(first, end int) leafRun32 {
 		}
 	}
 	w := r.forBW
-	return leafRun32{body: r.forOff[first*w : end*w], base: uint32(r.forBase), width: w, n: end - first}
+	return leafRun32{body: r.forOff[first*w : end*w], base: r.bias32() + uint32(r.forBase), width: w, n: end - first}
 }
 
 func (r *leafRun32) offsetMinMax() (uint32, uint32) {

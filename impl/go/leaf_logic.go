@@ -24,7 +24,7 @@ func compileLeafFilter(plan *selectPlan, types []colType, env *evalEnv) (leafFil
 	if test == nil {
 		return leafFilter{}, false
 	}
-	if test.kind == reCompare && test.bytes == nil && types[test.column].keyAt == 0 && types[test.column].Scalar.isClass(layoutInt32) {
+	if test.kind == reCompare && test.bytes == nil && types[test.column].keyAt == 0 && !types[test.column].Scalar.isClass(layoutInt64) {
 		p.predicate, p.selection = test.column, test.test.narrow()
 	} else {
 		p.logic, p.selection.filtered = test, true
@@ -137,22 +137,23 @@ func (p *leafPredicate) bind(l *paxLeaf) bool {
 	if !r.elided {
 		return r.canFoldInteger()
 	}
-	if r.keyAt != 0 || (r.width != 4 && r.width != 8) || p.kind != reCompare {
+	if r.keyAt != 0 || (r.width != 2 && r.width != 4 && r.width != 8) || p.kind != reCompare {
 		return false
 	}
 	// The leading member's sign-flipped words are sorted, even with
 	// repeated values in a composite key. A wrapped interval excludes
 	// one contiguous run. Search its complement and invert the result.
 	lo, hi := p.test.start, p.test.start+p.test.span
-	if r.width == 4 {
+	if r.width <= 4 {
 		hi &= math.MaxUint32
 	}
 	p.negated = hi < lo
 	if p.negated {
 		lo, hi = hi+1, lo-1
 	}
-	p.keyFirst = sort.Search(l.n, func(i int) bool { return l.fixedU64(r, i) >= lo })
-	p.keyEnd = sort.Search(l.n, func(i int) bool { return l.fixedU64(r, i) > hi })
+	bias := uint64(r.bias32())
+	p.keyFirst = sort.Search(l.n, func(i int) bool { return l.fixedU64(r, i)+bias >= lo })
+	p.keyEnd = sort.Search(l.n, func(i int) bool { return l.fixedU64(r, i)+bias > hi })
 	return true
 }
 

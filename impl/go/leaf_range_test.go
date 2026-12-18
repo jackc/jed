@@ -8,7 +8,7 @@ import (
 )
 
 func rangePredicate32(op binaryOp, k uint32) (rangeFold32, bool) {
-	t, ok := integerPredicate(op, int64(k)-1<<31, false)
+	t, ok := integerPredicate(op, int64(k)-1<<31, 4)
 	return t.narrow(), ok
 }
 

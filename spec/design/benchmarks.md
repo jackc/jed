@@ -38,7 +38,8 @@ scratch size except for the suffixes `plain`, `cross` and `all`. The
 and `counts`. The `full_scan_logic_` queries use them for `nullable`,
 `nested` and `empty`. All `full_scan_group_`, `full_scan_text_`,
 `full_scan_prefix_`, `full_scan_project_`, `full_scan_stream_`,
-`full_scan_sort_` and `full_scan_wide_` queries use 100,000-row scratch tables.
+`full_scan_sort_`, `full_scan_small_` and `full_scan_wide_` queries use
+100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -711,6 +712,39 @@ alternating pairs with 12 warmups and 101 and 51 timed iterations,
 respectively, measured 1,007 versus 1,025 µs (+1.8%) and 13,296 versus
 13,333 µs (+0.3%). The index probes and compact statistics retain the
 column's word width.
+
+**Go 16-bit integer kernels (2026-12-17).** Compare `6e6d87dd1` with
+the packed paths for int16. The `full_scan_small_` queries read 100,000
+rows with a nullable smallint measure, one-byte offsets for nearby
+keys, and sparse keys spaced 1,024 apart. Times are median microseconds
+per query over five alternating pairs, excluding setup. Go 1.28rc1,
+Linux amd64, Core Ultra 9 285K, CPU 0, `CGO_ENABLED=0`. All twelve
+checksums matched in every pair.
+
+| Query | Workload | Before | After | Speedup |
+|---|---|---:|---:|---:|
+| `plain` | Filter and four aggregates on plain slots | 6,126 | 73.4 | 83.5× |
+| `offset` | Four aggregates with a `<>` filter on compressed keys | 6,913 | 72.4 | 95.5× |
+| `mixed` | Compound filter and aggregates across three widths | 7,818 | 386 | 20.3× |
+| `four` | Four group bitmaps | 7,111 | 383 | 18.6× |
+| `dense` | 201 adjacent keys and NULL | 7,755 | 529 | 14.7× |
+| `hash` | 64 keys with direct index collisions | 8,026 | 740 | 10.9× |
+| `stream` | Reverse scan, skip 5,000 matches and return 20 | 913 | 10.1 | 90.4× |
+| `topk` | Filter, skip 10, return 20 by descending value | 4,575 | 121 | 37.9× |
+
+These timings include avoiding per-row decoding. The int32 controls
+`full_scan_multi_offsets` and `full_scan_group_dense_filtered` moved
+−0.4% and +1.5%. The int64 controls `full_scan_wide_mixed` and
+`full_scan_wide_hash` moved +0.5% and −1.7%.
+
+`mise run bench:go-leaves` matched all 122 checksums. The same packed
+binary with default SIMD ran the eight new cases 1.9× to 29.0× faster
+than with software emulation. Two existing cases were slower with
+default SIMD in that run. In seven further runs per configuration
+with 30 warmups, `full_scan_prefix_like` (201 iterations) took 268,
+266 and 267 µs for the previous commit, current default and current
+emulation respectively. `full_scan_stream_first` (25,001 iterations)
+took 1.60, 1.62 and 1.58 µs in the same order.
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

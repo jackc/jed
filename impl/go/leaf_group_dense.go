@@ -20,16 +20,23 @@ type denseColumn struct {
 	index    int
 	specs    []int
 	values   bool // COUNT alone needs only the NULL bitmap
+	stats16  []groupStats[uint16]
 	stats32  []groupStats[uint32]
 	stats64  []groupStats[uint64]
 	decimals []int
 	width    int
 }
 
-type groupStats[T uint32 | uint64] struct {
+type groupWord interface{ uint16 | uint32 | uint64 }
+
+type groupStats[T groupWord] struct {
 	count  int
 	sum    int64
 	lo, hi T
+}
+
+func (s groupStats[T]) widen() groupStats[uint64] {
+	return groupStats[uint64]{count: s.count, sum: s.sum, lo: uint64(s.lo), hi: uint64(s.hi)}
 }
 
 // Both the direct and hash indexes produce dense, first-seen ordinals.
@@ -60,7 +67,7 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 			continue
 		}
 		if d.hash == nil {
-			word := integerWord(key.num, width == 8)
+			word := integerWord(key.num, width)
 			slot := &d.slots[word&(denseKeySlots-1)]
 			if slot.id != 0 {
 				d.hash = newGroupHash(groups, nil, width)
@@ -101,6 +108,11 @@ func (p *groupFold) prepareDense(l *paxLeaf, first, end int, groups []laneGroup,
 	}
 	r := &l.regions[p.key]
 	p.dense.selected = selected
+	if r.width == 2 {
+		var keys [256]uint16
+		r.unpack16(first, end, &keys)
+		return assignGroupIDs(p, r, first, groups, keys[:end-first])
+	}
 	if r.width == 4 {
 		var keys [256]uint32
 		r.unpack32(first, end, &keys)
@@ -113,7 +125,7 @@ func (p *groupFold) prepareDense(l *paxLeaf, first, end int, groups []laneGroup,
 
 // Probe directly from the unpacked slots at their native width. Only
 // selected positions need a full index word.
-func assignGroupIDs[T uint32 | uint64](p *groupFold, r *paxRegion, first int, groups []laneGroup, keys []T) bool {
+func assignGroupIDs[T groupWord](p *groupFold, r *paxRegion, first int, groups []laneGroup, keys []T) bool {
 	d := p.dense
 	next := len(groups)
 	width := r.width
@@ -212,6 +224,14 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []la
 	for k := range d.columns {
 		c := &d.columns[k]
 		r := &regions[c.index]
+		if r.width == 2 {
+			var values [256]uint16
+			if c.values {
+				r.unpack16(first, end, &values)
+			}
+			c.stats16 = scatterInteger(d, c.stats16, groups, c.values, r.bitmap, first, values[:n])
+			continue
+		}
 		if r.width == 4 {
 			var values [256]uint32
 			if c.values {
@@ -247,7 +267,7 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []la
 
 // Keep decimal addition outside the fixed-size reduction. The word
 // width is a compile-time constant for each loop.
-func scatterInteger[T uint32 | uint64](d *denseGroups, stats []groupStats[T], groups int, needValues bool, nulls []byte, first int, values []T) []groupStats[T] {
+func scatterInteger[T groupWord](d *denseGroups, stats []groupStats[T], groups int, needValues bool, nulls []byte, first int, values []T) []groupStats[T] {
 	for len(stats) < groups {
 		stats = append(stats, groupStats[T]{lo: ^T(0)})
 	}
@@ -259,7 +279,10 @@ func scatterInteger[T uint32 | uint64](d *denseGroups, stats []groupStats[T], gr
 			s.count++
 			if needValues {
 				x := values[i]
-				if ^T(0) == math.MaxUint32 {
+				switch uint64(^T(0)) {
+				case math.MaxUint16:
+					s.sum += int64(x) - 1<<15
+				case math.MaxUint32:
 					s.sum += int64(x) - 1<<31
 				}
 				s.lo, s.hi = min(s.lo, x), max(s.hi, x)
@@ -317,10 +340,12 @@ func (p *groupFold) mergeDense(i int, accs []*acc, m *costMeter) error {
 			continue
 		}
 		var s groupStats[uint64]
-		if c.width == 4 {
-			a := c.stats32[i]
-			s = groupStats[uint64]{count: a.count, sum: a.sum, lo: uint64(a.lo), hi: uint64(a.hi)}
-		} else {
+		switch c.width {
+		case 2:
+			s = c.stats16[i].widen()
+		case 4:
+			s = c.stats32[i].widen()
+		default:
 			s = c.stats64[i]
 		}
 		if s.count == 0 {

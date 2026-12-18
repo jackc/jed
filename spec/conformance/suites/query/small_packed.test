@@ -1,0 +1,90 @@
+# Smallint slots and comparisons at and beyond the endpoints.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.aggregates, query.group_by, query.where_eq, query.comparison_order, query.logical_connectives, query.is_null, query.order_by, query.order_by_keys, query.order_by_topk, query.limit, query.offset, types.i16, types.i32, types.i64, null.three_valued, resource.cost_metering
+
+statement ok
+CREATE TABLE readings (id i16 PRIMARY KEY, k i16, v i16, n i32, b i64)
+
+statement ok
+INSERT INTO readings VALUES (1,-32768,32767,10,5000000000),(2,0,32767,-5,4),(3,-32768,-32768,NULL,-5000000000),(4,32767,NULL,9,8),(5,NULL,0,12,NULL),(6,0,-1,-10,5),(7,NULL,NULL,NULL,7),(8,32767,32767,1,11)
+
+# Both the prefix and the final sum exceed i16.
+# cost: 58
+# types: i64, i64, i64, i16, i16, i64
+query IIIIII nosort
+SELECT count(*), count(v), sum(v), min(v), max(v), sum(n) FROM readings
+----
+8
+6
+65532
+-32768
+32767
+17
+
+# cost: 36
+query III nosort
+SELECT count(*), sum(v), min(v) FROM readings WHERE v < 32768
+----
+6
+65532
+-32768
+
+query III nosort
+SELECT count(*), sum(v), max(v) FROM readings WHERE v > 32767
+----
+0
+NULL
+NULL
+
+query IIIII nosort
+SELECT count(*), count(v), sum(v), min(n), max(b) FROM readings WHERE (k <> 0 OR k IS NULL) AND n > 0
+----
+4
+3
+65534
+1
+5000000000
+
+query IIIIII nosort
+SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM readings GROUP BY k ORDER BY k
+----
+-32768
+2
+2
+-1
+-32768
+32767
+0
+2
+2
+32766
+-1
+32767
+32767
+2
+1
+32767
+32767
+32767
+NULL
+2
+1
+0
+0
+0
+
+query II nosort
+SELECT id, v FROM readings WHERE k IS NULL OR k >= 0 ORDER BY v DESC NULLS LAST, id LIMIT 3 OFFSET 1
+----
+8
+32767
+5
+0
+6
+-1
+
+query I nosort
+SELECT id FROM readings WHERE v <> -32768 ORDER BY id DESC LIMIT 3 OFFSET 1
+----
+6
+5
+2

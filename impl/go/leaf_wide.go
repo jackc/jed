@@ -65,7 +65,7 @@ func wideBitWeights() simd.Uint64s {
 }
 
 func (r *paxRegion) matchInteger(first, rows int, f integerTest, match *[32]byte) {
-	if r.width == 4 {
+	if r.width <= 4 {
 		r.matchRows32(first, rows, f.narrow(), match)
 		return
 	}

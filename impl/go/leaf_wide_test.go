@@ -58,7 +58,7 @@ func TestLeafWideWords(t *testing.T) {
 			}
 			for _, k := range []int64{math.MinInt64, -1, 0, 1 << 34, signed[first], math.MaxInt64} {
 				for _, op := range []binaryOp{opEq, opNe, opLt, opLe, opGt, opGe} {
-					f, ok := integerPredicate(op, k, true)
+					f, ok := integerPredicate(op, k, 8)
 					if !ok {
 						if op == opLt && k == math.MinInt64 || op == opGt && k == math.MaxInt64 {
 							continue

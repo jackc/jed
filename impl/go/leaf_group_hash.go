@@ -13,6 +13,7 @@ const maxGroupHashSlots = 1 << 16
 // group ordinals. Occupied lanes are a prefix, so even the zero word
 // (the minimum integer) can be distinguished from an unused lane.
 type groupHash struct {
+	words16  []uint16
 	words32  []uint32
 	words64  []uint64
 	ids      []int
@@ -26,7 +27,9 @@ type groupHash struct {
 // earlier rows in that batch keep their IDs. NULL has its own ordinal.
 func newGroupHash(groups []laneGroup, pending []Value, width int) *groupHash {
 	lanes, wordBits := (simd.Uint64s{}).Len(), 64
-	if width == 4 {
+	if width == 2 {
+		lanes, wordBits = (simd.Uint16s{}).Len(), 32 // high bits of the same product as int32
+	} else if width == 4 {
 		lanes, wordBits = (simd.Uint32s{}).Len(), 32
 	}
 	buckets := 64
@@ -38,7 +41,9 @@ func newGroupHash(groups []laneGroup, pending []Value, width int) *groupHash {
 		used:  make([]int, buckets),
 		shift: uint(wordBits - bits.TrailingZeros(uint(buckets))),
 	}
-	if width == 4 {
+	if width == 2 {
+		h.words16 = make([]uint16, len(h.ids))
+	} else if width == 4 {
 		h.words32 = make([]uint32, len(h.ids))
 	} else {
 		h.words64 = make([]uint64, len(h.ids))
@@ -46,12 +51,12 @@ func newGroupHash(groups []laneGroup, pending []Value, width int) *groupHash {
 	for i := range groups {
 		key := groups[i].key
 		if !key.IsNull() {
-			h.intern(integerWord(key.num, width == 8), i)
+			h.intern(integerWord(key.num, width), i)
 		}
 	}
 	for i, key := range pending {
 		if !key.IsNull() {
-			h.intern(integerWord(key.num, width == 8), len(groups)+i)
+			h.intern(integerWord(key.num, width), len(groups)+i)
 		}
 	}
 	return h
@@ -62,13 +67,20 @@ func newGroupHash(groups []laneGroup, pending []Value, width int) *groupHash {
 // and, for a full bucket, one ordinary Go map lookup.
 func (h *groupHash) intern(word uint64, next int) int {
 	var bucket, at, lane, lanes int
-	if h.words32 != nil {
+	switch {
+	case h.words32 != nil:
 		bucket = int(uint32(word) * 0x9e3779b9 >> h.shift)
 		key := simd.BroadcastUint32s(uint32(word))
 		lanes = key.Len()
 		at = bucket * lanes
 		lane = simd.LoadUint32s(h.words32[at:]).Equal(key).TrailingZeros()
-	} else {
+	case h.words16 != nil:
+		bucket = int(uint32(word) * 0x9e3779b9 >> h.shift)
+		key := simd.BroadcastUint16s(uint16(word))
+		lanes = key.Len()
+		at = bucket * lanes
+		lane = simd.LoadUint16s(h.words16[at:]).Equal(key).TrailingZeros()
+	default:
 		bucket = int(word * 0x9e3779b97f4a7c15 >> h.shift)
 		key := simd.BroadcastUint64s(word)
 		lanes = key.Len()
@@ -82,6 +94,8 @@ func (h *groupHash) intern(word uint64, next int) int {
 	if n < lanes {
 		if h.words32 != nil {
 			h.words32[at+n] = uint32(word)
+		} else if h.words16 != nil {
+			h.words16[at+n] = uint16(word)
 		} else {
 			h.words64[at+n] = word
 		}

@@ -124,7 +124,7 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 			if g.index, ok = index[key.num]; !ok {
 				g.index = -1
 			}
-			r.matchInteger(first, rows, integerTest{start: x}, &g.match)
+			r.matchInteger(first, rows, integerTest{start: x + uint64(r.bias32())}, &g.match)
 		}
 		for j := range remaining {
 			word := missing[j]

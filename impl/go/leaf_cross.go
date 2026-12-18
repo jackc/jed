@@ -101,6 +101,8 @@ func scalarSelectedTotal(r *leafRun32, match *[32]byte, first int) int64 {
 func (r *paxRegion) matchRows32(first, rows int, f rangeFold32, match *[32]byte) {
 	if r.isFOR {
 		r.matchOffsets(first, rows, f, match)
+	} else if r.width == 2 {
+		f.matchOffsets(r.body[first*2:(first+rows)*2], 2, r.bias32(), match[:(rows+7)/8])
 	} else {
 		leafPlainMatches(r.body[first*4:(first+rows)*4], f, match)
 	}
@@ -150,6 +152,7 @@ func (f rangeFold32) matchOffsets(body []byte, w int, base uint32, dst []byte) {
 // The predicate's exceptions need not coincide with the aggregate column's.
 func (r *paxRegion) matchOffsets(first, rows int, f rangeFold32, match *[32]byte) {
 	w := r.forBW
+	f.start -= r.bias32()
 	f.matchOffsets(r.forOff[first*w:(first+rows)*w], w, uint32(r.forBase), match[:(rows+7)/8])
 	for k := 0; k < len(r.pfRows)/2; k++ {
 		j := int(binary.BigEndian.Uint16(r.pfRows[2*k:])) - first
@@ -157,7 +160,7 @@ func (r *paxRegion) matchOffsets(first, rows int, f rangeFold32, match *[32]byte
 			continue
 		}
 		bit := byte(0x80 >> (j % 8))
-		if binary.BigEndian.Uint32(r.pfBodies[4*k:])-f.start <= f.span {
+		if r.exception32(k)-f.start <= f.span {
 			match[j/8] |= bit
 		} else {
 			match[j/8] &^= bit

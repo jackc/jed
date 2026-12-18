@@ -17,7 +17,7 @@ func leafIntegerLayout(t *colType) bool {
 		return false
 	}
 	layout, ok := t.Scalar.layout()
-	if !ok || (layout.class != layoutInt32 && layout.class != layoutInt64) || layout.order != ruleClass {
+	if !ok || !t.Scalar.classInteger() || layout.order != ruleClass {
 		return false
 	}
 	h := t.Host

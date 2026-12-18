@@ -65,7 +65,8 @@ func (r *paxRegion) run32(first, end int) leafRun32 {
 	if r.isFOR {
 		return r.offsetRun32(first, end)
 	}
-	return leafRun32{body: r.body[first*4 : end*4], width: 4, n: end - first}
+	w := r.width
+	return leafRun32{body: r.body[first*w : end*w], base: r.bias32(), width: w, n: end - first}
 }
 
 // A zero row count asks the record callback to resume at first. Preflight

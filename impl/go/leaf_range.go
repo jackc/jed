@@ -64,7 +64,7 @@ func compileRangeFold(plan *selectPlan, types []colType, unitCols []int, env *ev
 				return leafPlan{}, false
 			}
 			t := &types[s.operand.index]
-			if s.plan == planSumInt && !t.Scalar.isClass(layoutInt32) {
+			if s.plan == planSumInt && t.Scalar.isClass(layoutInt64) {
 				return leafPlan{}, false
 			}
 			if s.plan == planSumDecimal {
@@ -132,8 +132,8 @@ func compileIntegerComparison(e *rExpr, types []colType, env *evalEnv) (int, int
 		return 0, integerTest{}, false
 	}
 	v, charge, ok := constantOperand(other, env)
-	wide := types[c].Scalar.isClass(layoutInt64)
-	if !ok || !wide && (v.num < math.MinInt32 || v.num > math.MaxInt32) {
+	width := types[c].Scalar.classBodyWidth()
+	if !ok || width < 8 && (v.num < math.MinInt32 || v.num > math.MaxInt32) {
 		return 0, integerTest{}, false
 	}
 	// Only compare values that the evaluator orders by their signed integer.
@@ -145,12 +145,12 @@ func compileIntegerComparison(e *rExpr, types []colType, env *evalEnv) (int, int
 	default:
 		return 0, integerTest{}, false
 	}
-	f, ok := integerPredicate(op, v.num, wide)
+	f, ok := integerPredicate(op, v.num, width)
 	f.charge = operatorCost(e.op.catalogName()) + charge
 	return c, f, ok
 }
 
-// Work in the slot's unsigned ring. Narrow only at the int32 kernel boundary.
+// Work in the comparison's unsigned ring. Narrow only at the int32 kernel boundary.
 type integerTest struct {
 	start, span uint64
 	charge      int64
@@ -160,19 +160,16 @@ func (t integerTest) narrow() rangeFold32 {
 	return rangeFold32{start: uint32(t.start), span: uint32(t.span), charge: t.charge, filtered: true}
 }
 
-func integerWord(value int64, wide bool) uint64 {
-	if wide {
-		return uint64(value) ^ 1<<63
-	}
-	return uint64(uint32(value) ^ 1<<31)
+func integerWord(value int64, width int) uint64 {
+	sign := uint64(1) << (8*width - 1)
+	return (uint64(value) ^ sign) & (2*sign - 1)
 }
 
-func integerPredicate(op binaryOp, value int64, wide bool) (integerTest, bool) {
-	k := integerWord(value, wide)
-	top := uint64(math.MaxUint64)
-	if !wide {
-		top = math.MaxUint32
-	}
+func integerPredicate(op binaryOp, value int64, width int) (integerTest, bool) {
+	// int16 comparisons use the same domain as the offset reductions.
+	width = max(width, 4)
+	k := integerWord(value, width)
+	top := uint64(1)<<(8*width) - 1
 	switch op {
 	case opEq:
 		return integerTest{start: k}, true

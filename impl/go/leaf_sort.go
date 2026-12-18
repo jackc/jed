@@ -195,7 +195,7 @@ func (t *topKKeeper) narrowByFirstKey(r *paxRegion, first, rows int, match *[4]u
 		if key.descending {
 			op = opGe
 		}
-		f, _ := integerPredicate(op, root.num, r.width == 8)
+		f, _ := integerPredicate(op, root.num, r.width)
 		r.matchInteger(first, rows, f, &better)
 	} else if !key.nullsFirst {
 		return

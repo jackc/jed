@@ -419,15 +419,26 @@ provides software emulation when hardware instructions are unavailable. The same
 leaf kernels run in both cases. Short runs and incomplete vectors can use the
 scalar tail loops. Sparse selections can visit just the selected slots.
 
-**Go 64-bit integer slots.** Use the same selection, projection, sort
-and group machinery for class-ordered int32 and int64 columns in any
+**Go integer slot widths.** Use the same selection, projection, sort
+and group machinery for class-ordered int16, int32 and int64 columns in any
 combination. Check class equality for comparisons and grouping and
 retain the ordinary decoder for per-value validation. Form intervals
-modulo the slot width, including the sign flip and wrapped exclusions.
+modulo the comparison width, including the sign flip and wrapped exclusions.
 Restore plain words or zero-extend offsets of 0, 1, 2 or 4 bytes, add
 the base and replace exceptions with full words in a batch of at most
 256 slots. Compare keys and reduce extrema at full width. Column counts
 can use the presence bits alone.
+
+The int32 kernels read a plain int16 slot as a two-byte offset from
+−32,768. Adding 2³¹ − 2¹⁵ to its unsigned word gives the sign-flipped
+int32 word for the same value. Apply that adjustment to the base of
+a compressed region and to each full exception, after checking the
+physical two-byte bounds. Keep comparison constants in the wider
+domain, including constants just outside the int16 range. Use the
+same ordering for binary search on elided keys and top-k cutoffs.
+`SUM(i16)` shares the checked int64 accumulator and conservative
+prefix bound of `SUM(i32)`. Indexed grouping can keep the original
+16-bit keys and extrema and widen each summand before adding.
 
 For `SUM(i64)`, visit each present selected value in scan order within
 its group. Apply [decimal addition](aggregates.md) and its work charge
@@ -442,7 +453,7 @@ terms of magnitude at most 2⁶³ need at most 38 decimal digits, or
 ten four-digit groups, at any prefix.
 
 **Go mixed integer aggregates.** An ungrouped fold over one eligible
-int32 column can combine COUNT, SUM, MIN and MAX, including COUNT(*).
+int16 or int32 column can combine COUNT, SUM, MIN and MAX, including COUNT(*).
 Check the SUM prefix bound and comparison cost before advancing any
 accumulator. Load the value slots once per run. Use the same selected
 lanes for the column count, sum and both extrema. A comparison on that
@@ -511,21 +522,21 @@ For a [blocking sort](spill.md#41-bounded-top-k-before-spill), consume
 the entire bound, including under LIMIT 0. Visit the true positions in
 input order. Every survivor still contributes its sort-key charge. A
 full top-k heap can narrow the bitmap again when every order key has
-zero payload charge and the leading key has class-ordered int32 or int64 slots.
+zero payload charge and the leading key has class-ordered integer slots.
 Compare against the worst retained first key at the start of the batch.
 That threshold can only improve. Discard strictly worse keys, respecting
 NULL placement, and leave ties to the full stable comparator. Count all
 WHERE survivors before narrowing, including those that cannot enter
 the heap. Keep the same heap admissions and memory reservations.
 
-An int32 or int64 comparison on the leading primary-key member can use the
+An integer comparison on the leading primary-key member can use the
 leaf's sorted key bytes when the column has no separate region. Find
 the matching interval by binary search, or the excluded interval for
 `<>`. Intersect with the positions reaching the comparison and charge
 them as usual, even when the scan bound already restricts the key.
 Later key members need not be sorted across the leaf.
 
-**Go grouping on a low-cardinality integer key.** For one bare int32 or int64
+**Go grouping on a low-cardinality integer key.** For one bare integer
 key with class equality and fixed-size integer accumulators, partition
 the WHERE survivors of each batch into disjoint bitmaps. Take the first
 remaining row as the next key and compare the packed key slots for
@@ -560,7 +571,7 @@ these contributions with any earlier group state at finalization or
 before returning to the record callback, which can spill.
 
 Before advancing any grouped fold, check the running sums, comparison
-cost and space for all new entries. For int32 inputs the first 2³²
+cost and space for all new entries. For int16 and int32 inputs the first 2³²
 rows of a scan cannot overflow an int64 sum, even at an intermediate
 prefix. Beyond that bound an indexed fold with SUM defers to record
 evaluation. If a batch could spill or fail, resume the ordinary fold
@@ -569,7 +580,7 @@ This preserves [the hand-over point](memory.md#661-the-bounded-group-table),
 group order, checkpoints and the cost of a failed statement.
 
 **Go integer extrema.**
-The kernel covers ungrouped MIN and/or MAX of one bare int32-class
+The kernel covers ungrouped MIN and/or MAX of one bare int16- or int32-class
 column with class order and no stored-value validation. It reads a packed, plain region
 without NULLs once for both extrema. Unsigned order of the big-endian sign-flipped
 words is value order. Decode only the extrema, then merge through the ordinary accumulators.
@@ -579,19 +590,19 @@ prefix. No plan, SQL or format change.
 
 For a single comparison against an integer literal or bound parameter, use
 the same interval and comparison charges as filtered COUNT and SUM. The
-predicate may read the aggregate column or another eligible int32 column.
-On plain non-NULL runs, count matching lanes and mask the extrema in the
+predicate may read the aggregate column or another eligible int16 or int32 column.
+On plain non-NULL int32 runs, count matching lanes and mask the extrema in the
 same pass. Otherwise reduce the present values selected by the run bitmap.
 Charge each aggregate for every matching row, including a NULL operand.
 A run with no selected values leaves both extrema unchanged.
 
-**Go filtered count and sum.** On the same dense int32 regions,
+**Go filtered count and sum.** On the same dense int16 and int32 regions,
 compare a bare column to one integer literal or bound parameter in either order.
 Use the selected positions for ungrouped `COUNT(*)`, `COUNT(column)` and
 `SUM(column)` on that column. Count every comparison for cost and charge each
 aggregate only for matches. A batch with no matches leaves the SUM state unchanged.
-The sign-flipped words can be summed as unsigned values widened to 64 bits by
-subtracting 2³¹ per match from the total. Before changing state, require enough
+Sum the unsigned words and subtract the sign bias per match (2¹⁵ or 2³¹)
+when forming the int64 total. Before changing state, require enough
 room in each running sum for *every prefix* of the batch even at the extremes
 of int32. Otherwise resume per-record execution at the start of that batch,
 preserving the first overflow even if later rows would cancel it. Unrecognized
@@ -601,7 +612,7 @@ comparisons keep the per-record path.
 number of rows in each batch is already known. For `COUNT(*)` alone, add
 that length without touching any columns. Keep the tree walk and split at
 the same global checkpoints. For `COUNT(column)` or `SUM(column)` over one
-dense int32 region without NULLs, use the same length for the count and
+dense int16 or int32 region without NULLs, use the same length for the count and
 the sum's bias correction. Skip the comparison and mask entirely. Keep the
 filtered fold's prefix overflow check and per-record fallback.
 
@@ -623,7 +634,7 @@ as does counting repetitions of a constant. Runs with no present values
 leave SUM and extrema unchanged. Without a predicate, every row contributes
 to `COUNT(*)` and each aggregate's cost. With a comparison, every row pays
 for the comparison, but only matching present rows reach the aggregates.
-Even a comparison covering the entire int32 range rejects NULLs. Keep the
+Even a comparison covering the entire integer range rejects NULLs. Keep the
 original row positions for cancellation, exception handling and fallback.
 
 For MIN and MAX, visit the set bits of a sparse selection or mask lanes
@@ -642,22 +653,22 @@ covering the full value range can skip the value test but still pays
 the comparison charge and excludes NULL rows from `COUNT(*)`.
 
 **Go filtering on a different column.** An ungrouped comparison
-on one int32 column can select rows for any combination of `COUNT(*)`,
+on one int16 or int32 column can select rows for any combination of `COUNT(*)`,
 `COUNT(v)`, `SUM(v)`, `MIN(v)` and `MAX(v)`
-on a second int32 column. Require both columns to meet the same decoding
+on a second int16 or int32 column. Require both columns to meet the same decoding
 and validation rules as the single-column folds. A NULL predicate input
 rejects the row. A NULL in `v` leaves the row in the aggregate input and
 only excludes its value from the column count, sum and extrema. Use the number of
 matching rows for all aggregate charges. Keep the columns aligned by leaf
 position until the predicate has been applied, including at exceptions
-stored separately in either region. On plain non-NULL runs, use the
+stored separately in either region. On plain non-NULL int32 runs, use the
 predicate's vector mask directly on the second column. Otherwise combine
 the rejected positions with the second column's NULLs before selecting
 values. Preserve the same checkpoints and running-sum overflow guard.
 
-For a plain predicate that needs a bitmap, assign a distinct bit to
-each lane and sum the bit weights of matching lanes. For a compressed
-predicate, compare offsets at their stored width after
+For a plain int32 predicate that needs a bitmap, assign a distinct bit to
+each lane and sum the bit weights of matching lanes. For a plain int16
+or compressed predicate, compare offsets at their stored width after
 intersecting the comparison interval with the offset domain. Preserve
 wraparound for `<>`. Pack matches into a run-relative MSB-first bitmap.
 Replace each exception bit using its full stored word and clear predicate
