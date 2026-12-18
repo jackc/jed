@@ -40,7 +40,8 @@ and `counts`. The `full_scan_logic_` queries use them for `nullable`,
 `full_scan_prefix_`, `full_scan_project_`, `full_scan_stream_`,
 `full_scan_sort_`, `full_scan_small_`, `full_scan_wide_`, `full_scan_float_`,
 `full_scan_fgroup_`, `full_scan_tgroup_`, `full_scan_mgroup_`, `full_scan_egroup_`,
-`full_scan_operand_`, `full_scan_foperand_` and `full_scan_typed_` queries use 100,000-row scratch tables.
+`full_scan_operand_`, `full_scan_foperand_`, `full_scan_typed_` and
+`full_scan_relation_` queries use 100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -1068,6 +1069,37 @@ slower in five of eight pairs, with changes ranging from −5.9% to +11.1%.
 
 All 120 checksum comparisons matched. The benchmark executable's
 `.text` section grew by 18,464 bytes (0.17%).
+
+**Go numeric results between operators (2026-12-18).** Compare
+`d8530c826` with [owned typed batches](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs).
+The derived query projects a window after filtering a computed column.
+The chain query reduces two nested derived tables. The inline CTE uses
+mixed-width float arithmetic. Two scalar subqueries filter the same
+materialized CTE independently. The membership query searches for a
+missing integer. The correlated control runs 2,000 primary-key lookups.
+
+Median of five process means, µs per query, alternating binary order,
+three warmups and 11 timed iterations, excluding setup. Each query uses
+a 100,000-row scratch table. Go 1.28rc1, Linux amd64, Core Ultra 9 285K,
+CPU 0, `CGO_ENABLED=0`. All 60 checksum comparisons matched.
+
+| Query | Before | After | Time change |
+|---|---:|---:|---:|
+| `full_scan_relation_derived` | 12,717.5 | 2,989.0 | −76.5% |
+| `full_scan_relation_chain` | 19,722.8 | 3,076.2 | −84.4% |
+| `full_scan_relation_inline` | 21,508.0 | 3,106.9 | −85.6% |
+| `full_scan_relation_shared` | 29,478.9 | 3,005.1 | −89.8% |
+| `full_scan_relation_in` | 8,847.8 | 3,372.6 | −61.9% |
+| `full_scan_relation_correlated` | 4,760.0 | 4,709.8 | −1.1% |
+
+Allocating batches for point lookups increased the correlated control's
+median by 10.7% in an earlier run. The final build skips those allocations.
+The six `full_scan_typed_` controls moved between −1.5% and +3.7%, with
+the largest increase on `full_scan_typed_aggregate`. A longer check with
+eight alternating pairs, ten warmups and 61 iterations measured +1.6%
+on that aggregate (2,695.8 to 2,738.1 µs) and −1.5% on the correlated
+control (4,503.2 to 4,436.2 µs). All 16 additional checksums matched.
+The benchmark executable's `.text` section grew by 26,496 bytes (0.24%).
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

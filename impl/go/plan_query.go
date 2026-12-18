@@ -495,9 +495,9 @@ func (db *engine) runWith(wq *withQuery, params []Value) (selectResult, error) {
 // the orchestrator to fill. Returns the filled buffers + the accrued materialization cost (a later
 // body sees the earlier buffers). outer is the declaring WITH node's outer-row environment (nil at
 // top level), the frame every body runs in (cte.md §7).
-func (db *engine) materializeCtes(bindings []*cteBinding, modes []cteMode, bound []Value, inherited cteCtx, outer []storedRow) ([][]storedRow, int64, error) {
+func (db *engine) materializeCtes(bindings []*cteBinding, modes []cteMode, bound []Value, inherited cteCtx, outer []storedRow) ([]relationBuffer, int64, error) {
 	var totalCost int64
-	buffers := make([][]storedRow, 0, len(bindings))
+	buffers := make([]relationBuffer, 0, len(bindings))
 	for i := range bindings {
 		before := totalCost
 		bodyVisible := bindings[i].refs > 0 || bindings[i].recursive != nil || bindings[i].isDml() || modes[i] == cteMaterialize
@@ -506,25 +506,25 @@ func (db *engine) materializeCtes(bindings []*cteBinding, modes []cteMode, bound
 			bodyMarker = 1
 		}
 		db.explainActual.record("@cte-body "+bindings[i].name, bodyMarker)
-		var buf []storedRow
+		var buf relationBuffer
 		switch {
 		case bindings[i].recursive != nil:
 			b, err := db.materializeRecursive(i, bindings[i].recursive, modes, bindings, buffers, bound, inherited, outer, &totalCost)
 			if err != nil {
 				return nil, 0, err
 			}
-			buf = b
+			buf.rows = b
 		case bindings[i].isDml():
 			// A data-modifying CTE's buffer is filled by the orchestrator, not here.
 		case modes[i] == cteMaterialize:
 			ctx := inherited.extend(outer, modes[:i], bindings[:i], buffers)
 			cplan := bindings[i].plan
-			r, err := db.execQueryPlan(&cplan, outer, bound, ctx)
+			r, cost, err := db.execRelation(&cplan, outer, bound, ctx)
 			if err != nil {
 				return nil, 0, err
 			}
-			totalCost += r.cost
-			buf = rowsFromValues(r.rows)
+			totalCost += cost
+			buf = r
 		}
 		buffers = append(buffers, buf)
 		db.explainActual.recordParent("CTE "+bindings[i].name, totalCost-before)
@@ -541,7 +541,7 @@ func (db *engine) materializeCtes(bindings []*cteBinding, modes []cteMode, bound
 // declaring WITH node's outer-row environment (nil at top level), the frame both terms run in (cte.md
 // §7).
 func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
-	modes []cteMode, bindings []*cteBinding, priorBuffers [][]storedRow, params []Value, inherited cteCtx, outer []storedRow, totalCost *int64,
+	modes []cteMode, bindings []*cteBinding, priorBuffers []relationBuffer, params []Value, inherited cteCtx, outer []storedRow, totalCost *int64,
 ) ([]storedRow, error) {
 	anchorPlan := &bindings[ci].plan
 	maxCost := db.session.maxCost
@@ -643,10 +643,10 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 	// The recursive term scans the WORKING table through the CTE's own buffer slot (ci); the earlier
 	// CTEs keep their full buffers. Build the buffer vec once and swap slot ci per iteration. The copy
 	// of the earlier buffers is itself a row buffer.
-	rhsBuffers := make([][]storedRow, ci+1)
+	rhsBuffers := make([]relationBuffer, ci+1)
 	copy(rhsBuffers, priorBuffers)
 	for _, buf := range priorBuffers {
-		if err := acct.reserve(measureRows(acct, buf)); err != nil {
+		if err := acct.reserve(buf.bytes(acct)); err != nil {
 			return nil, err
 		}
 	}
@@ -656,8 +656,8 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 		if err := cancelMeter.PollStep(); err != nil {
 			return nil, err
 		}
-		acct.release(measureRows(acct, rhsBuffers[ci]))
-		rhsBuffers[ci] = working
+		acct.release(rhsBuffers[ci].bytes(acct))
+		rhsBuffers[ci].rows = working
 		working = nil
 		ctx := inherited.extend(outer, modes[:ci+1], bindings[:ci+1], rhsBuffers)
 		cplan := rt.plan
@@ -727,7 +727,7 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 		}
 	}
 	for _, buf := range rhsBuffers {
-		acct.release(measureRows(acct, buf))
+		acct.release(buf.bytes(acct))
 	}
 	seenCharge.releaseAll()
 	return result, nil
@@ -735,12 +735,12 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 
 // releaseCteBuffers releases a WITH's CTE buffers, which die with the statement part that
 // materialized them (memory.md §5.3) — essential for a nested WITH re-run per outer row.
-func releaseCteBuffers(acct queryAccount, buffers [][]storedRow) {
+func releaseCteBuffers(acct queryAccount, buffers []relationBuffer) {
 	if !acct.active() {
 		return
 	}
 	for _, buf := range buffers {
-		acct.release(measureRows(acct, buf))
+		acct.release(buf.bytes(acct))
 	}
 }
 
@@ -839,7 +839,7 @@ func (db *engine) runWithDml(wq *withQuery, params []Value) (outcome, error) {
 	// (3) Run each CTE in list order, filling its buffer. A data-modifying CTE executes for its effect
 	//     + RETURNING buffer; the query/recursive CTEs use the shared materialize loop's logic.
 	var totalCost int64
-	buffers := make([][]storedRow, 0, len(bindings))
+	buffers := make([]relationBuffer, 0, len(bindings))
 	for i := range bindings {
 		before := totalCost
 		bodyVisible := bindings[i].refs > 0 || bindings[i].recursive != nil || bindings[i].isDml() || modes[i] == cteMaterialize
@@ -874,7 +874,7 @@ func (db *engine) runWithDml(wq *withQuery, params []Value) (outcome, error) {
 			totalCost += r.cost
 			buf = rowsFromValues(r.rows)
 		}
-		buffers = append(buffers, buf)
+		buffers = append(buffers, relationBuffer{rows: buf})
 		db.explainActual.recordParent("CTE "+bindings[i].name, totalCost-before)
 	}
 
@@ -945,7 +945,7 @@ func (db *engine) typeDmlParts(body *cteBody, modes []cteMode, bindings []*cteBi
 	prev := db.stmtParams
 	db.stmtParams = &stmtParams{typing: ptypes}
 	defer func() { db.stmtParams = prev }()
-	buffers := make([][]storedRow, len(bindings))
+	buffers := make([]relationBuffer, len(bindings))
 	// Every part stops at its bind point; one that returned without reaching it would have run.
 	typed := func(err error) error {
 		if err == nil {
@@ -2260,10 +2260,10 @@ func (db *engine) execQueryPlan(plan *queryPlan, outer []storedRow, params []Val
 
 // execHiddenQueryPlan executes an expression subquery whose operators are not rendered as separate
 // EXPLAIN rows. Its returned cost still accrues into the containing visible operator checkpoint.
-func (db *engine) execHiddenQueryPlan(plan *queryPlan, outer []storedRow, params []Value, ctes cteCtx) (selectResult, error) {
+func (db *engine) execHiddenQueryPlan(plan *queryPlan, outer []storedRow, params []Value, ctes cteCtx) (relationBuffer, int64, error) {
 	db.explainActual.beginFrame()
 	defer db.explainActual.discardFrame()
-	return db.execQueryPlan(plan, outer, params, ctes)
+	return db.execRelation(plan, outer, params, ctes)
 }
 
 // execWithPlan executes a nested WITH plan (spec/design/cte.md §7): retain the exact inherited

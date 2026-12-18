@@ -16,6 +16,7 @@ import (
 // account (memory.md §6.6); a spill releases the whole resident charge, and release returns what is
 // left when the spool is discarded (Go has no destructor — every owner calls it at its spec'd point).
 type rowSpool struct {
+	native *typedReader // sealed resident input to a whole-table reduction
 	budget int
 	spill  spillHost
 	rows   []storedRow
@@ -79,6 +80,9 @@ func (s *rowSpool) flush() error {
 
 // each replays every row in push order without consuming the spool.
 func (s *rowSpool) each(fn func(storedRow) error) error {
+	if s.native != nil {
+		return s.native.each(fn)
+	}
 	if err := s.flush(); err != nil {
 		return err
 	}
@@ -121,6 +125,7 @@ func (s *rowSpool) close() {
 		s.file = nil
 	}
 	s.rows = nil
+	s.native = nil
 	s.charge.releaseAll()
 }
 

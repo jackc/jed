@@ -3081,6 +3081,108 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_relation_derived"
+description = "Project a computed column after a derived table filter"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id,v+id FROM (SELECT id,p*q AS v FROM t) d WHERE v>0 LIMIT 100 OFFSET 21000"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 100
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_relation_chain"
+description = "Aggregate over two successive numeric derived tables"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(w),min(w),max(w) FROM (SELECT v*2 AS w FROM (SELECT p*q AS v FROM t) d WHERE v>0) f"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_relation_inline"
+description = "Inline numeric CTE with mixed width floating point operations"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS NOT MATERIALIZED (SELECT id,x*x+y AS v FROM t) SELECT count(*),sum(id),min(id) FROM c WHERE v>1000000"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_relation_shared"
+description = "Two scalar subqueries read the same materialized CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT p*q AS v FROM t) SELECT (SELECT sum(v) FROM c WHERE v>0),(SELECT count(*) FROM c WHERE v<0)"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_relation_in"
+description = "Single-column numeric membership subquery"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT 1000001 IN (SELECT p*q FROM t)"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_relation_correlated"
+description = "Small correlated scalar subqueries using primary key lookups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT (SELECT b.p+b.q FROM t b WHERE b.id=a.id) FROM t a LIMIT 2000"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 2000
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_typed_project"
 description = "Nested arithmetic over all rows"
 dataset = "scratch"

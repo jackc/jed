@@ -548,6 +548,38 @@ drain leaves the unused suffix uncharged. When materializing a stream,
 admit each output row individually. Buffered bare projections retain
 the original gather and its memory charge.
 
+**Go numeric results between operators.** At an existing materialization
+boundary a derived table, expression subquery or CTE may deliver owned
+batches in result order. Compact the surviving positions into these
+batches, copying NULL bits and native values before the producer reuses
+its scratch. Keep the resolved output widths. A materialized CTE owns
+one immutable result. Each reference has its own selection and cursor.
+An inline reference still executes its own body in the declaring frame.
+
+Preserve the blocking phases. Finish the producer, then the consumer's
+filter, before evaluating a windowed projection or reducing aggregates.
+Charge the same logical rows, including the copy at each materialized
+CTE reference, and release them at the same points as the row buffers
+([memory.md §5](memory.md#5-q1-rows)). For the native numeric
+classes, NULL, touched and untouched slots all cost one fixed value.
+An expression subquery still checks scalar cardinality after execution
+and converts membership results in order. A consumer requiring rows can
+read them from the same result without rerunning the producer.
+
+The initial consumers are single-input numeric filters, projections
+and whole-table reductions with fixed-size state. For a spillable
+aggregate, keep the batches only while the logical spool fits both
+budgets. If it does not fit, replay its rows through normal admission
+and spill in order. With an active query-memory limit the filtered
+spool admits rows individually to preserve its exact peak. A statement
+or lifetime cost ceiling keeps the ordinary parent evaluation. Point
+lookups and windows of at most one row skip batch allocation.
+
+This representation leaves materialization in place. Pipelining a
+single-use body could reduce peak memory and allow early termination.
+That change would need a cross-core decision on the work charged and
+errors visible when a parent stops reading partway through the body.
+
 **Go computed aggregate operands.** Reuse the WHERE selection for
 numeric expressions that are safe to evaluate speculatively. A batch
 holds at most 256 positions per operand. Keep result slots

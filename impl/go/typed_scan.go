@@ -159,14 +159,14 @@ func (s *typedScan) row(i int) []Value {
 	return row
 }
 
-// handled=false leaves the next record to ordinary evaluation. A nil row
+// handled=false leaves the next record to ordinary evaluation. A negative index
 // with handled=true means exhaustion. Recheck shared headroom after every
 // yield, even when part of the previous window is still available.
-func (s *typedScan) next(cur *rangeCursor, passed *int64, m *costMeter) (row []Value, handled bool, err error) {
+func (s *typedScan) next(cur *rangeCursor, passed *int64, m *costMeter) (index int, handled bool, err error) {
 	for {
 		fr, err := cur.nextLeaf()
 		if err != nil || fr == nil {
-			return nil, true, err
+			return -1, true, err
 		}
 		if fr.node != s.node {
 			s.node = fr.node
@@ -174,12 +174,12 @@ func (s *typedScan) next(cur *rangeCursor, passed *int64, m *costMeter) (row []V
 			s.bound = s.acceptsLeaf(fr.node)
 		}
 		if !s.bound {
-			return nil, false, nil
+			return -1, false, nil
 		}
 		n := m.stepsBeforeCheckpoint(min(typedBatchRows, fr.hi-fr.lo), s.maxCost)
 		if n == 0 {
 			s.left = 0
-			return nil, false, nil
+			return -1, false, nil
 		}
 		if s.left == 0 {
 			first := fr.lo
@@ -189,7 +189,7 @@ func (s *typedScan) next(cur *rangeCursor, passed *int64, m *costMeter) (row []V
 			if !s.prepare(first, n, cur.reverse, *passed) {
 				// Avoid speculating on the same failing suffix repeatedly.
 				s.bound = false
-				return nil, false, nil
+				return -1, false, nil
 			}
 		}
 		n = min(n, s.left)
@@ -206,7 +206,7 @@ func (s *typedScan) next(cur *rangeCursor, passed *int64, m *costMeter) (row []V
 				continue
 			}
 			m.chargeStepsBeforeCheckpoint(j+1, charge+costs.RowProduced+s.projectCost)
-			return s.row(i), true, nil
+			return i, true, nil
 		}
 		m.chargeStepsBeforeCheckpoint(n, charge)
 	}

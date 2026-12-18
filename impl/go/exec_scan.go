@@ -609,13 +609,13 @@ func (c *streamingCursor) nextRow() ([]Value, bool, error) {
 			}
 			if c.typed != nil {
 				if output, handled, err := c.typed.next(c.scan.cur, &c.passed, c.meter); handled {
-					if output == nil {
+					if output < 0 {
 						c.done = true
 						c.seen.release()
 						return nil, false, err
 					}
 					c.produced++
-					return output, true, nil
+					return c.typed.row(output), true, nil
 				}
 			}
 			if c.selection != nil {
@@ -803,7 +803,7 @@ func (c *bufferedScanCursor) nextRow() ([]Value, bool, error) {
 	// part then yields its buffer lazily). A mid-blocking cost abort / cancellation / trap surfaces HERE
 	// (during iteration), not at Query time (streaming.md §6).
 	if !c.ran {
-		em, err := c.eng.execSelectEmit(c.plan, nil, c.params, cteCtx{}, c.rng, c.meter)
+		em, err := c.eng.execSelectEmit(c.plan, nil, c.params, cteCtx{}, c.rng, c.meter, nil)
 		if err != nil {
 			return nil, false, err
 		}
@@ -823,6 +823,14 @@ func (c *bufferedScanCursor) nextRow() ([]Value, bool, error) {
 		}
 	}
 	switch c.em.mode {
+	case emitTyped:
+		if c.idx >= c.em.end {
+			c.done = true
+			return nil, false, nil
+		}
+		c.idx++
+		row, err := c.em.typed.next(c.meter, nil)
+		return row, err == nil, err
 	case emitFinal:
 		// Already projected + charged — hand the next row out (no further cost).
 		if c.idx >= int64(len(c.em.final)) {
@@ -963,6 +971,7 @@ func (c *bufferedScanCursor) costAccrued() int64 { return c.meter.Accrued }
 // releases any undrained spill run files (Go has no destructor — streaming.md §5). Idempotent.
 func (c *bufferedScanCursor) close() {
 	c.done = true
+	c.em.typed = nil
 	if c.ran && c.em.mode == emitSorted && c.em.sorted != nil {
 		c.em.sorted.close()
 	}
@@ -1110,7 +1119,7 @@ func (c *deferredCursor) close() {
 	c.rows = nil
 }
 
-func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costMeter, params []Value) (selectResult, error) {
+func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costMeter, params []Value, dest *typedRelation) (selectResult, error) {
 	profileStart := meter.Accrued
 	var filterWork, distinctWork, outputWork int64
 	snap := db.relationSnap(plan.rels[0].db, plan.rels[0].tableName)
@@ -1120,6 +1129,15 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		offset = *plan.offset
 	}
 	out := make([][]Value, 0)
+	full := func() bool {
+		if plan.limit == nil {
+			return false
+		}
+		if dest != nil {
+			return int64(dest.n) >= *plan.limit
+		}
+		return int64(len(out)) >= *plan.limit
+	}
 	// DISTINCT (cost.md §3): when the scan already yields ORDER BY order, dedup runs streaming —
 	// project EVERY scanned filtered row (the dedup key), drop a value already in `seen` keeping the
 	// first (scan-order) occurrence, then the LIMIT/OFFSET window the DISTINCT rows. The sort is
@@ -1209,7 +1227,11 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 			if err := meter.admitRow(projected); err != nil { // the buffered result collector (memory.md §5.1)
 				return false, err
 			}
-			out = append(out, projected)
+			if dest != nil {
+				dest.appendRow(projected)
+			} else {
+				out = append(out, projected)
+			}
 		} else {
 			passed++
 			if passed <= offset {
@@ -1232,14 +1254,15 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 			if err := meter.admitRow(projected); err != nil { // the buffered result collector (memory.md §5.1)
 				return false, err
 			}
-			out = append(out, projected)
+			if dest != nil {
+				dest.appendRow(projected)
+			} else {
+				out = append(out, projected)
+			}
 		}
 		// Stop once a LIMIT window is filled; with no LIMIT, never stop early (emit every
 		// survivor after OFFSET, in primary-key scan order).
-		if plan.limit != nil {
-			return int64(len(out)) < *plan.limit, nil
-		}
-		return true, nil
+		return !full(), nil
 	}
 
 	canPull := plan.limit == nil || *plan.limit > 0
@@ -1291,15 +1314,26 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 				var input storedRow
 				for {
 					if typed != nil {
-						if projected, handled, err := typed.next(scan.cur, &passed, meter); handled {
-							if err != nil || projected == nil {
+						if at, handled, err := typed.next(scan.cur, &passed, meter); handled {
+							if err != nil || at < 0 {
 								return err == nil, err
 							}
-							if err := meter.admitRow(projected); err != nil {
-								return false, err
+							if dest != nil {
+								if err := meter.reserveQuery(dest.rowBytes()); err != nil {
+									return false, err
+								}
+								cols, i := dest.appendSlot()
+								for j, o := range typed.output {
+									cols[j].copySlot(i, &typed.batch.columns[o.expr.slot], at)
+								}
+							} else {
+								projected := typed.row(at)
+								if err := meter.admitRow(projected); err != nil {
+									return false, err
+								}
+								out = append(out, projected)
 							}
-							out = append(out, projected)
-							if plan.limit != nil && int64(len(out)) >= *plan.limit {
+							if full() {
 								return false, nil
 							}
 							continue
@@ -2367,21 +2401,13 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		switch env.ctes.modes[ci] {
 		case cteMaterialize:
 			buf := env.ctes.buffers[ci]
-			for range buf {
-				if err := meter.Step(); err != nil {
-					return nil, err
-				}
-				meter.Charge(costs.CteScanRow)
+			if err := buf.readCTE(meter, mask); err != nil {
+				return nil, err
 			}
-			// The reference copies the CTE buffer into its own relation rows.
-			if meter.queryMemoryActive() {
-				for _, row := range buf {
-					if err := meter.admitRowMasked(row, mask); err != nil {
-						return nil, err
-					}
-				}
+			if buf.native != nil {
+				return buf.expand(), nil
 			}
-			return append([]storedRow(nil), buf...), nil
+			return append([]storedRow(nil), buf.rows...), nil
 		case cteInline:
 			// Only a plain (query) CTE is ever inlined; a data-modifying CTE is always materialized
 			// (writable-cte.md §3), so its buffer was filled above. A reference that planned the body
@@ -2631,7 +2657,7 @@ func (db *engine) execSelectPlan(plan *selectPlan, outer []storedRow, params []V
 	// totals agree (streaming.md §6).
 	rng := db.session.statementRng()
 	meter := db.session.newMeter()
-	em, err := db.execSelectEmit(plan, outer, params, ctes, rng, meter)
+	em, err := db.execSelectEmit(plan, outer, params, ctes, rng, meter, nil)
 	if err != nil {
 		return selectResult{}, err
 	}

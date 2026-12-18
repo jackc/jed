@@ -238,6 +238,7 @@
 #   leaf_group — grouped packed folds agree with expression keys across widths and cardinalities.
 #   leaf_dense_group — direct integer grouping agrees with expression keys across a late key collision.
 #   leaf_project — bare column selections agree with expression projections.
+#   leaf_relation — numeric results crossing derived, CTE and expression subquery boundaries.
 #   leaf_typed — checked arithmetic and comparisons versus CASE and blocking sorts.
 #   leaf_stream — streaming windows agree with a blocking sort over the same key.
 #   leaf_small — int16 key and value columns use the same relations as int64.
@@ -464,6 +465,7 @@ DISK_SCENARIOS = {
   "leaf_project" => [{}],
   "leaf_stream" => [{}],
   "leaf_typed" => [{}],
+  "leaf_relation" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_small" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_float" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_float_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
@@ -7099,6 +7101,31 @@ def gen_leaf_project(seed)
   out.join("\n") + "\n"
 end
 
+# Compare a direct fold with the same expression passed through differently
+# owned buffers. Each reference of the shared result sees a different subset.
+def gen_leaf_relation(seed)
+  extra = %w[query.derived_table query.table_alias query.cte query.subquery_scalar query.subquery_in
+             query.aggregates query.aggregate_filter expr.case null.three_valued]
+  out, rows, str = seed_leaf_projections(seed, "numeric results across operator boundaries", extra)
+  products = rows.filter_map { |_, k, _, v| k.remainder(47) * v if k && v }
+  positive = products.select(&:positive?)
+  expected = [positive.length, positive.sum, *positive.minmax].map(&str)
+  body = "SELECT (k%47)*v AS z FROM t"
+  fold = "SELECT count(*),sum(z),min(z),max(z)"
+  q(out, "IIII", "SELECT count(*) FILTER (WHERE TRUE),sum((k%47)*v),min((k%47)*v),max((k%47)*v) FROM t WHERE CASE WHEN (k%47)*v>0 THEN TRUE ELSE FALSE END", expected)
+  q(out, "IIII", "#{fold} FROM (#{body}) d WHERE z>0", expected)
+  %w[MATERIALIZED NOT_MATERIALIZED].each do |mode|
+    with = "WITH d AS #{mode.tr('_', ' ')} (#{body})"
+    q(out, "IIII", "#{with} #{fold} FROM d WHERE z>0", expected)
+    q(out, "II", "#{with} SELECT (SELECT count(*) FROM d WHERE z<0),(SELECT sum(z) FROM d WHERE z>0)",
+      [products.count(&:negative?), positive.sum].map(&str))
+  end
+  q(out, "II", "SELECT min(z),max(z) FROM (SELECT z*2 AS z FROM (#{body}) d WHERE z>0) f",
+    positive.minmax.map { |v| (2 * v).to_s })
+  q(out, "I", "SELECT count(*) FROM t WHERE id IN (#{body})", [products.uniq.count { |v| v.between?(0, rows.length - 1) }.to_s])
+  out.join("\n") + "\n"
+end
+
 # CASE keeps the control on ordinary evaluation. The dividend can be
 # negative, so use signed remainder and integer division towards zero.
 def gen_leaf_typed(seed)
@@ -9126,6 +9153,7 @@ SCENARIOS = {
   "leaf_project" => method(:gen_leaf_project),
   "leaf_stream" => method(:gen_leaf_stream),
   "leaf_typed" => method(:gen_leaf_typed),
+  "leaf_relation" => method(:gen_leaf_relation),
   "leaf_small" => method(:gen_leaf_small),
   "leaf_float" => method(:gen_leaf_float),
   "leaf_float_group" => method(:gen_leaf_float_group),

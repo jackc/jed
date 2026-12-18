@@ -100,6 +100,22 @@ func (db *engine) spoolMaterialized(rows []storedRow, mask []bool, m *costMeter)
 
 func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMeter, own *blockingOwner) (*rowSpool, error) {
 	r := p.rels[i]
+	if p.isAgg && len(p.rels) == 1 && (r.cte != nil || r.derived != nil) {
+		input, err := db.readTyped(p, env, m)
+		if err != nil {
+			return nil, err
+		}
+		if input != nil {
+			out := own.spool()
+			m.releaseQuery(int64(input.count) * input.source.rowBytes())
+			if out.keepTyped(input) {
+				return out, nil
+			}
+			// The ordinary spool chooses the precise row that spills.
+			err = input.each(func(row storedRow) error { return out.push(topKPruneUntouched(row, p.relMasks[i])) })
+			return out, err
+		}
+	}
 	if r.srf != nil || r.cte != nil || r.derived != nil || p.phys.relBounds[i].needsEagerScan() {
 		// Those producers retain their existing upstream materialization contract. Transfer their
 		// owned rows into bounded downstream state instead of disabling spill entirely.
@@ -371,21 +387,30 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 	// The WHERE pass always moves the rows into a fresh spool; the consumed spool is discarded once
 	// the pass completes.
 	filtered := own.spool()
-	err := rows.each(func(row storedRow) error {
-		if err := m.PollStep(); err != nil {
-			return err
-		}
-		if p.postJoinFilter() != nil {
-			v, err := p.postJoinFilter().evalFilter(row, env, m)
-			if err != nil {
+	var err error
+	// Without a query ceiling, the filtered spool is guaranteed to
+	// fit if its source did. With a ceiling retain per-row admission
+	// so an early spill and the peak reservation are unchanged.
+	if rows.native != nil && !m.queryMemoryActive() {
+		err = rows.native.selectRows(m)
+		filtered.keepTyped(rows.native)
+	} else {
+		err = rows.each(func(row storedRow) error {
+			if err := m.PollStep(); err != nil {
 				return err
 			}
-			if !v {
-				return nil
+			if p.postJoinFilter() != nil {
+				v, err := p.postJoinFilter().evalFilter(row, env, m)
+				if err != nil {
+					return err
+				}
+				if !v {
+					return nil
+				}
 			}
-		}
-		return filtered.push(row)
-	})
+			return filtered.push(row)
+		})
+	}
 	if err != nil {
 		return emitter{}, err
 	}

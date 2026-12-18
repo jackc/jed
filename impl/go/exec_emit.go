@@ -20,6 +20,7 @@ const (
 	// emitProject: the buffer rows are unprojected — emission evaluates the projection list (charging
 	// its operator_evals) plus row_produced per windowed row.
 	emitProject emitMode = iota
+	emitTyped            // project on demand from a reader of immutable numeric batches
 	// emitIdentity: the buffer rows are already the projected output (the DISTINCT dedup projected
 	// them up front — the §3 asymmetry), so emission charges only row_produced per windowed row.
 	emitIdentity
@@ -61,6 +62,7 @@ const (
 //     projection, no full-width row) and charges row_produced per row (packed-leaf.md §11 Tracks
 //     A2–A4).
 type emitter struct {
+	typed      *typedProjection
 	precharged bool         // the limited join projection accrued during blocking work
 	identity   bool         // emitSorted stream already projected by DISTINCT
 	src        []storedRow  // emitProject: unprojected rows
@@ -307,6 +309,20 @@ func (db *engine) execCostedNWayJoin(plan *selectPlan, env *evalEnv, meter *cost
 // a time instead; both charge the identical units in the identical order, so totals agree (§6).
 func (em emitter) drainEager(db *engine, plan *selectPlan, outer []storedRow, params []Value, ctes cteCtx, rng *stmtRng, meter *costMeter) ([][]Value, error) {
 	switch em.mode {
+	case emitTyped:
+		out := make([][]Value, 0, em.end)
+		for range em.end {
+			row, err := em.typed.next(meter, nil)
+			if err != nil {
+				return nil, err
+			}
+			if err := meter.admitRow(row); err != nil {
+				return nil, err
+			}
+			out = append(out, row)
+		}
+		meter.releaseQuery(int64(em.typed.count) * em.typed.source.rowBytes())
+		return out, nil
 	case emitFinal:
 		return em.final, nil
 	case emitSorted:
@@ -477,7 +493,7 @@ func (em emitter) drainEager(db *engine, plan *selectPlan, outer []storedRow, pa
 // caller drives the emission — eagerly (execSelectPlan, the materialized Execute path) or lazily
 // (bufferedCursor, the Query path). The shared rng threads the per-statement entropy through both the
 // blocking part and the (possibly deferred) projection (streaming.md §6).
-func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []Value, ctes cteCtx, rng *stmtRng, meter *costMeter) (emitter, error) {
+func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []Value, ctes cteCtx, rng *stmtRng, meter *costMeter, dest *typedRelation) (emitter, error) {
 	// A deferred body's key-bound uncorrelated subqueries run as its block is set up, before any scan
 	// opens (cost.md §3 "Subqueries").
 	if err := db.runBlockBoundInits(plan, params, ctes, meter); err != nil {
@@ -596,7 +612,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// A pkOrdered DISTINCT streams too: the dedup runs in scan order (the sort elided), so it
 	// short-circuits a top-N like the non-DISTINCT case. A no-ORDER-BY DISTINCT keeps the eager path.
 	if fast && streamingScanEligible(plan) {
-		res, err := db.execStreamingScan(plan, env, meter, params)
+		res, err := db.execStreamingScan(plan, env, meter, params, dest)
 		if err != nil {
 			return emitter{}, err
 		}
@@ -669,12 +685,29 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// An INDEX-NESTED-LOOP relation (cost.md §3 "JOIN") likewise depends on the left-hand row (its
 	// bound seeks per outer row), so it is not materialized up front either — a placeholder (nil)
 	// holds its slot and the join loop re-materializes it per left row.
+	var native *typedReader
+	if len(plan.rels) == 1 && (plan.rels[0].cte != nil || plan.rels[0].derived != nil) {
+		var err error
+		native, err = db.readTyped(plan, env, meter)
+		if err != nil {
+			return emitter{}, err
+		}
+		if native != nil {
+			if err := native.selectRows(meter); err != nil {
+				return emitter{}, err
+			}
+			meter.releaseQuery(int64(native.source.n-native.count) * native.source.rowBytes())
+			if !plan.isAgg {
+				return native.project(), nil
+			}
+		}
+	}
 	memMask := plan.memoryMask(meter)
 	materialized := make([][]storedRow, len(plan.rels))
 	relWork := make([]int64, len(plan.rels))
 	buffered := bufferedColumns(plan)
 	for ri, rel := range plan.rels {
-		if rel.lateral || plan.phys.relINLBounds[ri] != nil {
+		if native != nil || rel.lateral || plan.phys.relINLBounds[ri] != nil {
 			continue
 		}
 		before := meter.Accrued
@@ -1216,6 +1249,11 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 				}
 				groups = append(groups, group{keys: nil, accs: newAccs(), seen: newSeen(), charge: entry})
 				index.set(rowKey{}, 0)
+				if native != nil {
+					if err := native.fold(groups[0].accs, meter); err != nil {
+						return emitter{}, err
+					}
+				}
 			}
 			for ri, row := range rows {
 				if err := meter.Step(); err != nil { // enforce the cost ceiling per folded row (CLAUDE.md §13)
@@ -1436,6 +1474,9 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 			}
 		}
 		// Aggregation consumed the post-WHERE rows (memory.md §5.3).
+		if native != nil {
+			meter.releaseQuery(int64(native.count) * native.source.rowBytes())
+		}
 		releaseRowsMasked(meter, rows, memMask)
 		// HAVING: filter the grouped rows (after aggregation, before ORDER BY). The predicate is
 		// evaluated against each group's synthetic row (charging its operator_evals per group);
@@ -1629,16 +1670,13 @@ func (db *engine) runInitPlan(e *rExpr, params []Value, ctes cteCtx) (int64, err
 	if slot.ran {
 		return 0, nil
 	}
-	r, err := db.execHiddenQueryPlan(e.subPlan, nil, params, ctes)
+	r, cost, err := db.execHiddenQueryPlan(e.subPlan, nil, params, ctes)
 	if err != nil {
 		return 0, err
 	}
-	cost := r.cost
+
 	values := func() ([]Value, error) {
-		out := make([]Value, len(r.rows))
-		for i, row := range r.rows {
-			out[i] = subqueryRowValue(row, e.rowValued)
-		}
+		out := r.values(e.rowValued)
 		// A host implicit cast reconciling the body's column with the left operand converts each
 		// value (host-types.md §5.2).
 		c, err := convertMembershipValues(db, e, out)
@@ -1647,22 +1685,22 @@ func (db *engine) runInitPlan(e *rExpr, params []Value, ctes cteCtx) (int64, err
 	}
 	switch e.subKind {
 	case sqScalar:
-		if len(r.rows) > 1 {
+		if r.count() > 1 {
 			return 0, newError(CardinalityViolation, "more than one row returned by a subquery used as an expression")
 		}
 		val := NullValue()
-		if len(r.rows) == 1 {
-			val = subqueryRowValue(r.rows[0], e.rowValued)
+		if r.count() == 1 {
+			val = subqueryRowValue(r.row(0), e.rowValued)
 		}
 		slot.scalar = valueToRExpr(val)
 	case sqArray:
-		val, err := arraySubquery(e.subPlan, r.rows)
+		val, err := arraySubquery(e.subPlan, r)
 		if err != nil {
 			return 0, err
 		}
 		slot.scalar = valueToRExpr(val)
 	case sqExists:
-		slot.exists = (len(r.rows) > 0) != e.negated
+		slot.exists = (r.count() > 0) != e.negated
 	case sqQuantified:
 		vals, err := values()
 		if err != nil {

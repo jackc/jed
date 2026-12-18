@@ -1809,13 +1809,13 @@ type recursiveTerm struct {
 type cteCtx struct {
 	modes    []cteMode
 	bindings []*cteBinding
-	buffers  [][]storedRow
+	buffers  []relationBuffer
 	outers   [][]storedRow
 }
 
 // topLevelCteCtx builds the context of a statement-top-level WITH: its bindings, no enclosing
 // outer-row environment (a nil one per binding).
-func topLevelCteCtx(modes []cteMode, bindings []*cteBinding, buffers [][]storedRow) cteCtx {
+func topLevelCteCtx(modes []cteMode, bindings []*cteBinding, buffers []relationBuffer) cteCtx {
 	return cteCtx{modes: modes, bindings: bindings, buffers: buffers, outers: make([][]storedRow, len(bindings))}
 }
 
@@ -1833,11 +1833,11 @@ func (c cteCtx) prefix(n int) cteCtx {
 // indices stored in planned FROM relations, recording outer — the node's outer-row environment (nil
 // at top level) — as each new binding's body frame (cte.md §7). The returned slices are independent
 // headers/backing arrays.
-func (c cteCtx) extend(outer []storedRow, modes []cteMode, bindings []*cteBinding, buffers [][]storedRow) cteCtx {
+func (c cteCtx) extend(outer []storedRow, modes []cteMode, bindings []*cteBinding, buffers []relationBuffer) cteCtx {
 	out := cteCtx{
 		modes:    make([]cteMode, 0, len(c.modes)+len(modes)),
 		bindings: make([]*cteBinding, 0, len(c.bindings)+len(bindings)),
-		buffers:  make([][]storedRow, 0, len(c.buffers)+len(buffers)),
+		buffers:  make([]relationBuffer, 0, len(c.buffers)+len(buffers)),
 		outers:   make([][]storedRow, 0, len(c.outers)+len(bindings)),
 	}
 	out.modes = append(out.modes, c.modes...)

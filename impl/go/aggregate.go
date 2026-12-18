@@ -1113,17 +1113,16 @@ func (a *acc) finalize(m *costMeter) (Value, error) {
 }
 
 // arraySubquery uses array_agg's shape checks and stacking, with an empty array for zero rows.
-func arraySubquery(plan *queryPlan, rows [][]Value) (Value, error) {
-	nested := plan.columnTypes()[0].kind == rtArray
-	if err := checkArraySize(len(rows)); err != nil {
+func arraySubquery(plan *queryPlan, rows relationBuffer) (Value, error) {
+	if err := checkArraySize(rows.count()); err != nil {
 		return Value{}, err
 	}
-	elems := make([]Value, len(rows))
-	var shape acc
-	for i, row := range rows {
-		elems[i] = row[0]
-		if nested {
-			if err := shape.checkArrayAggInput(elems[i]); err != nil {
+	elems := rows.values(false)
+	nested := plan.columnTypes()[0].kind == rtArray
+	if nested {
+		var shape acc
+		for _, elem := range elems {
+			if err := shape.checkArrayAggInput(elem); err != nil {
 				return Value{}, err
 			}
 		}

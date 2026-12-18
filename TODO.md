@@ -472,7 +472,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     can share a computed batch across grouped and whole-table
     COUNT, SUM, MIN, MAX and floating-point AVG. Go uses the same
     native typed batches for nested arithmetic, WHERE comparisons and
-    streaming projections, with one NULL bitmap per column
+    streaming projections, with one NULL bitmap per column. Eligible
+    numeric results stay in owned batches across derived tables,
+    expression subqueries and CTEs. Each materialized CTE reader has
+    its own selection
     ([layout-classes.md §7.6](spec/design/layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)).
     Float addition, subtraction, multiplication and division use the
     resolved width before the ordered reductions. Go 1.28

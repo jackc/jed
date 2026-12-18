@@ -273,7 +273,7 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 			}
 			var scratch acc                       // refilled per row for the plain-valued aggregates (scratchAccPlan)
 			key := make([]Value, len(gs.keyCols)) // the row's group key, reused; a new group copies it
-			if err := rows.each(func(row storedRow) error {
+			foldRow := func(row storedRow) error {
 				if err := m.Step(); err != nil {
 					return err
 				}
@@ -401,7 +401,25 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 					return groups.commit(k, key, state, ok, grown)
 				}
 				return groups.put(key, state)
-			}); err != nil {
+			}
+			if rows.native != nil {
+				// A single resident group has a fixed logical size. Repack
+				// its state once, then use the ordinary finalization below.
+				if state, ok, resident := groups.residentGet(makeRowKey(nil)); ok && resident {
+					accs := make([]*acc, len(p.aggSpecs))
+					for j, spec := range p.aggSpecs {
+						accs[j] = newAccFromSpec(spec, db.session.timeZone)
+					}
+					if err := rows.native.fold(accs, m); err != nil {
+						return err
+					}
+					for j, a := range accs {
+						state[j+1] = CompositeValue(blockingAccRow(a))
+					}
+				} else if err := rows.each(foldRow); err != nil {
+					return err
+				}
+			} else if err := rows.each(foldRow); err != nil {
 				return err
 			}
 			return keys.each(func(key storedRow) error {

@@ -12,8 +12,9 @@ import (
 const maxTypedSlots = 64
 
 type typedExpressions struct {
-	batch  typedBatch
-	inputs []typedInput
+	nativeInputs bool // read the bound columns directly, including simple comparisons
+	batch        typedBatch
+	inputs       []typedInput
 }
 
 type typedInput struct {

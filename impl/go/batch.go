@@ -1617,10 +1617,12 @@ func foldAggBatch(a *acc, spec *aggSpec, survivors []storedRow, env *evalEnv, me
 // attempt off so a test can compare it against the row path alone (cost.md §6.1). Per session, so
 // parallel tests do not see each other's.
 type laneTooling struct {
-	handovers  uint64
-	attempts   uint64
-	fallbacks  uint64
-	ceilingOff bool
+	relations, readers uint64
+	relationsOff       bool
+	handovers          uint64
+	attempts           uint64
+	fallbacks          uint64
+	ceilingOff         bool
 }
 
 // laneTools returns the session's lane tooling (a throwaway for an engine built without a session).

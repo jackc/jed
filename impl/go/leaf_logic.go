@@ -96,6 +96,13 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 			return nil
 		}
 	case reIsNull, reCompare, reLike:
+		// A relation has native columns, without packed page regions.
+		if program.nativeInputs {
+			if e.collation != nil || !p.bindComputed(program, e, types, env) {
+				return nil
+			}
+			break
+		}
 		if e.kind == reCompare {
 			if e.collation != nil {
 				return nil

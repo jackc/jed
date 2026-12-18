@@ -4795,33 +4795,33 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		child := make([]storedRow, len(env.outer)+1)
 		copy(child, env.outer)
 		child[len(env.outer)] = row
-		r, err := env.exec.execHiddenQueryPlan(e.subPlan, child, env.params, env.ctes)
+		r, cost, err := env.exec.execHiddenQueryPlan(e.subPlan, child, env.params, env.ctes)
 		if err != nil {
 			return Value{}, err
 		}
-		m.Charge(r.cost)
+		m.Charge(cost)
 		// The charged result is consumed by this expression and released once it has been used
 		// (memory.md §5.3).
-		held := measureRows(m.query, r.rows)
+		held := r.bytes(m.query)
 		switch e.subKind {
 		case sqScalar:
-			if len(r.rows) > 1 {
+			if r.count() > 1 {
 				return Value{}, newError(CardinalityViolation, "more than one row returned by a subquery used as an expression")
 			}
 			v := NullValue() // 0 rows -> NULL (the static type was settled at resolve)
-			if len(r.rows) == 1 {
-				v = subqueryRowValue(r.rows[0], e.rowValued)
+			if r.count() == 1 {
+				v = subqueryRowValue(r.row(0), e.rowValued)
 			}
 			m.releaseQuery(held)
 			return v, nil
 		case sqArray:
-			v, err := arraySubquery(e.subPlan, r.rows)
+			v, err := arraySubquery(e.subPlan, r)
 			m.releaseQuery(held)
 			return v, err
 		case sqExists:
 			// EXISTS ignores the select list entirely and is never NULL.
 			m.releaseQuery(held)
-			return BoolValue((len(r.rows) > 0) != e.negated), nil
+			return BoolValue((r.count() > 0) != e.negated), nil
 		case sqQuantified:
 			// A correlated quantified subquery (array-functions.md §11.6): gather the body's single
 			// column into an array and run the SAME 3VL fold as the array form.
@@ -4829,10 +4829,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			if lerr != nil {
 				return Value{}, lerr
 			}
-			elems := make([]Value, len(r.rows))
-			for i, rr := range r.rows {
-				elems[i] = subqueryRowValue(rr, e.rowValued)
-			}
+			elems := r.values(e.rowValued)
 			// The summed conversion cost is charged once every value converted; a conversion
 			// error is raised without it (host-types.md §5.2).
 			c, cerr := convertMembershipValues(env.exec, e, elems)
@@ -4849,10 +4846,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			if lerr != nil {
 				return Value{}, lerr
 			}
-			list := make([]Value, len(r.rows))
-			for i, rr := range r.rows {
-				list[i] = subqueryRowValue(rr, e.rowValued)
-			}
+			list := r.values(e.rowValued)
 			// The summed conversion cost is charged once every value converted; a conversion
 			// error is raised without it (host-types.md §5.2).
 			c, cerr := convertMembershipValues(env.exec, e, list)
