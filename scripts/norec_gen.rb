@@ -242,6 +242,7 @@
 #   leaf_small — int16 key and value columns use the same relations as int64.
 #   leaf_float — stored floats vs computed values in comparisons, groups and top-k.
 #   leaf_float_group — bare float grouping keys vs keys computed by adding zero.
+#   leaf_expr_group — computed keys vs the same keys with a no-op aggregate filter.
 #   leaf_multi_group — mixed key tuples vs equivalent expressions.
 #   leaf_text_group — stored text keys vs keys computed by appending empty text.
 #   leaf_wide — int64 comparisons, sums, grouping and top-k versus expression operands.
@@ -452,6 +453,7 @@ DISK_SCENARIOS = {
   "leaf_dense_group" => [{}],
   "leaf_hash_group" => [{}],
   "leaf_text" => [{}],
+  "leaf_expr_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_multi_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_text_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_project" => [{}],
@@ -7113,8 +7115,46 @@ def gen_leaf_stream(seed)
   out.join("\n") + "\n"
 end
 
-# Force ordinary grouping by computing one component. Reverse the
-# projection order and keep NULLs in every position.
+# FILTER keeps the ordinary aggregate path even when every key is eligible.
+# Exact half steps keep the floating results independent of summation details.
+def gen_leaf_expr_group(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.aggregates query.aggregate_filter query.group_by query.group_by_expr query.order_by
+           query.order_by_expr query.logical_connectives query.comparison_order expr.arithmetic
+           func.casing types.i32 types.text types.f64 cast.operator null.three_valued]
+  out = header(seed, req, "computed groups versus a no-op aggregate filter")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s text, n i32, x f64, v i32)")
+  str = ->(v) { v.nil? ? "NULL" : v.to_s }
+  rows = Array.new(1300) do |i|
+    s = [nil, "AB", "ab", "north", "North", "東京"].sample(random: rng)
+    n = rng.rand(13).zero? ? nil : rng.rand(-90..90)
+    x = rng.rand(11).zero? ? nil : rng.rand(-3..3)
+    [i, s, n, x, rng.rand(-50..50)]
+  end
+  rows.each_slice(200) do |chunk|
+    tuples = chunk.map do |i, s, n, x, v|
+      "(#{i}, #{s ? "'#{s}'" : "NULL"}, #{str.call(n)}, #{str.call(x)}, #{v})"
+    end
+    stmt(out, "INSERT INTO t VALUES #{tuples.join(', ')}")
+  end
+  divisor = seed.even? ? 23 : 3
+  kept = rows.select { |_, _, n, _, v| v > 0 || (n && n < 0) }
+  groups = kept.group_by { |_, s, n, x, _| [s&.downcase, n&.remainder(divisor), x && x * 0.5] }
+  expected = groups.sort_by { |key, _| key.map { |a| [a.nil? ? 1 : 0, a] } }.flat_map do |key, rs|
+    vs = rs.map(&:last)
+    [*key, rs.size, rs.count { |r| r[2] }, vs.sum, *vs.minmax].map(&str)
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    keys = "lower(s), n % #{divisor}, x * 0.5::f64"
+    sql = "SELECT #{keys}, count(*)#{filter}, count(n), sum(v), min(v), max(v) " \
+          "FROM t WHERE v > 0 OR n < 0 GROUP BY #{keys} ORDER BY #{keys}"
+    q(out, "TIRIIIII", sql, expected)
+  end
+  out.join("\n") + "\n"
+end
+
+# Compute one component, reverse projection order and keep NULLs in every position.
 def gen_leaf_multi_group(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
@@ -7182,8 +7222,7 @@ def gen_leaf_text_group(seed)
   out.join("\n") + "\n"
 end
 
-# Quarter steps are exact in both formats. The computed key forces the
-# ordinary grouping path. Both forms must retain the same group members.
+# Quarter steps are exact in both formats. Both forms must retain the same group members.
 def gen_leaf_float_group(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
@@ -8948,6 +8987,7 @@ SCENARIOS = {
   "leaf_dense_group" => method(:gen_leaf_dense_group),
   "leaf_hash_group" => method(:gen_leaf_hash_group),
   "leaf_text" => method(:gen_leaf_text),
+  "leaf_expr_group" => method(:gen_leaf_expr_group),
   "leaf_multi_group" => method(:gen_leaf_multi_group),
   "leaf_text_group" => method(:gen_leaf_text_group),
   "leaf_project" => method(:gen_leaf_project),

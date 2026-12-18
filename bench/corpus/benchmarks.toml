@@ -3081,6 +3081,108 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_egroup_bucket"
+description = "Integer division into 100 ranges"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT n/1000, count(*), sum(v), min(v), max(v) FROM readings GROUP BY n/1000 ORDER BY n/1000"
+warmup = 3
+iterations = 11
+seed = 4680
+expect_rows_per_iter = 100
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, n integer, v integer)",
+  "INSERT INTO readings SELECT g, g-1, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_egroup_mod"
+description = "Filtered remainder of a wide integer"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT b%31, count(*), sum(v), min(v), max(v) FROM readings WHERE v > 0 GROUP BY b%31 ORDER BY b%31"
+warmup = 3
+iterations = 11
+seed = 4681
+expect_rows_per_iter = 31
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, b bigint, v integer)",
+  "INSERT INTO readings SELECT g, g::bigint*10000000000, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_egroup_case"
+description = "Conditional key with short-circuit division"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT CASE WHEN k=0 THEN 0 ELSE 12/k END, count(*), sum(v), min(v), max(v) FROM readings GROUP BY CASE WHEN k=0 THEN 0 ELSE 12/k END ORDER BY CASE WHEN k=0 THEN 0 ELSE 12/k END"
+warmup = 3
+iterations = 11
+seed = 4682
+expect_rows_per_iter = 5
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k smallint, v integer)",
+  "INSERT INTO readings SELECT g, (g%5)::smallint, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_egroup_float"
+description = "Float key expression and mixed measures"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT (x*2::real)::text, count(*), sum(x)::text, min(v), max(v) FROM readings GROUP BY x*2::real ORDER BY x*2::real"
+warmup = 3
+iterations = 11
+seed = 4683
+expect_rows_per_iter = 23
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, x real, v integer)",
+  "INSERT INTO readings SELECT g, (g%23-11)::real, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_egroup_text"
+description = "Lowercase nullable dictionary entries"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT lower(s), count(*), sum(v), min(v), max(v) FROM readings GROUP BY lower(s) ORDER BY lower(s)"
+warmup = 3
+iterations = 11
+seed = 4684
+expect_rows_per_iter = 3
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, s text, v integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%11=0 THEN NULL WHEN g%13=0 THEN 'North' WHEN g%3=0 THEN 'NORTH' ELSE 'West' END, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_egroup_mixed"
+description = "Interleaved stored and computed text and integer keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT lower(s), k, n%7, count(*), sum(v), min(v), max(v) FROM readings WHERE v >= 0 GROUP BY lower(s), k, n%7 ORDER BY lower(s), k, n%7"
+warmup = 3
+iterations = 11
+seed = 4685
+expect_rows_per_iter = 105
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k smallint, n integer, s text, v integer)",
+  "INSERT INTO readings SELECT g, (g%5)::smallint, g-1, CASE WHEN g%11=0 THEN NULL WHEN g%13=0 THEN 'North' WHEN g%3=0 THEN 'NORTH' ELSE 'West' END, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_mgroup_pair"
 description = "Two narrow integer columns, 20 groups"
 dataset = "scratch"

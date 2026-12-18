@@ -39,7 +39,8 @@ and `counts`. The `full_scan_logic_` queries use them for `nullable`,
 `nested` and `empty`. All `full_scan_group_`, `full_scan_text_`,
 `full_scan_prefix_`, `full_scan_project_`, `full_scan_stream_`,
 `full_scan_sort_`, `full_scan_small_`, `full_scan_wide_`, `full_scan_float_`,
-`full_scan_fgroup_`, `full_scan_tgroup_` and `full_scan_mgroup_` queries use 100,000-row scratch tables.
+`full_scan_fgroup_`, `full_scan_tgroup_`, `full_scan_mgroup_` and `full_scan_egroup_` queries
+use 100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -886,6 +887,42 @@ Seven longer runs with ten warmups gave these medians in microseconds.
 | `full_scan_stream_dense` | 31 | 4,610 | 4,613 | 4,780 |
 | `full_scan_stream_plain` | 21 | 9,168 | 9,218 | 9,262 |
 | `full_scan_tgroup_count` | 501 | 230 | 228 | 232 |
+
+**Go grouping by expressions (2026-12-18).** Compare `a5822e948` with
+the packed scan for computed keys. The first three queries already used
+columnar grouping with per-record expression evaluation. The last three
+previously used ordinary grouping. Each `full_scan_egroup_` query scans
+100,000 rows, computes COUNT, SUM, MIN and MAX, and orders by the keys.
+Times are median microseconds per query over five alternating pairs,
+excluding setup, on Go 1.28rc1, Linux amd64, Core Ultra 9 285K, CPU 0,
+`CGO_ENABLED=0`. All ten checksums matched in every pair.
+
+| Query | Grouping keys | Before | After | Speedup | Hardware vs emulated |
+|---|---|---:|---:|---:|---:|
+| `bucket` | 100 integer ranges from `n/1000` | 7,865 | 3,282 | 2.40× | 1.41× |
+| `mod` | 31 bigint remainders after filtering | 6,955 | 1,633 | 4.26× | 3.78× |
+| `case` | Five groups from a CASE guarding division | 10,474 | 4,517 | 2.32× | 1.15× |
+| `float` | 23 real values from `x*2::real` | 60,780 | 3,921 | 15.50× | 1.83× |
+| `text` | Three groups from `lower(s)`, including NULL | 46,427 | 1,621 | 28.65× | 1.29× |
+| `mixed` | 105 filtered tuples of `lower(s), k, n%7` | 38,701 | 5,817 | 6.65× | 1.12× |
+
+The last column isolates hardware SIMD in `mise run bench:go-leaves`.
+All 154 checksums matched. Selection, integer input unpacking and
+reductions can use SIMD. The scalar evaluator computes keys only for
+survivors. In the text case it computes each reached dictionary entry
+once per leaf, replaying the evaluation cost for repeats.
+
+The stored-key controls `full_scan_fgroup_real_four`, `full_scan_mgroup_pair`,
+`full_scan_small_hash` and `full_scan_tgroup_four` moved −1.9%, −3.4%,
++2.8% and +3.8%. Three other workloads took over 5% longer with hardware
+than emulation in the short run. Seven longer runs with five warmups
+gave these medians in microseconds.
+
+| Query | Iterations | Before | After | Emulated |
+|---|---:|---:|---:|---:|
+| `full_scan_project_text` | 201 | 761.9 | 764.7 | 763.4 |
+| `full_scan_sort_unbounded` | 11 | 40,459 | 40,523 | 40,548 |
+| `full_scan_text_all` | 501 | 267.4 | 268.1 | 267.4 |
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

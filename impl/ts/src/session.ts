@@ -681,7 +681,7 @@ export function* foldAggWholeSteps(
   }
 }
 
-// Fold survivors by eligible key columns or a lone expression, in first-appearance order.
+// Fold survivors by eligible columns and expressions, in first-appearance order.
 export function groupByLaneKey(...args: Parameters<typeof groupByLaneKeySteps>): Value[][] {
   return runSync(groupByLaneKeySteps(...args));
 }
@@ -689,7 +689,8 @@ export function groupByLaneKey(...args: Parameters<typeof groupByLaneKeySteps>):
 export function* groupByLaneKeySteps(
   specs: AggSpec[],
   keyCols: number[],
-  keyExpr: RExpr | null,
+  keyExprs: RExpr[],
+  width: number,
   at: LaneAt,
   rowAt: LaneRowAt,
   nsurv: number,
@@ -710,11 +711,13 @@ export function* groupByLaneKeySteps(
       if ((j & 255) === 0) meter.guard();
       if (shouldCooperate()) yield COOPERATE;
       // An expression key is evaluated over the survivor's row before its operands (memory.md §5.4).
-      let keys: Value[];
-      if (keyExpr === null) keys = keyCols.map((col) => at(j, col));
-      else {
-        const r = evalExprMaybeSteps(keyExpr, rowAt(j), env, meter);
-        keys = [isPendingEval(r) ? yield* r : r];
+      const keys: Value[] = [];
+      for (const c of keyCols) {
+        if (c < width) keys.push(at(j, c));
+        else {
+          const r = evalExprMaybeSteps(keyExprs[c - width]!, rowAt(j), env, meter);
+          keys.push(isPendingEval(r) ? yield* r : r);
+        }
       }
       chargeHashKeys(meter, keys);
       const ki = keys.length === 1 ? laneGroupKey(keys[0]!) : distinctRowKey(keys);

@@ -121,7 +121,7 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 	}
 	if p.tuple != nil || p.text != nil {
 		if p.tuple != nil {
-			if !p.prepareTuple(l, first, end, groups, survivors) {
+			if !p.prepareTuple(l, first, end, groups, survivors, m) {
 				return false
 			}
 		} else {

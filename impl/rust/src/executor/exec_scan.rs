@@ -3051,7 +3051,7 @@ impl Engine {
     /// Whether `plan` is a shape [`exec_vectorized_agg`](Engine::exec_vectorized_agg) specializes: a
     /// single-base-table `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` with no `DISTINCT` / `FILTER` / window (a
     /// `HAVING` and an `ORDER BY` are allowed), over a full or primary-key-bounded scan, that is EITHER
-    /// whole-table or grouped by eligible bare columns or one integer expression
+    /// whole-table or grouped by eligible columns and expressions
     /// (memory.md §5.4). The eligibility check charges nothing.
     pub(crate) fn vectorized_agg_eligible(&self, plan: &SelectPlan) -> bool {
         if !plan.is_agg {
@@ -3077,12 +3077,8 @@ impl Engine {
         ) {
             return false;
         }
-        // Exactly one grouping set (ROLLUP/CUBE/GROUPING SETS produce several — deferred), at most
-        // one materialized expression key (`GROUP BY a / 1000`), and no GROUPING() calls.
-        if plan.group_sets.len() != 1
-            || plan.group_exprs.len() > 1
-            || !plan.grouping_specs.is_empty()
-        {
+        // One grouping set, in synthetic row order, with no GROUPING() calls.
+        if plan.group_sets.len() != 1 || !plan.grouping_specs.is_empty() {
             return false;
         }
         let gset = &plan.group_sets[0];
@@ -3096,11 +3092,11 @@ impl Engine {
                     return false;
                 }
                 let ord = col.wrapping_sub(rel.offset);
-                if let [key_expr] = plan.group_exprs.as_slice() {
-                    if gset.key_cols.len() != 1
-                        || ord != store.col_types().len()
-                        || !integer_lane_result(&plan.group_expr_types[0])
-                        || !discard_safe(key_expr)
+                if ord >= store.col_types().len() {
+                    let j = ord - store.col_types().len();
+                    if j >= plan.group_exprs.len()
+                        || !group_lane_result(&plan.group_expr_types[j])
+                        || !discard_safe(&plan.group_exprs[j])
                     {
                         return false;
                     }
@@ -3234,9 +3230,7 @@ impl Engine {
                     )?]
                 } else {
                     group_by_lane_key(
-                        &plan.agg_specs,
-                        &gset.key_cols,
-                        plan.group_exprs.first(),
+                        plan,
                         &src,
                         survivors.len(),
                         &self.session.time_zone,
@@ -3339,25 +3333,24 @@ impl Engine {
                 return Ok(None);
             }
         }
-        // An expression key (memory.md §5.4) is evaluated over the scratch row: the columns it reads,
-        // resolved once per record (shared with a filter or operand that read them).
-        let key_expr = plan.group_exprs.first();
-        let key_reads: Vec<usize> = match key_expr {
-            Some(e) => {
-                let mut reads = vec![false; mask.len()];
+        // Resolve the union of inputs once per survivor. Synthetic key slots
+        // start immediately after the stored columns.
+        let mut key_reads = Vec::new();
+        if !plan.group_exprs.is_empty() {
+            let mut reads = vec![false; mask.len()];
+            for e in &plan.group_exprs {
                 collect_touched(e, 0, &mut reads);
-                let cols: Vec<usize> = (0..reads.len()).filter(|&c| reads[c]).collect();
-                if !cols.iter().all(|&c| need(c)) {
-                    return Ok(None);
-                }
-                cols
             }
-            None => Vec::new(),
-        };
-        if key_expr.is_none() && !gset.key_cols.iter().all(|&c| need(c)) {
+            key_reads.extend((0..reads.len()).filter(|&c| reads[c]));
+        }
+        if !key_reads.iter().all(|&c| need(c))
+            || gset
+                .key_cols
+                .iter()
+                .any(|&c| c < col_types.len() && !need(c))
+        {
             return Ok(None);
         }
-
         // Determine the scan bound exactly as materialize_rel does: a PK-range bound, or the full scan.
         // An empty bound (a contradictory PK predicate) admits no rows — skip the scan entirely.
         let mut do_scan = true;
@@ -3544,14 +3537,18 @@ impl Engine {
                 }
                 // Read keys in grouping order, before any operands.
                 keys.clear();
-                if let Some(e) = key_expr {
-                    for &c in &key_reads {
-                        scratch.ensure(node, i, c)?;
-                    }
-                    keys.push(e.eval(&scratch.vals, env, meter)?);
-                } else {
-                    for &c in &gset.key_cols {
+                for &c in &key_reads {
+                    scratch.ensure(node, i, c)?;
+                }
+                for &c in &gset.key_cols {
+                    if c < col_types.len() {
                         keys.push(node.col_at_resolved(i, c)?);
+                    } else {
+                        keys.push(plan.group_exprs[c - col_types.len()].eval(
+                            &scratch.vals,
+                            env,
+                            meter,
+                        )?);
                     }
                 }
                 charge_hash_keys(meter, &keys)?;

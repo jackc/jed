@@ -555,6 +555,20 @@ the matching interval by binary search, or the excluded interval for
 them as usual, even when the scan bound already restricts the key.
 Later key members need not be sorted across the leaf.
 
+**Go grouping by expressions.** For a supported pure expression tree,
+bind the referenced columns once. Use the shared WHERE selection, unpack
+numeric inputs in batches and evaluate only selected positions in scan
+order. Read inline text through the leaf's own dictionary or spans.
+For a lone expression with one dictionary input, reuse the result and
+replay its evaluation cost by code within that leaf.
+Computed keys use the same tuple lookup and reductions as stored keys,
+with float equality normalized separately from the retained value.
+Account for operators and text hash work on every survivor. Publish
+those charges with the batch. On a failed preflight, resume with the
+ordinary record reader at the first uncommitted row. Expressions with
+effects beyond these charges use the record reader directly. The whole
+attempt follows [cost.md](cost.md) §6.1.
+
 **Go grouping by multiple columns.** Bind the same fixed-width and
 inline text regions as for single keys. Unpack numeric columns in
 batches and build a lookup key only at selected positions. Distinguish

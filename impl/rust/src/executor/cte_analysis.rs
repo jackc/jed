@@ -1072,11 +1072,10 @@ pub(crate) fn type_from_resolved(rt: &ResolvedType) -> Result<Type> {
     })
 }
 
-/// Whether an expression key's result is of an integer layout class with an inline value (an
-/// integer, or a built-in of an integer class: date, time, timestamp, timestamptz), whose i64
-/// bucket the integer GROUP BY lane keys by.
-pub(crate) fn integer_lane_result(t: &ResolvedType) -> bool {
+/// Computed keys use the same equality carriers as stored keys (memory.md §5.4).
+pub(crate) fn group_lane_result(t: &ResolvedType) -> bool {
     match t {
+        ResolvedType::Float(_) | ResolvedType::Text => true,
         ResolvedType::Int(s) => s.class_integer(),
         ResolvedType::Host(h) => h.preloaded() && h.value_kind.is_some() && h.is_int(),
         _ => false,

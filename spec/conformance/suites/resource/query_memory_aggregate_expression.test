@@ -86,7 +86,7 @@ SELECT g, sum(id::f64) FROM lane_expr WHERE id::f64 NOT IN (SELECT 0::f32) GROUP
 9
 
 # Bare float columns take the same lane. Signed zeros share one entry and
-# all NaNs another. A computed float key still needs the eager input buffer.
+# all NaNs another. The computed key has the same two group rows.
 statement ok
 CREATE TABLE float_groups (id i32 PRIMARY KEY, x f32, y f64)
 
@@ -111,6 +111,13 @@ SELECT count(*) FROM float_groups GROUP BY y
 3
 3
 
-# max_query_memory_bytes: 192
+# max_query_memory_bytes: 191
 statement error 54P05
 SELECT count(*) FROM float_groups GROUP BY x + 0.0::f32
+
+# max_query_memory_bytes: 192
+query I rowsort
+SELECT count(*) FROM float_groups GROUP BY x + 0.0::f32
+----
+3
+3

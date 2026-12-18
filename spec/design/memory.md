@@ -343,12 +343,12 @@ contract, because it decides what a statement reserves:
 
 - *Shape.* One base table under a full or primary-key-bounded scan, with one
   grouping set and no `GROUPING()`. The set is `()` (whole-table),
-  one or more bare columns, or a single expression. A bare column qualifies
-  if it has an integer layout class (an integer, `date`, `time`, `timestamp` or `timestamptz`,
+  or one or more keys. Each key can be a bare column or a grouping
+  expression. Both qualify with an integer layout class (an integer,
+  `date`, `time`, `timestamp` or `timestamptz`,
   [layout-classes.md](layout-classes.md) §3), a float32 or float64 layout
-  with the scalar float carrier, or the scalar text carrier. A grouping
-  expression such as `GROUP BY amount / 1000` must resolve to an integer
-  layout class and be on the safe-to-discard allowlist ([cost.md](cost.md) §6.1).
+  with the scalar float carrier, or the scalar text carrier. Each expression
+  must also be on the safe-to-discard allowlist ([cost.md](cost.md) §6.1).
   The choice is made after the uncorrelated pass (cost.md "Subqueries"), so an uncorrelated subquery key such as
   `GROUP BY (SELECT 1)` is a constant integer key and takes the lane. Every aggregate is one of
   `count(*)`, `count`, `sum`, `avg`, `min`, `max` (`sum`/`avg` over an integer,
@@ -356,31 +356,33 @@ contract, because it decides what a statement reserves:
   host code (an aggregate operand is a host batching site, extensibility.md §4.2.1), with
   no `DISTINCT`, `FILTER`, or in-aggregate `ORDER BY`; no window or `DISTINCT`. A
   `HAVING` and an `ORDER BY` over the result are part of the shape in every form.
-- *Multiple columns.* Use the same lane for a tuple of qualifying bare
-  columns in grouping order. Compare each position by its own equality,
+- *Multiple columns.* Use the same lane for a tuple of qualifying
+  keys in grouping order. Compare each position by its own equality,
   including NULL equal to NULL. Keep the entire first surviving tuple
   for output and spill. Reserve one entry per distinct tuple, with one
   value slot per component and each component’s payload (§6.1). Charge
-  hash work for each survivor in key order. A tuple containing an
-  expression stays on the ordinary path.
-- *Float column key.* A float key has the same fixed size as an integer key
+  hash work for each survivor in key order.
+- *Float key.* A float key has the same fixed size as an integer key
   and needs no payload charge. This lets all cores apply the same reservation and
   hand-over schedule. Bucket by [float equality](float.md) §3,
   including one group for both zeros, one for all NaNs and a separate NULL group.
   Keep the first surviving key value itself through hand-over, including the sign
-  of a zero. Float expressions and host-wrapped floats keep their existing paths.
-- *Text column key.* A bare text column can use the same grouping lane
+  of a zero. Host-wrapped floats keep their existing paths.
+- *Text key.* A text value can use the same grouping lane
   because every supported collation uses [byte equality](collation.md)
   for grouping. A non-NULL key adds its UTF-8 byte length to the entry
   reservation and to the resident measure in §6.6.1. Account for that
   length once per group, including when a page dictionary represents
   repeated keys. Charge [hash work](cost.md) per surviving row, even for
   repeats and after hand-over. NULL and empty text are distinct keys with
-  zero payload. Text expressions and other variable-width carriers keep
-  their existing paths.
-- *Expression key.* Each surviving record evaluates the key expression after its
-  `WHERE` and before its aggregates' operands, and buckets by the result; every NULL
-  result is one group, as on the row path. The group holds the evaluated value.
+  zero payload. Other variable-width carriers keep their existing paths.
+- *Expression keys.* For each surviving record, evaluate the resolved
+  key expressions once in grouping order after `WHERE` and before
+  the aggregate operands. Place each result in its own key position,
+  interleaved with any bare columns. Use the same equality and charges
+  as for stored values. The lane is always an attempt (§5.4 below),
+  so errors follow the ordinary evaluation order even when a later
+  filter fails before an earlier row's key would have been evaluated.
 - *`HAVING`.* Evaluated as the row path's `HAVING` stage is: over each group row in
   creation order, once every group is finalized and before the `ORDER BY`. The
   unbounded form filters its admitted group rows, releasing each dropped one; the

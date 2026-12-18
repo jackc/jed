@@ -11,6 +11,7 @@ import (
 // A text length plus one distinguishes empty text from the zero NULL tag.
 type tupleGroups struct {
 	cols    []int
+	expr    *expressionKeys
 	parts   []tuplePart
 	index   map[string]int
 	scratch []byte
@@ -25,6 +26,9 @@ type tuplePart struct {
 func newTupleGroups(cols []int, types []colType) *tupleGroups {
 	t := &tupleGroups{cols: cols, parts: make([]tuplePart, len(cols)), index: make(map[string]int)}
 	for j, c := range cols {
+		if c >= len(types) {
+			continue
+		}
 		t.parts[j].text = leafTextKey(&types[c])
 		t.parts[j].floating = leafFloatType(&types[c])
 	}
@@ -33,38 +37,57 @@ func newTupleGroups(cols []int, types []colType) *tupleGroups {
 
 func (t *tupleGroups) slot(col int) int { return slices.Index(t.cols, col) }
 
+func (part *tuplePart) bind(l *paxLeaf, c int) bool {
+	r := &l.regions[c]
+	if part.text {
+		return inlineTextRegion(r, l.dw)
+	}
+	return r.canFoldInteger()
+}
+
 func (t *tupleGroups) bind(l *paxLeaf) bool {
 	for j, c := range t.cols {
-		r := &l.regions[c]
-		if t.parts[j].text {
-			if !inlineTextRegion(r, l.dw) {
-				return false
-			}
-		} else if !r.canFoldInteger() {
+		if c < len(l.regions) && !t.parts[j].bind(l, c) {
 			return false
 		}
 	}
-	return true
+	return t.expr == nil || t.expr.bind(l)
 }
 
 func (t *tupleGroups) word(x uint64) {
 	t.scratch = binary.LittleEndian.AppendUint64(append(t.scratch, 1), x)
 }
 
+// Computed positions have no physical width. Compare their full lane
+// words, normalizing both zero signs and every NaN just as for stored floats.
+func (t *tupleGroups) appendValue(k Value, width int) int64 {
+	switch k.kind {
+	case ValNull:
+		t.scratch = append(t.scratch, 0)
+	case ValText:
+		s := k.str()
+		t.scratch = binary.AppendUvarint(t.scratch, uint64(len(s))+1)
+		t.scratch = append(t.scratch, s...)
+		return int64(len(s))
+	default:
+		if width == 0 {
+			t.word(uint64(laneGroupKey(k)))
+		} else {
+			t.word(packedGroupWord(k, width))
+		}
+	}
+	return 0
+}
+
 // A record callback may have created groups on an earlier leaf.
 func (t *tupleGroups) seed(keys []Value, id int, regions []paxRegion) {
 	t.scratch = t.scratch[:0]
 	for j, k := range keys {
-		switch k.kind {
-		case ValNull:
-			t.scratch = append(t.scratch, 0)
-		case ValText:
-			s := k.str()
-			t.scratch = binary.AppendUvarint(t.scratch, uint64(len(s))+1)
-			t.scratch = append(t.scratch, s...)
-		default:
-			t.word(packedGroupWord(k, regions[t.cols[j]].width))
+		width := 0
+		if c := t.cols[j]; c < len(regions) {
+			width = regions[c].width
 		}
+		t.appendValue(k, width)
 	}
 	t.index[string(t.scratch)] = id
 }
@@ -103,6 +126,10 @@ func (t *tupleGroups) encode(l *paxLeaf, first, i int) int64 {
 	t.scratch = t.scratch[:0]
 	var size int64
 	for j, c := range t.cols {
+		if c >= len(l.regions) {
+			size += t.appendValue(t.expr.row[c], 0)
+			continue
+		}
 		part := &t.parts[j]
 		if part.text {
 			b := tupleText(&l.regions[c], first+i, l.dw)
@@ -122,42 +149,58 @@ func (t *tupleGroups) encode(l *paxLeaf, first, i int) int64 {
 	return size
 }
 
+func (part *tuplePart) value(l *paxLeaf, c, first, i int, types []colType) (Value, bool) {
+	r := &l.regions[c]
+	switch {
+	case l.isNull(c, first+i):
+		return NullValue(), true
+	case part.text:
+		return TextValue(string(tupleText(r, first+i, l.dw))), true
+	case part.floating:
+		return r.floatKey(first + i), true
+	default:
+		v, err := forValue(&types[c], r.width, part.words[i])
+		return v, err == nil
+	}
+}
+
 // Materialize only first occurrences, preserving the original IEEE slots.
 func (t *tupleGroups) representative(l *paxLeaf, first, i int, types []colType) ([]Value, bool) {
 	keys := make([]Value, len(t.cols))
 	for j, c := range t.cols {
-		r := &l.regions[c]
-		part := &t.parts[j]
-		switch {
-		case l.isNull(c, first+i):
-			keys[j] = NullValue()
-		case part.text:
-			keys[j] = TextValue(string(tupleText(r, first+i, l.dw)))
-		case part.floating:
-			keys[j] = r.floatKey(first + i)
-		default:
-			v, err := forValue(&types[c], r.width, part.words[i])
-			if err != nil {
-				return nil, false
-			}
-			keys[j] = v
+		if c >= len(types) {
+			keys[j] = t.expr.row[c]
+			continue
 		}
+		v, ok := t.parts[j].value(l, c, first, i, types)
+		if !ok {
+			return nil, false
+		}
+		keys[j] = v
 	}
 	return keys, true
 }
 
-func (p *groupFold) prepareTuple(l *paxLeaf, first, end int, groups []laneGroup, selected [4]uint64) bool {
+func (p *groupFold) prepareTuple(l *paxLeaf, first, end int, groups []laneGroup, selected [4]uint64, m *costMeter) bool {
 	t := p.tuple
 	if p.dense == nil {
 		p.startDense(groups, l.regions)
 	}
 	p.dense.selected = selected
 	for j, c := range t.cols {
-		t.parts[j].unpack(&l.regions[c], first, end)
+		if c < len(l.regions) {
+			t.parts[j].unpack(&l.regions[c], first, end)
+		}
+	}
+	if t.expr != nil && !t.expr.begin(l, first, end, m) {
+		return false
 	}
 	for j := 0; j < end-first; j += 64 {
 		for active := bits.Reverse64(selected[j/64]); active != 0; active &= active - 1 {
 			i := j + bits.TrailingZeros64(active)
+			if t.expr != nil && !t.expr.evaluate(l, first, i, p.types) {
+				return false
+			}
 			size := t.encode(l, first, i)
 			p.hashCharge += size * costs.HashKey
 			id, found := t.index[string(t.scratch)]
@@ -174,6 +217,9 @@ func (p *groupFold) prepareTuple(l *paxLeaf, first, end int, groups []laneGroup,
 			}
 			p.dense.ids[i] = id
 		}
+	}
+	if t.expr != nil {
+		p.charge += t.expr.probe.Accrued
 	}
 	return true
 }

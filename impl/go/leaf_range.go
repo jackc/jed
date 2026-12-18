@@ -37,6 +37,10 @@ type leafPlan struct {
 // Bind WHERE once. Only a single numeric comparison can fuse directly
 // into a value run. Every other test produces a shared selection.
 func compileRangeFold(plan *selectPlan, types []colType, unitCols []int, env *evalEnv) (leafPlan, bool) {
+	return compileGroupRangeFold(plan, types, unitCols, env, nil)
+}
+
+func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, env *evalEnv, expr *expressionKeys) (leafPlan, bool) {
 	filter, ok := compileLeafFilter(plan, types, env)
 	if !ok {
 		return leafPlan{}, false
@@ -44,7 +48,7 @@ func compileRangeFold(plan *selectPlan, types []colType, unitCols []int, env *ev
 	// Text keys validate their own spans before the first batch.
 	isTextKey := func(c int) bool { return slices.Contains(plan.groupKeys, c) && leafTextKey(&types[c]) }
 	for _, c := range unitCols {
-		if !filter.coversBytes(c) && !isTextKey(c) {
+		if !filter.coversBytes(c) && !isTextKey(c) && (expr == nil || !slices.Contains(expr.cols, c)) {
 			return leafPlan{}, false
 		}
 	}

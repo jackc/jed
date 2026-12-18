@@ -33493,7 +33493,7 @@ export class Engine {
   // vectorizedAggEligible reports whether plan is a shape execVectorizedAgg specializes: a single-base-
   // table SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window (a HAVING and an ORDER BY are
   // allowed), over a full or primary-key-bounded scan, that is EITHER whole-table (no GROUP BY) OR
-  // grouped by eligible bare columns or one integer expression (memory.md §5.4).
+  // grouped by eligible columns and expressions (memory.md §5.4).
   private vectorizedAggEligible(plan: SelectPlan): boolean {
     if (!plan.isAgg) return false;
     // One base table, no join.
@@ -33510,15 +33510,8 @@ export class Engine {
     // Full scan or a primary-key bound only — an index / GIN / GiST / point-set bound changes the scan
     // mechanics and residual filter (needsEagerScan), so it keeps the scalar path.
     if (needsEagerScan(plan.phys.relBounds[0])) return false;
-    // Exactly one grouping set (ROLLUP/CUBE/GROUPING SETS produce several — deferred), at most one
-    // materialized expression key (`GROUP BY a / 1000`), and no GROUPING() calls.
-    if (
-      plan.groupSets.length !== 1 ||
-      plan.groupExprs.length > 1 ||
-      plan.groupingSpecs.length !== 0
-    ) {
-      return false;
-    }
+    // One grouping set, in synthetic row order, with no GROUPING() calls.
+    if (plan.groupSets.length !== 1 || plan.groupingSpecs.length !== 0) return false;
     const gset = plan.groupSets[0]!;
     if (gset.keyCols.length !== plan.groupKeys.length || gset.slotSrc.length !== gset.keyCols.length)
       return false;
@@ -33528,9 +33521,13 @@ export class Engine {
         const col = gset.keyCols[i]!;
         if (plan.groupKeys[i] !== col || gset.slotSrc[i] !== i) return false;
         const ord = col - rel.offset;
-        if (plan.groupExprs.length === 1) {
-          if (gset.keyCols.length !== 1 || ord !== store.columnTypes().length) return false;
-          if (!integerLaneResult(plan.groupExprTypes[0]!) || !discardSafe(plan.groupExprs[0]!))
+        const j = ord - store.columnTypes().length;
+        if (j >= 0) {
+          if (
+            j >= plan.groupExprs.length ||
+            !groupLaneResult(plan.groupExprTypes[j]!) ||
+            !discardSafe(plan.groupExprs[j]!)
+          )
             return false;
         } else if (!store.columnIsGroupKey(ord)) {
           return false;
@@ -33629,7 +33626,8 @@ export class Engine {
           : yield* groupByLaneKeySteps(
               plan.aggSpecs,
               gset.keyCols,
-              plan.groupExprs.length === 1 ? plan.groupExprs[0]! : null,
+              plan.groupExprs,
+              mask.length,
               at,
               rowAt,
               survivors.length,
@@ -33716,21 +33714,19 @@ export class Engine {
         return null;
       }
     }
-    // An expression key (memory.md §5.4) is evaluated over the scratch row: the columns it reads,
-    // resolved once per record (shared with a filter or operand that read them).
-    const keyExpr = plan.groupExprs.length === 1 ? plan.groupExprs[0]! : null;
+    // Resolve shared expression inputs once per survivor. Computed keys
+    // occupy synthetic slots after the stored columns.
     const keyReads: number[] = [];
-    if (keyExpr !== null) {
+    if (plan.groupExprs.length !== 0) {
       const reads: boolean[] = new Array(mask.length).fill(false);
-      collectTouched(keyExpr, 0, reads);
+      for (const expr of plan.groupExprs) collectTouched(expr, 0, reads);
       for (let c = 0; c < reads.length; c++) {
         if (!reads[c]) continue;
         if (!need(c)) return null;
         keyReads.push(c);
       }
-    } else if (!gset.keyCols.every(need)) {
-      return null;
     }
+    if (gset.keyCols.some((c) => c < mask.length && !need(c))) return null;
 
     // Determine the scan bound exactly as materializeRel does: a PK-range bound, or the full scan. An
     // empty bound (a contradictory PK predicate) admits no rows — skip the scan entirely.
@@ -33749,7 +33745,7 @@ export class Engine {
     const keyCol = grouped ? gset.keyCols[0]! : 0;
     // A host key column of an integer class rides the lane as its lane value (host-types.md §3): a
     // key read as a number is re-wrapped as a value of the type.
-    const keyType = grouped && keyExpr === null ? store.columnTypes()[keyCol] : undefined;
+    const keyType = grouped ? store.columnTypes()[keyCol] : undefined;
     const readKeyValue =
       keyType?.kind === "scalar" && (isFloat(keyType.scalar) || isText(keyType.scalar));
     const keyHost = keyType !== undefined && keyType.kind === "scalar" ? keyType.host : undefined;
@@ -33967,19 +33963,23 @@ export class Engine {
             let kn = Number.NaN;
             let kv: Value | null = null;
             let tuple: Value[] | null = null;
-            if (gset.keyCols.length > 1) {
-              tuple = [];
-              for (const c of gset.keyCols) {
-                tuple.push(colAtNow(n, i, c) ?? (yield* readLeafColumnSteps(n, i, c)));
-              }
-              chargeHashKeys(meter, tuple);
-            } else if (keyExpr !== null) {
-              for (let x = 0; x < keyReads.length; x++) {
-                const c = keyReads[x]!;
+            if (plan.groupExprs.length !== 0 || gset.keyCols.length > 1) {
+              for (const c of keyReads) {
                 if (!scratch.ensureNow(n, i, c)) yield* scratch.ensureSteps(n, i, c);
               }
-              const r = evalExprMaybeSteps(keyExpr, scratch.vals, env, meter);
-              kv = isPendingEval(r) ? yield* r : r;
+              const keys: Value[] = [];
+              for (const c of gset.keyCols) {
+                if (c < mask.length) {
+                  keys.push(colAtNow(n, i, c) ?? (yield* readLeafColumnSteps(n, i, c)));
+                } else {
+                  const e = plan.groupExprs[c - mask.length]!;
+                  const r = evalExprMaybeSteps(e, scratch.vals, env, meter);
+                  keys.push(isPendingEval(r) ? yield* r : r);
+                }
+              }
+              chargeHashKeys(meter, keys);
+              if (keys.length === 1) kv = keys[0]!;
+              else tuple = keys;
             } else if (readKeyValue) {
               // Text can be deferred. The integer slot reader reserves NaN and infinity.
               kv = colAtNow(n, i, keyCol) ?? (yield* readLeafColumnSteps(n, i, keyCol));
@@ -51646,7 +51646,7 @@ export type SelectPlan = {
   // when every grouping key is a plain column (the common case, byte-identical to before).
   groupExprs: RExpr[];
   // groupExprTypes is each groupExprs key's resolved type, in the same order (the columnar aggregate
-  // lane takes an integer expression key — memory.md §5.4).
+  // lane checks each result layout — memory.md §5.4).
   groupExprTypes: ResolvedType[];
   // groupSets are the grouping sets to compute (spec/design/aggregates.md §12). A plain GROUP BY
   // (and the whole-table aggregate) is a single set; ROLLUP/CUBE/GROUPING SETS produce several.
@@ -59313,11 +59313,12 @@ export function resolveRangeCtor(
   };
 }
 
-// integerLaneResult reports whether an expression key's result is of an integer layout class with an
-// inline value (an integer, or a built-in of an integer class: date, time, timestamp, timestamptz),
-// whose bigint bucket the integer GROUP BY lane keys by.
-function integerLaneResult(t: ResolvedType): boolean {
+// Computed keys use the same equality carriers as stored keys (memory.md §5.4).
+function groupLaneResult(t: ResolvedType): boolean {
   switch (t.kind) {
+    case "float":
+    case "text":
+      return true;
     case "int":
       return classInteger(t.ty);
     case "host":

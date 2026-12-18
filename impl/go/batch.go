@@ -99,7 +99,7 @@ func extractIntColumn(rows []storedRow, idx int) colBatch {
 // vectorizedAggEligible reports whether plan is a shape execVectorizedAgg specializes: a
 // single-base-table SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window (a HAVING and an ORDER
 // BY are allowed), over a full or primary-key-bounded scan, that is EITHER whole-table (no GROUP BY)
-// OR grouped by eligible bare columns or one integer expression (memory.md §5.4).
+// OR grouped by eligible columns and expressions (memory.md §5.4).
 // This plan and column type check charges nothing.
 func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 	if !plan.isAgg {
@@ -118,9 +118,8 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 	if len(plan.phys.relBounds) > 0 && plan.phys.relBounds[0].needsEagerScan() {
 		return false
 	}
-	// Exactly one grouping set (ROLLUP/CUBE/GROUPING SETS produce several — deferred), at most one
-	// materialized expression key (`GROUP BY a / 1000`), and no GROUPING() calls.
-	if len(plan.groupSets) != 1 || len(plan.groupExprs) > 1 || len(plan.groupingSpecs) != 0 {
+	// One grouping set, in synthetic row order, with no GROUPING() calls.
+	if len(plan.groupSets) != 1 || len(plan.groupingSpecs) != 0 {
 		return false
 	}
 	gset := &plan.groupSets[0]
@@ -137,15 +136,14 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 				return false
 			}
 			ord := col - rel.offset
-			if len(plan.groupExprs) == 1 {
-				// Only a lone, discard-safe integer expression may use a synthetic slot.
-				if len(gset.keyCols) != 1 || ord != len(store.colTypes) || !integerLaneResult(plan.groupExprTypes[0]) || !discardSafe(plan.groupExprs[0]) {
+			if ord < 0 {
+				return false
+			}
+			if j := ord - len(store.colTypes); j >= 0 {
+				if j >= len(plan.groupExprs) || !groupLaneResult(plan.groupExprTypes[j]) || !discardSafe(plan.groupExprs[j]) {
 					return false
 				}
 				continue
-			}
-			if ord < 0 || ord >= len(store.colTypes) {
-				return false
 			}
 			ct := store.colTypes[ord]
 			if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !(ct.Scalar.classInteger() || leafFloatType(&ct) || leafTextKey(&ct)) {
@@ -444,27 +442,26 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			return nil, nil, false, nil
 		}
 	}
-	// An expression key (memory.md §5.4) is evaluated over the scratch row: the columns it reads,
-	// resolved once per record (shared with a filter or operand that read them).
-	var keyExpr *rExpr
+	// Resolve the union of expression inputs once per selected row.
+	// Computed keys occupy synthetic slots after the stored columns.
 	var keyCols []int
-	if len(plan.groupExprs) == 1 {
-		keyExpr = plan.groupExprs[0]
+	if len(plan.groupExprs) > 0 {
 		reads := make([]bool, len(mask))
-		collectTouched(keyExpr, 0, reads)
-		for c := range reads {
-			if reads[c] && !need(c) {
-				return nil, nil, false, nil
-			}
-			if reads[c] {
+		for _, e := range plan.groupExprs {
+			collectTouched(e, 0, reads)
+		}
+		for c, read := range reads {
+			if read {
+				if !need(c) {
+					return nil, nil, false, nil
+				}
 				keyCols = append(keyCols, c)
 			}
 		}
-	} else {
-		for _, col := range gset.keyCols {
-			if !need(col) {
-				return nil, nil, false, nil
-			}
+	}
+	for _, col := range gset.keyCols {
+		if col < len(mask) && !need(col) {
+			return nil, nil, false, nil
 		}
 	}
 
@@ -655,15 +652,20 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			return gi
 		}
 		var leaf leafFold
-		packed := keyExpr == nil
+		packed := true
 		for _, col := range gset.keyCols {
-			if !packed || !leafGroupKey(&store.colTypes[col]) {
+			if col < len(store.colTypes) && !leafGroupKey(&store.colTypes[col]) {
 				packed = false
 				break
 			}
 		}
+		var expr *expressionKeys
+		if packed && len(plan.groupExprs) > 0 {
+			expr = bindExpressionKeys(plan.groupExprs, keyCols, store.colTypes, env)
+			packed = expr != nil
+		}
 		if packed {
-			fold, ok := compileRangeFold(plan, store.colTypes, unitCols, env)
+			fold, ok := compileGroupRangeFold(plan, store.colTypes, unitCols, env, expr)
 			// Decimal additions have their own Step and variable-size group
 			// reservations. Preserve their exact order whenever observable.
 			if fold.decimalSums != 0 && (!meter.canBatchCosts() || meter.cancel != nil || bounded && charge.active()) {
@@ -671,8 +673,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			if ok && grouped {
 				groupedFold = &groupFold{decimalSums: fold.decimalSums, leafFilter: fold.leafFilter, key: keyIdx, types: store.colTypes, specs: plan.aggSpecs}
-				if len(keys) > 1 {
+				if len(keys) > 1 || expr != nil {
 					groupedFold.tuple = newTupleGroups(gset.keyCols, store.colTypes)
+					groupedFold.tuple.expr = expr
 				} else if leafTextKey(&store.colTypes[keyIdx]) {
 					groupedFold.text = &textGroups{}
 				}
@@ -719,7 +722,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 								for j := range p.added {
 									g := laneGroup{key: p.dense.pending[j]}
 									if p.tuple != nil {
-										g.tuple = p.tuple.pending[j]
+										if len(keys) == 1 {
+											g.key = p.tuple.pending[j][0]
+										} else {
+											g.tuple = p.tuple.pending[j]
+										}
 									}
 									if p.decimalSums != 0 || p.dense.liveAccs {
 										addGroup(g)
@@ -894,24 +901,20 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				return nil
 			}
 			// Resolve each component in grouping order, before any operands.
-			if keyExpr != nil {
-				for _, c := range keyCols {
-					if err := scratch.ensure(n, i, c); err != nil {
-						return err
-					}
-				}
-				v, err := keyExpr.eval(scratch.vals, env, meter)
-				if err != nil {
+			for _, c := range keyCols {
+				if err := scratch.ensure(n, i, c); err != nil {
 					return err
 				}
-				keys[0] = v
-			} else {
-				for j, c := range gset.keyCols {
-					v, err := n.colAtResolved(i, c)
-					if err != nil {
-						return err
-					}
-					keys[j] = v
+			}
+			for j, c := range gset.keyCols {
+				var err error
+				if c < len(mask) {
+					keys[j], err = n.colAtResolved(i, c)
+				} else {
+					keys[j], err = plan.groupExprs[c-len(mask)].eval(scratch.vals, env, meter)
+				}
+				if err != nil {
+					return err
 				}
 			}
 			if err := chargeHashKeys(meter, keys); err != nil {
@@ -1403,15 +1406,15 @@ func (db *engine) groupByLaneKey(plan *selectPlan, gset *groupSetPlan, survivors
 				return nil, err
 			}
 		}
-		if len(plan.groupExprs) == 1 {
-			v, err := plan.groupExprs[0].eval(r, env, meter)
-			if err != nil {
-				return nil, err
-			}
-			keys[0] = v
-		} else {
-			for j, c := range gset.keyCols {
+		for j, c := range gset.keyCols {
+			if c < len(r) {
 				keys[j] = r[c]
+			} else {
+				v, err := plan.groupExprs[c-len(r)].eval(r, env, meter)
+				if err != nil {
+					return nil, err
+				}
+				keys[j] = v
 			}
 		}
 		if err := chargeHashKeys(meter, keys); err != nil {
@@ -1972,11 +1975,11 @@ func (db *engine) laneGroupFinish(spill *laneGroupSpill, specs []aggSpec, own *b
 	return output, nil
 }
 
-// integerLaneResult reports whether an expression key's result is of an integer layout class with an
-// inline value (an integer, or a built-in of an integer class: date, time, timestamp, timestamptz),
-// whose int64 bucket the integer GROUP BY lane keys by.
-func integerLaneResult(t resolvedType) bool {
+// Computed keys use the same equality carriers as stored keys (memory.md §5.4).
+func groupLaneResult(t resolvedType) bool {
 	switch t.kind {
+	case rtFloat32, rtFloat64, rtText:
+		return true
 	case rtInt:
 		return t.intTy.classInteger()
 	case rtHost:

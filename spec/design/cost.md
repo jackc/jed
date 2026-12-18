@@ -2421,14 +2421,14 @@ operand's. Running it as an attempt makes that unobservable: any error discards 
 path reports its own. With no ceiling the acceptance guard always passes, so a statement that
 completes still runs once.
 
-**Expression keys: always an attempt, for the same reason.** A grouping expression
-(`GROUP BY amount / 1000`) takes the lane only when it is an integer on the allowlist
-([memory.md](memory.md) §5.4). The row path evaluates it for every survivor once the `WHERE` has
-passed over every row (the eager lane before bucketing, the bounded-spill lane in a decoration pass
-over the `WHERE` spool); the lane evaluates each survivor's key as it filters. A key that traps
-(`GROUP BY 1000000 * a` overflowing) beside a later filter error would therefore change the first
-error, so the run is an attempt even with no ceiling. Both paths evaluate the key once per survivor,
-so a completed run charges the row path's `operator_eval`s.
+**Expression keys always require an attempt.** Each grouping expression
+in a tuple must have an eligible result layout and be safe to discard
+([memory.md](memory.md) §5.4). The row path evaluates keys after all
+rows pass through `WHERE`. The aggregate lane may evaluate keys as it
+filters. An overflow in `GROUP BY 1000000 * a` could therefore surface
+before a later filter error. Treat the run as an attempt even with no
+ceiling. A completed run charges each reached expression once per
+survivor, including when a dictionary lets it reuse a computed value.
 
 **`HAVING` needs no attempt of its own.** Both paths evaluate it after every group is finalized, over
 the group rows in creation order (memory.md §5.4), and the lane has charged its whole blocking total by

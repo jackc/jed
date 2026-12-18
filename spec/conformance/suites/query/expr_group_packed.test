@@ -1,0 +1,354 @@
+# Stored columns and computed keys share a group ordinal. Exercise both
+# expression slots in reverse output order and retain the first signed zero.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.having, query.comparison_order, query.logical_connectives, query.is_null, query.set_returning, types.i32, types.i64, types.text, types.f32, types.f64, cast.operator, cast.string_literal, expr.arithmetic, expr.case, expr.coalesce, func.casing, expr.text_concat, null.three_valued, resource.cost_metering, resource.key_metering
+
+statement ok
+CREATE TABLE e (id i32 PRIMARY KEY, n i32, s text, x f32, y f64, v i32)
+
+statement ok
+INSERT INTO e VALUES (1,-5,'Ab','-0',0,10),(2,-4,'ab',0,'-0',NULL),(3,0,'AB',0,NULL,7),(4,3,'東京','NaN','NaN',8),(5,2,'東京','NaN',0,6),(6,2,NULL,NULL,1,4),(7,NULL,'',NULL,1,5),(8,0,NULL,'Infinity','-Infinity',-1)
+
+# One page, eight reads, eight expressions, eight increments, four output
+# rows and eighteen bytes of text hash work, including repeated keys.
+# cost: 47
+query I rowsort
+SELECT count(*) FROM e GROUP BY lower(s)
+----
+1
+2
+2
+3
+
+query IIIII nosort
+SELECT n/2,count(*),sum(v),min(v),max(v) FROM e GROUP BY n/2 ORDER BY n/2
+----
+-2
+2
+10
+10
+10
+0
+2
+6
+-1
+7
+1
+3
+18
+4
+8
+NULL
+1
+5
+5
+5
+
+query RRIII nosort
+SELECT x*1::f32,y+0::f64,count(*),sum(v),max(id) FROM e GROUP BY y+0::f64,x*1::f32 ORDER BY x*1::f32,y+0::f64
+----
+-0
+0
+2
+10
+2
+0
+NULL
+1
+7
+3
+Infinity
+-Infinity
+1
+-1
+8
+NaN
+0
+1
+6
+5
+NaN
+NaN
+1
+8
+4
+NULL
+1
+2
+9
+7
+
+query TITIII nosort
+SELECT '['||lower(s)||']',n%2,'['||s||']',count(s),count(v),sum(v) FROM e GROUP BY n%2,s,lower(s) ORDER BY n%2,s,lower(s)
+----
+[ab]
+-1
+[Ab]
+1
+1
+10
+[ab]
+0
+[AB]
+1
+1
+7
+[ab]
+0
+[ab]
+1
+0
+NULL
+[東京]
+0
+[東京]
+1
+1
+6
+NULL
+0
+NULL
+0
+2
+3
+[東京]
+1
+[東京]
+1
+1
+8
+[]
+NULL
+[]
+1
+1
+5
+
+# A rejected row never evaluates the division.
+query III nosort
+SELECT 10/n,count(*),sum(v) FROM e WHERE n <> 0 GROUP BY 10/n ORDER BY 10/n
+----
+-2
+2
+10
+3
+1
+8
+5
+2
+10
+
+query III nosort
+SELECT CASE WHEN n=0 THEN 0 ELSE 10/n END,count(*),sum(v) FROM e GROUP BY CASE WHEN n=0 THEN 0 ELSE 10/n END ORDER BY 1
+----
+-2
+2
+10
+0
+2
+6
+3
+1
+8
+5
+2
+10
+NULL
+1
+5
+
+query TII nosort
+SELECT coalesce(lower(s),'missing'),count(*),sum(v) FROM e GROUP BY coalesce(lower(s),'missing') HAVING count(*)>1 ORDER BY 1
+----
+ab
+3
+17
+missing
+2
+3
+東京
+2
+14
+
+statement error 22012
+SELECT count(*) FROM e GROUP BY n,10/n
+
+statement error 22003
+SELECT count(*) FROM e GROUP BY n+2147483647
+
+statement ok
+CREATE TABLE batches (id i32 PRIMARY KEY, n i32, s text, v i32, b i64)
+
+statement ok
+INSERT INTO batches SELECT g, g%41-20, CASE WHEN g%13=0 THEN NULL WHEN g<=1200 THEN 'North' ELSE 'NORTH' END, g%97-48, (g%3)::i64*10000000000 FROM generate_series(1,2400) AS g
+
+query TITIIIII nosort
+SELECT lower(s),n%2,s,count(*),count(s),sum(v),min(v),max(v) FROM batches WHERE id>127 AND id<2217 AND (n>0 OR v<0) GROUP BY n%2,s,lower(s) ORDER BY 1,2,3
+----
+north
+-1
+NORTH
+112
+112
+-2712
+-48
+-1
+north
+-1
+North
+121
+121
+-2915
+-48
+-1
+north
+0
+NORTH
+353
+353
+-2699
+-48
+48
+north
+0
+North
+375
+375
+-3357
+-48
+48
+north
+1
+NORTH
+231
+231
+362
+-48
+48
+north
+1
+North
+240
+240
+88
+-48
+48
+NULL
+-1
+NULL
+20
+0
+-520
+-46
+-6
+NULL
+0
+NULL
+60
+0
+-362
+-44
+45
+NULL
+1
+NULL
+39
+0
+-136
+-48
+40
+
+query IIII nosort
+SELECT b/10000000000,n/10,count(*),sum(v) FROM batches GROUP BY b/10000000000,n/10 ORDER BY 1,2
+----
+0
+-2
+19
+-46
+0
+-1
+197
+-126
+0
+0
+371
+-12
+0
+1
+194
+-97
+0
+2
+19
+29
+1
+-2
+19
+48
+1
+-1
+197
+-76
+1
+0
+371
+-114
+1
+1
+193
+-185
+1
+2
+20
+27
+2
+-2
+20
+47
+2
+-1
+196
+-132
+2
+0
+372
+59
+2
+1
+193
+-185
+2
+2
+19
+-65
+
+statement ok
+INSERT INTO batches VALUES (2401,1,repeat('Z',20000),7,3),(2402,1,repeat('z',20000),8,5),(2403,1,'NORTH',9,7)
+
+query III nosort
+SELECT min(id),count(*),sum(v) FROM batches GROUP BY lower(s),n%2 ORDER BY min(id)
+----
+1
+543
+-113
+2
+1138
+-598
+13
+47
+-88
+21
+536
+-106
+26
+91
+212
+39
+46
+-126
+2401
+2
+15
+
+query I nosort
+SELECT count(*) FROM batches WHERE id<0 GROUP BY 1/n
+----

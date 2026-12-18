@@ -140,15 +140,17 @@ impl LaneGroupIndex {
 /// Fold survivors in first-appearance order with positional NULL equality.
 /// Charge each survivor and aggregate once, as in the scalar loop.
 pub(crate) fn group_by_lane_key(
-    specs: &[AggSpec],
-    key_cols: &[usize],
-    key_expr: Option<&RExpr>,
+    plan: &SelectPlan,
     src: &LaneSrc,
     nsurv: usize,
     zone: &crate::timezone::ZoneRef,
     env: &EvalEnv,
     meter: &mut Meter,
 ) -> Result<Vec<Vec<Value>>> {
+    let specs = &plan.agg_specs;
+    let key_cols = &plan.group_keys;
+    let width = plan.rel_masks[0].len();
+    let mut tuple = Row::with_capacity(key_cols.len());
     let mut groups: Vec<(Row, Vec<Acc>)> = Vec::new();
     let mut index = LaneGroupIndex::default();
     // The group table's entries (memory.md §6.2): all groups are finalized before any group row is
@@ -161,21 +163,18 @@ pub(crate) fn group_by_lane_key(
             meter.checkpoint()?;
         }
         // An expression key is evaluated over the survivor's row before its operands (memory.md §5.4).
-        let evaluated;
-        let tuple;
-        let keys = match key_expr {
-            Some(e) => {
-                evaluated = e.eval(src.row(j), env, meter)?;
-                std::slice::from_ref(&evaluated)
+        let keys = if key_cols.len() == 1 && key_cols[0] < width {
+            std::slice::from_ref(src.at(j, key_cols[0]))
+        } else {
+            tuple.clear();
+            for &c in key_cols {
+                if c < width {
+                    tuple.push(src.at(j, c).clone());
+                } else {
+                    tuple.push(plan.group_exprs[c - width].eval(src.row(j), env, meter)?);
+                }
             }
-            None if key_cols.len() == 1 => std::slice::from_ref(src.at(j, key_cols[0])),
-            None => {
-                tuple = key_cols
-                    .iter()
-                    .map(|&c| src.at(j, c).clone())
-                    .collect::<Row>();
-                tuple.as_slice()
-            }
+            tuple.as_slice()
         };
         charge_hash_keys(meter, keys)?;
         let gi = match index.get(keys, &groups) {
