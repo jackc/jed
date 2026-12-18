@@ -22,8 +22,9 @@ type operandBatch struct {
 }
 
 type typedOperand struct {
-	expr *typedExpr
-	out  *batchColumn
+	copies int64
+	expr   *typedExpr
+	out    *batchColumn
 }
 
 func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandBatch, []aggSpec, []colType) {
@@ -42,6 +43,9 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 			return nil, nil, nil
 		}
 		ty := *s.operandScalar
+		if !ty.IsInteger() && !ty.IsFloat() {
+			return nil, nil, nil
+		}
 		// Limit comparisons on wide projections. Missing a match only
 		// computes a second column, with the same evaluation charges.
 		start := max(0, len(exprs)-16)
@@ -90,16 +94,22 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 				continue
 			}
 		}
-		if ty == e.result && (e.kind == reArith || e.kind == reNeg) && e.kreg == nil {
+		if ty == e.result && (e.kind == reArith || e.kind == reNeg || e.kind == reCase || e.kind == reCoalesce || e.kind == reNullIf || e.kind == reCast) && e.kreg == nil {
 			if b.formulas == nil {
 				b.formulas = &typedExpressions{}
 			}
 			// Commit the slot bindings only for a completely native tree.
 			probe := *b.formulas
 			out := &b.batch.columns[j]
-			if root := probe.arithmetic(&typedExpr{}, e, types, env, out.class); root != nil {
+			var root *typedExpr
+			if e.kind == reArith || e.kind == reNeg {
+				root = probe.arithmetic(&typedExpr{}, e, types, env, out.class)
+			} else {
+				root = probe.bindBranch(e, types, env)
+			}
+			if root != nil {
 				*b.formulas = probe
-				b.roots = append(b.roots, typedOperand{root, out})
+				b.roots = append(b.roots, typedOperand{copies[j], root, out})
 				b.charge += copies[j] * root.cost
 				continue
 			}
@@ -174,9 +184,14 @@ func (b *operandBatch) prepare(l *paxLeaf, first, end int, selected [4]uint64, k
 	if len(b.roots) > 0 {
 		b.formulas.load(l, first, batch.rows)
 		for _, root := range b.roots {
+			b.formulas.batch.extra = 0
 			if root.expr.evalInto(&b.formulas.batch, &batch.selected, root.out) == nil {
 				return 0, false
 			}
+			charge += root.copies * b.formulas.batch.extra
+		}
+		if m.pendingTrips(charge) {
+			return 0, false
 		}
 	}
 	if len(b.slots) == 0 {

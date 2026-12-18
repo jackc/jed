@@ -1,0 +1,162 @@
+# Go typed execution — evaluation and implementation plan
+
+This is an internal execution plan under [layout classes §7](layout-classes.md#7-column-kernels-and-simd).
+It changes no SQL behavior, physical plan, cost, memory threshold, format or public API.
+The common [cost](cost.md), [memory](memory.md) and [streaming](streaming.md)
+contracts apply even when another core uses rows.
+
+## What held up
+
+At the first review (integer hash grouping, 1369fd11c) the hypothesis was
+that avoiding row decoding would help even without a vector instruction.
+At the second (float arithmetic, aaa0ec49f) the question was whether typed
+execution could cross operators without a VM. Measurements through text
+extrema (f2693bd50) support both. Development builds on one Linux amd64
+machine, Go 1.28rc1, CPU 0, median milliseconds over three alternating runs
+of the same scratch queries, matching checksums. The last column uses Go's
+software SIMD emulation. The original scalar implementation was a separate experiment.
+
+| Workload | First | Second | Third | Third emulated |
+|---|---:|---:|---:|---:|
+| Numeric chain | 31.50 | 32.28 | 1.30 | 4.58 |
+| Grouped chain | 30.77 | 31.42 | 2.12 | 2.02 |
+| Materialized chain | 31.36 | 30.56 | 13.11 | 12.96 |
+| Text extrema chain | 73.97 | 74.04 | 7.40 | 6.64 |
+| Shared CTE | 41.27 | 40.67 | 2.85 | 4.16 |
+| Product sum | 3.51 | 0.118 | 0.110 | 3.98 |
+| Conditional sum | 5.46 | 4.29 | 4.13 | 6.80 |
+
+Hardware matters most for dense arithmetic. Shared selection, native
+intermediates and eliminating materialization also help grouping and text.
+The benchmark executable's text section grew from 10,864,145 through
+10,993,233 to 11,103,153 bytes. That 2.2% increase alone cannot establish
+instruction-cache pressure. Over six build-order permutations the tiny
+point hit took 1337 / 1448 / 1504 ns and sparse probes took 1458 / 1569 /
+1619 ns. Mixed prefix took 20.15 / 0.686 / 0.734 ms. Treat these as
+regressions to investigate. Code generation capacity does not remove the
+cost of testing the cross product of paths.
+
+## Work sequence and acceptance criteria
+
+1. Measure point hits, misses and prefix filters. Remove avoidable setup and
+   check allocations. Keep lazy snapshots, cancellation and exact charges.
+2. Keep a repeatable Go control suite alongside the benchmark corpus, covering
+   small and range reads, writes, ordinary scans, joins and typed workloads.
+   Compare checksums, time, allocations and executable size on the same build
+   settings. Investigate reproducible slowdowns across several paired runs.
+3. Record internal path use, materialization, declines and ordered replay
+   per session. Test actual path selection independently of output equality.
+4. Share column admission, NULL handling and movement for borrowed page views,
+   owned blocks and indirect row positions. A retained payload owns its bytes.
+   Keep selection and ordering private to each reader.
+5. Consolidate layout and operation checks for scans, expressions, groups
+   and aggregate inputs. Preserve type identity, host and collation guards.
+6. Evaluate searched CASE, COALESCE, NULLIF and common numeric casts over
+   native slots. Restrict each branch to reached rows. Charge only reached
+   work and replay traps in order before committing a batch.
+7. Carry owned batches through materialized CTEs including text, grouping
+   and sorting. Gather by position for reordering. Preserve stable ties,
+   NULL placement, windows and individual admission at memory boundaries.
+8. Use typed keys and matching build positions for hash joins. Preserve NULL
+   rejection, canonical bytes, collision checks, duplicate order, ON rechecks,
+   and the existing bounded spill path. Verify against an independent join.
+
+Keep ordinary evaluation for unsupported expressions and execution shapes.
+Prefer one shared implementation to combinations of specialized loops.
+Test optimized vs ordinary execution with NoREC, SQL oracle checks, exact
+meter and memory tests, and SIMD emulation. Defer a VM, additional layout
+families and window specialization until new measurements justify them.
+
+## Implementation
+
+All eight steps are implemented in the Go core. The original hypothesis
+about point lookups was too broad. A whole-key gather can avoid binding
+a bitmap, building a scratch row and decoding columns twice. A miss can
+skip filter setup entirely. This gives a measurable allocation saving.
+These measurements leave the effect on instruction-cache misses unresolved.
+
+The common layer handles layout admission, reduction eligibility, selection,
+branch charging, slot copies and indirect reads. Numeric conditional
+expressions share it with filters and aggregates. Materialized readers can
+keep text and numeric blocks, sort positions and feed the same grouping
+table as inline pipelines. A producer that still emits rows can fill owned
+blocks once for its readers. The bounded executor can keep two eligible
+base tables in blocks for resident inner and left hash joins. It rechecks
+ON in build order and can hand matches to an aggregate in blocks.
+
+The boundaries are deliberate. Batches contain up to 256 positions.
+The new ordered reader handles direct uncollated keys. Native grouping of
+owned results handles a single ordinary grouping set with column keys.
+Spills, unsupported shapes and active limits that require individual
+admission retain their existing execution paths. Group and join probes
+can retreat to those paths before publishing results. The shared
+[layout rules](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
+describe accounting, ownership and replay.
+
+SQL-visible checks live in [typed_operators.test](../conformance/suites/subquery/typed_operators.test)
+and the NoREC generator. Go tests compare path counters, cursor progress,
+results, errors and lifetime costs with ordinary execution, including
+a 300-match probe that crosses a batch boundary and a failing post-join
+filter. The independent join control hides an equality key from the
+planner to force a nested loop.
+
+
+## Before and after
+
+The control suite compares f2693bd50 with this implementation, each
+built once with the same updated harness, Go 1.28rc1 and CGO disabled.
+Each entry is the median of four runs on CPU 0 of the same Linux amd64
+machine. Execution order alternated between pairs. All 17 checksums
+matched in each [benchmark diff](benchmarks.md#go-execution-controls).
+Times and allocations are per operation. Process-wide allocation counts
+include the harness.
+
+| Control | Before (µs) | After (µs) | Time change | Allocations before | Allocations after |
+|---|---:|---:|---:|---:|---:|
+| `point_lookup_pk_miss` | 1.62 | 1.30 | -19.6% | 35.5 | 24.4 |
+| `hash_join_equijoin` | 1,454.89 | 408.69 | -71.9% | 24,956.0 | 5,050.0 |
+| `full_scan_prefix_mixed` | 745.15 | 672.67 | -9.7% | 89.0 | 89.0 |
+| `full_scan_chainpipe_group` | 2,038.36 | 2,156.12 | +5.8% | 1,624.0 | 1,624.0 |
+| `full_scan_chainpipe_materialized` | 12,961.86 | 7,774.99 | -40.0% | 91,291.0 | 40,246.5 |
+| `full_scan_textmm_chain` | 6,707.73 | 6,172.19 | -8.0% | 1,799.0 | 1,786.1 |
+| `full_scan_relation_shared` | 2,873.71 | 2,974.33 | +3.5% | 1,272.2 | 1,268.1 |
+| `full_scan_operand_product` | 112.04 | 104.27 | -6.9% | 43.0 | 43.0 |
+| `full_scan_operand_case` | 4,062.43 | 1,278.16 | -68.5% | 56.0 | 71.0 |
+| `decimal_sum_scan` | 7,219.63 | 6,876.64 | -4.8% | 200,031.0 | 200,031.0 |
+| `pk_point_tiny` | 1.56 | 1.20 | -23.2% | 35.0 | 24.0 |
+| `bool_filter_scan` | 2,886.15 | 2,866.63 | -0.7% | 36.0 | 36.0 |
+| `control_pk_range` | 76.20 | 31.30 | -58.9% | 87.9 | 69.9 |
+| `control_update` | 62.61 | 60.73 | -3.0% | 157.0 | 157.0 |
+| `control_conditional` | 14,474.53 | 2,770.79 | -80.9% | 13,238.3 | 259.0 |
+| `control_owned_group` | 30,734.75 | 6,213.78 | -79.8% | 400,921.0 | 101,977.1 |
+| `control_owned_sort` | 22,895.55 | 7,596.30 | -66.8% | 282,361.8 | 92,922.3 |
+
+The benchmark executable grew from 27,188,499 to 27,303,121 bytes (+0.42%).
+Its `.text` section grew from 11,107,473 to 11,155,921 bytes (+0.44%).
+The earlier historical builds used the older harness. Only compare sizes
+within a series.
+
+The first paired run exposed two issues that the point benchmark missed.
+A CPU profile of the 16-row range showed substantial time decoding keys
+and evaluating a parameter expression for each candidate. Binding the
+integer bound once per execution lets the existing sorted-key comparison
+handle it. The chained text workload improved after using the native NULL
+bitmap for text and indexing the first 256 group ordinals directly during
+text reductions. Larger ordinals still use a batch-local map.
+
+Two smaller regressions persisted. Four more alternating pairs with 20
+warmups and 400 iterations each measured the numeric grouped pipeline at
+2.127 → 2.202 ms (+3.5%) and the shared numeric CTE at 2.799 → 2.869 ms
+(+2.5%). All eight checksum comparisons matched. Group allocations stayed
+flat. The shared CTE used four fewer allocations but about 17 KiB more
+per query. The conditional sum also used 15 more allocations despite its
+lower time. Keep these controls in future comparisons. The measurements
+do not isolate a cause for the two remaining slowdowns.
+
+The Go unit suite includes the affected tests under SIMD emulation.
+All three cores passed 1,089 in-memory and 954 disk conformance suites
+each, with 3 and 138 skips respectively. The new SQL suite also matched
+PostgreSQL. The focused NoREC run covered 565 relations across five
+seeds and eight scenarios, with 40 files passing on each core. The
+38 subquery suites agreed across cores on query-memory peaks in both
+storage modes.

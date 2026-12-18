@@ -8829,3 +8829,95 @@ setup_sql = [
   "INSERT INTO float_mixed_ix SELECT g, CAST(g % 100000 AS double precision) FROM generate_series(1, 100000) AS g",
   "CREATE INDEX float_mixed_ix_f ON float_mixed_ix (f)"
 ]
+
+[[bench]]
+name = "control_pk_range"
+description = "Prepared contiguous primary key range with 16 results"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT v FROM control_range WHERE id BETWEEN $1 AND $1 + 15 ORDER BY id"
+warmup = 1000
+iterations = 15000
+seed = 6031
+expect_rows_per_iter = 16
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS control_range",
+  "CREATE TABLE control_range (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO control_range SELECT g, g * 3 FROM generate_series(1, 10000) AS g"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 9985
+
+[[bench]]
+name = "control_update"
+description = "Update a single key and roll the transaction back"
+dataset = "scratch"
+kind = "write_rollback"
+sql = "UPDATE control_write SET v = v + 1 WHERE id = $1"
+warmup = 100
+iterations = 1500
+batch = 1
+seed = 6032
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS control_write",
+  "CREATE TABLE control_write (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO control_write SELECT g, g * 3 FROM generate_series(1, 10000) AS g"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 10000
+
+[[bench]]
+name = "control_conditional"
+description = "Conditional arithmetic across a derived table and reduction"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(w),max(w) FROM (SELECT CASE WHEN q=0 THEN 0 ELSE coalesce(p/nullif(q,0),1) END AS w FROM control_expr WHERE p::bigint > -3000) d"
+warmup = 3
+iterations = 11
+seed = 6033
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS control_expr",
+  "CREATE TABLE control_expr (id integer PRIMARY KEY, p integer, q integer)",
+  "INSERT INTO control_expr SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, CASE WHEN g%11=0 THEN NULL ELSE g%41-20 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_owned_group"
+description = "Group an owned text and integer relation and reread the grouped output"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT tag,v+1 AS x FROM control_owned), d AS MATERIALIZED (SELECT tag,sum(x) AS s FROM c GROUP BY tag ORDER BY tag) SELECT min(tag),max(s) FROM d"
+warmup = 3
+iterations = 11
+seed = 6034
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS control_owned",
+  "CREATE TABLE control_owned (id integer PRIMARY KEY, tag text, v integer)",
+  "INSERT INTO control_owned SELECT g, 'tag' || (g%32)::text, g%53 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_owned_sort"
+description = "Sort a shared relation by nullable text and id before a windowed projection"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,tag,v+1 AS x FROM control_owned) SELECT tag,x FROM c WHERE x>10 ORDER BY tag,id LIMIT 50 OFFSET 100"
+warmup = 3
+iterations = 11
+seed = 6035
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS control_owned",
+  "CREATE TABLE control_owned (id integer PRIMARY KEY, tag text, v integer)",
+  "INSERT INTO control_owned SELECT g, CASE WHEN g%11=0 THEN NULL ELSE 'tag' || (g%32)::text END, g%53 FROM generate_series(1, 100000) AS g"
+]

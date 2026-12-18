@@ -1,0 +1,39 @@
+# Reached expression branches, independent CTE readers, ordered projection and grouped output.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_keys, query.limit, query.offset, query.derived_table, query.subquery_scalar, query.cte, query.table_alias, query.aggregates, query.group_by, expr.arithmetic, expr.case, expr.coalesce, expr.nullif, cast.explicit, types.i16, types.i32, types.i64, types.text, null.three_valued, error.overflow_trap, error.division_by_zero
+
+statement ok
+CREATE TABLE typed_r (id i32 PRIMARY KEY, tag text, v i32, q i32)
+
+statement ok
+INSERT INTO typed_r VALUES (1,'b',10,0),(2,NULL,4,2),(3,'東京',NULL,2),(4,'b',9,3),(5,'a',70000,NULL),(6,'東京',-7,2)
+
+query II nosort
+SELECT sum(w),max(w) FROM (SELECT CASE WHEN q=0 THEN 0 ELSE coalesce(v/nullif(q,0),1) END AS w FROM typed_r WHERE v::i64 > -100) d
+----
+3
+3
+
+query TI nosort
+WITH c AS MATERIALIZED (SELECT id,tag,v FROM typed_r) SELECT tag,coalesce(v,0)::i64 FROM c ORDER BY tag,id LIMIT 4 OFFSET 1
+----
+b
+10
+b
+9
+東京
+0
+東京
+-7
+
+query TIT nosort
+WITH c AS MATERIALIZED (SELECT tag,v FROM typed_r), d AS MATERIALIZED (SELECT tag,sum(v) AS z FROM c GROUP BY tag ORDER BY tag) SELECT min(tag),max(z),(SELECT max(tag) FROM c WHERE v>0) FROM d
+----
+a
+70000
+b
+
+statement error 22012
+SELECT nullif(v,10/q) FROM typed_r ORDER BY id
+
+statement error 22003
+SELECT v::i16 FROM typed_r WHERE id=5

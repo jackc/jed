@@ -107,10 +107,11 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 		}
 		if input != nil {
 			out := own.spool()
-			m.releaseQuery(int64(input.count) * input.source.rowBytes())
+			m.releaseQuery(input.retained)
 			if out.keepTyped(input) {
 				return out, nil
 			}
+			db.laneTools().typed.declinedBudget++
 			// The ordinary spool chooses the precise row that spills.
 			err = input.each(func(row storedRow) error { return out.push(topKPruneUntouched(row, p.relMasks[i])) })
 			return out, err
@@ -153,7 +154,11 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 	// above from the same bound and mask.
 	mask := p.relMasks[i]
 	var scratch storedRow
-	_, _, err = store.rows.foldScan(b, store.leafSrc(), func(n *pnode, ri int) error {
+	var leaf leafFold
+	if pushed == nil {
+		leaf = db.typedJoinScan(p, store, mask, m, out)
+	}
+	_, _, err = store.rows.foldScanWithLeaf(b, store.leafSrc(), leaf, func(n *pnode, ri int) error {
 		if err := m.Step(); err != nil {
 			return err
 		}
@@ -170,6 +175,14 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 				return err
 			}
 			if !v {
+				return nil
+			}
+		}
+		if out.native != nil {
+			if ok, err := out.admitTyped(memRowBytes(row)); err != nil {
+				return err
+			} else if ok {
+				out.native.source.appendRow(row)
 				return nil
 			}
 		}
@@ -393,7 +406,10 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 	// so an early spill and the peak reservation are unchanged.
 	if rows.native != nil && !m.queryMemoryActive() {
 		err = rows.native.selectRows(m)
-		filtered.keepTyped(rows.native)
+		if err == nil {
+			rows.native.releaseRejected(m)
+			filtered.keepTyped(rows.native)
+		}
 	} else {
 		err = rows.each(func(row storedRow) error {
 			if err := m.PollStep(); err != nil {
@@ -709,6 +725,11 @@ func (db *engine) blockingJoinSteps(p *selectPlan, inputs []*rowSpool, env *eval
 	}
 	if physical {
 		copy(order, p.phys.relationOrder)
+	}
+	if n == 2 && count == 1 && p.phys.hashJoin != nil && inputs[0].native != nil && inputs[1].native != nil && (p.joins[0].kind == joinInner || p.joins[0].kind == joinLeft && order[0] == 0) {
+		if out, err := db.joinTyped(p, inputs, order, env, m, own); err != nil || out != nil {
+			return out, err
+		}
 	}
 	driver := order[0]
 	rows := own.spool()

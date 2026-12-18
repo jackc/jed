@@ -763,6 +763,26 @@ arg "[baseline]" help="The results directory to diff against"
 '''
 run = 'ruby scripts/bench_diff.rb ${usage_dir:+"$usage_dir"} ${usage_baseline:+"$usage_baseline"}'
 
+[tasks."bench:go-controls"]
+description = "Run the Go execution controls with allocation counts and executable sizes"
+usage = '''
+arg "[dir]" help="Fresh result directory"
+'''
+run = '''
+dir="${usage_dir:-bench/results/go-controls-$(date -u +%Y%m%d-%H%M%S)}"
+mkdir -p bench/data bench/results
+mkdir "$dir"
+bin="${CONTROL_BIN:-bench/go/bin/go-controls}"
+if [ -z "${CONTROL_BIN:-}" ]; then
+  (cd bench/go && CGO_ENABLED=0 go build -o bin/go-controls ./cmd/bench-jed)
+fi
+wc -c < "$bin" > "$dir/binary-bytes"
+if command -v size >/dev/null; then
+  size -A "$bin" > "$dir/sections" 2>/dev/null || size "$bin" > "$dir/sections"
+fi
+JED_BENCH_ALLOCS=1 "$bin" bench/corpus bench/data "$dir/go.jsonl" pk_point_tiny,point_lookup_pk_miss,control_pk_range,control_update,hash_join_equijoin,decimal_sum_scan,bool_filter_scan,full_scan_prefix_mixed,full_scan_operand_product,full_scan_operand_case,full_scan_chainpipe_group,full_scan_chainpipe_materialized,full_scan_relation_shared,full_scan_textmm_chain,control_conditional,control_owned_group,control_owned_sort
+'''
+
 [tasks."bench:go-leaves"]
 alias = "bench:go-minmax"
 description = "Compare Go's default and emulated SIMD on packed integer scans, grouping and sorts"

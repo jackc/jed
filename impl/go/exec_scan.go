@@ -496,10 +496,12 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 			offset:   offset,
 			limit:    sp.limit,
 			distinct: sp.distinct,
-			seen:     newStateMapCharged(snap, meter.stateCharge()),
 			done:     empty || (sp.limit != nil && *sp.limit == 0),
 		}
 		if !cur.done {
+			if cur.distinct {
+				cur.seen = newStateMapCharged(snap, meter.stateCharge())
+			}
 			if isPoint {
 				cur.point = pointScan
 			} else {
@@ -1165,8 +1167,11 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 	// project EVERY scanned filtered row (the dedup key), drop a value already in `seen` keeping the
 	// first (scan-order) occurrence, then the LIMIT/OFFSET window the DISTINCT rows. The sort is
 	// elided; the projection is charged per scanned filtered row (the §3 asymmetry).
-	seen := newStateMapCharged(db, meter.stateCharge())
-	defer seen.close()
+	var seen *stateMap
+	if plan.distinct {
+		seen = newStateMapCharged(db, meter.stateCharge())
+		defer seen.close()
+	}
 	// DISTINCT ON over a scan that already yields its sort order (planner.md §4): the last kept key.
 	var onRun distinctOnRun
 	var passed int64
@@ -1342,12 +1347,12 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 								return err == nil, err
 							}
 							if dest != nil {
-								if err := meter.reserveQuery(dest.rowBytes()); err != nil {
-									return false, err
-								}
 								cols, i := dest.appendSlot()
 								for j, o := range typed.output {
-									cols[j].copySlot(i, &typed.batch.columns[o.expr.slot], at)
+									cols[j].retain(i, &typed.batch.columns[o.expr.slot], at)
+								}
+								if err := dest.admitLast(meter); err != nil {
+									return false, err
 								}
 							} else {
 								projected := typed.row(at, nil)

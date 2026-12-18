@@ -9,6 +9,8 @@ const typedBatchRows = 256
 // even when a consumer further restricts it to one group. Bit 63 is first.
 type typedBatch struct {
 	rows     int
+	extra    int64                  // reached conditional work in the current evaluation
+	perRow   *[typedBatchRows]int64 // optional for lazy prefix charging
 	selected [typedBatchRows / 64]uint64
 	columns  []batchColumn
 }
@@ -36,11 +38,11 @@ type batchColumn struct {
 	i64   []int64
 	f32   []float32
 	f64   []float64
-	text  *[typedBatchRows][]byte // borrowed inline spans, nil span means NULL
+	text  *[typedBatchRows][]byte // owned or borrowed UTF-8, nil span means NULL
 }
 
-// Only the scan and its reverse-order reader need their own array of
-// span headers. All subsequent projections borrow the same array.
+// Forward projections can share span headers. An owned result, a scan
+// or a reordered reader needs its own headers.
 func (c *batchColumn) resetText(rows int) {
 	if c.text == nil {
 		c.text = new([typedBatchRows][]byte)
@@ -52,6 +54,8 @@ func (c *batchColumn) resetText(rows int) {
 func (c *batchColumn) init(class layoutClass) bool {
 	c.class = class
 	switch class {
+	case layoutVarbytes:
+		c.resetText(0)
 	case layoutInt16:
 		c.i16 = make([]int16, typedBatchRows)
 	case layoutInt32:
@@ -76,6 +80,8 @@ func (c *batchColumn) put(i int, v Value) {
 		return
 	}
 	switch c.class {
+	case layoutVarbytes:
+		c.text[i] = []byte(v.str())
 	case layoutInt16:
 		c.i16[i] = int16(v.num)
 	case layoutInt32:
@@ -88,3 +94,24 @@ func (c *batchColumn) put(i int, v Value) {
 		c.f64[i] = math.Float64frombits(uint64(v.num))
 	}
 }
+
+// This is the common boundary for SQL expression inputs. A class may
+// support a raw storage operation without supporting built-in arithmetic.
+func typedLayout(t *colType) (layoutClass, bool) {
+	if leafTextKey(t) {
+		return layoutVarbytes, true
+	}
+	if t.Host != nil || !(leafFloatType(t) || t.Scalar.IsInteger() && leafIntegerLayout(t)) {
+		return 0, false
+	}
+	l, _ := t.Scalar.layout()
+	return l.class, true
+}
+
+type executionPaths struct {
+	ordered, grouped, joined, conditional                             uint64
+	declinedShape, declinedLayout, declinedExpression, declinedBudget uint64
+	replayed, materializedRows, materializedBlocks, multiWindowProbes uint64
+}
+
+func (c *batchColumn) missing(i int) bool { return c.nulls[i/8]&(0x80>>(i%8)) != 0 }

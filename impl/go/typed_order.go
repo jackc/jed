@@ -1,0 +1,178 @@
+package jed
+
+import (
+	"cmp"
+	"container/heap"
+	"math/bits"
+	"slices"
+)
+
+func (r *typedReader) releaseRejected(m *costMeter) {
+	if r.count != r.source.n {
+		mask := r.plan.relMasks[0]
+		if len(r.plan.rels) > 1 {
+			mask = nil
+		}
+		kept := r.source.measure(mask, r.selected)
+		m.releaseQuery(r.retained - kept)
+		r.retained = kept
+	}
+}
+
+func typedConsumerShape(p *selectPlan, m *costMeter) bool {
+	if p.isAgg {
+		if len(p.groupKeys) == 0 {
+			return len(p.order) == 0
+		}
+		if m.queryMemoryActive() || len(p.groupExprs) != 0 || len(p.groupSets) != 1 || len(p.groupingSpecs) != 0 {
+			return false
+		}
+		gs := p.groupSets[0]
+		if !slices.Equal(gs.keyCols, p.groupKeys) || len(gs.slotSrc) != len(p.groupKeys) {
+			return false
+		}
+		for i, col := range gs.slotSrc {
+			if i != col {
+				return false
+			}
+		}
+		return true
+	}
+	if len(p.orderExprs) > 0 {
+		return false
+	}
+	for _, key := range p.order {
+		if key.collation != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// The heap root is the worst retained position. The input ordinal
+// breaks ties exactly as in the ordinary stable row sorter.
+type positionHeap struct {
+	items   []int
+	compare func(int, int) int
+}
+
+func (h positionHeap) Len() int           { return len(h.items) }
+func (h positionHeap) Less(i, j int) bool { return h.compare(h.items[i], h.items[j]) > 0 }
+func (h positionHeap) Swap(i, j int)      { h.items[i], h.items[j] = h.items[j], h.items[i] }
+func (h *positionHeap) Push(x any)        { h.items = append(h.items, x.(int)) }
+func (h *positionHeap) Pop() any {
+	n := len(h.items) - 1
+	x := h.items[n]
+	h.items = h.items[:n]
+	return x
+}
+
+func (r *typedReader) ordered(m *costMeter) (emitter, error) {
+	src, plan := r.source, r.plan
+	compare := func(i, j int) int {
+		for _, key := range plan.order {
+			a, x := src.slot(i, key.idx)
+			b, y := src.slot(j, key.idx)
+			an, bn := a.missing(x), b.missing(y)
+			if an || bn {
+				if an == bn {
+					continue
+				}
+				if an == key.nullsFirst {
+					return -1
+				}
+				return 1
+			}
+			if c := a.compare(x, b, y); c != 0 {
+				if key.descending {
+					return -c
+				}
+				return c
+			}
+		}
+		return cmp.Compare(i, j)
+	}
+	keep := r.count
+	if plan.phys.topK != nil {
+		keep = int(min(*plan.phys.topK, int64(keep)))
+	}
+	h := positionHeap{items: make([]int, 0, keep), compare: compare}
+	for k, sel := range r.selected {
+		for j, w := range sel {
+			for live := bits.Reverse64(w); live != 0; live &= live - 1 {
+				pos := k*typedBatchRows + j*64 + bits.TrailingZeros64(live)
+				for _, key := range plan.order {
+					c, i := src.slot(pos, key.idx)
+					if c.text != nil && len(c.text[i]) > 0 {
+						m.Charge(costs.SortKey * int64(len(c.text[i])))
+						if err := m.Guard(); err != nil {
+							return emitter{}, err
+						}
+					}
+				}
+				if len(h.items) < keep {
+					h.items = append(h.items, pos)
+					if len(h.items) == keep && keep < r.count {
+						heap.Init(&h)
+					}
+				} else if keep > 0 && compare(pos, h.items[0]) < 0 {
+					h.items[0] = pos
+					heap.Fix(&h, 0)
+				}
+			}
+		}
+	}
+	positions := h.items
+	slices.SortFunc(positions, compare)
+	if keep < r.count {
+		m.releaseQuery(r.retained)
+		r.retained = 0
+		for _, pos := range positions {
+			n := src.sizeAt(pos, plan.relMasks[0])
+			if err := m.reserveQuery(n); err != nil {
+				return emitter{}, err
+			}
+			r.retained += n
+		}
+	}
+	r.count = keep
+	r.selected = make([][4]uint64, (keep+typedBatchRows-1)/typedBatchRows)
+	for k := range r.selected {
+		selectionWords(&r.selected[k], nil, min(typedBatchRows, keep-k*typedBatchRows), false)
+	}
+	em := r.project()
+	em.typed.order = positions
+	r.env.exec.laneTools().typed.ordered++
+	return em, nil
+}
+
+// An indirect reader gathers at most one block, borrowing immutable
+// payloads. A failed projection replays against this same logical order.
+func (p *typedProjection) inputBlock() *typedBatch {
+	if p.order == nil {
+		return &p.source.blocks[p.block]
+	}
+	b := &p.gather
+	if p.at != 0 {
+		return b
+	}
+	if b.columns == nil {
+		*b, _ = newTypedBatch(p.source.types)
+	}
+	start := p.block * typedBatchRows
+	b.rows = min(typedBatchRows, len(p.order)-start)
+	p.source.gather(b.columns, p.order[start:start+b.rows])
+	return b
+}
+
+// Both sorting and joins read an indirect slice of an immutable source.
+func (r *typedRelation) gather(dst []batchColumn, positions []int) {
+	for j := range r.types {
+		c := &dst[j]
+		clear(c.nulls[:])
+		for i, pos := range positions {
+			src, k := r.slot(pos, j)
+			c.copySlot(i, src, k)
+		}
+	}
+}

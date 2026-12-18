@@ -1214,12 +1214,12 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 	if scan {
 		fetchCost = costs.IndexFetch * int64(store.pointFetches(b))
 	}
+	// No bitmap can amortize its setup on a unique key. Leave the
+	// record filter lazy too, so an absent key allocates neither.
+	point := b.isPoint()
 	var span *laneFilter
-	if plan.filter != nil {
-		span = compileLaneFilter(plan.filter, store.colTypes, mask, env)
-	}
-	scratch := newScratchRow(len(mask))
-	lanes := projectionLanes{cols: make([][]Value, len(mask)), gather: gatherCols, reuse: laneReuse(store.colTypes, span != nil)}
+	var scratch *scratchRow
+	lanes := projectionLanes{cols: make([][]Value, len(mask)), gather: gatherCols}
 	rowCount, nodes, unitPages, unitSlabs := 0, 0, 0, 0
 	visited := 0
 	// Whether the scan stopped on a filter error (for the exact accounting below).
@@ -1238,7 +1238,11 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 			return nil
 		}
 		var leaf leafFold
-		if p := compileLeafProjection(plan, store.colTypes, unitCols, env); p != nil {
+		var p *leafProjection
+		if !point {
+			p = compileLeafProjection(plan, store.colTypes, unitCols, env)
+		}
+		if p != nil {
 			leaf = func(n *pnode, first, last int) (int, error) {
 				if !p.bind(n.packed) {
 					return 0, nil
@@ -1272,6 +1276,32 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 				p, d := n.recordScanUnitsCols(i, unitCols, store.colTypes, store.cap, mask)
 				unitPages += p
 				unitSlabs += d
+			}
+			if point && !spillable {
+				row, err := store.readMasked(n, i, mask, nil)
+				if err != nil {
+					return err
+				}
+				if plan.filter != nil {
+					keep, err := plan.filter.evalFilter(row, env, meter)
+					if err != nil {
+						filterFailed = true
+						return err
+					}
+					if !keep {
+						return nil
+					}
+				}
+				for _, c := range gatherCols {
+					lanes.cols[c] = row[c : c+1 : c+1]
+				}
+				lanes.rows = 1
+				return nil
+			}
+			if span == nil && plan.filter != nil {
+				span = compileLaneFilter(plan.filter, store.colTypes, mask, env)
+				scratch = newScratchRow(len(mask))
+				lanes.reuse = laneReuse(store.colTypes, true)
 			}
 			if span != nil {
 				keep, err := span.keep(n, i, scratch, env, meter)
@@ -1647,6 +1677,8 @@ func foldAggBatch(a *acc, spec *aggSpec, survivors []storedRow, env *evalEnv, me
 // attempt off so a test can compare it against the row path alone (cost.md §6.1). Per session, so
 // parallel tests do not see each other's.
 type laneTooling struct {
+	// Per-session execution diagnostics, invisible to SQL and EXPLAIN.
+	typed              executionPaths
 	relations, readers uint64
 	pipelineBatches    uint64
 	relationsOff       bool

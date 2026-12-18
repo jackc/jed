@@ -14,7 +14,8 @@ import (
 const maxTypedSlots = 64
 
 type typedExpressions struct {
-	nativeInputs bool // read the bound columns directly, including simple comparisons
+	branchBound  int64 // maximum conditional work per row
+	nativeInputs bool  // read the bound columns directly, including simple comparisons
 	batch        typedBatch
 	inputs       []typedInput
 }
@@ -25,6 +26,7 @@ type typedInput struct {
 }
 
 type typedExpr struct {
+	branch      *typedBranch
 	slot        int
 	cost        int64 // per reached row, including both children
 	result      scalarType
@@ -76,11 +78,13 @@ func (p *typedExpressions) bind(e *rExpr, types []colType, env *evalEnv) *typedE
 	switch e.kind {
 	case reColumn:
 		t := &types[e.index]
-		if !leafFloatType(t) && !(t.Host == nil && t.Scalar.IsInteger() && leafIntegerLayout(t)) {
+		class, ok := typedLayout(t)
+		if !ok || class == layoutVarbytes {
 			return nil
 		}
-		layout, _ := t.Scalar.layout()
-		return p.input(e.index, layout.class)
+		return p.input(e.index, class)
+	case reCase, reCoalesce, reNullIf:
+		return p.bindBranch(e, types, env)
 	case reArith, reNeg:
 		if !e.result.IsInteger() && !e.result.IsFloat() {
 			return nil
@@ -97,6 +101,9 @@ func (p *typedExpressions) bind(e *rExpr, types []colType, env *evalEnv) *typedE
 		var ok bool
 		if e.kind == reCast {
 			v, cost, ok = floatOperandConstant(e, env)
+			if !ok {
+				return p.bindBranch(e, types, env)
+			}
 		} else {
 			v, cost, ok = constantOperand(e, env)
 		}
@@ -186,6 +193,7 @@ func (p *typedExpressions) accepts(l *paxLeaf) bool {
 
 func (p *typedExpressions) load(l *paxLeaf, first, rows int) {
 	p.batch.rows = rows
+	p.batch.extra = 0
 	for _, in := range p.inputs {
 		c := &p.batch.columns[in.expr.slot]
 		r := &l.regions[in.column]
@@ -249,7 +257,7 @@ func (c *batchColumn) number(i int) float64 {
 }
 
 func (c *batchColumn) value(i int) Value {
-	if c.nulls[i/8]&(0x80>>(i%8)) != 0 {
+	if c.missing(i) {
 		return NullValue()
 	}
 	switch c.class {
@@ -268,13 +276,16 @@ func (c *batchColumn) value(i int) Value {
 // will establish which trap (if any) is visible in scan order.
 func (x *typedExpr) eval(b *typedBatch, active *[4]uint64) *batchColumn {
 	out := &b.columns[x.slot]
-	if x.left == nil {
+	if x.left == nil && x.branch == nil {
 		return out
 	}
 	return x.evalInto(b, active, out)
 }
 
 func (x *typedExpr) evalInto(b *typedBatch, active *[4]uint64, out *batchColumn) *batchColumn {
+	if x.branch != nil {
+		return x.branch.eval(b, active, out)
+	}
 	a := x.left.eval(b, active)
 	if a == nil {
 		return nil
@@ -377,16 +388,11 @@ func (x *typedComparison) eval(b *predicateBatch, active *[4]uint64, negated boo
 		present := word &^ (missing | binary.BigEndian.Uint64(rhs.nulls[8*j:]))
 		for live := present; live != 0; live &= live - 1 {
 			i := 64*j + 63 - bits.TrailingZeros64(live)
-			var order int
+			order := a.compare(i, rhs, i)
 			if a.class == layoutVarbytes {
 				l, r := a.text[i], rhs.text[i]
-				order = bytes.Compare(l, r)
 				width := min(utf8.RuneCount(l), utf8.RuneCount(r))
 				b.charge += costs.VarlenCompare * int64(max(0, width-1))
-			} else if layoutClasses[a.class].integer {
-				order = cmp.Compare(a.integer(i), rhs.integer(i))
-			} else {
-				order = floatTotalCmp(a.number(i), rhs.number(i))
 			}
 			if typedMatch(x.op, order) {
 				result.yes[j] |= live & -live
@@ -421,7 +427,8 @@ func (p *leafPredicate) bindComputed(program *typedExpressions, e *rExpr, types 
 	x := &typedComparison{op: e.op}
 	switch e.kind {
 	case reIsNull:
-		x.left = program.bind(e.operand, types, env)
+		// Every native column already has a NULL bitmap, including text.
+		x.left = program.bindProjection(e.operand, types, env)
 		p.charge, p.negated = costs.OperatorEval, e.negated
 	case reCompare:
 		// Two native text columns have no constant width bound. Only
@@ -455,4 +462,15 @@ func (p *leafPredicate) bindComputed(program *typedExpressions, e *rExpr, types 
 	p.charge += x.left.cost
 	p.computed = x
 	return true
+}
+
+// Both slots must be present. Key ordering handles NULL placement separately.
+func (a *batchColumn) compare(i int, b *batchColumn, j int) int {
+	if a.class == layoutVarbytes {
+		return bytes.Compare(a.text[i], b.text[j])
+	}
+	if layoutClasses[a.class].integer {
+		return cmp.Compare(a.integer(i), b.integer(j))
+	}
+	return floatTotalCmp(a.number(i), b.number(j))
 }

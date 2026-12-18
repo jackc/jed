@@ -80,10 +80,12 @@ func (p *inlinePipeline) foldBatches(accs []*acc, groups *pipelineGroups) error 
 	}
 	scan := compileTypedScan(c.plan, c.scan.store, c.env, c.offset)
 	if scan == nil {
+		c.eng.laneTools().typed.declinedExpression++
 		return nil
 	}
 	chain := p.bindChain(scan, groups)
 	if chain == nil {
+		c.eng.laneTools().typed.declinedExpression++
 		return nil
 	}
 	r := chain[len(chain)-1].reader
@@ -103,6 +105,7 @@ func (p *inlinePipeline) foldBatches(accs []*acc, groups *pipelineGroups) error 
 		if scan.node != fr.node {
 			scan.node = fr.node
 			if !scan.acceptsLeaf(fr.node) {
+				c.eng.laneTools().typed.declinedLayout++
 				return nil
 			}
 		}
@@ -120,6 +123,7 @@ func (p *inlinePipeline) foldBatches(accs []*acc, groups *pipelineGroups) error 
 			first = fr.hi - n
 		}
 		if !scan.prepare(first, n, cur.reverse, c.passed) {
+			c.eng.laneTools().typed.replayed++
 			return nil
 		}
 		passed := int64(selectedCount(&scan.batch.selected))
@@ -139,6 +143,7 @@ func (p *inlinePipeline) foldBatches(accs []*acc, groups *pipelineGroups) error 
 			for i := range chain {
 				link := &chain[i]
 				if !link.prepare(&active, n, count, i == 0 && cur.reverse) {
+					c.eng.laneTools().typed.replayed++
 					return nil
 				}
 				charge += link.cost
@@ -148,11 +153,13 @@ func (p *inlinePipeline) foldBatches(accs []*acc, groups *pipelineGroups) error 
 				return nil
 			}
 			if count > 0 && !r.evaluate(&active) {
+				c.eng.laneTools().typed.replayed++
 				return nil
 			}
 		}
 		kept := selectedCount(&active)
 		if groups != nil && kept != 0 && !groups.prepare(r, active, kept) {
+			c.eng.laneTools().typed.declinedBudget++
 			return nil
 		}
 		for _, cost := range scan.charges[:n] {
@@ -211,7 +218,7 @@ type batchLink struct {
 
 func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []batchLink {
 	source := &scan.batch
-	types := batchSchema(p.child.plan.columnTypes, true)
+	types := batchSchema(p.child.plan.columnTypes)
 	roots := make([]*typedExpr, len(scan.output))
 	for i, o := range scan.output {
 		if o.expr == nil {
@@ -242,7 +249,7 @@ func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []ba
 			link.inputs = append(link.inputs, &source.columns[roots[in.column].slot])
 		}
 		if link.stage != nil {
-			types = batchSchema(plan.columnTypes, true)
+			types = batchSchema(plan.columnTypes)
 			source, roots = &r.batch, r.roots
 		}
 	}
@@ -255,6 +262,7 @@ func (link *batchLink) prepare(active *[4]uint64, n, count int, reverse bool) bo
 		return true
 	}
 	link.borrow(active, n, reverse)
+	link.reader.batch.extra = 0
 	r := link.reader
 	if r.filter != nil {
 		b := predicateBatch{native: &r.batch, rows: n}
@@ -262,7 +270,8 @@ func (link *batchLink) prepare(active *[4]uint64, n, count int, reverse bool) bo
 		if b.failed {
 			return false
 		}
-		link.cost = b.charge
+		link.cost = b.charge + r.batch.extra
+		r.batch.extra = 0
 		count = selectedCount(active)
 	}
 	link.produced = count
@@ -289,7 +298,9 @@ func (link *batchLink) prepare(active *[4]uint64, n, count int, reverse bool) bo
 		return true
 	}
 	link.cost += int64(link.produced) * (costs.RowProduced + r.cost)
-	return r.evaluate(active)
+	ok := r.evaluate(active)
+	link.cost += r.batch.extra
+	return ok
 }
 
 // Reverse once at the scan edge. Widened constants also need a copy into

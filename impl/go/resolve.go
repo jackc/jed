@@ -4442,7 +4442,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				return nil, resolvedType{}, err
 			}
 		}
-		return &rExpr{kind: reCase, caseArms: arms, caseEls: rels, caseDecimal: unified.kind == rtDecimal},
+		return &rExpr{kind: reCase, result: resolvedToScalarMust(unified), caseArms: arms, caseEls: rels, caseDecimal: unified.kind == rtDecimal},
 			unified, nil
 	case exprCoalesce:
 		// COALESCE(a, b, …) (grammar.md §51): each argument resolves in the same agg context (an
@@ -4487,7 +4487,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				}
 			}
 		}
-		return &rExpr{kind: reCoalesce, sargs: args, caseDecimal: unified.kind == rtDecimal},
+		return &rExpr{kind: reCoalesce, result: resolvedToScalarMust(unified), sargs: args, caseDecimal: unified.kind == rtDecimal},
 			unified, nil
 	case exprGreatestLeast:
 		// GREATEST/LEAST(a, b, …) (grammar.md §52): each argument resolves in the same agg context,
@@ -6624,7 +6624,7 @@ func resolveNullIf(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr
 	}
 	// A mixed-width float pair compares at f64; the result keeps a's width.
 	widen := (lt.kind == rtFloat32 && rt.kind == rtFloat64) || (lt.kind == rtFloat64 && rt.kind == rtFloat32)
-	return &rExpr{kind: reNullIf, sargs: []*rExpr{rl, rr}, caseDecimal: coerceDecimal, nullifWidenFloat: widen},
+	return &rExpr{kind: reNullIf, result: resolvedToScalarMust(result), sargs: []*rExpr{rl, rr}, caseDecimal: coerceDecimal, nullifWidenFloat: widen},
 		result, nil
 }
 

@@ -63,9 +63,6 @@ func (p *leafBytes) compare(payload []byte, null bool) byteTestResult {
 }
 
 func (p *leafBytes) at(r *paxRegion, i int) byteTestResult {
-	if r.codes != nil {
-		return p.dict[r.codes[i]]
-	}
 	lo := uint32(0)
 	if i > 0 {
 		lo = paxDirEnd(r.ends, i-1, p.dw)
@@ -78,10 +75,14 @@ func (p *leafBytes) at(r *paxRegion, i int) byteTestResult {
 func (p *leafBytes) eval(b *predicateBatch, active *[4]uint64) leafTruth {
 	var r *paxRegion
 	var text *[typedBatchRows][]byte
+	var codes []byte
 	if p.input != nil {
 		text = b.native.columns[p.input.slot].text
 	} else {
 		r = &b.regions[p.atom.col]
+		if r.codes != nil {
+			codes = r.codes[b.first:]
+		}
 	}
 	var result leafTruth
 	for j, word := range active {
@@ -90,7 +91,9 @@ func (p *leafBytes) eval(b *predicateBatch, active *[4]uint64) leafTruth {
 			bit := uint64(1) << 63 >> k
 			word &^= bit
 			var v byteTestResult
-			if text != nil {
+			if codes != nil {
+				v = p.dict[codes[64*j+k]]
+			} else if text != nil {
 				payload := text[64*j+k]
 				v = p.compare(payload, payload == nil)
 			} else {

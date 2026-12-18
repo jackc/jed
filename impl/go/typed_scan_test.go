@@ -16,6 +16,13 @@ func TestLeafTypedPull(t *testing.T) {
 	})
 	for _, sql := range []string{
 		"SELECT (p+1)*(q-3), -a, b+p, p%7 FROM r",
+		"SELECT p FROM r WHERE id BETWEEN $1 AND $1+15 ORDER BY id",
+		"SELECT p FROM r WHERE id<$1 OR id>1/($1-270) ORDER BY id",
+		"SELECT CASE WHEN q=0 THEN 0 WHEN q IS NULL THEN -1 ELSE coalesce(p/q,4) END, nullif(q,1), coalesce(q,1/0) FROM r WHERE q IS NOT NULL",
+		"SELECT CASE WHEN q=0 THEN NULL ELSE p/q END,coalesce(q,17),p::i64::i16,x::f64::f32,y::i32 FROM r WHERE coalesce(p,1)>0 ORDER BY id DESC LIMIT 517 OFFSET 12",
+		"SELECT CASE WHEN q=0 THEN 0 ELSE p/q END FROM r WHERE nullif(q,1) IS NOT NULL",
+		"SELECT nullif(p,1/(id-593)) FROM r",
+		"SELECT (id*100)::i16 FROM r",
 		"SELECT id,p FROM r WHERE p*q>10 ORDER BY id DESC",
 		"SELECT id,p,q,p/q,p%q,(p+q)*2,s FROM r WHERE q<>0 AND p/q>1 ORDER BY id DESC LIMIT 75 OFFSET 80",
 		"SELECT p*q, p>q, NOT(p<q OR p*q IS NULL), s LIKE '東%' FROM r WHERE (s LIKE '東%' OR q IS NULL) AND p+q<10 LIMIT 29 OFFSET 33",
@@ -29,7 +36,11 @@ func TestLeafTypedPull(t *testing.T) {
 		for _, budget := range []int64{0, 3, 170, 1031, -1027, 5321} {
 			open := func(enable bool) (*Rows, *streamingCursor) {
 				t.Helper()
-				rows, err := s.queryValues(sql, nil)
+				var params []Value
+				if strings.Contains(sql, "$1") {
+					params = []Value{IntValue(270)}
+				}
+				rows, err := s.queryValues(sql, params)
 				if err != nil {
 					t.Fatal(sql, err)
 				}

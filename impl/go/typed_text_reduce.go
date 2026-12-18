@@ -96,29 +96,40 @@ func (t *textReductions) prepare(active [4]uint64, accs []*acc, d *denseGroups, 
 	t.n = 1
 	if d != nil {
 		t.n = 0
-		if t.local == nil {
-			t.local = make(map[int]int)
-		} else {
-			clear(t.local)
-		}
+		clear(t.local)
 	}
+	// The first batch worth of dense group IDs can index directly.
+	// Larger IDs use the same compact slots, looked up by map.
+	var small [typedBatchRows]uint16
 	for j, w := range active {
 		for live := bits.Reverse64(w); live != 0; live &= live - 1 {
 			row := j*64 + bits.TrailingZeros64(live)
 			slot := 0
 			if d != nil {
 				id := d.ids[row]
-				var ok bool
-				slot, ok = t.local[id]
-				if !ok {
+				if id < len(small) {
+					slot = int(small[id])
+				} else {
+					slot = t.local[id]
+				}
+				if slot == 0 {
 					slot = t.n
 					t.n++
 					t.ids[slot] = id
-					t.local[id] = slot
+					if id < len(small) {
+						small[id] = uint16(slot + 1)
+					} else {
+						if t.local == nil {
+							t.local = make(map[int]int)
+						}
+						t.local[id] = slot + 1
+					}
 					if id >= len(groups) {
 						t.delta += t.entries[id-len(groups)]
 						t.peak = max(t.peak, t.delta)
 					}
+				} else {
+					slot--
 				}
 				accs = nil
 				if id < len(groups) {

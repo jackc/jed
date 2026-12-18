@@ -2685,10 +2685,17 @@ def gen_pk_point_descent(seed)
     set = ids.sample(3, random: rng) + [absent]
     run = ids.sample(random: rng)
     adjacent = [run, run + 1, run + 2] # adjacent points merge into one range
+    # Without ORDER BY the bare-column gather can use a singleton lane.
+    [k, absent].each do |point|
+      expected = state[name].filter_map { |id, w| w.to_s if id == point }
+      q(out, "I", "SELECT w FROM #{name} WHERE id=#{point}", expected)
+      q(out, "I", "SELECT w FROM #{name} WHERE id+0=#{point}", expected)
+    end
     pair.call("id = #{k}", name, "id = #{k}", "id + 0 = #{k}", [k])
     pair.call("id = #{absent} (absent)", name, "id = #{absent}", "id + 0 = #{absent}", [absent])
     pair.call("IN-list", name, "id IN (#{set.join(', ')})", "id + 0 IN (#{set.join(', ')})", set)
     pair.call("= ANY(ARRAY)", name, "id = ANY(ARRAY[#{set.join(', ')}])", "id + 0 IN (#{set.join(', ')})", set)
+    pair.call("arithmetic endpoints", name, "id >= #{run} AND id <= #{run}+2", "id+0 >= #{run} AND id+0 <= #{run + 2}", adjacent)
     pair.call("adjacent points", name, "id IN (#{adjacent.join(', ')})", "id + 0 IN (#{adjacent.join(', ')})", adjacent)
     pair.call("OR with a NULL arm", name, "id = #{k} OR id = NULL", "id + 0 = #{k}", [k])
     # A LIMIT that stops a point set early.
@@ -3032,7 +3039,7 @@ def gen_hash_join(seed)
   multi = inner.select { |_aid, _bid, ax, bx| ax == bx }
   flat = ->(rows) { rows.flat_map { |aid, bid, _ax, _bx| [aid.to_s, sqlv.call(bid)] } }
 
-  out = header(seed, HASH_JOIN_REQ, "deterministic in-memory hash join")
+  out = header(seed, HASH_JOIN_REQ + %w[expr.nullif], "deterministic in-memory hash join")
   stmt(out, "CREATE TABLE a (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "CREATE TABLE b (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "INSERT INTO a VALUES #{av.map { |r| "(#{r[0]}, #{sqlv.call(r[1])}, #{r[2]})" }.join(', ')}")
@@ -3060,6 +3067,18 @@ def gen_hash_join(seed)
   q(out, "III", "SELECT count(*), count(i.v), max(i.v) FROM #{driver} LEFT JOIN keyset i ON i.id = d.k", expected)
   q(out, "III", "SELECT count(*), count(CASE WHEN k <= 3000 THEN k END), max(CASE WHEN k <= 3000 THEN k * 3 END) FROM #{driver}", expected)
   q(out, "II", "SELECT count(*), max(i.v) FROM #{driver} JOIN keyset i ON i.id = d.k", expected.drop(1))
+
+  # Two resident inputs with duplicates, missing keys and a residual.
+  # Wrapping the right key forces a nested loop for the control.
+  modulus = rng.rand(60..90)
+  stmt(out, "CREATE TABLE probes (id i32 PRIMARY KEY, k i32)")
+  stmt(out, "CREATE TABLE builds (id i32 PRIMARY KEY, k i32)")
+  stmt(out, "INSERT INTO probes SELECT g, nullif(g%#{modulus},0) FROM generate_series(1,601) g")
+  stmt(out, "INSERT INTO builds SELECT g, nullif(g%#{modulus},0) FROM generate_series(1,589) g")
+  matches = (1..589).sum { |i| i % modulus == 0 ? 0 : (601 - i) / modulus }
+  ["b.k", "(b.k+0)"].each do |key|
+    q(out, "I", "SELECT count(*) FROM probes a JOIN builds b ON a.k=#{key} AND a.id>b.id", [matches.to_s])
+  end
 
   # A nullable index probe must not manufacture misses by discarding real matches.
   stmt(out, "CREATE INDEX zero_key ON keyset ((coalesce(v, 0)))")
@@ -7114,7 +7133,18 @@ end
 def gen_leaf_pipeline_chain(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_pk_scan
              query.limit query.offset query.limit_short_circuit query.aggregates query.group_by expr.case expr.text_concat]
+  extra += %w[expr.coalesce expr.nullif cast.explicit types.i64 query.order_by_keys]
   out, rows, str = seed_leaf_projections(seed, "nested inline windows", extra)
+  # Keep the control on the ordinary evaluator via a boolean CASE filter.
+  vals = rows.map { |_, k, _, v| k.nil? || k.zero? || !v ? 1 : (v.to_f / k).truncate }
+  expected = [vals.sum, *vals.minmax].map(&str)
+  operand = "coalesce(v/nullif(k,0),1)"
+  q(out, "III", "SELECT sum(w),min(w),max(w) FROM (SELECT #{operand} AS w FROM t WHERE id::i64>=0) d", expected)
+  q(out, "III", "WITH c AS MATERIALIZED (SELECT v,k FROM t WHERE CASE WHEN id>=0 THEN TRUE ELSE FALSE END) SELECT sum(#{operand}),min(#{operand}),max(#{operand}) FROM c", expected)
+  sorted = rows.sort_by { |id, _, tag, _| [tag ? 0 : 1, tag, id] }.drop(13).take(75)
+  expected = sorted.flat_map { |id, _, tag, _| [str.call(tag), id.to_s] }
+  q(out, "TI", "WITH c AS MATERIALIZED (SELECT id,s FROM t) SELECT s,id FROM c ORDER BY s,id LIMIT 75 OFFSET 13", expected)
+  q(out, "TI", "SELECT s,id FROM t ORDER BY s,id LIMIT 75 OFFSET 13", expected)
   [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
     scan = "SELECT id,(k%47)*v AS z FROM t ORDER BY id #{dir} LIMIT 943 OFFSET 59"
     first = input.drop(59).take(943).filter_map do |id, k, _, v|

@@ -1,0 +1,345 @@
+package jed
+
+import (
+	"encoding/binary"
+	"math"
+)
+
+// A resident spool can hold owned blocks until a row would spill. Then
+// transfer its prefix to the ordinary spool in order, before that row.
+// With an active query account use per-row admission from the outset.
+func (s *rowSpool) startTyped(r *typedReader, types []colType) {
+	r.source = &typedRelation{types: types}
+	s.native = r
+}
+
+func (s *rowSpool) admitTyped(size int64) (bool, error) {
+	r := s.native
+	if r == nil {
+		return false, nil
+	}
+	if size > int64(s.budget-s.bytes) {
+		s.native = nil
+		s.bytes, s.count = 0, 0
+		return false, r.each(s.push)
+	}
+	s.bytes += int(size)
+	s.count++
+	r.count++
+	r.retained += size
+	return true, nil
+}
+
+func (db *engine) typedJoinScan(p *selectPlan, store *tableStore, mask []bool, m *costMeter, out *rowSpool) leafFold {
+	if len(p.rels) != 2 || p.phys.hashJoin == nil || p.phys.joinPkOrdered || db.explainActual != nil ||
+		db.laneTools().relationsOff || m.queryMemoryActive() || !m.canBatchCosts() || len(store.colTypes) > maxTypedSlots {
+		return nil
+	}
+	var inputs typedExpressions
+	for j := range store.colTypes {
+		class, ok := typedLayout(&store.colTypes[j])
+		if !ok {
+			return nil
+		}
+		if j >= len(mask) || mask[j] {
+			inputs.input(j, class)
+		}
+	}
+	out.startTyped(&typedReader{}, store.colTypes)
+	return func(n *pnode, first, last int) (int, error) {
+		if out.native == nil || n.packed == nil || !inputs.accepts(n.packed.dirs) {
+			return 0, nil
+		}
+		for start := first; start < last; start += typedBatchRows {
+			rows := min(typedBatchRows, last-start)
+			inputs.load(n.packed.dirs, start, rows)
+			for i := range rows {
+				size := out.native.source.rowBytes()
+				for _, in := range inputs.inputs {
+					c := &inputs.batch.columns[in.expr.slot]
+					if c.text != nil {
+						size += int64(len(c.text[i]))
+					}
+				}
+				ok, err := out.admitTyped(size)
+				if err != nil || !ok {
+					return start - first + i, err
+				}
+				if err := m.Step(); err != nil {
+					return start - first + i, err
+				}
+				m.Charge(costs.StorageRowRead)
+				cols, at := out.native.source.appendSlot()
+				for j, touched := range mask {
+					if !touched {
+						cols[j].put(at, NullValue())
+					}
+				}
+				for _, in := range inputs.inputs {
+					cols[in.column].retain(at, &inputs.batch.columns[in.expr.slot], i)
+				}
+			}
+		}
+		return last - first, nil
+	}
+}
+
+// The same component framing and key encoders as hashJoinRowKey.
+// A missing part invalidates the tuple but still charges later parts.
+func (r *typedRelation) joinKey(dst []byte, pos int, indices []int, types []dataType, unit int64, m *costMeter) ([]byte, bool, error) {
+	dst = dst[:0]
+	present := true
+	for j, index := range indices {
+		if err := m.Step(); err != nil {
+			return nil, false, err
+		}
+		c, i := r.slot(pos, index)
+		if c.missing(i) {
+			present = false
+			m.Charge(unit)
+			continue
+		}
+		var part []byte
+		switch c.class {
+		case layoutVarbytes:
+			part = encodeTerminated(c.text[i])
+		case layoutFloat32:
+			part = encodeFloat32Key(math.Float32bits(c.f32[i]))
+		case layoutFloat64:
+			part = encodeFloat64Key(math.Float64bits(c.f64[i]))
+		default:
+			part = encodeInt(types[j].ScalarTy(), c.integer(i))
+		}
+		m.Charge(unit * int64(max(1, len(part))))
+		dst = binary.BigEndian.AppendUint32(dst, uint32(len(part)))
+		dst = append(dst, part...)
+	}
+	return dst, present, nil
+}
+
+// A match is a pair of positions. Gather payloads only after the complete
+// bucket has been checked. ON still runs for every candidate, in order.
+func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env *evalEnv, m *costMeter, own *blockingOwner) (*rowSpool, error) {
+	driver, inner := order[0], order[1]
+	left, right := inputs[driver].native.source, inputs[inner].native.source
+	probe, types := joinKeyParts(p.phys.hashJoin, p.rels[driver].offset, false)
+	build, _ := joinKeyParts(p.phys.hashJoin, p.rels[inner].offset, true)
+	// The driver would be placed in a full-width spool, with the
+	// build slots NULL. Decline if that spool would need scratch.
+	budget := int64(db.session.workMem)
+	if inputs[driver].native.retained+int64(left.n)*int64(len(right.types))*memoryValue > budget {
+		return nil, nil
+	}
+	for i, t := range types {
+		if !t.IsInteger() && !t.IsFloat() && !t.IsText() {
+			return nil, nil
+		}
+		if probe[i] < 0 || probe[i] >= len(left.types) || build[i] < 0 || build[i] >= len(right.types) {
+			return nil, nil
+		}
+	}
+	mark := m.mark()
+	table := make(map[uint64][]hashJoinEntry)
+	for i := range right.n {
+		if err := m.PollStep(); err != nil {
+			return nil, err
+		}
+		key, present, err := right.joinKey(nil, i, build, types, costs.HashBuild, m)
+		if err != nil {
+			return nil, err
+		}
+		if !present {
+			continue
+		}
+		// Logical hashRows entry [key bytea, composite build row].
+		budget -= memoryEntry + 2*memoryValue + int64(len(key)) + right.sizeAt(i, nil)
+		if budget < 0 {
+			db.laneTools().typed.declinedBudget++
+			m.rewind(mark)
+			return nil, nil
+		}
+		h := hashJoinFNV1a(key)
+		table[h] = append(table[h], hashJoinEntry{key: key, pos: i})
+	}
+	out := own.spool()
+	combinedTypes := append(append([]colType(nil), inputs[0].native.source.types...), inputs[1].native.source.types...)
+	if p.isAgg && typedConsumerShape(p, m) && len(combinedTypes) <= maxTypedSlots {
+		if reader := bindTypedReader(p, env, combinedTypes); reader != nil {
+			out.startTyped(reader, combinedTypes)
+		}
+	}
+	on := p.joinOn(0)
+	var matches *typedMatches
+	if out.native != nil && on != nil {
+		matches = bindMatches(p, env, combinedTypes, on)
+	}
+	row := make(storedRow, len(combinedTypes))
+	var hits []int
+	var key []byte
+	for i := range left.n {
+		var present bool
+		var err error
+		key, present, err = left.joinKey(key, i, probe, types, costs.HashProbe, m)
+		if err != nil {
+			return nil, err
+		}
+		hits = hits[:0]
+		if present {
+			entries := table[hashJoinFNV1a(key)]
+			for j := range entries {
+				ok, err := probeEntry(&entries[j], key, m)
+				if err != nil {
+					return nil, err
+				}
+				if ok {
+					hits = append(hits, entries[j].pos)
+				}
+			}
+		}
+		if len(hits) == 0 && p.joins[0].kind != joinLeft {
+			continue
+		}
+		matched := false
+		if matches != nil && len(hits) > typedBatchRows {
+			db.laneTools().typed.multiWindowProbes++
+		}
+		// A batch may still trap in the residual. Leave that chunk and
+		// its suffix to the ordered evaluator at the first failed probe.
+		for matches != nil && len(hits) > 0 {
+			n := min(len(hits), typedBatchRows)
+			kept, ok, err := matches.emit(left, i, right, hits[:n], p.rels[driver].offset, p.rels[inner].offset, out, m)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				db.laneTools().typed.replayed++
+				break
+			}
+			matched = matched || kept
+			hits = hits[n:]
+		}
+		if len(hits) == 0 && (matched || p.joins[0].kind != joinLeft) {
+			continue
+		}
+		left.readInto(i, row[p.rels[driver].offset:])
+		for _, j := range hits {
+			if err := m.PollStep(); err != nil {
+				return nil, err
+			}
+			right.readInto(j, row[p.rels[inner].offset:])
+			if on != nil {
+				ok, err := on.evalFilter(row, env, m)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					continue
+				}
+			}
+			if err := out.pushMatch(row); err != nil {
+				return nil, err
+			}
+			matched = true
+		}
+		if !matched && p.joins[0].kind == joinLeft {
+			for j := range right.types {
+				row[p.rels[inner].offset+j] = NullValue()
+			}
+			if err := out.pushMatch(row); err != nil {
+				return nil, err
+			}
+		}
+	}
+	inputs[0].close()
+	inputs[1].close()
+	db.laneTools().typed.joined++
+	return out, nil
+}
+
+func (r *typedRelation) readInto(pos int, row storedRow) {
+	b := &r.blocks[pos/typedBatchRows]
+	for j := range b.columns {
+		row[j] = b.columns[j].value(pos % typedBatchRows)
+	}
+}
+
+func (s *rowSpool) pushMatch(row storedRow) error {
+	if ok, err := s.admitTyped(memRowBytes(row)); err != nil {
+		return err
+	} else if ok {
+		s.native.source.appendRow(row)
+		return nil
+	}
+	return s.push(append(storedRow(nil), row...))
+}
+
+// Recheck ON with the same native predicate used by WHERE. Gather one
+// probe's matching build ordinals into logical FROM order, even when
+// the physical driver is the second relation.
+type typedMatches struct {
+	typedExpressions
+	input typedBatch
+	on    *leafPredicate
+}
+
+func bindMatches(p *selectPlan, env *evalEnv, types []colType, on *rExpr) *typedMatches {
+	x := &typedMatches{}
+	x.nativeInputs = true
+	mask := append(append([]bool(nil), p.relMasks[0]...), p.relMasks[1]...)
+	var bound int64
+	x.on = x.predicate(on, types, mask, env, true, &bound)
+	if x.on == nil {
+		return nil
+	}
+	x.input, _ = newTypedBatch(types)
+	return x
+}
+
+func (x *typedMatches) emit(left *typedRelation, pos int, right *typedRelation, hits []int, lo, ro int, out *rowSpool, m *costMeter) (bool, bool, error) {
+	b := &x.input
+	b.rows = len(hits)
+	for j := range left.types {
+		src, i := left.slot(pos, j)
+		col := &b.columns[lo+j]
+		clear(col.nulls[:])
+		for at := range hits {
+			col.copySlot(at, src, i)
+		}
+	}
+	right.gather(b.columns[ro:], hits)
+	x.loadBlock(b)
+	pb := predicateBatch{native: &x.batch, rows: b.rows}
+	var active [4]uint64
+	selectionWords(&active, nil, b.rows, false)
+	keep := x.on.eval(&pb, &active, b.rows).yes
+	if pb.failed {
+		return false, false, nil
+	}
+	m.Charge(pb.charge + x.batch.extra)
+	for i := range hits {
+		if err := m.PollStep(); err != nil {
+			return false, false, err
+		}
+		if keep[i/64]&(uint64(1)<<(63-i%64)) == 0 {
+			continue
+		}
+		size := memoryRow + int64(len(b.columns))*memoryValue
+		for j := range b.columns {
+			if c := &b.columns[j]; c.text != nil {
+				size += int64(len(c.text[i]))
+			}
+		}
+		if ok, err := out.admitTyped(size); err != nil {
+			return false, false, err
+		} else if ok {
+			// Both source relations already own immutable payloads.
+			dst, at := out.native.source.appendSlot()
+			for j := range dst {
+				dst[j].copySlot(at, &b.columns[j], i)
+			}
+		} else if err := out.push(b.row(i)); err != nil {
+			return false, false, err
+		}
+	}
+	return selectedCount(&keep) > 0, true, nil
+}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -97,25 +98,27 @@ type Config struct {
 
 // Result is one JSONL line (spec/design/benchmarks.md §6); field order is the contract.
 type Result struct {
-	Schema      int    `json:"schema"`
-	Bench       string `json:"bench"`
-	Dataset     string `json:"dataset"`
-	Engine      string `json:"engine"`
-	Lang        string `json:"lang"`
-	Variant     string `json:"variant"`
-	Iterations  int    `json:"iterations"`
-	Warmup      int    `json:"warmup"`
-	Readers     int    `json:"readers"` // concurrent_read: reader count; 0 for the other kinds
-	TotalNs     int64  `json:"total_ns"`
-	NsPerOp     int64  `json:"ns_per_op"`
-	MinNs       int64  `json:"min_ns"`
-	P50Ns       int64  `json:"p50_ns"`
-	P90Ns       int64  `json:"p90_ns"`
-	P99Ns       int64  `json:"p99_ns"`
-	RowsTotal   int64  `json:"rows_total"`
-	Checksum    string `json:"checksum"`
-	Fingerprint string `json:"fingerprint"`
-	StartedAt   string `json:"started_at"`
+	Schema      int     `json:"schema"`
+	Bench       string  `json:"bench"`
+	Dataset     string  `json:"dataset"`
+	Engine      string  `json:"engine"`
+	Lang        string  `json:"lang"`
+	Variant     string  `json:"variant"`
+	Iterations  int     `json:"iterations"`
+	Warmup      int     `json:"warmup"`
+	Readers     int     `json:"readers"` // concurrent_read: reader count; 0 for the other kinds
+	AllocsPerOp float64 `json:"allocs_per_op,omitempty"`
+	BytesPerOp  float64 `json:"bytes_per_op,omitempty"`
+	TotalNs     int64   `json:"total_ns"`
+	NsPerOp     int64   `json:"ns_per_op"`
+	MinNs       int64   `json:"min_ns"`
+	P50Ns       int64   `json:"p50_ns"`
+	P90Ns       int64   `json:"p90_ns"`
+	P99Ns       int64   `json:"p99_ns"`
+	RowsTotal   int64   `json:"rows_total"`
+	Checksum    string  `json:"checksum"`
+	Fingerprint string  `json:"fingerprint"`
+	StartedAt   string  `json:"started_at"`
 }
 
 // Run executes every corpus bench that matches the filter and applies to cfg.Engine,
@@ -134,10 +137,15 @@ func Run(cfg Config, corpusDir, dataDir, filter string) ([]Result, error) {
 		return nil, err
 	}
 
+	// A comma-separated list selects exact control names in corpus order.
+	var names []string
+	if strings.Contains(filter, ",") {
+		names = strings.Split(filter, ",")
+	}
 	var results []Result
 	for i := range corpus.Bench {
 		b := &corpus.Bench[i]
-		if filter != "" && !strings.Contains(b.Name, filter) {
+		if len(names) > 0 && !slices.Contains(names, b.Name) || len(names) == 0 && !strings.Contains(b.Name, filter) {
 			continue
 		}
 		if !b.RunsOn(cfg.Engine) {
@@ -152,6 +160,9 @@ func Run(cfg Config, corpusDir, dataDir, filter string) ([]Result, error) {
 			return nil, fmt.Errorf("bench %q: %w", b.Name, err)
 		}
 		results = append(results, r)
+	}
+	if len(names) > 0 && len(results) != len(names) {
+		return nil, fmt.Errorf("wanted %d controls, ran %d", len(names), len(results))
 	}
 	return results, nil
 }
@@ -317,10 +328,21 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 			return res, fmt.Errorf("warmup: %w", err)
 		}
 	}
+	measure := os.Getenv("JED_BENCH_ALLOCS") == "1"
+	var before, after runtime.MemStats
+	if measure {
+		runtime.ReadMemStats(&before)
+	}
 	for i := 0; i < b.Iterations; i++ {
 		if err := iter(true); err != nil {
 			return res, err
 		}
+	}
+
+	if measure {
+		runtime.ReadMemStats(&after)
+		res.AllocsPerOp = float64(after.Mallocs-before.Mallocs) / float64(b.Iterations)
+		res.BytesPerOp = float64(after.TotalAlloc-before.TotalAlloc) / float64(b.Iterations)
 	}
 
 	// Write kinds: the checksum is the post-run sanity count(*) (§6) — rollbacks held /

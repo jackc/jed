@@ -1,11 +1,17 @@
 package jed
 
-import "math/bits"
+import (
+	"math"
+	"math/bits"
+)
 
 // The table lives across pulls. The native fold may be retired at any
 // batch boundary, leaving ordinary accumulators for the remaining rows.
 type pipelineGroups struct {
-	*inlinePipeline
+	pipeline       *inlinePipeline
+	plan           *selectPlan
+	env            *evalEnv
+	meter          *costMeter
 	own            *blockingOwner
 	charge         *stateCharge
 	bounded        bool
@@ -18,19 +24,24 @@ type pipelineGroups struct {
 	keyExprs       []*typedExpr
 }
 
+func newBatchGroups(plan *selectPlan, env *evalEnv, m *costMeter, bounded bool) pipelineGroups {
+	g := pipelineGroups{plan: plan, env: env, meter: m, charge: m.stateCharge(), keys: make([]Value, len(plan.groupKeys)), bounded: bounded}
+	g.base = memEntryBytes(g.keys)
+	if g.bounded {
+		g.base = laneGroupBaseBytes(plan.aggSpecs, env.exec.session.timeZone) + int64(len(g.keys)-1)*memoryValue
+	}
+	return g
+}
+
 func (p *inlinePipeline) grouped() (emitter, error) {
 	db, m := p.env.exec, p.child.meter
-	g := pipelineGroups{
-		inlinePipeline: p, own: &blockingOwner{db: db}, charge: m.stateCharge(),
-		keys: make([]Value, len(p.plan.groupKeys)), index: newLaneGroupIndex(), bounded: db.boundedBlockingEligible(p.plan),
-	}
+	g := newBatchGroups(p.plan, p.env, m, db.boundedBlockingEligible(p.plan))
+	g.pipeline = p
+	g.own = &blockingOwner{db: db}
+	g.index = newLaneGroupIndex()
 	var escaped *rowSpool
 	defer func() { g.own.closeAll(escaped) }()
 	defer g.charge.releaseAll()
-	g.base = memEntryBytes(g.keys)
-	if g.bounded {
-		g.base = laneGroupBaseBytes(p.plan.aggSpecs, db.session.timeZone) + int64(len(g.keys)-1)*memoryValue
-	}
 	if err := p.foldBatches(nil, &g); err != nil {
 		return emitter{}, err
 	}
@@ -47,18 +58,9 @@ func (p *inlinePipeline) grouped() (emitter, error) {
 		}
 		return db.emitGroupSpool(p.plan, out, p.env, m, g.own, &escaped)
 	}
-	rows := make([]storedRow, len(g.table))
-	for i := range g.table {
-		group := &g.table[i]
-		var err error
-		if g.fold != nil {
-			rows[i], err = g.fold.finalizeDense(i, group, db.session.timeZone, m)
-		} else {
-			rows[i], err = finalizeGroup(group.keys(), group.accs)
-		}
-		if err != nil {
-			return emitter{}, err
-		}
+	rows, err := g.finish()
+	if err != nil {
+		return emitter{}, err
 	}
 	g.charge.releaseAll()
 	if g.bounded {
@@ -77,7 +79,7 @@ func (p *inlinePipeline) grouped() (emitter, error) {
 }
 
 func (g *pipelineGroups) resumeRows() error {
-	m := g.child.meter
+	m := g.meter
 	if g.fold != nil {
 		// A declined probe can leave provisional ordinals in either index.
 		// Only committed keys are published to the row reader.
@@ -92,7 +94,7 @@ func (g *pipelineGroups) resumeRows() error {
 		g.fold = nil
 	}
 	for {
-		ok, err := g.nextInput()
+		ok, err := g.pipeline.nextInput()
 		if err != nil || !ok {
 			return err
 		}
@@ -100,10 +102,10 @@ func (g *pipelineGroups) resumeRows() error {
 			return err
 		}
 		for j, col := range g.plan.groupKeys {
-			if col < len(g.input) {
-				g.keys[j] = g.input[col]
+			if col < len(g.pipeline.input) {
+				g.keys[j] = g.pipeline.input[col]
 			} else {
-				v, err := g.plan.groupExprs[col-len(g.input)].eval(g.input, g.env, m)
+				v, err := g.plan.groupExprs[col-len(g.pipeline.input)].eval(g.pipeline.input, g.env, m)
 				if err != nil {
 					return err
 				}
@@ -120,7 +122,7 @@ func (g *pipelineGroups) resumeRows() error {
 }
 
 func (g *pipelineGroups) foldRow() error {
-	db, m := g.env.exec, g.child.meter
+	db, m := g.env.exec, g.meter
 	zone := db.session.timeZone
 	var state storedRow
 	var accs []*acc
@@ -154,7 +156,7 @@ func (g *pipelineGroups) foldRow() error {
 		v := NullValue()
 		if spec.operand != nil {
 			var err error
-			v, err = spec.operand.eval(g.input, g.env, m)
+			v, err = spec.operand.eval(g.pipeline.input, g.env, m)
 			if err != nil {
 				return err
 			}
@@ -365,13 +367,13 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 }
 
 func (g *pipelineGroups) accumulate(r *typedReader, kept int) error {
-	m := g.child.meter
+	m := g.meter
 	for range kept {
 		if err := m.PollStep(); err != nil {
 			return err
 		}
 	}
-	m.Charge(int64(kept)*r.cost + g.fold.hashCharge)
+	m.Charge(int64(kept)*r.cost + r.batch.extra + g.fold.hashCharge)
 	if r.extrema != nil {
 		r.extrema.commit(nil, g.table, m)
 	}
@@ -390,4 +392,62 @@ func (c *batchColumn) groupWords(n int, words *[typedBatchRows]uint64) {
 	} else {
 		c.order64(words[:n])
 	}
+}
+
+func (g *pipelineGroups) finish() ([]storedRow, error) {
+	rows := make([]storedRow, len(g.table))
+	for i := range g.table {
+		group := &g.table[i]
+		var err error
+		if g.fold != nil {
+			rows[i], err = g.fold.finalizeDense(i, group, g.env.exec.session.timeZone, g.meter)
+		} else {
+			rows[i], err = finalizeGroup(group.keys(), group.accs)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
+}
+
+// The sealed input can be traversed again. A speculative trap or a
+// group table that would spill returns to the original blocking fold,
+// before any group or aggregate has been published.
+func (r *typedReader) groupRows(m *costMeter, bounded bool) ([]storedRow, bool, error) {
+	if int64(r.count) > math.MaxUint32 {
+		return nil, false, nil
+	}
+	g := newBatchGroups(r.plan, r.env, m, bounded)
+	defer g.charge.releaseAll()
+	tools := &r.env.exec.laneTools().typed
+	if !g.bind(r, r.source.types) {
+		tools.declinedExpression++
+		return nil, false, nil
+	}
+	mark := m.mark()
+	for k := range r.source.blocks {
+		active := &r.selected[k]
+		n := selectedCount(active)
+		if n == 0 {
+			continue
+		}
+		r.loadBlock(&r.source.blocks[k])
+		if !g.evaluateKeys(r, active) || !r.evaluate(active) {
+			tools.replayed++
+			m.rewind(mark)
+			return nil, false, nil
+		}
+		if !g.prepare(r, *active, n) {
+			tools.declinedBudget++
+			m.rewind(mark)
+			return nil, false, nil
+		}
+		if err := g.accumulate(r, n); err != nil {
+			return nil, false, err
+		}
+	}
+	tools.grouped++
+	rows, err := g.finish()
+	return rows, true, err
 }

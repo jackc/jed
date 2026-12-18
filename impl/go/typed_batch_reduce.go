@@ -7,6 +7,24 @@ import (
 	"simd"
 )
 
+// Common reduction admission for storage, inline and materialized
+// readers. Each source separately validates its encoding and lifetime.
+func batchReduction(s *aggSpec, t *colType) bool {
+	switch s.plan {
+	case planCount, planMin, planMax:
+		return leafIntegerLayout(t) || leafFloatType(t) || textAggregate(s, t)
+	case planSumInt:
+		return leafIntegerLayout(t) && !t.Scalar.isClass(layoutInt64)
+	case planSumDecimal:
+		return leafIntegerLayout(t) && t.Scalar.isClass(layoutInt64)
+	case planAvg:
+		return leafIntegerLayout(t)
+	case planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64:
+		return leafFloatType(t)
+	}
+	return false
+}
+
 // Both group strategies use binary64 inputs to the ordered reductions.
 // Widen real only after rounding the expression at its declared width.
 func (c *batchColumn) floats(scratch []float64) []float64 {

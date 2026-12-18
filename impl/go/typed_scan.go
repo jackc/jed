@@ -54,7 +54,8 @@ func compileTypedScan(plan *selectPlan, store *tableStore, env *evalEnv, offset 
 			s.projectCost += o.expr.cost
 		}
 	}
-	s.maxCost += s.projectCost
+	s.maxCost += s.projectCost + s.branchBound
+	s.batch.perRow = &s.charges
 	return s
 }
 

@@ -4162,3 +4162,17 @@ The [query-stage profile](../../bench/ts/results/2026-10-19-query-profile/report
 Node/Chromium baseline, timer calibration, additive timing breakdown and both threads' CPU
 profiles. The [profiling harness notes](../../bench/ts/profile/README.md) document boundaries and
 reproduction. This investigation changes no production scheduler, codec or transport limits.
+
+### Go execution controls
+
+Run `mise run bench:go-controls <fresh-directory>` on a quiet machine.
+Each run builds the pure Go harness unless CONTROL_BIN points to a saved
+binary. The comma-separated filter selects exact names from the shared
+corpus and rejects missing results. All controls use scratch databases.
+Alternate build order, use the same CPU and compare directories with
+`mise run bench:diff`. Check every checksum before comparing medians.
+The directory also records executable bytes and, where available, section
+sizes. JED_BENCH_ALLOCS=1 samples Go runtime counters outside the measured
+loop. The optional allocs_per_op and bytes_per_op include parameter and
+checksum work and process background allocations, excluding warmup and
+setup. See the [execution review](go-typed-execution.md) for the baseline.

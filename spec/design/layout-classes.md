@@ -548,7 +548,23 @@ drain leaves the unused suffix uncharged. When materializing a stream,
 admit each output row individually. Buffered bare projections retain
 the original gather and its memory charge.
 
-**Go numeric results between operators.** At an existing materialization
+An integer comparison bound made from parameters, literals and built-in
+integer arithmetic can be evaluated once per execution. Keep the original
+per-reached-row charge. If evaluation traps, leave the expression to
+normal evaluation so a skipped comparison still raises no error.
+
+**Go conditional expressions.** Bind numeric CASE, COALESCE, NULLIF and
+casts to the same scratch slots as arithmetic. A CASE condition has
+three-valued expression semantics. Only TRUE consumes the row. COALESCE
+removes a row after its first present argument. NULLIF reaches both
+arguments even if its first is NULL. The operator charges once per input
+row and child work accrues only on its active positions. Bound speculative
+windows by all possible branches, retaining exact per-position charges for
+lazy delivery. Reuse the checked conversion rules for narrowing, integer
+range, float rounding and NaN. A failed probe leaves the original ordered
+evaluation to decide the first observable error.
+
+**Go typed results between operators.** At an existing materialization
 boundary a derived table, expression subquery or CTE may deliver owned
 batches in result order. Compact the surviving positions into these
 batches, copying NULL bits and native values before the producer reuses
@@ -566,8 +582,20 @@ An expression subquery still checks scalar cardinality after execution
 and converts membership results in order. A consumer requiring rows can
 read them from the same result without rerunning the producer.
 
-The initial consumers are single-input numeric filters, projections
-and whole-table reductions with fixed-size state. For a spillable
+A materialized block also owns its UTF-8 payloads. Charge each touched
+payload by its byte length, including when projecting aliases or reading
+a CTE with a different mask. A borrowed span can be retained only after
+copying it or establishing immutable ownership. Missing and empty spans
+remain distinct.
+
+A reader of an already buffered input can order private row ordinals.
+Use the same comparison, NULL placement and sort-key charges as the
+ordinary sorter. Original position breaks ties. When the planner chose
+top-k, retain the best k positions in a heap. Apply OFFSET and LIMIT
+before projection and gather at most one output block at a time.
+Collated and computed order keys keep their existing sorters.
+
+Consumers include single-input filters, projections and reductions. For a spillable
 aggregate, keep the batches only while the logical spool fits both
 budgets. If it does not fit, replay its rows through normal admission
 and spill in order. With an active query-memory limit the filtered
@@ -575,7 +603,32 @@ spool admits rows individually to preserve its exact peak. A statement
 or lifetime cost ceiling keeps the ordinary parent evaluation. Point
 lookups and windows of at most one row skip batch allocation.
 
-For a [pipelined LIMIT](cost.md#limit-across-one-inline-relation), the
+A resident grouped reader can reuse the inline group index and
+accumulators for a single ordinary grouping set. Complete WHERE first.
+If a probe would spill or a speculative calculation fails, discard the
+private group table, restore the meter and traverse the sealed input
+through the ordinary grouped fold. A query-memory ceiling keeps grouped
+admission on the original path. The aggregate and sort output can be
+retained in owned blocks for the next reader.
+
+**Go resident hash joins.** For eligible two-table inner and left hash
+joins in the bounded executor, load the touched base columns into owned
+blocks. A build entry retains canonical framed key bytes and its row
+ordinal. Use the existing key codecs, hash and full collision checks.
+Charge every component even when another is NULL. Visit matches in
+build order within each probe. Recheck the complete residual ON before
+NULL extension. The same indirect gather as ordering can supply a native
+predicate batch and a downstream aggregate. On a failed predicate
+probe, resume at the first uncommitted candidate. Preserve the original
+logical sizes for driver placement, hash entries and result spools.
+Switch to ordinary spill before exceeding the corresponding budget.
+Active query-memory or cost ceilings keep per-row operation.
+
+Per-session diagnostics record materialization, path choices, declines
+and replay for implementation tests. They affect neither EXPLAIN nor the
+public API. See the [review and control suite](go-typed-execution.md).
+
+**Inline consumers.** For a [pipelined LIMIT](cost.md#limit-across-one-inline-relation), the
 producer can use the streaming typed scan. It hands one projected row
 to the parent and may reuse that row after the parent has filtered and
 projected it. No owned intermediate batches are required. Recheck cost

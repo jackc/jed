@@ -28,6 +28,7 @@ func compileLeafFilter(plan *selectPlan, types []colType, env *evalEnv) (leafFil
 	}
 	if len(program.batch.columns) != 0 {
 		p.native = &program
+		p.selection.charge += program.branchBound
 		p.logic, p.selection.filtered = test, true
 	} else if test.kind == reCompare && test.bytes == nil && !test.floating && types[test.column].keyAt == 0 && !types[test.column].Scalar.isClass(layoutInt64) {
 		p.predicate, p.selection = test.column, test.test.narrow()
@@ -101,6 +102,11 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 				return nil
 			}
 			if p.bindComputed(program, e, types, env) {
+				// Branch tests have no scan mask and need a fixed per-row
+				// bound. A text NULL test still has a fixed charge.
+				if mask == nil && e.kind == reCompare && program.batch.columns[p.computed.left.slot].class == layoutVarbytes {
+					return nil
+				}
 				break
 			}
 		} else if e.kind == reCompare {
@@ -261,6 +267,9 @@ func (p *leafFilter) selectRows(l *paxLeaf, first, rows int, match *[32]byte) (i
 		for i, word := range result.yes {
 			binary.BigEndian.PutUint64(match[8*i:], word)
 		}
+	}
+	if b.native != nil {
+		b.charge += b.native.extra
 	}
 	return count, b.charge, true
 }

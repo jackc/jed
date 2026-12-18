@@ -78,7 +78,10 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 				return leafPlan{}, false
 			}
 			t := &types[s.operand.index]
-			if textAggregate(s, t) {
+			if !batchReduction(s, t) {
+				return leafPlan{}, false
+			}
+			if leafTextKey(t) {
 				// A text grouping key already supplies COUNT through its ordinal.
 				if s.plan == planCount && slices.Contains(plan.groupKeys, s.operand.index) {
 					continue
@@ -98,13 +101,7 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 				f.mode = leafMulti
 				continue
 			}
-			if s.plan == planSumInt && t.Scalar.isClass(layoutInt64) {
-				return leafPlan{}, false
-			}
 			if s.plan == planSumDecimal {
-				if !t.Scalar.isClass(layoutInt64) {
-					return leafPlan{}, false
-				}
 				decimalSums++
 			}
 			if c != s.operand.index {
@@ -151,6 +148,38 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 	return leafPlan{column: c, leafFilter: filter}, true
 }
 
+// A parameter-only arithmetic bound, such as $1 + 15, is constant for
+// this execution. Probe only built-in integer arithmetic. A trap declines
+// the binding so a short circuit or an empty scan can still hide it.
+func integerBound(e *rExpr) bool {
+	if e.kreg != nil {
+		return false
+	}
+	switch e.kind {
+	case reConstInt, reParam:
+		return true
+	case reNeg:
+		return e.result.IsInteger() && integerBound(e.operand)
+	case reArith:
+		return e.result.IsInteger() && integerBound(e.lhs) && integerBound(e.rhs)
+	}
+	return false
+}
+
+func wordOperand(e *rExpr, env *evalEnv) (Value, int64, bool) {
+	switch e.kind {
+	case reConstInt, reConstHost, reConstFloat32, reConstFloat64, reParam:
+		return constantOperand(e, env)
+	case reNeg, reArith:
+		if integerBound(e) {
+			m := newMeterWithLimit(foldCostLimit)
+			v, err := e.eval(nil, env, m)
+			return v, m.Accrued, err == nil
+		}
+	}
+	return Value{}, 0, false
+}
+
 // Bind the comparison once per execution, since the same plan can run with
 // different parameters.
 func compileWordComparison(e *rExpr, types []colType, env *evalEnv) (int, wordTest, bool) {
@@ -165,12 +194,7 @@ func compileWordComparison(e *rExpr, types []colType, env *evalEnv) (int, wordTe
 	if col.kind != reColumn || c < 0 || c >= len(types) {
 		return 0, wordTest{}, false
 	}
-	switch other.kind {
-	case reConstInt, reConstHost, reConstFloat32, reConstFloat64, reParam:
-	default:
-		return 0, wordTest{}, false
-	}
-	v, charge, ok := constantOperand(other, env)
+	v, charge, ok := wordOperand(other, env)
 	if !ok {
 		return 0, wordTest{}, false
 	}

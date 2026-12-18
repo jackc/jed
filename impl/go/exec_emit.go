@@ -341,7 +341,7 @@ func (em emitter) drainEager(db *engine, plan *selectPlan, outer []storedRow, pa
 			}
 			out = append(out, row)
 		}
-		meter.releaseQuery(int64(em.typed.count) * em.typed.source.rowBytes())
+		meter.releaseQuery(em.typed.retained)
 		return out, nil
 	case emitFinal:
 		return em.final, nil
@@ -725,8 +725,11 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 			if err := native.selectRows(meter); err != nil {
 				return emitter{}, err
 			}
-			meter.releaseQuery(int64(native.source.n-native.count) * native.source.rowBytes())
+			native.releaseRejected(meter)
 			if !plan.isAgg {
+				if len(plan.order) > 0 {
+					return native.ordered(meter)
+				}
 				return native.project(), nil
 			}
 		}
@@ -1092,6 +1095,24 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		if selectActualRootNode(plan) != "Filter" {
 			db.explainActual.recordParent("Filter", meter.Accrued)
 		}
+	}
+
+	if native != nil && len(plan.groupKeys) > 0 {
+		result, ok, err := native.groupRows(meter, false)
+		if err != nil {
+			return emitter{}, err
+		}
+		if ok {
+			if err := admitAggRows(result, meter); err != nil {
+				return emitter{}, err
+			}
+			meter.releaseQuery(native.retained)
+			return orderAggSyntheticRows(plan, result, env, meter)
+		}
+		if err := native.each(func(row storedRow) error { rows = append(rows, row); return nil }); err != nil {
+			return emitter{}, err
+		}
+		native = nil
 	}
 
 	// WINDOW stage (spec/design/window.md §5.2): a blocking operator over the post-WHERE rows,
@@ -1504,7 +1525,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		}
 		// Aggregation consumed the post-WHERE rows (memory.md §5.3).
 		if native != nil {
-			meter.releaseQuery(int64(native.count) * native.source.rowBytes())
+			meter.releaseQuery(native.retained)
 		}
 		releaseRowsMasked(meter, rows, memMask)
 		// HAVING: filter the grouped rows (after aggregation, before ORDER BY). The predicate is

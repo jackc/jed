@@ -1,12 +1,13 @@
 package jed
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"math/bits"
 )
 
-// A relationBuffer owns one materialized result. Numeric columns are dense
+// A relationBuffer owns one materialized result. Its columns are dense
 // in result order, independent of scratch or page lifetimes. A CTE may have
 // many readers, so neither its columns nor its row slice is filtered in place.
 type relationBuffer struct {
@@ -20,9 +21,8 @@ type typedRelation struct {
 	n      int
 }
 
-// Only a pipeline can borrow variable-width slots. Owned results use
-// the fixed-width row charge below.
-func batchSchema(types []resolvedType, borrowText bool) []colType {
+// Borrowed and owned results use the same resolved layouts.
+func batchSchema(types []resolvedType) []colType {
 	if len(types) == 0 || len(types) > maxTypedSlots {
 		return nil
 	}
@@ -33,7 +33,7 @@ func batchSchema(types []resolvedType, borrowText bool) []colType {
 			return nil
 		}
 		out[i].Scalar = st
-		if !st.IsInteger() && !st.IsFloat() && !(borrowText && leafTextKey(&out[i])) {
+		if _, ok := typedLayout(&out[i]); !ok {
 			return nil
 		}
 	}
@@ -42,6 +42,58 @@ func batchSchema(types []resolvedType, borrowText bool) []colType {
 
 func (r *typedRelation) rowBytes() int64 {
 	return memoryRow + int64(len(r.types))*memoryValue
+}
+
+// Retention is the one slot transfer that crosses a producer lifetime.
+// A present zero-length slice stays distinct from a NULL span.
+func (dst *batchColumn) retain(at int, src *batchColumn, i int) {
+	dst.transfer(at, src, i, true)
+}
+
+func (r *typedRelation) slot(pos, j int) (*batchColumn, int) {
+	return &r.blocks[pos/typedBatchRows].columns[j], pos % typedBatchRows
+}
+
+func (r *typedRelation) admitLast(m *costMeter) error {
+	if !m.queryMemoryActive() {
+		return nil
+	}
+	return m.reserveQuery(r.sizeAt(r.n-1, nil))
+}
+
+func (r *typedRelation) sizeAt(pos int, mask []bool) int64 {
+	n := r.rowBytes()
+	for j := range r.types {
+		if r.types[j].Scalar.IsText() && (j >= len(mask) || mask[j]) {
+			c, i := r.slot(pos, j)
+			n += int64(len(c.text[i]))
+		}
+	}
+	return n
+}
+
+func (r *typedRelation) measure(mask []bool, selected [][4]uint64) int64 {
+	var total int64
+	for k := range r.blocks {
+		b := &r.blocks[k]
+		n := b.rows
+		if selected != nil {
+			n = selectedCount(&selected[k])
+		}
+		total += int64(n) * r.rowBytes()
+		for j := range b.columns {
+			c := &b.columns[j]
+			if c.text == nil || j < len(mask) && !mask[j] {
+				continue
+			}
+			for i := range b.rows {
+				if selected == nil || selected[k][i/64]&(uint64(1)<<(63-i%64)) != 0 {
+					total += int64(len(c.text[i]))
+				}
+			}
+		}
+	}
+	return total
 }
 
 func (r *typedRelation) appendSlot() ([]batchColumn, int) {
@@ -63,12 +115,20 @@ func (r *typedRelation) appendRow(row []Value) {
 	}
 }
 
-// An integer constant may occupy a wider scratch slot than the SQL result.
 func (dst *batchColumn) copySlot(at int, src *batchColumn, i int) {
+	dst.transfer(at, src, i, false)
+}
+
+// An integer constant may occupy a wider scratch slot than the SQL result.
+func (dst *batchColumn) transfer(at int, src *batchColumn, i int, own bool) {
 	if dst.class == layoutVarbytes {
-		dst.text[at] = src.text[i]
+		payload := src.text[i]
+		if own {
+			payload = bytes.Clone(payload)
+		}
+		dst.text[at] = payload
 	}
-	if src.nulls[i/8]&(0x80>>(i%8)) != 0 {
+	if src.missing(i) {
 		dst.nulls[at/8] |= 0x80 >> (at % 8)
 		return
 	}
@@ -121,13 +181,13 @@ func (r relationBuffer) expand() []storedRow {
 
 func (r relationBuffer) bytes(acct queryAccount) int64 {
 	if r.native != nil {
-		return int64(r.native.n) * r.native.rowBytes()
+		return r.native.measure(nil, nil)
 	}
 	return measureRows(acct, r.rows)
 }
 
 // A reference owes the entire CTE scan before admission of its own
-// relation buffer. Numeric slots have constant size even under a mask.
+// relation buffer. Only touched text contributes payload bytes.
 func (r relationBuffer) readCTE(m *costMeter, mask []bool) error {
 	for range r.count() {
 		if err := m.Step(); err != nil {
@@ -138,7 +198,7 @@ func (r relationBuffer) readCTE(m *costMeter, mask []bool) error {
 	if m.queryMemoryActive() {
 		for i := range r.count() {
 			if r.native != nil {
-				if err := m.reserveQuery(r.native.rowBytes()); err != nil {
+				if err := m.reserveQuery(r.native.sizeAt(i, mask)); err != nil {
 					return err
 				}
 			} else if err := m.admitRowMasked(r.rows[i], mask); err != nil {
@@ -149,11 +209,11 @@ func (r relationBuffer) readCTE(m *costMeter, mask []bool) error {
 	return nil
 }
 
-// Keep ordinary results at operators that already own a different buffer
-// (sort, set operations, grouping). ANALYZE needs the original frames.
+// A completed grouping or sort may also publish owned blocks. Its blocking
+// phases and spill decisions still run before result admission.
 func (db *engine) relationSchema(q *queryPlan) []colType {
 	p := q.sel
-	if db.explainActual != nil || db.laneTools().relationsOff || p == nil || p.isAgg || p.hasWindow || p.distinct || p.distinctOn != 0 || len(p.rels) != 1 || p.rels[0].srf != nil || len(p.order) > 0 && !p.phys.pkOrdered {
+	if db.explainActual != nil || db.laneTools().relationsOff || p == nil || p.isAgg && len(p.groupKeys) == 0 || p.hasWindow || p.distinct || p.distinctOn != 0 || len(p.rels) != 1 || p.rels[0].srf != nil {
 		return nil
 	}
 	// A whole-key lookup or a one-row window cannot amortize a block.
@@ -163,13 +223,18 @@ func (db *engine) relationSchema(q *queryPlan) []colType {
 	if b := p.phys.relBounds[0]; b != nil && b.pk != nil && len(b.pk.eqCols) == b.pk.memberCount && len(b.pk.rangeTerms) == 0 {
 		return nil
 	}
-	return batchSchema(p.columnTypes, false)
+	types := batchSchema(p.columnTypes)
+	if types == nil {
+		db.laneTools().typed.declinedLayout++
+	}
+	return types
 }
 
 func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, ctes cteCtx) (relationBuffer, int64, error) {
 	types := db.relationSchema(q)
 	if types == nil {
 		r, err := db.execQueryPlan(q, outer, params, ctes)
+		db.laneTools().typed.materializedRows += uint64(len(r.rows))
 		return relationBuffer{rows: rowsFromValues(r.rows)}, r.cost, err
 	}
 	p := q.sel
@@ -192,12 +257,12 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 			if err = m.Guard(); err != nil {
 				break
 			}
-			if err = m.reserveQuery(dest.rowBytes()); err != nil {
-				break
-			}
 			cols, at := dest.appendSlot()
 			for j, c := range em.projCols {
 				cols[j].put(at, em.cols[c][i])
+			}
+			if err = dest.admitLast(m); err != nil {
+				break
 			}
 		}
 		em.colCharge.releaseAll()
@@ -214,6 +279,7 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 		return relationBuffer{}, 0, err
 	}
 	db.laneTools().relations++
+	db.laneTools().typed.materializedBlocks += uint64(len(dest.blocks))
 	return relationBuffer{native: dest}, m.Accrued, nil
 }
 
@@ -223,6 +289,7 @@ type typedReader struct {
 	source   *typedRelation
 	selected [][4]uint64
 	count    int
+	retained int64 // logical bytes before slicing the projection window
 	typedExpressions
 	filter   *leafPredicate
 	roots    []*typedExpr
@@ -233,17 +300,19 @@ type typedReader struct {
 	env      *evalEnv
 }
 
-func (r *typedReader) loadBlock(b *typedBatch) {
+func (r *typedExpressions) loadBlock(b *typedBatch) {
 	r.batch.rows = b.rows
+	r.batch.extra = 0
 	for _, in := range r.inputs {
 		r.batch.columns[in.expr.slot] = b.columns[in.column]
 	}
 }
 
-// Only single-input consumers with no intervening reorder can read the
-// incoming ordinal directly. Pushed predicates in the body already ran.
+// Pushed predicates in the body already ran. A sort operates on a
+// private vector of source ordinals after the complete filter pass.
 func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedReader, error) {
-	if len(p.groupKeys) != 0 || db.explainActual != nil || db.laneTools().relationsOff || !m.canBatchCosts() || len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow || p.distinct || p.distinctOn != 0 || len(p.order) != 0 || p.whereContradiction() {
+	if db.explainActual != nil || db.laneTools().relationsOff || !m.canBatchCosts() || len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow || p.distinct || p.distinctOn != 0 || p.whereContradiction() || !typedConsumerShape(p, m) {
+		db.laneTools().typed.declinedShape++
 		return nil, nil
 	}
 	rel := p.rels[0]
@@ -280,6 +349,7 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 	}
 	r := bindTypedReader(p, env, types)
 	if r == nil {
+		db.laneTools().typed.declinedExpression++
 		return nil, nil
 	}
 	if buf.native != nil {
@@ -293,9 +363,16 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 		}
 		m.Charge(cost)
 		buf = result
+		if m.queryMemoryActive() {
+			m.releaseQuery(buf.native.measure(nil, nil) - buf.native.measure(p.relMasks[0], nil))
+		}
+	}
+	if r.branchBound != 0 {
+		db.laneTools().typed.conditional++
 	}
 	r.source = buf.native
 	r.count = r.source.n
+	r.retained = r.source.measure(p.relMasks[0], nil)
 	db.laneTools().readers++
 	return r, nil
 }
@@ -306,7 +383,11 @@ func bindTypedReader(p *selectPlan, env *evalEnv, types []colType) *typedReader 
 	r.nativeInputs = true
 	if f := p.postJoinFilter(); f != nil {
 		var bound int64
-		r.filter = r.predicate(f, types, p.relMasks[0], env, true, &bound)
+		mask := p.relMasks[0]
+		if len(p.relMasks) > 1 {
+			mask = append(append([]bool(nil), mask...), p.relMasks[1]...)
+		}
+		r.filter = r.predicate(f, types, mask, env, true, &bound)
 		if r.filter == nil {
 			return nil
 		}
@@ -351,6 +432,7 @@ func (r *typedReader) selectRows(m *costMeter) error {
 		pb := predicateBatch{native: &r.batch, rows: b.rows}
 		found := r.filter.eval(&pb, active, b.rows)
 		if pb.failed {
+			r.env.exec.laneTools().typed.replayed++
 			*active = [4]uint64{}
 			for i := range b.rows {
 				keep, err := r.plan.postJoinFilter().evalFilter(b.row(i), r.env, m)
@@ -362,7 +444,7 @@ func (r *typedReader) selectRows(m *costMeter) error {
 				}
 			}
 		} else {
-			m.Charge(pb.charge)
+			m.Charge(pb.charge + r.batch.extra)
 			*active = found.yes
 		}
 		r.count -= b.rows - selectedCount(active)
@@ -383,6 +465,9 @@ type typedProjection struct {
 	*typedReader
 	block, at int
 	replay    bool
+	charges   *[typedBatchRows]int64
+	order     []int
+	gather    typedBatch
 }
 
 // Slice the selection after filtering. Defer all projection, including
@@ -420,12 +505,23 @@ func (r *typedReader) project() emitter {
 }
 
 func (p *typedProjection) next(m *costMeter, dest *typedRelation) ([]Value, error) {
-	for p.block < len(p.source.blocks) {
-		b := &p.source.blocks[p.block]
+	for p.block < len(p.selected) {
+		b := p.inputBlock()
 		active := &p.selected[p.block]
 		if p.at == 0 {
 			p.loadBlock(b)
+			if p.branchBound > 0 {
+				if p.charges == nil {
+					p.charges = new([typedBatchRows]int64)
+				} else {
+					clear(p.charges[:])
+				}
+				p.batch.perRow = p.charges
+			}
 			p.replay = !p.evaluate(active)
+			if p.replay {
+				p.env.exec.laneTools().typed.replayed++
+			}
 		}
 		for p.at < b.rows {
 			i := p.at
@@ -438,16 +534,17 @@ func (p *typedProjection) next(m *costMeter, dest *typedRelation) ([]Value, erro
 			}
 			m.Charge(costs.RowProduced)
 			if !p.replay {
-				m.Charge(p.cost)
+				cost := p.cost
+				if p.charges != nil {
+					cost += p.charges[i]
+				}
+				m.Charge(cost)
 				if dest != nil {
-					if err := m.reserveQuery(dest.rowBytes()); err != nil {
-						return nil, err
-					}
 					cols, at := dest.appendSlot()
 					for j, x := range p.roots {
-						cols[j].copySlot(at, &p.batch.columns[x.slot], i)
+						cols[j].retain(at, &p.batch.columns[x.slot], i)
 					}
-					return nil, nil
+					return nil, dest.admitLast(m)
 				}
 				out := make([]Value, len(p.roots))
 				for j, x := range p.roots {
@@ -484,7 +581,7 @@ func (p *typedProjection) drain(dest *typedRelation, m *costMeter, n int64) erro
 			return err
 		}
 	}
-	m.releaseQuery(int64(p.count) * p.source.rowBytes())
+	m.releaseQuery(p.retained)
 	return nil
 }
 
@@ -496,20 +593,13 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 	}
 	r.operands = make([]colType, len(p.aggSpecs))
 	for j, spec := range p.aggSpecs {
-		if spec.distinct || spec.order != nil || spec.filter != nil {
+		if !vectorizedSpecEligible(&spec) {
 			return false
 		}
 		r.cost += costs.AggregateAccumulate
-		switch spec.plan {
-		case planCountStar:
+		if spec.plan == planCountStar {
 			r.roots = append(r.roots, nil)
 			continue
-		case planCount, planSumInt, planSumDecimal, planAvg, planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64, planMin, planMax:
-		default:
-			return false
-		}
-		if spec.operand == nil {
-			return false
 		}
 		if spec.operand.kind == reColumn {
 			r.operands[j] = types[spec.operand.index]
@@ -518,12 +608,10 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 		} else {
 			return false
 		}
-		var x *typedExpr
-		if spec.plan == planCount || textAggregate(&spec, &r.operands[j]) {
-			x = r.bindProjection(spec.operand, types, r.env)
-		} else {
-			x = r.bind(spec.operand, types, r.env)
+		if !batchReduction(&spec, &r.operands[j]) {
+			return false
 		}
+		x := r.bindProjection(spec.operand, types, r.env)
 		if x == nil {
 			return false
 		}
@@ -583,7 +671,7 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 			return err
 		}
 	}
-	m.Charge(int64(n) * r.cost)
+	m.Charge(int64(n)*r.cost + r.batch.extra)
 	if r.extrema != nil {
 		r.extrema.prepare(*active, accs, nil, nil)
 		r.extrema.commit(accs, nil, m)
@@ -644,7 +732,7 @@ func (r relationBuffer) values(rowValued bool) []Value {
 // A typed spool is sealed at admission. The entire logical spool must
 // fit. If either bound declines, push individual rows through normal spill.
 func (s *rowSpool) keepTyped(r *typedReader) bool {
-	bytes := int64(r.count) * r.source.rowBytes()
+	bytes := r.retained
 	if bytes > int64(s.budget) || !s.charge.tryReserveDirect(bytes) {
 		return false
 	}
@@ -667,4 +755,28 @@ func (r *typedReader) each(fn func(storedRow) error) error {
 		}
 	}
 	return nil
+}
+
+// A whole-group batch skips the row map's per-fold admission. Bound
+// every prefix using the entire selected payload for each text extremum
+// and ten base-10000 digits for a signed 64-bit input times a row count.
+func (r *typedReader) wholeFits(groups *stateMap) bool {
+	if !groups.measuring() {
+		return true
+	}
+	free := int64(groups.budget) - groups.bytes
+	for j, spec := range r.plan.aggSpecs {
+		switch spec.plan {
+		case planSumDecimal, planAvg:
+			free -= 10 * memoryDecimalGroup
+		case planMin, planMax:
+			if r.batch.columns[r.roots[j].slot].class == layoutVarbytes {
+				free -= r.retained - int64(r.count)*r.source.rowBytes()
+			}
+		}
+		if free < 0 {
+			return false
+		}
+	}
+	return true
 }
