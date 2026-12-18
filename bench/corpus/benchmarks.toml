@@ -3081,6 +3081,108 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_tgroup_count"
+description = "Text dictionary counts including a separate NULL group"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(k) FROM readings GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4660
+expect_rows_per_iter = 4
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k text, v integer, w integer, x real)",
+  "INSERT INTO readings SELECT g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 5 = 0 THEN '東京' WHEN g % 3 = 0 THEN 'shipped' ELSE 'pending' END, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, (g % 1001 - 500) * 3000001, (g % 101 - 50)::real FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_tgroup_four"
+description = "Four dictionary groups with fused integer measures"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(w) FROM readings GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4661
+expect_rows_per_iter = 4
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k text, v integer, w integer, x real)",
+  "INSERT INTO readings SELECT g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 5 = 0 THEN '東京' WHEN g % 3 = 0 THEN 'shipped' ELSE 'pending' END, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, (g % 1001 - 500) * 3000001, (g % 101 - 50)::real FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_tgroup_prefix"
+description = "Group survivors of a prefix or an integer predicate"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(k), sum(v), min(w), max(w) FROM readings WHERE k LIKE 'sh%' OR v > 60 GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4662
+expect_rows_per_iter = 4
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k text, v integer, w integer, x real)",
+  "INSERT INTO readings SELECT g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 5 = 0 THEN '東京' WHEN g % 3 = 0 THEN 'shipped' ELSE 'pending' END, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, (g % 1001 - 500) * 3000001, (g % 101 - 50)::real FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_tgroup_plain"
+description = "Repeated plain text keys with fused integer measures"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), sum(v), min(v), max(w) FROM readings GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4663
+expect_rows_per_iter = 193
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k text, v integer, w integer, x real)",
+  "INSERT INTO readings SELECT g, 'zone-' || (g % 193)::text, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, (g % 1001 - 500) * 3000001, (g % 101 - 50)::real FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_tgroup_mixed"
+description = "Text grouping with filtered real and integer measures"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), sum(x)::text, min(v), max(w) FROM readings WHERE v >= 0 GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4664
+expect_rows_per_iter = 193
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k text, v integer, w integer, x real)",
+  "INSERT INTO readings SELECT g, 'zone-' || (g % 193)::text, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, (g % 1001 - 500) * 3000001, (g % 101 - 50)::real FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_tgroup_many"
+description = "Thousands of distinct multibyte keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), sum(v) FROM readings GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4665
+expect_rows_per_iter = 8192
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k text, v integer, w integer, x real)",
+  "INSERT INTO readings SELECT g, '東京-' || (g % 8192)::text, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, (g % 1001 - 500) * 3000001, (g % 101 - 50)::real FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_fgroup_real_four"
 description = "Four real keys with integer aggregates"
 dataset = "scratch"

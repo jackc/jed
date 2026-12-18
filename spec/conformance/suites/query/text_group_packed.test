@@ -1,0 +1,139 @@
+# Text keys share group ordinals across leaf dictionaries and storage forms.
+# requires: ddl.create_table, ddl.primary_key, ddl.collate_column, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.aggregates, query.group_by, query.having, query.order_by, query.order_by_expr, query.comparison_order, query.logical_connectives, query.is_null, query.set_returning, types.i32, types.text, null.three_valued, expr.like, expr.text_concat, expr.case, expr.arithmetic, resource.cost_metering, resource.key_metering
+
+# load-collation: unicode = collation/17.0.0/root.allkeys
+
+statement ok
+CREATE TABLE tags (id i32 PRIMARY KEY, s text, v i32)
+
+statement ok
+INSERT INTO tags VALUES (1,NULL,7),(2,'',4),(3,'A',1),(4,'a',10),(5,'東京',5),(6,'a ',8),(7,'東京',NULL),(8,'A',-3),(9,'',9),(10,NULL,NULL),(11,'a',3)
+
+# One page, eleven reads and accumulations, six output rows and eighteen
+# UTF-8 bytes of hashing, including duplicates.
+# cost: 47
+query I rowsort
+SELECT count(*) FROM tags GROUP BY s
+----
+1
+2
+2
+2
+2
+2
+
+# NULL and empty keys have the same hash cost and different group counts.
+query TIIIIII nosort
+SELECT '[' || s || ']', count(*), count(s), count(v), sum(v), min(v), max(v) FROM tags GROUP BY s ORDER BY s
+----
+[]
+2
+2
+2
+13
+4
+9
+[A]
+2
+2
+2
+-2
+-3
+1
+[a]
+2
+2
+2
+13
+3
+10
+[a ]
+1
+1
+1
+8
+8
+8
+[東京]
+2
+2
+1
+5
+5
+5
+NULL
+2
+0
+1
+7
+7
+7
+
+query TII nosort
+SELECT s, count(*), sum(v) FROM tags WHERE s LIKE 'a%' OR s IS NULL GROUP BY s HAVING count(*) > 1 ORDER BY s
+----
+a
+2
+13
+NULL
+2
+7
+
+statement ok
+CREATE TABLE runs (id i32 PRIMARY KEY, s text, n i32)
+
+statement ok
+INSERT INTO runs SELECT g, CASE WHEN g <= 1300 THEN CASE WHEN g % 2 = 0 THEN '東京' ELSE 'red' END ELSE CASE WHEN g % 2 = 0 THEN 'green' ELSE '東京' END END, g FROM generate_series(1,2600) AS g
+
+query TIII nosort
+SELECT s, count(*), min(n), max(n) FROM runs WHERE n > 250 GROUP BY s ORDER BY s
+----
+green
+650
+1302
+2600
+red
+525
+251
+1299
+東京
+1175
+252
+2599
+
+# Large keys need the same grouping and per-row hash work.
+statement ok
+INSERT INTO runs VALUES (2601,repeat('z',20000),-3),(2602,repeat('z',20000),-4),(2603,repeat('z',20001),-5)
+
+query III nosort
+SELECT count(*), min(n), max(n) FROM runs WHERE n < 0 GROUP BY s ORDER BY min(n)
+----
+1
+-5
+-5
+2
+-4
+-3
+
+# A deterministic collation preserves case and normalization distinctions.
+statement ok
+CREATE TABLE words (id i32 PRIMARY KEY, k text COLLATE "unicode", n i32)
+
+statement ok
+INSERT INTO words VALUES (1,'A',1),(2,'a',2),(3,'é',3),(4,'é',4),(5,'A',5),(6,'é',6)
+
+query III nosort
+SELECT min(n),count(k),sum(n) FROM words GROUP BY k ORDER BY min(n)
+----
+1
+2
+6
+2
+1
+2
+3
+2
+9
+4
+1
+4

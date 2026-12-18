@@ -92,6 +92,41 @@ pub(crate) fn group_lane_key(v: &Value) -> Option<i64> {
     }
 }
 
+// One index holds the key type of this grouping lane. Text equality is
+// exact under every collation. Borrow each probe and own only new keys.
+#[derive(Default)]
+pub(crate) struct LaneGroupIndex {
+    words: HashMap<i64, usize>,
+    text: HashMap<String, usize>,
+    null: Option<usize>,
+}
+
+impl LaneGroupIndex {
+    pub(crate) fn get(&self, key: &Value) -> Option<usize> {
+        match key {
+            Value::Text(s) => self.text.get(s).copied(),
+            _ => match group_lane_key(key) {
+                Some(k) => self.words.get(&k).copied(),
+                None => self.null,
+            },
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: &Value, group: usize) {
+        match key {
+            Value::Text(s) => {
+                self.text.insert(s.clone(), group);
+            }
+            _ => match group_lane_key(key) {
+                Some(k) => {
+                    self.words.insert(k, group);
+                }
+                None => self.null = Some(group),
+            },
+        }
+    }
+}
+
 /// Fold survivors into groups in first-appearance order with one NULL group.
 /// Charge each survivor and aggregate once, as in the scalar loop.
 pub(crate) fn group_by_lane_key(
@@ -105,8 +140,7 @@ pub(crate) fn group_by_lane_key(
     meter: &mut Meter,
 ) -> Result<Vec<Vec<Value>>> {
     let mut groups: Vec<(Value, Vec<Acc>)> = Vec::new();
-    let mut index: HashMap<i64, usize> = HashMap::new();
-    let mut null_gi: Option<usize> = None;
+    let mut index = LaneGroupIndex::default();
     // The group table's entries (memory.md §6.2): all groups are finalized before any group row is
     // admitted, so the whole table is returned after the last finalize.
     let mut charge = meter.state_charge();
@@ -125,45 +159,23 @@ pub(crate) fn group_by_lane_key(
             }
             None => src.at(j, key_col),
         };
-        // The bucket is the key's lane value; the group keeps the key value itself (an integer-class
-        // host key outputs as its host value, host-types.md §8).
-        let lane = group_lane_key(kv);
-        let gi = match lane {
-            Some(k) => match index.get(&k) {
-                Some(&g) => g,
-                None => {
-                    if charge.active() {
-                        charge.reserve(
-                            meter,
-                            crate::memsize::entry_bytes(std::slice::from_ref(kv)),
-                        )?;
-                    }
-                    let g = groups.len();
-                    index.insert(k, g);
-                    groups.push((
-                        kv.clone(),
-                        specs.iter().map(|s| Acc::from_spec(s, zone)).collect(),
-                    ));
-                    g
+        if matches!(kv, Value::Text(_)) {
+            charge_hash_key(meter, kv)?;
+        }
+        let gi = match index.get(kv) {
+            Some(g) => g,
+            None => {
+                if charge.active() {
+                    charge.reserve(meter, crate::memsize::entry_bytes(std::slice::from_ref(kv)))?;
                 }
-            },
-            // A NULL key buckets into one sentinel
-            // group, exactly as the scalar path groups all NULLs together.
-            _ => match null_gi {
-                Some(g) => g,
-                None => {
-                    if charge.active() {
-                        charge.reserve(meter, crate::memsize::entry_bytes(&[Value::Null]))?;
-                    }
-                    let g = groups.len();
-                    null_gi = Some(g);
-                    groups.push((
-                        Value::Null,
-                        specs.iter().map(|s| Acc::from_spec(s, zone)).collect(),
-                    ));
-                    g
-                }
-            },
+                let g = groups.len();
+                index.insert(kv, g);
+                groups.push((
+                    kv.clone(),
+                    specs.iter().map(|s| Acc::from_spec(s, zone)).collect(),
+                ));
+                g
+            }
         };
         let accs = &mut groups[gi].1;
         for (si, spec) in specs.iter().enumerate() {

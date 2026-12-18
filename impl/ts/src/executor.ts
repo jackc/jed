@@ -33493,7 +33493,7 @@ export class Engine {
   // vectorizedAggEligible reports whether plan is a shape execVectorizedAgg specializes: a single-base-
   // table SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window (a HAVING and an ORDER BY are
   // allowed), over a full or primary-key-bounded scan, that is EITHER whole-table (no GROUP BY) OR
-  // grouped by one integer-class key or bare float column (memory.md §5.4).
+  // grouped by one integer-class key or bare float or text column (memory.md §5.4).
   private vectorizedAggEligible(plan: SelectPlan): boolean {
     if (!plan.isAgg) return false;
     // One base table, no join.
@@ -33756,7 +33756,8 @@ export class Engine {
     // A host key column of an integer class rides the lane as its lane value (host-types.md §3): a
     // key read as a number is re-wrapped as a value of the type.
     const keyType = grouped && keyExpr === null ? store.columnTypes()[keyCol] : undefined;
-    const floatKey = keyType?.kind === "scalar" && isFloat(keyType.scalar);
+    const readKeyValue =
+      keyType?.kind === "scalar" && (isFloat(keyType.scalar) || isText(keyType.scalar));
     const keyHost = keyType !== undefined && keyType.kind === "scalar" ? keyType.host : undefined;
     const keyValue = (x: bigint): Value =>
       keyHost === undefined ? intValue(x) : intEntryValue(keyHost, x);
@@ -33770,14 +33771,13 @@ export class Engine {
     const fresh = (): Acc[] => plan.aggSpecs.map((s) => newAccFromSpec(s, zone));
     const whole: Acc[] = grouped ? [] : fresh();
     let groups: { key: Value; accs: Acc[] }[] = [];
-    let index = new Map<bigint | number, number>();
+    let index = new Map<bigint | number | string, number>();
     let indexN = new Map<number, number>();
     let nullGi = -1;
-    // On a spill-capable host a grouped fold is bounded (memory.md §6.6.1): the group table is measured
-    // and charged as a resident keyed state map would be — a fixed part per group, plus each decimal
-    // sum's and MIN/MAX value's own bytes as they change — and past work_mem, or once the account
-    // turns a reservation away, it is handed over to the spill structures, into which the rest of the
-    // scan folds.
+    // Charge each resident group for its base, text key bytes and any
+    // variable decimal or MIN/MAX state (memory.md §6.6.1). On spill-capable
+    // hosts, exceeding work_mem or failing a reservation hands the table
+    // and the rest of the scan to the spill structures.
     const bounded = grouped && this.boundedBlockingEligible(plan);
     const budget = this.session.workMem;
     const groupBase = bounded
@@ -33969,7 +33969,7 @@ export class Engine {
             // An integer key is looked up as a number (kn) whenever it is a safe integer, however it
             // was read — in place from a packed leaf (its Value built only for a new group or the
             // spill structures) or as a Value; kn is NaN for a NULL or a larger key, which the
-            // general index (or the NULL group) holds. Float keys always use the general index.
+            // general index (or the NULL group) holds. Text and floats use the general index.
             let kn = Number.NaN;
             let kv: Value | null = null;
             if (keyExpr !== null) {
@@ -33979,9 +33979,10 @@ export class Engine {
               }
               const r = evalExprMaybeSteps(keyExpr, scratch.vals, env, meter);
               kv = isPendingEval(r) ? yield* r : r;
-            } else if (floatKey) {
-              // The integer slot reader uses NaN and infinity as sentinels.
-              kv = colAt(n, i, keyCol);
+            } else if (readKeyValue) {
+              // Text can be deferred. The integer slot reader reserves NaN and infinity.
+              kv = colAtNow(n, i, keyCol) ?? (yield* readLeafColumnSteps(n, i, keyCol));
+              if (kv.kind === "text") chargeHashKey(meter, kv);
             } else {
               kn = colNumSlot(n, i, keyCol);
               if (Number.isNaN(kn)) kv = colAt(n, i, keyCol);
@@ -34057,9 +34058,10 @@ export class Engine {
             }
             if (gi < 0) {
               if (key === null) key = keyValue(BigInt(kn));
+              const entry = groupBase + (key.kind === "text" ? utf8Length(key.text) : 0);
               if (bounded) {
                 // The bounded table reserves what it measures (memory.md §6.6.1).
-                if (!charge.tryReserveDirect(groupBase)) rejected = true;
+                if (!charge.tryReserveDirect(entry)) rejected = true;
               } else if (charge.active()) {
                 charge.reserve(meter, entryBytes([key]));
               }
@@ -34071,7 +34073,7 @@ export class Engine {
               else if (ki !== null) index.set(ki, gi);
               else nullGi = gi;
               groups.push({ key, accs: fresh() });
-              resident += groupBase;
+              resident += entry;
             }
             const accs = groups[gi]!.accs;
             for (let s = 0; s < plan.aggSpecs.length; s++) {
@@ -34144,7 +34146,7 @@ export class Engine {
               charge.releaseAll();
               spilled = this.laneGroupHandover(groups, resources);
               groups = [];
-              index = new Map<bigint | number, number>();
+              index = new Map<bigint | number | string, number>();
               indexN = new Map<number, number>();
               nullGi = -1;
             }
@@ -60540,7 +60542,8 @@ function hostLiteralSlots(
 
 // One key type per grouping lane. Map uses SameValueZero for numbers,
 // so both zeros share a bucket, as do all NaNs. Keep the first Value for output.
-export function laneGroupKey(v: Value): bigint | number | null {
+export function laneGroupKey(v: Value): bigint | number | string | null {
+  if (v.kind === "text") return v.text;
   if (v.kind === "f32" || v.kind === "f64") return v.value;
   switch (v.kind) {
     case "int":

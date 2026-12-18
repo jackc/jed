@@ -242,6 +242,7 @@
 #   leaf_small — int16 key and value columns use the same relations as int64.
 #   leaf_float — stored floats vs computed values in comparisons, groups and top-k.
 #   leaf_float_group — bare float grouping keys vs keys computed by adding zero.
+#   leaf_text_group — stored text keys vs keys computed by appending empty text.
 #   leaf_wide — int64 comparisons, sums, grouping and top-k versus expression operands.
 #   leaf_sort — blocking sorts agree with expression keys across heap and spill windows.
 #   leaf_text — text and integer selections vs concatenation before comparison.
@@ -450,6 +451,7 @@ DISK_SCENARIOS = {
   "leaf_dense_group" => [{}],
   "leaf_hash_group" => [{}],
   "leaf_text" => [{}],
+  "leaf_text_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_project" => [{}],
   "leaf_stream" => [{}],
   "leaf_small" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
@@ -7109,6 +7111,39 @@ def gen_leaf_stream(seed)
   out.join("\n") + "\n"
 end
 
+# First use repeated names, then change the dictionary and interleave
+# mostly unique values. Concatenation preserves exact bytes and NULLs.
+def gen_leaf_text_group(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.aggregates query.group_by query.group_by_expr query.order_by query.order_by_expr
+           query.logical_connectives query.comparison_order expr.like expr.text_concat types.i32 types.text]
+  out = header(seed, req, "stored and computed text grouping keys")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k text, v i32, n i32)")
+  str = ->(v) { v.nil? ? "NULL" : v.to_s }
+  rows = Array.new(1600) do |i|
+    names = i < 600 ? [nil, "東京", "a", "A", "café"] : [nil, "a", "東京駅", "東京", "z", "a b"]
+    key = names.sample(random: rng)
+    key = "key-#{rng.rand(700)}" if seed.even? && i >= 600 && i.odd?
+    [i, key, rng.rand(7).zero? ? nil : rng.rand(-50..50), rng.rand(-9..9)]
+  end
+  rows.each_slice(200) do |chunk|
+    tuples = chunk.map { |i, k, v, n| "(#{i}, #{k ? "'#{k}'" : "NULL"}, #{str.call(v)}, #{n})" }
+    stmt(out, "INSERT INTO t VALUES #{tuples.join(', ')}")
+  end
+  kept = rows.select { |_, k, _, n| n >= 0 || k&.start_with?("東") }
+  groups = kept.group_by { |r| r[1] }.sort_by { |key, _| [key ? 0 : 1, key] }
+  expected = groups.flat_map do |key, rs|
+    vs = rs.map { |r| r[2] }.compact
+    [key, rs.length, key ? rs.length : 0, vs.length, vs.empty? ? nil : vs.sum, *vs.minmax, rs.sum(&:last)].map(&str)
+  end
+  ["k", "k || ''"].each do |key|
+    agg = "count(*), count(#{key}), count(v), sum(v), min(v), max(v), sum(n)"
+    q(out, "TIIIIIII", "SELECT #{key}, #{agg} FROM t WHERE n >= 0 OR k LIKE '東%' GROUP BY #{key} ORDER BY #{key}", expected)
+  end
+  out.join("\n") + "\n"
+end
+
 # Quarter steps are exact in both formats. The computed key forces the
 # ordinary grouping path. Both forms must retain the same group members.
 def gen_leaf_float_group(seed)
@@ -8875,6 +8910,7 @@ SCENARIOS = {
   "leaf_dense_group" => method(:gen_leaf_dense_group),
   "leaf_hash_group" => method(:gen_leaf_hash_group),
   "leaf_text" => method(:gen_leaf_text),
+  "leaf_text_group" => method(:gen_leaf_text_group),
   "leaf_project" => method(:gen_leaf_project),
   "leaf_stream" => method(:gen_leaf_stream),
   "leaf_small" => method(:gen_leaf_small),

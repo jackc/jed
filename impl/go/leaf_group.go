@@ -11,7 +11,7 @@ import (
 const maxLeafGroups = 16
 
 func leafGroupKey(t *colType) bool {
-	return leafIntegerType(t) && t.Scalar.usesClassEquality() || leafFloatType(t)
+	return leafIntegerType(t) && t.Scalar.usesClassEquality() || leafFloatType(t) || leafTextKey(t)
 }
 
 // Every key in a scan has the same type. Float equality collapses both
@@ -39,11 +39,13 @@ type groupMask struct {
 
 type groupFold struct {
 	leafFilter
-	key         int
-	types       []colType
-	specs       []aggSpec
-	decimalSums int
-	floatKeys   *[256]uint64 // normalized once before partitioning or promotion
+	key                  int
+	types                []colType
+	specs                []aggSpec
+	decimalSums          int
+	text                 *textGroups
+	keyBytes, hashCharge int64
+	floatKeys            *[256]uint64 // normalized once before partitioning or promotion
 	// Bind the existing group accumulators once, including groups that
 	// the record callback created on an earlier, unpacked leaf.
 	folds          [maxLeafGroups]*multiFold
@@ -55,11 +57,18 @@ type groupFold struct {
 
 func (p *groupFold) eligible(l *paxLeaf) bool {
 	regions := l.regions
-	if !regions[p.key].canFoldInteger() || !p.bindFilter(l) {
+	if p.text != nil {
+		if !p.text.bind(&regions[p.key], l.dw) {
+			return false
+		}
+	} else if !regions[p.key].canFoldInteger() {
+		return false
+	}
+	if !p.bindFilter(l) {
 		return false
 	}
 	for i := range p.specs {
-		if op := p.specs[i].operand; op != nil && !regions[op.index].canFoldInteger() {
+		if op := p.specs[i].operand; op != nil && op.index != p.key && !regions[op.index].canFoldInteger() {
 			return false
 		}
 	}
@@ -100,9 +109,15 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 	}
 	var survivors [4]uint64
 	p.n, p.added = 0, 0
+	p.keyBytes, p.hashCharge = 0, 0
 	p.kept, p.charge = p.selectWords(l.regions, first, rows, &survivors)
 	if p.kept == 0 {
 		return true
+	}
+	if p.text != nil {
+		p.prepareText(l, first, end, groups, survivors)
+		p.charge += p.hashCharge
+		return !m.pendingTrips(p.charge)
 	}
 	r := &l.regions[p.key]
 	if leafFloatType(&p.types[p.key]) {

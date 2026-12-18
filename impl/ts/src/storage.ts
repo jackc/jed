@@ -55,7 +55,7 @@ import {
   stringPayload,
 } from "./format.ts";
 import { classInteger } from "./layout.ts";
-import { isFloat } from "./types.ts";
+import { isFloat, isText } from "./types.ts";
 
 // The reusable span scratch for laneScanUnits (single-threaded).
 const LANE_SPAN: Span = { buf: new Uint8Array(0), start: 0, end: 0 };
@@ -733,13 +733,14 @@ export class TableStore {
     return anySpillableMasked(this.colTypes, mask);
   }
 
-  // The grouping lane accepts integer carriers and bare float values (memory.md §5.4).
+  // The grouping lane accepts integer carriers and bare float or text values (memory.md §5.4).
   columnIsGroupKey(ord: number): boolean {
     const ct = this.colTypes[ord];
     return (
       ct !== undefined &&
       ct.kind === "scalar" &&
-      (classInteger(ct.scalar) || (ct.host === undefined && isFloat(ct.scalar)))
+      (classInteger(ct.scalar) ||
+        (ct.host === undefined && (isFloat(ct.scalar) || isText(ct.scalar))))
     );
   }
 

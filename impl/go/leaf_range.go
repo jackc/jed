@@ -40,9 +40,13 @@ func compileRangeFold(plan *selectPlan, types []colType, unitCols []int, env *ev
 	if !ok {
 		return leafPlan{}, false
 	}
-	// All aggregate operands and group keys here are fixed width.
+	// A text key validates its own spans before the first batch.
+	textKey := -1
+	if len(plan.groupKeys) == 1 && leafTextKey(&types[plan.groupKeys[0]]) {
+		textKey = plan.groupKeys[0]
+	}
 	for _, c := range unitCols {
-		if !filter.coversBytes(c) {
+		if c != textKey && !filter.coversBytes(c) {
 			return leafPlan{}, false
 		}
 	}
@@ -63,6 +67,9 @@ func compileRangeFold(plan *selectPlan, types []colType, unitCols []int, env *ev
 			planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64:
 			if s.operand == nil || s.operand.kind != reColumn {
 				return leafPlan{}, false
+			}
+			if s.plan == planCount && s.operand.index == textKey {
+				continue
 			}
 			t := &types[s.operand.index]
 			if leafFloatType(t) {

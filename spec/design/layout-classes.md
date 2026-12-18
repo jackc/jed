@@ -555,6 +555,22 @@ the matching interval by binary search, or the excluded interval for
 them as usual, even when the scan bound already restricts the key.
 Later key members need not be sorted across the leaf.
 
+**Go text grouping.** Validate the whole key region for inline text before
+skipping the record callback, including positions rejected by WHERE.
+Walk the selection in scan order. Look up exact UTF-8 bytes in one
+statement-local index, copying only new keys. A page dictionary can
+cache the ordinal and byte length for each reached code. Reset that
+cache on every leaf since codes are local. Preserve one separate NULL
+ordinal. Feed the ordinals to the same grouped reductions as indexed
+integer and float keys, including the ordered sums. COUNT of the key
+uses the group count except for the NULL group.
+
+Compute the hash charge on all survivors and the new key bytes on
+first occurrences. Check the batch before committing accumulators.
+If the batch cannot fit or the leaf requires storage accounting,
+materialize committed groups and resume at the first unprocessed row
+under [memory.md](memory.md) §6.6.1.
+
 **Go grouping on a low-cardinality key.** For one bare integer or float
 key with class equality and eligible numeric accumulators, partition
 the WHERE survivors of each batch into disjoint bitmaps. Take the first

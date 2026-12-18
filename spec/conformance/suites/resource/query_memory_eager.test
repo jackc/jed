@@ -47,9 +47,9 @@ a
 statement error 54P05
 SELECT DISTINCT v FROM t ORDER BY v LIMIT 1
 
-# Group rows (291) are admitted before the aggregate input (387) is released; each group's entry
-# (memory.md §6.2) is released as the group is finalized, so the entries (195) never stack on top.
-# max_query_memory_bytes: 678
+# Bare text keys take the columnar lane (memory.md §5.4). The entries (195)
+# are released before admitting the group rows (291), with no input buffer.
+# max_query_memory_bytes: 291
 query TI rowsort
 SELECT v, count(*) FROM t GROUP BY v
 ----
@@ -60,12 +60,12 @@ a
 bb
 1
 
-# max_query_memory_bytes: 677
+# max_query_memory_bytes: 290
 statement error 54P05
 SELECT v, count(*) FROM t GROUP BY v
 
 # The HAVING aggregate is a third group-row slot: 129 + 130 + 128.
-# max_query_memory_bytes: 774
+# max_query_memory_bytes: 387
 query TI nosort
 SELECT v, count(*) FROM t GROUP BY v HAVING count(*) > 0 ORDER BY v
 ----
@@ -76,7 +76,7 @@ bb
 NULL
 1
 
-# max_query_memory_bytes: 773
+# max_query_memory_bytes: 386
 statement error 54P05
 SELECT v, count(*) FROM t GROUP BY v HAVING count(*) > 0 ORDER BY v
 

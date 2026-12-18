@@ -463,7 +463,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     Float keys share the comparison order words and preserve the first
     selected representative across lookup changes and spill. Larger dense
     key sets share a direct index across value columns. Sparse keys and
-    larger domains use SIMD hash bucket comparisons (§7.6). Go 1.28
+    larger domains use SIMD hash bucket comparisons. Plain and dictionary
+    text keys share the indexed group reductions, with one lookup per
+    reached dictionary code per leaf (§7.6). Go 1.28
     handles hardware selection and emulation.
 
 ---

@@ -3051,7 +3051,7 @@ impl Engine {
     /// Whether `plan` is a shape [`exec_vectorized_agg`](Engine::exec_vectorized_agg) specializes: a
     /// single-base-table `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` with no `DISTINCT` / `FILTER` / window (a
     /// `HAVING` and an `ORDER BY` are allowed), over a full or primary-key-bounded scan, that is EITHER
-    /// whole-table or grouped by one integer-class key or a bare float column
+    /// whole-table or grouped by one integer-class key or a bare float or text column
     /// (memory.md §5.4). The eligibility check charges nothing.
     pub(crate) fn vectorized_agg_eligible(&self, plan: &SelectPlan) -> bool {
         if !plan.is_agg {
@@ -3116,7 +3116,8 @@ impl Engine {
                     }
                 } else {
                     match store.col_types().get(ord) {
-                        Some(ColType::Scalar(s)) if s.class_integer() || s.is_float() => {}
+                        Some(ColType::Scalar(s))
+                            if s.class_integer() || s.is_float() || s.is_text() => {}
                         // An integer-class host key: its lane value is the same bijection
                         // (host-types.md §8).
                         Some(ColType::Host(e)) if e.is_int() => {}
@@ -3405,13 +3406,11 @@ impl Engine {
                 .collect()
         };
         let mut groups: Vec<(Value, Vec<Acc>)> = Vec::new();
-        let mut index: HashMap<i64, usize> = HashMap::new();
-        let mut null_gi: Option<usize> = None;
-        // On a spill-capable host a grouped fold is bounded by `work_mem` (packed-leaf.md §11): the
-        // group table's size is tracked on the state map's schedule (memory.md §6.6) — a fixed part
-        // per group, plus each decimal sum's and MIN/MAX value's own bytes as they change — and past
-        // the budget the table is handed over to the spill structures, into which the rest of the
-        // scan folds.
+        let mut index = LaneGroupIndex::default();
+        // Charge each resident group for its base, text key bytes and any
+        // variable decimal or MIN/MAX state (memory.md §6.6.1). On spill-capable
+        // hosts, exceeding work_mem or failing a reservation hands the table
+        // and the rest of the scan to the spill structures.
         let zone = &self.session.time_zone;
         let bounded = grouped && self.blocking_spill_eligible(plan);
         let budget = i64::try_from(self.session.work_mem).unwrap_or(i64::MAX);
@@ -3569,19 +3568,13 @@ impl Engine {
                         }
                         e.eval(&scratch.vals, env, meter)?
                     }
-                    None => node.col_at(i, key_col)?,
+                    None => node.col_at_resolved(i, key_col)?,
                 };
-                // The bucket is the key's lane value; the group keeps the key value itself (an
-                // integer-class host key outputs as its host value, host-types.md §8).
-                let key = group_lane_key(&key_value);
+                if matches!(key_value, Value::Text(_)) {
+                    charge_hash_key(meter, &key_value)?;
+                }
                 if let Some(spill) = spilled.as_mut() {
-                    // Handed over: the per-row step `blocking_aggregate` runs — load the group's
-                    // state, fold each aggregate, store it back. These keys charge no hash work.
-                    let key = if key.is_some() {
-                        key_value
-                    } else {
-                        Value::Null
-                    };
+                    let key = key_value;
                     let mut state = spill.state(&key, &plan.agg_specs, zone)?;
                     for (si, read) in operands.iter().enumerate() {
                         let v = operand(*read, &mut scratch, meter)?;
@@ -3597,21 +3590,13 @@ impl Engine {
                     fold_live += meter.accrued - fold_start;
                     return spill.put(&key, state);
                 }
-                let found = match key {
-                    Some(k) => index.get(&k).copied(),
-                    None => null_gi,
-                };
-                let gi = match found {
+                let gi = match index.get(&key_value) {
                     Some(g) => g,
                     None => {
-                        let key_value = if key.is_some() {
-                            key_value
-                        } else {
-                            Value::Null
-                        };
+                        let entry = group_base + crate::memsize::payload_bytes(&key_value);
                         if bounded {
                             // The bounded table reserves what it measures (memory.md §6.6).
-                            rejected |= !charge.try_reserve_direct(group_base);
+                            rejected |= !charge.try_reserve_direct(entry);
                         } else if charge.active() {
                             charge.reserve(
                                 meter,
@@ -3619,12 +3604,7 @@ impl Engine {
                             )?;
                         }
                         let g = groups.len();
-                        match key {
-                            Some(k) => {
-                                index.insert(k, g);
-                            }
-                            None => null_gi = Some(g),
-                        }
+                        index.insert(&key_value, g);
                         groups.push((
                             key_value,
                             plan.agg_specs
@@ -3632,7 +3612,7 @@ impl Engine {
                                 .map(|s| Acc::from_spec(s, zone))
                                 .collect(),
                         ));
-                        resident += group_base;
+                        resident += entry;
                         g
                     }
                 };
@@ -3659,8 +3639,7 @@ impl Engine {
                 if bounded && (resident > budget || rejected) {
                     charge.release_all();
                     spilled = Some(self.lane_group_handover(std::mem::take(&mut groups))?);
-                    index = HashMap::new();
-                    null_gi = None;
+                    index = LaneGroupIndex::default();
                 }
                 Ok(())
             };

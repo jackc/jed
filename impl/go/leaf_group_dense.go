@@ -76,7 +76,9 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 			d.null = i
 			continue
 		}
-		if d.hash == nil {
+		if p.text != nil {
+			p.text.index[key.str()] = i
+		} else if d.hash == nil {
 			word := packedGroupWord(key, width)
 			slot := &d.slots[word&(denseKeySlots-1)]
 			if slot.id != 0 {
@@ -88,7 +90,7 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 	}
 	byColumn := make(map[int]int)
 	for i, spec := range p.specs {
-		if spec.plan == planCountStar {
+		if spec.plan == planCountStar || p.text != nil && spec.plan == planCount && spec.operand.index == p.key {
 			d.stars = append(d.stars, i)
 			continue
 		}
@@ -352,7 +354,9 @@ func (p *groupFold) finalizeDense(i int, g *laneGroup, zone zoneRef, m *costMete
 func (p *groupFold) mergeDense(i int, accs []*acc, m *costMeter) error {
 	d := p.dense
 	for _, j := range d.stars {
-		accs[j].count += d.counts[i]
+		if i != d.null || accs[j].plan == planCountStar {
+			accs[j].count += d.counts[i]
+		}
 	}
 	for k := range d.columns {
 		c := &d.columns[k]

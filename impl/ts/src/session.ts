@@ -50,7 +50,7 @@ import {
 import { HostBatch, ReadAhead, readAheadCap } from "./host_batch.ts";
 import { COSTS, DEFAULT_SCALAR_BYTES } from "./costs.ts";
 import { entryBytes } from "./memsize.ts";
-import { chargeHashKeys } from "./key_meter.ts";
+import { chargeHashKey, chargeHashKeys } from "./key_meter.ts";
 import type { TableStore } from "./storage.ts";
 import type { KeyBound } from "./pmap.ts";
 import type { Notifier, PendingEvent } from "./notify.ts";
@@ -681,7 +681,7 @@ export function* foldAggWholeSteps(
   }
 }
 
-// Fold survivors by a single integer-class key or bare float column.
+// Fold survivors by a single integer-class key or bare float or text column.
 // Groups finalize in first-appearance order with a separate NULL group.
 export function groupByLaneKey(...args: Parameters<typeof groupByLaneKeySteps>): Value[][] {
   return runSync(groupByLaneKeySteps(...args));
@@ -699,7 +699,7 @@ export function* groupByLaneKeySteps(
   meter: Meter,
 ): Steps<Value[][]> {
   const groups: { key: Value; accs: Acc[] }[] = [];
-  const index = new Map<bigint | number, number>();
+  const index = new Map<bigint | number | string, number>();
   let nullGi = -1;
   const opCols = specs.map((spec) => operandCol(spec));
   // The group table's entries (memory.md §6.2): all groups are finalized before any group row is
@@ -719,6 +719,7 @@ export function* groupByLaneKeySteps(
         kv = isPendingEval(r) ? yield* r : r;
       }
       let gi: number;
+      if (kv.kind === "text") chargeHashKey(meter, kv);
       const ki = laneGroupKey(kv);
       if (ki !== null) {
         const g = index.get(ki);

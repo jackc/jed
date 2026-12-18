@@ -10,8 +10,8 @@ package jed
 //   - Stage 1 — WHOLE-TABLE integer/float aggregate (no GROUP BY): folds a decoded column in a tight
 //     loop (foldAggBatch) instead of building one transient Value per row + dispatching through the
 //     group map.
-//   - Stage 2 — SINGLE-KEY GROUP BY: bucket by an integer lane value or a canonical
-//     float word, with a separate NULL group. Each group retains its first surviving
+//   - Stage 2 — SINGLE-KEY GROUP BY: bucket by an integer lane value, a canonical
+//     float word or exact text, with a separate NULL group. Each group retains its first surviving
 //     key and folds through the shared accumulators.
 //   - A2 — FOLD DURING THE WALK (packed-leaf.md §11 Track A2): a file-backed aggregate (either stage
 //     above) folds each scanned row's touched columns — read on demand via colAt straight off the
@@ -99,7 +99,7 @@ func extractIntColumn(rows []storedRow, idx int) colBatch {
 // vectorizedAggEligible reports whether plan is a shape execVectorizedAgg specializes: a
 // single-base-table SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window (a HAVING and an ORDER
 // BY are allowed), over a full or primary-key-bounded scan, that is EITHER whole-table (no GROUP BY)
-// OR grouped by one integer-class key or bare float column (memory.md §5.4).
+// OR grouped by one integer-class key or a bare float or text column (memory.md §5.4).
 // This plan and column type check charges nothing.
 func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 	if !plan.isAgg {
@@ -159,7 +159,7 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 			return false
 		}
 		ct := store.colTypes[ord]
-		if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !(ct.Scalar.classInteger() || leafFloatType(&ct)) {
+		if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !(ct.Scalar.classInteger() || leafFloatType(&ct) || leafTextKey(&ct)) {
 			return false
 		}
 	default:
@@ -509,17 +509,15 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	}
 	var groupedFold *groupFold
 	var groups []laneGroup // grouped == true: one per group, in scan-order-of-first-appearance
-	groupIdx := make(map[int64]int)
-	nullGI := -1
+	index := newLaneGroupIndex()
 	keyIdx := 0
 	if grouped {
 		keyIdx = gset.keyCols[0]
 	}
-	// On a spill-capable host a grouped fold is bounded (memory.md §6.6.1): the group table's size is
-	// tracked — and charged — on the state map's schedule (a fixed part per group, plus each decimal
-	// sum's and MIN/MAX value's own bytes as they change), and past work_mem, or once the account
-	// turns a reservation away, the table is handed over to the spill structures, into which the rest
-	// of the scan folds.
+	// Charge each resident group for its base, text key bytes and any
+	// variable decimal or MIN/MAX state (memory.md §6.6.1). On spill-capable
+	// hosts, exceeding work_mem or failing a reservation hands the table
+	// and the rest of the scan to the spill structures.
 	bounded := grouped && db.boundedBlockingEligible(plan)
 	budget := int64(db.session.workMem)
 	var groupBase int64
@@ -655,17 +653,13 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		// callback. Decimal and floating-point folds need live accumulators.
 		registerGroup := func(gi int) {
 			g := &groups[gi]
-			if g.key.kind == ValNull {
-				nullGI = gi
-			} else {
-				groupIdx[laneGroupKey(g.key)] = gi
-			}
+			index.insert(g.key, gi)
 			g.accs = newAccsForSpecs(plan.aggSpecs, zone)
 		}
 		addGroup := func(kv Value) int {
 			gi := len(groups)
 			groups = append(groups, laneGroup{key: kv})
-			resident += groupBase
+			resident += groupBase + textKeySize(kv)
 			registerGroup(gi)
 			return gi
 		}
@@ -679,6 +673,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			if ok && grouped {
 				groupedFold = &groupFold{decimalSums: fold.decimalSums, leafFilter: fold.leafFilter, key: keyIdx, types: store.colTypes, specs: plan.aggSpecs}
+				if leafTextKey(&store.colTypes[keyIdx]) {
+					groupedFold.text = &textGroups{}
+				}
 				entry := groupBase
 				if !bounded {
 					entry = memEntryBytes([]Value{NullValue()})
@@ -696,7 +693,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							}
 						}
 						end := min(last, i+256-(visited&255))
-						if !p.prepare(l, i, end, groups, groupIdx, nullGI, meter) {
+						if !p.prepare(l, i, end, groups, index.words, index.null, meter) {
 							return i - first, nil
 						}
 						// Even 2^32 copies of MinInt32 fit in int64. Bound
@@ -709,12 +706,12 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						// no intermediate prefix can force a spill in this batch.
 						if bounded && p.decimalSums != 0 {
 							growth := int64(p.kept) * int64(p.decimalSums) * 10 * memoryDecimalGroup
-							if int64(p.added)*entry+growth > budget-resident {
+							if int64(p.added)*entry+p.keyBytes+growth > budget-resident {
 								return i - first, nil
 							}
 						}
 						if p.added != 0 {
-							bytes := int64(p.added) * entry
+							bytes := int64(p.added)*entry + p.keyBytes
 							if bounded && bytes > budget-resident || !charge.tryReserveDirect(bytes) {
 								return i - first, nil
 							}
@@ -724,7 +721,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 										addGroup(key)
 									} else {
 										groups = append(groups, laneGroup{key: key})
-										resident += groupBase
+										resident += groupBase + textKeySize(key)
 									}
 								}
 							} else {
@@ -742,6 +739,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						if bounded && p.decimalSums != 0 && p.kept != 0 {
 							resident += p.dense.growth
 						}
+						foldLive += p.hashCharge
 						nsurv += p.kept
 						visited += end - i
 						i = end
@@ -904,14 +902,19 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				}
 				kv, e = keyExpr.eval(scratch.vals, env, meter)
 			} else {
-				kv, e = n.colAt(i, keyIdx)
+				kv, e = n.colAtResolved(i, keyIdx)
 			}
 			if e != nil {
 				return e
 			}
+			if kv.kind == ValText {
+				if err := chargeHashKey(meter, kv); err != nil {
+					return err
+				}
+			}
 			if spilled != nil {
 				// Handed over: the per-row step blockingAggregate runs — load the group's state, fold
-				// each aggregate, store it back. These fixed-width keys charge no hash work.
+				// each aggregate, store it back.
 				state, e := spilled.state(kv, plan.aggSpecs, zone)
 				if e != nil {
 					return e
@@ -928,14 +931,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				foldLive += meter.Accrued - foldStart
 				return spilled.put(kv, state)
 			}
-			gi, found := nullGI, nullGI >= 0
-			if kv.kind != ValNull {
-				gi, found = groupIdx[laneGroupKey(kv)]
-			}
+			gi, found := index.lookup(kv)
 			if !found {
 				if bounded {
 					// The bounded table reserves what it measures (memory.md §6.6.1).
-					if !charge.tryReserveDirect(groupBase) {
+					if !charge.tryReserveDirect(groupBase + textKeySize(kv)) {
 						rejected = true
 					}
 				} else if charge.active() {
@@ -978,7 +978,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				}
 				spilled = sp
 				groupedFold = nil
-				groups, groupIdx, nullGI = nil, nil, -1
+				groups, index = nil, laneGroupIndex{}
 			}
 			return nil
 		})
@@ -1325,6 +1325,45 @@ func finalizeGroup(keys []Value, accs []*acc) (storedRow, error) {
 	return srow, nil
 }
 
+// Keep original key values on the groups. Index only the equality
+// representation of the single key type used by this scan.
+type laneGroupIndex struct {
+	words map[int64]int
+	text  map[string]int
+	null  int
+}
+
+func newLaneGroupIndex() laneGroupIndex {
+	return laneGroupIndex{words: make(map[int64]int), null: -1}
+}
+
+func (idx *laneGroupIndex) lookup(k Value) (int, bool) {
+	switch k.kind {
+	case ValNull:
+		return idx.null, idx.null >= 0
+	case ValText:
+		i, ok := idx.text[k.str()]
+		return i, ok
+	default:
+		i, ok := idx.words[laneGroupKey(k)]
+		return i, ok
+	}
+}
+
+func (idx *laneGroupIndex) insert(k Value, id int) {
+	switch k.kind {
+	case ValNull:
+		idx.null = id
+	case ValText:
+		if idx.text == nil {
+			idx.text = make(map[string]int)
+		}
+		idx.text[k.str()] = id
+	default:
+		idx.words[laneGroupKey(k)] = id
+	}
+}
+
 // groupByLaneKey buckets survivors by the same key as the packed scan.
 // Groups finalize in first-appearance order. NULL has its own group.
 func (db *engine) groupByLaneKey(plan *selectPlan, gset *groupSetPlan, survivors []storedRow, env *evalEnv, meter *costMeter) ([]storedRow, error) {
@@ -1334,8 +1373,7 @@ func (db *engine) groupByLaneKey(plan *selectPlan, gset *groupSetPlan, survivors
 		accs []*acc
 	}
 	var groups []vgroup
-	index := make(map[int64]int)
-	nullGI := -1
+	index := newLaneGroupIndex()
 	// The group table's entries (memory.md §6.2): all groups are finalized before any group row is
 	// admitted, so the whole table is returned after the last finalize.
 	charge := meter.stateCharge()
@@ -1358,31 +1396,21 @@ func (db *engine) groupByLaneKey(plan *selectPlan, gset *groupSetPlan, survivors
 		} else {
 			kv = r[keyIdx]
 		}
-		var gi int
-		if kv.kind == ValNull {
-			if nullGI < 0 {
-				if charge.active() {
-					if err := charge.reserve(meter, memEntryBytes([]Value{NullValue()})); err != nil {
-						return nil, err
-					}
-				}
-				nullGI = len(groups)
-				groups = append(groups, vgroup{key: kv, accs: newAccsForSpecs(plan.aggSpecs, db.session.timeZone)})
+		if kv.kind == ValText {
+			if err := chargeHashKey(meter, kv); err != nil {
+				return nil, err
 			}
-			gi = nullGI
-		} else {
-			var ok bool
-			k := laneGroupKey(kv)
-			if gi, ok = index[k]; !ok {
-				if charge.active() {
-					if err := charge.reserve(meter, memEntryBytes([]Value{kv})); err != nil {
-						return nil, err
-					}
+		}
+		gi, found := index.lookup(kv)
+		if !found {
+			if charge.active() {
+				if err := charge.reserve(meter, memEntryBytes([]Value{kv})); err != nil {
+					return nil, err
 				}
-				gi = len(groups)
-				index[k] = gi
-				groups = append(groups, vgroup{key: kv, accs: newAccsForSpecs(plan.aggSpecs, db.session.timeZone)})
 			}
+			gi = len(groups)
+			index.insert(kv, gi)
+			groups = append(groups, vgroup{key: kv, accs: newAccsForSpecs(plan.aggSpecs, db.session.timeZone)})
 		}
 		// Fold each aggregate into this row's group. acc.fold charges nothing for the eligible plans
 		// (COUNT/SUM-int/float/MIN/MAX) — the aggregate_accumulate was charged in bulk above — and a

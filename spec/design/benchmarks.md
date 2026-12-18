@@ -38,9 +38,8 @@ scratch size except for the suffixes `plain`, `cross` and `all`. The
 and `counts`. The `full_scan_logic_` queries use them for `nullable`,
 `nested` and `empty`. All `full_scan_group_`, `full_scan_text_`,
 `full_scan_prefix_`, `full_scan_project_`, `full_scan_stream_`,
-`full_scan_sort_`, `full_scan_small_`, `full_scan_wide_`, `full_scan_float_` and
-`full_scan_fgroup_` queries use
-100,000-row scratch tables.
+`full_scan_sort_`, `full_scan_small_`, `full_scan_wide_`, `full_scan_float_`,
+`full_scan_fgroup_` and `full_scan_tgroup_` queries use 100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -814,6 +813,42 @@ software emulation. Only `full_scan_prefix_like` ran more than 5% slower
 with hardware in that run. Seven longer runs per configuration with 30
 warmups and 301 iterations gave medians of 264 µs before, 266 µs after
 and 267 µs with emulation.
+
+**Go text grouping keys (2026-12-17).** Compare `6117f786f` with the
+single-key grouping lane for stored text. The `full_scan_tgroup_`
+queries group 100,000 rows and order the result by key. Times are
+median microseconds per query over five alternating pairs, excluding
+setup, on Go 1.28rc1, Linux amd64, Core Ultra 9 285K, CPU 0,
+`CGO_ENABLED=0`. All ten checksums matched in every pair.
+
+| Query | Workload | Before | After | Speedup |
+|---|---|---:|---:|---:|
+| `count` | Four dictionary groups including NULL, COUNT(*) and COUNT(k) | 28,407 | 216 | 131.4× |
+| `four` | Four dictionary groups with fused integer measures | 38,487 | 489 | 78.7× |
+| `prefix` | Dictionary keys filtered by a prefix or an integer comparison | 30,551 | 598 | 51.1× |
+| `plain` | 193 plain keys with fused integer measures | 40,271 | 1,235 | 32.6× |
+| `mixed` | 193 plain keys with filtered real and integer measures | 41,275 | 1,604 | 25.7× |
+| `many` | 8,192 multibyte keys, COUNT(*) and SUM | 39,756 | 6,747 | 5.9× |
+
+These gains include avoiding row materialization and reusing the group
+ordinal for each selected dictionary code on a leaf. Exact text lookup
+uses a Go string map. The controls `full_scan_fgroup_real_four`,
+`full_scan_float_hash`, `full_scan_group_dense_filtered` and
+`full_scan_small_hash` moved −1.4%, −1.0%, −1.5% and −0.9%.
+
+With the same binary, `mise run bench:go-leaves` matched all 142 checksums.
+Hardware SIMD accelerated selection and numeric processing by 3.1× to
+5.2× end to end for `four`, `prefix`, `plain` and `mixed` over emulation.
+The count-only case took 1.6% longer and `many` took 3.8% less time.
+Three existing queries took over 5% longer with hardware in the short
+run. Seven longer runs per configuration with 30 warmups gave the
+following medians in microseconds.
+
+| Query | Iterations | Before | After | Emulated |
+|---|---:|---:|---:|---:|
+| `full_scan_logic_empty` | 4,001 | 24.87 | 24.32 | 23.97 |
+| `full_scan_prefix_like` | 301 | 266.04 | 265.98 | 266.13 |
+| `full_scan_stream_first` | 50,001 | 1.519 | 1.548 | 1.538 |
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

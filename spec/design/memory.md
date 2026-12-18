@@ -343,9 +343,10 @@ contract, because it decides what a statement reserves:
 
 - *Shape.* One base table under a full or primary-key-bounded scan, with one
   grouping set and no `GROUPING()`. The set is either `()` (whole-table) or
-  a single key. A bare column can have an integer layout class (an integer,
-  `date`, `time`, `timestamp` or `timestamptz`, [layout-classes.md](layout-classes.md) §3)
-  or a float32 or float64 layout with the scalar float carrier. A grouping
+  a single key. A bare column qualifies if it has an integer layout class
+  (an integer, `date`, `time`, `timestamp` or `timestamptz`,
+  [layout-classes.md](layout-classes.md) §3), a float32 or float64 layout
+  with the scalar float carrier, or the scalar text carrier. A grouping
   expression such as `GROUP BY amount / 1000` must resolve to an integer
   layout class and be on the safe-to-discard allowlist ([cost.md](cost.md) §6.1).
   The choice is made after the uncorrelated pass (cost.md "Subqueries"), so an uncorrelated subquery key such as
@@ -361,6 +362,15 @@ contract, because it decides what a statement reserves:
   including one group for both zeros, one for all NaNs and a separate NULL group.
   Keep the first surviving key value itself through hand-over, including the sign
   of a zero. Float expressions and host-wrapped floats keep their existing paths.
+- *Text column key.* A bare text column can use the same grouping lane
+  because every supported collation uses [byte equality](collation.md)
+  for grouping. A non-NULL key adds its UTF-8 byte length to the entry
+  reservation and to the resident measure in §6.6.1. Account for that
+  length once per group, including when a page dictionary represents
+  repeated keys. Charge [hash work](cost.md) per surviving row, even for
+  repeats and after hand-over. NULL and empty text are distinct keys with
+  zero payload. Text expressions and other variable-width carriers keep
+  their existing paths.
 - *Expression key.* Each surviving record evaluates the key expression after its
   `WHERE` and before its aggregates' operands, and buckets by the result; every NULL
   result is one group, as on the row path. The group holds the evaluated value.
