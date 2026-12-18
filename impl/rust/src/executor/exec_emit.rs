@@ -563,7 +563,10 @@ impl Engine {
         // runs over an empty FROM (materialize_rel reads nothing), so aggregates still see their
         // empty input.
         let fast = !plan.where_contradiction();
-        if let Some(pipe) = pipeline::Pipeline::open(plan, &env, meter)? {
+        if let Some(mut pipe) = pipeline::Pipeline::open(plan, &env, meter)? {
+            if plan.is_agg {
+                return pipe.aggregate(plan, &env, meter);
+            }
             return Ok(Emitter::Pipeline(pipe));
         }
         if fast && let Some(nearest) = &plan.phys.nearest {

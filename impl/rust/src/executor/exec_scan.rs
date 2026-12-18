@@ -3265,6 +3265,16 @@ impl Engine {
             }
         };
 
+        self.order_aggregate_rows(plan, srows, env, meter)
+    }
+
+    pub(crate) fn order_aggregate_rows(
+        &self,
+        plan: &SelectPlan,
+        srows: Vec<Row>,
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<Emitter> {
         // An ORDER BY over the groups of the unbounded form: the eager aggregate branch's own stage —
         // each order-expression value appended to its group row and admitted, then the in-place sort
         // (memory.md §5.4).
@@ -3283,11 +3293,13 @@ impl Engine {
             }
             srows = kept;
         }
+        self.record_actual_parent(plan, "Aggregate", meter.accrued);
         if !plan.order.is_empty() {
             materialize_order_exprs(&mut srows, &plan.order_exprs, env, meter)?;
             let acct = meter.query.clone();
             let r = sort_rows(&mut srows, &plan.order, &acct, meter);
             meter.cost_first(r)?;
+            self.record_actual_parent(plan, "Sort", meter.accrued);
         }
         // LIMIT/OFFSET window over the synthetic rows, mirroring the scalar branch's window_bounds
         // (clamped in the i64 domain before indexing). Emit as Buffer{Project} — the drive charges

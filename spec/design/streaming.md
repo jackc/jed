@@ -145,6 +145,10 @@ Cursor.close()                           # release the pinned snapshot (§5); id
   or either side ends. The scan position and the two windows survive a pull. This
   also applies when an enclosing operation drains the emitter. A deferred statement
   such as WITH retains its usual host cursor boundary.
+- **One inline relation feeding a whole-table aggregate** — the first pull consumes
+  the producer through its own window, updating one group as rows pass the outer
+  filter ([cost.md](cost.md#whole-table-aggregation-across-one-inline-relation)).
+  Only the synthetic group row needs buffering for HAVING and output.
 - **`Buffered`** — every plan with a blocking operator (`ORDER BY` the scan doesn't satisfy,
   `DISTINCT`, aggregate/`GROUP BY`, window, multi-table join, set operation, `VALUES`, a
   materialized CTE). On first `next()` it runs the blocking part to completion into its existing

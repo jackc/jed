@@ -341,6 +341,15 @@ bounded-spill lane) but never on the core.
   hash joins) holds its rows in spools (§6.6); its window stage materializes its
   rows as a Q1 buffer while the window runs.
 
+**One inline relation feeding a whole-table aggregate.** For the
+[inline fold](cost.md#whole-table-aggregation-across-one-inline-relation),
+the producer row or bounded scan batch is transient. Reserve one empty-key
+entry (§6.2) after scan setup, including for empty input. Release it before
+admitting the synthetic result row. This rule applies on memory and disk,
+including with cost ceilings, small work memory and ANALYZE. No input rows
+enter a relation buffer, gather or spill spool. The normal HAVING and result
+ownership rules apply from the synthetic row onwards.
+
 **Which aggregates take the columnar aggregate lane.** The choice is part of this
 contract, because it decides what a statement reserves:
 

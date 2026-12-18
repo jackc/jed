@@ -479,6 +479,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     ([layout-classes.md §7.6](spec/design/layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)).
     All three cores can pull through one derived table or single-use inline CTE
     under a finite LIMIT over a full or contiguous PK scan ([cost.md](spec/design/cost.md#limit-across-one-inline-relation)).
+    Whole-table aggregates can pull through the same boundary. Go passes
+    eligible numeric batches directly to the reductions.
     Float addition, subtraction, multiplication and division use the
     resolved width before the ordered reductions. Go 1.28
     handles hardware selection and emulation.

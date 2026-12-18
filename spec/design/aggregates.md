@@ -206,6 +206,11 @@ catalog's `null = "aggregate"` discipline ([functions.md](functions.md) §8). NU
 
 ## 8. Cost accrual (the cross-core contract — [cost.md](cost.md) §3)
 
+An eligible whole-table reduction over a single-use inline relation folds
+each row as it passes WHERE ([cost.md](cost.md#whole-table-aggregation-across-one-inline-relation)).
+It still produces one group on empty input. Producer OFFSET and LIMIT restrict
+the input, while outer OFFSET and LIMIT apply after finalization and HAVING.
+
 Aggregation adds one cost unit, `aggregate_accumulate` (weight 1,
 [../cost/schedule.toml](../cost/schedule.toml)), and otherwise reuses the existing units:
 

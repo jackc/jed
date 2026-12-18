@@ -524,7 +524,13 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
 	fast := !plan.whereContradiction()
 	if pipe, err := db.openPipeline(plan, env, meter); err != nil || pipe != nil {
-		return emitter{mode: emitPipeline, pipeline: pipe}, err
+		if err != nil {
+			return emitter{}, err
+		}
+		if plan.isAgg {
+			return pipe.aggregate()
+		}
+		return emitter{mode: emitPipeline, pipeline: pipe}, nil
 	}
 	if fast && plan.phys.nearest != nil {
 		return db.execGistNearest(plan, env, meter)

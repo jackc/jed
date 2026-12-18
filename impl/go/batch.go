@@ -385,12 +385,18 @@ func orderAggSyntheticRows(plan *selectPlan, srows []storedRow, env *evalEnv, me
 		}
 		srows = kept
 	}
+	if env.exec.explainActual != nil && selectActualRootNode(plan) != "Aggregate" {
+		env.exec.explainActual.recordParent("Aggregate", meter.Accrued)
+	}
 	if len(plan.order) > 0 {
 		if err := materializeOrderExprs(srows, plan.orderExprs, env, meter); err != nil {
 			return emitter{}, err
 		}
 		if err := meter.costFirst(sortRows(srows, plan.order, meter.query, meter)); err != nil {
 			return emitter{}, err
+		}
+		if env.exec.explainActual != nil && selectActualRootNode(plan) != "Sort" {
+			env.exec.explainActual.recordParent("Sort", meter.Accrued)
 		}
 	}
 	return emitAggSyntheticRows(plan, srows), nil
@@ -1618,6 +1624,7 @@ func foldAggBatch(a *acc, spec *aggSpec, survivors []storedRow, env *evalEnv, me
 // parallel tests do not see each other's.
 type laneTooling struct {
 	relations, readers uint64
+	pipelineBatches    uint64
 	relationsOff       bool
 	handovers          uint64
 	attempts           uint64

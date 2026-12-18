@@ -582,6 +582,14 @@ projected it. No owned intermediate batches are required. Recheck cost
 headroom after each pull because the parent shares the meter. A failed
 speculative batch replays in scan order only as far as demanded.
 
+An eligible [whole-table aggregate](cost.md#whole-table-aggregation-across-one-inline-relation)
+can borrow the producer's numeric slots and selection for one scan batch.
+Apply the residual WHERE to the inner window, evaluate aggregate operands
+only on its survivors, then reduce directly into the running accumulators.
+Preserve scan order for floating-point sums and tied extrema. Only commit
+the scan position and charges after all speculative expressions succeed.
+A row pull at the same position handles unsupported layouts and traps.
+
 **Go computed aggregate operands.** Reuse the WHERE selection for
 numeric expressions that are safe to evaluate speculatively. A batch
 holds at most 256 positions per operand. Keep result slots

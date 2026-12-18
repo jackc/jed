@@ -31519,6 +31519,7 @@ export class Engine {
     env: EvalEnv,
     meter: Meter,
     params: Value[],
+    group?: StateCharge,
   ): SequenceSteps<Row> {
     const rel = plan.rels[0]!;
     const base = body.rels[0]!;
@@ -31527,9 +31528,9 @@ export class Engine {
     const actual = { scan: 0n, filter: 0n };
     let producer = 0n;
     let consumerFilter = 0n;
-    let left = plan.limit!;
+    let left = plan.limit ?? 0n;
     let skip = plan.offset ?? 0n;
-    if (left > 0n) {
+    if (plan.isAgg || left > 0n) {
       const start = meter.accrued;
       yield* this.runBlockBoundInitsSteps(body, params, env.ctes, meter);
       const sb = body.phys.relBounds[0]!;
@@ -31543,9 +31544,10 @@ export class Engine {
             COSTS.indexFetch * BigInt(store.pointFetches(bound)),
         );
         actual.scan = producer = meter.accrued - start;
+        if (group?.active()) group.reserve(meter, entryBytes([]));
         const input = streamRowsSteps(body, inner, meter, store, bound, false, null, actual);
         try {
-          while (left > 0n) {
+          while (plan.isAgg || left > 0n) {
             const before = meter.accrued;
             const row = yield* input.nextSteps();
             producer += meter.accrued - before;
@@ -31555,6 +31557,10 @@ export class Engine {
               const pass = yield* evalFilterSteps(filter, row.value, env, meter);
               consumerFilter += meter.accrued - at;
               if (!pass) continue;
+            }
+            if (plan.isAgg) {
+              yield { kind: "item", value: row.value };
+              continue;
             }
             if (skip > 0n) {
               skip--;
@@ -31570,6 +31576,7 @@ export class Engine {
           if (input.returnSteps !== undefined) yield* input.returnSteps();
         }
       } else {
+        if (group?.active()) group.reserve(meter, entryBytes([]));
         actual.scan = producer = meter.accrued - start;
       }
     }
@@ -31583,6 +31590,38 @@ export class Engine {
     this.endExplainActualFrame();
     this.recordExplainActual(selectActualRelNode(rel), producer);
     if (filter !== null) this.recordExplainActualParent("Filter", producer + consumerFilter);
+  }
+
+  private *aggregatePipelineSteps(
+    plan: SelectPlan,
+    body: SelectPlan,
+    env: EvalEnv,
+    meter: Meter,
+    params: Value[],
+  ): Steps<Emitter> {
+    const group = meter.stateCharge();
+    const input = sequenceSteps(this.pipelineRows(plan, body, env, meter, params, group));
+    const accs = plan.aggSpecs.map((spec) => newAccFromSpec(spec, this.session.timeZone));
+    let result: Row;
+    try {
+      for (;;) {
+        const row = yield* input.nextSteps();
+        if (row.done) break;
+        meter.guard();
+        for (let i = 0; i < accs.length; i++) {
+          meter.charge(COSTS.aggregateAccumulate);
+          const expr = plan.aggSpecs[i]!.operand;
+          const value = expr === null ? nullValue() : yield* evalExprSteps(expr, row.value, env, meter);
+          foldAcc(accs[i]!, value, meter);
+        }
+      }
+      result = accs.map((a) => finalizeAcc(a));
+    } finally {
+      group.releaseAll();
+      if (input.returnSteps !== undefined) yield* input.returnSteps();
+    }
+    meter.admitRow(result);
+    return yield* this.orderAggregateRowsSteps(plan, [result], env, meter);
   }
 
   private execStreamingScan(
@@ -33734,6 +33773,15 @@ export class Engine {
       meter.releaseRowsMasked(survivors, mask);
     }
 
+    return yield* this.orderAggregateRowsSteps(plan, srows, env, meter);
+  }
+
+  private *orderAggregateRowsSteps(
+    plan: SelectPlan,
+    srows: Row[],
+    env: EvalEnv,
+    meter: Meter,
+  ): Steps<Emitter> {
     // A HAVING first, as the row path's stage runs (memory.md §5.4): over each admitted group row in
     // creation order, once every group is finalized, releasing each dropped row.
     if (plan.having !== null) {
@@ -33745,6 +33793,8 @@ export class Engine {
       }
       srows = kept;
     }
+    if (selectActualRootNode(plan) !== "Aggregate")
+      this.recordExplainActualParent("Aggregate", meter.accrued);
     // An ORDER BY over the groups of the unbounded form: the eager aggregate branch's own stage —
     // each order-expression value appended to its group row and admitted, then the in-place sort
     // (memory.md §5.4).
@@ -33752,6 +33802,8 @@ export class Engine {
       const ordered = srows;
       yield* materializeOrderExprsSteps(ordered, plan.orderExprs, env, meter);
       meter.costFirst(() => sortRows(ordered, plan.order, meter.query, meter));
+      if (selectActualRootNode(plan) !== "Sort")
+        this.recordExplainActualParent("Sort", meter.accrued);
     }
     // LIMIT/OFFSET window over the synthetic rows, mirroring the scalar branch's windowBounds (clamped in
     // the bigint domain before indexing). Emit as "project" — the drive charges rowProduced + the
@@ -35567,6 +35619,7 @@ export class Engine {
     const fast = !whereContradiction(plan);
     const body = pipelineBody(plan, env);
     if (body !== null) {
+      if (plan.isAgg) return yield* this.aggregatePipelineSteps(plan, body, env, meter, params);
       const pipeline = this.pipelineRows(plan, body, env, meter, params);
       return { mode: "pipeline", pipeline, rows: [], start: 0, end: 0 };
     }
@@ -59693,19 +59746,25 @@ function accVariableBytes(a: Acc): number {
 
 function pipelineBlock(plan: SelectPlan): boolean {
   return (
-    plan.rels.length === 1 && plan.joins.length === 0 && !plan.isAgg && !plan.hasWindow &&
+    plan.rels.length === 1 && plan.joins.length === 0 && !plan.hasWindow &&
     !plan.distinct && plan.distinctOn === 0 && plan.phys.nearest === null &&
     !whereContradiction(plan) &&
     (plan.filter === null || (discardSafe(plan.filter) && !callsHostKernel(plan.filter))) &&
-    plan.projections.every((p) => discardSafe(p) && !callsHostKernel(p))
+    plan.projections.every((p) => (plan.isAgg || discardSafe(p)) && !callsHostKernel(p))
   );
 }
 
 function pipelineBody(plan: SelectPlan, env: EvalEnv): SelectPlan | null {
-  if (plan.limit === null || plan.order.length > 0 || plan.rels.length !== 1) return null;
+  if (plan.rels.length !== 1 || (!plan.isAgg && (plan.limit === null || plan.order.length > 0)))
+    return null;
   const rel = plan.rels[0]!;
   const body = rel.derived;
-  if (body?.kind !== "select" || rel.lateral) return null;
+  if (body?.kind !== "select" || body.isAgg || rel.lateral) return null;
+  if (plan.isAgg && (
+    plan.groupSets.length !== 1 || plan.groupSets[0]!.keyCols.length !== 0 ||
+    plan.groupKeys.length !== 0 || plan.groupingSpecs.length !== 0 ||
+    plan.aggSpecs.length === 0 || !plan.aggSpecs.every(vectorizedSpecEligible)
+  )) return null;
   if (rel.cte !== undefined &&
       (env.ctes.modes[rel.cte] !== "inline" || env.ctes.bindings[rel.cte]!.refs !== 1))
     return null;

@@ -269,31 +269,9 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 	if _, pushed := p.pushedFilter(0); pushed != nil {
 		return nil, nil
 	}
-	r := &typedReader{plan: p, env: env}
-	r.nativeInputs = true
-	if f := p.postJoinFilter(); f != nil {
-		var bound int64
-		r.filter = r.predicate(f, types, nil, env, true, &bound)
-		if r.filter == nil {
-			return nil, nil
-		}
-	}
-	if p.isAgg {
-		if !r.bindAggregates(types) {
-			return nil, nil
-		}
-	} else {
-		if len(p.projections) > maxTypedSlots {
-			return nil, nil
-		}
-		for _, e := range p.projections {
-			x := r.bind(e, types, env)
-			if x == nil {
-				return nil, nil
-			}
-			r.roots = append(r.roots, x)
-			r.cost += x.cost
-		}
+	r := bindTypedReader(p, env, types)
+	if r == nil {
+		return nil, nil
 	}
 	if buf.native != nil {
 		if err := buf.readCTE(m, p.relMasks[0]); err != nil {
@@ -311,6 +289,37 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 	r.count = r.source.n
 	db.laneTools().readers++
 	return r, nil
+}
+
+// Bind consumer slots independently of who owns the incoming columns.
+func bindTypedReader(p *selectPlan, env *evalEnv, types []colType) *typedReader {
+	r := &typedReader{plan: p, env: env}
+	r.nativeInputs = true
+	if f := p.postJoinFilter(); f != nil {
+		var bound int64
+		r.filter = r.predicate(f, types, nil, env, true, &bound)
+		if r.filter == nil {
+			return nil
+		}
+	}
+	if p.isAgg {
+		if !r.bindAggregates(types) {
+			return nil
+		}
+	} else {
+		if len(p.projections) > maxTypedSlots {
+			return nil
+		}
+		for _, e := range p.projections {
+			x := r.bind(e, types, env)
+			if x == nil {
+				return nil
+			}
+			r.roots = append(r.roots, x)
+			r.cost += x.cost
+		}
+	}
+	return r
 }
 
 // Preserve the separate WHERE pass. A speculative trap is replayed on
@@ -487,7 +496,7 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 		case planCountStar:
 			r.roots = append(r.roots, nil)
 			continue
-		case planCount, planSumInt, planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64, planMin, planMax:
+		case planCount, planSumInt, planSumDecimal, planAvg, planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64, planMin, planMax:
 		default:
 			return false
 		}
@@ -535,44 +544,53 @@ func (r *typedReader) fold(accs []*acc, m *costMeter) error {
 					return err
 				}
 				row := b.row(i)
-				for j, spec := range r.plan.aggSpecs {
-					m.Charge(costs.AggregateAccumulate)
-					v := NullValue()
-					if spec.operand != nil {
-						var err error
-						v, err = spec.operand.eval(row, r.env, m)
-						if err != nil {
-							return err
-						}
-					}
-					if err := accs[j].fold(v, m); err != nil {
+				if err := foldPipelineRow(r.plan, accs, row, r.env, m); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if err := r.reduceBatch(accs, active, n, m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// All operator expressions have succeeded before the first accumulator changes.
+func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *costMeter) error {
+	for range n {
+		if err := m.PollStep(); err != nil {
+			return err
+		}
+	}
+	m.Charge(int64(n) * r.cost)
+	var mask [32]byte
+	for j, w := range active {
+		binary.BigEndian.PutUint64(mask[j*8:], w)
+	}
+	for j, x := range r.roots {
+		a := accs[j]
+		if x == nil {
+			a.count += int64(n)
+			continue
+		}
+		col := &r.batch.columns[x.slot]
+		if a.plan == planSumDecimal || a.plan == planAvg {
+			for k, w := range active {
+				for w != 0 {
+					i := bits.LeadingZeros64(w)
+					w &^= uint64(1) << (63 - i)
+					if err := a.fold(col.value(64*k+i), m); err != nil {
 						return err
 					}
 				}
 			}
 			continue
 		}
-		for range n {
-			if err := m.PollStep(); err != nil {
-				return err
-			}
-		}
-		m.Charge(int64(n) * r.cost)
-		var mask [32]byte
-		for j, w := range active {
-			binary.BigEndian.PutUint64(mask[j*8:], w)
-		}
-		for j, x := range r.roots {
-			a := accs[j]
-			if x == nil {
-				a.count += int64(n)
-				continue
-			}
-			col := &r.batch.columns[x.slot]
-			c := multiColumn{accs: accs[j : j+1], ty: &r.operands[j], sum: a.plan == planSumInt || a.floatSum != nil, extrema: a.plan == planMin || a.plan == planMax}
-			if err := c.foldBatch(col, b.rows, &mask, m); err != nil {
-				return err
-			}
+		c := multiColumn{accs: accs[j : j+1], ty: &r.operands[j], sum: a.plan == planSumInt || a.floatSum != nil, extrema: a.plan == planMin || a.plan == planMax}
+		if err := c.foldBatch(col, r.batch.rows, &mask, m); err != nil {
+			return err
 		}
 	}
 	return nil

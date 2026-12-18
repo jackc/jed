@@ -37,7 +37,7 @@ func TestLeafTypedRelation(t *testing.T) {
 		check("SELECT a,b,x+y,-v FROM (SELECT a,b,x,y,x*y AS v FROM r ORDER BY id DESC LIMIT 813 OFFSET 95) d WHERE x*x>y", 1)
 		check("WITH c AS NOT MATERIALIZED (SELECT id,p*q AS v FROM r) SELECT v+id FROM c WHERE v%3=1", 1)
 		check("WITH c AS MATERIALIZED (SELECT id,p*q AS v FROM r) SELECT sum(v+1),count(*),max(v),min(id) FROM c WHERE v>0", 1)
-		check("SELECT sum(v),avg(v),min(v),max(v),count(v) FROM (SELECT x*x+y AS v FROM r) d WHERE v IS NOT NULL", 1)
+		check("WITH d AS MATERIALIZED (SELECT x*x+y AS v FROM r) SELECT sum(v),avg(v),min(v),max(v),count(v) FROM d WHERE v IS NOT NULL", 1)
 		check("WITH c AS MATERIALIZED (SELECT id,p*q AS v FROM r) SELECT (SELECT sum(v) FROM c WHERE v>0),(SELECT count(*) FROM c WHERE v<0)", 2)
 		check("WITH c AS MATERIALIZED (SELECT id,p*q AS v FROM r), f AS MATERIALIZED (SELECT v*2 AS w,id FROM c WHERE v>0) SELECT w+id FROM f WHERE w>20", 2)
 		check("SELECT sum(v) FROM (SELECT z*2 AS v FROM (SELECT p*q AS z FROM r) d WHERE z>0) e", 2)
@@ -143,5 +143,36 @@ func TestLeafTypedPipelinePull(t *testing.T) {
 			t.Fatal("expected error on the next pull")
 		}
 		_ = rows.Close()
+	}
+}
+
+// Confirm direct batch consumption on disk. The control keeps the same
+// pipeline and forces ordered row pulls, including after late traps.
+func TestLeafTypedPipelineAggregate(t *testing.T) {
+	s := relationSession(t, "typed_aggregate.jed")
+	tools := s.engine.session.lane
+	s.setMaxQueryMemoryBytesRaw(2048)
+	s.setWorkMemRaw(1)
+	for _, tc := range []struct{ sql, prefix string }{
+		{"SELECT count(*),count(v),sum(v),min(v),max(v),sum(v+id) FROM (SELECT id,p*q AS v FROM r) d WHERE v>0", "cost"},
+		{"WITH d AS (SELECT id,x*x+y AS v FROM r) SELECT sum(v),avg(v),min(v),max(v) FROM d WHERE v>25", "cost"},
+		{"SELECT sum(v),avg(v),min(v),max(v) FROM (SELECT x*x+y AS v FROM r WHERE p>q ORDER BY id DESC LIMIT 535 OFFSET 77) d", "cost"},
+		{"SELECT sum(v),avg(v),min(k),max(k) FROM (SELECT b+id AS v,a AS k FROM r ORDER BY id LIMIT 1025 OFFSET 193) d WHERE k<>2", "cost"},
+		{"SELECT count(*),sum(v+q) FROM (SELECT q,p*q AS v FROM r WHERE p>0 ORDER BY id LIMIT 359 OFFSET 257) d WHERE v IS NULL OR v<>0", "cost"},
+		{"SELECT sum(1/(k-617)) FROM (SELECT id+0 AS k FROM r) d", "22012"},
+		{"SELECT sum(k) FROM (SELECT id+0 AS k FROM r) d WHERE 1/(k-617)>0", "22012"},
+		{"SELECT sum(2147483647+(k-615)),min(v) FROM (SELECT id+0 AS k,1/(id-617) AS v FROM r ORDER BY id) d", "22003"},
+	} {
+		n, b := tools.relations, tools.pipelineBatches
+		got, cost := laneMeteredOutcome(s, tc.sql)
+		if tools.pipelineBatches-b < 2 || tools.relations != n {
+			t.Errorf("%s: got %d batches and %d owned relations", tc.sql, tools.pipelineBatches-b, tools.relations-n)
+		}
+		tools.relationsOff = true
+		want, wcost := laneMeteredOutcome(s, tc.sql)
+		tools.relationsOff = false
+		if got != want || cost != wcost || !strings.HasPrefix(got, tc.prefix) {
+			t.Errorf("%s: %s (%d), want %s (%d)", tc.sql, got, cost, want, wcost)
+		}
 	}
 }

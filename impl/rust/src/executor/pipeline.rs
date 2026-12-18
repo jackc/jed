@@ -1,19 +1,27 @@
-//! Pull one inline SELECT through a finite outer window (cost.md §3).
+//! Pull one inline SELECT into a window or whole-table aggregate (cost.md §3).
 use super::explain_exec::{select_actual_rel_node, select_actual_root_node};
 use super::*;
 
 fn simple(plan: &SelectPlan) -> bool {
     plan.rels.len() == 1
         && plan.joins.is_empty()
-        && !plan.is_agg
         && !plan.has_window
         && !plan.distinct
         && plan.distinct_on == 0
         && plan.phys.nearest.is_none()
         && !plan.where_contradiction()
         && plan.filter.get().is_none_or(discard_safe)
-        && plan.projections.iter().all(discard_safe)
+        && (plan.is_agg || plan.projections.iter().all(discard_safe))
         && !calls_host_function(plan)
+}
+
+fn whole_aggregate(plan: &SelectPlan) -> bool {
+    plan.group_sets.len() == 1
+        && plan.group_sets[0].key_cols.is_empty()
+        && plan.group_keys.is_empty()
+        && plan.grouping_specs.is_empty()
+        && !plan.agg_specs.is_empty()
+        && plan.agg_specs.iter().all(vectorized_spec_eligible)
 }
 
 // The plan remains with the caller. Only the scan position and the two windows
@@ -39,10 +47,9 @@ impl Pipeline {
         env: &EvalEnv,
         meter: &mut Meter,
     ) -> Result<Option<Box<Self>>> {
-        let Some(left) = plan.limit else {
-            return Ok(None);
-        };
-        if !plan.order.is_empty() || plan.rels.len() != 1 {
+        if plan.rels.len() != 1
+            || (!plan.is_agg && (plan.limit.is_none() || !plan.order.is_empty()))
+        {
             return Ok(None);
         }
         let rel = &plan.rels[0];
@@ -53,8 +60,10 @@ impl Pipeline {
             || rel.cte.is_some_and(|i| {
                 env.ctes.modes[i] != CteMode::Inline || env.ctes.bindings[i].refs.get() != 1
             })
+            || (plan.is_agg && !whole_aggregate(plan))
             || !simple(plan)
             || plan.pushed_filter(0).is_some()
+            || body.is_agg
             || !simple(body)
             || !body.order.is_empty() && !body.phys.pk_ordered
             || !matches!(body.phys.rel_bounds[0], None | Some(ScanBound::Pk(_)))
@@ -66,13 +75,13 @@ impl Pipeline {
             return Ok(None);
         }
         let mut pipe = Box::new(Self {
-            left,
+            left: plan.limit.unwrap_or(0),
             skip: plan.offset.unwrap_or(0),
             inner_left: body.limit,
             inner_skip: body.offset.unwrap_or(0),
             ..Self::default()
         });
-        if left > 0 {
+        if plan.is_agg || pipe.left > 0 {
             let start = meter.accrued;
             env.exec
                 .run_block_bound_inits(body, env.params, env.ctes, meter)?;
@@ -93,14 +102,15 @@ impl Pipeline {
         Ok(Some(pipe))
     }
 
-    pub(crate) fn next(
+    fn next_input(
         &mut self,
         plan: &SelectPlan,
         env: &EvalEnv,
+        filter: Option<&FilterChain<'_>>,
         meter: &mut Meter,
-    ) -> Result<Option<Row>> {
+    ) -> Result<bool> {
         let Some(scan) = &mut self.scan else {
-            return Ok(None);
+            return Ok(false);
         };
         let rel = &plan.rels[0];
         let Some(QueryPlan::Select(body)) = rel.derived.as_deref() else {
@@ -110,7 +120,7 @@ impl Pipeline {
             outer: rel.cte.map_or(env.outer, |i| env.ctes.outers[i]),
             ..*env
         };
-        while self.left > 0 && self.inner_left != Some(0) {
+        while self.inner_left != Some(0) {
             if !scan.next_row_into(&mut self.row)? {
                 break;
             }
@@ -136,7 +146,7 @@ impl Pipeline {
             }
             project_into(body, &self.row, &inner, meter, &mut self.input)?;
             self.producer_cost += meter.accrued - start;
-            if let Some(f) = plan.post_join_filter() {
+            if let Some(f) = filter {
                 let before = meter.accrued;
                 let keep = f.eval_filter(&self.input, env, meter)?;
                 self.consumer_filter += meter.accrued - before;
@@ -144,6 +154,19 @@ impl Pipeline {
                     continue;
                 }
             }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn next(
+        &mut self,
+        plan: &SelectPlan,
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<Option<Row>> {
+        let filter = plan.post_join_filter();
+        while self.left > 0 && self.next_input(plan, env, filter.as_ref(), meter)? {
             if self.skip > 0 {
                 self.skip -= 1;
                 continue;
@@ -155,6 +178,45 @@ impl Pipeline {
             return Ok(Some(output));
         }
         Ok(None)
+    }
+
+    pub(crate) fn aggregate(
+        &mut self,
+        plan: &SelectPlan,
+        env: &EvalEnv,
+        meter: &mut Meter,
+    ) -> Result<Emitter> {
+        let mut charge = meter.state_charge();
+        if charge.active() {
+            charge.reserve(meter, crate::memsize::entry_bytes(&[]))?;
+        }
+        let mut accs: Vec<_> = plan
+            .agg_specs
+            .iter()
+            .map(|s| Acc::from_spec(s, &env.exec.session.time_zone))
+            .collect();
+        let filter = plan.post_join_filter();
+        while self.next_input(plan, env, filter.as_ref(), meter)? {
+            meter.checkpoint()?;
+            for (a, spec) in accs.iter_mut().zip(&plan.agg_specs) {
+                meter.charge(COSTS.aggregate_accumulate);
+                let v = match &spec.operand {
+                    None => Value::Null,
+                    Some(e) => e.eval(&self.input, env, meter)?,
+                };
+                a.fold(v, meter)?;
+            }
+        }
+        if let Some(profile) = env.exec.explain_actual.borrow_mut().as_mut() {
+            self.record(plan, profile);
+        }
+        let group = accs
+            .into_iter()
+            .map(|a| a.finalize(None))
+            .collect::<Result<Row>>()?;
+        charge.release_all();
+        meter.admit_row(&group)?;
+        env.exec.order_aggregate_rows(plan, vec![group], env, meter)
     }
 
     pub(crate) fn record(&self, plan: &SelectPlan, profile: &mut ActualCostProfile) {

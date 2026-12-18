@@ -238,6 +238,7 @@
 #   leaf_group — grouped packed folds agree with expression keys across widths and cardinalities.
 #   leaf_dense_group — direct integer grouping agrees with expression keys across a late key collision.
 #   leaf_project — bare column selections agree with expression projections.
+#   leaf_pipeline_aggregate — streaming reductions versus materialization and CASE.
 #   leaf_pipeline — compare two independent windows with a materialized control.
 #   leaf_relation — numeric results crossing derived, CTE and expression subquery boundaries.
 #   leaf_typed — checked arithmetic and comparisons versus CASE and blocking sorts.
@@ -466,6 +467,7 @@ DISK_SCENARIOS = {
   "leaf_project" => [{}],
   "leaf_stream" => [{}],
   "leaf_typed" => [{}],
+  "leaf_pipeline_aggregate" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_pipeline" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_relation" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_small" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
@@ -7103,6 +7105,31 @@ def gen_leaf_project(seed)
   out.join("\n") + "\n"
 end
 
+# Compare an inline reduction with a CASE predicate over the same materialized
+# window. Include NULL survivors so count(*) and count(z) differ.
+def gen_leaf_pipeline_aggregate(seed)
+  extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_pk_scan
+             query.limit query.offset query.limit_short_circuit query.aggregates expr.case]
+  out, rows, str = seed_leaf_projections(seed, "aggregate over one inline scan", extra)
+  [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
+    body = "SELECT id,(k%47)*v AS z FROM t WHERE id>=10 ORDER BY id #{dir} LIMIT 891 OFFSET 81"
+    window = input.select { |id,| id >= 10 }.drop(81).take(891)
+    kept = window.filter_map do |id, k, _, v|
+      z = k && v && k.remainder(47) * v
+      [id, z] if z.nil? || z > 200
+    end
+    values = kept.map(&:last).compact
+    sum = kept.filter_map { |id, z| z + id if z }.sum
+    expected = [kept.length, values.length, sum, *values.minmax].map(&str)
+    fold = "SELECT count(*),count(z),sum(z+id),min(z),max(z)"
+    test = "z IS NULL OR z>200"
+    q(out, "IIIII", "#{fold} FROM (#{body}) d WHERE #{test}", expected)
+    q(out, "IIIII", "WITH d AS (#{body}) #{fold} FROM d WHERE #{test}", expected)
+    q(out, "IIIII", "WITH d AS MATERIALIZED (#{body}) #{fold} FROM d WHERE CASE WHEN #{test} THEN TRUE ELSE FALSE END", expected)
+  end
+  out.join("\n") + "\n"
+end
+
 # Keep the predicate above the inner window. Compare each prefix against
 # a CASE predicate over the same rows behind a materialization fence.
 def gen_leaf_pipeline(seed)
@@ -9176,6 +9203,7 @@ SCENARIOS = {
   "leaf_project" => method(:gen_leaf_project),
   "leaf_stream" => method(:gen_leaf_stream),
   "leaf_typed" => method(:gen_leaf_typed),
+  "leaf_pipeline_aggregate" => method(:gen_leaf_pipeline_aggregate),
   "leaf_pipeline" => method(:gen_leaf_pipeline),
   "leaf_relation" => method(:gen_leaf_relation),
   "leaf_small" => method(:gen_leaf_small),

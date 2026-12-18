@@ -1,0 +1,106 @@
+# Whole-table aggregates consume one inline scan in producer order (cost.md §3).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.derived_table, query.cte, query.table_alias, query.aggregates, query.having, query.aggregate_filter, expr.arithmetic, expr.like, types.i32, types.i64, types.decimal, types.f64, types.text, resource.cost_metering
+
+statement ok
+CREATE TABLE pipe_a (id i32 PRIMARY KEY, x i32, y i32, s text)
+
+statement ok
+INSERT INTO pipe_a VALUES (1, 3, 2, 'red'), (2, NULL, 3, 'rose'), (3, 7, -2, NULL), (4, 4, 5, 'blue'), (5, 2, 3, 'rust'), (6, 9, 4, 'red')
+
+# 1 page + 6 reads + 6 products + 6 inner outputs + 6 comparisons + 4*5 folds + 1 output.
+# cost: 46
+query IIIII nosort
+SELECT count(*),count(v),sum(v),min(v),max(v) FROM (SELECT x*y AS v FROM pipe_a) d WHERE v>0
+----
+4
+4
+68
+6
+36
+
+# An inline CTE sees the same window as a derived table.
+# cost: 46
+query IIIII nosort
+WITH d AS (SELECT x*y AS v FROM pipe_a) SELECT count(*),count(v),sum(v),min(v),max(v) FROM d WHERE v>0
+----
+4
+4
+68
+6
+36
+
+# An independent outer filter sees ids 5,4,3,2 in that order.
+query IIID nosort
+WITH d AS NOT MATERIALIZED (SELECT id,x*y AS v FROM pipe_a ORDER BY id DESC LIMIT 4 OFFSET 1) SELECT count(*),count(v),sum(v+id),avg(v) FROM d WHERE id>2 HAVING sum(v)>0 ORDER BY 1 LIMIT 1
+----
+3
+3
+24
+4.0000000000000000
+
+# A materialized control for the same expression.
+query IIID nosort
+WITH d AS MATERIALIZED (SELECT id,x*y AS v FROM pipe_a ORDER BY id DESC LIMIT 4 OFFSET 1) SELECT count(*),count(v),sum(v+id),avg(v) FROM d WHERE id>2 HAVING sum(v)>0 ORDER BY 1 LIMIT 1
+----
+3
+3
+24
+4.0000000000000000
+
+# The producer LIMIT protects a later trap. A consumer expression evaluates only on survivors.
+query II nosort
+SELECT sum(12/(k-2)),min(v) FROM (SELECT id+0 AS k,12/(id-5) AS v FROM pipe_a ORDER BY id LIMIT 4) d WHERE k>2
+----
+18
+-12
+
+# Non-numeric columns can stream through the same boundary.
+query ITT nosort
+SELECT count(*),min(s),max(s) FROM (SELECT s FROM pipe_a ORDER BY id LIMIT 5) d WHERE s LIKE 'r%'
+----
+3
+red
+rust
+
+# Empty input still has one group, with NULL sums and extrema.
+# cost: 2
+query IIIII nosort
+SELECT count(*),count(v),sum(v),min(v),max(v) FROM (SELECT x*y AS v FROM pipe_a LIMIT 0) d
+----
+0
+0
+NULL
+NULL
+NULL
+
+query III nosort
+WITH d AS (SELECT x FROM pipe_a WHERE id=2) SELECT count(*),count(x),sum(x) FROM d
+----
+1
+0
+NULL
+
+query I nosort
+SELECT count(*) FROM (SELECT x FROM pipe_a) d HAVING count(*)>10
+----
+
+query I nosort
+SELECT sum(v) FROM (SELECT x*y AS v FROM pipe_a) d OFFSET 1
+----
+
+# Floating-point reduction order is observable across a reverse scan.
+statement ok
+CREATE TABLE pipe_f (id i32 PRIMARY KEY, x f64)
+
+statement ok
+INSERT INTO pipe_f VALUES (1, 10000000000000000), (2, -10000000000000000), (3, 1)
+
+query R nosort
+SELECT sum(v) FROM (SELECT x+x AS v FROM pipe_f ORDER BY id) d
+----
+2
+
+query R nosort
+SELECT sum(v) FROM (SELECT x+x AS v FROM pipe_f ORDER BY id DESC) d
+----
+0

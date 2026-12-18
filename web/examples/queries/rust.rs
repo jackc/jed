@@ -30,6 +30,12 @@ fn main() -> jed::Result<()> {
         println!("an account with a positive balance: {name}");
     }
 
+    // Count positive balances among the first ten accounts by id.
+    let first_ten = "SELECT count(*) FROM (SELECT balance FROM account ORDER BY id LIMIT 10) a WHERE balance > 0";
+    if let Some(count) = db.query_row(first_ten, (), |row| row.get::<i64>(0))? {
+        println!("positive balances in the first ten accounts {count}");
+    }
+
     // A LEFT JOIN keeps requests for unknown IDs. Count those with no match.
     let unmatched = "SELECT count(*) AS missing
 FROM (VALUES ($1::i32), ($2::i32)) AS requested(id)

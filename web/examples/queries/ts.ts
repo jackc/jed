@@ -20,6 +20,12 @@ try {
   );
   console.log('an account with a positive balance:', sample?.name);
 
+  // Count positive balances among the first ten accounts by id.
+  const firstTen = await db.get(
+    'SELECT count(*) FROM (SELECT balance FROM account ORDER BY id LIMIT 10) a WHERE balance > 0'
+  );
+  console.log('positive balances in the first ten accounts', firstTen?.count);
+
   // A LEFT JOIN keeps requests for unknown IDs. Count those with no match.
   const unmatched = `SELECT count(*) AS missing
 FROM (VALUES ($1::i32), ($2::i32)) AS requested(id)

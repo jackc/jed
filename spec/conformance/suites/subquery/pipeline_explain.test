@@ -1,5 +1,5 @@
 # Inclusive ANALYZE charges at a pipelined boundary (cost.md §3).
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, expr.arithmetic, types.i32, resource.cost_metering, query.explain, query.explain_analyze
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.cte, query.table_alias, expr.arithmetic, types.i32, resource.cost_metering, query.aggregates, query.explain, query.explain_analyze
 
 statement ok
 CREATE TABLE pipe_t (id i32 PRIMARY KEY, n i32)
@@ -52,3 +52,55 @@ Full scan; touched=2; ordered: pk ordered
 6
 7
 4
+
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT sum(v) FROM (SELECT n*2 AS v FROM pipe_t WHERE n>0 ORDER BY id LIMIT 4) d WHERE v>20 LIMIT 1
+----
+0
+Analyze
+cost=27 rows=1
+1
+21
+27
+1
+Limit
+limit=1
+1
+21
+27
+2
+Aggregate
+groups=0 aggs=1
+1
+20
+26
+3
+Filter
+conjuncts=1
+1
+19
+23
+4
+Subquery d
+-
+2
+17
+19
+5
+Limit
+limit=4
+2
+17
+19
+6
+Filter
+conjuncts=1
+2
+13
+11
+7
+Scan pipe_t
+Full scan; touched=2; ordered: pk ordered
+6
+7
+6

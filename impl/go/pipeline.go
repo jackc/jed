@@ -17,10 +17,21 @@ type pipelineCosts struct {
 }
 
 func pipelineBlock(p *selectPlan) bool {
-	if len(p.rels) != 1 || len(p.joins) != 0 || p.isAgg || p.hasWindow ||
+	if len(p.rels) != 1 || len(p.joins) != 0 || p.hasWindow ||
 		p.distinct || p.distinctOn != 0 || p.phys.nearest != nil ||
 		p.whereContradiction() || !discardSafe(p.filter) || callsHostFunction(p) {
 		return false
+	}
+	if p.isAgg {
+		if len(p.groupSets) != 1 || len(p.groupSets[0].keyCols) != 0 || len(p.groupKeys) != 0 || len(p.groupingSpecs) != 0 || len(p.aggSpecs) == 0 {
+			return false
+		}
+		for i := range p.aggSpecs {
+			if !vectorizedSpecEligible(&p.aggSpecs[i]) {
+				return false
+			}
+		}
+		return true
 	}
 	for _, expr := range p.projections {
 		if !discardSafe(expr) {
@@ -31,7 +42,7 @@ func pipelineBlock(p *selectPlan) bool {
 }
 
 func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*inlinePipeline, error) {
-	if plan.limit == nil || len(plan.order) > 0 || len(plan.rels) != 1 {
+	if len(plan.rels) != 1 || !plan.isAgg && (plan.limit == nil || len(plan.order) > 0) {
 		return nil, nil
 	}
 	rel := plan.rels[0]
@@ -39,7 +50,7 @@ func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*i
 		return nil, nil
 	}
 	body := rel.derived.sel
-	if _, pushed := plan.pushedFilter(0); pushed != nil || !pipelineBlock(plan) || !pipelineBlock(body) || len(body.order) > 0 && !body.phys.pkOrdered {
+	if _, pushed := plan.pushedFilter(0); pushed != nil || !pipelineBlock(plan) || body.isAgg || !pipelineBlock(body) || len(body.order) > 0 && !body.phys.pkOrdered {
 		return nil, nil
 	}
 	base, bound := body.rels[0], body.phys.relBounds[0]
@@ -54,16 +65,19 @@ func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*i
 		}
 		inner.outer = env.ctes.outers[i]
 	}
-	p := &inlinePipeline{plan: plan, env: env, left: *plan.limit}
+	p := &inlinePipeline{plan: plan, env: env}
 	p.child = streamingCursor{eng: db, plan: body, env: &inner, meter: m, limit: body.limit}
-	if plan.offset != nil {
-		p.skip = *plan.offset
+	if !plan.isAgg {
+		p.left = *plan.limit
+		if p.left == 0 {
+			return p, nil
+		}
+		if plan.offset != nil {
+			p.skip = *plan.offset
+		}
 	}
 	if body.offset != nil {
 		p.child.offset = *body.offset
-	}
-	if p.left == 0 {
-		return p, nil
 	}
 	start := m.Accrued
 	if err := db.runBlockBoundInits(body, env.params, env.ctes, m); err != nil {
@@ -94,25 +108,36 @@ func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*i
 	return p, nil
 }
 
-func (p *inlinePipeline) next() ([]Value, bool, error) {
+// nextInput leaves the next passing producer row in p.input.
+func (p *inlinePipeline) nextInput() (bool, error) {
 	m := p.child.meter
-	for p.left > 0 {
+	for {
 		start := m.Accrued
-		row, ok, err := p.child.nextProjected(p.input)
+		_, ok, err := p.child.nextProjected(p.input)
 		p.producerCost += m.Accrued - start
 		if err != nil || !ok {
-			return nil, false, err
+			return false, err
 		}
 		if f := p.plan.postJoinFilter(); f != nil {
 			before := m.Accrued
-			keep, err := f.evalFilter(row, p.env, m)
+			keep, err := f.evalFilter(p.input, p.env, m)
 			p.consumerFilter += m.Accrued - before
 			if err != nil {
-				return nil, false, err
+				return false, err
 			}
 			if !keep {
 				continue
 			}
+		}
+		return true, nil
+	}
+}
+
+func (p *inlinePipeline) next() ([]Value, bool, error) {
+	m := p.child.meter
+	for p.left > 0 {
+		if ok, err := p.nextInput(); err != nil || !ok {
+			return nil, false, err
 		}
 		if p.skip > 0 {
 			p.skip--
@@ -125,7 +150,8 @@ func (p *inlinePipeline) next() ([]Value, bool, error) {
 		m.Charge(costs.RowProduced)
 		out := make([]Value, len(p.plan.projections))
 		for i, expr := range p.plan.projections {
-			out[i], err = expr.eval(row, p.env, m)
+			v, err := expr.eval(p.input, p.env, m)
+			out[i] = v
 			if err != nil {
 				return nil, false, err
 			}

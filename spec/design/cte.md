@@ -117,12 +117,14 @@ The deterministic cost formula for both paths is specified in [cost.md](cost.md)
 **Planned at its reference.** A single-reference inlined CTE with an uncorrelated body, including
 one read from a data-modifying part, is planned **at that reference**, like a
 derived table, so the referencing query's predicates can be pushed into its body ([planner.md](
-planner.md) §3.4). The decision is made from the static count when the `WITH` is planned; such a CTE is
-always inlined. Its rows are unchanged — it was inlined either way — and its cost changes only by the
-pushdowns its body now takes.
+planner.md) §3.4). The decision uses the static count when the `WITH` is planned.
+Such a CTE is always inlined. Its cost reflects any predicates pushed into
+the body and the work the consumer demands.
 
-Under a finite outer LIMIT an eligible single-reference inline body can be pulled
-one row at a time ([cost.md](cost.md), “LIMIT across one inline relation”).
+An eligible single-reference inline body can feed a
+[finite outer LIMIT](cost.md#limit-across-one-inline-relation) or a
+[whole-table aggregate](cost.md#whole-table-aggregation-across-one-inline-relation)
+without a relation buffer.
 The reference keeps the declaration's outer frame. Multiple references, even with
 `NOT MATERIALIZED`, and materialized bodies keep the existing evaluation rules.
 

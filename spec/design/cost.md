@@ -1322,6 +1322,35 @@ the relation node includes that producer total, the consumer Filter adds its
 predicate work and Limit includes output work. The plan and estimates are unchanged.
 See `subquery/pipeline.test`.
 
+### Whole-table aggregation across one inline relation
+
+A whole-table aggregate can consume the same single-use producer as the
+[LIMIT pipeline](#limit-across-one-inline-relation). It needs the producer's
+complete output but only one group of running values. Apply the same producer,
+reference, pushdown and consumer WHERE restrictions. Replace the outer LIMIT
+requirement with one empty grouping set, no grouping keys or `GROUPING()`,
+and at least one aggregate, all eligible under the columnar aggregate operand
+rules ([memory.md §5.4](memory.md)). This admits plain COUNT, SUM, AVG, MIN
+and MAX, including safe expression operands. The consumer has no joins, DISTINCT,
+windows or proven contradiction. Its final projection must contain no host
+kernel calls. Projection, HAVING, ORDER BY and the window of result rows
+follow the ordinary post-aggregation rules.
+
+Open and charge the producer as above, then reserve the empty group before
+reading any rows. Even an outer LIMIT 0 windows the **result**, so aggregation
+runs to completion or error. For each inner output apply the residual WHERE.
+For each survivor take the fold checkpoint and, in aggregate list order, charge
+`aggregate_accumulate`, evaluate the operand if present and update that state
+before reading the next row. Keep input order including reverse scans. Thus an
+operand error can precede an error in a later producer row. A speculative batch
+may commit only if it preserves this order of observable effects. On an
+expression trap replay from the first uncommitted input in order.
+
+Finalize even on empty input, release the group entry, then admit its synthetic
+row. ANALYZE attributes producer and filter work as above. Aggregate includes
+the folds, finalization and HAVING. No intermediate result or spool is charged.
+See `subquery/pipeline_aggregate.test` and `subquery/pipeline_aggregate_limits.test`.
+
 ### GiST distance ordering
 
 A [nearest scan](gist.md#62-host-distance-ordering-knn) charges for the
