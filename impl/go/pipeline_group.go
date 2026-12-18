@@ -226,6 +226,10 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 			continue
 		}
 		plan := r.plan.aggSpecs[i].plan
+		if plan != planCount && r.batch.columns[x.slot].class == layoutVarbytes {
+			d.liveAccs = true
+			continue
+		}
 		if plan == planAvg || plan == planSumDecimal {
 			// Decimal prefixes change the resident measure after every fold.
 			// With a finite account retain the exact sequence of reservations.
@@ -339,11 +343,19 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 	bytes := int64(len(g.table)-start)*g.base + f.keyBytes
 	// At most ten four-digit groups per addition for any integer prefix.
 	growth := int64(kept*f.decimalSums) * 10 * memoryDecimalGroup
-	if g.bounded && bytes+growth > int64(g.env.exec.session.workMem)-g.resident || !g.charge.tryReserveDirect(bytes) {
+	remaining := int64(g.env.exec.session.workMem) - g.resident - growth
+	if t := r.extrema; t != nil {
+		for j := start; j < len(g.table); j++ {
+			t.entries[j-start] = g.base + g.table[j].payload()
+		}
+		t.prepare(active, nil, d, g.table[:start])
+	}
+	delta, ok := reserveGroupBatch(r.extrema, g.charge, g.bounded, bytes, remaining)
+	if !ok {
 		g.table = g.table[:start]
 		return false
 	}
-	g.resident += bytes
+	g.resident += delta
 	if d.liveAccs {
 		for i := start; i < len(g.table); i++ {
 			g.table[i].accs = newAccsForSpecs(f.specs, g.env.exec.session.timeZone)
@@ -360,6 +372,9 @@ func (g *pipelineGroups) accumulate(r *typedReader, kept int) error {
 		}
 	}
 	m.Charge(int64(kept)*r.cost + g.fold.hashCharge)
+	if r.extrema != nil {
+		r.extrema.commit(nil, g.table, m)
+	}
 	d := g.fold.dense
 	if err := d.accumulate(nil, 0, r.batch.rows, g.table, m); err != nil {
 		return err

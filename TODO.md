@@ -481,8 +481,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     under a finite LIMIT over a full or contiguous PK scan ([cost.md](spec/design/cost.md#limit-across-one-inline-relation)).
     Whole-table aggregates and GROUP BY consume the same [chains](spec/design/cost.md#chains-of-inline-relations).
     Go passes eligible numeric columns and borrowed inline text through
-    the same batches. Text filters, projections, COUNT and single or
-    composite GROUP BY keys share the selection. Grouped scans retain
+    the same batches. Text filters, projections, COUNT, byte-ordered
+    MIN and MAX and single or composite GROUP BY keys share the
+    selection. Direct scans use the same text reductions. Grouped scans retain
     only group state, with spill hand-over.
     Float addition, subtraction, multiplication and division use the
     resolved width before the ordered reductions. Go 1.28

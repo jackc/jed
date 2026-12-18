@@ -685,13 +685,16 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		}
 		if packed {
 			fold, ok := compileGroupRangeFold(plan, store.colTypes, unitCols, env, expr)
+			if fold.extrema != nil && !meter.canBatchCosts() {
+				ok = false // variable-width comparisons guard each pair
+			}
 			// Decimal additions have their own Step and variable-size group
 			// reservations. Preserve their exact order whenever observable.
 			if fold.decimalSums != 0 && (!meter.canBatchCosts() || meter.cancel != nil || bounded && charge.active()) {
 				ok = false
 			}
 			if ok && grouped {
-				groupedFold = &groupFold{decimalSums: fold.decimalSums, leafFilter: fold.leafFilter, key: keyIdx, types: fold.types, specs: fold.specs, operands: fold.operands}
+				groupedFold = &groupFold{decimalSums: fold.decimalSums, leafFilter: fold.leafFilter, key: keyIdx, types: fold.types, specs: fold.specs, operands: fold.operands, extrema: fold.extrema}
 				if len(keys) > 1 || expr != nil {
 					groupedFold.tuple = newTupleGroups(gset.keyCols, store.colTypes)
 					groupedFold.tuple.expr = expr
@@ -726,27 +729,28 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						// Even 2^63 copies of MinInt64 need at most 38 digits.
 						// Leave room for ten four-digit groups per addition so
 						// no intermediate prefix can force a spill in this batch.
-						if bounded && p.decimalSums != 0 {
-							growth := int64(p.kept) * int64(p.decimalSums) * 10 * memoryDecimalGroup
-							if int64(p.added)*entry+p.keyBytes+growth > budget-resident {
+						growth := int64(p.kept) * int64(p.decimalSums) * 10 * memoryDecimalGroup
+						bytes := int64(p.added)*entry + p.keyBytes
+						if t := p.extrema; t != nil && p.kept != 0 {
+							t.source.load(l, i, end-i)
+							for j := range p.added {
+								g := p.pendingGroup(j)
+								t.entries[j] = entry + g.payload()
+							}
+							t.prepare(p.dense.selected, nil, p.dense, groups)
+						}
+						if p.kept != 0 {
+							delta, ok := reserveGroupBatch(p.extrema, charge, bounded, bytes, budget-resident-growth)
+							if !ok {
 								return i - first, nil
 							}
+							// Group registration below adds the entry sizes.
+							resident += delta - bytes
 						}
 						if p.added != 0 {
-							bytes := int64(p.added)*entry + p.keyBytes
-							if bounded && bytes > budget-resident || !charge.tryReserveDirect(bytes) {
-								return i - first, nil
-							}
 							if p.dense != nil {
 								for j := range p.added {
-									g := laneGroup{key: p.dense.pending[j]}
-									if p.tuple != nil {
-										if len(keys) == 1 {
-											g.key = p.tuple.pending[j][0]
-										} else {
-											g.tuple = p.tuple.pending[j]
-										}
-									}
+									g := p.pendingGroup(j)
 									if p.decimalSums != 0 || p.dense.liveAccs {
 										addGroup(g)
 									} else {
@@ -762,6 +766,10 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 									}
 								}
 							}
+						}
+						if t := p.extrema; t != nil && p.kept != 0 {
+							t.commit(nil, groups, meter)
+							foldLive += t.cost
 						}
 						if err := p.accumulate(l, i, end, groups, meter); err != nil {
 							return i - first, err
@@ -792,6 +800,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						rows, kept, err := multi.fold(n.packed.dirs, i, end, meter)
 						if err != nil || rows == 0 {
 							return i - first, err
+						}
+						if multi.extrema != nil && kept != 0 {
+							foldLive += multi.extrema.cost
 						}
 						nsurv += kept
 						visited += rows

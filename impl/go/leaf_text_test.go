@@ -30,8 +30,14 @@ func TestLeafTextBinding(t *testing.T) {
 		}
 	}
 	for _, span := range [][]byte{
-		{0}, {0, 0}, {0, 0, 3, 'h', 'i'}, {0, 0, 1, 'h', 'i'},
-		{tagInlineBare, 0xff}, {1}, {2}, {3},
+		{0},
+		{0, 0},
+		{0, 0, 3, 'h', 'i'},
+		{0, 0, 1, 'h', 'i'},
+		{tagInlineBare, 0xff},
+		{1},
+		{2},
+		{3},
 	} {
 		r.body = span
 		r.ends = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, uint32(len(span))), uint32(len(span)))
@@ -102,5 +108,43 @@ func TestLeafTextPrefix(t *testing.T) {
 	e = &rExpr{kind: reCompare, op: opLt, lhs: col, rhs: &rExpr{kind: reConstText, cText: "z"}, collation: &compiledCollation{}}
 	if bind(e) != nil || compileSpanAtom(e, types, []bool{true}, nil) != nil {
 		t.Fatal("collated ordering requires a sort key")
+	}
+}
+
+// Both extrema and COUNT borrow a single dictionary column. Winning
+// strings must outlive the page and retain the scan-order comparison cost.
+func TestLeafTextExtremaBinding(t *testing.T) {
+	types := []colType{{Scalar: scalarText}}
+	col := &rExpr{kind: reColumn}
+	plan := &selectPlan{aggSpecs: []aggSpec{
+		{plan: planMin, operand: col}, {plan: planMax, operand: col}, {plan: planCount, operand: col},
+	}}
+	f, ok := compileRangeFold(plan, types, []int{0}, nil)
+	if !ok || f.extrema == nil || len(f.extrema.source.inputs) != 1 {
+		t.Fatal("missing shared text input")
+	}
+	r := paxRegion{ends: binary.BigEndian.AppendUint32(nil, 0), codes: []byte{1, 2, 0, 3, 2, 4}}
+	for _, s := range []string{"café", "東京", "apple", ""} {
+		r.body = append(r.body, tagInlineBare)
+		r.body = append(r.body, s...)
+		r.ends = binary.BigEndian.AppendUint32(r.ends, uint32(len(r.body)))
+	}
+	l := paxLeaf{dw: 4, n: len(r.codes), regions: []paxRegion{r}}
+	accs := newAccsForSpecs(plan.aggSpecs, zoneRef{})
+	fold := f.multi(accs)
+	m := newMeter()
+	if !fold.eligible(&l) {
+		t.Fatal("dictionary leaf declined")
+	}
+	if n, kept, err := fold.fold(&l, 0, l.n, m); err != nil || n != l.n || kept != l.n {
+		t.Fatalf("folded %d rows, kept %d: %v", n, kept, err)
+	}
+	clear(r.body)
+	if !accs[0].hasCur || accs[0].cur.str() != "" || accs[1].cur.str() != "東京" || accs[2].count != 5 || m.Accrued != 8*costs.VarlenCompare {
+		t.Fatalf("min %v max %v count %d cost %d", accs[0].cur, accs[1].cur, accs[2].count, m.Accrued)
+	}
+	plan.aggSpecs[0].collation = &compiledCollation{}
+	if _, ok := compileRangeFold(plan, types, []int{0}, nil); ok {
+		t.Fatal("collated minimum requires a sort key")
 	}
 }

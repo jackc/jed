@@ -227,6 +227,7 @@ type typedReader struct {
 	filter   *leafPredicate
 	roots    []*typedExpr
 	operands []colType
+	extrema  *textReductions
 	cost     int64
 	plan     *selectPlan
 	env      *evalEnv
@@ -518,13 +519,19 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 			return false
 		}
 		var x *typedExpr
-		if spec.plan == planCount {
+		if spec.plan == planCount || textAggregate(&spec, &r.operands[j]) {
 			x = r.bindProjection(spec.operand, types, r.env)
 		} else {
 			x = r.bind(spec.operand, types, r.env)
 		}
 		if x == nil {
 			return false
+		}
+		if spec.plan != planCount && r.batch.columns[x.slot].class == layoutVarbytes {
+			if r.extrema == nil {
+				r.extrema = &textReductions{source: &r.typedExpressions}
+			}
+			r.extrema.add(j, x.slot, spec.plan)
 		}
 		// Integer literals use a wide slot. The wide SUM kernel is decimal.
 		if spec.plan == planSumInt && r.batch.columns[x.slot].class == layoutInt64 {
@@ -577,6 +584,10 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 		}
 	}
 	m.Charge(int64(n) * r.cost)
+	if r.extrema != nil {
+		r.extrema.prepare(*active, accs, nil, nil)
+		r.extrema.commit(accs, nil, m)
+	}
 	var mask [32]byte
 	for j, w := range active {
 		binary.BigEndian.PutUint64(mask[j*8:], w)
@@ -588,6 +599,9 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 			continue
 		}
 		col := &r.batch.columns[x.slot]
+		if col.class == layoutVarbytes && a.plan != planCount {
+			continue // already folded in scan order
+		}
 		if a.plan == planSumDecimal || a.plan == planAvg {
 			for k, w := range active {
 				for w != 0 {

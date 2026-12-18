@@ -1,0 +1,178 @@
+package jed
+
+import (
+	"bytes"
+	"math/bits"
+	"unicode/utf8"
+)
+
+// One scan-order fold for packed leaves and pipeline readers. The slot
+// numbers remain valid when grouping keys add inputs to the reader.
+type textReductions struct {
+	source                     *typedExpressions
+	ops                        []textReduction
+	local                      map[int]int
+	ids                        [typedBatchRows]int
+	entries                    [typedBatchRows]int64 // sizes of new groups in creation order
+	n                          int
+	cost, delta, peak, rowPeak int64
+}
+
+type textReduction struct {
+	spec, slot int
+	plan       aggPlan
+	// One slot per group touched in this batch. For extrema, zero keeps
+	// the previous winner and i+1 borrows input i. COUNT stores a count.
+	pending [typedBatchRows]uint16
+}
+
+func textAggregate(s *aggSpec, typ *colType) bool {
+	if !leafTextKey(typ) {
+		return false
+	}
+	layout, _ := typ.Scalar.layout()
+	return s.plan == planCount || (s.plan == planMin || s.plan == planMax) &&
+		s.collation == nil && layout.order == ruleClass
+}
+
+func (t *textReductions) add(spec, slot int, plan aggPlan) {
+	t.ops = append(t.ops, textReduction{spec: spec, slot: slot, plan: plan})
+}
+
+func (t *textReductions) reads(column int) bool {
+	if t != nil {
+		for _, in := range t.source.inputs {
+			if in.column == column {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (t *textReductions) handles(spec int) bool {
+	for i := range t.ops {
+		if t.ops[i].spec == spec {
+			return true
+		}
+	}
+	return false
+}
+
+// Compare with the running winner, including one from a previous leaf.
+// Sizes for metering are code points. Payload reservations use bytes.
+func (op *textReduction) step(input *batchColumn, row, slot int, accs []*acc) (cost, delta int64) {
+	v := input.text[row]
+	if v == nil {
+		return 0, 0
+	}
+	if op.plan == planCount {
+		op.pending[slot]++
+		return 0, 0
+	}
+	var cur []byte
+	if pos := op.pending[slot]; pos != 0 {
+		cur = input.text[pos-1]
+	} else if accs != nil && accs[op.spec].hasCur {
+		cur = []byte(accs[op.spec].cur.str())
+	}
+	if cur != nil {
+		width := min(utf8.RuneCount(cur), utf8.RuneCount(v))
+		cost = int64(max(0, width-1)) * costs.VarlenCompare
+		order := bytes.Compare(v, cur)
+		if op.plan == planMin && order >= 0 || op.plan == planMax && order <= 0 {
+			return cost, 0
+		}
+	}
+	op.pending[slot] = uint16(row + 1)
+	return cost, int64(len(v) - len(cur))
+}
+
+// No accumulator or account is changed during the probe. Dense ordinals
+// can be arbitrarily large, but at most one per input needs scratch.
+// groups contains only the committed prefix, with nil accs for new keys.
+func (t *textReductions) prepare(active [4]uint64, accs []*acc, d *denseGroups, groups []laneGroup) {
+	t.cost, t.delta, t.peak, t.rowPeak = 0, 0, 0, 0
+	t.n = 1
+	if d != nil {
+		t.n = 0
+		if t.local == nil {
+			t.local = make(map[int]int)
+		} else {
+			clear(t.local)
+		}
+	}
+	for j, w := range active {
+		for live := bits.Reverse64(w); live != 0; live &= live - 1 {
+			row := j*64 + bits.TrailingZeros64(live)
+			slot := 0
+			if d != nil {
+				id := d.ids[row]
+				var ok bool
+				slot, ok = t.local[id]
+				if !ok {
+					slot = t.n
+					t.n++
+					t.ids[slot] = id
+					t.local[id] = slot
+					if id >= len(groups) {
+						t.delta += t.entries[id-len(groups)]
+						t.peak = max(t.peak, t.delta)
+					}
+				}
+				accs = nil
+				if id < len(groups) {
+					accs = groups[id].accs
+				}
+			}
+			for k := range t.ops {
+				op := &t.ops[k]
+				cost, delta := op.step(&t.source.batch.columns[op.slot], row, slot, accs)
+				t.cost += cost
+				t.delta += delta
+				t.peak = max(t.peak, t.delta)
+			}
+			t.rowPeak = max(t.rowPeak, t.delta)
+		}
+	}
+}
+
+// A query reservation can fail between two aggregate updates. Work memory
+// is checked only after all updates on the row, including any shrinkage.
+// Without a bounded table only the new group entries are charged.
+func reserveGroupBatch(t *textReductions, charge *stateCharge, bounded bool, entries, remaining int64) (int64, bool) {
+	if t == nil || !bounded {
+		if bounded && entries > remaining || entries != 0 && !charge.tryReserveDirect(entries) {
+			return 0, false
+		}
+		return entries, true
+	}
+	if t.rowPeak > remaining || !charge.tryReserveDirect(t.peak) {
+		return 0, false
+	}
+	charge.release(t.peak - t.delta)
+	return t.delta, true
+}
+
+func (t *textReductions) commit(accs []*acc, groups []laneGroup, m *costMeter) {
+	m.Charge(t.cost)
+	for k := range t.ops {
+		op := &t.ops[k]
+		for slot, pos := range op.pending[:t.n] {
+			if pos == 0 {
+				continue
+			}
+			if groups != nil {
+				accs = groups[t.ids[slot]].accs
+			}
+			a := accs[op.spec]
+			if op.plan == planCount {
+				a.count += int64(pos)
+			} else {
+				v := t.source.batch.columns[op.slot].text[pos-1]
+				a.cur, a.hasCur = TextValue(string(v)), true
+			}
+			op.pending[slot] = 0
+		}
+	}
+}

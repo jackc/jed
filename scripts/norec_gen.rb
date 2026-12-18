@@ -7113,7 +7113,7 @@ end
 # fences. A CASE predicate keeps the reference filter out of the bitmap path.
 def gen_leaf_pipeline_chain(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_pk_scan
-             query.limit query.offset query.limit_short_circuit query.aggregates query.group_by expr.case]
+             query.limit query.offset query.limit_short_circuit query.aggregates query.group_by expr.case expr.text_concat]
   out, rows, str = seed_leaf_projections(seed, "nested inline windows", extra)
   [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
     scan = "SELECT id,(k%47)*v AS z FROM t ORDER BY id #{dir} LIMIT 943 OFFSET 59"
@@ -7155,6 +7155,16 @@ def gen_leaf_pipeline_chain(seed)
     q(out, "TIIII", "WITH a AS (#{scan}), b AS (#{middle}) #{fold} FROM (#{last}) c #{tail}", expected)
     control = middle.sub(test, "CASE WHEN #{test} THEN TRUE ELSE FALSE END")
     q(out, "TIIII", "WITH a AS MATERIALIZED (#{scan}), b AS MATERIALIZED (#{control}), c AS MATERIALIZED (#{last}) #{fold} FROM c #{tail}", expected)
+
+    # Change winners within each bucket. The control materializes each
+    # window and recomputes the text through identity concatenation.
+    expected = kept.group_by { |id,| id % 5 }.sort.flat_map do |bucket, group|
+      names = group.map { |r| r[2] }.compact
+      [bucket, names.size, *names.minmax].map(&str)
+    end
+    tail = "GROUP BY bucket ORDER BY bucket"
+    q(out, "IITT", "WITH a AS (#{scan}), b AS (#{middle}) SELECT bucket,count(name),min(name),max(name) FROM (#{last}) c #{tail}", expected)
+    q(out, "IITT", "WITH a AS MATERIALIZED (#{scan}), b AS MATERIALIZED (#{control}), c AS MATERIALIZED (#{last}) SELECT bucket,count(name),min(name||''),max(name||'') FROM c #{tail}", expected)
   end
   out.join("\n") + "\n"
 end
@@ -7509,6 +7519,13 @@ def gen_leaf_text_group(seed)
   ["k", "k || ''"].each do |key|
     agg = "count(*), count(#{key}), count(v), sum(v), min(v), max(v), sum(n)"
     q(out, "TIIIIIII", "SELECT #{key}, #{agg} FROM t WHERE n >= 0 OR k LIKE '東%' GROUP BY #{key} ORDER BY #{key}", expected)
+  end
+  expected = kept.group_by(&:last).sort.flat_map do |n, group|
+    names = group.map { |r| r[1] }.compact
+    [n, names.size, *names.minmax].map(&str)
+  end
+  ["k", "k || ''"].each do |arg|
+    q(out, "IITT", "SELECT n,count(#{arg}),min(#{arg}),max(#{arg}) FROM t WHERE n >= 0 OR k LIKE '東%' GROUP BY n ORDER BY n", expected)
   end
   out.join("\n") + "\n"
 end

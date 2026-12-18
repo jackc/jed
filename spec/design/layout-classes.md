@@ -609,7 +609,8 @@ equality, a scratch slot may borrow validated UTF-8 payloads from plain
 or dictionary-encoded inline spans. Resolve codes within their leaf.
 Keep NULL distinct from a present empty span. Projections and aliases
 forward those views, including through reverse scans. Convert to owned
-text only when exposing a value or keeping a group representative.
+text only when exposing a value, keeping a group representative or
+retaining an extremum.
 Materialized relations keep their existing ownership and charge rules.
 An external, compressed or otherwise unsupported span returns the
 uncommitted window to ordered pulls.
@@ -620,9 +621,25 @@ Count present text from its NULL bitmap. For single or composite keys,
 compare exact bytes, charge hash work by payload bytes per survivor and
 reserve payload space once per new group. Probe before committing the
 batch so a spill replays from the same position as a numeric fold.
-Text expressions that construct new strings and text extrema can use
-ordered evaluation. See `subquery/pipeline_chain.test` and the
+Text expressions that construct new strings can use ordered evaluation.
+See `subquery/pipeline_chain.test` and the
 `leaf_pipeline_chain` NoREC comparison with materialized stages.
+
+**Go text MIN and MAX.** A direct packed scan and a typed pipeline can
+use the same reduction for text with class order and C collation.
+Visit selected positions in scan order within each group. Ignore NULL,
+keep the first winner on ties and charge each comparison against the
+winner at that point using the shorter code-point length
+([cost.md §3](cost.md)). Only the final replacement for each group
+and aggregate needs an owned copy at the batch boundary.
+
+For a bounded grouped fold, track payload changes in bytes, including
+temporary winners. Include new groups at their first row, check query
+memory at each reservation and work memory after each complete row.
+Keep the peak for each check and the net change separately. If the
+batch could cross either limit, discard its provisional winners and
+resume ordered folding before the batch. Preserve all earlier winners
+on spill. Other collations retain ordinary comparison and metering.
 
 **Go computed aggregate operands.** Reuse the WHERE selection for
 numeric expressions that are safe to evaluate speculatively. A batch

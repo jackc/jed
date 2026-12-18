@@ -14,6 +14,7 @@ type multiColumn struct {
 
 type multiFold struct {
 	operands *operandBatch
+	extrema  *textReductions
 	leafFilter
 	producer    *multiColumn
 	inputs      []multiColumn
@@ -23,7 +24,7 @@ type multiFold struct {
 // A single comparison can produce its own aggregates while making
 // the selection. All other columns consume that selection.
 func (f *leafPlan) multi(accs []*acc) *multiFold {
-	p := &multiFold{leafFilter: f.leafFilter, operands: f.operands, accs: accs}
+	p := &multiFold{leafFilter: f.leafFilter, operands: f.operands, extrema: f.extrema, accs: accs}
 	types := f.types
 	byColumn := make(map[int]int)
 	for i, a := range accs {
@@ -32,6 +33,9 @@ func (f *leafPlan) multi(accs []*acc) *multiFold {
 			continue
 		}
 		c := f.specs[i].operand.index
+		if f.extrema != nil && leafTextKey(&types[c]) {
+			continue
+		}
 		j, ok := byColumn[c]
 		if !ok {
 			j = len(p.inputs)
@@ -65,7 +69,7 @@ func (p *multiFold) eligible(l *paxLeaf) bool {
 			return false
 		}
 	}
-	return p.bindFilter(l) && (p.operands == nil || p.operands.bind(l))
+	return p.bindFilter(l) && (p.operands == nil || p.operands.bind(l)) && (p.extrema == nil || p.extrema.source.accepts(l))
 }
 
 func (r *paxRegion) run32(first, end int) leafRun32 {
@@ -138,6 +142,13 @@ func (p *multiFold) fold(l *paxLeaf, first, end int, m *costMeter) (int, int, er
 	rows := end - first
 	if kept == 0 {
 		return rows, 0, nil
+	}
+	if t := p.extrema; t != nil {
+		var active [4]uint64
+		selectionWords(&active, &match, rows, f.filtered)
+		t.source.load(l, first, rows)
+		t.prepare(active, p.accs, nil, nil)
+		t.commit(p.accs, nil, m)
 	}
 	err := p.accumulate(regions, first, end, &match, kept, m)
 	return rows, kept, err

@@ -31,6 +31,7 @@ type leafPlan struct {
 	specs       []aggSpec
 	types       []colType
 	operands    *operandBatch
+	extrema     *textReductions
 	decimalSums int
 	column      int // -1 for folds that consume the selection independently
 	leafFilter
@@ -57,15 +58,7 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 		}
 		filter.selection.mode = leafMulti
 	}
-	// Text keys and expression inputs validate their own spans before the first batch.
-	isTextKey := func(c int) bool { return slices.Contains(plan.groupKeys, c) && leafTextKey(&types[c]) }
-	for _, c := range unitCols {
-		if !filter.coversBytes(c) && !isTextKey(c) &&
-			(expr == nil || !slices.Contains(expr.cols, c)) &&
-			(operands == nil || !slices.Contains(operands.cols, c)) {
-			return leafPlan{}, false
-		}
-	}
+	var text *textReductions
 	c := -1
 	f := &filter.selection
 	if filter.logic != nil {
@@ -84,10 +77,23 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 			if s.operand == nil || s.operand.kind != reColumn {
 				return leafPlan{}, false
 			}
-			if s.plan == planCount && isTextKey(s.operand.index) {
+			t := &types[s.operand.index]
+			if textAggregate(s, t) {
+				// A text grouping key already supplies COUNT through its ordinal.
+				if s.plan == planCount && slices.Contains(plan.groupKeys, s.operand.index) {
+					continue
+				}
+				if text == nil {
+					text = &textReductions{source: &typedExpressions{}}
+				}
+				x := text.source.input(s.operand.index, layoutVarbytes)
+				if x == nil || len(text.ops) >= maxTypedSlots {
+					return leafPlan{}, false
+				}
+				text.add(i, x.slot, s.plan)
+				f.mode = leafMulti
 				continue
 			}
-			t := &types[s.operand.index]
 			if leafFloatType(t) {
 				f.mode = leafMulti
 				continue
@@ -117,11 +123,20 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 			return leafPlan{}, false
 		}
 	}
+	// Text keys and expression inputs validate their own spans before the first batch.
+	isTextKey := func(c int) bool { return slices.Contains(plan.groupKeys, c) && leafTextKey(&types[c]) }
+	for _, c := range unitCols {
+		if !filter.coversBytes(c) && !isTextKey(c) && !text.reads(c) &&
+			(expr == nil || !slices.Contains(expr.cols, c)) &&
+			(operands == nil || !slices.Contains(operands.cols, c)) {
+			return leafPlan{}, false
+		}
+	}
 	// A grouped scan needs the WHERE selection before it can fold any
 	// operand, even when the comparison and aggregate use the same column.
 	if f.mode == leafMulti || len(plan.groupKeys) != 0 {
 		f.mode = leafMulti
-		return leafPlan{specs: specs, types: types, operands: operands, decimalSums: decimalSums, column: -1, leafFilter: filter}, true
+		return leafPlan{specs: specs, types: types, operands: operands, extrema: text, decimalSums: decimalSums, column: -1, leafFilter: filter}, true
 	}
 	if extrema {
 		f.mode = leafExtrema

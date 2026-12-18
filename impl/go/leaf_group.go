@@ -43,6 +43,7 @@ type groupFold struct {
 	types                []colType
 	specs                []aggSpec
 	operands             *operandBatch
+	extrema              *textReductions
 	decimalSums          int
 	text                 *textGroups
 	keyBytes, hashCharge int64
@@ -57,7 +58,21 @@ type groupFold struct {
 	tuple          *tupleGroups
 }
 
+func (p *groupFold) pendingGroup(j int) laneGroup {
+	if p.tuple == nil {
+		return laneGroup{key: p.dense.pending[j]}
+	}
+	keys := p.tuple.pending[j]
+	if len(keys) == 1 {
+		return laneGroup{key: keys[0]}
+	}
+	return laneGroup{tuple: keys}
+}
+
 func (p *groupFold) eligible(l *paxLeaf) bool {
+	if p.extrema != nil && !p.extrema.source.accepts(l) {
+		return false
+	}
 	regions := l.regions
 	if p.tuple != nil {
 		if !p.tuple.bind(l) {
@@ -152,7 +167,7 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 	}
 	// Decimal state grows with each prefix. Use ordinals to update the
 	// actual accumulator for every selected row.
-	if p.decimalSums != 0 || p.dense != nil || len(groups) > maxLeafGroups {
+	if p.decimalSums != 0 || p.extrema != nil || p.dense != nil || len(groups) > maxLeafGroups {
 		return p.prepareDense(l, first, end, groups, survivors)
 	}
 

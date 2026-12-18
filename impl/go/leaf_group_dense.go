@@ -100,6 +100,10 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 	}
 	byColumn := make(map[int]int)
 	for i, spec := range p.specs {
+		if p.extrema != nil && p.extrema.handles(i) {
+			d.liveAccs = true
+			continue
+		}
 		if spec.plan == planCountStar || spec.plan == planCount && leafTextKey(&p.types[spec.operand.index]) {
 			slot := -1
 			if spec.plan == planCount {

@@ -292,3 +292,78 @@ func TestLeafTypedPipelineTextParameters(t *testing.T) {
 		}
 	}
 }
+
+func TestLeafTypedTextExtrema(t *testing.T) {
+	s := laneSession(t, "typed_extrema.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k text,s text,n i32)",
+		"INSERT INTO r SELECT g, CASE WHEN g%11=0 THEN NULL WHEN g%13=0 THEN '' WHEN g<900 THEN '東京' WHEN g%2=0 THEN 'café' ELSE 'x'||g::text END, CASE WHEN g%7=0 THEN NULL WHEN g%5=0 THEN 'green' ELSE 'rose' END, g%37-18 FROM generate_series(1,2100) AS g",
+	})
+	for _, sql := range []string{
+		"SELECT min(k),max(k),count(k),count(*),min(s),max(s),sum(n) FROM r WHERE n>0",
+		"SELECT n,min(k),max(k),count(k),sum(n) FROM r WHERE s LIKE 'g%' OR n>0 GROUP BY n ORDER BY n",
+		"SELECT s,min(k),max(k),count(s),count(k),sum(n) FROM r GROUP BY s ORDER BY s",
+		"SELECT k,count(k),min(k),max(k),min(s),max(s) FROM r GROUP BY k ORDER BY k",
+		"SELECT n%4,s,min(k),max(k),sum(n*2) FROM r WHERE n<8 GROUP BY n%4,s ORDER BY n%4,s",
+	} {
+		laneCheck(t, s, sql)
+		laneCheckUnderBudgets(t, s, sql)
+	}
+	// A late filter error refunds the comparisons already made by the
+	// direct scan. The ordered path finishes filtering before any folds.
+	for _, tail := range []string{"", " GROUP BY s"} {
+		sql := "SELECT min(k),max(k) FROM r WHERE 1/(id-1400)=0" + tail
+		got, spent := laneMeteredOutcome(s, sql)
+		if want := laneRowPathSpend(s, sql); !strings.HasPrefix(got, "22012") || spent != want {
+			t.Errorf("%s: got %s after %d units, want 22012 after %d", sql, got, spent, want)
+		}
+	}
+	check := checkPipelineBatches(t, s)
+	check("SELECT min(k),max(k),count(k),sum(n) FROM (SELECT k,n FROM r ORDER BY id DESC LIMIT 1523 OFFSET 31) a WHERE k IS NULL OR k<>'x888'", "cost", false)
+	check("SELECT min(k),max(k),count(k) FROM (SELECT k FROM r) d WHERE k IS NULL", "cost", false)
+	check("WITH a AS (SELECT k,s,id,n*2 AS w FROM r ORDER BY id DESC LIMIT 1975 OFFSET 13), b AS (SELECT k AS tag,s,w+id AS v FROM a WHERE k IS NULL OR k NOT LIKE 'x1%' LIMIT 1200 OFFSET 21) SELECT s,min(tag),max(tag),min(s),max(s),count(tag),sum(z) FROM (SELECT tag,s,v*2 AS z FROM b WHERE v>0 OFFSET 20) c GROUP BY s ORDER BY s", "cost", false)
+	check("SELECT n%4,s,min(k),max(k),count(k),sum(n) FROM (SELECT s,k,n FROM r ORDER BY id DESC) a GROUP BY n%4,s ORDER BY n%4,s", "cost", false)
+	check("SELECT min(k),max(k),sum(1/(id-1400)) FROM (SELECT k,id FROM r) d", "22012", false)
+	const spill = "SELECT k,min(s),max(s),count(s),sum(n) FROM (SELECT n,k,s FROM r ORDER BY id) d GROUP BY k ORDER BY k"
+	s.setWorkMemRaw(4096)
+	check(spill, "cost", true)
+	s.setWorkMemRaw(defaultWorkMem)
+	s.setMaxQueryMemoryBytesRaw(4096)
+	check(spill, "cost", true)
+	s.setMaxQueryMemoryBytesRaw(0)
+	mustExec(t, s, "UPDATE r SET s=repeat('z',20000) WHERE id=1801")
+	check(spill, "cost", false)
+	laneCheck(t, s, "SELECT n,min(s),max(s) FROM r GROUP BY n ORDER BY n")
+}
+
+// The first replacement on row 750 grows MIN by 60 bytes. MAX then
+// shrinks by 50. The next row drops the remaining MIN payload. Neither
+// the final size nor just the row-end size captures both spill boundaries.
+func TestLeafTypedTextExtremaPeaks(t *testing.T) {
+	s := laneSession(t, "text_extrema_peaks.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k i32,s text,u text)",
+		"INSERT INTO r SELECT g,1,CASE WHEN g<750 THEN 'm' WHEN g=750 THEN 'a'||repeat('東',20) ELSE '' END,CASE WHEN g<750 THEN 'b'||repeat('é',25) ELSE 'z' END FROM generate_series(1,1000) AS g",
+	})
+	base := int(laneGroupBaseBytes([]aggSpec{{plan: planMin}, {plan: planMax}}, zoneRef{}))
+	check := checkPipelineBatches(t, s)
+	const chain = "SELECT k,min(s),max(u) FROM (SELECT k,s,u FROM (SELECT k,u,s FROM r ORDER BY id) a) b GROUP BY k"
+	const direct = "SELECT k,min(s),max(u) FROM r GROUP BY k"
+	for _, tc := range []struct {
+		work, query int
+		spill       bool
+	}{
+		{base + 62, 0, false},
+		{base + 61, 0, true},
+		{defaultWorkMem, base + 112, false},
+		{defaultWorkMem, base + 111, true},
+	} {
+		s.setWorkMemRaw(tc.work)
+		s.setMaxQueryMemoryBytesRaw(int64(tc.query))
+		check(chain, "cost", tc.spill)
+		tools := s.engine.session.lane
+		h := tools.handovers
+		got, _ := laneMeteredOutcome(s, direct)
+		if !strings.HasPrefix(got, "cost") || (tools.handovers > h) != tc.spill {
+			t.Errorf("direct scan %+v: %s, %d handovers", tc, got, tools.handovers-h)
+		}
+	}
+}

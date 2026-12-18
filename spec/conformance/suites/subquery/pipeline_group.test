@@ -82,3 +82,57 @@ SELECT k,sum(v) FROM (SELECT k,x AS v FROM pipe_gf ORDER BY id DESC LIMIT 4) d G
 0
 NULL
 5
+
+# Different input lengths change the comparison charge as each winner changes.
+statement ok
+CREATE TABLE pipe_text (id i32 PRIMARY KEY, k i32, s text)
+
+statement ok
+INSERT INTO pipe_text VALUES (1,1,'café'),(2,1,'東京'),(3,2,NULL),(4,1,'apple'),(5,2,NULL),(6,3,'z'),(7,3,'z'),(8,1,'apricot')
+
+# cost: 47
+query ITTI nosort
+SELECT k,min(s),max(s),count(s) FROM pipe_text GROUP BY k ORDER BY k
+----
+1
+apple
+東京
+4
+2
+NULL
+NULL
+0
+3
+z
+z
+2
+
+# cost: 51
+query ITTI nosort
+WITH a AS (SELECT k,s AS tag,id FROM pipe_text ORDER BY id DESC LIMIT 7), b AS (SELECT tag AS name,k FROM a WHERE id>1 OFFSET 1) SELECT k,min(name),max(name),count(name) FROM b GROUP BY k ORDER BY k
+----
+1
+apple
+東京
+2
+2
+NULL
+NULL
+0
+3
+z
+z
+2
+
+# cost: 28
+query TT nosort
+SELECT min(tag),max(tag) FROM (SELECT s AS tag FROM pipe_text ORDER BY id DESC LIMIT 6 OFFSET 1) a
+----
+apple
+東京
+
+query TT nosort
+SELECT min(s),max(s) FROM (SELECT s FROM pipe_text LIMIT 0) a
+----
+NULL
+NULL
