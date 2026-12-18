@@ -38,7 +38,7 @@ scratch size except for the suffixes `plain`, `cross` and `all`. The
 and `counts`. The `full_scan_logic_` queries use them for `nullable`,
 `nested` and `empty`. All `full_scan_group_`, `full_scan_text_`,
 `full_scan_prefix_`, `full_scan_project_`, `full_scan_stream_`,
-`full_scan_sort_`, `full_scan_small_` and `full_scan_wide_` queries use
+`full_scan_sort_`, `full_scan_small_`, `full_scan_wide_` and `full_scan_float_` queries use
 100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
@@ -745,6 +745,45 @@ with 30 warmups, `full_scan_prefix_like` (201 iterations) took 268,
 266 and 267 µs for the previous commit, current default and current
 emulation respectively. `full_scan_stream_first` (25,001 iterations)
 took 1.60, 1.62 and 1.58 µs in the same order.
+
+**Go float32 and float64 kernels (2026-12-17).** Compare `3919bc090` with
+the shared float selection and reduction kernels. The `full_scan_float_`
+queries read 100,000 rows with nullable real and double precision values.
+The data are small integers so every partial sum is exactly representable.
+Aggregate queries cast float results to text for the benchmark checksum.
+Times are median microseconds per query over five alternating pairs,
+excluding setup, on Go 1.28rc1, Linux amd64, Core Ultra 9 285K, CPU 0,
+`CGO_ENABLED=0`. All eight queries and four controls matched checksums
+in every pair.
+
+| Query | Workload | Before | After | Speedup |
+|---|---|---:|---:|---:|
+| `real` | Real comparison, count and extrema | 4,848 | 336 | 14.4× |
+| `double` | Double precision comparison, count, sum, average and extrema | 5,775 | 445 | 13.0× |
+| `mixed` | Compound filter and aggregates on floats and integers | 7,938 | 1,195 | 6.6× |
+| `four` | Four integer group bitmaps | 6,513 | 1,949 | 3.3× |
+| `dense` | 201 adjacent integer keys | 6,797 | 1,466 | 4.6× |
+| `hash` | 64 integer keys spaced 4,096 apart | 6,396 | 1,099 | 5.8× |
+| `stream` | Reverse scan, skip 5,000 matches and return 20 | 898 | 35.3 | 25.4× |
+| `topk` | Filter on real and rank by double precision | 4,642 | 519 | 9.0× |
+
+These results include avoiding per-row decoding. In a separate
+`mise run bench:go-leaves` comparison, default SIMD ran the new queries
+8.4× to 19.3× faster than software emulation of the same kernels. All
+130 checksums matched. Three older cases ran slower with default SIMD
+in that comparison. Two integer controls also varied in the short
+before/after runs. Seven longer runs per configuration with 30 warmups
+gave the following medians in microseconds. The other two controls,
+`full_scan_small_hash` and `full_scan_wide_mixed`, moved −0.4% and −2.5%
+in the original pairs.
+
+| Control | Iterations | Before | After | After, emulated |
+|---|---:|---:|---:|---:|
+| `full_scan_group_dense_filtered` | 151 | 1,003 | 1,015 | 6,070 |
+| `full_scan_small_plain` | 1,001 | 73.7 | 73.5 | 2,089 |
+| `full_scan_prefix_unique` | 151 | 1,174 | 1,182 | 1,198 |
+| `full_scan_project_text` | 151 | 765 | 769 | 761 |
+| `full_scan_nullable_offset_filter` | 3,001 | 31.34 | 31.35 | 31.27 |
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

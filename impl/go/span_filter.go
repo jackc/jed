@@ -489,12 +489,12 @@ func arrayElementSpans(body []byte, elem elemCodec, spans *[][2]int) (anyNull, o
 
 // constantOperand evaluates a row-independent constant operand once: its value and the charge the
 // evaluator accrues evaluating it (replayed per row). Only literal shapes qualify — a text / bytea /
-// host / integer / NULL literal, a folded array constant, a bind parameter, or a flat ARRAY[...] of those —
+// host / numeric / NULL literal, a folded array constant, a bind parameter, or a flat ARRAY[...] of those —
 // whose evaluation charges at most the constructor's operator_eval and reserves nothing.
 func constantOperand(e *rExpr, env *evalEnv) (Value, int64, bool) {
 	literal := func(e *rExpr) bool {
 		switch e.kind {
-		case reConstText, reConstBpchar, reConstHost, reConstInt, reConstNull, reConstArray, reParam:
+		case reConstText, reConstBpchar, reConstHost, reConstInt, reConstFloat32, reConstFloat64, reConstNull, reConstArray, reParam:
 			return true
 		}
 		return false

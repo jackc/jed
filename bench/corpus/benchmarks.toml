@@ -3081,6 +3081,142 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_float_real"
+description = "Real comparison and extrema across both signs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), min(x)::text, max(x)::text FROM readings WHERE x >= 0.1"
+warmup = 3
+iterations = 11
+seed = 4640
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, kind integer, k integer, h integer, x real, y double precision)",
+  "INSERT INTO readings SELECT g, g % 4, g % 201 - 100, (g % 64 - 32) * 4096, (CASE WHEN g % 7 = 0 THEN NULL ELSE g % 101 - 50 END)::real, (CASE WHEN g % 11 = 0 THEN NULL ELSE (g * 1543) % 65536 - 32768 END)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_float_double"
+description = "Double precision comparison with ordered sum and average"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(y)::text, avg(y)::text, min(y)::text, max(y)::text FROM readings WHERE y >= 0.0"
+warmup = 3
+iterations = 11
+seed = 4641
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, kind integer, k integer, h integer, x real, y double precision)",
+  "INSERT INTO readings SELECT g, g % 4, g % 201 - 100, (g % 64 - 32) * 4096, (CASE WHEN g % 7 = 0 THEN NULL ELSE g % 101 - 50 END)::real, (CASE WHEN g % 11 = 0 THEN NULL ELSE (g * 1543) % 65536 - 32768 END)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_float_mixed"
+description = "Compound filter and aggregates over both float widths and integers"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(x)::text, min(x)::text, sum(y)::text, max(y)::text, sum(k) FROM readings WHERE x IS NULL OR (x > 0.1 AND y < 20.0)"
+warmup = 3
+iterations = 11
+seed = 4642
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, kind integer, k integer, h integer, x real, y double precision)",
+  "INSERT INTO readings SELECT g, g % 4, g % 201 - 100, (g % 64 - 32) * 4096, (CASE WHEN g % 7 = 0 THEN NULL ELSE g % 101 - 50 END)::real, (CASE WHEN g % 11 = 0 THEN NULL ELSE (g * 1543) % 65536 - 32768 END)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_float_four"
+description = "Float aggregates with four integer group masks"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT kind, count(*), sum(x)::text, min(y)::text, max(y)::text FROM readings WHERE x >= 0.0 GROUP BY kind ORDER BY kind"
+warmup = 3
+iterations = 11
+seed = 4643
+expect_rows_per_iter = 4
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, kind integer, k integer, h integer, x real, y double precision)",
+  "INSERT INTO readings SELECT g, g % 4, g % 201 - 100, (g % 64 - 32) * 4096, (CASE WHEN g % 7 = 0 THEN NULL ELSE g % 101 - 50 END)::real, (CASE WHEN g % 11 = 0 THEN NULL ELSE (g * 1543) % 65536 - 32768 END)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_float_dense"
+description = "Float aggregates over a dense integer key"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), sum(x)::text, min(y)::text, max(y)::text FROM readings WHERE y >= 0.0 GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4644
+expect_rows_per_iter = 201
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, kind integer, k integer, h integer, x real, y double precision)",
+  "INSERT INTO readings SELECT g, g % 4, g % 201 - 100, (g % 64 - 32) * 4096, (CASE WHEN g % 7 = 0 THEN NULL ELSE g % 101 - 50 END)::real, (CASE WHEN g % 11 = 0 THEN NULL ELSE (g * 1543) % 65536 - 32768 END)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_float_hash"
+description = "Float aggregates over sparse integer keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT h, count(*), sum(y)::text, min(x)::text, max(x)::text FROM readings WHERE y >= 0.0 GROUP BY h ORDER BY h"
+warmup = 3
+iterations = 11
+seed = 4645
+expect_rows_per_iter = 64
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, kind integer, k integer, h integer, x real, y double precision)",
+  "INSERT INTO readings SELECT g, g % 4, g % 201 - 100, (g % 64 - 32) * 4096, (CASE WHEN g % 7 = 0 THEN NULL ELSE g % 101 - 50 END)::real, (CASE WHEN g % 11 = 0 THEN NULL ELSE (g * 1543) % 65536 - 32768 END)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_float_stream"
+description = "Reverse scan with a real predicate and deep offset"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id FROM readings WHERE x >= 0.0 ORDER BY id DESC LIMIT 20 OFFSET 5000"
+warmup = 3
+iterations = 11
+seed = 4646
+expect_rows_per_iter = 20
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, kind integer, k integer, h integer, x real, y double precision)",
+  "INSERT INTO readings SELECT g, g % 4, g % 201 - 100, (g % 64 - 32) * 4096, (CASE WHEN g % 7 = 0 THEN NULL ELSE g % 101 - 50 END)::real, (CASE WHEN g % 11 = 0 THEN NULL ELSE (g * 1543) % 65536 - 32768 END)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_float_topk"
+description = "Top double precision keys after filtering on real values"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id FROM readings WHERE x >= 40.0 ORDER BY y DESC NULLS LAST, id LIMIT 20 OFFSET 10"
+warmup = 3
+iterations = 11
+seed = 4647
+expect_rows_per_iter = 20
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, kind integer, k integer, h integer, x real, y double precision)",
+  "INSERT INTO readings SELECT g, g % 4, g % 201 - 100, (g % 64 - 32) * 4096, (CASE WHEN g % 7 = 0 THEN NULL ELSE g % 101 - 50 END)::real, (CASE WHEN g % 11 = 0 THEN NULL ELSE (g * 1543) % 65536 - 32768 END)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_small_plain"
 description = "Fused smallint aggregates over plain slots"
 dataset = "scratch"

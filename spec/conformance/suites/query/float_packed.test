@@ -1,0 +1,67 @@
+# Float order, shared selections and ordered reductions on stored values.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.aggregates, query.group_by, query.where_eq, query.comparison_order, query.logical_connectives, query.is_null, query.order_by, query.order_by_keys, query.order_by_topk, query.limit, query.offset, types.i32, types.f32, types.f64, cast.operator, cast.string_literal, null.three_valued
+
+statement ok
+CREATE TABLE readings (id i32 PRIMARY KEY, k i32, x f32, y f64)
+
+statement ok
+INSERT INTO readings VALUES (1,1,'-0',2),(2,1,0,-3),(3,1,0.1,0.1),(4,2,'NaN','Infinity'),(5,2,'Infinity','NaN'),(6,2,'-Infinity',NULL),(7,NULL,NULL,'-Infinity'),(8,NULL,1.5,4),(9,1,2.5,1)
+
+# The stored f32 lies just above the f64 cutoff.
+query IIRRR nosort
+SELECT count(*), count(y), min(x), max(x), max(y) FROM readings WHERE x > 0.1::f64
+----
+5
+5
+0.1
+NaN
+NaN
+
+query IRRRR nosort
+SELECT count(*), sum(x), avg(x), sum(y), avg(y) FROM readings WHERE x >= 1.0 AND x < 'Infinity'::f32
+----
+2
+4
+2
+5
+2.5
+
+query IRRRR nosort
+SELECT count(x), min(x), max(x), min(y), max(y) FROM readings WHERE x = 'NaN'::f64 OR y IS NULL
+----
+2
+-Infinity
+NaN
+Infinity
+Infinity
+
+query IIRR nosort
+SELECT k, count(*), min(x), max(y) FROM readings WHERE x IS NULL OR NOT (x < 0.0 OR y = 'NaN'::f64) GROUP BY k ORDER BY k
+----
+1
+4
+0
+2
+2
+1
+NaN
+Infinity
+NULL
+2
+1.5
+4
+
+query I nosort
+SELECT id FROM readings WHERE y IS NOT NULL ORDER BY x DESC NULLS LAST, id LIMIT 4 OFFSET 1
+----
+5
+9
+8
+3
+
+query I nosort
+SELECT id FROM readings WHERE 0.0::f32 <= y ORDER BY id DESC LIMIT 3 OFFSET 2
+----
+5
+4
+3

@@ -414,10 +414,22 @@ rules:
 Because results, cost and errors are fixed by §7.3, cores may differ here freely, and a core with
 no SIMD is fully conforming.
 
-**Go integer kernels.** Go 1.28's `simd` package selects the vector width and
+**Go numeric kernels.** Go 1.28's `simd` package selects the vector width and
 provides software emulation when hardware instructions are unavailable. The same
 leaf kernels run in both cases. Short runs and incomplete vectors can use the
 scalar tail loops. Sparse selections can visit just the selected slots.
+
+**Go floating-point kernels.** For plain float32 and float64 slots with
+class comparison rules, widen float32 exactly and map both widths to the
+unsigned float64 key order ([float.md](float.md) §3). Collapse signed zeros
+and NaNs for comparisons only. This lets WHERE, top-k cutoffs and extrema
+share the 64-bit integer comparisons without rounding a wider constant.
+Extrema retain the first selected value on ties, including its zero sign.
+SUM and AVG consume selected values in scan order with the existing
+per-add rounding and special-value rules (§7). Integer-key groups keep
+those running totals through promotion to direct or hash lookup. The
+group-key eligibility and memory accounting in [memory.md](memory.md)
+§5.4 stay unchanged.
 
 **Go integer slot widths.** Use the same selection, projection, sort
 and group machinery for class-ordered int16, int32 and int64 columns in any
@@ -474,9 +486,9 @@ each slice of the selection by physical row position. Count and charge
 WHERE survivors once regardless of how many columns have NULLs. The
 working storage depends on the query and the fixed batch size.
 
-**Go selection bitmaps.** Integer comparisons, stored byte comparisons
+**Go selection bitmaps.** Integer and float comparisons, stored byte comparisons
 and scalar NULL tests produce the same batch of truth values for
-projections, blocking sorts and grouped or ungrouped integer aggregates.
+projections, blocking sorts and grouped or ungrouped numeric aggregates.
 For AND, OR and NOT, follow
 the planned expression tree
 and [the filter short-circuit rules](cost.md#3-accrual-rules-the-cross-core-determinism-contract).
@@ -522,7 +534,7 @@ For a [blocking sort](spill.md#41-bounded-top-k-before-spill), consume
 the entire bound, including under LIMIT 0. Visit the true positions in
 input order. Every survivor still contributes its sort-key charge. A
 full top-k heap can narrow the bitmap again when every order key has
-zero payload charge and the leading key has class-ordered integer slots.
+zero payload charge and the leading key has class-ordered integer or float slots.
 Compare against the worst retained first key at the start of the batch.
 That threshold can only improve. Discard strictly worse keys, respecting
 NULL placement, and leave ties to the full stable comparator. Count all
@@ -537,11 +549,11 @@ them as usual, even when the scan bound already restricts the key.
 Later key members need not be sorted across the leaf.
 
 **Go grouping on a low-cardinality integer key.** For one bare integer
-key with class equality and fixed-size integer accumulators, partition
+key with class equality and eligible numeric accumulators, partition
 the WHERE survivors of each batch into disjoint bitmaps. Take the first
 remaining row as the next key and compare the packed key slots for
 equality. Keep NULL keys in one group independently of the value columns'
-NULLs. Each group shares its selection across COUNT, SUM, MIN and MAX.
+NULLs. Each group shares its selection across COUNT, SUM, MIN, MAX and float AVG.
 Merge into the ordinary group table in order of first appearance.
 
 **Go grouping on dense integer keys.** When a scan exceeds 16 group
@@ -565,10 +577,13 @@ Keep NULL separate. Grow the bucket array only between batches, up to
 Index layout, vector width and map iteration order have no effect on
 group order, memory charges or the point of spill.
 
-New fixed-size groups use compact counts, sums and extrema in place of ordinary
+New integer-only groups with fixed-size state use compact counts, sums
+and extrema in place of ordinary
 hash entries and accumulators, with the same memory charges. Merge
 these contributions with any earlier group state at finalization or
-before returning to the record callback, which can spill.
+before returning to the record callback, which can spill. Groups with
+float reductions retain live accumulators so promotion preserves
+the exact sum prefix and the first winner of an extrema tie.
 
 Before advancing any grouped fold, check the running sums, comparison
 cost and space for all new entries. For int16 and int32 inputs the first 2³²

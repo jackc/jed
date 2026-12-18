@@ -85,6 +85,14 @@ func canonicalizeFloat64(f float64) float64 {
 // NaNs collapse to one key, so a UNIQUE float key treats them as one. (The stored VALUE codec keeps
 // the bits verbatim — only a NaN is canonicalized — since a value never sorts; format.go.)
 func encodeFloat64Key(bits uint64) []byte {
+	bits = float64OrderWord(bits)
+	return []byte{
+		byte(bits >> 56), byte(bits >> 48), byte(bits >> 40), byte(bits >> 32),
+		byte(bits >> 24), byte(bits >> 16), byte(bits >> 8), byte(bits),
+	}
+}
+
+func float64OrderWord(bits uint64) uint64 {
 	switch f := math.Float64frombits(bits); {
 	case math.IsNaN(f):
 		bits = canonicalNaN64Bits
@@ -92,14 +100,9 @@ func encodeFloat64Key(bits uint64) []byte {
 		bits = 0 // both -0 and +0
 	}
 	if bits>>63 == 1 {
-		bits ^= 0xFFFFFFFFFFFFFFFF
-	} else {
-		bits ^= 0x8000000000000000
+		return ^bits
 	}
-	return []byte{
-		byte(bits >> 56), byte(bits >> 48), byte(bits >> 40), byte(bits >> 32),
-		byte(bits >> 24), byte(bits >> 16), byte(bits >> 8), byte(bits),
-	}
+	return bits ^ (1 << 63)
 }
 
 // encodeFloat32Key is encodeFloat64Key at binary32 width (4 bytes; canonical NaN 0x7FC00000).
@@ -733,9 +736,10 @@ func newFloatSumAcc(is32 bool) *floatSumAcc { return &floatSumAcc{is32: is32} }
 
 // add folds one non-NULL float input into the running total (NULLs are skipped by the caller). A
 // special value only sets its flag; a finite value is -0-canonicalized and added in scan order.
-func (a *floatSumAcc) add(v Value) {
+func (a *floatSumAcc) add(v Value) { a.addNumber(v.asF64()) }
+
+func (a *floatSumAcc) addNumber(f float64) {
 	a.count++
-	f := v.asF64()
 	switch {
 	case math.IsNaN(f):
 		a.sawNaN = true

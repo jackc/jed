@@ -660,8 +660,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			return nil
 		}
-		// The packed index replaces both the map and per-spec accumulators
-		// for new groups until the first record callback needs them.
+		// The packed index can defer registration until the first record
+		// callback. Decimal and floating-point folds need live accumulators.
 		registerGroup := func(gi int) {
 			g := &groups[gi]
 			if g.key.kind == ValNull {
@@ -729,7 +729,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							}
 							if p.dense != nil {
 								for _, key := range p.dense.pending[:p.added] {
-									if p.decimalSums != 0 {
+									if p.decimalSums != 0 || p.dense.liveAccs {
 										addGroup(key)
 									} else {
 										groups = append(groups, laneGroup{key: key})
@@ -1505,10 +1505,7 @@ func foldAggBatch(a *acc, spec *aggSpec, survivors []storedRow, env *evalEnv, me
 			a.seen = true
 		}
 	case planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64:
-		// Float SUM/AVG collect the non-NULL inputs into the canonical-order fold accumulator; the
-		// actual fold happens at finalize (order-independent — float.md §7). Byte-identical to the
-		// scalar fold's floatSum.add(v) — the whole-table win is skipping the per-row Value rebuild +
-		// eval dispatch, not the O(1) add.
+		// Preserve scan order and per-add rounding, as in the packed leaf fold.
 		idx := spec.operand.index
 		for i := range survivors {
 			if i&255 == 0 {

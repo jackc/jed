@@ -240,6 +240,7 @@
 #   leaf_project — bare column selections agree with expression projections.
 #   leaf_stream — streaming windows agree with a blocking sort over the same key.
 #   leaf_small — int16 key and value columns use the same relations as int64.
+#   leaf_float — stored floats vs computed values in comparisons, groups and top-k.
 #   leaf_wide — int64 comparisons, sums, grouping and top-k versus expression operands.
 #   leaf_sort — blocking sorts agree with expression keys across heap and spill windows.
 #   leaf_text — text and integer selections vs concatenation before comparison.
@@ -451,6 +452,7 @@ DISK_SCENARIOS = {
   "leaf_project" => [{}],
   "leaf_stream" => [{}],
   "leaf_small" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
+  "leaf_float" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_wide" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_sort" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }],
@@ -7105,6 +7107,48 @@ def gen_leaf_stream(seed)
   out.join("\n") + "\n"
 end
 
+# Keep every partial sum exactly representable at both widths. Adding
+# zero removes the bare-column shape without changing any input.
+def gen_leaf_float(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.aggregates query.group_by query.group_by_expr query.order_by query.order_by_keys
+           query.order_by_topk query.order_by_expr query.limit query.offset query.comparison_order
+           query.logical_connectives query.is_null types.i32 types.f32 types.f64 expr.arithmetic cast.operator]
+  out = header(seed, req, "stored and computed float selections and reductions")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, x f32, y f64)")
+  domain, stride = [[5, 1], [79, 1], [64, 4096]].fetch((seed - 1) % 3)
+  rows = Array.new(1800) do |i|
+    k = rng.rand(i < 600 ? 3 : domain) * stride
+    [i, k, rng.rand(7).zero? ? nil : rng.rand(-50..50), rng.rand(9).zero? ? nil : rng.rand(-80..80)]
+  end
+  str = ->(v) { v.nil? ? "NULL" : v.to_s }
+  rows.each_slice(300) do |chunk|
+    tuples = chunk.map { |row| "(#{row.map(&str).join(', ')})" }
+    stmt(out, "INSERT INTO t VALUES #{tuples.join(', ')}")
+  end
+  kept = rows.select { |_, _, x, y| x.nil? || x > 0.1 && y && y <= 30 }
+  totals = lambda do |rs|
+    xs = rs.map { |r| r[2] }.compact
+    ys = rs.map(&:last).compact
+    [rs.length, xs.length, xs.empty? ? nil : xs.sum, *xs.minmax,
+     ys.empty? ? nil : ys.sum, *ys.minmax].map(&str)
+  end
+  groups = kept.group_by { |r| r[1] }.sort
+  ordered = kept.sort_by { |i, _, _, y| [y ? -y : 100, i] }
+  [false, true].each do |computed|
+    k, x, y = computed ? ["k + 0", "x + 0.0::f32", "y + 0.0::f64"] : %w[k x y]
+    from = "FROM t WHERE #{x} IS NULL OR #{x} > 0.1::f64 AND #{y} <= 30.0::f32"
+    agg = "count(*), count(#{x}), sum(#{x}), min(#{x}), max(#{x}), sum(#{y}), min(#{y}), max(#{y})"
+    q(out, "IIRRRRRR", "SELECT #{agg} #{from}", totals.call(kept))
+    q(out, "IIIRRRRRR", "SELECT #{k}, #{agg} #{from} GROUP BY #{k} ORDER BY #{k}",
+      groups.flat_map { |key, rs| [str.call(key), *totals.call(rs)] })
+    q(out, "I", "SELECT id #{from} ORDER BY #{y} DESC NULLS LAST, id LIMIT 13 OFFSET 5",
+      ordered.drop(5).take(13).map { |row| row.first.to_s })
+  end
+  out.join("\n") + "\n"
+end
+
 def gen_leaf_small(seed)
   rng = Random.new(seed)
   # Keys on both sides of zero, then a sparse range sharing direct slots.
@@ -8796,6 +8840,7 @@ SCENARIOS = {
   "leaf_project" => method(:gen_leaf_project),
   "leaf_stream" => method(:gen_leaf_stream),
   "leaf_small" => method(:gen_leaf_small),
+  "leaf_float" => method(:gen_leaf_float),
   "leaf_wide" => method(:gen_leaf_wide),
   "leaf_sort" => method(:gen_leaf_sort),
   "constant_folding" => method(:gen_constant_folding),

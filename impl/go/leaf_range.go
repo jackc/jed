@@ -33,7 +33,7 @@ type leafPlan struct {
 }
 
 // compileRangeFold runs after vectorizedAggEligible and operand bounds checks.
-// Bind WHERE once. Only a single integer comparison can fuse directly
+// Bind WHERE once. Only a single numeric comparison can fuse directly
 // into a value run. Every other test produces a shared selection.
 func compileRangeFold(plan *selectPlan, types []colType, unitCols []int, env *evalEnv) (leafPlan, bool) {
 	filter, ok := compileLeafFilter(plan, types, env)
@@ -59,11 +59,16 @@ func compileRangeFold(plan *selectPlan, types []colType, unitCols []int, env *ev
 		case planCountStar:
 			count = true
 			continue
-		case planCount, planSumInt, planSumDecimal, planMin, planMax:
+		case planCount, planSumInt, planSumDecimal, planMin, planMax,
+			planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64:
 			if s.operand == nil || s.operand.kind != reColumn {
 				return leafPlan{}, false
 			}
 			t := &types[s.operand.index]
+			if leafFloatType(t) {
+				f.mode = leafMulti
+				continue
+			}
 			if s.plan == planSumInt && t.Scalar.isClass(layoutInt64) {
 				return leafPlan{}, false
 			}
@@ -110,9 +115,9 @@ func compileRangeFold(plan *selectPlan, types []colType, unitCols []int, env *ev
 
 // Bind the comparison once per execution, since the same plan can run with
 // different parameters.
-func compileIntegerComparison(e *rExpr, types []colType, env *evalEnv) (int, integerTest, bool) {
+func compileWordComparison(e *rExpr, types []colType, env *evalEnv) (int, wordTest, bool) {
 	if e.kind != reCompare || e.collation != nil {
-		return 0, integerTest{}, false
+		return 0, wordTest{}, false
 	}
 	col, other, op := e.lhs, e.rhs, e.op
 	if col.kind != reColumn {
@@ -120,21 +125,30 @@ func compileIntegerComparison(e *rExpr, types []colType, env *evalEnv) (int, int
 	}
 	c := col.index
 	if col.kind != reColumn || c < 0 || c >= len(types) {
-		return 0, integerTest{}, false
+		return 0, wordTest{}, false
+	}
+	switch other.kind {
+	case reConstInt, reConstHost, reConstFloat32, reConstFloat64, reParam:
+	default:
+		return 0, wordTest{}, false
+	}
+	v, charge, ok := constantOperand(other, env)
+	if !ok {
+		return 0, wordTest{}, false
+	}
+	charge += operatorCost(e.op.catalogName())
+	if v.isFloat() && leafFloatType(&types[c]) {
+		f, ok := floatPredicate(op, v.asF64())
+		f.charge = charge
+		return c, f, ok
 	}
 	// keyAt is one-based. Only the first key member is sorted on its own.
 	if types[c].keyAt > 1 || !leafIntegerLayout(&types[c]) || !types[c].Scalar.usesClassEquality() {
-		return 0, integerTest{}, false
+		return 0, wordTest{}, false
 	}
-	switch other.kind {
-	case reConstInt, reConstHost, reParam:
-	default:
-		return 0, integerTest{}, false
-	}
-	v, charge, ok := constantOperand(other, env)
 	width := types[c].Scalar.classBodyWidth()
-	if !ok || width < 8 && (v.num < math.MinInt32 || v.num > math.MaxInt32) {
-		return 0, integerTest{}, false
+	if width < 8 && (v.num < math.MinInt32 || v.num > math.MaxInt32) {
+		return 0, wordTest{}, false
 	}
 	// Only compare values that the evaluator orders by their signed integer.
 	h := types[c].Host
@@ -143,20 +157,20 @@ func compileIntegerComparison(e *rExpr, types []colType, env *evalEnv) (int, int
 	case h != nil && h.valueKind != 0 && v.kind == h.valueKind:
 	case h != nil && v.kind == ValHost && v.hostIsInt() && v.hostType() == h:
 	default:
-		return 0, integerTest{}, false
+		return 0, wordTest{}, false
 	}
 	f, ok := integerPredicate(op, v.num, width)
-	f.charge = operatorCost(e.op.catalogName()) + charge
+	f.charge = charge
 	return c, f, ok
 }
 
 // Work in the comparison's unsigned ring. Narrow only at the int32 kernel boundary.
-type integerTest struct {
+type wordTest struct {
 	start, span uint64
 	charge      int64
 }
 
-func (t integerTest) narrow() rangeFold32 {
+func (t wordTest) narrow() rangeFold32 {
 	return rangeFold32{start: uint32(t.start), span: uint32(t.span), charge: t.charge, filtered: true}
 }
 
@@ -165,26 +179,30 @@ func integerWord(value int64, width int) uint64 {
 	return (uint64(value) ^ sign) & (2*sign - 1)
 }
 
-func integerPredicate(op binaryOp, value int64, width int) (integerTest, bool) {
+func integerPredicate(op binaryOp, value int64, width int) (wordTest, bool) {
 	// int16 comparisons use the same domain as the offset reductions.
 	width = max(width, 4)
 	k := integerWord(value, width)
 	top := uint64(1)<<(8*width) - 1
+	return wordPredicate(op, k, top)
+}
+
+func wordPredicate(op binaryOp, k, top uint64) (wordTest, bool) {
 	switch op {
 	case opEq:
-		return integerTest{start: k}, true
+		return wordTest{start: k}, true
 	case opNe:
-		return integerTest{start: (k + 1) & top, span: top - 1}, true
+		return wordTest{start: (k + 1) & top, span: top - 1}, true
 	case opLt:
-		return integerTest{span: k - 1}, k != 0
+		return wordTest{span: k - 1}, k != 0
 	case opLe:
-		return integerTest{span: k}, true
+		return wordTest{span: k}, true
 	case opGt:
-		return integerTest{start: k + 1, span: top - k - 1}, k != top
+		return wordTest{start: k + 1, span: top - k - 1}, k != top
 	case opGe:
-		return integerTest{start: k, span: top - k}, true
+		return wordTest{start: k, span: top - k}, true
 	}
-	return integerTest{}, false
+	return wordTest{}, false
 }
 
 // canFold checks at most 256 rows. Decline before charging or

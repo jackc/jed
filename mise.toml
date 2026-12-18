@@ -468,7 +468,7 @@ description = "Run the Go core's unit tests"
 dir = "{{config_root}}/impl/go"
 run = [
   "go test ./...",
-  "GODEBUG=simd=0 go test -count=1 -run '^TestLeaf(MinMax|Range|Offset|Nullable|Cross|Mixed|Multi|Logic|Group|Text|Project|Stream|Sort|Wide|Small)' .",
+  "GODEBUG=simd=0 go test -count=1 -run '^TestLeaf(MinMax|Range|Offset|Nullable|Cross|Mixed|Multi|Logic|Group|Text|Project|Stream|Sort|Wide|Small|Float)' .",
   "go test -tags jedtooling ./cmd/...",
 ]
 

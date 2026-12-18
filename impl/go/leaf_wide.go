@@ -64,7 +64,7 @@ func wideBitWeights() simd.Uint64s {
 	return simd.LoadUint64s(lanes[:])
 }
 
-func (r *paxRegion) matchInteger(first, rows int, f integerTest, match *[32]byte) {
+func (r *paxRegion) matchInteger(first, rows int, f wordTest, match *[32]byte) {
 	if r.width <= 4 {
 		r.matchRows32(first, rows, f.narrow(), match)
 		return
@@ -74,7 +74,7 @@ func (r *paxRegion) matchInteger(first, rows int, f integerTest, match *[32]byte
 	matchWide(values[:rows], f, match)
 }
 
-func matchWide(values []uint64, f integerTest, match *[32]byte) {
+func matchWide(values []uint64, f wordTest, match *[32]byte) {
 	rows := len(values)
 	start, span := simd.BroadcastUint64s(f.start), simd.BroadcastUint64s(f.span)
 	i, n := 0, start.Len()

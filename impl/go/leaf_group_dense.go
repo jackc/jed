@@ -19,6 +19,7 @@ type denseSlot struct {
 type denseColumn struct {
 	index    int
 	specs    []int
+	floating bool
 	values   bool // COUNT alone needs only the NULL bitmap
 	stats16  []groupStats[uint16]
 	stats32  []groupStats[uint32]
@@ -44,6 +45,7 @@ func (s groupStats[T]) widen() groupStats[uint64] {
 type denseGroups struct {
 	hash      *groupHash
 	committed bool
+	liveAccs  bool  // floating-point folds need the original group prefix
 	growth    int64 // actual change in decimal state bytes this batch
 	scratch   []*acc
 	null      int
@@ -87,7 +89,7 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 		if !ok {
 			j = len(d.columns)
 			byColumn[index] = j
-			d.columns = append(d.columns, denseColumn{index: index, width: regions[index].width})
+			d.columns = append(d.columns, denseColumn{index: index, width: regions[index].width, floating: leafFloatType(&p.types[index])})
 		}
 		c := &d.columns[j]
 		if spec.plan == planSumDecimal {
@@ -96,6 +98,7 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 			c.specs = append(c.specs, i)
 		}
 		c.values = c.values || spec.plan != planCount
+		d.liveAccs = d.liveAccs || c.floating && c.values
 	}
 }
 
@@ -224,6 +227,10 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []la
 	for k := range d.columns {
 		c := &d.columns[k]
 		r := &regions[c.index]
+		if c.floating && c.values {
+			d.scatterFloat(c, r, first, end, table)
+			continue
+		}
 		if r.width == 2 {
 			var values [256]uint16
 			if c.values {
@@ -311,7 +318,7 @@ func (p *groupFold) materializeDense(groups []laneGroup, register func(int), m *
 }
 
 // Fixed-size groups created during the dense fold share scratch accumulators
-// at emission. Earlier groups and decimal sums keep their own prefix state.
+// at emission. Earlier groups, decimals and float folds keep their own prefix state.
 func (p *groupFold) finalizeDense(i int, g *laneGroup, zone zoneRef, m *costMeter) (storedRow, error) {
 	a := g.accs
 	if a == nil {
@@ -336,7 +343,7 @@ func (p *groupFold) mergeDense(i int, accs []*acc, m *costMeter) error {
 	}
 	for k := range d.columns {
 		c := &d.columns[k]
-		if len(c.specs) == 0 {
+		if len(c.specs) == 0 || c.floating && c.values {
 			continue
 		}
 		var s groupStats[uint64]

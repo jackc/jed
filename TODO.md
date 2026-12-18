@@ -456,7 +456,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     it to filter before decoding, and a full top-k heap can reject batches
     of worse first keys. The shared kernels accept int16, int32 and int64
     slots together, including full-width grouping and extrema. SUM(i64)
-    preserves exact decimal prefixes and work charges. A low-cardinality
+    preserves exact decimal prefixes and work charges. Float32 and float64
+    comparisons and extrema share the 64-bit ordering kernels. Float SUM
+    and AVG consume the selection in scan order. A low-cardinality
     integer GROUP BY key partitions the selection into group bitmaps. Larger dense
     key sets share a direct index across value columns. Sparse keys and
     larger domains use SIMD hash bucket comparisons (§7.6). Go 1.28

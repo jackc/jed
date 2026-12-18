@@ -24,7 +24,7 @@ func compileLeafFilter(plan *selectPlan, types []colType, env *evalEnv) (leafFil
 	if test == nil {
 		return leafFilter{}, false
 	}
-	if test.kind == reCompare && test.bytes == nil && types[test.column].keyAt == 0 && !types[test.column].Scalar.isClass(layoutInt64) {
+	if test.kind == reCompare && test.bytes == nil && !test.floating && types[test.column].keyAt == 0 && !types[test.column].Scalar.isClass(layoutInt64) {
 		p.predicate, p.selection = test.column, test.test.narrow()
 	} else {
 		p.logic, p.selection.filtered = test, true
@@ -53,7 +53,8 @@ type leafPredicate struct {
 	filterAnd        bool
 	column           int
 	negated          bool
-	test             integerTest
+	floating         bool
+	test             wordTest
 	keyFirst, keyEnd int // interval on an elided leading key, rebound per leaf
 	bytes            *leafBytes
 	charge           int64
@@ -90,8 +91,9 @@ func compileLeafPredicate(e *rExpr, types []colType, mask []bool, env *evalEnv, 
 			if e.collation != nil {
 				return nil
 			}
-			if c, f, ok := compileIntegerComparison(e, types, env); ok {
+			if c, f, ok := compileWordComparison(e, types, env); ok {
 				p.column, p.test, p.charge = c, f, f.charge
+				p.floating = leafFloatType(&types[c])
 				break
 			}
 		}
@@ -101,7 +103,8 @@ func compileLeafPredicate(e *rExpr, types []colType, mask []bool, env *evalEnv, 
 		}
 		p.column, p.negated, p.charge = a.col, a.negated, costs.OperatorEval
 		t := &types[a.col]
-		if a.kind == atomNullTest && leafIntegerType(t) {
+		if a.kind == atomNullTest && (leafIntegerType(t) || leafFloatType(t)) {
+			p.floating = leafFloatType(t)
 			break
 		}
 		if !stringPayload(*t) || !t.Scalar.isClass(layoutVarbytes) {
@@ -134,6 +137,9 @@ func (p *leafPredicate) bind(l *paxLeaf) bool {
 		return p.bytes.bind(&l.regions[p.column], l.dw)
 	}
 	r := &l.regions[p.column]
+	if p.floating {
+		return r.body != nil && !r.isFOR && !r.elided
+	}
 	if !r.elided {
 		return r.canFoldInteger()
 	}
@@ -259,11 +265,11 @@ func (p *leafPredicate) eval(b *predicateBatch, active *[4]uint64, count int) le
 		if p.bytes != nil {
 			return p.bytes.eval(b, active)
 		}
-		return p.integer(b, active)
+		return p.numeric(b, active)
 	}
 }
 
-func (p *leafPredicate) integer(b *predicateBatch, active *[4]uint64) leafTruth {
+func (p *leafPredicate) numeric(b *predicateBatch, active *[4]uint64) leafTruth {
 	r := &b.regions[p.column]
 	var result leafTruth
 	if r.elided {
@@ -280,7 +286,11 @@ func (p *leafPredicate) integer(b *predicateBatch, active *[4]uint64) leafTruth 
 	}
 	var match [32]byte
 	if p.kind == reCompare {
-		r.matchInteger(b.first, b.rows, p.test, &match)
+		if p.floating {
+			r.matchFloat(b.first, b.rows, p.test, &match)
+		} else {
+			r.matchInteger(b.first, b.rows, p.test, &match)
+		}
 	}
 	for i, word := range active {
 		if word == 0 {

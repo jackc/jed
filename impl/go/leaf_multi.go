@@ -5,10 +5,10 @@ import "math"
 // Each column owns its accumulators in projection order. COUNT(*) belongs
 // to the scan, since no column's NULL bitmap can determine its result.
 type multiColumn struct {
-	index        int
-	ty           *colType
-	accs         []*acc
-	sum, extrema bool
+	index                  int
+	ty                     *colType
+	accs                   []*acc
+	sum, extrema, floating bool
 }
 
 type multiFold struct {
@@ -33,15 +33,15 @@ func newMultiFold(specs []aggSpec, accs []*acc, types []colType, plan leafFilter
 		if !ok {
 			j = len(p.inputs)
 			byColumn[c] = j
-			p.inputs = append(p.inputs, multiColumn{index: c, ty: &types[c]})
+			p.inputs = append(p.inputs, multiColumn{index: c, ty: &types[c], floating: leafFloatType(&types[c])})
 		}
 		col := &p.inputs[j]
 		col.accs = append(col.accs, a)
-		col.sum = col.sum || a.plan == planSumInt || a.plan == planSumDecimal
+		col.sum = col.sum || a.plan == planSumInt || a.plan == planSumDecimal || a.floatSum != nil
 		col.extrema = col.extrema || a.plan == planMin || a.plan == planMax
 	}
 	producer := p.predicate
-	if test := p.logic; test != nil && test.kind == reCompare && test.bytes == nil && types[test.column].Scalar.isClass(layoutInt64) {
+	if test := p.logic; test != nil && test.kind == reCompare && test.bytes == nil && (test.floating || types[test.column].Scalar.isClass(layoutInt64)) {
 		producer = test.column
 	}
 	if j, ok := byColumn[producer]; ok {
@@ -80,6 +80,9 @@ func (p *multiFold) fold(regions []paxRegion, first, end int, m *costMeter) (int
 	var kept int
 	var charge int64
 	switch col := p.producer; {
+	case col != nil && col.floating:
+		kept = col.foldFloat(&regions[col.index], first, end, nil, &p.logic.test, &match)
+		charge = int64(end-first) * f.charge
 	case col != nil && p.logic != nil:
 		// Reuse the restored words for the comparison and all reductions.
 		var values [256]uint64
@@ -159,6 +162,11 @@ func (r *leafRun32) sharedStats(nulls []byte, first int, f rangeFold32, match *[
 // Slice the shared selection at this column's exceptions. The next
 // column starts with the original bits, including this column's NULLs.
 func (c *multiColumn) fold(r *paxRegion, first, end int, selected *[32]byte, m *costMeter) error {
+	if c.floating {
+		var present [32]byte
+		c.foldFloat(r, first, end, selected, nil, &present)
+		return nil
+	}
 	if r.width == 8 {
 		return c.fold64(r, first, end, selected, m)
 	}
