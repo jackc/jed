@@ -493,6 +493,29 @@ each slice of the selection by physical row position. Count and charge
 WHERE survivors once regardless of how many columns have NULLs. The
 working storage depends on the query and the fixed batch size.
 
+**Go internal typed batches.** The resolved schema supplies SQL identity,
+operator and comparison rules. Choose the physical column once from its
+layout class. The initial owned columns hold native signed integers at
+16, 32 or 64 bits and native binary32 or binary64 floats. This is
+execution scratch, independent of page encoding and the public host API.
+Class membership alone never authorizes a built-in operator on a host type.
+
+A batch covers up to 256 consecutive input positions in scan order.
+It has one selection bitmap and a separate NULL bitmap per column, all
+relative to position zero of the batch, high bit first. A consumer can
+restrict the selection further (for example to a group). Only selected
+positions have defined NULL status, and only selected, present positions
+have defined values. A producer may reuse the buffers as soon as all
+consumers finish. No result, group or spill state may retain a view
+across that boundary. Storage-backed inputs keep their existing page
+lifetime and offsets. A reduction may read either source, with no need
+to encode an intermediate column as a page or expand it into a row.
+
+Computed aggregate operands are the first use. Keep the same admission,
+reservation and replay boundaries as the existing columnar attempt
+([memory.md §5.4](memory.md#54-lanes)). This changes no SQL type, cost,
+file byte or cross-core eligibility rule.
+
 **Go computed aggregate operands.** Reuse the WHERE selection for
 numeric expressions that are safe to evaluate speculatively. A batch
 holds at most 256 positions per operand. Keep result slots

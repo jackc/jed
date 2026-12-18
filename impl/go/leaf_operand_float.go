@@ -22,33 +22,34 @@ type floatOperandInput struct {
 type floatOperandPair struct {
 	op          binaryOp
 	left, right *floatOperandInput
-	out         *paxRegion
+	out         *batchColumn
 }
 
-func (b *operandBatch) bindFloatPair(e *rExpr, out *paxRegion, inputs map[floatInputKey]*floatOperandInput, env *evalEnv) (int64, bool) {
+func (b *operandBatch) bindFloatPair(e *rExpr, out *batchColumn, inputs map[floatInputKey]*floatOperandInput, env *evalEnv) (int64, bool) {
 	if e.kind != reArith || e.kreg != nil || (e.op != opAdd && e.op != opSub && e.op != opMul && e.op != opDiv) {
 		return 0, false
 	}
 	// Bind constants per execution. Validate both arguments before adding
 	// any shared sources, since a nested tree may use the general evaluator.
+	width := e.result.classBodyWidth()
 	charge := operatorCost(e.op.catalogName())
 	args := [2]*rExpr{e.lhs, e.rhs}
 	var src [2]*floatOperandInput
 	for i, arg := range args {
 		if arg.kind == reColumn {
 			t := &b.types[arg.index]
-			if !leafFloatType(t) || t.Scalar.classBodyWidth() > out.width {
+			if !leafFloatType(t) || t.Scalar.classBodyWidth() > width {
 				return 0, false
 			}
 			continue
 		}
 		v, cost, ok := floatOperandConstant(arg, env)
-		if !ok || !v.isFloat() || out.width == 4 && v.kind != ValFloat32 {
+		if !ok || !v.isFloat() || width == 4 && v.kind != ValFloat32 {
 			return 0, false
 		}
 		charge += cost
-		src[i] = newFloatOperandInput(-1, out.width)
-		if out.width == 4 {
+		src[i] = newFloatOperandInput(-1, width)
+		if width == 4 {
 			for j := range src[i].narrow {
 				src[i].narrow[j] = uint32(v.num)
 			}
@@ -62,9 +63,9 @@ func (b *operandBatch) bindFloatPair(e *rExpr, out *paxRegion, inputs map[floatI
 		if arg.kind != reColumn {
 			continue
 		}
-		key := floatInputKey{arg.index, out.width}
+		key := floatInputKey{arg.index, width}
 		if inputs[key] == nil {
-			inputs[key] = newFloatOperandInput(arg.index, out.width)
+			inputs[key] = newFloatOperandInput(arg.index, width)
 			b.floatSources = append(b.floatSources, inputs[key])
 		}
 		src[i] = inputs[key]
@@ -118,10 +119,10 @@ func (in *floatOperandInput) load(r *paxRegion, first, end int) {
 func (p *floatOperandPair) compute(rows int, selected [4]uint64) bool {
 	for i := 0; i < rows; i += 64 {
 		missing := p.left.nulls[i/64] | p.right.nulls[i/64]
-		binary.BigEndian.PutUint64(p.out.bitmap[i/8:], missing)
+		binary.BigEndian.PutUint64(p.out.nulls[i/8:], missing)
 		selected[i/64] &^= missing
 	}
-	if p.out.width == 4 {
+	if p.out.class == layoutFloat32 {
 		return p.compute32(rows, &selected)
 	}
 	return p.compute64(rows, &selected)
@@ -153,7 +154,7 @@ func (p *floatOperandPair) compute32(rows int, selected *[4]uint64) bool {
 		if p.op == opMul || p.op == opDiv {
 			check = check.Or(z.Equal(zero).And(x.NotEqual(zero)).And(y.NotEqual(zero)))
 		}
-		z.ToBits().RotateAllLeft(16).ReshapeToUint16s().RotateAllLeft(8).ReshapeToUint8s().Store(p.out.body[4*i:])
+		z.Store(p.out.f32[i:])
 		if check.Any() {
 			check.ToInt32s().Store(flags[:n])
 			for j, flag := range flags[:n] {
@@ -189,7 +190,7 @@ func (p *floatOperandPair) compute64(rows int, selected *[4]uint64) bool {
 		if p.op == opMul || p.op == opDiv {
 			check = check.Or(z.Equal(zero).And(x.NotEqual(zero)).And(y.NotEqual(zero)))
 		}
-		z.ToBits().RotateAllLeft(32).ReshapeToUint32s().RotateAllLeft(16).ReshapeToUint16s().RotateAllLeft(8).ReshapeToUint8s().Store(p.out.body[8*i:])
+		z.Store(p.out.f64[i:])
 		if check.Any() {
 			check.ToInt64s().Store(flags[:n])
 			for j, flag := range flags[:n] {
@@ -209,20 +210,20 @@ func (p *floatOperandPair) checked(first, end int, selected *[4]uint64) bool {
 		if selected[i/64]&(uint64(1)<<(63-i%64)) == 0 {
 			continue
 		}
-		if p.out.width == 4 {
+		if p.out.class == layoutFloat32 {
 			x := math.Float32frombits(p.left.narrow[i])
 			y := math.Float32frombits(p.right.narrow[i])
 			z, err := float32Op(p.op, x, y)
 			if err != nil {
 				return false
 			}
-			binary.BigEndian.PutUint32(p.out.body[4*i:], math.Float32bits(z))
+			p.out.f32[i] = z
 		} else {
 			z, err := float64Op(p.op, p.left.wide[i], p.right.wide[i])
 			if err != nil {
 				return false
 			}
-			binary.BigEndian.PutUint64(p.out.body[8*i:], math.Float64bits(z))
+			p.out.f64[i] = z
 		}
 	}
 	return true

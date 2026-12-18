@@ -147,6 +147,12 @@ func (c *multiColumn) foldFloat(r *paxRegion, first, end int, selected *[32]byte
 			floatOrderWords(values[:rows], &words)
 		}
 	}
+	c.reduceFloat(values[:rows], r.width, &words, present, count)
+	return count
+}
+
+func (c *multiColumn) reduceFloat(values []float64, width int, words *[256]uint64, present *[32]byte, count int) {
+	rows := len(values)
 	if c.extrema {
 		mask := present
 		if count == rows {
@@ -156,9 +162,9 @@ func (c *multiColumn) foldFloat(r *paxRegion, first, end int, selected *[32]byte
 		for _, a := range c.accs {
 			switch a.plan {
 			case planMin:
-				a.mergeFloatExtremum(r.width, floatWinner(lo, values[:rows], present))
+				a.mergeFloatExtremum(width, floatWinner(lo, values[:rows], present))
 			case planMax:
-				a.mergeFloatExtremum(r.width, floatWinner(hi, values[:rows], present))
+				a.mergeFloatExtremum(width, floatWinner(hi, values[:rows], present))
 			}
 		}
 	}
@@ -175,16 +181,13 @@ func (c *multiColumn) foldFloat(r *paxRegion, first, end int, selected *[32]byte
 			}
 		}
 	}
-	return count
 }
 
 // The direct and hash indexes supply group ordinals in physical order.
 // Continue each group's existing sum across promotion and batch boundaries.
-func (d *denseGroups) scatterFloat(c *denseColumn, r *paxRegion, first, end int, table []laneGroup) {
-	var values [256]float64
-	r.unpackFloats(first, values[:end-first])
-	for j := 0; j < end-first; j += 64 {
-		present := d.selected[j/64] &^ leafBitmapWord(r.bitmap, first+j)
+func (d *denseGroups) scatterFloat(c *denseColumn, values []float64, nulls []byte, first int, table []laneGroup) {
+	for j := 0; j < len(values); j += 64 {
+		present := d.selected[j/64] &^ leafBitmapWord(nulls, first+j)
 		for active := bits.Reverse64(present); active != 0; active &= active - 1 {
 			i := j + bits.TrailingZeros64(active)
 			accs := table[d.ids[i]].accs
@@ -194,7 +197,7 @@ func (d *denseGroups) scatterFloat(c *denseColumn, r *paxRegion, first, end int,
 				case planCount:
 					a.count++
 				case planMin, planMax:
-					a.mergeFloatExtremum(r.width, values[i])
+					a.mergeFloatExtremum(c.width, values[i])
 				default:
 					a.floatSum.addNumber(values[i])
 				}

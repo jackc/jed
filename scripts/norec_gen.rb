@@ -7157,6 +7157,22 @@ def gen_leaf_float_operand(seed)
       sql += " GROUP BY k ORDER BY k" if grouped
       q(out, grouped ? "IIIRRRR" : "IIRRRR", sql, expected)
     end
+    # Share the selection across signed, floating and stored columns. The
+    # two products have independent NULL masks. FILTER forces row evaluation.
+    mixed = kept.group_by { |row| row[1] if grouped }.sort_by(&:first).flat_map do |k, group|
+      squares = group.map { |row| row[1] ** 2 }
+      products = group.filter_map { |_, _, a, b, _, _| a * b if a && b }
+      doubles = group.filter_map { |_, _, _, _, x, y| x * y if x }
+      vs = [squares.sum, squares.max, products.size, products.min, doubles.size, doubles.max, group.map(&:last).min]
+      vs.unshift(k) if grouped
+      vs.map { |v| v.nil? ? "NULL" : v.to_s }
+    end
+    ["", " FILTER (WHERE TRUE)"].each do |filter|
+      sql = "SELECT #{grouped ? 'k, ' : ''}sum(k*k)#{filter}, max(k*k), count(a*b), min(a*b), " \
+            "count(x*y), max(x*y), min(y) FROM t WHERE y<>0 AND (a<0 OR x>0)"
+      sql += " GROUP BY k ORDER BY k" if grouped
+      q(out, grouped ? "IIIIRIRR" : "IIIRIRR", sql, mixed)
+    end
   end
   out.join("\n") + "\n"
 end

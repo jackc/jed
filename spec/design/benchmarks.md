@@ -1001,6 +1001,35 @@ against emulation on `full_scan_prefix_unique` did not persist.
 | `full_scan_operand_case` | 31 | 4,172 | 4,307 | 8,011 |
 | `full_scan_prefix_unique` | 151 | 1,178 | 1,180 | 1,195 |
 
+**Go typed aggregate batches (2026-12-18).** Compare `aaa0ec49f`, which
+encoded computed operands as temporary page regions, with native numeric
+columns ([layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)).
+Both use hardware SIMD. The new `full_scan_operand_typed` query shares a
+selection across integer and double products with independent NULLs and a
+stored measure. All 18 queries use 100,000 rows. Times are median µs per
+query over five alternating process pairs, with ten warmups and 61 timed
+iterations per process, excluding setup. Go 1.28rc1, Linux amd64, Core Ultra
+9 285K, CPU 0, `CGO_ENABLED=0`. All 90 checksum comparisons matched.
+
+| Query | Before | After | Time change |
+|---|---:|---:|---:|
+| `full_scan_operand_product` | 132.2 | 107.6 | −18.6% |
+| `full_scan_operand_fused` | 163.6 | 121.2 | −26.0% |
+| `full_scan_operand_filtered` | 395.3 | 332.4 | −15.9% |
+| `full_scan_operand_groups` | 462.6 | 374.5 | −19.0% |
+| `full_scan_operand_dense` | 514.4 | 480.8 | −6.5% |
+| `full_scan_operand_typed` | 1,220.8 | 1,157.9 | −5.1% |
+| `full_scan_operand_float` | 627.6 | 592.1 | −5.7% |
+| `full_scan_foperand_mixed` | 1,280.7 | 1,188.5 | −7.2% |
+| `full_scan_foperand_constant` | 370.5 | 331.0 | −10.6% |
+
+The other nine medians moved between −2.0% and +0.6%. In particular,
+the stored-column control `full_scan_fgroup_real_four` went from 901.7 to
+886.6 µs. The 5.3% slowdown in an earlier short run did not persist.
+The integer product timings varied most among the improvements. The fused
+query took 16–40% less time across the five pairs. The Go benchmark
+executable's `.text` section grew by 12,128 bytes (0.11%).
+
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with
 2,000 distinct integer keys and an empty recovery manifest. Each iteration starts

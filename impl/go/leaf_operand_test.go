@@ -21,7 +21,7 @@ func TestLeafMultiOperandPreflight(t *testing.T) {
 	}
 	types := []colType{{Scalar: scalarInt32}, {Scalar: scalarInt32}}
 	fold, ok := compileRangeFold(plan, types, nil, &evalEnv{exec: db})
-	if !ok || fold.operands == nil || len(fold.operands.pairs) != 1 || len(fold.operands.results) != 1 || plan.aggSpecs[0].operand.kind != reArith {
+	if !ok || fold.operands == nil || len(fold.operands.pairs) != 1 || len(fold.operands.batch.columns) != 1 || plan.aggSpecs[0].operand.kind != reArith {
 		t.Fatal("expected a single shared SIMD product and an unchanged SQL plan")
 	}
 	l := &paxLeaf{n: 263, regions: make([]paxRegion, 2)}
@@ -75,6 +75,7 @@ func TestLeafMultiOperandBudgets(t *testing.T) {
 		"SELECT sum(CASE WHEN q=0 THEN 0 ELSE p/q END),count(p*q),avg(x*x),sum(y*y),min(x*x),max(x*x) FROM r",
 		"SELECT k, count(*),sum(p*q),sum(q),min(p-q),max(p+q) FROM r WHERE id>257 GROUP BY k ORDER BY k",
 		"SELECT p, count(*),sum(p*q),sum(b+b),min(b+b),max(b+b) FROM r GROUP BY p ORDER BY p",
+		"SELECT p,count(x*x),count(y*y),sum(k+k),min(k+k),max(k+k),count(b+b) FROM r GROUP BY p ORDER BY p",
 		"SELECT s,count(s),sum(p*q),sum(y*y),max(x*x),min(q) FROM r GROUP BY s ORDER BY s",
 		"SELECT lower(s),p%5,count(*),sum(p*q),sum(q),max(p*q) FROM r WHERE p>0 GROUP BY lower(s),p%5 HAVING count(*)>2 ORDER BY 1,2",
 	} {
@@ -101,7 +102,8 @@ func TestLeafMultiOperandBudgets(t *testing.T) {
 func TestLeafMultiOperandEdges(t *testing.T) {
 	left, right := &operandInput32{col: 0}, &operandInput32{col: 1}
 	regions := []paxRegion{{bitmap: make([]byte, 32)}, {bitmap: make([]byte, 32)}}
-	out := paxRegion{width: 4, bitmap: make([]byte, 32), body: make([]byte, 1024)}
+	var out batchColumn
+	out.init(layoutInt32)
 	const rows = 253
 	for i := range rows {
 		left.words[i] = uint32(i) ^ 1<<31
@@ -118,7 +120,7 @@ func TestLeafMultiOperandEdges(t *testing.T) {
 					var selected [4]uint64
 					selectionWords(&selected, nil, rows, false)
 					ok := pair.compute(regions, 0, rows, selected)
-					if ok != (err == nil) || ok && binary.BigEndian.Uint32(out.body[4*i:]) != uint32(want.num)^1<<31 {
+					if ok != (err == nil) || ok && out.i32[i] != int32(want.num) {
 						t.Fatalf("op %v slot %d inputs %d,%d accepted=%v want %v,%v", op, i, x, y, ok, want, err)
 					}
 					selected[i/64] &^= uint64(1) << (63 - i%64)

@@ -3200,6 +3200,23 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_operand_typed"
+description = "Shared integer and double products with distinct NULLs and a stored measure"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(p*q), sum(p*q), min(p*q), max(p*q), count(x*y), sum(x*y)::text, min(x*y)::text, max(x*y)::text, sum(q) FROM readings WHERE q > 0 OR x < 0"
+warmup = 3
+iterations = 11
+seed = 4718
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, p integer, q integer, x double precision, y double precision)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%11=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%17=0 THEN NULL ELSE (g%127-63)::double precision END, (g%23-11)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_operand_product"
 description = "Integer product with nullable factors"
 dataset = "scratch"

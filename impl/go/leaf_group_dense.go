@@ -19,6 +19,7 @@ type denseSlot struct {
 type groupCount struct{ spec, slot int } // slot is -1 for COUNT(*)
 
 type denseColumn struct {
+	native   *batchColumn
 	index    int
 	specs    []int
 	floating bool
@@ -115,8 +116,8 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 		if !ok {
 			j = len(d.columns)
 			byColumn[index] = j
-			r, _, _ := p.operands.region(regions, index, 0, 0)
-			d.columns = append(d.columns, denseColumn{index: index, width: r.width, floating: leafFloatType(&p.types[index])})
+			width := p.types[index].Scalar.classBodyWidth()
+			d.columns = append(d.columns, denseColumn{index: index, native: p.operands.column(index), width: width, floating: leafFloatType(&p.types[index])})
 		}
 		c := &d.columns[j]
 		if spec.plan == planSumDecimal {
@@ -234,7 +235,7 @@ func assignGroupIDs[T groupWord](p *groupFold, r *paxRegion, first int, groups [
 }
 
 // Scatter in scan order. Multiple lanes may address the same group.
-func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []laneGroup, operands *operandBatch, m *costMeter) error {
+func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []laneGroup, m *costMeter) error {
 	groups := len(table)
 	d.committed = true
 	d.growth = 0
@@ -258,37 +259,65 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []la
 	}
 	for k := range d.columns {
 		c := &d.columns[k]
-		r, first, end := operands.region(regions, c.index, first, end)
+		var r *paxRegion
+		native := c.native
+		var nulls []byte
+		at := first
+		if native == nil {
+			r = &regions[c.index]
+			nulls = r.bitmap
+		} else {
+			nulls, at = native.nulls[:], 0
+		}
 		if c.floating && c.values {
-			d.scatterFloat(c, r, first, end, table)
+			var scratch [256]float64
+			values := scratch[:n]
+			if native != nil {
+				values = native.floats(values)
+			} else {
+				r.unpackFloats(first, values)
+			}
+			d.scatterFloat(c, values, nulls, at, table)
 			continue
 		}
-		if r.width == 2 {
-			var values [256]uint16
-			if c.values {
-				r.unpack16(first, end, &values)
+		if c.width == 2 {
+			if native != nil {
+				c.stats16 = scatterInteger(d, c.stats16, groups, c.values, nulls, at, native.i16[:n])
+			} else {
+				var values [256]uint16
+				if c.values {
+					r.unpack16(first, end, &values)
+				}
+				c.stats16 = scatterInteger(d, c.stats16, groups, c.values, nulls, at, values[:n])
 			}
-			c.stats16 = scatterInteger(d, c.stats16, groups, c.values, r.bitmap, first, values[:n])
 			continue
 		}
-		if r.width == 4 {
-			var values [256]uint32
-			if c.values {
-				r.unpack32(first, end, &values)
+		if c.width == 4 {
+			if native != nil && c.values {
+				c.stats32 = scatterInteger(d, c.stats32, groups, true, nulls, at, native.i32[:n])
+			} else {
+				var values [256]uint32
+				if c.values {
+					r.unpack32(first, end, &values)
+				}
+				c.stats32 = scatterInteger(d, c.stats32, groups, c.values, nulls, at, values[:n])
 			}
-			c.stats32 = scatterInteger(d, c.stats32, groups, c.values, r.bitmap, first, values[:n])
 			continue
 		}
 		var values [256]uint64
 		if c.values {
-			r.unpack64(first, end, &values)
+			if native != nil {
+				native.order64(values[:n])
+			} else {
+				r.unpack64(first, end, &values)
+			}
 		}
 		if len(c.specs) != 0 {
-			c.stats64 = scatterInteger(d, c.stats64, groups, c.values, r.bitmap, first, values[:n])
+			c.stats64 = scatterInteger(d, c.stats64, groups, c.values, nulls, at, values[:n])
 		}
 		for _, spec := range c.decimals {
 			for j := 0; j < n; j += 64 {
-				present := d.selected[j/64] &^ leafBitmapWord(r.bitmap, first+j)
+				present := d.selected[j/64] &^ leafBitmapWord(nulls, at+j)
 				for active := bits.Reverse64(present); active != 0; active &= active - 1 {
 					i := j + bits.TrailingZeros64(active)
 					a := table[d.ids[i]].accs[spec]
@@ -306,7 +335,13 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []la
 
 // Keep decimal addition outside the fixed-size reduction. The word
 // width is a compile-time constant for each loop.
-func scatterInteger[T groupWord](d *denseGroups, stats []groupStats[T], groups int, needValues bool, nulls []byte, first int, values []T) []groupStats[T] {
+// Stored input is already in unsigned key order. Flip the sign bit of
+// native signed input only for the slots that actually reach a group.
+func scatterInteger[T groupWord, V groupWord | int16 | int32](d *denseGroups, stats []groupStats[T], groups int, needValues bool, nulls []byte, first int, values []V) []groupStats[T] {
+	var sign T
+	if ^V(0) < 0 {
+		sign = (^T(0) >> 1) + 1
+	}
 	for len(stats) < groups {
 		stats = append(stats, groupStats[T]{lo: ^T(0)})
 	}
@@ -317,7 +352,7 @@ func scatterInteger[T groupWord](d *denseGroups, stats []groupStats[T], groups i
 			s := &stats[d.ids[i]]
 			s.count++
 			if needValues {
-				x := values[i]
+				x := T(values[i]) ^ sign
 				switch uint64(^T(0)) {
 				case math.MaxUint16:
 					s.sum += int64(x) - 1<<15

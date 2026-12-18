@@ -85,7 +85,7 @@ func (p *groupFold) accumulate(l *paxLeaf, first, end int, groups []laneGroup, m
 	m.Charge(p.charge)
 	if p.dense != nil {
 		if p.kept != 0 {
-			return p.dense.accumulate(l.regions, first, end, groups, p.operands, m)
+			return p.dense.accumulate(l.regions, first, end, groups, m)
 		}
 		return nil
 	}

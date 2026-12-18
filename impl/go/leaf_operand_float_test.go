@@ -5,6 +5,23 @@ import (
 	"testing"
 )
 
+func testFloatBatch(width int) *batchColumn {
+	var c batchColumn
+	if width == 4 {
+		c.init(layoutFloat32)
+	} else {
+		c.init(layoutFloat64)
+	}
+	return &c
+}
+
+func testFloatSlot(c *batchColumn, i int) Value {
+	if c.class == layoutFloat32 {
+		return Float32Value(c.f32[i])
+	}
+	return Float64Value(c.f64[i])
+}
+
 // Check exact slots, including zero signs, independently of the corpus's
 // tolerant float rendering. Position the exceptional pair inside a vector
 // and in the tail of an unaligned batch.
@@ -13,7 +30,7 @@ func TestLeafFloatOperandEdges(t *testing.T) {
 	edge := []float64{math.Copysign(0, -1), 0, 1, -1, 0.5, 2, math.SmallestNonzeroFloat32, math.SmallestNonzeroFloat64, math.MaxFloat32, math.MaxFloat64, math.Inf(-1), math.Inf(1), math.NaN()}
 	for _, widths := range [][2]int{{4, 4}, {4, 8}, {8, 4}, {8, 8}} {
 		w := max(widths[0], widths[1])
-		p := floatOperandPair{left: newFloatOperandInput(0, w), right: newFloatOperandInput(1, w), out: &paxRegion{width: w, bitmap: make([]byte, 32), body: make([]byte, w*rows)}}
+		p := floatOperandPair{left: newFloatOperandInput(0, w), right: newFloatOperandInput(1, w), out: testFloatBatch(w)}
 		var a, b [first + rows]float64
 		for i := range a {
 			a[i] = float64(i-125) / 17
@@ -31,7 +48,7 @@ func TestLeafFloatOperandEdges(t *testing.T) {
 			}
 			for i := range rows {
 				want, err := evalFloatArith(op, x.floatKey(first+i), y.floatKey(first+i), w == 4)
-				if err != nil || p.out.floatKey(i).num != want.num {
+				if err != nil || testFloatSlot(p.out, i).num != want.num {
 					t.Fatalf("op %v widths %v row %d", op, widths, i)
 				}
 			}
@@ -44,7 +61,7 @@ func TestLeafFloatOperandEdges(t *testing.T) {
 						p.right.load(&y, first, first+rows)
 						want, err := evalFloatArith(op, x.floatKey(first+i), y.floatKey(first+i), w == 4)
 						ok := p.compute(rows, all)
-						if ok != (err == nil) || ok && p.out.floatKey(i).num != want.num {
+						if ok != (err == nil) || ok && testFloatSlot(p.out, i).num != want.num {
 							t.Fatalf("widths=%v op=%v row=%d x=%g y=%g accepted=%v want=%v err=%v", widths, op, i, u, v, ok, want, err)
 						}
 						if err != nil {
@@ -55,7 +72,7 @@ func TestLeafFloatOperandEdges(t *testing.T) {
 								t.Fatal("filtered trap")
 							}
 							p.left.nulls[i/64] |= bit
-							if !p.compute(rows, all) || p.out.bitmap[i/8]&(0x80>>(i%8)) == 0 {
+							if !p.compute(rows, all) || p.out.nulls[i/8]&(0x80>>(i%8)) == 0 {
 								t.Fatal("NULL trap")
 							}
 						}
@@ -144,7 +161,7 @@ func TestLeafFloatOperandRounding(t *testing.T) {
 		a[0], b[0] = -1, 1
 		a[1], b[1] = 1+eps, 1-eps
 		x, y := floatRegion(w, a[:]), floatRegion(w, b[:])
-		p := floatOperandPair{op: opMul, left: newFloatOperandInput(0, w), right: newFloatOperandInput(1, w), out: &paxRegion{width: w, body: make([]byte, n*w), bitmap: make([]byte, 32)}}
+		p := floatOperandPair{op: opMul, left: newFloatOperandInput(0, w), right: newFloatOperandInput(1, w), out: testFloatBatch(w)}
 		p.left.load(&x, 0, n)
 		p.right.load(&y, 0, n)
 		var selected [4]uint64
@@ -154,7 +171,7 @@ func TestLeafFloatOperandRounding(t *testing.T) {
 		}
 		accum := newFloatSumAcc(w == 4)
 		for i := range n {
-			accum.add(p.out.floatKey(i))
+			accum.add(testFloatSlot(p.out, i))
 		}
 		if accum.total != 0 {
 			t.Fatalf("width %d residual %g", w, accum.total)

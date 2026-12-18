@@ -14,7 +14,7 @@ type operandInput32 struct {
 type operandPair32 struct {
 	op          binaryOp
 	left, right *operandInput32
-	out         *paxRegion
+	out         *batchColumn
 }
 
 // Each such expression charges exactly one operator per survivor, even
@@ -43,7 +43,7 @@ func (p *operandPair32) compute(regions []paxRegion, first, end int, selected [4
 	rows := end - first
 	for j := 0; j < rows; j += 64 {
 		missing := leafBitmapWord(left.bitmap, first+j) | leafBitmapWord(right.bitmap, first+j)
-		binary.BigEndian.PutUint64(out.bitmap[j/8:], missing)
+		binary.BigEndian.PutUint64(out.nulls[j/8:], missing)
 		selected[j/64] &^= missing
 	}
 
@@ -73,7 +73,7 @@ func (p *operandPair32) compute(regions []paxRegion, first, end int, selected [4
 				goto checked
 			}
 		}
-		z.Xor(bias).RotateAllLeft(16).ReshapeToUint16s().RotateAllLeft(8).ReshapeToUint8s().Store(out.body[4*i:])
+		z.BitsToInt32().Store(out.i32[i:])
 	}
 checked:
 	// Process the tail and potentially overflowing lanes in int64. Only a
@@ -95,7 +95,7 @@ checked:
 		if z < math.MinInt32 || z > math.MaxInt32 {
 			return false
 		}
-		binary.BigEndian.PutUint32(out.body[4*i:], uint32(z)^sign)
+		out.i32[i] = int32(z)
 	}
 	return true
 }

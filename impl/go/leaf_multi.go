@@ -5,6 +5,7 @@ import "math"
 // Each column owns its accumulators in projection order. COUNT(*) belongs
 // to the scan, since no column's NULL bitmap can determine its result.
 type multiColumn struct {
+	native                 *batchColumn
 	index                  int
 	ty                     *colType
 	accs                   []*acc
@@ -35,7 +36,7 @@ func (f *leafPlan) multi(accs []*acc) *multiFold {
 		if !ok {
 			j = len(p.inputs)
 			byColumn[c] = j
-			p.inputs = append(p.inputs, multiColumn{index: c, ty: &types[c], floating: leafFloatType(&types[c])})
+			p.inputs = append(p.inputs, multiColumn{index: c, native: f.operands.column(c), ty: &types[c], floating: leafFloatType(&types[c])})
 		}
 		col := &p.inputs[j]
 		col.accs = append(col.accs, a)
@@ -150,8 +151,13 @@ func (p *multiFold) accumulate(regions []paxRegion, first, end int, match *[32]b
 	}
 	for i := range p.inputs {
 		col := &p.inputs[i]
-		r, start, stop := p.operands.region(regions, col.index, first, end)
-		if err := col.fold(r, start, stop, selected, m); err != nil {
+		if col.native != nil {
+			if err := col.foldBatch(col.native, p.operands.batch.rows, selected, m); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := col.fold(&regions[col.index], first, end, selected, m); err != nil {
 			return err
 		}
 	}

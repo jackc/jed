@@ -1,18 +1,16 @@
 package jed
 
 import (
-	"encoding/binary"
 	"math/bits"
 	"slices"
 )
 
-// Computed columns have batch-relative slots. They use the same sign-flipped
-// integers, IEEE bits and NULL bitmap as a plain region. Only the reduction
-// plan sees the extra ordinals. Record replay uses the original expressions.
+// Only the reduction plan sees the extra ordinals. Record replay uses
+// the original expressions. Each distinct operand owns one typed column.
 type operandBatch struct {
 	*leafExpressions
 	types        []colType
-	results      []paxRegion
+	batch        typedBatch
 	slots        []int // result slot for each general expression
 	pairs        []operandPair32
 	sources      []*operandInput32
@@ -56,7 +54,11 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 		s.operand = &rExpr{kind: reColumn, index: len(types) + j}
 	}
 
-	b := &operandBatch{types: types, results: make([]paxRegion, len(exprs))}
+	batch, ok := newTypedBatch(extended[len(types):])
+	if !ok {
+		return nil, nil, nil
+	}
+	b := &operandBatch{types: types, batch: batch}
 	var general []*rExpr
 	var uses []int64
 	sources := make(map[int]*operandInput32)
@@ -70,15 +72,13 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 	floatInputs := make(map[floatInputKey]*floatOperandInput)
 	for j, e := range exprs {
 		ty := extended[len(types)+j].Scalar
-		w := ty.classBodyWidth()
-		b.results[j] = paxRegion{width: w, bitmap: make([]byte, 32), body: make([]byte, w*256)}
 		if ty == e.result && pairOperand32(e, types) {
-			b.pairs = append(b.pairs, operandPair32{op: e.op, left: input(e.lhs.index), right: input(e.rhs.index), out: &b.results[j]})
+			b.pairs = append(b.pairs, operandPair32{op: e.op, left: input(e.lhs.index), right: input(e.rhs.index), out: &b.batch.columns[j]})
 			b.charge += copies[j] * operatorCost(e.op.catalogName())
 			continue
 		}
 		if ty.IsFloat() && ty == e.result {
-			if charge, ok := b.bindFloatPair(e, &b.results[j], floatInputs, env); ok {
+			if charge, ok := b.bindFloatPair(e, &b.batch.columns[j], floatInputs, env); ok {
 				b.charge += copies[j] * charge
 				continue
 			}
@@ -103,6 +103,15 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 	return b, specs, extended
 }
 
+// Bind once per reduction. Stored slots resolve on each new page and
+// computed slots keep the same backing buffer throughout the scan.
+func (b *operandBatch) column(index int) *batchColumn {
+	if b == nil || index < len(b.types) {
+		return nil
+	}
+	return &b.batch.columns[index-len(b.types)]
+}
+
 func (b *operandBatch) bind(l *paxLeaf) bool {
 	for _, src := range b.sources {
 		if !l.regions[src.col].canFoldInteger() {
@@ -118,23 +127,18 @@ func (b *operandBatch) bind(l *paxLeaf) bool {
 	return b.leafExpressions.bind(l)
 }
 
-func (b *operandBatch) region(regions []paxRegion, c, first, end int) (*paxRegion, int, int) {
-	if c < len(regions) {
-		return &regions[c], first, end
-	}
-	return &b.results[c-len(regions)], 0, end - first
-}
-
 func (b *operandBatch) prepare(l *paxLeaf, first, end int, selected [4]uint64, kept int, m *costMeter) (int64, bool) {
 	charge := b.charge * int64(kept)
 	if m.pendingTrips(charge) {
 		return 0, false
 	}
+	batch := &b.batch
+	batch.rows, batch.selected = end-first, selected
 	for _, src := range b.sources {
 		l.regions[src.col].unpack32(first, end, &src.words)
 	}
 	for j := range b.pairs {
-		if !b.pairs[j].compute(l.regions, first, end, selected) {
+		if !b.pairs[j].compute(l.regions, first, end, batch.selected) {
 			return 0, false
 		}
 	}
@@ -142,7 +146,7 @@ func (b *operandBatch) prepare(l *paxLeaf, first, end int, selected [4]uint64, k
 		src.load(&l.regions[src.col], first, end)
 	}
 	for j := range b.floatPairs {
-		if !b.floatPairs[j].compute(end-first, selected) {
+		if !b.floatPairs[j].compute(batch.rows, batch.selected) {
 			return 0, false
 		}
 	}
@@ -153,32 +157,16 @@ func (b *operandBatch) prepare(l *paxLeaf, first, end int, selected [4]uint64, k
 		return 0, false
 	}
 	for _, j := range b.slots {
-		clear(b.results[j].bitmap)
+		clear(batch.columns[j].nulls[:])
 	}
-	for at := 0; at < end-first; at += 64 {
-		for active := bits.Reverse64(selected[at/64]); active != 0; active &= active - 1 {
+	for at := 0; at < batch.rows; at += 64 {
+		for active := bits.Reverse64(batch.selected[at/64]); active != 0; active &= active - 1 {
 			i := at + bits.TrailingZeros64(active)
 			if !b.evaluate(l, first, i, b.types) {
 				return 0, false
 			}
 			for j, v := range b.row[len(b.types):] {
-				r := &b.results[b.slots[j]]
-				if v.kind == ValNull {
-					r.bitmap[i/8] |= 0x80 >> (i % 8)
-					continue
-				}
-				word := uint64(v.num)
-				if !v.isFloat() {
-					word = integerWord(v.num, r.width)
-				}
-				switch r.width {
-				case 2:
-					binary.BigEndian.PutUint16(r.body[2*i:], uint16(word))
-				case 4:
-					binary.BigEndian.PutUint32(r.body[4*i:], uint32(word))
-				case 8:
-					binary.BigEndian.PutUint64(r.body[8*i:], word)
-				}
+				batch.columns[b.slots[j]].put(i, v)
 			}
 		}
 	}

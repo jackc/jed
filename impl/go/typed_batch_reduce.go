@@ -1,0 +1,138 @@
+package jed
+
+import (
+	"encoding/binary"
+	"math"
+	"math/bits"
+	"simd"
+)
+
+// Both group strategies use binary64 inputs to the ordered reductions.
+// Widen real only after rounding the expression at its declared width.
+func (c *batchColumn) floats(scratch []float64) []float64 {
+	if c.class == layoutFloat64 {
+		return c.f64[:len(scratch)]
+	}
+	i, n := 0, (simd.Float64s{}).Len()
+	for ; i+2*n <= len(scratch); i += n {
+		simd.LoadFloat32s(c.f32[i:]).ConvertToFloat64().Store(scratch[i:])
+	}
+	for ; i < len(scratch); i++ {
+		scratch[i] = float64(c.f32[i])
+	}
+	return scratch
+}
+
+// The wide extrema and ordered decimal kernels share unsigned order words.
+func (c *batchColumn) order64(dst []uint64) {
+	sign := simd.BroadcastUint64s(1 << 63)
+	i, n := 0, sign.Len()
+	for ; i+n <= len(dst); i += n {
+		simd.LoadInt64s(c.i64[i:]).ToBits().Xor(sign).Store(dst[i:])
+	}
+	for ; i < len(dst); i++ {
+		dst[i] = uint64(c.i64[i]) ^ 1<<63
+	}
+}
+
+func (c *multiColumn) foldBatch(col *batchColumn, rows int, selected *[32]byte, m *costMeter) error {
+	var present [32]byte
+	count := selectedBitmap(rows, col.nulls[:], 0, selected, 0, &present)
+	if count == 0 {
+		return nil
+	}
+	if !c.sum && !c.extrema {
+		addCountsAndSum(c.accs, count, count, 0)
+		return nil
+	}
+	switch col.class {
+	case layoutFloat32, layoutFloat64:
+		var scratch [typedBatchRows]float64
+		var words [typedBatchRows]uint64
+		values := col.floats(scratch[:rows])
+		if c.extrema {
+			floatOrderWords(values, &words)
+		}
+		addCountsAndSum(c.accs, count, count, 0)
+		c.reduceFloat(values, c.ty.Scalar.classBodyWidth(), &words, &present, count)
+		return nil
+	case layoutInt64:
+		var words [typedBatchRows]uint64
+		col.order64(words[:rows])
+		return c.reduce64(words[:rows], &present, count, m)
+	default:
+		return c.merge(col.stats32(rows, &present, count, c.sum, c.extrema), m)
+	}
+}
+
+// Accumulate unsigned order words in registers and remove the bias once.
+// Sparse masks and the tail visit only present slots.
+func (c *batchColumn) stats32(rows int, present *[32]byte, count int, sum, extrema bool) leafStats32 {
+	s := leafStats32{count: count, lo: math.MaxUint32}
+	var wide simd.Uint64s
+	var hi simd.Uint32s
+	i, n := 0, hi.Len()
+	if count*8 > rows && n <= 2*maxLeafSumLanes && 32%n == 0 {
+		var lanes [2 * maxLeafSumLanes]uint32
+		if count != rows {
+			for j := range n {
+				lanes[j] = 1 << (31 - j)
+			}
+		}
+		weights := simd.LoadUint32s(lanes[:])
+		sign := simd.BroadcastUint32s(1 << 31)
+		top := simd.BroadcastUint32s(math.MaxUint32)
+		lo := top
+		for ; i+n <= rows; i += n {
+			var x simd.Uint32s
+			if c.class == layoutInt16 {
+				if i+2*n > rows {
+					break
+				}
+				x = simd.LoadInt16s(c.i16[i:]).ExtendToInt32().ToBits()
+			} else {
+				x = simd.LoadInt32s(c.i32[i:]).ToBits()
+			}
+			x = x.Xor(sign)
+			minInput := x
+			if count != rows {
+				word := binary.BigEndian.Uint32(present[i/32*4:]) << (i % 32)
+				keep := simd.BroadcastUint32s(word).And(weights).Equal(weights)
+				minInput = x.IfElse(keep, top)
+				x = x.Masked(keep)
+			}
+			if extrema {
+				lo, hi = lo.Min(minInput), hi.Max(x)
+			}
+			if sum {
+				wide = addLeaf32(wide, x)
+			}
+		}
+		if extrema {
+			s.lo, s.hi = lo.ReduceMin(), hi.ReduceMax()
+		}
+		if sum {
+			s.sum = sumLeaf64(wide)
+		}
+	}
+	for j := i &^ 63; j < rows; j += 64 {
+		active := binary.BigEndian.Uint64(present[j/8:])
+		if j < i {
+			active &= math.MaxUint64 >> (i - j)
+		}
+		for ; active != 0; active &= active - 1 {
+			at := j + 63 - bits.TrailingZeros64(active)
+			var x int32
+			if c.class == layoutInt16 {
+				x = int32(c.i16[at])
+			} else {
+				x = c.i32[at]
+			}
+			word := uint32(x) ^ 1<<31
+			s.sum += int64(word)
+			s.lo, s.hi = min(s.lo, word), max(s.hi, word)
+		}
+	}
+	s.restoreBase(0, sum)
+	return s
+}
