@@ -24,8 +24,8 @@ func TestLeafTextBinding(t *testing.T) {
 			t.Fatal("ordinary dictionary declined")
 		}
 		var match [32]byte
-		n, _ := fold.selectRows(l.regions, 0, 4, &match)
-		if n != 2-2*i {
+		n, _, ok := fold.selectRows(l, 0, 4, &match)
+		if !ok || n != 2-2*i {
 			t.Fatalf("stale dictionary, got %d matches", n)
 		}
 	}
@@ -68,7 +68,7 @@ func TestLeafTextPrefix(t *testing.T) {
 	types := []colType{{Scalar: scalarText}}
 	bind := func(e *rExpr) *leafPredicate {
 		var bound int64
-		return compileLeafPredicate(e, types, []bool{true}, nil, true, &bound)
+		return new(typedExpressions).predicate(e, types, []bool{true}, nil, true, &bound)
 	}
 	like := func(pattern string) *rExpr {
 		return &rExpr{kind: reLike, lhs: col, rhs: &rExpr{kind: reConstText, cText: pattern}}

@@ -86,14 +86,17 @@ func TestLeafLogic(t *testing.T) {
 	for n := 1; n <= 256; n++ {
 		e := expr(4)
 		var bound int64
-		p := compileLeafPredicate(e, types, []bool{true, true, true, true}, nil, true, &bound)
+		p := new(typedExpressions).predicate(e, types, []bool{true, true, true, true}, nil, true, &bound)
 		if p == nil || !p.bind(&paxLeaf{regions: regions, dw: 2}) {
 			t.Fatalf("rejected filter at length %d", n)
 		}
 		first := size - n
 		var got, want [32]byte
 		plan := leafFilter{logic: p}
-		count, charge := plan.selectRows(regions, first, n, &got)
+		count, charge, ok := plan.selectRows(&paxLeaf{regions: regions}, first, n, &got)
+		if !ok {
+			t.Fatal("declined total predicate")
+		}
 		m := newMeter()
 		kept := 0
 		for i, row := range rows[first:] {

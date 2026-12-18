@@ -40,7 +40,7 @@ and `counts`. The `full_scan_logic_` queries use them for `nullable`,
 `full_scan_prefix_`, `full_scan_project_`, `full_scan_stream_`,
 `full_scan_sort_`, `full_scan_small_`, `full_scan_wide_`, `full_scan_float_`,
 `full_scan_fgroup_`, `full_scan_tgroup_`, `full_scan_mgroup_`, `full_scan_egroup_`,
-`full_scan_operand_` and `full_scan_foperand_` queries use 100,000-row scratch tables.
+`full_scan_operand_`, `full_scan_foperand_` and `full_scan_typed_` queries use 100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -1029,6 +1029,45 @@ the stored-column control `full_scan_fgroup_real_four` went from 901.7 to
 The integer product timings varied most among the improvements. The fused
 query took 16–40% less time across the five pairs. The Go benchmark
 executable's `.text` section grew by 12,128 bytes (0.11%).
+
+**Go typed arithmetic, filtering and projection (2026-12-18).** Compare
+`6bed16bf3` with [native expression evaluation](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
+on packed leaves. Both binaries use hardware SIMD where available. Nested
+expressions use checked scalar operators over typed columns. The window
+query scans backward with OFFSET 20,000 and LIMIT 50. The float query
+filters on mixed-width arithmetic and projects integers. The sort query
+feeds a top-25 heap.
+
+Median of five process means, µs per query, with alternating binary order,
+three warmups and 11 timed iterations per process, excluding setup.
+Go 1.28rc1, Linux amd64, Core Ultra 9 285K, CPU 0, `CGO_ENABLED=0`.
+Each query reads a 100,000-row scratch table.
+
+| Query | Before | After | Time change |
+|---|---:|---:|---:|
+| `full_scan_typed_project` | 12,951.4 | 5,564.3 | −57.0% |
+| `full_scan_typed_filter` | 6,129.3 | 1,533.3 | −75.0% |
+| `full_scan_typed_window` | 4,837.6 | 836.7 | −82.7% |
+| `full_scan_typed_float` | 11,733.9 | 2,044.9 | −82.6% |
+| `full_scan_typed_aggregate` | 11,430.4 | 2,787.0 | −75.6% |
+| `full_scan_typed_sort` | 7,013.7 | 1,552.4 | −77.9% |
+
+The existing fused integer and real operand controls moved +0.1% and
+−0.3%. The four shorter controls varied widely. For example, the first
+row took 64% less time in the short run and 6% more in a seven-pair
+repeat with 25,001 iterations. The following longer repeat used eight
+alternating pairs with 50 warmups per process. Sparse streaming was
+slower in five of eight pairs, with changes ranging from −5.9% to +11.1%.
+
+| Control | Iterations | Before | After | Time change |
+|---|---:|---:|---:|---:|
+| `full_scan_stream_first` | 100,001 | 1.448 | 1.458 | +0.6% |
+| `full_scan_stream_sparse` | 5,001 | 38.96 | 40.76 | +4.6% |
+| `full_scan_project_needle` | 5,001 | 26.15 | 25.89 | −1.0% |
+| `full_scan_logic_nested` | 501 | 265.2 | 264.0 | −0.4% |
+
+All 120 checksum comparisons matched. The benchmark executable's
+`.text` section grew by 18,464 bytes (0.17%).
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

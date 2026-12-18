@@ -510,7 +510,7 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 				fe.hostBatch, pe.hostBatch = ra.filter, ra.project
 				cur.ahead, cur.filterEnv, cur.projectEnv = ra, &fe, &pe
 			} else if cur.scan != nil {
-				cur.trySelection = sp.filter != nil && (sp.limit != nil || sp.offset != nil)
+				cur.trySelection = sp.filter != nil || !projectsOnlyColumns(sp)
 			}
 		}
 		return &Rows{columnNames: sp.columnNames, columnTypes: resultTypes, cursor: specializeScanCursor(cur)}, true, nil
@@ -569,6 +569,7 @@ type streamingCursor struct {
 	// hit can finish the window or satisfy the only pull from the host.
 	trySelection bool
 	selection    *leafStream
+	typed        *typedScan
 }
 
 func (c *streamingCursor) nextRow() ([]Value, bool, error) {
@@ -604,7 +605,18 @@ func (c *streamingCursor) nextRow() ([]Value, bool, error) {
 		} else {
 			if c.trySelection && c.input != nil {
 				c.trySelection = false
-				c.selection = compileLeafStream(c.plan, c.scan.store, c.env)
+				c.typed, c.selection = bindStreamingScan(c.plan, c.scan.store, c.env, c.offset)
+			}
+			if c.typed != nil {
+				if output, handled, err := c.typed.next(c.scan.cur, &c.passed, c.meter); handled {
+					if output == nil {
+						c.done = true
+						c.seen.release()
+						return nil, false, err
+					}
+					c.produced++
+					return output, true, nil
+				}
 			}
 			if c.selection != nil {
 				if err := c.selection.skip(c.scan.cur, &c.passed, c.offset, c.meter); err != nil {
@@ -739,6 +751,7 @@ func (c *streamingCursor) close() {
 	c.done = true
 	c.input = nil
 	c.selection = nil
+	c.typed = nil
 	if c.seen != nil {
 		c.seen.close()
 	}
@@ -1273,11 +1286,25 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		// has its own bitmap, while OFFSET counts across intervals.
 		// ANALYZE keeps visitRow's per-operator attribution.
 		if db.explainActual == nil {
-			if selection := compileLeafStream(plan, store, env); selection != nil {
+			if typed, selection := bindStreamingScan(plan, store, env, offset); typed != nil || selection != nil {
 				scan := store.storeScan(b, reverse)
 				var input storedRow
 				for {
-					if err := selection.skip(scan.cur, &passed, offset, meter); err != nil {
+					if typed != nil {
+						if projected, handled, err := typed.next(scan.cur, &passed, meter); handled {
+							if err != nil || projected == nil {
+								return err == nil, err
+							}
+							if err := meter.admitRow(projected); err != nil {
+								return false, err
+							}
+							out = append(out, projected)
+							if plan.limit != nil && int64(len(out)) >= *plan.limit {
+								return false, nil
+							}
+							continue
+						}
+					} else if err := selection.skip(scan.cur, &passed, offset, meter); err != nil {
 						return false, err
 					}
 					_, row, ok, err := scan.cur.nextInto(&input)

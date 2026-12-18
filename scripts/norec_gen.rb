@@ -238,6 +238,7 @@
 #   leaf_group — grouped packed folds agree with expression keys across widths and cardinalities.
 #   leaf_dense_group — direct integer grouping agrees with expression keys across a late key collision.
 #   leaf_project — bare column selections agree with expression projections.
+#   leaf_typed — checked arithmetic and comparisons versus CASE and blocking sorts.
 #   leaf_stream — streaming windows agree with a blocking sort over the same key.
 #   leaf_small — int16 key and value columns use the same relations as int64.
 #   leaf_float — stored floats vs computed values in comparisons, groups and top-k.
@@ -462,6 +463,7 @@ DISK_SCENARIOS = {
   "leaf_text_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_project" => [{}],
   "leaf_stream" => [{}],
+  "leaf_typed" => [{}],
   "leaf_small" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_float" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_float_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
@@ -7097,6 +7099,33 @@ def gen_leaf_project(seed)
   out.join("\n") + "\n"
 end
 
+# CASE keeps the control on ordinary evaluation. The dividend can be
+# negative, so use signed remainder and integer division towards zero.
+def gen_leaf_typed(seed)
+  extra = %w[query.order_by query.order_by_pk_scan query.limit query.offset query.limit_short_circuit
+             query.aggregates query.aggregate_filter expr.case]
+  out, rows, str = seed_leaf_projections(seed, "typed arithmetic through selection and projection", extra)
+  kept = rows.filter_map do |id, k, _, v|
+    next unless k && v && v != 0 && k.remainder(47) * v > 200
+
+    [id, (k.remainder(47) + v) * (v - 2), k.quo(v).to_i]
+  end
+  where = "v <> 0 AND (k % 47) * v > 200"
+  control = "CASE WHEN v <> 0 THEN (k % 47) * v > 200 ELSE FALSE END"
+  product = "(k % 47 + v) * (v - 2)"
+  [["ASC", kept], ["DESC", kept.reverse]].each do |dir, ordered|
+    expected = ordered.drop(65).take(27).flatten.map(&str)
+    [[where, "id"], [control, "id+0"]].each do |condition, key|
+      q(out, "III", "SELECT id, #{product}, k/v FROM t WHERE #{condition} ORDER BY #{key} #{dir} LIMIT 27 OFFSET 65", expected)
+    end
+  end
+  expected = [kept.size, kept.sum { |r| r[1] }, kept.map(&:last).min].map(&str)
+  [[where, ""], [control, " FILTER (WHERE TRUE)"]].each do |condition, filter|
+    q(out, "III", "SELECT count(*)#{filter}, sum(#{product}), min(k/v) FROM t WHERE #{condition}", expected)
+  end
+  out.join("\n") + "\n"
+end
+
 # Adding zero to the order key forces sorting all survivors before slicing.
 def gen_leaf_stream(seed)
   extra = %w[query.order_by query.order_by_pk_scan query.limit query.offset query.limit_short_circuit
@@ -9096,6 +9125,7 @@ SCENARIOS = {
   "leaf_text_group" => method(:gen_leaf_text_group),
   "leaf_project" => method(:gen_leaf_project),
   "leaf_stream" => method(:gen_leaf_stream),
+  "leaf_typed" => method(:gen_leaf_typed),
   "leaf_small" => method(:gen_leaf_small),
   "leaf_float" => method(:gen_leaf_float),
   "leaf_float_group" => method(:gen_leaf_float_group),

@@ -470,12 +470,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     expressions evaluate on WHERE survivors and share one group
     ordinal per row across the reductions. Numeric aggregate operands
     can share a computed batch across grouped and whole-table
-    COUNT, SUM, MIN, MAX and floating-point AVG. Go keeps these results
-    in reusable native typed batches with one NULL bitmap per column
+    COUNT, SUM, MIN, MAX and floating-point AVG. Go uses the same
+    native typed batches for nested arithmetic, WHERE comparisons and
+    streaming projections, with one NULL bitmap per column
     ([layout-classes.md §7.6](spec/design/layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)).
-    Float addition,
-    subtraction, multiplication and division use the resolved width
-    before the ordered reductions (§7.6). Go 1.28
+    Float addition, subtraction, multiplication and division use the
+    resolved width before the ordered reductions. Go 1.28
     handles hardware selection and emulation.
 
 ---

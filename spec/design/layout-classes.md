@@ -500,9 +500,10 @@ layout class. The initial owned columns hold native signed integers at
 execution scratch, independent of page encoding and the public host API.
 Class membership alone never authorizes a built-in operator on a host type.
 
-A batch covers up to 256 consecutive input positions in scan order.
-It has one selection bitmap and a separate NULL bitmap per column, all
-relative to position zero of the batch, high bit first. A consumer can
+A batch covers up to 256 consecutive input positions. It has one selection
+bitmap and a separate NULL bitmap per column, all relative to position
+zero of the batch, high bit first. Bitmap positions follow physical order
+even when the cursor consumes them in reverse. A consumer can
 restrict the selection further (for example to a group). Only selected
 positions have defined NULL status, and only selected, present positions
 have defined values. A producer may reuse the buffers as soon as all
@@ -511,10 +512,41 @@ across that boundary. Storage-backed inputs keep their existing page
 lifetime and offsets. A reduction may read either source, with no need
 to encode an intermediate column as a page or expand it into a row.
 
-Computed aggregate operands are the first use. Keep the same admission,
-reservation and replay boundaries as the existing columnar attempt
+Computed aggregate operands, numeric predicates and streaming projections
+share this representation. Keep the same admission, reservation and
+replay boundaries as the existing columnar attempt
 ([memory.md §5.4](memory.md#54-lanes)). This changes no SQL type, cost,
 file byte or cross-core eligibility rule.
+
+**Go numeric expression evaluation.** Bind a bounded tree of resolved
+numeric operations to scratch columns. Bind parameters anew on every
+execution. Limit each tree or set of trees bound together to 64 numeric
+scratch columns and the streaming projection to 64 outputs. Larger
+expressions can still use ordinary evaluation. Share numeric inputs
+across computed predicates and outputs in a streaming scan.
+Each arithmetic node writes a result at its resolved width.
+Use the ordinary checked integer and
+floating-point operators, including division, remainder and negation.
+An integer layout alone does not authorize arithmetic on a date or a
+host value. Numeric comparisons and NULL tests can consume computed
+columns within the ordinary three-valued selection tree. Evaluate both
+arithmetic arguments on the positions reaching the node, even where
+one argument is NULL. Apply strictness to the operator itself.
+
+Only speculate within the current packed leaf and checkpoint window.
+On a trap, discard speculative results before advancing the cursor,
+charging the meter or exposing a row. Resume ordinary evaluation at the
+original position, which decides whether the error is reached and which
+error comes first.
+
+For streaming projections, exclude OFFSET matches
+from projection and stop at the LIMIT in scan direction. Keep the cost of
+each reached predicate branch with its input position. A pull advances
+and charges only through the row delivered, including skipped input,
+and converts native slots to SQL values only for the output. A partial
+drain leaves the unused suffix uncharged. When materializing a stream,
+admit each output row individually. Buffered bare projections retain
+the original gather and its memory charge.
 
 **Go computed aggregate operands.** Reuse the WHERE selection for
 numeric expressions that are safe to evaluate speculatively. A batch
@@ -570,21 +602,24 @@ callback, prove that every touched variable column has only inline,
 uncompressed spans, including rows skipped by short circuiting. Otherwise
 leave the leaf to the callback for exact storage charges and error order.
 
-For projections, consume the bitmap within the existing 256-row
+For buffered bare projections, consume the bitmap within the existing 256-row
 checkpoint window. Gather in increasing physical row order, preserving
 the order of column reads within a row. Keep the ordinary column decoders,
 including NULL handling, independently of the predicate's input types.
 Only the gathered lanes survive the batch. The emitter still charges
 each row on delivery.
 
-For [streaming windows](streaming.md#4-architecture-the-cursor-a-rows-drives), read the bitmap in
-scan direction. Count only true bits toward OFFSET. Skip a whole batch
-when all matches still belong to the offset, otherwise stop before the
-first match due to the caller. Recompute short-circuit and length charges
+For [streaming windows](streaming.md#4-architecture-the-cursor-a-rows-drives),
+read the bitmap in scan direction. Count only true bits toward OFFSET.
+When using the bitmap solely to skip rows, require a predicate that cannot
+raise an error. Skip a whole batch when all matches still belong to the
+offset. Otherwise stop before the first match due to the caller.
+Recompute short-circuit and length charges
 over just the skipped part of a split batch. Bound each advance by the
 next cancellation poll and remaining statement and session budgets.
-Leave the boundary row to the ordinary scan. DISTINCT, host read-ahead
-and predicates that can raise errors keep their existing walks.
+Leave the boundary row to the ordinary scan in this case. A typed
+projection can consume and charge that row itself as described above.
+DISTINCT and host read-ahead keep their existing walks.
 
 For a [blocking sort](spill.md#41-bounded-top-k-before-spill), consume
 the entire bound, including under LIMIT 0. Visit the true positions in

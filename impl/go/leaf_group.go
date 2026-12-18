@@ -117,7 +117,11 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 	var survivors [4]uint64
 	p.n, p.added = 0, 0
 	p.keyBytes, p.hashCharge = 0, 0
-	p.kept, p.charge = p.selectWords(l.regions, first, rows, &survivors)
+	var ok bool
+	p.kept, p.charge, ok = p.selectWords(l, first, rows, &survivors)
+	if !ok {
+		return false
+	}
 	if p.kept == 0 {
 		return true
 	}

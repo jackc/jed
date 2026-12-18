@@ -109,7 +109,10 @@ func TestLeafProjectLeadingKey(t *testing.T) {
 				t.Fatalf("leading key declined for %v %d", op, k)
 			}
 			var match, want [32]byte
-			count, charge := p.selectRows(l.regions, first, rows, &match)
+			count, charge, ok := p.selectRows(l, first, rows, &match)
+			if !ok {
+				t.Fatal("declined leading key predicate")
+			}
 			m := newMeter()
 			n := 0
 			for i := range rows {

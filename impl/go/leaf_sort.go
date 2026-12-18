@@ -126,7 +126,7 @@ func (s *sortInput) bitmapFold() leafFold {
 			}
 			done, err := s.batch(p, n, rank, i, rows)
 			i += done
-			if err != nil {
+			if err != nil || done == 0 {
 				return i - first, err
 			}
 		}
@@ -135,9 +135,12 @@ func (s *sortInput) bitmapFold() leafFold {
 }
 
 func (s *sortInput) batch(p *leafProjection, n *pnode, rank *paxRegion, first, rows int) (int, error) {
-	regions := n.packed.dirs.regions
+	l := n.packed.dirs
 	var match [4]uint64
-	kept, charge := p.selectWords(regions, first, rows, &match)
+	kept, charge, ok := p.selectWords(l, first, rows, &match)
+	if !ok {
+		return 0, nil
+	}
 	if kept != 0 && rank != nil && int64(s.heap.selection.Len()) == s.heap.k {
 		s.heap.narrowByFirstKey(rank, first, rows, &match)
 	}
@@ -157,7 +160,7 @@ func (s *sortInput) batch(p *leafProjection, n *pnode, rank *paxRegion, first, r
 				// follows it. Neither failure visits the batch suffix.
 				kept, charge = 0, 0
 				if filtered > 0 {
-					kept, charge = p.selectRows(regions, first, filtered, &[32]byte{})
+					kept, charge, _ = p.selectRows(l, first, filtered, &[32]byte{})
 				}
 				s.total += int64(kept)
 				s.chargeBatch(at+1, charge)

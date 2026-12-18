@@ -1,0 +1,404 @@
+package jed
+
+import (
+	"cmp"
+	"encoding/binary"
+	"math"
+	"math/bits"
+)
+
+// Bound to a single execution. A source shared by several roots is read
+// once per window. Limit speculative storage independently of tree depth.
+const maxTypedSlots = 64
+
+type typedExpressions struct {
+	batch  typedBatch
+	inputs []typedInput
+}
+
+type typedInput struct {
+	column int
+	expr   *typedExpr
+}
+
+type typedExpr struct {
+	slot        int
+	cost        int64 // per reached row, including both children
+	result      scalarType
+	op          binaryOp
+	left, right *typedExpr
+}
+
+func (p *typedExpressions) add(class layoutClass) *typedExpr {
+	n := len(p.batch.columns)
+	if n >= maxTypedSlots {
+		return nil
+	}
+	var c batchColumn
+	if !c.init(class) {
+		return nil
+	}
+	p.batch.columns = append(p.batch.columns, c)
+	return &typedExpr{slot: n}
+}
+
+func (p *typedExpressions) bind(e *rExpr, types []colType, env *evalEnv) *typedExpr {
+	if e.kreg != nil {
+		return nil
+	}
+	switch e.kind {
+	case reColumn:
+		t := &types[e.index]
+		if !leafFloatType(t) && !(t.Host == nil && t.Scalar.IsInteger() && leafIntegerLayout(t)) {
+			return nil
+		}
+		for _, in := range p.inputs {
+			if in.column == e.index {
+				return in.expr
+			}
+		}
+		layout, _ := t.Scalar.layout()
+		x := p.add(layout.class)
+		if x != nil {
+			p.inputs = append(p.inputs, typedInput{e.index, x})
+		}
+		return x
+	case reArith, reNeg:
+		if !e.result.IsInteger() && !e.result.IsFloat() {
+			return nil
+		}
+		layout, _ := e.result.layout()
+		x := p.add(layout.class)
+		if x == nil {
+			return nil
+		}
+		return p.arithmetic(x, e, types, env, layout.class)
+	case reConstInt, reConstFloat32, reConstFloat64, reParam, reCast:
+		var v Value
+		var cost int64
+		var ok bool
+		if e.kind == reCast {
+			v, cost, ok = floatOperandConstant(e, env)
+		} else {
+			v, cost, ok = constantOperand(e, env)
+		}
+		if !ok {
+			return nil
+		}
+		var class layoutClass
+		switch v.kind {
+		case ValInt:
+			class = layoutInt64
+		case ValFloat32:
+			class = layoutFloat32
+		case ValFloat64:
+			class = layoutFloat64
+		default:
+			return nil
+		}
+		x := p.add(class)
+		if x != nil {
+			x.cost = cost
+			c := &p.batch.columns[x.slot]
+			for i := range typedBatchRows {
+				c.put(i, v)
+			}
+		}
+		return x
+	}
+	return nil
+}
+
+// A projection owns a scratch slot for its root. An aggregate already
+// has a destination and needs scratch only for its children.
+func (p *typedExpressions) arithmetic(x *typedExpr, e *rExpr, types []colType, env *evalEnv, class layoutClass) *typedExpr {
+	x.op, x.result = e.op, e.result
+	if e.kind == reNeg {
+		x.left = p.bind(e.operand, types, env)
+		x.cost = operatorCost("neg")
+	} else {
+		x.left = p.bind(e.lhs, types, env)
+		if x.left == nil {
+			return nil
+		}
+		x.right = p.bind(e.rhs, types, env)
+		if x.right == nil || !p.compatible(x.right, class) {
+			return nil
+		}
+		x.cost = operatorCost(e.op.catalogName()) + x.right.cost
+	}
+	if x.left == nil || !p.compatible(x.left, class) {
+		return nil
+	}
+	x.cost += x.left.cost
+	return x
+}
+
+func (p *typedExpressions) compatible(x *typedExpr, result layoutClass) bool {
+	class := p.batch.columns[x.slot].class
+	if result == layoutFloat32 {
+		return class == layoutFloat32
+	}
+	return layoutClasses[class].integer == layoutClasses[result].integer
+}
+
+func (p *typedExpressions) accepts(l *paxLeaf) bool {
+	for _, in := range p.inputs {
+		r := &l.regions[in.column]
+		class := p.batch.columns[in.expr.slot].class
+		if r.width != layoutClasses[class].bodyWidth {
+			return false
+		}
+		if layoutClasses[class].integer {
+			if !r.elided && !r.canFoldInteger() {
+				return false
+			}
+		} else if r.body == nil || r.isFOR || r.elided {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *typedExpressions) load(l *paxLeaf, first, rows int) {
+	p.batch.rows = rows
+	for _, in := range p.inputs {
+		c := &p.batch.columns[in.expr.slot]
+		r := &l.regions[in.column]
+		for j := 0; j < rows; j += 64 {
+			if !r.elided {
+				binary.BigEndian.PutUint64(c.nulls[j/8:], leafBitmapWord(r.bitmap, first+j))
+			} else {
+				binary.BigEndian.PutUint64(c.nulls[j/8:], 0)
+			}
+		}
+		switch c.class {
+		case layoutInt16:
+			for i := range rows {
+				c.i16[i] = int16(l.fixedU64(r, first+i)) ^ math.MinInt16
+			}
+		case layoutInt32:
+			for i := range rows {
+				c.i32[i] = int32(l.fixedU64(r, first+i)) ^ math.MinInt32
+			}
+		case layoutInt64:
+			for i := range rows {
+				c.i64[i] = int64(l.fixedU64(r, first+i)) ^ math.MinInt64
+			}
+		case layoutFloat32:
+			for i := range rows {
+				c.f32[i] = math.Float32frombits(binary.BigEndian.Uint32(r.body[4*(first+i):]))
+			}
+		case layoutFloat64:
+			r.unpackFloats(first, c.f64[:rows])
+		}
+	}
+}
+
+func (c *batchColumn) integer(i int) int64 {
+	switch c.class {
+	case layoutInt16:
+		return int64(c.i16[i])
+	case layoutInt32:
+		return int64(c.i32[i])
+	default:
+		return c.i64[i]
+	}
+}
+
+func (c *batchColumn) number(i int) float64 {
+	if c.class == layoutFloat32 {
+		return float64(c.f32[i])
+	}
+	return c.f64[i]
+}
+
+func (c *batchColumn) value(i int) Value {
+	if c.nulls[i/8]&(0x80>>(i%8)) != 0 {
+		return NullValue()
+	}
+	switch c.class {
+	case layoutFloat32:
+		return Float32Value(c.f32[i])
+	case layoutFloat64:
+		return Float64Value(c.f64[i])
+	default:
+		return IntValue(c.integer(i))
+	}
+}
+
+// A failed probe never publishes a partial result. The ordinary evaluator
+// will establish which trap (if any) is visible in scan order.
+func (x *typedExpr) eval(b *typedBatch, active *[4]uint64) *batchColumn {
+	out := &b.columns[x.slot]
+	if x.left == nil {
+		return out
+	}
+	return x.evalInto(b, active, out)
+}
+
+func (x *typedExpr) evalInto(b *typedBatch, active *[4]uint64, out *batchColumn) *batchColumn {
+	a := x.left.eval(b, active)
+	if a == nil {
+		return nil
+	}
+	var rhs *batchColumn
+	if x.right != nil {
+		rhs = x.right.eval(b, active)
+		if rhs == nil {
+			return nil
+		}
+	}
+	for j, word := range active {
+		if word == 0 {
+			continue
+		}
+		missing := binary.BigEndian.Uint64(a.nulls[8*j:])
+		if rhs != nil {
+			missing |= binary.BigEndian.Uint64(rhs.nulls[8*j:])
+		}
+		binary.BigEndian.PutUint64(out.nulls[8*j:], missing)
+		for live := word &^ missing; live != 0; live &= live - 1 {
+			i := 64*j + 63 - bits.TrailingZeros64(live)
+			switch out.class {
+			case layoutFloat32:
+				v := -a.f32[i]
+				if rhs != nil {
+					var err error
+					v, err = float32Op(x.op, a.f32[i], rhs.f32[i])
+					if err != nil {
+						return nil
+					}
+				}
+				out.f32[i] = v
+			case layoutFloat64:
+				v := -a.number(i)
+				if rhs != nil {
+					var err error
+					v, err = float64Op(x.op, a.number(i), rhs.number(i))
+					if err != nil {
+						return nil
+					}
+				}
+				out.f64[i] = v
+			default:
+				v := a.integer(i)
+				if rhs != nil {
+					var err error
+					v, err = checkedInteger(x.op, v, rhs.integer(i), x.result)
+					if err != nil {
+						return nil
+					}
+				} else {
+					if v == math.MinInt64 || !x.result.InRange(-v) {
+						return nil
+					}
+					v = -v
+				}
+				switch out.class {
+				case layoutInt16:
+					out.i16[i] = int16(v)
+				case layoutInt32:
+					out.i32[i] = int32(v)
+				case layoutInt64:
+					out.i64[i] = v
+				}
+			}
+		}
+	}
+	return out
+}
+
+type typedComparison struct {
+	left, right *typedExpr
+	op          binaryOp
+}
+
+func (x *typedComparison) eval(b *predicateBatch, active *[4]uint64, negated bool) leafTruth {
+	var result leafTruth
+	a := x.left.eval(b.native, active)
+	var rhs *batchColumn
+	if x.right != nil {
+		rhs = x.right.eval(b.native, active)
+	}
+	if a == nil || x.right != nil && rhs == nil {
+		b.failed = true
+		return result
+	}
+	for j, word := range active {
+		if word == 0 {
+			continue
+		}
+		missing := binary.BigEndian.Uint64(a.nulls[8*j:])
+		if rhs == nil {
+			result.yes[j], result.no[j] = word&missing, word&^missing
+			if negated {
+				result.yes[j], result.no[j] = result.no[j], result.yes[j]
+			}
+			continue
+		}
+		present := word &^ (missing | binary.BigEndian.Uint64(rhs.nulls[8*j:]))
+		for live := present; live != 0; live &= live - 1 {
+			i := 64*j + 63 - bits.TrailingZeros64(live)
+			var order int
+			if layoutClasses[a.class].integer {
+				order = cmp.Compare(a.integer(i), rhs.integer(i))
+			} else {
+				order = floatTotalCmp(a.number(i), rhs.number(i))
+			}
+			if typedMatch(x.op, order) {
+				result.yes[j] |= live & -live
+			}
+		}
+		result.no[j] = present &^ result.yes[j]
+	}
+	return result
+}
+
+func typedMatch(op binaryOp, order int) bool {
+	switch op {
+	case opEq:
+		return order == 0
+	case opNe:
+		return order != 0
+	case opLt:
+		return order < 0
+	case opLe:
+		return order <= 0
+	case opGt:
+		return order > 0
+	default:
+		return order >= 0
+	}
+}
+
+func (p *leafPredicate) bindComputed(program *typedExpressions, e *rExpr, types []colType, env *evalEnv) bool {
+	if e.kreg != nil {
+		return false
+	}
+	x := &typedComparison{op: e.op}
+	switch e.kind {
+	case reIsNull:
+		x.left = program.bind(e.operand, types, env)
+		p.charge, p.negated = costs.OperatorEval, e.negated
+	case reCompare:
+		x.left = program.bind(e.lhs, types, env)
+		x.right = program.bind(e.rhs, types, env)
+		if x.left == nil || x.right == nil {
+			return false
+		}
+		cols := program.batch.columns
+		if layoutClasses[cols[x.left.slot].class].integer != layoutClasses[cols[x.right.slot].class].integer {
+			return false
+		}
+		p.charge = operatorCost(e.op.catalogName()) + x.right.cost
+	default:
+		return false
+	}
+	if x.left == nil {
+		return false
+	}
+	p.charge += x.left.cost
+	p.computed = x
+	return true
+}

@@ -84,6 +84,9 @@ func (p *leafBytes) eval(b *predicateBatch, active *[4]uint64) leafTruth {
 			word &^= bit
 			v := p.at(r, b.first+64*j+k)
 			b.charge += v.extra
+			if b.perRow != nil {
+				b.perRow[64*j+k] += v.extra
+			}
 			if v.yes {
 				result.yes[j] |= bit
 			} else if v.no {

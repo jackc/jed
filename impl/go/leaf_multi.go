@@ -44,7 +44,7 @@ func (f *leafPlan) multi(accs []*acc) *multiFold {
 		col.extrema = col.extrema || a.plan == planMin || a.plan == planMax
 	}
 	// A producer would commit its totals before operand preflight.
-	if p.operands != nil {
+	if p.operands != nil || p.native != nil {
 		return p
 	}
 	producer := p.predicate
@@ -115,7 +115,11 @@ func (p *multiFold) fold(l *paxLeaf, first, end int, m *costMeter) (int, int, er
 			return 0, 0, err
 		}
 	default:
-		kept, charge = p.selectRows(regions, first, end-first, &match)
+		var ok bool
+		kept, charge, ok = p.selectRows(l, first, end-first, &match)
+		if !ok {
+			return 0, 0, nil
+		}
 		if col != nil {
 			// COUNT(predicate) equals COUNT(*) after a comparison.
 			addCountsAndSum(col.accs, kept, kept, 0)

@@ -13,6 +13,7 @@ type leafFilter struct {
 	predicate int // integer comparison column, -1 otherwise
 	selection rangeFold32
 	logic     *leafPredicate
+	native    *typedExpressions
 }
 
 func compileLeafFilter(plan *selectPlan, types []colType, env *evalEnv) (leafFilter, bool) {
@@ -20,11 +21,15 @@ func compileLeafFilter(plan *selectPlan, types []colType, env *evalEnv) (leafFil
 	if plan.filter == nil {
 		return p, true
 	}
-	test := compileLeafPredicate(plan.filter, types, plan.relMasks[0], env, true, &p.selection.charge)
+	var program typedExpressions
+	test := program.predicate(plan.filter, types, plan.relMasks[0], env, true, &p.selection.charge)
 	if test == nil {
 		return leafFilter{}, false
 	}
-	if test.kind == reCompare && test.bytes == nil && !test.floating && types[test.column].keyAt == 0 && !types[test.column].Scalar.isClass(layoutInt64) {
+	if len(program.batch.columns) != 0 {
+		p.native = &program
+		p.logic, p.selection.filtered = test, true
+	} else if test.kind == reCompare && test.bytes == nil && !test.floating && types[test.column].keyAt == 0 && !types[test.column].Scalar.isClass(layoutInt64) {
 		p.predicate, p.selection = test.column, test.test.narrow()
 	} else {
 		p.logic, p.selection.filtered = test, true
@@ -33,6 +38,9 @@ func compileLeafFilter(plan *selectPlan, types []colType, env *evalEnv) (leafFil
 }
 
 func (p *leafFilter) bindFilter(l *paxLeaf) bool {
+	if p.native != nil && !p.native.accepts(l) {
+		return false
+	}
 	if p.logic != nil {
 		return p.logic.bind(l)
 	}
@@ -57,12 +65,13 @@ type leafPredicate struct {
 	test             wordTest
 	keyFirst, keyEnd int // interval on an elided leading key, rebound per leaf
 	bytes            *leafBytes
+	computed         *typedComparison
 	charge           int64
 }
 
-// Only bind total, side-effect-free predicates. The sum of all node costs
-// bounds a row before execution, including every possible right operand.
-func compileLeafPredicate(e *rExpr, types []colType, mask []bool, env *evalEnv, filter bool, bound *int64) *leafPredicate {
+// The sum of all node charges bounds a row before execution, including
+// every possible right operand. Only reached branches incur actual costs.
+func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []bool, env *evalEnv, filter bool, bound *int64) *leafPredicate {
 	p := &leafPredicate{kind: e.kind}
 	switch e.kind {
 	case reAnd, reOr:
@@ -72,17 +81,17 @@ func compileLeafPredicate(e *rExpr, types []colType, mask []bool, env *evalEnv, 
 		} else {
 			p.charge = operatorCost("or")
 		}
-		p.left = compileLeafPredicate(e.lhs, types, mask, env, p.filterAnd, bound)
+		p.left = program.predicate(e.lhs, types, mask, env, p.filterAnd, bound)
 		if p.left == nil {
 			return nil
 		}
-		p.right = compileLeafPredicate(e.rhs, types, mask, env, p.filterAnd, bound)
+		p.right = program.predicate(e.rhs, types, mask, env, p.filterAnd, bound)
 		if p.right == nil {
 			return nil
 		}
 	case reNot:
 		p.charge = operatorCost("not")
-		p.left = compileLeafPredicate(e.operand, types, mask, env, false, bound)
+		p.left = program.predicate(e.operand, types, mask, env, false, bound)
 		if p.left == nil {
 			return nil
 		}
@@ -99,7 +108,10 @@ func compileLeafPredicate(e *rExpr, types []colType, mask []bool, env *evalEnv, 
 		}
 		a := compileSpanAtom(e, types, mask, env)
 		if a == nil {
-			return nil
+			if !p.bindComputed(program, e, types, env) {
+				return nil
+			}
+			break
 		}
 		p.column, p.negated, p.charge = a.col, a.negated, costs.OperatorEval
 		t := &types[a.col]
@@ -130,6 +142,9 @@ func (p *leafPredicate) coversBytes(c int) bool {
 }
 
 func (p *leafPredicate) bind(l *paxLeaf) bool {
+	if p.computed != nil {
+		return true // inputs validated together by typedExpressions.accepts
+	}
 	if p.left != nil {
 		return p.left.bind(l) && (p.right == nil || p.right.bind(l))
 	}
@@ -173,6 +188,9 @@ type predicateBatch struct {
 	regions     []paxRegion
 	first, rows int
 	charge      int64
+	native      *typedBatch
+	failed      bool
+	perRow      *[typedBatchRows]int64 // exact prefix cost for lazy pulls
 }
 
 func selectedCount(words *[4]uint64) int {
@@ -181,13 +199,13 @@ func selectedCount(words *[4]uint64) int {
 }
 
 // Word consumers need an explicit set of positions even without a WHERE.
-func (p *leafFilter) selectWords(regions []paxRegion, first, rows int, words *[4]uint64) (int, int64) {
+func (p *leafFilter) selectWords(l *paxLeaf, first, rows int, words *[4]uint64) (int, int64, bool) {
 	var selected [32]byte
-	kept, charge := p.selectRows(regions, first, rows, &selected)
+	kept, charge, ok := p.selectRows(l, first, rows, &selected)
 	if kept != 0 {
 		selectionWords(words, &selected, rows, p.selection.filtered)
 	}
-	return kept, charge
+	return kept, charge, ok
 }
 
 func selectionWords(words *[4]uint64, selected *[32]byte, rows int, filtered bool) {
@@ -202,32 +220,47 @@ func selectionWords(words *[4]uint64, selected *[32]byte, rows int, filtered boo
 
 // Return the cost separately so grouping can still decline the batch.
 // The caller supplies a zeroed bitmap.
-func (p *leafFilter) selectRows(regions []paxRegion, first, rows int, match *[32]byte) (int, int64) {
+func (p *leafFilter) selectRows(l *paxLeaf, first, rows int, match *[32]byte) (int, int64, bool) {
 	if p.logic == nil {
 		if !p.selection.filtered {
-			return rows, 0
+			return rows, 0, true
 		}
-		c := crossLeaf32{filter: &regions[p.predicate]}
+		c := crossLeaf32{filter: &l.regions[p.predicate]}
 		kept, _ := c.selectRows(first, rows, p.selection, nil, match)
-		return kept, int64(rows) * p.selection.charge
+		return kept, int64(rows) * p.selection.charge, true
 	}
-	b := predicateBatch{regions: regions, first: first, rows: rows}
+	b := predicateBatch{regions: l.regions, first: first, rows: rows}
+	if p.native != nil {
+		p.native.load(l, first, rows)
+		b.native = &p.native.batch
+	}
 	var active [4]uint64
-	for i := 0; i < rows; i += 64 {
-		active[i/64] = uint64(math.MaxUint64) << (64 - min(64, rows-i))
-	}
+	selectionWords(&active, nil, rows, false)
 	result := p.logic.eval(&b, &active, rows)
+	if b.failed {
+		return 0, 0, false
+	}
 	count := selectedCount(&result.yes)
 	if count != 0 {
 		for i, word := range result.yes {
 			binary.BigEndian.PutUint64(match[8*i:], word)
 		}
 	}
-	return count, b.charge
+	return count, b.charge, true
 }
 
 func (p *leafPredicate) eval(b *predicateBatch, active *[4]uint64, count int) leafTruth {
 	b.charge += int64(count) * p.charge
+	if b.perRow != nil {
+		for j, word := range active {
+			for ; word != 0; word &= word - 1 {
+				b.perRow[64*j+63-bits.TrailingZeros64(word)] += p.charge
+			}
+		}
+	}
+	if p.computed != nil {
+		return p.computed.eval(b, active, p.negated)
+	}
 	switch p.kind {
 	case reAnd, reOr:
 		left := p.left.eval(b, active, count)

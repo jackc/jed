@@ -18,7 +18,9 @@ func compileLeafStream(plan *selectPlan, store *tableStore, env *evalEnv) *leafS
 		return nil
 	}
 	p := compileLeafProjection(plan, store.colTypes, spillUnitCols(store.colTypes, plan.relMasks[0]), env)
-	if p == nil {
+	// This skip-only cursor admits total tests. Arithmetic predicates
+	// need the typed cursor, which can replay a failed window.
+	if p == nil || p.native != nil {
 		return nil
 	}
 	return &leafStream{leafProjection: p}
@@ -46,7 +48,7 @@ func (s *leafStream) skip(cur *rangeCursor, passed *int64, offset int64, m *cost
 		if !s.bound {
 			return nil
 		}
-		regions := s.node.packed.dirs.regions
+		l := s.node.packed.dirs
 		left := max(0, offset-*passed)
 		var charge int64
 		var kept int
@@ -58,7 +60,7 @@ func (s *leafStream) skip(cur *rangeCursor, passed *int64, offset int64, m *cost
 			}
 			s.end = s.first + n
 			s.match = [32]byte{}
-			kept, charge = s.selectRows(regions, s.first, n, &s.match)
+			kept, charge, _ = s.selectRows(l, s.first, n, &s.match)
 		} else if cur.reverse {
 			n = min(n, fr.hi-s.first)
 		} else {
@@ -81,7 +83,7 @@ func (s *leafStream) skip(cur *rangeCursor, passed *int64, offset int64, m *cost
 				if cur.reverse {
 					start = fr.hi - take
 				}
-				_, charge = s.selectRows(regions, start, take, &[32]byte{})
+				_, charge, _ = s.selectRows(l, start, take, &[32]byte{})
 			}
 		}
 		m.chargeStepsBeforeCheckpoint(take, int64(take)*costs.StorageRowRead+charge)

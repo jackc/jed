@@ -81,9 +81,12 @@ func (p *leafProjection) gatherBatch(n *pnode, first, end int, g *projectionLane
 	if !p.selection.canFold(rows, nil, m) {
 		return 0, nil
 	}
-	regions := n.packed.dirs.regions
+	l := n.packed.dirs
 	var match [32]byte
-	kept, charge := p.selectRows(regions, first, rows, &match)
+	kept, charge, ok := p.selectRows(l, first, rows, &match)
+	if !ok {
+		return 0, nil
+	}
 	for j := 0; kept > 0; j += 64 {
 		word := binary.BigEndian.Uint64(match[j/8:])
 		for word != 0 {
@@ -94,7 +97,7 @@ func (p *leafProjection) gatherBatch(n *pnode, first, end int, g *projectionLane
 				// The ordinary walk stops at the failing value. Recompute
 				// only that prefix's filter cost without reading outputs again.
 				done := i - first + 1
-				_, cost := p.selectRows(regions, first, done, &[32]byte{})
+				_, cost, _ := p.selectRows(l, first, done, &[32]byte{})
 				m.Charge(cost)
 				return done, err
 			}

@@ -16,7 +16,14 @@ type operandBatch struct {
 	sources      []*operandInput32
 	floatPairs   []floatOperandPair
 	floatSources []*floatOperandInput
-	charge       int64 // pair operations per selected row
+	formulas     *typedExpressions
+	roots        []typedOperand
+	charge       int64 // fixed expression charges per selected row
+}
+
+type typedOperand struct {
+	expr *typedExpr
+	out  *batchColumn
 }
 
 func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandBatch, []aggSpec, []colType) {
@@ -83,6 +90,20 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 				continue
 			}
 		}
+		if ty == e.result && (e.kind == reArith || e.kind == reNeg) && e.kreg == nil {
+			if b.formulas == nil {
+				b.formulas = &typedExpressions{}
+			}
+			// Commit the slot bindings only for a completely native tree.
+			probe := *b.formulas
+			out := &b.batch.columns[j]
+			if root := probe.arithmetic(&typedExpr{}, e, types, env, out.class); root != nil {
+				*b.formulas = probe
+				b.roots = append(b.roots, typedOperand{root, out})
+				b.charge += copies[j] * root.cost
+				continue
+			}
+		}
 		// Remaining trees must pass bindLeafExpressions' speculative allowlist.
 		collectTouched(e, 0, reads)
 		general = append(general, e)
@@ -124,7 +145,7 @@ func (b *operandBatch) bind(l *paxLeaf) bool {
 			return false
 		}
 	}
-	return b.leafExpressions.bind(l)
+	return (len(b.roots) == 0 || b.formulas.accepts(l)) && b.leafExpressions.bind(l)
 }
 
 func (b *operandBatch) prepare(l *paxLeaf, first, end int, selected [4]uint64, kept int, m *costMeter) (int64, bool) {
@@ -148,6 +169,14 @@ func (b *operandBatch) prepare(l *paxLeaf, first, end int, selected [4]uint64, k
 	for j := range b.floatPairs {
 		if !b.floatPairs[j].compute(batch.rows, batch.selected) {
 			return 0, false
+		}
+	}
+	if len(b.roots) > 0 {
+		b.formulas.load(l, first, batch.rows)
+		for _, root := range b.roots {
+			if root.expr.evalInto(&b.formulas.batch, &batch.selected, root.out) == nil {
+				return 0, false
+			}
 		}
 	}
 	if len(b.slots) == 0 {

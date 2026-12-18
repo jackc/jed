@@ -3081,6 +3081,108 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_typed_project"
+description = "Nested arithmetic over all rows"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT (p+q)*(q-2) FROM t"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 100000
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_typed_filter"
+description = "Arithmetic selection with bare output"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT p, q FROM t WHERE (p+q)*(q-2)>90000"
+warmup = 3
+iterations = 11
+seed = 4722
+expect_rows_per_iter = 582
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_typed_window"
+description = "Reverse projection after a large offset"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, (p+q)*(q-2), p/q FROM t WHERE q<>0 AND p*q>0 ORDER BY id DESC LIMIT 50 OFFSET 20000"
+warmup = 3
+iterations = 11
+seed = 4723
+expect_rows_per_iter = 50
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_typed_float"
+description = "Mixed floating widths with a computed comparison"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, p+q FROM t WHERE y<>0 AND (x*x+y)/y>0 AND x*y>85000"
+warmup = 3
+iterations = 11
+seed = 4724
+expect_rows_per_iter = 356
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_typed_aggregate"
+description = "Nested arithmetic with a computed filter"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum((p+q)*(q-2)),min(p/q),max(x*x+y)::text FROM t WHERE q<>0 AND p*q>0"
+warmup = 3
+iterations = 11
+seed = 4725
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_typed_sort"
+description = "Arithmetic selection before a top-k sort"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, p FROM t WHERE (p+q)*(q-2)>90000 ORDER BY p,id LIMIT 25"
+warmup = 3
+iterations = 11
+seed = 4726
+expect_rows_per_iter = 25
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_foperand_real"
 description = "Ordered real product sum"
 dataset = "scratch"

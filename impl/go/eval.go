@@ -5138,34 +5138,43 @@ func evalTimeArith(op binaryOp, a, b Value) (Value, error) {
 // divisor and 22003 if the op overflows i64 OR the in-range result falls outside the
 // declared result type (the i16+i16 → i16 boundary — spec/design/functions.md §7).
 func evalArith(op binaryOp, x, y int64, result scalarType) (Value, error) {
+	v, err := checkedInteger(op, x, y, result)
+	if err != nil {
+		return Value{}, err
+	}
+	return IntValue(v), nil
+}
+
+// Shared by the row evaluator and native batch arithmetic.
+func checkedInteger(op binaryOp, x, y int64, result scalarType) (int64, error) {
 	var v int64
 	switch op {
 	case opAdd:
 		v = x + y
 		if (y > 0 && v < x) || (y < 0 && v > x) {
-			return Value{}, overflowErr(result)
+			return 0, overflowErr(result)
 		}
 	case opSub:
 		v = x - y
 		if (y < 0 && v < x) || (y > 0 && v > x) {
-			return Value{}, overflowErr(result)
+			return 0, overflowErr(result)
 		}
 	case opMul:
 		v = x * y
 		if x != 0 && (v/x != y || (x == -1 && y == math.MinInt64)) {
-			return Value{}, overflowErr(result)
+			return 0, overflowErr(result)
 		}
 	case opDiv:
 		if y == 0 {
-			return Value{}, newError(DivisionByZero, "division by zero")
+			return 0, newError(DivisionByZero, "division by zero")
 		}
 		if x == math.MinInt64 && y == -1 {
-			return Value{}, overflowErr(result)
+			return 0, overflowErr(result)
 		}
 		v = x / y
 	default: // OpMod
 		if y == 0 {
-			return Value{}, newError(DivisionByZero, "division by zero")
+			return 0, newError(DivisionByZero, "division by zero")
 		}
 		// `x % -1` is mathematically 0 for every x; Go computes it as 0 natively (no
 		// overflow). Unlike division, modulo by -1 has no out-of-range result, so it does
@@ -5173,9 +5182,9 @@ func evalArith(op binaryOp, x, y int64, result scalarType) (Value, error) {
 		v = x % y
 	}
 	if !result.InRange(v) {
-		return Value{}, overflowErr(result)
+		return 0, overflowErr(result)
 	}
-	return IntValue(v), nil
+	return v, nil
 }
 
 // scalarToText renders one non-null scalar as text — the any-scalar → text cast (spec/types/casts.toml,
