@@ -172,7 +172,7 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 
 // vectorizedSpecEligible reports whether one aggregate is a specialized numeric kernel: a plain
 // (non-DISTINCT, non-FILTER, non-ordered-set, non-hypothetical) COUNT(*) / COUNT(col) / SUM / AVG /
-// MIN(col) / MAX(col) whose operand (where it has one) is a bare column reference. The decimal folds
+// MIN(col) / MAX(col) over a bare column or a discard-safe expression. The decimal folds
 // — SUM(i64|decimal) → planSumDecimal and AVG over an integer or decimal → planAvg — charge a
 // running-sum-dependent decimal_work, but inside the shared acc.fold, and each accumulator meets its
 // group's survivors in scan order on either path, so every fold charges the same amount; MIN/MAX
@@ -659,9 +659,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				break
 			}
 		}
-		var expr *expressionKeys
+		var expr *leafExpressions
 		if packed && len(plan.groupExprs) > 0 {
-			expr = bindExpressionKeys(plan.groupExprs, keyCols, store.colTypes, env)
+			expr = bindLeafExpressions(plan.groupExprs, keyCols, store.colTypes, env)
 			packed = expr != nil
 		}
 		if packed {
@@ -672,7 +672,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				ok = false
 			}
 			if ok && grouped {
-				groupedFold = &groupFold{decimalSums: fold.decimalSums, leafFilter: fold.leafFilter, key: keyIdx, types: store.colTypes, specs: plan.aggSpecs}
+				groupedFold = &groupFold{decimalSums: fold.decimalSums, leafFilter: fold.leafFilter, key: keyIdx, types: fold.types, specs: fold.specs, operands: fold.operands}
 				if len(keys) > 1 || expr != nil {
 					groupedFold.tuple = newTupleGroups(gset.keyCols, store.colTypes)
 					groupedFold.tuple.expr = expr
@@ -758,7 +758,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					return last - first, nil
 				}
 			} else if ok && fold.selection.mode == leafMulti {
-				multi := newMultiFold(plan.aggSpecs, accs, store.colTypes, fold.leafFilter)
+				multi := fold.multi(accs)
 				leaf = func(n *pnode, first, last int) (int, error) {
 					if n.packed == nil || !multi.eligible(n.packed.dirs) {
 						return 0, nil
@@ -770,7 +770,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							}
 						}
 						end := min(last, i+256-(visited&255))
-						rows, kept, err := multi.fold(n.packed.dirs.regions, i, end, meter)
+						rows, kept, err := multi.fold(n.packed.dirs, i, end, meter)
 						if err != nil || rows == 0 {
 							return i - first, err
 						}

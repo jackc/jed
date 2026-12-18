@@ -2419,7 +2419,10 @@ where the row path filters every row before it folds any; so when both an operan
 filter would raise, the row path reports the filter's error and the lane would report the
 operand's. Running it as an attempt makes that unobservable: any error discards the run and the row
 path reports its own. With no ceiling the acceptance guard always passes, so a statement that
-completes still runs once.
+completes still runs once. This ordering can differ from PostgreSQL.
+In [the operand corpus](../conformance/suites/query/operand_packed.test),
+a late filter division by zero takes precedence over an earlier aggregate
+operand overflow. PostgreSQL reports the overflow first.
 
 **Expression keys always require an attempt.** Each grouping expression
 in a tuple must have an eligible result layout and be safe to discard

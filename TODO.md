@@ -468,7 +468,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     reached dictionary code per leaf. Grouping tuples can mix stored
     columns and discard-safe expressions of these layouts. Packed
     expressions evaluate on WHERE survivors and share one group
-    ordinal per row across the reductions (§7.6). Go 1.28
+    ordinal per row across the reductions. Numeric aggregate operands
+    can share a computed batch across grouped and whole-table
+    COUNT, SUM, MIN, MAX and floating-point AVG (§7.6). Go 1.28
     handles hardware selection and emulation.
 
 ---

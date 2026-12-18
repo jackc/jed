@@ -28,6 +28,9 @@ type rangeFold32 struct {
 }
 
 type leafPlan struct {
+	specs       []aggSpec
+	types       []colType
+	operands    *operandBatch
 	decimalSums int
 	column      int // -1 for folds that consume the selection independently
 	leafFilter
@@ -40,15 +43,26 @@ func compileRangeFold(plan *selectPlan, types []colType, unitCols []int, env *ev
 	return compileGroupRangeFold(plan, types, unitCols, env, nil)
 }
 
-func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, env *evalEnv, expr *expressionKeys) (leafPlan, bool) {
+func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, env *evalEnv, expr *leafExpressions) (leafPlan, bool) {
 	filter, ok := compileLeafFilter(plan, types, env)
 	if !ok {
 		return leafPlan{}, false
 	}
-	// Text keys validate their own spans before the first batch.
+	specs := plan.aggSpecs
+	var operands *operandBatch
+	if hasExpressionOperand(plan) {
+		operands, specs, types = bindLeafOperands(specs, types, env)
+		if operands == nil {
+			return leafPlan{}, false
+		}
+		filter.selection.mode = leafMulti
+	}
+	// Text keys and expression inputs validate their own spans before the first batch.
 	isTextKey := func(c int) bool { return slices.Contains(plan.groupKeys, c) && leafTextKey(&types[c]) }
 	for _, c := range unitCols {
-		if !filter.coversBytes(c) && !isTextKey(c) && (expr == nil || !slices.Contains(expr.cols, c)) {
+		if !filter.coversBytes(c) && !isTextKey(c) &&
+			(expr == nil || !slices.Contains(expr.cols, c)) &&
+			(operands == nil || !slices.Contains(operands.cols, c)) {
 			return leafPlan{}, false
 		}
 	}
@@ -59,8 +73,8 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 	}
 	var count, extrema bool
 	decimalSums := 0
-	for i := range plan.aggSpecs {
-		s := &plan.aggSpecs[i]
+	for i := range specs {
+		s := &specs[i]
 		switch s.plan {
 		case planCountStar:
 			count = true
@@ -107,7 +121,7 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 	// operand, even when the comparison and aggregate use the same column.
 	if f.mode == leafMulti || len(plan.groupKeys) != 0 {
 		f.mode = leafMulti
-		return leafPlan{decimalSums: decimalSums, column: -1, leafFilter: filter}, true
+		return leafPlan{specs: specs, types: types, operands: operands, decimalSums: decimalSums, column: -1, leafFilter: filter}, true
 	}
 	if extrema {
 		f.mode = leafExtrema

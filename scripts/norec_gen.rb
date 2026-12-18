@@ -242,6 +242,7 @@
 #   leaf_small — int16 key and value columns use the same relations as int64.
 #   leaf_float — stored floats vs computed values in comparisons, groups and top-k.
 #   leaf_float_group — bare float grouping keys vs keys computed by adding zero.
+#   leaf_operand — shared arithmetic operands vs an ordinary aggregate filter.
 #   leaf_expr_group — computed keys vs the same keys with a no-op aggregate filter.
 #   leaf_multi_group — mixed key tuples vs equivalent expressions.
 #   leaf_text_group — stored text keys vs keys computed by appending empty text.
@@ -453,6 +454,7 @@ DISK_SCENARIOS = {
   "leaf_dense_group" => [{}],
   "leaf_hash_group" => [{}],
   "leaf_text" => [{}],
+  "leaf_operand" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_expr_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_multi_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
   "leaf_text_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
@@ -7115,6 +7117,46 @@ def gen_leaf_stream(seed)
   out.join("\n") + "\n"
 end
 
+# The unfiltered aggregate shares products across reductions. A no-op
+# aggregate FILTER forces the same query through ordinary row evaluation.
+def gen_leaf_operand(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.aggregates query.aggregate_filter query.group_by query.group_by_expr query.order_by
+           query.order_by_expr query.logical_connectives query.comparison_order expr.arithmetic
+           types.i32 null.three_valued]
+  out = header(seed, req, "shared arithmetic operands versus ordinary evaluation")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, p i32, q i32)")
+  rows = Array.new(1053) do |i|
+    p = rng.rand(11).zero? ? nil : rng.rand(-500..500)
+    q = rng.rand(7).zero? ? nil : rng.rand(-20..20)
+    [i, rng.rand(117), p, q]
+  end
+  rows.each_slice(200) do |chunk|
+    tuples = chunk.map { |row| "(#{row.map { |v| v || 'NULL' }.join(', ')})" }
+    stmt(out, "INSERT INTO t VALUES #{tuples.join(', ')}")
+  end
+  kept = rows.select { |_, _, p, q| (p && p > 0) || (q && q < 0) }
+  [nil, seed.even? ? 4 : 53].each do |mod|
+    groups = kept.group_by { |_, k, _, _| k % mod if mod }
+    expected = groups.sort_by(&:first).flat_map do |k, group|
+      pairs = group.filter_map { |_, _, p, q| [p, q] if p && q }
+      products = pairs.map { |p, q| p * q }
+      vs = [group.size, products.size, products.empty? ? nil : products.sum, *products.minmax,
+            pairs.map { |p, q| p + q }.max, pairs.map { |p, q| p - q }.min]
+      vs.unshift(k) if mod
+      vs.map { |v| v.nil? ? "NULL" : v.to_s }
+    end
+    ["", " FILTER (WHERE TRUE)"].each do |filter|
+      sql = "SELECT #{mod ? "k % #{mod}, " : ""}count(*)#{filter}, count(p*q), sum(p*q), " \
+            "min(p*q), max(p*q), max(p+q), min(p-q) FROM t WHERE p>0 OR q<0"
+      sql += " GROUP BY k % #{mod} ORDER BY k % #{mod}" if mod
+      q(out, mod ? "IIIIIIII" : "IIIIIII", sql, expected)
+    end
+  end
+  out.join("\n") + "\n"
+end
+
 # FILTER keeps the ordinary aggregate path even when every key is eligible.
 # Exact half steps keep the floating results independent of summation details.
 def gen_leaf_expr_group(seed)
@@ -8987,6 +9029,7 @@ SCENARIOS = {
   "leaf_dense_group" => method(:gen_leaf_dense_group),
   "leaf_hash_group" => method(:gen_leaf_hash_group),
   "leaf_text" => method(:gen_leaf_text),
+  "leaf_operand" => method(:gen_leaf_operand),
   "leaf_expr_group" => method(:gen_leaf_expr_group),
   "leaf_multi_group" => method(:gen_leaf_multi_group),
   "leaf_text_group" => method(:gen_leaf_text_group),

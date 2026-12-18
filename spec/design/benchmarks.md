@@ -39,8 +39,8 @@ and `counts`. The `full_scan_logic_` queries use them for `nullable`,
 `nested` and `empty`. All `full_scan_group_`, `full_scan_text_`,
 `full_scan_prefix_`, `full_scan_project_`, `full_scan_stream_`,
 `full_scan_sort_`, `full_scan_small_`, `full_scan_wide_`, `full_scan_float_`,
-`full_scan_fgroup_`, `full_scan_tgroup_`, `full_scan_mgroup_` and `full_scan_egroup_` queries
-use 100,000-row scratch tables.
+`full_scan_fgroup_`, `full_scan_tgroup_`, `full_scan_mgroup_`, `full_scan_egroup_` and
+`full_scan_operand_` queries use 100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -923,6 +923,48 @@ gave these medians in microseconds.
 | `full_scan_project_text` | 201 | 761.9 | 764.7 | 763.4 |
 | `full_scan_sort_unbounded` | 11 | 40,459 | 40,523 | 40,548 |
 | `full_scan_text_all` | 501 | 267.4 | 268.1 | 267.4 |
+
+**Go computed aggregate operands (2026-12-18).** Compare `fb4daede4`,
+which evaluated operands per record, with 256-row batches that feed
+the existing packed reductions. Each `full_scan_operand_` query scans
+100,000 rows. The integer product uses nullable prices from −5,000 to
+5,000 and quantities from −20 to 20. All these products fit in int32.
+Larger factors can need wider overflow checks. Times are median
+microseconds per query over five alternating pairs, excluding setup,
+on Go 1.28rc1, Linux amd64, Core Ultra 9 285K, CPU 0, `CGO_ENABLED=0`.
+All twelve checksums matched in every pair.
+
+| Query | Workload | Before | After | Speedup | Hardware vs emulated |
+|---|---|---:|---:|---:|---:|
+| `product` | SUM of price times quantity | 3,548 | 114 | 31.01× | 47.09× |
+| `fused` | COUNT, SUM, MIN and MAX of the same product | 8,864 | 137 | 64.71× | 49.91× |
+| `filtered` | Shared product, addition, subtraction and a stored measure after WHERE | 13,672 | 394 | 34.74× | 40.94× |
+| `case` | SUM of integer division guarded by CASE | 5,458 | 4,181 | 1.31× | 1.88× |
+| `float` | Four reductions on a double precision product | 9,405 | 2,836 | 3.32× | 2.68× |
+| `groups` | Four integer groups with four product reductions | 11,829 | 462 | 25.63× | 34.50× |
+| `dense` | 257 integer groups after filtering | 7,891 | 424 | 18.60× | 12.62× |
+| `mixed` | Computed key, four product reductions and a stored SUM | 13,761 | 3,219 | 4.27× | 2.80× |
+
+The speedup includes sharing values and eliminating per-record work.
+The last column compares the same binary with hardware SIMD and Go's
+software emulation in `mise run bench:go-leaves`. All 162 checksums
+matched. The CASE and floating-point expressions still use scalar
+evaluation with batched input or reduction kernels.
+
+The four controls `full_scan_egroup_bucket`, `full_scan_fgroup_real_four`,
+`full_scan_mgroup_pair` and `full_scan_tgroup_four` moved −3.3%, −1.2%,
++3.5% and −0.7%. We repeated the multi-column control and the four scans
+that took over 5% longer with hardware than emulation in the short
+comparison. Seven longer runs with 20 warmups gave these medians in
+microseconds.
+
+| Query | Iterations | Before | After | Emulated |
+|---|---:|---:|---:|---:|
+| `full_scan_logic_empty` | 4,001 | 25.24 | 25.18 | 25.20 |
+| `full_scan_mgroup_pair` | 51 | 2,373 | 2,400 | 7,039 |
+| `full_scan_prefix_like` | 501 | 266.0 | 269.5 | 268.8 |
+| `full_scan_project_text` | 201 | 767.3 | 762.9 | 766.0 |
+| `full_scan_stream_first` | 100,001 | 1.492 | 1.429 | 1.441 |
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

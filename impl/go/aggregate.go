@@ -268,9 +268,11 @@ const (
 // per-group value-canonical set and skips a value already seen. Only set in the aggregation
 // stage; a window aggregate is never DISTINCT (0A000, rejected at resolve).
 type aggSpec struct {
-	plan     aggPlan
-	operand  *rExpr
-	distinct bool
+	plan    aggPlan
+	operand *rExpr
+	// Resolved input to a numeric expression aggregate, before SUM/AVG widening.
+	operandScalar *scalarType
+	distinct      bool
 	// filter is the resolved FILTER (WHERE cond) boolean predicate (SUM(x) FILTER (WHERE cond) —
 	// aggregates.md §11); nil for an unfiltered aggregate. The fold loop evaluates it per input row
 	// and folds only the rows for which it is TRUE (so the filter applies before the DISTINCT dedup).

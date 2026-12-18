@@ -112,12 +112,12 @@ func TestLeafWideBinding(t *testing.T) {
 	}
 	l := &paxLeaf{n: len(values), regions: []paxRegion{r, {width: 4, bitmap: []byte{0}, isFOR: true, forBase: 1<<31 + 1}}}
 	a := newAccsForSpecs(plan.aggSpecs, zoneRef{})
-	p := newMultiFold(plan.aggSpecs, a, types, fold.leafFilter)
+	p := fold.multi(a)
 	if p.producer == nil || !p.eligible(l) {
 		t.Fatal("declined plain and constant regions")
 	}
 	m := newMeter()
-	n, kept, err := p.fold(l.regions, 0, l.n, m)
+	n, kept, err := p.fold(l, 0, l.n, m)
 	if err != nil || n != len(values) || kept != 4 || a[0].count != 4 || a[2].cur.num != math.MinInt64 || a[3].cur.num != math.MaxInt64 || a[4].sumInt != 4 {
 		t.Fatalf("mixed fold: rows=%d kept=%d err=%v", n, kept, err)
 	}

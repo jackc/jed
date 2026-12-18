@@ -11,7 +11,7 @@ import (
 // A text length plus one distinguishes empty text from the zero NULL tag.
 type tupleGroups struct {
 	cols    []int
-	expr    *expressionKeys
+	expr    *leafExpressions
 	parts   []tuplePart
 	index   map[string]int
 	scratch []byte
@@ -183,6 +183,8 @@ func (t *tupleGroups) representative(l *paxLeaf, first, i int, types []colType) 
 
 func (p *groupFold) prepareTuple(l *paxLeaf, first, end int, groups []laneGroup, selected [4]uint64, m *costMeter) bool {
 	t := p.tuple
+	// Operand scratch columns and computed keys have independent slot spaces.
+	types := p.types[:len(l.regions)]
 	if p.dense == nil {
 		p.startDense(groups, l.regions)
 	}
@@ -198,14 +200,14 @@ func (p *groupFold) prepareTuple(l *paxLeaf, first, end int, groups []laneGroup,
 	for j := 0; j < end-first; j += 64 {
 		for active := bits.Reverse64(selected[j/64]); active != 0; active &= active - 1 {
 			i := j + bits.TrailingZeros64(active)
-			if t.expr != nil && !t.expr.evaluate(l, first, i, p.types) {
+			if t.expr != nil && !t.expr.evaluate(l, first, i, types) {
 				return false
 			}
 			size := t.encode(l, first, i)
 			p.hashCharge += size * costs.HashKey
 			id, found := t.index[string(t.scratch)]
 			if !found {
-				keys, ok := t.representative(l, first, i, p.types)
+				keys, ok := t.representative(l, first, i, types)
 				if !ok {
 					return false
 				}

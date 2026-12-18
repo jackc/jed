@@ -2522,3 +2522,8 @@ reason = "jed has no infinite interval (interval.md §1), so a nonzero interval 
 file = "types/time_precision.test"
 sql = "SELECT id, e, f FROM tdef ORDER BY id"
 reason = "jed stores a constant DEFAULT on a time(p) column already rounded to p, so ALTER ... TYPE time(q) rounds the stored default a second time (01:02:03.456 -> 01:02:03.5 -> 01:02:04). PostgreSQL keeps the default expression's unrounded constant and rounds it once for the new type (01:02:03). Behavior predates the time member's retirement; TODO.md tracks aligning with PostgreSQL."
+
+[[override]]
+file = "query/operand_packed.test"
+sql = "SELECT sum(2147483647+p) FROM items WHERE 1/(id-2301)>-1"
+reason = "jed finishes WHERE before folding aggregate operands (cost.md §6.1). Division by zero on row 2301 raises 22012. PostgreSQL folds earlier rows as it filters and encounters integer overflow (22003) first."

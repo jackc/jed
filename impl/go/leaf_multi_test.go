@@ -46,7 +46,8 @@ func TestLeafMultiPreflight(t *testing.T) {
 	}
 	accs := []*acc{{plan: planCountStar, count: 9}, {plan: planSumInt}, {plan: planSumInt, seen: true}}
 	f := rangeFold32{mode: leafMulti, filtered: true, span: math.MaxUint32, sum: true, charge: costs.OperatorEval}
-	p := newMultiFold(specs, accs, make([]colType, 2), leafFilter{predicate: 0, selection: f})
+	plan := leafPlan{specs: specs, types: make([]colType, 2), leafFilter: leafFilter{predicate: 0, selection: f}}
+	p := plan.multi(accs)
 	r := paxRegion{width: 4, bitmap: []byte{0}, body: []byte{0x80, 0, 0, 1, 0x7f, 0xff, 0xff, 0xff}}
 	for _, initial := range []int64{math.MaxInt64, math.MinInt64, 0} {
 		accs[2].sumInt = initial
@@ -54,7 +55,7 @@ func TestLeafMultiPreflight(t *testing.T) {
 		if initial == 0 {
 			m.Limit = 2 * f.charge
 		}
-		n, kept, err := p.fold([]paxRegion{r, r}, 0, 2, m)
+		n, kept, err := p.fold(&paxLeaf{regions: []paxRegion{r, r}}, 0, 2, m)
 		if n != 0 || kept != 0 || err != nil || m.Accrued != 0 || accs[0].count != 9 || accs[1].seen || accs[2].sumInt != initial {
 			t.Fatalf("multi-column fold advanced before replay at sum=%d limit=%d", initial, m.Limit)
 		}

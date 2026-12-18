@@ -3081,6 +3081,142 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_operand_product"
+description = "Integer product with nullable factors"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(price*qty) FROM readings"
+warmup = 3
+iterations = 11
+seed = 4690
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, price integer, qty integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, CASE WHEN g%11=0 THEN NULL ELSE g%41-20 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_operand_fused"
+description = "Four reductions sharing one product"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(price*qty), sum(price*qty), min(price*qty), max(price*qty) FROM readings"
+warmup = 3
+iterations = 11
+seed = 4691
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, price integer, qty integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, CASE WHEN g%11=0 THEN NULL ELSE g%41-20 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_operand_filtered"
+description = "Products, sums and differences sharing a selection"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(price*qty), sum(price*qty), min(price*qty), max(price*qty), max(price+qty), min(price-qty), sum(qty) FROM readings WHERE price>0 OR qty<0"
+warmup = 3
+iterations = 11
+seed = 4692
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, price integer, qty integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, CASE WHEN g%11=0 THEN NULL ELSE g%41-20 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_operand_case"
+description = "Guarded integer division"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(CASE WHEN qty=0 THEN 0 ELSE price/qty END) FROM readings"
+warmup = 3
+iterations = 11
+seed = 4693
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, price integer, qty integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, CASE WHEN g%11=0 THEN NULL ELSE g%41-20 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_operand_float"
+description = "Repeated double precision product with ordered accumulation"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(x*y), sum(x*y)::text, min(x*y)::text, max(x*y)::text FROM readings"
+warmup = 3
+iterations = 11
+seed = 4694
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, x double precision, y double precision)",
+  "INSERT INTO readings SELECT g, (g%251-125)::double precision, CASE WHEN g%11=0 THEN NULL ELSE (g%23-11)::double precision END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_operand_groups"
+description = "Product by four integer groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(price*qty), sum(price*qty), min(price*qty), max(price*qty) FROM readings GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4695
+expect_rows_per_iter = 4
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, price integer, qty integer, k integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, CASE WHEN g%11=0 THEN NULL ELSE g%41-20 END, g%4 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_operand_dense"
+description = "Product by 257 integer groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(price*qty), sum(price*qty), min(price*qty), max(price*qty) FROM readings WHERE qty>0 GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4696
+expect_rows_per_iter = 257
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, price integer, qty integer, k integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, CASE WHEN g%11=0 THEN NULL ELSE g%41-20 END, g%257 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_operand_mixed"
+description = "Computed key and product alongside a stored measure"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k%31, count(price*qty), sum(price*qty), min(price*qty), max(price*qty), sum(price) FROM readings GROUP BY k%31 ORDER BY k%31"
+warmup = 3
+iterations = 11
+seed = 4697
+expect_rows_per_iter = 31
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, price integer, qty integer, k integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, CASE WHEN g%11=0 THEN NULL ELSE g%41-20 END, g%257 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_egroup_bucket"
 description = "Integer division into 100 ranges"
 dataset = "scratch"

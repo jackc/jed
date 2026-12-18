@@ -154,6 +154,14 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
+	var operandScalar *scalarType
+	if operand != nil && operand.kind != reColumn {
+		if args := host.argResolved(); len(args) == 1 {
+			if t, ok := resolvedToScalar(args[0]); ok && (t.IsInteger() || t.IsFloat()) {
+				operandScalar = &t
+			}
+		}
+	}
 	if plan, result, host, jsonTypes, err = reservedAggregatePlan(host, result, fc.Distinct); err != nil {
 		return nil, resolvedType{}, err
 	}
@@ -161,7 +169,7 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	return collectAggSpec(s, fc, ag, params, aggSpec{plan: plan, operand: operand, distinct: fc.Distinct, collation: collation, jsonTypes: jsonTypes, host: host}, argNodes, result)
+	return collectAggSpec(s, fc, ag, params, aggSpec{plan: plan, operand: operand, operandScalar: operandScalar, distinct: fc.Distinct, collation: collation, jsonTypes: jsonTypes, host: host}, argNodes, result)
 }
 
 // collectAggSpec finishes an aggregate call whose plan and operand are resolved: its in-aggregate

@@ -115,7 +115,8 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 		if !ok {
 			j = len(d.columns)
 			byColumn[index] = j
-			d.columns = append(d.columns, denseColumn{index: index, width: regions[index].width, floating: leafFloatType(&p.types[index])})
+			r, _, _ := p.operands.region(regions, index, 0, 0)
+			d.columns = append(d.columns, denseColumn{index: index, width: r.width, floating: leafFloatType(&p.types[index])})
 		}
 		c := &d.columns[j]
 		if spec.plan == planSumDecimal {
@@ -233,7 +234,7 @@ func assignGroupIDs[T groupWord](p *groupFold, r *paxRegion, first int, groups [
 }
 
 // Scatter in scan order. Multiple lanes may address the same group.
-func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []laneGroup, m *costMeter) error {
+func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []laneGroup, operands *operandBatch, m *costMeter) error {
 	groups := len(table)
 	d.committed = true
 	d.growth = 0
@@ -257,7 +258,7 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []la
 	}
 	for k := range d.columns {
 		c := &d.columns[k]
-		r := &regions[c.index]
+		r, first, end := operands.region(regions, c.index, first, end)
 		if c.floating && c.values {
 			d.scatterFloat(c, r, first, end, table)
 			continue

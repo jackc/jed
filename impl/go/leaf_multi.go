@@ -12,6 +12,7 @@ type multiColumn struct {
 }
 
 type multiFold struct {
+	operands *operandBatch
 	leafFilter
 	producer    *multiColumn
 	inputs      []multiColumn
@@ -20,15 +21,16 @@ type multiFold struct {
 
 // A single comparison can produce its own aggregates while making
 // the selection. All other columns consume that selection.
-func newMultiFold(specs []aggSpec, accs []*acc, types []colType, plan leafFilter) *multiFold {
-	p := &multiFold{leafFilter: plan, accs: accs}
+func (f *leafPlan) multi(accs []*acc) *multiFold {
+	p := &multiFold{leafFilter: f.leafFilter, operands: f.operands, accs: accs}
+	types := f.types
 	byColumn := make(map[int]int)
 	for i, a := range accs {
 		if a.plan == planCountStar {
 			p.stars = append(p.stars, a)
 			continue
 		}
-		c := specs[i].operand.index
+		c := f.specs[i].operand.index
 		j, ok := byColumn[c]
 		if !ok {
 			j = len(p.inputs)
@@ -39,6 +41,10 @@ func newMultiFold(specs []aggSpec, accs []*acc, types []colType, plan leafFilter
 		col.accs = append(col.accs, a)
 		col.sum = col.sum || a.plan == planSumInt || a.plan == planSumDecimal || a.floatSum != nil
 		col.extrema = col.extrema || a.plan == planMin || a.plan == planMax
+	}
+	// A producer would commit its totals before operand preflight.
+	if p.operands != nil {
+		return p
 	}
 	producer := p.predicate
 	if test := p.logic; test != nil && test.kind == reCompare && test.bytes == nil && (test.floating || types[test.column].Scalar.isClass(layoutInt64)) {
@@ -54,11 +60,11 @@ func newMultiFold(specs []aggSpec, accs []*acc, types []colType, plan leafFilter
 func (p *multiFold) eligible(l *paxLeaf) bool {
 	regions := l.regions
 	for i := range p.inputs {
-		if !regions[p.inputs[i].index].canFoldInteger() {
+		if c := p.inputs[i].index; c < len(regions) && !regions[c].canFoldInteger() {
 			return false
 		}
 	}
-	return p.bindFilter(l)
+	return p.bindFilter(l) && (p.operands == nil || p.operands.bind(l))
 }
 
 func (r *paxRegion) run32(first, end int) leafRun32 {
@@ -71,7 +77,8 @@ func (r *paxRegion) run32(first, end int) leafRun32 {
 
 // A zero row count asks the record callback to resume at first. Preflight
 // every sum before charging the comparison or touching even the first input.
-func (p *multiFold) fold(regions []paxRegion, first, end int, m *costMeter) (int, int, error) {
+func (p *multiFold) fold(l *paxLeaf, first, end int, m *costMeter) (int, int, error) {
+	regions := l.regions
 	f := p.selection
 	if !f.canFold(end-first, p.accs, m) {
 		return 0, 0, nil
@@ -113,6 +120,15 @@ func (p *multiFold) fold(regions []paxRegion, first, end int, m *costMeter) (int
 			addCountsAndSum(col.accs, kept, kept, 0)
 		}
 	}
+	if p.operands != nil && kept != 0 {
+		var selected [4]uint64
+		selectionWords(&selected, &match, end-first, f.filtered)
+		cost, ok := p.operands.prepare(l, first, end, selected, kept, m)
+		charge += cost
+		if !ok || m.pendingTrips(charge) {
+			return 0, 0, nil
+		}
+	}
 	m.Charge(charge)
 	rows := end - first
 	if kept == 0 {
@@ -134,7 +150,8 @@ func (p *multiFold) accumulate(regions []paxRegion, first, end int, match *[32]b
 	}
 	for i := range p.inputs {
 		col := &p.inputs[i]
-		if err := col.fold(&regions[col.index], first, end, selected, m); err != nil {
+		r, start, stop := p.operands.region(regions, col.index, first, end)
+		if err := col.fold(r, start, stop, selected, m); err != nil {
 			return err
 		}
 	}

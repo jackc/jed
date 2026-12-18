@@ -71,7 +71,7 @@ func TestLeafFloatBinding(t *testing.T) {
 		t.Fatal("missing float fold")
 	}
 	a := newAccsForSpecs(plan.aggSpecs, zoneRef{})
-	p := newMultiFold(plan.aggSpecs, a, types, fold.leafFilter)
+	p := fold.multi(a)
 	neg := math.Copysign(0, -1)
 	l := &paxLeaf{n: 8, regions: []paxRegion{
 		floatRegion(4, []float64{0, neg, 0, -1, 1 << 24, 1, 1, 0}),
@@ -83,7 +83,7 @@ func TestLeafFloatBinding(t *testing.T) {
 	}
 	m := newMeter()
 	for _, span := range [][2]int{{0, 3}, {3, 8}} {
-		n, _, err := p.fold(l.regions, span[0], span[1], m)
+		n, _, err := p.fold(l, span[0], span[1], m)
 		if err != nil || n != span[1]-span[0] {
 			t.Fatalf("declined fold %v: %v", span, err)
 		}

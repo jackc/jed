@@ -493,6 +493,22 @@ each slice of the selection by physical row position. Count and charge
 WHERE survivors once regardless of how many columns have NULLs. The
 working storage depends on the query and the fixed batch size.
 
+**Go computed aggregate operands.** Reuse the WHERE selection for
+numeric expressions that are safe to evaluate speculatively. A batch
+holds at most 256 positions per operand. Keep result slots
+and NULL bits aligned to the selection, even when a compressed input
+splits into shorter runs. The same grouped and ungrouped reductions
+can consume these slots alongside stored columns. Equivalent operands
+may share values, while each aggregate owes its own evaluation charges
+including reached branches and NULL inputs. Check arithmetic only for
+selected, present arguments. For integer column pairs with a 32-bit
+result, unpack each source once for addition, subtraction and
+multiplication. Use SIMD even when another operand in the batch needs
+scalar evaluation. Check possible overflow in wider arithmetic before
+committing the batch. If a result, cost or reservation cannot be
+admitted, leave the accumulators untouched and resume record evaluation.
+The whole scan remains an attempt under [cost.md](cost.md) §6.1.
+
 **Go selection bitmaps.** Integer and float comparisons, stored byte comparisons
 and scalar NULL tests produce the same batch of truth values for
 projections, blocking sorts and grouped or ungrouped numeric aggregates.

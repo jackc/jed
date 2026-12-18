@@ -42,6 +42,7 @@ type groupFold struct {
 	key                  int
 	types                []colType
 	specs                []aggSpec
+	operands             *operandBatch
 	decimalSums          int
 	text                 *textGroups
 	keyBytes, hashCharge int64
@@ -69,11 +70,11 @@ func (p *groupFold) eligible(l *paxLeaf) bool {
 	} else if !regions[p.key].canFoldInteger() {
 		return false
 	}
-	if !p.bindFilter(l) {
+	if !p.bindFilter(l) || p.operands != nil && !p.operands.bind(l) {
 		return false
 	}
 	for i := range p.specs {
-		if op := p.specs[i].operand; op != nil && !regions[op.index].canFoldInteger() && !leafTextKey(&p.types[op.index]) {
+		if op := p.specs[i].operand; op != nil && op.index < len(regions) && !regions[op.index].canFoldInteger() && !leafTextKey(&p.types[op.index]) {
 			return false
 		}
 	}
@@ -84,7 +85,7 @@ func (p *groupFold) accumulate(l *paxLeaf, first, end int, groups []laneGroup, m
 	m.Charge(p.charge)
 	if p.dense != nil {
 		if p.kept != 0 {
-			return p.dense.accumulate(l.regions, first, end, groups, m)
+			return p.dense.accumulate(l.regions, first, end, groups, p.operands, m)
 		}
 		return nil
 	}
@@ -94,7 +95,8 @@ func (p *groupFold) accumulate(l *paxLeaf, first, end int, groups []laneGroup, m
 		if a == nil {
 			// WHERE was applied before partitioning. Even aggregates on
 			// the predicate column must now use the group's own mask.
-			a = newMultiFold(p.specs, groups[g.index].accs, p.types, leafFilter{predicate: -1})
+			plan := leafPlan{specs: p.specs, types: p.types, operands: p.operands, leafFilter: leafFilter{predicate: -1}}
+			a = plan.multi(groups[g.index].accs)
 			p.folds[g.index] = a
 		}
 		if err := a.accumulate(l.regions, first, end, &g.match, g.count, m); err != nil {
@@ -118,6 +120,13 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 	p.kept, p.charge = p.selectWords(l.regions, first, rows, &survivors)
 	if p.kept == 0 {
 		return true
+	}
+	if p.operands != nil {
+		cost, ok := p.operands.prepare(l, first, end, survivors, p.kept, m)
+		p.charge += cost
+		if !ok || m.pendingTrips(p.charge) {
+			return false
+		}
 	}
 	if p.tuple != nil || p.text != nil {
 		if p.tuple != nil {

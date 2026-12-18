@@ -21,7 +21,7 @@ func TestLeafGroupExprPreflight(t *testing.T) {
 		r.body = binary.BigEndian.AppendUint32(r.body, n^1<<31)
 	}
 	l := &paxLeaf{n: 4, regions: []paxRegion{r}}
-	x := bindExpressionKeys(plan.groupExprs, []int{0}, types, nil)
+	x := bindLeafExpressions(plan.groupExprs, []int{0}, types, nil)
 	fold, ok := compileGroupRangeFold(plan, types, nil, nil, x)
 	if x == nil || !ok {
 		t.Fatal("expression did not bind")
@@ -52,7 +52,7 @@ func TestLeafGroupExprPreflight(t *testing.T) {
 			t.Fatalf("cost %d want %d", m.Accrued, want)
 		}
 	}
-	if packedKeyExpr(&rExpr{kind: reInitPlan}) || packedKeyExpr(&rExpr{kind: reHostFunc}) {
+	if packedExpression(&rExpr{kind: reInitPlan}) || packedExpression(&rExpr{kind: reHostFunc}) {
 		t.Fatal("stateful input allowed in speculative batch")
 	}
 }
@@ -96,7 +96,7 @@ func TestLeafGroupExprBudgets(t *testing.T) {
 func TestLeafGroupExprDictionary(t *testing.T) {
 	types := []colType{{Scalar: scalarText}}
 	key := &rExpr{kind: reCoalesce, sargs: []*rExpr{{kind: reColumn}, {kind: reConstText, cText: "absent"}}}
-	x := bindExpressionKeys([]*rExpr{key}, []int{0}, types, nil)
+	x := bindLeafExpressions([]*rExpr{key}, []int{0}, types, nil)
 	for _, s := range []string{"first", "second"} {
 		r := paxRegion{ends: binary.BigEndian.AppendUint32(nil, 0), codes: []byte{1, 0, 1, 0}}
 		r.body = append([]byte{tagInlineBare}, s...)

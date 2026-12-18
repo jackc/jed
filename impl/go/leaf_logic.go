@@ -185,15 +185,19 @@ func (p *leafFilter) selectWords(regions []paxRegion, first, rows int, words *[4
 	var selected [32]byte
 	kept, charge := p.selectRows(regions, first, rows, &selected)
 	if kept != 0 {
-		for j := 0; j < rows; j += 64 {
-			if p.selection.filtered {
-				words[j/64] = binary.BigEndian.Uint64(selected[j/8:])
-			} else {
-				words[j/64] = uint64(math.MaxUint64) << (64 - min(64, rows-j))
-			}
-		}
+		selectionWords(words, &selected, rows, p.selection.filtered)
 	}
 	return kept, charge
+}
+
+func selectionWords(words *[4]uint64, selected *[32]byte, rows int, filtered bool) {
+	for j := 0; j < rows; j += 64 {
+		if filtered {
+			words[j/64] = binary.BigEndian.Uint64(selected[j/8:])
+		} else {
+			words[j/64] = uint64(math.MaxUint64) << (64 - min(64, rows-j))
+		}
+	}
 }
 
 // Return the cost separately so grouping can still decline the batch.
