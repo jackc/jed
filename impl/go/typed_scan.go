@@ -20,7 +20,6 @@ type typedOutput struct {
 	expr  *typedExpr
 	test  *leafPredicate
 	truth leafTruth
-	text  int
 }
 
 func compileTypedScan(plan *selectPlan, store *tableStore, env *evalEnv, offset int64) *typedScan {
@@ -48,11 +47,7 @@ func compileTypedScan(plan *selectPlan, store *tableStore, env *evalEnv, offset 
 				return nil
 			}
 		default:
-			if e.kind == reColumn && leafTextKey(&types[e.index]) {
-				o.text = e.index
-				continue
-			}
-			o.expr = s.bind(e, types, env)
+			o.expr = s.bindProjection(e, types, env)
 			if o.expr == nil {
 				return nil
 			}
@@ -73,11 +68,7 @@ func (s *typedScan) acceptsLeaf(n *pnode) bool {
 	}
 	for j := range s.output {
 		o := &s.output[j]
-		if o.test != nil {
-			if !o.test.bind(l) {
-				return false
-			}
-		} else if o.expr == nil && !inlineTextRegion(&l.regions[o.text], l.dw) {
+		if o.test != nil && !o.test.bind(l) {
 			return false
 		}
 	}
@@ -138,21 +129,13 @@ func (s *typedScan) row(i int, row []Value) []Value {
 	}
 	for j := range s.output {
 		o := &s.output[j]
-		switch {
-		case o.expr != nil:
+		if o.expr != nil {
 			row[j] = s.batch.columns[o.expr.slot].value(i)
-		case o.test != nil:
+		} else {
 			bit := uint64(1) << (63 - i%64)
 			yes, no := o.truth.yes[i/64]&bit, o.truth.no[i/64]&bit
 			if yes|no != 0 {
 				row[j] = BoolValue(yes != 0)
-			} else {
-				row[j] = NullValue()
-			}
-		default:
-			l := s.node.packed.dirs
-			if payload := tupleText(&l.regions[o.text], s.first+i, l.dw); payload != nil {
-				row[j] = TextValue(string(payload))
 			} else {
 				row[j] = NullValue()
 			}

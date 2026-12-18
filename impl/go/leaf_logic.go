@@ -96,14 +96,14 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 			return nil
 		}
 	case reIsNull, reCompare, reLike:
-		// A relation has native columns, without packed page regions.
 		if program.nativeInputs {
-			if e.collation != nil || !p.bindComputed(program, e, types, env) {
+			if e.collation != nil || e.kreg != nil {
 				return nil
 			}
-			break
-		}
-		if e.kind == reCompare {
+			if p.bindComputed(program, e, types, env) {
+				break
+			}
+		} else if e.kind == reCompare {
 			if e.collation != nil {
 				return nil
 			}
@@ -115,14 +115,14 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 		}
 		a := compileSpanAtom(e, types, mask, env)
 		if a == nil {
-			if !p.bindComputed(program, e, types, env) {
+			if program.nativeInputs || !p.bindComputed(program, e, types, env) {
 				return nil
 			}
 			break
 		}
 		p.column, p.negated, p.charge = a.col, a.negated, costs.OperatorEval
 		t := &types[a.col]
-		if a.kind == atomNullTest && (leafIntegerType(t) || leafFloatType(t)) {
+		if !program.nativeInputs && a.kind == atomNullTest && (leafIntegerType(t) || leafFloatType(t)) {
 			p.floating = leafFloatType(t)
 			break
 		}
@@ -130,6 +130,15 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 			return nil
 		}
 		p.bytes = &leafBytes{atom: a}
+		if program.nativeInputs {
+			if !leafTextKey(t) {
+				return nil
+			}
+			p.bytes.input = program.input(a.col, layoutVarbytes)
+			if p.bytes.input == nil {
+				return nil
+			}
+		}
 		if a.kind != atomNullTest {
 			p.charge = a.base
 			*bound += costs.VarlenCompare * int64(max(0, a.kWidth-1))

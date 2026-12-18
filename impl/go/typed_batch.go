@@ -26,7 +26,7 @@ func newTypedBatch(schema []colType) (typedBatch, bool) {
 	return b, true
 }
 
-// Exactly one slice is populated, according to the layout class. Only
+// Exactly one payload is populated, according to the layout class. Only
 // selected, non-NULL slots have defined payloads. Views expire on reuse.
 type batchColumn struct {
 	class layoutClass
@@ -36,6 +36,17 @@ type batchColumn struct {
 	i64   []int64
 	f32   []float32
 	f64   []float64
+	text  *[typedBatchRows][]byte // borrowed inline spans, nil span means NULL
+}
+
+// Only the scan and its reverse-order reader need their own array of
+// span headers. All subsequent projections borrow the same array.
+func (c *batchColumn) resetText(rows int) {
+	if c.text == nil {
+		c.text = new([typedBatchRows][]byte)
+	} else {
+		clear(c.text[rows:])
+	}
 }
 
 func (c *batchColumn) init(class layoutClass) bool {

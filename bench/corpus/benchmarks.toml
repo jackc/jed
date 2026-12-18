@@ -3217,6 +3217,57 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_textpipe_group"
+description = "Carry nullable dictionary text through two inline CTEs into a grouped reduction"
+dataset = "scratch"
+kind = "query"
+sql = "WITH a AS (SELECT id,status AS tag,v*2 AS n FROM shipments ORDER BY id DESC LIMIT 93000 OFFSET 67), b AS (SELECT tag AS name,n+id AS w FROM a WHERE tag IS NULL OR tag LIKE 'sh%' OR n>0 LIMIT 63000 OFFSET 35) SELECT name,count(*),count(name),sum(z),min(z),max(z) FROM (SELECT name,w*2 AS z FROM b WHERE name IS NULL OR name<>'' OFFSET 17) c GROUP BY name ORDER BY name"
+warmup = 3
+iterations = 11
+seed = 4565
+expect_rows_per_iter = 4
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS shipments",
+  "CREATE TABLE shipments (id integer PRIMARY KEY, status text, k integer, v integer, w integer)",
+  "INSERT INTO shipments SELECT g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 3 = 0 THEN 'shipped' WHEN g % 5 = 0 THEN '東京' ELSE 'pending' END, (g % 64) * 4096, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, CASE WHEN g % 13 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_textpipe_tuple"
+description = "Group by projected text and integer keys with a residual ordering comparison"
+dataset = "scratch"
+kind = "query"
+sql = "WITH a AS (SELECT id,status AS tag,v*2 AS n FROM shipments ORDER BY id LIMIT 93000 OFFSET 67) SELECT name,bucket,count(*),count(name),sum(w) FROM (SELECT id%32 AS bucket,tag AS name,n+id AS w FROM a WHERE tag IS NULL OR tag>'pending' OFFSET 13) b GROUP BY name,bucket ORDER BY name,bucket"
+warmup = 3
+iterations = 11
+seed = 4565
+expect_rows_per_iter = 96
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS shipments",
+  "CREATE TABLE shipments (id integer PRIMARY KEY, status text, k integer, v integer, w integer)",
+  "INSERT INTO shipments SELECT g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 3 = 0 THEN 'shipped' WHEN g % 5 = 0 THEN '東京' ELSE 'pending' END, (g % 64) * 4096, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, CASE WHEN g % 13 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_textpipe_plain"
+description = "Filter plain text aliases across successive windows before a reduction"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),count(name),sum(w) FROM (SELECT tag AS name,n+id AS w FROM (SELECT id,status AS tag,v*2 AS n FROM shipments ORDER BY id LIMIT 95000 OFFSET 67) a WHERE tag>='32' OFFSET 91) b WHERE name NOT LIKE '5%'"
+warmup = 3
+iterations = 11
+seed = 4566
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS shipments",
+  "CREATE TABLE shipments (id integer PRIMARY KEY, status text, k integer, v integer, w integer)",
+  "INSERT INTO shipments SELECT g, g::text, (g % 64) * 4096, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, CASE WHEN g % 13 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_relation_inline"
 description = "Inline numeric CTE with mixed width floating point operations"
 dataset = "scratch"

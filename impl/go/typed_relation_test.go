@@ -188,21 +188,7 @@ func TestLeafTypedPipelineAggregate(t *testing.T) {
 // forces previously committed compact statistics into the row table.
 func TestLeafTypedPipelineGroup(t *testing.T) {
 	s := relationSession(t, "typed_groups.jed")
-	tools := s.engine.session.lane
-	check := func(sql, prefix string, spill bool) {
-		t.Helper()
-		n, b, h := tools.relations, tools.pipelineBatches, tools.handovers
-		got, cost := laneMeteredOutcome(s, sql)
-		if tools.pipelineBatches-b < 2 || tools.relations != n || (tools.handovers > h) != spill {
-			t.Errorf("%s: %d batches, %d owned relations, %d handovers", sql, tools.pipelineBatches-b, tools.relations-n, tools.handovers-h)
-		}
-		tools.relationsOff = true
-		want, wcost := laneMeteredOutcome(s, sql)
-		tools.relationsOff = false
-		if got != want || cost != wcost || !strings.HasPrefix(got, prefix) {
-			t.Errorf("%s: got %.250s (%d), want %.250s (%d)", sql, got, cost, want, wcost)
-		}
-	}
+	check := checkPipelineBatches(t, s)
 	for _, sql := range []string{
 		"WITH a AS (SELECT id,p*q AS v FROM r ORDER BY id DESC LIMIT 1105 OFFSET 13), b AS (SELECT id%17 AS k,v+id AS w FROM a WHERE v IS NULL OR v<>0 LIMIT 820 OFFSET 100) SELECT k,count(*),sum(z),min(z),max(z) FROM (SELECT k,w*2 AS z FROM b WHERE w>0 OFFSET 17) c GROUP BY k ORDER BY k",
 		"SELECT k,count(*),count(v),sum(v),min(v),max(v),sum(v+id) FROM (SELECT id,p*4096 AS k,p*q AS v FROM r) d GROUP BY k ORDER BY k",
@@ -225,4 +211,84 @@ func TestLeafTypedPipelineGroup(t *testing.T) {
 	s.setWorkMemRaw(defaultWorkMem)
 	s.setMaxQueryMemoryBytesRaw(4096)
 	check("SELECT k,count(*),sum(v),min(v),max(v) FROM (SELECT id/32 AS k,p*q AS v FROM r) d GROUP BY k ORDER BY k", "cost", true)
+}
+
+func checkPipelineBatches(t *testing.T, s *Session) func(string, string, bool) {
+	t.Helper()
+	tools := s.engine.session.lane
+	return func(sql, prefix string, spill bool) {
+		t.Helper()
+		n, b, h := tools.relations, tools.pipelineBatches, tools.handovers
+		got, cost := laneMeteredOutcome(s, sql)
+		if tools.pipelineBatches-b < 2 || tools.relations != n || (tools.handovers > h) != spill {
+			t.Errorf("%s: %d batches, %d owned relations, %d handovers", sql, tools.pipelineBatches-b, tools.relations-n, tools.handovers-h)
+		}
+		tools.relationsOff = true
+		want, wcost := laneMeteredOutcome(s, sql)
+		tools.relationsOff = false
+		if got != want || cost != wcost || !strings.HasPrefix(got, prefix) {
+			t.Errorf("%s: got %.250s (%d), want %.250s (%d)", sql, got, cost, want, wcost)
+		}
+	}
+}
+
+// A text key can move between dictionary and plain regions, or lose
+// batch eligibility on a later page. Verify the committed prefix in each
+// case, including when a large key tips the table into spill.
+func TestLeafTypedPipelineText(t *testing.T) {
+	s := laneSession(t, "typed_text.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k text,s text,v i32)",
+		"INSERT INTO r SELECT g, CASE WHEN g%13=0 THEN NULL WHEN g%11=0 THEN '' WHEN g<=710 THEN '東京' WHEN g<=1100 THEN 'café' ELSE 'x'||(g%151)::text END, CASE WHEN g%5=0 THEN '東京' WHEN g%7=0 THEN NULL ELSE 'red' END, g%47-23 FROM generate_series(1,2100) AS g",
+	})
+	check := checkPipelineBatches(t, s)
+	for _, sql := range []string{
+		"WITH a AS (SELECT id,k AS name,s,v+1 AS n FROM r ORDER BY id DESC LIMIT 1700 OFFSET 39), b AS (SELECT name AS tag,n*2 AS w FROM a WHERE name IS NULL OR name LIKE 'x%' OR name<s LIMIT 1111 OFFSET 17) SELECT tag,count(*),count(tag),sum(z) FROM (SELECT w+1 AS z,tag FROM b WHERE tag IS NULL OR tag NOT LIKE 'x1%') c GROUP BY tag ORDER BY tag",
+		"SELECT k,count(*),count(s),sum(n),min(n),max(n) FROM (SELECT k,s,v*2 AS n FROM r WHERE s='red' OR k IS NULL) a GROUP BY k ORDER BY k",
+		"SELECT k,s,n%3,count(*),count(k),count(s),sum(n) FROM (SELECT s,k,v+2 AS n FROM (SELECT v,k,s FROM r ORDER BY id DESC) a WHERE s IS NOT NULL OR k<>'東京') b GROUP BY k,s,n%3 ORDER BY k,s,n%3",
+		"SELECT count(*),count(t),sum(n) FROM (SELECT k AS t,v*2 AS n FROM (SELECT k,v FROM r ORDER BY id DESC) a WHERE k IS NULL OR '東京'>=k OFFSET 45) b WHERE t IS NULL OR NOT (t LIKE 'x%' AND n>2)",
+		"SELECT a,b,count(*) FROM (SELECT k AS a,k AS b FROM r) d GROUP BY a,b ORDER BY a,b",
+	} {
+		check(sql, "cost", false)
+	}
+	check("SELECT sum(n) FROM (SELECT k,1/(id-1381) AS n FROM (SELECT id,k FROM r ORDER BY id) a WHERE k IS NOT NULL) b WHERE k LIKE 'x%'", "22012", false)
+	// Four groups, but only two non-empty payloads. A single byte below
+	// the exact size must replay the batch that introduces café.
+	const keys = "SELECT tag,count(*) FROM (SELECT k AS tag FROM (SELECT k FROM r ORDER BY id LIMIT 1100) a) b GROUP BY tag ORDER BY tag"
+	size := 4*int(laneGroupBaseBytes([]aggSpec{{plan: planCountStar}}, zoneRef{})) + len("東京café")
+	s.setWorkMemRaw(size)
+	check(keys, "cost", false)
+	s.setWorkMemRaw(size - 1)
+	check(keys, "cost", true)
+	const grouped = "SELECT k,count(k),sum(n) FROM (SELECT k,v+1 AS n FROM (SELECT k,v FROM r ORDER BY id) a) b GROUP BY k ORDER BY k"
+	s.setWorkMemRaw(4096)
+	check(grouped, "cost", true)
+	s.setWorkMemRaw(defaultWorkMem)
+	s.setMaxQueryMemoryBytesRaw(4096)
+	check(grouped, "cost", true)
+	s.setMaxQueryMemoryBytesRaw(0)
+	mustExec(t, s, "UPDATE r SET k=repeat('z',20000) WHERE id=1801")
+	check(grouped, "cost", false)
+}
+
+func TestLeafTypedPipelineTextParameters(t *testing.T) {
+	s := laneSession(t, "text_params.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k text)",
+		"INSERT INTO r SELECT g,CASE WHEN g%3=0 THEN '東京' ELSE 'red' END FROM generate_series(1,1200) g",
+	})
+	stmt, err := s.Prepare("SELECT count(k) FROM (SELECT k FROM (SELECT k FROM r ORDER BY id DESC LIMIT 1000) a WHERE k LIKE $1 OFFSET 5) b WHERE k<>$2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := s.engine.session.lane
+	for _, prefix := range []string{"東%", "r%", "東_", "%"} {
+		params := []Value{TextValue(prefix), TextValue("blue")}
+		before := tools.pipelineBatches
+		got, err := prepOutcome(s, stmt, params)
+		tools.relationsOff = true
+		want, rowErr := prepOutcome(s, stmt, params)
+		tools.relationsOff = false
+		if err != nil || rowErr != nil || !reflect.DeepEqual(got, want) || (tools.pipelineBatches > before) != (prefix != "東_") {
+			t.Fatalf("pattern %q, %d batches: got %v (%v), want %v (%v)", prefix, tools.pipelineBatches-before, got, err, want, rowErr)
+		}
+	}
 }

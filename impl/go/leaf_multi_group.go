@@ -58,6 +58,16 @@ func (t *tupleGroups) word(x uint64) {
 	t.scratch = binary.LittleEndian.AppendUint64(append(t.scratch, 1), x)
 }
 
+func (t *tupleGroups) text(b []byte) int64 {
+	if b == nil {
+		t.scratch = append(t.scratch, 0)
+		return 0
+	}
+	t.scratch = binary.AppendUvarint(t.scratch, uint64(len(b))+1)
+	t.scratch = append(t.scratch, b...)
+	return int64(len(b))
+}
+
 // Computed positions have no physical width. Compare their full lane
 // words, normalizing both zero signs and every NaN just as for stored floats.
 func (t *tupleGroups) appendValue(k Value, width int) int64 {
@@ -132,14 +142,7 @@ func (t *tupleGroups) encode(l *paxLeaf, first, i int) int64 {
 		}
 		part := &t.parts[j]
 		if part.text {
-			b := tupleText(&l.regions[c], first+i, l.dw)
-			if b == nil {
-				t.scratch = append(t.scratch, 0)
-				continue
-			}
-			t.scratch = binary.AppendUvarint(t.scratch, uint64(len(b))+1)
-			t.scratch = append(t.scratch, b...)
-			size += int64(len(b))
+			size += t.text(tupleText(&l.regions[c], first+i, l.dw))
 		} else if l.isNull(c, first+i) {
 			t.scratch = append(t.scratch, 0)
 		} else {

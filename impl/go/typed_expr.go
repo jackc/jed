@@ -1,10 +1,12 @@
 package jed
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/binary"
 	"math"
 	"math/bits"
+	"unicode/utf8"
 )
 
 // Bound to a single execution. A source shared by several roots is read
@@ -36,11 +38,35 @@ func (p *typedExpressions) add(class layoutClass) *typedExpr {
 		return nil
 	}
 	var c batchColumn
-	if !c.init(class) {
+	if class == layoutVarbytes {
+		c.class = class
+	} else if !c.init(class) {
 		return nil
 	}
 	p.batch.columns = append(p.batch.columns, c)
 	return &typedExpr{slot: n}
+}
+
+func (p *typedExpressions) input(column int, class layoutClass) *typedExpr {
+	for _, in := range p.inputs {
+		if in.column == column {
+			return in.expr
+		}
+	}
+	x := p.add(class)
+	if x != nil {
+		p.inputs = append(p.inputs, typedInput{column, x})
+	}
+	return x
+}
+
+// Only a direct reference can forward a borrowed text slot. Arithmetic
+// and reductions that require a numeric operand still use bind.
+func (p *typedExpressions) bindProjection(e *rExpr, types []colType, env *evalEnv) *typedExpr {
+	if e.kind == reColumn && e.kreg == nil && leafTextKey(&types[e.index]) {
+		return p.input(e.index, layoutVarbytes)
+	}
+	return p.bind(e, types, env)
 }
 
 func (p *typedExpressions) bind(e *rExpr, types []colType, env *evalEnv) *typedExpr {
@@ -53,17 +79,8 @@ func (p *typedExpressions) bind(e *rExpr, types []colType, env *evalEnv) *typedE
 		if !leafFloatType(t) && !(t.Host == nil && t.Scalar.IsInteger() && leafIntegerLayout(t)) {
 			return nil
 		}
-		for _, in := range p.inputs {
-			if in.column == e.index {
-				return in.expr
-			}
-		}
 		layout, _ := t.Scalar.layout()
-		x := p.add(layout.class)
-		if x != nil {
-			p.inputs = append(p.inputs, typedInput{e.index, x})
-		}
-		return x
+		return p.input(e.index, layout.class)
 	case reArith, reNeg:
 		if !e.result.IsInteger() && !e.result.IsFloat() {
 			return nil
@@ -147,6 +164,12 @@ func (p *typedExpressions) accepts(l *paxLeaf) bool {
 	for _, in := range p.inputs {
 		r := &l.regions[in.column]
 		class := p.batch.columns[in.expr.slot].class
+		if class == layoutVarbytes {
+			if !inlineTextRegion(r, l.dw) {
+				return false
+			}
+			continue
+		}
 		if r.width != layoutClasses[class].bodyWidth {
 			return false
 		}
@@ -166,6 +189,17 @@ func (p *typedExpressions) load(l *paxLeaf, first, rows int) {
 	for _, in := range p.inputs {
 		c := &p.batch.columns[in.expr.slot]
 		r := &l.regions[in.column]
+		if c.class == layoutVarbytes {
+			clear(c.nulls[:])
+			c.resetText(rows)
+			for i := range rows {
+				c.text[i] = tupleText(r, first+i, l.dw)
+				if c.text[i] == nil {
+					c.nulls[i/8] |= 0x80 >> (i % 8)
+				}
+			}
+			continue
+		}
 		for j := 0; j < rows; j += 64 {
 			if !r.elided {
 				binary.BigEndian.PutUint64(c.nulls[j/8:], leafBitmapWord(r.bitmap, first+j))
@@ -219,6 +253,8 @@ func (c *batchColumn) value(i int) Value {
 		return NullValue()
 	}
 	switch c.class {
+	case layoutVarbytes:
+		return TextValue(string(c.text[i]))
 	case layoutFloat32:
 		return Float32Value(c.f32[i])
 	case layoutFloat64:
@@ -342,7 +378,12 @@ func (x *typedComparison) eval(b *predicateBatch, active *[4]uint64, negated boo
 		for live := present; live != 0; live &= live - 1 {
 			i := 64*j + 63 - bits.TrailingZeros64(live)
 			var order int
-			if layoutClasses[a.class].integer {
+			if a.class == layoutVarbytes {
+				l, r := a.text[i], rhs.text[i]
+				order = bytes.Compare(l, r)
+				width := min(utf8.RuneCount(l), utf8.RuneCount(r))
+				b.charge += costs.VarlenCompare * int64(max(0, width-1))
+			} else if layoutClasses[a.class].integer {
 				order = cmp.Compare(a.integer(i), rhs.integer(i))
 			} else {
 				order = floatTotalCmp(a.number(i), rhs.number(i))
@@ -383,6 +424,18 @@ func (p *leafPredicate) bindComputed(program *typedExpressions, e *rExpr, types 
 		x.left = program.bind(e.operand, types, env)
 		p.charge, p.negated = costs.OperatorEval, e.negated
 	case reCompare:
+		// Two native text columns have no constant width bound. Only
+		// the unguarded pipeline reader can charge them in bulk.
+		if program.nativeInputs && e.lhs.kind == reColumn && e.rhs.kind == reColumn &&
+			leafTextKey(&types[e.lhs.index]) && leafTextKey(&types[e.rhs.index]) {
+			x.left = program.bindProjection(e.lhs, types, env)
+			x.right = program.bindProjection(e.rhs, types, env)
+			if x.right == nil {
+				return false
+			}
+			p.charge = operatorCost(e.op.catalogName())
+			break
+		}
 		x.left = program.bind(e.lhs, types, env)
 		x.right = program.bind(e.rhs, types, env)
 		if x.left == nil || x.right == nil {

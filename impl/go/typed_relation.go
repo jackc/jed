@@ -20,17 +20,22 @@ type typedRelation struct {
 	n      int
 }
 
-func numericSchema(types []resolvedType) []colType {
+// Only a pipeline can borrow variable-width slots. Owned results use
+// the fixed-width row charge below.
+func batchSchema(types []resolvedType, borrowText bool) []colType {
 	if len(types) == 0 || len(types) > maxTypedSlots {
 		return nil
 	}
 	out := make([]colType, len(types))
 	for i, t := range types {
 		st, ok := resolvedToScalar(t)
-		if !ok || t.kind == rtHost || !(st.IsInteger() || st.IsFloat()) {
+		if !ok || t.kind == rtHost {
 			return nil
 		}
 		out[i].Scalar = st
+		if !st.IsInteger() && !st.IsFloat() && !(borrowText && leafTextKey(&out[i])) {
+			return nil
+		}
 	}
 	return out
 }
@@ -60,6 +65,9 @@ func (r *typedRelation) appendRow(row []Value) {
 
 // An integer constant may occupy a wider scratch slot than the SQL result.
 func (dst *batchColumn) copySlot(at int, src *batchColumn, i int) {
+	if dst.class == layoutVarbytes {
+		dst.text[at] = src.text[i]
+	}
 	if src.nulls[i/8]&(0x80>>(i%8)) != 0 {
 		dst.nulls[at/8] |= 0x80 >> (at % 8)
 		return
@@ -155,7 +163,7 @@ func (db *engine) relationSchema(q *queryPlan) []colType {
 	if b := p.phys.relBounds[0]; b != nil && b.pk != nil && len(b.pk.eqCols) == b.pk.memberCount && len(b.pk.rangeTerms) == 0 {
 		return nil
 	}
-	return numericSchema(p.columnTypes)
+	return batchSchema(p.columnTypes, false)
 }
 
 func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, ctes cteCtx) (relationBuffer, int64, error) {
@@ -297,7 +305,7 @@ func bindTypedReader(p *selectPlan, env *evalEnv, types []colType) *typedReader 
 	r.nativeInputs = true
 	if f := p.postJoinFilter(); f != nil {
 		var bound int64
-		r.filter = r.predicate(f, types, nil, env, true, &bound)
+		r.filter = r.predicate(f, types, p.relMasks[0], env, true, &bound)
 		if r.filter == nil {
 			return nil
 		}
@@ -311,7 +319,7 @@ func bindTypedReader(p *selectPlan, env *evalEnv, types []colType) *typedReader 
 			return nil
 		}
 		for _, e := range p.projections {
-			x := r.bind(e, types, env)
+			x := r.bindProjection(e, types, env)
 			if x == nil {
 				return nil
 			}
@@ -509,7 +517,12 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 		} else {
 			return false
 		}
-		x := r.bind(spec.operand, types, r.env)
+		var x *typedExpr
+		if spec.plan == planCount {
+			x = r.bindProjection(spec.operand, types, r.env)
+		} else {
+			x = r.bind(spec.operand, types, r.env)
+		}
 		if x == nil {
 			return false
 		}

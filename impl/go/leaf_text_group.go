@@ -92,11 +92,11 @@ func (p *groupFold) prepareText(l *paxLeaf, first, end int, groups []laneGroup, 
 				code := r.codes[row]
 				group = t.dict[code]
 				if group.id == 0 {
-					group = p.internText(r, int(code), len(groups))
+					group = p.internText(groupTextAt(r, int(code), t.dw), len(groups))
 					t.dict[code] = group
 				}
 			} else {
-				group = p.internText(r, row, len(groups))
+				group = p.internText(groupTextAt(r, row, t.dw), len(groups))
 			}
 			d.ids[i] = group.id - 1
 			p.hashCharge += int64(group.size) * costs.HashKey
@@ -119,9 +119,8 @@ func groupTextAt(r *paxRegion, i, dw int) []byte {
 	return payload
 }
 
-func (p *groupFold) internText(r *paxRegion, i, base int) textOrdinal {
+func (p *groupFold) internText(payload []byte, base int) textOrdinal {
 	t, d := p.text, p.dense
-	payload := groupTextAt(r, i, t.dw)
 	if payload == nil {
 		if d.null < 0 {
 			d.null = base + p.added

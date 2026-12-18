@@ -205,7 +205,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 		} else {
 			expr = g.plan.groupExprs[col-len(types)]
 		}
-		x := r.bind(expr, types, g.env)
+		x := r.bindProjection(expr, types, g.env)
 		if x == nil {
 			return false
 		}
@@ -216,6 +216,8 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 	f := &groupFold{dense: d, specs: g.plan.aggSpecs, types: r.operands}
 	if len(g.keys) > 1 {
 		f.tuple = newTupleGroups(g.plan.groupKeys, types)
+	} else if r.batch.columns[g.keyExprs[0].slot].class == layoutVarbytes {
+		f.text = &textGroups{index: make(map[string]int)}
 	}
 	bySlot := make(map[int]int)
 	for i, x := range r.roots {
@@ -274,13 +276,25 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 	d.selected = active
 	n := r.batch.rows
 	start := len(g.table)
+	f.added, f.keyBytes, f.hashCharge = 0, 0, 0
 	if len(g.keys) == 1 {
 		key := &r.batch.columns[g.keyExprs[0].slot]
-		var words [typedBatchRows]uint64
-		key.groupWords(n, &words)
-		keyAt := func(i int, _ uint64) (Value, error) { return key.value(i), nil }
-		if !assignGroupOrdinals(f, key.nulls[:], 0, 8, g.table, words[:n], keyAt) {
-			return false
+		if f.text != nil {
+			for j, w := range active {
+				for mask := bits.Reverse64(w); mask != 0; mask &= mask - 1 {
+					i := j*64 + bits.TrailingZeros64(mask)
+					group := f.internText(key.text[i], start)
+					d.ids[i] = group.id - 1
+					f.hashCharge += int64(group.size) * costs.HashKey
+				}
+			}
+		} else {
+			var words [typedBatchRows]uint64
+			key.groupWords(n, &words)
+			keyAt := func(i int, _ uint64) (Value, error) { return key.value(i), nil }
+			if !assignGroupOrdinals(f, key.nulls[:], 0, 8, g.table, words[:n], keyAt) {
+				return false
+			}
 		}
 		for _, key := range d.pending[:f.added] {
 			g.table = append(g.table, laneGroup{key: key})
@@ -288,22 +302,29 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 	} else {
 		t := f.tuple
 		for k, x := range g.keyExprs {
-			r.batch.columns[x.slot].groupWords(n, &t.parts[k].words)
+			if col := &r.batch.columns[x.slot]; col.class != layoutVarbytes {
+				col.groupWords(n, &t.parts[k].words)
+			}
 		}
 		for j, w := range active {
 			for mask := bits.Reverse64(w); mask != 0; mask &= mask - 1 {
 				i := j*64 + bits.TrailingZeros64(mask)
 				t.scratch = t.scratch[:0]
+				var size int64
 				for k, x := range g.keyExprs {
 					col := &r.batch.columns[x.slot]
-					if col.nulls[i/8]&(0x80>>(i%8)) != 0 {
+					if col.class == layoutVarbytes {
+						size += t.text(col.text[i])
+					} else if col.nulls[i/8]&(0x80>>(i%8)) != 0 {
 						t.scratch = append(t.scratch, 0)
 					} else {
 						t.word(t.parts[k].words[i])
 					}
 				}
+				f.hashCharge += size * costs.HashKey
 				id, ok := t.index[string(t.scratch)]
 				if !ok {
+					f.keyBytes += size
 					id = len(g.table)
 					t.index[string(t.scratch)] = id
 					for k, x := range g.keyExprs {
@@ -315,7 +336,7 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 			}
 		}
 	}
-	bytes := int64(len(g.table)-start) * g.base
+	bytes := int64(len(g.table)-start)*g.base + f.keyBytes
 	// At most ten four-digit groups per addition for any integer prefix.
 	growth := int64(kept*f.decimalSums) * 10 * memoryDecimalGroup
 	if g.bounded && bytes+growth > int64(g.env.exec.session.workMem)-g.resident || !g.charge.tryReserveDirect(bytes) {
@@ -338,7 +359,7 @@ func (g *pipelineGroups) accumulate(r *typedReader, kept int) error {
 			return err
 		}
 	}
-	m.Charge(int64(kept) * r.cost)
+	m.Charge(int64(kept)*r.cost + g.fold.hashCharge)
 	d := g.fold.dense
 	if err := d.accumulate(nil, 0, r.batch.rows, g.table, m); err != nil {
 		return err

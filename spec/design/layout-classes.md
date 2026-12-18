@@ -512,7 +512,7 @@ across that boundary. Storage-backed inputs keep their existing page
 lifetime and offsets. A reduction may read either source, with no need
 to encode an intermediate column as a page or expand it into a row.
 
-Computed aggregate operands, numeric predicates and streaming projections
+Computed aggregate operands, predicates and streaming projections
 share this representation. Keep the same admission, reservation and
 replay boundaries as the existing columnar attempt
 ([memory.md §5.4](memory.md#54-lanes)). This changes no SQL type, cost,
@@ -520,7 +520,7 @@ file byte or cross-core eligibility rule.
 
 **Go numeric expression evaluation.** Bind a bounded tree of resolved
 numeric operations to scratch columns. Bind parameters anew on every
-execution. Limit each tree or set of trees bound together to 64 numeric
+execution. Limit each tree or set of trees bound together to 64 shared
 scratch columns and the streaming projection to 64 outputs. Larger
 expressions can still use ordinary evaluation. Share numeric inputs
 across computed predicates and outputs in a streaming scan.
@@ -583,7 +583,7 @@ headroom after each pull because the parent shares the meter. A failed
 speculative batch replays in scan order only as far as demanded.
 
 An eligible [whole-table aggregate](cost.md#whole-table-aggregation-across-one-inline-relation)
-can borrow the producer's numeric slots and selection for one scan batch.
+can borrow the producer's slots and selection for one scan batch.
 Apply the residual WHERE to the inner window, evaluate aggregate operands
 only on its survivors, then reduce directly into the running accumulators.
 Preserve scan order for floating-point sums and tied extrema. Only commit
@@ -603,6 +603,26 @@ in scan order once. Narrow the selection at each stage's WHERE and
 window before computing that stage's projections. A declined batch must
 leave all earlier selections and window counters available for ordered
 replay. The final reader still feeds the same grouped or whole-table fold.
+
+**Go text in typed pipelines.** For a scalar text column with class
+equality, a scratch slot may borrow validated UTF-8 payloads from plain
+or dictionary-encoded inline spans. Resolve codes within their leaf.
+Keep NULL distinct from a present empty span. Projections and aliases
+forward those views, including through reverse scans. Convert to owned
+text only when exposing a value or keeping a group representative.
+Materialized relations keep their existing ownership and charge rules.
+An external, compressed or otherwise unsupported span returns the
+uncommitted window to ordered pulls.
+
+Use the same selection, three-valued logic and reached-branch charges
+for text comparisons, NULL tests and literal or bound prefix LIKE.
+Count present text from its NULL bitmap. For single or composite keys,
+compare exact bytes, charge hash work by payload bytes per survivor and
+reserve payload space once per new group. Probe before committing the
+batch so a spill replays from the same position as a numeric fold.
+Text expressions that construct new strings and text extrema can use
+ordered evaluation. See `subquery/pipeline_chain.test` and the
+`leaf_pipeline_chain` NoREC comparison with materialized stages.
 
 **Go computed aggregate operands.** Reuse the WHERE selection for
 numeric expressions that are safe to evaluate speculatively. A batch

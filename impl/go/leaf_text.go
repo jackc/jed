@@ -5,9 +5,10 @@ import "math/bits"
 // One test, rebound at each leaf. Cache only dictionary results, never
 // page slices. Plain regions read the reached positions directly.
 type leafBytes struct {
-	atom *spanAtom
-	dw   int
-	dict []byteTestResult
+	atom  *spanAtom
+	input *typedExpr // native reader, otherwise a packed region
+	dw    int
+	dict  []byteTestResult
 }
 
 type byteTestResult struct {
@@ -75,14 +76,26 @@ func (p *leafBytes) at(r *paxRegion, i int) byteTestResult {
 }
 
 func (p *leafBytes) eval(b *predicateBatch, active *[4]uint64) leafTruth {
-	r := &b.regions[p.atom.col]
+	var r *paxRegion
+	var text *[typedBatchRows][]byte
+	if p.input != nil {
+		text = b.native.columns[p.input.slot].text
+	} else {
+		r = &b.regions[p.atom.col]
+	}
 	var result leafTruth
 	for j, word := range active {
 		for word != 0 {
 			k := bits.LeadingZeros64(word)
 			bit := uint64(1) << 63 >> k
 			word &^= bit
-			v := p.at(r, b.first+64*j+k)
+			var v byteTestResult
+			if text != nil {
+				payload := text[64*j+k]
+				v = p.compare(payload, payload == nil)
+			} else {
+				v = p.at(r, b.first+64*j+k)
+			}
 			b.charge += v.extra
 			if b.perRow != nil {
 				b.perRow[64*j+k] += v.extra

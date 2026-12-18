@@ -1,5 +1,5 @@
 # Inline chains of filters, windows and projections (cost.md §3).
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.subquery_scalar, query.cte, query.table_alias, query.aggregates, query.group_by, query.having, expr.arithmetic, expr.like, types.i32, types.i64, types.text, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_pk_scan, query.limit, query.offset, query.limit_short_circuit, query.derived_table, query.subquery_scalar, query.cte, query.table_alias, query.aggregates, query.group_by, query.having, expr.arithmetic, expr.like, expr.text_concat, query.logical_connectives, query.is_null, types.i32, types.i64, types.text, resource.cost_metering
 
 statement ok
 CREATE TABLE pipe_c (id i32 PRIMARY KEY, x i32, tag text)
@@ -64,3 +64,36 @@ WITH a AS (SELECT x*2 AS v FROM pipe_c), b AS (SELECT v+1 AS w FROM a) SELECT (S
 ----
 43
 38
+
+statement ok
+INSERT INTO pipe_c VALUES (7,7,''),(8,8,NULL),(9,9,'東'),(10,10,'東京'),(11,11,'東'),(12,12,'blue')
+
+# Descending windows pass empty, NULL and multibyte keys through aliases.
+query TIIII nosort
+WITH a AS (SELECT tag AS name,id,x*2 AS v FROM pipe_c ORDER BY id DESC LIMIT 10 OFFSET 1), b AS (SELECT v+1 AS w,id%2 AS bucket,name AS k FROM a WHERE name IS NULL OR name LIKE '東%' OR name<'green' LIMIT 7 OFFSET 1) SELECT k||'!',bucket,count(*),count(k),sum(z) FROM (SELECT k,bucket,w*2 AS z FROM b WHERE k IS NULL OR k<>'red') c GROUP BY k,bucket ORDER BY k,bucket
+----
+!
+1
+1
+1
+30
+blue!
+1
+2
+2
+36
+東!
+1
+1
+1
+38
+東京!
+0
+1
+1
+42
+NULL
+0
+1
+0
+34

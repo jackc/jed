@@ -238,7 +238,7 @@
 #   leaf_group — grouped packed folds agree with expression keys across widths and cardinalities.
 #   leaf_dense_group — direct integer grouping agrees with expression keys across a late key collision.
 #   leaf_project — bare column selections agree with expression projections.
-#   leaf_pipeline_chain — independent windows across nested filters and projections.
+#   leaf_pipeline_chain — independent windows across nested numeric and text projections.
 #   leaf_pipeline_group — inline grouping versus a materialized CASE predicate.
 #   leaf_pipeline_aggregate — streaming reductions versus materialization and CASE.
 #   leaf_pipeline — compare two independent windows with a materialized control.
@@ -7136,6 +7136,25 @@ def gen_leaf_pipeline_chain(seed)
     tail = "GROUP BY g ORDER BY g"
     q(out, "IIIIII", "WITH a AS (#{scan}), b AS (#{middle}) #{fold} FROM (#{last}) c WHERE #{test} #{tail}", expected)
     q(out, "IIIIII", "WITH a AS MATERIALIZED (#{scan}), b AS MATERIALIZED (#{middle}), c AS MATERIALIZED (#{last}) #{fold} FROM c WHERE CASE WHEN #{test} THEN TRUE ELSE FALSE END #{tail}", expected)
+
+    # Even seeds mix unique plain spans with the repeated dictionary
+    # values. Compare the projected keys with a materialized CASE filter.
+    scan = "SELECT id,s AS tag,v*2 AS z FROM t ORDER BY id #{dir} LIMIT 943 OFFSET 59"
+    test = "tag IS NULL OR tag LIKE '東%' OR tag<'red'"
+    middle = "SELECT tag AS name,id%5 AS bucket,z+id AS w FROM a WHERE #{test} LIMIT 483 OFFSET 39"
+    last = "SELECT w*2 AS n,bucket,name FROM b WHERE name IS NULL OR name<>'東' OFFSET 15"
+    fold = "SELECT name,bucket,count(*),count(name),sum(n)"
+    tail = "GROUP BY name,bucket ORDER BY name,bucket"
+    matches = input.drop(59).take(943).select { |_, _, s, _| !s || s.start_with?("東") || s < "red" }
+    kept = matches.drop(39).take(483).reject { |_, _, s, _| s == "東" }.drop(15)
+    groups = kept.group_by { |id, _, s, _| [s, id % 5] }
+    expected = groups.sort_by { |(s, bucket), _| [s ? 0 : 1, s, bucket] }.flat_map do |(s, bucket), group|
+      values = group.filter_map { |id, _, _, v| (v * 2 + id) * 2 if v }
+      [s, bucket, group.size, s ? group.size : 0, values.empty? ? nil : values.sum].map(&str)
+    end
+    q(out, "TIIII", "WITH a AS (#{scan}), b AS (#{middle}) #{fold} FROM (#{last}) c #{tail}", expected)
+    control = middle.sub(test, "CASE WHEN #{test} THEN TRUE ELSE FALSE END")
+    q(out, "TIIII", "WITH a AS MATERIALIZED (#{scan}), b AS MATERIALIZED (#{control}), c AS MATERIALIZED (#{last}) #{fold} FROM c #{tail}", expected)
   end
   out.join("\n") + "\n"
 end
