@@ -242,6 +242,7 @@
 #   leaf_small — int16 key and value columns use the same relations as int64.
 #   leaf_float — stored floats vs computed values in comparisons, groups and top-k.
 #   leaf_float_group — bare float grouping keys vs keys computed by adding zero.
+#   leaf_float_operand — native and promoted float arithmetic vs ordinary aggregation.
 #   leaf_operand — shared arithmetic operands vs an ordinary aggregate filter.
 #   leaf_expr_group — computed keys vs the same keys with a no-op aggregate filter.
 #   leaf_multi_group — mixed key tuples vs equivalent expressions.
@@ -454,6 +455,7 @@ DISK_SCENARIOS = {
   "leaf_dense_group" => [{}],
   "leaf_hash_group" => [{}],
   "leaf_text" => [{}],
+  "leaf_float_operand" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_operand" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_expr_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }, { "JED_CONFORMANCE_WORK_MEM" => "1" }],
   "leaf_multi_group" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "16384" }],
@@ -7117,6 +7119,48 @@ def gen_leaf_stream(seed)
   out.join("\n") + "\n"
 end
 
+# Integer-valued floats and power-of-two divisors keep each intermediate
+# and total exact. A zero divisor is only present outside the selection.
+def gen_leaf_float_operand(seed)
+  rng = Random.new(seed)
+  req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+           query.aggregates query.aggregate_filter query.group_by query.order_by
+           query.logical_connectives query.comparison_order expr.arithmetic
+           types.i32 types.f32 types.f64 null.three_valued]
+  out = header(seed, req, "float operand batches versus ordinary aggregation")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, a f32, b f32, x f64, y f64)")
+  rows = Array.new(1097) do |i|
+    a = rng.rand(9).zero? ? nil : rng.rand(-30..30)
+    b = rng.rand(13).zero? ? nil : rng.rand(-7..7)
+    x = rng.rand(11).zero? ? nil : rng.rand(-40..40)
+    [i, rng.rand(seed.even? ? 4 : 61), a, b, x, [-4, -1, 0, 1, 2, 8].sample(random: rng)]
+  end
+  rows.each_slice(200) do |chunk|
+    tuples = chunk.map { |row| "(#{row.map { |v| v || 'NULL' }.join(', ')})" }
+    stmt(out, "INSERT INTO t VALUES #{tuples.join(', ')}")
+  end
+  kept = rows.select { |_, _, a, _, x, y| y != 0 && ((a && a < 0) || (x && x > 0)) }
+  [false, true].each do |grouped|
+    expected = kept.group_by { |row| row[1] if grouped }.sort_by(&:first).flat_map do |k, group|
+      products = group.filter_map { |_, _, a, b, _, _| a * b if a && b }
+      ratios = group.filter_map { |_, _, _, _, x, y| x.fdiv(y) if x }
+      plus = group.filter_map { |_, _, a, _, _, y| a + y if a }
+      minus = group.filter_map { |_, _, _, b, x, _| x - b if x && b }
+      vs = [group.size, products.size, products.empty? ? nil : products.sum,
+            ratios.empty? ? nil : ratios.sum, plus.min, minus.max]
+      vs.unshift(k) if grouped
+      vs.map { |v| v.nil? ? "NULL" : v.to_s }
+    end
+    ["", " FILTER (WHERE TRUE)"].each do |filter|
+      sql = "SELECT #{grouped ? 'k, ' : ''}count(*)#{filter}, count(a*b), sum(a*b), " \
+            "sum(x/y), min(a+y), max(x-b) FROM t WHERE y<>0 AND (a<0 OR x>0)"
+      sql += " GROUP BY k ORDER BY k" if grouped
+      q(out, grouped ? "IIIRRRR" : "IIRRRR", sql, expected)
+    end
+  end
+  out.join("\n") + "\n"
+end
+
 # The unfiltered aggregate shares products across reductions. A no-op
 # aggregate FILTER forces the same query through ordinary row evaluation.
 def gen_leaf_operand(seed)
@@ -9029,6 +9073,7 @@ SCENARIOS = {
   "leaf_dense_group" => method(:gen_leaf_dense_group),
   "leaf_hash_group" => method(:gen_leaf_hash_group),
   "leaf_text" => method(:gen_leaf_text),
+  "leaf_float_operand" => method(:gen_leaf_float_operand),
   "leaf_operand" => method(:gen_leaf_operand),
   "leaf_expr_group" => method(:gen_leaf_expr_group),
   "leaf_multi_group" => method(:gen_leaf_multi_group),

@@ -39,8 +39,8 @@ and `counts`. The `full_scan_logic_` queries use them for `nullable`,
 `nested` and `empty`. All `full_scan_group_`, `full_scan_text_`,
 `full_scan_prefix_`, `full_scan_project_`, `full_scan_stream_`,
 `full_scan_sort_`, `full_scan_small_`, `full_scan_wide_`, `full_scan_float_`,
-`full_scan_fgroup_`, `full_scan_tgroup_`, `full_scan_mgroup_`, `full_scan_egroup_` and
-`full_scan_operand_` queries use 100,000-row scratch tables.
+`full_scan_fgroup_`, `full_scan_tgroup_`, `full_scan_mgroup_`, `full_scan_egroup_`,
+`full_scan_operand_` and `full_scan_foperand_` queries use 100,000-row scratch tables.
 The exceptions and all other queries read one million rows from
 `large.orders`. See
 [layout-classes.md §7.6](layout-classes.md#76-how-a-core-may-vectorize-and-what-each-route-costs)
@@ -965,6 +965,41 @@ microseconds.
 | `full_scan_prefix_like` | 501 | 266.0 | 269.5 | 268.8 |
 | `full_scan_project_text` | 201 | 767.3 | 762.9 | 766.0 |
 | `full_scan_stream_first` | 100,001 | 1.492 | 1.429 | 1.441 |
+
+**Go floating-point operand arithmetic (2026-12-18).** Compare
+`1d6052f15` with direct SIMD arithmetic feeding the existing ordered
+reductions. Each query scans 100,000 rows. Times are median microseconds
+per query over five alternating pairs, excluding setup, on Go 1.28rc1,
+Linux amd64, Core Ultra 9 285K, CPU 0, `CGO_ENABLED=0`. All twelve
+checksums matched in every pair.
+
+| Query | Workload | Before | After | Speedup | Hardware vs emulated |
+|---|---|---:|---:|---:|---:|
+| `full_scan_foperand_real` | SUM of a real product | 2,705 | 539 | 5.02× | 13.91× |
+| `full_scan_foperand_shared` | COUNT, SUM, AVG, MIN and MAX of a real product | 3,398 | 1,034 | 3.29× | 9.59× |
+| `full_scan_operand_float` | Four reductions on a double precision product | 2,813 | 607 | 4.63× | 27.23× |
+| `full_scan_foperand_divide` | Double precision division with zero divisors filtered out | 2,742 | 898 | 3.05× | 25.03× |
+| `full_scan_foperand_mixed` | Mixed-width multiplication, addition and subtraction | 4,385 | 1,289 | 3.40× | 32.87× |
+| `full_scan_foperand_constant` | SUM of a double precision column times a constant | 10,322 | 378 | 27.32× | 28.78× |
+| `full_scan_foperand_groups` | Five real product reductions across four groups | 4,120 | 1,816 | 2.27× | 13.93× |
+| `full_scan_foperand_dense` | Five double precision product reductions across 257 filtered groups | 2,924 | 2,032 | 1.44× | 12.28× |
+
+The constant case also avoids a per-row numeric literal cast. The last
+column compares the same binary on hardware and with software emulation
+in `mise run bench:go-leaves`. All 169 checksums matched. These queries
+vectorize independent arithmetic operations. Each group's SUM and AVG
+still consume rounded products in scan order.
+
+The controls `full_scan_egroup_float`, `full_scan_fgroup_real_four`,
+`full_scan_operand_fused` and `full_scan_operand_case` moved −0.4%,
+−0.5%, −3.0% and +3.6%. The CASE control remained 3.2% slower in seven
+longer runs with ten warmups. The short run's 5.1% hardware slowdown
+against emulation on `full_scan_prefix_unique` did not persist.
+
+| Query | Iterations | Before | After | Emulated |
+|---|---:|---:|---:|---:|
+| `full_scan_operand_case` | 31 | 4,172 | 4,307 | 8,011 |
+| `full_scan_prefix_unique` | 151 | 1,178 | 1,180 | 1,195 |
 
 **GiST storage.** `mise run bench:gist` runs the three core workers sequentially over
 [one shared workload](../../bench/corpus/gist.toml). Each generates a compact image with

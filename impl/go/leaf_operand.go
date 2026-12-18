@@ -11,12 +11,14 @@ import (
 // plan sees the extra ordinals. Record replay uses the original expressions.
 type operandBatch struct {
 	*leafExpressions
-	types   []colType
-	results []paxRegion
-	slots   []int // result slot for each general expression
-	pairs   []operandPair32
-	sources []*operandInput32
-	charge  int64 // pair operations per selected row
+	types        []colType
+	results      []paxRegion
+	slots        []int // result slot for each general expression
+	pairs        []operandPair32
+	sources      []*operandInput32
+	floatPairs   []floatOperandPair
+	floatSources []*floatOperandInput
+	charge       int64 // pair operations per selected row
 }
 
 func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandBatch, []aggSpec, []colType) {
@@ -31,7 +33,7 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 		if e == nil || e.kind == reColumn {
 			continue
 		}
-		if s.operandScalar == nil || !packedExpression(e) {
+		if s.operandScalar == nil {
 			return nil, nil, nil
 		}
 		ty := *s.operandScalar
@@ -65,6 +67,7 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 		}
 		return sources[c]
 	}
+	floatInputs := make(map[floatInputKey]*floatOperandInput)
 	for j, e := range exprs {
 		ty := extended[len(types)+j].Scalar
 		w := ty.classBodyWidth()
@@ -74,6 +77,13 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 			b.charge += copies[j] * operatorCost(e.op.catalogName())
 			continue
 		}
+		if ty.IsFloat() && ty == e.result {
+			if charge, ok := b.bindFloatPair(e, &b.results[j], floatInputs, env); ok {
+				b.charge += copies[j] * charge
+				continue
+			}
+		}
+		// Remaining trees must pass bindLeafExpressions' speculative allowlist.
 		collectTouched(e, 0, reads)
 		general = append(general, e)
 		uses = append(uses, copies[j])
@@ -99,6 +109,12 @@ func (b *operandBatch) bind(l *paxLeaf) bool {
 			return false
 		}
 	}
+	for _, src := range b.floatSources {
+		r := &l.regions[src.col]
+		if r.body == nil || r.isFOR || r.width != b.types[src.col].Scalar.classBodyWidth() {
+			return false
+		}
+	}
 	return b.leafExpressions.bind(l)
 }
 
@@ -119,6 +135,14 @@ func (b *operandBatch) prepare(l *paxLeaf, first, end int, selected [4]uint64, k
 	}
 	for j := range b.pairs {
 		if !b.pairs[j].compute(l.regions, first, end, selected) {
+			return 0, false
+		}
+	}
+	for _, src := range b.floatSources {
+		src.load(&l.regions[src.col], first, end)
+	}
+	for j := range b.floatPairs {
+		if !b.floatPairs[j].compute(end-first, selected) {
 			return 0, false
 		}
 	}

@@ -242,8 +242,9 @@ already-represented binary64 value.
 
 `f64 ⊕ f64 → f64` for `+ − * /` and unary `−` (and `%`/`mod`, IEEE `fmod`, exact).
 Each is the IEEE 754 correctly-rounded operation (round-ties-to-even), evaluated **one
-operator per expression node** in the tree-walking evaluator. Division by zero traps `22012`;
-a finite result that overflows binary64 traps `22003`, and a `*` or `/` result that underflows
+operator per expression node** in both the ordinary evaluator and packed kernels.
+A zero divisor traps `22012` except for a NaN numerator (§3). Finite overflow
+traps `22003`, and a `*` or `/` result that underflows
 to zero from non-zero operands traps `22003` (§3) — at the result width, so `f32` arithmetic
 underflows at the binary32 range (`1e-45::float4 / 2::float4`). Operands that are already
 Inf/NaN propagate (no trap) per IEEE.
@@ -255,11 +256,17 @@ core silently changes the computation. The disciplines, pinned here as a §8-sty
 1. **No FMA contraction.** A compiler may fuse `a*b + c` into one rounding (an FMA), changing
    the result. Rust and TS do not contract by default. **Go does** — its spec permits fusion
    and the gc compiler emits an FMA for `(Mul x y) + z` on ARM64 (always) and amd64
-   (`GOAMD64≥v3`), so the same source would diverge across platforms (a G3 break). jed's
-   float arithmetic lives in the **tree-walking evaluator**, where each operator is a separate
-   node that writes its rounded result to a value before the next node consumes it — fusion is
-   structurally impossible across that boundary. Any hand-written numeric kernel (the §8
-   transcendentals, the §7 accumulator) that computes `a*b+c` in one Go expression **must**
+   (`GOAMD64≥v3`), so the same source would diverge across platforms (a G3 break). The
+   tree-walking evaluator writes each operator's rounded result to a value
+   before the next node consumes it. The Go SIMD operand kernels write
+   rounded IEEE slots before the ordered reduction reads them. In
+   [the operand corpus](../conformance/suites/query/float_operand_packed.test),
+   the binary64 product `1e308 * 2` must raise `22003` even when the running
+   sum is `-1.5e308`. Fusing the two operations would instead return about
+   `5e307`. The §7 exception for accumulation order covers only the fold of
+   operand values that have already passed these checks.
+   Any hand-written numeric kernel (the §8 transcendentals, the §7
+   accumulator) that computes `a*b+c` in one Go expression **must**
    defeat fusion with the spec-blessed barrier `f64(a*b) + c` (a named intermediate is
    *not* a guaranteed barrier).
 2. **No x87 extended precision** (modern SSE2/ARM64/WASM scalar f64 — a build note, not a code

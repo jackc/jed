@@ -1,0 +1,172 @@
+# Floating-point operands round before accumulation. Only selected,
+# non-NULL input pairs can raise operand errors.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.comparison_order, query.logical_connectives, query.is_null, query.set_returning, types.i32, types.f32, types.f64, cast.operator, cast.string_literal, expr.arithmetic, expr.case, null.three_valued, error.overflow_trap, resource.cost_metering
+
+statement ok
+CREATE TABLE pairs (id i32 PRIMARY KEY, a f32, b f32, x f64, y f64)
+
+statement ok
+INSERT INTO pairs VALUES (1,1.5,2,10,2),(2,-2,4,2,-4),(3,NULL,1,1,2),(4,0,NULL,NULL,1),(5,'-0',1,'-0',1),(6,4,2,4,NULL)
+
+# One page, six reads, five operators and five increments per row,
+# then one result row. The product is shared across all five aggregates.
+# cost: 68
+query IRRRR nosort
+SELECT count(a*b),sum(a*b),avg(a*b),min(a*b),max(a*b) FROM pairs
+----
+4
+3
+0.75
+-8
+8
+
+query RRRRRR nosort
+SELECT sum(x/y),sum(y-x),sum(x+y),avg(x*y),min(a*y),max(x*b) FROM pairs
+----
+5
+-12
+14
+3.5
+-0
+20
+
+query RRRR nosort
+SELECT sum(x/2.0::f64),min(2.0::f32*b),max(a+1.0::f32),sum(y-a) FROM pairs WHERE b>0 AND y<>0
+----
+6.5
+2
+2.5
+-0.5
+
+statement ok
+INSERT INTO pairs VALUES (7,'3e38',2,'1e308',2),(8,'1e-45',0.25,'5e-324',0.25),(9,1,'-0',1,0),(10,'NaN',0,'NaN','-0'),(11,'Infinity',2,'-Infinity',2),(12,1,'Infinity',1,'-Infinity'),(13,NULL,0,NULL,0)
+
+statement error 22003
+SELECT count(a*b) FROM pairs WHERE id=7
+
+statement error 22003
+SELECT sum(x*y) FROM pairs WHERE id=7
+
+statement error 22003
+SELECT max(a*b) FROM pairs WHERE id=8
+
+statement error 22003
+SELECT min(x*y) FROM pairs WHERE id=8
+
+statement error 22012
+SELECT sum(a/b) FROM pairs WHERE id=9
+
+statement error 22012
+SELECT max(x/y) FROM pairs WHERE id=9
+
+query RRRR nosort
+SELECT sum(a/b),sum(x/y),min(a/b),max(x/y) FROM pairs WHERE id>=10
+----
+NaN
+NaN
+0
+NaN
+
+query RRRR nosort
+SELECT min(a/b),max(a/b),min(x/y),max(x/y) FROM pairs WHERE id=12
+----
+0
+0
+-0
+-0
+
+query IRRR nosort
+SELECT count(a/b),sum(x/y),min(a*b),max(x*y) FROM pairs WHERE id<7 OR id=13
+----
+4
+5
+-8
+20
+
+# Wider result avoids the overflow of the binary32 product.
+query R nosort
+SELECT sum(a*y) FROM pairs WHERE id=7
+----
+6.0000000109955115e+38
+
+# The first product cannot cancel an overflow in the second product.
+# Fusing multiply-add into the running total would incorrectly succeed.
+statement ok
+CREATE TABLE cancel (id i32 PRIMARY KEY, x f64, y f64)
+
+statement ok
+INSERT INTO cancel VALUES (1,'-1.5e308',1),(2,'1e308',2)
+
+statement error 22003
+SELECT sum(x*y) FROM cancel
+
+statement ok
+CREATE TABLE batches (id i32 PRIMARY KEY, k i32, a f32, b f32, x f64, y f64)
+
+statement ok
+INSERT INTO batches SELECT g,g%5,CASE WHEN g%17=0 THEN NULL ELSE (g%13-6)::f32 END,(g%7-3)::f32,CASE WHEN g%23=0 THEN NULL ELSE (g%41-20)::f64 END,CASE WHEN g%4=0 THEN 0::f64 ELSE 2::f64 END FROM generate_series(1,2603) AS g
+
+query IIRRRR nosort
+SELECT k,count(a*b),sum(a*b),sum(x/y),min(a+y),max(x-b) FROM batches WHERE y<>0 GROUP BY k ORDER BY k
+----
+0
+367
+18
+-29.5
+-4
+23
+1
+368
+-34
+-19.5
+-4
+23
+2
+367
+-14
+-17
+-4
+23
+3
+369
+-5
+12.5
+-4
+23
+4
+367
+-62
+-3.5
+-4
+23
+
+query IIRRRR nosort
+SELECT k%3,count(*),sum(a*x),avg(x*y),min(b-y),max(a+b) FROM batches WHERE a<0 OR x>0 GROUP BY k%3 ORDER BY 1
+----
+0
+724
+7185
+6.183875530410184
+-5
+9
+1
+723
+7633
+6.005698005698005
+-5
+9
+2
+363
+4116
+5.706214689265536
+-5
+9
+
+query IRRRR nosort
+SELECT count(*),sum(x/y),min(a*b),max(a*b),avg(x+y) FROM batches WHERE y<>0 AND x>100
+----
+0
+NULL
+NULL
+NULL
+NULL

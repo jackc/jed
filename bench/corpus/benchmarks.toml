@@ -3081,6 +3081,125 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_foperand_real"
+description = "Ordered real product sum"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(a*b)::text FROM readings"
+warmup = 3
+iterations = 11
+seed = 4711
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, a real, b real)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%19=0 THEN NULL ELSE (g%251-125)::real END, (g%17-8)::real FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_foperand_shared"
+description = "Five reductions sharing a real product"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(a*b), sum(a*b)::text, avg(a*b)::text, min(a*b)::text, max(a*b)::text FROM readings"
+warmup = 3
+iterations = 11
+seed = 4712
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, a real, b real)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%19=0 THEN NULL ELSE (g%251-125)::real END, (g%17-8)::real FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_foperand_divide"
+description = "Filtered double division with zero divisors outside the selection"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(x/y), sum(x/y)::text, min(x/y)::text, max(x/y)::text FROM readings WHERE y<>0"
+warmup = 3
+iterations = 11
+seed = 4713
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, x double precision, y double precision)",
+  "INSERT INTO readings SELECT g, (g%251-125)::double precision, CASE WHEN g%11=0 THEN NULL ELSE (g%17-8)::double precision END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_foperand_mixed"
+description = "Promoted operands for addition, subtraction and multiplication"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(x*a)::text, min(a+x)::text, max(x-a)::text FROM readings WHERE a>0 OR x<0"
+warmup = 3
+iterations = 11
+seed = 4714
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, a real, x double precision)",
+  "INSERT INTO readings SELECT g, (g%71-35)::real, (g%251-125)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_foperand_constant"
+description = "Double precision products with a constant factor"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(x*1.25::double precision)::text FROM readings"
+warmup = 3
+iterations = 11
+seed = 4715
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, x double precision, y double precision)",
+  "INSERT INTO readings SELECT g, (g%251-125)::double precision, CASE WHEN g%11=0 THEN NULL ELSE (g%17-8)::double precision END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_foperand_groups"
+description = "Five reductions on a product in four groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(a*b), sum(a*b)::text, avg(a*b)::text, min(a*b)::text, max(a*b)::text FROM readings GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4716
+expect_rows_per_iter = 4
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, a real, b real, k integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%19=0 THEN NULL ELSE (g%251-125)::real END, (g%17-8)::real, g%4 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "full_scan_foperand_dense"
+description = "Double products in 257 filtered groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(x*y), sum(x*y)::text, avg(x*y)::text, min(x*y)::text, max(x*y)::text FROM readings WHERE y>0 GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 4717
+expect_rows_per_iter = 257
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, x double precision, y double precision, k integer)",
+  "INSERT INTO readings SELECT g, (g%251-125)::double precision, CASE WHEN g%11=0 THEN NULL ELSE (g%17-8)::double precision END, g%257 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_operand_product"
 description = "Integer product with nullable factors"
 dataset = "scratch"

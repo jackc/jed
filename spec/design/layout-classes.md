@@ -509,6 +509,16 @@ committing the batch. If a result, cost or reservation cannot be
 admitted, leave the accumulators untouched and resume record evaluation.
 The whole scan remains an attempt under [cost.md](cost.md) §6.1.
 
+**Go floating-point operands.** Compute independent `+`, `-`, `*` and
+`/` results at the resolved width for pairs of floating-point columns
+or a column and a floating-point constant. Widen mixed pairs before
+the operation. Store each rounded result before reduction. Only selected,
+non-NULL positions can raise an error. Recheck possible exceptions with
+the [scalar arithmetic rules](float.md#5-arithmetic--the-correctly-rounded-kernel)
+and decline the batch on a trap. SUM and AVG continue the original
+accumulator in physical scan order within each group, including across
+batches and spill. Never combine partial sums by SIMD lane.
+
 **Go selection bitmaps.** Integer and float comparisons, stored byte comparisons
 and scalar NULL tests produce the same batch of truth values for
 projections, blocking sorts and grouped or ungrouped numeric aggregates.
