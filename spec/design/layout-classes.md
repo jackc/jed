@@ -606,6 +606,16 @@ top-k, retain the best k positions in a heap. Apply OFFSET and LIMIT
 before projection and gather at most one output block at a time.
 Collated and computed order keys keep their existing sorters.
 
+An ordered reader may keep its typed filter and sort when only some
+outputs bind to native slots. Slice the sorted positions first. For each
+requested row, expose the inputs needed by the remaining expressions to
+the ordinary evaluator in private scratch. Consume results and charge
+each expression in select-list order, including conditional work, so a
+failure leaves later expressions uncharged. A speculative native trap
+replays the block on demand in this same order. Retained results must
+outlive the scratch. Projections with batchable host calls keep their
+existing prefetch path.
+
 Consumers include single-input filters, projections and reductions. For a spillable
 aggregate, keep the batches only while the logical spool fits both
 budgets. If it does not fit, replay its rows through normal admission

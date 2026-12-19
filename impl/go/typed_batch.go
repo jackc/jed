@@ -114,7 +114,7 @@ func typedLayout(t *colType) (layoutClass, bool) {
 }
 
 type executionPaths struct {
-	packedProjectionRows                                              uint64
+	packedProjectionRows, mixedProjectionRows                         uint64
 	ordered, grouped, joined, conditional                             uint64
 	declinedShape, declinedLayout, declinedExpression, declinedBudget uint64
 	replayed, materializedRows, materializedBlocks, multiWindowProbes uint64

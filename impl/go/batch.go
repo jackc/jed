@@ -370,9 +370,9 @@ func admitAggRows(srows []storedRow, meter *costMeter) error {
 // under the query's LIMIT/OFFSET window as an emitProject buffer: the drive charges Guard, row_produced,
 // then the projection list per windowed row (the §3 asymmetry — only emitted rows are projected +
 // charged), exactly as for a scalar aggregate result, and the eager drive admits each output row and
-// releases the group rows (memory.md §5). aggWindowBounds mirrors the execSelectEmit windowBounds
-// closure (clamped in the i64 domain). Shared verbatim by the row (foldAggBatch) and columnar
-// (aggColumnar) fold paths, so emission + cost are identical either way.
+// releases the group rows (memory.md §5). Both foldAggBatch and aggColumnar
+// use the same window bounds as ordinary buffered projection, keeping
+// emission and cost identical across the three paths.
 // orderAggSyntheticRows is emitAggSyntheticRows after an ORDER BY over the groups of the unbounded
 // form: the eager aggregate branch's own stage — each order-expression value appended to its group
 // row and admitted, then the in-place sort (memory.md §5.4).
@@ -416,7 +416,7 @@ func orderAggSyntheticRows(plan *selectPlan, srows []storedRow, env *evalEnv, me
 }
 
 func emitAggSyntheticRows(plan *selectPlan, srows []storedRow) emitter {
-	start, end := aggWindowBounds(plan, int64(len(srows)))
+	start, end := plan.windowBounds(int64(len(srows)))
 	return emitter{src: srows, start: start, end: end, mode: emitProject}
 }
 
@@ -1354,24 +1354,6 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 		db.laneTools().typed.packedProjectionRows += uint64(lanes.owned.packedRows)
 	}
 	return emitter{cols: lanes.cols, projCols: projCols, start: 0, end: int64(lanes.rows), mode: emitColumnar, colCharge: charge}, true, nil
-}
-
-// aggWindowBounds computes the LIMIT/OFFSET [start,end) window over n synthetic rows, mirroring the
-// windowBounds closure in execSelectEmit — clamped in the i64 domain against the row count before
-// indexing so a huge LIMIT/OFFSET never truncates or panics (CLAUDE.md §8; grammar.md §9). A
-// whole-table aggregate with LIMIT 0 / OFFSET 1 therefore emits zero rows, like the scalar path.
-func aggWindowBounds(plan *selectPlan, n int64) (int64, int64) {
-	start := int64(0)
-	if plan.offset != nil && *plan.offset < n {
-		start = *plan.offset
-	} else if plan.offset != nil {
-		start = n
-	}
-	end := n
-	if plan.limit != nil && *plan.limit < n-start {
-		end = start + *plan.limit
-	}
-	return start, end
 }
 
 // newAccsForSpecs builds one accumulator per aggregate spec (whole-table or one group), via the same

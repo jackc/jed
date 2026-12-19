@@ -1183,23 +1183,6 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		}
 	}
 
-	// LIMIT / OFFSET window bounds over a result of n rows. Clamp in the i64 domain
-	// against the row count before indexing — never truncate a huge count (CLAUDE.md §8;
-	// spec/design/grammar.md §9). The counts are already non-negative (parser).
-	windowBounds := func(n int64) (int64, int64) {
-		start := int64(0)
-		if plan.offset != nil && *plan.offset < n {
-			start = *plan.offset
-		} else if plan.offset != nil {
-			start = n
-		}
-		end := n
-		if plan.limit != nil && *plan.limit < n-start {
-			end = start + *plan.limit
-		}
-		return start, end
-	}
-
 	// Build the emitter. The two paths differ in pipeline order (spec/design/grammar.md §11): without
 	// DISTINCT the window slices the sorted source rows and ONLY the windowed rows are projected (on
 	// emission); with DISTINCT every (sorted) filtered row is projected — dedup must see them all —
@@ -1634,12 +1617,12 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 			}
 			// The dedup already projected every grouped row (the §3 asymmetry, charged above), so
 			// emission is Identity — window + charge row_produced, deferred to the drive (streaming.md §4).
-			start, end := windowBounds(int64(len(distinctRows)))
+			start, end := plan.windowBounds(int64(len(distinctRows)))
 			em = emitter{final: distinctRows, start: start, end: end, mode: emitIdentity}
 		} else {
 			// Window then project on emission; only an emitted row charges row_produced + projection
 			// cost. Deferred to the drive (streaming.md §4).
-			start, end := windowBounds(int64(len(groupRows)))
+			start, end := plan.windowBounds(int64(len(groupRows)))
 			em = emitter{src: groupRows, start: start, end: end, mode: emitProject}
 		}
 	} else if plan.distinct {
@@ -1684,17 +1667,31 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		// LIMIT / OFFSET applies to the DISTINCT rows; only the emitted rows charge RowProduced
 		// (spec/design/cost.md §3). The rows were already projected for their dedup key (the §3
 		// asymmetry, charged above), so emission is Identity — deferred to the drive (streaming.md §4).
-		start, end := windowBounds(int64(len(distinctRows)))
+		start, end := plan.windowBounds(int64(len(distinctRows)))
 		em = emitter{final: distinctRows, start: start, end: end, mode: emitIdentity}
 	} else {
 		// Window the sorted rows BEFORE projection, so rows skipped by OFFSET or excluded by LIMIT
 		// accrue no row_produced/projection cost (they were still scanned + filtered above). Producing
 		// a row, and each projection-list evaluation, accrue cost on emission — deferred to the drive
 		// (streaming.md §4). (ORDER BY's sort comparisons are not metered — spec/design/cost.md §3.)
-		start, end := windowBounds(int64(len(rows)))
+		start, end := plan.windowBounds(int64(len(rows)))
 		em = emitter{src: rows, start: start, end: end, mode: emitProject}
 	}
 	return em, nil
+}
+
+// Clamp in the i64 domain before indexing. LIMIT and OFFSET are
+// nonnegative, but either may exceed the machine's index range.
+func (plan *selectPlan) windowBounds(n int64) (int64, int64) {
+	var start int64
+	if plan.offset != nil {
+		start = min(n, *plan.offset)
+	}
+	end := n
+	if plan.limit != nil {
+		end = start + min(n-start, *plan.limit)
+	}
+	return start, end
 }
 
 // ---- Uncorrelated subquery folding (spec/design/grammar.md §26) ----------------------

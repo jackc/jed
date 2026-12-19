@@ -7133,7 +7133,7 @@ end
 def gen_leaf_pipeline_chain(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.order_by query.order_by_pk_scan
              query.limit query.offset query.limit_short_circuit query.aggregates query.group_by expr.case expr.text_concat]
-  extra += %w[expr.coalesce expr.nullif cast.explicit types.i64 query.order_by_keys]
+  extra += %w[expr.coalesce expr.nullif cast.explicit types.i64 query.order_by_keys query.order_by_expr]
   out, rows, str = seed_leaf_projections(seed, "nested inline windows", extra)
   # Keep the control on the ordinary evaluator via a boolean CASE filter.
   vals = rows.map { |_, k, _, v| k.nil? || k.zero? || !v ? 1 : (v.to_f / k).truncate }
@@ -7145,6 +7145,13 @@ def gen_leaf_pipeline_chain(seed)
   expected = sorted.flat_map { |id, _, tag, _| [str.call(tag), id.to_s] }
   q(out, "TI", "WITH c AS MATERIALIZED (SELECT id,s FROM t) SELECT s,id FROM c ORDER BY s,id LIMIT 75 OFFSET 13", expected)
   q(out, "TI", "SELECT s,id FROM t ORDER BY s,id LIMIT 75 OFFSET 13", expected)
+  # A computed key uses the ordinary sorter. The direct key can keep the
+  # typed order and evaluate string concatenation only for the output window.
+  window = rows.select { |_, _, _, v| v && v >= 0 }.sort_by { |i, k, _, _| [k ? 0 : 1, k, i] }.drop(257).take(41)
+  expected = window.flat_map { |i, k, s, v| [i, k, s && s + "!", v * 2].map(&str) }
+  ["k", "k+0"].each do |key|
+    q(out, "IITI", "WITH c AS MATERIALIZED (SELECT id,k,s,v FROM t) SELECT id,k,s||'!',v*2 FROM c WHERE v>=0 ORDER BY #{key},id LIMIT 41 OFFSET 257", expected)
+  end
   [["ASC", rows], ["DESC", rows.reverse]].each do |dir, input|
     scan = "SELECT id,(k%47)*v AS z FROM t ORDER BY id #{dir} LIMIT 943 OFFSET 59"
     first = input.drop(59).take(943).filter_map do |id, k, _, v|

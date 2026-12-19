@@ -250,3 +250,50 @@ extrema moved +0.4% and updates +0.3%. Decimal SUM measured +2.4%, slower
 in four of six pairs with unchanged allocations. Its cause is unresolved.
 All 146 benchmark comparisons matched. The harness code section grew
 by 3,488 bytes.
+
+## Mixed projections after ordering
+
+The audit's top-ten query added `abs(x)` to two native outputs. The ordinary
+sorter already deferred the call to emission, but expanding 10,000 rows to
+reach that sorter cost more than the ten calls. Go now keeps the typed
+reader when the filter and direct order keys bind. It sorts positions,
+applies OFFSET and LIMIT, then gathers the output window in blocks of up to
+256. The logical reservation still covers all retained sort positions.
+
+Native output expressions share the block. On each pull, the remaining
+expressions read their inputs from a reusable row populated only at the
+referenced columns. Each conditional native expression in a mixed list
+tracks its own per-position work. A failure in the middle of the list
+leaves later charges uncommitted. A speculative native failure replays
+that block through the ordinary evaluator in output order. A parent
+materializing the result keeps owned slots, including copied text.
+
+This change covers ordered typed readers of derived tables and CTEs.
+Computed and collated sort keys, unsupported filters and projections
+eligible for host batch prefetch keep their existing paths. The binding
+limit of 64 output slots is unchanged.
+
+### Ordered projection measurements
+
+[Paired observations](../../bench/go-row-materialization/results/2026-12-18/mixed.tsv)
+compare c88808ed3 with this change on the same Linux amd64 host, Go
+1.28rc1, CGO disabled, CPU 0. The table gives medians of six alternating
+pairs (`long`). Both mixed queries improved in all six pairs. Allocated
+bytes include the harness and are cumulative per query.
+
+| Ordered projection | Before | After | Time change | Bytes before | Bytes after |
+|---|---:|---:|---:|---:|---:|
+| Top 10 with ABS, 10k inputs | 0.940 ms | 0.345 ms | −63.3% | 2,025,294 | 163,855 |
+| Top 10 with numeric CASE, 10k inputs | 0.359 ms | 0.353 ms | −1.6% | 188,280 | 188,312 |
+| Filtered text, LIMIT 300 OFFSET 513, 100k inputs | 20.708 ms | 8.015 ms | −61.3% | 28,839,006 | 4,549,703 |
+
+The CASE control replaces `abs(x)` in `control_mixed_order` with
+`CASE WHEN x<0 THEN -x ELSE x END`. Its checksums matched the ABS query.
+Four pairs of the 22 [Go controls](benchmarks.md#go-execution-controls)
+(`ctrl`) measured −61.8% and −60.0% for the two mixed queries. In six
+longer pairs (`recheck`), the grouped chain, shared numeric CTE and
+guarded division were within 0.7% of baseline. Primary-key misses
+(+1.9%, slower in five pairs) and shared mixed-width comparisons (+1.5%,
+slower in all six) warrant monitoring. Their causes are unresolved.
+All 160 comparisons matched on row counts and checksums. The harness
+code section grew by 3,200 bytes.

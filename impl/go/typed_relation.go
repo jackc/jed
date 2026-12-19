@@ -292,6 +292,7 @@ type typedReader struct {
 	typedExpressions
 	filter   *leafPredicate
 	roots    []*typedExpr
+	mixed    *mixedProjection
 	operands []colType
 	extrema  *textReductions
 	cost     int64
@@ -395,18 +396,8 @@ func bindTypedReader(p *selectPlan, env *evalEnv, types []colType) *typedReader 
 		if !r.bindAggregates(types) {
 			return nil
 		}
-	} else {
-		if len(p.projections) > maxTypedSlots {
-			return nil
-		}
-		for _, e := range p.projections {
-			x := r.bindProjection(e, types, env)
-			if x == nil {
-				return nil
-			}
-			r.roots = append(r.roots, x)
-			r.cost += x.cost
-		}
+	} else if !r.bindOutputs(types) {
+		return nil
 	}
 	return r
 }
@@ -452,7 +443,13 @@ func (r *typedReader) selectRows(m *costMeter) error {
 }
 
 func (r *typedReader) evaluate(active *[4]uint64) bool {
-	for _, x := range r.roots {
+	for j, x := range r.roots {
+		if r.mixed != nil && r.mixed.charges != nil {
+			r.batch.perRow = r.mixed.charges[j]
+			if r.batch.perRow != nil {
+				clear(r.batch.perRow[:])
+			}
+		}
 		if x != nil && x.eval(&r.batch, active) == nil {
 			return false
 		}
@@ -472,14 +469,8 @@ type typedProjection struct {
 // Slice the selection after filtering. Defer all projection, including
 // possible traps, until a consumer requests the corresponding block.
 func (r *typedReader) project() emitter {
-	skip, take := int64(0), int64(r.count)
-	if r.plan.offset != nil {
-		skip = min(*r.plan.offset, take)
-		take -= skip
-	}
-	if r.plan.limit != nil {
-		take = min(take, *r.plan.limit)
-	}
+	skip, end := r.plan.windowBounds(int64(r.count))
+	take := end - skip
 	if take != int64(r.count) {
 		left := take
 		for k := range r.selected {
@@ -509,7 +500,7 @@ func (p *typedProjection) next(m *costMeter, dest *typedRelation) ([]Value, erro
 		active := &p.selected[p.block]
 		if p.at == 0 {
 			p.loadBlock(b)
-			if p.branchBound > 0 {
+			if p.mixed == nil && p.branchBound > 0 {
 				if p.charges == nil {
 					p.charges = new([typedBatchRows]int64)
 				} else {
@@ -532,6 +523,9 @@ func (p *typedProjection) next(m *costMeter, dest *typedRelation) ([]Value, erro
 				return nil, err
 			}
 			m.Charge(costs.RowProduced)
+			if !p.replay && p.mixed != nil {
+				return p.emitMixed(b, i, m, dest)
+			}
 			if !p.replay {
 				cost := p.cost
 				if p.charges != nil {

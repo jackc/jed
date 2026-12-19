@@ -494,8 +494,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     The [executor audit](bench/go-row-materialization/results/2026-12-18/report.md) led to
     [direct predicate comparisons and compact block headers](spec/design/go-typed-execution.md#comparison-throughput-and-retained-blocks).
     [Bare projections](spec/design/go-typed-execution.md#bare-projections-into-owned-blocks)
-    now gather directly into owned blocks. Next, keep typed ordering for
-    mixed projections and admit resident CTE inputs to hash joins.
+    now gather directly into owned blocks. [Mixed projections](spec/design/go-typed-execution.md#mixed-projections-after-ordering)
+    keep typed ordering and evaluate remaining expressions on demand.
+    Next, admit resident CTE inputs to hash joins.
 
 ---
 

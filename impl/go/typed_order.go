@@ -135,13 +135,16 @@ func (r *typedReader) ordered(m *costMeter) (emitter, error) {
 			r.retained += n
 		}
 	}
-	r.count = keep
-	r.selected = make([][4]uint64, (keep+typedBatchRows-1)/typedBatchRows)
+	// Keep the reservation for all retained positions through emission,
+	// but gather only rows in the output window, even with a large OFFSET.
+	start, end := plan.windowBounds(int64(keep))
+	positions = positions[start:end]
+	r.count = len(positions)
+	r.selected = make([][4]uint64, (r.count+typedBatchRows-1)/typedBatchRows)
 	for k := range r.selected {
-		selectionWords(&r.selected[k], nil, min(typedBatchRows, keep-k*typedBatchRows), false)
+		selectionWords(&r.selected[k], nil, min(typedBatchRows, r.count-k*typedBatchRows), false)
 	}
-	em := r.project()
-	em.typed.order = positions
+	em := emitter{mode: emitTyped, typed: &typedProjection{typedReader: r, order: positions}, end: end - start}
 	r.env.exec.laneTools().typed.ordered++
 	return em, nil
 }
