@@ -4194,8 +4194,16 @@ same 10,000 nullable inputs. The second runs a predicate that keeps
 every row before materialization. Compare with `control_bare_filtered`
 for partial selections and `control_cte_filtered` for a self-join with
 a residual condition and ordered output. For 64-bit extrema compare
-`bool_filter_scan` (about 17% selected), `full_scan_wide_plain` (43%)
-and `control_wide_nullable` (86%). The latter two share their data.
+`bool_filter_scan` (about 17% selected), `full_scan_wide_plain` (43%),
+`control_wide_majority` (57%), `control_wide_nullable` (86%) and
+`control_wide_all` (100%). The four bigint controls share their data.
+The last reads a column with no missing values to exercise full batches.
+
+For [point bounds](go-typed-execution.md#point-bounds-and-dense-extrema),
+`point_lookup_pk_miss` spreads probes across the tree and returns a row
+about one time in ten. The `control_pk_gap` probes all miss in one gap
+between two populated ranges. Compare with `pk_point_tiny` for a hit on
+a single leaf and `control_pk_range` for a non-point scan.
 
 For [resident DISTINCT](go-typed-execution.md#resident-select-distinct),
 `mise run bench:go-distinct` times duplicate detection and position sorting

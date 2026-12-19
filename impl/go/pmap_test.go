@@ -8,6 +8,65 @@ import (
 	"testing"
 )
 
+// Empty SQL results cannot expose the insertion slot of a miss. Check
+// that packed and mutable leaves agree even outside the shared prefix.
+func TestPointLookupWindows(t *testing.T) {
+	keys := [][]byte{[]byte("pa"), []byte("pc"), []byte("pe")}
+	packed := &packedLeaf{n: 3, dirs: &paxLeaf{n: 3, keyLen: 2, keyPrefix: []byte("p"), keyBlob: []byte("ace")}}
+	leaves := []*pnode{{keys: keys}, {packed: packed}}
+	interior := &pnode{keys: keys}
+	for _, tc := range []struct {
+		key         string
+		first, last int
+	}{
+		{"o", 0, 0},
+		{"p", 0, 0},
+		{"pa", 0, 1},
+		{"pb", 1, 1},
+		{"pc", 1, 2},
+		{"pca", 2, 2},
+		{"pe", 2, 3},
+		{"pf", 3, 3},
+		{"q", 3, 3},
+	} {
+		// Independently encoded endpoints must also identify a point.
+		b := keyBound{lo: []byte(tc.key), loInc: true, hi: []byte(tc.key), hiInc: true}
+		for _, leaf := range leaves {
+			if first, last := b.entryWindow(leaf); first != tc.first || last != tc.last {
+				t.Fatalf("%q packed=%t: got [%d,%d), want [%d,%d)", tc.key, leaf.packed != nil, first, last, tc.first, tc.last)
+			}
+		}
+		// A matching separator descends to its right child.
+		if first, last := b.childWindow(interior); first != tc.last || last != tc.last {
+			t.Fatalf("%q: child window [%d,%d], want child %d", tc.key, first, last, tc.last)
+		}
+	}
+}
+
+// Range readers can start and end in the middle of a prefixed page.
+// Include an empty suffix and check both directory widths.
+func TestPMapPrefixedKeyRanges(t *testing.T) {
+	for _, l := range []paxLeaf{
+		{keyPrefix: []byte("ab"), keyLen: 4, keyBlob: []byte("123456")},
+		{keyPrefix: []byte("ab"), keyBlob: []byte("123"), dw: 2, keyEnd: []byte{0, 0, 0, 1, 0, 3}},
+		{keyPrefix: []byte("ab"), keyBlob: []byte("123"), dw: 4, keyEnd: []byte{0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 3}},
+	} {
+		for lo := 0; lo <= 3; lo++ {
+			for hi := lo; hi <= 3; hi++ {
+				got := l.keysRange(lo, hi, nil)
+				if len(got) != hi-lo {
+					t.Fatalf("range [%d,%d): got %d keys", lo, hi, len(got))
+				}
+				for j, key := range got {
+					if !bytes.Equal(key, l.key(lo+j)) || cap(key) != len(key) {
+						t.Fatalf("width %d range [%d,%d) key %d: %q cap %d", l.dw, lo, hi, j, key, cap(key))
+					}
+				}
+			}
+		}
+	}
+}
+
 // A small page cap so a few-thousand-entry map is several levels deep — exercises split,
 // merge-then-split, root growth and collapse (the in-RAM analog of page_size 256). pmW is a
 // realistic per-entry weight (8-byte key + an 8-byte i64 slot = 16 bytes, so a 240-byte leaf holds

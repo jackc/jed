@@ -816,17 +816,91 @@ at every density had slowed dense bigint scans by 8–12% in exploratory
 runs. The half-window cutoff is a local tuning choice and may have
 a different crossover on other CPUs.
 
-Two small regressions remain in `extended`. Dense nullable bigint
+Two small regressions remained in `extended`. Dense nullable bigint
 extrema took 149.1 µs versus 147.4 µs (+1.2%, slower in six pairs).
 The mostly absent primary-key lookup took 1,254 ns versus 1,228 ns
 (+2.2%, slower in five pairs). That lookup bypasses the block gather
-and reduction. The cause is unresolved. Neither allocation count
-changed. The partial text gather moved in both directions (−0.6%
+and reduction. Neither allocation count changed. The
+[follow-up](#point-bounds-and-dense-extrema) measures both paths again.
+The partial text gather moved in both directions (−0.6%
 in `final`, +0.7% in `recheck`).
 
 All 490 paired comparisons agreed on row counts and checksums.
 They cover four pairs for reproduction and the 50 controls, and
 six pairs each for `final`, `wide`, `recheck` and `extended`.
+
+## Point bounds and dense extrema
+
+For inclusive bounds with identical encoded endpoints, reuse the
+existing B-tree search primitives. When encoding a complete equality
+tuple, both endpoints can refer to the same immutable bytes.
+A probe equal to a separator descends to its right child. The leaf
+search returns one entry or an empty interval at the insertion
+position. Search a shared key prefix once per leaf. Keep the same
+range walk, residual predicates, node counts and
+[point descent charges](cost.md#index_fetch--a-point-descent-to-one-table-row)
+for both hits and misses. Exclusive bounds and composite prefixes
+keep the ordinary two-edge search.
+
+When a range reader or a writer needs contiguous copies of prefixed
+keys, size the output directly from the fixed key width or the two
+ends of the suffix directory range. Neither operation visits individual
+keys until the copy itself.
+
+For dense 64-bit extrema, the values are unsigned order keys, including
+normalized float keys. Flip the high bit once per vector so both
+signed comparisons preserve key order. Apply the selection mask to
+the comparison results. Restore unsigned order after reducing the
+lanes and before visiting any scalar tail. Keep the original
+positions for the floating-point winner lookup. Preserve the sparse
+iteration threshold and ordered SUM.
+
+### Point and extrema measurements
+
+[Paired SQL results](../../bench/go-row-materialization/results/2026-12-19/point-extrema.tsv)
+use Go 1.28rc1, CGO disabled, Linux amd64 and CPU 0 of an Intel Core
+Ultra 9 285K. The `repro` suite compares `6a6e9479d` with `2746a298c`.
+The mostly absent probes slowed by 3.8% in the median and lost all
+four pairs. The dense bigint difference was smaller this time (+0.4%,
+two losses). The results below are medians of six alternating pairs
+against `2746a298c` from `last`. Each row improved in all six pairs.
+
+| Query | Before | After | Time change |
+|---|---:|---:|---:|
+| Primary key, about 90% misses | 1,288 ns | 1,120 ns | −13.1% |
+| Primary key, all misses in one gap | 1,118 ns | 1,014 ns | −9.3% |
+| Composite primary key hit | 1,532 ns | 1,350 ns | −11.9% |
+| Single-leaf hit | 1,072 ns | 1,040 ns | −3.1% |
+| Bigint extrema, 43% selected | 155.8 µs | 150.3 µs | −3.6% |
+| Bigint extrema, 57% selected | 172.5 µs | 156.8 µs | −9.1% |
+| Bigint extrema, 86% selected | 147.9 µs | 140.8 µs | −4.8% |
+| Bigint extrema, all selected | 132.3 µs | 125.7 µs | −5.0% |
+
+A separate direct comparison with `6a6e9479d` (`prev`) measured −9.3%
+for mostly absent probes and −3.9% for dense nullable bigint extrema.
+The prior regressions are small relative to these changes. The
+[CPU profiles](../../bench/go-row-materialization/results/2026-12-19/point-extrema-profiles.txt)
+identify costs to remove but cannot establish why the earlier build
+slowed. At equal iteration counts, sampled CPU time in the leaf
+window search fell from 0.79 to 0.23 seconds and the complete query
+call from 3.58 to 3.20 seconds. Each point query saved one allocation.
+The extrema reduction fell from 1.46 to 1.35 seconds with unchanged
+allocation counts. The harness code section grew by 544 bytes.
+
+The early update control prompted the change to sizing prefixed
+keys. In the final repeat (`again`), single-key updates changed by
++0.3% and the range control by −0.8%, each splitting the six pairs.
+Three Boolean CTEs and a guarded division ran 3.0–4.2% slower in
+`confirm` with unchanged allocation counts. To test sensitivity to
+code placement, `layout` links both versions with the same
+`-ldflags=-randlayout=N` per pair, using the pair number as the seed.
+Those four differences fell below 1% in the medians across layouts.
+The two targeted gains persisted in every layout (−13.9% and −2.7%).
+The ordinary build still shows the smaller control regressions.
+
+All 502 comparisons matched row counts and checksums. The `all` suite
+contains four pairs for each of 53 controls. Outside `repro` and
+`prev`, all suites compare `2746a298c` with this change.
 
 ## Remaining representation changes
 

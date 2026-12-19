@@ -1099,6 +1099,11 @@ type keyBound struct {
 	hiInc bool
 }
 
+// The encoded storage key is immutable and shared by both endpoints.
+func pointBound(key []byte) keyBound {
+	return keyBound{lo: key, loInc: true, hi: key, hiInc: true}
+}
+
 // isPoint reports whether the bound is a whole-key point: both endpoints present, inclusive and
 // equal. A point descent charges one index_fetch (cost.md §3 "index_fetch"); a range — merged
 // adjacent points or a composite prefix [p, succ(p)) included — charges none.
@@ -1122,12 +1127,15 @@ func unboundedBound() keyBound { return keyBound{} }
 func (b keyBound) childWindow(n *pnode) (int, int) {
 	first := 0
 	if b.lo != nil {
-		first = sort.Search(len(n.keys), func(i int) bool { return bytes.Compare(n.keys[i], b.lo) > 0 })
+		first = n.childSlot(b.lo)
+		if b.isPoint() {
+			return first, first
+		}
 	}
 	last := len(n.keys)
 	if b.hi != nil {
 		if b.hiInc {
-			last = sort.Search(len(n.keys), func(i int) bool { return bytes.Compare(n.keys[i], b.hi) > 0 })
+			last = n.childSlot(b.hi)
 		} else {
 			last = sort.Search(len(n.keys), func(i int) bool { return bytes.Compare(n.keys[i], b.hi) >= 0 })
 		}
@@ -1143,6 +1151,15 @@ func (b keyBound) childWindow(n *pnode) (int, int) {
 // honoring the endpoint inclusivity flags. Applies only at leaves (v24 — interior nodes hold no
 // records).
 func (b keyBound) entryWindow(n *pnode) (int, int) {
+	// A whole storage key is unique. The insertion slot is also the
+	// start of the empty window on a miss.
+	if b.isPoint() {
+		i, found := n.search(b.lo)
+		if found {
+			return i, i + 1
+		}
+		return i, i
+	}
 	first := 0
 	if b.lo != nil {
 		first = sort.Search(n.keyLen(), func(i int) bool {

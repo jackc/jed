@@ -4611,6 +4611,40 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "control_wide_majority"
+description = "Bigint extrema with about 57 percent of rows selected"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), min(v), max(v) FROM readings WHERE v >= -1600000000000000"
+warmup = 3
+iterations = 11
+seed = 6067
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id bigint PRIMARY KEY, k bigint, h bigint, v bigint, n integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE 4294967296 + g % 512 END, (g % 512 - 256)::bigint * 4294967296, CASE WHEN g % 7 = 0 THEN NULL ELSE ((g * 1543) % 100003 - 50000)::bigint * 100000000000 END, g - 50000 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_wide_all"
+description = "Bigint extrema over full windows with both signs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), min(h), max(h) FROM readings WHERE h IS NOT NULL"
+warmup = 3
+iterations = 11
+seed = 6068
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id bigint PRIMARY KEY, k bigint, h bigint, v bigint, n integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE 4294967296 + g % 512 END, (g % 512 - 256)::bigint * 4294967296, CASE WHEN g % 7 = 0 THEN NULL ELSE ((g * 1543) % 100003 - 50000)::bigint * 100000000000 END, g - 50000 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_wide_offset"
 description = "Nullable bigint offsets and extrema across widths"
 dataset = "scratch"
@@ -8846,6 +8880,27 @@ setup_sql = [
   "INSERT INTO float_mixed_ix SELECT g, CAST(g % 100000 AS double precision) FROM generate_series(1, 100000) AS g",
   "CREATE INDEX float_mixed_ix_f ON float_mixed_ix (f)"
 ]
+
+[[bench]]
+name = "control_pk_gap"
+description = "Prepared primary-key probes inside a gap between two populated ranges"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, v FROM control_gap WHERE id = $1"
+warmup = 5000
+iterations = 100000
+seed = 6069
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS control_gap",
+  "CREATE TABLE control_gap (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO control_gap SELECT CASE WHEN g<=50000 THEN g ELSE g+100000 END, g FROM generate_series(1,100000) g"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 50001
+max = 150000
 
 [[bench]]
 name = "control_pk_range"

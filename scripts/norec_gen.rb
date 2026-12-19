@@ -2686,7 +2686,8 @@ def gen_pk_point_descent(seed)
     run = ids.sample(random: rng)
     adjacent = [run, run + 1, run + 2] # adjacent points merge into one range
     # Without ORDER BY the bare-column gather can use a singleton lane.
-    [k, absent].each do |point|
+    # Probe both edges and the gaps outside them as well as a random miss.
+    [k, absent, ids.first, ids.last, ids.first - 1, ids.last + 1].uniq.each do |point|
       expected = state[name].filter_map { |id, w| w.to_s if id == point }
       q(out, "I", "SELECT w FROM #{name} WHERE id=#{point}", expected)
       q(out, "I", "SELECT w FROM #{name} WHERE id+0=#{point}", expected)
@@ -7784,7 +7785,7 @@ def packed_integer_queries(seed, rows, type, cutoff, tags)
     agg = "count(*), count(#{v}), sum(#{v}), min(#{v}), max(#{v}), sum(n)"
     q(out, tags, "SELECT #{agg} #{from}", totals.call(kept))
     # Exercise sparse and dense extrema over the same nullable order keys.
-    [-20, 20].each do |bound|
+    [-20, 0, 5, 20, 31].each do |bound|
       values = rows.filter_map { |_, _, value, n| value if n < bound }
       q(out, "II", "SELECT min(#{v}), max(#{v}) FROM t WHERE n < #{bound}", values.minmax.map(&str))
     end

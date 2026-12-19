@@ -115,26 +115,28 @@ func wideExtrema(values []uint64, present *[32]byte, count int) (uint64, uint64)
 		}
 		return lo, hi
 	}
-	top := simd.BroadcastUint64s(math.MaxUint64)
-	low := top
-	var high simd.Uint64s
-	i, n := 0, top.Len()
+
+	// Bias the keys once so both comparisons use signed order.
+	const sign = uint64(1) << 63
+	bias := simd.BroadcastUint64s(sign)
+	low := simd.BroadcastInt64s(math.MaxInt64)
+	high := simd.BroadcastInt64s(math.MinInt64)
+	i, n := 0, low.Len()
 	if n <= maxLeafSumLanes && 32%n == 0 {
 		weights := wideBitWeights()
 		for ; i+n <= len(values); i += n {
-			x := simd.LoadUint64s(values[i:])
-			minInput := x
+			x := simd.LoadUint64s(values[i:]).Xor(bias).BitsToInt64()
+			less, greater := x.Less(low), x.Greater(high)
 			if present != nil {
 				word := binary.BigEndian.Uint32(present[i/32*4:]) << (i % 32)
 				keep := simd.BroadcastUint64s(uint64(word)).And(weights).Equal(weights)
-				minInput = x.IfElse(keep, top)
-				x = x.Masked(keep)
+				less, greater = less.And(keep), greater.And(keep)
 			}
-			low = minInput.IfElse(minInput.Less(low), low)
-			high = x.IfElse(x.Greater(high), high)
+			low = x.IfElse(less, low)
+			high = x.IfElse(greater, high)
 		}
 	}
-	lo, hi := low.ReduceMin(), high.ReduceMax()
+	lo, hi := uint64(low.ReduceMin())^sign, uint64(high.ReduceMax())^sign
 	for ; i < len(values); i++ {
 		if present == nil || present[i/8]&(0x80>>(i%8)) != 0 {
 			lo, hi = min(lo, values[i]), max(hi, values[i])

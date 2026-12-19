@@ -6467,10 +6467,17 @@ func (l *paxLeaf) keysRange(lo, hi int, out [][]byte) [][]byte {
 		}
 		return out
 	}
-	kp := len(l.keyPrefix)
-	size := (hi - lo) * kp
-	for i := lo; i < hi; i++ {
-		size += len(l.suffix(i))
+	if lo == hi {
+		return out
+	}
+	// Fixed widths include the prefix. Variable widths use cumulative
+	// suffix ends, so the two range boundaries give the total directly.
+	size := (hi - lo) * l.keyLen
+	if l.keyLen == 0 {
+		size = (hi-lo)*len(l.keyPrefix) + int(paxDirEnd(l.keyEnd, hi-1, l.dw))
+		if lo > 0 {
+			size -= int(paxDirEnd(l.keyEnd, lo-1, l.dw))
+		}
 	}
 	blob := make([]byte, 0, size)
 	for i := lo; i < hi; i++ {

@@ -2795,7 +2795,7 @@ func memberPoints(m tupleMember, params []Value, outer []storedRow, left storedR
 	}
 	var keys [][]byte
 	keep := func(key []byte, within keyBound) {
-		if !boundEmpty(intersectBounds(keyBound{lo: key, loInc: true, hi: key, hiInc: true}, within)) {
+		if !boundEmpty(intersectBounds(pointBound(key), within)) {
 			keys = append(keys, key)
 		}
 	}
@@ -2917,7 +2917,7 @@ func tupleIntervalSet(ks *pkKeySetPlan, params []Value, outer []storedRow, left 
 	for _, p := range prefixes {
 		switch {
 		case complete:
-			out = append(out, keyBound{lo: p, loInc: true, hi: append([]byte(nil), p...), hiInc: true})
+			out = append(out, pointBound(p))
 		case !hasFinal:
 			b := keyBound{lo: p, loInc: true, hi: prefixSuccessor(p)}
 			if len(p) == 0 {
@@ -4385,7 +4385,7 @@ func (db *engine) buildKeyBound(bp *pkBoundPlan, params []Value, outer []storedR
 		return widened, false
 	}
 	if len(bp.eqCols) == bp.memberCount {
-		return keyBound{lo: p, loInc: true, hi: append([]byte(nil), p...), hiInc: true}, false
+		return pointBound(p), false
 	}
 	b := keyBound{lo: append([]byte(nil), p...), loInc: true, hi: prefixSuccessor(p), hiInc: false}
 	if len(p) == 0 {
@@ -4425,7 +4425,7 @@ func (db *engine) buildKeyBound(bp *pkBoundPlan, params []Value, outer []storedR
 }
 
 // buildCompletePKPoint resolves a full-PK equality plan to one storage key. It shares the equality
-// encoder with the general range path but does not duplicate the key into [lo, hi].
+// encoder with the general range path and returns the key directly.
 func (db *engine) buildCompletePKPoint(bp *pkBoundPlan, params []Value, outer []storedRow, left storedRow) (key []byte, point, empty bool) {
 	if len(bp.eqCols) != bp.memberCount || len(bp.rangeTerms) != 0 {
 		return nil, false, false

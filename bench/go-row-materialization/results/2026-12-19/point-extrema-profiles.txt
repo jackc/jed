@@ -1,0 +1,447 @@
+Go 1.28rc1, Linux amd64, CGO disabled, CPU 0. Before is 2746a298c.
+Sampled the complete SQL harness, including setup and warmup.
+go tool pprof -top -cum. Counts below are warmup and timed iterations.
+
+point_lookup_pk_miss (337500 + 2700000), before
+File: rep-prof-before
+Build ID: 480b93896e70e6be804b446495def2dc635f1132
+Type: cpu
+Time: 2026-12-19 15:18:32 CST
+Duration: 4.14s, Total samples = 4.11s (99.31%)
+Showing nodes accounting for 1.87s, 45.50% of 4.11s total
+Dropped 142 nodes (cum <= 0.02s)
+Showing top 55 nodes out of 174
+      flat  flat%   sum%        cum   cum%
+         0     0%     0%      4.10s 99.76%  jed-bench/internal/bench.Main
+         0     0%     0%      4.10s 99.76%  jed-bench/internal/bench.Run
+         0     0%     0%      4.10s 99.76%  main.main
+         0     0%     0%      4.10s 99.76%  runtime.main
+         0     0%     0%      4.09s 99.51%  jed-bench/internal/bench.runOne
+     0.03s  0.73%  0.73%      3.84s 93.43%  jed-bench/internal/bench.runOne.func3
+         0     0%  0.73%      3.58s 87.10%  main.(*jedStmt).Query
+         0     0%  0.73%      2.04s 49.64%  github.com/jackc/jed/impl/go.(*Rows).Next
+     0.08s  1.95%  2.68%      1.97s 47.93%  github.com/jackc/jed/impl/go.(*engine).execSelectEmit
+     0.02s  0.49%  3.16%      1.94s 47.20%  github.com/jackc/jed/impl/go.(*bufferedScanCursor).nextRow
+     0.07s  1.70%  4.87%      1.80s 43.80%  github.com/jackc/jed/impl/go.(*engine).projectColumnar
+     0.02s  0.49%  5.35%      1.71s 41.61%  github.com/jackc/jed/impl/go.ergoQuery
+         0     0%  5.35%      1.58s 38.44%  github.com/jackc/jed/impl/go.(*Session).queryStmt
+     0.07s  1.70%  7.06%      1.58s 38.44%  github.com/jackc/jed/impl/go.(*Session).queryStmtRouted
+         0     0%  7.06%      1.54s 37.47%  github.com/jackc/jed/impl/go.(*Session).QueryPrepared
+     0.02s  0.49%  7.54%      1.43s 34.79%  github.com/jackc/jed/impl/go.(*Session).QueryPrepared.func1
+     0.01s  0.24%  7.79%      1.20s 29.20%  github.com/jackc/jed/impl/go.(*pMap).foldScanWithLeaf
+     0.03s  0.73%  8.52%      1.19s 28.95%  github.com/jackc/jed/impl/go.(*pMap).foldScanWithLeaf.func1
+     0.04s  0.97%  9.49%      1.02s 24.82%  runtime.mallocgc
+     0.01s  0.24%  9.73%      0.84s 20.44%  github.com/jackc/jed/impl/go.(*engine).tryScanQuery
+     0.21s  5.11% 14.84%      0.84s 20.44%  sort.Search (inline)
+     0.12s  2.92% 17.76%      0.79s 19.22%  github.com/jackc/jed/impl/go.keyBound.entryWindow
+     0.01s  0.24% 18.00%      0.67s 16.30%  github.com/jackc/jed/impl/go.(*engine).buildScanRows
+     0.01s  0.24% 18.25%      0.58s 14.11%  runtime.newobject
+     0.03s  0.73% 18.98%      0.46s 11.19%  github.com/jackc/jed/impl/go.(*pnode).compareKeyAt
+     0.04s  0.97% 19.95%      0.43s 10.46%  github.com/jackc/jed/impl/go.(*paxLeaf).compareKey
+     0.02s  0.49% 20.44%      0.40s  9.73%  bytes.Compare (inline)
+         0     0% 20.44%      0.35s  8.52%  runtime.systemstack
+     0.33s  8.03% 28.47%      0.33s  8.03%  cmpbody
+         0     0% 28.47%      0.32s  7.79%  runtime.(*mcache).nextFree
+     0.01s  0.24% 28.71%      0.32s  7.79%  runtime.(*mcache).refill
+     0.04s  0.97% 29.68%      0.30s  7.30%  github.com/jackc/jed/impl/go.keyBound.entryWindow.func1 (inline)
+     0.01s  0.24% 29.93%      0.30s  7.30%  runtime.makeslice
+     0.01s  0.24% 30.17%      0.29s  7.06%  runtime.mallocgcSmallScanHeader
+     0.01s  0.24% 30.41%      0.27s  6.57%  github.com/jackc/jed/impl/go.(*engine).snapshotEngine
+     0.13s  3.16% 33.58%      0.24s  5.84%  runtime.gcmarknewobject
+         0     0% 33.58%      0.23s  5.60%  runtime.(*mcentral).cacheSpan
+     0.07s  1.70% 35.28%      0.23s  5.60%  runtime.mallocgcSmallScanNoHeaderSC4
+     0.05s  1.22% 36.50%      0.23s  5.60%  runtime.mallocgcSmallScanSlowPath
+     0.02s  0.49% 36.98%      0.22s  5.35%  github.com/jackc/jed/impl/go.(*engine).gateReadLanes
+     0.02s  0.49% 37.47%      0.22s  5.35%  github.com/jackc/jed/impl/go.keyBound.entryWindow.func2 (inline)
+     0.04s  0.97% 38.44%      0.21s  5.11%  github.com/jackc/jed/impl/go.keyBound.childWindow
+     0.01s  0.24% 38.69%      0.21s  5.11%  runtime.growslice
+     0.05s  1.22% 39.90%      0.20s  4.87%  github.com/jackc/jed/impl/go.(*engine).stmtIsWriteWithViews
+     0.03s  0.73% 40.63%      0.19s  4.62%  github.com/jackc/jed/impl/go.(*engine).buildKeyBound
+     0.17s  4.14% 44.77%      0.19s  4.62%  runtime.tryDeferToSpanScan
+         0     0% 44.77%      0.19s  4.62%  runtime.wbBufFlush
+         0     0% 44.77%      0.19s  4.62%  runtime.wbBufFlush.func1
+     0.01s  0.24% 45.01%      0.19s  4.62%  runtime.wbBufFlush1
+         0     0% 45.01%      0.18s  4.38%  runtime.mallocgcSmallScanNoHeader
+         0     0% 45.01%      0.17s  4.14%  github.com/jackc/jed/impl/go.(*Session).Query
+         0     0% 45.01%      0.17s  4.14%  github.com/jackc/jed/impl/go.(*Session).Query.func1
+         0     0% 45.01%      0.17s  4.14%  github.com/jackc/jed/impl/go.(*Session).dispatch
+         0     0% 45.01%      0.17s  4.14%  github.com/jackc/jed/impl/go.(*Session).queryValues
+     0.02s  0.49% 45.50%      0.17s  4.14%  github.com/jackc/jed/impl/go.(*sessionState).resetStatementMemory
+
+point_lookup_pk_miss (337500 + 2700000), after
+File: rep-prof-after
+Build ID: 0703e2f1c6c816dd5fff5048f750065e197f3fbf
+Type: cpu
+Time: 2026-12-19 15:40:57 CST
+Duration: 3.65s, Total samples = 3.63s (99.43%)
+Showing nodes accounting for 1.24s, 34.16% of 3.63s total
+Dropped 90 nodes (cum <= 0.02s)
+Showing top 55 nodes out of 209
+      flat  flat%   sum%        cum   cum%
+         0     0%     0%      3.57s 98.35%  jed-bench/internal/bench.Main
+         0     0%     0%      3.57s 98.35%  jed-bench/internal/bench.Run
+         0     0%     0%      3.57s 98.35%  main.main
+         0     0%     0%      3.57s 98.35%  runtime.main
+         0     0%     0%      3.56s 98.07%  jed-bench/internal/bench.runOne
+         0     0%     0%      3.32s 91.46%  jed-bench/internal/bench.runOne.func3
+     0.01s  0.28%  0.28%      3.20s 88.15%  main.(*jedStmt).Query
+     0.03s  0.83%  1.10%      1.91s 52.62%  github.com/jackc/jed/impl/go.ergoQuery
+         0     0%  1.10%      1.75s 48.21%  github.com/jackc/jed/impl/go.(*Session).QueryPrepared
+     0.01s  0.28%  1.38%      1.71s 47.11%  github.com/jackc/jed/impl/go.(*Session).queryStmt
+     0.08s  2.20%  3.58%      1.70s 46.83%  github.com/jackc/jed/impl/go.(*Session).queryStmtRouted
+     0.04s  1.10%  4.68%      1.59s 43.80%  github.com/jackc/jed/impl/go.(*Session).QueryPrepared.func1
+         0     0%  4.68%      1.40s 38.57%  github.com/jackc/jed/impl/go.(*Rows).Next
+     0.05s  1.38%  6.06%      1.28s 35.26%  github.com/jackc/jed/impl/go.(*bufferedScanCursor).nextRow
+     0.01s  0.28%  6.34%      1.27s 34.99%  github.com/jackc/jed/impl/go.(*engine).execSelectEmit
+     0.05s  1.38%  7.71%      1.17s 32.23%  runtime.mallocgc
+     0.09s  2.48% 10.19%      1.09s 30.03%  github.com/jackc/jed/impl/go.(*engine).projectColumnar
+     0.04s  1.10% 11.29%      0.87s 23.97%  github.com/jackc/jed/impl/go.(*engine).tryScanQuery
+     0.02s  0.55% 11.85%      0.68s 18.73%  github.com/jackc/jed/impl/go.(*engine).buildScanRows
+         0     0% 11.85%      0.64s 17.63%  runtime.newobject
+     0.04s  1.10% 12.95%      0.56s 15.43%  github.com/jackc/jed/impl/go.(*pMap).foldScanWithLeaf
+     0.01s  0.28% 13.22%      0.52s 14.33%  github.com/jackc/jed/impl/go.(*pMap).foldScanWithLeaf.func1
+     0.01s  0.28% 13.50%      0.37s 10.19%  runtime.makeslice
+     0.02s  0.55% 14.05%      0.31s  8.54%  runtime.mallocgcSmallScanHeader
+     0.02s  0.55% 14.60%      0.28s  7.71%  github.com/jackc/jed/impl/go.(*engine).snapshotEngine
+         0     0% 14.60%      0.28s  7.71%  runtime.(*mcache).nextFree
+         0     0% 14.60%      0.28s  7.71%  runtime.systemstack
+         0     0% 14.60%      0.27s  7.44%  runtime.(*mcache).refill
+     0.16s  4.41% 19.01%      0.27s  7.44%  runtime.mallocgcTinySC2
+     0.11s  3.03% 22.04%      0.26s  7.16%  github.com/jackc/jed/impl/go.(*engine).stmtIsWriteWithViews
+     0.01s  0.28% 22.31%      0.23s  6.34%  github.com/jackc/jed/impl/go.keyBound.entryWindow
+         0     0% 22.31%      0.23s  6.34%  runtime.mallocgcSmallScanNoHeader
+     0.05s  1.38% 23.69%      0.22s  6.06%  github.com/jackc/jed/impl/go.(*paxLeaf).searchPrefixed
+         0     0% 23.69%      0.22s  6.06%  github.com/jackc/jed/impl/go.(*pnode).search
+         0     0% 23.69%      0.22s  6.06%  runtime.(*mcentral).cacheSpan
+     0.15s  4.13% 27.82%      0.22s  6.06%  runtime.gcmarknewobject
+     0.01s  0.28% 28.10%      0.19s  5.23%  github.com/jackc/jed/impl/go.(*engine).gateReadLanes
+     0.03s  0.83% 28.93%      0.19s  5.23%  runtime.growslice
+     0.01s  0.28% 29.20%      0.18s  4.96%  github.com/jackc/jed/impl/go.(*sessionState).resetStatementMemory
+     0.10s  2.75% 31.96%      0.18s  4.96%  runtime.mallocgcSmallScanNoHeaderSC4
+     0.02s  0.55% 32.51%      0.17s  4.68%  bytes.Compare (inline)
+         0     0% 32.51%      0.16s  4.41%  github.com/jackc/jed/impl/go.(*Session).Query
+         0     0% 32.51%      0.16s  4.41%  github.com/jackc/jed/impl/go.(*Session).Query.func1
+         0     0% 32.51%      0.16s  4.41%  github.com/jackc/jed/impl/go.(*Session).dispatch
+         0     0% 32.51%      0.16s  4.41%  github.com/jackc/jed/impl/go.(*Session).queryValues
+         0     0% 32.51%      0.16s  4.41%  main.(*engine).Exec
+         0     0% 32.51%      0.15s  4.13%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtBodyCached
+         0     0% 32.51%      0.15s  4.13%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtCached
+         0     0% 32.51%      0.15s  4.13%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtTarget
+         0     0% 32.51%      0.15s  4.13%  github.com/jackc/jed/impl/go.(*engine).executeInsertCached
+         0     0% 32.51%      0.15s  4.13%  github.com/jackc/jed/impl/go.(*engine).executeStmtParamsCached
+     0.04s  1.10% 33.61%      0.15s  4.13%  github.com/jackc/jed/impl/go.(*sessionState).newMeter (inline)
+     0.01s  0.28% 33.88%      0.14s  3.86%  github.com/jackc/jed/impl/go.(*engine).buildKeyBound
+     0.01s  0.28% 34.16%      0.14s  3.86%  github.com/jackc/jed/impl/go.(*pagedSource).loadLeaf
+         0     0% 34.16%      0.14s  3.86%  github.com/jackc/jed/impl/go.resolveChild
+
+control_wide_nullable (3062 + 24500), before
+File: rep-prof-before
+Build ID: 480b93896e70e6be804b446495def2dc635f1132
+Type: cpu
+Time: 2026-12-19 15:18:27 CST
+Duration: 4.20s, Total samples = 4.17s (99.36%)
+Showing nodes accounting for 2.96s, 70.98% of 4.17s total
+Dropped 110 nodes (cum <= 0.02s)
+Showing top 55 nodes out of 103
+      flat  flat%   sum%        cum   cum%
+         0     0%     0%      4.16s 99.76%  jed-bench/internal/bench.Main
+         0     0%     0%      4.16s 99.76%  jed-bench/internal/bench.Run
+         0     0%     0%      4.16s 99.76%  main.main
+         0     0%     0%      4.16s 99.76%  runtime.main
+         0     0%     0%      4.15s 99.52%  jed-bench/internal/bench.runOne
+         0     0%     0%      3.96s 94.96%  github.com/jackc/jed/impl/go.(*engine).execSelectEmit
+         0     0%     0%      3.95s 94.72%  jed-bench/internal/bench.runOne.func3
+         0     0%     0%      3.95s 94.72%  main.(*jedStmt).Query
+         0     0%     0%      3.94s 94.48%  github.com/jackc/jed/impl/go.(*Rows).Next
+         0     0%     0%      3.94s 94.48%  github.com/jackc/jed/impl/go.(*bufferedScanCursor).nextRow
+         0     0%     0%      3.94s 94.48%  github.com/jackc/jed/impl/go.(*engine).aggColumnar
+         0     0%     0%      3.94s 94.48%  github.com/jackc/jed/impl/go.(*engine).execVectorizedAgg
+         0     0%     0%      3.91s 93.76%  github.com/jackc/jed/impl/go.(*pMap).foldScanWithLeaf
+     0.01s  0.24%  0.24%      3.91s 93.76%  github.com/jackc/jed/impl/go.(*pMap).foldScanWithLeaf.func1
+     0.08s  1.92%  2.16%      3.65s 87.53%  github.com/jackc/jed/impl/go.(*engine).aggColumnar.func8
+     0.04s  0.96%  3.12%      3.55s 85.13%  github.com/jackc/jed/impl/go.(*multiFold).fold
+     0.05s  1.20%  4.32%      3.14s 75.30%  github.com/jackc/jed/impl/go.(*multiFold).accumulate
+     0.01s  0.24%  4.56%      3.09s 74.10%  github.com/jackc/jed/impl/go.(*multiColumn).fold
+     0.33s  7.91% 12.47%      3.08s 73.86%  github.com/jackc/jed/impl/go.(*multiColumn).fold64
+     0.02s  0.48% 12.95%      1.71s 41.01%  github.com/jackc/jed/impl/go.(*multiColumn).reduce64
+     0.63s 15.11% 28.06%      1.46s 35.01%  github.com/jackc/jed/impl/go.wideExtrema@simd256
+     0.25s  6.00% 34.05%      0.83s 19.90%  github.com/jackc/jed/impl/go.(*paxRegion).unpack64@simd256
+     0.37s  8.87% 42.93%      0.44s 10.55%  simd/internal/bridge.Uint64x4.Greater (inline)
+     0.07s  1.68% 44.60%      0.40s  9.59%  github.com/jackc/jed/impl/go.loadLeaf32@simd256 (inline)
+     0.03s  0.72% 45.32%      0.35s  8.39%  github.com/jackc/jed/impl/go.(*leafFilter).selectRows
+     0.05s  1.20% 46.52%      0.27s  6.47%  github.com/jackc/jed/impl/go.(*leafPredicate).eval
+     0.05s  1.20% 47.72%      0.24s  5.76%  github.com/jackc/jed/impl/go.(*pagedSource).loadLeaf
+         0     0% 47.72%      0.24s  5.76%  github.com/jackc/jed/impl/go.resolveChild
+     0.09s  2.16% 49.88%      0.22s  5.28%  github.com/jackc/jed/impl/go.(*leafPredicate).numeric
+     0.14s  3.36% 53.24%      0.22s  5.28%  github.com/jackc/jed/impl/go.leafBitmapWord (inline)
+         0     0% 53.24%      0.21s  5.04%  github.com/jackc/jed/impl/go.(*Session).queryStmt
+         0     0% 53.24%      0.21s  5.04%  github.com/jackc/jed/impl/go.(*Session).queryStmtRouted
+         0     0% 53.24%      0.21s  5.04%  github.com/jackc/jed/impl/go.ergoQuery
+         0     0% 53.24%      0.20s  4.80%  github.com/jackc/jed/impl/go.(*Session).Query
+         0     0% 53.24%      0.20s  4.80%  github.com/jackc/jed/impl/go.(*Session).Query.func1
+         0     0% 53.24%      0.20s  4.80%  github.com/jackc/jed/impl/go.(*Session).dispatch
+         0     0% 53.24%      0.20s  4.80%  github.com/jackc/jed/impl/go.(*Session).queryValues
+     0.04s  0.96% 54.20%      0.20s  4.80%  github.com/jackc/jed/impl/go.mergeIntegerExtrema
+     0.11s  2.64% 56.83%      0.20s  4.80%  github.com/jackc/jed/impl/go.selectedBitmap
+         0     0% 56.83%      0.20s  4.80%  main.(*engine).Exec
+     0.02s  0.48% 57.31%      0.19s  4.56%  github.com/jackc/jed/impl/go.(*sharedPaging).faultLeaf
+     0.18s  4.32% 61.63%      0.18s  4.32%  simd/archsimd.Uint64x4.RotateAllLeft (inline)
+         0     0% 61.63%      0.18s  4.32%  simd/internal/bridge.Uint64x4.RotateAllLeft (inline)
+     0.09s  2.16% 63.79%      0.17s  4.08%  github.com/jackc/jed/impl/go.(*bufferPool).getOrLoad
+         0     0% 63.79%      0.16s  3.84%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtBodyCached
+         0     0% 63.79%      0.16s  3.84%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtCached
+         0     0% 63.79%      0.16s  3.84%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtTarget
+         0     0% 63.79%      0.16s  3.84%  github.com/jackc/jed/impl/go.(*engine).executeInsertCached
+         0     0% 63.79%      0.16s  3.84%  github.com/jackc/jed/impl/go.(*engine).executeStmtParamsCached
+     0.07s  1.68% 65.47%      0.13s  3.12%  github.com/jackc/jed/impl/go.(*acc).fold
+     0.01s  0.24% 65.71%      0.12s  2.88%  github.com/jackc/jed/impl/go.(*engine).insertRows
+         0     0% 65.71%      0.12s  2.88%  github.com/jackc/jed/impl/go.(*engine).runInsertRows
+     0.12s  2.88% 68.59%      0.12s  2.88%  simd/archsimd.Uint16x16.RotateAllLeft (inline)
+     0.10s  2.40% 70.98%      0.12s  2.88%  simd/internal/bridge.LoadUint8x32 (inline)
+         0     0% 70.98%      0.12s  2.88%  simd/internal/bridge.Uint16x16.RotateAllLeft (inline)
+
+control_wide_nullable (3062 + 24500), after
+File: rep-prof-after
+Build ID: 0703e2f1c6c816dd5fff5048f750065e197f3fbf
+Type: cpu
+Time: 2026-12-19 15:40:53 CST
+Duration: 4.11s, Total samples = 3.99s (97.03%)
+Showing nodes accounting for 2.94s, 73.68% of 3.99s total
+Dropped 61 nodes (cum <= 0.02s)
+Showing top 55 nodes out of 134
+      flat  flat%   sum%        cum   cum%
+         0     0%     0%      3.98s 99.75%  jed-bench/internal/bench.Main
+         0     0%     0%      3.98s 99.75%  jed-bench/internal/bench.Run
+         0     0%     0%      3.98s 99.75%  main.main
+         0     0%     0%      3.98s 99.75%  runtime.main
+         0     0%     0%      3.97s 99.50%  jed-bench/internal/bench.runOne
+         0     0%     0%      3.78s 94.74%  github.com/jackc/jed/impl/go.(*engine).execSelectEmit
+         0     0%     0%      3.78s 94.74%  jed-bench/internal/bench.runOne.func3
+         0     0%     0%      3.78s 94.74%  main.(*jedStmt).Query
+         0     0%     0%      3.77s 94.49%  github.com/jackc/jed/impl/go.(*Rows).Next
+         0     0%     0%      3.77s 94.49%  github.com/jackc/jed/impl/go.(*bufferedScanCursor).nextRow
+         0     0%     0%      3.77s 94.49%  github.com/jackc/jed/impl/go.(*engine).aggColumnar
+         0     0%     0%      3.77s 94.49%  github.com/jackc/jed/impl/go.(*engine).execVectorizedAgg
+         0     0%     0%      3.75s 93.98%  github.com/jackc/jed/impl/go.(*pMap).foldScanWithLeaf
+     0.07s  1.75%  1.75%      3.75s 93.98%  github.com/jackc/jed/impl/go.(*pMap).foldScanWithLeaf.func1
+     0.05s  1.25%  3.01%      3.47s 86.97%  github.com/jackc/jed/impl/go.(*engine).aggColumnar.func8
+     0.05s  1.25%  4.26%      3.36s 84.21%  github.com/jackc/jed/impl/go.(*multiFold).fold
+     0.03s  0.75%  5.01%      2.96s 74.19%  github.com/jackc/jed/impl/go.(*multiFold).accumulate
+     0.01s  0.25%  5.26%      2.93s 73.43%  github.com/jackc/jed/impl/go.(*multiColumn).fold
+     0.24s  6.02% 11.28%      2.92s 73.18%  github.com/jackc/jed/impl/go.(*multiColumn).fold64
+     0.03s  0.75% 12.03%      1.63s 40.85%  github.com/jackc/jed/impl/go.(*multiColumn).reduce64
+     0.68s 17.04% 29.07%      1.35s 33.83%  github.com/jackc/jed/impl/go.wideExtrema@simd256
+     0.43s 10.78% 39.85%      0.87s 21.80%  github.com/jackc/jed/impl/go.(*paxRegion).unpack64@simd256
+     0.04s  1.00% 40.85%      0.34s  8.52%  github.com/jackc/jed/impl/go.(*leafFilter).selectRows
+     0.32s  8.02% 48.87%      0.32s  8.02%  simd/internal/bridge.Int64x4.IfElse (inline)
+     0.01s  0.25% 49.12%      0.29s  7.27%  github.com/jackc/jed/impl/go.loadLeaf32@simd256 (inline)
+     0.05s  1.25% 50.38%      0.26s  6.52%  github.com/jackc/jed/impl/go.(*leafPredicate).eval
+     0.10s  2.51% 52.88%      0.21s  5.26%  github.com/jackc/jed/impl/go.(*leafPredicate).numeric
+     0.10s  2.51% 55.39%      0.21s  5.26%  github.com/jackc/jed/impl/go.leafBitmapWord (inline)
+     0.08s  2.01% 57.39%      0.21s  5.26%  github.com/jackc/jed/impl/go.mergeIntegerExtrema
+     0.01s  0.25% 57.64%      0.21s  5.26%  github.com/jackc/jed/impl/go.resolveChild
+         0     0% 57.64%      0.20s  5.01%  github.com/jackc/jed/impl/go.(*Session).queryStmt
+         0     0% 57.64%      0.20s  5.01%  github.com/jackc/jed/impl/go.(*Session).queryStmtRouted
+     0.02s   0.5% 58.15%      0.20s  5.01%  github.com/jackc/jed/impl/go.(*pagedSource).loadLeaf
+         0     0% 58.15%      0.20s  5.01%  github.com/jackc/jed/impl/go.ergoQuery
+         0     0% 58.15%      0.19s  4.76%  github.com/jackc/jed/impl/go.(*Session).Query
+         0     0% 58.15%      0.19s  4.76%  github.com/jackc/jed/impl/go.(*Session).Query.func1
+         0     0% 58.15%      0.19s  4.76%  github.com/jackc/jed/impl/go.(*Session).dispatch
+         0     0% 58.15%      0.19s  4.76%  github.com/jackc/jed/impl/go.(*Session).queryValues
+         0     0% 58.15%      0.19s  4.76%  main.(*engine).Exec
+     0.01s  0.25% 58.40%      0.18s  4.51%  github.com/jackc/jed/impl/go.(*sharedPaging).faultLeaf
+     0.08s  2.01% 60.40%      0.18s  4.51%  github.com/jackc/jed/impl/go.selectedBitmap
+     0.09s  2.26% 62.66%      0.17s  4.26%  github.com/jackc/jed/impl/go.(*bufferPool).getOrLoad
+         0     0% 62.66%      0.15s  3.76%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtBodyCached
+         0     0% 62.66%      0.15s  3.76%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtCached
+         0     0% 62.66%      0.15s  3.76%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtTarget
+         0     0% 62.66%      0.15s  3.76%  github.com/jackc/jed/impl/go.(*engine).executeInsertCached
+         0     0% 62.66%      0.15s  3.76%  github.com/jackc/jed/impl/go.(*engine).executeStmtParamsCached
+     0.15s  3.76% 66.42%      0.15s  3.76%  simd/archsimd.Uint64x4.RotateAllLeft (inline)
+         0     0% 66.42%      0.15s  3.76%  simd/internal/bridge.Uint64x4.RotateAllLeft (inline)
+     0.14s  3.51% 69.92%      0.14s  3.51%  simd/archsimd.Uint16x16.RotateAllLeft (inline)
+         0     0% 69.92%      0.14s  3.51%  simd/internal/bridge.Uint16x16.RotateAllLeft (inline)
+     0.11s  2.76% 72.68%      0.11s  2.76%  encoding/binary.bigEndian.Uint64 (inline)
+     0.04s  1.00% 73.68%      0.11s  2.76%  github.com/jackc/jed/impl/go.(*acc).fold
+         0     0% 73.68%      0.11s  2.76%  github.com/jackc/jed/impl/go.(*engine).insertRows
+         0     0% 73.68%      0.11s  2.76%  github.com/jackc/jed/impl/go.(*engine).runInsertRows
+
+control_update (1825 + 14600), before
+File: rep-prof-before
+Build ID: 480b93896e70e6be804b446495def2dc635f1132
+Type: cpu
+Time: 2026-12-19 15:41:01 CST
+Duration: 986.01ms, Total samples = 970ms (98.38%)
+Showing nodes accounting for 750ms, 77.32% of 970ms total
+Showing top 80 nodes out of 211
+      flat  flat%   sum%        cum   cum%
+         0     0%     0%      970ms   100%  jed-bench/internal/bench.Main
+         0     0%     0%      970ms   100%  jed-bench/internal/bench.Run
+         0     0%     0%      970ms   100%  main.main
+         0     0%     0%      970ms   100%  runtime.main
+         0     0%     0%      960ms 98.97%  github.com/jackc/jed/impl/go.(*Session).dispatch
+         0     0%     0%      960ms 98.97%  github.com/jackc/jed/impl/go.(*Session).queryStmt
+         0     0%     0%      960ms 98.97%  github.com/jackc/jed/impl/go.(*Session).queryStmtRouted
+         0     0%     0%      960ms 98.97%  github.com/jackc/jed/impl/go.ergoQuery
+         0     0%     0%      960ms 98.97%  jed-bench/internal/bench.runOne
+         0     0%     0%      950ms 97.94%  jed-bench/internal/bench.runOne.func3
+         0     0%     0%      930ms 95.88%  github.com/jackc/jed/impl/go.(*engine).executeStmtParamsCached
+         0     0%     0%      920ms 94.85%  github.com/jackc/jed/impl/go.(*Session).QueryPrepared
+         0     0%     0%      920ms 94.85%  github.com/jackc/jed/impl/go.(*Session).QueryPrepared.func1
+         0     0%     0%      920ms 94.85%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtBodyCached
+         0     0%     0%      920ms 94.85%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtCached
+         0     0%     0%      920ms 94.85%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtTarget
+         0     0%     0%      920ms 94.85%  main.(*jedStmt).Exec
+         0     0%     0%      910ms 93.81%  github.com/jackc/jed/impl/go.(*engine).executeUpdate
+         0     0%     0%      910ms 93.81%  github.com/jackc/jed/impl/go.(*engine).executeUpdateTarget
+         0     0%     0%      800ms 82.47%  github.com/jackc/jed/impl/go.(*pMap).Put (inline)
+         0     0%     0%      800ms 82.47%  github.com/jackc/jed/impl/go.(*pMap).insert
+         0     0%     0%      800ms 82.47%  github.com/jackc/jed/impl/go.nodeInsert
+         0     0%     0%      790ms 81.44%  github.com/jackc/jed/impl/go.(*tableStore).Replace
+         0     0%     0%      410ms 42.27%  github.com/jackc/jed/impl/go.lazyCopy
+         0     0%     0%      370ms 38.14%  github.com/jackc/jed/impl/go.(*pnode).contentSaving
+         0     0%     0%      370ms 38.14%  github.com/jackc/jed/impl/go.(*pnode).lazySaving
+         0     0%     0%      370ms 38.14%  github.com/jackc/jed/impl/go.(*pnode).payloadAtMost
+         0     0%     0%      360ms 37.11%  github.com/jackc/jed/impl/go.(*pnode).newLazySizes
+      40ms  4.12%  4.12%      350ms 36.08%  github.com/jackc/jed/impl/go.(*pnode).forRangeOf
+         0     0%  4.12%      270ms 27.84%  runtime.mallocgc
+     100ms 10.31% 14.43%      240ms 24.74%  github.com/jackc/jed/impl/go.(*paxLeaf).keysRange
+      10ms  1.03% 15.46%      210ms 21.65%  github.com/jackc/jed/impl/go.(*forRange).add
+      10ms  1.03% 16.49%      200ms 20.62%  github.com/jackc/jed/impl/go.(*pforAcc).add (inline)
+         0     0% 16.49%      200ms 20.62%  runtime.systemstack
+     160ms 16.49% 32.99%      190ms 19.59%  github.com/jackc/jed/impl/go.(*pforAcc).addSlow
+         0     0% 32.99%      190ms 19.59%  runtime.makeslice
+         0     0% 32.99%      150ms 15.46%  runtime.gcAssistAlloc
+         0     0% 32.99%      150ms 15.46%  runtime.gcAssistAlloc.func2
+         0     0% 32.99%      150ms 15.46%  runtime.gcAssistAlloc1
+         0     0% 32.99%      150ms 15.46%  runtime.gcDrainN
+         0     0% 32.99%      140ms 14.43%  runtime.deductAssistCredit
+         0     0% 32.99%      120ms 12.37%  runtime.markroot
+      10ms  1.03% 34.02%      100ms 10.31%  github.com/jackc/jed/impl/go.(*paxLeaf).fixedU64
+      50ms  5.15% 39.18%       90ms  9.28%  github.com/jackc/jed/impl/go.(*paxRegion).forValue
+         0     0% 39.18%       90ms  9.28%  runtime.markrootBlock
+      80ms  8.25% 47.42%       90ms  9.28%  runtime.scanblock
+         0     0% 47.42%       60ms  6.19%  runtime.mallocgcLarge
+      50ms  5.15% 52.58%       50ms  5.15%  github.com/jackc/jed/impl/go.(*paxLeaf).suffix
+      50ms  5.15% 57.73%       50ms  5.15%  runtime.memmove
+         0     0% 57.73%       50ms  5.15%  runtime.newobject
+         0     0% 57.73%       40ms  4.12%  github.com/jackc/jed/impl/go.(*Session).Query
+         0     0% 57.73%       40ms  4.12%  github.com/jackc/jed/impl/go.(*Session).Query.func1
+         0     0% 57.73%       40ms  4.12%  github.com/jackc/jed/impl/go.(*Session).queryValues
+         0     0% 57.73%       40ms  4.12%  github.com/jackc/jed/impl/go.(*engine).resolveWriteFilter
+      40ms  4.12% 61.86%       40ms  4.12%  github.com/jackc/jed/impl/go.(*paxRegion).forAt (inline)
+         0     0% 61.86%       40ms  4.12%  github.com/jackc/jed/impl/go.resolveOrderedFilter
+         0     0% 61.86%       40ms  4.12%  main.(*engine).Exec
+      40ms  4.12% 65.98%       40ms  4.12%  runtime.memclrNoHeapPointers
+         0     0% 65.98%       30ms  3.09%  github.com/jackc/jed/impl/go.(*Session).beginBlock
+         0     0% 65.98%       30ms  3.09%  github.com/jackc/jed/impl/go.(*engine).beginTx
+         0     0% 65.98%       30ms  3.09%  github.com/jackc/jed/impl/go.(*engine).newTx
+         0     0% 65.98%       30ms  3.09%  github.com/jackc/jed/impl/go.(*engine).planMutationScan
+      30ms  3.09% 69.07%       30ms  3.09%  github.com/jackc/jed/impl/go.(*pforAcc).setFull (inline)
+         0     0% 69.07%       30ms  3.09%  github.com/jackc/jed/impl/go.(*snapshot).clone
+         0     0% 69.07%       30ms  3.09%  github.com/jackc/jed/impl/go.resolveBooleanFilter
+      10ms  1.03% 70.10%       30ms  3.09%  github.com/jackc/jed/impl/go.resolveBooleanFilterUnfolded
+         0     0% 70.10%       30ms  3.09%  runtime.(*mcache).allocLarge
+         0     0% 70.10%       30ms  3.09%  runtime.mallocgcSmallScanNoHeader
+         0     0% 70.10%       30ms  3.09%  runtime.markroot.func1
+         0     0% 70.10%       30ms  3.09%  runtime.memclrNoHeapPointersChunked
+      20ms  2.06% 72.16%       30ms  3.09%  runtime.pcvalue
+         0     0% 72.16%       30ms  3.09%  runtime.scanstack
+      30ms  3.09% 75.26%       30ms  3.09%  runtime.tryDeferToSpanScan
+         0     0% 75.26%       20ms  2.06%  github.com/jackc/jed/impl/go.(*engine).estimateScanCandidates
+         0     0% 75.26%       20ms  2.06%  github.com/jackc/jed/impl/go.(*engine).executeMutationScan
+         0     0% 75.26%       20ms  2.06%  github.com/jackc/jed/impl/go.(*pMap).rangeEntriesCounted
+         0     0% 75.26%       20ms  2.06%  github.com/jackc/jed/impl/go.(*pMap).rangeEntriesCounted.func1
+      20ms  2.06% 77.32%       20ms  2.06%  github.com/jackc/jed/impl/go.(*pforAcc).measure
+         0     0% 77.32%       20ms  2.06%  github.com/jackc/jed/impl/go.(*pforAcc).plan
+         0     0% 77.32%       20ms  2.06%  github.com/jackc/jed/impl/go.(*pforAcc).saving
+
+control_update (1825 + 14600), after
+File: rep-prof-after
+Build ID: 0703e2f1c6c816dd5fff5048f750065e197f3fbf
+Type: cpu
+Time: 2026-12-19 15:41:02 CST
+Duration: 966.39ms, Total samples = 940ms (97.27%)
+Showing nodes accounting for 670ms, 71.28% of 940ms total
+Showing top 80 nodes out of 171
+      flat  flat%   sum%        cum   cum%
+         0     0%     0%      930ms 98.94%  jed-bench/internal/bench.Main
+         0     0%     0%      930ms 98.94%  jed-bench/internal/bench.Run
+         0     0%     0%      930ms 98.94%  main.main
+         0     0%     0%      930ms 98.94%  runtime.main
+         0     0%     0%      920ms 97.87%  github.com/jackc/jed/impl/go.ergoQuery
+         0     0%     0%      920ms 97.87%  jed-bench/internal/bench.runOne
+         0     0%     0%      910ms 96.81%  github.com/jackc/jed/impl/go.(*Session).dispatch
+         0     0%     0%      910ms 96.81%  github.com/jackc/jed/impl/go.(*Session).queryStmt
+         0     0%     0%      910ms 96.81%  github.com/jackc/jed/impl/go.(*Session).queryStmtRouted
+         0     0%     0%      910ms 96.81%  jed-bench/internal/bench.runOne.func3
+         0     0%     0%      890ms 94.68%  github.com/jackc/jed/impl/go.(*Session).QueryPrepared
+         0     0%     0%      890ms 94.68%  github.com/jackc/jed/impl/go.(*engine).executeStmtParamsCached
+         0     0%     0%      890ms 94.68%  main.(*jedStmt).Exec
+         0     0%     0%      880ms 93.62%  github.com/jackc/jed/impl/go.(*Session).QueryPrepared.func1
+         0     0%     0%      870ms 92.55%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtBodyCached
+         0     0%     0%      870ms 92.55%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtCached
+         0     0%     0%      870ms 92.55%  github.com/jackc/jed/impl/go.(*engine).dispatchStmtTarget
+         0     0%     0%      860ms 91.49%  github.com/jackc/jed/impl/go.(*engine).executeUpdate
+         0     0%     0%      860ms 91.49%  github.com/jackc/jed/impl/go.(*engine).executeUpdateTarget
+         0     0%     0%      780ms 82.98%  github.com/jackc/jed/impl/go.(*tableStore).Replace
+         0     0%     0%      770ms 81.91%  github.com/jackc/jed/impl/go.(*pMap).Put (inline)
+         0     0%     0%      770ms 81.91%  github.com/jackc/jed/impl/go.(*pMap).insert
+         0     0%     0%      770ms 81.91%  github.com/jackc/jed/impl/go.nodeInsert
+         0     0%     0%      400ms 42.55%  github.com/jackc/jed/impl/go.lazyCopy
+         0     0%     0%      370ms 39.36%  github.com/jackc/jed/impl/go.(*pnode).contentSaving
+      40ms  4.26%  4.26%      370ms 39.36%  github.com/jackc/jed/impl/go.(*pnode).forRangeOf
+         0     0%  4.26%      370ms 39.36%  github.com/jackc/jed/impl/go.(*pnode).lazySaving
+         0     0%  4.26%      370ms 39.36%  github.com/jackc/jed/impl/go.(*pnode).newLazySizes
+         0     0%  4.26%      370ms 39.36%  github.com/jackc/jed/impl/go.(*pnode).payloadAtMost
+         0     0%  4.26%      250ms 26.60%  runtime.mallocgc
+      40ms  4.26%  8.51%      240ms 25.53%  github.com/jackc/jed/impl/go.(*forRange).add
+      90ms  9.57% 18.09%      230ms 24.47%  github.com/jackc/jed/impl/go.(*paxLeaf).keysRange
+         0     0% 18.09%      230ms 24.47%  runtime.makeslice
+         0     0% 18.09%      230ms 24.47%  runtime.systemstack
+         0     0% 18.09%      200ms 21.28%  github.com/jackc/jed/impl/go.(*pforAcc).add (inline)
+     170ms 18.09% 36.17%      200ms 21.28%  github.com/jackc/jed/impl/go.(*pforAcc).addSlow
+         0     0% 36.17%      150ms 15.96%  runtime.gcAssistAlloc
+         0     0% 36.17%      150ms 15.96%  runtime.gcAssistAlloc.func2
+         0     0% 36.17%      150ms 15.96%  runtime.gcAssistAlloc1
+         0     0% 36.17%      150ms 15.96%  runtime.gcDrainN
+         0     0% 36.17%      140ms 14.89%  runtime.deductAssistCredit
+      90ms  9.57% 45.74%       90ms  9.57%  runtime.memmove
+      20ms  2.13% 47.87%       80ms  8.51%  github.com/jackc/jed/impl/go.(*paxLeaf).fixedU64
+      70ms  7.45% 55.32%       80ms  8.51%  runtime.scanObject
+      50ms  5.32% 60.64%       60ms  6.38%  github.com/jackc/jed/impl/go.(*paxRegion).forValue
+         0     0% 60.64%       60ms  6.38%  runtime.mallocgcLarge
+         0     0% 60.64%       50ms  5.32%  runtime.(*mcache).allocLarge
+         0     0% 60.64%       40ms  4.26%  runtime.(*mheap).alloc
+         0     0% 60.64%       40ms  4.26%  runtime.(*mheap).alloc.func1
+         0     0% 60.64%       40ms  4.26%  runtime.markroot
+         0     0% 60.64%       40ms  4.26%  runtime.markrootBlock
+      40ms  4.26% 64.89%       40ms  4.26%  runtime.scanblock
+         0     0% 64.89%       30ms  3.19%  gcWriteBarrier
+         0     0% 64.89%       30ms  3.19%  github.com/jackc/jed/impl/go.(*Session).Query
+         0     0% 64.89%       30ms  3.19%  github.com/jackc/jed/impl/go.(*Session).Query.func1
+         0     0% 64.89%       30ms  3.19%  github.com/jackc/jed/impl/go.(*Session).queryValues
+      30ms  3.19% 68.09%       30ms  3.19%  github.com/jackc/jed/impl/go.(*pforAcc).setFull (inline)
+         0     0% 68.09%       30ms  3.19%  main.(*engine).Exec
+         0     0% 68.09%       30ms  3.19%  runtime.(*mheap).allocSpan
+      10ms  1.06% 69.15%       30ms  3.19%  runtime.findObject
+      20ms  2.13% 71.28%       30ms  3.19%  runtime.scanObjectsSmall
+         0     0% 71.28%       30ms  3.19%  runtime.scanSpan
+         0     0% 71.28%       30ms  3.19%  runtime.wbBufFlush
+         0     0% 71.28%       30ms  3.19%  runtime.wbBufFlush.func1
+         0     0% 71.28%       30ms  3.19%  runtime.wbBufFlush1
+         0     0% 71.28%       20ms  2.13%  github.com/jackc/jed/impl/go.(*Session).beginBlock
+         0     0% 71.28%       20ms  2.13%  github.com/jackc/jed/impl/go.(*engine).beginTx
+         0     0% 71.28%       20ms  2.13%  github.com/jackc/jed/impl/go.(*engine).bindPartParams
+         0     0% 71.28%       20ms  2.13%  github.com/jackc/jed/impl/go.(*engine).estimateScanCandidates
+         0     0% 71.28%       20ms  2.13%  github.com/jackc/jed/impl/go.(*engine).newTx
+         0     0% 71.28%       20ms  2.13%  github.com/jackc/jed/impl/go.(*engine).planMutationScan
+         0     0% 71.28%       20ms  2.13%  github.com/jackc/jed/impl/go.(*snapshot).clone
+         0     0% 71.28%       20ms  2.13%  github.com/jackc/jed/impl/go.bindParams
+         0     0% 71.28%       20ms  2.13%  github.com/jackc/jed/impl/go.resolve
+         0     0% 71.28%       20ms  2.13%  github.com/jackc/jed/impl/go.resolveBinary
+         0     0% 71.28%       20ms  2.13%  github.com/jackc/jed/impl/go.resolveBuiltinBinaryStep
+         0     0% 71.28%       20ms  2.13%  github.com/jackc/jed/impl/go.resolveNode
+         0     0% 71.28%       20ms  2.13%  github.com/jackc/jed/impl/go.resolveScalarAssign
+         0     0% 71.28%       20ms  2.13%  internal/runtime/maps.NewMap (inline)
+         0     0% 71.28%       20ms  2.13%  internal/runtime/maps.newMap
