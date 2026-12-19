@@ -139,7 +139,12 @@ A SELECT renders outermost first in this order: Limit → non-elided Sort → Di
 Aggregate → Filter → FROM tree. A `DISTINCT ON` query ([grammar.md](grammar.md) §11.1) dedups
 after its sort, so its `Distinct` renders above the `Sort` (Limit → Distinct → non-elided Sort →
 Window → …), with detail `on=N`, the number of dedup keys; when the scan order serves its sort
-(planner.md §4) the `Sort` is omitted and `Distinct` sits on the ordered FROM root. Plain `DISTINCT` keeps detail `-`. The FROM tree is the selected left-deep physical join order. A sort
+(planner.md §4) the `Sort` is omitted and `Distinct` sits on the ordered FROM root. Plain `DISTINCT` keeps detail `-`.
+For direct-column DISTINCT (grammar.md §11), ANALYZE records the
+Distinct checkpoint after all membership tests and before the first
+sort charge. Sort includes the work of its Distinct child.
+
+The FROM tree is the selected left-deep physical join order. A sort
 served by scan/join order is omitted and its `ordered:` note is placed on the FROM root: `pk ordered`
 (`pk ordered (reverse)` for a reverse PK scan), `index order: <index>` (`index order: <index>
 (reverse)` for a backward index walk, [indexes.md §11.1](indexes.md)), or `join pk ordered`.

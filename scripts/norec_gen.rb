@@ -7340,6 +7340,12 @@ def gen_leaf_relation(seed)
   window = keys.sort_by { |k, s| [k.nil? ? 1 : 0, k, s.nil? ? 1 : 0, s] }.drop(17).take(37).flatten.map(&str)
   q(out, "IT", "#{with} SELECT DISTINCT k,s FROM c ORDER BY k,s LIMIT 37 OFFSET 17", window)
   q(out, "IT", "SELECT k,s FROM t GROUP BY k,s ORDER BY k,s LIMIT 37 OFFSET 17", window)
+  # A partial order must retain the first input position within each tie,
+  # even if a duplicate was seen in another block or external run.
+  tied = keys.each_with_index.sort_by { |(k, _), i| [k.nil? ? 1 : 0, k, i] }
+             .drop(17).take(37).flat_map { |(k, s), _| [s, k] }.map(&str)
+  q(out, "TI", "#{with} SELECT DISTINCT s,k FROM c ORDER BY k LIMIT 37 OFFSET 17", tied)
+  q(out, "TI", "SELECT s,k FROM t GROUP BY s,k ORDER BY k,min(id) LIMIT 37 OFFSET 17", tied)
   # A filtered bare producer reorders columns and repeats a nullable text
   # slot. Check the compacted output against conditional aggregates.
   selected = rows.select { |_, k, _, v| k.nil? || (v && v >= 0) }

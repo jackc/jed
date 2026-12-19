@@ -7,6 +7,26 @@ CREATE TABLE t (id i32 PRIMARY KEY, tag text, k i32, flag boolean)
 statement ok
 INSERT INTO t VALUES (1,'b',3,true),(2,'a',3,NULL),(3,'b',3,true),(4,'a',3,NULL),(5,'b',NULL,false),(6,NULL,NULL,true),(7,'b',2,NULL),(8,NULL,NULL,true),(9,'b',2,NULL)
 
+# Repeated keys and an output order different from the source order.
+query IBT nosort
+SELECT DISTINCT k,flag,tag FROM t ORDER BY tag,k,flag DESC NULLS FIRST
+----
+3
+NULL
+a
+2
+NULL
+b
+3
+true
+b
+NULL
+false
+b
+NULL
+true
+NULL
+
 query TIB nosort
 WITH c AS MATERIALIZED (SELECT id,tag,k,flag FROM t) SELECT DISTINCT tag,k,flag FROM c ORDER BY tag NULLS FIRST,k DESC NULLS LAST,flag LIMIT 3 OFFSET 1
 ----

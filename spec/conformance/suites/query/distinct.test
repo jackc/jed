@@ -1,6 +1,6 @@
 # SELECT DISTINCT (spec/design/grammar.md §11): deduplicate the PROJECTED output rows,
 # NULL-safe (two NULLs collapse — the IS NOT DISTINCT FROM rule, not three-valued `=`).
-# DISTINCT runs after ORDER BY and BEFORE LIMIT/OFFSET, so the window slices the distinct
+# Direct columns deduplicate before a blocking ORDER BY. LIMIT/OFFSET always slice the distinct
 # rows. Output order (CLAUDE.md §8/§10): with no ORDER BY it is UNSPECIFIED (these queries are
 # compared rowsort — the exact distinct set is the contract); with ORDER BY the keys order the
 # distinct rows and a full tie keeps the stable first-occurrence order (retained, §10).

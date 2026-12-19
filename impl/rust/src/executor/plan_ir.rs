@@ -605,6 +605,38 @@ pub(crate) struct SelectPlan {
 }
 
 impl SelectPlan {
+    /// grammar.md §11. Equal projected tuples must tie on every sort key.
+    pub(crate) fn distinct_order(&self) -> Option<Vec<SortKey>> {
+        if !self.distinct
+            || self.distinct_on != 0
+            || self.is_agg
+            || self.has_window
+            || self.order.is_empty()
+            || !self.order_exprs.is_empty()
+        {
+            return None;
+        }
+        let mut slots = std::collections::HashMap::new();
+        for (i, expr) in self.projections.iter().enumerate() {
+            let RExpr::Column(col) = expr else {
+                return None;
+            };
+            slots.entry(*col).or_insert(i);
+        }
+        self.order
+            .iter()
+            .map(|key| {
+                if key.collation.is_some() {
+                    return None;
+                }
+                Some(SortKey {
+                    col: *slots.get(&key.col)?,
+                    ..key.clone()
+                })
+            })
+            .collect()
+    }
+
     /// The touched mask over the logical combined row (each relation's mask concatenated in column
     /// order) — how query memory measures a pre-projection row (spec/design/memory.md §3). Empty when
     /// the meter is unlimited, since no measurement will run.

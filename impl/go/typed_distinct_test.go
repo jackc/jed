@@ -2,6 +2,7 @@ package jed
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -14,11 +15,14 @@ func TestLeafTypedDistinct(t *testing.T) {
 		})
 		tools := s.engine.session.lane
 		const cte = "WITH c AS MATERIALIZED (SELECT id,k,tag,flag,x FROM t) "
+		const shared = cte + "SELECT (SELECT count(*) FROM (SELECT DISTINCT k FROM c) d), (SELECT count(*) FROM c)"
 		for _, tc := range []struct {
 			sql  string
 			path bool
 		}{
 			{cte + "SELECT DISTINCT k FROM c", true},
+			{cte + "SELECT DISTINCT k FROM c LIMIT 16 OFFSET 9", true},
+			{shared, true},
 			{cte + "SELECT DISTINCT tag,flag,x FROM c ORDER BY flag DESC NULLS LAST,tag NULLS FIRST,x", true},
 			{cte + "SELECT DISTINCT k,tag,k FROM c WHERE flag OR flag IS NULL ORDER BY k LIMIT 390 OFFSET 32", true},
 			{cte + "SELECT DISTINCT k,tag FROM c ORDER BY tag DESC,k OFFSET 3000", true},
@@ -47,7 +51,11 @@ func TestLeafTypedDistinct(t *testing.T) {
 			if !strings.HasPrefix(got, prefix) || got != want || cost != wcost || (paths.distinct > 0) != tc.path {
 				t.Errorf("%q %s: %.120s (%d), want %.120s (%d), paths %+v", file, tc.sql, got, cost, want, wcost, paths)
 			}
-			if tc.path && (paths.materializedRows != 0 || (paths.ordered > 0) != strings.Contains(tc.sql, "ORDER BY")) {
+			var wantRows uint64
+			if tc.sql == shared {
+				wantRows = 2 // Each scalar subquery materializes its one count.
+			}
+			if tc.path && (paths.materializedRows != wantRows || (paths.ordered > 0) != strings.Contains(tc.sql, "ORDER BY")) {
 				t.Errorf("%q %s: unexpected materialization or ordering: %+v", file, tc.sql, paths)
 			}
 		}
@@ -64,7 +72,7 @@ func TestLeafTypedDistinctSpill(t *testing.T) {
 	tools := s.engine.session.lane
 	const one = "WITH c AS MATERIALIZED (SELECT id,k,tag FROM t) SELECT DISTINCT k FROM c ORDER BY k"
 	const tags = "WITH c AS MATERIALIZED (SELECT k,tag FROM t) SELECT DISTINCT tag FROM c ORDER BY tag"
-	const dup = "WITH c AS MATERIALIZED (SELECT id FROM t) SELECT DISTINCT id,id FROM c"
+	const dup = "WITH c AS MATERIALIZED (SELECT id FROM t) SELECT DISTINCT id,id FROM c ORDER BY id DESC"
 	run := func(sql string, off bool) (string, int64, *joinTestSpill) {
 		tools.typed = executionPaths{}
 		tools.relationsOff = off
@@ -79,11 +87,10 @@ func TestLeafTypedDistinctSpill(t *testing.T) {
 		memory, limit int64
 		typed         bool
 	}{
-		{one, 160000, 0, 0, true},
-		{one, 159999, 0, 0, false},
+		{one, 128000, 0, 0, true},
 		{one, 127999, 0, 0, false},
-		{tags, 134000, 0, 0, true},
-		{tags, 133999, 0, 0, false},
+		{tags, 99000, 0, 0, true},
+		{tags, 98999, 0, 0, false},
 		{dup, 96000, 0, 0, true},
 		{dup, 95999, 0, 0, false},
 		{one, 200000, 200000, 0, false},
@@ -123,22 +130,33 @@ func BenchmarkTypedDistinct(b *testing.B) {
 	if err := r.selectRows(m); err != nil {
 		b.Fatal(err)
 	}
-	b.Run("Dedup", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			kept, err := r.distinctPositions(m, nil)
-			if err != nil || len(kept) != 102 {
-				b.Fatalf("distinct: %d %v", len(kept), err)
-			}
-		}
-	})
-	b.Run("Sort", func(b *testing.B) {
+	benchSort := func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			order, err := r.orderPositions(m)
-			if err != nil || len(order) != 10000 {
+			if err != nil || len(order) != r.count {
 				b.Fatalf("sort: %d %v", len(order), err)
 			}
 		}
+	}
+	b.Run("SortAll", benchSort)
+	all := slices.Clone(r.selected)
+	reset := func() {
+		copy(r.selected, all)
+		r.count = r.source.n
+	}
+	b.Run("Dedup", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			reset()
+			if err := r.deduplicate(m); err != nil || r.count != 102 {
+				b.Fatalf("distinct: %d %v", r.count, err)
+			}
+		}
 	})
+	reset()
+	if err := r.deduplicate(m); err != nil || r.count != 102 {
+		b.Fatalf("distinct: %d %v", r.count, err)
+	}
+	b.Run("SortSurvivors", benchSort)
 }

@@ -701,13 +701,27 @@ collapses rows that share an `a` even when their other columns differ, and
 `SELECT DISTINCT a, b` keys on the `(a, b)` pair. The PostgreSQL extension `DISTINCT ON (...)`,
 which keeps one *source* row per key, is specified at the end of this section.
 
-**Where it applies — before the window, after the sort.** Dedup is the SQL "is this output
+**Where it applies — before the window.** Dedup is the SQL "is this output
 row new?" step, so it must run on projected values and **before** `LIMIT`/`OFFSET`:
 `SELECT DISTINCT x FROM t LIMIT 2` returns *two distinct* rows, so the window slices the
-**distinct** rows, not the scanned rows. This is the reverse of the un-`DISTINCT` pipeline
-(which windows the sorted source rows and projects last). The executor keeps the existing
-`ORDER BY` sort of the source rows, then — when `DISTINCT` is set — projects every filtered
-row, dedups by **first occurrence**, windows the distinct rows, and emits.
+**distinct** rows. A blocking DISTINCT projects and checks every filtered row.
+
+**Direct columns.** For plain SELECT DISTINCT with a blocking ORDER BY,
+deduplicate **before sorting** when there is no grouping, aggregate or window,
+every projected item is a bare column and every order key resolves directly
+to a projected source column with no linguistic collation or materialized
+order expression. This includes aliases and ordinals resolved to such slots,
+reordered and repeated projections, and joins. Map each order slot to the
+first matching output slot, preserving key sequence, direction and NULL
+placement. Retain the first projected representative of each tuple in input
+order. Stable-sort those representatives, then apply OFFSET and LIMIT.
+
+Equal projected tuples tie on every such key, so removing later copies
+cannot change which representative wins or the order of survivors in a
+tie. It avoids sorting duplicate rows and permits sorting only the output
+columns. Other blocking ordered shapes keep sorting the source first,
+preserving expression errors and collation work. An elided sort retains
+its streaming rules. DISTINCT ON (§11.1) and aggregate DISTINCT are separate.
 
 **NULL-safe equality.** Two rows are duplicates under the engine's NULL-safe equality (the
 `IS NOT DISTINCT FROM` semantics — [functions.md](functions.md) §3, [types.md](types.md) §4),
@@ -721,18 +735,14 @@ distinct rows is of course exact and identical across cores. With `ORDER BY`, th
 the distinct rows; a tie on all keys keeps the **stable first-occurrence order** over the
 source scan — the same retained determinism `ORDER BY` has generally (§10).
 
-**`ORDER BY` under `DISTINCT` — the PostgreSQL restriction.** Once duplicates collapse, an
-`ORDER BY` key that is *not* in the select list no longer has a single value per output row
-(which of the merged rows' values would it use?). So, matching PostgreSQL, **every `ORDER BY`
-key must appear as a bare column in the select list** (or the list is `*`); otherwise it is
-`42P10` (`invalid_column_reference`, [../errors/registry.toml](../errors/registry.toml)),
-*"for SELECT DISTINCT, ORDER BY expressions must appear in select list."* An alias does not
-satisfy this — `ORDER BY` resolves against table columns, never aliases (§8), so
-`SELECT DISTINCT a AS b FROM t ORDER BY b` orders by the real column `b` and is rejected
-unless `b` is itself bare-projected, while `SELECT DISTINCT a AS x FROM t ORDER BY a` is
-accepted (`a` is bare-projected; the alias is just its output label). This is one more place
-the engine follows PostgreSQL, alongside its **PostgreSQL NULL ordering** (NULL largest,
-ASC → NULLS LAST, §10).
+**Ordering under DISTINCT.** Once duplicates collapse, a key outside
+the select list might have several values for one output row. As in
+PostgreSQL, every `ORDER BY` key must match a select-list item after
+resolution (§10). A mismatch is `42P10` (`invalid_column_reference`,
+*"for SELECT DISTINCT, ORDER BY expressions must appear in select list."*).
+For example, `SELECT DISTINCT a AS b FROM t ORDER BY b` orders by the
+projected `a`. A matching computed item is legal and retains the
+sort-first execution order.
 
 **`DISTINCT` is not a reserved word** (§3): a column may be named `distinct`, and
 `SELECT distinct FROM t` must keep selecting it. Because `DISTINCT` is the lone modifier

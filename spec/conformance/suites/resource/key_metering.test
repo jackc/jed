@@ -24,7 +24,7 @@
 # shown. jed-specific (PostgreSQL has no cost meter), so the costs are cross-core-checked, not
 # oracle-checked; the result rows match PostgreSQL. Format + the `requires` gate:
 # ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.order_by_expr, query.order_by_topk, query.order_by_pk_scan, query.limit, query.group_by, query.distinct, query.distinct_on, query.aggregates, query.aggregate_distinct, query.aggregate_order_by, query.ordered_set_aggregate, query.window, query.window_ranking, query.union, query.intersect, query.cte, query.cte_recursive, query.set_returning, query.cross_join, query.table_alias, query.qualified_column, query.derived_table, func.string_agg, func.array, types.array, types.i32, types.text, expr.text_concat, expr.collate, null.three_valued, resource.cost_metering, resource.cost_limit, resource.key_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.order_by_expr, query.order_by_topk, query.order_by_pk_scan, query.limit, query.group_by, query.distinct, query.distinct_on, query.aggregates, query.aggregate_distinct, query.aggregate_order_by, query.ordered_set_aggregate, query.window, query.window_ranking, query.union, query.intersect, query.cte, query.cte_recursive, query.set_returning, query.cross_join, query.table_alias, query.qualified_column, query.derived_table, func.string_agg, func.array, types.array, types.i32, types.text, expr.arithmetic, expr.text_concat, expr.collate, null.three_valued, resource.cost_metering, resource.cost_limit, resource.key_metering
 
 # load-collation: unicode = collation/17.0.0/root.allkeys
 
@@ -218,6 +218,59 @@ NULL
 abc
 de
 ünï
+
+# Hash all five keys (13 bytes), then sort four representatives (10 bytes).
+# cost: 33
+query T nosort
+SELECT DISTINCT s FROM t ORDER BY s
+----
+abc
+de
+ünï
+NULL
+
+# Even LIMIT 0 completes both phases. The last sort charge reaches 29.
+# cost: 29
+query T nosort
+SELECT DISTINCT s FROM t ORDER BY s LIMIT 0
+----
+
+# max_cost: 29
+statement error 54P01
+SELECT DISTINCT s FROM t ORDER BY s LIMIT 0
+
+# Reorder the output, repeat a slot, and sort by a subset. Membership
+# charges 26 bytes and sorting charges 10. The base cost is 10.
+# cost: 46
+query ITT nosort
+SELECT DISTINCT n,s,s FROM t ORDER BY s
+----
+1
+abc
+abc
+2
+de
+de
+2
+ünï
+ünï
+1
+NULL
+NULL
+
+# A computed projection preserves the source sort and its full charge.
+# cost: 41
+query TI nosort
+SELECT DISTINCT s,n+0 FROM t ORDER BY s
+----
+abc
+1
+de
+2
+ünï
+2
+NULL
+1
 
 # A DISTINCT aggregate charges every input it checks against its value set: 12 + hash_key 13 = 25.
 # cost: 25

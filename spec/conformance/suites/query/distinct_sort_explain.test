@@ -1,0 +1,44 @@
+# ANALYZE checkpoints for projected DISTINCT followed by a blocking sort.
+# requires: ddl.create_table, ddl.primary_key, dml.insert_multi_row, query.select, query.distinct, query.order_by, query.limit, query.explain, query.explain_analyze, types.i32, types.text, resource.key_metering
+
+statement ok
+CREATE TABLE words (id i32 PRIMARY KEY, s text)
+
+statement ok
+INSERT INTO words VALUES (1,'abc'),(2,'de'),(3,NULL),(4,'ünï'),(5,'abc')
+
+# The scan costs 6. Hash 13 bytes before sorting the 10 surviving bytes.
+# LIMIT 1 adds only one row_produced and cannot truncate either pass.
+query ITTIII nosort
+EXPLAIN (ANALYZE) SELECT DISTINCT s FROM words ORDER BY s LIMIT 1
+----
+0
+Analyze
+cost=30 rows=1
+1
+7
+30
+1
+Limit
+limit=1
+1
+7
+30
+2
+Sort
+keys=1
+5
+6
+29
+3
+Distinct
+-
+5
+6
+19
+4
+Scan words
+Full scan; touched=1
+5
+6
+6

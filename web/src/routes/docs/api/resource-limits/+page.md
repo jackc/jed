@@ -91,6 +91,11 @@ date, timestamp, uuid, and other fixed-width keys charge nothing. So a query tha
 value across many rows and sorts or deduplicates them pays for the value in every row, and
 `max_cost` stops it. A sort that an index or the primary key makes unnecessary charges nothing.
 
+For example, `SELECT DISTINCT tag FROM events ORDER BY tag` checks each
+input tag for duplicates. If a sort is needed, it charges only the unique
+tags. This applies to plain column projections and column ordering without
+a linguistic collation. OFFSET and LIMIT apply after sorting.
+
 ## Query memory budget
 
 `max_query_memory_bytes` bounds the **rows and operator state a statement holds at once**:

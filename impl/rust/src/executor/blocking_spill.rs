@@ -363,7 +363,8 @@ impl Engine {
                 rows = self.blocking_window(plan, rows, env, meter)?;
             }
         }
-        if !plan.order.is_empty() {
+        let distinct_order = plan.distinct_order();
+        if !plan.order.is_empty() && distinct_order.is_none() {
             rows = self.blocking_order(plan, rows, env, meter)?;
             if root != "Sort"
                 && let Some(profile) = self.explain_actual.borrow_mut().as_mut()
@@ -438,6 +439,25 @@ impl Engine {
         } else {
             EmitMode::Project
         };
+        if let Some(order) = distinct_order {
+            // Direct keys already live in the projected row. Spill that
+            // exact tuple at every stage (memory.md §6.6).
+            let mut sorter = self.new_sorter(&order);
+            let mut scan = rows.into_reader()?;
+            while let Some(row) = scan.next()? {
+                meter.poll()?;
+                charge_sort_keys(meter, &row, &order)?;
+                sorter.push(row)?;
+            }
+            drop(scan);
+            let mut sorted = sorter.finish()?;
+            rows = self.blocking_spool();
+            while let Some(row) = sorted.next()? {
+                meter.poll()?;
+                rows.push(row)?;
+            }
+            self.record_actual_parent(plan, "Sort", meter.accrued);
+        }
         let len = rows.len();
         let start = plan.offset.unwrap_or(0).min(len as i64) as usize;
         let remaining = plan

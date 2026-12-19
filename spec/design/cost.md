@@ -1076,7 +1076,7 @@ primary-key order", and its index and join variants) and a `DISTINCT` streamed i
 
 | Sort | Rows it receives | Keys |
 |---|---|---|
-| Query `ORDER BY`: the eager sort, the external sorter, the collated survivor buffer, the top-k heap, and the bounded-spill lane | each pre-sort row (post-`WHERE`; in a grouped query each group row; a `SELECT DISTINCT` query sorts before it dedups, so every row) | the `ORDER BY` keys |
+| Query `ORDER BY`: the eager sort, the external sorter, the collated survivor buffer, the top-k heap, and the bounded-spill lane | each pre-sort row (post-`WHERE`; in a grouped query each group row; for direct-column DISTINCT only first occurrences reach the sort, as defined in grammar.md §11) | the `ORDER BY` keys |
 | A set operation's trailing `ORDER BY` | each combined output row | its `ORDER BY` keys |
 | `DISTINCT ON` (unless the scan order serves it, planner.md §4) | each pre-sort row | the `ON` expressions, then the remaining `ORDER BY` keys |
 | A window, once per shared partition/sort group with an `ORDER BY` ([window.md](window.md) §5.2) | each input row | the group's `ORDER BY` keys |
@@ -1593,6 +1593,16 @@ keeps together:
 - **Dedup charges each checked row's key once**: `hash_key` × the payload of every projected value
   (§ "`sort_key` / `hash_key`"). The set probes themselves stay unmetered, like the `ORDER BY` sort's
   comparisons and the `LIMIT` slice.
+
+For [direct-column DISTINCT](grammar.md#11-distinct) with a blocking sort,
+complete all projection and hash charges in filtered input order. Charge
+`sort_key` only on the surviving projected tuples, in first-occurrence order,
+once per ORDER BY slot in key order. Guard each nonzero charge as usual.
+Even LIMIT 0 completes both passes. A duplicate contributes its
+hash work and no sort work. An early cost or
+memory error in that pass precedes any sort work. Active limits, spill
+and EXPLAIN ANALYZE use this same order. All other blocking ordered
+DISTINCT shapes charge the sort first on every input.
 
 A consequence worth stating because it is observable and is a cross-core abort-point contract
 (§6): because all filtered rows are projected, a projection that traps fires **even under a

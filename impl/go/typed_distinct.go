@@ -1,5 +1,31 @@
 package jed
 
+import "slices"
+
+// The shared rule (grammar.md §11) is independent of Go batch eligibility.
+// Map the source order to the first matching slot in the projected tuple.
+func (p *selectPlan) projectedDistinctOrder() []orderSlot {
+	if !p.distinct || p.distinctOn != 0 || p.isAgg || p.hasWindow ||
+		len(p.order) == 0 || !directOrder(p) || !projectsOnlyColumns(p) {
+		return nil
+	}
+	slots := make(map[int]int, len(p.projections))
+	for i, e := range p.projections {
+		if _, ok := slots[e.index]; !ok {
+			slots[e.index] = i
+		}
+	}
+	order := slices.Clone(p.order)
+	for i, k := range order {
+		col, ok := slots[k.idx]
+		if !ok {
+			return nil
+		}
+		order[i].idx = col
+	}
+	return order
+}
+
 // DISTINCT ON, grouping and ordered scans have their own consumption
 // rules. A bare projection is a zero-cost read of the original key.
 func directDistinct(p *selectPlan) bool {
@@ -32,15 +58,7 @@ func (r *typedReader) columnBytes(j int) int64 {
 }
 
 func (r *typedReader) distinctFits(budget int64) bool {
-	// blockingOrder appends the sort keys to every surviving source
-	// row, and the sorted spool keeps those same decorated rows.
-	sortBytes := r.retained
-	for _, k := range r.plan.order {
-		sortBytes += r.columnBytes(k.idx)
-		if sortBytes > budget {
-			return false
-		}
-	}
+	// The set, sorter and final spool now all use projected tuples.
 	// Even if every key is unique the output fits unless the projection
 	// repeats a column. Bound repeats before any key charge or set insert.
 	var used uint64
@@ -59,66 +77,55 @@ func (r *typedReader) distinctFits(budget int64) bool {
 }
 
 func (r *typedReader) distinct(m *costMeter, bounded bool) (emitter, error) {
-	var order []int
-	if len(r.plan.order) > 0 {
-		if bounded {
-			// blockingOrder polls during decoration, before key charging.
-			for range r.count {
-				if err := m.PollStep(); err != nil {
-					return emitter{}, err
-				}
-			}
-		}
-		var err error
-		order, err = r.orderPositions(m)
-		if err != nil {
-			return emitter{}, err
-		}
-	}
-	kept, err := r.distinctPositions(m, order)
-	if err != nil {
+	if err := r.deduplicate(m); err != nil {
 		return emitter{}, err
 	}
 	r.env.exec.laneTools().typed.distinct++
-	return r.positionWindow(kept), nil
+	if len(r.plan.order) == 0 {
+		return r.project(), nil
+	}
+	if bounded && m.cancel != nil {
+		// Match blockingDistinctOrder's poll per surviving tuple.
+		for range r.count {
+			if err := m.PollStep(); err != nil {
+				return emitter{}, err
+			}
+		}
+	}
+	return r.ordered(m)
 }
 
-// Keep source positions in first-occurrence order. The membership set
-// owns its encoding, so a single scratch key serves the entire scan.
-// In the ordered case the survivors compact the order vector in place.
-func (r *typedReader) distinctPositions(m *costMeter, order []int) ([]int, error) {
+// The membership set owns its encoding, so a single scratch key serves
+// the entire scan. Never enumerate the set to recover first occurrences.
+// Clear duplicates in this reader's private selection. The ordinary sort
+// can then allocate exactly one position per survivor.
+func (r *typedReader) deduplicate(m *costMeter) error {
 	seen := newStateMap(r.env.exec)
 	defer seen.close()
 	key := make(storedRow, len(r.plan.projections))
-	kept := order[:0]
-	n := r.source.n
-	if order != nil {
-		n = len(order)
-	}
-	for i := range n {
-		pos := i
-		if order != nil {
-			pos = order[i]
-		} else if !r.selectedAt(pos) {
+	for pos := range r.source.n {
+		if !r.selectedAt(pos) {
 			continue
 		}
 		if err := m.PollStep(); err != nil {
-			return nil, err
+			return err
 		}
 		for j, e := range r.plan.projections {
 			c, at := r.source.slot(pos, e.index)
 			key[j] = c.value(at)
 		}
 		if err := chargeHashKeys(m, key); err != nil {
-			return nil, err
+			return err
 		}
 		inserted, err := seen.insert(key)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if inserted {
-			kept = append(kept, pos)
+		if !inserted {
+			i := pos % typedBatchRows
+			r.selected[pos/typedBatchRows][i/64] &^= uint64(1) << (63 - i%64)
+			r.count--
 		}
 	}
-	return kept, nil
+	return nil
 }

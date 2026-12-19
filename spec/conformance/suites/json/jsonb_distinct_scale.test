@@ -15,7 +15,8 @@ statement ok
 INSERT INTO t VALUES (1, '{"a":1}'), (2, '{"a":1.0}'), (3, '{"a":1.00}'), (4, '{"a":1e0}'), (5, '[1, 2.50]'), (6, '[1.0, 2.5]'), (7, '7'), (8, '7.000'), (9, '{"a":2}')
 
 # DISTINCT: four spellings of {"a": 1} are one value (the first occurrence is kept).
-# cost: 688
+# Hash all 337 payload bytes. The four representatives sort on 150 bytes.
+# cost: 501
 query T nosort
 SELECT DISTINCT b FROM t ORDER BY b
 ----

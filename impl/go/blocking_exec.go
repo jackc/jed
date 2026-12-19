@@ -480,12 +480,11 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 		if r.distinctFits(int64(rows.budget)) {
 			return r.distinct(m, true)
 		}
-		// The ordinary sorter or output spool may spill. Restore the
-		// untouched NULL slots before it sizes or serializes these rows.
+		// Repeated projections may grow beyond the spool budget.
 		db.laneTools().typed.declinedBudget++
-		r.source = r.source.maskedView(p.relMasks[0])
 	}
-	if len(p.order) > 0 {
+	distinctOrder := p.projectedDistinctOrder()
+	if len(p.order) > 0 && distinctOrder == nil {
 		if rows, err = db.blockingOrder(p, rows, env, m, own); err != nil {
 			return emitter{}, err
 		}
@@ -563,6 +562,15 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 		rows = distinct
 		if root != "Distinct" {
 			db.explainActual.recordParent("Distinct", m.Accrued)
+		}
+		if distinctOrder != nil {
+			rows, err = db.blockingDistinctOrder(rows, distinctOrder, m, own)
+			if err != nil {
+				return emitter{}, err
+			}
+			if root != "Sort" {
+				db.explainActual.recordParent("Sort", m.Accrued)
+			}
 		}
 	}
 	total := rows.count
@@ -650,6 +658,29 @@ func (db *engine) blockingOrder(p *selectPlan, rows *rowSpool, env *evalEnv, m *
 	if s == nil {
 		s = db.newSorterFor(nil)
 	}
+	return sortedSpool(s, own)
+}
+
+// The projected tuple already contains every sort key (memory.md §6.6).
+func (db *engine) blockingDistinctOrder(rows *rowSpool, order []orderSlot, m *costMeter, own *blockingOwner) (*rowSpool, error) {
+	s := db.newSorterFor(order)
+	defer s.close()
+	if err := rows.each(func(row storedRow) error {
+		if err := m.PollStep(); err != nil {
+			return err
+		}
+		if err := chargeSortKeys(m, row, order); err != nil {
+			return err
+		}
+		return s.push(row)
+	}); err != nil {
+		return nil, err
+	}
+	rows.close()
+	return sortedSpool(s, own)
+}
+
+func sortedSpool(s *sorter, own *blockingOwner) (*rowSpool, error) {
 	sorted, err := s.finish()
 	if err != nil {
 		return nil, err

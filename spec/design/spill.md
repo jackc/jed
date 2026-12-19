@@ -230,6 +230,17 @@ duplicates and NULLs skip the fold while retaining the existing operand/accumula
 charges. Disk hash equality must use value-canonical keys, including decimal scale,
 floating zero/NaN, NULL, and recursive container equality.
 
+For [direct-column DISTINCT](grammar.md#11-distinct), check membership
+in input order and spool each new projected tuple immediately. The set
+and survivor spool spill independently. Finish both before sorting.
+Feed the survivor spool to the stable external sorter in insertion order,
+using order slots remapped to projected columns. The sorter and final
+spool contain exactly the projected tuple. No key copies or ordinals
+are appended. Run order resolves ties across spills (§6). Apply the
+window to the sorted output. This bounds the sort even when every
+input is unique. Other blocking DISTINCT sorts retain their source
+decorations and run before membership checks.
+
 Finite accumulator state and growing accumulator collections are different owners.
 Spilling a group directory does not bound a single group's ordered-set, hypothetical,
 JSON, or string/array state. Such collections need their own replayable scratch or

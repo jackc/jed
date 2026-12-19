@@ -17,6 +17,8 @@ func main() {
 
 	ctx := context.Background()
 
+	// SELECT DISTINCT tag FROM events ORDER BY tag checks every tag for duplicates.
+	// Only unique tags incur a sort charge when a sort is needed.
 	// Serve untrusted queries through a session with independent work and memory limits:
 	//   MaxCost         — a per-STATEMENT ceiling: one runaway query aborts 54P01.
 	//   LifetimeMaxCost — a per-SESSION budget: the session's cumulative cost is capped, so a flood

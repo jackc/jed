@@ -3,7 +3,7 @@
 # state (Q2) bounded by work_mem instead — so these exact thresholds hold only in memory mode.
 # skip: disk — blocking operators take the bounded-spill lane on file-backed databases, and a
 # transaction cannot span the disk-mode per-record reopen
-# requires: txn.explicit, txn.failed_state, query.select, ddl.create_table, dml.insert, dml.insert_multi_row, dml.insert_select, types.text, query.comma_from, query.set_returning, query.distinct, query.aggregates, query.aggregate_distinct, query.group_by, query.having, query.order_by, query.limit, resource.query_memory
+# requires: txn.explicit, txn.failed_state, query.select, ddl.create_table, dml.insert, dml.insert_multi_row, dml.insert_select, types.text, query.comma_from, query.set_returning, query.distinct, query.aggregates, query.aggregate_distinct, query.group_by, query.having, query.order_by, query.limit, resource.query_memory, resource.cost_limit, resource.key_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v text, pad text)
@@ -46,6 +46,18 @@ a
 # max_query_memory_bytes: 776
 statement error 54P05
 SELECT DISTINCT v FROM t ORDER BY v LIMIT 1
+
+# The source consumes 387 bytes. Its first hash charge reaches cost 5
+# before set admission. No sort charge can precede the failing admission.
+# max_cost: 7
+# max_query_memory_bytes: 387
+statement error 54P05
+SELECT DISTINCT v FROM t ORDER BY v
+
+# max_cost: 5
+# max_query_memory_bytes: 387
+statement error 54P01
+SELECT DISTINCT v FROM t ORDER BY v
 
 # Bare text keys take the columnar lane (memory.md §5.4). The entries (195)
 # are released before admitting the group rows (291), with no input buffer.

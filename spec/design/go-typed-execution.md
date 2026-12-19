@@ -416,29 +416,27 @@ by 5,696 bytes. All 242 comparisons matched on checksums and row counts.
 
 ## Resident SELECT DISTINCT
 
-For a single typed input with direct, uncollated output columns, retain
-source positions through filtering and optional ordering. Apply the full
-stable order before checking duplicates. Feed the projected key, including
-repeated columns, to the existing NULL-safe set. Keep the first position
-of each key and apply OFFSET and LIMIT only after the final key check.
-This preserves [DISTINCT semantics](grammar.md#11-distinct) and the
-separate [sort, hash and production charges](cost.md).
+The reader borrows a CTE or derived table, or collects typed blocks
+from a base scan. Each probe reuses a scratch row containing only the
+projected columns. The NULL-safe set owns its canonical encoding.
+Clear duplicates in the reader’s private selection bitmap. Unordered
+queries project that selection directly. Ordered queries build a position
+vector sized to the survivors and use the existing indirect projection
+to emit the window or populate another owned relation. The source
+position breaks ties. The [shared rule](grammar.md#11-distinct) also applies to the row executor,
+including active resource ceilings, joins and EXPLAIN ANALYZE.
 
-On the bounded path, admit the masked input, decorated sort rows and
-projected output under the [ordinary size schedule](memory.md). If the
-sort or output cannot be proven resident, use the existing blocking
-operators before charging any keys. The membership set can spill
-independently. Preserve the streaming scans, DISTINCT ON, aggregate
-DISTINCT, active resource ceilings and EXPLAIN ANALYZE paths.
+Under the [ordinary size schedule](memory.md), a resident masked input
+bounds each of the membership set, the survivor spool, the sorter and
+the output spool when projected columns are unique. For repeated slots,
+check the projected size assuming every input survives. If that bound
+exceeds work_mem, use the ordinary spill operators before charging keys.
 
-The reader can borrow a CTE or a derived table and can collect typed
-blocks from a base scan. Each set probe reuses a scratch row containing
-only the key columns. The set owns its canonical encoding. An unordered
-scan appends survivor positions in scan order. An ordered scan compacts
-the order vector in place. Both use the existing indirect projection to
-emit the window or populate another owned relation.
+### Initial DISTINCT measurements
 
-### DISTINCT measurements
+The first implementation sorted the full input before deduplication.
+The [subsequent change](#sorting-distinct-survivors) reverses those phases
+for eligible queries.
 
 [Paired observations](../../bench/go-row-materialization/results/2026-12-18/distinct.tsv)
 compare 4c61f45b2 with this change on Linux amd64, Go 1.28rc1, CGO
@@ -475,8 +473,8 @@ in scan order. The sort builds and sorts the complete position vector.
 Sorting costs 2.9 times as much time as duplicate detection here.
 The extra 1.151 ms in the ordered count agrees with the isolated sort.
 The GROUP BY control benefits from sorting only the 102 groups.
-Changing DISTINCT to deduplicate first would need a separate review of
-key charging, tie order and spill behavior. The set still constructs
+That result motivated the review of key charging, tie order and spill
+behavior below. The set still constructs
 canonical keys per candidate and accounts for nearly all allocation
 events in these two phases.
 
@@ -492,6 +490,50 @@ spill decisions at a one-byte budget difference. NoREC compares ordered
 windows and unordered counts with grouping and independently generated
 keys. Query-memory peaks agreed across cores for the DISTINCT and
 subquery suites, including forced spill.
+
+### Sorting DISTINCT survivors
+
+[Paired observations](../../bench/go-row-materialization/results/2026-12-18/dedup-first.tsv)
+compare 1b9b89c5a with deduplication before sorting on the same 10,000
+rows, Linux amd64, Go 1.28rc1, CGO disabled, CPU 0. All three cores
+follow the new [key charging](cost.md) and [spill order](spill.md).
+These timings measure Go only. Medians use six alternating pairs per
+query. The two counts and unique keys use the longer runs (`recheck`).
+The other queries use `final`. Bytes include the harness.
+
+| Query | Before | After | Time change | Bytes before | Bytes after |
+|---|---:|---:|---:|---:|---:|
+| Unordered DISTINCT then count | 0.635 ms | 0.639 ms | +0.6% | 285,022 | 280,557 |
+| Ordered DISTINCT then count | 1.786 ms | 0.646 ms | −63.8% | 365,017 | 283,989 |
+| Ordered DISTINCT on a CTE | 1.784 ms | 0.641 ms | −64.1% | 351,582 | 270,539 |
+| Ordered GROUP BY on the same CTE | 0.288 ms | 0.288 ms | +0.1% | 301,068 | 301,068 |
+| Unique CTE keys, ordered LIMIT 10 | 1.858 ms | 1.843 ms | −0.8% | 2,103,450 | 2,103,455 |
+| Ordered DISTINCT on a base table | 1.691 ms | 0.546 ms | −67.7% | 325,216 | 244,192 |
+
+[Isolated phase timings](../../bench/go-row-materialization/results/2026-12-18/dedup-first-phases.tsv)
+use six runs on the same prepared blocks. Duplicate detection includes
+resetting the selection bitmap. The two sort cases build their position
+vectors from prepared selections.
+
+| Phase | Median | Bytes per query | Allocations per query |
+|---|---:|---:|---:|
+| Duplicate detection | 398.10 µs | 129,680 | 14,857 |
+| Sort 102 first occurrences | 3.94 µs | 952 | 3 |
+| Sort all 10,000 rows | 1,147.59 µs | 81,976 | 3 |
+
+The smaller sort saves 81,024 bytes and about 1.14 ms. Building and
+probing canonical keys now dominates those two phases. Keeping the
+selection in the reader's bitmap also avoids growing a second position
+vector when every key is unique.
+
+All 284 paired comparisons matched on row counts and checksums,
+including four pairs of all 38 controls and six longer pairs of 14
+queries. In the longer runs the update control was 3.2% slower, the
+materialized pipeline 2.7% slower and the three CTE joins 1.0–1.2%
+slower. The materialized pipeline and the direct CTE join lost all
+six pairs. Allocation counts were effectively unchanged for these
+controls. These measurements do not isolate the cause. The harness
+code section grew by 2,496 bytes.
 
 ## Remaining representation changes
 

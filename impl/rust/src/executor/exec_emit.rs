@@ -1108,7 +1108,8 @@ impl Engine {
             // FIRST|LAST overrides the default (spec/design/grammar.md §10).
             // (Aggregate queries sort their GROUP rows in the aggregate branch below — not these
             // pre-aggregation rows — so the sort here is gated to plain queries.)
-            if !plan.is_agg && !plan.order.is_empty() {
+            let distinct_order = plan.distinct_order();
+            if !plan.is_agg && !plan.order.is_empty() && distinct_order.is_none() {
                 // Materialize each general-expression ORDER BY key (grammar.md §10): evaluate it against the
                 // post-WHERE (post-window) row and append the value, so its sort slot `final_width + k` reads
                 // the appended column and the slot-based sort below is unchanged — the window-key precedent.
@@ -1572,9 +1573,15 @@ impl Engine {
                 // iteration (no hashmap-order leak — CLAUDE.md §8/§10). The set indexes the kept
                 // rows in place, and each input row is freed once projected; the input's charge is
                 // still returned only after the pass (memory.md §5.3).
-                let distinct_rows =
+                let mut distinct_rows =
                     self.distinct_project(plan, rows, Some(&mem_mask), &env, meter)?;
                 self.record_actual_parent(plan, "Distinct", meter.accrued);
+                if let Some(order) = distinct_order {
+                    let acct = meter.query.clone();
+                    let sorted = sort_rows(&mut distinct_rows, &order, &acct, meter);
+                    meter.cost_first(sorted)?;
+                    self.record_actual_parent(plan, "Sort", meter.accrued);
+                }
                 // LIMIT / OFFSET applies to the DISTINCT rows; only the emitted rows charge row_produced
                 // (spec/design/cost.md §3). The rows were already projected for their dedup key (the §3
                 // asymmetry, charged above), so emission is Identity — deferred to the drive (streaming.md §4).

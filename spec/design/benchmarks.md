@@ -4179,7 +4179,9 @@ setup. See the [execution review](go-typed-execution.md) for the baseline.
 
 For [resident DISTINCT](go-typed-execution.md#resident-select-distinct),
 `mise run bench:go-distinct` times duplicate detection and position sorting
-separately on the same 10,000 resident rows. The `control_distinct_*`
+separately on the same 10,000 resident rows. SortAll and SortSurvivors
+build and sort position vectors from prepared selection bitmaps containing
+all rows and the 102 first occurrences respectively. The `control_distinct_*`
 queries in `bench:go-controls` include the producer and result handling.
 Compare `count` with `sort_count` to add ordering to the same deduplication,
 and `order` with `group` to compare two ways of returning the same keys.

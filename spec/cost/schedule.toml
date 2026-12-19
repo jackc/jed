@@ -425,7 +425,8 @@ event  = "one logical payload byte of a non-collated sort-key value, charged onc
 # sorts are unchanged. A collated text/text[] key charges `collate` instead. The comparisons inside
 # the sort stay unmetered; a sort makes O(log n) comparisons per row, each reading at most the key,
 # so this per-row charge bounds them within a log factor. Rows a top-k heap discards still charge;
-# an elided sort receives none. Charged once per logical row, so spill does not change it.
+# an elided sort receives none. Direct-column SELECT DISTINCT sends only first occurrences to a
+# blocking sort (grammar.md §11). Charged once per logical row, so spill does not change it.
 
 [[unit]]
 id     = "hash_key"

@@ -1299,6 +1299,7 @@ export * from "./eval.ts";
 import {
   applyWindowStageSteps,
   checkAssign,
+  cmpRowsByOrder,
   dedupSortedRuns,
   DistinctOnRuns,
   keyCmp,
@@ -35586,7 +35587,8 @@ export class Engine {
           this.recordExplainActualParent("Aggregate", meter.accrued);
         if (plan.hasWindow) rows = yield* applyWindow(rows);
       }
-      if (!plan.phys.joinPkOrdered && plan.order.length > 0) {
+      const distinctOrder = projectedDistinctOrder(plan);
+      if (!plan.phys.joinPkOrdered && plan.order.length > 0 && distinctOrder === null) {
         rows = yield* this.blockingOrderSteps(plan, rows, env, meter, spool, resources);
         if (selectActualRootNode(plan) !== "Sort")
           this.recordExplainActualParent("Sort", meter.accrued);
@@ -35628,6 +35630,25 @@ export class Engine {
         rows = unique;
         if (selectActualRootNode(plan) !== "Distinct")
           this.recordExplainActualParent("Distinct", meter.accrued);
+      }
+      if (distinctOrder !== null) {
+        // The sorter reads the projected slots directly (memory.md §6.6).
+        const sorter = new SpoolSorter(
+          (a, b) => cmpRowsByOrder(a, b, distinctOrder),
+          this.session.workMem,
+          this.spillSink!,
+          new StateCharge(this.session.queryAccount),
+        );
+        resources.push(sorter);
+        for (const row of rows) {
+          if (shouldCooperate()) yield COOPERATE;
+          chargeSortKeys(meter, row, distinctOrder);
+          sorter.push(row);
+        }
+        rows.close();
+        rows = yield* this.sortedSpoolSteps(sorter, spool);
+        if (selectActualRootNode(plan) !== "Sort")
+          this.recordExplainActualParent("Sort", meter.accrued);
       }
       const total = BigInt(rows.length);
       const start = plan.phys.joinPkOrdered
@@ -35736,8 +35757,12 @@ export class Engine {
       sorter.push(decorated);
     }
     extended.close();
+    return yield* this.sortedSpoolSteps(sorter, spool);
+  }
+
+  private *sortedSpoolSteps(sorter: SpoolSorter, spool: () => RowSpool): Steps<RowSpool> {
     const sorted = sorter.finishSpool();
-    rows = spool();
+    const rows = spool();
     for (const row of sorted) {
       if (shouldCooperate()) yield COOPERATE;
       rows.push(row);
@@ -36399,7 +36424,8 @@ export class Engine {
     // is decoupled from its value-direction flip (spec/design/grammar.md §10). Aggregate queries
     // sort their GROUP rows in the aggregate branch below — not these pre-aggregation rows — so
     // this is gated to plain queries.
-    if (!plan.isAgg && plan.order.length > 0) {
+    const distinctOrder = projectedDistinctOrder(plan);
+    if (!plan.isAgg && plan.order.length > 0 && distinctOrder === null) {
       // Materialize each general-expression ORDER BY key (grammar.md §10): evaluate it against the
       // post-WHERE (post-window) row and append the value, so its sort slot finalWidth+k reads the
       // appended column and the slot-based sort below is unchanged — the window-key precedent. The
@@ -36798,6 +36824,11 @@ export class Engine {
       meter.releaseRowsMasked(rows, memMask);
       if (selectActualRootNode(plan) !== "Distinct")
         this.recordExplainActualParent("Distinct", meter.accrued);
+      if (distinctOrder !== null) {
+        meter.costFirst(() => sortRows(distinctRows, distinctOrder, meter.query, meter));
+        if (selectActualRootNode(plan) !== "Sort")
+          this.recordExplainActualParent("Sort", meter.accrued);
+      }
       // LIMIT / OFFSET applies to the DISTINCT rows; only the emitted rows charge rowProduced
       // (spec/design/cost.md §3). The rows were already projected for their dedup key (the §3
       // asymmetry, charged above), so emission is Identity — deferred to the drive (streaming.md §4).
@@ -52072,6 +52103,26 @@ function hostSetStreamEligible(plan: SelectPlan): boolean {
     !plan.distinct &&
     plan.distinctOn === 0
   );
+}
+
+// grammar.md §11. Equal projected tuples must tie on every sort key.
+function projectedDistinctOrder(plan: SelectPlan): OrderSlot[] | null {
+  if (
+    !plan.distinct || plan.distinctOn !== 0 || plan.isAgg || plan.hasWindow ||
+    plan.order.length === 0 || plan.orderExprs.length !== 0
+  ) return null;
+  const slots = new Map<number, number>();
+  for (const [i, expr] of plan.projections.entries()) {
+    if (expr.kind !== "column") return null;
+    if (!slots.has(expr.index)) slots.set(expr.index, i);
+  }
+  const order: OrderSlot[] = [];
+  for (const key of plan.order) {
+    const idx = slots.get(key.idx);
+    if (key.collation !== null || idx === undefined) return null;
+    order.push({ ...key, idx });
+  }
+  return order;
 }
 
 function selectActualRootNode(sp: SelectPlan): string {

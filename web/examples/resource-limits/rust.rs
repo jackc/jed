@@ -3,6 +3,8 @@ use jed::{CreateOptions, Database, SessionOptions};
 fn main() -> jed::Result<()> {
     let db = Database::create("app.jed", CreateOptions::default())?;
 
+    // SELECT DISTINCT tag FROM events ORDER BY tag checks every tag for duplicates.
+    // Only unique tags incur a sort charge when a sort is needed.
     // Serve untrusted queries through a session with independent work and memory limits:
     //   max_cost          — a per-STATEMENT ceiling: one runaway query aborts 54P01.
     //   lifetime_max_cost — a per-SESSION budget: the session's cumulative cost is capped, so a

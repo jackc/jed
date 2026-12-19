@@ -1144,7 +1144,8 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// from its value-direction flip (spec/design/grammar.md §10). Aggregate queries sort their
 	// GROUP rows in the aggregate branch below — not these pre-aggregation rows — so this is
 	// gated to plain queries.
-	if !plan.isAgg && len(plan.order) > 0 {
+	distinctOrder := plan.projectedDistinctOrder()
+	if !plan.isAgg && len(plan.order) > 0 && distinctOrder == nil {
 		// Materialize each general-expression ORDER BY key (grammar.md §10): evaluate it against the
 		// post-WHERE (post-window) row and append the value, so its sort slot final_width+k reads the
 		// appended column and the slot-based sort below is unchanged — the window-key precedent. The
@@ -1187,9 +1188,9 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	}
 
 	// Build the emitter. The two paths differ in pipeline order (spec/design/grammar.md §11): without
-	// DISTINCT the window slices the sorted source rows and ONLY the windowed rows are projected (on
-	// emission); with DISTINCT every (sorted) filtered row is projected — dedup must see them all —
-	// duplicates drop by first occurrence, and the window then slices the DISTINCT rows.
+	// DISTINCT the window slices the sorted source before projection. DISTINCT
+	// checks every projected key, sorts survivors for direct column keys,
+	// then applies the window.
 	var em emitter
 	if plan.isAgg {
 		// Aggregate query — group + accumulate (aggregates.md §5). Bucket the post-WHERE rows by
@@ -1666,6 +1667,14 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 		releaseRowsMasked(meter, rows, memMask)
 		if selectActualRootNode(plan) != "Distinct" {
 			db.explainActual.recordParent("Distinct", meter.Accrued)
+		}
+		if distinctOrder != nil {
+			if err := meter.costFirst(sortRows(distinctRows, distinctOrder, meter.query, meter)); err != nil {
+				return emitter{}, err
+			}
+			if selectActualRootNode(plan) != "Sort" {
+				db.explainActual.recordParent("Sort", meter.Accrued)
+			}
 		}
 		// LIMIT / OFFSET applies to the DISTINCT rows; only the emitted rows charge RowProduced
 		// (spec/design/cost.md §3). The rows were already projected for their dedup key (the §3
