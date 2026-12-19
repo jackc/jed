@@ -5,6 +5,11 @@ extends this investigation to typed batches, materialization, joins,
 ordering and spill. Its [reproduction steps](results/2026-12-18/report.md#reproduction-and-scope)
 use an isolated copy of the measured Go revisions.
 
+The [follow-up audit](results/2026-12-18/remaining.md) measures Boolean
+columns, DISTINCT, numeric SUM, scalar membership and windows after the
+resident CTE join change. Run the `remaining` and `remaining-profile`
+modes separately to reproduce the traces and profiles.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached

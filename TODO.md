@@ -498,8 +498,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     keep typed ordering and evaluate remaining expressions on demand.
     [Resident hash joins](spec/design/go-typed-execution.md#resident-cte-hash-joins)
     consume owned CTE blocks with a separate selection for each reader.
-    Next, measure how often DISTINCT, windows, Boolean layouts, membership
-    and numeric SUM force row conversion before choosing the next extension.
+    The [follow-up audit](bench/go-row-materialization/results/2026-12-18/remaining.md)
+    traced 57 existing queries and 34 diagnostic cases. Next, support
+    Boolean filters and owned Boolean columns, then Boolean grouping.
+    Measure resident DISTINCT, decimal accumulation, scalar membership
+    and window ordering separately before extending those paths.
 
 ---
 

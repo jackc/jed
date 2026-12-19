@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #MISE description="Replay the pinned Go executor transition study in a private build directory"
-#USAGE arg "[mode]" default="trace" help="trace, compare or profile"
+#USAGE arg "[mode]" default="trace" help="trace, compare, profile, remaining or remaining-profile"
 
 require_relative "../../scripts/lib/tasks"
 require "json"
@@ -9,8 +9,12 @@ require "tmpdir"
 
 # The runner, corpus, and probe sites are pinned together. Never edit the working core.
 MODE = ARGV.first || ENV["usage_mode"] || "trace"
-abort "expected trace, compare or profile" unless %w[trace compare profile].include?(MODE)
-HEAD_REV = "e7d2a8ad54470792ce6c7de7f471b00c1c8d0972"
+abort "expected trace, compare, profile, remaining or remaining-profile" unless %w[trace compare profile remaining remaining-profile].include?(MODE)
+HEAD_REV = if MODE.start_with?("remaining")
+  "711f462a572e7447c478be7435a485a82a8c69c9"
+else
+  "e7d2a8ad54470792ce6c7de7f471b00c1c8d0972"
+end
 BASE_REV = "f2693bd50a74f97e1cdd60ae0e4f24ffc5bb7ac4"
 CPU = Integer(ENV.fetch("JED_AUDIT_CPU", "0"))
 HOME_DIR = File.join(Tasks::ROOT, "bench/go-row-materialization")
@@ -67,4 +71,4 @@ def iterations(names, warmup, count)
 end
 
 unpack(HEAD_REV, "bench/go", "bench/corpus")
-require File.join(HOME_DIR, "audit_#{MODE}")
+require File.join(HOME_DIR, "audit_#{MODE.split("-").first}")

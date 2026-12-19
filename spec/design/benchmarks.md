@@ -4182,3 +4182,13 @@ includes paired timings, CPU and allocation profiles, a comparison-loop
 experiment and counts of representation changes. Reproduce the pinned
 study with `mise run experiment:go-executor-audit` and one of `compare`,
 `profile` or `trace`. Each mode runs in an isolated build directory.
+
+The `remaining` mode screens the Go scratch query suite for DISTINCT,
+windows, Boolean columns, membership and potentially decimal SUMs. It
+traces the candidates and adds controlled fixtures for missing cases.
+Report the screen separately from the fixtures. A SQL match alone cannot
+establish which path executed. Separate full rows, temporary scalar
+values and retained vectors, and measure time without the probes.
+Run `remaining-profile` separately for CPU and allocation profiles.
+The [follow-up report](../../bench/go-row-materialization/results/2026-12-18/remaining.md)
+lists the measured revision, counters and controls.

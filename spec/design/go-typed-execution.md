@@ -351,3 +351,14 @@ input, hash-table and output limits. The hash-join NoREC case checks
 independent selections and NULL extension against a nested loop and a
 generated match count. The 38 subquery suites agreed on query-memory
 peaks across all three cores with the memory account enabled.
+
+## Remaining representation changes
+
+The [follow-up audit](../../bench/go-row-materialization/results/2026-12-18/remaining.md)
+found that a single Boolean column can force an entire CTE into rows.
+The next experiment should carry Boolean values and validity through
+filters, owned projections and grouping. For DISTINCT and windows,
+measure sorting and intermediate spools alongside conversion. For
+numeric SUM, measure exact accumulator allocations. For membership,
+count the elements copied once separately from comparisons on each
+probe. The audit changes no plan eligibility or accounting rules.
