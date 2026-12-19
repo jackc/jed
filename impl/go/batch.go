@@ -1882,7 +1882,7 @@ func laneGroupBaseBytes(specs []aggSpec, zone zoneRef) int64 {
 func accVariableBytes(a *acc) int64 {
 	switch a.plan {
 	case planSumDecimal, planAvg:
-		return memoryDecimalGroup * int64(a.sumDec.codecGroupCount())
+		return memoryDecimalGroup * int64((a.sumDec.precision()+3)/4)
 	case planMin, planMax:
 		if a.hasCur {
 			return memPayloadBytes(a.cur)

@@ -4177,6 +4177,15 @@ loop. The optional allocs_per_op and bytes_per_op include parameter and
 checksum work and process background allocations, excluding warmup and
 setup. See the [execution review](go-typed-execution.md) for the baseline.
 
+For [exact numeric SUM](go-typed-execution.md#exact-numeric-sum),
+`mise run bench:go-decimal` times 10,000 additions to one accumulator
+including finalization on prepared operands. Compare with the SQL
+`decimal_sum_scan`, `decimal_sum_bigint`, `decimal_wide_sum_scan`,
+AVG and grouped controls to include decoding and grouping. The
+`control_sum_*` queries run over the same 10,000 signed nullable values
+in bigint and numeric(12,2) columns, on a base scan and a materialized
+CTE. The data is integral so all four result checksums should match.
+
 For [resident DISTINCT](go-typed-execution.md#resident-select-distinct),
 `mise run bench:go-distinct` times duplicate detection and position sorting
 separately on the same 10,000 resident rows. SortAll and SortSurvivors

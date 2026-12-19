@@ -22,9 +22,9 @@ func blockingAccRow(a *acc) storedRow {
 	case planSumInt:
 		return storedRow{IntValue(a.sumInt), BoolValue(a.seen)}
 	case planSumDecimal:
-		return storedRow{DecimalValue(a.sumDec), BoolValue(a.seen)}
+		return storedRow{a.sumDec.value(), BoolValue(a.seen)}
 	case planAvg:
-		return storedRow{DecimalValue(a.sumDec), IntValue(a.count)}
+		return storedRow{a.sumDec.value(), IntValue(a.count)}
 	case planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64:
 		f := a.floatSum
 		return storedRow{Float64Value(f.total), IntValue(f.count), BoolValue(f.sawNaN), BoolValue(f.sawPosInf), BoolValue(f.sawNegInf)}
@@ -81,7 +81,7 @@ func blockingAccInto(a *acc, spec aggSpec, r storedRow, zone zoneRef) {
 	// Only the fields a scratchAccPlan fold and finalize read are reset: zeroing the whole (large)
 	// accumulator for every fold dominated the grouped loop.
 	a.plan, a.jsonTypes, a.jsonZone, a.collation = spec.plan, spec.jsonTypes, zone, nil
-	a.count, a.sumInt, a.seen, a.sumDec, a.cur, a.hasCur = 0, 0, false, Decimal{}, Value{}, false
+	a.count, a.sumInt, a.seen, a.sumDec, a.cur, a.hasCur = 0, 0, false, decimalSum{}, Value{}, false
 	switch spec.plan {
 	case planCountStar, planCount:
 		a.count = r[0].num
@@ -89,10 +89,10 @@ func blockingAccInto(a *acc, spec aggSpec, r storedRow, zone zoneRef) {
 		a.sumInt = r[0].num
 		a.seen = r[1].boolVal()
 	case planSumDecimal:
-		a.sumDec = *r[0].decimal()
+		a.sumDec = unpackDecimalSum(r[0].decimal())
 		a.seen = r[1].boolVal()
 	case planAvg:
-		a.sumDec = *r[0].decimal()
+		a.sumDec = unpackDecimalSum(r[0].decimal())
 		a.count = r[1].num
 	case planMin, planMax:
 		a.collation = spec.collation
@@ -127,9 +127,11 @@ func blockingAccStore(a *acc, r storedRow) {
 	case planSumInt:
 		r[0], r[1] = IntValue(a.sumInt), BoolValue(a.seen)
 	case planSumDecimal:
-		r[0], r[1] = DecimalValue(a.sumDec), BoolValue(a.seen)
+		a.sumDec.storeResident(&r[0])
+		r[1] = BoolValue(a.seen)
 	case planAvg:
-		r[0], r[1] = DecimalValue(a.sumDec), IntValue(a.count)
+		a.sumDec.storeResident(&r[0])
+		r[1] = IntValue(a.count)
 	case planMin, planMax:
 		if a.hasCur {
 			r[0] = a.cur
@@ -151,10 +153,10 @@ func blockingAccFromRow(spec aggSpec, r storedRow, zone zoneRef) *acc {
 		a.sumInt = r[0].num
 		a.seen = r[1].boolVal()
 	case planSumDecimal:
-		a.sumDec = *r[0].decimal()
+		a.sumDec = unpackDecimalSum(r[0].decimal())
 		a.seen = r[1].boolVal()
 	case planAvg:
-		a.sumDec = *r[0].decimal()
+		a.sumDec = unpackDecimalSum(r[0].decimal())
 		a.count = r[1].num
 	case planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64:
 		f := a.floatSum
@@ -234,9 +236,8 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 	}
 	output := own.spool()
 	nspecs := uint64(len(p.aggSpecs))
-	// Each aggregate's fresh packed tuple, built once: a new group copies them. A fold only ever
-	// replaces a packed field (or the whole tuple), never mutates a value through it, so the copies
-	// may share the template's values.
+	// New groups copy the tuples and share the template values. Resident
+	// decimal folds reuse only private buffers allocated after the copy.
 	templates := make([]storedRow, len(p.aggSpecs))
 	for si, spec := range p.aggSpecs {
 		templates[si] = blockingAccRow(newAccFromSpec(spec, env.exec.session.timeZone))

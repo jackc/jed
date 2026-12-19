@@ -1,0 +1,39 @@
+# Exact totals across a change of scale, a carry beyond 128 bits, and
+# cancellation. The decimal result cap applies only at finalization.
+# requires: ddl.create_table, ddl.primary_key, dml.insert_multi_row, query.select, query.aggregates, query.where_eq, query.comparison_order, expr.case, expr.decimal_arithmetic, types.i32, types.decimal, types.boolean, resource.cost_metering
+
+statement ok
+CREATE TABLE terms (id i32 PRIMARY KEY, x numeric)
+
+statement ok
+INSERT INTO terms VALUES (1,340282366920938463463374607431768211),(2,0.455),(3,0.001),(4,-340282366920938463463374607431768211)
+
+# After two rows the unscaled coefficient is 2^128 - 1. Each of the
+# four additions charges its aligned prefix, including the cancellation.
+# 1 page + 4 reads + 4 folds + (8+9+9+9) decimal_work + 1 produced.
+# cost: 45
+query D nosort
+SELECT sum(x) FROM terms
+----
+0.456
+
+query B nosort
+SELECT avg(x) = 0.114 FROM terms
+----
+true
+
+# After two rows the intermediate sum has one more integer digit than
+# the numeric format allows. The remaining rows bring it back in range.
+query D nosort
+SELECT sum(CASE WHEN id<=2 THEN 9e131071 ELSE -9e131071 END) FROM terms
+----
+0
+
+# AVG divides the uncapped total before testing the result.
+query B nosort
+SELECT avg(9e131071) = 9e131071 FROM terms
+----
+true
+
+statement error 22003
+SELECT sum(9e131071) FROM terms

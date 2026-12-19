@@ -4007,6 +4007,11 @@ def gen_grouped_fold(seed)
     values = chunk.map { |id, _, _, v, d| "(#{id}, #{cents.call(d)}, #{str.call(v)})" }
     stmt(out, "INSERT INTO amounts VALUES #{values.join(', ')}")
   end
+  # Fold the signed cents directly and through two levels of grouped
+  # totals. NULL-only partitions contribute no value to the outer sum.
+  total = [cents.call(sum.call(rows.map(&:last)))]
+  q(out, "D", "SELECT sum(x) FROM amounts", total)
+  q(out, "D", "SELECT sum(part) FROM (SELECT sum(x) AS part FROM amounts GROUP BY y) g", total)
   pairs = rows.filter_map { |_, _, _, v, d| [d, v] if d && v }
   expected = if pairs.empty?
                %w[NULL NULL NULL]

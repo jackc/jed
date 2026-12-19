@@ -509,7 +509,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     for direct keys, following the shared order and spill rules.
     Its [membership probes](spec/design/go-typed-execution.md#distinct-membership-probes)
     reuse the grouping kernels’ equality representations.
-    Next, measure exact decimal SUM accumulation on small inputs.
+    [Exact numeric SUM](spec/design/go-typed-execution.md#exact-numeric-sum)
+    keeps small running totals inline through the shared SUM and AVG fold.
     Investigate scalar membership and window ordering separately before
     extending those paths.
 

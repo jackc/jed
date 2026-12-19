@@ -2527,3 +2527,8 @@ reason = "jed stores a constant DEFAULT on a time(p) column already rounded to p
 file = "query/operand_packed.test"
 sql = "SELECT sum(2147483647+p) FROM items WHERE 1/(id-2301)>-1"
 reason = "jed finishes WHERE before folding aggregate operands (cost.md §6.1). Division by zero on row 2301 raises 22012. PostgreSQL folds earlier rows as it filters and encounters integer overflow (22003) first."
+
+[[override]]
+file = "aggregates/decimal_sum_prefix.test"
+sql = "SELECT avg(9e131071) = 9e131071 FROM terms"
+reason = "PostgreSQL 18 raises 22003 when the total exceeds the numeric format cap. jed divides the uncapped total first so repeating an in-range value preserves its mean (decimal.md §2)."

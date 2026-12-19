@@ -118,15 +118,24 @@ dscale 16383). A value at both caps is ~147 455 digits ≈ 74 KB encoded — far
 storable because large values spill to overflow chains and compress transparently
 ([large-values.md](large-values.md)), the mechanism the **original 1000/1000 cap was waiting
 on** (this cap was lifted to PG's limits when that landed). The `SUM`/`AVG` accumulator
-**checks the cap only on the *final* result, never an intermediate** — faithful to PG, whose
-accumulator holds intermediates beyond the storable range and checks once at `make_result`. So
-a fold whose running sum transiently exceeds the cap but lands back in range succeeds (and
-`AVG`, whose final divide brings the value back, never traps on an over-cap intermediate sum);
-only a final result over the cap traps `22003`. This is the **`add_uncapped` accumulator path**
+**checks the cap only on the *final* result, never an intermediate**.
+A running sum may exceed the cap and return to range. A final sum
+over the cap traps `22003`, as in PostgreSQL. For `AVG`, jed divides the
+uncapped total first so a representable mean succeeds regardless of how
+many identical inputs were averaged. PostgreSQL 18 instead raises
+`22003` when averaging two copies of `9e131071`. The
+[oracle ledger](../conformance/oracle_overrides.toml) records this
+deliberate difference. This is the **`add_uncapped` accumulator path**
 ([determinism.md](determinism.md) §7): folding through ordinary cap-checking `add` instead would
 trap at *whichever* intermediate first crossed the cap, making the trap depend on summation
 order — an order-dependent error this avoids (the in-fold `decimal_work` cost still meters each
 add, charged before it, so a cost ceiling aborts an unbounded accumulation — §6, cost.md §6).
+The [Go fold](go-typed-execution.md#exact-numeric-sum) can keep a signed
+magnitude in an inline 128-bit coefficient. The sign, maximum input scale,
+and exact digit count of every prefix determine the same result and charges.
+If alignment or addition exceeds that representation, repeat the addition
+from the unchanged prefix using uncapped limbs. Saved group rows and window
+snapshots must remain independent of later additions.
 The TS fold can hold a fixed-scale running coefficient in two signed safe integers, with
 the low part carrying twelve decimal digits. A carry, a borrow, or cancellation across zero
 must preserve the exact unscaled value and its logical group count for cost and memory. A

@@ -120,11 +120,6 @@ SELECT SUM(a) FROM t32w
 ----
 6000000000
 
-# SUM overflow trap (22003): the boundary is the RESULT type (§3, §9) — i64 for the
-# i16/i32 case, the decimal cap for the i64/decimal case — and is checked on the FINAL
-# result only, never an intermediate. It is pinned here ONLY by the non-trapping widening
-# cases above, because the trap itself is unreachable with practical corpus data: overflowing
-# the i64 accumulator needs ~4.3e9 i32 rows, and overflowing the decimal cap needs a
-# ~131072-digit value (max_int_digits, decimal.md §2). The per-value arithmetic overflow trap
-# is covered in expr/arithmetic.test; this note keeps the coverage boundary explicit, not
-# silent (CLAUDE.md §10).
+# The exact decimal accumulator crosses the numeric format cap and
+# cancels back into range in decimal_sum_prefix.test. Overflow of the
+# i64 result for i16/i32 inputs would take over four billion i32 rows.

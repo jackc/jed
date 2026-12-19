@@ -609,9 +609,79 @@ The conditional query changed direction between those runs. The
 timings do not establish a cause. The harness code section grew by
 1,984 bytes.
 
+## Exact numeric SUM
+
+The [representation audit](../../bench/go-row-materialization/results/2026-12-18/remaining.md)
+found one new digit slice per non-NULL input in packed and owned scans.
+Keep the running coefficient inline in the shared decimal SUM and AVG
+accumulator. This covers bigint SUM, decimal SUM and the numerator of
+exact AVG. Inputs still arrive in scan order. Compute the aligned
+`decimal_work` charge before each addition and preserve its cost and
+cancellation checkpoint. Memory counts the actual base-10⁴ digit groups
+of each prefix, including zero groups for zero.
+
+Use the ordinary [uncapped arithmetic](decimal.md) for coefficients or
+scale shifts that do not fit. Convert to an ordinary Decimal at the
+packed state and final result boundaries. No operand scratch escapes
+into a saved total. A copy shares only immutable wide magnitudes.
+The resident map may reuse a group's private short digit buffer after
+unpacking it by value. The initial zero belongs to the shared template.
+Leave it untouched, and always replace wide or spilled state.
+
+### Exact SUM measurements
+
+Compared with `f053bc705` on CPU 0 of an Intel Core Ultra 9 285K,
+Linux amd64, Go 1.28rc1. Times are medians of six pairs alternating
+which binary ran first. The [profiles](../../bench/go-row-materialization/results/2026-12-19/exact-sum-profiles.txt)
+attribute 99.93% of sampled allocations in the original fixed-scale
+fold to `u128ToMag`. In the [isolated benchmark](../../bench/go-row-materialization/results/2026-12-19/exact-sum-phases.tsv),
+each operation includes 10,000 additions and one final result.
+
+| Prepared inputs | Before | After | Allocations before | After |
+|---|---:|---:|---:|---:|
+| Fixed scale | 203 µs | 96 µs | 10,002 | 3 |
+| Mixed scales | 206 µs | 101 µs | 10,002 | 3 |
+| 24 digits | 317 µs | 96 µs | 10,002 | 3 |
+| Beyond 128 bits | 564 µs | 389 µs | 30,001 | 20,002 |
+
+The [paired SQL measurements](../../bench/go-row-materialization/results/2026-12-19/exact-sum.tsv)
+use the Go harness with CGO disabled. The first eight queries scan
+200,000 ledger rows. The last four use matching nullable inputs on
+10,000 rows and produce the same checksum. Allocation counts include
+the harness and are rounded to the nearest whole allocation.
+
+| Query | Before | After | Time change | Allocations before | After |
+|---|---:|---:|---:|---:|---:|
+| SUM bigint | 4.50 ms | 2.40 ms | −46.7% | 200,031 | 32 |
+| SUM numeric(12,2) | 6.80 ms | 4.77 ms | −29.8% | 200,031 | 32 |
+| AVG numeric(12,2) | 6.41 ms | 4.21 ms | −34.3% | 200,133 | 134 |
+| COUNT and SUM numeric(24,4) | 14.22 ms | 10.26 ms | −27.9% | 600,033 | 400,034 |
+| AVG numeric(24,4) | 13.56 ms | 9.81 ms | −27.7% | 600,144 | 400,145 |
+| SUM of products and sums | 41.83 ms | 38.76 ms | −7.3% | 1,600,028 | 1,200,030 |
+| COUNT, SUM, MAX in 50 groups | 23.24 ms | 19.80 ms | −14.8% | 400,954 | 200,710 |
+| COUNT, SUM in 5,000 groups | 17.78 ms | 16.04 ms | −9.8% | 255,303 | 40,307 |
+| SUM bigint, base | 209 µs | 113 µs | −45.9% | 9,491 | 28 |
+| SUM numeric(12,2), base | 324 µs | 219 µs | −32.3% | 9,524 | 61 |
+| SUM bigint, materialized CTE | 391 µs | 289 µs | −26.1% | 9,797 | 334 |
+| SUM numeric(12,2), materialized CTE | 2,412 µs | 2,242 µs | −7.0% | 39,267 | 19,825 |
+
+Packing each resident total in a fresh decimal box initially increased
+allocated bytes for the numeric CTE. Reusing the group's short buffer
+reduced them from 5.33 MB in the original to 4.98 MB. Row spooling and
+projection still account for 68% of the final allocation profile by
+flat bytes. The wide scan still allocates twice per row. Measure the
+16-byte slot decoder and numeric CTE materialization separately before
+adding more arithmetic paths.
+
+All 328 SQL comparisons matched checksums and row counts. Four pairs
+covered all 46 controls, with six longer pairs for ten slower controls
+and another six for two of those. The Boolean filter and shared CTE
+were 0.6% and 0.9% slower in the longest runs, each slower in five
+pairs with unchanged allocation counts. The timings do not isolate
+a cause. The harness code section grew by 1,696 bytes.
+
 ## Remaining representation changes
 
-Next, measure exact accumulator allocations for numeric SUM. For
-membership, count the elements copied once separately from comparisons
-on each probe. For windows, measure ordering and intermediate spools
-alongside conversion.
+For membership, count the elements copied once separately from
+comparisons on each probe. For windows, measure ordering and
+intermediate spools alongside conversion.

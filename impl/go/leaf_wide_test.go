@@ -129,7 +129,7 @@ func TestLeafWideBinding(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if a[1].sumDec.Cmp(ref.sumDec) != 0 || m.Accrued != meter.Accrued {
+	if a[1].sumDec.decimal().Cmp(ref.sumDec.decimal()) != 0 || m.Accrued != meter.Accrued {
 		t.Fatalf("sum %v cost %d, want %v cost %d", a[1].sumDec, m.Accrued, ref.sumDec, meter.Accrued)
 	}
 }

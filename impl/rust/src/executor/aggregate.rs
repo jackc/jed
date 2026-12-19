@@ -265,8 +265,7 @@ impl Acc {
                     let d = to_decimal(value);
                     m.charge(COSTS.decimal_work * ((decimal::work_linear(sum, &d) - 1) as i64));
                     m.checkpoint()?;
-                    // Uncapped (as SumDecimal): the average's final divide brings the value back in
-                    // range, so AVG never traps on an over-cap intermediate sum the way PG does not.
+                    // Preserve the uncapped numerator until division (decimal.md §2).
                     *sum = sum.add_uncapped(&d);
                     *count += 1;
                 }
@@ -719,8 +718,7 @@ impl Acc {
                 if count == 0 {
                     Value::Null
                 } else {
-                    // `div` cap-checks its (in-range) result; the over-cap-capable running `sum` is
-                    // never surfaced directly, so AVG matches PG even when SUM would overflow.
+                    // Check only the quotient, even when the total exceeds the format cap.
                     Value::Decimal(sum.div(&Decimal::from_i64(count))?)
                 }
             }

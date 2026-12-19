@@ -292,8 +292,13 @@ func (d Decimal) addLimbs(o Decimal) Decimal {
 	if o.scale > s {
 		s = o.scale
 	}
-	a := magMulPow10(d.limbs, s-d.scale)
-	b := magMulPow10(o.limbs, s-o.scale)
+	// magAdd and magSub own their results. Borrow already aligned limbs.
+	a, b := d.limbs, o.limbs
+	if d.scale < s {
+		a = magMulPow10(a, s-d.scale)
+	} else if o.scale < s {
+		b = magMulPow10(b, s-o.scale)
+	}
 	if d.neg == o.neg {
 		return newDecimal(d.neg, s, magAdd(a, b))
 	}
@@ -762,22 +767,19 @@ func decGroups(n uint32) int64 {
 // alignedDigits is both operands' digit counts after aligning to the common scale
 // max(s1, s2) (the digit count once the lower-scale coefficient is multiplied up — exactly
 // the add/sub/cmp work).
-func alignedDigits(a, b Decimal) (uint32, uint32) {
-	s := a.scale
-	if b.scale > s {
-		s = b.scale
-	}
-	return a.precision() + (s - a.scale), b.precision() + (s - b.scale)
+func alignedDigits(digits, scale uint32, b Decimal) (uint32, uint32) {
+	s := max(scale, b.scale)
+	return digits + (s - scale), b.precision() + (s - b.scale)
 }
 
 // WorkLinear is W for add/sub/compare: the larger aligned operand.
 func workLinear(a, b Decimal) int64 {
-	a1, a2 := alignedDigits(a, b)
-	g1, g2 := decGroups(a1), decGroups(a2)
-	if g1 > g2 {
-		return g1
-	}
-	return g2
+	return workLinearDigits(a.precision(), a.scale, b)
+}
+
+func workLinearDigits(digits, scale uint32, b Decimal) int64 {
+	a1, a2 := alignedDigits(digits, scale, b)
+	return decGroups(max(a1, a2))
 }
 
 // WorkMul is W for mul: the product of the (unaligned) operand group counts —
@@ -808,7 +810,7 @@ func workMod(a, b Decimal) int64 {
 	if b.IsZero() {
 		return 1
 	}
-	a1, a2 := alignedDigits(a, b)
+	a1, a2 := alignedDigits(a.precision(), a.scale, b)
 	return decGroups(a1) * decGroups(a2)
 }
 
@@ -1912,19 +1914,23 @@ func smallAligned(d, o Decimal) (a, b u128, s uint32, ok bool) {
 	if len(d.limbs) > smallMaxLimbs || len(o.limbs) > smallMaxLimbs {
 		return a, b, 0, false
 	}
-	s = d.scale
-	if o.scale > s {
-		s = o.scale
-	}
-	if s-d.scale >= uint32(len(pow10U128)) || s-o.scale >= uint32(len(pow10U128)) {
-		return a, b, 0, false
-	}
 	a, _ = magToU128(d.limbs)
 	b, _ = magToU128(o.limbs)
-	if a, ok = mulU128(a, pow10U128[s-d.scale]); !ok {
-		return a, b, 0, false
+	return alignU128(a, d.scale, b, o.scale)
+}
+
+// Only the operand with the smaller scale needs rescaling.
+func alignU128(a u128, sa uint32, b u128, sb uint32) (u128, u128, uint32, bool) {
+	s := max(sa, sb)
+	if s-min(sa, sb) >= uint32(len(pow10U128)) {
+		return a, b, s, false
 	}
-	b, ok = mulU128(b, pow10U128[s-o.scale])
+	ok := true
+	if sa < s {
+		a, ok = mulU128(a, pow10U128[s-sa])
+	} else if sb < s {
+		b, ok = mulU128(b, pow10U128[s-sb])
+	}
 	return a, b, s, ok
 }
 
@@ -1934,20 +1940,26 @@ func addSmall(d, o Decimal) (Decimal, bool) {
 	if !ok {
 		return Decimal{}, false
 	}
-	if d.neg == o.neg {
+	v, neg, ok := addSigned128(a, d.neg, b, o.neg)
+	if !ok {
+		return Decimal{}, false
+	}
+	return smallDecimal(neg, s, v), true
+}
+
+// addSigned128 combines aligned magnitudes, normalizing cancellation to +0.
+func addSigned128(a u128, negA bool, b u128, negB bool) (u128, bool, bool) {
+	if negA == negB {
 		sum, ok := addU128(a, b)
-		if !ok {
-			return Decimal{}, false
-		}
-		return smallDecimal(d.neg, s, sum), true
+		return sum, negA, ok
 	}
 	switch cmpU128(a, b) {
 	case 0:
-		return decimalZero(s), true
+		return u128{}, false, true
 	case 1:
-		return smallDecimal(d.neg, s, subU128(a, b)), true
+		return subU128(a, b), negA, true
 	}
-	return smallDecimal(o.neg, s, subU128(b, a)), true
+	return subU128(b, a), negB, true
 }
 
 // cmpSmall is the magnitude comparison of d and o at their common scale, when both fit a u128.
@@ -2059,18 +2071,22 @@ const smallBoxMax = decBase * decBase
 // as newDecimal does.
 func decimalValueU64(neg bool, scale uint32, v uint64) Value {
 	b := &decimalBox{}
-	switch {
-	case v == 0:
-		neg = false
-	case v < decBase:
-		b.limbs[0] = uint32(v)
-		b.d.limbs = b.limbs[:1:1]
-	default:
-		b.limbs[0], b.limbs[1] = uint32(v%decBase), uint32(v/decBase)
-		b.d.limbs = b.limbs[:2:2]
-	}
-	b.d.neg, b.d.scale = neg, scale
+	b.d = shortDecimal(neg, scale, v, b.limbs[:])
 	return Value{kind: ValDecimal, ref: &b.d}
+}
+
+// shortDecimal writes a coefficient below smallBoxMax into two private limbs.
+func shortDecimal(neg bool, scale uint32, v uint64, buf []uint32) Decimal {
+	if v == 0 {
+		return decimalZero(scale)
+	}
+	buf[0] = uint32(v % decBase)
+	n := 1
+	if v >= decBase {
+		buf[1] = uint32(v / decBase)
+		n++
+	}
+	return Decimal{neg: neg, scale: scale, limbs: buf[:n]}
 }
 
 // decimalValueInt64 is DecimalValue of the decimal whose unscaled integer at display scale `scale`

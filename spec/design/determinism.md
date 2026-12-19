@@ -288,7 +288,7 @@ operation rather than discovering sensitivity at runtime:
 |---|---|---|
 | `COUNT`, `MIN`, `MAX`, `bool_and`/`bool_or` | no (commutative+associative+idempotent) | parallel-safe, no work |
 | `SUM`/`AVG` over **int** | no (widens to i64/decimal; intermediates don't overflow) | parallel-safe |
-| `SUM`/`AVG` over **decimal** | no (**resolved**) | values associative; the fold checks the cap only on the **final** result (the `add_uncapped` accumulator path — [decimal.md](decimal.md) §2), matching PG → order-independent. (Previously trapped on the first over-cap intermediate, an order-dependent trap; that edge is closed.) |
+| `SUM`/`AVG` over **decimal** | no (**resolved**) | values associative; the fold checks the cap only on the **final** result (the `add_uncapped` accumulator path — [decimal.md](decimal.md) §2), so both are order-independent. AVG can return an in-range mean even when PostgreSQL rejects the total. (Previously trapped on the first over-cap intermediate, an order-dependent trap; that edge is closed.) |
 | `SUM`/`AVG` over **float** | yes (value) | **C**: ledgered (`float-sum-order`) — streaming scan-order fold, order-independence declined as float over-investment (§6, float.md §7). Parallelism *joins* this existing exemption, never creates it. |
 | `bit_and`/`bit_or`/`bit_xor`, `every`, `regr_count` | no (commutative+associative) | parallel-safe |
 | `var_*`, `stddev*` over **int/decimal** | no (exact decimal sums; only the final result is cap-checked) | parallel-safe |

@@ -1,0 +1,94 @@
+package jed
+
+import "math/bits"
+
+// decimalSum keeps the running coefficient in the same space as a Decimal.
+// Wide totals are immutable so a window snapshot or speculative fold can
+// copy the accumulator by value. No sum ever points into operand scratch.
+type decimalSum struct {
+	mag   u128
+	scale uint32
+	neg   bool
+	wide  *Decimal
+}
+
+// unpackDecimalSum accepts an owned, immutable decimal from a packed
+// accumulator or the result of a wide addition.
+func unpackDecimalSum(d *Decimal) decimalSum {
+	if v, ok := magToU128(d.limbs); ok {
+		return decimalSum{mag: v, scale: d.scale, neg: d.neg}
+	}
+	return decimalSum{wide: d, scale: d.scale}
+}
+
+func (s *decimalSum) decimal() Decimal {
+	if s.wide != nil {
+		return *s.wide
+	}
+	return smallDecimal(s.neg, s.scale, s.mag)
+}
+
+// Pack the usual short coefficient and its digits in one allocation.
+func (s *decimalSum) value() Value {
+	if s.wide == nil && s.mag.hi == 0 && s.mag.lo < smallBoxMax {
+		return decimalValueU64(s.neg, s.scale, s.mag.lo)
+	}
+	return DecimalValue(s.decimal())
+}
+
+// storeResident updates a private packed SUM or AVG. Only short totals
+// with their own digit buffer can be overwritten. The shared initial zero
+// has no buffer, and unpackDecimalSum copies short coefficients by value.
+func (s *decimalSum) storeResident(dst *Value) {
+	d := dst.decimal()
+	if cap(d.limbs) == 2 && s.wide == nil && s.mag.hi == 0 && s.mag.lo < smallBoxMax {
+		*d = shortDecimal(s.neg, s.scale, s.mag.lo, d.limbs[:2])
+		return
+	}
+	*dst = s.value()
+}
+
+// precision counts coefficient digits for both work and residency. For
+// bit lengths 0..128, floor(bits * 1233/4096) gives the digit count
+// or one less. Compare with the exact power of ten to
+// resolve the boundary. Zero has zero digits (cost.md §3).
+func (s *decimalSum) precision() uint32 {
+	if s.wide != nil {
+		return s.wide.precision()
+	}
+	n := bits.Len64(s.mag.lo)
+	if s.mag.hi != 0 {
+		n = 64 + bits.Len64(s.mag.hi)
+	}
+	digits := uint32(n * 1233 >> 12)
+	if cmpU128(s.mag, pow10U128[digits]) >= 0 {
+		digits++
+	}
+	return digits
+}
+
+// The caller has already charged the prefix. Commit only after both
+// alignment and addition succeed. A larger sum can shrink again.
+func (s *decimalSum) add(in Decimal) {
+	if s.wide == nil && s.addSmall(in) {
+		return
+	}
+	d := s.decimal().addLimbs(in)
+	*s = unpackDecimalSum(&d)
+}
+
+func (s *decimalSum) addSmall(in Decimal) bool {
+	v, ok := magToU128(in.limbs)
+	if !ok {
+		return false
+	}
+	a, b, scale, ok := alignU128(s.mag, s.scale, v, in.scale)
+	if !ok {
+		return false
+	}
+	sum, neg, ok := addSigned128(a, s.neg, b, in.neg)
+	if ok {
+		s.mag, s.scale, s.neg = sum, scale, neg
+	}
+	return ok
+}

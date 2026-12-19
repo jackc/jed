@@ -81,7 +81,9 @@ Result types are a **function of the operand type**, the reason aggregates need 
   §4) — the single hardest cross-core function. Worked: `AVG` of integers `1, 2` is `3 / 2`,
   where `select_div_scale` gives `rscale = 16`, so the result renders `1.5000000000000000`;
   `AVG` of `10, 20, 30` is `60 / 3 = 20.0000000000000000`. `AVG` over an empty/all-NULL
-  group is `NULL` (count `0`, no division).
+  group is `NULL` (count `0`, no division). The numerator may exceed the
+  numeric format cap even when the quotient fits. See [decimal.md §2](decimal.md)
+  for the PostgreSQL difference at that limit.
 
 `COUNT` is always `i64`. Every core must widen **identically** — this is a CLAUDE.md §8
 divergence hotspot, asserted in the corpus.

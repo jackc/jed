@@ -1,0 +1,152 @@
+BenchmarkDecimalSum/Fixed, CPU 0, 2s per profile, go tool pprof -top
+
+File: exactsum-before.test
+Build ID: 70f4cb24a837f7120ccdbeef532f87f6bcfbe1bb
+Type: alloc_objects
+Time: 2026-12-19 10:36:19 CST
+Showing nodes accounting for 52200218, 99.93% of 52238412 total
+Dropped 30 nodes (cum <= 261192)
+      flat  flat%   sum%        cum   cum%
+  52200218 99.93% 99.93%   52200218 99.93%  github.com/jackc/jed/impl/go.u128ToMag
+         0     0% 99.93%   52200218 99.93%  github.com/jackc/jed/impl/go.(*acc).addDecimal
+         0     0% 99.93%   52237668   100%  github.com/jackc/jed/impl/go.BenchmarkDecimalSum.func1
+         0     0% 99.93%   52200218 99.93%  github.com/jackc/jed/impl/go.Decimal.addUncapped
+         0     0% 99.93%   52200218 99.93%  github.com/jackc/jed/impl/go.addSmall
+         0     0% 99.93%   52200218 99.93%  github.com/jackc/jed/impl/go.smallDecimal (inline)
+         0     0% 99.93%   52237668   100%  testing.(*B).run1.func1
+         0     0% 99.93%   52237668   100%  testing.(*B).runN
+
+File: exactsum-before.test
+Build ID: 70f4cb24a837f7120ccdbeef532f87f6bcfbe1bb
+Type: cpu
+Time: 2026-12-19 10:36:17 CST
+Duration: 2.09s, Total samples = 2090ms (  100%)
+Showing nodes accounting for 1760ms, 84.21% of 2090ms total
+Dropped 18 nodes (cum <= 10.45ms)
+Showing top 15 nodes out of 42
+      flat  flat%   sum%        cum   cum%
+     340ms 16.27% 16.27%     2090ms   100%  github.com/jackc/jed/impl/go.BenchmarkDecimalSum.func1
+     260ms 12.44% 28.71%     1750ms 83.73%  github.com/jackc/jed/impl/go.(*acc).addDecimal
+     210ms 10.05% 38.76%      500ms 23.92%  runtime.mallocgcTinySC2
+     120ms  5.74% 44.50%      210ms 10.05%  github.com/jackc/jed/impl/go.smallAligned
+     120ms  5.74% 50.24%      620ms 29.67%  github.com/jackc/jed/impl/go.u128ToMag
+     110ms  5.26% 55.50%      170ms  8.13%  github.com/jackc/jed/impl/go.workLinear
+     100ms  4.78% 60.29%      150ms  7.18%  runtime.tryDeferToSpanScan
+      90ms  4.31% 64.59%     1030ms 49.28%  github.com/jackc/jed/impl/go.Decimal.addUncapped
+      80ms  3.83% 68.42%      940ms 44.98%  github.com/jackc/jed/impl/go.addSmall
+      80ms  3.83% 72.25%      270ms 12.92%  runtime.mallocgcTinySlowPath
+      50ms  2.39% 74.64%       90ms  4.31%  github.com/jackc/jed/impl/go.(*costMeter).Charge
+      50ms  2.39% 77.03%       50ms  2.39%  github.com/jackc/jed/impl/go.(*costMeter).Step
+      50ms  2.39% 79.43%       50ms  2.39%  github.com/jackc/jed/impl/go.mulU128 (inline)
+      50ms  2.39% 81.82%       90ms  4.31%  runtime.gcmarknewobject
+      50ms  2.39% 84.21%       50ms  2.39%  runtime.heapArenaOf (inline)
+
+File: exactsum-after.test
+Build ID: b72475dac1832bf7cb4d2a70c5fd782706a91df1
+Type: alloc_objects
+Time: 2026-12-19 10:55:36 CST
+Showing nodes accounting for 47808, 100% of 47815 total
+Dropped 13 nodes (cum <= 239)
+Showing top 10 nodes out of 24
+      flat  flat%   sum%        cum   cum%
+     32769 68.53% 68.53%      32769 68.53%  github.com/jackc/jed/impl/go.(*acc).finalize
+     14044 29.37% 97.90%      14044 29.37%  github.com/jackc/jed/impl/go.newMeter (inline)
+       585  1.22% 99.13%        585  1.22%  github.com/jackc/jed/impl/go.groupRows[go.shape.struct { Name string; Surface string; Arity int; ArgFamilies []string; ArgResolution string; Result string; Column string; ColumnSource string; Null string; Errors []string }]
+       410  0.86%   100%        410  0.86%  compress/flate.newHuffmanEncoder (inline)
+         0     0%   100%        414  0.87%  compress/flate.(*compressor).init
+         0     0%   100%        414  0.87%  compress/flate.NewWriter (inline)
+         0     0%   100%        410  0.86%  compress/flate.newHuffmanBitWriter
+         0     0%   100%        414  0.87%  compress/gzip.(*Writer).Write
+         0     0%   100%        585  1.22%  github.com/jackc/jed/impl/go.(*reservedTier).index
+         0     0%   100%      46813 97.90%  github.com/jackc/jed/impl/go.BenchmarkDecimalSum.func1
+
+File: exactsum-after.test
+Build ID: b72475dac1832bf7cb4d2a70c5fd782706a91df1
+Type: cpu
+Time: 2026-12-19 10:55:33 CST
+Duration: 2.41s, Total samples = 2400ms (99.73%)
+Showing nodes accounting for 2390ms, 99.58% of 2400ms total
+Dropped 1 node (cum <= 12ms)
+Showing top 15 nodes out of 19
+      flat  flat%   sum%        cum   cum%
+     560ms 23.33% 23.33%     2400ms   100%  github.com/jackc/jed/impl/go.BenchmarkDecimalSum.func1
+     470ms 19.58% 42.92%     1840ms 76.67%  github.com/jackc/jed/impl/go.(*acc).addDecimal
+     210ms  8.75% 51.67%      430ms 17.92%  github.com/jackc/jed/impl/go.workLinearDigits
+     180ms  7.50% 59.17%      490ms 20.42%  github.com/jackc/jed/impl/go.(*decimalSum).addSmall
+     140ms  5.83% 65.00%      210ms  8.75%  github.com/jackc/jed/impl/go.(*costMeter).Charge
+     130ms  5.42% 70.42%      130ms  5.42%  github.com/jackc/jed/impl/go.alignU128
+     130ms  5.42% 75.83%      130ms  5.42%  github.com/jackc/jed/impl/go.magToU128
+     120ms  5.00% 80.83%      120ms  5.00%  github.com/jackc/jed/impl/go.(*decimalSum).precision
+      90ms  3.75% 84.58%      160ms  6.67%  github.com/jackc/jed/impl/go.alignedDigits
+      70ms  2.92% 87.50%       70ms  2.92%  github.com/jackc/jed/impl/go.(*costMeter).Step
+      70ms  2.92% 90.42%       70ms  2.92%  github.com/jackc/jed/impl/go.limbDigits (inline)
+      60ms  2.50% 92.92%       60ms  2.50%  github.com/jackc/jed/impl/go.decGroups (inline)
+      60ms  2.50% 95.42%       60ms  2.50%  github.com/jackc/jed/impl/go.saturatingCostAdd (inline)
+      50ms  2.08% 97.50%      540ms 22.50%  github.com/jackc/jed/impl/go.(*decimalSum).add
+      50ms  2.08% 99.58%       50ms  2.08%  github.com/jackc/jed/impl/go.addSigned128
+
+Prepared control_sum_fixed_owned on disk, CPU 0, 300 iterations, alloc_space, sampling rate 4096 bytes.
+Includes setup. Interim used a fresh short decimal box per packed state update.
+
+File: exactsum-cte-before.test
+Build ID: 06b46cc00e3354591e34b4867843618858ba1227
+Type: alloc_space
+Time: 2026-12-19 10:55:20 CST
+Showing nodes accounting for 1553555.22kB, 98.58% of 1575914.08kB total
+Dropped 377 nodes (cum <= 7879.57kB)
+Showing top 12 nodes out of 60
+      flat  flat%   sum%        cum   cum%
+572283.83kB 36.31% 36.31% 572283.83kB 36.31%  github.com/jackc/jed/impl/go.(*rowSpool).push
+430820.63kB 27.34% 63.65% 564959.54kB 35.85%  github.com/jackc/jed/impl/go.(*projectionLanes).appendRow
+166715.62kB 10.58% 74.23% 166823.83kB 10.59%  github.com/jackc/jed/impl/go.emitter.drainEager
+134138.91kB  8.51% 82.74% 134138.91kB  8.51%  github.com/jackc/jed/impl/go.decimalValueU64 (inline)
+93150.92kB  5.91% 88.65% 93150.92kB  5.91%  github.com/jackc/jed/impl/go.blockingAccStore
+   72000kB  4.57% 93.22% 73254.32kB  4.65%  github.com/jackc/jed/impl/go.(*engine).materializeRelRows
+   72000kB  4.57% 97.79%    72000kB  4.57%  github.com/jackc/jed/impl/go.rowsFromValues (inline)
+11326.09kB  0.72% 98.51% 11326.09kB  0.72%  github.com/jackc/jed/impl/go.u128ToMag
+ 1038.11kB 0.066% 98.58% 1317098.95kB 83.58%  github.com/jackc/jed/impl/go.(*engine).execSelectEmit
+   48.85kB 0.0031% 98.58% 1556395.91kB 98.76%  github.com/jackc/jed/impl/go.(*engine).runWith
+   28.24kB 0.0018% 98.58% 565113.18kB 35.86%  github.com/jackc/jed/impl/go.(*engine).projectColumnar
+    4.02kB 0.00025% 98.58% 802694.91kB 50.94%  github.com/jackc/jed/impl/go.(*engine).materializeCtes
+
+File: exactsum-cte-after.test
+Build ID: 6f39a32c2a2e7cc6977d5fab545b028c5b7d7c9e
+Type: alloc_space
+Time: 2026-12-19 10:50:19 CST
+Showing nodes accounting for 1553.03MB, 98.62% of 1574.75MB total
+Dropped 374 nodes (cum <= 7.87MB)
+Showing top 12 nodes out of 55
+      flat  flat%   sum%        cum   cum%
+  558.95MB 35.49% 35.49%   558.95MB 35.49%  github.com/jackc/jed/impl/go.(*rowSpool).push
+  420.91MB 26.73% 62.22%   551.51MB 35.02%  github.com/jackc/jed/impl/go.(*projectionLanes).appendRow
+  267.75MB 17.00% 79.23%   267.75MB 17.00%  github.com/jackc/jed/impl/go.decimalValueU64 (inline)
+  163.68MB 10.39% 89.62%   163.76MB 10.40%  github.com/jackc/jed/impl/go.emitter.drainEager
+   70.31MB  4.46% 94.08%    71.52MB  4.54%  github.com/jackc/jed/impl/go.(*engine).materializeRelRows
+   70.31MB  4.46% 98.55%    70.31MB  4.46%  github.com/jackc/jed/impl/go.rowsFromValues (inline)
+    1.04MB 0.066% 98.62%  1321.23MB 83.90%  github.com/jackc/jed/impl/go.(*engine).execSelectEmit
+    0.03MB 0.002% 98.62%  1555.87MB 98.80%  github.com/jackc/jed/impl/go.(*engine).runWith
+    0.03MB 0.0018% 98.62%   551.66MB 35.03%  github.com/jackc/jed/impl/go.(*engine).projectColumnar
+    0.02MB 0.001% 98.62%   784.62MB 49.82%  github.com/jackc/jed/impl/go.(*engine).materializeCtes
+         0     0% 98.62%    13.96MB  0.89%  github.com/jackc/jed/impl/go.(*Database).Exec
+         0     0% 98.62%    13.96MB  0.89%  github.com/jackc/jed/impl/go.(*Database).Exec.func1
+
+File: exactsum-cte-after.test
+Build ID: d08b6621fa49f12d778c28d4407a1aae75cac3c4
+Type: alloc_space
+Time: 2026-12-19 10:55:28 CST
+Showing nodes accounting for 1449349.40kB, 98.49% of 1471562.07kB total
+Dropped 391 nodes (cum <= 7357.81kB)
+Showing top 12 nodes out of 50
+      flat  flat%   sum%        cum   cum%
+572481.05kB 38.90% 38.90% 572481.05kB 38.90%  github.com/jackc/jed/impl/go.(*rowSpool).push
+431048.42kB 29.29% 68.19% 564559.67kB 38.36%  github.com/jackc/jed/impl/go.(*projectionLanes).appendRow
+166904.23kB 11.34% 79.54% 167004.42kB 11.35%  github.com/jackc/jed/impl/go.emitter.drainEager
+133760.70kB  9.09% 88.63% 133760.70kB  9.09%  github.com/jackc/jed/impl/go.decimalValueU64 (inline)
+   72000kB  4.89% 93.52% 73301.24kB  4.98%  github.com/jackc/jed/impl/go.(*engine).materializeRelRows
+   72000kB  4.89% 98.41%    72000kB  4.89%  github.com/jackc/jed/impl/go.rowsFromValues (inline)
+ 1069.91kB 0.073% 98.48% 1212713.48kB 82.41%  github.com/jackc/jed/impl/go.(*engine).execSelectEmit
+   52.92kB 0.0036% 98.49% 1452120.77kB 98.68%  github.com/jackc/jed/impl/go.(*engine).runWith
+   24.14kB 0.0016% 98.49% 564708.13kB 38.37%  github.com/jackc/jed/impl/go.(*engine).projectColumnar
+    8.02kB 0.00055% 98.49% 802522.97kB 54.54%  github.com/jackc/jed/impl/go.(*engine).materializeCtes
+         0     0% 98.49% 14601.99kB  0.99%  github.com/jackc/jed/impl/go.(*Database).Exec
+         0     0% 98.49% 14601.99kB  0.99%  github.com/jackc/jed/impl/go.(*Database).Exec.func1

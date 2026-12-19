@@ -365,7 +365,7 @@ type acc struct {
 	plan     aggPlan
 	count    int64
 	sumInt   int64
-	sumDec   Decimal
+	sumDec   decimalSum
 	seen     bool
 	cur      Value
 	hasCur   bool
@@ -477,9 +477,6 @@ type objAggPair struct {
 
 func newAcc(plan aggPlan) *acc {
 	a := &acc{plan: plan}
-	if plan == planSumDecimal || plan == planAvg {
-		a.sumDec = decimalFromInt64(0)
-	}
 	switch plan {
 	case planSumFloat32, planAvgFloat32:
 		a.floatSum = newFloatSumAcc(true)
@@ -641,12 +638,7 @@ func (a *acc) fold(v Value, m *costMeter) error {
 			a.sumInt = s
 			a.seen = true
 		}
-	case planSumDecimal:
-		if !v.IsNull() {
-			var buf [3]uint32
-			return a.addDecimal(foldDecimal(v, &buf), m)
-		}
-	case planAvg:
+	case planSumDecimal, planAvg:
 		if !v.IsNull() {
 			var buf [3]uint32
 			return a.addDecimal(foldDecimal(v, &buf), m)
@@ -972,7 +964,7 @@ func (a *acc) finalize(m *costMeter) (Value, error) {
 		if a.seen {
 			// The only cap check for the fold: the FINAL sum traps 22003 if over the §2 cap
 			// (PG's make_result), but no intermediate does (decimal.md §2).
-			d, err := a.sumDec.checkCap()
+			d, err := a.sumDec.decimal().checkCap()
 			if err != nil {
 				return NullValue(), err
 			}
@@ -983,9 +975,8 @@ func (a *acc) finalize(m *costMeter) (Value, error) {
 		if a.count == 0 {
 			return NullValue(), nil
 		}
-		// Div cap-checks its (in-range) result; the over-cap-capable running sum is never
-		// surfaced directly, so AVG matches PG even when SUM would overflow.
-		d, err := a.sumDec.div(decimalFromInt64(a.count))
+		// Check the quotient even if SUM would overflow (decimal.md §2).
+		d, err := a.sumDec.decimal().div(decimalFromInt64(a.count))
 		if err != nil {
 			return NullValue(), err
 		}
@@ -2583,14 +2574,14 @@ func foldDecimal(v Value, buf *[3]uint32) Decimal {
 
 // addDecimal folds one non-NULL input into a decimal SUM or AVG accumulator. The sum is uncapped:
 // it may exceed the §2 format cap mid-fold, and only the FINAL result is cap-checked (in finalize) —
-// matching PG and making the trap order-independent (spec/design/decimal.md §2, determinism.md §7);
+// making the trap order-independent (spec/design/decimal.md §2, determinism.md §7);
 // an average's final divide brings the value back in range. in is read, never kept.
 func (a *acc) addDecimal(in Decimal, m *costMeter) error {
-	m.Charge(costs.DecimalWork * (workLinear(a.sumDec, in) - 1))
+	m.Charge(costs.DecimalWork * (workLinearDigits(a.sumDec.precision(), a.sumDec.scale, in) - 1))
 	if err := m.Step(); err != nil {
 		return err
 	}
-	a.sumDec = a.sumDec.addUncapped(in)
+	a.sumDec.add(in)
 	if a.plan == planAvg {
 		a.count++
 	} else {

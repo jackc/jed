@@ -594,6 +594,7 @@ func TestLaneGroupSizeTracksThePackedState(t *testing.T) {
 		}
 		return d
 	}
+	total := func(d Decimal) decimalSum { return unpackDecimalSum(&d) }
 	wide := dec("-" + strings.Repeat("7", 52) + "." + strings.Repeat("7", 9))
 	min := func(cur *Value) *acc {
 		a := &acc{plan: planMin}
@@ -606,9 +607,9 @@ func TestLaneGroupSizeTracksThePackedState(t *testing.T) {
 	// (fresh, folded) pairs: decimal sums over one and many digit groups, a MIN over fixed-width,
 	// text, and decimal values, and the fixed-size accumulators.
 	cases := [][2]*acc{
-		{{plan: planSumDecimal}, {plan: planSumDecimal, sumDec: dec("12345"), seen: true}},
-		{{plan: planSumDecimal}, {plan: planSumDecimal, sumDec: wide, seen: true}},
-		{{plan: planAvg}, {plan: planAvg, sumDec: wide, count: 9}},
+		{{plan: planSumDecimal}, {plan: planSumDecimal, sumDec: total(dec("12345")), seen: true}},
+		{{plan: planSumDecimal}, {plan: planSumDecimal, sumDec: total(wide), seen: true}},
+		{{plan: planAvg}, {plan: planAvg, sumDec: total(wide), count: 9}},
 		{min(nil), min(val(IntValue(7)))},
 		{min(nil), min(val(TextValue("ñandú and more")))},
 		{min(nil), min(val(DecimalValue(wide)))},

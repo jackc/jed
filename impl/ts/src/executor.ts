@@ -53723,8 +53723,7 @@ export function foldAcc(a: Acc, v: Value, m: Meter): void {
         const w = workLinear(a.sumDec, inc);
         if (w > 1) m.charge(COSTS.decimalWork * BigInt(w - 1));
         m.guard();
-        // Uncapped (as sumDecimal): the average's final divide brings the value back in range,
-        // so AVG never traps on an over-cap intermediate sum the way PG does not.
+        // Preserve the uncapped numerator until division (decimal.md §2).
         a.sumDec = a.sumDec.addUncapped(inc);
         a.count += 1n;
       }
@@ -54000,8 +53999,7 @@ export function finalizeAcc(a: Acc, meter: Meter | null = null): Value {
       // cap (PG's make_result), but no intermediate does (decimal.md §2).
       return a.seen ? decimalValue(accSumDec(a).checkCap()) : nullValue();
     case "avg":
-      // div cap-checks its (in-range) result; the over-cap-capable running sum is never surfaced
-      // directly, so AVG matches PG even when SUM would overflow.
+      // Check only the quotient, even when the total exceeds the format cap.
       return a.count === 0n
         ? nullValue()
         : decimalValue(accSumDec(a).div(Decimal.fromBigInt(a.count)));

@@ -9324,3 +9324,71 @@ setup_sql = [
   "CREATE TABLE t (id integer PRIMARY KEY, v integer, tag text)",
   "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE g%4 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN '東京' ELSE repeat('x',170) END FROM generate_series(1,10000) g"
 ]
+
+[[bench]]
+name = "control_sum_wide"
+description = "Exact SUM of signed nullable bigint values on a base table"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(w)::bigint FROM totals"
+warmup = 4
+iterations = 45
+seed = 6059
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS totals",
+  "CREATE TABLE totals (id integer PRIMARY KEY, w bigint, d numeric(12,2))",
+  "INSERT INTO totals SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_sum_fixed"
+description = "Exact SUM of signed nullable numeric(12,2) values on a base table"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(d)::bigint FROM totals"
+warmup = 4
+iterations = 45
+seed = 6060
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS totals",
+  "CREATE TABLE totals (id integer PRIMARY KEY, w bigint, d numeric(12,2))",
+  "INSERT INTO totals SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_sum_wide_owned"
+description = "Exact SUM of signed nullable bigint values on a materialized CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT w FROM totals) SELECT sum(w)::bigint FROM c"
+warmup = 4
+iterations = 45
+seed = 6061
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS totals",
+  "CREATE TABLE totals (id integer PRIMARY KEY, w bigint, d numeric(12,2))",
+  "INSERT INTO totals SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_sum_fixed_owned"
+description = "Exact SUM of signed nullable numeric(12,2) values on a materialized CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT d FROM totals) SELECT sum(d)::bigint FROM c"
+warmup = 4
+iterations = 45
+seed = 6062
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS totals",
+  "CREATE TABLE totals (id integer PRIMARY KEY, w bigint, d numeric(12,2))",
+  "INSERT INTO totals SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
