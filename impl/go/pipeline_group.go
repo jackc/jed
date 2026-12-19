@@ -208,7 +208,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 			expr = g.plan.groupExprs[col-len(types)]
 		}
 		x := r.bindProjection(expr, types, g.env)
-		if x == nil {
+		if x == nil || r.batch.columns[x.slot].class == layoutDecimal {
 			return false
 		}
 		g.keyExprs = append(g.keyExprs, x)

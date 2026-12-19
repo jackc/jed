@@ -25,6 +25,10 @@ type typedBatch struct {
 func newTypedBlock(schema []colType) (typedBlock, bool) {
 	b := typedBlock{columns: make([]batchColumn, len(schema))}
 	for j := range schema {
+		if fixedDecimalColumn(&schema[j]) {
+			b.columns[j].initDecimal(&schema[j])
+			continue
+		}
 		layout, ok := schema[j].Scalar.layout()
 		if !ok || !b.columns[j].init(layout.class) {
 			return typedBlock{}, false
@@ -36,15 +40,16 @@ func newTypedBlock(schema []colType) (typedBlock, bool) {
 // Exactly one payload is populated, according to the layout class. Only
 // selected, non-NULL slots have defined payloads. Views expire on reuse.
 type batchColumn struct {
-	class layoutClass
-	nulls [typedBatchRows / 8]byte
-	i16   []int16
-	i32   []int32
-	i64   []int64
-	f32   []float32
-	f64   []float64
-	truth *[typedBatchRows / 64]uint64 // TRUE bits, independent of nulls
-	text  *[typedBatchRows][]byte      // owned or borrowed UTF-8, nil span means NULL
+	class    layoutClass
+	decScale int16 // signed scale of layoutDecimal
+	nulls    [typedBatchRows / 8]byte
+	i16      []int16
+	i32      []int32
+	i64      []int64 // integers or decimal coefficient words (typed_decimal.go)
+	f32      []float32
+	f64      []float64
+	truth    *[typedBatchRows / 64]uint64 // TRUE bits, independent of nulls
+	text     *[typedBatchRows][]byte      // owned or borrowed UTF-8, nil span means NULL
 }
 
 // Forward projections can share span headers. An owned result, a scan
@@ -88,6 +93,8 @@ func (c *batchColumn) put(i int, v Value) {
 		return
 	}
 	switch c.class {
+	case layoutDecimal:
+		c.putDecimal(i, v.decimal())
 	case layoutBool:
 		c.putBool(i, v.boolVal())
 	case layoutVarbytes:

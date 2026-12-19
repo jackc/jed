@@ -328,7 +328,9 @@ big-endian with the sign bit flipped — the `i16`/`i32`/`i64` integer body at w
 converts between it and a decimal by hand: Rust through `i128`, Go through a two-word (`hi`, `lo`
 `uint64`) magnitude, TS through four 32-bit words — the 8-byte slot's two-word path widened, still
 with no `bigint` on the value path (§7 trap 5). Writing splits the coefficient's magnitude into the
-words exactly; reading builds the coefficient from them by short division. No bignum library is
+words exactly. Reading can use short division to build decimal digits or
+keep the signed words through [typed execution](go-typed-execution.md#fixed-width-decimal-inputs)
+until a logical decimal is needed. No bignum library is
 involved and no value path changes: comparison, arithmetic, `decimal_work`
 and the memory payload are the logical value's. A 16-byte slot region is always the plain **kind 0**
 fixed-width region: base plus offsets (kinds 1 and 6), which the 2-, 4- and 8-byte slots take, does

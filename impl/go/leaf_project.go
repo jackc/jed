@@ -61,12 +61,12 @@ func (g *projectionLanes) keyBytes() int64 {
 	total = int64(o.dest.n) * int64(len(g.gather)) * memoryValue
 	for _, c := range g.gather {
 		j := o.output[c]
-		if !o.dest.types[j].Scalar.IsText() {
+		if !o.dest.types[j].Scalar.IsText() && o.dest.types[j].DecSlot == 0 {
 			continue
 		}
 		for _, b := range o.dest.blocks {
-			for _, span := range b.columns[j].text[:b.rows] {
-				total += int64(len(span))
+			for i := range b.rows {
+				total += b.columns[j].payloadBytes(i)
 			}
 		}
 	}
@@ -76,6 +76,9 @@ func (g *projectionLanes) keyBytes() int64 {
 func (g *projectionLanes) accepts(pk *packedLeaf) bool {
 	for _, c := range g.gather {
 		class, ok := typedLayout(&pk.colTypes[c])
+		if fixedDecimalColumn(&pk.colTypes[c]) {
+			class, ok = layoutDecimal, true
+		}
 		if !ok || !pk.dirs.acceptsTyped(c, class) {
 			return false
 		}
@@ -97,6 +100,10 @@ func (g *projectionLanes) appendPacked(l *paxLeaf, i int) {
 				continue
 			}
 		} else if !l.isNull(c, i) {
+			if out.class == layoutDecimal {
+				out.putWords(at, r.decimalWords(i))
+				continue
+			}
 			word := l.fixedU64(r, i)
 			switch out.class {
 			case layoutBool:

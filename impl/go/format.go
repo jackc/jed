@@ -272,22 +272,27 @@ func encodeFixedDecimal(width uint8, scale int16, v Value) []byte {
 // `scale` as a 128-bit two's complement, big-endian with the sign bit flipped. ok is false for a
 // value outside i128 or not at the scale's rounding (Decimal.unscaledWide).
 func wideDecimalBody(d Decimal, scale int32) (body [16]byte, ok bool) {
-	neg, m, ok := d.unscaledWide(scale)
+	v, ok := d.signedCoefficient(scale)
 	if !ok {
 		return body, false
 	}
+	binary.BigEndian.PutUint64(body[:8], v.hi^(1<<63))
+	binary.BigEndian.PutUint64(body[8:], v.lo)
+	return body, true
+}
+
+// signedCoefficient checks the range before encoding a slot or replaying
+// an already coerced column into an owned block.
+func (d Decimal) signedCoefficient(scale int32) (u128, bool) {
+	neg, m, ok := d.unscaledWide(scale)
 	// |u| <= 2^127, and exactly 2^127 only when negative.
-	if m.hi > 1<<63 || (m.hi == 1<<63 && (m.lo != 0 || !neg)) {
-		return body, false
+	if !ok || m.hi > 1<<63 || (m.hi == 1<<63 && (m.lo != 0 || !neg)) {
+		return u128{}, false
 	}
 	if neg {
-		lo, bw := bits.Sub64(0, m.lo, 0)
-		hi, _ := bits.Sub64(0, m.hi, bw)
-		m = u128{hi, lo}
+		m = m.twosComplement()
 	}
-	binary.BigEndian.PutUint64(body[:8], m.hi^(1<<63))
-	binary.BigEndian.PutUint64(body[8:], m.lo)
-	return body, true
+	return m, true
 }
 
 // fixedDecimalValue is the value a fixed-width numeric(p,s) slot body holds (format.md "Fixed-width
@@ -297,16 +302,26 @@ func fixedDecimalValue(body []byte, scale int16) Value {
 	if len(body) != 16 {
 		return decimalValueSlot(decodeFixedDecimalSlot(body), scale)
 	}
-	hi := binary.BigEndian.Uint64(body[:8]) ^ (1 << 63)
-	lo := binary.BigEndian.Uint64(body[8:])
-	neg := hi>>63 == 1
-	if neg {
-		// The magnitude is the two's complement of the 128-bit value.
-		var bw uint64
-		lo, bw = bits.Sub64(0, lo, 0)
-		hi, _ = bits.Sub64(0, hi, bw)
+	neg, mag := wideSlotWords(body).signedMagnitude()
+	return DecimalValue(decimalFromWide(neg, mag, int32(scale)))
+}
+
+// Keep the two's complement words until a consumer needs the magnitude.
+func wideSlotWords(body []byte) u128 {
+	return u128{binary.BigEndian.Uint64(body[:8]) ^ (1 << 63), binary.BigEndian.Uint64(body[8:])}
+}
+
+func (v u128) twosComplement() u128 {
+	lo, borrow := bits.Sub64(0, v.lo, 0)
+	hi, _ := bits.Sub64(0, v.hi, borrow)
+	return u128{hi, lo}
+}
+
+func (v u128) signedMagnitude() (bool, u128) {
+	if int64(v.hi) < 0 {
+		return true, v.twosComplement()
 	}
-	return DecimalValue(decimalFromWide(neg, u128{hi, lo}, int32(scale)))
+	return false, v
 }
 
 // slotDecimal is a fixed-width decimal slot's decoded decimal as a value of the column: the decimal

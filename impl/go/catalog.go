@@ -793,10 +793,11 @@ type colType struct {
 	// 0: the column's leaf slot is the value's unscaled integer at the column scale DecScale (read at
 	// display scale max(DecScale, 0)),
 	// instead of the variable-width decimal codec. Scalar stays scalarDecimal, so it is a decimal
-	// everywhere but the leaf slot — keys, comparison, coercion, and rendering are the scalar's. Set
-	// only by storeColType for a top-level column; a decimal field, element, or range bound never
-	// carries it. A decimal-class host column naming decimal_io (Host set) carries it too (v89): its
-	// slot's decoders wrap the decimal in a host value of the type (hostClassValueOf).
+	// everywhere but the leaf slot — keys, comparison, coercion, and rendering are the scalar's.
+	// storeColType sets it for top-level columns. A private typed block can retain the declaration
+	// of a projected column. A decimal field, element or range bound never carries it.
+	// A decimal-class host column naming decimal_io (Host set) carries it too (v89).
+	// The slot decoders wrap the decimal in a host value of the type (hostClassValueOf).
 	DecSlot uint8
 	// DecScale is the column scale (-1000..1000) a DecSlot column's slot is read at (meaningful only
 	// then).

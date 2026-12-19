@@ -4183,8 +4183,10 @@ including finalization on prepared operands. Compare with the SQL
 `decimal_sum_scan`, `decimal_sum_bigint`, `decimal_wide_sum_scan`,
 AVG and grouped controls to include decoding and grouping. The
 `control_sum_*` queries run over the same 10,000 signed nullable values
-in bigint and numeric(12,2) columns, on a base scan and a materialized
-CTE. The data is integral so all four result checksums should match.
+in bigint, numeric(12,2) and numeric(24,2) columns, on a base scan and a
+materialized CTE. The last pair exercises 16-byte slots at the same
+scale as the 8-byte pair. The data is integral so all six checksums
+should match.
 
 For [resident DISTINCT](go-typed-execution.md#resident-select-distinct),
 `mise run bench:go-distinct` times duplicate detection and position sorting

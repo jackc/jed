@@ -2577,11 +2577,21 @@ func foldDecimal(v Value, buf *[3]uint32) Decimal {
 // making the trap order-independent (spec/design/decimal.md §2, determinism.md §7);
 // an average's final divide brings the value back in range. in is read, never kept.
 func (a *acc) addDecimal(in Decimal, m *costMeter) error {
-	m.Charge(costs.DecimalWork * (workLinearDigits(a.sumDec.precision(), a.sumDec.scale, in) - 1))
-	if err := m.Step(); err != nil {
+	if err := a.beginDecimal(in.precision(), in.scale, m); err != nil {
 		return err
 	}
 	a.sumDec.add(in)
+	return nil
+}
+
+// Both decoded and fixed-slot operands enter at the same prefix checkpoint.
+// Once admitted, uncapped addition cannot fail.
+func (a *acc) beginDecimal(digits, scale uint32, m *costMeter) error {
+	work := workLinearDigits(a.sumDec.precision(), a.sumDec.scale, digits, scale)
+	m.Charge(costs.DecimalWork * (work - 1))
+	if err := m.Step(); err != nil {
+		return err
+	}
 	if a.plan == planAvg {
 		a.count++
 	} else {

@@ -642,7 +642,8 @@ expanded row vectors.
   from the two digit counts, and the lane charges what its folds owe at least every 256 records and
   before the scan ends (the same total; charge order is invisible unmetered, and under a ceiling the
   lane is an attempt that checks its earned cost at the same points, cost.md §6.1). Rust and Go
-  keep their own forms (Go folds a short decimal from its slot, `smallDecimalAt`).
+  keep their own forms. Go feeds [signed coefficients](go-typed-execution.md#fixed-width-decimal-inputs)
+  to SUM and AVG from all four slot widths.
 
   In the TS streaming top-k sort, a full heap can reject a row using just its first sort
   key. With no filter, a fixed-width decimal first and only native integer columns otherwise

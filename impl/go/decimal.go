@@ -767,18 +767,18 @@ func decGroups(n uint32) int64 {
 // alignedDigits is both operands' digit counts after aligning to the common scale
 // max(s1, s2) (the digit count once the lower-scale coefficient is multiplied up — exactly
 // the add/sub/cmp work).
-func alignedDigits(digits, scale uint32, b Decimal) (uint32, uint32) {
-	s := max(scale, b.scale)
-	return digits + (s - scale), b.precision() + (s - b.scale)
+func alignedDigits(ad, as, bd, bs uint32) (uint32, uint32) {
+	s := max(as, bs)
+	return ad + (s - as), bd + (s - bs)
 }
 
 // WorkLinear is W for add/sub/compare: the larger aligned operand.
 func workLinear(a, b Decimal) int64 {
-	return workLinearDigits(a.precision(), a.scale, b)
+	return workLinearDigits(a.precision(), a.scale, b.precision(), b.scale)
 }
 
-func workLinearDigits(digits, scale uint32, b Decimal) int64 {
-	a1, a2 := alignedDigits(digits, scale, b)
+func workLinearDigits(ad, as, bd, bs uint32) int64 {
+	a1, a2 := alignedDigits(ad, as, bd, bs)
 	return decGroups(max(a1, a2))
 }
 
@@ -810,7 +810,7 @@ func workMod(a, b Decimal) int64 {
 	if b.IsZero() {
 		return 1
 	}
-	a1, a2 := alignedDigits(a.precision(), a.scale, b)
+	a1, a2 := alignedDigits(a.precision(), a.scale, b.precision(), b.scale)
 	return decGroups(a1) * decGroups(a2)
 }
 

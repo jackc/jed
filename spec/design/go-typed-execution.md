@@ -680,6 +680,77 @@ were 0.6% and 0.9% slower in the longest runs, each slower in five
 pairs with unchanged allocation counts. The timings do not isolate
 a cause. The harness code section grew by 1,696 bytes.
 
+## Fixed-width decimal inputs
+
+For a bare column with a [fixed decimal slot](decimal.md), retain its
+signed unscaled integer and the column scale. A 16-byte slot supplies
+two words directly, including for coefficients above 36 digits. Narrow
+slots can also come from base-plus-offsets regions. Decode the sign
+before accumulation. Integer SUM returning numeric and integer AVG
+can use the same coefficient input at scale zero. Negative scales
+append zeros to the logical integer and zero always has zero digits.
+Use uncapped limb arithmetic whenever expansion, alignment or addition
+exceeds 128 bits.
+
+A materialized relation may carry these columns when the producer
+proves the original slot width and scale. Its readers share immutable
+coefficients and have separate selection bitmaps. Count logical decimal
+groups for the gather, each result or reference, ordering and spool
+admission, applying the ordinary source masks and NULL rules. Include
+scale expansion when bounding a whole-group prefix. Preserve ordinary
+evaluation for unproven scales, variable-width and host values, and
+operators without a compatible decimal kernel.
+
+The Go reader takes the [output declaration](create-table-as.md) of
+a direct column through projection, including aliases. The 2-, 4- and
+8-byte slots use one signed word per row. A 16-byte slot adds a second
+word in the same backing array. This leaves the block header size
+unchanged. Readers can test NULL, order positions within a column,
+and feed COUNT, SUM and AVG in a whole-table reduction. Comparisons
+between different scales, expression arithmetic, decimal GROUP BY,
+DISTINCT and join keys, and decimal extrema still use ordinary evaluation.
+
+### Fixed decimal measurements
+
+[Paired SQL results](../../bench/go-row-materialization/results/2026-12-19/fixed-decimal.tsv)
+compare with `7849e8e1e`, which already kept exact running sums inline.
+The Go harness used Go 1.28rc1 with CGO disabled on Linux amd64, CPU 0
+of an Intel Core Ultra 9 285K. The table shows medians of six pairs
+alternating which binary ran first. Allocation counts include the
+harness. The first seven queries scan 200,000 rows. The last six use
+the same 10,000 nullable inputs and have identical result checksums.
+
+| Query | Before | After | Time change | Allocations before | After |
+|---|---:|---:|---:|---:|---:|
+| COUNT and SUM numeric(24,4) | 10.10 ms | 4.55 ms | −54.9% | 400,034 | 34 |
+| AVG numeric(24,4) | 9.54 ms | 4.05 ms | −57.5% | 400,145 | 145 |
+| COUNT and SUM numeric(12,2) | 4.74 ms | 4.64 ms | −2.2% | 32 | 32 |
+| AVG numeric(12,2) | 4.22 ms | 4.14 ms | −1.8% | 134 | 134 |
+| SUM bigint | 2.40 ms | 2.02 ms | −15.8% | 32 | 32 |
+| COUNT, SUM, MAX in 50 groups | 20.03 ms | 20.03 ms | 0.0% | 200,709 | 200,709 |
+| COUNT, SUM in 5,000 groups | 15.91 ms | 15.69 ms | −1.4% | 40,307 | 40,307 |
+| SUM bigint, base | 110 µs | 92 µs | −16.8% | 28 | 28 |
+| SUM numeric(12,2), base | 217 µs | 226 µs | +4.0% | 61 | 61 |
+| SUM numeric(24,2), base | 483 µs | 214 µs | −55.7% | 18,915 | 61 |
+| SUM bigint, materialized CTE | 287 µs | 276 µs | −4.0% | 334 | 334 |
+| SUM numeric(12,2), materialized CTE | 2,216 µs | 321 µs | −85.5% | 19,825 | 370 |
+| SUM numeric(24,2), materialized CTE | 2,259 µs | 315 µs | −86.1% | 29,204 | 370 |
+
+The wide scans and both decimal CTEs improved in every pair. The
+8-byte CTE went from 4.98 MB to 136 kB allocated per query. The
+16-byte CTE went from 4.86 MB to 220 kB. The remaining difference
+tracks the extra plane of high words. The harness code section grew
+by 5,088 bytes.
+
+All 480 comparisons matched row counts and checksums, including four
+pairs of the 48 controls and six longer pairs of 35 controls. The
+8-byte base control changed direction in the longer run (−1.7%).
+Mixed ordering improved by 1.6%. The two Boolean CTE controls ran
+2.4% and 3.8% slower and the two DISTINCT counts ran 1.5% slower in
+the longer medians. All four slowed in six of six pairs with unchanged
+allocation counts. A filtered CTE join slowed by 2.1% in the median.
+Profile these shared paths before broadening decimal operator support.
+
 ## Remaining representation changes
 
 For membership, count the elements copied once separately from

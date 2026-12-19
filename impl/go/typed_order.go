@@ -100,15 +100,25 @@ func (r *typedReader) orderPositions(m *costMeter) ([]int, error) {
 	if plan.phys.topK != nil {
 		keep = int(min(*plan.phys.topK, int64(keep)))
 	}
+	// Only text and decimal keys can owe a payload charge. Skip the
+	// per-row walk entirely for fixed-size keys and omit trailing
+	// tie breakers without changing the charge order of earlier keys.
+	charged := plan.order[:0]
+	for j, key := range plan.order {
+		t := &src.types[key.idx]
+		if t.Scalar.IsText() || t.DecSlot != 0 {
+			charged = plan.order[:j+1]
+		}
+	}
 	h := positionHeap{items: make([]int, 0, keep), compare: compare}
 	for k, sel := range r.selected {
 		for j, w := range sel {
 			for live := bits.Reverse64(w); live != 0; live &= live - 1 {
 				pos := k*typedBatchRows + j*64 + bits.TrailingZeros64(live)
-				for _, key := range plan.order {
+				for _, key := range charged {
 					c, i := src.slot(pos, key.idx)
-					if c.text != nil && len(c.text[i]) > 0 {
-						m.Charge(costs.SortKey * int64(len(c.text[i])))
+					if size := c.payloadBytes(i); size > 0 {
+						m.Charge(costs.SortKey * size)
 						if err := m.Guard(); err != nil {
 							return nil, err
 						}

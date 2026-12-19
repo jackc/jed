@@ -3916,7 +3916,7 @@ end
 # --- scenario: grouped fold in place vs non-grouping reference forms ----------------------------
 GROUPED_FOLD_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                       query.aggregates query.aggregate_distinct query.aggregate_filter query.group_by
-                      query.having query.order_by query.distinct query.derived_table
+                      query.having query.order_by query.distinct query.derived_table query.cte
                       query.subquery_scalar query.subquery_correlated query.is_distinct_from
                       expr.arithmetic expr.decimal_arithmetic types.i32 types.text types.decimal].freeze
 
@@ -4002,15 +4002,20 @@ def gen_grouped_fold(seed)
 
   # Fixed-slot arithmetic vs the row evaluator. A FILTER on an aggregate forces
   # the row path. Compute exact answers in cents, preserving the product's scale.
-  stmt(out, "CREATE TABLE amounts (id i32 PRIMARY KEY, x numeric(12,2), y numeric(12,2))")
+  stmt(out, "CREATE TABLE amounts (id i32 PRIMARY KEY, x numeric(12,2), y numeric(12,2), w numeric(24,2))")
   rows.each_slice(25) do |chunk|
-    values = chunk.map { |id, _, _, v, d| "(#{id}, #{cents.call(d)}, #{str.call(v)})" }
+    values = chunk.map { |id, _, _, v, d| "(#{id}, #{cents.call(d)}, #{str.call(v)}, #{cents.call(d)})" }
     stmt(out, "INSERT INTO amounts VALUES #{values.join(', ')}")
   end
   # Fold the signed cents directly and through two levels of grouped
   # totals. NULL-only partitions contribute no value to the outer sum.
   total = [cents.call(sum.call(rows.map(&:last)))]
   q(out, "D", "SELECT sum(x) FROM amounts", total)
+  # The same signed cents enter the fold through 8- and 16-byte slots,
+  # owned columns and the generic aggregate FILTER path.
+  q(out, "D", "SELECT sum(w) FROM amounts", total)
+  q(out, "D", "SELECT sum(w) FILTER (WHERE TRUE) FROM amounts", total)
+  q(out, "DD", "WITH c AS MATERIALIZED (SELECT x,w FROM amounts) SELECT sum(x),sum(w) FROM c", total * 2)
   q(out, "D", "SELECT sum(part) FROM (SELECT sum(x) AS part FROM amounts GROUP BY y) g", total)
   pairs = rows.filter_map { |_, _, _, v, d| [d, v] if d && v }
   expected = if pairs.empty?

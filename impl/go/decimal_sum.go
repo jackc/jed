@@ -56,12 +56,16 @@ func (s *decimalSum) precision() uint32 {
 	if s.wide != nil {
 		return s.wide.precision()
 	}
-	n := bits.Len64(s.mag.lo)
-	if s.mag.hi != 0 {
-		n = 64 + bits.Len64(s.mag.hi)
+	return s.mag.digits()
+}
+
+func (v u128) digits() uint32 {
+	n := bits.Len64(v.lo)
+	if v.hi != 0 {
+		n = 64 + bits.Len64(v.hi)
 	}
 	digits := uint32(n * 1233 >> 12)
-	if cmpU128(s.mag, pow10U128[digits]) >= 0 {
+	if cmpU128(v, pow10U128[digits]) >= 0 {
 		digits++
 	}
 	return digits
@@ -70,23 +74,29 @@ func (s *decimalSum) precision() uint32 {
 // The caller has already charged the prefix. Commit only after both
 // alignment and addition succeed. A larger sum can shrink again.
 func (s *decimalSum) add(in Decimal) {
-	if s.wide == nil && s.addSmall(in) {
-		return
+	if s.wide == nil {
+		if v, ok := magToU128(in.limbs); ok && s.addSmall(v, in.neg, in.scale) {
+			return
+		}
 	}
+	s.addLimbs(in)
+}
+
+func (s *decimalSum) addLimbs(in Decimal) {
 	d := s.decimal().addLimbs(in)
 	*s = unpackDecimalSum(&d)
 }
 
-func (s *decimalSum) addSmall(in Decimal) bool {
-	v, ok := magToU128(in.limbs)
-	if !ok {
-		return false
+func (s *decimalSum) addSmall(v u128, negative bool, inputScale uint32) bool {
+	a, scale := s.mag, s.scale
+	if scale != inputScale {
+		var ok bool
+		a, v, scale, ok = alignU128(a, scale, v, inputScale)
+		if !ok {
+			return false
+		}
 	}
-	a, b, scale, ok := alignU128(s.mag, s.scale, v, in.scale)
-	if !ok {
-		return false
-	}
-	sum, neg, ok := addSigned128(a, s.neg, b, in.neg)
+	sum, neg, ok := addSigned128(a, s.neg, v, negative)
 	if ok {
 		s.mag, s.scale, s.neg = sum, scale, neg
 	}

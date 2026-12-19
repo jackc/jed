@@ -130,8 +130,7 @@ func wideExtrema(values []uint64, present *[32]byte) (uint64, uint64) {
 // SUM(i64) is a decimal fold. The work charge depends on each running
 // prefix. Feed the existing accumulator directly, in physical row order.
 func (a *acc) addWide(x uint64, m *costMeter) error {
-	var buf [3]uint32
-	return a.addDecimal(decimalFromInt64Buf(int64(x^1<<63), &buf), m)
+	return a.addSlot(signedWords(int64(x^1<<63)), 0, m)
 }
 
 func (c *multiColumn) fold64(r *paxRegion, first, end int, selected *[32]byte, m *costMeter) error {

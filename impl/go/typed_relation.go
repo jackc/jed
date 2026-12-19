@@ -22,7 +22,8 @@ type typedRelation struct {
 }
 
 // Borrowed and owned results use the same resolved layouts.
-func batchSchema(types []resolvedType) []colType {
+func batchSchema(p *selectPlan) []colType {
+	types := p.columnTypes
 	if len(types) == 0 || len(types) > maxTypedSlots {
 		return nil
 	}
@@ -33,6 +34,20 @@ func batchSchema(types []resolvedType) []colType {
 			return nil
 		}
 		out[i].Scalar = st
+		if st.isClass(layoutDecimal) {
+			// The resolved scalar alone has no precision or scale. Only
+			// forward columns with an intact output declaration.
+			if i >= len(p.columnDecls) || i >= len(p.projections) || p.projections[i].kind != reColumn {
+				return nil
+			}
+			tm := p.columnDecls[i].typmod
+			width := decimalWidthOfTypmod(tm)
+			if width == 0 {
+				return nil
+			}
+			out[i].DecSlot, out[i].DecScale = width, tm.Decimal.Scale
+			continue
+		}
 		if _, ok := typedLayout(&out[i]); !ok {
 			return nil
 		}
@@ -64,9 +79,9 @@ func (r *typedRelation) admitLast(m *costMeter) error {
 func (r *typedRelation) sizeAt(pos int, mask []bool) int64 {
 	n := r.rowBytes()
 	for j := range r.types {
-		if r.types[j].Scalar.IsText() && (j >= len(mask) || mask[j]) {
+		if (r.types[j].Scalar.IsText() || r.types[j].DecSlot != 0) && (j >= len(mask) || mask[j]) {
 			c, i := r.slot(pos, j)
-			n += int64(len(c.text[i]))
+			n += c.payloadBytes(i)
 		}
 	}
 	return n
@@ -83,12 +98,12 @@ func (r *typedRelation) measure(mask []bool, selected [][4]uint64) int64 {
 		total += int64(n) * r.rowBytes()
 		for j := range b.columns {
 			c := &b.columns[j]
-			if c.text == nil || j < len(mask) && !mask[j] {
+			if c.text == nil && c.class != layoutDecimal || j < len(mask) && !mask[j] {
 				continue
 			}
 			for i := range b.rows {
 				if selected == nil || selected[k][i/64]&(uint64(1)<<(63-i%64)) != 0 {
-					total += int64(len(c.text[i]))
+					total += c.payloadBytes(i)
 				}
 			}
 		}
@@ -133,6 +148,8 @@ func (dst *batchColumn) transfer(at int, src *batchColumn, i int, own bool) {
 		return
 	}
 	switch dst.class {
+	case layoutDecimal:
+		dst.putWords(at, src.words(i))
 	case layoutBool:
 		dst.putBool(at, src.bit(i) != 0)
 	case layoutInt16:
@@ -189,7 +206,7 @@ func (r relationBuffer) bytes(acct queryAccount) int64 {
 }
 
 // A reference owes the entire CTE scan before admission of its own
-// relation buffer. Only touched text contributes payload bytes.
+// relation buffer. Only touched text and decimal slots contribute payload bytes.
 func (r relationBuffer) readCTE(m *costMeter, mask []bool) error {
 	for range r.count() {
 		if err := m.Step(); err != nil {
@@ -227,7 +244,7 @@ func (db *engine) relationSchema(q *queryPlan) []colType {
 	if b := p.phys.relBounds[0]; b != nil && b.pk != nil && len(b.pk.eqCols) == b.pk.memberCount && len(b.pk.rangeTerms) == 0 {
 		return nil
 	}
-	types := batchSchema(p.columnTypes)
+	types := batchSchema(p)
 	if types == nil {
 		db.laneTools().typed.declinedLayout++
 	}
@@ -368,6 +385,14 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 	}
 	if types == nil {
 		return nil, nil
+	}
+	// The join and DISTINCT key encoders do not accept decimal words.
+	if len(p.rels) > 1 || p.distinct {
+		for j := range types {
+			if types[j].DecSlot != 0 {
+				return nil, nil
+			}
+		}
 	}
 	_, pushed := p.pushedFilter(ordinal)
 	var r *typedReader
@@ -655,7 +680,11 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 		} else {
 			return false
 		}
-		if !batchReduction(&spec, &r.operands[j]) {
+		if fixedDecimalColumn(&r.operands[j]) {
+			if len(p.groupKeys) != 0 || spec.plan != planCount && spec.plan != planSumDecimal && spec.plan != planAvg {
+				return false
+			}
+		} else if !batchReduction(&spec, &r.operands[j]) {
 			return false
 		}
 		x := r.bindProjection(spec.operand, types, r.env)
@@ -742,7 +771,11 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 				for w != 0 {
 					i := bits.LeadingZeros64(w)
 					w &^= uint64(1) << (63 - i)
-					if err := a.fold(col.value(64*k+i), m); err != nil {
+					at := 64*k + i
+					if col.missing(at) {
+						continue
+					}
+					if err := a.addSlot(col.words(at), col.decScale, m); err != nil {
 						return err
 					}
 				}
@@ -815,7 +848,13 @@ func (r *typedReader) wholeFits(groups *stateMap) bool {
 	for j, spec := range r.plan.aggSpecs {
 		switch spec.plan {
 		case planSumDecimal, planAvg:
-			free -= 10 * memoryDecimalGroup
+			// A signed 128-bit input has at most 39 digits, plus any
+			// negative-scale zeros and at most 19 digits of row count.
+			groups := int64(10)
+			if t := &r.operands[j]; t.DecSlot != 0 {
+				groups = decGroups(39 + 19 + uint32(max(-t.DecScale, 0)))
+			}
+			free -= groups * memoryDecimalGroup
 		case planMin, planMax:
 			if r.batch.columns[r.roots[j].slot].class == layoutVarbytes {
 				free -= r.retained - int64(r.count)*r.source.rowBytes()

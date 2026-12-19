@@ -575,13 +575,13 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			opRead[s], opCol[s] = operandLeaf, op.index
 		}
 	}
-	// A decimal SUM/AVG over a decimal column read straight from the leaf folds a short value from
+	// A decimal SUM/AVG over a decimal column read straight from the leaf folds a fixed slot or short value from
 	// its stored bytes, with no Value built for it (packed-leaf.md §11 Track A5).
 	decFold := make([]bool, len(plan.aggSpecs))
 	for s := range plan.aggSpecs {
 		if p := plan.aggSpecs[s].plan; (p == planSumDecimal || p == planAvg) && opRead[s] == operandLeaf {
 			ty := store.colTypes[opCol[s]]
-			decFold[s] = !ty.Composite && ty.Elem == nil && ty.RangeElem == nil && ty.Scalar.IsDecimal()
+			decFold[s] = ty.Host == nil && !ty.Composite && ty.Elem == nil && ty.RangeElem == nil && ty.Scalar.IsDecimal()
 		}
 	}
 	unitPages, unitSlabs := 0, 0
@@ -629,12 +629,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		// foldOperand folds record i's operand of aggregate s into a.
 		foldOperand := func(a *acc, n *pnode, i, s int) error {
 			if decFold[s] {
-				var buf [2]uint32
-				if d, null, ok := n.smallDecimalAt(i, opCol[s], &buf); ok {
-					if null {
-						return nil
-					}
-					return a.addDecimal(d, meter)
+				if ok, err := n.foldDecimalAt(i, opCol[s], a, meter); ok {
+					return err
 				}
 			}
 			v, e := operand(n, i, s)

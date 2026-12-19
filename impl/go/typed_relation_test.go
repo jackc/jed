@@ -378,6 +378,8 @@ func TestLeafTypedBareProjection(t *testing.T) {
 		"CREATE TABLE r(id i32 PRIMARY KEY,v i32,tag text,note text)",
 		"INSERT INTO r SELECT g,CASE WHEN g%13=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%11=0 THEN NULL WHEN g%3=0 THEN '' ELSE '東京' END,'n' || (g%31)::text FROM generate_series(1,1103) g",
 		"UPDATE r SET note=repeat('a',30000) WHERE id=517",
+		"CREATE TABLE prices(id i32 PRIMARY KEY,a numeric(4,2),b numeric(8,1),c numeric(18,2),d numeric(38,4),z numeric(24,-3))",
+		"INSERT INTO prices SELECT g,g%11-5,g%23-11,g%157-78,CASE WHEN g%7=0 THEN NULL ELSE (g%5-2)*18446744073709551616.1234 END,(g%17-8)*1000 FROM generate_series(1,1103) g",
 	})
 	tools := s.engine.session.lane
 	type result struct {
@@ -402,6 +404,10 @@ func TestLeafTypedBareProjection(t *testing.T) {
 		{"WITH c AS MATERIALIZED (SELECT note,id,note AS dup FROM r WHERE id>=513 AND id<521) SELECT note,dup FROM c ORDER BY id", -1},
 		{"WITH c AS MATERIALIZED (SELECT id,tag FROM r WHERE abs(v)>10) SELECT count(*),max(tag) FROM c", -1},
 		{"WITH c AS MATERIALIZED (SELECT id,tag FROM r WHERE v>100) SELECT count(*) FROM c", 0},
+		{"WITH t AS MATERIALIZED (SELECT id,a,b,c,d,z,d AS dup FROM prices) SELECT sum(a),avg(b),sum(c),avg(d),sum(z),count(dup) FROM t", 1103},
+		{"WITH t AS MATERIALIZED (SELECT id,d,z FROM prices) SELECT (SELECT sum(d) FROM t WHERE id>57),(SELECT sum(z) FROM t)", 1103},
+		{"WITH t AS MATERIALIZED (SELECT id,d,z FROM prices) SELECT id,d,z FROM t ORDER BY d DESC NULLS FIRST,id LIMIT 519 OFFSET 273", 1103},
+		{"WITH t AS MATERIALIZED (SELECT id,d,z FROM prices ORDER BY id DESC LIMIT 987) SELECT id,d,z FROM t WHERE d IS NOT NULL ORDER BY z,id", -1},
 	} {
 		const high = 1 << 30
 		base := run(tc.sql, true, high, 0)

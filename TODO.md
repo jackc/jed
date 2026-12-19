@@ -511,6 +511,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     reuse the grouping kernels’ equality representations.
     [Exact numeric SUM](spec/design/go-typed-execution.md#exact-numeric-sum)
     keeps small running totals inline through the shared SUM and AVG fold.
+    [Fixed-width decimals](spec/design/go-typed-execution.md#fixed-width-decimal-inputs)
+    feed the exact fold from packed slots and owned projections.
     Investigate scalar membership and window ordering separately before
     extending those paths.
 

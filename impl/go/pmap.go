@@ -154,83 +154,45 @@ func (n *pnode) colAtResolved(i, c int) (Value, error) {
 	return v, nil
 }
 
-// smallDecimalAt reads decimal column c of record i straight from a Packed leaf's page into buf —
-// no Value and no allocation — when the stored value is a fixed-width slot below 10^18 (format.md
-// v51) or an inline variable-width body of at most four digit groups (below 10^16). ok is false for
-// anything else (a Decoded leaf, a longer, out-of-line, compressed, or malformed value), which the
-// caller reads the ordinary way, so errors are reported as before.
-// The returned Decimal's limbs are buf: it is valid until buf is reused.
-func (n *pnode) smallDecimalAt(i, c int, buf *[2]uint32) (d Decimal, null, ok bool) {
+// foldDecimalAt consumes fixed slots and short inline decimal bodies.
+// Leave decoded leaves and other bodies to the ordinary record decoder.
+func (n *pnode) foldDecimalAt(i, c int, a *acc, m *costMeter) (bool, error) {
 	p, i := n.stored(i)
 	if p == nil {
-		return d, false, false
+		return false, nil
 	}
 	if p.dirs.isNull(c, i) {
-		return d, true, true
+		return true, nil
 	}
 	if ty := &p.colTypes[c]; ty.DecSlot != 0 {
-		// A fixed-width slot (format.md v51): the unscaled integer at the column's scale, read in
-		// place — a base-plus-offsets value straight from its integer, never through slot bytes.
 		r := &p.dirs.regions[c]
-		// A 16-byte slot and a negative scale (format v61) read the ordinary way.
-		if r.width != int(ty.DecSlot) || r.elided || ty.DecSlot == 16 || ty.DecScale < 0 {
-			return d, false, false
+		if r.width != int(ty.DecSlot) || r.elided {
+			return false, nil
 		}
-		var u int64
-		if r.isFOR {
-			u = int64(r.forValue(i) - uint64(1)<<(8*r.width-1))
-		} else {
-			u = decodeFixedDecimalSlot(r.body[i*r.width : (i+1)*r.width])
-		}
-		m := uint64(u)
-		if u < 0 {
-			m = -m
-		}
-		if m >= smallBoxMax {
-			return d, false, false // three limbs: outside any fixed column's typmod, read the long way
-		}
-		d.scale = uint32(ty.DecScale)
-		switch {
-		case m == 0:
-		case m < decBase:
-			buf[0] = uint32(m)
-			d.neg, d.limbs = u < 0, buf[:1:1]
-		default:
-			buf[0], buf[1] = uint32(m%decBase), uint32(m/decBase)
-			d.neg, d.limbs = u < 0, buf[:2:2]
-		}
-		return d, false, true
+		return true, a.addSlot(r.decimalWords(i), ty.DecScale, m)
 	}
 	vb, err := p.dirs.value(c, i, nil)
 	if err != nil {
-		return d, false, false
+		return false, nil
 	}
 	if len(vb) < 6 || vb[0] != 0x00 {
-		return d, false, false
+		return false, nil
 	}
 	groups := int(binary.BigEndian.Uint16(vb[4:]))
 	if groups > 4 || len(vb) < 6+2*groups {
-		return d, false, false
+		return false, nil
 	}
 	var v uint64
 	for k := 0; k < groups; k++ {
 		g := binary.BigEndian.Uint16(vb[6+2*k:])
 		if g > 9999 {
-			return d, false, false
+			return false, nil
 		}
 		v = v*10_000 + uint64(g)
 	}
-	d.scale = uint32(binary.BigEndian.Uint16(vb[2:]))
-	switch {
-	case v == 0:
-	case v < decBase:
-		buf[0] = uint32(v)
-		d.neg, d.limbs = vb[1]&1 != 0, buf[:1:1]
-	default:
-		buf[0], buf[1] = uint32(v%decBase), uint32(v/decBase)
-		d.neg, d.limbs = vb[1]&1 != 0, buf[:2:2]
-	}
-	return d, false, true
+	var buf [2]uint32
+	d := shortDecimal(vb[1]&1 != 0, uint32(binary.BigEndian.Uint16(vb[2:])), v, buf[:])
+	return true, a.addDecimal(d, m)
 }
 
 // colIsNull reports whether column c of row i is NULL without reconstructing the value

@@ -40,7 +40,7 @@ func (p *typedExpressions) add(class layoutClass) *typedExpr {
 		return nil
 	}
 	var c batchColumn
-	if class == layoutVarbytes {
+	if class == layoutVarbytes || class == layoutDecimal {
 		c.class = class
 	} else if !c.init(class) {
 		return nil
@@ -62,11 +62,21 @@ func (p *typedExpressions) input(column int, class layoutClass) *typedExpr {
 	return x
 }
 
-// Only a direct reference can forward a borrowed text slot. Arithmetic
-// and reductions that require a numeric operand still use bind.
+// Direct references can also forward text and fixed decimals. Keep
+// them out of the typed integer and floating arithmetic binder.
 func (p *typedExpressions) bindProjection(e *rExpr, types []colType, env *evalEnv) *typedExpr {
-	if e.kind == reColumn && e.kreg == nil && leafTextKey(&types[e.index]) {
-		return p.input(e.index, layoutVarbytes)
+	if e.kind == reColumn && e.kreg == nil {
+		t := &types[e.index]
+		if leafTextKey(t) {
+			return p.input(e.index, layoutVarbytes)
+		}
+		if fixedDecimalColumn(t) {
+			x := p.input(e.index, layoutDecimal)
+			if x != nil && p.batch.columns[x.slot].i64 == nil {
+				p.batch.columns[x.slot].initDecimal(t)
+			}
+			return x
+		}
 	}
 	return p.bind(e, types, env)
 }
@@ -200,6 +210,9 @@ func (l *paxLeaf) acceptsTyped(column int, class layoutClass) bool {
 	if class == layoutBool {
 		return r.boolRegion()
 	}
+	if class == layoutDecimal {
+		return !r.elided && (r.canFoldInteger() || r.width == 16 && !r.isFOR && r.body != nil)
+	}
 	if r.width != layoutClasses[class].bodyWidth {
 		return false
 	}
@@ -243,6 +256,10 @@ func (p *typedExpressions) load(l *paxLeaf, first, rows int) {
 			}
 		}
 		switch c.class {
+		case layoutDecimal:
+			for i := range rows {
+				c.putWords(i, r.decimalWords(first+i))
+			}
 		case layoutBool:
 			if r.bits != nil {
 				for j := 0; j < rows; j += 64 {
@@ -298,6 +315,8 @@ func (c *batchColumn) value(i int) Value {
 		return NullValue()
 	}
 	switch c.class {
+	case layoutDecimal:
+		return c.decimalValue(i)
 	case layoutBool:
 		return BoolValue(c.bit(i) != 0)
 	case layoutVarbytes:
@@ -528,6 +547,14 @@ func (p *leafPredicate) bindComputed(program *typedExpressions, e *rExpr, types 
 
 // Both slots must be present. Key ordering handles NULL placement separately.
 func (a *batchColumn) compare(i int, b *batchColumn, j int) int {
+	if a.class == layoutDecimal {
+		// ORDER BY compares positions in the same fixed-scale column.
+		x, y := a.words(i), b.words(j)
+		if x.hi != y.hi {
+			return cmp.Compare(int64(x.hi), int64(y.hi))
+		}
+		return cmp.Compare(x.lo, y.lo)
+	}
 	if a.class == layoutBool {
 		return cmp.Compare(a.bit(i), b.bit(j))
 	}

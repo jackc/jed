@@ -116,8 +116,12 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 			out := own.spool()
 			m.releaseQuery(input.retained)
 			if out.keepTyped(input) {
-				if cteJoin {
+				// A metered WHERE pass expands the source again. Give it
+				// exactly the payloads charged to this reference's spool.
+				if cteJoin || m.queryMemoryActive() {
 					input.source = input.source.maskedView(p.relMasks[i])
+				}
+				if cteJoin {
 					db.laneTools().typed.joinCTEInputs++
 				}
 				return out, nil

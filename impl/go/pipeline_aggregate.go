@@ -218,7 +218,7 @@ type batchLink struct {
 
 func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []batchLink {
 	source := &scan.batch
-	types := batchSchema(p.child.plan.columnTypes)
+	types := batchSchema(p.child.plan)
 	roots := make([]*typedExpr, len(scan.output))
 	for i, o := range scan.output {
 		roots[i] = o.expr
@@ -246,7 +246,7 @@ func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []ba
 			link.inputs = append(link.inputs, &source.columns[roots[in.column].slot])
 		}
 		if link.stage != nil {
-			types = batchSchema(plan.columnTypes)
+			types = batchSchema(plan)
 			source, roots = &r.batch, r.roots
 		}
 	}

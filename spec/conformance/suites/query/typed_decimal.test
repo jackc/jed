@@ -1,0 +1,72 @@
+# Signed fixed-width decimal columns across owned and borrowed batches.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.cte, query.derived_table, query.table_alias, query.subquery_scalar, query.order_by, query.order_by_keys, query.limit, query.offset, query.aggregates, query.comparison_order, query.is_null, query.set_returning, expr.arithmetic, expr.case, types.i32, types.decimal, types.decimal_signed_scale, cast.explicit
+
+statement ok
+CREATE TABLE amounts (id i32 PRIMARY KEY, x numeric(38,0), y numeric(24,-3), z numeric(4,6))
+
+statement ok
+INSERT INTO amounts VALUES (1,99999999999999999999999999999999999999,18446744073709551616000,0.000001),(2,99999999999999999999999999999999999999,-18446744073709551616000,-0.000001),(3,99999999999999999999999999999999999999,NULL,NULL),(4,99999999999999999999999999999999999999,3000,0.000002),(5,-99999999999999999999999999999999999999,0,0.000000),(6,0,-1000,0),(7,NULL,NULL,NULL),(8,-18446744073709551616,1000,0)
+
+# The fourth addition carries out of 128 bits. Later rows cancel part of the sum.
+query IDDDD nosort
+SELECT count(x),sum(x),avg(x),sum(y),sum(z) FROM amounts
+----
+7
+299999999999999999981553255926290448381
+42857142857142857140221893703755778340
+3000
+0.000002
+
+query IDDDD nosort
+WITH c AS MATERIALIZED (SELECT x,y,z,x AS copy FROM amounts) SELECT count(x),sum(copy),avg(x),sum(y),sum(z) FROM c
+----
+7
+299999999999999999981553255926290448381
+42857142857142857140221893703755778340
+3000
+0.000002
+
+query IDDD nosort
+WITH c AS MATERIALIZED (SELECT id,x,y,z FROM amounts) SELECT id,x,y,z FROM c ORDER BY x NULLS FIRST,id LIMIT 5 OFFSET 1
+----
+5
+-99999999999999999999999999999999999999
+0
+0.000000
+8
+-18446744073709551616
+1000
+0.000000
+6
+0
+-1000
+0.000000
+1
+99999999999999999999999999999999999999
+18446744073709551616000
+0.000001
+2
+99999999999999999999999999999999999999
+-18446744073709551616000
+-0.000001
+
+# Cross block boundaries with different NULL maps and two readers.
+statement ok
+CREATE TABLE prices (id i32 PRIMARY KEY, a numeric(9,2), b numeric(18,2), c numeric(24,2))
+
+statement ok
+INSERT INTO prices SELECT g,g%19-9,g%27-13,CASE WHEN g%7=0 THEN NULL ELSE g%27-13 END FROM generate_series(1,1103) g
+
+query DDD nosort
+WITH d AS MATERIALIZED (SELECT id,a,b,c FROM prices), f AS MATERIALIZED (SELECT id,c,a FROM d WHERE id>57) SELECT (SELECT sum(a) FROM f WHERE c IS NULL),(SELECT sum(c) FROM f WHERE id<990),(SELECT sum(b) FROM d)
+----
+-6.00
+-37.00
+-23.00
+
+query IDD nosort
+SELECT count(c),sum(c),avg(c) FROM (SELECT id,c FROM prices ORDER BY id DESC LIMIT 817 OFFSET 33) d WHERE id>287
+----
+672
+0.00
+0.00000000000000000000
