@@ -100,8 +100,15 @@ func (db *engine) spoolMaterialized(rows []storedRow, mask []bool, m *costMeter)
 
 func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMeter, own *blockingOwner) (*rowSpool, error) {
 	r := p.rels[i]
-	if p.isAgg && len(p.rels) == 1 && (r.cte != nil || r.derived != nil) {
-		input, err := db.readTyped(p, env, m)
+	cteJoin := r.cte != nil && db.typedJoinEligible(p, m) && !p.whereContradiction() && len(env.outer) == 0 && len(env.ctes.outers[*r.cte]) == 0
+	if cteJoin || p.isAgg && len(p.rels) == 1 && (r.cte != nil || r.derived != nil) {
+		var input *typedReader
+		var err error
+		if cteJoin {
+			input, err = db.readTypedInput(p, i, env, m)
+		} else {
+			input, err = db.readTyped(p, env, m)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -109,6 +116,10 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 			out := own.spool()
 			m.releaseQuery(input.retained)
 			if out.keepTyped(input) {
+				if cteJoin {
+					input.source = input.source.joinView(p.relMasks[i])
+					db.laneTools().typed.joinCTEInputs++
+				}
 				return out, nil
 			}
 			db.laneTools().typed.declinedBudget++
@@ -154,10 +165,7 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 	// above from the same bound and mask.
 	mask := p.relMasks[i]
 	var scratch storedRow
-	var leaf leafFold
-	if pushed == nil {
-		leaf = db.typedJoinScan(p, store, mask, m, out)
-	}
+	leaf := db.typedJoinScan(p, store, mask, m, out, pushed != nil)
 	_, _, err = store.rows.foldScanWithLeaf(b, store.leafSrc(), leaf, func(n *pnode, ri int) error {
 		if err := m.Step(); err != nil {
 			return err

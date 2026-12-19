@@ -645,6 +645,16 @@ logical sizes for driver placement, hash entries and result spools.
 Switch to ordinary spill before exceeding the corresponding budget.
 Active query-memory or cost ceilings keep per-row operation.
 
+A resident hash input may also borrow an immutable typed CTE result.
+Charge the full materialized reference before its scan-pushed filter.
+An eligible inline reference executes its planned body once in its
+declaring frame. Each reader keeps private selection bits and treats
+untouched columns as NULL, including for hash-entry and spool sizing.
+Hash only selected positions in producer order. If a budget declines,
+replay that same masked selection through ordinary spool admission
+without repeating the body, CTE scan or predicate. Independently
+correlated inputs retain the ordinary materialization path.
+
 Per-session diagnostics record materialization, path choices, declines
 and replay for implementation tests. They affect neither EXPLAIN nor the
 public API. See the [review and control suite](go-typed-execution.md).

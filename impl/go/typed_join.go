@@ -3,6 +3,7 @@ package jed
 import (
 	"encoding/binary"
 	"math"
+	"slices"
 )
 
 // A resident spool can hold owned blocks until a row would spill. Then
@@ -30,9 +31,57 @@ func (s *rowSpool) admitTyped(size int64) (bool, error) {
 	return true, nil
 }
 
-func (db *engine) typedJoinScan(p *selectPlan, store *tableStore, mask []bool, m *costMeter, out *rowSpool) leafFold {
-	if len(p.rels) != 2 || p.phys.hashJoin == nil || p.phys.joinPkOrdered || db.explainActual != nil ||
-		db.laneTools().relationsOff || m.queryMemoryActive() || !m.canBatchCosts() || len(store.colTypes) > maxTypedSlots {
+func (db *engine) typedJoinEligible(p *selectPlan, m *costMeter) bool {
+	return len(p.rels) == 2 && p.phys.hashJoin != nil && !p.phys.joinPkOrdered && db.explainActual == nil &&
+		!db.laneTools().relationsOff && !m.queryMemoryActive() && m.canBatchCosts()
+}
+
+// Borrow payloads, but give each CTE reference the same NULL slots as
+// topKPruneUntouched. This applies to hash sizing, residuals and spill
+// replay alike. The all-NULL text spans can be shared across blocks.
+func (r *typedRelation) joinView(mask []bool) *typedRelation {
+	if !slices.Contains(mask, false) {
+		return r
+	}
+	view := &typedRelation{types: r.types, n: r.n, blocks: make([]typedBlock, len(r.blocks))}
+	var blank *[typedBatchRows][]byte
+	for k, b := range r.blocks {
+		cols := slices.Clone(b.columns)
+		for j, used := range mask {
+			if used {
+				continue
+			}
+			c := &cols[j]
+			for i := range c.nulls {
+				c.nulls[i] = 0xff
+			}
+			if c.text != nil {
+				if blank == nil {
+					blank = new([typedBatchRows][]byte)
+				}
+				c.text = blank
+			}
+		}
+		view.blocks[k] = typedBlock{rows: b.rows, columns: cols}
+	}
+	return view
+}
+
+func (r *typedReader) selectedAt(pos int) bool {
+	if r.selected == nil {
+		return true
+	}
+	i := pos % typedBatchRows
+	return r.selected[pos/typedBatchRows][i/64]&(uint64(1)<<(63-i%64)) != 0
+}
+
+func (db *engine) typedJoinScan(p *selectPlan, store *tableStore, mask []bool, m *costMeter, out *rowSpool, pushed bool) leafFold {
+	if !db.typedJoinEligible(p, m) || len(store.colTypes) > maxTypedSlots {
+		return nil
+	}
+	// A base scan with a pushed filter still evaluates it in record order.
+	// Collect its survivors in blocks when the other input is a CTE.
+	if pushed && p.rels[0].cte == nil && p.rels[1].cte == nil {
 		return nil
 	}
 	var inputs typedExpressions
@@ -41,11 +90,14 @@ func (db *engine) typedJoinScan(p *selectPlan, store *tableStore, mask []bool, m
 		if !ok {
 			return nil
 		}
-		if j >= len(mask) || mask[j] {
+		if !pushed && (j >= len(mask) || mask[j]) {
 			inputs.input(j, class)
 		}
 	}
 	out.startTyped(&typedReader{}, store.colTypes)
+	if pushed {
+		return nil
+	}
 	return func(n *pnode, first, last int) (int, error) {
 		if out.native == nil || n.packed == nil || !inputs.accepts(n.packed.dirs) {
 			return 0, nil
@@ -121,13 +173,14 @@ func (r *typedRelation) joinKey(dst []byte, pos int, indices []int, types []data
 // bucket has been checked. ON still runs for every candidate, in order.
 func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env *evalEnv, m *costMeter, own *blockingOwner) (*rowSpool, error) {
 	driver, inner := order[0], order[1]
-	left, right := inputs[driver].native.source, inputs[inner].native.source
+	probes, builds := inputs[driver].native, inputs[inner].native
+	left, right := probes.source, builds.source
 	probe, types := joinKeyParts(p.phys.hashJoin, p.rels[driver].offset, false)
 	build, _ := joinKeyParts(p.phys.hashJoin, p.rels[inner].offset, true)
 	// The driver would be placed in a full-width spool, with the
 	// build slots NULL. Decline if that spool would need scratch.
 	budget := int64(db.session.workMem)
-	if inputs[driver].native.retained+int64(left.n)*int64(len(right.types))*memoryValue > budget {
+	if probes.retained+int64(probes.count)*int64(len(right.types))*memoryValue > budget {
 		return nil, nil
 	}
 	for i, t := range types {
@@ -141,6 +194,9 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 	mark := m.mark()
 	table := make(map[uint64][]hashJoinEntry)
 	for i := range right.n {
+		if !builds.selectedAt(i) {
+			continue
+		}
 		if err := m.PollStep(); err != nil {
 			return nil, err
 		}
@@ -177,6 +233,9 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 	var hits []int
 	var key []byte
 	for i := range left.n {
+		if !probes.selectedAt(i) {
+			continue
+		}
 		var present bool
 		var err error
 		key, present, err = left.joinKey(key, i, probe, types, costs.HashProbe, m)

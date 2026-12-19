@@ -315,7 +315,14 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 		db.laneTools().typed.declinedShape++
 		return nil, nil
 	}
-	rel := p.rels[0]
+	return db.readTypedInput(p, 0, env, m)
+}
+
+// Bind before executing the producer or charging a CTE scan. A decline
+// must leave the ordinary materializer free to read this reference once.
+func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *costMeter) (*typedReader, error) {
+	rel := p.rels[ordinal]
+	mask := p.relMasks[ordinal]
 	body, outer := rel.derived, env.outer
 	var buf relationBuffer
 	if rel.cte != nil {
@@ -344,16 +351,32 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 	if types == nil {
 		return nil, nil
 	}
-	if _, pushed := p.pushedFilter(0); pushed != nil {
-		return nil, nil
+	_, pushed := p.pushedFilter(ordinal)
+	var r *typedReader
+	if len(p.rels) == 1 {
+		if pushed != nil {
+			return nil, nil
+		}
+		r = bindTypedReader(p, env, types)
+	} else {
+		// A join input sees just its relation-local filter. Bind the
+		// post-join predicate and outputs later against the combined schema.
+		r = &typedReader{plan: p, env: env}
+		r.nativeInputs = true
+		if pushed != nil {
+			var bound int64
+			r.filter = r.predicate(pushed, types, mask, env, true, &bound)
+			if r.filter == nil {
+				return nil, nil
+			}
+		}
 	}
-	r := bindTypedReader(p, env, types)
 	if r == nil {
 		db.laneTools().typed.declinedExpression++
 		return nil, nil
 	}
 	if buf.native != nil {
-		if err := buf.readCTE(m, p.relMasks[0]); err != nil {
+		if err := buf.readCTE(m, mask); err != nil {
 			return nil, err
 		}
 	} else {
@@ -364,7 +387,7 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 		m.Charge(cost)
 		buf = result
 		if m.queryMemoryActive() {
-			m.releaseQuery(buf.native.measure(nil, nil) - buf.native.measure(p.relMasks[0], nil))
+			m.releaseQuery(buf.native.measure(nil, nil) - buf.native.measure(mask, nil))
 		}
 	}
 	if r.branchBound != 0 {
@@ -372,7 +395,12 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 	}
 	r.source = buf.native
 	r.count = r.source.n
-	r.retained = r.source.measure(p.relMasks[0], nil)
+	if pushed != nil {
+		if err := r.filterBlocks(m, pushed, false); err != nil {
+			return nil, err
+		}
+	}
+	r.retained = r.source.measure(mask, r.selected)
 	db.laneTools().readers++
 	return r, nil
 }
@@ -405,14 +433,22 @@ func bindTypedReader(p *selectPlan, env *evalEnv, types []colType) *typedReader 
 // Preserve the separate WHERE pass. A speculative trap is replayed on
 // just its block to find the first error and the exact accrued cost.
 func (r *typedReader) selectRows(m *costMeter) error {
+	return r.filterBlocks(m, r.plan.postJoinFilter(), true)
+}
+
+// A pushed predicate follows the completed CTE scan, which already
+// stepped every input. Only the separate WHERE pass adds a poll per row.
+func (r *typedReader) filterBlocks(m *costMeter, predicate *rExpr, poll bool) error {
 	r.selected = make([][4]uint64, len(r.source.blocks))
 	for k := range r.source.blocks {
 		b := &r.source.blocks[k]
 		active := &r.selected[k]
 		selectionWords(active, nil, b.rows, false)
-		for range b.rows {
-			if err := m.PollStep(); err != nil {
-				return err
+		if poll {
+			for range b.rows {
+				if err := m.PollStep(); err != nil {
+					return err
+				}
 			}
 		}
 		if r.filter == nil {
@@ -425,7 +461,7 @@ func (r *typedReader) selectRows(m *costMeter) error {
 			r.env.exec.laneTools().typed.replayed++
 			*active = [4]uint64{}
 			for i := range b.rows {
-				keep, err := r.plan.postJoinFilter().evalFilter(b.row(i), r.env, m)
+				keep, err := predicate.evalFilter(b.row(i), r.env, m)
 				if err != nil {
 					return err
 				}

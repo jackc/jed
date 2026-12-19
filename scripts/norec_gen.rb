@@ -3039,7 +3039,7 @@ def gen_hash_join(seed)
   multi = inner.select { |_aid, _bid, ax, bx| ax == bx }
   flat = ->(rows) { rows.flat_map { |aid, bid, _ax, _bx| [aid.to_s, sqlv.call(bid)] } }
 
-  out = header(seed, HASH_JOIN_REQ + %w[expr.nullif], "deterministic in-memory hash join")
+  out = header(seed, HASH_JOIN_REQ + %w[expr.nullif query.cte query.table_alias], "deterministic in-memory hash join")
   stmt(out, "CREATE TABLE a (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "CREATE TABLE b (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "INSERT INTO a VALUES #{av.map { |r| "(#{r[0]}, #{sqlv.call(r[1])}, #{r[2]})" }.join(', ')}")
@@ -3078,6 +3078,19 @@ def gen_hash_join(seed)
   matches = (1..589).sum { |i| i % modulus == 0 ? 0 : (601 - i) / modulus }
   ["b.k", "(b.k+0)"].each do |key|
     q(out, "I", "SELECT count(*) FROM probes a JOIN builds b ON a.k=#{key} AND a.id>b.id", [matches.to_s])
+  end
+
+  # Two ordered subsets of one immutable CTE. A wrapped key gives the
+  # nested-loop control. A rejected self-match must still allow a NULL row.
+  lo = rng.rand(10..30)
+  hi = modulus + modulus / 2
+  counts = (lo..601).map do |i|
+    next 0 if i % modulus == 0
+    (1..hi).count { |j| i != j && i % modulus == j % modulus }
+  end
+  expected = [counts.sum { |n| [1, n].max }, counts.sum].map(&:to_s)
+  ["b.k", "(b.k+0)"].each do |key|
+    q(out, "II", "WITH c AS MATERIALIZED (SELECT id,k+0 AS k,CASE WHEN id<=#{hi} THEN 1 ELSE 0 END AS eligible FROM probes) SELECT count(*),count(b.id) FROM c a LEFT JOIN c b ON a.k=#{key} AND a.id<>b.id AND b.eligible=1 WHERE a.id>=#{lo}", expected)
   end
 
   # A nullable index probe must not manufacture misses by discarding real matches.

@@ -297,3 +297,57 @@ guarded division were within 0.7% of baseline. Primary-key misses
 slower in all six) warrant monitoring. Their causes are unresolved.
 All 160 comparisons matched on row counts and checksums. The harness
 code section grew by 3,200 bytes.
+
+## Resident CTE hash joins
+
+The audit found that a materialized CTE could already produce owned
+blocks, yet a hash join expanded every reference into rows. A resident
+two-input hash join can now borrow those blocks on either side. An
+eligible inline CTE can also write its result into blocks for the join.
+
+Each reader applies its own pushed predicate after the full scan charge.
+Build and probe visit the selected positions in producer order. A reader
+that needs only some columns hides the others with private NULL bits and
+empty text spans, so untouched data contributes no payload to the logical
+row size. This leaves the shared CTE intact for other readers.
+
+The ordinary spool can consume the same masked rows in order when an
+input or the hash table exceeds work_mem. An output spill transfers the
+resident prefix and continues with the first row that did not fit.
+Independent outer bindings, active cost or query-memory limits and
+EXPLAIN ANALYZE retain ordinary CTE reads. The planner, key encoders,
+collision checks and LEFT JOIN match rules are unchanged.
+
+### CTE join measurements
+
+[Paired observations](../../bench/go-row-materialization/results/2026-12-18/cte-join.tsv)
+compare ef3992bfd with this change on Linux amd64, Go 1.28rc1, CGO
+disabled, CPU 0. Medians below cover six alternating pairs (`long`)
+with 10,000 rows per input and 2,500 distinct keys. The base control
+replaces the CTE in `control_cte_join` with table `a` and joins on
+`a.k=b.k`. All four count queries returned 40,000. The filtered LEFT
+self-join orders matching IDs and returns the first 20 rows. Bytes are
+cumulative allocations per query including harness work.
+
+| Query | Before | After | Time change | Bytes before | Bytes after |
+|---|---:|---:|---:|---:|---:|
+| Two base tables | 3.433 ms | 3.449 ms | +0.5% | 3,201,756 | 3,201,756 |
+| Bare CTE and table | 12.968 ms | 3.311 ms | −74.5% | 25,939,957 | 3,014,970 |
+| Computed CTE key and table | 13.063 ms | 3.377 ms | −74.1% | 25,954,104 | 3,029,128 |
+| Two CTEs | 13.538 ms | 3.408 ms | −74.8% | 27,817,395 | 3,045,602 |
+| Filtered CTE self-join | 13.262 ms | 9.157 ms | −30.9% | 33,708,194 | 25,178,018 |
+
+All four CTE queries improved in every pair, including four pairs of
+the 26 [Go controls](benchmarks.md#go-execution-controls) (`ctrl`).
+Six longer pairs of eight controls (`recheck`) put the shared CTE and
+operand product within 0.5% of baseline and decimal SUM 2.0% faster.
+The mixed top-ten projection ran 1.5% slower in all six pairs with
+unchanged allocations. Its cause is unresolved. All 200 comparisons
+matched on checksums and row counts. The harness code section grew
+by 3,040 bytes.
+
+The Go path test compares results, errors, costs and spill behavior at
+input, hash-table and output limits. The hash-join NoREC case checks
+independent selections and NULL extension against a nested loop and a
+generated match count. The 38 subquery suites agreed on query-memory
+peaks across all three cores with the memory account enabled.

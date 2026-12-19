@@ -9006,3 +9006,83 @@ setup_sql = [
   "CREATE TABLE control_mixed (id integer PRIMARY KEY, tag text, v integer)",
   "INSERT INTO control_mixed SELECT g, CASE WHEN g%11=0 THEN NULL ELSE 'tag' || (g%32)::text END, g%53 FROM generate_series(1, 100000) AS g"
 ]
+
+[[bench]]
+name = "control_cte_join"
+description = "Join bare materialized columns to a base table"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,k FROM a) SELECT count(*) FROM c JOIN b ON c.k=b.k"
+warmup = 3
+iterations = 11
+seed = 6041
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_cte_calc_join"
+description = "Join a computed materialized key to a base table"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,k+0 AS k FROM a) SELECT count(*) FROM c JOIN b ON c.k=b.k"
+warmup = 3
+iterations = 11
+seed = 6042
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_cte_pair"
+description = "Join two independently materialized CTEs"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,k FROM a), d AS MATERIALIZED (SELECT id,k FROM b) SELECT count(*) FROM c JOIN d ON c.k=d.k"
+warmup = 3
+iterations = 11
+seed = 6043
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_cte_filtered"
+description = "Filter two readers of one materialized CTE independently in a left self-join"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,k,v FROM a) SELECT l.id,r.id FROM c l LEFT JOIN c r ON l.k=r.k AND l.id<>r.id AND r.v<>0 WHERE l.v>0 ORDER BY l.id,r.id LIMIT 20"
+warmup = 3
+iterations = 11
+seed = 6044
+expect_rows_per_iter = 20
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]

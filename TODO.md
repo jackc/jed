@@ -496,7 +496,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     [Bare projections](spec/design/go-typed-execution.md#bare-projections-into-owned-blocks)
     now gather directly into owned blocks. [Mixed projections](spec/design/go-typed-execution.md#mixed-projections-after-ordering)
     keep typed ordering and evaluate remaining expressions on demand.
-    Next, admit resident CTE inputs to hash joins.
+    [Resident hash joins](spec/design/go-typed-execution.md#resident-cte-hash-joins)
+    consume owned CTE blocks with a separate selection for each reader.
+    Next, measure how often DISTINCT, windows, Boolean layouts, membership
+    and numeric SUM force row conversion before choosing the next extension.
 
 ---
 
