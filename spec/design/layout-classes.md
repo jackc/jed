@@ -557,9 +557,19 @@ integer arithmetic can be evaluated once per execution. Keep the original
 per-reached-row charge. If evaluation traps, leave the expression to
 normal evaluation so a skipped comparison still raises no error.
 
-**Go conditional expressions.** Bind numeric CASE, COALESCE, NULLIF and
-casts to the same scratch slots as arithmetic. A CASE condition has
-three-valued expression semantics. Only TRUE consumes the row. COALESCE
+**Go Boolean slots.** Represent a scalar Boolean column with independent
+truth and NULL bits. Keep the selection separate. A projected predicate
+preserves UNKNOWN as NULL, whereas a filter keeps only TRUE. Use the
+same three-valued evaluation and reached-row charges in packed scans,
+owned results and pipeline links. Copy both bits on a gather or reorder.
+Grouping uses the existing ordinal and tuple indexes, with NULL forming
+a distinct group. See [memory.md §5.4](memory.md) for the shared grouping
+eligibility and hand-over schedule.
+
+**Go conditional expressions.** Bind numeric and Boolean CASE, COALESCE
+and NULLIF, and numeric casts, to the same scratch slots as arithmetic.
+A CASE condition has three-valued expression semantics. Only TRUE
+consumes the row. COALESCE
 removes a row after its first present argument. NULLIF reaches both
 arguments even if its first is NULL. The operator charges once per input
 row and child work accrues only on its active positions. Bound speculative

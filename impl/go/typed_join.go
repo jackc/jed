@@ -153,6 +153,8 @@ func (r *typedRelation) joinKey(dst []byte, pos int, indices []int, types []data
 		}
 		var part []byte
 		switch c.class {
+		case layoutBool:
+			part = encodeBool(c.bit(i) != 0)
 		case layoutVarbytes:
 			part = encodeTerminated(c.text[i])
 		case layoutFloat32:
@@ -184,7 +186,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 		return nil, nil
 	}
 	for i, t := range types {
-		if !t.IsInteger() && !t.IsFloat() && !t.IsText() {
+		if !t.IsInteger() && !t.IsFloat() && !t.IsText() && !t.IsBool() {
 			return nil, nil
 		}
 		if probe[i] < 0 || probe[i] >= len(left.types) || build[i] < 0 || build[i] >= len(right.types) {

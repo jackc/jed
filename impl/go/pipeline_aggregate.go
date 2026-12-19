@@ -221,9 +221,6 @@ func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []ba
 	types := batchSchema(p.child.plan.columnTypes)
 	roots := make([]*typedExpr, len(scan.output))
 	for i, o := range scan.output {
-		if o.expr == nil {
-			return nil
-		}
 		roots[i] = o.expr
 	}
 	chain := make([]batchLink, len(p.stages)+1)

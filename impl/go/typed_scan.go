@@ -17,9 +17,8 @@ type typedScan struct {
 }
 
 type typedOutput struct {
-	expr  *typedExpr
-	test  *leafPredicate
-	truth leafTruth
+	expr *typedExpr
+	test *leafPredicate
 }
 
 func compileTypedScan(plan *selectPlan, store *tableStore, env *evalEnv, offset int64) *typedScan {
@@ -43,7 +42,8 @@ func compileTypedScan(plan *selectPlan, store *tableStore, env *evalEnv, offset 
 		switch e.kind {
 		case reAnd, reOr, reNot, reCompare, reIsNull, reLike:
 			o.test = s.predicate(e, types, mask, env, false, &s.maxCost)
-			if o.test == nil {
+			o.expr = s.add(layoutBool)
+			if o.test == nil || o.expr == nil {
 				return nil
 			}
 		default:
@@ -111,11 +111,11 @@ func (s *typedScan) prepare(first, rows int, reverse bool, passed int64) bool {
 		for j := range s.output {
 			o := &s.output[j]
 			if o.test != nil {
-				o.truth = o.test.eval(&b, &active, count)
+				s.batch.columns[o.expr.slot].storeTruth(o.test.eval(&b, &active, count))
 				if b.failed {
 					return false
 				}
-			} else if o.expr != nil && o.expr.eval(&s.batch, &active) == nil {
+			} else if o.expr.eval(&s.batch, &active) == nil {
 				return false
 			}
 		}
@@ -129,18 +129,7 @@ func (s *typedScan) row(i int, row []Value) []Value {
 		row = make([]Value, len(s.output))
 	}
 	for j := range s.output {
-		o := &s.output[j]
-		if o.expr != nil {
-			row[j] = s.batch.columns[o.expr.slot].value(i)
-		} else {
-			bit := uint64(1) << (63 - i%64)
-			yes, no := o.truth.yes[i/64]&bit, o.truth.no[i/64]&bit
-			if yes|no != 0 {
-				row[j] = BoolValue(yes != 0)
-			} else {
-				row[j] = NullValue()
-			}
-		}
+		row[j] = s.batch.columns[s.output[j].expr.slot].value(i)
 	}
 	return row
 }

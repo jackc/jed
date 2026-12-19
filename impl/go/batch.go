@@ -146,7 +146,7 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 				continue
 			}
 			ct := store.colTypes[ord]
-			if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !(ct.Scalar.classInteger() || leafFloatType(&ct) || leafTextKey(&ct)) {
+			if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !(ct.Scalar.classInteger() || leafFloatType(&ct) || leafTextKey(&ct) || leafBool(&ct)) {
 				return false
 			}
 		}
@@ -2033,7 +2033,7 @@ func (db *engine) laneGroupFinish(spill *laneGroupSpill, specs []aggSpec, own *b
 // Computed keys use the same equality carriers as stored keys (memory.md §5.4).
 func groupLaneResult(t resolvedType) bool {
 	switch t.kind {
-	case rtFloat32, rtFloat64, rtText:
+	case rtBool, rtFloat32, rtFloat64, rtText:
 		return true
 	case rtInt:
 		return t.intTy.classInteger()

@@ -386,7 +386,11 @@ func (g *pipelineGroups) accumulate(r *typedReader, kept int) error {
 }
 
 func (c *batchColumn) groupWords(n int, words *[typedBatchRows]uint64) {
-	if c.class == layoutFloat32 || c.class == layoutFloat64 {
+	if c.class == layoutBool {
+		for i := range n {
+			words[i] = c.bit(i)
+		}
+	} else if c.class == layoutFloat32 || c.class == layoutFloat64 {
 		var buf [typedBatchRows]float64
 		floatOrderWords(c.floats(buf[:n]), words)
 	} else {

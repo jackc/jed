@@ -65,7 +65,7 @@ func (f *leafPlan) multi(accs []*acc) *multiFold {
 func (p *multiFold) eligible(l *paxLeaf) bool {
 	regions := l.regions
 	for i := range p.inputs {
-		if c := p.inputs[i].index; c < len(regions) && !regions[c].canFoldInteger() {
+		if c := p.inputs[i].index; c < len(regions) && !regions[c].canFoldInteger() && !regions[c].boolRegion() {
 			return false
 		}
 	}

@@ -133,6 +133,8 @@ func (dst *batchColumn) transfer(at int, src *batchColumn, i int, own bool) {
 		return
 	}
 	switch dst.class {
+	case layoutBool:
+		dst.putBool(at, src.bit(i) != 0)
 	case layoutInt16:
 		dst.i16[at] = int16(src.integer(i))
 	case layoutInt32:

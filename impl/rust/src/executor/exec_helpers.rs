@@ -83,6 +83,7 @@ pub(crate) fn fold_agg_whole(
 #[inline]
 pub(crate) fn group_lane_key(v: &Value) -> Option<i64> {
     match v {
+        Value::Bool(b) => Some(i64::from(*b)),
         Value::Int(k) | Value::Time(k) | Value::Timestamp(k) | Value::Timestamptz(k) => Some(*k),
         Value::Date(d) => Some(i64::from(*d)),
         Value::Float32(f) => Some(i64::from(crate::value::canon_f32_bits(*f))),

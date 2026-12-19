@@ -5,15 +5,27 @@ import "math/bits"
 // Branches charge their children only on reached positions. The parent
 // still includes the operator itself in its fixed expression cost.
 type typedBranch struct {
-	kind   rExprKind
-	target scalarType
-	take   [4]uint64 // branch-local scratch, reused across windows
-	tests  []*leafPredicate
-	args   []*typedExpr
+	kind      rExprKind
+	target    scalarType
+	take      [4]uint64        // branch-local scratch, reused across windows
+	predicate *leafPredicate   // a predicate used as a value
+	tests     []*leafPredicate // CASE conditions
+	args      []*typedExpr
+}
+
+// Value contexts retain UNKNOWN. Bind every input to a native slot so
+// the same predicate can run with no page present.
+func (p *typedExpressions) nativePredicate(e *rExpr, types []colType, env *evalEnv) *leafPredicate {
+	saved := p.nativeInputs
+	p.nativeInputs = true
+	test := p.predicate(e, types, nil, env, false, &p.branchBound)
+	p.nativeInputs = saved
+	return test
 }
 
 func (p *typedExpressions) bindBranch(e *rExpr, types []colType, env *evalEnv) *typedExpr {
-	if e.caseDecimal || e.castElem != nil || e.kreg != nil || !e.result.IsInteger() && !e.result.IsFloat() {
+	boolResult := e.kind != reCast && e.result.isClass(layoutBool)
+	if e.caseDecimal || e.castElem != nil || e.kreg != nil || !boolResult && !e.result.IsInteger() && !e.result.IsFloat() {
 		return nil
 	}
 	layout, _ := e.result.layout()
@@ -42,6 +54,9 @@ func (p *typedExpressions) bindBranch(e *rExpr, types []colType, env *evalEnv) *
 		// NULLIF compares the second float at the wider width. Only
 		// its first argument must fit the declared result slot.
 		mixedFloat := e.kind == reNullIf && len(d.args) == 1 && e.nullifWidenFloat
+		if e.kind == reCast && p.batch.columns[v.slot].class == layoutBool {
+			return false
+		}
 		if e.kind != reCast && !mixedFloat && !p.compatible(v, layout.class) {
 			return false
 		}
@@ -56,12 +71,7 @@ func (p *typedExpressions) bindBranch(e *rExpr, types []colType, env *evalEnv) *
 		}
 	case reCase:
 		for _, arm := range e.caseArms {
-			// A condition reads native slots even in a packed scan. Only
-			// numeric tests have a fixed bound independent of string length.
-			saved := p.nativeInputs
-			p.nativeInputs = true
-			test := p.predicate(arm.cond, types, nil, env, false, &p.branchBound)
-			p.nativeInputs = saved
+			test := p.nativePredicate(arm.cond, types, env)
 			if test == nil || !add(arm.result) {
 				return nil
 			}
@@ -97,6 +107,16 @@ func (b *typedBatch) reached(x *typedExpr, active *[4]uint64) *batchColumn {
 }
 
 func (d *typedBranch) eval(b *typedBatch, active *[4]uint64, out *batchColumn) *batchColumn {
+	if d.predicate != nil {
+		pb := predicateBatch{native: b, rows: b.rows, perRow: b.perRow}
+		result := d.predicate.eval(&pb, active, selectedCount(active))
+		if pb.failed {
+			return nil
+		}
+		b.extra += pb.charge
+		out.storeTruth(result)
+		return out
+	}
 	clear(out.nulls[:])
 	if d.kind == reCast || d.kind == reNullIf {
 		a := b.reached(d.args[0], active)

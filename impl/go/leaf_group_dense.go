@@ -146,6 +146,13 @@ func (p *groupFold) prepareDense(l *paxLeaf, first, end int, groups []laneGroup,
 	if p.floatKeys != nil {
 		return assignGroupIDs(p, r, first, groups, p.floatKeys[:end-first])
 	}
+	if r.width == 1 {
+		var keys [typedBatchRows]uint64
+		r.boolWords(first, keys[:end-first])
+		return assignGroupOrdinals(p, r.bitmap, first, 1, groups, keys[:end-first], func(_ int, x uint64) (Value, error) {
+			return BoolValue(x != 0), nil
+		})
+	}
 	if r.width == 2 {
 		var keys [256]uint16
 		r.unpack16(first, end, &keys)

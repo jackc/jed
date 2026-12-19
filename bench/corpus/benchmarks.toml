@@ -9086,3 +9086,71 @@ setup_sql = [
   "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
   "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
 ]
+
+[[bench]]
+name = "control_bool_cte"
+description = "Read a nullable Boolean from an owned CTE and sum the matching values"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT v,keep FROM t) SELECT count(*),sum(v) FROM c WHERE keep"
+warmup = 3
+iterations = 17
+seed = 6045
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer, keep boolean)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%7=0 THEN NULL ELSE g%3=0 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_bool_expr"
+description = "Project a nullable comparison into a CTE and consume its truth bits"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT v,v>=0 AS ok FROM t) SELECT sum(v) FROM c WHERE ok"
+warmup = 3
+iterations = 17
+seed = 6046
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer, keep boolean)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%7=0 THEN NULL ELSE g%3=0 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_bool_unused"
+description = "Sum an integer column from an owned CTE with an unused Boolean"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT v,keep FROM t) SELECT sum(v)::bigint FROM c"
+warmup = 3
+iterations = 17
+seed = 6047
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer, keep boolean)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%7=0 THEN NULL ELSE g%3=0 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_bool_chain"
+description = "Group a nullable Boolean projected through two inline stages"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT ok::text,count(*),sum(v) FROM (SELECT keep AND pos AS ok,v FROM (SELECT v,keep,v>=0 AS pos FROM t LIMIT 9876) d LIMIT 9400 OFFSET 17) e GROUP BY ok ORDER BY ok"
+warmup = 3
+iterations = 17
+seed = 6048
+expect_rows_per_iter = 3
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer, keep boolean)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%7=0 THEN NULL ELSE g%3=0 END FROM generate_series(1,10000) g"
+]

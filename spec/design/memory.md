@@ -374,7 +374,7 @@ contract, because it decides what a statement reserves:
   expression. Both qualify with an integer layout class (an integer,
   `date`, `time`, `timestamp` or `timestamptz`,
   [layout-classes.md](layout-classes.md) §3), a float32 or float64 layout
-  with the scalar float carrier, or the scalar text carrier. Each expression
+  with the scalar float carrier, or the scalar text or Boolean carrier. Each expression
   must also be on the safe-to-discard allowlist ([cost.md](cost.md) §6.1).
   The choice is made after the uncorrelated pass (cost.md "Subqueries"), so an uncorrelated subquery key such as
   `GROUP BY (SELECT 1)` is a constant integer key and takes the lane. Every aggregate is one of
@@ -395,6 +395,10 @@ contract, because it decides what a statement reserves:
   including one group for both zeros, one for all NaNs and a separate NULL group.
   Keep the first surviving key value itself through hand-over, including the sign
   of a zero. Host-wrapped floats keep their existing paths.
+- *Boolean key.* A scalar Boolean uses the same fixed-size key schedule.
+  Keep FALSE, TRUE and NULL separate in both single and tuple keys.
+  This lets grouped scans and inline producers retain just the groups.
+  Host-defined equality remains outside this extension.
 - *Text key.* A text value can use the same grouping lane
   because every supported collation uses [byte equality](collation.md)
   for grouping. A non-NULL key adds its UTF-8 byte length to the entry

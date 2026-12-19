@@ -97,7 +97,7 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 				f.mode = leafMulti
 				continue
 			}
-			if leafFloatType(t) {
+			if leafFloatType(t) || leafBool(t) {
 				f.mode = leafMulti
 				continue
 			}

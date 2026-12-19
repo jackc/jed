@@ -22,6 +22,11 @@ func TestLeafTypedComparison(t *testing.T) {
 		a, b        []Value
 	}{
 		{
+			scalarBool, scalarBool,
+			[]Value{BoolValue(true), BoolValue(false), BoolValue(true)},
+			[]Value{BoolValue(true), BoolValue(true), BoolValue(false)},
+		},
+		{
 			scalarInt16, scalarInt64,
 			[]Value{IntValue(math.MinInt16), IntValue(1), IntValue(0)},
 			[]Value{IntValue(math.MinInt64), IntValue(1), IntValue(math.MaxInt64)},
@@ -98,7 +103,7 @@ func TestLeafMultiTypedBatch(t *testing.T) {
 	if !ok {
 		t.Fatal("rejected numeric layouts")
 	}
-	if _, ok := newTypedBlock([]colType{{Scalar: scalarBool}}); ok {
+	if _, ok := newTypedBlock([]colType{{Scalar: scalarDecimal}}); ok {
 		t.Fatal("accepted unsupported layout")
 	}
 	for j, limit := range []int64{math.MaxInt16, math.MaxInt32} {

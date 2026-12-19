@@ -42,7 +42,7 @@ func (part *tuplePart) bind(l *paxLeaf, c int) bool {
 	if part.text {
 		return inlineTextRegion(r, l.dw)
 	}
-	return r.canFoldInteger()
+	return r.canFoldInteger() || r.boolRegion()
 }
 
 func (t *tupleGroups) bind(l *paxLeaf) bool {
@@ -108,6 +108,8 @@ func (part *tuplePart) unpack(r *paxRegion, first, end int) {
 		return
 	case part.floating:
 		r.floatWords(first, end-first, &part.words)
+	case r.width == 1:
+		r.boolWords(first, part.words[:end-first])
 	case r.width == 2:
 		var raw [256]uint16
 		r.unpack16(first, end, &raw)
@@ -161,6 +163,8 @@ func (part *tuplePart) value(l *paxLeaf, c, first, i int, types []colType) (Valu
 		return TextValue(string(tupleText(r, first+i, l.dw))), true
 	case part.floating:
 		return r.floatKey(first + i), true
+	case r.width == 1:
+		return BoolValue(part.words[i] != 0), true
 	default:
 		v, err := forValue(&types[c], r.width, part.words[i])
 		return v, err == nil

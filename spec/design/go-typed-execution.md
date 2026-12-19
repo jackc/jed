@@ -352,13 +352,72 @@ independent selections and NULL extension against a nested loop and a
 generated match count. The 38 subquery suites agreed on query-memory
 peaks across all three cores with the memory account enabled.
 
-## Remaining representation changes
+## Boolean batches
 
 The [follow-up audit](../../bench/go-row-materialization/results/2026-12-18/remaining.md)
-found that a single Boolean column can force an entire CTE into rows.
-The next experiment should carry Boolean values and validity through
-filters, owned projections and grouping. For DISTINCT and windows,
-measure sorting and intermediate spools alongside conversion. For
-numeric SUM, measure exact accumulator allocations. For membership,
-count the elements copied once separately from comparisons on each
-probe. The audit changes no plan eligibility or accounting rules.
+found that a single Boolean column could force a whole CTE into rows,
+even when no reader used that column. A Boolean slot now holds 256
+truth bits alongside its NULL bitmap. Only Boolean slots allocate a
+truth bitmap. A reader's selection stays private.
+
+Packed inputs and computed predicates use the same representation.
+WHERE keeps TRUE positions. A projected expression also preserves NULL.
+For example, a projected AND skips its right operand when the left side
+is FALSE. When the left side is NULL it must evaluate the right side to
+distinguish FALSE from UNKNOWN. Only reached rows incur the charge.
+Bare projections can gather directly into owned blocks. Chained stages
+and ordered readers transfer both truth and validity.
+
+For GROUP BY, use 0 and 1 in the existing group indexes and track NULL
+separately. This works for a single key, a tuple or a supported expression.
+COUNT(flag) needs only validity. A resident hash join uses the ordinary
+Boolean key encoding. The [grouping eligibility rule](memory.md) applies
+to all three cores because it determines memory reservations and spill
+handover. Host-defined Boolean carriers retain their own equality semantics.
+
+The Go tests compare row results, costs, error prefixes and spill
+transitions. The NoREC checks compare three independent CTE filters
+and grouped results against conditional counts, and compare a mixed
+Boolean and integer hash key against a nested loop. All cores agreed
+on query-memory peaks across 39 subquery and 63 aggregate suites,
+including forced spill.
+
+### Boolean measurements
+
+[Paired observations](../../bench/go-row-materialization/results/2026-12-18/boolean.tsv)
+compare 994eb9113 with this change on Linux amd64, Go 1.28rc1, CGO
+disabled, CPU 0. These are medians over six alternating pairs (`long`).
+The first three controls use 100,000 rows. The others start with 10,000.
+Bytes are cumulative allocations per query, including harness work.
+
+| Query | Before | After | Time change | Bytes before | Bytes after |
+|---|---:|---:|---:|---:|---:|
+| Filter on a AND NOT b | 2.868 ms | 0.127 ms | −95.6% | 4,824 | 6,104 |
+| Group by a, b | 20.413 ms | 1.701 ms | −91.7% | 42,752,420 | 106,040 |
+| Point lookup | 1,316 ns | 1,328 ns | +0.9% | 2,104 | 2,104 |
+| Filter on a stored CTE flag | 1.663 ms | 0.214 ms | −87.1% | 5,581,422 | 111,445 |
+| Filter on a projected comparison | 1.272 ms | 0.222 ms | −82.5% | 3,641,941 | 112,125 |
+| Unused flag alongside an integer | 2.218 ms | 0.210 ms | −90.5% | 6,955,279 | 106,533 |
+| Group a flag after two inline stages | 2.702 ms | 0.122 ms | −95.5% | 4,428,829 | 140,054 |
+
+All six scans improved in every pair, including four pairs of the 32
+[Go controls](benchmarks.md#go-execution-controls) (`ctrl`). The filter
+allocated 1,280 extra bytes per query. The point lookup used the ordinary
+path and changed direction between runs. Shared comparisons and mixed
+ordering were within 0.5% of baseline in the longer runs.
+
+Six longer pairs of ten controls (`recheck`) put text extrema and decimal
+SUM within 1% of baseline. CASE aggregate operands ran 1.8% slower and
+the conditional derived table ran 2.5% slower. The base equijoin and two-CTE join
+were 0.6% and 1.2% slower respectively in the medians and lost all six
+pairs. Each column header now holds one more pointer. These measurements
+do not isolate the cause of the slowdowns. The harness code section grew
+by 5,696 bytes. All 242 comparisons matched on checksums and row counts.
+
+## Remaining representation changes
+
+Next, isolate sorting from duplicate detection for resident SELECT
+DISTINCT on direct keys. For windows, measure ordering and intermediate
+spools alongside conversion. For numeric SUM, measure exact accumulator
+allocations. For membership, count the elements copied once separately
+from comparisons on each probe.

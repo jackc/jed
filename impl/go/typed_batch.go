@@ -43,7 +43,8 @@ type batchColumn struct {
 	i64   []int64
 	f32   []float32
 	f64   []float64
-	text  *[typedBatchRows][]byte // owned or borrowed UTF-8, nil span means NULL
+	truth *[typedBatchRows / 64]uint64 // TRUE bits, independent of nulls
+	text  *[typedBatchRows][]byte      // owned or borrowed UTF-8, nil span means NULL
 }
 
 // Forward projections can share span headers. An owned result, a scan
@@ -59,6 +60,8 @@ func (c *batchColumn) resetText(rows int) {
 func (c *batchColumn) init(class layoutClass) bool {
 	c.class = class
 	switch class {
+	case layoutBool:
+		c.truth = new([typedBatchRows / 64]uint64)
 	case layoutVarbytes:
 		c.resetText(0)
 	case layoutInt16:
@@ -85,6 +88,8 @@ func (c *batchColumn) put(i int, v Value) {
 		return
 	}
 	switch c.class {
+	case layoutBool:
+		c.putBool(i, v.boolVal())
 	case layoutVarbytes:
 		c.text[i] = []byte(v.str())
 	case layoutInt16:
@@ -100,9 +105,30 @@ func (c *batchColumn) put(i int, v Value) {
 	}
 }
 
+func (c *batchColumn) putBool(i int, value bool) {
+	mask := uint64(1) << (63 - i%64)
+	if value {
+		c.truth[i/64] |= mask
+	} else {
+		c.truth[i/64] &^= mask
+	}
+}
+
+func (c *batchColumn) bit(i int) uint64 {
+	return c.truth[i/64] >> (63 - i%64) & 1
+}
+
+// Host carriers can share the storage bits without sharing Boolean semantics.
+func leafBool(t *colType) bool {
+	return t.Host == nil && t.Enum == nil && !t.Composite && t.Elem == nil && t.RangeElem == nil && t.Scalar.isClass(layoutBool)
+}
+
 // This is the common boundary for SQL expression inputs. A class may
 // support a raw storage operation without supporting built-in arithmetic.
 func typedLayout(t *colType) (layoutClass, bool) {
+	if leafBool(t) {
+		return layoutBool, true
+	}
 	if leafTextKey(t) {
 		return layoutVarbytes, true
 	}

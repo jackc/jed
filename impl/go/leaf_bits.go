@@ -76,6 +76,24 @@ func parseBits(payload []byte, p, end, n int) (paxRegion, error) {
 	return paxRegion{width: 1, bitmap: bitmap, bits: bits}, nil
 }
 
+func (r *paxRegion) boolRegion() bool {
+	return r.width == 1 && (r.bits != nil || len(r.body) == 1 && r.body[0] <= 1)
+}
+
+// Normalized words for the existing group indexes. NULLs are tracked
+// separately, so FALSE and NULL never share a group.
+func (r *paxRegion) boolWords(first int, dst []uint64) {
+	if r.bits == nil {
+		for i := range dst {
+			dst[i] = uint64(r.body[first+i])
+		}
+		return
+	}
+	for i := range dst {
+		dst[i] = uint64(r.bit(first + i))
+	}
+}
+
 // bit is present value i of a bit region: 1 for true, 0 for false.
 func (r *paxRegion) bit(i int) byte {
 	return r.bits[i>>3] >> (7 - i&7) & 1

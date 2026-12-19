@@ -83,6 +83,24 @@ func (p *typedExpressions) bind(e *rExpr, types []colType, env *evalEnv) *typedE
 			return nil
 		}
 		return p.input(e.index, class)
+	case reConstBool:
+		x := p.add(layoutBool)
+		if x != nil && e.cBool {
+			for i := range p.batch.columns[x.slot].truth {
+				p.batch.columns[x.slot].truth[i] = math.MaxUint64
+			}
+		}
+		return x
+	case reAnd, reOr, reNot, reCompare, reIsNull:
+		test := p.nativePredicate(e, types, env)
+		if test == nil {
+			return nil
+		}
+		x := p.add(layoutBool)
+		if x != nil {
+			x.branch = &typedBranch{kind: e.kind, predicate: test}
+		}
+		return x
 	case reCase, reCoalesce, reNullIf:
 		return p.bindBranch(e, types, env)
 	case reArith, reNeg:
@@ -112,6 +130,8 @@ func (p *typedExpressions) bind(e *rExpr, types []colType, env *evalEnv) *typedE
 		}
 		var class layoutClass
 		switch v.kind {
+		case ValBool:
+			class = layoutBool
 		case ValInt:
 			class = layoutInt64
 		case ValFloat32:
@@ -161,6 +181,9 @@ func (p *typedExpressions) arithmetic(x *typedExpr, e *rExpr, types []colType, e
 
 func (p *typedExpressions) compatible(x *typedExpr, result layoutClass) bool {
 	class := p.batch.columns[x.slot].class
+	if class == layoutBool || result == layoutBool {
+		return class == result
+	}
 	if result == layoutFloat32 {
 		return class == layoutFloat32
 	}
@@ -173,6 +196,9 @@ func (l *paxLeaf) acceptsTyped(column int, class layoutClass) bool {
 	r := &l.regions[column]
 	if class == layoutVarbytes {
 		return inlineTextRegion(r, l.dw)
+	}
+	if class == layoutBool {
+		return r.boolRegion()
 	}
 	if r.width != layoutClasses[class].bodyWidth {
 		return false
@@ -217,6 +243,16 @@ func (p *typedExpressions) load(l *paxLeaf, first, rows int) {
 			}
 		}
 		switch c.class {
+		case layoutBool:
+			if r.bits != nil {
+				for j := 0; j < rows; j += 64 {
+					c.truth[j/64] = leafBitmapWord(r.bits, first+j)
+				}
+			} else {
+				for i := range rows {
+					c.putBool(i, r.body[first+i] != 0)
+				}
+			}
 		case layoutInt16:
 			for i := range rows {
 				c.i16[i] = int16(l.fixedU64(r, first+i)) ^ math.MinInt16
@@ -262,6 +298,8 @@ func (c *batchColumn) value(i int) Value {
 		return NullValue()
 	}
 	switch c.class {
+	case layoutBool:
+		return BoolValue(c.bit(i) != 0)
 	case layoutVarbytes:
 		return TextValue(string(c.text[i]))
 	case layoutFloat32:
@@ -387,6 +425,21 @@ func (x *typedComparison) eval(b *predicateBatch, active *[4]uint64, negated boo
 			continue
 		}
 		present := word &^ (missing | binary.BigEndian.Uint64(rhs.nulls[8*j:]))
+		if a.class == layoutBool {
+			l, r := a.truth[j], rhs.truth[j]
+			var yes uint64
+			if typedMatch(x.op, 0) {
+				yes |= ^(l ^ r)
+			}
+			if typedMatch(x.op, -1) {
+				yes |= r &^ l
+			}
+			if typedMatch(x.op, 1) {
+				yes |= l &^ r
+			}
+			result.yes[j], result.no[j] = present&yes, present&^yes
+			continue
+		}
 		for live := present; live != 0; live &= live - 1 {
 			i := 64*j + 63 - bits.TrailingZeros64(live)
 			// Keep the same ordering as batchColumn.compare. Go does not
@@ -457,7 +510,8 @@ func (p *leafPredicate) bindComputed(program *typedExpressions, e *rExpr, types 
 			return false
 		}
 		cols := program.batch.columns
-		if layoutClasses[cols[x.left.slot].class].integer != layoutClasses[cols[x.right.slot].class].integer {
+		left, right := cols[x.left.slot].class, cols[x.right.slot].class
+		if (left == layoutBool) != (right == layoutBool) || layoutClasses[left].integer != layoutClasses[right].integer {
 			return false
 		}
 		p.charge = operatorCost(e.op.catalogName()) + x.right.cost
@@ -474,6 +528,9 @@ func (p *leafPredicate) bindComputed(program *typedExpressions, e *rExpr, types 
 
 // Both slots must be present. Key ordering handles NULL placement separately.
 func (a *batchColumn) compare(i int, b *batchColumn, j int) int {
+	if a.class == layoutBool {
+		return cmp.Compare(a.bit(i), b.bit(j))
+	}
 	if a.class == layoutVarbytes {
 		return bytes.Compare(a.text[i], b.text[j])
 	}

@@ -34023,7 +34023,8 @@ export class Engine {
     // key read as a number is re-wrapped as a value of the type.
     const keyType = grouped ? store.columnTypes()[keyCol] : undefined;
     const readKeyValue =
-      keyType?.kind === "scalar" && (isFloat(keyType.scalar) || isText(keyType.scalar));
+      keyType?.kind === "scalar" &&
+      (isBool(keyType.scalar) || isFloat(keyType.scalar) || isText(keyType.scalar));
     const keyHost = keyType !== undefined && keyType.kind === "scalar" ? keyType.host : undefined;
     const keyValue = (x: bigint): Value =>
       keyHost === undefined ? intValue(x) : intEntryValue(keyHost, x);
@@ -59618,6 +59619,7 @@ export function resolveRangeCtor(
 // Computed keys use the same equality carriers as stored keys (memory.md §5.4).
 function groupLaneResult(t: ResolvedType): boolean {
   switch (t.kind) {
+    case "bool":
     case "float":
     case "text":
       return true;
@@ -60918,6 +60920,7 @@ function hostLiteralSlots(
 // One key type per grouping lane. Map uses SameValueZero for numbers,
 // so both zeros share a bucket, as do all NaNs. Keep the first Value for output.
 export function laneGroupKey(v: Value): bigint | number | string | null {
+  if (v.kind === "bool") return v.value ? 1 : 0;
   if (v.kind === "text") return v.text;
   if (v.kind === "f32" || v.kind === "f64") return v.value;
   switch (v.kind) {

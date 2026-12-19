@@ -99,6 +99,8 @@ func (g *projectionLanes) appendPacked(l *paxLeaf, i int) {
 		} else if !l.isNull(c, i) {
 			word := l.fixedU64(r, i)
 			switch out.class {
+			case layoutBool:
+				out.putBool(at, word != 0)
 			case layoutInt16:
 				out.i16[at] = int16(word) ^ math.MinInt16
 			case layoutInt32:

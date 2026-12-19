@@ -11,7 +11,7 @@ import (
 const maxLeafGroups = 16
 
 func leafGroupKey(t *colType) bool {
-	return leafIntegerType(t) && t.Scalar.usesClassEquality() || leafFloatType(t) || leafTextKey(t)
+	return leafIntegerType(t) && t.Scalar.usesClassEquality() || leafFloatType(t) || leafTextKey(t) || leafBool(t)
 }
 
 // Every key in a scan has the same type. Float equality collapses both
@@ -24,7 +24,7 @@ func laneGroupKey(v Value) int64 {
 }
 
 func packedGroupWord(v Value, width int) uint64 {
-	if v.isFloat() {
+	if v.kind == ValBool || v.isFloat() {
 		return uint64(laneGroupKey(v))
 	}
 	return integerWord(v.num, width)
@@ -82,14 +82,14 @@ func (p *groupFold) eligible(l *paxLeaf) bool {
 		if !p.text.bind(&regions[p.key], l.dw) {
 			return false
 		}
-	} else if !regions[p.key].canFoldInteger() {
+	} else if !regions[p.key].canFoldInteger() && !regions[p.key].boolRegion() {
 		return false
 	}
 	if !p.bindFilter(l) || p.operands != nil && !p.operands.bind(l) {
 		return false
 	}
 	for i := range p.specs {
-		if op := p.specs[i].operand; op != nil && op.index < len(regions) && !regions[op.index].canFoldInteger() && !leafTextKey(&p.types[op.index]) {
+		if op := p.specs[i].operand; op != nil && op.index < len(regions) && !regions[op.index].canFoldInteger() && !regions[op.index].boolRegion() && !leafTextKey(&p.types[op.index]) {
 			return false
 		}
 	}
@@ -167,7 +167,7 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 	}
 	// Decimal state grows with each prefix. Use ordinals to update the
 	// actual accumulator for every selected row.
-	if p.decimalSums != 0 || p.extrema != nil || p.dense != nil || len(groups) > maxLeafGroups {
+	if r.width == 1 || p.decimalSums != 0 || p.extrema != nil || p.dense != nil || len(groups) > maxLeafGroups {
 		return p.prepareDense(l, first, end, groups, survivors)
 	}
 

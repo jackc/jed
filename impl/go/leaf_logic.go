@@ -67,6 +67,7 @@ type leafPredicate struct {
 	keyFirst, keyEnd int // interval on an elided leading key, rebound per leaf
 	bytes            *leafBytes
 	computed         *typedComparison
+	boolean          *typedExpr
 	charge           int64
 }
 
@@ -75,6 +76,12 @@ type leafPredicate struct {
 func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []bool, env *evalEnv, filter bool, bound *int64) *leafPredicate {
 	p := &leafPredicate{kind: e.kind}
 	switch e.kind {
+	case reColumn, reConstBool, reParam, reCase, reCoalesce, reNullIf:
+		p.boolean = program.bind(e, types, env)
+		if p.boolean == nil || program.batch.columns[p.boolean.slot].class != layoutBool {
+			return nil
+		}
+		p.charge = p.boolean.cost
 	case reAnd, reOr:
 		if e.kind == reAnd {
 			p.filterAnd = filter
@@ -128,6 +135,12 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 		}
 		p.column, p.negated, p.charge = a.col, a.negated, costs.OperatorEval
 		t := &types[a.col]
+		if a.kind == atomNullTest && leafBool(t) {
+			if !p.bindComputed(program, e, types, env) {
+				return nil
+			}
+			break
+		}
 		if !program.nativeInputs && a.kind == atomNullTest && (leafIntegerType(t) || leafFloatType(t)) {
 			p.floating = leafFloatType(t)
 			break
@@ -164,7 +177,7 @@ func (p *leafPredicate) coversBytes(c int) bool {
 }
 
 func (p *leafPredicate) bind(l *paxLeaf) bool {
-	if p.computed != nil {
+	if p.computed != nil || p.boolean != nil {
 		return true // inputs validated together by typedExpressions.accepts
 	}
 	if p.left != nil {
@@ -204,6 +217,15 @@ func (p *leafPredicate) bind(l *paxLeaf) bool {
 // pay for the node, even if the SIMD comparison covers a full vector.
 type leafTruth struct {
 	yes, no [4]uint64
+}
+
+// Store three-valued results in the same slots as packed columns.
+// An inactive position has neither bit set and is safe to ignore.
+func (c *batchColumn) storeTruth(t leafTruth) {
+	*c.truth = t.yes
+	for j := range t.yes {
+		binary.BigEndian.PutUint64(c.nulls[8*j:], ^(t.yes[j] | t.no[j]))
+	}
 }
 
 type predicateBatch struct {
@@ -282,6 +304,19 @@ func (p *leafPredicate) eval(b *predicateBatch, active *[4]uint64, count int) le
 				b.perRow[64*j+63-bits.TrailingZeros64(word)] += p.charge
 			}
 		}
+	}
+	if p.boolean != nil {
+		var result leafTruth
+		c := p.boolean.eval(b.native, active)
+		if c == nil {
+			b.failed = true
+			return result
+		}
+		for j, w := range active {
+			present := w &^ binary.BigEndian.Uint64(c.nulls[8*j:])
+			result.yes[j], result.no[j] = present&c.truth[j], present&^c.truth[j]
+		}
+		return result
 	}
 	if p.computed != nil {
 		return p.computed.eval(b, active, p.negated)

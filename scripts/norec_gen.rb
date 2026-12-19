@@ -3039,7 +3039,7 @@ def gen_hash_join(seed)
   multi = inner.select { |_aid, _bid, ax, bx| ax == bx }
   flat = ->(rows) { rows.flat_map { |aid, bid, _ax, _bx| [aid.to_s, sqlv.call(bid)] } }
 
-  out = header(seed, HASH_JOIN_REQ + %w[expr.nullif query.cte query.table_alias], "deterministic in-memory hash join")
+  out = header(seed, HASH_JOIN_REQ + %w[expr.nullif query.cte query.table_alias query.column_alias types.boolean_storable], "deterministic in-memory hash join")
   stmt(out, "CREATE TABLE a (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "CREATE TABLE b (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "INSERT INTO a VALUES #{av.map { |r| "(#{r[0]}, #{sqlv.call(r[1])}, #{r[2]})" }.join(', ')}")
@@ -3056,6 +3056,10 @@ def gen_hash_join(seed)
   out << "# multiple equality keys versus one wrapped key"
   q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k AND a.x = b.x ORDER BY a.id, b.id", flat.call(multi))
   q(out, "II", "SELECT a.id, b.id FROM a JOIN b ON a.k + 0 = b.k AND a.x = b.x ORDER BY a.id, b.id", flat.call(multi))
+
+  flags = inner.select { |_aid, _bid, ax, bx| (ax == 1) == (bx == 1) }
+  q(out, "II", "SELECT a.id,b.id FROM a JOIN b ON a.k+0=b.k AND (a.x=1)=(b.x=1) ORDER BY a.id,b.id", flat.call(flags))
+  q(out, "II", "WITH c AS MATERIALIZED (SELECT id,k,x=1 AS flag FROM a), d AS MATERIALIZED (SELECT id,k,x=1 AS flag FROM b) SELECT c.id,d.id FROM c JOIN d ON c.k=d.k AND c.flag=d.flag ORDER BY c.id,d.id", flat.call(flags))
 
   # Multi-leaf PK, repeated probes and misses. The reference counts matches
   # directly from the driver's keys without performing a join.
@@ -7298,8 +7302,9 @@ end
 # owned buffers. Each reference of the shared result sees a different subset.
 def gen_leaf_relation(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.subquery_scalar query.subquery_in
-             query.aggregates query.aggregate_filter expr.case null.three_valued cast.explicit types.i64]
-  out, rows, str = seed_leaf_projections(seed, "numeric results across operator boundaries", extra)
+             query.aggregates query.aggregate_filter expr.case null.three_valued cast.explicit types.i64
+             query.group_by query.order_by types.boolean_storable]
+  out, rows, str = seed_leaf_projections(seed, "numeric and Boolean results across operator boundaries", extra)
   products = rows.filter_map { |_, k, _, v| k.remainder(47) * v if k && v }
   positive = products.select(&:positive?)
   expected = [positive.length, positive.sum, *positive.minmax].map(&str)
@@ -7319,6 +7324,13 @@ def gen_leaf_relation(seed)
   counts = [pairs.count { |k, v| k < v }, pairs.count { |k, v| v <= k }].map(&str)
   q(out, "II", "SELECT count(CASE WHEN k<v THEN 1 END),count(CASE WHEN v<=k THEN 1 END) FROM t", counts)
   q(out, "II", "WITH c AS MATERIALIZED (SELECT k::i64 AS n,v FROM t) SELECT (SELECT count(*) FROM c WHERE n<v),(SELECT count(*) FROM c WHERE v<=n)", counts)
+  # Materialize a nullable truth value, then read each partition. A conditional
+  # count independently checks the partitions, including UNKNOWN.
+  unknown = rows.length - pairs.length
+  q(out, "III", "SELECT count(CASE WHEN k<v THEN 1 END),count(CASE WHEN NOT (k<v) THEN 1 END),count(CASE WHEN k IS NULL OR v IS NULL THEN 1 END) FROM t", counts + [unknown.to_s])
+  body_flags = "SELECT k<v AS flag FROM t"
+  q(out, "III", "WITH c AS MATERIALIZED (#{body_flags}) SELECT (SELECT count(*) FROM c WHERE flag),(SELECT count(*) FROM c WHERE NOT flag),(SELECT count(*) FROM c WHERE flag IS NULL)", counts + [unknown.to_s])
+  q(out, "BI", "SELECT flag,count(*) FROM (#{body_flags}) d GROUP BY flag ORDER BY flag", ["false", counts[1], "true", counts[0], "NULL", unknown.to_s])
   # A filtered bare producer reorders columns and repeats a nullable text
   # slot. Check the compacted output against conditional aggregates.
   selected = rows.select { |_, k, _, v| k.nil? || (v && v >= 0) }

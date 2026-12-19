@@ -1,0 +1,103 @@
+# FALSE, TRUE and NULL stay separate through projections, filters and grouped inputs.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.is_null, query.column_alias, query.order_by, query.order_by_keys, query.limit, query.offset, query.derived_table, query.cte, query.table_alias, query.aggregates, query.group_by, query.group_by_expr, expr.arithmetic, types.i32, types.i64, types.boolean_storable, null.three_valued
+
+statement ok
+CREATE TABLE flags (id i32 PRIMARY KEY, a boolean, b boolean)
+
+statement ok
+INSERT INTO flags VALUES (1,true,false),(2,true,NULL),(3,false,true),(4,false,NULL),(5,NULL,true),(6,NULL,false),(7,NULL,NULL),(8,true,false)
+
+query BIII nosort
+SELECT a,count(*),count(b),sum(id) FROM flags GROUP BY a ORDER BY a
+----
+false
+2
+1
+7
+true
+3
+2
+11
+NULL
+3
+2
+18
+
+query BBI nosort
+SELECT a,b,count(*) FROM flags GROUP BY a,b ORDER BY a,b
+----
+false
+true
+1
+false
+NULL
+1
+true
+false
+2
+true
+NULL
+1
+NULL
+false
+1
+NULL
+true
+1
+NULL
+NULL
+1
+
+query BI nosort
+SELECT NOT a,count(*) FROM flags GROUP BY NOT a ORDER BY NOT a
+----
+false
+3
+true
+2
+NULL
+3
+
+query IBBB nosort
+WITH c AS MATERIALIZED (SELECT id,a,b,a AND NOT b AS ok FROM flags) SELECT id,ok,a OR b,a=b FROM c WHERE ok OR b IS NULL ORDER BY ok,id
+----
+4
+false
+NULL
+NULL
+1
+true
+true
+false
+8
+true
+true
+false
+2
+NULL
+true
+NULL
+7
+NULL
+NULL
+NULL
+
+query BII nosort
+SELECT ok,count(*),sum(id) FROM (SELECT id,a AND NOT b AS ok FROM flags ORDER BY id DESC LIMIT 6 OFFSET 1) d GROUP BY ok ORDER BY ok
+----
+false
+3
+12
+NULL
+3
+15
+
+query BII nosort
+WITH c AS NOT MATERIALIZED (SELECT id,a,b FROM flags) SELECT ok,count(*),sum(id) FROM (SELECT id,a OR b AS ok FROM c WHERE a OR b IS NULL) d GROUP BY ok ORDER BY ok
+----
+true
+3
+11
+NULL
+2
+11

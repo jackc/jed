@@ -53,6 +53,7 @@ func TestLeafTypedCTEJoin(t *testing.T) {
 		{one + "SELECT count(*),sum(c.v+b.v) FROM c JOIN b ON c.k=b.k WHERE c.v>0 AND b.v<3", 1, "cost "},
 		{one + "SELECT b.id,c.id FROM b JOIN c ON b.k=c.k AND b.id<>c.id ORDER BY b.id,c.id LIMIT 31", 1, "cost "},
 		{pair + "SELECT count(*),max(c.tag),sum(d.v) FROM c LEFT JOIN d ON c.k=d.k AND c.v<>d.v AND d.v<>0 WHERE c.v>=0", 2, "cost "},
+		{"WITH c AS MATERIALIZED (SELECT id,k,k>90 AS flag FROM a) SELECT count(*) FROM c l JOIN c r ON l.k=r.k AND l.flag=r.flag", 2, "cost "},
 		{pair + "SELECT count(*),min(d.tag) FROM c JOIN d ON c.k=d.k AND c.tag=d.tag", 2, "cost "},
 		{one + "SELECT count(*),min(l.tag),sum(r.id) FROM c l JOIN c r ON l.k=r.k WHERE l.v<0 AND r.v>0", 2, "cost "},
 		{one + "SELECT count(*),count(d.id) FROM c LEFT JOIN c d ON c.k=d.k AND d.v=999", 2, "cost "},

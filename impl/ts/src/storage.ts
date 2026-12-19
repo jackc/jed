@@ -55,7 +55,7 @@ import {
   stringPayload,
 } from "./format.ts";
 import { classInteger } from "./layout.ts";
-import { isFloat, isText } from "./types.ts";
+import { isBool, isFloat, isText } from "./types.ts";
 
 // The reusable span scratch for laneScanUnits (single-threaded).
 const LANE_SPAN: Span = { buf: new Uint8Array(0), start: 0, end: 0 };
@@ -740,7 +740,7 @@ export class TableStore {
       ct !== undefined &&
       ct.kind === "scalar" &&
       (classInteger(ct.scalar) ||
-        (ct.host === undefined && (isFloat(ct.scalar) || isText(ct.scalar))))
+        (ct.host === undefined && (isBool(ct.scalar) || isFloat(ct.scalar) || isText(ct.scalar))))
     );
   }
 
