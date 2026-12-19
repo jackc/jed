@@ -52,6 +52,8 @@ func TestLeafTypedRelation(t *testing.T) {
 func TestLeafTypedRelationPull(t *testing.T) {
 	s := relationSession(t, "typed_pull.jed")
 	for _, sql := range []string{
+		"WITH c AS MATERIALIZED (SELECT p,q FROM r) SELECT DISTINCT p,q FROM c ORDER BY p,q LIMIT 513 OFFSET 59",
+		"SELECT DISTINCT p,q FROM r LIMIT 513 OFFSET 59",
 		"SELECT v*2, id FROM (SELECT id,p*q AS v FROM r) d WHERE v IS NULL OR v<>0 LIMIT 513 OFFSET 59",
 		"SELECT 1/(id-533) FROM (SELECT id,p*q AS v FROM r) d WHERE v IS NULL OR v<>0",
 		"SELECT v,1/(id-513) FROM (SELECT id,p*q AS v FROM r) d LIMIT 512",

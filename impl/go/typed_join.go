@@ -19,7 +19,7 @@ func (s *rowSpool) admitTyped(size int64) (bool, error) {
 	if r == nil {
 		return false, nil
 	}
-	if size > int64(s.budget-s.bytes) {
+	if s.spill != nil && s.budget > 0 && size > int64(s.budget-s.bytes) {
 		s.native = nil
 		s.bytes, s.count = 0, 0
 		return false, r.each(s.push)
@@ -39,7 +39,7 @@ func (db *engine) typedJoinEligible(p *selectPlan, m *costMeter) bool {
 // Borrow payloads, but give each CTE reference the same NULL slots as
 // topKPruneUntouched. This applies to hash sizing, residuals and spill
 // replay alike. The all-NULL text spans can be shared across blocks.
-func (r *typedRelation) joinView(mask []bool) *typedRelation {
+func (r *typedRelation) maskedView(mask []bool) *typedRelation {
 	if !slices.Contains(mask, false) {
 		return r
 	}
@@ -75,13 +75,17 @@ func (r *typedReader) selectedAt(pos int) bool {
 	return r.selected[pos/typedBatchRows][i/64]&(uint64(1)<<(63-i%64)) != 0
 }
 
-func (db *engine) typedJoinScan(p *selectPlan, store *tableStore, mask []bool, m *costMeter, out *rowSpool, pushed bool) leafFold {
-	if !db.typedJoinEligible(p, m) || len(store.colTypes) > maxTypedSlots {
+func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []bool, env *evalEnv, m *costMeter, out *rowSpool, pushed bool) leafFold {
+	if len(store.colTypes) > maxTypedSlots {
+		return nil
+	}
+	distinct := directDistinct(p) && db.explainActual == nil && !db.laneTools().relationsOff && !m.queryMemoryActive() && m.canBatchCosts()
+	if !distinct && !db.typedJoinEligible(p, m) {
 		return nil
 	}
 	// A base scan with a pushed filter still evaluates it in record order.
-	// Collect its survivors in blocks when the other input is a CTE.
-	if pushed && p.rels[0].cte == nil && p.rels[1].cte == nil {
+	// Collect its survivors in blocks for DISTINCT or a join with a CTE.
+	if pushed && !distinct && p.rels[0].cte == nil && p.rels[1].cte == nil {
 		return nil
 	}
 	var inputs typedExpressions
@@ -94,7 +98,14 @@ func (db *engine) typedJoinScan(p *selectPlan, store *tableStore, mask []bool, m
 			inputs.input(j, class)
 		}
 	}
-	out.startTyped(&typedReader{}, store.colTypes)
+	reader := &typedReader{}
+	if distinct {
+		reader = bindTypedReader(p, env, store.colTypes)
+		if reader == nil {
+			return nil
+		}
+	}
+	out.startTyped(reader, store.colTypes)
 	if pushed {
 		return nil
 	}

@@ -1,0 +1,52 @@
+# Direct DISTINCT keys across materialized and derived relations.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.distinct, query.order_by, query.order_by_keys, query.limit, query.offset, query.cte, query.derived_table, query.table_alias, query.aggregates, query.where_eq, query.logical_connectives, query.is_null, types.i32, types.i64, types.text, types.boolean_storable, null.three_valued
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, tag text, k i32, flag boolean)
+
+statement ok
+INSERT INTO t VALUES (1,'b',3,true),(2,'a',3,NULL),(3,'b',3,true),(4,'a',3,NULL),(5,'b',NULL,false),(6,NULL,NULL,true),(7,'b',2,NULL),(8,NULL,NULL,true),(9,'b',2,NULL)
+
+query TIB nosort
+WITH c AS MATERIALIZED (SELECT id,tag,k,flag FROM t) SELECT DISTINCT tag,k,flag FROM c ORDER BY tag NULLS FIRST,k DESC NULLS LAST,flag LIMIT 3 OFFSET 1
+----
+a
+3
+NULL
+b
+3
+true
+b
+2
+NULL
+
+query III nosort
+WITH c AS MATERIALIZED (SELECT id,tag,k,flag FROM t) SELECT count(*),count(k),count(tag) FROM (SELECT DISTINCT tag,k FROM c) d
+----
+5
+3
+4
+
+query II nosort
+SELECT DISTINCT k,k FROM (SELECT k,flag FROM t LIMIT 9) d WHERE flag OR flag IS NULL ORDER BY k
+----
+2
+2
+3
+3
+NULL
+NULL
+
+query TB rowsort
+SELECT DISTINCT tag,flag FROM t
+----
+NULL
+true
+a
+NULL
+b
+NULL
+b
+false
+b
+true

@@ -101,7 +101,7 @@ func (db *engine) spoolMaterialized(rows []storedRow, mask []bool, m *costMeter)
 func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMeter, own *blockingOwner) (*rowSpool, error) {
 	r := p.rels[i]
 	cteJoin := r.cte != nil && db.typedJoinEligible(p, m) && !p.whereContradiction() && len(env.outer) == 0 && len(env.ctes.outers[*r.cte]) == 0
-	if cteJoin || p.isAgg && len(p.rels) == 1 && (r.cte != nil || r.derived != nil) {
+	if cteJoin || (p.isAgg || p.distinct) && len(p.rels) == 1 && (r.cte != nil || r.derived != nil) {
 		var input *typedReader
 		var err error
 		if cteJoin {
@@ -117,7 +117,7 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 			m.releaseQuery(input.retained)
 			if out.keepTyped(input) {
 				if cteJoin {
-					input.source = input.source.joinView(p.relMasks[i])
+					input.source = input.source.maskedView(p.relMasks[i])
 					db.laneTools().typed.joinCTEInputs++
 				}
 				return out, nil
@@ -143,8 +143,20 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 		}
 		return own.adopt(spool), nil
 	}
-	out := own.spool()
+	return db.scanBlockingBase(p, i, env, m, own.spool(), false)
+}
+
+// An eager memory scan may borrow this collector only if it can keep
+// typed blocks. Decline before opening the bound or charging the scan.
+func (db *engine) scanBlockingBase(p *selectPlan, i int, env *evalEnv, m *costMeter, out *rowSpool, requireTyped bool) (*rowSpool, error) {
+	r := p.rels[i]
 	store := db.lkpStoreScoped(r.db, r.tableName)
+	mask := p.relMasks[i]
+	_, pushed := p.pushedFilter(i)
+	leaf := db.typedBlockingScan(p, store, mask, env, m, out, pushed != nil)
+	if requireTyped && out.native == nil {
+		return nil, nil
+	}
 	b := unboundedBound()
 	empty := false
 	if sb := p.phys.relBounds[i]; sb != nil && sb.pk != nil {
@@ -158,14 +170,11 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 		return nil, err
 	}
 	m.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(store.pointFetches(b)))
-	_, pushed := p.pushedFilter(i)
 	// Walk the bound reading only the touched columns, each resolved straight from its leaf (the
 	// columnar lanes' walk, packed-leaf.md §11 Track A5): an untouched column is not a SQL input to
 	// this plan, so it is never reconstructed and enters the spool as NULL. The scan block was charged
 	// above from the same bound and mask.
-	mask := p.relMasks[i]
 	var scratch storedRow
-	leaf := db.typedJoinScan(p, store, mask, m, out, pushed != nil)
 	_, _, err = store.rows.foldScanWithLeaf(b, store.leafSrc(), leaf, func(n *pnode, ri int) error {
 		if err := m.Step(); err != nil {
 			return err
@@ -465,6 +474,16 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 				return emitter{}, err
 			}
 		}
+	}
+	if rows.native != nil && directDistinct(p) {
+		r := rows.native
+		if r.distinctFits(int64(rows.budget)) {
+			return r.distinct(m, true)
+		}
+		// The ordinary sorter or output spool may spill. Restore the
+		// untouched NULL slots before it sizes or serializes these rows.
+		db.laneTools().typed.declinedBudget++
+		r.source = r.source.maskedView(p.relMasks[0])
 	}
 	if len(p.order) > 0 {
 		if rows, err = db.blockingOrder(p, rows, env, m, own); err != nil {

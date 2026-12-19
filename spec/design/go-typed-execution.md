@@ -414,10 +414,88 @@ pairs. Each column header now holds one more pointer. These measurements
 do not isolate the cause of the slowdowns. The harness code section grew
 by 5,696 bytes. All 242 comparisons matched on checksums and row counts.
 
+## Resident SELECT DISTINCT
+
+For a single typed input with direct, uncollated output columns, retain
+source positions through filtering and optional ordering. Apply the full
+stable order before checking duplicates. Feed the projected key, including
+repeated columns, to the existing NULL-safe set. Keep the first position
+of each key and apply OFFSET and LIMIT only after the final key check.
+This preserves [DISTINCT semantics](grammar.md#11-distinct) and the
+separate [sort, hash and production charges](cost.md).
+
+On the bounded path, admit the masked input, decorated sort rows and
+projected output under the [ordinary size schedule](memory.md). If the
+sort or output cannot be proven resident, use the existing blocking
+operators before charging any keys. The membership set can spill
+independently. Preserve the streaming scans, DISTINCT ON, aggregate
+DISTINCT, active resource ceilings and EXPLAIN ANALYZE paths.
+
+The reader can borrow a CTE or a derived table and can collect typed
+blocks from a base scan. Each set probe reuses a scratch row containing
+only the key columns. The set owns its canonical encoding. An unordered
+scan appends survivor positions in scan order. An ordered scan compacts
+the order vector in place. Both use the existing indirect projection to
+emit the window or populate another owned relation.
+
+### DISTINCT measurements
+
+[Paired observations](../../bench/go-row-materialization/results/2026-12-18/distinct.tsv)
+compare 4c61f45b2 with this change on Linux amd64, Go 1.28rc1, CGO
+disabled, CPU 0. The fixture contains 10,000 rows, 101 non-NULL integer
+keys and 526 NULL positions. The count pair measures the same
+`count(v)` over a derived DISTINCT result, with or without ORDER BY in
+the subquery. Both return 101. The ordered output and GROUP BY controls
+both return 102 rows including NULL. The unique-key control uses the ID.
+
+Medians use six alternating pairs with 120 iterations each for the
+counts (`recheck`) and six alternating pairs for the other queries
+(`long`). Bytes are cumulative allocations including harness work.
+
+| Query | Before | After | Time change | Bytes before | Bytes after |
+|---|---:|---:|---:|---:|---:|
+| Unordered DISTINCT then count | 1.835 ms | 0.640 ms | −65.1% | 4,101,489 | 285,022 |
+| Ordered DISTINCT then count | 5.308 ms | 1.791 ms | −66.3% | 9,832,957 | 365,017 |
+| Ordered DISTINCT on a CTE | 4.733 ms | 1.784 ms | −62.3% | 9,799,749 | 351,583 |
+| Ordered GROUP BY on the same CTE | 0.298 ms | 0.294 ms | −1.3% | 301,069 | 301,067 |
+| Unique CTE keys, ordered LIMIT 10 | 5.047 ms | 1.850 ms | −63.3% | 12,523,877 | 2,103,442 |
+| Ordered DISTINCT on a base table | 4.713 ms | 1.683 ms | −64.3% | 8,785,085 | 325,216 |
+
+[Isolated phase timings](../../bench/go-row-materialization/results/2026-12-18/distinct-phases.tsv)
+use six runs of `mise run bench:go-distinct`. Each benchmark starts from
+the same prepared typed blocks and excludes the producer and emission.
+The set check includes building keys and collecting the first positions
+in scan order. The sort builds and sorts the complete position vector.
+
+| Phase | Median | Bytes per query | Allocations per query |
+|---|---:|---:|---:|
+| Duplicate detection | 0.396 ms | 131,720 | 14,865 |
+| Position sorting | 1.152 ms | 81,976 | 3 |
+
+Sorting costs 2.9 times as much time as duplicate detection here.
+The extra 1.151 ms in the ordered count agrees with the isolated sort.
+The GROUP BY control benefits from sorting only the 102 groups.
+Changing DISTINCT to deduplicate first would need a separate review of
+key charging, tie order and spill behavior. The set still constructs
+canonical keys per candidate and accounts for nearly all allocation
+events in these two phases.
+
+All 296 before-and-after comparisons matched on checksums and row counts,
+including four pairs of the 38 [Go controls](benchmarks.md#go-execution-controls).
+In longer rechecks, the Boolean pipeline was 2.1% slower and the Boolean
+comparison CTE was 0.9% slower in the median. The latter lost all six
+pairs. Neither allocated more. The cause remains unresolved. The harness
+code section grew by 6,368 bytes.
+
+The Go tests compare pull costs, first error, masked spool contents and
+spill decisions at a one-byte budget difference. NoREC compares ordered
+windows and unordered counts with grouping and independently generated
+keys. Query-memory peaks agreed across cores for the DISTINCT and
+subquery suites, including forced spill.
+
 ## Remaining representation changes
 
-Next, isolate sorting from duplicate detection for resident SELECT
-DISTINCT on direct keys. For windows, measure ordering and intermediate
-spools alongside conversion. For numeric SUM, measure exact accumulator
-allocations. For membership, count the elements copied once separately
-from comparisons on each probe.
+Next, measure exact accumulator allocations for numeric SUM. For
+membership, count the elements copied once separately from comparisons
+on each probe. For windows, measure ordering and intermediate spools
+alongside conversion.

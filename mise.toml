@@ -763,6 +763,10 @@ arg "[baseline]" help="The results directory to diff against"
 '''
 run = 'ruby scripts/bench_diff.rb ${usage_dir:+"$usage_dir"} ${usage_baseline:+"$usage_baseline"}'
 
+[tasks."bench:go-distinct"]
+description = "Measure duplicate detection and sorting on the same 10,000 typed positions"
+run = 'cd impl/go && go test -run "^$" -bench "^BenchmarkTypedDistinct$" -benchmem -count=6 .'
+
 [tasks."bench:go-controls"]
 description = "Run the Go execution controls with allocation counts and executable sizes"
 usage = '''
@@ -780,7 +784,7 @@ wc -c < "$bin" > "$dir/binary-bytes"
 if command -v size >/dev/null; then
   size -A "$bin" > "$dir/sections" 2>/dev/null || size "$bin" > "$dir/sections"
 fi
-JED_BENCH_ALLOCS=1 "$bin" bench/corpus bench/data "$dir/go.jsonl" pk_point_tiny,point_lookup_pk_miss,control_pk_range,control_update,hash_join_equijoin,decimal_sum_scan,bool_filter_scan,full_scan_prefix_mixed,full_scan_operand_product,full_scan_operand_case,full_scan_chainpipe_group,full_scan_chainpipe_materialized,full_scan_relation_shared,full_scan_textmm_chain,control_conditional,control_owned_group,control_owned_sort,control_shared_compare,control_bare_projection,control_bare_filtered,control_mixed_order,control_mixed_offset,control_cte_join,control_cte_calc_join,control_cte_pair,control_cte_filtered,bool_group_by,bool_point_lookup,control_bool_cte,control_bool_expr,control_bool_unused,control_bool_chain
+JED_BENCH_ALLOCS=1 "$bin" bench/corpus bench/data "$dir/go.jsonl" pk_point_tiny,point_lookup_pk_miss,control_pk_range,control_update,hash_join_equijoin,decimal_sum_scan,bool_filter_scan,full_scan_prefix_mixed,full_scan_operand_product,full_scan_operand_case,full_scan_chainpipe_group,full_scan_chainpipe_materialized,full_scan_relation_shared,full_scan_textmm_chain,control_conditional,control_owned_group,control_owned_sort,control_shared_compare,control_bare_projection,control_bare_filtered,control_mixed_order,control_mixed_offset,control_cte_join,control_cte_calc_join,control_cte_pair,control_cte_filtered,bool_group_by,bool_point_lookup,control_bool_cte,control_bool_expr,control_bool_unused,control_bool_chain,control_distinct_count,control_distinct_sort_count,control_distinct_order,control_distinct_group,control_distinct_dense,control_distinct_base
 '''
 
 [tasks."bench:go-leaves"]

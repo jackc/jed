@@ -502,10 +502,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     traced 57 existing queries and 34 diagnostic cases.
     [Boolean batches](spec/design/go-typed-execution.md#boolean-batches)
     now carry stored and computed flags through filters, projections,
-    CTEs, grouped scans and hash joins. Next, measure duplicate detection
-    and ordering separately for resident SELECT DISTINCT on direct keys.
-    Investigate decimal accumulation, scalar membership and window ordering
-    separately before extending those paths.
+    CTEs, grouped scans and hash joins.
+    [Resident SELECT DISTINCT](spec/design/go-typed-execution.md#resident-select-distinct)
+    keeps source positions through sorting and duplicate detection on direct
+    keys. Next, measure exact decimal SUM accumulation on small inputs.
+    Investigate scalar membership and window ordering separately before
+    extending those paths.
 
 ---
 

@@ -38,6 +38,10 @@ func typedConsumerShape(p *selectPlan, m *costMeter) bool {
 		}
 		return true
 	}
+	return directOrder(p)
+}
+
+func directOrder(p *selectPlan) bool {
 	if len(p.orderExprs) > 0 {
 		return false
 	}
@@ -67,7 +71,7 @@ func (h *positionHeap) Pop() any {
 	return x
 }
 
-func (r *typedReader) ordered(m *costMeter) (emitter, error) {
+func (r *typedReader) orderPositions(m *costMeter) ([]int, error) {
 	src, plan := r.source, r.plan
 	compare := func(i, j int) int {
 		for _, key := range plan.order {
@@ -106,7 +110,7 @@ func (r *typedReader) ordered(m *costMeter) (emitter, error) {
 					if c.text != nil && len(c.text[i]) > 0 {
 						m.Charge(costs.SortKey * int64(len(c.text[i])))
 						if err := m.Guard(); err != nil {
-							return emitter{}, err
+							return nil, err
 						}
 					}
 				}
@@ -124,29 +128,40 @@ func (r *typedReader) ordered(m *costMeter) (emitter, error) {
 	}
 	positions := h.items
 	slices.SortFunc(positions, compare)
-	if keep < r.count {
+	r.env.exec.laneTools().typed.ordered++
+	return positions, nil
+}
+
+func (r *typedReader) ordered(m *costMeter) (emitter, error) {
+	positions, err := r.orderPositions(m)
+	if err != nil {
+		return emitter{}, err
+	}
+	if len(positions) < r.count {
 		m.releaseQuery(r.retained)
 		r.retained = 0
 		for _, pos := range positions {
-			n := src.sizeAt(pos, plan.relMasks[0])
+			n := r.source.sizeAt(pos, r.plan.relMasks[0])
 			if err := m.reserveQuery(n); err != nil {
 				return emitter{}, err
 			}
 			r.retained += n
 		}
 	}
+	return r.positionWindow(positions), nil
+}
+
+func (r *typedReader) positionWindow(positions []int) emitter {
 	// Keep the reservation for all retained positions through emission,
 	// but gather only rows in the output window, even with a large OFFSET.
-	start, end := plan.windowBounds(int64(keep))
+	start, end := r.plan.windowBounds(int64(len(positions)))
 	positions = positions[start:end]
 	r.count = len(positions)
 	r.selected = make([][4]uint64, (r.count+typedBatchRows-1)/typedBatchRows)
 	for k := range r.selected {
 		selectionWords(&r.selected[k], nil, min(typedBatchRows, r.count-k*typedBatchRows), false)
 	}
-	em := emitter{mode: emitTyped, typed: &typedProjection{typedReader: r, order: positions}, end: end - start}
-	r.env.exec.laneTools().typed.ordered++
-	return em, nil
+	return emitter{mode: emitTyped, typed: &typedProjection{typedReader: r, order: positions}, end: end - start}
 }
 
 // An indirect reader gathers at most one block, borrowing immutable

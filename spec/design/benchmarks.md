@@ -4177,6 +4177,13 @@ loop. The optional allocs_per_op and bytes_per_op include parameter and
 checksum work and process background allocations, excluding warmup and
 setup. See the [execution review](go-typed-execution.md) for the baseline.
 
+For [resident DISTINCT](go-typed-execution.md#resident-select-distinct),
+`mise run bench:go-distinct` times duplicate detection and position sorting
+separately on the same 10,000 resident rows. The `control_distinct_*`
+queries in `bench:go-controls` include the producer and result handling.
+Compare `count` with `sort_count` to add ordering to the same deduplication,
+and `order` with `group` to compare two ways of returning the same keys.
+
 The [Go executor audit](../../bench/go-row-materialization/results/2026-12-18/report.md)
 includes paired timings, CPU and allocation profiles, a comparison-loop
 experiment and counts of representation changes. Reproduce the pinned

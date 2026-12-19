@@ -215,7 +215,9 @@ func (r relationBuffer) readCTE(m *costMeter, mask []bool) error {
 // phases and spill decisions still run before result admission.
 func (db *engine) relationSchema(q *queryPlan) []colType {
 	p := q.sel
-	if db.explainActual != nil || db.laneTools().relationsOff || p == nil || p.isAgg && len(p.groupKeys) == 0 || p.hasWindow || p.distinct || p.distinctOn != 0 || len(p.rels) != 1 || p.rels[0].srf != nil {
+	if db.explainActual != nil || db.laneTools().relationsOff || p == nil ||
+		len(p.rels) != 1 || p.rels[0].srf != nil || p.hasWindow || p.distinctOn != 0 ||
+		p.isAgg && len(p.groupKeys) == 0 || p.distinct && !directDistinct(p) {
 		return nil
 	}
 	// A whole-key lookup or a one-row window cannot amortize a block.
@@ -313,9 +315,23 @@ func (r *typedExpressions) loadBlock(b *typedBlock) {
 // Pushed predicates in the body already ran. A sort operates on a
 // private vector of source ordinals after the complete filter pass.
 func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedReader, error) {
-	if db.explainActual != nil || db.laneTools().relationsOff || !m.canBatchCosts() || len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow || p.distinct || p.distinctOn != 0 || p.whereContradiction() || !typedConsumerShape(p, m) {
+	if db.explainActual != nil || db.laneTools().relationsOff || !m.canBatchCosts() ||
+		len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow || p.distinctOn != 0 ||
+		p.whereContradiction() || !typedConsumerShape(p, m) ||
+		p.distinct && (m.queryMemoryActive() || !directDistinct(p)) {
 		db.laneTools().typed.declinedShape++
 		return nil, nil
+	}
+	rel := p.rels[0]
+	if rel.cte == nil && rel.derived == nil {
+		if !p.distinct || db.spill != nil || rel.srf != nil || p.phys.relBounds[0].needsEagerScan() {
+			return nil, nil
+		}
+		out, err := db.scanBlockingBase(p, 0, env, m, newRowSpool(db), true)
+		if out == nil || err != nil {
+			return nil, err
+		}
+		return out.native, nil
 	}
 	return db.readTypedInput(p, 0, env, m)
 }

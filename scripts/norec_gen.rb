@@ -7303,7 +7303,7 @@ end
 def gen_leaf_relation(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.subquery_scalar query.subquery_in
              query.aggregates query.aggregate_filter expr.case null.three_valued cast.explicit types.i64
-             query.group_by query.order_by types.boolean_storable]
+             query.group_by query.order_by query.order_by_keys query.distinct query.limit query.offset types.boolean_storable]
   out, rows, str = seed_leaf_projections(seed, "numeric and Boolean results across operator boundaries", extra)
   products = rows.filter_map { |_, k, _, v| k.remainder(47) * v if k && v }
   positive = products.select(&:positive?)
@@ -7331,6 +7331,15 @@ def gen_leaf_relation(seed)
   body_flags = "SELECT k<v AS flag FROM t"
   q(out, "III", "WITH c AS MATERIALIZED (#{body_flags}) SELECT (SELECT count(*) FROM c WHERE flag),(SELECT count(*) FROM c WHERE NOT flag),(SELECT count(*) FROM c WHERE flag IS NULL)", counts + [unknown.to_s])
   q(out, "BI", "SELECT flag,count(*) FROM (#{body_flags}) d GROUP BY flag ORDER BY flag", ["false", counts[1], "true", counts[0], "NULL", unknown.to_s])
+  # Independent NULL-safe keys. An unordered subquery counts all distinct
+  # pairs. The ordered variants must skip duplicate runs before slicing.
+  keys = rows.map { |_, k, s, _| [k, s] }.uniq
+  with = "WITH c AS MATERIALIZED (SELECT id,k,s FROM t)"
+  q(out, "I", "#{with} SELECT count(*) FROM (SELECT DISTINCT k,s FROM c) d", [keys.length.to_s])
+  q(out, "I", "SELECT count(*) FROM (SELECT k,s FROM t GROUP BY k,s) d", [keys.length.to_s])
+  window = keys.sort_by { |k, s| [k.nil? ? 1 : 0, k, s.nil? ? 1 : 0, s] }.drop(17).take(37).flatten.map(&str)
+  q(out, "IT", "#{with} SELECT DISTINCT k,s FROM c ORDER BY k,s LIMIT 37 OFFSET 17", window)
+  q(out, "IT", "SELECT k,s FROM t GROUP BY k,s ORDER BY k,s LIMIT 37 OFFSET 17", window)
   # A filtered bare producer reorders columns and repeats a nullable text
   # slot. Check the compacted output against conditional aggregates.
   selected = rows.select { |_, k, _, v| k.nil? || (v && v >= 0) }
