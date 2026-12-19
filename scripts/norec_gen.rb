@@ -7334,6 +7334,14 @@ def gen_leaf_relation(seed)
   counts = [pairs.count { |k, v| k < v }, pairs.count { |k, v| v <= k }].map(&str)
   q(out, "II", "SELECT count(CASE WHEN k<v THEN 1 END),count(CASE WHEN v<=k THEN 1 END) FROM t", counts)
   q(out, "II", "WITH c AS MATERIALIZED (SELECT k::i64 AS n,v FROM t) SELECT (SELECT count(*) FROM c WHERE n<v),(SELECT count(*) FROM c WHERE v<=n)", counts)
+  # Copy reordered, repeated columns across partial blocks. Compare both
+  # whole and partially selected windows with conditional counts.
+  [0, 253].each do |first|
+    selected = rows.filter_map { |id, k, _, v| [k, v] if id >= first && k && v }
+    expected = [selected.count { |k, v| k < v }, selected.count { |k, v| v <= k }].map(&str)
+    q(out, "II", "SELECT count(CASE WHEN id>=#{first} AND k<v THEN 1 END),count(CASE WHEN id>=#{first} AND v<=k THEN 1 END) FROM t", expected)
+    q(out, "II", "WITH c AS MATERIALIZED (SELECT v,k,k AS dup FROM t WHERE id>=#{first}) SELECT (SELECT count(*) FROM c WHERE dup<v),(SELECT count(*) FROM c WHERE v<=k)", expected)
+  end
   # Materialize a nullable truth value, then read each partition. A conditional
   # count independently checks the partitions, including UNKNOWN.
   unknown = rows.length - pairs.length
@@ -7775,6 +7783,11 @@ def packed_integer_queries(seed, rows, type, cutoff, tags)
     from = "FROM t WHERE #{k} IS NULL OR #{k} > #{cutoff} AND n >= 0"
     agg = "count(*), count(#{v}), sum(#{v}), min(#{v}), max(#{v}), sum(n)"
     q(out, tags, "SELECT #{agg} #{from}", totals.call(kept))
+    # Exercise sparse and dense extrema over the same nullable order keys.
+    [-20, 20].each do |bound|
+      values = rows.filter_map { |_, _, value, n| value if n < bound }
+      q(out, "II", "SELECT min(#{v}), max(#{v}) FROM t WHERE n < #{bound}", values.minmax.map(&str))
+    end
     q(out, "I#{tags}", "SELECT #{k}, #{agg} #{from} GROUP BY #{k} ORDER BY #{k}",
       groups.flat_map { |key, rs| [str.call(key), *totals.call(rs)] })
     q(out, "II", "SELECT id, v #{from} ORDER BY #{v} DESC NULLS LAST, id LIMIT 13 OFFSET 5",

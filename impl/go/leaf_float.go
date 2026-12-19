@@ -154,11 +154,7 @@ func (c *multiColumn) foldFloat(r *paxRegion, first, end int, selected *[32]byte
 func (c *multiColumn) reduceFloat(values []float64, width int, words *[256]uint64, present *[32]byte, count int) {
 	rows := len(values)
 	if c.extrema {
-		mask := present
-		if count == rows {
-			mask = nil
-		}
-		lo, hi := wideExtrema(words[:rows], mask)
+		lo, hi := wideExtrema(words[:rows], present, count)
 		for _, a := range c.accs {
 			switch a.plan {
 			case planMin:

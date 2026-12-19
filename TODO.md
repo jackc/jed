@@ -513,6 +513,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     keeps small running totals inline through the shared SUM and AVG fold.
     [Fixed-width decimals](spec/design/go-typed-execution.md#fixed-width-decimal-inputs)
     feed the exact fold from packed slots and owned projections.
+    [Shared projection and join costs](spec/design/go-typed-execution.md#shared-projection-and-join-costs)
+    cover column-wise block fills and resident match storage.
     Investigate scalar membership and window ordering separately before
     extending those paths.
 

@@ -243,6 +243,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 		matches = bindMatches(p, env, combinedTypes, on)
 	}
 	row := make(storedRow, len(combinedTypes))
+	var spare storedRow
 	var hits []int
 	var key []byte
 	for i := range left.n {
@@ -308,7 +309,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 					continue
 				}
 			}
-			if err := out.pushMatch(row); err != nil {
+			if err := out.pushMatch(row, &spare); err != nil {
 				return nil, err
 			}
 			matched = true
@@ -317,7 +318,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 			for j := range right.types {
 				row[p.rels[inner].offset+j] = NullValue()
 			}
-			if err := out.pushMatch(row); err != nil {
+			if err := out.pushMatch(row, &spare); err != nil {
 				return nil, err
 			}
 		}
@@ -335,14 +336,30 @@ func (r *typedRelation) readInto(pos int, row storedRow) {
 	}
 }
 
-func (s *rowSpool) pushMatch(row storedRow) error {
-	if ok, err := s.admitTyped(memRowBytes(row)); err != nil {
-		return err
-	} else if ok {
-		s.native.source.appendRow(row)
-		return nil
+func (s *rowSpool) pushMatch(row storedRow, spare *storedRow) error {
+	if s.native != nil {
+		if ok, err := s.admitTyped(memRowBytes(row)); err != nil {
+			return err
+		} else if ok {
+			s.native.source.appendRow(row)
+			return nil
+		}
 	}
-	return s.push(append(storedRow(nil), row...))
+	if s.file != nil || len(row) == 0 {
+		return s.push(row) // serialized before the scratch row is reused
+	}
+
+	// Give each resident match a private slice. Grow with observed
+	// matches, up to 512 values per allocation (or one wide row).
+	n := len(row)
+	if len(*spare) < n {
+		rows := min(int(s.count)+1, max(1, 512/n))
+		*spare = make(storedRow, rows*n)
+	}
+	dst := (*spare)[:n:n]
+	*spare = (*spare)[n:]
+	copy(dst, row)
+	return s.push(dst)
 }
 
 // Recheck ON with the same native predicate used by WHERE. Gather one

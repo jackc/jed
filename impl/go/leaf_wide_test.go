@@ -68,13 +68,15 @@ func TestLeafWideWords(t *testing.T) {
 					var got, want [32]byte
 					r.matchInteger(first, n, f, &got)
 					lo, hi := uint64(math.MaxUint64), uint64(0)
+					count := 0
 					for i, v := range signed[first:] {
 						if op == opEq && v == k || op == opNe && v != k || op == opLt && v < k || op == opLe && v <= k || op == opGt && v > k || op == opGe && v >= k {
+							count++
 							want[i/8] |= 0x80 >> (i % 8)
 							lo, hi = min(lo, words[i]), max(hi, words[i])
 						}
 					}
-					a, b := wideExtrema(words[:n], &got)
+					a, b := wideExtrema(words[:n], &got, count)
 					if got != want || a != lo || b != hi {
 						t.Fatalf("width %d length %d op %v k=%d: %x [%x,%x] want %x [%x,%x]", w, n, op, k, got, a, b, want, lo, hi)
 					}

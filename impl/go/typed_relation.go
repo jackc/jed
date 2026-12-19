@@ -111,16 +111,30 @@ func (r *typedRelation) measure(mask []bool, selected [][4]uint64) int64 {
 	return total
 }
 
-func (r *typedRelation) appendSlot() ([]batchColumn, int) {
-	i := r.n % typedBatchRows
-	if i == 0 {
+func (r *typedRelation) writableBlock() *typedBlock {
+	if r.n%typedBatchRows == 0 {
 		b, _ := newTypedBlock(r.types)
 		r.blocks = append(r.blocks, b)
 	}
-	b := &r.blocks[r.n/typedBatchRows]
+	return &r.blocks[len(r.blocks)-1]
+}
+
+// Reserve the contiguous prefix that fits in this block.
+func (r *typedRelation) appendRun(rows int) ([]batchColumn, int, int) {
+	b := r.writableBlock()
+	at := b.rows
+	n := min(rows, typedBatchRows-at)
+	r.n += n
+	b.rows += n
+	return b.columns, at, n
+}
+
+func (r *typedRelation) appendSlot() ([]batchColumn, int) {
+	b := r.writableBlock()
+	at := b.rows
 	r.n++
 	b.rows++
-	return b.columns, i
+	return b.columns, at
 }
 
 func (r *typedRelation) appendRow(row []Value) {

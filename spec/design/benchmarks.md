@@ -4188,6 +4188,15 @@ materialized CTE. The last pair exercises 16-byte slots at the same
 scale as the 8-byte pair. The data is integral so all six checksums
 should match.
 
+For [owned block fills](go-typed-execution.md#shared-projection-and-join-costs),
+compare `control_bool_cte` with `control_bool_all`. Both aggregate the
+same 10,000 nullable inputs. The second runs a predicate that keeps
+every row before materialization. Compare with `control_bare_filtered`
+for partial selections and `control_cte_filtered` for a self-join with
+a residual condition and ordered output. For 64-bit extrema compare
+`bool_filter_scan` (about 17% selected), `full_scan_wide_plain` (43%)
+and `control_wide_nullable` (86%). The latter two share their data.
+
 For [resident DISTINCT](go-typed-execution.md#resident-select-distinct),
 `mise run bench:go-distinct` times duplicate detection and position sorting
 separately on the same 10,000 resident rows. SortAll and SortSurvivors

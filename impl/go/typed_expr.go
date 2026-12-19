@@ -248,47 +248,80 @@ func (p *typedExpressions) load(l *paxLeaf, first, rows int) {
 			}
 			continue
 		}
-		for j := 0; j < rows; j += 64 {
-			if !r.elided {
+		// Scratch always starts at slot zero and the consumer masks the
+		// tail. Whole words can overwrite the previous batch directly.
+		if r.elided {
+			clear(c.nulls[:])
+		} else {
+			for j := 0; j < rows; j += 64 {
 				binary.BigEndian.PutUint64(c.nulls[j/8:], leafBitmapWord(r.bitmap, first+j))
-			} else {
-				binary.BigEndian.PutUint64(c.nulls[j/8:], 0)
 			}
 		}
-		switch c.class {
-		case layoutDecimal:
-			for i := range rows {
-				c.putWords(i, r.decimalWords(first+i))
+		if r.bits != nil {
+			for j := 0; j < rows; j += 64 {
+				c.truth[j/64] = leafBitmapWord(r.bits, first+j)
 			}
-		case layoutBool:
-			if r.bits != nil {
-				for j := 0; j < rows; j += 64 {
-					c.truth[j/64] = leafBitmapWord(r.bits, first+j)
-				}
-			} else {
-				for i := range rows {
-					c.putBool(i, r.body[first+i] != 0)
-				}
-			}
-		case layoutInt16:
-			for i := range rows {
-				c.i16[i] = int16(l.fixedU64(r, first+i)) ^ math.MinInt16
-			}
-		case layoutInt32:
-			for i := range rows {
-				c.i32[i] = int32(l.fixedU64(r, first+i)) ^ math.MinInt32
-			}
-		case layoutInt64:
-			for i := range rows {
-				c.i64[i] = int64(l.fixedU64(r, first+i)) ^ math.MinInt64
-			}
-		case layoutFloat32:
-			for i := range rows {
-				c.f32[i] = math.Float32frombits(binary.BigEndian.Uint32(r.body[4*(first+i):]))
-			}
-		case layoutFloat64:
-			r.unpackFloats(first, c.f64[:rows])
+			continue
 		}
+		c.loadFixed(l, r, first, 0, rows)
+	}
+}
+
+// Both owned projections and expression scratch consume the same
+// sign-flipped integer runs, including patched frame-of-reference offsets.
+func (c *batchColumn) loadFixed(l *paxLeaf, r *paxRegion, first, at, rows int) {
+	switch c.class {
+	case layoutDecimal:
+		for i := range rows {
+			c.putWords(at+i, r.decimalWords(first+i))
+		}
+	case layoutBool:
+		c.putBool(at, r.body[first] != 0) // single-row byte encoding
+	case layoutInt16:
+		out := c.i16[at : at+rows]
+		if r.elided {
+			for i := range out {
+				out[i] = int16(l.fixedU64(r, first+i)) ^ math.MinInt16
+			}
+			return
+		}
+		var raw [typedBatchRows]uint16
+		r.unpack16(first, first+rows, &raw)
+		for i, x := range raw[:rows] {
+			out[i] = int16(x) ^ math.MinInt16
+		}
+	case layoutInt32:
+		out := c.i32[at : at+rows]
+		if r.elided {
+			for i := range out {
+				out[i] = int32(l.fixedU64(r, first+i)) ^ math.MinInt32
+			}
+			return
+		}
+		var raw [typedBatchRows]uint32
+		r.unpack32(first, first+rows, &raw)
+		for i, x := range raw[:rows] {
+			out[i] = int32(x) ^ math.MinInt32
+		}
+	case layoutInt64:
+		out := c.i64[at : at+rows]
+		if r.elided {
+			for i := range out {
+				out[i] = int64(l.fixedU64(r, first+i)) ^ math.MinInt64
+			}
+			return
+		}
+		var raw [typedBatchRows]uint64
+		r.unpack64(first, first+rows, &raw)
+		for i, x := range raw[:rows] {
+			out[i] = int64(x) ^ math.MinInt64
+		}
+	case layoutFloat32:
+		for i := range rows {
+			c.f32[at+i] = math.Float32frombits(binary.BigEndian.Uint32(r.body[4*(first+i):]))
+		}
+	case layoutFloat64:
+		r.unpackFloats(first, c.f64[at:at+rows])
 	}
 }
 

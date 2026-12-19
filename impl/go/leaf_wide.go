@@ -98,7 +98,23 @@ func matchWide(values []uint64, f wordTest, match *[32]byte) {
 	}
 }
 
-func wideExtrema(values []uint64, present *[32]byte) (uint64, uint64) {
+func wideExtrema(values []uint64, present *[32]byte, count int) (uint64, uint64) {
+	if count == len(values) {
+		present = nil
+	} else if 2*count <= len(values) {
+		// Only the extrema of the order keys matter here. Visit set bits
+		// from the low end of each MSB-first word.
+		lo, hi := uint64(math.MaxUint64), uint64(0)
+		for j := 0; j < len(values); j += 64 {
+			word := binary.BigEndian.Uint64(present[j/8:])
+			word &= ^uint64(0) << (64 - min(64, len(values)-j))
+			for ; word != 0; word &= word - 1 {
+				x := values[j+63-bits.TrailingZeros64(word)]
+				lo, hi = min(lo, x), max(hi, x)
+			}
+		}
+		return lo, hi
+	}
 	top := simd.BroadcastUint64s(math.MaxUint64)
 	low := top
 	var high simd.Uint64s
@@ -166,10 +182,6 @@ func (c *multiColumn) reduce64(values []uint64, present *[32]byte, count int, m 
 	if !c.extrema {
 		return nil
 	}
-	var mask *[32]byte
-	if count != len(values) {
-		mask = present
-	}
-	lo, hi := wideExtrema(values, mask)
+	lo, hi := wideExtrema(values, present, count)
 	return mergeIntegerExtrema(c.ty, c.accs, 8, lo, hi, m)
 }

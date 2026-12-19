@@ -86,6 +86,59 @@ func (g *projectionLanes) accepts(pk *packedLeaf) bool {
 	return true
 }
 
+// Decode whole runs once per column. Unlike expression scratch, retained
+// text must remain valid after we move to the next leaf.
+func (g *projectionLanes) appendPackedRange(l *paxLeaf, first, end int) {
+	o := g.owned
+	for first < end {
+		cols, at, n := o.dest.appendRun(end - first)
+		for _, col := range g.gather {
+			out := &cols[o.output[col]]
+			r := &l.regions[col]
+			if out.class != layoutVarbytes {
+				out.appendFixed(l, r, first, at, n)
+				continue
+			}
+			for i := range n {
+				pos := at + i
+				out.text[pos] = bytes.Clone(tupleText(r, first+i, l.dw))
+				if out.text[pos] == nil {
+					out.nulls[pos/8] |= 0x80 >> (pos % 8)
+				}
+			}
+		}
+		for _, alias := range o.aliases {
+			for i := range n {
+				cols[alias.dst].copySlot(at+i, &cols[alias.src], at+i)
+			}
+		}
+		first += n
+	}
+}
+
+// The destination slots are fresh. Merge only the requested bits from
+// each leaf word so later appends cannot inherit bits beyond this run.
+func (c *batchColumn) appendFixed(l *paxLeaf, r *paxRegion, first, at, rows int) {
+	if !r.elided {
+		for i := 0; i < rows; {
+			pos := at + i
+			shift := pos % 64
+			n := min(rows-i, 64-shift)
+			mask := ^uint64(0) << (64 - n)
+			dst := c.nulls[pos/64*8:]
+			nulls := (leafBitmapWord(r.bitmap, first+i) & mask) >> shift
+			binary.BigEndian.PutUint64(dst, binary.BigEndian.Uint64(dst)|nulls)
+			if r.bits != nil {
+				c.truth[pos/64] |= (leafBitmapWord(r.bits, first+i) & mask) >> shift
+			}
+			i += n
+		}
+	}
+	if r.bits == nil {
+		c.loadFixed(l, r, first, at, rows)
+	}
+}
+
 // Called only after validating the whole leaf. Each slot is filled once,
 // so the new block's zeroed NULL bitmap already denotes present values.
 func (g *projectionLanes) appendPacked(l *paxLeaf, i int) {
@@ -205,9 +258,7 @@ func (p *leafProjection) gatherBatch(n *pnode, first, end int, g *projectionLane
 	}
 	l := n.packed.dirs
 	if !p.selection.filtered {
-		for i := first; i < end; i++ {
-			g.appendPacked(l, i)
-		}
+		g.appendPackedRange(l, first, end)
 		g.owned.packedRows += rows
 		g.rows += rows
 		return rows, nil
@@ -220,6 +271,11 @@ func (p *leafProjection) gatherBatch(n *pnode, first, end int, g *projectionLane
 	if p.direct {
 		g.owned.packedRows += kept
 		g.rows += kept
+		if kept == rows {
+			g.appendPackedRange(l, first, end)
+			m.Charge(charge)
+			return rows, nil
+		}
 	}
 	for j := 0; kept > 0; j += 64 {
 		word := binary.BigEndian.Uint64(match[j/8:])

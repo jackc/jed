@@ -749,7 +749,84 @@ Mixed ordering improved by 1.6%. The two Boolean CTE controls ran
 2.4% and 3.8% slower and the two DISTINCT counts ran 1.5% slower in
 the longer medians. All four slowed in six of six pairs with unchanged
 allocation counts. A filtered CTE join slowed by 2.1% in the median.
-Profile these shared paths before broadening decimal operator support.
+The [shared path measurements](#shared-projection-and-join-costs)
+below follow up on these changes.
+
+## Shared projection and join costs
+
+When a complete checkpoint window survives selection and all projected
+columns pass the packed input checks, fill the owned block one column
+at a time. Split at the destination block boundary. Source and destination
+bit offsets are independent. Keep earlier slots intact and exclude bits
+beyond this window, including bits from the same leaf. Read aliases from
+the first owned copy and retain inline text independently of the leaf.
+Expression scratch starts at slot zero and replaces whole bitmap words.
+Only retained blocks need to merge partial words. Both readers use
+the existing integer unpackers for stored runs, including compressed
+offsets and exceptions. Elided columns still read the corresponding
+key bytes. Computed results and sparse selections append individual
+matches in physical order. The checkpoint schedule and logical gather
+sizes stay the same.
+
+The Boolean scan also exercises 64-bit extrema. When at most half
+of a window survives, visit set bits directly. Denser windows keep
+the masked vector reduction and full windows omit the mask. All three
+compute the same unsigned extrema of integer keys and normalized float
+keys. The float winner lookup still resolves ties in row order.
+
+For row output from a typed hash join, copy surviving matches into
+private slices of bounded storage while the spool is resident. Preserve
+per-row admission, order and the first spill position. Once on disk the
+spool consumes the scratch row synchronously. Keep typed aggregate
+output and its existing spill transition.
+
+### Shared path measurements
+
+[Paired SQL results](../../bench/go-row-materialization/results/2026-12-19/shared.tsv)
+use the same Linux amd64 machine, CPU 0, Go 1.28rc1 and CGO disabled.
+In `repro` the before and after columns compare `7849e8e1e` with
+`6a6e9479d`. All five queries slowed in all four pairs. The other
+suites compare `6a6e9479d` with this change. Each suite alternated
+which binary ran first. The table shows separate medians for the
+two comparisons. All five queries improved in every `final` pair.
+
+| Query | Repro before | Repro after | Final before | Final after | Final change |
+|---|---:|---:|---:|---:|---:|
+| Boolean CTE filter | 208 µs | 214 µs | 212 µs | 87 µs | −59.1% |
+| CTE with unused Boolean | 204 µs | 212 µs | 212 µs | 83 µs | −60.7% |
+| DISTINCT count | 301 µs | 304 µs | 305 µs | 211 µs | −30.8% |
+| Ordered DISTINCT count | 306 µs | 310 µs | 311 µs | 218 µs | −30.0% |
+| Filtered CTE self-join | 9.04 ms | 9.17 ms | 9.28 ms | 8.62 ms | −7.1% |
+
+[CPU profiles](../../bench/go-row-materialization/results/2026-12-19/shared-profiles.txt)
+include harness setup. At equal iteration counts the Boolean gather
+fell from 1.75 to 0.24 sampled CPU seconds and the DISTINCT gather
+from 1.40 to 0.72. These two queries share the cost of building the
+CTE. The DISTINCT membership and sort algorithms are unchanged.
+The join's match writer fell from 0.55 to 0.26 sampled seconds.
+Allocations fell from 91,667 to 77,144 per query. Allocated bytes
+rose from 25.18 to 25.20 MB with the bounded chunks. The harness
+code section grew by 4,512 bytes.
+
+The all-match Boolean filter improved by 55.7%. The 8- and 16-byte
+decimal CTE sums improved by 21.3% and 20.5%. Their base scans
+changed by less than 0.5% in `recheck`. The standalone Boolean scan
+improved by 18.8% there and 20.4% in `wide`. Trying set-bit iteration
+at every density had slowed dense bigint scans by 8–12% in exploratory
+runs. The half-window cutoff is a local tuning choice and may have
+a different crossover on other CPUs.
+
+Two small regressions remain in `extended`. Dense nullable bigint
+extrema took 149.1 µs versus 147.4 µs (+1.2%, slower in six pairs).
+The mostly absent primary-key lookup took 1,254 ns versus 1,228 ns
+(+2.2%, slower in five pairs). That lookup bypasses the block gather
+and reduction. The cause is unresolved. Neither allocation count
+changed. The partial text gather moved in both directions (−0.6%
+in `final`, +0.7% in `recheck`).
+
+All 490 paired comparisons agreed on row counts and checksums.
+They cover four pairs for reproduction and the 50 controls, and
+six pairs each for `final`, `wide`, `recheck` and `extended`.
 
 ## Remaining representation changes
 

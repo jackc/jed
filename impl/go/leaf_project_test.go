@@ -21,9 +21,8 @@ func TestLeafTypedBareOwnership(t *testing.T) {
 	if !g.accepts(pk) {
 		t.Fatal("declined inline dictionary")
 	}
-	for i := range r.codes {
-		g.appendPacked(pk.dirs, i)
-	}
+	g.appendPacked(pk.dirs, 0)
+	g.appendPackedRange(pk.dirs, 1, len(r.codes))
 	clear(r.body)
 	for _, c := range dest.blocks[0].columns {
 		if string(c.text[0]) != "x" || !c.missing(1) || c.missing(2) || c.text[2] == nil || len(c.text[2]) != 0 || string(c.text[3]) != "x" {
@@ -32,6 +31,42 @@ func TestLeafTypedBareOwnership(t *testing.T) {
 	}
 	if got := g.keyBytes(); got != 4*memoryValue+2 {
 		t.Fatalf("distinct gather charged %d bytes", got)
+	}
+}
+
+// Mix individual matches with unrelated runs. A full-word read at either
+// end must not leak into the next append, even across a block boundary.
+func TestLeafTypedPackedRanges(t *testing.T) {
+	flag := colType{Scalar: scalarBool}
+	r := paxRegion{width: 1, bits: make([]byte, 37), bitmap: make([]byte, 37)}
+	for i := range r.bits {
+		r.bits[i] = byte(197*i + 57)
+		r.bitmap[i] = byte(13*i + 111)
+	}
+	l := &paxLeaf{regions: []paxRegion{r}}
+	dest := &typedRelation{types: []colType{flag, flag}}
+	g := projectionLanes{gather: []int{0}}
+	g.initOwned(dest, []int{0, 0}, 1)
+	var want []int
+	for offset := range 64 {
+		g.appendPacked(l, offset)
+		want = append(want, offset)
+		first, n := 39-offset%40, 2*offset+1
+		g.appendPackedRange(l, first, first+n)
+		for i := range n {
+			want = append(want, first+i)
+		}
+	}
+	if dest.n != len(want) {
+		t.Fatalf("got %d rows, want %d", dest.n, len(want))
+	}
+	for i, src := range want {
+		at := i % typedBatchRows
+		for j, c := range dest.blocks[i/typedBatchRows].columns {
+			if c.missing(at) != l.isNull(0, src) || !c.missing(at) && c.bit(at) != uint64(r.bit(src)) {
+				t.Fatalf("row %d, alias %d differs from source %d", i, j, src)
+			}
+		}
 	}
 }
 
