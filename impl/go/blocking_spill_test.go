@@ -3,6 +3,7 @@ package jed
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -69,6 +70,29 @@ func assertNoBlockingScratch(t *testing.T, dir string) {
 	for _, e := range entries {
 		if strings.HasPrefix(e.Name(), "jed-spill-") {
 			t.Fatalf("scratch leaked: %s", e.Name())
+		}
+	}
+}
+
+// A duplicate at the exact byte limit must not force a spill. Check that
+// a segmented resident key is still found by its flat disk encoding.
+func TestBlockingMembershipSpill(t *testing.T) {
+	db := &engine{spill: osSpillHost{dir: t.TempDir()}, session: newSession(NewEnvironment())}
+	a := storedRow{TextValue(strings.Repeat("a|b", 100)), Float64Value(math.Copysign(0, -1))}
+	equal := storedRow{a[0], Float64Value(0)}
+	b := storedRow{NullValue(), Float64Value(0)}
+	c := storedRow{TextValue(""), Float64Value(0)}
+	db.session.workMem = int(memEntryBytes(a))
+	seen := newStateMap(db)
+	defer seen.close()
+	for i, key := range []storedRow{a, equal, b, equal, c, b, a, c} {
+		added, err := seen.insert(key)
+		if err != nil || added != (i == 0 || i == 2 || i == 4) {
+			t.Fatalf("step %d: inserted %v, error %v", i, added, err)
+		}
+		if i < 2 && (seen.disk != nil || seen.bytes != memEntryBytes(a)) ||
+			i >= 2 && (seen.disk == nil || seen.bytes != 0) {
+			t.Fatalf("step %d: residency %d, spilled %v", i, seen.bytes, seen.disk != nil)
 		}
 	}
 }

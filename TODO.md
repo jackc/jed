@@ -507,6 +507,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     keeps source positions through duplicate detection and
     [sorts only survivors](spec/design/go-typed-execution.md#sorting-distinct-survivors)
     for direct keys, following the shared order and spill rules.
+    Its [membership probes](spec/design/go-typed-execution.md#distinct-membership-probes)
+    reuse the grouping kernels’ equality representations.
     Next, measure exact decimal SUM accumulation on small inputs.
     Investigate scalar membership and window ordering separately before
     extending those paths.

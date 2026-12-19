@@ -320,11 +320,23 @@ func (m *stateMap) account(delta int64) error {
 // insert adds key as a membership entry, reporting whether it was new. A rejected reservation spills
 // a spill-capable map and returns 54P05 from one that cannot spill, for the caller's costFirst.
 func (m *stateMap) insert(key []Value) (bool, error) {
-	_, had, err := m.get(key)
-	if err != nil || had {
-		return false, err
+	k := makeRowKey(key)
+	if m.disk != nil {
+		// Membership needs no value read. set reuses the location of a miss.
+		flat := k.String()
+		loc, err := m.disk.locate(flat)
+		if err != nil || loc.node != 0 {
+			return false, err
+		}
+		return true, m.disk.set(flat, m.codec.encode(nil, 0))
 	}
-	return true, m.put(key, nil)
+	if !m.entries.add(k, nil) {
+		return false, nil
+	}
+	if m.measuring() {
+		return true, m.account(memEntryBytes(key))
+	}
+	return true, nil
 }
 
 // hashRows is an append-only row table per full hash: resident until its rows exceed work_mem,

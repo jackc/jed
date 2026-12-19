@@ -9256,3 +9256,71 @@ setup_sql = [
   "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
   "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
 ]
+
+[[bench]]
+name = "control_distinct_text"
+description = "Count distinct nullable text keys, including empty and long spans"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v,tag FROM t) SELECT count(*) FROM (SELECT DISTINCT tag FROM c) d"
+warmup = 3
+iterations = 17
+seed = 6055
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer, tag text)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE g%4 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN '東京' ELSE repeat('x',170) END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_distinct_tuple"
+description = "Count distinct nullable integer and text pairs"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v,tag FROM t) SELECT count(*) FROM (SELECT DISTINCT v,tag FROM c) d"
+warmup = 3
+iterations = 17
+seed = 6056
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer, tag text)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE g%4 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN '東京' ELSE repeat('x',170) END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_distinct_computed"
+description = "Count unique computed integers through the ordinary DISTINCT set"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v,tag FROM t) SELECT count(*) FROM (SELECT DISTINCT id+0 AS k FROM c) d"
+warmup = 3
+iterations = 17
+seed = 6057
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer, tag text)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE g%4 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN '東京' ELSE repeat('x',170) END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_distinct_group_tuple"
+description = "Count the same integer and text pairs through GROUP BY"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v,tag FROM t) SELECT count(*) FROM (SELECT v,tag FROM c GROUP BY v,tag) d"
+warmup = 3
+iterations = 17
+seed = 6058
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer, tag text)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE g%4 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN '東京' ELSE repeat('x',170) END FROM generate_series(1,10000) g"
+]

@@ -417,8 +417,15 @@ by 5,696 bytes. All 242 comparisons matched on checksums and row counts.
 ## Resident SELECT DISTINCT
 
 The reader borrows a CTE or derived table, or collects typed blocks
-from a base scan. Each probe reuses a scratch row containing only the
-projected columns. The NULL-safe set owns its canonical encoding.
+from a base scan. The membership set uses the same equality classes
+as grouped batches. Fixed-width keys use normalized words, including
+a single class for both zero signs and one for all NaNs. A single text
+key probes the original byte span. Both keep NULL separately. Tuples
+use the GROUP BY framing in reusable scratch, with a presence tag on
+words and length plus one for text. Empty text and NULL remain distinct.
+Only new byte keys need an owned copy. Equality always checks the full
+key. The first source row supplies the output, including the original
+floating-point bits.
 Clear duplicates in the reader’s private selection bitmap. Unordered
 queries project that selection directly. Ordered queries build a position
 vector sized to the survivors and use the existing indirect projection
@@ -431,6 +438,14 @@ bounds each of the membership set, the survivor spool, the sorter and
 the output spool when projected columns are unique. For repeated slots,
 check the projected size assuming every input survives. If that bound
 exceeds work_mem, use the ordinary spill operators before charging keys.
+
+This representation is private to resident batches with cost and memory
+ceilings disabled. The set cannot outgrow the projected rows under
+the size schedule because ENTRY and ROW have the same charge.
+Each candidate still pays for all text payloads, including repeated
+columns and duplicate rows. The spill-capable row executor builds its
+ordinary canonical key once per membership test and retains the same
+entry accounting and scratch format.
 
 ### Initial DISTINCT measurements
 
@@ -534,6 +549,65 @@ slower. The materialized pipeline and the direct CTE join lost all
 six pairs. Allocation counts were effectively unchanged for these
 controls. These measurements do not isolate the cause. The harness
 code section grew by 2,496 bytes.
+
+### DISTINCT membership probes
+
+[Go profiles](../../bench/go-row-materialization/results/2026-12-19/distinct-keys-profiles.txt)
+of the nullable integer benchmark put 66.9% of sampled allocation
+objects in string builder growth and 33.0% in integer formatting.
+The resident reader converted every selected slot to a Value and
+encoded every candidate. The spill-capable membership map encoded
+a new key again on insertion. It now reuses the key and on disk
+consults the entry location without decoding a value.
+
+[Phase measurements](../../bench/go-row-materialization/results/2026-12-19/distinct-keys-phases.tsv)
+compare 0a98edea5 with this change using the same expanded
+`BenchmarkTypedDistinct` fixture on both builds. Medians use six
+alternating pairs at 240 ms per benchmark, CPU 0, Linux amd64,
+Go 1.28rc1. Each iteration probes 10,000 candidates. The ordinary
+row case uses prepared rows and stays below its spill threshold.
+
+| Membership test | Before | After | Allocations before | Allocations after |
+|---|---:|---:|---:|---:|
+| 102 nullable integer keys | 395 µs | 73 µs | 14,857 | 9 |
+| 10,000 unique integers | 1,518 µs | 325 µs | 39,886 | 79 |
+| 101 double precision keys | 875 µs | 72 µs | 27,817 | 9 |
+| Four text keys including NULL and empty | 793 µs | 64 µs | 30,016 | 2 |
+| 408 integer/text pairs | 1,167 µs | 273 µs | 38,062 | 425 |
+| Ordinary row set, unique integers | 1,530 µs | 1,079 µs | 39,886 | 19,985 |
+
+On the nullable integer workload, map insertion now accounts for 74%
+of sampled CPU time including callees. The set assigns the word once
+and checks whether the map grew. The two sorting controls changed
+by less than 0.4%.
+
+[SQL measurements](../../bench/go-row-materialization/results/2026-12-19/distinct-keys.tsv)
+include production, consumption and harness work. The table uses
+the six alternating pairs in `final` with CGO disabled. Each DISTINCT
+query improved in every pair. The text and tuple controls share a
+producer that includes NULL, empty, multibyte and 170-byte strings.
+
+| Query | Before | After | Time change | Bytes before | Bytes after |
+|---|---:|---:|---:|---:|---:|
+| Unordered DISTINCT then count | 640 µs | 301 µs | −53.0% | 280,557 | 153,399 |
+| Ordered DISTINCT then count | 645 µs | 306 µs | −52.5% | 283,989 | 156,831 |
+| Ordered DISTINCT on a CTE | 638 µs | 301 µs | −52.8% | 270,542 | 143,399 |
+| Unique CTE keys, ordered LIMIT 10 | 1,845 µs | 617 µs | −66.6% | 2,103,455 | 545,736 |
+| Ordered DISTINCT on a base table | 549 µs | 218 µs | −60.3% | 244,192 | 117,048 |
+| Text DISTINCT then count | 1,254 µs | 531 µs | −57.7% | 1,688,750 | 887,775 |
+| Integer/text DISTINCT then count | 1,648 µs | 777 µs | −52.9% | 1,855,239 | 970,737 |
+| Same pairs through GROUP BY | 863 µs | 862 µs | −0.1% | 1,325,461 | 1,325,460 |
+| Computed unique integers then count | 5,029 µs | 4,558 µs | −9.4% | 11,491,084 | 11,331,883 |
+
+All 330 SQL comparisons matched on row counts and checksums, including
+four pairs of all 42 controls. Thirteen controls had six longer pairs
+(`recheck`). Four queries had a further six pairs (`extended`).
+The mixed DISTINCT gain held at 53.0% and the same GROUP BY stayed
+within 0.4%. Boolean GROUP BY ran 3.9% slower in the first recheck
+and 1.4% slower in the extended median with unchanged allocations.
+The conditional query changed direction between those runs. The
+timings do not establish a cause. The harness code section grew by
+1,984 bytes.
 
 ## Remaining representation changes
 

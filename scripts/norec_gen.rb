@@ -7335,7 +7335,17 @@ def gen_leaf_relation(seed)
   # pairs. The ordered variants must skip duplicate runs before slicing.
   keys = rows.map { |_, k, s, _| [k, s] }.uniq
   with = "WITH c AS MATERIALIZED (SELECT id,k,s FROM t)"
+  # Compare native membership with computed projections that force ordinary
+  # row keys. The filter changes which block contributes the first copy.
+  filtered = rows.select { |id,| id >= 253 }
+  [["k", "k+0", 1], ["s", "CASE WHEN s IS NULL THEN NULL ELSE s END", 2]].each do |col, expr, slot|
+    values = filtered.map { |row| row[slot] }.uniq
+    expected = [values.size.to_s, values.compact.size.to_s]
+    q(out, "II", "#{with} SELECT count(*),count(#{col}) FROM (SELECT DISTINCT #{col} FROM c WHERE id>=253) d", expected)
+    q(out, "II", "SELECT count(*),count(x) FROM (SELECT DISTINCT #{expr} AS x FROM t WHERE id>=253) d", expected)
+  end
   q(out, "I", "#{with} SELECT count(*) FROM (SELECT DISTINCT k,s FROM c) d", [keys.length.to_s])
+  q(out, "I", "SELECT count(*) FROM (SELECT DISTINCT k+0,s FROM t) d", [keys.length.to_s])
   q(out, "I", "SELECT count(*) FROM (SELECT k,s FROM t GROUP BY k,s) d", [keys.length.to_s])
   window = keys.sort_by { |k, s| [k.nil? ? 1 : 0, k, s.nil? ? 1 : 0, s] }.drop(17).take(37).flatten.map(&str)
   q(out, "IT", "#{with} SELECT DISTINCT k,s FROM c ORDER BY k,s LIMIT 37 OFFSET 17", window)

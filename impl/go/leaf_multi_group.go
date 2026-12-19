@@ -9,22 +9,28 @@ import (
 // A packed lookup key is local to one scan with fixed column types.
 // Each numeric component has a presence tag and a normalized word.
 // A text length plus one distinguishes empty text from the zero NULL tag.
+type tupleKey struct {
+	parts   []tuplePart
+	scratch []byte
+}
+
 type tupleGroups struct {
+	tupleKey
 	cols    []int
 	expr    *leafExpressions
-	parts   []tuplePart
 	index   map[string]int
-	scratch []byte
 	pending [256][]Value
 }
 
 type tuplePart struct {
+	column         *batchColumn // typed input, bound for one block
 	text, floating bool
 	words          [256]uint64
 }
 
 func newTupleGroups(cols []int, types []colType) *tupleGroups {
-	t := &tupleGroups{cols: cols, parts: make([]tuplePart, len(cols)), index: make(map[string]int)}
+	t := &tupleGroups{cols: cols, index: make(map[string]int)}
+	t.parts = make([]tuplePart, len(cols))
 	for j, c := range cols {
 		if c >= len(types) {
 			continue
@@ -54,11 +60,11 @@ func (t *tupleGroups) bind(l *paxLeaf) bool {
 	return t.expr == nil || t.expr.bind(l)
 }
 
-func (t *tupleGroups) word(x uint64) {
+func (t *tupleKey) word(x uint64) {
 	t.scratch = binary.LittleEndian.AppendUint64(append(t.scratch, 1), x)
 }
 
-func (t *tupleGroups) text(b []byte) int64 {
+func (t *tupleKey) text(b []byte) int64 {
 	if b == nil {
 		t.scratch = append(t.scratch, 0)
 		return 0

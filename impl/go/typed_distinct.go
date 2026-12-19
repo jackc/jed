@@ -1,6 +1,9 @@
 package jed
 
-import "slices"
+import (
+	"math/bits"
+	"slices"
+)
 
 // The shared rule (grammar.md §11) is independent of Go batch eligibility.
 // Map the source order to the first matching slot in the projected tuple.
@@ -61,6 +64,9 @@ func (r *typedReader) distinctFits(budget int64) bool {
 	// The set, sorter and final spool now all use projected tuples.
 	// Even if every key is unique the output fits unless the projection
 	// repeats a column. Bound repeats before any key charge or set insert.
+	if memoryEntry > memoryRow {
+		return false
+	}
 	var used uint64
 	for _, e := range r.plan.projections {
 		bit := uint64(1) << e.index
@@ -95,36 +101,72 @@ func (r *typedReader) distinct(m *costMeter, bounded bool) (emitter, error) {
 	return r.ordered(m)
 }
 
-// The membership set owns its encoding, so a single scratch key serves
-// the entire scan. Never enumerate the set to recover first occurrences.
-// Clear duplicates in this reader's private selection. The ordinary sort
-// can then allocate exactly one position per survivor.
+// Probe with a borrowed span or tuple scratch. Only the first occurrence
+// needs an owned string. The full bytes distinguish even hash collisions.
+func insertDistinctBytes(seen map[string]struct{}, key []byte) bool {
+	if _, exists := seen[string(key)]; exists {
+		return false
+	}
+	seen[string(key)] = struct{}{}
+	return true
+}
+
+// Only admitted resident readers reach this point. No query or cost
+// ceiling is active and distinctFits bounds the set if spill is possible.
+// Preserve the first source position, never the normalized lookup key.
 func (r *typedReader) deduplicate(m *costMeter) error {
-	seen := newStateMap(r.env.exec)
-	defer seen.close()
-	key := make(storedRow, len(r.plan.projections))
-	for pos := range r.source.n {
-		if !r.selectedAt(pos) {
+	keys := r.plan.projections
+	words := make(map[uint64]struct{})
+	spans := make(map[string]struct{})
+	var nullSeen bool
+	var tuple tupleKey
+	if len(keys) > 1 {
+		tuple.parts = make([]tuplePart, len(keys))
+	}
+	for k, sel := range r.selected {
+		if sel == [4]uint64{} {
 			continue
 		}
-		if err := m.PollStep(); err != nil {
-			return err
+		block := &r.source.blocks[k]
+		first := &block.columns[keys[0].index]
+		var fixed [typedBatchRows]uint64
+		if len(keys) > 1 {
+			for j, e := range keys {
+				tuple.parts[j].loadColumn(&block.columns[e.index], block.rows)
+			}
+		} else if first.class != layoutVarbytes {
+			first.groupWords(block.rows, &fixed)
 		}
-		for j, e := range r.plan.projections {
-			c, at := r.source.slot(pos, e.index)
-			key[j] = c.value(at)
-		}
-		if err := chargeHashKeys(m, key); err != nil {
-			return err
-		}
-		inserted, err := seen.insert(key)
-		if err != nil {
-			return err
-		}
-		if !inserted {
-			i := pos % typedBatchRows
-			r.selected[pos/typedBatchRows][i/64] &^= uint64(1) << (63 - i%64)
-			r.count--
+		for j, w := range sel {
+			for live := bits.Reverse64(w); live != 0; live &= live - 1 {
+				if err := m.PollStep(); err != nil {
+					return err
+				}
+				i := j*64 + bits.TrailingZeros64(live)
+				var inserted bool
+				switch {
+				case len(keys) > 1:
+					size := tuple.encodeBatch(i)
+					m.Charge(size * costs.HashKey)
+					inserted = insertDistinctBytes(spans, tuple.scratch)
+				case first.missing(i):
+					inserted = !nullSeen
+					nullSeen = true
+				case first.class == layoutVarbytes:
+					key := first.text[i]
+					m.Charge(int64(len(key)) * costs.HashKey)
+					inserted = insertDistinctBytes(spans, key)
+				default:
+					// A word assignment needs only one map probe, even on a miss.
+					before := len(words)
+					words[fixed[i]] = struct{}{}
+					inserted = len(words) != before
+				}
+				if !inserted {
+					r.selected[k][j] &^= uint64(1) << (63 - i%64)
+					r.count--
+				}
+			}
 		}
 	}
 	return nil

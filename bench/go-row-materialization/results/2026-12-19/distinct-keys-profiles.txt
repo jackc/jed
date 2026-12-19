@@ -1,0 +1,85 @@
+BenchmarkTypedDistinct/Dedup, CPU 0, 2s per profile, go tool pprof -top
+
+File: keyprobe-before.test
+Build ID: 365f81e160c76877ebf8356b16eb2e000c3a69e3
+Type: alloc_objects
+Time: 2026-12-19 10:06:03 CST
+Showing nodes accounting for 45810360, 99.87% of 45869508 total
+Dropped 37 nodes (cum <= 229347)
+Showing top 10 nodes out of 13
+      flat  flat%   sum%        cum   cum%
+  30671315 66.87% 66.87%   30671315 66.87%  strings.(*Builder).WriteByte (inline)
+  15139045 33.00% 99.87%   15139045 33.00%  internal/strconv.FormatInt
+         0     0% 99.87%   30671315 66.87%  github.com/jackc/jed/impl/go.(*rowKeyBuilder).WriteByte (inline)
+         0     0% 99.87%   45154991 98.44%  github.com/jackc/jed/impl/go.(*stateMap).get
+         0     0% 99.87%   45855260   100%  github.com/jackc/jed/impl/go.(*stateMap).insert
+         0     0% 99.87%     700269  1.53%  github.com/jackc/jed/impl/go.(*stateMap).put
+         0     0% 99.87%   45866183   100%  github.com/jackc/jed/impl/go.(*typedReader).deduplicate
+         0     0% 99.87%   45866183   100%  github.com/jackc/jed/impl/go.BenchmarkTypedDistinct.func3
+         0     0% 99.87%   45810360 99.87%  github.com/jackc/jed/impl/go.makeRowKey
+         0     0% 99.87%   45810360 99.87%  github.com/jackc/jed/impl/go.writeRowKey
+
+File: keyprobe-before.test
+Build ID: 365f81e160c76877ebf8356b16eb2e000c3a69e3
+Type: cpu
+Time: 2026-12-19 10:06:01 CST
+Duration: 2.41s, Total samples = 2410ms (  100%)
+Showing nodes accounting for 1510ms, 62.66% of 2410ms total
+Dropped 53 nodes (cum <= 12.05ms)
+Showing top 15 nodes out of 61
+      flat  flat%   sum%        cum   cum%
+     210ms  8.71%  8.71%      810ms 33.61%  runtime.mapaccess2_faststr
+     130ms  5.39% 14.11%      420ms 17.43%  runtime.mallocgcTinySC2
+     120ms  4.98% 19.09%      120ms  4.98%  internal/runtime/maps.ctrlGroup.matchH2 (inline)
+     120ms  4.98% 24.07%      120ms  4.98%  memeqbody
+     120ms  4.98% 29.05%      120ms  4.98%  runtime.tryDeferToSpanScan
+     110ms  4.56% 33.61%      110ms  4.56%  internal/runtime/maps.mix (inline)
+     100ms  4.15% 37.76%      100ms  4.15%  runtime.memmove
+      90ms  3.73% 41.49%      480ms 19.92%  runtime.growslice
+      90ms  3.73% 45.23%      200ms  8.30%  runtime.wbBufFlush1
+      80ms  3.32% 48.55%      280ms 11.62%  internal/strconv.FormatInt
+      80ms  3.32% 51.87%      690ms 28.63%  strings.(*Builder).WriteByte (inline)
+      70ms  2.90% 54.77%       70ms  2.90%  internal/runtime/maps.(*groupReference).key (inline)
+      70ms  2.90% 57.68%      120ms  4.98%  runtime.gcmarknewobject
+      60ms  2.49% 60.17%     2390ms 99.17%  github.com/jackc/jed/impl/go.(*typedReader).deduplicate
+      60ms  2.49% 62.66%       60ms  2.49%  internal/runtime/maps.(*groupsReference).group (inline)
+
+File: keyprobe-after.test
+Build ID: a5bcaa1edee05f94c13690c6be1e6b4e838d55f6
+Type: alloc_objects
+Time: 2026-12-19 10:15:32 CST
+Showing nodes accounting for 275955, 99.76% of 276621 total
+Dropped 22 nodes (cum <= 1383)
+      flat  flat%   sum%        cum   cum%
+    253613 91.68% 91.68%     253613 91.68%  github.com/jackc/jed/impl/go.(*typedReader).deduplicate
+     16384  5.92% 97.61%      22422  8.11%  github.com/jackc/jed/impl/go.BenchmarkTypedDistinct
+      5958  2.15% 99.76%       5958  2.15%  github.com/jackc/jed/impl/go.(*batchColumn).put
+         0     0% 99.76%       6038  2.18%  github.com/jackc/jed/impl/go.(*typedRelation).appendRow
+         0     0% 99.76%     253613 91.68%  github.com/jackc/jed/impl/go.BenchmarkTypedDistinct.func3.func1
+         0     0% 99.76%     276035 99.79%  testing.(*B).run1.func1
+         0     0% 99.76%     276035 99.79%  testing.(*B).runN
+
+File: keyprobe-after.test
+Build ID: a5bcaa1edee05f94c13690c6be1e6b4e838d55f6
+Type: cpu
+Time: 2026-12-19 10:15:29 CST
+Duration: 2.42s, Total samples = 2.43s (100.26%)
+Showing nodes accounting for 2.38s, 97.94% of 2.43s total
+Dropped 27 nodes (cum <= 0.01s)
+Showing top 15 nodes out of 23
+      flat  flat%   sum%        cum   cum%
+     0.79s 32.51% 32.51%      1.79s 73.66%  runtime.mapassign_fast64
+     0.42s 17.28% 49.79%      2.42s 99.59%  github.com/jackc/jed/impl/go.(*typedReader).deduplicate
+     0.41s 16.87% 66.67%      0.41s 16.87%  internal/runtime/maps.ctrlGroup.matchH2 (inline)
+     0.25s 10.29% 76.95%      0.25s 10.29%  internal/runtime/maps.(*groupReference).key (inline)
+     0.12s  4.94% 81.89%      0.12s  4.94%  github.com/jackc/jed/impl/go.(*batchColumn).missing (inline)
+     0.11s  4.53% 86.42%      0.11s  4.53%  internal/runtime/maps.mix (inline)
+     0.10s  4.12% 90.53%      0.10s  4.12%  internal/runtime/maps.bitset.first (inline)
+     0.05s  2.06% 92.59%      0.07s  2.88%  github.com/jackc/jed/impl/go.(*batchColumn).order64@simd256
+     0.04s  1.65% 94.24%      0.04s  1.65%  internal/runtime/maps.makeProbeSeq (inline)
+     0.03s  1.23% 95.47%      0.03s  1.23%  internal/runtime/maps.ctrlGroup.matchEmptyOrDeleted (inline)
+     0.02s  0.82% 96.30%      0.02s  0.82%  github.com/jackc/jed/impl/go.(*batchColumn).integer (inline)
+     0.02s  0.82% 97.12%      0.02s  0.82%  math/bits.Reverse64 (inline)
+     0.02s  0.82% 97.94%      0.02s  0.82%  runtime.memmove
+         0     0% 97.94%      0.07s  2.88%  github.com/jackc/jed/impl/go.(*batchColumn).groupWords
+         0     0% 97.94%      2.42s 99.59%  github.com/jackc/jed/impl/go.BenchmarkTypedDistinct.func3.func1

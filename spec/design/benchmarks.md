@@ -4181,10 +4181,17 @@ For [resident DISTINCT](go-typed-execution.md#resident-select-distinct),
 `mise run bench:go-distinct` times duplicate detection and position sorting
 separately on the same 10,000 resident rows. SortAll and SortSurvivors
 build and sort position vectors from prepared selection bitmaps containing
-all rows and the 102 first occurrences respectively. The `control_distinct_*`
+all rows and the 102 first occurrences respectively. The membership
+benchmarks isolate fixed-width, text and mixed keys, unique integers
+and the ordinary spill-capable set on prepared rows. The `control_distinct_*`
 queries in `bench:go-controls` include the producer and result handling.
 Compare `count` with `sort_count` to add ordering to the same deduplication,
 and `order` with `group` to compare two ways of returning the same keys.
+The `text`, `tuple` and `computed` controls use a common three-column CTE
+and count the result to limit output overhead. They cover four text
+keys, 408 integer/text pairs and 10,000 computed integers respectively.
+Compare `tuple` with `group_tuple` to check the shared tuple encoder
+on the equivalent GROUP BY query.
 
 The [Go executor audit](../../bench/go-row-materialization/results/2026-12-18/report.md)
 includes paired timings, CPU and allocation profiles, a comparison-loop

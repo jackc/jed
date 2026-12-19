@@ -308,25 +308,12 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 	} else {
 		t := f.tuple
 		for k, x := range g.keyExprs {
-			if col := &r.batch.columns[x.slot]; col.class != layoutVarbytes {
-				col.groupWords(n, &t.parts[k].words)
-			}
+			t.parts[k].loadColumn(&r.batch.columns[x.slot], n)
 		}
 		for j, w := range active {
 			for mask := bits.Reverse64(w); mask != 0; mask &= mask - 1 {
 				i := j*64 + bits.TrailingZeros64(mask)
-				t.scratch = t.scratch[:0]
-				var size int64
-				for k, x := range g.keyExprs {
-					col := &r.batch.columns[x.slot]
-					if col.class == layoutVarbytes {
-						size += t.text(col.text[i])
-					} else if col.nulls[i/8]&(0x80>>(i%8)) != 0 {
-						t.scratch = append(t.scratch, 0)
-					} else {
-						t.word(t.parts[k].words[i])
-					}
-				}
+				size := t.encodeBatch(i)
 				f.hashCharge += size * costs.HashKey
 				id, ok := t.index[string(t.scratch)]
 				if !ok {
@@ -383,6 +370,34 @@ func (g *pipelineGroups) accumulate(r *typedReader, kept int) error {
 	}
 	g.resident += d.growth
 	return nil
+}
+
+// GROUP BY and resident DISTINCT probe the same typed tuple encoding.
+// Normalize each fixed-width column once per block.
+func (part *tuplePart) loadColumn(c *batchColumn, n int) {
+	part.column = c
+	if c.class != layoutVarbytes {
+		c.groupWords(n, &part.words)
+	}
+}
+
+// Return the text payload bytes charged to this candidate. Framing
+// bytes are private to the map and never affect the logical charge.
+func (t *tupleKey) encodeBatch(i int) int64 {
+	t.scratch = t.scratch[:0]
+	var size int64
+	for j := range t.parts {
+		part := &t.parts[j]
+		c := part.column
+		if c.class == layoutVarbytes {
+			size += t.text(c.text[i])
+		} else if c.missing(i) {
+			t.scratch = append(t.scratch, 0)
+		} else {
+			t.word(part.words[i])
+		}
+	}
+	return size
 }
 
 func (c *batchColumn) groupWords(n int, words *[typedBatchRows]uint64) {

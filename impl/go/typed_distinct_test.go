@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -27,6 +28,10 @@ func TestLeafTypedDistinct(t *testing.T) {
 			{cte + "SELECT DISTINCT k,tag,k FROM c WHERE flag OR flag IS NULL ORDER BY k LIMIT 390 OFFSET 32", true},
 			{cte + "SELECT DISTINCT k,tag FROM c ORDER BY tag DESC,k OFFSET 3000", true},
 			{cte + "SELECT DISTINCT x FROM c WHERE id<0", true},
+			{cte + "SELECT DISTINCT x FROM c ORDER BY x", true},
+			{cte + "SELECT DISTINCT flag FROM c WHERE k IS NULL", true},
+			{cte + "SELECT DISTINCT tag FROM c ORDER BY tag", true},
+			{cte + "SELECT DISTINCT tag,k,tag FROM c WHERE flag ORDER BY k", true},
 			{cte + "SELECT DISTINCT id FROM c ORDER BY id DESC LIMIT 10 OFFSET 998", true},
 			{cte + "SELECT count(*),count(k) FROM (SELECT DISTINCT k FROM c) d", true},
 			{cte + "SELECT count(k) FROM (SELECT DISTINCT k FROM c ORDER BY k) d", true},
@@ -58,6 +63,72 @@ func TestLeafTypedDistinct(t *testing.T) {
 			if tc.path && (paths.materializedRows != wantRows || (paths.ordered > 0) != strings.Contains(tc.sql, "ORDER BY")) {
 				t.Errorf("%q %s: unexpected materialization or ordering: %+v", file, tc.sql, paths)
 			}
+		}
+	}
+}
+
+// Compare exact first-occurrence masks and charges, including samples that
+// SQL cannot distinguish on output (NaN payloads and the sign of zero).
+func TestLeafTypedDistinctKeys(t *testing.T) {
+	src := &typedRelation{types: []colType{
+		{Scalar: scalarInt16},
+		{Scalar: scalarInt32},
+		{Scalar: scalarInt64},
+		{Scalar: scalarBool},
+		{Scalar: scalarFloat32},
+		{Scalar: scalarFloat64},
+		{Scalar: scalarText},
+		{Scalar: scalarText},
+	}}
+	floats := []float64{math.Copysign(0, -1), 0, math.NaN(), math.Float64frombits(0xfff8000000000123), math.Inf(-1), math.Inf(1), -3.25}
+	texts := []Value{NullValue(), TextValue(""), TextValue("a|b"), TextValue("a"), TextValue(strings.Repeat("東", 50))}
+	tails := []Value{TextValue(""), NullValue(), TextValue("c"), TextValue("b|c"), TextValue("|")}
+	for i := range 3*typedBatchRows + 17 {
+		f := floats[i%len(floats)]
+		j := i % len(texts)
+		row := storedRow{
+			IntValue(math.MinInt16 + int64(i%3)), IntValue(math.MaxInt32 - int64(i%7)), IntValue(math.MinInt64 + int64(i%9)),
+			BoolValue(i%2 == 0), Float32Value(float32(f)), Float64Value(f), texts[j], tails[j],
+		}
+		if i%11 == 0 {
+			clear(row)
+		}
+		src.appendRow(row)
+	}
+	for _, cols := range [][]int{{0}, {1}, {2}, {3}, {4}, {5}, {6}, {6, 7}, {6, 5, 3, 6}, {0, 1, 2, 3, 4, 5, 6, 7}} {
+		r := typedReader{source: src, plan: &selectPlan{}, selected: make([][4]uint64, len(src.blocks))}
+		for _, j := range cols {
+			r.plan.projections = append(r.plan.projections, &rExpr{kind: reColumn, index: j})
+		}
+		want := make([][4]uint64, len(src.blocks))
+		seen := make(map[string]bool)
+		key := make(storedRow, len(cols))
+		ref := newMeter()
+		for pos := range src.n {
+			k, i := pos/typedBatchRows, pos%typedBatchRows
+			if k == 1 || pos%13 == 0 {
+				continue
+			}
+			bit := uint64(1) << (63 - i%64)
+			r.selected[k][i/64] |= bit
+			r.count++
+			for j, col := range cols {
+				key[j] = src.blocks[k].columns[col].value(i)
+			}
+			if err := chargeHashKeys(ref, key); err != nil {
+				t.Fatal(err)
+			}
+			if s := distinctRowKey(key); !seen[s] {
+				seen[s] = true
+				want[k][i/64] |= bit
+			}
+		}
+		m := newMeter()
+		if err := r.deduplicate(m); err != nil {
+			t.Fatal(err)
+		}
+		if r.count != len(seen) || !slices.Equal(r.selected, want) || m.Accrued != ref.Accrued {
+			t.Errorf("slots %v: got %d keys, cost %d, mask %x, want %d, %d, %x", cols, r.count, m.Accrued, r.selected, len(seen), ref.Accrued, want)
 		}
 	}
 }
@@ -117,13 +188,19 @@ func BenchmarkTypedDistinct(b *testing.B) {
 	s.engine.spill = &joinTestSpill{}
 	s.setWorkMemRaw(1 << 24)
 	p := &selectPlan{distinct: true, projections: []*rExpr{{kind: reColumn, index: 1}}, order: []orderSlot{{idx: 1}}}
-	r := &typedReader{env: &evalEnv{exec: s.engine}, plan: p, source: &typedRelation{types: []colType{{Scalar: scalarInt32}, {Scalar: scalarInt32}}}}
+	r := &typedReader{env: &evalEnv{exec: s.engine}, plan: p, source: &typedRelation{types: []colType{
+		{Scalar: scalarInt32}, {Scalar: scalarInt32}, {Scalar: scalarText}, {Scalar: scalarFloat64},
+	}}}
+	tags := []Value{NullValue(), TextValue(""), TextValue("東京"), TextValue(strings.Repeat("x", 170))}
+	unique := make([]storedRow, 10000)
 	for i := 1; i <= 10000; i++ {
 		v := IntValue(int64(i%101 - 50))
 		if i%19 == 0 {
 			v = NullValue()
 		}
-		r.source.appendRow(storedRow{IntValue(int64(i)), v})
+		id := IntValue(int64(i))
+		unique[i-1] = storedRow{id}
+		r.source.appendRow(storedRow{id, v, tags[i%len(tags)], Float64Value(float64(i%101) / 7)})
 	}
 	r.count = r.source.n
 	m := newMeter()
@@ -145,18 +222,42 @@ func BenchmarkTypedDistinct(b *testing.B) {
 		copy(r.selected, all)
 		r.count = r.source.n
 	}
-	b.Run("Dedup", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			reset()
-			if err := r.deduplicate(m); err != nil || r.count != 102 {
-				b.Fatalf("distinct: %d %v", r.count, err)
-			}
+	benchKeys := func(name string, want int, slots ...int) {
+		p.projections = nil
+		for _, slot := range slots {
+			p.projections = append(p.projections, &rExpr{kind: reColumn, index: slot})
 		}
-	})
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				reset()
+				if err := r.deduplicate(m); err != nil || r.count != want {
+					b.Fatalf("distinct: %d, want %d, err %v", r.count, want, err)
+				}
+			}
+		})
+	}
+	benchKeys("Unique", 10000, 0)
+	benchKeys("Text", 4, 2)
+	benchKeys("Float", 101, 3)
+	benchKeys("Tuple", 102*4, 1, 2)
+	benchKeys("Dedup", 102, 1)
 	reset()
 	if err := r.deduplicate(m); err != nil || r.count != 102 {
 		b.Fatalf("distinct: %d %v", r.count, err)
 	}
 	b.Run("SortSurvivors", benchSort)
+	// Isolate membership on the ordinary row path before its first spill.
+	b.Run("RowUnique", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			seen := newStateMap(s.engine)
+			for _, row := range unique {
+				if ok, err := seen.insert(row); err != nil || !ok {
+					b.Fatalf("insert: %t %v", ok, err)
+				}
+			}
+			seen.close()
+		}
+	})
 }
