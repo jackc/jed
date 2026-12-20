@@ -1420,3 +1420,62 @@ The hash join NoREC scenario compares both filtered joins against wrapped
 keys that force nested loops. Go tests compare row execution with typed
 execution across spill boundaries, cancellation, residual errors,
 EXPLAIN ANALYZE and active limits.
+
+## Writing inline pipelines into materialized relations
+
+An eligible LIMIT pipeline can end at an owned relation. The final
+projection uses the same filter and window logic as an intermediate
+stage. Its remaining LIMIT bounds the next scan along with the other
+windows. Transfer selected slots in result order into dense blocks,
+copying text across the producer lifetime. Readers share the immutable
+blocks and keep separate selections.
+
+Keep the [pipeline checkpoints](cost.md#limit-across-one-inline-relation)
+and [output admissions](memory.md#51-reserve-points). Before committing
+a window under a query memory limit, check that all its selected rows
+will fit. A potential rejection or expression failure leaves the cursor,
+windows and charges at the previous batch boundary. Resume ordered
+pulls there to admit each row or report the first error. A cost ceiling
+also uses ordered pulls. No intermediate relation is admitted for the
+transient producer rows. Materialization still finishes before readers
+run and each CTE reference still pays its scan.
+
+### Pipeline write measurements
+
+[Paired observations](../../bench/go-row-materialization/results/2026-12-20/pipeline-writes.tsv)
+compare `31ea92a81` with this change on Linux amd64, Go 1.28rc1, CGO
+disabled, CPU 0. Medians cover six alternating pairs of the
+[Go controls](benchmarks.md#go-execution-controls). Both builds executed
+the same MATERIALIZED queries.
+
+| Materialized pipeline | Before ms | After ms | Speedup | Allocated MB per query, before → after |
+|---|---:|---:|---:|---:|
+| Numeric chain, 38,000 rows | 7.47 | 2.63 | 2.84× | 8.35 → 0.99 |
+| Text chain, 63,000 rows | 22.73 | 8.72 | 2.61× | 20.33 → 5.11 |
+| Numeric, 8,000 rows, one reader | 1.09 | 0.21 | 5.10× | 1.84 → 0.17 |
+| Numeric, 8,000 rows, two readers | 1.17 | 0.29 | 4.02× | 1.90 → 0.22 |
+| ABS, 8,000 rows, ordered pulls | 1.07 | 0.91 | 1.18× | 1.84 → 1.13 |
+
+Separate instrumented builds counted calls per query, after warmup.
+The numeric chain went from 38,000 `typedRelation.appendRow` calls
+to zero, 166,230 `batchColumn.value` calls to 64 and 401,573
+`rExpr.eval` calls to 325. The text chain went from 63,000 row appends
+and 275,127 cell conversions to zero of each. ABS still required all
+8,000 row appends. Appending each row as it arrives saves the temporary
+slice of result rows even on that path.
+
+The fully inline numeric and text queries took 1.83 and 4.99 ms on the
+new build and matched their materialized counterparts on rows and
+checksums. Owning the result, copying text and scanning the CTE remain
+measurable costs. All 108 before/after comparisons matched on rows,
+checksums and fingerprints. The executable text section grew 1,856 bytes.
+The five controls that slowed in short runs were within 0.7% of baseline
+in six longer pairs (`long`). Monitor the inline floating-point chain,
+which took 0.6% longer and was slower in all six longer pairs.
+
+The [window cases](../conformance/suites/subquery/pipeline_chain.test)
+and [limit cases](../conformance/suites/subquery/pipeline_chain_limits.test)
+exercise shared selections, demand and admission order. PostgreSQL
+can evaluate a skipped projection or stop a materialized CTE at the
+first pull. The [oracle ledger](../conformance/oracle_overrides.toml)
+records the observed differences under the existing jed rules.

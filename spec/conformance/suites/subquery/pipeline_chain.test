@@ -97,3 +97,25 @@ NULL
 1
 0
 34
+
+# A single materialized output after two inline windows. All three readers see
+# the same five rows (10, 9, 8, 7, 6), including the empty and NULL spans.
+query IIT nosort
+WITH a AS (SELECT id,tag FROM pipe_c ORDER BY id DESC LIMIT 10 OFFSET 1),
+     b AS (SELECT id,tag FROM a LIMIT 8 OFFSET 1),
+     c AS MATERIALIZED (SELECT id*2 AS v,tag,tag AS dup FROM b LIMIT 5)
+SELECT (SELECT sum(v) FROM c WHERE tag IS NULL OR tag=''),
+       (SELECT count(dup) FROM c WHERE v>14),
+       (SELECT max(dup) FROM c WHERE tag LIKE '東%')
+----
+30
+2
+東京
+
+# OFFSET skips the first division and the outer LIMIT protects the
+# producer from the next one. The materialized output is complete.
+query I nosort
+WITH c AS MATERIALIZED (SELECT 12/(id-1) AS v FROM (SELECT id,1/(id-5) AS z FROM pipe_c ORDER BY id) a LIMIT 3 OFFSET 1)
+SELECT sum(v) FROM c
+----
+22

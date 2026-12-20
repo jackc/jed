@@ -533,8 +533,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     share a bounded scratch buffer across buckets of a larger sort.
     [Filtered hash joins](spec/design/go-typed-execution.md#filtered-base-inputs-to-resident-hash-joins)
     keep surviving base rows in typed blocks on either input.
+    [Materialized pipelines](spec/design/go-typed-execution.md#writing-inline-pipelines-into-materialized-relations)
+    write selected projections directly into owned blocks.
     Next from the [post-radix review](bench/go-row-materialization/results/2026-12-20/report.md)
-    are direct pipeline writes into owned blocks and residual predicates.
+    is ordered evaluation of residual predicates on typed inputs.
 
 ---
 

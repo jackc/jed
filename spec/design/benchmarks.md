@@ -4199,6 +4199,15 @@ a residual condition and ordered output. For 64-bit extrema compare
 `control_wide_all` (100%). The four bigint controls share their data.
 The last reads a column with no missing values to exercise full batches.
 
+For [materialized pipeline writes](go-typed-execution.md#writing-inline-pipelines-into-materialized-relations),
+compare `full_scan_chainpipe_materialized` with `full_scan_chainpipe_group`
+and `full_scan_textpipe_materialized` with `full_scan_textpipe_group`.
+Each pair differs only in the middle CTE's materialization directive.
+The numeric and text cases retain up to 38,000 and 63,000 rows
+respectively. `control_pipeline_owned` and `control_pipeline_shared`
+write 8,000 rows for one and two readers. `control_pipeline_abs`
+exercises the ordered row path for an unsupported output expression.
+
 For [filtered hash joins](go-typed-execution.md#filtered-base-inputs-to-resident-hash-joins),
 `control_join_base` counts 40,000 matches across two 10,000-row tables.
 `control_join_pushed`, `control_join_other` and `control_join_both`

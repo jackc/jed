@@ -280,6 +280,8 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 		return relationBuffer{}, 0, err
 	}
 	switch em.mode {
+	case emitPipeline:
+		_, err = em.pipeline.drain(dest)
 	case emitTyped:
 		err = em.typed.drain(dest, m, em.end)
 	case emitColumnar:
@@ -657,11 +659,7 @@ func (p *typedProjection) next(m *costMeter, dest *typedRelation) ([]Value, erro
 				}
 				m.Charge(cost)
 				if dest != nil {
-					cols, at := dest.appendSlot()
-					for j, x := range p.roots {
-						cols[j].retain(at, &p.batch.columns[x.slot], i)
-					}
-					return nil, dest.admitLast(m)
+					return nil, p.retainOutput(dest, i, m)
 				}
 				out := make([]Value, len(p.roots))
 				for j, x := range p.roots {
@@ -690,6 +688,14 @@ func (p *typedProjection) next(m *costMeter, dest *typedRelation) ([]Value, erro
 		p.at = 0
 	}
 	return nil, nil
+}
+
+func (r *typedReader) retainOutput(dest *typedRelation, i int, m *costMeter) error {
+	cols, at := dest.appendSlot()
+	for j, x := range r.roots {
+		cols[j].retain(at, &r.batch.columns[x.slot], i)
+	}
+	return dest.admitLast(m)
 }
 
 func (p *typedProjection) drain(dest *typedRelation, m *costMeter, n int64) error {

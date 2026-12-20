@@ -314,23 +314,7 @@ func (db *engine) execCostedNWayJoin(plan *selectPlan, env *evalEnv, meter *cost
 func (em emitter) drainEager(db *engine, plan *selectPlan, outer []storedRow, params []Value, ctes cteCtx, rng *stmtRng, meter *costMeter) ([][]Value, error) {
 	switch em.mode {
 	case emitPipeline:
-		defer em.pipeline.child.close()
-		var out [][]Value
-		for {
-			row, ok, err := em.pipeline.next()
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				break
-			}
-			if err := meter.admitRow(row); err != nil {
-				return nil, err
-			}
-			out = append(out, row)
-		}
-		em.pipeline.record(db.explainActual)
-		return out, nil
+		return em.pipeline.drain(nil)
 	case emitTyped:
 		out := make([][]Value, 0, em.end)
 		for range em.end {

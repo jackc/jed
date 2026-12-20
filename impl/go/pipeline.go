@@ -2,25 +2,29 @@ package jed
 
 import "slices"
 
+type pipelineWindow struct {
+	skip, left int64 // -1 left means unlimited
+}
+
 // A single pull scan feeds the stages in producer order. Each stage
 // owns its window and output scratch until the next pull.
 type pipelineStage struct {
-	plan             *selectPlan
-	env              *evalEnv
-	row              storedRow
-	skip, left       int64 // -1 left means unlimited
+	plan *selectPlan
+	env  *evalEnv
+	row  storedRow
+	pipelineWindow
 	filterCost, cost int64
 }
 
 // The consumer reads the last stage's output, or the scan itself.
 type inlinePipeline struct {
-	child      streamingCursor
-	stages     []pipelineStage
-	scanRow    storedRow
-	plan       *selectPlan
-	env        *evalEnv
-	skip, left int64
-	input      []Value
+	child   streamingCursor
+	stages  []pipelineStage
+	scanRow storedRow
+	plan    *selectPlan
+	env     *evalEnv
+	pipelineWindow
+	input []Value
 	pipelineCosts
 }
 
@@ -104,7 +108,8 @@ func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*i
 		if len(body.order) != 0 {
 			return nil, nil
 		}
-		stage := pipelineStage{plan: body, env: inner, left: -1}
+		stage := pipelineStage{plan: body, env: inner}
+		stage.left = -1
 		if body.limit != nil {
 			stage.left = *body.limit
 		}
@@ -122,6 +127,7 @@ func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*i
 		plan: plan, env: env, stages: stages,
 		child: streamingCursor{eng: db, plan: body, env: inner, meter: m, limit: body.limit},
 	}
+	p.left = -1
 	if !plan.isAgg {
 		p.left = *plan.limit
 		if p.left == 0 {
@@ -175,6 +181,9 @@ func (db *engine) openPipeline(plan *selectPlan, env *evalEnv, m *costMeter) (*i
 // Every projected input consumes at most one position per stage. This
 // also bounds speculative reads by the smallest remaining window.
 func (p *inlinePipeline) demand(n int) int {
+	if p.left >= 0 && p.left < int64(n) {
+		n = int(p.left)
+	}
 	for i := range p.stages {
 		if left := p.stages[i].left; left >= 0 && left < int64(n) {
 			n = int(left)
@@ -280,6 +289,37 @@ func (p *inlinePipeline) next() ([]Value, bool, error) {
 		return out, true, nil
 	}
 	return nil, false, nil
+}
+
+// A collecting caller can keep a typed prefix even when the remaining
+// input requires ordered pulls. Only the final output owns storage.
+func (p *inlinePipeline) drain(dest *typedRelation) ([][]Value, error) {
+	defer p.child.close()
+	if dest != nil {
+		if err := p.runBatches(nil, nil, dest); err != nil {
+			return nil, err
+		}
+	}
+	var out [][]Value
+	for !p.child.done {
+		row, ok, err := p.next()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		if err := p.child.meter.admitRow(row); err != nil {
+			return nil, err
+		}
+		if dest != nil {
+			dest.appendRow(row)
+		} else {
+			out = append(out, row)
+		}
+	}
+	p.record(p.child.eng.explainActual)
+	return out, nil
 }
 
 func (p *inlinePipeline) record(profile *actualCostProfile) {

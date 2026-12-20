@@ -2532,3 +2532,33 @@ reason = "jed finishes WHERE before folding aggregate operands (cost.md §6.1). 
 file = "aggregates/decimal_sum_prefix.test"
 sql = "SELECT avg(9e131071) = 9e131071 FROM terms"
 reason = "PostgreSQL 18 raises 22003 when the total exceeds the numeric format cap. jed divides the uncapped total first so repeating an in-range value preserves its mean (decimal.md §2)."
+
+[[override]]
+file = "subquery/pipeline_chain.test"
+sql = "WITH c AS MATERIALIZED (SELECT 12/(id-1) AS v FROM (SELECT id,1/(id-5) AS z FROM pipe_c ORDER BY id) a LIMIT 3 OFFSET 1) SELECT sum(v) FROM c"
+reason = "jed skips the first projection and stops the producer after four rows (cost.md §3, LIMIT across one inline relation). PostgreSQL raises division by zero on this plan."
+
+[[override]]
+file = "subquery/pipeline_chain_limits.test"
+sql = "SELECT sum(w) FROM (SELECT v+1 AS w FROM (SELECT id*2 AS v FROM chain_t ORDER BY id) a LIMIT 3 OFFSET 1) AS b"
+reason = "The max_cost of 23 aborts on reaching the statement ceiling (cost.md §2). PostgreSQL has no corresponding cost guard."
+
+[[override]]
+file = "subquery/pipeline_chain_limits.test"
+sql = "SELECT sum(w) FROM (SELECT 12/(k-1) AS w FROM (SELECT id AS k FROM chain_t ORDER BY id) a LIMIT 2 OFFSET 1) b"
+reason = "The inline LIMIT skips the first projection before evaluation (cost.md §3). PostgreSQL evaluates the division on the skipped row."
+
+[[override]]
+file = "subquery/pipeline_chain_limits.test"
+sql = "SELECT sum(w+2147483647) FROM (SELECT v+0 AS w FROM (SELECT 1/(2-id) AS v FROM chain_t ORDER BY id) a) b LIMIT 0"
+reason = "jed computes the aggregate before slicing its output (cost.md §3). The first addition overflows. PostgreSQL skips the aggregate under LIMIT 0."
+
+[[override]]
+file = "subquery/pipeline_chain_limits.test"
+sql = "WITH a AS MATERIALIZED (SELECT 1/(2-id) AS v FROM chain_t ORDER BY id), b AS (SELECT v+0 AS w FROM a) SELECT sum(w+2147483647) FROM b"
+reason = "jed finishes the materialized CTE before the aggregate reads it (cte.md §3). PostgreSQL pulls on demand and overflows in the consumer before reaching the producer division."
+
+[[override]]
+file = "subquery/pipeline_chain_limits.test"
+sql = "WITH c AS MATERIALIZED (SELECT 1/(id-3) AS v FROM (SELECT id FROM chain_t ORDER BY id) a LIMIT 5) SELECT v FROM c LIMIT 1"
+reason = "jed fills the CTE before the first read (cte.md §3, memory.md §5.1). At 128 bytes the third projection divides by zero. At 127 the second row fails admission. PostgreSQL stops after the first row."

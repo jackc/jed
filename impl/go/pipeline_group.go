@@ -42,7 +42,7 @@ func (p *inlinePipeline) grouped() (emitter, error) {
 	var escaped *rowSpool
 	defer func() { g.own.closeAll(escaped) }()
 	defer g.charge.releaseAll()
-	if err := p.foldBatches(nil, &g); err != nil {
+	if err := p.runBatches(nil, &g, nil); err != nil {
 		return emitter{}, err
 	}
 	if !p.child.done {

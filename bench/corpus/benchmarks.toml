@@ -3234,6 +3234,23 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "full_scan_textpipe_materialized"
+description = "Materialize the filtered text pipeline before grouping"
+dataset = "scratch"
+kind = "query"
+sql = "WITH a AS (SELECT id,status AS tag,v*2 AS n FROM shipments ORDER BY id DESC LIMIT 93000 OFFSET 67), b AS MATERIALIZED (SELECT tag AS name,n+id AS w FROM a WHERE tag IS NULL OR tag LIKE 'sh%' OR n>0 LIMIT 63000 OFFSET 35) SELECT name,count(*),count(name),sum(z),min(z),max(z) FROM (SELECT name,w*2 AS z FROM b WHERE name IS NULL OR name<>'' OFFSET 17) c GROUP BY name ORDER BY name"
+warmup = 3
+iterations = 11
+seed = 4565
+expect_rows_per_iter = 4
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS shipments",
+  "CREATE TABLE shipments (id integer PRIMARY KEY, status text, k integer, v integer, w integer)",
+  "INSERT INTO shipments SELECT g, CASE WHEN g % 7 = 0 THEN NULL WHEN g % 3 = 0 THEN 'shipped' WHEN g % 5 = 0 THEN '東京' ELSE 'pending' END, (g % 64) * 4096, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 251 - 125 END, CASE WHEN g % 13 = 0 THEN NULL ELSE (g % 1001 - 500) * 3000001 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
 name = "full_scan_textpipe_tuple"
 description = "Group by projected text and integer keys with a residual ordering comparison"
 dataset = "scratch"
@@ -9077,6 +9094,57 @@ setup_sql = [
   "DROP TABLE IF EXISTS control_mixed",
   "CREATE TABLE control_mixed (id integer PRIMARY KEY, tag text, v integer)",
   "INSERT INTO control_mixed SELECT g, CASE WHEN g%11=0 THEN NULL ELSE 'tag' || (g%32)::text END, g%53 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_pipeline_owned"
+description = "Write an inline projection into a materialized CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH a1 AS (SELECT id,v FROM a ORDER BY id LIMIT 9500), c AS MATERIALIZED (SELECT id,v+1 AS z FROM a1 LIMIT 8000) SELECT sum(z) FROM c"
+warmup = 3
+iterations = 11
+seed = 6076
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_pipeline_shared"
+description = "Read one materialized pipeline twice with different selections"
+dataset = "scratch"
+kind = "query"
+sql = "WITH a1 AS (SELECT id,v FROM a ORDER BY id LIMIT 9500), c AS MATERIALIZED (SELECT id,v+1 AS z FROM a1 LIMIT 8000) SELECT (SELECT sum(z) FROM c WHERE z>0),(SELECT sum(z) FROM c WHERE z<0)"
+warmup = 3
+iterations = 11
+seed = 6077
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_pipeline_abs"
+description = "Materialize an inline pipeline with a row-evaluated projection"
+dataset = "scratch"
+kind = "query"
+sql = "WITH a1 AS (SELECT id,v FROM a ORDER BY id LIMIT 9500), c AS MATERIALIZED (SELECT id,abs(v) AS z FROM a1 LIMIT 8000) SELECT sum(z) FROM c"
+warmup = 3
+iterations = 11
+seed = 6078
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
 ]
 
 [[bench]]

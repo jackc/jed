@@ -7220,6 +7220,9 @@ def gen_leaf_pipeline_chain(seed)
     test = "v IS NULL OR v>500"
     tail = "GROUP BY g ORDER BY g"
     q(out, "IIIIII", "WITH a AS (#{scan}), b AS (#{middle}) #{fold} FROM (#{last}) c WHERE #{test} #{tail}", expected)
+    # Only the last window owns blocks. Compare this with both a fully
+    # inline fold and a separate materialization at every edge.
+    q(out, "IIIIII", "WITH a AS (#{scan}), b AS (#{middle}), c AS MATERIALIZED (#{last}) #{fold} FROM c WHERE #{test} #{tail}", expected)
     q(out, "IIIIII", "WITH a AS MATERIALIZED (#{scan}), b AS MATERIALIZED (#{middle}), c AS MATERIALIZED (#{last}) #{fold} FROM c WHERE CASE WHEN #{test} THEN TRUE ELSE FALSE END #{tail}", expected)
 
     # Even seeds mix unique plain spans with the repeated dictionary
@@ -7238,6 +7241,7 @@ def gen_leaf_pipeline_chain(seed)
       [s, bucket, group.size, s ? group.size : 0, values.empty? ? nil : values.sum].map(&str)
     end
     q(out, "TIIII", "WITH a AS (#{scan}), b AS (#{middle}) #{fold} FROM (#{last}) c #{tail}", expected)
+    q(out, "TIIII", "WITH a AS (#{scan}), b AS MATERIALIZED (#{middle}) #{fold} FROM (#{last}) c #{tail}", expected)
     control = middle.sub(test, "CASE WHEN #{test} THEN TRUE ELSE FALSE END")
     q(out, "TIIII", "WITH a AS MATERIALIZED (#{scan}), b AS MATERIALIZED (#{control}), c AS MATERIALIZED (#{last}) #{fold} FROM c #{tail}", expected)
 

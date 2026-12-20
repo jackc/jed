@@ -18,7 +18,7 @@ SELECT sum(w) FROM (SELECT v+1 AS w FROM (SELECT id*2 AS v FROM chain_t ORDER BY
 
 # max_cost: 23
 statement error 54P01
-SELECT sum(w) FROM (SELECT v+1 AS w FROM (SELECT id*2 AS v FROM chain_t ORDER BY id) a LIMIT 3 OFFSET 1) b
+SELECT sum(w) FROM (SELECT v+1 AS w FROM (SELECT id*2 AS v FROM chain_t ORDER BY id) a LIMIT 3 OFFSET 1) AS b
 
 # The inner LIMIT counts its last output even if the next stage rejects it.
 query I nosort
@@ -61,3 +61,13 @@ SELECT sum(w+2147483647) FROM (SELECT v+0 AS w FROM (SELECT 1/(2-id) AS v FROM c
 # A materialization fence forces the producer error first.
 statement error 22012
 WITH a AS MATERIALIZED (SELECT 1/(2-id) AS v FROM chain_t ORDER BY id), b AS (SELECT v+0 AS w FROM a) SELECT sum(w+2147483647) FROM b
+
+# Each owned output costs 64 bytes. Two successful admissions precede
+# the division by zero, even though the consumer would need only one row.
+# max_query_memory_bytes: 128
+statement error 22012
+WITH c AS MATERIALIZED (SELECT 1/(id-3) AS v FROM (SELECT id FROM chain_t ORDER BY id) a LIMIT 5) SELECT v FROM c LIMIT 1
+
+# max_query_memory_bytes: 127
+statement error 54P05
+WITH c AS MATERIALIZED (SELECT 1/(id-3) AS v FROM (SELECT id FROM chain_t ORDER BY id) a LIMIT 5) SELECT v FROM c LIMIT 1

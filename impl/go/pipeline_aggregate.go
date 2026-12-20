@@ -20,7 +20,7 @@ func (p *inlinePipeline) aggregate() (emitter, error) {
 		return emitter{}, err
 	}
 	accs := newAccsForSpecs(p.plan.aggSpecs, db.session.timeZone)
-	if err := p.foldBatches(accs, nil); err != nil {
+	if err := p.runBatches(accs, nil, nil); err != nil {
 		return emitter{}, err
 	}
 	// Resume at the first uncommitted record. This is also the complete
@@ -70,12 +70,13 @@ func foldPipelineRow(plan *selectPlan, accs []*acc, row storedRow, env *evalEnv,
 	return nil
 }
 
-// Prepare both sides before advancing the leaf cursor. A speculative
-// expression trap leaves this window untouched for ordered row pulls.
-func (p *inlinePipeline) foldBatches(accs []*acc, groups *pipelineGroups) error {
+// Drive one consumer: an aggregate, a group table or an owned projection.
+// Prepare the entire chain before advancing the leaf cursor so ordered
+// pulls can resume at the first uncommitted record.
+func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *typedRelation) error {
 	c := &p.child
 	m := c.meter
-	if c.done || c.profile != nil || !m.canBatchCosts() || c.eng.laneTools().relationsOff || c.scan.store.paging == nil {
+	if c.done || p.left == 0 || c.profile != nil || !m.canBatchCosts() || c.eng.laneTools().relationsOff || c.scan.store.paging == nil {
 		return nil
 	}
 	scan := compileTypedScan(c.plan, c.scan.store, c.env, c.offset)
@@ -135,7 +136,7 @@ func (p *inlinePipeline) foldBatches(accs []*acc, groups *pipelineGroups) error 
 		charge := int64(n)*costs.StorageRowRead + produced*(costs.RowProduced+scan.projectCost)
 		if produced > 0 {
 			// Above this bound an i32 SUM needs a checked prefix per row.
-			if c.produced+produced > math.MaxUint32 {
+			if dest == nil && c.produced+produced > math.MaxUint32 {
 				return nil
 			}
 			active = scan.batch.selected
@@ -152,12 +153,16 @@ func (p *inlinePipeline) foldBatches(accs []*acc, groups *pipelineGroups) error 
 			if count > 0 && groups != nil && !groups.evaluateKeys(r, &active) {
 				return nil
 			}
-			if count > 0 && !r.evaluate(&active) {
+			if dest == nil && count > 0 && !r.evaluate(&active) {
 				c.eng.laneTools().typed.replayed++
 				return nil
 			}
 		}
 		kept := selectedCount(&active)
+		if dest != nil && kept != 0 && m.queryMemoryActive() && !r.outputFits(dest, &active, m.query) {
+			c.eng.laneTools().typed.declinedBudget++
+			return nil
+		}
 		if groups != nil && kept != 0 && !groups.prepare(r, active, kept) {
 			c.eng.laneTools().typed.declinedBudget++
 			return nil
@@ -170,16 +175,19 @@ func (p *inlinePipeline) foldBatches(accs []*acc, groups *pipelineGroups) error 
 		}
 		m.Charge(charge)
 		if produced > 0 {
-			for i := range p.stages {
+			for i := range chain {
 				link := &chain[i]
+				if link.window == nil {
+					break
+				}
 				for range link.produced {
 					if err := m.PollStep(); err != nil {
 						return err
 					}
 				}
-				link.stage.skip -= int64(link.skipped)
-				if link.stage.left >= 0 {
-					link.stage.left -= int64(link.produced)
+				link.window.skip -= int64(link.skipped)
+				if link.window.left >= 0 {
+					link.window.left -= int64(link.produced)
 				}
 			}
 		}
@@ -192,9 +200,18 @@ func (p *inlinePipeline) foldBatches(accs []*acc, groups *pipelineGroups) error 
 		}
 		c.eng.laneTools().pipelineBatches++
 		if kept != 0 {
-			if groups != nil {
+			switch {
+			case dest != nil:
+				for i := range r.batch.rows {
+					if active[i/64]&(uint64(1)<<(63-i%64)) != 0 {
+						if err := r.retainOutput(dest, i, m); err != nil {
+							return err
+						}
+					}
+				}
+			case groups != nil:
 				err = groups.accumulate(r, kept)
-			} else {
+			default:
 				err = r.reduceBatch(accs, &active, kept, m)
 			}
 			if err != nil {
@@ -206,12 +223,31 @@ func (p *inlinePipeline) foldBatches(accs []*acc, groups *pipelineGroups) error 
 	return nil
 }
 
+// The batch must fit before committing any charges. Keep the real
+// reservations per row in retainOutput, including duplicate text slots.
+func (r *typedReader) outputFits(dest *typedRelation, active *[4]uint64, q queryAccount) bool {
+	left := q.limit - *q.used
+	for i := range r.batch.rows {
+		if active[i/64]&(uint64(1)<<(63-i%64)) == 0 {
+			continue
+		}
+		left -= dest.rowBytes()
+		for _, x := range r.roots {
+			left -= r.batch.columns[x.slot].payloadBytes(i)
+		}
+		if left < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // Each link borrows just the slots its reader references. Window changes
 // stay provisional until every downstream expression and group probe succeeds.
 type batchLink struct {
 	reader            *typedReader
 	inputs            []*batchColumn
-	stage             *pipelineStage // nil for the final aggregate reader
+	window            *pipelineWindow // nil for the final aggregate reader
 	skipped, produced int
 	cost              int64
 }
@@ -231,21 +267,24 @@ func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []ba
 		link := &chain[i]
 		plan, env := p.plan, p.env
 		if i < len(p.stages) {
-			link.stage = &p.stages[i]
-			plan, env = link.stage.plan, link.stage.env
+			stage := &p.stages[i]
+			link.window = &stage.pipelineWindow
+			plan, env = stage.plan, stage.env
+		} else if !plan.isAgg {
+			link.window = &p.pipelineWindow
 		}
 		r := bindTypedReader(plan, env, types)
 		if r == nil {
 			return nil
 		}
-		if link.stage == nil && groups != nil && !groups.bind(r, types) {
+		if link.window == nil && groups != nil && !groups.bind(r, types) {
 			return nil
 		}
 		link.reader = r
 		for _, in := range r.inputs {
 			link.inputs = append(link.inputs, &source.columns[roots[in.column].slot])
 		}
-		if link.stage != nil {
+		if i < len(p.stages) {
 			types = batchSchema(plan)
 			source, roots = &r.batch, r.roots
 		}
@@ -272,12 +311,12 @@ func (link *batchLink) prepare(active *[4]uint64, n, count int, reverse bool) bo
 		count = selectedCount(active)
 	}
 	link.produced = count
-	if link.stage == nil {
+	if link.window == nil {
 		return true
 	}
 	// demand already capped the batch at every remaining LIMIT.
-	if link.stage.skip > 0 {
-		link.skipped = int(min(link.stage.skip, int64(count)))
+	if link.window.skip > 0 {
+		link.skipped = int(min(link.window.skip, int64(count)))
 		link.produced -= link.skipped
 		left := link.skipped
 		for i, w := range active {

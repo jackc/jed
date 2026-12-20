@@ -426,3 +426,44 @@ func TestLeafTypedBareProjection(t *testing.T) {
 		}
 	}
 }
+
+// A materialized pipeline must finish before its first reader. Compare
+// ordered pulls with batch writes, including competing admission and arithmetic errors.
+func TestLeafTypedPipelineMaterialize(t *testing.T) {
+	s := laneSession(t, "pipeline_owned.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,v i32,s text,tag text)",
+		"INSERT INTO r SELECT g,CASE WHEN g%13=0 THEN NULL ELSE g%47-23 END,CASE WHEN g%5=0 THEN NULL WHEN g%7=0 THEN '' WHEN g<611 THEN '東京' ELSE 'x'||g::text END,'東京' FROM generate_series(1,1801) g",
+	})
+	tools := s.engine.session.lane
+	check := func(sql, prefix string, memory, ceiling int64, batched bool) {
+		t.Helper()
+		s.setMaxQueryMemoryBytesRaw(memory)
+		s.setMaxCostRaw(ceiling)
+		tools.relationsOff = true
+		want, wcost := laneMeteredOutcome(s, sql)
+		tools.relationsOff = false
+		b, n := tools.pipelineBatches, tools.relations
+		got, cost := laneMeteredOutcome(s, sql)
+		if got != want || cost != wcost || !strings.HasPrefix(got, prefix) {
+			t.Fatalf("%s memory=%d ceiling=%d: %.160s (%d), want %.160s (%d)", sql, memory, ceiling, got, cost, want, wcost)
+		}
+		if (tools.pipelineBatches-b >= 2) != batched || prefix == "cost" && tools.relations == n {
+			t.Errorf("%s: %d batches, %d relations", sql, tools.pipelineBatches-b, tools.relations-n)
+		}
+	}
+	const shared = "WITH a AS (SELECT id,v*2 AS z,s FROM r ORDER BY id DESC LIMIT 1651 OFFSET 37), b AS (SELECT z+id AS w,s,id FROM a WHERE z IS NULL OR z>0 LIMIT 731 OFFSET 42), c AS MATERIALIZED (SELECT id,s,s AS dup,coalesce(w,0) AS n FROM b WHERE id%3<>0 LIMIT 413 OFFSET 19) SELECT (SELECT sum(n) FROM c WHERE s IS NULL),(SELECT max(dup) FROM c WHERE n>0),(SELECT count(*) FROM c WHERE s='')"
+	check(shared, "cost", 0, 0, true)
+	check(shared, "cost", 1<<24, 0, true)
+	check(shared, "54P01", 0, 3000, false)
+	check("WITH c AS MATERIALIZED (SELECT 10/(id-1) AS q FROM (SELECT id,1/(id-703) AS v FROM r ORDER BY id) a LIMIT 701 OFFSET 1) SELECT count(*) FROM c", "cost", 0, 0, true)
+	check("WITH c AS MATERIALIZED (SELECT id,s FROM (SELECT id,s FROM r ORDER BY id DESC LIMIT 1221) a WHERE id>0 LIMIT 517 OFFSET 255) SELECT id,s FROM c ORDER BY id", "cost", 0, 0, true)
+	check("WITH c AS MATERIALIZED (SELECT abs(v) AS n FROM (SELECT v FROM r LIMIT 1441) a LIMIT 831) SELECT sum(n) FROM c", "cost", 0, 0, false)
+
+	// 807 outputs precede the division by zero. Both aliases owe their
+	// own payload bytes. Rejecting row 807 must win over row 808's trap.
+	const trap = "WITH c AS MATERIALIZED (SELECT 1/(id-811) AS q,tag,tag AS dup FROM (SELECT id,tag FROM r ORDER BY id LIMIT 1400) a LIMIT 1201 OFFSET 3) SELECT count(*) FROM c"
+	const size = 807 * (memoryRow + 3*memoryValue + 2*int64(len("東京")))
+	check(trap, "22012", size, 0, true)
+	check(trap, "54P05", size-1, 0, true)
+	check(shared, "54P05", 50000, 0, true)
+}
