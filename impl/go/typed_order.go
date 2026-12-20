@@ -142,7 +142,7 @@ func (r *typedReader) orderPositions(m *costMeter) ([]int, error) {
 		}
 	}
 	positions := h.items
-	slices.SortFunc(positions, compare)
+	src.sortPositions(positions, plan.order, compare)
 	r.env.exec.laneTools().typed.ordered++
 	return positions, nil
 }

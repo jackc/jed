@@ -525,6 +525,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     ordered prefix cost across cores and reuse equality sets in Go.
     [Window ordering and spools](spec/design/go-typed-execution.md#window-ordering-and-intermediate-spools)
     cover ROW_NUMBER over owned inputs and storage reuse in the blocking executor.
+    [Compact sort keys](spec/design/go-typed-execution.md#compact-sort-keys)
+    share the position vector across typed ORDER BY and ROW_NUMBER sorts.
 
 ---
 

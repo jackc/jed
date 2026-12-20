@@ -89,7 +89,7 @@ func (r *typedReader) rowNumber(m *costMeter) (emitter, error) {
 	result := len(r.source.types) - 1
 	for _, part := range parts {
 		if len(spec.order) > 0 {
-			slices.SortFunc(part, compare)
+			r.source.sortPositions(part, spec.order, compare)
 		}
 		for i, pos := range part {
 			if err := m.Step(); err != nil {

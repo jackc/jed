@@ -1,0 +1,40 @@
+# Cross a block boundary, collide on both long text and nearby wide integers,
+# and keep the same order for ROW_NUMBER and the final output.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.cte, query.set_returning, query.window, query.window_ranking, query.order_by, query.order_by_keys, query.order_by_topk, query.limit, query.offset, expr.arithmetic, expr.case, null.three_valued, types.i64, types.text
+
+statement ok
+CREATE TABLE t (id i64 PRIMARY KEY, k i64, s text)
+
+statement ok
+INSERT INTO t SELECT g, CASE WHEN g=1 THEN -8000000000000000000 WHEN g=2 THEN 8000000000000000000 WHEN g=3 THEN NULL ELSE 520-g END, CASE WHEN g=3 THEN NULL WHEN g=1 THEN '' WHEN g=2 THEN 'z' WHEN g%2=0 THEN 'abcdefghB' ELSE 'abcdefghA' END FROM generate_series(1,520) AS g
+
+query I nosort
+WITH c AS MATERIALIZED (SELECT id,k FROM t) SELECT id FROM c ORDER BY k NULLS FIRST OFFSET 516
+----
+6
+5
+4
+2
+
+query II nosort
+WITH c AS MATERIALIZED (SELECT id,k,s FROM t) SELECT id,row_number() OVER (ORDER BY s DESC NULLS LAST,k,id) FROM c ORDER BY s DESC NULLS LAST,k,id LIMIT 5 OFFSET 257
+----
+8
+258
+6
+259
+4
+260
+519
+261
+517
+262
+
+# Sort the retained top-K rows with an independent secondary direction.
+query I nosort
+WITH c AS MATERIALIZED (SELECT id,s FROM t) SELECT id FROM c ORDER BY s NULLS FIRST,id DESC LIMIT 4 OFFSET 258
+----
+7
+5
+520
+518

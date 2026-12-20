@@ -9279,6 +9279,91 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "control_key_pair"
+description = "Repeated nullable integer, descending tie breaker in a complete typed sort over 10,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v,id DESC OFFSET 9990"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_key_unique"
+description = "Shuffled unique integer in a complete typed sort over 10,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v OFFSET 9990"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,(g*7919)%10007-5003 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_key_wide"
+description = "Shuffled bigint spanning both signs in a complete typed sort over 10,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v DESC NULLS LAST,id OFFSET 9990"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v bigint)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE ((g*7919)%10007-5003)*1700000000000000::bigint END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_key_float"
+description = "Nullable double precision in a complete typed sort over 10,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v DESC NULLS LAST,id OFFSET 9990"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v double precision)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE ((g*7919)%10007-5003)::double precision/7 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_key_text"
+description = "Text with shared prefixes in a complete typed sort over 10,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v,id OFFSET 9990"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v text)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE 'item-' || ((g*7919)%10007)::text END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
 name = "control_win_top"
 description = "Final order without a window on 10,000 rows"
 dataset = "scratch"

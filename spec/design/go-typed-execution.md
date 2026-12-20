@@ -1142,8 +1142,71 @@ blocking case cumulative allocation attributed to ordering fell from
 2,457 to 435 MiB. Across passes, spool pushes still accounted for 32.8%
 of allocated bytes. These cumulative figures overlap.
 
-The next ordering experiment should measure compact comparison keys
-against the shared position comparator, including queries with no window.
 The remaining gap between the ordered CTE and the primary-key prefix
 also includes producing and charging 10,000 rows. Reducing that work
 would require a separate review of the prefix and CTE execution rules.
+
+### Compact sort keys
+
+The [order contract](grammar.md#10-order-by) uses input position to
+break a complete tie. Both typed ORDER BY and ROW_NUMBER temporarily
+pack the leading key into the unused bits of the existing position
+vector. There is no second key array. Top-K still admits candidates
+with the typed comparator. Only the retained positions reach the sorter.
+The logical [key charges](cost.md#sort_key--hash_key--per-row-key-work-in-sorts-grouping-and-dedup),
+reservation and release points stay the same.
+
+On 64-bit builds, check whether a vector of at least one batch (256
+positions) is already in order. Otherwise, for an eligible leading key:
+
+1. Reserve the low bits needed for the largest position in the **source**.
+   A sparse partition can reference the last row of a much larger CTE.
+   Keep the sign bit clear and a separate bit for NULL placement.
+2. Find the range of the non-NULL order words. Use sign-adjusted integers,
+   Boolean bits, float total order (including zero and NaN normalization)
+   or the first eight text bytes in big-endian order, padded with zeros.
+3. Pack the distance from the minimum for ASC or from the maximum for
+   DESC. Discard low bits only if the range exceeds the remaining space.
+   Sorting these integers puts equal prefixes in input order.
+4. Restore the positions. Within a tied run, compare the remaining keys
+   if the leading key is exact. For text or truncated words compare the
+   full order, including the leading key.
+
+Small vectors, 32-bit builds, leading fixed decimals, insufficient space
+and constant prefixes keep the ordinary typed comparator. Long shared
+text prefixes and very wide numeric ranges can leave substantial work
+for that comparator after the two passes over the leading column.
+
+#### Measurements
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-19/sortkeys.tsv)
+compare `2635f3cb9` with this change on Linux amd64, Go 1.28rc1, CPU 0,
+cgo disabled. Each entry below is the median time per complete SQL
+execution over 10,000 rows, returning ten. Each run used ten warmups
+and 80 iterations. The five ordinary sorts use OFFSET 9990 to isolate
+ordering from most output conversion.
+
+| Query | Before | After | Speedup |
+|---|---:|---:|---:|
+| Repeated nullable integer, descending secondary key | 1,707 µs | 588 µs | 2.90× |
+| Unique integer | 1,366 µs | 547 µs | 2.50× |
+| Wide bigint | 1,368 µs | 580 µs | 2.36× |
+| Double precision | 1,439 µs | 588 µs | 2.45× |
+| Text with shared prefixes | 2,036 µs | 1,173 µs | 1.74× |
+| ROW_NUMBER, matching final order | 1,751 µs | 639 µs | 2.74× |
+| ROW_NUMBER, different final order | 1,839 µs | 717 µs | 2.57× |
+
+All seven improved in every pair. Across 15 cases all 90 comparisons
+matched checksums and row counts. Median allocations per execution
+rounded to the same count in each case. Executable code grew by 2,656
+bytes (0.024%). Small top-ten and mixed top-ten took 1.0% and 1.3%
+longer, respectively. Small window partitions took 0.5% longer and the
+ordered CTE took 0.7% less time. The largest slowdown among the controls
+was 2.3% on COUNT(DISTINCT), which does not use this sorter.
+
+Separate 600-execution CPU profiles put typed position comparisons at
+73% of matching-window samples before and 15% after, 86% and 16% on
+the integer pair, and 62% and 22% on text. The matching-window profile
+attributed 30% to integer sort partitioning after packing. These are
+sampled shares of different totals, with only 400 ms of CPU samples
+in the new matching-window profile.

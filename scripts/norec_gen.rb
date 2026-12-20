@@ -7332,7 +7332,7 @@ def gen_leaf_relation(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.subquery_scalar query.subquery_in
              query.subquery_quantified query.subquery_array func.array_quantified types.array expr.comparison_value
              query.aggregates query.aggregate_filter expr.case null.three_valued cast.explicit types.i64
-             query.group_by query.order_by query.order_by_keys query.distinct query.aggregate_distinct query.limit query.offset types.boolean_storable]
+             query.group_by query.order_by query.order_by_keys query.order_by_expr query.distinct query.aggregate_distinct query.limit query.offset types.boolean_storable]
   out, rows, str = seed_leaf_projections(seed, "numeric and Boolean results across operator boundaries", extra)
   products = rows.filter_map { |_, k, _, v| k.remainder(47) * v if k && v }
   positive = products.select(&:positive?)
@@ -7372,6 +7372,12 @@ def gen_leaf_relation(seed)
   # pairs. The ordered variants must skip duplicate runs before slicing.
   keys = rows.map { |_, k, s, _| [k, s] }.uniq
   with = "WITH c AS MATERIALIZED (SELECT id,k,s FROM t)"
+  # A computed identity forces the expression sorter. Check that the
+  # direct leading key preserves ties across blocks before applying OFFSET.
+  tail = rows.sort_by { |id, k,| [k.nil? ? 0 : 1, -k.to_i, -id] }.drop(1060).map { |row| row.first.to_s }
+  ["k", "k+0"].each do |key|
+    q(out, "I", "#{with} SELECT id FROM c ORDER BY #{key} DESC NULLS FIRST,id DESC OFFSET 1060", tail)
+  end
   # Compare native membership with computed projections that force ordinary
   # row keys. The filter changes which block contributes the first copy.
   filtered = rows.select { |id,| id >= 253 }
