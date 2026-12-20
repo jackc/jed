@@ -257,3 +257,53 @@ WITH c AS MATERIALIZED (SELECT k,v FROM t) SELECT k/4096,count(*) FROM c WHERE v
 3
 17
 3
+
+# Grouping and aggregate scratch slots have independent numbering.
+# WHERE excludes the zero divisor even in a partial first batch.
+query IIII nosort
+SELECT 40960000/(k-4096) AS bucket,count(*),sum(v*2),max(v+3) FROM t WHERE id>17 AND k<>4096 GROUP BY 1 ORDER BY count(*) DESC,bucket LIMIT 5
+----
+20
+91
+-706
+21
+21
+88
+774
+21
+22
+80
+-706
+21
+23
+72
+624
+21
+24
+64
+-836
+20
+
+# A skipped CASE arm must never attempt the division. Keep NULL keys
+# distinct from the safe arm and interleave a stored text component.
+query ITI nosort
+SELECT CASE WHEN v=0 THEN 0 ELSE 100/v END,tag,count(*) FROM t GROUP BY 1,tag ORDER BY 1 NULLS FIRST,tag LIMIT 6
+----
+NULL
+abc
+175
+NULL
+東京
+88
+NULL
+NULL
+64
+-100
+abc
+24
+-100
+東京
+13
+-100
+NULL
+9

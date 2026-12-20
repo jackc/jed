@@ -3,7 +3,6 @@ package jed
 import (
 	"encoding/binary"
 	"math"
-	"math/bits"
 )
 
 // The table lives across pulls. The native fold may be retired at any
@@ -22,7 +21,7 @@ type pipelineGroups struct {
 	keys           []Value
 	spill          *laneGroupSpill
 	fold           *groupFold
-	keyExprs       []*typedExpr
+	keyExprs       typedGroupKeys
 	inputTypes     []colType
 }
 
@@ -193,27 +192,13 @@ func (g *pipelineGroups) foldRow() error {
 // Multiple reductions of the same slot share a scatter over the ordinals.
 func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 	g.inputTypes = types
-	for _, col := range g.plan.groupKeys {
-		var expr *rExpr
-		if col < len(types) {
-			expr = &rExpr{kind: reColumn, index: col}
-		} else {
-			expr = g.plan.groupExprs[col-len(types)]
-		}
-		x := r.bindProjection(expr, types, g.env)
-		if x == nil {
-			return false
-		}
-		g.keyExprs = append(g.keyExprs, x)
-		r.cost += x.cost
+	if !g.keyExprs.bind(&r.typedExpressions, g.plan, types, g.env) {
+		return false
 	}
+	r.cost += g.keyExprs.cost
 	d := &denseGroups{null: -1}
 	f := &groupFold{dense: d, specs: g.plan.aggSpecs, types: r.operands}
-	if len(g.keys) > 1 || r.batch.columns[g.keyExprs[0].slot].class == layoutDecimal {
-		f.tuple = newTupleGroups(g.plan.groupKeys, types)
-	} else if r.batch.columns[g.keyExprs[0].slot].class == layoutVarbytes {
-		f.text = &textGroups{index: make(map[string]int)}
-	}
+	f.initBatchIndex(&g.keyExprs, &r.batch, g.plan.groupKeys, types)
 	bySlot := make(map[int]int)
 	for i, x := range r.roots {
 		if x == nil {
@@ -263,12 +248,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 }
 
 func (g *pipelineGroups) evaluateKeys(r *typedReader, active *[4]uint64) bool {
-	for _, key := range g.keyExprs {
-		if key.eval(&r.batch, active) == nil {
-			return false
-		}
-	}
-	return true
+	return g.keyExprs.evaluate(&r.batch, active)
 }
 
 // Probe before committing the scan. On a decline, discard the provisional
@@ -277,54 +257,13 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 	f := g.fold
 	d := f.dense
 	d.selected = active
-	n := r.batch.rows
 	start := len(g.table)
 	f.added, f.keyBytes, f.hashCharge = 0, 0, 0
-	if f.tuple == nil {
-		key := &r.batch.columns[g.keyExprs[0].slot]
-		if f.text != nil {
-			for j, w := range active {
-				for mask := bits.Reverse64(w); mask != 0; mask &= mask - 1 {
-					i := j*64 + bits.TrailingZeros64(mask)
-					group := f.internText(key.text[i], start)
-					d.ids[i] = group.id - 1
-					f.hashCharge += int64(group.size) * costs.HashKey
-				}
-			}
-		} else {
-			var words [typedBatchRows]uint64
-			key.groupWords(n, &words)
-			keyAt := func(i int, _ uint64) (Value, error) { return key.value(i), nil }
-			if !assignGroupOrdinals(f, key.nulls[:], 0, 8, g.table, words[:n], keyAt) {
-				return false
-			}
-		}
-		for _, key := range d.pending[:f.added] {
-			g.table = append(g.table, laneGroup{key: key})
-		}
-	} else {
-		t := f.tuple
-		for k, x := range g.keyExprs {
-			t.parts[k].loadColumn(&r.batch.columns[x.slot], n)
-		}
-		for j, w := range active {
-			for mask := bits.Reverse64(w); mask != 0; mask &= mask - 1 {
-				i := j*64 + bits.TrailingZeros64(mask)
-				size := t.encodeBatch(i)
-				f.hashCharge += size * costs.HashKey
-				id, ok := t.index[string(t.scratch)]
-				if !ok {
-					f.keyBytes += size
-					id = len(g.table)
-					t.index[string(t.scratch)] = id
-					for k, x := range g.keyExprs {
-						g.keys[k] = r.batch.columns[x.slot].value(i)
-					}
-					g.table = append(g.table, newLaneGroup(g.keys))
-				}
-				d.ids[i] = id
-			}
-		}
+	if !f.probeBatchKeys(&g.keyExprs, &r.batch, g.table) {
+		return false
+	}
+	for j := range f.added {
+		g.table = append(g.table, f.pendingGroup(j))
 	}
 	bytes := int64(len(g.table)-start)*g.base + f.keyBytes
 	growth := int64(kept) * f.decimalGrowth

@@ -72,15 +72,17 @@ func (p *groupFold) wordWidth(r *paxRegion) int {
 }
 
 func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
-	width := 0
-	if p.tuple == nil {
+	// Typed batches normalize all fixed keys to full-width words,
+	// including stored columns in a mixed tuple.
+	width := 8
+	if p.nativeKeys == nil && p.tuple == nil {
 		width = p.wordWidth(&regions[p.key])
 	}
 	d := &denseGroups{null: -1}
 	p.dense = d
 	for i := range groups {
 		if p.tuple != nil {
-			p.tuple.seed(groups[i].keys(), i, regions)
+			p.tuple.seed(groups[i].keys(), i, regions, p.nativeKeys != nil)
 			continue
 		}
 		key := groups[i].key

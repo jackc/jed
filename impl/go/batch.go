@@ -663,13 +663,17 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				break
 			}
 		}
+		var native *packedGroupKeys
 		var expr *leafExpressions
 		if packed && len(plan.groupExprs) > 0 {
-			expr = bindLeafExpressions(plan.groupExprs, keyCols, store.colTypes, env)
-			packed = expr != nil
+			native = bindPackedGroupKeys(plan, store.colTypes, env)
+			if native == nil {
+				expr = bindLeafExpressions(plan.groupExprs, keyCols, store.colTypes, env)
+				packed = expr != nil
+			}
 		}
 		if packed {
-			fold, ok := compileGroupRangeFold(plan, store.colTypes, unitCols, env, expr)
+			fold, ok := compileGroupRangeFold(plan, store.colTypes, unitCols, env, keyCols)
 			if fold.extrema != nil && !meter.canBatchCosts() {
 				ok = false // variable-width comparisons guard each pair
 			}
@@ -680,7 +684,10 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			if ok && grouped {
 				groupedFold = &groupFold{decimalGrowth: fold.decimalGrowth, leafFilter: fold.leafFilter, key: keyIdx, types: fold.types, specs: fold.specs, operands: fold.operands, extrema: fold.extrema}
-				if len(keys) > 1 || expr != nil {
+				if native != nil {
+					groupedFold.nativeKeys = native
+					groupedFold.initBatchIndex(&native.keys, &native.batch, gset.keyCols, store.colTypes)
+				} else if len(keys) > 1 || expr != nil {
 					groupedFold.tuple = newTupleGroups(gset.keyCols, store.colTypes)
 					groupedFold.tuple.expr = expr
 				} else if leafTextKey(&store.colTypes[keyIdx]) {

@@ -21,35 +21,44 @@ func TestLeafGroupExprPreflight(t *testing.T) {
 		r.body = binary.BigEndian.AppendUint32(r.body, n^1<<31)
 	}
 	l := &paxLeaf{n: 4, regions: []paxRegion{r}}
-	x := bindLeafExpressions(plan.groupExprs, []int{0}, types, nil)
-	fold, ok := compileGroupRangeFold(plan, types, nil, nil, x)
-	if x == nil || !ok {
+	cols := []int{0}
+	x := bindLeafExpressions(plan.groupExprs, cols, types, nil)
+	native := bindPackedGroupKeys(plan, types, nil)
+	fold, ok := compileGroupRangeFold(plan, types, nil, nil, cols)
+	if x == nil || native == nil || !ok {
 		t.Fatal("expression did not bind")
 	}
 	want := 4*operatorCost(opGt.catalogName()) + 3*operatorCost(opDiv.catalogName())
-	for _, budget := range []int64{want, want + 1} {
-		p := groupFold{key: 1, types: types, specs: plan.aggSpecs, tuple: newTupleGroups(plan.groupKeys, types), leafFilter: fold.leafFilter}
-		p.tuple.expr = x
-		m := newMeterWithLimit(budget)
-		if !p.eligible(l) {
-			t.Fatal("packed inputs declined")
-		}
-		accepted := p.prepare(l, 0, 4, nil, nil, -1, m)
-		if accepted != (budget > want) || m.Accrued != 0 {
-			t.Fatalf("budget %d accepted %v cost %d", budget, accepted, m.Accrued)
-		}
-		if !accepted {
-			continue
-		}
-		if p.kept != 3 || p.added != 2 || p.tuple.pending[0][0].num != 5 || p.tuple.pending[1][0].num != 2 || p.dense.ids[3] != 0 {
-			t.Fatal("wrong selected key ordinals")
-		}
-		groups := []laneGroup{{key: IntValue(5)}, {key: IntValue(2)}}
-		if err := p.accumulate(l, 0, 4, groups, m); err != nil {
-			t.Fatal(err)
-		}
-		if m.Accrued != want {
-			t.Fatalf("cost %d want %d", m.Accrued, want)
+	for _, k := range []*packedGroupKeys{native, nil} {
+		for _, budget := range []int64{want, want + 1} {
+			p := groupFold{key: 1, types: types, specs: plan.aggSpecs, nativeKeys: k, leafFilter: fold.leafFilter}
+			if k == nil {
+				p.tuple = newTupleGroups(plan.groupKeys, types)
+				p.tuple.expr = x
+			} else {
+				p.initBatchIndex(&k.keys, &k.batch, plan.groupKeys, types)
+			}
+			m := newMeterWithLimit(budget)
+			if !p.eligible(l) {
+				t.Fatal("packed inputs declined")
+			}
+			accepted := p.prepare(l, 0, 4, nil, nil, -1, m)
+			if accepted != (budget > want) || m.Accrued != 0 {
+				t.Fatalf("budget %d accepted %v cost %d", budget, accepted, m.Accrued)
+			}
+			if !accepted {
+				continue
+			}
+			if p.kept != 3 || p.added != 2 || p.pendingGroup(0).key.num != 5 || p.pendingGroup(1).key.num != 2 || p.dense.ids[3] != 0 {
+				t.Fatal("wrong selected key ordinals")
+			}
+			groups := []laneGroup{{key: IntValue(5)}, {key: IntValue(2)}}
+			if err := p.accumulate(l, 0, 4, groups, m); err != nil {
+				t.Fatal(err)
+			}
+			if m.Accrued != want {
+				t.Fatalf("cost %d want %d", m.Accrued, want)
+			}
 		}
 	}
 	if packedExpression(&rExpr{kind: reInitPlan}) || packedExpression(&rExpr{kind: reHostFunc}) {
@@ -117,6 +126,50 @@ func TestLeafGroupExprDictionary(t *testing.T) {
 			if x.probe.Accrued != 2*costs.OperatorEval {
 				t.Fatalf("batch at %d charged %d", first, x.probe.Accrued)
 			}
+		}
+	}
+}
+
+// A record prefix must use exactly the lookup words produced by the
+// typed program, even for a narrow stored column in a mixed tuple.
+func TestLeafGroupTypedKeyPrefix(t *testing.T) {
+	types := []colType{{Scalar: scalarInt32}}
+	col := &rExpr{kind: reColumn}
+	expr := &rExpr{kind: reArith, op: opAdd, lhs: col, rhs: &rExpr{kind: reConstInt, cInt: 1}, result: scalarInt32}
+	r := paxRegion{width: 4, bitmap: []byte{0x20}}
+	for _, x := range []int32{99, 4095, 0, -4097, -1, -4097} {
+		r.body = binary.BigEndian.AppendUint32(r.body, uint32(x)^1<<31)
+	}
+	l := &paxLeaf{n: 6, regions: []paxRegion{r}}
+	for _, cols := range [][]int{{1}, {1, 0}} {
+		plan := &selectPlan{groupExprs: []*rExpr{expr}, groupKeys: cols}
+		k := bindPackedGroupKeys(plan, types, nil)
+		if k == nil || len(k.inputs) != 1 {
+			t.Fatal("expected one shared input")
+		}
+		p := groupFold{key: 1, types: types, nativeKeys: k, leafFilter: leafFilter{predicate: -1}}
+		p.initBatchIndex(&k.keys, &k.batch, cols, types)
+		group := func(v Value) laneGroup {
+			if len(cols) == 1 {
+				return laneGroup{key: v}
+			}
+			src := NullValue()
+			if !v.IsNull() {
+				src = IntValue(v.num - 1)
+			}
+			return laneGroup{tuple: []Value{v, src}}
+		}
+		groups := []laneGroup{group(IntValue(0)), group(IntValue(4096)), group(NullValue())}
+		if !p.eligible(l) || !p.prepare(l, 1, 6, groups, nil, 2, newMeter()) || p.added != 1 ||
+			len(cols) == 1 && p.dense.hash == nil {
+			t.Fatalf("failed to import prefix for %v", cols)
+		}
+		if got := [5]int(p.dense.ids[:5]); got != [5]int{1, 2, 3, 0, 3} {
+			t.Fatalf("unexpected ordinals %v", got)
+		}
+		g := p.pendingGroup(0)
+		if g.keys()[0].num != -4096 || p.charge != 5*operatorCost(opAdd.catalogName()) {
+			t.Fatalf("key %v, cost %d", g.keys(), p.charge)
 		}
 	}
 }

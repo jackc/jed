@@ -44,7 +44,7 @@ func compileRangeFold(plan *selectPlan, types []colType, unitCols []int, env *ev
 	return compileGroupRangeFold(plan, types, unitCols, env, nil)
 }
 
-func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, env *evalEnv, expr *leafExpressions) (leafPlan, bool) {
+func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, env *evalEnv, keyCols []int) (leafPlan, bool) {
 	filter, ok := compileLeafFilter(plan, types, env)
 	if !ok {
 		return leafPlan{}, false
@@ -138,7 +138,7 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 	isTextKey := func(c int) bool { return slices.Contains(plan.groupKeys, c) && leafTextKey(&types[c]) }
 	for _, c := range unitCols {
 		if !filter.coversBytes(c) && !isTextKey(c) && !pending.reads(c) &&
-			(expr == nil || !slices.Contains(expr.cols, c)) &&
+			!slices.Contains(keyCols, c) &&
 			(operands == nil || !slices.Contains(operands.cols, c)) {
 			return leafPlan{}, false
 		}

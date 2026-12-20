@@ -2330,3 +2330,66 @@ fingerprints and iteration counts. The seven controls retained their
 allocation counts, with median times ranging from 5.7% faster to
 0.9% slower. The benchmark executable's code section grew by 1,824
 bytes.
+
+### Typed grouping expressions on packed leaves
+
+Use the same typed key expressions and ordinal lookup for a packed
+base scan and a pipeline. Bind the master key list once, including
+stored keys interleaved with expressions. Load each referenced key
+input once per window of up to 256 rows. Evaluate on the WHERE bitmap,
+including branch-local masks and charges. The key program has its own
+scratch slots, separate from aggregate operands.
+
+A single numeric or Boolean result uses the direct index and its hash
+promotion. Tuples use the typed tuple encoding. In both cases seed any
+groups already created by the record reader with the same full-width
+words as the typed batch. Normalize floating-point equality for lookup
+and retain the first representative for output. Materialize key values
+only for new groups.
+
+Keep new ordinals provisional through the existing cost and group
+memory checks. A failed probe leaves the window available for record
+execution, including ordered spill handover. The enclosing attempt
+retains the error and cost rules in [memory.md](memory.md) §5.4.
+Unsupported programs retain the packed expression evaluator, including
+its text dictionary cache, or continue through the record reader.
+
+### Packed grouping measurements
+
+[Prepared queries](../../bench/go-row-materialization/results/2026-12-20/packed-group-keys.tsv)
+compare 6a833d014 with this change on Linux amd64, CPU 0, Go 1.28rc1
+with cgo disabled. Each row is the median of six alternating pairs
+including output checksumming. The scans read 100,000 rows and fold
+two counts, SUM, MIN and MAX. The harness checksums integer and text
+values, so the float and Boolean queries cast their projected keys to
+text after grouping and ordering by the native expression.
+
+| Grouping query | Before ms | After ms | Speedup | Allocations, before → after |
+|---|---:|---:|---:|---:|
+| Remainder, 13 groups | 3.19 | 0.67 | 4.79× | 247 → 220 |
+| Boolean comparison, two groups | 3.13 | 0.70 | 4.49× | 106 → 107 |
+| Integer division, first ten buckets | 7.65 | 3.31 | 2.31× | 33,566 → 668 |
+| Integer division, HAVING and ranking | 7.84 | 3.46 | 2.27× | 33,927 → 1,029 |
+| Integer division, all buckets ordered | 10.31 | 6.06 | 1.70× | 115,310 → 82,412 |
+| Filter then add one | 5.73 | 2.84 | 2.02× | 33,573 → 705 |
+| CASE with a NULL arm, HAVING and ranking | 9.47 | 3.72 | 2.54× | 33,947 → 1,097 |
+| Float product, first ten buckets | 7.56 | 3.50 | 2.16× | 33,713 → 898 |
+| Stored and computed integer pair | 8.42 | 6.95 | 1.21× | 33,645 → 33,655 |
+| Two integer expressions | 9.10 | 7.38 | 1.23× | 33,645 → 33,658 |
+
+[Instrumented runs](../../bench/go-row-materialization/results/2026-12-20/packed-group-key-traces.tsv)
+matched the timed queries. The ranked scan eliminated 100,000
+row-expression evaluations and 100,000 tuple encodings. It read
+16,384 new key representatives and 60 output cells from typed
+columns. The filtered scan probed exactly 49,901 survivors. Both
+two-column cases still encoded 100,000 tuples, with a small increase
+in scratch allocations. Casting an integer to text as a grouping
+expression stayed on the record path at 42.14 → 42.15 ms.
+
+All 144 paired comparisons agreed on checksums, row counts, iteration
+counts and fingerprints. In the longer series the ranked scan took
+7.70 → 3.58 ms and the related inline query with an extra projection
+took 3.92 → 3.87 ms. The materialized CTE took 4.9% longer in the
+short run and 1.6% less time in the longer run. Direct-key ranking
+moved from 8.1% faster to 3.3% slower, with unchanged allocation
+counts. The benchmark executable's code section grew by 1,344 bytes.

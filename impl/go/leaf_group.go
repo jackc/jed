@@ -56,6 +56,7 @@ type groupFold struct {
 	n, added, kept int
 	charge         int64
 	tuple          *tupleGroups
+	nativeKeys     *packedGroupKeys
 }
 
 func (p *groupFold) pendingGroup(j int) laneGroup {
@@ -74,7 +75,11 @@ func (p *groupFold) eligible(l *paxLeaf) bool {
 		return false
 	}
 	regions := l.regions
-	if p.tuple != nil {
+	if p.nativeKeys != nil {
+		if !p.nativeKeys.accepts(l) {
+			return false
+		}
+	} else if p.tuple != nil {
 		if !p.tuple.bind(l) {
 			return false
 		}
@@ -157,8 +162,25 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 			return false
 		}
 	}
-	if p.tuple != nil || p.text != nil {
-		if p.tuple != nil {
+	if p.nativeKeys != nil || p.tuple != nil || p.text != nil {
+		if k := p.nativeKeys; k != nil {
+			p.charge += int64(p.kept) * k.keys.cost
+			if m.pendingTrips(p.charge) {
+				return false
+			}
+			k.load(l, first, rows)
+			if !k.keys.evaluate(&k.batch, &survivors) {
+				return false
+			}
+			p.charge += k.batch.extra
+			if p.dense == nil {
+				p.startDense(groups, l.regions)
+			}
+			p.dense.selected = survivors
+			if !p.probeBatchKeys(&k.keys, &k.batch, groups) {
+				return false
+			}
+		} else if p.tuple != nil {
 			if !p.prepareTuple(l, first, end, groups, survivors, m) {
 				return false
 			}

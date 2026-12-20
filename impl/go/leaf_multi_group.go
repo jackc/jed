@@ -96,11 +96,13 @@ func (t *tupleGroups) appendValue(k Value, width int) int64 {
 }
 
 // A record callback may have created groups on an earlier leaf.
-func (t *tupleGroups) seed(keys []Value, id int, regions []paxRegion) {
+func (t *tupleGroups) seed(keys []Value, id int, regions []paxRegion, typed bool) {
 	t.scratch = t.scratch[:0]
 	for j, k := range keys {
 		width := 0
-		if c := t.cols[j]; c < len(regions) {
+		if typed {
+			width = 8
+		} else if c := t.cols[j]; c < len(regions) {
 			width = regions[c].width
 		}
 		t.appendValue(k, width)

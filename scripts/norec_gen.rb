@@ -7724,7 +7724,7 @@ def gen_leaf_expr_group(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.aggregate_filter query.group_by query.group_by_expr query.order_by
            query.order_by_expr query.logical_connectives query.comparison_order expr.arithmetic
-           func.casing types.i32 types.text types.f64 cast.operator null.three_valued]
+           expr.case func.casing types.i32 types.text types.f64 cast.operator null.three_valued]
   out = header(seed, req, "computed groups versus a no-op aggregate filter")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s text, n i32, x f64, v i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
@@ -7752,6 +7752,18 @@ def gen_leaf_expr_group(seed)
     sql = "SELECT #{keys}, count(*)#{filter}, count(n), sum(v), min(v), max(v) " \
           "FROM t WHERE v > 0 OR n < 0 GROUP BY #{keys} ORDER BY #{keys}"
     q(out, "TIRIIIII", sql, expected)
+  end
+  # Only the selected CASE arm may divide. The stored component
+  # repeats across leaves, including rows with a NULL divisor.
+  keys = "CASE WHEN n = 0 THEN 0 ELSE 420 / n END, v"
+  buckets = kept.group_by { |_, _, n, _, v| [n && (n.zero? ? 0 : 420.quo(n).to_i), v] }
+  expected = buckets.sort_by { |(key, v), _| [key || Float::INFINITY, v] }.flat_map do |(key, v), rs|
+    [str.call(key), v.to_s, rs.size.to_s, (v * rs.size).to_s]
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    sql = "SELECT #{keys}, count(*)#{filter}, sum(v) FROM t WHERE v > 0 OR n < 0 " \
+          "GROUP BY #{keys} ORDER BY #{keys}"
+    q(out, "IIII", sql, expected)
   end
   out.join("\n") + "\n"
 end
