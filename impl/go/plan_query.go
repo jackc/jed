@@ -2256,7 +2256,7 @@ func (db *engine) execQueryPlan(plan *queryPlan, outer []storedRow, params []Val
 		return db.execWithPlan(plan.with, outer, params, ctes)
 	}
 	if plan.setop.hasSetWindow() {
-		if types := db.relationSchema(plan); types != nil {
+		if types := db.relationSchema(plan, &ctes); types != nil {
 			return db.typedUnionResult(plan.setop, types, outer, params, ctes)
 		}
 	}

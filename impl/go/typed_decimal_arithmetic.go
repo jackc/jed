@@ -46,14 +46,10 @@ func (p *typedExpressions) decimalArithmetic(e *rExpr, types []colType, env *eva
 		}
 		x.cost = operatorCost(e.op.catalogName()) + x.left.cost + x.right.cost
 		a, b := p.batch.columns[x.left.slot].decScale, p.batch.columns[x.right.slot].decScale
-		scale = max(a, b, 0)
-		if e.op == opMul {
-			// The ordinary evaluator rounds a product above the scale cap.
-			product := int(max(a, 0)) + int(max(b, 0))
-			if product > maxScale {
-				return nil
-			}
-			scale = int16(product)
+		var ok bool
+		scale, ok = decimalSlotScale(e.op, a, b)
+		if !ok {
+			return nil
 		}
 		// Each signed slot has at most 39 physical digits. Reserve a
 		// conservative per-row bound for a streaming cost checkpoint.
@@ -65,6 +61,18 @@ func (p *typedExpressions) decimalArithmetic(e *rExpr, types []colType, env *eva
 		dest.decScale = scale
 	}
 	return x
+}
+
+func decimalSlotScale(op binaryOp, a, b int16) (int16, bool) {
+	if op == opMul {
+		// The ordinary evaluator rounds a product above the scale cap.
+		product := int(max(a, 0)) + int(max(b, 0))
+		if product > maxScale {
+			return 0, false
+		}
+		return int16(product), true
+	}
+	return max(a, b, 0), op == opAdd || op == opSub
 }
 
 func decimalOperatorExtra(op binaryOp, ad uint32, as int16, bd uint32, bs int16) int64 {

@@ -2,7 +2,7 @@ package jed
 
 // Check the whole tree before either arm can run. The ordinary combine
 // owns conversions, matching and collated sort decorations.
-func (db *engine) unionSchema(s *setOpPlan) []colType {
+func (db *engine) unionSchema(s *setOpPlan, ctes *cteCtx) []colType {
 	if s.op != setOpUnion || !s.all ||
 		s.lhsConvert != nil || s.rhsConvert != nil {
 		return nil
@@ -12,11 +12,11 @@ func (db *engine) unionSchema(s *setOpPlan) []colType {
 			return nil
 		}
 	}
-	left := db.relationSchema(&s.lhs)
+	left := db.relationSchema(&s.lhs, ctes)
 	if left == nil {
 		return nil
 	}
-	right := db.relationSchema(&s.rhs)
+	right := db.relationSchema(&s.rhs, ctes)
 	if right == nil {
 		return nil
 	}
@@ -166,7 +166,13 @@ func (db *engine) typedUnionResult(s *setOpPlan, types []colType, outer []stored
 func (dest *typedRelation) scanTarget(p *selectPlan) *typedRelation {
 	for j, t := range p.columnTypes {
 		if t.kind == rtInt && t.intTy != dest.types[j].Scalar {
-			return &typedRelation{types: batchSchema(p)}
+			types := append([]colType(nil), dest.types...)
+			for k, src := range p.columnTypes {
+				if src.kind == rtInt {
+					types[k].Scalar = src.intTy
+				}
+			}
+			return &typedRelation{types: types}
 		}
 	}
 	if dest.n != 0 {

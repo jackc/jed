@@ -11012,3 +11012,122 @@ setup_sql = [
   "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
   "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
 ]
+
+[[bench]]
+name = "control_carry_derived"
+description = "Sum a product projected by a derived table"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(total)::text FROM (SELECT price*quantity AS total FROM items) d"
+warmup = 4
+iterations = 45
+seed = 6210
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS items",
+  "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
+  "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_carry_chain"
+description = "Recompute and filter a product across inline windows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS NOT MATERIALIZED (SELECT price*quantity AS v FROM items ORDER BY id DESC LIMIT 9017 OFFSET 101) SELECT sum(total)::text FROM (SELECT v+1.002 AS total FROM c WHERE v>0 LIMIT 4081 OFFSET 73) d WHERE total>10"
+warmup = 4
+iterations = 45
+seed = 6211
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS items",
+  "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
+  "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_carry_wide"
+description = "Sum a projected product of a 16-byte decimal and an integer"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(total)::text FROM (SELECT factor*quantity AS total FROM items) d"
+warmup = 4
+iterations = 45
+seed = 6212
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS items",
+  "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
+  "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_carry_group"
+description = "Filter and group a product after projection"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(v)::text,sum(hi)::text FROM (SELECT k,sum(total) AS v,max(total) AS hi FROM (SELECT k,price*quantity AS total FROM items) d WHERE total>0 GROUP BY k) g"
+warmup = 4
+iterations = 45
+seed = 6213
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS items",
+  "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
+  "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_carry_owned"
+description = "Read a materialized product with independent selections"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT price*quantity AS total FROM items) SELECT (SELECT sum(total)::text FROM c WHERE total>0),(SELECT min(total)::text FROM c WHERE total<0)"
+warmup = 4
+iterations = 45
+seed = 6214
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS items",
+  "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
+  "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_carry_window"
+description = "Retain computed outputs from an inline window"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT total FROM (SELECT price*quantity AS total FROM items) d WHERE total>0 LIMIT 4081 OFFSET 73) SELECT sum(total)::text FROM c"
+warmup = 4
+iterations = 45
+seed = 6215
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS items",
+  "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
+  "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_carry_unbounded"
+description = "Materialize a product whose declared inputs can exceed 128 bits"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT factor*quantity AS total FROM items) SELECT sum(total)::text FROM c"
+warmup = 4
+iterations = 45
+seed = 6216
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS items",
+  "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
+  "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
+]

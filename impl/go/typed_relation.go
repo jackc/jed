@@ -22,7 +22,7 @@ type typedRelation struct {
 }
 
 // Borrowed and owned results use the same resolved layouts.
-func batchSchema(p *selectPlan) []colType {
+func batchSchema(p *selectPlan, decimal func(int) (uint8, int16)) []colType {
 	types := p.columnTypes
 	if len(types) == 0 || len(types) > maxTypedSlots {
 		return nil
@@ -35,17 +35,10 @@ func batchSchema(p *selectPlan) []colType {
 		}
 		out[i].Scalar = st
 		if st.isClass(layoutDecimal) {
-			// The resolved scalar alone has no precision or scale. Only
-			// forward columns with an intact output declaration.
-			if i >= len(p.columnDecls) || i >= len(p.projections) || p.projections[i].kind != reColumn {
+			out[i].DecSlot, out[i].DecScale = decimal(i)
+			if out[i].DecSlot == 0 {
 				return nil
 			}
-			tm := p.columnDecls[i].typmod
-			width := decimalWidthOfTypmod(tm)
-			if width == 0 {
-				return nil
-			}
-			out[i].DecSlot, out[i].DecScale = width, tm.Decimal.Scale
 			continue
 		}
 		if _, ok := typedLayout(&out[i]); !ok {
@@ -244,12 +237,12 @@ func (r relationBuffer) readCTE(m *costMeter, mask []bool) error {
 
 // A completed grouping or sort may also publish owned blocks. Its blocking
 // phases and spill decisions still run before result admission.
-func (db *engine) relationSchema(q *queryPlan) []colType {
+func (db *engine) relationSchema(q *queryPlan, ctes *cteCtx) []colType {
 	if db.explainActual != nil || db.laneTools().relationsOff {
 		return nil
 	}
 	if q.setop != nil {
-		return db.unionSchema(q.setop)
+		return db.unionSchema(q.setop, ctes)
 	}
 	p := q.sel
 	if p == nil ||
@@ -264,7 +257,31 @@ func (db *engine) relationSchema(q *queryPlan) []colType {
 	if b := p.phys.relBounds[0]; b != nil && b.pk != nil && len(b.pk.eqCols) == b.pk.memberCount && len(b.pk.rangeTerms) == 0 {
 		return nil
 	}
-	types := batchSchema(p)
+	var inputs []colType
+	types := batchSchema(p, func(i int) (uint8, int16) {
+		if i >= len(p.projections) {
+			return 0, 0
+		}
+		e := p.projections[i]
+		if e.kind == reColumn && i < len(p.columnDecls) {
+			tm := p.columnDecls[i].typmod
+			if width := decimalWidthOfTypmod(tm); width != 0 {
+				return width, tm.Decimal.Scale
+			}
+		}
+		if p.isAgg || e.kind != reColumn && !decimalExpression(e) {
+			return 0, 0
+		}
+		if inputs == nil {
+			rel := &p.rels[0]
+			if rel.derived != nil || rel.cte != nil {
+				inputs, _, _ = db.typedSource(rel, ctes)
+			} else if store := db.lkpStoreScoped(rel.db, rel.tableName); store != nil {
+				inputs = store.colTypes
+			}
+		}
+		return retainedDecimal(e, inputs)
+	})
 	if types == nil {
 		db.laneTools().typed.declinedLayout++
 	}
@@ -272,7 +289,7 @@ func (db *engine) relationSchema(q *queryPlan) []colType {
 }
 
 func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, ctes cteCtx) (relationBuffer, int64, error) {
-	types := db.relationSchema(q)
+	types := db.relationSchema(q, &ctes)
 	if types == nil {
 		r, err := db.execQueryPlan(q, outer, params, ctes)
 		db.laneTools().typed.materializedRows += uint64(len(r.rows))
@@ -406,36 +423,39 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 	return db.readTypedInput(p, 0, env, m)
 }
 
+// Inspect an inline body or an existing CTE buffer without running the
+// producer. Output layout inference and reader binding must agree.
+func (db *engine) typedSource(rel *planRel, ctes *cteCtx) ([]colType, *queryPlan, relationBuffer) {
+	body := rel.derived
+	if rel.cte != nil {
+		i := *rel.cte
+		switch ctes.modes[i] {
+		case cteMaterialize:
+			buf := ctes.buffers[i]
+			if buf.native == nil {
+				return nil, nil, relationBuffer{}
+			}
+			return buf.native.types, nil, buf
+		case cteInline:
+			if body == nil {
+				body = &ctes.bindings[i].plan
+			}
+		default:
+			return nil, nil, relationBuffer{}
+		}
+	}
+	if body == nil {
+		return nil, nil, relationBuffer{}
+	}
+	return db.relationSchema(body, ctes), body, relationBuffer{}
+}
+
 // Bind before executing the producer or charging a CTE scan. A decline
 // must leave the ordinary materializer free to read this reference once.
 func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *costMeter) (*typedReader, error) {
 	rel := p.rels[ordinal]
 	mask := p.relMasks[ordinal]
-	body, outer := rel.derived, env.outer
-	var buf relationBuffer
-	if rel.cte != nil {
-		i := *rel.cte
-		switch env.ctes.modes[i] {
-		case cteMaterialize:
-			buf = env.ctes.buffers[i]
-			if buf.native == nil {
-				return nil, nil
-			}
-		case cteInline:
-			if body == nil {
-				body = &env.ctes.bindings[i].plan
-			}
-			outer = env.ctes.outers[i]
-		default:
-			return nil, nil
-		}
-	}
-	var types []colType
-	if buf.native != nil {
-		types = buf.native.types
-	} else if body != nil {
-		types = db.relationSchema(body)
-	}
+	types, body, buf := db.typedSource(&rel, &env.ctes)
 	if types == nil {
 		return nil, nil
 	}
@@ -472,6 +492,10 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 			return nil, err
 		}
 	} else {
+		outer := env.outer
+		if rel.cte != nil {
+			outer = env.ctes.outers[*rel.cte]
+		}
 		result, cost, err := db.execRelation(body, outer, env.params, env.ctes)
 		if err != nil {
 			return nil, err

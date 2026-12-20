@@ -4044,6 +4044,8 @@ def gen_grouped_fold(seed)
   expected = [products.size.to_s, cents.call(sum.call(products)), cents.call(products.min), cents.call(products.max)]
   q(out, "IDDD", "SELECT count(*),sum(w*id),min(w*id),max(w*id) FROM amounts WHERE w*id>0", expected)
   q(out, "IDDD", "WITH c AS MATERIALIZED (SELECT id,x FROM amounts) SELECT count(*),sum(x*id),min(x*id),max(x*id) FROM c WHERE x*id>0", expected)
+  q(out, "IDDD", "SELECT count(*),sum(v),min(v),max(v) FROM (SELECT w*id AS v FROM amounts) d WHERE v>0", expected)
+  q(out, "IDDD", "WITH c AS MATERIALIZED (SELECT x*id AS v FROM amounts) SELECT count(*),sum(v),min(v),max(v) FROM c WHERE v>0", expected)
   q(out, "IDDD", "SELECT count(*) FILTER (WHERE x>0),sum(id*x) FILTER (WHERE x>0),min(id*x) FILTER (WHERE x>0),max(id*x) FILTER (WHERE x>0) FROM amounts", expected)
   out.join("\n") + "\n"
 end

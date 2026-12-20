@@ -108,6 +108,13 @@ func TestTypedDecimalReaders(t *testing.T) {
 			{cte + "SELECT id,w>=n,n<id,0.00001<>w FROM c WHERE w<dup OR n<=w LIMIT 97 OFFSET 257", 1, 0, false},
 			{"WITH c AS MATERIALIZED (SELECT id%7 AS k,w,n FROM t) SELECT k,count(w),min(n),max(w),sum(n),avg(w) FROM c WHERE -100.03<w GROUP BY k ORDER BY k", 1, 0, false},
 			{"SELECT min(w),max(n) FROM (SELECT id,w,n FROM t ORDER BY id DESC LIMIT 900 OFFSET 37) d WHERE w>n", 0, 0, true},
+			{"SELECT sum(v),min(v),max(v) FROM (SELECT w*id AS v FROM t ORDER BY id DESC LIMIT 897 OFFSET 9) d WHERE v>0", 0, 0, true},
+			{"WITH c AS NOT MATERIALIZED (SELECT w*id AS v FROM t) SELECT sum(a) FROM (SELECT v+1.02 AS a FROM c WHERE v>0) d WHERE a>17", 0, 0, true},
+			{"WITH c AS MATERIALIZED (SELECT id,n*id AS v,-n AS a,n+0.123 AS b FROM t) SELECT sum(v),max(a),min(b) FROM c WHERE v<=0", 1, 0, false},
+			{"WITH c AS MATERIALIZED (SELECT id,n*id AS v FROM t), d AS MATERIALIZED (SELECT v AS price FROM c WHERE id>3) SELECT (SELECT min(price) FROM d),(SELECT sum(price) FROM d)", 3, 2, false},
+			{"WITH c AS MATERIALIZED (SELECT id,n*id AS v FROM t ORDER BY n,id LIMIT 600) SELECT sum(v) FROM c", 1, 0, false},
+			{"WITH c AS MATERIALIZED (SELECT id,n*id AS v FROM t UNION ALL SELECT id::bigint,id*n AS v FROM t) SELECT sum(v),max(id) FROM c", 1, 0, false},
+			{"WITH c AS MATERIALIZED (SELECT n*id AS v FROM t UNION ALL SELECT id*n AS v FROM t) SELECT sum(v) FROM c", 1, 0, false},
 			{cte + "SELECT DISTINCT w FROM c ORDER BY w", 0, 0, false},
 			{cte + "SELECT n,sum(w) FROM c GROUP BY n ORDER BY n", 0, 0, false},
 			{"WITH c AS MATERIALIZED (SELECT v FROM t) SELECT sum(v) FROM c", 0, 0, false},
@@ -278,6 +285,45 @@ func TestTypedDecimalArithmetic(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// A late outlier must replay only the uncommitted pipeline suffix. An
+// owned producer must choose a representation before seeing the outlier.
+func TestTypedDecimalCarry(t *testing.T) {
+	s := laneSession(t, "carry.jed", []string{
+		"CREATE TABLE items(id i32 PRIMARY KEY,price numeric(12,2),quantity i32,w numeric(38,2))",
+		"INSERT INTO items SELECT g,CASE WHEN g%13=0 THEN NULL ELSE (g-509)/100.0 END,g%5+2,CASE WHEN g=903 THEN 999999999999999999999999999999999999.99 ELSE g END FROM generate_series(1,1117) g",
+	})
+	tools := s.engine.session.lane
+	for _, tc := range []struct {
+		sql                      string
+		blocks, pipeline, replay bool
+	}{
+		{"SELECT sum(total) FROM (SELECT price*quantity AS total FROM items) d", false, true, false},
+		{"WITH c AS MATERIALIZED (SELECT price*quantity AS total FROM items) SELECT sum(total) FROM c", true, false, false},
+		{"WITH c AS MATERIALIZED (SELECT price*quantity AS v FROM (SELECT price,quantity FROM items WHERE id>5) d LIMIT 1087) SELECT sum(v) FROM c", true, true, false},
+		{"WITH c AS MATERIALIZED (SELECT total FROM (SELECT price*quantity AS total FROM items) d WHERE total>0 LIMIT 513) SELECT sum(total) FROM c", true, true, false},
+		{"WITH c AS MATERIALIZED (SELECT price*price AS v FROM items) SELECT sum(v) FROM c", true, false, false},
+		{"WITH c AS MATERIALIZED (SELECT price*price*quantity AS v FROM items) SELECT sum(v) FROM c", false, false, false},
+		{"WITH c AS MATERIALIZED (SELECT price*quantity-0.0001 AS v FROM items) SELECT sum(v) FROM c", true, false, false},
+		{"SELECT quantity,count(*),sum(v),min(v),max(v) FROM (SELECT quantity,price*quantity AS v FROM items) d WHERE v>0 GROUP BY quantity ORDER BY quantity", false, true, false},
+		{"SELECT sum(v),min(v),max(v) FROM (SELECT w*quantity AS v FROM items OFFSET 17) d WHERE v>80", false, true, true},
+		{"WITH c AS MATERIALIZED (SELECT w*quantity AS v FROM items) SELECT sum(v),min(v),max(v) FROM c", false, false, false},
+	} {
+		laneCheckUnderBudgets(t, s, tc.sql)
+		before := tools.pipelineBatches
+		tools.typed = executionPaths{}
+		got, cost := laneMeteredOutcome(s, tc.sql)
+		if (tools.typed.materializedBlocks > 0) != tc.blocks || (tools.pipelineBatches > before) != tc.pipeline || tc.replay && tools.typed.replayed == 0 {
+			t.Errorf("%s: %d batches, paths %+v", tc.sql, tools.pipelineBatches-before, tools.typed)
+		}
+		tools.relationsOff = true
+		want, wcost := laneMeteredOutcome(s, tc.sql)
+		tools.relationsOff = false
+		if got != want || cost != wcost || !strings.HasPrefix(got, "cost ") {
+			t.Fatalf("%s: %s (%d), want %s (%d)", tc.sql, got, cost, want, wcost)
 		}
 	}
 }

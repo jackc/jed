@@ -95,12 +95,12 @@ func (c *batchColumn) words(i int) u128 {
 	return u128{uint64(hi), uint64(lo)}
 }
 
-// The ordinary evaluator can feed a block during replay. Only a direct
-// reference with a proven slot declaration can reach this bridge.
+// The ordinary evaluator can feed a block during replay. Admission must
+// already have established that every result fits at this scale.
 func (c *batchColumn) putDecimal(i int, d *Decimal) {
 	v, ok := d.signedCoefficient(int32(c.decScale))
 	if !ok || len(c.i64) == typedBatchRows && v != signedWords(int64(v.lo)) {
-		panic("BUG: fixed decimal column lost its declared scale or width")
+		panic("BUG: fixed decimal column exceeded its proven scale or width")
 	}
 	c.putWords(i, v)
 }

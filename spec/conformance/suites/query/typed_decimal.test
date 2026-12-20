@@ -210,3 +210,47 @@ SELECT sum(price*quantity),min(price*quantity),max(price*quantity) FROM items WH
 NULL
 NULL
 NULL
+
+# Carry a nullable product through aliases and independent readers.
+query IDDD nosort
+WITH c AS MATERIALIZED (SELECT price*quantity AS total FROM items) SELECT (SELECT count(total) FROM c),(SELECT sum(total) FROM c),(SELECT min(total) FROM c WHERE total<0),(SELECT max(total) FROM c WHERE total>0)
+----
+715
+-19.49
+-1.75
+1.75
+
+query IDDD nosort
+WITH c AS NOT MATERIALIZED (SELECT price*quantity AS total FROM items ORDER BY id DESC LIMIT 612 OFFSET 33) SELECT count(v),sum(v),min(v),max(v) FROM (SELECT -(-total) AS v FROM c WHERE total<0) d
+----
+250
+-132.05
+-1.75
+-0.01
+
+query IIDDD nosort
+SELECT k,count(*),sum(total-fee),min(-total),max(total) FROM (SELECT k,price*quantity AS total,fee FROM items) d WHERE total>fee GROUP BY k ORDER BY k
+----
+0
+116
+51.8338
+-1.40
+1.40
+1
+116
+51.6118
+-1.75
+1.75
+2
+112
+51.7028
+-1.45
+1.45
+
+# The intermediate relation must accept values wider than a page slot.
+query DDD nosort
+WITH c AS MATERIALIZED (SELECT x*id AS v FROM amounts) SELECT sum(v-v),min(v),max(v) FROM c
+----
+0
+-499999999999999999999999999999999999995
+399999999999999999999999999999999999996

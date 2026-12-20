@@ -254,13 +254,22 @@ type batchLink struct {
 
 func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []batchLink {
 	source := &scan.batch
-	types := batchSchema(p.child.plan)
 	roots := make([]*typedExpr, len(scan.output))
 	for i, o := range scan.output {
 		roots[i] = o.expr
 	}
+	producer := p.child.plan
 	chain := make([]batchLink, len(p.stages)+1)
 	for i := range chain {
+		// The batch can still replay. Its bound slots are sufficient even
+		// when no fixed width can be guaranteed for every possible row.
+		types := batchSchema(producer, func(j int) (uint8, int16) {
+			c := &source.columns[roots[j].slot]
+			if len(c.i64) > typedBatchRows {
+				return 16, c.decScale
+			}
+			return 8, c.decScale
+		})
 		if types == nil {
 			return nil
 		}
@@ -276,7 +285,7 @@ func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []ba
 		r := bindTypedReader(plan, env, types)
 		// A residual needs ordered pulls across all stages. A block-wide
 		// pass could expose a later predicate error before an earlier fold.
-		if r == nil || r.needsOrderedFilter(plan.postJoinFilter()) {
+		if r == nil || r.mixed != nil || r.needsOrderedFilter(plan.postJoinFilter()) {
 			return nil
 		}
 		if link.window == nil && groups != nil && !groups.bind(r, types) {
@@ -287,8 +296,7 @@ func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []ba
 			link.inputs = append(link.inputs, &source.columns[roots[in.column].slot])
 		}
 		if i < len(p.stages) {
-			types = batchSchema(plan)
-			source, roots = &r.batch, r.roots
+			producer, source, roots = plan, &r.batch, r.roots
 		}
 	}
 	return chain

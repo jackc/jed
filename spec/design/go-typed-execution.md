@@ -719,7 +719,7 @@ powers of ten to align the shorter physical coefficient. An overflow
 during this unsigned multiplication establishes which magnitude is
 larger. No rounding or decimal conversion is needed.
 
-MIN and MAX operate within one declared scale. Compare signed words
+MIN and MAX operate within one bound scale. Compare signed words
 and borrow the winning position until the batch commits, using the
 same pending group slots as text extrema. Track logical payload changes
 at every replacement, even when the final winner has fewer digits.
@@ -763,8 +763,6 @@ a product requiring rounding at the scale cap uses ordinary evaluation.
 Discard speculative charges and replay from the first uncommitted row.
 A wide intermediate is valid SQL and may cancel later. A running total
 can independently grow beyond the slot through the uncapped sum fold.
-The temporary width gives no precision guarantee to a stored relation.
-Keep computed numeric outputs on the ordinary materialization path.
 For a whole group that can replay, bound the possible digits of the
 ordinary result through the expression tree before admitting it to the
 resident fold. An extremum from replay may exceed the temporary range.
@@ -777,6 +775,62 @@ cancellation. The grouped fold NoREC relation checks positive products
 against aggregate FILTERs with reversed operands. [Go tests](../../impl/go/typed_decimal_test.go)
 also check the work charges against limb arithmetic, shared product
 binding, the return from wide replay, cost ceilings and spill.
+
+### Computed decimals across operators
+
+Borrow the bound coefficient planes and scale at each pipeline link.
+A reversed scan copies both words in logical order. The whole chain
+remains provisional until every stage succeeds, so even products of
+16-byte inputs can use this path. On a wide result, resume ordered
+pulls from the first uncommitted row, including any pending offsets.
+
+Owned blocks must also accept rows from ordinary evaluation. Before
+running the producer, bound each computed coefficient using the full
+signed range of its input slots, including the most negative value.
+Propagate absolute bounds through negation, scale alignment, addition
+(use addition for subtraction too) and multiplication. Use the same
+checked operations and scale cap as the batch evaluator. Keep a signed
+16-byte result only when the bound fits for either sign. Otherwise
+choose ordinary materialization before admitting any row. A later
+reader can forward the slot and its scale unchanged. These are private
+execution layouts and confer no SQL precision or scale declaration.
+
+The [shared cases](../conformance/suites/query/typed_decimal.test)
+and grouped fold NoREC queries exercise both kinds of transfer.
+[Go tests](../../impl/go/typed_decimal_test.go) also check a late
+outlier after several committed batches, negative scales, aliases,
+UNION ALL with integer widening, and query memory limits. The shared
+cases gave identical peak query memory across all three cores in
+memory, on disk and with forced spill.
+
+### Computed decimal transfer measurements
+
+[Paired SQL results](../../bench/go-row-materialization/results/2026-12-20/decimal-carry.tsv)
+compare against `774d2523a` on 10,000 items with nullable prices and
+quantities. Medians include the harness, with six alternating pairs
+on CPU 0 of an Intel Core Ultra 9 285K, Linux amd64, Go 1.28rc1 and
+CGO disabled.
+
+| Query | Before | After | Speedup | Allocated bytes before → after |
+|---|---:|---:|---:|---:|
+| SUM of derived price × quantity | 692 µs | 217 µs | 3.18× | 369,064 → 36,408 |
+| Inline CTE, two windows and a second expression | 1,312 µs | 408 µs | 3.21× | 702,367 → 149,133 |
+| Derived product with a 16-byte input | 746 µs | 254 µs | 2.94× | 391,271 → 38,440 |
+| Filter and group a derived product | 1,201 µs | 399 µs | 3.01× | 445,746 → 208,182 |
+| Two readers of a materialized product | 2,832 µs | 769 µs | 3.68× | 5,133,190 → 310,668 |
+| Materialize a filtered inline window | 1,320 µs | 355 µs | 3.72× | 1,423,645 → 171,222 |
+
+All six queries improved in every pair. The derived SUM went from
+18,182 allocations to 133. The benchmark executable's code section
+grew by 2,144 bytes (0.02%). Checksums, row counts and fingerprints
+matched across all 114 comparisons.
+
+Materializing the product of a 16-byte input and an integer stayed on
+ordinary rows, even though this dataset's products fit. It took 0.1%
+longer in the first series and 0.5% longer in six extended pairs.
+The residual filter control went from 1.6% slower to 0.7% slower.
+The other three extended controls ranged from 1.4% faster to 0.1%
+slower. Allocation counts stayed stable across the controls.
 
 ### Fixed decimal arithmetic measurements
 
