@@ -1255,6 +1255,11 @@ capability.
   deliberate cost change; it is genuine, not a post-hoc truncation. An ordered B-tree walk never
   faults leaves past the stop point; GIN/GiST complete only their opclass gather and leave later table
   candidates unfetched, so the cost honestly bounds the work (CLAUDE.md §13).
+- **OFFSET precedes projection even on a correlated point lookup.** The skipped
+  hit incurs its read and residual evaluation only. In
+  [the correlated example](../conformance/suites/subquery/correlated_pushdown.test)
+  PostgreSQL evaluates a skipped division and raises 22012. jed skips it to
+  keep evaluation and charges aligned.
 - **Contiguous-bound `page_read` does NOT short-circuit** — it stays the full block (the scan bound's node count
   plus the bound's overflow chain pages and `value_decompress` slabs, charged up front), so a
   `LIMIT` does not lower it. Keeping

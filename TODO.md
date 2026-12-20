@@ -551,8 +551,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     keep positions typed until the result reaches a row consumer.
     See the [post-radix review](bench/go-row-materialization/results/2026-12-20/report.md)
     for the original measurements. The [review after fixed-decimal joins](bench/go-row-materialization/results/2026-12-20/postjoin/report.md)
-    recommends checking batch setup on correlated points, then measuring
-    position-based join output and group finalization.
+    motivated [skipping batch setup on point intervals](spec/design/go-typed-execution.md#computed-projections-on-point-intervals).
+    Next measure position-based join output and group finalization.
 
 ---
 

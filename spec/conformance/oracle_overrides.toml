@@ -2562,3 +2562,13 @@ reason = "jed finishes the materialized CTE before the aggregate reads it (cte.m
 file = "subquery/pipeline_chain_limits.test"
 sql = "WITH c AS MATERIALIZED (SELECT 1/(id-3) AS v FROM (SELECT id FROM chain_t ORDER BY id) a LIMIT 5) SELECT v FROM c LIMIT 1"
 reason = "jed fills the CTE before the first read (cte.md §3, memory.md §5.1). At 128 bytes the third projection divides by zero. At 127 the second row fails admission. PostgreSQL stops after the first row."
+
+[[override]]
+file = "subquery/correlated_pushdown.test"
+sql = "SELECT o.id, (SELECT 30 / (inr.v - 2) FROM inr WHERE inr.id = o.k LIMIT 1 OFFSET 1) FROM o ORDER BY o.id"
+reason = "jed applies OFFSET before projection (cost.md §3). Neither hit evaluates the division. PostgreSQL evaluates the skipped projection for k=2 and raises 22012."
+
+[[override]]
+file = "subquery/correlated_pushdown.test"
+sql = "SELECT o.id, (SELECT inr.id + inr.v FROM inr WHERE inr.id = o.k) FROM o ORDER BY o.id"
+reason = "The statement reaches its max_cost of 10 during correlated execution (cost.md §2). PostgreSQL has no corresponding cost guard."

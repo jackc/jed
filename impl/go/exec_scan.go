@@ -1335,8 +1335,10 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		}
 		// Use the same pull position as a direct cursor. Each interval
 		// has its own bitmap, while OFFSET counts across intervals.
-		// ANALYZE keeps visitRow's per-operator attribution.
-		if db.explainActual == nil {
+		// ANALYZE keeps visitRow's per-operator attribution. A whole-key
+		// point has at most one row, so use visitRow without building a
+		// batch for each seek (particularly in correlated subqueries).
+		if db.explainActual == nil && !b.isPoint() {
 			if typed, selection := bindStreamingScan(plan, store, env, offset); typed != nil || selection != nil {
 				scan := store.storeScan(b, reverse)
 				var input storedRow

@@ -2023,3 +2023,50 @@ The [follow-up measurements](../../bench/go-row-materialization/results/2026-12-
 revisit the post-radix workload and isolate repeated point lookups, join
 output and group finalization. Experimental changes run only in archived
 copies of the Go core.
+
+## Computed projections on point intervals
+
+In the buffered streaming scan, a complete primary-key point uses the
+ordinary row visitor without binding a selection or projection batch.
+Equal encoded endpoints with both ends inclusive prove there can be
+at most one row, even for a bound rebuilt for every outer row of a
+correlated subquery. Check each physical interval separately. Composite
+prefixes, merged ranges and scans with only a small LIMIT remain
+eligible for batches.
+
+This check is local to table intervals in the buffered scan. Direct
+cursors and earlier masked column reads keep their existing paths.
+The interval still pays its up-front page, decompression and index charges.
+For ordinary projections the visitor applies the residual and OFFSET
+before evaluation. DISTINCT keeps its own projection and deduplication
+order. Cost checkpoints and result admission stay unchanged.
+
+### Correlated lookup results
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-20/correlated-points.tsv)
+compare d1ccf7fca with this change on Linux amd64, CPU 0, Go 1.28rc1
+with cgo disabled. The table shows medians of process means in the
+`paired` series, each query returning 2,000 scalar subquery results.
+
+| Computed projection | Before ms | After ms | Allocated MB per query |
+|---|---:|---:|---:|
+| All keys present | 3.83 | 2.34 | 9.34 → 1.87 |
+| All keys absent | 3.16 | 1.63 | 8.80 → 1.33 |
+| Present with a residual filter | 4.48 | 2.86 | 9.91 → 2.18 |
+
+All three improved in every pair. The miss control supplies absent
+keys from a second table so the equality still binds a point. This
+change leaves expression eligibility for index bounds unchanged.
+
+The `binder` experiment passed the interval into the shared binder
+and skipped only computed projections. It gave similar lookup gains,
+but the derived-table control took 2.3% longer in all six pairs. The
+local interval check avoids changing the direct cursor and shared
+binder. The benchmark binary's code section grew by 128 bytes.
+
+In the final `long` repeats the derived-table control was 0.9% slower
+and the 16-row range was 1.2% slower. Bare correlated projections,
+direct arithmetic, tiny point hits and sparse probes were within 0.2%
+of baseline. All six controls retained their allocation counts. All
+168 comparisons across the three series matched checksums, row counts,
+iteration counts and fingerprints.

@@ -9,7 +9,7 @@
 # §3; the same units in Rust, Go, TS). All units weigh 1. `o` and `inr` are three/four rows in one
 # leaf each, so page_read is 1 for any non-empty inner bound and 0 for an empty one; the win shows in
 # storage_row_read — a point lookup reads 0/1 inner rows per outer row, not all of `inr`.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.qualified_column, query.subquery_scalar, query.subquery_in, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, types.i32, null.three_valued, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.qualified_column, query.subquery_scalar, query.subquery_in, query.subquery_exists, query.subquery_correlated, query.correlated_pushdown, query.logical_connectives, query.or_in_point_lookup, query.limit, query.offset, query.order_by_pk_scan, expr.arithmetic, types.i32, null.three_valued, resource.cost_metering, resource.cost_limit
 
 statement ok
 CREATE TABLE o (id i32 PRIMARY KEY, k i32)
@@ -61,6 +61,69 @@ SELECT o.id, (SELECT inr.v FROM inr WHERE inr.id = o.k) FROM o ORDER BY o.id
 2
 2
 5
+3
+NULL
+4
+NULL
+
+# Only the two hits evaluate the addition, one extra operator_eval each.
+# max_cost: 25
+# cost: 24
+query II nosort
+SELECT o.id, (SELECT inr.v + inr.id FROM inr WHERE inr.id = o.k) FROM o ORDER BY o.id
+----
+1
+4
+2
+10
+3
+NULL
+4
+NULL
+
+# max_cost: 10
+statement error 54P01
+SELECT o.id, (SELECT inr.id + inr.v FROM inr WHERE inr.id = o.k) FROM o ORDER BY o.id
+
+# A failed residual skips the division.
+query II nosort
+SELECT o.id, (SELECT 30 / (inr.v - 2) FROM inr WHERE inr.id = o.k AND inr.v <> 2) FROM o ORDER BY o.id
+----
+1
+NULL
+2
+10
+3
+NULL
+4
+NULL
+
+# OFFSET skips both hits before projection, saving the two inner row_produced charges.
+# cost: 20
+query II nosort
+SELECT o.id, (SELECT 30 / (inr.v - 2) FROM inr WHERE inr.id = o.k LIMIT 1 OFFSET 1) FROM o ORDER BY o.id
+----
+1
+NULL
+2
+NULL
+3
+NULL
+4
+NULL
+
+statement error 22012
+SELECT (SELECT 30 / (inr.v - 2) FROM inr WHERE inr.id = o.k) FROM o
+
+# Reverse scans count OFFSET across disjoint points as well as adjacent
+# keys. A miss or NULL leaves only the constant key, which OFFSET skips.
+query II nosort
+SELECT o.id, (SELECT inr.v + inr.id FROM inr WHERE inr.id = o.k OR inr.id = 4 ORDER BY inr.id DESC LIMIT 1 OFFSET 1) FROM o ORDER BY o.id
+----
+1
+4
+2
+8
 3
 NULL
 4

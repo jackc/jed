@@ -11424,3 +11424,74 @@ setup_sql = [
   "INSERT INTO a SELECT g,CASE WHEN g%13=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g",
   "INSERT INTO b SELECT g,CASE WHEN g%11=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g"
 ]
+
+[[bench]]
+name = "control_correlated_miss"
+description = "Project arithmetic for absent correlated primary keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT (SELECT b.p+b.q FROM t b WHERE b.id=a.id) FROM misses a LIMIT 2000"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 2000
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g",
+  "DROP TABLE IF EXISTS misses",
+  "CREATE TABLE misses (id integer PRIMARY KEY)",
+  "INSERT INTO misses SELECT g+100000 FROM generate_series(1,2000) AS g"
+]
+
+[[bench]]
+name = "control_correlated_bare"
+description = "Project one column at each correlated primary key"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT (SELECT b.p FROM t b WHERE b.id=a.id) FROM t a LIMIT 2000"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 2000
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_correlated_residual"
+description = "Reject correlated primary-key hits before computing the projection"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT (SELECT b.p+b.q FROM t b WHERE b.id=a.id AND b.q>0) FROM t a LIMIT 2000"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 2000
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_correlated_direct"
+description = "Project the same arithmetic over a contiguous scan"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT p+q FROM t LIMIT 2000"
+warmup = 3
+iterations = 11
+seed = 4721
+expect_rows_per_iter = 2000
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
+  "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
+]

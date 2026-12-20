@@ -1329,6 +1329,14 @@ def gen_correlated(seed)
              "SELECT o.id, (SELECT inr.v FROM inr WHERE inr.id = o.k) FROM o ORDER BY o.id",
              "SELECT o.id, (SELECT inr.v FROM inr WHERE inr.id + 0 = o.k) FROM o ORDER BY o.id",
              scalar_flat)
+  computed = o.flat_map do |oid, ok|
+    v = matched.call(ok)
+    [oid.to_s, v.nil? ? "NULL" : (v + ok).to_s]
+  end
+  cpair.call("computed scalar projection", "II",
+             "SELECT o.id, (SELECT inr.v + inr.id FROM inr WHERE inr.id = o.k) FROM o ORDER BY o.id",
+             "SELECT o.id, (SELECT inr.v + inr.id FROM inr WHERE inr.id + 0 = o.k) FROM o ORDER BY o.id",
+             computed)
   cpair.call("IN", "I",
              "SELECT o.id FROM o WHERE o.k IN (SELECT inr.id FROM inr WHERE inr.id = o.k) ORDER BY o.id",
              "SELECT o.id FROM o WHERE o.k IN (SELECT inr.id FROM inr WHERE inr.id + 0 = o.k) ORDER BY o.id",
