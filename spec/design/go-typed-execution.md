@@ -2286,10 +2286,10 @@ slot. Ordinal and alias references reuse that slot.
 Aggregate operands still read input rows. Finalization never evaluates
 the key again, including when HAVING or ORDER BY refers to it.
 
-For sealed typed inputs the native fold can also bind fixed-width
+For sealed typed inputs the native fold can also bind
 expression keys. Before combining key evaluation and accumulation,
 check the decorated input spool against work_mem using the selected
-rows and one additional slot per expression. Keep the separate pass
+rows, one additional slot per expression and any [computed text payloads](#computed-text-grouping-keys). Keep the separate pass
 when it could spill or cancellation could observe its checkpoints.
 On a speculative expression failure, restore the meter and replay the
 ordinary decoration and grouping passes over the sealed input. The
@@ -2521,3 +2521,71 @@ all 60 paired comparisons. Every affected query was faster in all
 six pairs. Four controls covering direct keys and numeric ordering
 ranged from 6.8% faster to 2.0% slower with unchanged allocation
 counts. The benchmark executable's code section grew by 5,984 bytes.
+
+### Computed text grouping keys
+
+Packed scans, inline pipelines and resident typed inputs can evaluate
+text keys in the same selected windows as numeric keys. Bind casts
+of typed numbers and Booleans, case conversion and text concatenation
+as operations on typed slots. Share numeric text formatting with
+computed ordering. Compare the resulting bytes, including the distinct
+renderings of positive and negative floating-point zero. Preserve empty
+text separately from NULL. A group owns its first representative
+before the next window reuses the scratch bytes. For a case conversion
+on a dictionary-encoded packed column, reuse the first selected result
+for each code within the window. This saves rendering work without
+changing the payload or operator charges for any row.
+
+Charge each reached operator and any concatenation growth. Only the
+final keys contribute hash work and group residency. Limit temporary
+text per window and decline speculative work on an oversized result
+or arithmetic error. Unsupported expressions retain ordinary execution.
+
+For a bounded materialized input, also count every selected computed
+text payload in the decorated input spool, including duplicates.
+Exceeding its budget rewinds the speculative fold and runs the usual
+decoration and grouping passes over the retained input. Packed and
+inline inputs keep their existing per-group spill decisions.
+
+#### Measurements for computed text keys
+
+[Prepared-query measurements](../../bench/go-row-materialization/results/2026-12-20/computed-text-keys.tsv)
+compare 3017a02f1 with this change on Linux amd64, CPU 0, Go 1.28rc1
+with cgo disabled. Medians cover six alternating pairs including
+checksumming. The cast queries group 100,000 rows into 16,384 groups
+and return the first ten, with two counts, SUM, MIN and MAX.
+Each side runs three warmups and 14 measured iterations, or 35
+iterations for the two existing lower-case grouping queries.
+
+| Grouping key or input | Before ms | After ms | Speedup | Allocations, before → after |
+|---|---:|---:|---:|---:|
+| Integer cast to text | 39.66 | 6.81 | 5.83× | 315,434 → 49,961 |
+| Arithmetic result cast to text | 42.13 | 7.00 | 6.02× | 314,840 → 49,958 |
+| Computed text and stored integer | 54.32 | 9.48 | 5.73× | 697,675 → 82,473 |
+| UTF-8 prefix and integer cast | 49.98 | 8.04 | 6.22× | 715,434 → 50,322 |
+| Cast over an inline projection | 44.38 | 7.06 | 6.28× | 347,911 → 50,125 |
+| Cast over a materialized CTE | 50.87 | 7.27 | 6.99× | 880,301 → 51,451 |
+| LOWER over concatenation and cast | 59.53 | 8.96 | 6.64× | 915,435 → 50,621 |
+| Double precision cast to text | 51.36 | 14.92 | 3.44× | 515,000 → 349,512 |
+| LOWER on a dictionary column | 1.61 | 1.38 | 1.16× | 724 → 114 |
+| LOWER with stored and computed integer keys | 5.97 | 2.15 | 2.78× | 173,829 → 1,229 |
+
+[Instrumented runs](../../bench/go-row-materialization/results/2026-12-20/computed-text-key-traces.tsv)
+matched the measured output. Each cast query probed 100,000 positions
+in typed batches and finalized 16,384 groups directly. The inline
+and materialized queries eliminated 49,152 and 165,536 row spool
+pushes respectively. The cast of a stored integer used 12.25 MB per
+query, down from 70.79 MB. Float rendering still allocates per row.
+
+The original single-column dictionary cache could reuse both NULL
+and present results across a leaf. The new cache skips NULLs and
+reuses present results within each selected window. It saved 89,590
+case conversions on the single key and 41,821 on the mixed keys.
+Without this cache the single-key median was 1.3% slower than baseline.
+
+All 78 paired comparisons matched checksums, row totals, fingerprints
+and iteration counts. All eight cast cases were faster in every pair.
+Three controls for numeric grouping and computed ordering retained
+their allocation counts, with median times ranging from 12.1% faster
+to 0.6% slower. The benchmark executable's code section grew by
+6,560 bytes.

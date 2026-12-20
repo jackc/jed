@@ -3,7 +3,6 @@ package jed
 import (
 	"math/bits"
 	"slices"
-	"strconv"
 )
 
 // Direct keys already live in the group relation. Additional slots are
@@ -121,7 +120,7 @@ func (keys *groupSortKeys) evalOrdered(b *typedBlock, active *[4]uint64, dst []b
 		s := newTypedRowScratch(touched)
 		keys.scratch = &s
 	}
-	var text groupOrderText
+	var text groupTextBuffer
 	for j, w := range active {
 		for live := bits.Reverse64(w); live != 0; live &= live - 1 {
 			if poll {
@@ -206,43 +205,12 @@ func resumeGroupOrder(r *typedReader, view *typedRelation, last int, m *costMete
 	return emitGroupWindow(r.plan, sorted, &escaped)
 }
 
-// Share small UTF-8 keys in a block. Published spans cannot grow into
-// the next key. An empty result is a present, zero-length span.
-type groupOrderText struct {
-	free []byte
-}
-
-func (t *groupOrderText) reserve(n int) {
-	if len(t.free) < n {
-		t.free = make([]byte, max(n, 16*typedBatchRows))
-	}
-}
-
-func (t *groupOrderText) take(n int) []byte {
-	span := t.free[:n:n]
-	t.free = t.free[n:]
-	return span
-}
-
-func (t *groupOrderText) store(s string) []byte {
-	if len(s) == 0 || len(s) > 1024 {
-		return []byte(s)
-	}
-	t.reserve(len(s))
-	b := t.take(len(s))
-	copy(b, s)
-	return b
-}
-
-func (t *groupOrderText) eval(e *rExpr, row storedRow, env *evalEnv, m *costMeter) ([]byte, error) {
+func (t *groupTextBuffer) eval(e *rExpr, row storedRow, env *evalEnv, m *costMeter) ([]byte, error) {
 	if e.kind == reCast && e.operand.kind == reColumn && e.kreg == nil && e.varchar == nil && e.result.IsText() {
 		v := row[e.operand.index]
 		if v.kind == ValInt {
-			// An int64 occupies at most twenty bytes, including the sign.
 			m.Charge(costs.OperatorEval)
-			t.reserve(20)
-			b := strconv.AppendInt(t.free[:0], v.num, 10)
-			return t.take(len(b)), nil
+			return t.integer(v.num), nil
 		}
 		if v.isFloat() {
 			m.Charge(costs.OperatorEval)

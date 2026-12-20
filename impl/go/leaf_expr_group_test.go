@@ -2,6 +2,7 @@ package jed
 
 import (
 	"encoding/binary"
+	"strings"
 	"testing"
 )
 
@@ -74,6 +75,8 @@ func TestLeafGroupExprBudgets(t *testing.T) {
 		"UPDATE r SET s=repeat('Z',20000) WHERE id=1650 OR id=1651",
 	})
 	for _, q := range []string{
+		"SELECT upper('tag'||(n/5)::text),count(*),sum(v) FROM r WHERE id>10 GROUP BY 1 ORDER BY 1",
+		"SELECT x::text,(v>0)::text,k,count(*),sum(v) FROM r GROUP BY 1,2,3 ORDER BY 1,2,3",
 		"SELECT n/5,count(*),sum(v),min(v),max(v) FROM r GROUP BY n/5 ORDER BY 1",
 		"SELECT lower(s),count(*),sum(b),min(k) FROM r GROUP BY lower(s) ORDER BY 1",
 		"SELECT s,k%3,n/5,count(s),sum(x),sum(v) FROM r WHERE n>0 OR v<0 GROUP BY k%3,s,n/5 ORDER BY 1,2,3 LIMIT 23",
@@ -94,6 +97,7 @@ func TestLeafGroupExprBudgets(t *testing.T) {
 	// The ordinary path finishes WHERE before evaluating any group key.
 	for _, q := range []string{
 		"SELECT count(*) FROM r WHERE 10/(id-1700)>-1 GROUP BY lower(s),1/n",
+		"SELECT count(*) FROM r WHERE 10/(id-1700)>-1 GROUP BY 'a'||(1/n)::text",
 		"SELECT count(*) FROM r GROUP BY 2147483647+n,k",
 		"SELECT count(*) FROM r WHERE n<>0 GROUP BY 1/n,lower(s)",
 	} {
@@ -170,6 +174,118 @@ func TestLeafGroupTypedKeyPrefix(t *testing.T) {
 		g := p.pendingGroup(0)
 		if g.keys()[0].num != -4096 || p.charge != 5*operatorCost(opAdd.catalogName()) {
 			t.Fatalf("key %v, cost %d", g.keys(), p.charge)
+		}
+	}
+}
+
+// An unaligned cast must seed existing NULL and text groups and own
+// new representatives across scratch reuse.
+func TestLeafGroupTextKeyPrefix(t *testing.T) {
+	types := []colType{{Scalar: scalarInt32}}
+	cast := &rExpr{kind: reCast, operand: &rExpr{kind: reColumn}, result: scalarText}
+	key := &rExpr{kind: reScalarFunc, sfunc: sfTextConcat, sargs: []*rExpr{{kind: reConstText, cText: "x"}, cast}}
+	plan := &selectPlan{groupExprs: []*rExpr{key}, groupKeys: []int{1}}
+	k := bindPackedGroupKeys(plan, types, nil)
+	if k == nil || k.keys.text == nil {
+		t.Fatal("text key did not bind")
+	}
+	r := paxRegion{width: 4, bitmap: []byte{0x20}}
+	for _, x := range []int32{99, -2, 0, 4, -2, 4, 9} {
+		r.body = binary.BigEndian.AppendUint32(r.body, uint32(x)^1<<31)
+	}
+	l := &paxLeaf{n: 7, regions: []paxRegion{r}}
+	p := groupFold{key: 1, types: types, nativeKeys: k, leafFilter: leafFilter{predicate: -1}}
+	p.initBatchIndex(&k.keys, &k.batch, plan.groupKeys)
+	groups := []laneGroup{{key: TextValue("x-2")}, {key: NullValue()}}
+	if !p.eligible(l) || !p.prepare(l, 1, 6, groups, nil, -1, newMeter()) || p.added != 1 {
+		t.Fatal("failed to import text prefix")
+	}
+	g := p.pendingGroup(0)
+	if got := [5]int(p.dense.ids[:5]); got != [5]int{0, 1, 2, 0, 2} || p.charge != 10*(costs.OperatorEval+costs.ScalarByte+costs.HashKey) || p.keyBytes != 2 {
+		t.Fatalf("ordinals %v cost %d size %d", got, p.charge, p.keyBytes)
+	}
+	if !p.prepare(l, 6, 7, append(groups, g), nil, -1, newMeter()) || g.key.str() != "x4" || p.pendingGroup(0).key.str() != "x9" {
+		t.Fatal("retained a temporary text span")
+	}
+}
+
+// The filtered CTE's decorated row includes the final text only. The
+// intermediate cast and the second occurrence in ORDER BY are not part
+// of the input spool. Duplicated keys still count on every selected row.
+func TestLeafTypedGroupTextInputSpill(t *testing.T) {
+	s := laneSession(t, "group_text_input.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k i32)",
+		"INSERT INTO r SELECT g,100+g%257 FROM generate_series(1,4096) g",
+	})
+	const sql = "WITH c AS MATERIALIZED (SELECT id,k FROM r) SELECT '東京'||k::text AS label,count(*) FROM c WHERE id>256 GROUP BY 1 ORDER BY label LIMIT 9"
+	const full = (4096 - 256) * (int(memoryRow+3*memoryValue) + len("東京") + 3)
+	checkGroupSpill(t, s, sql, full)
+}
+
+func TestLeafTypedPipelineGroupTextKeys(t *testing.T) {
+	s := laneSession(t, "group_text_chain.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k i32,s text)",
+		"INSERT INTO r SELECT g,nullif(g%521,0),CASE WHEN g%3=0 THEN NULL WHEN g%5=0 THEN '' ELSE 'ABC' END FROM generate_series(1,2500) g",
+	})
+	check := checkPipelineBatches(t, s)
+	check("WITH c AS (SELECT id,k+1 AS a,s FROM r WHERE id>3 ORDER BY id DESC LIMIT 2300) SELECT lower(s)||a::text,count(*) FROM c WHERE id%3<>1 GROUP BY 1 ORDER BY 1 LIMIT 7", "cost", false)
+	check("SELECT (1/(k-400))::text,count(*) FROM (SELECT id,k+0 AS k FROM r) d WHERE k<>400 GROUP BY 1 ORDER BY 1", "cost", false)
+	check("SELECT (1/(id-1700))::text,count(*) FROM (SELECT id,k+0 AS k FROM r) d GROUP BY 1", "22012", false)
+	s.setWorkMemRaw(4096)
+	check("SELECT (id/32)::text,count(*) FROM (SELECT id+0 AS id FROM r) d GROUP BY 1 ORDER BY 1", "cost", true)
+}
+
+// A custom property table can expand one code point into several. Keep
+// an empty span distinct from NULL, even across a rejected window.
+func TestLeafGroupTextWindow(t *testing.T) {
+	table := &propertyTable{Special: []specialCasing{{Cp: 0xDF, Upper: []uint32{'S', 'S'}}}}
+	env := &evalEnv{exec: newEngineIn(&Environment{property: table})}
+	expr := &rExpr{kind: reCasing, operand: &rExpr{kind: reColumn}, casingUpper: true}
+	k := bindPackedGroupKeys(&selectPlan{groupExprs: []*rExpr{expr}, groupKeys: []int{1}}, []colType{{Scalar: scalarText}}, env)
+	if k == nil || k.keys.text == nil {
+		t.Fatal("text key did not bind")
+	}
+	src := &k.batch.columns[k.inputs[0].expr.slot]
+	src.resetText(0)
+	src.put(0, TextValue("ß"))
+	src.put(1, TextValue(""))
+	src.put(2, NullValue())
+	src.put(3, TextValue(strings.Repeat("x", groupTextScratchLimit)))
+	k.batch.rows = 4
+	if k.keys.evaluate(&k.batch, &[4]uint64{0xf0 << 56}, nil, 0) {
+		t.Fatal("oversized expression window accepted")
+	}
+	if !k.keys.evaluate(&k.batch, &[4]uint64{0xe0 << 56}, nil, 0) {
+		t.Fatal("unselected payload affected admission")
+	}
+	dst := &k.batch.columns[k.keys.roots[0].slot]
+	if string(dst.text[0]) != "SS" || dst.text[1] == nil || len(dst.text[1]) != 0 || dst.text[2] != nil || !dst.missing(2) || k.keys.text.payload != 2 {
+		t.Fatalf("spans %q, payload %d", dst.text[:3], k.keys.text.payload)
+	}
+}
+
+// Dictionary codes and the storage behind them are local to one leaf.
+// The window can start mid-page, and its first occurrence can be masked.
+func TestLeafGroupTextDictionary(t *testing.T) {
+	expr := &rExpr{kind: reCasing, operand: &rExpr{kind: reColumn}}
+	k := bindPackedGroupKeys(&selectPlan{groupExprs: []*rExpr{expr}, groupKeys: []int{1}}, []colType{{Scalar: scalarText}}, nil)
+	if k == nil || k.keys.text == nil {
+		t.Fatal("text key did not bind")
+	}
+	for _, v := range []string{"North", "SOUTH"} {
+		r := paxRegion{codes: []byte{0, 0, 1, 1, 0, 1}, body: []byte{tagInlineBare}}
+		r.ends = binary.BigEndian.AppendUint32(nil, 1)
+		r.body = append(r.body, tagInlineBare)
+		r.body = append(r.body, v...)
+		r.ends = binary.BigEndian.AppendUint32(r.ends, uint32(len(r.body)))
+		l := &paxLeaf{dw: 4, n: 6, regions: []paxRegion{r}}
+		k.load(l, 1, 5)
+		if !k.keys.evaluate(&k.batch, &[4]uint64{0xb8 << 56}, l, 1) {
+			t.Fatal("dictionary declined")
+		}
+		text := k.batch.columns[k.keys.roots[0].slot].text
+		if text[0] == nil || len(text[0]) != 0 || text[1] != nil || string(text[2]) != strings.ToLower(v) || text[3] == nil || len(text[3]) != 0 || string(text[4]) != string(text[2]) || k.keys.text.payload != 2*int64(len(v)) {
+			t.Fatalf("unexpected spans %q, size %d", text[:5], k.keys.text.payload)
 		}
 	}
 }

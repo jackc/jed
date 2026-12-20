@@ -19,6 +19,7 @@ func bindPackedGroupKeys(plan *selectPlan, types []colType, env *evalEnv) *packe
 }
 
 type typedGroupKeys struct {
+	text  *groupTextProgram
 	roots []*typedExpr
 	cost  int64
 }
@@ -33,7 +34,18 @@ func (k *typedGroupKeys) bind(program *typedExpressions, plan *selectPlan, types
 		} else {
 			expr = plan.groupExprs[col-len(types)]
 		}
-		x := program.bindProjection(expr, types, env)
+		var x *typedExpr
+		if groupTextExpression(expr) {
+			if k.text == nil {
+				k.text = &groupTextProgram{}
+			}
+			x = k.text.bind(program, expr, types, env)
+			if x != nil {
+				k.text.steps[len(k.text.steps)-1].key = true
+			}
+		} else {
+			x = program.bindProjection(expr, types, env)
+		}
 		if x == nil {
 			return false
 		}
@@ -64,7 +76,10 @@ func (p *groupFold) initBatchIndex(k *typedGroupKeys, b *typedBatch, cols []int)
 	}
 }
 
-func (k *typedGroupKeys) evaluate(b *typedBatch, active *[4]uint64) bool {
+func (k *typedGroupKeys) evaluate(b *typedBatch, active *[4]uint64, leaf *paxLeaf, first int) bool {
+	if k.text != nil && !k.text.evaluate(b, active, leaf, first) {
+		return false
+	}
 	for _, x := range k.roots {
 		if x.eval(b, active) == nil {
 			return false

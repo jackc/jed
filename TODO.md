@@ -560,7 +560,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     and project the selected groups. [Computed text ordering](spec/design/go-typed-execution.md#computed-text-ordering-after-grouping)
     can transfer a decorated prefix to the bounded sorter. [Packed expression grouping](spec/design/go-typed-execution.md#typed-grouping-expressions-on-packed-leaves)
     shares key evaluation and lookup with pipelines, including
-    [fixed-width composite keys](spec/design/go-typed-execution.md#fixed-width-composite-grouping-keys).
+    [fixed-width composite keys](spec/design/go-typed-execution.md#fixed-width-composite-grouping-keys)
+    and [computed text keys](spec/design/go-typed-execution.md#computed-text-grouping-keys).
 
 ---
 

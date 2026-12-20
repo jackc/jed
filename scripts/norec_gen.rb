@@ -7724,7 +7724,7 @@ def gen_leaf_expr_group(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.aggregate_filter query.group_by query.group_by_expr query.order_by
            query.order_by_expr query.limit query.offset query.logical_connectives query.comparison_order expr.arithmetic
-           expr.case func.casing types.i32 types.text types.f64 cast.operator null.three_valued]
+           expr.case expr.text_concat func.casing types.i32 types.text types.f64 cast.operator null.three_valued]
   out = header(seed, req, "computed groups versus a no-op aggregate filter")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s text, n i32, x f64, v i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
@@ -7776,6 +7776,18 @@ def gen_leaf_expr_group(seed)
     sql = "SELECT n, count(*)#{filter}, sum(v) FROM t GROUP BY n " \
           "ORDER BY sum(v)::text, n LIMIT 17 OFFSET 13"
     q(out, "III", sql, expected)
+  end
+  # Duplicates span input windows. The text expression must preserve
+  # the NULL group and the signed decimal spelling of the other keys.
+  labels = kept.group_by { |_, _, n, _, _| n && "K#{n.remainder(73)}" }
+  expected = labels.sort_by { |label, _| [label.nil? ? 1 : 0, label] }.flat_map do |label, rs|
+    [str.call(label), rs.size.to_s, rs.sum(&:last).to_s]
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    key = "upper('k'||(n%73)::text)"
+    sql = "SELECT #{key}, count(*)#{filter}, sum(v) FROM t WHERE v>0 OR n<0 " \
+          "GROUP BY #{key} ORDER BY #{key}"
+    q(out, "TII", sql, expected)
   end
   out.join("\n") + "\n"
 end

@@ -248,7 +248,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 }
 
 func (g *pipelineGroups) evaluateKeys(r *typedReader, active *[4]uint64) bool {
-	return g.keyExprs.evaluate(&r.batch, active)
+	return g.keyExprs.evaluate(&r.batch, active, nil, 0)
 }
 
 // Probe before committing the scan. On a decline, discard the provisional
@@ -380,12 +380,14 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 	if int64(r.count) > math.MaxUint32 {
 		return groupOutput{}, false, nil
 	}
-	// blockingAggregate first spools the filtered input with one
-	// additional fixed-width slot per computed key. Preserve its spill
-	// boundary even when the group table itself would fit.
-	if bounded && len(r.plan.groupExprs) != 0 &&
-		int64(r.count)*memoryValue*int64(len(r.plan.groupExprs)) > int64(r.env.exec.session.workMem)-r.retained {
-		return groupOutput{}, false, nil
+	// The ordinary decoration spool retains one extra slot for each
+	// expression and the actual payload of every computed text key.
+	remaining := int64(r.env.exec.session.workMem) - r.retained
+	if bounded && len(r.plan.groupExprs) != 0 {
+		remaining -= int64(r.count) * memoryValue * int64(len(r.plan.groupExprs))
+		if remaining < 0 {
+			return groupOutput{}, false, nil
+		}
 	}
 	g := newBatchGroups(r.plan, r.env, m, bounded)
 	defer g.charge.releaseAll()
@@ -406,6 +408,14 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 			tools.replayed++
 			m.rewind(mark)
 			return groupOutput{}, false, nil
+		}
+		if bounded && g.keyExprs.text != nil {
+			remaining -= g.keyExprs.text.payload
+			if remaining < 0 {
+				tools.declinedBudget++
+				m.rewind(mark)
+				return groupOutput{}, false, nil
+			}
 		}
 		if !g.prepare(r, *active, n) {
 			tools.declinedBudget++

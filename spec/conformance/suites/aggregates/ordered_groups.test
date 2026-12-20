@@ -1,6 +1,6 @@
 # More than two batches of groups. The first few keys recur across input
 # blocks, one group is NULL, and several groups have only NULL measures.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_keys, query.order_by_expr, query.order_by_alias, query.limit, query.offset, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero, types.f32, cast.operator, cast.string_literal, error.overflow_trap, query.having, query.comparison_order, query.logical_connectives, query.is_null, func.abs, expr.text_concat
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_keys, query.order_by_expr, query.order_by_alias, query.limit, query.offset, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero, types.f32, cast.operator, cast.string_literal, error.overflow_trap, query.having, query.comparison_order, query.logical_connectives, query.is_null, func.abs, expr.text_concat, func.casing
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32, tag text)
@@ -413,3 +413,60 @@ ORDER BY count(*),sum(v)::text NULLS FIRST,'東京'||k::text DESC LIMIT 5 OFFSET
 # Every surviving sort key is evaluated, including beyond the window.
 statement error 22012
 SELECT k,count(*) FROM t GROUP BY k HAVING k>0 ORDER BY k::text,(1/(k-1228800))::text LIMIT 1
+
+# Cast arithmetic after WHERE, then concatenate and fold case before
+# grouping. This produces both a NULL key and lexical ties across blocks.
+query TI nosort
+SELECT lower('ID'||(k/4096)::text) AS label,count(*) FROM t
+WHERE k IS NULL OR k>4096 GROUP BY label ORDER BY label NULLS FIRST LIMIT 5
+----
+NULL
+3
+id10
+4
+id100
+4
+id101
+4
+id102
+4
+
+# A nullable text key and a stored key alternate in the master list.
+query TIT nosort
+WITH c AS MATERIALIZED (SELECT k,tag,v FROM t)
+SELECT (k/4096)::text,count(*),tag FROM c WHERE v>0
+GROUP BY 1,tag ORDER BY 1,tag LIMIT 5 OFFSET 2
+----
+100
+1
+東京
+100
+1
+NULL
+101
+3
+abc
+101
+1
+東京
+102
+1
+abc
+
+# A computed text key supplied by an inline projection, with a later
+# integer aggregate. LIMIT follows the lexical group ordering.
+query TI nosort
+SELECT upper('z'||bucket::text) AS label,count(*) FROM (SELECT k/4096 AS bucket FROM t) d
+GROUP BY 1 ORDER BY label DESC NULLS LAST LIMIT 4
+----
+Z99
+4
+Z98
+4
+Z97
+4
+Z96
+4
+
+statement error 22012
+SELECT count(*) FROM t GROUP BY 'bucket'||(1/(k-1228800))::text
