@@ -2582,3 +2582,8 @@ reason = "jed applies OFFSET before the final projection (cost.md §3). The skip
 file = "aggregates/ordered_groups.test"
 sql = "SELECT k,4096/(k-12288) FROM t GROUP BY k ORDER BY k LIMIT 2"
 reason = "jed projects only emitted groups (cost.md §3). The zero denominator is in the third group. PostgreSQL evaluates the projection before LIMIT on this plan and raises 22012."
+
+[[override]]
+file = "aggregates/ordered_groups.test"
+sql = "SELECT k,count(*) FROM t GROUP BY k ORDER BY k+2147479551,1/(k-4096) LIMIT 1"
+reason = "jed evaluates sort expressions in group creation order and then key order (cost.md §3). The first group divides by zero (22012). PostgreSQL visits a group with an overflowing first key (22003) first on this plan."

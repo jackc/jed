@@ -962,9 +962,13 @@ cross-core-identical metering point:
   the same (§ "`sort_key` / `hash_key`" below, pinned by `resource/key_metering.test`). An **`ORDER BY` *expression* key** (`ORDER BY
   a + 1`, `ORDER BY abs(b)` — grammar.md §10) is the one ORDER-BY cost beyond the scan/produce
   block: its value is **materialized once per pre-sort row** (every post-`WHERE` row in a plain
-  query, every group row in an aggregate query — *before* `LIMIT`, since the sort needs them all),
+  query, every group surviving `HAVING` in an aggregate query — *before* `LIMIT`),
   so it charges an `operator_eval` per expression node per row exactly like a projection or filter
-  expression. The sort *comparisons* over the materialized values stay unmetered. A bare-column key,
+  expression. For a plain grouping set, finish HAVING first, then evaluate expressions in
+  group creation order and within each group in key order. This fixes error precedence across
+  cores when two groups raise different errors. PostgreSQL can visit groups in a different
+  order (see `aggregates/ordered_groups.test`). The sort *comparisons* over the materialized
+  values stay unmetered. A bare-column key,
   or an ordinal or output name that names a bare-column item, materializes nothing; like every key,
   it is charged by size as the sort receives it (§ "`sort_key` / `hash_key`" below). **Pin
   (artifact).** An ordinal or output name that names an *expression* item (`SELECT a + 1 … ORDER BY
@@ -1079,7 +1083,7 @@ primary-key order", and its index and join variants) and a `DISTINCT` streamed i
 
 | Sort | Rows it receives | Keys |
 |---|---|---|
-| Query `ORDER BY`: the eager sort, the external sorter, the collated survivor buffer, the top-k heap, and the bounded-spill lane | each pre-sort row (post-`WHERE`; in a grouped query each group row; for direct-column DISTINCT only first occurrences reach the sort, as defined in grammar.md §11) | the `ORDER BY` keys |
+| Query `ORDER BY`: the eager sort, the external sorter, the collated survivor buffer, the top-k heap, and the bounded-spill lane | each pre-sort row (post-`WHERE`; in a grouped query each group surviving HAVING; for direct-column DISTINCT only first occurrences reach the sort, as defined in grammar.md §11) | the `ORDER BY` keys |
 | A set operation's trailing `ORDER BY` | each combined output row | its `ORDER BY` keys |
 | `DISTINCT ON` (unless the scan order serves it, planner.md §4) | each pre-sort row | the `ON` expressions, then the remaining `ORDER BY` keys |
 | A window, once per shared partition/sort group with an `ORDER BY` ([window.md](window.md) §5.2) | each input row | the group's `ORDER BY` keys |

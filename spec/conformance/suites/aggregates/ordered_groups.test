@@ -1,6 +1,6 @@
 # More than two batches of groups. The first few keys recur across input
 # blocks, one group is NULL, and several groups have only NULL measures.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.aggregates, query.group_by, query.order_by, query.order_by_keys, query.order_by_expr, query.order_by_alias, query.limit, query.offset, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero, types.f32, cast.operator, cast.string_literal, error.overflow_trap
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.aggregates, query.group_by, query.order_by, query.order_by_keys, query.order_by_expr, query.order_by_alias, query.limit, query.offset, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero, types.f32, cast.operator, cast.string_literal, error.overflow_trap, query.having, query.comparison_order, query.logical_connectives, query.is_null, func.abs
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32, tag text)
@@ -114,3 +114,89 @@ INSERT INTO f SELECT g,(g-1)%257,CASE WHEN (g-1)%257=256 THEN '3e38'::f32 ELSE '
 
 statement error 22003
 SELECT k,sum(v) FROM f GROUP BY k ORDER BY k LIMIT 1
+
+# UNKNOWN in HAVING removes the all-NULL groups. Both hidden aggregates
+# and a computed alias participate in ordering before the cut.
+query III nosort
+SELECT k,count(v),sum(v)+count(*) AS score FROM t
+GROUP BY k HAVING sum(v)>0 AND count(v)>1
+ORDER BY score DESC,max(v)-min(v),k LIMIT 5 OFFSET 3
+----
+1474560
+4
+58
+1929216
+4
+58
+409600
+4
+54
+712704
+4
+54
+1015808
+4
+54
+
+# A sparse selection with an entirely empty first block.
+query II nosort
+WITH c AS MATERIALIZED (SELECT k,v FROM t)
+SELECT k,sum(v) FROM c GROUP BY k HAVING k>1650000
+ORDER BY CASE WHEN min(v)<0 THEN sum(v) ELSE NULL END DESC NULLS LAST,k LIMIT 4 OFFSET 2
+----
+1933312
+21
+2105344
+17
+1798144
+14
+1888256
+14
+
+query IIT nosort
+SELECT k,count(*),min(tag) FROM t GROUP BY k
+HAVING min(tag)='abc' OR max(tag) IS NULL
+ORDER BY abs(sum(v)) DESC NULLS LAST,min(tag),k LIMIT 4
+----
+110592
+4
+abc
+151552
+4
+abc
+413696
+4
+abc
+454656
+4
+abc
+
+# The denominator is zero only in a rejected group.
+query II nosort
+SELECT k,count(*) FROM t GROUP BY k HAVING k<>4096
+ORDER BY 4096/(k-4096) DESC,k LIMIT 3
+----
+8192
+4
+12288
+4
+16384
+4
+
+# An error in a later group's HAVING precedes the first group's sort key.
+statement error 22012
+SELECT k,count(*) FROM t GROUP BY k HAVING 1/(k-1228800)>0 OR k>0 ORDER BY k+2147483647 LIMIT 1
+
+# Within the ORDER BY pass, the first group's second key fails before
+# the next group's first key.
+statement error 22012
+SELECT k,count(*) FROM t GROUP BY k ORDER BY k+2147479551,1/(k-4096) LIMIT 1
+
+# All survivors owe their keys, even beyond the requested prefix.
+statement error 22012
+SELECT k,count(*) FROM t GROUP BY k HAVING k>0 ORDER BY k,1/(k-1228800) LIMIT 1
+
+# No group reaches ORDER BY. The sort key would fail in the first group.
+query II nosort
+SELECT k,count(*) FROM t GROUP BY k HAVING count(*)>100 ORDER BY 1/(k-4096)
+----

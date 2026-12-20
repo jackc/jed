@@ -2110,6 +2110,7 @@ type orderSlot struct {
 	idx        int
 	descending bool
 	nullsFirst bool
+	exprScalar scalarType // computed GROUP BY result key, scalarNone for an unsupported result
 	collation  *compiledCollation
 }
 

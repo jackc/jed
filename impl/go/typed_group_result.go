@@ -5,10 +5,11 @@ import "slices"
 // A resident fold publishes synthetic slots in first-appearance order.
 // Keep that complete result until the last possible spill decision.
 type groupOutput struct {
-	spool  *rowSpool
-	rows   []storedRow
-	reader *typedReader
-	order  []orderSlot
+	spool    *rowSpool
+	rows     []storedRow
+	reader   *typedReader
+	order    []orderSlot
+	computed *groupSortKeys
 }
 
 func groupResultTypes(p *selectPlan, input []colType) []colType {
@@ -56,7 +57,7 @@ func groupResultTypes(p *selectPlan, input []colType) []colType {
 
 func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *costMeter, bounded bool) groupOutput {
 	// Amortize block allocation and binding over at least half a block.
-	if n < typedBatchRows/2 || p.having != nil || p.hasWindow || p.distinct || p.distinctOn != 0 ||
+	if n < typedBatchRows/2 || p.hasWindow || p.distinct || p.distinctOn != 0 ||
 		len(p.groupExprs) != 0 || !m.canBatchCosts() || m.queryMemoryActive() ||
 		env.exec.explainActual != nil || env.exec.laneTools().relationsOff {
 		return groupOutput{}
@@ -65,22 +66,39 @@ func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *co
 	if types == nil {
 		return groupOutput{}
 	}
-	// The planner appends an expression slot even for an ORDER BY
-	// aggregate that resolved to a plain synthetic column.
-	for _, e := range p.orderExprs {
-		if e.kind != reColumn || e.index >= len(types) {
-			return groupOutput{}
-		}
-	}
+	// An ORDER BY aggregate can resolve to a bare synthetic slot.
+	// Only computed expressions need additional physical columns.
+	var computed *groupSortKeys
 	order := slices.Clone(p.order)
 	for i := range order {
 		k := &order[i]
 		if k.collation != nil {
 			return groupOutput{}
 		}
-		if k.idx >= len(types) {
-			k.idx = p.orderExprs[k.idx-len(types)].index
+		if k.idx < len(types) {
+			continue
 		}
+		e := p.orderExprs[k.idx-len(types)]
+		if e.kind == reColumn {
+			if e.index >= len(types) {
+				return groupOutput{}
+			}
+			k.idx = e.index
+			continue
+		}
+		t := colType{Scalar: k.exprScalar}
+		if class, ok := typedLayout(&t); !ok || bounded && class == layoutVarbytes {
+			return groupOutput{}
+		}
+		if computed == nil {
+			computed = &groupSortKeys{}
+		}
+		k.idx = len(types) + len(computed.exprs)
+		if k.idx >= maxTypedSlots {
+			return groupOutput{}
+		}
+		computed.exprs = append(computed.exprs, e)
+		computed.types = append(computed.types, t)
 	}
 	src := &typedRelation{types: types}
 	if bounded {
@@ -91,24 +109,39 @@ func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *co
 	}
 	r := &typedReader{source: src, plan: p, count: n, env: env}
 	r.nativeInputs = true
+	if p.having != nil {
+		mask := make([]bool, len(types))
+		for j := range mask {
+			mask[j] = true
+		}
+		if !r.bindFilter(p.having, types, mask) {
+			return groupOutput{}
+		}
+	}
 	if !r.bindOutputs(types) {
 		return groupOutput{}
 	}
 	src.blocks = make([]typedBlock, 0, (n+typedBatchRows-1)/typedBatchRows)
-	return groupOutput{reader: r, order: order}
+	return groupOutput{reader: r, order: order, computed: computed}
 }
 
 // blockingOrder retains the row, appended expressions and a further
 // copy of each sort key in its run. Include repeated variable payloads.
+// Computed keys here are fixed width. Check all groups before HAVING
+// so a decline can still run the ordinary stages exactly once.
 func (out *groupOutput) fits(budget int) bool {
 	r := out.reader
 	size := r.source.measure(nil, nil)
 	size += int64(r.count) * memoryValue * int64(len(r.plan.orderExprs)+len(out.order))
 	for _, e := range r.plan.orderExprs {
-		size += r.columnPayload(e.index)
+		if e.kind == reColumn {
+			size += r.columnPayload(e.index)
+		}
 	}
 	for _, k := range out.order {
-		size += r.columnPayload(k.idx)
+		if k.idx < len(r.source.types) {
+			size += r.columnPayload(k.idx)
+		}
 	}
 	return size <= int64(budget)
 }
@@ -208,14 +241,22 @@ func (out *groupOutput) project(m *costMeter, bounded bool) (emitter, error) {
 	r := out.reader
 	tools := &r.env.exec.laneTools().typed
 	tools.groupResults++
-	if len(out.order) == 0 {
-		r.selected = make([][4]uint64, len(r.source.blocks))
-		for k, b := range r.source.blocks {
-			selectionWords(&r.selected[k], nil, b.rows, false)
+	if r.plan.having != nil || len(out.order) == 0 {
+		if err := r.filterBlocks(m, r.plan.having, r.plan.having != nil); err != nil {
+			return emitter{}, m.costFirst(err)
 		}
+	}
+	if len(out.order) == 0 || r.count == 0 {
 		return r.project(), nil
 	}
-	if bounded && m.cancel != nil {
+	src := r.source
+	if out.computed != nil {
+		var err error
+		src, err = out.computed.decorate(r, m, bounded)
+		if err != nil {
+			return emitter{}, m.costFirst(err)
+		}
+	} else if bounded && m.cancel != nil {
 		for range r.count {
 			if err := m.PollStep(); err != nil {
 				return emitter{}, err
@@ -223,7 +264,7 @@ func (out *groupOutput) project(m *costMeter, bounded bool) (emitter, error) {
 		}
 	}
 	start, end := r.plan.windowBounds(int64(r.count))
-	positions, err := r.source.orderPrefix(out.order, start, end, m)
+	positions, err := src.orderPrefix(out.order, r.selected, r.count, start, end, m)
 	if err != nil {
 		return emitter{}, m.costFirst(err)
 	}

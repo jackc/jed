@@ -2145,8 +2145,8 @@ aggregates) in owned blocks. Preserve first-appearance order and finish
 every group before selecting any output, even with LIMIT 0. Dense
 integer statistics with no earlier accumulator prefix can supply the
 final slots directly. Other groups merge their prefixes and run the
-ordinary finalizers in spec order. Small tables, unsupported layouts
-and HAVING keep the ordinary finalization path.
+ordinary finalizers in spec order. Small tables and unsupported layouts
+keep the ordinary finalization path.
 
 A bare reference to a synthetic slot can reuse that slot in the
 position sorter. Count every logical copy, including expression
@@ -2156,7 +2156,7 @@ original order to the ordinary spools. Active query memory accounts
 retain the original admission and release schedule. The planner,
 EXPLAIN and the logical full-sort contract stay unchanged.
 
-Charge keys over all groups. For a small output window, select the
+Charge keys over all surviving groups. For a small output window, select the
 prefix ending at OFFSET + LIMIT by stable group ordinal. Wider windows
 use the full position sort. Only the window reaches projection.
 
@@ -2164,7 +2164,7 @@ The current threshold is 128 groups (half a block). Direct keys and
 fixed-layout results can use the same finalizer over packed scans,
 inline pipelines and owned inputs. This includes COUNT, integer SUM
 returning i64, floating SUM and AVG, and supported extrema. General
-numeric results, computed grouping or ordering keys, non-C ordering,
+numeric results, computed grouping keys, non-C ordering,
 cost ceilings, profiling and replayed pipeline inputs keep their
 existing paths. The prefix heap bounds the **positions**, while the
 complete typed result still occupies space proportional to the group
@@ -2206,3 +2206,70 @@ the first ten. The four-group control took 1.4% longer and the
 counts. The computed order control (`SUM(v) + 0`) took 1.1% longer
 and allocated 640 extra bytes before declining. The benchmark binary's
 code section grew by 11,808 bytes.
+
+### HAVING and computed group ordering
+
+After finalization, HAVING uses the existing typed filter and its
+three-valued selection bitmap. A predicate outside the native program
+reads only its referenced slots in first-appearance order. Complete
+this pass before evaluating any ORDER BY expression. Without a sort,
+apply OFFSET and LIMIT to set bits in that same order.
+
+A sort borrows direct group and aggregate slots. Computed keys occupy
+temporary typed columns at the original group positions. Evaluate
+only survivors, including those beyond LIMIT, and charge key payloads
+after all expressions succeed. The first failing native block runs
+again in group and expression order, without committing speculative
+charges. Keys requiring the ordinary evaluator use that same ordered
+walk from the start. Only final projection sees the output window.
+
+For spill admission, conservatively budget the complete decorated
+sort before HAVING. This can miss a resident sort when HAVING is
+selective. It preserves the exact spill points and avoids replaying
+a predicate or a volatile call after a late budget failure. Computed
+keys with no fixed payload bound keep the ordinary bounded sorter.
+
+The planner keeps the resolved scalar type of each computed group
+sort key. This supplies the result layout even when every value is
+NULL. The native program writes numeric and Boolean keys directly.
+If a key needs scalar evaluation, evaluate the computed list in key
+order using one scratch row per reader. Direct slots still need no
+copy. A computed text result can use this path on an unbounded host.
+A direct text key, including a text extremum, has a known payload
+after finalization and can also use the bounded path.
+
+#### Measurements for HAVING and computed keys
+
+[Paired measurements](../../bench/go-row-materialization/results/2026-12-20/group-expressions.tsv)
+compare 0b8403893 and this change on Linux amd64, CPU 0, Go 1.28rc1
+with cgo disabled. These are medians of six alternating pairs of
+prepared queries, including output checksums. The input has 100,000
+rows and 16,384 sparse groups. Top-ten queries return six columns.
+
+| Query | Before ms | After ms | Speedup | Allocated MB, before → after |
+|---|---:|---:|---:|---:|
+| Top ten by SUM + 0 | 15.35 | 3.03 | 5.07× | 24.68 → 10.51 |
+| HAVING alone, 1,696 groups returned | 7.22 | 3.08 | 2.35× | 15.77 → 10.69 |
+| Positive SUM, top ten by key | 7.38 | 2.79 | 2.65× | 18.03 → 10.27 |
+| Positive SUM, top ten by SUM + COUNT | 12.28 | 3.00 | 4.09× | 22.73 → 10.83 |
+| HAVING with CASE key and OFFSET | 8.58 | 2.99 | 2.87× | 17.59 → 10.72 |
+| ABS in HAVING and ORDER BY | 10.14 | 3.39 | 2.99× | 20.91 → 10.67 |
+| All groups ordered by SUM + COUNT | 17.61 | 6.60 | 2.67× | 30.42 → 14.98 |
+| Materialized CTE, positive SUM, top ten by SUM + COUNT | 11.80 | 3.53 | 3.35× | 24.10 → 12.20 |
+
+[Instrumented builds](../../bench/go-row-materialization/results/2026-12-20/group-expression-traces.tsv)
+matched the timed results. With a positive SUM and ordering by SUM +
+COUNT, the executor wrote all 16,384 groups into typed columns.
+It eliminated 40,765 row spool pushes, converted 60 output cells and
+reduced allocations from 32,877 to 1,014. For ABS, the ordinary
+evaluator loaded one cell per group for HAVING and one for each of
+the 6,921 surviving groups for ordering. The counters overlap and
+exclude internal slot copies.
+
+All 114 paired comparisons agreed on checksums, row totals, iteration
+counts and fingerprints. The short direct-key top-ten control took
+6.5% longer and full ordered output took 2.4% longer. In longer runs
+those queries took 0.7% and 0.1% less time respectively, with unchanged
+allocation counts. The longer combined filter and ranking run measured
+11.94 → 3.05 ms (3.91×). The benchmark executable's code section grew
+by 8,736 bytes.

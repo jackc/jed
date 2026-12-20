@@ -99,7 +99,7 @@ func (db *engine) typedUnionWindow(s *setOpPlan, types []colType, outer []stored
 		// including when the requested window is empty.
 		m := db.session.newMeter()
 		m.Accrued = cost
-		w.order, err = src.orderPrefix(s.order, start, end, m)
+		w.order, err = src.orderPrefix(s.order, nil, src.n, start, end, m)
 		if err != nil {
 			return unionWindow{}, 0, err
 		}

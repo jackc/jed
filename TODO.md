@@ -555,7 +555,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     [Ordered resident hash joins](spec/design/go-typed-execution.md#ordering-resident-hash-join-matches)
     keep input positions through the sort and project the selected window.
     [Resident group results](spec/design/go-typed-execution.md#resident-group-results)
-    keep synthetic slots in typed blocks through ordering and projection.
+    keep synthetic slots in typed blocks through [HAVING and computed ordering](spec/design/go-typed-execution.md#having-and-computed-group-ordering)
+    and project the selected groups.
 
 ---
 

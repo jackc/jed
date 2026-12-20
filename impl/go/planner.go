@@ -1093,6 +1093,19 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	}
 	order := make([]orderSlot, 0, len(orderBy))
 	var orderExprs []*rExpr
+	addOrderExpr := func(key orderKey, e *rExpr, ty resolvedType, coll *compiledCollation) {
+		slot := orderSlot{idx: orderExprBase + len(orderExprs), descending: key.Descending, nullsFirst: key.NullsFirst, collation: coll}
+		// Keep the resolved carrier for scalar evaluation of a computed group key.
+		// The executor must know its layout even when every result is NULL.
+		if isAgg && e.kind != reColumn {
+			slot.exprScalar = scalarNone
+			if st, ok := resolvedToScalar(ty); ok && ty.kind != rtHost {
+				slot.exprScalar = st
+			}
+		}
+		orderExprs = append(orderExprs, e)
+		order = append(order, slot)
+	}
 	for ki, key := range orderBy {
 		appendedOn := ki >= writtenOrderLen
 		// Classify the key into a row slot (a column / ordinal-to-column) or a source expression (a
@@ -1187,9 +1200,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				} else if coll, err = columnCollation(s, r); err != nil {
 					return nil, err
 				}
-				k := len(orderExprs)
-				orderExprs = append(orderExprs, rexpr)
-				order = append(order, orderSlot{idx: orderExprBase + k, descending: key.Descending, nullsFirst: key.NullsFirst, collation: coll})
+				addOrderExpr(key, rexpr, ty, coll)
 				continue
 			}
 			// `json` has no ordering operator (PG ships no btree opclass — spec/design/json.md §5):
@@ -1221,13 +1232,11 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				if isAgg {
 					octx = &aggCtx{collecting: true, groupKeys: groupKeys, groupKeyExprs: groupKeyExprs}
 				}
-				node, _, err := collectColumn(s, octx, idx, s.columnAt(idx).Name)
+				node, ty, err := collectColumn(s, octx, idx, s.columnAt(idx).Name)
 				if err != nil {
 					return nil, err
 				}
-				k := len(orderExprs)
-				orderExprs = append(orderExprs, node)
-				order = append(order, orderSlot{idx: orderExprBase + k, descending: key.Descending, nullsFirst: key.NullsFirst, collation: coll})
+				addOrderExpr(key, node, ty, coll)
 				continue
 			}
 			slot := idx
@@ -1299,9 +1308,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				return nil, err
 			}
 		}
-		k := len(orderExprs)
-		orderExprs = append(orderExprs, rexpr)
-		order = append(order, orderSlot{idx: orderExprBase + k, descending: key.Descending, nullsFirst: key.NullsFirst, collation: coll})
+		addOrderExpr(key, rexpr, ty, coll)
 	}
 	// All specs are now final (an ORDER BY key may have introduced a window function / aggregate /
 	// GROUPING()). Recompute hasWindow and rebase every placeholder — in the projections, HAVING, AND

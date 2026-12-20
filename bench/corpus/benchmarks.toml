@@ -11734,3 +11734,122 @@ setup_sql = [
   "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
   "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
 ]
+
+[[bench]]
+name = "control_ghaving_filter"
+description = "Emit the 1696 groups with seven members"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k HAVING count(*)=7"
+warmup = 3
+iterations = 11
+seed = 6270
+expect_rows_per_iter = 1696
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_ghaving_top"
+description = "Restrict groups before ordering by key"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k HAVING sum(v)>0 ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6271
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_ghaving_rank"
+description = "Order surviving groups by an arithmetic rank"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k HAVING sum(v)>0 ORDER BY sum(v)+count(*) DESC,k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6272
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_ghaving_case"
+description = "Rank sparse groups by a conditional key with NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k HAVING count(*)=7 ORDER BY CASE WHEN sum(v)>0 THEN sum(v) END DESC NULLS LAST,k LIMIT 10 OFFSET 20"
+warmup = 3
+iterations = 11
+seed = 6273
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_ghaving_scalar"
+description = "Use scalar functions in a group filter and rank"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k HAVING abs(sum(v))>1000000000 ORDER BY abs(sum(v)) DESC,k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6274
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_ghaving_full"
+description = "Emit all groups ordered by a computed rank"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k ORDER BY sum(v)+count(*) DESC,k"
+warmup = 3
+iterations = 11
+seed = 6275
+expect_rows_per_iter = 16384
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_ghaving_cte"
+description = "Order groups of a materialized input after HAVING"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT k,v FROM grouped_measures) SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM c GROUP BY k HAVING sum(v)>0 ORDER BY sum(v)+count(*) DESC,k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6276
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
