@@ -459,14 +459,6 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 	if types == nil {
 		return nil, nil
 	}
-	// The join key encoder does not accept decimal words.
-	if len(p.rels) > 1 {
-		for j := range types {
-			if types[j].DecSlot != 0 {
-				return nil, nil
-			}
-		}
-	}
 	_, pushed := p.pushedFilter(ordinal)
 	var r *typedReader
 	if len(p.rels) == 1 {

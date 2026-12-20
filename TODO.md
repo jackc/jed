@@ -516,6 +516,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     on packed slots and owned projections.
     [Resident decimal keys](spec/design/go-typed-execution.md#resident-fixed-decimal-keys)
     support GROUP BY, SELECT DISTINCT and COUNT(DISTINCT).
+    [Decimal hash joins](spec/design/go-typed-execution.md#fixed-decimal-hash-joins)
+    compare fixed decimal keys across different scales on resident inputs.
     [Decimal arithmetic](spec/design/go-typed-execution.md#fixed-decimal-arithmetic)
     feeds computed coefficients such as `price * quantity` to those folds
     [across pipeline links and bounded materializations](spec/design/go-typed-execution.md#computed-decimals-across-operators).

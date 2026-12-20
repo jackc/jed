@@ -82,6 +82,59 @@ func (c *batchColumn) putWords(i int, v u128) {
 	}
 }
 
+// A signed 128-bit coefficient has at most 39 digits. The canonical
+// key adds a sign, four exponent bytes and a terminator to its pairs.
+type decimalKeyBuffer [1 + 4 + 20 + 1]byte
+
+// Encode directly from a slot (encoding.md §2.5). Build backwards so
+// the low zero pairs can be skipped without changing the exponent.
+func (b *decimalKeyBuffer) encode(words u128, scale int16) []byte {
+	neg, mag := words.signedMagnitude()
+	if mag.isZero() {
+		b[0] = 0x04
+		return b[:1]
+	}
+	decpt := int32(mag.digits()) - int32(scale)
+	at := len(b) - 1
+	b[at] = 0
+	if scale%2 != 0 {
+		// Pair the last digit with a right padding zero. This also
+		// handles odd negative scales without expanding the integer.
+		var digit byte
+		mag, digit = decimalKeyDiv(mag, 10)
+		if digit != 0 {
+			at--
+			b[at] = 10*digit + 1
+		}
+	}
+	for !mag.isZero() {
+		var pair byte
+		mag, pair = decimalKeyDiv(mag, 100)
+		if pair != 0 || at != len(b)-1 {
+			at--
+			b[at] = pair + 1
+		}
+	}
+	at -= 5
+	binary.BigEndian.PutUint32(b[at+1:], uint32(floorDiv2(decpt+1))^(1<<31))
+	b[at] = 0x05
+	if neg {
+		b[at] = 0x03
+		for j := at + 1; j < len(b); j++ {
+			b[j] = ^b[j]
+		}
+	}
+	return b[at:]
+}
+
+func decimalKeyDiv(v u128, base uint64) (u128, byte) {
+	if v.hi == 0 {
+		return u128{lo: v.lo / base}, byte(v.lo % base)
+	}
+	lo, rem := bits.Div64(v.hi%base, v.lo, base)
+	return u128{v.hi / base, lo}, byte(rem)
+}
+
 // Integer AVG and bigint SUM enter the same fold at scale zero.
 func (c *batchColumn) words(i int) u128 {
 	if c.class == layoutInt16 || c.class == layoutInt32 {

@@ -30,6 +30,10 @@ func TestLeafTypedResidentJoin(t *testing.T) {
 		"INSERT INTO a SELECT g,CASE WHEN g%13=0 THEN NULL ELSE g%183 END,g%23-11,CASE WHEN g%17=0 THEN NULL WHEN g%7=0 THEN '' ELSE '東京' END FROM generate_series(1,1103) g",
 		"CREATE TABLE b(id i32 PRIMARY KEY,k i32,v i32,tag text)",
 		"INSERT INTO b SELECT g,CASE WHEN g%11=0 THEN NULL ELSE g%177 END,g%29-14,CASE WHEN g%19=0 THEN NULL WHEN g%7=0 THEN '' ELSE '東京' END FROM generate_series(1,1025) g",
+		"CREATE TABLE da(id i32 PRIMARY KEY,k numeric(12,2),w numeric(38,0),n numeric(8,-3))",
+		"INSERT INTO da SELECT g,CASE WHEN g%13=0 THEN NULL ELSE (g%183-91)/100.0 END,(g%177-88)*18446744073709551616.0,(g%143-71)*1000 FROM generate_series(1,1103) g",
+		"CREATE TABLE db(id i32 PRIMARY KEY,k numeric(27,5),w numeric(38,3),n numeric(12,1))",
+		"INSERT INTO db SELECT g,CASE WHEN g%11=0 THEN NULL ELSE (g%177-88)/100.0 END,(g%177-88)*18446744073709551616.0,(g%143-71)*1000 FROM generate_series(1,1025) g",
 	})
 	tools := s.engine.session.lane
 	const one = "WITH c AS MATERIALIZED (SELECT id,k,v,tag FROM a) "
@@ -50,6 +54,15 @@ func TestLeafTypedResidentJoin(t *testing.T) {
 		refs   uint64
 		prefix string
 	}{
+		{"SELECT count(*),sum(da.k),min(db.k),max(da.w) FROM da JOIN db ON da.k=db.k", 0, "cost "},
+		{"SELECT count(*),sum(db.n) FROM da JOIN db ON da.w=db.w WHERE da.k<0 AND db.n>0", 0, "cost "},
+		{"SELECT count(*),count(db.k),sum(db.w) FROM da LEFT JOIN db ON da.n=db.n AND da.k<>db.k", 0, "cost "},
+		{"SELECT count(db.k),sum(da.k),max(da.w) FROM da LEFT JOIN db ON da.k=db.k AND db.n=100000", 0, "cost "},
+		{"SELECT count(*),sum(da.k),max(db.k) FROM da JOIN db ON da.n=db.n WHERE 1/(da.id-db.id)>0", 0, "22012"},
+		{"SELECT da.id,db.id,da.k,db.k FROM da JOIN db ON da.k=db.k AND da.w=db.w ORDER BY da.id,db.id LIMIT 21", 0, "cost "},
+		{"SELECT count(*),sum(da.k*db.k) FROM da JOIN db ON da.id=db.id AND da.k=db.k", 0, "cost "},
+		{"WITH c AS MATERIALIZED (SELECT id,k*1.00 AS k,w FROM da),d AS MATERIALIZED (SELECT id,k,w,n FROM db) SELECT count(*),sum(c.k),sum(d.k) FROM c JOIN d ON c.k=d.k WHERE c.id>5", 2, "cost "},
+		{"WITH c AS MATERIALIZED (SELECT id,k,n,w FROM da) SELECT count(*),sum(l.w) FROM c l JOIN c r ON l.k=r.k WHERE l.id<800 AND r.id>200", 2, "cost "},
 		{"SELECT count(*),sum(b.v) FROM a JOIN b ON a.k=b.k WHERE a.v>0 AND abs(a.v-b.v)>3", 0, "cost "},
 		{"SELECT count(*) FROM a JOIN b ON a.k=b.k WHERE a.v>=-11", 0, "cost "},
 		{"SELECT count(*),sum(a.v+b.v) FROM a JOIN b ON a.k=b.k WHERE a.v>0 AND b.v<3", 0, "cost "},

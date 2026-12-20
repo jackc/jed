@@ -3040,7 +3040,7 @@ def gen_hash_join(seed)
   multi = inner.select { |_aid, _bid, ax, bx| ax == bx }
   flat = ->(rows) { rows.flat_map { |aid, bid, _ax, _bx| [aid.to_s, sqlv.call(bid)] } }
 
-  out = header(seed, HASH_JOIN_REQ + %w[expr.nullif query.cte query.table_alias query.column_alias types.boolean_storable], "deterministic in-memory hash join")
+  out = header(seed, HASH_JOIN_REQ + %w[expr.nullif expr.decimal_arithmetic query.cte query.table_alias query.column_alias types.boolean_storable types.decimal types.decimal_signed_scale], "deterministic in-memory hash join")
   stmt(out, "CREATE TABLE a (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "CREATE TABLE b (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "INSERT INTO a VALUES #{av.map { |r| "(#{r[0]}, #{sqlv.call(r[1])}, #{r[2]})" }.join(', ')}")
@@ -3100,6 +3100,19 @@ def gen_hash_join(seed)
     q(out, "II", "SELECT count(*),count(b.id) FROM probes a LEFT JOIN builds b ON a.k=#{key} AND a.id<>b.id AND b.eligible=1 WHERE a.id>=#{lo}", expected)
     q(out, "II", "WITH c AS MATERIALIZED (SELECT id,k+0 AS k,CASE WHEN id<=#{hi} THEN 1 ELSE 0 END AS eligible FROM probes) SELECT count(*),count(b.id) FROM c a LEFT JOIN c b ON a.k=#{key} AND a.id<>b.id AND b.eligible=1 WHERE a.id>=#{lo}", expected)
   end
+
+  # Vary the scale of the build key. Each input also has an integer
+  # multiple of 1000, stored at a negative scale on the probe side.
+  scale = rng.rand(3..12)
+  stmt(out, "CREATE TABLE dl (id i32 PRIMARY KEY, k numeric(12,2), n numeric(8,-3))")
+  stmt(out, "CREATE TABLE dr (id i32 PRIMARY KEY, k numeric(30,#{scale}), n numeric(12,1))")
+  stmt(out, "INSERT INTO dl SELECT id,(k-40)*0.01,(k-40)*1000 FROM probes")
+  stmt(out, "INSERT INTO dr SELECT id,(k-40)*0.01,(k-40)*1000 FROM builds")
+  ["b.k", "(b.k+0)"].each do |key|
+    q(out, "I", "SELECT count(*) FROM dl a JOIN dr b ON a.k=#{key} AND a.id>b.id", [matches.to_s])
+  end
+  q(out, "II", "SELECT count(*),count(b.id) FROM dl a LEFT JOIN dr b ON a.n=b.n AND a.k=b.k AND a.id<>b.id AND b.id<=#{hi} WHERE a.id>=#{lo}", expected)
+  q(out, "II", "SELECT count(*),count(b.id) FROM dl a LEFT JOIN dr b ON a.n=b.n+0 AND a.k=b.k+0 AND a.id<>b.id AND b.id<=#{hi} WHERE a.id>=#{lo}", expected)
 
   # A nullable index probe must not manufacture misses by discarding real matches.
   stmt(out, "CREATE INDEX zero_key ON keyset ((coalesce(v, 0)))")

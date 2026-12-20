@@ -708,8 +708,8 @@ a direct column through projection, including aliases. The 2-, 4- and
 word in the same backing array. This leaves the block header size
 unchanged. Readers can test NULL, order positions, compare signed
 coefficients and feed COUNT, SUM, AVG, MIN and MAX. Resident grouping
-and DISTINCT can also use these slots as keys. Decimal join keys
-continue to use ordinary evaluation.
+and DISTINCT can also use these slots as keys. Resident hash joins
+can compare fixed decimal keys even when the two scales differ.
 
 Compare a fixed coefficient with another fixed coefficient, an integer
 or a representable constant. Charge [decimal work](cost.md) using
@@ -807,6 +807,62 @@ base tables ran 2.0% and 2.4% faster. The integer and mixed-tuple CTE
 DISTINCT controls each took 1.0% longer. A derived decimal SUM took
 1.4% longer after running 1.3% faster in the short series. The other
 four controls ranged from 0.9% to 0.1% faster.
+
+### Fixed decimal hash joins
+
+The two inputs to a resident hash join can have different scales at a
+given key position. Encode each coefficient at its own signed scale
+using the [canonical decimal key](encoding.md#25-decimal--decimal-order-preserving).
+The decimal point is the magnitude's digit count minus the scale.
+Extract base-100 pairs from the low end, starting with a single digit
+and a padding zero for odd scales. Drop trailing zero pairs without
+changing the exponent. This needs at most 20 pairs for 39 digits and
+avoids intermediate rescaling, including for negative scales.
+
+Use the ordinary component framing and [hash charges](cost.md). Each
+NULL invalidates its tuple and leaves subsequent components chargeable.
+Verify full bucket keys and recheck ON in candidate order, including
+the decimal comparison work. The output retains both original scales.
+When a LEFT probe finds no surviving match, copy its slots into the
+resident output and mark the build slots NULL without decoding either
+side. Count logical decimal payloads for input, build and output residency,
+including non-key columns. Keep the [existing hand-over](#filtered-base-inputs-to-resident-hash-joins)
+when any of the three exceeds its budget. Unconstrained numeric inputs
+keep the ordinary join.
+
+The [shared SQL cases](../conformance/suites/joins/decimal_hash_join.test)
+cover unequal scales, duplicate matches, NULLs, a wide miss, composite
+keys and materialized products. The hash join NoREC scenario compares
+random scales with wrapped keys that force a nested loop. Go tests
+compare the [exact encoding](../../impl/go/typed_decimal_test.go)
+with the limb encoder and check [join costs and ordered spill streams](../../impl/go/typed_join_test.go)
+against ordinary execution. Query memory peaks for the shared cases
+agreed across all three cores in memory, on disk and with forced spill.
+
+### Fixed decimal hash join measurements
+
+[Paired SQL results](../../bench/go-row-materialization/results/2026-12-20/decimal-joins.tsv)
+compare against `a021de9d6` on 10,000 rows per input. Medians cover
+six alternating pairs with Go 1.28rc1 and CGO disabled, Linux amd64,
+CPU 0 of an Intel Core Ultra 9 285K. The wide keys use multiples of
+2⁶⁴, so the low words alone cannot distinguish them. The LEFT join
+retains every probe and lets only one build row match.
+
+| Query | Before | After | Speedup | Allocated bytes before → after |
+|---|---:|---:|---:|---:|
+| Nullable numeric(12,2) and numeric(27,5) | 10.63 ms | 3.71 ms | 2.86× | 19,823,082 → 4,165,004 |
+| Same-scale CTE self-join | 10.05 ms | 3.07 ms | 3.27× | 15,415,071 → 2,523,885 |
+| Two wide keys at scales 0 and 3, then SUM | 15.40 ms | 4.72 ms | 3.27× | 25,323,505 → 4,708,765 |
+| Scales −3 and 1 with a residual predicate | 12.86 ms | 4.47 ms | 2.88× | 21,059,735 → 3,762,692 |
+| Two decimal key components | 17.26 ms | 5.59 ms | 3.09× | 25,575,423 → 4,633,692 |
+| LEFT join with mostly unmatched probes | 4.31 ms | 0.97 ms | 4.45× | 9,104,087 → 1,351,122 |
+| Materialized product joined to a wider key | 9.49 ms | 3.21 ms | 2.96× | 11,623,158 → 2,804,395 |
+
+All seven improved in every pair. The nullable cross-scale query went
+from 247,863 allocations to 36,136. The executable's code section grew
+by 2,400 bytes (0.02%). The seven controls ranged from 1.0% faster
+for two integer CTE inputs to 0.6% slower for decimal COUNT(DISTINCT).
+Checksums, row counts and fingerprints matched in all 84 comparisons.
 
 ### Fixed decimal arithmetic
 

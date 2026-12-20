@@ -89,7 +89,7 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 	var payload []int
 	for j := range store.colTypes {
 		class, ok := typedLayout(&store.colTypes[j])
-		if !ok || class == layoutDecimal && !single {
+		if !ok {
 			return nil
 		}
 		if !pushed && (j >= len(mask) || mask[j]) {
@@ -167,6 +167,9 @@ func (r *typedRelation) joinKey(dst []byte, pos int, indices []int, types []data
 		}
 		var part []byte
 		switch c.class {
+		case layoutDecimal:
+			var buf decimalKeyBuffer
+			part = buf.encode(c.words(i), c.decScale)
 		case layoutBool:
 			part = encodeBool(c.bit(i) != 0)
 		case layoutVarbytes:
@@ -179,6 +182,8 @@ func (r *typedRelation) joinKey(dst []byte, pos int, indices []int, types []data
 			part = encodeInt(types[j].ScalarTy(), c.integer(i))
 		}
 		m.Charge(unit * int64(max(1, len(part))))
+		// Reserve the frame and payload together for a new build key.
+		dst = slices.Grow(dst, 4+len(part))
 		dst = binary.BigEndian.AppendUint32(dst, uint32(len(part)))
 		dst = append(dst, part...)
 	}
@@ -200,10 +205,14 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 		return nil, nil
 	}
 	for i, t := range types {
-		if !t.IsInteger() && !t.IsFloat() && !t.IsText() && !t.IsBool() {
+		if probe[i] < 0 || probe[i] >= len(left.types) || build[i] < 0 || build[i] >= len(right.types) {
 			return nil, nil
 		}
-		if probe[i] < 0 || probe[i] >= len(left.types) || build[i] < 0 || build[i] >= len(right.types) {
+		if t.IsDecimal() {
+			if !fixedDecimalColumn(&left.types[probe[i]]) || !fixedDecimalColumn(&right.types[build[i]]) {
+				return nil, nil
+			}
+		} else if !t.IsInteger() && !t.IsFloat() && !t.IsText() && !t.IsBool() {
 			return nil, nil
 		}
 	}
@@ -294,8 +303,19 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 			matched = matched || kept
 			hits = hits[n:]
 		}
-		if len(hits) == 0 && (matched || p.joins[0].kind != joinLeft) {
-			continue
+		if len(hits) == 0 {
+			if matched || p.joins[0].kind != joinLeft {
+				continue
+			}
+			if out.native != nil {
+				ok, err := out.appendUnmatched(left, i, len(right.types))
+				if err != nil {
+					return nil, err
+				}
+				if ok {
+					continue
+				}
+			}
 		}
 		left.readInto(i, row[p.rels[driver].offset:])
 		for _, j := range hits {
@@ -330,6 +350,25 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 	inputs[1].close()
 	db.laneTools().typed.joined++
 	return out, nil
+}
+
+// A LEFT join always drives from the first relation. Preserve its
+// original slots and append NULLs, even when ON rejected a whole bucket.
+// If this row triggers spill, the ordinary emitter owns it.
+func (s *rowSpool) appendUnmatched(left *typedRelation, pos, padding int) (bool, error) {
+	size := left.sizeAt(pos, nil) + int64(padding)*memoryValue
+	if ok, err := s.admitTyped(size); !ok || err != nil {
+		return false, err
+	}
+	dst, at := s.native.source.appendSlot()
+	for j := range left.types {
+		c, i := left.slot(pos, j)
+		dst[j].copySlot(at, c, i)
+	}
+	for j := len(left.types); j < len(dst); j++ {
+		dst[j].put(at, NullValue())
+	}
+	return true, nil
 }
 
 func (r *typedRelation) readInto(pos int, row storedRow) {
@@ -370,8 +409,9 @@ func (s *rowSpool) pushMatch(row storedRow, spare *storedRow) error {
 // the physical driver is the second relation.
 type typedMatches struct {
 	typedExpressions
-	input typedBlock
-	on    *leafPredicate
+	input   typedBlock
+	payload []int
+	on      *leafPredicate
 }
 
 func bindMatches(p *selectPlan, env *evalEnv, types []colType, on *rExpr) *typedMatches {
@@ -382,6 +422,11 @@ func bindMatches(p *selectPlan, env *evalEnv, types []colType, on *rExpr) *typed
 	x.on = x.predicate(on, types, mask, env, true, &bound)
 	if x.on == nil {
 		return nil
+	}
+	for i, t := range types {
+		if t.DecSlot != 0 || t.Scalar.IsText() {
+			x.payload = append(x.payload, i)
+		}
 	}
 	x.input, _ = newTypedBlock(types)
 	return x
@@ -416,10 +461,8 @@ func (x *typedMatches) emit(left *typedRelation, pos int, right *typedRelation, 
 			continue
 		}
 		size := memoryRow + int64(len(b.columns))*memoryValue
-		for j := range b.columns {
-			if c := &b.columns[j]; c.text != nil {
-				size += int64(len(c.text[i]))
-			}
+		for _, j := range x.payload {
+			size += b.columns[j].payloadBytes(i)
 		}
 		if ok, err := out.admitTyped(size); err != nil {
 			return false, false, err

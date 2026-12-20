@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 )
@@ -42,6 +43,24 @@ func TestTypedDecimalSlots(t *testing.T) {
 				if m.Accrued != rm.Accrued || a.count != ref.count {
 					t.Fatalf("width %d scale %d prefix %d: charge %d, want %d", width, scale, i, m.Accrued, rm.Accrued)
 				}
+			}
+		}
+	}
+}
+
+// Hash charges and spill thresholds depend on the exact key bytes.
+func TestTypedDecimalJoinKey(t *testing.T) {
+	samples := []u128{{}, {1 << 63, 0}, {1<<63 - 1, ^uint64(0)}, {1, 0}, {1, 1}, {0, 10100}}
+	for _, v := range pow10U128 {
+		samples = append(samples, v, v.twosComplement())
+	}
+	var buf decimalKeyBuffer
+	for _, scale := range []int16{-1000, -999, -4, -1, 0, 1, 2, 3, 38, 39, 999, 1000, maxScale} {
+		for _, v := range samples {
+			neg, mag := v.signedMagnitude()
+			want := decimalFromWide(neg, mag, int32(scale)).encodeKey()
+			if got := buf.encode(v, scale); !bytes.Equal(got, want) {
+				t.Fatalf("slot %v scale %d: %x, want %x", v, scale, got, want)
 			}
 		}
 	}

@@ -11284,3 +11284,143 @@ setup_sql = [
   "CREATE TABLE amounts (id integer PRIMARY KEY, k numeric(12,2), w numeric(30,2), u numeric(30,2), n integer)",
   "INSERT INTO amounts SELECT g,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)/100.0 END,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)*184467440737095516.16 END,g*184467440737095516.16,g%13-6 FROM generate_series(1,10000) g"
 ]
+
+[[bench]]
+name = "control_djoin_cross"
+description = "Join duplicate nullable decimals across slot widths and scales"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM a JOIN b ON a.k=b.k"
+warmup = 3
+iterations = 11
+seed = 6230
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, k numeric(12,2), w numeric(38,0), n numeric(9,-3))",
+  "CREATE TABLE b (id integer PRIMARY KEY, k numeric(27,5), w numeric(38,3), n numeric(14,1))",
+  "INSERT INTO a SELECT g,CASE WHEN g%13=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g",
+  "INSERT INTO b SELECT g,CASE WHEN g%11=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_djoin_same"
+description = "Join equal-scale keys in a shared materialization"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,k FROM a) SELECT count(*) FROM c l JOIN c r ON l.k=r.k"
+warmup = 3
+iterations = 11
+seed = 6231
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, k numeric(12,2), w numeric(38,0), n numeric(9,-3))",
+  "CREATE TABLE b (id integer PRIMARY KEY, k numeric(27,5), w numeric(38,3), n numeric(14,1))",
+  "INSERT INTO a SELECT g,CASE WHEN g%13=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g",
+  "INSERT INTO b SELECT g,CASE WHEN g%11=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_djoin_wide"
+description = "Join wide decimals with equal low words across scales"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(b.w)::text FROM a JOIN b ON a.w=b.w"
+warmup = 3
+iterations = 11
+seed = 6232
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, k numeric(12,2), w numeric(38,0), n numeric(9,-3))",
+  "CREATE TABLE b (id integer PRIMARY KEY, k numeric(27,5), w numeric(38,3), n numeric(14,1))",
+  "INSERT INTO a SELECT g,CASE WHEN g%13=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g",
+  "INSERT INTO b SELECT g,CASE WHEN g%11=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_djoin_neg"
+description = "Join a negative scale to a fractional scale with a residual"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(a.k)::text FROM a JOIN b ON a.n=b.n AND a.id<>b.id"
+warmup = 3
+iterations = 11
+seed = 6233
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, k numeric(12,2), w numeric(38,0), n numeric(9,-3))",
+  "CREATE TABLE b (id integer PRIMARY KEY, k numeric(27,5), w numeric(38,3), n numeric(14,1))",
+  "INSERT INTO a SELECT g,CASE WHEN g%13=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g",
+  "INSERT INTO b SELECT g,CASE WHEN g%11=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_djoin_pair"
+description = "Join with two decimal components including NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM a JOIN b ON a.k=b.k AND a.w=b.w"
+warmup = 3
+iterations = 11
+seed = 6234
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, k numeric(12,2), w numeric(38,0), n numeric(9,-3))",
+  "CREATE TABLE b (id integer PRIMARY KEY, k numeric(27,5), w numeric(38,3), n numeric(14,1))",
+  "INSERT INTO a SELECT g,CASE WHEN g%13=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g",
+  "INSERT INTO b SELECT g,CASE WHEN g%11=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_djoin_left"
+description = "Preserve misses after filtering decimal join candidates"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),count(b.id),sum(a.k)::text FROM a LEFT JOIN b ON a.k=b.k AND b.id=1"
+warmup = 3
+iterations = 11
+seed = 6235
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, k numeric(12,2), w numeric(38,0), n numeric(9,-3))",
+  "CREATE TABLE b (id integer PRIMARY KEY, k numeric(27,5), w numeric(38,3), n numeric(14,1))",
+  "INSERT INTO a SELECT g,CASE WHEN g%13=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g",
+  "INSERT INTO b SELECT g,CASE WHEN g%11=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_djoin_cte"
+description = "Join a materialized product to a wider decimal key"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT k*1.00 AS k FROM a),d AS MATERIALIZED (SELECT k FROM b) SELECT count(*),sum(d.k)::text FROM c JOIN d ON c.k=d.k"
+warmup = 3
+iterations = 11
+seed = 6236
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, k numeric(12,2), w numeric(38,0), n numeric(9,-3))",
+  "CREATE TABLE b (id integer PRIMARY KEY, k numeric(27,5), w numeric(38,3), n numeric(14,1))",
+  "INSERT INTO a SELECT g,CASE WHEN g%13=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g",
+  "INSERT INTO b SELECT g,CASE WHEN g%11=0 THEN NULL ELSE (g%5000-2500)/100.0 END,(g%5000-2500)*18446744073709551616.0,(g%5000-2500)*1000 FROM generate_series(1,10000) g"
+]
