@@ -4199,6 +4199,18 @@ a residual condition and ordered output. For 64-bit extrema compare
 `control_wide_all` (100%). The four bigint controls share their data.
 The last reads a column with no missing values to exercise full batches.
 
+For [ordered residual predicates](go-typed-execution.md#ordered-residual-predicates-on-typed-inputs),
+`control_residual_abs` and `control_residual_native` sum the same
+9,901 selected rows from a 10,000-row materialized CTE. Their
+predicates agree on this bounded fixture. Replacing ABS with a comparison
+in general could suppress an overflow. `control_residual_guard` skips
+division by zero. `control_residual_shared` filters two references to
+the same input independently. `control_residual_order` includes mixed
+projection after a top ten. `control_residual_text` groups eight keys
+after evaluating the length of nullable UTF-8 text. The
+`control_residual_decimal` reader compares 16-byte decimal slots with
+zero and sums the positive values.
+
 For [materialized pipeline writes](go-typed-execution.md#writing-inline-pipelines-into-materialized-relations),
 compare `full_scan_chainpipe_materialized` with `full_scan_chainpipe_group`
 and `full_scan_textpipe_materialized` with `full_scan_textpipe_group`.

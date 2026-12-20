@@ -50,6 +50,7 @@ func TestLeafTypedResidentJoin(t *testing.T) {
 		refs   uint64
 		prefix string
 	}{
+		{"SELECT count(*),sum(b.v) FROM a JOIN b ON a.k=b.k WHERE a.v>0 AND abs(a.v-b.v)>3", 0, "cost "},
 		{"SELECT count(*) FROM a JOIN b ON a.k=b.k WHERE a.v>=-11", 0, "cost "},
 		{"SELECT count(*),sum(a.v+b.v) FROM a JOIN b ON a.k=b.k WHERE a.v>0 AND b.v<3", 0, "cost "},
 		{"SELECT count(*),min(b.tag) FROM a JOIN b ON a.k=b.k AND a.tag=b.tag WHERE b.v<3", 0, "cost "},

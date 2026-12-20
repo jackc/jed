@@ -256,7 +256,7 @@ by 3,488 bytes.
 The audit's top-ten query added `abs(x)` to two native outputs. The ordinary
 sorter already deferred the call to emission, but expanding 10,000 rows to
 reach that sorter cost more than the ten calls. Go now keeps the typed
-reader when the filter and direct order keys bind. It sorts positions,
+reader for supported filters and direct order keys. It sorts positions,
 applies OFFSET and LIMIT, then gathers the output window in blocks of up to
 256. The logical reservation still covers all retained sort positions.
 
@@ -269,9 +269,10 @@ that block through the ordinary evaluator in output order. A parent
 materializing the result keeps owned slots, including copied text.
 
 This change covers ordered typed readers of derived tables and CTEs.
-Computed and collated sort keys, unsupported filters and projections
-eligible for host batch prefetch keep their existing paths. The binding
-limit of 64 output slots is unchanged.
+[Ordered residual predicates](#ordered-residual-predicates-on-typed-inputs)
+can supply the same reader with a selection. Computed and collated
+sort keys and expressions eligible for host batch prefetch keep their
+existing paths. The binding limit of 64 output slots is unchanged.
 
 ### Ordered projection measurements
 
@@ -1479,3 +1480,74 @@ exercise shared selections, demand and admission order. PostgreSQL
 can evaluate a skipped projection or stop a materialized CTE at the
 first pull. The [oracle ledger](../conformance/oracle_overrides.toml)
 records the observed differences under the existing jed rules.
+
+## Ordered residual predicates on typed inputs
+
+Keep an eligible resident relation in typed blocks when its WHERE
+expression cannot bind to the bitmap evaluator. The reader evaluates
+the complete planned predicate once per active position in producer
+order. Use the ordinary filter evaluator, including its top-level
+AND rule for NULL, short-circuiting, costs and first-error behavior
+([cost](cost.md) §3). Gather only the referenced columns into one
+reusable row. A rejected position clears a bit in the reader's own
+selection. Aggregation, grouping, DISTINCT, ordering and projection
+can consume the remaining positions without repacking rows.
+
+Keep the original evaluation boundary. Finish a materialized producer
+before its reader filters, apply scan-pushed conditions at the input,
+and evaluate a post-join filter after ON and NULL extension. Release
+rejected eager rows as the predicate runs under query memory accounting
+([memory](memory.md) §5). Preserve the separate spool admissions when
+spill or a query budget requires them. Host batch prefetch and inline
+chains that interleave successive stages keep their existing drives.
+
+A native expression that fails speculatively also replays through
+this evaluator, with polling already completed for the block. The
+[cancellation and selection tests](../../impl/go/typed_filter_test.go)
+check sparse positions across block boundaries, including the partial
+tail. They also compare costs, error prefixes and memory peaks against
+the ordinary executor. The [corpus](../conformance/suites/subquery/typed_residual.test)
+pins short-circuiting, overflow, shared selections and projection after
+sorting. The NoREC relation compares ABS against two range predicates
+on products whose magnitudes are bounded.
+
+### Residual filter measurements
+
+[Paired observations](../../bench/go-row-materialization/results/2026-12-20/residual-filters.tsv)
+compare `619f8d240` with the new reader on Linux amd64, Go 1.28rc1,
+cgo disabled, pinned to CPU 0. The table gives medians for six pairs
+in alternating order on the 10,000-row fixtures. All six residual
+queries ran faster in every pair. The last row uses the existing
+native predicate on the same bounded data as ABS.
+
+| Query | Before µs | After µs | Speedup | Allocated B/op before → after |
+| --- | ---: | ---: | ---: | ---: |
+| ABS then SUM | 1,847 | 529 | 3.49× | 3,641,999 → 165,973 |
+| Guarded division | 2,018 | 861 | 2.34× | 3,401,082 → 187,200 |
+| Ordered top ten | 1,055 | 569 | 1.85× | 1,769,519 → 171,591 |
+| Two CTE readers | 2,955 | 850 | 3.48× | 6,162,537 → 208,600 |
+| Text length then grouping | 2,324 | 1,156 | 2.01× | 3,444,478 → 801,973 |
+| Positive decimal SUM | 1,424 | 718 | 1.98× | 2,462,303 → 571,949 |
+| Native comparison | 308 | 300 | 1.03× | 163,558 → 163,559 |
+
+Separate instrumented runs found zero full block-row expansions in
+all six residual cases. ABS previously expanded 10,000 rows. It now
+converts only the 10,000 referenced cells and pushes two rows to a
+spool, down from 19,903. Two readers reduced spool pushes from
+30,004 to four. Decimal comparison still converts 10,000 cells.
+The native comparison converts none and remains faster than ABS.
+
+Longer repeats measured a 3.45× speedup for ABS. The unfiltered
+mixed top ten and native comparison changed direction, from 3.2%
+and 2.6% faster to 1.2% and 1.1% slower. The filtered join was
+0.9% slower in the first set and 0.5% slower in the longer set.
+Tiny primary-key lookup took 1.5% longer and then 1.0% longer in
+the 500,000-iteration repeats, slower in all six longer pairs.
+Both join and lookup retained their allocation counts. The Go
+benchmark binary's `.text` grew by 3,456 bytes.
+
+The separate `poll` series compares two builds of the new reader
+to isolate skipping the polling loop when cancellation is disabled.
+That change reduced native comparison time by 5.5% and increased
+ABS time by 1.0%. Row counts, checksums and fingerprints matched
+within all 162 pairs across the four series.

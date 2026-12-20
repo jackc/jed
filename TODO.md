@@ -535,8 +535,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     keep surviving base rows in typed blocks on either input.
     [Materialized pipelines](spec/design/go-typed-execution.md#writing-inline-pipelines-into-materialized-relations)
     write selected projections directly into owned blocks.
-    Next from the [post-radix review](bench/go-row-materialization/results/2026-12-20/report.md)
-    is ordered evaluation of residual predicates on typed inputs.
+    [Ordered residual predicates](spec/design/go-typed-execution.md#ordered-residual-predicates-on-typed-inputs)
+    filter resident blocks with a reusable scratch row.
+    The [post-radix review](bench/go-row-materialization/results/2026-12-20/report.md)
+    also identified row spooling in UNION ALL for separate investigation.
 
 ---
 

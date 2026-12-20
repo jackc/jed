@@ -1,0 +1,65 @@
+# Ordered predicates over owned relations. A nullable guard must
+# short-circuit before a division. Readers keep independent selections.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.qualified_column, query.cte, query.table_alias, query.derived_table, query.subquery_scalar, query.aggregates, query.aggregate_distinct, query.group_by, query.order_by, query.order_by_keys, query.limit, query.offset, query.where_eq, query.comparison_order, query.logical_connectives, query.is_null, expr.arithmetic, expr.case, func.abs, types.i32, types.text, null.three_valued, error.overflow_trap
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, x i32, tag text)
+
+statement ok
+INSERT INTO t VALUES (1,-4,'東京'),(2,NULL,'red'),(3,0,''),(4,3,'red'),(5,-3,'red'),(6,4,NULL),(7,-4,'東京')
+
+query III nosort
+WITH c AS MATERIALIZED (SELECT id,x,tag FROM t)
+SELECT (SELECT sum(x) FROM c WHERE abs(x)>2),
+       (SELECT count(*) FROM c WHERE abs(x)<4),
+       (SELECT count(DISTINCT x) FROM c WHERE abs(x)>2)
+----
+-4
+3
+4
+
+query TII nosort
+WITH c AS MATERIALIZED (SELECT id,x,tag FROM t)
+SELECT tag,count(*),sum(x) FROM c WHERE abs(x)>2 GROUP BY tag ORDER BY tag
+----
+red
+2
+0
+東京
+2
+-8
+NULL
+1
+4
+
+query II nosort
+WITH c AS MATERIALIZED (SELECT id,x FROM t)
+SELECT id,abs(x) FROM c WHERE x<>0 AND abs(12/x)>2 ORDER BY x,id LIMIT 3 OFFSET 1
+----
+7
+4
+5
+3
+4
+3
+
+# A nullable left conjunct and a true OR arm each protect the trap.
+query I nosort
+WITH c AS MATERIALIZED (SELECT id,x FROM t)
+SELECT count(*) FROM c WHERE x>0 AND abs(1/(id-2))>=0
+----
+2
+
+query I nosort
+WITH c AS MATERIALIZED (SELECT id FROM t)
+SELECT count(*) FROM c WHERE id=4 OR abs(1/(id-4))>=0
+----
+7
+
+statement error 22012
+WITH c AS MATERIALIZED (SELECT id FROM t)
+SELECT id FROM c WHERE abs(1/(id-6))>=0 ORDER BY id LIMIT 1
+
+statement error 22003
+WITH c AS MATERIALIZED (SELECT id,x FROM t)
+SELECT count(*) FROM c WHERE abs(CASE WHEN id=3 THEN -2147483647-1 ELSE x END)>0

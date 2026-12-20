@@ -274,7 +274,9 @@ func (p *inlinePipeline) bindChain(scan *typedScan, groups *pipelineGroups) []ba
 			link.window = &p.pipelineWindow
 		}
 		r := bindTypedReader(plan, env, types)
-		if r == nil {
+		// A residual needs ordered pulls across all stages. A block-wide
+		// pass could expose a later predicate error before an earlier fold.
+		if r == nil || r.needsOrderedFilter(plan.postJoinFilter()) {
 			return nil
 		}
 		if link.window == nil && groups != nil && !groups.bind(r, types) {

@@ -1,10 +1,33 @@
 package jed
 
+// A row expression indexes the original schema, but only its referenced
+// cells need Values. One scratch row lasts for the reader's lifetime.
+type typedRowScratch struct {
+	row    storedRow
+	inputs []int
+}
+
+func newTypedRowScratch(touched []bool) typedRowScratch {
+	s := typedRowScratch{row: make(storedRow, len(touched))}
+	for j, used := range touched {
+		if used {
+			s.inputs = append(s.inputs, j)
+		}
+	}
+	return s
+}
+
+func (s *typedRowScratch) load(b *typedBlock, i int) storedRow {
+	for _, j := range s.inputs {
+		s.row[j] = b.columns[j].value(i)
+	}
+	return s.row
+}
+
 // A nil projection root uses the ordinary evaluator on the current row.
 // Only its input columns need Values. The output can outlive this scratch.
 type mixedProjection struct {
-	row     storedRow
-	inputs  []int
+	typedRowScratch
 	charges []*[typedBatchRows]int64
 }
 
@@ -44,12 +67,7 @@ func (r *typedReader) bindOutputs(types []colType) bool {
 	if newHostBatch(outputs, r.env.exec.session.env.hosts) != nil {
 		return false
 	}
-	mixed := &mixedProjection{row: make(storedRow, len(types))}
-	for i, used := range touched {
-		if used {
-			mixed.inputs = append(mixed.inputs, i)
-		}
-	}
+	mixed := &mixedProjection{typedRowScratch: newTypedRowScratch(touched)}
 	// A residual expression may fail between native outputs. Charge only
 	// branches reached by each preceding output, never the whole row at once.
 	if conditional != 0 {
@@ -69,9 +87,7 @@ func (r *typedReader) bindOutputs(types []colType) bool {
 func (p *typedProjection) emitMixed(b *typedBlock, i int, m *costMeter, dest *typedRelation) ([]Value, error) {
 	mix := p.mixed
 	p.env.exec.laneTools().typed.mixedProjectionRows++
-	for _, c := range mix.inputs {
-		mix.row[c] = b.columns[c].value(i)
-	}
+	mix.load(b, i)
 	var out []Value
 	var cols []batchColumn
 	var at int

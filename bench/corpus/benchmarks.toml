@@ -9097,6 +9097,108 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "control_residual_abs"
+description = "Filter a materialized input with ABS before a typed sum"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v+1 AS x FROM a) SELECT sum(x) FROM c WHERE abs(x)>0"
+warmup = 3
+iterations = 11
+seed = 6080
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_residual_native"
+description = "Filter the same bounded inputs using a native comparison"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v+1 AS x FROM a) SELECT sum(x) FROM c WHERE x<>0"
+warmup = 3
+iterations = 11
+seed = 6081
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_residual_guard"
+description = "Skip division by zero before applying an ordered predicate"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v+1 AS x FROM a) SELECT sum(x) FROM c WHERE x<>0 AND abs(100/x)>2"
+warmup = 3
+iterations = 11
+seed = 6082
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_residual_order"
+description = "Filter before an ordered top ten and a mixed projection"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v+1 AS x FROM a) SELECT id,abs(x) FROM c WHERE abs(x)>12 ORDER BY x,id LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6083
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_residual_shared"
+description = "Evaluate two independent predicates on a shared input"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v+1 AS x FROM a) SELECT (SELECT sum(x) FROM c WHERE abs(x)>12),(SELECT count(*) FROM c WHERE abs(x)<=12)"
+warmup = 3
+iterations = 11
+seed = 6084
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_residual_text"
+description = "Filter nullable materialized text before grouping"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT k%8 AS k,v+1 AS x,tag FROM a) SELECT k,count(*),sum(x) FROM c WHERE length(tag)>2 GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 6085
+expect_rows_per_iter = 8
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer, tag text)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500,CASE WHEN g%11=0 THEN NULL WHEN g%5=0 THEN '' WHEN g%3=0 THEN '東京' ELSE 'pending' END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
 name = "control_pipeline_owned"
 description = "Write an inline projection into a materialized CTE"
 dataset = "scratch"
@@ -10376,6 +10478,23 @@ sql = "SELECT sum(d)::bigint FROM totals"
 warmup = 4
 iterations = 45
 seed = 6063
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS totals",
+  "CREATE TABLE totals (id integer PRIMARY KEY, w bigint, d numeric(24,2))",
+  "INSERT INTO totals SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_residual_decimal"
+description = "Compare fixed decimals before summing selected coefficients"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT d FROM totals) SELECT sum(d)::bigint FROM c WHERE d>0"
+warmup = 4
+iterations = 45
+seed = 6086
 expect_rows_per_iter = 1
 engines = ["jed", "postgres"]
 setup_sql = [

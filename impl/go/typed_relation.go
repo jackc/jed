@@ -440,12 +440,8 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 		// post-join predicate and outputs later against the combined schema.
 		r = &typedReader{plan: p, env: env}
 		r.nativeInputs = true
-		if pushed != nil {
-			var bound int64
-			r.filter = r.predicate(pushed, types, mask, env, true, &bound)
-			if r.filter == nil {
-				return nil, nil
-			}
+		if pushed != nil && !r.bindFilter(pushed, types, mask) {
+			return nil, nil
 		}
 	}
 	if r == nil {
@@ -485,18 +481,43 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 	return r, nil
 }
 
+// A partially bound predicate may have allocated inputs and branch slots.
+// Discard those before binding the outputs. Keep host prefetch on its
+// ordinary buffered drive.
+func (r *typedReader) bindFilter(f *rExpr, types []colType, mask []bool) bool {
+	saved := r.typedExpressions
+	var bound int64
+	r.filter = r.predicate(f, types, mask, r.env, true, &bound)
+	if r.filter != nil {
+		return true
+	}
+	r.typedExpressions = saved
+	return newHostBatch([]*rExpr{f}, r.env.exec.session.env.hosts) == nil
+}
+
+// A present predicate without a native program needs a separate ordered
+// pass. Allocate its scratch only for the duration of that pass.
+func (r *typedReader) needsOrderedFilter(f *rExpr) bool {
+	return f != nil && r.filter == nil
+}
+
+func filterScratch(f *rExpr, width int) *typedRowScratch {
+	touched := make([]bool, width)
+	collectTouched(f, 0, touched)
+	s := newTypedRowScratch(touched)
+	return &s
+}
+
 // Bind consumer slots independently of who owns the incoming columns.
 func bindTypedReader(p *selectPlan, env *evalEnv, types []colType) *typedReader {
 	r := &typedReader{plan: p, env: env}
 	r.nativeInputs = true
 	if f := p.postJoinFilter(); f != nil {
-		var bound int64
 		mask := p.relMasks[0]
 		if len(p.relMasks) > 1 {
 			mask = append(append([]bool(nil), mask...), p.relMasks[1]...)
 		}
-		r.filter = r.predicate(f, types, mask, env, true, &bound)
-		if r.filter == nil {
+		if !r.bindFilter(f, types, mask) {
 			return nil
 		}
 	}
@@ -529,41 +550,97 @@ func (r *typedReader) selectRows(m *costMeter) error {
 // A pushed predicate follows the completed CTE scan, which already
 // stepped every input. Only the separate WHERE pass adds a poll per row.
 func (r *typedReader) filterBlocks(m *costMeter, predicate *rExpr, poll bool) error {
-	r.selected = make([][4]uint64, len(r.source.blocks))
+	// PollStep is a no-op without a cancellation channel. Avoid a separate
+	// walk over every active position in that case.
+	poll = poll && m.cancel != nil
+	fresh := r.selected == nil
+	if fresh {
+		r.selected = make([][4]uint64, len(r.source.blocks))
+	}
+	ordered := r.needsOrderedFilter(predicate)
+	var scratch *typedRowScratch
+	if ordered {
+		scratch = filterScratch(predicate, len(r.source.types))
+	}
 	for k := range r.source.blocks {
 		b := &r.source.blocks[k]
 		active := &r.selected[k]
-		selectionWords(active, nil, b.rows, false)
+		n := b.rows
+		if fresh {
+			selectionWords(active, nil, n, false)
+		} else {
+			n = selectedCount(active)
+		}
+		if ordered {
+			if err := r.filterOrdered(k, predicate, scratch, m, poll); err != nil {
+				return err
+			}
+			continue
+		}
 		if poll {
-			for range b.rows {
+			for range n {
 				if err := m.PollStep(); err != nil {
 					return err
 				}
 			}
 		}
-		if r.filter == nil {
+		if r.filter == nil || n == 0 {
 			continue
 		}
 		r.loadBlock(b)
 		pb := predicateBatch{native: &r.batch, rows: b.rows}
-		found := r.filter.eval(&pb, active, b.rows)
+		found := r.filter.eval(&pb, active, n)
 		if pb.failed {
 			r.env.exec.laneTools().typed.replayed++
-			*active = [4]uint64{}
-			for i := range b.rows {
-				keep, err := predicate.evalFilter(b.row(i), r.env, m)
-				if err != nil {
-					return err
-				}
-				if keep {
-					active[i/64] |= uint64(1) << (63 - i%64)
-				}
+			if scratch == nil {
+				scratch = filterScratch(predicate, len(b.columns))
+			}
+			// The speculative pass already polled these positions.
+			if err := r.filterOrdered(k, predicate, scratch, m, false); err != nil {
+				return err
 			}
 		} else {
 			m.Charge(pb.charge + r.batch.extra)
 			*active = found.yes
+			r.count -= n - selectedCount(active)
 		}
-		r.count -= b.rows - selectedCount(active)
+	}
+	return nil
+}
+
+// Never run a later row's conjunct before an earlier row has finished.
+// Iterate set bits in source order, leaving unrelated columns untouched.
+func (r *typedReader) filterOrdered(k int, f *rExpr, scratch *typedRowScratch, m *costMeter, poll bool) error {
+	b := &r.source.blocks[k]
+	active := &r.selected[k]
+	paths := &r.env.exec.laneTools().typed
+	for j, word := range active {
+		for word != 0 {
+			bit := bits.LeadingZeros64(word)
+			mask := uint64(1) << (63 - bit)
+			word &^= mask
+			i := j*64 + bit
+			if poll {
+				if err := m.PollStep(); err != nil {
+					return err
+				}
+			}
+			paths.residualRows++
+			keep, err := f.evalFilter(scratch.load(b, i), r.env, m)
+			if err != nil {
+				return err
+			}
+			if !keep {
+				active[j] &^= mask
+				r.count--
+				// A later subquery can observe the released reservation.
+				if m.queryMemoryActive() {
+					size := r.source.sizeAt(k*typedBatchRows+i, r.plan.relMasks[0])
+					m.releaseQuery(size)
+					r.retained -= size
+				}
+			}
+		}
 	}
 	return nil
 }

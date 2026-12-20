@@ -7338,7 +7338,7 @@ end
 def gen_leaf_relation(seed)
   extra = %w[dml.insert_select query.derived_table query.table_alias query.cte query.subquery_scalar query.subquery_in
              query.subquery_quantified query.subquery_array func.array_quantified types.array expr.comparison_value
-             query.aggregates query.aggregate_filter expr.case null.three_valued cast.explicit types.i64
+             query.aggregates query.aggregate_filter func.abs expr.case null.three_valued cast.explicit types.i64
              query.group_by query.order_by query.order_by_keys query.order_by_expr query.distinct query.aggregate_distinct query.limit query.offset types.boolean_storable]
   out, rows, str = seed_leaf_projections(seed, "numeric and Boolean results across operator boundaries", extra)
   products = rows.filter_map { |_, k, _, v| k.remainder(47) * v if k && v }
@@ -7354,6 +7354,13 @@ def gen_leaf_relation(seed)
     q(out, "II", "#{with} SELECT (SELECT count(*) FROM d WHERE z<0),(SELECT sum(z) FROM d WHERE z>0)",
       [products.count(&:negative?), positive.sum].map(&str))
   end
+  # A non-native predicate must preserve independent reader selections. The
+  # bounded products cannot reach the signed minimum where abs traps.
+  cutoff = 13 + seed % 97
+  far, near = products.partition { |v| v.abs > cutoff }
+  expected = [far.size, far.empty? ? nil : far.sum, near.size].map(&str)
+  q(out, "III", "WITH d AS MATERIALIZED (#{body}) SELECT (SELECT count(*) FROM d WHERE abs(z)>#{cutoff}),(SELECT sum(z) FROM d WHERE abs(z)>#{cutoff}),(SELECT count(*) FROM d WHERE abs(z)<=#{cutoff})", expected)
+  q(out, "III", "SELECT count(*) FILTER (WHERE z>#{cutoff} OR z< -#{cutoff}),sum(z) FILTER (WHERE z>#{cutoff} OR z< -#{cutoff}),count(*) FILTER (WHERE z>= -#{cutoff} AND z<=#{cutoff}) FROM (#{body}) d", expected)
   # Compare nullable columns across widths. Each reader must see the original
   # blocks, including the partial tail, regardless of the other reader's mask.
   pairs = rows.filter_map { |_, k, _, v| [k, v] if k && v }
