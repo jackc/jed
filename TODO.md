@@ -517,6 +517,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     cover column-wise block fills and resident match storage.
     [Point bounds and dense extrema](spec/design/go-typed-execution.md#point-bounds-and-dense-extrema)
     follow up on the two remaining Go controls.
+    [Resident COUNT(DISTINCT)](spec/design/go-typed-execution.md#resident-countdistinct)
+    shares typed membership for one direct, ungrouped column.
     Investigate scalar membership and window ordering separately before
     extending those paths.
 

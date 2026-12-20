@@ -8,12 +8,17 @@ import (
 	"testing"
 )
 
+func distinctSession(t *testing.T, file string) *Session {
+	t.Helper()
+	return laneSession(t, file, []string{
+		"CREATE TABLE t(id i32 PRIMARY KEY,k i32,tag text,flag boolean,x f64)",
+		"INSERT INTO t SELECT g,CASE WHEN g%11=0 THEN NULL ELSE g%37 END,CASE WHEN g%7=0 THEN NULL WHEN g%5=0 THEN '' WHEN g%3=0 THEN '東京' ELSE repeat('x',170) END,CASE WHEN g%13=0 THEN NULL ELSE g%2=0 END,CASE WHEN g%5=0 THEN 'NaN'::f64 WHEN g%3=0 THEN '-0'::f64 ELSE 0::f64 END FROM generate_series(1,1103) g",
+	})
+}
+
 func TestLeafTypedDistinct(t *testing.T) {
 	for _, file := range []string{"distinct.jed", ""} {
-		s := laneSession(t, file, []string{
-			"CREATE TABLE t(id i32 PRIMARY KEY,k i32,tag text,flag boolean,x f64)",
-			"INSERT INTO t SELECT g,CASE WHEN g%11=0 THEN NULL ELSE g%37 END,CASE WHEN g%7=0 THEN NULL WHEN g%5=0 THEN '' WHEN g%3=0 THEN '東京' ELSE repeat('x',170) END,CASE WHEN g%13=0 THEN NULL ELSE g%2=0 END,CASE WHEN g%5=0 THEN 'NaN'::f64 WHEN g%3=0 THEN '-0'::f64 ELSE 0::f64 END FROM generate_series(1,1103) g",
-		})
+		s := distinctSession(t, file)
 		tools := s.engine.session.lane
 		const cte = "WITH c AS MATERIALIZED (SELECT id,k,tag,flag,x FROM t) "
 		const shared = cte + "SELECT (SELECT count(*) FROM (SELECT DISTINCT k FROM c) d), (SELECT count(*) FROM c)"
@@ -41,7 +46,6 @@ func TestLeafTypedDistinct(t *testing.T) {
 			{"SELECT DISTINCT flag,x FROM t", true},
 			{cte + "SELECT DISTINCT k+1 FROM c", false},
 			{cte + "SELECT DISTINCT ON (k) k,id FROM c ORDER BY k,id", false},
-			{cte + "SELECT count(DISTINCT k) FROM c", false},
 		} {
 			tools.typed = executionPaths{}
 			got, cost := laneMeteredOutcome(s, tc.sql)
@@ -62,6 +66,44 @@ func TestLeafTypedDistinct(t *testing.T) {
 			}
 			if tc.path && (paths.materializedRows != wantRows || (paths.ordered > 0) != strings.Contains(tc.sql, "ORDER BY")) {
 				t.Errorf("%q %s: unexpected materialization or ordering: %+v", file, tc.sql, paths)
+			}
+		}
+	}
+}
+
+func TestLeafTypedCountDistinct(t *testing.T) {
+	for _, file := range []string{"counts.jed", ""} {
+		s := distinctSession(t, file)
+		tools := s.engine.session.lane
+		const cte = "WITH c AS MATERIALIZED (SELECT id,k,tag,flag,x FROM t) "
+		for _, tc := range []struct {
+			sql  string
+			path bool
+		}{
+			{"SELECT count(DISTINCT k) FROM t", true},
+			{"SELECT count(DISTINCT tag) FROM t WHERE id>=253", true},
+			{"SELECT count(DISTINCT id) FROM t WHERE id<0", true},
+			{"SELECT count(DISTINCT k) FROM (SELECT k FROM t LIMIT 1027) d", true},
+			{cte + "SELECT count(DISTINCT x) FROM c", true},
+			{cte + "SELECT count(DISTINCT tag) FROM c WHERE flag", true},
+			{cte + "SELECT count(DISTINCT flag) FROM c", true},
+			{cte + "SELECT count(DISTINCT k) FROM c WHERE k IS NULL", true},
+			{cte + "SELECT count(DISTINCT id) FROM c WHERE id<0", true},
+			{cte + "SELECT (SELECT count(DISTINCT k) FROM c),(SELECT count(*) FROM c)", true},
+			{cte + "SELECT count(DISTINCT k+0) FROM c", false},
+			{cte + "SELECT count(DISTINCT k),count(*) FROM c", false},
+			{cte + "SELECT count(DISTINCT k) FILTER (WHERE flag) FROM c", false},
+			{cte + "SELECT count(DISTINCT k) FROM c GROUP BY flag ORDER BY flag", false},
+			{cte + "SELECT sum(DISTINCT k) FROM c", false},
+		} {
+			tools.typed = executionPaths{}
+			got, cost := laneMeteredOutcome(s, tc.sql)
+			paths := tools.typed
+			tools.relationsOff = true
+			want, wcost := laneMeteredOutcome(s, tc.sql)
+			tools.relationsOff = false
+			if !strings.HasPrefix(got, "cost ") || got != want || cost != wcost || (paths.countDistinct > 0) != tc.path {
+				t.Errorf("%q %s: %.120s (%d), want %.120s (%d), paths %+v", file, tc.sql, got, cost, want, wcost, paths)
 			}
 		}
 	}
@@ -144,6 +186,8 @@ func TestLeafTypedDistinctSpill(t *testing.T) {
 	const one = "WITH c AS MATERIALIZED (SELECT id,k,tag FROM t) SELECT DISTINCT k FROM c ORDER BY k"
 	const tags = "WITH c AS MATERIALIZED (SELECT k,tag FROM t) SELECT DISTINCT tag FROM c ORDER BY tag"
 	const dup = "WITH c AS MATERIALIZED (SELECT id FROM t) SELECT DISTINCT id,id FROM c ORDER BY id DESC"
+	const counted = "WITH c AS MATERIALIZED (SELECT id FROM t) SELECT count(DISTINCT id) FROM c"
+	const countedText = "WITH c AS MATERIALIZED (SELECT tag FROM t) SELECT count(DISTINCT tag) FROM c"
 	run := func(sql string, off bool) (string, int64, *joinTestSpill) {
 		tools.typed = executionPaths{}
 		tools.relationsOff = off
@@ -167,13 +211,20 @@ func TestLeafTypedDistinctSpill(t *testing.T) {
 		{one, 200000, 200000, 0, false},
 		{one, 200000, 0, 1800, false},
 		{"SELECT DISTINCT k FROM t ORDER BY k", 4096, 0, 0, false},
+		{counted, 128000, 0, 0, true},
+		{counted, 127999, 0, 0, false},
+		{countedText, 131000, 0, 0, true},
+		{countedText, 130999, 0, 0, false},
+		{counted, 200000, 200000, 0, false},
+		{counted, 200000, 0, 1800, false},
+		{"SELECT count(DISTINCT id) FROM t", 4096, 0, 0, false},
 	} {
 		s.setWorkMemRaw(tc.work)
 		s.setMaxQueryMemoryBytesRaw(tc.memory)
 		s.setMaxCostRaw(tc.limit)
 		want, wcost, wfiles := run(tc.sql, true)
 		got, cost, files := run(tc.sql, false)
-		if got != want || cost != wcost || !reflect.DeepEqual(files, wfiles) || (tools.typed.distinct > 0) != tc.typed {
+		if got != want || cost != wcost || !reflect.DeepEqual(files, wfiles) || (tools.typed.distinct+tools.typed.countDistinct > 0) != tc.typed {
 			t.Errorf("%+v: %.100s (%d %v), want %.100s (%d %v), paths %+v", tc, got, cost, files.kinds, want, wcost, wfiles.kinds, tools.typed)
 		}
 	}

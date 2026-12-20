@@ -329,6 +329,7 @@ type typedReader struct {
 	roots    []*typedExpr
 	mixed    *mixedProjection
 	operands []colType
+	countKey *rExpr
 	extrema  *textReductions
 	cost     int64
 	plan     *selectPlan
@@ -349,13 +350,14 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 	if db.explainActual != nil || db.laneTools().relationsOff || !m.canBatchCosts() ||
 		len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow || p.distinctOn != 0 ||
 		p.whereContradiction() || !typedConsumerShape(p, m) ||
-		p.distinct && (m.queryMemoryActive() || !directDistinct(p)) {
+		p.distinct && (m.queryMemoryActive() || !directDistinct(p)) ||
+		m.queryMemoryActive() && directCountDistinct(p) {
 		db.laneTools().typed.declinedShape++
 		return nil, nil
 	}
 	rel := p.rels[0]
 	if rel.cte == nil && rel.derived == nil {
-		if !p.distinct || db.spill != nil || rel.srf != nil || p.phys.relBounds[0].needsEagerScan() {
+		if db.spill != nil || rel.srf != nil || p.phys.relBounds[0].needsEagerScan() {
 			return nil, nil
 		}
 		out, err := db.scanBlockingBase(p, 0, env, m, newRowSpool(db), true)
@@ -674,6 +676,11 @@ func (p *typedProjection) drain(dest *typedRelation, m *costMeter, n int64) erro
 // The caller owns the group table. Bind the same operands for each reduction.
 func (r *typedReader) bindAggregates(types []colType) bool {
 	p := r.plan
+	if directCountDistinct(p) {
+		r.countKey = p.aggSpecs[0].operand
+		_, ok := typedLayout(&types[r.countKey.index])
+		return ok
+	}
 	if len(p.groupSets) != 1 || len(p.aggSpecs) > maxTypedSlots {
 		return false
 	}
@@ -722,6 +729,14 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 }
 
 func (r *typedReader) fold(accs []*acc, m *costMeter) error {
+	if r.countKey != nil {
+		if err := r.deduplicate(m); err != nil {
+			return err
+		}
+		accs[0].count = int64(r.count)
+		r.env.exec.laneTools().typed.countDistinct++
+		return nil
+	}
 	for k := range r.source.blocks {
 		b := &r.source.blocks[k]
 		active := &r.selected[k]
@@ -854,7 +869,21 @@ func (r *typedReader) each(fn func(storedRow) error) error {
 // A whole-group batch skips the row map's per-fold admission. Bound
 // every prefix using the entire selected payload for each text extremum
 // and ten base-10000 digits for a signed 64-bit input times a row count.
-func (r *typedReader) wholeFits(groups *stateMap) bool {
+func (r *typedReader) wholeFits(groups, seen *stateMap) bool {
+	if r.countKey != nil {
+		// The bounded set stores [ordinal, aggregate index, argument].
+		// Bound every insertion before changing the selection. A decline
+		// lets the ordinary fold spill at the exact first excess entry.
+		if !seen.measuring() {
+			return true
+		}
+		need := int64(r.count) * (memoryEntry + 3*memoryValue)
+		if r.source.types[r.countKey.index].Scalar.IsText() {
+			// All selected payload bytes bound the key without another scan.
+			need += r.retained - int64(r.count)*r.source.rowBytes()
+		}
+		return need <= int64(seen.budget)
+	}
 	if !groups.measuring() {
 		return true
 	}

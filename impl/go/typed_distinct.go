@@ -45,6 +45,19 @@ func directDistinct(p *selectPlan) bool {
 	return true
 }
 
+// A single COUNT can consume the reader's selection in place. Mixed
+// aggregates need the original selection for the other accumulators.
+func directCountDistinct(p *selectPlan) bool {
+	if !p.isAgg || len(p.aggSpecs) != 1 || len(p.rels) != 1 || p.rels[0].lateral ||
+		len(p.groupKeys) != 0 || len(p.groupSets) != 1 || len(p.groupingSpecs) != 0 ||
+		p.distinct || p.distinctOn != 0 || p.hasWindow || len(p.order) != 0 {
+		return false
+	}
+	s := &p.aggSpecs[0]
+	return s.distinct && s.plan == planCount && s.filter == nil && s.order == nil &&
+		s.operand != nil && s.operand.kind == reColumn && s.operand.kreg == nil && s.operand.collation == nil
+}
+
 // Measure logical slots, including each occurrence of a repeated text
 // column. The original masked spool already accounts for the row header.
 func (r *typedReader) columnBytes(j int) int64 {
@@ -112,13 +125,18 @@ func insertDistinctBytes(seen map[string]struct{}, key []byte) bool {
 }
 
 // Only admitted resident readers reach this point. No query or cost
-// ceiling is active and distinctFits bounds the set if spill is possible.
+// ceiling is active. The caller bounded the set if spill is possible.
 // Preserve the first source position, never the normalized lookup key.
 func (r *typedReader) deduplicate(m *costMeter) error {
 	keys := r.plan.projections
+	// COUNT excludes NULL altogether. Mark it seen before the first
+	// probe so the same bitmap pass drops even its first occurrence.
+	nullSeen := r.countKey != nil
+	if r.countKey != nil {
+		keys = []*rExpr{r.countKey}
+	}
 	words := make(map[uint64]struct{})
 	spans := make(map[string]struct{})
-	var nullSeen bool
 	var tuple tupleKey
 	if len(keys) > 1 {
 		tuple.parts = make([]tuplePart, len(keys))
@@ -126,6 +144,10 @@ func (r *typedReader) deduplicate(m *costMeter) error {
 	for k, sel := range r.selected {
 		if sel == [4]uint64{} {
 			continue
+		}
+		if r.countKey != nil {
+			// Charge the input before removing NULLs and duplicates.
+			m.Charge(int64(selectedCount(&sel)) * costs.AggregateAccumulate)
 		}
 		block := &r.source.blocks[k]
 		first := &block.columns[keys[0].index]

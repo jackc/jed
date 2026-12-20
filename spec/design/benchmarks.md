@@ -4221,6 +4221,13 @@ keys, 408 integer/text pairs and 10,000 computed integers respectively.
 Compare `tuple` with `group_tuple` to check the shared tuple encoder
 on the equivalent GROUP BY query.
 
+The [COUNT(DISTINCT) controls](go-typed-execution.md#resident-countdistinct)
+use the same 10,000-row inputs. Compare `control_count_distinct_cte`
+with `control_distinct_count` for two ways to count the same non-NULL
+keys. The `base` and `dense` variants compare repeated and unique integer
+keys. The `text` aggregate excludes NULL, so it counts three values
+where the standalone text DISTINCT control counts four.
+
 The [Go executor audit](../../bench/go-row-materialization/results/2026-12-18/report.md)
 includes paired timings, CPU and allocation profiles, a comparison-loop
 experiment and counts of representation changes. Reproduce the pinned

@@ -79,7 +79,7 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 	if len(store.colTypes) > maxTypedSlots {
 		return nil
 	}
-	distinct := directDistinct(p) && db.explainActual == nil && !db.laneTools().relationsOff && !m.queryMemoryActive() && m.canBatchCosts()
+	distinct := (directDistinct(p) || directCountDistinct(p)) && db.explainActual == nil && !db.laneTools().relationsOff && !m.queryMemoryActive() && m.canBatchCosts()
 	if !distinct && !db.typedJoinEligible(p, m) {
 		return nil
 	}

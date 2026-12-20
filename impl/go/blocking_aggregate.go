@@ -419,7 +419,7 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 				}
 				return groups.put(key, state)
 			}
-			if rows.native != nil && len(p.groupKeys) == 0 && rows.native.wholeFits(groups) {
+			if rows.native != nil && len(p.groupKeys) == 0 && rows.native.wholeFits(groups, seen) {
 				// Every intermediate state fits. Repack once and use
 				// the ordinary finalization below.
 				if state, ok, resident := groups.residentGet(makeRowKey(nil)); ok && resident {

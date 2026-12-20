@@ -7314,7 +7314,7 @@ end
 def gen_leaf_relation(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.subquery_scalar query.subquery_in
              query.aggregates query.aggregate_filter expr.case null.three_valued cast.explicit types.i64
-             query.group_by query.order_by query.order_by_keys query.distinct query.limit query.offset types.boolean_storable]
+             query.group_by query.order_by query.order_by_keys query.distinct query.aggregate_distinct query.limit query.offset types.boolean_storable]
   out, rows, str = seed_leaf_projections(seed, "numeric and Boolean results across operator boundaries", extra)
   products = rows.filter_map { |_, k, _, v| k.remainder(47) * v if k && v }
   positive = products.select(&:positive?)
@@ -7361,6 +7361,11 @@ def gen_leaf_relation(seed)
     values = filtered.map { |row| row[slot] }.uniq
     expected = [values.size.to_s, values.compact.size.to_s]
     q(out, "II", "#{with} SELECT count(*),count(#{col}) FROM (SELECT DISTINCT #{col} FROM c WHERE id>=253) d", expected)
+    # The aggregate excludes NULL. Compare the direct column over both
+    # sources with a computed argument that requires the ordinary fold.
+    q(out, "I", "#{with} SELECT count(DISTINCT #{col}) FROM c WHERE id>=253", [expected.last])
+    q(out, "I", "SELECT count(DISTINCT #{col}) FROM t WHERE id>=253", [expected.last])
+    q(out, "I", "SELECT count(DISTINCT #{expr}) FROM t WHERE id>=253", [expected.last])
     q(out, "II", "SELECT count(*),count(x) FROM (SELECT DISTINCT #{expr} AS x FROM t WHERE id>=253) d", expected)
   end
   q(out, "I", "#{with} SELECT count(*) FROM (SELECT DISTINCT k,s FROM c) d", [keys.length.to_s])

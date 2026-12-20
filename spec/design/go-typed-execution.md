@@ -902,6 +902,53 @@ All 502 comparisons matched row counts and checksums. The `all` suite
 contains four pairs for each of 53 controls. Outside `repro` and
 `prev`, all suites compare `2746a298c` with this change.
 
+## Resident COUNT(DISTINCT)
+
+For a single ungrouped `COUNT(DISTINCT column)` over one resident
+input, reuse the [SELECT DISTINCT](#resident-select-distinct) membership
+pass on the reader's private selection. Apply WHERE first. Charge
+aggregate accumulation for every selected row, including duplicates
+and NULLs. Treat NULL as already seen, and charge hash work for every
+non-NULL payload probed. The remaining count is the ordinary count
+accumulator, including zero on empty input. Other readers keep their
+original selections. [Aggregate semantics](aggregates.md#distinct-inside-an-aggregate-countdistinct-x)
+and finalization are unchanged.
+
+This is a representation choice within the eager or bounded fold.
+It leaves the [shared columnar admission rule](memory.md#54-lanes)
+unchanged. Keep cost ceilings and active query accounts on the row
+path. For bounded execution, prove the membership map fits even if
+each selected row adds a distinct `[group ordinal, aggregate index,
+argument]` entry, including text bytes. Otherwise use the ordinary
+spill-capable fold before any membership probe. Grouped and mixed
+aggregates, aggregate FILTER or ORDER BY clauses, computed arguments,
+decimal keys and collated expressions retain their existing execution.
+
+### COUNT(DISTINCT) measurements
+
+[Paired SQL results](../../bench/go-row-materialization/results/2026-12-19/count-distinct.tsv)
+compare `61b39fd58` with this change on CPU 0 of an Intel Core Ultra 9
+285K, Linux amd64, Go 1.28rc1 with CGO disabled. Each row below shows
+the median of six process means with alternating build order and
+10 warmups followed by 100 executions over 10,000 input rows.
+
+| Query | Before | After | Speedup | Bytes allocated before | Bytes allocated after |
+|---|---:|---:|---:|---:|---:|
+| Nullable integers in a materialized CTE | 2,033 µs | 216 µs | 9.42× | 3,875,750 | 140,015 |
+| Same keys in a base table | 1,624 µs | 202 µs | 8.04× | 2,859,461 | 112,280 |
+| Unique integer IDs | 2,534 µs | 494 µs | 5.13× | 4,486,266 | 439,081 |
+| Nullable text in a materialized CTE | 2,853 µs | 413 µs | 6.90× | 5,852,915 | 874,670 |
+| COUNT(v) after SELECT DISTINCT v from the first CTE | 222 µs | 219 µs | 1.01× | 153,399 | 153,399 |
+
+All four target queries improved in every pair. The benchmark executable's
+code section grew by 1,568 bytes. Nullable bigint extrema and bigint SUM
+over owned blocks ran 1.4% and 2.9% slower in the initial six pairs.
+Increasing these controls to 1,500 executions per process gave −0.2%
+and +0.3% (`recheck`). With six paired executable layouts
+(`-ldflags=-randlayout=N`, N from 1 through 6), the differences were
+−1.6% and +0.4%. The integer CTE speedup held in all twelve additional
+pairs. All 126 comparisons matched on row counts and checksums.
+
 ## Remaining representation changes
 
 For membership, count the elements copied once separately from
