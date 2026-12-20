@@ -27,6 +27,12 @@ func TestLeafTypedGroupResults(t *testing.T) {
 			}
 		}
 		for _, sql := range []string{
+			"SELECT k,min(tag) FROM r GROUP BY k HAVING k>0 ORDER BY min(tag)||'x',k LIMIT 7",
+			"SELECT k::text AS label,count(*) FROM r GROUP BY k ORDER BY label DESC NULLS FIRST,k LIMIT 10 OFFSET 2",
+			"SELECT k,count(*) FROM r GROUP BY k ORDER BY k::varchar(2),k DESC LIMIT 17",
+			"SELECT k,min(v) FROM r GROUP BY k ORDER BY CASE WHEN min(v)>0 THEN '' ELSE NULL END,k",
+			"WITH c AS MATERIALIZED (SELECT k,v FROM r) SELECT k,count(*) FROM c GROUP BY k HAVING sum(v)>0 ORDER BY sum(v)::text,k LIMIT 13",
+			"SELECT k,sum(v) FROM (SELECT k,v+1 AS v FROM r) d GROUP BY k ORDER BY sum(v)::text,k DESC LIMIT 20 OFFSET 8",
 			"SELECT k/4096 AS bucket,count(*),sum(k/4096) FROM r GROUP BY 1 HAVING k/4096>9 ORDER BY sum(v)+count(*) DESC,bucket LIMIT 11 OFFSET 13",
 			"SELECT k/4096 AS bucket,count(*) FROM r GROUP BY bucket ORDER BY bucket NULLS FIRST LIMIT 9",
 			"SELECT v>0,b,k+0,min(tag),max(k) FROM r GROUP BY v>0,b,k+0 ORDER BY k+0,b,v>0",
@@ -67,7 +73,7 @@ func TestLeafTypedGroupResults(t *testing.T) {
 		check("SELECT a.k+1,count(*) FROM r a JOIN r b ON a.k=b.k GROUP BY a.k+1 ORDER BY 1 LIMIT 12", file != "")
 		check("SELECT k%11,count(*) FROM r GROUP BY 1 ORDER BY 1", false)
 		check("SELECT k,avg(v) FROM r GROUP BY k ORDER BY k LIMIT 10", false)
-		check("SELECT k,min(tag) FROM r GROUP BY k HAVING k>0 ORDER BY min(tag)||'x',k LIMIT 7", file == "")
+
 		for _, sql := range []string{
 			"SELECT k/4096,count(*) FROM r GROUP BY 1 HAVING k/4096>0 ORDER BY 1/(k/4096-300) LIMIT 2",
 			"SELECT k,count(*) FROM r GROUP BY k HAVING 1/(k-1228800)>0 OR k>0 ORDER BY k+2147483647 LIMIT 1",
@@ -167,6 +173,74 @@ func checkGroupSpill(t *testing.T, s *Session, sql string, full int) {
 		got, cost, files := run(false)
 		if !strings.HasPrefix(got, "cost ") || got != want || cost != wcost || !reflect.DeepEqual(files, wfiles) || (tools.typed.groupResults == 1) != (budget == full) || (len(files.kinds) == 0) != (budget == full) {
 			t.Fatalf("work_mem %d: paths %+v, spills %v vs %v, cost %d vs %d", budget, tools.typed, files.kinds, wfiles.kinds, cost, wcost)
+		}
+	}
+}
+
+// The group table and the known slots fit throughout. Compare the exact
+// decorated and sorted spools when the text payload tips either one over
+// work_mem. The first spill can occur before a later expression fails.
+func TestLeafTypedGroupTextOrderSpill(t *testing.T) {
+	const n = 521
+	s := laneSession(t, "group_text_order.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k i32)",
+		"INSERT INTO r SELECT g,g FROM generate_series(100,620) g",
+	})
+	tools := s.engine.session.lane
+	run := func(sql string, off bool) (string, int64, *joinTestSpill) {
+		files := &joinTestSpill{}
+		s.engine.spill = files
+		tools.relationsOff = off
+		tools.typed = executionPaths{}
+		got, cost := laneMeteredOutcome(s, sql)
+		return got, cost, files
+	}
+	prefix := strings.Repeat("東京", 60)
+	const base = "SELECT k,count(*) FROM r GROUP BY k "
+	key := "'" + prefix + "'||k::text"
+	// One computed key, its sort copy and a bare tie breaker.
+	full := n * (int(memoryRow+5*memoryValue) + 2*(len(prefix)+3))
+	for _, tc := range []struct {
+		order  string
+		budget int
+		result string
+	}{
+		{"ORDER BY " + key + ",k LIMIT 9 OFFSET 3", full, "cost "},
+		{"ORDER BY " + key + ",k LIMIT 9 OFFSET 3", full - 1, "cost "},
+		{"HAVING k>355 ORDER BY " + key + ",k LIMIT 9 OFFSET 3", full / 3, "cost "},
+		{"HAVING k%7<>0 ORDER BY count(*)," + key + ",k+1," + key + " DESC,k LIMIT 10", full / 2, "cost "},
+		{"ORDER BY " + key + ",1/(k-619),k LIMIT 0", full / 3, "22012"},
+		{"ORDER BY " + key + ",1/(k-619),k LIMIT 0", full * 2, "22012"},
+	} {
+		s.setWorkMemRaw(tc.budget)
+		sql := base + tc.order
+		want, wcost, wfiles := run(sql, true)
+		got, cost, files := run(sql, false)
+		if got != want || cost != wcost || !strings.HasPrefix(got, tc.result) || !reflect.DeepEqual(files, wfiles) ||
+			tools.typed.groupResults != 1 || (tc.budget >= full) != (len(files.kinds) == 0) ||
+			(tools.typed.ordered != 0) != (tc.budget == full) {
+			t.Fatalf("work_mem %d: paths %+v, spills %v vs %v, cost %d vs %d, %.120s vs %.120s", tc.budget, tools.typed, files.kinds, wfiles.kinds, cost, wcost, got, want)
+		}
+	}
+}
+
+// The cast writes into block-owned spans. Exercise the two float
+// renderers, a 20-byte integer and NULLs against the scalar evaluator.
+func TestLeafTypedGroupTextCasts(t *testing.T) {
+	s := laneSession(t, "group_text_casts.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY, a f32, b f64, c i64)",
+		"INSERT INTO r SELECT g,CASE WHEN g%3=0 THEN '-0'::f32 ELSE '0.000000123456'::f32 END,CASE WHEN g%5=0 THEN 'NaN'::f64 ELSE 'Infinity'::f64 END,CASE WHEN g%7=0 THEN NULL ELSE '-9223372036854775808'::i64 END FROM generate_series(1,521) g",
+	})
+	tools := s.engine.session.lane
+	for _, order := range []string{"min(a)::text,max(b)::text,min(c)::text", "min(c)::text NULLS FIRST,min(a)::text DESC", "'" + strings.Repeat("東京", 200) + "'||min(c)::text"} {
+		sql := "SELECT id,count(*) FROM r GROUP BY id ORDER BY " + order + ",id"
+		tools.relationsOff = true
+		want, wcost := laneMeteredOutcome(s, sql)
+		tools.relationsOff = false
+		tools.typed = executionPaths{}
+		got, cost := laneMeteredOutcome(s, sql)
+		if got != want || cost != wcost || !strings.HasPrefix(got, "cost ") || tools.typed.groupResults != 1 || tools.typed.ordered != 1 {
+			t.Fatalf("paths %+v: %.100s vs %.100s (%d vs %d)", tools.typed, got, want, cost, wcost)
 		}
 	}
 }

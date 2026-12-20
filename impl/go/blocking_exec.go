@@ -661,34 +661,44 @@ func (db *engine) blockingOrder(p *selectPlan, rows *rowSpool, env *evalEnv, m *
 	decorated := own.spool()
 	decorated.rows = rows.rows[:0]
 	err := rows.each(func(row storedRow) error {
-		if err := m.PollStep(); err != nil {
-			return err
-		}
-		if len(p.orderExprs) > 0 {
-			dst := make(storedRow, len(row), len(row)+len(p.orderExprs))
-			copy(dst, row)
-			row = dst
-		}
-		for _, e := range p.orderExprs {
-			v, err := e.eval(row, env, m)
-			if err != nil {
-				return err
-			}
-			row = append(row, v)
-		}
-		return decorated.push(row)
+		return decorated.pushOrderRow(p, row, env, m)
 	})
 	if err != nil {
 		return nil, err
 	}
 	rows.close()
+	return db.sortDecorated(p, decorated, m, own)
+}
+
+func (decorated *rowSpool) pushOrderRow(p *selectPlan, row storedRow, env *evalEnv, m *costMeter) error {
+	if err := m.PollStep(); err != nil {
+		return err
+	}
+	if len(p.orderExprs) > 0 {
+		dst := make(storedRow, len(row), len(row)+len(p.orderExprs))
+		copy(dst, row)
+		row = dst
+	}
+	for _, e := range p.orderExprs {
+		v, err := e.eval(row, env, m)
+		if err != nil {
+			return err
+		}
+		row = append(row, v)
+	}
+	return decorated.push(row)
+}
+
+// Both ordinary rows and a typed group sort that outgrew its budget
+// arrive with the ORDER BY expressions appended in plan order.
+func (db *engine) sortDecorated(p *selectPlan, decorated *rowSpool, m *costMeter, own *blockingOwner) (*rowSpool, error) {
 	var s *sorter
 	defer func() {
 		if s != nil {
 			s.close()
 		}
 	}()
-	err = decorated.each(func(row storedRow) error {
+	err := decorated.each(func(row storedRow) error {
 		dst := make(storedRow, len(row), len(row)+len(p.order))
 		copy(dst, row)
 		for _, k := range p.order {

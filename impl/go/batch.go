@@ -318,6 +318,10 @@ func (db *engine) emitGroupSpool(plan *selectPlan, spool *rowSpool, env *evalEnv
 			db.explainActual.recordParent("Sort", meter.Accrued)
 		}
 	}
+	return emitGroupWindow(plan, spool, escaped)
+}
+
+func emitGroupWindow(plan *selectPlan, spool *rowSpool, escaped **rowSpool) (emitter, error) {
 	total := spool.count
 	start := int64(0)
 	if plan.offset != nil {

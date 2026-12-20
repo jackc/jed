@@ -12210,3 +12210,88 @@ setup_sql = [
   "CREATE TABLE grouped_measures (id integer PRIMARY KEY, a integer, b integer, c integer, v integer)",
   "INSERT INTO grouped_measures SELECT g, g%16, (g/16)%32, (g/512)%32, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
 ]
+
+[[bench]]
+name = "control_gtext_sum"
+description = "Rank groups by a lexical sum"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,count(*),sum(v),min(v),max(v) FROM grouped_measures GROUP BY k ORDER BY sum(v)::text,k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6310
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_gtext_full"
+description = "Sort all groups by a lexical sum"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,count(*),sum(v),min(v),max(v) FROM grouped_measures GROUP BY k ORDER BY sum(v)::text,k"
+warmup = 3
+iterations = 11
+seed = 6311
+expect_rows_per_iter = 16384
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_gtext_inline"
+description = "Rank projected groups by concatenated text"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,count(*),sum(v),min(v),max(v) FROM (SELECT k,v+1 AS v FROM grouped_measures) d GROUP BY k ORDER BY '東京'||k::text,k LIMIT 10 OFFSET 25"
+warmup = 3
+iterations = 11
+seed = 6312
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_gtext_cte"
+description = "Rank retained groups by two lexical keys after HAVING"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT k,v FROM grouped_measures) SELECT k,count(*),sum(v),min(v),max(v) FROM c GROUP BY k HAVING sum(v)>0 ORDER BY count(*) DESC,min(v)::text,sum(v)::text,k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6313
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_gtext_nullable"
+description = "Rank text keys with missing values"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,count(*),sum(v),min(v),max(v) FROM grouped_measures GROUP BY k ORDER BY CASE WHEN sum(v)>0 THEN k::text ELSE NULL END NULLS FIRST,k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6314
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]

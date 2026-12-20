@@ -2226,16 +2226,16 @@ walk from the start. Only final projection sees the output window.
 For spill admission, conservatively budget the complete decorated
 sort before HAVING. This can miss a resident sort when HAVING is
 selective. It preserves the exact spill points and avoids replaying
-a predicate or a volatile call after a late budget failure. Computed
-keys with no fixed payload bound keep the ordinary bounded sorter.
+a predicate or a volatile call after a late budget failure. Include
+the fixed slots for computed text keys in this initial check, then
+[measure their payloads during evaluation](#computed-text-ordering-after-grouping).
 
 The planner keeps the resolved scalar type of each computed group
 sort key. This supplies the result layout even when every value is
 NULL. The native program writes numeric and Boolean keys directly.
 If a key needs scalar evaluation, evaluate the computed list in key
 order using one scratch row per reader. Direct slots still need no
-copy. A computed text result can use this path on an unbounded host.
-A direct text key, including a text extremum, has a known payload
+copy. A direct text key, including a text extremum, has a known payload
 after finalization and can also use the bounded path.
 
 #### Measurements for HAVING and computed keys
@@ -2462,3 +2462,62 @@ All 108 paired comparisons matched on checksums, row totals,
 fingerprints and iteration counts. Text, mixed text and single-key
 controls ranged from 1.3% faster to 0.3% slower. The benchmark
 executable's code section grew by 5,376 bytes.
+
+### Computed text ordering after grouping
+
+For a resident group result, bounded ordering can keep computed text
+in typed columns while the complete sort fits. First reserve room in
+the estimate for all known slots and payloads, including direct
+aliases. Visit HAVING survivors in group order, evaluate the keys in
+SQL order and count each computed text result twice, once for the
+appended value and once for its sorter copy. NULL and empty text
+both contribute zero payload bytes. Each occurrence has its own slot.
+
+If a row exhausts the remaining space exactly, it still fits. On the
+first excess, reconstruct the decorated prefix including that row,
+inserting direct references in their original expression slots.
+Continue decorating the remaining survivors once, then use the
+ordinary bounded sorter and output spool. The prefix before the
+crossing necessarily fits the decoration spool, so no earlier spill
+or evaluation can be missed. Sort-key charges follow all expressions
+on both paths, even for a zero limit. Collations and active query
+memory accounts retain ordinary execution.
+
+Store short computed text values together in block-local byte buffers.
+For a plain integer or float slot cast to text, use base-ten integer
+formatting or the existing PostgreSQL float renderer. Preserve the
+cast charge even when its input is NULL. Casts with a length modifier
+and arbitrary expressions keep the ordinary evaluator.
+
+#### Measurements for computed text ordering
+
+[Prepared-query results](../../bench/go-row-materialization/results/2026-12-20/group-text-order.tsv)
+compare 15e6d0d9a with this change on Linux amd64, CPU 0,
+Go 1.28rc1 with cgo disabled. Each query groups 100,000 rows
+into 16,384 groups. Times include checksumming and show medians
+of six alternating pairs with 4 warmups and 24 timed executions
+per side. The full sort returns all groups. The other queries
+return ten.
+
+| Query | Before ms | After ms | Speedup | Allocations, before → after |
+|---|---:|---:|---:|---:|
+| Float cast as a text tie breaker | 20.08 | 7.87 | 2.55× | 110,943 → 46,120 |
+| SUM cast to text | 15.68 | 3.34 | 4.70× | 82,102 → 852 |
+| SUM cast to text, full sort | 18.65 | 6.91 | 2.70× | 163,945 → 82,695 |
+| Concatenation over an inline projection | 12.83 | 6.19 | 2.07× | 147,813 → 99,240 |
+| Two text keys after HAVING on a materialized CTE | 14.35 | 4.35 | 3.30× | 66,902 → 2,650 |
+| Nullable CASE key | 11.65 | 3.81 | 3.06× | 65,614 → 17,107 |
+
+[Separate counter runs](../../bench/go-row-materialization/results/2026-12-20/group-text-order-traces.tsv)
+confirmed that the six queries went from 49,152 spool pushes each
+(40,765 for the CTE with HAVING) to zero. These count pushes into
+row spools, including resident rows. The CTE evaluated its ordering
+expressions on exactly 8,127 survivors. Allocated bytes per query
+fell from 29.03 to 13.57 MB for the float cast and from 23.62 to
+10.89 MB for the limited lexical sum.
+
+Checksums, row totals, iteration counts and fingerprints agreed in
+all 60 paired comparisons. Every affected query was faster in all
+six pairs. Four controls covering direct keys and numeric ordering
+ranged from 6.8% faster to 2.0% slower with unchanged allocation
+counts. The benchmark executable's code section grew by 5,984 bytes.

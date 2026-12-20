@@ -7723,7 +7723,7 @@ def gen_leaf_expr_group(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.aggregate_filter query.group_by query.group_by_expr query.order_by
-           query.order_by_expr query.logical_connectives query.comparison_order expr.arithmetic
+           query.order_by_expr query.limit query.offset query.logical_connectives query.comparison_order expr.arithmetic
            expr.case func.casing types.i32 types.text types.f64 cast.operator null.three_valued]
   out = header(seed, req, "computed groups versus a no-op aggregate filter")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s text, n i32, x f64, v i32)")
@@ -7764,6 +7764,18 @@ def gen_leaf_expr_group(seed)
     sql = "SELECT #{keys}, count(*)#{filter}, sum(v) FROM t WHERE v > 0 OR n < 0 " \
           "GROUP BY #{keys} ORDER BY #{keys}"
     q(out, "IIII", sql, expected)
+  end
+  # A lexical aggregate key orders differently from its numeric input.
+  # Compare the same window with the ordinary aggregate filter path.
+  ranked = rows.group_by { |r| r[2] }.map do |n, rs|
+    [n, rs.size, rs.sum(&:last)]
+  end
+  expected = ranked.sort_by { |n, _, total| [total.to_s, n || Float::INFINITY] }
+                   .drop(13).take(17).flatten.map(&str)
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    sql = "SELECT n, count(*)#{filter}, sum(v) FROM t GROUP BY n " \
+          "ORDER BY sum(v)::text, n LIMIT 17 OFFSET 13"
+    q(out, "III", sql, expected)
   end
   out.join("\n") + "\n"
 end

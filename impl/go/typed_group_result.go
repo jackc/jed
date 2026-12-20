@@ -103,7 +103,8 @@ func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *co
 			continue
 		}
 		t := colType{Scalar: k.exprScalar}
-		if class, ok := typedLayout(&t); !ok || bounded && class == layoutVarbytes {
+		class, ok := typedLayout(&t)
+		if !ok {
 			return groupOutput{}
 		}
 		if computed == nil {
@@ -112,6 +113,9 @@ func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *co
 		k.idx = len(types) + len(computed.exprs)
 		if k.idx >= maxTypedSlots {
 			return groupOutput{}
+		}
+		if bounded && class == layoutVarbytes {
+			computed.boundedText = true
 		}
 		computed.exprs = append(computed.exprs, e)
 		computed.types = append(computed.types, t)
@@ -143,8 +147,8 @@ func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *co
 
 // blockingOrder retains the row, appended expressions and a further
 // copy of each sort key in its run. Include repeated variable payloads.
-// Computed keys here are fixed width. Check all groups before HAVING
-// so a decline can still run the ordinary stages exactly once.
+// Check known sizes before HAVING. Charge the unknown text payloads
+// against the remainder as the expressions run.
 func (out *groupOutput) fits(budget int) bool {
 	r := out.reader
 	size := r.source.measure(nil, nil)
@@ -158,6 +162,9 @@ func (out *groupOutput) fits(budget int) bool {
 		if k.idx < len(r.source.types) {
 			size += r.columnPayload(k.idx)
 		}
+	}
+	if out.computed != nil && out.computed.boundedText {
+		out.computed.remaining = int64(budget) - size
 	}
 	return size <= int64(budget)
 }
@@ -268,9 +275,13 @@ func (out *groupOutput) project(m *costMeter, bounded bool) (emitter, error) {
 	src := r.source
 	if out.computed != nil {
 		var err error
-		src, err = out.computed.decorate(r, m, bounded)
+		var last int
+		src, last, err = out.computed.decorate(r, m, bounded)
 		if err != nil {
 			return emitter{}, m.costFirst(err)
+		}
+		if last >= 0 {
+			return resumeGroupOrder(r, src, last, m)
 		}
 	} else if bounded && m.cancel != nil {
 		for range r.count {

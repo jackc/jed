@@ -557,7 +557,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     [Resident group results](spec/design/go-typed-execution.md#resident-group-results)
     keep [computed keys](spec/design/go-typed-execution.md#computed-grouping-keys)
     and aggregate slots in typed blocks through [HAVING and computed ordering](spec/design/go-typed-execution.md#having-and-computed-group-ordering)
-    and project the selected groups. [Packed expression grouping](spec/design/go-typed-execution.md#typed-grouping-expressions-on-packed-leaves)
+    and project the selected groups. [Computed text ordering](spec/design/go-typed-execution.md#computed-text-ordering-after-grouping)
+    can transfer a decorated prefix to the bounded sorter. [Packed expression grouping](spec/design/go-typed-execution.md#typed-grouping-expressions-on-packed-leaves)
     shares key evaluation and lookup with pipelines, including
     [fixed-width composite keys](spec/design/go-typed-execution.md#fixed-width-composite-grouping-keys).
 

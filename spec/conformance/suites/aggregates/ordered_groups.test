@@ -1,6 +1,6 @@
 # More than two batches of groups. The first few keys recur across input
 # blocks, one group is NULL, and several groups have only NULL measures.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_keys, query.order_by_expr, query.order_by_alias, query.limit, query.offset, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero, types.f32, cast.operator, cast.string_literal, error.overflow_trap, query.having, query.comparison_order, query.logical_connectives, query.is_null, func.abs
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_keys, query.order_by_expr, query.order_by_alias, query.limit, query.offset, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero, types.f32, cast.operator, cast.string_literal, error.overflow_trap, query.having, query.comparison_order, query.logical_connectives, query.is_null, func.abs, expr.text_concat
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32, tag text)
@@ -369,3 +369,47 @@ NULL
 1085440
 NULL
 4
+
+# A computed alias sorts lexically. The NULL group sorts first.
+query TI nosort
+SELECT k::text AS label,count(*) FROM t GROUP BY k ORDER BY label NULLS FIRST LIMIT 6
+----
+NULL
+3
+1003520
+4
+1007616
+4
+1011712
+4
+1015808
+4
+1019904
+4
+
+# Mix direct aggregate slots and multiple computed text keys. The
+# first block fails HAVING and the second contains all-NULL measures.
+query III nosort
+WITH c AS MATERIALIZED (SELECT k,v FROM t)
+SELECT k,count(*),sum(v) FROM c GROUP BY k HAVING k>1048576
+ORDER BY count(*),sum(v)::text NULLS FIRST,'東京'||k::text DESC LIMIT 5 OFFSET 2
+----
+2121728
+3
+-27
+2125824
+3
+-31
+2129920
+3
+-39
+2109440
+3
+1
+2039808
+3
+1
+
+# Every surviving sort key is evaluated, including beyond the window.
+statement error 22012
+SELECT k,count(*) FROM t GROUP BY k HAVING k>0 ORDER BY k::text,(1/(k-1228800))::text LIMIT 1
