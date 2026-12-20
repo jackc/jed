@@ -1,0 +1,15 @@
+version	bench	finalizeGroup	rowSpool.push	batchColumn.value	typedRowScratch.load	groupFold.writeDense	groupSortKeys.decorate	scalar_key_rows
+before	control_gkeys_cte	0	157149	200000	0	0	0	0
+before	control_gkeys_full	16384	49152	0	0	0	0	0
+before	control_gkeys_inline	16384	40843	16384	0	0	0	0
+before	control_gkeys_mixed	16384	49152	0	0	0	0	0
+before	control_gkeys_rank	16384	40765	0	0	0	0	0
+before	control_gkeys_text	16384	49152	0	0	0	0	0
+before	control_gkeys_top	16384	49152	0	0	0	0	0
+after	control_gkeys_cte	0	0	16444	0	16384	1	0
+after	control_gkeys_full	0	0	98304	0	16384	0	0
+after	control_gkeys_inline	0	0	16444	0	16384	1	0
+after	control_gkeys_mixed	0	0	70	0	16384	0	0
+after	control_gkeys_rank	0	0	60	0	16384	1	0
+after	control_gkeys_text	0	0	60	0	0	0	0
+after	control_gkeys_top	0	0	60	0	16384	0	0

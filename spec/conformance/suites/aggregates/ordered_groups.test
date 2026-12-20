@@ -1,6 +1,6 @@
 # More than two batches of groups. The first few keys recur across input
 # blocks, one group is NULL, and several groups have only NULL measures.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.aggregates, query.group_by, query.order_by, query.order_by_keys, query.order_by_expr, query.order_by_alias, query.limit, query.offset, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero, types.f32, cast.operator, cast.string_literal, error.overflow_trap, query.having, query.comparison_order, query.logical_connectives, query.is_null, func.abs
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_keys, query.order_by_expr, query.order_by_alias, query.limit, query.offset, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero, types.f32, cast.operator, cast.string_literal, error.overflow_trap, query.having, query.comparison_order, query.logical_connectives, query.is_null, func.abs
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32, tag text)
@@ -200,3 +200,60 @@ SELECT k,count(*) FROM t GROUP BY k HAVING k>0 ORDER BY k,1/(k-1228800) LIMIT 1
 query II nosort
 SELECT k,count(*) FROM t GROUP BY k HAVING count(*)>100 ORDER BY 1/(k-4096)
 ----
+
+# An ordinal declares the key. The aggregate still sees one operand per
+# input row, while HAVING and the sort read the representative.
+query III nosort
+SELECT k/4096 AS bucket,count(*),sum(k/4096) FROM t GROUP BY 1 HAVING k/4096>9 ORDER BY sum(v)+count(*) DESC NULLS LAST,bucket LIMIT 4 OFFSET 7
+----
+248
+4
+992
+359
+4
+1436
+433
+4
+1732
+62
+4
+248
+
+# Computed, stored and computed again in one master list. Include the
+# NULL bucket and use an unprojected aggregate to rank the groups.
+query ITII nosort
+SELECT k/4096 AS bucket,tag,id%2,count(*) FROM t GROUP BY bucket,tag,id%2 ORDER BY bucket NULLS FIRST,max(v) DESC NULLS LAST,tag,id%2 LIMIT 5
+----
+NULL
+abc
+0
+1
+NULL
+abc
+1
+1
+NULL
+東京
+1
+1
+1
+abc
+0
+1
+1
+東京
+0
+1
+
+# Only the rows passing WHERE participate in the computed key pass.
+query II nosort
+WITH c AS MATERIALIZED (SELECT k,v FROM t) SELECT k/4096,count(*) FROM c WHERE v>0 GROUP BY k/4096 HAVING count(*)>1 ORDER BY k/4096 LIMIT 4
+----
+13
+2
+14
+2
+16
+3
+17
+3

@@ -2160,11 +2160,11 @@ Charge keys over all surviving groups. For a small output window, select the
 prefix ending at OFFSET + LIMIT by stable group ordinal. Wider windows
 use the full position sort. Only the window reaches projection.
 
-The current threshold is 128 groups (half a block). Direct keys and
-fixed-layout results can use the same finalizer over packed scans,
+The current threshold is 128 groups (half a block). Direct or computed keys and
+supported results can use the same finalizer over packed scans,
 inline pipelines and owned inputs. This includes COUNT, integer SUM
 returning i64, floating SUM and AVG, and supported extrema. General
-numeric results, computed grouping keys, non-C ordering,
+numeric results, non-C ordering,
 cost ceilings, profiling and replayed pipeline inputs keep their
 existing paths. The prefix heap bounds the **positions**, while the
 complete typed result still occupies space proportional to the group
@@ -2273,3 +2273,60 @@ those queries took 0.7% and 0.1% less time respectively, with unchanged
 allocation counts. The longer combined filter and ranking run measured
 11.94 → 3.05 ms (3.91×). The benchmark executable's code section grew
 by 8,736 bytes.
+
+### Computed grouping keys
+
+[Expression grouping](aggregates.md) (§15) appends
+each distinct expression to the input schema. Resolve each master key
+against that schema, preserving the order of the master list even when
+stored and computed columns alternate. Read stored layouts from the
+input and computed layouts from the planner's expression types. Write
+each group's existing representative into the corresponding result
+slot. Ordinal and alias references reuse that slot.
+Aggregate operands still read input rows. Finalization never evaluates
+the key again, including when HAVING or ORDER BY refers to it.
+
+For sealed typed inputs the native fold can also bind fixed-width
+expression keys. Before combining key evaluation and accumulation,
+check the decorated input spool against work_mem using the selected
+rows and one additional slot per expression. Keep the separate pass
+when it could spill or cancellation could observe its checkpoints.
+On a speculative expression failure, restore the meter and replay the
+ordinary decoration and grouping passes over the sealed input. The
+packed scan and inline pipeline retain their own admission rules.
+
+### Computed grouping measurements
+
+[Prepared-query measurements](../../bench/go-row-materialization/results/2026-12-20/computed-groups.tsv)
+compare 7577a569e with this change on Linux amd64, CPU 0, Go 1.28rc1
+with cgo disabled. Medians cover six alternating pairs with result
+checksumming. Each query groups 100,000 rows into 16,384 buckets,
+computing two counts, SUM, MIN and MAX. The integer expression divides
+a sparse key by 65,537. Ranked queries keep positive sums and order
+by SUM + COUNT, then bucket, returning ten groups.
+
+| Query | Before ms | After ms | Speedup | Allocated MB, before → after |
+|---|---:|---:|---:|---:|
+| First ten integer buckets | 13.39 | 7.60 | 1.76× | 24.38 → 11.92 |
+| Ranked integer buckets | 16.45 | 7.77 | 2.12× | 25.05 → 12.63 |
+| All buckets in key order | 16.28 | 10.18 | 1.60× | 28.31 → 15.98 |
+| Computed and stored keys together | 15.08 | 8.19 | 1.84× | 27.13 → 12.66 |
+| First ten keys cast to text | 44.56 | 40.87 | 1.09× | 82.64 → 70.79 |
+| Ranked buckets over an inline projection | 11.36 | 3.82 | 2.97× | 23.63 → 11.19 |
+| Ranked buckets over a materialized CTE | 54.32 | 4.28 | 12.70× | 66.79 → 12.24 |
+
+[Instrumented runs](../../bench/go-row-materialization/results/2026-12-20/computed-group-traces.tsv)
+matched the timed results. The CTE measurement includes both reading
+the typed input directly and finalizing the groups. It eliminated
+157,149 row spool pushes per query. Conversions from batch columns
+fell from 200,000 to 16,444, one per new group and 60 for the output.
+The base scan with integer ranking eliminated 40,765 spool pushes
+and wrote all 16,384 groups directly from dense state.
+
+Casting the key to text still evaluates the cast on the input rows.
+It saved 49,152 spool pushes but took longer than the baseline in
+one of six pairs. All 84 pairs matched on checksums, row totals,
+fingerprints and iteration counts. The seven controls retained their
+allocation counts, with median times ranging from 5.7% faster to
+0.9% slower. The benchmark executable's code section grew by 1,824
+bytes.

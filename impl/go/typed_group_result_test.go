@@ -27,6 +27,16 @@ func TestLeafTypedGroupResults(t *testing.T) {
 			}
 		}
 		for _, sql := range []string{
+			"SELECT k/4096 AS bucket,count(*),sum(k/4096) FROM r GROUP BY 1 HAVING k/4096>9 ORDER BY sum(v)+count(*) DESC,bucket LIMIT 11 OFFSET 13",
+			"SELECT k/4096 AS bucket,count(*) FROM r GROUP BY bucket ORDER BY bucket NULLS FIRST LIMIT 9",
+			"SELECT v>0,b,k+0,min(tag),max(k) FROM r GROUP BY v>0,b,k+0 ORDER BY k+0,b,v>0",
+			"SELECT count(*) FROM r GROUP BY k+1 ORDER BY k+1 NULLS FIRST LIMIT 10",
+			"SELECT k::f64/2::f64,count(*) FROM r GROUP BY 1 ORDER BY 1 LIMIT 13",
+			"SELECT (k/4096)::i16,count(*) FROM r GROUP BY 1 ORDER BY 1 LIMIT 13",
+			"SELECT k::text,count(*) FROM r GROUP BY 1 ORDER BY 1 NULLS FIRST LIMIT 12",
+			"WITH c AS MATERIALIZED (SELECT k,v,b FROM r) SELECT k+1,b,v>0,sum(k) FROM c GROUP BY k+1,b,v>0 ORDER BY 1,2,3 LIMIT 15",
+			"SELECT k+0,sum(v) FROM (SELECT k,v+1 AS v FROM r) d GROUP BY k+0 HAVING sum(v)>0 ORDER BY sum(v)+1,k+0 LIMIT 17",
+			"WITH c AS MATERIALIZED (SELECT k,v FROM r) SELECT k/4096,count(*) FROM c WHERE v>0 GROUP BY k/4096 HAVING count(*)>1 ORDER BY k/4096 LIMIT 17",
 			"SELECT k,count(k),sum(v),min(v),max(v) FROM r GROUP BY k ORDER BY k DESC NULLS LAST LIMIT 10",
 			"SELECT k,count(*),count(v),sum(v),min(v),max(v) FROM r GROUP BY k ORDER BY sum(v) DESC NULLS FIRST,k LIMIT 11 OFFSET 7",
 			"SELECT k,sum(v) FROM r GROUP BY k ORDER BY count(*) LIMIT 12 OFFSET 311",
@@ -54,9 +64,12 @@ func TestLeafTypedGroupResults(t *testing.T) {
 		} {
 			check(sql, true)
 		}
+		check("SELECT a.k+1,count(*) FROM r a JOIN r b ON a.k=b.k GROUP BY a.k+1 ORDER BY 1 LIMIT 12", file != "")
+		check("SELECT k%11,count(*) FROM r GROUP BY 1 ORDER BY 1", false)
 		check("SELECT k,avg(v) FROM r GROUP BY k ORDER BY k LIMIT 10", false)
 		check("SELECT k,min(tag) FROM r GROUP BY k HAVING k>0 ORDER BY min(tag)||'x',k LIMIT 7", file == "")
 		for _, sql := range []string{
+			"SELECT k/4096,count(*) FROM r GROUP BY 1 HAVING k/4096>0 ORDER BY 1/(k/4096-300) LIMIT 2",
 			"SELECT k,count(*) FROM r GROUP BY k HAVING 1/(k-1228800)>0 OR k>0 ORDER BY k+2147483647 LIMIT 1",
 			"SELECT k,count(*) FROM r GROUP BY k ORDER BY k+2147479551,1/(k-4096) LIMIT 1",
 			"SELECT k,count(*) FROM r GROUP BY k HAVING k>0 ORDER BY k,1/(k-1228800) LIMIT 0",
@@ -70,13 +83,26 @@ func TestLeafTypedGroupResults(t *testing.T) {
 				t.Fatalf("%s %s paths %+v: %s (%d) vs %s (%d)", file, sql, tools.typed, got, spent, want, cost)
 			}
 		}
+		// A late key failure precedes an earlier row's operand error.
+		// A typed attempt must rewind before replaying the two passes.
+		sql := "WITH c AS MATERIALIZED (SELECT id,k FROM r) SELECT 1/(id-1025),sum(k+2147483647) FROM c GROUP BY 1"
+		tools.relationsOff = true
+		want, cost := laneMeteredOutcome(s, sql)
+		tools.relationsOff = false
+		tools.typed = executionPaths{}
+		got, spent := laneMeteredOutcome(s, sql)
+		if got != want || spent != cost || !strings.HasPrefix(got, "22012") || tools.typed.replayed != 1 {
+			t.Fatalf("%s key replay %+v: %s (%d) vs %s (%d)", file, tools.typed, got, spent, want, cost)
+		}
 		s.setMaxQueryMemoryBytesRaw(1 << 26)
 		check("SELECT k,count(*) FROM r GROUP BY k ORDER BY k LIMIT 10", false)
+		check("SELECT k+1,count(*) FROM r GROUP BY k+1 ORDER BY k+1 LIMIT 10", false)
 	}
 }
 
-// The group table fits at both budgets. Repeating a variable sort key
-// pushes only the full sort across work_mem, even for a tiny window.
+// The group table fits at both budgets. The logical copies of a text
+// key push only the full sort across work_mem, even for a tiny window.
+// An alias for a computed expression adds a slot before the sort.
 func TestLeafTypedGroupResultSpill(t *testing.T) {
 	const n = 257
 	prefix := strings.Repeat("東京", 70)
@@ -88,28 +114,13 @@ func TestLeafTypedGroupResultSpill(t *testing.T) {
 		sql   string
 		slots int
 	}{
+		{"SELECT lower(tag) AS keytext,count(*) FROM r GROUP BY 1 ORDER BY keytext LIMIT 7 OFFSET 5", 4},
 		{"SELECT tag,count(*) FROM r GROUP BY tag ORDER BY tag,tag LIMIT 7 OFFSET 5", 4},
 		{"SELECT tag,count(*) FROM r GROUP BY tag HAVING tag IS NOT NULL ORDER BY length(tag)+1,tag,tag LIMIT 7 OFFSET 5", 6},
 	} {
 		sql := tc.sql
 		full := n * (int(memoryRow) + tc.slots*int(memoryValue) + 3*(len(prefix)+3))
-		tools := s.engine.session.lane
-		for _, budget := range []int{full - 1, full} {
-			s.setWorkMemRaw(budget)
-			run := func(off bool) (string, int64, *joinTestSpill) {
-				files := &joinTestSpill{}
-				s.engine.spill = files
-				tools.relationsOff = off
-				tools.typed = executionPaths{}
-				out, cost := laneMeteredOutcome(s, sql)
-				return out, cost, files
-			}
-			want, wcost, wfiles := run(true)
-			got, cost, files := run(false)
-			if !strings.HasPrefix(got, "cost ") || got != want || cost != wcost || !reflect.DeepEqual(files, wfiles) || (tools.typed.groupResults == 1) != (budget == full) || (len(files.kinds) == 0) != (budget == full) {
-				t.Fatalf("work_mem %d: paths %+v, spills %v vs %v, cost %d vs %d", budget, tools.typed, files.kinds, wfiles.kinds, cost, wcost)
-			}
-		}
+		checkGroupSpill(t, s, sql, full)
 		cursor, err := s.queryValues(sql, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -123,6 +134,39 @@ func TestLeafTypedGroupResultSpill(t *testing.T) {
 		}
 		if err := cursor.Close(); err != nil || c.em.typed != nil {
 			t.Fatalf("early close retained groups: %v", err)
+		}
+	}
+}
+
+// The materialized input and group table both fit. Only the extra
+// synthetic key slot on rows surviving WHERE can spill.
+func TestLeafTypedGroupKeySpill(t *testing.T) {
+	s := laneSession(t, "group_key.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY, k i32)",
+		"INSERT INTO r SELECT g,g%257 FROM generate_series(1,4096) g",
+	})
+	const sql = "WITH c AS MATERIALIZED (SELECT id,k FROM r) SELECT k+1,count(*) FROM c WHERE id>256 GROUP BY k+1 ORDER BY k+1 LIMIT 9"
+	const full = (4096 - 256) * int(memoryRow+3*memoryValue)
+	checkGroupSpill(t, s, sql, full)
+}
+
+func checkGroupSpill(t *testing.T, s *Session, sql string, full int) {
+	t.Helper()
+	tools := s.engine.session.lane
+	run := func(off bool) (string, int64, *joinTestSpill) {
+		files := &joinTestSpill{}
+		s.engine.spill = files
+		tools.relationsOff = off
+		tools.typed = executionPaths{}
+		out, cost := laneMeteredOutcome(s, sql)
+		return out, cost, files
+	}
+	for _, budget := range []int{full - 1, full} {
+		s.setWorkMemRaw(budget)
+		want, wcost, wfiles := run(true)
+		got, cost, files := run(false)
+		if !strings.HasPrefix(got, "cost ") || got != want || cost != wcost || !reflect.DeepEqual(files, wfiles) || (tools.typed.groupResults == 1) != (budget == full) || (len(files.kinds) == 0) != (budget == full) {
+			t.Fatalf("work_mem %d: paths %+v, spills %v vs %v, cost %d vs %d", budget, tools.typed, files.kinds, wfiles.kinds, cost, wcost)
 		}
 	}
 }

@@ -441,6 +441,13 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 	if int64(r.count) > math.MaxUint32 {
 		return groupOutput{}, false, nil
 	}
+	// blockingAggregate first spools the filtered input with one
+	// additional fixed-width slot per computed key. Preserve its spill
+	// boundary even when the group table itself would fit.
+	if bounded && len(r.plan.groupExprs) != 0 &&
+		int64(r.count)*memoryValue*int64(len(r.plan.groupExprs)) > int64(r.env.exec.session.workMem)-r.retained {
+		return groupOutput{}, false, nil
+	}
 	g := newBatchGroups(r.plan, r.env, m, bounded)
 	defer g.charge.releaseAll()
 	tools := &r.env.exec.laneTools().typed

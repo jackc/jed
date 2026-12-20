@@ -12,17 +12,33 @@ type groupOutput struct {
 	computed *groupSortKeys
 }
 
+func groupExpressionType(t resolvedType) (colType, bool) {
+	st, ok := resolvedToScalar(t)
+	return colType{Scalar: st}, ok && t.kind != rtHost
+}
+
 func groupResultTypes(p *selectPlan, input []colType) []colType {
 	width := len(p.groupKeys) + len(p.aggSpecs)
-	if width > maxTypedSlots {
+	if len(input) == 0 || width > maxTypedSlots {
 		return nil
 	}
 	types := make([]colType, 0, width)
 	for _, j := range p.groupKeys {
-		if j >= len(input) {
+		if j < len(input) {
+			types = append(types, input[j])
+			continue
+		}
+		// Expressions follow the physical input, but their result slots
+		// are interleaved with stored keys in master grouping order.
+		expr := j - len(input)
+		if expr >= len(p.groupExprTypes) {
 			return nil
 		}
-		types = append(types, input[j])
+		t, ok := groupExpressionType(p.groupExprTypes[expr])
+		if !ok {
+			return nil
+		}
+		types = append(types, t)
 	}
 	for i := range p.aggSpecs {
 		s := &p.aggSpecs[i]
@@ -58,7 +74,7 @@ func groupResultTypes(p *selectPlan, input []colType) []colType {
 func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *costMeter, bounded bool) groupOutput {
 	// Amortize block allocation and binding over at least half a block.
 	if n < typedBatchRows/2 || p.hasWindow || p.distinct || p.distinctOn != 0 ||
-		len(p.groupExprs) != 0 || !m.canBatchCosts() || m.queryMemoryActive() ||
+		!m.canBatchCosts() || m.queryMemoryActive() ||
 		env.exec.explainActual != nil || env.exec.laneTools().relationsOff {
 		return groupOutput{}
 	}

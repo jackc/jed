@@ -24,8 +24,18 @@ func typedConsumerShape(p *selectPlan, m *costMeter) bool {
 		if len(p.groupKeys) == 0 {
 			return len(p.order) == 0
 		}
-		if m.queryMemoryActive() || len(p.groupExprs) != 0 || len(p.groupSets) != 1 || len(p.groupingSpecs) != 0 {
+		if m.queryMemoryActive() || len(p.groupSets) != 1 || len(p.groupingSpecs) != 0 {
 			return false
+		}
+		for i, e := range p.groupExprs {
+			// A separate key pass has its own cancellation checkpoints.
+			t, ok := groupExpressionType(p.groupExprTypes[i])
+			if !ok || m.cancel != nil || !discardSafe(e) {
+				return false
+			}
+			if class, ok := typedLayout(&t); !ok || class == layoutVarbytes {
+				return false
+			}
 		}
 		gs := p.groupSets[0]
 		if !slices.Equal(gs.keyCols, p.groupKeys) || len(gs.slotSrc) != len(p.groupKeys) {

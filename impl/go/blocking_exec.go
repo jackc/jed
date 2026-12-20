@@ -173,9 +173,9 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 			out := own.spool()
 			m.releaseQuery(input.retained)
 			if out.keepTyped(input) {
-				// A metered WHERE pass expands the source again. Give it
+				// A metered WHERE pass or key decoration can expand rows. Keep
 				// exactly the payloads charged to this reference's spool.
-				if cteJoin || m.queryMemoryActive() {
+				if cteJoin || m.queryMemoryActive() || len(p.groupExprs) != 0 {
 					input.source = input.source.maskedView(p.relMasks[i])
 				}
 				if cteJoin {

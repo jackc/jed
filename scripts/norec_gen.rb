@@ -7095,7 +7095,7 @@ def packed_group_queries(seed, shape)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.group_by query.group_by_expr query.order_by expr.arithmetic
            query.comparison_order query.logical_connectives query.is_null types.i32]
-  req.concat(%w[query.limit query.offset query.order_by_keys query.order_by_expr query.having]) if shape == :hash
+  req.concat(%w[query.limit query.offset query.order_by_keys query.order_by_expr query.having query.aggregate_filter]) if shape == :hash
   out = header(seed, req, "packed grouping by column and expression")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32, w i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
@@ -7155,13 +7155,13 @@ def packed_group_queries(seed, shape)
       q(out, "IIII", "SELECT k,count(*),min(v),max(v) FROM t#{where} GROUP BY k ORDER BY #{order} DESC NULLS LAST,k LIMIT 9 OFFSET #{skip}", window)
     end
 
-    # Compare typed HAVING and rank expressions with expression grouping,
-    # which uses the ordinary synthetic row evaluator for both stages.
+    # Adding zero preserves NULL and the group identity. A true aggregate
+    # filter forces the ordinary fold for the same computed grouping key.
     survivors = exp.each_slice(8).select { |r| r[3].to_i.positive? && r[2].to_i > 1 }
     survivors.sort_by! { |r| [-(r[3].to_i + r[1].to_i), r[0] == "NULL" ? (1 << 31) : r[0].to_i] }
     window = survivors.drop(skip).take(9).flat_map { |r| r.values_at(0, 1, 3) }
-    ["k", "k + 0"].each do |key|
-      q(out, "III", "SELECT #{key},count(*),sum(v) FROM t#{where} GROUP BY #{key} HAVING sum(v)>0 AND count(v)>1 ORDER BY sum(v)+count(*) DESC,#{key} LIMIT 9 OFFSET #{skip}", window)
+    [["k", ""], ["k + 0", ""], ["k + 0", " FILTER (WHERE true)"]].each do |key, filter|
+      q(out, "III", "SELECT #{key},count(*)#{filter},sum(v) FROM t#{where} GROUP BY #{key} HAVING sum(v)>0 AND count(v)>1 ORDER BY sum(v)+count(*) DESC,#{key} LIMIT 9 OFFSET #{skip}", window)
     end
   end
   out.join("\n") + "\n"
