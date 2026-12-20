@@ -550,7 +550,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     [Set-level ordering and slicing](spec/design/go-typed-execution.md#set-level-order-by-limit-and-offset)
     keep positions typed until the result reaches a row consumer.
     See the [post-radix review](bench/go-row-materialization/results/2026-12-20/report.md)
-    for the original measurements.
+    for the original measurements. The [review after fixed-decimal joins](bench/go-row-materialization/results/2026-12-20/postjoin/report.md)
+    recommends checking batch setup on correlated points, then measuring
+    position-based join output and group finalization.
 
 ---
 

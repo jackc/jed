@@ -15,6 +15,12 @@ queries across two revisions and tests a filtered hash join change in
 a disposable build. Run `review`, `review-check` and `review-profile`
 separately with `mise run experiment:go-executor-audit`.
 
+The [review after fixed-decimal joins](results/2026-12-20/postjoin/report.md)
+replays those queries with 17 additional cases and tests two ways to
+avoid batch setup for point lookups in archived builds. Its
+[reproduction steps](results/2026-12-20/postjoin/report.md#reproduction)
+cover the four `review-joins` modes.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached

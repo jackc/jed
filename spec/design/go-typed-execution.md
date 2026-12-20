@@ -2016,3 +2016,10 @@ slower in the longer runs (slower in five of six). Unsliced bare
 scans took 0.9% longer in the repeats. Allocation counts for both
 controls were unchanged. Checksums, row counts and fingerprints
 matched in all 174 pairs across the three series.
+
+## Executor review after fixed-decimal joins
+
+The [follow-up measurements](../../bench/go-row-materialization/results/2026-12-20/postjoin/report.md)
+revisit the post-radix workload and isolate repeated point lookups, join
+output and group finalization. Experimental changes run only in archived
+copies of the Go core.
