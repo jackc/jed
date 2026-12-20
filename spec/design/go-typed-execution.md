@@ -961,15 +961,14 @@ order. The logical [result reservation](memory.md#53-release-points) and
 its release are independent of the physical representation.
 
 Probe native integer, float, Boolean and text slots with their NULL
-bitmap. A match makes IN true but its walk still covers the whole
-result. ANY stops at the first true comparison and ALL at the first
-false one. Preserve the charge and cancellation checkpoint for every
-visited element. Do not build a hash set or reorder the probes.
+bitmap. IN and ANY stop at the first true comparison and ALL at the
+first false one. Preserve the charge and cancellation checkpoint for
+every logical position, including positions skipped by an index.
 Keep row-valued comparisons, element conversions, decimal comparisons
 and collated ordering on the general evaluator. Measure conversion once
 per result separately from probing a prepared result repeatedly.
 
-### Membership measurements
+### Membership measurements before early termination and indexing
 
 [Prepared results](../../bench/go-row-materialization/results/2026-12-19/membership-probes.tsv)
 from `mise run bench:go-membership` isolate a single copy of 10,000
@@ -1012,8 +1011,66 @@ The full-scan float array control took 1.0% longer in the ordinary
 build and 0.2% longer across layouts. The indexed integer and float
 subqueries were within 1.2% of baseline. The executable code section
 grew by 1,760 bytes. All 96 SQL comparisons matched on checksums and
-row counts. Changing the number of comparisons for repeated IN probes
-would require a separate review of the shared cost rules.
+row counts.
+
+### Repeated probes
+
+The [shared cost rule](cost.md#subqueries--initplan-once-on-first-use-correlated-per-outer-row)
+now counts comparisons through the first match for IN and NOT IN.
+This also makes the prepared 32-probe IN case cost 10,509 comparisons.
+A NULL scalar against a nonempty native result can return UNKNOWN
+after billing the full length, without reading slots.
+
+Go can reuse an equality index on one uncorrelated typed result for
+IN, NOT IN, `= ANY` or `<> ALL`. Keep the original result for point
+sources. Start indexing on the next non-NULL probe after walking eight
+result lengths in total, for results of at least 64 positions. Add only
+positions reached by that probe. A later lookup either finds the first
+ordinal or resumes at the end of the indexed prefix. A miss is UNKNOWN
+if a NULL was seen. Keep byte equality for text and canonicalize signed
+zeros and NaNs for float equality.
+
+The index expires with the result, including on a discarded attempt.
+Under a query memory limit use the ordered walk. Otherwise bound each
+index by the smaller of 1 MiB and any positive work memory setting,
+counting one entry, two value slots and any copied text per distinct
+key. Exhaustion discards the index and resumes the walk without retry.
+If at least three quarters of the first block are distinct fixed-width
+keys, reserve room for the remaining positions when the budget permits.
+These are local heuristics. Every path preserves logical comparison
+charges, ceiling checks and cancellation polls.
+
+[SQL measurements](../../bench/go-row-materialization/results/2026-12-19/membership-index.tsv)
+compare `0e836a8f3` with this change on the same machine and toolchain
+as the previous study. Each entry is the median of six alternating pairs,
+with 10 warmups and 100 timed executions per membership control.
+Both builds include the subquery producer. The new build includes the
+cost of creating and filling the index when eligible.
+
+| Probe pattern over 10,000 rows | Before | After | Speedup | Bytes before | Bytes after |
+|---|---:|---:|---:|---:|---:|
+| IN, one early hit | 70.9 µs | 50.6 µs | 1.40× | 72,531 | 72,547 |
+| IN, 32 mostly early hits | 742 µs | 62.6 µs | 11.86× | 89,684 | 89,700 |
+| Equality ANY, 32 mostly early hits | 68.2 µs | 65.8 µs | 1.04× | 89,684 | 89,700 |
+| IN, 128 probes without matches | 2,567 µs | 315 µs | 8.14× | 92,046 | 96,740 |
+| Equality ANY, 128 probes without matches | 2,577 µs | 314 µs | 8.20× | 92,046 | 96,740 |
+| IN, 128 late hits | 2,137 µs | 448 µs | 4.77× | 92,038 | 406,746 |
+| Equality ANY, 128 late hits | 2,106 µs | 448 µs | 4.70× | 92,038 | 406,746 |
+
+The early probes stay below the index threshold. The [prepared
+measurements](../../bench/go-row-materialization/results/2026-12-19/membership-prefix.tsv)
+put the 32 native probes at 1.27 µs for IN and 1.29 µs for equality
+ANY with zero allocations. The latter two pairs of SQL workloads
+exercise reuse. The late hits cost about 315 KB more allocation per
+execution because nearly all keys are distinct. Both sets of repeated
+misses and late hits improved in every pair.
+
+One-off misses took 1.6% longer for IN and 1.8% longer for equality
+ANY. The integer and float point subqueries were 1.1% slower and 0.4%
+faster respectively. The float control used 7,500 timed executions
+after 500 warmups because the default 64 executions varied widely.
+All 102 comparisons matched on checksums and row counts. The Go
+benchmark executable's code section grew by 5,568 bytes.
 
 ## Remaining representation changes
 

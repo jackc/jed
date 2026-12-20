@@ -478,7 +478,6 @@ pub(crate) fn in_membership(
     if list.is_empty() {
         return Ok(Value::Bool(negated));
     }
-    let mut any_match = false;
     let mut any_null = false;
     for v in list {
         m.charge(COSTS.operator_eval);
@@ -487,19 +486,16 @@ pub(crate) fn in_membership(
         m.charge(COSTS.decimal_work * ((decimal_cmp_work(lv, v) - 1) as i64));
         m.guard()?;
         match lv.eq3(v) {
-            ThreeValued::True => any_match = true,
+            ThreeValued::True => return Ok(Value::Bool(!negated)),
             ThreeValued::Unknown => any_null = true,
             ThreeValued::False => {}
         }
     }
-    let in_val = if any_match {
-        Value::Bool(true)
-    } else if any_null {
+    Ok(if any_null {
         Value::Null
     } else {
-        Value::Bool(false)
-    };
-    Ok(if negated { not3(&in_val) } else { in_val })
+        Value::Bool(negated)
+    })
 }
 
 /// Build a binary-operator `Expr` node (used by the IN/BETWEEN desugar in `resolve`). `pos` is the

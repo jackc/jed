@@ -9347,6 +9347,74 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "control_member_in_miss"
+description = "128 IN probes of 10,000 rows with misses against nullable repeated integers"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM t WHERE id<=128 AND v+999 IN (SELECT v FROM t)"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_member_any_miss"
+description = "128 = ANY probes of 10,000 rows with misses against nullable repeated integers"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM t WHERE id<=128 AND v+999 = ANY (SELECT v FROM t)"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_member_in_late"
+description = "128 IN probes of 10,000 rows with late hits against unique integers"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM t WHERE id<=128 AND id+9800 IN (SELECT id FROM t)"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_member_any_late"
+description = "128 = ANY probes of 10,000 rows with late hits against unique integers"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM t WHERE id<=128 AND id+9800 = ANY (SELECT id FROM t)"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
 name = "control_count_distinct_cte"
 description = "Count distinct nullable integers in a materialized CTE"
 dataset = "scratch"

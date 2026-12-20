@@ -416,7 +416,7 @@ SELECT id FROM t WHERE (a, id) IN ((1.5::f64, 1), (4::f64, 3)) ORDER BY id
 ----
 1
 
-# cost: 64
+# cost: 57
 query I nosort
 SELECT id FROM t WHERE a IN (SELECT b FROM u) ORDER BY id
 ----
@@ -424,7 +424,7 @@ SELECT id FROM t WHERE a IN (SELECT b FROM u) ORDER BY id
 3
 4
 
-# cost: 64
+# cost: 57
 query I nosort
 SELECT id FROM t WHERE b IN (SELECT a FROM u) ORDER BY id
 ----
@@ -432,7 +432,7 @@ SELECT id FROM t WHERE b IN (SELECT a FROM u) ORDER BY id
 3
 4
 
-# cost: 64
+# cost: 57
 query I nosort
 SELECT id FROM t WHERE a NOT IN (SELECT b FROM u) ORDER BY id
 ----

@@ -183,13 +183,13 @@ SELECT ((SELECT a FROM t ORDER BY a DESC LIMIT 1) EXCEPT (SELECT a FROM u))
 
 # IN ((SELECT …)) is the subquery form, not a one-element list holding a scalar subquery, so a
 # multi-row subquery is fine.
-# cost: 19
+# cost: 18
 query I rowsort
 SELECT id FROM t WHERE a IN ((SELECT a FROM u))
 ----
 2
 
-# cost: 20
+# cost: 19
 query I rowsort
 SELECT id FROM t WHERE a IN ((SELECT a FROM u ORDER BY a LIMIT 1) UNION (SELECT 30))
 ----

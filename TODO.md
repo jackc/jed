@@ -521,6 +521,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     shares typed membership for one direct, ungrouped column.
     [Scalar membership readers](spec/design/go-typed-execution.md#scalar-membership-readers)
     consume typed subquery results for IN and quantified comparisons.
+    [Repeated probes](spec/design/go-typed-execution.md#repeated-probes) share an
+    ordered prefix cost across cores and reuse equality sets in Go.
     Investigate window ordering and spools before extending that path.
 
 ---

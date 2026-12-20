@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -61,6 +62,10 @@ func membershipFixture(n int) relationBuffer {
 func TestLeafTypedMembershipCheckpoints(t *testing.T) {
 	r := membershipFixture(521)
 	native, flat := membershipList{native: r.native}, membershipList{flat: r.values(false)}
+	indexed := membershipList{native: r.native, budget: 1 << 20, walked: 8 * r.native.n}
+	if _, err := indexed.probe(&rExpr{subKind: sqIn}, IntValue(522), newMeter()); err != nil || indexed.index == nil || indexed.index.rows != r.native.n {
+		t.Fatalf("index build: %v, %v", indexed.index, err)
+	}
 	open, closed := make(chan struct{}), make(chan struct{})
 	close(closed)
 	type outcome struct {
@@ -85,11 +90,108 @@ func TestLeafTypedMembershipCheckpoints(t *testing.T) {
 						o.accrued, o.phase = m.Accrued, m.cancelSteps
 						return o
 					}
-					if got, want := run(native), run(flat); !reflect.DeepEqual(got, want) {
-						t.Fatalf("kind %d lhs %v limit %d: got %+v, want %+v", e.subKind, lhs, limits, got, want)
+					for _, list := range []membershipList{native, indexed} {
+						if got, want := run(list), run(flat); !reflect.DeepEqual(got, want) {
+							t.Fatalf("kind %d indexed %v lhs %v limit %d: got %+v, want %+v", e.subKind, list.index != nil, lhs, limits, got, want)
+						}
 					}
 				}
 			}
+		}
+	}
+}
+
+func TestLeafTypedMembershipIndex(t *testing.T) {
+	db := distinctSession(t, "").engine
+	for _, tc := range []struct {
+		class                        scalarType
+		first, duplicate, last, miss Value
+	}{
+		{scalarInt16, IntValue(-1), IntValue(-1), IntValue(3), IntValue(0)},
+		{scalarInt64, IntValue(1 << 60), IntValue(1 << 60), IntValue(3), IntValue(1<<60 + 1)},
+		{scalarFloat32, Float32Value(0), Float64Value(math.Copysign(0, -1)), Float32Value(float32(math.NaN())), Float64Value(1)},
+		{scalarFloat64, Float64Value(math.NaN()), Float64Value(math.Float64frombits(0xfff8000000000001)), Float64Value(0), Float32Value(1)},
+		{scalarText, TextValue(""), TextValue(""), TextValue("東"), TextValue("東 ")},
+		{scalarBool, BoolValue(false), BoolValue(false), BoolValue(true), NullValue()},
+	} {
+		r := relationBuffer{native: &typedRelation{types: []colType{{Scalar: tc.class}}}}
+		for i := 1; i <= 521; i++ {
+			v := tc.first
+			switch i {
+			case 1:
+				v = NullValue()
+			case 3:
+				v = tc.duplicate
+			case 521:
+				v = tc.last
+			}
+			r.native.appendRow(storedRow{v})
+		}
+		for _, e := range []*rExpr{
+			{kind: reInitPlan, subKind: sqIn},
+			{kind: reInitPlan, subKind: sqIn, negated: true},
+			{kind: reInitPlan, subKind: sqQuantified, op: opEq},
+			{kind: reInitPlan, subKind: sqQuantified, op: opNe, quantAll: true},
+		} {
+			list, _, err := r.membership(db, e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			flat := membershipList{flat: r.values(false)}
+			check := func(lhs Value, rows int) {
+				t.Helper()
+				m, ref := newMeter(), newMeter()
+				got, err := list.probe(e, lhs, m)
+				want, werr := flat.probe(e, lhs, ref)
+				if err != nil || werr != nil || !reflect.DeepEqual(got, want) || m.Accrued != ref.Accrued {
+					t.Fatalf("%v: got %v %v cost %d, want %v %v cost %d", tc.class, got, err, m.Accrued, want, werr, ref.Accrued)
+				}
+				n := 0
+				if list.index != nil {
+					n = list.index.rows
+				}
+				if n != rows {
+					t.Fatalf("%v: indexed %d, want %d", tc.class, n, rows)
+				}
+			}
+			for range 8 {
+				check(tc.last, 0)
+			}
+			check(tc.duplicate, 2)
+			check(NullValue(), 2)
+			check(tc.last, 521)
+			check(tc.miss, 521)
+			check(tc.duplicate, 521)
+			check(tc.last, 521)
+		}
+	}
+}
+
+func TestLeafTypedMembershipBudget(t *testing.T) {
+	r := membershipFixture(521)
+	e := &rExpr{kind: reInitPlan, subKind: sqIn}
+	db := distinctSession(t, "").engine
+	for _, limited := range []bool{true, false} {
+		db.session.workMem = 1 << 20
+		m := newMeter()
+		if limited {
+			db.SetMaxQueryMemoryBytes(1 << 20)
+		} else {
+			db.SetMaxQueryMemoryBytes(0)
+			db.session.workMem = int(membershipEntry)
+		}
+		l, _, err := r.membership(db, e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 12 {
+			got, err := l.probe(e, IntValue(521), m)
+			if err != nil || !got.isTrue() || l.index != nil {
+				t.Fatalf("limited %v: %v %v, index %v", limited, got, err, l.index)
+			}
+		}
+		if !limited && l.budget >= 0 {
+			t.Fatal("expected index to exhaust its budget")
 		}
 	}
 }
@@ -114,7 +216,7 @@ func BenchmarkMembership(b *testing.B) {
 		probes int
 		cost   int64
 	}{
-		{"IN", rExpr{subKind: sqIn}, 32, 320000},
+		{"IN", rExpr{subKind: sqIn}, 32, 10509},
 		{"ANY", rExpr{subKind: sqQuantified, op: opEq}, 32, 10509},
 	} {
 		for _, list := range []membershipList{flat, native} {

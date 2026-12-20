@@ -2399,7 +2399,9 @@ subquery's *result*, which is independent of how many times it ran.
   to (§20), so the three-valued NULL semantics are inherited verbatim: a NULL in the result with
   no positive match yields NULL (unknown), not FALSE. An **empty** result folds directly to
   `FALSE` (`IN`) / `TRUE` (`NOT IN`), **regardless of whether `x` is NULL** — there is no list,
-  so the OR-chain is not used.
+  so the OR-chain is not used. Evaluate the probe operand once. After producing the full
+  result, stop comparing at the first true equality, also for `NOT IN`. An earlier UNKNOWN
+  does not preclude a later match. See [membership prefix cost](cost.md#subqueries--initplan-once-on-first-use-correlated-per-outer-row).
 - **`EXISTS`** — folds to the boolean `(rows > 0)` XOR the `NOT`. The select list is **ignored
   entirely** (`EXISTS (SELECT 1, 2, 3)` and `EXISTS (SELECT *)` are both legal — column count and
   types are irrelevant), and the result is **never NULL**.
@@ -2408,7 +2410,8 @@ subquery's *result*, which is independent of how many times it ran.
 subquery's cost, counted **once** (it ran once); the folded constant is a leaf and charges no
 `operator_eval`. For a **correlated** subquery it is the enclosing query's cost **plus** the
 subquery's cost **per outer row** the node evaluates, plus one `operator_eval` for the
-subquery node itself each time — see [cost.md](cost.md) §3.
+subquery node itself each time. Membership also charges the node on folded probes
+and the prefix compared on every probe ([cost.md](cost.md) §3).
 
 ### Row-valued subqueries
 

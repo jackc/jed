@@ -2905,7 +2905,6 @@ func inMembership(lv Value, list []Value, negated bool, m *costMeter) (Value, er
 	if len(list) == 0 {
 		return BoolValue(negated), nil
 	}
-	anyMatch := false
 	anyNull := false
 	for _, v := range list {
 		m.Charge(costs.OperatorEval)
@@ -2917,24 +2916,15 @@ func inMembership(lv Value, list []Value, negated bool, m *costMeter) (Value, er
 		}
 		switch lv.eq3(v) {
 		case tvTrue:
-			anyMatch = true
+			return BoolValue(!negated), nil
 		case tvUnknown:
 			anyNull = true
 		}
 	}
-	var inVal Value
-	switch {
-	case anyMatch:
-		inVal = BoolValue(true)
-	case anyNull:
-		inVal = NullValue()
-	default:
-		inVal = BoolValue(false)
+	if anyNull {
+		return NullValue(), nil
 	}
-	if negated {
-		return boolNot(inVal), nil
-	}
-	return inVal, nil
+	return BoolValue(negated), nil
 }
 
 // widthBucketArray is width_bucket(operand, thresholds) (array-functions.md §14) — PostgreSQL's

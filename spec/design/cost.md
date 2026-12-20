@@ -2075,8 +2075,27 @@ identical: the sum of two independently-deterministic operand costs and a per-ro
 A subquery ([grammar.md](grammar.md) §26) — scalar `(SELECT …)`, `ARRAY(SELECT …)`, `x IN (SELECT …)`, or
 `EXISTS (SELECT …)` — composes its operand query's cost into the enclosing query with **no new
 cost unit**. The subquery runs through the ordinary query path, so it **already** charges its
-own `storage_row_read` / `operator_eval` / `row_produced` exactly as any `SELECT` does; the
-folding/membership/cardinality machinery is **unmetered**, like the `LIMIT` slice. How many times that operand cost lands depends on correlation:
+own `storage_row_read` / `operator_eval` / `row_produced` exactly as any `SELECT` does. The
+fold and cardinality checks add no charge of their own. Membership has a separate probe cost.
+
+**Membership prefix (pin).** Finish the operand and any required element conversions at their
+usual evaluation sites. For each probe, count comparisons in result order through the first
+decisive comparison, inclusive. For `IN`, `NOT IN` and `ANY` that is the first true comparison.
+For `ALL` it is the first false one. UNKNOWN never stops the fold. Count every position if none
+decides it, including duplicates and NULLs, and zero for an empty result. This replaces the
+full walk for subquery IN so it can stop at the same position as `= ANY`. It applies to both
+scalar and row comparisons, correlated or folded. Each position costs one `operator_eval`
+plus the existing decimal surcharge where applicable, with the usual guard at each position.
+
+A core may index a reusable result during these probes. For example, a set for equality can
+store the first ordinal of each non-NULL value and track NULL separately. Charge the same
+logical prefix even on a hash hit or miss. This keeps ceilings, abort positions and ANALYZE
+independent of cache admission and reuse. Index maintenance within visited positions has
+no separate charge. The cost bound remains conservative for repeated lookups.
+
+In the formulas below, `cost(query)` includes the left operand and the prefix charge for
+each probe, and the node charge for folded membership. Correlation determines how often
+to add the cost of producing the result.
 
 - **Uncorrelated** (an "initplan") — executed **at most once**, on its **first use** (grammar.md
   §26, a decision), at every position except those listed under "Where an uncorrelated subquery is
@@ -2112,9 +2131,8 @@ folding/membership/cardinality machinery is **unmetered**, like the `LIMIT` slic
   the enclosing-row values its plan references. Each execution adds that execution's full
   operand cost (which can vary per outer row, since the correlated values filter the inner scan
   differently), and the subquery node itself — being a real interior operator now, not a folded
-  leaf — charges **one `operator_eval`** each time it evaluates. A correlated `IN` additionally
-  charges one `operator_eval` per inner result value its membership test compares (the §26 IN
-  model). So for a correlated subquery `s` reached by outer rows `R`:
+  leaf — charges **one `operator_eval`** each time it evaluates. For a correlated subquery
+  `s` reached by outer rows `R`, the total is
 
   > `cost(query with correlated s) = cost(query) + Σ_{r ∈ R} (operator_eval + cost(s | r))`
 
@@ -2373,9 +2391,8 @@ It is now built:
   - **Bounded overshoot, by design.** Because `guard()` is checked at the work-loop
     boundaries rather than inside every `charge`, accrued cost can pass the ceiling by at most
     the work of one unit between two guards — one row's filter/projection, one expression
-    subtree, or one folded row (the membership loop over an `IN`-subquery's result is bounded
-    by that result, which a guarded inner scan already capped). The overshoot is itself
-    deterministic and cross-core identical. Tightening `page_read`'s single up-front block
+    subtree, or one folded row (a membership probe guards each logical comparison).
+    The overshoot is itself deterministic and cross-core identical. Tightening `page_read`'s single up-front block
     charge, and a single global running counter across subquery nesting, are possible later
     refinements; neither changes the abort *decision* for a `(query, db, ceiling)`.
 - **Cost-ceiling error code — `54P01` `cost_limit_exceeded`.** Authored in

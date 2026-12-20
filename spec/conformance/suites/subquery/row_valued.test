@@ -110,9 +110,9 @@ NULL
 
 # The uncorrelated body runs once (page_read 1 + 4 storage_row_read + 4 row_produced = 9) and folds to
 # a constant list of 4 rows; the outer scans a (page_read 1 + 4 storage_row_read = 5). Each of the 4
-# outer rows charges the IN node (1) + the ROW constructor (1) + one comparison per list row (4) = 6,
-# i.e. 24. Plus 1 surviving row → row_produced 1. Total 9 + 5 + 24 + 1 = 39.
-# cost: 39
+# outer rows charges the IN node and ROW constructor. One hits on the first comparison,
+# the others compare all four rows. Total 9 + 5 + 8 + 13 + 1 surviving row = 36.
+# cost: 36
 query I nosort
 SELECT id FROM a WHERE (x, y) IN (SELECT x, y FROM b) ORDER BY id
 ----

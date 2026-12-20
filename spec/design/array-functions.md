@@ -739,7 +739,8 @@ bridge of §11 and the §26 subquery machinery** — the parser, after the quant
   **correlated** one is **re-executed per outer row**, its rows gathered into an array and run through
   the same `quantified_membership` fold. Bind parameters inside follow §26 (`42P18` only when a `$N`
   is typed solely by the enclosing query). Cost is §26's (subquery cost, once or per-row) plus §11.4's
-  per-element fold.
+  per-element fold. Count the prefix through the first true comparison for ANY or the first
+  false comparison for ALL, even when a reusable set answers the probe (cost.md §3).
 - **Row-valued.** A row constructor `x` (`ROW(a, b) op ANY (SELECT c, d …)`) takes an N-column body
   instead ([grammar.md §26 "Row-valued subqueries"](grammar.md)): each row folds as an anonymous
   composite, and the per-element comparison is the **row-constructor 3VL** (`eq3`/`lt3`/`gt3`), not

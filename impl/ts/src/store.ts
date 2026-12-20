@@ -13,7 +13,6 @@ import {
   arrayValue,
   bpcharTrim,
   bpcharValue,
-  boolNot,
   boolValue,
   compositeValue,
   dateValue,
@@ -1068,7 +1067,6 @@ export const I64_MIN = -9223372036854775808n;
 // correlated "subquery"/in eval.
 export function inMembership(lv: Value, list: Value[], negated: boolean, m: Meter): Value {
   if (list.length === 0) return { kind: "bool", value: negated };
-  let anyMatch = false;
   let anyNull = false;
   for (const v of list) {
     m.charge(COSTS.operatorEval);
@@ -1077,15 +1075,10 @@ export function inMembership(lv: Value, list: Value[], negated: boolean, m: Mete
     m.charge(COSTS.decimalWork * BigInt(decimalCmpWork(lv, v) - 1));
     m.guard();
     const t = eq3(lv, v);
-    if (t === "true") anyMatch = true;
-    else if (t === "unknown") anyNull = true;
+    if (t === "true") return { kind: "bool", value: !negated };
+    if (t === "unknown") anyNull = true;
   }
-  const inVal: Value = anyMatch
-    ? { kind: "bool", value: true }
-    : anyNull
-      ? nullValue()
-      : { kind: "bool", value: false };
-  return negated ? boolNot(inVal) : inVal;
+  return anyNull ? nullValue() : { kind: "bool", value: negated };
 }
 
 // dateMidnightMicros returns midnight (00:00:00) of a date as timestamp microseconds, preserving

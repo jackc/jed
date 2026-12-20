@@ -434,6 +434,10 @@ contract, because it decides what a statement reserves:
   reservations; a rejected one returns them all before the row path makes its own. An
   attempt also requires its `WHERE`, `HAVING`, and `ORDER BY` expressions to be on the
   allowlist; a statement that is not keeps the row path.
+- *Membership lookup storage.* An optional lookup index belongs to its folded result and
+  expires with it. Keep the original rows and reservation, including their order for point
+  bounds. Bound the extra storage and skip the index under a query memory limit, so no
+  cache decision can change admission, release, spill or retry behavior.
 - *Folded membership lists.* **Pin (artifact).** The allowlist excludes an uncorrelated
   `[NOT] IN (SELECT …)` whose list "is also a key's point source". That holds exactly
   when the subquery yields one column, the left operand is not a row, and the resolved

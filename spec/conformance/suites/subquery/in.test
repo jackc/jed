@@ -1,5 +1,5 @@
 # Uncorrelated `x [NOT] IN ( SELECT … )` (spec/design/grammar.md §26). The subquery's single
-# column is executed once and folded into the literal-IN OR-chain (§20), so the three-valued NULL
+# column is produced once. Each probe stops at the first true equality. The three-valued NULL
 # semantics are inherited verbatim: a NULL in the result with no positive match yields NULL, not
 # FALSE. An EMPTY result folds to FALSE (IN) / TRUE (NOT IN), independent of the LHS (even NULL). A
 # >1-column subquery is 42601 (see errors.test). Verified against the live PostgreSQL 18 oracle.
@@ -24,6 +24,8 @@ statement ok
 INSERT INTO vals VALUES (1, 10), (2, NULL)
 
 # a.k {10,20,30} that are also in b.k {20,30,40}: 20,30 -> ids 2,3.
+# As for = ANY, body 7 + outer scan 4 + 3 nodes + prefixes 3,1,2 + 2 outputs.
+# cost: 22
 query I nosort
 SELECT id FROM a WHERE k IN (SELECT k FROM b) ORDER BY id
 ----
@@ -31,6 +33,7 @@ SELECT id FROM a WHERE k IN (SELECT k FROM b) ORDER BY id
 3
 
 # NOT IN is the complement (no NULLs in b.k, so it is a clean negation): only id 1 (k=10).
+# cost: 21
 query I nosort
 SELECT id FROM a WHERE k NOT IN (SELECT k FROM b) ORDER BY id
 ----
@@ -107,3 +110,27 @@ query I nosort
 SELECT id FROM a WHERE k NOT IN (SELECT k FROM b) ORDER BY id
 ----
 1
+
+# Finish the ordered body (9) even on an immediate match. Charge one IN node,
+# the first matching position (1, not 3), and one output row.
+statement ok
+INSERT INTO vals VALUES (3, 10), (4, 30)
+
+# cost: 12
+query B nosort
+SELECT 10 IN (SELECT v FROM vals ORDER BY id)
+----
+true
+
+# UNKNOWN at position 2 cannot decide a miss or suppress a match at position 4.
+# cost: 15
+query B nosort
+SELECT 30 NOT IN (SELECT v FROM vals ORDER BY id)
+----
+false
+
+# cost: 15
+query B nosort
+SELECT 20 IN (SELECT v FROM vals ORDER BY id)
+----
+NULL

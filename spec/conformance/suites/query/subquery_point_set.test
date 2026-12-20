@@ -26,7 +26,7 @@ INSERT INTO pick VALUES (7, 7, 7.0), (1500, 1500, 1500.5), (42, 42, 42), (NULL, 
 # --- the subquery spellings --------------------------------------------------------------------------
 
 # IN (SELECT …) probes each value: 7, 42, 1500 (a duplicate and a NULL contribute nothing new).
-# cost: 137
+# cost: 128
 query II rowsort
 SELECT id, v FROM big WHERE id IN (SELECT k FROM pick)
 ----
@@ -50,7 +50,7 @@ SELECT id, v FROM big WHERE id = ANY(SELECT k FROM pick)
 70
 
 # A promoted i32 column against the i64 key converts each value.
-# cost: 137
+# cost: 128
 query II rowsort
 SELECT id, v FROM big WHERE id IN (SELECT ki FROM pick)
 ----
@@ -62,7 +62,7 @@ SELECT id, v FROM big WHERE id IN (SELECT ki FROM pick)
 70
 
 # Decimal values against the integer key: 1500.5 equals no key and is dropped.
-# cost: 97
+# cost: 90
 query II rowsort
 SELECT id, v FROM big WHERE id IN (SELECT kd FROM pick)
 ----
@@ -78,7 +78,7 @@ SELECT id, v FROM big WHERE id IN (SELECT k FROM pick WHERE k > 5000)
 ----
 
 # The subquery may be one disjunct of a same-key OR, and be clipped by a same-key range.
-# cost: 147
+# cost: 142
 query II rowsort
 SELECT id, v FROM big WHERE (id IN (SELECT k FROM pick) OR id = 2000) AND id > 10
 ----
@@ -92,7 +92,7 @@ SELECT id, v FROM big WHERE (id IN (SELECT k FROM pick) OR id = 2000) AND id > 1
 # A LIMIT stops after the first survivors in key order. The estimator expects a PK-ordered full
 # scan to meet them within a few rows, so that scan wins over the point set's descents; it reads up
 # to the second survivor, id 42.
-# cost: 95
+# cost: 89
 query II nosort
 SELECT id, v FROM big WHERE id IN (SELECT k FROM pick) ORDER BY id LIMIT 2
 ----
@@ -102,7 +102,7 @@ SELECT id, v FROM big WHERE id IN (SELECT k FROM pick) ORDER BY id LIMIT 2
 420
 
 # NOT IN does not bound: full scan.
-# cost: 14016
+# cost: 14010
 query I nosort
 SELECT count(*) FROM big WHERE id NOT IN (SELECT k FROM pick WHERE k IS NOT NULL)
 ----
@@ -120,7 +120,7 @@ SELECT id, v FROM big WHERE id IN (SELECT k FROM pick WHERE pick.k = big.id AND 
 
 # Inside a derived table body the subquery runs when the body's block is set up, before its scan
 # opens, so the body's set reads its values exactly as at top level (subquery/fold_bodies.test).
-# cost: 140
+# cost: 131
 query I rowsort
 SELECT d.v FROM (SELECT v FROM big WHERE id IN (SELECT k FROM pick)) AS d
 ----
@@ -155,7 +155,7 @@ statement ok
 INSERT INTO float_picks VALUES (7, 7), (0.1, 0.1), ('NaN', 'NaN'), ('-0', '-0'), (7, 7), (NULL, '1e300'), (NULL, NULL)
 
 # The f32 approximation of 0.1 widens exactly and misses the stored f64 approximation.
-# cost: 181
+# cost: 168
 query I rowsort
 SELECT v FROM wide WHERE id IN (SELECT lo FROM float_picks)
 ----
@@ -173,7 +173,7 @@ SELECT v FROM narrow WHERE id = ANY (SELECT hi FROM float_picks)
 70
 
 # A mutation uses the same exact conversion over the folded values.
-# cost: 144
+# cost: 131
 statement ok
 UPDATE narrow SET v = 99 WHERE id IN (SELECT hi FROM float_picks)
 
@@ -195,7 +195,7 @@ INSERT INTO ix SELECT g, g % 500, g FROM generate_series(1, 2000) AS g
 statement ok
 CREATE INDEX ix_x ON ix (x)
 
-# cost: 353
+# cost: 329
 query I rowsort
 SELECT id FROM ix WHERE x IN (SELECT k FROM pick)
 ----
@@ -220,7 +220,7 @@ statement ok
 ANALYZE tp
 
 # A tuple member: tenant 2 and each subquery value.
-# cost: 143
+# cost: 134
 query I rowsort
 SELECT w FROM tp WHERE tenant = 2 AND id IN (SELECT k FROM pick)
 ----
@@ -230,7 +230,7 @@ SELECT w FROM tp WHERE tenant = 2 AND id IN (SELECT k FROM pick)
 
 # --- mutations ---------------------------------------------------------------------------------------
 
-# cost: 137
+# cost: 128
 statement ok
 UPDATE big SET v = -v WHERE id IN (SELECT k FROM pick)
 

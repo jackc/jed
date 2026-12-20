@@ -254,7 +254,7 @@ NULL
 5
 
 # A membership subquery correlated to the group.
-# cost: 53
+# cost: 50
 query IB nosort
 SELECT x, x IN (SELECT b.x FROM b WHERE b.id > a.x) FROM a GROUP BY x ORDER BY 1
 ----

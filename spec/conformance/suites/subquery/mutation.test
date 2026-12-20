@@ -20,11 +20,9 @@ INSERT INTO b VALUES (1, 20), (2, 30), (3, 40)
 
 # --- DELETE with an uncorrelated IN subquery (folded once) -----------------------------------
 # Delete a's rows whose k is one of b's k values {20,30,40}: ids 2 (k=20) and 3 (k=30) go; id 1
-# (k=10) stays. Cost (cost.md §3): the uncorrelated `SELECT k FROM b` is folded ONCE — scan b (3)
-# + 3 row_produced = 6. Then scan a (3); per a row the folded `k IN (20,30,40)` charges 1
-# operator_eval for the node + 1 per element compared (3, no short-circuit — deterministic) = 4,
-# over 3 rows = 12. DELETE emits no rows. 6 + 3 + 12 = 21.
-# cost: 23
+# (k=10) stays. The inner scan and output cost 7, the outer scan costs 4. Charge 3 IN
+# nodes and prefixes of 3, 1 and 2 comparisons. DELETE emits no rows. Total 7 + 4 + 3 + 6 = 20.
+# cost: 20
 statement ok
 DELETE FROM a WHERE k IN (SELECT k FROM b)
 

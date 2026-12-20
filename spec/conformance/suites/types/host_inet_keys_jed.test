@@ -119,7 +119,7 @@ SELECT v FROM hk WHERE k = ANY (ARRAY['10.0.0.7'::inet, '10.0.0.8'::inet]) ORDER
 8
 
 # A uncorrelated IN subquery over the key's own type is the key's points too.
-# cost: 2884
+# cost: 2883
 query I nosort
 SELECT v FROM hk WHERE k IN (SELECT k FROM hk WHERE v IN (3, 650)) ORDER BY v
 ----

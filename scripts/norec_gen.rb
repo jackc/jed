@@ -7372,6 +7372,18 @@ def gen_leaf_relation(seed)
     ["IN (#{members})", "= ANY(#{members})", "= ANY(ARRAY(#{members}))"].each do |probe|
       q(out, "IB", "#{with} SELECT id,#{col} #{probe} FROM t WHERE id<32 ORDER BY id", answers)
     end
+    # Force repeated misses before probing values that occur in the set.
+    # A NULL in the body must survive a cached miss, but never mask a hit.
+    lhs = "CASE WHEN id<48 THEN #{slot == 1 ? "999999" : "'absent'"} ELSE #{col} END"
+    negative = rows.first(96).flat_map do |row|
+      v = row.first < 48 ? (slot == 1 ? 999999 : "absent") : row[slot]
+      miss = v.nil? ? nil : !values.include?(v)
+      miss = nil if miss && values.include?(nil)
+      [row.first.to_s, str.call(miss)]
+    end
+    ["NOT IN (#{members})", "<> ALL(#{members})", "<> ALL(ARRAY(#{members}))"].each do |probe|
+      q(out, "IB", "#{with} SELECT id,#{lhs} #{probe} FROM t WHERE id<96 ORDER BY id", negative)
+    end
     expected = [values.size.to_s, values.compact.size.to_s]
     q(out, "II", "#{with} SELECT count(*),count(#{col}) FROM (SELECT DISTINCT #{col} FROM c WHERE id>=253) d", expected)
     # The aggregate excludes NULL. Compare the direct column over both

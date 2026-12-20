@@ -4233,10 +4233,15 @@ For [scalar membership readers](go-typed-execution.md#scalar-membership-readers)
 slice separately from probing prepared results. Both readers see
 10,000 integer positions, every nineteenth one NULL. The first 32
 positions supply the probes. The benchmark checks the answer and the
-exact number of charged comparisons. The six `control_member_*`
-queries in `bench:go-controls` include the producer, one hit, one
-miss with NULL present, or the same pattern of 32 probes on repeated
-keys. The SQL and prepared timings measure different scopes.
+exact number of charged comparisons. The `control_member_*` queries
+in `bench:go-controls` include the producer. Compare IN and equality
+ANY on a single hit, a miss with NULL present and 32 mostly early hits.
+For [repeated probes](go-typed-execution.md#repeated-probes), the
+`miss` pair uses 128 outer rows against 101 distinct non-NULL keys
+plus NULL. The `late` pair looks up keys 9801 through 9928 in a result
+of 10,000 unique integers. These include the cost of building the set.
+The ANY baseline already stopped at a match, isolating the benefit
+of reuse from the new IN stopping rule.
 
 The [Go executor audit](../../bench/go-row-materialization/results/2026-12-18/report.md)
 includes paired timings, CPU and allocation profiles, a comparison-loop
