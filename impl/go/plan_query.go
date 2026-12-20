@@ -2255,6 +2255,11 @@ func (db *engine) execQueryPlan(plan *queryPlan, outer []storedRow, params []Val
 	if plan.with != nil {
 		return db.execWithPlan(plan.with, outer, params, ctes)
 	}
+	if plan.setop.hasSetWindow() {
+		if types := db.relationSchema(plan); types != nil {
+			return db.typedUnionResult(plan.setop, types, outer, params, ctes)
+		}
+	}
 	return db.execSetOpPlan(plan.setop, outer, params, ctes)
 }
 
@@ -2666,17 +2671,7 @@ func (db *engine) execSetOpPlan(plan *setOpPlan, outer []storedRow, params []Val
 		}
 	}
 
-	n := int64(len(rows))
-	start := int64(0)
-	if plan.offset != nil && *plan.offset < n {
-		start = *plan.offset
-	} else if plan.offset != nil {
-		start = n
-	}
-	end := n
-	if plan.limit != nil && *plan.limit < n-start {
-		end = start + *plan.limit
-	}
+	start, end := windowBounds(int64(len(rows)), plan.limit, plan.offset)
 	acct.release(measureRows(acct, rows[:start]) + measureRows(acct, rows[end:]))
 	rows = rows[start:end]
 	db.explainActual.recordParent(rootNode, cost)

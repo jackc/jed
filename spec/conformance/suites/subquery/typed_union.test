@@ -1,6 +1,6 @@
 # UNION ALL preserves multiplicity across independent reads. A combine
 # transfers both sets of rows before the outer query consumes them.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.union, query.derived_table, query.table_alias, query.cte, query.subquery_scalar, query.aggregates, query.group_by, query.order_by, query.order_by_keys, query.limit, query.offset, query.where_eq, query.comparison_order, query.is_null, expr.arithmetic, cast.explicit, types.i32, types.i64, types.text, types.boolean_storable, null.three_valued
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.union, query.setop_parenthesized, query.order_by_ordinal, query.derived_table, query.table_alias, query.cte, query.subquery_scalar, query.aggregates, query.group_by, query.order_by, query.order_by_keys, query.limit, query.offset, query.where_eq, query.comparison_order, query.is_null, expr.arithmetic, cast.explicit, types.i32, types.i64, types.text, types.boolean_storable, null.three_valued
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, k i32, tag text, flag boolean)
@@ -64,3 +64,56 @@ NULL
 
 statement error 22012
 SELECT sum(k) FROM (SELECT k FROM t UNION ALL SELECT 1/(id-3) FROM t) u
+
+# The window crosses the two arms. Output names come from the left.
+query II nosort
+SELECT id,k FROM t UNION ALL SELECT id+5,k FROM t
+ORDER BY 1 LIMIT 4 OFFSET 3
+----
+4
+7
+5
+0
+6
+-3
+7
+NULL
+
+# Only the right operand is sliced before combining with the first one.
+query II nosort
+SELECT id,k FROM t WHERE id=2
+UNION ALL (SELECT id,k FROM t UNION ALL SELECT id+5,k FROM t
+           ORDER BY id DESC LIMIT 3 OFFSET 2)
+ORDER BY id LIMIT 3 OFFSET 1
+----
+6
+-3
+7
+NULL
+8
+7
+
+# The materialized order includes nullable keys and repeated text.
+query III nosort
+WITH u AS MATERIALIZED
+  (SELECT id,k,tag FROM t UNION ALL SELECT id+5,k,tag FROM t
+   ORDER BY tag DESC NULLS LAST,id LIMIT 5 OFFSET 2)
+SELECT (SELECT count(*) FROM u),(SELECT sum(id) FROM u),(SELECT sum(k) FROM u)
+----
+5
+25
+21
+
+# An empty window still leaves the outer aggregate one result row.
+query II nosort
+SELECT count(*),sum(k) FROM
+  (SELECT k FROM t UNION ALL SELECT k FROM t ORDER BY k LIMIT 0 OFFSET 4) u
+----
+0
+NULL
+
+query I nosort
+SELECT count(*) FROM
+  (SELECT id FROM t UNION ALL SELECT id FROM t OFFSET 9223372036854775807) u
+----
+0

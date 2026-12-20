@@ -79,6 +79,7 @@ func TestTypedDecimalReaders(t *testing.T) {
 			{cte + ", d AS MATERIALIZED (SELECT w,n FROM c WHERE id>73) SELECT (SELECT sum(w) FROM d WHERE n IS NULL),(SELECT avg(n) FROM d WHERE w IS NOT NULL)", 3, 2, false},
 			{"SELECT sum(w),avg(n) FROM (SELECT id,w,n FROM t ORDER BY id DESC LIMIT 900 OFFSET 37) d WHERE id>65", 0, 0, true},
 			{"SELECT sum(w),avg(n) FROM (SELECT w,n FROM t UNION ALL SELECT w,n FROM t) d", 1, 0, false},
+			{"SELECT sum(w),avg(n) FROM (SELECT w,n FROM t UNION ALL SELECT w,n FROM t ORDER BY w DESC,n LIMIT 317 OFFSET 76) d", 1, 0, false},
 			{"SELECT sum(w) FROM (SELECT w FROM t UNION ALL SELECT n FROM t) d", 0, 0, false},
 			{cte + "SELECT min(w),max(n) FROM c", 0, 0, false},
 			// The comparison uses ordered evaluation. SUM reads the selected coefficients.

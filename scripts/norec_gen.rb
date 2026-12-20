@@ -7359,6 +7359,15 @@ def gen_leaf_relation(seed)
   expected = [rows.size + positive.size, products.size + positive.size, products.sum + positive.sum].map(&str)
   q(out, "III", "WITH d AS MATERIALIZED (#{body}) SELECT count(*),count(z),sum(z) FROM (SELECT z FROM d UNION ALL SELECT z FROM d WHERE z>0) u", expected)
   q(out, "III", "SELECT count(*)+count(*) FILTER (WHERE z>0),count(z)+count(*) FILTER (WHERE z>0),sum(z)+sum(CASE WHEN z>0 THEN z ELSE 0 END) FROM (#{body}) d", expected)
+  # Disjoint ordinal ranges make the ordered window a suffix of one arm
+  # and a prefix of the next. The reference selects their source ids.
+  tail = 1 + seed % 33
+  head = 40 - tail
+  split = rows.size - tail
+  window = (rows.last(tail) + rows.first(head)).filter_map { |_, k, _, v| k.remainder(47) * v if k && v }
+  expected = [40, window.size, window.empty? ? nil : window.sum].map(&str)
+  q(out, "III", "WITH d AS MATERIALIZED (SELECT id,(k%47)*v AS z FROM t) SELECT count(*),count(z),sum(z) FROM (SELECT id,z FROM d UNION ALL SELECT id+#{rows.size},z FROM d ORDER BY id LIMIT 40 OFFSET #{split}) u", expected)
+  q(out, "III", "SELECT count(*),count((k%47)*v),sum((k%47)*v) FROM t WHERE CASE WHEN id>=#{split} OR id<#{head} THEN TRUE ELSE FALSE END", expected)
   # A non-native predicate must preserve independent reader selections. The
   # bounded products cannot reach the signed minimum where abs traps.
   cutoff = 13 + seed % 97

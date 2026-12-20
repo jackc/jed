@@ -1557,9 +1557,9 @@ within all 162 pairs across the four series.
 For a derived table, CTE or expression subquery, check the entire
 UNION ALL tree before starting either operand. Each leaf must support
 owned batches. Allow identical resolved column types with compatible
-decimal slots and lossless integer widening. Keep other conversions
-and set-level sorting or windowing on the ordinary path.
-Other set operations and top-level row results use the ordinary combine.
+decimal slots and lossless integer widening. Keep other conversions,
+sorts requiring collation decorations and other set operations on
+the ordinary path.
 
 Append leaves in plan order. Each SELECT has its own meter and finishes
 before the next begins, even if the parent needs only a prefix. The
@@ -1628,3 +1628,79 @@ series to 2.8% slower in the longer series (slower in five of six
 pairs). COUNT(DISTINCT) took 0.3% longer and mixed ordering 0.1%
 less time in the longer runs. All 132 pairs matched checksums,
 row counts and fingerprints.
+
+### Set-level ORDER BY, LIMIT and OFFSET
+
+Finish both operands before applying the set node's own clauses,
+even for LIMIT 0. A nested node with these clauses needs a private
+input so its positions cannot include an earlier sibling's rows.
+Clamp OFFSET to the combined length, then LIMIT to the remaining
+length, before narrowing either count to a machine index.
+
+Use the same stable position order as a typed SELECT. The combined
+ordinal resolves ties, including ties across arms. Charge every key
+in combined row order on a meter seeded with both operand costs,
+including keys outside the returned window ([cost](cost.md) §3).
+Use a bounded heap for a prefix through the last requested position
+when it covers at most half the input. For larger prefixes, sort all
+positions to keep the packed radix path available. This uses less than
+twice the position storage of the heap. An empty result needs no
+positions, even with an offset beyond the end.
+
+Release dropped rows at the set node, after ordering and before the
+next sibling starts ([memory](memory.md) §5.3). Transfer surviving
+charges with their payloads. A typed consumer receives dense blocks
+in result order. A row consumer reads only the returned positions.
+
+The [corpus](../conformance/suites/subquery/typed_union.test) covers
+a window crossing arms, independent nested windows, a materialized
+text order and oversize offsets. The NoREC relation checks an ordered
+suffix of the first arm and prefix of the second against a CASE
+predicate on source ids. [Go tests](../../impl/go/typed_union_test.go)
+compare the ordinary executor's result order, cost ceilings on repeated
+text keys, first errors, peak query bytes and downstream spill boundary.
+
+### Set-level ordering measurements
+
+[Paired observations](../../bench/go-row-materialization/results/2026-12-20/union-window.tsv)
+compare `1253b0b60` with the new implementation on Linux amd64,
+Go 1.28rc1, cgo disabled, pinned to CPU 0. These are medians over
+six alternating pairs on [10,000-row fixtures](benchmarks.md#go-execution-controls).
+Each set operation combines 20,000 rows. All ten cases improved in
+every pair. Allocated bytes are per execution and exclude setup.
+
+| Query | Before µs | After µs | Speedup | Allocated B/op before → after |
+| --- | ---: | ---: | ---: | ---: |
+| LIMIT covering both CTE reads | 1,844 | 331 | 5.57× | 2,269,316 → 241,008 |
+| OFFSET 10,013 then COUNT | 1,945 | 175 | 11.13× | 5,141,964 → 231,704 |
+| 100 rows across the arm boundary | 1,019 | 321 | 3.18× | 1,789,289 → 235,696 |
+| Full integer order then SUM | 6,050 | 481 | 12.57× | 5,061,307 → 451,353 |
+| Ordered ten after three then SUM | 7,188 | 521 | 13.81× | 5,964,829 → 341,164 |
+| Ordered ten after 15,000 then SUM | 6,931 | 760 | 9.12× | 5,964,829 → 504,897 |
+| Ten ordered rows to cursor | 7,153 | 519 | 13.78× | 5,969,348 → 341,915 |
+| Complete ordered cursor | 7,639 | 1,911 | 4.00× | 6,094,230 → 2,393,028 |
+| Nullable text order into shared CTE | 5,345 | 1,288 | 4.15× | 6,398,360 → 1,183,568 |
+| Fixed decimal order then SUM | 5,266 | 486 | 10.85× | 5,265,216 → 558,798 |
+
+Separate instrumented runs found zero typed cell conversions for
+the full LIMIT, down from 20,000. Emitting ten two-column rows
+converted 20 cells. Emitting all 20,000 rows still converted all
+40,000 cells and allocation count rose from 50,070 to 50,389,
+even as allocated bytes fell. The benchmark binary's `.text`
+grew by 5,216 bytes.
+
+The `heap` series compares two versions of the typed implementation.
+For the same ten-row request at offsets 10,000, 15,000 and 19,000,
+sorting all positions took 756, 751 and 761 µs, versus 2,947, 2,600
+and 1,932 µs for a heap through the end of the window. Allocations
+increased by about 82, 41 and 8 kB respectively. These results
+support the halfway cutoff for the tested order. It bounds the
+space tradeoff without assuming a universal timing crossover.
+
+The `long` series measured 5.36× for the full LIMIT, 13.15× for
+the ordered ten before SUM and 3.91× for the full cursor. Unsliced
+shared CTE reads were 2.4% faster in the shorter runs and 3.6%
+slower in the longer runs (slower in five of six). Unsliced bare
+scans took 0.9% longer in the repeats. Allocation counts for both
+controls were unchanged. Checksums, row counts and fingerprints
+matched in all 174 pairs across the three series.

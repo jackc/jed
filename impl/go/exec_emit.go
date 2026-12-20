@@ -1679,16 +1679,20 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	return em, nil
 }
 
+func (plan *selectPlan) windowBounds(n int64) (int64, int64) {
+	return windowBounds(n, plan.limit, plan.offset)
+}
+
 // Clamp in the i64 domain before indexing. LIMIT and OFFSET are
 // nonnegative, but either may exceed the machine's index range.
-func (plan *selectPlan) windowBounds(n int64) (int64, int64) {
+func windowBounds(n int64, limit, offset *int64) (int64, int64) {
 	var start int64
-	if plan.offset != nil {
-		start = min(n, *plan.offset)
+	if offset != nil {
+		start = min(n, *offset)
 	}
 	end := n
-	if plan.limit != nil {
-		end = start + min(n-start, *plan.limit)
+	if limit != nil {
+		end = start + min(n-start, *limit)
 	}
 	return start, end
 }

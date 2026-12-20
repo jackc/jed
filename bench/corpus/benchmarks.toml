@@ -9234,7 +9234,7 @@ setup_sql = [
 
 [[bench]]
 name = "control_union_limit"
-description = "Keep the row combine with a set-level limit covering both arms"
+description = "Apply a set-level limit covering both complete arms"
 dataset = "scratch"
 kind = "query"
 sql = "WITH c AS MATERIALIZED (SELECT id,v+1 AS x FROM a) SELECT sum(x) FROM (SELECT x FROM c UNION ALL SELECT x FROM c LIMIT 20000) d"
@@ -9247,6 +9247,159 @@ setup_sql = [
   "DROP TABLE IF EXISTS a",
   "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
   "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_offset"
+description = "Skip a partial block of a combined relation before COUNT"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM (SELECT v FROM a UNION ALL SELECT v FROM a OFFSET 10013) u"
+warmup = 3
+iterations = 11
+seed = 6100
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_slice"
+description = "Take an unordered window across the two arms"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v+1 AS x FROM a) SELECT count(*) FROM (SELECT x FROM c UNION ALL SELECT x FROM c LIMIT 100 OFFSET 9950) d"
+warmup = 3
+iterations = 11
+seed = 6101
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_order"
+description = "Sum the complete combined input after set-level ordering"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(v) FROM (SELECT v FROM a UNION ALL SELECT v FROM a ORDER BY v) u"
+warmup = 3
+iterations = 11
+seed = 6102
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_top"
+description = "Take a small ordered window before a typed SUM"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(id) FROM (SELECT id,v FROM a UNION ALL SELECT id+10000,v FROM a ORDER BY v DESC,id LIMIT 10 OFFSET 3) u"
+warmup = 3
+iterations = 11
+seed = 6103
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_deep"
+description = "Skip three quarters of a combined order before SUM"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(id) FROM (SELECT id,v FROM a UNION ALL SELECT id+10000,v FROM a ORDER BY v DESC,id LIMIT 10 OFFSET 15000) u"
+warmup = 3
+iterations = 11
+seed = 6104
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_row_top"
+description = "Return ten ordered rows to a top-level cursor"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id,v FROM a UNION ALL SELECT id+10000,v FROM a ORDER BY v DESC,id LIMIT 10 OFFSET 3"
+warmup = 3
+iterations = 11
+seed = 6105
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_row_full"
+description = "Return the complete ordered set operation to a cursor"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id,v FROM a UNION ALL SELECT id+10000,v FROM a ORDER BY v DESC,id"
+warmup = 3
+iterations = 11
+seed = 6106
+expect_rows_per_iter = 20000
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_text_order"
+description = "Order nullable UTF-8 keys before exposing a CTE window"
+dataset = "scratch"
+kind = "query"
+sql = "WITH d AS MATERIALIZED (SELECT id,tag FROM a UNION ALL SELECT id+10000,tag FROM a ORDER BY tag DESC NULLS LAST,id LIMIT 300 OFFSET 120) SELECT sum(id),count(tag) FROM d"
+warmup = 3
+iterations = 11
+seed = 6107
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer, tag text)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500,CASE WHEN g%11=0 THEN NULL WHEN g%5=0 THEN '' WHEN g%3=0 THEN '東京' ELSE 'pending' END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_decimal_order"
+description = "Select fixed decimal coefficients from the combined order"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(d)::bigint FROM (SELECT d FROM totals UNION ALL SELECT d FROM totals ORDER BY d LIMIT 50 OFFSET 10) u"
+warmup = 3
+iterations = 11
+seed = 6108
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS totals",
+  "CREATE TABLE totals (id integer PRIMARY KEY, w bigint, d numeric(24,2))",
+  "INSERT INTO totals SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
 ]
 
 [[bench]]

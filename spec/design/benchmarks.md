@@ -4202,14 +4202,22 @@ The last reads a column with no missing values to exercise full batches.
 For [UNION ALL](go-typed-execution.md#union-all-as-a-typed-relation),
 `control_union_shared` combines two complete CTE reads before SUM.
 `control_union_pair` adds two scalar sums on the same bounded fixture.
-`control_union_limit` retains the ordinary set operation by applying
-a set-level LIMIT covering all rows. Compare the three checksums at
+`control_union_limit` applies a set-level LIMIT covering all rows. Compare the three checksums at
 equal iteration counts. `control_union_base` ends its first arm 16
 rows into a block, while `control_union_aligned` stops at 9,984 rows.
 `control_union_wide` widens one arm to bigint and gives the same
 result as the base case. The `nested`, `text` and `decimal` variants
 cover filtered three-arm grouping, shared nullable spans and fixed
 decimal coefficient sums.
+
+For [set-level ordering and slicing](go-typed-execution.md#set-level-order-by-limit-and-offset),
+the `control_union_` cases `offset` and `slice` skip a partial block
+and cross an arm boundary. Compare `order` with `base` to isolate
+sorting a complete input before SUM. The `top` and `deep` cases
+take ten positions after skipping three or 15,000. The `row_top` and
+`row_full` cases include the cost of emitting rows to a cursor.
+The `text_order` and `decimal_order` variants include key payload
+charges on all rows even though the consumers see small windows.
 
 For [ordered residual predicates](go-typed-execution.md#ordered-residual-predicates-on-typed-inputs),
 `control_residual_abs` and `control_residual_native` sum the same

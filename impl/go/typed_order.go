@@ -99,24 +99,42 @@ func (src *typedRelation) positionCompare(order []orderSlot) func(int, int) int 
 }
 
 func (r *typedReader) orderPositions(m *costMeter) ([]int, error) {
-	src, plan := r.source, r.plan
-	compare := src.positionCompare(plan.order)
 	keep := r.count
-	if plan.phys.topK != nil {
-		keep = int(min(*plan.phys.topK, int64(keep)))
+	if r.plan.phys.topK != nil {
+		keep = int(min(*r.plan.phys.topK, int64(keep)))
 	}
+	positions, err := r.source.orderPositions(r.plan.order, r.selected, r.count, keep, m)
+	if err == nil {
+		r.env.exec.laneTools().typed.ordered++
+	}
+	return positions, err
+}
+
+// An absent selection means the entire dense relation, as at a set
+// operation. The heap and full sort share the same stable comparator.
+func (src *typedRelation) orderPositions(order []orderSlot, selected [][4]uint64, count, keep int, m *costMeter) ([]int, error) {
+	compare := src.positionCompare(order)
 	// Only text and decimal keys can owe a payload charge. Skip the
 	// per-row walk entirely for fixed-size keys and omit trailing
 	// tie breakers without changing the charge order of earlier keys.
-	charged := plan.order[:0]
-	for j, key := range plan.order {
+	charged := order[:0]
+	for j, key := range order {
 		t := &src.types[key.idx]
 		if t.Scalar.IsText() || t.DecSlot != 0 {
-			charged = plan.order[:j+1]
+			charged = order[:j+1]
 		}
 	}
+	if keep == 0 && len(charged) == 0 {
+		return nil, nil
+	}
 	h := positionHeap{items: make([]int, 0, keep), compare: compare}
-	for k, sel := range r.selected {
+	for k := range src.blocks {
+		var sel [4]uint64
+		if selected == nil {
+			selectionWords(&sel, nil, src.blocks[k].rows, false)
+		} else {
+			sel = selected[k]
+		}
 		for j, w := range sel {
 			for live := bits.Reverse64(w); live != 0; live &= live - 1 {
 				pos := k*typedBatchRows + j*64 + bits.TrailingZeros64(live)
@@ -131,7 +149,7 @@ func (r *typedReader) orderPositions(m *costMeter) ([]int, error) {
 				}
 				if len(h.items) < keep {
 					h.items = append(h.items, pos)
-					if len(h.items) == keep && keep < r.count {
+					if len(h.items) == keep && keep < count {
 						heap.Init(&h)
 					}
 				} else if keep > 0 && compare(pos, h.items[0]) < 0 {
@@ -142,8 +160,7 @@ func (r *typedReader) orderPositions(m *costMeter) ([]int, error) {
 		}
 	}
 	positions := h.items
-	src.sortPositions(positions, plan.order, compare)
-	r.env.exec.laneTools().typed.ordered++
+	src.sortPositions(positions, order, compare)
 	return positions, nil
 }
 

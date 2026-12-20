@@ -1,11 +1,16 @@
 package jed
 
 // Check the whole tree before either arm can run. The ordinary combine
-// owns conversions, matching, and set-level ordering and windowing.
+// owns conversions, matching and collated sort decorations.
 func (db *engine) unionSchema(s *setOpPlan) []colType {
-	if s.op != setOpUnion || !s.all || len(s.order) != 0 || s.limit != nil || s.offset != nil ||
+	if s.op != setOpUnion || !s.all ||
 		s.lhsConvert != nil || s.rhsConvert != nil {
 		return nil
+	}
+	for _, key := range s.order {
+		if key.collation != nil {
+			return nil
+		}
 	}
 	left := db.relationSchema(&s.lhs)
 	if left == nil {
@@ -38,6 +43,22 @@ func (db *engine) appendQuery(q *queryPlan, dest *typedRelation, outer []storedR
 	if s == nil {
 		return db.appendSelect(q.sel, dest, outer, params, ctes)
 	}
+	if !s.hasSetWindow() {
+		return db.appendUnionArms(s, dest, outer, params, ctes)
+	}
+	w, cost, err := db.typedUnionWindow(s, dest.types, outer, params, ctes)
+	if err != nil {
+		return 0, err
+	}
+	w.appendTo(dest)
+	return cost, nil
+}
+
+func (s *setOpPlan) hasSetWindow() bool {
+	return len(s.order) != 0 || s.limit != nil || s.offset != nil
+}
+
+func (db *engine) appendUnionArms(s *setOpPlan, dest *typedRelation, outer []storedRow, params []Value, ctes cteCtx) (int64, error) {
 	left, err := db.appendQuery(&s.lhs, dest, outer, params, ctes)
 	if err != nil {
 		return 0, err
@@ -48,6 +69,96 @@ func (db *engine) appendQuery(q *queryPlan, dest *typedRelation, outer []storedR
 	}
 	db.laneTools().typed.unionAll++
 	return left + right, nil
+}
+
+// Each window owns just its subtree. A sibling may already have written
+// rows into the parent's destination. Keep positions local to this input.
+type unionWindow struct {
+	source       *typedRelation
+	start, count int
+	order        []int
+}
+
+func (w *unionWindow) position(i int) int {
+	if w.order != nil {
+		return w.order[w.start+i]
+	}
+	return w.start + i
+}
+
+func (db *engine) typedUnionWindow(s *setOpPlan, types []colType, outer []storedRow, params []Value, ctes cteCtx) (unionWindow, int64, error) {
+	src := &typedRelation{types: types}
+	cost, err := db.appendUnionArms(s, src, outer, params, ctes)
+	if err != nil {
+		return unionWindow{}, 0, err
+	}
+	start, end := windowBounds(int64(src.n), s.limit, s.offset)
+	w := unionWindow{source: src, start: int(start), count: int(end - start)}
+	if len(s.order) > 0 {
+		// The ordinary set operation charges every key after both arms,
+		// including when the requested window is empty.
+		m := db.session.newMeter()
+		m.Accrued = cost
+		keep := int(end)
+		if w.count == 0 {
+			keep = 0
+		} else if keep > src.n/2 {
+			// For a large prefix, preserving source order lets the packed
+			// sorter use radix passes. Bound the extra positions by the
+			// size of the prefix we would otherwise heapify.
+			keep = src.n
+		}
+		w.order, err = src.orderPositions(s.order, nil, src.n, keep, m)
+		if err != nil {
+			return unionWindow{}, 0, err
+		}
+		cost = m.Accrued
+		db.laneTools().typed.ordered++
+	}
+	// The set operation transfers the surviving rows' reservations.
+	// Release the rest before a subsequent arm or reader can run.
+	if acct := db.session.queryAccount(); acct.active() && w.count != src.n {
+		dropped := src.measure(nil, nil)
+		for i := range w.count {
+			dropped -= src.sizeAt(w.position(i), nil)
+		}
+		acct.release(dropped)
+	}
+	return w, cost, nil
+}
+
+func (w *unionWindow) appendTo(dest *typedRelation) {
+	src := w.source
+	if w.order == nil && w.count == src.n {
+		if dest.n == 0 {
+			*dest = *src
+		} else {
+			dest.appendDense(src, nil)
+		}
+		return
+	}
+	for i := range w.count {
+		pos := w.position(i)
+		b := &src.blocks[pos/typedBatchRows]
+		cols, at := dest.appendSlot()
+		for j := range cols {
+			cols[j].copySlot(at, &b.columns[j], pos%typedBatchRows)
+		}
+	}
+}
+
+// At a row result boundary expand only the requested positions.
+func (db *engine) typedUnionResult(s *setOpPlan, types []colType, outer []storedRow, params []Value, ctes cteCtx) (selectResult, error) {
+	w, cost, err := db.typedUnionWindow(s, types, outer, params, ctes)
+	if err != nil {
+		return selectResult{}, err
+	}
+	rows := make([][]Value, w.count)
+	buf := relationBuffer{native: w.source}
+	for i := range rows {
+		rows[i] = buf.row(w.position(i))
+	}
+	return selectResult{columnNames: s.columnNames, columnTypes: s.columnTypes, rows: rows, cost: cost}, nil
 }
 
 // A scan can rewind provisional output and uses its own width and offsets.

@@ -539,6 +539,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     filter resident blocks with a reusable scratch row.
     [UNION ALL](spec/design/go-typed-execution.md#union-all-as-a-typed-relation)
     combines compatible arms in typed blocks and reuses unfiltered spools.
+    [Set-level ordering and slicing](spec/design/go-typed-execution.md#set-level-order-by-limit-and-offset)
+    keep positions typed until the result reaches a row consumer.
     See the [post-radix review](bench/go-row-materialization/results/2026-12-20/report.md)
     for the original measurements.
 
