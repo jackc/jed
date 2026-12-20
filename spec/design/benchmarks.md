@@ -4260,6 +4260,10 @@ The [radix controls](go-typed-execution.md#radix-sorting-packed-keys)
 extend this set to 512, 1,024 and 60,000 rows. Include reverse order,
 a single distant outlier, and a top-K heap retaining 4,000 positions
 to exercise the cases where byte passes can lose their advantage.
+The [wide rank cases](go-typed-execution.md#bounded-scratch-for-wide-radix-keys)
+(`control_key_wide_*`) cover the small-sort cutoff and both sides of
+the fixed scratch capacity. Include repeated ranks, reverse order,
+skew, a 60,000-row sort and multiple partitions larger than scratch.
 
 The [Go executor audit](../../bench/go-row-materialization/results/2026-12-18/report.md)
 includes paired timings, CPU and allocation profiles, a comparison-loop

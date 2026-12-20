@@ -529,6 +529,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     share the position vector across typed ORDER BY and ROW_NUMBER sorts.
     [Radix sorting](spec/design/go-typed-execution.md#radix-sorting-packed-keys)
     reuses spare bits for stable byte passes on narrow ranks.
+    [Wide ranks](spec/design/go-typed-execution.md#bounded-scratch-for-wide-radix-keys)
+    share a bounded scratch buffer across buckets of a larger sort.
 
 ---
 

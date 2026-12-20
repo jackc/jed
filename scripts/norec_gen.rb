@@ -7329,7 +7329,7 @@ end
 # Compare a direct fold with the same expression passed through differently
 # owned buffers. Each reference of the shared result sees a different subset.
 def gen_leaf_relation(seed)
-  extra = %w[query.derived_table query.table_alias query.cte query.subquery_scalar query.subquery_in
+  extra = %w[dml.insert_select query.derived_table query.table_alias query.cte query.subquery_scalar query.subquery_in
              query.subquery_quantified query.subquery_array func.array_quantified types.array expr.comparison_value
              query.aggregates query.aggregate_filter expr.case null.three_valued cast.explicit types.i64
              query.group_by query.order_by query.order_by_keys query.order_by_expr query.distinct query.aggregate_distinct query.limit query.offset types.boolean_storable]
@@ -7449,6 +7449,14 @@ def gen_leaf_relation(seed)
   q(out, "II", "SELECT min(z),max(z) FROM (SELECT z*2 AS z FROM (#{body}) d WHERE z>0) f",
     positive.minmax.map { |v| (2 * v).to_s })
   q(out, "I", "SELECT count(*) FROM t WHERE id IN (#{body})", [products.uniq.count { |v| v.between?(0, rows.length - 1) }.to_s])
+  # Repeat every nullable rank and both outliers. Check the secondary
+  # order of copies against the expression sorter across a wider range.
+  stmt(out, "INSERT INTO t SELECT id+#{rows.length},k,s,v FROM t")
+  copies = rows.flat_map { |id, k,| [[id, k], [id + rows.length, k]] }
+  tail = copies.sort_by { |id, k| [k.nil? ? 0 : 1, k.to_i, -id] }.last(40).map { |row| row.first.to_s }
+  ["k", "k+0"].each do |key|
+    q(out, "I", "WITH d AS MATERIALIZED (SELECT id,k FROM t) SELECT id FROM d ORDER BY #{key} NULLS FIRST,id DESC OFFSET #{copies.length - 40}", tail)
+  end
   out.join("\n") + "\n"
 end
 

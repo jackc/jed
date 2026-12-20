@@ -1222,9 +1222,10 @@ precision of the packed key. The comparison sorter and radix sorter
 share packing, tie refinement and [sort accounting](memory.md#64-sort-state).
 
 Use radix for at least 1,024 positions when the rank takes at most 16 bits
-and the rank and source ordinal together fit in 32 bits. Otherwise keep
-the integer comparison sort. For example, 60,000 rows with a 16-bit
-rank fit. A larger source can still qualify with a shorter rank. Each
+and the rank and source ordinal together fit in 32 bits. For example,
+60,000 rows with a 16-bit rank fit. A larger source can still qualify
+with a shorter rank. Wider keys can use
+[bounded scratch](#bounded-scratch-for-wide-radix-keys). Each
 window partition uses its own row count and the full source ordinal
 width. Already ordered input returns before packing, and a descending
 packed vector needs only a reversal.
@@ -1276,9 +1277,82 @@ passes. The previous build spent 120 of 400 ms in integer partitioning.
 
 The second vector adds eight bytes per position before allocator rounding.
 It cost one allocation of about 80 KiB at 10,000 rows and 472 KiB at
-60,000. Its gains on wide ranks are worth revisiting if a bounded buffer
-can be reused. Keep the packed comparison sort there for now to avoid
-a second allocation proportional to the row count. Forcing wide ranks
-into 15 bits to make space is sensitive to skew. In one exploratory run
+60,000. These gains motivated the bounded scratch experiment below.
+Forcing wide ranks into 15 bits to make space is sensitive to skew. In one exploratory run
 the outlier collapsed most keys into a single prefix, raising the time
 from 555 to 1,511 µs as the full comparator sorted that run again.
+
+### Bounded scratch for wide radix keys
+
+Wide packed keys in source order can use stable radix passes from
+2,048 positions onward. Keep the full packed rank. Preserve the narrow
+radix path, the comparison sort for small or unordered position vectors,
+the reverse shortcut, tie refinement and
+[logical reservations](memory.md#64-sort-state).
+
+Each active wide sort takes exclusive ownership of a buffer of 16,384
+machine integers (128 KiB on the eligible 64-bit builds). An atomic
+exchange takes the idle buffer or the sort allocates one if none is
+available. The process caches at most one idle buffer across sessions.
+A returning sort clears the used portion, which can contain text prefix
+bytes. Under contention a returning buffer can replace an idle one.
+Concurrent sorts never share mutable storage. This bounds scratch per
+active sort and idle retention. Total heap usage still depends on
+concurrency and garbage collection.
+
+- When the vector fits, stable byte passes alternate between it and
+  scratch, starting at the low bit of the rank. Each uses a 256-entry
+  histogram (2 KiB). Skip constant bytes and copy back only after an
+  odd number of scatters.
+- For a larger vector, count the highest four remaining bits and move
+  items in place to the next open slot of their bucket. Process buckets
+  sequentially with the same scratch. The split can reorder ties, so
+  include the ordinal bits in every subsequent sort. Use integer
+  comparison below 1,024 items per bucket. A larger bucket that still
+  exceeds capacity splits again. Each split consumes four bits from
+  at most 63, and more than 16,384 distinct positions require at least
+  15 bits. This bounds even a highly skewed input to 13 split levels.
+
+#### Measurements
+
+[Six trials](../../bench/go-row-materialization/results/2026-12-19/wide-radix.tsv)
+covered all six execution orders of the baseline (`e37527109`), bounded
+scratch and the previous experimental full vector on Go 1.28rc1, Linux
+amd64, CPU 0 with cgo disabled. Times are medians per complete SQL
+execution after warmup, in µs. All queries below returned ten rows.
+The full vector allocated one integer per position for each sort.
+
+| Query | Rows | Baseline | Bounded | Full vector | Baseline / bounded |
+|---|---:|---:|---:|---:|---:|
+| Wide bigint | 2,048 | 94 | 78 | 85 | 1.20× |
+| Wide bigint | 10,000 | 570 | 335 | 349 | 1.70× |
+| Double precision | 10,000 | 579 | 406 | 416 | 1.42× |
+| Shared text prefixes | 10,000 | 1,168 | 865 | 882 | 1.35× |
+| Seven repeated wide ranks | 10,000 | 595 | 378 | 407 | 1.57× |
+| Wide bigint | 16,384 | 918 | 562 | 583 | 1.64× |
+| Wide bigint | 16,385 | 928 | 588 | 588 | 1.58× |
+| Wide bigint | 60,000 | 3,694 | 2,171 | 1,907 | 1.70× |
+| Single distant outlier | 60,000 | 3,683 | 2,634 | 2,079 | 1.40× |
+| ROW_NUMBER, three partitions | 60,000 | 6,144 | 4,868 | 4,580 | 1.26× |
+
+Every case in the table improved over baseline in all six trials.
+All 360 comparisons across 30 queries matched row counts and checksums.
+The largest median slowdowns were 1.4% for the narrow integer pair and
+1.1% for the heap retaining 4,000 positions. Executable code grew by
+2,336 bytes. A preliminary in-place high-byte partition with comparison
+sorting of small buckets saved only 6% on shared text prefixes and 27%
+on wide bigints at 10,000 rows.
+
+The warm SQL runs kept rounded median allocation counts unchanged.
+The full vector cost about 80 KiB per sort at 10,000 rows and 472 KiB
+at 60,000. At 60,000 rows the bounded sorter spent an extra 264 µs
+on wide bigints relative to that vector. The three-partition case
+reused one buffer across partitions, saving three allocations.
+
+`BenchmarkWideRadixScratch` isolates copying and sorting prepacked
+integers. Three runs per size measured one 128 KiB allocation on an
+empty cache and zero allocations on reuse at 2,048, 10,000, 16,384,
+16,385 and 60,000 positions. At 2,048 positions cold scratch costs
+eight times the space of the full vector. The median time there was
+33 µs cold and 18 µs warm. Reuse matters most for small sorts near
+the cutoff. Cold costs can recur when several sessions sort at once.

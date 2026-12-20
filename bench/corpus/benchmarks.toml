@@ -9466,6 +9466,159 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "control_key_wide_large"
+description = "Shuffled wide bigint, 60,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v DESC NULLS LAST,id OFFSET 59990"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v bigint)",
+  "INSERT INTO t SELECT g,((g*7919)%60013-30006)*280000000000000::bigint FROM generate_series(1,60000) g"
+]
+
+[[bench]]
+name = "control_key_wide_small"
+description = "Shuffled wide bigint, 1,024 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v DESC NULLS LAST,id OFFSET 1014"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v bigint)",
+  "INSERT INTO t SELECT g,((g*139)%1031-515)*14000000000000000::bigint FROM generate_series(1,1024) g"
+]
+
+[[bench]]
+name = "control_key_wide_reverse"
+description = "Reverse-ordered wide bigint, 10,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v DESC NULLS LAST,id OFFSET 9990"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v bigint)",
+  "INSERT INTO t SELECT g,g*100000000::bigint FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_key_wide_repeat"
+description = "Seven repeated wide integer keys with ordinal tie breaker"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v DESC NULLS LAST,id OFFSET 9990"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v bigint)",
+  "INSERT INTO t SELECT g,(g%7)*100000000::bigint FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_key_wide_skew"
+description = "Shuffled integers with one outlier, 60,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v DESC NULLS LAST,id OFFSET 59990"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v bigint)",
+  "INSERT INTO t SELECT g,CASE WHEN g=1 THEN 2000000000 ELSE (g*7919)%60013 END FROM generate_series(1,60000) g"
+]
+
+[[bench]]
+name = "control_key_wide_edge"
+description = "Shuffled wide bigint, 16,385 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v DESC NULLS LAST,id OFFSET 16375"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v bigint)",
+  "INSERT INTO t SELECT g,((g*7919)%16411-8205)*1000000000000000::bigint FROM generate_series(1,16385) g"
+]
+
+[[bench]]
+name = "control_key_wide_fit"
+description = "Shuffled wide bigint, 16,384 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v DESC NULLS LAST,id OFFSET 16374"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v bigint)",
+  "INSERT INTO t SELECT g,((g*7919)%16411-8205)*1000000000000000::bigint FROM generate_series(1,16384) g"
+]
+
+[[bench]]
+name = "control_key_wide_cutoff"
+description = "Shuffled wide bigint, 2,048 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v DESC NULLS LAST,id OFFSET 2038"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v bigint)",
+  "INSERT INTO t SELECT g,((g*7919)%2053-1026)*8000000000000000::bigint FROM generate_series(1,2048) g"
+]
+
+[[bench]]
+name = "control_key_wide_window"
+description = "Three partitions of 20,000 wide bigint keys with a different final order"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v,id%3 AS p FROM t) SELECT id,row_number() OVER (PARTITION BY p ORDER BY v,id) FROM c ORDER BY id LIMIT 10"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v bigint)",
+  "INSERT INTO t SELECT g,((g*7919)%60013-30006)*280000000000000::bigint FROM generate_series(1,60000) g"
+]
+
+[[bench]]
 name = "control_win_top"
 description = "Final order without a window on 10,000 rows"
 dataset = "scratch"

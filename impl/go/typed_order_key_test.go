@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"fmt"
 	"math"
 	"math/bits"
 	"slices"
@@ -121,6 +122,96 @@ func TestLeafTypedOrderKeyHeap(t *testing.T) {
 		got, err := r.orderPositions(m)
 		if err != nil || !slices.Equal(got, want[:keep]) || m.Accrued != costs.SortKey*size {
 			t.Fatalf("keep %d: err %v, got %d positions, charge %d, want %d", keep, err, len(got), m.Accrued, costs.SortKey*size)
+		}
+	}
+}
+
+// Exercise buffer reuse, buckets larger than scratch even after several
+// splits, holes in source positions and ties crossing the split boundary.
+func TestLeafTypedWideRadix(t *testing.T) {
+	if bits.UintSize != 64 {
+		t.Skip("packed sort requires 64-bit positions")
+	}
+	const capacity = len(wideRadixScratch{})
+	for _, n := range []int{2048, capacity - 1, capacity, capacity + 1, 4*capacity + 3} {
+		width := bits.Len(uint(3 * n))
+		for _, spread := range []int{7, 257, 100003} {
+			input := make([]int, n)
+			for i := range input {
+				rank := (i * 7919) % spread
+				input[i] = rank<<(width+16) | i*3
+			}
+			// Force a distant outlier, leaving constant middle bytes.
+			input[1] |= 1 << (bits.UintSize - 2)
+			want, got := slices.Clone(input), slices.Clone(input)
+			slices.Sort(want)
+			allocs := testing.AllocsPerRun(3, func() {
+				copy(got, input)
+				wideRadixPositions(got, width, bits.UintSize-1)
+			})
+			if allocs != 0 || !slices.Equal(got, want) {
+				t.Fatalf("length %d spread %d: %.1f warm allocations, matches integer sort %t", n, spread, allocs, slices.Equal(got, want))
+			}
+		}
+	}
+	// Take exclusive ownership before inspecting the cached buffer.
+	b := idleRadixScratch.Swap(nil)
+	if b == nil || *b != (wideRadixScratch{}) {
+		t.Fatal("scratch not returned and cleared")
+	}
+}
+
+func TestLeafTypedWideRadixConcurrent(t *testing.T) {
+	if bits.UintSize != 64 {
+		t.Skip("packed sort requires 64-bit positions")
+	}
+	for seed := range 4 {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			for j := range 6 {
+				items := make([]int, 12000+seed*2000+j)
+				for i := range items {
+					items[i] = ((i*7919+seed)%10007)<<32 | i
+				}
+				want := slices.Clone(items)
+				slices.Sort(want)
+				wideRadixPositions(items, 15, 46)
+				if !slices.Equal(items, want) {
+					t.Fatalf("corrupt sort on iteration %d", j)
+				}
+			}
+		})
+	}
+}
+
+// Isolate scratch allocation from the input vector, CTE and result rows.
+func BenchmarkWideRadixScratch(b *testing.B) {
+	if bits.UintSize != 64 {
+		b.Skip("packed sort requires 64-bit positions")
+	}
+	for _, n := range []int{2048, 10000, 16384, 16385, 60000} {
+		width := bits.Len(uint(n - 1))
+		data := make([]int, n)
+		for i := range data {
+			// Spread ranks across 62 bits and preserve the source ordinal.
+			data[i] = int(uint64(i)*0x5ff541239db47b00>>2)&^((1<<width)-1) | i
+		}
+		for _, mode := range []string{"cold", "warm"} {
+			b.Run(fmt.Sprintf("%d/%s", n, mode), func(b *testing.B) {
+				items := slices.Clone(data)
+				wideRadixPositions(items, width, 62)
+				b.ReportAllocs()
+				for b.Loop() {
+					copy(items, data)
+					if mode == "cold" {
+						idleRadixScratch.Store(nil)
+					}
+					wideRadixPositions(items, width, 62)
+				}
+				if !slices.IsSorted(items) {
+					b.Fatal("out of order")
+				}
+			})
 		}
 	}
 }

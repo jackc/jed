@@ -69,3 +69,16 @@ WITH c AS MATERIALIZED (SELECT id,v FROM u) SELECT id,row_number() OVER (ORDER B
 2047
 1395
 2048
+
+# A large scale factor widens the rank while preserving all ties.
+query II nosort
+WITH c AS MATERIALIZED (SELECT id,k*100000000 AS r FROM u) SELECT id,row_number() OVER (ORDER BY r DESC NULLS FIRST,id DESC) FROM c ORDER BY r DESC NULLS FIRST,id DESC OFFSET 2044
+----
+404
+2045
+303
+2046
+202
+2047
+101
+2048

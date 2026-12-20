@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"sync/atomic"
 )
 
 // sortPositions borrows the high bits of each input position for the
@@ -59,8 +60,10 @@ func (src *typedRelation) sortPositions(positions []int, order []orderSlot, comp
 	}
 	// Stable rank passes preserve the ordinal only for source-ordered
 	// positions. A heap can return its survivors in arbitrary order.
-	radix := len(positions) >= 1024 && top <= math.MaxUint16 &&
-		width+bits.Len(uint(top)) <= 32 && slices.IsSorted(positions)
+	keyBits := width + bits.Len(uint(top))
+	narrow := top <= math.MaxUint16 && keyBits <= 32
+	radix := (len(positions) >= 2048 || narrow && len(positions) >= 1024) &&
+		slices.IsSorted(positions)
 	for j, pos := range positions {
 		c, i := src.slot(pos, key.idx)
 		if c.missing(i) {
@@ -74,10 +77,15 @@ func (src *typedRelation) sortPositions(positions []int, order []orderSlot, comp
 		}
 		positions[j] = (present+int(code>>shift))<<width | pos
 	}
-	if radix {
-		radixPositions(positions, width, top)
-	} else {
+	switch {
+	case !radix:
 		slices.Sort(positions)
+	case slices.IsSortedFunc(positions, func(a, b int) int { return b - a }):
+		slices.Reverse(positions)
+	case narrow:
+		radixPositions(positions, width, top)
+	default:
+		wideRadixPositions(positions, width, keyBits)
 	}
 	mask := (1 << width) - 1
 	if shift == 0 && class != layoutVarbytes {
@@ -131,11 +139,6 @@ func (c *batchColumn) orderPrefix(i int) uint64 {
 // Each packed item fits in 32 bits, so the high halves of the same
 // vector can hold the first pass while the low halves are still live.
 func radixPositions(positions []int, width, top int) {
-	// Preserve the linear reverse-order shortcut of slices.Sort.
-	if slices.IsSortedFunc(positions, func(a, b int) int { return b - a }) {
-		slices.Reverse(positions)
-		return
-	}
 	// The position width is at most 31 bits, so counts fit in uint32.
 	var low, high [256]uint32
 	for _, p := range positions {
@@ -170,4 +173,103 @@ func radixPositions(positions []int, width, top int) {
 	for i, v := range positions {
 		positions[i] = int(uint32(v))
 	}
+}
+
+// A sort borrows one 128 KiB buffer across all buckets. Keep at most
+// one idle buffer across sessions, even after a burst of parallel sorts.
+type wideRadixScratch [16384]int
+
+var idleRadixScratch atomic.Pointer[wideRadixScratch]
+
+func wideRadixPositions(positions []int, width, keyBits int) {
+	scratch := idleRadixScratch.Swap(nil)
+	if scratch == nil {
+		scratch = new(wideRadixScratch)
+	}
+	scratch.sort(positions, width, keyBits)
+	// Packed text prefixes may contain user data.
+	clear(scratch[:min(len(positions), len(scratch))])
+	idleRadixScratch.Store(scratch)
+}
+
+// Sort bits [low, high). Above high all items in this bucket agree.
+// Initially low skips the already ordered source ordinals.
+func (scratch *wideRadixScratch) sort(positions []int, low, high int) {
+	if len(positions) <= len(scratch) {
+		scratch.scatter(positions, low, high)
+		return
+	}
+	// Split on the next four high bits. Unique packed positions
+	// require at least 15 remaining bits for an oversized bucket.
+	shift := high - 4
+	ends := splitRadixPositions(positions, shift)
+	start := 0
+	for _, end := range ends {
+		// The in-place split can shuffle ties. Include the ordinal
+		// in every subsequent sort to recover the stable order.
+		if end-start >= 1024 {
+			scratch.sort(positions[start:end], 0, shift)
+		} else if end-start > 1 {
+			slices.Sort(positions[start:end])
+		}
+		start = end
+	}
+}
+
+// Stable byte passes alternate between the bucket and the shared buffer.
+// A constant digit needs no pass and leaves the current input in place.
+func (scratch *wideRadixScratch) scatter(positions []int, low, high int) {
+	from, to := positions, scratch[:len(positions)]
+	for shift := low; shift < high; shift += 8 {
+		var next [256]int
+		for _, p := range from {
+			next[byte(p>>shift)]++
+		}
+		if next[byte(from[0]>>shift)] == len(from) {
+			continue
+		}
+		offset := 0
+		for i, count := range next {
+			next[i] = offset
+			offset += count
+		}
+		for _, p := range from {
+			b := byte(p >> shift)
+			to[next[b]] = p
+			next[b]++
+		}
+		from, to = to, from
+	}
+	if &from[0] != &positions[0] {
+		copy(positions, from)
+	}
+}
+
+// Move each item directly to the next free slot of its bucket. Follow
+// displaced items until the cycle returns to the bucket being filled.
+func splitRadixPositions(positions []int, shift int) [16]int {
+	var ends, next [16]int
+	for _, p := range positions {
+		ends[(p>>shift)&15]++
+	}
+	total := 0
+	for i, n := range ends {
+		next[i] = total
+		total += n
+		ends[i] = total
+	}
+	for i, end := range ends {
+		for next[i] < end {
+			j := next[i]
+			p := positions[j]
+			for b := (p >> shift) & 15; b != i; b = (p >> shift) & 15 {
+				k := next[b]
+				p, positions[k] = positions[k], p
+				next[b]++
+			}
+			positions[j] = p
+			next[i]++
+		}
+	}
+	return ends
 }
