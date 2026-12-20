@@ -149,7 +149,7 @@ func typedLayout(t *colType) (layoutClass, bool) {
 type executionPaths struct {
 	packedProjectionRows, mixedProjectionRows, joinCTEInputs          uint64
 	ordered, grouped, joined, conditional, distinct, countDistinct    uint64
-	membership                                                        uint64
+	membership, rowNumber, reusedWindowOrder                          uint64
 	declinedShape, declinedLayout, declinedExpression, declinedBudget uint64
 	replayed, materializedRows, materializedBlocks, multiWindowProbes uint64
 }

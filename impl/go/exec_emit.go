@@ -731,6 +731,9 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 				return emitter{}, err
 			}
 			native.releaseRejected(meter)
+			if plan.hasWindow {
+				return native.rowNumber(meter)
+			}
 			if plan.distinct {
 				return native.distinct(meter, false)
 			}

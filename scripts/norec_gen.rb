@@ -706,7 +706,7 @@ WINDOW_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row
 WINDOW_SHARE_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                       query.order_by query.window query.window_ranking query.window_offset
                       query.window_aggregate query.window_named query.window_base_extend
-                      types.i32].freeze
+                      query.cte query.limit query.offset query.order_by_keys query.distinct types.i32].freeze
 GIN_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan dml.insert
              dml.insert_multi_row query.select query.order_by types.i32 types.array
              func.array_containment].freeze
@@ -6388,6 +6388,7 @@ def gen_window_share(seed)
       smaller = sorted.count { |r| r[2] < v }
       peers_through = sorted.select { |r| r[2] <= v }
       res[id] = {
+        rn: pos + 1,
         rk: smaller + 1,
         dr: sorted.map { |r| r[2] }.uniq.count { |x| x < v } + 1,
         s: peers_through.sum { |r| r[2] },
@@ -6400,6 +6401,22 @@ def gen_window_share(seed)
   rn_desc = ids.sort.reverse.each_with_index.to_h { |id, i| [id, i + 1] }
   cols = ->(*keys) { ids.flat_map { |id| [id.to_s] + keys.map { |k| k == :rnd ? rn_desc[id].to_s : res[id][k].to_s } } }
   w = "PARTITION BY g ORDER BY v"
+
+  # A matching final order may reuse positions, a different one must
+  # preserve the window result by input identity. DISTINCT also takes
+  # this result through the blocking spools on file-backed databases.
+  ordered = rows.sort_by { |id, _g, v| [v, id] }.map(&:first)
+  numbers = ordered.each_with_index.to_h { |id, i| [id, i + 1] }
+  cte = "WITH c AS MATERIALIZED (SELECT id,g,v FROM t)"
+  [[:same, ordered, "v,id"], [:other, ids, "id"]].each do |kind, order, keys|
+    expected = order.drop(2).first(5).flat_map { |id| [id.to_s, numbers[id].to_s] }
+    q(out, "II", "#{cte} SELECT id,row_number() OVER (ORDER BY v,id) FROM c ORDER BY #{keys} LIMIT 5 OFFSET 2", expected)
+    if kind == :other
+      q(out, "II", "SELECT DISTINCT id,row_number() OVER (ORDER BY v,id) FROM t ORDER BY id LIMIT 5 OFFSET 2", expected)
+    end
+  end
+  q(out, "II", "#{cte} SELECT id,row_number() OVER (PARTITION BY g ORDER BY v,id) FROM c ORDER BY id",
+    ids.flat_map { |id| [id.to_s, res[id][:rn].to_s] })
 
   out << "# five functions over ONE named window — one shared partition/sort group"
   q(out, "IIIIII", "SELECT id, rank() OVER w, dense_rank() OVER w, sum(v) OVER w, count(*) OVER w, lag(v) OVER w FROM t WINDOW w AS (#{w}) ORDER BY id",

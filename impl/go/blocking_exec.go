@@ -604,12 +604,20 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 // sorts through the external sorter (each row carrying one key per ORDER BY slot) and spools the
 // sorted rows; the sorter's final run is discarded once the spool is filled.
 func (db *engine) blockingOrder(p *selectPlan, rows *rowSpool, env *evalEnv, m *costMeter, own *blockingOwner) (*rowSpool, error) {
+	// Each pass consumes one row before writing one. Reuse resident
+	// headers behind the read position. A spilled input has no headers
+	// to borrow. Each new owner still admits and spills its own rows.
 	decorated := own.spool()
+	decorated.rows = rows.rows[:0]
 	err := rows.each(func(row storedRow) error {
 		if err := m.PollStep(); err != nil {
 			return err
 		}
-		row = append(storedRow(nil), row...)
+		if len(p.orderExprs) > 0 {
+			dst := make(storedRow, len(row), len(row)+len(p.orderExprs))
+			copy(dst, row)
+			row = dst
+		}
 		for _, e := range p.orderExprs {
 			v, err := e.eval(row, env, m)
 			if err != nil {
@@ -630,12 +638,8 @@ func (db *engine) blockingOrder(p *selectPlan, rows *rowSpool, env *evalEnv, m *
 		}
 	}()
 	err = decorated.each(func(row storedRow) error {
-		row = append(storedRow(nil), row...)
-		base := len(row)
-		keys := make([]orderSlot, len(p.order))
-		for i, k := range p.order {
-			keys[i] = orderSlot{idx: base + i, descending: k.descending, nullsFirst: k.nullsFirst}
-		}
+		dst := make(storedRow, len(row), len(row)+len(p.order))
+		copy(dst, row)
 		for _, k := range p.order {
 			key := row[k.idx]
 			if err := chargeSortKey(m, key, k.collation); err != nil {
@@ -648,12 +652,17 @@ func (db *engine) blockingOrder(p *selectPlan, rows *rowSpool, env *evalEnv, m *
 				}
 				key = ByteaValue(b)
 			}
-			row = append(row, key)
+			dst = append(dst, key)
 		}
 		if s == nil {
+			keys := make([]orderSlot, len(p.order))
+			for i, k := range p.order {
+				keys[i] = orderSlot{idx: len(row) + i, descending: k.descending, nullsFirst: k.nullsFirst}
+			}
 			s = db.newSorterFor(keys)
+			s.buf = decorated.rows[:0]
 		}
-		return s.push(row)
+		return s.push(dst)
 	})
 	if err != nil {
 		return nil, err
@@ -691,6 +700,7 @@ func sortedSpool(s *sorter, own *blockingOwner) (*rowSpool, error) {
 	}
 	defer sorted.close()
 	out := own.spool()
+	out.rows = sorted.mem[:0]
 	for {
 		row, ok, err := sorted.next()
 		if err != nil {
@@ -715,7 +725,9 @@ func (db *engine) blockingWindow(p *selectPlan, rows *rowSpool, env *evalEnv, m 
 	if !p.isAgg {
 		mask = p.memoryMask(m)
 	}
-	var rs []storedRow
+	// The window is the only remaining reader. Reuse the resident
+	// headers for the window buffer, then for the extended output.
+	rs := rows.rows[:0]
 	if err := rows.each(func(r storedRow) error {
 		if err := m.admitRowMasked(r, mask); err != nil {
 			return err
@@ -730,6 +742,7 @@ func (db *engine) blockingWindow(p *selectPlan, rows *rowSpool, env *evalEnv, m 
 	}
 	releaseRowsMasked(m, rs, mask)
 	out := own.spool()
+	out.rows = rows.rows[:0]
 	for _, r := range rs {
 		if err := out.push(r); err != nil {
 			return nil, err

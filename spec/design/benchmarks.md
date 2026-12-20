@@ -4243,6 +4243,13 @@ of 10,000 unique integers. These include the cost of building the set.
 The ANY baseline already stopped at a match, isolating the benefit
 of reuse from the new IN stopping rule.
 
+The [window controls](go-typed-execution.md#window-ordering-and-intermediate-spools)
+compare the same nullable 10,000-row input with and without ROW_NUMBER,
+matching and different final orders, partitioning, and an already ordered
+CTE against a primary-key prefix. The DISTINCT case exercises the blocking
+spools on disk. All return ten rows. Keep the shared named window and
+partition pushdown pair as controls for other window plans.
+
 The [Go executor audit](../../bench/go-row-materialization/results/2026-12-18/report.md)
 includes paired timings, CPU and allocation profiles, a comparison-loop
 experiment and counts of representation changes. Reproduce the pinned

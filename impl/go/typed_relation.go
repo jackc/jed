@@ -344,11 +344,27 @@ func (r *typedExpressions) loadBlock(b *typedBlock) {
 	}
 }
 
+// Logical payload of the selected positions, excluding the fixed value slots.
+func (r *typedReader) columnPayload(j int) int64 {
+	t := &r.source.types[j]
+	if !t.Scalar.IsText() && t.DecSlot == 0 {
+		return 0
+	}
+	var n int64
+	for i := range r.source.n {
+		if r.selectedAt(i) {
+			col, at := r.source.slot(i, j)
+			n += col.payloadBytes(at)
+		}
+	}
+	return n
+}
+
 // Pushed predicates in the body already ran. A sort operates on a
 // private vector of source ordinals after the complete filter pass.
 func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedReader, error) {
 	if db.explainActual != nil || db.laneTools().relationsOff || !m.canBatchCosts() ||
-		len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow || p.distinctOn != 0 ||
+		len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow && !directRowNumber(p, m) || p.distinctOn != 0 ||
 		p.whereContradiction() || !typedConsumerShape(p, m) ||
 		p.distinct && (m.queryMemoryActive() || !directDistinct(p)) ||
 		m.queryMemoryActive() && directCountDistinct(p) {
@@ -453,6 +469,9 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 		db.laneTools().typed.conditional++
 	}
 	r.source = buf.native
+	if p.hasWindow && len(p.rels) == 1 {
+		r.source = r.source.withRowNumbers()
+	}
 	r.count = r.source.n
 	if pushed != nil {
 		if err := r.filterBlocks(m, pushed, false); err != nil {
@@ -483,8 +502,18 @@ func bindTypedReader(p *selectPlan, env *evalEnv, types []colType) *typedReader 
 		if !r.bindAggregates(types) {
 			return nil
 		}
-	} else if !r.bindOutputs(types) {
-		return nil
+	} else {
+		if p.hasWindow {
+			for _, j := range p.windowSpecs[0].partition {
+				if types[j].DecSlot != 0 {
+					return nil
+				}
+			}
+			types = rowNumberTypes(types)
+		}
+		if !r.bindOutputs(types) {
+			return nil
+		}
 	}
 	return r
 }

@@ -548,32 +548,9 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 		for _, si := range group {
 			specGroup[si] = gi
 		}
-		// Partition the row indices by the partition-key values. The map is an index only (never
-		// iterated); output comes from the insertion-ordered `partitions` (no map-order leak). The
-		// key is the value-canonical distinctRowKey (collapses 1.5/1.50, groups NULL with NULL).
-		index := newKeyMap[int]()
-		var partitions [][]int
-		for i := range rows {
-			key := make([]Value, len(rep.partition))
-			for j, p := range rep.partition {
-				key[j] = rows[i][p]
-			}
-			if err := chargeHashKeys(meter, key); err != nil {
-				return err
-			}
-			k := makeRowKey(key)
-			pi, ok := index.get(k)
-			if !ok {
-				if partCharge.active() {
-					if err := partCharge.reserve(meter, memEntryBytes(key)); err != nil {
-						return err
-					}
-				}
-				pi = len(partitions)
-				index.set(k, pi)
-				partitions = append(partitions, nil)
-			}
-			partitions[pi] = append(partitions[pi], i)
+		partitions, err := partitionWindowRows(rows, rep.partition, partCharge, meter)
+		if err != nil {
+			return err
 		}
 		// Collated UCA sort-key bytes for the shared order's collated slots (window.md §3/§5); nil
 		// when no key is collated, an unmapped code point fails 0A000 here.
@@ -1138,6 +1115,49 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 	}
 	partCharge.releaseAll()
 	return nil
+}
+
+// The common unpartitioned case still admits one empty key, but
+// needs neither a lookup table nor repeated growth of the index slice.
+func partitionWindowRows(rows []storedRow, slots []int, partCharge *stateCharge, meter *costMeter) ([][]int, error) {
+	if len(slots) == 0 {
+		if err := partCharge.reserve(meter, memEntryBytes(nil)); err != nil {
+			return nil, err
+		}
+		all := make([]int, len(rows))
+		for i := range all {
+			all[i] = i
+		}
+		return [][]int{all}, nil
+	}
+	// Partition the row indices by the partition-key values. The map is an index only (never
+	// iterated); output comes from the insertion-ordered `partitions` (no map-order leak). The
+	// key is the value-canonical distinctRowKey (collapses 1.5/1.50, groups NULL with NULL).
+	index := newKeyMap[int]()
+	var partitions [][]int
+	key := make([]Value, len(slots))
+	for i := range rows {
+		for j, p := range slots {
+			key[j] = rows[i][p]
+		}
+		if err := chargeHashKeys(meter, key); err != nil {
+			return nil, err
+		}
+		k := makeRowKey(key)
+		pi, ok := index.get(k)
+		if !ok {
+			if partCharge.active() {
+				if err := partCharge.reserve(meter, memEntryBytes(key)); err != nil {
+					return nil, err
+				}
+			}
+			pi = len(partitions)
+			index.set(k, pi)
+			partitions = append(partitions, nil)
+		}
+		partitions[pi] = append(partitions[pi], i)
+	}
+	return partitions, nil
 }
 
 // groupWindowSpecs groups window specs that share an identical PARTITION BY + ORDER BY (column

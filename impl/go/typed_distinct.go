@@ -58,21 +58,6 @@ func directCountDistinct(p *selectPlan) bool {
 		s.operand != nil && s.operand.kind == reColumn && s.operand.kreg == nil && s.operand.collation == nil
 }
 
-// Measure logical slots, including each occurrence of a repeated text
-// column. The original masked spool already accounts for the row header.
-func (r *typedReader) columnBytes(j int) int64 {
-	n := int64(r.count) * memoryValue
-	if r.source.types[j].Scalar.IsText() {
-		for i := range r.source.n {
-			if r.selectedAt(i) {
-				col, at := r.source.slot(i, j)
-				n += int64(len(col.text[at]))
-			}
-		}
-	}
-	return n
-}
-
 func (r *typedReader) distinctFits(budget int64) bool {
 	// The set, sorter and final spool now all use projected tuples.
 	// Even if every key is unique the output fits unless the projection
@@ -86,7 +71,7 @@ func (r *typedReader) distinctFits(budget int64) bool {
 		if used&bit != 0 {
 			n := int64(r.count) * memoryRow
 			for _, e := range r.plan.projections {
-				n += r.columnBytes(e.index)
+				n += int64(r.count)*memoryValue + r.columnPayload(e.index)
 			}
 			return n <= budget
 		}

@@ -9279,6 +9279,125 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "control_win_top"
+description = "Final order without a window on 10,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id,v FROM c ORDER BY v,id LIMIT 10"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_win_same"
+description = "ROW_NUMBER and matching final order on 10,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id,v,row_number() OVER (ORDER BY v,id) FROM c ORDER BY v,id LIMIT 10"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_win_other"
+description = "ROW_NUMBER and a different final order on 10,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id,v,row_number() OVER (ORDER BY v,id) FROM c ORDER BY id LIMIT 10"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_win_partition"
+description = "ROW_NUMBER over nullable partitions on 10,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id,row_number() OVER (PARTITION BY v ORDER BY id) FROM c ORDER BY id LIMIT 10"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_win_owned"
+description = "ROW_NUMBER over already ordered owned input on 10,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id,row_number() OVER (ORDER BY id) FROM c ORDER BY id LIMIT 10"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_win_prefix"
+description = "ROW_NUMBER over a bounded primary key prefix on 10,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id,row_number() OVER (ORDER BY id) FROM t ORDER BY id LIMIT 10"
+warmup = 500
+iterations = 20000
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_win_spool"
+description = "Window through blocking DISTINCT and final order on 10,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT DISTINCT id,row_number() OVER (ORDER BY v,id) FROM t ORDER BY id LIMIT 10"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
 name = "control_member_in_repeat"
 description = "32 probes of one result for scalar IN over 10,000 nullable integers"
 dataset = "scratch"

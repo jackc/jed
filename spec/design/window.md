@@ -369,6 +369,13 @@ A blocking stage between projection/aggregation and `DISTINCT`/`ORDER BY`:
 4. The per-spec **finalize** (the `percent_rank`/`cume_dist`/`avg` division, the `Acc` finalize)
    is **unmetered**, like `AVG`'s division today.
 
+A resident executor may keep a window result in a private column indexed by
+input position. The input order remains available for projection and for ties.
+For an unpartitioned window, an identical final order can reuse the complete
+sorted position vector. Match slots, direction, NULL placement, collation and
+tie order. Charge the keys at both logical stages and compute all window results
+before slicing the final output. This reuse has no effect on prefix eligibility.
+
 ### 5.2a The windowed top-N (a `LIMIT` short-circuit)
 
 The stage above materializes the whole partition. When the query has a `LIMIT` and the window is

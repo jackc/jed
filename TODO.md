@@ -523,7 +523,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     consume typed subquery results for IN and quantified comparisons.
     [Repeated probes](spec/design/go-typed-execution.md#repeated-probes) share an
     ordered prefix cost across cores and reuse equality sets in Go.
-    Investigate window ordering and spools before extending that path.
+    [Window ordering and spools](spec/design/go-typed-execution.md#window-ordering-and-intermediate-spools)
+    cover ROW_NUMBER over owned inputs and storage reuse in the blocking executor.
 
 ---
 

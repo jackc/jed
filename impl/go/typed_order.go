@@ -71,10 +71,10 @@ func (h *positionHeap) Pop() any {
 	return x
 }
 
-func (r *typedReader) orderPositions(m *costMeter) ([]int, error) {
-	src, plan := r.source, r.plan
-	compare := func(i, j int) int {
-		for _, key := range plan.order {
+// Input position supplies the stable tie break for both query and window orders.
+func (src *typedRelation) positionCompare(order []orderSlot) func(int, int) int {
+	return func(i, j int) int {
+		for _, key := range order {
 			a, x := src.slot(i, key.idx)
 			b, y := src.slot(j, key.idx)
 			an, bn := a.missing(x), b.missing(y)
@@ -96,6 +96,11 @@ func (r *typedReader) orderPositions(m *costMeter) ([]int, error) {
 		}
 		return cmp.Compare(i, j)
 	}
+}
+
+func (r *typedReader) orderPositions(m *costMeter) ([]int, error) {
+	src, plan := r.source, r.plan
+	compare := src.positionCompare(plan.order)
 	keep := r.count
 	if plan.phys.topK != nil {
 		keep = int(min(*plan.phys.topK, int64(keep)))

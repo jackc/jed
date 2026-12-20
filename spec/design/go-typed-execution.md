@@ -1074,4 +1074,76 @@ benchmark executable's code section grew by 5,568 bytes.
 
 ## Remaining representation changes
 
-For windows, measure ordering and intermediate spools alongside conversion.
+### Window ordering and intermediate spools
+
+The [earlier audit](../../bench/go-row-materialization/results/2026-12-18/remaining.md#5-windows-should-follow-the-ordering-work)
+identified two sorts and a full conversion for ROW_NUMBER over a materialized
+CTE. A single ROW_NUMBER over an owned CTE or derived table can use the
+typed order comparator, a private result column and the existing projection
+reader. Number all surviving positions after WHERE. Keep their input
+ordinals as the tie break, write results back by position and gather only
+the requested output. A second reader of the same CTE sees its own order
+and selection. An identical unpartitioned final order reuses the sorted
+positions and charges the key payload a second time. A different order
+uses the existing typed query sorter. Partitioning uses the grouping tuple
+encoder in first-seen order. Fixed decimals support ordering and stay on
+the row path for partition keys.
+Keep the [prefix shortcut](window.md#52a-the-windowed-top-n-a-limit-short-circuit)
+first. Grouped windows, DISTINCT, collated ordering, compound window keys,
+multiple specifications, EXPLAIN ANALYZE and active query memory or cost
+limits keep the row executor.
+
+The bounded executor must still pass the same rows through WHERE, window,
+order decoration, sorter and result spools. Reuse storage only within their
+existing ownership and admission boundaries. Preserve each charge, release,
+scratch transition and error point ([memory.md](memory.md) §§5–6).
+
+In the row executor, an unpartitioned window admits the empty key once
+and fills one index vector. A partitioned window reuses key scratch.
+Resident spool passes reuse the consumed prefix of the row header array.
+This is safe because each pass reads one row before writing one. When the
+sorter spills and sorts that prefix it cannot disturb any unread row.
+The ordering pass copies values only to append new slots and builds the
+sort slot descriptors once. Every owner still calls its ordinary admission
+method. A spilled stream has no resident headers to reuse.
+
+#### Measurements
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-19/window-order.tsv)
+compare `c31bfd670` with this change on the same Go 1.28rc1 Linux amd64
+machine as the membership study, pinned to CPU 0 with cgo disabled.
+These are medians of complete SQL executions over 10,000 rows returning
+ten. The first five cases measured 40 executions per build after three
+warmups. Allocation is bytes per execution.
+
+| Query | Before | After | Speedup | Bytes before | Bytes after |
+|---|---:|---:|---:|---:|---:|
+| Matching window and final order | 5,021 µs | 1,767 µs | 2.84× | 3,976,643 | 357,315 |
+| Different final order | 2,438 µs | 1,844 µs | 1.32× | 3,976,587 | 439,269 |
+| Nullable partition key | 1,702 µs | 614 µs | 2.77× | 3,963,953 | 586,786 |
+| Already ordered CTE | 1,487 µs | 268 µs | 5.54× | 3,966,525 | 345,248 |
+| Blocking window, order and DISTINCT | 7,175 µs | 5,336 µs | 1.34× | 17,032,151 | 9,072,103 |
+| Primary-key prefix | 3.83 µs | 3.57 µs | 1.07× | 7,144 | 6,976 |
+
+The first five improved in every pair. The prefix case varied widely
+over 40 iterations. The table uses the repeat with 500 warmups and 20,000
+iterations, which improved in all six pairs. All 78 comparisons matched
+on checksums and row counts. The top ten without a window took 1.8%
+longer, partition pushdown 0.5% longer, its residual control 1.2% longer
+and a shared named window 0.8% longer. Executable code grew by 8,096 bytes.
+
+Separate CPU and allocation profiles used 360 executions per case with
+Go's runtime profiler around the benchmark process. On the matching order
+the window stage used 41.8% of baseline CPU samples, the final sort 42.5%
+and row expansion 5.2%. The remaining typed position comparison used 83.3%
+of the smaller CPU sample after the change. For the partitioned case the
+partition builder used 39.1% of CPU samples after the change. In the
+blocking case cumulative allocation attributed to ordering fell from
+2,457 to 435 MiB. Across passes, spool pushes still accounted for 32.8%
+of allocated bytes. These cumulative figures overlap.
+
+The next ordering experiment should measure compact comparison keys
+against the shared position comparator, including queries with no window.
+The remaining gap between the ordered CTE and the primary-key prefix
+also includes producing and charging 10,000 rows. Reducing that work
+would require a separate review of the prefix and CTE execution rules.
