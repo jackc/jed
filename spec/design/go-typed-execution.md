@@ -1360,8 +1360,63 @@ the cutoff. Cold costs can recur when several sessions sort at once.
 ## Executor review after wide radix sorting
 
 The [107-query review](../../bench/go-row-materialization/results/2026-12-20/report.md)
-supports pausing sorter work. Test filtered base inputs to resident
-hash joins first. Then measure direct typed writes from inline pipelines
-into required materializations and ordered residual evaluation on typed
-inputs. The isolated join measurement leaves cost, memory, spill and
-error equivalence to be established before adoption.
+supports pausing sorter work. After filtered base joins, measure direct
+typed writes from inline pipelines into required materializations and
+ordered residual evaluation on typed inputs.
+
+## Filtered base inputs to resident hash joins
+
+A pushed WHERE predicate on either base input of an eligible two-table
+hash join can feed the same owned blocks as an unfiltered input. The
+[planner](planner.md) (§3.2)
+still decides which predicates may move, including the restriction on
+the NULL-extended side of a LEFT JOIN. The masked scan applies the bound,
+charges reads and evaluates the predicate in record order. Only survivors
+enter the spool, at the ordinary logical row size. This keeps the packed
+leaf copy shortcut exclusive to unfiltered scans.
+
+Both inputs must stay resident to join by position. If an input spills,
+transfer the typed prefix in order before the row that crossed the
+budget. A driver that would spill at full width or a hash build that
+exceeds its budget uses the ordinary join. Rewind provisional build
+charges before retrying. Output can still spill independently. Active
+cost ceilings, query memory accounting and EXPLAIN ANALYZE retain the
+ordinary scans. There is no change to planning or shared charges.
+
+### Filtered join measurements
+
+[Paired observations](../../bench/go-row-materialization/results/2026-12-20/filtered-joins.tsv)
+compare the Go executor at `1de0e9ea5` (unchanged since `17b16c0c6`)
+with this change on Linux amd64, Go 1.28rc1, CGO disabled, CPU 0.
+Medians cover six alternating pairs. Each [join control](benchmarks.md#go-execution-controls)
+uses 10,000 rows per input and 2,500 distinct keys.
+
+| Query | Before ms | After ms | Speedup | Allocated MB per query, before → after |
+|---|---:|---:|---:|---:|
+| Count, first table filtered | 7.77 | 2.54 | 3.06× | 14.41 → 2.36 |
+| Count, second table filtered | 7.72 | 2.20 | 3.51× | 15.74 → 1.69 |
+| Count, both filtered | 4.84 | 1.83 | 2.65× | 8.88 → 1.22 |
+| LEFT JOIN, residual ON | 8.72 | 2.77 | 3.15× | 14.41 → 2.36 |
+| First ten ordered pairs | 9.30 | 6.13 | 1.52× | 18.85 → 13.77 |
+| Unfiltered count | 3.48 | 3.42 | 1.02× | 3.20 → 3.20 |
+
+Three additional runs varied `control_join_pushed`. Keeping 100 rows
+(`few`, `a.v=-49`) gave 1.72× and keeping all rows (`all`, `a.v>=-50`)
+gave 3.53×. All seven eligible filtered queries improved in every pair.
+Ordered output still materializes matching pairs. With an unused nullable
+bytea column added to the other table (`mixed`), the join had to read
+back the typed input. Time fell 1.1% and allocation traffic fell 0.43 MB,
+though the allocation count rose by 73 out of about 142,000.
+
+The filtered CTE control took 3.1% longer in the short run. Six longer
+pairs of 150 iterations each (`long`) measured −1.1% for that query
+and −1.6% for the simple CTE join, with stable allocation counts.
+All 90 comparisons matched on checksums, fingerprints and row counts.
+The benchmark executable's text section shrank by 96 bytes.
+
+The [corpus case](../conformance/suites/joins/filtered_hash_join.test)
+covers NULL keys, residual rejection and filtering after NULL extension.
+The hash join NoREC scenario compares both filtered joins against wrapped
+keys that force nested loops. Go tests compare row execution with typed
+execution across spill boundaries, cancellation, residual errors,
+EXPLAIN ANALYZE and active limits.

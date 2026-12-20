@@ -4199,6 +4199,15 @@ a residual condition and ordered output. For 64-bit extrema compare
 `control_wide_all` (100%). The four bigint controls share their data.
 The last reads a column with no missing values to exercise full batches.
 
+For [filtered hash joins](go-typed-execution.md#filtered-base-inputs-to-resident-hash-joins),
+`control_join_base` counts 40,000 matches across two 10,000-row tables.
+`control_join_pushed`, `control_join_other` and `control_join_both`
+filter the first table, second table and both respectively. The first
+predicate keeps 4,950 rows and the second keeps 5,000. Compare the
+first case with `control_join_ordered` to include an ordered top ten
+and with `control_join_left` to include a residual ON condition and
+unmatched rows. The fixtures match `control_cte_join`.
+
 For [point bounds](go-typed-execution.md#point-bounds-and-dense-extrema),
 `point_lookup_pk_miss` spreads probes across the tree and returns a row
 about one time in ten. The `control_pk_gap` probes all miss in one gap

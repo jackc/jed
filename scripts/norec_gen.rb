@@ -651,7 +651,7 @@ TOPK_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row q
               query.offset query.order_by_topk expr.arithmetic types.i32 types.decimal null.three_valued].freeze
 HASH_JOIN_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                    query.join_inner query.join_left query.qualified_column query.order_by
-                   query.order_by_keys query.hash_join expr.arithmetic types.i32
+                   query.order_by_keys query.hash_join query.where_pushdown expr.arithmetic types.i32
                    dml.insert_select query.set_returning query.derived_table query.aggregates
                    query.index_nested_loop query.comparison_order expr.case
                    ddl.secondary_index ddl.index_expr ddl.index_partial query.is_null
@@ -3076,25 +3076,28 @@ def gen_hash_join(seed)
   # Two resident inputs with duplicates, missing keys and a residual.
   # Wrapping the right key forces a nested loop for the control.
   modulus = rng.rand(60..90)
+  lo = rng.rand(10..30)
+  hi = modulus + modulus / 2
   stmt(out, "CREATE TABLE probes (id i32 PRIMARY KEY, k i32)")
-  stmt(out, "CREATE TABLE builds (id i32 PRIMARY KEY, k i32)")
+  stmt(out, "CREATE TABLE builds (id i32 PRIMARY KEY, k i32, eligible i32)")
   stmt(out, "INSERT INTO probes SELECT g, nullif(g%#{modulus},0) FROM generate_series(1,601) g")
-  stmt(out, "INSERT INTO builds SELECT g, nullif(g%#{modulus},0) FROM generate_series(1,589) g")
+  stmt(out, "INSERT INTO builds SELECT g, nullif(g%#{modulus},0), CASE WHEN g<=#{hi} THEN 1 ELSE 0 END FROM generate_series(1,589) g")
   matches = (1..589).sum { |i| i % modulus == 0 ? 0 : (601 - i) / modulus }
   ["b.k", "(b.k+0)"].each do |key|
     q(out, "I", "SELECT count(*) FROM probes a JOIN builds b ON a.k=#{key} AND a.id>b.id", [matches.to_s])
   end
 
-  # Two ordered subsets of one immutable CTE. A wrapped key gives the
-  # nested-loop control. A rejected self-match must still allow a NULL row.
-  lo = rng.rand(10..30)
-  hi = modulus + modulus / 2
+  # Filter both base inputs, then compare two subsets of the same CTE.
+  # The wrapped key forces a nested loop. A rejected self-match in a
+  # LEFT JOIN must still allow a NULL row.
   counts = (lo..601).map do |i|
     next 0 if i % modulus == 0
     (1..hi).count { |j| i != j && i % modulus == j % modulus }
   end
   expected = [counts.sum { |n| [1, n].max }, counts.sum].map(&:to_s)
   ["b.k", "(b.k+0)"].each do |key|
+    q(out, "I", "SELECT count(*) FROM probes a JOIN builds b ON a.k=#{key} AND a.id<>b.id WHERE a.id>=#{lo} AND b.eligible=1", [counts.sum.to_s])
+    q(out, "II", "SELECT count(*),count(b.id) FROM probes a LEFT JOIN builds b ON a.k=#{key} AND a.id<>b.id AND b.eligible=1 WHERE a.id>=#{lo}", expected)
     q(out, "II", "WITH c AS MATERIALIZED (SELECT id,k+0 AS k,CASE WHEN id<=#{hi} THEN 1 ELSE 0 END AS eligible FROM probes) SELECT count(*),count(b.id) FROM c a LEFT JOIN c b ON a.k=#{key} AND a.id<>b.id AND b.eligible=1 WHERE a.id>=#{lo}", expected)
   end
 

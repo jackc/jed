@@ -1,0 +1,52 @@
+# Duplicates and NULL keys after pushed filters on either base input.
+# The LEFT JOIN retains rows whose only candidate fails the residual ON.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.qualified_column, query.join_inner, query.join_left, query.hash_join, query.where_pushdown, query.where_eq, query.comparison_order, query.logical_connectives, query.aggregates, query.order_by, query.order_by_keys, query.limit, query.is_null, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued
+
+statement ok
+CREATE TABLE a (id i32 PRIMARY KEY, k i32, v i32, tag text)
+
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY, k i32, v i32)
+
+statement ok
+INSERT INTO a SELECT g, nullif(g%100,0), g%3, CASE WHEN g%5=0 THEN '東京' ELSE 'abc' END FROM generate_series(1,601) g
+
+statement ok
+INSERT INTO b SELECT g, nullif(g%100,0), g%7 FROM generate_series(1,589) g
+
+query II nosort
+SELECT count(*), count(b.id) FROM a JOIN b ON a.k=b.k AND a.id<>b.id
+WHERE a.v>0 AND b.v=0
+----
+281
+281
+
+query II nosort
+SELECT count(*), count(b.id) FROM a LEFT JOIN b ON a.k=b.k AND a.id<>b.id AND b.v=0
+WHERE a.v>0
+----
+401
+281
+
+# A WHERE condition on the nullable input stays above the outer join.
+query IT nosort
+SELECT a.id, a.tag FROM a LEFT JOIN b ON a.k=b.k AND a.id<>b.id AND b.v=0
+WHERE a.v>0 AND b.id IS NULL ORDER BY a.id, a.tag LIMIT 6
+----
+2
+abc
+7
+abc
+14
+abc
+16
+abc
+23
+abc
+28
+abc
+
+query I nosort
+SELECT count(*) FROM a JOIN b ON a.k=b.k WHERE b.v>6
+----
+0

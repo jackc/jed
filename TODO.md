@@ -531,9 +531,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     reuses spare bits for stable byte passes on narrow ranks.
     [Wide ranks](spec/design/go-typed-execution.md#bounded-scratch-for-wide-radix-keys)
     share a bounded scratch buffer across buckets of a larger sort.
-    The [post-radix review](bench/go-row-materialization/results/2026-12-20/report.md)
-    prioritizes filtered base inputs to resident hash joins, followed by
-    direct pipeline writes into owned blocks and residual predicates.
+    [Filtered hash joins](spec/design/go-typed-execution.md#filtered-base-inputs-to-resident-hash-joins)
+    keep surviving base rows in typed blocks on either input.
+    Next from the [post-radix review](bench/go-row-materialization/results/2026-12-20/report.md)
+    are direct pipeline writes into owned blocks and residual predicates.
 
 ---
 

@@ -88,7 +88,9 @@ func TestLeafTypedJoinWindows(t *testing.T) {
 		cond string
 		trap bool
 	}{
-		{"a.id<=b.id", false}, {"a.id<=b.id WHERE 1/(b.id-a.id-280)>0", true},
+		{"a.id<=b.id", false},
+		{"a.id<=b.id WHERE 1/(b.id-a.id-280)>0", true},
+		{"a.id<=b.id WHERE a.k>0 AND 1/(b.id-a.id-280)>0", true},
 	} {
 		sql := "SELECT count(*),sum(b.id) FROM a JOIN b ON a.k=b.k AND " + tc.cond
 		tools.typed = executionPaths{}

@@ -9080,6 +9080,126 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "control_join_base"
+description = "Count all matches of two unfiltered base tables"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM a JOIN b ON a.k=b.k"
+warmup = 3
+iterations = 11
+seed = 6070
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_join_pushed"
+description = "Filter the first base table before counting matches"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM a JOIN b ON a.k=b.k WHERE a.v>0"
+warmup = 3
+iterations = 11
+seed = 6071
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_join_other"
+description = "Filter the second base table before counting matches"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM a JOIN b ON a.k=b.k WHERE b.k<=1250"
+warmup = 3
+iterations = 11
+seed = 6072
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_join_both"
+description = "Count matches after filtering both base tables"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM a JOIN b ON a.k=b.k WHERE a.v>0 AND b.k<=1250"
+warmup = 3
+iterations = 11
+seed = 6073
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_join_left"
+description = "Preserve filtered rows when a residual rejects every match"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),count(b.id) FROM a LEFT JOIN b ON a.k=b.k AND a.v<>1 WHERE a.v>0"
+warmup = 3
+iterations = 11
+seed = 6074
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_join_ordered"
+description = "Return the first ten ordered pairs after filtering the first base table"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT a.id,b.id FROM a JOIN b ON a.k=b.k WHERE a.v>0 ORDER BY a.id,b.id LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6075
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
 name = "control_cte_join"
 description = "Join bare materialized columns to a base table"
 dataset = "scratch"

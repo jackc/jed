@@ -83,11 +83,6 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 	if !distinct && !db.typedJoinEligible(p, m) {
 		return nil
 	}
-	// A base scan with a pushed filter still evaluates it in record order.
-	// Collect its survivors in blocks for DISTINCT or a join with a CTE.
-	if pushed && !distinct && p.rels[0].cte == nil && p.rels[1].cte == nil {
-		return nil
-	}
 	var inputs typedExpressions
 	for j := range store.colTypes {
 		class, ok := typedLayout(&store.colTypes[j])
@@ -107,6 +102,8 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 	}
 	out.startTyped(reader, store.colTypes)
 	if pushed {
+		// Leave the typed spool active, but skip the packed leaf copy.
+		// scanBlockingBase evaluates the filter in order and appends survivors.
 		return nil
 	}
 	return func(n *pnode, first, last int) (int, error) {
