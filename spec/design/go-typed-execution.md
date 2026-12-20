@@ -1356,3 +1356,12 @@ empty cache and zero allocations on reuse at 2,048, 10,000, 16,384,
 eight times the space of the full vector. The median time there was
 33 µs cold and 18 µs warm. Reuse matters most for small sorts near
 the cutoff. Cold costs can recur when several sessions sort at once.
+
+## Executor review after wide radix sorting
+
+The [107-query review](../../bench/go-row-materialization/results/2026-12-20/report.md)
+supports pausing sorter work. Test filtered base inputs to resident
+hash joins first. Then measure direct typed writes from inline pipelines
+into required materializations and ordered residual evaluation on typed
+inputs. The isolated join measurement leaves cost, memory, spill and
+error equivalence to be established before adoption.

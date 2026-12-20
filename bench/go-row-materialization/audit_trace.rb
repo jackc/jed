@@ -2,7 +2,6 @@
 
 # Single-session diagnostic probes. The trace build supplies counts only.
 # Run the identical queries without probes for times and allocations.
-unpack(HEAD_REV, "impl/go")
 controls = PAIR + %w[full_scan_chainpipe_materialized full_scan_relation_derived full_scan_relation_in
   full_scan_relation_correlated full_scan_operand_product full_scan_operand_case
   full_scan_typed_window full_scan_typed_sort full_scan_textmm_chain full_scan_sort_sparse
@@ -80,6 +79,9 @@ edit(runner) do |s|
   insert(s, /stmt, err := eng.Prepare\(b.SQLFor\(cfg.Engine\)\)/,
     "if err := eng.(interface{AuditLimits(string) error}).AuditLimits(b.Name); err != nil { return res, err }")
 end
+return if MODE.start_with?("review")
+
+unpack(HEAD_REV, "impl/go")
 build("plain")
 expected = bench("plain", "plain", names)
 

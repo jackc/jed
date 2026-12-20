@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #MISE description="Replay the pinned Go executor transition study in a private build directory"
-#USAGE arg "[mode]" default="trace" help="trace, compare, profile, remaining or remaining-profile"
+#USAGE arg "[mode]" default="trace" help="trace, compare, profile, remaining, remaining-profile, review, review-check or review-profile"
 
 require_relative "../../scripts/lib/tasks"
 require "json"
@@ -9,8 +9,11 @@ require "tmpdir"
 
 # The runner, corpus, and probe sites are pinned together. Never edit the working core.
 MODE = ARGV.first || ENV["usage_mode"] || "trace"
-abort "expected trace, compare, profile, remaining or remaining-profile" unless %w[trace compare profile remaining remaining-profile].include?(MODE)
-HEAD_REV = if MODE.start_with?("remaining")
+modes = %w[trace compare profile remaining remaining-profile review review-check review-profile]
+abort "expected one of #{modes.join(', ')}" unless modes.include?(MODE)
+HEAD_REV = if MODE.start_with?("review")
+  "17b16c0c691c74b7c2152ab48692921a083bdf79"
+elsif MODE.start_with?("remaining")
   "711f462a572e7447c478be7435a485a82a8c69c9"
 else
   "e7d2a8ad54470792ce6c7de7f471b00c1c8d0972"

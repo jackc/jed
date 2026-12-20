@@ -4280,3 +4280,10 @@ values and retained vectors, and measure time without the probes.
 Run `remaining-profile` separately for CPU and allocation profiles.
 The [follow-up report](../../bench/go-row-materialization/results/2026-12-18/remaining.md)
 lists the measured revision, counters and controls.
+
+The [executor review after radix sorting](../../bench/go-row-materialization/results/2026-12-20/report.md)
+reuses both sets of diagnostic fixtures. Run `review` for the paired
+screen and current traces, `review-check` for longer controls and a
+filtered hash join experiment in a private archive, and `review-profile`
+for separate CPU and sampled allocation profiles. Keep the experimental
+join results separate from measurements of the working core.

@@ -10,6 +10,11 @@ columns, DISTINCT, numeric SUM, scalar membership and windows after the
 resident CTE join change. Run the `remaining` and `remaining-profile`
 modes separately to reproduce the traces and profiles.
 
+The [post-radix review](results/2026-12-20/report.md) compares 107 Go
+queries across two revisions and tests a filtered hash join change in
+a disposable build. Run `review`, `review-check` and `review-profile`
+separately with `mise run experiment:go-executor-audit`.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached

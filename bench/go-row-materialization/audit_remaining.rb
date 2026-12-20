@@ -84,6 +84,8 @@ File.open(file, "a") do |f|
     TOML
   end
 end
+return if MODE.start_with?("review")
+
 unpack(HEAD_REV, "impl/go")
 iterations(screen.keys, 1, 3)
 edit("bench/go/cmd/bench-jed/main.go") do |s|
