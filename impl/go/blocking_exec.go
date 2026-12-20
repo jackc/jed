@@ -491,9 +491,31 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 		}
 	}
 	if p.isAgg {
-		if rows, err = db.blockingAggregate(p, rows, env, m, own); err != nil {
-			return emitter{}, err
+		var grouped *rowSpool
+		if rows.native != nil && len(p.groupKeys) > 0 {
+			result, ok, err := rows.native.groupRows(m, true)
+			if err != nil {
+				return emitter{}, err
+			}
+			if ok {
+				if result.reader != nil {
+					rows.close()
+					return result.project(m, true)
+				}
+				grouped, err = result.toSpool(own)
+				if err != nil {
+					return emitter{}, err
+				}
+				rows.close()
+			}
 		}
+		if grouped == nil {
+			grouped, err = db.blockingAggregate(p, rows, env, m, own)
+			if err != nil {
+				return emitter{}, err
+			}
+		}
+		rows = grouped
 		if p.having != nil {
 			if rows, err = db.blockingHaving(p, rows, env, m, own); err != nil {
 				return emitter{}, err

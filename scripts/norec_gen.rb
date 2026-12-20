@@ -7095,6 +7095,7 @@ def packed_group_queries(seed, shape)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.group_by query.group_by_expr query.order_by expr.arithmetic
            query.comparison_order query.logical_connectives query.is_null types.i32]
+  req.concat(%w[query.limit query.offset query.order_by_keys query.order_by_expr]) if shape == :hash
   out = header(seed, req, "packed grouping by column and expression")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32, w i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
@@ -7141,6 +7142,18 @@ def packed_group_queries(seed, shape)
     end
     ["k", "k + 0"].each do |key|
       q(out, "IIIIIIII", "SELECT #{key}, count(*), count(v), sum(v), min(v), max(v), sum(w), max(w) FROM t#{where} GROUP BY #{key} ORDER BY #{key}", exp)
+    end
+    next unless shape == :hash
+
+    # A hidden SUM orders all groups. The arithmetic identity forces
+    # expression decoration and the ordinary full sorter on the other side.
+    ranked = exp.each_slice(8).sort_by do |k, _, _, sum, *|
+      [sum == "NULL" ? 1 : 0, -sum.to_i, k == "NULL" ? (1 << 31) : k.to_i]
+    end
+    skip = seed % 13
+    window = ranked.drop(skip).take(9).flat_map { |r| r.values_at(0, 1, 4, 5) }
+    ["sum(v)", "sum(v) + 0"].each do |order|
+      q(out, "IIII", "SELECT k,count(*),min(v),max(v) FROM t#{where} GROUP BY k ORDER BY #{order} DESC NULLS LAST,k LIMIT 9 OFFSET #{skip}", window)
     end
   end
   out.join("\n") + "\n"

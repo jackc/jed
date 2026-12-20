@@ -2577,3 +2577,8 @@ reason = "The statement reaches its max_cost of 10 during correlated execution (
 file = "joins/ordered_hash_join.test"
 sql = "SELECT a.id,b.id,100/(b.id-a.id) FROM a JOIN b ON a.k=b.k ORDER BY a.id,b.id LIMIT 4 OFFSET 1"
 reason = "jed applies OFFSET before the final projection (cost.md §3). The skipped pair (1,1) never evaluates the division. PostgreSQL evaluates the skipped projection and raises 22012."
+
+[[override]]
+file = "aggregates/ordered_groups.test"
+sql = "SELECT k,4096/(k-12288) FROM t GROUP BY k ORDER BY k LIMIT 2"
+reason = "jed projects only emitted groups (cost.md §3). The zero denominator is in the third group. PostgreSQL evaluates the projection before LIMIT on this plan and raises 22012."

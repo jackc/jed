@@ -132,6 +132,19 @@ func (r *typedReader) orderPositions(m *costMeter) ([]int, error) {
 	return positions, err
 }
 
+// For a large prefix, preserving source order lets the packed sorter
+// use radix passes. The extra positions are bounded by the size of
+// the prefix we would otherwise heapify. Even empty windows owe key charges.
+func (src *typedRelation) orderPrefix(order []orderSlot, start, end int64, m *costMeter) ([]int, error) {
+	keep := int(end)
+	if start == end {
+		keep = 0
+	} else if keep > src.n/2 {
+		keep = src.n
+	}
+	return src.orderPositions(order, nil, src.n, keep, m)
+}
+
 // An absent selection means the entire dense relation, as at a set
 // operation. The heap and full sort share the same stable comparator.
 func (src *typedRelation) orderPositions(order []orderSlot, selected [][4]uint64, count, keep int, m *costMeter) ([]int, error) {

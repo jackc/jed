@@ -196,22 +196,6 @@ func blockingAccFromRow(spec aggSpec, r storedRow, zone zoneRef) *acc {
 // (group, aggregate). A set's structures are discarded once its group rows are spooled; the input is
 // discarded when every set is done.
 func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv, m *costMeter, own *blockingOwner) (*rowSpool, error) {
-	if rows.native != nil && len(p.groupKeys) > 0 {
-		result, ok, err := rows.native.groupRows(m, true)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			out := own.spool()
-			for _, row := range result {
-				if err := out.push(row); err != nil {
-					return nil, err
-				}
-			}
-			rows.close()
-			return out, nil
-		}
-	}
 	if len(p.groupExprs) > 0 {
 		decorated := own.spool()
 		err := rows.each(func(row storedRow) error {

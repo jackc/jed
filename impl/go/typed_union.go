@@ -99,16 +99,7 @@ func (db *engine) typedUnionWindow(s *setOpPlan, types []colType, outer []stored
 		// including when the requested window is empty.
 		m := db.session.newMeter()
 		m.Accrued = cost
-		keep := int(end)
-		if w.count == 0 {
-			keep = 0
-		} else if keep > src.n/2 {
-			// For a large prefix, preserving source order lets the packed
-			// sorter use radix passes. Bound the extra positions by the
-			// size of the prefix we would otherwise heapify.
-			keep = src.n
-		}
-		w.order, err = src.orderPositions(s.order, nil, src.n, keep, m)
+		w.order, err = src.orderPrefix(s.order, start, end, m)
 		if err != nil {
 			return unionWindow{}, 0, err
 		}

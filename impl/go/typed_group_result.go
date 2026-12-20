@@ -1,0 +1,264 @@
+package jed
+
+import "slices"
+
+// A resident fold publishes synthetic slots in first-appearance order.
+// Keep that complete result until the last possible spill decision.
+type groupOutput struct {
+	spool  *rowSpool
+	rows   []storedRow
+	reader *typedReader
+	order  []orderSlot
+}
+
+func groupResultTypes(p *selectPlan, input []colType) []colType {
+	width := len(p.groupKeys) + len(p.aggSpecs)
+	if width > maxTypedSlots {
+		return nil
+	}
+	types := make([]colType, 0, width)
+	for _, j := range p.groupKeys {
+		if j >= len(input) {
+			return nil
+		}
+		types = append(types, input[j])
+	}
+	for i := range p.aggSpecs {
+		s := &p.aggSpecs[i]
+		var t colType
+		switch s.plan {
+		case planCount, planCountStar, planSumInt:
+			t.Scalar = scalarInt64
+		case planSumFloat32, planAvgFloat32:
+			t.Scalar = scalarFloat32
+		case planSumFloat64, planAvgFloat64:
+			t.Scalar = scalarFloat64
+		case planMin, planMax:
+			if s.operand.kind == reColumn {
+				t = input[s.operand.index]
+			} else if s.operandScalar != nil {
+				t.Scalar = *s.operandScalar
+			} else {
+				return nil
+			}
+		default:
+			return nil // unbounded numeric results
+		}
+		types = append(types, t)
+	}
+	for i := range types {
+		if _, ok := typedLayout(&types[i]); !ok {
+			return nil
+		}
+	}
+	return types
+}
+
+func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *costMeter, bounded bool) groupOutput {
+	// Amortize block allocation and binding over at least half a block.
+	if n < typedBatchRows/2 || p.having != nil || p.hasWindow || p.distinct || p.distinctOn != 0 ||
+		len(p.groupExprs) != 0 || !m.canBatchCosts() || m.queryMemoryActive() ||
+		env.exec.explainActual != nil || env.exec.laneTools().relationsOff {
+		return groupOutput{}
+	}
+	types := groupResultTypes(p, input)
+	if types == nil {
+		return groupOutput{}
+	}
+	// The planner appends an expression slot even for an ORDER BY
+	// aggregate that resolved to a plain synthetic column.
+	for _, e := range p.orderExprs {
+		if e.kind != reColumn || e.index >= len(types) {
+			return groupOutput{}
+		}
+	}
+	order := slices.Clone(p.order)
+	for i := range order {
+		k := &order[i]
+		if k.collation != nil {
+			return groupOutput{}
+		}
+		if k.idx >= len(types) {
+			k.idx = p.orderExprs[k.idx-len(types)].index
+		}
+	}
+	src := &typedRelation{types: types}
+	if bounded {
+		fixed := src.rowBytes() + memoryValue*int64(len(order)+len(p.orderExprs))
+		if int64(n) > int64(env.exec.session.workMem)/fixed {
+			return groupOutput{}
+		}
+	}
+	r := &typedReader{source: src, plan: p, count: n, env: env}
+	r.nativeInputs = true
+	if !r.bindOutputs(types) {
+		return groupOutput{}
+	}
+	src.blocks = make([]typedBlock, 0, (n+typedBatchRows-1)/typedBatchRows)
+	return groupOutput{reader: r, order: order}
+}
+
+// blockingOrder retains the row, appended expressions and a further
+// copy of each sort key in its run. Include repeated variable payloads.
+func (out *groupOutput) fits(budget int) bool {
+	r := out.reader
+	size := r.source.measure(nil, nil)
+	size += int64(r.count) * memoryValue * int64(len(r.plan.orderExprs)+len(out.order))
+	for _, e := range r.plan.orderExprs {
+		size += r.columnPayload(e.index)
+	}
+	for _, k := range out.order {
+		size += r.columnPayload(k.idx)
+	}
+	return size <= int64(budget)
+}
+
+func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *groupFold, env *evalEnv, m *costMeter, bounded bool) (groupOutput, error) {
+	out := typedGroupOutput(p, input, len(groups), env, m, bounded)
+	if out.reader == nil {
+		out.rows = make([]storedRow, len(groups))
+	}
+	zone := env.exec.session.timeZone
+	for i := range groups {
+		g := &groups[i]
+		var cols []batchColumn
+		var at int
+		if out.reader != nil {
+			cols, at = out.reader.source.appendSlot()
+			for j, v := range g.keys() {
+				cols[j].put(at, v)
+			}
+			cols = cols[len(p.groupKeys):]
+			if g.accs == nil && fold != nil && fold.dense != nil && !fold.dense.liveAccs {
+				if err := fold.writeDense(i, g, cols, at); err != nil {
+					return groupOutput{}, err
+				}
+				continue
+			}
+		}
+		accs := g.accs
+		var err error
+		if fold != nil && fold.dense != nil {
+			accs, err = fold.finalAccs(i, g, zone, m)
+			if err != nil {
+				return groupOutput{}, err
+			}
+		}
+		if out.reader == nil {
+			out.rows[i], err = finalizeGroup(g.keys(), accs)
+			if err != nil {
+				return groupOutput{}, err
+			}
+			continue
+		}
+		for j, a := range accs {
+			v, err := a.finalize(nil)
+			if err != nil {
+				return groupOutput{}, err
+			}
+			cols[j].put(at, v)
+		}
+	}
+	if out.reader != nil && bounded && !out.fits(env.exec.session.workMem) {
+		out.rows = relationBuffer{native: out.reader.source}.expand()
+		out.reader = nil
+	}
+	return out, nil
+}
+
+// With no prefix, a dense integer reduction already holds the final
+// counts, bounded sums and winning order words. No scratch accs needed.
+func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int) error {
+	d := p.dense
+	for _, j := range d.stars {
+		if j.slot < 0 || !g.keys()[j.slot].IsNull() {
+			cols[j.spec].i64[at] = d.counts[i]
+		}
+	}
+	for k := range d.columns {
+		c := &d.columns[k]
+		s := c.statsAt(i)
+		for _, j := range c.specs {
+			dst := &cols[j]
+			plan := p.specs[j].plan
+			switch {
+			case plan == planCount:
+				dst.i64[at] = int64(s.count)
+			case s.count == 0:
+				dst.put(at, NullValue())
+			case plan == planSumInt:
+				dst.i64[at] = s.sum
+			default:
+				word := s.lo
+				if plan == planMax {
+					word = s.hi
+				}
+				v, err := forValue(&p.types[c.index], c.width, word)
+				if err != nil {
+					return err
+				}
+				dst.put(at, v)
+			}
+		}
+	}
+	return nil
+}
+
+func (out *groupOutput) project(m *costMeter, bounded bool) (emitter, error) {
+	r := out.reader
+	tools := &r.env.exec.laneTools().typed
+	tools.groupResults++
+	if len(out.order) == 0 {
+		r.selected = make([][4]uint64, len(r.source.blocks))
+		for k, b := range r.source.blocks {
+			selectionWords(&r.selected[k], nil, b.rows, false)
+		}
+		return r.project(), nil
+	}
+	if bounded && m.cancel != nil {
+		for range r.count {
+			if err := m.PollStep(); err != nil {
+				return emitter{}, err
+			}
+		}
+	}
+	start, end := r.plan.windowBounds(int64(r.count))
+	positions, err := r.source.orderPrefix(out.order, start, end, m)
+	if err != nil {
+		return emitter{}, m.costFirst(err)
+	}
+	tools.ordered++
+	return r.positionWindow(positions), nil
+}
+
+func (out *groupOutput) emit(p *selectPlan, env *evalEnv, m *costMeter, own *blockingOwner, escaped **rowSpool) (emitter, error) {
+	db := env.exec
+	bounded := len(p.groupKeys) > 0 && db.boundedBlockingEligible(p)
+	if out.reader != nil {
+		return out.project(m, bounded)
+	}
+	if out.spool != nil {
+		return db.emitGroupSpool(p, out.spool, env, m, own, escaped)
+	}
+	if bounded {
+		spool, err := out.toSpool(own)
+		if err != nil {
+			return emitter{}, err
+		}
+		return db.emitGroupSpool(p, spool, env, m, own, escaped)
+	}
+	if err := admitAggRows(out.rows, m); err != nil {
+		return emitter{}, err
+	}
+	return orderAggSyntheticRows(p, out.rows, env, m)
+}
+
+func (out *groupOutput) toSpool(own *blockingOwner) (*rowSpool, error) {
+	spool := own.spool()
+	for _, row := range out.rows {
+		if err := spool.push(row); err != nil {
+			return nil, err
+		}
+	}
+	return spool, nil
+}

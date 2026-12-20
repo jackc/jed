@@ -1098,11 +1098,14 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 			return emitter{}, err
 		}
 		if ok {
-			if err := admitAggRows(result, meter); err != nil {
+			if result.reader != nil {
+				return result.project(meter, false)
+			}
+			if err := admitAggRows(result.rows, meter); err != nil {
 				return emitter{}, err
 			}
 			meter.releaseQuery(native.retained)
-			return orderAggSyntheticRows(plan, result, env, meter)
+			return orderAggSyntheticRows(plan, result.rows, env, meter)
 		}
 		if err := native.each(func(row storedRow) error { rows = append(rows, row); return nil }); err != nil {
 			return emitter{}, err

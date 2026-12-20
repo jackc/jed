@@ -554,7 +554,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     motivated [skipping batch setup on point intervals](spec/design/go-typed-execution.md#computed-projections-on-point-intervals).
     [Ordered resident hash joins](spec/design/go-typed-execution.md#ordering-resident-hash-join-matches)
     keep input positions through the sort and project the selected window.
-    Next measure group finalization and output.
+    [Resident group results](spec/design/go-typed-execution.md#resident-group-results)
+    keep synthetic slots in typed blocks through ordering and projection.
 
 ---
 

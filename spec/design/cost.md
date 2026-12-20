@@ -108,7 +108,10 @@ hard-fenced inputs retain their staged policies ([estimator.md §9–§10](estim
   into a `SELECT` result set, at projection time (post-filter, post-`ORDER BY`, **and
   post-`LIMIT`/`OFFSET`**). `LIMIT`/`OFFSET` slice the sorted rows *before* the projection
   loop, so a row skipped by `OFFSET` or excluded by `LIMIT` charges **no** `row_produced`
-  or projection cost — only the windowed rows do. Whether such an excluded row still pays
+  or projection cost — only the windowed rows do.
+  For grouped results this also suppresses projection errors outside the window. PostgreSQL
+  can evaluate the projection earlier (see `aggregates/ordered_groups.test`).
+  Whether such an excluded row still pays
   `storage_row_read` + its filter `operator_eval`s depends on the plan: with a blocking
   operator (an `ORDER BY`, `DISTINCT`, aggregate, or join) the scan must read every row
   first, so it does; without one, the **LIMIT short-circuit** (subsection below) stops the

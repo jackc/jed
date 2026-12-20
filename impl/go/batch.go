@@ -204,9 +204,8 @@ func vectorizedSpecEligible(spec *aggSpec) bool {
 // determination, folds each aggregate over the survivors with a columnar kernel (whole-table) or
 // per-group through acc.fold (grouped); the emitter drive then produces the output rows (Guard,
 // row_produced, projection eval) under the query's LIMIT/OFFSET window, exactly as for a scalar
-// aggregate result. A grouped fold on a spill-capable host instead returns its groups as a spool
-// (memory.md §6.6.1), sorted by the bounded-spill lane's ORDER BY stage and emitted as that lane
-// emits its own.
+// aggregate result. Resident groups can stay in blocks through the sort.
+// Spilled groups pass through the bounded-spill lane (memory.md §6.6.1).
 func (db *engine) execVectorizedAgg(plan *selectPlan, outer []storedRow, params []Value, ctes cteCtx, rng *stmtRng, meter *costMeter) (emitter, error) {
 	env := &evalEnv{exec: db, params: params, outer: outer, rng: rng, ctes: ctes}
 	gset := &plan.groupSets[0]
@@ -219,22 +218,12 @@ func (db *engine) execVectorizedAgg(plan *selectPlan, outer []storedRow, params 
 		own := &blockingOwner{db: db}
 		var escaped *rowSpool
 		defer func() { own.closeAll(escaped) }()
-		srows, spool, ok, err := db.aggColumnar(plan, gset, env, meter, own)
+		result, ok, err := db.aggColumnar(plan, gset, env, meter, own)
 		if err != nil {
 			return emitter{}, err
 		}
-		if ok && spool != nil {
-			// A grouped fold on a spill-capable host: its groups are a spool, handed over or not —
-			// filtered and sorted by the bounded-spill lane's own HAVING and ORDER BY stages and emitted
-			// under the LIMIT/OFFSET window exactly as that lane emits its own.
-			return db.emitGroupSpool(plan, spool, env, meter, own, &escaped)
-		}
 		if ok {
-			// The fold's group table is operator state; the group rows are a row buffer (memory.md §5.4).
-			if err := admitAggRows(srows, meter); err != nil {
-				return emitter{}, err
-			}
-			return orderAggSyntheticRows(plan, srows, env, meter)
+			return result.emit(plan, env, meter, own, &escaped)
 		}
 		// The lane declined a grouped fold on a spill-capable host: the bounded-spill lane, never the
 		// unbounded row path below.
@@ -436,16 +425,16 @@ func emitAggSyntheticRows(plan *selectPlan, srows []storedRow) emitter {
 // On a spill-capable host a grouped fold is bounded (memory.md §6.6.1): its group table is measured
 // and charged as a resident keyed state map would be, hands over to the spill structures (owned by
 // own) past work_mem or when the account turns a reservation away, and its groups come back as a
-// spool (the second result) instead of rows.
-func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv, meter *costMeter, own *blockingOwner) ([]storedRow, *rowSpool, bool, error) {
+// spool. Resident groups can instead leave as synthetic rows or typed columns.
+func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv, meter *costMeter, own *blockingOwner) (groupOutput, bool, error) {
 	rel := &plan.rels[0]
 	store := db.lkpStoreScoped(rel.db, rel.tableName)
 	if store == nil {
-		return nil, nil, false, nil
+		return groupOutput{}, false, nil
 	}
 	// Packed-page stores include committed memory databases. Unpacked working stores decline.
 	if store.paging == nil {
-		return nil, nil, false, nil
+		return groupOutput{}, false, nil
 	}
 	mask := plan.relMasks[0]
 	// A touched variable-width column adds each admitted record's large-value units (chain pages,
@@ -458,7 +447,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	need := func(idx int) bool { return idx >= 0 && idx < len(mask) && mask[idx] }
 	for i := range plan.aggSpecs {
 		if op := plan.aggSpecs[i].operand; op != nil && op.kind == reColumn && !need(op.index) {
-			return nil, nil, false, nil
+			return groupOutput{}, false, nil
 		}
 	}
 	// Resolve the union of expression inputs once per selected row.
@@ -472,7 +461,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		for c, read := range reads {
 			if read {
 				if !need(c) {
-					return nil, nil, false, nil
+					return groupOutput{}, false, nil
 				}
 				keyCols = append(keyCols, c)
 			}
@@ -480,7 +469,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	}
 	for _, col := range gset.keyCols {
 		if col < len(mask) && !need(col) {
-			return nil, nil, false, nil
+			return groupOutput{}, false, nil
 		}
 	}
 
@@ -592,7 +581,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	defer charge.releaseAll()
 	if !grouped && charge.active() {
 		if err := charge.reserve(meter, memEntryBytes(nil)); err != nil {
-			return nil, nil, false, err
+			return groupOutput{}, false, err
 		}
 	}
 
@@ -1027,10 +1016,10 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				// with an expression operand, this run is an attempt the caller discards.)
 				meter.refund(foldLive)
 				if err := store.chargeWholeBound(b, mask, meter); err != nil {
-					return nil, nil, false, err
+					return groupOutput{}, false, err
 				}
 			}
-			return nil, nil, false, werr
+			return groupOutput{}, false, werr
 		}
 	}
 
@@ -1045,45 +1034,24 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	if spilled != nil {
 		out, e := db.laneGroupFinish(spilled, plan.aggSpecs, own)
 		if e != nil {
-			return nil, nil, false, e
+			return groupOutput{}, false, e
 		}
-		return nil, out, true, nil
+		return groupOutput{spool: out}, true, nil
 	}
 	if grouped {
-		out := make([]storedRow, 0, len(groups))
-		for i := range groups {
-			var srow storedRow
-			var e error
-			if groupedFold != nil && groupedFold.dense != nil {
-				srow, e = groupedFold.finalizeDense(i, &groups[i], zone, meter)
-			} else {
-				srow, e = finalizeGroup(groups[i].keys(), groups[i].accs)
-			}
-			if e != nil {
-				return nil, nil, false, e
-			}
-			out = append(out, srow)
+		out, err := finishGroups(plan, store.colTypes, groups, groupedFold, env, meter, bounded)
+		if err != nil {
+			return groupOutput{}, false, err
 		}
 		charge.releaseAll()
-		if bounded {
-			// On a spill-capable host the groups leave as a spool, like the bounded-spill lane's own
-			// (memory.md §5.4): it spills where a row buffer would fail.
-			spool := own.spool()
-			for _, r := range out {
-				if e := spool.push(r); e != nil {
-					return nil, nil, false, e
-				}
-			}
-			return nil, spool, true, nil
-		}
-		return out, nil, true, nil
+		return out, true, nil
 	}
 	srow, e := finalizeGroup(nil, accs)
 	if e != nil {
-		return nil, nil, false, e
+		return groupOutput{}, false, e
 	}
 	charge.releaseAll()
-	return []storedRow{srow}, nil, true, nil
+	return groupOutput{rows: []storedRow{srow}}, true, nil
 }
 
 // operandRead is how the columnar aggregate lane reads one aggregate's operand per record

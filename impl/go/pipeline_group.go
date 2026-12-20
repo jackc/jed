@@ -23,6 +23,7 @@ type pipelineGroups struct {
 	spill          *laneGroupSpill
 	fold           *groupFold
 	keyExprs       []*typedExpr
+	inputTypes     []colType
 }
 
 func newBatchGroups(plan *selectPlan, env *evalEnv, m *costMeter, bounded bool) pipelineGroups {
@@ -59,27 +60,17 @@ func (p *inlinePipeline) grouped() (emitter, error) {
 		}
 		return db.emitGroupSpool(p.plan, out, p.env, m, g.own, &escaped)
 	}
-	rows, err := g.finish()
+	out, err := g.finish()
 	if err != nil {
 		return emitter{}, err
 	}
 	g.charge.releaseAll()
-	if g.bounded {
-		out := g.own.spool()
-		for _, row := range rows {
-			if err := out.push(row); err != nil {
-				return emitter{}, err
-			}
-		}
-		return db.emitGroupSpool(p.plan, out, p.env, m, g.own, &escaped)
-	}
-	if err := admitAggRows(rows, m); err != nil {
-		return emitter{}, err
-	}
-	return orderAggSyntheticRows(p.plan, rows, p.env, m)
+	return out.emit(p.plan, p.env, m, g.own, &escaped)
 }
 
 func (g *pipelineGroups) resumeRows() error {
+	// A replay can exceed the decimal widths inferred for the batch chain.
+	g.inputTypes = nil
 	m := g.meter
 	if g.fold != nil {
 		// A declined probe can leave provisional ordinals in either index.
@@ -201,6 +192,7 @@ func (g *pipelineGroups) foldRow() error {
 // Bind keys last, before taking pointers to any of the reader's slots.
 // Multiple reductions of the same slot share a scatter over the ordinals.
 func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
+	g.inputTypes = types
 	for _, col := range g.plan.groupKeys {
 		var expr *rExpr
 		if col < len(types) {
@@ -424,21 +416,8 @@ func (c *batchColumn) groupWords(n int, words *[typedBatchRows]uint64) {
 	}
 }
 
-func (g *pipelineGroups) finish() ([]storedRow, error) {
-	rows := make([]storedRow, len(g.table))
-	for i := range g.table {
-		group := &g.table[i]
-		var err error
-		if g.fold != nil {
-			rows[i], err = g.fold.finalizeDense(i, group, g.env.exec.session.timeZone, g.meter)
-		} else {
-			rows[i], err = finalizeGroup(group.keys(), group.accs)
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-	return rows, nil
+func (g *pipelineGroups) finish() (groupOutput, error) {
+	return finishGroups(g.plan, g.inputTypes, g.table, g.fold, g.env, g.meter, g.bounded)
 }
 
 // Decimal GROUP BY uses the ordinary scan and filter schedule. Only
@@ -458,16 +437,16 @@ func residentDecimalGroup(p *selectPlan, types []colType, m *costMeter) bool {
 // The sealed input can be traversed again. A speculative trap or a
 // group table that would spill returns to the original blocking fold,
 // before any group or aggregate has been published.
-func (r *typedReader) groupRows(m *costMeter, bounded bool) ([]storedRow, bool, error) {
+func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, error) {
 	if int64(r.count) > math.MaxUint32 {
-		return nil, false, nil
+		return groupOutput{}, false, nil
 	}
 	g := newBatchGroups(r.plan, r.env, m, bounded)
 	defer g.charge.releaseAll()
 	tools := &r.env.exec.laneTools().typed
 	if !g.bind(r, r.source.types) {
 		tools.declinedExpression++
-		return nil, false, nil
+		return groupOutput{}, false, nil
 	}
 	mark := m.mark()
 	for k := range r.source.blocks {
@@ -480,15 +459,15 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) ([]storedRow, bool, 
 		if !g.evaluateKeys(r, active) || !r.evaluate(active) {
 			tools.replayed++
 			m.rewind(mark)
-			return nil, false, nil
+			return groupOutput{}, false, nil
 		}
 		if !g.prepare(r, *active, n) {
 			tools.declinedBudget++
 			m.rewind(mark)
-			return nil, false, nil
+			return groupOutput{}, false, nil
 		}
 		if err := g.accumulate(r, n); err != nil {
-			return nil, false, err
+			return groupOutput{}, false, err
 		}
 	}
 	tools.grouped++

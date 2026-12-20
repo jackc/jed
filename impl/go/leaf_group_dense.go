@@ -421,7 +421,7 @@ func (p *groupFold) materializeDense(groups []laneGroup, register func(int), m *
 
 // Fixed-size groups created during the dense fold share scratch accumulators
 // at emission. Earlier groups, decimals and float folds keep their own prefix state.
-func (p *groupFold) finalizeDense(i int, g *laneGroup, zone zoneRef, m *costMeter) (storedRow, error) {
+func (p *groupFold) finalAccs(i int, g *laneGroup, zone zoneRef, m *costMeter) ([]*acc, error) {
 	a := g.accs
 	if a == nil {
 		if p.dense.scratch == nil {
@@ -435,7 +435,18 @@ func (p *groupFold) finalizeDense(i int, g *laneGroup, zone zoneRef, m *costMete
 	if err := p.mergeDense(i, g, a, m); err != nil {
 		return nil, err
 	}
-	return finalizeGroup(g.keys(), a)
+	return a, nil
+}
+
+func (c *denseColumn) statsAt(i int) groupStats[uint64] {
+	switch c.width {
+	case 2:
+		return c.stats16[i].widen()
+	case 4:
+		return c.stats32[i].widen()
+	default:
+		return c.stats64[i]
+	}
 }
 
 func (p *groupFold) mergeDense(i int, g *laneGroup, accs []*acc, m *costMeter) error {
@@ -450,15 +461,7 @@ func (p *groupFold) mergeDense(i int, g *laneGroup, accs []*acc, m *costMeter) e
 		if len(c.specs) == 0 || c.floating && c.values {
 			continue
 		}
-		var s groupStats[uint64]
-		switch c.width {
-		case 2:
-			s = c.stats16[i].widen()
-		case 4:
-			s = c.stats32[i].widen()
-		default:
-			s = c.stats64[i]
-		}
+		s := c.statsAt(i)
 		if s.count == 0 {
 			continue
 		}

@@ -2136,3 +2136,73 @@ other controls took 0.1–2.0% longer, with the largest increase on a
 materialized text sort. Their allocation counts stayed flat. All 126
 paired comparisons matched checksums, row totals, iteration counts
 and fingerprints. The benchmark executable's code grew by 6,880 bytes.
+
+## Resident group results
+
+A completed, resident single grouping set can publish its synthetic
+slots (keys followed by aggregate results, including hidden ORDER BY
+aggregates) in owned blocks. Preserve first-appearance order and finish
+every group before selecting any output, even with LIMIT 0. Dense
+integer statistics with no earlier accumulator prefix can supply the
+final slots directly. Other groups merge their prefixes and run the
+ordinary finalizers in spec order. Small tables, unsupported layouts
+and HAVING keep the ordinary finalization path.
+
+A bare reference to a synthetic slot can reuse that slot in the
+position sorter. Count every logical copy, including expression
+aliases and repeated sort keys, when checking the full sort against
+work_mem. If that phase could spill, pass the complete results in
+original order to the ordinary spools. Active query memory accounts
+retain the original admission and release schedule. The planner,
+EXPLAIN and the logical full-sort contract stay unchanged.
+
+Charge keys over all groups. For a small output window, select the
+prefix ending at OFFSET + LIMIT by stable group ordinal. Wider windows
+use the full position sort. Only the window reaches projection.
+
+The current threshold is 128 groups (half a block). Direct keys and
+fixed-layout results can use the same finalizer over packed scans,
+inline pipelines and owned inputs. This includes COUNT, integer SUM
+returning i64, floating SUM and AVG, and supported extrema. General
+numeric results, computed grouping or ordering keys, non-C ordering,
+cost ceilings, profiling and replayed pipeline inputs keep their
+existing paths. The prefix heap bounds the **positions**, while the
+complete typed result still occupies space proportional to the group
+count. When the prefix exceeds half the groups, the full position
+sort can use the same packed and radix paths as UNION ALL.
+
+### Group result measurements
+
+[Prepared-query measurements](../../bench/go-row-materialization/results/2026-12-20/ordered-groups.tsv)
+compare 58815a435 and this change on Linux amd64, CPU 0, Go 1.28rc1
+with cgo disabled. Each row shows medians of six alternating pairs
+including output checksumming. The main workload folds 100,000 rows
+into 16,384 sparse groups with two counts, SUM, MIN and MAX.
+
+| Query | Before ms | After ms | Speedup | Allocated MB, before → after |
+|---|---:|---:|---:|---:|
+| First ten by key | 7.99 | 2.99 | 2.67× | 18.38 → 10.12 |
+| First ten by SUM descending, then key | 14.83 | 2.83 | 5.23× | 24.68 → 10.26 |
+| Ten by descending key after OFFSET 12,000 | 10.19 | 2.95 | 3.46× | 18.38 → 10.25 |
+| First ten from an inline projection | 8.20 | 3.30 | 2.49× | 18.72 → 10.45 |
+| First ten from a materialized CTE | 8.14 | 3.67 | 2.22× | 19.74 → 11.48 |
+| All groups ordered by key | 10.46 | 5.72 | 1.83× | 22.56 → 14.43 |
+| All groups without ordering | 8.83 | 5.41 | 1.63× | 18.89 → 14.29 |
+| All 4,096 dense groups ordered by key | 2.36 | 1.45 | 1.63× | 5.11 → 3.17 |
+
+[Separate instrumented runs](../../bench/go-row-materialization/results/2026-12-20/ordered-group-traces.tsv)
+matched the timing runs' row totals and checksums. For the first query,
+16,384 synthetic row constructions and 49,152 spool pushes went away.
+The fold wrote all 16,384 groups directly and the output reader converted
+60 cells. Allocations fell from 32,974 to 653 per query. Full output
+still converts 98,304 cells. Inline and materialized inputs each have
+16,384 additional key conversions before finalization. The probes count
+function entries and omit internal copies.
+
+All 114 paired comparisons matched checksums, row totals, iterations
+and fingerprints. A longer series reproduced the 2.67× speedup for
+the first ten. The four-group control took 1.4% longer and the
+64-group control took 1.1% less time, both with unchanged allocation
+counts. The computed order control (`SUM(v) + 0`) took 1.1% longer
+and allocated 640 extra bytes before declining. The benchmark binary's
+code section grew by 11,808 bytes.

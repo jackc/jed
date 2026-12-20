@@ -122,6 +122,9 @@ scan/filter materialization and then decorate every row in input order. Only the
 rows. A collated LIMIT 0 still decorates every row and can raise the same sort-key error. The generic
 eager plain-SELECT seam applies the same selection to joins, SRFs, CTEs, derived relations, and
 non-streamable access paths. DISTINCT, aggregate/group, window, and set-operation sorts stay full.
+A full logical sort may select just the requested prefix of positions once the complete input
+is resident, provided it preserves full-sort admission and spill decisions, all evaluations and
+charges, and stable ties. This does not change the plan or its estimates.
 
 **The spill file is per-core and internal.** Because spill is not a §8 byte contract (results +
 cost are invariant — [§6](#6-determinism--cost-invariance)), the run file's bytes need only
