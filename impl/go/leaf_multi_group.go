@@ -19,6 +19,7 @@ type tupleGroups struct {
 	cols    []int
 	expr    *leafExpressions
 	index   map[string]int
+	fixed   *fixedGroupIndex
 	pending [256][]Value
 }
 
@@ -29,14 +30,30 @@ type tuplePart struct {
 }
 
 func newTupleGroups(cols []int, types []colType) *tupleGroups {
-	t := &tupleGroups{cols: cols, index: make(map[string]int)}
+	t := &tupleGroups{cols: cols}
 	t.parts = make([]tuplePart, len(cols))
+	var classes [3]layoutClass
+	fixed := len(cols) <= len(classes)
 	for j, c := range cols {
 		if c >= len(types) {
+			fixed = false // scalar expression evaluated one record at a time
 			continue
+		}
+		if fixed {
+			if layout, ok := types[c].Scalar.layout(); ok {
+				classes[j] = layout.class
+			} else {
+				fixed = false
+			}
 		}
 		t.parts[j].text = leafTextKey(&types[c])
 		t.parts[j].floating = leafFloatType(&types[c])
+	}
+	if fixed {
+		t.fixed = newFixedGroupIndex(classes[:len(cols)])
+	}
+	if t.fixed == nil {
+		t.index = make(map[string]int)
 	}
 	return t
 }
@@ -97,6 +114,22 @@ func (t *tupleGroups) appendValue(k Value, width int) int64 {
 
 // A record callback may have created groups on an earlier leaf.
 func (t *tupleGroups) seed(keys []Value, id int, regions []paxRegion, typed bool) {
+	if t.fixed != nil {
+		var key fixedGroupKey
+		for j, v := range keys {
+			if v.IsNull() {
+				key[3] |= 1 << j
+				continue
+			}
+			width := 8
+			if !typed {
+				width = regions[t.cols[j]].width
+			}
+			key[j] = packedGroupWord(v, width)
+		}
+		t.fixed.intern(key, id)
+		return
+	}
 	t.scratch = t.scratch[:0]
 	for j, k := range keys {
 		width := 0
@@ -180,8 +213,7 @@ func (part *tuplePart) value(l *paxLeaf, c, first, i int, types []colType) (Valu
 }
 
 // Materialize only first occurrences, preserving the original IEEE slots.
-func (t *tupleGroups) representative(l *paxLeaf, first, i int, types []colType) ([]Value, bool) {
-	keys := make([]Value, len(t.cols))
+func (t *tupleGroups) representative(l *paxLeaf, first, i int, types []colType, keys []Value) bool {
 	for j, c := range t.cols {
 		if c >= len(types) {
 			keys[j] = t.expr.row[c]
@@ -189,11 +221,11 @@ func (t *tupleGroups) representative(l *paxLeaf, first, i int, types []colType) 
 		}
 		v, ok := t.parts[j].value(l, c, first, i, types)
 		if !ok {
-			return nil, false
+			return false
 		}
 		keys[j] = v
 	}
-	return keys, true
+	return true
 }
 
 func (p *groupFold) prepareTuple(l *paxLeaf, first, end int, groups []laneGroup, selected [4]uint64, m *costMeter) bool {
@@ -209,6 +241,9 @@ func (p *groupFold) prepareTuple(l *paxLeaf, first, end int, groups []laneGroup,
 			t.parts[j].unpack(&l.regions[c], first, end)
 		}
 	}
+	if t.fixed != nil {
+		return p.probeFixedTuple(l, first, len(groups))
+	}
 	if t.expr != nil && !t.expr.begin(l, first, end, m) {
 		return false
 	}
@@ -222,8 +257,8 @@ func (p *groupFold) prepareTuple(l *paxLeaf, first, end int, groups []laneGroup,
 			p.hashCharge += size * costs.HashKey
 			id, found := t.index[string(t.scratch)]
 			if !found {
-				keys, ok := t.representative(l, first, i, types)
-				if !ok {
+				keys := make([]Value, len(t.cols))
+				if !t.representative(l, first, i, types, keys) {
 					return false
 				}
 				id = len(groups) + p.added

@@ -558,7 +558,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     keep [computed keys](spec/design/go-typed-execution.md#computed-grouping-keys)
     and aggregate slots in typed blocks through [HAVING and computed ordering](spec/design/go-typed-execution.md#having-and-computed-group-ordering)
     and project the selected groups. [Packed expression grouping](spec/design/go-typed-execution.md#typed-grouping-expressions-on-packed-leaves)
-    shares key evaluation and lookup with pipelines.
+    shares key evaluation and lookup with pipelines, including
+    [fixed-width composite keys](spec/design/go-typed-execution.md#fixed-width-composite-grouping-keys).
 
 ---
 

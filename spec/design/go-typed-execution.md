@@ -2393,3 +2393,72 @@ took 3.92 → 3.87 ms. The materialized CTE took 4.9% longer in the
 short run and 1.6% less time in the longer run. Direct-key ranking
 moved from 8.1% faster to 3.3% slower, with unchanged allocation
 counts. The benchmark executable's code section grew by 1,344 bytes.
+
+### Fixed-width composite grouping keys
+
+For packed scans and typed batches, bind a native tuple index when
+two or three components fit in three normalized words. Each integer,
+Boolean or float uses one word. A fixed decimal in a typed batch can
+use two coefficient words at the column's scale. Keep the byte index
+for text, wider tuples and scalar expression evaluation.
+
+Two non-NULL components of at most 32 bits each fit in one lookup
+word. Other non-NULL integer and float pairs use two words. A triple
+with two narrow components packs them into one word and retains the
+third in the other. Keep both words of a normalized float pair even
+when the original columns are single precision. For all remaining
+entries compare the full words and the NULL mask.
+Ignore the payload of every missing component. The key layout is
+constant for the lifetime of the index, including any groups seeded
+from the record reader. Floating-point keys retain their existing
+zero and NaN normalization.
+
+Visit selected positions in order. Record the first position of each
+new key, then copy its original components into one allocation shared
+by the window's new groups. Preserve the same logical entry and
+payload charges, including decimal hash work for every survivor.
+These private lookup words never reach results, storage or spill.
+
+### Composite grouping measurements
+
+[Prepared-query measurements](../../bench/go-row-materialization/results/2026-12-20/composite-group-keys.tsv)
+compare 08634f690 with this change on Linux amd64, CPU 0, Go 1.28rc1
+with cgo disabled. Times include checksumming and show medians of six
+alternating pairs. The ranking queries group 100,000 rows into 16,384
+groups and return ten, with COUNT, SUM, MIN and MAX. The inline case
+also adds one to the measure. The low-cardinality pair returns all 20
+groups. The decimal test groups 10,000 materialized rows.
+
+| Query | Before ms | After ms | Speedup | Allocations, before → after |
+|---|---:|---:|---:|---:|
+| Packed integer pair | 7.19 | 4.24 | 1.70× | 33,631 → 941 |
+| Inline projection | 7.43 | 4.38 | 1.70× | 33,797 → 1,094 |
+| Materialized CTE | 7.48 | 4.66 | 1.60× | 35,495 → 2,789 |
+| Nullable integer pair | 7.01 | 4.17 | 1.68× | 33,631 → 956 |
+| Two computed integers, ordered by key | 7.47 | 4.71 | 1.59× | 33,658 → 972 |
+| Bigint pair | 7.32 | 5.88 | 1.25× | 33,636 → 975 |
+| Double precision and integer, native tie breaker | 7.58 | 5.90 | 1.29× | 33,667 → 991 |
+| Three integers | 7.90 | 6.23 | 1.27× | 33,683 → 996 |
+| Low-cardinality smallint and integer | 2.36 | 1.01 | 2.33× | 306 → 265 |
+| Fixed decimal and integer | 0.78 | 0.72 | 1.08× | 5,904 → 3,261 |
+
+[Instrumented runs](../../bench/go-row-materialization/results/2026-12-20/composite-group-key-traces.tsv)
+matched the timed output. The packed, inline and materialized integer
+pairs each eliminated 100,000 byte tuple encodings. The nullable
+case took the one-word path 98,457 times. Bigint pairs and integer
+triples used two words throughout. Allocated bytes per query fell
+from 12.65 to 11.81 MB for the packed integer pair and 12.79 to
+12.48 MB for bigints. The retained decimal pair used the larger
+key with its high coefficient word. Allocation volume rose from
+1.13 to 1.18 MB even though allocation count fell.
+
+When the projected float cast to text also provided the sort key,
+the bounded sorter still pushed 49,152 rows into spools and total
+time barely changed (20.11 → 20.07 ms). Giving the cast a separate
+alias lets ORDER BY refer to the numeric column in the native tie
+breaker case above. These queries have different sort semantics.
+
+All 108 paired comparisons matched on checksums, row totals,
+fingerprints and iteration counts. Text, mixed text and single-key
+controls ranged from 1.3% faster to 0.3% slower. The benchmark
+executable's code section grew by 5,376 bytes.

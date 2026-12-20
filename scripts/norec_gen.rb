@@ -7772,7 +7772,7 @@ end
 def gen_leaf_multi_group(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
-           query.aggregates query.group_by query.group_by_expr query.order_by query.order_by_expr
+           query.aggregates query.aggregate_filter query.group_by query.group_by_expr query.order_by query.order_by_expr
            query.logical_connectives query.comparison_order expr.like expr.text_concat types.i32
            types.text types.f64 null.three_valued]
   out = header(seed, req, "mixed key tuples versus computed group keys")
@@ -7799,6 +7799,19 @@ def gen_leaf_multi_group(seed)
     sql = "SELECT n, #{key}, x, count(*), count(#{key}), count(n), sum(v), min(v), max(v) " \
           "FROM t WHERE v >= 0 OR k LIKE '東%' GROUP BY x, #{key}, n ORDER BY n, #{key}, x"
     q(out, "ITRIIIIII", sql, expected)
+  end
+  # Compare both native tuple widths with an ordinary filtered fold.
+  # The independently generated groups retain each NULL position.
+  [["n, v", [3, 4], "II"], ["n, x, v", [3, 2, 4], "IRI"]].each do |keys, slots, signature|
+    groups = kept.group_by { |row| row.values_at(*slots) }
+    expected = groups.sort_by { |key, _| key.map { |a| [a.nil? ? 1 : 0, a] } }.flat_map do |key, rs|
+      [*key, rs.size, rs.sum(&:last)].map(&str)
+    end
+    ["", " FILTER (WHERE TRUE)"].each do |filter|
+      sql = "SELECT #{keys}, count(*)#{filter}, sum(v) FROM t WHERE v >= 0 OR k LIKE '東%' " \
+            "GROUP BY #{keys} ORDER BY #{keys}"
+      q(out, signature + "II", sql, expected)
+    end
   end
   out.join("\n") + "\n"
 end

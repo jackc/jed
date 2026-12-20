@@ -36,7 +36,7 @@ func TestLeafGroupExprPreflight(t *testing.T) {
 				p.tuple = newTupleGroups(plan.groupKeys, types)
 				p.tuple.expr = x
 			} else {
-				p.initBatchIndex(&k.keys, &k.batch, plan.groupKeys, types)
+				p.initBatchIndex(&k.keys, &k.batch, plan.groupKeys)
 			}
 			m := newMeterWithLimit(budget)
 			if !p.eligible(l) {
@@ -148,7 +148,7 @@ func TestLeafGroupTypedKeyPrefix(t *testing.T) {
 			t.Fatal("expected one shared input")
 		}
 		p := groupFold{key: 1, types: types, nativeKeys: k, leafFilter: leafFilter{predicate: -1}}
-		p.initBatchIndex(&k.keys, &k.batch, cols, types)
+		p.initBatchIndex(&k.keys, &k.batch, cols)
 		group := func(v Value) laneGroup {
 			if len(cols) == 1 {
 				return laneGroup{key: v}

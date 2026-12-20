@@ -43,10 +43,22 @@ func (k *typedGroupKeys) bind(program *typedExpressions, plan *selectPlan, types
 	return true
 }
 
-func (p *groupFold) initBatchIndex(k *typedGroupKeys, b *typedBatch, cols []int, types []colType) {
+func (p *groupFold) initBatchIndex(k *typedGroupKeys, b *typedBatch, cols []int) {
 	class := b.columns[k.roots[0].slot].class
 	if len(cols) > 1 || class == layoutDecimal {
-		p.tuple = newTupleGroups(cols, types)
+		t := &tupleGroups{cols: cols}
+		t.parts = make([]tuplePart, len(cols))
+		var classes [3]layoutClass
+		if len(cols) <= len(classes) {
+			for j, x := range k.roots {
+				classes[j] = b.columns[x.slot].class
+			}
+			t.fixed = newFixedGroupIndex(classes[:len(cols)])
+		}
+		if t.fixed == nil {
+			t.index = make(map[string]int)
+		}
+		p.tuple = t
 	} else if class == layoutVarbytes {
 		p.text = &textGroups{index: make(map[string]int)}
 	}
@@ -68,6 +80,9 @@ func (p *groupFold) probeBatchKeys(k *typedGroupKeys, b *typedBatch, groups []la
 	if t := p.tuple; t != nil {
 		for j, x := range k.roots {
 			t.parts[j].loadColumn(&b.columns[x.slot], b.rows)
+		}
+		if t.fixed != nil {
+			return p.probeFixedTuple(nil, 0, len(groups))
 		}
 		for j, w := range d.selected {
 			for mask := bits.Reverse64(w); mask != 0; mask &= mask - 1 {

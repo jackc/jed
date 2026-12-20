@@ -198,7 +198,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 	r.cost += g.keyExprs.cost
 	d := &denseGroups{null: -1}
 	f := &groupFold{dense: d, specs: g.plan.aggSpecs, types: r.operands}
-	f.initBatchIndex(&g.keyExprs, &r.batch, g.plan.groupKeys, types)
+	f.initBatchIndex(&g.keyExprs, &r.batch, g.plan.groupKeys)
 	bySlot := make(map[int]int)
 	for i, x := range r.roots {
 		if x == nil {

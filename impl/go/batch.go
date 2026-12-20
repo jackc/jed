@@ -686,7 +686,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				groupedFold = &groupFold{decimalGrowth: fold.decimalGrowth, leafFilter: fold.leafFilter, key: keyIdx, types: fold.types, specs: fold.specs, operands: fold.operands, extrema: fold.extrema}
 				if native != nil {
 					groupedFold.nativeKeys = native
-					groupedFold.initBatchIndex(&native.keys, &native.batch, gset.keyCols, store.colTypes)
+					groupedFold.initBatchIndex(&native.keys, &native.batch, gset.keyCols)
 				} else if len(keys) > 1 || expr != nil {
 					groupedFold.tuple = newTupleGroups(gset.keyCols, store.colTypes)
 					groupedFold.tuple.expr = expr

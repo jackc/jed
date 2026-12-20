@@ -307,3 +307,65 @@ abc
 -100
 NULL
 9
+
+# NULL in either slot and the all-NULL key repeat across packed windows.
+query III nosort
+SELECT k,v,count(*) FROM t WHERE id>13 GROUP BY k,v ORDER BY count(*) DESC,k NULLS FIRST,v NULLS FIRST LIMIT 5
+----
+217088
+NULL
+4
+434176
+NULL
+4
+651264
+NULL
+4
+868352
+NULL
+4
+1085440
+NULL
+4
+
+# The projection changes the input order and the outer query groups on
+# three positions. Some groups share an integer prefix.
+query IIII nosort
+SELECT a,b,c,count(*) FROM (SELECT v+1 AS a,k/4096 AS b,id%3 AS c FROM t) d GROUP BY b,a,c ORDER BY count(*) DESC,b NULLS FIRST,a NULLS FIRST,c LIMIT 4
+----
+NULL
+53
+2
+2
+NULL
+106
+1
+2
+NULL
+159
+0
+2
+NULL
+212
+2
+2
+
+# The same integer pair is read from retained blocks with a local filter.
+query III nosort
+WITH c AS MATERIALIZED (SELECT k,v,id FROM t) SELECT k,v,count(*) FROM c WHERE id>13 GROUP BY k,v ORDER BY count(*) DESC,k NULLS FIRST,v NULLS FIRST LIMIT 5
+----
+217088
+NULL
+4
+434176
+NULL
+4
+651264
+NULL
+4
+868352
+NULL
+4
+1085440
+NULL
+4
