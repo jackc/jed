@@ -7378,6 +7378,16 @@ def gen_leaf_relation(seed)
   ["k", "k+0"].each do |key|
     q(out, "I", "#{with} SELECT id FROM c ORDER BY #{key} DESC NULLS FIRST,id DESC OFFSET 1060", tail)
   end
+  # Narrow nullable ranks need one or two stable byte passes. The identity
+  # expression uses the row sorter over the same materialized input.
+  [101, 1009].each do |mod|
+    ranks = "WITH d AS MATERIALIZED (SELECT id,k%#{mod} AS r FROM t)"
+    ranked = rows.sort_by { |id, k,| [k.nil? ? 0 : 1, k.to_i.remainder(mod), -id] }
+    tail = ranked.drop(1060).map { |row| row.first.to_s }
+    ["r", "r+0"].each do |key|
+      q(out, "I", "#{ranks} SELECT id FROM d ORDER BY #{key} NULLS FIRST,id DESC OFFSET 1060", tail)
+    end
+  end
   # Compare native membership with computed projections that force ordinary
   # row keys. The filter changes which block contributes the first copy.
   filtered = rows.select { |id,| id >= 253 }

@@ -4251,11 +4251,15 @@ spools on disk. All return ten rows. Keep the shared named window and
 partition pushdown pair as controls for other window plans.
 
 The [compact key controls](go-typed-execution.md#compact-sort-keys)
-(`control_key_*`) order a materialized CTE of 10,000 rows and use
+(`control_key_*`) normally order a materialized CTE of 10,000 rows and use
 OFFSET 9990 to force the full sort with only ten output conversions.
 Compare the nullable integer pair with the matching window control,
 and include unique integers, wide signed values, floats and text with
 a shared prefix. Keep small top-K and ordered-input controls alongside.
+The [radix controls](go-typed-execution.md#radix-sorting-packed-keys)
+extend this set to 512, 1,024 and 60,000 rows. Include reverse order,
+a single distant outlier, and a top-K heap retaining 4,000 positions
+to exercise the cases where byte passes can lose their advantage.
 
 The [Go executor audit](../../bench/go-row-materialization/results/2026-12-18/report.md)
 includes paired timings, CPU and allocation profiles, a comparison-loop

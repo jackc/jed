@@ -1161,7 +1161,7 @@ positions) is already in order. Otherwise, for an eligible leading key:
 
 1. Reserve the low bits needed for the largest position in the **source**.
    A sparse partition can reference the last row of a much larger CTE.
-   Keep the sign bit clear and a separate bit for NULL placement.
+   Keep the sign bit clear and allow room for a NULL rank.
 2. Find the range of the non-NULL order words. Use sign-adjusted integers,
    Boolean bits, float total order (including zero and NaN normalization)
    or the first eight text bytes in big-endian order, padded with zeros.
@@ -1210,3 +1210,75 @@ the integer pair, and 62% and 22% on text. The matching-window profile
 attributed 30% to integer sort partitioning after packing. These are
 sampled shares of different totals, with only 400 ms of CPU samples
 in the new matching-window profile.
+
+### Radix sorting packed keys
+
+On 64-bit builds a stable byte sort can skip the ordinal digits when
+positions arrive in source order. Check this before packing because the
+top-K heap can return its survivors in arbitrary order. Place NULL just
+outside the non-NULL rank range, reserving zero for NULLS FIRST or the
+next rank above the maximum for NULLS LAST. Preserve the original
+precision of the packed key. The comparison sorter and radix sorter
+share packing, tie refinement and [sort accounting](memory.md#64-sort-state).
+
+Use radix for at least 1,024 positions when the rank takes at most 16 bits
+and the rank and source ordinal together fit in 32 bits. Otherwise keep
+the integer comparison sort. For example, 60,000 rows with a 16-bit
+rank fit. A larger source can still qualify with a shorter rank. Each
+window partition uses its own row count and the full source ordinal
+width. Already ordered input returns before packing, and a descending
+packed vector needs only a reversal.
+
+The low 32 bits of each slot hold the original packed item. Count the
+two rank bytes in a single scan using two 256-entry arrays of 32-bit
+counters (2 KiB total). The source ordinal has at most 31 bits so the
+counters also fit. Scatter by the low rank byte into the upper halves
+without disturbing the original input. For a one-byte rank shift the
+result down. Otherwise scatter the upper halves back to the low halves
+by the second byte, preserving unread upper halves, then clear them.
+Each scatter walks its input in order, preserving the ordinal on a tie.
+The sorter uses no extra heap buffer or per-row scratch allocation.
+
+#### Scratch tradeoff and measurements
+
+[Six trials](../../bench/go-row-materialization/results/2026-12-19/radix.tsv)
+cover all six execution orders of three Go 1.28rc1 builds on Linux
+amd64, CPU 0, cgo disabled. The baseline is `be13e242a`. The in-place
+build uses the upper halves as described above. An experimental build
+used a conventional second vector of `len(positions)` integers and one
+256-entry histogram, alternating vectors for each rank byte from least
+to most significant and copying back after an odd pass count. It kept
+the same size, source order and reversal checks but allowed wide ranks.
+Times are medians per complete SQL execution returning ten rows, in µs.
+Unless labeled otherwise the input has 10,000 rows.
+
+| Query | Baseline | In place | Second vector | Baseline / in place |
+|---|---:|---:|---:|---:|
+| Repeated nullable integer, descending secondary key | 585 | 321 | 320 | 1.82× |
+| Unique integer | 548 | 264 | 275 | 2.07× |
+| Unique integer, 60,000 rows | 3,663 | 1,571 | 1,647 | 2.33× |
+| ROW_NUMBER, matching final order | 642 | 373 | 375 | 1.72× |
+| ROW_NUMBER, different final order | 715 | 454 | 452 | 1.58× |
+| Unique integer, 1,024 rows | 42.8 | 41.9 | 41.1 | 1.02× |
+| Reverse order | 222 | 219 | 223 | 1.02× |
+| Wide bigint | 582 | 574 | 349 | 1.01× |
+| Double precision | 586 | 580 | 417 | 1.01× |
+| Text with shared prefixes | 1,171 | 1,168 | 882 | 1.00× |
+| Shuffled integers with one distant outlier | 549 | 542 | 343 | 1.01× |
+
+The first six improved in every trial in place. The 512-row, top-ten,
+4,000-survivor heap, small partition and ordered window controls moved
+by less than 1% each. All 252 comparisons across 21 queries matched
+checksums and row counts. Rounded median allocation counts stayed flat
+in place and executable code grew by 928 bytes. A separate 600-execution
+matching-window profile attributed 30 of 250 ms of CPU samples to radix
+passes. The previous build spent 120 of 400 ms in integer partitioning.
+
+The second vector adds eight bytes per position before allocator rounding.
+It cost one allocation of about 80 KiB at 10,000 rows and 472 KiB at
+60,000. Its gains on wide ranks are worth revisiting if a bounded buffer
+can be reused. Keep the packed comparison sort there for now to avoid
+a second allocation proportional to the row count. Forcing wide ranks
+into 15 bits to make space is sensitive to skew. In one exploratory run
+the outlier collapsed most keys into a single prefix, raising the time
+from 555 to 1,511 µs as the full comparator sorted that run again.

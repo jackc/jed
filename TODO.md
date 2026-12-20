@@ -527,6 +527,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     cover ROW_NUMBER over owned inputs and storage reuse in the blocking executor.
     [Compact sort keys](spec/design/go-typed-execution.md#compact-sort-keys)
     share the position vector across typed ORDER BY and ROW_NUMBER sorts.
+    [Radix sorting](spec/design/go-typed-execution.md#radix-sorting-packed-keys)
+    reuses spare bits for stable byte passes on narrow ranks.
 
 ---
 

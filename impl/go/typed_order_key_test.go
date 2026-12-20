@@ -2,6 +2,7 @@ package jed
 
 import (
 	"math"
+	"math/bits"
 	"slices"
 	"testing"
 )
@@ -43,6 +44,8 @@ func TestLeafTypedOrderKeys(t *testing.T) {
 			sparse = append(sparse, i)
 		}
 	}
+	unordered := slices.Clone(all)
+	slices.Reverse(unordered)
 	slices.Reverse(sparse)
 	for col := range src.types {
 		for flags := 0; flags < 8; flags++ {
@@ -51,7 +54,7 @@ func TestLeafTypedOrderKeys(t *testing.T) {
 				order = append(order, orderSlot{idx: 1, descending: true})
 			}
 			compare := src.positionCompare(order)
-			for _, input := range [][]int{all, sparse, sparse[:typedBatchRows], sparse[:typedBatchRows-1]} {
+			for _, input := range [][]int{all, unordered, sparse, sparse[:typedBatchRows], sparse[:typedBatchRows-1]} {
 				want, got := slices.Clone(input), slices.Clone(input)
 				slices.SortFunc(want, compare)
 				src.sortPositions(got, order, compare)
@@ -61,6 +64,32 @@ func TestLeafTypedOrderKeys(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// Exercise both digit boundaries, including the sign bit of an item
+// after it moves into the upper half. The input ordinals have holes.
+func TestLeafTypedRadixPositions(t *testing.T) {
+	if bits.UintSize != 64 {
+		t.Skip("packed sort requires 64-bit positions")
+	}
+	for _, top := range []int{1, 254, 255, 256, 257, 65534, 65535} {
+		width := 32 - bits.Len(uint(top))
+		input := make([]int, 4096)
+		for i := range input {
+			rank := (i * 7919) % (top + 1)
+			input[i] = rank<<width | i*16
+		}
+		input[len(input)-1] = top<<width | ((1 << width) - 1)
+		want, got := slices.Clone(input), slices.Clone(input)
+		slices.Sort(want)
+		allocs := testing.AllocsPerRun(5, func() {
+			copy(got, input)
+			radixPositions(got, width, top)
+		})
+		if allocs != 0 || !slices.Equal(got, want) {
+			t.Fatalf("top %d: %.1f allocations, matches integer sort %t", top, allocs, slices.Equal(got, want))
 		}
 	}
 }

@@ -9364,6 +9364,108 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "control_key_small"
+description = "Shuffled 512-row sort below the radix cutoff"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v OFFSET 502"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,(g*139)%521 FROM generate_series(1,512) g"
+]
+
+[[bench]]
+name = "control_key_large"
+description = "Shuffled 60,000-row sort with a 16-bit integer rank"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v OFFSET 59990"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,(g*7919)%60013 FROM generate_series(1,60000) g"
+]
+
+[[bench]]
+name = "control_key_reverse"
+description = "Reverse-ordered integer keys in a 10,000-row sort"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v OFFSET 9990"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,10001-g FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_key_heap"
+description = "Sort 4,000 heap survivors from 10,000 shuffled integer keys"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v LIMIT 10 OFFSET 3990"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,(g*7919)%10007-5003 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_key_skew"
+description = "Shuffled small integer keys with one distant outlier among 10,000 rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v OFFSET 9990"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,CASE WHEN g=1 THEN 2000000000 ELSE (g*7919)%10007-5003 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_key_cutoff"
+description = "Shuffled 1,024-row sort at the radix cutoff"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v FROM t) SELECT id FROM c ORDER BY v OFFSET 1014"
+warmup = 3
+iterations = 17
+seed = 6049
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS t",
+  "CREATE TABLE t (id integer PRIMARY KEY, v integer)",
+  "INSERT INTO t SELECT g,(g*139)%1031 FROM generate_series(1,1024) g"
+]
+
+[[bench]]
 name = "control_win_top"
 description = "Final order without a window on 10,000 rows"
 dataset = "scratch"
