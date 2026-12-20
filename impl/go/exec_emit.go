@@ -704,7 +704,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// bound seeks per outer row), so it is not materialized up front either — a placeholder (nil)
 	// holds its slot and the join loop re-materializes it per left row.
 	var native *typedReader
-	if len(plan.rels) == 1 && (plan.distinct || plan.rels[0].cte != nil || plan.rels[0].derived != nil || directCountDistinct(plan)) {
+	if len(plan.rels) == 1 && (plan.distinct || plan.rels[0].cte != nil || plan.rels[0].derived != nil || directCountDistinct(plan) || len(plan.groupKeys) > 0) {
 		var err error
 		native, err = db.readTyped(plan, env, meter)
 		if err != nil {

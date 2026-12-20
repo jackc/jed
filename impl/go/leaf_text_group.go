@@ -12,13 +12,6 @@ func leafTextKey(t *colType) bool {
 		t.Host == nil && t.Scalar.IsText() && t.Scalar.isClass(layoutVarbytes) && t.Scalar.usesClassEquality()
 }
 
-func textKeySize(v Value) int64 {
-	if v.kind == ValText {
-		return int64(len(v.str()))
-	}
-	return 0
-}
-
 // The text index, like the numeric direct index, may contain provisional
 // groups during preflight. A decline discards it and materializes only the
 // committed prefix. Codes belong to one leaf and cannot identify groups

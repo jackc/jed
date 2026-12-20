@@ -92,7 +92,7 @@ func (p *typedExpressions) bind(e *rExpr, types []colType, env *evalEnv) *typedE
 	case reColumn:
 		t := &types[e.index]
 		class, ok := typedLayout(t)
-		if !ok || class == layoutVarbytes {
+		if !ok || class == layoutVarbytes || class == layoutDecimal {
 			return nil
 		}
 		return p.input(e.index, class)

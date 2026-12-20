@@ -76,9 +76,6 @@ func (g *projectionLanes) keyBytes() int64 {
 func (g *projectionLanes) accepts(pk *packedLeaf) bool {
 	for _, c := range g.gather {
 		class, ok := typedLayout(&pk.colTypes[c])
-		if fixedDecimalColumn(&pk.colTypes[c]) {
-			class, ok = layoutDecimal, true
-		}
 		if !ok || !pk.dirs.acceptsTyped(c, class) {
 			return false
 		}

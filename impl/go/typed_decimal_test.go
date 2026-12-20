@@ -115,8 +115,8 @@ func TestTypedDecimalReaders(t *testing.T) {
 			{"WITH c AS MATERIALIZED (SELECT id,n*id AS v FROM t ORDER BY n,id LIMIT 600) SELECT sum(v) FROM c", 1, 0, false},
 			{"WITH c AS MATERIALIZED (SELECT id,n*id AS v FROM t UNION ALL SELECT id::bigint,id*n AS v FROM t) SELECT sum(v),max(id) FROM c", 1, 0, false},
 			{"WITH c AS MATERIALIZED (SELECT n*id AS v FROM t UNION ALL SELECT id*n AS v FROM t) SELECT sum(v) FROM c", 1, 0, false},
-			{cte + "SELECT DISTINCT w FROM c ORDER BY w", 0, 0, false},
-			{cte + "SELECT n,sum(w) FROM c GROUP BY n ORDER BY n", 0, 0, false},
+			{cte + "SELECT DISTINCT w FROM c ORDER BY w", 1, 0, false},
+			{cte + "SELECT n,sum(w) FROM c GROUP BY n ORDER BY n", 1, 0, false},
 			{"WITH c AS MATERIALIZED (SELECT v FROM t) SELECT sum(v) FROM c", 0, 0, false},
 		} {
 			before, batches := tools.readers, tools.pipelineBatches
@@ -324,6 +324,50 @@ func TestTypedDecimalCarry(t *testing.T) {
 		tools.relationsOff = false
 		if got != want || cost != wcost || !strings.HasPrefix(got, "cost ") {
 			t.Fatalf("%s: %s (%d), want %s (%d)", tc.sql, got, cost, want, wcost)
+		}
+	}
+}
+
+// Coefficients separated by multiples of 2^64 have the same low word.
+// Exercise both the packed scan and retained blocks, then force ordinary
+// spool and membership spill. Compare costs as well as representatives.
+func TestTypedDecimalKeys(t *testing.T) {
+	for _, file := range []string{"", "keys.jed"} {
+		s := laneSession(t, file, []string{
+			"CREATE TABLE t(id i32 PRIMARY KEY, w numeric(38,2), n numeric(8,-2), x numeric(4,2), tag text)",
+			"INSERT INTO t SELECT g,CASE WHEN g%13=0 THEN NULL ELSE (g%5-2)*184467440737095516.16 END,CASE WHEN g%7=0 THEN NULL ELSE (g%11-5)*100 END,(g%31-15)/100.0,CASE WHEN g%17=0 THEN NULL WHEN g%2=0 THEN '' ELSE 'x' END FROM generate_series(1,1103) g",
+		})
+		tools := s.engine.session.lane
+		const cte = "WITH c AS MATERIALIZED (SELECT id,w,n,x,tag FROM t) "
+		for _, sql := range []string{
+			"SELECT w,count(*),sum(id),min(n),max(n) FROM t GROUP BY w ORDER BY w",
+			"SELECT w,n,tag,count(*),sum(x) FROM t WHERE id>11 GROUP BY w,n,tag ORDER BY w,n,tag",
+			"SELECT DISTINCT w FROM t ORDER BY w",
+			"SELECT DISTINCT w,n,tag,w FROM t WHERE id>13 ORDER BY n,tag,w LIMIT 111 OFFSET 38",
+			"SELECT count(DISTINCT w) FROM t",
+			"SELECT count(DISTINCT x) FROM t WHERE n<0",
+			cte + "SELECT count(DISTINCT n) FROM c WHERE x<=0",
+			cte + "SELECT DISTINCT n,w FROM c ORDER BY w,n",
+			cte + "SELECT n,count(*),sum(w) FROM c GROUP BY n ORDER BY n",
+			"WITH c AS MATERIALIZED (SELECT x*id AS v FROM t) SELECT count(DISTINCT v) FROM c",
+			"WITH c AS MATERIALIZED (SELECT x*id AS v FROM t) SELECT v,count(*) FROM c GROUP BY v ORDER BY v",
+		} {
+			for _, budget := range []int{defaultWorkMem, 65536, 256} {
+				s.setWorkMemRaw(budget)
+				tools.typed = executionPaths{}
+				got, cost := laneMeteredOutcome(s, sql)
+				paths := tools.typed
+				tools.relationsOff = true
+				want, wcost := laneMeteredOutcome(s, sql)
+				tools.relationsOff = false
+				if got != want || cost != wcost || !strings.HasPrefix(got, "cost ") {
+					t.Fatalf("%s budget %d %s: %.120s (%d), want %.120s (%d), paths %+v", file, budget, sql, got, cost, want, wcost, paths)
+				}
+				used := paths.grouped + paths.distinct + paths.countDistinct
+				if budget == defaultWorkMem && used != 1 || file != "" && budget == 256 && used != 0 {
+					t.Errorf("%s %s: paths %+v", file, sql, paths)
+				}
+			}
 		}
 	}
 }

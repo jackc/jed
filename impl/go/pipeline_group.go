@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"encoding/binary"
 	"math"
 	"math/bits"
 )
@@ -208,7 +209,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 			expr = g.plan.groupExprs[col-len(types)]
 		}
 		x := r.bindProjection(expr, types, g.env)
-		if x == nil || r.batch.columns[x.slot].class == layoutDecimal {
+		if x == nil {
 			return false
 		}
 		g.keyExprs = append(g.keyExprs, x)
@@ -216,7 +217,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 	}
 	d := &denseGroups{null: -1}
 	f := &groupFold{dense: d, specs: g.plan.aggSpecs, types: r.operands}
-	if len(g.keys) > 1 {
+	if len(g.keys) > 1 || r.batch.columns[g.keyExprs[0].slot].class == layoutDecimal {
 		f.tuple = newTupleGroups(g.plan.groupKeys, types)
 	} else if r.batch.columns[g.keyExprs[0].slot].class == layoutVarbytes {
 		f.text = &textGroups{index: make(map[string]int)}
@@ -287,7 +288,7 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 	n := r.batch.rows
 	start := len(g.table)
 	f.added, f.keyBytes, f.hashCharge = 0, 0, 0
-	if len(g.keys) == 1 {
+	if f.tuple == nil {
 		key := &r.batch.columns[g.keyExprs[0].slot]
 		if f.text != nil {
 			for j, w := range active {
@@ -379,12 +380,12 @@ func (g *pipelineGroups) accumulate(r *typedReader, kept int) error {
 // Normalize each fixed-width column once per block.
 func (part *tuplePart) loadColumn(c *batchColumn, n int) {
 	part.column = c
-	if c.class != layoutVarbytes {
+	if c.class != layoutVarbytes && c.class != layoutDecimal {
 		c.groupWords(n, &part.words)
 	}
 }
 
-// Return the text payload bytes charged to this candidate. Framing
+// Return the logical payload bytes charged to this candidate. Framing
 // bytes are private to the map and never affect the logical charge.
 func (t *tupleKey) encodeBatch(i int) int64 {
 	t.scratch = t.scratch[:0]
@@ -396,6 +397,13 @@ func (t *tupleKey) encodeBatch(i int) int64 {
 			size += t.text(c.text[i])
 		} else if c.missing(i) {
 			t.scratch = append(t.scratch, 0)
+		} else if c.class == layoutDecimal {
+			// A position has one scale and width for the entire input.
+			t.word(uint64(c.i64[i]))
+			if len(c.i64) > typedBatchRows {
+				t.scratch = binary.LittleEndian.AppendUint64(t.scratch, uint64(c.i64[typedBatchRows+i]))
+			}
+			size += c.decimalBytes(i)
 		} else {
 			t.word(part.words[i])
 		}
@@ -431,6 +439,20 @@ func (g *pipelineGroups) finish() ([]storedRow, error) {
 		}
 	}
 	return rows, nil
+}
+
+// Decimal GROUP BY uses the ordinary scan and filter schedule. Only
+// the resident input representation changes (memory.md §5.4).
+func residentDecimalGroup(p *selectPlan, types []colType, m *costMeter) bool {
+	if !p.isAgg || len(p.groupKeys) == 0 || len(p.rels) != 1 || p.distinct || p.hasWindow || !typedConsumerShape(p, m) {
+		return false
+	}
+	for _, k := range p.groupKeys {
+		if k < len(types) && fixedDecimalColumn(&types[k]) {
+			return true
+		}
+	}
+	return false
 }
 
 // The sealed input can be traversed again. A speculative trap or a

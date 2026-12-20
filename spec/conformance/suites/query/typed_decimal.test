@@ -1,5 +1,5 @@
 # Signed fixed-width decimal columns across owned and borrowed batches.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.group_by, query.order_by_expr, expr.comparison_value, null.three_valued, query.cte, query.derived_table, query.table_alias, query.subquery_scalar, query.order_by, query.order_by_keys, query.limit, query.offset, query.aggregates, query.comparison_order, query.is_null, query.set_returning, expr.arithmetic, expr.decimal_arithmetic, expr.case, types.i32, types.decimal, types.decimal_signed_scale, cast.explicit
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.distinct, query.aggregate_distinct, query.group_by, query.order_by_expr, expr.comparison_value, null.three_valued, query.cte, query.derived_table, query.table_alias, query.subquery_scalar, query.order_by, query.order_by_keys, query.limit, query.offset, query.aggregates, query.comparison_order, query.is_null, query.set_returning, expr.arithmetic, expr.decimal_arithmetic, expr.case, types.i32, types.decimal, types.decimal_signed_scale, cast.explicit
 
 statement ok
 CREATE TABLE amounts (id i32 PRIMARY KEY, x numeric(38,0), y numeric(24,-3), z numeric(4,6))
@@ -254,3 +254,65 @@ WITH c AS MATERIALIZED (SELECT x*id AS v FROM amounts) SELECT sum(v-v),min(v),ma
 0
 -499999999999999999999999999999999999995
 399999999999999999999999999999999999996
+
+# Zero and -2^64 have equal low words. NULL belongs to a separate group.
+query DII nosort
+SELECT x,count(*),sum(id) FROM amounts GROUP BY x ORDER BY x NULLS FIRST
+----
+NULL
+1
+7
+-99999999999999999999999999999999999999
+1
+5
+-18446744073709551616
+1
+8
+0
+1
+6
+99999999999999999999999999999999999999
+4
+10
+
+query D nosort
+SELECT DISTINCT x FROM amounts ORDER BY x NULLS FIRST
+----
+NULL
+-99999999999999999999999999999999999999
+-18446744073709551616
+0
+99999999999999999999999999999999999999
+
+query I nosort
+SELECT count(DISTINCT x) FROM amounts
+----
+4
+
+# Negative scales, repeated key slots and a nullable second component.
+query I nosort
+WITH d AS MATERIALIZED (SELECT y,z FROM amounts) SELECT count(*) FROM (SELECT DISTINCT y,z,y FROM d) keys
+----
+7
+
+query I nosort
+SELECT count(DISTINCT c) FROM prices
+----
+27
+
+query DII nosort
+WITH d AS MATERIALIZED (SELECT c,id FROM prices) SELECT c,count(*),count(id) FROM d GROUP BY c ORDER BY c NULLS FIRST LIMIT 2
+----
+NULL
+157
+157
+-13.00
+35
+35
+
+# A computed column has a single scale across all blocks and readers.
+query II nosort
+WITH d AS MATERIALIZED (SELECT price*quantity AS v FROM items) SELECT (SELECT count(DISTINCT v) FROM d),(SELECT count(*) FROM (SELECT DISTINCT v FROM d) k)
+----
+193
+194

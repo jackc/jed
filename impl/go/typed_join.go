@@ -79,22 +79,31 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 	if len(store.colTypes) > maxTypedSlots {
 		return nil
 	}
-	distinct := (directDistinct(p) || directCountDistinct(p)) && db.explainActual == nil && !db.laneTools().relationsOff && !m.queryMemoryActive() && m.canBatchCosts()
-	if !distinct && !db.typedJoinEligible(p, m) {
+	single := (directDistinct(p) || directCountDistinct(p) || residentDecimalGroup(p, store.colTypes, m)) &&
+		db.explainActual == nil && !db.laneTools().relationsOff && !m.queryMemoryActive() && m.canBatchCosts()
+	if !single && !db.typedJoinEligible(p, m) {
 		return nil
 	}
 	var inputs typedExpressions
+	// Only these slots contribute variable bytes to spool admission.
+	var payload []int
 	for j := range store.colTypes {
 		class, ok := typedLayout(&store.colTypes[j])
-		if !ok {
+		if !ok || class == layoutDecimal && !single {
 			return nil
 		}
 		if !pushed && (j >= len(mask) || mask[j]) {
-			inputs.input(j, class)
+			x := inputs.input(j, class)
+			if class == layoutDecimal {
+				inputs.batch.columns[x.slot].initDecimal(&store.colTypes[j])
+			}
+			if class == layoutVarbytes || class == layoutDecimal {
+				payload = append(payload, x.slot)
+			}
 		}
 	}
 	reader := &typedReader{}
-	if distinct {
+	if single {
 		reader = bindTypedReader(p, env, store.colTypes)
 		if reader == nil {
 			return nil
@@ -115,11 +124,8 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 			inputs.load(n.packed.dirs, start, rows)
 			for i := range rows {
 				size := out.native.source.rowBytes()
-				for _, in := range inputs.inputs {
-					c := &inputs.batch.columns[in.expr.slot]
-					if c.text != nil {
-						size += int64(len(c.text[i]))
-					}
+				for _, slot := range payload {
+					size += inputs.batch.columns[slot].payloadBytes(i)
 				}
 				ok, err := out.admitTyped(size)
 				if err != nil || !ok {

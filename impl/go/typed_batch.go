@@ -133,6 +133,9 @@ func leafBool(t *colType) bool {
 // This is the common boundary for SQL expression inputs. A class may
 // support a raw storage operation without supporting built-in arithmetic.
 func typedLayout(t *colType) (layoutClass, bool) {
+	if fixedDecimalColumn(t) {
+		return layoutDecimal, true
+	}
 	if leafBool(t) {
 		return layoutBool, true
 	}

@@ -443,7 +443,7 @@ exceeds work_mem, use the ordinary spill operators before charging keys.
 This representation is private to resident batches with cost and memory
 ceilings disabled. The set cannot outgrow the projected rows under
 the size schedule because ENTRY and ROW have the same charge.
-Each candidate still pays for all text payloads, including repeated
+Each candidate still pays for all text and decimal payloads, including repeated
 columns and duplicate rows. The spill-capable row executor builds its
 ordinary canonical key once per membership test and retains the same
 entry accounting and scratch format.
@@ -707,8 +707,9 @@ a direct column through projection, including aliases. The 2-, 4- and
 8-byte slots use one signed word per row. A 16-byte slot adds a second
 word in the same backing array. This leaves the block header size
 unchanged. Readers can test NULL, order positions, compare signed
-coefficients and feed COUNT, SUM, AVG, MIN and MAX. Decimal grouping
-keys, DISTINCT and join keys continue to use ordinary evaluation.
+coefficients and feed COUNT, SUM, AVG, MIN and MAX. Resident grouping
+and DISTINCT can also use these slots as keys. Decimal join keys
+continue to use ordinary evaluation.
 
 Compare a fixed coefficient with another fixed coefficient, an integer
 or a representable constant. Charge [decimal work](cost.md) using
@@ -739,6 +740,73 @@ The grouped fold NoREC checks compare filtered extrema with independent
 aggregate FILTERs. [Go tests](../../impl/go/typed_decimal_test.go)
 compare signed endpoints and alignment charges with limb arithmetic,
 check parameter binding, and exercise spill and failure boundaries.
+
+### Resident fixed decimal keys
+
+Use the signed coefficient for equality within one fixed-scale key
+position. Every block of an input shares that position's scale, including
+when a producer computes a decimal column. Compare both words of wide
+slots. Keep NULL separate from zero and preserve the first source value
+for output. Tuple keys frame each coefficient with a presence tag in the
+existing grouping scratch. Scale alignment is unnecessary within a slot.
+An unconstrained numeric column still needs ordinary decimal equality.
+
+Apply this to direct GROUP BY keys, SELECT DISTINCT and a single
+COUNT(DISTINCT column) over resident blocks. COUNT ignores NULL.
+Charge [hash work](cost.md) for each candidate's logical decimal
+payload, including repeated positions and the integer zeros supplied by
+a negative scale. Include the payload in input spool admission, retained
+group entries, membership bounds and sort charges. If an input spills,
+transfer the resident prefix in order. If the group or membership state
+could exceed its budget, use the ordinary bounded fold.
+
+Keep the [shared execution choice](memory.md#54-lanes) for decimal
+group keys. Base scans collect the ordinary input in typed blocks and
+complete filtering before grouping. Derived tables and CTEs can reuse
+their owned blocks. The streaming group lane has a different reservation
+and evaluation schedule and retains its existing eligibility.
+
+[Shared cases](../conformance/suites/query/typed_decimal.test) include
+zero and −2⁶⁴, which have identical low words, and two readers of one
+materialized product. The grouped fold NoREC checks compare different
+physical widths against computed projections and aggregate FILTERs.
+[Go tests](../../impl/go/typed_decimal_test.go) compare results and
+charges with ordinary execution and check the transition to spill.
+
+### Resident decimal key measurements
+
+[Paired SQL results](../../bench/go-row-materialization/results/2026-12-20/decimal-keys.tsv)
+compare against `0265894b3`. Each row shows medians from six alternating
+pairs on 10,000 inputs, Go 1.28rc1 with CGO disabled, Linux amd64,
+CPU 0 of an Intel Core Ultra 9 285K. The nullable single keys have 101
+non-NULL values. The wide coefficients are multiples of 2⁶⁴. The two
+SELECT DISTINCT queries count the non-NULL survivors so both have the
+same output size. Only the ordered one sorts the survivors.
+
+| Query | Before | After | Speedup | Allocated bytes before → after |
+|---|---:|---:|---:|---:|
+| GROUP BY 8-byte decimal | 2,057 µs | 598 µs | 3.44× | 3,362,680 → 742,639 |
+| GROUP BY 16-byte decimal | 3,334 µs | 638 µs | 5.22× | 4,685,070 → 750,407 |
+| GROUP BY 10,000 unique wide keys | 8,681 µs | 3,720 µs | 2.33× | 13,643,793 → 10,049,818 |
+| GROUP BY decimal and integer in a CTE | 3,766 µs | 969 µs | 3.88× | 4,534,185 → 1,532,029 |
+| SELECT DISTINCT | 2,887 µs | 541 µs | 5.33× | 4,938,062 → 574,186 |
+| SELECT DISTINCT with ORDER BY | 2,911 µs | 541 µs | 5.38× | 4,946,841 → 589,298 |
+| COUNT(DISTINCT) | 3,176 µs | 482 µs | 6.59× | 4,603,721 → 548,656 |
+| COUNT(DISTINCT) on unique wide keys | 4,053 µs | 784 µs | 5.17× | 6,503,498 → 1,135,689 |
+| COUNT(DISTINCT) on a materialized product | 2,085 µs | 606 µs | 3.44× | 1,566,173 → 242,546 |
+
+All nine improved in every pair. COUNT(DISTINCT) on repeated keys went
+from 112,694 allocations to 320. Unique groups still need one output
+representative and aggregate state per input. The executable's code
+section grew by 1,120 bytes (0.01%). All 162 comparisons matched on
+checksums, row counts and fingerprints.
+
+The base scan identifies slots with variable payload charges at bind
+time. In six longer pairs, integer DISTINCT and COUNT(DISTINCT) on
+base tables ran 2.0% and 2.4% faster. The integer and mixed-tuple CTE
+DISTINCT controls each took 1.0% longer. A derived decimal SUM took
+1.4% longer after running 1.3% faster in the short series. The other
+four controls ranged from 0.9% to 0.1% faster.
 
 ### Fixed decimal arithmetic
 

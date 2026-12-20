@@ -4011,6 +4011,20 @@ def gen_grouped_fold(seed)
     values = chunk.map { |id, _, _, v, d| "(#{id}, #{cents.call(d)}, #{str.call(v)}, #{cents.call(d)})" }
     stmt(out, "INSERT INTO amounts VALUES #{values.join(', ')}")
   end
+  # Narrow and wide columns carry the same cents. Compare keyed batches
+  # with aggregate FILTER and computed DISTINCT keys on the row path.
+  buckets = rows.group_by(&:last)
+  grouped = buckets.keys.sort_by { |d| sort_key.call([d]) }.flat_map do |d|
+    [cents.call(d), buckets[d].size.to_s, buckets[d].map(&:first).sum.to_s]
+  end
+  q(out, "DII", "SELECT w,count(*),sum(id) FROM amounts GROUP BY w ORDER BY w", grouped)
+  q(out, "DII", "SELECT x,count(*) FILTER (WHERE TRUE),sum(id) FROM amounts GROUP BY x ORDER BY x", grouped)
+  keys = buckets.keys.sort_by { |d| sort_key.call([d]) }.map { |d| cents.call(d) }
+  q(out, "D", "WITH c AS MATERIALIZED (SELECT w FROM amounts) SELECT DISTINCT w FROM c ORDER BY w", keys)
+  q(out, "D", "SELECT DISTINCT x+0 FROM amounts ORDER BY x+0", keys)
+  distinct = [buckets.keys.compact.size.to_s]
+  q(out, "I", "SELECT count(DISTINCT w) FROM amounts", distinct)
+  q(out, "I", "SELECT count(DISTINCT x) FILTER (WHERE TRUE) FROM amounts", distinct)
   # Fold the signed cents directly and through two levels of grouped
   # totals. NULL-only partitions contribute no value to the outer sum.
   total = [cents.call(sum.call(rows.map(&:last)))]

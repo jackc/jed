@@ -1961,7 +1961,7 @@ func (g *laneGroup) keys() []Value {
 func keyPayload(keys []Value) int64 {
 	var size int64
 	for _, k := range keys {
-		size += textKeySize(k)
+		size += memPayloadBytes(k)
 	}
 	return size
 }
@@ -1970,7 +1970,7 @@ func (g *laneGroup) payload() int64 {
 	if g.tuple != nil {
 		return keyPayload(g.tuple)
 	}
-	return textKeySize(g.key)
+	return memPayloadBytes(g.key)
 }
 
 // laneGroupHandover moves the lane's in-memory groups (in creation order) into the spill structures —

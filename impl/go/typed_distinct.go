@@ -121,6 +121,7 @@ func (r *typedReader) deduplicate(m *costMeter) error {
 		keys = []*rExpr{r.countKey}
 	}
 	words := make(map[uint64]struct{})
+	decimals := make(map[u128]struct{})
 	spans := make(map[string]struct{})
 	var tuple tupleKey
 	if len(keys) > 1 {
@@ -141,7 +142,7 @@ func (r *typedReader) deduplicate(m *costMeter) error {
 			for j, e := range keys {
 				tuple.parts[j].loadColumn(&block.columns[e.index], block.rows)
 			}
-		} else if first.class != layoutVarbytes {
+		} else if first.class != layoutVarbytes && first.class != layoutDecimal {
 			first.groupWords(block.rows, &fixed)
 		}
 		for j, w := range sel {
@@ -163,6 +164,11 @@ func (r *typedReader) deduplicate(m *costMeter) error {
 					key := first.text[i]
 					m.Charge(int64(len(key)) * costs.HashKey)
 					inserted = insertDistinctBytes(spans, key)
+				case first.class == layoutDecimal:
+					m.Charge(first.decimalBytes(i) * costs.HashKey)
+					before := len(decimals)
+					decimals[first.words(i)] = struct{}{}
+					inserted = len(decimals) != before
 				default:
 					// A word assignment needs only one map probe, even on a miss.
 					before := len(words)

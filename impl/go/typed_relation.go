@@ -459,8 +459,8 @@ func (db *engine) readTypedInput(p *selectPlan, ordinal int, env *evalEnv, m *co
 	if types == nil {
 		return nil, nil
 	}
-	// The join and DISTINCT key encoders do not accept decimal words.
-	if len(p.rels) > 1 || p.distinct {
+	// The join key encoder does not accept decimal words.
+	if len(p.rels) > 1 {
 		for j := range types {
 			if types[j].DecSlot != 0 {
 				return nil, nil
@@ -847,13 +847,6 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 	if len(p.groupSets) != 1 || len(p.aggSpecs) > maxTypedSlots {
 		return false
 	}
-	// Decimal operands can use the dense fold, but the grouping index
-	// still needs its own key representation.
-	for _, k := range p.groupKeys {
-		if k < len(types) && fixedDecimalColumn(&types[k]) {
-			return false
-		}
-	}
 	r.operands = make([]colType, len(p.aggSpecs))
 	for j, spec := range p.aggSpecs {
 		if !vectorizedSpecEligible(&spec) {
@@ -1037,7 +1030,7 @@ func (r *typedReader) wholeFits(groups, seen *stateMap) bool {
 			return true
 		}
 		need := int64(r.count) * (memoryEntry + 3*memoryValue)
-		if r.source.types[r.countKey.index].Scalar.IsText() {
+		if t := &r.source.types[r.countKey.index]; t.Scalar.IsText() || t.DecSlot != 0 {
 			// All selected payload bytes bound the key without another scan.
 			need += r.retained - int64(r.count)*r.source.rowBytes()
 		}

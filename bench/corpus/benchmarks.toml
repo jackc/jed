@@ -11131,3 +11131,156 @@ setup_sql = [
   "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
   "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
 ]
+
+[[bench]]
+name = "control_dkey_group"
+description = "Group nullable decimal keys and sum integers"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(v)::text FROM (SELECT k,sum(n) AS v FROM amounts GROUP BY k) d"
+warmup = 4
+iterations = 45
+seed = 6220
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS amounts",
+  "CREATE TABLE amounts (id integer PRIMARY KEY, k numeric(12,2), w numeric(30,2), u numeric(30,2), n integer)",
+  "INSERT INTO amounts SELECT g,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)/100.0 END,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)*184467440737095516.16 END,g*184467440737095516.16,g%13-6 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_dkey_group_wide"
+description = "Group 16-byte decimals with matching low words"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(v)::text FROM (SELECT w,sum(n) AS v FROM amounts GROUP BY w) d"
+warmup = 4
+iterations = 45
+seed = 6221
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS amounts",
+  "CREATE TABLE amounts (id integer PRIMARY KEY, k numeric(12,2), w numeric(30,2), u numeric(30,2), n integer)",
+  "INSERT INTO amounts SELECT g,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)/100.0 END,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)*184467440737095516.16 END,g*184467440737095516.16,g%13-6 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_dkey_group_unique"
+description = "Group 10000 different wide decimal keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(v)::text FROM (SELECT u,sum(n) AS v FROM amounts GROUP BY u) d"
+warmup = 4
+iterations = 45
+seed = 6222
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS amounts",
+  "CREATE TABLE amounts (id integer PRIMARY KEY, k numeric(12,2), w numeric(30,2), u numeric(30,2), n integer)",
+  "INSERT INTO amounts SELECT g,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)/100.0 END,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)*184467440737095516.16 END,g*184467440737095516.16,g%13-6 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_dkey_group_tuple"
+description = "Group a retained decimal and integer pair"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT w,n FROM amounts) SELECT count(*),sum(v)::text FROM (SELECT w,n,count(*) AS v FROM c GROUP BY w,n) d"
+warmup = 4
+iterations = 45
+seed = 6223
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS amounts",
+  "CREATE TABLE amounts (id integer PRIMARY KEY, k numeric(12,2), w numeric(30,2), u numeric(30,2), n integer)",
+  "INSERT INTO amounts SELECT g,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)/100.0 END,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)*184467440737095516.16 END,g*184467440737095516.16,g%13-6 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_dkey_distinct"
+description = "Deduplicate nullable wide decimal keys before counting"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(w) FROM (SELECT DISTINCT w FROM amounts) d"
+warmup = 4
+iterations = 45
+seed = 6224
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS amounts",
+  "CREATE TABLE amounts (id integer PRIMARY KEY, k numeric(12,2), w numeric(30,2), u numeric(30,2), n integer)",
+  "INSERT INTO amounts SELECT g,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)/100.0 END,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)*184467440737095516.16 END,g*184467440737095516.16,g%13-6 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_dkey_order"
+description = "Order distinct nullable wide decimals before counting"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(w) FROM (SELECT DISTINCT w FROM amounts ORDER BY w) d"
+warmup = 4
+iterations = 45
+seed = 6225
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS amounts",
+  "CREATE TABLE amounts (id integer PRIMARY KEY, k numeric(12,2), w numeric(30,2), u numeric(30,2), n integer)",
+  "INSERT INTO amounts SELECT g,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)/100.0 END,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)*184467440737095516.16 END,g*184467440737095516.16,g%13-6 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_dkey_count"
+description = "Count distinct wide decimals with matching low words"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(DISTINCT w) FROM amounts"
+warmup = 4
+iterations = 45
+seed = 6226
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS amounts",
+  "CREATE TABLE amounts (id integer PRIMARY KEY, k numeric(12,2), w numeric(30,2), u numeric(30,2), n integer)",
+  "INSERT INTO amounts SELECT g,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)/100.0 END,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)*184467440737095516.16 END,g*184467440737095516.16,g%13-6 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_dkey_count_unique"
+description = "Count 10000 distinct wide decimal keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(DISTINCT u) FROM amounts"
+warmup = 4
+iterations = 45
+seed = 6227
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS amounts",
+  "CREATE TABLE amounts (id integer PRIMARY KEY, k numeric(12,2), w numeric(30,2), u numeric(30,2), n integer)",
+  "INSERT INTO amounts SELECT g,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)/100.0 END,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)*184467440737095516.16 END,g*184467440737095516.16,g%13-6 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_dkey_computed"
+description = "Count distinct products in a materialized CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT k*n AS v FROM amounts) SELECT count(DISTINCT v) FROM c"
+warmup = 4
+iterations = 45
+seed = 6228
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS amounts",
+  "CREATE TABLE amounts (id integer PRIMARY KEY, k numeric(12,2), w numeric(30,2), u numeric(30,2), n integer)",
+  "INSERT INTO amounts SELECT g,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)/100.0 END,CASE WHEN g%19=0 THEN NULL ELSE (g%101-50)*184467440737095516.16 END,g*184467440737095516.16,g%13-6 FROM generate_series(1,10000) g"
+]
