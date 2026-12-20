@@ -4038,6 +4038,13 @@ def gen_grouped_fold(seed)
              end
   q(out, "DDD", "SELECT sum(x * y), sum(x + y), sum(x - y) FROM amounts", expected)
   q(out, "DDD", "SELECT sum(x * y) FILTER (WHERE TRUE), sum(x + y), sum(x - y) FROM amounts", expected)
+  # Keep products in cents. Reversing the operands and using FILTER
+  # avoids the shared arithmetic and selection kernels in the reference.
+  products = rows.filter_map { |id, _, _, _, d| d * id if d && d * id > 0 }
+  expected = [products.size.to_s, cents.call(sum.call(products)), cents.call(products.min), cents.call(products.max)]
+  q(out, "IDDD", "SELECT count(*),sum(w*id),min(w*id),max(w*id) FROM amounts WHERE w*id>0", expected)
+  q(out, "IDDD", "WITH c AS MATERIALIZED (SELECT id,x FROM amounts) SELECT count(*),sum(x*id),min(x*id),max(x*id) FROM c WHERE x*id>0", expected)
+  q(out, "IDDD", "SELECT count(*) FILTER (WHERE x>0),sum(id*x) FILTER (WHERE x>0),min(id*x) FILTER (WHERE x>0),max(id*x) FILTER (WHERE x>0) FROM amounts", expected)
   out.join("\n") + "\n"
 end
 

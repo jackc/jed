@@ -14,7 +14,7 @@ import (
 const maxTypedSlots = 64
 
 type typedExpressions struct {
-	branchBound  int64 // maximum conditional work per row
+	branchBound  int64 // maximum variable work per row
 	nativeInputs bool  // read the bound columns directly, including simple comparisons
 	batch        typedBatch
 	inputs       []typedInput
@@ -62,9 +62,12 @@ func (p *typedExpressions) input(column int, class layoutClass) *typedExpr {
 	return x
 }
 
-// Direct references can also forward text and fixed decimals. Keep
-// them out of the typed integer and floating arithmetic binder.
+// Decimal expressions have a known scale in scratch. Direct references
+// can also forward text or fixed decimals without converting the input.
 func (p *typedExpressions) bindProjection(e *rExpr, types []colType, env *evalEnv) *typedExpr {
+	if decimalExpression(e) {
+		return p.decimalArithmetic(e, types, env, nil)
+	}
 	if e.kind == reColumn && e.kreg == nil {
 		t := &types[e.index]
 		if leafTextKey(t) {
@@ -387,6 +390,9 @@ func (x *typedExpr) evalInto(b *typedBatch, active *[4]uint64, out *batchColumn)
 		if rhs == nil {
 			return nil
 		}
+	}
+	if out.class == layoutDecimal {
+		return x.evalDecimal(b, active, out, a, rhs)
 	}
 	for j, word := range active {
 		if word == 0 {

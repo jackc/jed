@@ -99,6 +99,10 @@ func TestTypedDecimalReaders(t *testing.T) {
 			{"SELECT sum(w),avg(n) FROM (SELECT w,n FROM t UNION ALL SELECT w,n FROM t ORDER BY w DESC,n LIMIT 317 OFFSET 76) d", 1, 0, false},
 			{"SELECT sum(w) FROM (SELECT w FROM t UNION ALL SELECT n FROM t) d", 0, 0, false},
 			{cte + "SELECT min(w),max(n) FROM c", 1, 0, false},
+			{cte + "SELECT sum(w*id),avg(w*n),min(-(w+n)),max(w-n) FROM c WHERE w*n>0", 1, 0, false},
+			{cte + "SELECT w*id,n*(-0.123),dup+1.23456,abs(n) FROM c WHERE w*id>=n ORDER BY id LIMIT 33 OFFSET 266", 1, 0, false},
+			{"WITH c AS MATERIALIZED (SELECT id%7 AS k,w,n FROM t) SELECT k,min(w*n),max(w+1.0),avg(n-w),count(w*n),sum(w*n) FROM c GROUP BY k ORDER BY k", 1, 0, false},
+			{"SELECT sum(w*id),max(w*n) FROM (SELECT id,w,n FROM t ORDER BY id DESC LIMIT 900 OFFSET 37) d WHERE w*n>0", 0, 0, true},
 			{cte + "SELECT sum(w) FROM c WHERE w>0", 1, 0, false},
 			{cte + "SELECT count(*),min(w),max(n),avg(n) FROM c WHERE w>=n AND n<123.005", 1, 0, false},
 			{cte + "SELECT id,w>=n,n<id,0.00001<>w FROM c WHERE w<dup OR n<=w LIMIT 97 OFFSET 257", 1, 0, false},
@@ -164,6 +168,10 @@ func TestLeafTypedDecimalBudgets(t *testing.T) {
 	laneUnmeteredMatchesRowPath(t, s, "SELECT k,sum(c),max(b)"+fail+" GROUP BY k")
 	for _, q := range []string{
 		"SELECT count(*),min(a),max(b),min(c),max(c),sum(b),avg(c) FROM r WHERE a<b OR c>=a",
+		"SELECT count(a*b),sum(a*b),avg(a*b),min(a*b),max(a*b),sum(c*id-a) FROM r WHERE c*id>=a OR b IS NULL",
+		"SELECT k,min(c*id),max(c*id),sum(c*id),avg(a-b),count(c*id) FROM r WHERE b+1.02<0 GROUP BY k ORDER BY k",
+		"SELECT id,c*id,a*b-a,c*-2.00,c*id>=b FROM r WHERE c*id>=a ORDER BY id LIMIT 25 OFFSET 258",
+		"SELECT id,-a,c*id,b+0.02 FROM r WHERE c+id>0 LIMIT 19 OFFSET 267",
 		"SELECT k,count(b),min(b),max(c),sum(a),avg(b) FROM r WHERE c<>b GROUP BY k ORDER BY k",
 		"SELECT k,min(c),max(b),min(a) FROM r GROUP BY k ORDER BY k",
 		"SELECT id,c>=a,CASE WHEN b<0.15 THEN c>b ELSE c<a END FROM r WHERE a> -31.20 ORDER BY id LIMIT 23 OFFSET 300",
@@ -174,5 +182,102 @@ func TestLeafTypedDecimalBudgets(t *testing.T) {
 		}
 		laneCheckUnderBudgets(t, s, q)
 		laneSweepMaxCost(t, s, q, 2683)
+	}
+}
+
+// The first block cannot fit a product. Subsequent blocks can, so MIN
+// and MAX must compare them with the exact winners left by row replay.
+func TestLeafTypedDecimalReplay(t *testing.T) {
+	s := laneSession(t, "replay.jed", []string{
+		"CREATE TABLE items(id i32 PRIMARY KEY,price numeric(38,2),quantity i32)",
+		"INSERT INTO items SELECT g,CASE WHEN g=7 OR g=23 THEN 999999999999999999999999999999999999.99 ELSE g-500 END,CASE WHEN g=7 THEN -10 ELSE 10 END FROM generate_series(1,1049) g",
+	})
+	for _, q := range []string{
+		"SELECT min(price*quantity),max(price*quantity),sum(price*quantity),avg(price*quantity) FROM items",
+		"SELECT min(price*quantity),max(price*quantity),sum(price*quantity) FROM items WHERE id<>23",
+		"SELECT sum(price*quantity-price*quantity),max(price*quantity) FROM items WHERE id<>7",
+		"SELECT count(*) FROM items WHERE price*quantity>0",
+	} {
+		laneCheck(t, s, q)
+		sql := "WITH c AS MATERIALIZED (SELECT id,price,quantity FROM items) " + strings.Replace(q, "FROM items", "FROM c", 1)
+		for _, budget := range []int{256, defaultWorkMem} {
+			s.setWorkMemRaw(budget)
+			tools := s.engine.session.lane
+			before := tools.readers
+			got, cost := laneMeteredOutcome(s, sql)
+			if budget == defaultWorkMem && tools.readers == before {
+				t.Fatal("expected a typed reader", sql)
+			}
+			tools.relationsOff = true
+			want, wcost := laneMeteredOutcome(s, sql)
+			tools.relationsOff = false
+			if got != want || cost != wcost || !strings.HasPrefix(got, "cost ") {
+				t.Fatalf("%s: %s (%d), want %s (%d)", sql, got, cost, want, wcost)
+			}
+		}
+	}
+}
+
+// Check actual plan binding. All five uses must share one product, pay
+// five operator charges, and leave the replay plan untouched.
+func TestLeafTypedDecimalOperand(t *testing.T) {
+	s := laneSession(t, "", []string{"CREATE TABLE items(price numeric(12,2),quantity i32)"})
+	db := s.engine
+	stmt, err := db.parse("SELECT count(price*quantity),sum(price*quantity),avg(price*quantity),min(price*quantity),max(price*quantity) FROM items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := db.planSelect(stmt.Select, nil, nil, &paramTypes{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := []colType{{Scalar: scalarDecimal, DecSlot: 8, DecScale: 2}, {Scalar: scalarInt32}}
+	fold, ok := compileRangeFold(plan, types, nil, &evalEnv{exec: db})
+	if !ok || fold.operands == nil || len(fold.operands.roots) != 1 || fold.operands.roots[0].copies != 5 || plan.aggSpecs[0].operand.kind != reArith {
+		t.Fatal("expected a single shared decimal product")
+	}
+	col := fold.operands.roots[0].out
+	if col.class != layoutDecimal || col.decScale != 2 || len(col.i64) != 2*typedBatchRows {
+		t.Fatal("missing wide coefficient column")
+	}
+}
+
+// The signed slot limit is independent of SQL's numeric limits. Check
+// exact products, cancellation, alignment and work against the limb path.
+func TestTypedDecimalArithmetic(t *testing.T) {
+	values := []u128{{}, {1 << 63, 0}, {1<<63 - 1, ^uint64(0)}, signedWords(-1), signedWords(2), {1, 0}, pow10U128[38]}
+	for _, xs := range []int16{-1000, -2, 0, 7, 1000} {
+		for _, ys := range []int16{-2, 0, 4} {
+			for _, a := range values {
+				na, ma := a.signedMagnitude()
+				da := decimalFromWide(na, ma, int32(xs))
+				for _, b := range values {
+					nb, mb := b.signedMagnitude()
+					db := decimalFromWide(nb, mb, int32(ys))
+					for _, op := range []binaryOp{opAdd, opSub, opMul} {
+						v, err := evalDecimalArith(op, da, db)
+						if err != nil {
+							t.Fatal(err)
+						}
+						want := v.decimal()
+						scale := int16(want.scale)
+						got, cost, ok := decimalSlotOp(op, a, xs, b, ys, scale)
+						if !ok {
+							// An alignment can itself exceed the temporary
+							// width even if later cancellation would fit.
+							if _, fits := want.signedCoefficient(int32(scale)); fits && op == opMul {
+								t.Fatalf("declined fitting product at %d and %d", xs, ys)
+							}
+							continue
+						}
+						neg, mag := got.signedMagnitude()
+						sameDecimal(t, "slot arithmetic", decimalFromWide(neg, mag, int32(scale)), *want)
+						if cost != costs.DecimalWork*(decimalArithWork(op, da, db)-1) {
+							t.Fatal("wrong decimal work", xs, ys, op)
+						}
+					}
+				}
+			}
+		}
 	}
 }

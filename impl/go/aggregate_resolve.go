@@ -157,7 +157,7 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	var operandScalar *scalarType
 	if operand != nil && operand.kind != reColumn {
 		if args := host.argResolved(); len(args) == 1 {
-			if t, ok := resolvedToScalar(args[0]); ok && (t.IsInteger() || t.IsFloat()) {
+			if t, ok := resolvedToScalar(args[0]); ok && (t.IsInteger() || t.IsFloat() || t.isClass(layoutDecimal)) {
 				operandScalar = &t
 			}
 		}

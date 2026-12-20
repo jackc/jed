@@ -707,9 +707,8 @@ a direct column through projection, including aliases. The 2-, 4- and
 8-byte slots use one signed word per row. A 16-byte slot adds a second
 word in the same backing array. This leaves the block header size
 unchanged. Readers can test NULL, order positions, compare signed
-coefficients and feed COUNT, SUM, AVG, MIN and MAX. Decimal arithmetic
-expressions, decimal grouping keys, DISTINCT and join keys continue
-to use ordinary evaluation.
+coefficients and feed COUNT, SUM, AVG, MIN and MAX. Decimal grouping
+keys, DISTINCT and join keys continue to use ordinary evaluation.
 
 Compare a fixed coefficient with another fixed coefficient, an integer
 or a representable constant. Charge [decimal work](cost.md) using
@@ -740,6 +739,75 @@ The grouped fold NoREC checks compare filtered extrema with independent
 aggregate FILTERs. [Go tests](../../impl/go/typed_decimal_test.go)
 compare signed endpoints and alignment charges with limb arithmetic,
 check parameter binding, and exercise spill and failure boundaries.
+
+### Fixed decimal arithmetic
+
+A bound expression can produce a temporary signed 128-bit coefficient
+at a known scale. Integer operands have scale zero. Keep the expression
+tree and its ordinary operator order for negation, addition, subtraction
+and multiplication. Follow [decimal arithmetic](decimal.md) §4
+for display scales. In particular, multiplying a negative-scale column
+by a fractional value keeps all fractional places of the latter.
+Include the logical trailing zeros of negative scales when computing
+[work](cost.md) and aligning coefficients.
+
+Evaluate only selected positions. Each expression occurrence owes its
+operator charges even when another aggregate shares the result. Charge
+digit work once per non-NULL pair and charge SUM or AVG separately
+against each exact running prefix. A streaming projection retains the
+per-position charges until the cursor reaches that row.
+
+Check every intermediate before committing the batch. A coefficient too
+wide for the temporary slot, an alignment outside the bounded kernel or
+a product requiring rounding at the scale cap uses ordinary evaluation.
+Discard speculative charges and replay from the first uncommitted row.
+A wide intermediate is valid SQL and may cancel later. A running total
+can independently grow beyond the slot through the uncapped sum fold.
+The temporary width gives no precision guarantee to a stored relation.
+Keep computed numeric outputs on the ordinary materialization path.
+For a whole group that can replay, bound the possible digits of the
+ordinary result through the expression tree before admitting it to the
+resident fold. An extremum from replay may exceed the temporary range.
+At the same scale its sign decides the comparison with every later
+representable candidate.
+
+[Shared cases](../conformance/suites/query/typed_decimal.test) cover
+negative scales, NULLs, grouped expressions, reverse scans and wide
+cancellation. The grouped fold NoREC relation checks positive products
+against aggregate FILTERs with reversed operands. [Go tests](../../impl/go/typed_decimal_test.go)
+also check the work charges against limb arithmetic, shared product
+binding, the return from wide replay, cost ceilings and spill.
+
+### Fixed decimal arithmetic measurements
+
+[Paired SQL results](../../bench/go-row-materialization/results/2026-12-20/decimal-arithmetic.tsv)
+compare against `6e6c1cba4` with Go 1.28rc1 and CGO disabled on Linux
+amd64, CPU 0 of an Intel Core Ultra 9 285K. The medians cover six
+pairs alternating which binary runs first. The first two queries read
+200,000 ledger rows. The other six use 10,000 items with nullable
+prices and quantities. Timings and allocated bytes include the harness.
+
+| Query | Before | After | Speedup | Allocated bytes before → after |
+|---|---:|---:|---:|---:|
+| SUM of product and SUM of addition | 40.48 ms | 8.45 ms | 4.79× | 35,191,864 → 23,056 |
+| SUM of addition on 16-byte slots | 25.74 ms | 4.31 ms | 5.97× | 24,003,562 → 19,866 |
+| SUM(price × integer quantity) | 1,148 µs | 206 µs | 5.58× | 820,209 → 14,880 |
+| SUM(price × decimal factor) | 1,364 µs | 267 µs | 5.11× | 1,231,226 → 17,952 |
+| Five aggregates sharing a filtered product | 2,225 µs | 254 µs | 8.75× | 1,122,499 → 35,168 |
+| Grouped SUM and MAX with a product | 1,904 µs | 420 µs | 4.53× | 1,003,395 → 205,143 |
+| SUM of product over a materialized CTE | 1,864 µs | 358 µs | 5.21× | 1,895,714 → 204,408 |
+| Filter and sum products after LIMIT and OFFSET | 2,352 µs | 290 µs | 8.10× | 1,811,066 → 59,201 |
+
+All eight targets improved in every pair. The ledger product and
+addition query went from 1,200,030 allocations to 77. The code section
+of the benchmark executable grew by 6,688 bytes (0.06%). Checksums,
+row counts and fingerprints matched across all 126 pairs.
+
+In the short runs the filtered integer CTE was 5.2% slower and the
+filtered decimal MAX was 2.8% slower. In six longer pairs the CTE
+was 1.5% faster. Filtered MAX had a 1.3% slower median despite winning
+four pairs. The other three longer controls ranged from 1.6% faster
+to 0.4% slower. Allocation counts for all five remained unchanged.
 
 ### Fixed decimal measurements
 

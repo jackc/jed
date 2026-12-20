@@ -285,8 +285,15 @@ func wideDecimalBody(d Decimal, scale int32) (body [16]byte, ok bool) {
 // an already coerced column into an owned block.
 func (d Decimal) signedCoefficient(scale int32) (u128, bool) {
 	neg, m, ok := d.unscaledWide(scale)
+	if !ok {
+		return u128{}, false
+	}
+	return signedSlot(neg, m)
+}
+
+func signedSlot(neg bool, m u128) (u128, bool) {
 	// |u| <= 2^127, and exactly 2^127 only when negative.
-	if !ok || m.hi > 1<<63 || (m.hi == 1<<63 && (m.lo != 0 || !neg)) {
+	if m.hi > 1<<63 || (m.hi == 1<<63 && (m.lo != 0 || !neg)) {
 		return u128{}, false
 	}
 	if neg {

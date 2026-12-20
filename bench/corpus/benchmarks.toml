@@ -10910,3 +10910,105 @@ setup_sql = [
   "CREATE TABLE totals (id integer PRIMARY KEY, w bigint, d numeric(24,2), e numeric(9,3))",
   "INSERT INTO totals SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,g%47-23 FROM generate_series(1,10000) g"
 ]
+
+[[bench]]
+name = "control_arith_product"
+description = "Price times integer quantity over signed nullable values"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(price*quantity)::text FROM items"
+warmup = 4
+iterations = 45
+seed = 6200
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS items",
+  "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
+  "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_arith_pair"
+description = "Price times a second decimal at a different scale"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(price*factor)::text FROM items"
+warmup = 4
+iterations = 45
+seed = 6201
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS items",
+  "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
+  "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_arith_shared"
+description = "Repeated filtered product across five reductions"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(price*quantity),sum(price*quantity)::text,avg(price*quantity)::text,min(price*quantity)::text,max(price*quantity)::text FROM items WHERE quantity>0"
+warmup = 4
+iterations = 45
+seed = 6202
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS items",
+  "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
+  "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_arith_group"
+description = "Filtered grouped product and sum at different scales"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(total)::text,sum(hi)::text FROM (SELECT k,sum(price*quantity+factor) AS total,max(price*quantity) AS hi FROM items WHERE quantity>0 GROUP BY k) g"
+warmup = 4
+iterations = 45
+seed = 6203
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS items",
+  "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
+  "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_arith_owned"
+description = "Computed product after a materialized CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT price,quantity FROM items) SELECT sum(price*quantity)::text FROM c"
+warmup = 4
+iterations = 45
+seed = 6204
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS items",
+  "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
+  "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_arith_pipe"
+description = "Product after an inline window and a computed filter"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(price*quantity)::text FROM (SELECT price,quantity FROM items LIMIT 9017 OFFSET 101) d WHERE price*quantity>0"
+warmup = 4
+iterations = 45
+seed = 6205
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS items",
+  "CREATE TABLE items (id integer PRIMARY KEY, k integer, price numeric(12,2), quantity integer, factor numeric(24,4))",
+  "INSERT INTO items SELECT g,g%17,CASE WHEN g%19=0 THEN NULL ELSE (g*7919%1000000-500000)/100.0 END,CASE WHEN g%23=0 THEN NULL ELSE g%101-50 END,(g*104729%1000000-500000)/10000.0 FROM generate_series(1,10000) g"
+]

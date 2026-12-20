@@ -847,11 +847,14 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 		} else {
 			return false
 		}
-		if !batchReduction(&spec, &r.operands[j]) {
-			return false
-		}
 		x := r.bindProjection(spec.operand, types, r.env)
 		if x == nil {
+			return false
+		}
+		if decimalExpression(spec.operand) {
+			r.operands[j].DecSlot, r.operands[j].DecScale = 16, r.batch.columns[x.slot].decScale
+		}
+		if !batchReduction(&spec, &r.operands[j]) {
 			return false
 		}
 		if (spec.plan == planMin || spec.plan == planMax) && (r.batch.columns[x.slot].class == layoutVarbytes || fixedDecimalColumn(&r.operands[j])) {
@@ -938,18 +941,8 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 			continue // already folded in scan order
 		}
 		if a.plan == planSumDecimal || a.plan == planAvg {
-			for k, w := range active {
-				for w != 0 {
-					i := bits.LeadingZeros64(w)
-					w &^= uint64(1) << (63 - i)
-					at := 64*k + i
-					if col.missing(at) {
-						continue
-					}
-					if err := a.addSlot(col.words(at), col.decScale, m); err != nil {
-						return err
-					}
-				}
+			if err := a.addSlots(col, active, m); err != nil {
+				return err
 			}
 			continue
 		}
@@ -1031,14 +1024,24 @@ func (r *typedReader) wholeFits(groups, seen *stateMap) bool {
 	}
 	free := int64(groups.budget) - groups.bytes
 	for j, spec := range r.plan.aggSpecs {
-		switch spec.plan {
-		case planSumDecimal, planAvg:
-			free -= decimalPrefixBytes(&r.operands[j])
-		case planMin, planMax:
-			if t := &r.operands[j]; fixedDecimalColumn(t) {
-				free -= decGroups(39+uint32(max(-t.DecScale, 0))) * memoryDecimalGroup
-			} else if r.batch.columns[r.roots[j].slot].class == layoutVarbytes {
-				free -= r.retained - int64(r.count)*r.source.rowBytes()
+		// A replayed arithmetic expression may produce more than 39
+		// digits. Include those possible prefixes in spill admission.
+		if spec.operand != nil && decimalExpression(spec.operand) && spec.plan != planCount {
+			digits := r.decimalBound(r.roots[j])
+			if spec.plan == planSumDecimal || spec.plan == planAvg {
+				digits += 19
+			}
+			free -= decGroups(digits) * memoryDecimalGroup
+		} else {
+			switch spec.plan {
+			case planSumDecimal, planAvg:
+				free -= decimalPrefixBytes(&r.operands[j])
+			case planMin, planMax:
+				if t := &r.operands[j]; fixedDecimalColumn(t) {
+					free -= decGroups(39+uint32(max(-t.DecScale, 0))) * memoryDecimalGroup
+				} else if r.batch.columns[r.roots[j].slot].class == layoutVarbytes {
+					free -= r.retained - int64(r.count)*r.source.rowBytes()
+				}
 			}
 		}
 		if free < 0 {

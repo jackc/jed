@@ -514,6 +514,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     [Fixed-width decimals](spec/design/go-typed-execution.md#fixed-width-decimal-inputs)
     support exact comparisons and grouped extrema alongside ordered sums
     on packed slots and owned projections.
+    [Decimal arithmetic](spec/design/go-typed-execution.md#fixed-decimal-arithmetic)
+    feeds computed coefficients such as `price * quantity` to those folds.
     [Shared projection and join costs](spec/design/go-typed-execution.md#shared-projection-and-join-costs)
     cover column-wise block fills and resident match storage.
     [Point bounds and dense extrema](spec/design/go-typed-execution.md#point-bounds-and-dense-extrema)

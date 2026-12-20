@@ -1,5 +1,5 @@
 # Signed fixed-width decimal columns across owned and borrowed batches.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.group_by, query.order_by_expr, expr.comparison_value, null.three_valued, query.cte, query.derived_table, query.table_alias, query.subquery_scalar, query.order_by, query.order_by_keys, query.limit, query.offset, query.aggregates, query.comparison_order, query.is_null, query.set_returning, expr.arithmetic, expr.case, types.i32, types.decimal, types.decimal_signed_scale, cast.explicit
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.group_by, query.order_by_expr, expr.comparison_value, null.three_valued, query.cte, query.derived_table, query.table_alias, query.subquery_scalar, query.order_by, query.order_by_keys, query.limit, query.offset, query.aggregates, query.comparison_order, query.is_null, query.set_returning, expr.arithmetic, expr.decimal_arithmetic, expr.case, types.i32, types.decimal, types.decimal_signed_scale, cast.explicit
 
 statement ok
 CREATE TABLE amounts (id i32 PRIMARY KEY, x numeric(38,0), y numeric(24,-3), z numeric(4,6))
@@ -140,3 +140,73 @@ WITH c AS MATERIALIZED (SELECT id%3 AS k,a,b,c FROM prices) SELECT k,count(c),mi
 161
 -9.00
 13.00
+
+# Negative scales supply integer zeros without removing fractional places.
+query IDDD nosort
+SELECT id,y*z,y+z,z-y FROM amounts WHERE id<=2 ORDER BY id
+----
+1
+18446744073709551.616000
+18446744073709551616000.000001
+-18446744073709551615999.999999
+2
+18446744073709551.616000
+-18446744073709551616000.000001
+18446744073709551615999.999999
+
+# A product can exceed the signed temporary slot, then cancel exactly.
+query DDD nosort
+SELECT sum(x*id-x*id),min(x*id),max(x*id) FROM amounts
+----
+0
+-499999999999999999999999999999999999995
+399999999999999999999999999999999999996
+
+# Cross several partial blocks with nullable quantities and mixed scales.
+statement ok
+CREATE TABLE items (id i32 PRIMARY KEY, k i32, price numeric(12,2), quantity i32, fee numeric(24,4))
+
+statement ok
+INSERT INTO items SELECT g,g%3,CASE WHEN g%19=0 THEN NULL ELSE (g%71-35)/100.0 END,CASE WHEN g%13=0 THEN NULL ELSE g%11-5 END,(g%37-18)/10000.0 FROM generate_series(1,817) g
+
+query IDDD nosort
+SELECT count(price*quantity),sum(price*quantity),min(price*quantity),max(price*quantity) FROM items
+----
+715
+-19.49
+-1.75
+1.75
+
+query IIDDD nosort
+WITH c AS MATERIALIZED (SELECT k,price,quantity,fee FROM items) SELECT k,count(*),sum(price*quantity-fee),min(-(price*quantity)),max(price*quantity) FROM c WHERE price*quantity>fee GROUP BY k ORDER BY k
+----
+0
+116
+51.8338
+-1.40
+1.40
+1
+116
+51.6118
+-1.75
+1.75
+2
+112
+51.7028
+-1.45
+1.45
+
+query IDDD nosort
+SELECT count(price*quantity),sum(price*quantity),min(price*quantity),max(price*quantity) FROM (SELECT price,quantity FROM items ORDER BY id DESC LIMIT 612 OFFSET 33) d WHERE price*quantity<0
+----
+250
+-132.05
+-1.75
+-0.01
+
+query DDD nosort
+SELECT sum(price*quantity),min(price*quantity),max(price*quantity) FROM items WHERE quantity IS NULL
+----
+NULL
+NULL
+NULL

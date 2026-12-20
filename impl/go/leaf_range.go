@@ -99,11 +99,18 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 				if pending == nil {
 					pending = &pendingReductions{source: &typedExpressions{}}
 				}
-				x := pending.source.bindProjection(s.operand, types, env)
-				if x == nil || len(pending.ops) >= maxTypedSlots {
+				if len(pending.ops) >= maxTypedSlots {
 					return leafPlan{}, false
 				}
-				pending.add(i, x.slot, s.plan)
+				if col := operands.column(s.operand.index); col != nil {
+					pending.ops = append(pending.ops, pendingReduction{spec: i, computed: col, plan: s.plan})
+				} else {
+					x := pending.source.bindProjection(s.operand, types, env)
+					if x == nil {
+						return leafPlan{}, false
+					}
+					pending.add(i, x.slot, s.plan)
+				}
 				f.mode = leafMulti
 				continue
 			}

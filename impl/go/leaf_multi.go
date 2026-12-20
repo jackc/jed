@@ -47,7 +47,7 @@ func (f *leafPlan) multi(accs []*acc) *multiFold {
 		}
 		col := &p.inputs[j]
 		col.accs = append(col.accs, a)
-		col.sum = col.sum || a.plan == planSumInt || a.plan == planSumDecimal || a.floatSum != nil
+		col.sum = col.sum || a.plan == planSumInt || a.plan == planSumDecimal || a.plan == planAvg || a.floatSum != nil
 		col.extrema = col.extrema || a.plan == planMin || a.plan == planMax
 	}
 	// A producer would commit its totals before operand preflight.
@@ -69,6 +69,9 @@ func (p *multiFold) eligible(l *paxLeaf) bool {
 	regions := l.regions
 	for i := range p.inputs {
 		c := p.inputs[i].index
+		if p.inputs[i].native != nil {
+			continue
+		}
 		if fixedDecimalColumn(p.inputs[i].ty) {
 			if !l.acceptsTyped(c, layoutDecimal) {
 				return false

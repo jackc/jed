@@ -43,7 +43,8 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 			return nil, nil, nil
 		}
 		ty := *s.operandScalar
-		if !ty.IsInteger() && !ty.IsFloat() {
+		decimal := ty.isClass(layoutDecimal) && decimalExpression(e)
+		if !ty.IsInteger() && !ty.IsFloat() && !decimal {
 			return nil, nil, nil
 		}
 		// Limit comparisons on wide projections. Missing a match only
@@ -59,7 +60,11 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 			j = len(exprs)
 			exprs = append(exprs, e)
 			copies = append(copies, 0)
-			extended = append(extended, colType{Scalar: ty})
+			out := colType{Scalar: ty}
+			if decimal {
+				out.DecSlot = 16
+			}
+			extended = append(extended, out)
 		}
 		copies[j]++
 		s.operand = &rExpr{kind: reColumn, index: len(types) + j}
@@ -102,7 +107,13 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 			probe := *b.formulas
 			out := &b.batch.columns[j]
 			var root *typedExpr
-			if e.kind == reArith || e.kind == reNeg {
+			if out.class == layoutDecimal {
+				root = probe.decimalArithmetic(e, types, env, out)
+				if root == nil {
+					return nil, nil, nil
+				}
+				extended[len(types)+j].DecScale = out.decScale
+			} else if e.kind == reArith || e.kind == reNeg {
 				root = probe.arithmetic(&typedExpr{}, e, types, env, out.class)
 			} else {
 				root = probe.bindBranch(e, types, env)
@@ -113,6 +124,9 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 				b.charge += copies[j] * root.cost
 				continue
 			}
+		}
+		if ty.isClass(layoutDecimal) {
+			return nil, nil, nil
 		}
 		// Remaining trees must pass bindLeafExpressions' speculative allowlist.
 		collectTouched(e, 0, reads)

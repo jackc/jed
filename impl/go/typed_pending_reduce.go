@@ -22,6 +22,7 @@ type pendingReductions struct {
 type pendingReduction struct {
 	spec, slot int
 	plan       aggPlan
+	computed   *batchColumn
 	// One slot per group touched in this batch. For extrema, zero keeps
 	// the previous winner and i+1 borrows input i. COUNT stores a count.
 	pending [typedBatchRows]uint16
@@ -38,6 +39,13 @@ func textAggregate(s *aggSpec, typ *colType) bool {
 
 func (t *pendingReductions) add(spec, slot int, plan aggPlan) {
 	t.ops = append(t.ops, pendingReduction{spec: spec, slot: slot, plan: plan})
+}
+
+func (op *pendingReduction) input(t *pendingReductions) *batchColumn {
+	if op.computed != nil {
+		return op.computed
+	}
+	return &t.source.batch.columns[op.slot]
 }
 
 func (t *pendingReductions) reads(column int) bool {
@@ -142,7 +150,7 @@ func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroup
 			}
 			for k := range t.ops {
 				op := &t.ops[k]
-				cost, delta := op.step(&t.source.batch.columns[op.slot], row, slot, accs)
+				cost, delta := op.step(op.input(t), row, slot, accs)
 				t.cost += cost
 				t.delta += delta
 				t.peak = max(t.peak, t.delta)
@@ -184,7 +192,7 @@ func (t *pendingReductions) commit(accs []*acc, groups []laneGroup, m *costMeter
 			if op.plan == planCount {
 				a.count += int64(pos)
 			} else {
-				a.cur, a.hasCur = t.source.batch.columns[op.slot].value(int(pos-1)), true
+				a.cur, a.hasCur = op.input(t).value(int(pos-1)), true
 			}
 			op.pending[slot] = 0
 		}

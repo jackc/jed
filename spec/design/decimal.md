@@ -136,6 +136,9 @@ and exact digit count of every prefix determine the same result and charges.
 If alignment or addition exceeds that representation, repeat the addition
 from the unchanged prefix using uncapped limbs. Saved group rows and window
 snapshots must remain independent of later additions.
+The [Go expression reader](go-typed-execution.md#fixed-decimal-arithmetic)
+can supply an exact computed coefficient to the same fold, replaying
+the uncommitted batch if an operator exceeds its temporary width.
 The TS fold can hold a fixed-scale running coefficient in two signed safe integers, with
 the low part carrying twelve decimal digits. A carry, a borrow, or cancellation across zero
 must preserve the exact unscaled value and its logical group count for cost and memory. A

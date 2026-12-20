@@ -61,6 +61,16 @@ func (c *batchColumn) order64(dst []uint64) {
 }
 
 func (c *multiColumn) foldBatch(col *batchColumn, rows int, selected *[32]byte, m *costMeter) error {
+	if col.class == layoutDecimal && c.sum {
+		var active [4]uint64
+		selectionWords(&active, selected, rows, selected != nil)
+		for _, a := range c.accs {
+			if err := a.addSlots(col, &active, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	var present [32]byte
 	count := selectedBitmap(rows, col.nulls[:], 0, selected, 0, &present)
 	if count == 0 {

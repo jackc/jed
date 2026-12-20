@@ -15,7 +15,7 @@ type typedBlock struct {
 // row positions and selection, even when restricted to one group. Bit 63 is first.
 type typedBatch struct {
 	typedBlock
-	extra    int64                  // reached conditional work in the current evaluation
+	extra    int64                  // variable work in the current evaluation
 	perRow   *[typedBatchRows]int64 // optional for lazy prefix charging
 	selected [typedBatchRows / 64]uint64
 }

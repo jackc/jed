@@ -105,8 +105,7 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 			return nil
 		}
 	case reIsNull, reCompare, reLike:
-		if e.kind == reCompare && (e.lhs.kind == reColumn && fixedDecimalColumn(&types[e.lhs.index]) ||
-			e.rhs.kind == reColumn && fixedDecimalColumn(&types[e.rhs.index])) {
+		if e.kind == reCompare && (decimalInput(e.lhs, types) || decimalInput(e.rhs, types)) {
 			if e.collation != nil || e.kreg != nil {
 				return nil
 			}

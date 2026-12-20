@@ -142,6 +142,9 @@ func (p *typedExpressions) decimalOperand(e *rExpr, types []colType, env *evalEn
 	}
 	switch e.kind {
 	case reColumn:
+		if e.index < 0 || e.index >= len(types) {
+			return nil
+		}
 		t := &types[e.index]
 		if fixedDecimalColumn(t) || t.Host == nil && leafIntegerLayout(t) {
 			return p.bindProjection(e, types, env)
@@ -162,10 +165,14 @@ func (p *typedExpressions) decimalOperand(e *rExpr, types []colType, env *evalEn
 		default:
 			return nil
 		}
-	case reNeg:
-		if e.operand.kind != reConstInt && e.operand.kind != reConstDecimal {
-			return nil
+	case reNeg, reArith:
+		if decimalExpression(e) {
+			return p.decimalArithmetic(e, types, env, nil)
 		}
+		if e.result.IsInteger() {
+			return p.bind(e, types, env)
+		}
+		return nil
 	case reConstInt, reConstDecimal, reParam:
 	default:
 		return nil
@@ -294,7 +301,15 @@ func (op *pendingReduction) decimalStep(input *batchColumn, row, slot int, accs 
 		var ok bool
 		prior, ok = accs[op.spec].cur.decimal().signedCoefficient(int32(input.decScale))
 		if !ok {
-			panic("BUG: decimal winner lost its declared scale")
+			// Replay can leave an exact computed winner outside the slot's
+			// signed range. At the same scale its sign decides the order
+			// against every representable candidate.
+			cur := accs[op.spec].cur
+			if cur.decimal().neg == (op.plan == planMin) {
+				return 0
+			}
+			op.pending[slot] = uint16(row + 1)
+			return input.decimalBytes(row) - memPayloadBytes(cur)
 		}
 	} else {
 		op.pending[slot] = uint16(row + 1)
@@ -308,4 +323,19 @@ func (op *pendingReduction) decimalStep(input *batchColumn, row, slot int, accs 
 	size := int64((slotDigits(mag, input.decScale)+3)/4) * memoryDecimalGroup
 	op.pending[slot] = uint16(row + 1)
 	return input.decimalBytes(row) - size
+}
+
+// Visit selected coefficients in source order so the exact running prefix
+// and its work charge match the row fold.
+func (a *acc) addSlots(col *batchColumn, active *[4]uint64, m *costMeter) error {
+	for j, w := range active {
+		present := w &^ binary.BigEndian.Uint64(col.nulls[8*j:])
+		for live := bits.Reverse64(present); live != 0; live &= live - 1 {
+			i := 64*j + bits.TrailingZeros64(live)
+			if err := a.addSlot(col.words(i), col.decScale, m); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
