@@ -10825,3 +10825,88 @@ setup_sql = [
   "CREATE TABLE totals (id integer PRIMARY KEY, w bigint, d numeric(24,2))",
   "INSERT INTO totals SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
 ]
+
+[[bench]]
+name = "control_decimal_compare"
+description = "Compare nullable 16-byte coefficients with an integer threshold"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM totals WHERE d>0"
+warmup = 4
+iterations = 45
+seed = 6191
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS totals",
+  "CREATE TABLE totals (id integer PRIMARY KEY, w bigint, d numeric(24,2), e numeric(9,3))",
+  "INSERT INTO totals SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,g%47-23 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_decimal_pair"
+description = "Compare two fixed decimal scales including negative coefficients"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM totals WHERE d>=e"
+warmup = 4
+iterations = 45
+seed = 6192
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS totals",
+  "CREATE TABLE totals (id integer PRIMARY KEY, w bigint, d numeric(24,2), e numeric(9,3))",
+  "INSERT INTO totals SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,g%47-23 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_decimal_extrema"
+description = "Reduce both extrema of nullable 16-byte coefficients"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(d)::bigint,max(d)::bigint FROM totals"
+warmup = 4
+iterations = 45
+seed = 6193
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS totals",
+  "CREATE TABLE totals (id integer PRIMARY KEY, w bigint, d numeric(24,2), e numeric(9,3))",
+  "INSERT INTO totals SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,g%47-23 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_decimal_owned"
+description = "Filter and reduce fixed decimal extrema on a materialized CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT d,e FROM totals) SELECT min(d)::bigint,max(e)::bigint FROM c WHERE d>=e"
+warmup = 4
+iterations = 45
+seed = 6194
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS totals",
+  "CREATE TABLE totals (id integer PRIMARY KEY, w bigint, d numeric(24,2), e numeric(9,3))",
+  "INSERT INTO totals SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,g%47-23 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_decimal_groups"
+description = "Group fixed decimal extrema and SUM after a materialized CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id%17 AS k,d,e FROM totals) SELECT count(*),sum(lo)::bigint,sum(hi)::bigint,sum(total)::bigint FROM (SELECT k,min(d) AS lo,max(e) AS hi,sum(d) AS total FROM c GROUP BY k) g"
+warmup = 4
+iterations = 45
+seed = 6195
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS totals",
+  "CREATE TABLE totals (id integer PRIMARY KEY, w bigint, d numeric(24,2), e numeric(9,3))",
+  "INSERT INTO totals SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,g%47-23 FROM generate_series(1,10000) g"
+]

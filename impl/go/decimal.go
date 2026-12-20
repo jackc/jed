@@ -538,11 +538,35 @@ func (d Decimal) unscaledWide(scale int32) (neg bool, m u128, ok bool) {
 		if d.scale != 0 {
 			return false, u128{}, false
 		}
-		q, r := magDivMod(limbs, magPow10(uint32(-scale)))
-		if len(magTrim(r)) != 0 {
-			return false, u128{}, false
+		// Division is exact. Drop whole zero limbs, then divide by
+		// at most 10^8. A 128-bit quotient needs at most five limbs
+		// and its dividend at most one more. Keep both off the heap.
+		shift := uint32(-scale)
+		skip := min(int(shift/decBaseDigits), len(limbs))
+		for _, word := range limbs[:skip] {
+			if word != 0 {
+				return false, u128{}, false
+			}
 		}
-		limbs = magTrim(q)
+		limbs = limbs[skip:]
+		if k := shift % decBaseDigits; k != 0 {
+			var q [6]uint32
+			if len(limbs) > len(q) {
+				return false, u128{}, false
+			}
+			divisor, rem := pow10(k), uint64(0)
+			for i := len(limbs) - 1; i >= 0; i-- {
+				n := rem*decBase + uint64(limbs[i])
+				q[i], rem = uint32(n/divisor), n%divisor
+			}
+			if rem != 0 {
+				return false, u128{}, false
+			}
+			limbs = magTrim(q[:len(limbs)])
+		}
+	}
+	if m, ok := magToU128(limbs); ok {
+		return d.neg, m, true
 	}
 	if len(limbs) > 5 { // 10^45 > 2^128
 		return false, u128{}, false

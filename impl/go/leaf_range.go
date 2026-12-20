@@ -28,12 +28,12 @@ type rangeFold32 struct {
 }
 
 type leafPlan struct {
-	specs       []aggSpec
-	types       []colType
-	operands    *operandBatch
-	extrema     *textReductions
-	decimalSums int
-	column      int // -1 for folds that consume the selection independently
+	specs         []aggSpec
+	types         []colType
+	operands      *operandBatch
+	extrema       *pendingReductions
+	decimalGrowth int64
+	column        int // -1 for folds that consume the selection independently
 	leafFilter
 }
 
@@ -58,21 +58,21 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 		}
 		filter.selection.mode = leafMulti
 	}
-	var text *textReductions
+	var pending *pendingReductions
 	c := -1
 	f := &filter.selection
 	if filter.logic != nil {
 		f.mode = leafMulti
 	}
 	var count, extrema bool
-	decimalSums := 0
+	var decimalGrowth int64
 	for i := range specs {
 		s := &specs[i]
 		switch s.plan {
 		case planCountStar:
 			count = true
 			continue
-		case planCount, planSumInt, planSumDecimal, planMin, planMax,
+		case planCount, planSumInt, planSumDecimal, planAvg, planMin, planMax,
 			planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64:
 			if s.operand == nil || s.operand.kind != reColumn {
 				return leafPlan{}, false
@@ -81,28 +81,35 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 			if !batchReduction(s, t) {
 				return leafPlan{}, false
 			}
-			if leafTextKey(t) {
+			if s.plan == planAvg && !fixedDecimalColumn(t) {
+				return leafPlan{}, false
+			}
+			if s.plan == planSumDecimal || s.plan == planAvg {
+				decimalGrowth += decimalPrefixBytes(t)
+				if fixedDecimalColumn(t) {
+					f.mode = leafMulti
+					continue
+				}
+			}
+			if leafTextKey(t) || fixedDecimalColumn(t) {
 				// A text grouping key already supplies COUNT through its ordinal.
 				if s.plan == planCount && slices.Contains(plan.groupKeys, s.operand.index) {
 					continue
 				}
-				if text == nil {
-					text = &textReductions{source: &typedExpressions{}}
+				if pending == nil {
+					pending = &pendingReductions{source: &typedExpressions{}}
 				}
-				x := text.source.input(s.operand.index, layoutVarbytes)
-				if x == nil || len(text.ops) >= maxTypedSlots {
+				x := pending.source.bindProjection(s.operand, types, env)
+				if x == nil || len(pending.ops) >= maxTypedSlots {
 					return leafPlan{}, false
 				}
-				text.add(i, x.slot, s.plan)
+				pending.add(i, x.slot, s.plan)
 				f.mode = leafMulti
 				continue
 			}
 			if leafFloatType(t) || leafBool(t) {
 				f.mode = leafMulti
 				continue
-			}
-			if s.plan == planSumDecimal {
-				decimalSums++
 			}
 			if c != s.operand.index {
 				if !leafIntegerType(t) {
@@ -123,7 +130,7 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 	// Text keys and expression inputs validate their own spans before the first batch.
 	isTextKey := func(c int) bool { return slices.Contains(plan.groupKeys, c) && leafTextKey(&types[c]) }
 	for _, c := range unitCols {
-		if !filter.coversBytes(c) && !isTextKey(c) && !text.reads(c) &&
+		if !filter.coversBytes(c) && !isTextKey(c) && !pending.reads(c) &&
 			(expr == nil || !slices.Contains(expr.cols, c)) &&
 			(operands == nil || !slices.Contains(operands.cols, c)) {
 			return leafPlan{}, false
@@ -133,7 +140,7 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 	// operand, even when the comparison and aggregate use the same column.
 	if f.mode == leafMulti || len(plan.groupKeys) != 0 {
 		f.mode = leafMulti
-		return leafPlan{specs: specs, types: types, operands: operands, extrema: text, decimalSums: decimalSums, column: -1, leafFilter: filter}, true
+		return leafPlan{specs: specs, types: types, operands: operands, extrema: pending, decimalGrowth: decimalGrowth, column: -1, leafFilter: filter}, true
 	}
 	if extrema {
 		f.mode = leafExtrema

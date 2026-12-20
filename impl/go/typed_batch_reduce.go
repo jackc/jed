@@ -12,13 +12,13 @@ import (
 func batchReduction(s *aggSpec, t *colType) bool {
 	switch s.plan {
 	case planCount, planMin, planMax:
-		return leafIntegerLayout(t) || leafFloatType(t) || textAggregate(s, t) || s.plan == planCount && leafBool(t)
+		return leafIntegerLayout(t) || leafFloatType(t) || fixedDecimalColumn(t) || textAggregate(s, t) || s.plan == planCount && leafBool(t)
 	case planSumInt:
 		return leafIntegerLayout(t) && !t.Scalar.isClass(layoutInt64)
 	case planSumDecimal:
-		return leafIntegerLayout(t) && t.Scalar.isClass(layoutInt64)
+		return fixedDecimalColumn(t) || leafIntegerLayout(t) && t.Scalar.isClass(layoutInt64)
 	case planAvg:
-		return leafIntegerLayout(t)
+		return fixedDecimalColumn(t) || leafIntegerLayout(t)
 	case planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64:
 		return leafFloatType(t)
 	}

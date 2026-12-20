@@ -104,7 +104,7 @@ func TestLeafWideBinding(t *testing.T) {
 		{plan: planSumInt, operand: &rExpr{kind: reColumn, index: 1}},
 	}}
 	fold, ok := compileRangeFold(plan, types, nil, nil)
-	if !ok || fold.selection.mode != leafMulti || fold.decimalSums != 1 || fold.logic == nil {
+	if !ok || fold.selection.mode != leafMulti || fold.decimalGrowth != 10*memoryDecimalGroup || fold.logic == nil {
 		t.Fatal("missing wide fold")
 	}
 	values := []int64{math.MaxInt64, math.MaxInt64, 1 << 32, math.MinInt64, 0, -1}

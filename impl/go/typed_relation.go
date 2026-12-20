@@ -351,7 +351,7 @@ type typedReader struct {
 	mixed    *mixedProjection
 	operands []colType
 	countKey *rExpr
-	extrema  *textReductions
+	extrema  *pendingReductions
 	cost     int64
 	plan     *selectPlan
 	env      *evalEnv
@@ -823,6 +823,13 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 	if len(p.groupSets) != 1 || len(p.aggSpecs) > maxTypedSlots {
 		return false
 	}
+	// Decimal operands can use the dense fold, but the grouping index
+	// still needs its own key representation.
+	for _, k := range p.groupKeys {
+		if k < len(types) && fixedDecimalColumn(&types[k]) {
+			return false
+		}
+	}
 	r.operands = make([]colType, len(p.aggSpecs))
 	for j, spec := range p.aggSpecs {
 		if !vectorizedSpecEligible(&spec) {
@@ -840,20 +847,16 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 		} else {
 			return false
 		}
-		if fixedDecimalColumn(&r.operands[j]) {
-			if len(p.groupKeys) != 0 || spec.plan != planCount && spec.plan != planSumDecimal && spec.plan != planAvg {
-				return false
-			}
-		} else if !batchReduction(&spec, &r.operands[j]) {
+		if !batchReduction(&spec, &r.operands[j]) {
 			return false
 		}
 		x := r.bindProjection(spec.operand, types, r.env)
 		if x == nil {
 			return false
 		}
-		if spec.plan != planCount && r.batch.columns[x.slot].class == layoutVarbytes {
+		if (spec.plan == planMin || spec.plan == planMax) && (r.batch.columns[x.slot].class == layoutVarbytes || fixedDecimalColumn(&r.operands[j])) {
 			if r.extrema == nil {
-				r.extrema = &textReductions{source: &r.typedExpressions}
+				r.extrema = &pendingReductions{source: &r.typedExpressions}
 			}
 			r.extrema.add(j, x.slot, spec.plan)
 		}
@@ -931,7 +934,7 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 			continue
 		}
 		col := &r.batch.columns[x.slot]
-		if col.class == layoutVarbytes && a.plan != planCount {
+		if r.extrema != nil && r.extrema.handles(j) {
 			continue // already folded in scan order
 		}
 		if a.plan == planSumDecimal || a.plan == planAvg {
@@ -1030,15 +1033,11 @@ func (r *typedReader) wholeFits(groups, seen *stateMap) bool {
 	for j, spec := range r.plan.aggSpecs {
 		switch spec.plan {
 		case planSumDecimal, planAvg:
-			// A signed 128-bit input has at most 39 digits, plus any
-			// negative-scale zeros and at most 19 digits of row count.
-			groups := int64(10)
-			if t := &r.operands[j]; t.DecSlot != 0 {
-				groups = decGroups(39 + 19 + uint32(max(-t.DecScale, 0)))
-			}
-			free -= groups * memoryDecimalGroup
+			free -= decimalPrefixBytes(&r.operands[j])
 		case planMin, planMax:
-			if r.batch.columns[r.roots[j].slot].class == layoutVarbytes {
+			if t := &r.operands[j]; fixedDecimalColumn(t) {
+				free -= decGroups(39+uint32(max(-t.DecScale, 0))) * memoryDecimalGroup
+			} else if r.batch.columns[r.roots[j].slot].class == layoutVarbytes {
 				free -= r.retained - int64(r.count)*r.source.rowBytes()
 			}
 		}

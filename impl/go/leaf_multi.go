@@ -1,6 +1,9 @@
 package jed
 
-import "math"
+import (
+	"math"
+	"math/bits"
+)
 
 // Each column owns its accumulators in projection order. COUNT(*) belongs
 // to the scan, since no column's NULL bitmap can determine its result.
@@ -14,7 +17,7 @@ type multiColumn struct {
 
 type multiFold struct {
 	operands *operandBatch
-	extrema  *textReductions
+	extrema  *pendingReductions
 	leafFilter
 	producer    *multiColumn
 	inputs      []multiColumn
@@ -33,7 +36,7 @@ func (f *leafPlan) multi(accs []*acc) *multiFold {
 			continue
 		}
 		c := f.specs[i].operand.index
-		if f.extrema != nil && leafTextKey(&types[c]) {
+		if f.extrema != nil && f.extrema.handles(i) {
 			continue
 		}
 		j, ok := byColumn[c]
@@ -65,7 +68,12 @@ func (f *leafPlan) multi(accs []*acc) *multiFold {
 func (p *multiFold) eligible(l *paxLeaf) bool {
 	regions := l.regions
 	for i := range p.inputs {
-		if c := p.inputs[i].index; c < len(regions) && !regions[c].canFoldInteger() && !regions[c].boolRegion() {
+		c := p.inputs[i].index
+		if fixedDecimalColumn(p.inputs[i].ty) {
+			if !l.acceptsTyped(c, layoutDecimal) {
+				return false
+			}
+		} else if c < len(regions) && !regions[c].canFoldInteger() && !regions[c].boolRegion() {
 			return false
 		}
 	}
@@ -129,6 +137,7 @@ func (p *multiFold) fold(l *paxLeaf, first, end int, m *costMeter) (int, int, er
 			addCountsAndSum(col.accs, kept, kept, 0)
 		}
 	}
+	p.filterCost = charge
 	if p.operands != nil && kept != 0 {
 		var selected [4]uint64
 		selectionWords(&selected, &match, end-first, f.filtered)
@@ -200,6 +209,24 @@ func (r *leafRun32) sharedStats(nulls []byte, first int, f rangeFold32, match *[
 // Slice the shared selection at this column's exceptions. The next
 // column starts with the original bits, including this column's NULLs.
 func (c *multiColumn) fold(r *paxRegion, first, end int, selected *[32]byte, m *costMeter) error {
+	if fixedDecimalColumn(c.ty) {
+		var active [4]uint64
+		selectionWords(&active, selected, end-first, selected != nil)
+		for j, w := range active {
+			if w == 0 {
+				continue
+			}
+			for live := bits.Reverse64(w &^ leafBitmapWord(r.bitmap, first+j*64)); live != 0; live &= live - 1 {
+				v := r.decimalWords(first + j*64 + bits.TrailingZeros64(live))
+				for _, a := range c.accs {
+					if err := a.addSlot(v, c.ty.DecScale, m); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
 	if c.floating {
 		var present [32]byte
 		c.foldFloat(r, first, end, selected, nil, &present)

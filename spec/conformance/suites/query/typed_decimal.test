@@ -1,5 +1,5 @@
 # Signed fixed-width decimal columns across owned and borrowed batches.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.cte, query.derived_table, query.table_alias, query.subquery_scalar, query.order_by, query.order_by_keys, query.limit, query.offset, query.aggregates, query.comparison_order, query.is_null, query.set_returning, expr.arithmetic, expr.case, types.i32, types.decimal, types.decimal_signed_scale, cast.explicit
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.group_by, query.order_by_expr, expr.comparison_value, null.three_valued, query.cte, query.derived_table, query.table_alias, query.subquery_scalar, query.order_by, query.order_by_keys, query.limit, query.offset, query.aggregates, query.comparison_order, query.is_null, query.set_returning, expr.arithmetic, expr.case, types.i32, types.decimal, types.decimal_signed_scale, cast.explicit
 
 statement ok
 CREATE TABLE amounts (id i32 PRIMARY KEY, x numeric(38,0), y numeric(24,-3), z numeric(4,6))
@@ -70,3 +70,73 @@ SELECT count(c),sum(c),avg(c) FROM (SELECT id,c FROM prices ORDER BY id DESC LIM
 672
 0.00
 0.00000000000000000000
+
+# Compare columns across positive and negative scales and retain the signed winners.
+query IDDDD nosort
+SELECT count(*),min(x),max(x),min(y),max(z) FROM amounts WHERE x>=y
+----
+4
+0
+99999999999999999999999999999999999999
+-18446744073709551616000
+0.000002
+
+query IDD nosort
+WITH c AS MATERIALIZED (SELECT x,y,z FROM amounts) SELECT count(*),min(y),max(x) FROM c WHERE -0.0000001<=z AND y>x
+----
+2
+0
+-18446744073709551616
+
+query IBBB nosort
+WITH c AS MATERIALIZED (SELECT id,x,y,z FROM amounts) SELECT id,x<y,y>=z,z<>0 FROM c ORDER BY id
+----
+1
+false
+true
+true
+2
+false
+false
+true
+3
+NULL
+NULL
+NULL
+4
+false
+true
+true
+5
+true
+true
+false
+6
+false
+false
+false
+7
+NULL
+NULL
+NULL
+8
+true
+true
+false
+
+# Multiple batches, independent NULLs, equal values across widths and a partial tail.
+query IIDD nosort
+WITH c AS MATERIALIZED (SELECT id%3 AS k,a,b,c FROM prices) SELECT k,count(c),min(a),max(c) FROM c WHERE c=b AND a<c GROUP BY k ORDER BY k
+----
+0
+134
+-9.00
+11.00
+1
+148
+-9.00
+12.00
+2
+161
+-9.00
+13.00

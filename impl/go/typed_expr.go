@@ -464,6 +464,9 @@ func (x *typedComparison) eval(b *predicateBatch, active *[4]uint64, negated boo
 		b.failed = true
 		return result
 	}
+	if rhs != nil && (a.class == layoutDecimal || rhs.class == layoutDecimal) {
+		return x.evalDecimal(b, active, a, rhs)
+	}
 	for j, word := range active {
 		if word == 0 {
 			continue
@@ -582,11 +585,7 @@ func (p *leafPredicate) bindComputed(program *typedExpressions, e *rExpr, types 
 func (a *batchColumn) compare(i int, b *batchColumn, j int) int {
 	if a.class == layoutDecimal {
 		// ORDER BY compares positions in the same fixed-scale column.
-		x, y := a.words(i), b.words(j)
-		if x.hi != y.hi {
-			return cmp.Compare(int64(x.hi), int64(y.hi))
-		}
-		return cmp.Compare(x.lo, y.lo)
+		return compareSlotWords(a.words(i), b.words(j))
 	}
 	if a.class == layoutBool {
 		return cmp.Compare(a.bit(i), b.bit(j))

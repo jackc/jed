@@ -10,10 +10,11 @@ import (
 // A single integer comparison can also be fused into an aggregate
 // run. Other consumers use selectRows for every supported filter.
 type leafFilter struct {
-	predicate int // integer comparison column, -1 otherwise
-	selection rangeFold32
-	logic     *leafPredicate
-	native    *typedExpressions
+	predicate  int // integer comparison column, -1 otherwise
+	selection  rangeFold32
+	logic      *leafPredicate
+	native     *typedExpressions
+	filterCost int64 // last batch, excluded from the refund on a later WHERE error
 }
 
 func compileLeafFilter(plan *selectPlan, types []colType, env *evalEnv) (leafFilter, bool) {
@@ -104,6 +105,22 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 			return nil
 		}
 	case reIsNull, reCompare, reLike:
+		if e.kind == reCompare && (e.lhs.kind == reColumn && fixedDecimalColumn(&types[e.lhs.index]) ||
+			e.rhs.kind == reColumn && fixedDecimalColumn(&types[e.rhs.index])) {
+			if e.collation != nil || e.kreg != nil {
+				return nil
+			}
+			left, right := program.decimalOperand(e.lhs, types, env), program.decimalOperand(e.rhs, types, env)
+			if left == nil || right == nil {
+				return nil
+			}
+			p.computed = &typedComparison{left: left, right: right, op: e.op}
+			p.charge = operatorCost(e.op.catalogName()) + left.cost + right.cost
+			// Bound alignment before a batch can cross a cost checkpoint.
+			a, b := program.batch.columns[left.slot].decScale, program.batch.columns[right.slot].decScale
+			*bound += costs.DecimalWork * (decGroups(39+uint32(int(max(a, b, 0))-int(min(a, b, 0)))) - 1)
+			break
+		}
 		if program.nativeInputs {
 			if e.collation != nil || e.kreg != nil {
 				return nil

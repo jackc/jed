@@ -3920,7 +3920,7 @@ end
 # --- scenario: grouped fold in place vs non-grouping reference forms ----------------------------
 GROUPED_FOLD_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                       query.aggregates query.aggregate_distinct query.aggregate_filter query.group_by
-                      query.having query.order_by query.distinct query.derived_table query.cte
+                      query.having query.order_by query.distinct query.derived_table query.cte query.comparison_order
                       query.subquery_scalar query.subquery_correlated query.is_distinct_from
                       expr.arithmetic expr.decimal_arithmetic types.i32 types.text types.decimal].freeze
 
@@ -4022,6 +4022,13 @@ def gen_grouped_fold(seed)
   q(out, "DD", "WITH c AS MATERIALIZED (SELECT x,w FROM amounts) SELECT sum(x),sum(w) FROM c", total * 2)
   q(out, "D", "SELECT sum(part) FROM (SELECT sum(x) AS part FROM amounts GROUP BY y) g", total)
   pairs = rows.filter_map { |_, _, _, v, d| [d, v] if d && v }
+  # Compare signed coefficients against an independent aggregate FILTER
+  # reference. The wide and narrow columns contain the same cents.
+  kept = pairs.filter_map { |d, v| d if d >= v * 100 }
+  extrema = [kept.size.to_s, cents.call(kept.min), cents.call(kept.max)]
+  q(out, "IDD", "SELECT count(*),min(w),max(x) FROM amounts WHERE w>=y", extrema)
+  q(out, "IDD", "WITH c AS MATERIALIZED (SELECT x,y,w FROM amounts) SELECT count(*),min(w),max(x) FROM c WHERE y<=w", extrema)
+  q(out, "IDD", "SELECT count(*) FILTER (WHERE x>=y),min(x) FILTER (WHERE x>=y),max(w) FILTER (WHERE x>=y) FROM amounts", extrema)
   expected = if pairs.empty?
                %w[NULL NULL NULL]
              else

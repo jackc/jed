@@ -706,10 +706,40 @@ The Go reader takes the [output declaration](create-table-as.md) of
 a direct column through projection, including aliases. The 2-, 4- and
 8-byte slots use one signed word per row. A 16-byte slot adds a second
 word in the same backing array. This leaves the block header size
-unchanged. Readers can test NULL, order positions within a column,
-and feed COUNT, SUM and AVG in a whole-table reduction. Comparisons
-between different scales, expression arithmetic, decimal GROUP BY,
-DISTINCT and join keys, and decimal extrema still use ordinary evaluation.
+unchanged. Readers can test NULL, order positions, compare signed
+coefficients and feed COUNT, SUM, AVG, MIN and MAX. Decimal arithmetic
+expressions, decimal grouping keys, DISTINCT and join keys continue
+to use ordinary evaluation.
+
+Compare a fixed coefficient with another fixed coefficient, an integer
+or a representable constant. Charge [decimal work](cost.md) using
+the aligned logical digit counts of each reached, non-NULL pair.
+Compare signs and handle zero separately. Unequal aligned digit counts
+decide the order of nonzero magnitudes. Equal counts need at most 38
+powers of ten to align the shorter physical coefficient. An overflow
+during this unsigned multiplication establishes which magnitude is
+larger. No rounding or decimal conversion is needed.
+
+MIN and MAX operate within one declared scale. Compare signed words
+and borrow the winning position until the batch commits, using the
+same pending group slots as text extrema. Track logical payload changes
+at every replacement, even when the final winner has fewer digits.
+Commit only changed winners as ordinary accumulator values so replay
+and spill can resume at a batch boundary. Mixed groups containing SUM
+or AVG preserve the ordered prefix fold and bound its growth including
+negative-scale zeros before committing the batch.
+
+If a later WHERE evaluation fails, retain the filter charge and refund
+the work already spent on grouping and aggregation, as required by
+[cost](cost.md) §6.2. Measure that work from the meter at each commit
+because the cost of an addition depends on the sum so far.
+
+The [shared cases](../conformance/suites/query/typed_decimal.test)
+cover cross-scale ordering, NULLs and grouped winners across blocks.
+The grouped fold NoREC checks compare filtered extrema with independent
+aggregate FILTERs. [Go tests](../../impl/go/typed_decimal_test.go)
+compare signed endpoints and alignment charges with limb arithmetic,
+check parameter binding, and exercise spill and failure boundaries.
 
 ### Fixed decimal measurements
 
@@ -752,6 +782,42 @@ the longer medians. All four slowed in six of six pairs with unchanged
 allocation counts. A filtered CTE join slowed by 2.1% in the median.
 The [shared path measurements](#shared-projection-and-join-costs)
 below follow up on these changes.
+
+### Fixed decimal comparisons and extrema
+
+The [executor review](../../bench/go-row-materialization/results/2026-12-20/report.md#other-costs-worth-separating)
+attributed 98% of sampled allocation bytes in the filtered ledger scan
+to building decimal values. The new [paired measurements](../../bench/go-row-materialization/results/2026-12-20/decimal-slots.tsv)
+compare against `78b397134` on CPU 0 of an Intel Core Ultra 9 285K
+with Go 1.28rc1, Linux amd64 and CGO disabled. Six pairs alternate
+which binary runs first. Times and allocated bytes per query are
+medians including the harness. All 108 pairs, including the longer
+controls, matched on row counts, checksums and fingerprints.
+
+| Query | Before | After | Speedup | Allocated bytes before → after |
+|---|---:|---:|---:|---:|
+| 200k COUNT and SUM | 4.62 ms | 2.09 ms | 2.21× | 4,344 → 4,584 |
+| 200k filtered MAX, numeric(12,2) | 15.51 ms | 3.56 ms | 4.36× | 9,609,762 → 19,781 |
+| 200k filtered MAX, numeric(24,4) | 20.98 ms | 3.63 ms | 5.78× | 8,009,744 → 24,602 |
+| 200k SUM and MAX in 50 groups | 18.35 ms | 5.53 ms | 3.32× | 9,799,731 → 298,211 |
+| 10k compare with zero | 628 µs | 103 µs | 6.12× | 346,921 → 10,816 |
+| 10k compare two columns across scales | 1,065 µs | 143 µs | 7.43× | 824,442 → 10,768 |
+| 10k MIN and MAX | 843 µs | 162 µs | 5.20× | 686,081 → 16,008 |
+| 10k filtered SUM on a materialized CTE | 723 µs | 311 µs | 2.33× | 571,952 → 231,353 |
+| 10k filtered MIN and MAX on a materialized CTE | 1,864 µs | 495 µs | 3.77× | 2,399,146 → 354,830 |
+| 10k SUM, MIN and MAX in 17 CTE groups | 3,142 µs | 918 µs | 3.42× | 2,600,470 → 623,256 |
+
+Each target improved in every pair. Even the unfiltered ledger SUM
+benefited from skipping the per-record callback. It added four setup
+allocations. The benchmark binary's code section grew by 7,712 bytes
+(0.07%).
+
+The first implementation tested for decimals inside the shared
+comparison loop. A filtered integer CTE control slowed by 2.3% in
+six longer pairs. Dispatching once per batch left that control 1.7%
+slower in short samples and 0.6% faster in the longer repeats. The
+other longer controls ranged from 0.8% faster to 0.1% slower. All four
+retained their allocation counts.
 
 ## Shared projection and join costs
 

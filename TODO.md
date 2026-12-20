@@ -512,7 +512,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     [Exact numeric SUM](spec/design/go-typed-execution.md#exact-numeric-sum)
     keeps small running totals inline through the shared SUM and AVG fold.
     [Fixed-width decimals](spec/design/go-typed-execution.md#fixed-width-decimal-inputs)
-    feed the exact fold from packed slots and owned projections.
+    support exact comparisons and grouped extrema alongside ordered sums
+    on packed slots and owned projections.
     [Shared projection and join costs](spec/design/go-typed-execution.md#shared-projection-and-join-costs)
     cover column-wise block fills and resident match storage.
     [Point bounds and dense extrema](spec/design/go-typed-execution.md#point-bounds-and-dense-extrema)

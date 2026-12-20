@@ -23,6 +23,8 @@ type denseColumn struct {
 	index    int
 	specs    []int
 	floating bool
+	fixed    bool
+	scale    int16
 	values   bool // COUNT alone needs only the NULL bitmap
 	stats16  []groupStats[uint16]
 	stats32  []groupStats[uint32]
@@ -120,11 +122,14 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 		if !ok {
 			j = len(d.columns)
 			byColumn[index] = j
-			width := p.types[index].Scalar.classBodyWidth()
-			d.columns = append(d.columns, denseColumn{index: index, native: p.operands.column(index), width: width, floating: leafFloatType(&p.types[index])})
+			t := &p.types[index]
+			d.columns = append(d.columns, denseColumn{
+				index: index, native: p.operands.column(index), width: t.Scalar.classBodyWidth(),
+				floating: leafFloatType(t), fixed: fixedDecimalColumn(t), scale: t.DecScale,
+			})
 		}
 		c := &d.columns[j]
-		if spec.plan == planSumDecimal {
+		if spec.plan == planSumDecimal || spec.plan == planAvg {
 			c.decimals = append(c.decimals, i)
 		} else {
 			c.specs = append(c.specs, i)
@@ -325,7 +330,7 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []la
 			continue
 		}
 		var values [256]uint64
-		if c.values {
+		if c.values && !c.fixed {
 			if native != nil {
 				native.order64(values[:n])
 			} else {
@@ -342,7 +347,17 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []la
 					i := j + bits.TrailingZeros64(active)
 					a := table[d.ids[i]].accs[spec]
 					before := accVariableBytes(a)
-					if err := a.addWide(values[i], m); err != nil {
+					// Integer sums use the restored order words at scale zero.
+					// A fixed decimal supplies both words at its declared scale.
+					v := signedWords(int64(values[i] ^ 1<<63))
+					if c.fixed {
+						if native != nil {
+							v = native.words(i)
+						} else {
+							v = r.decimalWords(first + i)
+						}
+					}
+					if err := a.addSlot(v, c.scale, m); err != nil {
 						return err
 					}
 					d.growth += accVariableBytes(a) - before

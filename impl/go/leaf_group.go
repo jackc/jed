@@ -43,8 +43,8 @@ type groupFold struct {
 	types                []colType
 	specs                []aggSpec
 	operands             *operandBatch
-	extrema              *textReductions
-	decimalSums          int
+	extrema              *pendingReductions
+	decimalGrowth        int64
 	text                 *textGroups
 	keyBytes, hashCharge int64
 	floatKeys            *[256]uint64 // normalized once before partitioning or promotion
@@ -89,7 +89,16 @@ func (p *groupFold) eligible(l *paxLeaf) bool {
 		return false
 	}
 	for i := range p.specs {
-		if op := p.specs[i].operand; op != nil && op.index < len(regions) && !regions[op.index].canFoldInteger() && !regions[op.index].boolRegion() && !leafTextKey(&p.types[op.index]) {
+		op := p.specs[i].operand
+		if op == nil || op.index >= len(regions) {
+			continue
+		}
+		t := &p.types[op.index]
+		if fixedDecimalColumn(t) {
+			if !l.acceptsTyped(op.index, layoutDecimal) {
+				return false
+			}
+		} else if !regions[op.index].canFoldInteger() && !regions[op.index].boolRegion() && !leafTextKey(t) {
 			return false
 		}
 	}
@@ -134,6 +143,7 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 	p.keyBytes, p.hashCharge = 0, 0
 	var ok bool
 	p.kept, p.charge, ok = p.selectWords(l, first, rows, &survivors)
+	p.filterCost = p.charge
 	if !ok {
 		return false
 	}
@@ -167,7 +177,7 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 	}
 	// Decimal state grows with each prefix. Use ordinals to update the
 	// actual accumulator for every selected row.
-	if r.width == 1 || p.decimalSums != 0 || p.extrema != nil || p.dense != nil || len(groups) > maxLeafGroups {
+	if r.width == 1 || p.decimalGrowth != 0 || p.extrema != nil || p.dense != nil || len(groups) > maxLeafGroups {
 		return p.prepareDense(l, first, end, groups, survivors)
 	}
 

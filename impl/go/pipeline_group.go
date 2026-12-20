@@ -228,7 +228,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 			continue
 		}
 		plan := r.plan.aggSpecs[i].plan
-		if plan != planCount && r.batch.columns[x.slot].class == layoutVarbytes {
+		if r.extrema != nil && r.extrema.handles(i) {
 			d.liveAccs = true
 			continue
 		}
@@ -240,8 +240,12 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 			}
 			// The ordered decimal scatter consumes full-width input words,
 			// including when AVG widens a narrow integer.
-			d.columns = append(d.columns, denseColumn{native: &r.batch.columns[x.slot], index: i, width: 8, values: true, decimals: []int{i}})
-			f.decimalSums++
+			t := &r.operands[i]
+			d.columns = append(d.columns, denseColumn{
+				native: &r.batch.columns[x.slot], index: i, width: 8, values: true,
+				fixed: fixedDecimalColumn(t), scale: t.DecScale, decimals: []int{i},
+			})
+			f.decimalGrowth += decimalPrefixBytes(&r.operands[i])
 			d.liveAccs = true
 			continue
 		}
@@ -251,7 +255,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 			bySlot[x.slot] = k
 			col := &r.batch.columns[x.slot]
 			width := r.operands[i].Scalar.classBodyWidth()
-			if col.class == layoutInt64 {
+			if col.class == layoutInt64 || col.class == layoutDecimal {
 				width = 8
 			}
 			d.columns = append(d.columns, denseColumn{native: col, index: i, width: width, floating: leafFloatType(&r.operands[i])})
@@ -330,8 +334,7 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 		}
 	}
 	bytes := int64(len(g.table)-start)*g.base + f.keyBytes
-	// At most ten four-digit groups per addition for any integer prefix.
-	growth := int64(kept*f.decimalSums) * 10 * memoryDecimalGroup
+	growth := int64(kept) * f.decimalGrowth
 	remaining := int64(g.env.exec.session.workMem) - g.resident - growth
 	if t := r.extrema; t != nil {
 		for j := start; j < len(g.table); j++ {

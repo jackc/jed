@@ -1,5 +1,12 @@
 package jed
 
+import (
+	"cmp"
+	"encoding/binary"
+	"math"
+	"math/bits"
+)
+
 // Slot words are sign-extended two's complement, with the storage bias
 // removed. Narrow columns may use base plus offsets with exceptions.
 func (r *paxRegion) decimalWords(i int) u128 {
@@ -124,4 +131,181 @@ func (c *batchColumn) decimalBytes(i int) int64 {
 	}
 	_, mag := c.words(i).signedMagnitude()
 	return int64((slotDigits(mag, c.decScale)+3)/4) * memoryDecimalGroup
+}
+
+// Bind integer operands at scale zero. Broadcast a literal or parameter
+// once per execution. Leave failed conversions and wider constants to
+// the ordinary evaluator, which observes short-circuit evaluation.
+func (p *typedExpressions) decimalOperand(e *rExpr, types []colType, env *evalEnv) *typedExpr {
+	if e.kreg != nil {
+		return nil
+	}
+	switch e.kind {
+	case reColumn:
+		t := &types[e.index]
+		if fixedDecimalColumn(t) || t.Host == nil && leafIntegerLayout(t) {
+			return p.bindProjection(e, types, env)
+		}
+		return nil
+	case reCast:
+		// Parameter types have already been checked for this execution.
+		if e.castElem != nil || !e.result.IsInteger() && !e.result.isClass(layoutDecimal) {
+			return nil
+		}
+		switch e.operand.kind {
+		case reParam:
+			v := env.params[e.operand.index]
+			if v.kind != ValInt && v.kind != ValDecimal {
+				return nil
+			}
+		case reConstInt, reConstDecimal:
+		default:
+			return nil
+		}
+	case reNeg:
+		if e.operand.kind != reConstInt && e.operand.kind != reConstDecimal {
+			return nil
+		}
+	case reConstInt, reConstDecimal, reParam:
+	default:
+		return nil
+	}
+	m := newMeterWithLimit(foldCostLimit)
+	v, err := e.eval(nil, env, m)
+	if err != nil {
+		return nil
+	}
+	var words u128
+	var scale int16
+	switch v.kind {
+	case ValInt:
+		words = signedWords(v.num)
+	case ValDecimal:
+		d := v.decimal()
+		if d.scale > math.MaxInt16 {
+			return nil
+		}
+		scale = int16(d.scale)
+		var ok bool
+		words, ok = d.signedCoefficient(int32(scale))
+		if !ok {
+			return nil
+		}
+	default:
+		return nil
+	}
+	x := p.add(layoutDecimal)
+	if x != nil {
+		x.cost = m.Accrued
+		c := &p.batch.columns[x.slot]
+		width := uint8(8)
+		if words != signedWords(int64(words.lo)) {
+			width = 16
+		}
+		c.initDecimal(&colType{DecSlot: width, DecScale: scale})
+		for i := range typedBatchRows {
+			c.putWords(i, words)
+		}
+	}
+	return x
+}
+
+// Keep the variable work charges out of the integer comparison loop.
+// Streaming readers may consume only a prefix of the selected positions.
+func (x *typedComparison) evalDecimal(b *predicateBatch, active *[4]uint64, a, rhs *batchColumn) leafTruth {
+	var result leafTruth
+	for j, word := range active {
+		present := word &^ (binary.BigEndian.Uint64(a.nulls[j*8:]) | binary.BigEndian.Uint64(rhs.nulls[j*8:]))
+		for live := present; live != 0; live &= live - 1 {
+			i := 64*j + 63 - bits.TrailingZeros64(live)
+			order, extra := compareDecimalSlots(a.words(i), a.decScale, rhs.words(i), rhs.decScale)
+			b.charge += extra
+			if b.perRow != nil {
+				b.perRow[i] += extra
+			}
+			if typedMatch(x.op, order) {
+				result.yes[j] |= live & -live
+			}
+		}
+		result.no[j] = present &^ result.yes[j]
+	}
+	return result
+}
+
+func compareSlotWords(x, y u128) int {
+	if x.hi != y.hi {
+		return cmp.Compare(int64(x.hi), int64(y.hi))
+	}
+	return cmp.Compare(x.lo, y.lo)
+}
+
+// Work uses the logical coefficients, including the zero padding of
+// negative scales. Alignment can charge padding even on zero, so handle
+// zero before comparing aligned digit counts.
+func compareDecimalSlots(x u128, xs int16, y u128, ys int16) (int, int64) {
+	xneg, a := x.signedMagnitude()
+	yneg, b := y.signedMagnitude()
+	ad, bd := alignedDigits(slotDigits(a, xs), uint32(max(xs, 0)), slotDigits(b, ys), uint32(max(ys, 0)))
+	extra := costs.DecimalWork * (decGroups(max(ad, bd)) - 1)
+	if xs == ys || xneg != yneg || a.isZero() || b.isZero() {
+		return compareSlotWords(x, y), extra
+	}
+	order := cmp.Compare(ad, bd)
+	if order == 0 {
+		// Equal aligned lengths imply a shift of at most 38 digits.
+		// A carry out of the product makes it larger than the other word.
+		if xs < ys {
+			order = compareShifted(a, b, int(ys)-int(xs))
+		} else {
+			order = -compareShifted(b, a, int(xs)-int(ys))
+		}
+	}
+	if xneg {
+		order = -order
+	}
+	return order, extra
+}
+
+func compareShifted(a, b u128, shift int) int {
+	v, ok := mulU128(a, pow10U128[shift])
+	if !ok {
+		return 1
+	}
+	return cmpU128(v, b)
+}
+
+// Maximum retained prefix after at most 2^63 inputs. Integer inputs
+// need at most 38 digits. Wider slots can have 39 before accumulation.
+func decimalPrefixBytes(t *colType) int64 {
+	if fixedDecimalColumn(t) {
+		return decGroups(39+19+uint32(max(-t.DecScale, 0))) * memoryDecimalGroup
+	}
+	return 10 * memoryDecimalGroup
+}
+
+// Extrema compare coefficients at one scale. Track the exact size change
+// on each replacement, but construct a Decimal only for the final winner.
+func (op *pendingReduction) decimalStep(input *batchColumn, row, slot int, accs []*acc) int64 {
+	var prior u128
+	pos := op.pending[slot]
+	if pos != 0 {
+		prior = input.words(int(pos - 1))
+	} else if accs != nil && accs[op.spec].hasCur {
+		var ok bool
+		prior, ok = accs[op.spec].cur.decimal().signedCoefficient(int32(input.decScale))
+		if !ok {
+			panic("BUG: decimal winner lost its declared scale")
+		}
+	} else {
+		op.pending[slot] = uint16(row + 1)
+		return input.decimalBytes(row)
+	}
+	order := compareSlotWords(input.words(row), prior)
+	if op.plan == planMin && order >= 0 || op.plan == planMax && order <= 0 {
+		return 0
+	}
+	_, mag := prior.signedMagnitude()
+	size := int64((slotDigits(mag, input.decScale)+3)/4) * memoryDecimalGroup
+	op.pending[slot] = uint16(row + 1)
+	return input.decimalBytes(row) - size
 }

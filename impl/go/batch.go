@@ -686,11 +686,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			// Decimal additions have their own Step and variable-size group
 			// reservations. Preserve their exact order whenever observable.
-			if fold.decimalSums != 0 && (!meter.canBatchCosts() || meter.cancel != nil || bounded && charge.active()) {
+			if fold.decimalGrowth != 0 && (!meter.canBatchCosts() || meter.cancel != nil || bounded && charge.active()) {
 				ok = false
 			}
 			if ok && grouped {
-				groupedFold = &groupFold{decimalSums: fold.decimalSums, leafFilter: fold.leafFilter, key: keyIdx, types: fold.types, specs: fold.specs, operands: fold.operands, extrema: fold.extrema}
+				groupedFold = &groupFold{decimalGrowth: fold.decimalGrowth, leafFilter: fold.leafFilter, key: keyIdx, types: fold.types, specs: fold.specs, operands: fold.operands, extrema: fold.extrema}
 				if len(keys) > 1 || expr != nil {
 					groupedFold.tuple = newTupleGroups(gset.keyCols, store.colTypes)
 					groupedFold.tuple.expr = expr
@@ -722,10 +722,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						if p.dense != nil && p.selection.sum && uint64(visited)+uint64(end-i) > 1<<32 {
 							return i - first, nil
 						}
-						// Even 2^63 copies of MinInt64 need at most 38 digits.
-						// Leave room for ten four-digit groups per addition so
-						// no intermediate prefix can force a spill in this batch.
-						growth := int64(p.kept) * int64(p.decimalSums) * 10 * memoryDecimalGroup
+						// Reserve enough for every intermediate prefix in this batch.
+						growth := int64(p.kept) * p.decimalGrowth
 						bytes := int64(p.added)*entry + p.keyBytes
 						if t := p.extrema; t != nil && p.kept != 0 {
 							t.source.load(l, i, end-i)
@@ -747,7 +745,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							if p.dense != nil {
 								for j := range p.added {
 									g := p.pendingGroup(j)
-									if p.decimalSums != 0 || p.dense.liveAccs {
+									if p.decimalGrowth != 0 || p.dense.liveAccs {
 										addGroup(g)
 									} else {
 										groups = append(groups, g)
@@ -763,17 +761,19 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 								}
 							}
 						}
+						// Count all committed work except WHERE, including decimal
+						// additions whose charge depends on the running prefix.
+						before := meter.Accrued
 						if t := p.extrema; t != nil && p.kept != 0 {
 							t.commit(nil, groups, meter)
-							foldLive += t.cost
 						}
 						if err := p.accumulate(l, i, end, groups, meter); err != nil {
 							return i - first, err
 						}
-						if bounded && p.decimalSums != 0 && p.kept != 0 {
+						if bounded && p.decimalGrowth != 0 && p.kept != 0 {
 							resident += p.dense.growth
 						}
-						foldLive += p.hashCharge
+						foldLive += meter.Accrued - before - p.filterCost
 						nsurv += p.kept
 						visited += end - i
 						i = end
@@ -793,13 +793,12 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							}
 						}
 						end := min(last, i+256-(visited&255))
+						before := meter.Accrued
 						rows, kept, err := multi.fold(n.packed.dirs, i, end, meter)
 						if err != nil || rows == 0 {
 							return i - first, err
 						}
-						if multi.extrema != nil && kept != 0 {
-							foldLive += multi.extrema.cost
-						}
+						foldLive += meter.Accrued - before - multi.filterCost
 						nsurv += kept
 						visited += rows
 						i += rows
