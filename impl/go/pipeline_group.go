@@ -248,7 +248,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 }
 
 func (g *pipelineGroups) evaluateKeys(r *typedReader, active *[4]uint64) bool {
-	return g.keyExprs.evaluate(&r.batch, active, nil, 0)
+	return g.keyExprs.evaluate(&r.batch, active)
 }
 
 // Probe before committing the scan. On a decline, discard the provisional
@@ -409,8 +409,8 @@ func (r *typedReader) groupRows(m *costMeter, bounded bool) (groupOutput, bool, 
 			m.rewind(mark)
 			return groupOutput{}, false, nil
 		}
-		if bounded && g.keyExprs.text != nil {
-			remaining -= g.keyExprs.text.payload
+		if bounded && g.keyExprs.payload != 0 {
+			remaining -= g.keyExprs.payload
 			if remaining < 0 {
 				tools.declinedBudget++
 				m.rewind(mark)

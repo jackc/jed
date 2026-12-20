@@ -571,18 +571,7 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		if !isScalar(t) || t.Host != nil || !t.Scalar.IsText() || !t.Scalar.isClass(layoutVarbytes) {
 			return nil
 		}
-		k, charge, ok := constantOperand(e.rhs, env)
-		if !ok || k.kind != ValText {
-			return nil
-		}
-		prefix, ok := likePrefix(k.str())
-		if !ok {
-			return nil
-		}
-		return &spanAtom{
-			expr: e, col: col, kind: atomLikePrefix, text: true, k: prefix,
-			negated: e.negated, base: costs.OperatorEval + charge,
-		}
+		return compilePrefixAtom(e, col, env)
 	case reCompare:
 		op := e.op
 		col, other := 0, (*rExpr)(nil)
@@ -712,4 +701,19 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		return a
 	}
 	return nil
+}
+
+func compilePrefixAtom(e *rExpr, col int, env *evalEnv) *spanAtom {
+	k, charge, ok := constantOperand(e.rhs, env)
+	if !ok || k.kind != ValText {
+		return nil
+	}
+	prefix, ok := likePrefix(k.str())
+	if !ok {
+		return nil
+	}
+	return &spanAtom{
+		expr: e, col: col, kind: atomLikePrefix, text: true, k: prefix,
+		negated: e.negated, base: costs.OperatorEval + charge,
+	}
 }

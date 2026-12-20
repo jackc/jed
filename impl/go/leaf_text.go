@@ -77,7 +77,12 @@ func (p *leafBytes) eval(b *predicateBatch, active *[4]uint64) leafTruth {
 	var text *[typedBatchRows][]byte
 	var codes []byte
 	if p.input != nil {
-		text = b.native.columns[p.input.slot].text
+		c := p.input.eval(b.native, active)
+		if c == nil {
+			b.failed = true
+			return leafTruth{}
+		}
+		text = c.text
 	} else {
 		r = &b.regions[p.atom.col]
 		if r.codes != nil {

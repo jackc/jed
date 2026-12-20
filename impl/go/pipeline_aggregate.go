@@ -354,6 +354,9 @@ func (link *batchLink) prepare(active *[4]uint64, n, count int, reverse bool) bo
 func (link *batchLink) borrow(active *[4]uint64, n int, reverse bool) {
 	r := link.reader
 	r.batch.rows = n
+	if r.batch.text != nil {
+		r.batch.text.reset(nil, 0)
+	}
 	if reverse {
 		before := *active
 		*active = [4]uint64{}

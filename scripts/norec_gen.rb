@@ -7724,7 +7724,7 @@ def gen_leaf_expr_group(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.aggregate_filter query.group_by query.group_by_expr query.order_by
            query.order_by_expr query.limit query.offset query.logical_connectives query.comparison_order expr.arithmetic
-           expr.case expr.text_concat func.casing types.i32 types.text types.f64 cast.operator null.three_valued]
+           expr.case expr.like expr.text_concat func.casing func.abs types.i32 types.text types.f64 cast.operator null.three_valued]
   out = header(seed, req, "computed groups versus a no-op aggregate filter")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s text, n i32, x f64, v i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
@@ -7788,6 +7788,16 @@ def gen_leaf_expr_group(seed)
     sql = "SELECT #{key}, count(*)#{filter}, sum(v) FROM t WHERE v>0 OR n<0 " \
           "GROUP BY #{key} ORDER BY #{key}"
     q(out, "TII", sql, expected)
+  end
+  # An ABS around the CASE takes the ordinary predicate path. Check
+  # selection before OFFSET and projection, including NULL concatenation.
+  prefix = seed.even? ? "ab" : "north"
+  chosen = rows.select { |_, s, n, _, _| s&.downcase == prefix && n&.negative? }
+  expected = chosen.drop(7).take(19).flat_map { |i, s, n, _, _| [i.to_s, "#{s.upcase}#{n}"] }
+  test = "lower(s)||n::text LIKE '#{prefix}-%'"
+  [test, "abs(CASE WHEN #{test} THEN 1 ELSE 0 END)=1"].each do |predicate|
+    sql = "SELECT id,upper(s)||n::text FROM t WHERE #{predicate} ORDER BY id LIMIT 19 OFFSET 7"
+    q(out, "IT", sql, expected)
   end
   out.join("\n") + "\n"
 end

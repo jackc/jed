@@ -1,6 +1,6 @@
 # More than two batches of groups. The first few keys recur across input
 # blocks, one group is NULL, and several groups have only NULL measures.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_keys, query.order_by_expr, query.order_by_alias, query.limit, query.offset, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero, types.f32, cast.operator, cast.string_literal, error.overflow_trap, query.having, query.comparison_order, query.logical_connectives, query.is_null, func.abs, expr.text_concat, func.casing
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_keys, query.order_by_expr, query.order_by_alias, query.limit, query.offset, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero, types.f32, cast.operator, cast.string_literal, error.overflow_trap, query.having, query.comparison_order, query.logical_connectives, query.is_null, func.abs, expr.text_concat, func.casing, expr.like
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32, tag text)
@@ -470,3 +470,30 @@ Z96
 
 statement error 22012
 SELECT count(*) FROM t GROUP BY 'bucket'||(1/(k-1228800))::text
+
+# A projected label crosses the retained relation boundary. Filter the
+# result before counting OFFSET, then read it again in reverse order.
+query IT nosort
+WITH c AS MATERIALIZED (SELECT id,upper(tag)||id::text AS label FROM t)
+SELECT id,lower(label) FROM c WHERE lower(label) LIKE 'abc2%'
+ORDER BY id DESC LIMIT 3 OFFSET 1
+----
+2057
+abc2057
+2056
+abc2056
+2054
+abc2054
+
+# Only reached rows can divide, including when the denominator is NULL.
+query IT nosort
+SELECT id,upper(tag)||v::text FROM t
+WHERE v<>0 AND (18/v)::text='1' AND lower(tag)='abc'
+ORDER BY id LIMIT 3
+----
+29
+ABC11
+31
+ABC13
+32
+ABC14

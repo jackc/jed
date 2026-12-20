@@ -17,8 +17,8 @@ type groupSortKeys struct {
 
 // Use one program for the entire list. A scalar key can fail between
 // native keys, so a mixed list takes the ordered walk from the start.
-func (keys *groupSortKeys) bind(r *typedReader) *typedReader {
-	if keys.boundedText {
+func (keys *groupSortKeys) bind(r *typedReader, poll bool) *typedReader {
+	if keys.boundedText && poll {
 		return nil // observe a possible spill after each survivor
 	}
 	program := &typedReader{}
@@ -44,8 +44,8 @@ func (keys *groupSortKeys) bind(r *typedReader) *typedReader {
 func (keys *groupSortKeys) decorate(r *typedReader, m *costMeter, bounded bool) (*typedRelation, int, error) {
 	src := r.source
 	view := &typedRelation{n: src.n, types: append(slices.Clip(src.types), keys.types...), blocks: make([]typedBlock, len(src.blocks))}
-	program := keys.bind(r)
 	poll := bounded && m.cancel != nil
+	program := keys.bind(r, poll)
 	for k := range src.blocks {
 		b := &src.blocks[k]
 		cols := make([]batchColumn, len(view.types))
@@ -79,14 +79,24 @@ func (keys *groupSortKeys) decorate(r *typedReader, m *costMeter, bounded bool) 
 				}
 			}
 			program.loadBlock(b)
+			// A sorted view outlives subsequent loads. Give this block
+			// its own backing bytes, including intermediate text spans.
+			if w := program.batch.text; w != nil {
+				w.free = nil
+			}
 			complete := true
+			var payload int64
 			for j, x := range program.roots {
 				if x.evalInto(&program.batch, &active, &dst[j]) == nil {
 					complete = false
 					break
 				}
+				if keys.boundedText && x.text != nil {
+					payload += 2 * x.text.payload
+				}
 			}
-			if complete {
+			if complete && payload <= keys.remaining {
+				keys.remaining -= payload
 				m.Charge(int64(n)*program.cost + program.batch.extra)
 				continue
 			}
@@ -95,6 +105,9 @@ func (keys *groupSortKeys) decorate(r *typedReader, m *costMeter, bounded bool) 
 			r.env.exec.laneTools().typed.replayed++
 			for j := range dst {
 				clear(dst[j].nulls[:])
+				if dst[j].text != nil {
+					clear(dst[j].text[:])
+				}
 			}
 		}
 		last, err := keys.evalOrdered(b, &active, dst, r.env, m, poll && program == nil)
@@ -120,7 +133,6 @@ func (keys *groupSortKeys) evalOrdered(b *typedBlock, active *[4]uint64, dst []b
 		s := newTypedRowScratch(touched)
 		keys.scratch = &s
 	}
-	var text groupTextBuffer
 	for j, w := range active {
 		for live := bits.Reverse64(w); live != 0; live &= live - 1 {
 			if poll {
@@ -131,26 +143,14 @@ func (keys *groupSortKeys) evalOrdered(b *typedBlock, active *[4]uint64, dst []b
 			i := 64*j + bits.TrailingZeros64(live)
 			row := keys.scratch.load(b, i)
 			for t, e := range keys.exprs {
-				if dst[t].class == layoutVarbytes {
-					span, err := text.eval(e, row, env, m)
-					if err != nil {
-						return -1, err
-					}
-					dst[t].text[i] = span
-					if span == nil {
-						dst[t].put(i, NullValue())
-					}
-					if keys.boundedText {
-						// One appended expression and one sorter key.
-						keys.remaining -= 2 * int64(len(span))
-					}
-					continue
-				}
 				v, err := e.eval(row, env, m)
 				if err != nil {
 					return -1, err
 				}
 				dst[t].put(i, v)
+				if keys.boundedText && dst[t].class == layoutVarbytes {
+					keys.remaining -= 2 * dst[t].payloadBytes(i)
+				}
 			}
 			if keys.remaining < 0 {
 				return i, nil
@@ -203,23 +203,4 @@ func resumeGroupOrder(r *typedReader, view *typedRelation, last int, m *costMete
 		return emitter{}, m.costFirst(err)
 	}
 	return emitGroupWindow(r.plan, sorted, &escaped)
-}
-
-func (t *groupTextBuffer) eval(e *rExpr, row storedRow, env *evalEnv, m *costMeter) ([]byte, error) {
-	if e.kind == reCast && e.operand.kind == reColumn && e.kreg == nil && e.varchar == nil && e.result.IsText() {
-		v := row[e.operand.index]
-		if v.kind == ValInt {
-			m.Charge(costs.OperatorEval)
-			return t.integer(v.num), nil
-		}
-		if v.isFloat() {
-			m.Charge(costs.OperatorEval)
-			return t.store(v.String()), nil
-		}
-	}
-	v, err := e.eval(row, env, m)
-	if err != nil || v.IsNull() {
-		return nil, err
-	}
-	return t.store(v.str()), nil
 }

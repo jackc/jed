@@ -169,7 +169,7 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 				return false
 			}
 			k.load(l, first, rows)
-			if !k.keys.evaluate(&k.batch, &survivors, l, first) {
+			if !k.keys.evaluate(&k.batch, &survivors) {
 				return false
 			}
 			p.charge += k.batch.extra

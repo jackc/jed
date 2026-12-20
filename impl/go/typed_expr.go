@@ -26,6 +26,7 @@ type typedInput struct {
 }
 
 type typedExpr struct {
+	text        *typedTextOp
 	branch      *typedBranch
 	slot        int
 	cost        int64 // per reached row, including both children
@@ -65,6 +66,9 @@ func (p *typedExpressions) input(column int, class layoutClass) *typedExpr {
 // Decimal expressions have a known scale in scratch. Direct references
 // can also forward text or fixed decimals without converting the input.
 func (p *typedExpressions) bindProjection(e *rExpr, types []colType, env *evalEnv) *typedExpr {
+	if computedText(e) {
+		return p.bindText(e, types, env)
+	}
 	if decimalExpression(e) {
 		return p.decimalArithmetic(e, types, env, nil)
 	}
@@ -236,6 +240,9 @@ func (p *typedExpressions) accepts(l *paxLeaf) bool {
 
 func (p *typedExpressions) load(l *paxLeaf, first, rows int) {
 	p.batch.rows = rows
+	if p.batch.text != nil {
+		p.batch.text.reset(l, first)
+	}
 	p.batch.extra = 0
 	for _, in := range p.inputs {
 		c := &p.batch.columns[in.expr.slot]
@@ -391,6 +398,9 @@ func (x *typedExpr) evalInto(b *typedBatch, active *[4]uint64, out *batchColumn)
 			return nil
 		}
 	}
+	if x.text != nil {
+		return x.text.eval(b, active, out, a, rhs)
+	}
 	if out.class == layoutDecimal {
 		return x.evalDecimal(b, active, out, a, rhs)
 	}
@@ -510,7 +520,11 @@ func (x *typedComparison) eval(b *predicateBatch, active *[4]uint64, negated boo
 				l, r := a.text[i], rhs.text[i]
 				order = bytes.Compare(l, r)
 				width := min(utf8.RuneCount(l), utf8.RuneCount(r))
-				b.charge += costs.VarlenCompare * int64(max(0, width-1))
+				extra := costs.VarlenCompare * int64(max(0, width-1))
+				b.charge += extra
+				if b.perRow != nil {
+					b.perRow[i] += extra
+				}
 			} else if layoutClasses[a.class].integer {
 				order = cmp.Compare(a.integer(i), rhs.integer(i))
 			} else {

@@ -52,6 +52,14 @@ func (p *leafFilter) bindFilter(l *paxLeaf) bool {
 // A bound byte test proves that its entire column has no scan units,
 // including positions skipped by short circuiting.
 func (p *leafFilter) coversBytes(c int) bool {
+	if p.native != nil {
+		// acceptsTyped validates all spans, even on a skipped branch.
+		for _, in := range p.native.inputs {
+			if in.column == c && p.native.batch.columns[in.expr.slot].class == layoutVarbytes {
+				return true
+			}
+		}
+	}
 	return p.logic != nil && p.logic.coversBytes(c)
 }
 
@@ -118,6 +126,34 @@ func (program *typedExpressions) predicate(e *rExpr, types []colType, mask []boo
 			// Bound alignment before a batch can cross a cost checkpoint.
 			a, b := program.batch.columns[left.slot].decScale, program.batch.columns[right.slot].decScale
 			*bound += costs.DecimalWork * (decGroups(39+uint32(int(max(a, b, 0))-int(min(a, b, 0)))) - 1)
+			break
+		}
+		if e.kind == reCompare && (computedText(e.lhs) || computedText(e.rhs)) {
+			if e.collation != nil || e.kreg != nil {
+				return nil
+			}
+			l, r := program.bindText(e.lhs, types, env), program.bindText(e.rhs, types, env)
+			if l == nil || r == nil {
+				return nil
+			}
+			p.computed = &typedComparison{left: l, right: r, op: e.op}
+			p.charge = operatorCost(e.op.catalogName()) + l.cost + r.cost
+			// At least one side fits in the computed text window.
+			*bound += costs.VarlenCompare * textScratchLimit
+			break
+		}
+		if e.kind == reLike && computedText(e.lhs) {
+			if e.collation != nil || e.insensitive || e.kreg != nil {
+				return nil
+			}
+			a := compilePrefixAtom(e, -1, env)
+			x := program.bindText(e.lhs, types, env)
+			if a == nil || x == nil {
+				return nil
+			}
+			p.column = -1
+			p.bytes = &leafBytes{atom: a, input: x}
+			p.charge = a.base + x.cost
 			break
 		}
 		if program.nativeInputs {
@@ -200,7 +236,7 @@ func (p *leafPredicate) bind(l *paxLeaf) bool {
 		return p.left.bind(l) && (p.right == nil || p.right.bind(l))
 	}
 	if p.bytes != nil {
-		return p.bytes.bind(&l.regions[p.column], l.dw)
+		return p.bytes.input != nil || p.bytes.bind(&l.regions[p.column], l.dw)
 	}
 	r := &l.regions[p.column]
 	if p.floating {

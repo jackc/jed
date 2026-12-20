@@ -562,6 +562,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     shares key evaluation and lookup with pipelines, including
     [fixed-width composite keys](spec/design/go-typed-execution.md#fixed-width-composite-grouping-keys)
     and [computed text keys](spec/design/go-typed-execution.md#computed-text-grouping-keys).
+    [Shared text expressions](spec/design/go-typed-execution.md#shared-text-expressions)
+    also serve projection, filters and grouped ordering.
 
 ---
 

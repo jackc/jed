@@ -175,6 +175,7 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 		out.rows = make([]storedRow, len(groups))
 	}
 	zone := env.exec.session.timeZone
+	var labels textBuffer
 	for i := range groups {
 		g := &groups[i]
 		var cols []batchColumn
@@ -182,7 +183,13 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 		if out.reader != nil {
 			cols, at = out.reader.source.appendSlot()
 			for j, v := range g.keys() {
-				cols[j].put(at, v)
+				// Pack retained UTF-8 keys together. The incoming strings
+				// belong to the group table, which can now be released.
+				if cols[j].class == layoutVarbytes && len(groups) >= typedBatchRows && !v.IsNull() {
+					cols[j].text[at] = labels.store(v.str())
+				} else {
+					cols[j].put(at, v)
+				}
 			}
 			cols = cols[len(p.groupKeys):]
 			if g.accs == nil && fold != nil && fold.dense != nil && !fold.dense.liveAccs {

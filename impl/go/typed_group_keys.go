@@ -19,9 +19,9 @@ func bindPackedGroupKeys(plan *selectPlan, types []colType, env *evalEnv) *packe
 }
 
 type typedGroupKeys struct {
-	text  *groupTextProgram
-	roots []*typedExpr
-	cost  int64
+	payload int64
+	roots   []*typedExpr
+	cost    int64
 }
 
 // Bind in master key order. A synthetic input index addresses the
@@ -34,18 +34,7 @@ func (k *typedGroupKeys) bind(program *typedExpressions, plan *selectPlan, types
 		} else {
 			expr = plan.groupExprs[col-len(types)]
 		}
-		var x *typedExpr
-		if groupTextExpression(expr) {
-			if k.text == nil {
-				k.text = &groupTextProgram{}
-			}
-			x = k.text.bind(program, expr, types, env)
-			if x != nil {
-				k.text.steps[len(k.text.steps)-1].key = true
-			}
-		} else {
-			x = program.bindProjection(expr, types, env)
-		}
+		x := program.bindProjection(expr, types, env)
 		if x == nil {
 			return false
 		}
@@ -76,13 +65,14 @@ func (p *groupFold) initBatchIndex(k *typedGroupKeys, b *typedBatch, cols []int)
 	}
 }
 
-func (k *typedGroupKeys) evaluate(b *typedBatch, active *[4]uint64, leaf *paxLeaf, first int) bool {
-	if k.text != nil && !k.text.evaluate(b, active, leaf, first) {
-		return false
-	}
+func (k *typedGroupKeys) evaluate(b *typedBatch, active *[4]uint64) bool {
+	k.payload = 0
 	for _, x := range k.roots {
 		if x.eval(b, active) == nil {
 			return false
+		}
+		if x.text != nil {
+			k.payload += x.text.payload
 		}
 	}
 	return true

@@ -245,6 +245,8 @@ func TestLeafTypedPipelineText(t *testing.T) {
 	})
 	check := checkPipelineBatches(t, s)
 	for _, sql := range []string{
+		"SELECT upper(label),count(*),sum(v) FROM (SELECT lower(k)||s AS label,v FROM r WHERE upper(s)='RED' ORDER BY id DESC) a WHERE lower(label) NOT LIKE 'x5%' GROUP BY 1 ORDER BY 1",
+		"SELECT count(*),min(tag),max(tag) FROM (SELECT upper(label)||n::text AS tag FROM (SELECT lower(k) AS label,v+1 AS n FROM r WHERE upper(k)<>'ABC') d WHERE upper(label) LIKE 'X%') a",
 		"WITH a AS (SELECT id,k AS name,s,v+1 AS n FROM r ORDER BY id DESC LIMIT 1700 OFFSET 39), b AS (SELECT name AS tag,n*2 AS w FROM a WHERE name IS NULL OR name LIKE 'x%' OR name<s LIMIT 1111 OFFSET 17) SELECT tag,count(*),count(tag),sum(z) FROM (SELECT w+1 AS z,tag FROM b WHERE tag IS NULL OR tag NOT LIKE 'x1%') c GROUP BY tag ORDER BY tag",
 		"SELECT k,count(*),count(s),sum(n),min(n),max(n) FROM (SELECT k,s,v*2 AS n FROM r WHERE s='red' OR k IS NULL) a GROUP BY k ORDER BY k",
 		"SELECT k,s,n%3,count(*),count(k),count(s),sum(n) FROM (SELECT s,k,v+2 AS n FROM (SELECT v,k,s FROM r ORDER BY id DESC) a WHERE s IS NOT NULL OR k<>'東京') b GROUP BY k,s,n%3 ORDER BY k,s,n%3",

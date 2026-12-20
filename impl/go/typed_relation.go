@@ -376,6 +376,9 @@ type typedReader struct {
 
 func (r *typedExpressions) loadBlock(b *typedBlock) {
 	r.batch.rows = b.rows
+	if r.batch.text != nil {
+		r.batch.text.reset(nil, 0)
+	}
 	r.batch.extra = 0
 	for _, in := range r.inputs {
 		r.batch.columns[in.expr.slot] = b.columns[in.column]
@@ -1049,6 +1052,11 @@ func (r *typedReader) wholeFits(groups, seen *stateMap) bool {
 				if t := &r.operands[j]; fixedDecimalColumn(t) {
 					free -= decGroups(39+uint32(max(-t.DecScale, 0))) * memoryDecimalGroup
 				} else if r.batch.columns[r.roots[j].slot].class == layoutVarbytes {
+					// Computed text can exceed all input payloads, even
+					// on replay. Only stored spans have this upper bound.
+					if r.roots[j].text != nil {
+						return false
+					}
 					free -= r.retained - int64(r.count)*r.source.rowBytes()
 				}
 			}

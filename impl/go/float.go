@@ -11,6 +11,7 @@ package jed
 // casts, and the streaming scan-order fold.
 
 import (
+	"bytes"
 	"math"
 	"strconv"
 	"strings"
@@ -135,7 +136,7 @@ func encodeFloat32Key(bits uint32) []byte {
 // first digit. An f64 takes the native shortest round trip when floatNativeShortestAgrees proves
 // it equal; otherwise (and for every f32) the digits are computed exactly, from the native length:
 // a native formatter accepts every decimal Ryu does, so its shortest is never longer.
-func floatShortest(f float64, bitSize int) (neg bool, digits string, exp int) {
+func floatShortest(f float64, bitSize int, scratch []byte) (neg bool, digits []byte, exp int) {
 	var m uint64
 	var e int
 	var lowerTight bool
@@ -156,15 +157,20 @@ func floatShortest(f float64, bitSize int) (neg bool, digits string, exp int) {
 			m, e = frac, -1074
 		}
 	}
-	s := strconv.FormatFloat(math.Abs(f), 'e', -1, bitSize) // "d.ddde±XX"
-	i := strings.IndexByte(s, 'e')
-	exp, _ = strconv.Atoi(s[i+1:])
-	digits = strings.Replace(s[:i], ".", "", 1)
+	s := strconv.AppendFloat(scratch[:0], math.Abs(f), 'e', -1, bitSize) // "d.ddde±XX"
+	i := bytes.IndexByte(s, 'e')
+	exp, _ = strconv.Atoi(string(s[i+1:]))
+	digits = s[:i]
+	if i > 1 {
+		// Drop the point without allocating a second digit string.
+		digits[1] = digits[0]
+		digits = digits[1:]
+	}
 	if bitSize == 64 && floatNativeShortestAgrees(m, e, lowerTight) {
 		return neg, digits, exp
 	}
-	digits, exp = floatShortestExact(m, e, lowerTight, len(digits))
-	return neg, digits, exp
+	exact, exp := floatShortestExact(m, e, lowerTight, len(digits))
+	return neg, append(scratch[:0], exact...), exp
 }
 
 // floatNativeShortestAgrees reports that the binary64 m·2^e (m > 0) cannot be a case where a native
@@ -306,58 +312,70 @@ func incrementDigits(digits string) string {
 // renderFloatPG is PostgreSQL's float8out (bitSize 64) or float4out (bitSize 32) text of f, at the
 // oracle's extra_float_digits = 1 (the shortest round trip).
 func renderFloatPG(f float64, bitSize int) string {
+	var buf [32]byte
+	return string(appendFloatPG(buf[:0], f, bitSize))
+}
+
+// Append to caller-owned storage. A binary64 needs at most 17 digits,
+// a sign, a point and a five-byte exponent (or four leading zeros).
+func appendFloatPG(dst []byte, f float64, bitSize int) []byte {
 	switch {
 	case math.IsNaN(f):
-		return "NaN"
+		return append(dst, "NaN"...)
 	case math.IsInf(f, 1):
-		return "Infinity"
+		return append(dst, "Infinity"...)
 	case math.IsInf(f, -1):
-		return "-Infinity"
+		return append(dst, "-Infinity"...)
 	case f == 0 && math.Signbit(f):
-		return "-0"
+		return append(dst, "-0"...)
 	case f == 0:
-		return "0"
+		return append(dst, '0')
+	case bitSize == 64 && math.Abs(f) < 1e15 && f == math.Trunc(f):
+		// Below the scientific notation cutoff, an integer is the
+		// only shortest candidate (floatNativeShortestAgrees).
+		return strconv.AppendInt(dst, int64(f), 10)
 	}
-	neg, digits, exp := floatShortest(f, bitSize)
+	var scratch [32]byte
+	neg, digits, exp := floatShortest(f, bitSize, scratch[:])
 	fixedLimit := 15
 	if bitSize == 32 {
 		fixedLimit = 6
 	}
-	var b strings.Builder
 	if neg {
-		b.WriteByte('-')
+		dst = append(dst, '-')
 	}
 	switch {
 	case exp < -4 || exp >= fixedLimit:
-		b.WriteByte(digits[0])
+		dst = append(dst, digits[0])
 		if len(digits) > 1 {
-			b.WriteByte('.')
-			b.WriteString(digits[1:])
+			dst = append(dst, '.')
+			dst = append(dst, digits[1:]...)
 		}
-		b.WriteByte('e')
+		dst = append(dst, 'e')
 		if exp < 0 {
-			b.WriteByte('-')
+			dst = append(dst, '-')
 			exp = -exp
 		} else {
-			b.WriteByte('+')
+			dst = append(dst, '+')
 		}
 		if exp < 10 {
-			b.WriteByte('0')
+			dst = append(dst, '0')
 		}
-		b.WriteString(strconv.Itoa(exp))
+		return strconv.AppendInt(dst, int64(exp), 10)
 	case exp < 0:
-		b.WriteString("0.")
-		b.WriteString(strings.Repeat("0", -exp-1))
-		b.WriteString(digits)
+		dst = append(dst, "0.000"[:-exp+1]...)
+		return append(dst, digits...)
 	case exp >= len(digits)-1:
-		b.WriteString(digits)
-		b.WriteString(strings.Repeat("0", exp-len(digits)+1))
+		dst = append(dst, digits...)
+		for range exp - len(digits) + 1 {
+			dst = append(dst, '0')
+		}
+		return dst
 	default:
-		b.WriteString(digits[:exp+1])
-		b.WriteByte('.')
-		b.WriteString(digits[exp+1:])
+		dst = append(dst, digits[:exp+1]...)
+		dst = append(dst, '.')
+		return append(dst, digits[exp+1:]...)
 	}
-	return b.String()
 }
 
 // floatJSONNumber is the jsonb number of a finite float: PostgreSQL's numeric_in over the
@@ -367,7 +385,9 @@ func floatJSONNumber(f float64, bitSize int) Decimal {
 	if f == 0 {
 		return decimalZero(0)
 	}
-	neg, digits, exp := floatShortest(f, bitSize)
+	var scratch [32]byte
+	neg, raw, exp := floatShortest(f, bitSize, scratch[:])
+	digits := string(raw)
 	shift := exp - len(digits) + 1
 	if shift >= 0 {
 		return decimalFromDigitsScale(neg, digits+strings.Repeat("0", shift), 0)

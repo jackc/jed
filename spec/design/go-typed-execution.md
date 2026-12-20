@@ -2589,3 +2589,84 @@ Three controls for numeric grouping and computed ordering retained
 their allocation counts, with median times ranging from 12.1% faster
 to 0.6% slower. The benchmark executable's code section grew by
 6,560 bytes.
+
+### Shared text expressions
+
+Use the same typed expression nodes for casts to text, concatenation
+and case conversion in projection, predicates, grouping and computed
+group ordering. Bind children through the existing slot and layout
+checks. Reach only the active positions of a predicate branch or
+projection window. Text comparisons use the existing byte ordering
+and character-count charges. Prefix LIKE uses the same pattern rules
+as a stored text column.
+
+A window owns scratch for computed text. Inputs can be borrowed until
+the next load. A retained projection copies its selected spans and a
+sort keeps its own bytes. Each completed window may use up to 64 KiB
+of computed text payloads across active expressions. If that bound
+or a checked operation fails, let the original consumer replay before
+publishing the attempt. A streaming cursor records each reached
+position's variable charges separately, including concatenation.
+The materialized grouping spool counts only final expression payloads.
+
+For computed group ordering, keep the ordered walk for cancellable
+bounded text keys. Otherwise speculate on one block. If the block
+would exceed the remaining sort budget, replay it in order to locate
+the exact transfer row. Earlier blocks stay committed.
+
+Float rendering can append directly to text storage. Preserve the
+[float output rules](float.md) including signed zero, notation cutoffs
+and the exact shortest-digit search. An integral binary64 value in
+the fixed notation range has just one possible shortest integer
+representation. Its magnitude is below 10^15 and therefore below 2^53.
+
+Once there is at least one full block of groups, pack small text keys
+together during finalization. Preserve the logical per-key sizes and
+the distinction between NULL and empty text. For bounded whole-input
+extrema, the input payload bounds stored spans only. A computed text
+operand can grow and therefore keeps the ordinary spill checks.
+
+#### Measurements for shared text expressions
+
+[Prepared-query results](../../bench/go-row-materialization/results/2026-12-20/shared-text-expressions.tsv)
+compare 4242c0b42 with this change on Linux amd64, CPU 0, Go 1.28rc1
+with cgo disabled. Each median covers six pairs with alternating run
+order, three warmups and 14 measured iterations including checksums.
+The existing dictionary grouping control used 35 iterations. Each
+table has 100,000 rows. The projection returns 8,192 after skipping
+2,048 in reverse order.
+
+| Workload | Before ms | After ms | Speedup | Allocations, before → after |
+|---|---:|---:|---:|---:|
+| Filter on LOWER before reduction | 13.48 | 1.26 | 10.70× | 463,673 → 52 |
+| Prefix LIKE on concatenation with a cast | 16.15 | 2.77 | 5.84× | 700,026 → 377 |
+| Reverse projection with LIMIT and OFFSET | 3.75 | 1.83 | 2.05× | 87,116 → 22,352 |
+| Inline projection, filter and grouping | 34.13 | 3.76 | 9.06× | 993,144 → 1,111 |
+| Materialized projection, filter and grouping | 39.32 | 8.34 | 4.71× | 1,420,715 → 105,476 |
+| Group fractional doubles rendered as text | 16.64 | 9.06 | 1.84× | 435,391 → 33,747 |
+| Group integer-valued doubles rendered as text | 14.63 | 6.63 | 2.21× | 349,512 → 33,586 |
+| Order inline groups by concatenation | 5.84 | 4.49 | 1.30× | 99,240 → 1,016 |
+
+[Separate instrumented runs](../../bench/go-row-materialization/results/2026-12-20/shared-text-expression-traces.tsv)
+count positions per expression node, so a chain can count a row
+several times. The inline query sent 33,124 survivors to typed
+grouping and eliminated 753 spool pushes. The reverse projection
+evaluated three text nodes on just the requested 8,192 rows each.
+The new shared node counter is zero by construction in the baseline.
+
+In CPU profiles over 180 iterations of grouping integer-valued doubles,
+formatting accounted for 1.53 of 2.71 sampled seconds before and 0.18
+of 1.14 seconds after. The fractional case divides by seven to exercise
+the general shortest representation. Group key interning and boxing
+the retained text representative now account for most of the remaining
+allocation events in the integer-valued profile.
+
+Six additional pairs with 100 iterations each put integer grouping
+0.8% slower and prefixed text grouping 1.9% faster, with allocations
+for the latter falling from 50,322 to 34,002. Ordering by SUM cast to
+text was 5.9% slower in the shorter runs and 1.8% faster in the longer
+ones, with eight extra allocations per query. There is no clear timing
+gain there. The dictionary and packed composite controls were 0.4%
+and 1.5% slower with unchanged allocation counts. All 96 comparisons
+matched checksums, row counts, fingerprints and iteration counts.
+The benchmark executable's code section grew by 1,472 bytes.

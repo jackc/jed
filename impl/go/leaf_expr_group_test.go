@@ -186,7 +186,7 @@ func TestLeafGroupTextKeyPrefix(t *testing.T) {
 	key := &rExpr{kind: reScalarFunc, sfunc: sfTextConcat, sargs: []*rExpr{{kind: reConstText, cText: "x"}, cast}}
 	plan := &selectPlan{groupExprs: []*rExpr{key}, groupKeys: []int{1}}
 	k := bindPackedGroupKeys(plan, types, nil)
-	if k == nil || k.keys.text == nil {
+	if k == nil || k.batch.text == nil {
 		t.Fatal("text key did not bind")
 	}
 	r := paxRegion{width: 4, bitmap: []byte{0x20}}
@@ -242,7 +242,7 @@ func TestLeafGroupTextWindow(t *testing.T) {
 	env := &evalEnv{exec: newEngineIn(&Environment{property: table})}
 	expr := &rExpr{kind: reCasing, operand: &rExpr{kind: reColumn}, casingUpper: true}
 	k := bindPackedGroupKeys(&selectPlan{groupExprs: []*rExpr{expr}, groupKeys: []int{1}}, []colType{{Scalar: scalarText}}, env)
-	if k == nil || k.keys.text == nil {
+	if k == nil || k.batch.text == nil {
 		t.Fatal("text key did not bind")
 	}
 	src := &k.batch.columns[k.inputs[0].expr.slot]
@@ -250,17 +250,19 @@ func TestLeafGroupTextWindow(t *testing.T) {
 	src.put(0, TextValue("ß"))
 	src.put(1, TextValue(""))
 	src.put(2, NullValue())
-	src.put(3, TextValue(strings.Repeat("x", groupTextScratchLimit)))
+	src.put(3, TextValue(strings.Repeat("x", textScratchLimit)))
 	k.batch.rows = 4
-	if k.keys.evaluate(&k.batch, &[4]uint64{0xf0 << 56}, nil, 0) {
+	k.batch.text.reset(nil, 0)
+	if k.keys.evaluate(&k.batch, &[4]uint64{0xf0 << 56}) {
 		t.Fatal("oversized expression window accepted")
 	}
-	if !k.keys.evaluate(&k.batch, &[4]uint64{0xe0 << 56}, nil, 0) {
+	k.batch.text.reset(nil, 0)
+	if !k.keys.evaluate(&k.batch, &[4]uint64{0xe0 << 56}) {
 		t.Fatal("unselected payload affected admission")
 	}
 	dst := &k.batch.columns[k.keys.roots[0].slot]
-	if string(dst.text[0]) != "SS" || dst.text[1] == nil || len(dst.text[1]) != 0 || dst.text[2] != nil || !dst.missing(2) || k.keys.text.payload != 2 {
-		t.Fatalf("spans %q, payload %d", dst.text[:3], k.keys.text.payload)
+	if string(dst.text[0]) != "SS" || dst.text[1] == nil || len(dst.text[1]) != 0 || dst.text[2] != nil || !dst.missing(2) || k.keys.payload != 2 {
+		t.Fatalf("spans %q, payload %d", dst.text[:3], k.keys.payload)
 	}
 }
 
@@ -269,7 +271,7 @@ func TestLeafGroupTextWindow(t *testing.T) {
 func TestLeafGroupTextDictionary(t *testing.T) {
 	expr := &rExpr{kind: reCasing, operand: &rExpr{kind: reColumn}}
 	k := bindPackedGroupKeys(&selectPlan{groupExprs: []*rExpr{expr}, groupKeys: []int{1}}, []colType{{Scalar: scalarText}}, nil)
-	if k == nil || k.keys.text == nil {
+	if k == nil || k.batch.text == nil {
 		t.Fatal("text key did not bind")
 	}
 	for _, v := range []string{"North", "SOUTH"} {
@@ -280,12 +282,12 @@ func TestLeafGroupTextDictionary(t *testing.T) {
 		r.ends = binary.BigEndian.AppendUint32(r.ends, uint32(len(r.body)))
 		l := &paxLeaf{dw: 4, n: 6, regions: []paxRegion{r}}
 		k.load(l, 1, 5)
-		if !k.keys.evaluate(&k.batch, &[4]uint64{0xb8 << 56}, l, 1) {
+		if !k.keys.evaluate(&k.batch, &[4]uint64{0xb8 << 56}) {
 			t.Fatal("dictionary declined")
 		}
 		text := k.batch.columns[k.keys.roots[0].slot].text
-		if text[0] == nil || len(text[0]) != 0 || text[1] != nil || string(text[2]) != strings.ToLower(v) || text[3] == nil || len(text[3]) != 0 || string(text[4]) != string(text[2]) || k.keys.text.payload != 2*int64(len(v)) {
-			t.Fatalf("unexpected spans %q, size %d", text[:5], k.keys.text.payload)
+		if text[0] == nil || len(text[0]) != 0 || text[1] != nil || string(text[2]) != strings.ToLower(v) || text[3] == nil || len(text[3]) != 0 || string(text[4]) != string(text[2]) || k.keys.payload != 2*int64(len(v)) {
+			t.Fatalf("unexpected spans %q, size %d", text[:5], k.keys.payload)
 		}
 	}
 }

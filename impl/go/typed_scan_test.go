@@ -15,6 +15,11 @@ func TestLeafTypedPull(t *testing.T) {
 		"INSERT INTO r SELECT g, CASE WHEN g%13=0 THEN NULL ELSE g%101-50 END, CASE WHEN g%17=0 THEN NULL ELSE g%11-5 END, (g%101-50)::i16, (g%19-9)::i64*10000000000, (g%37-18)::f32, (g%13-6)::f64, CASE WHEN g%7=0 THEN NULL WHEN g%3=0 THEN '東京' ELSE 'red' END,CASE WHEN g%5=0 THEN NULL ELSE g%3=0 END FROM generate_series(1,1457) g",
 	})
 	for _, sql := range []string{
+		"SELECT lower(s)||p::text,upper(s),flag::text, y::text FROM r WHERE upper(s)='RED' OR s IS NULL ORDER BY id DESC LIMIT 351 OFFSET 38",
+		"SELECT lower(s)=upper(s), '東京'||s LIKE '東京東%', s||'' FROM r WHERE upper(s)||p::text NOT LIKE 'RED1%'",
+		"SELECT CASE WHEN upper(s)='RED' THEN p ELSE q END,upper(s) IS NULL FROM r WHERE q=0 OR (p/q)::text<>'0'",
+		"SELECT 'x'||(1/(id-125))::text FROM r LIMIT 10",
+		"SELECT 'x'||p::text FROM r WHERE (1/(id-601))::text='0'",
 		"SELECT flag,NOT flag,flag AND p<0,flag OR q=0 FROM r WHERE flag OR flag IS NULL ORDER BY id DESC LIMIT 523 OFFSET 67",
 		"SELECT flag=FALSE,coalesce(flag,true),CASE WHEN flag THEN p>q ELSE NOT flag END FROM r WHERE NOT flag OR flag IS NULL",
 		"SELECT flag AND 1/(id-610)>0 FROM r",

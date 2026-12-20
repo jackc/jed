@@ -12414,3 +12414,105 @@ setup_sql = [
   "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k double precision, v integer)",
   "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192)::double precision, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
 ]
+
+[[bench]]
+name = "control_texpr_filter"
+description = "Filter nullable dictionary text before reduction"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(v) FROM readings WHERE lower(s)='north'"
+warmup = 3
+iterations = 11
+seed = 6340
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, s text, v integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%11=0 THEN NULL WHEN g%13=0 THEN 'North' WHEN g%3=0 THEN 'NORTH' ELSE 'West' END, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_texpr_prefix"
+description = "Match a prefix on computed labels before reduction"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(v) FROM grouped_measures WHERE 'ID'||k::text LIKE 'ID-1%'"
+warmup = 3
+iterations = 11
+seed = 6341
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_texpr_project"
+description = "Stream computed text after a reverse offset"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT upper(s)||v::text FROM readings ORDER BY id DESC LIMIT 8192 OFFSET 2048"
+warmup = 3
+iterations = 11
+seed = 6342
+expect_rows_per_iter = 8192
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, s text, v integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%11=0 THEN NULL WHEN g%13=0 THEN 'North' WHEN g%3=0 THEN 'NORTH' ELSE 'West' END, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_texpr_inline"
+description = "Filter and group computed labels in an inline projection"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT label,count(*),sum(v) FROM (SELECT lower(s)||v::text AS label,v FROM readings) d WHERE label LIKE 'north%' GROUP BY label ORDER BY label LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6343
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, s text, v integer)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%11=0 THEN NULL WHEN g%13=0 THEN 'North' WHEN g%3=0 THEN 'NORTH' ELSE 'West' END, CASE WHEN g%19=0 THEN NULL ELSE g%251-125 END FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_texpr_cte"
+description = "Retain computed labels and filter them before grouping"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT 'ID'||k::text AS label,v FROM grouped_measures) SELECT label,count(*),sum(v) FROM c WHERE lower(label) LIKE 'id-1%' GROUP BY label ORDER BY label LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6344
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k integer, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192) * 65537, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "control_texpr_fraction"
+description = "Group fractional double precision values rendered as text"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k::text, count(*), count(v), sum(v), min(v), max(v) FROM grouped_measures GROUP BY k::text ORDER BY 1 LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6345
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS grouped_measures",
+  "CREATE TABLE grouped_measures (id integer PRIMARY KEY, k double precision, v integer)",
+  "INSERT INTO grouped_measures SELECT g, (g % 16384 - 8192)::double precision / 7::double precision, (g % 1001 - 500) * 3000001 FROM generate_series(1, 100000) AS g"
+]

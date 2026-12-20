@@ -14,6 +14,7 @@ type typedBlock struct {
 // A typedBatch adds private evaluation scratch. All columns share physical
 // row positions and selection, even when restricted to one group. Bit 63 is first.
 type typedBatch struct {
+	text *textWindow
 	typedBlock
 	extra    int64                  // variable work in the current evaluation
 	perRow   *[typedBatchRows]int64 // optional for lazy prefix charging
