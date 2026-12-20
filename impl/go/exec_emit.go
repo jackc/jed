@@ -68,7 +68,7 @@ type emitter struct {
 	pipeline   *inlinePipeline
 	typed      *typedProjection
 	precharged bool         // the limited join projection accrued during blocking work
-	identity   bool         // emitSorted stream already projected by DISTINCT
+	identity   bool         // emitSorted stream already supplies projected rows
 	src        []storedRow  // emitProject: unprojected rows
 	final      [][]Value    // emitIdentity / emitFinal: already-projected rows
 	sorted     *sortedRows  // emitSorted: the streaming-sort output pull iterator (positioned past OFFSET)

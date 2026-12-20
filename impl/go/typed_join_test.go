@@ -54,6 +54,13 @@ func TestLeafTypedResidentJoin(t *testing.T) {
 		refs   uint64
 		prefix string
 	}{
+		{"SELECT da.id,db.id,db.w FROM da LEFT JOIN db ON da.k=db.k AND da.id<>db.id ORDER BY db.w DESC NULLS FIRST,da.n,db.id LIMIT 53 OFFSET 11", 0, "cost "},
+		{"SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY b.tag,a.v DESC LIMIT 0", 0, "cost "},
+		{"SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY b.tag,a.v DESC OFFSET 6000", 0, "cost "},
+		{"SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY b.tag,a.v DESC LIMIT 27 OFFSET 17", 0, "cost "},
+		{"SELECT a.id,b.id FROM a JOIN b ON a.k=b.k WHERE 1/(a.id-b.id)>0 ORDER BY b.id,a.id LIMIT 0", 0, "22012"},
+		{"SELECT a.id,1/(a.id-b.id) FROM a JOIN b ON a.k=b.k ORDER BY b.id,a.id LIMIT 1", 0, "22012"},
+		{pair + "SELECT c.id,d.id,abs(c.v-d.v) FROM c LEFT JOIN d ON c.k=d.k AND c.id<>d.id WHERE d.v IS NULL OR d.v<c.v ORDER BY d.tag DESC NULLS LAST,c.id,d.id LIMIT 51 OFFSET 71", 2, "cost "},
 		{"SELECT count(*),sum(da.k),min(db.k),max(da.w) FROM da JOIN db ON da.k=db.k", 0, "cost "},
 		{"SELECT count(*),sum(db.n) FROM da JOIN db ON da.w=db.w WHERE da.k<0 AND db.n>0", 0, "cost "},
 		{"SELECT count(*),count(db.k),sum(db.w) FROM da LEFT JOIN db ON da.n=db.n AND da.k<>db.k", 0, "cost "},
@@ -156,5 +163,62 @@ func TestLeafTypedJoinCancel(t *testing.T) {
 			t.Fatalf("relationsOff=%v: %.100s reads=%d cost=%d row cost=%d", off, out, store.reads, cost, want)
 		}
 		want = cost
+	}
+}
+
+// The two inputs and the build table fit at every budget here. The
+// joined row is four slots and the sort decorates it with two more.
+func TestLeafTypedOrderedJoin(t *testing.T) {
+	s := laneSession(t, "ordered_join.jed", []string{
+		"CREATE TABLE a(id i32 PRIMARY KEY, k i32)",
+		"CREATE TABLE b(id i32 PRIMARY KEY, k i32)",
+		"INSERT INTO a SELECT g,g%100 FROM generate_series(1,1200) g",
+		"INSERT INTO b SELECT g,g%100 FROM generate_series(1,1100) g",
+	})
+	const matches = 1200 * 11
+	const rows = int(memoryRow+4*memoryValue) * matches
+	const sorted = int(memoryRow+6*memoryValue) * matches
+	const sql = "SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY b.k DESC,a.k LIMIT 7 OFFSET 19"
+	tools := s.engine.session.lane
+	// Pull only one row. The heap has kept OFFSET + LIMIT ordinals,
+	// and no unrequested projection has been consumed.
+	s.setWorkMemRaw(sorted)
+	cursor, err := s.queryValues(sql, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cursor.Next() {
+		t.Fatalf("first ordered pair: %v", cursor.Err())
+	}
+	c := cursor.cursor.(*bufferedScanCursor)
+	if c.em.sorted == nil || !c.em.identity {
+		t.Fatal("expected direct projection of the ordered matches")
+	}
+	stream, ok := c.em.sorted.stream.(*joinPositions)
+	if !ok || len(stream.pairs) != matches || len(stream.order) != 6 || cap(stream.order) != 6 {
+		t.Fatal("expected only the remaining top-k ordinals")
+	}
+	if err := cursor.Close(); err != nil || stream.inputs[0] != nil || stream.inputs[1] != nil || stream.pairs != nil {
+		t.Fatalf("early close retained the join: %v", err)
+	}
+
+	for _, budget := range []int{sorted, sorted - 1, rows - 1} {
+		s.setWorkMemRaw(budget)
+		run := func(off bool) (string, int64, *joinTestSpill) {
+			files := &joinTestSpill{}
+			s.engine.spill = files
+			tools.relationsOff = off
+			tools.typed = executionPaths{}
+			result, cost := laneMeteredOutcome(s, sql)
+			return result, cost, files
+		}
+		want, wcost, wfiles := run(true)
+		got, cost, files := run(false)
+		if !strings.HasPrefix(got, "cost ") || got != want || cost != wcost || !reflect.DeepEqual(files, wfiles) {
+			t.Fatalf("budget %d: %.120s cost %d spills %v, want %.120s cost %d spills %v", budget, got, cost, files.kinds, want, wcost, wfiles.kinds)
+		}
+		if tools.typed.joined != 1 || (tools.typed.ordered == 1) != (budget == sorted) || (len(files.kinds) == 0) != (budget == sorted) {
+			t.Fatalf("budget %d: paths %+v spills %v", budget, tools.typed, files.kinds)
+		}
 	}
 }

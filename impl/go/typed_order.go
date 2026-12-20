@@ -71,26 +71,48 @@ func (h *positionHeap) Pop() any {
 	return x
 }
 
+// The capacity is the requested prefix, clamped to the input size.
+// A full sort only appends, without maintaining a heap.
+func (h *positionHeap) offer(pos, count int) {
+	keep := cap(h.items)
+	if len(h.items) < keep {
+		h.items = append(h.items, pos)
+		if len(h.items) == keep && keep < count {
+			heap.Init(h)
+		}
+	} else if keep > 0 && h.compare(pos, h.items[0]) < 0 {
+		h.items[0] = pos
+		heap.Fix(h, 0)
+	}
+}
+
+// A nil column represents the absent side of an outer join. NULL
+// placement is independent of direction for both kinds of positions.
+func compareOrderCells(a *batchColumn, x int, b *batchColumn, y int, key orderSlot) int {
+	an, bn := a == nil || a.missing(x), b == nil || b.missing(y)
+	if an || bn {
+		if an == bn {
+			return 0
+		}
+		if an == key.nullsFirst {
+			return -1
+		}
+		return 1
+	}
+	c := a.compare(x, b, y)
+	if key.descending {
+		return -c
+	}
+	return c
+}
+
 // Input position supplies the stable tie break for both query and window orders.
 func (src *typedRelation) positionCompare(order []orderSlot) func(int, int) int {
 	return func(i, j int) int {
 		for _, key := range order {
 			a, x := src.slot(i, key.idx)
 			b, y := src.slot(j, key.idx)
-			an, bn := a.missing(x), b.missing(y)
-			if an || bn {
-				if an == bn {
-					continue
-				}
-				if an == key.nullsFirst {
-					return -1
-				}
-				return 1
-			}
-			if c := a.compare(x, b, y); c != 0 {
-				if key.descending {
-					return -c
-				}
+			if c := compareOrderCells(a, x, b, y, key); c != 0 {
 				return c
 			}
 		}
@@ -147,14 +169,10 @@ func (src *typedRelation) orderPositions(order []orderSlot, selected [][4]uint64
 						}
 					}
 				}
-				if len(h.items) < keep {
+				if keep == count {
 					h.items = append(h.items, pos)
-					if len(h.items) == keep && keep < count {
-						heap.Init(&h)
-					}
-				} else if keep > 0 && compare(pos, h.items[0]) < 0 {
-					h.items[0] = pos
-					heap.Fix(&h, 0)
+				} else {
+					h.offer(pos, count)
 				}
 			}
 		}

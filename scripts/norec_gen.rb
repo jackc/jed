@@ -3048,7 +3048,7 @@ def gen_hash_join(seed)
   multi = inner.select { |_aid, _bid, ax, bx| ax == bx }
   flat = ->(rows) { rows.flat_map { |aid, bid, _ax, _bx| [aid.to_s, sqlv.call(bid)] } }
 
-  out = header(seed, HASH_JOIN_REQ + %w[expr.nullif expr.decimal_arithmetic query.cte query.table_alias query.column_alias types.boolean_storable types.decimal types.decimal_signed_scale], "deterministic in-memory hash join")
+  out = header(seed, HASH_JOIN_REQ + %w[query.order_by_topk query.limit query.offset expr.nullif expr.decimal_arithmetic query.cte query.table_alias query.column_alias types.boolean_storable types.decimal types.decimal_signed_scale], "deterministic in-memory hash join")
   stmt(out, "CREATE TABLE a (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "CREATE TABLE b (id i32 PRIMARY KEY, k i32, x i32)")
   stmt(out, "INSERT INTO a VALUES #{av.map { |r| "(#{r[0]}, #{sqlv.call(r[1])}, #{r[2]})" }.join(', ')}")
@@ -3093,6 +3093,16 @@ def gen_hash_join(seed)
   matches = (1..589).sum { |i| i % modulus == 0 ? 0 : (601 - i) / modulus }
   ["b.k", "(b.k+0)"].each do |key|
     q(out, "I", "SELECT count(*) FROM probes a JOIN builds b ON a.k=#{key} AND a.id>b.id", [matches.to_s])
+  end
+
+  # Compare a window crossing duplicate buckets against a nested loop.
+  # The descending build id and ascending probe id give a total order.
+  window = 589.downto(1).flat_map do |j|
+    next [] if j % modulus == 0
+    (j + modulus).step(601, modulus).map { |i| [i.to_s, j.to_s] }
+  end.drop(lo).take(11).flatten
+  ["b.k", "(b.k+0)"].each do |key|
+    q(out, "II", "SELECT a.id,b.id FROM probes a JOIN builds b ON a.k=#{key} AND a.id>b.id ORDER BY b.id DESC,a.id LIMIT 11 OFFSET #{lo}", window)
   end
 
   # Filter both base inputs, then compare two subsets of the same CTE.

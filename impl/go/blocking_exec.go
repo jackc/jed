@@ -475,6 +475,9 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 			db.explainActual.recordParent(node, m.Accrued)
 		}
 	}
+	if rows.pairs != nil {
+		return rows.pairs.ordered(p, env, m)
+	}
 	rows, err := blockingFilter(rows, p, env, m, own)
 	if err != nil {
 		return emitter{}, err

@@ -552,7 +552,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     See the [post-radix review](bench/go-row-materialization/results/2026-12-20/report.md)
     for the original measurements. The [review after fixed-decimal joins](bench/go-row-materialization/results/2026-12-20/postjoin/report.md)
     motivated [skipping batch setup on point intervals](spec/design/go-typed-execution.md#computed-projections-on-point-intervals).
-    Next measure position-based join output and group finalization.
+    [Ordered resident hash joins](spec/design/go-typed-execution.md#ordering-resident-hash-join-matches)
+    keep input positions through the sort and project the selected window.
+    Next measure group finalization and output.
 
 ---
 

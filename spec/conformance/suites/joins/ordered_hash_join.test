@@ -1,0 +1,87 @@
+# Duplicate hash keys on both sides. Order direct columns from both inputs
+# before evaluating the projected expressions in the requested window.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.set_returning, query.qualified_column, query.join_inner, query.join_left, query.hash_join, query.where_pushdown, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.order_by_topk, query.limit, query.offset, query.is_null, query.cte, expr.arithmetic, expr.case, expr.nullif, types.i32, types.text, null.three_valued, error.division_by_zero
+
+statement ok
+CREATE TABLE a (id i32 PRIMARY KEY, k i32)
+
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY, k i32, tag text)
+
+statement ok
+INSERT INTO a SELECT g, nullif(g%100,0) FROM generate_series(1,601) g
+
+statement ok
+INSERT INTO b SELECT g, nullif(g%100,0), CASE WHEN g%5=0 THEN NULL WHEN g%3=0 THEN '東京' ELSE 'abc' END FROM generate_series(1,589) g
+
+query III nosort
+SELECT a.id,b.id,a.id+b.id FROM a JOIN b ON a.k=b.k AND a.id<>b.id
+WHERE a.id>50 ORDER BY b.tag DESC NULLS LAST,a.id,b.id DESC LIMIT 5 OFFSET 9
+----
+58
+558
+616
+58
+258
+316
+59
+459
+518
+59
+159
+218
+61
+561
+622
+
+# Preserve unmatched probes and matched rows with a NULL sort key.
+query IIT nosort
+WITH c AS MATERIALIZED (SELECT id,k FROM a)
+SELECT c.id,b.id,b.tag FROM c LEFT JOIN b ON c.k=b.k AND c.id<b.id
+WHERE b.id IS NULL OR c.id>480
+ORDER BY b.tag NULLS FIRST,c.id DESC,b.id LIMIT 6 OFFSET 109
+----
+492
+NULL
+NULL
+491
+NULL
+NULL
+490
+NULL
+NULL
+485
+585
+NULL
+400
+NULL
+NULL
+300
+NULL
+NULL
+
+# The skipped self-match would divide by zero.
+query III nosort
+SELECT a.id,b.id,100/(b.id-a.id) FROM a JOIN b ON a.k=b.k
+ORDER BY a.id,b.id LIMIT 4 OFFSET 1
+----
+1
+101
+1
+1
+201
+0
+1
+301
+0
+1
+401
+0
+
+statement error 22012
+SELECT 100/(b.id-a.id) FROM a JOIN b ON a.k=b.k ORDER BY a.id,b.id LIMIT 1
+
+# The empty output window suppresses projection.
+query I nosort
+SELECT 100/(b.id-a.id) FROM a JOIN b ON a.k=b.k ORDER BY b.tag,a.id,b.id LIMIT 0
+----

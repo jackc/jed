@@ -11495,3 +11495,123 @@ setup_sql = [
   "CREATE TABLE t (id integer PRIMARY KEY, p integer, q integer, x real, y double precision)",
   "INSERT INTO t SELECT g, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END, g%41-20, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::real END, (g%41-20)::double precision FROM generate_series(1, 100000) AS g"
 ]
+
+[[bench]]
+name = "control_join_top"
+description = "Return ten ordered pairs from 40,000 hash matches"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY a.id,b.id LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6250
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_join_offset"
+description = "Order hash matches by both sides and skip a deep prefix"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY b.id DESC,a.id LIMIT 10 OFFSET 30000"
+warmup = 3
+iterations = 11
+seed = 6251
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_join_full"
+description = "Project every ordered hash match"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT a.id,b.id FROM a JOIN b ON a.k=b.k ORDER BY b.id DESC,a.id"
+warmup = 3
+iterations = 11
+seed = 6252
+expect_rows_per_iter = 40000
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_join_residual"
+description = "Order after a residual WHERE on both inputs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT a.id,b.id,abs(a.v) FROM a JOIN b ON a.k=b.k WHERE a.id<>b.id ORDER BY a.v,b.id DESC,a.id LIMIT 10 OFFSET 20"
+warmup = 3
+iterations = 11
+seed = 6253
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_join_nulls"
+description = "Include unmatched probes before ordering a left join"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT a.id,b.id FROM a LEFT JOIN b ON a.k=b.k AND b.id<a.id ORDER BY b.id NULLS FIRST,a.id DESC LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6254
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_join_cte_order"
+description = "Order a materialized join by text and integer keys"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,k,CASE WHEN v<0 THEN NULL ELSE v::text END AS tag FROM a) SELECT c.id,b.id,c.tag FROM c JOIN b ON c.k=b.k ORDER BY c.tag NULLS LAST,b.id,c.id LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6255
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "DROP TABLE IF EXISTS b",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g",
+  "CREATE TABLE b (id integer PRIMARY KEY, k integer)",
+  "INSERT INTO b SELECT g,1+g%2500 FROM generate_series(1,10000) g"
+]

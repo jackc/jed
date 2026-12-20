@@ -249,9 +249,12 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 			out.startTyped(reader, combinedTypes)
 		}
 	}
+	if !p.isAgg && !p.hasWindow && !p.distinct && p.distinctOn == 0 && len(p.order) > 0 && directOrder(p) {
+		out.pairs = newJoinPositions(inputs, driver, combinedTypes, p.order, out.budget)
+	}
 	on := p.joinOn(0)
 	var matches *typedMatches
-	if out.native != nil && on != nil {
+	if (out.native != nil || out.pairs != nil) && on != nil && len(combinedTypes) <= maxTypedSlots {
 		matches = bindMatches(p, env, combinedTypes, on)
 	}
 	row := make(storedRow, len(combinedTypes))
@@ -307,6 +310,12 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 			if matched || p.joins[0].kind != joinLeft {
 				continue
 			}
+			if out.pairs != nil {
+				if err := out.pushPair(i, -1); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			if out.native != nil {
 				ok, err := out.appendUnmatched(left, i, len(right.types))
 				if err != nil {
@@ -332,7 +341,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 					continue
 				}
 			}
-			if err := out.pushMatch(row, &spare); err != nil {
+			if err := out.pushMatch(i, j, row, &spare); err != nil {
 				return nil, err
 			}
 			matched = true
@@ -341,7 +350,7 @@ func (db *engine) joinTyped(p *selectPlan, inputs []*rowSpool, order []int, env 
 			for j := range right.types {
 				row[p.rels[inner].offset+j] = NullValue()
 			}
-			if err := out.pushMatch(row, &spare); err != nil {
+			if err := out.pushMatch(i, -1, row, &spare); err != nil {
 				return nil, err
 			}
 		}
@@ -378,7 +387,10 @@ func (r *typedRelation) readInto(pos int, row storedRow) {
 	}
 }
 
-func (s *rowSpool) pushMatch(row storedRow, spare *storedRow) error {
+func (s *rowSpool) pushMatch(probe, build int, row storedRow, spare *storedRow) error {
+	if s.pairs != nil {
+		return s.pushPair(probe, build)
+	}
 	if s.native != nil {
 		if ok, err := s.admitTyped(memRowBytes(row)); err != nil {
 			return err
@@ -458,6 +470,12 @@ func (x *typedMatches) emit(left *typedRelation, pos int, right *typedRelation, 
 			return false, false, err
 		}
 		if keep[i/64]&(uint64(1)<<(63-i%64)) == 0 {
+			continue
+		}
+		if out.pairs != nil {
+			if err := out.pushPair(pos, hits[i]); err != nil {
+				return false, false, err
+			}
 			continue
 		}
 		size := memoryRow + int64(len(b.columns))*memoryValue

@@ -2572,3 +2572,8 @@ reason = "jed applies OFFSET before projection (cost.md §3). Neither hit evalua
 file = "subquery/correlated_pushdown.test"
 sql = "SELECT o.id, (SELECT inr.id + inr.v FROM inr WHERE inr.id = o.k) FROM o ORDER BY o.id"
 reason = "The statement reaches its max_cost of 10 during correlated execution (cost.md §2). PostgreSQL has no corresponding cost guard."
+
+[[override]]
+file = "joins/ordered_hash_join.test"
+sql = "SELECT a.id,b.id,100/(b.id-a.id) FROM a JOIN b ON a.k=b.k ORDER BY a.id,b.id LIMIT 4 OFFSET 1"
+reason = "jed applies OFFSET before the final projection (cost.md §3). The skipped pair (1,1) never evaluates the division. PostgreSQL evaluates the skipped projection and raises 22012."

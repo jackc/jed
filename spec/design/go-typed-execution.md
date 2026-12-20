@@ -2070,3 +2070,69 @@ direct arithmetic, tiny point hits and sparse probes were within 0.2%
 of baseline. All six controls retained their allocation counts. All
 168 comparisons across the three series matched checksums, row counts,
 iteration counts and fingerprints.
+
+## Ordering resident hash join matches
+
+A typed two-input hash join feeding a plain ORDER BY on direct columns
+can retain pairs of input positions in probe and bucket order. Keep
+the two immutable sources alive through emission, record positions in
+logical FROM order and use an absent right position for a NULL-extended
+LEFT join row. Finish the ON recheck before the separate WHERE pass.
+Preserve [spill admission](spill.md#7-blocking-hash-operators-ordered-partition-replay)
+by budgeting each joined row at full logical width including the sort
+keys. If this conservative check fails, expand the retained prefix in
+order and resume the ordinary spool before dropping any candidate.
+
+Charge all surviving keys before projection, even for LIMIT 0. Compare
+typed cells with the specified NULL placement and direction, then break
+ties by match ordinal. The [top-k heap](spill.md#41-bounded-top-k-before-spill)
+retains at most OFFSET + LIMIT ordinals when the planner supplies K.
+Otherwise sort all ordinals. Only the requested window reaches the
+existing lazy projection drive. A direct projection reads the requested
+cells straight into the output row. A computed projection gets the
+joined row for that pull. As with [point lookups](cost.md),
+jed skips projections outside the window. PostgreSQL raises 22012 on
+the [skipped self-match](../conformance/suites/joins/ordered_hash_join.test).
+
+The heap is bounded by K, but the join retains one pair per match up
+to the logical spill boundary. Keeping the pairs lets the row spool
+replay in join order if a late match crosses the budget. A WHERE that
+would discard many rows can make this check conservative. The existing
+resident join restrictions apply, including the exclusions for active
+cost limits, query memory accounting and EXPLAIN ANALYZE. Expressions
+in ORDER BY, collation decoration, windows, grouping and DISTINCT keep
+their own phases.
+
+### Ordered join measurements
+
+[Paired measurements](../../bench/go-row-materialization/results/2026-12-20/ordered-joins.tsv)
+compare f1a7469ff and this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Medians of six alternating pairs of prepared queries
+over 10,000 rows per side include projection and output checksumming.
+
+| Query | Before ms | After ms | Speedup | Allocated MB, before → after |
+|---|---:|---:|---:|---:|
+| Ten of 40,000 matches | 10.43 | 3.88 | 2.69× | 21.99 → 5.65 |
+| Ten after a pushed filter | 5.53 | 2.87 | 1.93× | 11.49 → 3.46 |
+| Ten after a residual WHERE | 16.70 | 5.32 | 3.14× | 24.55 → 5.65 |
+| LEFT JOIN with NULLs first | 7.84 | 3.82 | 2.05× | 10.15 → 3.45 |
+| Materialized CTE, text key | 20.11 | 6.13 | 3.28× | 26.27 → 8.57 |
+| Reverse order, OFFSET 30,000 | 18.56 | 12.37 | 1.50× | 21.99 → 5.89 |
+| All 40,000 ordered pairs | 18.09 | 13.28 | 1.36× | 24.86 → 8.85 |
+
+[Separate instrumented builds](../../bench/go-row-materialization/results/2026-12-20/ordered-join-traces.tsv)
+counted function entries per execution. For the first query, calls to
+the join row reader fell from 50,000 to zero, spool pushes from 120,000
+to zero and typed cell conversions from 110,000 to 20. OFFSET 30,000
+also converted 20 cells. The residual WHERE still needed two cells
+per candidate. Its mixed projection reconstructed ten winning rows
+from the two inputs. These counters overlap and omit internal slot
+copies. Both trace runs matched the timing runs.
+
+Full output allocated 167,130 times per query, down from 177,518.
+The LEFT JOIN used fewer bytes but more allocations (35,606 → 47,947).
+The longer series measured 10.11 → 3.87 ms for the top ten. The six
+other controls took 0.1–2.0% longer, with the largest increase on a
+materialized text sort. Their allocation counts stayed flat. All 126
+paired comparisons matched checksums, row totals, iteration counts
+and fingerprints. The benchmark executable's code grew by 6,880 bytes.
