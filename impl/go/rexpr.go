@@ -1547,10 +1547,8 @@ type initPlan struct {
 	scalar *rExpr
 	// exists is an EXISTS result with its NOT applied.
 	exists bool
-	// values is an IN subquery's list, or a quantified one's elements.
-	values []Value
-	// array is a quantified subquery's elements as one 1-D array.
-	array Value
+	// members is shared by the probes and any key-bound consumer.
+	members membershipList
 }
 
 // reset forgets what the slot produced, so its next use runs the subquery afresh.
@@ -1559,17 +1557,17 @@ func (p *initPlan) reset() {
 }
 
 // initInList is the value list of an uncorrelated IN or `= ANY` subquery that has already run (the
-// `= ANY` one's array elements), else nil, false: an estimate reads it exactly as it read the folded
+// `= ANY` one's array elements), else false: an estimate reads it exactly as it read the folded
 // reInValues list.
-func (e *rExpr) initInList() ([]Value, bool) {
+func (e *rExpr) initInList() (membershipList, bool) {
 	if e.kind != reInitPlan || e.init == nil || !e.init.ran {
-		return nil, false
+		return membershipList{}, false
 	}
 	anyEq := e.subKind == sqQuantified && e.op == opEq && !e.quantAll
 	if e.subKind != sqIn && !anyEq {
-		return nil, false
+		return membershipList{}, false
 	}
-	return e.init.values, true
+	return e.init.members, true
 }
 
 // rSubscript is one resolved subscript spec in a reSubscript (spec/design/array.md §6): an index

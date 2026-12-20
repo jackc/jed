@@ -935,7 +935,7 @@ func (db *engine) statisticsLeafSelectivity(expr *rExpr, rel scopeRel) (selectiv
 	}
 	// An uncorrelated IN subquery that already ran (a key-bound source, grammar.md §26) reads as the
 	// folded list it stands for.
-	list, isList := expr.list, expr.kind == reInValues
+	list, isList := membershipList{flat: expr.list}, expr.kind == reInValues
 	if l, ok := expr.initInList(); ok && expr.lhs != nil {
 		list, isList = l, true
 	}
@@ -949,7 +949,8 @@ func (db *engine) statisticsLeafSelectivity(expr *rExpr, rel scopeRel) (selectiv
 			return selectivityExpr{}, false
 		}
 		seen, rows, hasNull := make(map[string]bool), int64(0), false
-		for _, value := range list {
+		for i := range list.len() {
+			value := list.at(i)
 			if value.kind == ValNull {
 				hasNull = true
 				continue

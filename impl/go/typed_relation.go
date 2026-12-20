@@ -819,8 +819,8 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 	return nil
 }
 
-// IN, ANY and ARRAY retain a flat value vector. A one-column numeric
-// result can populate that vector directly without an intermediate row.
+// ARRAY constructors, row-valued membership and conversions need flat
+// values. For one scalar column, read its slots without rebuilding rows.
 func (r relationBuffer) values(rowValued bool) []Value {
 	out := make([]Value, r.count())
 	if r.native != nil && !rowValued {

@@ -1739,14 +1739,6 @@ func (db *engine) runInitPlan(e *rExpr, params []Value, ctes cteCtx) (int64, err
 		return 0, err
 	}
 
-	values := func() ([]Value, error) {
-		out := r.values(e.rowValued)
-		// A host implicit cast reconciling the body's column with the left operand converts each
-		// value (host-types.md §5.2).
-		c, err := convertMembershipValues(db, e, out)
-		cost += c
-		return out, err
-	}
 	switch e.subKind {
 	case sqScalar:
 		if r.count() > 1 {
@@ -1765,19 +1757,13 @@ func (db *engine) runInitPlan(e *rExpr, params []Value, ctes cteCtx) (int64, err
 		slot.scalar = valueToRExpr(val)
 	case sqExists:
 		slot.exists = (r.count() > 0) != e.negated
-	case sqQuantified:
-		vals, err := values()
+	case sqIn, sqQuantified:
+		members, c, err := r.membership(db, e)
 		if err != nil {
 			return 0, err
 		}
-		slot.values = vals
-		slot.array = ArrayValue(slot.values)
-	default: // sqIn
-		vals, err := values()
-		if err != nil {
-			return 0, err
-		}
-		slot.values = vals
+		cost += c
+		slot.members = members
 	}
 	slot.ran = true
 	// An open lane attempt forgets this run if it is discarded (cost.md §6.1).
@@ -3034,12 +3020,9 @@ func widthBucketArray(operand, thresholds Value, collation *compiledCollation, m
 // collation (non-nil) is the comparison collation of a text / text[] quantifier
 // (spec/design/collation.md §1 "IN / ANY / ALL"): an ORDERING comparison of two text (or text[])
 // values sorts by it, charging collate per code point exactly like a collated reCompare.
-func quantifiedMembership(op binaryOp, all, rowWise bool, lv, av Value, collation *compiledCollation, m *costMeter) (Value, error) {
-	if av.kind == ValNull {
-		return NullValue(), nil
-	}
+func quantifiedMembership(op binaryOp, all, rowWise bool, lv Value, list []Value, collation *compiledCollation, m *costMeter) (Value, error) {
 	anyNull := false
-	for _, e := range av.arrayVal().Elements {
+	for _, e := range list {
 		m.Charge(costs.OperatorEval)
 		m.Charge(costs.DecimalWork * (decimalCmpWork(lv, e) - 1))
 		if err := m.Step(); err != nil {

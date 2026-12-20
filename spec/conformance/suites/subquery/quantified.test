@@ -7,7 +7,7 @@
 # must be comparable, else 42883 (operator does not exist). Uncorrelated folds once; correlated
 # re-executes per outer row. Verified against the live PostgreSQL 18 oracle; cost is jed's
 # deterministic cross-core contract (spec/design/cost.md §3).
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.table_alias, query.qualified_column, query.subquery_correlated, query.subquery_quantified, expr.comparison_value, types.i32, types.text, null.three_valued, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.table_alias, query.qualified_column, query.subquery_correlated, query.subquery_in, query.subquery_quantified, expr.comparison_value, types.i32, types.text, null.three_valued, resource.cost_metering
 
 statement ok
 CREATE TABLE a (id i32 PRIMARY KEY, k i32)
@@ -107,6 +107,22 @@ query I nosort
 SELECT id FROM a WHERE k = ANY(SELECT v FROM vals) ORDER BY id
 ----
 1
+
+# A later match overrides the earlier NULL. Both forms must retain the
+# NULL on misses as the same result is probed again.
+query IBB nosort
+SELECT id, k IN (SELECT v FROM vals ORDER BY id DESC),
+       k = ANY(SELECT v FROM vals ORDER BY id DESC) FROM a ORDER BY id
+----
+1
+true
+true
+2
+NULL
+NULL
+3
+NULL
+NULL
 
 # A NULL in the body, `ALL`, projected (three-valued): k=10 → 10=10 TRUE then 10=NULL UNKNOWN, no
 # FALSE → NULL; k=20/30 → a FALSE short-circuits → false.

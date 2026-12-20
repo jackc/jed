@@ -949,8 +949,72 @@ and +0.3% (`recheck`). With six paired executable layouts
 −1.6% and +0.4%. The integer CTE speedup held in all twelve additional
 pairs. All 126 comparisons matched on row counts and checksums.
 
+## Scalar membership readers
+
+For a scalar IN or quantified subquery, keep an eligible producer's
+owned column in the statement's existing first-use slot. A correlated
+probe borrows its result only until the expression finishes. Keep the
+[subquery execution order](cost.md#subqueries--initplan-once-on-first-use-correlated-per-outer-row),
+including early setup of possible point sources and reset on discarded attempts. Estimates,
+statistics and index bounds can read individual elements in result
+order. The logical [result reservation](memory.md#53-release-points) and
+its release are independent of the physical representation.
+
+Probe native integer, float, Boolean and text slots with their NULL
+bitmap. A match makes IN true but its walk still covers the whole
+result. ANY stops at the first true comparison and ALL at the first
+false one. Preserve the charge and cancellation checkpoint for every
+visited element. Do not build a hash set or reorder the probes.
+Keep row-valued comparisons, element conversions, decimal comparisons
+and collated ordering on the general evaluator. Measure conversion once
+per result separately from probing a prepared result repeatedly.
+
+### Membership measurements
+
+[Prepared results](../../bench/go-row-materialization/results/2026-12-19/membership-probes.tsv)
+from `mise run bench:go-membership` isolate a single copy of 10,000
+nullable integers and a series of 32 probes. The copy took 54.1 µs
+and allocated 327,680 bytes. Retaining the producer's blocks skips it.
+The following medians of six runs exclude the copy and the producer.
+Neither probe loop allocated.
+
+| 32 probes | Elements visited | Flat values | Native blocks |
+|---|---:|---:|---:|
+| IN | 320,000 | 2,028 µs | 583 µs |
+| Equality ANY | 10,509 | 77.7 µs | 4.80 µs |
+
+The first 32 positions supply the left operands. The 31 non-NULL
+probes find an early match. The other probe has a NULL left operand
+and visits all 10,000 elements. This makes the ANY timing sensitive
+to the cheap NULL check. The SQL miss controls below visit the entire
+column with a non-NULL left operand.
+
+[End-to-end SQL results](../../bench/go-row-materialization/results/2026-12-19/membership.tsv)
+compare `9004bd8a6` with this change. Both studies used CPU 0 of an
+Intel Core Ultra 9 285K with Go 1.28rc1 on Linux amd64. The SQL
+harness used CGO disabled and six alternating build pairs. The first
+six rows use 10,000 positions and 101 distinct non-NULL integers.
+Bytes measure allocation volume per execution.
+
+| Query | Before | After | Bytes before | Bytes after |
+|---|---:|---:|---:|---:|
+| IN hit | 186 µs | 69.8 µs | 400,242 | 72,531 |
+| IN miss with NULL | 180 µs | 69.6 µs | 400,224 | 72,515 |
+| 32 IN probes | 2,151 µs | 738 µs | 417,395 | 89,685 |
+| ANY hit | 119 µs | 51.7 µs | 400,337 | 72,532 |
+| ANY miss with NULL | 204 µs | 68.0 µs | 400,322 | 72,516 |
+| 32 equality ANY probes | 226 µs | 67.0 µs | 417,482 | 89,684 |
+| IN over 100,000 products | 2,879 µs | 1,824 µs | 3,730,968 | 527,819 |
+
+All seven improved in every pair. Both repeated cases also improved
+in six pairs linked with `-ldflags=-randlayout=N` for N from 1 to 6.
+The full-scan float array control took 1.0% longer in the ordinary
+build and 0.2% longer across layouts. The indexed integer and float
+subqueries were within 1.2% of baseline. The executable code section
+grew by 1,760 bytes. All 96 SQL comparisons matched on checksums and
+row counts. Changing the number of comparisons for repeated IN probes
+would require a separate review of the shared cost rules.
+
 ## Remaining representation changes
 
-For membership, count the elements copied once separately from
-comparisons on each probe. For windows, measure ordering and
-intermediate spools alongside conversion.
+For windows, measure ordering and intermediate spools alongside conversion.

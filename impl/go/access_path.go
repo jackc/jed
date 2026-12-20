@@ -1406,14 +1406,14 @@ func arrayPointKeys(keyType scalarType, hu *hostKeyUse, src *rExpr, params []Val
 		// A folded `= ANY(SELECT …)`: the constant array the fold produced.
 		return arrayPointKeys(keyType, hu, src.rhs, params, outer, coll, left)
 	case reInValues:
-		return valuePointKeys(keyType, hu, src.list, coll), true
+		return valuePointKeys(keyType, hu, membershipList{flat: src.list}, coll), true
 	case reInitPlan:
 		// A bound-capable subquery ran when its block was set up (runBoundCapableInits); one not yet
 		// run has no value list, and the caller widens to every key.
 		if !src.init.ran {
 			return nil, false
 		}
-		return valuePointKeys(keyType, hu, src.init.values, coll), true
+		return valuePointKeys(keyType, hu, src.init.members, coll), true
 	}
 	if src.kind == reArray {
 		for _, elem := range src.sargs {
@@ -1440,14 +1440,15 @@ func arrayPointKeys(keyType scalarType, hu *hostKeyUse, src *rExpr, params []Val
 	if v.kind != ValArray {
 		return nil, true
 	}
-	return valuePointKeys(keyType, hu, v.arrayVal().Elements, coll), true
+	return valuePointKeys(keyType, hu, membershipList{flat: v.arrayVal().Elements}, coll), true
 }
 
 // valuePointKeys encodes element values as key points, in order: a NULL element and one no key can
 // equal contribute none.
-func valuePointKeys(keyType scalarType, hu *hostKeyUse, elems []Value, coll *compiledCollation) [][]byte {
+func valuePointKeys(keyType scalarType, hu *hostKeyUse, elems membershipList, coll *compiledCollation) [][]byte {
 	var keys [][]byte
-	for _, elem := range elems {
+	for i := range elems.len() {
+		elem := elems.at(i)
 		if hu != nil {
 			// A host key use (layout-classes.md §13.7 7i item 6): an element its class cannot hold is
 			// no point.

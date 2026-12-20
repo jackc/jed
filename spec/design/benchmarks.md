@@ -4228,6 +4228,16 @@ keys. The `base` and `dense` variants compare repeated and unique integer
 keys. The `text` aggregate excludes NULL, so it counts three values
 where the standalone text DISTINCT control counts four.
 
+For [scalar membership readers](go-typed-execution.md#scalar-membership-readers),
+`mise run bench:go-membership` measures the copy into a flat value
+slice separately from probing prepared results. Both readers see
+10,000 integer positions, every nineteenth one NULL. The first 32
+positions supply the probes. The benchmark checks the answer and the
+exact number of charged comparisons. The six `control_member_*`
+queries in `bench:go-controls` include the producer, one hit, one
+miss with NULL present, or the same pattern of 32 probes on repeated
+keys. The SQL and prepared timings measure different scopes.
+
 The [Go executor audit](../../bench/go-row-materialization/results/2026-12-18/report.md)
 includes paired timings, CPU and allocation profiles, a comparison-loop
 experiment and counts of representation changes. Reproduce the pinned

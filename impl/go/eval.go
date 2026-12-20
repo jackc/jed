@@ -4822,47 +4822,26 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			// EXISTS ignores the select list entirely and is never NULL.
 			m.releaseQuery(held)
 			return BoolValue((r.count() > 0) != e.negated), nil
-		case sqQuantified:
-			// A correlated quantified subquery (array-functions.md §11.6): gather the body's single
-			// column into an array and run the SAME 3VL fold as the array form.
-			lv, lerr := e.lhs.eval(row, env, m)
-			if lerr != nil {
-				return Value{}, lerr
+		default: // sqIn or sqQuantified
+			lv, err := e.lhs.eval(row, env, m)
+			if err != nil {
+				return Value{}, err
 			}
-			elems := r.values(e.rowValued)
-			// The summed conversion cost is charged once every value converted; a conversion
-			// error is raised without it (host-types.md §5.2).
-			c, cerr := convertMembershipValues(env.exec, e, elems)
-			if cerr != nil {
+			// A failed conversion leaves its summed cost uncharged.
+			members, c, err := r.membership(env.exec, e)
+			if err != nil {
 				m.releaseQuery(held)
-				return Value{}, cerr
+				return Value{}, err
 			}
 			m.Charge(c)
-			v, qerr := quantifiedMembership(e.op, e.quantAll, e.rowValued, lv, ArrayValue(elems), e.collation, m)
+			v, err := members.probe(e, lv, m)
 			m.releaseQuery(held)
-			return v, qerr
-		default: // sqIn
-			lv, lerr := e.lhs.eval(row, env, m)
-			if lerr != nil {
-				return Value{}, lerr
-			}
-			list := r.values(e.rowValued)
-			// The summed conversion cost is charged once every value converted; a conversion
-			// error is raised without it (host-types.md §5.2).
-			c, cerr := convertMembershipValues(env.exec, e, list)
-			if cerr != nil {
-				m.releaseQuery(held)
-				return Value{}, cerr
-			}
-			m.Charge(c)
-			v, ierr := inMembership(lv, list, e.negated, m)
-			m.releaseQuery(held)
-			return v, ierr
+			return v, err
 		}
 	case reInitPlan:
 		// An uncorrelated subquery (grammar.md §26): run it on first use, then evaluate as the folded
-		// form — a constant, or the reInValues / constant-array reQuantified membership. It runs
-		// before an IN / quantified left operand is evaluated.
+		// form, either a constant or a cached membership list. It runs before
+		// an IN / quantified left operand is evaluated.
 		if err := env.exec.forceInitPlan(e, env.params, env.ctes, m); err != nil {
 			return Value{}, err
 		}
@@ -4871,20 +4850,13 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			return e.init.scalar.eval(row, env, m)
 		case sqExists:
 			return BoolValue(e.init.exists), nil
-		case sqQuantified:
+		default: // sqIn or sqQuantified
 			m.Charge(costs.OperatorEval)
 			lv, err := e.lhs.eval(row, env, m)
 			if err != nil {
 				return Value{}, err
 			}
-			return quantifiedMembership(e.op, e.quantAll, e.rowValued, lv, e.init.array, e.collation, m)
-		default: // sqIn
-			m.Charge(costs.OperatorEval)
-			lv, err := e.lhs.eval(row, env, m)
-			if err != nil {
-				return Value{}, err
-			}
-			return inMembership(lv, e.init.values, e.negated, m)
+			return e.init.members.probe(e, lv, m)
 		}
 	case reInValues:
 		// A folded uncorrelated `IN (subquery)` — the list is constant; test membership per row.
@@ -4906,7 +4878,10 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		if err != nil {
 			return Value{}, err
 		}
-		return quantifiedMembership(e.op, e.quantAll, e.rowWise, lv, av, e.collation, m)
+		if av.IsNull() {
+			return NullValue(), nil
+		}
+		return quantifiedMembership(e.op, e.quantAll, e.rowWise, lv, av.arrayVal().Elements, e.collation, m)
 	case reWidthBucketArray:
 		// width_bucket(operand, thresholds) (array-functions.md §14): strict like a scalar function —
 		// both operands are evaluated, then either one NULL yields NULL.

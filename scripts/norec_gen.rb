@@ -7313,6 +7313,7 @@ end
 # owned buffers. Each reference of the shared result sees a different subset.
 def gen_leaf_relation(seed)
   extra = %w[query.derived_table query.table_alias query.cte query.subquery_scalar query.subquery_in
+             query.subquery_quantified query.subquery_array func.array_quantified types.array expr.comparison_value
              query.aggregates query.aggregate_filter expr.case null.three_valued cast.explicit types.i64
              query.group_by query.order_by query.order_by_keys query.distinct query.aggregate_distinct query.limit query.offset types.boolean_storable]
   out, rows, str = seed_leaf_projections(seed, "numeric and Boolean results across operator boundaries", extra)
@@ -7359,6 +7360,18 @@ def gen_leaf_relation(seed)
   filtered = rows.select { |id,| id >= 253 }
   [["k", "k+0", 1], ["s", "CASE WHEN s IS NULL THEN NULL ELSE s END", 2]].each do |col, expr, slot|
     values = filtered.map { |row| row[slot] }.uniq
+    # Compare repeated native probes with the same result collected as
+    # an array. Project the truth value to distinguish NULL from false.
+    answers = rows.first(32).flat_map do |row|
+      v = row[slot]
+      hit = v.nil? ? nil : values.include?(v)
+      hit = nil if hit == false && values.include?(nil)
+      [row.first.to_s, str.call(hit)]
+    end
+    members = "SELECT #{col} FROM c WHERE id>=253"
+    ["IN (#{members})", "= ANY(#{members})", "= ANY(ARRAY(#{members}))"].each do |probe|
+      q(out, "IB", "#{with} SELECT id,#{col} #{probe} FROM t WHERE id<32 ORDER BY id", answers)
+    end
     expected = [values.size.to_s, values.compact.size.to_s]
     q(out, "II", "#{with} SELECT count(*),count(#{col}) FROM (SELECT DISTINCT #{col} FROM c WHERE id>=253) d", expected)
     # The aggregate excludes NULL. Compare the direct column over both

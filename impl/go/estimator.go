@@ -437,7 +437,7 @@ func predicateSelectivity(expr *rExpr) selectivityExpr {
 	case reInValues, reInitPlan:
 		// A folded `x [NOT] IN (SELECT ...)` reads its value list as `= ANY` / `<> ALL` over the
 		// same elements (estimator.md §7); so does a bound-capable one that already ran.
-		list := expr.list
+		list := membershipList{flat: expr.list}
 		if expr.kind == reInitPlan {
 			l, ok := expr.initInList()
 			if !ok {
@@ -448,9 +448,10 @@ func predicateSelectivity(expr *rExpr) selectivityExpr {
 			}
 			list = l
 		}
-		elems := make([]*rExpr, len(list))
+		elems := make([]*rExpr, list.len())
 		hasNull := false
-		for i, v := range list {
+		for i := range elems {
+			v := list.at(i)
 			elems[i] = valueToRExpr(v)
 			hasNull = hasNull || v.kind == ValNull
 		}
@@ -997,9 +998,9 @@ func estimatorArrayElements(array *rExpr) []*rExpr {
 		return elems
 	case array.kind == reInitPlan && array.init != nil && array.init.ran:
 		// A membership-subquery point source that already ran (runBoundCapableInits): its values.
-		elems := make([]*rExpr, len(array.init.values))
-		for i, v := range array.init.values {
-			elems[i] = valueToRExpr(v)
+		elems := make([]*rExpr, array.init.members.len())
+		for i := range elems {
+			elems[i] = valueToRExpr(array.init.members.at(i))
 		}
 		return elems
 	}
@@ -1740,7 +1741,7 @@ func estimatorOperatorNodes(expr *rExpr) int64 {
 	case reInitPlan:
 		// An IN subquery that already ran counts as its folded list (one per value).
 		if l, ok := expr.initInList(); ok {
-			total = satEstimateAdd(total, int64(len(l)))
+			total = satEstimateAdd(total, int64(l.len()))
 		}
 	case reInList:
 		// The chain's n − 1 OR nodes (this one is counted above); its operands are summed below.
