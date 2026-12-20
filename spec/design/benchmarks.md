@@ -4199,6 +4199,18 @@ a residual condition and ordered output. For 64-bit extrema compare
 `control_wide_all` (100%). The four bigint controls share their data.
 The last reads a column with no missing values to exercise full batches.
 
+For [UNION ALL](go-typed-execution.md#union-all-as-a-typed-relation),
+`control_union_shared` combines two complete CTE reads before SUM.
+`control_union_pair` adds two scalar sums on the same bounded fixture.
+`control_union_limit` retains the ordinary set operation by applying
+a set-level LIMIT covering all rows. Compare the three checksums at
+equal iteration counts. `control_union_base` ends its first arm 16
+rows into a block, while `control_union_aligned` stops at 9,984 rows.
+`control_union_wide` widens one arm to bigint and gives the same
+result as the base case. The `nested`, `text` and `decimal` variants
+cover filtered three-arm grouping, shared nullable spans and fixed
+decimal coefficient sums.
+
 For [ordered residual predicates](go-typed-execution.md#ordered-residual-predicates-on-typed-inputs),
 `control_residual_abs` and `control_residual_native` sum the same
 9,901 selected rows from a 10,000-row materialized CTE. Their

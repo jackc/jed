@@ -89,6 +89,22 @@ func (o *blockingOwner) closeAll(escaped *rowSpool) {
 func (db *engine) spoolMaterialized(rows []storedRow, mask []bool, m *costMeter) (*rowSpool, error) {
 	releaseRowsMasked(m, rows, mask)
 	spool := newRowSpool(db)
+	// materializeRel owns the outer slice, even for a shared CTE. Reuse
+	// its headers unless a filtered suffix could keep discarded rows alive.
+	// Leave the first overflowing row to push so it spills the prefix.
+	if !m.queryMemoryActive() && len(rows) == cap(rows) {
+		for i, row := range rows {
+			row = topKPruneUntouched(row, mask)
+			size := rowBytes(row)
+			if size > spool.budget-spool.bytes {
+				break
+			}
+			rows[i] = row
+			spool.bytes += size
+			spool.count++
+		}
+		spool.rows, rows = rows[:spool.count], rows[spool.count:]
+	}
 	for _, row := range rows {
 		if err := spool.push(topKPruneUntouched(row, mask)); err != nil {
 			spool.close()
@@ -96,6 +112,47 @@ func (db *engine) spoolMaterialized(rows []storedRow, mask []bool, m *costMeter)
 		}
 	}
 	return spool, nil
+}
+
+// A row spool with no predicate already holds the filtered stream.
+// Keep the separate pass when its admissions or polls are observable.
+func blockingFilter(rows *rowSpool, p *selectPlan, env *evalEnv, m *costMeter, own *blockingOwner) (*rowSpool, error) {
+	if rows.native == nil && p.postJoinFilter() == nil && !m.queryMemoryActive() && m.cancel == nil {
+		return rows, rows.flush()
+	}
+	filtered := own.spool()
+	var err error
+	// Without a query ceiling, the filtered spool is guaranteed to
+	// fit if its source did. With a ceiling retain per-row admission
+	// so an early spill and the peak reservation are unchanged.
+	if rows.native != nil && !m.queryMemoryActive() {
+		err = rows.native.selectRows(m)
+		if err == nil {
+			rows.native.releaseRejected(m)
+			filtered.keepTyped(rows.native)
+		}
+	} else {
+		err = rows.each(func(row storedRow) error {
+			if err := m.PollStep(); err != nil {
+				return err
+			}
+			if p.postJoinFilter() != nil {
+				v, err := p.postJoinFilter().evalFilter(row, env, m)
+				if err != nil {
+					return err
+				}
+				if !v {
+					return nil
+				}
+			}
+			return filtered.push(row)
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows.close()
+	return filtered, nil
 }
 
 func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMeter, own *blockingOwner) (*rowSpool, error) {
@@ -418,41 +475,10 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 			db.explainActual.recordParent(node, m.Accrued)
 		}
 	}
-	// The WHERE pass always moves the rows into a fresh spool; the consumed spool is discarded once
-	// the pass completes.
-	filtered := own.spool()
-	var err error
-	// Without a query ceiling, the filtered spool is guaranteed to
-	// fit if its source did. With a ceiling retain per-row admission
-	// so an early spill and the peak reservation are unchanged.
-	if rows.native != nil && !m.queryMemoryActive() {
-		err = rows.native.selectRows(m)
-		if err == nil {
-			rows.native.releaseRejected(m)
-			filtered.keepTyped(rows.native)
-		}
-	} else {
-		err = rows.each(func(row storedRow) error {
-			if err := m.PollStep(); err != nil {
-				return err
-			}
-			if p.postJoinFilter() != nil {
-				v, err := p.postJoinFilter().evalFilter(row, env, m)
-				if err != nil {
-					return err
-				}
-				if !v {
-					return nil
-				}
-			}
-			return filtered.push(row)
-		})
-	}
+	rows, err := blockingFilter(rows, p, env, m, own)
 	if err != nil {
 		return emitter{}, err
 	}
-	rows.close()
-	rows = filtered
 	if p.postJoinFilter() != nil && root != "Filter" {
 		db.explainActual.recordParent("Filter", m.Accrued)
 	}

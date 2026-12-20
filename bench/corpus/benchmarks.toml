@@ -9097,6 +9097,159 @@ setup_sql = [
 ]
 
 [[bench]]
+name = "control_union_shared"
+description = "Sum two complete reads of one materialized CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v+1 AS x FROM a) SELECT sum(x) FROM (SELECT x FROM c UNION ALL SELECT x FROM c) d"
+warmup = 3
+iterations = 11
+seed = 6090
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_pair"
+description = "Add the same two sums without combining rows"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v+1 AS x FROM a) SELECT (SELECT sum(x) FROM c)+(SELECT sum(x) FROM c)"
+warmup = 3
+iterations = 11
+seed = 6091
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_base"
+description = "Sum two bare scans with an unaligned arm boundary"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(v) FROM (SELECT v FROM a UNION ALL SELECT v FROM a) d"
+warmup = 3
+iterations = 11
+seed = 6092
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_aligned"
+description = "Sum two bare scans with an aligned arm boundary"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(v) FROM (SELECT v FROM a WHERE id<=9984 UNION ALL SELECT v FROM a) d"
+warmup = 3
+iterations = 11
+seed = 6093
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_nested"
+description = "Combine three filtered CTE projections before grouping"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v+1 AS x FROM a) SELECT k,count(*),sum(y) FROM (SELECT id%8 AS k,x+1 AS y FROM c WHERE id<6500 UNION ALL SELECT id%8,x-1 FROM c WHERE id>3500 UNION ALL SELECT id%8,x FROM c WHERE x<0) d GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 6094
+expect_rows_per_iter = 8
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_text"
+description = "Combine nullable text arms for a shared materialized result"
+dataset = "scratch"
+kind = "query"
+sql = "WITH d AS MATERIALIZED (SELECT tag FROM a UNION ALL SELECT tag FROM a WHERE id>2000) SELECT (SELECT min(tag) FROM d),(SELECT max(tag) FROM d),(SELECT count(tag) FROM d)"
+warmup = 3
+iterations = 11
+seed = 6095
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer, tag text)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500,CASE WHEN g%11=0 THEN NULL WHEN g%5=0 THEN '' WHEN g%3=0 THEN '東京' ELSE 'pending' END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_wide"
+description = "Combine integer and bigint arms requiring type unification"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(v)::bigint FROM (SELECT v FROM a UNION ALL SELECT v::bigint FROM a) d"
+warmup = 3
+iterations = 11
+seed = 6096
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_decimal"
+description = "Sum combined fixed decimal coefficients"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(d)::bigint FROM (SELECT d FROM totals UNION ALL SELECT d FROM totals) u"
+warmup = 3
+iterations = 11
+seed = 6097
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS totals",
+  "CREATE TABLE totals (id integer PRIMARY KEY, w bigint, d numeric(24,2))",
+  "INSERT INTO totals SELECT g,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END,CASE WHEN g%19=0 THEN NULL ELSE g%101-50 END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_union_limit"
+description = "Keep the row combine with a set-level limit covering both arms"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,v+1 AS x FROM a) SELECT sum(x) FROM (SELECT x FROM c UNION ALL SELECT x FROM c LIMIT 20000) d"
+warmup = 3
+iterations = 11
+seed = 6098
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS a",
+  "CREATE TABLE a (id integer PRIMARY KEY, v integer, k integer)",
+  "INSERT INTO a SELECT g,g%101-50,1+g%2500 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
 name = "control_residual_abs"
 description = "Filter a materialized input with ABS before a typed sum"
 dataset = "scratch"

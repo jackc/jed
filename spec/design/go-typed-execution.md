@@ -1551,3 +1551,80 @@ to isolate skipping the polling loop when cancellation is disabled.
 That change reduced native comparison time by 5.5% and increased
 ABS time by 1.0%. Row counts, checksums and fingerprints matched
 within all 162 pairs across the four series.
+
+## UNION ALL as a typed relation
+
+For a derived table, CTE or expression subquery, check the entire
+UNION ALL tree before starting either operand. Each leaf must support
+owned batches. Allow identical resolved column types with compatible
+decimal slots and lossless integer widening. Keep other conversions
+and set-level sorting or windowing on the ordinary path.
+Other set operations and top-level row results use the ordinary combine.
+
+Append leaves in plan order. Each SELECT has its own meter and finishes
+before the next begins, even if the parent needs only a prefix. The
+combine transfers the admitted rows without another row or key charge
+([cost](cost.md) §3, [memory](memory.md) §5.2). Keep blocks dense
+across arm boundaries so position division and remainder still locate
+every row. Preserve duplicate rows, NULL bits and text ownership.
+For a direct projection of every position in source order, share
+immutable full columns when their slots match. Keep a private tail
+for subsequent appends. Scans that can rewind start at offset zero
+in their own arm. Pull emitters can write into the combined output.
+
+The blocking reader checks the combined input against the usual
+spool budget. If it does not fit, replay into the ordinary bounded
+spool in source order. For an ordinary materialized row list, reuse
+its private row headers up to the first spill. Avoid retaining a
+backing array with discarded rows beyond the visible slice. When a
+row spool already contains the complete WHERE result, it can pass
+directly to the next operator. Keep separate
+admissions when query memory is metered and preserve cancellation
+checkpoints ([spill](spill.md) §7).
+
+The [corpus cases](../conformance/suites/subquery/typed_union.test)
+cover overlapping and empty arms, mixed integer widths, independent
+readers, ordering and a failing second arm. The NoREC relation counts
+the contributions of two overlapping arms using FILTER and CASE on
+the original input. [Go tests](../../impl/go/typed_union_test.go)
+compare the ordinary executor at the memory boundary, including
+a spill one byte below the combined input size. Separate sums are
+a timing control only. Regrouping additions in general could change
+overflow or floating-point results.
+
+### UNION ALL measurements
+
+[Paired observations](../../bench/go-row-materialization/results/2026-12-20/union-all.tsv)
+compare `006b828a8` with this change on Linux amd64, Go 1.28rc1,
+cgo disabled, pinned to CPU 0. The table gives medians of six pairs
+in alternating order on [10,000-row fixtures](benchmarks.md#go-execution-controls).
+All eight UNION ALL queries ran faster in every pair. Allocated
+bytes measure allocation volume over a query, independent of peak
+residency or the logical memory account.
+
+| Query | Before µs | After µs | Speedup | Allocated B/op before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Two reads of one materialized CTE | 2,896 | 338 | 8.58× | 6,828,415 → 240,929 |
+| Two bare scans | 3,606 | 126 | 28.60× | 9,620,315 → 183,221 |
+| Aligned first scan | 3,459 | 115 | 30.14× | 9,627,637 → 142,957 |
+| Three filtered arms then GROUP BY | 3,889 | 859 | 4.53× | 7,788,002 → 568,886 |
+| Shared nullable text | 9,158 | 1,064 | 8.61× | 19,870,679 → 941,235 |
+| Integer and bigint | 3,742 | 503 | 7.43× | 8,903,698 → 372,431 |
+| Fixed decimal SUM | 4,545 | 512 | 8.87× | 10,307,310 → 556,484 |
+| Set-level LIMIT covering both reads | 2,924 | 1,834 | 1.59× | 6,828,426 → 2,269,316 |
+
+Separate instrumented builds counted 40,002 row spool pushes in
+the shared CTE query before and two after. The aggregate no longer
+pushes each combined input into a spool and then through an empty
+WHERE pass. Typed cell conversions fell from 20,000 to zero. Adding
+the set-level LIMIT isolated row spool reuse. It also left two pushes,
+but still converted all 20,000 cells. Nullable text went from 108,006
+pushes to six. The benchmark binary's `.text` grew by 5,536 bytes.
+
+At 400 executions per run the shared CTE query took 2,940 → 339 µs
+(8.68×). Two scalar sums took 302 → 306 µs, leaving a gap of 33 µs.
+The native comparison control went from 1.4% faster in the shorter
+series to 2.8% slower in the longer series (slower in five of six
+pairs). COUNT(DISTINCT) took 0.3% longer and mixed ordering 0.1%
+less time in the longer runs. All 132 pairs matched checksums,
+row counts and fingerprints.

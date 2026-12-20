@@ -7336,7 +7336,7 @@ end
 # Compare a direct fold with the same expression passed through differently
 # owned buffers. Each reference of the shared result sees a different subset.
 def gen_leaf_relation(seed)
-  extra = %w[dml.insert_select query.derived_table query.table_alias query.cte query.subquery_scalar query.subquery_in
+  extra = %w[dml.insert_select query.derived_table query.union query.table_alias query.cte query.subquery_scalar query.subquery_in
              query.subquery_quantified query.subquery_array func.array_quantified types.array expr.comparison_value
              query.aggregates query.aggregate_filter func.abs expr.case null.three_valued cast.explicit types.i64
              query.group_by query.order_by query.order_by_keys query.order_by_expr query.distinct query.aggregate_distinct query.limit query.offset types.boolean_storable]
@@ -7354,6 +7354,11 @@ def gen_leaf_relation(seed)
     q(out, "II", "#{with} SELECT (SELECT count(*) FROM d WHERE z<0),(SELECT sum(z) FROM d WHERE z>0)",
       [products.count(&:negative?), positive.sum].map(&str))
   end
+  # Two overlapping arms retain duplicates and NULLs. Count contributions
+  # independently on the original input without a set operation.
+  expected = [rows.size + positive.size, products.size + positive.size, products.sum + positive.sum].map(&str)
+  q(out, "III", "WITH d AS MATERIALIZED (#{body}) SELECT count(*),count(z),sum(z) FROM (SELECT z FROM d UNION ALL SELECT z FROM d WHERE z>0) u", expected)
+  q(out, "III", "SELECT count(*)+count(*) FILTER (WHERE z>0),count(z)+count(*) FILTER (WHERE z>0),sum(z)+sum(CASE WHEN z>0 THEN z ELSE 0 END) FROM (#{body}) d", expected)
   # A non-native predicate must preserve independent reader selections. The
   # bounded products cannot reach the signed minimum where abs traps.
   cutoff = 13 + seed % 97

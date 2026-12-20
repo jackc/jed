@@ -245,8 +245,14 @@ func (r relationBuffer) readCTE(m *costMeter, mask []bool) error {
 // A completed grouping or sort may also publish owned blocks. Its blocking
 // phases and spill decisions still run before result admission.
 func (db *engine) relationSchema(q *queryPlan) []colType {
+	if db.explainActual != nil || db.laneTools().relationsOff {
+		return nil
+	}
+	if q.setop != nil {
+		return db.unionSchema(q.setop)
+	}
 	p := q.sel
-	if db.explainActual != nil || db.laneTools().relationsOff || p == nil ||
+	if p == nil ||
 		len(p.rels) != 1 || p.rels[0].srf != nil || p.hasWindow || p.distinctOn != 0 ||
 		p.isAgg && len(p.groupKeys) == 0 || p.distinct && !directDistinct(p) {
 		return nil
@@ -272,12 +278,24 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 		db.laneTools().typed.materializedRows += uint64(len(r.rows))
 		return relationBuffer{rows: rowsFromValues(r.rows)}, r.cost, err
 	}
-	p := q.sel
 	dest := &typedRelation{types: types}
-	rng, m := db.session.statementRng(), db.session.newMeter()
-	em, err := db.execSelectEmit(p, outer, params, ctes, rng, m, dest)
+	cost, err := db.appendQuery(q, dest, outer, params, ctes)
 	if err != nil {
 		return relationBuffer{}, 0, err
+	}
+	db.laneTools().relations++
+	db.laneTools().typed.materializedBlocks += uint64(len(dest.blocks))
+	return relationBuffer{native: dest}, cost, nil
+}
+
+func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []storedRow, params []Value, ctes cteCtx) (int64, error) {
+	// Scans can prefill arm before returning. Pull emitters instead
+	// write directly to dest, including any widening of integer slots.
+	arm := dest.scanTarget(p)
+	rng, m := db.session.statementRng(), db.session.newMeter()
+	em, err := db.execSelectEmit(p, outer, params, ctes, rng, m, arm)
+	if err != nil {
+		return 0, err
 	}
 	switch em.mode {
 	case emitPipeline:
@@ -285,7 +303,7 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 	case emitTyped:
 		err = em.typed.drain(dest, m, em.end)
 	case emitColumnar:
-		// The gather filled dest directly. Hold its distinct-column charge
+		// The gather filled arm directly. Hold its distinct-column charge
 		// until the output rows have been admitted in order.
 		for i := em.start; i < em.end; i++ {
 			if err = m.Step(); err != nil {
@@ -296,14 +314,14 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 				break
 			}
 			if m.queryMemoryActive() {
-				if err = m.reserveQuery(dest.sizeAt(int(i), nil)); err != nil {
+				if err = m.reserveQuery(arm.sizeAt(int(i), nil)); err != nil {
 					break
 				}
 			}
 		}
 		em.colCharge.releaseAll()
 	default:
-		// Streaming scans have already filled dest. A producer without a
+		// Streaming scans have already filled arm. A producer without a
 		// native drive can still feed a typed parent through this bridge.
 		var rows [][]Value
 		rows, err = em.drainEager(db, p, outer, params, ctes, rng, m)
@@ -312,11 +330,12 @@ func (db *engine) execRelation(q *queryPlan, outer []storedRow, params []Value, 
 		}
 	}
 	if err != nil {
-		return relationBuffer{}, 0, err
+		return 0, err
 	}
-	db.laneTools().relations++
-	db.laneTools().typed.materializedBlocks += uint64(len(dest.blocks))
-	return relationBuffer{native: dest}, m.Accrued, nil
+	if arm != dest && arm.n != 0 {
+		dest.appendDense(arm, nil)
+	}
+	return m.Accrued, nil
 }
 
 // typedReader owns a separate bitmap per block. Expressions borrow
@@ -776,6 +795,14 @@ func (r *typedReader) retainOutput(dest *typedRelation, i int, m *costMeter) err
 }
 
 func (p *typedProjection) drain(dest *typedRelation, m *costMeter, n int64) error {
+	// A complete direct projection of owned blocks cannot trap or skip
+	// positions. Only row_produced remains when no per-row guard is active.
+	if p.order == nil && n == int64(p.source.n) && p.mixed == nil && projectsOnlyColumns(p.plan) &&
+		m.canBatchCosts() && m.cancel == nil && !m.queryMemoryActive() {
+		dest.appendDense(p.source, p.plan.projections)
+		m.Charge(n * costs.RowProduced)
+		return nil
+	}
 	for range n {
 		if _, err := p.next(m, dest); err != nil {
 			return err

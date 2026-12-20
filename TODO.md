@@ -537,8 +537,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     write selected projections directly into owned blocks.
     [Ordered residual predicates](spec/design/go-typed-execution.md#ordered-residual-predicates-on-typed-inputs)
     filter resident blocks with a reusable scratch row.
-    The [post-radix review](bench/go-row-materialization/results/2026-12-20/report.md)
-    also identified row spooling in UNION ALL for separate investigation.
+    [UNION ALL](spec/design/go-typed-execution.md#union-all-as-a-typed-relation)
+    combines compatible arms in typed blocks and reuses unfiltered spools.
+    See the [post-radix review](bench/go-row-materialization/results/2026-12-20/report.md)
+    for the original measurements.
 
 ---
 
