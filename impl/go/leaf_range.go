@@ -37,6 +37,10 @@ type leafPlan struct {
 	leafFilter
 }
 
+func narrowAverage(plan aggPlan, t *colType) bool {
+	return plan == planAvg && !fixedDecimalColumn(t) && !t.Scalar.isClass(layoutInt64)
+}
+
 // compileRangeFold runs after vectorizedAggEligible and operand bounds checks.
 // Bind WHERE once. Only a single numeric comparison can fuse directly
 // into a value run. Every other test produces a shared selection.
@@ -81,13 +85,10 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 			if !batchReduction(s, t) {
 				return leafPlan{}, false
 			}
-			if s.plan == planAvg && !fixedDecimalColumn(t) {
-				return leafPlan{}, false
-			}
 			if s.plan == planSumDecimal || s.plan == planAvg {
 				decimalGrowth += decimalPrefixBytes(t)
+				f.mode = leafMulti
 				if fixedDecimalColumn(t) {
-					f.mode = leafMulti
 					continue
 				}
 			}

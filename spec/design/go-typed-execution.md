@@ -2945,3 +2945,59 @@ pairs of 120 iterations measured a 0.3% slowdown with three wins each.
 All 72 query comparisons matched checksums, row counts, iteration counts
 and fingerprints. The benchmark executable's code section grew by
 1,664 bytes.
+
+## Packed integer AVG
+
+A packed scan can feed integer AVG into the same exact accumulator as
+fixed decimal AVG, with scale zero. Each surviving non-NULL slot advances
+the count and contributes one signed coefficient in physical row order.
+This preserves the [cost of each prefix](cost.md) and the existing
+[division and rounding rules](decimal.md). A batch sum would lose the
+intermediate prefix sizes.
+
+For 16- and 32-bit inputs the comparison and ordinary integer reductions
+can still share their run statistics. AVG reads selected slots separately
+using the fixed-slot decoder, including offsets and exceptions. For 64-bit
+inputs AVG shares the restored words with SUM and extrema. Computed inputs
+supply the same signed coefficients from their typed columns.
+
+Grouping uses the existing exact totals indexed by group ordinal. The
+usual prefix growth check, spill handoff and row replay apply. Cost limits,
+cancellation and finite memory accounts retain the same admission checks
+as other exact reductions.
+
+### Measurements for packed integer AVG
+
+[Paired results](../../bench/go-row-materialization/results/2026-12-21/iavg-groups.tsv)
+compare 07decbfa1 with this change on Linux amd64, Go 1.28rc1, cgo
+disabled, pinned to CPU 0. Medians use six alternating pairs with three
+warmups, 16 measured iterations for high-cardinality aggregate queries
+and 48 for whole-table queries and the two integer grouping controls.
+The AVG queries read 100,000 rows with every nineteenth input NULL.
+Grouped AVG orders 16,384 groups by key and returns ten rows.
+
+| Query | Before ms | After ms | Speedup | Bytes allocated before → after |
+|---|---:|---:|---:|---:|
+| Grouped smallint AVG | 14.41 | 5.85 | 2.47× | 24,554,128 → 7,150,006 |
+| Grouped integer AVG | 14.14 | 5.99 | 2.36× | 24,554,126 → 7,150,007 |
+| Grouped bigint AVG | 14.52 | 5.86 | 2.48× | 24,554,096 → 7,149,975 |
+| Filtered grouped integer COUNT, SUM, AVG, MIN, MAX | 38.51 | 9.05 | 4.25× | 75,546,752 → 11,749,824 |
+| Whole-table integer AVG | 2.34 | 1.12 | 2.09× | 3,456 → 3,680 |
+| Filtered integer AVG, SUM, MIN, MAX | 7.89 | 0.96 | 8.24× | 6,392 → 6,784 |
+| Filtered bigint AVG, SUM, MAX | 7.78 | 1.50 | 5.19× | 5,736 → 6,016 |
+
+All seven queries improved in every pair. Whole-table queries added
+two to six allocations per execution. The benchmark executable's code
+section grew by 1,184 bytes. Grouped fixed-decimal AVG measured 6.06 →
+6.00 ms. The mixed decimal control was 1.4% slower in the first set.
+Six further pairs of 96 iterations measured 17.75 → 17.74 ms. All 78
+comparisons matched checksums, row counts, iterations and fingerprints.
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/iavg-traces.tsv)
+count calls per query to the signed-slot and row decimal accumulators,
+dense group insertion, replay, multi-column fold and row finalization.
+Each unfiltered integer AVG moved all 94,737 additions from rows to
+slots. The filtered bigint query charged both exact totals separately
+over the same restored inputs. Each grouped AVG still finalized 16,384
+rows, even though only ten reached the projection. Keeping exact results
+in compact group state through ordering is a separate opportunity.

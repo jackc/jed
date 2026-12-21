@@ -222,7 +222,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 			t := &r.operands[i]
 			d.columns = append(d.columns, denseColumn{
 				native: &r.batch.columns[x.slot], index: i, width: 8, values: true,
-				fixed: fixedDecimalColumn(t), scale: t.DecScale, decimals: []denseDecimal{{spec: i}},
+				slots: fixedDecimalColumn(t), scale: t.DecScale, decimals: []denseDecimal{{spec: i}},
 			})
 			f.decimalGrowth += decimalPrefixBytes(&r.operands[i])
 			continue

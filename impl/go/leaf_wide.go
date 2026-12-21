@@ -145,7 +145,7 @@ func wideExtrema(values []uint64, present *[32]byte, count int) (uint64, uint64)
 	return lo, hi
 }
 
-// SUM(i64) is a decimal fold. The work charge depends on each running
+// SUM and AVG over 64-bit integers are decimal folds. The work charge depends on each running
 // prefix. Feed the existing accumulator directly, in physical row order.
 func (a *acc) addWide(x uint64, m *costMeter) error {
 	return a.addSlot(signedWords(int64(x^1<<63)), 0, m)
@@ -168,7 +168,7 @@ func (c *multiColumn) reduce64(values []uint64, present *[32]byte, count int, m 
 	addCountsAndSum(c.accs, count, count, 0)
 	if c.sum {
 		for _, a := range c.accs {
-			if a.plan != planSumDecimal {
+			if a.plan != planSumDecimal && a.plan != planAvg {
 				continue
 			}
 			for j := 0; j < len(values); j += 64 {

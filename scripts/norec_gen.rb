@@ -7724,7 +7724,7 @@ def gen_leaf_expr_group(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.aggregate_filter query.group_by query.group_by_expr query.order_by
            query.order_by_expr query.limit query.offset query.logical_connectives query.comparison_order expr.arithmetic
-           expr.case expr.like expr.text_concat func.casing func.abs types.i32 types.text types.f64 types.decimal cast.operator null.three_valued]
+           expr.case expr.like expr.text_concat func.casing func.abs types.i16 types.i32 types.i64 types.text types.f64 types.decimal cast.operator null.three_valued]
   out = header(seed, req, "computed groups versus a no-op aggregate filter")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s text, n i32, x f64, v i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
@@ -7827,13 +7827,13 @@ def gen_leaf_expr_group(seed)
     q(out, "IIRRRR", sql, expected)
   end
   # These small integers have the same division scale at input scales
-  # zero and two. Compare a grouped numeric AVG with a filtered integer
-  # AVG and the independent integer quotient and remainder calculation.
+  # zero and two. Compare packed and computed inputs with the ordinary
+  # filtered fold and an independent quotient and remainder calculation.
   expected = buckets.sort.drop(249).take(17).flat_map do |key, rs|
     ns = rs.filter_map { |r| r[2] }
     [(key / 4096).to_s, tlp_avg(ns.sum, ns.size)]
   end
-  ["avg(n::numeric(12,2))", "avg(n) FILTER (WHERE TRUE)"].each do |avg|
+  ["avg(n)", "avg(n::i16)", "avg(n::i64)", "avg(n::numeric(12,2))", "avg(n) FILTER (WHERE TRUE)"].each do |avg|
     sql = "SELECT id%521, #{avg} FROM t GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249"
     q(out, "ID", sql, expected)
   end

@@ -49,7 +49,7 @@ type denseColumn struct {
 	index    int
 	specs    []int
 	floating bool
-	fixed    bool
+	slots    bool // read signed coefficients directly
 	scale    int16
 	values   bool // COUNT alone needs only the NULL bitmap
 	stats16  denseVector[groupStats[uint16]]
@@ -57,7 +57,7 @@ type denseColumn struct {
 	stats64  denseVector[groupStats[uint64]]
 	floats   *floatReductions
 	decimals []denseDecimal
-	width    int
+	width    int // width of integer statistics, zero for direct slots alone
 }
 
 type groupWord interface{ uint16 | uint32 | uint64 }
@@ -168,6 +168,14 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 			continue
 		}
 		index := spec.operand.index
+		if narrowAverage(spec.plan, &p.types[index]) {
+			// Keep ordered slots separate from the narrow integer statistics.
+			d.columns = append(d.columns, denseColumn{
+				index: index, native: p.operands.column(index), slots: true,
+				decimals: []denseDecimal{{spec: i}},
+			})
+			continue
+		}
 		j, ok := byColumn[index]
 		if !ok {
 			j = len(d.columns)
@@ -175,7 +183,7 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 			t := &p.types[index]
 			d.columns = append(d.columns, denseColumn{
 				index: index, native: p.operands.column(index), width: t.Scalar.classBodyWidth(),
-				floating: leafFloatType(t), fixed: fixedDecimalColumn(t), scale: t.DecScale,
+				floating: leafFloatType(t), slots: fixedDecimalColumn(t), scale: t.DecScale,
 			})
 		}
 		c := &d.columns[j]
@@ -384,7 +392,7 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMet
 			continue
 		}
 		var values [256]uint64
-		if c.values && !c.fixed {
+		if c.values && !c.slots {
 			if native != nil {
 				native.order64(values[:n])
 			} else {
@@ -404,9 +412,9 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMet
 					a := op.stats.at(d.ids[i])
 					before := a.sum.groupBytes()
 					// Integer sums use the restored order words at scale zero.
-					// A fixed decimal supplies both words at its declared scale.
+					// Narrow AVG and fixed decimals read signed slots directly.
 					v := signedWords(int64(values[i] ^ 1<<63))
-					if c.fixed {
+					if c.slots {
 						if native != nil {
 							v = native.words(i)
 						} else {

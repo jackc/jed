@@ -12907,3 +12907,105 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, price numeric(12,2))",
   "INSERT INTO readings SELECT g,(g%10001-5000)/100.0 FROM generate_series(1,10000) g"
 ]
+
+[[bench]]
+name = "control_iavg_small"
+description = "Average small integers across 16384 groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,avg(price)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6386
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price smallint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::smallint END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_iavg_big"
+description = "Average big integers across 16384 groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,avg(price)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6387
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::bigint*10000000001 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_iavg_mixed"
+description = "Group integer averages and ordinary reductions on a filtered column"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,count(price),sum(price),avg(price)::text,min(price),max(price) FROM readings WHERE price >= -3000 GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6388
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price integer)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_iavg_scan"
+description = "Average a nullable integer column"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT avg(price)::text FROM readings"
+warmup = 3
+iterations = 11
+seed = 6389
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price integer)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_iavg_predicate"
+description = "Filter and reduce the same integer column with an exact average"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT avg(price)::text,sum(price),min(price),max(price) FROM readings WHERE price >= -3000"
+warmup = 3
+iterations = 11
+seed = 6390
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price integer)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_iavg_wide"
+description = "Filter and reduce the same bigint column with two exact totals"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT avg(price)::text,sum(price)::text,max(price) FROM readings WHERE price >= -30000000000000"
+warmup = 3
+iterations = 11
+seed = 6391
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::bigint*10000000001 END FROM generate_series(1,100000) g"
+]

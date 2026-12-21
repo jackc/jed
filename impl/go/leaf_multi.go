@@ -13,6 +13,7 @@ type multiColumn struct {
 	ty                     *colType
 	accs                   []*acc
 	sum, extrema, floating bool
+	slots                  bool // read signed coefficients directly
 }
 
 type multiFold struct {
@@ -39,11 +40,23 @@ func (f *leafPlan) multi(accs []*acc) *multiFold {
 		if f.extrema != nil && f.extrema.handles(i) {
 			continue
 		}
+		// Narrow run statistics discard the prefixes needed for AVG.
+		// Leave any ordinary reductions eligible to produce the selection.
+		if narrowAverage(a.plan, &types[c]) {
+			p.inputs = append(p.inputs, multiColumn{
+				index: c, native: f.operands.column(c), ty: &types[c],
+				accs: accs[i : i+1], slots: true,
+			})
+			continue
+		}
 		j, ok := byColumn[c]
 		if !ok {
 			j = len(p.inputs)
 			byColumn[c] = j
-			p.inputs = append(p.inputs, multiColumn{index: c, native: f.operands.column(c), ty: &types[c], floating: leafFloatType(&types[c])})
+			p.inputs = append(p.inputs, multiColumn{
+				index: c, native: f.operands.column(c), ty: &types[c],
+				floating: leafFloatType(&types[c]), slots: fixedDecimalColumn(&types[c]),
+			})
 		}
 		col := &p.inputs[j]
 		col.accs = append(col.accs, a)
@@ -212,7 +225,7 @@ func (r *leafRun32) sharedStats(nulls []byte, first int, f rangeFold32, match *[
 // Slice the shared selection at this column's exceptions. The next
 // column starts with the original bits, including this column's NULLs.
 func (c *multiColumn) fold(r *paxRegion, first, end int, selected *[32]byte, m *costMeter) error {
-	if fixedDecimalColumn(c.ty) {
+	if c.slots {
 		var active [4]uint64
 		selectionWords(&active, selected, end-first, selected != nil)
 		for j, w := range active {

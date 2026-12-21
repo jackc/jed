@@ -61,7 +61,7 @@ func (c *batchColumn) order64(dst []uint64) {
 }
 
 func (c *multiColumn) foldBatch(col *batchColumn, rows int, selected *[32]byte, m *costMeter) error {
-	if col.class == layoutDecimal && c.sum {
+	if c.slots {
 		var active [4]uint64
 		selectionWords(&active, selected, rows, selected != nil)
 		for _, a := range c.accs {

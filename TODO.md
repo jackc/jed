@@ -569,7 +569,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     [Dense folds](spec/design/go-typed-execution.md#compact-dense-group-state)
     retain keys and [live reductions](spec/design/go-typed-execution.md#compact-live-aggregate-state)
     by ordinal until row replay. [Exact AVG](spec/design/go-typed-execution.md#exact-decimal-avg-finalization)
-    shares short division with numeric expressions.
+    shares short division with numeric expressions. [Packed integer AVG](spec/design/go-typed-execution.md#packed-integer-avg)
+    uses the same exact prefix accumulator for all three integer widths.
 
 ---
 
