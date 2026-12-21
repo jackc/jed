@@ -14131,3 +14131,88 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, v integer, k integer, a text)",
   "INSERT INTO readings SELECT g,g,g%65,CASE WHEN g%23=0 THEN NULL ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
 ]
+
+[[bench]]
+name = "control_textscratch_nested"
+description = "Filter on a nested expression with wide intermediate spans"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(id) FROM readings WHERE (('タグ-'||s)||'-done') LIKE 'タグ-%'"
+warmup = 3
+iterations = 11
+seed = 6458
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, s text)",
+  "INSERT INTO readings SELECT g,g%65,CASE WHEN g%23=0 THEN NULL WHEN g%29=0 THEN '' ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
+]
+
+[[bench]]
+name = "control_textscratch_roots"
+description = "Keep two wide computed aggregate inputs live in each window"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min('left-'||s),max(s||'-right') FROM readings GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 6459
+expect_rows_per_iter = 65
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, s text)",
+  "INSERT INTO readings SELECT g,g%65,CASE WHEN g%23=0 THEN NULL WHEN g%29=0 THEN '' ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
+]
+
+[[bench]]
+name = "control_textscratch_cte"
+description = "Retain wide computed text across materialized blocks"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,'label-'||s AS tag,s||'-end' AS note FROM readings) SELECT count(*),sum(id) FROM c WHERE tag LIKE 'label-%' AND note>'1'"
+warmup = 3
+iterations = 11
+seed = 6460
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, s text)",
+  "INSERT INTO readings SELECT g,g%65,CASE WHEN g%23=0 THEN NULL WHEN g%29=0 THEN '' ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
+]
+
+[[bench]]
+name = "control_textscratch_inline"
+description = "Pass wide text through inline projection and aggregation"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),min(tag||'!'),max(tag||'!') FROM (SELECT 'item-'||s AS tag FROM readings) d WHERE tag LIKE 'item-%'"
+warmup = 3
+iterations = 11
+seed = 6461
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, s text)",
+  "INSERT INTO readings SELECT g,g%65,CASE WHEN g%23=0 THEN NULL WHEN g%29=0 THEN '' ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
+]
+
+[[bench]]
+name = "control_textscratch_short"
+description = "Single short scan with wide expression output"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(id) FROM readings WHERE (('タグ-'||s)||'-done') LIKE 'タグ-%'"
+warmup = 3
+iterations = 11
+seed = 6462
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, s text)",
+  "INSERT INTO readings SELECT g,g%65,CASE WHEN g%23=0 THEN NULL WHEN g%29=0 THEN '' ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,48) g"
+]

@@ -1,5 +1,5 @@
 # Compare byte order while charging by the smaller code-point count.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.group_by, query.order_by, query.order_by_expr, query.limit, query.offset, query.cte, query.where_eq, query.comparison_order, query.set_returning, types.i32, types.text, null.three_valued, expr.text_concat, expr.case, expr.arithmetic, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.group_by, query.order_by, query.order_by_expr, query.limit, query.offset, query.cte, query.logical_connectives, query.column_alias, cast.explicit, cast.operator, cast.scalar_text, query.where_eq, query.comparison_order, query.set_returning, types.i32, types.text, null.three_valued, expr.text_concat, expr.case, expr.arithmetic, resource.cost_metering
 
 statement ok
 CREATE TABLE words (id i32 PRIMARY KEY, a text, b text)
@@ -58,3 +58,12 @@ SELECT count(id),sum(id),min(id),max(id) FROM words WHERE a||''=a GROUP BY b ORD
 65920
 7
 1023
+
+# Two columns outlive their expression windows. Include the row number so
+# later windows cannot silently overwrite an earlier value with a repeat.
+# cost: 343340
+query II nosort
+WITH c AS MATERIALIZED (SELECT id,a,b,'東京東京東京東京東京東京'||id::text||a AS x,b||id::text||'大阪大阪大阪大阪大阪大阪' AS y FROM words) SELECT count(*),sum(id) FROM c WHERE x='東京東京東京東京東京東京'||id::text||a AND y=b||id::text||'大阪大阪大阪大阪大阪大阪'
+----
+768
+392960

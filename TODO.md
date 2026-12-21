@@ -597,6 +597,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     share the counter and use known operand widths to bound the scan.
     [Integer primary-key operands](spec/design/go-typed-execution.md#integer-primary-keys-as-aggregate-operands)
     let packed aggregates keep their typed filters when reducing a key.
+    [Computed text scratch](spec/design/go-typed-execution.md#reusing-computed-text-scratch)
+    reuses bounded storage across input windows.
 
 ---
 

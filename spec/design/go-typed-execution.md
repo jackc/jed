@@ -3826,3 +3826,79 @@ longer here and 0.1% less time in the longer runs. Neither changed
 allocation counts. [Shared cases](../conformance/suites/query/typed_text_predicates.test)
 pin whole-table and grouped charges for computed equality on nullable
 text with an integer primary-key operand.
+
+## Reusing computed text scratch
+
+The [text expression window](#shared-text-expressions) owns a reusable
+buffer local to one expression program. Begin with 4 KiB inline.
+Retain larger scratch only on demand, up to 64 KiB. Rewind it at the
+next input window, after all consumers have finished with borrowed spans.
+Growth must leave earlier results in the same window intact, including
+the inputs of a later concatenation and the filter preceding a projection.
+
+The payload limit applies to the sum of reached expression results even
+when a dictionary entry supplies several positions. A failed attempt can
+be replayed without publishing its spans or charges. Keep buffers holding
+group keys, winners and materialized output independent of this scratch.
+
+When space runs out, double capacity or use the requested span size,
+whichever is larger, capped at the window limit. Start writing at the
+beginning of the new block. Existing spans keep the previous blocks
+alive until their last use. Only the newest block is available to reuse
+on the next load. The limit bounds published payload, so a growing
+window can temporarily hold more physical storage. A numeric formatter
+can also need temporary space for more digits than it emits.
+
+### Measurements for reusable text scratch
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-21/textscratch-groups.tsv)
+compare 3ab6b027a with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each run had three warmups and 24 measured executions,
+with 12 for the existing expression and text key controls and 200
+for the short scan. All 120 comparisons matched checksums, row counts,
+iteration counts and fingerprints. The executable's code section grew
+by 832 bytes.
+
+| Query | Median before ms | Median after ms | Speedup | Allocations before → after |
+|---|---:|---:|---:|---:|
+| Computed equality feeding SUM | 2.12 | 1.75 | 1.21× | 361 → 58 |
+| Streaming computed equality | 2.05 | 1.74 | 1.18× | 340 → 86 |
+| Nested concatenation filter | 2.62 | 1.74 | 1.51× | 1,185 → 75 |
+| Prefix LIKE on a cast and concatenation | 2.72 | 1.91 | 1.42× | 377 → 59 |
+| Computed prefix, 65 groups | 2.10 | 1.62 | 1.30× | 803 → 498 |
+| Two computed operands for grouped MIN and MAX | 3.27 | 2.58 | 1.27× | 1,797 → 806 |
+| Inline text projection and reduction | 3.61 | 2.60 | 1.39× | 1,995 → 543 |
+| Two wide materialized projections | 4.67 | 4.13 | 1.13× | 2,980 → 1,992 |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/textscratch-traces.tsv)
+matched window counts, expression attempts and completions, total
+payload and peak payload in every case. The original equality evaluated
+2,364,750 bytes in 399 windows with a maximum of 7,831 bytes. One
+8 KiB allocation replaced 304 allocations of 4 KiB each. Total bytes
+allocated per query fell from 1,278,083 to 41,088. Nested concatenation
+used three extra blocks instead of 1,113. The dictionary case conversion
+and reverse projection stayed within inline storage.
+
+Two trials used six pairs of 16 executions each. [Growing on demand](../../bench/go-row-materialization/results/2026-12-21/textscratch-trial.tsv)
+allocated 105,776 bytes for nested concatenation and 259,040 bytes
+for grouped extrema. [Sizing the next window from the previous payload](../../bench/go-row-materialization/results/2026-12-21/textscratch-sized.tsv)
+used 128,304 and 300,000 bytes respectively. The latter ran slightly
+faster in those two trials but needed additional allocations while
+learning the sizes. Growing on demand used fewer bytes for every trial
+that exceeded inline storage across multiple windows.
+
+The 48-row query used just one window. It took 5.5% longer here and
+3.4% longer in [six longer pairs](../../bench/go-row-materialization/results/2026-12-21/textscratch-recheck.tsv)
+at 3,000 executions per run (16.22 to 16.77 µs). It used the same
+56,616 bytes. At 96 executions per run the wide text extrema control
+took 1.3% longer, unique short text was unchanged and fractional
+rendering took 0.5% less time.
+
+On the original equality, buffer reservation fell from 90.2% to 5.9%
+of sampled allocation bytes, including profiler overhead. Allocation
+profiles sampled every 2,048 bytes over 20 executions after subtracting
+the warmup snapshot. CPU profiles covered 200 and 500 executions.
+UTF-8 validation accounted for 65.5% of the latter samples.
+[Shared coverage](../conformance/suites/query/typed_text_predicates.test)
+checks that multiple computed columns survive materialization across
+window boundaries with identical cost.

@@ -57,13 +57,24 @@ const maxBufferedText = 1024
 // Share small UTF-8 values in a block. Published spans cannot grow into
 // the next key. An empty result is a present, zero-length span.
 type textBuffer struct {
-	free []byte
+	free  []byte
+	reuse []byte // only expression windows can rewind their storage
 }
 
 func (t *textBuffer) reserve(n int) {
-	if len(t.free) < n || t.free == nil {
-		t.free = make([]byte, max(n, 16*typedBatchRows))
+	if len(t.free) >= n && t.free != nil {
+		return
 	}
+	if t.reuse == nil || len(t.reuse) == textScratchLimit || n > textScratchLimit {
+		// Owned text keeps its blocks. A numeric formatter can also
+		// request more room than its final digits need at the limit.
+		t.free = make([]byte, max(n, 16*typedBatchRows))
+		return
+	}
+	// Earlier spans still point into the previous block. Start a fresh
+	// one now and use it from the beginning on subsequent windows.
+	t.reuse = make([]byte, min(textScratchLimit, max(n, 2*len(t.reuse))))
+	t.free = t.reuse
 }
 
 func (t *textBuffer) take(n int) []byte {
@@ -73,7 +84,7 @@ func (t *textBuffer) take(n int) []byte {
 }
 
 func (t *textBuffer) store(s string) []byte {
-	if len(s) == 0 || len(s) > maxBufferedText {
+	if len(s) == 0 || len(s) > maxBufferedText && t.reuse == nil {
 		return []byte(s)
 	}
 	t.reserve(len(s))
@@ -104,7 +115,10 @@ type textWindow struct {
 func (w *textWindow) reset(leaf *paxLeaf, first int) {
 	w.leaf, w.first = leaf, first
 	w.left = textScratchLimit
-	w.free = w.scratch[:]
+	if w.reuse == nil {
+		w.reuse = w.scratch[:]
+	}
+	w.free = w.reuse
 }
 
 type typedTextOp struct {
@@ -229,7 +243,11 @@ func (op *typedTextOp) eval(b *typedBatch, active *[4]uint64, out, a, rhs *batch
 					return nil
 				}
 				if op.properties != nil {
-					span = buf.store(foldCase(string(v), op.expr.casingUpper, op.properties))
+					folded := foldCase(string(v), op.expr.casingUpper, op.properties)
+					if len(folded) > left {
+						return nil
+					}
+					span = buf.store(folded)
 				} else {
 					buf.reserve(len(v))
 					span = buf.take(len(v))

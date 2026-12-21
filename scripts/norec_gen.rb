@@ -7220,6 +7220,10 @@ def gen_leaf_text(seed)
   q(out, "I", "SELECT count(*) FROM t WHERE s<'東京駅'", expected)
   q(out, "I", "SELECT count(*) FROM t WHERE '#{prefix}'||s<'#{prefix}東京駅'", expected)
   q(out, "I", "WITH c AS MATERIALIZED (SELECT '#{prefix}'||s AS a,'#{prefix}東京駅' AS b FROM t) SELECT count(*) FROM c WHERE a<b", expected)
+  # A pair of wide projections must keep its contents across input
+  # windows. Compare prefix ordering and independently check the suffix.
+  pad = prefix * 2
+  q(out, "I", "WITH c AS MATERIALIZED (SELECT s,'#{pad}'||s AS a,s||'#{pad}' AS b FROM t) SELECT count(*) FROM c WHERE a<'#{pad}東京駅' AND b=s||'#{pad}'", expected)
   # Reducing an elided key under a computed filter must agree with
   # projecting NULL for rejected rows before the reduction.
   ids = by_key.values.flatten(1).map(&:first)

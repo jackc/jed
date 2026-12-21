@@ -238,7 +238,10 @@ func TestLeafTypedPipelineGroupTextKeys(t *testing.T) {
 // A custom property table can expand one code point into several. Keep
 // an empty span distinct from NULL, even across a rejected window.
 func TestLeafGroupTextWindow(t *testing.T) {
-	table := &propertyTable{Special: []specialCasing{{Cp: 0xDF, Upper: []uint32{'S', 'S'}}}}
+	table := &propertyTable{Special: []specialCasing{
+		{Cp: 'ß', Upper: []uint32{'S', 'S'}},
+		{Cp: 'ŉ', Upper: []uint32{0x02BC, 'N'}},
+	}}
 	env := &evalEnv{exec: newEngineIn(&Environment{property: table})}
 	expr := &rExpr{kind: reCasing, operand: &rExpr{kind: reColumn}, casingUpper: true}
 	k := bindPackedGroupKeys(&selectPlan{groupExprs: []*rExpr{expr}, groupKeys: []int{1}}, []colType{{Scalar: scalarText}}, env)
@@ -263,6 +266,17 @@ func TestLeafGroupTextWindow(t *testing.T) {
 	dst := &k.batch.columns[k.keys.roots[0].slot]
 	if string(dst.text[0]) != "SS" || dst.text[1] == nil || len(dst.text[1]) != 0 || dst.text[2] != nil || !dst.missing(2) || k.keys.payload != 2 {
 		t.Fatalf("spans %q, payload %d", dst.text[:3], k.keys.payload)
+	}
+	// The input fits, but uppercasing expands each two-byte input to three.
+	src.put(0, TextValue(strings.Repeat("ŉ", textScratchLimit/3+1)))
+	k.batch.text.reset(nil, 0)
+	if k.keys.evaluate(&k.batch, &[4]uint64{1 << 63}) || k.batch.text.left != textScratchLimit {
+		t.Fatal("oversized case conversion consumed scratch")
+	}
+	src.put(0, TextValue(strings.Repeat("ŉ", 2048)))
+	k.batch.text.reset(nil, 0)
+	if !k.keys.evaluate(&k.batch, &[4]uint64{1 << 63}) || string(dst.text[0]) != strings.Repeat("ʼN", 2048) {
+		t.Fatal("wide case conversion after rejected window")
 	}
 }
 

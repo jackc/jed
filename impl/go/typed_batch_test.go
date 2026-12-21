@@ -15,6 +15,46 @@ func TestLeafTypedBlockHeader(t *testing.T) {
 	}
 }
 
+// Each concatenation produces half a window. Fill both roots, force
+// growth across their boundary, then reuse the scratch after a decline.
+func TestLeafTypedTextScratch(t *testing.T) {
+	b := typedBatch{text: new(textWindow)}
+	var src, suffix, a, z batchColumn
+	for _, c := range []*batchColumn{&src, &suffix, &a, &z} {
+		c.init(layoutVarbytes)
+	}
+	const rows = 16
+	var active [4]uint64
+	for i := range rows {
+		src.text[i] = []byte(strings.Repeat(string(rune('a'+i)), textScratchLimit/(4*rows)))
+		suffix.text[i] = []byte(strings.Repeat("!", len(src.text[i])))
+		active[0] |= uint64(1) << (63 - i)
+	}
+	op := typedTextOp{expr: &rExpr{kind: reScalarFunc, sfunc: sfTextConcat}, growth: true}
+	run := func() {
+		b.text.reset(nil, 0)
+		b.extra = 0
+		if op.eval(&b, &active, &a, &src, &src) == nil ||
+			op.eval(&b, &active, &z, &src, &suffix) == nil ||
+			b.text.left != 0 || b.extra != textScratchLimit*costs.ScalarByte {
+			t.Fatal("exactly full window declined or charged incorrectly")
+		}
+	}
+	run()
+	for i := range rows {
+		want := strings.Repeat(string(src.text[i]), 2)
+		if string(a.text[i]) != want || string(z.text[i]) != string(src.text[i])+string(suffix.text[i]) || cap(a.text[i]) != len(want) {
+			t.Fatalf("growth corrupted position %d", i)
+		}
+	}
+	if op.eval(&b, &active, &z, &src, &src) != nil || b.extra != textScratchLimit*costs.ScalarByte {
+		t.Fatal("accepted or charged excess payload")
+	}
+	if allocs := testing.AllocsPerRun(20, run); allocs != 0 {
+		t.Fatalf("warmed window allocated %v times", allocs)
+	}
+}
+
 // The predicate loop compares a pair at one position directly. Check it
 // against the general key comparator with sparse masks and a partial tail.
 func TestLeafTypedComparison(t *testing.T) {
