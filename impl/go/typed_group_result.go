@@ -306,8 +306,8 @@ func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int, 
 	if t := p.extrema; t != nil {
 		for k := range t.ops {
 			op := &t.ops[k]
-			if op.pair != nil {
-				op.pair.write(&cols[op.spec], at, i, op.plan, digits)
+			if op.decimal != nil {
+				op.decimal.write(&cols[op.spec], at, i, op.plan, digits)
 				continue
 			}
 			v := *op.committed.at(i)

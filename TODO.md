@@ -581,6 +581,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     can read the non-NULL count from AVG.
     [Paired fixed decimal extrema](spec/design/go-typed-execution.md#paired-fixed-decimal-extrema)
     compare each input against both bounds and retain native group winners.
+    [Individual extrema](spec/design/go-typed-execution.md#individual-fixed-decimal-extrema)
+    retain one native decimal winner per group and operand.
 
 ---
 

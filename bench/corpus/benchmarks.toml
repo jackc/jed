@@ -13451,3 +13451,71 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint, w numeric(32,4))",
   "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001, CASE WHEN g%23=0 THEN NULL ELSE (g%10001-5000)::numeric*18446744073709551616.0001 END FROM generate_series(1,100000) g"
 ]
+
+[[bench]]
+name = "control_winner_wide"
+description = "Group a single minimum of signed 16-byte coefficients"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(w)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6418
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint, w numeric(32,4))",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001, CASE WHEN g%23=0 THEN NULL ELSE (g%10001-5000)::numeric*18446744073709551616.0001 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_winner_expr"
+description = "Group a single maximum of a decimal product"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,max(price*v)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6419
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint, w numeric(32,4))",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001, CASE WHEN g%23=0 THEN NULL ELSE (g%10001-5000)::numeric*18446744073709551616.0001 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_winner_mixed"
+description = "Group independent decimal extrema with different scales and NULL maps"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(w)::text,max(price)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6420
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint, w numeric(32,4))",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001, CASE WHEN g%23=0 THEN NULL ELSE (g%10001-5000)::numeric*18446744073709551616.0001 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_winner_cte"
+description = "Group a single decimal minimum on a materialized CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT k,price FROM readings) SELECT k,min(price)::text FROM c GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6421
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint, w numeric(32,4))",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001, CASE WHEN g%23=0 THEN NULL ELSE (g%10001-5000)::numeric*18446744073709551616.0001 END FROM generate_series(1,100000) g"
+]

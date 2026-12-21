@@ -24,7 +24,7 @@ type pendingReduction struct {
 	extra      int64
 	plan       aggPlan
 	computed   *batchColumn
-	pair       *decimalPair
+	decimal    *decimalExtrema
 	// One slot per group touched in this batch. For extrema, zero keeps
 	// the previous winner and i+1 borrows input i. COUNT stores a count.
 	pending   [typedBatchRows]uint16
@@ -136,7 +136,7 @@ func (t *pendingReductions) prepareWhole(active [4]uint64, accs []*acc) {
 		input := op.input(t)
 		if input.class == layoutDecimal && op.plan != planCount {
 			op.reduceDecimal(input, active)
-			if op.pair != nil {
+			if op.decimal.paired() {
 				k++
 			}
 			continue
@@ -160,7 +160,7 @@ func (t *pendingReductions) prepareWhole(active [4]uint64, accs []*acc) {
 func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroups) {
 	// A row prefix can contain computed winners beyond 128 bits.
 	if t.n == 0 && (d == nil || d.n == 0) {
-		t.bindDecimalPairs()
+		t.bindDecimalExtrema(d != nil)
 	}
 	t.cost, t.delta, t.peak, t.rowPeak = 0, 0, 0, 0
 	if d == nil {
@@ -204,27 +204,30 @@ func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroup
 			for k := 0; k < len(t.ops); k++ {
 				op := &t.ops[k]
 				input := op.input(t)
-				if op.pair != nil {
-					t.delta += op.pair.step(input, row, slot, id, d.n)
-					t.peak = max(t.peak, t.delta)
+				var cost, delta int64
+				switch p := op.decimal; {
+				case p.paired():
+					// Each side already includes its logical copies.
+					delta = p.stepPair(input, row, slot, id, d.n)
 					k++
-					continue
-				}
-				var winner Value
-				if id < d.n {
-					winner = *op.committed.at(id)
-				}
-				cost, delta := op.step(input, row, slot, winner)
-				// Reuse is disabled with a live reservation account. The
-				// work_mem check observes the total after the entire row.
-				if op.extra != 0 {
-					cost += op.extra * cost
-					delta += op.extra * delta
+				case p != nil:
+					delta = p.stepSingle(input, row, slot, id, d.n) * (1 + op.extra)
+				default:
+					var winner Value
+					if id < d.n {
+						winner = *op.committed.at(id)
+					}
+					cost, delta = op.step(input, row, slot, winner)
+					if op.extra != 0 {
+						cost += op.extra * cost
+						delta += op.extra * delta
+					}
 				}
 				t.cost += cost
 				t.delta += delta
 				t.peak = max(t.peak, t.delta)
 			}
+			// Work memory observes the total after the entire row.
 			t.rowPeak = max(t.rowPeak, t.delta)
 		}
 	}
@@ -274,9 +277,11 @@ func (t *pendingReductions) commit(accs []*acc, d *denseGroups, m *costMeter) {
 			op.pending[0] = 0
 			continue
 		}
-		if op.pair != nil {
-			op.pair.commit(input, t.ids[:t.n], d.n)
-			k++
+		if op.decimal != nil {
+			op.decimal.commit(input, t.ids[:t.n], d.n)
+			if op.decimal.paired() {
+				k++
+			}
 			continue
 		}
 		op.committed = op.committed.grow(d.n)

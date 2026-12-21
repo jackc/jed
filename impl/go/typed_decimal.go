@@ -394,13 +394,16 @@ func (op *pendingReduction) decimalStep(input *batchColumn, row, slot int, cur V
 		op.pending[slot] = uint16(row + 1)
 		return input.decimalBytes(row)
 	}
-	order := compareSlotWords(input.words(row), prior)
+	return op.compareDecimal(input.words(row), prior, input.decScale, row, slot)
+}
+
+func (op *pendingReduction) compareDecimal(v, prior u128, scale int16, row, slot int) int64 {
+	order := compareSlotWords(v, prior)
 	if op.plan == planMin && order >= 0 || op.plan == planMax && order <= 0 {
 		return 0
 	}
-	size := decimalWordBytes(prior, input.decScale)
 	op.pending[slot] = uint16(row + 1)
-	return input.decimalBytes(row) - size
+	return decimalWordBytes(v, scale) - decimalWordBytes(prior, scale)
 }
 
 // Visit selected coefficients in source order so the exact running prefix

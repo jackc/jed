@@ -396,7 +396,7 @@ func TestTypedDecimalKeys(t *testing.T) {
 
 // Separate input headers force the independent folds over the same
 // coefficients. Compare their live reservation peaks before each commit.
-func TestTypedDecimalPairAdmission(t *testing.T) {
+func TestTypedDecimalExtremaAdmission(t *testing.T) {
 	for _, scale := range []int16{-7, 0, 5} {
 		var col batchColumn
 		col.initDecimal(&colType{DecSlot: 16, DecScale: scale})
@@ -408,6 +408,11 @@ func TestTypedDecimalPairAdmission(t *testing.T) {
 			}}
 		}
 		pair, independent := bind(&col), bind(&alias)
+		// One imported NULL group keeps the ordinary Value path live.
+		ordinary := bind(&alias)
+		for k := range ordinary.ops {
+			ordinary.ops[k].committed = ordinary.ops[k].committed.grow(1)
+		}
 		d := new(denseGroups)
 		m := newMeter()
 		for batch := range 4 {
@@ -434,11 +439,20 @@ func TestTypedDecimalPairAdmission(t *testing.T) {
 			active := [4]uint64{^uint64(0), 0xf007, 0, 1}
 			pair.prepare(active, nil, d)
 			independent.prepare(active, nil, d)
-			if pair.ops[0].pair == nil || pair.ops[1].pair != pair.ops[0].pair || independent.ops[0].pair != nil {
-				t.Fatal("unexpected decimal pairing")
+			d.n = max(d.n, 1)
+			ordinary.prepare(active, nil, d)
+			if pair.ops[0].decimal == nil || pair.ops[1].decimal != pair.ops[0].decimal {
+				t.Fatal("expected paired extrema")
 			}
-			if pair.delta != independent.delta || pair.peak != independent.peak || pair.rowPeak != independent.rowPeak {
-				t.Fatalf("scale %d batch %d: delta/peak/row peak %d/%d/%d, want %d/%d/%d", scale, batch, pair.delta, pair.peak, pair.rowPeak, independent.delta, independent.peak, independent.rowPeak)
+			for k := range independent.ops {
+				if single := independent.ops[k].decimal; single == nil || single.second != nil || ordinary.ops[k].decimal != nil {
+					t.Fatal("unexpected decimal binding")
+				}
+			}
+			for _, got := range []*pendingReductions{pair, independent} {
+				if got.delta != ordinary.delta || got.peak != ordinary.peak || got.rowPeak != ordinary.rowPeak {
+					t.Fatalf("scale %d batch %d: delta/peak/row peak %d/%d/%d, want %d/%d/%d", scale, batch, got.delta, got.peak, got.rowPeak, ordinary.delta, ordinary.peak, ordinary.rowPeak)
+				}
 			}
 			if batch == 3 {
 				break
@@ -446,15 +460,18 @@ func TestTypedDecimalPairAdmission(t *testing.T) {
 			d.n = 7
 			pair.commit(nil, d, m)
 			independent.commit(nil, d, m)
+			ordinary.commit(nil, d, m)
 		}
-		for k := range pair.ops {
-			if pair.ops[k].committed != nil {
-				t.Fatal("paired extrema allocated a generic winner vector")
-			}
-			for i := range d.n {
-				got, want := pair.ops[k].groupValue(i), independent.ops[k].groupValue(i)
-				if got.IsNull() != want.IsNull() || !got.IsNull() && got.decimal().String() != want.decimal().String() {
-					t.Fatalf("scale %d group %d winner %d: %v, want %v", scale, i, k, got, want)
+		for _, result := range []*pendingReductions{pair, independent} {
+			for k := range result.ops {
+				if result.ops[k].committed != nil {
+					t.Fatal("typed extrema allocated a generic winner vector")
+				}
+				for i := range d.n {
+					got, want := result.ops[k].groupValue(i), ordinary.ops[k].groupValue(i)
+					if got.IsNull() != want.IsNull() || !got.IsNull() && got.decimal().String() != want.decimal().String() {
+						t.Fatalf("scale %d group %d winner %d: %v, want %v", scale, i, k, got, want)
+					}
 				}
 			}
 		}

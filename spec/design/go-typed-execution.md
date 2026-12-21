@@ -3301,3 +3301,50 @@ time. Grouping those different columns took 0.5% longer, text extrema
 MAX still converted 34,865 decimal slots to values. The benchmark
 executable's code section grew by 6,016 bytes. All 96 comparisons
 matched checksums, row counts, iterations and fingerprints.
+
+## Individual fixed decimal extrema
+
+A dense MIN or MAX over a fixed decimal slot can retain its signed
+coefficient and a presence flag even when there is no matching opposite
+extremum. Allocate space for one coefficient per group. Keep the scale
+on the reduction. Distinct operands have independent NULL maps,
+comparison directions and pending positions. Process them in aggregate
+order so a growing winner can still reach a reservation limit before a
+later replacement shrinks another winner on the same row.
+
+Use the same admission, typed output and row restoration rules as for
+[paired extrema](#paired-fixed-decimal-extrema). An imported row prefix
+can contain computed values outside the slot range and keeps the
+ordinary value representation. Whole-table reductions already retain
+only a candidate position per batch.
+
+### Measurements for individual fixed decimal extrema
+
+[Paired results](../../bench/go-row-materialization/results/2026-12-21/winner-groups.tsv)
+compare c735091e6 with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Medians cover six alternating pairs. Each query below
+reads 100,000 rows, builds 16,384 groups and returns ten rows, with
+three warmups and 36 measured executions per run.
+
+| Grouped query | Before ms | After ms | Speedup | Allocations before → after |
+|---|---:|---:|---:|---:|
+| MAX of nullable decimal | 4.66 | 3.66 | 1.27× | 35,331 → 477 |
+| MIN of 16-byte decimal | 5.33 | 3.69 | 1.44× | 80,056 → 537 |
+| MAX of decimal product | 5.79 | 4.71 | 1.23× | 77,318 → 559 |
+| MIN and MAX on different columns | 7.81 | 4.94 | 1.58× | 115,111 → 738 |
+| MIN from a materialized CTE | 5.94 | 4.82 | 1.23× | 41,519 → 1,898 |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/winner-traces.tsv)
+show the first query keeping all 78,353 coefficient comparisons while
+cutting conversions from decimal slots to values from 34,865 to ten.
+Allocated bytes fell from 3.38 MB to 1.50 MB. With different columns,
+conversions fell from 74,637 to 20. Each query still needed 98,208
+lookups and 98,208 inserts to map group ordinals to temporary slots.
+The same counts appear for paired decimal and text extrema.
+
+Paired grouped decimal extrema took 0.6% longer, the 16-byte pair
+was within 0.1% and the product pair took 0.1% less time. Each pair
+used 32 additional bytes per query. The largest slowdown was 2.0%
+for the filtered whole-table pair. The benchmark executable's code
+section grew by 2,368 bytes. All 108 comparisons matched checksums,
+row counts, iteration counts and fingerprints.

@@ -7841,6 +7841,16 @@ def gen_leaf_expr_group(seed)
       q(out, grouped ? "IDD" : "DD", sql, expected)
     end
   end
+  # Different scales and operands need independent grouped winners.
+  expected = buckets.sort.drop(249).take(17).flat_map do |key, rs|
+    lo = rs.filter_map { |r| r[2] }.min
+    [(key / 4096).to_s, lo.nil? ? "NULL" : "#{lo}.00", "#{rs.map(&:last).max}.0"]
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    sql = "SELECT id%521, min(n*1.00)#{filter}, max(v*1.0)#{filter} FROM t " \
+          "GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249"
+    q(out, "IDD", sql, expected)
+  end
   # These small integers have the same division scale at input scales
   # zero and two. Compare packed and computed inputs with the ordinary
   # filtered fold and an independent quotient and remainder calculation.

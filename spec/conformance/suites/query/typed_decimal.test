@@ -357,3 +357,21 @@ WITH c AS MATERIALIZED (SELECT id%4 AS k,x,y FROM amounts) SELECT k,min(x),max(x
 99999999999999999999999999999999999999
 NULL
 NULL
+
+# Unpaired extrema use distinct scales and NULL maps. Order by the
+# negative-scale minimum, including the group with no such winner.
+query IDD nosort
+WITH c AS MATERIALIZED (SELECT id%4 AS k,x,y FROM amounts) SELECT k,min(x),min(y) FROM c GROUP BY k ORDER BY min(y) NULLS FIRST,k
+----
+3
+99999999999999999999999999999999999999
+NULL
+2
+0
+-18446744073709551616000
+1
+-99999999999999999999999999999999999999
+0
+0
+-18446744073709551616
+1000
