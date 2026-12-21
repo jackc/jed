@@ -7862,6 +7862,21 @@ def gen_leaf_expr_group(seed)
   ["", " FILTER (WHERE TRUE)"].each do |filter|
     q(out, "DD", "SELECT sum(n::i64)#{filter}, avg(n::i64)#{filter} FROM t", expected)
   end
+  # COUNT and AVG see the same non-NULL values. Keep COUNT(*) as
+  # an independent control and force row folds with an identity filter.
+  expected = [tlp_avg(ns.sum, ns.size), ns.size.to_s, rows.size.to_s]
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    q(out, "DII", "SELECT avg(n)#{filter}, count(n)#{filter}, count(*) FROM t", expected)
+  end
+  expected = buckets.sort.drop(249).take(17).flat_map do |key, rs|
+    xs = rs.filter_map { |r| r[2] }
+    [(key / 4096).to_s, xs.size.to_s, tlp_avg(xs.sum, xs.size), rs.size.to_s]
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    sql = "SELECT id%521, count(n)#{filter}, avg(n)#{filter}, count(*) " \
+          "FROM t GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249"
+    q(out, "IIDI", sql, expected)
+  end
   # SELECT, HAVING and ORDER BY each collect the same AVG. The filter
   # forces independent row folds, while the rank and mean are known above.
   expected = ranked.select { |_, mean, _, _| mean && mean > 0 }

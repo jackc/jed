@@ -577,6 +577,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     share reductions while keeping the logical charges for each call.
     [Exact SUM and AVG](spec/design/go-typed-execution.md#shared-exact-totals)
     share a running total and finalize separately.
+    [COUNT on the same operand](spec/design/go-typed-execution.md#reusing-the-avg-count)
+    can read the non-NULL count from AVG.
 
 ---
 

@@ -13247,3 +13247,105 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
   "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
 ]
+
+[[bench]]
+name = "control_counts_pair"
+description = "Group a decimal COUNT followed by AVG"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,count(price),avg(price)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6406
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_counts_wide"
+description = "Group a bigint AVG followed by COUNT"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,avg(v)::text,count(v) FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6407
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_counts_expr"
+description = "Count and average a shared decimal expression"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,count(price*v),avg(price*v)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6408
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_counts_cte"
+description = "Count and average a decimal slot from a materialized CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT k,price FROM readings) SELECT k,avg(price)::text,count(price) FROM c GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6409
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_counts_scan"
+description = "Count and average a nullable decimal column"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(price),avg(price)::text FROM readings"
+warmup = 3
+iterations = 11
+seed = 6410
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_counts_inline"
+description = "Count and average an inline decimal projection"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT avg(p)::text,count(p) FROM (SELECT price*v AS p FROM readings) t"
+warmup = 3
+iterations = 11
+seed = 6411
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
+]

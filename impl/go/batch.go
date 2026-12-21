@@ -777,10 +777,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					return last - first, nil
 				}
 			} else if ok && fold.selection.mode == leafMulti {
-				var reuse aggregateReuse
-				if fold.decimalGrowth != 0 {
-					reuse = sharedAggregates(fold.specs, nil, meter, false)
-				}
+				reuse := sharedAggregates(fold.specs, nil, meter, false)
 				multi := fold.bindMulti(accs, reuse)
 				leaf = func(n *pnode, first, last int) (int, error) {
 					if n.packed == nil || !multi.eligible(n.packed.dirs) {

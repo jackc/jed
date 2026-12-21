@@ -196,3 +196,35 @@ SELECT avg(c),sum(c),avg(c) FROM widths
 300500000000000000
 180300000000000000000
 300500000000000000
+
+# A count borrowed from AVG still returns zero for the NULL-only group,
+# while COUNT(*) and COUNT on another input include all its rows.
+query IIDIII nosort
+SELECT k,count(b),avg(b),count(*),count(c),count(b) FROM widths GROUP BY k ORDER BY count(b),k
+----
+1
+0
+NULL
+200
+200
+0
+0
+200
+301500000.00000000
+200
+200
+200
+2
+200
+300500000.00000000
+200
+200
+200
+
+# A NULL-only input with the average first and a distinct row count.
+query DII nosort
+SELECT avg(a),count(a),count(*) FROM tnull
+----
+NULL
+0
+2

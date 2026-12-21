@@ -70,6 +70,30 @@ func (t *pendingReductions) handles(spec int) bool {
 	return false
 }
 
+// Discard redundant operations before the first probe. With no pending
+// operations there is no need to load a second copy of the input or
+// map dense group ordinals to batch-local positions.
+func (t *pendingReductions) compact(reuse aggregateReuse) *pendingReductions {
+	if t == nil || reuse == nil {
+		return t
+	}
+	n := 0
+	for i := range t.ops {
+		spec := t.ops[i].spec
+		if reuse.skipFold(spec) {
+			continue
+		}
+		t.ops[n] = t.ops[i]
+		t.ops[n].extra = reuse.extra(spec)
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	t.ops = t.ops[:n]
+	return t
+}
+
 // Compare with the running winner, including one from a previous leaf.
 // Text comparisons charge code points. Payload reservations use bytes.
 func (op *pendingReduction) step(input *batchColumn, row, slot int, winner Value) (cost, delta int64) {

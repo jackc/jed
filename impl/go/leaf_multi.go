@@ -33,7 +33,7 @@ func (f *leafPlan) multi(accs []*acc) *multiFold {
 }
 
 func (f *leafPlan) bindMulti(accs []*acc, reuse aggregateReuse) *multiFold {
-	p := &multiFold{leafFilter: f.leafFilter, operands: f.operands, extrema: f.extrema, accs: accs}
+	p := &multiFold{leafFilter: f.leafFilter, operands: f.operands, extrema: f.extrema.compact(reuse), accs: accs}
 	types := f.types
 	byColumn := make(map[int]int)
 	for i, a := range accs {
@@ -45,7 +45,7 @@ func (f *leafPlan) bindMulti(accs []*acc, reuse aggregateReuse) *multiFold {
 			continue
 		}
 		c := f.specs[i].operand.index
-		if f.extrema != nil && f.extrema.handles(i) {
+		if p.extrema != nil && p.extrema.handles(i) {
 			continue
 		}
 		// Narrow run statistics discard the prefixes needed for AVG.

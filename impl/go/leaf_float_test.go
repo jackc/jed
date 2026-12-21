@@ -143,6 +143,8 @@ func TestLeafFloatBudgets(t *testing.T) {
 		"SELECT min(x),avg(y),sum(k) FROM r WHERE tag LIKE 'a%' AND (y > 0.5 OR x IS NULL)",
 		"SELECT k,count(*),count(x),sum(x),avg(y),min(x),max(y),sum(k) FROM r GROUP BY k ORDER BY k",
 		"SELECT k,avg(x),sum(y),max(x),min(y) FROM r WHERE x > 0.1::f64 GROUP BY k ORDER BY k",
+		"SELECT k,count(x),avg(x),avg(y),count(y),count(*) FROM r GROUP BY k ORDER BY count(x),k",
+		"SELECT count(y),avg(y),avg(x),count(x) FROM (SELECT x,y FROM r) t",
 		"SELECT id,x FROM r WHERE x IS NULL OR y >= 0.0 ORDER BY x DESC NULLS FIRST,id LIMIT 11 OFFSET 17",
 		"SELECT id,y FROM r ORDER BY y,id LIMIT 7",
 		"SELECT id,k FROM r WHERE 1.0 < x AND y >= 0.0 ORDER BY id DESC LIMIT 11 OFFSET 17",

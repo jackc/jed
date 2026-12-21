@@ -948,6 +948,9 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 		binary.BigEndian.PutUint64(mask[j*8:], w)
 	}
 	for j, x := range r.roots {
+		if reuse.skipFold(j) {
+			continue
+		}
 		a := accs[j]
 		if x == nil {
 			a.count += int64(n)
@@ -958,9 +961,6 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 			continue // already folded in scan order
 		}
 		if a.plan == planSumDecimal || a.plan == planAvg {
-			if reuse.skipFold(j) {
-				continue
-			}
 			before := m.Accrued
 			if err := a.addSlots(col, active, m); err != nil {
 				return err

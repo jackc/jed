@@ -154,6 +154,8 @@ func TestLeafReuseExactTotals(t *testing.T) {
 		for _, projection := range []string{
 			"sum(d),sum(d),avg(d),avg(d),avg(v),sum(v),sum(n),avg(n)",
 			"sum(d*n),avg(d*n),sum(v),max(v),avg(v),min(d),sum(d),avg(d)",
+			"count(d),avg(d),count(*),count(v),avg(v),count(n),avg(n),count(d)",
+			"avg(d*n),count(d*n),min(d),sum(d),count(d),avg(d)",
 		} {
 			s.setWorkMemRaw(defaultWorkMem)
 			laneCheck(t, s, with+"SELECT "+projection+" FROM "+src)
@@ -167,10 +169,56 @@ func TestLeafReuseExactTotals(t *testing.T) {
 	s.setWorkMemRaw(defaultWorkMem)
 	for _, q := range []string{
 		"SELECT sum(v),avg(v),min(v),max(v) FROM totals WHERE v>0",
+		"SELECT count(d),avg(d) FROM totals",
+		"SELECT k,count(d),avg(d),count(*) FROM totals GROUP BY k HAVING count(d)>0 ORDER BY count(d),k LIMIT 7",
 		"SELECT k,avg(d),sum(d),avg(d) FROM totals GROUP BY k ORDER BY sum(d),k LIMIT 7",
 	} {
 		laneCheck(t, s, q)
 		laneCheckUnderBudgets(t, s, q)
 		laneSweepMaxCost(t, s, q, 13001)
+	}
+}
+
+// A decimal COUNT normally requires a second input reader and pending
+// map. Its AVG supplies the count without another prefix charge.
+func TestLeafGroupReuseAverageCount(t *testing.T) {
+	x := &rExpr{kind: reColumn, index: 1}
+	types := []colType{{Scalar: scalarInt32}, {Scalar: scalarDecimal, DecSlot: 16, DecScale: 4}}
+	specs := []aggSpec{
+		{plan: planCount, operand: x},
+		{plan: planCountStar},
+		{plan: planSumDecimal, operand: x},
+		{plan: planAvg, operand: x},
+		{plan: planCount, operand: x},
+		{plan: planAvg, operand: x},
+		{plan: planCount, operand: &rExpr{kind: reColumn}},
+	}
+	plan := &selectPlan{aggSpecs: specs, relMasks: [][]bool{{true, true}}}
+	for _, grouped := range []bool{false, true} {
+		fold, ok := compileRangeFold(plan, types, nil, nil)
+		if !ok || fold.extrema == nil {
+			t.Fatal("expected pending decimal counts")
+		}
+		reuse := sharedAggregates(specs, nil, newMeter(), grouped)
+		if !reuse.skipFold(0) || !reuse.skipFold(4) || reuse.skipFold(1) || reuse.skipFold(6) || reuse.extra(3) != 2 {
+			t.Fatalf("unexpected sharing %v", reuse)
+		}
+		a := newAccsForSpecs(specs, zoneRef{})
+		if grouped {
+			p := groupFold{specs: specs, types: types, reuse: reuse, extrema: fold.extrema}
+			p.startDense(nil, []paxRegion{{width: 4}, {width: 16}})
+			results := p.dense.liveResults
+			if p.extrema != nil || results[0].decimal == nil || results[0].decimal != results[3].decimal || !reuse.duplicate(4) {
+				t.Fatal("grouped COUNT retained a separate reduction")
+			}
+		} else if fold.bindMulti(a, reuse).extrema != nil {
+			t.Fatal("whole-table COUNT retained a separate reduction")
+		}
+		a[3].count = 7
+		a[1].count = 11
+		reuse.restore(a)
+		if a[0].count != 7 || a[4].count != 7 || a[1].count != 11 || a[6].count != 0 {
+			t.Fatal("wrong count after replay")
+		}
 	}
 }

@@ -320,6 +320,10 @@ func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int, 
 		plan := p.specs[j].plan
 		if op := result.decimal; op != nil {
 			total := op.stats.at(i)
+			if plan == planCount {
+				cols[j].i64[at] = total.count
+				continue
+			}
 			if total.count == 0 {
 				cols[j].put(at, NullValue())
 				continue

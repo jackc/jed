@@ -148,21 +148,10 @@ func (p *groupFold) bindLive(groups []laneGroup) {
 	// position. Identical calls borrow the finished result instead.
 	for j, slot := range p.reuse {
 		if slot.fold != 0 && slot.result == 0 {
-			d.liveResults[j].decimal = d.liveResults[slot.fold-1].decimal
+			d.liveResults[j] = d.liveResults[slot.fold-1]
 		}
 	}
-	if t := p.extrema; t != nil && p.reuse != nil {
-		n := 0
-		for i := range t.ops {
-			if p.reuse.duplicate(t.ops[i].spec) {
-				continue
-			}
-			t.ops[n] = t.ops[i]
-			t.ops[n].extra = p.reuse.extra(t.ops[n].spec)
-			n++
-		}
-		t.ops = t.ops[:n]
-	}
+	p.extrema = p.extrema.compact(p.reuse)
 	if t := p.extrema; t != nil && len(groups) != 0 {
 		for k := range t.ops {
 			op := &t.ops[k]

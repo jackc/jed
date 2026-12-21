@@ -1,10 +1,10 @@
 package jed
 
 // One-based sources, zero for an independent slot. Equal calls share a
-// result. SUM can borrow AVG's fold while still producing its own result.
+// result. SUM and COUNT can read AVG's state and produce separate results.
 type aggregateReuse []struct {
 	result, fold uint8
-	extra        uint8 // additional logical users of this fold
+	extra        uint8 // additional calls that owe the same prefix work
 }
 
 // Only called after the plain reduction and operand checks. Packed scans
@@ -28,26 +28,32 @@ func sharedAggregates(specs []aggSpec, roots []*typedExpr, m *costMeter, grouped
 	}
 	for i := range specs {
 		s := &specs[i]
-		// Whole-table batches only share exact additions.
-		if !grouped && s.plan != planSumDecimal && s.plan != planAvg {
+		// Whole-table batches share exact additions and the AVG count.
+		if !grouped && s.plan != planSumDecimal && s.plan != planAvg && s.plan != planCount {
 			continue
 		}
 		var result, fold uint8
-		for j := 0; j < i; j++ {
-			if s.plan == specs[j].plan && inputs[i] == inputs[j] && s.collation == specs[j].collation {
-				result = uint8(j + 1)
-				fold = result
-				if reuse.skipFold(j) {
-					fold = reuse[j].fold
+		if grouped || s.plan != planCount {
+			for j := 0; j < i; j++ {
+				if s.plan == specs[j].plan && inputs[i] == inputs[j] && s.collation == specs[j].collation {
+					result = uint8(j + 1)
+					fold = result
+					if reuse.skipFold(j) {
+						fold = reuse[j].fold
+					}
+					break
 				}
-				break
 			}
 		}
-		// Prefer AVG even when it comes later. SUM's presence bit cannot
-		// tell us how many non-NULL inputs preceded a packed batch.
-		if result == 0 && s.plan == planSumDecimal {
+		// Prefer AVG even when it comes later. Only AVG holds both
+		// the total and its non-NULL count across row/batch boundaries.
+		if result == 0 && (s.plan == planSumDecimal || s.plan == planCount) {
 			for j := range specs {
-				if specs[j].plan == planAvg && inputs[i] == inputs[j] && s.collation == specs[j].collation {
+				if inputs[i] != inputs[j] || s.collation != specs[j].collation {
+					continue
+				}
+				plan := specs[j].plan
+				if plan == planAvg || s.plan == planCount && (plan == planAvgFloat32 || plan == planAvgFloat64) {
 					fold = uint8(j + 1)
 					break
 				}
@@ -58,7 +64,10 @@ func sharedAggregates(specs []aggSpec, roots []*typedExpr, m *costMeter, grouped
 				reuse = make(aggregateReuse, len(specs))
 			}
 			reuse[i].result, reuse[i].fold = result, fold
-			reuse[fold-1].extra++
+			// COUNT owes no work on the decimal coefficient.
+			if s.plan != planCount {
+				reuse[fold-1].extra++
+			}
 		}
 	}
 	return reuse
@@ -91,6 +100,13 @@ func (r aggregateReuse) restore(accs []*acc) {
 			continue
 		}
 		a, b := accs[j], accs[slot.fold-1]
+		if a.plan == planCount {
+			a.count = b.count
+			if b.floatSum != nil {
+				a.count = b.floatSum.count
+			}
+			continue
+		}
 		if a.plan == planSumDecimal && b.plan == planAvg {
 			a.sumDec, a.seen = b.sumDec, b.count != 0
 			continue

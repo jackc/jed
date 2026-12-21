@@ -3183,3 +3183,56 @@ A single grouped decimal AVG took 0.7% longer in the short runs and
 0.2% less time over 280 iterations. The benchmark executable's code
 section grew by 2,400 bytes. All 114 comparisons matched checksums,
 row counts, iterations and fingerprints.
+
+## Reusing the AVG count
+
+[COUNT of an expression](aggregates.md) and AVG of the same
+bound slot see the same non-NULL inputs. Use the AVG count for both
+when [aggregate sharing](#repeated-group-aggregates) is eligible. This
+works for either call order and for multiple references to each result.
+COUNT(*) counts rows independently. Different slots, filtered calls
+and DISTINCT calls retain their existing execution.
+
+The count is a separate integer result. Write zero even when AVG has
+no inputs and therefore returns NULL. A floating average counts each
+non-NULL input, including special values. Restore the count before
+resuming ordinary execution, including a spill. Keep all argument and
+accumulation charges. Borrowing a count adds no decimal prefix work or
+variable-size reservation. When the only pending reduction on a packed
+scan supplied that count, omit the pending pass and use the ordinary
+batch admission check for new groups.
+
+### Measurements for AVG count reuse
+
+[Paired results](../../bench/go-row-materialization/results/2026-12-21/counts-groups.tsv)
+compare 6120fbc0a with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Medians cover six alternating pairs with three warmups.
+Each query scans 100,000 rows. Grouped cases return ten of 16,384
+groups. The first four cases use 48 measured executions per run, the
+five-aggregate case uses 24 and the whole-table cases use 128.
+
+| COUNT and AVG query | Before ms | After ms | Speedup | Allocations before → after |
+|---|---:|---:|---:|---:|
+| Grouped decimal | 5.50 | 3.40 | 1.62× | 706 → 621 |
+| Grouped bigint | 3.39 | 3.14 | 1.08× | 692 → 621 |
+| Grouped decimal product | 6.05 | 4.27 | 1.42× | 739 → 654 |
+| Grouped materialized CTE | 4.84 | 4.67 | 1.03× | 2,114 → 2,042 |
+| Grouped decimal with SUM, MIN and MAX | 10.16 | 9.49 | 1.07× | 75,712 → 75,641 |
+| Whole-table decimal | 1.70 | 1.04 | 1.63× | 43 → 44 |
+| Whole-table inline decimal product | 2.00 | 1.99 | 1.01× | 143 → 144 |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/counts-traces.tsv)
+show the grouped decimal, grouped product and whole-table decimal
+cases dropping all 100,000 pending COUNT steps and keeping 94,737
+exact additions. The grouped decimal pair allocated 2.62 MB per
+query, down from 3.25 MB. The two whole-table cases each gained one
+allocation with unchanged allocated bytes. With all five aggregates,
+the pending pass still took 200,000 steps for MIN and MAX.
+
+Floating grouping already used the floating total's count. It took
+1.2% longer in the initial runs and 0.7% longer in six further pairs
+of 600 iterations, losing all six. Longer repeats measured 0.6% more
+time for a single integer AVG, 0.3% less for mixed integer reductions
+and 0.1% more for repeated decimal operations without AVG. The code
+section of the benchmark executable grew by 416 bytes. All 114
+comparisons matched checksums, row counts, iterations and fingerprints.
