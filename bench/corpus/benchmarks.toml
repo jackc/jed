@@ -13774,3 +13774,71 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, tag text)",
   "INSERT INTO readings SELECT g, CASE WHEN g%23=0 THEN NULL WHEN g%31=0 THEN '' ELSE repeat('abc',400) || '東京-' || (g%991)::text END FROM generate_series(1,3000) g"
 ]
+
+[[bench]]
+name = "control_ctespan_null"
+description = "Retain an all-NULL text column through independent reads"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,tag FROM readings) SELECT (SELECT count(*) FROM c WHERE tag IS NULL),(SELECT count(tag) FROM c)"
+warmup = 3
+iterations = 11
+seed = 6437
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, tag text)",
+  "INSERT INTO readings SELECT g, NULL::text FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_ctespan_mixed"
+description = "Retain short text with occasional large values"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,tag FROM readings) SELECT count(tag),min(tag),max(tag) FROM c"
+warmup = 3
+iterations = 11
+seed = 6438
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, tag text)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%23=0 THEN NULL WHEN g%31=0 THEN '' ELSE CASE WHEN g%1024=555 THEN repeat('東京',200) ELSE '東京-' || (g%991)::text END END FROM generate_series(1,50000) g"
+]
+
+[[bench]]
+name = "control_ctespan_dense"
+description = "Retain dense inline text across multiple large buffers"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,tag FROM readings) SELECT count(tag),sum(id) FROM c"
+warmup = 3
+iterations = 11
+seed = 6439
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, tag text)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%23=0 THEN NULL WHEN g%31=0 THEN '' ELSE repeat('abc',96) || '東京-' || (g%991)::text END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_ctespan_prefix"
+description = "Sort text with eight equal leading bytes and a nullable suffix"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,tag FROM readings) SELECT id FROM c ORDER BY tag DESC NULLS LAST,id OFFSET 9990"
+warmup = 3
+iterations = 11
+seed = 6440
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, tag text)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%23=0 THEN NULL ELSE 'shipment-' || ((g*7919)%10007)::text END FROM generate_series(1,10000) g"
+]

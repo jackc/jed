@@ -589,6 +589,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     own UTF-8 winners and share their spans with typed output.
     [Materialized text](spec/design/go-typed-execution.md#packing-text-in-owned-relations)
     packs short values into shared buffers owned by the relation.
+    [Retained text spans](spec/design/go-typed-execution.md#compact-text-spans-in-retained-blocks)
+    use block-local offsets for short text.
 
 ---
 

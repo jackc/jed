@@ -135,9 +135,9 @@ func (op *pendingReduction) step(input *batchColumn, row, slot int, cur []byte) 
 		op.pending[slot]++
 		return 0, 0
 	}
-	v := input.text[row]
+	v := input.textAt(row)
 	if pos := op.pending[slot]; pos != 0 {
-		cur = input.text[pos-1]
+		cur = input.textAt(int(pos) - 1)
 	}
 	if cur != nil {
 		width := min(utf8.RuneCount(cur), utf8.RuneCount(v))
@@ -321,7 +321,7 @@ func (t *pendingReductions) commit(accs []*acc, d *denseGroups, m *costMeter) {
 			id := t.ids[slot]
 			switch {
 			case op.text != nil:
-				op.text.at(id).store(input.text[pos-1])
+				op.text.at(id).store(input.textAt(int(pos) - 1))
 			case op.plan == planCount:
 				dst := op.committed.at(id)
 				*dst = IntValue(dst.num + int64(pos))

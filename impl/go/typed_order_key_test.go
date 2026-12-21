@@ -69,6 +69,37 @@ func TestLeafTypedOrderKeys(t *testing.T) {
 	}
 }
 
+// Shifting the first word can skip all eight bytes, including bytes
+// supplied by padding alone. A missing suffix still sorts before NULs.
+func TestLeafTypedCommonPrefix(t *testing.T) {
+	for _, keys := range [][]string{
+		{"", "\x00", "\x00\x00", "\x00\x00\x00\x00\x00\x00\x00\x00abcdefgh", "\x00\x00\x00\x00\x00\x00\x00\x00abcd"},
+		{"abcdefgh", "abcdefgh\x00", "abcdefgh12345678b", "abcdefgh12345678a", "abcdefgh東京"},
+		{"item-9", "item-9876", "item-987", "item-987\x00", "item-9870"},
+	} {
+		src := &typedRelation{types: []colType{{Scalar: scalarText}, {Scalar: scalarInt32}}}
+		var input []int
+		for i := range 2100 {
+			v := TextValue(keys[i%len(keys)])
+			if i%11 == 0 {
+				v = NullValue()
+			}
+			src.appendRow(storedRow{v, IntValue(int64(i % 7))})
+			input = append(input, i)
+		}
+		for flags := range 4 {
+			order := []orderSlot{{idx: 0, descending: flags&1 != 0, nullsFirst: flags&2 != 0}, {idx: 1, descending: true}}
+			compare := src.positionCompare(order)
+			got, want := slices.Clone(input), slices.Clone(input)
+			src.sortPositions(got, order, compare)
+			slices.SortFunc(want, compare)
+			if !slices.Equal(got, want) {
+				t.Fatalf("flags %d, keys %q: prefix sort differs from full comparison", flags, keys)
+			}
+		}
+	}
+}
+
 // Exercise both digit boundaries, including the sign bit of an item
 // after it moves into the upper half. The input ordinals have holes.
 func TestLeafTypedRadixPositions(t *testing.T) {

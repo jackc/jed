@@ -17,7 +17,7 @@ type relationBuffer struct {
 type typedRelation struct {
 	types  []colType
 	blocks []typedBlock
-	text   textBuffer
+	text   retainedText
 	n      int
 }
 
@@ -55,7 +55,7 @@ func (r *typedRelation) rowBytes() int64 {
 // A retained value must survive reuse of the producer's row or page.
 func (r *typedRelation) put(dst *batchColumn, at int, v Value) {
 	if dst.class == layoutVarbytes && !v.IsNull() {
-		dst.text[at] = r.text.clone([]byte(v.str()))
+		r.text.store(dst, at, []byte(v.str()))
 	} else {
 		dst.put(at, v)
 	}
@@ -94,7 +94,7 @@ func (r *typedRelation) measure(mask []bool, selected [][4]uint64) int64 {
 		total += int64(n) * r.rowBytes()
 		for j := range b.columns {
 			c := &b.columns[j]
-			if c.text == nil && c.class != layoutDecimal || j < len(mask) && !mask[j] {
+			if c.class != layoutVarbytes && c.class != layoutDecimal || j < len(mask) && !mask[j] {
 				continue
 			}
 			for i := range b.rows {
@@ -109,7 +109,8 @@ func (r *typedRelation) measure(mask []bool, selected [][4]uint64) int64 {
 
 func (r *typedRelation) writableBlock() *typedBlock {
 	if r.n%typedBatchRows == 0 {
-		b, _ := newTypedBlock(r.types)
+		b := typedBlock{columns: make([]batchColumn, len(r.types))}
+		initBlockColumns(b.columns, r.types, true)
 		r.blocks = append(r.blocks, b)
 	}
 	return &r.blocks[len(r.blocks)-1]
@@ -146,21 +147,21 @@ func (dst *batchColumn) copySlot(at int, src *batchColumn, i int) {
 
 // A nil buffer borrows the source span. An integer constant may occupy
 // a wider scratch slot than the SQL result.
-func (dst *batchColumn) transfer(at int, src *batchColumn, i int, own *textBuffer) {
+func (dst *batchColumn) transfer(at int, src *batchColumn, i int, own *retainedText) {
 	if src.missing(i) {
 		dst.nulls[at/8] |= 0x80 >> (at % 8)
-		if dst.class == layoutVarbytes {
+		if dst.text != nil {
 			dst.text[at] = nil
 		}
 		return
 	}
 	switch dst.class {
 	case layoutVarbytes:
-		payload := src.text[i]
 		if own != nil {
-			payload = own.clone(payload)
+			own.store(dst, at, src.textAt(i))
+		} else {
+			dst.borrowText(at, src, i)
 		}
-		dst.text[at] = payload
 	case layoutDecimal:
 		if dst.decimals != nil {
 			dst.decimals[at] = src.decimals[i]

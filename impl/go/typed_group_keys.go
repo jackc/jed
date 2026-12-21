@@ -123,7 +123,7 @@ func (p *groupFold) probeBatchKeys(k *typedGroupKeys, b *typedBatch) bool {
 		for j, w := range d.selected {
 			for mask := bits.Reverse64(w); mask != 0; mask &= mask - 1 {
 				i := j*64 + bits.TrailingZeros64(mask)
-				group := p.internText(key.text[i], d.n)
+				group := p.internText(key.textAt(i), d.n)
 				d.ids[i] = group.id - 1
 				p.hashCharge += int64(group.size) * costs.HashKey
 			}

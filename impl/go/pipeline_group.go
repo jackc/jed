@@ -322,7 +322,7 @@ func (t *tupleKey) encodeBatch(i int) int64 {
 		part := &t.parts[j]
 		c := part.column
 		if c.class == layoutVarbytes {
-			size += t.text(c.text[i])
+			size += t.text(c.textAt(i))
 		} else if c.missing(i) {
 			t.scratch = append(t.scratch, 0)
 		} else if c.class == layoutDecimal {

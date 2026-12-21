@@ -38,13 +38,12 @@ func (db *engine) typedJoinEligible(p *selectPlan, m *costMeter) bool {
 
 // Borrow payloads, but give each CTE reference the same NULL slots as
 // topKPruneUntouched. This applies to hash sizing, residuals and spill
-// replay alike. The all-NULL text spans can be shared across blocks.
+// replay alike. All-NULL text needs no payload or span table.
 func (r *typedRelation) maskedView(mask []bool) *typedRelation {
 	if !slices.Contains(mask, false) {
 		return r
 	}
 	view := &typedRelation{types: r.types, n: r.n, blocks: make([]typedBlock, len(r.blocks))}
-	var blank *[typedBatchRows][]byte
 	for k, b := range r.blocks {
 		cols := slices.Clone(b.columns)
 		for j, used := range mask {
@@ -55,12 +54,7 @@ func (r *typedRelation) maskedView(mask []bool) *typedRelation {
 			for i := range c.nulls {
 				c.nulls[i] = 0xff
 			}
-			if c.text != nil {
-				if blank == nil {
-					blank = new([typedBatchRows][]byte)
-				}
-				c.text = blank
-			}
+			c.text, c.spans = nil, nil
 		}
 		view.blocks[k] = typedBlock{rows: b.rows, columns: cols}
 	}
@@ -173,7 +167,7 @@ func (r *typedRelation) joinKey(dst []byte, pos int, indices []int, types []data
 		case layoutBool:
 			part = encodeBool(c.bit(i) != 0)
 		case layoutVarbytes:
-			part = encodeTerminated(c.text[i])
+			part = encodeTerminated(c.textAt(i))
 		case layoutFloat32:
 			part = encodeFloat32Key(math.Float32bits(c.f32[i]))
 		case layoutFloat64:

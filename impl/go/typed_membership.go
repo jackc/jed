@@ -135,12 +135,13 @@ func (l *membershipList) record(c *batchColumn, i int) {
 	var word uint64
 	switch c.class {
 	case layoutVarbytes:
-		if idx.text[string(c.text[i])] != 0 {
+		key := c.textAt(i)
+		if idx.text[string(key)] != 0 {
 			return
 		}
-		l.budget -= membershipEntry + int64(len(c.text[i]))
+		l.budget -= membershipEntry + int64(len(key))
 		if l.budget >= 0 {
-			idx.text[string(c.text[i])] = idx.rows
+			idx.text[string(key)] = idx.rows
 			return
 		}
 		l.index = nil
@@ -229,7 +230,7 @@ func (l *membershipList) probeMembership(e *rExpr, lhs Value, m *costMeter) (Val
 				case layoutBool:
 					order = cmp.Compare(uint64(lhs.num), c.bit(i))
 				case layoutVarbytes:
-					order = bytes.Compare(text, c.text[i])
+					order = bytes.Compare(text, c.textAt(i))
 				case layoutFloat32, layoutFloat64:
 					order = floatTotalCmp(lhs.asF64(), c.number(i))
 				default:

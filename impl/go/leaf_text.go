@@ -74,7 +74,7 @@ func (p *leafBytes) at(r *paxRegion, i int) byteTestResult {
 
 func (p *leafBytes) eval(b *predicateBatch, active *[4]uint64) leafTruth {
 	var r *paxRegion
-	var text *[typedBatchRows][]byte
+	var text *batchColumn
 	var codes []byte
 	if p.input != nil {
 		c := p.input.eval(b.native, active)
@@ -82,7 +82,7 @@ func (p *leafBytes) eval(b *predicateBatch, active *[4]uint64) leafTruth {
 			b.failed = true
 			return leafTruth{}
 		}
-		text = c.text
+		text = c
 	} else {
 		r = &b.regions[p.atom.col]
 		if r.codes != nil {
@@ -99,7 +99,7 @@ func (p *leafBytes) eval(b *predicateBatch, active *[4]uint64) leafTruth {
 			if codes != nil {
 				v = p.dict[codes[64*j+k]]
 			} else if text != nil {
-				payload := text[64*j+k]
+				payload := text.textAt(64*j + k)
 				v = p.compare(payload, payload == nil)
 			} else {
 				v = p.at(r, b.first+64*j+k)

@@ -161,7 +161,7 @@ func (r *typedReader) deduplicate(m *costMeter) error {
 					inserted = !nullSeen
 					nullSeen = true
 				case first.class == layoutVarbytes:
-					key := first.text[i]
+					key := first.textAt(i)
 					m.Charge(int64(len(key)) * costs.HashKey)
 					inserted = insertDistinctBytes(spans, key)
 				case first.class == layoutDecimal:

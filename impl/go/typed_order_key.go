@@ -32,14 +32,30 @@ func (src *typedRelation) sortPositions(positions []int, order []orderSlot, comp
 	// Drop low bits only when the range would overlap the position.
 	lo, hi := uint64(math.MaxUint64), uint64(0)
 	hasNull := false
+	longest := 0
 	for _, pos := range positions {
 		c, i := src.slot(pos, key.idx)
 		if c.missing(i) {
 			hasNull = true
 			continue
 		}
-		w := c.orderPrefix(i)
+		var w uint64
+		if class == layoutVarbytes {
+			v := c.textAt(i)
+			longest = max(longest, len(v))
+			w = textOrderWord(v)
+		} else {
+			w = c.orderPrefix(i)
+		}
 		lo, hi = min(lo, w), max(hi, w)
+	}
+	// Skip only bytes common to every zero-padded prefix. Bound
+	// the newly exposed bytes without a third pass over the spans.
+	skip := 0
+	if longest > 8 {
+		skip = min(longest-8, bits.LeadingZeros64(lo^hi)/8)
+		lo <<= 8 * skip
+		hi = ^(^hi << (8 * skip))
 	}
 	if lo >= hi {
 		slices.SortFunc(positions, compare)
@@ -70,7 +86,13 @@ func (src *typedRelation) sortPositions(positions []int, order []orderSlot, comp
 			positions[j] = null<<width | pos
 			continue
 		}
-		w := c.orderPrefix(i)
+		var w uint64
+		if class == layoutVarbytes {
+			v := c.textAt(i)
+			w = textOrderWord(v[min(len(v), skip):])
+		} else {
+			w = c.orderPrefix(i)
+		}
 		code := w - lo
 		if key.descending {
 			code = hi - w
@@ -114,18 +136,20 @@ func (src *typedRelation) sortPositions(positions []int, order []orderSlot, comp
 	}
 }
 
-// Non-NULL only. Zero padding preserves byte order up to ties, including
-// a short string followed by one or more zero bytes in a longer key.
+// Padding preserves byte order up to ties, including a short string
+// followed by one or more zero bytes in a longer key.
+func textOrderWord(key []byte) uint64 {
+	if len(key) >= 8 {
+		return binary.BigEndian.Uint64(key)
+	}
+	var prefix [8]byte
+	copy(prefix[:], key)
+	return binary.BigEndian.Uint64(prefix[:])
+}
+
+// Fixed-width, non-NULL keys only.
 func (c *batchColumn) orderPrefix(i int) uint64 {
 	switch c.class {
-	case layoutVarbytes:
-		key := c.text[i]
-		if len(key) >= 8 {
-			return binary.BigEndian.Uint64(key)
-		}
-		var prefix [8]byte
-		copy(prefix[:], key)
-		return binary.BigEndian.Uint64(prefix[:])
 	case layoutFloat32, layoutFloat64:
 		return float64OrderWord(math.Float64bits(c.number(i)))
 	case layoutBool:

@@ -1,5 +1,5 @@
 # UTF-8 projections into shared materialized relations.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.order_by, query.limit, query.offset, query.cte, query.subquery_scalar, query.where_eq, query.comparison_order, query.set_returning, types.i32, types.text, null.three_valued, expr.text_concat, expr.case, expr.arithmetic
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.order_by, query.limit, query.offset, query.cte, query.union, query.subquery_scalar, query.where_eq, query.is_null, query.comparison_order, query.set_returning, types.i32, types.text, null.three_valued, expr.text_concat, expr.case, expr.arithmetic
 
 statement ok
 CREATE TABLE labels (id i32 PRIMARY KEY, tag text)
@@ -36,3 +36,31 @@ NULL
 749
 []
 !
+
+# The first arm shares bytes for a and b. The second arm fills the
+# last three slots of the same block with independent text columns.
+query IIT nosort
+WITH c AS MATERIALIZED (SELECT id,tag AS a,tag AS b FROM labels WHERE id<=253 UNION ALL SELECT id,tag,tag||'!' FROM labels WHERE id>253) SELECT id,length(a),b FROM c WHERE id>=254 ORDER BY id LIMIT 5
+----
+254
+2
+東京!
+255
+4
+café!
+256
+NULL
+NULL
+257
+0
+!
+258
+2
+東京!
+
+# All-NULL columns need no backing storage, even with multiple readers.
+query II nosort
+WITH c AS MATERIALIZED (SELECT tag FROM labels WHERE tag IS NULL) SELECT (SELECT count(*) FROM c WHERE tag IS NULL),(SELECT count(tag) FROM c)
+----
+275
+0

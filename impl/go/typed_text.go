@@ -25,28 +25,6 @@ func (t *textBuffer) take(n int) []byte {
 	return span
 }
 
-// Retained columns share the unused suffix across rows and batches.
-// Start small for short results. Large values leave the suffix intact.
-func (t *textBuffer) clone(src []byte) []byte {
-	if src == nil {
-		return nil
-	}
-	n := len(src)
-	if n == 0 || n > maxBufferedText {
-		dst := make([]byte, n)
-		copy(dst, src)
-		return dst
-	}
-	if t.free == nil {
-		t.free = make([]byte, max(n, typedBatchRows))
-	} else {
-		t.reserve(n)
-	}
-	dst := t.take(n)
-	copy(dst, src)
-	return dst
-}
-
 func (t *textBuffer) store(s string) []byte {
 	if len(s) == 0 || len(s) > maxBufferedText {
 		return []byte(s)
@@ -199,7 +177,7 @@ func (op *typedTextOp) eval(b *typedBatch, active *[4]uint64, out, a, rhs *batch
 					}
 					seen[code] = uint16(i + 1)
 				}
-				v := a.text[i]
+				v := a.textAt(i)
 				if len(v) > left {
 					return nil
 				}
@@ -213,7 +191,7 @@ func (op *typedTextOp) eval(b *typedBatch, active *[4]uint64, out, a, rhs *batch
 					}
 				}
 			case reScalarFunc:
-				x, y := a.text[i], rhs.text[i]
+				x, y := a.textAt(i), rhs.textAt(i)
 				if len(x) > left-len(y) {
 					return nil
 				}

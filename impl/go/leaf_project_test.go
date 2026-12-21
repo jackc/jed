@@ -25,12 +25,12 @@ func TestLeafTypedBareOwnership(t *testing.T) {
 	g.appendPackedRange(pk.dirs, 1, len(r.codes))
 	clear(r.body)
 	for _, c := range dest.blocks[0].columns {
-		if string(c.text[0]) != "x" || !c.missing(1) || c.missing(2) || c.text[2] == nil || len(c.text[2]) != 0 || string(c.text[3]) != "x" {
-			t.Fatalf("lost owned spans %q, NULL mask %x", c.text[:4], c.nulls)
+		if string(c.textAt(0)) != "x" || !c.missing(1) || c.missing(2) || c.textAt(2) == nil || len(c.textAt(2)) != 0 || string(c.textAt(3)) != "x" {
+			t.Fatalf("lost owned spans %q, NULL mask %x", [][]byte{c.textAt(0), c.textAt(1), c.textAt(2), c.textAt(3)}, c.nulls)
 		}
 	}
 	cols := dest.blocks[0].columns
-	if &cols[0].text[0][0] != &cols[1].text[0][0] || &cols[0].text[3][0] != &cols[1].text[3][0] {
+	if &cols[0].textAt(0)[0] != &cols[1].textAt(0)[0] || &cols[0].textAt(3)[0] != &cols[1].textAt(3)[0] {
 		t.Fatal("aliases copied their payload twice")
 	}
 	if got := g.keyBytes(); got != 4*memoryValue+2 {

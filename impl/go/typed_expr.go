@@ -374,7 +374,7 @@ func (c *batchColumn) value(i int) Value {
 	case layoutBool:
 		return BoolValue(c.bit(i) != 0)
 	case layoutVarbytes:
-		return TextValue(string(c.text[i]))
+		return TextValue(string(c.textAt(i)))
 	case layoutFloat32:
 		return Float32Value(c.f32[i])
 	case layoutFloat64:
@@ -528,7 +528,7 @@ func (x *typedComparison) eval(b *predicateBatch, active *[4]uint64, negated boo
 			// inline that general two-position call in this hot loop.
 			var order int
 			if a.class == layoutVarbytes {
-				l, r := a.text[i], rhs.text[i]
+				l, r := a.textAt(i), rhs.textAt(i)
 				order = bytes.Compare(l, r)
 				width := min(utf8.RuneCount(l), utf8.RuneCount(r))
 				extra := costs.VarlenCompare * int64(max(0, width-1))
@@ -625,7 +625,7 @@ func (a *batchColumn) compare(i int, b *batchColumn, j int) int {
 		return cmp.Compare(a.bit(i), b.bit(j))
 	}
 	if a.class == layoutVarbytes {
-		return bytes.Compare(a.text[i], b.text[j])
+		return bytes.Compare(a.textAt(i), b.textAt(j))
 	}
 	if layoutClasses[a.class].integer {
 		return cmp.Compare(a.integer(i), b.integer(j))

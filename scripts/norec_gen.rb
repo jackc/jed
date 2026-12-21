@@ -7432,6 +7432,14 @@ def gen_leaf_relation(seed)
           "SELECT (SELECT count(*) FROM c WHERE a='東京'),(SELECT count(*) FROM c WHERE b<'東'),(SELECT count(b) FROM c)"
     q(out, "III", sql, expected)
   end
+  # Split a repeated projection inside a block. The second arm writes
+  # independent columns. A CASE over the original table is the reference.
+  cut = 240 + seed % 16
+  expected = [rows.count { |id, _, tag, _| id < cut && tag == "東京" },
+              rows.count { |id, _, tag, _| id >= cut && tag == "東京" }].map(&str)
+  fold = "SELECT count(*) FILTER (WHERE a='東京' AND b='東京'),count(*) FILTER (WHERE a='東京' AND b='東京!') FROM c"
+  q(out, "II", "WITH c AS MATERIALIZED (SELECT s AS a,s AS b FROM t WHERE id<#{cut} UNION ALL SELECT s,s||'!' FROM t WHERE id>=#{cut}) #{fold}", expected)
+  q(out, "II", "WITH c AS (SELECT s AS a,CASE WHEN id<#{cut} THEN s ELSE s||'!' END AS b FROM t) #{fold}", expected)
   products = rows.filter_map { |_, k, _, v| k.remainder(47) * v if k && v }
   positive = products.select(&:positive?)
   expected = [positive.length, positive.sum, *positive.minmax].map(&str)
@@ -7496,6 +7504,13 @@ def gen_leaf_relation(seed)
   tail = rows.sort_by { |id, k,| [k.nil? ? 0 : 1, -k.to_i, -id] }.drop(1060).map { |row| row.first.to_s }
   ["k", "k+0"].each do |key|
     q(out, "I", "#{with} SELECT id FROM c ORDER BY #{key} DESC NULLS FIRST,id DESC OFFSET 1060", tail)
+  end
+  # Adding a shared prefix to every non-NULL key preserves its order.
+  # Exercise prefixes that shift part or all of the first eight bytes.
+  prefix = "x" * (5 + seed % 6)
+  tail = rows.sort_by { |id, _, s, _| [s.nil? ? 0 : 1, s.to_s, -id] }.drop(1060).map { |row| row.first.to_s }
+  ["s", "'#{prefix}'||s"].each do |expr|
+    q(out, "I", "WITH c AS MATERIALIZED (SELECT id,#{expr} AS label FROM t) SELECT id FROM c ORDER BY label NULLS FIRST,id DESC OFFSET 1060", tail)
   end
   # Narrow nullable ranks need one or two stable byte passes. The identity
   # expression uses the row sorter over the same materialized input.

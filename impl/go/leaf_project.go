@@ -96,11 +96,7 @@ func (g *projectionLanes) appendPackedRange(l *paxLeaf, first, end int) {
 				continue
 			}
 			for i := range n {
-				pos := at + i
-				out.text[pos] = o.dest.text.clone(tupleText(r, first+i, l.dw))
-				if out.text[pos] == nil {
-					out.nulls[pos/8] |= 0x80 >> (pos % 8)
-				}
+				o.dest.text.store(out, at+i, tupleText(r, first+i, l.dw))
 			}
 		}
 		for _, alias := range o.aliases {
@@ -144,11 +140,10 @@ func (g *projectionLanes) appendPacked(l *paxLeaf, i int) {
 		out := &cols[o.output[c]]
 		r := &l.regions[c]
 		if out.class == layoutVarbytes {
-			out.text[at] = o.dest.text.clone(tupleText(r, i, l.dw))
-			if out.text[at] != nil {
-				continue
-			}
-		} else if !l.isNull(c, i) {
+			o.dest.text.store(out, at, tupleText(r, i, l.dw))
+			continue
+		}
+		if !l.isNull(c, i) {
 			if out.class == layoutDecimal {
 				out.putWords(at, r.decimalWords(i))
 				continue

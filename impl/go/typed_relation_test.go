@@ -488,13 +488,13 @@ func TestLeafTypedRetainedText(t *testing.T) {
 		scratch := []byte(fmt.Sprintf("東京-%d", i))
 		src.text[0] = scratch
 		cols[0].transfer(at, &src, 0, &r.text)
-		free := len(r.text.free)
+		used := len(r.text.chunk)
 		src.text[1] = []byte(long)
 		if i%2 == 0 {
 			src.put(1, NullValue()) // stale payload beneath a NULL bit
 		}
 		cols[1].transfer(at, &src, 1, &r.text)
-		if len(r.text.free) != free {
+		if len(r.text.chunk) != used {
 			t.Fatal("NULL or large value displaced the free suffix")
 		}
 		clear(scratch)
@@ -505,27 +505,71 @@ func TestLeafTypedRetainedText(t *testing.T) {
 	for i := range r.n - 1 {
 		a, at := r.slot(i, 0)
 		b, _ := r.slot(i, 1)
-		if got := a.text[at]; string(got) != fmt.Sprintf("東京-%d", i) || cap(got) != len(got) {
+		if got := a.textAt(at); string(got) != fmt.Sprintf("東京-%d", i) || cap(got) != len(got) {
 			t.Fatalf("row %d: short span %q, cap %d", i, got, cap(got))
 		}
 		if i%2 == 0 {
-			if !b.missing(at) || b.text[at] != nil {
+			if !b.missing(at) || b.textAt(at) != nil {
 				t.Fatalf("row %d retained stale text", i)
 			}
-		} else if got := b.text[at]; string(got) != long || cap(got) != len(got) {
+		} else if got := b.textAt(at); string(got) != long || cap(got) != len(got) {
 			t.Fatalf("row %d: long span length %d, cap %d", i, len(got), cap(got))
 		}
 	}
 	last, at := r.slot(r.n-1, 1)
-	if last.missing(at) || last.text[at] == nil || len(last.text[at]) != 0 {
+	if last.missing(at) || last.textAt(at) == nil || len(last.textAt(at)) != 0 {
 		t.Fatal("empty text became NULL")
 	}
 	if allocs := testing.AllocsPerRun(5, func() {
-		var buf textBuffer
-		for range typedBatchRows {
-			buf.clone([]byte("東京"))
+		var buf retainedText
+		c := batchColumn{class: layoutVarbytes}
+		for i := range typedBatchRows {
+			buf.store(&c, i, []byte("東京"))
 		}
-	}); allocs > 2 {
+	}); allocs > 3 {
 		t.Fatalf("packing one batch allocated %v times", allocs)
+	}
+}
+
+// Switching storage after a prefix must preserve NULLs, empty strings,
+// and the borrowed bytes even if the original column is released.
+func TestLeafTypedSpanDirectory(t *testing.T) {
+	var dst batchColumn
+	dst.class = layoutVarbytes
+	var buf retainedText
+	buf.store(&dst, 0, nil)
+	buf.store(&dst, 1, []byte{})
+	for i := range 17 {
+		var src batchColumn
+		src.class = layoutVarbytes
+		var owner retainedText
+		owner.store(&src, 0, []byte{byte(i)})
+		dst.copySlot(i+2, &src, 0)
+		if (dst.spans != nil) != (i < 16) || &dst.textAt(i + 2)[0] != &src.textAt(0)[0] {
+			t.Fatalf("borrowed buffer %d", i)
+		}
+	}
+	if dst.textAt(0) != nil || !dst.missing(0) || dst.textAt(1) == nil || dst.payloadBytes(1) != 0 {
+		t.Fatal("lost empty or NULL prefix")
+	}
+	for i := range 17 {
+		if got := dst.textAt(i + 2); len(got) != 1 || got[0] != byte(i) || cap(got) != 1 {
+			t.Fatalf("borrowed span %d: %v", i, got)
+		}
+	}
+
+	var wide batchColumn
+	wide.class = layoutVarbytes
+	for i := range typedBatchRows {
+		buf.store(&wide, i, []byte(strings.Repeat("a", maxBufferedText-1)+string(rune('0'+i%10))))
+	}
+	if wide.spans == nil {
+		t.Fatal("wide inline text exhausted the directory")
+	}
+	for i := range typedBatchRows {
+		got := wide.textAt(i)
+		if wide.payloadBytes(i) != maxBufferedText || len(got) != maxBufferedText || got[len(got)-1] != byte('0'+i%10) {
+			t.Fatalf("wide span %d", i)
+		}
 	}
 }

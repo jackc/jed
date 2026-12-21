@@ -32,6 +32,10 @@ func newTypedBlock(schema []colType) (typedBlock, bool) {
 }
 
 func initTypedColumns(cols []batchColumn, schema []colType) bool {
+	return initBlockColumns(cols, schema, false)
+}
+
+func initBlockColumns(cols []batchColumn, schema []colType, retained bool) bool {
 	for j := range schema {
 		if fixedDecimalColumn(&schema[j]) {
 			cols[j].initDecimal(&schema[j])
@@ -43,6 +47,11 @@ func initTypedColumns(cols []batchColumn, schema []colType) bool {
 			continue
 		}
 		layout, ok := schema[j].Scalar.layout()
+		if ok && retained && layout.class == layoutVarbytes {
+			// Choose the representation on the first present value.
+			cols[j].class = layoutVarbytes
+			continue
+		}
 		if !ok || !cols[j].init(layout.class) {
 			return false
 		}
@@ -64,11 +73,13 @@ type batchColumn struct {
 	decimals *[typedBatchRows]Decimal     // exact results with per-cell scales
 	truth    *[typedBatchRows / 64]uint64 // TRUE bits, independent of nulls
 	text     *[typedBatchRows][]byte      // owned or borrowed UTF-8, nil span means NULL
+	spans    *textSpans                   // compact alternative for retained UTF-8
 }
 
 // Forward projections can share span headers. An owned result, a scan
 // or a reordered reader needs its own headers.
 func (c *batchColumn) resetText(rows int) {
+	c.spans = nil
 	if c.text == nil {
 		c.text = new([typedBatchRows][]byte)
 	} else {

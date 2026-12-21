@@ -1478,6 +1478,12 @@ positions) is already in order. Otherwise, for an eligible leading key:
 2. Find the range of the non-NULL order words. Use sign-adjusted integers,
    Boolean bits, float total order (including zero and NaN normalization)
    or the first eight text bytes in big-endian order, padded with zeros.
+   If text extends past that word, its minimum and maximum establish
+   how many leading bytes every padded key shares. Slide the window
+   past those bytes only as far as needed to include more data. Shift
+   the bounds by the same amount and fill their new low bytes with
+   zeros and ones respectively. This uses the existing two passes.
+   Padding can still tie distinct keys, so compare ties in full.
 3. Pack the distance from the minimum for ASC or from the maximum for
    DESC. Discard low bits only if the range exceeds the remaining space.
    Sorting these integers puts equal prefixes in input order.
@@ -3532,3 +3538,80 @@ allocate their own arrays of slice headers.
 [Shared cases](../conformance/suites/query/typed_text_cte.test) cover
 independent readers, NULL and empty strings, a large multibyte value
 and ordered computed projections that cross a block boundary.
+
+## Compact text spans in retained blocks
+
+A retained text column can locate each value by its byte offset and
+length within a small set of immutable buffers. Keep the buffer
+references local to the column so a shared block can outlive its
+producer. A reader can use a span directly without expanding an array
+of headers on each scan. The selection bitmap stays private to the
+reader. Scratch columns, borrowed page views and grouped winners can
+still use ordinary slices.
+
+Choose storage independently for each column in each block. If a
+value or a set of borrowed buffers does not fit the compact form,
+switch that column to ordinary spans. Preserve the payloads already
+stored, including the distinction between NULL and empty text.
+Independent aliases can reference the same bytes while accepting
+different values from a subsequent UNION arm. This is a physical
+representation choice only. Continue to charge each visible payload
+and comparison under the existing rules.
+
+### Measurements for compact retained spans
+
+[Paired results](../../bench/go-row-materialization/results/2026-12-21/ctespan-groups.tsv)
+compare af95e0823 with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Medians cover six alternating pairs with three warmups.
+Each new case used 24 measured executions per run. All 162 comparisons
+matched checksums, row counts, iteration counts and fingerprints.
+
+| Query | Before ms | After ms | Allocated MB before → after |
+|---|---:|---:|---:|
+| Short text CTE | 3.39 | 3.18 | 4.12 → 2.17 |
+| Two computed text columns | 12.40 | 11.82 | 9.48 → 5.60 |
+| Aliases with two readers | 6.07 | 5.65 | 6.32 → 2.41 |
+| Filtered projection with an alias | 3.40 | 3.21 | 3.47 → 1.35 |
+| All NULL with two readers | 2.11 | 1.69 | 3.24 → 0.69 |
+| Grouped COUNT and text extrema | 8.41 | 8.26 | 8.34 → 6.40 |
+| Group by retained text | 5.99 | 5.69 | 7.75 → 5.80 |
+| Dense text around 298 bytes | 0.881 | 0.781 | 3.29 → 2.96 |
+| Short text with occasional large values | 35.05 | 34.54 | 63.07 → 62.38 |
+| Sort with five common bytes | 0.824 | 0.618 | 0.53 → 0.33 |
+| Sort with nine common bytes | 1.967 | 0.676 | 0.57 → 0.37 |
+
+A four-byte reference holds a 16-bit byte offset, a four-bit buffer
+index and a twelve-bit length plus one. A column can name 16 buffers.
+The first allocation still starts small. Subsequent allocations use
+4 KiB or, when the triggering span is 256 to 1,024 bytes, 32 KiB.
+In an initial trial with only 4 KiB buffers, the dense case ran 11%
+slower because columns exhausted their directories late in the block.
+The larger buffers reduced payload allocations from 714 to 86 and
+kept all 40 columns compact. They can leave a larger unused suffix.
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/ctespan-traces.tsv)
+count plain header arrays (including scratch), compact directories,
+conversions to plain headers, compact lookups, payload buffers and
+separately stored large values. Repeated projections replaced 782
+header arrays with 782 compact directories. All-NULL blocks needed
+neither. The mixed case expanded 45 columns for 45 large values.
+In a trial before shifting the [sort word](#compact-sort-keys), sorting
+the five-byte prefix took 6.8% longer. Shifting cut compact lookups
+from 82,786 to 18,950 in that case. The integer, bigint and floating
+sort controls took 1.3% to 3.6% less time.
+
+Text over 1 KiB and the direct grouped text control each took 0.4%
+longer. The extra pointer in a column header increased allocation for
+the numeric CTE join by 20,225 bytes (0.7%). The benchmark executable's
+code section grew by 5,024 bytes.
+
+In separate allocation profiles over 20 executions with warmup
+subtracted and a 2,048-byte sampling interval, header arrays accounted
+for 77.9% of bytes in the filtered projection before compaction.
+Compact directories accounted for 45.3% afterward. For mixed widths,
+UTF-8 rune counting in the text extrema comparisons accounted for
+96.0% of allocated bytes before and 97.1% after. It also accounted for
+90.6% of cumulative CPU samples over 60 executions after compaction.
+
+[Shared cases](../conformance/suites/query/typed_text_cte.test) cover
+aliases that diverge within a block and independent all-NULL readers.
