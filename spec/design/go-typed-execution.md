@@ -2824,8 +2824,8 @@ next input. Adding two partial sums could change rounding. Keep the
 special-value flags across batches so they take precedence over finite
 overflow under [the float rules](float.md).
 
-Exact sums and averages keep separate prefixes so each operation still
-pays its own decimal work and digit growth. Pending text and decimal
+Exact sums and averages can [share a prefix](#shared-exact-totals).
+Each operation still pays its own decimal work and digit growth. Pending text and decimal
 reductions own only the committed winner or count. Their provisional
 positions stay batch-local until both memory checks pass. Restore the
 compact state to ordinary accumulators on replay, including a spill.
@@ -3124,4 +3124,62 @@ longer in the repeats. The mixed decimal control took 0.8% longer.
 Integer ordering, floating grouping and the 64-group scan took 0.7%,
 0.5% and 1.7% less time respectively. The benchmark executable's code
 section grew by 3,424 bytes. All 108 comparisons matched checksums,
+row counts, iterations and fingerprints.
+
+## Shared exact totals
+
+For an identical bound input, decimal SUM and AVG consume the same
+sequence of signed coefficients at the same scale. This includes bigint
+SUM, which [widens to decimal](aggregates.md#3-the-sum--avg-widening-the-postgresql-model).
+Use the AVG state for both operations because it also has the non-NULL
+count. Preserve the count even if SUM appears first, including on
+promotion from an ordinary row prefix. Narrow integer SUM keeps its
+own checked integer accumulator.
+
+Distinguish sharing a total from sharing a result. SUM checks the final
+uncapped total against the decimal cap. AVG divides that total by the
+count before checking the cap. Finalize each distinct operation in
+aggregate order, with NULL for both when the count is zero. Restore
+independent row accumulators with the same coefficient and the correct
+count or presence flag at a batch boundary.
+
+Use the same bound-slot and meter checks as [repeated group aggregates](#repeated-group-aggregates)
+for dense groups and whole-table batches. Charge every logical fold's
+prefix work, including repeated calls in HAVING or ORDER BY. Calculate
+group admission, resident growth and spill using every logical prefix.
+A materialized result still has separate SUM and AVG columns.
+
+### Measurements for shared exact totals
+
+[Paired results](../../bench/go-row-materialization/results/2026-12-21/totals-groups.tsv)
+compare 911637ea3 with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Medians cover six alternating pairs, three warmups and
+18 measured queries per run. Each query scans 100,000 rows. The grouped
+cases use 16,384 keys and return ten rows.
+
+| SUM and AVG query | Before ms | After ms | Speedup | Allocations before → after |
+|---|---:|---:|---:|---:|
+| Grouped decimal | 5.40 | 3.84 | 1.41× | 752 → 681 |
+| Grouped bigint | 4.86 | 3.47 | 1.40× | 804 → 733 |
+| Grouped decimal product | 5.94 | 4.69 | 1.26× | 835 → 764 |
+| Grouped materialized CTE | 6.44 | 5.10 | 1.26× | 2,187 → 2,115 |
+| Computed SUM key after AVG in HAVING | 6.74 | 5.25 | 1.28× | 49,937 → 49,865 |
+| Grouped decimal with COUNT, MIN and MAX | 11.85 | 10.22 | 1.16× | 75,783 → 75,712 |
+| Whole-table decimal | 1.89 | 1.05 | 1.80× | 42 → 42 |
+| Whole-table filtered bigint with MAX | 1.47 | 0.78 | 1.89× | 54 → 54 |
+| Whole-table inline decimal product | 2.81 | 2.00 | 1.41× | 157 → 158 |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/totals-traces.tsv)
+show half as many exact additions in all nine cases. The grouped
+decimal pair went from 189,474 additions to 94,737 and kept 32,768
+finalizations. Allocated bytes per query fell from 3.86 MB to 3.16 MB.
+With COUNT, MIN and MAX present, those three operations still took
+300,000 steps in the pending reductions.
+
+The controls used 48 or 120 measured queries per run. Integer AVG
+and floating grouping took 1.5% and 0.8% longer. Six more pairs with
+960 and 480 iterations respectively measured 0.3% and 0.1% longer.
+A single grouped decimal AVG took 0.7% longer in the short runs and
+0.2% less time over 280 iterations. The benchmark executable's code
+section grew by 2,400 bytes. All 114 comparisons matched checksums,
 row counts, iterations and fingerprints.

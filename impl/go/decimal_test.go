@@ -289,6 +289,19 @@ func TestSumAccumulatorChecksOnlyFinalCap(t *testing.T) {
 	if _, err := over.checkCap(); err == nil || err.(*EngineError).Code() != "22003" {
 		t.Fatalf("over-cap final = %v, want 22003", err)
 	}
+
+	// The shared prefix is over the cap, but its average is in range.
+	x := &rExpr{kind: reColumn}
+	specs := []aggSpec{{plan: planSumDecimal, operand: x}, {plan: planAvg, operand: x}}
+	accs := newAccsForSpecs(specs, zoneRef{})
+	accs[1].sumDec, accs[1].count = unpackDecimalSum(&over), 2
+	sharedAggregates(specs, nil, newMeter(), false).restore(accs)
+	if _, err := accs[0].finalize(nil); err == nil || err.(*EngineError).Code() != "22003" {
+		t.Fatalf("shared SUM error %v, want 22003", err)
+	}
+	if mean, err := accs[1].finalize(nil); err != nil || mean.IsNull() || mean.decimal().Cmp(a) != 0 {
+		t.Fatalf("shared AVG failed to divide before checking the cap: %v", err)
+	}
 }
 
 // TestDecimalMulRoundsAtMaxScale pins PG numeric_mul's rounding: an exact product whose scale

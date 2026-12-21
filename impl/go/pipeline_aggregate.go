@@ -90,6 +90,10 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 		return nil
 	}
 	r := chain[len(chain)-1].reader
+	var reuse aggregateReuse
+	if accs != nil {
+		reuse = sharedAggregates(r.plan.aggSpecs, r.roots, m, false)
+	}
 	cur := c.scan.cur
 	for c.limit == nil || c.produced < *c.limit {
 		demand := p.demand(typedBatchRows)
@@ -212,7 +216,7 @@ func (p *inlinePipeline) runBatches(accs []*acc, groups *pipelineGroups, dest *t
 			case groups != nil:
 				err = groups.accumulate(r, kept)
 			default:
-				err = r.reduceBatch(accs, &active, kept, m)
+				err = r.reduceBatch(accs, &active, kept, m, reuse)
 			}
 			if err != nil {
 				return err

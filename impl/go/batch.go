@@ -690,7 +690,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			if ok && grouped {
 				groupedFold = &groupFold{decimalGrowth: fold.decimalGrowth, leafFilter: fold.leafFilter, key: keyIdx, types: fold.types, specs: fold.specs, operands: fold.operands, extrema: fold.extrema}
-				groupedFold.reuse = sharedAggregates(fold.specs, nil, meter)
+				groupedFold.reuse = sharedAggregates(fold.specs, nil, meter, true)
 				if native != nil {
 					groupedFold.nativeKeys = native
 					groupedFold.initBatchIndex(&native.keys, &native.batch, gset.keyCols)
@@ -777,7 +777,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					return last - first, nil
 				}
 			} else if ok && fold.selection.mode == leafMulti {
-				multi := fold.multi(accs)
+				var reuse aggregateReuse
+				if fold.decimalGrowth != 0 {
+					reuse = sharedAggregates(fold.specs, nil, meter, false)
+				}
+				multi := fold.bindMulti(accs, reuse)
 				leaf = func(n *pnode, first, last int) (int, error) {
 					if n.packed == nil || !multi.eligible(n.packed.dirs) {
 						return 0, nil
@@ -794,6 +798,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						if err != nil || rows == 0 {
 							return i - first, err
 						}
+						reuse.restore(accs)
 						foldLive += meter.Accrued - before - multi.filterCost
 						nsurv += kept
 						visited += rows
@@ -1349,7 +1354,7 @@ func (r aggregateReuse) finalizeRow(keys []Value, accs []*acc) (storedRow, error
 	srow = append(srow, keys...)
 	for j, a := range accs {
 		if r.duplicate(j) {
-			srow = append(srow, srow[len(keys)+int(r[j])-1])
+			srow = append(srow, srow[len(keys)+int(r[j].result)-1])
 			continue
 		}
 		v, ferr := a.finalize(nil) // no host aggregate takes the columnar lane

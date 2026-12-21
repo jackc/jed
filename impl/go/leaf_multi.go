@@ -13,7 +13,8 @@ type multiColumn struct {
 	ty                     *colType
 	accs                   []*acc
 	sum, extrema, floating bool
-	slots                  bool // read signed coefficients directly
+	slots                  bool  // read signed coefficients directly
+	extra                  uint8 // additional users of the exact total, if present
 }
 
 type multiFold struct {
@@ -28,10 +29,17 @@ type multiFold struct {
 // A single comparison can produce its own aggregates while making
 // the selection. All other columns consume that selection.
 func (f *leafPlan) multi(accs []*acc) *multiFold {
+	return f.bindMulti(accs, nil)
+}
+
+func (f *leafPlan) bindMulti(accs []*acc, reuse aggregateReuse) *multiFold {
 	p := &multiFold{leafFilter: f.leafFilter, operands: f.operands, extrema: f.extrema, accs: accs}
 	types := f.types
 	byColumn := make(map[int]int)
 	for i, a := range accs {
+		if reuse.skipFold(i) {
+			continue
+		}
 		if a.plan == planCountStar {
 			p.stars = append(p.stars, a)
 			continue
@@ -45,7 +53,7 @@ func (f *leafPlan) multi(accs []*acc) *multiFold {
 		if narrowAverage(a.plan, &types[c]) {
 			p.inputs = append(p.inputs, multiColumn{
 				index: c, native: f.operands.column(c), ty: &types[c],
-				accs: accs[i : i+1], slots: true,
+				accs: accs[i : i+1], slots: true, extra: uint8(reuse.extra(i)),
 			})
 			continue
 		}
@@ -60,6 +68,7 @@ func (f *leafPlan) multi(accs []*acc) *multiFold {
 		}
 		col := &p.inputs[j]
 		col.accs = append(col.accs, a)
+		col.extra += uint8(reuse.extra(i))
 		col.sum = col.sum || a.plan == planSumInt || a.plan == planSumDecimal || a.plan == planAvg || a.floatSum != nil
 		col.extrema = col.extrema || a.plan == planMin || a.plan == planMax
 	}
@@ -226,6 +235,7 @@ func (r *leafRun32) sharedStats(nulls []byte, first int, f rangeFold32, match *[
 // column starts with the original bits, including this column's NULLs.
 func (c *multiColumn) fold(r *paxRegion, first, end int, selected *[32]byte, m *costMeter) error {
 	if c.slots {
+		before := m.Accrued
 		var active [4]uint64
 		selectionWords(&active, selected, end-first, selected != nil)
 		for j, w := range active {
@@ -241,6 +251,7 @@ func (c *multiColumn) fold(r *paxRegion, first, end int, selected *[32]byte, m *
 				}
 			}
 		}
+		chargeSharedTotal(m, before, int64(c.extra))
 		return nil
 	}
 	if c.floating {

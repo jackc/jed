@@ -575,6 +575,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     retain per-group scale through ordering and projection.
     [Repeated group aggregates](spec/design/go-typed-execution.md#repeated-group-aggregates)
     share reductions while keeping the logical charges for each call.
+    [Exact SUM and AVG](spec/design/go-typed-execution.md#shared-exact-totals)
+    share a running total and finalize separately.
 
 ---
 

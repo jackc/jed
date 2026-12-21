@@ -7850,6 +7850,18 @@ def gen_leaf_expr_group(seed)
           "ORDER BY a, id%521 LIMIT 17 OFFSET 249"
     q(out, "IDD", sql, expected)
   end
+  # Share a widened total, including the hidden AVG used for ordering.
+  # An always-true FILTER forces independent folds of the same values.
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    sql = "SELECT id%521, avg(n::i64)#{filter} AS a, sum(n::i64)#{filter} FROM t GROUP BY id%521 " \
+          "ORDER BY a, id%521 LIMIT 17 OFFSET 249"
+    q(out, "IDD", sql, expected)
+  end
+  ns = rows.filter_map { |r| r[2] }
+  expected = [ns.sum.to_s, tlp_avg(ns.sum, ns.size)]
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    q(out, "DD", "SELECT sum(n::i64)#{filter}, avg(n::i64)#{filter} FROM t", expected)
+  end
   # SELECT, HAVING and ORDER BY each collect the same AVG. The filter
   # forces independent row folds, while the rank and mean are known above.
   expected = ranked.select { |_, mean, _, _| mean && mean > 0 }

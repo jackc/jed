@@ -62,6 +62,7 @@ func (c *batchColumn) order64(dst []uint64) {
 
 func (c *multiColumn) foldBatch(col *batchColumn, rows int, selected *[32]byte, m *costMeter) error {
 	if c.slots {
+		before := m.Accrued
 		var active [4]uint64
 		selectionWords(&active, selected, rows, selected != nil)
 		for _, a := range c.accs {
@@ -69,6 +70,7 @@ func (c *multiColumn) foldBatch(col *batchColumn, rows int, selected *[32]byte, 
 				return err
 			}
 		}
+		chargeSharedTotal(m, before, int64(c.extra))
 		return nil
 	}
 	var present [32]byte

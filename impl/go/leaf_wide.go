@@ -167,6 +167,7 @@ func (c *multiColumn) reduce64(values []uint64, present *[32]byte, count int, m 
 	}
 	addCountsAndSum(c.accs, count, count, 0)
 	if c.sum {
+		before := m.Accrued
 		for _, a := range c.accs {
 			if a.plan != planSumDecimal && a.plan != planAvg {
 				continue
@@ -180,6 +181,7 @@ func (c *multiColumn) reduce64(values []uint64, present *[32]byte, count int, m 
 				}
 			}
 		}
+		chargeSharedTotal(m, before, int64(c.extra))
 	}
 	if !c.extrema {
 		return nil

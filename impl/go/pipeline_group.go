@@ -199,12 +199,12 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 	}
 	r.cost += g.keyExprs.cost
 	f := &groupFold{specs: g.plan.aggSpecs, types: r.operands, extrema: r.extrema}
-	f.reuse = sharedAggregates(f.specs, r.roots, g.meter)
+	f.reuse = sharedAggregates(f.specs, r.roots, g.meter, true)
 	f.initBatchIndex(&g.keyExprs, &r.batch, g.plan.groupKeys)
 	d := f.initDense()
 	bySlot := make(map[int]int)
 	for i, x := range r.roots {
-		if f.reuse.duplicate(i) {
+		if f.reuse.skipFold(i) {
 			continue
 		}
 		if x == nil {

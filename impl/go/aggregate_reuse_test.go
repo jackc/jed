@@ -82,7 +82,7 @@ func TestLeafGroupReuseReplay(t *testing.T) {
 		{plan: planSumFloat64, operand: x},
 		{plan: planAvgFloat64, operand: x},
 	}
-	reuse := sharedAggregates(specs, nil, newMeter())
+	reuse := sharedAggregates(specs, nil, newMeter(), true)
 	if reuse.duplicate(1) || !reuse.duplicate(2) || reuse.extra(0) != 1 {
 		t.Fatalf("incorrect bindings %v", reuse)
 	}
@@ -92,5 +92,85 @@ func TestLeafGroupReuseReplay(t *testing.T) {
 	a[2].floatSum.addNumber(3)
 	if a[0].floatSum.total != 5 || a[2].floatSum.total != 8 || a[1].floatSum.total != 0 {
 		t.Fatal("restored aggregates share mutable state")
+	}
+}
+
+// A SUM before AVG must import the true count from the row prefix.
+// Check the shared vector, separate result slots and replay state.
+func TestLeafGroupReuseExactPrefix(t *testing.T) {
+	x := &rExpr{kind: reColumn, index: 1}
+	specs := []aggSpec{{plan: planSumDecimal, operand: x}, {plan: planSumDecimal, operand: x}, {plan: planAvg, operand: x}, {plan: planAvg, operand: x}}
+	m := newMeter()
+	p := groupFold{specs: specs, types: []colType{{Scalar: scalarInt32}, {Scalar: scalarInt64}}, reuse: sharedAggregates(specs, nil, m, true)}
+	a := newAccsForSpecs(specs, zoneRef{})
+	for _, v := range []int64{2, 7, -1} {
+		for _, op := range a {
+			if err := op.fold(IntValue(v), m); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	groups := []laneGroup{{key: IntValue(1), accs: a}}
+	p.startDense(groups, []paxRegion{{width: 4}, {width: 8}})
+	d := p.dense
+	op := d.liveResults[2].decimal
+	if len(d.columns) != 1 || len(d.columns[0].decimals) != 1 || op == nil || d.liveResults[0].decimal != op || op.extra != 3 || !p.reuse.duplicate(1) || p.reuse.duplicate(0) || !p.reuse.duplicate(3) {
+		t.Fatalf("expected one total and two results, got %v", p.reuse)
+	}
+	total := op.stats.at(0)
+	if total.count != 3 {
+		t.Fatalf("prefix count %d", total.count)
+	}
+	if err := total.sum.addSlot(signedWords(4), 0, m); err != nil {
+		t.Fatal(err)
+	}
+	total.count++
+	if err := p.mergeDense(0, &groups[0], a, m); err != nil {
+		t.Fatal(err)
+	}
+	for i, acc := range a {
+		if acc.sumDec.decimal().String() != "12" || (i < 2 && !acc.seen) || (i >= 2 && acc.count != 4) {
+			t.Fatalf("bad restored slot %d", i)
+		}
+	}
+	if err := a[0].fold(IntValue(1), m); err != nil {
+		t.Fatal(err)
+	}
+	if a[2].sumDec.decimal().String() != "12" {
+		t.Fatal("restored AVG changed with SUM")
+	}
+}
+
+func TestLeafReuseExactTotals(t *testing.T) {
+	s := laneSession(t, "total.jed", []string{
+		"CREATE TABLE totals(id i32 PRIMARY KEY,k i32,v i64,d numeric(32,4),n i32)",
+		"INSERT INTO totals SELECT g,g%271,CASE WHEN g%271=0 THEN NULL ELSE (g-450)::i64*1000000000000000 END,CASE WHEN g%271=17 OR g%23=0 THEN NULL ELSE (g-700)::numeric*1234567890123456789.4321 END,g-501 FROM generate_series(1,2121) g",
+	})
+	for _, src := range []string{"totals", "(SELECT k,v,d,n FROM totals) r", "c"} {
+		with := ""
+		if src == "c" {
+			with = "WITH c AS MATERIALIZED (SELECT k,v,d,n FROM totals) "
+		}
+		for _, projection := range []string{
+			"sum(d),sum(d),avg(d),avg(d),avg(v),sum(v),sum(n),avg(n)",
+			"sum(d*n),avg(d*n),sum(v),max(v),avg(v),min(d),sum(d),avg(d)",
+		} {
+			s.setWorkMemRaw(defaultWorkMem)
+			laneCheck(t, s, with+"SELECT "+projection+" FROM "+src)
+			q := with + "SELECT k," + projection + " FROM " + src + " GROUP BY k HAVING avg(v)>0 OR avg(v) IS NULL ORDER BY sum(d),k LIMIT 21"
+			for _, budget := range []int{defaultWorkMem, 96 * 1024, 1} {
+				s.setWorkMemRaw(budget)
+				laneCheck(t, s, q)
+			}
+		}
+	}
+	s.setWorkMemRaw(defaultWorkMem)
+	for _, q := range []string{
+		"SELECT sum(v),avg(v),min(v),max(v) FROM totals WHERE v>0",
+		"SELECT k,avg(d),sum(d),avg(d) FROM totals GROUP BY k ORDER BY sum(d),k LIMIT 7",
+	} {
+		laneCheck(t, s, q)
+		laneCheckUnderBudgets(t, s, q)
+		laneSweepMaxCost(t, s, q, 13001)
 	}
 }

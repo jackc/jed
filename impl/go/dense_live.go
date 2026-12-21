@@ -83,8 +83,7 @@ func (s *denseFloat) restore(a *acc, width int) {
 	}
 }
 
-// Decimal operations meter each prefix separately, including when
-// SUM and AVG happen to read the same input column.
+// One physical prefix can pay for multiple logical SUM and AVG calls.
 type denseDecimal struct {
 	spec  int
 	extra int64 // additional logical copies of this prefix
@@ -143,6 +142,13 @@ func (p *groupFold) bindLive(groups []laneGroup) {
 					v.count = 1
 				}
 			}
+		}
+	}
+	// The second finalizer reads the shared total in its original
+	// position. Identical calls borrow the finished result instead.
+	for j, slot := range p.reuse {
+		if slot.fold != 0 && slot.result == 0 {
+			d.liveResults[j].decimal = d.liveResults[slot.fold-1].decimal
 		}
 	}
 	if t := p.extrema; t != nil && p.reuse != nil {

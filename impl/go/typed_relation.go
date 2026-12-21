@@ -898,6 +898,7 @@ func (r *typedReader) fold(accs []*acc, m *costMeter) error {
 		r.env.exec.laneTools().typed.countDistinct++
 		return nil
 	}
+	reuse := sharedAggregates(r.plan.aggSpecs, r.roots, m, false)
 	for k := range r.source.blocks {
 		b := &r.source.blocks[k]
 		active := &r.selected[k]
@@ -923,7 +924,7 @@ func (r *typedReader) fold(accs []*acc, m *costMeter) error {
 			}
 			continue
 		}
-		if err := r.reduceBatch(accs, active, n, m); err != nil {
+		if err := r.reduceBatch(accs, active, n, m, reuse); err != nil {
 			return err
 		}
 	}
@@ -931,7 +932,7 @@ func (r *typedReader) fold(accs []*acc, m *costMeter) error {
 }
 
 // All operator expressions have succeeded before the first accumulator changes.
-func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *costMeter) error {
+func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *costMeter, reuse aggregateReuse) error {
 	for range n {
 		if err := m.PollStep(); err != nil {
 			return err
@@ -957,9 +958,14 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 			continue // already folded in scan order
 		}
 		if a.plan == planSumDecimal || a.plan == planAvg {
+			if reuse.skipFold(j) {
+				continue
+			}
+			before := m.Accrued
 			if err := a.addSlots(col, active, m); err != nil {
 				return err
 			}
+			chargeSharedTotal(m, before, reuse.extra(j))
 			continue
 		}
 		c := multiColumn{accs: accs[j : j+1], ty: &r.operands[j], sum: a.plan == planSumInt || a.floatSum != nil, extrema: a.plan == planMin || a.plan == planMax}
@@ -967,6 +973,7 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 			return err
 		}
 	}
+	reuse.restore(accs)
 	return nil
 }
 

@@ -1,13 +1,16 @@
 package jed
 
-// Each nonzero entry names an earlier aggregate slot (one based).
-// The planner and the logical row schema still contain every occurrence.
-type aggregateReuse []uint8
+// One-based sources, zero for an independent slot. Equal calls share a
+// result. SUM can borrow AVG's fold while still producing its own result.
+type aggregateReuse []struct {
+	result, fold uint8
+	extra        uint8 // additional logical users of this fold
+}
 
 // Only called after the plain reduction and operand checks. Packed scans
 // have already assigned a column index to each distinct bound expression.
 // Pipeline inputs use the producing slot, not the position in the SELECT.
-func sharedAggregates(specs []aggSpec, roots []*typedExpr, m *costMeter) aggregateReuse {
+func sharedAggregates(specs []aggSpec, roots []*typedExpr, m *costMeter, grouped bool) aggregateReuse {
 	if len(specs) < 2 || len(specs) > maxTypedSlots || !m.canBatchCosts() || m.cancel != nil || m.queryMemoryActive() {
 		return nil
 	}
@@ -22,41 +25,76 @@ func sharedAggregates(specs []aggSpec, roots []*typedExpr, m *costMeter) aggrega
 				inputs[i] = s.operand.index
 			}
 		}
+	}
+	for i := range specs {
+		s := &specs[i]
+		// Whole-table batches only share exact additions.
+		if !grouped && s.plan != planSumDecimal && s.plan != planAvg {
+			continue
+		}
+		var result, fold uint8
 		for j := 0; j < i; j++ {
 			if s.plan == specs[j].plan && inputs[i] == inputs[j] && s.collation == specs[j].collation {
-				if reuse == nil {
-					reuse = make(aggregateReuse, len(specs))
+				result = uint8(j + 1)
+				fold = result
+				if reuse.skipFold(j) {
+					fold = reuse[j].fold
 				}
-				reuse[i] = uint8(j + 1)
 				break
 			}
+		}
+		// Prefer AVG even when it comes later. SUM's presence bit cannot
+		// tell us how many non-NULL inputs preceded a packed batch.
+		if result == 0 && s.plan == planSumDecimal {
+			for j := range specs {
+				if specs[j].plan == planAvg && inputs[i] == inputs[j] && s.collation == specs[j].collation {
+					fold = uint8(j + 1)
+					break
+				}
+			}
+		}
+		if fold != 0 {
+			if reuse == nil {
+				reuse = make(aggregateReuse, len(specs))
+			}
+			reuse[i].result, reuse[i].fold = result, fold
+			reuse[fold-1].extra++
 		}
 	}
 	return reuse
 }
 
-func (r aggregateReuse) duplicate(i int) bool {
-	return r != nil && r[i] != 0
-}
+func (r aggregateReuse) duplicate(i int) bool { return r != nil && r[i].result != 0 }
+
+func (r aggregateReuse) skipFold(i int) bool { return r != nil && r[i].fold != 0 }
 
 func (r aggregateReuse) extra(i int) int64 {
-	var n int64
-	for _, source := range r {
-		if int(source) == i+1 {
-			n++
-		}
+	if r == nil {
+		return 0
 	}
-	return n
+	return int64(r[i].extra)
+}
+
+// The deltas cover only additions to a single exact total. Every
+// logical user would have visited the same prefixes in the same order.
+func chargeSharedTotal(m *costMeter, before, extra int64) {
+	if extra != 0 {
+		m.Charge(extra * (m.Accrued - before))
+	}
 }
 
 // Once row execution resumes, every logical slot folds independently.
 // In particular the mutable floating total cannot be aliased.
 func (r aggregateReuse) restore(accs []*acc) {
-	for j, source := range r {
-		if source == 0 {
+	for j, slot := range r {
+		if slot.fold == 0 {
 			continue
 		}
-		a, b := accs[j], accs[source-1]
+		a, b := accs[j], accs[slot.fold-1]
+		if a.plan == planSumDecimal && b.plan == planAvg {
+			a.sumDec, a.seen = b.sumDec, b.count != 0
+			continue
+		}
 		a.count, a.seen, a.sumInt, a.sumDec = b.count, b.seen, b.sumInt, b.sumDec
 		a.cur, a.hasCur = b.cur, b.hasCur
 		if b.floatSum != nil {
@@ -68,13 +106,13 @@ func (r aggregateReuse) restore(accs []*acc) {
 // Copy the completed headers only after the inline NULL bits are final.
 // Each logical reference still participates in size and key accounting.
 func (r aggregateReuse) publish(dst *typedRelation, keys int) {
-	for j, source := range r {
-		if source == 0 {
+	for j, slot := range r {
+		if slot.result == 0 {
 			continue
 		}
 		for _, b := range dst.blocks {
 			cols := b.columns[keys:]
-			cols[j] = cols[source-1]
+			cols[j] = cols[slot.result-1]
 		}
 	}
 }

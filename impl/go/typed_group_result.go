@@ -198,7 +198,7 @@ func (dst *typedRelation) initGroupBlocks(d *denseGroups, n, keys int, reuse agg
 			first = 1
 		}
 		for slot, source := range reuse {
-			if source != 0 {
+			if source.result != 0 {
 				end := keys + slot
 				initTypedColumns(b.columns[first:end], dst.types[first:end])
 				first = end + 1

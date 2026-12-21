@@ -173,3 +173,26 @@ SELECT id%193,avg(a) AS mean,avg(a),sum(c),sum(c) FROM widths GROUP BY id%193 HA
 -83.0000000000000000
 651000000000000000
 651000000000000000
+
+# A shared decimal total has two final scales. The middle group contains
+# only NULLs. Both operations also appear as hidden ordering keys.
+query IDD nosort
+SELECT k,sum(b::numeric(12,2)),avg(b::numeric(12,2)) FROM widths GROUP BY k ORDER BY avg(b::numeric(12,2)),sum(b::numeric(12,2)),k
+----
+2
+60100000000.00
+300500000.00000000
+0
+60300000000.00
+301500000.00000000
+1
+NULL
+NULL
+
+# Whole-table widening beyond bigint, with the average first.
+query DDD nosort
+SELECT avg(c),sum(c),avg(c) FROM widths
+----
+300500000000000000
+180300000000000000000
+300500000000000000
