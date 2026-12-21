@@ -13519,3 +13519,71 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint, w numeric(32,4))",
   "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001, CASE WHEN g%23=0 THEN NULL ELSE (g%10001-5000)::numeric*18446744073709551616.0001 END FROM generate_series(1,100000) g"
 ]
+
+[[bench]]
+name = "control_ordinal_small"
+description = "Reduce decimal bounds over 17 recurring keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(price)::text,max(price)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6422
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), tag text)",
+  "INSERT INTO readings SELECT g, g%17, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, CASE WHEN g%23=0 THEN NULL ELSE '東京-' || (g%991)::text END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_ordinal_repeat"
+description = "Revisit 32 consecutive high group ordinals within a batch"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(price)::text,max(price)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6423
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), tag text)",
+  "INSERT INTO readings SELECT g, CASE WHEN g<=16384 THEN g-1 ELSE 8192+g%32 END, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, CASE WHEN g%23=0 THEN NULL ELSE '東京-' || (g%991)::text END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_ordinal_stride"
+description = "Revisit 32 group ordinals sharing nine low bits within a batch"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(price)::text,max(price)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6424
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), tag text)",
+  "INSERT INTO readings SELECT g, CASE WHEN g<=16384 THEN g-1 ELSE (g%32)*512 END, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, CASE WHEN g%23=0 THEN NULL ELSE '東京-' || (g%991)::text END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_ordinal_text"
+description = "Group text counts and extrema after a materialized CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT k,tag FROM readings) SELECT k,count(tag),min(tag),max(tag) FROM c GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6425
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), tag text)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, CASE WHEN g%23=0 THEN NULL ELSE '東京-' || (g%991)::text END FROM generate_series(1,100000) g"
+]

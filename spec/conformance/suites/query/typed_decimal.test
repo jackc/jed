@@ -1,5 +1,5 @@
 # Signed fixed-width decimal columns across owned and borrowed batches.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.distinct, query.aggregate_distinct, query.group_by, query.order_by_expr, expr.comparison_value, null.three_valued, query.cte, query.derived_table, query.table_alias, query.subquery_scalar, query.order_by, query.order_by_keys, query.limit, query.offset, query.aggregates, query.comparison_order, query.is_null, query.set_returning, expr.arithmetic, expr.decimal_arithmetic, expr.case, types.i32, types.decimal, types.decimal_signed_scale, cast.explicit
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.distinct, query.aggregate_distinct, query.group_by, query.order_by_expr, expr.comparison_value, null.three_valued, query.cte, query.derived_table, query.table_alias, query.subquery_scalar, query.order_by, query.order_by_keys, query.limit, query.offset, query.aggregates, query.comparison_order, query.is_null, query.set_returning, expr.arithmetic, expr.decimal_arithmetic, expr.case, types.i32, types.text, types.decimal, types.decimal_signed_scale, cast.explicit
 
 statement ok
 CREATE TABLE amounts (id i32 PRIMARY KEY, x numeric(38,0), y numeric(24,-3), z numeric(4,6))
@@ -375,3 +375,27 @@ NULL
 0
 -18446744073709551616
 1000
+
+# Revisit groups 512 positions apart in the same batch. All their text
+# values were NULL on the first visit. Decimal and text share the index.
+statement ok
+CREATE TABLE ordinal_prices (id i32 PRIMARY KEY, k i32, price numeric(8,2), tag text)
+
+statement ok
+INSERT INTO ordinal_prices SELECT g,CASE WHEN g<=1024 THEN g-1 ELSE (g%2)*512 END,g,CASE WHEN g<=1024 THEN NULL WHEN g%4=0 THEN 'z' WHEN g%2=0 THEN 'b' ELSE '東京' END FROM generate_series(1,1280) g
+
+query IIDDTT nosort
+SELECT k,count(tag),min(price),max(price),min(tag),max(tag) FROM ordinal_prices GROUP BY k ORDER BY max(price) DESC,k LIMIT 2
+----
+0
+128
+1.00
+1280.00
+b
+z
+512
+128
+513.00
+1279.00
+東京
+東京

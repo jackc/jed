@@ -583,6 +583,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     compare each input against both bounds and retain native group winners.
     [Individual extrema](spec/design/go-typed-execution.md#individual-fixed-decimal-extrema)
     retain one native decimal winner per group and operand.
+    [Temporary group positions](spec/design/go-typed-execution.md#temporary-group-positions)
+    use bounded scratch for pending text and decimal reductions.
 
 ---
 

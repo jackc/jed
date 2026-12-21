@@ -7851,6 +7851,19 @@ def gen_leaf_expr_group(seed)
           "GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249"
     q(out, "IDD", sql, expected)
   end
+  # Revisit adjacent rows and distant groups. The window spans keys
+  # whose ordinals collide after wrapping back to the first group.
+  groups = rows.group_by { |r| (r.first / 2) % 521 }
+  expected = groups.sort.take(17).flat_map do |key, rs|
+    tags = rs.filter_map { |r| r[1] }
+    ns = rs.filter_map { |r| r[2] }
+    [key.to_s, tags.size.to_s, str.call(tags.max), ns.empty? ? "NULL" : "#{ns.min}.00"]
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    sql = "SELECT (id/2)%521, count(s)#{filter}, max(s)#{filter}, min(n*1.00)#{filter} FROM t " \
+          "GROUP BY (id/2)%521 ORDER BY (id/2)%521 LIMIT 17"
+    q(out, "IITD", sql, expected)
+  end
   # These small integers have the same division scale at input scales
   # zero and two. Compare packed and computed inputs with the ordinary
   # filtered fold and an independent quotient and remainder calculation.

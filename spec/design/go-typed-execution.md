@@ -3348,3 +3348,51 @@ used 32 additional bytes per query. The largest slowdown was 2.0%
 for the filtered whole-table pair. The benchmark executable's code
 section grew by 2,368 bytes. All 108 comparisons matched checksums,
 row counts, iteration counts and fingerprints.
+
+## Temporary group positions
+
+A batch of 256 rows touches at most 256 group ordinals. Map them to
+temporary positions for pending text and decimal reductions with 512
+two-byte entries on the stack. Zero marks an empty entry. Each other
+entry points to an ordinal in the existing first-seen list, using a
+one-based position. Check the full ordinal on every hit. An odd probe
+stride visits the entire power-of-two table, which is at most half full.
+
+Discard the index after each probe. Keep the first-seen list and
+pending candidates until admission. Repeated rows update the same
+candidate, and the first occurrence of each new group still charges
+its entry in scan order. Committed state, work memory checks, and
+replay after a rejected probe are unchanged.
+
+### Measurements for temporary group positions
+
+[Paired results](../../bench/go-row-materialization/results/2026-12-21/ordinal-groups.tsv)
+compare e1025a250 with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Medians cover six alternating pairs with three warmups.
+The queries below read 100,000 rows and return ten rows. Text and
+the five-aggregate query used 20 measured executions per run, the
+others 36. All except the small case build 16,384 groups.
+
+| Grouped query | Before ms | After ms | Speedup |
+|---|---:|---:|---:|
+| Decimal MAX | 3.67 | 2.61 | 1.40× |
+| Decimal MIN and MAX | 4.07 | 3.02 | 1.35× |
+| Decimal product MIN and MAX | 5.28 | 4.24 | 1.24× |
+| Decimal COUNT, SUM, AVG, MIN and MAX | 6.66 | 5.63 | 1.18× |
+| Text COUNT, MIN and MAX with floating SUM | 11.35 | 10.19 | 1.11× |
+| Text COUNT, MIN and MAX from a materialized CTE | 13.14 | 12.01 | 1.09× |
+| Decimal bounds, revisit 32 consecutive ordinals | 3.23 | 2.57 | 1.25× |
+| Decimal bounds, revisit 32 ordinals spaced 512 apart | 3.31 | 2.56 | 1.29× |
+| Decimal bounds, 17 groups | 1.14 | 1.15 | 1.00× |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/ordinal-traces.tsv)
+show the first six queries dropping all 98,208 temporary map lookups
+and 98,208 inserts. Each ordinal landed in its first bucket. The
+strided case took 80,817 extra probes. All queries retained the same
+number of temporary positions, aggregate steps and coefficient
+comparisons. The single decimal MAX saved 19,048 bytes and 15
+allocations per execution. Index scratch grew from 512 to 1,024
+stack bytes per grouped probe. The small case took 0.5% longer.
+The largest slowdown was 0.6% for the floating-point control. The
+benchmark executable's code section shrank by 256 bytes. All 102
+comparisons matched checksums, row counts, iterations and fingerprints.

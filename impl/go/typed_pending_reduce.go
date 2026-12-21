@@ -12,7 +12,6 @@ import (
 type pendingReductions struct {
 	source                     *typedExpressions
 	ops                        []pendingReduction
-	local                      map[int]int
 	ids                        [typedBatchRows]int
 	entries                    [typedBatchRows]int64 // sizes of new groups in creation order
 	n                          int
@@ -168,38 +167,32 @@ func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroup
 		return
 	}
 	t.n = 0
-	clear(t.local)
-	// The first batch worth of dense group IDs can index directly.
-	// Larger IDs use the same compact slots, looked up by map.
-	var small [typedBatchRows]uint16
+	// One index entry per distinct ordinal, at most half full.
+	// Store slot+1 so zero marks an empty entry.
+	var slots [2 * typedBatchRows]uint16
+	const mask = len(slots) - 1
 	for j, w := range active {
 		for live := bits.Reverse64(w); live != 0; live &= live - 1 {
 			row := j*64 + bits.TrailingZeros64(live)
 			id := d.ids[row]
-			var slot int
-			if id < len(small) {
-				slot = int(small[id])
-			} else {
-				slot = t.local[id]
+			// Consecutive ordinals land directly. On a collision, the
+			// high product bits spread strides even for identical low
+			// bits. An odd stride visits every entry before repeating.
+			at := id & mask
+			for slots[at] != 0 && t.ids[slots[at]-1] != id {
+				stride := int(uint64(id)*0x9e3779b97f4a7c15>>32) | 1
+				at = (at + stride) & mask
 			}
-			if slot == 0 {
+			slot := int(slots[at]) - 1
+			if slot < 0 {
 				slot = t.n
 				t.n++
 				t.ids[slot] = id
-				if id < len(small) {
-					small[id] = uint16(slot + 1)
-				} else {
-					if t.local == nil {
-						t.local = make(map[int]int)
-					}
-					t.local[id] = slot + 1
-				}
+				slots[at] = uint16(slot + 1)
 				if id >= d.n {
 					t.delta += t.entries[id-d.n]
 					t.peak = max(t.peak, t.delta)
 				}
-			} else {
-				slot--
 			}
 			for k := 0; k < len(t.ops); k++ {
 				op := &t.ops[k]
