@@ -1,5 +1,5 @@
 # Compare byte order while charging by the smaller code-point count.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.order_by, query.limit, query.offset, query.cte, query.where_eq, query.comparison_order, query.set_returning, types.i32, types.text, null.three_valued, expr.text_concat, expr.case, expr.arithmetic, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.group_by, query.order_by, query.order_by_expr, query.limit, query.offset, query.cte, query.where_eq, query.comparison_order, query.set_returning, types.i32, types.text, null.three_valued, expr.text_concat, expr.case, expr.arithmetic, resource.cost_metering
 
 statement ok
 CREATE TABLE words (id i32 PRIMARY KEY, a text, b text)
@@ -30,3 +30,31 @@ SELECT id FROM words WHERE a||'' < b ORDER BY id LIMIT 4 OFFSET 255
 513
 514
 516
+
+# Reducing the key leaves the computed filter and its charges intact.
+# cost: 22018
+query IIII nosort
+SELECT count(*),sum(id),min(id),max(id) FROM words WHERE a||''=a
+----
+896
+458752
+1
+1023
+
+# Include the NULL grouping key and a partial selection in every batch.
+# cost: 34948
+query IIII nosort
+SELECT count(id),sum(id),min(id),max(id) FROM words WHERE a||''=a GROUP BY b ORDER BY min(id)
+----
+640
+327040
+1
+1021
+128
+65792
+6
+1022
+128
+65920
+7
+1023

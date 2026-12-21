@@ -595,6 +595,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     meter comparisons directly on validated UTF-8 spans.
     [Text predicates](spec/design/go-typed-execution.md#character-counts-for-text-predicates)
     share the counter and use known operand widths to bound the scan.
+    [Integer primary-key operands](spec/design/go-typed-execution.md#integer-primary-keys-as-aggregate-operands)
+    let packed aggregates keep their typed filters when reducing a key.
 
 ---
 

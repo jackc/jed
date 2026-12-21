@@ -98,7 +98,7 @@ func (p *groupFold) eligible(l *paxLeaf) bool {
 	}
 	for i := range p.specs {
 		op := p.specs[i].operand
-		if op == nil || op.index >= len(regions) {
+		if op == nil || op.index >= len(regions) || p.operands.column(op.index) != nil {
 			continue
 		}
 		t := &p.types[op.index]

@@ -122,8 +122,16 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 				continue
 			}
 			if c != s.operand.index {
-				if !leafIntegerType(t) {
-					return leafPlan{}, false
+				if t.keyAt != 0 {
+					// A key member may have no value region. Read it through
+					// the operand loader, leaving the original ordinal intact.
+					if operands == nil {
+						operands = &operandBatch{types: types, leafExpressions: &leafExpressions{}}
+					}
+					if !operands.bindKey(s.operand.index) {
+						return leafPlan{}, false
+					}
+					f.mode = leafMulti
 				}
 				if c >= 0 || t.Scalar.isClass(layoutInt64) {
 					f.mode = leafMulti
@@ -140,9 +148,9 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 	// Text keys and expression inputs validate their own spans before the first batch.
 	isTextKey := func(c int) bool { return slices.Contains(plan.groupKeys, c) && leafTextKey(&types[c]) }
 	for _, c := range unitCols {
-		if !filter.coversBytes(c) && !isTextKey(c) && (pending == nil || !pending.source.reads(c)) &&
+		if !filter.coversBytes(c) && !isTextKey(c) && (pending == nil || pending.source.boundInput(c) == nil) &&
 			!slices.Contains(keyCols, c) &&
-			(operands == nil || !slices.Contains(operands.cols, c) && !operands.formulas.reads(c)) {
+			(operands == nil || !slices.Contains(operands.cols, c) && operands.formulas.boundInput(c) == nil) {
 			return leafPlan{}, false
 		}
 	}

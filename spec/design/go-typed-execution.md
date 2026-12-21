@@ -3760,3 +3760,69 @@ strings took 0.9% longer in the main comparison and 2.4% longer in
 at 160 executions per run. The dictionary and byte equality controls
 stayed within 0.5% in both comparisons. All three kept their allocation
 counts.
+
+## Integer primary keys as aggregate operands
+
+A packed leaf may store a fixed-width primary-key member only in its
+key bytes. A reduction that requires an ordinary column body can then
+prevent an otherwise eligible WHERE expression from running in batches.
+For an integer member accepted by the typed loader, bind its original
+ordinal as an input of the aggregate operand program. Share that slot
+across reductions and expressions. Read the member through the same
+loader as a projection, including keys split between a common prefix
+and a per-record suffix.
+
+Run selection first. An empty selection needs no operand load. Otherwise
+load one window and apply the selection when accumulating whole-table
+or grouped results. A direct reference adds no expression work. Keep
+the usual checks on layouts, expression scratch, cost, decimal growth
+and spill. Preserve the original plan for record replay.
+
+### Measurements for primary-key operands
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-21/keyagg-groups.tsv)
+compare f58c0cf56 with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each run used three warmups and 24 measured executions.
+All 102 comparisons matched checksums, row counts, iteration counts
+and fingerprints. The executable's code section grew by 1,472 bytes.
+
+The matched pair stores the same integers in the primary key and
+an ordinary column. Both queries apply `a||''=a` to 25,000 rows,
+then compute COUNT and SUM. Changing only the SUM operand reproduced
+the gap in the [earlier control](#measurements-for-text-predicates).
+
+| Query | Median before ms | Median after ms | Speedup | Allocations before → after |
+|---|---:|---:|---:|---:|
+| Original computed equality | 6.99 | 2.13 | 3.29× | 96,787 → 361 |
+| Matched pair, ordinary column | 2.02 | 2.03 | 1.00× | 355 → 355 |
+| Matched pair, primary key | 6.98 | 2.14 | 3.27× | 96,787 → 362 |
+| Computed prefix, 65 groups | 11.47 | 2.10 | 5.48× | 195,381 → 803 |
+| Unfiltered COUNT, SUM, MIN and MAX | 1.38 | 0.17 | 8.19× | 28 → 40 |
+| SUM and MAX with SUM(id+v) | 2.10 | 0.28 | 7.51× | 58 → 64 |
+| Short constant against long spans | 1.87 | 1.27 | 1.48× | 39 → 50 |
+| Wide multibyte constant | 2.01 | 1.49 | 1.35× | 39 → 50 |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/keyagg-traces.tsv)
+show 25,000 record filter calls and 23,914 payload decodes falling to
+zero for the original equality and the grouped prefix. The equality
+performed 23,914 typed comparisons. The two constant filters loaded
+14,358 key slots for 10,805 matches because empty windows skipped
+operand loading. Direct and computed uses of the key in the mixed case
+shared one load per input position in nonempty windows. The unfiltered
+case added 2,184 bytes of setup per query.
+
+The original equality fell from 5.07 MB to 1.28 MB allocated per query.
+Text buffer reservation accounted for 90.5% of remaining sampled bytes.
+Allocation profiles sampled every 2,048 bytes over 20 executions after
+subtracting the warmup snapshot. CPU profiles covered 200 and 500
+executions respectively. The record filter previously took 84.3% of
+cumulative CPU samples. UTF-8 validation now takes 43.7% and loading
+the fixed-width input takes 3.9%.
+
+The existing text grouping control took 1.9% longer both here and in
+[six longer pairs](../../bench/go-row-materialization/results/2026-12-21/keyagg-recheck.tsv)
+at 120 executions per run. The wide text extrema control took 3.8%
+longer here and 0.1% less time in the longer runs. Neither changed
+allocation counts. [Shared cases](../conformance/suites/query/typed_text_predicates.test)
+pin whole-table and grouped charges for computed equality on nullable
+text with an integer primary-key operand.

@@ -156,13 +156,34 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 	return b, specs, extended
 }
 
-// Bind once per reduction. Stored slots resolve on each new page and
-// computed slots keep the same backing buffer throughout the scan.
+// Direct key references share the same input as expressions such as
+// SUM(id+v). Bind all inputs before handing column pointers to reductions.
+func (b *operandBatch) bindKey(index int) bool {
+	class, ok := typedLayout(&b.types[index])
+	if !ok || !layoutClasses[class].integer {
+		return false
+	}
+	if b.formulas == nil {
+		b.formulas = &typedExpressions{}
+	}
+	return b.formulas.input(index, class) != nil
+}
+
+// Ordinary value regions resolve on each page. Key inputs and computed
+// results keep the same backing buffers throughout the scan.
 func (b *operandBatch) column(index int) *batchColumn {
-	if b == nil || index < len(b.types) {
+	if b == nil {
 		return nil
 	}
-	return &b.batch.columns[index-len(b.types)]
+	if index >= len(b.types) {
+		return &b.batch.columns[index-len(b.types)]
+	}
+	if b.types[index].keyAt != 0 {
+		if x := b.formulas.boundInput(index); x != nil {
+			return &b.formulas.batch.columns[x.slot]
+		}
+	}
+	return nil
 }
 
 func (b *operandBatch) bind(l *paxLeaf) bool {
@@ -177,7 +198,7 @@ func (b *operandBatch) bind(l *paxLeaf) bool {
 			return false
 		}
 	}
-	return (len(b.roots) == 0 || b.formulas.accepts(l)) && b.leafExpressions.bind(l)
+	return (b.formulas == nil || b.formulas.accepts(l)) && b.leafExpressions.bind(l)
 }
 
 func (b *operandBatch) prepare(l *paxLeaf, first, end int, selected [4]uint64, kept int, m *costMeter) (int64, bool) {
@@ -203,7 +224,7 @@ func (b *operandBatch) prepare(l *paxLeaf, first, end int, selected [4]uint64, k
 			return 0, false
 		}
 	}
-	if len(b.roots) > 0 {
+	if b.formulas != nil {
 		b.formulas.load(l, first, batch.rows)
 		for _, root := range b.roots {
 			b.formulas.batch.extra = 0

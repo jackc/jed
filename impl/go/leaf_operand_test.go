@@ -62,6 +62,74 @@ func TestLeafMultiOperandPreflight(t *testing.T) {
 	}
 }
 
+// The second key member straddles the shared prefix. Its direct and
+// computed users must see the same unaligned window and selection.
+func TestLeafMultiOperandKey(t *testing.T) {
+	s := laneSession(t, "", []string{"CREATE TABLE r (k i16, id i32, a text, PRIMARY KEY(k,id))"})
+	db := s.engine
+	stmt, err := db.parse("SELECT sum(id),sum(id+1),count(id) FROM r WHERE a||''=a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := db.planSelect(stmt.Select, nil, nil, &paramTypes{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	types := markKeyColumns([]colType{{Scalar: scalarInt16}, {Scalar: scalarInt32}, {Scalar: scalarText}}, []int{0, 1})
+	f, ok := compileRangeFold(plan, types, []int{2}, &evalEnv{exec: db})
+	if !ok || f.native == nil || f.operands == nil || f.operands.formulas == nil ||
+		len(f.operands.formulas.inputs) != 1 || f.operands.column(1) == nil || plan.aggSpecs[0].operand.index != 1 {
+		t.Fatal("expected a typed predicate and a shared key input")
+	}
+	l := &paxLeaf{n: 269, keyLen: 6, keyPrefix: []byte{0x80, 1, 0x80, 0}, dw: 4, regions: make([]paxRegion, 3)}
+	l.regions[0] = paxRegion{width: 2, elided: true}
+	l.regions[1] = paxRegion{width: 4, elided: true, keyAt: 2}
+	r := &l.regions[2]
+	r.body = append([]byte{tagInlineBare}, "東京"...)
+	r.ends = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 0), uint32(len(r.body)))
+	const first = 13
+	var sum, kept int64
+	for i := range l.n {
+		l.keyBlob = binary.BigEndian.AppendUint16(l.keyBlob, uint16(i))
+		r.codes = append(r.codes, byte(i%2))
+		if i >= first && i%2 != 0 {
+			sum += int64(i)
+			kept++
+		}
+	}
+	accs := newAccsForSpecs(plan.aggSpecs, zoneRef{})
+	p := f.multi(accs)
+	if !p.eligible(l) {
+		t.Fatal("declined packed key")
+	}
+	n, got, err := p.fold(l, first, l.n, newMeter())
+	if err != nil || n != l.n-first || int64(got) != kept || accs[0].sumInt != sum ||
+		accs[1].sumInt != sum+kept || accs[2].count != kept {
+		t.Fatalf("rows=%d kept=%d sums=%d,%d count=%d err=%v", n, got, accs[0].sumInt, accs[1].sumInt, accs[2].count, err)
+	}
+	l.regions[1].width = 2
+	if p.eligible(l) {
+		t.Fatal("accepted mismatched key width")
+	}
+}
+
+func TestLeafMultiOperandKeyReplay(t *testing.T) {
+	t.Parallel()
+	s := laneSession(t, "key-inputs.jed", []string{
+		"CREATE TABLE r (a i16, b i64, k i32, s text, PRIMARY KEY(a,b))",
+		"INSERT INTO r SELECT (g%7-3)::i16,(g-701)::i64*10000000000,g%41,CASE WHEN g%5=0 THEN NULL ELSE '東京' END FROM generate_series(1,1409) g",
+	})
+	for _, sql := range []string{
+		"SELECT count(a),sum(a),min(a),max(a),sum(b),min(b),max(b),avg(b) FROM r WHERE s||''=s",
+		"SELECT k,sum(a),count(b),sum(b),min(b),max(b) FROM r WHERE s||''=s GROUP BY k ORDER BY k",
+		"SELECT count(a),sum(b),min(a),max(b) FROM r WHERE s||''='missing'",
+	} {
+		laneCheck(t, s, sql)
+		laneCheckUnderBudgets(t, s, sql)
+		laneSweepLifetime(t, s, sql, 18097)
+	}
+}
+
 func TestLeafMultiOperandBudgets(t *testing.T) {
 	t.Parallel()
 	s := laneSession(t, "operands.jed", []string{
@@ -69,6 +137,9 @@ func TestLeafMultiOperandBudgets(t *testing.T) {
 		"INSERT INTO r SELECT g, CASE WHEN g%23=0 THEN NULL ELSE g%201-100 END, CASE WHEN g%11=0 THEN NULL ELSE g%15-7 END,(g%7)::i16,(g%41-20)::i64*10000000000,(g%9-4)::f32,(g%11-5)::f64,CASE WHEN g%3=0 THEN 'West' ELSE 'East' END FROM generate_series(1,1800) AS g",
 	})
 	for _, q := range []string{
+		"SELECT count(*),sum(id),min(id),max(id) FROM r WHERE s||''=s",
+		"SELECT k,sum(id),sum(id+q),avg(id) FROM r WHERE lower(s) LIKE 'w%' GROUP BY k ORDER BY k",
+		"SELECT p,count(id),sum(id),min(id),max(id) FROM r WHERE s||''='East' GROUP BY p ORDER BY p",
 		"SELECT count(*), count(p*q), sum(p*q), min(p*q), max(p*q), sum(p+q), min(p-q), sum(p) FROM r WHERE p>0 OR q<0",
 		"SELECT sum(p*q),sum(q),min(k+k),max(k+k),sum(k+k) FROM r WHERE q>0",
 		"SELECT count(p/q),sum(p/q),min(p/q),max(p/q),sum(coalesce(p,0)+q) FROM r WHERE q<>0",
@@ -87,6 +158,7 @@ func TestLeafMultiOperandBudgets(t *testing.T) {
 		laneSweepMaxCost(t, s, q, 15739)
 	}
 	for _, q := range []string{
+		"SELECT sum(id),sum(id/q) FROM r WHERE s||''=s",
 		"SELECT sum(1/q),sum(p*q) FROM r WHERE 10/(id-1700)>-1",
 		"SELECT sum(2147483647+p),min(q) FROM r GROUP BY k",
 		"SELECT sum(p*q),sum(p/q) FROM r GROUP BY 10/(p-90)",

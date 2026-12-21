@@ -7173,7 +7173,7 @@ def gen_leaf_text(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.cte query.aggregates query.group_by query.order_by query.where_eq query.comparison_order
-           query.logical_connectives query.is_null expr.text_concat expr.like types.i32 types.text]
+           query.logical_connectives query.is_null expr.text_concat expr.like expr.case types.i32 types.text]
   out = header(seed, req, "text selections for integer aggregates")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s text, k i32, v i32)")
   str = ->(v) { v.nil? ? "NULL" : v.to_s }
@@ -7220,6 +7220,14 @@ def gen_leaf_text(seed)
   q(out, "I", "SELECT count(*) FROM t WHERE s<'東京駅'", expected)
   q(out, "I", "SELECT count(*) FROM t WHERE '#{prefix}'||s<'#{prefix}東京駅'", expected)
   q(out, "I", "WITH c AS MATERIALIZED (SELECT '#{prefix}'||s AS a,'#{prefix}東京駅' AS b FROM t) SELECT count(*) FROM c WHERE a<b", expected)
+  # Reducing an elided key under a computed filter must agree with
+  # projecting NULL for rejected rows before the reduction.
+  ids = by_key.values.flatten(1).map(&:first)
+  key_expected = [ids.length, ids.empty? ? nil : ids.sum, *ids.minmax].map(&str)
+  condition = "(s||'') LIKE '東%' OR v IS NULL"
+  q(out, "IIII", "SELECT count(id),sum(id),min(id),max(id) FROM t WHERE #{condition}", key_expected)
+  arg = "CASE WHEN #{condition} THEN id END"
+  q(out, "IIII", "SELECT count(#{arg}),sum(#{arg}),min(#{arg}),max(#{arg}) FROM t", key_expected)
   out.join("\n") + "\n"
 end
 

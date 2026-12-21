@@ -54,10 +54,8 @@ func (p *leafFilter) bindFilter(l *paxLeaf) bool {
 func (p *leafFilter) coversBytes(c int) bool {
 	if p.native != nil {
 		// acceptsTyped validates all spans, even on a skipped branch.
-		for _, in := range p.native.inputs {
-			if in.column == c && p.native.batch.columns[in.expr.slot].class == layoutVarbytes {
-				return true
-			}
+		if x := p.native.boundInput(c); x != nil && p.native.batch.columns[x.slot].class == layoutVarbytes {
+			return true
 		}
 	}
 	return p.logic != nil && p.logic.coversBytes(c)

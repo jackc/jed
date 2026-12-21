@@ -49,11 +49,20 @@ func (p *typedExpressions) add(class layoutClass) *typedExpr {
 	return &typedExpr{slot: n}
 }
 
-func (p *typedExpressions) input(column int, class layoutClass) *typedExpr {
-	for _, in := range p.inputs {
-		if in.column == column {
-			return in.expr
+func (p *typedExpressions) boundInput(column int) *typedExpr {
+	if p != nil {
+		for _, in := range p.inputs {
+			if in.column == column {
+				return in.expr
+			}
 		}
+	}
+	return nil
+}
+
+func (p *typedExpressions) input(column int, class layoutClass) *typedExpr {
+	if x := p.boundInput(column); x != nil {
+		return x
 	}
 	x := p.add(class)
 	if x != nil {
@@ -226,17 +235,6 @@ func (l *paxLeaf) acceptsTyped(column int, class layoutClass) bool {
 		return r.elided || r.canFoldInteger()
 	}
 	return r.body != nil && !r.isFOR && !r.elided
-}
-
-func (t *typedExpressions) reads(column int) bool {
-	if t != nil {
-		for _, in := range t.inputs {
-			if in.column == column {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (p *typedExpressions) accepts(l *paxLeaf) bool {

@@ -14046,3 +14046,88 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, a text)",
   "INSERT INTO readings SELECT g,CASE WHEN g%23=0 THEN NULL ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
 ]
+
+[[bench]]
+name = "control_keyagg_stored"
+description = "Computed text predicate reducing a stored integer"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(v) FROM readings WHERE a||''=a"
+warmup = 3
+iterations = 11
+seed = 6453
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, v integer, k integer, a text)",
+  "INSERT INTO readings SELECT g,g,g%65,CASE WHEN g%23=0 THEN NULL ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
+]
+
+[[bench]]
+name = "control_keyagg_key"
+description = "Computed text predicate reducing the matching primary key"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*),sum(id) FROM readings WHERE a||''=a"
+warmup = 3
+iterations = 11
+seed = 6454
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, v integer, k integer, a text)",
+  "INSERT INTO readings SELECT g,g,g%65,CASE WHEN g%23=0 THEN NULL ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
+]
+
+[[bench]]
+name = "control_keyagg_group"
+description = "Computed text prefix with grouped primary-key aggregates"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,count(*),sum(id),min(id),max(id) FROM readings WHERE ('東'||a) LIKE '東%' GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 6455
+expect_rows_per_iter = 65
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, v integer, k integer, a text)",
+  "INSERT INTO readings SELECT g,g,g%65,CASE WHEN g%23=0 THEN NULL ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
+]
+
+[[bench]]
+name = "control_keyagg_plain"
+description = "Reduce an integer primary key without a filter"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(id),sum(id),min(id),max(id) FROM readings"
+warmup = 3
+iterations = 11
+seed = 6456
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, v integer, k integer, a text)",
+  "INSERT INTO readings SELECT g,g,g%65,CASE WHEN g%23=0 THEN NULL ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
+]
+
+[[bench]]
+name = "control_keyagg_mixed"
+description = "Share a primary-key input with a computed operand"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(id),max(id),sum(id+v) FROM readings WHERE v>99"
+warmup = 3
+iterations = 11
+seed = 6457
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, v integer, k integer, a text)",
+  "INSERT INTO readings SELECT g,g,g%65,CASE WHEN g%23=0 THEN NULL ELSE (g%991)::text || repeat('東京',16) END FROM generate_series(1,25000) g"
+]
