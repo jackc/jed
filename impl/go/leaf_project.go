@@ -1,7 +1,6 @@
 package jed
 
 import (
-	"bytes"
 	"encoding/binary"
 	"math"
 	"math/bits"
@@ -98,7 +97,7 @@ func (g *projectionLanes) appendPackedRange(l *paxLeaf, first, end int) {
 			}
 			for i := range n {
 				pos := at + i
-				out.text[pos] = bytes.Clone(tupleText(r, first+i, l.dw))
+				out.text[pos] = o.dest.text.clone(tupleText(r, first+i, l.dw))
 				if out.text[pos] == nil {
 					out.nulls[pos/8] |= 0x80 >> (pos % 8)
 				}
@@ -145,7 +144,7 @@ func (g *projectionLanes) appendPacked(l *paxLeaf, i int) {
 		out := &cols[o.output[c]]
 		r := &l.regions[c]
 		if out.class == layoutVarbytes {
-			out.text[at] = bytes.Clone(tupleText(r, i, l.dw))
+			out.text[at] = o.dest.text.clone(tupleText(r, i, l.dw))
 			if out.text[at] != nil {
 				continue
 			}
@@ -196,7 +195,7 @@ func (g *projectionLanes) appendRow(n *pnode, i int, scratch *scratchRow) error 
 			return err
 		}
 		if g.owned != nil {
-			cols[g.owned.output[c]].put(at, v)
+			g.owned.dest.put(&cols[g.owned.output[c]], at, v)
 		} else {
 			g.cols[c] = append(g.cols[c], v)
 		}

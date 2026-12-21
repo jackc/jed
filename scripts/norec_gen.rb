@@ -7422,7 +7422,16 @@ def gen_leaf_relation(seed)
              query.subquery_quantified query.subquery_array func.array_quantified types.array expr.comparison_value
              query.aggregates query.aggregate_filter func.abs expr.case null.three_valued cast.explicit types.i64
              query.group_by query.order_by query.order_by_keys query.order_by_expr query.distinct query.aggregate_distinct query.limit query.offset types.boolean_storable]
-  out, rows, str = seed_leaf_projections(seed, "numeric and Boolean results across operator boundaries", extra)
+  out, rows, str = seed_leaf_projections(seed, "typed results across operator boundaries", extra + %w[expr.text_concat])
+  # Two readers, different selection bitmaps and repeated text output.
+  # Compare stored spans with results copied from expression scratch.
+  tags = rows.filter_map { |id, _, tag, _| tag if id >= 37 }
+  expected = [tags.count("東京"), tags.count { |tag| tag < "東" }, tags.size].map(&str)
+  ["s", "s||''"].each do |expr|
+    sql = "WITH c AS MATERIALIZED (SELECT #{expr} AS a,#{expr} AS b FROM t WHERE id>=37) " \
+          "SELECT (SELECT count(*) FROM c WHERE a='東京'),(SELECT count(*) FROM c WHERE b<'東'),(SELECT count(b) FROM c)"
+    q(out, "III", sql, expected)
+  end
   products = rows.filter_map { |_, k, _, v| k.remainder(47) * v if k && v }
   positive = products.select(&:positive?)
   expected = [positive.length, positive.sum, *positive.minmax].map(&str)

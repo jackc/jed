@@ -142,7 +142,7 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 					}
 				}
 				for _, in := range inputs.inputs {
-					cols[in.column].retain(at, &inputs.batch.columns[in.expr.slot], i)
+					cols[in.column].transfer(at, &inputs.batch.columns[in.expr.slot], i, &out.native.source.text)
 				}
 			}
 		}

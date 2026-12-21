@@ -3469,3 +3469,66 @@ and fingerprints.
 [Shared cases](../conformance/suites/query/typed_text_extrema.test)
 exercise NULL, empty strings, the inline boundary and computed operands
 with both stored and computed keys.
+
+## Packing text in owned relations
+
+A materialized relation owns the text copied from packed leaves,
+expression scratch and ordinary rows. Share an append-only byte buffer
+across short values and columns. Publish each span with capacity equal
+to its length. A later append may use only the unused suffix. NULL
+has no span, while empty text has a non-nil span of length zero.
+Keep large values in dedicated allocations so they never displace a
+partly used buffer or pin unrelated text.
+
+Apply the same ownership rule to the [projection gather](#bare-projections-into-owned-blocks),
+[inline pipelines](#writing-inline-pipelines-into-materialized-relations)
+and other typed producers that outlive their input. Aliases can still
+share the owned span. Transfers from immutable owned blocks and views
+within a batch keep their existing borrowing rules. Each reader retains
+its own selection. Measure logical payload bytes separately for every
+admitted output slot. A failed scan discards its provisional buffer
+together with its blocks.
+
+### Measurements for packing text in owned relations
+
+[Paired results](../../bench/go-row-materialization/results/2026-12-21/ctetext-groups.tsv)
+compare 067b89bff with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Medians cover six alternating pairs with three warmups.
+The six new cases ran 24 iterations each except the eight-row case,
+which ran 3,000. All 96 comparisons matched checksums, row counts,
+iteration counts and fingerprints.
+
+| Materialized query | Rows read | Before ms | After ms | Allocations before → after |
+|---|---:|---:|---:|---:|
+| Short text | 100,000 | 3.97 | 3.45 | 94,014 → 1,671 |
+| Two computed text columns | 100,000 | 13.92 | 12.37 | 193,619 → 2,832 |
+| Aliases with two filtered readers | 100,000 | 6.68 | 6.15 | 94,205 → 1,862 |
+| Tiny result | 8 | 0.0238 | 0.0239 | 272 → 265 |
+| About 154 bytes per nonempty value | 10,000 | 0.727 | 0.666 | 9,648 → 748 |
+| Over 1 KiB per nonempty value | 3,000 | 0.741 | 0.724 | 3,082 → 3,082 |
+| Grouped COUNT and text extrema | 100,000 | 9.07 | 8.48 | 97,819 → 2,399 |
+| Group by retained text | 100,000 | 6.76 | 6.05 | 102,376 → 2,654 |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/ctetext-traces.tsv)
+count contiguous and selected packed reads, slot transfers reaching
+the copy and, in the new build, payloads and buffer allocations. NULL
+slots now skip the transfer copy. Both the short and shared cases
+packed 92,568 nonempty values into 225 buffers, with 3,085 empty
+values. Computed projections packed 191,306 values into 519 buffers.
+The first buffer starts at 256 bytes or the first value's size if
+larger. Subsequent buffers hold 4 KiB. Values over 1 KiB bypass
+packing. The tiny case allocated 208 extra bytes and took 0.4% longer.
+The largest control slowdown was 1.6% for a bare numeric projection.
+The benchmark executable's code section grew by 480 bytes.
+
+For grouped extrema, allocated bytes fell from 8.92 MB to 8.34 MB.
+In separate profiles over 20 executions with the warmup snapshot
+subtracted and a 2,048-byte sampling interval, cloning bytes accounted
+for 97.6% of baseline objects. After packing, text span arrays accounted
+for 40.3% of allocated bytes here and 78.0% in the filtered projection
+with a repeated text column. Aliases share payload bytes but still
+allocate their own arrays of slice headers.
+
+[Shared cases](../conformance/suites/query/typed_text_cte.test) cover
+independent readers, NULL and empty strings, a large multibyte value
+and ordered computed projections that cross a block boundary.

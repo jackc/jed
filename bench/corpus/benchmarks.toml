@@ -13672,3 +13672,105 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, k integer, tag text)",
   "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%23=0 THEN NULL ELSE '東京-' || (g%991)::text END FROM generate_series(1,100000) g"
 ]
+
+[[bench]]
+name = "control_ctetext_short"
+description = "Retain short nullable UTF-8 spans for a count"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,tag FROM readings) SELECT count(tag),sum(id) FROM c"
+warmup = 3
+iterations = 11
+seed = 6431
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, tag text)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%23=0 THEN NULL WHEN g%31=0 THEN '' ELSE '東京-' || (g%991)::text END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_ctetext_computed"
+description = "Retain two computed text columns across expression batches"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,'['||tag||']' AS label,tag||'!' AS suffix FROM readings) SELECT min(label),max(suffix),sum(id) FROM c"
+warmup = 3
+iterations = 11
+seed = 6432
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, tag text)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%23=0 THEN NULL WHEN g%31=0 THEN '' ELSE '東京-' || (g%991)::text END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_ctetext_shared"
+description = "Read repeated text projections with independent filters"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT tag,tag AS dup FROM readings) SELECT (SELECT count(*) FROM c WHERE tag='東京-1'),(SELECT count(*) FROM c WHERE dup<'東京-5')"
+warmup = 3
+iterations = 11
+seed = 6433
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, tag text)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%23=0 THEN NULL WHEN g%31=0 THEN '' ELSE '東京-' || (g%991)::text END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_ctetext_tiny"
+description = "Retain eight short UTF-8 values for a count"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,tag FROM readings) SELECT count(tag),sum(id) FROM c"
+warmup = 3
+iterations = 1000
+seed = 6434
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, tag text)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%23=0 THEN NULL WHEN g%31=0 THEN '' ELSE '東京-' || (g%991)::text END FROM generate_series(1,8) g"
+]
+
+[[bench]]
+name = "control_ctetext_wide"
+description = "Retain longer UTF-8 spans for a count"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,tag FROM readings) SELECT count(tag),sum(id) FROM c"
+warmup = 3
+iterations = 11
+seed = 6435
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, tag text)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%23=0 THEN NULL WHEN g%31=0 THEN '' ELSE repeat('abc',48) || '東京-' || (g%991)::text END FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_ctetext_large"
+description = "Retain text larger than one KiB for a count"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT id,tag FROM readings) SELECT count(tag),sum(id) FROM c"
+warmup = 3
+iterations = 11
+seed = 6436
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, tag text)",
+  "INSERT INTO readings SELECT g, CASE WHEN g%23=0 THEN NULL WHEN g%31=0 THEN '' ELSE repeat('abc',400) || '東京-' || (g%991)::text END FROM generate_series(1,3000) g"
+]

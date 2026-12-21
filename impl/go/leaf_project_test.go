@@ -29,6 +29,10 @@ func TestLeafTypedBareOwnership(t *testing.T) {
 			t.Fatalf("lost owned spans %q, NULL mask %x", c.text[:4], c.nulls)
 		}
 	}
+	cols := dest.blocks[0].columns
+	if &cols[0].text[0][0] != &cols[1].text[0][0] || &cols[0].text[3][0] != &cols[1].text[3][0] {
+		t.Fatal("aliases copied their payload twice")
+	}
 	if got := g.keyBytes(); got != 4*memoryValue+2 {
 		t.Fatalf("distinct gather charged %d bytes", got)
 	}

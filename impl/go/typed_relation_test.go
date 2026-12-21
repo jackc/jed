@@ -472,3 +472,60 @@ func TestLeafTypedPipelineMaterialize(t *testing.T) {
 	check(trap, "54P05", size-1, 0, true)
 	check(shared, "54P05", 50000, 0, true)
 }
+
+// Exercise the lifetime boundary shared by typed projections and pipelines.
+// Scratch is overwritten after each append. Only the tail of the buffer
+// may be reused, even across an intervening large value or a NULL.
+func TestLeafTypedRetainedText(t *testing.T) {
+	text := colType{Scalar: scalarText}
+	r := &typedRelation{types: []colType{text, text}}
+	var src batchColumn
+	src.init(layoutVarbytes)
+	long := strings.Repeat("東", maxBufferedText)
+	row := []Value{TextValue("row"), TextValue("")}
+	for i := range 2*typedBatchRows + 1 {
+		cols, at := r.appendSlot()
+		scratch := []byte(fmt.Sprintf("東京-%d", i))
+		src.text[0] = scratch
+		cols[0].transfer(at, &src, 0, &r.text)
+		free := len(r.text.free)
+		src.text[1] = []byte(long)
+		if i%2 == 0 {
+			src.put(1, NullValue()) // stale payload beneath a NULL bit
+		}
+		cols[1].transfer(at, &src, 1, &r.text)
+		if len(r.text.free) != free {
+			t.Fatal("NULL or large value displaced the free suffix")
+		}
+		clear(scratch)
+		clear(src.text[1])
+		clear(src.nulls[:])
+	}
+	r.appendRow(row)
+	for i := range r.n - 1 {
+		a, at := r.slot(i, 0)
+		b, _ := r.slot(i, 1)
+		if got := a.text[at]; string(got) != fmt.Sprintf("東京-%d", i) || cap(got) != len(got) {
+			t.Fatalf("row %d: short span %q, cap %d", i, got, cap(got))
+		}
+		if i%2 == 0 {
+			if !b.missing(at) || b.text[at] != nil {
+				t.Fatalf("row %d retained stale text", i)
+			}
+		} else if got := b.text[at]; string(got) != long || cap(got) != len(got) {
+			t.Fatalf("row %d: long span length %d, cap %d", i, len(got), cap(got))
+		}
+	}
+	last, at := r.slot(r.n-1, 1)
+	if last.missing(at) || last.text[at] == nil || len(last.text[at]) != 0 {
+		t.Fatal("empty text became NULL")
+	}
+	if allocs := testing.AllocsPerRun(5, func() {
+		var buf textBuffer
+		for range typedBatchRows {
+			buf.clone([]byte("東京"))
+		}
+	}); allocs > 2 {
+		t.Fatalf("packing one batch allocated %v times", allocs)
+	}
+}

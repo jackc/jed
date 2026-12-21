@@ -108,7 +108,7 @@ func (p *typedProjection) emitMixed(b *typedBlock, i int, m *costMeter, dest *ty
 				return nil, err
 			}
 			if dest != nil {
-				cols[j].put(at, v)
+				dest.put(&cols[j], at, v)
 			} else {
 				out[j] = v
 			}
@@ -121,7 +121,7 @@ func (p *typedProjection) emitMixed(b *typedBlock, i int, m *costMeter, dest *ty
 		m.Charge(cost)
 		c := &p.batch.columns[x.slot]
 		if dest != nil {
-			cols[j].retain(at, c, i)
+			cols[j].transfer(at, c, i, &dest.text)
 		} else {
 			out[j] = c.value(i)
 		}

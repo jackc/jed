@@ -5,7 +5,9 @@ import (
 	"strconv"
 )
 
-// Share small UTF-8 keys in a block. Published spans cannot grow into
+const maxBufferedText = 1024
+
+// Share small UTF-8 values in a block. Published spans cannot grow into
 // the next key. An empty result is a present, zero-length span.
 type textBuffer struct {
 	free []byte
@@ -23,8 +25,30 @@ func (t *textBuffer) take(n int) []byte {
 	return span
 }
 
+// Retained columns share the unused suffix across rows and batches.
+// Start small for short results. Large values leave the suffix intact.
+func (t *textBuffer) clone(src []byte) []byte {
+	if src == nil {
+		return nil
+	}
+	n := len(src)
+	if n == 0 || n > maxBufferedText {
+		dst := make([]byte, n)
+		copy(dst, src)
+		return dst
+	}
+	if t.free == nil {
+		t.free = make([]byte, max(n, typedBatchRows))
+	} else {
+		t.reserve(n)
+	}
+	dst := t.take(n)
+	copy(dst, src)
+	return dst
+}
+
 func (t *textBuffer) store(s string) []byte {
-	if len(s) == 0 || len(s) > 1024 {
+	if len(s) == 0 || len(s) > maxBufferedText {
 		return []byte(s)
 	}
 	t.reserve(len(s))

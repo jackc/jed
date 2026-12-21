@@ -1,0 +1,38 @@
+# UTF-8 projections into shared materialized relations.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.order_by, query.limit, query.offset, query.cte, query.subquery_scalar, query.where_eq, query.comparison_order, query.set_returning, types.i32, types.text, null.three_valued, expr.text_concat, expr.case, expr.arithmetic
+
+statement ok
+CREATE TABLE labels (id i32 PRIMARY KEY, tag text)
+
+statement ok
+INSERT INTO labels SELECT g,CASE WHEN g=515 THEN repeat('東',400) WHEN g%4=0 THEN NULL WHEN g%4=1 THEN '' WHEN g%4=2 THEN '東京' ELSE 'café' END FROM generate_series(1,1100) g
+
+# Aliases and independent filters across blocks. Empty text is present.
+query IIII nosort
+WITH c AS MATERIALIZED (SELECT tag,id,tag AS dup FROM labels) SELECT (SELECT count(tag) FROM c),(SELECT count(*) FROM c WHERE dup=''),(SELECT count(*) FROM c WHERE tag='東京'),(SELECT length(dup) FROM c WHERE id=515)
+----
+825
+275
+275
+400
+
+# Reuse expression scratch in descending scan order, then read the
+# materialized result in ascending order across a block boundary.
+query ITT nosort
+WITH a AS (SELECT id,tag FROM labels ORDER BY id DESC LIMIT 570 OFFSET 40), c AS MATERIALIZED (SELECT id,'['||tag||']' AS label,tag||'!' AS suffix FROM a) SELECT id,label,suffix FROM c ORDER BY id LIMIT 5 OFFSET 254
+----
+745
+[]
+!
+746
+[東京]
+東京!
+747
+[café]
+café!
+748
+NULL
+NULL
+749
+[]
+!

@@ -1,7 +1,6 @@
 package jed
 
 import (
-	"bytes"
 	"encoding/binary"
 	"math"
 	"math/bits"
@@ -18,6 +17,7 @@ type relationBuffer struct {
 type typedRelation struct {
 	types  []colType
 	blocks []typedBlock
+	text   textBuffer
 	n      int
 }
 
@@ -52,10 +52,13 @@ func (r *typedRelation) rowBytes() int64 {
 	return memoryRow + int64(len(r.types))*memoryValue
 }
 
-// Retention is the one slot transfer that crosses a producer lifetime.
-// A present zero-length slice stays distinct from a NULL span.
-func (dst *batchColumn) retain(at int, src *batchColumn, i int) {
-	dst.transfer(at, src, i, true)
+// A retained value must survive reuse of the producer's row or page.
+func (r *typedRelation) put(dst *batchColumn, at int, v Value) {
+	if dst.class == layoutVarbytes && !v.IsNull() {
+		dst.text[at] = r.text.clone([]byte(v.str()))
+	} else {
+		dst.put(at, v)
+	}
 }
 
 func (r *typedRelation) slot(pos, j int) (*batchColumn, int) {
@@ -133,28 +136,31 @@ func (r *typedRelation) appendSlot() ([]batchColumn, int) {
 func (r *typedRelation) appendRow(row []Value) {
 	cols, i := r.appendSlot()
 	for j, v := range row {
-		cols[j].put(i, v)
+		r.put(&cols[j], i, v)
 	}
 }
 
 func (dst *batchColumn) copySlot(at int, src *batchColumn, i int) {
-	dst.transfer(at, src, i, false)
+	dst.transfer(at, src, i, nil)
 }
 
-// An integer constant may occupy a wider scratch slot than the SQL result.
-func (dst *batchColumn) transfer(at int, src *batchColumn, i int, own bool) {
-	if dst.class == layoutVarbytes {
-		payload := src.text[i]
-		if own {
-			payload = bytes.Clone(payload)
-		}
-		dst.text[at] = payload
-	}
+// A nil buffer borrows the source span. An integer constant may occupy
+// a wider scratch slot than the SQL result.
+func (dst *batchColumn) transfer(at int, src *batchColumn, i int, own *textBuffer) {
 	if src.missing(i) {
 		dst.nulls[at/8] |= 0x80 >> (at % 8)
+		if dst.class == layoutVarbytes {
+			dst.text[at] = nil
+		}
 		return
 	}
 	switch dst.class {
+	case layoutVarbytes:
+		payload := src.text[i]
+		if own != nil {
+			payload = own.clone(payload)
+		}
+		dst.text[at] = payload
 	case layoutDecimal:
 		if dst.decimals != nil {
 			dst.decimals[at] = src.decimals[i]
@@ -812,7 +818,7 @@ func (p *typedProjection) next(m *costMeter, dest *typedRelation) ([]Value, erro
 func (r *typedReader) retainOutput(dest *typedRelation, i int, m *costMeter) error {
 	cols, at := dest.appendSlot()
 	for j, x := range r.roots {
-		cols[j].retain(at, &r.batch.columns[x.slot], i)
+		cols[j].transfer(at, &r.batch.columns[x.slot], i, &dest.text)
 	}
 	return dest.admitLast(m)
 }

@@ -1351,7 +1351,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 							if dest != nil {
 								cols, i := dest.appendSlot()
 								for j, o := range typed.output {
-									cols[j].retain(i, &typed.batch.columns[o.expr.slot], at)
+									cols[j].transfer(i, &typed.batch.columns[o.expr.slot], at, &dest.text)
 								}
 								if err := dest.admitLast(meter); err != nil {
 									return false, err
