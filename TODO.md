@@ -564,6 +564,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     and [computed text keys](spec/design/go-typed-execution.md#computed-text-grouping-keys).
     [Shared text expressions](spec/design/go-typed-execution.md#shared-text-expressions)
     also serve projection, filters and grouped ordering.
+    [Single text keys](spec/design/go-typed-execution.md#retained-text-group-representatives)
+    retain typed representatives through group finalization.
 
 ---
 

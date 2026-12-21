@@ -2670,3 +2670,77 @@ gain there. The dictionary and packed composite controls were 0.4%
 and 1.5% slower with unchanged allocation counts. All 96 comparisons
 matched checksums, row counts, fingerprints and iteration counts.
 The benchmark executable's code section grew by 1,472 bytes.
+
+### Retained text group representatives
+
+For a single byte-equal text key, keep the first surviving spelling in
+owned UTF-8 blocks indexed by group ordinal. Use the same storage for
+packed columns, expression outputs and pipeline inputs. Page spans and
+expression scratch expire, so copy each new key before reusing the
+input. Keep NULL separate from a present empty span. A hash selects
+candidate positions only. Compare the full bytes before accepting a
+match. Neither placement nor private random seeds affect the ordinal,
+charges or result order.
+
+The group table length bounds the committed prefix. A rejected probe
+may have populated later key slots. On a transition to rows, publish
+only the committed keys, retaining existing accumulators and the
+first-appearance order. A resident typed result can take the key blocks
+directly. Preserve [group memory and hash charges](memory.md) including
+per-row hash work on repeats, per-group key payloads and the original
+spill boundary. Tuples keep their component representations.
+
+The Go index uses a private `maphash` seed, linear probing and a
+three-quarter growth threshold. Keep hashes alongside ordinals for
+rebuilding without scanning the payloads again. A dense fold needs the
+direct word table only for a single fixed-width key. Defer building
+the row index even for groups with live accumulators. When resuming,
+register the suffix added since promotion and preserve the existing
+accumulators. The pipeline has no preceding row groups.
+
+#### Measurements for retained text keys
+
+[Paired results](../../bench/go-row-materialization/results/2026-12-20/retained-text-keys.tsv)
+compare f79a9ec66 with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. The medians cover six alternating pairs per query with
+three warmups, 12 measured iterations and checksumming. Existing
+full-scan benchmarks used 30 iterations. The following queries read
+100,000 rows and return the first ten labels in lexical order. Each
+has 16,384 groups except the unique-key case.
+
+| Text grouping workload | Before ms | After ms | Speedup | Allocations, before → after |
+|---|---:|---:|---:|---:|
+| Stored UTF-8 key | 5.95 | 4.71 | 1.26× | 33,603 → 709 |
+| Stored key through an inline projection | 7.87 | 6.79 | 1.16× | 33,771 → 877 |
+| Stored key through a materialized CTE | 9.31 | 8.15 | 1.14× | 135,071 → 102,177 |
+| Stored key with floating-point SUM | 15.32 | 12.18 | 1.26× | 99,171 → 66,131 |
+| 100,000 distinct stored keys | 36.77 | 22.78 | 1.61× | 203,774 → 3,268 |
+| Integer-valued double cast to text | 6.62 | 5.56 | 1.19× | 33,586 → 702 |
+| UTF-8 prefix and integer cast | 7.79 | 7.09 | 1.10× | 34,002 → 1,108 |
+| Cast over an inline projection | 6.86 | 6.06 | 1.13× | 33,779 → 885 |
+| Cast over a materialized CTE | 7.10 | 6.29 | 1.13× | 35,105 → 2,212 |
+
+[Instrumented queries](../../bench/go-row-materialization/results/2026-12-20/retained-text-key-traces.tsv)
+confirmed that every key in the table above went directly into the
+result blocks. The counters cover representative construction and
+transfer, excluding conversion at the query output. Small group sets
+still finalize into rows. For example, four dictionary groups made
+612 probes and required three non-NULL text values at finalization.
+Allocated bytes fell from 97,888 to 37,544 despite two more allocations.
+
+In the 180-iteration double-to-text CPU profile, interning went from
+410 of 1,170 sampled milliseconds to 240 of 940. Allocated space per
+query fell from 11.90 MB to 10.80 MB. A separate three-query allocation
+profile attributed 18,479,952 bytes to growing the `laneGroup` slice.
+Those records still reserve room for generic keys and accumulators
+even when the typed blocks and dense columns hold all the data.
+
+Three small-group controls ran for six further pairs of 200 iterations.
+Grouping by LOWER on dictionary text was 3.4% slower in the shorter
+runs and 6.7% faster in the longer ones, with no consistent timing
+effect. Four dictionary groups and 193 plain keys were 2.6% and 0.3%
+faster in the longer runs. Integer grouping was 0.9% slower with
+one extra allocation and packed composite grouping was 0.9% faster.
+All 108 comparisons matched checksums, row counts, iteration counts
+and fingerprints. The benchmark executable's code section grew by
+5,024 bytes.

@@ -7789,6 +7789,18 @@ def gen_leaf_expr_group(seed)
           "GROUP BY #{key} ORDER BY #{key}"
     q(out, "TII", sql, expected)
   end
+  # More than a block of UTF-8 representatives. Compare a window
+  # spanning the block boundary after repeats across distant leaves.
+  labels = rows.group_by { |i, s, _, _, _| s && "#{s.downcase}#{i % 521}" }
+  expected = labels.sort_by { |label, _| [label.nil? ? 1 : 0, label] }.drop(251).take(13).flat_map do |label, rs|
+    [str.call(label), rs.size.to_s, rs.sum(&:last).to_s]
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    key = "lower(s)||(id%521)::text"
+    sql = "SELECT #{key}, count(*)#{filter}, sum(v) FROM t GROUP BY #{key} " \
+          "ORDER BY #{key} LIMIT 13 OFFSET 251"
+    q(out, "TII", sql, expected)
+  end
   # An ABS around the CASE takes the ordinary predicate path. Check
   # selection before OFFSET and projection, including NULL concatenation.
   prefix = seed.even? ? "ab" : "north"

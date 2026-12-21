@@ -1,6 +1,8 @@
 package jed
 
 import (
+	"bytes"
+	"hash/maphash"
 	"math/bits"
 	"unicode/utf8"
 )
@@ -17,9 +19,12 @@ func leafTextKey(t *colType) bool {
 // committed prefix. Codes belong to one leaf and cannot identify groups
 // across leaves.
 type textGroups struct {
-	index map[string]int
-	dict  []textOrdinal
-	dw    int
+	seed   maphash.Seed
+	index  []textBucket
+	blocks []*[typedBatchRows][]byte
+	buffer textBuffer
+	dict   []textOrdinal
+	dw     int
 }
 
 type textOrdinal struct {
@@ -70,7 +75,6 @@ func (t *textGroups) bind(r *paxRegion, dw int) bool {
 func (p *groupFold) prepareText(l *paxLeaf, first, end int, groups []laneGroup, selected [4]uint64) {
 	t := p.text
 	if p.dense == nil {
-		t.index = make(map[string]int, len(groups))
 		p.startDense(groups, l.regions)
 	}
 	d := p.dense
@@ -112,25 +116,106 @@ func groupTextAt(r *paxRegion, i, dw int) []byte {
 	return payload
 }
 
+// Placement is private. Only exact equality can reuse a scan ordinal.
+// Retain the hash so growing the table never rereads large payloads.
+type textBucket struct {
+	hash uint64
+	id   int // ordinal + 1, zero means vacant
+}
+
+func (t *textGroups) at(i int) []byte {
+	return t.blocks[i/typedBatchRows][i%typedBatchRows]
+}
+
+func (t *textGroups) grow() {
+	index := make([]textBucket, max(16, 2*len(t.index)))
+	for _, b := range t.index {
+		if b.id == 0 {
+			continue
+		}
+		mask := uint64(len(index) - 1)
+		i := b.hash & mask
+		for index[i].id != 0 {
+			i = (i + 1) & mask
+		}
+		index[i] = b
+	}
+	t.index = index
+}
+
+// The caller owns the next ordinal. A hit leaves it available, including
+// when several equal keys occur in the same speculative window.
+func (t *textGroups) intern(payload []byte, hash uint64, next int) int {
+	if next >= len(t.index)*3/4 {
+		t.grow()
+	}
+	mask := uint64(len(t.index) - 1)
+	i := hash & mask
+	for t.index[i].id != 0 {
+		b := t.index[i]
+		if b.hash == hash && bytes.Equal(t.at(b.id-1), payload) {
+			return b.id - 1
+		}
+		i = (i + 1) & mask
+	}
+	t.index[i] = textBucket{hash: hash, id: next + 1}
+	t.buffer.reserve(len(payload))
+	key := t.buffer.take(len(payload))
+	copy(key, payload)
+	t.appendKey(next, key)
+	return next
+}
+
+func (t *textGroups) appendKey(id int, key []byte) {
+	if id%typedBatchRows == 0 {
+		t.blocks = append(t.blocks, new([typedBatchRows][]byte))
+	}
+	t.blocks[id/typedBatchRows][id%typedBatchRows] = key
+}
+
 func (p *groupFold) internText(payload []byte, base int) textOrdinal {
 	t, d := p.text, p.dense
+	next := base + p.added
 	if payload == nil {
 		if d.null < 0 {
-			d.null = base + p.added
-			d.pending[p.added] = NullValue()
+			d.null = next
+			t.appendKey(next, nil)
 			p.added++
 		}
 		return textOrdinal{id: d.null + 1}
 	}
-
-	id, ok := t.index[string(payload)]
-	if !ok {
-		key := string(payload)
-		id = base + p.added
-		t.index[key] = id
-		d.pending[p.added] = TextValue(key)
+	id := t.intern(payload, maphash.Bytes(t.seed, payload), next)
+	if id == next {
 		p.added++
-		p.keyBytes += int64(len(key))
+		p.keyBytes += int64(len(payload))
 	}
 	return textOrdinal{id: id + 1, size: len(payload)}
+}
+
+func newTextGroups() *textGroups {
+	return &textGroups{seed: maphash.MakeSeed()}
+}
+
+// Import a scalar prefix without changing its representatives or charges.
+func (t *textGroups) seedKey(i int, s string) {
+	t.intern([]byte(s), maphash.String(t.seed, s), i)
+}
+
+// A rejected probe may have appended provisional keys. Only the committed
+// prefix becomes visible to a row consumer or a spill.
+func (t *textGroups) materialize(groups []laneGroup, prefix int) {
+	for i := prefix; i < len(groups); i++ {
+		if key := t.at(i); key != nil {
+			groups[i].key = TextValue(string(key))
+		} else {
+			groups[i].key = NullValue()
+		}
+	}
+}
+
+func (p *groupFold) entryPayload(id int, g *laneGroup) int64 {
+	if p.text != nil {
+		return int64(len(p.text.at(id)))
+	}
+	return g.payload()
 }

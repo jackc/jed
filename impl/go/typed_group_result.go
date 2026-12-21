@@ -169,10 +169,34 @@ func (out *groupOutput) fits(budget int) bool {
 	return size <= int64(budget)
 }
 
+// The key vectors already have the result's physical layout and order.
+// Allocate just the accumulator columns and install the one NULL bit.
+func (p *groupFold) installTextKeys(dst *typedRelation, n int) {
+	dst.n = n
+	dst.blocks = make([]typedBlock, len(p.text.blocks))
+	for j, keys := range p.text.blocks {
+		b := &dst.blocks[j]
+		b.rows = min(n-j*typedBatchRows, typedBatchRows)
+		b.columns = make([]batchColumn, len(dst.types))
+		b.columns[0] = batchColumn{class: layoutVarbytes, text: keys}
+		initTypedColumns(b.columns[1:], dst.types[1:])
+	}
+	if i := p.dense.null; i >= 0 {
+		c, at := dst.slot(i, 0)
+		c.put(at, NullValue())
+	}
+}
+
 func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *groupFold, env *evalEnv, m *costMeter, bounded bool) (groupOutput, error) {
 	out := typedGroupOutput(p, input, len(groups), env, m, bounded)
+	nativeText := fold != nil && fold.text != nil && fold.dense != nil
 	if out.reader == nil {
 		out.rows = make([]storedRow, len(groups))
+		if nativeText {
+			fold.text.materialize(groups, fold.dense.prefix)
+		}
+	} else if nativeText {
+		fold.installTextKeys(out.reader.source, len(groups))
 	}
 	zone := env.exec.session.timeZone
 	var labels textBuffer
@@ -181,14 +205,18 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 		var cols []batchColumn
 		var at int
 		if out.reader != nil {
-			cols, at = out.reader.source.appendSlot()
-			for j, v := range g.keys() {
-				// Pack retained UTF-8 keys together. The incoming strings
-				// belong to the group table, which can now be released.
-				if cols[j].class == layoutVarbytes && len(groups) >= typedBatchRows && !v.IsNull() {
-					cols[j].text[at] = labels.store(v.str())
-				} else {
-					cols[j].put(at, v)
+			if nativeText {
+				cols, at = out.reader.source.blocks[i/typedBatchRows].columns, i%typedBatchRows
+			} else {
+				cols, at = out.reader.source.appendSlot()
+				for j, v := range g.keys() {
+					// Pack retained UTF-8 keys together. The incoming strings
+					// belong to the group table, which can now be released.
+					if cols[j].class == layoutVarbytes && len(groups) >= typedBatchRows && !v.IsNull() {
+						cols[j].text[at] = labels.store(v.str())
+					} else {
+						cols[j].put(at, v)
+					}
 				}
 			}
 			cols = cols[len(p.groupKeys):]
@@ -234,7 +262,7 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int) error {
 	d := p.dense
 	for _, j := range d.stars {
-		if j.slot < 0 || !g.keys()[j.slot].IsNull() {
+		if p.countsKey(i, g, j.slot) {
 			cols[j.spec].i64[at] = d.counts[i]
 		}
 	}

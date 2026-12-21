@@ -497,3 +497,38 @@ ABC11
 ABC13
 32
 ABC14
+
+# More than two blocks of UTF-8 keys. The first NULL arrives after
+# the second block fills. Count an empty label separately from NULL.
+query TIITT nosort
+WITH c AS MATERIALIZED (
+  SELECT CASE WHEN k IS NULL THEN NULL WHEN k=4096 THEN '' ELSE '東京'||(k/4096)::text END AS label,tag FROM t
+)
+SELECT label||'!',count(*),count(label),min(tag),max(tag) FROM c
+GROUP BY label ORDER BY label NULLS FIRST LIMIT 5
+----
+NULL
+3
+0
+abc
+東京
+!
+4
+4
+abc
+東京
+東京10!
+4
+4
+abc
+東京
+東京100!
+4
+4
+abc
+東京
+東京101!
+4
+4
+abc
+東京

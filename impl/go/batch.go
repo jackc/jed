@@ -650,7 +650,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		registerGroup := func(gi int) {
 			g := &groups[gi]
 			index.insert(g.keys(), gi)
-			g.accs = newAccsForSpecs(plan.aggSpecs, zone)
+			if g.accs == nil {
+				g.accs = newAccsForSpecs(plan.aggSpecs, zone)
+			}
 		}
 		addGroup := func(g laneGroup) int {
 			gi := len(groups)
@@ -695,7 +697,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 					groupedFold.tuple = newTupleGroups(gset.keyCols, store.colTypes)
 					groupedFold.tuple.expr = expr
 				} else if leafTextKey(&store.colTypes[keyIdx]) {
-					groupedFold.text = &textGroups{}
+					groupedFold.text = newTextGroups()
 				}
 				entry := groupBase
 				if !bounded {
@@ -729,7 +731,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							t.source.load(l, i, end-i)
 							for j := range p.added {
 								g := p.pendingGroup(j)
-								t.entries[j] = entry + g.payload()
+								t.entries[j] = entry + p.entryPayload(len(groups)+j, &g)
 							}
 							t.prepare(p.dense.selected, nil, p.dense, groups)
 						}
@@ -743,14 +745,15 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						}
 						if p.added != 0 {
 							if p.dense != nil {
+								// The dense index owns lookup until replay. Even groups
+								// with live accumulators can defer row registration.
+								resident += int64(p.added)*groupBase + p.keyBytes
 								for j := range p.added {
 									g := p.pendingGroup(j)
 									if p.decimalGrowth != 0 || p.dense.liveAccs {
-										addGroup(g)
-									} else {
-										groups = append(groups, g)
-										resident += groupBase + g.payload()
+										g.accs = newAccsForSpecs(plan.aggSpecs, zone)
 									}
+									groups = append(groups, g)
 								}
 							} else {
 								for j := range p.n {

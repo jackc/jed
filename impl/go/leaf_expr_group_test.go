@@ -204,7 +204,7 @@ func TestLeafGroupTextKeyPrefix(t *testing.T) {
 	if got := [5]int(p.dense.ids[:5]); got != [5]int{0, 1, 2, 0, 2} || p.charge != 10*(costs.OperatorEval+costs.ScalarByte+costs.HashKey) || p.keyBytes != 2 {
 		t.Fatalf("ordinals %v cost %d size %d", got, p.charge, p.keyBytes)
 	}
-	if !p.prepare(l, 6, 7, append(groups, g), nil, -1, newMeter()) || g.key.str() != "x4" || p.pendingGroup(0).key.str() != "x9" {
+	if !p.prepare(l, 6, 7, append(groups, g), nil, -1, newMeter()) || !g.key.IsNull() || string(p.text.at(2)) != "x4" || string(p.text.at(3)) != "x9" {
 		t.Fatal("retained a temporary text span")
 	}
 }

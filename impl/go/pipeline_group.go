@@ -75,10 +75,12 @@ func (g *pipelineGroups) resumeRows() error {
 		// A declined probe can leave provisional ordinals in either index.
 		// Only committed keys are published to the row reader.
 		g.index = newLaneGroupIndex()
-		for i := range g.table {
+		register := func(i int) {
 			g.index.insert(g.table[i].keys(), i)
+			if g.table[i].accs == nil {
+				g.table[i].accs = newAccsForSpecs(g.plan.aggSpecs, g.env.exec.session.timeZone)
+			}
 		}
-		register := func(i int) { g.table[i].accs = newAccsForSpecs(g.plan.aggSpecs, g.env.exec.session.timeZone) }
 		if err := g.fold.materializeDense(g.table, register, m); err != nil {
 			return err
 		}
@@ -196,9 +198,9 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 		return false
 	}
 	r.cost += g.keyExprs.cost
-	d := &denseGroups{null: -1}
-	f := &groupFold{dense: d, specs: g.plan.aggSpecs, types: r.operands}
+	f := &groupFold{specs: g.plan.aggSpecs, types: r.operands}
 	f.initBatchIndex(&g.keyExprs, &r.batch, g.plan.groupKeys)
+	d := f.initDense()
 	bySlot := make(map[int]int)
 	for i, x := range r.roots {
 		if x == nil {
@@ -270,7 +272,7 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 	remaining := int64(g.env.exec.session.workMem) - g.resident - growth
 	if t := r.extrema; t != nil {
 		for j := start; j < len(g.table); j++ {
-			t.entries[j-start] = g.base + g.table[j].payload()
+			t.entries[j-start] = g.base + f.entryPayload(j, &g.table[j])
 		}
 		t.prepare(active, nil, d, g.table[:start])
 	}

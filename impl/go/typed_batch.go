@@ -25,17 +25,24 @@ type typedBatch struct {
 // operators and SQL types belongs to the caller, separate from storage.
 func newTypedBlock(schema []colType) (typedBlock, bool) {
 	b := typedBlock{columns: make([]batchColumn, len(schema))}
+	if !initTypedColumns(b.columns, schema) {
+		return typedBlock{}, false
+	}
+	return b, true
+}
+
+func initTypedColumns(cols []batchColumn, schema []colType) bool {
 	for j := range schema {
 		if fixedDecimalColumn(&schema[j]) {
-			b.columns[j].initDecimal(&schema[j])
+			cols[j].initDecimal(&schema[j])
 			continue
 		}
 		layout, ok := schema[j].Scalar.layout()
-		if !ok || !b.columns[j].init(layout.class) {
-			return typedBlock{}, false
+		if !ok || !cols[j].init(layout.class) {
+			return false
 		}
 	}
-	return b, true
+	return true
 }
 
 // Exactly one payload is populated, according to the layout class. Only

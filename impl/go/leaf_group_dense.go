@@ -54,7 +54,8 @@ type denseGroups struct {
 	growth    int64 // actual change in decimal state bytes this batch
 	scratch   []*acc
 	null      int
-	slots     [denseKeySlots]denseSlot
+	slots     *[denseKeySlots]denseSlot
+	prefix    int // existing row groups at promotion
 	pending   [256]Value
 	ids       [256]int
 	selected  [4]uint64
@@ -71,6 +72,17 @@ func (p *groupFold) wordWidth(r *paxRegion) int {
 	return r.width
 }
 
+// Text and composite groups already have an index. Allocate the direct
+// word table only for a single fixed-width key.
+func (p *groupFold) initDense() *denseGroups {
+	d := &denseGroups{null: -1}
+	if p.text == nil && p.tuple == nil {
+		d.slots = new([denseKeySlots]denseSlot)
+	}
+	p.dense = d
+	return d
+}
+
 func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 	// Typed batches normalize all fixed keys to full-width words,
 	// including stored columns in a mixed tuple.
@@ -78,8 +90,8 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 	if p.nativeKeys == nil && p.tuple == nil {
 		width = p.wordWidth(&regions[p.key])
 	}
-	d := &denseGroups{null: -1}
-	p.dense = d
+	d := p.initDense()
+	d.prefix = len(groups)
 	for i := range groups {
 		if p.tuple != nil {
 			p.tuple.seed(groups[i].keys(), i, regions, p.nativeKeys != nil)
@@ -88,10 +100,11 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 		key := groups[i].key
 		if key.IsNull() {
 			d.null = i
-			continue
-		}
-		if p.text != nil {
-			p.text.index[key.str()] = i
+			if p.text != nil {
+				p.text.appendKey(i, nil)
+			}
+		} else if p.text != nil {
+			p.text.seedKey(i, key.str())
 		} else if d.hash == nil {
 			word := packedGroupWord(key, width)
 			slot := &d.slots[word&(denseKeySlots-1)]
@@ -409,9 +422,12 @@ func (p *groupFold) materializeDense(groups []laneGroup, register func(int), m *
 	if !p.dense.committed {
 		return nil
 	}
+	if p.text != nil {
+		p.text.materialize(groups, p.dense.prefix)
+	}
 	for i := range groups {
 		g := &groups[i]
-		if g.accs == nil {
+		if i >= p.dense.prefix {
 			register(i)
 		}
 		if err := p.mergeDense(i, g, g.accs, m); err != nil {
@@ -451,10 +467,22 @@ func (c *denseColumn) statsAt(i int) groupStats[uint64] {
 	}
 }
 
+// COUNT(*) always counts. A single native text key keeps its NULL
+// ordinal separately until a consumer actually needs row values.
+func (p *groupFold) countsKey(i int, g *laneGroup, slot int) bool {
+	if slot < 0 {
+		return true
+	}
+	if p.text != nil {
+		return i != p.dense.null
+	}
+	return !g.keys()[slot].IsNull()
+}
+
 func (p *groupFold) mergeDense(i int, g *laneGroup, accs []*acc, m *costMeter) error {
 	d := p.dense
 	for _, j := range d.stars {
-		if j.slot < 0 || !g.keys()[j.slot].IsNull() {
+		if p.countsKey(i, g, j.slot) {
 			accs[j.spec].count += d.counts[i]
 		}
 	}

@@ -14,7 +14,7 @@ func TestLeafTextGroupBinding(t *testing.T) {
 	if !ok || fold.selection.mode != leafMulti || !leafGroupKey(&types[0]) {
 		t.Fatal("text key did not bind")
 	}
-	p := groupFold{types: types, specs: plan.aggSpecs, leafFilter: fold.leafFilter, text: &textGroups{}}
+	p := groupFold{types: types, specs: plan.aggSpecs, leafFilter: fold.leafFilter, text: newTextGroups()}
 	m := newMeter()
 	var groups []laneGroup
 	// The first slot is NULL, the second holds empty text, and the codes
@@ -53,8 +53,8 @@ func TestLeafTextGroupBinding(t *testing.T) {
 			if p.keyBytes != wantBytes {
 				t.Fatalf("page %d: reserved %d bytes, want %d", page, p.keyBytes, wantBytes)
 			}
-			for _, key := range p.dense.pending[:p.added] {
-				groups = append(groups, laneGroup{key: key})
+			for j := range p.added {
+				groups = append(groups, p.pendingGroup(j))
 			}
 			if err := p.accumulate(&l, span[0], span[1], groups, m); err != nil {
 				t.Fatal(err)
@@ -105,4 +105,64 @@ func TestLeafTextGroupBudgets(t *testing.T) {
 		laneSweepMaxCost(t, s, q, 11623)
 	}
 	laneSweepLifetime(t, s, "SELECT k,count(k),sum(n) FROM r WHERE n > 0 GROUP BY k", 13907)
+}
+
+// Simulate equal hashes, including a cluster that wraps at every growth.
+// Scratch mutation must not alter either the index or the final key vector.
+func TestLeafTextGroupCollisions(t *testing.T) {
+	keys := newTextGroups()
+	const hash = ^uint64(0)
+	const n = 2*typedBatchRows + 11
+	var scratch [6]byte
+	for i := range n {
+		binary.BigEndian.PutUint32(scratch[:], uint32(i))
+		if id := keys.intern(scratch[:], hash, i); id != i {
+			t.Fatalf("insert %d got ordinal %d", i, id)
+		}
+	}
+	for i := n - 1; i >= 0; i-- {
+		binary.BigEndian.PutUint32(scratch[:], uint32(i))
+		if id := keys.intern(scratch[:], hash, n); id != i {
+			t.Fatalf("lookup %d got ordinal %d", i, id)
+		}
+	}
+	clear(scratch[:])
+	f := groupFold{text: keys}
+	f.initDense()
+	if f.dense.slots != nil {
+		t.Fatal("text grouping allocated a direct word table")
+	}
+	dst := &typedRelation{types: []colType{{Scalar: scalarText}, {Scalar: scalarInt64}}}
+	f.installTextKeys(dst, n)
+	for j, b := range dst.blocks {
+		if b.columns[0].text != keys.blocks[j] || b.rows != min(n-j*typedBatchRows, typedBatchRows) || len(b.columns[1].i64) == 0 {
+			t.Fatalf("unexpected key or accumulator storage in block %d", j)
+		}
+	}
+}
+
+// An attempted batch can append a NULL and a new block beyond the committed
+// prefix. On replay only committed ordinals may enter the row index.
+func TestLeafTextGroupRejectedSuffix(t *testing.T) {
+	f := groupFold{text: newTextGroups(), types: []colType{{Scalar: scalarText}}}
+	groups := []laneGroup{{key: TextValue("prefix")}}
+	f.startDense(groups, []paxRegion{{}})
+	f.internText([]byte(""), 1)
+	f.internText([]byte("東京"), 1)
+	for i := range f.added {
+		groups = append(groups, f.pendingGroup(i))
+	}
+	f.dense.committed = true
+	f.added = 0
+	f.internText(nil, len(groups))
+	for i := range typedBatchRows - 1 {
+		f.internText([]byte{byte(i)}, len(groups))
+	}
+	var seen []string
+	if err := f.materializeDense(groups, func(i int) { seen = append(seen, groups[i].key.str()) }, newMeter()); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 2 || seen[0] != "" || groups[1].key.IsNull() || seen[1] != "東京" || groups[0].key.str() != "prefix" {
+		t.Fatalf("unexpected registration %q", seen)
+	}
 }

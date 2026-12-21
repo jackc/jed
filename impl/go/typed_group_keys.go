@@ -61,7 +61,7 @@ func (p *groupFold) initBatchIndex(k *typedGroupKeys, b *typedBatch, cols []int)
 		}
 		p.tuple = t
 	} else if class == layoutVarbytes {
-		p.text = &textGroups{index: make(map[string]int)}
+		p.text = newTextGroups()
 	}
 }
 
