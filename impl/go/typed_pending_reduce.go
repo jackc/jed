@@ -27,7 +27,49 @@ type pendingReduction struct {
 	// One slot per group touched in this batch. For extrema, zero keeps
 	// the previous winner and i+1 borrows input i. COUNT stores a count.
 	pending   [typedBatchRows]uint16
-	committed denseVector[Value] // grouped winner or count, indexed by ordinal
+	text      denseVector[textWinner]
+	committed denseVector[Value] // COUNT or decimals imported from a row prefix
+}
+
+// A committed winner owns its bytes. The inline length is stored plus
+// one so that empty text is present and the zero value represents NULL.
+type textWinner struct {
+	large []byte
+	short [15]byte
+	size  uint8
+}
+
+func (w *textWinner) store(v []byte) {
+	n := len(v)
+	if n <= len(w.short) {
+		w.large = nil
+		copy(w.short[:], v)
+		w.size = uint8(n + 1)
+		return
+	}
+	// Release a much larger old winner even if the new one would fit.
+	if cap(w.large) < n || cap(w.large)-n > n {
+		w.large = make([]byte, n)
+	}
+	w.large = w.large[:n]
+	copy(w.large, v)
+	w.size = 0
+}
+
+func (w *textWinner) span() []byte {
+	if w.size != 0 {
+		n := w.size - 1
+		return w.short[:n:n]
+	}
+	return w.large[:len(w.large):len(w.large)]
+}
+
+func (op *pendingReduction) grow(input *batchColumn, n int) {
+	if input.class == layoutVarbytes && op.plan != planCount {
+		op.text = op.text.grow(n)
+	} else {
+		op.committed = op.committed.grow(n)
+	}
 }
 
 func textAggregate(s *aggSpec, typ *colType) bool {
@@ -48,17 +90,6 @@ func (op *pendingReduction) input(t *pendingReductions) *batchColumn {
 		return op.computed
 	}
 	return &t.source.batch.columns[op.slot]
-}
-
-func (t *pendingReductions) reads(column int) bool {
-	if t != nil {
-		for _, in := range t.source.inputs {
-			if in.column == column {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (t *pendingReductions) handles(spec int) bool {
@@ -96,7 +127,7 @@ func (t *pendingReductions) compact(reuse aggregateReuse) *pendingReductions {
 
 // Compare with the running winner, including one from a previous leaf.
 // Text comparisons charge code points. Payload reservations use bytes.
-func (op *pendingReduction) step(input *batchColumn, row, slot int, winner Value) (cost, delta int64) {
+func (op *pendingReduction) step(input *batchColumn, row, slot int, cur []byte) (cost, delta int64) {
 	if input.missing(row) {
 		return 0, 0
 	}
@@ -104,15 +135,9 @@ func (op *pendingReduction) step(input *batchColumn, row, slot int, winner Value
 		op.pending[slot]++
 		return 0, 0
 	}
-	if input.class == layoutDecimal {
-		return 0, op.decimalStep(input, row, slot, winner)
-	}
 	v := input.text[row]
-	var cur []byte
 	if pos := op.pending[slot]; pos != 0 {
 		cur = input.text[pos-1]
-	} else if !winner.IsNull() {
-		cur = []byte(winner.str())
 	}
 	if cur != nil {
 		width := min(utf8.RuneCount(cur), utf8.RuneCount(v))
@@ -124,6 +149,25 @@ func (op *pendingReduction) step(input *batchColumn, row, slot int, winner Value
 	}
 	op.pending[slot] = uint16(row + 1)
 	return cost, int64(len(v) - len(cur))
+}
+
+func (op *pendingReduction) stepGroup(input *batchColumn, row, slot, id, n int) (cost, delta int64) {
+	if input.class == layoutDecimal && op.plan != planCount {
+		// A row prefix can have a winner wider than a slot.
+		if input.missing(row) {
+			return 0, 0
+		}
+		var winner Value
+		if id < n {
+			winner = *op.committed.at(id)
+		}
+		return 0, op.decimalStep(input, row, slot, winner)
+	}
+	var winner []byte
+	if id < n && op.text != nil && op.pending[slot] == 0 {
+		winner = op.text.at(id).span()
+	}
+	return op.step(input, row, slot, winner)
 }
 
 // A whole-table fold has no per-row group admission. Visit one input
@@ -140,9 +184,9 @@ func (t *pendingReductions) prepareWhole(active [4]uint64, accs []*acc) {
 			}
 			continue
 		}
-		var winner Value
+		var winner []byte
 		if a := accs[op.spec]; a.hasCur {
-			winner = a.cur
+			winner = []byte(a.cur.str())
 		}
 		for j, w := range active {
 			for live := bits.Reverse64(w); live != 0; live &= live - 1 {
@@ -197,27 +241,19 @@ func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroup
 			for k := 0; k < len(t.ops); k++ {
 				op := &t.ops[k]
 				input := op.input(t)
-				var cost, delta int64
-				switch p := op.decimal; {
-				case p.paired():
-					// Each side already includes its logical copies.
-					delta = p.stepPair(input, row, slot, id, d.n)
-					k++
-				case p != nil:
-					delta = p.stepSingle(input, row, slot, id, d.n) * (1 + op.extra)
-				default:
-					var winner Value
-					if id < d.n {
-						winner = *op.committed.at(id)
+				if p := op.decimal; p != nil {
+					if p.paired() {
+						// Each side already includes its logical copies.
+						t.delta += p.stepPair(input, row, slot, id, d.n)
+						k++
+					} else {
+						t.delta += p.stepSingle(input, row, slot, id, d.n) * (1 + op.extra)
 					}
-					cost, delta = op.step(input, row, slot, winner)
-					if op.extra != 0 {
-						cost += op.extra * cost
-						delta += op.extra * delta
-					}
+				} else {
+					cost, delta := op.stepGroup(input, row, slot, id, d.n)
+					t.cost += cost * (1 + op.extra)
+					t.delta += delta * (1 + op.extra)
 				}
-				t.cost += cost
-				t.delta += delta
 				t.peak = max(t.peak, t.delta)
 			}
 			// Work memory observes the total after the entire row.
@@ -277,18 +313,44 @@ func (t *pendingReductions) commit(accs []*acc, d *denseGroups, m *costMeter) {
 			}
 			continue
 		}
-		op.committed = op.committed.grow(d.n)
+		op.grow(input, d.n)
 		for slot, pos := range op.pending[:t.n] {
 			if pos == 0 {
 				continue
 			}
-			dst := op.committed.at(t.ids[slot])
-			if op.plan == planCount {
+			id := t.ids[slot]
+			switch {
+			case op.text != nil:
+				op.text.at(id).store(input.text[pos-1])
+			case op.plan == planCount:
+				dst := op.committed.at(id)
 				*dst = IntValue(dst.num + int64(pos))
-			} else {
-				*dst = input.value(int(pos - 1))
+			default:
+				*op.committed.at(id) = input.value(int(pos - 1))
 			}
 			op.pending[slot] = 0
 		}
 	}
+}
+
+// Row execution resumes with independent values, including at spill.
+func (op *pendingReduction) groupValue(i int) Value {
+	if op.text != nil {
+		if span := op.text.at(i).span(); span != nil {
+			return TextValue(string(span))
+		}
+		return NullValue()
+	}
+	if op.decimal == nil {
+		return *op.committed.at(i)
+	}
+	v, seen := op.decimal.winner(i, op.plan)
+	if !seen {
+		return NullValue()
+	}
+	if v == signedWords(int64(v.lo)) {
+		return decimalValueSlot(int64(v.lo), op.decimal.scale)
+	}
+	neg, mag := v.signedMagnitude()
+	return DecimalValue(decimalFromWide(neg, mag, int32(op.decimal.scale)))
 }

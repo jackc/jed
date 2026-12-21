@@ -3396,3 +3396,76 @@ stack bytes per grouped probe. The small case took 0.5% longer.
 The largest slowdown was 0.6% for the floating-point control. The
 benchmark executable's code section shrank by 256 bytes. All 102
 comparisons matched checksums, row counts, iterations and fingerprints.
+
+## Native grouped text winners
+
+For MIN and MAX on eligible byte-ordered text, keep a UTF-8 winner per
+group and reduction. NULL has no span. Empty text has a present span of
+length zero. A probe borrows the input by row position, retaining the
+first winner on ties. It still charges comparisons by code points and
+payload changes by byte length, in the original order. Only an admitted
+batch may copy the final candidate into the group's storage.
+
+Keep up to 15 bytes inside the winner. Longer payloads own their bytes
+independently so changing one winner can release its old storage. Reuse
+a buffer only while its capacity remains within twice the new length.
+Copy any imported row prefix into the same representation. Once folding
+is complete the typed output can share the winners as immutable spans.
+Row finalization, replay and spill reconstruct ordinary values as needed.
+Whole-table folds keep ordinary accumulators. Collated extrema still
+require the ordinary comparison path.
+
+Packed scans can also bind text operands that the typed expression
+evaluator already supports, including concatenation, casing and casts.
+Prepare these expressions for selected rows in the same bounded scratch
+as projections. Charge each logical evaluation, even when identical
+expressions share a column. A failed input check, expression or scratch
+limit declines the batch before the group probe commits. Computed
+operands have a separate slot space from computed keys. Matching
+synthetic indexes cannot establish that a key supplies COUNT.
+
+### Measurements for native grouped text winners
+
+[Paired results](../../bench/go-row-materialization/results/2026-12-21/textwin-groups.tsv)
+compare 223dc420f with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Medians cover six alternating pairs with three warmups.
+Each query below reads 100,000 rows, groups by 16,384 keys and returns
+ten rows. The first five used 16 measured executions per run and the
+last two used 20.
+
+| Grouped text query | Before ms | After ms | Speedup | Allocations before → after |
+|---|---:|---:|---:|---:|
+| Short MIN | 5.36 | 4.44 | 1.21× | 79,392 → 428 |
+| Short MIN and MAX | 8.91 | 6.23 | 1.43× | 190,389 → 593 |
+| Long MIN and MAX | 15.54 | 12.13 | 1.28× | 190,389 → 36,116 |
+| Growing and shrinking winners | 9.22 | 6.12 | 1.51× | 208,939 → 31,917 |
+| MIN and MAX of a concatenation | 42.78 | 7.90 | 5.41× | 1,056,083 → 34,041 |
+| COUNT and extrema with double SUM | 10.26 | 7.50 | 1.37× | 190,704 → 908 |
+| COUNT and extrema from a materialized CTE | 11.98 | 9.05 | 1.32× | 287,616 → 97,819 |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/textwin-traces.tsv)
+show the short pair retaining 158,538 comparisons and 755,719 extra
+comparison units. Text conversions from slots to values fell from
+78,534 to 20. The two result columns shared 32,768 spans with the
+group state. Allocated bytes fell from 6.06 MB to 3.22 MB per query.
+The long pair needed 35,523 buffer allocations for 78,514 winner
+copies. The concatenation gained from both native winner storage and
+binding the computed operand. Its baseline ran outside the typed fold.
+
+In separate allocation profiles over 20 measured executions, sampled
+every 2,048 bytes with the warmup snapshot subtracted, converting text
+slots to values accounted for 82.3% of baseline allocations on the
+double SUM query. Copying values back to typed output accounted for
+17.2%. In the final materialized CTE profile, cloning input bytes during
+projection accounted for 97.3% of sampled allocations.
+
+Grouping 64 dictionary keys took 9.8% less time and allocated 1,952
+more bytes. The 32-group chain took 3.3% less time and allocated
+2,142 more bytes. The largest control slowdown was 0.6% for floating
+point. The benchmark executable's code section grew by 3,136 bytes.
+All 96 comparisons matched checksums, row counts, iteration counts
+and fingerprints.
+
+[Shared cases](../conformance/suites/query/typed_text_extrema.test)
+exercise NULL, empty strings, the inline boundary and computed operands
+with both stored and computed keys.

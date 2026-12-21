@@ -585,6 +585,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     retain one native decimal winner per group and operand.
     [Temporary group positions](spec/design/go-typed-execution.md#temporary-group-positions)
     use bounded scratch for pending text and decimal reductions.
+    [Grouped text extrema](spec/design/go-typed-execution.md#native-grouped-text-winners)
+    own UTF-8 winners and share their spans with typed output.
 
 ---
 

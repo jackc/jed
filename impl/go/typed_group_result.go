@@ -310,11 +310,19 @@ func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int, 
 				op.decimal.write(&cols[op.spec], at, i, op.plan, digits)
 				continue
 			}
-			v := *op.committed.at(i)
-			if op.plan == planCount {
-				cols[op.spec].i64[at] = v.num
-			} else {
-				cols[op.spec].put(at, v)
+			dst := &cols[op.spec]
+			switch {
+			case op.text != nil:
+				// The fold is complete. Publish the immutable owned span.
+				if span := op.text.at(i).span(); span != nil {
+					dst.text[at] = span
+				} else {
+					dst.put(at, NullValue())
+				}
+			case op.plan == planCount:
+				dst.i64[at] = op.committed.at(i).num
+			default:
+				dst.put(at, *op.committed.at(i))
 			}
 		}
 	}

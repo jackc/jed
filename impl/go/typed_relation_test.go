@@ -307,6 +307,9 @@ func TestLeafTypedTextExtrema(t *testing.T) {
 		"SELECT min(k),max(k),count(k),count(*),min(s),max(s),sum(n) FROM r WHERE n>0",
 		"SELECT n,min(k),max(k),count(k),sum(n) FROM r WHERE s LIKE 'g%' OR n>0 GROUP BY n ORDER BY n",
 		"SELECT s,min(k),max(k),count(s),count(k),sum(n) FROM r GROUP BY s ORDER BY s",
+		"SELECT n,min(k||'!'),max(k||'!'),min(upper(s)),max(id::text) FROM r GROUP BY n ORDER BY n",
+		"SELECT min(upper(k)),max(s||k),count(n::text) FROM r WHERE n>0",
+		"SELECT n%4,count(s||k),min(s||k),max(s||k) FROM r GROUP BY n%4 ORDER BY n%4",
 		"SELECT k,count(k),min(k),max(k),min(s),max(s) FROM r GROUP BY k ORDER BY k",
 		"SELECT n%4,s,min(k),max(k),sum(n*2) FROM r WHERE n<8 GROUP BY n%4,s ORDER BY n%4,s",
 	} {

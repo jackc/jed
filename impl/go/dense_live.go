@@ -155,13 +155,17 @@ func (p *groupFold) bindLive(groups []laneGroup) {
 	if t := p.extrema; t != nil && len(groups) != 0 {
 		for k := range t.ops {
 			op := &t.ops[k]
-			op.committed = op.committed.grow(len(groups))
+			op.grow(op.input(t), len(groups))
 			for i := range groups {
 				a := groups[i].accs[op.spec]
 				if op.plan == planCount {
 					*op.committed.at(i) = IntValue(a.count)
 				} else if a.hasCur {
-					*op.committed.at(i) = a.cur
+					if op.text != nil {
+						op.text.at(i).store([]byte(a.cur.str()))
+					} else {
+						*op.committed.at(i) = a.cur
+					}
 				}
 			}
 		}

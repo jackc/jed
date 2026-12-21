@@ -93,8 +93,10 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 				}
 			}
 			if leafTextKey(t) || fixedDecimalColumn(t) {
-				// A text grouping key already supplies COUNT through its ordinal.
-				if s.plan == planCount && slices.Contains(plan.groupKeys, s.operand.index) {
+				// Only stored keys can supply COUNT here. Computed operands
+				// and computed keys have separate sets of synthetic ordinals.
+				col := operands.column(s.operand.index)
+				if col == nil && s.plan == planCount && slices.Contains(plan.groupKeys, s.operand.index) {
 					continue
 				}
 				if pending == nil {
@@ -103,7 +105,7 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 				if len(pending.ops) >= maxTypedSlots {
 					return leafPlan{}, false
 				}
-				if col := operands.column(s.operand.index); col != nil {
+				if col != nil {
 					pending.ops = append(pending.ops, pendingReduction{spec: i, computed: col, plan: s.plan})
 				} else {
 					x := pending.source.bindProjection(s.operand, types, env)
@@ -138,9 +140,9 @@ func compileGroupRangeFold(plan *selectPlan, types []colType, unitCols []int, en
 	// Text keys and expression inputs validate their own spans before the first batch.
 	isTextKey := func(c int) bool { return slices.Contains(plan.groupKeys, c) && leafTextKey(&types[c]) }
 	for _, c := range unitCols {
-		if !filter.coversBytes(c) && !isTextKey(c) && !pending.reads(c) &&
+		if !filter.coversBytes(c) && !isTextKey(c) && (pending == nil || !pending.source.reads(c)) &&
 			!slices.Contains(keyCols, c) &&
-			(operands == nil || !slices.Contains(operands.cols, c)) {
+			(operands == nil || !slices.Contains(operands.cols, c) && !operands.formulas.reads(c)) {
 			return leafPlan{}, false
 		}
 	}

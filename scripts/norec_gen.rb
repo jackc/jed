@@ -7864,6 +7864,17 @@ def gen_leaf_expr_group(seed)
           "GROUP BY (id/2)%521 ORDER BY (id/2)%521 LIMIT 17"
     q(out, "IITD", sql, expected)
   end
+  # Reused expression scratch must not change an earlier winner.
+  # Appending ten bytes gives both short and longer UTF-8 values.
+  expected = buckets.sort.drop(249).take(17).flat_map do |key, rs|
+    labels = rs.filter_map { |r| r[1] && "#{r[1]}0123456789" }
+    [(key / 4096).to_s, *labels.minmax.map(&str)]
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    sql = "SELECT id%521, min(s||'0123456789')#{filter}, max(s||'0123456789')#{filter} FROM t " \
+          "GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249"
+    q(out, "ITT", sql, expected)
+  end
   # These small integers have the same division scale at input scales
   # zero and two. Compare packed and computed inputs with the ordinary
   # filtered fold and an independent quotient and remainder calculation.

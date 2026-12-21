@@ -44,7 +44,8 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 		}
 		ty := *s.operandScalar
 		decimal := ty.isClass(layoutDecimal) && decimalExpression(e)
-		if !ty.IsInteger() && !ty.IsFloat() && !decimal {
+		text := ty.isClass(layoutVarbytes) && computedText(e)
+		if !ty.IsInteger() && !ty.IsFloat() && !decimal && !text {
 			return nil, nil, nil
 		}
 		// Limit comparisons on wide projections. Missing a match only
@@ -99,7 +100,9 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 				continue
 			}
 		}
-		if ty == e.result && (e.kind == reArith || e.kind == reNeg || e.kind == reCase || e.kind == reCoalesce || e.kind == reNullIf || e.kind == reCast) && e.kreg == nil {
+		numeric := ty == e.result && e.kreg == nil && (e.kind == reArith || e.kind == reNeg ||
+			e.kind == reCase || e.kind == reCoalesce || e.kind == reNullIf || e.kind == reCast)
+		if numeric || ty.isClass(layoutVarbytes) {
 			if b.formulas == nil {
 				b.formulas = &typedExpressions{}
 			}
@@ -107,7 +110,12 @@ func bindLeafOperands(specs []aggSpec, types []colType, env *evalEnv) (*operandB
 			probe := *b.formulas
 			out := &b.batch.columns[j]
 			var root *typedExpr
-			if out.class == layoutDecimal {
+			if out.class == layoutVarbytes {
+				root = probe.bindText(e, types, env)
+				if root == nil {
+					return nil, nil, nil
+				}
+			} else if out.class == layoutDecimal {
 				root = probe.decimalArithmetic(e, types, env, out)
 				if root == nil {
 					return nil, nil, nil

@@ -214,19 +214,3 @@ func (p *decimalExtrema) write(dst *batchColumn, at, i int, plan aggPlan, digits
 		}
 	}
 }
-
-// Row execution resumes with independent values, including at spill.
-func (op *pendingReduction) groupValue(i int) Value {
-	if op.decimal == nil {
-		return *op.committed.at(i)
-	}
-	v, seen := op.decimal.winner(i, op.plan)
-	if !seen {
-		return NullValue()
-	}
-	if v == signedWords(int64(v.lo)) {
-		return decimalValueSlot(int64(v.lo), op.decimal.scale)
-	}
-	neg, mag := v.signedMagnitude()
-	return DecimalValue(decimalFromWide(neg, mag, int32(op.decimal.scale)))
-}

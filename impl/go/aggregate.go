@@ -270,7 +270,7 @@ const (
 type aggSpec struct {
 	plan    aggPlan
 	operand *rExpr
-	// Resolved input to a numeric expression aggregate, before SUM/AVG widening.
+	// Resolved input to a typed expression aggregate, before any SUM/AVG widening.
 	operandScalar *scalarType
 	distinct      bool
 	// filter is the resolved FILTER (WHERE cond) boolean predicate (SUM(x) FILTER (WHERE cond) —

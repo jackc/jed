@@ -1,0 +1,69 @@
+# Grouped UTF-8 winners across batches, typed output and row replay.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.limit, query.cte, query.comparison_order, query.set_returning, types.i32, types.text, null.three_valued, expr.text_concat, expr.case, expr.arithmetic
+
+statement ok
+CREATE TABLE labels (id i32 PRIMARY KEY, k i32, s text)
+
+statement ok
+INSERT INTO labels SELECT g,g%521,CASE WHEN g%521=0 THEN NULL WHEN g%521=1 THEN CASE WHEN g>1042 THEN '' ELSE 'café' END WHEN g%521=2 THEN CASE WHEN g>521 THEN '東京東京東a' ELSE '東京東京東' END WHEN g<=521 THEN 'middle of the alphabet' WHEN g<=1042 THEN 'a' ELSE 'z' END FROM generate_series(1,1563) g
+
+# Empty text wins after two batches of nonempty text. Two labels
+# differ only in the byte following a 15-byte prefix.
+query IITT nosort
+SELECT k,count(s),'['||min(s)||']',max(s) FROM labels GROUP BY k ORDER BY k LIMIT 4
+----
+0
+0
+NULL
+NULL
+1
+3
+[]
+café
+2
+3
+[東京東京東]
+東京東京東a
+3
+3
+[a]
+z
+
+# Reverse the input order and compare computed spans on a CTE.
+query ITT nosort
+WITH c AS MATERIALIZED (SELECT k,s FROM labels ORDER BY id DESC) SELECT k,max(s||'!'),min(s||'!') FROM c GROUP BY k ORDER BY k LIMIT 4
+----
+0
+NULL
+NULL
+1
+café!
+!
+2
+東京東京東a!
+東京東京東!
+3
+z!
+a!
+
+# A computed key and the first computed operand have independent NULLs.
+# COUNT and both bounds read the same nullable expression.
+query IITT nosort
+SELECT k+0,count(s||'!'),min(s||'!'),max(s||'!') FROM labels GROUP BY k+0 ORDER BY k+0 LIMIT 4
+----
+0
+0
+NULL
+NULL
+1
+3
+!
+café!
+2
+3
+東京東京東!
+東京東京東a!
+3
+3
+a!
+z!

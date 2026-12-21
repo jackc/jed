@@ -229,6 +229,17 @@ func (l *paxLeaf) acceptsTyped(column int, class layoutClass) bool {
 	return r.body != nil && !r.isFOR && !r.elided
 }
 
+func (t *typedExpressions) reads(column int) bool {
+	if t != nil {
+		for _, in := range t.inputs {
+			if in.column == column {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (p *typedExpressions) accepts(l *paxLeaf) bool {
 	for _, in := range p.inputs {
 		if !l.acceptsTyped(in.column, p.batch.columns[in.expr.slot].class) {

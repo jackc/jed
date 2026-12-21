@@ -13587,3 +13587,88 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), tag text)",
   "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, CASE WHEN g%23=0 THEN NULL ELSE '東京-' || (g%991)::text END FROM generate_series(1,100000) g"
 ]
+
+[[bench]]
+name = "control_textwin_single"
+description = "Group a single short UTF-8 minimum across 16384 keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(tag) FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6426
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, tag text)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%23=0 THEN NULL ELSE '東京-' || (g%991)::text END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_textwin_pair"
+description = "Group short UTF-8 extrema across 16384 keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(tag),max(tag) FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6427
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, tag text)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%23=0 THEN NULL ELSE '東京-' || (g%991)::text END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_textwin_long"
+description = "Replace long UTF-8 winners across 16384 keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(tag),max(tag) FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6428
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, tag text)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%23=0 THEN NULL ELSE '東京-' || repeat('abc',16) || (g%991)::text END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_textwin_mixed"
+description = "Grow and shrink grouped text winners across batches"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(tag),max(tag) FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6429
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, tag text)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%23=0 THEN NULL ELSE CASE WHEN g<=16384 THEN repeat('m',80) WHEN g<=32768 THEN 'a' WHEN g<=49152 THEN 'z' WHEN g<=65536 THEN '' ELSE '東京-' || (g%991)::text END END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_textwin_expr"
+description = "Group computed text extrema using reused expression scratch"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(tag||'-label'),max(tag||'-label') FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6430
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, tag text)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%23=0 THEN NULL ELSE '東京-' || (g%991)::text END FROM generate_series(1,100000) g"
+]
