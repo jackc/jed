@@ -1,5 +1,5 @@
 # Grouped UTF-8 winners across batches, typed output and row replay.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.limit, query.cte, query.comparison_order, query.set_returning, types.i32, types.text, null.three_valued, expr.text_concat, expr.case, expr.arithmetic
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.limit, query.cte, query.comparison_order, query.set_returning, types.i32, types.text, null.three_valued, expr.text_concat, expr.case, expr.arithmetic, resource.cost_metering
 
 statement ok
 CREATE TABLE labels (id i32 PRIMARY KEY, k i32, s text)
@@ -67,3 +67,30 @@ café!
 3
 a!
 z!
+
+# A five-byte minimum and an eight-byte maximum trade places in
+# character count. Change both winners after several batch boundaries.
+statement ok
+CREATE TABLE widths (id i32 PRIMARY KEY, k i32, s text)
+
+statement ok
+INSERT INTO widths SELECT g,g%2,CASE WHEN g%11=0 THEN NULL WHEN g=513 THEN '🦊🦊' WHEN g=777 THEN 'aaaaa' WHEN g%4=0 THEN '東京駅' WHEN g%4=1 THEN 'abcdefg' WHEN g%4=2 THEN '🍎🍎' ELSE 'ééééé' END FROM generate_series(1,1025) g
+
+# cost: 7939
+query TTI nosort
+SELECT min(s),max(s),count(s) FROM widths
+----
+aaaaa
+🦊🦊
+932
+
+# cost: 9658
+query ITT nosort
+WITH t AS MATERIALIZED (SELECT k,s FROM widths) SELECT k,min(s),max(s) FROM t GROUP BY k ORDER BY k
+----
+0
+東京駅
+🍎🍎
+1
+aaaaa
+🦊🦊

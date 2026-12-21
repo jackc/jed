@@ -591,6 +591,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     packs short values into shared buffers owned by the relation.
     [Retained text spans](spec/design/go-typed-execution.md#compact-text-spans-in-retained-blocks)
     use block-local offsets for short text.
+    [Text extrema](spec/design/go-typed-execution.md#character-counts-for-typed-text-extrema)
+    meter comparisons directly on validated UTF-8 spans.
 
 ---
 

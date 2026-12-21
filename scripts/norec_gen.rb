@@ -8059,6 +8059,13 @@ def gen_leaf_text_group(seed)
   ["k", "k || ''"].each do |arg|
     q(out, "IITT", "SELECT n,count(#{arg}),min(#{arg}),max(#{arg}) FROM t WHERE n >= 0 OR k LIKE '東%' GROUP BY n ORDER BY n", expected)
   end
+  # The same UTF-8 prefix preserves the order of all non-NULL inputs.
+  # Move it across MIN and MAX, varying its length across word boundaries.
+  prefix = "🦊é東" * (1 + seed % 5)
+  labels = rows.filter_map { |_, key, _, _| prefix + key if key }
+  ["min('#{prefix}'||k),max('#{prefix}'||k)", "'#{prefix}'||min(k),'#{prefix}'||max(k)"].each do |pair|
+    q(out, "TT", "SELECT #{pair} FROM t", labels.minmax)
+  end
   out.join("\n") + "\n"
 end
 

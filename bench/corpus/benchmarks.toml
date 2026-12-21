@@ -13842,3 +13842,88 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, tag text)",
   "INSERT INTO readings SELECT g, CASE WHEN g%23=0 THEN NULL ELSE 'shipment-' || ((g*7919)%10007)::text END FROM generate_series(1,10000) g"
 ]
+
+[[bench]]
+name = "control_textwidth_wide"
+description = "Compare similar widths of multibyte text in a whole-table fold"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(tag),max(tag),count(tag) FROM readings"
+warmup = 3
+iterations = 11
+seed = 6441
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, tag text)",
+  "INSERT INTO readings SELECT g, g%64, (g%991)::text || repeat('東京',16) FROM generate_series(1,25000) g"
+]
+
+[[bench]]
+name = "control_textwidth_group"
+description = "Compare similar widths of multibyte text across 64 groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(tag),max(tag),count(tag) FROM readings GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 6442
+expect_rows_per_iter = 64
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, tag text)",
+  "INSERT INTO readings SELECT g, g%64, (g%991)::text || repeat('東京',16) FROM generate_series(1,25000) g"
+]
+
+[[bench]]
+name = "control_textwidth_bounds"
+description = "Compare short candidates with two long UTF-8 winners per group"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(tag),max(tag),count(tag) FROM readings GROUP BY k ORDER BY k"
+warmup = 3
+iterations = 11
+seed = 6443
+expect_rows_per_iter = 64
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, tag text)",
+  "INSERT INTO readings SELECT g, g%64, CASE WHEN g<=64 THEN repeat('🦊',120) WHEN g<=128 THEN repeat('a',480) WHEN g%23=0 THEN NULL ELSE 'm-' || (g%991)::text END FROM generate_series(1,50000) g"
+]
+
+[[bench]]
+name = "control_textwidth_ascii"
+description = "Compare ASCII extrema across partial words"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(tag),max(tag),count(tag) FROM readings"
+warmup = 3
+iterations = 11
+seed = 6444
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, tag text)",
+  "INSERT INTO readings SELECT g, g%64, 'tag-' || (g%991)::text || repeat('abc',13) FROM generate_series(1,50000) g"
+]
+
+[[bench]]
+name = "control_textwidth_ties"
+description = "Repeat equal extrema from dictionary text with NULLs"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(tag),max(tag),count(tag) FROM readings"
+warmup = 3
+iterations = 11
+seed = 6445
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, tag text)",
+  "INSERT INTO readings SELECT g, g%64, CASE WHEN g%23=0 THEN NULL ELSE '東京駅' END FROM generate_series(1,100000) g"
+]

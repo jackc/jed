@@ -2,7 +2,9 @@ package jed
 
 import (
 	"math"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestPendingGroupPositions(t *testing.T) {
@@ -114,5 +116,65 @@ func TestPendingTextWinnerOwnership(t *testing.T) {
 	}
 	if got := cols[0].text[0]; string(got) != "鳥" || &got[0] != &op.text.at(0).span()[0] || op.groupValue(0).str() != "鳥" {
 		t.Fatal("typed output and row replay must use the committed winner")
+	}
+}
+
+// Place each UTF-8 sequence across every possible word boundary.
+// The shorter span in bytes can be the longer one in code points.
+func TestPendingTextWidths(t *testing.T) {
+	samples := []string{"", "x", "é", "東", "🦊", "e\u0301", "abcd", "abcde", "🦊🦊", strings.Repeat("a", 128), strings.Repeat("東京🦊", 100)}
+	for pad := range 16 {
+		for tail := range 8 {
+			samples = append(samples, strings.Repeat("x", pad)+"é東🦊"+strings.Repeat("a", tail))
+		}
+	}
+	for _, cur := range samples {
+		cached := -1
+		count := utf8.RuneCountInString(cur)
+		if got := textCodePoints([]byte(cur)); got != count {
+			t.Fatalf("width of %.32q = %d, want %d", cur, got, count)
+		}
+		for _, v := range samples {
+			want := min(count, utf8.RuneCountInString(v))
+			for _, cache := range []*int{nil, &cached} {
+				if got := textCompareWidth([]byte(cur), []byte(v), cache); got != want || cached != -1 && cached != count {
+					t.Fatalf("width of %.32q and %.32q = %d, want %d, cached %d", cur, v, got, want, cached)
+				}
+			}
+		}
+	}
+}
+
+// Compare each probe's exact charge with ordinary row execution. A
+// replacement, a tie and a skipped row all affect the next comparison.
+func TestPendingTextWidthCharges(t *testing.T) {
+	var input batchColumn
+	input.init(layoutVarbytes)
+	values := []Value{TextValue("東京"), TextValue("abcdefgh"), NullValue(), TextValue("🐈🐈🐈"), TextValue("café"), TextValue("café"), TextValue(""), TextValue("zzzzzzzzzz"), TextValue("🦊"), TextValue("ab"), TextValue("東")}
+	for _, plan := range []aggPlan{planMin, planMax} {
+		probe := pendingReductions{ops: []pendingReduction{{plan: plan, computed: &input}}}
+		got, want := &acc{plan: plan}, &acc{plan: plan}
+		m, rows := newMeter(), newMeter()
+		for batch := range 3 {
+			clear(input.nulls[:])
+			var active [4]uint64
+			for i := range typedBatchRows {
+				v := values[(i+batch)%len(values)]
+				input.put(i, v)
+				if i%5 == 1 && batch == 0 || i%13 == 7 {
+					continue
+				}
+				active[i/64] |= uint64(1) << (63 - i%64)
+				if err := want.fold(v, rows); err != nil {
+					t.Fatal(err)
+				}
+			}
+			accs := []*acc{got}
+			probe.prepare(active, accs, nil)
+			probe.commit(accs, nil, m)
+			if got.cur.str() != want.cur.str() || m.Accrued != rows.Accrued {
+				t.Fatalf("plan %v batch %d: got %q cost %d, want %q cost %d", plan, batch, got.cur.str(), m.Accrued, want.cur.str(), rows.Accrued)
+			}
+		}
 	}
 }

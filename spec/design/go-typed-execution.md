@@ -3615,3 +3615,82 @@ UTF-8 rune counting in the text extrema comparisons accounted for
 
 [Shared cases](../conformance/suites/query/typed_text_cte.test) cover
 aliases that diverge within a block and independent all-NULL readers.
+
+## Character counts for typed text extrema
+
+The [comparison charge](cost.md#varlen_compare--a-text--bytea-comparisons-length-scaled-byte-scan)
+needs only the smaller code-point count. On validated UTF-8 spans,
+count character starts directly. Each byte whose high bits are 10
+continues the preceding character, even at a word boundary. If one
+span contains N characters, a second span of at least 4N bytes must
+contain at least N characters. An empty winner incurs no extra
+comparison charge.
+
+Whole-table folds remember the winner's exact count within a batch.
+Invalidate it on replacement. A length bound never enters this cache.
+Grouped folds count the shorter byte span first without allocating
+per-group state. Both can skip the long span when byte lengths alone
+prove the bound.
+
+Keep this calculation separate from byte ordering and payload admission.
+The first non-NULL value still wins without a comparison. Subsequent
+values pay the same charge in the same order, including ties, duplicate
+aggregates and comparisons against an imported prefix. Leave collated
+text and the ordinary row evaluator on their existing paths.
+
+### Measurements for character counts
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-21/textwidth-groups.tsv)
+compare b0b272d6c with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. The medians below use three warmups per run. The mixed
+CTE used 10 measured executions per run, the five new cases used 24,
+and the two high-cardinality cases used 16. All 120 comparisons matched
+checksums, row counts, iteration counts and fingerprints.
+
+| Text MIN and MAX | Before ms | After ms | Speedup | Allocations before → after |
+|---|---:|---:|---:|---:|
+| Mixed-width CTE, 50,000 rows | 34.42 | 2.43 | 14.18× | 48,673 → 1,284 |
+| Short candidates and long winners, 64 groups | 16.59 | 1.48 | 11.20× | 48,547 → 715 |
+| Similar multibyte widths, whole table | 7.89 | 1.85 | 4.27× | 100,870 → 874 |
+| Similar multibyte widths, 64 groups | 8.35 | 2.71 | 3.08× | 100,582 → 838 |
+| ASCII with partial words | 3.36 | 1.47 | 2.28× | 42 → 42 |
+| Repeated dictionary value | 3.26 | 1.60 | 2.05× | 40 → 40 |
+| Short winners, 16,384 groups | 6.38 | 5.15 | 1.24× | 593 → 593 |
+| Long winners, 16,384 groups | 11.21 | 7.59 | 1.48× | 36,116 → 36,116 |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/textwidth-traces.tsv)
+matched comparison counts and extra comparison units in every case.
+The mixed CTE kept 95,652 comparisons and 243,160 extra units. Reusing
+46,581 counts and skipping 95,068 counts by length bounds reduced the
+bytes presented to the counter from 57,782,532 to 563,222. Total
+allocated bytes fell from 62.38 MB to 1.73 MB per query. The 64-group
+long-winner case skipped one count on every comparison. Even when
+both widths were needed, counting UTF-8 continuation bytes directly
+avoided the non-ASCII suffix copy in Go 1.28rc1's utf8.RuneCount.
+
+For the mixed CTE the old counter accounted for 97.0% of sampled bytes
+and 95.0% of cumulative CPU samples. The new width calculation had no
+sampled allocations and accounted for 6.0% of CPU samples. Allocation
+profiles sampled every 2,048 bytes over 20 executions, subtracting the
+warmup snapshot. CPU profiles covered 60 and 600 measured executions
+respectively. The executable's code section grew by 800 bytes.
+
+[An initial trial](../../bench/go-row-materialization/results/2026-12-21/textwidth-trial.tsv)
+compared counting with length bounds against eagerly remembering widths
+within a batch without those bounds. The latter saved 14.6% on the
+whole-table multibyte case but took 145% longer on the grouped long
+winners and added 2 KiB per grouped extremum. The final code combines a
+single local cache for each whole-table fold with bounds for both paths.
+[A second trial](../../bench/go-row-materialization/results/2026-12-21/textwidth-tails.tsv)
+added a four-byte step after the eight-byte loop. It saved 6.2% on
+grouped dictionary values of six or seven bytes. Repeated nine-byte
+ties took 6.9% longer than the eight-byte-only variant.
+
+The filtered CTE chain and a fixed-decimal control took 5.5% and 1.9%
+longer respectively in the main comparison. In [six longer pairs](../../bench/go-row-materialization/results/2026-12-21/textwidth-recheck.tsv)
+at 120 executions per run the chain took 1.4% less time and the
+decimal control took 1.0% longer. Neither changed allocation counts.
+
+[Shared cases](../conformance/suites/query/typed_text_extrema.test)
+pin the charges for whole-table and grouped queries when short byte
+strings contain more characters than long ones.
