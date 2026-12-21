@@ -55,7 +55,8 @@ type denseColumn struct {
 	stats16  denseVector[groupStats[uint16]]
 	stats32  denseVector[groupStats[uint32]]
 	stats64  denseVector[groupStats[uint64]]
-	decimals []int
+	floats   *floatReductions
+	decimals []denseDecimal
 	width    int
 }
 
@@ -74,22 +75,22 @@ func (s groupStats[T]) widen() groupStats[uint64] {
 // Both the direct and hash indexes produce dense, first-seen ordinals.
 // Promotion changes only key lookup. Compact statistics stay in place.
 type denseGroups struct {
-	hash      *groupHash
-	n         int // committed ordinals, including the imported prefix
-	blocks    []*denseBlock
-	committed bool
-	liveAccs  bool  // floating-point folds need the original group prefix
-	growth    int64 // actual change in decimal state bytes this batch
-	scratch   []*acc
-	null      int
-	slots     *[denseKeySlots]denseSlot
-	prefix    int // existing row groups at promotion
-	pending   [256]Value
-	ids       [256]int
-	selected  [4]uint64
-	stars     []groupCount
-	counts    denseVector[int64]
-	columns   []denseColumn
+	hash         *groupHash
+	n            int // committed ordinals, including the imported prefix
+	blocks       []*denseBlock
+	committed    bool
+	floatResults []*denseColumn // indexed by aggregate slot for overflow order
+	growth       int64          // actual change in decimal state bytes this batch
+	scratch      []*acc
+	null         int
+	slots        *[denseKeySlots]denseSlot
+	prefix       int // existing row groups at promotion
+	pending      [256]Value
+	ids          [256]int
+	selected     [4]uint64
+	stars        []groupCount
+	counts       denseVector[int64]
+	columns      []denseColumn
 }
 
 // Float32 and float64 use the same normalized 64-bit lookup words.
@@ -153,7 +154,6 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 	byColumn := make(map[int]int)
 	for i, spec := range p.specs {
 		if p.extrema != nil && p.extrema.handles(i) {
-			d.liveAccs = true
 			continue
 		}
 		if spec.plan == planCountStar || spec.plan == planCount && leafTextKey(&p.types[spec.operand.index]) {
@@ -180,14 +180,13 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 		}
 		c := &d.columns[j]
 		if spec.plan == planSumDecimal || spec.plan == planAvg {
-			d.liveAccs = true
-			c.decimals = append(c.decimals, i)
+			c.decimals = append(c.decimals, denseDecimal{spec: i})
 		} else {
 			c.specs = append(c.specs, i)
 		}
 		c.values = c.values || spec.plan != planCount
-		d.liveAccs = d.liveAccs || c.floating && c.values
 	}
+	p.bindLive(groups)
 }
 
 // The first batch exceeding the mask limit reuses its WHERE result. Only
@@ -349,7 +348,7 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMet
 		} else {
 			nulls, at = native.nulls[:], 0
 		}
-		if c.floating && c.values {
+		if c.floats != nil {
 			var scratch [256]float64
 			values := scratch[:n]
 			if native != nil {
@@ -395,13 +394,15 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMet
 		if len(c.specs) != 0 {
 			c.stats64 = scatterInteger(d, c.stats64, c.values, nulls, at, values[:n])
 		}
-		for _, spec := range c.decimals {
+		for k := range c.decimals {
+			op := &c.decimals[k]
+			op.stats = op.stats.grow(d.n)
 			for j := 0; j < n; j += 64 {
 				present := d.selected[j/64] &^ leafBitmapWord(nulls, at+j)
 				for active := bits.Reverse64(present); active != 0; active &= active - 1 {
 					i := j + bits.TrailingZeros64(active)
-					a := d.live(d.ids[i])[spec]
-					before := accVariableBytes(a)
+					a := op.stats.at(d.ids[i])
+					before := a.sum.groupBytes()
 					// Integer sums use the restored order words at scale zero.
 					// A fixed decimal supplies both words at its declared scale.
 					v := signedWords(int64(values[i] ^ 1<<63))
@@ -412,10 +413,11 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMet
 							v = r.decimalWords(first + i)
 						}
 					}
-					if err := a.addSlot(v, c.scale, m); err != nil {
+					if err := a.sum.addSlot(v, c.scale, m); err != nil {
 						return err
 					}
-					d.growth += accVariableBytes(a) - before
+					a.count++
+					d.growth += a.sum.groupBytes() - before
 				}
 			}
 		}
@@ -479,7 +481,7 @@ func (p *groupFold) materializeDense(groups *[]laneGroup, register func(int), m 
 	*groups = slices.Grow(*groups, d.n-d.prefix)
 	for i := range d.n {
 		if i >= d.prefix {
-			*groups = append(*groups, d.groupAt(i, true))
+			*groups = append(*groups, d.groupAt(i))
 			register(i)
 		}
 		g := &(*groups)[i]
@@ -490,8 +492,8 @@ func (p *groupFold) materializeDense(groups *[]laneGroup, register func(int), m 
 	return nil
 }
 
-// Fixed-size groups created during the dense fold share scratch accumulators
-// at emission. Earlier groups, decimals and float folds keep their own prefix state.
+// A single scratch set serves the entire suffix. Keep the float pointers
+// across resets. Each running total is overwritten before finalization.
 func (p *groupFold) finalAccs(i int, g *laneGroup, zone zoneRef, m *costMeter) ([]*acc, error) {
 	a := g.accs
 	if a == nil {
@@ -500,7 +502,7 @@ func (p *groupFold) finalAccs(i int, g *laneGroup, zone zoneRef, m *costMeter) (
 		}
 		a = p.dense.scratch
 		for _, x := range a {
-			*x = acc{plan: x.plan, collation: x.collation}
+			*x = acc{plan: x.plan, collation: x.collation, floatSum: x.floatSum}
 		}
 	}
 	if err := p.mergeDense(i, g, a, m); err != nil {
@@ -539,9 +541,32 @@ func (p *groupFold) mergeDense(i int, g *laneGroup, accs []*acc, m *costMeter) e
 			accs[j.spec].count += *d.counts.at(i)
 		}
 	}
+	if t := p.extrema; t != nil {
+		for k := range t.ops {
+			op := &t.ops[k]
+			a := accs[op.spec]
+			v := *op.committed.at(i)
+			if op.plan == planCount {
+				a.count = v.num
+			} else {
+				a.cur, a.hasCur = v, !v.IsNull()
+			}
+		}
+	}
 	for k := range d.columns {
 		c := &d.columns[k]
-		if len(c.specs) == 0 || c.floating && c.values {
+		for j := range c.decimals {
+			op := &c.decimals[j]
+			op.stats.at(i).restore(accs[op.spec])
+		}
+		if c.floats != nil {
+			s := c.floats.stats.at(i)
+			for _, j := range c.specs {
+				s.restore(accs[j], c.width)
+			}
+			continue
+		}
+		if len(c.specs) == 0 {
 			continue
 		}
 		s := c.statsAt(i)

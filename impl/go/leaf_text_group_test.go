@@ -53,7 +53,7 @@ func TestLeafTextGroupBinding(t *testing.T) {
 			if p.keyBytes != wantBytes {
 				t.Fatalf("page %d: reserved %d bytes, want %d", page, p.keyBytes, wantBytes)
 			}
-			p.commitGroups(zoneRef{})
+			p.commitGroups()
 			if err := p.accumulate(&l, span[0], span[1], groups, m); err != nil {
 				t.Fatal(err)
 			}
@@ -152,7 +152,7 @@ func TestLeafTextGroupRejectedSuffix(t *testing.T) {
 	f.startDense(groups, []paxRegion{{}})
 	f.internText([]byte(""), 1)
 	f.internText([]byte("東京"), 1)
-	f.commitGroups(zoneRef{})
+	f.commitGroups()
 	f.dense.committed = true
 	f.added = 0
 	f.internText(nil, f.dense.n)

@@ -46,7 +46,7 @@ func TestLeafMultiGroupOrdinals(t *testing.T) {
 				t.Fatalf("page %d row %d group %d, want %d", page, i, p.dense.ids[i], id)
 			}
 		}
-		p.commitGroups(zoneRef{})
+		p.commitGroups()
 		if err := p.accumulate(&l, 0, 7, groups, m); err != nil {
 			t.Fatal(err)
 		}

@@ -198,7 +198,7 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 		return false
 	}
 	r.cost += g.keyExprs.cost
-	f := &groupFold{specs: g.plan.aggSpecs, types: r.operands}
+	f := &groupFold{specs: g.plan.aggSpecs, types: r.operands, extrema: r.extrema}
 	f.initBatchIndex(&g.keyExprs, &r.batch, g.plan.groupKeys)
 	d := f.initDense()
 	bySlot := make(map[int]int)
@@ -209,7 +209,6 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 		}
 		plan := r.plan.aggSpecs[i].plan
 		if r.extrema != nil && r.extrema.handles(i) {
-			d.liveAccs = true
 			continue
 		}
 		if plan == planAvg || plan == planSumDecimal {
@@ -223,10 +222,9 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 			t := &r.operands[i]
 			d.columns = append(d.columns, denseColumn{
 				native: &r.batch.columns[x.slot], index: i, width: 8, values: true,
-				fixed: fixedDecimalColumn(t), scale: t.DecScale, decimals: []int{i},
+				fixed: fixedDecimalColumn(t), scale: t.DecScale, decimals: []denseDecimal{{spec: i}},
 			})
 			f.decimalGrowth += decimalPrefixBytes(&r.operands[i])
-			d.liveAccs = true
 			continue
 		}
 		k, ok := bySlot[x.slot]
@@ -243,8 +241,8 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 		c := &d.columns[k]
 		c.specs = append(c.specs, i)
 		c.values = c.values || plan != planCount
-		d.liveAccs = d.liveAccs || c.floating && c.values
 	}
+	f.bindLive(nil)
 	g.fold = f
 	return true
 }
@@ -278,7 +276,7 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 		return false
 	}
 	g.resident += delta
-	f.commitGroups(g.env.exec.session.timeZone)
+	f.commitGroups()
 	return true
 }
 

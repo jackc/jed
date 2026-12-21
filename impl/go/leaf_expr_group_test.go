@@ -53,7 +53,7 @@ func TestLeafGroupExprPreflight(t *testing.T) {
 			if p.kept != 3 || p.added != 2 || p.pendingGroup(0).key.num != 5 || p.pendingGroup(1).key.num != 2 || p.dense.ids[3] != 0 {
 				t.Fatal("wrong selected key ordinals")
 			}
-			p.commitGroups(zoneRef{})
+			p.commitGroups()
 			if err := p.accumulate(l, 0, 4, nil, m); err != nil {
 				t.Fatal(err)
 			}
@@ -200,7 +200,7 @@ func TestLeafGroupTextKeyPrefix(t *testing.T) {
 	if !p.eligible(l) || !p.prepare(l, 1, 6, groups, nil, -1, newMeter()) || p.added != 1 {
 		t.Fatal("failed to import text prefix")
 	}
-	p.commitGroups(zoneRef{})
+	p.commitGroups()
 	if got := [5]int(p.dense.ids[:5]); got != [5]int{0, 1, 2, 0, 2} || p.charge != 10*(costs.OperatorEval+costs.ScalarByte+costs.HashKey) || p.keyBytes != 2 {
 		t.Fatalf("ordinals %v cost %d size %d", got, p.charge, p.keyBytes)
 	}

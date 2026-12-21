@@ -30,12 +30,20 @@ func signedWords(v int64) u128 {
 // The logical coefficient at a negative scale includes the trailing zeros.
 // Charge the exact prefix before doing any potentially large expansion.
 func (a *acc) addSlot(words u128, scale int16, m *costMeter) error {
-	neg, mag := words.signedMagnitude()
-	display := uint32(max(scale, 0))
-	if err := a.beginDecimal(slotDigits(mag, scale), display, m); err != nil {
+	if err := a.sumDec.addSlot(words, scale, m); err != nil {
 		return err
 	}
-	if a.sumDec.wide == nil {
+	a.markDecimal()
+	return nil
+}
+
+func (s *decimalSum) addSlot(words u128, scale int16, m *costMeter) error {
+	neg, mag := words.signedMagnitude()
+	display := uint32(max(scale, 0))
+	if err := s.begin(slotDigits(mag, scale), display, m); err != nil {
+		return err
+	}
+	if s.wide == nil {
 		v, ok := mag, true
 		if scale < 0 && !mag.isZero() {
 			shift := int(-scale)
@@ -44,11 +52,11 @@ func (a *acc) addSlot(words u128, scale int16, m *costMeter) error {
 				v, ok = mulU128(mag, pow10U128[shift])
 			}
 		}
-		if ok && a.sumDec.addSmall(v, neg, display) {
+		if ok && s.addSmall(v, neg, display) {
 			return nil
 		}
 	}
-	a.sumDec.addLimbs(decimalFromWide(neg, mag, int32(scale)))
+	s.addLimbs(decimalFromWide(neg, mag, int32(scale)))
 	return nil
 }
 
@@ -345,19 +353,18 @@ func decimalPrefixBytes(t *colType) int64 {
 
 // Extrema compare coefficients at one scale. Track the exact size change
 // on each replacement, but construct a Decimal only for the final winner.
-func (op *pendingReduction) decimalStep(input *batchColumn, row, slot int, accs []*acc) int64 {
+func (op *pendingReduction) decimalStep(input *batchColumn, row, slot int, cur Value) int64 {
 	var prior u128
 	pos := op.pending[slot]
 	if pos != 0 {
 		prior = input.words(int(pos - 1))
-	} else if accs != nil && accs[op.spec].hasCur {
+	} else if !cur.IsNull() {
 		var ok bool
-		prior, ok = accs[op.spec].cur.decimal().signedCoefficient(int32(input.decScale))
+		prior, ok = cur.decimal().signedCoefficient(int32(input.decScale))
 		if !ok {
 			// Replay can leave an exact computed winner outside the slot's
 			// signed range. At the same scale its sign decides the order
 			// against every representable candidate.
-			cur := accs[op.spec].cur
 			if cur.decimal().neg == (op.plan == planMin) {
 				return 0
 			}

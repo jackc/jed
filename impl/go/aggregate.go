@@ -981,30 +981,8 @@ func (a *acc) finalize(m *costMeter) (Value, error) {
 			return NullValue(), err
 		}
 		return DecimalValue(d), nil
-	case planSumFloat32:
-		f, ok, err := a.floatSum.sumF32()
-		if err != nil || !ok {
-			return NullValue(), err
-		}
-		return Float32Value(f), nil
-	case planSumFloat64:
-		f, ok, err := a.floatSum.sumF64()
-		if err != nil || !ok {
-			return NullValue(), err
-		}
-		return Float64Value(f), nil
-	case planAvgFloat32:
-		f, ok, err := a.floatSum.avgF32()
-		if err != nil || !ok {
-			return NullValue(), err
-		}
-		return Float32Value(f), nil
-	case planAvgFloat64:
-		f, ok, err := a.floatSum.avgF64()
-		if err != nil || !ok {
-			return NullValue(), err
-		}
-		return Float64Value(f), nil
+	case planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64:
+		return a.floatSum.finalize(a.plan)
 	case planJsonbAgg, planJsonAgg, planJsonbAggStrict, planJsonAggStrict:
 		// json_agg/jsonb_agg: NULL over an empty (zero-row) group; else the JSON array (json: PG's
 		// ", "-joined element texts; jsonb: the canonical array). A non-empty group the strict filter
@@ -2577,27 +2555,28 @@ func foldDecimal(v Value, buf *[3]uint32) Decimal {
 // making the trap order-independent (spec/design/decimal.md §2, determinism.md §7);
 // an average's final divide brings the value back in range. in is read, never kept.
 func (a *acc) addDecimal(in Decimal, m *costMeter) error {
-	if err := a.beginDecimal(in.precision(), in.scale, m); err != nil {
+	if err := a.sumDec.begin(in.precision(), in.scale, m); err != nil {
 		return err
 	}
 	a.sumDec.add(in)
+	a.markDecimal()
 	return nil
 }
 
 // Both decoded and fixed-slot operands enter at the same prefix checkpoint.
 // Once admitted, uncapped addition cannot fail.
-func (a *acc) beginDecimal(digits, scale uint32, m *costMeter) error {
-	work := workLinearDigits(a.sumDec.precision(), a.sumDec.scale, digits, scale)
+func (s *decimalSum) begin(digits, scale uint32, m *costMeter) error {
+	work := workLinearDigits(s.precision(), s.scale, digits, scale)
 	m.Charge(costs.DecimalWork * (work - 1))
-	if err := m.Step(); err != nil {
-		return err
-	}
+	return m.Step()
+}
+
+func (a *acc) markDecimal() {
 	if a.plan == planAvg {
 		a.count++
 	} else {
 		a.seen = true
 	}
-	return nil
 }
 
 // aggMark is how far an aggCtx's collections had grown — the aggregates, window functions, window

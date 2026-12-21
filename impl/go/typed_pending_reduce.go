@@ -25,7 +25,8 @@ type pendingReduction struct {
 	computed   *batchColumn
 	// One slot per group touched in this batch. For extrema, zero keeps
 	// the previous winner and i+1 borrows input i. COUNT stores a count.
-	pending [typedBatchRows]uint16
+	pending   [typedBatchRows]uint16
+	committed denseVector[Value] // grouped winner or count, indexed by ordinal
 }
 
 func textAggregate(s *aggSpec, typ *colType) bool {
@@ -70,7 +71,7 @@ func (t *pendingReductions) handles(spec int) bool {
 
 // Compare with the running winner, including one from a previous leaf.
 // Text comparisons charge code points. Payload reservations use bytes.
-func (op *pendingReduction) step(input *batchColumn, row, slot int, accs []*acc) (cost, delta int64) {
+func (op *pendingReduction) step(input *batchColumn, row, slot int, winner Value) (cost, delta int64) {
 	if input.missing(row) {
 		return 0, 0
 	}
@@ -79,14 +80,14 @@ func (op *pendingReduction) step(input *batchColumn, row, slot int, accs []*acc)
 		return 0, 0
 	}
 	if input.class == layoutDecimal {
-		return 0, op.decimalStep(input, row, slot, accs)
+		return 0, op.decimalStep(input, row, slot, winner)
 	}
 	v := input.text[row]
 	var cur []byte
 	if pos := op.pending[slot]; pos != 0 {
 		cur = input.text[pos-1]
-	} else if accs != nil && accs[op.spec].hasCur {
-		cur = []byte(accs[op.spec].cur.str())
+	} else if !winner.IsNull() {
+		cur = []byte(winner.str())
 	}
 	if cur != nil {
 		width := min(utf8.RuneCount(cur), utf8.RuneCount(v))
@@ -143,14 +144,18 @@ func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroup
 				} else {
 					slot--
 				}
-				accs = nil
-				if id < d.n {
-					accs = d.live(id)
-				}
 			}
 			for k := range t.ops {
 				op := &t.ops[k]
-				cost, delta := op.step(op.input(t), row, slot, accs)
+				var winner Value
+				if d != nil {
+					if id := t.ids[slot]; id < d.n {
+						winner = *op.committed.at(id)
+					}
+				} else if accs[op.spec].hasCur {
+					winner = accs[op.spec].cur
+				}
+				cost, delta := op.step(op.input(t), row, slot, winner)
 				t.cost += cost
 				t.delta += delta
 				t.peak = max(t.peak, t.delta)
@@ -181,18 +186,27 @@ func (t *pendingReductions) commit(accs []*acc, d *denseGroups, m *costMeter) {
 	m.Charge(t.cost)
 	for k := range t.ops {
 		op := &t.ops[k]
+		if d != nil {
+			op.committed = op.committed.grow(d.n)
+		}
 		for slot, pos := range op.pending[:t.n] {
 			if pos == 0 {
 				continue
 			}
 			if d != nil {
-				accs = d.live(t.ids[slot])
-			}
-			a := accs[op.spec]
-			if op.plan == planCount {
-				a.count += int64(pos)
+				dst := op.committed.at(t.ids[slot])
+				if op.plan == planCount {
+					*dst = IntValue(dst.num + int64(pos))
+				} else {
+					*dst = op.input(t).value(int(pos - 1))
+				}
 			} else {
-				a.cur, a.hasCur = op.input(t).value(int(pos-1)), true
+				a := accs[op.spec]
+				if op.plan == planCount {
+					a.count += int64(pos)
+				} else {
+					a.cur, a.hasCur = op.input(t).value(int(pos-1)), true
+				}
 			}
 			op.pending[slot] = 0
 		}

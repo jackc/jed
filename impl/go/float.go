@@ -778,6 +778,39 @@ func (a *floatSumAcc) addNumber(f float64) {
 	}
 }
 
+// Both dense results and row accumulators resolve special values,
+// overflow and division at the declared result width.
+func (a *floatSumAcc) finalize(plan aggPlan) (Value, error) {
+	switch plan {
+	case planSumFloat32:
+		f, ok, err := a.sumF32()
+		if err != nil || !ok {
+			return NullValue(), err
+		}
+		return Float32Value(f), nil
+	case planSumFloat64:
+		f, ok, err := a.sumF64()
+		if err != nil || !ok {
+			return NullValue(), err
+		}
+		return Float64Value(f), nil
+	case planAvgFloat32:
+		f, ok, err := a.avgF32()
+		if err != nil || !ok {
+			return NullValue(), err
+		}
+		return Float32Value(f), nil
+	case planAvgFloat64:
+		f, ok, err := a.avgF64()
+		if err != nil || !ok {
+			return NullValue(), err
+		}
+		return Float64Value(f), nil
+	default:
+		panic("unexpected floating aggregate")
+	}
+}
+
 // sumF64 resolves the SUM as a f64 result (the special-value precedence, then the running total).
 // ok=false means the group was empty (→ NULL). A running total that reached ±Inf from finite inputs
 // is a finite-overflow 22003 — a final isInf test is equivalent to a per-add one, since finite + ±Inf

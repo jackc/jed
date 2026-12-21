@@ -567,7 +567,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     [Single text keys](spec/design/go-typed-execution.md#retained-text-group-representatives)
     retain typed representatives through group finalization.
     [Dense folds](spec/design/go-typed-execution.md#compact-dense-group-state)
-    retain keys and aggregate state by ordinal until row replay.
+    retain keys and [live reductions](spec/design/go-typed-execution.md#compact-live-aggregate-state)
+    by ordinal until row replay.
 
 ---
 

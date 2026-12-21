@@ -7814,6 +7814,18 @@ def gen_leaf_expr_group(seed)
       q(out, types, sql, expected)
     end
   end
+  # Use pairs of exactly representable inputs so AVG is exact too.
+  # Cross an output block boundary with NULL-only and mixed groups.
+  pairs = rows.take(1042).group_by { |r| r.first % 521 }
+  expected = pairs.sort.drop(249).take(17).flat_map do |key, rs|
+    xs = rs.filter_map { |r| r[3] }
+    [key, xs.size, xs.empty? ? nil : xs.sum, xs.empty? ? nil : xs.sum.fdiv(xs.size), *xs.minmax].map(&str)
+  end
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    sql = "SELECT id%521, count(x)#{filter}, sum(x), avg(x), min(x), max(x) " \
+          "FROM t WHERE id<1042 GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249"
+    q(out, "IIRRRR", sql, expected)
+  end
   # An ABS around the CASE takes the ordinary predicate path. Check
   # selection before OFFSET and projection, including NULL concatenation.
   prefix = seed.even? ? "ab" : "north"

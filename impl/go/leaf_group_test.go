@@ -203,7 +203,7 @@ func TestLeafGroupDenseOrdinals(t *testing.T) {
 				t.Fatalf("wrong key or ordinal at %d", start+i)
 			}
 		}
-		p.commitGroups(zoneRef{})
+		p.commitGroups()
 		if err := p.accumulate(l, 0, 256, groups, m); err != nil {
 			t.Fatal(err)
 		}
@@ -283,7 +283,7 @@ func TestLeafGroupHashOrdinals(t *testing.T) {
 					t.Fatalf("pass=%d ordinal=%d want %d", pass, id, i)
 				}
 			}
-			p.commitGroups(zoneRef{})
+			p.commitGroups()
 			if err := p.accumulate(l, 0, 256, groups, m); err != nil {
 				t.Fatal(err)
 			}
@@ -293,7 +293,7 @@ func TestLeafGroupHashOrdinals(t *testing.T) {
 		t.Fatalf("unexpected row records %d for %d ordinals", len(groups), p.dense.n)
 	}
 	for _, b := range p.dense.blocks {
-		if b.accs != nil || b.values != nil || b.tuples != nil || b.key.i32 == nil {
+		if b.values != nil || b.tuples != nil || b.key.i32 == nil {
 			t.Fatal("fixed key block retained row state")
 		}
 	}

@@ -1,0 +1,152 @@
+package jed
+
+// All reductions of a floating slot see the same non-NULL inputs in
+// the same order. SUM already maintains the exact count needed by AVG.
+type denseFloat struct {
+	total  floatSumAcc
+	lo, hi float64
+}
+
+type floatReductions struct {
+	sum, min, max bool
+	stats         denseVector[denseFloat]
+}
+
+// The mask or row prefix precedes every dense input. Import its total
+// before the next add, including any flags and the original zero signs.
+func (c *denseColumn) bindFloat(specs []aggSpec, groups []laneGroup) {
+	f := &floatReductions{}
+	c.floats = f
+	if len(groups) != 0 {
+		f.stats = f.stats.grow(len(groups))
+	}
+	for _, j := range c.specs {
+		switch specs[j].plan {
+		case planCount:
+		case planMin:
+			f.min = true
+		case planMax:
+			f.max = true
+		default:
+			f.sum = true
+		}
+	}
+	for i := range groups {
+		s := f.stats.at(i)
+		for _, j := range c.specs {
+			a := groups[i].accs[j]
+			switch a.plan {
+			case planCount:
+				s.total.count = a.count
+			case planMin, planMax:
+				if a.hasCur {
+					if a.plan == planMin {
+						s.lo = a.cur.asF64()
+					} else {
+						s.hi = a.cur.asF64()
+					}
+					// Extrema alone need only distinguish empty groups.
+					s.total.count = max(s.total.count, 1)
+				}
+			default:
+				s.total = *a.floatSum
+			}
+		}
+	}
+}
+
+func (s *denseFloat) extremum(plan aggPlan, width int) Value {
+	if s.total.count == 0 {
+		return NullValue()
+	}
+	v := s.lo
+	if plan == planMax {
+		v = s.hi
+	}
+	if width == 4 {
+		return Float32Value(float32(v))
+	}
+	return Float64Value(v)
+}
+
+func (s *denseFloat) restore(a *acc, width int) {
+	switch a.plan {
+	case planCount:
+		a.count = s.total.count
+	case planMin, planMax:
+		a.cur = s.extremum(a.plan, width)
+		a.hasCur = !a.cur.IsNull()
+	default:
+		*a.floatSum = s.total
+		// A NULL-only prefix has never run the scatter loop.
+		a.floatSum.is32 = width == 4
+	}
+}
+
+// Decimal operations meter each prefix separately, including when
+// SUM and AVG happen to read the same input column.
+type denseDecimal struct {
+	spec  int
+	stats denseVector[decimalTotal]
+}
+
+type decimalTotal struct {
+	sum   decimalSum
+	count int64
+}
+
+func (v *decimalTotal) restore(a *acc) {
+	a.sumDec = v.sum
+	if a.plan == planAvg {
+		a.count = v.count
+	} else {
+		a.seen = v.count != 0
+	}
+}
+
+// Packed scans can start with ordinary groups. Pipelines start empty.
+// Fixed integer reductions merge their deltas into the prefix at the end.
+func (p *groupFold) bindLive(groups []laneGroup) {
+	d := p.dense
+	for j := range d.columns {
+		c := &d.columns[j]
+		if c.floating && c.values {
+			c.bindFloat(p.specs, groups)
+			if d.floatResults == nil {
+				d.floatResults = make([]*denseColumn, len(p.specs))
+			}
+			for _, slot := range c.specs {
+				d.floatResults[slot] = c
+			}
+		}
+		if len(groups) == 0 {
+			continue
+		}
+		for k := range c.decimals {
+			op := &c.decimals[k]
+			op.stats = op.stats.grow(len(groups))
+			for i := range groups {
+				a := groups[i].accs[op.spec]
+				v := op.stats.at(i)
+				v.sum, v.count = a.sumDec, a.count
+				if a.seen {
+					v.count = 1
+				}
+			}
+		}
+	}
+	if t := p.extrema; t != nil && len(groups) != 0 {
+		for k := range t.ops {
+			op := &t.ops[k]
+			op.committed = op.committed.grow(len(groups))
+			for i := range groups {
+				a := groups[i].accs[op.spec]
+				if op.plan == planCount {
+					*op.committed.at(i) = IntValue(a.count)
+				} else if a.hasCur {
+					*op.committed.at(i) = a.cur
+				}
+			}
+		}
+	}
+}

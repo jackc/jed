@@ -1,12 +1,11 @@
 package jed
 
 // Dense ordinals address the same positions in the key, accumulator and
-// statistics columns. Only a row prefix or a live fold needs accumulators.
+// statistics columns. Any earlier row accumulators stay in the row prefix.
 type denseBlock struct {
 	key    batchColumn
 	values []Value // single key without a native column representation
 	tuples [][]Value
-	accs   [][]*acc
 }
 
 func (p *groupFold) appendDense(g laneGroup) {
@@ -40,29 +39,15 @@ func (p *groupFold) appendDense(g laneGroup) {
 	default:
 		b.values[at] = g.key
 	}
-	if g.accs != nil {
-		if b.accs == nil {
-			b.accs = make([][]*acc, typedBatchRows)
-		}
-		b.accs[at] = g.accs
-	}
 	d.n++
 }
 
 // The hash and dictionary can already contain provisional entries. Publish
 // their ordinals only after the entire batch has passed admission.
-func (p *groupFold) commitGroups(zone zoneRef) {
+func (p *groupFold) commitGroups() {
 	for j := range p.added {
-		g := p.pendingGroup(j)
-		if p.dense.liveAccs {
-			g.accs = newAccsForSpecs(p.specs, zone)
-		}
-		p.appendDense(g)
+		p.appendDense(p.pendingGroup(j))
 	}
-}
-
-func (d *denseGroups) live(i int) []*acc {
-	return d.blocks[i/typedBatchRows].accs[i%typedBatchRows]
 }
 
 // Hash rebuilds read only single fixed-width keys. Keep the original float
@@ -75,20 +60,11 @@ func (d *denseGroups) keyAt(i int) Value {
 	return b.key.value(at)
 }
 
-// Reconstruct at most the requested representative. A typed result that
-// takes the key column directly only needs the accumulator references.
-func (d *denseGroups) groupAt(i int, needKey bool) laneGroup {
-	b, at := d.blocks[i/typedBatchRows], i%typedBatchRows
-	var g laneGroup
-	if b.accs != nil {
-		g.accs = b.accs[at]
+// Only replay or a result that cannot reuse the key column needs a row.
+func (d *denseGroups) groupAt(i int) laneGroup {
+	b := d.blocks[i/typedBatchRows]
+	if b.tuples != nil {
+		return laneGroup{tuple: b.tuples[i%typedBatchRows]}
 	}
-	if needKey {
-		if b.tuples != nil {
-			g.tuple = b.tuples[at]
-		} else {
-			g.key = d.keyAt(i)
-		}
-	}
-	return g
+	return laneGroup{key: d.keyAt(i)}
 }

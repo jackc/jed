@@ -213,7 +213,7 @@ func TestLeafFloatGroupOrdinals(t *testing.T) {
 			if p.dense.ids[245] != 0 || p.dense.ids[246] != 2 || p.dense.ids[247] != p.dense.n {
 				t.Fatal("repeated key acquired a second ordinal")
 			}
-			p.commitGroups(zoneRef{})
+			p.commitGroups()
 			if err := p.accumulate(l, 1, l.n, groups, m); err != nil {
 				t.Fatal(err)
 			}
@@ -228,6 +228,91 @@ func TestLeafFloatGroupOrdinals(t *testing.T) {
 			if got := groups[i].accs[0].count; got != want {
 				t.Fatalf("group %d count %d, want %d", i, got, want)
 			}
+		}
+	}
+}
+
+// A mask prefix must participate in each subsequent addition. A NULL-only
+// group must also retain the input width when the row fold takes over.
+func TestLeafFloatGroupLiveReplay(t *testing.T) {
+	x := &rExpr{kind: reColumn, index: 1}
+	p := groupFold{
+		types: []colType{{Scalar: scalarInt32}, {Scalar: scalarFloat32}},
+		specs: []aggSpec{
+			{plan: planSumFloat32, operand: x},
+			{plan: planAvgFloat32, operand: x},
+			{plan: planCount, operand: x},
+			{plan: planMin, operand: x},
+			{plan: planMax, operand: x},
+		},
+	}
+	accs := newAccsForSpecs(p.specs, zoneRef{})
+	for _, a := range accs[:2] {
+		a.floatSum.addNumber(1 << 24)
+	}
+	accs[2].count = 1
+	for _, a := range accs[3:] {
+		a.mergeFloatExtremum(4, 1<<24)
+	}
+	groups := []laneGroup{{key: IntValue(1), accs: accs}}
+	r := floatRegion(4, []float64{1, -1 << 24, 0, math.Inf(1), math.Inf(-1)})
+	r.bitmap[0] = 0x20
+	regions := []paxRegion{{width: 4}, r}
+	p.startDense(groups, regions)
+	d := p.dense
+	d.pending[0], d.pending[1] = IntValue(2), IntValue(3)
+	p.added = 2
+	p.commitGroups()
+	d.selected[0] = 0xf8 << 56
+	copy(d.ids[:], []int{0, 0, 1, 2, 2})
+	m := newMeter()
+	if err := d.accumulate(regions, 0, 5, m); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.columns) != 1 || d.columns[0].floats.stats.at(0).total.count != 3 || accs[0].floatSum.count != 1 {
+		t.Fatal("expected one shared running total and an untouched row prefix")
+	}
+	if err := p.materializeDense(&groups, func(i int) { groups[i].accs = newAccsForSpecs(p.specs, zoneRef{}) }, m); err != nil {
+		t.Fatal(err)
+	}
+	if accs[2].count != 3 || accs[3].cur.asF64() != -1<<24 || accs[4].cur.asF64() != 1<<24 {
+		t.Fatal("lost count or extrema at replay")
+	}
+	for j := range 2 {
+		if v, err := accs[j].finalize(nil); err != nil || v.asF64() != 0 {
+			t.Fatalf("prefix rounding: %v %v", v, err)
+		}
+		a := groups[1].accs[j]
+		if v, err := a.finalize(nil); err != nil || !v.IsNull() {
+			t.Fatalf("empty group: %v %v", v, err)
+		}
+		for _, n := range []float64{1 << 24, 1, -1 << 24} {
+			a.floatSum.addNumber(n)
+		}
+		if v, err := a.finalize(nil); err != nil || v.asF64() != 0 {
+			t.Fatalf("replay rounding: %v %v", v, err)
+		}
+		if v, err := groups[2].accs[j].finalize(nil); err != nil || !math.IsNaN(v.asF64()) {
+			t.Fatalf("opposing infinities: %v %v", v, err)
+		}
+	}
+}
+
+// COUNT binds x first, but the aggregate list requires the y overflow
+// to surface first, even though the failing group is outside the LIMIT.
+func TestLeafFloatGroupOverflowOrder(t *testing.T) {
+	s := laneSession(t, "live-order.jed", []string{
+		"CREATE TABLE r (id i32 PRIMARY KEY,k i32,x f32,y f64)",
+		"INSERT INTO r SELECT g,g%521,CASE WHEN g%521=520 THEN '3e38'::f32 ELSE 1::f32 END,CASE WHEN g%521=520 THEN '1e308'::f64 ELSE 1::f64 END FROM generate_series(1,2084) g",
+	})
+	for _, tc := range []struct{ selectList, typ string }{
+		{"count(x),avg(y),sum(x)", "f64"},
+		{"count(y),sum(x),avg(y)", "f32"},
+	} {
+		_, err := queryOutcome(s, "SELECT k,"+tc.selectList+" FROM r GROUP BY k ORDER BY k LIMIT 1", nil)
+		e, ok := err.(*EngineError)
+		if !ok || e.Code() != "22003" || e.DataTypeName != tc.typ {
+			t.Fatalf("%s: expected overflow of %s, got %#v", tc.selectList, tc.typ, err)
 		}
 	}
 }

@@ -746,7 +746,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						if p.added != 0 {
 							if p.dense != nil {
 								resident += int64(p.added)*groupBase + p.keyBytes
-								p.commitGroups(zone)
+								p.commitGroups()
 							} else {
 								for j := range p.n {
 									g := &p.masks[j]
@@ -1851,13 +1851,17 @@ func laneGroupBaseBytes(specs []aggSpec, zone zoneRef) int64 {
 func accVariableBytes(a *acc) int64 {
 	switch a.plan {
 	case planSumDecimal, planAvg:
-		return memoryDecimalGroup * int64((a.sumDec.precision()+3)/4)
+		return a.sumDec.groupBytes()
 	case planMin, planMax:
 		if a.hasCur {
 			return memPayloadBytes(a.cur)
 		}
 	}
 	return 0
+}
+
+func (s *decimalSum) groupBytes() int64 {
+	return memoryDecimalGroup * int64((s.precision()+3)/4)
 }
 
 // accIsVariable reports whether spec's accumulator has an accVariableBytes part.

@@ -52,6 +52,35 @@ NULL
 3
 NULL
 
+# The last three buckets have mixed, full and empty measures. Repeated
+# contributions span several input batches and the last output block.
+query IIRRRRT nosort
+WITH c AS MATERIALIZED (SELECT k/4096 AS bucket,v::f32 AS x,tag FROM t)
+SELECT bucket,count(x),sum(x),avg(x),min(x),max(x),min(tag) FROM c
+GROUP BY bucket ORDER BY bucket NULLS LAST LIMIT 3 OFFSET 518
+----
+519
+2
+-31
+-15.5
+-17
+-14
+abc
+520
+3
+-39
+-13
+-16
+-10
+abc
+NULL
+0
+NULL
+NULL
+NULL
+NULL
+abc
+
 # An unprojected aggregate determines the cut through a tie.
 query III nosort
 SELECT k,count(v),min(v) FROM t GROUP BY k ORDER BY sum(v) DESC NULLS FIRST,k LIMIT 5 OFFSET 8

@@ -2753,8 +2753,8 @@ aggregates by first-seen ordinal. Keep single fixed-width keys in their
 native layout and reuse the owned text blocks. Keep the original
 representatives for tuple keys, decimals and host values. Equality
 normalization is confined to lookup so a float representative retains
-the first zero sign. Preserve any earlier row accumulators. Only folds
-that update live state need accumulator references for new groups.
+the first zero sign. Preserve any earlier row accumulators. New groups
+keep [compact live state](#compact-live-aggregate-state).
 
 A probe can assign provisional ordinals. Publish the new count and
 state only after admitting the entire window. A rejected window must
@@ -2813,3 +2813,67 @@ despite allocating 30% fewer bytes. Grouping on 64 keys was 4.5%
 faster, count-only grouping 12.7% faster and grouped LIMIT 15.1% faster.
 All 138 comparisons matched checksums, row counts, iteration counts and
 fingerprints. The benchmark executable's code section grew by 5,696 bytes.
+
+### Compact live aggregate state
+
+Keep live reductions in ordinal blocks too. A floating input can share a
+single scan-order total and non-NULL count across COUNT, SUM and AVG.
+Retain the first winning value for each requested extremum. On promotion
+from a row or mask fold, import its running state before processing the
+next input. Adding two partial sums could change rounding. Keep the
+special-value flags across batches so they take precedence over finite
+overflow under [the float rules](float.md).
+
+Exact sums and averages keep separate prefixes so each operation still
+pays its own decimal work and digit growth. Pending text and decimal
+reductions own only the committed winner or count. Their provisional
+positions stay batch-local until both memory checks pass. Restore the
+compact state to ordinary accumulators on replay, including a spill.
+Row finalization needs one reusable set of accumulators. Typed results
+read the compact state directly. Resolve floating outputs in aggregate
+order, even when COUNT or MIN bound the inputs in a different order.
+Check every group before applying the output window, including conversions
+that can overflow outside that window.
+
+#### Measurements for live reductions
+
+[Paired results](../../bench/go-row-materialization/results/2026-12-20/live-groups.tsv)
+compare c549e0ac5 with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. The table shows medians across six pairs in alternating
+order with three warmups and 12 measured iterations per run. Each query
+reads 100,000 rows, produces 16,384 groups and returns the first ten by
+key. The first four combine COUNT, SUM, AVG, MIN and MAX on one input.
+MB measures millions of bytes allocated per query.
+
+| Grouped reductions | Before ms | After ms | Speedup | Before MB | After MB |
+|---|---:|---:|---:|---:|---:|
+| Real | 25.69 | 2.03 | 12.65× | 61.11 | 2.10 |
+| Double precision | 25.51 | 2.08 | 12.29× | 61.37 | 2.37 |
+| Computed double through an inline projection | 26.90 | 2.71 | 9.93× | 61.72 | 2.72 |
+| Double through a materialized CTE | 26.96 | 3.04 | 8.87× | 63.16 | 4.16 |
+| Two floating inputs and integer SUM | 30.11 | 2.94 | 10.23× | 73.45 | 3.57 |
+| Text key with real SUM | 10.62 | 4.10 | 2.59× | 26.23 | 2.75 |
+| Text extrema with double SUM | 31.96 | 11.54 | 2.77× | 52.65 | 7.66 |
+| Fixed decimal with SUM, AVG and extrema | 59.87 | 32.71 | 1.83× | 83.77 | 28.12 |
+
+[Instrumented runs](../../bench/go-row-materialization/results/2026-12-20/live-group-traces.tsv)
+count calls to the accumulator constructors separately from the timed
+queries. The first four went from 16,384 sets to zero. Five individual
+accumulators remain for the query as a whole. All 16,384 groups emitted
+directly into typed results. The decimal query used one scratch set.
+For the text key with real SUM, a separate three-query allocation profile
+attributed 69,210,240 bytes to the accumulator constructor before the
+change and 4,224 bytes after it.
+
+Decimal AVG still divides each exact total by its count before sorting.
+In a 90-query CPU profile of the decimal workload, division accounted
+for 1.24 of 2.95 sampled seconds. In the separate allocation profile,
+division accounted for 80% of the reported object count. The decimal
+query still allocates about 1.45 million objects per execution.
+
+The full-scan and small decimal controls used 64 measured iterations.
+Floating grouping over 64 hashed keys ran 16.7% faster and over 201
+dense keys 33.4% faster. The four-key mask, integer grouping and text
+grouping with integer measures changed by less than 3%. All 90 paired
+comparisons matched checksums, row counts, iteration counts and
+fingerprints. The benchmark executable's code section grew by 9,312 bytes.

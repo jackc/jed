@@ -210,10 +210,10 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 	for i := range n {
 		var group laneGroup
 		g := &group
-		if dense != nil {
-			group = dense.groupAt(i, !installed)
-		} else {
+		if dense == nil || i < dense.prefix {
 			g = &groups[i]
+		} else if !installed {
+			group = dense.groupAt(i)
 		}
 		var cols []batchColumn
 		var at int
@@ -233,7 +233,7 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 				}
 			}
 			cols = cols[len(p.groupKeys):]
-			if g.accs == nil && dense != nil && !dense.liveAccs {
+			if g.accs == nil && dense != nil {
 				if err := fold.writeDense(i, g, cols, at); err != nil {
 					return groupOutput{}, err
 				}
@@ -270,8 +270,8 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 	return out, nil
 }
 
-// With no prefix, a dense integer reduction already holds the final
-// counts, bounded sums and winning order words. No scratch accs needed.
+// Write compact states directly into the result columns. Exact numeric
+// SUM and AVG still use the row finalizer for their unbounded results.
 func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int) error {
 	d := p.dense
 	for _, j := range d.stars {
@@ -279,8 +279,43 @@ func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int) 
 			cols[j.spec].i64[at] = *d.counts.at(i)
 		}
 	}
+	if t := p.extrema; t != nil {
+		for k := range t.ops {
+			op := &t.ops[k]
+			v := *op.committed.at(i)
+			if op.plan == planCount {
+				cols[op.spec].i64[at] = v.num
+			} else {
+				cols[op.spec].put(at, v)
+			}
+		}
+	}
+	// Two distinct input columns can both overflow. Preserve aggregate
+	// order even if an earlier COUNT bound the second column first.
+	for j, c := range d.floatResults {
+		if c == nil {
+			continue
+		}
+		s := c.floats.stats.at(i)
+		plan := p.specs[j].plan
+		switch plan {
+		case planCount:
+			cols[j].i64[at] = s.total.count
+		case planMin, planMax:
+			cols[j].put(at, s.extremum(plan, c.width))
+		default:
+			v, err := s.total.finalize(plan)
+			if err != nil {
+				return err
+			}
+			cols[j].put(at, v)
+		}
+	}
 	for k := range d.columns {
 		c := &d.columns[k]
+		if c.floats != nil {
+			continue
+		}
 		s := c.statsAt(i)
 		for _, j := range c.specs {
 			dst := &cols[j]
