@@ -690,6 +690,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			}
 			if ok && grouped {
 				groupedFold = &groupFold{decimalGrowth: fold.decimalGrowth, leafFilter: fold.leafFilter, key: keyIdx, types: fold.types, specs: fold.specs, operands: fold.operands, extrema: fold.extrema}
+				groupedFold.reuse = sharedAggregates(fold.specs, nil, meter)
 				if native != nil {
 					groupedFold.nativeKeys = native
 					groupedFold.initBatchIndex(&native.keys, &native.batch, gset.keyCols)
@@ -1340,9 +1341,17 @@ func newAccsForSpecs(specs []aggSpec, zone zoneRef) []*acc {
 // ordered-set / hypothetical / GROUPING, so acc.finalize alone yields the result (no osaFrac / hypo
 // / mask handling — those shapes are gated out).
 func finalizeGroup(keys []Value, accs []*acc) (storedRow, error) {
+	return aggregateReuse(nil).finalizeRow(keys, accs)
+}
+
+func (r aggregateReuse) finalizeRow(keys []Value, accs []*acc) (storedRow, error) {
 	srow := make([]Value, 0, len(keys)+len(accs))
 	srow = append(srow, keys...)
-	for _, a := range accs {
+	for j, a := range accs {
+		if r.duplicate(j) {
+			srow = append(srow, srow[len(keys)+int(r[j])-1])
+			continue
+		}
 		v, ferr := a.finalize(nil) // no host aggregate takes the columnar lane
 		if ferr != nil {
 			return nil, ferr

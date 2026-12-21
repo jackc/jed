@@ -7722,7 +7722,7 @@ end
 def gen_leaf_expr_group(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
-           query.aggregates query.aggregate_filter query.group_by query.group_by_expr query.order_by
+           query.aggregates query.aggregate_filter query.having query.group_by query.group_by_expr query.order_by
            query.order_by_expr query.limit query.offset query.logical_connectives query.comparison_order expr.arithmetic
            expr.case expr.like expr.text_concat func.casing func.abs types.i16 types.i32 types.i64 types.text types.f64 types.decimal cast.operator null.three_valued]
   out = header(seed, req, "computed groups versus a no-op aggregate filter")
@@ -7848,6 +7848,17 @@ def gen_leaf_expr_group(seed)
   ["", " FILTER (WHERE TRUE)"].each do |filter|
     sql = "SELECT id%521, avg(n)#{filter} AS a, sum(n::i64) FROM t GROUP BY id%521 " \
           "ORDER BY a, id%521 LIMIT 17 OFFSET 249"
+    q(out, "IDD", sql, expected)
+  end
+  # SELECT, HAVING and ORDER BY each collect the same AVG. The filter
+  # forces independent row folds, while the rank and mean are known above.
+  expected = ranked.select { |_, mean, _, _| mean && mean > 0 }
+                   .sort_by { |key, mean, _, _| [-mean, key] }
+                   .drop(7).take(17).flat_map { |key, _, mean, _| [key.to_s, mean, mean] }
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    avg = "avg(n)#{filter}"
+    sql = "SELECT id%521, #{avg} AS a, #{avg} FROM t GROUP BY id%521 " \
+          "HAVING #{avg}>0 ORDER BY a DESC,id%521 LIMIT 17 OFFSET 7"
     q(out, "IDD", sql, expected)
   end
   # An ABS around the CASE takes the ordinary predicate path. Check

@@ -3,7 +3,7 @@
 # aggregates.md §3). The running sum is decimal even for integer input. NULL inputs skipped;
 # an empty/all-NULL group -> NULL. Output name `avg`. The rendered scale (16 here) is fixed by
 # select_div_scale — a cross-core determinism contract (decimal.md §7.2).
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.group_by, query.group_by_expr, query.order_by, query.order_by_expr, query.limit, query.offset, query.set_returning, query.comparison_order, expr.case, expr.arithmetic, cast.operator, null.three_valued, types.i16, types.i32, types.i64, types.decimal, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.group_by, query.group_by_expr, query.having, query.order_by, query.order_by_expr, query.limit, query.offset, query.set_returning, query.comparison_order, expr.case, expr.arithmetic, cast.operator, null.three_valued, types.i16, types.i32, types.i64, types.decimal, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, a i32)
@@ -157,4 +157,19 @@ SELECT id%193,avg(a),sum(c) FROM widths GROUP BY id%193 ORDER BY avg(a),id%193 L
 648000000000000000
 24
 -83.0000000000000000
+651000000000000000
+
+# Repeated calls retain their logical slots across all three clauses.
+query IDDDD nosort
+SELECT id%193,avg(a) AS mean,avg(a),sum(c),sum(c) FROM widths GROUP BY id%193 HAVING avg(a)<0 ORDER BY mean,id%193 LIMIT 2 OFFSET 1
+----
+23
+-84.0000000000000000
+-84.0000000000000000
+648000000000000000
+648000000000000000
+24
+-83.0000000000000000
+-83.0000000000000000
+651000000000000000
 651000000000000000

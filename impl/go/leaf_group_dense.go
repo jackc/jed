@@ -153,7 +153,7 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 	}
 	byColumn := make(map[int]int)
 	for i, spec := range p.specs {
-		if p.extrema != nil && p.extrema.handles(i) {
+		if p.reuse.duplicate(i) || p.extrema != nil && p.extrema.handles(i) {
 			continue
 		}
 		if spec.plan == planCountStar || spec.plan == planCount && leafTextKey(&p.types[spec.operand.index]) {
@@ -405,6 +405,7 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMet
 		for k := range c.decimals {
 			op := &c.decimals[k]
 			op.stats = op.stats.grow(d.n)
+			cost, growth := m.Accrued, d.growth
 			for j := 0; j < n; j += 64 {
 				present := d.selected[j/64] &^ leafBitmapWord(nulls, at+j)
 				for active := bits.Reverse64(present); active != 0; active &= active - 1 {
@@ -427,6 +428,11 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMet
 					a.count++
 					d.growth += a.sum.groupBytes() - before
 				}
+			}
+			// All copies have exactly the same sequence of decimal prefixes.
+			if op.extra != 0 {
+				m.Charge(op.extra * (m.Accrued - cost))
+				d.growth += op.extra * (d.growth - growth)
 			}
 		}
 	}
@@ -592,6 +598,7 @@ func (p *groupFold) mergeDense(i int, g *laneGroup, accs []*acc, m *costMeter) e
 			}
 		}
 	}
+	p.reuse.restore(accs)
 	return nil
 }
 

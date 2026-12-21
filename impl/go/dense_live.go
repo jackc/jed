@@ -87,6 +87,7 @@ func (s *denseFloat) restore(a *acc, width int) {
 // SUM and AVG happen to read the same input column.
 type denseDecimal struct {
 	spec  int
+	extra int64 // additional logical copies of this prefix
 	stats denseVector[decimalTotal]
 }
 
@@ -128,6 +129,7 @@ func (p *groupFold) bindLive(groups []laneGroup) {
 		}
 		for k := range c.decimals {
 			op := &c.decimals[k]
+			op.extra = p.reuse.extra(op.spec)
 			d.liveResults[op.spec].decimal = op
 			if len(groups) == 0 {
 				continue
@@ -142,6 +144,18 @@ func (p *groupFold) bindLive(groups []laneGroup) {
 				}
 			}
 		}
+	}
+	if t := p.extrema; t != nil && p.reuse != nil {
+		n := 0
+		for i := range t.ops {
+			if p.reuse.duplicate(t.ops[i].spec) {
+				continue
+			}
+			t.ops[n] = t.ops[i]
+			t.ops[n].extra = p.reuse.extra(t.ops[n].spec)
+			n++
+		}
+		t.ops = t.ops[:n]
 	}
 	if t := p.extrema; t != nil && len(groups) != 0 {
 		for k := range t.ops {

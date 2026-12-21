@@ -228,13 +228,14 @@ Aggregation adds one cost unit, `aggregate_accumulate` (weight 1,
   charges no argument eval.
 - **`aggregate_accumulate`** — charged once per `(input row × aggregate)` folded into a
   group. A query with `M` aggregates over `N` post-`WHERE` rows accrues `N × M`.
-- **Each written aggregate call is its own aggregate. Pin (artifact).** Identical calls are not
-  shared: `SELECT count(*), count(*)` counts `M = 2`, and so does a `count(*)` in the select list
+- **Each written aggregate call is its own aggregate. Pin (artifact).** Identical calls count separately for
+  metering. For example, `SELECT count(*), count(*)` counts `M = 2`, and so does a `count(*)` in the select list
   beside the same call in `HAVING` or `ORDER BY`, or an `ORDER BY` ordinal or output name that names
   an aggregate item (`ORDER BY 2`, `ORDER BY c`), which collects that aggregate again
   ([cost.md](cost.md) §3, the `ORDER BY` expression-key rule). Each one charges its argument's
-  `operator_eval`s and its `aggregate_accumulate` per row. PostgreSQL shares the state of identical
-  calls; one accumulation per distinct call would be the less accidental behavior.
+  `operator_eval`s and its `aggregate_accumulate` per row. Physical execution can [share a reduction](go-typed-execution.md#repeated-group-aggregates)
+  if every logical charge, reservation, spill point and error remains unchanged.
+  PostgreSQL shares the state of identical calls. One accumulation per distinct call would be the less accidental behavior.
 - **`row_produced`** — per **emitted group row** (one, for whole-table aggregation; one per
   surviving group with `GROUP BY`). Projection `operator_eval`s of the output expressions
   are charged **per emitted group row** (the synthetic row, §9).

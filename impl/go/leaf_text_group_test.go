@@ -134,7 +134,7 @@ func TestLeafTextGroupCollisions(t *testing.T) {
 	for range n {
 		f.appendDense(laneGroup{})
 	}
-	if !f.dense.installKeys(dst) {
+	if !dst.initGroupBlocks(f.dense, f.dense.n, 1, nil) {
 		t.Fatal("text key block was not reused")
 	}
 	for j, b := range dst.blocks {

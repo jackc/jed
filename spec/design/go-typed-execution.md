@@ -3068,3 +3068,60 @@ iterations measured 0.7% longer for floating grouping and 0.3% longer
 for integer ordering. The benchmark executable's code section grew
 by 3,424 bytes. All 102 comparisons matched checksums, row counts,
 iterations and fingerprints.
+
+## Repeated group aggregates
+
+[Aggregate metering](aggregates.md) counts every occurrence, including
+a hidden aggregate introduced by HAVING or ORDER BY. Keep those slots
+in the resolved plan. In a dense grouped fold, plain reductions with
+the same operation and the same bound input slot can use the first
+occurrence's state. COUNT(*) has no input. An expression qualifies
+when the binder has already established a common input. Never merge
+by function spelling or by the values observed in a batch.
+
+Preserve argument and accumulation charges for each occurrence.
+Every copy of an exact fold has the same running coefficient and count,
+so repeat its decimal work and change in logical size. Repeated extrema
+likewise owe their comparisons and winner sizes. Budget the original
+logical group entries, sort keys and result columns. Leave folds with
+cost ceilings, cancellation or active query memory accounts independent.
+
+Finalize at the first occurrence in aggregate order. Later slots can
+borrow completed immutable columns, including their NULL bitmaps.
+Restore independent accumulators before row execution resumes or spill
+takes over. Repeated floating totals in particular must never point to
+the same mutable accumulator after replay.
+
+### Measurements for repeated group aggregates
+
+[Paired results](../../bench/go-row-materialization/results/2026-12-21/reuse-groups.tsv)
+compare 61f806925 with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. The table gives medians of six alternating pairs, each
+with three warmups and 16 measured executions over 100,000 rows in
+16,384 groups. Allocated MB are per query.
+
+| Query | Before ms | After ms | Speedup | Allocated MB before → after |
+|---|---:|---:|---:|---:|
+| Top ten by decimal AVG | 5.95 | 3.86 | 1.54× | 4.00 → 2.49 |
+| Ten by bigint SUM after OFFSET 249 | 4.86 | 3.24 | 1.50× | 3.85 → 2.41 |
+| Computed SUM key after AVG in HAVING | 8.34 | 6.74 | 1.24× | 7.24 → 5.87 |
+| All groups by decimal AVG | 12.69 | 10.33 | 1.23× | 7.68 → 6.16 |
+| AVG in SELECT, HAVING and ORDER BY | 8.62 | 4.55 | 1.90× | 6.06 → 3.04 |
+| Same three calls on `price * v` | 9.23 | 5.40 | 1.71× | 6.06 → 3.05 |
+| Same three calls over a materialized CTE | 9.44 | 5.71 | 1.65× | 7.82 → 4.80 |
+| Repeated MIN, MAX, SUM and COUNT | 16.74 | 10.24 | 1.64× | 15.45 → 8.28 |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/reuse-traces.tsv)
+show all three queries with three AVG calls going from 284,211 to
+94,737 decimal additions and from 49,152 to 16,384 finalizations.
+The mixed query halved its pending reduction steps to 300,000.
+Distinct operations still have independent totals. SUM and AVG of
+the same decimal column together made 189,474 additions.
+
+Six longer pairs per control used 120 to 1,440 measured executions.
+The single decimal AVG took 4.2% longer in the short runs and 0.1%
+longer in the repeats. The mixed decimal control took 0.8% longer.
+Integer ordering, floating grouping and the 64-group scan took 0.7%,
+0.5% and 1.7% less time respectively. The benchmark executable's code
+section grew by 3,424 bytes. All 108 comparisons matched checksums,
+row counts, iterations and fingerprints.

@@ -59,6 +59,7 @@ type groupFold struct {
 	charge         int64
 	tuple          *tupleGroups
 	nativeKeys     *packedGroupKeys
+	reuse          aggregateReuse
 }
 
 func (p *groupFold) pendingGroup(j int) laneGroup {

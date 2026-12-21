@@ -151,7 +151,6 @@ func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *co
 	if !r.bindOutputs(types) {
 		return groupOutput{}
 	}
-	src.blocks = make([]typedBlock, 0, (n+typedBatchRows-1)/typedBatchRows)
 	return groupOutput{reader: r, order: order, computed: computed}
 }
 
@@ -179,32 +178,43 @@ func (out *groupOutput) fits(budget int) bool {
 	return size <= int64(budget)
 }
 
-// Reuse committed key vectors when their layout matches the result.
-// A widened expression slot can require conversion to its declared width.
-func (d *denseGroups) installKeys(dst *typedRelation) bool {
-	if d.n == 0 || d.blocks[0].values != nil || d.blocks[0].tuples != nil {
-		return false
+// A committed key vector can supply the first column directly. Leave
+// repeated reductions empty until their source columns are complete.
+func (dst *typedRelation) initGroupBlocks(d *denseGroups, n, keys int, reuse aggregateReuse) bool {
+	installed := false
+	if d != nil && n != 0 && d.blocks[0].values == nil && d.blocks[0].tuples == nil {
+		class, ok := typedLayout(&dst.types[0])
+		installed = ok && class == d.blocks[0].key.class
 	}
-	class, ok := typedLayout(&dst.types[0])
-	if !ok || class != d.blocks[0].key.class {
-		return false
-	}
-	dst.n = d.n
-	dst.blocks = make([]typedBlock, len(d.blocks))
-	for j, block := range d.blocks {
+	dst.n = n
+	dst.blocks = make([]typedBlock, (n+typedBatchRows-1)/typedBatchRows)
+	for j := range dst.blocks {
 		b := &dst.blocks[j]
-		b.rows = min(d.n-j*typedBatchRows, typedBatchRows)
+		b.rows = min(n-j*typedBatchRows, typedBatchRows)
 		b.columns = make([]batchColumn, len(dst.types))
-		b.columns[0] = block.key
-		initTypedColumns(b.columns[1:], dst.types[1:])
+		first := 0
+		if installed {
+			b.columns[0] = d.blocks[j].key
+			first = 1
+		}
+		for slot, source := range reuse {
+			if source != 0 {
+				end := keys + slot
+				initTypedColumns(b.columns[first:end], dst.types[first:end])
+				first = end + 1
+			}
+		}
+		initTypedColumns(b.columns[first:], dst.types[first:])
 	}
-	return true
+	return installed
 }
 
 func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *groupFold, env *evalEnv, m *costMeter, bounded bool) (groupOutput, error) {
 	n := len(groups)
 	var dense *denseGroups
+	var reuse aggregateReuse
 	if fold != nil && fold.dense != nil {
+		reuse = fold.reuse
 		dense = fold.dense
 		n = dense.n
 	}
@@ -212,14 +222,14 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 	installed := false
 	if out.reader == nil {
 		out.rows = make([]storedRow, n)
-	} else if dense != nil {
-		installed = dense.installKeys(out.reader.source)
+	} else {
+		installed = out.reader.source.initGroupBlocks(dense, n, len(p.groupKeys), reuse)
 	}
 	zone := env.exec.session.timeZone
 	var labels textBuffer
 	var digits decimalDigits
+	var group laneGroup
 	for i := range n {
-		var group laneGroup
 		g := &group
 		if dense == nil || i < dense.prefix {
 			g = &groups[i]
@@ -229,10 +239,8 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 		var cols []batchColumn
 		var at int
 		if out.reader != nil {
-			if installed {
-				cols, at = out.reader.source.blocks[i/typedBatchRows].columns, i%typedBatchRows
-			} else {
-				cols, at = out.reader.source.appendSlot()
+			cols, at = out.reader.source.blocks[i/typedBatchRows].columns, i%typedBatchRows
+			if !installed {
 				for j, v := range g.keys() {
 					// Pack retained UTF-8 keys together. The incoming strings
 					// belong to the group table, which can now be released.
@@ -260,19 +268,25 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 			}
 		}
 		if out.reader == nil {
-			out.rows[i], err = finalizeGroup(g.keys(), accs)
+			out.rows[i], err = reuse.finalizeRow(g.keys(), accs)
 			if err != nil {
 				return groupOutput{}, err
 			}
 			continue
 		}
 		for j, a := range accs {
+			if reuse.duplicate(j) {
+				continue
+			}
 			v, err := a.finalize(nil)
 			if err != nil {
 				return groupOutput{}, err
 			}
 			cols[j].put(at, v)
 		}
+	}
+	if out.reader != nil {
+		reuse.publish(out.reader.source, len(p.groupKeys))
 	}
 	if out.reader != nil && bounded && !out.fits(env.exec.session.workMem) {
 		out.rows = relationBuffer{native: out.reader.source}.expand()

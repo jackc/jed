@@ -573,6 +573,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     uses the same exact prefix accumulator for all three integer widths.
     [Exact numeric group results](spec/design/go-typed-execution.md#exact-numeric-group-results)
     retain per-group scale through ordering and projection.
+    [Repeated group aggregates](spec/design/go-typed-execution.md#repeated-group-aggregates)
+    share reductions while keeping the logical charges for each call.
 
 ---
 

@@ -21,6 +21,7 @@ type pendingReductions struct {
 
 type pendingReduction struct {
 	spec, slot int
+	extra      int64
 	plan       aggPlan
 	computed   *batchColumn
 	// One slot per group touched in this batch. For extrema, zero keeps
@@ -156,6 +157,12 @@ func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroup
 					winner = accs[op.spec].cur
 				}
 				cost, delta := op.step(op.input(t), row, slot, winner)
+				// Reuse is disabled with a live reservation account. The
+				// work_mem check observes the total after the entire row.
+				if op.extra != 0 {
+					cost += op.extra * cost
+					delta += op.extra * delta
+				}
 				t.cost += cost
 				t.delta += delta
 				t.peak = max(t.peak, t.delta)

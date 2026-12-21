@@ -220,7 +220,7 @@ func TestLeafGroupDenseOrdinals(t *testing.T) {
 		t.Fatal("expected promotion after filling every direct slot")
 	}
 	dst := &typedRelation{types: p.types}
-	if !p.dense.installKeys(dst) || dst.n != denseKeySlots+1 || &dst.blocks[1].columns[0].i32[0] != &p.dense.blocks[1].key.i32[0] {
+	if !dst.initGroupBlocks(p.dense, p.dense.n, 1, nil) || dst.n != denseKeySlots+1 || &dst.blocks[1].columns[0].i32[0] != &p.dense.blocks[1].key.i32[0] {
 		t.Fatal("committed integer keys were not transferred directly")
 	}
 	// Simulate a rejected reservation. No provisional group can have

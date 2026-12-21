@@ -1,0 +1,96 @@
+package jed
+
+import "testing"
+
+// Check the physical result columns as well as comparing values and cost
+// with the independent row fold. Each written copy is still addressable.
+func TestLeafGroupAggregateReuse(t *testing.T) {
+	s := laneSession(t, "reuse.jed", []string{
+		"CREATE TABLE r (id i32 PRIMARY KEY,k i32,v i32,w numeric(28,3),label text,x f64)",
+		"INSERT INTO r SELECT g,g%521,CASE WHEN g%521=7 OR g%13=0 THEN NULL ELSE g%99-53 END,CASE WHEN g%521=3 THEN NULL ELSE (g-700)::numeric*1234567890123456.123 END,CASE WHEN g%521=4 THEN NULL ELSE '東京/label/'||g::text END,g%7 FROM generate_series(1,2111) g",
+	})
+	for _, src := range []string{"r", "(SELECT k,v,w,label,x FROM r) t", "c"} {
+		q := "SELECT k,avg(v) AS a,avg(v),sum(w),sum(w),min(label),min(label),max(w),max(w),sum(x),sum(x),count(*),count(*) FROM " + src + " GROUP BY k HAVING avg(v)>-100 OR avg(v) IS NULL ORDER BY a NULLS FIRST,k LIMIT 17"
+		if src == "c" {
+			q = "WITH c AS MATERIALIZED (SELECT k,v,w,label,x FROM r) " + q
+		}
+		before := s.engine.session.lane.typed.groupResults
+		laneCheck(t, s, q)
+		if src == "c" {
+			// A WITH cursor owns only the materialized output.
+			if s.engine.session.lane.typed.groupResults == before {
+				t.Fatal("missing typed CTE group results")
+			}
+			continue
+		}
+		cur, err := s.queryValues(q, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cur.Next() {
+			t.Fatalf("%s: %v", src, cur.Err())
+		}
+		c := cur.cursor.(*bufferedScanCursor)
+		if c.em.typed == nil {
+			t.Fatalf("%s: missing typed result", src)
+		}
+		for _, b := range c.em.typed.source.blocks {
+			cols := b.columns
+			if len(cols) != 16 || cols[1].decimals == nil || cols[1].decimals != cols[2].decimals || cols[1].decimals != cols[13].decimals || cols[1].decimals != cols[14].decimals || cols[1].decimals != cols[15].decimals ||
+				cols[3].decimals != cols[4].decimals || cols[5].text != cols[6].text || &cols[7].i64[0] != &cols[8].i64[0] ||
+				&cols[9].f64[0] != &cols[10].f64[0] || &cols[11].i64[0] != &cols[12].i64[0] ||
+				cols[1].nulls != cols[2].nulls || cols[1].decimals == cols[3].decimals {
+				t.Fatalf("%s: expected shared aggregate slots across SELECT, HAVING and ORDER BY (%d columns)", src, len(cols))
+			}
+		}
+		if err := cur.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, q := range []string{
+		"SELECT k,avg(v*2),avg(v*2),avg(v+2),sum(v),sum(v),min(v),max(v) FROM r GROUP BY k ORDER BY avg(v*2) DESC,k",
+		"SELECT k%7,avg(w),avg(w),min(label),min(label),count(v),count(v) FROM r GROUP BY k%7 ORDER BY 1",
+		"SELECT k,sum(w),avg(w),sum(w),max(label),max(label),min(w),min(w),avg(x),avg(x) FROM r GROUP BY k ORDER BY sum(w),k LIMIT 19",
+	} {
+		for _, budget := range []int{1, 128 * 1024, defaultWorkMem} {
+			s.setWorkMemRaw(budget)
+			laneCheck(t, s, q)
+		}
+	}
+	const sql = "SELECT k,avg(w),avg(w),min(label),min(label) FROM r GROUP BY k HAVING avg(w)>0 ORDER BY avg(w),k LIMIT 10"
+	laneCheckUnderBudgets(t, s, sql)
+	laneSweepMaxCost(t, s, sql, 18571)
+}
+
+// One projected AVG and one introduced by ORDER BY both owe memory,
+// including the decoration and its sort copy.
+func TestLeafGroupReuseSpill(t *testing.T) {
+	const n = 521
+	s := laneSession(t, "reuse_spill.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k i32)",
+		"INSERT INTO r SELECT g,g FROM generate_series(100,620) g",
+	})
+	checkGroupSpill(t, s, "SELECT k,avg(k) AS a FROM r GROUP BY k ORDER BY a,k,k,k,k,k LIMIT 7", n*int(memoryRow+10*memoryValue+4*5*memoryDecimalGroup))
+}
+
+// A packed prefix can retire to ordinary rows between any two batches.
+// Mutating either restored float total must leave the other one alone.
+func TestLeafGroupReuseReplay(t *testing.T) {
+	x := &rExpr{kind: reColumn, index: 1}
+	specs := []aggSpec{
+		{plan: planAvgFloat64, operand: x},
+		{plan: planSumFloat64, operand: x},
+		{plan: planAvgFloat64, operand: x},
+	}
+	reuse := sharedAggregates(specs, nil, newMeter())
+	if reuse.duplicate(1) || !reuse.duplicate(2) || reuse.extra(0) != 1 {
+		t.Fatalf("incorrect bindings %v", reuse)
+	}
+	a := newAccsForSpecs(specs, zoneRef{})
+	a[0].floatSum.addNumber(5)
+	reuse.restore(a)
+	a[2].floatSum.addNumber(3)
+	if a[0].floatSum.total != 5 || a[2].floatSum.total != 8 || a[1].floatSum.total != 0 {
+		t.Fatal("restored aggregates share mutable state")
+	}
+}

@@ -13077,3 +13077,71 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
   "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
 ]
+
+[[bench]]
+name = "control_reuse_three"
+description = "Repeat the same exact AVG in SELECT, HAVING and ORDER BY"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,avg(price)::text FROM readings GROUP BY k HAVING avg(price)>0 ORDER BY avg(price) DESC,k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6396
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_reuse_expr"
+description = "Repeat an arithmetic operand across three aggregate calls"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,avg(price*v)::text FROM readings GROUP BY k HAVING avg(price*v)>0 ORDER BY avg(price*v) DESC,k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6397
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_reuse_cte"
+description = "Repeat AVG across a materialized CTE consumer"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT k,price FROM readings) SELECT k,avg(price)::text FROM c GROUP BY k HAVING avg(price)>0 ORDER BY avg(price) DESC,k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6398
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_reuse_mixed"
+description = "Repeat decimal extrema, SUM and COUNT in group ordering"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(price)::text,max(price)::text,sum(price)::text,count(price) FROM readings GROUP BY k ORDER BY min(price),max(price),sum(price),count(price),k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6399
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
+]

@@ -199,10 +199,14 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 	}
 	r.cost += g.keyExprs.cost
 	f := &groupFold{specs: g.plan.aggSpecs, types: r.operands, extrema: r.extrema}
+	f.reuse = sharedAggregates(f.specs, r.roots, g.meter)
 	f.initBatchIndex(&g.keyExprs, &r.batch, g.plan.groupKeys)
 	d := f.initDense()
 	bySlot := make(map[int]int)
 	for i, x := range r.roots {
+		if f.reuse.duplicate(i) {
+			continue
+		}
 		if x == nil {
 			d.stars = append(d.stars, groupCount{spec: i, slot: -1})
 			continue
@@ -224,7 +228,8 @@ func (g *pipelineGroups) bind(r *typedReader, types []colType) bool {
 				native: &r.batch.columns[x.slot], index: i, width: 8, values: true,
 				slots: fixedDecimalColumn(t), scale: t.DecScale, decimals: []denseDecimal{{spec: i}},
 			})
-			f.decimalGrowth += decimalPrefixBytes(&r.operands[i])
+			// The spill bound counts every logical prefix.
+			f.decimalGrowth += decimalPrefixBytes(t) * (1 + f.reuse.extra(i))
 			continue
 		}
 		k, ok := bySlot[x.slot]
