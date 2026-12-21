@@ -165,7 +165,7 @@ func (src *typedRelation) orderPositions(order []orderSlot, selected [][4]uint64
 	charged := order[:0]
 	for j, key := range order {
 		t := &src.types[key.idx]
-		if t.Scalar.IsText() || t.DecSlot != 0 {
+		if t.Scalar.IsText() || t.Scalar.IsDecimal() {
 			charged = order[:j+1]
 		}
 	}

@@ -43,6 +43,11 @@ func (r *typedReader) bindOutputs(types []colType) bool {
 		// Restore the shared inputs and slot budget for subsequent siblings.
 		saved := r.typedExpressions
 		x := r.bindProjection(e, types, r.env)
+		// A bare result can pass through unchanged. Its per-group scale
+		// cannot be used as a fixed-scale arithmetic input.
+		if x == nil && r.plan.isAgg && e.kind == reColumn && e.kreg == nil && variableDecimal(&types[e.index]) {
+			x = r.input(e.index, layoutDecimal)
+		}
 		if x == nil {
 			if len(r.plan.order) == 0 {
 				return false

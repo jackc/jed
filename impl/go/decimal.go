@@ -339,14 +339,18 @@ func (d Decimal) mul(o Decimal) (Decimal, error) {
 // div is d / o with PG's select_div_scale result scale, rounded half away from zero
 // (spec/design/decimal.md §4). Traps 22012 on a zero divisor, 22003 at the cap.
 func (d Decimal) div(o Decimal) (Decimal, error) {
+	return d.divInto(o, nil)
+}
+
+func (d Decimal) divInto(o Decimal, digits *decimalDigits) (Decimal, error) {
 	if o.IsZero() {
 		return Decimal{}, decimalDivByZero()
 	}
-	return d.divRound(o, int64(selectDivScale(d, o))).checkCap()
+	return d.divRound(o, int64(selectDivScale(d, o)), digits).checkCap()
 }
 
 // divRound takes a nonzero divisor and leaves the cap check to the caller.
-func (d Decimal) divRound(o Decimal, rscale int64) Decimal {
+func (d Decimal) divRound(o Decimal, rscale int64, digits *decimalDigits) Decimal {
 	scale := uint32(maxI64(rscale, 0))
 	if d.IsZero() {
 		return decimalZero(scale)
@@ -360,7 +364,7 @@ func (d Decimal) divRound(o Decimal, rscale int64) Decimal {
 	}
 	if word, ok := magToU128(denom); ok && word.hi == 0 {
 		// The quotient must never alias a running total or a saved value.
-		q := magMulPow10(d.limbs, uint32(max(e, 0)))
+		q := magMulPow10Into(d.limbs, uint32(max(e, 0)), digits)
 		return newDecimal(d.neg != o.neg, scale, magDivRoundWord(q, word.lo))
 	}
 	numer := d.limbs
@@ -923,7 +927,7 @@ func (d Decimal) divVar(o Decimal, rscale int64) (Decimal, error) {
 	if o.IsZero() {
 		return Decimal{}, decimalDivByZero()
 	}
-	return d.divRound(o, rscale), nil
+	return d.divRound(o, rscale, nil), nil
 }
 
 // divVarInt is PG `div_var_int(a, ival, 0, result, rscale, round=true)`.
@@ -1651,12 +1655,19 @@ func appendSmallProduct(out, a []uint32, s uint64) []uint32 {
 // magMulPow10 returns an owned product even when e is zero. Short
 // division overwrites this buffer with the quotient.
 func magMulPow10(a []uint32, e uint32) []uint32 {
-	if len(a) == 0 || e == 0 {
-		return append([]uint32(nil), a...)
+	return magMulPow10Into(a, e, nil)
+}
+
+func magMulPow10Into(a []uint32, e uint32, digits *decimalDigits) []uint32 {
+	if len(a) == 0 {
+		return nil
+	}
+	if e == 0 {
+		return append(digits.take(len(a)), a...)
 	}
 	full := int(e / decBaseDigits)
 	rem := e % decBaseDigits
-	shifted := make([]uint32, full, full+len(a)+1)
+	shifted := digits.take(full + len(a) + 1)[:full]
 	if rem == 0 {
 		return append(shifted, a...)
 	}

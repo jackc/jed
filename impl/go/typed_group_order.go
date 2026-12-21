@@ -8,22 +8,25 @@ import (
 // Direct keys already live in the group relation. Additional slots are
 // ordered by their occurrence in ORDER BY, including repeated expressions.
 type groupSortKeys struct {
-	exprs       []*rExpr
-	types       []colType
-	scratch     *typedRowScratch
-	boundedText bool
-	remaining   int64
+	exprs          []*rExpr
+	types          []colType
+	scratch        *typedRowScratch
+	boundedPayload bool
+	remaining      int64
 }
 
 // Use one program for the entire list. A scalar key can fail between
 // native keys, so a mixed list takes the ordered walk from the start.
 func (keys *groupSortKeys) bind(r *typedReader, poll bool) *typedReader {
-	if keys.boundedText && poll {
+	if keys.boundedPayload && poll {
 		return nil // observe a possible spill after each survivor
 	}
 	program := &typedReader{}
 	program.nativeInputs = true
 	for j, e := range keys.exprs {
+		if variableDecimal(&keys.types[j]) {
+			return nil // compute at the SQL result scale in expression order
+		}
 		x := program.bindProjection(e, r.source.types, r.env)
 		if x == nil || x.left == nil && x.branch == nil {
 			return nil
@@ -59,17 +62,13 @@ func (keys *groupSortKeys) decorate(r *typedReader, m *costMeter, bounded bool) 
 			active = r.selected[k]
 		}
 		n := selectedCount(&active)
-		for j := range dst {
-			class, _ := typedLayout(&keys.types[j])
-			if n == 0 {
-				dst[j].class = class
-			} else {
-				dst[j].init(class)
-			}
-		}
 		if n == 0 {
+			for j := range dst {
+				dst[j].class, _ = groupLayout(&keys.types[j])
+			}
 			continue
 		}
+		initTypedColumns(dst, keys.types)
 		if program != nil {
 			if poll {
 				for range n {
@@ -91,7 +90,7 @@ func (keys *groupSortKeys) decorate(r *typedReader, m *costMeter, bounded bool) 
 					complete = false
 					break
 				}
-				if keys.boundedText && x.text != nil {
+				if keys.boundedPayload && x.text != nil {
 					payload += 2 * x.text.payload
 				}
 			}
@@ -148,7 +147,7 @@ func (keys *groupSortKeys) evalOrdered(b *typedBlock, active *[4]uint64, dst []b
 					return -1, err
 				}
 				dst[t].put(i, v)
-				if keys.boundedText && dst[t].class == layoutVarbytes {
+				if keys.boundedPayload {
 					keys.remaining -= 2 * dst[t].payloadBytes(i)
 				}
 			}

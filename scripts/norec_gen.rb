@@ -7837,6 +7837,19 @@ def gen_leaf_expr_group(seed)
     sql = "SELECT id%521, #{avg} FROM t GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249"
     q(out, "ID", sql, expected)
   end
+  # Rank exact results by their rational values. These small denominators
+  # keep distinct averages farther apart than the final rounding step.
+  ranked = buckets.map do |key, rs|
+    ns = rs.filter_map { |r| r[2] }
+    [key / 4096, ns.empty? ? nil : Rational(ns.sum, ns.size), tlp_avg(ns.sum, ns.size), ns.empty? ? "NULL" : ns.sum.to_s]
+  end
+  expected = ranked.sort_by { |key, mean, _, _| [mean || Float::INFINITY, key] }
+                   .drop(249).take(17).flat_map { |key, _, mean, total| [key.to_s, mean, total] }
+  ["", " FILTER (WHERE TRUE)"].each do |filter|
+    sql = "SELECT id%521, avg(n)#{filter} AS a, sum(n::i64) FROM t GROUP BY id%521 " \
+          "ORDER BY a, id%521 LIMIT 17 OFFSET 249"
+    q(out, "IDD", sql, expected)
+  end
   # An ABS around the CASE takes the ordinary predicate path. Check
   # selection before OFFSET and projection, including NULL concatenation.
   prefix = seed.even? ? "ab" : "north"

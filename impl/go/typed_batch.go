@@ -37,6 +37,11 @@ func initTypedColumns(cols []batchColumn, schema []colType) bool {
 			cols[j].initDecimal(&schema[j])
 			continue
 		}
+		if variableDecimal(&schema[j]) {
+			cols[j].class = layoutDecimal
+			cols[j].decimals = new([typedBatchRows]Decimal)
+			continue
+		}
 		layout, ok := schema[j].Scalar.layout()
 		if !ok || !cols[j].init(layout.class) {
 			return false
@@ -56,6 +61,7 @@ type batchColumn struct {
 	i64      []int64 // integers or decimal coefficient words (typed_decimal.go)
 	f32      []float32
 	f64      []float64
+	decimals *[typedBatchRows]Decimal     // exact results with per-cell scales
 	truth    *[typedBatchRows / 64]uint64 // TRUE bits, independent of nulls
 	text     *[typedBatchRows][]byte      // owned or borrowed UTF-8, nil span means NULL
 }

@@ -604,7 +604,10 @@ func (p *leafPredicate) bindComputed(program *typedExpressions, e *rExpr, types 
 // Both slots must be present. Key ordering handles NULL placement separately.
 func (a *batchColumn) compare(i int, b *batchColumn, j int) int {
 	if a.class == layoutDecimal {
-		// ORDER BY compares positions in the same fixed-scale column.
+		if a.decimals != nil {
+			return a.decimals[i].Cmp(b.decimals[j])
+		}
+		// Fixed slots within a column always share a scale.
 		return compareSlotWords(a.words(i), b.words(j))
 	}
 	if a.class == layoutBool {

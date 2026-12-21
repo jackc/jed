@@ -960,22 +960,11 @@ func (a *acc) finalize(m *costMeter) (Value, error) {
 			return IntValue(a.sumInt), nil
 		}
 		return NullValue(), nil
-	case planSumDecimal:
-		if a.seen {
-			// The only cap check for the fold: the FINAL sum traps 22003 if over the §2 cap
-			// (PG's make_result), but no intermediate does (decimal.md §2).
-			d, err := a.sumDec.decimal().checkCap()
-			if err != nil {
-				return NullValue(), err
-			}
-			return DecimalValue(d), nil
-		}
-		return NullValue(), nil
-	case planAvg:
-		if a.count == 0 {
+	case planSumDecimal, planAvg:
+		if a.plan == planSumDecimal && !a.seen || a.plan == planAvg && a.count == 0 {
 			return NullValue(), nil
 		}
-		d, err := a.sumDec.average(a.count)
+		d, err := a.sumDec.finalize(a.plan, a.count, nil)
 		if err != nil {
 			return NullValue(), err
 		}

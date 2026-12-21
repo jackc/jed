@@ -28,9 +28,40 @@ func (s *decimalSum) decimal() Decimal {
 	return smallDecimal(s.neg, s.scale, s.mag)
 }
 
+// Group results share chunks of fresh digit storage. Cap each slice
+// at its reservation, so neither rounding nor an append can change a
+// neighbor. Scalar division and unusually wide values allocate directly.
+type decimalDigits []uint32
+
+func (d *decimalDigits) take(n int) []uint32 {
+	const chunk = 1024
+	if d == nil || n > chunk {
+		return make([]uint32, 0, n)
+	}
+	if len(*d) < n {
+		*d = make([]uint32, chunk)
+	}
+	out := (*d)[:0:n]
+	*d = (*d)[n:]
+	return out
+}
+
+// Only the final result is capped. A wide running total may shrink
+// through cancellation or division before it becomes a SQL value.
+func (s *decimalSum) finalize(plan aggPlan, count int64, digits *decimalDigits) (Decimal, error) {
+	if plan == planAvg {
+		return s.average(count, digits)
+	}
+	if digits != nil && s.wide == nil && !s.mag.isZero() {
+		n := (s.mag.digits() + decBaseDigits - 1) / decBaseDigits
+		return newDecimal(s.neg, s.scale, appendU128(digits.take(int(n)), s.mag)).checkCap()
+	}
+	return s.decimal().checkCap()
+}
+
 // AVG divides the uncapped total before checking the quotient. A u128
 // fits in five limbs. Neither input buffer escapes into the result.
-func (s *decimalSum) average(count int64) (Decimal, error) {
+func (s *decimalSum) average(count int64, digits *decimalDigits) (Decimal, error) {
 	var num [5]uint32
 	var den [3]uint32
 	total := s.wide
@@ -38,7 +69,7 @@ func (s *decimalSum) average(count int64) (Decimal, error) {
 		d := newDecimal(s.neg, s.scale, appendU128(num[:0], s.mag))
 		total = &d
 	}
-	return total.div(decimalFromInt64Buf(count, &den))
+	return total.divInto(decimalFromInt64Buf(count, &den), digits)
 }
 
 // Pack the usual short coefficient and its digits in one allocation.

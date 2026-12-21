@@ -571,6 +571,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     by ordinal until row replay. [Exact AVG](spec/design/go-typed-execution.md#exact-decimal-avg-finalization)
     shares short division with numeric expressions. [Packed integer AVG](spec/design/go-typed-execution.md#packed-integer-avg)
     uses the same exact prefix accumulator for all three integer widths.
+    [Exact numeric group results](spec/design/go-typed-execution.md#exact-numeric-group-results)
+    retain per-group scale through ordering and projection.
 
 ---
 

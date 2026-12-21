@@ -219,7 +219,7 @@ func TestDecimalAverageSnapshots(t *testing.T) {
 				if magCmp(magAdd(r, r), b) >= 0 {
 					q = magAdd(q, []uint32{1})
 				}
-				got, err := s.average(count)
+				got, err := s.average(count, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -227,5 +227,30 @@ func TestDecimalAverageSnapshots(t *testing.T) {
 				sameDecimal(t, "saved total", s.decimal(), want)
 			}
 		}
+	}
+}
+
+// Results outlive the aggregate scratch. Retain both a sum and a quotient
+// across chunk boundaries and compare every scale and digit with scalar output.
+func TestDecimalGroupDigits(t *testing.T) {
+	var digits decimalDigits
+	var saved, reference []Decimal
+	for i := 1; i <= 900; i++ {
+		s := decimalSum{mag: u128{hi: uint64(i % 7), lo: uint64(i) * 10000000007}, scale: uint32(i % 26), neg: i%2 == 0}
+		for _, plan := range []aggPlan{planAvg, planSumDecimal} {
+			got, err := s.finalize(plan, int64(i), &digits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := s.finalize(plan, int64(i), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved = append(saved, got)
+			reference = append(reference, want)
+		}
+	}
+	for i, d := range saved {
+		sameDecimal(t, "retained coefficient", d, reference[i])
 	}
 }

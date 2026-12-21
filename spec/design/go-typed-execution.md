@@ -2163,8 +2163,8 @@ use the full position sort. Only the window reaches projection.
 The current threshold is 128 groups (half a block). Direct or computed keys and
 supported results can use the same finalizer over packed scans,
 inline pipelines and owned inputs. This includes COUNT, integer SUM
-returning i64, floating SUM and AVG, and supported extrema. General
-numeric results, non-C ordering,
+returning i64, floating SUM and AVG, supported extrema and [exact numeric aggregates](#exact-numeric-group-results).
+Non-C ordering,
 cost ceilings, profiling and replayed pipeline inputs keep their
 existing paths. The prefix heap bounds the **positions**, while the
 complete typed result still occupies space proportional to the group
@@ -3001,3 +3001,70 @@ slots. The filtered bigint query charged both exact totals separately
 over the same restored inputs. Each grouped AVG still finalized 16,384
 rows, even though only ten reached the projection. Keeping exact results
 in compact group state through ordering is a separate opportunity.
+
+## Exact numeric group results
+
+A resident grouped SUM returning numeric and an exact AVG may publish
+owned decimal columns alongside the existing typed keys and reductions.
+Each cell keeps its own scale and immutable coefficient. Dense groups
+share fresh 4 KiB chunks of digits. Each result owns a disjoint slice,
+and an oversized result gets its own allocation. AVG chooses
+its display scale per group, and an exact SUM can exceed a signed
+128-bit coefficient. Never infer a fixed slot from the input declaration
+or from the first group. This storage choice for completed results
+does not admit arbitrary decimal inputs to fixed-scale arithmetic.
+
+Finalize all groups and all aggregates in the existing order, including
+hidden slots and results outside the output window. Check the final SUM
+or the rounded AVG quotient against the [decimal limits](decimal.md).
+An empty fold sets the NULL bit. Direct ORDER BY compares decimals by
+numeric value, retaining stable ordinals and the declared NULL placement.
+Residual HAVING, computed ordering and projection can read individual
+cells as values. Gather only the output window after ordering.
+
+Include the logical coefficient payload in every retained copy of an
+exact result and every charged sort key. A computed numeric key, like a
+computed text key, may cross the remaining sort budget during decoration.
+Hand off the evaluated prefix without repeating its expressions. Keep
+existing row execution for active query memory accounts and cost ceilings.
+
+### Measurements for exact numeric group results
+
+[Paired results](../../bench/go-row-materialization/results/2026-12-21/gnum-groups.tsv)
+compare ceab7b9a5 with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Medians use six alternating pairs and three warmups.
+The exact grouping cases use 12 measured executions over 100,000 rows
+and 16,384 groups. The small integer grouping, arithmetic, division and
+integer ordering controls use 60. The first five cases below order by
+group key and return ten rows. The next four order by a numeric result.
+
+| Query | Before ms | After ms | Speedup | Allocations before → after |
+|---|---:|---:|---:|---:|
+| Integer AVG | 6.00 | 3.47 | 1.73× | 65,904 → 546 |
+| Fixed decimal AVG | 6.06 | 3.57 | 1.70× | 65,896 → 540 |
+| Wide decimal AVG | 6.03 | 3.41 | 1.77× | 65,923 → 565 |
+| Fixed decimal SUM | 5.71 | 3.13 | 1.83× | 65,866 → 475 |
+| Filtered integer COUNT, SUM, AVG, MIN, MAX | 8.89 | 3.50 | 2.54× | 66,028 → 939 |
+| Top ten by decimal AVG | 16.74 | 5.94 | 2.82× | 115,124 → 732 |
+| Ten by bigint SUM after OFFSET 249 | 11.23 | 4.88 | 2.30× | 115,134 → 705 |
+| Computed SUM key after AVG in HAVING | 14.99 | 8.41 | 1.78× | 156,108 → 50,089 |
+| All groups by decimal AVG | 19.91 | 12.86 | 1.55× | 262,375 → 164,357 |
+| Decimal COUNT, SUM, AVG, MIN, MAX by group key | 17.33 | 11.74 | 1.48× | 173,587 → 75,784 |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/gnum-traces.tsv)
+show all ten cases replacing 16,384 row finalizations with as many
+direct writes to typed columns. The top-ten AVG query gathered ten
+positions and converted ten decimals to values. It allocated 4.00 MB
+per query, down from 12.83 MB. The ordinary expression evaluator still
+needed numeric values for HAVING and the computed sort key, bringing
+the conversion count to 24,578 in that case. The repeated AVG in SELECT
+and ORDER BY still has two accumulator slots per group.
+
+The column header gained one pointer. The existing integer ordering and
+floating grouping controls allocated 1,072 and 1,104 additional bytes
+per query respectively, with unchanged allocation counts. Floating
+grouping took 3.2% longer in the short runs. Six further pairs of 480
+iterations measured 0.7% longer for floating grouping and 0.3% longer
+for integer ordering. The benchmark executable's code section grew
+by 3,424 bytes. All 102 comparisons matched checksums, row counts,
+iterations and fingerprints.

@@ -104,26 +104,34 @@ func (v *decimalTotal) restore(a *acc) {
 	}
 }
 
+// Interleave all fallible finalizers in aggregate order, even when
+// several operations read the same column.
+type denseResult struct {
+	floating *denseColumn
+	decimal  *denseDecimal
+}
+
 // Packed scans can start with ordinary groups. Pipelines start empty.
 // Fixed integer reductions merge their deltas into the prefix at the end.
 func (p *groupFold) bindLive(groups []laneGroup) {
 	d := p.dense
 	for j := range d.columns {
 		c := &d.columns[j]
+		if d.liveResults == nil && (c.floating && c.values || len(c.decimals) != 0) {
+			d.liveResults = make([]denseResult, len(p.specs))
+		}
 		if c.floating && c.values {
 			c.bindFloat(p.specs, groups)
-			if d.floatResults == nil {
-				d.floatResults = make([]*denseColumn, len(p.specs))
-			}
 			for _, slot := range c.specs {
-				d.floatResults[slot] = c
+				d.liveResults[slot].floating = c
 			}
-		}
-		if len(groups) == 0 {
-			continue
 		}
 		for k := range c.decimals {
 			op := &c.decimals[k]
+			d.liveResults[op.spec].decimal = op
+			if len(groups) == 0 {
+				continue
+			}
 			op.stats = op.stats.grow(len(groups))
 			for i := range groups {
 				a := groups[i].accs[op.spec]

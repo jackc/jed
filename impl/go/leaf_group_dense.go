@@ -75,22 +75,22 @@ func (s groupStats[T]) widen() groupStats[uint64] {
 // Both the direct and hash indexes produce dense, first-seen ordinals.
 // Promotion changes only key lookup. Compact statistics stay in place.
 type denseGroups struct {
-	hash         *groupHash
-	n            int // committed ordinals, including the imported prefix
-	blocks       []*denseBlock
-	committed    bool
-	floatResults []*denseColumn // indexed by aggregate slot for overflow order
-	growth       int64          // actual change in decimal state bytes this batch
-	scratch      []*acc
-	null         int
-	slots        *[denseKeySlots]denseSlot
-	prefix       int // existing row groups at promotion
-	pending      [256]Value
-	ids          [256]int
-	selected     [4]uint64
-	stars        []groupCount
-	counts       denseVector[int64]
-	columns      []denseColumn
+	hash        *groupHash
+	n           int // committed ordinals, including the imported prefix
+	blocks      []*denseBlock
+	committed   bool
+	liveResults []denseResult // indexed by aggregate slot for overflow order
+	growth      int64         // actual change in decimal state bytes this batch
+	scratch     []*acc
+	null        int
+	slots       *[denseKeySlots]denseSlot
+	prefix      int // existing row groups at promotion
+	pending     [256]Value
+	ids         [256]int
+	selected    [4]uint64
+	stars       []groupCount
+	counts      denseVector[int64]
+	columns     []denseColumn
 }
 
 // Float32 and float64 use the same normalized 64-bit lookup words.

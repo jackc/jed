@@ -103,7 +103,14 @@ func TestLeafMultiTypedBatch(t *testing.T) {
 	if !ok {
 		t.Fatal("rejected numeric layouts")
 	}
-	if _, ok := newTypedBlock([]colType{{Scalar: scalarDecimal}}); ok {
+	decimal := colType{Scalar: scalarDecimal}
+	if b, ok := newTypedBlock([]colType{decimal}); !ok || b.columns[0].decimals == nil {
+		t.Fatal("missing variable-scale result storage")
+	}
+	if _, ok := typedLayout(&decimal); ok {
+		t.Fatal("variable-scale result admitted to fixed-slot evaluation")
+	}
+	if _, ok := newTypedBlock([]colType{{Scalar: carrierInterval}}); ok {
 		t.Fatal("accepted unsupported layout")
 	}
 	for j, limit := range []int64{math.MaxInt16, math.MaxInt32} {

@@ -46,6 +46,8 @@ func groupResultTypes(p *selectPlan, input []colType) []colType {
 		switch s.plan {
 		case planCount, planCountStar, planSumInt:
 			t.Scalar = scalarInt64
+		case planSumDecimal, planAvg:
+			t.Scalar = scalarDecimal
 		case planSumFloat32, planAvgFloat32:
 			t.Scalar = scalarFloat32
 		case planSumFloat64, planAvgFloat64:
@@ -59,16 +61,24 @@ func groupResultTypes(p *selectPlan, input []colType) []colType {
 				return nil
 			}
 		default:
-			return nil // unbounded numeric results
+			return nil
 		}
 		types = append(types, t)
 	}
 	for i := range types {
-		if _, ok := typedLayout(&types[i]); !ok {
+		if _, ok := groupLayout(&types[i]); !ok {
 			return nil
 		}
 	}
 	return types
+}
+
+// Final results have no fixed-width arithmetic requirement.
+func groupLayout(t *colType) (layoutClass, bool) {
+	if variableDecimal(t) {
+		return layoutDecimal, true
+	}
+	return typedLayout(t)
 }
 
 func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *costMeter, bounded bool) groupOutput {
@@ -103,7 +113,7 @@ func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *co
 			continue
 		}
 		t := colType{Scalar: k.exprScalar}
-		class, ok := typedLayout(&t)
+		class, ok := groupLayout(&t)
 		if !ok {
 			return groupOutput{}
 		}
@@ -114,8 +124,8 @@ func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *co
 		if k.idx >= maxTypedSlots {
 			return groupOutput{}
 		}
-		if bounded && class == layoutVarbytes {
-			computed.boundedText = true
+		if bounded && (class == layoutVarbytes || class == layoutDecimal) {
+			computed.boundedPayload = true
 		}
 		computed.exprs = append(computed.exprs, e)
 		computed.types = append(computed.types, t)
@@ -147,7 +157,7 @@ func typedGroupOutput(p *selectPlan, input []colType, n int, env *evalEnv, m *co
 
 // blockingOrder retains the row, appended expressions and a further
 // copy of each sort key in its run. Include repeated variable payloads.
-// Check known sizes before HAVING. Charge the unknown text payloads
+// Check known sizes before HAVING. Charge the unknown payloads
 // against the remainder as the expressions run.
 func (out *groupOutput) fits(budget int) bool {
 	r := out.reader
@@ -163,7 +173,7 @@ func (out *groupOutput) fits(budget int) bool {
 			size += r.columnPayload(k.idx)
 		}
 	}
-	if out.computed != nil && out.computed.boundedText {
+	if out.computed != nil && out.computed.boundedPayload {
 		out.computed.remaining = int64(budget) - size
 	}
 	return size <= int64(budget)
@@ -207,6 +217,7 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 	}
 	zone := env.exec.session.timeZone
 	var labels textBuffer
+	var digits decimalDigits
 	for i := range n {
 		var group laneGroup
 		g := &group
@@ -234,7 +245,7 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 			}
 			cols = cols[len(p.groupKeys):]
 			if g.accs == nil && dense != nil {
-				if err := fold.writeDense(i, g, cols, at); err != nil {
+				if err := fold.writeDense(i, g, cols, at, &digits); err != nil {
 					return groupOutput{}, err
 				}
 				continue
@@ -270,9 +281,8 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 	return out, nil
 }
 
-// Write compact states directly into the result columns. Exact numeric
-// SUM and AVG still use the row finalizer for their unbounded results.
-func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int) error {
+// Write compact states directly into the result columns.
+func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int, digits *decimalDigits) error {
 	d := p.dense
 	for _, j := range d.stars {
 		if p.countsKey(i, g, j.slot) {
@@ -290,14 +300,28 @@ func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int) 
 			}
 		}
 	}
-	// Two distinct input columns can both overflow. Preserve aggregate
-	// order even if an earlier COUNT bound the second column first.
-	for j, c := range d.floatResults {
+	// Finalization can overflow. Preserve aggregate order even when
+	// an earlier COUNT bound the second column first.
+	for j, result := range d.liveResults {
+		plan := p.specs[j].plan
+		if op := result.decimal; op != nil {
+			total := op.stats.at(i)
+			if total.count == 0 {
+				cols[j].put(at, NullValue())
+				continue
+			}
+			v, err := total.sum.finalize(plan, total.count, digits)
+			if err != nil {
+				return err
+			}
+			cols[j].decimals[at] = v
+			continue
+		}
+		c := result.floating
 		if c == nil {
 			continue
 		}
 		s := c.floats.stats.at(i)
-		plan := p.specs[j].plan
 		switch plan {
 		case planCount:
 			cols[j].i64[at] = s.total.count
@@ -313,7 +337,7 @@ func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int) 
 	}
 	for k := range d.columns {
 		c := &d.columns[k]
-		if c.floats != nil {
+		if c.floats != nil || len(c.specs) == 0 {
 			continue
 		}
 		s := c.statsAt(i)

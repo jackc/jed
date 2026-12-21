@@ -68,6 +68,10 @@ func slotDigits(mag u128, scale int16) uint32 {
 	return digits
 }
 
+func variableDecimal(t *colType) bool {
+	return t.DecSlot == 0 && t.Host == nil && t.Scalar.IsDecimal() && !t.Composite && t.Elem == nil && t.RangeElem == nil
+}
+
 func fixedDecimalColumn(t *colType) bool {
 	return t.DecSlot != 0 && t.Host == nil && t.Scalar.isClass(layoutDecimal)
 }
@@ -156,9 +160,13 @@ func (c *batchColumn) words(i int) u128 {
 	return u128{uint64(hi), uint64(lo)}
 }
 
-// The ordinary evaluator can feed a block during replay. Admission must
-// already have established that every result fits at this scale.
+// The ordinary evaluator can feed a block during replay. Exact results
+// own immutable digits. Fixed slots require a proven scale and width.
 func (c *batchColumn) putDecimal(i int, d *Decimal) {
+	if c.decimals != nil {
+		c.decimals[i] = *d
+		return
+	}
 	v, ok := d.signedCoefficient(int32(c.decScale))
 	if !ok || len(c.i64) == typedBatchRows && v != signedWords(int64(v.lo)) {
 		panic("BUG: fixed decimal column exceeded its proven scale or width")
@@ -167,6 +175,10 @@ func (c *batchColumn) putDecimal(i int, d *Decimal) {
 }
 
 func (c *batchColumn) decimalValue(i int) Value {
+	if c.decimals != nil {
+		// The gather block can be overwritten on the next pull.
+		return DecimalValue(c.decimals[i])
+	}
 	if len(c.i64) == typedBatchRows {
 		return decimalValueSlot(c.i64[i], c.decScale)
 	}
@@ -189,6 +201,9 @@ func (c *batchColumn) payloadBytes(i int) int64 {
 func (c *batchColumn) decimalBytes(i int) int64 {
 	if c.missing(i) {
 		return 0
+	}
+	if c.decimals != nil {
+		return int64(c.decimals[i].codecGroupCount()) * memoryDecimalGroup
 	}
 	_, mag := c.words(i).signedMagnitude()
 	return int64((slotDigits(mag, c.decScale)+3)/4) * memoryDecimalGroup

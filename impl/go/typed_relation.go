@@ -72,7 +72,7 @@ func (r *typedRelation) admitLast(m *costMeter) error {
 func (r *typedRelation) sizeAt(pos int, mask []bool) int64 {
 	n := r.rowBytes()
 	for j := range r.types {
-		if (r.types[j].Scalar.IsText() || r.types[j].DecSlot != 0) && (j >= len(mask) || mask[j]) {
+		if (r.types[j].Scalar.IsText() || r.types[j].Scalar.IsDecimal()) && (j >= len(mask) || mask[j]) {
 			c, i := r.slot(pos, j)
 			n += c.payloadBytes(i)
 		}
@@ -156,7 +156,11 @@ func (dst *batchColumn) transfer(at int, src *batchColumn, i int, own bool) {
 	}
 	switch dst.class {
 	case layoutDecimal:
-		dst.putWords(at, src.words(i))
+		if dst.decimals != nil {
+			dst.decimals[at] = src.decimals[i]
+		} else {
+			dst.putWords(at, src.words(i))
+		}
 	case layoutBool:
 		dst.putBool(at, src.bit(i) != 0)
 	case layoutInt16:
@@ -388,7 +392,7 @@ func (r *typedExpressions) loadBlock(b *typedBlock) {
 // Logical payload of the selected positions, excluding the fixed value slots.
 func (r *typedReader) columnPayload(j int) int64 {
 	t := &r.source.types[j]
-	if !t.Scalar.IsText() && t.DecSlot == 0 {
+	if !t.Scalar.IsText() && !t.Scalar.IsDecimal() {
 		return 0
 	}
 	var n int64

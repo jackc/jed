@@ -13009,3 +13009,71 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price bigint)",
   "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::bigint*10000000001 END FROM generate_series(1,100000) g"
 ]
+
+[[bench]]
+name = "control_gnum_avg"
+description = "Top ten groups by exact decimal average"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,avg(price)::text FROM readings GROUP BY k ORDER BY avg(price) DESC,k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6392
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_gnum_sum"
+description = "Top ten groups by bigint sum after OFFSET"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,sum(v)::text FROM readings GROUP BY k ORDER BY sum(v),k LIMIT 10 OFFSET 249"
+warmup = 3
+iterations = 11
+seed = 6393
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_gnum_computed"
+description = "Rank groups by a computed numeric key after HAVING"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,sum(price)::text FROM readings GROUP BY k HAVING avg(price)>0 ORDER BY sum(price)+0.25,k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6394
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_gnum_all"
+description = "Return all exact results in average order"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,avg(price)::text FROM readings GROUP BY k ORDER BY avg(price) DESC,k"
+warmup = 3
+iterations = 11
+seed = 6395
+expect_rows_per_iter = 16384
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
+]

@@ -27,6 +27,14 @@ func TestLeafTypedGroupResults(t *testing.T) {
 			}
 		}
 		for _, sql := range []string{
+			"SELECT k,avg(v) FROM r GROUP BY k ORDER BY k LIMIT 10",
+			"SELECT k,avg(v),sum(v::i64) FROM r GROUP BY k",
+			"SELECT k,avg(v) AS a FROM r GROUP BY k ORDER BY a DESC NULLS FIRST,k LIMIT 17 OFFSET 3",
+			"SELECT k,count(*) FROM r GROUP BY k ORDER BY avg(v),k LIMIT 13 OFFSET 249",
+			"SELECT k,avg(v),sum(v),count(v) FROM r GROUP BY k HAVING avg(v) IS NULL OR avg(v)>0 ORDER BY avg(v)*2,k LIMIT 19",
+			"SELECT k,avg(v)::text,sum(v::i64) FROM r GROUP BY k ORDER BY sum(v::i64),avg(v) DESC,k",
+			"WITH c AS MATERIALIZED (SELECT k,v FROM r) SELECT k,avg(v) FROM c GROUP BY k ORDER BY avg(v) DESC,k LIMIT 17",
+			"SELECT k,avg(x),max(x) FROM (SELECT k,v+1 AS x FROM r) d GROUP BY k HAVING avg(x)>0 ORDER BY avg(x),k LIMIT 11",
 			"SELECT k,min(tag) FROM r GROUP BY k HAVING k>0 ORDER BY min(tag)||'x',k LIMIT 7",
 			"SELECT k::text AS label,count(*) FROM r GROUP BY k ORDER BY label DESC NULLS FIRST,k LIMIT 10 OFFSET 2",
 			"SELECT k,count(*) FROM r GROUP BY k ORDER BY k::varchar(2),k DESC LIMIT 17",
@@ -72,7 +80,6 @@ func TestLeafTypedGroupResults(t *testing.T) {
 		}
 		check("SELECT a.k+1,count(*) FROM r a JOIN r b ON a.k=b.k GROUP BY a.k+1 ORDER BY 1 LIMIT 12", file != "")
 		check("SELECT k%11,count(*) FROM r GROUP BY 1 ORDER BY 1", false)
-		check("SELECT k,avg(v) FROM r GROUP BY k ORDER BY k LIMIT 10", false)
 
 		for _, sql := range []string{
 			"SELECT k/4096,count(*) FROM r GROUP BY 1 HAVING k/4096>0 ORDER BY 1/(k/4096-300) LIMIT 2",
@@ -102,6 +109,7 @@ func TestLeafTypedGroupResults(t *testing.T) {
 		}
 		s.setMaxQueryMemoryBytesRaw(1 << 26)
 		check("SELECT k,count(*) FROM r GROUP BY k ORDER BY k LIMIT 10", false)
+		check("SELECT k,avg(v) FROM r GROUP BY k ORDER BY avg(v) LIMIT 10", false)
 		check("SELECT k+1,count(*) FROM r GROUP BY k+1 ORDER BY k+1 LIMIT 10", false)
 	}
 }
@@ -158,6 +166,11 @@ func TestLeafTypedGroupKeySpill(t *testing.T) {
 
 func checkGroupSpill(t *testing.T, s *Session, sql string, full int) {
 	t.Helper()
+	checkGroupSpillAt(t, s, sql, full, false)
+}
+
+func checkGroupSpillAt(t *testing.T, s *Session, sql string, full int, duringDecoration bool) {
+	t.Helper()
 	tools := s.engine.session.lane
 	run := func(off bool) (string, int64, *joinTestSpill) {
 		files := &joinTestSpill{}
@@ -171,7 +184,8 @@ func checkGroupSpill(t *testing.T, s *Session, sql string, full int) {
 		s.setWorkMemRaw(budget)
 		want, wcost, wfiles := run(true)
 		got, cost, files := run(false)
-		if !strings.HasPrefix(got, "cost ") || got != want || cost != wcost || !reflect.DeepEqual(files, wfiles) || (tools.typed.groupResults == 1) != (budget == full) || (len(files.kinds) == 0) != (budget == full) {
+		if !strings.HasPrefix(got, "cost ") || got != want || cost != wcost || !reflect.DeepEqual(files, wfiles) || (tools.typed.groupResults == 1) != (duringDecoration || budget == full) ||
+			(tools.typed.ordered != 0) != (budget == full) || (len(files.kinds) == 0) != (budget == full) {
 			t.Fatalf("work_mem %d: paths %+v, spills %v vs %v, cost %d vs %d", budget, tools.typed, files.kinds, wfiles.kinds, cost, wcost)
 		}
 	}
@@ -243,4 +257,47 @@ func TestLeafTypedGroupTextCasts(t *testing.T) {
 			t.Fatalf("paths %+v: %.100s vs %.100s (%d vs %d)", tools.typed, got, want, cost, wcost)
 		}
 	}
+}
+
+// Each large group sum needs more than 128 bits. The average can still
+// be small, and the same ordered column has several display scales.
+func TestLeafTypedGroupExactResults(t *testing.T) {
+	s := laneSession(t, "exact.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k i32,w numeric(38,0),d numeric(12,2),x f64)",
+		"INSERT INTO r SELECT g,g%521,CASE WHEN g%521=0 THEN NULL WHEN g%3=1 THEN -99999999999999999999999999999999999999 ELSE 99999999999999999999999999999999999999 END,CASE WHEN g%521=0 THEN NULL WHEN g%5=0 THEN 0 ELSE (g%111-55)/100.0 END,g%7 FROM generate_series(1,5210) g",
+	})
+	tools := s.engine.session.lane
+	for _, sql := range []string{
+		"SELECT k,sum(w),avg(w),avg(d),sum(d),min(d),max(d),avg(x) FROM r GROUP BY k ORDER BY avg(d) NULLS FIRST,sum(w) DESC,k",
+		"SELECT k,sum(w),avg(w) FROM r GROUP BY k ORDER BY sum(w) DESC,k LIMIT 10 OFFSET 256",
+		"SELECT k,avg(d)::text FROM r GROUP BY k HAVING sum(w)>0 ORDER BY avg(d)+0.001 DESC,k LIMIT 10",
+		"SELECT k,avg(w),sum(w) FROM r GROUP BY k ORDER BY sum(w) LIMIT 0",
+	} {
+		tools.relationsOff = true
+		want, wcost := laneMeteredOutcome(s, sql)
+		tools.relationsOff = false
+		tools.typed = executionPaths{}
+		got, cost := laneMeteredOutcome(s, sql)
+		if got != want || cost != wcost || !strings.HasPrefix(got, "cost ") || tools.typed.groupResults != 1 || tools.typed.ordered != 1 {
+			t.Fatalf("%s paths %+v, cost %d vs %d, %.140s vs %.140s", sql, tools.typed, cost, wcost, got, want)
+		}
+	}
+}
+
+func TestLeafTypedGroupExactSpill(t *testing.T) {
+	const n = 521
+	s := laneSession(t, "exact_spill.jed", []string{
+		"CREATE TABLE r(id i32 PRIMARY KEY,k i32)",
+		"INSERT INTO r SELECT g,g FROM generate_series(100,620) g",
+	})
+	// Every AVG has three integer digits and sixteen fractional digits.
+	// The hidden result, appended expression and sort key all own it.
+	const sql = "SELECT k FROM r GROUP BY k ORDER BY avg(k),k,k,k,k,k LIMIT 7"
+	full := n * int(memoryRow+9*memoryValue+3*5*memoryDecimalGroup)
+	checkGroupSpill(t, s, sql, full)
+
+	// The scale and width of the computed key become known during
+	// decoration. Check the last-row spill without repeating the addition.
+	const computed = "SELECT k FROM r GROUP BY k ORDER BY avg(k)+1.0,k,k,k,k,k LIMIT 7"
+	checkGroupSpillAt(t, s, computed, full, true)
 }
