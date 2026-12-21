@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/bits"
 	"simd"
+	"slices"
 )
 
 // Any interval of this many consecutive integer keys has distinct low bits,
@@ -18,6 +19,31 @@ type denseSlot struct {
 
 type groupCount struct{ spec, slot int } // slot is -1 for COUNT(*)
 
+// Grow by whole ordinal blocks without moving previously accumulated
+// values. A new key block needs one matching block per reduction.
+type denseVector[T any] [][]T
+
+// A handful of dictionary keys needs only a short first block.
+// Expand it at most once, then append full blocks without copying.
+func (v denseVector[T]) grow(n int) denseVector[T] {
+	if len(v) == 0 && n <= maxLeafGroups {
+		return denseVector[T]{make([]T, maxLeafGroups)}
+	}
+	if len(v) == 1 && n > len(v[0]) && len(v[0]) < typedBatchRows {
+		block := make([]T, typedBatchRows)
+		copy(block, v[0])
+		v[0] = block
+	}
+	for len(v)*typedBatchRows < n {
+		v = append(v, make([]T, typedBatchRows))
+	}
+	return v
+}
+
+func (v denseVector[T]) at(i int) *T {
+	return &v[uint(i)/typedBatchRows][uint(i)%typedBatchRows]
+}
+
 type denseColumn struct {
 	native   *batchColumn
 	index    int
@@ -26,9 +52,9 @@ type denseColumn struct {
 	fixed    bool
 	scale    int16
 	values   bool // COUNT alone needs only the NULL bitmap
-	stats16  []groupStats[uint16]
-	stats32  []groupStats[uint32]
-	stats64  []groupStats[uint64]
+	stats16  denseVector[groupStats[uint16]]
+	stats32  denseVector[groupStats[uint32]]
+	stats64  denseVector[groupStats[uint64]]
 	decimals []int
 	width    int
 }
@@ -49,6 +75,8 @@ func (s groupStats[T]) widen() groupStats[uint64] {
 // Promotion changes only key lookup. Compact statistics stay in place.
 type denseGroups struct {
 	hash      *groupHash
+	n         int // committed ordinals, including the imported prefix
+	blocks    []*denseBlock
 	committed bool
 	liveAccs  bool  // floating-point folds need the original group prefix
 	growth    int64 // actual change in decimal state bytes this batch
@@ -60,7 +88,7 @@ type denseGroups struct {
 	ids       [256]int
 	selected  [4]uint64
 	stars     []groupCount
-	counts    []int64
+	counts    denseVector[int64]
 	columns   []denseColumn
 }
 
@@ -87,32 +115,39 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 	// Typed batches normalize all fixed keys to full-width words,
 	// including stored columns in a mixed tuple.
 	width := 8
-	if p.nativeKeys == nil && p.tuple == nil {
+	if p.nativeKeys == nil && p.tuple == nil && p.text == nil {
 		width = p.wordWidth(&regions[p.key])
+		p.wordClass, p.wordKey = typedLayout(&p.types[p.key])
 	}
 	d := p.initDense()
 	d.prefix = len(groups)
 	for i := range groups {
-		if p.tuple != nil {
-			p.tuple.seed(groups[i].keys(), i, regions, p.nativeKeys != nil)
-			continue
-		}
 		key := groups[i].key
-		if key.IsNull() {
+		switch {
+		case p.tuple != nil:
+			p.tuple.seed(groups[i].keys(), i, regions, p.nativeKeys != nil)
+		case key.IsNull():
 			d.null = i
 			if p.text != nil {
 				p.text.appendKey(i, nil)
 			}
-		} else if p.text != nil {
+		case p.text != nil:
 			p.text.seedKey(i, key.str())
-		} else if d.hash == nil {
-			word := packedGroupWord(key, width)
+		}
+		p.appendDense(groups[i])
+	}
+	if d.slots != nil {
+		for i := range groups {
+			if i == d.null {
+				continue
+			}
+			word := packedGroupWord(groups[i].key, width)
 			slot := &d.slots[word&(denseKeySlots-1)]
 			if slot.id != 0 {
-				d.hash = newGroupHash(groups, nil, width)
-			} else {
-				*slot = denseSlot{word: word, id: uint16(i + 1)}
+				d.hash = newGroupHash(d, nil, width)
+				break
 			}
+			*slot = denseSlot{word: word, id: uint16(i + 1)}
 		}
 	}
 	byColumn := make(map[int]int)
@@ -145,6 +180,7 @@ func (p *groupFold) startDense(groups []laneGroup, regions []paxRegion) {
 		}
 		c := &d.columns[j]
 		if spec.plan == planSumDecimal || spec.plan == planAvg {
+			d.liveAccs = true
 			c.decimals = append(c.decimals, i)
 		} else {
 			c.specs = append(c.specs, i)
@@ -164,35 +200,35 @@ func (p *groupFold) prepareDense(l *paxLeaf, first, end int, groups []laneGroup,
 	r := &l.regions[p.key]
 	p.dense.selected = selected
 	if p.floatKeys != nil {
-		return assignGroupIDs(p, r, first, groups, p.floatKeys[:end-first])
+		return assignGroupIDs(p, r, first, p.floatKeys[:end-first])
 	}
 	if r.width == 1 {
 		var keys [typedBatchRows]uint64
 		r.boolWords(first, keys[:end-first])
-		return assignGroupOrdinals(p, r.bitmap, first, 1, groups, keys[:end-first], func(_ int, x uint64) (Value, error) {
+		return assignGroupOrdinals(p, r.bitmap, first, 1, keys[:end-first], func(_ int, x uint64) (Value, error) {
 			return BoolValue(x != 0), nil
 		})
 	}
 	if r.width == 2 {
 		var keys [256]uint16
 		r.unpack16(first, end, &keys)
-		return assignGroupIDs(p, r, first, groups, keys[:end-first])
+		return assignGroupIDs(p, r, first, keys[:end-first])
 	}
 	if r.width == 4 {
 		var keys [256]uint32
 		r.unpack32(first, end, &keys)
-		return assignGroupIDs(p, r, first, groups, keys[:end-first])
+		return assignGroupIDs(p, r, first, keys[:end-first])
 	}
 	var keys [256]uint64
 	r.unpack64(first, end, &keys)
-	return assignGroupIDs(p, r, first, groups, keys[:end-first])
+	return assignGroupIDs(p, r, first, keys[:end-first])
 }
 
 // Probe directly from the unpacked slots at their native width. Only
 // selected positions need a full index word.
-func assignGroupIDs[T groupWord](p *groupFold, r *paxRegion, first int, groups []laneGroup, keys []T) bool {
+func assignGroupIDs[T groupWord](p *groupFold, r *paxRegion, first int, keys []T) bool {
 	width := p.wordWidth(r)
-	return assignGroupOrdinals(p, r.bitmap, first, width, groups, keys, func(i int, x uint64) (Value, error) {
+	return assignGroupOrdinals(p, r.bitmap, first, width, keys, func(i int, x uint64) (Value, error) {
 		if p.floatKeys != nil {
 			return r.floatKey(first + i), nil
 		}
@@ -202,13 +238,13 @@ func assignGroupIDs[T groupWord](p *groupFold, r *paxRegion, first int, groups [
 
 // Packed and typed inputs use the same index. Recover a SQL representative
 // only when a key first appears, before float normalization loses its sign.
-func assignGroupOrdinals[T groupWord](p *groupFold, nulls []byte, first, width int, groups []laneGroup, keys []T, keyAt func(int, uint64) (Value, error)) bool {
+func assignGroupOrdinals[T groupWord](p *groupFold, nulls []byte, first, width int, keys []T, keyAt func(int, uint64) (Value, error)) bool {
 	d := p.dense
-	next := len(groups)
+	next := d.n
 	// Grow only from committed entries. Overfull buckets can use the
 	// overflow map until the next batch boundary.
-	if h := d.hash; h != nil && len(h.ids) < maxGroupHashSlots && len(groups) > len(h.ids)*3/4 {
-		d.hash = newGroupHash(groups, nil, width)
+	if h := d.hash; h != nil && len(h.ids) < maxGroupHashSlots && d.n > len(h.ids)*3/4 {
+		d.hash = newGroupHash(d, nil, width)
 	}
 	for j := 0; j < len(keys); j += 64 {
 		keep := d.selected[j/64]
@@ -251,7 +287,7 @@ func assignGroupOrdinals[T groupWord](p *groupFold, nulls []byte, first, width i
 				} else if slot.word == x {
 					id = int(slot.id) - 1
 				} else {
-					d.hash = newGroupHash(groups, d.pending[:next-len(groups)], width)
+					d.hash = newGroupHash(d, d.pending[:next-d.n], width)
 					id = d.hash.intern(x, next)
 				}
 			}
@@ -264,36 +300,40 @@ func assignGroupOrdinals[T groupWord](p *groupFold, nulls []byte, first, width i
 						return false
 					}
 				}
-				d.pending[next-len(groups)] = key
+				d.pending[next-d.n] = key
 				next++
 			}
 			d.ids[i] = id
 		}
 	}
-	p.added = next - len(groups)
+	p.added = next - d.n
 	return true
 }
 
 // Scatter in scan order. Multiple lanes may address the same group.
-func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []laneGroup, m *costMeter) error {
-	groups := len(table)
+func (d *denseGroups) accumulate(regions []paxRegion, first, end int, m *costMeter) error {
 	d.committed = true
 	d.growth = 0
 	n := end - first
 	if len(d.stars) != 0 {
-		for len(d.counts) < groups {
-			d.counts = append(d.counts, 0)
-		}
+		d.counts = d.counts.grow(d.n)
 		for j := 0; j < n; j += 64 {
 			keep := d.selected[j/64]
 			if keep == math.MaxUint64 {
-				for _, id := range d.ids[j : j+64] {
-					d.counts[id]++
+				if len(d.counts) == 1 {
+					counts := d.counts[0]
+					for _, id := range d.ids[j : j+64] {
+						counts[id]++
+					}
+				} else {
+					for _, id := range d.ids[j : j+64] {
+						*d.counts.at(id)++
+					}
 				}
 				continue
 			}
 			for ; keep != 0; keep &= keep - 1 {
-				d.counts[d.ids[j+63-bits.TrailingZeros64(keep)]]++
+				*d.counts.at(d.ids[j+63-bits.TrailingZeros64(keep)])++
 			}
 		}
 	}
@@ -317,30 +357,30 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []la
 			} else {
 				r.unpackFloats(first, values)
 			}
-			d.scatterFloat(c, values, nulls, at, table)
+			d.scatterFloat(c, values, nulls, at)
 			continue
 		}
 		if c.width == 2 {
 			if native != nil {
-				c.stats16 = scatterInteger(d, c.stats16, groups, c.values, nulls, at, native.i16[:n])
+				c.stats16 = scatterInteger(d, c.stats16, c.values, nulls, at, native.i16[:n])
 			} else {
 				var values [256]uint16
 				if c.values {
 					r.unpack16(first, end, &values)
 				}
-				c.stats16 = scatterInteger(d, c.stats16, groups, c.values, nulls, at, values[:n])
+				c.stats16 = scatterInteger(d, c.stats16, c.values, nulls, at, values[:n])
 			}
 			continue
 		}
 		if c.width == 4 {
 			if native != nil && c.values {
-				c.stats32 = scatterInteger(d, c.stats32, groups, true, nulls, at, native.i32[:n])
+				c.stats32 = scatterInteger(d, c.stats32, true, nulls, at, native.i32[:n])
 			} else {
 				var values [256]uint32
 				if c.values {
 					r.unpack32(first, end, &values)
 				}
-				c.stats32 = scatterInteger(d, c.stats32, groups, c.values, nulls, at, values[:n])
+				c.stats32 = scatterInteger(d, c.stats32, c.values, nulls, at, values[:n])
 			}
 			continue
 		}
@@ -353,14 +393,14 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []la
 			}
 		}
 		if len(c.specs) != 0 {
-			c.stats64 = scatterInteger(d, c.stats64, groups, c.values, nulls, at, values[:n])
+			c.stats64 = scatterInteger(d, c.stats64, c.values, nulls, at, values[:n])
 		}
 		for _, spec := range c.decimals {
 			for j := 0; j < n; j += 64 {
 				present := d.selected[j/64] &^ leafBitmapWord(nulls, at+j)
 				for active := bits.Reverse64(present); active != 0; active &= active - 1 {
 					i := j + bits.TrailingZeros64(active)
-					a := table[d.ids[i]].accs[spec]
+					a := d.live(d.ids[i])[spec]
 					before := accVariableBytes(a)
 					// Integer sums use the restored order words at scale zero.
 					// A fixed decimal supplies both words at its declared scale.
@@ -387,49 +427,62 @@ func (d *denseGroups) accumulate(regions []paxRegion, first, end int, table []la
 // width is a compile-time constant for each loop.
 // Stored input is already in unsigned key order. Flip the sign bit of
 // native signed input only for the slots that actually reach a group.
-func scatterInteger[T groupWord, V groupWord | int16 | int32](d *denseGroups, stats []groupStats[T], groups int, needValues bool, nulls []byte, first int, values []V) []groupStats[T] {
+func scatterInteger[T groupWord, V groupWord | int16 | int32](d *denseGroups, stats denseVector[groupStats[T]], needValues bool, nulls []byte, first int, values []V) denseVector[groupStats[T]] {
 	var sign T
 	if ^V(0) < 0 {
 		sign = (^T(0) >> 1) + 1
 	}
-	for len(stats) < groups {
-		stats = append(stats, groupStats[T]{lo: ^T(0)})
-	}
+	stats = stats.grow(d.n)
 	for j := 0; j < len(values); j += 64 {
 		present := d.selected[j/64] &^ leafBitmapWord(nulls, first+j)
-		for active := bits.Reverse64(present); active != 0; active &= active - 1 {
-			i := j + bits.TrailingZeros64(active)
-			s := &stats[d.ids[i]]
-			s.count++
-			if needValues {
-				x := T(values[i]) ^ sign
-				switch uint64(^T(0)) {
-				case math.MaxUint16:
-					s.sum += int64(x) - 1<<15
-				case math.MaxUint32:
-					s.sum += int64(x) - 1<<31
-				}
-				s.lo, s.hi = min(s.lo, x), max(s.hi, x)
+		active := bits.Reverse64(present)
+		if len(stats) == 1 {
+			block := stats[0]
+			for ; active != 0; active &= active - 1 {
+				i := j + bits.TrailingZeros64(active)
+				block[d.ids[i]].add(T(values[i])^sign, needValues)
+			}
+		} else {
+			for ; active != 0; active &= active - 1 {
+				i := j + bits.TrailingZeros64(active)
+				stats.at(d.ids[i]).add(T(values[i])^sign, needValues)
 			}
 		}
 	}
 	return stats
 }
 
+func (s *groupStats[T]) add(x T, needValues bool) {
+	s.count++
+	if !needValues {
+		return
+	}
+	switch uint64(^T(0)) {
+	case math.MaxUint16:
+		s.sum += int64(x) - 1<<15
+	case math.MaxUint32:
+		s.sum += int64(x) - 1<<31
+	}
+	if s.count == 1 {
+		s.lo = x
+	}
+	s.lo, s.hi = min(s.lo, x), max(s.hi, x)
+}
+
 // Before returning to the record callback only committed groups need
 // materializing. A rejected batch may have additional provisional slots.
-func (p *groupFold) materializeDense(groups []laneGroup, register func(int), m *costMeter) error {
-	if !p.dense.committed {
+func (p *groupFold) materializeDense(groups *[]laneGroup, register func(int), m *costMeter) error {
+	d := p.dense
+	if !d.committed {
 		return nil
 	}
-	if p.text != nil {
-		p.text.materialize(groups, p.dense.prefix)
-	}
-	for i := range groups {
-		g := &groups[i]
-		if i >= p.dense.prefix {
+	*groups = slices.Grow(*groups, d.n-d.prefix)
+	for i := range d.n {
+		if i >= d.prefix {
+			*groups = append(*groups, d.groupAt(i, true))
 			register(i)
 		}
+		g := &(*groups)[i]
 		if err := p.mergeDense(i, g, g.accs, m); err != nil {
 			return err
 		}
@@ -459,11 +512,11 @@ func (p *groupFold) finalAccs(i int, g *laneGroup, zone zoneRef, m *costMeter) (
 func (c *denseColumn) statsAt(i int) groupStats[uint64] {
 	switch c.width {
 	case 2:
-		return c.stats16[i].widen()
+		return c.stats16.at(i).widen()
 	case 4:
-		return c.stats32[i].widen()
+		return c.stats32.at(i).widen()
 	default:
-		return c.stats64[i]
+		return *c.stats64.at(i)
 	}
 }
 
@@ -483,7 +536,7 @@ func (p *groupFold) mergeDense(i int, g *laneGroup, accs []*acc, m *costMeter) e
 	d := p.dense
 	for _, j := range d.stars {
 		if p.countsKey(i, g, j.slot) {
-			accs[j.spec].count += d.counts[i]
+			accs[j.spec].count += *d.counts.at(i)
 		}
 	}
 	for k := range d.columns {

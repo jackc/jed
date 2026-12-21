@@ -7801,6 +7801,19 @@ def gen_leaf_expr_group(seed)
           "ORDER BY #{key} LIMIT 13 OFFSET 251"
     q(out, "TII", sql, expected)
   end
+  # Colliding low bits force hash promotion. Read across an ordinal
+  # block boundary after later batches have revisited those keys.
+  buckets = rows.group_by { |r| (r.first % 521) * 4096 }
+  expected = buckets.sort.drop(251).take(13).flat_map do |key, rs|
+    [key, rs.size, rs.sum(&:last)].map(&str)
+  end
+  { "(id%521)*4096" => "III", "((id%521)*4096)::f64" => "RII" }.each do |key, types|
+    ["", " FILTER (WHERE TRUE)"].each do |filter|
+      sql = "SELECT #{key}, count(*)#{filter}, sum(v) FROM t " \
+            "GROUP BY #{key} ORDER BY #{key} LIMIT 13 OFFSET 251"
+      q(out, types, sql, expected)
+    end
+  end
   # An ABS around the CASE takes the ordinary predicate path. Check
   # selection before OFFSET and projection, including NULL concatenation.
   prefix = seed.even? ? "ab" : "north"

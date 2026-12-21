@@ -62,6 +62,8 @@ func (p *groupFold) initBatchIndex(k *typedGroupKeys, b *typedBatch, cols []int)
 		p.tuple = t
 	} else if class == layoutVarbytes {
 		p.text = newTextGroups()
+	} else {
+		p.wordClass, p.wordKey = class, true
 	}
 }
 
@@ -80,14 +82,14 @@ func (k *typedGroupKeys) evaluate(b *typedBatch, active *[4]uint64) bool {
 
 // Both readers publish the pending representatives only after the
 // complete window fits. The index is retired on a rejected probe.
-func (p *groupFold) probeBatchKeys(k *typedGroupKeys, b *typedBatch, groups []laneGroup) bool {
+func (p *groupFold) probeBatchKeys(k *typedGroupKeys, b *typedBatch) bool {
 	d := p.dense
 	if t := p.tuple; t != nil {
 		for j, x := range k.roots {
 			t.parts[j].loadColumn(&b.columns[x.slot], b.rows)
 		}
 		if t.fixed != nil {
-			return p.probeFixedTuple(nil, 0, len(groups))
+			return p.probeFixedTuple(nil, 0, d.n)
 		}
 		for j, w := range d.selected {
 			for mask := bits.Reverse64(w); mask != 0; mask &= mask - 1 {
@@ -105,7 +107,7 @@ func (p *groupFold) probeBatchKeys(k *typedGroupKeys, b *typedBatch, groups []la
 					for j, x := range k.roots {
 						keys[j] = b.columns[x.slot].value(i)
 					}
-					id = len(groups) + p.added
+					id = d.n + p.added
 					t.index[string(t.scratch)] = id
 					t.pending[p.added] = keys
 					p.added++
@@ -121,7 +123,7 @@ func (p *groupFold) probeBatchKeys(k *typedGroupKeys, b *typedBatch, groups []la
 		for j, w := range d.selected {
 			for mask := bits.Reverse64(w); mask != 0; mask &= mask - 1 {
 				i := j*64 + bits.TrailingZeros64(mask)
-				group := p.internText(key.text[i], len(groups))
+				group := p.internText(key.text[i], d.n)
 				d.ids[i] = group.id - 1
 				p.hashCharge += int64(group.size) * costs.HashKey
 			}
@@ -130,7 +132,7 @@ func (p *groupFold) probeBatchKeys(k *typedGroupKeys, b *typedBatch, groups []la
 	}
 	var words [typedBatchRows]uint64
 	key.groupWords(b.rows, &words)
-	return assignGroupOrdinals(p, key.nulls[:], 0, 8, groups, words[:b.rows], func(i int, _ uint64) (Value, error) {
+	return assignGroupOrdinals(p, key.nulls[:], 0, 8, words[:b.rows], func(i int, _ uint64) (Value, error) {
 		return key.value(i), nil
 	})
 }

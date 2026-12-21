@@ -36,6 +36,22 @@ NULL
 -15
 -12
 
+# A materialized reader carries the final partial block and the NULL
+# representative through floating-point grouping and ordered selection.
+query RII nosort
+WITH c AS MATERIALIZED (SELECT (k/4096)::f32 AS bucket,v FROM t)
+SELECT bucket,count(*),sum(v) FROM c GROUP BY bucket ORDER BY bucket NULLS LAST LIMIT 4 OFFSET 518
+----
+519
+3
+-31
+520
+3
+-39
+NULL
+3
+NULL
+
 # An unprojected aggregate determines the cut through a tie.
 query III nosort
 SELECT k,count(v),min(v) FROM t GROUP BY k ORDER BY sum(v) DESC NULLS FIRST,k LIMIT 5 OFFSET 8

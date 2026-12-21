@@ -935,7 +935,7 @@ func (r *typedReader) reduceBatch(accs []*acc, active *[4]uint64, n int, m *cost
 	}
 	m.Charge(int64(n)*r.cost + r.batch.extra)
 	if r.extrema != nil {
-		r.extrema.prepare(*active, accs, nil, nil)
+		r.extrema.prepare(*active, accs, nil)
 		r.extrema.commit(accs, nil, m)
 	}
 	var mask [32]byte

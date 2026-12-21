@@ -507,7 +507,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		accs = newAccsForSpecs(plan.aggSpecs, zone)
 	}
 	var groupedFold *groupFold
-	var groups []laneGroup // grouped == true: one per group, in scan-order-of-first-appearance
+	var groups []laneGroup // Row groups in first-seen order, up to any dense promotion.
 	index := newLaneGroupIndex()
 	keys := make([]Value, len(gset.keyCols))
 	keyIdx := 0
@@ -731,9 +731,9 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 							t.source.load(l, i, end-i)
 							for j := range p.added {
 								g := p.pendingGroup(j)
-								t.entries[j] = entry + p.entryPayload(len(groups)+j, &g)
+								t.entries[j] = entry + p.entryPayload(p.dense.n+j, &g)
 							}
-							t.prepare(p.dense.selected, nil, p.dense, groups)
+							t.prepare(p.dense.selected, nil, p.dense)
 						}
 						if p.kept != 0 {
 							delta, ok := reserveGroupBatch(p.extrema, charge, bounded, bytes, budget-resident-growth)
@@ -745,16 +745,8 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						}
 						if p.added != 0 {
 							if p.dense != nil {
-								// The dense index owns lookup until replay. Even groups
-								// with live accumulators can defer row registration.
 								resident += int64(p.added)*groupBase + p.keyBytes
-								for j := range p.added {
-									g := p.pendingGroup(j)
-									if p.decimalGrowth != 0 || p.dense.liveAccs {
-										g.accs = newAccsForSpecs(plan.aggSpecs, zone)
-									}
-									groups = append(groups, g)
-								}
+								p.commitGroups(zone)
 							} else {
 								for j := range p.n {
 									g := &p.masks[j]
@@ -768,7 +760,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 						// additions whose charge depends on the running prefix.
 						before := meter.Accrued
 						if t := p.extrema; t != nil && p.kept != 0 {
-							t.commit(nil, groups, meter)
+							t.commit(nil, p.dense, meter)
 						}
 						if err := p.accumulate(l, i, end, groups, meter); err != nil {
 							return i - first, err
@@ -890,7 +882,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 				// Materialize all compact states before either can happen.
 				p := groupedFold
 				groupedFold = nil
-				if err := p.materializeDense(groups, registerGroup, meter); err != nil {
+				if err := p.materializeDense(&groups, registerGroup, meter); err != nil {
 					return err
 				}
 			}

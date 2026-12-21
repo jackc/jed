@@ -199,11 +199,11 @@ func TestLeafGroupDenseOrdinals(t *testing.T) {
 			t.Fatalf("dense batch at %d", start)
 		}
 		for i, key := range p.dense.pending {
-			if key.num != int64(start+i-denseKeySlots/2) || p.dense.ids[i] != len(groups) {
+			if key.num != int64(start+i-denseKeySlots/2) || p.dense.ids[i] != p.dense.n+i {
 				t.Fatalf("wrong key or ordinal at %d", start+i)
 			}
-			groups = append(groups, laneGroup{key: key})
 		}
+		p.commitGroups(zoneRef{})
 		if err := p.accumulate(l, 0, 256, groups, m); err != nil {
 			t.Fatal(err)
 		}
@@ -219,10 +219,17 @@ func TestLeafGroupDenseOrdinals(t *testing.T) {
 	if !p.prepare(l, 0, 256, groups, nil, 0, m) || p.added != 255 || p.dense.hash == nil {
 		t.Fatal("expected promotion after filling every direct slot")
 	}
+	dst := &typedRelation{types: p.types}
+	if !p.dense.installKeys(dst) || dst.n != denseKeySlots+1 || &dst.blocks[1].columns[0].i32[0] != &p.dense.blocks[1].key.i32[0] {
+		t.Fatal("committed integer keys were not transferred directly")
+	}
 	// Simulate a rejected reservation. No provisional group can have
 	// changed the counts or become visible to the record callback.
-	if err := p.materializeDense(groups, func(i int) { groups[i].accs = []*acc{{plan: planCountStar}} }, m); err != nil {
+	if err := p.materializeDense(&groups, func(i int) { groups[i].accs = []*acc{{plan: planCountStar}} }, m); err != nil {
 		t.Fatal(err)
+	}
+	if len(groups) != denseKeySlots+1 || !groups[0].key.IsNull() || groups[1].key.num != -denseKeySlots/2 || groups[denseKeySlots].key.num != denseKeySlots/2-1 {
+		t.Fatal("replay lost committed keys or included rejected keys")
 	}
 	for i, g := range groups {
 		want := int64(1)
@@ -244,7 +251,7 @@ func TestLeafGroupHashOrdinals(t *testing.T) {
 	r := paxRegion{width: 4, bitmap: make([]byte, 32), body: make([]byte, 1024)}
 	l := &paxLeaf{regions: []paxRegion{r}}
 	p := groupFold{types: []colType{{Scalar: scalarInt32}}, specs: []aggSpec{{plan: planCountStar}}}
-	groups := make([]laneGroup, 0, size)
+	var groups []laneGroup
 	for pass := 0; pass < 2; pass++ {
 		for start := 0; start < size; start += 256 {
 			clear(r.bitmap)
@@ -276,18 +283,25 @@ func TestLeafGroupHashOrdinals(t *testing.T) {
 					t.Fatalf("pass=%d ordinal=%d want %d", pass, id, i)
 				}
 			}
-			for _, key := range p.dense.pending[:p.added] {
-				groups = append(groups, laneGroup{key: key})
-			}
+			p.commitGroups(zoneRef{})
 			if err := p.accumulate(l, 0, 256, groups, m); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
+	if len(groups) != 0 || p.dense.n != size {
+		t.Fatalf("unexpected row records %d for %d ordinals", len(groups), p.dense.n)
+	}
+	for _, b := range p.dense.blocks {
+		if b.accs != nil || b.values != nil || b.tuples != nil || b.key.i32 == nil {
+			t.Fatal("fixed key block retained row state")
+		}
+	}
 	if h := p.dense.hash; len(h.ids) != maxGroupHashSlots || len(h.overflow) == 0 {
 		t.Fatal("expected a bounded vector index with overflow")
 	}
-	for i, count := range p.dense.counts {
+	for i := range p.dense.n {
+		count := *p.dense.counts.at(i)
 		if count != 2 {
 			t.Fatalf("ordinal=%d count=%d", i, count)
 		}

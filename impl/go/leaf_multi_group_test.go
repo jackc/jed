@@ -46,17 +46,15 @@ func TestLeafMultiGroupOrdinals(t *testing.T) {
 				t.Fatalf("page %d row %d group %d, want %d", page, i, p.dense.ids[i], id)
 			}
 		}
-		for _, tuple := range p.tuple.pending[:p.added] {
-			groups = append(groups, laneGroup{tuple: tuple})
-		}
+		p.commitGroups(zoneRef{})
 		if err := p.accumulate(&l, 0, 7, groups, m); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(groups) != 7 || m.Accrued != 28*costs.HashKey {
-		t.Fatalf("groups %d, hash cost %d", len(groups), m.Accrued)
+	if p.dense.n != 7 || m.Accrued != 28*costs.HashKey {
+		t.Fatalf("groups %d, hash cost %d", p.dense.n, m.Accrued)
 	}
-	if err := p.materializeDense(groups, func(i int) { groups[i].accs = newAccsForSpecs(specs, zoneRef{}) }, m); err != nil {
+	if err := p.materializeDense(&groups, func(i int) { groups[i].accs = newAccsForSpecs(specs, zoneRef{}) }, m); err != nil {
 		t.Fatal(err)
 	}
 	for i, g := range groups {

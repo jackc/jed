@@ -53,18 +53,16 @@ func TestLeafTextGroupBinding(t *testing.T) {
 			if p.keyBytes != wantBytes {
 				t.Fatalf("page %d: reserved %d bytes, want %d", page, p.keyBytes, wantBytes)
 			}
-			for j := range p.added {
-				groups = append(groups, p.pendingGroup(j))
-			}
+			p.commitGroups(zoneRef{})
 			if err := p.accumulate(&l, span[0], span[1], groups, m); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	if m.Accrued != 35*costs.HashKey || len(groups) != 5 {
-		t.Fatalf("hash charge %d, groups %d", m.Accrued, len(groups))
+	if m.Accrued != 35*costs.HashKey || p.dense.n != 5 {
+		t.Fatalf("hash charge %d, groups %d", m.Accrued, p.dense.n)
 	}
-	if err := p.materializeDense(groups, func(i int) { groups[i].accs = newAccsForSpecs(p.specs, zoneRef{}) }, m); err != nil {
+	if err := p.materializeDense(&groups, func(i int) { groups[i].accs = newAccsForSpecs(p.specs, zoneRef{}) }, m); err != nil {
 		t.Fatal(err)
 	}
 	for i, want := range []struct {
@@ -133,7 +131,12 @@ func TestLeafTextGroupCollisions(t *testing.T) {
 		t.Fatal("text grouping allocated a direct word table")
 	}
 	dst := &typedRelation{types: []colType{{Scalar: scalarText}, {Scalar: scalarInt64}}}
-	f.installTextKeys(dst, n)
+	for range n {
+		f.appendDense(laneGroup{})
+	}
+	if !f.dense.installKeys(dst) {
+		t.Fatal("text key block was not reused")
+	}
 	for j, b := range dst.blocks {
 		if b.columns[0].text != keys.blocks[j] || b.rows != min(n-j*typedBatchRows, typedBatchRows) || len(b.columns[1].i64) == 0 {
 			t.Fatalf("unexpected key or accumulator storage in block %d", j)
@@ -149,17 +152,15 @@ func TestLeafTextGroupRejectedSuffix(t *testing.T) {
 	f.startDense(groups, []paxRegion{{}})
 	f.internText([]byte(""), 1)
 	f.internText([]byte("東京"), 1)
-	for i := range f.added {
-		groups = append(groups, f.pendingGroup(i))
-	}
+	f.commitGroups(zoneRef{})
 	f.dense.committed = true
 	f.added = 0
-	f.internText(nil, len(groups))
+	f.internText(nil, f.dense.n)
 	for i := range typedBatchRows - 1 {
-		f.internText([]byte{byte(i)}, len(groups))
+		f.internText([]byte{byte(i)}, f.dense.n)
 	}
 	var seen []string
-	if err := f.materializeDense(groups, func(i int) { seen = append(seen, groups[i].key.str()) }, newMeter()); err != nil {
+	if err := f.materializeDense(&groups, func(i int) { seen = append(seen, groups[i].key.str()) }, newMeter()); err != nil {
 		t.Fatal(err)
 	}
 	if len(seen) != 2 || seen[0] != "" || groups[1].key.IsNull() || seen[1] != "東京" || groups[0].key.str() != "prefix" {

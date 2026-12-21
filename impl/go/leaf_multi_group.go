@@ -242,7 +242,7 @@ func (p *groupFold) prepareTuple(l *paxLeaf, first, end int, groups []laneGroup,
 		}
 	}
 	if t.fixed != nil {
-		return p.probeFixedTuple(l, first, len(groups))
+		return p.probeFixedTuple(l, first, p.dense.n)
 	}
 	if t.expr != nil && !t.expr.begin(l, first, end, m) {
 		return false
@@ -261,7 +261,7 @@ func (p *groupFold) prepareTuple(l *paxLeaf, first, end int, groups []laneGroup,
 				if !t.representative(l, first, i, types, keys) {
 					return false
 				}
-				id = len(groups) + p.added
+				id = p.dense.n + p.added
 				t.index[string(t.scratch)] = id
 				t.pending[p.added] = keys
 				p.added++

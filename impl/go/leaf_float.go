@@ -181,12 +181,12 @@ func (c *multiColumn) reduceFloat(values []float64, width int, words *[256]uint6
 
 // The direct and hash indexes supply group ordinals in physical order.
 // Continue each group's existing sum across promotion and batch boundaries.
-func (d *denseGroups) scatterFloat(c *denseColumn, values []float64, nulls []byte, first int, table []laneGroup) {
+func (d *denseGroups) scatterFloat(c *denseColumn, values []float64, nulls []byte, first int) {
 	for j := 0; j < len(values); j += 64 {
 		present := d.selected[j/64] &^ leafBitmapWord(nulls, first+j)
 		for active := bits.Reverse64(present); active != 0; active &= active - 1 {
 			i := j + bits.TrailingZeros64(active)
-			accs := table[d.ids[i]].accs
+			accs := d.live(d.ids[i])
 			for _, spec := range c.specs {
 				a := accs[spec]
 				switch a.plan {

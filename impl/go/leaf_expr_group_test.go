@@ -53,8 +53,8 @@ func TestLeafGroupExprPreflight(t *testing.T) {
 			if p.kept != 3 || p.added != 2 || p.pendingGroup(0).key.num != 5 || p.pendingGroup(1).key.num != 2 || p.dense.ids[3] != 0 {
 				t.Fatal("wrong selected key ordinals")
 			}
-			groups := []laneGroup{{key: IntValue(5)}, {key: IntValue(2)}}
-			if err := p.accumulate(l, 0, 4, groups, m); err != nil {
+			p.commitGroups(zoneRef{})
+			if err := p.accumulate(l, 0, 4, nil, m); err != nil {
 				t.Fatal(err)
 			}
 			if m.Accrued != want {
@@ -200,11 +200,11 @@ func TestLeafGroupTextKeyPrefix(t *testing.T) {
 	if !p.eligible(l) || !p.prepare(l, 1, 6, groups, nil, -1, newMeter()) || p.added != 1 {
 		t.Fatal("failed to import text prefix")
 	}
-	g := p.pendingGroup(0)
+	p.commitGroups(zoneRef{})
 	if got := [5]int(p.dense.ids[:5]); got != [5]int{0, 1, 2, 0, 2} || p.charge != 10*(costs.OperatorEval+costs.ScalarByte+costs.HashKey) || p.keyBytes != 2 {
 		t.Fatalf("ordinals %v cost %d size %d", got, p.charge, p.keyBytes)
 	}
-	if !p.prepare(l, 6, 7, append(groups, g), nil, -1, newMeter()) || !g.key.IsNull() || string(p.text.at(2)) != "x4" || string(p.text.at(3)) != "x9" {
+	if !p.prepare(l, 6, 7, groups, nil, -1, newMeter()) || p.dense.n != 3 || string(p.text.at(2)) != "x4" || string(p.text.at(3)) != "x9" {
 		t.Fatal("retained a temporary text span")
 	}
 }

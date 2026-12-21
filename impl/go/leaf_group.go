@@ -15,7 +15,7 @@ func leafGroupKey(t *colType) bool {
 }
 
 // Every key in a scan has the same type. Float equality collapses both
-// zero signs and all NaNs. Keep the original Value on the group itself.
+// zero signs and all NaNs. Keep the first spelling separately from this lookup word.
 func laneGroupKey(v Value) int64 {
 	if v.isFloat() {
 		return int64(float64OrderWord(math.Float64bits(v.asF64())))
@@ -46,6 +46,8 @@ type groupFold struct {
 	extrema              *pendingReductions
 	decimalGrowth        int64
 	text                 *textGroups
+	wordKey              bool
+	wordClass            layoutClass
 	keyBytes, hashCharge int64
 	floatKeys            *[256]uint64 // normalized once before partitioning or promotion
 	// Bind the existing group accumulators once, including groups that
@@ -114,7 +116,7 @@ func (p *groupFold) accumulate(l *paxLeaf, first, end int, groups []laneGroup, m
 	m.Charge(p.charge)
 	if p.dense != nil {
 		if p.kept != 0 {
-			return p.dense.accumulate(l.regions, first, end, groups, m)
+			return p.dense.accumulate(l.regions, first, end, m)
 		}
 		return nil
 	}
@@ -177,7 +179,7 @@ func (p *groupFold) prepare(l *paxLeaf, first, end int, groups []laneGroup, inde
 				p.startDense(groups, l.regions)
 			}
 			p.dense.selected = survivors
-			if !p.probeBatchKeys(&k.keys, &k.batch, groups) {
+			if !p.probeBatchKeys(&k.keys, &k.batch) {
 				return false
 			}
 		} else if p.tuple != nil {

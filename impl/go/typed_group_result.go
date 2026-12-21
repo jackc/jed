@@ -169,50 +169,63 @@ func (out *groupOutput) fits(budget int) bool {
 	return size <= int64(budget)
 }
 
-// The key vectors already have the result's physical layout and order.
-// Allocate just the accumulator columns and install the one NULL bit.
-func (p *groupFold) installTextKeys(dst *typedRelation, n int) {
-	dst.n = n
-	dst.blocks = make([]typedBlock, len(p.text.blocks))
-	for j, keys := range p.text.blocks {
+// Reuse committed key vectors when their layout matches the result.
+// A widened expression slot can require conversion to its declared width.
+func (d *denseGroups) installKeys(dst *typedRelation) bool {
+	if d.n == 0 || d.blocks[0].values != nil || d.blocks[0].tuples != nil {
+		return false
+	}
+	class, ok := typedLayout(&dst.types[0])
+	if !ok || class != d.blocks[0].key.class {
+		return false
+	}
+	dst.n = d.n
+	dst.blocks = make([]typedBlock, len(d.blocks))
+	for j, block := range d.blocks {
 		b := &dst.blocks[j]
-		b.rows = min(n-j*typedBatchRows, typedBatchRows)
+		b.rows = min(d.n-j*typedBatchRows, typedBatchRows)
 		b.columns = make([]batchColumn, len(dst.types))
-		b.columns[0] = batchColumn{class: layoutVarbytes, text: keys}
+		b.columns[0] = block.key
 		initTypedColumns(b.columns[1:], dst.types[1:])
 	}
-	if i := p.dense.null; i >= 0 {
-		c, at := dst.slot(i, 0)
-		c.put(at, NullValue())
-	}
+	return true
 }
 
 func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *groupFold, env *evalEnv, m *costMeter, bounded bool) (groupOutput, error) {
-	out := typedGroupOutput(p, input, len(groups), env, m, bounded)
-	nativeText := fold != nil && fold.text != nil && fold.dense != nil
+	n := len(groups)
+	var dense *denseGroups
+	if fold != nil && fold.dense != nil {
+		dense = fold.dense
+		n = dense.n
+	}
+	out := typedGroupOutput(p, input, n, env, m, bounded)
+	installed := false
 	if out.reader == nil {
-		out.rows = make([]storedRow, len(groups))
-		if nativeText {
-			fold.text.materialize(groups, fold.dense.prefix)
-		}
-	} else if nativeText {
-		fold.installTextKeys(out.reader.source, len(groups))
+		out.rows = make([]storedRow, n)
+	} else if dense != nil {
+		installed = dense.installKeys(out.reader.source)
 	}
 	zone := env.exec.session.timeZone
 	var labels textBuffer
-	for i := range groups {
-		g := &groups[i]
+	for i := range n {
+		var group laneGroup
+		g := &group
+		if dense != nil {
+			group = dense.groupAt(i, !installed)
+		} else {
+			g = &groups[i]
+		}
 		var cols []batchColumn
 		var at int
 		if out.reader != nil {
-			if nativeText {
+			if installed {
 				cols, at = out.reader.source.blocks[i/typedBatchRows].columns, i%typedBatchRows
 			} else {
 				cols, at = out.reader.source.appendSlot()
 				for j, v := range g.keys() {
 					// Pack retained UTF-8 keys together. The incoming strings
 					// belong to the group table, which can now be released.
-					if cols[j].class == layoutVarbytes && len(groups) >= typedBatchRows && !v.IsNull() {
+					if cols[j].class == layoutVarbytes && n >= typedBatchRows && !v.IsNull() {
 						cols[j].text[at] = labels.store(v.str())
 					} else {
 						cols[j].put(at, v)
@@ -220,7 +233,7 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 				}
 			}
 			cols = cols[len(p.groupKeys):]
-			if g.accs == nil && fold != nil && fold.dense != nil && !fold.dense.liveAccs {
+			if g.accs == nil && dense != nil && !dense.liveAccs {
 				if err := fold.writeDense(i, g, cols, at); err != nil {
 					return groupOutput{}, err
 				}
@@ -229,7 +242,7 @@ func finishGroups(p *selectPlan, input []colType, groups []laneGroup, fold *grou
 		}
 		accs := g.accs
 		var err error
-		if fold != nil && fold.dense != nil {
+		if dense != nil {
 			accs, err = fold.finalAccs(i, g, zone, m)
 			if err != nil {
 				return groupOutput{}, err
@@ -263,7 +276,7 @@ func (p *groupFold) writeDense(i int, g *laneGroup, cols []batchColumn, at int) 
 	d := p.dense
 	for _, j := range d.stars {
 		if p.countsKey(i, g, j.slot) {
-			cols[j.spec].i64[at] = d.counts[i]
+			cols[j.spec].i64[at] = *d.counts.at(i)
 		}
 	}
 	for k := range d.columns {

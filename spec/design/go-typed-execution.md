@@ -2744,3 +2744,72 @@ one extra allocation and packed composite grouping was 0.9% faster.
 All 108 comparisons matched checksums, row counts, iteration counts
 and fingerprints. The benchmark executable's code section grew by
 5,024 bytes.
+
+### Compact dense group state
+
+The committed group count is independent of the number of row records.
+After promotion, packed scans and typed readers address both keys and
+aggregates by first-seen ordinal. Keep single fixed-width keys in their
+native layout and reuse the owned text blocks. Keep the original
+representatives for tuple keys, decimals and host values. Equality
+normalization is confined to lookup so a float representative retains
+the first zero sign. Preserve any earlier row accumulators. Only folds
+that update live state need accumulator references for new groups.
+
+A probe can assign provisional ordinals. Publish the new count and
+state only after admitting the entire window. A rejected window must
+not affect a hash rebuild, row replay, or the count of results. Row
+replay reconstructs only committed records, then resumes in input
+order. A typed result can take compatible key blocks directly, while
+a row result reads one representative at a time. The [group account
+and spill rules](memory.md) continue to measure logical entries.
+
+Count and integer statistics grow in 256-entry blocks. A small first
+window can start with 16 entries and expand once. While all groups
+fit in one block, the scatter loop addresses that block directly.
+This avoids a second index lookup for every selected row. The extra
+block pointers and allocations replace repeated copying of growing
+arrays. The logical memory charge and the spill boundary are unchanged.
+
+#### Measurements for compact dense state
+
+[Paired results](../../bench/go-row-materialization/results/2026-12-20/dense-groups.tsv)
+compare 914a74317 with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Medians cover six pairs in alternating order with three
+warmups and 12 measured queries per run. Each query below reads 100,000
+rows and returns ten ordered groups. The double-precision benchmark
+qualifies the numeric sort key and casts only the projected key to text
+for the checksum driver. MB measures bytes allocated per query in
+millions, including temporary storage.
+
+| Grouping workload | Before ms | After ms | Speedup | Before MB | After MB |
+|---|---:|---:|---:|---:|---:|
+| 100,000 unique integers | 19.07 | 6.48 | 2.94× | 69.43 | 11.53 |
+| 100,000 unique text keys | 25.11 | 10.76 | 2.33× | 77.17 | 19.25 |
+| 16,384 small integers | 2.86 | 1.68 | 1.70× | 9.94 | 1.90 |
+| 16,384 integers | 2.65 | 1.71 | 1.55× | 10.12 | 2.07 |
+| 16,384 big integers | 2.91 | 1.84 | 1.58× | 10.48 | 2.43 |
+| 16,384 doubles | 3.02 | 2.00 | 1.51× | 10.66 | 2.62 |
+| 16,385 groups including NULL | 2.71 | 1.69 | 1.60× | 10.30 | 2.09 |
+| Integer key through an inline projection | 3.41 | 2.23 | 1.53× | 10.45 | 2.40 |
+| Integer key through a materialized CTE | 3.32 | 2.42 | 1.37× | 11.47 | 3.43 |
+| Double cast to text | 5.62 | 4.37 | 1.29× | 10.80 | 2.76 |
+| Text key with floating-point SUM | 12.09 | 11.00 | 1.10× | 32.31 | 26.23 |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-20/dense-group-traces.tsv)
+show that each workload above reused all key blocks and retained zero
+row records at finalization. The live SUM still needed accumulators.
+Composite keys retained their tuples and wrote results one key at a
+time. Repeating the three-query allocation profile of double-to-text
+grouping eliminated the 18,479,952 bytes previously spent growing the
+group records. Smaller allocations became more frequent. The unique
+integer query went from 3,236 allocations to 4,354.
+
+The shorter full-scan controls used 40 iterations. Four dictionary
+groups were 6.9% slower there and 1.6% slower in six additional pairs
+of 140 iterations, with each build winning three longer pairs.
+In the longer controls, filtered grouping on 513 keys was 3.7% slower
+despite allocating 30% fewer bytes. Grouping on 64 keys was 4.5%
+faster, count-only grouping 12.7% faster and grouped LIMIT 15.1% faster.
+All 138 comparisons matched checksums, row counts, iteration counts and
+fingerprints. The benchmark executable's code section grew by 5,696 bytes.

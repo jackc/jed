@@ -81,7 +81,7 @@ func (g *pipelineGroups) resumeRows() error {
 				g.table[i].accs = newAccsForSpecs(g.plan.aggSpecs, g.env.exec.session.timeZone)
 			}
 		}
-		if err := g.fold.materializeDense(g.table, register, m); err != nil {
+		if err := g.fold.materializeDense(&g.table, register, m); err != nil {
 			return err
 		}
 		g.fold = nil
@@ -259,34 +259,26 @@ func (g *pipelineGroups) prepare(r *typedReader, active [4]uint64, kept int) boo
 	f := g.fold
 	d := f.dense
 	d.selected = active
-	start := len(g.table)
 	f.added, f.keyBytes, f.hashCharge = 0, 0, 0
-	if !f.probeBatchKeys(&g.keyExprs, &r.batch, g.table) {
+	if !f.probeBatchKeys(&g.keyExprs, &r.batch) {
 		return false
 	}
-	for j := range f.added {
-		g.table = append(g.table, f.pendingGroup(j))
-	}
-	bytes := int64(len(g.table)-start)*g.base + f.keyBytes
+	bytes := int64(f.added)*g.base + f.keyBytes
 	growth := int64(kept) * f.decimalGrowth
 	remaining := int64(g.env.exec.session.workMem) - g.resident - growth
 	if t := r.extrema; t != nil {
-		for j := start; j < len(g.table); j++ {
-			t.entries[j-start] = g.base + f.entryPayload(j, &g.table[j])
+		for j := range f.added {
+			group := f.pendingGroup(j)
+			t.entries[j] = g.base + f.entryPayload(d.n+j, &group)
 		}
-		t.prepare(active, nil, d, g.table[:start])
+		t.prepare(active, nil, d)
 	}
 	delta, ok := reserveGroupBatch(r.extrema, g.charge, g.bounded, bytes, remaining)
 	if !ok {
-		g.table = g.table[:start]
 		return false
 	}
 	g.resident += delta
-	if d.liveAccs {
-		for i := start; i < len(g.table); i++ {
-			g.table[i].accs = newAccsForSpecs(f.specs, g.env.exec.session.timeZone)
-		}
-	}
+	f.commitGroups(g.env.exec.session.timeZone)
 	return true
 }
 
@@ -299,10 +291,10 @@ func (g *pipelineGroups) accumulate(r *typedReader, kept int) error {
 	}
 	m.Charge(int64(kept)*r.cost + r.batch.extra + g.fold.hashCharge)
 	if r.extrema != nil {
-		r.extrema.commit(nil, g.table, m)
+		r.extrema.commit(nil, g.fold.dense, m)
 	}
 	d := g.fold.dense
-	if err := d.accumulate(nil, 0, r.batch.rows, g.table, m); err != nil {
+	if err := d.accumulate(nil, 0, r.batch.rows, m); err != nil {
 		return err
 	}
 	g.resident += d.growth

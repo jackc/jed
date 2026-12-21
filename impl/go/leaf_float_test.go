@@ -210,17 +210,18 @@ func TestLeafFloatGroupOrdinals(t *testing.T) {
 					t.Fatalf("wrong ordinal %d after promotion", i)
 				}
 			}
-			if p.dense.ids[245] != 0 || p.dense.ids[246] != 2 || p.dense.ids[247] != len(groups) {
+			if p.dense.ids[245] != 0 || p.dense.ids[246] != 2 || p.dense.ids[247] != p.dense.n {
 				t.Fatal("repeated key acquired a second ordinal")
 			}
-			for _, key := range p.dense.pending[:p.added] {
-				groups = append(groups, laneGroup{key: key})
-			}
+			p.commitGroups(zoneRef{})
 			if err := p.accumulate(l, 1, l.n, groups, m); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := p.materializeDense(groups, func(i int) { groups[i].accs = newAccsForSpecs(p.specs, zoneRef{}) }, m); err != nil {
+		if !math.Signbit(p.dense.keyAt(0).asF64()) || !p.dense.keyAt(1).IsNull() || !math.IsNaN(p.dense.keyAt(2).asF64()) {
+			t.Fatal("dense promotion changed the first representatives")
+		}
+		if err := p.materializeDense(&groups, func(i int) { groups[i].accs = newAccsForSpecs(p.specs, zoneRef{}) }, m); err != nil {
 			t.Fatal(err)
 		}
 		for i, want := range []int64{10, 5, 10, 5, 5, 2, 1} {

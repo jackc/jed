@@ -120,7 +120,12 @@ func TestLeafSmallHash(t *testing.T) {
 	}
 	pending := []Value{groups[len(groups)-1].key}
 	groups[len(groups)-1].key = NullValue()
-	h := newGroupHash(groups, pending, 2)
+	p := groupFold{wordKey: true, wordClass: layoutInt16}
+	p.initDense()
+	for _, g := range groups {
+		p.appendDense(g)
+	}
+	h := newGroupHash(p.dense, pending, 2)
 	if len(h.words16) != maxGroupHashSlots {
 		t.Fatal("expected native-width buckets")
 	}

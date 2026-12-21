@@ -44,7 +44,7 @@ func TestLeafFixedGroupDecimal(t *testing.T) {
 	k := typedGroupKeys{roots: []*typedExpr{{slot: 0}, {slot: 1}}}
 	p := groupFold{dense: &denseGroups{selected: [4]uint64{0xfc << 56}}}
 	p.initBatchIndex(&k, &b, []int{0, 1})
-	if p.tuple.fixed == nil || !p.probeBatchKeys(&k, &b, nil) {
+	if p.tuple.fixed == nil || !p.probeBatchKeys(&k, &b) {
 		t.Fatal("fixed decimal pair declined")
 	}
 	size := c.decimalBytes(0) + c.decimalBytes(1)

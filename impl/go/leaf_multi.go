@@ -159,7 +159,7 @@ func (p *multiFold) fold(l *paxLeaf, first, end int, m *costMeter) (int, int, er
 		var active [4]uint64
 		selectionWords(&active, &match, rows, f.filtered)
 		t.source.load(l, first, rows)
-		t.prepare(active, p.accs, nil, nil)
+		t.prepare(active, p.accs, nil)
 		t.commit(p.accs, nil, m)
 	}
 	err := p.accumulate(regions, first, end, &match, kept, m)

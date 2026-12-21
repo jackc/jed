@@ -102,8 +102,8 @@ func (op *pendingReduction) step(input *batchColumn, row, slot int, accs []*acc)
 
 // No accumulator or account is changed during the probe. Dense ordinals
 // can be arbitrarily large, but at most one per input needs scratch.
-// groups contains only the committed prefix, with nil accs for new keys.
-func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroups, groups []laneGroup) {
+// Only committed ordinals have live accumulators.
+func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroups) {
 	t.cost, t.delta, t.peak, t.rowPeak = 0, 0, 0, 0
 	t.n = 1
 	if d != nil {
@@ -136,16 +136,16 @@ func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroup
 						}
 						t.local[id] = slot + 1
 					}
-					if id >= len(groups) {
-						t.delta += t.entries[id-len(groups)]
+					if id >= d.n {
+						t.delta += t.entries[id-d.n]
 						t.peak = max(t.peak, t.delta)
 					}
 				} else {
 					slot--
 				}
 				accs = nil
-				if id < len(groups) {
-					accs = groups[id].accs
+				if id < d.n {
+					accs = d.live(id)
 				}
 			}
 			for k := range t.ops {
@@ -177,7 +177,7 @@ func reserveGroupBatch(t *pendingReductions, charge *stateCharge, bounded bool, 
 	return t.delta, true
 }
 
-func (t *pendingReductions) commit(accs []*acc, groups []laneGroup, m *costMeter) {
+func (t *pendingReductions) commit(accs []*acc, d *denseGroups, m *costMeter) {
 	m.Charge(t.cost)
 	for k := range t.ops {
 		op := &t.ops[k]
@@ -185,8 +185,8 @@ func (t *pendingReductions) commit(accs []*acc, groups []laneGroup, m *costMeter
 			if pos == 0 {
 				continue
 			}
-			if groups != nil {
-				accs = groups[t.ids[slot]].accs
+			if d != nil {
+				accs = d.live(t.ids[slot])
 			}
 			a := accs[op.spec]
 			if op.plan == planCount {

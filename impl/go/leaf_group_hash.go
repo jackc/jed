@@ -25,7 +25,7 @@ type groupHash struct {
 // The first collision can occur in the middle of a batch. Rebuild from
 // committed groups and provisional keys in the same ordinal order, so
 // earlier rows in that batch keep their IDs. NULL has its own ordinal.
-func newGroupHash(groups []laneGroup, pending []Value, width int) *groupHash {
+func newGroupHash(d *denseGroups, pending []Value, width int) *groupHash {
 	lanes, wordBits := (simd.Uint64s{}).Len(), 64
 	if width == 2 {
 		lanes, wordBits = (simd.Uint16s{}).Len(), 32 // high bits of the same product as int32
@@ -33,7 +33,7 @@ func newGroupHash(groups []laneGroup, pending []Value, width int) *groupHash {
 		lanes, wordBits = (simd.Uint32s{}).Len(), 32
 	}
 	buckets := 64
-	for buckets*lanes < maxGroupHashSlots && buckets*lanes*3/4 < len(groups)+256 {
+	for buckets*lanes < maxGroupHashSlots && buckets*lanes*3/4 < d.n+256 {
 		buckets *= 2
 	}
 	h := &groupHash{
@@ -48,15 +48,15 @@ func newGroupHash(groups []laneGroup, pending []Value, width int) *groupHash {
 	} else {
 		h.words64 = make([]uint64, len(h.ids))
 	}
-	for i := range groups {
-		key := groups[i].key
+	for i := range d.n {
+		key := d.keyAt(i)
 		if !key.IsNull() {
 			h.intern(packedGroupWord(key, width), i)
 		}
 	}
 	for i, key := range pending {
 		if !key.IsNull() {
-			h.intern(packedGroupWord(key, width), len(groups)+i)
+			h.intern(packedGroupWord(key, width), d.n+i)
 		}
 	}
 	return h

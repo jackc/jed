@@ -89,11 +89,11 @@ func (p *groupFold) prepareText(l *paxLeaf, first, end int, groups []laneGroup, 
 				code := r.codes[row]
 				group = t.dict[code]
 				if group.id == 0 {
-					group = p.internText(groupTextAt(r, int(code), t.dw), len(groups))
+					group = p.internText(groupTextAt(r, int(code), t.dw), d.n)
 					t.dict[code] = group
 				}
 			} else {
-				group = p.internText(groupTextAt(r, row, t.dw), len(groups))
+				group = p.internText(groupTextAt(r, row, t.dw), d.n)
 			}
 			d.ids[i] = group.id - 1
 			p.hashCharge += int64(group.size) * costs.HashKey
@@ -199,18 +199,6 @@ func newTextGroups() *textGroups {
 // Import a scalar prefix without changing its representatives or charges.
 func (t *textGroups) seedKey(i int, s string) {
 	t.intern([]byte(s), maphash.String(t.seed, s), i)
-}
-
-// A rejected probe may have appended provisional keys. Only the committed
-// prefix becomes visible to a row consumer or a spill.
-func (t *textGroups) materialize(groups []laneGroup, prefix int) {
-	for i := prefix; i < len(groups); i++ {
-		if key := t.at(i); key != nil {
-			groups[i].key = TextValue(string(key))
-		} else {
-			groups[i].key = NullValue()
-		}
-	}
 }
 
 func (p *groupFold) entryPayload(id int, g *laneGroup) int64 {
