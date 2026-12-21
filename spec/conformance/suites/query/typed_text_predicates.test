@@ -1,0 +1,32 @@
+# Compare byte order while charging by the smaller code-point count.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.select, query.aggregates, query.order_by, query.limit, query.offset, query.cte, query.where_eq, query.comparison_order, query.set_returning, types.i32, types.text, null.three_valued, expr.text_concat, expr.case, expr.arithmetic, resource.cost_metering
+
+statement ok
+CREATE TABLE words (id i32 PRIMARY KEY, a text, b text)
+
+statement ok
+INSERT INTO words SELECT g,CASE g%8 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'éééé' WHEN 3 THEN '🦊🦊' WHEN 4 THEN 'abcde' WHEN 5 THEN '東京駅' WHEN 6 THEN '🍎🍎' ELSE repeat('東京',9) END,CASE g%8 WHEN 6 THEN NULL WHEN 7 THEN repeat('東京',9) ELSE '🦊🦊' END FROM generate_series(1,1024) g
+
+# A two-character constant bounds the charge at eight bytes.
+# cost: 3586
+query I nosort
+SELECT count(*) FROM words WHERE '🦊🦊' > a
+----
+768
+
+# The two long equal values require their full width, even on a miss.
+# cost: 7298
+query I nosort
+WITH c AS MATERIALIZED (SELECT a,b FROM words) SELECT count(*) FROM c WHERE a<b
+----
+512
+
+# Reaching LIMIT in a partially consumed batch charges only the prefix.
+# cost: 8809
+query I nosort
+SELECT id FROM words WHERE a||'' < b ORDER BY id LIMIT 4 OFFSET 255
+----
+509
+513
+514
+516

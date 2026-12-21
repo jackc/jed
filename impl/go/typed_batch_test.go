@@ -3,6 +3,7 @@ package jed
 import (
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -17,6 +18,7 @@ func TestLeafTypedBlockHeader(t *testing.T) {
 // The predicate loop compares a pair at one position directly. Check it
 // against the general key comparator with sparse masks and a partial tail.
 func TestLeafTypedComparison(t *testing.T) {
+	wide := TextValue(strings.Repeat("東京🦊", 10))
 	for _, tc := range []struct {
 		left, right scalarType
 		a, b        []Value
@@ -46,6 +48,11 @@ func TestLeafTypedComparison(t *testing.T) {
 			[]Value{TextValue(""), TextValue("東京"), TextValue("café")},
 			[]Value{TextValue(""), TextValue("大阪"), TextValue("cat")},
 		},
+		{
+			scalarText, scalarText,
+			[]Value{wide, TextValue("abcde"), TextValue("🦊🦊")},
+			[]Value{wide, TextValue("🦊🦊"), wide},
+		},
 	} {
 		block, ok := newTypedBlock([]colType{{Scalar: tc.left}, {Scalar: tc.right}})
 		if !ok {
@@ -55,6 +62,7 @@ func TestLeafTypedComparison(t *testing.T) {
 		a, b := &block.columns[0], &block.columns[1]
 		var active [4]uint64
 		var charge int64
+		var perRow [typedBatchRows]int64
 		for i := range block.rows {
 			l, r := tc.a[i%3], tc.b[i%3]
 			if i%7 == 0 {
@@ -68,8 +76,8 @@ func TestLeafTypedComparison(t *testing.T) {
 			if i%5 != 0 {
 				active[i/64] |= 1 << (63 - i%64)
 				if tc.left == scalarText && !a.missing(i) && !b.missing(i) {
-					// Shorter text lengths are 0, 2 and 3 characters.
-					charge += int64(i%3) * costs.VarlenCompare
+					perRow[i] = (varlenCompareWork(l, r) - 1) * costs.VarlenCompare
+					charge += perRow[i]
 				}
 			}
 		}
@@ -86,10 +94,13 @@ func TestLeafTypedComparison(t *testing.T) {
 					want.no[i/64] |= bit
 				}
 			}
-			p := predicateBatch{native: &typedBatch{typedBlock: block}}
+			p := predicateBatch{native: &typedBatch{typedBlock: block}, perRow: new([typedBatchRows]int64)}
 			x := typedComparison{left: &typedExpr{slot: 0}, right: &typedExpr{slot: 1}, op: op}
 			if got := x.eval(&p, &active, false); p.failed || got != want || p.charge != charge {
 				t.Fatalf("%v %v %v: got %+v charge %d failed %v, want %+v charge %d", tc.left, op, tc.right, got, p.charge, p.failed, want, charge)
+			}
+			if *p.perRow != perRow {
+				t.Fatalf("%v %v %v: incorrect per-row charges", tc.left, op, tc.right)
 			}
 		}
 	}

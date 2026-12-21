@@ -7172,7 +7172,7 @@ end
 def gen_leaf_text(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
-           query.aggregates query.group_by query.order_by query.where_eq query.comparison_order
+           query.cte query.aggregates query.group_by query.order_by query.where_eq query.comparison_order
            query.logical_connectives query.is_null expr.text_concat expr.like types.i32 types.text]
   out = header(seed, req, "text selections for integer aggregates")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s text, k i32, v i32)")
@@ -7213,6 +7213,13 @@ def gen_leaf_text(seed)
     q(out, "IIII", "SELECT count(*), sum(v), min(v), max(v) FROM t WHERE #{condition}", range_expected)
     q(out, "III", "SELECT k, count(*), sum(v) FROM t WHERE #{expr} LIKE '東%' OR v IS NULL GROUP BY k ORDER BY k", prefix_expected)
   end
+  # A common UTF-8 prefix preserves order. Compare a stored predicate
+  # with two computed operands and their materialized counterparts.
+  prefix = "é東🦊" * (1 + seed % 6)
+  expected = [rows.count { |_, s, _, _| s && s < "東京駅" }].map(&str)
+  q(out, "I", "SELECT count(*) FROM t WHERE s<'東京駅'", expected)
+  q(out, "I", "SELECT count(*) FROM t WHERE '#{prefix}'||s<'#{prefix}東京駅'", expected)
+  q(out, "I", "WITH c AS MATERIALIZED (SELECT '#{prefix}'||s AS a,'#{prefix}東京駅' AS b FROM t) SELECT count(*) FROM c WHERE a<b", expected)
   out.join("\n") + "\n"
 end
 

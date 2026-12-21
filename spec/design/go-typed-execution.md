@@ -3694,3 +3694,69 @@ decimal control took 1.0% longer. Neither changed allocation counts.
 [Shared cases](../conformance/suites/query/typed_text_extrema.test)
 pin the charges for whole-table and grouped queries when short byte
 strings contain more characters than long ones.
+
+## Character counts for text predicates
+
+Share the [extrema counter](#character-counts-for-typed-text-extrema)
+with uncollated UTF-8 comparisons on validated spans. A predicate with
+a constant operand knows its character count at binding. If the input
+has at least four bytes per character in that constant, the constant
+sets the comparison width. Otherwise count character starts and cap
+the result at the constant's count. For two typed operands, use the
+shorter byte span to bound the other count. Equal spans need only one
+count.
+
+Keep validation separate from counting, even when a length bound
+settles the charge. Stored dictionary entries can reuse the result
+and charge. Each reached, non-NULL comparison still contributes its own
+work to the batch and to any per-row prefix used by LIMIT. Preserve
+the guard before matching a stored row, the byte counts for non-text
+payloads and the absence of an extra length charge for LIKE prefixes.
+
+### Measurements for text predicates
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-21/textpred-groups.tsv)
+compare ab145c1c0 with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each of the seven new cases used 25,000 rows, three
+warmups and 24 measured executions per run. The other 14 controls used
+20 or 50 executions. All 126 comparisons matched checksums, row counts,
+iteration counts and fingerprints. The executable's code section grew
+by 32 bytes.
+
+| Predicate | Median before ms | Median after ms | Speedup | Allocations before → after |
+|---|---:|---:|---:|---:|
+| Short constant against long spans | 3.46 | 1.85 | 1.87× | 23,953 → 39 |
+| Wide multibyte constant | 3.45 | 2.01 | 1.72× | 23,953 → 39 |
+| Materialized columns of similar widths | 6.91 | 4.46 | 1.55× | 46,871 → 1,857 |
+| Materialized columns of different widths | 4.04 | 2.64 | 1.53× | 23,802 → 1,295 |
+| Computed inequality with LIMIT and OFFSET | 4.16 | 2.35 | 1.77× | 27,896 → 94 |
+| Computed equality with LIMIT and OFFSET | 4.46 | 2.07 | 2.15× | 40,480 → 340 |
+| Computed equality feeding COUNT and SUM | 6.92 | 6.93 | 1.00× | 96,787 → 96,787 |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/textpred-traces.tsv)
+matched physical comparisons and extra width units in every case.
+These measure work performed, which can include a partial batch beyond
+LIMIT or a single evaluation reused for many dictionary positions.
+[Shared cases](../conformance/suites/query/typed_text_predicates.test)
+pin the observable charges. The short constant eliminated all 23,914
+counts. The wide constant still required all 23,914 but avoided the
+non-ASCII suffix copies. For mixed widths the counter visited 42,089
+bytes instead of 2,267,707. Streaming equality counted exactly one
+operand for each of 20,070 pairs.
+
+For similar-width columns the old counter accounted for 44.5% of
+sampled allocated bytes and 39.3% of cumulative CPU samples. The new
+counter had no sampled allocations and took 8.6% of CPU samples.
+UTF-8 validation took 39.6%. The aggregate equality control never
+reached the typed comparison. Payload decoding, expression evaluation
+and text value construction accounted for 97.6% of sampled allocated
+bytes there. Allocation profiles sampled every 2,048 bytes over 20
+executions after subtracting the warmup snapshot. CPU profiles covered
+200 and 500 executions respectively.
+
+The shared text CTE control took 11.3% less time. Unique short ASCII
+strings took 0.9% longer in the main comparison and 2.4% longer in
+[six longer pairs](../../bench/go-row-materialization/results/2026-12-21/textpred-recheck.tsv)
+at 160 executions per run. The dictionary and byte equality controls
+stayed within 0.5% in both comparisons. All three kept their allocation
+counts.

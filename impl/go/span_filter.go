@@ -273,14 +273,20 @@ func (a *spanAtom) inlineBytes(span []byte) ([]byte, bool) {
 }
 
 func (a *spanAtom) lengthCost(payload []byte) int64 {
-	if a.kWidth <= 1 {
-		return 0
-	}
-	width := len(payload)
 	if a.text {
-		width = utf8.RuneCount(payload)
+		return a.textLengthCost(payload)
 	}
-	return costs.VarlenCompare * int64(max(0, min(width, a.kWidth)-1))
+	return costs.VarlenCompare * int64(max(0, min(len(payload), a.kWidth)-1))
+}
+
+func (a *spanAtom) textLengthCost(payload []byte) int64 {
+	// A valid UTF-8 span holds at least one character per four bytes.
+	// A width of zero or one never incurs an extra charge.
+	width := a.kWidth
+	if width > 1 && width > len(payload)/4 {
+		width = min(width, textCodePoints(payload))
+	}
+	return costs.VarlenCompare * int64(max(0, width-1))
 }
 
 func (a *spanAtom) matchesBytes(payload []byte) bool {

@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"math"
 	"math/bits"
-	"unicode/utf8"
 )
 
 // Bound to a single execution. A source shared by several roots is read
@@ -530,7 +529,12 @@ func (x *typedComparison) eval(b *predicateBatch, active *[4]uint64, negated boo
 			if a.class == layoutVarbytes {
 				l, r := a.textAt(i), rhs.textAt(i)
 				order = bytes.Compare(l, r)
-				width := min(utf8.RuneCount(l), utf8.RuneCount(r))
+				var width int
+				if order == 0 {
+					width = textCodePoints(l)
+				} else {
+					width = textCompareWidth(l, r, nil)
+				}
 				extra := costs.VarlenCompare * int64(max(0, width-1))
 				b.charge += extra
 				if b.perRow != nil {

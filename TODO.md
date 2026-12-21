@@ -593,6 +593,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     use block-local offsets for short text.
     [Text extrema](spec/design/go-typed-execution.md#character-counts-for-typed-text-extrema)
     meter comparisons directly on validated UTF-8 spans.
+    [Text predicates](spec/design/go-typed-execution.md#character-counts-for-text-predicates)
+    share the counter and use known operand widths to bound the scan.
 
 ---
 

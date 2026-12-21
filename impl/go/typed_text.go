@@ -1,9 +1,56 @@
 package jed
 
 import (
+	"encoding/binary"
 	"math/bits"
 	"strconv"
 )
+
+// Inputs are validated UTF-8. A continuation byte has high bits 10.
+// Count those bits a word at a time without decoding or copying.
+func textCodePoints(v []byte) int {
+	n := len(v)
+	for len(v) >= 8 {
+		w := binary.LittleEndian.Uint64(v)
+		n -= bits.OnesCount64((w &^ (w << 1)) & 0x8080808080808080)
+		v = v[8:]
+	}
+	if len(v) >= 4 {
+		w := binary.LittleEndian.Uint32(v)
+		n -= bits.OnesCount32((w &^ (w << 1)) & 0x80808080)
+		v = v[4:]
+	}
+	for _, b := range v {
+		if b&0xc0 == 0x80 {
+			n--
+		}
+	}
+	return n
+}
+
+// A whole-table fold caches its winner's exact count. Predicates and
+// grouped folds pass nil and count the shorter byte span first.
+func textCompareWidth(cur, v []byte, cached *int) int {
+	if cached == nil && len(v) < len(cur) {
+		cur, v = v, cur
+	}
+	if len(v) <= len(cur)/4 {
+		return textCodePoints(v)
+	}
+	var n int
+	if cached != nil && *cached >= 0 {
+		n = *cached
+	} else {
+		n = textCodePoints(cur)
+		if cached != nil {
+			*cached = n
+		}
+	}
+	if n <= len(v)/4 {
+		return n
+	}
+	return min(n, textCodePoints(v))
+}
 
 const maxBufferedText = 1024
 
