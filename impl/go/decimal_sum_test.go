@@ -169,3 +169,63 @@ func TestDecimalSumAbort(t *testing.T) {
 		}
 	}
 }
+
+// Measure the final division and result construction separately from scanning,
+// sorting and the additions that formed the uncapped total.
+func BenchmarkDecimalAvgFinalize(b *testing.B) {
+	for _, tc := range []struct {
+		name, total string
+		count       int64
+	}{
+		{"Fixed", "-123.45", 7},
+		{"Wide", "12345678901234567890.1234", 13},
+		{"Beyond128", "1234567890123456789012345678901234567890123.00", 3},
+		{"LargeCount", "98765432109876543210.987654321", 9223372036854775807},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			d, err := ParseDecimal(tc.total)
+			if err != nil {
+				b.Fatal(err)
+			}
+			a := acc{plan: planAvg, sumDec: unpackDecimalSum(&d), count: tc.count}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := a.finalize(nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// A zero shift still needs private quotient storage. A negative shift
+// moves digits to the denominator and can widen it beyond one word.
+func TestDecimalAverageSnapshots(t *testing.T) {
+	for _, scale := range []uint32{0, 2, 20, 1000, 1001, 1021} {
+		for _, digits := range []string{"0", "5", "199999999999999999999", "340282366920938463463374607431768211455", "12345678901234567890123456789012345678901234567890"} {
+			for _, count := range []int64{1, 2, 7, 1<<63 - 1} {
+				d := decimalFromDigitsScale(true, digits, scale)
+				s := unpackDecimalSum(&d)
+				want := decimalFromDigitsScale(true, digits, scale)
+				den := decimalFromInt64(count)
+				target := selectDivScale(want, den)
+				n, b := want.limbs, den.limbs
+				if target >= scale {
+					n = magMulPow10(n, target-scale)
+				} else {
+					b = magMulPow10(b, scale-target)
+				}
+				q, r := magDivMod(n, b)
+				if magCmp(magAdd(r, r), b) >= 0 {
+					q = magAdd(q, []uint32{1})
+				}
+				got, err := s.average(count)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sameDecimal(t, "average", got, newDecimal(true, target, q))
+				sameDecimal(t, "saved total", s.decimal(), want)
+			}
+		}
+	}
+}

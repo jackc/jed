@@ -232,6 +232,9 @@ quotient has *fewer* fractional digits than the dividend — `N = |C1|` and `D =
 `r = N mod D`, and **`if 2·r ≥ D: q += 1`** (half away, §3) — so `5e-1001 / 1` rounds up to
 `1e-1000` and `4e-1001 / 1` to `0`, as PostgreSQL. Result = `(neg1 XOR neg2, q, rscale)`,
 normalized.
+The [Go short division path](go-typed-execution.md#exact-decimal-avg-finalization)
+can compute each quotient limb directly when the scaled divisor fits
+in 64 bits. It retains the same exact remainder for rounding.
 Division/modulo by zero traps **`22012`** (the integer trap, reused).
 
 **Overflow.** A constrained result (a `numeric(p,s)` column/CAST target) traps `22003` by the

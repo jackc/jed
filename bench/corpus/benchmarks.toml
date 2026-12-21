@@ -12805,3 +12805,105 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, k integer, v integer, x real, y double precision, price numeric(12,2))",
   "INSERT INTO readings SELECT g, g%16384, g%113-56, CASE WHEN g%16384%73=0 THEN NULL ELSE (g/16384-3)::real END, CASE WHEN g%17=0 THEN NULL ELSE (g%101-50)::double precision END, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END FROM generate_series(1,100000) AS g"
 ]
+
+[[bench]]
+name = "control_avg_fixed"
+description = "Average fixed decimals across 16384 groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,avg(price)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6380
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2))",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_avg_wide"
+description = "Average wide decimal coefficients across 16384 groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,avg(price)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6381
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(28,6))",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)::numeric * 1234567890123456.123456 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_avg_integer"
+description = "Average integers across 16384 groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,avg(price)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6382
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price integer)",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE g%10001-5000 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_avg_sum"
+description = "Sum fixed decimals across the same 16384 groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,sum(price)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6383
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2))",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_div_word"
+description = "Sum decimal quotients with divisor 7"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(price/7::numeric)::text FROM readings"
+warmup = 3
+iterations = 11
+seed = 6384
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, price numeric(12,2))",
+  "INSERT INTO readings SELECT g,(g%10001-5000)/100.0 FROM generate_series(1,10000) g"
+]
+
+[[bench]]
+name = "control_div_limbs"
+description = "Sum decimal quotients with divisor 18446744073709551616"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(price/18446744073709551616::numeric)::text FROM readings"
+warmup = 3
+iterations = 11
+seed = 6385
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, price numeric(12,2))",
+  "INSERT INTO readings SELECT g,(g%10001-5000)/100.0 FROM generate_series(1,10000) g"
+]

@@ -975,8 +975,7 @@ func (a *acc) finalize(m *costMeter) (Value, error) {
 		if a.count == 0 {
 			return NullValue(), nil
 		}
-		// Check the quotient even if SUM would overflow (decimal.md §2).
-		d, err := a.sumDec.decimal().div(decimalFromInt64(a.count))
+		d, err := a.sumDec.average(a.count)
 		if err != nil {
 			return NullValue(), err
 		}

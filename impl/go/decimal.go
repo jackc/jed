@@ -342,27 +342,36 @@ func (d Decimal) div(o Decimal) (Decimal, error) {
 	if o.IsZero() {
 		return Decimal{}, decimalDivByZero()
 	}
-	rscale := selectDivScale(d, o)
+	return d.divRound(o, int64(selectDivScale(d, o))).checkCap()
+}
+
+// divRound takes a nonzero divisor and leaves the cap check to the caller.
+func (d Decimal) divRound(o Decimal, rscale int64) Decimal {
+	scale := uint32(maxI64(rscale, 0))
 	if d.IsZero() {
-		return decimalZero(rscale), nil
+		return decimalZero(scale)
 	}
-	// E = rscale + s2 − s1. It is negative when the dividend's scale exceeds select_div_scale's
-	// 1000-digit display clamp (s1 > 1000): the quotient then has FEWER fractional digits than
-	// the dividend, so the shift moves to the divisor instead (N = |C1|, D = |C2|·10^−E) — never
-	// a wrapped uint32 shift (decimal.md §4).
-	e := int64(rscale) + int64(o.scale) - int64(d.scale)
-	numer, denom := d.limbs, o.limbs
-	if e >= 0 {
-		numer = magMulPow10(d.limbs, uint32(e))
-	} else {
-		denom = magMulPow10(o.limbs, uint32(-e))
+	// The display clamp can make the shift negative. Move that power
+	// of ten to the divisor before choosing a division algorithm.
+	e := rscale + int64(o.scale) - int64(d.scale)
+	denom := o.limbs
+	if e < 0 {
+		denom = magMulPow10(denom, uint32(-e))
+	}
+	if word, ok := magToU128(denom); ok && word.hi == 0 {
+		// The quotient must never alias a running total or a saved value.
+		q := magMulPow10(d.limbs, uint32(max(e, 0)))
+		return newDecimal(d.neg != o.neg, scale, magDivRoundWord(q, word.lo))
+	}
+	numer := d.limbs
+	if e > 0 {
+		numer = magMulPow10(numer, uint32(e))
 	}
 	q, r := magDivMod(numer, denom)
-	// Round half away from zero: if 2*r >= |divisor|, round the magnitude up.
 	if magCmp(magAdd(r, r), denom) >= 0 {
 		q = magAdd(q, []uint32{1})
 	}
-	return newDecimal(d.neg != o.neg, rscale, q).checkCap()
+	return newDecimal(d.neg != o.neg, scale, q)
 }
 
 // rem is d % o — remainder of truncated division; result scale max(s1,s2), sign of the
@@ -748,20 +757,21 @@ func nbase4WeightLead(d Decimal) (int64, int64) {
 	if d.IsZero() {
 		return 0, 0
 	}
-	digits := int64(d.precision())
-	e := digits - 1 - int64(d.scale) // exponent of the leading significant digit
-	w := floorDiv4(e)                // floor(e / 4)
-	g := int(e - 4*w + 1)            // 1..4 leading-group decimal digits
-	s := magToDecimalStr(d.limbs)
-	var f int64
-	for i := 0; i < g; i++ {
-		digit := int64(0)
-		if i < len(s) {
-			digit = int64(s[i] - '0')
-		}
-		f = f*10 + digit
+	i := len(d.limbs) - 1
+	top := d.limbs[i]
+	n := limbDigits(top)
+	e := int64(i*decBaseDigits) + int64(n) - 1 - int64(d.scale)
+	w := floorDiv4(e)
+	g := uint32(e - 4*w + 1) // 1..4 digits in the leading group
+	if n >= g {
+		return w, int64(uint64(top) / pow10(n-g))
 	}
-	return w, f
+	// Complete a short high limb from the next limb, or pad with zeros.
+	f := uint64(top) * pow10(g-n)
+	if i != 0 {
+		f += uint64(d.limbs[i-1]) / pow10(decBaseDigits-(g-n))
+	}
+	return w, int64(f)
 }
 
 // floorDiv4 is floor(e / 4) toward negative infinity.
@@ -913,26 +923,13 @@ func (d Decimal) divVar(o Decimal, rscale int64) (Decimal, error) {
 	if o.IsZero() {
 		return Decimal{}, decimalDivByZero()
 	}
-	if d.IsZero() {
-		return decimalZero(uint32(maxI64(rscale, 0))), nil
-	}
-	e := rscale + int64(o.scale) - int64(d.scale)
-	var numer, denom []uint32
-	if e >= 0 {
-		numer, denom = magMulPow10(d.limbs, uint32(e)), o.limbs
-	} else {
-		numer, denom = d.limbs, magMulPow10(o.limbs, uint32(-e))
-	}
-	q, r := magDivMod(numer, denom)
-	if magCmp(magAdd(r, r), denom) >= 0 {
-		q = magAdd(q, []uint32{1})
-	}
-	return newDecimal(d.neg != o.neg, uint32(maxI64(rscale, 0)), q), nil
+	return d.divRound(o, rscale), nil
 }
 
 // divVarInt is PG `div_var_int(a, ival, 0, result, rscale, round=true)`.
 func (d Decimal) divVarInt(ival int64, rscale int64) (Decimal, error) {
-	return d.divVar(decimalFromInt64(ival), rscale)
+	var buf [3]uint32
+	return d.divVar(decimalFromInt64Buf(ival, &buf), rscale)
 }
 
 // toI32IfInteger reports whether the value is an exact integer fitting int32 (PG's power_var_int
@@ -1633,7 +1630,11 @@ func magMulSmall(a []uint32, s uint64) []uint32 {
 	if s == 0 || len(a) == 0 {
 		return nil
 	}
-	out := make([]uint32, 0, len(a)+1)
+	return appendSmallProduct(make([]uint32, 0, len(a)+1), a, s)
+}
+
+// The caller can reserve low zero limbs for a decimal shift.
+func appendSmallProduct(out, a []uint32, s uint64) []uint32 {
 	var carry uint64
 	for _, ai := range a {
 		cur := uint64(ai)*s + carry
@@ -1647,7 +1648,8 @@ func magMulSmall(a []uint32, s uint64) []uint32 {
 	return magTrim(out)
 }
 
-// magMulPow10 multiplies by 10^e.
+// magMulPow10 returns an owned product even when e is zero. Short
+// division overwrites this buffer with the quotient.
 func magMulPow10(a []uint32, e uint32) []uint32 {
 	if len(a) == 0 || e == 0 {
 		return append([]uint32(nil), a...)
@@ -1655,11 +1657,10 @@ func magMulPow10(a []uint32, e uint32) []uint32 {
 	full := int(e / decBaseDigits)
 	rem := e % decBaseDigits
 	shifted := make([]uint32, full, full+len(a)+1)
-	shifted = append(shifted, a...) // prepend `full` zero limbs = *BASE^full
-	if rem > 0 {
-		shifted = magMulSmall(shifted, pow10(rem))
+	if rem == 0 {
+		return append(shifted, a...)
 	}
-	return magTrim(shifted)
+	return appendSmallProduct(shifted, a, pow10(rem))
 }
 
 // magPow10 is 10^e as a magnitude.
@@ -1671,6 +1672,31 @@ func pow10(n uint32) uint64 {
 		r *= 10
 	}
 	return r
+}
+
+// magDivRoundWord overwrites a private numerator with its quotient,
+// rounded half away from zero. The remainder is always below den, so
+// each quotient digit fits one base-10^9 limb, even for a 64-bit count.
+func magDivRoundWord(q []uint32, den uint64) []uint32 {
+	var rem uint64
+	for i := len(q) - 1; i >= 0; i-- {
+		hi, lo := bits.Mul64(rem, decBase)
+		lo, c := bits.Add64(lo, uint64(q[i]), 0)
+		digit, r := bits.Div64(hi+c, lo, den)
+		q[i], rem = uint32(digit), r
+	}
+	// Compare 2*rem >= den without overflowing a word. The rounded
+	// quotient cannot exceed the original numerator, so the carry fits.
+	if rem >= den-rem {
+		for i, x := range q {
+			if x+1 < uint32(decBase) {
+				q[i]++
+				break
+			}
+			q[i] = 0
+		}
+	}
+	return magTrim(q)
 }
 
 // magDivMod is long division: (quotient, remainder) of num / den (den != 0). Each quotient
@@ -1913,7 +1939,10 @@ func u128ToMag(v u128) []uint32 {
 		}
 		return []uint32{uint32(v.lo % decBase), uint32(v.lo / decBase % decBase), uint32(v.lo / (decBase * decBase))}
 	}
-	out := make([]uint32, 0, 5)
+	return appendU128(make([]uint32, 0, 5), v)
+}
+
+func appendU128(out []uint32, v u128) []uint32 {
 	for !v.isZero() {
 		qhi, r := v.hi/decBase, v.hi%decBase
 		qlo, rem := bits.Div64(r, v.lo, decBase)

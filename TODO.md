@@ -568,7 +568,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     retain typed representatives through group finalization.
     [Dense folds](spec/design/go-typed-execution.md#compact-dense-group-state)
     retain keys and [live reductions](spec/design/go-typed-execution.md#compact-live-aggregate-state)
-    by ordinal until row replay.
+    by ordinal until row replay. [Exact AVG](spec/design/go-typed-execution.md#exact-decimal-avg-finalization)
+    shares short division with numeric expressions.
 
 ---
 

@@ -234,3 +234,41 @@ func TestSmallIntegerAndBoxConstructorsMatch(t *testing.T) {
 		}
 	}
 }
+
+// Compare full-width divisors, half ties, and carries across zero limbs
+// with the independent binary-search divider. The quotient reuses its input.
+func TestSmallDecimalDivision(t *testing.T) {
+	for _, den := range []uint64{1, 2, 3, 7, decBase - 1, decBase, decBase + 1, 1<<63 - 1, 1 << 63, 1<<64 - 1} {
+		d := magFromUint64(den)
+		for _, digits := range append(smallTestMags(), "1999999999999999999", "18446744073709551614999999999999999999") {
+			n := magFromDecimalStr(digits)
+			q, r := magDivMod(n, d)
+			if magCmp(magAdd(r, r), d) >= 0 {
+				q = magAdd(q, []uint32{1})
+			}
+			got := magDivRoundWord(n, den)
+			if !reflect.DeepEqual(got, q) {
+				t.Fatalf("%s / %d: got %v, want %v", digits, den, got, q)
+			}
+		}
+	}
+}
+
+// Build the leading group independently from the coefficient's digits,
+// including a partial high limb, zero padding and negative exponents.
+func TestSmallDecimalWeightLead(t *testing.T) {
+	for _, m := range smallTestMags() {
+		for _, scale := range append(smallTestScales, 1000, 1001, maxScale) {
+			d := decimalFromDigitsScale(false, m, scale)
+			var w, f int64
+			if m != "0" {
+				e := int64(len(m)-1) - int64(scale)
+				w = floorDiv4(e)
+				f, _ = strconv.ParseInt((m + "000")[:e-4*w+1], 10, 64)
+			}
+			if got, lead := nbase4WeightLead(d); got != w || lead != f {
+				t.Fatalf("%s scale %d: got (%d,%d), want (%d,%d)", m, scale, got, lead, w, f)
+			}
+		}
+	}
+}

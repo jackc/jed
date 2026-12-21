@@ -2877,3 +2877,71 @@ dense keys 33.4% faster. The four-key mask, integer grouping and text
 grouping with integer measures changed by less than 3%. All 90 paired
 comparisons matched checksums, row counts, iteration counts and
 fingerprints. The benchmark executable's code section grew by 9,312 bytes.
+
+### Exact decimal AVG finalization
+
+The divisor of an exact AVG is the non-NULL count at scale zero.
+Use the same [scale selection and rounding](decimal.md#4-arithmetic--exact-computation-pg-faithful-result-scale)
+as ordinary numeric division. The leading base-10⁴ group can be read
+from at most two high base-10⁹ limbs. For a scaled divisor that fits
+64 bits, divide a private numerator from high limb to low,
+retaining the exact remainder. Round the magnitude up when the remainder
+is at least the divisor minus the remainder. This comparison also works
+when doubling the remainder would overflow. Keep long division for wider
+divisors. Preserve the uncapped total for other readers and apply the
+format limit only to the normalized quotient. Logical cost and memory
+charges are unchanged.
+
+#### Measurements for exact AVG
+
+[Isolated finalization](../../bench/go-row-materialization/results/2026-12-21/avg-finalization.tsv)
+compares 5c60838ca and this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. The benchmark calls the aggregate finalizer on an already
+accumulated total, including construction of its SQL value. Medians use
+six alternating pairs of 300 ms per case.
+
+| Input to finalization | Before ns | After ns | Speedup | Allocations before → after |
+|---|---:|---:|---:|---:|
+| −123.45 / 7 | 1,041.5 | 47.9 | 21.74× | 109 → 2 |
+| 24-digit coefficient / 13 | 1,175.0 | 48.7 | 24.11× | 114 → 2 |
+| Coefficient beyond 128 bits / 3 | 1,917.0 | 57.6 | 33.28× | 180 → 2 |
+| Count of 2⁶³ − 1 | 2,017.0 | 67.4 | 29.93× | 149 → 2 |
+
+[Query results](../../bench/go-row-materialization/results/2026-12-21/avg-groups.tsv)
+use six alternating pairs, three warmups and 12 measured executions.
+Each grouping query reads 100,000 rows, forms 16,384 groups, orders by
+key and returns ten rows. The mixed query combines decimal COUNT, SUM,
+AVG, MIN and MAX. The two scalar division queries sum 10,000 quotients.
+MB measures millions of bytes allocated per query.
+
+| Query | Before ms | After ms | Speedup | Before MB | After MB |
+|---|---:|---:|---:|---:|---:|
+| AVG of numeric(12,2) | 20.51 | 6.00 | 3.42× | 17.20 | 7.15 |
+| AVG of numeric(28,6) | 30.83 | 6.07 | 5.08× | 22.64 | 7.15 |
+| AVG of integer | 33.46 | 14.36 | 2.33× | 38.35 | 24.55 |
+| Mixed decimal aggregates | 32.59 | 17.93 | 1.82× | 28.12 | 18.02 |
+| SUM of numeric(12,2) | 5.63 | 5.65 | 1.00× | 6.95 | 6.95 |
+| Scalar division by 7 | 10.46 | 1.59 | 6.58× | 7.79 | 1.30 |
+| Scalar division by 2⁶⁴ | 28.75 | 13.31 | 2.16× | 29.70 | 3.52 |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/avg-traces.tsv)
+show 16,382 short divisions and two zero totals in each grouped AVG.
+The numeric(12,2) query eliminated 1,093,382 calls to the small product
+helper and went from 1,343,427 allocations to 65,896. The 2⁶⁴ divisor
+still used long division for all 9,999 nonzero inputs. The compiler
+inlined the allocation of the trial product buffer into the long divider
+and used stack storage for up to eight limbs in this build.
+
+Repeating the [mixed workload profile](#measurements-for-live-reductions)
+over 90 executions attributed 0.03 of 1.60 sampled seconds to division,
+down from 1.24 of 2.95. The query still finalizes all groups as rows
+before ordering. The integer AVG query also uses the row fold on packed
+scans, while the fixed decimal query can accumulate by dense ordinal.
+
+The 200,000-row whole-table AVG controls divide once per query. Over
+40 measured iterations their medians changed by less than 0.5%.
+Floating grouping was 3.5% slower in the short runs. Six additional
+pairs of 120 iterations measured a 0.3% slowdown with three wins each.
+All 72 query comparisons matched checksums, row counts, iteration counts
+and fingerprints. The benchmark executable's code section grew by
+1,664 bytes.

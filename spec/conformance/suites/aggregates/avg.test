@@ -96,3 +96,23 @@ query D nosort
 SELECT AVG(d) FROM bd
 ----
 555555555055555.5500
+
+# A tie carries through two full base-10^9 limbs. Keep the input scale
+# and round the magnitude up for either sign. NULL contributes no count.
+statement ok
+CREATE TABLE ties (id i32 PRIMARY KEY, p numeric, n numeric, z numeric)
+
+statement ok
+INSERT INTO ties VALUES (1,0.99999999999999999999,-0.99999999999999999999,1.00),(2,1,-1,-1.00),(3,NULL,NULL,NULL)
+
+query DD nosort
+SELECT avg(p),avg(n) FROM ties
+----
+1.00000000000000000000
+-1.00000000000000000000
+
+# A zero total still has the scale chosen from the dividend and count.
+query D nosort
+SELECT avg(z) FROM ties
+----
+0.00000000000000000000

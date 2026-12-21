@@ -28,6 +28,19 @@ func (s *decimalSum) decimal() Decimal {
 	return smallDecimal(s.neg, s.scale, s.mag)
 }
 
+// AVG divides the uncapped total before checking the quotient. A u128
+// fits in five limbs. Neither input buffer escapes into the result.
+func (s *decimalSum) average(count int64) (Decimal, error) {
+	var num [5]uint32
+	var den [3]uint32
+	total := s.wide
+	if total == nil {
+		d := newDecimal(s.neg, s.scale, appendU128(num[:0], s.mag))
+		total = &d
+	}
+	return total.div(decimalFromInt64Buf(count, &den))
+}
+
 // Pack the usual short coefficient and its digits in one allocation.
 func (s *decimalSum) value() Value {
 	if s.wide == nil && s.mag.hi == 0 && s.mag.lo < smallBoxMax {
