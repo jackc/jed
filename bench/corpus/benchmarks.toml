@@ -13349,3 +13349,105 @@ setup_sql = [
   "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint)",
   "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001 FROM generate_series(1,100000) g"
 ]
+
+[[bench]]
+name = "control_bounds_pair"
+description = "Group nullable decimal extrema across 16384 keys"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(price)::text,max(price)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6412
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint, w numeric(32,4))",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001, CASE WHEN g%23=0 THEN NULL ELSE (g%10001-5000)::numeric*18446744073709551616.0001 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_bounds_wide"
+description = "Group both extrema of signed 16-byte coefficients"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,max(w)::text,min(w)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6413
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint, w numeric(32,4))",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001, CASE WHEN g%23=0 THEN NULL ELSE (g%10001-5000)::numeric*18446744073709551616.0001 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_bounds_expr"
+description = "Group both extrema of the same decimal product"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,min(price*v)::text,max(price*v)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6414
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint, w numeric(32,4))",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001, CASE WHEN g%23=0 THEN NULL ELSE (g%10001-5000)::numeric*18446744073709551616.0001 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_bounds_cte"
+description = "Group fixed decimal extrema on a materialized CTE"
+dataset = "scratch"
+kind = "query"
+sql = "WITH c AS MATERIALIZED (SELECT k,price FROM readings) SELECT k,max(price)::text,min(price)::text FROM c GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6415
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint, w numeric(32,4))",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001, CASE WHEN g%23=0 THEN NULL ELSE (g%10001-5000)::numeric*18446744073709551616.0001 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_bounds_scan"
+description = "Reduce two decimal bounds on a filtered scan"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT min(price)::text,max(price)::text FROM readings WHERE v>0"
+warmup = 3
+iterations = 11
+seed = 6416
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint, w numeric(32,4))",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001, CASE WHEN g%23=0 THEN NULL ELSE (g%10001-5000)::numeric*18446744073709551616.0001 END FROM generate_series(1,100000) g"
+]
+
+[[bench]]
+name = "control_bounds_single"
+description = "Group a single fixed decimal maximum"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k,max(price)::text FROM readings GROUP BY k ORDER BY k LIMIT 10"
+warmup = 3
+iterations = 11
+seed = 6417
+expect_rows_per_iter = 10
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS readings",
+  "CREATE TABLE readings (id integer PRIMARY KEY, k integer, price numeric(12,2), v bigint, w numeric(32,4))",
+  "INSERT INTO readings SELECT g, g%16384, CASE WHEN g%19=0 THEN NULL ELSE (g%10001-5000)/100.0 END, (g%10001-5000)::bigint*10000000001, CASE WHEN g%23=0 THEN NULL ELSE (g%10001-5000)::numeric*18446744073709551616.0001 END FROM generate_series(1,100000) g"
+]

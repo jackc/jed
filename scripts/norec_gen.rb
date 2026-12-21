@@ -7723,7 +7723,7 @@ def gen_leaf_expr_group(seed)
   rng = Random.new(seed)
   req = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
            query.aggregates query.aggregate_filter query.having query.group_by query.group_by_expr query.order_by
-           query.order_by_expr query.limit query.offset query.logical_connectives query.comparison_order expr.arithmetic
+           query.order_by_expr query.limit query.offset query.logical_connectives query.comparison_order expr.arithmetic expr.decimal_arithmetic
            expr.case expr.like expr.text_concat func.casing func.abs types.i16 types.i32 types.i64 types.text types.f64 types.decimal cast.operator null.three_valued]
   out = header(seed, req, "computed groups versus a no-op aggregate filter")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, s text, n i32, x f64, v i32)")
@@ -7825,6 +7825,21 @@ def gen_leaf_expr_group(seed)
     sql = "SELECT id%521, count(x)#{filter}, sum(x), avg(x), min(x), max(x) " \
           "FROM t WHERE id<1042 GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249"
     q(out, "IIRRRR", sql, expected)
+  end
+  # A shared fixed decimal operand should give the same two extrema
+  # as independent row folds. Cross a block boundary in the group table.
+  [false, true].each do |grouped|
+    groups = grouped ? buckets.sort.drop(249).take(17) : [[nil, rows]]
+    expected = groups.flat_map do |key, rs|
+      ns = rs.filter_map { |r| r[2] }
+      bounds = ns.minmax.reverse.map { |v| v.nil? ? "NULL" : "#{v}.00" }
+      grouped ? [(key / 4096).to_s, *bounds] : bounds
+    end
+    ["", " FILTER (WHERE TRUE)"].each do |filter|
+      sql = "SELECT #{grouped ? 'id%521, ' : ''}max(n*1.00)#{filter}, min(n*1.00)#{filter} FROM t"
+      sql += " GROUP BY id%521 ORDER BY id%521 LIMIT 17 OFFSET 249" if grouped
+      q(out, grouped ? "IDD" : "DD", sql, expected)
+    end
   end
   # These small integers have the same division scale at input scales
   # zero and two. Compare packed and computed inputs with the ordinary

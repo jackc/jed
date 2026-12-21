@@ -24,6 +24,7 @@ type pendingReduction struct {
 	extra      int64
 	plan       aggPlan
 	computed   *batchColumn
+	pair       *decimalPair
 	// One slot per group touched in this batch. For extrema, zero keeps
 	// the previous winner and i+1 borrows input i. COUNT stores a count.
 	pending   [typedBatchRows]uint16
@@ -126,61 +127,94 @@ func (op *pendingReduction) step(input *batchColumn, row, slot int, winner Value
 	return cost, int64(len(v) - len(cur))
 }
 
+// A whole-table fold has no per-row group admission. Visit one input
+// at a time and compare decimal candidates to the prefix at commit.
+func (t *pendingReductions) prepareWhole(active [4]uint64, accs []*acc) {
+	t.n = 1
+	for k := 0; k < len(t.ops); k++ {
+		op := &t.ops[k]
+		input := op.input(t)
+		if input.class == layoutDecimal && op.plan != planCount {
+			op.reduceDecimal(input, active)
+			if op.pair != nil {
+				k++
+			}
+			continue
+		}
+		var winner Value
+		if a := accs[op.spec]; a.hasCur {
+			winner = a.cur
+		}
+		for j, w := range active {
+			for live := bits.Reverse64(w); live != 0; live &= live - 1 {
+				cost, _ := op.step(input, j*64+bits.TrailingZeros64(live), 0, winner)
+				t.cost += cost
+			}
+		}
+	}
+}
+
 // No accumulator or account is changed during the probe. Dense ordinals
 // can be arbitrarily large, but at most one per input needs scratch.
 // Only committed ordinals have live accumulators.
 func (t *pendingReductions) prepare(active [4]uint64, accs []*acc, d *denseGroups) {
-	t.cost, t.delta, t.peak, t.rowPeak = 0, 0, 0, 0
-	t.n = 1
-	if d != nil {
-		t.n = 0
-		clear(t.local)
+	// A row prefix can contain computed winners beyond 128 bits.
+	if t.n == 0 && (d == nil || d.n == 0) {
+		t.bindDecimalPairs()
 	}
+	t.cost, t.delta, t.peak, t.rowPeak = 0, 0, 0, 0
+	if d == nil {
+		t.prepareWhole(active, accs)
+		return
+	}
+	t.n = 0
+	clear(t.local)
 	// The first batch worth of dense group IDs can index directly.
 	// Larger IDs use the same compact slots, looked up by map.
 	var small [typedBatchRows]uint16
 	for j, w := range active {
 		for live := bits.Reverse64(w); live != 0; live &= live - 1 {
 			row := j*64 + bits.TrailingZeros64(live)
-			slot := 0
-			if d != nil {
-				id := d.ids[row]
-				if id < len(small) {
-					slot = int(small[id])
-				} else {
-					slot = t.local[id]
-				}
-				if slot == 0 {
-					slot = t.n
-					t.n++
-					t.ids[slot] = id
-					if id < len(small) {
-						small[id] = uint16(slot + 1)
-					} else {
-						if t.local == nil {
-							t.local = make(map[int]int)
-						}
-						t.local[id] = slot + 1
-					}
-					if id >= d.n {
-						t.delta += t.entries[id-d.n]
-						t.peak = max(t.peak, t.delta)
-					}
-				} else {
-					slot--
-				}
+			id := d.ids[row]
+			var slot int
+			if id < len(small) {
+				slot = int(small[id])
+			} else {
+				slot = t.local[id]
 			}
-			for k := range t.ops {
-				op := &t.ops[k]
-				var winner Value
-				if d != nil {
-					if id := t.ids[slot]; id < d.n {
-						winner = *op.committed.at(id)
+			if slot == 0 {
+				slot = t.n
+				t.n++
+				t.ids[slot] = id
+				if id < len(small) {
+					small[id] = uint16(slot + 1)
+				} else {
+					if t.local == nil {
+						t.local = make(map[int]int)
 					}
-				} else if accs[op.spec].hasCur {
-					winner = accs[op.spec].cur
+					t.local[id] = slot + 1
 				}
-				cost, delta := op.step(op.input(t), row, slot, winner)
+				if id >= d.n {
+					t.delta += t.entries[id-d.n]
+					t.peak = max(t.peak, t.delta)
+				}
+			} else {
+				slot--
+			}
+			for k := 0; k < len(t.ops); k++ {
+				op := &t.ops[k]
+				input := op.input(t)
+				if op.pair != nil {
+					t.delta += op.pair.step(input, row, slot, id, d.n)
+					t.peak = max(t.peak, t.delta)
+					k++
+					continue
+				}
+				var winner Value
+				if id < d.n {
+					winner = *op.committed.at(id)
+				}
+				cost, delta := op.step(input, row, slot, winner)
 				// Reuse is disabled with a live reservation account. The
 				// work_mem check observes the total after the entire row.
 				if op.extra != 0 {
@@ -215,29 +249,46 @@ func reserveGroupBatch(t *pendingReductions, charge *stateCharge, bounded bool, 
 
 func (t *pendingReductions) commit(accs []*acc, d *denseGroups, m *costMeter) {
 	m.Charge(t.cost)
-	for k := range t.ops {
+	for k := 0; k < len(t.ops); k++ {
 		op := &t.ops[k]
-		if d != nil {
-			op.committed = op.committed.grow(d.n)
+		input := op.input(t)
+		if d == nil {
+			// Only the final decimal candidate needs to meet the ordinary
+			// prefix, which can include a wide result from row replay.
+			a, pos := accs[op.spec], op.pending[0]
+			if pos == 0 {
+				continue
+			}
+			if op.plan == planCount {
+				a.count += int64(pos)
+			} else {
+				if input.class == layoutDecimal && a.hasCur {
+					op.pending[0] = 0
+					op.decimalStep(input, int(pos-1), 0, a.cur)
+					if op.pending[0] == 0 {
+						continue
+					}
+				}
+				a.cur, a.hasCur = input.value(int(pos-1)), true
+			}
+			op.pending[0] = 0
+			continue
 		}
+		if op.pair != nil {
+			op.pair.commit(input, t.ids[:t.n], d.n)
+			k++
+			continue
+		}
+		op.committed = op.committed.grow(d.n)
 		for slot, pos := range op.pending[:t.n] {
 			if pos == 0 {
 				continue
 			}
-			if d != nil {
-				dst := op.committed.at(t.ids[slot])
-				if op.plan == planCount {
-					*dst = IntValue(dst.num + int64(pos))
-				} else {
-					*dst = op.input(t).value(int(pos - 1))
-				}
+			dst := op.committed.at(t.ids[slot])
+			if op.plan == planCount {
+				*dst = IntValue(dst.num + int64(pos))
 			} else {
-				a := accs[op.spec]
-				if op.plan == planCount {
-					a.count += int64(pos)
-				} else {
-					a.cur, a.hasCur = op.input(t).value(int(pos-1)), true
-				}
+				*dst = input.value(int(pos - 1))
 			}
 			op.pending[slot] = 0
 		}

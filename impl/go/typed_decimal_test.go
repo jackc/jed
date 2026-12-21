@@ -200,6 +200,9 @@ func TestLeafTypedDecimalBudgets(t *testing.T) {
 		"SELECT id,-a,c*id,b+0.02 FROM r WHERE c+id>0 LIMIT 19 OFFSET 267",
 		"SELECT k,count(b),min(b),max(c),sum(a),avg(b) FROM r WHERE c<>b GROUP BY k ORDER BY k",
 		"SELECT k,min(c),max(b),min(a) FROM r GROUP BY k ORDER BY k",
+		"SELECT id%263,max(c),min(c),min(a),max(a),max(b),min(b) FROM r GROUP BY id%263 ORDER BY min(c),id%263",
+		"SELECT id%263,min(c*id),max(c*id),count(c*id) FROM r GROUP BY id%263 ORDER BY max(c*id),id%263 LIMIT 11",
+		"WITH d AS MATERIALIZED (SELECT id%263 AS k,c,b FROM r) SELECT k,max(c),min(c),min(b),max(b) FROM d GROUP BY k ORDER BY k",
 		"SELECT id,c>=a,CASE WHEN b<0.15 THEN c>b ELSE c<a END FROM r WHERE a> -31.20 ORDER BY id LIMIT 23 OFFSET 300",
 	} {
 		for _, budget := range []int{1, 4096, defaultWorkMem} {
@@ -385,6 +388,73 @@ func TestTypedDecimalKeys(t *testing.T) {
 				used := paths.grouped + paths.distinct + paths.countDistinct
 				if budget == defaultWorkMem && used != 1 || file != "" && budget == 256 && used != 0 {
 					t.Errorf("%s %s: paths %+v", file, sql, paths)
+				}
+			}
+		}
+	}
+}
+
+// Separate input headers force the independent folds over the same
+// coefficients. Compare their live reservation peaks before each commit.
+func TestTypedDecimalPairAdmission(t *testing.T) {
+	for _, scale := range []int16{-7, 0, 5} {
+		var col batchColumn
+		col.initDecimal(&colType{DecSlot: 16, DecScale: scale})
+		alias := col
+		bind := func(second *batchColumn) *pendingReductions {
+			return &pendingReductions{ops: []pendingReduction{
+				{spec: 0, plan: planMax, computed: &col, extra: 1},
+				{spec: 1, plan: planMin, computed: second, extra: 2},
+			}}
+		}
+		pair, independent := bind(&col), bind(&alias)
+		d := new(denseGroups)
+		m := newMeter()
+		for batch := range 4 {
+			clear(col.nulls[:])
+			for i := range typedBatchRows {
+				d.ids[i] = i % 7
+				if i%7 == 0 || (i+batch)%13 == 0 {
+					col.put(i, NullValue())
+					continue
+				}
+				x := signedWords(int64((i*37+batch)%67 - 33))
+				if i%7 == 1 {
+					x = signedWords(0)
+				}
+				if batch == 1 && i == 2 {
+					x = u128{hi: 1 << 63}
+				}
+				if batch == 2 && i == 3 {
+					x = u128{hi: 1<<63 - 1, lo: ^uint64(0)}
+				}
+				col.putWords(i, x)
+			}
+			alias.nulls = col.nulls
+			active := [4]uint64{^uint64(0), 0xf007, 0, 1}
+			pair.prepare(active, nil, d)
+			independent.prepare(active, nil, d)
+			if pair.ops[0].pair == nil || pair.ops[1].pair != pair.ops[0].pair || independent.ops[0].pair != nil {
+				t.Fatal("unexpected decimal pairing")
+			}
+			if pair.delta != independent.delta || pair.peak != independent.peak || pair.rowPeak != independent.rowPeak {
+				t.Fatalf("scale %d batch %d: delta/peak/row peak %d/%d/%d, want %d/%d/%d", scale, batch, pair.delta, pair.peak, pair.rowPeak, independent.delta, independent.peak, independent.rowPeak)
+			}
+			if batch == 3 {
+				break
+			} // a rejected probe must leave all committed winners intact
+			d.n = 7
+			pair.commit(nil, d, m)
+			independent.commit(nil, d, m)
+		}
+		for k := range pair.ops {
+			if pair.ops[k].committed != nil {
+				t.Fatal("paired extrema allocated a generic winner vector")
+			}
+			for i := range d.n {
+				got, want := pair.ops[k].groupValue(i), independent.ops[k].groupValue(i)
+				if got.IsNull() != want.IsNull() || !got.IsNull() && got.decimal().String() != want.decimal().String() {
+					t.Fatalf("scale %d group %d winner %d: %v, want %v", scale, i, k, got, want)
 				}
 			}
 		}

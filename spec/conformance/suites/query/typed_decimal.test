@@ -316,3 +316,44 @@ WITH d AS MATERIALIZED (SELECT price*quantity AS v FROM items) SELECT (SELECT co
 ----
 193
 194
+
+# Compare both bounds of the same computed column across batches.
+# The maximum is collected first and the minimum is also a sort key.
+query IDD nosort
+SELECT k,max(price*quantity),min(price*quantity) FROM items GROUP BY k ORDER BY min(price*quantity),k
+----
+1
+1.75
+-1.75
+2
+1.45
+-1.75
+0
+1.40
+-1.70
+
+# Both extrema of a NULL-only group remain NULL. Each pair has its
+# own fixed scale, including the negative scale of y.
+query IDDDD nosort
+WITH c AS MATERIALIZED (SELECT id%4 AS k,x,y FROM amounts) SELECT k,min(x),max(x),max(y),min(y) FROM c GROUP BY k ORDER BY k
+----
+0
+-18446744073709551616
+99999999999999999999999999999999999999
+3000
+1000
+1
+-99999999999999999999999999999999999999
+99999999999999999999999999999999999999
+18446744073709551616000
+0
+2
+0
+99999999999999999999999999999999999999
+-1000
+-18446744073709551616000
+3
+99999999999999999999999999999999999999
+99999999999999999999999999999999999999
+NULL
+NULL

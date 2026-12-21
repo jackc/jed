@@ -205,8 +205,12 @@ func (c *batchColumn) decimalBytes(i int) int64 {
 	if c.decimals != nil {
 		return int64(c.decimals[i].codecGroupCount()) * memoryDecimalGroup
 	}
-	_, mag := c.words(i).signedMagnitude()
-	return int64((slotDigits(mag, c.decScale)+3)/4) * memoryDecimalGroup
+	return decimalWordBytes(c.words(i), c.decScale)
+}
+
+func decimalWordBytes(v u128, scale int16) int64 {
+	_, mag := v.signedMagnitude()
+	return int64((slotDigits(mag, scale)+3)/4) * memoryDecimalGroup
 }
 
 // Bind integer operands at scale zero. Broadcast a literal or parameter
@@ -394,8 +398,7 @@ func (op *pendingReduction) decimalStep(input *batchColumn, row, slot int, cur V
 	if op.plan == planMin && order >= 0 || op.plan == planMax && order <= 0 {
 		return 0
 	}
-	_, mag := prior.signedMagnitude()
-	size := int64((slotDigits(mag, input.decScale)+3)/4) * memoryDecimalGroup
+	size := decimalWordBytes(prior, input.decScale)
 	op.pending[slot] = uint16(row + 1)
 	return input.decimalBytes(row) - size
 }

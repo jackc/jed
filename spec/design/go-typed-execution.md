@@ -3236,3 +3236,68 @@ time for a single integer AVG, 0.3% less for mixed integer reductions
 and 0.1% more for repeated decimal operations without AVG. The code
 section of the benchmark executable grew by 416 bytes. All 114
 comparisons matched checksums, row counts, iterations and fingerprints.
+
+## Paired fixed decimal extrema
+
+Adjacent pending MIN and MAX operations on one bound fixed decimal slot
+can share a NULL test and a signed coefficient read. The scale belongs
+to the input slot. Compare in integer order, keep the first winner on
+ties and skip the upper comparison when the input is at or below the
+minimum. Both results remain NULL until the first non-NULL input.
+
+For dense groups, retain both coefficients by group ordinal. A probe
+only borrows candidate positions until the batch passes admission.
+The first winner grows both payloads. Every later input can replace at
+most one winner, so a pair has the same intermediate peak as the two
+adjacent updates. Include each logical result's multiplicity and any
+trailing zeros from negative scales. Preserve the original row boundary
+for work memory and the original charges for evaluating and accumulating
+both calls. Write fixed output slots directly and reconstruct decimal
+values at ordinary row or spill boundaries. Computed decimal extrema
+can share the digit buffers used for exact group totals.
+
+For a whole-table fold, scan the selected non-NULL coefficients of
+each input column once for adjacent extrema. Reduce even a single
+extremum within each batch before comparing its candidate to an earlier
+winner. A replayed expression may have produced an earlier
+winner wider than a slot. Preserve that comparison in the ordinary
+decimal accumulator. Use independent operations for different slots
+or an existing row prefix on promotion to dense groups.
+
+### Measurements for paired fixed decimal extrema
+
+[Paired results](../../bench/go-row-materialization/results/2026-12-21/bounds-groups.tsv)
+compare e2f5ca6a2 with this change on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Medians cover six alternating pairs with three warmups.
+The grouped queries read 100,000 rows, build 16,384 groups and return
+ten rows. The first four use 36 measured executions, the remaining two
+grouped cases use 20, the filtered scan uses 128 and the 10,000-row
+scan uses 400.
+
+| MIN and MAX query | Before ms | After ms | Speedup | Allocations before → after |
+|---|---:|---:|---:|---:|
+| Grouped decimal | 6.74 | 4.04 | 1.67× | 75,149 → 602 |
+| Grouped 16-byte decimal | 7.94 | 4.03 | 1.97× | 150,094 → 712 |
+| Grouped decimal product | 8.01 | 5.26 | 1.52× | 152,020 → 751 |
+| Grouped materialized CTE | 7.80 | 5.13 | 1.52× | 76,594 → 2,047 |
+| Grouped with COUNT, SUM and AVG | 9.63 | 6.56 | 1.47× | 75,641 → 1,094 |
+| Repeated extrema, COUNT and SUM in ordering | 10.24 | 7.48 | 1.37× | 75,537 → 990 |
+| Filtered 100,000-row scan | 1.018 | 0.396 | 2.57× | 85 → 86 |
+| 10,000-row scan of 16-byte decimals | 0.167 | 0.054 | 3.07× | 47 → 48 |
+
+[Separate traces](../../bench/go-row-materialization/results/2026-12-21/bounds-traces.tsv)
+show the grouped decimal pair replacing 200,000 pending operations
+with 100,000 paired visits. Coefficient comparisons fell from 156,706
+to 133,468. Conversions from decimal slots to values fell from 74,497
+to 20, the two outputs for each returned row. Allocated bytes per
+query fell from 6.04 MB to 1.91 MB. The filtered whole-table scan
+still made 94,718 comparisons, but read 47,360 non-NULL inputs once
+and consulted the earlier winners only 778 times. Both whole-table
+pairs added one 48-byte allocation.
+
+The materialized CTE with extrema on different columns took 6.9% less
+time. Grouping those different columns took 0.5% longer, text extrema
+0.6% longer and a single grouped decimal MAX 0.7% longer. The single
+MAX still converted 34,865 decimal slots to values. The benchmark
+executable's code section grew by 6,016 bytes. All 96 comparisons
+matched checksums, row counts, iterations and fingerprints.

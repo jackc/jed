@@ -559,7 +559,7 @@ func (p *groupFold) mergeDense(i int, g *laneGroup, accs []*acc, m *costMeter) e
 		for k := range t.ops {
 			op := &t.ops[k]
 			a := accs[op.spec]
-			v := *op.committed.at(i)
+			v := op.groupValue(i)
 			if op.plan == planCount {
 				a.count = v.num
 			} else {

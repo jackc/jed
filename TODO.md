@@ -579,6 +579,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     share a running total and finalize separately.
     [COUNT on the same operand](spec/design/go-typed-execution.md#reusing-the-avg-count)
     can read the non-NULL count from AVG.
+    [Paired fixed decimal extrema](spec/design/go-typed-execution.md#paired-fixed-decimal-extrema)
+    compare each input against both bounds and retain native group winners.
 
 ---
 

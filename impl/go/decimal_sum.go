@@ -46,15 +46,24 @@ func (d *decimalDigits) take(n int) []uint32 {
 	return out
 }
 
+// Dense exact totals and extrema can pack their short output digits
+// into the same bounded chunks, without retaining any input scratch.
+func (d *decimalDigits) coefficient(neg bool, scale uint32, mag u128) Decimal {
+	if mag.isZero() {
+		return decimalZero(scale)
+	}
+	n := (mag.digits() + decBaseDigits - 1) / decBaseDigits
+	return newDecimal(neg, scale, appendU128(d.take(int(n)), mag))
+}
+
 // Only the final result is capped. A wide running total may shrink
 // through cancellation or division before it becomes a SQL value.
 func (s *decimalSum) finalize(plan aggPlan, count int64, digits *decimalDigits) (Decimal, error) {
 	if plan == planAvg {
 		return s.average(count, digits)
 	}
-	if digits != nil && s.wide == nil && !s.mag.isZero() {
-		n := (s.mag.digits() + decBaseDigits - 1) / decBaseDigits
-		return newDecimal(s.neg, s.scale, appendU128(digits.take(int(n)), s.mag)).checkCap()
+	if digits != nil && s.wide == nil {
+		return digits.coefficient(s.neg, s.scale, s.mag).checkCap()
 	}
 	return s.decimal().checkCap()
 }
