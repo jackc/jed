@@ -57,6 +57,8 @@ The [materialized CTE results](typed-execution/results/2026-12-22-owned/report.m
 compare owned blocks and independent readers with the inline port.
 The [integer grouping results](typed-execution/results/2026-12-22-groups/report.md)
 measure chained projections feeding whole and grouped aggregates.
+The [text chain results](typed-execution/results/2026-12-22-text/report.md)
+cover reverse scans, text predicates and grouped text extrema.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
