@@ -411,7 +411,7 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 						accs[j] = newAccFromSpec(spec, db.session.timeZone)
 					}
 					var err error
-					folded, err = r.foldResident(accs, groups, m)
+					folded, err = r.foldResident(accs, groups, seen, m)
 					if err != nil {
 						return err
 					}

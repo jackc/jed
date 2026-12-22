@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"errors"
 	"math/bits"
 	"slices"
 )
@@ -80,23 +81,128 @@ func (r *typedReader) distinctFits(budget int64) bool {
 	return true
 }
 
-func (r *typedReader) distinct(m *costMeter, bounded bool) (emitter, error) {
-	if err := r.deduplicate(m); err != nil {
-		return emitter{}, err
-	}
-	r.env.exec.laneTools().typed.distinct++
-	if len(r.plan.order) == 0 {
-		return r.project(), nil
-	}
-	if bounded && m.cancel != nil {
-		// Match blockingDistinctOrder's poll per surviving tuple.
-		for range r.count {
-			if err := m.PollStep(); err != nil {
-				return emitter{}, err
-			}
+// The eager lane admits each key before its row. The blocking lane
+// can discard the attempt up to the first spill. No expression observes
+// its account between insertions, so publish its peak only on success.
+type distinctMemory struct {
+	keyBase, rowBase int64
+	keys, rows       int64
+	work, free       int64
+}
+
+var errDistinctSpill = errors.New("distinct needs the spill executor")
+
+func (d *distinctMemory) admit(m *costMeter, payload int64) error {
+	key := d.keyBase + payload
+	d.keys += key
+	if d.work == 0 {
+		if err := m.reserveQuery(key); err != nil {
+			return err
 		}
 	}
-	return r.ordered(m)
+	if d.rowBase != 0 {
+		row := d.rowBase + payload
+		d.rows += row
+		if d.work == 0 {
+			return m.reserveQuery(row)
+		}
+	}
+	if d.work != 0 && (d.keys > d.work || d.rows > d.work || d.keys+d.rows > d.free) {
+		return errDistinctSpill
+	}
+	return nil
+}
+
+func (r *typedReader) distinctPass(m *costMeter, bounded bool) (distinctMemory, error) {
+	var d distinctMemory
+	if !m.queryMemoryActive() {
+		return d, r.deduplicate(m, nil)
+	}
+	if r.countKey != nil {
+		d.keyBase = memoryEntry + memoryValue
+		if bounded {
+			d.keyBase += 2 * memoryValue // group ordinal and aggregate index
+		}
+	} else {
+		width := int64(len(r.plan.projections)) * memoryValue
+		d.keyBase, d.rowBase = memoryEntry+width, memoryRow+width
+	}
+	if !bounded {
+		err := r.deduplicate(m, &d)
+		return d, err
+	}
+	mark := m.mark()
+	d.work = int64(r.env.exec.session.workMem)
+	d.free = m.query.limit - mark.queryUsed
+	count, selected := r.count, r.selected
+	r.selected = slices.Clone(selected)
+	err := r.deduplicate(m, &d)
+	if err == errDistinctSpill {
+		r.count, r.selected = count, selected
+		m.rewind(mark)
+		r.env.exec.laneTools().typed.declinedBudget++
+	}
+	return d, err
+}
+
+func (r *typedReader) distinct(m *costMeter, bounded bool) (emitter, error) {
+	d, err := r.distinctPass(m, bounded)
+	if err != nil {
+		return emitter{}, err
+	}
+	if m.queryMemoryActive() {
+		if bounded {
+			// ENTRY and ROW cost the same. The input plus these two
+			// copies also covers the sorter and output spool overlap.
+			if err := m.reserveQuery(d.keys + d.rows); err != nil {
+				return emitter{}, err
+			}
+		} else {
+			m.releaseQuery(r.retained)
+		}
+		m.releaseQuery(d.keys)
+		r.retained = d.rows
+	}
+	r.env.exec.laneTools().typed.distinct++
+	var em emitter
+	if len(r.plan.order) == 0 {
+		em = r.project()
+	} else {
+		if bounded && m.cancel != nil {
+			// Match blockingDistinctOrder's poll per surviving tuple.
+			for range r.count {
+				if err := m.PollStep(); err != nil {
+					return emitter{}, err
+				}
+			}
+		}
+		em, err = r.ordered(m)
+	}
+	// Eager DISTINCT transfers the projected rows. A blocking spool
+	// retains its charge while the consumer collects a separate result.
+	em.identity = !bounded && m.queryMemoryActive()
+	return em, err
+}
+
+func (r *typedReader) foldDistinct(a *acc, seen *stateMap, m *costMeter) error {
+	d, err := r.distinctPass(m, seen != nil)
+	if err != nil {
+		return err
+	}
+	if m.queryMemoryActive() {
+		if seen != nil {
+			if err := seen.charge.reserveDirect(d.keys); err != nil {
+				return err
+			}
+			seen.bytes += d.keys
+		} else {
+			// The sole eager group finalizes immediately after COUNT.
+			m.releaseQuery(d.keys)
+		}
+	}
+	a.count = int64(r.count)
+	r.env.exec.laneTools().typed.countDistinct++
+	return nil
 }
 
 // Probe with a borrowed span or tuple scratch. Only the first occurrence
@@ -109,10 +215,8 @@ func insertDistinctBytes(seen map[string]struct{}, key []byte) bool {
 	return true
 }
 
-// Only admitted resident readers reach this point. No query or cost
-// ceiling is active. The caller bounded the set if spill is possible.
 // Preserve the first source position, never the normalized lookup key.
-func (r *typedReader) deduplicate(m *costMeter) error {
+func (r *typedReader) deduplicate(m *costMeter, mem *distinctMemory) error {
 	keys := r.plan.projections
 	// COUNT excludes NULL altogether. Mark it seen before the first
 	// probe so the same bitmap pass drops even its first occurrence.
@@ -120,6 +224,9 @@ func (r *typedReader) deduplicate(m *costMeter) error {
 	if r.countKey != nil {
 		keys = []*rExpr{r.countKey}
 	}
+	// An eager reservation can fail after any one value. A blocking
+	// spill replays the batch and charges the exact prefix then.
+	chargeEach := r.countKey != nil && mem != nil && (mem.work == 0 || m.cancel != nil)
 	words := make(map[uint64]struct{})
 	decimals := make(map[u128]struct{})
 	spans := make(map[string]struct{})
@@ -131,7 +238,7 @@ func (r *typedReader) deduplicate(m *costMeter) error {
 		if sel == [4]uint64{} {
 			continue
 		}
-		if r.countKey != nil {
+		if r.countKey != nil && !chargeEach {
 			// Charge the input before removing NULLs and duplicates.
 			m.Charge(int64(selectedCount(&sel)) * costs.AggregateAccumulate)
 		}
@@ -151,21 +258,27 @@ func (r *typedReader) deduplicate(m *costMeter) error {
 					return err
 				}
 				i := j*64 + bits.TrailingZeros64(live)
+				if chargeEach {
+					m.Charge(costs.AggregateAccumulate)
+				}
+				var payload int64
 				var inserted bool
 				switch {
 				case len(keys) > 1:
-					size := tuple.encodeBatch(i)
-					m.Charge(size * costs.HashKey)
+					payload = tuple.encodeBatch(i)
+					m.Charge(payload * costs.HashKey)
 					inserted = insertDistinctBytes(spans, tuple.scratch)
 				case first.missing(i):
 					inserted = !nullSeen
 					nullSeen = true
 				case first.class == layoutVarbytes:
 					key := first.textAt(i)
-					m.Charge(int64(len(key)) * costs.HashKey)
+					payload = int64(len(key))
+					m.Charge(payload * costs.HashKey)
 					inserted = insertDistinctBytes(spans, key)
 				case first.class == layoutDecimal:
-					m.Charge(first.decimalBytes(i) * costs.HashKey)
+					payload = first.decimalBytes(i)
+					m.Charge(payload * costs.HashKey)
 					before := len(decimals)
 					decimals[first.words(i)] = struct{}{}
 					inserted = len(decimals) != before
@@ -178,6 +291,10 @@ func (r *typedReader) deduplicate(m *costMeter) error {
 				if !inserted {
 					r.selected[k][j] &^= uint64(1) << (63 - i%64)
 					r.count--
+				} else if mem != nil {
+					if err := mem.admit(m, payload); err != nil {
+						return err
+					}
 				}
 			}
 		}

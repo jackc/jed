@@ -166,7 +166,7 @@ func TestLeafTypedDistinctKeys(t *testing.T) {
 			}
 		}
 		m := newMeter()
-		if err := r.deduplicate(m); err != nil {
+		if err := r.deduplicate(m, nil); err != nil {
 			t.Fatal(err)
 		}
 		if r.count != len(seen) || !slices.Equal(r.selected, want) || m.Accrued != ref.Accrued {
@@ -209,6 +209,15 @@ func TestLeafTypedDistinctSpill(t *testing.T) {
 		{dup, 96000, 0, 0, true},
 		{dup, 95999, 0, 0, false},
 		{one, 200000, 200000, 0, false},
+		{one, 128000, 1 << 26, 0, true},
+		{dup, 96000, 1 << 26, 0, true},
+		{dup, 95999, 1 << 26, 0, false},
+		{counted, 128000, 1 << 26, 0, true},
+		{counted, 127999, 1 << 26, 0, false},
+		// Only two text values occur. Their survivors and membership
+		// fit even though the all-unique upper bounds exceed work_mem.
+		{countedText, 67000, 1 << 26, 0, true},
+		{"WITH c AS MATERIALIZED (SELECT tag FROM t) SELECT DISTINCT tag,tag FROM c ORDER BY tag", 67000, 1 << 26, 0, true},
 		{one, 200000, 0, 1800, false},
 		{"SELECT DISTINCT k FROM t ORDER BY k", 4096, 0, 0, false},
 		{counted, 128000, 0, 0, true},
@@ -282,7 +291,7 @@ func BenchmarkTypedDistinct(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				reset()
-				if err := r.deduplicate(m); err != nil || r.count != want {
+				if err := r.deduplicate(m, nil); err != nil || r.count != want {
 					b.Fatalf("distinct: %d, want %d, err %v", r.count, want, err)
 				}
 			}
@@ -294,7 +303,7 @@ func BenchmarkTypedDistinct(b *testing.B) {
 	benchKeys("Tuple", 102*4, 1, 2)
 	benchKeys("Dedup", 102, 1)
 	reset()
-	if err := r.deduplicate(m); err != nil || r.count != 102 {
+	if err := r.deduplicate(m, nil); err != nil || r.count != 102 {
 		b.Fatalf("distinct: %d %v", r.count, err)
 	}
 	b.Run("SortSurvivors", benchSort)
@@ -311,4 +320,78 @@ func BenchmarkTypedDistinct(b *testing.B) {
 			seen.close()
 		}
 	})
+}
+
+// Compare first-occurrence charges, including the exact prefix on
+// rejection and the bytes of the ordered scratch rows after replay.
+func TestLeafTypedDistinctMemory(t *testing.T) {
+	for _, file := range []string{"", "distinct-memory.jed"} {
+		s := distinctSession(t, file)
+		mustExec(t, s, "CREATE TABLE amounts(id i32 PRIMARY KEY,n numeric(38,2))")
+		mustExec(t, s, "INSERT INTO amounts SELECT id,k*18446744073709551616.00 FROM t")
+		run := blockingMemoryRun(t, s, file != "")
+		const high = 1 << 27
+		const cte = "WITH c AS MATERIALIZED (SELECT id,k,tag,flag,x FROM t) "
+		for _, sql := range []string{
+			"SELECT DISTINCT tag,k,tag FROM t WHERE id>=20 ORDER BY k,tag LIMIT 9 OFFSET 2",
+			"SELECT DISTINCT k,flag FROM t",
+			"SELECT count(DISTINCT tag) FROM t WHERE id>=20",
+			"SELECT count(DISTINCT id) FROM t",
+			cte + "SELECT DISTINCT tag FROM c",
+			cte + "SELECT DISTINCT tag,tag,id FROM c ORDER BY id DESC LIMIT 19 OFFSET 7",
+			cte + "SELECT DISTINCT flag,x,k FROM c WHERE tag IS NULL ORDER BY x,flag,k LIMIT 0",
+			cte + "SELECT DISTINCT k FROM c WHERE id<0",
+			cte + "SELECT count(DISTINCT x) FROM c WHERE flag",
+			cte + "SELECT count(DISTINCT tag) FROM c WHERE tag IS NULL",
+			cte + "SELECT count(DISTINCT id) FROM c",
+			cte + "SELECT count(*) FROM (SELECT DISTINCT tag,k FROM c ORDER BY k,tag LIMIT 11 OFFSET 3) d",
+			cte + "SELECT (SELECT count(DISTINCT k) FROM c),(SELECT count(*) FROM (SELECT DISTINCT k FROM c) d)",
+			"WITH c AS MATERIALIZED (SELECT n FROM amounts) SELECT DISTINCT n,n FROM c ORDER BY n",
+			"WITH c AS MATERIALIZED (SELECT n FROM amounts) SELECT count(DISTINCT n) FROM c",
+		} {
+			s.setWorkMemRaw(high)
+			base := run(sql, true, high, 0)
+			if !strings.HasPrefix(base.out, "cost ") {
+				t.Fatalf("%s: %.120s", sql, base.out)
+			}
+			for _, mem := range []int64{high, base.peak, base.peak - 1, base.peak * 3 / 4, base.peak / 3} {
+				want := run(sql, true, mem, 0)
+				got := run(sql, false, mem, 0)
+				paths := s.engine.session.lane.typed
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s %s limit %d: got %.80s cost %d peak %d, want %.80s cost %d peak %d, paths %+v", file, sql, mem, got.out, got.cost, got.peak, want.out, want.cost, want.peak, paths)
+				}
+				if mem >= base.peak && paths.distinct+paths.countDistinct == 0 {
+					t.Fatalf("%s %s limit %d: missed typed DISTINCT %+v", file, sql, mem, paths)
+				}
+			}
+		}
+	}
+}
+
+func TestLeafTypedDistinctMemoryPull(t *testing.T) {
+	for _, file := range []string{"", "distinct-cursor.jed"} {
+		s := distinctSession(t, file)
+		s.setMaxQueryMemoryBytesRaw(1 << 27)
+		const sql = "SELECT DISTINCT k,k FROM t ORDER BY k LIMIT 3 OFFSET 5"
+		rows, err := s.queryValues(sql, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !rows.Next() {
+			t.Fatal(rows.Err())
+		}
+		c := rows.cursor.(*bufferedScanCursor)
+		const width = memoryRow + 2*memoryValue
+		want := 38 * width // NULL and all 37 integers
+		if file == "" {
+			want -= width
+		} // eager cursor transferred one row
+		if c.em.typed == nil || *c.meter.query.used != want {
+			t.Fatalf("%s: want typed buffer holding %d, got %d", file, want, *c.meter.query.used)
+		}
+		if err := rows.Close(); err != nil || *c.meter.query.used != 0 {
+			t.Fatalf("close: %v, held %d", err, *c.meter.query.used)
+		}
+	}
 }

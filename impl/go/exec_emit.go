@@ -68,7 +68,7 @@ type emitter struct {
 	pipeline   *inlinePipeline
 	typed      *typedProjection
 	precharged bool         // the limited join projection accrued during blocking work
-	identity   bool         // emitSorted stream already supplies projected rows
+	identity   bool         // projected stream or a typed DISTINCT buffer transferring its rows
 	src        []storedRow  // emitProject: unprojected rows
 	final      [][]Value    // emitIdentity / emitFinal: already-projected rows
 	sorted     *sortedRows  // emitSorted: the streaming-sort output pull iterator (positioned past OFFSET)
@@ -316,6 +316,11 @@ func (em emitter) drainEager(db *engine, plan *selectPlan, outer []storedRow, pa
 	case emitPipeline:
 		return em.pipeline.drain(nil)
 	case emitTyped:
+		// Eager DISTINCT already paid for the complete projected buffer.
+		// Re-admit only the window, without a second live copy.
+		if em.identity {
+			em.typed.release(meter)
+		}
 		defer em.typed.release(meter)
 		out := make([][]Value, 0, em.end)
 		for range em.end {

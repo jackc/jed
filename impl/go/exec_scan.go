@@ -852,6 +852,11 @@ func (c *bufferedScanCursor) nextRow() ([]Value, bool, error) {
 		}
 		c.idx++
 		row, err := c.em.typed.next(c.meter, nil)
+		if err == nil && c.em.identity {
+			size := memRowBytes(row)
+			c.meter.releaseQuery(size)
+			c.em.typed.retained -= size
+		}
 		return row, err == nil, err
 	case emitFinal:
 		// Already projected + charged — hand the next row out (no further cost).

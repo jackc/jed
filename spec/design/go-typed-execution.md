@@ -4474,3 +4474,30 @@ still expand 10,000 rows each.
 
 Run `mise run experiment:go-executor-audit` separately with
 `memory-join-trace`, `groupcost-join` and `groupcost-join-check`.
+
+## Resident DISTINCT with a live query memory account
+
+Direct-column SELECT DISTINCT and a single COUNT(DISTINCT column)
+can use the typed membership probes under a finite account. Keep the
+[existing memory schedule](memory.md#66-spill-capable-structures-and-work_mem)
+for each lane. A base input admits each masked row after its scan
+charge. A bounded WHERE copies survivors to a separate logical spool.
+The bitmap of each materialized reader is private to that reference.
+
+Every candidate pays for its logical key payload. Only a first
+occurrence grows the set. SELECT also retains one projected row per
+first occurrence, counting repeated slots and their payloads. COUNT
+excludes NULL, and the bounded COUNT set additionally stores the
+group ordinal and aggregate index. This set stays live through
+admission of the result row. The eager group releases its membership
+before admitting that row.
+
+The bounded pass measures actual first occurrences against each
+owner's work memory and their combined query memory. If either would
+spill, restore the input selection and meter before ordinary insertion
+in source order. For SELECT the input, set and survivor spool overlap.
+The set and projected spool have equal measures, so this peak covers
+the subsequent two copies of the projected rows during ordering.
+The output spool stays charged through the window. Eager SELECT
+transfers the window's rows to its result. An eager admission failure
+must preserve the exact charge prefix including the offending key.

@@ -1,11 +1,37 @@
 # Direct DISTINCT keys across materialized and derived relations.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.distinct, query.order_by, query.order_by_keys, query.limit, query.offset, query.cte, query.derived_table, query.table_alias, query.aggregates, query.where_eq, query.logical_connectives, query.is_null, types.i32, types.i64, types.text, types.boolean_storable, null.three_valued
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.distinct, query.order_by, query.order_by_keys, query.limit, query.offset, query.cte, query.derived_table, query.table_alias, query.aggregates, query.where_eq, query.logical_connectives, query.is_null, types.i32, types.i64, types.text, types.boolean_storable, null.three_valued, query.aggregate_distinct, resource.cost_metering, resource.query_memory
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, tag text, k i32, flag boolean)
 
 statement ok
 INSERT INTO t VALUES (1,'b',3,true),(2,'a',3,NULL),(3,'b',3,true),(4,'a',3,NULL),(5,'b',NULL,false),(6,NULL,NULL,true),(7,'b',2,NULL),(8,NULL,NULL,true),(9,'b',2,NULL)
+
+# Repeated text payloads count in both the set and survivor rows.
+# max_query_memory_bytes: 1000000
+# cost: 49
+query TIT nosort
+WITH c AS MATERIALIZED (SELECT tag,k FROM t)
+SELECT DISTINCT tag,k,tag FROM c ORDER BY tag,k LIMIT 3 OFFSET 1
+----
+b
+2
+b
+b
+3
+b
+b
+NULL
+b
+
+# The NULL tag survives deduplication but adds no COUNT membership.
+# max_query_memory_bytes: 1000000
+# cost: 45
+query I nosort
+WITH c AS MATERIALIZED (SELECT tag,k FROM t)
+SELECT count(DISTINCT tag) FROM c
+----
+2
 
 # Repeated keys and an output order different from the source order.
 query IBT nosort

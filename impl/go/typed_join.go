@@ -75,7 +75,7 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 		return nil
 	}
 	single := (directDistinct(p) || directCountDistinct(p) || residentDecimalGroup(p, store.colTypes, m)) &&
-		db.explainActual == nil && !db.laneTools().relationsOff && !m.queryMemoryActive() && m.canBatchCosts()
+		db.explainActual == nil && !db.laneTools().relationsOff && m.canBatchCosts()
 	if !single && !db.typedJoinEligible(p, m) {
 		return nil
 	}
@@ -110,6 +110,9 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 		// scanBlockingBase evaluates the filter in order and appends survivors.
 		return nil
 	}
+	// An eager input cannot spill. Its admission follows the read
+	// charge, including on the first row the account rejects.
+	eagerCharge := out.spill == nil && m.queryMemoryActive()
 	return func(n *pnode, first, last int) (int, error) {
 		if out.native == nil || n.packed == nil || !inputs.accepts(n.packed.dirs) {
 			return 0, nil
@@ -130,6 +133,11 @@ func (db *engine) typedBlockingScan(p *selectPlan, store *tableStore, mask []boo
 					return start - first + i, err
 				}
 				m.Charge(costs.StorageRowRead)
+				if eagerCharge {
+					if err := m.reserveQuery(size); err != nil {
+						return start - first + i, err
+					}
+				}
 				cols, at := out.native.source.appendSlot()
 				for j, touched := range mask {
 					if !touched {

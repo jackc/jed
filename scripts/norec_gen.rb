@@ -7467,7 +7467,7 @@ def gen_leaf_relation(seed)
              query.subquery_quantified query.subquery_array func.array_quantified types.array expr.comparison_value
              query.aggregates query.aggregate_filter func.abs expr.case null.three_valued cast.explicit types.i64
              query.group_by query.order_by query.order_by_keys query.order_by_expr query.distinct query.aggregate_distinct query.limit query.offset types.boolean_storable]
-  out, rows, str = seed_leaf_projections(seed, "typed results across operator boundaries", extra + %w[expr.text_concat])
+  out, rows, str = seed_leaf_projections(seed, "typed results across operator boundaries", extra + %w[expr.text_concat resource.query_memory])
   # Two readers, different selection bitmaps and repeated text output.
   # Compare stored spans with results copied from expression scratch.
   tags = rows.filter_map { |id, _, tag, _| tag if id >= 37 }
@@ -7600,6 +7600,14 @@ def gen_leaf_relation(seed)
     q(out, "II", "#{with} SELECT count(*),count(#{col}) FROM (SELECT DISTINCT #{col} FROM c WHERE id>=253) d", expected)
     # The aggregate excludes NULL. Compare the direct column over both
     # sources with a computed argument that requires the ordinary fold.
+    # Meter the same set as an aggregate and as a projected, sorted
+    # relation. The outer COUNT(column) excludes the retained NULL.
+    out << "# max_query_memory_bytes: 1000000"
+    q(out, "I", "#{with} SELECT count(DISTINCT #{col}) FROM c WHERE id>=253", [expected.last])
+    out << "# max_query_memory_bytes: 1000000"
+    q(out, "I", "#{with} SELECT count(#{col}) FROM (SELECT DISTINCT #{col} FROM c WHERE id>=253 ORDER BY #{col}) d", [expected.last])
+    out << "# max_query_memory_bytes: 1000000"
+    q(out, "I", "SELECT count(DISTINCT #{expr}) FROM t WHERE id>=253", [expected.last])
     q(out, "I", "#{with} SELECT count(DISTINCT #{col}) FROM c WHERE id>=253", [expected.last])
     q(out, "I", "SELECT count(DISTINCT #{col}) FROM t WHERE id>=253", [expected.last])
     q(out, "I", "SELECT count(DISTINCT #{expr}) FROM t WHERE id>=253", [expected.last])

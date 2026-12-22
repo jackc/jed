@@ -129,7 +129,7 @@ func blockingFilter(rows *rowSpool, p *selectPlan, env *evalEnv, m *costMeter, o
 			}
 			r.releaseRejected(m)
 			filtered.keepTyped(r)
-		} else if p.isAgg && meteredAggregateInput(p) {
+		} else if directDistinct(p) || r.countKey != nil || p.isAgg && meteredAggregateInput(p) {
 			if err := r.filterSpool(filtered, m); err != nil {
 				return nil, err
 			}
@@ -261,6 +261,11 @@ func (db *engine) scanBlockingBase(p *selectPlan, i int, env *evalEnv, m *costMe
 			}
 		}
 		if out.native != nil {
+			if requireTyped {
+				if err := m.admitRowMasked(row, mask); err != nil {
+					return err
+				}
+			}
 			if ok, err := out.admitTyped(memRowBytes(row)); err != nil {
 				return err
 			} else if ok {
@@ -541,11 +546,15 @@ func (db *engine) execBoundedBlockingLane(p *selectPlan, env *evalEnv, m *costMe
 	}
 	if rows.native != nil && directDistinct(p) {
 		r := rows.native
-		if r.distinctFits(int64(rows.budget)) {
-			return r.distinct(m, true)
+		if m.queryMemoryActive() || r.distinctFits(int64(rows.budget)) {
+			em, err := r.distinct(m, true)
+			if err != errDistinctSpill {
+				return em, err
+			}
+		} else {
+			// Repeated projections may grow beyond the spool budget.
+			db.laneTools().typed.declinedBudget++
 		}
-		// Repeated projections may grow beyond the spool budget.
-		db.laneTools().typed.declinedBudget++
 	}
 	distinctOrder := p.projectedDistinctOrder()
 	if len(p.order) > 0 && distinctOrder == nil {

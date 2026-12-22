@@ -329,6 +329,9 @@ func (db *engine) appendSelect(p *selectPlan, dest *typedRelation, outer []store
 	case emitPipeline:
 		_, err = em.pipeline.drain(dest)
 	case emitTyped:
+		if em.identity {
+			em.typed.release(m)
+		}
 		err = em.typed.drain(dest, m, em.end)
 	case emitColumnar:
 		// The gather filled arm directly. Hold its distinct-column charge
@@ -419,8 +422,7 @@ func (db *engine) readTyped(p *selectPlan, env *evalEnv, m *costMeter) (*typedRe
 	if db.explainActual != nil || db.laneTools().relationsOff || !m.canBatchCosts() ||
 		len(p.rels) != 1 || p.rels[0].lateral || p.hasWindow && !directRowNumber(p, m) || p.distinctOn != 0 ||
 		p.whereContradiction() || !typedConsumerShape(p, m) ||
-		p.distinct && (m.queryMemoryActive() || !directDistinct(p)) ||
-		m.queryMemoryActive() && directCountDistinct(p) {
+		p.distinct && !directDistinct(p) {
 		db.laneTools().typed.declinedShape++
 		return nil, nil
 	}
@@ -925,7 +927,14 @@ func (r *typedReader) bindAggregates(types []colType) bool {
 // The empty group's fixed charge is already held. Variable states may
 // shrink again before the end of a block, so use the grouped prefix
 // calculation with all selected rows mapped to ordinal zero.
-func (r *typedReader) foldResident(accs []*acc, groups *stateMap, m *costMeter) (bool, error) {
+func (r *typedReader) foldResident(accs []*acc, groups, seen *stateMap, m *costMeter) (bool, error) {
+	if r.countKey != nil {
+		err := r.foldDistinct(accs[0], seen, m)
+		if err == errDistinctSpill {
+			return false, nil
+		}
+		return true, err
+	}
 	if !m.queryMemoryActive() || r.count == 0 {
 		return true, r.fold(accs, m)
 	}
@@ -982,12 +991,7 @@ func (r *typedReader) foldResident(accs []*acc, groups *stateMap, m *costMeter) 
 
 func (r *typedReader) fold(accs []*acc, m *costMeter) error {
 	if r.countKey != nil {
-		if err := r.deduplicate(m); err != nil {
-			return err
-		}
-		accs[0].count = int64(r.count)
-		r.env.exec.laneTools().typed.countDistinct++
-		return nil
+		return r.foldDistinct(accs[0], nil, m)
 	}
 	reuse := sharedAggregates(r.plan.aggSpecs, r.roots, m, false)
 	for k := range r.source.blocks {
