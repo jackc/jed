@@ -65,6 +65,8 @@ The [group output results](typed-execution/results/2026-12-22-group-output/repor
 measure ordering those groups by position and returning the LIMIT window.
 The [HAVING results](typed-execution/results/2026-12-22-having/report.md)
 measure filtering finalized groups and computing integer, decimal and text sort keys.
+The [direct scan results](typed-execution/results/2026-12-22-direct-groups/report.md)
+measure that same output path over resident base-table groups.
 
 Run serially on an otherwise idle host. Optional `BENCH_CPU=2` pins each
 worker with Linux `taskset`. Use the timing directory printed by the second
