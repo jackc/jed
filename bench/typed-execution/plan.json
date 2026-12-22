@@ -39,8 +39,11 @@
      "sql": "SELECT k,min(s),max(s) FROM (SELECT id%16384 AS k,status AS s FROM shipments ORDER BY id) d GROUP BY k HAVING count(s)>4 ORDER BY min(s)||max(s),k LIMIT 10"},
     {"name": "control_ghaving_rank"},
     {"name": "control_totals_pair"},
+    {"name": "control_totals_expr"},
+    {"name": "base_filtered", "rows": 10,
+     "sql": "SELECT id%257 AS k,count(*),count(q),sum(p*q),min(q),max(q) FROM t WHERE id>10000 AND id<=90000 AND p>0 GROUP BY id%257 ORDER BY sum(p*q) DESC,k LIMIT 10"},
     {"name": "base_text_rank", "rows": 10,
      "sql": "SELECT id%16384 AS k,min(status),max(status) FROM shipments GROUP BY id%16384 HAVING count(status)>4 ORDER BY min(status)||max(status),k LIMIT 10"}
   ],
-  "equivalent": [["direct", "derived", "inline", "owned"], ["full_scan_chainpipe_group", "full_scan_chainpipe_materialized"], ["resident", "spill"], ["control_ghaving_rank", "control_ghaving_cte"], ["base_text_rank", "text_rank"]]
+  "equivalent": [["direct", "derived", "inline", "owned"], ["full_scan_chainpipe_group", "full_scan_chainpipe_materialized"], ["resident", "spill"], ["control_ghaving_rank", "control_ghaving_cte"], ["base_text_rank", "text_rank"], ["control_totals_expr", "control_totals_pipeline"]]
 }
