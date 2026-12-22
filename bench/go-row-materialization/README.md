@@ -31,6 +31,11 @@ Run `mise run experiment:go-executor-audit groupcost` to compare
 on the two pinned revisions. The isolated runner measures the same
 ten queries with and without a statement ceiling.
 
+Run `mise run experiment:go-executor-audit groupcost-decimal` for
+[exact aggregate state under cost ceilings](../../spec/design/go-typed-execution.md#measurements-for-metered-exact-aggregates).
+The `groupcost-decimal-check` mode repeats six unlimited cases with
+longer samples. Run the modes separately.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached

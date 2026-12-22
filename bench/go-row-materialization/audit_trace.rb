@@ -79,7 +79,7 @@ edit(runner) do |s|
   insert(s, /stmt, err := eng.Prepare\(b.SQLFor\(cfg.Engine\)\)/,
     "if err := eng.(interface{AuditLimits(string) error}).AuditLimits(b.Name); err != nil { return res, err }")
 end
-return if MODE.start_with?("review") || MODE == "groupcost"
+return if MODE.start_with?("review") || MODE.start_with?("groupcost")
 
 unpack(HEAD_REV, "impl/go")
 build("plain")

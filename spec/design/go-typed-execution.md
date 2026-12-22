@@ -4069,3 +4069,52 @@ independent states on a transition to ordinary rows or spill within
 the attempt. Pending counts need no value comparisons. Keep the
 existing per-comparison checks for variable-width extrema and the
 existing restrictions on cancellation, query memory and pipelines.
+
+### Measurements for metered exact aggregates
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-21/decimalcost.tsv)
+compare 66ca3bc78 with 988ba1a86 on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each process ran three warmups and twelve measured
+executions per case. The runner sets a statement limit of one billion
+units before preparation and runs the same workload separately without
+a limit. Times are medians for complete prepared queries including
+output checksums. The aggregate cases read 100,000 rows. The grouped
+cases return ten rows from 16,384 keys.
+
+| Query | Ceiling before ms | Ceiling after ms | Speedup | Unlimited after ms |
+|---|---:|---:|---:|---:|
+| AVG in SELECT, HAVING and ORDER BY | 26.86 | 4.70 | 5.72× | 4.54 |
+| Repeated AVG of a product | 50.05 | 5.70 | 8.77× | 5.55 |
+| Decimal SUM and AVG | 18.21 | 3.99 | 4.56× | 3.88 |
+| Bigint AVG and SUM | 18.95 | 3.67 | 5.17× | 3.56 |
+| SUM and AVG of a product | 36.88 | 4.85 | 7.61× | 4.77 |
+| Decimal COUNT and AVG | 15.69 | 3.59 | 4.37× | 3.47 |
+| COUNT and AVG of a product | 32.14 | 4.57 | 7.03× | 4.48 |
+| Filtered integer AVG, SUM, COUNT, MIN and MAX | 37.48 | 3.57 | 10.51× | 3.51 |
+| Whole-table decimal SUM and AVG | 3.77 | 1.08 | 3.49× | 0.99 |
+| Whole-table decimal COUNT and AVG | 2.69 | 1.08 | 2.50× | 0.99 |
+
+All ten metered cases improved in every pair. Allocation traffic
+for repeated AVG fell from 47.21 to 3.05 MB per execution. For grouped
+decimal SUM and AVG it fell from 33.35 to 3.17 MB, with 682 allocations
+per execution down from 115,304. The two metered whole-table cases
+added four allocations each. The benchmark binary's code shrank by
+32 bytes. The ordered integer control moved from 1.68 to 1.67 ms.
+A mixed decimal MIN, MAX, SUM and COUNT still needs guarded comparisons
+and took 75.69 ms with the ceiling versus 6.59 ms without it. Its
+metered allocation traffic stayed at 122.29 MB.
+
+The first implementation multiplied the price at every addition.
+[Longer unlimited runs](../../bench/go-row-materialization/results/2026-12-21/decimalcost-recheck.tsv)
+on the final revision include the batch pricing and scan loop changes.
+With nine warmups and 96 executions the four grouped medians were
+0.3–1.1% slower than the original baseline. With 24 warmups and 384
+executions the two whole-table scans were 4.3–4.4% faster. All 180
+comparisons matched checksums, row counts, fingerprints and iterations.
+
+The [shared fixture](../conformance/suites/aggregates/decimal_sum_prefix.test)
+pins 80 units with a ceiling of 81. Go tests also sweep both ceilings
+against ordinary folds, including competing limits and spill. Run
+`mise run experiment:go-executor-audit groupcost-decimal` and then
+`mise run experiment:go-executor-audit groupcost-decimal-check` to
+reproduce the two measurements.

@@ -8,11 +8,29 @@ edit("bench/go/internal/bench/runner.go") do |s|
   s
 end
 
-cases = %w[control_gorder_top full_scan_group_hash_many control_gorder_unordered
-           control_ghaving_rank control_ghaving_scalar control_gkeys_rank control_gtext_sum
-           control_reuse_three control_mixed_order full_scan_typed_project]
-iterations(cases, 3, 12)
-unpack("31ca779f54cfb87e4960bac01b6e65da29c4ff93", "impl/go")
+if MODE.start_with?("groupcost-decimal")
+  baseline = "66ca3bc786e8ae53fc0249bc48e694da4e1148e8"
+  cases = %w[control_reuse_three control_reuse_expr control_totals_pair control_totals_wide
+             control_totals_expr control_counts_pair control_counts_expr control_totals_scan
+             control_counts_scan control_iavg_mixed control_reuse_mixed control_gorder_top]
+else
+  baseline = "31ca779f54cfb87e4960bac01b6e65da29c4ff93"
+  cases = %w[control_gorder_top full_scan_group_hash_many control_gorder_unordered
+             control_ghaving_rank control_ghaving_scalar control_gkeys_rank control_gtext_sum
+             control_reuse_three control_mixed_order full_scan_typed_project]
+end
+settings = {"default" => "", "ceiling" => "limited_cost"}
+if MODE == "groupcost-decimal-check"
+  settings.delete("ceiling")
+  scans = %w[control_counts_scan control_totals_scan]
+  groups = %w[control_iavg_mixed control_totals_pair control_reuse_three control_gorder_top]
+  cases = scans + groups
+  iterations(groups, 9, 96)
+  iterations(scans, 24, 384)
+else
+  iterations(cases, 3, 12)
+end
+unpack(baseline, "impl/go")
 build("before")
 File.rename(File.join(WORK, "impl/go"), File.join(WORK, "baseline-go"))
 unpack(HEAD_REV, "impl/go")
@@ -21,7 +39,7 @@ build("after")
 expected = nil
 6.times do |i|
   labels = i.even? ? %w[before after] : %w[after before]
-  {"default" => "", "ceiling" => "limited_cost"}.each do |setting, limit|
+  settings.each do |setting, limit|
     labels.each do |label|
       result = bench(label, "#{setting}-#{label}-#{i}", cases, "JED_AUDIT_LIMIT" => limit)
       expected ||= result
