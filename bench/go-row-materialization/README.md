@@ -69,6 +69,11 @@ run `mise run experiment:go-executor-audit memory-join-trace` for the
 counters, followed by `groupcost-join` for both memory settings and
 `groupcost-join-check` for longer unlimited comparisons.
 
+For [DISTINCT under memory limits](../../spec/design/go-typed-execution.md#measurements-for-distinct-under-memory-limits),
+run `mise run experiment:go-executor-audit memory-distinct-trace` for
+the counters and `mise run experiment:go-executor-audit groupcost-distinct`
+for paired timing and allocation comparisons.
+
 ## Original streaming cursor study
 
 Production baseline: `109aa27f79d4c6071f5755b9829eb20cde109b8c`, clean detached

@@ -440,8 +440,9 @@ the output spool when projected columns are unique. For repeated slots,
 check the projected size assuming every input survives. If that bound
 exceeds work_mem, use the ordinary spill operators before charging keys.
 
-This representation is private to resident batches with cost and memory
-ceilings disabled. The set cannot outgrow the projected rows under
+These initial bounds apply with cost and memory ceilings disabled.
+[Finite accounts](#resident-distinct-with-a-live-query-memory-account)
+use actual first occurrences for admission. The set cannot outgrow the projected rows under
 the size schedule because ENTRY and ROW have the same charge.
 Each candidate still pays for all text and decimal payloads, including repeated
 columns and duplicate rows. The spill-capable row executor builds its
@@ -4501,3 +4502,51 @@ the subsequent two copies of the projected rows during ordering.
 The output spool stays charged through the window. Eager SELECT
 transfers the window's rows to its result. An eager admission failure
 must preserve the exact charge prefix including the offending key.
+
+### Measurements for DISTINCT under memory limits
+
+[Six alternating pairs](../../bench/go-row-materialization/results/2026-12-22/distmem.tsv)
+compare ae1f260f6 with 9a618d224 on Linux amd64, CPU 0, Go 1.28rc1,
+cgo disabled. Each process ran eight warmups and 64 measured executions
+per prepared query with cursor drain. These medians use a 1,000,000,000-byte
+query memory limit. Allocated MB measures cumulative Go heap allocations
+per execution. The final column gives the new build's unlimited median.
+
+| Query | Before ms | After ms | Speedup | Allocated MB before → after | Unlimited ms |
+|---|---:|---:|---:|---:|---:|
+| COUNT(DISTINCT) from a materialized CTE | 2.032 | 0.286 | 7.10× | 3.88 → 0.16 | 0.217 |
+| COUNT(DISTINCT) from a base table | 1.671 | 0.206 | 8.11× | 2.86 → 0.11 | 0.201 |
+| COUNT(DISTINCT) on unique integers | 2.463 | 0.501 | 4.92× | 4.49 → 0.44 | 0.482 |
+| COUNT(DISTINCT) on text | 2.882 | 0.502 | 5.74× | 5.64 → 0.69 | 0.379 |
+| DISTINCT then count | 1.808 | 0.298 | 6.07× | 4.10 → 0.18 | 0.219 |
+| Ordered DISTINCT then count | 1.804 | 0.310 | 5.82× | 4.11 → 0.19 | 0.226 |
+| Ordered DISTINCT from a materialized CTE | 1.787 | 0.298 | 6.01× | 4.08 → 0.16 | 0.222 |
+| Ordered DISTINCT on unique integers, top ten | 3.206 | 0.616 | 5.21× | 7.61 → 0.57 | 0.532 |
+| Ordered DISTINCT from a base table | 1.376 | 0.220 | 6.25× | 3.06 → 0.12 | 0.209 |
+| Text DISTINCT then count | 2.651 | 0.508 | 5.22× | 5.91 → 0.70 | 0.378 |
+| Integer and text DISTINCT then count | 3.125 | 0.770 | 4.06× | 6.48 → 0.84 | 0.611 |
+| Ordered wide decimal DISTINCT then count | 3.171 | 0.533 | 5.95× | 5.94 → 0.61 | 0.513 |
+| COUNT(DISTINCT) on wide decimals | 3.302 | 0.497 | 6.64× | 5.58 → 0.56 | 0.494 |
+| COUNT(DISTINCT) on unique decimals | 4.296 | 0.788 | 5.45× | 7.48 → 1.14 | 0.774 |
+
+Every listed query improved in each finite-account pair. Under the
+same limit the computed DISTINCT and base join controls took 0.2%
+and 0.7% longer respectively. Unlimited medians ranged from 0.8%
+faster to 2.0% slower. All 192 comparisons matched checksums. The
+benchmark binary's text section grew by 3,552 bytes.
+
+The [previous](../../bench/go-row-materialization/results/2026-12-22/join-trace.tsv)
+and [current](../../bench/go-row-materialization/results/2026-12-22/distinct-trace.tsv)
+traces agree on cost, peak memory, failure status and spill-file count
+in all 116 cases. Both CTE queries avoid expanding 10,000 input rows
+and retain a peak charge of 2,880,000 bytes. Ordered DISTINCT removes
+all 20,204 row-spool pushes. COUNT(DISTINCT) reduces 20,002 pushes
+to the empty group key and result row.
+
+Computed keys, mixed aggregates, DISTINCT ON, streaming scans and
+simultaneous cost ceilings retain their existing paths. Among the
+finite-account controls, ROW_NUMBER with matching output order still
+expands 10,000 input rows.
+
+Run `mise run experiment:go-executor-audit memory-distinct-trace` followed
+by `mise run experiment:go-executor-audit groupcost-distinct`.

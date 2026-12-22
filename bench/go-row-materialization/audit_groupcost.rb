@@ -8,7 +8,14 @@ edit("bench/go/internal/bench/runner.go") do |s|
   s
 end
 
-if MODE.start_with?("groupcost-join")
+if MODE == "groupcost-distinct"
+  baseline = "ae1f260f6254ddb98765814cff4152c3ece6cab5"
+  cases = %w[control_count_distinct_cte control_count_distinct_base control_count_distinct_dense
+             control_count_distinct_text control_distinct_count control_distinct_sort_count
+             control_distinct_order control_distinct_dense control_distinct_base control_distinct_text
+             control_distinct_tuple control_dkey_order control_dkey_count control_dkey_count_unique
+             control_distinct_computed base_join]
+elsif MODE.start_with?("groupcost-join")
   baseline = "9351214998e3219a8bf201688bc594c07161389e"
   cases = %w[base_join pushed cte_join cte_pair control_join_left control_djoin_cte
              join_rows control_join_full control_join_residual control_join_nulls
@@ -44,12 +51,14 @@ else
              control_ghaving_rank control_ghaving_scalar control_gkeys_rank control_gtext_sum
              control_reuse_three control_mixed_order full_scan_typed_project]
 end
-settings = if %w[groupcost-memory groupcost-output groupcost-cte groupcost-join].include?(MODE)
+settings = if %w[groupcost-memory groupcost-output groupcost-cte groupcost-join groupcost-distinct].include?(MODE)
   {"default" => "", "finite" => "limited_memory"}
 else
   {"default" => "", "ceiling" => "limited_cost"}
 end
-if MODE == "groupcost-join-check"
+if MODE == "groupcost-distinct"
+  iterations(cases, 8, 64)
+elsif MODE == "groupcost-join-check"
   settings = {"default" => ""}
   cases = %w[join_rows control_join_cte_order base_join control_join_residual]
   iterations(cases, 12, 160)
