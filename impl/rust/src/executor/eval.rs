@@ -54,6 +54,10 @@ impl RExpr {
             // static touched set missed resolves ON TOUCH — the B4 demand-fault backstop
             // (bplus-reshape.md §5): deterministic rows, never a NULL-fold; unmetered (§6).
             RExpr::Column(i) => match &row[*i] {
+                // Integer aggregate and grouping expressions repeatedly touch
+                // scratch slots. Copy these directly through the guarded read.
+                Value::Int(n) => Ok(Value::Int(*n)),
+                Value::Null => Ok(Value::Null),
                 Value::Unfetched(u) => crate::format::resolve_unfetched_self(u),
                 v => Ok(v.clone()),
             },

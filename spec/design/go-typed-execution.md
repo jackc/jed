@@ -5068,3 +5068,10 @@ or reader restores its own meter and peak before normal execution. A
 reader never reruns the producer. Use the existing bounded operators
 when a spool or map would spill. Keep the ordinary EXPLAIN ANALYZE path
 and retain all shared cost, ordering, error and spill rules.
+
+The Rust direct-aggregate and resident grouping controls still evaluate
+expressions over scratch rows. Read an integer or NULL from a borrowed
+slot by constructing its value directly. This avoids dispatch through
+the full owned-value clone implementation for these two common cases.
+Keep the expression guard, deferred-value handling and all other
+ownership rules unchanged.
